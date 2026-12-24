@@ -14,7 +14,7 @@ use std::time::Instant;
 use restact_cwasm::CacheKey;
 use sha2::{Digest, Sha256};
 
-use super::lazy::{Flights, Lead, LazyCompiler, LazyFailure, Reloaded, Role, Shared};
+use super::lazy::{Flights, LazyCompiler, LazyFailure, Lead, Reloaded, Role, Shared, Unbuilt};
 use super::{read_entry, CompileCache, ENTRY_OVERHEAD};
 use crate::compile_child::Class;
 use crate::sync::LockExt;
@@ -117,7 +117,10 @@ impl ArtifactServer {
         let mut raw = zeroize::Zeroizing::new([0u8; 32]);
         getrandom::fill(&mut raw[..]).map_err(|e| format!("random source: {e}"))?;
         let boot = CacheKey::from_bytes(&raw[..]).map_err(|e| e.to_string())?;
-        Ok(Self { lazy, boot, flights: Arc::default(),
+        Ok(Self {
+            lazy,
+            boot,
+            flights: Arc::default(),
             memo: Mutex::new(HashMap::new()),
             counters: Counters::default(),
             warned_no_cache: AtomicBool::new(false),
@@ -161,7 +164,8 @@ impl ArtifactServer {
     }
 
     /// Serve `sha`. Blocking: run it on a blocking thread. `ring_key` is the parent's own principal's ring key
-    /// (never derived from the ask); `load_blob` reads the component through the store and runs only on a miss.
+    /// (never derived from the ask); `load_blob` reads the component through the store and runs only on a miss,
+    /// again after a wait for the compile slot.
     pub(crate) fn answer(
         &self,
         sha: &str,
@@ -180,6 +184,7 @@ impl ArtifactServer {
         // A malformed sha names no component.
         let Some(digest) = parse_digest(sha) else { return Answer::Missing };
         let pinned = cache.is_pinned(sha);
+        let give_up = self.lazy.sched.give_up(deadline);
         let mut again = 0;
         let answer = loop {
             if let Some(e) = self.memo_get(sha) {
@@ -188,8 +193,9 @@ impl ArtifactServer {
             if let Some(e) = self.cached(cache, sha, &digest) {
                 break Answer::Entry(e.into());
             }
-            match self.flights.join(sha, deadline) {
+            match self.flights.join(sha, deadline, Some(give_up)) {
                 Role::TimedOut => break Answer::Failed(deadline_failure()),
+                Role::Busy => break Answer::Failed(LazyFailure::busy()),
                 Role::Follower(Some(Shared::Failed(f))) => break Answer::Failed(f),
                 // Built: the leader stored it, so the next pass usually hits (the store can be skipped), and one that
                 // does not is a re-ask.
@@ -203,19 +209,23 @@ impl ArtifactServer {
                 Role::Follower(_) => {}
                 Role::Leader(lead) => {
                     let mut lead = Some(lead);
-                    let (answer, shared) = match self.lead(&mut lead, cache, sha, &digest, class, ring_key, deadline, load_blob) {
-                        Led::Done(a, s) => (a, s),
-                        // The entry another run built is gone again: ask again while there is time.
-                        Led::Again if deadline.is_some_and(|d| d <= Instant::now()) => (Answer::Failed(deadline_failure()), None),
-                        Led::Again => {
-                            drop(lead);
-                            again += 1;
-                            if again > AGAIN_MAX {
-                                break Answer::Failed(LazyFailure::busy());
+                    let by = (deadline, give_up);
+                    let (answer, shared) =
+                        match self.lead(&mut lead, cache, sha, &digest, class, ring_key, by, load_blob) {
+                            Led::Done(a, s) => (a, s),
+                            // The entry another run built is gone again: ask again while there is time.
+                            Led::Again if deadline.is_some_and(|d| d <= Instant::now()) => {
+                                (Answer::Failed(deadline_failure()), None)
                             }
-                            continue;
-                        }
-                    };
+                            Led::Again => {
+                                drop(lead);
+                                again += 1;
+                                if again > AGAIN_MAX {
+                                    break Answer::Failed(LazyFailure::busy());
+                                }
+                                continue;
+                            }
+                        };
                     if let Some(l) = lead {
                         l.finish(shared);
                     }
@@ -286,7 +296,7 @@ impl ArtifactServer {
         digest: &[u8; 32],
         class: AskClass,
         ring_key: &str,
-        deadline: Option<Instant>,
+        (deadline, give_up): (Option<Instant>, Instant),
         load_blob: &dyn Fn(&str) -> Option<Vec<u8>>,
     ) -> Led {
         // A flight that ended between this caller's miss and its election has stored the entry.
@@ -301,10 +311,14 @@ impl ArtifactServer {
         };
         bump(&self.counters.compiles);
         let (built, run) = match class {
-            AskClass::First => match self.lazy.compile(&bytes, deadline) {
-                Ok(b) => (Reloaded::Built(Box::new(b)), None),
-                Err(f) => (Reloaded::Failed(f), None),
-            },
+            AskClass::First => {
+                let reread = || load_blob(sha).ok_or(());
+                match self.lazy.compile_first(bytes, deadline, give_up, lead.as_ref(), reread) {
+                    Ok(b) => (Reloaded::Built(Box::new(b)), None),
+                    Err(Unbuilt::Failed(f)) => (Reloaded::Failed(f), None),
+                    Err(Unbuilt::Gone(_)) => return Led::Done(Answer::Missing, None),
+                }
+            }
             AskClass::Reload => {
                 if let Some(l) = lead.take() {
                     l.finish(None);

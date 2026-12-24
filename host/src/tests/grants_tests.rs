@@ -1,4 +1,4 @@
-//! ADR-0109 D1/D2 — the delegation grants API (`/v1/tokens/grants`).
+//! ADR-0109 D1/D2 — the delegation grants API (`/act/tokens/grants`).
 //!
 //! Written FIRST (TDD by dispatch order): every test here fails against a tree
 //! without the grant store and the grants handlers.
@@ -53,6 +53,9 @@ pub(crate) struct Backend {
     _pg: Option<PgGuard>,
     #[cfg(feature = "postgres")]
     pg: Option<Arc<crate::pg::PgBackend>>,
+    /// Drops the database of a [`backends_own_db`] backend.
+    #[cfg(feature = "postgres")]
+    _own: Option<crate::pg::test_support::DropScratch>,
 }
 
 impl Backend {
@@ -131,7 +134,9 @@ pub(crate) fn backends_with_spare(spare_nodes: u32) -> (Vec<Backend>, Spare) {
 /// waits for the lock would deadlock against the readers that hold the lock and wait for units). The
 /// spare units are returned for the extra nodes.
 #[cfg(feature = "postgres")]
-pub(crate) fn backends_exclusive_with_spare(spare_nodes: u32) -> (Vec<Backend>, Option<crate::pg::test_support::Budget>) {
+pub(crate) fn backends_exclusive_with_spare(
+    spare_nodes: u32,
+) -> (Vec<Backend>, Option<crate::pg::test_support::Budget>) {
     backends_with(true, spare_nodes)
 }
 
@@ -140,16 +145,80 @@ pub(crate) type Spare = Option<crate::pg::test_support::Budget>;
 #[cfg(not(feature = "postgres"))]
 pub(crate) type Spare = Option<()>;
 
+/// As [`backends`], but the PostgreSQL backend is a database of its own, dropped with it: for a test that
+/// deploys a root-scope verb, which would answer for every object of the shared database, or that compares
+/// listings of the whole store.
+pub(crate) async fn backends_own_db() -> Vec<Backend> {
+    #[cfg_attr(not(feature = "postgres"), allow(unused_mut))]
+    let mut v = local_backends();
+    #[cfg(feature = "postgres")]
+    match std::env::var("RESTACT_DATABASE_URL") {
+        Ok(url) if !url.is_empty() => {
+            use crate::pg::test_support as ts;
+            let mut all = ts::reserve(ts::POOLS_WEIGHT + 2);
+            let (drop_unit, admin_unit) = (all.split(1), all.split(1));
+            let (own_url, own) = {
+                let _admin = ts::scope(admin_unit);
+                ts::scratch_database(&url, "own", drop_unit).await
+            };
+            let pg = ts::connect_in(all, &own_url).expect("connect the PostgreSQL test backend");
+            let node = ts::node_of(&pg);
+            v.push(Backend {
+                name: "postgres",
+                store: pg.store,
+                _dir: None,
+                _pg: None,
+                pg: Some(node),
+                _own: Some(own),
+            });
+        }
+        _ => {
+            assert!(
+                std::env::var("RESTACT_TEST_REQUIRE_PG").is_err(),
+                "RESTACT_TEST_REQUIRE_PG is set but RESTACT_DATABASE_URL is not"
+            );
+            eprintln!("SKIP postgres leg: RESTACT_DATABASE_URL unset");
+        }
+    }
+    v
+}
+
+fn local_backends() -> Vec<Backend> {
+    let mut v = vec![Backend {
+        name: "mem",
+        store: Arc::new(MemStore::new()),
+        _dir: None,
+        #[cfg(feature = "postgres")]
+        _pg: None,
+        #[cfg(feature = "postgres")]
+        pg: None,
+        #[cfg(feature = "postgres")]
+        _own: None,
+    }];
+    let dir = tempfile::tempdir().expect("tempdir");
+    let fs = FsStore::open(dir.path()).expect("open FsStore");
+    v.push(Backend {
+        name: "fs",
+        store: Arc::new(fs),
+        _dir: Some(dir),
+        #[cfg(feature = "postgres")]
+        _pg: None,
+        #[cfg(feature = "postgres")]
+        pg: None,
+        #[cfg(feature = "postgres")]
+        _own: None,
+    });
+    v
+}
+
 fn backends_with(
     #[cfg_attr(not(feature = "postgres"), allow(unused_variables))] exclusive: bool,
     #[cfg_attr(not(feature = "postgres"), allow(unused_variables))] spare_nodes: u32,
 ) -> (Vec<Backend>, Spare) {
     #[cfg_attr(not(feature = "postgres"), allow(unused_mut))]
     let mut spare: Spare = None;
-    let mut v = vec![Backend { name: "mem", store: Arc::new(MemStore::new()), _dir: None, #[cfg(feature = "postgres")] _pg: None, #[cfg(feature = "postgres")] pg: None }];
-    let dir = tempfile::tempdir().expect("tempdir");
-    let fs = FsStore::open(dir.path()).expect("open FsStore");
-    v.push(Backend { name: "fs", store: Arc::new(fs), _dir: Some(dir), #[cfg(feature = "postgres")] _pg: None, #[cfg(feature = "postgres")] pg: None });
+    #[cfg_attr(not(feature = "postgres"), allow(unused_mut))]
+    let mut v = local_backends();
     #[cfg(feature = "postgres")]
     {
         match std::env::var("RESTACT_DATABASE_URL") {
@@ -161,10 +230,18 @@ fn backends_with(
                     PgGuard::Shared(PG_SHARED.read().unwrap_or_else(|e| e.into_inner()))
                 };
                 let mut all = ts::reserve((1 + spare_nodes) * ts::POOLS_WEIGHT);
-                let pg = ts::connect_in(all.split(ts::POOLS_WEIGHT), &url).expect("connect the PostgreSQL test backend");
+                let pg =
+                    ts::connect_in(all.split(ts::POOLS_WEIGHT), &url).expect("connect the PostgreSQL test backend");
                 spare = Some(all);
                 let node = crate::pg::test_support::node_of(&pg);
-                v.push(Backend { name: "postgres", store: pg.store, _dir: None, _pg: Some(guard), pg: Some(node) });
+                v.push(Backend {
+                    name: "postgres",
+                    store: pg.store,
+                    _dir: None,
+                    _pg: Some(guard),
+                    pg: Some(node),
+                    _own: None,
+                });
             }
             _ => {
                 assert!(
@@ -202,10 +279,7 @@ static SEQ: AtomicU64 = AtomicU64::new(0);
 
 pub(crate) fn uniq(prefix: &str) -> String {
     let n = SEQ.fetch_add(1, Ordering::Relaxed);
-    let t = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
+    let t = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
     format!("{prefix}-{t:x}-{n}")
 }
 
@@ -232,7 +306,13 @@ pub(crate) struct Resp {
     pub(crate) json: Value,
 }
 
-pub(crate) async fn send(router: axum::Router, method: &str, uri: &str, tok: Option<&str>, body: Option<Value>) -> Resp {
+pub(crate) async fn send(
+    router: axum::Router,
+    method: &str,
+    uri: &str,
+    tok: Option<&str>,
+    body: Option<Value>,
+) -> Resp {
     let mut b = Request::builder().method(method).uri(uri);
     if let Some(t) = tok {
         b = b.header(header::AUTHORIZATION, format!("Bearer {t}"));
@@ -263,11 +343,7 @@ pub(crate) async fn call(st: &Arc<AppState>, method: &str, uri: &str, tok: Optio
 /// `snapshot`, `secret_hash` or `code_challenge` anywhere in the body.
 pub(crate) fn expect(r: Resp, status: StatusCode) -> Resp {
     assert_eq!(r.status, status, "unexpected status; body: {}", r.text);
-    let cc = r
-        .headers
-        .get(header::CACHE_CONTROL)
-        .and_then(|v| v.to_str().ok())
-        .unwrap_or("");
+    let cc = r.headers.get(header::CACHE_CONTROL).and_then(|v| v.to_str().ok()).unwrap_or("");
     assert!(cc.contains("no-store"), "D2: every response carries Cache-Control: no-store, got {cc:?}");
     for banned in ["snapshot", "secret_hash", "code_challenge"] {
         assert!(!r.text.contains(banned), "D2: `{banned}` must never be on the wire: {}", r.text);
@@ -287,7 +363,7 @@ pub(crate) async fn create(st: &Arc<AppState>, tok: &str, actor: &str, extra: Va
             b.insert(k.clone(), v.clone());
         }
     }
-    let r = expect(call(st, "POST", "/v1/tokens/grants", Some(tok), Some(body)).await, StatusCode::CREATED);
+    let r = expect(call(st, "POST", "/act/tokens/grants", Some(tok), Some(body)).await, StatusCode::CREATED);
     assert!(r.json["id"].is_string(), "{}", r.text);
     r.json
 }
@@ -353,7 +429,6 @@ pub(crate) fn stored(store: &Arc<dyn Store>, id: &str) -> Option<GrantRecord> {
 /// The grant store round-trips a record on every backend: put, list, replace by
 /// id, delete (and delete of an absent id is a no-op). Fails today because no
 /// store implements grants. Pins the stored shape the API tests rely on.
-#[test]
 fn grant_store_round_trips_a_record_on_every_backend() {
     for b in backends() {
         let n = b.name;
@@ -387,7 +462,6 @@ fn grant_store_round_trips_a_record_on_every_backend() {
 /// DELEG-GRANT-CRUD: create 201, list contains it, get, PATCH, DELETE 204,
 /// then get 404; no response carries `snapshot`/`secret_hash`/`code_challenge`
 /// and every response is `no-store` (`expect` asserts both on every call).
-#[tokio::test(flavor = "multi_thread")]
 async fn deleg_grant_crud() {
     for b in backends() {
         let n = b.name;
@@ -407,31 +481,40 @@ async fn deleg_grant_crud() {
         assert!(c >= before && c <= now_unix() + 1, "[{n}] created_at is now (unix seconds)");
         assert!(e > c && e <= c + GRANT_MAX_TTL, "[{n}] expires_at in (created_at, created_at + max]");
 
-        let list = expect(call(&st, "GET", "/v1/tokens/grants", Some(&at), None).await, StatusCode::OK);
+        let list = expect(call(&st, "GET", "/act/tokens/grants", Some(&at), None).await, StatusCode::OK);
         assert!(list_ids(&list.json).contains(&id), "[{n}] the caller's list contains it: {}", list.text);
 
-        let got = expect(call(&st, "GET", &format!("/v1/tokens/grants/{id}"), Some(&at), None).await, StatusCode::OK);
+        let got = expect(call(&st, "GET", &format!("/act/tokens/grants/{id}"), Some(&at), None).await, StatusCode::OK);
         assert_eq!(got.json["id"], json!(id), "[{n}]");
 
         let patched = expect(
-            call(&st, "PATCH", &format!("/v1/tokens/grants/{id}"), Some(&at), Some(json!({"read_only": false, "label": "x"})))
-                .await,
+            call(
+                &st,
+                "PATCH",
+                &format!("/act/tokens/grants/{id}"),
+                Some(&at),
+                Some(json!({"read_only": false, "label": "x"})),
+            )
+            .await,
             StatusCode::OK,
         );
         assert_eq!(patched.json["read_only"], json!(false), "[{n}]");
         assert_eq!(patched.json["label"], json!("x"), "[{n}]");
         assert_eq!(stored(&b.store, &id).map(|r| r.read_only), Some(false), "[{n}] the PATCH is persisted");
 
-        let del = expect(call(&st, "DELETE", &format!("/v1/tokens/grants/{id}"), Some(&at), None).await, StatusCode::NO_CONTENT);
+        let del = expect(
+            call(&st, "DELETE", &format!("/act/tokens/grants/{id}"), Some(&at), None).await,
+            StatusCode::NO_CONTENT,
+        );
         assert!(del.text.is_empty(), "[{n}] 204 has no body");
-        expect(call(&st, "GET", &format!("/v1/tokens/grants/{id}"), Some(&at), None).await, StatusCode::NOT_FOUND);
-        let list = expect(call(&st, "GET", "/v1/tokens/grants", Some(&at), None).await, StatusCode::OK);
+        expect(call(&st, "GET", &format!("/act/tokens/grants/{id}"), Some(&at), None).await, StatusCode::NOT_FOUND);
+        let list = expect(call(&st, "GET", "/act/tokens/grants", Some(&at), None).await, StatusCode::OK);
         assert!(!list_ids(&list.json).contains(&id), "[{n}] a revoked grant is not listed");
         // Again: 404 (D2).
-        expect(call(&st, "DELETE", &format!("/v1/tokens/grants/{id}"), Some(&at), None).await, StatusCode::NOT_FOUND);
+        expect(call(&st, "DELETE", &format!("/act/tokens/grants/{id}"), Some(&at), None).await, StatusCode::NOT_FOUND);
         // ...and a revoked grant cannot be revived by PATCH.
         expect(
-            call(&st, "PATCH", &format!("/v1/tokens/grants/{id}"), Some(&at), Some(json!({"label": "z"}))).await,
+            call(&st, "PATCH", &format!("/act/tokens/grants/{id}"), Some(&at), Some(json!({"label": "z"}))).await,
             StatusCode::NOT_FOUND,
         );
     }
@@ -440,7 +523,6 @@ async fn deleg_grant_crud() {
 /// `ttl_seconds` is honoured when in range and CLAMPED (never refused) to
 /// `grantTtl.maxSeconds`; PATCH resets `expires_at` from now. Kills: the POST
 /// clamp, the PATCH clamp, PATCH not resetting from now.
-#[tokio::test(flavor = "multi_thread")]
 async fn deleg_grant_ttl_is_honoured_clamped_and_reset_by_patch() {
     for b in backends() {
         let n = b.name;
@@ -459,15 +541,26 @@ async fn deleg_grant_ttl_is_honoured_clamped_and_reset_by_patch() {
         let id = g["id"].as_str().unwrap();
 
         let p = expect(
-            call(&st, "PATCH", &format!("/v1/tokens/grants/{id}"), Some(&at), Some(json!({"ttl_seconds": 120}))).await,
+            call(&st, "PATCH", &format!("/act/tokens/grants/{id}"), Some(&at), Some(json!({"ttl_seconds": 120}))).await,
             StatusCode::OK,
         );
         let now = now_unix();
         let e = p.json["expires_at"].as_u64().unwrap();
-        assert!(e >= now + 115 && e <= now + 125, "[{n}] PATCH resets expires_at from NOW (+120), got {} vs now {now}", e);
+        assert!(
+            e >= now + 115 && e <= now + 125,
+            "[{n}] PATCH resets expires_at from NOW (+120), got {} vs now {now}",
+            e
+        );
 
         let p = expect(
-            call(&st, "PATCH", &format!("/v1/tokens/grants/{id}"), Some(&at), Some(json!({"ttl_seconds": 4_000_000_000u64}))).await,
+            call(
+                &st,
+                "PATCH",
+                &format!("/act/tokens/grants/{id}"),
+                Some(&at),
+                Some(json!({"ttl_seconds": 4_000_000_000u64})),
+            )
+            .await,
             StatusCode::OK,
         );
         let e = p.json["expires_at"].as_u64().unwrap();
@@ -478,7 +571,6 @@ async fn deleg_grant_ttl_is_honoured_clamped_and_reset_by_patch() {
 /// D2: the list is the caller's own live grants, NEWEST FIRST, paginated by
 /// `pageSize`/`pageToken` returning `nextPageToken` only while more remain.
 /// Kills: wrong order, no pagination, a token that repeats or skips an item.
-#[tokio::test(flavor = "multi_thread")]
 async fn deleg_grant_list_is_newest_first_and_paginated() {
     for b in backends() {
         let n = b.name;
@@ -495,15 +587,17 @@ async fn deleg_grant_list_is_newest_first_and_paginated() {
         }
         let newest_first: Vec<String> = ids.iter().rev().map(|(_, id)| id.clone()).collect();
 
-        let all = expect(call(&st, "GET", "/v1/tokens/grants", Some(&at), None).await, StatusCode::OK);
+        let all = expect(call(&st, "GET", "/act/tokens/grants", Some(&at), None).await, StatusCode::OK);
         assert_eq!(list_ids(&all.json), newest_first, "[{n}] newest first");
         assert!(all.json.get("nextPageToken").is_none(), "[{n}] no nextPageToken when everything fit");
 
-        let p1 = expect(call(&st, "GET", "/v1/tokens/grants?pageSize=2", Some(&at), None).await, StatusCode::OK);
+        let p1 = expect(call(&st, "GET", "/act/tokens/grants?pageSize=2", Some(&at), None).await, StatusCode::OK);
         assert_eq!(list_ids(&p1.json), newest_first[..2].to_vec(), "[{n}] page 1");
-        let tok = p1.json["nextPageToken"].as_str().unwrap_or_else(|| panic!("[{n}] nextPageToken while more remain: {}", p1.text));
+        let tok = p1.json["nextPageToken"]
+            .as_str()
+            .unwrap_or_else(|| panic!("[{n}] nextPageToken while more remain: {}", p1.text));
         let p2 = expect(
-            call(&st, "GET", &format!("/v1/tokens/grants?pageSize=2&pageToken={tok}"), Some(&at), None).await,
+            call(&st, "GET", &format!("/act/tokens/grants?pageSize=2&pageToken={tok}"), Some(&at), None).await,
             StatusCode::OK,
         );
         assert_eq!(list_ids(&p2.json), newest_first[2..].to_vec(), "[{n}] page 2 resumes exactly after page 1");
@@ -514,7 +608,6 @@ async fn deleg_grant_list_is_newest_first_and_paginated() {
 /// D2: a stored grant that is expired is not listed, not gettable, not
 /// patchable, not deletable (404 for all). A live control grant beside it IS
 /// served, so a blanket 404 cannot pass. Kills the expiry check on every route.
-#[tokio::test(flavor = "multi_thread")]
 async fn deleg_grant_expired_is_not_live_everywhere() {
     for b in backends() {
         let n = b.name;
@@ -528,15 +621,28 @@ async fn deleg_grant_expired_is_not_live_everywhere() {
         b.store.put_grant(&dead).expect("put");
         b.store.put_grant(&live).expect("put");
 
-        let list = expect(call(&st, "GET", "/v1/tokens/grants", Some(&at), None).await, StatusCode::OK);
+        let list = expect(call(&st, "GET", "/act/tokens/grants", Some(&at), None).await, StatusCode::OK);
         assert_eq!(list_ids(&list.json), vec![live.id.clone()], "[{n}] only the live grant is listed");
-        expect(call(&st, "GET", &format!("/v1/tokens/grants/{}", live.id), Some(&at), None).await, StatusCode::OK);
-        let uri = format!("/v1/tokens/grants/{}", dead.id);
+        expect(call(&st, "GET", &format!("/act/tokens/grants/{}", live.id), Some(&at), None).await, StatusCode::OK);
+        let uri = format!("/act/tokens/grants/{}", dead.id);
         expect(call(&st, "GET", &uri, Some(&at), None).await, StatusCode::NOT_FOUND);
         expect(call(&st, "PATCH", &uri, Some(&at), Some(json!({"ttl_seconds": 600}))).await, StatusCode::NOT_FOUND);
-        assert!(stored(&b.store, &dead.id).is_some_and(|r| r.expires_at < now_unix()), "[{n}] a PATCH never revives an expired grant");
+        assert!(
+            stored(&b.store, &dead.id).is_some_and(|r| r.expires_at < now_unix()),
+            "[{n}] a PATCH never revives an expired grant"
+        );
         expect(call(&st, "DELETE", &uri, Some(&at), None).await, StatusCode::NOT_FOUND);
     }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn deleg_grant_crud_honoured_list_expired_cases() {
+    crate::tests::test_support::run_async_cases!(
+        deleg_grant_crud,
+        deleg_grant_ttl_is_honoured_clamped_and_reset_by_patch,
+        deleg_grant_list_is_newest_first_and_paginated,
+        deleg_grant_expired_is_not_live_everywhere,
+    );
 }
 
 // =========================================================================
@@ -549,7 +655,6 @@ async fn deleg_grant_expired_is_not_live_everywhere() {
 /// stranger's list omits it. The ACTOR is not the subject: bob gets the same
 /// `404` (only the subject manages a grant). Kills the ownership check on each
 /// of GET, PATCH, DELETE and on list.
-#[tokio::test(flavor = "multi_thread")]
 async fn deleg_grant_not_yours() {
     for b in backends() {
         let n = b.name;
@@ -582,15 +687,25 @@ async fn deleg_grant_not_yours() {
                 if is_actor && method == "PATCH" {
                     continue;
                 }
-                let theirs = expect(call(&st, method, &format!("/v1/tokens/grants/{id}"), Some(&who), body.clone()).await, StatusCode::NOT_FOUND);
-                let absent = expect(call(&st, method, &format!("/v1/tokens/grants/{ghost}"), Some(&who), body).await, StatusCode::NOT_FOUND);
-                assert_eq!(norm(&theirs, &id), norm(&absent, ghost), "[{n}] {method}: not-yours must be indistinguishable from absent");
+                let theirs = expect(
+                    call(&st, method, &format!("/act/tokens/grants/{id}"), Some(&who), body.clone()).await,
+                    StatusCode::NOT_FOUND,
+                );
+                let absent = expect(
+                    call(&st, method, &format!("/act/tokens/grants/{ghost}"), Some(&who), body).await,
+                    StatusCode::NOT_FOUND,
+                );
+                assert_eq!(
+                    norm(&theirs, &id),
+                    norm(&absent, ghost),
+                    "[{n}] {method}: not-yours must be indistinguishable from absent"
+                );
             }
-            let list = expect(call(&st, "GET", "/v1/tokens/grants", Some(&who), None).await, StatusCode::OK);
+            let list = expect(call(&st, "GET", "/act/tokens/grants", Some(&who), None).await, StatusCode::OK);
             assert!(!list_ids(&list.json).contains(&id), "[{n}] list is the caller's OWN grants only");
         }
         assert_eq!(stored(&b.store, &id), Some(before), "[{n}] the refused PATCH/DELETE changed nothing");
-        expect(call(&st, "GET", &format!("/v1/tokens/grants/{id}"), Some(&token(&alice)), None).await, StatusCode::OK);
+        expect(call(&st, "GET", &format!("/act/tokens/grants/{id}"), Some(&token(&alice)), None).await, StatusCode::OK);
     }
 }
 
@@ -601,7 +716,6 @@ async fn deleg_grant_not_yours() {
 /// DELEG-GRANT-ANON: no credential, or a credential that does not verify, is
 /// `401` on every route; nothing is created. Kills the anonymous refusal on each
 /// route (a handler that forgets it would serve or create as "anonymous").
-#[tokio::test(flavor = "multi_thread")]
 async fn deleg_grant_anon() {
     for b in backends() {
         let n = b.name;
@@ -613,18 +727,25 @@ async fn deleg_grant_anon() {
 
         for tok in [None, Some(forged.as_str())] {
             for (method, uri, body) in [
-                ("POST", "/v1/tokens/grants".to_string(), Some(json!({"actor": bob}))),
-                ("GET", "/v1/tokens/grants".to_string(), None),
-                ("GET", format!("/v1/tokens/grants/{id}"), None),
-                ("PATCH", format!("/v1/tokens/grants/{id}"), Some(json!({"read_only": false}))),
-                ("DELETE", format!("/v1/tokens/grants/{id}"), None),
+                ("POST", "/act/tokens/grants".to_string(), Some(json!({"actor": bob}))),
+                ("GET", "/act/tokens/grants".to_string(), None),
+                ("GET", format!("/act/tokens/grants/{id}"), None),
+                ("PATCH", format!("/act/tokens/grants/{id}"), Some(json!({"read_only": false}))),
+                ("DELETE", format!("/act/tokens/grants/{id}"), None),
             ] {
                 let r = expect(call(&st, method, &uri, tok, body).await, StatusCode::UNAUTHORIZED);
-                assert!(r.headers.contains_key(header::WWW_AUTHENTICATE), "[{n}] {method} {uri}: a 401 carries a challenge");
+                assert!(
+                    r.headers.contains_key(header::WWW_AUTHENTICATE),
+                    "[{n}] {method} {uri}: a 401 carries a challenge"
+                );
             }
         }
         let all = b.store.grants().expect("grants");
-        assert_eq!(all.iter().filter(|g| g.subject == alice).count(), 1, "[{n}] nothing was created or changed anonymously");
+        assert_eq!(
+            all.iter().filter(|g| g.subject == alice).count(),
+            1,
+            "[{n}] nothing was created or changed anonymously"
+        );
         assert!(stored(&b.store, id).is_some_and(|r| r.read_only), "[{n}] the anonymous PATCH changed nothing");
     }
 }
@@ -636,7 +757,6 @@ async fn deleg_grant_anon() {
 /// DELEG-GRANT-SELF-ACTOR: an actor equal to the subject is `400`
 /// `invalid-input` and stores nothing. A different actor beside it succeeds
 /// (so a blanket 400 cannot pass). Kills the self-actor check.
-#[tokio::test(flavor = "multi_thread")]
 async fn deleg_grant_self_actor() {
     for b in backends() {
         let n = b.name;
@@ -644,7 +764,7 @@ async fn deleg_grant_self_actor() {
         let (alice, bob) = (uniq("alice"), uniq("bob"));
         let at = token(&alice);
         let r = expect(
-            call(&st, "POST", "/v1/tokens/grants", Some(&at), Some(json!({"actor": alice}))).await,
+            call(&st, "POST", "/act/tokens/grants", Some(&at), Some(json!({"actor": alice}))).await,
             StatusCode::BAD_REQUEST,
         );
         assert_eq!(code(&r), "invalid-input", "[{n}] {}", r.text);
@@ -663,7 +783,6 @@ async fn deleg_grant_self_actor() {
 /// nothing: a PATCH that also carries a legitimate change applies NEITHER.
 /// Kills: the POST refusal, the PATCH refusal, a null/empty special-case
 /// ("never accepted and left unenforced"), partial application.
-#[tokio::test(flavor = "multi_thread")]
 async fn deleg_prefixes_refused() {
     for b in backends() {
         let n = b.name;
@@ -677,7 +796,8 @@ async fn deleg_prefixes_refused() {
 
         for prefixes in [json!(["ws/1"]), json!([]), Value::Null, json!("ws/1"), json!({}), json!(false)] {
             let r = expect(
-                call(&st, "POST", "/v1/tokens/grants", Some(&at), Some(json!({"actor": bob, "prefixes": prefixes}))).await,
+                call(&st, "POST", "/act/tokens/grants", Some(&at), Some(json!({"actor": bob, "prefixes": prefixes})))
+                    .await,
                 StatusCode::BAD_REQUEST,
             );
             assert_eq!(code(&r), "invalid-input", "[{n}] POST prefixes={prefixes}: {}", r.text);
@@ -692,7 +812,7 @@ async fn deleg_prefixes_refused() {
                 call(
                     &st,
                     "PATCH",
-                    &format!("/v1/tokens/grants/{id}"),
+                    &format!("/act/tokens/grants/{id}"),
                     Some(&at),
                     Some(json!({"read_only": false, "label": "changed", "prefixes": prefixes})),
                 )
@@ -700,9 +820,23 @@ async fn deleg_prefixes_refused() {
                 StatusCode::BAD_REQUEST,
             );
             assert_eq!(code(&r), "invalid-input", "[{n}] PATCH prefixes={prefixes}: {}", r.text);
-            assert_eq!(stored(&b.store, &id), Some(untouched.clone()), "[{n}] a refused PATCH changed nothing (prefixes={prefixes})");
+            assert_eq!(
+                stored(&b.store, &id),
+                Some(untouched.clone()),
+                "[{n}] a refused PATCH changed nothing (prefixes={prefixes})"
+            );
         }
     }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn deleg_grant_yours_anon_self_refused_cases() {
+    crate::tests::test_support::run_async_cases!(
+        deleg_grant_not_yours,
+        deleg_grant_anon,
+        deleg_grant_self_actor,
+        deleg_prefixes_refused,
+    );
 }
 
 /// D1: a STORED grant carrying `prefixes` (after a downgrade or a
@@ -711,7 +845,6 @@ async fn deleg_prefixes_refused() {
 /// not live. Kills the liveness check's `prefixes` clause on every grants route.
 /// (The exchange and authentication legs are tested with those surfaces;
 /// firing relies on the shared actor-binding check.)
-#[tokio::test(flavor = "multi_thread")]
 async fn stored_prefixes_grant_is_not_live() {
     for b in backends() {
         let n = b.name;
@@ -727,11 +860,11 @@ async fn stored_prefixes_grant_is_not_live() {
             b.store.put_grant(r).expect("put");
         }
 
-        expect(call(&st, "GET", &format!("/v1/tokens/grants/{}", control.id), Some(&at), None).await, StatusCode::OK);
-        let list = expect(call(&st, "GET", "/v1/tokens/grants", Some(&at), None).await, StatusCode::OK);
+        expect(call(&st, "GET", &format!("/act/tokens/grants/{}", control.id), Some(&at), None).await, StatusCode::OK);
+        let list = expect(call(&st, "GET", "/act/tokens/grants", Some(&at), None).await, StatusCode::OK);
         assert_eq!(list_ids(&list.json), vec![control.id.clone()], "[{n}] only the prefix-free grant is listed");
         for dead in [&with_list, &with_empty] {
-            let uri = format!("/v1/tokens/grants/{}", dead.id);
+            let uri = format!("/act/tokens/grants/{}", dead.id);
             expect(call(&st, "GET", &uri, Some(&at), None).await, StatusCode::NOT_FOUND);
             expect(call(&st, "PATCH", &uri, Some(&at), Some(json!({"read_only": false}))).await, StatusCode::NOT_FOUND);
             assert_eq!(stored(&b.store, &dead.id).as_ref(), Some(dead), "[{n}] a PATCH never edits a not-live grant");
@@ -751,13 +884,15 @@ async fn stored_prefixes_grant_is_not_live() {
 /// re-captures too). Nothing of the actor joins it. Observed in the store, since
 /// it is never on the wire. Kills: no capture, capture from the wrong source,
 /// merge instead of replace, no re-capture on a PATCH that changes no authority.
-#[tokio::test(flavor = "multi_thread")]
 async fn deleg_snapshot_is_captured_and_recaptured() {
     for b in backends() {
         let n = b.name;
         let st = state_on(b.store.clone());
         let (alice, bob) = (uniq("alice"), uniq("bob"));
-        let wide = token_with(&alice, json!({"roles": ["user", "admin"], "groups": ["eng", "oncall"], "scope": "read write", "dept": "eng"}));
+        let wide = token_with(
+            &alice,
+            json!({"roles": ["user", "admin"], "groups": ["eng", "oncall"], "scope": "read write", "dept": "eng"}),
+        );
         let g = create(&st, &wide, &bob, json!({})).await;
         let id = g["id"].as_str().unwrap().to_string();
 
@@ -766,12 +901,16 @@ async fn deleg_snapshot_is_captured_and_recaptured() {
         assert_eq!(s.groups, vec!["eng", "oncall"], "[{n}]");
         assert_eq!(s.scopes, vec!["read", "write"], "[{n}]");
         assert_eq!(s.claims.get("dept").map(String::as_str), Some("eng"), "[{n}]");
-        assert!(!s.roles.iter().chain(&s.groups).any(|x| x.contains("bob")), "[{n}] nothing of the actor joins the snapshot");
+        assert!(
+            !s.roles.iter().chain(&s.groups).any(|x| x.contains("bob")),
+            "[{n}] nothing of the actor joins the snapshot"
+        );
 
         // A label-only PATCH from a NARROWER credential re-captures (replaces).
         let narrow = token_with(&alice, json!({"roles": ["user"], "groups": [], "scope": "read"}));
         expect(
-            call(&st, "PATCH", &format!("/v1/tokens/grants/{id}"), Some(&narrow), Some(json!({"label": "again"}))).await,
+            call(&st, "PATCH", &format!("/act/tokens/grants/{id}"), Some(&narrow), Some(json!({"label": "again"})))
+                .await,
             StatusCode::OK,
         );
         let s = stored(&b.store, &id).expect("stored").snapshot;
@@ -786,7 +925,6 @@ async fn deleg_snapshot_is_captured_and_recaptured() {
 /// A record with a `secret_hash` and a snapshot full of sentinels is served by
 /// GET, list and PATCH with neither key nor value present. Kills a handler that
 /// serialises the stored record wholesale.
-#[tokio::test(flavor = "multi_thread")]
 async fn deleg_stored_secrets_never_reach_the_wire() {
     for b in backends() {
         let n = b.name;
@@ -802,9 +940,9 @@ async fn deleg_stored_secrets_never_reach_the_wire() {
             claims: [("k".to_string(), "SENTINEL-CLAIM".to_string())].into(),
         };
         b.store.put_grant(&r).expect("put");
-        let uri = format!("/v1/tokens/grants/{}", r.id);
+        let uri = format!("/act/tokens/grants/{}", r.id);
         let got = expect(call(&st, "GET", &uri, Some(&at), None).await, StatusCode::OK);
-        let list = expect(call(&st, "GET", "/v1/tokens/grants", Some(&at), None).await, StatusCode::OK);
+        let list = expect(call(&st, "GET", "/act/tokens/grants", Some(&at), None).await, StatusCode::OK);
         // PATCH re-captures the snapshot from alice's token; the SENTINELs are gone from the store
         // but a handler that echoed the stored record before the update would still leak them.
         let patched = expect(call(&st, "PATCH", &uri, Some(&at), Some(json!({"label": "p"}))).await, StatusCode::OK);
@@ -822,7 +960,6 @@ async fn deleg_stored_secrets_never_reach_the_wire() {
 /// D7/D2: a path-scoped sub-token is `403` `delegation-bound` on every grants
 /// route, and cannot create or change anything. Kills the sub-token refusal on
 /// each route (the sub-token's own `deny_unscoped` is not on this path).
-#[tokio::test(flavor = "multi_thread")]
 async fn deleg_subtoken_caller_is_refused_on_the_grants_api() {
     for b in backends() {
         let n = b.name;
@@ -834,24 +971,38 @@ async fn deleg_subtoken_caller_is_refused_on_the_grants_api() {
         let before = stored(&b.store, &id).expect("stored");
 
         let obj = uniq("ws");
-        let put = send(crate::grants::test_router(&st), "PUT", &format!("/v1/{obj}"), Some(&at), Some(json!({"name": "x"}))).await;
+        let put =
+            send(crate::grants::test_router(&st), "PUT", &format!("/act/{obj}"), Some(&at), Some(json!({"name": "x"})))
+                .await;
         assert_eq!(put.status, StatusCode::CREATED, "{}", put.text);
-        let m = send(crate::grants::test_router(&st), "POST", "/v1/tokens/sub", Some(&at), Some(json!({"prefix": obj}))).await;
+        let m =
+            send(crate::grants::test_router(&st), "POST", "/act/tokens/sub", Some(&at), Some(json!({"prefix": obj})))
+                .await;
         assert_eq!(m.status, StatusCode::OK, "{}", m.text);
         let sub = m.json["token"].as_str().expect("sub-token").to_string();
 
         for (method, uri, body) in [
-            ("POST", "/v1/tokens/grants".to_string(), Some(json!({"actor": bob}))),
-            ("GET", "/v1/tokens/grants".to_string(), None),
-            ("GET", format!("/v1/tokens/grants/{id}"), None),
-            ("PATCH", format!("/v1/tokens/grants/{id}"), Some(json!({"read_only": false}))),
-            ("DELETE", format!("/v1/tokens/grants/{id}"), None),
+            ("POST", "/act/tokens/grants".to_string(), Some(json!({"actor": bob}))),
+            ("GET", "/act/tokens/grants".to_string(), None),
+            ("GET", format!("/act/tokens/grants/{id}"), None),
+            ("PATCH", format!("/act/tokens/grants/{id}"), Some(json!({"read_only": false}))),
+            ("DELETE", format!("/act/tokens/grants/{id}"), None),
         ] {
             let r = expect(call(&st, method, &uri, Some(&sub), body).await, StatusCode::FORBIDDEN);
             assert_eq!(code(&r), "delegation-bound", "[{n}] {method} {uri}: {}", r.text);
         }
         assert_eq!(stored(&b.store, &id), Some(before), "[{n}] the sub-token changed nothing");
     }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn stored_prefixes_grant_captured_secrets_caller_cases() {
+    crate::tests::test_support::run_async_cases!(
+        stored_prefixes_grant_is_not_live,
+        deleg_snapshot_is_captured_and_recaptured,
+        deleg_stored_secrets_never_reach_the_wire,
+        deleg_subtoken_caller_is_refused_on_the_grants_api,
+    );
 }
 
 /// DELEG-ACTOR-NO-MINT (grants-API legs; its sub-token leg is conformance-only
@@ -861,7 +1012,6 @@ async fn deleg_subtoken_caller_is_refused_on_the_grants_api() {
 /// the grant is gone, expired, or carries `prefixes` (not live), its actor mints
 /// again. Kills: the actor check on POST, on PATCH, its over-reach onto
 /// GET/DELETE, and its liveness clause (revoked / expired / prefixes).
-#[tokio::test(flavor = "multi_thread")]
 async fn deleg_actor_of_a_live_grant_cannot_mint_or_renew() {
     for b in backends() {
         let n = b.name;
@@ -877,24 +1027,38 @@ async fn deleg_actor_of_a_live_grant_cannot_mint_or_renew() {
         // D7 binds an actor only once it has EXCHANGED the grant (E1).
         mark_exchanged(&b.store, &ag_id);
 
-        let r = expect(call(&st, "POST", "/v1/tokens/grants", Some(&bt), Some(json!({"actor": carol}))).await, StatusCode::FORBIDDEN);
-        assert_eq!(code(&r), "delegation-bound", "[{n}] {}", r.text);
         let r = expect(
-            call(&st, "PATCH", &format!("/v1/tokens/grants/{mine_id}"), Some(&bt), Some(json!({"read_only": false}))).await,
+            call(&st, "POST", "/act/tokens/grants", Some(&bt), Some(json!({"actor": carol}))).await,
             StatusCode::FORBIDDEN,
         );
         assert_eq!(code(&r), "delegation-bound", "[{n}] {}", r.text);
-        assert_eq!(stored(&b.store, &mine_id).map(|g| g.read_only), Some(true), "[{n}] the refused PATCH changed nothing");
+        let r = expect(
+            call(&st, "PATCH", &format!("/act/tokens/grants/{mine_id}"), Some(&bt), Some(json!({"read_only": false})))
+                .await,
+            StatusCode::FORBIDDEN,
+        );
+        assert_eq!(code(&r), "delegation-bound", "[{n}] {}", r.text);
+        assert_eq!(
+            stored(&b.store, &mine_id).map(|g| g.read_only),
+            Some(true),
+            "[{n}] the refused PATCH changed nothing"
+        );
 
-        expect(call(&st, "GET", "/v1/tokens/grants", Some(&bt), None).await, StatusCode::OK);
-        expect(call(&st, "GET", &format!("/v1/tokens/grants/{mine_id}"), Some(&bt), None).await, StatusCode::OK);
+        expect(call(&st, "GET", "/act/tokens/grants", Some(&bt), None).await, StatusCode::OK);
+        expect(call(&st, "GET", &format!("/act/tokens/grants/{mine_id}"), Some(&bt), None).await, StatusCode::OK);
         // The stranger mints normally.
         create(&st, &token(&stranger), &carol, json!({})).await;
         // Revoking is always allowed.
-        expect(call(&st, "DELETE", &format!("/v1/tokens/grants/{mine_id}"), Some(&bt), None).await, StatusCode::NO_CONTENT);
+        expect(
+            call(&st, "DELETE", &format!("/act/tokens/grants/{mine_id}"), Some(&bt), None).await,
+            StatusCode::NO_CONTENT,
+        );
 
         // Alice revokes: bob is no longer an actor of a live grant.
-        expect(call(&st, "DELETE", &format!("/v1/tokens/grants/{ag_id}"), Some(&token(&alice)), None).await, StatusCode::NO_CONTENT);
+        expect(
+            call(&st, "DELETE", &format!("/act/tokens/grants/{ag_id}"), Some(&token(&alice)), None).await,
+            StatusCode::NO_CONTENT,
+        );
         create(&st, &bt, &carol, json!({})).await;
 
         // Expired and prefixes-carrying grants are not live, so they do not bind their actor.
@@ -924,7 +1088,6 @@ async fn deleg_actor_of_a_live_grant_cannot_mint_or_renew() {
 /// whatever the method, and creates nothing. Kills any route registered live on
 /// the ordinary router in PR 1 (and keeps the `404` honest after the implementer
 /// wires the test constructor).
-#[tokio::test(flavor = "multi_thread")]
 async fn pr1_every_grants_route_is_404_on_the_ordinary_router() {
     for b in backends() {
         let n = b.name;
@@ -936,14 +1099,19 @@ async fn pr1_every_grants_route_is_404_on_the_ordinary_router() {
         let id = &live.id;
         for tok in [Some(at.as_str()), None] {
             for (method, uri, body) in [
-                ("POST", "/v1/tokens/grants".to_string(), Some(json!({"actor": bob}))),
-                ("GET", "/v1/tokens/grants".to_string(), None),
-                ("GET", format!("/v1/tokens/grants/{id}"), None),
-                ("PATCH", format!("/v1/tokens/grants/{id}"), Some(json!({"read_only": false}))),
-                ("DELETE", format!("/v1/tokens/grants/{id}"), None),
+                ("POST", "/act/tokens/grants".to_string(), Some(json!({"actor": bob}))),
+                ("GET", "/act/tokens/grants".to_string(), None),
+                ("GET", format!("/act/tokens/grants/{id}"), None),
+                ("PATCH", format!("/act/tokens/grants/{id}"), Some(json!({"read_only": false}))),
+                ("DELETE", format!("/act/tokens/grants/{id}"), None),
             ] {
                 let r = send(crate::build_router(st.clone(), Vec::new()), method, &uri, tok, body).await;
-                assert_eq!(r.status, StatusCode::NOT_FOUND, "[{n}] PR 1: {method} {uri} must be 404 on the ordinary router: {}", r.text);
+                assert_eq!(
+                    r.status,
+                    StatusCode::NOT_FOUND,
+                    "[{n}] PR 1: {method} {uri} must be 404 on the ordinary router: {}",
+                    r.text
+                );
             }
         }
         if let Ok(all) = b.store.grants() {
@@ -961,7 +1129,6 @@ async fn pr1_every_grants_route_is_404_on_the_ordinary_router() {
 /// ordinary bearer on the same route is served. Kills a verifier that
 /// recognises delegated tokens early, or that ignores the `aud` marker and so
 /// would serve the token as alice's ordinary bearer.
-#[tokio::test(flavor = "multi_thread")]
 async fn pr1_a_delegated_token_is_401_on_the_ordinary_router() {
     for b in backends() {
         let n = b.name;
@@ -975,10 +1142,18 @@ async fn pr1_a_delegated_token_is_401_on_the_ordinary_router() {
         mark_exchanged(&b.store, &live.id);
         let at = token(&alice);
         let obj = uniq("ws");
-        let put = send(crate::build_router(st.clone(), Vec::new()), "PUT", &format!("/v1/{obj}"), Some(&at), Some(json!({"name": "x"}))).await;
+        let put = send(
+            crate::build_router(st.clone(), Vec::new()),
+            "PUT",
+            &format!("/act/{obj}"),
+            Some(&at),
+            Some(json!({"name": "x"})),
+        )
+        .await;
         assert_eq!(put.status, StatusCode::CREATED, "{}", put.text);
 
-        let control = send(crate::build_router(st.clone(), Vec::new()), "GET", &format!("/v1/{obj}"), Some(&at), None).await;
+        let control =
+            send(crate::build_router(st.clone(), Vec::new()), "GET", &format!("/act/{obj}"), Some(&at), None).await;
         assert_eq!(control.status, StatusCode::OK, "[{n}] control: the ordinary bearer is served: {}", control.text);
 
         for aud in [json!("restact-delegated"), json!(["other", "restact-delegated"])] {
@@ -990,12 +1165,30 @@ async fn pr1_a_delegated_token_is_401_on_the_ordinary_router() {
                 SECRET,
             );
             for method in ["GET", "HEAD"] {
-                let r = send(crate::build_router(st.clone(), Vec::new()), method, &format!("/v1/{obj}"), Some(&delegated), None).await;
-                assert_eq!(r.status, StatusCode::UNAUTHORIZED, "[{n}] PR 1: a delegated token (aud={aud}) is refused 401, never served as alice: {}", r.text);
+                let r = send(
+                    crate::build_router(st.clone(), Vec::new()),
+                    method,
+                    &format!("/act/{obj}"),
+                    Some(&delegated),
+                    None,
+                )
+                .await;
+                assert_eq!(
+                    r.status,
+                    StatusCode::UNAUTHORIZED,
+                    "[{n}] PR 1: a delegated token (aud={aud}) is refused 401, never served as alice: {}",
+                    r.text
+                );
                 // Positive control: the very same token IS recognised, as alice, by a
                 // router assembled with the grants routes live.
-                let live_r = send(crate::grants::test_router(&st), method, &format!("/v1/{obj}"), Some(&delegated), None).await;
-                assert_eq!(live_r.status, StatusCode::OK, "[{n}] D4 control: recognised on the live router (aud={aud}): {}", live_r.text);
+                let live_r =
+                    send(crate::grants::test_router(&st), method, &format!("/act/{obj}"), Some(&delegated), None).await;
+                assert_eq!(
+                    live_r.status,
+                    StatusCode::OK,
+                    "[{n}] D4 control: recognised on the live router (aud={aud}): {}",
+                    live_r.text
+                );
             }
         }
     }
@@ -1010,7 +1203,6 @@ async fn pr1_a_delegated_token_is_401_on_the_ordinary_router() {
 /// store layer (deterministic): read, delete, conditional write. On every
 /// backend the conditional write reports "absent" and recreates nothing; and on
 /// a present grant it updates in place.
-#[test]
 fn b1_record_exchange_never_resurrects_a_deleted_grant_on_every_backend() {
     for b in backends() {
         let n = b.name;
@@ -1022,16 +1214,17 @@ fn b1_record_exchange_never_resurrects_a_deleted_grant_on_every_backend() {
         // ...the racing DELETE (the revocation)...
         b.store.delete_grant(&r.id).unwrap_or_else(|e| panic!("[{n}] delete: {e}"));
         // ...and the exchange's write.
-        let wrote = b
-            .store
-            .record_exchange(&r.id, now_unix(), None)
-            .unwrap_or_else(|e| panic!("[{n}] record_exchange: {e}"));
+        let wrote =
+            b.store.record_exchange(&r.id, now_unix(), None).unwrap_or_else(|e| panic!("[{n}] record_exchange: {e}"));
         assert!(wrote.is_none(), "[{n}] a write that lost the race to a DELETE must report absent");
         assert!(stored(&b.store, &r.id).is_none(), "[{n}] a revoked grant must stay revoked");
 
         // A present grant is updated in place.
         b.store.put_grant(&r).unwrap_or_else(|e| panic!("[{n}] re-put: {e}"));
-        assert!(b.store.record_exchange(&r.id, now_unix(), None).unwrap_or_else(|e| panic!("[{n}] {e}")).is_some(), "[{n}]");
+        assert!(
+            b.store.record_exchange(&r.id, now_unix(), None).unwrap_or_else(|e| panic!("[{n}] {e}")).is_some(),
+            "[{n}]"
+        );
         let g = stored(&b.store, &r.id).expect("present");
         assert!(g.last_used_at.is_some() && g.exchanged_at.is_some(), "[{n}] updated in place");
         b.store.delete_grant(&r.id).ok();
@@ -1040,7 +1233,6 @@ fn b1_record_exchange_never_resurrects_a_deleted_grant_on_every_backend() {
 
 /// I1: creating a grant lazily removes the subject's EXPIRED records, bounded
 /// per write, never another subject's, never a live one, never the new one.
-#[test]
 fn i1_create_prunes_only_the_subjects_expired_records_bounded_on_every_backend() {
     for b in backends() {
         let n = b.name;
@@ -1063,13 +1255,21 @@ fn i1_create_prunes_only_the_subjects_expired_records_bounded_on_every_backend()
 
         // Bounded: only 2 of the 5 dead go.
         let fresh = rec(&alice, &uniq("bob"));
-        let removed = b.store.create_grant_record(&fresh, now, 2, 200).unwrap_or_else(|e| panic!("[{n}] {e}")).expect("under the cap");
+        let removed = b
+            .store
+            .create_grant_record(&fresh, now, 2, 200)
+            .unwrap_or_else(|e| panic!("[{n}] {e}"))
+            .expect("under the cap");
         assert_eq!(removed, 2, "[{n}] the per-write bound is honoured");
         let left_dead = dead.iter().filter(|id| stored(&b.store, id).is_some()).count();
         assert_eq!(left_dead, 3, "[{n}] exactly the bound is pruned");
         // Unbounded enough: the rest go on the next write.
         let fresh2 = rec(&alice, &uniq("bob"));
-        let removed = b.store.create_grant_record(&fresh2, now, 50, 200).unwrap_or_else(|e| panic!("[{n}] {e}")).expect("under the cap");
+        let removed = b
+            .store
+            .create_grant_record(&fresh2, now, 50, 200)
+            .unwrap_or_else(|e| panic!("[{n}] {e}"))
+            .expect("under the cap");
         assert_eq!(removed, 3, "[{n}]");
         assert!(dead.iter().all(|id| stored(&b.store, id).is_none()), "[{n}] all dead gone");
         for keep in [&live.id, &fresh.id, &fresh2.id, &others_dead.id] {
@@ -1081,8 +1281,16 @@ fn i1_create_prunes_only_the_subjects_expired_records_bounded_on_every_backend()
     }
 }
 
+#[test]
+fn grant_store_round_exchange_prunes_cases() {
+    crate::tests::test_support::run_cases!(
+        grant_store_round_trips_a_record_on_every_backend,
+        b1_record_exchange_never_resurrects_a_deleted_grant_on_every_backend,
+        i1_create_prunes_only_the_subjects_expired_records_bounded_on_every_backend,
+    );
+}
+
 /// I1 over HTTP: a POST removes the caller's expired records.
-#[tokio::test(flavor = "multi_thread")]
 async fn i1_post_removes_expired_records_over_http() {
     for b in backends() {
         let n = b.name;
@@ -1097,11 +1305,20 @@ async fn i1_post_removes_expired_records_over_http() {
     }
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn deleg_actor_live_grants_delegated_removes_cases() {
+    crate::tests::test_support::run_async_cases!(
+        deleg_actor_of_a_live_grant_cannot_mint_or_renew,
+        pr1_every_grants_route_is_404_on_the_ordinary_router,
+        pr1_a_delegated_token_is_401_on_the_ordinary_router,
+        i1_post_removes_expired_records_over_http,
+    );
+}
+
 /// S2: the reserved namespace holds on the ORDINARY router after percent
 /// decoding: no object may be created at `tokens/grants`, beneath it, or at
 /// `tokens/exchange`, however the path is spelled. The refusal is the same 404
 /// the dark routes give. A neighbour (`tokens/grantsx`) is NOT reserved.
-#[tokio::test(flavor = "multi_thread")]
 async fn s2_reserved_namespace_refuses_writes_on_the_ordinary_router() {
     for b in backends().into_iter().filter(|b| b.name != "postgres") {
         let n = b.name;
@@ -1117,24 +1334,38 @@ async fn s2_reserved_namespace_refuses_writes_on_the_ordinary_router() {
             "tokens/%65xchange/x",
         ] {
             for method in ["PUT", "POST", "PATCH", "DELETE"] {
-                let r = send(crate::build_router(st.clone(), Vec::new()), method, &format!("/v1/{p}"), Some(&at), Some(json!({"name": "x"}))).await;
-                assert_eq!(r.status, StatusCode::NOT_FOUND, "[{n}] {method} /v1/{p} must be 404: {}", r.text);
+                let r = send(
+                    crate::build_router(st.clone(), Vec::new()),
+                    method,
+                    &format!("/act/{p}"),
+                    Some(&at),
+                    Some(json!({"name": "x"})),
+                )
+                .await;
+                assert_eq!(r.status, StatusCode::NOT_FOUND, "[{n}] {method} /act/{p} must be 404: {}", r.text);
             }
-            let r = send(crate::build_router(st.clone(), Vec::new()), "GET", &format!("/v1/{p}"), Some(&at), None).await;
-            assert_eq!(r.status, StatusCode::NOT_FOUND, "[{n}] nothing exists at /v1/{p}: {}", r.text);
+            let r =
+                send(crate::build_router(st.clone(), Vec::new()), "GET", &format!("/act/{p}"), Some(&at), None).await;
+            assert_eq!(r.status, StatusCode::NOT_FOUND, "[{n}] nothing exists at /act/{p}: {}", r.text);
         }
-        let ok = send(crate::build_router(st.clone(), Vec::new()), "PUT", "/v1/tokens/grantsx", Some(&at), Some(json!({"name": "x"}))).await;
+        let ok = send(
+            crate::build_router(st.clone(), Vec::new()),
+            "PUT",
+            "/act/tokens/grantsx",
+            Some(&at),
+            Some(json!({"name": "x"})),
+        )
+        .await;
         assert_eq!(ok.status, StatusCode::CREATED, "[{n}] a neighbouring name is not reserved: {}", ok.text);
     }
 }
 
 /// M1: the fallback 405 on a live route carries `no-store` too.
-#[tokio::test(flavor = "multi_thread")]
 async fn m1_fallback_405_on_live_routes_is_no_store() {
     let b = backends().into_iter().next().expect("a backend");
     let st = state_on(b.store.clone());
     let at = token(&uniq("alice"));
-    for uri in ["/v1/tokens/grants", "/v1/tokens/grants/abc"] {
+    for uri in ["/act/tokens/grants", "/act/tokens/grants/abc"] {
         let r = send(crate::grants::test_router(&st), "PUT", uri, Some(&at), Some(json!({}))).await;
         assert_eq!(r.status, StatusCode::METHOD_NOT_ALLOWED, "{uri}");
         let cc = r.headers.get(header::CACHE_CONTROL).and_then(|v| v.to_str().ok()).unwrap_or("");
@@ -1143,7 +1374,6 @@ async fn m1_fallback_405_on_live_routes_is_no_store() {
 }
 
 /// M3: `GrantRecord`'s `Debug` never prints the snapshot or the secret hash.
-#[test]
 fn m3_grant_record_debug_redacts_secrets() {
     let mut r = rec("alice", "bob");
     r.secret_hash = Some("SECRETHASHVALUE".into());
@@ -1165,16 +1395,17 @@ fn m3_grant_record_debug_redacts_secrets() {
 /// a concurrent DELETE just revoked), and creation goes through
 /// `create_grant_record`. The racing interleaving itself is pinned at the store
 /// layer above; this pins that the handler uses it.
-#[test]
 fn b1_handlers_never_upsert_a_grant() {
     let src = include_str!("../grants.rs");
-    assert!(!src.contains(".put_grant("), "grants.rs must not upsert: use the field-scoped updates / create_grant_record");
+    assert!(
+        !src.contains(".put_grant("),
+        "grants.rs must not upsert: use the field-scoped updates / create_grant_record"
+    );
     assert!(src.contains(".patch_grant_fields("), "PATCH must write only its own fields, conditionally");
     assert!(!src.contains("update_grant_if_present"), "no whole-record read-modify-write exists (N3, X1)");
     assert!(src.contains(".record_exchange("), "the exchange must write only its own fields, conditionally (X1)");
     assert!(src.contains(".create_grant_record("), "POST must create (and prune) through the store");
 }
-
 
 // =========================================================================
 // E1 (D7 binds an actor only once it has exchanged)
@@ -1184,7 +1415,6 @@ fn b1_handlers_never_upsert_a_grant() {
 /// still creates, renews and revokes its own grants. Once it has exchanged the
 /// grant it is bound (403 delegation-bound on POST and PATCH), and revocation or
 /// expiry of that grant releases it. `exchanged_at` is never on the wire.
-#[tokio::test(flavor = "multi_thread")]
 async fn e1_named_but_unexchanged_actor_is_not_bound_exchanged_is() {
     for b in backends() {
         let n = b.name;
@@ -1198,25 +1428,32 @@ async fn e1_named_but_unexchanged_actor_is_not_bound_exchanged_is() {
         let mine = create(&st, &bt, &carol, json!({})).await;
         let mine_id = mine["id"].as_str().unwrap().to_string();
         let r = expect(
-            call(&st, "PATCH", &format!("/v1/tokens/grants/{mine_id}"), Some(&bt), Some(json!({"label": "ok"}))).await,
+            call(&st, "PATCH", &format!("/act/tokens/grants/{mine_id}"), Some(&bt), Some(json!({"label": "ok"}))).await,
             StatusCode::OK,
         );
         assert!(!r.text.contains("exchanged"), "[{n}] exchanged_at is never on the wire: {}", r.text);
 
         // Bob exchanges alice's grant: now bound.
         mark_exchanged(&b.store, &ag_id);
-        let r = expect(call(&st, "POST", "/v1/tokens/grants", Some(&bt), Some(json!({"actor": carol}))).await, StatusCode::FORBIDDEN);
-        assert_eq!(code(&r), "delegation-bound", "[{n}] {}", r.text);
         let r = expect(
-            call(&st, "PATCH", &format!("/v1/tokens/grants/{mine_id}"), Some(&bt), Some(json!({"label": "no"}))).await,
+            call(&st, "POST", "/act/tokens/grants", Some(&bt), Some(json!({"actor": carol}))).await,
             StatusCode::FORBIDDEN,
         );
         assert_eq!(code(&r), "delegation-bound", "[{n}] {}", r.text);
-        let got = expect(call(&st, "GET", &format!("/v1/tokens/grants/{ag_id}"), Some(&at), None).await, StatusCode::OK);
+        let r = expect(
+            call(&st, "PATCH", &format!("/act/tokens/grants/{mine_id}"), Some(&bt), Some(json!({"label": "no"}))).await,
+            StatusCode::FORBIDDEN,
+        );
+        assert_eq!(code(&r), "delegation-bound", "[{n}] {}", r.text);
+        let got =
+            expect(call(&st, "GET", &format!("/act/tokens/grants/{ag_id}"), Some(&at), None).await, StatusCode::OK);
         assert!(!got.text.contains("exchanged"), "[{n}] the subject does not see exchanged_at either: {}", got.text);
 
         // Alice revokes: released.
-        expect(call(&st, "DELETE", &format!("/v1/tokens/grants/{ag_id}"), Some(&at), None).await, StatusCode::NO_CONTENT);
+        expect(
+            call(&st, "DELETE", &format!("/act/tokens/grants/{ag_id}"), Some(&at), None).await,
+            StatusCode::NO_CONTENT,
+        );
         create(&st, &bt, &carol, json!({})).await;
 
         // An exchanged but EXPIRED grant does not bind either.
@@ -1230,9 +1467,17 @@ async fn e1_named_but_unexchanged_actor_is_not_bound_exchanged_is() {
     }
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn s2_reserved_namespace_live_unexchanged_cases() {
+    crate::tests::test_support::run_async_cases!(
+        s2_reserved_namespace_refuses_writes_on_the_ordinary_router,
+        m1_fallback_405_on_live_routes_is_no_store,
+        e1_named_but_unexchanged_actor_is_not_bound_exchanged_is,
+    );
+}
+
 /// E1 shared predicate: only a LIVE, EXCHANGED grant binds its actor. The
 /// sub-token refusal calls the same function.
-#[test]
 fn e1_the_shared_predicate_needs_live_and_exchanged() {
     for b in backends() {
         let n = b.name;
@@ -1240,7 +1485,7 @@ fn e1_the_shared_predicate_needs_live_and_exchanged() {
         let now = now_unix();
         let named = rec(&alice, &bob);
         b.store.put_grant(&named).unwrap();
-        assert!(!crate::grants::is_bound_actor(b.store.as_ref(), &bob, now).unwrap(), "[{n}] named only");
+        assert!(crate::grants::binding_grants(b.store.as_ref(), &bob, now).unwrap().is_empty(), "[{n}] named only");
         // Each layer is pinned on its own: the record predicate and the store lookup.
         assert!(!named.binds_its_actor(now), "[{n}] record predicate: live but unexchanged");
         assert!(
@@ -1251,16 +1496,33 @@ fn e1_the_shared_predicate_needs_live_and_exchanged() {
         let mut x = named.clone();
         x.exchanged_at = Some(now);
         b.store.put_grant(&x).unwrap();
-        assert!(crate::grants::is_bound_actor(b.store.as_ref(), &bob, now).unwrap(), "[{n}] live and exchanged");
-        assert!(!crate::grants::is_bound_actor(b.store.as_ref(), &bob, x.expires_at + 1).unwrap(), "[{n}] expired releases");
+        assert!(
+            !crate::grants::binding_grants(b.store.as_ref(), &bob, now).unwrap().is_empty(),
+            "[{n}] live and exchanged"
+        );
+        assert!(
+            crate::grants::binding_grants(b.store.as_ref(), &bob, x.expires_at + 1).unwrap().is_empty(),
+            "[{n}] expired releases"
+        );
         b.store.delete_grant(&named.id).unwrap();
-        assert!(!crate::grants::is_bound_actor(b.store.as_ref(), &bob, now).unwrap(), "[{n}] revoked releases");
+        assert!(
+            crate::grants::binding_grants(b.store.as_ref(), &bob, now).unwrap().is_empty(),
+            "[{n}] revoked releases"
+        );
     }
+}
+
+#[test]
+fn m3_grant_record_upsert_shared_cases() {
+    crate::tests::test_support::run_cases!(
+        m3_grant_record_debug_redacts_secrets,
+        b1_handlers_never_upsert_a_grant,
+        e1_the_shared_predicate_needs_live_and_exchanged,
+    );
 }
 
 /// E1: `exchanged_at` is set once and never cleared: a PATCH that read the grant
 /// before the exchange keeps the stored value, on every backend.
-#[test]
 fn e1_patch_never_clears_exchanged_at() {
     for b in backends() {
         let n = b.name;
@@ -1294,7 +1556,6 @@ fn e1_patch_never_clears_exchanged_at() {
 
 /// M4: the per-subject live cap is enforced inside the store's creating write
 /// (atomically), on every backend; a refused write stores nothing.
-#[test]
 fn m4_cap_is_enforced_atomically_in_the_store_on_every_backend() {
     for b in backends() {
         let n = b.name;
@@ -1319,7 +1580,6 @@ fn m4_cap_is_enforced_atomically_in_the_store_on_every_backend() {
     }
 }
 
-
 // =========================================================================
 // Fix round 3: N3 (PATCH writes only its own fields)
 // =========================================================================
@@ -1329,7 +1589,6 @@ fn m4_cap_is_enforced_atomically_in_the_store_on_every_backend() {
 /// them back. `patch_grant_fields` touches only `read_only`, `expires_at`,
 /// `label` and `snapshot`, on every backend; it refuses a missing, expired or
 /// not-the-subject's grant and writes nothing.
-#[test]
 fn n3_patch_writes_only_its_own_fields_and_never_resurrects() {
     for b in backends() {
         let n = b.name;
@@ -1352,14 +1611,242 @@ fn n3_patch_writes_only_its_own_fields_and_never_resurrects() {
         let out = b.store.patch_grant_fields(&r.id, &alice, now, &patch).unwrap().expect("patched");
         assert_eq!(out.label.as_deref(), Some("late"), "[{n}]");
         let g = stored(&b.store, &r.id).unwrap();
-        assert!(!g.read_only && g.expires_at == r.expires_at + 5 && g.label.as_deref() == Some("late"), "[{n}] own fields applied");
+        assert!(
+            !g.read_only && g.expires_at == r.expires_at + 5 && g.label.as_deref() == Some("late"),
+            "[{n}] own fields applied"
+        );
         assert_eq!(g.secret_hash.as_deref(), Some("rotated-hash"), "[{n}] a PATCH must not undo a secret rotation");
         assert!(g.last_used_at.is_some() && g.exchanged_at.is_some(), "[{n}] exchange fields survive a PATCH");
         // Not the subject's, expired, and absent: None, nothing written.
         assert!(b.store.patch_grant_fields(&r.id, "mallory", now, &patch).unwrap().is_none(), "[{n}] not yours");
-        assert!(b.store.patch_grant_fields(&r.id, &alice, g.expires_at + 1, &patch).unwrap().is_none(), "[{n}] expired");
+        assert!(
+            b.store.patch_grant_fields(&r.id, &alice, g.expires_at + 1, &patch).unwrap().is_none(),
+            "[{n}] expired"
+        );
         b.store.delete_grant(&r.id).unwrap();
         assert!(b.store.patch_grant_fields(&r.id, &alice, now, &patch).unwrap().is_none(), "[{n}] revoked");
         assert!(stored(&b.store, &r.id).is_none(), "[{n}] never resurrected");
     }
+}
+
+// =========================================================================
+// `restact_bound_by`: the actor's refusal names the grants that bind it
+// =========================================================================
+
+/// The host's documented bound on `restact_bound_by` entries.
+const BOUND_BY_MAX: usize = 16;
+
+/// An exchanged, live grant of `subject` naming `actor`, expiring at `expires_at`.
+fn put_bound(store: &Arc<dyn Store>, subject: &str, actor: &str, id: &str, expires_at: u64) {
+    let mut g = rec(subject, actor);
+    g.id = id.to_string();
+    g.expires_at = expires_at;
+    g.exchanged_at = Some(now_unix());
+    store.put_grant(&g).expect("put grant");
+}
+
+/// An object `tok` owns, so its sub-token mint is refused only for being bound.
+async fn own_object(st: &Arc<AppState>, tok: &str) -> String {
+    let obj = uniq("ws");
+    let r = call(st, "PUT", &format!("/act/{obj}"), Some(tok), Some(json!({"name": "x"}))).await;
+    assert_eq!(r.status, StatusCode::CREATED, "{}", r.text);
+    obj
+}
+
+/// The three requests the actor refusal answers: grants POST and PATCH, and the sub-token mint.
+/// Each is `403` `delegation-bound`, `no-store`, with the same `restact_bound_by`, which is returned.
+async fn bound_by(st: &Arc<AppState>, tok: &str, patch_id: &str, obj: &str, n: &str) -> Vec<Value> {
+    let mut seen: Option<Value> = None;
+    for (method, uri, body) in [
+        ("POST", "/act/tokens/grants".to_string(), json!({"actor": uniq("someone")})),
+        ("PATCH", format!("/act/tokens/grants/{patch_id}"), json!({"label": "x"})),
+        ("POST", "/act/tokens/sub".to_string(), json!({"prefix": obj})),
+    ] {
+        let r = expect(call(st, method, &uri, Some(tok), Some(body)).await, StatusCode::FORBIDDEN);
+        assert_eq!(code(&r), "delegation-bound", "[{n}] {method} {uri}: {}", r.text);
+        let list = r.json["restact_bound_by"].clone();
+        assert!(list.is_array(), "[{n}] {method} {uri}: restact_bound_by must be an array: {}", r.text);
+        if let Some(first) = &seen {
+            assert_eq!(&list, first, "[{n}] {method} {uri}: every surface names the same grants");
+        }
+        seen = Some(list);
+    }
+    seen.and_then(|v| v.as_array().cloned()).expect("three refusals")
+}
+
+fn entry(id: &str, expires_at: u64) -> Value {
+    json!({"id": id, "expires_at": expires_at})
+}
+
+async fn bound_by_names_the_one_grant_with_exactly_id_and_expiry() {
+    for b in backends() {
+        let n = b.name;
+        let st = state_on(b.store.clone());
+        let (alice, bob, carol) = (uniq("alice"), uniq("bob"), uniq("carol"));
+        let bt = token(&bob);
+        let obj = own_object(&st, &bt).await;
+        let mine = create(&st, &bt, &carol, json!({})).await["id"].as_str().unwrap().to_string();
+        let ag = create(&st, &token(&alice), &bob, json!({"label": "private-label"})).await;
+        let ag_id = ag["id"].as_str().unwrap().to_string();
+        mark_exchanged(&b.store, &ag_id);
+
+        let list = bound_by(&st, &bt, &mine, &obj, n).await;
+        // Equality over the whole object: no subject, actor, label or read_only.
+        assert_eq!(list, vec![entry(&ag_id, ag["expires_at"].as_u64().unwrap())], "[{n}]");
+
+        // The subject revokes: the caller is free.
+        expect(
+            call(&st, "DELETE", &format!("/act/tokens/grants/{ag_id}"), Some(&token(&alice)), None).await,
+            StatusCode::NO_CONTENT,
+        );
+        create(&st, &bt, &carol, json!({})).await;
+        let m = call(&st, "POST", "/act/tokens/sub", Some(&bt), Some(json!({"prefix": obj}))).await;
+        assert_eq!(m.status, StatusCode::OK, "[{n}] {}", m.text);
+    }
+}
+
+async fn bound_by_is_ordered_latest_expiry_first_then_id() {
+    for b in backends() {
+        let n = b.name;
+        let st = state_on(b.store.clone());
+        let bob = uniq("bob");
+        let bt = token(&bob);
+        let obj = own_object(&st, &bt).await;
+        let tag = uniq("g");
+        let now = now_unix();
+        // Stored in an order that is neither the expected one nor its reverse.
+        for (suffix, ttl) in [("b", 200), ("d", 100), ("a", 100), ("c", 300)] {
+            put_bound(&b.store, &uniq("alice"), &bob, &format!("{tag}-{suffix}"), now + 3600 + ttl);
+        }
+        let list = bound_by(&st, &bt, "no-such-grant", &obj, n).await;
+        let want: Vec<Value> = [("c", 300), ("b", 200), ("a", 100), ("d", 100)]
+            .iter()
+            .map(|(s, ttl)| entry(&format!("{tag}-{s}"), now + 3600 + ttl))
+            .collect();
+        assert_eq!(list, want, "[{n}]");
+    }
+}
+
+async fn bound_by_holds_at_most_sixteen_latest_entries() {
+    for b in backends() {
+        let n = b.name;
+        let st = state_on(b.store.clone());
+        let bob = uniq("bob");
+        let bt = token(&bob);
+        let obj = own_object(&st, &bt).await;
+        let tag = uniq("g");
+        let base = now_unix() + 3600;
+        let id = |i: usize| format!("{tag}-{i:02}");
+        // Expiry rises with id, against the stores' id order, so a cut made before the sort keeps the
+        // wrong ones. 00 and 01 tie at the cut, so the id decides which one stays.
+        let expiry = |i: usize| base + 100 * i.max(1) as u64;
+        for i in (0..=BOUND_BY_MAX).rev() {
+            put_bound(&b.store, &uniq("alice"), &bob, &id(i), expiry(i));
+        }
+        let list = bound_by(&st, &bt, "no-such-grant", &obj, n).await;
+        let want: Vec<Value> = (2..=BOUND_BY_MAX).rev().chain([0]).map(|i| entry(&id(i), expiry(i))).collect();
+        assert_eq!(list, want, "[{n}] {} live grants", BOUND_BY_MAX + 1);
+    }
+}
+
+/// Every store returns grants in id order, so the tie-break needs rows that are not.
+fn bound_by_ties_are_broken_by_id_whatever_order_the_rows_come_in() {
+    let expires_at = now_unix() + 3600;
+    let rows = ["c", "a", "d", "b"].map(|id| {
+        let mut g = rec("alice", "bob");
+        g.id = id.to_string();
+        g.expires_at = expires_at;
+        g
+    });
+    let got = serde_json::to_value(crate::grants::bound_by_entries(rows.to_vec())).expect("serialize");
+    let want: Vec<Value> = ["a", "b", "c", "d"].iter().map(|id| entry(id, expires_at)).collect();
+    assert_eq!(got, Value::Array(want));
+}
+
+#[test]
+fn bound_by_order_cases() {
+    crate::tests::test_support::run_cases!(bound_by_ties_are_broken_by_id_whatever_order_the_rows_come_in);
+}
+
+async fn bound_by_lists_only_the_callers_own_exchanged_live_grants() {
+    for b in backends() {
+        let n = b.name;
+        let st = state_on(b.store.clone());
+        let (alice, bob, dave) = (uniq("alice"), uniq("bob"), uniq("dave"));
+        let bt = token(&bob);
+        let obj = own_object(&st, &bt).await;
+        let now = now_unix();
+        let binding = uniq("g-binding");
+        put_bound(&b.store, &alice, &bob, &binding, now + 3600);
+
+        let named = rec(&alice, &bob); // not exchanged
+        let mut expired = rec(&alice, &bob);
+        expired.created_at = now - 7200;
+        expired.expires_at = now - 10;
+        expired.exchanged_at = Some(now - 3600);
+        let mut prefixed = rec(&alice, &bob);
+        prefixed.prefixes = Some(json!(["ws/1"]));
+        prefixed.exchanged_at = Some(now);
+        let mut as_subject = rec(&bob, &dave); // bob is the subject
+        as_subject.exchanged_at = Some(now);
+        let mut others = rec(&alice, &dave); // another actor's
+        others.exchanged_at = Some(now);
+        let mut revoked = rec(&alice, &bob);
+        revoked.exchanged_at = Some(now);
+        for g in [&named, &expired, &prefixed, &as_subject, &others, &revoked] {
+            b.store.put_grant(g).expect("put");
+        }
+        b.store.delete_grant(&revoked.id).expect("revoke");
+
+        let list = bound_by(&st, &bt, &as_subject.id, &obj, n).await;
+        assert_eq!(list, vec![entry(&binding, now + 3600)], "[{n}]");
+    }
+}
+
+/// A PATCH on a grant the actor does not own answers the same refusal, and never names that grant.
+async fn bound_by_on_a_patch_of_anothers_grant_never_names_it() {
+    for b in backends() {
+        let n = b.name;
+        let st = state_on(b.store.clone());
+        let (alice, bob, eve, frank) = (uniq("alice"), uniq("bob"), uniq("eve"), uniq("frank"));
+        let ag = create(&st, &token(&alice), &bob, json!({})).await;
+        let ag_id = ag["id"].as_str().unwrap().to_string();
+        mark_exchanged(&b.store, &ag_id);
+        let theirs = create(&st, &token(&eve), &frank, json!({})).await["id"].as_str().unwrap().to_string();
+        mark_exchanged(&b.store, &theirs);
+
+        let uri = format!("/act/tokens/grants/{theirs}");
+        let r = expect(
+            call(&st, "PATCH", &uri, Some(&token(&bob)), Some(json!({"read_only": false}))).await,
+            StatusCode::FORBIDDEN,
+        );
+        assert_eq!(code(&r), "delegation-bound", "[{n}] {}", r.text);
+        assert_eq!(
+            r.json["restact_bound_by"],
+            json!([entry(&ag_id, ag["expires_at"].as_u64().unwrap())]),
+            "[{n}] {}",
+            r.text
+        );
+        assert!(!r.text.contains(&theirs), "[{n}] another's grant id is on the wire: {}", r.text);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn bound_by_actor_refusal_cases() {
+    crate::tests::test_support::run_async_cases!(
+        bound_by_names_the_one_grant_with_exactly_id_and_expiry,
+        bound_by_is_ordered_latest_expiry_first_then_id,
+        bound_by_holds_at_most_sixteen_latest_entries,
+        bound_by_lists_only_the_callers_own_exchanged_live_grants,
+        bound_by_on_a_patch_of_anothers_grant_never_names_it,
+    );
+}
+
+#[test]
+fn e1_patch_clears_enforced_writes_cases() {
+    crate::tests::test_support::run_cases!(
+        e1_patch_never_clears_exchanged_at,
+        m4_cap_is_enforced_atomically_in_the_store_on_every_backend,
+        n3_patch_writes_only_its_own_fields_and_never_resurrects,
+    );
 }

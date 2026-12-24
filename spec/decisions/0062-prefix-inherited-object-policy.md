@@ -9,7 +9,11 @@ summary: >-
 ---
 # ADR-0062 — Prefix-inherited object policy: tree-governed authorization
 
+Amended by [ADR-0200](0200-nested-anchor-policy-managed-by-anchor-above.md): a descendant that is itself a governing anchor is managed by the anchor above it, like any other descendant.
+
 Amended by [ADR-0158](0158-sse-replay-authorization-floor.md): deleting a marked anchor records a replay tombstone, and is refused `503` when it cannot.
+
+Amended by [ADR-0199](0199-deleting-a-governing-anchor.md): deleting a marked anchor needs the authority a `$policy` write needs, and is refused `409` `governing-anchor` while a stored descendant takes its policy from it.
 
 - Feature token: `object-policy-inheritance`
 - Env flag: `RESTACT_POLICY_INHERITANCE=1` (off by default)
@@ -48,7 +52,8 @@ The surfaces split by what a caller can still learn:
   read, or an unresolvable governing policy), never the denial's `404`/`403` and never a `2xx`.
 - Listing and query keep omitting a row whose governance cannot be resolved (`200`), as they
   already omit any row the caller cannot read.
-- Value inheritance treats an unreadable ancestor as holding no value.
+- Value inheritance answers `503` when an ancestor it must read cannot be read. It never treats that
+  ancestor as holding no value.
 
 With the feature off there is no ancestor walk, so only the own-`$policy` half applies.
 
@@ -167,7 +172,7 @@ serializes byte-identically to the pre-ADR shape.
 `ExecCtx::policy_inheritance` (read once from env, so the isolation worker resolves identically),
 `nearest_marked_anchor` / `effective_object_policy` / `object_read_allowed` / `check_creation_gate` /
 `authorize_policy_write`; every object-level gate routes through them. Coverage:
-`scripts/policy-inheritance-test.sh` (both backends, process isolation, flag-off leg).
+`scripts/cas-test.sh` (both backends, process isolation, flag-off leg).
 
 ## Channel reach
 
@@ -177,6 +182,17 @@ capability). Nothing on the management plane.
 ## Residual risk
 
 Prefix squatting on open first-writer-owns hosts (above).
+
+**A fault above an object can show that it exists.** While an ancestor's record cannot be read, or
+its `$policy` is malformed, a stored object that takes its policy from above answers `503` to every
+caller, as "Fail-closed resolution" requires. An empty path, and an object whose own `$policy`
+refuses the caller, still answer `404`. A caller who may not read the object can therefore learn
+that something is stored at that path, and nothing about its content, owner or policy. A verb's
+`get` and `get-at` differ the other way round: an empty path below an ancestor that cannot be read
+fails `unavailable`, and an object whose own `$policy` refuses the caller reads as no value. This is
+accepted. Hiding it would take an ancestor walk on every refusal, up to one store read per level on
+an ordinary `404`, and answering `404` would tell rightful readers that their object is gone. The
+difference ends when the record is repaired or the store answers again.
 
 ## References
 

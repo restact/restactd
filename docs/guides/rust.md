@@ -6,7 +6,7 @@ This guide builds two verbs: a function that turns text into a URL slug, and an 
 
 ## Prerequisites
 
-- A checkout of the restactd repository: the SDK is not published to crates.io, so a verb depends on it by path.
+- A [restactd checkout](https://github.com/restact/restactd). The examples use its `sdk/rust` directory as a local Cargo dependency. Replace `/path/to/restactd` with your checkout’s path.
 - Rust 1.88 or newer with the `wasm32-wasip2` target: `rustup target add wasm32-wasip2`. The repository's [Install](../start/install.md) page covers the pinned toolchain.
 - A running restactd (`localhost:8080` below).
 
@@ -75,7 +75,7 @@ This guide builds two verbs: a function that turns text into a URL slug, and an 
    ```sh
    curl -gX POST -H 'Content-Type: application/wasm' \
      --data-binary @target/wasm32-wasip2/release/slug.wasm \
-     'localhost:8080/v1/modules?verb=text:slug&kind=function'
+     'localhost:8080/act/modules?verb=text:slug&kind=function'
    ```
 
    The `201` response lists the component's imports, which are the capabilities it can reach. This one imports only `rest-act:plugin/host` (logging) beside the WASI base.
@@ -83,7 +83,7 @@ This guide builds two verbs: a function that turns text into a URL slug, and an 
 5. Call it.
 
    ```sh
-   curl -g -G --data-urlencode 'input=Hello, REST:ACT World!' localhost:8080/v1/text:slug
+   curl -g -G --data-urlencode 'input=Hello, REST:ACT World!' localhost:8080/act/text:slug
    ```
 
    ```text
@@ -93,7 +93,7 @@ This guide builds two verbs: a function that turns text into a URL slug, and an 
    An empty input returns the error the verb built, with the HTTP status the host maps it to:
 
    ```sh
-   curl -g 'localhost:8080/v1/text:slug?input=%20'
+   curl -g 'localhost:8080/act/text:slug?input=%20'
    ```
 
    ```json
@@ -113,6 +113,8 @@ The SDK's features decide which world, and so which host capabilities, the compo
 | `object` | `log`, object data (`restact_sdk::object`), caller identity (`restact_sdk::caller`) |
 | `compose`, `object` | all of the above |
 | `event` | everything in `object`, plus `restact_sdk::publish`; implies `object` |
+
+The `json` feature adds no capability. With `object` it gives `TryFrom` conversions between `PropertyValue` and `serde_json::Value`, so a verb can read and write typed values without handling the JSON text itself.
 
 Keep the verb crate a leaf in its dependency graph. Cargo unifies features across a build, so a dependency that turned on `compose` would widen your verb's world.
 
@@ -153,10 +155,10 @@ export_verb!(Hits);
 ```sh
 curl -gX POST -H 'Content-Type: application/wasm' \
   --data-binary @target/wasm32-wasip2/release/hits.wasm \
-  'localhost:8080/v1/modules?verb=pages/%7Bid%7D:hit&kind=action'
-curl -gX POST localhost:8080/v1/pages/about:hit
-curl -gX POST localhost:8080/v1/pages/about:hit
-curl localhost:8080/v1/pages/about
+  'localhost:8080/act/modules?verb=pages/%7Bid%7D:hit&kind=action'
+curl -gX POST localhost:8080/act/pages/about:hit
+curl -gX POST localhost:8080/act/pages/about:hit
+curl localhost:8080/act/pages/about
 ```
 
 ```text
@@ -165,7 +167,7 @@ pages/about: 2 hits, last by anonymous
 {"hits":2,"last":"anonymous"}
 ```
 
-With authentication configured, `last` holds the caller's subject as a verb reads it: an opaque pairwise identifier by default (`caller::subject_kind()` returns `caller::SubjectForm::Pairwise`, or `Real` on a host that discloses). To store the caller's real subject, call `object::set_subject(name)` or `object::set_subject_at(path, name)`; an anonymous caller is refused, and so is a caller whose credential lacks the `identity:disclose` scope on a host with pairwise subjects. Both need a host that advertises `object-set-subject`, and `caller::subject_kind` needs `identity-subject-kind`; a verb built against an older SDK has no way to call them. The `object` module also has `get_at`, `set_at`, `set_at_if`, `remove`, `remove_at`, `shape`, `shape_at`, `query` and `path`, `get_bytes` for binary values, and `set_bytes` and `set_bytes_at` to write them (they need the host feature `object-binary-write`); see [Store and query object data](object-data.md). Reads and writes are checked against the caller's permissions, and `object::set` fails with `forbidden` where the caller could not write.
+With authentication configured, `last` holds the caller's subject as a verb reads it: an opaque pairwise identifier by default (`caller::subject_kind()` returns `caller::SubjectForm::Pairwise`, or `Real` on a host that discloses). To store the caller's real subject, call `object::set_subject(name)` or `object::set_subject_at(path, name)`; an anonymous caller is refused, and so is a caller whose credential lacks the `identity:disclose` scope on a host with pairwise subjects. Both need a host that advertises `object-set-subject`, and `caller::subject_kind` needs `identity-subject-kind`; a verb built against an older SDK has no way to call them. The `object` module also has `get_at`, `set_at`, `set_at_if`, `remove`, `remove_at`, `delete` and `delete_at` (host feature `object-delete`), `shape`, `shape_at`, `query` and `path`, `get_bytes` for binary values, `set_bytes` and `set_bytes_at` to write them, and `remove_bytes` and `remove_bytes_at` to remove them (they need the host feature `object-binary-write`); see [Store and query object data](object-data.md). Reads and writes are checked against the caller's permissions, and `object::set` fails with `forbidden` where the caller could not write.
 
 ## Compose another verb
 
@@ -198,12 +200,12 @@ cd examples/summarize-sdk  && cargo build --release --target wasm32-wasip2 && cd
 
 curl -gX POST -H 'Content-Type: application/wasm' \
   --data-binary @examples/word-count-sdk/target/wasm32-wasip2/release/word_count_sdk.wasm \
-  'localhost:8080/v1/modules?verb=wcsdk:count&kind=function&exec=public'
+  'localhost:8080/act/modules?verb=wcsdk:count&kind=function&exec=public'
 curl -gX POST -H 'Content-Type: application/wasm' \
   --data-binary @examples/summarize-sdk/target/wasm32-wasip2/release/summarize_sdk.wasm \
-  'localhost:8080/v1/modules?verb=wcsdk:summarize&kind=action&calls=wcsdk:count'
+  'localhost:8080/act/modules?verb=wcsdk:summarize&kind=action&calls=wcsdk:count'
 
-curl -gX POST --data-binary 'one two three four' localhost:8080/v1/wcsdk:summarize
+curl -gX POST --data-binary 'one two three four' localhost:8080/act/wcsdk:summarize
 ```
 
 ```text

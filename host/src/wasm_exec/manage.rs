@@ -6,13 +6,232 @@
 //! registered script languages) and the per-tenant quota shims.
 
 use super::*;
+use crate::executors::{DeclarationOverlap, OverlapKind, PropsWrite, RefusedName};
 use crate::http_verb::webhook::account::CostAccount;
+use crate::policy::Decision;
+use crate::registry::Declaration;
+use std::collections::{HashMap, HashSet};
+
+/// The entries of `props` under each name, in their order.
+fn by_name(props: &[PropertyDefRecord]) -> HashMap<&str, Vec<&PropertyDefRecord>> {
+    let mut found: HashMap<_, Vec<_>> = HashMap::new();
+    for p in props {
+        found.entry(p.name.as_str()).or_default().push(p);
+    }
+    found
+}
+
+/// What `entries` declare, with the defaults applied, so two spellings of one rule compare equal.
+fn declared_as(entries: Option<&Vec<&PropertyDefRecord>>) -> Vec<serde_json::Value> {
+    let entries = entries.into_iter().flatten();
+    entries.map(|p| serde_json::json!(PropertyDefRecord::from_def(&p.to_def()))).collect()
+}
+
+/// The names `props` declares `shared`.
+fn shared_names(props: &[PropertyDefRecord]) -> HashSet<&str> {
+    props.iter().filter(|p| PropScope::from_str(&p.scope) == PropScope::Shared).map(|p| p.name.as_str()).collect()
+}
+
+/// `other` as it stands against the verb whose `shared` names are `own_shared`.
+fn overlap_of(other: Declaration, own_shared: &HashSet<&str>) -> DeclarationOverlap {
+    let kind = if other.deeper {
+        OverlapKind::Deeper
+    } else if !other.shared && own_shared.contains(other.name.as_str()) {
+        OverlapKind::InstanceOverShared
+    } else {
+        OverlapKind::SameLevel
+    };
+    DeclarationOverlap { name: other.name, kind, route: other.route, policy: other.policy }
+}
 
 /// The bytes and options a rollback deploys.
 struct RollbackPlan {
     bytes: Vec<u8>,
     want_wasm: bool,
     opts: DeployOptions,
+}
+
+/// What a `PUT :verb/code` writes.
+pub enum CodeTarget {
+    /// The verb stored at the route.
+    Edit,
+    /// The saver's own definition, from the one the route inherits (ADR-0215).
+    Override(InheritedDefinition),
+    Nothing,
+}
+
+/// The definition a route inherits, taken once and passed by value from the checks to the commit (ADR-0215).
+pub struct InheritedDefinition {
+    route: String,
+    dv: Arc<DeployedVerb>,
+}
+
+/// What the saver of an override brings to it; none of it comes from the inherited definition.
+pub struct OverrideWrite {
+    pub owner: String,
+    /// `None` for a wasm component, else the source's media type.
+    pub media_type: Option<String>,
+    /// The host's per-verb limit ceiling now, which the kept limits are clamped to.
+    pub ceiling: Limits,
+    pub deployed_by: Option<String>,
+    pub via: Option<crate::store::DelegatedWrite>,
+}
+
+/// What an override stored.
+pub struct Overridden {
+    pub info: DeployInfo,
+    pub kind: VerbKind,
+    pub grants: DeclaredGrants,
+    pub http: Option<crate::http_verb::HttpDecl>,
+    pub produces: Option<String>,
+    pub fuel: u64,
+}
+
+impl InheritedDefinition {
+    pub(crate) fn new(route: &str, dv: Arc<DeployedVerb>) -> Self {
+        InheritedDefinition { route: route.to_string(), dv }
+    }
+
+    pub fn policy(&self) -> &Policy {
+        &self.dv.policy
+    }
+
+    /// The authority the inherited verb has that a copy of it cannot be given; `None` when it has none.
+    pub fn special_authority(&self) -> Option<String> {
+        let mut why = owner_only_reasons(
+            is_lifecycle_hook(split_route(&self.route).1),
+            self.dv.runs_as_owner,
+            self.dv.http.as_ref().is_some_and(|h| h.verify.is_some()),
+            self.dv.invoker_grant,
+        );
+        // Every grant is named, so a new capability stops the build until someone decides.
+        let DeclaredGrants { compose: _, data: _, event, llm, held: _, settled: _ } = self.dv.declared.carried();
+        if event {
+            why.push("is granted event");
+        }
+        if llm {
+            why.push("is granted llm");
+        }
+        if self.dv.native.is_some() {
+            why.push("is provided by the server");
+        }
+        (!why.is_empty()).then(|| why.join(", "))
+    }
+}
+
+/// Why a verb's code is its owner's alone to change: a lifecycle hook (ADR-0109 D6 c), `runs_as=owner`
+/// (ADR-0060 D3), a verify-gated receiver (ADR-0161 D22) or an invoker grant (ADR-0084).
+pub(crate) fn owner_only_reasons(hook: bool, runs_as_owner: bool, verify: bool, invoker: bool) -> Vec<&'static str> {
+    [
+        (hook, "is a lifecycle hook"),
+        (runs_as_owner, "runs as its owner"),
+        (verify, "is verify-gated"),
+        (invoker, "is granted invoker"),
+    ]
+    .into_iter()
+    .filter_map(|(on, why)| on.then_some(why))
+    .collect()
+}
+
+/// The options a copy of an inherited definition is stored with: what grants authority is the saver's or off, what
+/// declares the verb's shape is kept. Every field is named, with no `..`, so a new one stops the build.
+pub(crate) fn override_options(dv: &DeployedVerb, copy: &OverrideWrite) -> DeployOptions {
+    let DeployedVerb {
+        sha256: _,
+        kind,
+        limits,
+        imports: _,
+        allowed_calls,
+        action_calls: _,
+        call_owners: _,
+        policy,
+        granted_compose: _,
+        granted_data: _,
+        granted_event: _,
+        granted_llm: _,
+        declared,
+        http,
+        source_media_type: _,
+        source_sha256: _,
+        produces,
+        description,
+        requires,
+        schemas,
+        data_properties: _,
+        runs_as_owner: _,
+        invoker_grant: _,
+        elevated: _,
+        paused: _,
+        owner_authored: _,
+        code_writer: _,
+        code_fault: _,
+        native: _,
+    } = dv;
+    let Policy { owner: _, read, execute, write: _ } = policy;
+    let DeclaredGrants { compose, data, event: _, llm: _, held: _, settled: _ } = declared.carried();
+    let http = http.as_ref().map(|h| {
+        let crate::http_verb::HttpDecl {
+            request_headers,
+            request_query,
+            request_query_any,
+            produces,
+            redirects,
+            verify: _,
+        } = h;
+        crate::http_verb::HttpDecl {
+            request_headers: request_headers.clone(),
+            request_query: request_query.clone(),
+            request_query_any: *request_query_any,
+            produces: produces.clone(),
+            redirects: *redirects,
+            verify: None,
+        }
+    });
+    DeployOptions {
+        kind: *kind,
+        limits: limits.clamped_to(&copy.ceiling),
+        allowed_calls: allowed_calls.clone(),
+        source_media_type: copy.media_type.clone().unwrap_or_else(|| "application/wasm".to_string()),
+        policy: Policy {
+            owner: copy.owner.clone(),
+            read: read.clone(),
+            execute: execute.clone(),
+            write: vec![crate::policy::Subject::Owner],
+        },
+        grant_compose: compose,
+        grant_data: data,
+        grant_event: false,
+        grant_llm: false,
+        produces: produces.clone(),
+        description: description.clone(),
+        requires: requires.clone(),
+        schemas: schemas.clone(),
+        runs_as_owner: false,
+        invoker_grant: false,
+        paused: false,
+        deployed_by: copy.deployed_by.clone(),
+        http,
+        stamp: crate::store::StampCtx {
+            via: copy.via.clone(),
+            rollback_of: None,
+            authored: crate::store::Authored::Deployment,
+        },
+    }
+}
+
+/// The route a definition at `def_path` is stored under.
+fn definition_route(def_path: &str, verb: &str) -> String {
+    if def_path.is_empty() {
+        format!(":{verb}")
+    } else {
+        format!("{def_path}:{verb}")
+    }
+}
+
+/// A stored-code read that failed for a reason a retry can clear; the store's text goes to the log only.
+fn code_read_fault(e: &std::io::Error) -> DeployError {
+    tracing::error!(target: crate::telemetry::facade::TARGET_MGMT, "a verb write could not read the stored code: {e}");
+    DeployError::Unavailable(STORE_FAULT_DETAIL.into(), Retry::Invited)
 }
 
 /// Why a rollback has no plan: the target is not (or no longer) in the history, or something else refused.
@@ -30,33 +249,132 @@ impl WasmtimeExecutor {
         self.ctx.registry.resolve(op, v).map(|dv| dv.policy.clone())
     }
 
+    /// What a `PUT :verb/code` at `route` writes. Decided from the stored record, since the registry holds
+    /// natives and can lag the store; `None` when the two disagree about the exact route.
+    pub fn code_target(&self, route: &str) -> std::io::Result<Option<CodeTarget>> {
+        let (op, v) = split_route(route);
+        let stored = self.store.deployment(&crate::registry::canonical_route(route))?.is_some();
+        Ok(match (stored, self.ctx.registry.resolve_exact(op, v).is_some()) {
+            (true, true) => Some(CodeTarget::Edit),
+            (false, false) => Some(
+                self.ctx
+                    .registry
+                    .resolve(op, v)
+                    .map_or(CodeTarget::Nothing, |dv| CodeTarget::Override(InheritedDefinition::new(route, dv))),
+            ),
+            _ => None,
+        })
+    }
+
+    /// [`Self::prepare_replace`] for an override.
+    pub fn prepare_override(
+        &self,
+        from: &InheritedDefinition,
+        copy: &OverrideWrite,
+        bytes: &[u8],
+    ) -> Option<PreparedReplace> {
+        let want_wasm = copy.media_type.is_none();
+        // A component compiles under the scheduler when a child does the work, never here.
+        if want_wasm && self.deploy_compiler().is_some() {
+            return None;
+        }
+        Some(self.prepare_for_replace(&from.route, bytes, want_wasm, &override_options(&from.dv, copy)))
+    }
+
+    /// Store the saver's own definition at the route `from` was inherited by. It is refused if a record is
+    /// already there.
+    pub fn commit_override(
+        &self,
+        from: &InheritedDefinition,
+        copy: &OverrideWrite,
+        bytes: &[u8],
+        hint: Option<PreparedReplace>,
+    ) -> std::result::Result<Overridden, DeployError> {
+        let opts = override_options(&from.dv, copy);
+        let prepared = self.prepared_or_fresh(&from.route, bytes, copy.media_type.is_none(), &opts, hint)?;
+        let grants = DeclaredGrants {
+            compose: opts.grant_compose,
+            data: opts.grant_data,
+            event: opts.grant_event,
+            llm: opts.grant_llm,
+            held: Default::default(),
+            settled: true,
+        };
+        let (kind, http, produces, fuel) = (opts.kind, opts.http.clone(), opts.produces.clone(), opts.limits.fuel);
+        #[cfg(test)]
+        self.ctx.seams.pass(crate::compile_cache::GateStage::OverrideCommit);
+        let held = Some(from.dv.declared.held);
+        let info = self.commit_deploy_with(&from.route, bytes, prepared, opts, EdgeKinds::Record, held)?;
+        Ok(Overridden { info, kind, grants, http, produces, fuel })
+    }
+
     /// The verb registered EXACTLY at `route` — no ancestor walk (ADR-0060 D1).
     pub fn verb_registration_at(&self, route: &str) -> Option<crate::executors::ExactRegistration> {
         let (op, v) = split_route(route);
         self.ctx.registry.resolve_exact(op, v).map(|dv| crate::executors::ExactRegistration {
             policy: dv.policy.clone(),
+            code_sha: dv.source_sha256.as_ref().unwrap_or(&dv.sha256).clone(),
             runs_as_owner: dv.runs_as_owner,
             invoker_grant: dv.invoker_grant,
             http: dv.http.clone(),
+            declared: dv.declared,
         })
     }
 
-    /// The resolved verb's component bytes + content hash (the `code` property).
-    pub fn verb_code(&self, route: &str) -> Option<(Vec<u8>, String)> {
+    /// Whether a `write` at `route` collides with a native verb (see [`crate::registry::Registry::native_conflict`]).
+    pub fn native_write_conflict(
+        &self,
+        route: &str,
+        write: crate::registry::NativeWrite,
+    ) -> Option<crate::registry::NativeConflict> {
         let (op, v) = split_route(route);
-        let dv = self.ctx.registry.resolve(op, v)?;
-        let bytes = crate::store::read_blob(&*self.store, &dv.sha256, crate::store::BlobClass::Component).ok().flatten()?;
-        Some((bytes, dv.sha256.clone()))
+        self.ctx.registry.native_conflict(op, v, write)
     }
 
-    /// The resolved verb's SOURCE representation (bytes, source hash, media type)
-    /// for a source-language verb (ADR-0024); `None` for a wasm verb.
-    pub fn verb_source(&self, route: &str) -> Option<(Vec<u8>, String, String)> {
+    #[cfg(test)]
+    pub fn verb_code(&self, route: &str) -> Option<(Vec<u8>, String)> {
+        self.try_verb_code(route).ok().flatten()
+    }
+
+    /// The resolved verb's component bytes + content hash (the `code` property), with a read fault a retry can
+    /// clear told apart from absent or damaged bytes.
+    pub fn try_verb_code(&self, route: &str) -> std::io::Result<Option<(Vec<u8>, String)>> {
         let (op, v) = split_route(route);
-        let dv = self.ctx.registry.resolve(op, v)?;
-        let src_sha = dv.source_sha256.clone()?;
-        let bytes = crate::store::read_blob(&*self.store, &src_sha, crate::store::BlobClass::Source).ok().flatten()?;
-        Some((bytes, src_sha, dv.source_media_type.clone()))
+        let Some(dv) = self.ctx.registry.resolve(op, v) else { return Ok(None) };
+        let bytes = self.stored_bytes(&dv.sha256, crate::store::BlobClass::Component)?;
+        Ok(bytes.map(|b| (b, dv.sha256.clone())))
+    }
+
+    /// A stored blob: `None` when absent or failing verification, `Err` for a fault a retry can clear.
+    fn stored_bytes(&self, sha256: &str, class: crate::store::BlobClass) -> std::io::Result<Option<Vec<u8>>> {
+        match crate::store::read_blob(&*self.store, sha256, class) {
+            Err(e) if crate::store::is_blob_integrity_fault(&e) => Ok(None),
+            read => read,
+        }
+    }
+
+    /// The stored bytes a policy write rebuilds the verb from.
+    fn rewrite_bytes(&self, sha256: &str, class: crate::store::BlobClass) -> Result<Vec<u8>, DeployError> {
+        match self.stored_bytes(sha256, class) {
+            Ok(Some(b)) => Ok(b),
+            Ok(None) => Err(DeployError::Unavailable(BLOB_MISSING_DETAIL.into(), Retry::Withheld)),
+            Err(e) => Err(code_read_fault(&e)),
+        }
+    }
+
+    #[cfg(test)]
+    pub fn verb_source(&self, route: &str) -> Option<(Vec<u8>, String, String)> {
+        self.try_verb_source(route).ok().flatten()
+    }
+
+    /// The resolved verb's SOURCE representation (bytes, source hash, media type) for a source-language verb
+    /// (ADR-0024); `None` for a wasm verb. Read faults as [`Self::try_verb_code`].
+    pub fn try_verb_source(&self, route: &str) -> std::io::Result<Option<(Vec<u8>, String, String)>> {
+        let (op, v) = split_route(route);
+        let Some(dv) = self.ctx.registry.resolve(op, v) else { return Ok(None) };
+        let Some(src_sha) = dv.source_sha256.clone() else { return Ok(None) };
+        let bytes = self.stored_bytes(&src_sha, crate::store::BlobClass::Source)?;
+        Ok(bytes.map(|b| (b, src_sha, dv.source_media_type.clone())))
     }
 
     /// The resolved verb's descriptor (the `meta` property).
@@ -75,14 +393,8 @@ impl WasmtimeExecutor {
         self.ctx.advertised.lock_safe().clone()
     }
 
-    /// ADR-0111 D4: whether the resolved verb is paused (false when it does not exist).
-    pub fn verb_paused(&self, route: &str) -> bool {
-        let (op, v) = split_route(route);
-        self.ctx.registry.resolve(op, v).is_some_and(|dv| dv.paused)
-    }
-
     /// The options a replacement of `dv`'s code is deployed with: everything the registration
-    /// carries is preserved, and only the code (and the stamp) change.
+    /// carries is preserved, and only the code, its media type and the stamp change.
     fn replace_options(
         dv: &DeployedVerb,
         source_media_type: String,
@@ -95,10 +407,10 @@ impl WasmtimeExecutor {
             allowed_calls: dv.allowed_calls.clone(),
             source_media_type,
             policy: dv.policy.clone(),
-            grant_compose: dv.granted_compose,
-            grant_data: dv.granted_data,
-            grant_event: dv.granted_event,
-            grant_llm: dv.granted_llm,
+            grant_compose: dv.declared.carried().compose,
+            grant_data: dv.declared.carried().data,
+            grant_event: dv.declared.carried().event,
+            grant_llm: dv.declared.carried().llm,
             produces: dv.produces.clone(),
             description: dv.description.clone(),
             requires: dv.requires.clone(),
@@ -113,7 +425,8 @@ impl WasmtimeExecutor {
     }
 
     /// Replace an existing verb's code, preserving its kind/limits/call-graph/
-    /// policy/grant. Returns None if the verb does not exist. `deployed_by`
+    /// policy/grant. Returns None without a registration at exactly `route`: an inherited
+    /// definition's owner and authority flags are never copied to another path. `deployed_by`
     /// (ADR-0089) is the identity performing THIS replace call — recorded only
     /// if the code actually changed (see `DeploymentRecord::apply_history`).
     /// `hint` is a [`Self::prepare_replace`] result computed ahead of the caller's locks;
@@ -127,12 +440,12 @@ impl WasmtimeExecutor {
         hint: Option<PreparedReplace>,
     ) -> Option<std::result::Result<DeployInfo, DeployError>> {
         let (op, v) = split_route(route);
-        let dv = self.ctx.registry.resolve(op, v)?;
+        let dv = self.ctx.registry.resolve_exact(op, v)?;
         let opts = Self::replace_options(
             &dv,
-            dv.source_media_type.clone(),
+            "application/wasm".to_string(),
             deployed_by,
-            crate::store::StampCtx { via, rollback_of: None },
+            crate::store::StampCtx { via, rollback_of: None, authored: crate::store::Authored::Code },
         );
         Some(self.deploy_hinted(route, wasm, true, opts, hint))
     }
@@ -150,12 +463,12 @@ impl WasmtimeExecutor {
         hint: Option<PreparedReplace>,
     ) -> Option<std::result::Result<DeployInfo, DeployError>> {
         let (op, v) = split_route(route);
-        let dv = self.ctx.registry.resolve(op, v)?;
+        let dv = self.ctx.registry.resolve_exact(op, v)?;
         let opts = Self::replace_options(
             &dv,
             media_type.to_string(),
             deployed_by,
-            crate::store::StampCtx { via, rollback_of: None },
+            crate::store::StampCtx { via, rollback_of: None, authored: crate::store::Authored::Code },
         );
         Some(self.deploy_hinted(route, source, false, opts, hint))
     }
@@ -175,19 +488,19 @@ impl WasmtimeExecutor {
 
     /// Compile a replacement of `route`'s code ahead of the locks that serialize it, so the
     /// slow half runs outside them. `media_type` is `None` for a wasm component, else the
-    /// source language. `None` when the verb does not exist.
+    /// source language. `None` without a registration at exactly `route`.
     pub fn prepare_replace(&self, route: &str, bytes: &[u8], media_type: Option<&str>) -> Option<PreparedReplace> {
         // A component compiles under the scheduler when a child does the work, never here.
         if media_type.is_none() && self.deploy_compiler().is_some() {
             return None;
         }
         let (op, v) = split_route(route);
-        let dv = self.ctx.registry.resolve(op, v)?;
+        let dv = self.ctx.registry.resolve_exact(op, v)?;
         let opts = Self::replace_options(
             &dv,
-            media_type.map_or_else(|| dv.source_media_type.clone(), str::to_string),
+            media_type.unwrap_or("application/wasm").to_string(),
             None,
-            crate::store::StampCtx { via: None, rollback_of: None },
+            crate::store::StampCtx { via: None, rollback_of: None, authored: crate::store::Authored::Code },
         );
         Some(self.prepare_for_replace(route, bytes, media_type.is_none(), &opts))
     }
@@ -228,7 +541,8 @@ impl WasmtimeExecutor {
 
     /// [`Self::set_policy`] with the component its plan compiled under the scheduler. With a plan the stored
     /// code is neither read nor compiled here: the carried component is checked against the record's digest,
-    /// and a mismatch is the write's race.
+    /// and a mismatch is the write's race. `None` when no definition is at exactly `route`: an inherited one is
+    /// never copied there (ADR-0215 D9).
     pub fn set_policy_hinted(
         &self,
         route: &str,
@@ -238,22 +552,20 @@ impl WasmtimeExecutor {
         hint: Option<PreparedReplace>,
     ) -> Option<std::result::Result<(), DeployError>> {
         let (op, v) = split_route(route);
-        let dv = self.ctx.registry.resolve(op, v)?;
+        let dv = self.ctx.registry.resolve_exact(op, v)?;
         // ADR-0111 D1: ownership is fixed; a policy replacement never changes
         // the verb's owner.
         if policy.owner != dv.policy.owner {
-            return Some(Err(DeployError::Conflict(
-                "a verb's owner cannot be changed (ownership is fixed)".into(),
-            )));
+            return Some(Err(DeployError::Conflict("a verb's owner cannot be changed (ownership is fixed)".into())));
         }
         // A source-backed verb's `sha256` is the SHARED runner — re-`deploy`ing
         // that blob as code would orphan the source and break invocation (the
         // runner expects a framed payload). Re-persist via deploy_source instead,
         // preserving the source binding while swapping the policy.
         if let Some(src_sha) = &dv.source_sha256 {
-            let source = match crate::store::read_blob(&*self.store, src_sha, crate::store::BlobClass::Source) {
-                Ok(Some(b)) => b,
-                _ => return Some(Err(DeployError::Io("source blob missing".into()))),
+            let source = match self.rewrite_bytes(src_sha, crate::store::BlobClass::Source) {
+                Ok(b) => b,
+                Err(e) => return Some(Err(e)),
             };
             // Bound to the runner this verb's record already names, so a verb on a
             // withdrawn tier stays manageable.
@@ -268,10 +580,10 @@ impl WasmtimeExecutor {
                         allowed_calls: dv.allowed_calls.clone(),
                         source_media_type: dv.source_media_type.clone(),
                         policy,
-                        grant_compose: dv.granted_compose,
-                        grant_data: dv.granted_data,
-                        grant_event: dv.granted_event,
-                        grant_llm: dv.granted_llm,
+                        grant_compose: dv.declared.carried().compose,
+                        grant_data: dv.declared.carried().data,
+                        grant_event: dv.declared.carried().event,
+                        grant_llm: dv.declared.carried().llm,
                         produces: dv.produces.clone(),
                         description: dv.description.clone(),
                         requires: dv.requires.clone(),
@@ -281,10 +593,14 @@ impl WasmtimeExecutor {
                         paused: dv.paused,
                         deployed_by,
                         http: dv.http.clone(),
-                        stamp: crate::store::StampCtx { via: via.clone(), rollback_of: None },
+                        stamp: crate::store::StampCtx {
+                            via: via.clone(),
+                            rollback_of: None,
+                            authored: crate::store::Authored::Nothing,
+                        },
                     },
                     Some(bound),
-                    EdgeKinds::Keep(dv.action_calls.clone()),
+                    EdgeKinds::Keep(dv.action_calls.clone(), dv.call_owners.clone()),
                 )
                 .map(|_| ()),
             );
@@ -295,10 +611,10 @@ impl WasmtimeExecutor {
             allowed_calls: dv.allowed_calls.clone(),
             source_media_type: dv.source_media_type.clone(),
             policy,
-            grant_compose: dv.granted_compose,
-            grant_data: dv.granted_data,
-            grant_event: dv.granted_event,
-            grant_llm: dv.granted_llm,
+            grant_compose: dv.declared.carried().compose,
+            grant_data: dv.declared.carried().data,
+            grant_event: dv.declared.carried().event,
+            grant_llm: dv.declared.carried().llm,
             produces: dv.produces.clone(),
             description: dv.description.clone(),
             requires: dv.requires.clone(),
@@ -308,7 +624,11 @@ impl WasmtimeExecutor {
             paused: dv.paused,
             deployed_by,
             http: dv.http.clone(),
-            stamp: crate::store::StampCtx { via: via.clone(), rollback_of: None },
+            stamp: crate::store::StampCtx {
+                via: via.clone(),
+                rollback_of: None,
+                authored: crate::store::Authored::Nothing,
+            },
         };
         // The plan found the record's own code gone. If the record is unchanged and a fresh read still shows the
         // bytes gone or failing verification, that is stored-code loss, which is ADR-0089 D7's 409 and never clears
@@ -331,24 +651,43 @@ impl WasmtimeExecutor {
                 Ok(p) => p,
                 Err(e) => return Some(Err(e)),
             };
-            return Some(self.commit_deploy_stored(route, &dv.sha256, prepared, opts, EdgeKinds::Keep(dv.action_calls.clone())).map(|_| ()));
+            return Some(
+                self.commit_deploy_stored(
+                    route,
+                    &dv.sha256,
+                    prepared,
+                    opts,
+                    EdgeKinds::Keep(dv.action_calls.clone(), dv.call_owners.clone()),
+                )
+                .map(|_| ()),
+            );
         }
-        let bytes = match crate::store::read_blob(&*self.store, &dv.sha256, crate::store::BlobClass::Component) {
-            Ok(Some(b)) => b,
-            _ => return Some(Err(DeployError::Io("code blob missing".into()))),
+        let bytes = match self.rewrite_bytes(&dv.sha256, crate::store::BlobClass::Component) {
+            Ok(b) => b,
+            Err(e) => return Some(Err(e)),
         };
         let prepared = match self.prepare_deploy(route, &bytes, true, &opts) {
             Ok(p) => p,
             Err(e) => return Some(Err(e)),
         };
-        Some(self.commit_deploy_with(route, &bytes, prepared, opts, EdgeKinds::Keep(dv.action_calls.clone())).map(|_| ()))
+        Some(
+            self.commit_deploy_with(
+                route,
+                &bytes,
+                prepared,
+                opts,
+                EdgeKinds::Keep(dv.action_calls.clone(), dv.call_owners.clone()),
+                None,
+            )
+            .map(|_| ()),
+        )
     }
 
     /// The digest of the stored code a policy write on `route` would re-validate, for the plan to compile or
     /// open by digest. `None` for a verb that is absent or source-backed (its policy write compiles nothing).
     pub(crate) fn plan_policy_digest(&self, route: &str) -> Option<crate::compile_cache::StoredDigest> {
         let (op, v) = split_route(route);
-        let dv = self.ctx.registry.resolve(op, v)?;
+        let dv = self.ctx.registry.resolve_exact(op, v)?;
         if dv.source_sha256.is_some() {
             return None;
         }
@@ -373,7 +712,7 @@ impl WasmtimeExecutor {
         let rec = match self.store.deployment(&crate::registry::canonical_route(route)) {
             Ok(Some(r)) => r,
             Ok(None) => return Ok(None),
-            Err(e) => return Err(DeployError::Io(e.to_string())),
+            Err(e) => return Err(DeployError::store(&e)),
         };
         let Some(entry) = rec.history.iter().find(|e| {
             e.sha256 == target_sha256
@@ -393,22 +732,22 @@ impl WasmtimeExecutor {
         crate::store::read_blob(&*self.store, &digest.hex(), crate::store::BlobClass::Component).ok().flatten()
     }
 
-    /// The full deployment record at EXACT `route` — current triple, owner,
-    /// attribution, and the bounded history ring (ADR-0089 D3). `None` if no
-    /// verb is deployed there. Never blob bytes.
-    pub fn verb_history(&self, route: &str) -> Option<DeploymentRecord> {
-        // `history` is a READ, like `code`/`meta`/`policy` GET: it resolves UP
-        // the ancestor walk to the EFFECTIVE (possibly inherited) definition —
-        // it does NOT create anything, so there is no shadow-on-write concern
-        // `replace_code`/`rollback` have. Before this fix, a concrete instance
-        // path of a wildcard verb (`widgets/7:poke`, defined only at
-        // `widgets/{id}:poke`) 404'd here — an exact string match against the
-        // store — while `GET :verb/code` 200'd (it resolves via the registry
-        // first). `resolve_defining_route` is the SAME helper `code` GET's
-        // MIN-10 `Content-Location` header uses, applied here to find the
-        // record to actually read (PR #71 security review item 7).
-        let defining = self.resolve_defining_route(route)?;
-        self.store.deployment(&crate::registry::canonical_route(&defining)).ok().flatten()
+    /// The full deployment record at EXACT `route` — current triple, owner, attribution, and the bounded
+    /// history ring (ADR-0089 D3), never blob bytes. `None` if no verb is deployed there; a failed record read
+    /// is an `Err`.
+    pub fn try_verb_history(&self, route: &str) -> std::io::Result<Option<DeploymentRecord>> {
+        // `history` is a read, like `code`/`meta`/`policy` GET: it resolves up the ancestor walk to the
+        // effective (possibly inherited) definition, the same one `code` GET's `Content-Location` names, so an
+        // instance path of a wildcard verb finds the record stored at the wildcard. A native is the definition at
+        // its own key and has no record: a stored record there is dormant and is not served under the native's policy.
+        let (object_path, verb) = split_route(route);
+        let Some((_, def_path)) =
+            self.ctx.registry.resolve_def(object_path, verb).filter(|(dv, _)| dv.native.is_none())
+        else {
+            return Ok(None);
+        };
+        let defining = definition_route(&def_path, verb);
+        self.store.deployment(&crate::registry::canonical_route(&defining))
     }
 
     /// Roll a verb back to a prior deployment named by its full hash triple —
@@ -432,7 +771,14 @@ impl WasmtimeExecutor {
         hint: Option<PreparedReplace>,
     ) -> Option<std::result::Result<DeployInfo, DeployError>> {
         let planned = hint.as_ref().is_some_and(PreparedReplace::planned);
-        let plan = match self.rollback_plan(route, target_sha256, target_source_sha256, target_source_media_type, deployed_by, via)? {
+        let plan = match self.rollback_plan(
+            route,
+            target_sha256,
+            target_source_sha256,
+            target_source_media_type,
+            deployed_by,
+            via,
+        )? {
             Ok(p) => p,
             // A planned rollback whose target left the history lost a race with another write; the retry
             // plans again. Without a plan this is the caller's stale echo, a 409 as ever.
@@ -468,7 +814,7 @@ impl WasmtimeExecutor {
         let rec = match self.store.deployment(&crate::registry::canonical_route(route)) {
             Ok(Some(r)) => r,
             Ok(None) => return None,
-            Err(e) => return Some(Err(PlanRefusal::Other(DeployError::Io(e.to_string())))),
+            Err(e) => return Some(Err(PlanRefusal::Other(DeployError::store(&e)))),
         };
         let target = match rec.history.iter().find(|e| {
             e.sha256 == target_sha256
@@ -479,15 +825,20 @@ impl WasmtimeExecutor {
             None => return Some(Err(PlanRefusal::NotInHistory)),
         };
         // ADR-0109 D6 c: a rollback re-applies the TARGET version's origin.
-        let stamp = crate::store::StampCtx { via, rollback_of: Some(target.delegation.version.clone()) };
+        let stamp = crate::store::StampCtx {
+            via,
+            rollback_of: Some(target.delegation.version.clone()),
+            authored: crate::store::Authored::Code,
+        };
         if let Some(src_sha) = &target.source_sha256 {
             // Source-language verb: re-run the source-deploy path against the
             // CURRENT runner for its media type — never resurrect the prior
             // runner blob (runners are host-integrity artifacts, re-registered
             // at startup; the semantic unit of a source verb is its source).
-            let source = match crate::store::read_blob(&*self.store, src_sha, crate::store::BlobClass::Source) {
+            let source = match self.stored_bytes(src_sha, crate::store::BlobClass::Source) {
                 Ok(Some(b)) => b,
-                _ => {
+                Err(e) => return Some(Err(PlanRefusal::Other(code_read_fault(&e)))),
+                Ok(None) => {
                     // ADR-0089 D7: after `/admin/reset` or checkpoint-restore, a
                     // history entry can legitimately name a blob that no longer
                     // exists — an EXPECTED post-reset state, not a server fault.
@@ -502,17 +853,17 @@ impl WasmtimeExecutor {
                     )))));
                 }
             };
-            let media_type =
-                target.source_media_type.clone().unwrap_or_else(|| dv.source_media_type.clone());
+            let media_type = target.source_media_type.clone().unwrap_or_else(|| dv.source_media_type.clone());
             let opts = Self::replace_options(&dv, media_type, deployed_by, stamp);
             Some(Ok(RollbackPlan { bytes: source, want_wasm: false, opts }))
         } else {
             // Wasm verb: rebind `code` to the prior blob. `read_blob` re-verifies
             // the content address on read, so a corrupted/missing blob fails
             // loud here rather than silently no-op'ing (ADR-0089 D7).
-            let bytes = match crate::store::read_blob(&*self.store, &target.sha256, crate::store::BlobClass::Component) {
+            let bytes = match self.stored_bytes(&target.sha256, crate::store::BlobClass::Component) {
                 Ok(Some(b)) => b,
-                _ => {
+                Err(e) => return Some(Err(PlanRefusal::Other(code_read_fault(&e)))),
+                Ok(None) => {
                     // See the source branch above: 409/`conflict`, not 500.
                     return Some(Err(PlanRefusal::Other(DeployError::Conflict(format!(
                         "rollback code blob '{}' is missing or failed content-address \
@@ -550,7 +901,7 @@ impl WasmtimeExecutor {
         // on any other layout), so that is the one row to delete.
         let canon = crate::registry::canonical_route(route);
         if let Err(e) = self.store.delete_deployment(&canon) {
-            return Some(Err(DeployError::Io(e.to_string())));
+            return Some(Err(DeployError::store(&e)));
         }
         let (_, gone) = self.ctx.registry.remove_exact_gone(op, v);
         self.ctx.drop_unreferenced(gone);
@@ -565,51 +916,52 @@ impl WasmtimeExecutor {
         self.ctx
             .registry
             .resolve(op, v)
-            .map(|dv| dv.data_properties.iter().map(PropertyDefRecord::from_def).collect())
+            .map(|dv| dv.data_properties.iter().map(|p| PropertyDefRecord::from_def(p)).collect())
     }
 
     /// Replace a verb's declared data properties (the `props` property), keeping
     /// its code/policy/etc. Re-persists the record and re-indexes. None if the
-    /// verb does not exist. The sibling-declaration check lives here, inside the caller's `props:`
-    /// lock: over the whole registry on a single-node coordinator; on a multi-node one over the
-    /// native verbs (identical on every node, never stored) plus the siblings the shared store holds,
-    /// since the registry may lag a peer (`registry::stored_property_conflict`).
+    /// verb does not exist. The check against other verbs' declarations (ADR-0220) lives here, inside
+    /// the caller's `props:` lock.
     pub fn set_properties(
         &self,
         route: &str,
         props: Vec<PropertyDefRecord>,
         writer: Option<String>,
         via: Option<crate::store::DelegatedWrite>,
-    ) -> Option<std::result::Result<(), DeployError>> {
+    ) -> Option<std::result::Result<PropsWrite, DeployError>> {
         let canon = crate::registry::canonical_route(route);
         let mut rec = match self.store.deployment(&canon) {
             Ok(r) => r?,
             Err(e) => {
                 tracing::error!(target: crate::telemetry::facade::TARGET_MGMT, "props write: the verb could not be read: {e}");
-                return Some(Err(DeployError::Unavailable("the verb could not be read from the store; retry".into())));
+                return Some(Err(DeployError::Unavailable(
+                    "the verb could not be read from the store; retry".into(),
+                    Retry::Invited,
+                )));
             }
         };
-        // Reject a property name already declared by a DIFFERENT verb on the same
-        // object — otherwise resolution (and the ACL it drives) would depend on
-        // registry order (review M-sec1).
-        let (op, v) = split_route(route);
-        let names: Vec<String> = props.iter().map(|p| p.name.clone()).collect();
-        let multi = self.ctx.coordinator.spans_nodes();
-        let mut conflict = self.ctx.registry.property_conflict(op, v, &names, multi);
-        if conflict.is_none() && multi {
-            match crate::registry::stored_property_conflict(&*self.store, route, &names) {
-                Ok(c) => conflict = c,
-                Err(e) => {
-                    tracing::error!(target: crate::telemetry::facade::TARGET_MGMT, "props write: the stored declarations could not be read: {e}");
-                    return Some(Err(DeployError::Unavailable("the verb declarations could not be read from the store; retry".into())));
-                }
+        let mut names: Vec<String> = props.iter().map(|p| p.name.clone()).collect();
+        names.sort_unstable();
+        names.dedup();
+        // Decided before anything is changed, so one refused name stores nothing (ADR-0220).
+        let others = match self.overlapping_declarations(&canon, &names, false) {
+            Ok(others) => others,
+            Err(e) => {
+                tracing::error!(target: crate::telemetry::facade::TARGET_MGMT, "props write: the stored declarations could not be read: {e}");
+                return Some(Err(DeployError::Unavailable(
+                    "the verb declarations could not be read from the store; retry".into(),
+                    Retry::Invited,
+                )));
             }
+        };
+        match self.refused_declarations(&rec, &props, &others) {
+            Ok(refused) if refused.is_empty() => {}
+            Ok(refused) => return Some(Ok(PropsWrite::Refused(refused))),
+            Err(e) => return Some(Err(e)),
         }
-        if let Some((name, other)) = conflict {
-            return Some(Err(DeployError::Conflict(format!(
-                "property '{name}' is already declared by verb '{other}' on this object"
-            ))));
-        }
+        let own_shared = shared_names(&props);
+        let overlaps = others.into_iter().map(|d| overlap_of(d, &own_shared)).collect();
         rec.data_properties = props;
         // ADR-0109 D6 c: any verb-property write is a stamping write. A props
         // write never changes the owner, so `rec.owner` is the owner at the
@@ -620,29 +972,138 @@ impl WasmtimeExecutor {
             &rec.owner,
             writer.as_deref().unwrap_or("anonymous"),
             rec.runs_as_owner || is_lifecycle_hook(verb_name),
-            &crate::store::StampCtx { via, rollback_of: None },
+            &crate::store::StampCtx { via, rollback_of: None, authored: crate::store::Authored::Nothing },
         );
+        rec.props_written_by = writer.clone();
         crate::http_verb::stamp_record(&mut rec);
         // The code is read before anything is persisted, so a verb whose code cannot be read (a fenced
         // record) refuses the write whole instead of storing declarations this node cannot index (ADR-0016).
         let bytes = match crate::store::read_blob(&*self.store, &rec.sha256, crate::store::BlobClass::Component) {
             Ok(Some(b)) => b,
-            Ok(None) => return Some(Err(DeployError::Unavailable(BLOB_MISSING_DETAIL.into()))),
-            Err(e) if crate::store::is_blob_integrity_fault(&e) => return Some(Err(DeployError::Unavailable(BLOB_MISSING_DETAIL.into()))),
+            Ok(None) => return Some(Err(DeployError::Unavailable(BLOB_MISSING_DETAIL.into(), Retry::Withheld))),
+            Err(e) if crate::store::is_blob_integrity_fault(&e) => {
+                return Some(Err(DeployError::Unavailable(BLOB_MISSING_DETAIL.into(), Retry::Withheld)))
+            }
             Err(e) => {
                 tracing::error!(target: crate::telemetry::facade::TARGET_MGMT, "props write: the verb's code could not be read: {e}");
-                return Some(Err(DeployError::Unavailable(STORE_FAULT_DETAIL.into())));
+                return Some(Err(DeployError::Unavailable(STORE_FAULT_DETAIL.into(), Retry::Invited)));
             }
         };
         if let Err(e) = self.store.put_deployment(&rec) {
-            return Some(Err(DeployError::Io(e.to_string())));
+            return Some(Err(DeployError::store(&e)));
         }
         let indexed = self.index_record(&rec, &bytes);
         if indexed.is_ok() {
             // Tell peer nodes to reload this route's (changed) properties (ADR-0050).
             self.ctx.coordinator.notify_registry_change(&canon);
         }
-        Some(indexed)
+        Some(indexed.map(|()| PropsWrite::Saved(overlaps)))
+    }
+
+    /// Other verbs' declarations of `names` on patterns that overlap `route`'s (ADR-0220). A multi-node
+    /// host reads uploads from the shared store, natives being identical on every node.
+    fn overlapping_declarations(
+        &self,
+        route: &str,
+        names: &[String],
+        deeper: bool,
+    ) -> std::io::Result<Vec<Declaration>> {
+        let store = self.ctx.coordinator.spans_nodes().then_some(&*self.store);
+        crate::registry::overlapping_declarations(&self.ctx.registry, store, route, names, deeper)
+    }
+
+    /// The names whose new or changed declaration another verb's already covers (ADR-0220): the same
+    /// pattern, a `shared` declaration, or an owner above `rec`'s. An unchanged one is not judged again.
+    /// `others` is ordered by name.
+    fn refused_declarations(
+        &self,
+        rec: &DeploymentRecord,
+        props: &[PropertyDefRecord],
+        others: &[Declaration],
+    ) -> std::result::Result<Vec<RefusedName>, DeployError> {
+        let own = split_route(&rec.route).0;
+        // Each object's owner is read at most once in a save.
+        let mut owners = HashMap::new();
+        // The answer is the same for every name the other verb declares.
+        let mut higher: HashMap<(&str, &str), bool> = HashMap::new();
+        let own_shared = shared_names(props);
+        let (new, stored) = (by_name(props), by_name(&rec.data_properties));
+        let mut refused = Vec::new();
+        for group in others.chunk_by(|a, b| a.name == b.name) {
+            let Some(name) = group.first().map(|d| d.name.as_str()) else { continue };
+            if declared_as(new.get(name)) == declared_as(stored.get(name)) {
+                continue;
+            }
+            let shared = own_shared.contains(name);
+            let mut covered_by = Vec::new();
+            for other in group {
+                let mut covered = shared || split_route(&other.route).0 == own;
+                if !covered && other.policy.owner != rec.owner {
+                    let key = (&*other.route, other.policy.owner.as_str());
+                    covered = !match higher.get(&key) {
+                        Some(known) => *known,
+                        None => {
+                            let outranks = self.outranks(rec, other, &mut owners)?;
+                            higher.insert(key, outranks);
+                            outranks
+                        }
+                    };
+                }
+                if covered {
+                    covered_by.push(overlap_of(other.clone(), &own_shared));
+                }
+            }
+            if !covered_by.is_empty() {
+                refused.push(RefusedName { name: name.to_string(), shared, covered_by });
+            }
+        }
+        Ok(refused)
+    }
+
+    /// Whether `rec`'s owner is the higher of the two: the first object, from the top of the patterns'
+    /// shared literal path, that either owns is its own. No such object is a tie, and not higher.
+    fn outranks(
+        &self,
+        rec: &DeploymentRecord,
+        other: &Declaration,
+        owners: &mut HashMap<String, Option<String>>,
+    ) -> std::result::Result<bool, DeployError> {
+        for path in crate::registry::shared_object_paths(&rec.route, &other.route) {
+            if !owners.contains_key(&path) {
+                let owner = self.ctx.object_owner(&path).map_err(|_| {
+                    DeployError::Unavailable(
+                        "an object's owner could not be read from the store; retry".into(),
+                        Retry::Invited,
+                    )
+                })?;
+                owners.insert(path.clone(), owner);
+            }
+            match owners.get(&path).and_then(Option::as_ref) {
+                Some(owner) if *owner == rec.owner => return Ok(true),
+                Some(owner) if *owner == other.policy.owner => return Ok(false),
+                _ => {}
+            }
+        }
+        Ok(false)
+    }
+
+    /// Visits other verbs' declarations that overlap those of `rec`, the ones on longer patterns
+    /// included.
+    pub fn visit_property_overlaps(
+        &self,
+        rec: &DeploymentRecord,
+        visit: &mut dyn FnMut(DeclarationOverlap),
+    ) -> std::io::Result<()> {
+        let declared = rec.data_properties.iter().map(|p| p.name.as_str());
+        let names: HashSet<&str> = declared.filter(|n| !is_reserved_property(n)).collect();
+        if names.is_empty() {
+            return Ok(());
+        }
+        let own_shared = shared_names(&rec.data_properties);
+        let store = self.ctx.coordinator.spans_nodes().then_some(&*self.store);
+        crate::registry::visit_overlapping_declarations(&self.ctx.registry, store, &rec.route, &names, true, &mut |d| {
+            visit(overlap_of(d, &own_shared));
+        })
     }
 
     /// ADR-0111 D3: reown ONE verb, `from` -> `to`, in a single deployment-record write. The
@@ -710,7 +1171,7 @@ impl WasmtimeExecutor {
 
     /// The answer for a stored verb already known not to link, so a process-isolating parent can
     /// reply without spawning a worker. `None` when the route is unknown, is a script verb, is
-    /// not of the `required` kind (the worker reports that mismatch), or links as far as known.
+    /// not of the `required` kind, or links as far as known.
     pub(crate) fn known_unlinkable(&self, route: &str, required: Option<VerbKind>) -> Option<InvokeError> {
         let (object_path, verb) = split_route(route);
         let (dv, _, pattern) = self.ctx.registry.resolve_def_route(object_path, verb)?;
@@ -739,6 +1200,12 @@ impl WasmtimeExecutor {
         }
     }
 
+    /// The in-process resolution step (ADR-0138 D7) for the isolation parent: the definition and its route pattern.
+    pub(crate) fn resolve_call(&self, route: &str) -> Result<(Arc<DeployedVerb>, String), InvokeError> {
+        let (object_path, verb) = split_route(route);
+        resolve_route_def(&self.ctx.registry, object_path, verb).map(|(dv, _, pattern)| (dv, pattern))
+    }
+
     /// Resolve a route to its verb kind (function/action), for OPTIONS.
     pub fn resolve_kind(&self, route: &str) -> Option<VerbKind> {
         let (object_path, verb) = split_route(route);
@@ -748,18 +1215,47 @@ impl WasmtimeExecutor {
         self.ctx.registry.resolve(object_path, verb).map(|dv| dv.kind)
     }
 
+    /// The refusal of `q` for a `required` call of the verb `route` resolves to, or `None` when the call is to
+    /// go on and get its ordinary answer: no definition, a caller its execute policy refuses, a kind that
+    /// differs, a held verb (it requires a feature no longer advertised), or an `account` over its quota. So a
+    /// caller who may not run the verb gets the answer it would get without the parameter (restactd#2206). A
+    /// policy that could not be decided is answered here: under isolation the worker's own check may admit, and
+    /// would run the call with `q` unchecked. It reads the policy, so call it off the reactor.
+    pub fn query_refusal(
+        &self,
+        route: &str,
+        required: VerbKind,
+        principal: &Principal,
+        account: &CostAccount,
+        q: &crate::query_params::ParsedQuery,
+    ) -> Option<InvokeError> {
+        if q.is_trivial_for(required) {
+            return None;
+        }
+        let (object_path, verb) = split_route(route);
+        let resolved = resolve_route_def(&self.ctx.registry, object_path, verb).ok()?;
+        let dv = &resolved.0;
+        let readers_resolver = crate::request::RequestScopedReaders(&self.ctx);
+        if self.ctx.unadvertised_required(&dv.requires).is_some() || dv.kind != required {
+            return None;
+        }
+        match dv.policy.allows(Action::Execute, principal, &readers_resolver) {
+            Decision::Refuses => None,
+            // After the policy, so a refused caller costs no quota read.
+            _ if self.ctx.quotas.exceeded_account(account).is_some() => None,
+            Decision::Unknown => Some(undecided_error()),
+            Decision::Admits => crate::query_params::admit(dv.kind, dv.http.as_ref(), q)
+                .err()
+                .map(|r| InvokeError::BadParameter { parameter: r.parameter, detail: r.detail }),
+        }
+    }
+
     /// The route the verb is actually DEFINED on after ancestry resolution — it
     /// differs from `route` when the verb is inherited from an ancestor (MIN-10).
     /// Used to surface the defining object on a `GET :verb/code` of an inherited verb.
     pub fn resolve_defining_route(&self, route: &str) -> Option<String> {
         let (object_path, verb) = split_route(route);
-        self.ctx.registry.resolve_def(object_path, verb).map(|(_, def_path)| {
-            if def_path.is_empty() {
-                format!(":{verb}")
-            } else {
-                format!("{def_path}:{verb}")
-            }
-        })
+        self.ctx.registry.resolve_def(object_path, verb).map(|(_, def_path)| definition_route(&def_path, verb))
     }
 
     /// What each deployed lifecycle hook's registrant may still spend, for a process-isolation
@@ -788,7 +1284,12 @@ impl WasmtimeExecutor {
                 let last = LAST_WARNED_SECS.load(std::sync::atomic::Ordering::Relaxed);
                 if (last == 0 || now.saturating_sub(last) >= 60)
                     && LAST_WARNED_SECS
-                        .compare_exchange(last, now, std::sync::atomic::Ordering::Relaxed, std::sync::atomic::Ordering::Relaxed)
+                        .compare_exchange(
+                            last,
+                            now,
+                            std::sync::atomic::Ordering::Relaxed,
+                            std::sync::atomic::Ordering::Relaxed,
+                        )
                         .is_ok()
                 {
                     tracing::warn!(
@@ -894,11 +1395,9 @@ mod remove_tests {
     /// byte-for-byte unchanged on disk — the store write happens FIRST, so
     /// the registry is never touched when it refuses.
     #[test]
-    fn remove_refused_by_a_corrupt_manifest_errors_and_leaves_the_verb_served_and_the_file_untouched(
-    ) {
+    fn remove_refused_by_a_corrupt_manifest_errors_and_leaves_the_verb_served_and_the_file_untouched() {
         let dir = tempfile::tempdir().expect("tempdir");
-        let store: Arc<dyn VerbStore> =
-            Arc::new(crate::store::FsStore::open(dir.path()).expect("open FsStore"));
+        let store: Arc<dyn VerbStore> = Arc::new(crate::store::FsStore::open(dir.path()).expect("open FsStore"));
         let exec = WasmtimeExecutor::new(store).expect("executor");
         exec.deploy("thing:poke", &tiny_component(), opts()).expect("deploy");
         assert!(exec.resolve_kind("thing:poke").is_some(), "sanity: verb is served pre-refusal");
@@ -911,8 +1410,8 @@ mod remove_tests {
 
         let result = exec.remove("thing:poke");
         assert!(
-            matches!(result, Some(Err(DeployError::Io(_)))),
-            "a refused remove() must return Some(Err(DeployError::Io(_))), got {result:?}"
+            matches!(result, Some(Err(DeployError::Io(..)))),
+            "a refused remove() must return Some(Err(DeployError::Io(..))), got {result:?}"
         );
         assert!(
             exec.resolve_kind("thing:poke").is_some(),
@@ -920,11 +1419,7 @@ mod remove_tests {
              survive a store refusal, never desync from disk"
         );
         let after = fs::read(&manifest_path).expect("read manifest after refused remove");
-        assert_eq!(
-            after,
-            b"not json at all",
-            "a refused remove() must never touch the (corrupted) manifest file"
-        );
+        assert_eq!(after, b"not json at all", "a refused remove() must never touch the (corrupted) manifest file");
         // Not the corruption bytes captured for its own sake — just documents
         // that `before` (the pre-corruption, valid manifest) is distinct from
         // what's on disk now, so the byte-unchanged assertion above is
@@ -939,8 +1434,7 @@ mod remove_tests {
     #[test]
     fn remove_of_an_undeployed_route_is_none_even_against_a_corrupt_manifest() {
         let dir = tempfile::tempdir().expect("tempdir");
-        let store: Arc<dyn VerbStore> =
-            Arc::new(crate::store::FsStore::open(dir.path()).expect("open FsStore"));
+        let store: Arc<dyn VerbStore> = Arc::new(crate::store::FsStore::open(dir.path()).expect("open FsStore"));
         let exec = WasmtimeExecutor::new(store).expect("executor");
         let manifest_path = dir.path().join("deployments.json");
         fs::write(&manifest_path, b"not json at all").expect("corrupt the manifest");

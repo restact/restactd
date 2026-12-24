@@ -8,6 +8,8 @@ summary: >-
 ---
 # ADR-0156 — The deletion floor beyond replay (restactd#1020)
 
+Amended by [ADR-0208](0208-verb-side-object-delete.md) (2026-12-20): under process isolation the worker's own post-delete `onCreate` is kept, which refines D8.
+
 Amended by [ADR-0169](0169-response-byte-budget.md): no gap carries `missed`, the replay gap included (accepted 2026-11-18 by Chris Byrd), so D5's gap count and D6's `Lagged` count are not sent on any backend.
 
 **Implementation.** D1 to D5 ship in the first PR for restactd#1020; D6 to D8 (live-delivery drops, the isolation republish check, the `pre-delete` skip reason) ship in the second.
@@ -175,7 +177,7 @@ that was running when the boundary was recorded.
 
 - **D9 — No standard change.** The Events draft says a `gap` "MAY carry a `missed` member giving the number
   of events the subscriber did not receive"; excluding events the subscriber was never to receive stays
-  inside that. No feature token: like ADR-0143 this is a fix. stackumi/restact#78 stays the spec-side issue.
+  inside that. No feature token: like ADR-0143 this is a fix. restact/restact#78 stays the spec-side issue.
 
 **Where each decision applies.** Both executor backends and all three stores behave alike except where a
 row says otherwise.
@@ -261,7 +263,7 @@ then `make plugins-sync` and the lock re-blessed. **Subscriptions** (the verb ch
    log trimmed past the head it was measured against (D6). This predates ADR-0143.
 3. A failed PostgreSQL replay read leaves the stream with only the local floor and a count-less `gap`.
 4. Delivery-time read gates evaluate the current object, so a reader revoked and then re-granted can still
-   see the earlier incarnation (stackumi/restact#78).
+   see the earlier incarnation (restact/restact#78).
 
 ## Testing
 
@@ -277,5 +279,5 @@ object). The PostgreSQL unit tests run against a live database.
 
 ## References
 
-restactd#1020, #983, #1099; stackumi/restact#78; ADR-0039, ADR-0045, ADR-0050, ADR-0052, ADR-0096,
+restactd#1020, #983, #1099; restact/restact#78; ADR-0039, ADR-0045, ADR-0050, ADR-0052, ADR-0096,
 ADR-0110, ADR-0120, ADR-0143, ADR-0146, ADR-0158 (D8 composes its authorization floor with this one); `draft-byrd-restact-events-00` (`gap`).

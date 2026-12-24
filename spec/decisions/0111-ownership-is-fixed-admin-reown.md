@@ -9,9 +9,12 @@ summary: >-
 # ADR-0111 — Ownership is fixed; an operator-only `admin-reown` recovers it
 
 The per-verb section of D3 and Consequence 7 spans PostgreSQL nodes and takes the anchor lock per verb: [ADR-0155](0155-verb-management-writes-serialized-across-postgres-nodes.md).
+
+Amended by [ADR-0206](0206-verb-meta-body-and-head.md): D4's `paused` is a top-level member of `meta`, beside `boundVia`, not inside `verb` (amended 2026-12-19).
+
 Amended by [ADR-0158](0158-sse-replay-authorization-floor.md): the object owner write records a replay mark.
 
-Driven by [restact#254](https://github.com/stackumi/restactd/issues/254). Feature token `admin-reown`
+Driven by [restact#254](https://github.com/restact/restactd/issues/254). Feature token `admin-reown`
 (optional; advertised only when `RESTACT_ADMIN_REOWN` configures the route; the removal of transfer takes
 no token, D6). Env flag `RESTACT_ADMIN_REOWN` (off by default; `sub:` matchers only). Record shape:
 `DeploymentRecord` gains `paused: bool` (serde default `false`, skipped when `false`); an older record
@@ -313,8 +316,8 @@ it carries no `actor`.
 - **Everything else is unaffected.** A direct invocation of the hook verb runs as its caller; a
   schedule or subscription that targets it runs as its registrant; a composition call runs in the
   calling frame. Only the run under the owner's authority is withheld.
-- **Visibility.** While paused, `GET …:verb/meta` carries `"paused": true` inside `verb`, beside
-  ADR-0109's `boundVia`. It is a meta-only member, absent when false and not in discovery.
+- **Visibility.** While paused, `GET …:verb/meta` carries `"paused": true` at the top level, beside
+  ADR-0109's `boundVia` (ADR-0206). It is a meta-only member, absent when false and not in discovery.
 - **Resuming.** `paused` is cleared, in the same record write, by an **owner code act**:
   `PUT …:verb/code`, `POST …:verb/rollback`, or a re-registration through `POST /v1/modules`. For a
   hook, all three are already owner-only for every caller (ADR-0109 D6 c). Redeploying
@@ -325,6 +328,7 @@ it carries no `actor`.
   newly created verb is never paused. A policy write at an instance path of a paused hook creates
   a shadow registration for that one instance; it is not a new verb, it inherits its definition's
   `paused`, and only an owner code act clears it.
+  *Amended by ADR-0215:* that policy write answers `404` and creates no shadow registration.
 - **`runs_as=owner` and the invoker grant** are re-enabled only as they were first enabled: by the
   owner re-registering with `runs_as=owner` or `invoker=1`. A code `PUT` keeps both as they are
   (false after a reown).
@@ -513,9 +517,20 @@ sentence above that a named caller is admitted when the object's `write` policy 
 longer holds for `$policy`. An ownerless object is owned by `anonymous`, so no authenticated caller
 sets it. A refusal is `403` to a caller who may read the object and `404` to one who may not.
 
+## Amendment (2026-12-14): the size of a merged verb policy
+
+A verb-policy write names any of `read`, `execute` and `write`, and an action it omits keeps its stored
+value ([ADR-0108](0108-verbs-private-by-default.md) D14). Each named action is checked when it is written: at most 64 matchers of at most 512 bytes,
+refused `400 invalid-input`. A stored action passed the same check, so the merged policy can never be
+larger than three full actions, about 96 KiB of matcher text, whatever sequence of partial writes built
+it. restactd therefore has no size cap on the merged policy, and the core errors table's
+`413 payload-too-large` row for "the stored state the request would produce" does not apply to it. The
+two per-action limits are limits on the policy's shape, not server size caps, and stay `400`. A unit
+cell pins the bound: a partial write that fills the third action at the limit is accepted.
+
 ## References
 
-- [restact#254](https://github.com/stackumi/restactd/issues/254).
+- [restact#254](https://github.com/restact/restactd/issues/254).
 - ADR-0030 (object binding), ADR-0031/0062 (object policy and inheritance), ADR-0033 (`set-at`),
   ADR-0034, ADR-0044, ADR-0045, ADR-0047 (`/admin/reset`, the gate template), ADR-0050 (PostgreSQL
   peers), ADR-0060, ADR-0084, ADR-0087 (secrets mount),

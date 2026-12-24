@@ -119,6 +119,8 @@ used through a typed interface additionally carries (string values; JSON-encoded
 | `pricing` | no | JSON-encoded per-million-token USD micros `{"inputPerMTok", "outputPerMTok", "cacheReadPerMTok"}`: the owner's statement of the counterparty's price list, used for Tier-2 reconciliation (D5). The host never knows true billing; every usd figure it records is a **vendor estimate** and is labeled so. |
 | `estimateUsdMicrosPerCall` | yes when `meterTier` ≥ `"1"` | The conservative per-call reservation (D5/D6). |
 
+Absent means that the member has no value: the record does not store it, and no inherited value or declared default applies to it. A call is refused before anything is reserved, `egress-connector-invalid` for a connector and `budget-unconfigured` for a budget, when a member the host needs has a value the host may not read, whether the record stores it, an ancestor holds it or it is the declared default. The host never passes over such a value for a farther one or for the default. The answer does not name the member.
+
 **Budget binding is by owner equality** (amendment item 1). Both records carry their own `$policy` (D1 rule 1
 and D6's `budget-ungoverned` rule), so the effective `$owner` of each is its own stored `$owner`
 ([ADR-0062] resolution step 1), and the check is a **string equality on the two stored `$owner`
@@ -145,8 +147,8 @@ One operation: a single, bounded, non-streaming completion, `complete(completion
 result<completion, invocation-error>`, defined in `wit/llm.wit`. The request names the connector by
 path and carries `system`, `messages` (role `user` or `assistant`, string `content`), an optional
 `model` (must be in the connector's `models.allowed` if present), `max-output-tokens` (clamped to the
-host ceiling, never raised past it) and `temperature`. The result carries the assistant `text`, a
-protocol-normalized `stop-reason` (`end` | `max-tokens` | `stop-sequence` | `other`), the `model` the
+host ceiling, never raised past it) and `temperature`. The result carries the assistant `text`, `dropped-content` (true when the host left a
+non-text block of the provider's response out of `text`; not a refusal), a protocol-normalized `stop-reason` (`end` | `max-tokens` | `stop-sequence` | `other`), the `model` the
 counterparty reports having used, and `usage` (token counts, an optional vendor-estimated
 `estimated-usd-micros`, and the `meter-tier` that produced it). Every refusal is a structured
 `invocation-error` with a stable code (D8), never a trap, so a verb can degrade.
@@ -185,8 +187,8 @@ registers exactly **`anthropic-messages/v1`**; the OpenAI chat-completions shape
 second registration.
 
 **The js-runner binding** is `llm.complete({connector, system, messages, model, maxOutputTokens,
-temperature})` returning `{text, stopReason, model, usage}`; a refusal throws with `.message`
-carrying the stable code prefix, exactly as `obj.setAtIf`'s `precondition-failed` does. The py-runner binds the same call as `llm.complete(request)` over a dict with the snake_case members, returning a frozen result with `.text`, `.stop_reason`, `.model` and `.usage`. The
+temperature})` returning `{text, droppedContent, stopReason, model, usage}`; a refusal throws with `.message`
+carrying the stable code prefix, exactly as `obj.setAtIf`'s `precondition-failed` does. The py-runner binds the same call as `llm.complete(request)` over a dict with the snake_case members, returning a frozen result with `.text`, `.dropped_content`, `.stop_reason`, `.model` and `.usage`. The
 completion `text` is **opaque untrusted data** to the verb and to everything downstream: the host
 never interprets, parses or executes it, and a verb that renders it does so under the same
 presentation-catalog rules as any other string. The host stamps no provenance on a write that
@@ -281,6 +283,8 @@ Top-level members (owner-written through the ordinary data plane; **never** writ
 | `periodSeconds` | The period length, seconds. |
 | `subCeilings` | JSON-encoded `{"<principal>": {"ceilingUsdMicros": "<n>"}, …}`. Each entry is an object so a per-principal member can be added later without re-shaping the map. A principal absent from the map is bounded by the root ceiling only. |
 | `totals` | JSON-encoded, the **accrual envelope**, the one member the host writes. |
+
+Absent means that the member has no value: the record does not store it, and no inherited value or declared default applies to it. A call is refused before anything is reserved, `egress-connector-invalid` for a connector and `budget-unconfigured` for a budget, when a member the host needs has a value the host may not read, whether the record stores it, an ancestor holds it or it is the declared default. The host never passes over such a value for a farther one or for the default. The answer does not name the member.
 
 An absent `ceilingUsdMicros`, `ceilingCalls`, `periodSeconds` or `subCeilings` means no such bound. A
 present one that is not a decimal-integer string (for `subCeilings`: not a string holding a JSON object,
@@ -564,6 +568,17 @@ A budget-plane fault answers `internal` (500), or `unavailable` (503) when the s
 contended, in place of `budget-internal-error`. An `llm.complete` that runs after egress was switched off answers
 `501 unsupported-feature`, in place of `mediated-egress-unavailable`. `typed-call-unavailable-under-isolation`
 answers `501`.
+
+**Amendment (2026-12-04): a record holds the declared grants.**
+A deployment record stores what the deployment declared, and the effective grant is that AND the code's imports (and, for `llm`, a kind other than `function`), so a code-only write or a rollback can raise an effective grant up to the declaration, including a wasm verb's `llm`, and a verify-gated verb whose new code adds an `llm` import is refused `400`.
+
+**Amendment (2026-12-20): `completion` reports dropped content.**
+The `completion` record gains `dropped-content: bool` after `text` (restact/restact#298, Connectors
+draft §Model Completion). The host sets it when it left content of the provider's response out of
+`text`: a non-text block, a text block whose text is not a string, or a `content` member that is not a
+list. It is not a refusal; `stop-reason` normalization and metering are unchanged and no feature token
+is added. A breaking WIT edit before the freeze: compiled verbs that import `llm` are rebuilt. D3's
+runner bindings carry `droppedContent` (JavaScript) and `dropped_content` (Python).
 
 ## What is NOT asked
 

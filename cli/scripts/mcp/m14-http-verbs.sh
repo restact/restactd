@@ -5,12 +5,16 @@
 # tool declared; the verb's own error is told from a server's or a proxy's by provenance; and
 # deploy_verb carries the HTTP declaration (parameters, host warnings, options redeploy). A
 # verify-gated webhook receiver is no tool: its deploy says "signed deliveries only" and hands out
-# no invoke_verb recipe.
+# no call_action recipe.
 # Each cell drives the real bridge over stdio against a live host and checks the outcome.
 set -u
 cd "$(dirname "$0")" || exit 1
 # shellcheck source=SCRIPTDIR/lib.sh
 . ./lib.sh
+
+# These cells test HTTP-verb result shapes; the reference host sends no ownership marker, so the
+# bridge's default would hide and refuse the actions before the host sees them.
+export RESTACT_MCP_FOREIGN_ACTIONS=allow
 
 require_jq
 require_host_bin
@@ -44,7 +48,7 @@ sc_is()  { printf '%s' "$BODY" | jq -e --argjson w "$1" '.result.structuredConte
 dep() {
   local route="$1" kind="$2" extra="$3" src="$4" bearer="${5:-}"
   local args=(-gs -o /dev/null -w '%{http_code}' -X POST -H 'content-type: text/javascript' --data-binary "$src"
-    "$BASE/v1/modules?verb=$route&kind=$kind&lang=text/javascript&exec=public&wall_ms=30000&$extra")
+    "$BASE/act/modules?verb=$route&kind=$kind&lang=text/javascript&exec=public&wall_ms=30000&$extra")
   [ -n "$bearer" ] && args+=(-H "authorization: Bearer $bearer")
   RC=$(curl "${args[@]}")
 }
@@ -75,13 +79,13 @@ VALIDATION_WHY=""
 
 run_envelope_round() {
   say "M14 - the result envelope: a granted 303, 201, 204, a body that says status, a cross-origin Location"
-  start_host "${HOSTENV[@]}" || exit 1
+  start_host "${HOSTENV[@]}" || { bad "start_host failed to start"; return 0; }
 
   dep hv:see action "http=true&redirects=same-origin&output_schema=$OUTSCHEMA_Q" \
-    "function handle(i){ return {status: 303, headers: {Location: '/v1/notes/1'}}; }"
+    "function handle(i){ return {status: 303, headers: {Location: '/act/notes/1'}}; }"
   [ "$RC" = 201 ] || bad "seed hv:see (RC=$RC)"
   dep hv:made action "http=true&output_schema=$OUTSCHEMA_Q" \
-    "function handle(i){ return {status: 201, headers: {Location: '/v1/notes/2'}}; }"
+    "function handle(i){ return {status: 201, headers: {Location: '/act/notes/2'}}; }"
   [ "$RC" = 201 ] || bad "seed hv:made (RC=$RC)"
   dep hv:gone action "http=true&output_schema=$OUTSCHEMA_Q" "function handle(i){ return {status: 204}; }"
   [ "$RC" = 201 ] || bad "seed hv:gone (RC=$RC)"
@@ -96,6 +100,9 @@ run_envelope_round() {
   [ "$RC" = 201 ] || bad "seed hv:text (RC=$RC)"
   dep hv:plain function "" "function invoke(i){ return {shout: 'HI!'}; }"
   [ "$RC" = 201 ] || bad "seed hv:plain (RC=$RC)"
+  dep 'hvacc/%7Bid%7D:update' action "http=true&http_produces=text/plain" \
+    "function handle(i){ return {status: 200, headers: {'content-type': 'text/plain'}, body: 'ACCESSOR-BODY'}; }"
+  [ "$RC" = 201 ] || bad "seed the hvacc accessor (RC=$RC)"
 
   mcp_start RESTACT_MCP_HOST_URL="$BASE"
   mcp_req tools/list '{}'
@@ -120,19 +127,19 @@ run_envelope_round() {
 
   # the #1157 cell: a real granted 303 validates against the schema the tool declared
   call hv__see
-  if is_ok && sc_is '{"status":303,"location":"/v1/notes/1"}'; then
+  if is_ok && sc_is '{"status":303,"location":"/act/notes/1"}'; then
     ok "a granted 303: a success whose structuredContent is {status: 303, location}"
   else
     bad "granted 303 result: $BODY"
   fi
   validates hv__see && ok "...and it validates against the tool's declared outputSchema" || bad "the 303 result does not validate: $VALIDATION_WHY"
-  [[ "$(first_text)" == "the verb answered 303; Location: /v1/notes/1"* ]] \
+  [[ "$(first_text)" == "the verb answered 303; Location: /act/notes/1"* ]] \
     && ok "...with the Location in the content text too: $(first_text)" || bad "the 303 text is wrong: $(texts)"
-  printf '%s' "$BODY" | jq -e '.result._meta["restact/http-response"] | .status == 303 and .location == "/v1/notes/1"' >/dev/null 2>&1 \
+  printf '%s' "$BODY" | jq -e '.result._meta["restact/http-response"] | .status == 303 and .location == "/act/notes/1"' >/dev/null 2>&1 \
     && ok "...and in _meta[\"restact/http-response\"], for apps" || bad "_meta carries no status and Location: $(printf '%s' "$BODY" | jq -c '.result._meta')"
 
   call hv__made
-  if is_ok && sc_is '{"status":201,"location":"/v1/notes/2"}' && validates hv__made; then
+  if is_ok && sc_is '{"status":201,"location":"/act/notes/2"}' && validates hv__made; then
     ok "a 201 with Location against an object output schema: a valid success, {status, location}"
   else
     bad "201 result: $BODY / $VALIDATION_WHY"
@@ -175,19 +182,32 @@ run_envelope_round() {
   printf '%s' "$BODY" | jq -e '(.result._meta // {}) | has("restact/http-response") | not' >/dev/null 2>&1 \
     && ok "...and carries no restact/http-response meta" || bad "a plain verb's result carries http-response meta"
 
-  call invoke_verb '{"route":"hv:see"}'
-  is_ok && sc_is '{"status":303,"location":"/v1/notes/1"}' \
-    && ok "invoke_verb renders the same envelope for an HTTP verb" || bad "invoke_verb on an HTTP verb: $BODY"
+  call call_action '{"route":"hv:see"}'
+  is_ok && sc_is '{"status":303,"location":"/act/notes/1"}' \
+    && ok "call_action renders the same envelope for an HTTP verb" || bad "call_action on an HTTP verb: $BODY"
+
+  # put_object served by an accessor that answers in plain text: a success that says so
+  call put_object '{"path":"hvacc/1","value":{"k":"v"}}'
+  if is_ok && sc_is '{"path":"hvacc/1"}' && printf '%s' "$BODY" | jq -e \
+      --arg first "Wrote object data to 'hvacc/1' (merged into any existing stored properties)." '
+      [.result.content[].text] as $t | ($t | length) == 2 and $t[0] == $first
+      and ($t[1] | contains("text/plain") and contains("accessor"))
+      and (tojson | contains("ACCESSOR-BODY") | not)' >/dev/null 2>&1; then
+    ok "put_object answered by a plain-text accessor: the usual success plus one note"
+  else
+    bad "put_object answered by a plain-text accessor carries no note: $BODY"
+  fi
 
   mcp_stop
   stop_host
+  section_done run_envelope_round
 }
 
 # ---- round 2: the verb's own error -----------------------------------------------------------
 
 run_error_round() {
   say "M14 - a 409 is the verb's own tool error carrying the envelope"
-  start_host "${HOSTENV[@]}" || exit 1
+  start_host "${HOSTENV[@]}" || { bad "start_host failed to start"; return 0; }
   dep hv:clash action "http=true&http_produces=text/plain" \
     "function handle(i){ return {status: 409, headers: {'content-type': 'text/plain'}, body: 'already exists'}; }"
   [ "$RC" = 201 ] || bad "seed hv:clash (RC=$RC)"
@@ -205,6 +225,7 @@ run_error_round() {
   validates hv__clash && ok "...and the error validates against the declared outputSchema too" || bad "the 409 envelope does not validate: $VALIDATION_WHY"
   mcp_stop
   stop_host
+  section_done run_error_round
 }
 
 # ---- round 3: provenance, a stub that is not the verb ---------------------------------------
@@ -219,9 +240,9 @@ def verb(name):
 DOC = json.dumps({"service": {"features": ["data-plane", "verb-http-handler"]},
                   "verbs": [verb("axum400"), verb("proxy502"), verb("own409")]}).encode()
 ANS = {
-    "/v1/demo:axum400": (400, "text/plain; charset=utf-8", b"Failed to parse the request body as JSON"),
-    "/v1/demo:proxy502": (502, "text/plain", b"Bad Gateway"),
-    "/v1/demo:own409": (409, "application/json", b'{"why":"taken"}'),
+    "/act/demo:axum400": (400, "text/plain; charset=utf-8", b"Failed to parse the request body as JSON"),
+    "/act/demo:proxy502": (502, "text/plain", b"Bad Gateway"),
+    "/act/demo:own409": (409, "application/json", b'{"why":"taken"}'),
 }
 class H(BaseHTTPRequestHandler):
     def reply(self, status, ct, body):
@@ -254,7 +275,7 @@ stop_stub() {
   wait "$STUB_PID" 2>/dev/null
   STUB_PID=
 }
-trap 'mcp_stop; stop_host; stop_stub' EXIT
+trap 'mcp_stop; force_stop_host; stop_stub' EXIT
 
 run_provenance_round() {
   say "M14 - provenance: only the verb's own error says 'the verb answered'"
@@ -283,6 +304,7 @@ run_provenance_round() {
   fi
   mcp_stop
   stop_stub
+  section_done run_provenance_round
 }
 
 # ---- round 4: the header ceiling ---------------------------------------------------------------
@@ -291,14 +313,14 @@ run_ceiling_round() {
   say "M14 - a tool whose header names leave the host's ceiling is annotated 'always 501 on this host'"
   local keep
   keep=$(mktemp -d "${TMPDIR:-/tmp}/m14-ceiling.XXXXXX")
-  start_host "${HOSTENV[@]}" RESTACT_DATA_DIR="$keep" RESTACT_VERB_HTTP_REQUEST_HEADERS=x-tenant,accept || exit 1
+  start_host "${HOSTENV[@]}" RESTACT_DATA_DIR="$keep" RESTACT_VERB_HTTP_REQUEST_HEADERS=x-tenant,accept || { bad "start_host failed to start"; return 0; }
   dep hv:outside action "http=true&request_headers=x-tenant" "function handle(i){ return {status: 200}; }"
   [ "$RC" = 201 ] || bad "seed hv:outside (RC=$RC)"
   dep hv:inside action "http=true&request_headers=accept" "function handle(i){ return {status: 200}; }"
   [ "$RC" = 201 ] || bad "seed hv:inside (RC=$RC)"
   stop_host
   # Restarted without the wider ceiling: the stored verb that names x-tenant now answers 501.
-  start_host "${HOSTENV[@]}" RESTACT_DATA_DIR="$keep" || exit 1
+  start_host "${HOSTENV[@]}" RESTACT_DATA_DIR="$keep" || { bad "start_host failed to start"; return 0; }
   local advertised
   advertised=$(curl -fsS "$BASE/.well-known/restact" | jq -c '.service.httpVerbs.requestHeaders')
   printf '%s' "$advertised" | jq -e 'index("x-tenant") == null and index("accept") != null' >/dev/null 2>&1 \
@@ -318,18 +340,19 @@ run_ceiling_round() {
   mcp_stop
   stop_host
   rm -rf "$keep"
+  section_done run_ceiling_round
 }
 
 # ---- round 5: deploy_verb -----------------------------------------------------------------
 
 ALICE=$(mint_sub alice)
-meta_of() { curl -gs -H "authorization: Bearer $ALICE" "$BASE/v1/$1/meta" | jq -S '.verb'; }
+meta_of() { curl -gs -H "authorization: Bearer $ALICE" "$BASE/act/$1/meta" | jq -S '.verb'; }
 
 run_deploy_round() {
   say "M14 - deploy_verb: HTTP parameters, runs_as behind verb admin, host warnings, options redeploy"
-  start_host "${HOSTENV[@]}" RESTACT_JWT_SECRET="$SECRET" || exit 1
+  start_host "${HOSTENV[@]}" RESTACT_JWT_SECRET="$SECRET" || { bad "start_host failed to start"; return 0; }
   for o in hr adv; do
-    RC=$(curl -gs -o /dev/null -w '%{http_code}' -X PUT -H 'content-type: application/json' -H "authorization: Bearer $ALICE" -d '{"a":"1"}' "$BASE/v1/$o")
+    RC=$(curl -gs -o /dev/null -w '%{http_code}' -X PUT -H 'content-type: application/json' -H "authorization: Bearer $ALICE" -d '{"a":"1"}' "$BASE/act/$o")
     [ "$RC" = 201 ] || bad "seed object $o (RC=$RC)"
   done
 
@@ -357,7 +380,7 @@ run_deploy_round() {
     && ok "with verb admin, runs_as takes owner or caller" || bad "runs_as enum is not [owner, caller]"
 
   # create with the HTTP declaration, through the tool
-  call deploy_verb '{"object":"hr","verb":"made","kind":"action","source":"function handle(i){ return {status: 201, headers: {Location: \"/v1/hr/1\"}}; }",
+  call deploy_verb '{"object":"hr","verb":"made","kind":"action","source":"function handle(i){ return {status: 201, headers: {Location: \"/act/hr/1\"}}; }",
                      "http":true,"request_headers":["accept"],"http_produces":["text/plain"],"redirects":"same-origin","runs_as":"caller"}'
   if is_ok && sc_is_created; then
     ok "deploy_verb with http, request_headers, http_produces, redirects and runs_as=caller creates the verb"
@@ -371,13 +394,13 @@ run_deploy_round() {
   fi
 
   # an options redeploy keeps the declaration; an explicit argument overrides; http=false drops it
-  call deploy_verb '{"object":"hr","verb":"made","kind":"action","source":"function handle(i){ return {status: 201, headers: {Location: \"/v1/hr/1\"}}; }","wall_ms":20000}'
+  call deploy_verb '{"object":"hr","verb":"made","kind":"action","source":"function handle(i){ return {status: 201, headers: {Location: \"/act/hr/1\"}}; }","wall_ms":20000}'
   if is_ok && meta_of hr:made | jq -e '.httpVerb | (.requestHeaders == ["accept"]) and (.redirects == "same-origin") and (.produces | index("text/plain") != null)' >/dev/null 2>&1; then
     ok "an options redeploy (wall_ms) keeps the whole declaration"
   else
     bad "the redeploy lost the declaration: $BODY / $(meta_of hr:made | jq -c '.httpVerb')"
   fi
-  call deploy_verb '{"object":"hr","verb":"made","kind":"action","source":"function handle(i){ return {status: 201, headers: {Location: \"/v1/hr/1\"}}; }","redirects":"none"}'
+  call deploy_verb '{"object":"hr","verb":"made","kind":"action","source":"function handle(i){ return {status: 201, headers: {Location: \"/act/hr/1\"}}; }","redirects":"none"}'
   if is_ok && meta_of hr:made | jq -e '.httpVerb | (.redirects == "none") and (.requestHeaders == ["accept"])' >/dev/null 2>&1; then
     ok "an explicit redirects=none overrides it and the rest rides over"
   else
@@ -410,6 +433,7 @@ run_deploy_round() {
     && ok "...and in the text" || bad "the host's warning is not in the text: $(texts)"
   mcp_stop
   stop_host
+  section_done run_deploy_round
 }
 
 sc_is_created() { printf '%s' "$BODY" | jq -e '.result.structuredContent.created == true' >/dev/null 2>&1; }
@@ -420,11 +444,14 @@ SIGNED_ONLY='signed deliveries only'
 D22_RULE='clearing verify on a verb that runs as its owner also needs runs_as'
 HOOK_SRC='function handle(i){ return {status: 200}; }'
 
-# secret_ref <name> <value> <route>: a reference under the mount, written by alice and bound to the route.
+# secret_ref <name> <value> <route>: a reference under the mount, written by alice and bound to the
+# route; the value goes in through seal.
 secret_ref() {
   local code
-  code=$(curl -gs -o /dev/null -w '%{http_code}' -X PUT -H 'content-type: application/json' -H "authorization: Bearer $ALICE" -d "$(jq -nc --arg v "$2" --arg r "$3" '{value:$v, verifiers: ([{route:$r, owner:"alice"}] | tojson)}')" "$BASE/v1/ws/1/secrets/$1")
-  [ "$code" = 201 ] || [ "$code" = 200 ] || bad "seed secret $1 (HTTP $code)"
+  code=$(curl -gs -o /dev/null -w '%{http_code}' -X PUT -H 'content-type: application/json' -H "authorization: Bearer $ALICE" -d "$(jq -nc --arg r "$3" '{verifiers: ([{route:$r, owner:"alice"}] | tojson)}')" "$BASE/act/ws/1/secrets/$1")
+  [ "$code" = 201 ] || [ "$code" = 200 ] || bad "seed secret reference $1 (HTTP $code)"
+  code=$(curl -gs -o /dev/null -w '%{http_code}' -X POST -H 'content-type: application/json' -H "authorization: Bearer $ALICE" -d "$(jq -nc --arg v "$2" '{value:$v}')" "$BASE/act/ws/1/secrets/$1:seal")
+  [ "$code" = 200 ] || bad "seal secret $1 (HTTP $code)"
 }
 
 run_webhook_round() {
@@ -434,7 +461,7 @@ run_webhook_round() {
   printf '{}' > "$sec/secrets.json"; chmod 600 "$sec/secrets.json"
   start_host "${HOSTENV[@]}" RESTACT_JWT_SECRET="$SECRET" RESTACT_WEBHOOK_VERIFICATION=on \
     RESTACT_SECRETS_URL="file:$sec/secrets.json" RESTACT_SECRETS_MOUNT='ws/{ws}/secrets/{name}' || { rm -rf "$sec"; exit 1; }
-  RC=$(curl -gs -o /dev/null -w '%{http_code}' -X PUT -H 'content-type: application/json' -H "authorization: Bearer $ALICE" -d '{"a":"1"}' "$BASE/v1/hv")
+  RC=$(curl -gs -o /dev/null -w '%{http_code}' -X PUT -H 'content-type: application/json' -H "authorization: Bearer $ALICE" -d '{"a":"1"}' "$BASE/act/hv")
   [ "$RC" = 201 ] || bad "seed object hv (RC=$RC)"
   secret_ref hook-key 0123456789abcdef0123456789abcdef hv:hook
   secret_ref short-key 0123abcd hv:short
@@ -445,6 +472,21 @@ run_webhook_round() {
     && ok "deploy_verb offers verify and verify_secret" || bad "deploy_verb's schema lacks verify and verify_secret"
   printf '%s' "$BODY" | jq -e --arg r "$D22_RULE" '.result.tools[] | select(.name=="deploy_verb") | .description | contains($r)' >/dev/null 2>&1 \
     && ok "deploy_verb's description names the D22 rule" || bad "deploy_verb's description lacks: $D22_RULE"
+
+  # The host lists seal to alice, so a missing tool is the bridge's doing.
+  if curl -fsS -H "authorization: Bearer $ALICE" "$BASE/.well-known/restact" | jq -e '[.verbs[] | select(.route | endswith(":seal"))] | length == 1' >/dev/null 2>&1 \
+     && printf '%s' "$BODY" | jq -e '[.result.tools[].name | select(contains("seal"))] == []' >/dev/null 2>&1; then
+    ok "tools/list has no seal"
+  else
+    bad "a seal tool is listed, or the host lists no seal: $(printf '%s' "$BODY" | jq -c '[.result.tools[].name]')"
+  fi
+  call call_action '{"route":"ws/1/secrets/hook-key:seal","input":{"value":"m14-canary-value-never-sent"}}'
+  if printf '%s' "$BODY" | jq -e '.result.isError == true or .error != null' >/dev/null 2>&1 \
+     && printf '%s' "$BODY" | grep -q 'restact call' && ! printf '%s' "$BODY" | grep -q 'm14-canary'; then
+    ok "call_action on a mount seal is refused, naming restact call and not the input"
+  else
+    bad "call_action on a mount seal: $BODY"
+  fi
 
   # A gated verb's `requires` names webhook-verification, so a host that stops advertising it hides the
   # verb from discovery; that is a setup failure here, not a skip.
@@ -457,12 +499,12 @@ run_webhook_round() {
   else
     bad "verify-gated deploy: $BODY"
   fi
-  if texts | grep -q 'invoke_verb' || texts | grep -q 'callable as MCP tool'; then
+  if texts | grep -q 'call_action' || texts | grep -q 'callable as MCP tool'; then
     bad "the deploy result still offers a way to call the verb: $(texts)"
   else
-    ok "...and offers no invoke_verb recipe or tool name"
+    ok "...and offers no call_action recipe or tool name"
   fi
-  curl -gs -H "authorization: Bearer $ALICE" "$BASE/v1/hv:hook/meta" | jq -e '.verb.httpVerb.verify == {"scheme":"github"}' >/dev/null 2>&1 \
+  curl -gs -H "authorization: Bearer $ALICE" "$BASE/act/hv:hook/meta" | jq -e '.verb.httpVerb.verify == {"scheme":"github"}' >/dev/null 2>&1 \
     && ok "control: the host recorded the gate (discovery names the scheme, never the reference)" || bad "setup: the host's meta shows no verify gate"
 
   # a plain HTTP verb on the same host is still a tool
@@ -475,12 +517,12 @@ run_webhook_round() {
     bad "tools/list: $(printf '%s' "$BODY" | jq -c '[.result.tools[].name | select(startswith("hv__"))]')"
   fi
 
-  # invoke_verb and get_verb on the receiver
-  call invoke_verb '{"route":"hv:hook"}'
+  # call_action and get_verb on the receiver
+  call call_action '{"route":"hv:hook"}'
   if { is_err || [ -n "$MCP_ERR" ]; } && { texts | grep -q "$SIGNED_ONLY" || printf '%s' "$MCP_ERR" | grep -q "$SIGNED_ONLY"; }; then
-    ok "invoke_verb on the receiver is refused and says '$SIGNED_ONLY'"
+    ok "call_action on the receiver is refused and says '$SIGNED_ONLY'"
   else
-    bad "invoke_verb on the receiver: $BODY $MCP_ERR"
+    bad "call_action on the receiver: $BODY $MCP_ERR"
   fi
   call get_verb '{"object":"hv","verb":"hook"}'
   if is_ok && printf '%s' "$BODY" | jq -e --arg r "$SIGNED_ONLY" '.result.structuredContent.reachable == $r' >/dev/null 2>&1; then
@@ -491,7 +533,7 @@ run_webhook_round() {
 
   # an options redeploy keeps the gate: the bridge sends neither verify nor verify_secret
   call deploy_verb "$(jq -nc --arg s "$HOOK_SRC" '{object:"hv",verb:"hook",kind:"action",source:$s,wall_ms:20000}')"
-  if is_ok && curl -gs -H "authorization: Bearer $ALICE" "$BASE/v1/hv:hook/meta" | jq -e '.verb.httpVerb.verify == {"scheme":"github"}' >/dev/null 2>&1; then
+  if is_ok && curl -gs -H "authorization: Bearer $ALICE" "$BASE/act/hv:hook/meta" | jq -e '.verb.httpVerb.verify == {"scheme":"github"}' >/dev/null 2>&1; then
     ok "an options redeploy keeps the gate on the host"
   else
     bad "the options redeploy lost or refused the gate: $BODY"
@@ -504,13 +546,13 @@ run_webhook_round() {
   else
     bad "the host's refusal was not passed through: $BODY"
   fi
-  curl -gs -o /dev/null -w '%{http_code}' -H "authorization: Bearer $ALICE" "$BASE/v1/hv:short/meta" | grep -q 404 \
+  curl -gs -o /dev/null -w '%{http_code}' -H "authorization: Bearer $ALICE" "$BASE/act/hv:short/meta" | grep -q 404 \
     && ok "...and nothing was deployed" || bad "the refused verb exists"
 
   # verify=none without verb admin: refused before anything is sent
   call deploy_verb '{"object":"hv","verb":"bare","kind":"action","source":"function handle(i){ return {status: 200}; }","http":true,"verify":"none"}'
   if { is_err || [ -n "$MCP_ERR" ]; } && { texts | grep -q 'RESTACT_MCP_ALLOW_VERB_ADMIN' || printf '%s' "$MCP_ERR" | grep -q 'RESTACT_MCP_ALLOW_VERB_ADMIN'; } \
-    && curl -gs -o /dev/null -w '%{http_code}' -H "authorization: Bearer $ALICE" "$BASE/v1/hv:bare/meta" | grep -q 404; then
+    && curl -gs -o /dev/null -w '%{http_code}' -H "authorization: Bearer $ALICE" "$BASE/act/hv:bare/meta" | grep -q 404; then
     ok "verify=none without RESTACT_MCP_ALLOW_VERB_ADMIN is refused, naming it, and deploys nothing"
   else
     bad "verify=none without verb admin: $BODY $MCP_ERR"
@@ -518,10 +560,92 @@ run_webhook_round() {
   mcp_stop
   stop_host
   rm -rf "$sec"
+  section_done run_webhook_round
 }
 
 sc_created_with_reachable() {
   printf '%s' "$BODY" | jq -e --arg r "$SIGNED_ONLY" '.result.structuredContent | .created == true and .reachable == $r' >/dev/null 2>&1
+}
+
+# ---- round 7: declared query parameters ----------------------------------------------------
+
+# qmeta <route>: the stored httpVerb of a verb the host holds.
+qmeta() { curl -gs "$BASE/act/$1/meta" | jq -S '.verb.httpVerb'; }
+
+run_query_round() {
+  say "M14 - declared query parameters: __query on the tool, query on call_action, request_query on deploy_verb (restactd#2206)"
+  start_host "${HOSTENV[@]}" || { bad "start_host failed to start"; return 0; }
+  local src='function handle(i){ return {status: 200, body: {a: request.query("a"), b: request.queryAll("b")}}; }'
+  dep hv:q action "http=true&request_query=a,b&http_produces=application/json" "$src"
+  [ "$RC" = 201 ] || bad "seed hv:q (RC=$RC)"
+  dep hv:noq action "http=true&http_produces=application/json" "function handle(i){ return {status: 200, body: {}}; }"
+  [ "$RC" = 201 ] || bad "seed hv:noq (RC=$RC)"
+  dep hv:qc action "http=true&request_query=c" "function handle(i){ return {status: 200}; }"
+  [ "$RC" = 201 ] || bad "seed hv:qc (RC=$RC)"
+  qmeta hv:qc | jq -e '.requestQuery == ["c"]' >/dev/null 2>&1 || bad "control: hv:qc does not hold requestQuery [c]: $(qmeta hv:qc | jq -c .)"
+
+  mcp_start RESTACT_MCP_HOST_URL="$BASE"
+  mcp_req tools/list '{}'
+  if printf '%s' "$BODY" | jq -e '.result.tools[] | select(.name=="hv__q") | .inputSchema.properties.__query
+      | (.type == "object") and (.additionalProperties == false) and ((.properties | keys) == ["a","b"])' >/dev/null 2>&1; then
+    ok "hv__q's input schema has a __query object naming exactly the declared names"
+  else
+    bad "hv__q has no __query: $(printf '%s' "$BODY" | jq -c '.result.tools[] | select(.name=="hv__q") | .inputSchema')"
+  fi
+  if printf '%s' "$BODY" | jq -e '.result.tools[] | select(.name=="hv__noq") | (.inputSchema.properties // {}) | has("__query") | not' >/dev/null 2>&1; then
+    ok "hv__noq declares no query names and has no __query"
+  else
+    bad "hv__noq has a __query: $(printf '%s' "$BODY" | jq -c '.result.tools[] | select(.name=="hv__noq") | .inputSchema')"
+  fi
+  if printf '%s' "$BODY" | jq -e '.result.tools[] | select(.name=="deploy_verb") | .inputSchema.properties.request_query | (.type == "array") and (.items.type == "string")' >/dev/null 2>&1; then
+    ok "deploy_verb offers request_query as a list of strings"
+  else
+    bad "deploy_verb has no request_query: $(printf '%s' "$BODY" | jq -c '.result.tools[] | select(.name=="deploy_verb") | .inputSchema.properties | keys')"
+  fi
+
+  call hv__q '{"__query":{"a":"1","b":["x","y"]}}'
+  if is_ok && sc_is '{"status":200,"body":{"a":"1","b":["x","y"]}}'; then
+    ok "hv__q: the declared names reach the verb through request.query and request.queryAll"
+  else
+    bad "hv__q with __query: $BODY"
+  fi
+  call hv__q '{"__query":{"zz":"1"}}'
+  { [ -n "$MCP_ERR" ] || is_err; } && ok "hv__q: an undeclared name is refused" || bad "an undeclared __query name was accepted: $BODY"
+  call hv__q '{"__query":{"access_token":"t"}}'
+  { [ -n "$MCP_ERR" ] || is_err; } && ok "hv__q: access_token is refused" || bad "access_token in __query was accepted: $BODY"
+
+  call call_action '{"route":"hv:q","query":{"a":"2"}}'
+  if is_ok && sc_is '{"status":200,"body":{"a":"2","b":[]}}'; then
+    ok "call_action takes the same names in query"
+  else
+    bad "call_action with query: $BODY"
+  fi
+  call call_action '{"route":"hv:q","query":{"zz":"1"}}'
+  { [ -n "$MCP_ERR" ] || is_err; } && ok "call_action: an undeclared name is refused" || bad "an undeclared call_action query name was accepted: $BODY"
+
+  call deploy_verb '{"object":"hv","verb":"qd","kind":"action","source":"function handle(i){ return {status: 200}; }","request_query":["c"]}'
+  { [ -n "$MCP_ERR" ] || is_err; } && ok "deploy_verb: request_query without http is refused" || bad "request_query without http was accepted: $BODY"
+  call deploy_verb '{"object":"hv","verb":"qd","kind":"action","source":"function handle(i){ return {status: 200}; }","http":true,"request_query":["c"]}'
+  if is_ok && qmeta hv:qd | jq -e '.requestQuery == ["c"]' >/dev/null 2>&1; then
+    ok "deploy_verb with http and request_query: the host's meta shows requestQuery"
+  else
+    bad "deploy_verb with request_query: $BODY / $(qmeta hv:qd | jq -c .)"
+  fi
+  call deploy_verb '{"object":"hv","verb":"qd","kind":"action","source":"function handle(i){ return {status: 200}; }","wall_ms":20000}'
+  if is_ok && qmeta hv:qd | jq -e '.requestQuery == ["c"]' >/dev/null 2>&1; then
+    ok "an options redeploy keeps requestQuery"
+  else
+    bad "the redeploy lost requestQuery: $BODY / $(qmeta hv:qd | jq -c .)"
+  fi
+  call deploy_verb '{"object":"hv","verb":"qc","kind":"action","source":"function handle(i){ return {status: 200}; }","request_query":[]}'
+  if is_ok && qmeta hv:qc | jq -e '(.requestQuery // []) == []' >/dev/null 2>&1; then
+    ok "an empty request_query clears the declaration"
+  else
+    bad "request_query [] did not clear it: $BODY / $(qmeta hv:qc | jq -c .)"
+  fi
+  mcp_stop
+  stop_host
+  section_done run_query_round
 }
 
 run_envelope_round
@@ -530,5 +654,8 @@ run_provenance_round
 run_ceiling_round
 run_deploy_round
 run_webhook_round
+run_query_round
 
+MCP_SECTIONS="run_envelope_round run_error_round run_provenance_round run_ceiling_round run_deploy_round run_webhook_round run_query_round"
+MCP_EXPECT_ROWS=65
 summary

@@ -1,12 +1,12 @@
-//! RD2 (stackumi/restactd#811, Refs stackumi/restact#40): the check-to-document table and
+//! RD2 (restact/restactd#811, Refs restact/restact#40): the check-to-document table and
 //! `--profile core`. These tests are written ahead of the implementation and do not compile
 //! until it exists (the crate has no stub pattern, so a missing API is the failure).
 //!
 //! The API they pin, all at the crate root (`main.rs`):
 //!
-//! * `enum Doc { Core, Objects, Events, Delegation, Connectors, Presentation }` (`Copy`,
+//! * `enum Doc { Core, Objects, Events, Delegation, Connectors, Presentation, Mcp, .. }` (`Copy`,
 //!   `PartialEq`, `Debug`) with `Doc::slug(self) -> &'static str`: `"core"`, `"objects"`,
-//!   `"events"`, `"delegation"`, `"connectors"`, `"presentation"`.
+//!   `"events"`, `"delegation"`, `"connectors"`, `"presentation"`, `"mcp"`.
 //! * `struct CheckDoc { id: &'static str, doc: Doc, section: &'static str }` and
 //!   `static CHECK_DOCS: &[CheckDoc]`, one row per check id; `section` is a heading of that
 //!   document with the anchor and any `(OPTIONAL, feature ...)` marker removed.
@@ -24,152 +24,210 @@
 //!   `Json` (#1447); an unknown profile or format value, a missing value or an unknown flag is an
 //!   `Err` that names the offending text.
 //!
-//! The headings below were generated once from the split drafts at stackumi/restact commit
-//! 255a0e9: every `#`..`####` heading of each
+//! The headings below were generated once from the split drafts at restact/restact commit
+//! ac7a73370: every `#`..`####` heading of each
 //! `draft-byrd-restact-<doc>-00.md`, outside code fences, minus the `{#anchor}` and the trailing
 //! `(OPTIONAL, feature ...)` marker, de-duplicated within a document. A heading added to a draft
 //! later is added here with the check that maps to it.
 
-use crate::{check_doc, check_label, colour, missing_core_tokens, parse_args, skips_for_token, Doc, Format, Profile, CHECK_DOCS, CORE_TOKENS};
+use crate::{
+    check_doc, check_label, colour, missing_core_tokens, parse_args, skips_for_token, Doc, Format, Profile, CHECK_DOCS,
+    CORE_TOKENS,
+};
 use std::collections::HashSet;
 
 const SPEC_HEADINGS: &[(&str, &[&str])] = &[
-    ("core", &[
-        "Introduction",
-        "Design goals",
-        "Relationship to REST",
-        "Conventions and Terminology",
-        "Protocol Overview",
-        "Conformance and Feature Discovery",
-        "Extension specifications",
-        "Base URL",
-        "Addressing",
-        "Grammar",
-        "The three addressing forms",
-        "HTTP Method Semantics",
-        "Object data (the noun)",
-        "Verb invocation (the bare verb)",
-        "Verb properties (the program itself)",
-        "Verb Resolution and Inheritance",
-        "Representations",
-        "Native representation",
-        "Refusing a caller who may not read",
-        "Verb code: source and executable",
-        "Verb declaration (deployment profile)",
-        "Verbs at Root Scope",
-        "Capability Model",
-        "The guest contract (WIT)",
-        "Caller Identity",
-        "Resource Limits",
-        "Composition",
-        "Authorization and Identity",
-        "Authentication",
-        "Authorization policy",
-        "The simple (MOO-style) profile",
-        "Ownership is fixed",
-        "Execution identity",
-        "Consistency",
-        "Collections: Listing, Pagination, Filtering, Field Masks",
-        "Asynchronous Operations",
-        "Errors",
-        "Discovery",
-        "Security Considerations",
-        "IANA Considerations",
-        "Guest Contract (WIT package `rest-act:plugin`)",
-        "Implementation Status and Experience",
-        "Acknowledgments",
-    ]),
-    ("objects", &[
-        "Introduction",
-        "Relationship to REST:ACT",
-        "Object collection listing",
-        "Object Binding",
-        "Prefix-inherited object policy",
-        "Optional JSON:API representation",
-        "Deployment history and rollback",
-        "Conditional verb management",
-        "Object Data Access",
-        "Refusing a caller who may not read",
-        "Active Properties (Accessor Verbs)",
-        "Declared Data Properties",
-        "Binary values",
-        "The read tier",
-        "Security Considerations",
-        "IANA Considerations",
-    ]),
-    ("events", &[
-        "Introduction",
-        "Relationship to REST:ACT",
-        "Events, Triggers, and Scheduling",
-        "Publishing events",
-        "The read set of an invocation",
-        "Delivering events to clients (SSE)",
-        "Verb subscriptions",
-        "Registration resources",
-        "Firing outcomes",
-        "Security Considerations",
-        "IANA Considerations",
-    ]),
-    ("delegation", &[
-        "Introduction",
-        "Relationship to REST:ACT",
-        "Operator ownership recovery",
-        "Path-scoped sub-tokens",
-        "Delegated tokens",
-        "Client actors",
-        "The provenance facet",
-        "Security Considerations",
-        "IANA Considerations",
-    ]),
-    ("connectors", &[
-        "Introduction",
-        "Relationship to REST:ACT",
-        "The mediated secrets mount",
-        "The mediated outbound call",
-        "Model Completion",
-        "The budget",
-        "Codes and discovery",
-        "Security Considerations",
-        "IANA Considerations",
-    ]),
-    ("presentation", &[
-        "Introduction",
-        "Relationship to REST:ACT",
-        "A presentation verb",
-        "The media type",
-        "The component catalog (the trust boundary)",
-        "Conformance requirements",
-        "Security model",
-        "Discovery",
-        "Relationship to other REST:ACT features",
-        "Out of scope",
-        "Security Considerations",
-        "IANA Considerations",
-    ]),
-    ("http-verbs", &[
-        "Introduction",
-        "Relationship to REST:ACT",
-        "Terminology",
-        "Feature tokens and absent servers",
-        "The guest contract",
-        "Deployment parameters",
-        "Request access",
-        "Response control",
-        "Status",
-        "Response header fields",
-        "The Location field",
-        "Content type and body",
-        "Caching and validators",
-        "The commit predicate",
-        "Other entries",
-        "Which rules are fixed",
-        "Discovery",
-        "Codes",
-        "Scheme rules",
-        "Security Considerations",
-        "IANA Considerations",
-        "Reference-host defaults (informative)",
-    ]),
+    (
+        "core",
+        &[
+            "Introduction",
+            "Design goals",
+            "Relationship to REST",
+            "Conventions and Terminology",
+            "Protocol Overview",
+            "Conformance and Feature Discovery",
+            "Extension specifications",
+            "Addressing",
+            "Base URL",
+            "Cross-origin scripts",
+            "Grammar",
+            "The three addressing forms",
+            "HTTP Method Semantics",
+            "Object data (the noun)",
+            "Verb invocation (the bare verb)",
+            "Verb properties (the program itself)",
+            "Verb Resolution and Inheritance",
+            "Representations",
+            "Native representation",
+            "Refusing a caller who may not read",
+            "Verb code: source and executable",
+            "Verb declaration (deployment profile)",
+            "The reference upload",
+            "Capability Model",
+            "The guest contract (WIT)",
+            "Caller Identity",
+            "Resource Limits",
+            "Composition",
+            "Authorization and Identity",
+            "Authentication",
+            "Authorization policy",
+            "The simple (MOO-style) profile",
+            "Ownership is fixed",
+            "Execution identity",
+            "Invocation write scope",
+            "Operator Subjects",
+            "Verbs at Root Scope",
+            "Consistency",
+            "Collections: Listing, Pagination, Filtering, Field Masks",
+            "Asynchronous Operations",
+            "Listing operations",
+            "Errors",
+            "Operator Reset",
+            "Discovery",
+            "Ownership marker",
+            "Security Considerations",
+            "IANA Considerations",
+            "Guest Contract (WIT package `rest-act:plugin`)",
+            "Pairwise Subject Test Values",
+            "Implementation Status and Experience",
+            "Acknowledgments",
+        ],
+    ),
+    (
+        "objects",
+        &[
+            "Introduction",
+            "Relationship to REST:ACT",
+            "Object collection listing",
+            "Object Binding",
+            "Prefix-inherited object policy",
+            "Optional JSON:API representation",
+            "Deployment history and rollback",
+            "Conditional verb management",
+            "Object Data Access",
+            "The read tier",
+            "Sealed subject values",
+            "Refusing a caller who may not read",
+            "Active Properties (Accessor Verbs)",
+            "Declared Data Properties",
+            "Binary values",
+            "Security Considerations",
+            "IANA Considerations",
+        ],
+    ),
+    (
+        "events",
+        &[
+            "Introduction",
+            "Relationship to REST:ACT",
+            "Events, Triggers, and Scheduling",
+            "Publishing events",
+            "The read set of an invocation",
+            "Delivering events to clients (SSE)",
+            "Verb subscriptions",
+            "The subscription resource",
+            "Schedules",
+            "Registration resources",
+            "Firing outcomes",
+            "Security Considerations",
+            "IANA Considerations",
+        ],
+    ),
+    (
+        "delegation",
+        &[
+            "Introduction",
+            "Relationship to REST:ACT",
+            "Operator ownership recovery",
+            "Path-scoped sub-tokens",
+            "Delegated tokens",
+            "Client actors",
+            "The provenance facet",
+            "Security Considerations",
+            "IANA Considerations",
+        ],
+    ),
+    (
+        "connectors",
+        &[
+            "Introduction",
+            "Relationship to REST:ACT",
+            "The mediated secrets mount",
+            "The mediated outbound call",
+            "Codes of the mediated call",
+            "Model Completion",
+            "The budget",
+            "Codes and discovery",
+            "Webhook Delivery",
+            "Security Considerations",
+            "IANA Considerations",
+        ],
+    ),
+    (
+        "presentation",
+        &[
+            "Introduction",
+            "Relationship to REST:ACT",
+            "A presentation verb",
+            "The media type",
+            "The component catalog (the trust boundary)",
+            "Conformance requirements",
+            "Security model",
+            "Discovery",
+            "Relationship to other REST:ACT features",
+            "Out of scope",
+            "Security Considerations",
+            "IANA Considerations",
+        ],
+    ),
+    (
+        "http-verbs",
+        &[
+            "Introduction",
+            "Relationship to REST:ACT",
+            "Terminology",
+            "Feature tokens and absent servers",
+            "The guest contract",
+            "Deployment parameters",
+            "Request access",
+            "Declared query parameters",
+            "Response control",
+            "Status",
+            "Response header fields",
+            "The Location field",
+            "Content type and body",
+            "Caching and validators",
+            "The commit predicate",
+            "Other entries",
+            "Which rules are fixed",
+            "Discovery",
+            "Codes",
+            "Webhook verification",
+            "Declaring verification",
+            "The verifiers member",
+            "Verifying a delivery",
+            "Scheme rules",
+            "Replay",
+            "The entry gate",
+            "Cost of a delivery",
+            "Failures and audit",
+            "Handshakes",
+            "Security Considerations",
+            "IANA Considerations",
+            "Reference-host defaults (informative)",
+        ],
+    ),
+    (
+        "mcp",
+        &[
+            "Introduction",
+            "Relationship to REST:ACT",
+            "Model Context Protocol Facet",
+            "Delegated tokens",
+            "Security Considerations",
+            "IANA Considerations",
+        ],
+    ),
 ];
 
 /// Every check id the runner registered before RD2 (the `r.run`/`r.run_cond`/`r.skip`/`r.fail`
@@ -180,12 +238,21 @@ const LEGACY_IDS: &[&str] = &[
     "ACL/PROP-MATCHER",
     "AUTHZ/ANCESTOR-CLAIM",
     "AUTHZ/ANCESTOR-CLAIM-VERB-FRAME",
+    "AUTHZ/ANCHOR-DELETE",
     "AUTHZ/ANON-401",
     "AUTHZ/ASYNC-OWNER",
     "AUTHZ/BADTOKEN-401",
+    "AUTHZ/DATAPLANE-QUERY",
+    "OPT/ACCESSOR-QUERY-01",
+    "OPT/DATAPLANE-QUERY-01",
+    "OPT/DATAPLANE-QUERY-02",
+    "OPT/DATAPLANE-QUERY-03",
+    "OPT/OBJLIST-QUERY-01",
     "AUTHZ/BORN-PRIVATE",
     "AUTHZ/CAS-NONREADER",
     "AUTHZ/CASCADE-FAILCLOSED",
+    "AUTHZ/CASCADE-PARITY",
+    "AUTHZ/CASCADE-REFUSE-PARITY",
     "AUTHZ/COND-VERB-AUTHZ-FIRST",
     "AUTHZ/COND-VERB-CODE",
     "AUTHZ/COND-VERB-FACETS",
@@ -199,6 +266,9 @@ const LEGACY_IDS: &[&str] = &[
     "AUTHZ/DELEG-CLIENT",
     "AUTHZ/DELEG-CLIENT-SUBJECT",
     "AUTHZ/DELEG-ELEVATED-DOOR",
+    "AUTHZ/DELEG-MCP-READONLY",
+    "AUTHZ/DELEG-MCP-REVOKE",
+    "AUTHZ/DELEG-MCP-WRITE",
     "AUTHZ/DELEG-ELEVATED-DOOR-POLICY",
     "AUTHZ/DELEG-ELEVATED-DOOR-SCHEDULE",
     "AUTHZ/DELEG-EVENT-ACTOR-FRAMES",
@@ -217,6 +287,8 @@ const LEGACY_IDS: &[&str] = &[
     "AUTHZ/DELEG-REGISTRATION",
     "AUTHZ/DELEG-REVOKE",
     "AUTHZ/DELEG-ROLLBACK-RESTAMP",
+    "AUTHZ/DELEG-SECRET-COMPOSE",
+    "AUTHZ/DELEG-SECRET-FACET",
     "AUTHZ/DELEG-SECRET-VALUE",
     "AUTHZ/DELEG-SUBTOKEN-NOT-A-PATH-IN",
     "AUTHZ/DELEG-TRACES",
@@ -229,6 +301,10 @@ const LEGACY_IDS: &[&str] = &[
     "AUTHZ/JS-COMPOSE-CALLER",
     "AUTHZ/JS-OTHER-403",
     "AUTHZ/KEEP-ON-REPLACE",
+    "AUTHZ/MCP-ANON-TOOL-ERROR",
+    "AUTHZ/MCP-BADTOKEN-401",
+    "AUTHZ/MCP-OPERATION-OWNER",
+    "AUTHZ/MCP-SUBTOKEN-REFUSED",
     "AUTHZ/OBJLIST-FILTER",
     "AUTHZ/OBJLIST-PREFIX",
     "AUTHZ/NONREADER-PRECONDITION",
@@ -239,6 +315,7 @@ const LEGACY_IDS: &[&str] = &[
     "AUTHZ/OWNER-FIXED-OBJ",
     "AUTHZ/OWNER-FIXED-VERB",
     "AUTHZ/OWNER-GIVER-CODE",
+    "AUTHZ/POLICY-NESTED-ANCHOR",
     "AUTHZ/POLICY-OWNER-ONLY",
     "AUTHZ/POLICY-READBACK-OWNER",
     "AUTHZ/PY-COMPOSE-CALLER",
@@ -253,6 +330,96 @@ const LEGACY_IDS: &[&str] = &[
     "AUTHZ/REDEPLOY-MANAGE-403",
     "AUTHZ/REDEPLOY-NONGRANTEE-403",
     "AUTHZ/ROOT-SCOPE-DEFINE-403",
+    "OPT/JSG-ASYNC-HANDLE",
+    "OPT/JSG-ASYNC-PENDING",
+    "OPT/JSG-ASYNC-REJECT",
+    "OPT/JSG-ASYNC-VALUE",
+    "OPT/JSG-ERR-CAUGHT",
+    "OPT/JSG-ERR-MALFORMED-CODE",
+    "OPT/JSG-ERR-OWN-CODE",
+    "OPT/JSG-ERR-RETHROW",
+    "OPT/JSG-ERR-SCRIPT-ERROR-CODE",
+    "OPT/JSG-ERR-SERVER-CODE",
+    "OPT/JSG-ERR-THROW",
+    "OPT/JSG-ERR-UNCLOSED-TAG",
+    "OPT/JSG-HANDLE-ABSENT",
+    "OPT/JSG-HANDLE-APPLY",
+    "OPT/JSG-HANDLE-NOT-FUNCTION",
+    "OPT/JSG-HANDLE-REFUSED",
+    "OPT/JSG-HANDLE-SYMBOL-KEY",
+    "OPT/JSG-HTTP-HANDLE",
+    "OPT/JSG-HTTP-INVOKE",
+    "OPT/JSG-INPUT-EMPTY",
+    "OPT/JSG-INPUT-UTF8",
+    "OPT/JSG-INVOKE",
+    "OPT/JSG-JOBS-AFTER-READ",
+    "OPT/JSG-JOBS-ENTRY-THROWS",
+    "OPT/JSG-JOBS-HANDLE",
+    "OPT/JSG-JOBS-HANDLED",
+    "OPT/JSG-JOBS-JOB-THROWS",
+    "OPT/JSG-JOBS-ORDER",
+    "OPT/JSG-JOBS-RUN",
+    "OPT/JSG-JOBS-TOP-LEVEL",
+    "OPT/JSG-JOBS-UNHANDLED",
+    "OPT/JSG-PLAIN-HANDLE",
+    "OPT/JSG-RETURN-BYTES",
+    "OPT/JSG-RETURN-JSON",
+    "OPT/JSG-RETURN-NONE",
+    "OPT/JSG-RETURN-STRING",
+    "OPT/JSG-RETURN-UNSERIALIZABLE",
+    "OPT/PYG-ASYNC-DEF",
+    "OPT/PYG-ERR-CAUGHT",
+    "OPT/PYG-ERR-MALFORMED-CODE",
+    "OPT/PYG-ERR-OWN-CODE",
+    "OPT/PYG-ERR-RETHROW",
+    "OPT/PYG-ERR-SCRIPT-ERROR-CODE",
+    "OPT/PYG-ERR-SERVER-CODE",
+    "OPT/PYG-ERR-THROW",
+    "OPT/PYG-ERR-UNCLOSED-TAG",
+    "OPT/PYG-HANDLE-ABSENT",
+    "OPT/PYG-HANDLE-APPLY",
+    "OPT/PYG-HANDLE-REFUSED",
+    "OPT/PYG-HTTP-HANDLE",
+    "OPT/PYG-HTTP-INVOKE",
+    "OPT/PYG-INPUT-EMPTY",
+    "OPT/PYG-INPUT-UTF8",
+    "OPT/PYG-INVOKE",
+    "OPT/PYG-PLAIN-HANDLE",
+    "OPT/PYG-RETURN-BIG-INT",
+    "OPT/PYG-RETURN-BYTES",
+    "OPT/PYG-RETURN-JSON",
+    "OPT/PYG-RETURN-NONE",
+    "OPT/PYG-RETURN-STRING",
+    "OPT/WSCOPE-ROWS",
+    "OPT/WSCOPE-INSIDE",
+    "OPT/WSCOPE-SAME-ANSWER",
+    "OPT/WSCOPE-SET",
+    "OPT/WSCOPE-SETAT",
+    "OPT/WSCOPE-SETATIF",
+    "OPT/WSCOPE-REMOVE",
+    "OPT/WSCOPE-REMOVEAT",
+    "OPT/WSCOPE-SETBYTES",
+    "OPT/WSCOPE-SETBYTESAT",
+    "OPT/WSCOPE-SETSUBJECT",
+    "OPT/WSCOPE-SETSUBJECTAT",
+    "OPT/WSCOPE-CREATE",
+    "OPT/WSCOPE-SHARED",
+    "OPT/WSCOPE-PUBLISH",
+    "OPT/WSCOPE-PUT",
+    "OPT/WSCOPE-PATCH",
+    "OPT/WSCOPE-DELETE",
+    "OPT/WSCOPE-400-SYNTAX",
+    "OPT/WSCOPE-400-EMPTY",
+    "OPT/WSCOPE-400-TOO-MANY",
+    "OPT/WSCOPE-400-ADDRESSABLE",
+    "OPT/WSCOPE-400-ROUTE",
+    "OPT/WSCOPE-NONE",
+    "OPT/WSCOPE-FUNCTION",
+    "OPT/WSCOPE-COMPOSED",
+    "OPT/WSCOPE-RUNS-AS-OWN",
+    "OPT/WSCOPE-RUNS-AS-OTHER",
+    "OPT/WSCOPE-RUNS-AS-OTHER-COMPOSED",
+    "OPT/WSCOPE-ECHO",
     "AUTHZ/ROOT-SCOPE-REPLACE-403",
     "AUTHZ/RUNS-AS-OWNER",
     "AUTHZ/SUBDELIVER-DELETE",
@@ -263,6 +430,7 @@ const LEGACY_IDS: &[&str] = &[
     "AUTHZ/VND-EXEC",
     "AUTHZ/VND-EXEC-COMPOSE",
     "AUTHZ/VND-HIDDEN",
+    "AUTHZ/WRITE-AUTHORITY-OWNER-403",
     "COMPOSE/CALLS-COMMA",
     "COMPOSE/EDGE-KIND",
     "COMPOSE/PATTERN-RAO",
@@ -272,9 +440,13 @@ const LEGACY_IDS: &[&str] = &[
     "CORE/ADDR-03",
     "CORE/ADDR-04",
     "CORE/ADDR-05",
+    "CORE/CALLS-SCHEME-01",
+    "CORE/PATH-UTF8-01",
+    "CORE/PATH-UTF8-02",
     "CORE/BASE-01",
     "CORE/BASE-02",
     "CORE/BASE-03",
+    "CORE/CORS-01",
     "CORE/BASE-04",
     "CORE/CONS-01",
     "CORE/DISC-01",
@@ -287,6 +459,7 @@ const LEGACY_IDS: &[&str] = &[
     "CORE/LIM-02",
     "CORE/LIM-04",
     "CORE/LIM-05",
+    "CORE/META-ENTRY",
     "CORE/METH-01",
     "CORE/METH-02",
     "CORE/METH-03",
@@ -299,13 +472,20 @@ const LEGACY_IDS: &[&str] = &[
     "CORE/OBJBIND-TOKEN",
     "CORE/QINPUT-01",
     "CORE/QINPUT-02",
+    "CORE/QUERY-01",
+    "CORE/QUERY-02",
+    "CORE/QUERY-03",
+    "CORE/QUERY-04",
     "CORE/RES-01",
     "CORE/RES-02",
+    "CORE/WILDCARD-NAME-01",
+    "OPT/WILDCARD-PROP-01",
     "CORE/RES-03",
     "CORE/RES-04",
     "CORE/RES-05",
     "CORE/RESERVED-DELEG-AUD-01",
     "CORE/RESERVED-READSET-01",
+    "CORE/VPROP-HEAD",
     "DISC/IDENTITY-CONSISTENCY",
     "DISC/REFERENCE-DEPLOYMENT",
     "DISC/VERB-SUB-READ-GATE",
@@ -358,6 +538,12 @@ const LEGACY_IDS: &[&str] = &[
     "OPT/CODE-02",
     "OPT/CODE-03",
     "OPT/CODE-04",
+    "OPT/CODE-OVERRIDE-01",
+    "OPT/CODE-OVERRIDE-02",
+    "OPT/CODE-OVERRIDE-03",
+    "OPT/CODE-OVERRIDE-04",
+    "OPT/CODE-OVERRIDE-05",
+    "OPT/CODE-OVERRIDE-06",
     "OPT/COMP-01",
     "OPT/COMP-02",
     "OPT/COMP-03",
@@ -407,13 +593,20 @@ const LEGACY_IDS: &[&str] = &[
     "OPT/EVENT-REPLAY-AUTHZ-FLOOR",
     "OPT/EVENT-RESERVED-NAMES",
     "OPT/EVENT-SSE-GATE",
+    "OPT/FAILDETAIL-ASYNC",
+    "OPT/FAILDETAIL-COMPOSED",
+    "OPT/FAILDETAIL-JS",
+    "OPT/FAILDETAIL-PY",
+    "OPT/FAILDETAIL-TRAP",
     "OPT/FNCOND-ACCESSOR-01",
     "OPT/HOOK-BINARY",
     "OPT/HOOK-NO-FAIL-TRIGGER",
     "OPT/HOOK-ONCREATE",
     "OPT/HOOK-READ-GATE",
+    "OPT/HOOK-CHAIN-BOUND",
     "OPT/HOOKNAME-01",
     "OPT/HTTPV-ABSENT",
+    "OPT/HTTPV-API-ROOT",
     "OPT/HTTPV-ASYNC",
     "OPT/HTTPV-CACHING",
     "OPT/HTTPV-COMMIT",
@@ -427,25 +620,75 @@ const LEGACY_IDS: &[&str] = &[
     "OPT/HTTPV-IDEMPOTENCY",
     "OPT/HTTPV-LOCATION",
     "OPT/HTTPV-LOCATION-GRANT",
+    "OPT/HTTPV-LOCATION-RELATIVE",
     "OPT/HTTPV-MCP-BINARY",
     "OPT/HTTPV-MCP-RESPONSE",
     "OPT/HTTPV-REQUEST-ACCESS",
+    "OPT/HTTPV-QUERY-DEPLOY",
+    "OPT/HTTPV-QUERY-DISCOVERY",
+    "OPT/HTTPV-QUERY-FRAMES",
+    "OPT/HTTPV-QUERY-READ",
+    "OPT/HTTPV-QUERY-REFUSE",
+    "OPT/HTTPV-QUERY-STAR",
     "OPT/HTTPV-REQUEST-FRAMES",
     "OPT/HTTPV-SCRIPT-NO-HTTP-TRAPS",
     "OPT/HTTPV-SETTER-STICKY",
     "OPT/HTTPV-STATUS-BASELINE",
     "OPT/HTTPV-STATUS-REFUSED",
+    "OPT/IDEM-IN-FLIGHT",
+    "OPT/IDEM-ASYNC",
+    "OPT/DEPLOY-UNKNOWN-PARAM",
+    "OPT/SECRETS-BIRTH-POLICY",
+    "OPT/SECRETS-PUT-VALUE",
+    "OPT/SECRETS-SEAL",
+    "OPT/SECRETS-SEAL-COMPOSE",
+    "OPT/SECRETS-SEAL-DEPLOY",
+    "OPT/SECRETS-SEAL-DISCOVERY",
+    "OPT/SECRETS-SEAL-FACET",
+    "OPT/SECRETS-SEAL-IFVERSION",
+    "OPT/SECRETS-SEAL-OFF-MOUNT",
+    "OPT/SECRETS-SEAL-QUERY",
+    "OPT/SECRETS-SEAL-REFUSALS",
+    "OPT/SECRETS-SEAL-REGISTRATION",
     "OPT/WEBHOOK-GITHUB",
+    "OPT/WEBHOOK-IN-FLIGHT",
+    "OPT/WEBHOOK-METHOD",
     "OPT/WEBHOOK-SLACK",
     "OPT/WEBHOOK-STANDARD",
     "OPT/WEBHOOK-STRIPE",
     "OPT/JS-COMPOSE-DENY",
+    "OPT/LEADSLASH-MCP",
+    "OPT/LEADSLASH-TOPIC",
+    "OPT/LEADSLASH-VERB",
+    "OPT/MCP-GET-OPERATION",
+    "OPT/MCP-RESULT-TEXT",
+    "OPT/MCP-TOOLS",
+    "OPT/MCP-WRONG-KIND",
     "OPT/JS-OBJECT-DENY",
+    "OPT/GRANT-FLAGS",
     "OPT/LIM-03",
+    "OPT/OBJACCESS-01",
+    "OPT/OBJACCESS-02",
+    "OPT/OBJACCESS-03",
+    "OPT/OBJACCESS-04",
+    "OPT/OBJACCESS-05",
+    "OPT/OBJACCESS-06",
+    "OPT/OBJACCESS-INHERIT-01",
+    "OPT/OBJACCESS-SCOPE-01",
+    "OPT/OBJACCESS-GRANT-01",
+    "OPT/DELETE-REFUSE-CASCADE",
     "OPT/OBJBIND-01",
     "OPT/OBJBIND-CASCADE",
+    "OPT/OBJBIND-ELEVATED-DELETE",
     "OPT/OBJBIND-GATE",
     "OPT/OBJBIND-LEADING-WILDCARD",
+    "OPT/OBJDELETE-01",
+    "OPT/OBJDELETE-AUTHORITY",
+    "OPT/OBJDELETE-FUNCTION",
+    "OPT/OBJDELETE-NOTFOUND",
+    "OPT/OBJDELETE-PATTERN",
+    "OPT/OBJDELETE-READ",
+    "OPT/OBJDELETE-STRICT",
     "OPT/OBJLIST-01",
     "OPT/OBJLIST-PREFIX-01",
     "OPT/OBJLIST-TOKEN-01",
@@ -453,7 +696,14 @@ const LEGACY_IDS: &[&str] = &[
     "OPT/OBJPOL-READ-02",
     "OPT/OBJPOL-READ-03",
     "OPT/OBJQUERY-01",
+    "OPT/OBJQUERY-COMMITTED-01",
+    "OPT/OBJQUERY-MASK-01",
+    "OPT/OBJQUERY-ORDER-01",
+    "OPT/OBJQUERY-ORDER-02",
+    "OPT/OBJQUERY-PREFIX-01",
     "OPT/OBJREMOVE-01",
+    "OPT/OBJREMOVEBYTES-01",
+    "OPT/OBJSHAPE-COMMITTED-01",
     "OPT/OBJWRITE-RESERVED-NAME",
     "OPT/OPENAPI-01",
     "OPT/OPS-LIST-01",
@@ -461,6 +711,8 @@ const LEGACY_IDS: &[&str] = &[
     "OPT/OPTS-02",
     "OPT/POL-01",
     "OPT/POL-02",
+    "OPT/PRES-KIND-01",
+    "OPT/PRES-VIEW-01",
     "OPT/PRODUCES-01",
     "OPT/PROPDEF-01",
     "OPT/PROPDEF-02",
@@ -479,8 +731,13 @@ const LEGACY_IDS: &[&str] = &[
     "OPT/TYPED-02",
     "OPT/TYPED-03",
     "OPT/VERB-DESCRIPTION",
+    "OPT/VERB-OWNED-01",
+    "OPT/VERB-OWNED-02",
+    "OPT/VERB-OWNED-03",
+    "OPT/VERB-OWNED-04",
     "OPT/VERB-SCHEMAS-01",
     "OPT/VERB-SCHEMAS-02",
+    "OPT/VERB-SCHEMAS-03",
     "OPT/VND-01",
     "OPT/VND-02",
     "OPT/VND-03",
@@ -510,7 +767,12 @@ const RENAMED_TO: [(&str, Doc, &str); 3] = [
 fn runner_source() -> String {
     let src = include_str!("main.rs").replace("\r\n", "\n");
     match src.split_once("#[cfg(test)]\nmod tests") {
-        Some((head, _)) => head.to_string(),
+        // The groups in their own files register ids at their call sites like any other.
+        Some((head, _)) => {
+            [head, include_str!("write_scope.rs"), include_str!("guest_contract.rs"), include_str!("failure_detail.rs")]
+                .join("\n")
+                .replace("\r\n", "\n")
+        }
         None => panic!("the test module marker moved; update runner_source"),
     }
 }
@@ -555,17 +817,13 @@ fn args(v: &[&str]) -> Vec<String> {
     v.iter().map(|s| (*s).to_string()).collect()
 }
 
+/// Table completeness, heading validity, printed labels, and document span.
 #[test]
-fn the_scan_finds_the_registered_checks() {
-    let n = registered_ids().len();
-    assert!(n > 150, "the scan found only {n} ids; the call patterns drifted");
-}
-
-/// D17: one table maps EVERY check id to its defining document; no id twice, none missing,
-/// none for a check that is not registered.
-#[test]
-fn every_registered_check_has_exactly_one_row() {
+fn check_docs_table_completeness_headings_and_labels() {
     let registered = registered_ids();
+    assert!(registered.len() > 150, "the scan found only {} ids; the call patterns drifted", registered.len());
+
+    // D17: one table maps EVERY check id to its defining document; no duplicates, missing, or orphans.
     let mut seen = std::collections::BTreeMap::<&str, usize>::new();
     for r in CHECK_DOCS {
         *seen.entry(r.id).or_default() += 1;
@@ -576,38 +834,36 @@ fn every_registered_check_has_exactly_one_row() {
     assert!(missing.is_empty(), "registered checks with no row: {missing:?}");
     let orphans: Vec<_> = seen.keys().filter(|id| !registered.contains(**id)).collect();
     assert!(orphans.is_empty(), "rows for ids no check registers: {orphans:?}");
-}
 
-/// A row's section is a heading that exists in its document at the split commit.
-#[test]
-fn no_row_names_a_section_its_document_lacks() {
+    // Every non-Restactd row's section exists in SPEC_HEADINGS; printed label derives from row.
+    assert!(SPEC_HEADINGS.iter().all(|(slug, _)| *slug != "restactd"));
     let mut bad = Vec::new();
     for r in CHECK_DOCS {
-        // Only `Restactd` rows (behaviour no draft defines yet) are exempt; their section is a token.
+        assert_eq!(check_label(r.id), format!("{} §{}", r.doc.slug(), r.section), "label of {}", r.id);
         if r.doc == Doc::Restactd {
             continue;
         }
-        let heads = SPEC_HEADINGS.iter().find(|(slug, _)| *slug == r.doc.slug()).map(|(_, h)| *h);
-        let heads = heads.unwrap_or_else(|| panic!("no heading list for document {}", r.doc.slug()));
+        let heads = SPEC_HEADINGS
+            .iter()
+            .find(|(slug, _)| *slug == r.doc.slug())
+            .map(|(_, h)| *h)
+            .unwrap_or_else(|| panic!("no heading list for document {}", r.doc.slug()));
         if !heads.contains(&r.section) {
             bad.push(format!("{} -> {} / {:?}", r.id, r.doc.slug(), r.section));
         }
     }
     assert!(bad.is_empty(), "rows whose section is not a heading of their document:\n{}", bad.join("\n"));
-}
-
-/// The report label is derived from the row: document slug, then the section title.
-#[test]
-fn the_printed_label_comes_from_the_table() {
-    for r in CHECK_DOCS {
-        assert_eq!(check_label(r.id), format!("{} §{}", r.doc.slug(), r.section), "label of {}", r.id);
-    }
     assert_eq!(check_label("CORE/DISC-01"), "core §Discovery");
+
+    // Table spans all covered documents.
+    for doc in [Doc::Core, Doc::Objects, Doc::Events, Doc::Delegation, Doc::HttpVerbs, Doc::Mcp] {
+        assert!(CHECK_DOCS.iter().any(|r| r.doc == doc), "no check is defined by {}", doc.slug());
+    }
 }
 
-/// D17: only the three ids that test moving features change; every other id is unchanged.
+/// D17: only the three ids that test moving features change, and all three moved out of core.
 #[test]
-fn only_three_ids_are_renamed() {
+fn renamed_check_ids_and_core_exclusion() {
     for old in RENAMED {
         assert!(check_doc(old).is_none(), "{old} must be renamed away");
         assert!(!registered_ids().contains(old), "{old} is still registered");
@@ -615,41 +871,62 @@ fn only_three_ids_are_renamed() {
     for (new, doc, _) in RENAMED_TO {
         assert!(new.starts_with("OPT/"), "{new}: a token-gated extension check takes the OPT/ prefix");
         assert_eq!(row(new).doc, doc, "{new} belongs to {}", doc.slug());
+        assert_ne!(row(new).doc, Doc::Core, "{new} tests an extension's feature");
+        assert!(!Profile::Core.includes(new), "--profile core must not run {new}");
         assert!(registered_ids().contains(new), "{new} is not registered");
     }
-    let kept: std::collections::BTreeSet<&str> = LEGACY_IDS.iter().copied().filter(|id| !RENAMED.contains(id)).collect();
-    let now: std::collections::BTreeSet<&str> = CHECK_DOCS.iter().map(|r| r.id).filter(|id| !RENAMED_TO.iter().any(|(n, _, _)| n == id)).collect();
+    let kept: std::collections::BTreeSet<&str> =
+        LEGACY_IDS.iter().copied().filter(|id| !RENAMED.contains(id)).collect();
+    let now: std::collections::BTreeSet<&str> =
+        CHECK_DOCS.iter().map(|r| r.id).filter(|id| !RENAMED_TO.iter().any(|(n, _, _)| n == id)).collect();
     let dropped: Vec<_> = kept.difference(&now).collect();
     let added: Vec<_> = now.difference(&kept).collect();
     assert!(dropped.is_empty(), "ids that vanished or were renamed: {dropped:?}");
     assert!(added.is_empty(), "ids that appeared beyond the three renames: {added:?}");
 }
 
+/// Document and section mappings for core, delegation, and moved sections.
 #[test]
-fn the_renamed_checks_moved_out_of_the_core() {
-    for (new, _, _) in RENAMED_TO {
-        assert_ne!(row(new).doc, Doc::Core, "{new} tests an extension's feature");
-        assert!(!Profile::Core.includes(new), "--profile core must not run {new}");
+fn document_and_section_mappings() {
+    // Core rows that must be included in `--profile core`.
+    let core_cases: &[(&str, &str)] = &[
+        ("OPT/EVENT-RESERVED-NAMES", "Grammar"),
+        ("AUTHZ/OWNER-FIXED-OBJ", "Ownership is fixed"),
+        ("AUTHZ/OWNER-FIXED-VERB", "Ownership is fixed"),
+        ("AUTHZ/OWNER-CLIENT-SUBJECT", "Ownership is fixed"),
+        ("CORE/BASE-01", "Base URL"),
+        ("CORE/BASE-02", "Base URL"),
+        ("CORE/BASE-03", "Base URL"),
+        ("CORE/BASE-04", "Security Considerations"),
+        ("CORE/QINPUT-01", "Verb invocation (the bare verb)"),
+        ("CORE/QINPUT-02", "Verb invocation (the bare verb)"),
+        ("CORE/META-ENTRY", "Verb properties (the program itself)"),
+        ("CORE/VPROP-HEAD", "Verb properties (the program itself)"),
+        ("CORE/RESERVED-READSET-01", "Extension specifications"),
+        ("CORE/RESERVED-DELEG-AUD-01", "Extension specifications"),
+        ("CORE/LIM-01", "Resource Limits"),
+        ("CORE/LIM-02", "Resource Limits"),
+        ("CORE/LIM-04", "Resource Limits"),
+        ("CORE/LIM-05", "Resource Limits"),
+    ];
+    for (id, section) in core_cases {
+        let r = row(id);
+        assert_eq!((r.doc, r.section), (Doc::Core, *section), "{id}");
+        assert!(Profile::Core.includes(id), "--profile core must run {id}");
     }
-}
 
-/// RD-notes: the reserved event names stay in the core's Grammar section.
-#[test]
-fn event_reserved_names_is_core_grammar() {
-    let r = row("OPT/EVENT-RESERVED-NAMES");
-    assert_eq!((r.doc, r.section), (Doc::Core, "Grammar"));
-    assert!(Profile::Core.includes("OPT/EVENT-RESERVED-NAMES"));
-}
-
-/// RD-notes: the delegated-token checks map to Delegation's named sections.
-#[test]
-fn the_delegation_checks_map_to_delegation_sections() {
+    // Delegation rows (36 AUTHZ/DELEG-* ids, four of them Mcp, + 3 recovery/subtoken rows), all excluded from core.
     let deleg: Vec<&str> = LEGACY_IDS.iter().copied().filter(|id| id.starts_with("AUTHZ/DELEG-")).collect();
-    assert_eq!(deleg.len(), 31, "the base has 31 AUTHZ/DELEG-* checks");
+    assert_eq!(deleg.len(), 36, "the base has 36 AUTHZ/DELEG-* checks");
     for id in deleg {
         let want = match id {
             "AUTHZ/DELEG-CLIENT" | "AUTHZ/DELEG-CLIENT-SUBJECT" => "Client actors",
             "AUTHZ/DELEG-PROVENANCE" => "The provenance facet",
+            // The MCP draft defines these four (pinned in the mcp test below).
+            "AUTHZ/DELEG-MCP-READONLY"
+            | "AUTHZ/DELEG-MCP-WRITE"
+            | "AUTHZ/DELEG-MCP-REVOKE"
+            | "AUTHZ/DELEG-SECRET-FACET" => continue,
             _ => "Delegated tokens",
         };
         let r = row(id);
@@ -665,21 +942,8 @@ fn the_delegation_checks_map_to_delegation_sections() {
         assert_eq!((r.doc, r.section), (Doc::Delegation, want), "{id}");
         assert!(!Profile::Core.includes(id), "--profile core must not run {id}");
     }
-}
 
-/// RD-notes: ownership immutability is a core rule.
-#[test]
-fn the_ownership_is_fixed_checks_stay_core() {
-    for id in ["AUTHZ/OWNER-FIXED-OBJ", "AUTHZ/OWNER-FIXED-VERB", "AUTHZ/OWNER-CLIENT-SUBJECT"] {
-        let r = row(id);
-        assert_eq!((r.doc, r.section), (Doc::Core, "Ownership is fixed"), "{id}");
-        assert!(Profile::Core.includes(id), "--profile core must run {id}");
-    }
-}
-
-/// Where RD-notes is silent the document is where the section lives at 255a0e9.
-#[test]
-fn sections_that_moved_follow_their_new_document() {
+    // Representative moved sections follow their new document.
     for (id, doc, section) in [
         ("CORE/DISC-01", Doc::Core, "Discovery"),
         ("CORE/ADDR-01", Doc::Core, "Addressing"),
@@ -699,18 +963,40 @@ fn sections_that_moved_follow_their_new_document() {
     }
 }
 
-/// The checks a base URL with a path prefix turns on are the core's, so `--profile core` runs them.
+/// The checks whose rule the MCP draft states are labelled with it: the delegated-token cells under
+/// its own "Delegated tokens" section, the sub-token refusal under the "Requests" paragraph of the
+/// facet section. The HTTP-verb MCP cells test http-verbs' own paragraph and stay there.
+const MCP_ROWS: [(&str, &str); 13] = [
+    ("AUTHZ/DELEG-MCP-READONLY", "Delegated tokens"),
+    ("AUTHZ/DELEG-MCP-REVOKE", "Delegated tokens"),
+    ("AUTHZ/DELEG-MCP-WRITE", "Delegated tokens"),
+    ("AUTHZ/DELEG-SECRET-FACET", "Model Context Protocol Facet"),
+    ("AUTHZ/MCP-ANON-TOOL-ERROR", "Model Context Protocol Facet"),
+    ("AUTHZ/MCP-BADTOKEN-401", "Model Context Protocol Facet"),
+    ("AUTHZ/MCP-OPERATION-OWNER", "Model Context Protocol Facet"),
+    ("AUTHZ/MCP-SUBTOKEN-REFUSED", "Model Context Protocol Facet"),
+    ("OPT/LEADSLASH-MCP", "Model Context Protocol Facet"),
+    ("OPT/MCP-GET-OPERATION", "Model Context Protocol Facet"),
+    ("OPT/MCP-RESULT-TEXT", "Model Context Protocol Facet"),
+    ("OPT/MCP-TOOLS", "Model Context Protocol Facet"),
+    ("OPT/MCP-WRONG-KIND", "Model Context Protocol Facet"),
+];
+
 #[test]
-fn the_base_url_checks_are_core_rows() {
-    for (id, section) in [
-        ("CORE/BASE-01", "Base URL"),
-        ("CORE/BASE-02", "Base URL"),
-        ("CORE/BASE-03", "Base URL"),
-        ("CORE/BASE-04", "Security Considerations"),
-    ] {
+fn mcp_draft_rows_are_labelled_with_the_mcp_document() {
+    assert_eq!(Doc::Mcp.slug(), "mcp");
+    for (id, section) in MCP_ROWS {
         let r = row(id);
-        assert_eq!((r.doc, r.section), (Doc::Core, section), "{id}");
-        assert!(Profile::Core.includes(id), "--profile core must run {id}");
+        assert_eq!((r.doc, r.section), (Doc::Mcp, section), "{id}");
+        assert_eq!(check_label(id), format!("mcp §{section}"), "{id}");
+        assert!(!Profile::Core.includes(id), "--profile core must not run {id}");
+    }
+    let mut got: Vec<&str> = CHECK_DOCS.iter().filter(|r| r.doc == Doc::Mcp).map(|r| r.id).collect();
+    got.sort_unstable();
+    let want: Vec<&str> = MCP_ROWS.iter().map(|(id, _)| *id).collect();
+    assert_eq!(got, want, "the Doc::Mcp rows are exactly these; a new one is pinned here with its reasoning");
+    for id in ["OPT/HTTPV-MCP-BINARY", "OPT/HTTPV-MCP-RESPONSE"] {
+        assert_eq!(row(id).doc, Doc::HttpVerbs, "{id} tests the http-verbs draft's MCP paragraph");
     }
 }
 
@@ -730,62 +1016,39 @@ fn the_core_profile_selects_exactly_the_core_rows() {
     for r in CHECK_DOCS {
         assert!(Profile::Full.includes(r.id), "the default profile runs every check; {} excluded", r.id);
     }
-    // An id the table does not know is never in the core profile (no silent default to core).
     assert!(!Profile::Core.includes("OPT/NO-SUCH-CHECK"));
 }
 
-/// Every document is used, so the table is not a single-document stub.
+/// CLI argument parsing (`--profile`, `--format`, errors) and terminal colour detection.
 #[test]
-fn the_table_spans_the_documents_the_checks_cover() {
-    for doc in [Doc::Core, Doc::Objects, Doc::Events, Doc::Delegation, Doc::HttpVerbs] {
-        assert!(CHECK_DOCS.iter().any(|r| r.doc == doc), "no check is defined by {}", doc.slug());
-    }
-}
-
-#[test]
-fn no_arguments_is_the_full_run() {
-    assert_eq!(parse_args(&[]), Ok((Profile::Full, Format::Text)));
-}
-
-#[test]
-fn profile_core_is_accepted() {
-    assert_eq!(parse_args(&args(&["--profile", "core"])), Ok((Profile::Core, Format::Text)));
-}
-
-#[test]
-fn an_unknown_profile_is_rejected_and_named() {
-    let e = parse_args(&args(&["--profile", "everything"])).expect_err("an unknown profile is a usage error");
-    assert!(e.contains("everything"), "the error names the bad profile: {e}");
-}
-
-#[test]
-fn a_profile_flag_without_a_value_is_rejected() {
-    assert!(parse_args(&args(&["--profile"])).is_err());
-}
-
-#[test]
-fn an_unknown_flag_is_rejected_and_named() {
-    let e = parse_args(&args(&["--no-such-flag"])).expect_err("an unknown flag is a usage error");
-    assert!(e.contains("--no-such-flag"), "{e}");
-}
-
-#[test]
-fn format_json_is_accepted_with_or_without_a_profile() {
-    assert_eq!(parse_args(&args(&["--format", "json"])), Ok((Profile::Full, Format::Json)));
-    assert_eq!(parse_args(&args(&["--format", "text"])), Ok((Profile::Full, Format::Text)));
-    assert_eq!(parse_args(&args(&["--format", "json", "--profile", "core"])), Ok((Profile::Core, Format::Json)));
-}
-
-#[test]
-fn an_unknown_or_missing_format_is_rejected() {
-    let e = parse_args(&args(&["--format", "xml"])).expect_err("an unknown format is a usage error");
-    assert!(e.contains("xml"), "the error names the bad format: {e}");
-    assert!(parse_args(&args(&["--format"])).is_err());
-}
-
-#[test]
-fn the_table_is_coloured_only_on_a_terminal_without_no_color() {
+fn cli_args_parsing_and_colour_policy() {
     use std::ffi::OsStr;
+
+    let ok_cases: &[(&[&str], (Profile, Format))] = &[
+        (&[], (Profile::Full, Format::Text)),
+        (&["--profile", "core"], (Profile::Core, Format::Text)),
+        (&["--format", "json"], (Profile::Full, Format::Json)),
+        (&["--format", "text"], (Profile::Full, Format::Text)),
+        (&["--format", "json", "--profile", "core"], (Profile::Core, Format::Json)),
+    ];
+    for (argv, want) in ok_cases {
+        assert_eq!(parse_args(&args(argv)), Ok(*want), "argv={argv:?}");
+    }
+
+    let err_cases: &[(&[&str], Option<&str>)] = &[
+        (&["--profile", "everything"], Some("everything")),
+        (&["--profile"], None),
+        (&["--no-such-flag"], Some("--no-such-flag")),
+        (&["--format", "xml"], Some("xml")),
+        (&["--format"], None),
+    ];
+    for (argv, must_contain) in err_cases {
+        let e = parse_args(&args(argv)).expect_err(&format!("expected error for {argv:?}"));
+        if let Some(needle) = must_contain {
+            assert!(e.contains(needle), "argv={argv:?}: expected {needle:?} in {e:?}");
+        }
+    }
+
     assert!(!colour(false, None), "a pipe gets no colour");
     assert!(colour(true, None), "a terminal gets colour");
     assert!(colour(true, Some(OsStr::new(""))), "an empty NO_COLOR is unset (no-color.org)");
@@ -795,8 +1058,7 @@ fn the_table_is_coloured_only_on_a_terminal_without_no_color() {
 // ---- core tokens (#811: the tokens the core requires) -----------------------------------------
 
 /// The `Token` column of the "Core tokens" table in `registries/feature-tokens.md` at
-/// stackumi/restact commit 255a0e9. `code-management` and `verb-reference-deployment` await a
-/// maintainer's ruling; `data-plane` and `composition` are unruled. Update with that table.
+/// restact/restact commit ac7a73370.
 const SPEC_CORE_TOKENS: &[&str] = &["query-input"];
 
 fn feats(v: &[&str]) -> HashSet<String> {
@@ -804,72 +1066,30 @@ fn feats(v: &[&str]) -> HashSet<String> {
 }
 
 #[test]
-fn the_core_tokens_are_the_registry_table() {
+fn core_tokens_and_token_gating() {
     assert_eq!(CORE_TOKENS, SPEC_CORE_TOKENS);
     assert_eq!(CORE_TOKENS, ["query-input"]);
-}
 
-/// (a) Under the profile a discovery document without a core token is a failure.
-#[test]
-fn the_core_profile_requires_each_core_token_to_be_advertised() {
     assert_eq!(missing_core_tokens(Profile::Core, &feats(&[])), vec!["query-input"]);
     assert_eq!(missing_core_tokens(Profile::Core, &feats(&["event-subscriptions"])), vec!["query-input"]);
     assert!(missing_core_tokens(Profile::Core, &feats(&["query-input"])).is_empty());
-}
-
-/// Without the profile nothing is required: today's gating is unchanged.
-#[test]
-fn the_default_run_requires_no_token() {
     assert!(missing_core_tokens(Profile::Full, &feats(&[])).is_empty());
-}
 
-/// (b) Under the profile a check gated on a core token runs even if unadvertised (so it fails
-/// rather than skips); every other token still gates as before; the default run is unchanged.
-#[test]
-fn a_core_token_gate_does_not_skip_under_the_profile() {
     let none = feats(&[]);
     assert!(!skips_for_token(Profile::Core, "query-input", &none), "a core-token check must run under --profile core");
-    assert!(skips_for_token(Profile::Core, "event-subscriptions", &none), "a non-core token still gates under the profile");
+    assert!(
+        skips_for_token(Profile::Core, "event-subscriptions", &none),
+        "a non-core token still gates under the profile"
+    );
     assert!(skips_for_token(Profile::Full, "query-input", &none), "the default run still skips an unadvertised token");
     assert!(!skips_for_token(Profile::Full, "query-input", &feats(&["query-input"])));
     assert!(!skips_for_token(Profile::Core, "event-subscriptions", &feats(&["event-subscriptions"])));
-}
-
-/// The `?input=` checks are core rules, so they belong to the core profile (Verb invocation).
-#[test]
-fn the_query_input_checks_are_core() {
-    for id in ["CORE/QINPUT-01", "CORE/QINPUT-02"] {
-        let r = row(id);
-        assert_eq!((r.doc, r.section), (Doc::Core, "Verb invocation (the bare verb)"), "{id}");
-        assert!(Profile::Core.includes(id), "{id}");
-    }
-}
-
-/// The reserved Read-Set headers and delegated `aud` value are core rules (Extension specifications).
-#[test]
-fn the_reserved_name_checks_are_core() {
-    for id in ["CORE/RESERVED-READSET-01", "CORE/RESERVED-DELEG-AUD-01"] {
-        let r = row(id);
-        assert_eq!((r.doc, r.section), (Doc::Core, "Extension specifications"), "{id}");
-        assert!(Profile::Core.includes(id), "{id}");
-    }
-}
-
-/// The compute/fuel/memory/time checks are core and labelled Limits. (CORE/LIM-02 asserts a
-/// compute budget, `429 cpu-budget`, at SHOULD: the core requires the wall-clock and memory limits
-/// and recommends a compute limit in a deterministic unit.)
-#[test]
-fn the_limit_checks_are_core_limits() {
-    for id in ["CORE/LIM-01", "CORE/LIM-02", "CORE/LIM-04", "CORE/LIM-05"] {
-        let r = row(id);
-        assert_eq!((r.doc, r.section), (Doc::Core, "Resource Limits"), "{id}");
-    }
+    assert!(skips_for_token(Profile::Full, "verb-http-handler", &none));
+    assert!(!skips_for_token(Profile::Full, "verb-http-handler", &feats(&["verb-http-handler"])));
 }
 
 // ---- restactd-defined checks (behaviour no draft defines yet) ---------------------------------
 
-/// The only checks whose behaviour no draft defines. Adding one is a deliberate edit here.
-/// The section is the feature token the check is gated on in `main.rs`.
 const RESTACTD_ROWS: [(&str, &str); 4] = [
     ("OPT/ADMIN-RESET-01", "admin-reset"),
     ("OPT/EVENT-ONDELETE-TOPIC-GATE", "event-subscriptions"),
@@ -878,45 +1098,25 @@ const RESTACTD_ROWS: [(&str, &str); 4] = [
 ];
 
 #[test]
-fn the_restactd_document_has_the_slug_restactd() {
+fn restactd_defined_rows_allowlist_and_profile_exclusion() {
     assert_eq!(Doc::Restactd.slug(), "restactd");
-}
-
-#[test]
-fn exactly_the_allowlisted_checks_are_restactd_defined() {
-    let mut got: Vec<(&str, &str)> = CHECK_DOCS.iter().filter(|r| r.doc == Doc::Restactd).map(|r| (r.id, r.section)).collect();
+    let mut got: Vec<(&str, &str)> =
+        CHECK_DOCS.iter().filter(|r| r.doc == Doc::Restactd).map(|r| (r.id, r.section)).collect();
     got.sort_unstable();
     let mut want = RESTACTD_ROWS.to_vec();
     want.sort_unstable();
     assert_eq!(got, want);
     for (id, token) in RESTACTD_ROWS {
         assert_eq!(check_label(id), format!("restactd §{token}"));
-    }
-}
-
-#[test]
-fn the_core_profile_excludes_restactd_rows() {
-    for (id, _) in RESTACTD_ROWS {
         assert!(!Profile::Core.includes(id), "--profile core must not run {id}");
         assert!(Profile::Full.includes(id), "the default run still runs {id}");
     }
 }
 
-/// The heading exemption is for `Restactd` rows only: no other document has a section outside
-/// its heading list, and no heading list exists for `restactd`.
-#[test]
-fn only_restactd_rows_are_exempt_from_the_heading_rule() {
-    assert!(SPEC_HEADINGS.iter().all(|(slug, _)| *slug != "restactd"));
-    for r in CHECK_DOCS.iter().filter(|r| r.doc != Doc::Restactd) {
-        let heads = SPEC_HEADINGS.iter().find(|(slug, _)| *slug == r.doc.slug()).map(|(_, h)| *h).unwrap_or(&[]);
-        assert!(heads.contains(&r.section), "{} / {:?} needs an exact heading of {}", r.id, r.section, r.doc.slug());
-    }
-}
-
-/// The HTTP Verbs extension's checks, each with the section of `draft-byrd-restact-http-verbs-00` that
-/// states the rule it asserts.
-const HTTP_VERB_ROWS: [(&str, &str); 22] = [
+/// The HTTP Verbs extension's checks, each with the section of `draft-byrd-restact-http-verbs-00`.
+const HTTP_VERB_ROWS: [(&str, &str); 30] = [
     ("OPT/HTTPV-ABSENT", "Feature tokens and absent servers"),
+    ("OPT/HTTPV-API-ROOT", "Request access"),
     ("OPT/HTTPV-ASYNC", "Other entries"),
     ("OPT/HTTPV-CACHING", "Caching and validators"),
     ("OPT/HTTPV-COMMIT", "The commit predicate"),
@@ -930,75 +1130,132 @@ const HTTP_VERB_ROWS: [(&str, &str); 22] = [
     ("OPT/HTTPV-IDEMPOTENCY", "Other entries"),
     ("OPT/HTTPV-LOCATION", "The Location field"),
     ("OPT/HTTPV-LOCATION-GRANT", "The Location field"),
+    ("OPT/HTTPV-LOCATION-RELATIVE", "The Location field"),
     ("OPT/HTTPV-MCP-BINARY", "Other entries"),
     ("OPT/HTTPV-MCP-RESPONSE", "Other entries"),
     ("OPT/HTTPV-REQUEST-ACCESS", "Request access"),
     ("OPT/HTTPV-REQUEST-FRAMES", "Request access"),
+    ("OPT/HTTPV-QUERY-DEPLOY", "Declared query parameters"),
+    ("OPT/HTTPV-QUERY-DISCOVERY", "Declared query parameters"),
+    ("OPT/HTTPV-QUERY-FRAMES", "Declared query parameters"),
+    ("OPT/HTTPV-QUERY-READ", "Declared query parameters"),
+    ("OPT/HTTPV-QUERY-REFUSE", "Declared query parameters"),
+    ("OPT/HTTPV-QUERY-STAR", "Declared query parameters"),
     ("OPT/HTTPV-SCRIPT-NO-HTTP-TRAPS", "The guest contract"),
     ("OPT/HTTPV-SETTER-STICKY", "The guest contract"),
     ("OPT/HTTPV-STATUS-BASELINE", "Status"),
     ("OPT/HTTPV-STATUS-REFUSED", "Status"),
 ];
 
+/// The script guest contracts' `handle` checks, in `guest_contract.rs`.
+const SCRIPT_HANDLE_ROWS: [&str; 16] = [
+    "OPT/JSG-ASYNC-HANDLE",
+    "OPT/JSG-HANDLE-ABSENT",
+    "OPT/JSG-HANDLE-APPLY",
+    "OPT/JSG-HANDLE-NOT-FUNCTION",
+    "OPT/JSG-HANDLE-REFUSED",
+    "OPT/JSG-HANDLE-SYMBOL-KEY",
+    "OPT/JSG-HTTP-HANDLE",
+    "OPT/JSG-HTTP-INVOKE",
+    "OPT/JSG-JOBS-HANDLE",
+    "OPT/JSG-PLAIN-HANDLE",
+    "OPT/PYG-HANDLE-ABSENT",
+    "OPT/PYG-HANDLE-APPLY",
+    "OPT/PYG-HANDLE-REFUSED",
+    "OPT/PYG-HTTP-HANDLE",
+    "OPT/PYG-HTTP-INVOKE",
+    "OPT/PYG-PLAIN-HANDLE",
+];
+
 #[test]
-fn the_http_verb_checks_map_to_the_http_verbs_draft() {
+fn script_handle_rows_and_token_gates() {
+    let src = runner_source();
+    for id in SCRIPT_HANDLE_ROWS {
+        let r = row(id);
+        assert_eq!((r.doc, r.section), (Doc::HttpVerbs, "The guest contract"), "{id}");
+        assert!(!Profile::Core.includes(id), "--profile core must not run {id}");
+        let gated = src.split(&format!("ready(r, \"{id}\", ")).nth(1).and_then(|s| s.lines().next());
+        assert!(gated.is_some_and(|s| s.contains("Some(HTTP_TOKEN)")), "{id} is not gated on verb-http-handler");
+    }
+    // The cells that obtain a refusal from `compose`.
+    for id in ["OPT/JSG-ERR-CAUGHT", "OPT/JSG-ERR-RETHROW", "OPT/PYG-ERR-CAUGHT", "OPT/PYG-ERR-RETHROW"] {
+        let gated = src.split(&format!("ready(r, \"{id}\", ")).nth(1).and_then(|s| s.lines().next());
+        assert!(gated.is_some_and(|s| s.contains("Some(\"composition\")")), "{id} is not gated on composition");
+    }
+}
+
+#[test]
+fn http_verb_webhook_and_idempotency_rows_and_token_gates() {
     assert_eq!(Doc::HttpVerbs.slug(), "http-verbs");
+    let registered = registered_ids();
+    let src = runner_source();
+
     for (id, section) in HTTP_VERB_ROWS {
         let r = row(id);
         assert_eq!((r.doc, r.section), (Doc::HttpVerbs, section), "{id}");
         assert_eq!(check_label(id), format!("http-verbs §{section}"));
-    }
-}
-
-/// A check for an extension is registered, mapped to its document, and left out of the core profile, so a
-/// core-only server is never judged on it.
-#[test]
-fn the_http_verb_checks_are_registered_and_outside_the_core_profile() {
-    let registered = registered_ids();
-    for (id, _) in HTTP_VERB_ROWS {
         assert!(registered.contains(id), "{id} is in the table but no check registers it");
         assert!(!Profile::Core.includes(id), "--profile core must not run {id}");
         assert!(Profile::Full.includes(id), "the default run runs {id}");
-    }
-    let rows: Vec<_> = CHECK_DOCS.iter().filter(|r| r.doc == Doc::HttpVerbs).map(|r| r.id).collect();
-    for id in &rows {
-        assert!(
-            HTTP_VERB_ROWS.iter().any(|(i, _)| i == id) || WEBHOOK_ROWS.iter().any(|(i, _)| i == id),
-            "{id} is a Doc::HttpVerbs row that this list does not pin"
-        );
-    }
-}
 
-/// Each check but the absent-token one runs under the token (`Optional("verb-http-handler")`): the run site
-/// names the token, so a server that does not advertise it skips the check with the reason. The absent-token
-/// check runs while the token is NOT advertised and skips once it is.
-#[test]
-fn the_http_verb_checks_are_gated_on_the_token() {
-    let src = runner_source();
-    for (id, _) in HTTP_VERB_ROWS {
-        let at = src.find(&format!("r.run(\"{id}\"")).or_else(|| src.find(&format!("r.run_cond(\"{id}\"")));
-        let at = at.unwrap_or_else(|| panic!("no run site for {id}"));
+        let at = src
+            .find(&format!("r.run(\"{id}\""))
+            .or_else(|| src.find(&format!("r.run_cond(\"{id}\"")))
+            .unwrap_or_else(|| panic!("no run site for {id}"));
         let site = &src[at..at + 160];
         if id == "OPT/HTTPV-ABSENT" {
             assert!(site.contains("run_cond"), "{id} runs only while the token is absent: {site}");
             let body = &src[at..at + 600];
-            assert!(body.contains("has_token") && body.contains("is advertised"), "{id} must skip when the token is advertised");
+            assert!(
+                body.contains("has_token") && body.contains("is advertised"),
+                "{id} must skip when the token is advertised"
+            );
+        } else if id == "OPT/HTTPV-LOCATION-RELATIVE" {
+            assert!(site.contains("rel_tok,"), "{id} is not gated on verb-relative-location: {site}");
+        } else if id == "OPT/HTTPV-API-ROOT" {
+            assert!(site.contains("Optional(api_tok)"), "{id} is not gated on request-api-root: {site}");
         } else {
-            assert!(site.contains("tok,") || site.contains("Optional(\"verb-http-handler\")"), "{id} is not gated on verb-http-handler: {site}");
+            assert!(
+                site.contains("tok,") || site.contains("Optional(\"verb-http-handler\")"),
+                "{id} is not gated on verb-http-handler: {site}"
+            );
         }
     }
-}
 
-/// The skip carries the token's name, as every gated check's does.
-#[test]
-fn a_gated_http_verb_check_skips_when_the_token_is_not_advertised() {
-    let none: HashSet<String> = HashSet::new();
-    assert!(skips_for_token(Profile::Full, "verb-http-handler", &none));
-    assert!(!skips_for_token(Profile::Full, "verb-http-handler", &feats(&["verb-http-handler"])));
+    let rows: Vec<_> = CHECK_DOCS.iter().filter(|r| r.doc == Doc::HttpVerbs).map(|r| r.id).collect();
+    for id in &rows {
+        assert!(
+            HTTP_VERB_ROWS.iter().any(|(i, _)| i == id)
+                || WEBHOOK_ROWS.iter().any(|(i, _)| i == id)
+                || SCRIPT_HANDLE_ROWS.contains(id),
+            "{id} is a Doc::HttpVerbs row that this list does not pin"
+        );
+    }
+
+    // Webhook rows and gating.
+    assert!(src.contains("const WEBHOOK_TOKEN: &str = \"webhook-verification\";"));
+    assert!(src.contains("let wtok = Level::Optional(WEBHOOK_TOKEN);"));
+    for (id, section) in WEBHOOK_ROWS {
+        let r = row(id);
+        assert_eq!((r.doc, r.section), (Doc::HttpVerbs, section), "{id}");
+        assert!(registered.contains(id), "{id} is in the table but no check registers it");
+        assert!(!Profile::Core.includes(id), "--profile core must not run {id}");
+        let at = src.find(&format!("r.run(\"{id}\"")).unwrap_or_else(|| panic!("no run site for {id}"));
+        let site = &src[at..at + 120];
+        assert!(site.contains("wtok,"), "{id} is not gated on the webhook token: {site}");
+    }
+
+    // REC/IDEM-01 gating.
+    assert!(
+        src.contains("r.run(\"REC/IDEM-01\", Level::Optional(\"idempotency-key\")"),
+        "REC/IDEM-01 is not gated on idempotency-key"
+    );
 }
 
 /// An op of the probe fixture that needs more than `verb-http-handler`, with the token that grants it.
-const HTTPV_GATED_OPS: [(&str, &str); 5] = [
+const HTTPV_GATED_OPS: [(&str, &str); 7] = [
+    ("query", "verb-http-query"),
+    ("query-all", "verb-http-query"),
     ("publish", "event-subscriptions"),
     ("set-bytes-at", "object-binary-write"),
     ("set-at-if", "object-cas"),
@@ -1011,7 +1268,9 @@ const HTTPV_GATED_OPS: [(&str, &str); 5] = [
 fn http_gated_op_violations(section: &str) -> Vec<String> {
     let ascii: String = section.chars().map(|c| if c.is_ascii() { c } else { '?' }).collect();
     let (code, blank) = blank_source(&ascii);
-    let keep = |s: &str| -> String { s.chars().zip(code.chars()).filter(|(_, o)| !o.is_whitespace()).map(|(c, _)| c).collect() };
+    let keep = |s: &str| -> String {
+        s.chars().zip(code.chars()).filter(|(_, o)| !o.is_whitespace()).map(|(c, _)| c).collect()
+    };
     let (src, scan) = (keep(&code), keep(&blank));
     let mut out = Vec::new();
     for (op, token) in HTTPV_GATED_OPS {
@@ -1023,10 +1282,15 @@ fn http_gated_op_violations(section: &str) -> Vec<String> {
                     continue;
                 };
                 let head = &src[site..src[site..at].find(",|").map_or(at, |i| site + i)];
-                if Some(site) == run && !head.ends_with(",tok") && !head.ends_with("Optional(\"verb-http-handler\")") && !head.ends_with("Optional(HTTPV_TOKEN)") {
+                if Some(site) == run
+                    && !head.ends_with(",tok")
+                    && !head.ends_with("Optional(\"verb-http-handler\")")
+                    && !head.ends_with("Optional(HTTPV_TOKEN)")
+                {
                     out.push(format!("a check sends `{op}` and its run head drops the verb-http-handler gate: {head}"));
                 }
-                if !enclosing_ifs(&src[..site], &scan[..site]).iter().any(|(c, pos)| cond_names(&src[..*pos], c, token)) {
+                if !enclosing_ifs(&src[..site], &scan[..site]).iter().any(|(c, pos)| cond_names(&src[..*pos], c, token))
+                {
                     out.push(format!("a check sends the `{op}` op without gating on `{token}`: {head}"));
                 }
             }
@@ -1136,7 +1400,11 @@ fn enclosing_ifs(src: &str, scan: &str) -> Vec<(String, usize)> {
 /// whose last binding before the `if` (`before` is the source up to it) is exactly that.
 fn cond_names(before: &str, cond: &str, token: &str) -> bool {
     let test = format!("r.features.contains(\"{token}\")");
-    cond == test || (cond.starts_with("has_") && before.rfind(&format!("let{cond}=")).is_some_and(|at| before[at + 4 + cond.len()..].starts_with(&format!("{test};"))))
+    cond == test
+        || (cond.starts_with("has_")
+            && before
+                .rfind(&format!("let{cond}="))
+                .is_some_and(|at| before[at + 4 + cond.len()..].starts_with(&format!("{test};"))))
 }
 
 /// A check that sends an op behind a token of its own gates on that token, so a server without it reports the
@@ -1153,6 +1421,71 @@ fn an_http_verb_check_that_sends_a_gated_op_gates_on_the_ops_token() {
     assert!(bad.is_empty(), "{bad:#?}");
 }
 
+/// The checks in `src` whose run site names `event=allow` (directly or through `evt_deploy` or `evt_setup`) with no
+/// gate on `event-subscriptions`: in the run head, a `gate`/`js_gate` call on the check's id, or an enclosing `if`.
+fn ungated_event_grants(src: &str) -> Vec<String> {
+    let ascii: String = src.chars().map(|c| if c.is_ascii() { c } else { '?' }).collect();
+    let (code, blank) = blank_source(&ascii);
+    let keep = |s: &str| -> String {
+        s.chars().zip(code.chars()).filter(|(_, o)| !o.is_whitespace()).map(|(c, _)| c).collect()
+    };
+    let (code, scan) = (keep(&code), keep(&blank));
+    let token = "\"event-subscriptions\"";
+    let mut out = Vec::new();
+    for call in ["r.run(", "r.run_cond("] {
+        for (at, _) in scan.match_indices(call) {
+            let mut depth = 0usize;
+            let end = scan[at..]
+                .char_indices()
+                .find_map(|(i, c)| {
+                    match c {
+                        '(' => depth += 1,
+                        ')' => depth -= 1,
+                        _ => {}
+                    }
+                    (c == ')' && depth == 0).then_some(at + i)
+                })
+                .unwrap_or(scan.len());
+            let site = &code[at..end];
+            if !["evt_deploy(", "evt_setup(", "event=allow"].iter().any(|n| site.contains(n)) {
+                continue;
+            }
+            let args = &site[call.len()..];
+            let id = args.split(',').next().unwrap_or_default();
+            let head = args.split('|').next().unwrap_or_default();
+            let level = head.split(',').nth(1).unwrap_or_default();
+            let gated = head.contains(token)
+                || code.contains(&format!("gate(r,{id},{token})"))
+                || code.contains(&format!("js_gate(r,has_js,{id},{token})"))
+                || code[..at]
+                    .rfind(&format!("let{level}="))
+                    .is_some_and(|b| code[b..at].split(';').next().is_some_and(|s| s.contains(token)))
+                || enclosing_ifs(&code[..at], &scan[..at]).iter().any(|(c, _)| c.contains(token));
+            if !gated {
+                out.push(id.to_string());
+            }
+        }
+    }
+    out
+}
+
+/// A host that lacks the `event` capability refuses a deploy naming `event=allow`, so a check that names it and does
+/// not gate on the token fails there for a reason it does not test.
+#[test]
+fn a_check_that_grants_event_gates_on_event_subscriptions() {
+    assert_eq!(ungated_event_grants(&runner_source()), Vec::<String>::new());
+
+    let site = |gate: &str, deploy: &str| {
+        format!("if {gate} {{ r.run(\"OPT/X\", Level::Optional(\"composition\"), |c| {{ {deploy}(c, \"x:y\", b\"\")?; Ok(()) }}); }}")
+    };
+    let other = "js_gate(r, has_js, \"OPT/X\", \"composition\")";
+    assert_eq!(ungated_event_grants(&site(other, "evt_deploy")), ["\"OPT/X\""]);
+    assert_eq!(ungated_event_grants(&site(other, "evt_setup")), ["\"OPT/X\""]);
+    assert!(ungated_event_grants(&site(other, "dp_deploy")).is_empty());
+    let events = "js_gate(r, has_js, \"OPT/X\", \"event-subscriptions\")";
+    assert!(ungated_event_grants(&site(events, "evt_deploy")).is_empty());
+}
+
 /// The guard itself: spacing, raw strings and the `has_x` idiom do not change its verdict, and a run head that
 /// drops `verb-http-handler` or the op's token fails.
 #[test]
@@ -1165,28 +1498,53 @@ fn the_gated_op_guard_judges_the_cases_it_is_for() {
     for op in [spaced, tight, raw, escaped] {
         assert!(!http_gated_op_violations(&run("tok", op)).is_empty(), "an ungated publish passed: {op}");
     }
-    let only_events = format!("let has_events = r.features.contains(\"event-subscriptions\");\nif has_events {{ {} }}", run("Optional(\"event-subscriptions\")", tight));
-    assert!(http_gated_op_violations(&only_events).iter().any(|v| v.contains("drops the verb-http-handler gate")), "a head gated on the op's token alone passed");
+    let only_events = format!(
+        "let has_events = r.features.contains(\"event-subscriptions\");\nif has_events {{ {} }}",
+        run("Optional(\"event-subscriptions\")", tight)
+    );
+    assert!(
+        http_gated_op_violations(&only_events).iter().any(|v| v.contains("drops the verb-http-handler gate")),
+        "a head gated on the op's token alone passed"
+    );
     let wrong = format!("let has_cas = r.features.contains(\"object-cas\");\nif has_cas {{ {} }}", run("tok", tight));
     assert!(!http_gated_op_violations(&wrong).is_empty(), "another op's token is not a gate");
-    let idiom = format!("let has_events = r.features.contains(\"event-subscriptions\");\nif has_events {{ {} }}", run("tok", spaced));
+    let idiom = format!(
+        "let has_events = r.features.contains(\"event-subscriptions\");\nif has_events {{ {} }}",
+        run("tok", spaced)
+    );
     assert!(http_gated_op_violations(&idiom).is_empty(), "the has_x idiom is a gate");
     let direct = format!("if r.features.contains(\"event-subscriptions\") {{ {} }}", run("tok", spaced));
     assert!(http_gated_op_violations(&direct).is_empty(), "an inline features test is a gate");
     let unbound = format!("if has_events {{ {} }}", run("tok", spaced));
     assert!(!http_gated_op_violations(&unbound).is_empty(), "a has_x that is not bound to the token is not a gate");
-    let closed = format!("let has_events = r.features.contains(\"event-subscriptions\");\nif has_events {{ }}\n{}", run("tok", spaced));
+    let closed = format!(
+        "let has_events = r.features.contains(\"event-subscriptions\");\nif has_events {{ }}\n{}",
+        run("tok", spaced)
+    );
     assert!(!http_gated_op_violations(&closed).is_empty(), "a closed block does not gate what follows it");
     let bind = "let has_events = r.features.contains(\"event-subscriptions\");\n";
     let commented = format!("{bind}// Events: publish.\nif has_events {{ {} }}", run("tok", spaced));
     assert!(http_gated_op_violations(&commented).is_empty(), "a comment above the `if` does not change the verdict");
-    for cond in ["!has_events", "!r.features.contains(\"event-subscriptions\")", "has_events || has_other", "has_events && has_other", "r.features.contains(\"object-cas\") || r.features.contains(\"event-subscriptions\")", "r.features.contains(\"event-subscriptions\") && other"] {
+    for cond in [
+        "!has_events",
+        "!r.features.contains(\"event-subscriptions\")",
+        "has_events || has_other",
+        "has_events && has_other",
+        "r.features.contains(\"object-cas\") || r.features.contains(\"event-subscriptions\")",
+        "r.features.contains(\"event-subscriptions\") && other",
+    ] {
         let src = format!("{bind}if {cond} {{ {} }}", run("tok", spaced));
         assert!(!http_gated_op_violations(&src).is_empty(), "a negated or compound condition is not a gate: {cond}");
     }
-    let compound_bind = format!("let has_events = r.features.contains(\"event-subscriptions\") || other;\nif has_events {{ {} }}", run("tok", spaced));
+    let compound_bind = format!(
+        "let has_events = r.features.contains(\"event-subscriptions\") || other;\nif has_events {{ {} }}",
+        run("tok", spaced)
+    );
     assert!(!http_gated_op_violations(&compound_bind).is_empty(), "a has_x bound to a compound test is not a gate");
-    let rebound = format!("{bind}let has_events = r.features.contains(\"mcp-facet\");\nif has_events {{ {} }}", run("tok", spaced));
+    let rebound = format!(
+        "{bind}let has_events = r.features.contains(\"mcp-facet\");\nif has_events {{ {} }}",
+        run("tok", spaced)
+    );
     assert!(!http_gated_op_violations(&rebound).is_empty(), "only the last binding before the `if` counts");
     let char_brace = format!("{bind}if has_events {{ let _z = \"a\".starts_with('{{'); }}\n{}", run("tok", spaced));
     assert!(!http_gated_op_violations(&char_brace).is_empty(), "a `{{` char literal leaves no block open");
@@ -1209,7 +1567,10 @@ fn the_gated_op_guard_judges_the_cases_it_is_for() {
     let bound_after = format!("if has_events {{ {} }}\n{bind}", run("tok", spaced));
     assert!(!http_gated_op_violations(&bound_after).is_empty(), "a binding after the `if` is not a gate");
     let trailing = format!("{bind}let a = 1; // note\nif has_events {{ {} }}", run("tok", spaced));
-    assert!(http_gated_op_violations(&trailing).is_empty(), "a trailing comment before the `if` does not change the verdict");
+    assert!(
+        http_gated_op_violations(&trailing).is_empty(),
+        "a trailing comment before the `if` does not change the verdict"
+    );
     let in_comment = format!("{bind}// {}\n/* {} */", run("tok", spaced), run("tok", spaced));
     assert!(http_gated_op_violations(&in_comment).is_empty(), "an op in a comment is not sent");
     let cond_site = format!("{bind}if has_events {{ r.run(\"OPT/HTTPV-OK\", tok, |c| Ok(())); }}\nr.run_cond(\"OPT/HTTPV-X\", |c| {{ let _x = {spaced}; Ok(None) }});");
@@ -1222,49 +1583,44 @@ fn the_http_verb_discovery_check_accepts_the_worlds_the_draft_allows() {
     use crate::httpv_descriptor_world as ok;
     use serde_json::json;
     let ifaces = json!(["rest-act:plugin/request", "rest-act:plugin/response", "rest-act:plugin/object"]);
-    for w in ["plugin-object-compose", "plugin-object-compose-event-http-handler", "plugin-object-compose-event-llm-http-handler", "plugin-object-compose-event-llm-webhook-http-handler"] {
+    for w in [
+        "plugin-object-compose",
+        "plugin-object-compose-event-http-handler",
+        "plugin-object-compose-event-llm-http-handler",
+        "plugin-object-compose-event-llm-webhook-http-handler",
+    ] {
         assert!(ok(&json!({"world": w, "interfaces": ifaces})).is_ok(), "{w} was refused");
     }
     assert!(ok(&json!({"interfaces": ifaces})).is_ok(), "an absent world passes");
     assert!(ok(&json!({"world": null, "interfaces": ifaces})).is_ok(), "a null world passes");
     assert!(ok(&json!({"world": "plugin-object-compose"})).is_err(), "absent interfaces fail");
-    for w in [json!("plugin-object-http-handler"), json!("plugin-object-compose-event"), json!("plugin"), json!("plugin-bogus-http-handler"), json!("garbage"), json!(7), json!(["plugin-object-compose"])] {
+    for w in [
+        json!("plugin-object-http-handler"),
+        json!("plugin-object-compose-event"),
+        json!("plugin"),
+        json!("plugin-bogus-http-handler"),
+        json!("garbage"),
+        json!(7),
+        json!(["plugin-object-compose"]),
+    ] {
         assert!(ok(&json!({"world": w, "interfaces": ifaces})).is_err(), "{w} was accepted");
     }
-    for bad in [json!(["request", "response"]), json!(["rest-act:plugin/request"]), json!(["xrest-act:plugin/request", "rest-act:plugin/response-x"]), json!("rest-act:plugin/request rest-act:plugin/response")] {
+    for bad in [
+        json!(["request", "response"]),
+        json!(["rest-act:plugin/request"]),
+        json!(["xrest-act:plugin/request", "rest-act:plugin/response-x"]),
+        json!("rest-act:plugin/request rest-act:plugin/response"),
+    ] {
         assert!(ok(&json!({"world": "plugin-object-compose", "interfaces": bad})).is_err(), "{bad} was accepted");
     }
 }
 
 /// The webhook verification checks, each with the section of the HTTP Verbs draft that states the scheme's rule.
-const WEBHOOK_ROWS: [(&str, &str); 4] = [
+const WEBHOOK_ROWS: [(&str, &str); 6] = [
+    ("OPT/WEBHOOK-IN-FLIGHT", "Replay"),
+    ("OPT/WEBHOOK-METHOD", "Verifying a delivery"),
     ("OPT/WEBHOOK-GITHUB", "Scheme rules"),
     ("OPT/WEBHOOK-SLACK", "Scheme rules"),
     ("OPT/WEBHOOK-STANDARD", "Scheme rules"),
     ("OPT/WEBHOOK-STRIPE", "Scheme rules"),
 ];
-
-#[test]
-fn the_webhook_checks_map_to_the_http_verbs_draft_and_stay_outside_the_core_profile() {
-    let registered = registered_ids();
-    for (id, section) in WEBHOOK_ROWS {
-        let r = row(id);
-        assert_eq!((r.doc, r.section), (Doc::HttpVerbs, section), "{id}");
-        assert!(registered.contains(id), "{id} is in the table but no check registers it");
-        assert!(!Profile::Core.includes(id), "--profile core must not run {id}");
-    }
-}
-
-/// Each webhook check runs under `webhook-verification`, never under the HTTP-verb token alone, so a server
-/// without webhook support skips it (or fails it when the harness requires the token).
-#[test]
-fn the_webhook_checks_are_gated_on_the_webhook_token() {
-    let src = runner_source();
-    assert!(src.contains("const WEBHOOK_TOKEN: &str = \"webhook-verification\";"));
-    for (id, _) in WEBHOOK_ROWS {
-        let at = src.find(&format!("r.run(\"{id}\"")).unwrap_or_else(|| panic!("no run site for {id}"));
-        let site = &src[at..at + 120];
-        assert!(site.contains("wtok,"), "{id} is not gated on the webhook token: {site}");
-    }
-    assert!(src.contains("let wtok = Level::Optional(WEBHOOK_TOKEN);"));
-}

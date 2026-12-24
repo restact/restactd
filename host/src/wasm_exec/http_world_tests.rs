@@ -5,8 +5,8 @@
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use super::*;
-use crate::tests::link_at_deploy_tests::{opts, verb_component};
 use crate::store::{MemStore, Store};
+use crate::tests::link_at_deploy_tests::{opts, verb_component};
 use axum::body::Body;
 use axum::http::{header, Request, StatusCode};
 use std::path::PathBuf;
@@ -26,10 +26,25 @@ fn http_surface() -> Vec<(&'static str, Vec<u8>)> {
             "request.header",
             importing("request", "header", r#"(param "name" string) (result (result (option string) (error $e2)))"#),
         ),
-        ("response.set-status", importing("response", "set-status", r#"(param "status" u16) (result (result (error $e2)))"#)),
+        (
+            "request.query",
+            importing("request", "query", r#"(param "name" string) (result (result (option string) (error $e2)))"#),
+        ),
+        (
+            "request.query-all",
+            importing("request", "query-all", r#"(param "name" string) (result (result (list string) (error $e2)))"#),
+        ),
+        (
+            "response.set-status",
+            importing("response", "set-status", r#"(param "status" u16) (result (result (error $e2)))"#),
+        ),
         (
             "response.set-header",
-            importing("response", "set-header", r#"(param "name" string) (param "value" string) (result (result (error $e2)))"#),
+            importing(
+                "response",
+                "set-header",
+                r#"(param "name" string) (param "value" string) (result (result (error $e2)))"#,
+            ),
         ),
         (
             "response.set-content-type",
@@ -42,7 +57,8 @@ fn http_surface() -> Vec<(&'static str, Vec<u8>)> {
 fn the_linker_defines_every_request_and_response_function() {
     let exec = WasmtimeExecutor::new(Arc::new(MemStore::new()) as Arc<dyn Store>).expect("executor");
     for (what, bytes) in http_surface() {
-        let (component, _) = crate::compile_cache::load_component(None, &exec.ctx.engine, &bytes).expect("fixture compiles");
+        let (component, _) =
+            crate::compile_cache::load_component(None, &exec.ctx.engine, &bytes).expect("fixture compiles");
         if let Err(e) = exec.ctx.linker.instantiate_pre(&component) {
             panic!("the linker must define {what} with the signature wit/http.wit gives it: {e:#}");
         }
@@ -85,13 +101,14 @@ async fn http_upload_of_a_component_importing_response_is_403_disallowed_import(
         let bytes = verb_component(&format!(r#"(import "rest-act:plugin/{iface}@0.1.0" (instance))"#));
         let r = Request::builder()
             .method("POST")
-            .uri(format!("/v1/modules?verb=http/{iface}:probe&kind=action"))
+            .uri(format!("/act/modules?verb=http/{iface}:probe&kind=action"))
             .header(header::CONTENT_TYPE, "application/wasm")
             .body(Body::from(bytes))
             .unwrap();
         let resp = crate::grants::test_router(&st).oneshot(r).await.expect("response");
         assert_eq!(resp.status(), StatusCode::FORBIDDEN, "{iface}");
-        let text = String::from_utf8_lossy(&axum::body::to_bytes(resp.into_body(), usize::MAX).await.unwrap()).to_string();
+        let text =
+            String::from_utf8_lossy(&axum::body::to_bytes(resp.into_body(), usize::MAX).await.unwrap()).to_string();
         assert!(text.contains("disallowed-import"), "{iface}: {text}");
         assert!(text.contains(&format!("rest-act:plugin/{iface}")), "{iface}: names the import: {text}");
     }
@@ -146,7 +163,8 @@ fn run(bytes: &[u8], fuel: u64) -> std::result::Result<Vec<u8>, InvokeError> {
 
 #[test]
 fn a_refused_setter_is_sticky_even_when_the_verb_swallows_it() {
-    let (status, code, detail) = crate::http_util::invoke_error_parts(run(&calls_set_status_then(""), 1_000_000).expect_err("sticky refusal"));
+    let (status, code, detail) =
+        crate::http_util::invoke_error_parts(run(&calls_set_status_then(""), 1_000_000).expect_err("sticky refusal"));
     assert_eq!((status.as_u16(), code.as_str()), (500, "invalid-verb-response"), "{detail}");
     assert!(detail.contains("response.set-status") && detail.contains("http=true"), "{detail}");
 }
@@ -155,15 +173,19 @@ fn a_refused_setter_is_sticky_even_when_the_verb_swallows_it() {
 #[test]
 fn a_refused_setter_wins_over_the_guests_own_error() {
     let bytes = calls_set_status_then("i32.const 0 i32.const 1 i32.store");
-    let (status, code, detail) = crate::http_util::invoke_error_parts(run(&bytes, 1_000_000).expect_err("sticky refusal"));
+    let (status, code, detail) =
+        crate::http_util::invoke_error_parts(run(&bytes, 1_000_000).expect_err("sticky refusal"));
     assert_eq!((status.as_u16(), code.as_str()), (500, "invalid-verb-response"), "{detail}");
 }
 
 #[test]
 fn a_trap_or_a_limit_wins_over_the_sticky_refusal() {
-    let (_, code, detail) = crate::http_util::invoke_error_parts(run(&calls_set_status_then("unreachable"), 1_000_000).expect_err("trap"));
+    let (_, code, detail) =
+        crate::http_util::invoke_error_parts(run(&calls_set_status_then("unreachable"), 1_000_000).expect_err("trap"));
     assert_ne!(code, "invalid-verb-response", "a trap outcome wins: {detail}");
-    let (_, code, detail) = crate::http_util::invoke_error_parts(run(&calls_set_status_then("(loop $l br $l)"), 100_000).expect_err("fuel"));
+    let (_, code, detail) = crate::http_util::invoke_error_parts(
+        run(&calls_set_status_then("(loop $l br $l)"), 100_000).expect_err("fuel"),
+    );
     assert_eq!(code, "cpu-budget", "a limit outcome wins: {detail}");
 }
 
@@ -182,7 +204,11 @@ fn request_method_is_the_kinds_and_header_refuses_every_name_boundedly() {
     let long = "€".repeat(3 * 1024);
     let e = st.header(long).expect("no trap").expect_err("refused");
     assert!(e.message.len() < 400, "the echoed name is bounded: {} bytes", e.message.len());
-    assert!(e.message.contains(&"€".repeat(21)) && !e.message.contains(&"€".repeat(22)), "cut at 63 bytes: {}", e.message);
+    assert!(
+        e.message.contains(&"€".repeat(21)) && !e.message.contains(&"€".repeat(22)),
+        "cut at 63 bytes: {}",
+        e.message
+    );
 }
 
 fn wit_dir() -> PathBuf {
@@ -207,21 +233,28 @@ fn wit_http_declares_exactly_the_four_approved_worlds() {
     ];
     want.sort();
     assert_eq!(worlds, want, "wit/http.wit declares exactly the approved worlds");
-    let interfaces: Vec<&str> = text.lines().filter_map(|l| l.strip_prefix("interface ")).map(|r| r.trim_end_matches(|c: char| c == '{' || c.is_whitespace())).collect();
+    let interfaces: Vec<&str> = text
+        .lines()
+        .filter_map(|l| l.strip_prefix("interface "))
+        .map(|r| r.trim_end_matches(|c: char| c == '{' || c.is_whitespace()))
+        .collect();
     assert_eq!(interfaces, ["request", "response"], "wit/http.wit declares the request and response interfaces");
 
     let baseline = std::fs::read_to_string(wit_dir().join(".contract-baseline")).unwrap();
     assert!(baseline.lines().any(|l| l.ends_with("  http.wit")), "wit/.contract-baseline blesses http.wit");
     let packaged = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("wit").join("http.wit");
-    assert_eq!(std::fs::read(&packaged).expect("host/wit/http.wit exists"), text.as_bytes(), "host/wit is a copy of wit/");
+    assert_eq!(
+        std::fs::read(&packaged).expect("host/wit/http.wit exists"),
+        text.as_bytes(),
+        "host/wit is a copy of wit/"
+    );
 }
 
-/// A script verb that never deployed with `http=true` holds neither global: its setter call ends the
-/// invocation as `500 trap`, even if the script catches the error. Needs the built JavaScript runner's
-/// `response` global.
-#[test]
-fn a_non_http_script_verb_calling_a_setter_traps() {
-    let js = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../examples/js-runner/target/wasm32-wasip2/release/js_runner.wasm");
+/// A script verb that never deployed with `http=true` holds neither global: its call ends the invocation as
+/// `500 trap`, even if the script catches the error. Needs the built JavaScript runner's globals.
+fn non_http_script_call_traps(route: &str, src: &str, want_in_message: &str) {
+    let js = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../examples/js-runner/target/wasm32-wasip2/release/js_runner.wasm");
     let Ok(runner) = std::fs::read(js) else {
         crate::tests::require_artifact::missing(crate::tests::require_artifact::Artifact::Js, "js-runner.wasm");
         return;
@@ -231,11 +264,28 @@ fn a_non_http_script_verb_calling_a_setter_traps() {
     let mut o = opts(VerbKind::Action, false, false);
     o.source_media_type = "text/javascript".to_string();
     o.limits = Limits { wall_clock_ms: 30_000, ..Limits::default() };
-    let src = r#"function invoke(i){ try { response.setStatus(201); } catch (e) {} return "ok"; }"#;
-    exec.deploy_source("http:trapProbe", src.as_bytes(), o).expect("deploy");
+    exec.deploy_source(route, src.as_bytes(), o).expect("deploy");
     let alice = Principal { subject: Some("alice".into()), ..Default::default() };
-    let err = exec.invoke("http:trapProbe", Some(VerbKind::Action), &alice, Vec::new()).expect_err("the setter call ends the invocation");
-    let (status, code, message) = crate::http_util::invoke_error_parts(err);
-    assert_eq!(status.as_u16(), 500, "{code}: {message}");
-    assert_eq!(code, "trap", "{message}");
+    let err = exec.invoke(route, Some(VerbKind::Action), &alice, Vec::new()).expect_err("the call ends the invocation");
+    let super::InvokeError::VerbFailed(failure) = &err else { panic!("not a failed verb: {err:?}") };
+    let member = failure.member().expect("the runtime's message is kept").to_string();
+    assert!(member.contains(want_in_message), "{member}");
+    let (status, code, detail) = crate::http_util::invoke_error_parts(err);
+    assert_eq!(status.as_u16(), 500, "{code}: {detail}");
+    assert_eq!((code.as_str(), detail.as_str()), ("trap", crate::failure::TRAP_DETAIL));
+}
+
+#[test]
+fn a_non_http_script_verb_calling_a_setter_traps() {
+    let src = r#"function invoke(i){ try { response.setStatus(201); } catch (e) {} return "ok"; }"#;
+    non_http_script_call_traps("http:trapProbe", src, "setStatus");
+}
+
+/// `request.query` and `request.queryAll` sit behind the same guard as `header` (ADR-0161 D6).
+#[test]
+fn a_non_http_script_verb_reading_a_query_parameter_traps() {
+    for call in ["query", "queryAll"] {
+        let src = format!(r#"function invoke(i){{ try {{ request.{call}("x"); }} catch (e) {{}} return "ok"; }}"#);
+        non_http_script_call_traps(&format!("http:queryTrap{call}"), &src, call);
+    }
 }

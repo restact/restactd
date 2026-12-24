@@ -36,6 +36,38 @@ pub fn bearer_override(extensions: &rmcp::model::Extensions) -> Option<String> {
         })
 }
 
+/// Where the bridge gets the bearer for each MCP request.
+pub enum BearerSource {
+    /// The per-request HTTP bearer, else the host's configured one.
+    Static,
+    /// stdio on a grant context: one shared session, so concurrent calls share one exchange.
+    Grant(std::sync::Arc<restact::grant::GrantSession<restact::grant::PlatformStore>>),
+}
+
+impl BearerSource {
+    /// The bearer for one MCP request; call once per request and use it for every host call of it.
+    pub async fn bearer(&self, client: Option<String>) -> Result<Option<String>, restact::grant::GrantError> {
+        match self {
+            Self::Static => Ok(client),
+            Self::Grant(session) => Ok(Some(session.token().await?.value.expose().to_string())),
+        }
+    }
+
+    /// Whether a 401 can be answered with a new token (so the caller keeps its arguments for a retry).
+    pub fn renews(&self) -> bool {
+        matches!(self, Self::Grant(_))
+    }
+
+    /// After a 401 on a call that carried `failed`: a token from one exchange shared by every call
+    /// that failed on it. `None` when there is nothing to renew.
+    pub async fn after_401(&self, failed: &str) -> Result<Option<String>, restact::grant::GrantError> {
+        match self {
+            Self::Static => Ok(None),
+            Self::Grant(session) => Ok(Some(session.refresh_after(failed).await?.value.expose().to_string())),
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -48,18 +80,13 @@ mod tests {
 
     #[test]
     fn bearer_override_extracts_the_token_from_synthetic_extensions() {
-        let request = http::Request::builder()
-            .header(http::header::AUTHORIZATION, "Bearer secret-token")
-            .body(())
-            .unwrap();
+        let request =
+            http::Request::builder().header(http::header::AUTHORIZATION, "Bearer secret-token").body(()).unwrap();
         let (parts, ()) = request.into_parts();
         let mut extensions = rmcp::model::Extensions::new();
         extensions.insert(parts);
 
-        assert_eq!(
-            bearer_override(&extensions).as_deref(),
-            Some("secret-token")
-        );
+        assert_eq!(bearer_override(&extensions).as_deref(), Some("secret-token"));
     }
 
     #[test]
@@ -75,26 +102,19 @@ mod tests {
         // RFC 9110 §11.1: auth-scheme is case-insensitive. The credential itself is
         // extracted verbatim regardless (never case-folded) — only "bearer" here is
         // lowercase to prove the scheme match doesn't require exact-case "Bearer".
-        let request = http::Request::builder()
-            .header(http::header::AUTHORIZATION, "bearer secret-token")
-            .body(())
-            .unwrap();
+        let request =
+            http::Request::builder().header(http::header::AUTHORIZATION, "bearer secret-token").body(()).unwrap();
         let (parts, ()) = request.into_parts();
         let mut extensions = rmcp::model::Extensions::new();
         extensions.insert(parts);
 
-        assert_eq!(
-            bearer_override(&extensions).as_deref(),
-            Some("secret-token")
-        );
+        assert_eq!(bearer_override(&extensions).as_deref(), Some("secret-token"));
     }
 
     #[test]
     fn bearer_override_ignores_non_bearer_schemes() {
-        let request = http::Request::builder()
-            .header(http::header::AUTHORIZATION, "Basic dXNlcjpwYXNz")
-            .body(())
-            .unwrap();
+        let request =
+            http::Request::builder().header(http::header::AUTHORIZATION, "Basic dXNlcjpwYXNz").body(()).unwrap();
         let (parts, ()) = request.into_parts();
         let mut extensions = rmcp::model::Extensions::new();
         extensions.insert(parts);
@@ -137,10 +157,8 @@ mod tests {
         let config = crate::mcp::config::Config::from_vars(&get).unwrap();
         assert_eq!(config.hosts.len(), 2, "test fixture assumes alpha + beta");
 
-        let (alpha_url, alpha_handle) =
-            mock_once(200, "content-type: application/json\r\n", b"{}").await;
-        let (beta_url, beta_handle) =
-            mock_once(200, "content-type: application/json\r\n", b"{}").await;
+        let (alpha_url, alpha_handle) = mock_once(200, "content-type: application/json\r\n", b"{}").await;
+        let (beta_url, beta_handle) = mock_once(200, "content-type: application/json\r\n", b"{}").await;
 
         // Same construction as `main.rs`'s `for host_config in &config.hosts` loop:
         // one `HostClient` per entry, built from THAT entry's own `.bearer`, not from
@@ -159,11 +177,7 @@ mod tests {
         }
 
         for client in &clients {
-            client
-                .with_bearer(None)
-                .invoke("docs:summarize", VerbKind::Function, None)
-                .await
-                .unwrap();
+            client.with_bearer(None).invoke("docs:summarize", VerbKind::Function, None).await.unwrap();
         }
 
         let alpha_captured = alpha_handle.await.unwrap();
@@ -198,20 +212,12 @@ mod tests {
     async fn main_wiring_is_anonymous_when_no_bearer_is_configured_anywhere() {
         let get = |_key: &str| -> Option<String> { None };
         let config = crate::mcp::config::Config::from_vars(&get).unwrap();
-        assert_eq!(
-            config.hosts.len(),
-            1,
-            "test fixture assumes single default host"
-        );
+        assert_eq!(config.hosts.len(), 1, "test fixture assumes single default host");
 
         let (url, handle) = mock_once(200, "content-type: application/json\r\n", b"{}").await;
         let host_config = &config.hosts[0];
         let client = HostClient::new(&url, host_config.bearer.clone()).unwrap();
-        client
-            .with_bearer(None)
-            .invoke("docs:summarize", VerbKind::Function, None)
-            .await
-            .unwrap();
+        client.with_bearer(None).invoke("docs:summarize", VerbKind::Function, None).await.unwrap();
 
         let captured = handle.await.unwrap();
         assert_eq!(captured.header("authorization"), None);

@@ -15,7 +15,7 @@ The protocol draft and the UI-catalog registry disagreed about what a route can 
 conformant server could sit on the wrong side.
 
 **The draft admits an unbound verb.**
-[`../draft-byrd-restact-protocol-00.md`](https://github.com/stackumi/restact-specs/blob/main/draft-byrd-restact-protocol-00.md) §Addressing:
+[`../draft-byrd-restact-protocol-00.md`](https://github.com/restact/restact/blob/main/draft-byrd-restact-protocol-00.md) §Addressing:
 
 ~~~ abnf
 act-path   = "/" segment *( "/" segment )
@@ -32,7 +32,7 @@ distinguishes it from a leading wildcard, and ADR-0079 relies on the unbound rou
 from the object-binding deploy gate.
 
 **The registry's Route rule rejected it.**
-[`../registries/ui-catalog-nodes.md`](https://github.com/stackumi/restact-specs/blob/main/registries/ui-catalog-nodes.md) §"Registry-wide client
+[`../registries/ui-catalog-nodes.md`](https://github.com/restact/restact/blob/main/registries/ui-catalog-nodes.md) §"Registry-wide client
 obligations" required the route grammar `[A-Za-z0-9_.\-/{}]+:[A-Za-z][A-Za-z0-9]*`. The `+` on
 the path portion demands at least one path character, rejecting every route the draft's second arm
 produces. A server may legitimately define `:bulkImport`, advertise it in discovery and emit it as

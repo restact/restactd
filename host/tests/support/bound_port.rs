@@ -52,14 +52,15 @@
 //! `adr0100_b6_c7a_secrets_bootstrap.rs:434` and
 //! `adr0100_b6_sec_log_hygiene.rs:428`).
 //!
-//! `adr0106_builtin_site_env.rs`'s `HostProc::start` was the last
-//! reserve-and-drop harness; it now binds `127.0.0.1:0` and reads the port
+//! `no_builtin_site.rs`'s `HostProc::start`,
+//! `worker_confinement_1512.rs`, `parent_dumpable_1517.rs` and
+//! `worker_phase_timing_1798.rs` bind `127.0.0.1:0` too and read the port
 //! off the boot line through THIS file (restact#465). `free_port()` stays for
 //! a `RESTACT_WORKER` child's `RESTACT_BIND`, which a worker never binds; a
 //! port that must refuse connections is `closed_port()`.
 #![allow(dead_code)]
 
-
+use crate::kill_on_drop::{KillOnDrop, SpawnOwned};
 use std::io::Read;
 use std::net::TcpListener;
 use std::process::{Child, Command, Stdio};
@@ -148,14 +149,10 @@ pub fn wait_for_bound_port(
         }
         if let Ok(Some(st)) = child.try_wait() {
             let err = String::from_utf8_lossy(&stderr_log.lock().expect("stderr mutex")).into_owned();
-            panic!(
-                "restactd exited ({st}) before printing its boot line; stdout:\n{text}\nstderr:\n{err}"
-            );
+            panic!("restactd exited ({st}) before printing its boot line; stdout:\n{text}\nstderr:\n{err}");
         }
         if Instant::now() > deadline {
-            // Kill and reap this child (by its own pid, never by name) before panicking, so a
-            // caller that has not yet wrapped it in a kill-on-drop guard leaves no orphan
-            // behind (restact#544).
+            // Kill and reap this child (by its own pid, never by name) before reading what it wrote.
             let _ = child.kill();
             let _ = child.wait();
             let err = String::from_utf8_lossy(&stderr_log.lock().expect("stderr mutex")).into_owned();
@@ -167,7 +164,30 @@ pub fn wait_for_bound_port(
     }
 }
 
-fn spawn_reader(mut stream: impl Read + Send + 'static) -> (Arc<Mutex<Vec<u8>>>, std::thread::JoinHandle<()>) {
+/// [`wait_for_bound_port`] for a child whose stderr goes straight to a log file (a test reads that file back,
+/// so a drain thread must not sit between the child and the file): the file's text joins the panic.
+pub fn wait_for_bound_port_logged(
+    child: &mut Child,
+    stdout_log: &Arc<Mutex<Vec<u8>>>,
+    stderr_path: &std::path::Path,
+    timeout: Duration,
+) -> u16 {
+    let none = Arc::new(Mutex::new(Vec::new()));
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| wait_for_bound_port(child, stdout_log, &none, timeout)))
+        .unwrap_or_else(|cause| {
+            let _ = child.kill();
+            let _ = child.wait();
+            let why = cause
+                .downcast_ref::<String>()
+                .cloned()
+                .or_else(|| cause.downcast_ref::<&str>().map(|s| s.to_string()))
+                .unwrap_or_default();
+            panic!("{why}\nstderr log:\n{}", std::fs::read_to_string(stderr_path).unwrap_or_default())
+        })
+}
+
+/// Drain a child's piped stream into a shared buffer so the child never blocks on a full pipe.
+pub fn spawn_reader(mut stream: impl Read + Send + 'static) -> (Arc<Mutex<Vec<u8>>>, std::thread::JoinHandle<()>) {
     let log = Arc::new(Mutex::new(Vec::new()));
     let log2 = log.clone();
     let h = std::thread::spawn(move || {
@@ -183,7 +203,7 @@ fn spawn_reader(mut stream: impl Read + Send + 'static) -> (Arc<Mutex<Vec<u8>>>,
 }
 
 pub struct BoundHost {
-    child: Child,
+    child: KillOnDrop,
     /// The literal `RESTACT_BIND` value this host was started with —
     /// carried for assertion messages, not parsed.
     pub bind_literal: String,
@@ -206,6 +226,7 @@ impl BoundHost {
     /// until the boot line appears on stdout.
     pub fn start(bind_literal: &str, extra_env: &[(&str, &str)]) -> Self {
         let data = crate::private_tempdir::private_tempdir();
+        // no-first-compile-lock: BoundHost only tests port binding (never loads a script runner)
         let bin = env!("CARGO_BIN_EXE_restactd");
         let mut cmd = Command::new(bin);
         cmd.env("RESTACT_BIND", bind_literal)
@@ -216,7 +237,7 @@ impl BoundHost {
         for (k, v) in extra_env {
             cmd.env(k, v);
         }
-        let mut child = cmd.spawn().expect("spawn restactd");
+        let mut child = cmd.spawn_owned().expect("spawn restactd");
         let (stdout, stdout_reader) = spawn_reader(child.stdout.take().expect("piped stdout"));
         let (stderr, stderr_reader) = spawn_reader(child.stderr.take().expect("piped stderr"));
 
@@ -244,10 +265,7 @@ impl BoundHost {
             }
             std::thread::sleep(Duration::from_millis(20));
         };
-        let port = boot_line
-            .rsplit(':')
-            .next()
-            .and_then(|tail| tail.parse::<u16>().ok());
+        let port = boot_line.rsplit(':').next().and_then(|tail| tail.parse::<u16>().ok());
         Self {
             child,
             bind_literal: bind_literal.to_string(),

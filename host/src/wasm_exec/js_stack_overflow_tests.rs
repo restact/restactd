@@ -15,7 +15,8 @@ const RUNNER_REL: &str = "../examples/js-runner/target/wasm32-wasip2/release/js_
 const MIB: usize = 1024 * 1024;
 
 const PLAIN: &str = "function invoke(i){ function r(n){ return r(n+1) + 1; } return r(0); }";
-const CAUGHT: &str = "function invoke(i){ function r(n){ return r(n+1) + 1; } try { return r(0); } catch (e) { return 'caught'; } }";
+const CAUGHT: &str =
+    "function invoke(i){ function r(n){ return r(n+1) + 1; } try { return r(0); } catch (e) { return 'caught'; } }";
 const THEN_DEEP: &str = "function invoke(i){ function r(n){ return r(n+1) + 1; } try { r(0) } catch (e) {} \
     var a = []; for (var k = 0; k < 3000; k++) a = [a]; return JSON.stringify(a); }";
 const RUNNER_DETAIL: &str = "script stack limit exceeded";
@@ -55,7 +56,9 @@ fn rig(be: Be) -> Option<(Arc<dyn Executor>, tempfile::TempDir)> {
     let exec: Arc<dyn Executor> = match be {
         Be::InProc => Arc::new(inner),
         Be::Proc => {
-            let mut pe = crate::process_exec::ProcessExecutor::new(inner, Some(dir.path().to_str().unwrap().to_string())).expect("process executor");
+            let mut pe =
+                crate::process_exec::ProcessExecutor::new(inner, Some(dir.path().to_str().unwrap().to_string()))
+                    .expect("process executor");
             pe.set_confinement(None);
             pe.with_test_compile_child();
             pe.set_exe(crate::tests::delegation_stamp_tests::host_binary().expect("restactd binary"));
@@ -65,8 +68,8 @@ fn rig(be: Be) -> Option<(Arc<dyn Executor>, tempfile::TempDir)> {
     Some((exec, dir))
 }
 
-fn deploy(exec: &Arc<dyn Executor>, route: &str, src: &str) {
-    let opts = DeployOptions {
+fn opts() -> DeployOptions {
+    DeployOptions {
         http: None,
         kind: VerbKind::Function,
         limits: Limits { wall_clock_ms: 30_000, ..Limits::default() },
@@ -86,8 +89,11 @@ fn deploy(exec: &Arc<dyn Executor>, route: &str, src: &str) {
         requires: Vec::new(),
         schemas: Default::default(),
         stamp: Default::default(),
-    };
-    exec.deploy_source(route, src.as_bytes(), opts).unwrap_or_else(|e| panic!("deploy {route}: {e:?}"));
+    }
+}
+
+fn deploy(exec: &Arc<dyn Executor>, route: &str, src: &str) {
+    exec.deploy_source(route, src.as_bytes(), opts()).unwrap_or_else(|e| panic!("deploy {route}: {e:?}"));
 }
 
 fn call(exec: &Arc<dyn Executor>, route: &str) -> std::result::Result<Vec<u8>, (u16, String, String)> {
@@ -102,7 +108,8 @@ fn overflow_answers_memory_limit_and_the_host_serves_on(src: &str, what: &str) {
         let Some((exec, _dir)) = rig(be) else { return };
         deploy(&exec, "jso:over", src);
         deploy(&exec, "jso:ok", OK);
-        let (status, code, detail) = call(&exec, "jso:over").expect_err(&format!("[{be:?}] {what}: unbounded recursion cannot succeed"));
+        let (status, code, detail) =
+            call(&exec, "jso:over").expect_err(&format!("[{be:?}] {what}: unbounded recursion cannot succeed"));
         assert_eq!((status, code.as_str(), detail.as_str()), (507, "memory-limit", RUNNER_DETAIL), "[{be:?}] {what}");
         assert_eq!(call(&exec, "jso:ok").as_deref(), Ok(&b"fine"[..]), "[{be:?}] {what}: the host keeps serving");
     }
@@ -139,9 +146,12 @@ fn run_under(max_wasm_stack: usize, script: &'static str) -> Option<Outcome> {
             config.async_stack_size(max_wasm_stack.max(2 * MIB));
             let engine = Engine::new(&config).expect("engine");
             let linker = build_linker(&engine).expect("linker");
-            let (component, _) = crate::compile_cache::load_component(None, &engine, &runner).expect("the runner is a component");
+            let (component, _) =
+                crate::compile_cache::load_component(None, &engine, &runner).expect("the runner is a component");
             let ip = linker.instantiate_pre(&component).expect("the host defines every import the runner uses");
-            let pre: VerbPre = Arc::new(PluginObjectComposeEventLlmHttpHandlerPre::new(ip).expect("the runner implements the verb world"));
+            let pre: VerbPre = Arc::new(
+                PluginObjectComposeEventLlmHttpHandlerPre::new(ip).expect("the runner implements the verb world"),
+            );
             let (_store, exec) = super::store_read_fault_tests::setup_on(Arc::new(MemStore::new()));
             let fuel = 100_000_000_000;
             let mut state = super::store_read_fault_tests::frame(&exec, "alice");
@@ -185,7 +195,12 @@ fn a_larger_native_wasm_stack_gives_the_same_answer() {
 /// Control: ordinary depth runs on the larger stack too.
 #[test]
 fn ordinary_recursion_runs_under_the_larger_stack() {
-    let Some(r) = run_under(8 * MIB, "function invoke(i){ function r(n){ return n == 0 ? 0 : 1 + r(n-1); } return String(r(200)); }") else { return };
+    let Some(r) = run_under(
+        8 * MIB,
+        "function invoke(i){ function r(n){ return n == 0 ? 0 : 1 + r(n-1); } return String(r(200)); }",
+    ) else {
+        return;
+    };
     assert_eq!(r.expect("depth 200 is fine"), b"200");
 }
 
@@ -242,31 +257,30 @@ fn a_source_nested_deeper_than_the_parser_can_follow_is_refused_at_deploy_on_bot
     let src = format!("function invoke(i){{ return {}1{}; }}", "(".repeat(100_000), ")".repeat(100_000));
     for be in [Be::InProc, Be::Proc] {
         let Some((exec, _dir)) = rig(be) else { return };
-        let opts = DeployOptions {
-            http: None,
-            kind: VerbKind::Function,
-            limits: Limits { wall_clock_ms: 30_000, ..Limits::default() },
-            allowed_calls: HashSet::new(),
-            source_media_type: "text/javascript".to_string(),
-            policy: Policy::default_for("alice"),
-            grant_compose: false,
-            grant_data: false,
-            grant_event: false,
-            grant_llm: false,
-            produces: None,
-            runs_as_owner: false,
-            invoker_grant: false,
-            paused: false,
-            deployed_by: None,
-            description: None,
-            requires: Vec::new(),
-            schemas: Default::default(),
-            stamp: Default::default(),
-        };
-        let r = exec.deploy_source("jso:deep", src.as_bytes(), opts);
+        let r = exec.deploy_source("jso:deep", src.as_bytes(), opts());
         match r {
             Err(DeployError::InvalidSource(m)) => assert!(!m.is_empty(), "[{be:?}] the refusal carries a detail"),
             other => panic!("[{be:?}] expected InvalidSource, got {:?}", other.err()),
         }
+    }
+}
+
+// Nested blocks reach the runner's own stack check before the host's trap, so the runner answers `memory-limit`
+// at validation; that is still the source's fault (422 `invalid-source`), not a server error.
+#[test]
+fn a_parse_overflow_the_runner_reports_is_invalid_source_on_both_backends() {
+    let src = format!("function invoke(i){{ {}{} return 1; }}", "{".repeat(3000), "}".repeat(3000));
+    for be in [Be::InProc, Be::Proc] {
+        let Some((exec, _dir)) = rig(be) else { return };
+        match exec.deploy_source("jso:blocks", src.as_bytes(), opts()) {
+            Err(DeployError::InvalidSource(m)) => {
+                assert_eq!(m, format!("source rejected during validation: {RUNNER_DETAIL}"), "[{be:?}]");
+            }
+            other => panic!("[{be:?}] expected InvalidSource, got {:?}", other.err().map(|e| e.to_string())),
+        }
+        let gone = call(&exec, "jso:blocks").expect_err("a refused deploy stores nothing");
+        assert_eq!(gone.0, 404, "[{be:?}] {gone:?}");
+        deploy(&exec, "jso:ok", OK);
+        assert_eq!(call(&exec, "jso:ok").as_deref(), Ok(&b"fine"[..]), "[{be:?}] the host keeps deploying");
     }
 }

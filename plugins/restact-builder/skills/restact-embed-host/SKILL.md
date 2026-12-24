@@ -1,6 +1,6 @@
 ---
 name: restact-embed-host
-description: Embed the REST:ACT restactd as a Rust library to build a trusted platform on top of it. Use when the task is to embed restactd, register native verbs (host-implemented, in-binary trusted verbs), add custom HTTP routes (register_route) for non-/v1 URLs like WebFinger or ActivityPub, or apply the two-tier trusted-platform/untrusted-experience pattern where a Rust binary exposes privileged primitives that sandboxed uploaded verbs compose but cannot bypass. Covers HostBuilder (run, run_default, register_native_verb, register_route), NativeCtx, the deterministic-builder rule under process isolation, and when to embed versus run the stock binary.
+description: Embed the REST:ACT restactd as a Rust library to build a trusted platform on top of it. Use when the task is to embed restactd, register native verbs (host-implemented, in-binary trusted verbs), add custom HTTP routes (register_route) for non-/act URLs like WebFinger or ActivityPub, or apply the two-tier trusted-platform/untrusted-experience pattern where a Rust binary exposes privileged primitives that sandboxed uploaded verbs compose but cannot bypass. Covers HostBuilder (run, run_default, register_native_verb, register_route), NativeCtx, the deterministic-builder rule under process isolation, and when to embed versus run the stock binary.
 ---
 
 # Embedding restactd as a Rust library
@@ -8,7 +8,7 @@ description: Embed the REST:ACT restactd as a Rust library to build a trusted pl
 > If the restactd repo is checked out, prefer its canonical docs (`docs/`) — the references bundled here are self-contained distillations for when it is not.
 
 Embed the host when your platform must do something an *uploaded* verb can't be handed
-directly: talk to another server (federation, outbound HTTP), serve a non-`/v1` URL
+directly: talk to another server (federation, outbound HTTP), serve a non-`/act` URL
 (WebFinger, an ActivityPub actor document), or expose a privileged primitive (a cross-user
 indexed query) that users may **compose but not bypass**. If everything fits into uploaded
 verbs over object data, do **not** embed — run the stock `restactd` binary and deploy
@@ -31,11 +31,11 @@ substrate for *user-programmable products*.
 
 ## Setup
 
-`restactd` and `restact-sdk` are **not on crates.io** — depend on the repo:
+This example uses a sibling `restactd` checkout. Adjust the path to your local copy or pin a Git dependency to a commit.
 
 ```toml
 [dependencies]
-restactd = { path = "../restactd/host" }   # or a git dep (rev-pinned)
+restactd = { path = "../restactd/host" }
 ```
 
 Your binary is a thin entry, like the stock one. The stock binary calls `restactd::cli::main()`,
@@ -48,12 +48,11 @@ route) and `references/hostbuilder.md` for the full distilled API.
 ## The workflow
 
 1. **Build a `HostBuilder`** with `HostBuilder::new()`, chaining `.register_native_verb(...)`,
-   `.register_route(...)`, `.reserve_subject_prefix(...)`, and (opt-in) `.with_builtin_site()`. All
-   four are chainable and return `Self`.
+   `.register_route(...)`, and `.reserve_subject_prefix(...)`. All
+   three are chainable and return `Self`.
 2. **Serve** with `restactd::run(builder)` — it opens the configured backends (the same
    `RESTACT_*` env vars as the stock host), applies your builder, bootstraps, and serves.
-   Every operational knob stays in the host config; embedding only *adds* verbs, routes, and
-   (opt-in) the reference host's own demo site.
+   Every operational knob stays in the host config; embedding only *adds* verbs and routes.
 
 ```rust
 use std::sync::Arc;
@@ -85,23 +84,25 @@ per-tenant quota.
 - **Grants are deny-by-default.** `NativeVerbSpec::new(kind, policy)` grants nothing; opt in
   with `spec.granted_data = true` (the `object` capability), `granted_compose`,
   `granted_event`. A verb that doesn't set `granted_data` provably can't reach object data.
-- **`NativeCtx`** mirrors the sandbox host state: `input()`, `get`/`set`/`get_at`/`set_at`/`remove`/`remove_at`,
+- **`NativeCtx`** mirrors the sandbox host state: `input()`, `get`/`set`/`get_at`/`set_at`/`remove`/`remove_at`/`delete`/`delete_at`/`remove_bytes`/`remove_bytes_at`,
   `query(...)` (the ordered collection query), `compose(verb, input)`, `publish`,
   `subject()`/`invoker()` (`Result`; the caller as an uploaded verb of the same owner reads it: pairwise by default)/`claim`/`actor`/`subject_kind`/`is_anonymous`/`roles`/`scopes`/`groups`, `set_subject`/`set_subject_at`, and the `real_*` accessors (`real_subject`, `real_invoker`, `real_claim`, `real_actor`, `real_principal`) for server-side use only: a real value must never reach a verb an untrusted party wrote, since whatever a native verb returns reaches every verb that composes it (ADR-0173 D9),
   `accept`/`header`/`method`/`set_content_type` (representation negotiation),
   `get_bytes(path)` (binary values), `block_on(future)` (drive outbound HTTP), `object_path()`.
-- **Default-vs-override.** A native verb is a *default* that an uploaded verb at the same
-  `(object, verb)` key **shadows** — deploy an upload and it wins; un-deploy and the native
-  re-appears. This is how you ship a sensible built-in a user may replace. At the native's exact key a replacement must also pass the native's own `write` policy; an anonymous-owned native (`Policy::default_for("anonymous")`) admits no signed-in user on an authenticated host, so users override it at a more specific route on an object they own.
+- **Default-vs-override.** No upload can write a native verb's own `(object, verb)` key (`403`). An
+  upload at a more specific route **shadows** it on the paths it matches only if you register the
+  native with `.shadow(Shadow::Allow)`; by default that upload is refused `403`. With the opt-in, deploy
+  an upload and it wins there; un-deploy and the native re-appears. This is how you ship a sensible
+  built-in a user may replace on their own object.
 
 ## Custom routes — URLs the protocol doesn't define
 
 `register_route(method, path, handler)` mounts a plain HTTP route (WebFinger, an
-ActivityPub actor/inbox, an OAuth callback) beside `/v1`. The handler is a synchronous
+ActivityPub actor/inbox, an OAuth callback) beside `/act`. The handler is a synchronous
 `Fn(RouteContext) -> Result<RouteResponse, RouteError>` run on the blocking pool (so it may
 `block_on` outbound I/O). `RouteContext.exec` is a **narrowed** read/query/invoke handle —
 it deliberately omits the control plane, so a route can't reach `reset`/`remove`/`set_policy`.
-The host rejects a presented-but-invalid credential with `401` before the handler runs; no credential runs as anonymous. Beyond that, auth is the handler's concern (verify HTTP signatures, or use `Principal::anonymous`). A path at or under `/v1` makes the host refuse to start.
+The host rejects a presented-but-invalid credential with `401` before the handler runs; no credential runs as anonymous. Beyond that, auth is the handler's concern (verify HTTP signatures, or use `Principal::anonymous`). A path at or under `/act` makes the host refuse to start.
 
 ## Non-negotiable rules
 
@@ -114,9 +115,8 @@ The host rejects a presented-but-invalid credential with `401` before the handle
   `RESTACT_COMPILE_CHILD` set. A binary that cannot enter `run` first names one that can with
   `HostBuilder::compile_child_exe(path)`; otherwise boot refuses with a probe failure.
 - **A colliding custom-route `(path, method)` panics at startup** (an operator error, surfaced
-  loudly). Custom routes are mounted only in the parent's router; native verbs, in both. A
-  default `HostBuilder` mounts NO built-in site, so `GET /` and the other 19 site paths are
-  free — they collide only if `.with_builtin_site()` is on.
+  loudly). Custom routes are mounted only in the parent's router; native verbs, in both. The host
+  serves no website (ADR-0194), so `GET /` and every path outside the protocol's prefixes are free.
 - **Verify the live path.** `RESTACT_DEMO_NATIVE=1` against the *stock* binary registers a
   demo native verbs (`sys:objects`, `sys:query`, the accessor `notes/{id}:get` and the action
   `ctr/{id}:bump`) and a demo route

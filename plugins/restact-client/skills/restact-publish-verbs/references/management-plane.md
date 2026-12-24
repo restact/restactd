@@ -4,17 +4,17 @@ A verb is itself an object; its facets are properties operated on with plain
 HTTP. Discover what exists and which methods each accepts — never guess:
 
 ```sh
-curl -is -X OPTIONS "$BASE/v1/docs:summarize"        # 204 + Allow: the verb's method and OPTIONS
-curl -is -X OPTIONS "$BASE/v1/docs:summarize/code"   # the Allow set for a property
+curl -is -X OPTIONS "$BASE/act/docs:summarize"        # 204 + Allow: GET, HEAD, OPTIONS (function) or POST, OPTIONS (action)
+curl -is -X OPTIONS "$BASE/act/docs:summarize/code"   # the Allow set for a property
 ```
 
 ## `…/code` — the verb's code
 
 | Op | Request | Result |
 |---|---|---|
-| Read | `GET …/code` (`Accept: text/javascript` etc. negotiates source vs wasm) | the stored source / component; `ETag` = its sha256 |
-| Replace | `PUT …/code` with `Content-Type` = the language (optional `If-Match`) | `204` + new `ETag`; wrong type → `415`, oversized → `413`, parse failure → `422`, stale `If-Match` → `412` |
-| Remove | `DELETE …/code` (optional `If-Match`†) | `204` — un-deploys; on a shadowed native verb this re-exposes the native default |
+| Read | `GET …/code` (`Accept: text/javascript` etc. negotiates source vs wasm; a script verb's answer has `Vary: Accept`) | the stored source / component; `ETag` = its sha256 |
+| Replace | `PUT …/code` with `Content-Type` = the language (optional `If-Match`) | `204` + new `ETag`; `201` when it creates your own definition over an inherited verb (below); nothing stored or inherited → `404`; `If-None-Match` → `400`; wrong type → `415`, oversized → `413`, parse failure → `422`, stale `If-Match` → `412` |
+| Remove | `DELETE …/code` (optional `If-Match`†) | `204` — un-deploys; on a shadowed native verb this re-exposes the native default. A native verb's own route takes no write (`403`), and a route that would override a native is `403` unless the host opted it in |
 
 Read-back before replace is the safe iteration loop: `GET` the current source,
 edit, `PUT` it back with `If-Match: <the ETag you read>` — and keep a local copy
@@ -28,14 +28,33 @@ invalidates the code tag, or the reverse). `If-Match` is honoured on
 representation of `GET …/code`, not of an `Accept: application/wasm` read);
 a stale tag → `412 precondition-failed`,
 nothing changes. Without the feature only `PUT …/code` honours `If-Match` and
-the others ignore it, so never rely on it there. Preconditions are checked after
+the others ignore it, so never rely on it there. The tag names the stored code,
+so a guarded `PUT …/code` may upload another language. Preconditions are checked after
 authorization: no right → `401`/`403`, never `412`.
 
-An HTTP verb's declaration (`http`, `request_headers`, `http_produces`, `redirects`, `verify`, `verify_secret`) survives `PUT …/code` and `POST …/rollback`; change it with a `POST /v1/modules` redeploy that states it. If the operator later narrows the request-header ceiling below a stored declaration, the verb answers `501` until redeployed, naming the field unless the host now denies it.
+A store or lock fault on a `:verb` request or a deploy is `503` `unavailable` with `Retry-After: 1`, reads of
+`…/code` and `…/history` included; a write refused because a store file is damaged has no `Retry-After` (an
+operator restores it), except that one refused because a `readers:` rule could not be checked carries it. Missing or damaged code is not a store fault: a component's read is `404`, a rollback to it or
+a component's policy write `409`, and a component's props write or a source verb's policy write a `503` with no `Retry-After`
+(redeploy it).
 
-**Prototype overrides:** `PUT /v1/docs/42:noise/code` defines `noise` *on that
-entity* — an override; `GET` returns the *effective* code, resolving up the
-inheritance chain.
+An HTTP verb's declaration (`http`, `request_headers`, `request_query`, `http_produces`, `redirects`, `verify`, `verify_secret`) survives `PUT …/code` and `POST …/rollback`; change it with a `POST /act/modules` redeploy that states it. If the operator later narrows the request-header ceiling below a stored declaration, the verb answers `501` until redeployed, naming the field unless the host now denies it.
+
+**Prototype overrides:** `GET …/code` returns the *effective* code, resolving up
+the inheritance chain. `PUT /act/docs/42:noise/code` edits `noise` if it is
+stored at that route (`204`, needs `write`). If it is only inherited, the write
+creates **your own** definition there (`201` with `ETag`, `Location` and a
+deploy body). If neither, `404`.
+
+- Needs what `POST /act/modules` needs at that route, plus `read` on the
+  inherited code. Not `write` on the inherited verb.
+- The new verb is yours, runs as its caller and counts against your verb quota.
+  It keeps the kind, limits, declarations, withheld capabilities and the
+  `read`/`execute` rules (`owner` now means you), so an override of a public verb
+  is public at once. History is empty; data-property declarations are not copied.
+- `409` `conflict` (use `POST /act/modules`) when the inherited verb runs as its
+  owner, is a lifecycle hook, verifies webhooks, is provided by the server, or has
+  the `invoker`, `event` or `llm` grant.
 
 ## `…/policy` — authorization
 
@@ -44,45 +63,74 @@ echo '{"execute":["role:editor","role:admin"]}' |
   restact put docs:summarize/policy --content-type application/json   # → 204
 ```
 
-`{owner?, read, execute, write}`; each action a matcher or OR-list
+`PUT` accepts a JSON object with only `owner`, `read`, `execute` and `write`.
+A policy write creates nothing: where no definition is stored at that exact route
+it is `404` (save the code there first, then set the policy).
+Omitted actions keep their current values. Omit `owner` or repeat its exact
+value. A different owner string returns `403`. For each action, send a matcher
+string or a nonempty OR-list of up to **64 matchers**, each at most **512 bytes**
 (`public`/`owner`/`sub:`/`role:`/`group:`/`scope:`/`claim:k=v`, and
-`readers:<path>` with feature `readers-matchers`). A new verb is born
-owner-only for every action on a host advertising `verb-private-default`
-(older hosts: read/execute `public`, write `owner`). An omitted action keeps its
-current value. `GET` returns an `ETag`† and `PUT` accepts `If-Match`†. Bad
-matcher → `400` (fail-closed). See the `restact-auth-tokens` skill for matcher
+`readers:<path>` with feature `readers-matchers`). An unknown key, a non-string
+owner, an invalid action value or matcher, or either limit exceeded returns
+`400 invalid-input` without changing the policy. The write also checks the stored
+code as a deploy does: calls a deploy now refuses are `400 invalid-call-graph`
+and an import the host no longer offers is `403 disallowed-import`, with no
+`Retry-After`. Deploy the verb again; retrying the write does not help.
+
+With `verb-private-default`, a new verb starts owner-only for every action
+unless you request `exec=public` to open execution. Older hosts default to
+public reads and execution and owner-only writes. `GET` returns an `ETag`†
+and `PUT` accepts `If-Match`†. See the `restact-auth-tokens` skill for matcher
 semantics.
 
-For a `get` or `list` accessor, the `201` of `POST /v1/modules` and the `204` of
+For a `get` or `list` accessor, the `201` of `POST /act/modules` and the `204` of
 `PUT …/policy` can carry `Restact-Warning: accessor-read-boundary;verb=<get|list>;target=<object|instance>`
 when `execute` is narrower than the object read it fronts. An accessor's policy
 does not guard the object's other read paths; set the object's `$policy`.
 `restact` prints a `warning:` line and the bridge adds a `Warning:` block. Ignore
 unknown members.
 
-## `…/meta` — read-only descriptor
+A `POST /act/modules` of a verb named `get`, `list`, `create`, `update`, `set` or `delete`, with accessor
+dispatch on, adds a `warnings` entry (the name is an accessor, the method and path it serves, the object's
+`$policy` is the boundary) and the member `accessor-name;verb=<name>`.
 
-`GET …/meta` → `{route, verb}`: the descriptor with kind, **effective** limits
-(after server clamping), declared capabilities, and call graph, plus `httpVerb` (`requestHeaders`, `produces` with its own type first, `redirects`) for an HTTP verb. The first place
+Without `fuel`, a `POST` also warns above 163,840 bytes of JavaScript or 65,536 bytes of Python
+at the default 200 million fuel. A lower `RESTACT_MAX_VERB_FUEL` ceiling lowers both thresholds
+proportionally. The warning suggests increasing `?fuel=`. When the default already equals the
+ceiling, reduce the source size or ask the operator to raise the ceiling. `PUT …/code` (`204`)
+carries none of these warnings.
+
+## `…/meta` — read-only entry and members
+
+`GET …/meta` → the verb's discovery entry plus members: `route` and `verb` (kind, **effective** limits (after server clamping), declared capabilities, call graph, `httpVerb` for an HTTP verb; no data-property `default` or `acl`, read those at `…/props`), `owner`, `grants` (the gated capabilities the verb holds), `limits`, `sourceMediaType` (a verb deployed from source), `boundVia` (while stamped) and `paused: true` (while a hook is paused). The first place
 to look when a verb behaves unexpectedly ("did my `?fuel=` request survive the
-clamp?"). The owner is in `…/policy`, not `…/meta`.
+clamp?"). Every reader gets the same body. Every property that serves `GET` also serves `HEAD`.
 
 ## `…/props` — declared data properties
 
 `GET …/props` reads the verb's data-property profile, a JSON object whose only member is
-`dataProperties`, the array of declarations; `PUT …/props` takes that same object (a bare array is `400`) and replaces
+`dataProperties`, the array of declarations; `PUT …/props` takes that same object (a bare array is `400`, and so is a declaration or `acl` that is not an object) and replaces
 every declaration (name, `scope: instance|shared`, `final`, per-property read/write
-`acl`) → `204` (feature `data-properties`); each `name` and `type` at most 256 bytes, at most 256 declarations, `scope`, if present, `instance`/`shared`, each `acl.read`/`acl.write` at most 64 matchers of at most 512 bytes, `default` at most 64 KiB (measured as a stored value), else `400 invalid-input`; an unknown member, or a missing `dataProperties`, is also `400` (declaration: `name`, `scope`, `final`, `type`, `default`, `inherit`, `acl`; `acl`: `read`, `write`; body: only `dataProperties`), so a typo is never silently dropped; `ETag`/`If-Match`† as for policy. Declared ACLs govern both the data
+`acl`) → `204` (feature `data-properties`); each `name` and `type` at most 256 bytes, at most 256 declarations, `scope`, if present, `instance`/`shared`, each `acl.read`/`acl.write` at most 64 matchers of at most 512 bytes, `default` at most 64 KiB (measured as a stored value), the whole array at most 2 MiB once parsed, else `400 invalid-input`; an unknown member, or a missing `dataProperties`, is also `400` (declaration: `name`, `scope`, `final`, `type`, `default`, `inherit`, `acl`; `acl`: `read`, `write`; body: only `dataProperties`), so a typo is never silently dropped; `ETag`/`If-Match`† as for policy. Declared ACLs govern both the data
 plane and in-verb `obj.get`/`obj.set`.
+
+A name can be declared by another verb too, on a pattern that matches the same objects (`notes/{id}` and `notes/7`).
+The `PUT` is `409` `conflict`, storing nothing, when the other rule's owner owns the higher object on the path both
+patterns share, when neither owner owns one there (the later save loses), when your rule is `shared`, or when both
+verbs sit on the same pattern. The detail lists the names:
+rename them, or ask the other owner. Otherwise it is `204` with `Restact-Warning: property-overlap`, and the more
+specific pattern's rule applies alone. `GET …/history` (needs `write`) lists the overlaps in `propertyOverlaps`
+(`name`, `kind`: `same-level`, `instance-over-shared` or `deeper`, and `route` if you may read that verb; at most 256, with
+`propertyOverlapsTruncated: true` when cut).
 
 ## Idempotent redeploys
 
-`POST /v1/modules` on a route you own **replaces** the verb — safe to re-run in
+`POST /act/modules` on a route you own **replaces** the verb — safe to re-run in
 seed scripts. With `verb-private-default` the re-run keeps the policy you set
 (`exec` overrides `execute` only); add `If-None-Match: *` (feature
-`verb-conditional-requests`) when a re-run must never overwrite an existing verb. To tear down: `DELETE …/code`. In coupled object-binding modes,
-deleting the *object* (`DELETE /v1/<obj>`) cascades to every verb anchored at it.
+`verb-conditional-requests`) when a re-run must never overwrite an existing verb. To tear down: `DELETE …/code`. Under `strict` object binding,
+deleting the *object* (`DELETE /act/<obj>`) cascades to every verb anchored at it, but is `409` `object-binding` while one runs as its owner or has the invoker grant: delete that verb's code first. `?_cascade=refuse` (feature `delete-refuse-cascade`) refuses it while any verb would go.
 
-**Lifecycle hooks.** `PUT …/code`, `POST …/rollback` and a `POST /v1/modules` redeploy on a
+**Lifecycle hooks.** `PUT …/code`, `POST …/rollback` and a `POST /act/modules` redeploy on a
 lifecycle hook (`onCreate`, `onChange`, `onDelete`) are owner-only for every caller: a non-owner
 gets `403` whatever the verb's `policy` grants, and the hook's code is left unchanged.

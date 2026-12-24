@@ -1,14 +1,21 @@
 //! The management plane: verb upload + verb-property CRUD.
 //!
-//! `POST /v1/modules` (upload/register a verb — wasm or interpreted source) and
+//! `POST /act/modules` (upload/register a verb — wasm or interpreted source) and
 //! the `:verb/{code,policy,meta,props}` property plane (GET/PUT/DELETE), each
 //! gated by the verb's policy. Content negotiation on `code` (source vs wasm),
 //! F-2 conditional requests, and source-deploy quota metering live here.
 
 use super::*;
 
-use crate::discovery::verb_descriptor_json;
+use crate::discovery::verb_meta_json;
+use crate::executors::{DeclarationOverlap, PropsWrite, RefusedName};
 use crate::policy::{render_subjects, Subject};
+use crate::registry::{NativeConflict, NativeWrite};
+use crate::wasm_exec::{CodeTarget, InputRefusal, ParamCause, Retry};
+use crate::write_rules::{
+    canonical_call_entry, check_canonical_route, check_description_len, check_presentation_kind, check_produces_len,
+    check_produces_media, non_canonical_object_path, parse_exec, parse_kind, WriteRules,
+};
 
 #[derive(Deserialize)]
 pub(crate) struct UploadParams {
@@ -19,21 +26,23 @@ pub(crate) struct UploadParams {
     /// Execute visibility: `public` (default) or `owner` (MOO subset; ADR-0017).
     exec: Option<String>,
     /// Capability grant: `allow` or `deny`; anything else is 400. `deny` withholds the compose capability even if the
-    /// component imports it (E-3 attenuation). Default: grant what's declared.
+    /// component imports it (E-3 attenuation). Omitted: granted on a first deploy, else the stored grant (ADR-0205).
     compose: Option<String>,
     /// Capability grant: `allow` or `deny`; anything else is 400. `deny` withholds the object-data capability even if the
-    /// component imports it (ADR-0023). Default: grant what's declared.
+    /// component imports it (ADR-0023). Omitted: granted on a first deploy, else the stored grant (ADR-0205).
     object: Option<String>,
-    /// Capability grant: `allow` or `deny`; anything else is 400. `deny` withholds the event-publish capability even if the
-    /// component imports it (ADR-0030). Default: grant what's declared.
+    /// Capability grant: `allow` or `deny`; anything else is 400. Only `allow` grants the event-publish capability
+    /// (ADR-0030). Omitted: withheld on a first deploy, else the stored grant (ADR-0205).
     event: Option<String>,
-    /// Capability grant: `allow` or `deny`; anything else is 400. `deny` withholds the `llm` typed-connector capability
-    /// even if the component imports it (ADR-0095). Default: grant what's
-    /// declared — but D4's deploy-time purity check runs first, so a
-    /// `function` that imports `llm` is refused regardless of this param.
+    /// Capability grant: `allow` or `deny`; anything else is 400. Only `allow` grants the `llm` typed-connector
+    /// capability (ADR-0095). Omitted: withheld on a first deploy, else the stored grant (ADR-0205). D4's deploy-time
+    /// purity check runs first, so a `function` that imports `llm` is refused regardless of this param.
     llm: Option<String>,
+    /// Capability grant: `allow` or `deny`. This host has no `webhook` capability, so `deny` is accepted and
+    /// `allow` is refused (ADR-0205).
+    webhook: Option<String>,
     /// Output media type the invocation response should carry (e.g. `text/html`).
-    /// Absent → the default `application/octet-stream` (ADR-0023).
+    /// Absent → `application/json` for a script verb (#2201), else the default `application/octet-stream` (ADR-0023).
     produces: Option<String>,
     /// Comma-separated verb ids this module may call (declared call graph). Never read: the list is
     /// split before it is decoded, so `declared_call_entries` reads the raw query. The field keeps the
@@ -67,12 +76,30 @@ pub(crate) struct UploadParams {
     // host's own non-lossy decode.
 }
 
-/// Every query parameter `POST /v1/modules` understands: `UploadParams`' fields plus the three
+/// Every query parameter `POST /act/modules` understands: `UploadParams`' fields plus the three
 /// read from the raw query. Any other name is refused, so a typo or a parameter this server
 /// lacks (a newer protocol's) cannot be silently ignored.
 pub(crate) const DEPLOY_PARAMS: &[&str] = &[
-    "verb", "kind", "exec", "compose", "object", "event", "llm", "produces", "calls", "fuel", "mem_mb",
-    "wall_ms", "lang", "runs_as", "invoker", "description", "input_schema", "output_schema", "requires",
+    "verb",
+    "kind",
+    "exec",
+    "compose",
+    "object",
+    "event",
+    "llm",
+    "webhook",
+    "produces",
+    "calls",
+    "fuel",
+    "mem_mb",
+    "wall_ms",
+    "lang",
+    "runs_as",
+    "invoker",
+    "description",
+    "input_schema",
+    "output_schema",
+    "requires",
 ];
 
 /// The deploy parameters this server accepts: the core list plus those the enabled switches add
@@ -81,6 +108,7 @@ pub(crate) fn deploy_params(state: &AppState) -> Vec<&'static str> {
     let mut v = DEPLOY_PARAMS.to_vec();
     if let Some(h) = &state.http_verbs {
         v.extend(HTTP_PARAMS);
+        v.extend(QUERY_PARAMS);
         if h.webhooks.is_some() {
             v.extend(WEBHOOK_PARAMS);
         }
@@ -90,6 +118,8 @@ pub(crate) fn deploy_params(state: &AppState) -> Vec<&'static str> {
 
 /// Added under `verb-http-handler`.
 const HTTP_PARAMS: [&str; 4] = ["http", "request_headers", "http_produces", "redirects"];
+/// Added under `verb-http-query`, which is advertised with `verb-http-handler`.
+const QUERY_PARAMS: [&str; 1] = ["request_query"];
 /// Added under `webhook-verification`.
 const WEBHOOK_PARAMS: [&str; 2] = ["verify", "verify_secret"];
 
@@ -103,64 +133,99 @@ pub(crate) fn unknown_param_problem(keys: &[&str], known: &[&str], verb: &str) -
         None
     } else if HTTP_PARAMS.contains(&name) {
         Some(crate::http_verb::TOKEN_HANDLERS)
+    } else if QUERY_PARAMS.contains(&name) {
+        Some(crate::http_verb::TOKEN_QUERY)
     } else if WEBHOOK_PARAMS.contains(&name) {
         Some(crate::http_verb::TOKEN_WEBHOOK)
     } else {
         None
     };
     let detail = if let Some(token) = needs {
-        format!("unknown deploy parameter '{esc}': it needs the feature '{token}', which this server does not advertise")
+        format!(
+            "unknown deploy parameter '{esc}': it needs the feature '{token}', which this server does not advertise"
+        )
     } else if known.is_empty() {
         format!("unknown parameter '{esc}'; this upload takes no parameters")
     } else {
         format!("unknown deploy parameter '{esc}'; the parameters are {}", known.join(", "))
     };
-    problem(StatusCode::BAD_REQUEST, "invalid-input", detail, verb)
+    problem_naming(StatusCode::BAD_REQUEST, "invalid-input", detail, verb, Some(&esc))
 }
 
-/// The bound on a declared verb `description` (ADR-0102 D1): a constant, not a
-/// configuration knob — the schema itself carries no `maxLength` (another
-/// server may accept longer text and still validate), so this is purely this
-/// host's own deploy-time policy.
-const MAX_DESCRIPTION_BYTES: usize = 1024;
+/// The parameter names of a raw query, decoded as the typed extractor decodes them (`%6Bind` is `kind`).
+fn query_keys(raw_query: Option<&str>) -> Vec<String> {
+    raw_query
+        .unwrap_or("")
+        .split('&')
+        .filter(|pair| !pair.is_empty())
+        .map(|pair| {
+            let k = pair.split('=').next().unwrap_or("").replace('+', " ");
+            percent_encoding::percent_decode_str(&k).decode_utf8_lossy().into_owned()
+        })
+        .collect()
+}
+
+/// A `400 invalid-input` naming the first parameter in `known` whose value is not UTF-8.
+fn invalid_utf8_param(raw_query: Option<&str>, known: &[&str], verb: &str) -> Option<Response> {
+    known.iter().find(|name| strict_decode_all(raw_query, name).is_err()).map(|name| {
+        let detail = format!("{name} is not valid UTF-8");
+        problem_naming(StatusCode::BAD_REQUEST, "invalid-input", detail, verb, Some(name))
+    })
+}
+
+/// The parameter the typed extractor refused, found by asking it about each pair in turn: the first value it cannot
+/// read or field it reads twice, else the required `verb`. Its own message is not read.
+fn unreadable_param(raw_query: Option<&str>) -> Option<String> {
+    let reads = |pairs: &str, key: &str| {
+        let verb = if key == "verb" { "" } else { "&verb=x" };
+        let uri = format!("/?{pairs}{verb}").parse::<axum::http::Uri>();
+        uri.is_ok_and(|uri| Query::<UploadParams>::try_from_uri(&uri).is_ok())
+    };
+    let mut seen: HashSet<String> = HashSet::new();
+    for pair in raw_query.unwrap_or("").split('&').filter(|pair| !pair.is_empty()) {
+        let key = query_keys(Some(pair)).pop()?;
+        // The repeat is asked about by key alone, so a long value is read once.
+        let raw_key = pair.split('=').next().unwrap_or("");
+        if !reads(pair, &key) || (seen.contains(&key) && !reads(&format!("{raw_key}=1&{raw_key}=1"), &key)) {
+            return Some(key);
+        }
+        seen.insert(key);
+    }
+    (!seen.contains("verb")).then(|| "verb".to_string())
+}
+
+/// The answer when the typed extractor refused the query: a parameter that is not UTF-8 is named
+/// as such, anything else (a number that is not one, no `verb`) carries the extractor's reason.
+fn unreadable_param_problem(
+    raw_query: Option<&str>,
+    rej: &axum::extract::rejection::QueryRejection,
+    state: &AppState,
+) -> Response {
+    let known = deploy_params(state);
+    // An unrecognized parameter is named before any value problem, as on the path that reads the query.
+    let keys = query_keys(raw_query);
+    let keys: Vec<&str> = keys.iter().map(String::as_str).collect();
+    if keys.iter().any(|k| !known.contains(k)) {
+        return unknown_param_problem(&keys, &known, "");
+    }
+    if let Some(r) = invalid_utf8_param(raw_query, &known, "") {
+        return r;
+    }
+    let parameter = unreadable_param(raw_query);
+    problem_naming(StatusCode::BAD_REQUEST, "invalid-input", rej.body_text(), "", parameter.as_deref())
+}
 
 /// Parse `RESTACT_MAX_ROUTE_BYTES` (#862): unset = 1024; else a plain positive decimal integer.
 pub(crate) fn parse_max_route_bytes(v: Option<&std::ffi::OsStr>) -> Result<usize, String> {
     let Some(v) = v else { return Ok(1024) };
-    let bad = |why: &str| format!("RESTACT_MAX_ROUTE_BYTES{why}; set it to a positive integer (bytes), or unset it for 1024");
+    let bad =
+        |why: &str| format!("RESTACT_MAX_ROUTE_BYTES{why}; set it to a positive integer (bytes), or unset it for 1024");
     let s = v.to_str().ok_or_else(|| bad(" is not valid UTF-8"))?;
     match s.parse::<usize>() {
         Ok(n) if n > 0 && s.bytes().all(|b| b.is_ascii_digit()) => Ok(n),
         _ => Err(bad(&format!("={s} is not a positive integer"))),
     }
 }
-
-/// The route bound (#862), in decoded UTF-8 bytes of the longer of the request route and its stored (`{x}` -> `{id}`) form: every discovery surface repeats the
-/// route. Applied where a route can be created (deploy, `PUT :code`/`:policy`), never to
-/// stored verbs, reads or deletes, so an over-long stored verb still loads and can go.
-fn route_len(route: &str) -> usize {
-    route.len().max(crate::registry::canonical_route(route).len())
-}
-
-fn route_too_long(state: &AppState, route: &str) -> Option<Response> {
-    // The object part is capped whatever the operator's route bound: a longer one could be
-    // deployed but never addressed again.
-    // Counted as the route bound is: the longer of the request spelling and the stored `{id}` form.
-    let stored = crate::registry::canonical_route(route);
-    if crate::wasm_exec::split_route(route).0.len().max(crate::wasm_exec::split_route(&stored).0.len()) > crate::wasm_exec::MAX_OBJECT_PATH_BYTES {
-        return Some(problem(StatusCode::BAD_REQUEST, "invalid-input", crate::wasm_exec::path_cap_detail(), ""));
-    }
-    let max = state.max_route_bytes;
-    let n = route_len(route);
-    (n > max).then(|| problem(StatusCode::BAD_REQUEST, "invalid-input", format!("route exceeds {max} bytes (got {n})"), route))
-}
-
-/// The most `calls` entries one upload may declare, counted as supplied (non-empty after trim,
-/// before de-duplication). Each entry is also bounded by `RESTACT_MAX_ROUTE_BYTES`.
-const MAX_DECLARED_CALLS: usize = 256;
-
-/// The longest `produces` value, in bytes as received (query-decoded).
-pub(crate) const MAX_PRODUCES_BYTES: usize = 256;
 
 /// The declared call entries as supplied: the raw `calls` value split on a literal `,` BEFORE any
 /// decoding, then each piece decoded (strict UTF-8, `+` as a space) and trimmed, empty ones dropped
@@ -187,65 +252,24 @@ fn declared_call_entries(raw_query: Option<&str>) -> Result<Vec<String>, ()> {
     Ok(out)
 }
 
-/// A declared entry in the one spelling a discovery entry writes: the `/a/:x` alias joined as a route's
-/// is, then the object path without empty segments (so `a/:x` and `/a:x` are `a:x`), `:`, the verb name.
-/// A `*:` pattern (`*/:x` joins to `*:x`) and an entry with no `:` are otherwise left as written; `{x}` is
-/// kept, since on a concrete entry it names an object (ADR-0043).
-pub(crate) fn canonical_call_entry(e: &str) -> String {
-    let e = &*crate::registry::join_verb_alias(e);
-    if e.starts_with('*') || !e.contains(':') {
-        return e.to_string();
-    }
-    let (path, verb) = crate::wasm_exec::split_route(e);
-    let path: Vec<&str> = path.split('/').filter(|s| !s.is_empty()).collect();
-    format!("{}:{verb}", path.join("/"))
-}
-
-/// Bound the deploy-time `calls` entries and `produces` value; never truncates.
-fn declared_bounds_problem(state: &AppState, p: &UploadParams, calls: &[String]) -> Option<Response> {
-    let max = state.max_route_bytes;
-    let mut count = 0usize;
-    for e in calls {
-        count += 1;
-        if e.len() > max {
-            return Some(problem(StatusCode::BAD_REQUEST, "invalid-input", format!("calls entry exceeds {max} bytes (got {})", e.len()), &p.verb));
-        }
-    }
-    if count > MAX_DECLARED_CALLS {
-        return Some(problem(
-            StatusCode::BAD_REQUEST,
-            "invalid-input",
-            format!("calls exceeds {MAX_DECLARED_CALLS} entries (got {count})"),
-            &p.verb,
-        ));
-    }
-    if let Some(pr) = &p.produces {
-        if pr.len() > MAX_PRODUCES_BYTES {
-            return Some(problem(
-                StatusCode::BAD_REQUEST,
-                "invalid-input",
-                format!("produces exceeds {MAX_PRODUCES_BYTES} bytes (got {})", pr.len()),
-                &p.verb,
-            ));
-        }
-    }
-    None
-}
-
 /// The bound on each declared verb schema (`input_schema`/`output_schema`, ADR-0137 D1).
 const MAX_VERB_SCHEMA_BYTES: usize = 8192;
 
 /// Decode, bound, parse and profile-check one schema upload param (ADR-0137 D1/D2):
 /// UTF-8, then size, then JSON, then `verb_schema::validate_schema`. Empty = none.
 fn decode_schema_param(raw_query: Option<&str>, name: &str) -> Result<Option<serde_json::Value>, String> {
-    let Some(text) = strict_decode_param(raw_query, name).map_err(|()| format!("{name} is not valid UTF-8"))? else {
+    let mut all = strict_decode_all(raw_query, name).map_err(|()| format!("{name} is not valid UTF-8"))?;
+    if all.len() > 1 {
+        return Err(format!("{name} is given more than once"));
+    }
+    let Some(text) = all.pop().filter(|t| !t.is_empty()) else {
         return Ok(None);
     };
     if text.len() > MAX_VERB_SCHEMA_BYTES {
         return Err(format!("{name} exceeds {MAX_VERB_SCHEMA_BYTES} bytes (got {})", text.len()));
     }
     let v: serde_json::Value =
-        serde_json::from_str(&text).map_err(|e| format!("{name} is not JSON: {e}"))?;
+        crate::strict_json::from_slice(text.as_bytes()).map_err(|e| format!("{name} is not JSON: {e}"))?;
     crate::verb_schema::validate_schema(&v).map_err(|e| format!("{name} is not a valid verb schema: {e}"))?;
     Ok(Some(v))
 }
@@ -269,10 +293,7 @@ fn route_is_lifecycle_hook(route: &str) -> bool {
 /// U+FFFD. No query string, `description` absent from it, or present with an
 /// empty value, all decode to `Ok(None)` — the ADR draws no distinction
 /// between "omitted" and "empty" ("Absent/empty = none declared"). The first
-/// `<name>=` pair wins if the param repeats (undefined by the ADR; this
-/// host's own tie-break, matching `serde_urlencoded`'s use-the-last behavior
-/// for every OTHER param would need a second field on `UploadParams`, so
-/// "first wins" here is a narrower, simpler rule, not an attempt to mirror it).
+/// `<name>=` pair wins if the param repeats; `decode_schema_param` refuses a repeated schema parameter first.
 /// The KEY is percent-decoded before it is compared with `name`, as `Query<UploadParams>` decodes
 /// the other parameters' keys, so `%64escription=…` is `description`.
 fn strict_decode_param(raw_query: Option<&str>, name: &str) -> Result<Option<String>, ()> {
@@ -310,25 +331,31 @@ struct HttpParams {
 /// has none of them, so the strict check has already refused any; the same holds for `verify` and
 /// `verify_secret` without `webhook-verification`.
 fn parse_http_declaration(raw_query: Option<&str>, state: &AppState, verb: &str) -> Result<HttpParams, Box<Response>> {
-    let bad = |detail: String| Box::new(problem(StatusCode::BAD_REQUEST, "invalid-input", detail, verb));
+    // Every refusal here is of a value the request carries, or of one it must state.
+    let bad = |r: InputRefusal| {
+        let parameter = r.cause.name(|_| true);
+        Box::new(problem_naming(StatusCode::BAD_REQUEST, "invalid-input", r.detail, verb, parameter))
+    };
+    let at = |name: &'static str, detail: String| bad(InputRefusal::new(ParamCause::Always(name), detail));
     let none = HttpParams { decl: None, verify: crate::http_verb::VerifyParam::Absent };
     let Some(cfg) = &state.http_verbs else { return Ok(none) };
-    let first = |name: &str| -> Result<Option<String>, Box<Response>> {
-        let all = strict_decode_all(raw_query, name).map_err(|()| bad(format!("{name} is not valid UTF-8")))?;
-        Ok(all.into_iter().next())
+    let decode = |name: &'static str| {
+        strict_decode_all(raw_query, name).map_err(|()| at(name, format!("{name} is not valid UTF-8")))
     };
+    let first = |name: &'static str| -> Result<Option<String>, Box<Response>> { Ok(decode(name)?.into_iter().next()) };
     let p = crate::http_verb::DeclParams {
         http: first("http")?,
         request_headers: first("request_headers")?,
+        request_query: first("request_query")?,
         http_produces: first("http_produces")?,
         redirects: first("redirects")?,
         produces: first("produces")?,
     };
     let decl = crate::http_verb::declaration(&p, cfg, verb).map_err(bad)?;
-    let once = |name: &str| -> Result<Option<String>, Box<Response>> {
-        let all = strict_decode_all(raw_query, name).map_err(|()| bad(format!("{name} is not valid UTF-8")))?;
+    let once = |name: &'static str| -> Result<Option<String>, Box<Response>> {
+        let all = decode(name)?;
         if all.len() > 1 {
-            return Err(bad(format!("{name} is given more than once")));
+            return Err(at(name, format!("{name} is given more than once")));
         }
         Ok(all.into_iter().next())
     };
@@ -338,7 +365,7 @@ fn parse_http_declaration(raw_query: Option<&str>, state: &AppState, verb: &str)
         crate::http_verb::VerifyParam::Absent
     };
     if matches!(verify, crate::http_verb::VerifyParam::Set { .. }) && decl.is_none() {
-        return Err(bad("verify is present without http=true".to_string()));
+        return Err(at("verify", "verify is present without http=true".to_string()));
     }
     Ok(HttpParams { decl, verify })
 }
@@ -357,7 +384,9 @@ const MAX_REQUIRED_FEATURES: usize = 256;
 /// malformed or oversized list is `400 invalid-input` and the first token the server does not
 /// advertise is `501 unsupported-feature`.
 fn parse_requires(raw_query: Option<&str>, state: &AppState, verb: &str) -> Result<Vec<String>, Box<Response>> {
-    let bad = |detail: String| Box::new(problem(StatusCode::BAD_REQUEST, "invalid-input", detail, verb));
+    let refuse =
+        |status, code: &str, detail: String| Box::new(problem_naming(status, code, detail, verb, Some("requires")));
+    let bad = |detail: String| refuse(StatusCode::BAD_REQUEST, "invalid-input", detail);
     let Ok(values) = strict_decode_all(raw_query, "requires") else {
         return Err(bad("requires is not valid UTF-8".to_string()));
     };
@@ -379,39 +408,13 @@ fn parse_requires(raw_query: Option<&str>, state: &AppState, verb: &str) -> Resu
     }
     let have = crate::discovery::advertised_features(state);
     if let Some(missing) = toks.iter().find(|t| !have.contains(t.as_str())) {
-        return Err(Box::new(problem(
+        return Err(refuse(
             StatusCode::NOT_IMPLEMENTED,
             "unsupported-feature",
             format!("this server does not advertise the required feature '{missing}'"),
-            verb,
-        )));
+        ));
     }
     Ok(toks.into_iter().collect())
-}
-
-/// Parse the `kind` upload param; defaults to `action`.
-pub(crate) fn parse_kind(s: Option<&str>) -> VerbKind {
-    match s {
-        Some("function") => VerbKind::Function,
-        _ => VerbKind::Action,
-    }
-}
-
-/// The server-side ceiling for uploader-requested per-verb limits (M1), read from
-/// the environment (`RESTACT_MAX_VERB_FUEL` / `RESTACT_MAX_VERB_MEMORY_MB` /
-/// `RESTACT_MAX_VERB_WALL_MS`) with the published defaults. Read at upload time —
-/// uploads are infrequent, so the per-call env read is negligible and avoids
-/// threading another config field through `AppState`.
-fn verb_limit_ceiling() -> Limits {
-    let env_u64 = |k: &str, d: u64| std::env::var(k).ok().and_then(|s| s.parse().ok()).unwrap_or(d);
-    Limits {
-        fuel: env_u64("RESTACT_MAX_VERB_FUEL", crate::wasm_exec::DEFAULT_MAX_VERB_FUEL),
-        // The shared ceiling helper — the SAME value sizes the pooling
-        // allocator's per-slot reservation, so a clamp-approved grant is
-        // always one the pool can back.
-        memory_bytes: crate::wasm_exec::max_verb_memory_bytes(),
-        wall_clock_ms: env_u64("RESTACT_MAX_VERB_WALL_MS", crate::wasm_exec::DEFAULT_MAX_VERB_WALL_MS),
-    }
 }
 
 /// The answer for a request whose preparation was skipped (it was expected to be refused by the
@@ -419,6 +422,18 @@ fn verb_limit_ceiling() -> Limits {
 /// runs under the lock, so the request is asked to retry rather than compiled late.
 fn skipped_prepare_error() -> DeployError {
     DeployError::Conflict("the verb changed while the request was being checked; retry".to_string())
+}
+
+/// Whether the gate is expected to refuse an anonymous write, so nothing is compiled or prepared for it: the
+/// registered verb's `write` policy does not admit the caller, or could not be decided (ADR-0108 D7). A
+/// signed-in caller is left to the gate, which keeps a `readers:` object to one read. Never an admission.
+fn write_refusal_expected(exec: &dyn crate::executors::Executor, verb: &str, who: &Principal) -> bool {
+    if !who.is_anonymous() {
+        return false;
+    }
+    let readers_resolver = crate::executors::ExecutorReaders(exec);
+    exec.verb_registration_at(verb)
+        .is_some_and(|reg| !reg.policy.allows(policy::Action::Write, who, &readers_resolver).admits())
 }
 
 /// What a request that ran validation is debited: the flat deploy cost, or the fuel the
@@ -479,7 +494,9 @@ fn prepared_from(
         Resolved::Free(e) => Err(GateOrDeploy::Deploy(e)),
         Resolved::Component(c) => exec.prepare_deploy_compiled(verb, bytes, opts, *c).map_err(GateOrDeploy::Deploy),
         Resolved::Turned(a) => Err(match a.kind {
-            AdmissionKind::QueueFull => GateOrDeploy::Gate { status: StatusCode::TOO_MANY_REQUESTS, code: "quota", detail: a.detail },
+            AdmissionKind::QueueFull => {
+                GateOrDeploy::Gate { status: StatusCode::TOO_MANY_REQUESTS, code: "quota", detail: a.detail }
+            }
             _ => GateOrDeploy::Busy(BUSY_DETAIL.to_string()),
         }),
         Resolved::Failed(f) => Err(match f.class.deploy_status() {
@@ -496,21 +513,17 @@ fn prepared_from(
 
 /// The decision of [`object_binding_gate`]. A pure data value (no side effects,
 /// no `Response`) so it is `Send` + buildable off the async reactor inside a
-/// `spawn_blocking`, and the caller decides *when* a deferred `AutoCreate` happens.
+/// `spawn_blocking`.
 #[derive(Debug)]
 pub(crate) enum GateDecision {
     /// Allowed (exempt, or the object exists and the caller owns it).
     Proceed,
     /// Refused; the caller renders these as an RFC 9457 problem.
     Reject { status: StatusCode, code: &'static str, detail: String },
-    /// `auto-create` mode, the object is absent: the caller should create this
-    /// (empty, caller-owned) object — AFTER its own operation succeeds, so a
-    /// rejected upload leaves no orphan (SEC-3).
-    AutoCreate(String),
-    /// The object exists, the caller neither owns nor may read it: the answer is the one
-    /// the same request gets for an absent object (the inner decision). The span still
-    /// records the true reason (`policy`); the caller renders the inner decision.
-    Hidden(Box<GateDecision>),
+    /// The object exists, the caller neither owns nor may read it: the refusal is the one
+    /// the same request gets for an absent object. The span still records the true reason
+    /// (`policy`); the caller renders the refusal like a `Reject`.
+    Hidden { status: StatusCode, code: &'static str, detail: String },
 }
 
 /// Whenever auth is configured, ANY verb deployed at ROOT SCOPE (the unbound
@@ -527,7 +540,12 @@ pub(crate) enum GateDecision {
 /// with none configured nobody may. An anonymous-open host (no auth) is unchanged:
 /// every caller is the same anonymous principal, so there is no one to protect.
 /// The detail names the reason without revealing the operator list.
-pub(crate) fn root_scope_gate(state: &AppState, principal: &Principal, delegated: bool, route: &str) -> Option<GateDecision> {
+pub(crate) fn root_scope_gate(
+    state: &AppState,
+    principal: &Principal,
+    delegated: bool,
+    route: &str,
+) -> Option<GateDecision> {
     root_scope_decision(state.auth_configured(), state.reset_policy.as_deref(), principal, delegated, route)
 }
 
@@ -581,28 +599,6 @@ fn is_operator(operator: Option<&[Subject]>, principal: &Principal, delegated: b
             .is_some_and(|me| operator.is_some_and(|subs| root_scope_operator_subjects(subs).any(|id| id == me)))
 }
 
-/// restact#279 review C1: a route's object path must be canonical. The registry
-/// ignores empty segments, so `/x`, `x/`, `a//b` and `/` (also after percent
-/// decoding) all alias a different spelling's registration; refuse them on the
-/// verb-defining and verb-property routes, for every caller. The empty object
-/// path (the service root, `:verb`) is canonical.
-fn non_canonical_object_path(route: &str) -> bool {
-    let (object_path, _verb) = crate::wasm_exec::split_route(route);
-    !object_path.is_empty()
-        && object_path
-            .split('/')
-            .any(|s| s.is_empty() || s == "." || s == ".." || s.starts_with('@'))
-}
-
-fn non_canonical_problem(route: &str) -> Response {
-    problem(
-        StatusCode::BAD_REQUEST,
-        "invalid-input",
-        "the object path must be canonical: no empty, '.', '..' or '@' segment and no leading or trailing '/'".into(),
-        route,
-    )
-}
-
 fn root_scope_decision(
     auth_configured: bool,
     operator: Option<&[Subject]>,
@@ -617,7 +613,8 @@ fn root_scope_decision(
     if is_operator(operator, principal, delegated) {
         return None;
     }
-    let reserved = crate::wasm_exec::accessor_required_kind(verb).is_some() || crate::wasm_exec::is_lifecycle_hook(verb);
+    let reserved =
+        crate::wasm_exec::accessor_required_kind(verb).is_some() || crate::wasm_exec::is_lifecycle_hook(verb);
     let detail = if reserved {
         format!(
             "'{verb}' is a reserved accessor or lifecycle hook bound at root scope (the service \
@@ -655,13 +652,14 @@ fn root_props_decision(state: &AppState, principal: &Principal, delegated: bool,
 }
 
 /// Coupled-mode object-binding gate (ADR-0030) for ANY verb-defining or
-/// verb-mutating operation on `route` — upload (`POST /v1/modules`) and the
+/// verb-mutating operation on `route` — upload (`POST /act/modules`) and the
 /// verb-property writes (`PUT/DELETE :verb/{code,policy,props}`), which can each
 /// define, replace, or remove a verb on the specific object in the path. In a
 /// coupled mode the object owns its verbs, so the verb's deepest concrete-ancestor
-/// object must exist (`strict`: refuse; `auto-create`: caller materializes it on
-/// success), and when it already exists the caller must OWN it. This keeps every
-/// verb on an object within that object's owner's authority, so it cannot be
+/// object must exist (`strict`: refuse), and when it already exists the caller must OWN it AND be allowed to
+/// write it (the object's effective `$policy.write`, never a path-confined
+/// credential), as a data-plane write would decide. This keeps every verb on an
+/// object within the authority of an owner who may still write it, so it cannot be
 /// bypassed through a verb-property update.
 ///
 /// A TRULY unbound (service-root) verb (`:verb`, empty object path) binds to root,
@@ -670,12 +668,13 @@ fn root_props_decision(state: &AppState, principal: &Principal, delegated: bool,
 /// `{id}/x:verb`) binds to *every* entity and owns none — it MUST be refused, or it
 /// would inject behavior onto other principals' objects (SEC-1). `implicit` mode is
 /// exempt entirely. Existence + ownership come from a single `object_owner` read
-/// (one small state file), not an O(N) index scan (PERF-2). Under the
+/// (one small state file), not an O(N) index scan (PERF-2); an owner then meets one
+/// more read for the write decision. Under the
 /// anonymous-open default every caller is `anonymous`, so the check is transparent.
 ///
 /// `enforce_ancestor_ownership` (ADR-0089 amendment, 2026-08-12): when `false`, the
 /// ANCESTOR-OWNERSHIP branch below (the object exists but the caller doesn't own it)
-/// is skipped — every other branch (the unbound/root exemption, the wildcard-rooted
+/// and the owner's write check are skipped — every other branch (the unbound/root exemption, the wildcard-rooted
 /// SEC-1 refusal, and the missing-ancestor existence check) is unaffected. The ONLY
 /// caller that passes `false` is `property_op`'s `("rollback", POST)` arm: rollback
 /// can only rebind a verb's code to a hash triple already recorded in that route's
@@ -685,7 +684,7 @@ fn root_props_decision(state: &AppState, principal: &Principal, delegated: bool,
 /// doesn't own) does not apply to it. A write-granted non-owner's worst case is
 /// re-activating a prior version of the SAME verb — visible in history, attributed
 /// (`deployed_by`), and itself reversible by another rollback — strictly smaller
-/// than deployment, which stays ancestor-ownership-gated (`enforce_ancestor_ownership:
+/// than deployment, which stays ownership-and-write-gated (`enforce_ancestor_ownership:
 /// true` everywhere else, including `upload_module` and every other verb-mutating
 /// property write). See the ADR-0089 amendment section for the downstream finding
 /// this closes.
@@ -696,12 +695,7 @@ pub(crate) fn object_binding_gate(
     route: &str,
     enforce_ancestor_ownership: bool,
 ) -> GateDecision {
-    if !binding.is_coupled() {
-        return GateDecision::Proceed;
-    }
-    let (object_path, _verb) = crate::wasm_exec::split_route(route);
-    if object_path.is_empty() {
-        // Unbound service-root verb: binds to root, no user object to own — exempt.
+    if !binding_gate_governs(binding, route) {
         return GateDecision::Proceed;
     }
     // ADR-0100 D4: past this point the gate is actually GOVERNING this
@@ -713,16 +707,13 @@ pub(crate) fn object_binding_gate(
     // denial like any other `policy` reason).
     let span = crate::telemetry::facade::policy_span();
     let _entered = span.enter();
-    let decision = object_binding_gate_decide(binding, exec, principal, route, enforce_ancestor_ownership);
+    let decision = object_binding_gate_decide(exec, principal, route, enforce_ancestor_ownership);
     match &decision {
-        GateDecision::Proceed | GateDecision::AutoCreate(_) => {
+        GateDecision::Proceed => {
             crate::telemetry::facade::record_policy_allow(&span);
         }
-        GateDecision::Hidden(_) => {
-            crate::telemetry::facade::record_policy_deny(
-                &span,
-                crate::telemetry::facade::PolicyDenyReason::Policy,
-            );
+        GateDecision::Hidden { .. } => {
+            crate::telemetry::facade::record_policy_deny(&span, crate::telemetry::facade::PolicyDenyReason::Policy);
         }
         GateDecision::Reject { code: "object-binding", .. } => {
             crate::telemetry::facade::record_policy_deny(
@@ -731,29 +722,27 @@ pub(crate) fn object_binding_gate(
             );
         }
         GateDecision::Reject { .. } => {
-            crate::telemetry::facade::record_policy_deny(
-                &span,
-                crate::telemetry::facade::PolicyDenyReason::Policy,
-            );
+            crate::telemetry::facade::record_policy_deny(&span, crate::telemetry::facade::PolicyDenyReason::Policy);
         }
     }
     decision
 }
 
-/// What a coupled mode answers for a verb on an absent object.
-fn absent_object_decision(binding: crate::policy::ObjectBinding, obj: String) -> GateDecision {
-    match binding {
-        crate::policy::ObjectBinding::Strict => GateDecision::Reject {
-            status: StatusCode::CONFLICT,
-            code: "object-binding",
-            detail: format!(
-                "object '{obj}' does not exist; create it (PUT /v1/{obj}) before \
-                 deploying a verb on it (strict object-binding)"
-            ),
-        },
-        crate::policy::ObjectBinding::AutoCreate => GateDecision::AutoCreate(obj),
-        crate::policy::ObjectBinding::Implicit => GateDecision::Proceed,
-    }
+/// Whether the binding gate decides a write at `route`. A verb on the service root has no object to own.
+fn binding_gate_governs(binding: crate::policy::ObjectBinding, route: &str) -> bool {
+    binding.is_coupled() && !crate::wasm_exec::split_route(route).0.is_empty()
+}
+
+/// What `strict` answers for a verb on an absent object.
+fn absent_object_refusal(obj: &str) -> (StatusCode, &'static str, String) {
+    (
+        StatusCode::CONFLICT,
+        "object-binding",
+        format!(
+            "object '{obj}' does not exist; create it (PUT /act/{obj}) before \
+             deploying a verb on it (strict object-binding)"
+        ),
+    )
 }
 
 /// The gate's answer to a store fault: 503, with a fixed message (the store error is in the log).
@@ -761,13 +750,13 @@ fn binding_gate_unavailable() -> GateDecision {
     GateDecision::Reject {
         status: StatusCode::SERVICE_UNAVAILABLE,
         code: "unavailable",
-        detail: "the object store could not be read, so the object's ownership cannot be checked; retry"
-            .to_string(),
+        detail:
+            "the object store could not be read, so the caller's authority over the object cannot be checked; retry"
+                .to_string(),
     }
 }
 
 fn object_binding_gate_decide(
-    binding: crate::policy::ObjectBinding,
     exec: &dyn crate::executors::Executor,
     principal: &Principal,
     route: &str,
@@ -780,10 +769,9 @@ fn object_binding_gate_decide(
             return GateDecision::Reject {
                 status: StatusCode::CONFLICT,
                 code: "object-binding",
-                detail:
-                    "a wildcard-rooted verb cannot be defined under a coupled object-binding mode; \
+                detail: "a wildcard-rooted verb cannot be defined under a coupled object-binding mode; \
                      bind it to a concrete object"
-                        .to_string(),
+                    .to_string(),
             };
         }
     };
@@ -791,31 +779,76 @@ fn object_binding_gate_decide(
     // so one read answers both existence and ownership. The 403 does NOT name the
     // owner (avoid an owner/existence oracle under auth — SEC-4).
     //
-    // A store fault reading the record is neither: it refuses 503 in every coupled mode, for the
+    // A store fault reading the record is neither: it refuses 503 under `strict`, for the
     // owner and the rollback exemption alike, and never reaches the create (restact#1082).
     let owner = match exec.object_owner(&obj) {
         Ok(o) => o,
         Err(_) => return binding_gate_unavailable(),
     };
     match owner {
-        Some(owner) if owner.as_str() == principal.label() => GateDecision::Proceed,
         // ADR-0089 amendment (2026-08-12): rollback is exempt from ancestor
-        // ownership specifically — see the doc comment above.
+        // ownership and from the write check specifically — see the doc comment above.
         Some(_) if !enforce_ancestor_ownership => GateDecision::Proceed,
-        // A non-owner who may not read the object is answered as for an absent one.
-        // One read decides it: a fault in that read is not "cannot read". Answering it as absent
-        // would let auto-create attempt a create over an object that exists.
-        Some(_) => match exec.object_directly_readable_checked(&obj, principal) {
-            Err(_) => binding_gate_unavailable(),
-            Ok(false) => GateDecision::Hidden(Box::new(absent_object_decision(binding, obj))),
-            Ok(true) => GateDecision::Reject {
+        // The owner must also be allowed to write the object, as the data plane would decide it
+        // (effective `$policy.write`, no path-confined credential); a fault is 503, not a denial.
+        Some(owner) => {
+            let refused = || GateDecision::Reject {
                 status: StatusCode::FORBIDDEN,
                 code: "forbidden",
                 detail: format!("may not define or modify a verb on object '{obj}'"),
-            },
-        },
-        None => absent_object_decision(binding, obj),
+            };
+            let may_write = || exec.object_write_allowed_checked(&obj, principal);
+            match crate::policy::owner_may_bind(&owner, principal, may_write) {
+                Err(_) => binding_gate_unavailable(),
+                Ok(true) => GateDecision::Proceed,
+                Ok(false) if owner.as_str() == principal.label() => refused(),
+                // A non-owner who may not read the object is answered as for an absent one. One read decides it: a
+                // fault in that read is not "cannot read", which would answer an existing object as an absent one.
+                Ok(false) => match exec.object_directly_readable_checked(&obj, principal) {
+                    Err(_) => binding_gate_unavailable(),
+                    Ok(false) => {
+                        let (status, code, detail) = absent_object_refusal(&obj);
+                        GateDecision::Hidden { status, code, detail }
+                    }
+                    Ok(true) => refused(),
+                },
+            }
+        }
+        None => {
+            let (status, code, detail) = absent_object_refusal(&obj);
+            GateDecision::Reject { status, code, detail }
+        }
     }
+}
+
+/// A `503`, with `Retry-After` when `retry` invites the caller to send the request again.
+fn unavailable_problem(detail: String, retry: Retry, route: &str) -> Response {
+    let mut resp = problem(StatusCode::SERVICE_UNAVAILABLE, "unavailable", detail, route);
+    if retry == Retry::Invited {
+        resp.headers_mut().insert(axum::http::header::RETRY_AFTER, HeaderValue::from_static("1"));
+    }
+    resp
+}
+
+/// A gate's refusal; its `503` is a store or lock fault.
+fn refusal(status: StatusCode, code: &'static str, detail: String, route: &str) -> Response {
+    if status == StatusCode::SERVICE_UNAVAILABLE {
+        unavailable_problem(detail, Retry::Invited, route)
+    } else {
+        problem(status, code, detail, route)
+    }
+}
+
+/// A failed read of a stored verb or its record: the store's text goes to the log, never to the caller.
+fn read_fault_problem(detail: &str, e: &std::io::Error, route: &str) -> Response {
+    let route_esc = crate::egress::escape_field(route);
+    let error = e.to_string();
+    let detail_esc = crate::egress::escape_for_audit(&error);
+    tracing::error!(
+        target: crate::telemetry::facade::TARGET_MGMT,
+        "a management request could not read '{route_esc}' from the store: {detail_esc}"
+    );
+    unavailable_problem(detail.to_string(), Retry::Invited, route)
 }
 
 /// The scheduler's refusals as HTTP answers: busy or a raced write is a retryable 503, a full per-caller queue
@@ -834,21 +867,74 @@ fn scheduler_refusal(e: DeployError, route: &str) -> Response {
     resp
 }
 
+/// The answer to a refusal from the deploy checks, for every write that runs them. `store_context` names the refused
+/// store write in the log; `parameter` is the query parameter an upload blames, `None` for a `:verb` write.
+fn deploy_refusal(e: DeployError, route: &str, store_context: &str, parameter: Option<&str>) -> Response {
+    match e {
+        DeployError::InvalidComponent(m) => problem(
+            StatusCode::BAD_REQUEST,
+            "invalid-component",
+            format!("{}{m}", crate::wasm_exec::INVALID_COMPONENT_LEAD),
+            route,
+        ),
+        DeployError::DisallowedImport(bad) => problem(
+            StatusCode::FORBIDDEN,
+            "disallowed-import",
+            crate::wasm_exec::forbidden_interface_detail(&bad),
+            route,
+        ),
+        DeployError::Io(m, retry) => store_error_problem(store_context, &m, retry, route),
+        DeployError::Conflict(m) => problem(StatusCode::CONFLICT, "conflict", m, route),
+        DeployError::UnsupportedLanguage(l) => problem_naming(
+            StatusCode::UNSUPPORTED_MEDIA_TYPE,
+            "unsupported-language",
+            format!("no runtime for source language '{l}'"),
+            route,
+            parameter,
+        ),
+        DeployError::ValidationTimeout => crate::http_util::validation_timeout_problem(route),
+        DeployError::Unavailable(m, retry) => unavailable_problem(m, retry, route),
+        e @ (DeployError::Busy(_) | DeployError::QueueFull(_) | DeployError::CompileTimeout(_)) => {
+            scheduler_refusal(e, route)
+        }
+        DeployError::Internal(m) => crate::http_util::validation_internal_problem(route, &m),
+        DeployError::InvalidSource(m) => problem(StatusCode::UNPROCESSABLE_ENTITY, "invalid-source", m, route),
+        DeployError::InvalidAccessor(m) | DeployError::InvalidInput(InputRefusal { detail: m, .. }) => {
+            problem_naming(StatusCode::BAD_REQUEST, "invalid-input", m, route, parameter)
+        }
+        DeployError::InvalidCallGraph(m) => {
+            problem_naming(StatusCode::BAD_REQUEST, "invalid-call-graph", m, route, parameter)
+        }
+        // ADR-0095 D4: the code a runtime `forbidden-side-effect` carries, at the deploy's `400`.
+        DeployError::FunctionEffectfulImport(m) => problem(StatusCode::BAD_REQUEST, "forbidden-side-effect", m, route),
+    }
+}
+
 /// Outcome of the upload `spawn_blocking`: either a deploy error, or a gate
 /// rejection (kept as data so the `Response` is built back on the reactor).
 enum GateOrDeploy {
-    Gate { status: StatusCode, code: &'static str, detail: String },
+    Gate {
+        status: StatusCode,
+        code: &'static str,
+        detail: String,
+    },
+    /// A gate's refusal that a parameter of the upload can cause.
+    Param {
+        status: StatusCode,
+        code: &'static str,
+        refusal: InputRefusal,
+    },
     Deploy(DeployError),
     /// The host is busy compiling: 503 with `Retry-After`.
     Busy(String),
-    /// A refusal by the engine (the auto-create materialization), rendered by its own code.
+    /// A refusal by the engine or the verb section, rendered by its own code.
     Invoke(InvokeError),
     /// The verb-count read for `RESTACT_QUOTA_VERBS` failed; answered as a store error.
     CountFailed(String),
 }
 
 /// ADR-0108 D11: the per-verb critical section. One lock per canonical
-/// (path pattern, verb name) key, taken by every `POST /v1/modules` to the key
+/// (path pattern, verb name) key, taken by every `POST /act/modules` to the key
 /// (from the `reg.policy` read through the deploy) and by every verb-management
 /// write (policy, props, code, delete, rollback: the precondition check through
 /// the write), so a policy write and a replacement's keep-policy step serialize
@@ -902,9 +988,9 @@ fn with_verb_key<R>(route: &str, f: impl FnOnce() -> R) -> R {
 /// [`with_verb_key`]; inside, on a multi-node coordinator, it re-reads the route from the shared
 /// store (`refresh`'s `refresh_held`, no reconcile mutex, restact#1177) so `f` decides on the
 /// latest commit (restact#204). `held` are extra keys the caller needs locked in the same call
-/// (the coupled anchor, and `props:<pattern>` for a `PUT :props`, on every backend; never nested). Anything that may wait on the reconcile mutex (the
+/// (the coupled anchor, and `props:<segment count>` for a `PUT :props`, on every backend; never nested). Anything that may wait on the reconcile mutex (the
 /// definition refresh) must run BEFORE this call. Any failure to lock or re-read is
-/// `InvokeError::Unavailable` (callers answer 503, nothing written).
+/// a 503, nothing written: `InvokeError::Busy` when a retry can clear it, else `InvokeError::Unavailable`.
 /// Mem/Fs with no `held` key: no extra lock, no extra read, exactly the per-process section.
 pub(crate) fn verb_section<R>(
     coord: &dyn crate::coordinator::Coordinator,
@@ -924,7 +1010,7 @@ pub(crate) fn verb_section<R>(
             if let Some(e) = refresh {
                 e.refresh_held(route).map_err(|e| {
                     tracing::error!(target: crate::telemetry::facade::TARGET_MGMT, "verb write: the route could not be re-read from the store: {e}");
-                    InvokeError::Unavailable(crate::wasm_exec::refresh_failure_detail(&e))
+                    crate::wasm_exec::refresh_failure(&e)
                 })?;
             }
         }
@@ -940,17 +1026,10 @@ pub(crate) fn verb_section<R>(
         })
         .map_err(|e| {
             tracing::error!(target: crate::telemetry::facade::TARGET_MGMT, "verb write: the verb section's lock could not be taken: {e:?}");
-            InvokeError::Unavailable("the verb section lock is unavailable; retry".to_string())
+            InvokeError::Busy { detail: "the verb section lock is unavailable; retry".to_string(), retry_after_secs: 1 }
         })?;
-    out.unwrap_or_else(|| Err(InvokeError::Unavailable("the verb section did not run".to_string())))
-}
-
-/// The 503 detail of a failed [`verb_section`].
-fn section_detail(e: InvokeError) -> String {
-    match e {
-        InvokeError::Unavailable(d) => d,
-        other => format!("the verb section failed: {other:?}"),
-    }
+    let did_not_run = || InvokeError::Busy { detail: "the verb section did not run".to_string(), retry_after_secs: 1 };
+    out.unwrap_or_else(|| Err(did_not_run()))
 }
 
 /// A strong comparison of an `If-Match` value against the current validator
@@ -971,21 +1050,77 @@ fn parse_if_match(headers: &HeaderMap) -> Result<Option<&str>, ()> {
 }
 
 fn bad_if_match(route: &str) -> Response {
-    problem(
-        StatusCode::BAD_REQUEST,
-        "invalid-input",
-        "If-Match is not a visible-ASCII entity-tag list".into(),
-        route,
-    )
+    problem(StatusCode::BAD_REQUEST, "invalid-input", "If-Match is not a visible-ASCII entity-tag list".into(), route)
 }
 
 /// The `Restact-Warning` advisory for a `get`/`list` accessor narrower than the
 /// object read it fronts. The value is one of four fixed strings; the header is advisory only.
 fn insert_accessor_advisory(resp: &mut Response, advisory: Option<crate::executors::AccessorAdvisory>) {
-    if let Some(a) = advisory {
-        resp.headers_mut()
-            .insert("restact-warning", HeaderValue::from_static(a.header_member()));
+    // Ahead of any member the response already carries, as a `POST` orders them.
+    let held = resp.headers().get("restact-warning").and_then(|v| v.to_str().ok()).map(str::to_string);
+    insert_warning_members(resp, advisory.map(|a| a.header_member()).into_iter().chain(held.as_deref()));
+}
+
+/// Sets `Restact-Warning` to the comma-separated members, or leaves it off when there are none.
+/// Every member is a fixed string, so nothing request-derived reaches the header.
+fn insert_warning_members<'a>(resp: &mut Response, members: impl Iterator<Item = &'a str>) {
+    let joined = members.collect::<Vec<_>>().join(", ");
+    if joined.is_empty() {
+        return;
     }
+    if let Ok(v) = HeaderValue::from_str(&joined) {
+        resp.headers_mut().insert("restact-warning", v);
+    }
+}
+
+/// A JavaScript source above this many bytes is parsed on each call out of the default run fuel;
+/// measured to exhaust it at about 185 KB, so the line sits a little under.
+const LARGE_JS_SOURCE_BYTES: usize = 163_840;
+/// The same for a Python source, measured at about 73 KB.
+const LARGE_PY_SOURCE_BYTES: usize = 65_536;
+
+/// The deploy warning for a source big enough that its per-call parse may use up the default run fuel.
+/// Absent when the deploy names its own `fuel=` (zero included). `default_fuel` is what the verb gets without
+/// one: the default, or the inherited verb's for an override, after the `RESTACT_MAX_VERB_FUEL` clamp. The size
+/// line scales with it.
+fn large_source_warning(media: Option<&str>, len: usize, fuel: Option<u64>, default_fuel: u64) -> Option<String> {
+    let (tier, base) = match media {
+        Some("text/javascript") => ("JavaScript", LARGE_JS_SOURCE_BYTES),
+        Some("text/x-python") => ("Python", LARGE_PY_SOURCE_BYTES),
+        _ => return None,
+    };
+    if fuel.is_some() {
+        return None;
+    }
+    // The parse cost is linear in the size, so the line moves with the fuel in proportion.
+    let limit = u128::from(base as u64) * u128::from(default_fuel) / u128::from(crate::wasm_exec::DEFAULT_VERB_FUEL);
+    let limit = usize::try_from(limit).unwrap_or(usize::MAX);
+    if len <= limit {
+        return None;
+    }
+    Some(format!(
+        "this {tier} source is {len} bytes; a {tier} source over {limit} bytes may use up the default run fuel ({default_fuel}) just being parsed on each call, and answer 429 cpu-budget; deploy it with a higher ?fuel="
+    ))
+}
+
+/// For a deploy under an accessor name with accessor dispatch on: the `warnings` entry and the
+/// `Restact-Warning` member. The name serves the matching data-plane request, and an accessor is
+/// not a read or write boundary (ADR-0149); the object's `$policy` is.
+fn accessor_name_notice(route: &str) -> Option<(String, &'static str)> {
+    let (object, name) = route.rsplit_once(':')?;
+    let (serves, member) = match name {
+        "get" => ("GET", "accessor-name;verb=get"),
+        "list" => ("GET when no get accessor is deployed", "accessor-name;verb=list"),
+        "create" => ("POST", "accessor-name;verb=create"),
+        "update" => ("PUT, and PATCH when no set accessor is deployed", "accessor-name;verb=update"),
+        "set" => ("PATCH", "accessor-name;verb=set"),
+        "delete" => ("DELETE", "accessor-name;verb=delete"),
+        _ => return None,
+    };
+    let text = format!(
+        "'{name}' is an accessor name: with accessor dispatch on, this verb now serves {serves} on /act/{object}; an accessor is not a read or write boundary, the object's $policy is"
+    );
+    Some((text, member))
 }
 
 /// A 204 carrying only the facet's new `ETag` (no `Content-Type`).
@@ -998,12 +1133,7 @@ fn no_content_with_etag(etag: &str) -> Response {
 }
 
 fn precondition_failed(route: &str) -> Response {
-    problem(
-        StatusCode::PRECONDITION_FAILED,
-        "precondition-failed",
-        "If-Match precondition failed".into(),
-        route,
-    )
+    problem(StatusCode::PRECONDITION_FAILED, "precondition-failed", "If-Match precondition failed".into(), route)
 }
 
 /// ADR-0108 D8: a quoted sha256 over the exact JSON body the matching `GET` serves.
@@ -1017,13 +1147,12 @@ fn props_json(props: &[store::PropertyDefRecord]) -> serde_json::Value {
 
 /// The code validator `GET …/code` returns by default (source hash for a
 /// source-language verb, else the component's).
-fn current_code_etag(state: &Arc<AppState>, route: &str) -> Option<String> {
-    state
-        .exec
-        .verb_source(route)
-        .map(|(_, sha, _)| sha)
-        .or_else(|| state.exec.verb_code(route).map(|(_, sha)| sha))
-        .map(|sha| format!("\"{sha}\""))
+fn current_code_etag(state: &Arc<AppState>, route: &str) -> std::io::Result<Option<String>> {
+    let sha = match state.exec.try_verb_source(route)? {
+        Some((_, sha, _)) => Some(sha),
+        None => state.exec.try_verb_code(route)?.map(|(_, sha)| sha),
+    };
+    Ok(sha.map(|sha| format!("\"{sha}\"")))
 }
 
 /// ADR-0109 D6 c: the delegation a management write is made under -- the grant,
@@ -1042,14 +1171,14 @@ fn delegated_write(
 
 /// Management plane: upload + register a verb component.
 ///
-/// ADR-0100 B3: `POST /v1/modules` is a standalone route (not
-/// nested under `handle_v1`), so — now that `http.server` is router-wide — it
+/// ADR-0100 B3: `POST /act/modules` is a standalone route (not
+/// nested under `handle_act`), so — now that `http.server` is router-wide — it
 /// mints its OWN `restact.auth` span here, entered around the whole handler,
-/// matching `handle_v1`'s pattern exactly (one span per authenticating
+/// matching `handle_act`'s pattern exactly (one span per authenticating
 /// request; D4).
 pub(crate) async fn upload_module(
     state: State<Arc<AppState>>,
-    mut p: Query<UploadParams>,
+    query: Result<Query<UploadParams>, axum::extract::rejection::QueryRejection>,
     // ADR-0102 D1/S1: the raw query string, so `description` can be decoded
     // strictly (see `strict_decode_param`) instead of through
     // `Query<UploadParams>`'s lossy-UTF-8 `serde_urlencoded` path.
@@ -1059,8 +1188,6 @@ pub(crate) async fn upload_module(
     body: Bytes,
 ) -> Response {
     use tracing::Instrument as _;
-    // `a/:x` names the route `a:x`; the canonical spelling is what every check and the store see.
-    p.0.verb = crate::registry::join_verb_alias(&p.0.verb).into_owned();
     let auth_span = crate::telemetry::facade::auth_span();
     // ADR-0100 D4: `restact.verb.deploy` wraps the rest of the handler
     // and is a CHILD of `restact.auth` — but `authenticate_request` (which
@@ -1078,6 +1205,23 @@ pub(crate) async fn upload_module(
             Ok(p) => p,
             Err(resp) => return resp,
         };
+        // A parameter the typed extractor cannot read (a number that is not one, invalid UTF-8, no `verb`)
+        // is a Problem Details `invalid-input` naming it, after authentication. An anonymous caller on an
+        // authenticated host gets the M3 401 first, so no parameter name is echoed to it.
+        let mut p = match query {
+            Ok(p) => p,
+            Err(_) if principal.is_anonymous() && state.auth_configured() => {
+                return problem(
+                    StatusCode::UNAUTHORIZED,
+                    "unauthorized",
+                    "authentication required to deploy on this server".into(),
+                    "",
+                );
+            }
+            Err(rej) => return unreadable_param_problem(raw_query.0.as_deref(), &rej, &state),
+        };
+        // `a/:x` names the route `a:x`; the canonical spelling is what every check and the store see.
+        p.0.verb = crate::registry::join_verb_alias(&p.0.verb).into_owned();
         let deploy_span = crate::telemetry::facade::verb_deploy_span();
         // `restact.verb.lifecycle` (D5, §6-5): `p.verb` is the caller's own
         // REQUESTED destination — captured before the move into `_inner`,
@@ -1097,8 +1241,7 @@ pub(crate) async fn upload_module(
             .instrument(deploy_span)
             .await;
         let success = resp.status().is_success();
-        let route_label =
-            if success { route_pattern.as_str() } else { crate::telemetry::facade::UNRESOLVED_ROUTE };
+        let route_label = if success { route_pattern.as_str() } else { crate::telemetry::facade::UNRESOLVED_ROUTE };
         crate::telemetry::facade::record_lifecycle(
             crate::telemetry::facade::LifecycleOp::Upload,
             success,
@@ -1109,6 +1252,18 @@ pub(crate) async fn upload_module(
     }
     .instrument(auth_span)
     .await
+}
+
+/// The size ceiling on uploaded verb code, for a deploy and a code replacement alike.
+fn module_size_refusal(len: usize, route: &str) -> Option<Response> {
+    (len > MAX_MODULE_BYTES).then(|| {
+        problem(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "payload-too-large",
+            format!("module is {len} bytes; limit is {MAX_MODULE_BYTES}"),
+            route,
+        )
+    })
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1142,134 +1297,100 @@ async fn upload_module_inner(
             &p.verb,
         );
     }
-    // Keys are decoded as the typed extractor decodes them, so `%6Bind` is `kind`.
-    let keys: Vec<String> = raw_query
-        .as_deref()
-        .unwrap_or("")
-        .split('&')
-        .filter(|pair| !pair.is_empty())
-        .map(|pair| {
-            let k = pair.split('=').next().unwrap_or("").replace('+', " ");
-            percent_encoding::percent_decode_str(&k).decode_utf8_lossy().into_owned()
-        })
-        .collect();
+    let keys = query_keys(raw_query.as_deref());
     let keys: Vec<&str> = keys.iter().map(String::as_str).collect();
     let known = deploy_params(&state);
     if keys.iter().any(|k| !known.contains(k)) {
         return unknown_param_problem(&keys, &known, &p.verb);
     }
+    // The typed extractor decodes lossily, so every parameter's value is checked strictly here.
+    if let Some(r) = invalid_utf8_param(raw_query.as_deref(), &known, &p.verb) {
+        return r;
+    }
     // #863: PostgreSQL cannot store U+0000. `%00` is the only spelling of a decoded U+0000 in a query,
     // so one check covers `verb`, `description`, `calls` and any later persisted parameter.
     if let Some(q) = raw_query.as_deref().filter(|q| q.contains("%00")) {
         // Name the parameter, so a deployer sees which one (every key here is already a known one).
-        let which = q.split('&').find(|pair| pair.contains("%00")).and_then(|pair| pair.split('=').next()).unwrap_or("");
-        return problem(StatusCode::BAD_REQUEST, "invalid-input", format!("upload parameter '{which}' may not contain U+0000"), "");
+        let which =
+            q.split('&').find(|pair| pair.contains("%00")).and_then(|pair| pair.split('=').next()).unwrap_or("");
+        let parameter = query_keys(Some(which)).pop();
+        let detail = format!("upload parameter '{which}' may not contain U+0000");
+        return problem_naming(StatusCode::BAD_REQUEST, "invalid-input", detail, "", parameter.as_deref());
     }
     // restact#279 review C1: refuse non-canonical object paths for everyone.
-    if non_canonical_object_path(&p.verb) {
-        return non_canonical_problem(&p.verb);
+    if let Err(r) = check_canonical_route(&p.verb) {
+        return r.into_upload_response();
     }
-    if let Some(resp) = route_too_long(&state, &p.verb) {
-        return resp;
+    let rules = WriteRules::from_state(&state);
+    if let Err(r) = rules.check_route_len(&p.verb) {
+        return r.into_upload_response();
+    }
+    // ADR-0052 sub-decision 2: after the route is parsed and before every other parameter and the body. A
+    // root-scope route the caller may not deploy is answered by the root-scope gate instead.
+    if let Some(conflict) = state.exec.native_write_conflict(&p.verb, NativeWrite::Define) {
+        if root_scope_gate(&state, &principal, deleg.is_some(), &p.verb).is_none() {
+            return native_write_refusal(conflict, &p.verb);
+        }
     }
     let Ok(call_entries) = declared_call_entries(raw_query.as_deref()) else {
-        return problem(StatusCode::BAD_REQUEST, "invalid-input", "calls is not valid UTF-8".to_string(), &p.verb);
+        let detail = "calls is not valid UTF-8".to_string();
+        return problem_naming(StatusCode::BAD_REQUEST, "invalid-input", detail, &p.verb, Some("calls"));
     };
-    if let Some(resp) = declared_bounds_problem(&state, &p, &call_entries) {
-        return resp;
+    if let Err(r) = rules.check_calls(&call_entries, &p.verb) {
+        return r.into_upload_response();
     }
-    if body.len() > MAX_MODULE_BYTES {
-        return problem(
-            StatusCode::PAYLOAD_TOO_LARGE,
-            "payload-too-large",
-            format!("module is {} bytes; limit is {MAX_MODULE_BYTES}", body.len()),
-            &p.verb,
-        );
+    if let Err(r) = check_produces_len(p.produces.as_deref(), &p.verb) {
+        return r.into_upload_response();
+    }
+    if let Some(r) = module_size_refusal(body.len(), &p.verb) {
+        return r;
     }
     let bytes = body.to_vec();
+    let source_len = bytes.len();
 
-    let d = Limits::default();
-    // M1.2: `mem_mb` is attacker-controlled — reject an overflowing byte count
-    // rather than wrapping (a wrap would bypass metering or spuriously OOM).
-    let memory_bytes = match p.mem_mb {
-        Some(m) => match m.checked_mul(1024 * 1024) {
-            Some(b) => b,
-            None => {
-                return problem(
-                    StatusCode::BAD_REQUEST,
-                    "invalid-input",
-                    format!("mem_mb={m} overflows the byte count"),
-                    &p.verb,
-                )
-            }
-        },
-        None => d.memory_bytes,
+    let limits = match rules.limits(p.fuel, p.mem_mb, p.wall_ms, &p.verb) {
+        Ok(l) => l,
+        Err(r) => return r.into_upload_response(),
     };
-    // M1.1: clamp each uploader-requested limit to the server ceiling so a malicious
-    // upload can't self-grant unbounded fuel/memory/wall (per-verb confinement).
-    let limits = Limits {
-        fuel: p.fuel.unwrap_or(d.fuel),
-        memory_bytes,
-        wall_clock_ms: p.wall_ms.unwrap_or(d.wall_clock_ms),
-    }
-    .clamped_to(&verb_limit_ceiling());
+    let effective_fuel = limits.fuel;
     let allowed_calls: HashSet<String> = call_entries.iter().map(|e| canonical_call_entry(e)).collect();
-    let kind = parse_kind(p.kind.as_deref());
-    // ADR-0108 D1/D2: a fresh verb is born owner-only for every action. `exec`
-    // is strict (`public` | `owner`, anything else 400) and sets `execute` only.
-    let exec_override = match p.exec.as_deref() {
-        None => None,
-        Some("public") => Some(Subject::Public),
-        Some("owner") => Some(Subject::Owner),
-        Some(other) => {
-            return problem(
-                StatusCode::BAD_REQUEST,
-                "invalid-input",
-                format!("exec must be 'public' or 'owner' (got '{other}')"),
-                &p.verb,
-            )
-        }
+    let kind = match parse_kind(p.kind.as_deref(), &p.verb) {
+        Ok(k) => k,
+        Err(r) => return r.into_upload_response(),
+    };
+    // ADR-0108 D1/D2: a fresh verb is born owner-only for every action. `exec` sets `execute` only.
+    let exec_override = match parse_exec(p.exec.as_deref(), &p.verb) {
+        Ok(e) => e,
+        Err(r) => return r.into_upload_response(),
     };
     let mut policy = Policy::owner_only(principal.label());
     if let Some(s) = &exec_override {
         policy.execute = vec![s.clone()];
     }
-    // Each grant parameter is exactly `allow` or `deny`: a typo must not grant a capability the deployer meant to withhold.
-    for (name, value) in [("compose", &p.compose), ("object", &p.object), ("event", &p.event), ("llm", &p.llm)] {
-        if let Some(other) = value.as_deref().filter(|v| !matches!(*v, "allow" | "deny")) {
-            let shown: String = other.chars().flat_map(char::escape_default).take(64).collect();
-            return problem(StatusCode::BAD_REQUEST, "invalid-input", format!("{name} must be 'allow' or 'deny' (got '{shown}')"), &p.verb);
-        }
+    let stated_grants = match rules.grants(
+        p.compose.as_deref(),
+        p.object.as_deref(),
+        p.event.as_deref(),
+        p.llm.as_deref(),
+        p.webhook.as_deref(),
+        &p.verb,
+    ) {
+        Ok(g) => g,
+        Err(r) => return r.into_upload_response(),
+    };
+    let llm_offered = rules.llm_offered();
+    if stated_grants.llm == Some(true) && !llm_offered {
+        let detail = crate::write_rules::unimplemented_grant_detail("llm");
+        return problem_naming(StatusCode::BAD_REQUEST, "invalid-input", detail, &p.verb, Some("llm"));
     }
-    let grant_compose = p.compose.as_deref() != Some("deny");
-    let grant_data = p.object.as_deref() != Some("deny");
-    let grant_event = p.event.as_deref() != Some("deny");
-    // A script verb is granted `llm` only on a host that offers `llm-connector` (the script
-    // analogue of the wasm upload gate); the check lives here, where the grant is declared, so
-    // a later policy or code write keeps whatever was stored.
-    let grant_llm = p.llm.as_deref() != Some("deny")
-        && (p.lang.as_deref().unwrap_or("application/wasm") == "application/wasm"
-            || crate::egress::llm_connector_available(state.egress.as_ref()));
-    // Validate `produces` at the management plane so a bad value fails visibly
-    // here (201 + silently-dropped header otherwise; review M2).
+    // What a first deploy records; a replacement resolves each omitted flag against the stored record, in the
+    // verb's critical section.
+    let grants = stated_grants.resolve(None);
+    let (grant_compose, grant_data, grant_event, grant_llm) = (grants.compose, grants.data, grants.event, grants.llm);
+    // Validate `produces` at the management plane so a bad value fails visibly here.
     if let Some(pr) = &p.produces {
-        if HeaderValue::from_str(pr).is_err() {
-            return problem(
-                StatusCode::BAD_REQUEST,
-                "invalid-input",
-                "produces is not a valid media type".into(),
-                &p.verb,
-            );
-        }
-        // Exactly one media type (#977): a list or a slash-less value could be read by a
-        // browser as a script-capable type the host's classifier did not see.
-        if !pr.is_ascii() || !crate::http_util::is_single_media_type(pr) {
-            return problem(
-                StatusCode::BAD_REQUEST,
-                "invalid-input",
-                "produces must be exactly one ASCII media type (type/subtype with optional parameters; no comma list)".into(),
-                &p.verb,
-            );
+        if let Err(r) = check_produces_media(pr, &p.verb) {
+            return r.into_upload_response();
         }
     }
     let source_media_type = p.lang.as_deref().unwrap_or("application/wasm");
@@ -1279,12 +1400,8 @@ async fn upload_module_inner(
         None | Some("caller") => false,
         Some("owner") => true,
         Some(other) => {
-            return problem(
-                StatusCode::BAD_REQUEST,
-                "invalid-input",
-                format!("runs_as must be 'caller' or 'owner' (got '{other}')"),
-                &p.verb,
-            )
+            let detail = format!("runs_as must be 'caller' or 'owner' (got '{other}')");
+            return problem_naming(StatusCode::BAD_REQUEST, "invalid-input", detail, &p.verb, Some("runs_as"));
         }
     };
     // The invoker grant (ADR-0084): mirrors `runs_as=owner`'s deploy-time idiom
@@ -1294,12 +1411,8 @@ async fn upload_module_inner(
         None => false,
         Some("1") => true,
         Some(other) => {
-            return problem(
-                StatusCode::BAD_REQUEST,
-                "invalid-input",
-                format!("invoker must be '1' (got '{other}')"),
-                &p.verb,
-            )
+            let detail = format!("invoker must be '1' (got '{other}')");
+            return problem_naming(StatusCode::BAD_REQUEST, "invalid-input", detail, &p.verb, Some("invoker"));
         }
     };
     // Verb description (ADR-0102 D1, S1 fix-forward): decoded strictly from
@@ -1313,22 +1426,13 @@ async fn upload_module_inner(
     // and percent decoding steps.
     let description = match strict_decode_param(raw_query.as_deref(), "description") {
         Err(()) => {
-            return problem(
-                StatusCode::BAD_REQUEST,
-                "invalid-input",
-                "description is not valid UTF-8".to_string(),
-                &p.verb,
-            )
+            let detail = "description is not valid UTF-8".to_string();
+            return problem_naming(StatusCode::BAD_REQUEST, "invalid-input", detail, &p.verb, Some("description"));
         }
         Ok(None) => None,
         Ok(Some(d)) => {
-            if d.len() > MAX_DESCRIPTION_BYTES {
-                return problem(
-                    StatusCode::BAD_REQUEST,
-                    "invalid-input",
-                    format!("description exceeds {MAX_DESCRIPTION_BYTES} bytes (got {})", d.len()),
-                    &p.verb,
-                );
+            if let Err(r) = check_description_len(&d, &p.verb) {
+                return r.into_upload_response();
             }
             Some(d)
         }
@@ -1341,12 +1445,18 @@ async fn upload_module_inner(
     };
 
     // HTTP-verb declaration (ADR-0161 D4-D6): refused before any deploy side effect.
-    let HttpParams { decl: http, verify: verify_param } = match parse_http_declaration(raw_query.as_deref(), &state, &p.verb) {
-        Ok(h) => h,
-        Err(resp) => return *resp,
-    };
+    let HttpParams { decl: http, verify: verify_param } =
+        match parse_http_declaration(raw_query.as_deref(), &state, &p.verb) {
+            Ok(h) => h,
+            Err(resp) => return *resp,
+        };
+    let http_on = http.is_some();
+    let http_produces = http.as_ref().map(|h| h.produces.as_slice()).unwrap_or_default();
+    if let Err(r) = check_presentation_kind(kind, p.produces.as_deref(), http_produces, &p.verb) {
+        return r.into_upload_response();
+    }
     let runs_as_stated = p.runs_as.is_some();
-    let secrets_mount = state.secrets_mount.clone();
+    let secrets_mount = rules.secrets_mount.clone();
     let secrets_backend = state.secrets_backend.clone();
 
     // Declared schemas (ADR-0137): refused before any deploy side effect.
@@ -1354,11 +1464,13 @@ async fn upload_module_inner(
     for (name, slot) in [("input_schema", &mut schemas.input), ("output_schema", &mut schemas.output)] {
         match decode_schema_param(raw_query.as_deref(), name) {
             Ok(v) => *slot = v.map(std::sync::Arc::new),
-            Err(detail) => return problem(StatusCode::BAD_REQUEST, "invalid-input", detail, &p.verb),
+            Err(detail) => {
+                return problem_naming(StatusCode::BAD_REQUEST, "invalid-input", detail, &p.verb, Some(name))
+            }
         }
     }
 
-    // ADR-0108 D10: the only precondition `POST /v1/modules` accepts is
+    // ADR-0108 D10: the only precondition `POST /act/modules` accepts is
     // `If-None-Match: *` (create-only). Any other `If-None-Match`, or any
     // `If-Match`, is a 400 -- but decided only AFTER authorization (D11), so a
     // caller with no authority over an existing verb gets their 403 first.
@@ -1371,13 +1483,12 @@ async fn upload_module_inner(
         (Some(inm), None) if inm.to_str().is_ok_and(|v| v.trim() == "*") => create_only = true,
         (Some(_), _) => {
             create_only = false;
-            bad_precondition = Some("POST /v1/modules accepts only 'If-None-Match: *' (create-only)");
+            bad_precondition = Some("POST /act/modules accepts only 'If-None-Match: *' (create-only)");
         }
         (None, Some(_)) => {
             create_only = false;
-            bad_precondition = Some(
-                "POST /v1/modules does not accept If-Match; use PUT :verb/code for a conditional replacement",
-            );
+            bad_precondition =
+                Some("POST /act/modules does not accept If-Match; use PUT :verb/code for a conditional replacement");
         }
     }
     // ADR-0089: the deployer of record is the authenticated uploader (absent
@@ -1404,7 +1515,11 @@ async fn upload_module_inner(
         http,
         // ADR-0109 D6 c: a deployment under delegation stamps (when it leaves
         // the verb elevated) and records its provenance.
-        stamp: crate::store::StampCtx { via: delegated_write(&deleg, &principal), rollback_of: None },
+        stamp: crate::store::StampCtx {
+            via: delegated_write(&deleg, &principal),
+            rollback_of: None,
+            authored: crate::store::Authored::Deployment,
+        },
     };
     // `application/wasm` is a component, deployed directly. Any other media type
     // is SOURCE for a language the host interprets via a shared runtime
@@ -1427,17 +1542,14 @@ async fn upload_module_inner(
         Ok(s) => s,
         Err(r) => return r,
     };
-    // Object-binding gate (ADR-0030) + deploy + (auto-create on success), all OFF
+    // Object-binding gate (ADR-0030) + deploy, all OFF
     // the async reactor in one `spawn_blocking` (PERF-1). The gate is a pure
     // decision (no I/O on the reactor); a `strict`/wildcard/ownership rejection
-    // short-circuits before the component is compiled. `auto-create` materializes
-    // the backing object only AFTER a successful deploy — so a rejected upload
-    // leaves no orphan object (SEC-3) — and meters it like a data-plane write.
+    // short-circuits before the component is compiled.
     let exec = state.exec.clone();
     let verb = p.verb.clone();
     let who = principal.clone();
-    let tenant = principal.label().to_string();
-    let binding = state.object_binding;
+    let binding = rules.binding;
     let coordinator = state.coordinator.clone();
     // restact#279: the root-accessor check needs the operator matcher, which lives
     // on `AppState`; capture the decision inputs before the blocking hop.
@@ -1454,27 +1566,23 @@ async fn upload_module_inner(
     // capture layer) without carrying both explicitly.
     let carry_span = tracing::Span::current();
     let carry_dispatch = tracing::dispatcher::get_default(Clone::clone);
-    // The ancestor-creation guard's origin: a direct operator request may be exempt.
-    let create_origin = crate::ancestry_guard::operator_origin(&state, &headers, &principal, deleg.is_some());
     let advisory_on = state.accessor_dispatch;
     // ADR-0164 D4: one charge for the whole deploy, armed by the work it costs the host.
     let charge = {
         let (exec, tenant) = (state.exec.clone(), principal.label().to_string());
         crate::compile_cache::ChargeHandle::new(move |fuel| exec.quota_debit(&tenant, fuel))
     };
+    // Asked once for both places that skip work, so a `readers:` rule is read once for them.
+    let refusal_expected = Arc::new(std::sync::OnceLock::new());
     // A component upload's compile resolves here, under the scheduler: no wasm permit, no lock. A refusal
     // that needs no compile is decided first and costs nothing.
     let resolved = match state.exec.deploy_compiler() {
         Some(dc) if want_wasm && bad_precondition.is_none() => {
             let free = {
                 let (exec, who, verb, opts) = (exec.clone(), who.clone(), verb.clone(), opts.clone());
+                let refusal_expected = refusal_expected.clone();
                 move || {
-                    let readers_resolver = crate::executors::ExecutorReaders(&*exec);
-                    let anon_refused = who.is_anonymous()
-                        && exec
-                            .verb_registration_at(&verb)
-                            .is_some_and(|reg| !reg.policy.allows(policy::Action::Write, &who, &readers_resolver));
-                    if anon_refused {
+                    if *refusal_expected.get_or_init(|| write_refusal_expected(&*exec, &verb, &who)) {
                         return crate::compile_cache::Free::Skip;
                     }
                     match exec.precheck_deploy(&verb, &opts) {
@@ -1505,8 +1613,8 @@ async fn upload_module_inner(
         // inside the verb's critical section, in both the owner and non-owner branches.
         // A definition is anchored at the object its route hangs from. Under a coupled
         // object-binding mode its deploy takes that object's lock (the one a DELETE of the
-        // object holds while it lists the definitions to remove) around the gate, the
-        // auto-create of a missing object and the write, then the verb key: the order is
+        // object holds while it lists the definitions to remove) around the gate
+        // and the write, then the verb key: the order is
         // always object lock, then verb key. So a deploy and a DELETE of its anchor
         // serialize, and no other writer takes the anchor between the gate and the write.
         // The slow half of the deploy (compile, validate, import check) runs here, before
@@ -1516,16 +1624,13 @@ async fn upload_module_inner(
         // sees the authorization answer first.
         // A malformed precondition is refused below with no validation run, so nothing is
         // prepared (and nothing charged) for it.
-        // An anonymous caller the registered verb's write policy refuses is answered 401 by the
-        // gate below with no validation run, so nothing is prepared for it either.
+        // An anonymous write the gate below is expected to refuse is answered there with no validation run.
         let readers_resolver = crate::executors::ExecutorReaders(&*exec);
-        let anon_refused = who.is_anonymous()
-            && exec
-                .verb_registration_at(&verb)
-                .is_some_and(|reg| !reg.policy.allows(policy::Action::Write, &who, &readers_resolver));
         // `None` is the typed "skipped" state: the gate below answers every request that skips
         // preparation, unless a concurrent change lets it pass (see `skipped_prepare_error`).
-        let prepared = if bad_precondition.is_some() || anon_refused {
+        let skip = bad_precondition.is_some()
+            || *refusal_expected.get_or_init(|| write_refusal_expected(&*exec, &verb, &who));
+        let prepared = if skip {
             None
         } else {
             match resolved {
@@ -1545,15 +1650,19 @@ async fn upload_module_inner(
         {
             return Err(GateOrDeploy::Gate { status, code, detail });
         }
-        // ADR-0060 D1: a route already registered at this EXACT key (uploaded or a
-        // native default) is a REPLACEMENT — the same operation `PUT :verb/code`
+        // ADR-0060 D1: a route already registered at this EXACT key (an upload; a native's key was
+        // refused above) is a REPLACEMENT — the same operation `PUT :verb/code`
         // performs through a different interface — and must satisfy that
         // registration's own `write` policy. A fresh exact key (no registration)
         // is unaffected: first-deployer-owns, exactly as today. This is an
         // EXACT-key lookup (not the ancestor walk `verb_policy` performs) — see
         // registry::resolve_exact's doc comment for why.
         if let Some(reg) = exec.verb_registration_at(&verb) {
-            if !reg.policy.allows(policy::Action::Write, &who, &readers_resolver) {
+            let may_replace = reg.policy.allows(policy::Action::Write, &who, &readers_resolver);
+            if may_replace == policy::Decision::Unknown {
+                return Err(GateOrDeploy::Busy(crate::wasm_exec::UNDECIDED_DETAIL.to_string()));
+            }
+            if !may_replace.admits() {
                 return Err(GateOrDeploy::Gate {
                     status: if who.is_anonymous() {
                         StatusCode::UNAUTHORIZED
@@ -1579,13 +1688,15 @@ async fn upload_module_inner(
                     });
                 }
                 if exec_param_present {
-                    return Err(GateOrDeploy::Gate {
+                    return Err(GateOrDeploy::Param {
                         status: StatusCode::BAD_REQUEST,
                         code: "invalid-input",
-                        detail: "exec is a policy shorthand; a non-owner redeploy may not \
-                                 change policy this way (use PUT :verb/policy, which \
-                                 requires manage authority)"
-                            .to_string(),
+                        refusal: InputRefusal::new(
+                            ParamCause::Sent(&["exec"]),
+                            "exec is a policy shorthand; a non-owner redeploy may not \
+                             change policy this way (use PUT :verb/policy, which \
+                             requires manage authority)",
+                        ),
                     });
                 }
                 if opts.runs_as_owner {
@@ -1647,7 +1758,7 @@ async fn upload_module_inner(
                 opts.policy = reg.policy.clone();
             } else {
                 // ADR-0108 D3: an owner replacement KEEPS the registration's
-                // policy (a native default counts); `exec`, when given,
+                // policy; `exec`, when given,
                 // replaces `execute` and nothing else.
                 opts.policy = reg.policy.clone();
                 if let Some(s) = &exec_override {
@@ -1655,30 +1766,13 @@ async fn upload_module_inner(
                 }
             }
         }
-        let auto_obj = match object_binding_gate(binding, exec.as_ref(), &who, &verb, true) {
-            GateDecision::Reject { status, code, detail } => {
+        match object_binding_gate(binding, exec.as_ref(), &who, &verb, true) {
+            // A hidden object answers as an absent one: the refusal the same request gets for it.
+            GateDecision::Reject { status, code, detail } | GateDecision::Hidden { status, code, detail } => {
                 return Err(GateOrDeploy::Gate { status, code, detail })
             }
-            // The reserved delegation namespace is never materialized as an object
-            // (ADR-0109 D12, N4): the verb still deploys, exactly as under `implicit`.
-            GateDecision::AutoCreate(obj) if crate::grants::is_reserved_object_path(&obj) => None,
-            GateDecision::AutoCreate(obj) => Some(obj),
-            GateDecision::Proceed => None,
-            // A hidden object under strict answers as an absent one; under auto-create
-            // the upload is refused as not found, with nothing registered or created.
-            GateDecision::Hidden(inner) => match *inner {
-                GateDecision::Reject { status, code, detail } => {
-                    return Err(GateOrDeploy::Gate { status, code, detail })
-                }
-                _ => {
-                    return Err(GateOrDeploy::Gate {
-                        status: StatusCode::NOT_FOUND,
-                        code: "not-found",
-                        detail: format!("no object data at /v1/{}", crate::wasm_exec::split_route(&verb).0),
-                    })
-                }
-            },
-        };
+            GateDecision::Proceed => {}
+        }
         // ADR-0108 D10/D11: preconditions are evaluated after authorization and the
         // object-binding gate, inside the critical section, before any write.
         if let Some(detail) = bad_precondition {
@@ -1697,6 +1791,10 @@ async fn upload_module_inner(
         }
         // The HTTP shape this deployment leaves: verify kept, set or cleared against the stored record.
         let prior = exec.verb_registration_at(&verb);
+        // ADR-0205: an omitted flag keeps the grant the stored record holds.
+        let recorded = stated_grants.resolve(prior.as_ref().map(|r| r.declared));
+        (opts.grant_compose, opts.grant_data, opts.grant_event, opts.grant_llm) =
+            (recorded.compose, recorded.data, recorded.event, recorded.llm);
         let warnings = resolve_verify(
             exec.as_ref(),
             &who,
@@ -1718,207 +1816,209 @@ async fn upload_module_inner(
             }
             Err(crate::quota::VerbCapRefusal::Store(d)) => return Err(GateOrDeploy::CountFailed(d)),
         }
-        // Minting a NEW backing object (auto-create) must respect quota too, so an
-        // object can't be squatted unbounded even via valid components (review
-        // SEC-3/R-1). This is a defensive re-check inside the blocking task; the mint
-        // itself needs no separate debit — an auto-create IS a deploy, already metered
-        // by the per-request validation debit (MOD-D1), so charging again here would
-        // double-count it against the call quota.
-        if auto_obj.is_some() && exec.quota_exceeded(&tenant).is_some() {
-            return Err(GateOrDeploy::Gate {
-                status: StatusCode::TOO_MANY_REQUESTS,
-                code: "quota",
-                detail: "per-tenant quota exhausted".to_string(),
-            });
-        }
-        // ADR-0109 D9: the auto-created object's `onCreate` is a write the delegated
-        // request itself made, so it carries the actor like any data-plane write.
-        let req_actor = opts.stamp.via.as_ref().map(|v| v.actor.clone());
         let prepared = match prepared {
             Some(done) => done?,
             None => return Err(GateOrDeploy::Deploy(skipped_prepare_error())),
         };
-        // Auto-create: the backing object is created HERE, inside the same critical
-        // section as the deployment (the anchor's lock is held by the caller), so no other
-        // writer can take the object between the gate's "absent" and this create. If the
-        // deployment then fails, the object made for it is removed again.
-        let mut created: Option<String> = None;
-        if let Some(obj) = &auto_obj {
-            let (put, cause) = crate::wasm_exec::capture_store_fault(|| {
-                crate::delegation::with_request_actor(req_actor.clone(), || exec.object_create_held_origin(obj, &who, create_origin))
-            });
-            match put {
-                Ok(true) => created = Some(obj.clone()),
-                Ok(false) => {}
-                Err(err) => {
-                    let e = &err;
-                    // ADR-0100 D10:
-                    // `obj` is the DEPLOYER's own route's object path
-                    // (`RESTACT_OBJECT_BINDING=auto-create`) -- can carry a raw
-                    // newline (F-1 class). It is escaped for the outer `'{obj}'`
-                    // quoting, but under `RESTACT_GOVERNED_CREATION=1` the SAME
-                    // raw path reaches this line a SECOND time, unescaped,
-                    // inside `{e}`'s own `check_creation_gate` text -- a
-                    // targeted replace of `obj` alone never named that second
-                    // occurrence. Escape the WHOLE rendered `e` once instead
-                    // (`escape_for_audit`, never `.to_string()` echoed raw) so
-                    // every embedded newline anywhere in it is closed.
-                    let obj = crate::egress::escape_field(obj);
-                    // restact#205: the store-fault cause (operators need it) rides this one record.
-                    let e = match cause {
-                        Some(c) => format!("{e}: {c}"),
-                        None => e.to_string(),
-                    };
-                    let e = crate::egress::escape_for_audit(&e).into_owned();
-                    // A governed-creation refusal names no principal, so the line does.
-                    let principal_field = if matches!(err, InvokeError::Forbidden(_)) {
-                        format!(" principal='{}'", crate::egress::escape_field(who.label()))
-                    } else {
-                        String::new()
-                    };
-                    tracing::warn!(
-                        target: crate::telemetry::facade::TARGET_MGMT,
-                        "warning: auto-create object '{obj}' failed: {e}{principal_field}"
-                    );
-                    // The backing object could not be materialized: nothing is deployed.
-                    return Err(GateOrDeploy::Invoke(err));
-                }
-            }
-        }
         match exec.commit_deploy(&verb, &bytes, prepared, opts) {
-            Ok(info) => {
-                // Recorded inside the section, once the deploy committed (ADR-0156).
-                if let Some(obj) = &created {
-                    crate::delegation::with_request_actor(req_actor.clone(), || exec.object_publish_created(obj, &who));
-                }
-                Ok((info, created, req_actor, DeployExtras { warnings, http: effective_http }))
-            }
-            Err(e) => {
-                if let Some(obj) = &created {
-                    exec.object_discard_created(obj);
-                }
-                Err(GateOrDeploy::Deploy(e))
-            }
+            Ok(info) => Ok((info, DeployExtras { warnings, http: effective_http, grants: recorded })),
+            Err(e) => Err(GateOrDeploy::Deploy(e)),
         }
         };
         let anchor = crate::registry::concrete_ancestor(&verb).filter(|_| binding.is_coupled());
         let deployed = verb_section(&*coordinator, Some(&*exec), anchor.as_deref().as_slice(), &verb, run)
-            .map_err(|e| GateOrDeploy::Gate { status: StatusCode::SERVICE_UNAVAILABLE, code: "unavailable", detail: section_detail(e) })?;
-        let (info, created, req_actor, extras) = deployed?;
-        // The created object's lifecycle reaction fires only now, with both locks released
-        // (a hook that writes the same object takes the lock again).
-        if let Some(obj) = created {
-            crate::delegation::with_request_actor(req_actor, || exec.object_fire_created(&obj, &who));
-        }
+            .map_err(GateOrDeploy::Invoke)?;
+        let (info, extras) = deployed?;
         // Advisory only, after the write committed and every lock is released.
         let advisory = advisory_on.then(|| exec.accessor_read_advisory(&verb, &who, !root_gate_auth)).flatten();
         Ok((info, advisory, extras))
         })
     })
     .await
-    .unwrap_or_else(|j| Err(GateOrDeploy::Deploy(DeployError::Io(format!("deploy task failed: {j}")))));
+    .unwrap_or_else(|j| Err(GateOrDeploy::Deploy(DeployError::Io(crate::http_util::task_failed!(crate::telemetry::facade::TARGET_MGMT, "deploy", j).to_string(), Retry::Invited))));
+    // Which parameter a refusal from the executor names, if the request carries it. `http` is at fault only when
+    // it turned HTTP on: under `http=false` a kept verify gate keeps the stored declaration.
+    let sent = |name: &str| keys.contains(&name) && (name != "http" || http_on);
+    let parameter = match &result {
+        Err(GateOrDeploy::Deploy(e)) => e.param_cause().name(sent),
+        _ => None,
+    };
     match result {
         Ok((info, advisory, extras)) => {
-            // A source-language verb shares the runner, whose imports are the world
-            // superset: report only the gated interfaces THIS deploy effectively granted.
-            let imports: Vec<String> = match info.script_grants {
-                Some(g) => info
-                    .imports
-                    .iter()
-                    .filter(|i| {
-                        let base = i.split('@').next().unwrap_or(i);
-                        base.strip_prefix("rest-act:plugin/").is_none_or(|n| g.holds(n))
-                    })
-                    .cloned()
-                    .collect(),
-                None => info.imports.clone(),
+            let created = CreatedVerb {
+                verb: &p.verb,
+                kind,
+                info,
+                grants: extras.grants,
+                http: extras.http,
+                warnings: extras.warnings,
+                stated_grants,
+                overriding: false,
+                llm_offered,
+                runs_as_owner,
+                produces: p.produces.as_deref(),
+                language: p.lang.as_deref(),
+                source_len,
+                stated_fuel: p.fuel,
+                effective_fuel,
             };
-            // MIN-8: a `201` carries a `Location` for the created verb (RFC 9110
-            // §10.2.2) — its invocation path (the definition path for a `{id}` verb).
-            let mut warnings = extras.warnings;
-            // The receiver's writes land under the shared anonymous account when it runs as the caller (ADR-0161 D20).
-            let imports_object = imports.iter().any(|i| i.split('@').next() == Some("rest-act:plugin/object"));
-            if extras.http.as_ref().is_some_and(|h| h.verify.is_some()) && !runs_as_owner && grant_data && imports_object {
-                warnings.push("this receiver's writes count against the shared anonymous storage".to_string());
-            }
-            let mut body = serde_json::json!({
-                "verb": p.verb,
-                "kind": kind.as_str(),
-                "sha256": info.sha256,
-                "imports": imports,
-                "warnings": warnings,
-            });
-            if let (Some(h), Some(o)) = (&extras.http, body.as_object_mut()) {
-                o.insert("http".to_string(), serde_json::to_value(h).unwrap_or_default());
-            }
-            let mut resp = json_response(StatusCode::CREATED, body);
-            if let Ok(loc) = HeaderValue::from_str(&format!("/v1/{}", p.verb)) {
-                resp.headers_mut().insert(axum::http::header::LOCATION, loc);
-            }
-            insert_accessor_advisory(&mut resp, advisory);
-            resp
+            created_response(state.accessor_dispatch, created, advisory)
         }
-        Err(GateOrDeploy::Gate { status, code, detail }) => problem(status, code, detail, &p.verb),
+        Err(GateOrDeploy::Gate { status, code, detail }) => refusal(status, code, detail, &p.verb),
+        Err(GateOrDeploy::Param { status, code, refusal }) => {
+            let parameter = refusal.cause.name(sent);
+            problem_naming(status, code, refusal.detail, &p.verb, parameter)
+        }
         // The same mapping every other site uses, so a quota refusal keeps its own `Retry-After`.
         Err(GateOrDeploy::Invoke(e)) => invoke_error_to_problem(&p.verb, e),
-        Err(GateOrDeploy::Busy(m)) => {
-            let mut resp = problem(StatusCode::SERVICE_UNAVAILABLE, "unavailable", m, &p.verb);
-            resp.headers_mut().insert(axum::http::header::RETRY_AFTER, HeaderValue::from_static("1"));
-            resp
+        Err(GateOrDeploy::Busy(m)) => unavailable_problem(m, Retry::Invited, &p.verb),
+        Err(GateOrDeploy::CountFailed(d)) => {
+            store_error_problem("count the owner's verbs", &d, Retry::Invited, &p.verb)
         }
-        Err(GateOrDeploy::CountFailed(d)) => store_error_problem("count the owner's verbs", &d, &p.verb),
-        Err(GateOrDeploy::Deploy(DeployError::InvalidComponent(e))) => problem(
-            StatusCode::BAD_REQUEST,
-            "invalid-component",
-            format!("{}{e}", crate::wasm_exec::INVALID_COMPONENT_LEAD),
-            &p.verb,
+        Err(GateOrDeploy::Deploy(e)) => deploy_refusal(e, &p.verb, "persist the module", parameter),
+    }
+}
+
+/// What a write that created a definition reports: `POST /act/modules`, and an override by `PUT :verb/code`.
+struct CreatedVerb<'a> {
+    verb: &'a str,
+    kind: VerbKind,
+    info: crate::wasm_exec::DeployInfo,
+    /// The grants the record holds.
+    grants: crate::registry::DeclaredGrants,
+    http: Option<crate::http_verb::HttpDecl>,
+    /// What the write itself warned about.
+    warnings: Vec<String>,
+    stated_grants: crate::write_rules::Grants,
+    overriding: bool,
+    llm_offered: bool,
+    runs_as_owner: bool,
+    produces: Option<&'a str>,
+    language: Option<&'a str>,
+    source_len: usize,
+    stated_fuel: Option<u64>,
+    effective_fuel: u64,
+}
+
+/// The `201` for a created definition: its body, `Location` and `Restact-Warning`.
+fn created_response(
+    accessor_dispatch: bool,
+    created: CreatedVerb<'_>,
+    advisory: Option<crate::executors::AccessorAdvisory>,
+) -> Response {
+    let CreatedVerb {
+        verb,
+        kind,
+        info,
+        grants,
+        http,
+        mut warnings,
+        stated_grants,
+        overriding,
+        llm_offered,
+        runs_as_owner,
+        produces,
+        language,
+        source_len,
+        stated_fuel,
+        effective_fuel,
+    } = created;
+    // `imports` lists what the verb holds: its declared imports less each gated interface this
+    // write withheld (ADR-0205). A script declares the runner's superset.
+    let held = info.script_grants.unwrap_or(crate::wasm_exec::ScriptGrants {
+        compose: crate::wasm_exec::declares_compose(&info.imports) && grants.compose,
+        object: crate::wasm_exec::declares_data(&info.imports) && grants.data,
+        event: crate::wasm_exec::effective_event_grant(
+            kind,
+            crate::wasm_exec::declares_event(&info.imports) && grants.event,
         ),
-        Err(GateOrDeploy::Deploy(DeployError::DisallowedImport(bad))) => problem(
-            StatusCode::FORBIDDEN,
-            "disallowed-import",
-            crate::wasm_exec::forbidden_interface_detail(&bad),
-            &p.verb,
-        ),
-        Err(GateOrDeploy::Deploy(DeployError::Io(e))) => {
-            store_error_problem("persist the module", &e, &p.verb)
-        }
-        Err(GateOrDeploy::Deploy(DeployError::Conflict(m))) => {
-            problem(StatusCode::CONFLICT, "conflict", m, &p.verb)
-        }
-        Err(GateOrDeploy::Deploy(DeployError::UnsupportedLanguage(l))) => problem(
-            StatusCode::UNSUPPORTED_MEDIA_TYPE,
-            "unsupported-language",
-            format!("no runtime for source language '{l}'"),
-            &p.verb,
-        ),
-        Err(GateOrDeploy::Deploy(DeployError::ValidationTimeout)) => {
-            crate::http_util::validation_timeout_problem(&p.verb)
-        }
-        Err(GateOrDeploy::Deploy(DeployError::Unavailable(m))) => problem(StatusCode::SERVICE_UNAVAILABLE, "unavailable", m, &p.verb),
-        Err(GateOrDeploy::Deploy(e @ (DeployError::Busy(_) | DeployError::QueueFull(_) | DeployError::CompileTimeout(_)))) => scheduler_refusal(e, &p.verb),
-        Err(GateOrDeploy::Deploy(DeployError::Internal(m))) => crate::http_util::validation_internal_problem(&p.verb, &m),
-        Err(GateOrDeploy::Deploy(DeployError::InvalidSource(m))) => {
-            problem(StatusCode::UNPROCESSABLE_ENTITY, "invalid-source", m, &p.verb)
-        }
-        Err(GateOrDeploy::Deploy(DeployError::InvalidAccessor(m) | DeployError::InvalidInput(m))) => {
-            problem(StatusCode::BAD_REQUEST, "invalid-input", m, &p.verb)
-        }
-        Err(GateOrDeploy::Deploy(DeployError::InvalidCallGraph(m))) => {
-            problem(StatusCode::BAD_REQUEST, "invalid-call-graph", m, &p.verb)
-        }
-        Err(GateOrDeploy::Deploy(DeployError::FunctionEffectfulImport(m))) => {
-            // D4 (ADR-0095): quotes the D8-reserved code so the deploy-time
-            // refusal carries the SAME name a runtime forbidden-side-effect
-            // refusal would (the ADR states "deploy rejects (400)" for this
-            // shape — 400, not the runtime path's 403).
-            problem(StatusCode::BAD_REQUEST, "forbidden-side-effect", m, &p.verb)
+        llm: crate::wasm_exec::effective_llm_grant(kind, &info.imports, grants.llm),
+    });
+    let imports: Vec<String> = info
+        .imports
+        .iter()
+        .filter(|i| {
+            let base = i.split('@').next().unwrap_or(i);
+            base.strip_prefix("rest-act:plugin/").is_none_or(|n| held.holds(n))
+        })
+        .cloned()
+        .collect();
+    warnings.extend(withheld_warnings(stated_grants, &info.imports, held, kind, llm_offered, overriding));
+    // The receiver's writes land under the shared anonymous account when it runs as the caller (ADR-0161 D20).
+    let imports_object = imports.iter().any(|i| crate::wasm_exec::is_interface(i, "rest-act:plugin/object"));
+    if http.as_ref().is_some_and(|h| h.verify.is_some()) && !runs_as_owner && imports_object {
+        warnings.push("this receiver's writes count against the shared anonymous storage".to_string());
+    }
+    if kind == crate::wasm_exec::VerbKind::Function {
+        if let Some(h) = http.as_ref().filter(|h| !h.request_query_any) {
+            let html = |m: &str| crate::http_util::media_base(m) == "text/html";
+            if produces.into_iter().chain(h.produces.iter().map(String::as_str)).any(html) {
+                warnings.push("this function produces text/html and its request_query holds no '*': a shared link that gains a query parameter (a tracking or cache-busting one) is refused with 400; add '*' to request_query to accept and drop such parameters".to_string());
+            }
         }
     }
+    warnings.extend(large_source_warning(language, source_len, stated_fuel, effective_fuel));
+    let name_notice = accessor_dispatch.then(|| accessor_name_notice(verb)).flatten();
+    if let Some((text, _)) = &name_notice {
+        warnings.push(text.clone());
+    }
+    let mut body = serde_json::json!({
+        "verb": verb,
+        "kind": kind.as_str(),
+        "sha256": info.sha256,
+        "imports": imports,
+        "warnings": warnings,
+    });
+    if let (Some(h), Some(o)) = (&http, body.as_object_mut()) {
+        o.insert("http".to_string(), serde_json::to_value(h).unwrap_or_default());
+    }
+    let mut resp = json_response(StatusCode::CREATED, body);
+    // MIN-8: a `201` carries a `Location` for the created verb (RFC 9110 §10.2.2) — its invocation path
+    // (the definition path for a `{id}` verb).
+    if let Ok(loc) = HeaderValue::from_str(&format!("/act/{verb}")) {
+        resp.headers_mut().insert(axum::http::header::LOCATION, loc);
+    }
+    insert_warning_members(
+        &mut resp,
+        advisory.map(|a| a.header_member()).into_iter().chain(name_notice.map(|(_, m)| m)),
+    );
+    resp
+}
+
+/// One warning for each capability the verb declares and does not hold because its flag was omitted (ADR-0205).
+/// A function can hold neither `event` nor `llm`, and a host without `llm-connector` has no `llm` to withhold.
+fn withheld_warnings(
+    stated: crate::write_rules::Grants,
+    declared: &[String],
+    held: crate::wasm_exec::ScriptGrants,
+    kind: VerbKind,
+    llm_offered: bool,
+    overriding: bool,
+) -> Vec<String> {
+    let action = kind == VerbKind::Action;
+    [
+        ("compose", stated.compose, crate::wasm_exec::declares_compose(declared), held.compose, true),
+        ("object", stated.data, crate::wasm_exec::declares_data(declared), held.object, true),
+        ("event", stated.event, crate::wasm_exec::declares_event(declared), held.event, action),
+        ("llm", stated.llm, crate::wasm_exec::declares_llm(declared), held.llm, action && llm_offered),
+    ]
+    .into_iter()
+    .filter(|(_, stated, declared, held, grantable)| stated.is_none() && *declared && !*held && *grantable)
+    .map(|(name, ..)| {
+        if overriding {
+            format!("{name} is withheld: the verb declares it, and saving code over an inherited verb does not grant it; deploy with POST /act/modules and {name}=allow")
+        } else {
+            format!("{name} is withheld: the verb declares it and no {name} flag was sent; deploy with {name}=allow to grant it")
+        }
+    })
+    .collect()
 }
 
 /// What a deploy reports beyond the stored hash: its warnings and the declaration it left (ADR-0161 D5).
 struct DeployExtras {
     warnings: Vec<String>,
+    /// The grants the deployment recorded, after an omitted flag kept the stored one (ADR-0205).
+    grants: crate::registry::DeclaredGrants,
     http: Option<crate::http_verb::HttpDecl>,
 }
 
@@ -1939,7 +2039,7 @@ fn resolve_verify(
 ) -> Result<Vec<String>, GateOrDeploy> {
     use crate::http_verb::{VerifyDecl, VerifyParam};
     let refused = |status: StatusCode, code: &'static str, detail: String| GateOrDeploy::Gate { status, code, detail };
-    let invalid = |detail: String| refused(StatusCode::BAD_REQUEST, "invalid-input", detail);
+    let invalid = |refusal| GateOrDeploy::Param { status: StatusCode::BAD_REQUEST, code: "invalid-input", refusal };
     let prior_http = prior.and_then(|r| r.http.clone());
     let prior_verify = prior_http.as_ref().and_then(|h| h.verify.clone());
     let anonymous_runs = opts.policy.execute.iter().any(|s| matches!(s, Subject::Public));
@@ -1955,7 +2055,8 @@ fn resolve_verify(
         }
         VerifyParam::Clear => {
             if prior_verify.is_some() && prior.is_some_and(|r| r.runs_as_owner) && !runs_as_stated {
-                return Err(invalid(crate::http_verb::CLEAR_OWNER_RUN_DETAIL.to_string()));
+                let cause = ParamCause::Sent(&["verify"]);
+                return Err(invalid(InputRefusal::new(cause, crate::http_verb::CLEAR_OWNER_RUN_DETAIL)));
             }
             if prior_verify.is_some() && opts.runs_as_owner && anonymous_runs {
                 warnings.push("verify=none leaves no signature check on a verb that runs as its owner and admits anonymous callers: anyone can run it as the owner".to_string());
@@ -1964,12 +2065,18 @@ fn resolve_verify(
         }
         VerifyParam::Set { scheme, secret } => {
             if let Some(d) = opts.http.as_mut() {
-                d.verify = Some(VerifyDecl { scheme: scheme.clone(), secret: secret.clone(), accepted_by: who.label().to_string() });
+                d.verify = Some(VerifyDecl {
+                    scheme: scheme.clone(),
+                    secret: secret.clone(),
+                    accepted_by: who.label().to_string(),
+                });
             }
         }
     }
     if prior_http.is_some() && opts.http.is_none() {
-        warnings.push("this deployment removes the http declaration the verb had, so it is no longer an HTTP verb".to_string());
+        warnings.push(
+            "this deployment removes the http declaration the verb had, so it is no longer an HTTP verb".to_string(),
+        );
     }
     crate::http_verb::check_record(
         verb,
@@ -1983,22 +2090,177 @@ fn resolve_verify(
     .map_err(invalid)?;
     if let Some(v) = opts.http.as_ref().and_then(|h| h.verify.as_ref()) {
         let route = crate::registry::canonical_route(verb);
+        let mut fault = None;
         let checked = crate::http_verb::verify_deploy::check_secret(
             mount,
             v,
             &route,
             &opts.policy.owner,
-            |r| exec.object_get(r, who),
+            |r| {
+                exec.object_get_checked(r, who).unwrap_or_else(|e| {
+                    fault = Some(e);
+                    None
+                })
+            },
             |r| backend.and_then(|b| crate::http_verb::verify_deploy::resolve_secret(b.as_ref(), r)),
-        )
-        .map_err(|r| refused(StatusCode::FORBIDDEN, r.code, r.detail))?;
-        warnings.extend(checked);
+        );
+        // A store fault is `unavailable`, not the refusal the check gives a record it could not see.
+        if let Some(e) = fault {
+            return Err(match e {
+                InvokeError::Unavailable(detail) => refused(StatusCode::SERVICE_UNAVAILABLE, "unavailable", detail),
+                e => GateOrDeploy::Invoke(e),
+            });
+        }
+        warnings.extend(checked.map_err(|r| GateOrDeploy::Param {
+            status: StatusCode::FORBIDDEN,
+            code: r.code,
+            refusal: InputRefusal::new(r.cause, r.detail),
+        })?);
     }
     Ok(warnings)
 }
 
+const NATIVE_KEY_DETAIL: &str = "the verb at this route is provided by the server and cannot be written";
+const NATIVE_SHADOW_DETAIL: &str = "a server-provided verb covers this route";
+
+/// The fixed refusal text for a native-verb conflict, shared by the HTTP plane and the seeder. It names no route.
+pub(crate) fn native_conflict_detail(conflict: NativeConflict) -> &'static str {
+    match conflict {
+        NativeConflict::Key => NATIVE_KEY_DETAIL,
+        NativeConflict::Shadow => NATIVE_SHADOW_DETAIL,
+    }
+}
+
+/// ADR-0052 sub-decision 2: a write at a native verb's own route is refused 403 whatever the native's `shadow`,
+/// as is a definition that would win over a `Shadow::Deny` native. The fixed details name no native route. The
+/// callers have already refused an anonymous caller on an auth host.
+fn native_write_refusal(conflict: NativeConflict, route: &str) -> Response {
+    problem(StatusCode::FORBIDDEN, "forbidden", native_conflict_detail(conflict).into(), route)
+}
+
+/// The kind of native-verb conflict a verb-property write can have, or `None` for a method and property that
+/// write no definition.
+fn native_write_kind(prop: &str, method: &Method) -> Option<NativeWrite> {
+    match (prop, method) {
+        ("code", &Method::PUT) | ("rollback", &Method::POST) => Some(NativeWrite::Define),
+        ("policy", &Method::PUT) => Some(NativeWrite::Policy),
+        ("code", &Method::DELETE) | ("props", &Method::PUT) => Some(NativeWrite::Edit),
+        _ => None,
+    }
+}
+
+/// The refusal for a verb-property write at a native route. It runs in `handle_act` before any in-flight slot,
+/// compile, permit or store read, so it spends no quota; it reads the route and the registry only. It yields
+/// to the gates that depend on the route and the credential alone (spelling, length, root scope), which answer
+/// the request themselves. `None` when no native conflicts.
+pub(crate) fn native_property_refusal(
+    state: &AppState,
+    principal: &Principal,
+    delegated: bool,
+    route: &str,
+    prop: &str,
+    method: &Method,
+) -> Option<Response> {
+    let kind = native_write_kind(prop, method)?;
+    let conflict = state.exec.native_write_conflict(route, kind)?;
+    if non_canonical_object_path(route)
+        || (matches!(prop, "code" | "policy")
+            && *method == Method::PUT
+            && crate::write_rules::check_route_len(state.max_route_bytes, route).is_err())
+        || (kind == NativeWrite::Define && root_scope_gate(state, principal, delegated, route).is_some())
+    {
+        return None;
+    }
+    Some(native_write_refusal(conflict, route))
+}
+
+/// Whether the server would accept a replacement of `route`'s code from this credential, where the code
+/// that failed had hash `code_sha` and ran on `lent` authority or not (ADR-0214). Every doubt answers no.
+/// Reads the store, so it runs on a blocking thread.
+pub(crate) fn may_replace_code(
+    state: &AppState,
+    principal: &Principal,
+    delegation: &Option<crate::delegation::Delegation>,
+    route: &str,
+    code_sha: &str,
+    lent: bool,
+) -> bool {
+    may_replace_code_in(state, principal, delegation, route, code_sha, lent, &mut Default::default())
+}
+
+/// [`may_replace_code`] for one of several failures read together: `refreshed` holds the routes whose
+/// definitions this read has already re-read, with whether that worked, so each is re-read at most once.
+pub(crate) fn may_replace_code_in(
+    state: &AppState,
+    principal: &Principal,
+    delegation: &Option<crate::delegation::Delegation>,
+    route: &str,
+    code_sha: &str,
+    lent: bool,
+    refreshed: &mut std::collections::HashMap<String, bool>,
+) -> bool {
+    // A longer route does not cross from a worker, so it is withheld in-process too.
+    if route.is_empty() || route.len() > crate::failure::ROUTE_MAX_BYTES || code_sha.is_empty() {
+        return false;
+    }
+    // What a `PUT :verb/code` from this credential meets before it reaches the verb, and the lent rule's
+    // refusal of a delegate: none of it reads the store.
+    let delegated = delegation.is_some();
+    if (lent && delegated)
+        || crate::sub_tokens::deny_unscoped(principal, route).is_some()
+        || crate::delegation::deny_change(delegation, &Method::PUT, route).is_some()
+        || state.is_anonymous_under_auth(principal)
+        || state.exec.native_write_conflict(route, NativeWrite::Define).is_some()
+        || root_scope_gate(state, principal, delegated, route).is_some()
+    {
+        return false;
+    }
+    // Replaced code may have another writer.
+    let same_code = || {
+        matches!(
+            state.store.deployment(route),
+            Ok(Some(record)) if record.source_sha256.as_deref().unwrap_or(&record.sha256) == code_sha
+        )
+    };
+    let spans = state.coordinator.spans_nodes();
+    // Read before the refresh, so a deleted or replaced verb costs none.
+    if spans && !same_code() {
+        return false;
+    }
+    let mut refresh =
+        || *refreshed.entry(route.to_string()).or_insert_with(|| state.exec.refresh_definitions(route).is_ok());
+    // A node that never loaded the verb reads it from the store, as a write there would.
+    let unloaded = spans && state.exec.verb_registration_at(route).is_none();
+    if unloaded && !refresh() {
+        return false;
+    }
+    let admitted = || {
+        let Some(policy) = state.exec.verb_policy(route) else { return false };
+        // Lent authority read what its owner may read, which a `write` grant does not give (ADR-0196).
+        if lent && !crate::policy::Subject::Owner.matches(principal, &policy.owner) {
+            return false;
+        }
+        state.exec.verb_info(route).is_some()
+            && code_write_refusal(state, &policy, principal, route, "replace its code").is_none()
+            && (!binding_gate_governs(state.object_binding, route)
+                || matches!(
+                    object_binding_gate_decide(state.exec.as_ref(), principal, route, true),
+                    GateDecision::Proceed
+                ))
+    };
+    if !admitted() {
+        return false;
+    }
+    // After the policy test: a verb replaced before that test may have admitted its new writer.
+    if !spans {
+        return same_code();
+    }
+    // Another node may have narrowed the policy or replaced the code; only an admitted caller costs these reads.
+    refresh() && admitted() && same_code()
+}
+
 /// The verb-property management plane (Milestone F-1): code (GET/PUT/DELETE),
-/// policy (GET/PUT), meta (GET). Each access is governed by the verb's policy.
+/// policy (GET/PUT), meta (GET); `HEAD` rides each `GET`. Each access is governed by the verb's policy.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn property_op(
     state: &Arc<AppState>,
@@ -2028,7 +2290,7 @@ pub(crate) fn property_op(
     let _debit = ValidationDebit::begin(&state.exec, principal.label());
     // ADR-0100 review B1: resolve the route's registered PATTERN — never
     // `route` itself, which is the caller's CONCRETE path (`server/dispatch.rs`'s
-    // `handle_v1` builds it as `format!("{obj}:{verb}")` from the raw URL) —
+    // `handle_act` builds it as `format!("{obj}:{verb}")` from the raw URL) —
     // before the op runs. A DELETE :code that succeeds makes a post-op
     // `verb_info` lookup return `None`, so the resolution must happen here,
     // ahead of `property_op_inner`, not after it. An op on an undeployed
@@ -2043,7 +2305,12 @@ pub(crate) fn property_op(
     });
     let mut resp = property_op_inner(state, route, prop, method, principal, deleg, headers, body, planned);
     // After the verb-key and anchor locks are released: the advisory reads several objects.
-    if prop == "policy" && *method == Method::PUT && resp.status() == StatusCode::NO_CONTENT && state.accessor_dispatch {
+    let advised = match prop {
+        "policy" => resp.status() == StatusCode::NO_CONTENT,
+        "code" => resp.status() == StatusCode::CREATED,
+        _ => false,
+    };
+    if advised && *method == Method::PUT && state.accessor_dispatch {
         let adv = state.exec.accessor_read_advisory(route, principal, !state.auth_configured());
         insert_accessor_advisory(&mut resp, adv);
     }
@@ -2060,11 +2327,11 @@ pub(crate) fn property_op(
 
 /// ADR-0108 D11: every verb-MUTATING property write runs inside the verb's
 /// critical section; reads take no lock. The key is the request's OWN route,
-/// never the defining route: every write lands on the request's exact key (at an
-/// instance path of a wildcard definition `set_policy`/`replace_code` shadow-write
-/// a registration at the concrete key), which is the key a `POST /v1/modules` to
-/// that path locks, so only the exact key serializes the two. A write at an
-/// instance path only READS the definition, so it needs no lock on it.
+/// never the defining route: every write lands on the request's exact key (at a path
+/// where the verb is only inherited, a code write creates the saver's own definition
+/// there and no other write stores anything), which is the key a `POST /act/modules` to
+/// that path locks, so only the exact key serializes the two. A write there only
+/// READS the inherited definition, so it needs no lock on it.
 #[allow(clippy::too_many_arguments)]
 fn property_op_inner(
     state: &Arc<AppState>,
@@ -2103,7 +2370,7 @@ fn property_op_inner(
     if state.coordinator.spans_nodes() {
         let unavailable = |e: std::io::Error| {
             tracing::error!(target: crate::telemetry::facade::TARGET_MGMT, "verb write: the defining route could not be re-read from the store: {e}");
-            problem(StatusCode::SERVICE_UNAVAILABLE, "unavailable", crate::wasm_exec::refresh_failure_detail(&e), route)
+            invoke_error_to_problem(route, crate::wasm_exec::refresh_failure(&e))
         };
         match state.store.deployment(&crate::registry::canonical_route(route)) {
             Err(e) => return unavailable(e),
@@ -2127,21 +2394,182 @@ fn property_op_inner(
         // (an ancestor or wildcard) was not re-read under the lock, so deciding on it could use a stale
         // copy: fail closed with a 503 rather than answer as for an absent verb.
         if exact_stored && state.exec.verb_registration_at(route).is_none() {
-            return problem(StatusCode::SERVICE_UNAVAILABLE, "unavailable", "the verb was deleted while the write waited, and the definition that now applies could not be refreshed; retry".to_string(), route);
+            return unavailable_problem("the verb was deleted while the write waited, and the definition that now applies could not be refreshed; retry".to_string(), Retry::Invited, route);
         }
         property_op_locked(state, route, prop, method, principal, deleg, headers, body.clone(), hint)
     };
-    // restact#1168: a props declaration is checked against every sibling verb's, so declarations on one
-    // object serialize on `props:<object pattern>`, on every backend (one `with_locks` call, never nested).
+    // A props declaration is checked against every verb whose pattern overlaps its own, and overlapping
+    // patterns have as many segments, so declarations serialize on `props:<segment count>`, on every
+    // backend (ADR-0220; one `with_locks` call, never nested).
     let props_key = matches!((prop, method), ("props", &Method::PUT)).then(|| {
         let k = canonical_verb_key(route);
-        format!("props:{}", k.rsplit_once(':').map_or(k.as_str(), |(p, _)| p))
+        let object = crate::wasm_exec::split_route(&k).0;
+        format!("props:{}", crate::registry::split_segments(object).len())
     });
     let held: Vec<&str> = anchor.as_deref().into_iter().chain(props_key.as_deref()).collect();
     match verb_section(&*state.coordinator, Some(&*state.exec), &held, route, run) {
-        Ok(r) => r,
-        Err(e) => problem(StatusCode::SERVICE_UNAVAILABLE, "unavailable", section_detail(e), route),
+        Ok(mut r) => match r.extensions_mut().remove::<Refusal>() {
+            Some(Refusal(refused)) => {
+                let detail = props_refusal_detail(state, principal, &refused);
+                problem(StatusCode::CONFLICT, "conflict", detail, route)
+            }
+            None => r,
+        },
+        Err(e) => invoke_error_to_problem(route, e),
     }
+}
+
+/// A refused `props` write, carried out of the locked section to be described.
+#[derive(Clone)]
+struct Refusal(Arc<Vec<RefusedName>>);
+
+/// The executor's [`CodeTarget`], refusing what it cannot decide: resolving past a record that did not load
+/// would authorize overwriting it.
+#[allow(clippy::result_large_err)]
+fn code_write_target(state: &AppState, route: &str) -> Result<CodeTarget, Response> {
+    match state.exec.code_target(route) {
+        Ok(Some(target)) => Ok(target),
+        Ok(None) => Err(unavailable_problem(
+            "the verb stored at this path and the one loaded for it differ; retry".to_string(),
+            Retry::Invited,
+            route,
+        )),
+        Err(e) => {
+            tracing::error!(target: crate::telemetry::facade::TARGET_MGMT, "verb write: the stored record could not be read: {e}");
+            Err(invoke_error_to_problem(route, crate::wasm_exec::refresh_failure(&e)))
+        }
+    }
+}
+
+/// The source language a `PUT :verb/code` body is in; `None` for a component (ADR-0010).
+fn code_source_media(headers: &HeaderMap) -> Option<&str> {
+    let ct = header_str(headers, CONTENT_TYPE).unwrap_or("");
+    let media = ct.split(';').next().unwrap_or(ct).trim();
+    (!(media.is_empty() || media == "application/wasm")).then_some(media)
+}
+
+/// What an override takes from its caller.
+fn override_write(
+    state: &AppState,
+    principal: &Principal,
+    media: Option<&str>,
+    via: Option<store::DelegatedWrite>,
+) -> crate::wasm_exec::OverrideWrite {
+    crate::wasm_exec::OverrideWrite {
+        owner: principal.label().to_string(),
+        media_type: media.map(str::to_string),
+        ceiling: WriteRules::from_state(state).ceiling(),
+        deployed_by: (!principal.is_anonymous()).then(|| principal.label().to_string()),
+        via,
+    }
+}
+
+/// What an override asks of the inherited verb: `read` on it, and nothing about it that the saver's own
+/// definition could not be given.
+#[allow(clippy::result_large_err)]
+fn override_refusal(
+    state: &AppState,
+    route: &str,
+    from: &crate::wasm_exec::InheritedDefinition,
+    principal: &Principal,
+) -> Option<Response> {
+    if let Some(r) = deny(state, from.policy(), policy::Action::Read, principal, route) {
+        return Some(r);
+    }
+    let why = from.special_authority()?;
+    Some(problem(
+        StatusCode::CONFLICT,
+        "conflict",
+        format!("the verb inherited at '{route}' {why}, which saving code cannot give a new definition; create it with POST /act/modules"),
+        route,
+    ))
+}
+
+/// `If-None-Match` cannot make a `PUT :verb/code` create-only, so it is refused, not ignored.
+fn create_only_refusal(headers: &HeaderMap, route: &str) -> Option<Response> {
+    headers.contains_key(IF_NONE_MATCH).then(|| {
+        problem(
+            StatusCode::BAD_REQUEST,
+            "invalid-input",
+            "PUT :verb/code takes no If-None-Match; to create only, use POST /act/modules with If-None-Match: *"
+                .to_string(),
+            route,
+        )
+    })
+}
+
+/// `PUT :verb/code` where the verb is only inherited: the saver's own definition, behind a create's
+/// checks. `from` is the one definition checked and copied.
+#[allow(clippy::too_many_arguments)]
+fn save_override(
+    state: &Arc<AppState>,
+    route: &str,
+    from: &crate::wasm_exec::InheritedDefinition,
+    principal: &Principal,
+    headers: &HeaderMap,
+    body: &Bytes,
+    via: Option<store::DelegatedWrite>,
+    hint: Option<crate::wasm_exec::PreparedReplace>,
+) -> Response {
+    if let Some(r) = override_refusal(state, route, from, principal) {
+        return r;
+    }
+    if let Some(r) = create_only_refusal(headers, route) {
+        return r;
+    }
+    if let Some(r) = module_size_refusal(body.len(), route) {
+        return r;
+    }
+    if let Some(r) = verb_cap_refusal(state, route, principal.label()) {
+        return r;
+    }
+    if let Some(hit) = state.exec.quota_exceeded(principal.label()) {
+        return invoke_error_to_problem(route, InvokeError::Quota(hit));
+    }
+    // Compared with the inherited code, which is what a `GET` of this address returns.
+    match parse_if_match(headers) {
+        Err(()) => return bad_if_match(route),
+        Ok(None) => {}
+        Ok(Some(im)) => match current_code_etag(state, route) {
+            Ok(cur) if if_match_admits(im, cur.as_deref().unwrap_or_default()) => {}
+            Ok(_) => return precondition_failed(route),
+            Err(e) => return read_fault_problem(crate::wasm_exec::STORE_FAULT_DETAIL, &e, route),
+        },
+    }
+    let media = code_source_media(headers);
+    let copy = override_write(state, principal, media, via);
+    let saved = {
+        let _load_key = crate::wasm_exec::LoadKeyScope::enter(crate::wasm_exec::load_key_of(principal));
+        state.exec.commit_override(from, &copy, body, hint)
+    };
+    let saved = match saved {
+        Ok(saved) => saved,
+        Err(e) => return deploy_refusal(e, route, "persist the module", None),
+    };
+    let etag = format!("\"{}\"", saved.info.sha256);
+    let created = CreatedVerb {
+        verb: route,
+        kind: saved.kind,
+        info: saved.info,
+        grants: saved.grants,
+        http: saved.http,
+        warnings: Vec::new(),
+        stated_grants: Default::default(),
+        overriding: true,
+        llm_offered: WriteRules::from_state(state).llm_offered(),
+        runs_as_owner: false,
+        produces: saved.produces.as_deref(),
+        language: media,
+        source_len: body.len(),
+        stated_fuel: None,
+        effective_fuel: saved.fuel,
+    };
+    // `property_op` adds the accessor advisory, once the locks are released.
+    let mut resp = created_response(state.accessor_dispatch, created, None);
+    if let Ok(v) = HeaderValue::from_str(&etag) {
+        resp.headers_mut().insert(axum::http::header::ETAG, v);
+    }
+    resp
 }
 
 /// The hint the locked half runs with. A write planned under the scheduler carries its own; one that carries
@@ -2204,12 +2632,8 @@ pub(crate) async fn plan_property_write(
         return None;
     }
     let put_code = prop == "code";
-    if put_code {
-        let ct = header_str(headers, CONTENT_TYPE).unwrap_or("");
-        let media = ct.split(';').next().unwrap_or(ct).trim();
-        if !(media.is_empty() || media == "application/wasm") {
-            return None;
-        }
+    if put_code && code_source_media(headers).is_some() {
+        return None;
     }
     let free = {
         let (st, route, prop, principal, headers, body) =
@@ -2252,14 +2676,14 @@ fn plan_gates(
     body: &Bytes,
 ) -> crate::compile_cache::Free {
     use crate::compile_cache::{Free, StoredDigest};
-    // Multi-node: the exact key, when stored, is the most specific definition; otherwise every definition
-    // that could resolve is re-read. The refresh may wait on the reconcile mutex, so it runs before any lock;
-    // a failure is the locked half's to answer.
+    // Multi-node: the exact key, when stored and loaded, is the most specific definition; otherwise every
+    // definition that could resolve is re-read. The refresh may wait on the reconcile mutex, so it runs before
+    // any lock; a failure is the locked half's to answer.
     if state.coordinator.spans_nodes() {
         match state.store.deployment(&crate::registry::canonical_route(route)) {
             Err(_) => return Free::Skip,
-            Ok(Some(_)) => {}
-            Ok(None) => {
+            Ok(Some(_)) if state.exec.verb_registration_at(route).is_some() => {}
+            Ok(_) => {
                 if state.exec.refresh_definitions(route).is_err() {
                     return Free::Skip;
                 }
@@ -2269,13 +2693,24 @@ fn plan_gates(
     let put_code = prop == "code";
     let policy_write = prop == "policy";
     if non_canonical_object_path(route)
-        || ((put_code || policy_write) && route_too_long(state, route).is_some())
+        || ((put_code || policy_write) && crate::write_rules::check_route_len(state.max_route_bytes, route).is_err())
         || (principal.is_anonymous() && state.auth_configured())
+        || (put_code && body.len() > MAX_MODULE_BYTES)
         || parse_if_match(headers).is_err()
         || (!policy_write && root_scope_gate(state, principal, delegated, route).is_some())
+        || state
+            .exec
+            .native_write_conflict(route, if policy_write { NativeWrite::Policy } else { NativeWrite::Define })
+            .is_some()
         || state.exec.quota_exceeded(principal.label()).is_some()
     {
         return Free::Skip;
+    }
+    if put_code {
+        return match code_write_gate(state, route, principal, headers) {
+            Some(_) => Free::Go,
+            None => Free::Skip,
+        };
     }
     let Some(policy) = state.exec.verb_policy(route) else { return Free::Skip };
     let action = if policy_write { policy::Action::Manage } else { policy::Action::Write };
@@ -2286,11 +2721,8 @@ fn plan_gates(
         let exec = state.exec.clone();
         Box::new(move || exec.read_stored_blob(&d))
     };
-    if put_code {
-        return Free::Go;
-    }
     if policy_write {
-        if parse_policy_body(body, &policy).is_err() || verb_cap_refusal(state, route, &policy).is_some() {
+        if state.exec.verb_registration_at(route).is_none() || parse_policy_body(body, &policy).is_err() {
             return Free::Skip;
         }
         return match state.exec.plan_policy_digest(route) {
@@ -2299,7 +2731,12 @@ fn plan_gates(
         };
     }
     let Ok(target) = parse_rollback_body(body) else { return Free::Skip };
-    match state.exec.plan_rollback_digest(route, &target.sha256, target.source_sha256.as_deref(), target.source_media_type.as_deref()) {
+    match state.exec.plan_rollback_digest(
+        route,
+        &target.sha256,
+        target.source_sha256.as_deref(),
+        target.source_media_type.as_deref(),
+    ) {
         Ok(Some(d)) => Free::Stored(d, reader(d)),
         Ok(None) => Free::Source,
         // A store fault is the locked half's to answer; guessing "no entry" here would plan nothing.
@@ -2308,9 +2745,9 @@ fn plan_gates(
 }
 
 /// The lock-free half of a code replacement (`PUT :verb/code`, `POST :verb/rollback`): compile
-/// the new code before the caller's locks are taken. Computed only for a caller who clears the
-/// cheap gates (root scope, write authority, quota), so a refused caller cannot make the host
-/// compile; the locked half runs every gate again and uses the result only if the verb's
+/// the new code before the caller's locks are taken. Computed only for a request that clears the
+/// cheap gates (size, root scope, write authority or an override's own, quota), so a refused one cannot
+/// make the host compile; the locked half runs every gate again and uses the result only if the verb's
 /// registration still matches.
 #[allow(clippy::too_many_arguments)]
 fn replace_hint(
@@ -2328,46 +2765,66 @@ fn replace_hint(
         return None;
     }
     if non_canonical_object_path(route)
-        || (put_code && route_too_long(state, route).is_some())
+        || (put_code && crate::write_rules::check_route_len(state.max_route_bytes, route).is_err())
         || (principal.is_anonymous() && state.auth_configured())
+        || (put_code && body.len() > MAX_MODULE_BYTES)
         || parse_if_match(headers).is_err()
         || root_scope_gate(state, principal, delegated, route).is_some()
+        || state.exec.native_write_conflict(route, NativeWrite::Define).is_some()
         || state.exec.quota_exceeded(principal.label()).is_some()
     {
         return None;
+    }
+    if put_code {
+        let media = code_source_media(headers);
+        return match code_write_gate(state, route, principal, headers)? {
+            CodeTarget::Override(from) => {
+                state.exec.prepare_override(&from, &override_write(state, principal, media, None), body)
+            }
+            _ => state.exec.prepare_replace(route, body, media),
+        };
     }
     let policy = state.exec.verb_policy(route)?;
     if deny(state, &policy, policy::Action::Write, principal, route).is_some() {
         return None;
     }
-    if put_code {
-        let ct = header_str(headers, CONTENT_TYPE).unwrap_or("");
-        let media = ct.split(';').next().unwrap_or(ct).trim();
-        let is_wasm = media.is_empty() || media == "application/wasm";
-        state.exec.prepare_replace(route, body, if is_wasm { None } else { Some(media) })
-    } else {
-        let target = parse_rollback_body(body).ok()?;
-        state.exec.prepare_rollback(
-            route,
-            &target.sha256,
-            target.source_sha256.as_deref(),
-            target.source_media_type.as_deref(),
-        )
-    }
+    let target = parse_rollback_body(body).ok()?;
+    state.exec.prepare_rollback(
+        route,
+        &target.sha256,
+        target.source_sha256.as_deref(),
+        target.source_media_type.as_deref(),
+    )
 }
 
-/// RESTACT_QUOTA_VERBS on the verb-property plane: a `PUT :verb/code` or `PUT :verb/policy` at a
-/// concrete instance path of a wildcard definition shadow-writes a NEW record (ADR-0108 D11), owned
-/// by the definition's owner. Refused `429 quota` when that owner is at the cap. Whether the write
-/// creates is decided from the STORED record, never the registry. A write to a stored record is not
-/// counted; a failing count answers the store-error response.
-fn verb_cap_refusal(state: &Arc<AppState>, route: &str, policy: &Policy) -> Option<Response> {
-    match state.exec.verb_creation_gate(route, &policy.owner) {
+/// The case a `PUT :verb/code` is in, for a caller who clears that case's gates; `None` compiles nothing.
+fn code_write_gate(state: &AppState, route: &str, principal: &Principal, headers: &HeaderMap) -> Option<CodeTarget> {
+    let kind = code_write_target(state, route).ok()?;
+    let admitted = !headers.contains_key(IF_NONE_MATCH)
+        && match &kind {
+            CodeTarget::Edit => state
+                .exec
+                .verb_policy(route)
+                .is_some_and(|p| deny(state, &p, policy::Action::Write, principal, route).is_none()),
+            CodeTarget::Override(from) => override_refusal(state, route, from, principal).is_none(),
+            CodeTarget::Nothing => false,
+        };
+    admitted.then_some(kind)
+}
+
+/// RESTACT_QUOTA_VERBS on the verb-property plane, for the one write there that creates a record: an override
+/// by `PUT :verb/code`, counted against `owner`, its caller. Refused `429 quota` at the cap.
+/// Whether the write creates is decided from the STORED record, never the registry; a failing count
+/// answers the store-error response.
+fn verb_cap_refusal(state: &Arc<AppState>, route: &str, owner: &str) -> Option<Response> {
+    match state.exec.verb_creation_gate(route, owner) {
         Ok(()) => None,
         Err(crate::quota::VerbCapRefusal::AtCap) => {
             Some(invoke_error_to_problem(route, InvokeError::Quota(crate::quota::QuotaHit::verbs())))
         }
-        Err(crate::quota::VerbCapRefusal::Store(d)) => Some(store_error_problem("count the owner's verbs", &d, route)),
+        Err(crate::quota::VerbCapRefusal::Store(d)) => {
+            Some(store_error_problem("count the owner's verbs", &d, Retry::Invited, route))
+        }
     }
 }
 
@@ -2385,13 +2842,13 @@ fn property_op_locked(
 ) -> Response {
     // restact#279 review C1: a non-canonical object path is refused for everyone,
     // before any lookup, so no spelling can alias another's registration.
-    if non_canonical_object_path(route) {
-        return non_canonical_problem(route);
+    if let Err(r) = check_canonical_route(route) {
+        return r.into_response();
     }
-    // #862: PUT :code / PUT :policy shadow-create a registration at the concrete route.
+    // PUT :code may create a registration at the concrete route; a policy write re-stores one.
     if matches!((prop, method), ("code", &Method::PUT) | ("policy", &Method::PUT)) {
-        if let Some(resp) = route_too_long(state, route) {
-            return resp;
+        if let Err(r) = crate::write_rules::check_route_len(state.max_route_bytes, route) {
+            return r.into_response();
         }
     }
     // Creating or REPLACING code at the root (`PUT :verb/code`, a rollback) is a
@@ -2414,29 +2871,53 @@ fn property_op_locked(
             return problem(status, code, detail, route);
         }
     }
-    // The verb must exist; its policy governs property access.
-    let policy = match state.exec.verb_policy(route) {
+    // The verb must exist; its policy governs property access. A stored `seal` the mount's pin shadows is removed
+    // under its own policy, not the pin's (ADR-0087).
+    let (object_path, verb) = crate::wasm_exec::split_route(route);
+    let removes_on_mount = matches!((prop, method), ("code", &Method::DELETE))
+        && verb == "seal"
+        && crate::secrets::is_mount_path(state, object_path);
+    // Resolution answers with the pin here, so both the policy and the ETag come from the exact registration.
+    let mut shadowed_etag = None;
+    let code_write = match (prop, method) {
+        ("code", &Method::PUT) => match code_write_target(state, route) {
+            Ok(kind) => Some(kind),
+            Err(r) => return r,
+        },
+        _ => None,
+    };
+    let found = if removes_on_mount {
+        state.exec.verb_registration_at(route).map(|r| {
+            shadowed_etag = Some(format!("\"{}\"", r.code_sha));
+            r.policy
+        })
+    } else {
+        match &code_write {
+            Some(CodeTarget::Override(from)) => Some(from.policy().clone()),
+            Some(CodeTarget::Nothing) => None,
+            _ => state.exec.verb_policy(route),
+        }
+    };
+    let policy = match found {
         Some(p) => p,
         None => {
-            return problem(
-                StatusCode::NOT_FOUND,
-                "not-found",
-                format!("no verb deployed at '{route}'"),
-                route,
-            )
+            let detail = if code_write.is_some() {
+                format!("no verb is defined or inherited at '{route}'; create one with POST /act/modules")
+            } else {
+                format!("no verb deployed at '{route}'")
+            };
+            return problem(StatusCode::NOT_FOUND, "not-found", detail, route);
         }
     };
     // A verb-MUTATING property write (PUT :code/:policy/:props, DELETE :code)
     // defines, replaces, or removes a verb on the specific object in the path — so
     // in a coupled object-binding mode it must clear the same object-ownership gate
     // as a fresh deploy (ADR-0030), in addition to the verb's own write policy
-    // below. Without this, `PUT :verb/code` could shadow-create or modify a verb on
+    // below. Without this, `PUT :verb/code` could create or modify a verb on
     // an object the caller doesn't own, bypassing the deploy gate. Only the real
     // mutating (prop, method) pairs are gated — reads and non-existent method/prop
     // combos fall through to their read/404/405 path with no side effect (SEC-5).
-    // Unlike a deploy, an update does NOT auto-create the backing object (deploy via
-    // POST /v1/modules is the only materializing path), so a missing object is
-    // refused rather than created.
+    // A missing object is refused, never created.
     // `rollback` (ADR-0089 D4) rebinds a verb's code exactly like `PUT :verb/code`
     // does — through `deploy`/`deploy_source`, `registry.insert`, and
     // `notify_registry_change` — so it MUST join this list (D4's own text: "an
@@ -2480,42 +2961,18 @@ fn property_op_locked(
             route,
             enforce_ancestor_ownership,
         ) {
-            GateDecision::Reject { status, code, detail } => return problem(status, code, detail, route),
-            GateDecision::Hidden(inner) => match *inner {
-                GateDecision::Reject { status, code, detail } => return problem(status, code, detail, route),
-                GateDecision::AutoCreate(obj) => {
-                    return problem(
-                        StatusCode::CONFLICT,
-                        "object-binding",
-                        format!(
-                            "object '{obj}' does not exist; deploy the verb via POST /v1/modules \
-                             to create it (object binding)"
-                        ),
-                        route,
-                    )
-                }
-                GateDecision::Proceed | GateDecision::Hidden(_) => {}
-            },
-            GateDecision::AutoCreate(obj) => {
-                return problem(
-                    StatusCode::CONFLICT,
-                    "object-binding",
-                    format!(
-                        "object '{obj}' does not exist; deploy the verb via POST /v1/modules \
-                         to create it (object binding)"
-                    ),
-                    route,
-                )
+            GateDecision::Reject { status, code, detail } | GateDecision::Hidden { status, code, detail } => {
+                return refusal(status, code, detail, route)
             }
             GateDecision::Proceed => {}
         }
     }
     let read_verb = format!("{route}/{prop}"); // for restact_verb context
-    // ADR-0089: the deployer of record for a code-mutating call on this plane
-    // (`code` PUT, `policy` PUT, `rollback` POST) is the authenticated caller —
-    // absent for anonymous (never fabricated). Computed once; `deploy`/
-    // `deploy_source` discard it on a call that doesn't change the effective
-    // hash triple (see `DeploymentRecord::apply_history`).
+                                               // ADR-0089: the deployer of record for a code-mutating call on this plane
+                                               // (`code` PUT, `policy` PUT, `rollback` POST) is the authenticated caller —
+                                               // absent for anonymous (never fabricated). Computed once; `deploy`/
+                                               // `deploy_source` discard it on a call that doesn't change the effective
+                                               // hash triple (see `DeploymentRecord::apply_history`).
     let deployed_by = if principal.is_anonymous() { None } else { Some(principal.label().to_string()) };
     // ADR-0109 D6 c: the delegation this write is made under, if any.
     let via = delegated_write(deleg, principal);
@@ -2529,25 +2986,33 @@ fn property_op_locked(
             // SOURCE by default (and for `text/javascript` / `*/*`); an explicit
             // `Accept: application/wasm` returns the executable (the shared
             // runner). A wasm verb only has the wasm representation.
-            let wants_wasm =
-                header_str(headers, ACCEPT).unwrap_or("*/*").contains("application/wasm");
-            let (bytes, sha, ctype) = match (wants_wasm, state.exec.verb_source(route)) {
-                (false, Some((b, s, mt))) => (b, s, mt),
-                _ => match state.exec.verb_code(route) {
-                    Some((b, s)) => (b, s, "application/wasm".to_string()),
-                    None => {
-                        return problem(StatusCode::NOT_FOUND, "not-found", "no code stored".into(), route)
-                    }
-                },
+            let wants_wasm = header_str(headers, ACCEPT).unwrap_or("*/*").contains("application/wasm");
+            let source = if wants_wasm { Ok(None) } else { state.exec.try_verb_source(route) };
+            let found = source.and_then(|s| match s {
+                Some(s) => Ok(Some(s)),
+                None => Ok(state.exec.try_verb_code(route)?.map(|(b, s)| (b, s, "application/wasm".to_string()))),
+            });
+            let (bytes, sha, ctype) = match found {
+                Ok(Some(found)) => found,
+                Ok(None) => return problem(StatusCode::NOT_FOUND, "not-found", "no code stored".into(), route),
+                Err(e) => return read_fault_problem(crate::wasm_exec::STORE_FAULT_DETAIL, &e, route),
             };
             let etag = format!("\"{sha}\"");
+            // A script verb has two representations and `Accept` picks one, so every answer varies on it.
+            let negotiated = state.exec.verb_info(route).is_some_and(|i| i.source_media_type != "application/wasm");
+            let varying = |mut r: Response| {
+                if negotiated {
+                    r.headers_mut().append(axum::http::header::VARY, HeaderValue::from_static("Accept"));
+                }
+                r
+            };
             // Conditional GET (F-2): If-None-Match → 304.
             if let Some(inm) = header_str(headers, IF_NONE_MATCH) {
                 if inm == "*" || inm.split(',').any(|t| t.trim() == etag) {
-                    return etag_response(StatusCode::NOT_MODIFIED, &etag, &ctype, Vec::new());
+                    return varying(etag_response(StatusCode::NOT_MODIFIED, &etag, &ctype, Vec::new()));
                 }
             }
-            let mut resp = etag_response(StatusCode::OK, &etag, &ctype, bytes);
+            let mut resp = varying(etag_response(StatusCode::OK, &etag, &ctype, bytes));
             // Stored source is caller-supplied bytes served from the host origin: same hardening as verb output.
             crate::http_util::harden_verb_output_headers(resp.headers_mut(), &ctype);
             // MIN-10: when the code is INHERITED (resolved from an ancestor, not
@@ -2556,7 +3021,7 @@ fn property_op_locked(
             // definition SHOULD name the defining object).
             if let Some(def) = state.exec.resolve_defining_route(route) {
                 if def != route {
-                    if let Ok(hv) = HeaderValue::from_str(&format!("/v1/{def}/code")) {
+                    if let Ok(hv) = HeaderValue::from_str(&format!("/act/{def}/code")) {
                         resp.headers_mut().insert(axum::http::header::CONTENT_LOCATION, hv);
                     }
                 }
@@ -2564,91 +3029,38 @@ fn property_op_locked(
             resp
         }
         ("code", &Method::PUT) => {
-            if let Some(r) = deny(state, &policy, policy::Action::Write, principal, route) {
+            if let Some(CodeTarget::Override(from)) = &code_write {
+                return save_override(state, route, from, principal, headers, &body, via, hint);
+            }
+            if let Some(r) = code_write_refusal(state, &policy, principal, route, "replace its code") {
                 return r;
             }
-            // ADR-0060 D3: replacing the code of a verb deployed runs-as-owner is
-            // lending the owner's execution authority to code the owner never
-            // saw — a `write`-grantee may not do that even though `write` covers
-            // ordinary code replacement. `verb_info` is the same ancestor-resolved
-            // lookup `policy` above came from, so an inherited route's own
-            // override (not some ancestor's) governs, exactly as `write` already does.
-            // ADR-0109 D6(c): lifecycle-hook code is owner-only for every caller.
-            if route_is_lifecycle_hook(route)
-                && !crate::policy::Subject::Owner.matches(principal, &policy.owner)
-            {
-                return problem(
-                    StatusCode::FORBIDDEN,
-                    "forbidden",
-                    format!("'{route}' is a lifecycle hook; only the owner may replace its code"),
-                    route,
-                );
+            if let Some(r) = create_only_refusal(headers, route) {
+                return r;
             }
-            let resolved_info = state.exec.verb_info(route);
-            let resolved_runs_as_owner = resolved_info.as_ref().map(|i| i.runs_as_owner).unwrap_or(false);
-            if resolved_runs_as_owner && !crate::policy::Subject::Owner.matches(principal, &policy.owner) {
-                return problem(
-                    StatusCode::FORBIDDEN,
-                    "forbidden",
-                    format!("'{route}' runs as its owner; only the owner may replace its code"),
-                    route,
-                );
-            }
-            // Only the owner changes a verify-gated receiver's code (ADR-0161 D22).
-            if resolved_info.as_ref().is_some_and(|i| i.http.as_ref().is_some_and(|h| h.verify.is_some()))
-                && !crate::policy::Subject::Owner.matches(principal, &policy.owner)
-            {
-                return problem(
-                    StatusCode::FORBIDDEN,
-                    "forbidden",
-                    format!("'{route}' is verify-gated; only the owner may replace its code"),
-                    route,
-                );
-            }
-            // D3, mirrored for the invoker grant (ADR-0084): `PUT :verb/code`
-            // takes no query params, so it can only PRESERVE an existing grant
-            // (`replace_code`/`replace_source` in manage.rs copy `dv.invoker_grant`
-            // forward) — but a write-grantee replacing the code under a preserved
-            // grant would let their own (unreviewed by the owner) code read the
-            // frame originator, same hazard as runs-as-owner code replacement.
-            let resolved_invoker_grant =
-                resolved_info.as_ref().map(|i| i.invoker_grant).unwrap_or(false);
-            if resolved_invoker_grant && !crate::policy::Subject::Owner.matches(principal, &policy.owner) {
-                return problem(
-                    StatusCode::FORBIDDEN,
-                    "forbidden",
-                    format!("'{route}' is granted invoker; only the owner may replace its code"),
-                    route,
-                );
+            if let Some(r) = module_size_refusal(body.len(), route) {
+                return r;
             }
             // Content negotiation (ADR-0010): `application/wasm` (or no type) is a
             // component, replaced directly; any other media type is SOURCE for a
             // host runtime (ADR-0024) — `replace_source`, which 415s if the
-            // language is unregistered. Parameters (`; charset=…`) are stripped.
-            let ct = header_str(headers, CONTENT_TYPE).unwrap_or("");
-            let media = ct.split(';').next().unwrap_or(ct).trim();
-            let is_wasm = media.is_empty() || media == "application/wasm";
-            // RESTACT_QUOTA_VERBS: after every 403 above, so a refused caller sees the authorization answer.
-            if let Some(r) = verb_cap_refusal(state, route, &policy) {
-                return r;
-            }
+            // language is unregistered.
+            let media = code_source_media(headers);
             // The over-quota refusal comes before the `If-Match` answer: a replacement the
             // caller is already charged for must not be answerable as a free 412 probe.
             if let Some(hit) = state.exec.quota_exceeded(principal.label()) {
                 return invoke_error_to_problem(route, InvokeError::Quota(hit));
             }
-            // Optimistic concurrency (F-2): If-Match compares the representation
-            // being replaced — the source hash for a source verb, else the wasm.
+            // Optimistic concurrency: If-Match compares the tag `GET …/code` serves
+            // for the stored code, whatever kind is being uploaded over it.
             if let Some(im) = match parse_if_match(headers) {
                 Ok(v) => v,
                 Err(()) => return bad_if_match(route),
             } {
-                let cur = if is_wasm {
-                    state.exec.verb_code(route).map(|(_, sha)| format!("\"{sha}\""))
-                } else {
-                    state.exec.verb_source(route).map(|(_, sha, _)| format!("\"{sha}\""))
-                }
-                .unwrap_or_default();
+                let cur = match current_code_etag(state, route) {
+                    Ok(cur) => cur.unwrap_or_default(),
+                    Err(e) => return read_fault_problem(crate::wasm_exec::STORE_FAULT_DETAIL, &e, route),
+                };
                 if !if_match_admits(im, &cur) {
                     return problem(
                         // MOD-E1: pair the 412 with `precondition-failed` (consistent
@@ -2667,15 +3079,16 @@ fn property_op_locked(
             // source replace (`replace_source` re-validates/re-parses) do unbounded
             // work, so refuse an over-quota tenant before the work; the request's validation is debited when it ends —
             // otherwise repeated `PUT :verb/code` is an unmetered denial-of-wallet /
-            // disk-exhaustion channel parallel to `POST /v1/modules`.
+            // disk-exhaustion channel parallel to `POST /act/modules`.
             // The in-flight wasm permit for this validation is held by the caller
-            // (`server/dispatch.rs`, taken before the verb lock like POST /v1/modules).
+            // (`server/dispatch.rs`, taken before the verb lock like POST /act/modules).
             let put_result = {
                 let _load_key = crate::wasm_exec::LoadKeyScope::enter(crate::wasm_exec::load_key_of(principal));
-                if is_wasm {
-                    state.exec.replace_code(route, &body, deployed_by.clone(), via.clone(), hint)
-                } else {
-                    state.exec.replace_source(route, &body, media, deployed_by.clone(), via.clone(), hint)
+                match media {
+                    None => state.exec.replace_code(route, &body, deployed_by.clone(), via.clone(), hint),
+                    Some(media) => {
+                        state.exec.replace_source(route, &body, media, deployed_by.clone(), via.clone(), hint)
+                    }
                 }
             };
             match put_result {
@@ -2683,56 +3096,11 @@ fn property_op_locked(
                     let etag = format!("\"{}\"", info.sha256);
                     etag_response(StatusCode::NO_CONTENT, &etag, "application/wasm", Vec::new())
                 }
-                Some(Err(DeployError::InvalidComponent(e))) => problem(
-                    StatusCode::BAD_REQUEST,
-                    "invalid-component",
-                    format!("{}{e}", crate::wasm_exec::INVALID_COMPONENT_LEAD),
-                    route,
-                ),
-                Some(Err(DeployError::DisallowedImport(b))) => problem(
-                    StatusCode::FORBIDDEN,
-                    "disallowed-import",
-                    crate::wasm_exec::forbidden_interface_detail(&b),
-                    route,
-                ),
-                Some(Err(DeployError::Io(e))) => {
-                    store_error_problem("persist the module", &e, route)
-                }
-                Some(Err(DeployError::Conflict(m))) => {
-                    problem(StatusCode::CONFLICT, "conflict", m, route)
-                }
-                Some(Err(DeployError::UnsupportedLanguage(l))) => problem(
-                    StatusCode::UNSUPPORTED_MEDIA_TYPE,
-                    "unsupported-language",
-                    format!("no runtime for source language '{l}'"),
-                    route,
-                ),
-                Some(Err(DeployError::ValidationTimeout)) => {
-                    crate::http_util::validation_timeout_problem(route)
-                }
-                Some(Err(DeployError::Unavailable(m))) => problem(StatusCode::SERVICE_UNAVAILABLE, "unavailable", m, route),
-                Some(Err(e @ (DeployError::Busy(_) | DeployError::QueueFull(_) | DeployError::CompileTimeout(_)))) => scheduler_refusal(e, route),
-                Some(Err(DeployError::Internal(m))) => crate::http_util::validation_internal_problem(route, &m),
-                Some(Err(DeployError::InvalidSource(m))) => {
-                    problem(StatusCode::UNPROCESSABLE_ENTITY, "invalid-source", m, route)
-                }
-                Some(Err(DeployError::InvalidAccessor(m) | DeployError::InvalidInput(m))) => {
-                    problem(StatusCode::BAD_REQUEST, "invalid-input", m, route)
-                }
-                Some(Err(DeployError::InvalidCallGraph(m))) => {
-                    problem(StatusCode::BAD_REQUEST, "invalid-call-graph", m, route)
-                }
-                Some(Err(DeployError::FunctionEffectfulImport(m))) => {
-                    // D4 (ADR-0095): quotes the D8-reserved code so the deploy-time
-                    // refusal carries the SAME name a runtime forbidden-side-effect
-                    // refusal would (the ADR states "deploy rejects (400)" for this
-                    // shape — 400, not the runtime path's 403).
-                    problem(StatusCode::BAD_REQUEST, "forbidden-side-effect", m, route)
-                }
+                Some(Err(e)) => deploy_refusal(e, route, "persist the module", None),
                 None => problem(
                     StatusCode::NOT_FOUND,
                     "not-found",
-                    "verb does not exist; create it via POST /v1/modules".into(),
+                    "verb does not exist; create it via POST /act/modules".into(),
                     route,
                 ),
             }
@@ -2752,13 +3120,17 @@ fn property_op_locked(
                 Ok(v) => v,
                 Err(()) => return bad_if_match(route),
             } {
-                if !current_code_etag(state, route).is_some_and(|c| if_match_admits(im, &c)) {
-                    return precondition_failed(route);
+                let current = shadowed_etag.map_or_else(|| current_code_etag(state, route), |tag| Ok(Some(tag)));
+                match current {
+                    Ok(current) if current.as_deref().is_some_and(|c| if_match_admits(im, c)) => {}
+                    Ok(_) => return precondition_failed(route),
+                    Err(e) => return read_fault_problem(crate::wasm_exec::STORE_FAULT_DETAIL, &e, route),
                 }
             }
             match state.exec.remove(route) {
                 Some(Ok(())) => empty_response(StatusCode::NO_CONTENT),
-                Some(Err(e)) => store_error_problem("remove the verb", &e.to_string(), route),
+                Some(Err(DeployError::Io(e, retry))) => store_error_problem("remove the verb", &e, retry, route),
+                Some(Err(e)) => store_error_problem("remove the verb", &e.to_string(), Retry::Withheld, route),
                 None => problem(StatusCode::NOT_FOUND, "not-found", "verb not found".into(), route),
             }
         }
@@ -2768,12 +3140,7 @@ fn property_op_locked(
             }
             let v = policy_json(&policy);
             let etag = json_facet_etag(&v);
-            etag_response(
-                StatusCode::OK,
-                &etag,
-                "application/json",
-                serde_json::to_vec(&v).unwrap_or_default(),
-            )
+            etag_response(StatusCode::OK, &etag, "application/json", serde_json::to_vec(&v).unwrap_or_default())
         }
         ("policy", &Method::PUT) => {
             // ADR-0060 D3: policy replacement is `manage` (owner-only) — aligns
@@ -2785,6 +3152,16 @@ fn property_op_locked(
             if let Some(r) = deny(state, &policy, policy::Action::Manage, principal, route) {
                 return r;
             }
+            // Only saving code or a deployment creates a definition: a copy made here would carry the owner's
+            // authority to another path (ADR-0215 D9).
+            if state.exec.verb_registration_at(route).is_none() {
+                // Read only here, to tell a record that did not load from none.
+                if let Err(r) = code_write_target(state, route) {
+                    return r;
+                }
+                let detail = format!("no verb is defined at '{route}'; define it there first, with PUT …/code or POST /act/modules, then set its policy");
+                return problem(StatusCode::NOT_FOUND, "not-found", detail, route);
+            }
             if let Some(im) = match parse_if_match(headers) {
                 Ok(v) => v,
                 Err(()) => return bad_if_match(route),
@@ -2795,9 +3172,7 @@ fn property_op_locked(
             }
             let np = match parse_policy_body(&body, &policy) {
                 Ok(p) => p,
-                Err(PolicyBodyError::Invalid(m)) => {
-                    return problem(StatusCode::BAD_REQUEST, "invalid-input", m, route)
-                }
+                Err(PolicyBodyError::Invalid(m)) => return problem(StatusCode::BAD_REQUEST, "invalid-input", m, route),
                 // ADR-0111 D1: ownership is fixed; nothing in the body applies.
                 Err(PolicyBodyError::OwnerChange) => {
                     return problem(
@@ -2808,9 +3183,6 @@ fn property_op_locked(
                     )
                 }
             };
-            if let Some(r) = verb_cap_refusal(state, route, &policy) {
-                return r;
-            }
             // A policy write re-validates the stored code or source, so it is metered like a
             // deploy: refused before that work when the tenant is over quota (restact#541).
             if let Some(hit) = state.exec.quota_exceeded(principal.label()) {
@@ -2827,24 +3199,7 @@ fn property_op_locked(
                     let stored = state.exec.verb_policy(route).unwrap_or(np);
                     no_content_with_etag(&json_facet_etag(&policy_json(&stored)))
                 }
-                Some(Err(DeployError::Conflict(m))) => {
-                    problem(StatusCode::CONFLICT, "conflict", m, route)
-                }
-                Some(Err(DeployError::InvalidInput(m))) => problem(StatusCode::BAD_REQUEST, "invalid-input", m, route),
-                Some(Err(DeployError::ValidationTimeout)) => {
-                    crate::http_util::validation_timeout_problem(route)
-                }
-                Some(Err(DeployError::Unavailable(m))) => problem(StatusCode::SERVICE_UNAVAILABLE, "unavailable", m, route),
-                Some(Err(e @ (DeployError::Busy(_) | DeployError::QueueFull(_) | DeployError::CompileTimeout(_)))) => scheduler_refusal(e, route),
-                // The stored code no longer compiles under the current limits: the same refusal as re-uploading it.
-                Some(Err(DeployError::InvalidComponent(e))) => problem(
-                    StatusCode::BAD_REQUEST,
-                    "invalid-component",
-                    format!("{}{e}", crate::wasm_exec::INVALID_COMPONENT_LEAD),
-                    route,
-                ),
-                Some(Err(DeployError::Internal(m))) => crate::http_util::validation_internal_problem(route, &m),
-                Some(Err(e)) => store_error_problem("update the policy", &e.to_string(), route),
+                Some(Err(e)) => deploy_refusal(e, route, "update the policy", None),
                 None => problem(StatusCode::NOT_FOUND, "not-found", "verb not found".into(), route),
             }
         }
@@ -2853,22 +3208,8 @@ fn property_op_locked(
                 return r;
             }
             match state.exec.verb_info(route) {
-                Some(info) => {
-                    let mut verb = verb_descriptor_json(&info);
-                    // ADR-0109 D6 c: the stamp's visible trace -- the ACTOR only,
-                    // never the grant id (D10's rule); omitted when unstamped.
-                    if let Some(st) = &info.elevated {
-                        verb["boundVia"] = serde_json::Value::String(st.actor.clone());
-                    }
-                    // ADR-0111 D4: meta-only, present only while paused.
-                    if state.exec.verb_paused(route) {
-                        verb["paused"] = serde_json::Value::Bool(true);
-                    }
-                    json_response(
-                        StatusCode::OK,
-                        serde_json::json!({ "route": info.route, "verb": verb }),
-                    )
-                }
+                // One body for every reader allowed to read it (ADR-0206).
+                Some(info) => json_response(StatusCode::OK, verb_meta_json(&info)),
                 None => problem(StatusCode::NOT_FOUND, "not-found", "verb not found".into(), route),
             }
         }
@@ -2882,12 +3223,7 @@ fn property_op_locked(
                 Some(props) => {
                     let v = props_json(&props);
                     let etag = json_facet_etag(&v);
-                    etag_response(
-                        StatusCode::OK,
-                        &etag,
-                        "application/json",
-                        serde_json::to_vec(&v).unwrap_or_default(),
-                    )
+                    etag_response(StatusCode::OK, &etag, "application/json", serde_json::to_vec(&v).unwrap_or_default())
                 }
                 None => problem(StatusCode::NOT_FOUND, "not-found", "verb not found".into(), route),
             }
@@ -2910,35 +3246,39 @@ fn property_op_locked(
                 Err(m) => return problem(StatusCode::BAD_REQUEST, "invalid-input", m, route),
             };
             // ADR-0108 D7: `readers:` is verb-policy only; a property ACL refuses it.
-            if let Some(p) = props.iter().find(|p| {
-                p.acl.read.iter().chain(&p.acl.write).any(|t| t.trim().starts_with("readers:"))
-            }) {
+            if let Some(p) =
+                props.iter().find(|p| p.acl.read.iter().chain(&p.acl.write).any(|t| t.trim().starts_with("readers:")))
+            {
                 return problem(
                     StatusCode::BAD_REQUEST,
                     "invalid-input",
-                    format!(
-                        "property '{}': readers: matchers apply only to verb policy, not property ACLs",
-                        p.name
-                    ),
+                    format!("property '{}': readers: matchers apply only to verb policy, not property ACLs", p.name),
                     route,
                 );
             }
             match state.exec.set_properties(route, props, deployed_by.clone(), via.clone()) {
-                Some(Ok(())) => {
+                Some(Ok(PropsWrite::Saved(overlaps))) => {
                     // The new validator is read back from the store, so it equals the
                     // next GET's even if the host normalizes the declarations.
-                    let tag = state
-                        .exec
-                        .verb_props(route)
-                        .map(|p| json_facet_etag(&props_json(&p)))
-                        .unwrap_or_default();
-                    no_content_with_etag(&tag)
+                    let tag =
+                        state.exec.verb_props(route).map(|p| json_facet_etag(&props_json(&p))).unwrap_or_default();
+                    let mut resp = no_content_with_etag(&tag);
+                    if !overlaps.is_empty() {
+                        log_property_overlap(route, &overlaps);
+                        insert_warning_members(&mut resp, std::iter::once("property-overlap"));
+                    }
+                    resp
                 }
-                Some(Err(DeployError::Conflict(m))) => {
-                    problem(StatusCode::CONFLICT, "conflict", m, route)
+                Some(Ok(PropsWrite::Refused(refused))) => {
+                    // Described by `property_op_inner` once the locks are released: it reads policies.
+                    let mut resp = StatusCode::CONFLICT.into_response();
+                    resp.extensions_mut().insert(Refusal(Arc::new(refused)));
+                    resp
                 }
-                Some(Err(DeployError::Unavailable(m))) => problem(StatusCode::SERVICE_UNAVAILABLE, "unavailable", m, route),
-                Some(Err(e)) => store_error_problem("update the properties", &e.to_string(), route),
+                Some(Err(DeployError::Unavailable(m, retry))) => unavailable_problem(m, retry, route),
+                Some(Err(DeployError::Io(e, retry))) => store_error_problem("update the properties", &e, retry, route),
+                // Any other refusal is of the stored record itself, which a retry does not change.
+                Some(Err(e)) => store_error_problem("update the properties", &e.to_string(), Retry::Withheld, route),
                 None => problem(StatusCode::NOT_FOUND, "not-found", "verb not found".into(), route),
             }
         }
@@ -2952,9 +3292,24 @@ fn property_op_locked(
             if let Some(r) = deny(state, &policy, policy::Action::Write, principal, route) {
                 return r;
             }
-            match state.exec.verb_history(route) {
-                Some(rec) => json_response(StatusCode::OK, deployment_history_json(&rec)),
-                None => problem(StatusCode::NOT_FOUND, "not-found", "verb not found".into(), route),
+            match state.exec.try_verb_history(route) {
+                Ok(Some(rec)) => match listed_property_overlaps(state, principal, &rec) {
+                    Ok((overlaps, truncated)) => {
+                        let mut body = deployment_history_json(&rec);
+                        if !overlaps.is_empty() {
+                            body["propertyOverlaps"] = overlaps.into();
+                        }
+                        if truncated {
+                            body["propertyOverlapsTruncated"] = true.into();
+                        }
+                        json_response(StatusCode::OK, body)
+                    }
+                    Err(e) => {
+                        read_fault_problem("the verb declarations could not be read from the store; retry", &e, route)
+                    }
+                },
+                Ok(None) => problem(StatusCode::NOT_FOUND, "not-found", "verb not found".into(), route),
+                Err(e) => read_fault_problem("the verb's record could not be read from the store; retry", &e, route),
             }
         }
         // Rollback (ADR-0089 D4/D5): rebind code to a prior ring entry named by
@@ -2963,47 +3318,8 @@ fn property_op_locked(
         // (D5 mirrors ADR-0060 D1+D2 in full) — never changes owner or policy,
         // accepts no policy-shaping parameters, rebinds code and nothing else.
         ("rollback", &Method::POST) => {
-            if let Some(r) = deny(state, &policy, policy::Action::Write, principal, route) {
+            if let Some(r) = code_write_refusal(state, &policy, principal, route, "roll back its code") {
                 return r;
-            }
-            // ADR-0109 D6(c): lifecycle-hook code is owner-only for every caller.
-            if route_is_lifecycle_hook(route) && !Subject::Owner.matches(principal, &policy.owner) {
-                return problem(
-                    StatusCode::FORBIDDEN,
-                    "forbidden",
-                    format!("'{route}' is a lifecycle hook; only the owner may roll back its code"),
-                    route,
-                );
-            }
-            let resolved_info = state.exec.verb_info(route);
-            let resolved_runs_as_owner = resolved_info.as_ref().map(|i| i.runs_as_owner).unwrap_or(false);
-            if resolved_runs_as_owner && !Subject::Owner.matches(principal, &policy.owner) {
-                return problem(
-                    StatusCode::FORBIDDEN,
-                    "forbidden",
-                    format!("'{route}' runs as its owner; only the owner may roll back its code"),
-                    route,
-                );
-            }
-            if resolved_info.as_ref().is_some_and(|i| i.http.as_ref().is_some_and(|h| h.verify.is_some()))
-                && !Subject::Owner.matches(principal, &policy.owner)
-            {
-                return problem(
-                    StatusCode::FORBIDDEN,
-                    "forbidden",
-                    format!("'{route}' is verify-gated; only the owner may roll back its code"),
-                    route,
-                );
-            }
-            let resolved_invoker_grant =
-                resolved_info.as_ref().map(|i| i.invoker_grant).unwrap_or(false);
-            if resolved_invoker_grant && !Subject::Owner.matches(principal, &policy.owner) {
-                return problem(
-                    StatusCode::FORBIDDEN,
-                    "forbidden",
-                    format!("'{route}' is granted invoker; only the owner may roll back its code"),
-                    route,
-                );
             }
             // ADR-0108 D9: `If-Match` is the CURRENT head's code validator (the version
             // this rollback supersedes), independent of the body's expected echo.
@@ -3011,8 +3327,10 @@ fn property_op_locked(
                 Ok(v) => v,
                 Err(()) => return bad_if_match(route),
             } {
-                if !current_code_etag(state, route).is_some_and(|c| if_match_admits(im, &c)) {
-                    return precondition_failed(route);
+                match current_code_etag(state, route) {
+                    Ok(current) if current.as_deref().is_some_and(|c| if_match_admits(im, c)) => {}
+                    Ok(_) => return precondition_failed(route),
+                    Err(e) => return read_fault_problem(crate::wasm_exec::STORE_FAULT_DETAIL, &e, route),
                 }
             }
             let target = match parse_rollback_body(&body) {
@@ -3041,56 +3359,8 @@ fn property_op_locked(
                     let etag = format!("\"{}\"", info.sha256);
                     etag_response(StatusCode::NO_CONTENT, &etag, "application/wasm", Vec::new())
                 }
-                Some(Err(DeployError::InvalidComponent(e))) => problem(
-                    StatusCode::BAD_REQUEST,
-                    "invalid-component",
-                    format!("{}{e}", crate::wasm_exec::INVALID_COMPONENT_LEAD),
-                    route,
-                ),
-                Some(Err(DeployError::DisallowedImport(b))) => problem(
-                    StatusCode::FORBIDDEN,
-                    "disallowed-import",
-                    crate::wasm_exec::forbidden_interface_detail(&b),
-                    route,
-                ),
-                Some(Err(DeployError::Io(e))) => store_error_problem("roll back", &e, route),
-                Some(Err(DeployError::Conflict(m))) => {
-                    problem(StatusCode::CONFLICT, "conflict", m, route)
-                }
-                Some(Err(DeployError::UnsupportedLanguage(l))) => problem(
-                    StatusCode::UNSUPPORTED_MEDIA_TYPE,
-                    "unsupported-language",
-                    format!("no runtime for source language '{l}'"),
-                    route,
-                ),
-                Some(Err(DeployError::ValidationTimeout)) => {
-                    crate::http_util::validation_timeout_problem(route)
-                }
-                Some(Err(DeployError::Unavailable(m))) => problem(StatusCode::SERVICE_UNAVAILABLE, "unavailable", m, route),
-                Some(Err(e @ (DeployError::Busy(_) | DeployError::QueueFull(_) | DeployError::CompileTimeout(_)))) => scheduler_refusal(e, route),
-                Some(Err(DeployError::Internal(m))) => crate::http_util::validation_internal_problem(route, &m),
-                Some(Err(DeployError::InvalidSource(m))) => {
-                    problem(StatusCode::UNPROCESSABLE_ENTITY, "invalid-source", m, route)
-                }
-                Some(Err(DeployError::InvalidAccessor(m) | DeployError::InvalidInput(m))) => {
-                    problem(StatusCode::BAD_REQUEST, "invalid-input", m, route)
-                }
-                Some(Err(DeployError::InvalidCallGraph(m))) => {
-                    problem(StatusCode::BAD_REQUEST, "invalid-call-graph", m, route)
-                }
-                Some(Err(DeployError::FunctionEffectfulImport(m))) => {
-                    // D4 (ADR-0095): quotes the D8-reserved code so the deploy-time
-                    // refusal carries the SAME name a runtime forbidden-side-effect
-                    // refusal would (the ADR states "deploy rejects (400)" for this
-                    // shape — 400, not the runtime path's 403).
-                    problem(StatusCode::BAD_REQUEST, "forbidden-side-effect", m, route)
-                }
-                None => problem(
-                    StatusCode::NOT_FOUND,
-                    "not-found",
-                    "verb not found".into(),
-                    route,
-                ),
+                Some(Err(e)) => deploy_refusal(e, route, "roll back", None),
+                None => problem(StatusCode::NOT_FOUND, "not-found", "verb not found".into(), route),
             }
         }
         ("code" | "policy" | "meta" | "props" | "history" | "rollback", _) => problem(
@@ -3126,44 +3396,67 @@ fn property_op_locked(
 /// verb", …) for that log line only — the caller-facing body is the SAME
 /// fixed string on every call site, so no context text can leak into it by
 /// accident.
-pub(crate) fn store_error_problem(context: &str, detail: &str, route: &str) -> Response {
+pub(crate) fn store_error_problem(context: &str, detail: &str, retry: Retry, route: &str) -> Response {
     let route_esc = crate::egress::escape_field(route);
     let detail_esc = crate::egress::escape_for_audit(detail);
     tracing::error!(
         target: crate::telemetry::facade::TARGET_MGMT,
         "the durable store refused to {context} for '{route_esc}': {detail_esc}"
     );
-    problem(
-        StatusCode::SERVICE_UNAVAILABLE,
-        "unavailable",
-        "the durable store refused the write (see server log)".into(),
-        route,
-    )
+    unavailable_problem("the durable store refused the write (see server log)".into(), retry, route)
 }
 
-/// Policy gate: None to proceed, or a ready 401/403 response.
+/// Policy gate: None to proceed, or a ready 401/403 response, or a 503 where the policy could not be decided.
 #[allow(clippy::result_large_err)]
-fn deny(
-    state: &Arc<AppState>,
-    policy: &Policy,
-    action: policy::Action,
-    p: &Principal,
-    route: &str,
-) -> Option<Response> {
+fn deny(state: &AppState, policy: &Policy, action: policy::Action, p: &Principal, route: &str) -> Option<Response> {
     let readers_resolver = crate::executors::ExecutorReaders(state.exec.as_ref());
-    if policy.allows(action, p, &readers_resolver) {
+    match policy.allows(action, p, &readers_resolver) {
+        policy::Decision::Admits => None,
+        policy::Decision::Unknown => {
+            Some(unavailable_problem(crate::wasm_exec::UNDECIDED_DETAIL.into(), Retry::Invited, route))
+        }
+        policy::Decision::Refuses if p.is_anonymous() => {
+            Some(problem(StatusCode::UNAUTHORIZED, "unauthorized", "authentication required".into(), route))
+        }
+        policy::Decision::Refuses => {
+            Some(problem(StatusCode::FORBIDDEN, "forbidden", format!("may not access '{route}'"), route))
+        }
+    }
+}
+
+/// Why `route`'s code is its owner's alone to change, or `None` when a `write` grantee may change it too
+/// ([`crate::wasm_exec::owner_only_reasons`]).
+fn owner_only_code(exec: &dyn crate::executors::Executor, route: &str) -> Option<&'static str> {
+    let info = exec.verb_info(route);
+    let info = info.as_ref();
+    crate::wasm_exec::owner_only_reasons(
+        route_is_lifecycle_hook(route),
+        info.is_some_and(|i| i.runs_as_owner),
+        info.is_some_and(|i| i.http.as_ref().is_some_and(|h| h.verify.is_some())),
+        info.is_some_and(|i| i.invoker_grant),
+    )
+    .first()
+    .copied()
+}
+
+/// Why `principal` may not replace or roll back `route`'s code: its `write` policy, then the owner-only rules.
+/// `act` names the change in the refusal. [`may_replace_code`] answers from this too, so the two cannot drift.
+#[allow(clippy::result_large_err)]
+fn code_write_refusal(
+    state: &AppState,
+    policy: &Policy,
+    principal: &Principal,
+    route: &str,
+    act: &str,
+) -> Option<Response> {
+    if let Some(r) = deny(state, policy, policy::Action::Write, principal, route) {
+        return Some(r);
+    }
+    if crate::policy::Subject::Owner.matches(principal, &policy.owner) {
         return None;
     }
-    Some(if p.is_anonymous() {
-        problem(StatusCode::UNAUTHORIZED, "unauthorized", "authentication required".into(), route)
-    } else {
-        problem(
-            StatusCode::FORBIDDEN,
-            "forbidden",
-            format!("may not access '{route}'"),
-            route,
-        )
-    })
+    let why = owner_only_code(state.exec.as_ref(), route)?;
+    Some(problem(StatusCode::FORBIDDEN, "forbidden", format!("'{route}' {why}; only the owner may {act}"), route))
 }
 
 /// OPTIONS: report the methods supported at a verb or verb-property path.
@@ -3174,12 +3467,7 @@ pub(crate) fn options_for(state: &Arc<AppState>, route: &str, property: Option<&
         }
         _ => match verb_allowed_methods(state, route, property) {
             Some(methods) => options_response(&methods),
-            None => problem(
-                StatusCode::NOT_FOUND,
-                "not-found",
-                format!("no verb deployed at '{route}'"),
-                route,
-            ),
+            None => problem(StatusCode::NOT_FOUND, "not-found", format!("no verb deployed at '{route}'"), route),
         },
     }
 }
@@ -3187,15 +3475,16 @@ pub(crate) fn options_for(state: &Arc<AppState>, route: &str, property: Option<&
 /// The methods a verb-property path supports; `None` for an unknown property.
 fn verb_property_methods(property: &str) -> Option<Vec<&'static str>> {
     Some(match property {
-        "code" => vec!["GET", "PUT", "DELETE", "OPTIONS"],
-        "policy" => vec!["GET", "PUT", "OPTIONS"],
-        "meta" => vec!["GET", "OPTIONS"],
+        // `HEAD` rides each `GET` (dispatch maps it before the handler), so it is listed wherever `GET` is (ADR-0206).
+        "code" => vec!["GET", "HEAD", "PUT", "DELETE", "OPTIONS"],
+        "policy" => vec!["GET", "HEAD", "PUT", "OPTIONS"],
+        "meta" => vec!["GET", "HEAD", "OPTIONS"],
         // MOD-E4: `props` (declared data properties) is a GET/PUT property like the
         // others; OPTIONS must discover it rather than 404 while PUT/GET succeed.
-        "props" => vec!["GET", "PUT", "OPTIONS"],
+        "props" => vec!["GET", "HEAD", "PUT", "OPTIONS"],
         // ADR-0089: `history` is read-only; `rollback` is POST-only (an action,
         // not a representation with GET/PUT/DELETE verbs).
-        "history" => vec!["GET", "OPTIONS"],
+        "history" => vec!["GET", "HEAD", "OPTIONS"],
         "rollback" => vec!["POST", "OPTIONS"],
         _ => return None,
     })
@@ -3211,7 +3500,11 @@ pub(crate) fn verb_allowed_methods(
 ) -> Option<Vec<&'static str>> {
     match property {
         Some(p) => verb_property_methods(p),
-        None => state.exec.resolve_kind(route).map(|kind| vec![kind.method(), "OPTIONS"]),
+        // A function serves `HEAD` wherever it serves `GET`, as the properties above do.
+        None => state.exec.resolve_kind(route).map(|kind| match kind {
+            VerbKind::Function => vec!["GET", "HEAD", "OPTIONS"],
+            VerbKind::Action => vec!["POST", "OPTIONS"],
+        }),
     }
 }
 
@@ -3282,11 +3575,7 @@ fn parse_action(v: &serde_json::Value, key: &str, default: &[Subject]) -> Result
         serde_json::Value::String(s) => vec![s.clone()],
         serde_json::Value::Array(a) => a
             .iter()
-            .map(|x| {
-                x.as_str()
-                    .map(String::from)
-                    .ok_or_else(|| format!("'{key}' matchers must be strings"))
-            })
+            .map(|x| x.as_str().map(String::from).ok_or_else(|| format!("'{key}' matchers must be strings")))
             .collect::<Result<_, _>>()?,
         _ => return Err(format!("'{key}' must be a matcher string or an array of matcher strings")),
     };
@@ -3294,10 +3583,7 @@ fn parse_action(v: &serde_json::Value, key: &str, default: &[Subject]) -> Result
         return Err(format!("'{key}' must list at least one matcher (an empty list denies everyone)"));
     }
     if tokens.len() > MAX_MATCHERS_PER_ACTION {
-        return Err(format!(
-            "'{key}' has {} matchers; the limit is {MAX_MATCHERS_PER_ACTION}",
-            tokens.len()
-        ));
+        return Err(format!("'{key}' has {} matchers; the limit is {MAX_MATCHERS_PER_ACTION}", tokens.len()));
     }
     if let Some(t) = tokens.iter().find(|t| t.len() > MAX_MATCHER_LEN) {
         return Err(format!("'{key}' matcher is {} bytes; the limit is {MAX_MATCHER_LEN}", t.len()));
@@ -3374,8 +3660,7 @@ const MAX_PROP_DEFAULT_BYTES: usize = 64 * 1024;
 /// Parse the body of a `PUT …/props`: a JSON object whose only member is `dataProperties`, the
 /// array of declarations (the Objects draft's wire shape). A bare array is refused, not read.
 pub(crate) fn parse_props_body(body: &[u8]) -> Result<Vec<store::PropertyDefRecord>, String> {
-    let v: serde_json::Value =
-        crate::strict_json::from_slice(body).map_err(|e| format!("invalid JSON: {e}"))?;
+    let v: serde_json::Value = crate::strict_json::from_slice(body).map_err(|e| format!("invalid JSON: {e}"))?;
     // #1206: an unknown member is refused, never silently dropped (`scop`, an `acl` action `manage`).
     // Checked on the raw JSON; the record structs stay lenient so stored records still load.
     let esc = |k: &str| k.chars().flat_map(char::escape_default).take(64).collect::<String>();
@@ -3385,25 +3670,49 @@ pub(crate) fn parse_props_body(body: &[u8]) -> Result<Vec<store::PropertyDefReco
         return Err(format!("unknown member '{}'; {SHAPE}", esc(k)));
     }
     let arr = match obj.get("dataProperties") {
-        Some(a) if a.is_array() => a.clone(),
+        Some(a) if a.is_array() => a,
         Some(_) => return Err(format!("dataProperties must be an array of declarations; {SHAPE}")),
         None => return Err(format!("missing dataProperties; {SHAPE}")),
     };
-    for d in arr.as_array().into_iter().flatten().filter_map(|d| d.as_object()) {
+    let cap = crate::strict_json::MAX_DECLARATION_PARSED_BYTES;
+    if crate::strict_json::parsed_size(arr) > cap {
+        return Err(format!(
+            "dataProperties would take more than {cap} bytes (2 MiB) once parsed, the limit for one verb's declarations"
+        ));
+    }
+    for d in arr.as_array().into_iter().flatten() {
+        // serde also reads a record from an array, by position, which would skip the member checks below.
+        let Some(d) = d.as_object() else {
+            return Err("a declaration in dataProperties must be an object, for example {\"name\": \"title\"}".into());
+        };
         let name = d.get("name").and_then(|n| n.as_str()).unwrap_or("");
         let name = esc(&name[..name.floor_char_boundary(MAX_PROP_NAME_BYTES)]);
-        if let Some(k) = d.keys().find(|k| !matches!(k.as_str(), "name" | "scope" | "final" | "type" | "default" | "inherit" | "acl")) {
+        if let Some(k) = d
+            .keys()
+            .find(|k| !matches!(k.as_str(), "name" | "scope" | "final" | "type" | "default" | "inherit" | "acl"))
+        {
             return Err(format!(
                 "property '{name}': unknown member '{}'; the members are name, scope, final, type, default, inherit and acl",
                 esc(k)
             ));
         }
-        if let Some(k) = d.get("acl").and_then(|a| a.as_object()).and_then(|a| a.keys().find(|k| !matches!(k.as_str(), "read" | "write"))) {
-            return Err(format!("property '{name}': unknown acl member '{}'; the members are read and write", esc(k)));
+        if let Some(acl) = d.get("acl") {
+            let Some(acl) = acl.as_object() else {
+                return Err(format!("property '{name}': acl must be an object with the members read and write"));
+            };
+            if let Some(k) = acl.keys().find(|k| !matches!(k.as_str(), "read" | "write")) {
+                return Err(format!(
+                    "property '{name}': unknown acl member '{}'; the members are read and write",
+                    esc(k)
+                ));
+            }
         }
     }
-    let mut props: Vec<store::PropertyDefRecord> =
-        serde_json::from_value(arr).map_err(|e| format!("invalid data properties: {e}"))?;
+    let mut props: Vec<store::PropertyDefRecord> = serde_json::from_value(arr.clone()).map_err(|e| {
+        // serde quotes a value of the wrong type whole (escaped).
+        let e: String = e.to_string().chars().take(200).collect();
+        format!("invalid data properties: {e}")
+    })?;
     // #1134: bound what every discovery surface repeats; refuse, never truncate.
     if props.len() > MAX_DECLARED_PROPS {
         return Err(format!("props exceed {MAX_DECLARED_PROPS} declarations (got {})", props.len()));
@@ -3440,7 +3749,8 @@ pub(crate) fn parse_props_body(body: &[u8]) -> Result<Vec<store::PropertyDefReco
     // ADR-0136 D7: a `default` may be any JSON value but null, under the same number rule as a stored one.
     for p in &mut props {
         if let Some(d) = p.default.take() {
-            let d = crate::canonical_json::normalize_value(d).map_err(|e| format!("property '{}': default: {e}", p.name))?;
+            let d = crate::canonical_json::normalize_value(d)
+                .map_err(|e| format!("property '{}': default: {e}", p.name))?;
             let n = store::value_size(&d);
             if n > MAX_PROP_DEFAULT_BYTES {
                 return Err(format!("property '{}': default exceeds {MAX_PROP_DEFAULT_BYTES} bytes (got {n})", p.name));
@@ -3456,10 +3766,7 @@ pub(crate) fn parse_props_body(body: &[u8]) -> Result<Vec<store::PropertyDefReco
         // `$`-prefixed names are reserved (ADR-0111 / restact#254 F5): a declared `final`
         // `$owner` would make the owner's own restatement of it a 409.
         if crate::wasm_exec::props::is_reserved_property(&p.name) {
-            return Err(format!(
-                "property '{}' is reserved: names beginning '$' or '@' cannot be declared",
-                p.name
-            ));
+            return Err(format!("property '{}' is reserved: names beginning '$' or '@' cannot be declared", p.name));
         }
         if p.inherit && p.scope == "shared" {
             return Err(format!(
@@ -3502,7 +3809,7 @@ fn parse_rollback_body(body: &[u8]) -> Result<RollbackTarget, String> {
 /// triple + `owner` + `deployedBy` + both timestamp stamps + the entries
 /// array. Every `Option` field is honest-absent — the KEY is omitted, never
 /// present as `null` (the house convention this plane already follows, e.g.
-/// `verb_descriptor_json_inner`'s `if let Some(produces) = … { desc["produces"]
+/// `verb_descriptor_json`'s `if let Some(produces) = … { desc["produces"]
 /// = … }` — `serde_json::json!` on a bare `Option<T>` would instead render
 /// `null`, which is why the optional fields below are inserted conditionally
 /// rather than passed straight into the `json!` literal).
@@ -3535,6 +3842,120 @@ fn deployment_history_json(rec: &store::DeploymentRecord) -> serde_json::Value {
     v
 }
 
+/// Whether this caller's own `GET` of a property of the verb at `route` would be admitted: only then is
+/// the route named to them (ADR-0220). A delegation never narrows a `GET`.
+fn may_read_verb(state: &AppState, principal: &Principal, policy: &Policy, route: &str) -> bool {
+    crate::sub_tokens::deny_unscoped(principal, route)
+        .or_else(|| deny(state, policy, policy::Action::Read, principal, route))
+        .is_none()
+}
+
+/// The most entries `propertyOverlaps` holds.
+const MAX_LISTED_OVERLAPS: usize = 256;
+
+/// The `propertyOverlaps` member of `:verb/history`: the first [`MAX_LISTED_OVERLAPS`] entries by name,
+/// kind and route, and whether any were left out. The entries whose route the caller is not told come
+/// last in their name and kind, as one.
+fn listed_property_overlaps(
+    state: &AppState,
+    principal: &Principal,
+    rec: &store::DeploymentRecord,
+) -> std::io::Result<(Vec<serde_json::Value>, bool)> {
+    let mut readable = std::collections::HashMap::new();
+    // Ordered, and cut back to the cap as it grows, so it never holds more than one entry past it.
+    let mut first = std::collections::BTreeSet::new();
+    let mut truncated = false;
+    state.exec.visit_property_overlaps(rec, &mut |o| {
+        let shown =
+            *readable.entry(o.route.clone()).or_insert_with(|| may_read_verb(state, principal, &o.policy, &o.route));
+        first.insert((o.name, o.kind, !shown, shown.then_some(o.route)));
+        if first.len() > MAX_LISTED_OVERLAPS {
+            first.pop_last();
+            truncated = true;
+        }
+    })?;
+    let entries = first.into_iter().map(|(name, kind, _, route)| {
+        let mut v = serde_json::json!({ "name": name, "kind": kind.as_str() });
+        if let Some(route) = route {
+            v["route"] = (*route).into();
+        }
+        v
+    });
+    Ok((entries.collect(), truncated))
+}
+
+/// The most bytes of names and of routes a refused `props` write's `detail` lists before counting the rest.
+const REFUSAL_NAMES_BYTES: usize = 4096;
+const REFUSAL_ROUTES_BYTES: usize = 1024;
+
+/// `items` joined by commas up to `budget` bytes, the rest counted. The first is always shown.
+fn bounded_list(items: impl Iterator<Item = String>, budget: usize) -> String {
+    let (mut out, mut more) = (String::new(), 0usize);
+    for item in items {
+        if more > 0 || (!out.is_empty() && out.len() + item.len() > budget) {
+            more += 1;
+            continue;
+        }
+        if !out.is_empty() {
+            out.push_str(", ");
+        }
+        out.push_str(&item);
+    }
+    if more > 0 {
+        out.push_str(&format!(" and {more} more"));
+    }
+    out
+}
+
+/// Why a `props` write was refused: every refused name, and the other verbs the caller may read.
+fn props_refusal_detail(state: &AppState, principal: &Principal, refused: &[RefusedName]) -> String {
+    let names = refused.iter().map(|r| {
+        let shared = if r.shared { " (declared `shared`)" } else { "" };
+        format!("'{}'{shared}", r.name)
+    });
+    let mut detail = format!(
+        "nothing was stored: a rule of the owner of an object above, or another rule of the same name, already \
+         covers {}",
+        bounded_list(names, REFUSAL_NAMES_BYTES)
+    );
+    let others: std::collections::BTreeMap<&str, &Policy> =
+        refused.iter().flat_map(|r| &r.covered_by).map(|o| (&*o.route, &*o.policy)).collect();
+    let readable = others
+        .into_iter()
+        .filter(|(route, policy)| may_read_verb(state, principal, policy, route))
+        .map(|(route, _)| route.to_string());
+    let routes = bounded_list(readable, REFUSAL_ROUTES_BYTES);
+    if !routes.is_empty() {
+        detail.push_str(&format!("; declared by {routes}"));
+    }
+    detail
+}
+
+/// The most routes and names one overlap line lists before counting the rest.
+const LOGGED_OVERLAP_ROUTES: usize = 8;
+const LOGGED_OVERLAP_NAMES: usize = 16;
+
+/// The operator's one line for a stored `props` write whose rules overlap other verbs'.
+fn log_property_overlap(route: &str, overlaps: &[DeclarationOverlap]) {
+    let first = |all: std::collections::BTreeSet<&str>, most: usize| {
+        let more = all.len().saturating_sub(most);
+        let mut line = all.into_iter().take(most).collect::<Vec<_>>().join(",");
+        if more > 0 {
+            line.push_str(&format!(",+{more}"));
+        }
+        line
+    };
+    let others = first(overlaps.iter().map(|o| &*o.route).collect(), LOGGED_OVERLAP_ROUTES);
+    let names = first(overlaps.iter().map(|o| o.name.as_str()).collect(), LOGGED_OVERLAP_NAMES);
+    let route_esc = crate::egress::escape_field(&crate::registry::canonical_route(route)).into_owned();
+    let others_esc = crate::egress::escape_field(&others);
+    let names_esc = crate::egress::escape_for_audit(&names);
+    tracing::warn!(
+        target: crate::telemetry::facade::TARGET_MGMT,
+        "property-overlap: route={route_esc} others={others_esc} properties={names_esc}"
+    );
+}
+
 /// One `history[]` entry of the `GET :verb/history` response — see
 /// `deployment_history_json`'s doc comment for the omit-vs-null convention.
 fn history_entry_json(e: &store::DeploymentHistoryEntry) -> serde_json::Value {
@@ -3563,7 +3984,60 @@ fn history_entry_json(e: &store::DeploymentHistoryEntry) -> serde_json::Value {
 
 #[cfg(test)]
 mod parse_props_tests {
-    use super::parse_props_body;
+    use super::{decode_schema_param, parse_props_body};
+
+    const KEY: &str = "$serde_json::private::RawValue";
+
+    /// The member name serde_json reserves is refused in a declared default and in a verb schema, both of which
+    /// are stored in the deployment record and read back as a `Value`.
+    #[test]
+    fn the_raw_value_member_name_is_refused_in_a_default_and_in_a_schema() {
+        let body = format!(r#"{{"dataProperties":[{{"name":"p","default":{{"q":{{"{KEY}":"x"}}}}}}]}}"#);
+        let err = parse_props_body(body.as_bytes()).expect_err("a default holding the name");
+        assert!(err.contains(KEY), "{err}");
+        for name in ["input_schema", "output_schema"] {
+            let schema = format!(r#"{{"type":"object","properties":{{"{KEY}":{{"type":"string"}}}}}}"#);
+            let enc: String = schema
+                .bytes()
+                .map(|b| if b.is_ascii_alphanumeric() { (b as char).to_string() } else { format!("%{b:02X}") })
+                .collect();
+            let err = decode_schema_param(Some(&format!("{name}={enc}")), name).expect_err("a schema holding the name");
+            assert!(err.contains(KEY), "{name}: {err}");
+            let dup = r#"{"type":"object","properties":{"a":{"type":"string"},"a":{"type":"number"}}}"#;
+            let enc: String = dup
+                .bytes()
+                .map(|b| if b.is_ascii_alphanumeric() { (b as char).to_string() } else { format!("%{b:02X}") })
+                .collect();
+            let err = decode_schema_param(Some(&format!("{name}={enc}")), name)
+                .expect_err("a schema repeating a member name");
+            assert!(err.contains("duplicate member name"), "{name}: {err}");
+            let ok = r#"{"type":"object","properties":{"a":{"type":"string"}}}"#;
+            let enc: String = ok
+                .bytes()
+                .map(|b| if b.is_ascii_alphanumeric() { (b as char).to_string() } else { format!("%{b:02X}") })
+                .collect();
+            assert!(decode_schema_param(Some(&format!("{name}={enc}")), name).expect("control").is_some(), "{name}");
+        }
+    }
+
+    /// A schema number is reflected as the binary64 an I-JSON reader gets (restact#265): the host
+    /// parses a long significand without a one-ULP drift.
+    #[test]
+    fn a_schema_number_is_parsed_exactly_to_binary64() {
+        for (text, want) in [
+            ("3.4028234663852886e38", 3.4028234663852886e38_f64),
+            ("1e300", 1e300_f64),
+            ("0.1", 0.1_f64),
+            ("2.2250738585072011e-308", 2.225_073_858_507_201e-308_f64),
+            ("9007199254740993", 9007199254740992.0_f64),
+        ] {
+            let raw: String = format!(r#"{{"maximum":{text}}}"#).bytes().map(|b| format!("%{b:02X}")).collect();
+            let v = decode_schema_param(Some(&format!("input_schema={raw}")), "input_schema")
+                .expect("accepted")
+                .expect("declared");
+            assert_eq!(v["maximum"].as_f64(), Some(want), "{text}");
+        }
+    }
 
     /// restact#254 F5: a `$`-prefixed name is reserved, never a declarable property. Declaring a
     /// `final` `$owner` would make the owner's own restatement of it a 409.
@@ -3603,9 +4077,78 @@ mod parse_props_tests {
         assert_eq!(parse_props_body(br#"{"dataProperties":[{"name":"x"}]}"#).expect("one").len(), 1);
     }
 
+    /// The record structs derive `Deserialize`, which also reads a struct from an array by position, so
+    /// a declaration or `acl` that is not an object has to be refused on the raw JSON.
+    #[test]
+    fn an_array_in_place_of_an_object_is_refused() {
+        for (body, named) in [
+            (r#"{"dataProperties":[{"name":"p","acl":[["sub:alice"],["sub:alice"]]}]}"#, true),
+            (r#"{"dataProperties":[{"name":"p","acl":[]}]}"#, true),
+            (r#"{"dataProperties":[["q","instance",true]]}"#, false),
+            (r#"{"dataProperties":[{"name":"ok"},["q"]]}"#, false),
+        ] {
+            let err = parse_props_body(body.as_bytes()).expect_err(body);
+            assert!(err.contains("object"), "{body}: say an object is expected: {err}");
+            if named {
+                assert!(err.contains("property 'p'") && err.contains("acl"), "{body}: {err}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_scalar_in_place_of_an_object_is_refused_naming_the_shape() {
+        for decl in [r#""x""#, "1", "true", "null"] {
+            let body = format!(r#"{{"dataProperties":[{decl}]}}"#);
+            let err = parse_props_body(body.as_bytes()).expect_err(&body);
+            assert!(err.contains("object"), "{body}: say an object is expected: {err}");
+        }
+        for acl in [r#""public""#, "1", "true", "null"] {
+            let body = format!(r#"{{"dataProperties":[{{"name":"p","acl":{acl}}}]}}"#);
+            let err = parse_props_body(body.as_bytes()).expect_err(&body);
+            assert!(err.contains("property 'p'") && err.contains("acl") && err.contains("object"), "{body}: {err}");
+        }
+    }
+
+    /// serde quotes a value of the wrong type whole, so the detail is cut.
+    #[test]
+    fn a_value_of_the_wrong_type_is_not_echoed_whole() {
+        for member in ["final", "inherit"] {
+            let body = format!(r#"{{"dataProperties":[{{"name":"p","{member}":"\n{}"}}]}}"#, "x".repeat(100_000));
+            let err = parse_props_body(body.as_bytes()).expect_err(member);
+            assert!(err.starts_with("invalid data properties: ") && err.len() < 300, "[{member}] {} bytes", err.len());
+            assert!(!err.contains(char::is_control), "[{member}] a control character is escaped");
+        }
+    }
+
+    /// The name is the caller's text, so the refusal echoes it escaped and cut.
+    #[test]
+    fn a_non_object_acl_refusal_escapes_and_cuts_the_name() {
+        let body = format!(r#"{{"dataProperties":[{{"name":"a\n\t{}","acl":[]}}]}}"#, "x".repeat(200));
+        let err = parse_props_body(body.as_bytes()).expect_err("an array acl");
+        assert!(err.contains(r"property 'a\n\t"), "{err}");
+        assert!(!err.contains(char::is_control), "{err:?}");
+        assert!(!err.contains(&"x".repeat(65)) && err.len() < 300, "the name is not cut: {} bytes", err.len());
+    }
+
+    #[test]
+    fn the_object_forms_of_a_declaration_and_its_acl_parse() {
+        let got = parse_props_body(
+            br#"{"dataProperties":[{"name":"a"},{"name":"b","acl":{}},{"name":"c","acl":{"read":["sub:alice"]}},{"name":"d","final":true,"default":[1,[2]],"acl":{"read":[],"write":["owner"]}}]}"#,
+        )
+        .expect("object forms");
+        assert_eq!(got.len(), 4);
+        for p in &got[..2] {
+            assert!(p.acl.read.is_empty() && p.acl.write.is_empty(), "{}", p.name);
+        }
+        assert_eq!(got[2].acl.read, ["sub:alice"]);
+        assert_eq!(got[3].acl.write, ["owner"]);
+        assert_eq!(got[3].default, Some(serde_json::json!([1, [2]])));
+    }
+
     #[test]
     fn ordinary_names_still_parse() {
-        let got = parse_props_body(br#"{"dataProperties":[{"name":"count","scope":"shared"},{"name":"a$b"}]}"#).expect("parse");
+        let got = parse_props_body(br#"{"dataProperties":[{"name":"count","scope":"shared"},{"name":"a$b"}]}"#)
+            .expect("parse");
         assert_eq!(got.len(), 2);
     }
 }
@@ -3613,8 +4156,8 @@ mod parse_props_tests {
 #[cfg(test)]
 mod store_error_tests {
     use super::*;
-    use crate::tests::http_tests::mk_state;
     use crate::telemetry::test_capture::CaptureLayer;
+    use crate::tests::http_tests::mk_state;
     use crate::wasm_exec::WasmtimeExecutor;
     use axum::http::HeaderMap;
     use std::fs;
@@ -3663,15 +4206,13 @@ mod store_error_tests {
             Arc::new(crate::store::FsStore::open(dir.path()).expect("open FsStore"));
         let exec = WasmtimeExecutor::new(store).expect("executor");
         exec.deploy("thing:poke", &tiny_component(), deploy_opts()).expect("deploy");
-        let state =
-            mk_state(Arc::new(exec) as Arc<dyn crate::executors::Executor>, None, Default::default());
+        let state = mk_state(Arc::new(exec) as Arc<dyn crate::executors::Executor>, None, Default::default());
 
         let manifest_path = dir.path().join("deployments.json");
         fs::write(&manifest_path, "not json at all").expect("corrupt the manifest");
 
         let layer = CaptureLayer::new();
-        let _guard =
-            tracing::subscriber::set_default(tracing_subscriber::registry().with(layer.clone()));
+        let _guard = tracing::subscriber::set_default(tracing_subscriber::registry().with(layer.clone()));
 
         let resp = property_op(
             &state,
@@ -3799,8 +4340,10 @@ mod root_scope_predicate_tests {
     /// subject, and is absent on a host with no authentication.
     #[test]
     fn the_boot_line_counts_operators_only_where_authentication_applies() {
-        let list = |toks: &[&str]| crate::policy::parse_subjects(&toks.iter().map(|t| t.to_string()).collect::<Vec<_>>());
-        let line = root_scope_operator_line(&list(&["sub:ops", "sub:anonymous", "role:admin", "public"]), true).expect("line");
+        let list =
+            |toks: &[&str]| crate::policy::parse_subjects(&toks.iter().map(|t| t.to_string()).collect::<Vec<_>>());
+        let line =
+            root_scope_operator_line(&list(&["sub:ops", "sub:anonymous", "role:admin", "public"]), true).expect("line");
         assert_eq!(
             line,
             "root-scope operators: 1 (the sub: entries of RESTACT_ADMIN_RESET); 3 other entries admit /admin/reset only"
@@ -3830,14 +4373,22 @@ mod skipped_prepare_tests {
 }
 
 #[cfg(test)]
-mod call_entry_tests {
-    use super::canonical_call_entry;
+mod large_source_scale_tests {
+    use super::*;
 
-    /// A pattern written in the alias spelling, `*/:x`, is the pattern `*:x`; the concrete rows are guards.
+    const JS: Option<&str> = Some("text/javascript");
+    const DEFAULT: u64 = crate::wasm_exec::DEFAULT_VERB_FUEL;
+
+    /// The size line holds at the default fuel and shrinks in proportion under a lower operator ceiling.
     #[test]
-    fn call_entries_join_the_verb_alias() {
-        for (raw, want) in [("a/:x", "a:x"), ("/a/b/:x", "a/b:x"), ("*/:x", "*:x"), ("*:x", "*:x"), ("a:x", "a:x"), ("x", "x")] {
-            assert_eq!(canonical_call_entry(raw), want, "{raw:?}");
-        }
+    fn the_size_line_scales_with_the_effective_default_fuel() {
+        assert!(large_source_warning(JS, LARGE_JS_SOURCE_BYTES, None, DEFAULT).is_none());
+        let at_default = large_source_warning(JS, LARGE_JS_SOURCE_BYTES + 1, None, DEFAULT).expect("warns");
+        assert!(at_default.contains("200000000"), "{at_default}");
+        let half = DEFAULT / 2;
+        assert!(large_source_warning(JS, LARGE_JS_SOURCE_BYTES / 2, None, half).is_none());
+        let w = large_source_warning(JS, LARGE_JS_SOURCE_BYTES / 2 + 1, None, half).expect("warns at half");
+        assert!(w.contains(&format!("over {} bytes", LARGE_JS_SOURCE_BYTES / 2)) && w.contains("100000000"), "{w}");
+        assert!(large_source_warning(JS, usize::MAX, Some(0), half).is_none(), "an explicit fuel= (zero too) is quiet");
     }
 }

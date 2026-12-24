@@ -28,9 +28,9 @@ use crate::compile_child::ChildConfig;
 use crate::executors::Executor;
 use crate::process_exec::ProcessExecutor;
 use crate::store::{fs_store_root, FsStore, Store};
-use crate::tests::fault_store_tests::FaultStore;
 use crate::tests::compile_deploy_tests::{read_lines, script, wat_unique};
 use crate::tests::compile_lazy_tests::stub_exe;
+use crate::tests::fault_store_tests::FaultStore;
 use crate::wasm_exec::{VerbKind, WasmtimeExecutor};
 
 const STORED_DETAIL: &str = "the stored component could not be compiled within this host's compile limits";
@@ -87,7 +87,9 @@ struct Rig {
 
 fn cache_cfg(dir: &Path) -> CompileCacheConfig {
     let root = dir.join("cc").to_string_lossy().into_owned();
-    CompileCacheConfig::resolve(move |k| (k == "RESTACT_COMPILE_CACHE_DIR").then(|| root.clone())).expect("not fatal").expect("enabled")
+    CompileCacheConfig::resolve(move |k| (k == "RESTACT_COMPILE_CACHE_DIR").then(|| root.clone()))
+        .expect("not fatal")
+        .expect("enabled")
 }
 
 impl Rig {
@@ -96,15 +98,20 @@ impl Rig {
     }
 
     fn build(slots: usize, cache: bool, ceiling: Option<u64>) -> Rig {
-        Rig::build_over(slots, cache, ceiling, false)
+        Rig::build_over(slots, cache, ceiling, false, 2)
+    }
+
+    /// A parent whose compile CPU limit is `cpu_seconds`.
+    fn with_cpu(cpu_seconds: u32) -> Rig {
+        Rig::build_over(1, true, None, false, cpu_seconds)
     }
 
     /// The parent's executor reads blobs through a [`FaultStore`] over the real one.
     fn faulty() -> Rig {
-        Rig::build_over(1, true, None, true)
+        Rig::build_over(1, true, None, true, 2)
     }
 
-    fn build_over(slots: usize, cache: bool, ceiling: Option<u64>, faulty: bool) -> Rig {
+    fn build_over(slots: usize, cache: bool, ceiling: Option<u64>, faulty: bool, cpu_seconds: u32) -> Rig {
         let dir = tempfile::tempdir().unwrap();
         let child_dir = tempfile::tempdir().unwrap();
         let out = dir.path().join("out");
@@ -116,12 +123,16 @@ impl Rig {
             None => store.clone(),
         };
         let mut inner = WasmtimeExecutor::new_with_compile_cache(seen, cache.then(|| cache_cfg(dir.path()))).unwrap();
-        let child = ChildConfig::new(stub_exe(child_dir.path())).memory_mb(128).cpu_seconds(2).deadline(Duration::from_secs(120));
+        let child = ChildConfig::new(stub_exe(child_dir.path()))
+            .memory_mb(128)
+            .cpu_seconds(cpu_seconds)
+            .deadline(Duration::from_secs(120));
         inner.set_compile_mode(crate::compile_child::CompileMode::Child(child));
-        inner.set_compile_scheduler(crate::compile_cache::sched::Scheduler::new(slots, 2));
+        inner.set_compile_scheduler(crate::compile_cache::sched::Scheduler::new(slots, cpu_seconds));
         if let Some(c) = ceiling {
             inner.set_charge_ceiling(c);
         }
+        crate::tests::test_support::register_stub_route(&inner, "any:thing");
         let mut pe = ProcessExecutor::new(inner, Some(dir.path().to_str().unwrap().to_string())).unwrap();
         pe.set_confinement(None);
         let worker = dir.path().join("worker.py");
@@ -154,7 +165,7 @@ impl Rig {
     }
 
     fn query(&self, id: usize, sha: &str) -> Value {
-        json!({"id": id, "kind": "artifact", "sha": sha, "fp": self.fp_hex()})
+        json!({"id": id, "kind": "artifact", "sha": sha, "fp": self.fp_hex(), "left_ms": 60_000})
     }
 
     fn scenario(&self, steps: Vec<Value>) {
@@ -204,7 +215,8 @@ impl Rig {
 
     /// The K_b the request frame handed the worker.
     fn boot_key(&self) -> Vec<u8> {
-        let b64 = self.request()["artifact_key_b64"].as_str().expect("the request carries `artifact_key_b64`").to_string();
+        let b64 =
+            self.request()["artifact_key_b64"].as_str().expect("the request carries `artifact_key_b64`").to_string();
         base64::engine::general_purpose::STANDARD.decode(b64).unwrap()
     }
 }
@@ -215,7 +227,6 @@ fn is_failed(a: &Value) -> bool {
 
 // ------------------------------------------------------------------------------------------ K_b on the wire
 
-#[test]
 fn the_request_hands_the_worker_the_boot_key_and_never_the_cache_key() {
     let r = Rig::new(1);
     r.scenario(vec![]);
@@ -236,7 +247,6 @@ fn the_request_hands_the_worker_the_boot_key_and_never_the_cache_key() {
     assert_eq!(r.boot_key(), first, "K_b is drawn once per boot");
 }
 
-#[test]
 fn the_request_carries_the_artifact_answer_cap() {
     let r = Rig::new(1);
     r.scenario(vec![]);
@@ -249,7 +259,6 @@ fn the_request_carries_the_artifact_answer_cap() {
     assert_eq!(cap, want, "the cap is max entry + entry overhead + answer head");
 }
 
-#[test]
 fn without_a_compile_cache_a_worker_is_handed_no_boot_key() {
     let r = Rig::build(1, false, None);
     r.scenario(vec![]);
@@ -261,7 +270,6 @@ fn without_a_compile_cache_a_worker_is_handed_no_boot_key() {
 
 // ------------------------------------------------------------------------------------------ hit and miss
 
-#[test]
 fn an_artifact_ask_is_answered_with_boot_key_bytes_the_worker_can_open() {
     let r = Rig::new(2);
     let bytes = wat_unique(300);
@@ -275,7 +283,11 @@ fn an_artifact_ask_is_answered_with_boot_key_bytes_the_worker_can_open() {
         assert_eq!(ans["fields"]["outcome"], json!("entry"), "ask {i}: {ans}");
         assert!(ans["tail_len"].as_u64().unwrap() > 0, "ask {i} carries the entry as its tail: {ans}");
         let entry = r.tail(i + 1);
-        assert_eq!(r.opens(&r.boot_key(), &bytes, &entry), Ok(()), "ask {i}: the entry opens under the K_b the request carried");
+        assert_eq!(
+            r.opens(&r.boot_key(), &bytes, &entry),
+            Ok(()),
+            "ask {i}: the entry opens under the K_b the request carried"
+        );
         assert_eq!(r.opens(&r.k(), &bytes, &entry), Err(Error::Tag), "ask {i}: and never under K");
     }
     assert_eq!(r.spawned(), 1, "one compile for two asks: the second is a hit");
@@ -285,7 +297,6 @@ fn an_artifact_ask_is_answered_with_boot_key_bytes_the_worker_can_open() {
 
 // ------------------------------------------------------------------------------------------ protocol faults
 
-#[test]
 fn a_malformed_query_is_a_protocol_fault_decided_before_any_compile() {
     let r = Rig::new(1);
     let bytes = wat_unique(301);
@@ -293,7 +304,7 @@ fn a_malformed_query_is_a_protocol_fault_decided_before_any_compile() {
     let good_fp = r.fp_hex();
     let mut wrong_fp = good_fp.clone();
     wrong_fp.replace_range(..1, if good_fp.starts_with('0') { "1" } else { "0" });
-    let q = |sha: Value, fp: Value| json!({"kind": "artifact", "sha": sha, "fp": fp});
+    let q = |sha: Value, fp: Value| json!({"kind": "artifact", "sha": sha, "fp": fp, "left_ms": 60_000});
     let bad = vec![
         ("a 63-digit sha", q(json!(&sha[..63]), json!(good_fp))),
         ("a 65-digit sha", q(json!(format!("{sha}0")), json!(good_fp))),
@@ -301,17 +312,22 @@ fn a_malformed_query_is_a_protocol_fault_decided_before_any_compile() {
         ("a non-hex sha", q(json!("g".repeat(64)), json!(good_fp))),
         ("an empty sha", q(json!(""), json!(good_fp))),
         ("a numeric sha", q(json!(7), json!(good_fp))),
-        ("no sha", json!({"kind": "artifact", "fp": good_fp})),
-        ("no fp", json!({"kind": "artifact", "sha": sha})),
+        ("no sha", json!({"kind": "artifact", "fp": good_fp, "left_ms": 60_000})),
+        ("no fp", json!({"kind": "artifact", "sha": sha, "left_ms": 60_000})),
         ("a numeric fp", q(json!(&sha), json!(7))),
         ("a short fp", q(json!(&sha), json!(&good_fp[..16]))),
         ("a fp that is not the parent's", q(json!(&sha), json!(wrong_fp))),
     ];
     let n = bad.len();
-    r.sends(bad.into_iter().enumerate().map(|(i, (_, mut q))| {
-        q["id"] = json!(i + 1);
-        q
-    }).collect());
+    r.sends(
+        bad.into_iter()
+            .enumerate()
+            .map(|(i, (_, mut q))| {
+                q["id"] = json!(i + 1);
+                q
+            })
+            .collect(),
+    );
     r.invoke("alice").expect("a fault is an answer, the exchange goes on");
     let a = r.answers();
     assert_eq!(a.len(), n, "every query was answered: {a:?}");
@@ -324,7 +340,100 @@ fn a_malformed_query_is_a_protocol_fault_decided_before_any_compile() {
     assert!(!r.entry_path(&sha).exists(), "and none stored an entry");
 }
 
-#[test]
+fn a_query_without_a_well_formed_left_ms_is_a_protocol_fault() {
+    let r = Rig::new(1);
+    let sha = r.blob(&wat_unique(303));
+    let bad = [
+        ("missing", None),
+        ("a string", Some(json!("60000"))),
+        ("negative", Some(json!(-1))),
+        ("fractional", Some(json!(1.5))),
+        ("null", Some(Value::Null)),
+    ];
+    let queries = bad
+        .iter()
+        .enumerate()
+        .map(|(i, (_, left))| {
+            let mut q = r.query(i + 1, &sha);
+            match left {
+                Some(v) => q["left_ms"] = v.clone(),
+                None => {
+                    q.as_object_mut().unwrap().remove("left_ms");
+                }
+            }
+            q
+        })
+        .collect();
+    r.sends(queries);
+    r.invoke("alice").expect("a fault is an answer, the exchange goes on");
+    let a = r.answers();
+    assert_eq!(a.len(), bad.len(), "every query was answered: {a:?}");
+    for ((what, _), ans) in bad.iter().zip(&a) {
+        assert_eq!(ans["fields"]["ok"], json!(false), "left_ms {what} is a protocol fault: {ans}");
+        assert_eq!(ans["fields"]["code"], json!("internal"), "left_ms {what}: {ans}");
+    }
+    assert_eq!(r.spawned(), 0, "no fault reached the compile child");
+}
+
+/// Holds the parent's one slot, lets the fake worker ask, and returns how long the ask waited and its answer. A wait
+/// past `give_up` frees the slot, so a parent that waits too long still ends the cell.
+fn ask_with_the_slot_held(r: Rig, left_ms: u64, deadline: Option<Duration>, give_up: Duration) -> (Duration, Value) {
+    let sha = r.blob(&wat_unique(304));
+    let mut q = r.query(1, &sha);
+    q["left_ms"] = json!(left_ms);
+    r.sends(vec![q]);
+    let sched = r.pe.compile_scheduler().unwrap();
+    let rt = tokio::runtime::Builder::new_current_thread().enable_time().build().unwrap();
+    let mut lease = Some(rt.block_on(sched.acquire_lazy(None)).expect("the free slot"));
+    let r = Arc::new(r);
+    let run = {
+        let r = r.clone();
+        std::thread::spawn(move || {
+            let deadline = deadline.map(|d| Instant::now() + d);
+            crate::wasm_exec::with_request_deadline(deadline, || r.invoke("alice")).expect("the exchange completes")
+        })
+    };
+    let (mut first, mut last) = (None, None);
+    while !run.is_finished() {
+        if sched.priority_waiters() > 0 {
+            let now = Instant::now();
+            last = Some(now);
+            if now - *first.get_or_insert(now) > give_up {
+                lease.take();
+            }
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    run.join().unwrap();
+    let waited = match (first, last) {
+        (Some(a), Some(b)) => b - a,
+        _ => Duration::ZERO,
+    };
+    let mut answers = r.answers();
+    assert_eq!(answers.len(), 1, "{answers:?}");
+    (waited, answers.remove(0))
+}
+
+fn the_parent_waits_by_the_workers_time_left_when_it_is_the_smaller() {
+    let (waited, a) = ask_with_the_slot_held(Rig::with_cpu(30), 4_000, None, Duration::from_secs(10));
+    assert!(
+        waited >= Duration::from_millis(1500) && waited < Duration::from_millis(3500),
+        "about half of the worker's 4 s, got {waited:?}: {a}"
+    );
+    assert_eq!(a["fields"]["class"], json!("busy"), "{a}");
+}
+
+/// The parent's own deadline still bounds a worker that claims more time, without an overflow.
+fn the_parent_waits_by_its_own_deadline_when_it_is_the_smaller() {
+    let (waited, a) =
+        ask_with_the_slot_held(Rig::with_cpu(30), u64::MAX, Some(Duration::from_secs(8)), Duration::from_secs(20));
+    assert!(
+        waited >= Duration::from_secs(2) && waited < Duration::from_secs(8),
+        "about half of the parent's 8 s, got {waited:?}: {a}"
+    );
+    assert_eq!(a["fields"]["class"], json!("busy"), "{a}");
+}
+
 fn a_fingerprint_mismatch_fails_internal_and_logs_both_prints() {
     use tracing_subscriber::layer::SubscriberExt as _;
     let r = Rig::new(1);
@@ -337,7 +446,11 @@ fn a_fingerprint_mismatch_fails_internal_and_logs_both_prints() {
     let _g = tracing::subscriber::set_default(tracing_subscriber::registry().with(layer.clone()));
     r.invoke("alice").unwrap();
     let a = r.answers();
-    assert_eq!((a[0]["fields"]["ok"].clone(), a[0]["fields"]["code"].clone()), (json!(false), json!("internal")), "{a:?}");
+    assert_eq!(
+        (a[0]["fields"]["ok"].clone(), a[0]["fields"]["code"].clone()),
+        (json!(false), json!("internal")),
+        "{a:?}"
+    );
     let (mine, theirs8) = (r.fp.prefix(), &theirs[..16]);
     let logged = layer.events().into_iter().any(|e| {
         let all = e.fields.values().cloned().collect::<Vec<_>>().join(" ");
@@ -349,7 +462,6 @@ fn a_fingerprint_mismatch_fails_internal_and_logs_both_prints() {
 
 // ------------------------------------------------------------------------------------------ outcomes
 
-#[test]
 fn a_missing_blob_answers_missing_not_failed_and_compiles_nothing() {
     let r = Rig::new(1);
     let sha = crate::store::sha256_hex(&wat_unique(303));
@@ -357,14 +469,17 @@ fn a_missing_blob_answers_missing_not_failed_and_compiles_nothing() {
     r.invoke("alice").unwrap();
     let a = r.answers();
     assert_eq!(a.len(), 1, "{a:?}");
-    assert_eq!((a[0]["fields"]["ok"].clone(), a[0]["fields"]["outcome"].clone()), (json!(true), json!("missing")), "{a:?}");
+    assert_eq!(
+        (a[0]["fields"]["ok"].clone(), a[0]["fields"]["outcome"].clone()),
+        (json!(true), json!("missing")),
+        "{a:?}"
+    );
     assert_eq!(a[0]["tail_len"], json!(0));
     assert_eq!(r.spawned(), 0);
 }
 
 /// One cell per compile outcome that produces no component: ok:true, outcome failed, the class, the parent's own
 /// detail (naming no principal) and `retry_after`, no entry, no tail.
-#[test]
 fn a_failed_compile_answers_with_the_in_process_status() {
     // (stub child mode, class name, detail check, retry_after check)
     type Cell = (&'static str, &'static str, fn(&str) -> bool, fn(u64) -> bool);
@@ -397,7 +512,6 @@ fn a_failed_compile_answers_with_the_in_process_status() {
     }
 }
 
-#[test]
 fn a_compile_past_the_request_deadline_answers_failed_deadline() {
     let r = Rig::new(1);
     // The child waits for a go file that never comes, so only the request deadline ends the compile.
@@ -415,7 +529,6 @@ fn a_compile_past_the_request_deadline_answers_failed_deadline() {
     assert!(t.elapsed() < Duration::from_secs(30), "cut at the request deadline, not the worker's: {:?}", t.elapsed());
 }
 
-#[test]
 fn a_charge_refusal_is_remembered_so_a_second_ask_spawns_no_child() {
     // A ceiling under any component's charge: the child compiles, the parent refuses the compiled form.
     let r = Rig::build(1, true, Some(1));
@@ -429,7 +542,11 @@ fn a_charge_refusal_is_remembered_so_a_second_ask_spawns_no_child() {
     for (i, ans) in a.iter().enumerate() {
         assert!(is_failed(ans), "ask {i}: {ans}");
         assert_eq!(ans["fields"]["class"], json!("refused"), "ask {i}");
-        assert_eq!(ans["fields"]["charge"], json!(true), "ask {i}: the worker can tell a charge refusal from a compile limit");
+        assert_eq!(
+            ans["fields"]["charge"],
+            json!(true),
+            "ask {i}: the worker can tell a charge refusal from a compile limit"
+        );
         assert_eq!(
             ans["fields"]["detail"].as_str().unwrap_or_default(),
             crate::wasm_exec::component_charge::ceiling_detail(1),
@@ -485,20 +602,24 @@ fn second_ask_queues_as(claims: Value, subject: &str) -> Vec<String> {
     queued
 }
 
-#[test]
 fn a_second_ask_in_one_exchange_is_a_reload() {
     // The worker claims a first load; the parent derived the class from the exchange, so it queues in the ring.
     let queued = second_ask_queues_as(json!({"class": "first", "reload": false}), "alice");
     assert_eq!(queued, vec!["alice".to_string()]);
 }
 
-#[test]
 fn a_reload_takes_the_requests_principals_ring_turn_whatever_the_query_names() {
-    let queued = second_ask_queues_as(json!({"principal": "mallory", "subject": "mallory", "ring_key": "mallory", "key": "mallory"}), "alice");
-    assert_eq!(queued, vec!["alice".to_string()], "the ring key is `pre_cache::ring_key(load_key_of(principal))`, never a member of the query");
+    let queued = second_ask_queues_as(
+        json!({"principal": "mallory", "subject": "mallory", "ring_key": "mallory", "key": "mallory"}),
+        "alice",
+    );
+    assert_eq!(
+        queued,
+        vec!["alice".to_string()],
+        "the ring key is `pre_cache::ring_key(load_key_of(principal))`, never a member of the query"
+    );
 }
 
-#[test]
 fn a_first_ask_cannot_claim_the_reload_class() {
     // One ask, entry absent, slot held: a first load waits for the slot outside the ring even if it claims a reload.
     let r = Rig::new(1);
@@ -522,7 +643,11 @@ fn a_first_ask_cannot_claim_the_reload_class() {
         std::thread::sleep(Duration::from_millis(20));
     }
     assert_eq!(sched.priority_waiters(), 1);
-    assert!(sched.queued_keys().is_empty(), "a first ask takes its own turn, not a ring turn: {:?}", sched.queued_keys());
+    assert!(
+        sched.queued_keys().is_empty(),
+        "a first ask takes its own turn, not a ring turn: {:?}",
+        sched.queued_keys()
+    );
     drop(lease);
     run.join().unwrap().expect("the first ask compiles once the slot frees");
     assert_eq!(rr.answers().len(), 1);
@@ -530,7 +655,6 @@ fn a_first_ask_cannot_claim_the_reload_class() {
 
 // ------------------------------------------------------------------------------------------ the count
 
-#[test]
 fn the_257th_artifact_query_fails_internal_and_reaps_the_worker() {
     let r = Rig::new(1);
     // A fault each: cheap to answer, and every one is charged to the per-kind count.
@@ -538,7 +662,10 @@ fn the_257th_artifact_query_fails_internal_and_reaps_the_worker() {
     r.sends(qs);
     let t = Instant::now();
     let err = r.invoke("alice").expect_err("the 257th query ends the exchange");
-    assert!(matches!(&err, crate::wasm_exec::InvokeError::Remote { status: 500, code, .. } if code == "internal"), "{err:?}");
+    assert!(
+        matches!(&err, crate::wasm_exec::InvokeError::Remote { status: 500, code, .. } if code == "internal"),
+        "{err:?}"
+    );
     assert_eq!(r.answers().len(), 256, "256 queries were answered, the 257th was not");
     assert!(t.elapsed() < Duration::from_secs(30), "{:?}", t.elapsed());
     let pid: u32 = std::fs::read_to_string(r.out.join("pid")).unwrap().trim().parse().unwrap();
@@ -551,7 +678,6 @@ fn the_257th_artifact_query_fails_internal_and_reaps_the_worker() {
 
 // ------------------------------------------------------------------------------------------ the memo
 
-#[test]
 fn a_pinned_runner_is_served_from_the_memo_after_its_file_is_gone() {
     let r = Rig::new(1);
     let bytes = wat_unique(350);
@@ -574,7 +700,6 @@ fn a_pinned_runner_is_served_from_the_memo_after_its_file_is_gone() {
     assert_eq!(r.spawned(), 1, "only the first ask compiled: the memo served the last with the file gone");
 }
 
-#[test]
 fn a_hung_compile_without_a_request_deadline_ends_at_the_exchange_deadline() {
     let mut r = Rig::new(1);
     r.pe.set_worker_timeout_ms(3_000);
@@ -603,7 +728,12 @@ fn padded_to(base: &[u8], total: usize) -> Vec<u8> {
     let size = total - base.len() - 5;
     let mut out = base.to_vec();
     out.push(0);
-    out.extend([0x80 | (size & 0x7f) as u8, 0x80 | ((size >> 7) & 0x7f) as u8, 0x80 | ((size >> 14) & 0x7f) as u8, ((size >> 21) & 0x7f) as u8]);
+    out.extend([
+        0x80 | (size & 0x7f) as u8,
+        0x80 | ((size >> 7) & 0x7f) as u8,
+        0x80 | ((size >> 14) & 0x7f) as u8,
+        ((size >> 21) & 0x7f) as u8,
+    ]);
     out.extend([1, b'x']);
     out.resize(total, 0);
     assert_eq!(out.len(), total);
@@ -612,7 +742,6 @@ fn padded_to(base: &[u8], total: usize) -> Vec<u8> {
 
 /// The parent's miss-path blob read is bounded by the cap a component upload is held to (`MAX_MODULE_BYTES`,
 /// lib.rs, enforced at deploy in management.rs): a larger blob is refused from its size, before it is read.
-#[test]
 fn an_oversized_blob_is_refused_before_it_is_read() {
     let cap = crate::MAX_MODULE_BYTES;
     let r = Rig::new(1);
@@ -624,7 +753,10 @@ fn an_oversized_blob_is_refused_before_it_is_read() {
     let f = std::fs::File::create(&path).unwrap();
     f.set_len(1 << 30).unwrap();
     drop(f);
-    assert!(std::fs::metadata(&path).unwrap().len() > cap as u64, "the planted blob is over the cap (the blob path is the store's)");
+    assert!(
+        std::fs::metadata(&path).unwrap().len() > cap as u64,
+        "the planted blob is over the cap (the blob path is the store's)"
+    );
     r.sends(vec![r.query(1, &sha)]);
     let t = Instant::now();
     r.invoke("alice").unwrap();
@@ -633,13 +765,15 @@ fn an_oversized_blob_is_refused_before_it_is_read() {
     assert!(is_failed(&a[0]), "ok:true with outcome failed: {a:?}");
     assert_eq!(a[0]["fields"]["class"], json!("refused"), "{a:?}");
     let detail = a[0]["fields"]["detail"].as_str().unwrap_or_default();
-    assert!(!detail.is_empty() && !detail.contains("alice") && !detail.contains(&sha), "a fixed detail naming no principal or path: {detail:?}");
+    assert!(
+        !detail.is_empty() && !detail.contains("alice") && !detail.contains(&sha),
+        "a fixed detail naming no principal or path: {detail:?}"
+    );
     assert_eq!(a[0]["tail_len"], json!(0));
     assert_eq!(r.spawned(), 0, "no compile child");
     assert!(t.elapsed() < Duration::from_secs(10), "{:?}", t.elapsed());
 }
 
-#[test]
 fn a_blob_exactly_at_the_cap_is_still_compiled_and_served() {
     let cap = crate::MAX_MODULE_BYTES;
     let r = Rig::new(1);
@@ -648,14 +782,18 @@ fn a_blob_exactly_at_the_cap_is_still_compiled_and_served() {
     r.sends(vec![r.query(1, &sha)]);
     r.invoke("alice").unwrap();
     let a = r.answers();
-    assert_eq!(a[0]["fields"]["outcome"], json!("entry"), "a blob of exactly {cap} bytes is served: {}", a[0]["fields"]);
+    assert_eq!(
+        a[0]["fields"]["outcome"],
+        json!("entry"),
+        "a blob of exactly {cap} bytes is served: {}",
+        a[0]["fields"]
+    );
     assert_eq!(r.opens(&r.boot_key(), &bytes, &r.tail(1)), Ok(()));
     assert_eq!(r.spawned(), 1);
 }
 
 /// A store whose blob read fails answers `missing` (the worker maps it like the in-process `Trap` for an unreadable
 /// blob), compiles nothing, and the operator sees one warn.
-#[test]
 fn a_blob_read_error_answers_missing_and_logs_one_warn() {
     use tracing_subscriber::layer::SubscriberExt as _;
     let r = Rig::faulty();
@@ -670,7 +808,11 @@ fn a_blob_read_error_answers_missing_and_logs_one_warn() {
     assert!(fault.injected() > 0, "the armed read error fired, so this cell is not vacuous");
     let a = r.answers();
     assert_eq!(a.len(), 1, "{a:?}");
-    assert_eq!((a[0]["fields"]["ok"].clone(), a[0]["fields"]["outcome"].clone()), (json!(true), json!("missing")), "{a:?}");
+    assert_eq!(
+        (a[0]["fields"]["ok"].clone(), a[0]["fields"]["outcome"].clone()),
+        (json!(true), json!("missing")),
+        "{a:?}"
+    );
     assert_eq!(a[0]["tail_len"], json!(0));
     assert_eq!(r.spawned(), 0, "nothing compiled");
     assert!(!r.entry_path(&sha).exists(), "nothing stored");
@@ -681,4 +823,110 @@ fn a_blob_read_error_answers_missing_and_logs_one_warn() {
         .collect();
     assert_eq!(warns.len(), 1, "one warn names the unreadable blob: {:?}", layer.events());
     assert!(!warns[0].fields.values().any(|v| v.contains("alice")), "and names no principal: {warns:?}");
+}
+
+/// The component goes away between the parent's first read and the grant of the slot it waits for.
+fn a_component_gone_while_the_parent_waits_answers_missing_and_leaves_nothing() {
+    use crate::tests::compile_lazy_tests::{
+        assert_every_first_use_place_is_free, break_blob, remove_blob, replace_blob,
+    };
+    for (what, fault) in
+        [("removed", remove_blob as fn(&FaultStore, &str)), ("replaced", replace_blob), ("unreadable", break_blob)]
+    {
+        let r = Rig::build_over(1, true, None, true, 30);
+        let sha = r.blob(&wat_unique(341));
+        let fs = r.fault.clone().expect("the faulty rig");
+        let sched = r.pe.compile_scheduler().unwrap();
+        let rt = tokio::runtime::Builder::new_current_thread().enable_time().build().unwrap();
+        let lease = rt.block_on(sched.acquire_lazy(None)).expect("the free slot");
+        r.sends(vec![r.query(1, &sha)]);
+        std::thread::scope(|s| {
+            let run = s.spawn(|| r.invoke("alice").expect("the exchange completes"));
+            let end = Instant::now() + Duration::from_secs(60);
+            while sched.priority_waiters() == 0 {
+                assert!(!run.is_finished() && Instant::now() < end, "[{what}] the parent never waited for a slot");
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            fault(&fs, &sha);
+            drop(lease);
+            run.join().unwrap();
+        });
+        assert!(fs.injected() > 0, "[{what}] the fault never reached a read");
+        let a = r.answers();
+        assert_eq!(a.len(), 1, "[{what}] {a:?}");
+        assert_eq!(
+            (a[0]["fields"]["ok"].clone(), a[0]["fields"]["outcome"].clone()),
+            (json!(true), json!("missing")),
+            "[{what}] {a:?}"
+        );
+        assert_eq!(a[0]["tail_len"], json!(0), "[{what}]");
+        assert_eq!(r.spawned(), 0, "[{what}] nothing is compiled");
+        assert!(!r.entry_path(&sha).exists(), "[{what}] nothing is stored");
+        assert_eq!((sched.running(), sched.priority_waiters()), (0, 0), "[{what}] the slot is free");
+        rt.block_on(assert_every_first_use_place_is_free(&sched));
+
+        fs.heal();
+        r.invoke("alice").expect("the exchange completes");
+        let a = r.answers();
+        assert_eq!(a.len(), 2, "[{what}] {a:?}");
+        assert_eq!(a[1]["fields"]["outcome"], json!("entry"), "[{what}] restored, the next ask succeeds: {a:?}");
+        assert_eq!(r.spawned(), 1, "[{what}]");
+    }
+}
+
+#[test]
+fn process_artifact_gone_while_waiting_cases() {
+    crate::tests::test_support::run_cases!(a_component_gone_while_the_parent_waits_answers_missing_and_leaves_nothing);
+}
+
+#[test]
+fn process_artifact_boot_key_cap_and_query_protocol_cases() {
+    crate::tests::test_support::run_cases!(
+        the_request_hands_the_worker_the_boot_key_and_never_the_cache_key,
+        the_request_carries_the_artifact_answer_cap,
+        without_a_compile_cache_a_worker_is_handed_no_boot_key,
+        an_artifact_ask_is_answered_with_boot_key_bytes_the_worker_can_open,
+        a_malformed_query_is_a_protocol_fault_decided_before_any_compile,
+        a_fingerprint_mismatch_fails_internal_and_logs_both_prints,
+        a_query_without_a_well_formed_left_ms_is_a_protocol_fault,
+    );
+}
+
+#[test]
+fn process_artifact_time_left_cases() {
+    crate::tests::test_support::run_cases!(
+        the_parent_waits_by_the_workers_time_left_when_it_is_the_smaller,
+        the_parent_waits_by_its_own_deadline_when_it_is_the_smaller,
+    );
+}
+
+#[test]
+fn process_artifact_missing_compile_deadline_and_charge_cases() {
+    crate::tests::test_support::run_cases!(
+        a_missing_blob_answers_missing_not_failed_and_compiles_nothing,
+        a_failed_compile_answers_with_the_in_process_status,
+        a_compile_past_the_request_deadline_answers_failed_deadline,
+        a_charge_refusal_is_remembered_so_a_second_ask_spawns_no_child,
+    );
+}
+
+#[test]
+fn process_artifact_reload_ring_and_query_limit_cases() {
+    crate::tests::test_support::run_cases!(
+        a_second_ask_in_one_exchange_is_a_reload,
+        a_reload_takes_the_requests_principals_ring_turn_whatever_the_query_names,
+        a_first_ask_cannot_claim_the_reload_class,
+        the_257th_artifact_query_fails_internal_and_reaps_the_worker,
+        a_pinned_runner_is_served_from_the_memo_after_its_file_is_gone,
+    );
+}
+
+#[test]
+fn process_artifact_exchange_deadline_and_blob_bounds_cases() {
+    crate::tests::test_support::run_cases!(
+        a_hung_compile_without_a_request_deadline_ends_at_the_exchange_deadline,
+        an_oversized_blob_is_refused_before_it_is_read,
+        a_blob_exactly_at_the_cap_is_still_compiled_and_served,
+        a_blob_read_error_answers_missing_and_logs_one_warn,
+    );
 }

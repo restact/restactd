@@ -7,6 +7,7 @@
 //! must not hold a store lock across a guest run, to avoid deadlock — see
 //! `ObjData` / `persist_object_data` in the parent module).
 
+use std::borrow::Borrow;
 use std::collections::HashMap;
 
 use crate::auth::Principal;
@@ -46,8 +47,8 @@ pub(crate) fn is_reserved_property(name: &str) -> bool {
 /// its own value — the MOO "$thing has a default, a specific thing overrides it"
 /// idea. The fallback applies only to such properties (an undeclared property
 /// has no declaration to carry a default).
-pub(crate) fn prop_read(
-    props: &HashMap<String, PropertyDef>,
+pub(crate) fn prop_read<P: Borrow<PropertyDef>>(
+    props: &HashMap<String, P>,
     principal: &Principal,
     owner: &str,
     instance: &crate::store::Attrs,
@@ -59,6 +60,7 @@ pub(crate) fn prop_read(
     }
     match props.get(name) {
         Some(p) => {
+            let p: &PropertyDef = p.borrow();
             // A `prop:` matcher in the ACL resolves against the concrete
             // object's INSTANCE attrs — even for a shared-scoped property,
             // whose value lives elsewhere (ADR-0042).
@@ -79,8 +81,8 @@ pub(crate) fn prop_read(
 /// whether the property is `shared`-scoped (so the caller routes the value to
 /// the right map); on refusal returns the `Deny`. Undeclared properties default
 /// to instance-scoped, mutable, write-allowed.
-pub(crate) fn prop_write_check(
-    props: &HashMap<String, PropertyDef>,
+pub(crate) fn prop_write_check<P: Borrow<PropertyDef>>(
+    props: &HashMap<String, P>,
     principal: &Principal,
     owner: &str,
     instance: &crate::store::Attrs,
@@ -92,19 +94,14 @@ pub(crate) fn prop_write_check(
     }
     match props.get(name) {
         Some(p) => {
+            let p: &PropertyDef = p.borrow();
             if !p.acl.allows_write_ctx(principal, owner, Some(instance)) {
                 return Err(Deny::Forbidden(format!("may not write property '{name}'")));
             }
             let is_shared = p.scope == PropScope::Shared;
-            let present = if is_shared {
-                shared.contains_key(name)
-            } else {
-                instance.contains_key(name)
-            };
+            let present = if is_shared { shared.contains_key(name) } else { instance.contains_key(name) };
             if p.final_ && present {
-                return Err(Deny::PropertyFinal(format!(
-                    "property '{name}' is final (write-once) and already set"
-                )));
+                return Err(Deny::PropertyFinal(format!("property '{name}' is final (write-once) and already set")));
             }
             Ok(is_shared)
         }
@@ -154,15 +151,24 @@ mod tests {
         let empty: HashMap<String, PropertyDef> = HashMap::new();
 
         // Undeclared instance property → public read.
-        assert_eq!(prop_read(&empty, &anon, "alice", &instance, &shared, "doc").as_ref().and_then(|v| v.as_str()), Some("hi"));
+        assert_eq!(
+            prop_read(&empty, &anon, "alice", &instance, &shared, "doc").as_ref().and_then(|v| v.as_str()),
+            Some("hi")
+        );
         // Reserved system field → never readable.
         assert_eq!(prop_read(&empty, &alice, "alice", &instance, &shared, "$owner"), None);
         // Declared shared, public-read → reads the shared map.
         let sp = pmap(pdef("count", PropScope::Shared, false, Subject::Public, Subject::Owner));
-        assert_eq!(prop_read(&sp, &anon, "alice", &instance, &shared, "count").as_ref().and_then(|v| v.as_str()), Some("5"));
+        assert_eq!(
+            prop_read(&sp, &anon, "alice", &instance, &shared, "count").as_ref().and_then(|v| v.as_str()),
+            Some("5")
+        );
         // Declared read:owner → owner sees it, non-owner does not.
         let op = pmap(pdef("doc", PropScope::Instance, false, Subject::Owner, Subject::Owner));
-        assert_eq!(prop_read(&op, &alice, "alice", &instance, &shared, "doc").as_ref().and_then(|v| v.as_str()), Some("hi"));
+        assert_eq!(
+            prop_read(&op, &alice, "alice", &instance, &shared, "doc").as_ref().and_then(|v| v.as_str()),
+            Some("hi")
+        );
         assert_eq!(prop_read(&op, &anon, "alice", &instance, &shared, "doc"), None);
     }
 
@@ -196,11 +202,20 @@ mod tests {
         // a stored value still wins, for each shape
         let mut over = instance.clone();
         over.insert("aura".to_string(), serde_json::Value::from("rosy".to_string()));
-        assert_eq!(read(&with(PropScope::Instance, false), &over, &shared).as_ref().and_then(|v| v.as_str()), Some("rosy"));
-        assert_eq!(read(&with(PropScope::Instance, true), &over, &shared).as_ref().and_then(|v| v.as_str()), Some("rosy"));
+        assert_eq!(
+            read(&with(PropScope::Instance, false), &over, &shared).as_ref().and_then(|v| v.as_str()),
+            Some("rosy")
+        );
+        assert_eq!(
+            read(&with(PropScope::Instance, true), &over, &shared).as_ref().and_then(|v| v.as_str()),
+            Some("rosy")
+        );
         let mut sh = shared.clone();
         sh.insert("aura".to_string(), serde_json::Value::from("rosy".to_string()));
-        assert_eq!(read(&with(PropScope::Shared, false), &instance, &sh).as_ref().and_then(|v| v.as_str()), Some("rosy"));
+        assert_eq!(
+            read(&with(PropScope::Shared, false), &instance, &sh).as_ref().and_then(|v| v.as_str()),
+            Some("rosy")
+        );
         // read-denied still returns None, never the default
         let mut secret = pdef("aura", PropScope::Instance, false, Subject::Owner, Subject::Owner);
         secret.default = Some(serde_json::json!("hidden"));
@@ -221,7 +236,10 @@ mod tests {
         // Undeclared → allowed, instance-scoped.
         assert!(matches!(prop_write_check(&empty, &anon, "anonymous", &instance, &shared, "x"), Ok(false)));
         // Reserved system field → forbidden.
-        assert!(matches!(prop_write_check(&empty, &anon, "anonymous", &instance, &shared, "$owner"), Err(Deny::Forbidden(_))));
+        assert!(matches!(
+            prop_write_check(&empty, &anon, "anonymous", &instance, &shared, "$owner"),
+            Err(Deny::Forbidden(_))
+        ));
         // Declared shared, public-write → Ok(true) (routes to shared).
         let sp = pmap(pdef("count", PropScope::Shared, false, Subject::Public, Subject::Public));
         assert!(matches!(prop_write_check(&sp, &anon, "anonymous", &instance, &shared, "count"), Ok(true)));
@@ -231,6 +249,9 @@ mod tests {
         // final + already present → property-final.
         let fp = pmap(pdef("once", PropScope::Shared, true, Subject::Public, Subject::Public));
         shared.insert("once".to_string(), serde_json::Value::from("set".to_string()));
-        assert!(matches!(prop_write_check(&fp, &anon, "anonymous", &instance, &shared, "once"), Err(Deny::PropertyFinal(_))));
+        assert!(matches!(
+            prop_write_check(&fp, &anon, "anonymous", &instance, &shared, "once"),
+            Err(Deny::PropertyFinal(_))
+        ));
     }
 }

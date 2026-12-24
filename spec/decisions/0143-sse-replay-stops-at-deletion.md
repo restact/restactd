@@ -70,8 +70,8 @@ HTTP API direct. The `restact mcp` bridge forwards the 503 as a tool error with 
 Live delivery and the gap-count still have no floor at the boundary. A delete made while events are
 disabled records nothing. A late onChange can follow an onDelete. The filesystem durable log drops
 persist failures silently (restactd#1020). A reader revoked and then re-granted can see the
-earlier incarnation (stackumi/restact#78).
+earlier incarnation (restact/restact#78).
 
 ## References
 
-restactd#983, #1020; stackumi/restact#78; ADR-0039, ADR-0050, ADR-0096, ADR-0120.
+restactd#983, #1020; restact/restact#78; ADR-0039, ADR-0050, ADR-0096, ADR-0120.

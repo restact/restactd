@@ -41,7 +41,12 @@ fn node(url: &str) -> Node {
         TARGET,
         NativeVerbSpec::new(
             VerbKind::Action,
-            Policy { owner: "claimrace".to_string(), read: vec![Subject::Public], execute: vec![Subject::Public], write: vec![Subject::Owner] },
+            Policy {
+                owner: "claimrace".to_string(),
+                read: vec![Subject::Public],
+                execute: vec![Subject::Public],
+                write: vec![Subject::Owner],
+            },
         ),
         Arc::new(move |ctx| {
             sink.lock().unwrap().push(serde_json::from_slice(ctx.input()).unwrap_or(Value::Null));
@@ -91,7 +96,13 @@ async fn deliver_behind_a_held_cursor(commit_delete: bool) -> Option<(usize, usi
     // A host topic has no backing object, so no read gate stands between the event and the claim.
     let topic = format!("@host/claimrace{}x{n}", std::process::id());
     let fx = node(&url);
-    let (s, b) = http(&fx.st, Method::POST, "/v1/subscriptions", &json!({"target": TARGET, "topic": topic, "event": "onChange"}).to_string()).await;
+    let (s, b) = http(
+        &fx.st,
+        Method::POST,
+        "/act/subscriptions",
+        &json!({"target": TARGET, "topic": topic, "event": "onChange"}).to_string(),
+    )
+    .await;
     assert_eq!(s, StatusCode::CREATED, "{b}");
     let id = b["id"].as_str().unwrap().to_string();
     let earlier = crate::events::EventTransport::publish(&*fx.pg.event_transport, &topic, "onChange", "{}", None);
@@ -99,14 +110,21 @@ async fn deliver_behind_a_held_cursor(commit_delete: bool) -> Option<(usize, usi
 
     let mut holder = crate::pg::test_support::raw_connect(&url).await.expect("holder connection");
     sqlx::query("BEGIN").execute(&mut holder).await.expect("begin");
-    let held: Option<String> = sqlx::query_scalar("SELECT sub_id FROM subscription_cursors WHERE sub_id = $1 FOR UPDATE")
-        .bind(&id)
-        .fetch_optional(&mut holder)
-        .await
-        .expect("lock the cursor");
+    let held: Option<String> =
+        sqlx::query_scalar("SELECT sub_id FROM subscription_cursors WHERE sub_id = $1 FOR UPDATE")
+            .bind(&id)
+            .fetch_optional(&mut holder)
+            .await
+            .expect("lock the cursor");
     assert!(held.is_some(), "setup: the subscription has a cursor row to hold");
 
-    let ev = crate::events::Event { seq: earlier, topic: topic.clone(), name: "onChange".into(), data: "{}".into(), ..Default::default() };
+    let ev = crate::events::Event {
+        seq: earlier,
+        topic: topic.clone(),
+        name: "onChange".into(),
+        data: "{}".into(),
+        ..Default::default()
+    };
     let st = fx.st.clone();
     let delivery = tokio::spawn(async move { crate::registrations::deliver_event(&st, &ev).await });
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
@@ -120,7 +138,10 @@ async fn deliver_behind_a_held_cursor(commit_delete: bool) -> Option<(usize, usi
         if waiting > 0 {
             break;
         }
-        assert!(std::time::Instant::now() < deadline, "the claim never waited on the cursor row (the intercept did not fire)");
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the claim never waited on the cursor row (the intercept did not fire)"
+        );
         tokio::time::sleep(std::time::Duration::from_millis(20)).await;
     }
     if commit_delete {
@@ -131,11 +152,14 @@ async fn deliver_behind_a_held_cursor(commit_delete: bool) -> Option<(usize, usi
             .expect("the delete commits behind the claim's check");
     }
     sqlx::query("COMMIT").execute(&mut holder).await.expect("commit");
-    let delivered = tokio::time::timeout(std::time::Duration::from_secs(30), delivery).await.expect("the delivery finishes").expect("task");
+    let delivered = tokio::time::timeout(std::time::Duration::from_secs(30), delivery)
+        .await
+        .expect("the delivery finishes")
+        .expect("task");
     fx.st.regs.firings_idle().await;
     let ran = fx.inputs.lock().unwrap().len();
     // Leave the shared database as found.
-    let _ = http(&fx.st, Method::DELETE, &format!("/v1/subscriptions/{id}"), "").await;
+    let _ = http(&fx.st, Method::DELETE, &format!("/act/subscriptions/{id}"), "").await;
     Some((delivered, ran))
 }
 
@@ -173,7 +197,13 @@ async fn a_pre_delete_skip_is_logged_once_across_two_nodes() {
     let n = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
     let topic = format!("@host/predel{}x{n}", std::process::id());
     let (a, b) = (node(&url), node(&url));
-    let (s, body) = http(&a.st, Method::POST, "/v1/subscriptions", &json!({"target": TARGET, "topic": topic, "event": "onChange"}).to_string()).await;
+    let (s, body) = http(
+        &a.st,
+        Method::POST,
+        "/act/subscriptions",
+        &json!({"target": TARGET, "topic": topic, "event": "onChange"}).to_string(),
+    )
+    .await;
     assert_eq!(s, StatusCode::CREATED, "{body}");
     let id = body["id"].as_str().unwrap().to_string();
     let rec = a.st.regs.snapshot().get(&id).cloned().expect("node A holds the registration");
@@ -190,13 +220,25 @@ async fn a_pre_delete_skip_is_logged_once_across_two_nodes() {
         a.st.event_bus.deleted_after_in_log(&topic, earlier) && b.st.event_bus.deleted_after_in_log(&topic, earlier),
         "setup: both nodes see the delete after the event in the shared log"
     );
-    assert!(a.st.event_bus.live_floor_refusal(&crate::events::Event { seq: earlier, topic: topic.clone(), ..Default::default() }, 0).is_none(), "setup: node A's bus has not seen the delete");
+    assert!(
+        a.st.event_bus
+            .live_floor_refusal(&crate::events::Event { seq: earlier, topic: topic.clone(), ..Default::default() }, 0)
+            .is_none(),
+        "setup: node A's bus has not seen the delete"
+    );
 
     let layer = crate::telemetry::test_capture::CaptureLayer::new();
     let _g = tracing::subscriber::set_default(tracing_subscriber::registry().with(layer.clone()));
     tracing::callsite::rebuild_interest_cache();
-    let ev = crate::events::Event { seq: earlier, topic: topic.clone(), name: "onChange".into(), data: "{}".into(), ..Default::default() };
-    let delivered = crate::registrations::deliver_event(&a.st, &ev).await + crate::registrations::deliver_event(&b.st, &ev).await;
+    let ev = crate::events::Event {
+        seq: earlier,
+        topic: topic.clone(),
+        name: "onChange".into(),
+        data: "{}".into(),
+        ..Default::default()
+    };
+    let delivered =
+        crate::registrations::deliver_event(&a.st, &ev).await + crate::registrations::deliver_event(&b.st, &ev).await;
     a.st.regs.firings_idle().await;
     b.st.regs.firings_idle().await;
     let lines: Vec<String> = layer
@@ -205,7 +247,7 @@ async fn a_pre_delete_skip_is_logged_once_across_two_nodes() {
         .filter_map(|e| e.fields.get("message").cloned())
         .filter(|m| m.contains("delivery skipped by the read gate"))
         .collect();
-    let _ = http(&a.st, Method::DELETE, &format!("/v1/subscriptions/{id}"), "").await;
+    let _ = http(&a.st, Method::DELETE, &format!("/act/subscriptions/{id}"), "").await;
     assert_eq!(delivered, 0, "an event from before the delete is delivered by neither node");
     assert_eq!(a.inputs.lock().unwrap().len() + b.inputs.lock().unwrap().len(), 0, "the target never ran");
     assert_eq!(lines.len(), 1, "exactly one node logs the skip: {lines:?}");

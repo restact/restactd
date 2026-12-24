@@ -8,6 +8,10 @@ summary: >-
 
 Amended by [ADR-0151](0151-blob-reference-counting-and-reclamation.md): two blob reclaim counters and the `restact.store.blob.path` label.
 
+Amended by [ADR-0212](0212-mcp-facet-failed-credential-is-http-401.md): in D4's note on the `/mcp` facet, `restact.auth` is a child of `http.server`, not of `restact.mcp.call_tool` (amended 2026-12-22).
+
+Amended by [ADR-0214](0214-failure-detail-for-code-writers.md): in D3, the stderr layer drops `rmcp`'s `trace` lines whatever `RESTACT_LOG` says (amended 2026-12-22).
+
 *Stage labels in code comments (`B.n`, `C.7a`, `C.7b`, `C.9`, `C.10`) name build stages, not decisions; the rules they cite are the D-sections below.*
 
 **Feature token: none, by design.** A discovery token advertises something a client can use. This
@@ -166,6 +170,14 @@ INFO ceiling, so stderr verbosity never widens or narrows export: `RESTACT_LOG=w
 INFO request spans, and `RESTACT_LOG=debug` makes DEBUG events visible on stderr but never exports
 them.
 
+*Amended 2026-12-22 ([ADR-0214](0214-failure-detail-for-code-writers.md)). Accepted by Christopher Byrd,
+2026-12-22.* One dependency is narrower than the verbatim rule. `rmcp` prints each `/mcp` message whole at
+`trace`, tool answers included, and an answer can hold a failed verb's runtime text, so the stderr layer drops
+the `trace` events of `rmcp` and of its submodules whatever `RESTACT_LOG` says. Its other levels and every other
+target are filtered as written. Dropping the lines is the only choice: `rmcp` fixes their level itself, and
+`trace` is already the lowest. D1 refuses the `log` bridge for the same kind of reason: dependencies log request
+headers there. An embedder that installs its own subscriber filters these lines itself.
+
 **One boot line, server process only**, opening `telemetry:` (neither `warning:`, which means a safety
 rule was overridden, nor `notice:`):
 
@@ -216,8 +228,13 @@ isolation `invoke_core` runs in the child, which exports nothing (D9), and a spa
 hardened posture with no invocation span. The only roots are `http.server`, `restact.schedule.fire` and
 `restact.subscription.deliver`; verb lifecycle spans (`restact.verb.deploy`/`.property`/`.rollback`),
 `restact.object.delete` and `restact.mcp.call_tool` are children of a request. `restact.mcp.call_tool`
-is a child of `http.server` only (the `/mcp` transport is owned by the `rmcp` SDK, so there is no
-dedicated `restact.auth` seam). The blocking-pool hop `run_wasm_blocking` captures `Span::current()` and
+is a child of `http.server` only, and a `restact.auth` span is its child: the facet authenticates through
+`authenticate_in_span` like every other caller. *Amended 2026-12-01 ([ADR-0188](0188-mcp-facet-admits-delegated-tokens.md) D8):
+this note said the `/mcp` transport, owned by the `rmcp` SDK, left no dedicated `restact.auth` seam; the span now
+records `enduser.id`, the actor and the grant id for a facet call, and `restact.mcp.call_tool` carries no
+`enduser.id` field of its own.* *Amended 2026-12-22 ([ADR-0212](0212-mcp-facet-failed-credential-is-http-401.md) D6):
+the facet authenticates each `POST` before the tool call, so `restact.auth` is a child of `http.server` and ends
+before `restact.mcp.call_tool` starts beside it.* The blocking-pool hop `run_wasm_blocking` captures `Span::current()` and
 enters it inside the task. SSE subscriptions get an event and a gauge, never a long-lived span (it
 would not export until it closes and is lost on `SIGKILL`). An async operation's continuation is a new
 root linked to its kickoff (D8).
@@ -231,11 +248,11 @@ root linked to its kickoff (D8).
 | `restact.verb.route` | deployed route pattern, e.g. `ws/{id}:budgetLedgerAppend` | span; metric only through D5's view | Never the concrete path. Deployer-minted and caller-extensible under `implicit` binding. |
 | `restact.verb.kind`, `restact.verb.tier` | `function`/`action`; `wasm`/`js`/`py` | span, metric | Three interpreted/compiled tiers exist, one value each, chosen from the verb's source media type. |
 | `restact.invoke.depth` | `0` root, `n` composed | span | |
-| `restact.invoke.outcome` | `ok`, `verb-error`, `policy-denied`, `fuel-exhausted`, `timeout`, `memory`, `worker-failed`, `precondition-failed` | span, metric | Closed enum, never an error message. `fuel-exhausted` covers every `InvokeError::Quota` hit. |
+| `restact.invoke.outcome` | `ok`, `verb-error`, `policy-denied`, `fuel-exhausted`, `timeout`, `memory`, `worker-failed`, `precondition-failed` | span, metric | Closed enum, never an error message. `fuel-exhausted` covers every `InvokeError::Quota` hit. A script frame's `cpu-budget` is `fuel-exhausted` and its `memory-limit` is `memory` (ADR-0161 D9, amended 2026-12-22). |
 | `restact.fuel.consumed` | integer | span, metric (histogram) | |
 | `restact.isolation` | `in-process`/`process` | resource; metric | As a metric it is a per-point label on `restact.invoke.inflight` only. |
 | `restact.caller.kind` | `anonymous`, `user`, `sub-token`, `delegated` | span, metric | Derived from the principal's shape (`is_anonymous()`, `sub_scope`), never its id; `delegated` (changed by ADR-0109) for a request authenticated through a delegated token. `Principal` has no agent class, so there is no `agent` value. |
-| `restact.auth.mechanism` | `trusted-header`, `oidc`, `hs256` | span, metric | `Principal` carries no mechanism, so it is recorded inside `authenticate_request` onto the already-current `restact.auth` span; the span is minted by the caller (the shared `authenticate_in_span` helper, a few hand-minted sites, and MCP under `restact.mcp.call_tool`), and a source-shape test closes the set of direct callers. **Absent when no credential was presented** (anonymity belongs to `caller.kind`), so `restact.auth.decisions` counts presented credentials only and no metric counts unauthenticated requests; they are visible on spans and in the access log. |
+| `restact.auth.mechanism` | `trusted-header`, `oidc`, `hs256` | span, metric | `Principal` carries no mechanism, so it is recorded inside `authenticate_request` onto the already-current `restact.auth` span; the span is minted by the caller (the shared `authenticate_in_span` helper, a few hand-minted sites), and a source-shape test closes the set of direct callers. **Absent when no credential was presented** (anonymity belongs to `caller.kind`), so `restact.auth.decisions` counts presented credentials only and no metric counts unauthenticated requests; they are visible on spans and in the access log. |
 | `restact.auth.actor`, `restact.auth.grant_id` | delegated actor id; grant id | span (`restact.auth`), log only | Delegated requests only (ADR-0109). **Never a metric attribute** (cardinality). |
 | `enduser.id` | authenticated subject, **raw** | span, log only | Never on a metric. One facade function produces it. |
 | `restact.trace.parent_source` | `local`/`remote` | span | `remote` on every adopted parent (D8). |
@@ -260,7 +277,7 @@ verb-authored strings such as an LLM `model` name (span-only if at all).
 **Never exported: a third-party crate's own `tracing` instrumentation, at any level.**
 `telemetry::export_filter()` is a TARGET allowlist, not a level floor: it admits only spans/events this
 crate's facade mints or targets under `restact.<area>`, whatever `RESTACT_LOG` says. (`rmcp` emits tool
-arguments at `debug`; a level gate would hand them to the exporter when an operator raised the level.)
+arguments at `trace`; a level gate would hand them to the exporter when an operator raised the level.)
 The `restact.` prefix alone is not enough: the reserved guest-log target `restact.guest` is excluded by
 name, ahead of the prefix rule.
 
@@ -738,6 +755,6 @@ the source of truth for the per-decision pins.
 - External: OTLP/HTTP and the OTel SDK environment-variable and `TRACEPARENT` carrier conventions;
   W3C Trace Context (Level 2 draft, `Server-Timing` `trace`); the stable HTTP semantic conventions.
 
-## Amendment (2026-11-10, stackumi/restact#74, restactd#1149): a server-ended deadline is 504
+## Amendment (2026-11-10, restact/restact#74, restactd#1149): a server-ended deadline is 504
 
 The core draft answers a request the server ends at its own deadline with `504` `timeout`, and `408` only for a request whose content was still arriving. Read this record's `408` for a deadline as `504`.

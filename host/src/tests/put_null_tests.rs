@@ -12,7 +12,7 @@
 //! Every behaviour test loops [`backends`] (Mem, Fs and, under `--features postgres` with
 //! `RESTACT_DATABASE_URL`, PostgreSQL). Tests needing a declared property or a lifecycle hook
 //! need the JS runner and print a SKIP without it. Process isolation is exercised black-box in
-//! `scripts/remove-test.sh`.
+//! `scripts/cas-test.sh`.
 
 use crate::store::AttrsExt;
 use std::sync::Arc;
@@ -23,8 +23,8 @@ use serde_json::{json, Value};
 use tower::ServiceExt;
 
 use crate::app_state::AppState;
-use crate::tests::grants_tests::{backends, token, uniq, SECRET};
 use crate::store::{FsStore, Store};
+use crate::tests::grants_tests::{backends, token, uniq, SECRET};
 use crate::wasm_exec::WasmtimeExecutor;
 
 const RUNNER_REL: &str = "../examples/js-runner/target/wasm32-wasip2/release/js_runner.wasm";
@@ -95,7 +95,7 @@ impl Fx {
     }
 
     async fn call(&self, method: &str, path: &str, who: Option<&str>, ctype: Option<&str>, body: &str) -> Resp {
-        let mut b = Request::builder().method(method).uri(format!("/v1/{path}"));
+        let mut b = Request::builder().method(method).uri(format!("/act/{path}"));
         if let Some(t) = who {
             b = b.header(header::AUTHORIZATION, format!("Bearer {t}"));
         }
@@ -117,7 +117,12 @@ impl Fx {
     }
     async fn must_put(&self, who: &str, path: &str, body: &str) {
         let r = self.put(who, path, body).await;
-        assert!(matches!(r.status, StatusCode::CREATED | StatusCode::NO_CONTENT), "setup PUT {path}: {} {}", r.status, r.body);
+        assert!(
+            matches!(r.status, StatusCode::CREATED | StatusCode::NO_CONTENT),
+            "setup PUT {path}: {} {}",
+            r.status,
+            r.body
+        );
     }
     async fn get(&self, who: Option<&str>, path: &str) -> Resp {
         self.call("GET", path, who, None, "").await
@@ -143,14 +148,22 @@ impl Fx {
     }
     async fn answer(&self, who: &str, path: &str, body: &str) -> Answer {
         let r = self.put(who, path, body).await;
-        Answer { status: r.status, body: r.body.replace(&format!("/v1/{path}"), "<P>").replace(path, "<P>") }
+        Answer { status: r.status, body: r.body.replace(&format!("/act/{path}"), "<P>").replace(path, "<P>") }
     }
 
     /// Declare properties on a deployed JS verb `<root>/{id}:decl`, which applies them to every
     /// `<root>/<id>` object.
     async fn declare(&self, props: &str) {
         let q = format!("verb={}/{{id}}:decl&kind=action&exec=public&lang=text/javascript&wall_ms=30000", self.root);
-        let r = self.call("POST", &format!("modules?{q}"), Some(&self.alice), Some("text/javascript"), r#"function invoke(i){ return "ok"; }"#).await;
+        let r = self
+            .call(
+                "POST",
+                &format!("modules?{q}"),
+                Some(&self.alice),
+                Some("text/javascript"),
+                r#"function invoke(i){ return "ok"; }"#,
+            )
+            .await;
         assert_eq!(r.status, StatusCode::CREATED, "deploy the declaring verb: {}", r.body);
         let r = self.put(&self.alice, &format!("{}/{{id}}:decl/props", self.root), props).await;
         assert_eq!(r.status, StatusCode::NO_CONTENT, "declare props: {}", r.body);
@@ -159,12 +172,20 @@ impl Fx {
     /// `onChange` and `onCreate` hooks (bob's), each counting its runs per object on `<root>/hits`.
     async fn hooks(&self) {
         let hits = self.p("hits");
-        self.must_put(&self.alice, &hits, r#"{"x":"1","$policy":{"read":["public"],"write":["public"],"delete":["owner"]}}"#).await;
+        self.must_put(
+            &self.alice,
+            &hits,
+            r#"{"x":"1","$policy":{"read":["public"],"write":["public"],"delete":["owner"]}}"#,
+        )
+        .await;
         for (hook, prefix) in [("onChange", "h_"), ("onCreate", "c_")] {
             let src = format!(
                 r#"function invoke(i){{ var e={{}}; try{{e=JSON.parse(i);}}catch(x){{}} var k="{prefix}"+String(e.object||"direct").replace(/[^A-Za-z0-9]/g,"_"); var n=Number(obj.getAt("{hits}",k)||"0")+1; obj.setAt("{hits}",k,String(n)); return "ran"; }}"#
             );
-            let q = format!("verb={}/{{id}}:{hook}&kind=action&exec=public&object=allow&lang=text/javascript&wall_ms=30000", self.root);
+            let q = format!(
+                "verb={}/{{id}}:{hook}&kind=action&exec=public&object=allow&lang=text/javascript&wall_ms=30000",
+                self.root
+            );
             let r = self.call("POST", &format!("modules?{q}"), Some(&self.bob), Some("text/javascript"), &src).await;
             assert_eq!(r.status, StatusCode::CREATED, "deploy {hook}: {}", r.body);
         }
@@ -175,9 +196,14 @@ impl Fx {
     async fn trace(&self, path: &str) -> Trace {
         let (replay, _rx) = self.exec.event_bus().subscribe(path, 0);
         let count = |name: &str| {
-            replay.iter().filter_map(|e| serde_json::from_str::<Value>(&e.data).ok()).filter(|p| p["event"].as_str() == Some(name)).count()
+            replay
+                .iter()
+                .filter_map(|e| serde_json::from_str::<Value>(&e.data).ok())
+                .filter(|p| p["event"].as_str() == Some(name))
+                .count()
         };
-        let hits: Value = serde_json::from_str(&self.get(Some(&self.alice), &self.p("hits")).await.body).unwrap_or(Value::Null);
+        let hits: Value =
+            serde_json::from_str(&self.get(Some(&self.alice), &self.p("hits")).await.body).unwrap_or(Value::Null);
         let key = path.replace(|c: char| !c.is_ascii_alphanumeric(), "_");
         let n = |p: &str| hits[format!("{p}{key}")].as_str().and_then(|s| s.parse::<u64>().ok()).unwrap_or(0);
         Trace {
@@ -203,11 +229,10 @@ struct Trace {
 // Discovery and schema
 // ---------------------------------------------------------------------------------------------
 
-#[tokio::test]
 async fn pn_discovery_advertises_put_null_removes() {
     for b in backends() {
         let fx = Fx::new(b.store.clone(), false, false, None).await;
-        // The router serves discovery at the root, not under /v1.
+        // The router serves discovery at the root, not under /act.
         let req = Request::builder().method("GET").uri("/.well-known/restact").body(Body::empty()).unwrap();
         let resp = crate::grants::test_router(&fx.st).oneshot(req).await.unwrap();
         let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX).await.unwrap();
@@ -221,7 +246,8 @@ async fn pn_discovery_advertises_put_null_removes() {
 /// The x-restact schema's `featureToken` enum must carry every token the host advertises.
 #[test]
 fn pn_schema_declares_put_null_removes() {
-    let schema: Value = serde_json::from_str(include_str!("../../../openapi/x-restact-extension.schema.json")).expect("schema");
+    let schema: Value =
+        serde_json::from_str(include_str!("../../../openapi/x-restact-extension.schema.json")).expect("schema");
     let tokens = schema["$defs"]["featureToken"]["enum"].as_array().expect("featureToken enum");
     assert!(tokens.iter().any(|t| t == "put-null-removes"), "featureToken lacks put-null-removes");
 }
@@ -230,7 +256,6 @@ fn pn_schema_declares_put_null_removes() {
 // Basic removal
 // ---------------------------------------------------------------------------------------------
 
-#[tokio::test]
 async fn pn_null_removes_the_property_and_the_other_members_are_set() {
     for b in backends() {
         let n = b.name;
@@ -251,7 +276,6 @@ async fn pn_null_removes_the_property_and_the_other_members_are_set() {
 
 /// A `null` for a property that is not set changes nothing for it, and the PUT around it is
 /// recorded exactly as `PUT {}` is.
-#[tokio::test]
 async fn pn_null_for_an_absent_property_behaves_as_an_empty_put() {
     for b in backends() {
         let n = b.name;
@@ -269,7 +293,6 @@ async fn pn_null_for_an_absent_property_behaves_as_an_empty_put() {
     }
 }
 
-#[tokio::test]
 async fn pn_an_all_null_put_on_a_free_path_creates_an_empty_owned_object() {
     for b in backends() {
         let n = b.name;
@@ -288,7 +311,17 @@ async fn pn_an_all_null_put_on_a_free_path_creates_an_empty_owned_object() {
     }
 }
 
-#[tokio::test]
+#[test]
+fn pn_discovery_advertises_removes_absent_null_cases() {
+    crate::tests::test_support::run_isolated_async_cases!(
+        unpaused;
+        pn_discovery_advertises_put_null_removes,
+        pn_null_removes_the_property_and_the_other_members_are_set,
+        pn_null_for_an_absent_property_behaves_as_an_empty_put,
+        pn_an_all_null_put_on_a_free_path_creates_an_empty_owned_object,
+    );
+}
+
 async fn pn_removing_the_last_data_member_leaves_the_object_readable() {
     for b in backends() {
         let n = b.name;
@@ -307,7 +340,6 @@ async fn pn_removing_the_last_data_member_leaves_the_object_readable() {
 }
 
 /// A removal is a change of the representation, so the validator moves.
-#[tokio::test]
 async fn pn_an_effective_removal_changes_the_etag() {
     for b in backends() {
         let n = b.name;
@@ -324,7 +356,6 @@ async fn pn_an_effective_removal_changes_the_etag() {
 // Authority, exactly as for setting
 // ---------------------------------------------------------------------------------------------
 
-#[tokio::test]
 async fn pn_a_caller_without_write_cannot_remove() {
     for b in backends() {
         let n = b.name;
@@ -345,14 +376,18 @@ async fn pn_a_caller_without_write_cannot_remove() {
 }
 
 /// A refused member refuses the whole PUT: no set lands beside it.
-#[tokio::test]
 async fn pn_a_refused_removal_refuses_the_whole_put() {
     let Some(runner) = have_runner() else { return };
     for b in backends() {
         let n = b.name;
         let fx = Fx::new(b.store.clone(), false, false, Some(&runner)).await;
         let o = fx.p("acl");
-        fx.must_put(&fx.alice, &o, r#"{"locked":"x","open":"y","$policy":{"read":["public"],"write":["public"],"delete":["owner"]}}"#).await;
+        fx.must_put(
+            &fx.alice,
+            &o,
+            r#"{"locked":"x","open":"y","$policy":{"read":["public"],"write":["public"],"delete":["owner"]}}"#,
+        )
+        .await;
         fx.declare(r#"{"dataProperties":[{"name":"locked","acl":{"read":["public"],"write":["sub:nobody"]}}]}"#).await;
         // Control: the declared ACL refuses a set of `locked`, and an undeclared member is free.
         let set = fx.put(&fx.bob, &o, r#"{"locked":"z"}"#).await;
@@ -368,7 +403,17 @@ async fn pn_a_refused_removal_refuses_the_whole_put() {
     }
 }
 
-#[tokio::test]
+#[test]
+fn pn_removing_last_effective_caller_refused_cases() {
+    crate::tests::test_support::run_isolated_async_cases!(
+        unpaused;
+        pn_removing_the_last_data_member_leaves_the_object_readable,
+        pn_an_effective_removal_changes_the_etag,
+        pn_a_caller_without_write_cannot_remove,
+        pn_a_refused_removal_refuses_the_whole_put,
+    );
+}
+
 async fn pn_a_shared_scope_property_cannot_be_removed_through_the_data_plane() {
     let Some(runner) = have_runner() else { return };
     for b in backends() {
@@ -387,13 +432,13 @@ async fn pn_a_shared_scope_property_cannot_be_removed_through_the_data_plane() {
     }
 }
 
-#[tokio::test]
 async fn pn_a_set_final_property_cannot_be_removed_and_an_unset_one_is_a_no_op() {
     let Some(runner) = have_runner() else { return };
     for b in backends() {
         let n = b.name;
         let fx = Fx::new(b.store.clone(), false, false, Some(&runner)).await;
-        fx.declare(r#"{"dataProperties":[{"name":"once","final":true,"acl":{"read":["public"],"write":["public"]}}]}"#).await;
+        fx.declare(r#"{"dataProperties":[{"name":"once","final":true,"acl":{"read":["public"],"write":["public"]}}]}"#)
+            .await;
         let set_obj = fx.p("final-set");
         fx.must_put(&fx.alice, &set_obj, r#"{"once":"v","k":"old"}"#).await;
         // Control: a second set is the 409.
@@ -422,7 +467,6 @@ async fn pn_a_set_final_property_cannot_be_removed_and_an_unset_one_is_a_no_op()
     }
 }
 
-#[tokio::test]
 async fn pn_owner_and_other_dollar_names_cannot_be_nulled() {
     for b in backends() {
         let n = b.name;
@@ -445,31 +489,59 @@ async fn pn_owner_and_other_dollar_names_cannot_be_nulled() {
 
 /// The non-reader rule: a `null` PUT to an existing object the caller may neither read nor write
 /// gets the answer the same request gets at a free path under the same anchor.
-#[tokio::test]
 async fn pn_a_non_reader_null_put_is_answered_as_at_a_free_path() {
     for b in backends() {
         let n = b.name;
         let fx = Fx::new(b.store.clone(), true, true, None).await;
         let ws = fx.p("ws");
-        fx.must_put(&fx.alice, &ws, r#"{"$policy":{"inherit":true,"read":["owner"],"write":["owner"],"delete":["owner"]}}"#).await;
+        fx.must_put(
+            &fx.alice,
+            &ws,
+            r#"{"$policy":{"inherit":true,"read":["owner"],"write":["owner"],"delete":["owner"]}}"#,
+        )
+        .await;
         let (hidden, free) = (format!("{ws}/priv"), format!("{ws}/ghost"));
         fx.must_put(&fx.alice, &hidden, r#"{"k":"v"}"#).await;
         assert_eq!(fx.get(Some(&fx.bob), &hidden).await.status, StatusCode::NOT_FOUND, "[{n}] bob cannot read it");
         for body in [r#"{"k":null}"#, r#"{"other":null}"#, r#"{"k":null,"x":"1"}"#] {
             let at_free = fx.answer(&fx.bob, &free, body).await;
-            assert_ne!(at_free.status, StatusCode::NO_CONTENT, "[{n}] {body}: free-path baseline is a refusal: {}", at_free.body);
-            assert_ne!(at_free.status, StatusCode::BAD_REQUEST, "[{n}] {body}: baseline must be the creation answer, not the null refusal: {}", at_free.body);
+            assert_ne!(
+                at_free.status,
+                StatusCode::NO_CONTENT,
+                "[{n}] {body}: free-path baseline is a refusal: {}",
+                at_free.body
+            );
+            assert_ne!(
+                at_free.status,
+                StatusCode::BAD_REQUEST,
+                "[{n}] {body}: baseline must be the creation answer, not the null refusal: {}",
+                at_free.body
+            );
             let at_hidden = fx.answer(&fx.bob, &hidden, body).await;
             assert_eq!(at_hidden, at_free, "[{n}] {body}");
         }
         assert_eq!(fx.members(&hidden).await, json!({"k":"v"}), "[{n}] unchanged");
-        assert_eq!(fx.get(Some(&fx.alice), &free).await.status, StatusCode::NOT_FOUND, "[{n}] nothing was created at the free path");
+        assert_eq!(
+            fx.get(Some(&fx.alice), &free).await.status,
+            StatusCode::NOT_FOUND,
+            "[{n}] nothing was created at the free path"
+        );
     }
+}
+
+#[test]
+fn pn_a_shared_final_other_reader_cases() {
+    crate::tests::test_support::run_isolated_async_cases!(
+        unpaused;
+        pn_a_shared_scope_property_cannot_be_removed_through_the_data_plane,
+        pn_a_set_final_property_cannot_be_removed_and_an_unset_one_is_a_no_op,
+        pn_owner_and_other_dollar_names_cannot_be_nulled,
+        pn_a_non_reader_null_put_is_answered_as_at_a_free_path,
+    );
 }
 
 /// A non-reader's `$policy: null` on an owner-only object is answered 404 (the A3 free-path
 /// answer) and changes nothing.
-#[tokio::test]
 async fn pn_a_non_reader_policy_null_on_an_owner_only_object_is_404_and_changes_nothing() {
     for b in backends() {
         let n = b.name;
@@ -489,13 +561,17 @@ async fn pn_a_non_reader_policy_null_on_an_owner_only_object_is_404_and_changes_
 
 /// Authority is decided before the removal: bob may write the governed descendant, so a plain
 /// write lands, but the same write carrying `$policy: null` needs the anchor owner.
-#[tokio::test]
 async fn pn_policy_null_on_a_governed_descendant_is_refused_beside_a_write_bob_may_make() {
     for b in backends() {
         let n = b.name;
         let fx = Fx::new(b.store.clone(), true, false, None).await;
         let t2 = fx.p("t2");
-        fx.must_put(&fx.alice, &t2, r#"{"$policy":{"inherit":true,"read":["public"],"write":["owner","sub:bob"],"delete":["owner"]}}"#).await;
+        fx.must_put(
+            &fx.alice,
+            &t2,
+            r#"{"$policy":{"inherit":true,"read":["public"],"write":["owner","sub:bob"],"delete":["owner"]}}"#,
+        )
+        .await;
         let d = format!("{t2}/d");
         fx.must_put(&fx.bob, &d, r#"{"k":"v"}"#).await;
         assert!(!fx.stored(&d).expect("stored").contains_key("$policy"), "[{n}] control: d has no policy of its own");
@@ -510,7 +586,6 @@ async fn pn_policy_null_on_a_governed_descendant_is_refused_beside_a_write_bob_m
 
 /// At a free path a removal is authorized exactly as a write of that member: a declared write
 /// ACL that refuses the set refuses the removal, and an empty PUT is unaffected.
-#[tokio::test]
 async fn pn_a_declared_write_acl_refuses_a_removal_at_a_free_path() {
     let Some(runner) = have_runner() else { return };
     for b in backends() {
@@ -519,7 +594,12 @@ async fn pn_a_declared_write_acl_refuses_a_removal_at_a_free_path() {
         fx.declare(r#"{"dataProperties":[{"name":"locked","acl":{"read":["public"],"write":["sub:nobody"]}}]}"#).await;
         let (a, c, d) = (fx.p("free-a"), fx.p("free-b"), fx.p("free-c"));
         let set = fx.put(&fx.bob, &a, r#"{"locked":"z"}"#).await;
-        assert_eq!(set.status, StatusCode::FORBIDDEN, "[{n}] control: the declared ACL refuses a set at a free path: {}", set.body);
+        assert_eq!(
+            set.status,
+            StatusCode::FORBIDDEN,
+            "[{n}] control: the declared ACL refuses a set at a free path: {}",
+            set.body
+        );
         let rm = fx.put(&fx.bob, &c, r#"{"locked":null}"#).await;
         assert_eq!(rm.status, StatusCode::FORBIDDEN, "[{n}] {}", rm.body);
         assert_eq!(fx.get(Some(&fx.alice), &c).await.status, StatusCode::NOT_FOUND, "[{n}] nothing was created");
@@ -530,13 +610,17 @@ async fn pn_a_declared_write_acl_refuses_a_removal_at_a_free_path() {
 
 /// On a governed-creation host a top-level marked anchor has no ancestor anchor, so removing
 /// its policy leaves nothing to govern it: refused. Rewriting it is fine.
-#[tokio::test]
 async fn pn_policy_null_on_a_top_level_anchor_under_governed_creation_is_refused() {
     for b in backends() {
         let n = b.name;
         let fx = Fx::new(b.store.clone(), true, true, None).await;
         let top = fx.root.clone();
-        fx.must_put(&fx.alice, &top, r#"{"$policy":{"inherit":true,"read":["public"],"write":["owner"],"delete":["owner"]}}"#).await;
+        fx.must_put(
+            &fx.alice,
+            &top,
+            r#"{"$policy":{"inherit":true,"read":["public"],"write":["owner"],"delete":["owner"]}}"#,
+        )
+        .await;
         let rm = fx.put(&fx.alice, &top, r#"{"$policy":null}"#).await;
         assert_eq!(rm.status, StatusCode::FORBIDDEN, "[{n}] {}", rm.body);
         assert!(fx.stored(&top).expect("stored").contains_key("$policy"), "[{n}] the anchor policy stands");
@@ -545,18 +629,42 @@ async fn pn_policy_null_on_a_top_level_anchor_under_governed_creation_is_refused
     }
 }
 
+#[test]
+fn pn_a_reader_null_declared_level_cases() {
+    crate::tests::test_support::run_isolated_async_cases!(
+        unpaused;
+        pn_a_non_reader_policy_null_on_an_owner_only_object_is_404_and_changes_nothing,
+        pn_policy_null_on_a_governed_descendant_is_refused_beside_a_write_bob_may_make,
+        pn_a_declared_write_acl_refuses_a_removal_at_a_free_path,
+        pn_policy_null_on_a_top_level_anchor_under_governed_creation_is_refused,
+    );
+}
+
 /// The ADR's motivating case: removing an `inherit` property through the data plane makes the
 /// object fall back to the ancestor's value, and to the declared default where there is none.
-#[tokio::test]
 async fn pn_removing_an_inherit_property_falls_back_to_the_ancestor_then_the_default() {
     let Some(runner) = have_runner() else { return };
     for b in backends() {
         let n = b.name;
         let fx = Fx::new(b.store.clone(), false, false, Some(&runner)).await;
         let q = format!("verb={}:decl&kind=action&exec=public&lang=text/javascript&wall_ms=30000", fx.root);
-        let r = fx.call("POST", &format!("modules?{q}"), Some(&fx.alice), Some("text/javascript"), r#"function invoke(i){ return "ok"; }"#).await;
+        let r = fx
+            .call(
+                "POST",
+                &format!("modules?{q}"),
+                Some(&fx.alice),
+                Some("text/javascript"),
+                r#"function invoke(i){ return "ok"; }"#,
+            )
+            .await;
         assert_eq!(r.status, StatusCode::CREATED, "[{n}] deploy: {}", r.body);
-        let r = fx.put(&fx.alice, &format!("{}:decl/props", fx.root), r#"{"dataProperties":[{"name":"theme","inherit":true,"default":"D"}]}"#).await;
+        let r = fx
+            .put(
+                &fx.alice,
+                &format!("{}:decl/props", fx.root),
+                r#"{"dataProperties":[{"name":"theme","inherit":true,"default":"D"}]}"#,
+            )
+            .await;
         assert_eq!(r.status, StatusCode::NO_CONTENT, "[{n}] declare: {}", r.body);
         fx.must_put(&fx.alice, &fx.root, r#"{"theme":"blue"}"#).await;
         let c = fx.p("c1");
@@ -578,7 +686,6 @@ async fn pn_removing_an_inherit_property_falls_back_to_the_ancestor_then_the_def
 // ---------------------------------------------------------------------------------------------
 
 /// An owner removes an ungoverned object's policy; the default then applies (public read).
-#[tokio::test]
 async fn pn_policy_null_removes_an_ungoverned_policy_and_the_default_applies() {
     for b in backends() {
         let n = b.name;
@@ -595,7 +702,6 @@ async fn pn_policy_null_removes_an_ungoverned_policy_and_the_default_applies() {
     }
 }
 
-#[tokio::test]
 async fn pn_policy_null_needs_the_authority_a_rewrite_needs() {
     for b in backends() {
         let n = b.name;
@@ -612,13 +718,17 @@ async fn pn_policy_null_needs_the_authority_a_rewrite_needs() {
 }
 
 /// A governed descendant: removal is the anchor owner's manage act, not a writer's.
-#[tokio::test]
 async fn pn_policy_null_on_a_governed_descendant_needs_the_anchor_owner() {
     for b in backends() {
         let n = b.name;
         let fx = Fx::new(b.store.clone(), true, false, None).await;
         let ws = fx.p("ws");
-        fx.must_put(&fx.alice, &ws, r#"{"$policy":{"inherit":true,"read":["public"],"write":["owner","sub:bob"],"delete":["owner"]}}"#).await;
+        fx.must_put(
+            &fx.alice,
+            &ws,
+            r#"{"$policy":{"inherit":true,"read":["public"],"write":["owner","sub:bob"],"delete":["owner"]}}"#,
+        )
+        .await;
         let d = format!("{ws}/d");
         fx.must_put(&fx.bob, &d, r#"{"k":"v"}"#).await;
         // The anchor owner gives `d` a policy of its own that still admits bob to write.
@@ -636,34 +746,67 @@ async fn pn_policy_null_on_a_governed_descendant_needs_the_anchor_owner() {
     }
 }
 
+#[test]
+fn pn_removing_inherit_null_needs_governed_cases() {
+    crate::tests::test_support::run_isolated_async_cases!(
+        unpaused;
+        pn_removing_an_inherit_property_falls_back_to_the_ancestor_then_the_default,
+        pn_policy_null_removes_an_ungoverned_policy_and_the_default_applies,
+        pn_policy_null_needs_the_authority_a_rewrite_needs,
+        pn_policy_null_on_a_governed_descendant_needs_the_anchor_owner,
+    );
+}
+
 /// A marked anchor's own policy: its own owner removes it, a mere writer may not, and the
 /// anchor's policy-less descendants stop being governed.
-#[tokio::test]
 async fn pn_policy_null_on_a_marked_anchor_needs_its_owner_and_ungoverns_descendants() {
     for b in backends() {
         let n = b.name;
         let fx = Fx::new(b.store.clone(), true, false, None).await;
         let ws = fx.p("ws");
-        fx.must_put(&fx.alice, &ws, r#"{"$policy":{"inherit":true,"read":["owner","sub:bob"],"write":["owner","sub:bob"],"delete":["owner"]}}"#).await;
+        fx.must_put(
+            &fx.alice,
+            &ws,
+            r#"{"$policy":{"inherit":true,"read":["owner","sub:bob"],"write":["owner","sub:bob"],"delete":["owner"]}}"#,
+        )
+        .await;
         let (plain, own) = (format!("{ws}/plain"), format!("{ws}/own"));
         fx.must_put(&fx.alice, &plain, r#"{"k":"v"}"#).await;
         fx.must_put(&fx.alice, &own, &format!(r#"{{"k":"v","$policy":{OWNER_ONLY}}}"#)).await;
-        assert_eq!(fx.get(None, &plain).await.status, StatusCode::NOT_FOUND, "[{n}] control: the anchor governs `plain`");
-        let rewrite = fx.put(&fx.bob, &ws, r#"{"$policy":{"inherit":true,"read":["public"],"write":["owner"],"delete":["owner"]}}"#).await;
-        assert_eq!(rewrite.status, StatusCode::FORBIDDEN, "[{n}] control: a writer who is not the owner: {}", rewrite.body);
+        assert_eq!(
+            fx.get(None, &plain).await.status,
+            StatusCode::NOT_FOUND,
+            "[{n}] control: the anchor governs `plain`"
+        );
+        let rewrite = fx
+            .put(&fx.bob, &ws, r#"{"$policy":{"inherit":true,"read":["public"],"write":["owner"],"delete":["owner"]}}"#)
+            .await;
+        assert_eq!(
+            rewrite.status,
+            StatusCode::FORBIDDEN,
+            "[{n}] control: a writer who is not the owner: {}",
+            rewrite.body
+        );
         let rm = fx.put(&fx.bob, &ws, r#"{"$policy":null}"#).await;
         assert_eq!(rm.status, StatusCode::FORBIDDEN, "[{n}] {}", rm.body);
         assert!(fx.stored(&ws).expect("stored").contains_key("$policy"), "[{n}] the anchor policy stands");
         assert_eq!(fx.get(None, &plain).await.status, StatusCode::NOT_FOUND, "[{n}] still governed");
         let ok = fx.put(&fx.alice, &ws, r#"{"$policy":null}"#).await;
         assert_eq!(ok.status, StatusCode::NO_CONTENT, "[{n}] its own owner may: {}", ok.body);
-        assert_eq!(fx.get(None, &plain).await.status, StatusCode::OK, "[{n}] `plain` is no longer governed: default read applies");
-        assert_eq!(fx.get(None, &own).await.status, StatusCode::NOT_FOUND, "[{n}] a descendant with its own policy keeps it");
+        assert_eq!(
+            fx.get(None, &plain).await.status,
+            StatusCode::OK,
+            "[{n}] `plain` is no longer governed: default read applies"
+        );
+        assert_eq!(
+            fx.get(None, &own).await.status,
+            StatusCode::NOT_FOUND,
+            "[{n}] a descendant with its own policy keeps it"
+        );
     }
 }
 
 /// D4's third refusal: on a host with governed creation, a path no governing anchor reaches.
-#[tokio::test]
 async fn pn_policy_null_where_governed_creation_needs_a_policy_is_refused() {
     for b in backends() {
         let n = b.name;
@@ -673,14 +816,23 @@ async fn pn_policy_null_where_governed_creation_needs_a_policy_is_refused() {
         // Control: a creation at a free, anchorless path without its own policy is refused.
         let free = fx.p("free-nopol");
         let baseline = fx.answer(&fx.alice, &free, r#"{"k":"v"}"#).await;
-        assert_eq!(baseline.status, StatusCode::FORBIDDEN, "[{n}] control: the governed-creation refusal: {}", baseline.body);
+        assert_eq!(
+            baseline.status,
+            StatusCode::FORBIDDEN,
+            "[{n}] control: the governed-creation refusal: {}",
+            baseline.body
+        );
         let rm = fx.put(&fx.alice, &solo, r#"{"$policy":null}"#).await;
         assert_eq!(rm.status, StatusCode::FORBIDDEN, "[{n}] {}", rm.body);
         assert!(fx.stored(&solo).expect("stored").contains_key("$policy"), "[{n}] the policy stands");
         // A `$policy: null` is not a policy of its own on a creating write.
         let f1 = fx.p("free-null-mixed");
         let a = fx.answer(&fx.alice, &f1, r#"{"k":"v","$policy":null}"#).await;
-        assert_eq!(a, Answer { status: baseline.status, body: baseline.body.clone() }, "[{n}] answered as the same write without a $policy");
+        assert_eq!(
+            a,
+            Answer { status: baseline.status, body: baseline.body.clone() },
+            "[{n}] answered as the same write without a $policy"
+        );
         assert_eq!(fx.get(Some(&fx.alice), &f1).await.status, StatusCode::NOT_FOUND, "[{n}] nothing created");
         // A lone `$policy: null` at a free path is `PUT {}`, and gets PUT {}'s answer.
         let f2 = fx.p("free-null-only");
@@ -692,7 +844,6 @@ async fn pn_policy_null_where_governed_creation_needs_a_policy_is_refused() {
 }
 
 /// Elsewhere a lone `$policy: null` at a free path creates an empty object with no policy of its own.
-#[tokio::test]
 async fn pn_policy_null_alone_at_a_free_path_creates_an_empty_owned_object() {
     for b in backends() {
         let n = b.name;
@@ -706,12 +857,21 @@ async fn pn_policy_null_alone_at_a_free_path_creates_an_empty_owned_object() {
     }
 }
 
+#[test]
+fn pn_policy_null_marked_where_alone_cases() {
+    crate::tests::test_support::run_isolated_async_cases!(
+        unpaused;
+        pn_policy_null_on_a_marked_anchor_needs_its_owner_and_ungoverns_descendants,
+        pn_policy_null_where_governed_creation_needs_a_policy_is_refused,
+        pn_policy_null_alone_at_a_free_path_creates_an_empty_owned_object,
+    );
+}
+
 // ---------------------------------------------------------------------------------------------
 // Change semantics (D5, D6)
 // ---------------------------------------------------------------------------------------------
 
 /// `null` mixed with sets is one write: one stamp naming the writer, one change event, one hook.
-#[tokio::test]
 async fn pn_a_mixed_put_is_one_stamp_one_event_one_hook() {
     let Some(runner) = have_runner() else { return };
     for b in backends() {
@@ -737,7 +897,6 @@ async fn pn_a_mixed_put_is_one_stamp_one_event_one_hook() {
 }
 
 /// A removal alone fires onChange and never onCreate or onDelete, and the object stays.
-#[tokio::test]
 async fn pn_an_effective_removal_fires_on_change_only() {
     let Some(runner) = have_runner() else { return };
     for b in backends() {
@@ -759,7 +918,6 @@ async fn pn_an_effective_removal_fires_on_change_only() {
 
 /// A PUT whose removals all hit absent properties is recorded as `PUT {}` is (ADR-0127 D2): the
 /// same stamp, event and hook a twin `PUT {}` leaves. A REFUSED one records nothing.
-#[tokio::test]
 async fn pn_a_no_op_removal_put_is_recorded_as_an_empty_put_and_a_refused_one_is_not() {
     let Some(runner) = have_runner() else { return };
     for b in backends() {
@@ -776,13 +934,31 @@ async fn pn_a_no_op_removal_put_is_recorded_as_an_empty_put_and_a_refused_one_is
         assert_eq!(fx.put(&fx.bob, &x, r#"{"nope":null}"#).await.status, StatusCode::NO_CONTENT, "[{n}]");
         assert_eq!(fx.put(&fx.bob, &y, "{}").await.status, StatusCode::NO_CONTENT, "[{n}]");
         let (ax, ay) = (fx.trace(&x).await, fx.trace(&y).await);
-        assert_eq!(ax.change_events - bx.change_events, ay.change_events - by.change_events, "[{n}] same events as PUT {{}}");
-        assert_eq!(ax.change_hooks - bx.change_hooks, ay.change_hooks - by.change_hooks, "[{n}] same hooks as PUT {{}}");
+        assert_eq!(
+            ax.change_events - bx.change_events,
+            ay.change_events - by.change_events,
+            "[{n}] same events as PUT {{}}"
+        );
+        assert_eq!(
+            ax.change_hooks - bx.change_hooks,
+            ay.change_hooks - by.change_hooks,
+            "[{n}] same hooks as PUT {{}}"
+        );
         assert_eq!(ax.updated["subject"], ay.updated["subject"], "[{n}] same stamp as PUT {{}}");
         // Refused (bob has no write on z): no stamp, event or hook.
         assert_eq!(fx.put(&fx.bob, &z, r#"{"nope":null}"#).await.status, StatusCode::FORBIDDEN, "[{n}]");
         assert_eq!(fx.trace(&z).await, bz, "[{n}] a refused write leaves no trace");
     }
+}
+
+#[test]
+fn pn_a_mixed_effective_removal_cases() {
+    crate::tests::test_support::run_isolated_async_cases!(
+        unpaused;
+        pn_a_mixed_put_is_one_stamp_one_event_one_hook,
+        pn_an_effective_removal_fires_on_change_only,
+        pn_a_no_op_removal_put_is_recorded_as_an_empty_put_and_a_refused_one_is_not,
+    );
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -791,7 +967,6 @@ async fn pn_a_no_op_removal_put_is_recorded_as_an_empty_put_and_a_refused_one_is
 
 /// A removal through one host state is what a second host state sharing the same store handle
 /// reads. (One store Arc, so this does not exercise two nodes.)
-#[tokio::test]
 async fn pn_a_removal_is_seen_by_a_second_state_sharing_one_store() {
     for b in backends() {
         let n = b.name;
@@ -809,7 +984,6 @@ async fn pn_a_removal_is_seen_by_a_second_state_sharing_one_store() {
 }
 
 /// A removal survives a restart on the filesystem store.
-#[tokio::test]
 async fn pn_a_removal_survives_a_restart_on_the_filesystem_store() {
     let dir = tempfile::tempdir().expect("tempdir");
     let o;
@@ -829,13 +1003,12 @@ async fn pn_a_removal_survives_a_restart_on_the_filesystem_store() {
 }
 
 // ---------------------------------------------------------------------------------------------
-// Behaviours stackumi depends on, each pinned on its own
+// Behaviours an embedder depends on, each pinned on its own
 // ---------------------------------------------------------------------------------------------
 
 /// D2 atomicity, the success shape: one PUT that sets `secretRefs` and removes the legacy
 /// `secretRef` is one write. `secretRefs` is a string here because D2 keeps "anything that is not
 /// a string or null is 400" (an array member is asserted refused below).
-#[tokio::test]
 async fn pn_a_put_setting_secret_refs_and_nulling_secret_ref_is_one_write() {
     let Some(runner) = have_runner() else { return };
     for b in backends() {
@@ -865,9 +1038,18 @@ async fn pn_a_put_setting_secret_refs_and_nulling_secret_ref_is_one_write() {
     }
 }
 
+#[test]
+fn pn_a_removal_survives_setting_cases() {
+    crate::tests::test_support::run_isolated_async_cases!(
+        unpaused;
+        pn_a_removal_is_seen_by_a_second_state_sharing_one_store,
+        pn_a_removal_survives_a_restart_on_the_filesystem_store,
+        pn_a_put_setting_secret_refs_and_nulling_secret_ref_is_one_write,
+    );
+}
+
 /// D2 atomicity, the refusal shape: whichever member is refused (bad type, authority, `final`,
 /// `$owner`), every other member, set or removed, is left exactly as it was.
-#[tokio::test]
 async fn pn_one_refused_member_leaves_every_other_member_untouched() {
     let Some(runner) = have_runner() else { return };
     for b in backends() {
@@ -902,8 +1084,7 @@ async fn pn_one_refused_member_leaves_every_other_member_untouched() {
     }
 }
 
-/// A `null` on a top-level member removes it (stackumi's dead `nextLedgerSeq` copy).
-#[tokio::test]
+/// A `null` on a top-level member removes it (an embedder's dead `nextLedgerSeq` copy).
 async fn pn_null_on_a_top_level_member_removes_it() {
     for b in backends() {
         let n = b.name;
@@ -924,7 +1105,6 @@ async fn pn_null_on_a_top_level_member_removes_it() {
 ///
 /// The bounds are decided before existence (ADR-0127 D1 step 3, ruled 2026-10-29), so the two
 /// answers are equal.
-#[tokio::test]
 async fn pn_a_bounded_credential_gets_the_same_answer_at_a_free_path_and_an_existing_object() {
     for b in backends() {
         let n = b.name;
@@ -933,18 +1113,45 @@ async fn pn_a_bounded_credential_gets_the_same_answer_at_a_free_path_and_an_exis
         fx.must_put(&fx.alice, &inside, r#"{"root":"1"}"#).await;
         fx.must_put(&fx.alice, &format!("{inside}/exists"), r#"{"k":"v"}"#).await;
         fx.must_put(&fx.alice, &format!("{outside}/exists"), r#"{"k":"v"}"#).await;
-        let m = fx.call("POST", "tokens/sub", Some(&fx.alice), Some("application/json"), &json!({"prefix": inside}).to_string()).await;
+        let m = fx
+            .call(
+                "POST",
+                "tokens/sub",
+                Some(&fx.alice),
+                Some("application/json"),
+                &json!({"prefix": inside}).to_string(),
+            )
+            .await;
         assert_eq!(m.status, StatusCode::OK, "[{n}] mint: {}", m.body);
         let sub = serde_json::from_str::<Value>(&m.body).unwrap()["token"].as_str().expect("token").to_string();
         for (zone, dir) in [("inside", &inside), ("outside", &outside)] {
             for body in [r#"{"k":null}"#, r#"{"nope":null}"#, r#"{"$policy":null}"#] {
                 let existing = fx.answer(&sub, &format!("{dir}/exists"), body).await;
                 let free = fx.answer(&sub, &format!("{dir}/free"), body).await;
-                assert_eq!(existing.status, StatusCode::FORBIDDEN, "[{n}] {zone} {body}: a read-only credential is refused: {}", existing.body);
+                assert_eq!(
+                    existing.status,
+                    StatusCode::FORBIDDEN,
+                    "[{n}] {zone} {body}: a read-only credential is refused: {}",
+                    existing.body
+                );
                 assert_eq!(existing, free, "[{n}] {zone} {body}: existing and free answers must be equal");
             }
         }
         assert_eq!(fx.members(&format!("{inside}/exists")).await, json!({"k":"v"}), "[{n}] nothing removed");
-        assert_eq!(fx.get(Some(&fx.alice), &format!("{inside}/free")).await.status, StatusCode::NOT_FOUND, "[{n}] nothing created");
+        assert_eq!(
+            fx.get(Some(&fx.alice), &format!("{inside}/free")).await.status,
+            StatusCode::NOT_FOUND,
+            "[{n}] nothing created"
+        );
     }
+}
+
+#[test]
+fn pn_one_refused_level_bounded_cases() {
+    crate::tests::test_support::run_isolated_async_cases!(
+        unpaused;
+        pn_one_refused_member_leaves_every_other_member_untouched,
+        pn_null_on_a_top_level_member_removes_it,
+        pn_a_bounded_credential_gets_the_same_answer_at_a_free_path_and_an_existing_object,
+    );
 }

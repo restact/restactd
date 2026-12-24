@@ -6,7 +6,7 @@
 //! visibility. Every test name starts with `prov_` so one filter selects the file:
 //! `cargo test -p restactd --lib prov_` (CI: see the `prov_` steps in ci.yml).
 //!
-//! **How the tests observe anything.** Only over HTTP (`GET /v1/<obj>?meta=provenance`,
+//! **How the tests observe anything.** Only over HTTP (`GET /act/<obj>?meta=provenance`,
 //! reads, deploys) and the executor's event bus (the payload a subscriber would receive:
 //! `event`, `subject`, `actor`). Never through a stored field: where provenance lives in
 //! the store is the implementer's to name.
@@ -89,11 +89,13 @@ impl Pw {
             return None;
         };
         let dir = tempfile::tempdir().expect("tempdir");
-        let store: Arc<dyn Store> = Arc::new(crate::store::FsStore::open(crate::store::fs_store_root(dir.path())).expect("FsStore"));
+        let store: Arc<dyn Store> =
+            Arc::new(crate::store::FsStore::open(crate::store::fs_store_root(dir.path())).expect("FsStore"));
         let inner = WasmtimeExecutor::new(store.clone()).expect("executor");
         let bus = inner.event_bus();
-        let mut pe = crate::process_exec::ProcessExecutor::new(inner, Some(dir.path().to_str().expect("utf8").to_string()))
-            .expect("process executor");
+        let mut pe =
+            crate::process_exec::ProcessExecutor::new(inner, Some(dir.path().to_str().expect("utf8").to_string()))
+                .expect("process executor");
         pe.set_confinement(None);
         pe.with_test_compile_child();
         pe.set_exe(host);
@@ -122,15 +124,15 @@ impl Pw {
     }
 }
 
-/// `GET /v1/<obj>?meta=provenance` as `tok`.
+/// `GET /act/<obj>?meta=provenance` as `tok`.
 async fn facet(w: &W, tok: Option<&str>, obj: &str) -> Resp {
-    w.req("GET", &format!("/v1/{obj}?meta=provenance"), tok, None).await
+    w.req("GET", &format!("/act/{obj}?meta=provenance"), tok, None).await
 }
 
 /// The facet body, asserted `200` (this is the assertion that is red today).
 async fn prov(w: &W, tok: &str, obj: &str) -> Value {
     let r = facet(w, Some(tok), obj).await;
-    assert_eq!(r.status, StatusCode::OK, "GET /v1/{obj}?meta=provenance: {} {}", r.status, r.text);
+    assert_eq!(r.status, StatusCode::OK, "GET /act/{obj}?meta=provenance: {} {}", r.status, r.text);
     r.json
 }
 
@@ -143,14 +145,26 @@ fn stamp(p: &Value, member: &str, subject: &str, actor: Option<&str>, what: &str
         .and_then(Value::as_object)
         .unwrap_or_else(|| panic!("{what}: provenance has no `{member}` object: {p}"));
     for k in m.keys() {
-        assert!(matches!(k.as_str(), "subject" | "actor" | "at"), "{what}: `{member}` carries `{k}` (only subject, actor, at are allowed): {p}");
+        assert!(
+            matches!(k.as_str(), "subject" | "actor" | "at"),
+            "{what}: `{member}` carries `{k}` (only subject, actor, at are allowed): {p}"
+        );
     }
     assert_eq!(m.get("subject").and_then(Value::as_str), Some(subject), "{what}: `{member}.subject`: {p}");
-    assert_eq!(m.get("actor").and_then(Value::as_str), actor, "{what}: `{member}.actor` (None = the member must be absent): {p}");
+    assert_eq!(
+        m.get("actor").and_then(Value::as_str),
+        actor,
+        "{what}: `{member}.actor` (None = the member must be absent): {p}"
+    );
     let at = m.get("at").and_then(Value::as_str).unwrap_or_else(|| panic!("{what}: `{member}.at` missing: {p}"));
     let b = at.as_bytes();
     let shaped = b.len() == 20
-        && b[4] == b'-' && b[7] == b'-' && b[10] == b'T' && b[13] == b':' && b[16] == b':' && b[19] == b'Z'
+        && b[4] == b'-'
+        && b[7] == b'-'
+        && b[10] == b'T'
+        && b[13] == b':'
+        && b[16] == b':'
+        && b[19] == b'Z'
         && b.iter().enumerate().all(|(i, c)| matches!(i, 4 | 7 | 10 | 13 | 16 | 19) || c.is_ascii_digit());
     assert!(shaped, "{what}: `{member}.at` must be RFC 3339 UTC seconds (YYYY-MM-DDTHH:MM:SSZ), got {at:?}");
 }
@@ -163,7 +177,7 @@ fn pol(read: &str, write_extra: &str) -> Value {
 async fn put_if(w: &W, tok: &str, obj: &str, if_match: Option<&str>, body: &str) -> StatusCode {
     let mut rq = Request::builder()
         .method("PUT")
-        .uri(format!("/v1/{obj}"))
+        .uri(format!("/act/{obj}"))
         .header(header::AUTHORIZATION, format!("Bearer {tok}"))
         .header(header::CONTENT_TYPE, "application/json");
     if let Some(m) = if_match {
@@ -193,7 +207,6 @@ fn writer_src(target: &str) -> String {
 /// capability write (a verb's `obj.setAt`, plain and `runs_as=owner`), blob write.
 /// Kills: a store write path that commits without recording provenance (one per kind);
 /// provenance recorded for the first write only; `created` overwritten by later writes.
-#[tokio::test(flavor = "multi_thread")]
 async fn prov_records_every_committed_mutation_kind() {
     for b in bk() {
         let Some(w) = W::new(b.store.clone()) else {
@@ -207,7 +220,7 @@ async fn prov_records_every_committed_mutation_kind() {
         // Control (passes today): the data-plane writes themselves succeed.
         let put = |tok: String, body: Value| {
             let (w, o) = (&w, o.clone());
-            async move { w.req("PUT", &format!("/v1/{o}"), Some(&tok), Some(body)).await }
+            async move { w.req("PUT", &format!("/act/{o}"), Some(&tok), Some(body)).await }
         };
         let r = put(at.clone(), json!({"k": "1", "$policy": pol("public", &format!("sub:{bob}"))})).await;
         assert_eq!(r.status, StatusCode::CREATED, "[{n}] create: {}", r.text);
@@ -267,11 +280,17 @@ async fn prov_records_every_committed_mutation_kind() {
         w.obj(&at, &sw).await;
         w.must_deploy(&at, &format!("{sw}:run"), "kind=action&runs_as=owner&exec=public", &writer_src(&swt)).await;
         is_ok(&w.hit(&bt, &format!("{sw}:run")).await, "bob invokes alice's elevated writer");
-        stamp(&prov(&w, &at, &swt).await, "updated", &alice, None, &format!("[{n}] switched frame: subject is the owner, never the invoker"));
+        stamp(
+            &prov(&w, &at, &swt).await,
+            "updated",
+            &alice,
+            None,
+            &format!("[{n}] switched frame: subject is the owner, never the invoker"),
+        );
 
         // blob write: created and updated both recorded at creation.
         let blob = uniq("blob");
-        let r = w.raw("PUT", &format!("/v1/{blob}"), &bt, "application/octet-stream", vec![1, 2, 3, 4]).await;
+        let r = w.raw("PUT", &format!("/act/{blob}"), &bt, "application/octet-stream", vec![1, 2, 3, 4]).await;
         assert!(r.status.is_success(), "[{n}] blob write: {} {}", r.status, r.text);
         let p = prov(&w, &bt, &blob).await;
         stamp(&p, "created", &bob, None, &format!("[{n}] blob create"));
@@ -284,7 +303,6 @@ async fn prov_records_every_committed_mutation_kind() {
 /// id never appears; the facet is never part of the object's representation.
 /// Kills: dropping `actor`; recording the grant id (or the whole delegation record);
 /// leaking `provenance` into the representation; the previous write's actor surviving.
-#[tokio::test(flavor = "multi_thread")]
 async fn prov_delegated_write_records_the_actor_and_never_a_grant_id() {
     for b in bk() {
         let Some(w) = W::new(b.store.clone()) else {
@@ -296,7 +314,14 @@ async fn prov_delegated_write_records_the_actor_and_never_a_grant_id() {
         let o = uniq("pd");
 
         // Control (passes today): the delegated token creates and writes as alice.
-        let r = w.req("PUT", &format!("/v1/{o}"), Some(&dt), Some(json!({"k": "1", "$policy": pol("public", &format!("sub:{bob}"))}))).await;
+        let r = w
+            .req(
+                "PUT",
+                &format!("/act/{o}"),
+                Some(&dt),
+                Some(json!({"k": "1", "$policy": pol("public", &format!("sub:{bob}"))})),
+            )
+            .await;
         assert_eq!(r.status, StatusCode::CREATED, "[{n}] delegated create: {}", r.text);
 
         let r = facet(&w, Some(&at), &o).await;
@@ -309,21 +334,21 @@ async fn prov_delegated_write_records_the_actor_and_never_a_grant_id() {
         let created0 = p["created"].clone();
 
         // The representation never surfaces provenance.
-        let rep = w.req("GET", &format!("/v1/{o}"), Some(&at), None).await;
+        let rep = w.req("GET", &format!("/act/{o}"), Some(&at), None).await;
         assert_eq!(rep.status, StatusCode::OK);
         for banned in ["provenance", "created", "updated", "\"actor\""] {
             assert!(!rep.text.contains(banned), "[{n}] the representation surfaces `{banned}`: {}", rep.text);
         }
 
         // An ordinary write by bob afterwards: `updated` has NO actor; `created` keeps its.
-        let r = w.req("PUT", &format!("/v1/{o}"), Some(&bt), Some(json!({"k": "2"}))).await;
+        let r = w.req("PUT", &format!("/act/{o}"), Some(&bt), Some(json!({"k": "2"}))).await;
         assert_eq!(r.status, StatusCode::NO_CONTENT, "[{n}] {}", r.text);
         let p = prov(&w, &at, &o).await;
         stamp(&p, "updated", &bob, None, &format!("[{n}] an ordinary write after a delegated one"));
         assert_eq!(p["created"], created0, "[{n}] `created` keeps its actor");
 
         // Delegated update: back to actor = bob, subject = alice.
-        let r = w.req("PUT", &format!("/v1/{o}"), Some(&dt), Some(json!({"k": "3"}))).await;
+        let r = w.req("PUT", &format!("/act/{o}"), Some(&dt), Some(json!({"k": "3"}))).await;
         assert_eq!(r.status, StatusCode::NO_CONTENT, "[{n}] {}", r.text);
         let r = facet(&w, Some(&at), &o).await;
         stamp(&r.json, "updated", &alice, Some(&bob), &format!("[{n}] delegated update"));
@@ -331,7 +356,7 @@ async fn prov_delegated_write_records_the_actor_and_never_a_grant_id() {
 
         // A delegated BLOB write is a mutation too.
         let blob = uniq("pdb");
-        let r = w.raw("PUT", &format!("/v1/{blob}"), &dt, "application/octet-stream", vec![9, 9, 9]).await;
+        let r = w.raw("PUT", &format!("/act/{blob}"), &dt, "application/octet-stream", vec![9, 9, 9]).await;
         assert!(r.status.is_success(), "[{n}] delegated blob write: {} {}", r.status, r.text);
         let r = facet(&w, Some(&at), &blob).await;
         assert_eq!(r.status, StatusCode::OK, "[{n}] {}", r.text);
@@ -340,7 +365,9 @@ async fn prov_delegated_write_records_the_actor_and_never_a_grant_id() {
         assert!(!r.text.contains(&gid), "[{n}] grant id in {}", r.text);
 
         // Delegated `$policy` write by a read-write grant.
-        let r = w.req("PUT", &format!("/v1/{o}"), Some(&dt), Some(json!({"$policy": pol("public", &format!("sub:{bob}"))}))).await;
+        let r = w
+            .req("PUT", &format!("/act/{o}"), Some(&dt), Some(json!({"$policy": pol("public", &format!("sub:{bob}"))})))
+            .await;
         assert_eq!(r.status, StatusCode::NO_CONTENT, "[{n}] {}", r.text);
         stamp(&prov(&w, &at, &o).await, "updated", &alice, Some(&bob), &format!("[{n}] delegated $policy write"));
     }
@@ -352,7 +379,6 @@ async fn prov_delegated_write_records_the_actor_and_never_a_grant_id() {
 /// write then records its own.
 /// Kills: inventing a record for a legacy object (`updated` from a clock or the owner);
 /// `404` for a readable legacy object.
-#[tokio::test(flavor = "multi_thread")]
 async fn prov_a_pre_feature_object_has_no_members_until_it_is_written() {
     for b in bk() {
         let Some(w) = W::new(b.store.clone()) else {
@@ -366,10 +392,13 @@ async fn prov_a_pre_feature_object_has_no_members_until_it_is_written() {
         attrs.insert("$owner".to_string(), serde_json::Value::from(alice.clone()));
         w.store.put_attrs(&o, &attrs).expect("legacy object");
         // Control (passes today): the object is readable.
-        assert_eq!(w.req("GET", &format!("/v1/{o}"), Some(&at), None).await.status, StatusCode::OK);
+        assert_eq!(w.req("GET", &format!("/act/{o}"), Some(&at), None).await.status, StatusCode::OK);
         let p = prov(&w, &at, &o).await;
-        assert!(p.get("created").is_none() && p.get("updated").is_none(), "[{n}] a legacy object has no provenance members: {p}");
-        let r = w.req("PUT", &format!("/v1/{o}"), Some(&at), Some(json!({"k": "w"}))).await;
+        assert!(
+            p.get("created").is_none() && p.get("updated").is_none(),
+            "[{n}] a legacy object has no provenance members: {p}"
+        );
+        let r = w.req("PUT", &format!("/act/{o}"), Some(&at), Some(json!({"k": "w"}))).await;
         assert_eq!(r.status, StatusCode::NO_CONTENT, "[{n}] {}", r.text);
         stamp(&prov(&w, &at, &o).await, "updated", &alice, None, &format!("[{n}] after a first post-feature write"));
     }
@@ -380,7 +409,6 @@ async fn prov_a_pre_feature_object_has_no_members_until_it_is_written() {
 /// unknown-facet and `policy` facets behave as today.
 /// Kills: gating on write/manage; skipping the gate for the delegated or anonymous
 /// caller; a status that differs from the object's own refusal (an existence oracle).
-#[tokio::test(flavor = "multi_thread")]
 async fn prov_facet_is_read_gated_exactly_like_get() {
     for b in bk() {
         let Some(w) = W::new(b.store.clone()) else {
@@ -391,14 +419,24 @@ async fn prov_facet_is_read_gated_exactly_like_get() {
         let ct = token(&uniq("carol"));
         let (private, open, ghost) = (uniq("priv"), uniq("open"), uniq("ghost"));
         // private: read owner + bob; open: read public, write owner only.
-        let r = w.req("PUT", &format!("/v1/{private}"), Some(&at), Some(json!({"k": "1", "$policy": {"read": ["owner", format!("sub:{bob}")], "write": ["owner"], "delete": ["owner"]}}))).await;
+        let r = w.req("PUT", &format!("/act/{private}"), Some(&at), Some(json!({"k": "1", "$policy": {"read": ["owner", format!("sub:{bob}")], "write": ["owner"], "delete": ["owner"]}}))).await;
         assert_eq!(r.status, StatusCode::CREATED, "{}", r.text);
-        let r = w.req("PUT", &format!("/v1/{open}"), Some(&at), Some(json!({"k": "1", "$policy": {"read": ["public"], "write": ["owner"], "delete": ["owner"]}}))).await;
+        let r = w
+            .req(
+                "PUT",
+                &format!("/act/{open}"),
+                Some(&at),
+                Some(json!({"k": "1", "$policy": {"read": ["public"], "write": ["owner"], "delete": ["owner"]}})),
+            )
+            .await;
         assert_eq!(r.status, StatusCode::CREATED, "{}", r.text);
 
         // Controls (pass today): the unknown facet is 400, the policy facet works for the owner.
-        assert_eq!(w.req("GET", &format!("/v1/{private}?meta=nonsense"), Some(&at), None).await.status, StatusCode::BAD_REQUEST);
-        assert_eq!(w.req("GET", &format!("/v1/{private}?meta=policy"), Some(&at), None).await.status, StatusCode::OK);
+        assert_eq!(
+            w.req("GET", &format!("/act/{private}?meta=nonsense"), Some(&at), None).await.status,
+            StatusCode::BAD_REQUEST
+        );
+        assert_eq!(w.req("GET", &format!("/act/{private}?meta=policy"), Some(&at), None).await.status, StatusCode::OK);
 
         // Readers get the facet -- including a reader who cannot WRITE (so not manage-gated).
         assert_eq!(facet(&w, Some(&at), &private).await.status, StatusCode::OK, "[{n}] owner");
@@ -407,19 +445,19 @@ async fn prov_facet_is_read_gated_exactly_like_get() {
         let r = facet(&w, Some(&ct), &open).await;
         assert_eq!(r.status, StatusCode::OK, "[{n}] a stranger reads a public object's provenance: {}", r.text);
         let r = facet(&w, None, &open).await;
-        let get_anon = w.req("GET", &format!("/v1/{open}"), None, None).await;
+        let get_anon = w.req("GET", &format!("/act/{open}"), None, None).await;
         assert_eq!(r.status, get_anon.status, "[{n}] anonymous: the facet answers as GET does");
 
         // Non-readers get EXACTLY the object's own refusal.
         for (who, tok) in [("stranger", Some(ct.as_str())), ("anonymous", None)] {
-            let g = w.req("GET", &format!("/v1/{private}"), tok, None).await;
+            let g = w.req("GET", &format!("/act/{private}"), tok, None).await;
             assert_ne!(g.status, StatusCode::OK, "[{n}] control: {who} cannot read the object");
             let f = facet(&w, tok, &private).await;
             assert_eq!(f.status, g.status, "[{n}] {who}: facet {} vs GET {}: {}", f.status, g.status, f.text);
             assert_eq!(code(&f), code(&g), "[{n}] {who}: same problem code as GET");
         }
         // An absent object answers as GET does.
-        let g = w.req("GET", &format!("/v1/{ghost}"), Some(&at), None).await;
+        let g = w.req("GET", &format!("/act/{ghost}"), Some(&at), None).await;
         let f = facet(&w, Some(&at), &ghost).await;
         assert_eq!(f.status, g.status, "[{n}] absent object: facet {} vs GET {}", f.status, g.status);
 
@@ -434,7 +472,6 @@ async fn prov_facet_is_read_gated_exactly_like_get() {
 /// throws -- leaves the facet byte-identical.
 /// Kills: recording provenance before the write is known to commit (or outside the
 /// write's lock/transaction).
-#[tokio::test(flavor = "multi_thread")]
 async fn prov_a_failed_write_leaves_no_provenance_change() {
     for b in bk() {
         let Some(w) = W::new(b.store.clone()) else {
@@ -444,15 +481,19 @@ async fn prov_a_failed_write_leaves_no_provenance_change() {
         let (_alice, at, bob, bt) = pair();
         let ct = token(&uniq("carol"));
         let o = uniq("atom");
-        let r = w.req("PUT", &format!("/v1/{o}"), Some(&at), Some(json!({"k": "1", "$policy": {"read": ["public"], "write": ["owner", format!("sub:{bob}")], "delete": ["owner"]}}))).await;
+        let r = w.req("PUT", &format!("/act/{o}"), Some(&at), Some(json!({"k": "1", "$policy": {"read": ["public"], "write": ["owner", format!("sub:{bob}")], "delete": ["owner"]}}))).await;
         assert_eq!(r.status, StatusCode::CREATED, "{}", r.text);
-        let r = w.req("PUT", &format!("/v1/{o}"), Some(&bt), Some(json!({"k": "2"}))).await;
+        let r = w.req("PUT", &format!("/act/{o}"), Some(&bt), Some(json!({"k": "2"}))).await;
         assert_eq!(r.status, StatusCode::NO_CONTENT, "{}", r.text);
         let before = prov(&w, &at, &o).await;
         stamp(&before, "updated", &bob, None, &format!("[{n}] baseline"));
 
         // 412: a stale precondition.
-        assert_eq!(put_if(&w, &at, &o, Some("\"nope\""), r#"{"k":"3"}"#).await, StatusCode::PRECONDITION_FAILED, "[{n}] control: the precondition fails");
+        assert_eq!(
+            put_if(&w, &at, &o, Some("\"nope\""), r#"{"k":"3"}"#).await,
+            StatusCode::PRECONDITION_FAILED,
+            "[{n}] control: the precondition fails"
+        );
         assert_eq!(prov(&w, &at, &o).await, before, "[{n}] a 412 changed provenance");
         // Refusal: a stranger may not write.
         let s = put_if(&w, &ct, &o, None, r#"{"k":"4"}"#).await;
@@ -467,12 +508,22 @@ async fn prov_a_failed_write_leaves_no_provenance_change() {
         let v = uniq("boom");
         w.obj(&at, &v).await;
         let pv = prov(&w, &at, &v).await;
-        w.must_deploy(&at, &format!("{v}:run"), "kind=action&exec=public", r#"function invoke(i){ obj.set("k","x"); throw new Error("boom"); }"#).await;
+        w.must_deploy(
+            &at,
+            &format!("{v}:run"),
+            "kind=action&exec=public",
+            r#"function invoke(i){ obj.set("k","x"); throw new Error("boom"); }"#,
+        )
+        .await;
         let r = w.hit(&at, &format!("{v}:run")).await;
         assert!(!r.status.is_success(), "[{n}] control: the verb fails: {}", r.text);
         let data_moved = w.text(&at, &v, "k").await == "x";
         let after = prov(&w, &at, &v).await;
-        assert_eq!(after != pv, data_moved, "[{n}] provenance must move exactly when the write committed (data moved: {data_moved}): {pv} -> {after}");
+        assert_eq!(
+            after != pv,
+            data_moved,
+            "[{n}] provenance must move exactly when the write committed (data moved: {data_moved}): {pv} -> {after}"
+        );
     }
 }
 
@@ -508,7 +559,11 @@ async fn core_plain_frame(p: &Pw, n: &str) {
     let ev = p.writes_after(&tgt, before);
     assert_eq!(ev.len(), 1, "[{n}] one event for the frame's write: {ev:?}");
     assert_eq!(ev[0]["subject"], alice.as_str(), "[{n}] subject keeps its meaning: {ev:?}");
-    assert_eq!(ev[0]["actor"], bob.as_str(), "[{n}] D9: a write inside a frame the delegated request caused carries the actor: {ev:?}");
+    assert_eq!(
+        ev[0]["actor"],
+        bob.as_str(),
+        "[{n}] D9: a write inside a frame the delegated request caused carries the actor: {ev:?}"
+    );
     let pv = prov(w, &at, &tgt).await;
     stamp(&pv, "updated", &alice, Some(&bob), &format!("[{n}] frame write"));
 }
@@ -595,7 +650,7 @@ async fn core_stamped_frame(p: &Pw, n: &str) {
 
     for (who, tok) in [("bob's own bearer", Some(bt.as_str())), ("an anonymous caller", None)] {
         let before = p.write_count(&tgt);
-        let r = w.req("POST", &format!("/v1/{st}:run"), tok, Some(json!({}))).await;
+        let r = w.req("POST", &format!("/act/{st}:run"), tok, Some(json!({}))).await;
         is_ok(&r, who);
         let ev = p.writes_after(&tgt, before);
         assert_eq!(ev.len(), 1, "[{n}] {who}: {ev:?}");
@@ -605,7 +660,6 @@ async fn core_stamped_frame(p: &Pw, n: &str) {
     }
 }
 
-#[tokio::test(flavor = "multi_thread")]
 async fn prov_event_actor_for_a_delegated_invoke_that_writes() {
     for b in bk() {
         let Some(p) = Pw::new(b.store.clone()) else {
@@ -615,7 +669,6 @@ async fn prov_event_actor_for_a_delegated_invoke_that_writes() {
     }
 }
 
-#[tokio::test(flavor = "multi_thread")]
 async fn prov_the_record_is_unchanged_across_a_runs_as_switch() {
     for b in bk() {
         let Some(p) = Pw::new(b.store.clone()) else {
@@ -625,7 +678,6 @@ async fn prov_the_record_is_unchanged_across_a_runs_as_switch() {
     }
 }
 
-#[tokio::test(flavor = "multi_thread")]
 async fn prov_a_stamped_elevated_frame_carries_the_stamps_actor() {
     for b in bk() {
         let Some(p) = Pw::new(b.store.clone()) else {
@@ -641,7 +693,6 @@ async fn prov_a_stamped_elevated_frame_carries_the_stamps_actor() {
 /// shared fs store, so a worker that did not receive the record shows no actor in either.
 /// Kills: the spawn envelope/`WorkerRequest` dropping the record; the worker not
 /// restoring it onto the frame; the stamp's actor lost on the wire.
-#[tokio::test(flavor = "multi_thread")]
 async fn prov_frames_under_process_isolation() {
     let Some(p) = Pw::process() else {
         return;
@@ -658,7 +709,6 @@ async fn prov_frames_under_process_isolation() {
 /// `actor` = bob, and both objects record the actor. Control: alice's own PUT does the
 /// same with no actor anywhere.
 /// Kills: clearing the record around `fire_hook`; the chain's second hop dropping it.
-#[tokio::test(flavor = "multi_thread")]
 async fn prov_hooks_and_hook_chains_carry_the_actor() {
     for b in bk() {
         let Some(p) = Pw::new(b.store.clone()) else {
@@ -669,13 +719,25 @@ async fn prov_hooks_and_hook_chains_carry_the_actor() {
         let (c, q, rec) = (uniq("hc"), uniq("hq"), uniq("hrec"));
         w.obj(&at, &q).await;
         w.obj(&at, &rec).await;
-        w.must_deploy(&at, &format!("{c}/{{id}}:onCreate"), "kind=action", &format!(r#"function invoke(i){{ obj.setAt("{q}","k",obj.path()); return "ok"; }}"#)).await;
-        w.must_deploy(&at, &format!("{q}:onChange"), "kind=action", &format!(r#"function invoke(i){{ obj.setAt("{rec}","k",String(i)); return "ok"; }}"#)).await;
+        w.must_deploy(
+            &at,
+            &format!("{c}/{{id}}:onCreate"),
+            "kind=action",
+            &format!(r#"function invoke(i){{ obj.setAt("{q}","k",obj.path()); return "ok"; }}"#),
+        )
+        .await;
+        w.must_deploy(
+            &at,
+            &format!("{q}:onChange"),
+            "kind=action",
+            &format!(r#"function invoke(i){{ obj.setAt("{rec}","k",String(i)); return "ok"; }}"#),
+        )
+        .await;
         let (_g, dt) = w.grant(&at, &bob, false).await;
 
         // Control: alice's own write fires the chain; no actor on either hop.
         let (bq, br) = (p.write_count(&q), p.write_count(&rec));
-        let r = w.req("PUT", &format!("/v1/{c}/own"), Some(&at), Some(json!({"v": "1"}))).await;
+        let r = w.req("PUT", &format!("/act/{c}/own"), Some(&at), Some(json!({"v": "1"}))).await;
         assert_eq!(r.status, StatusCode::CREATED, "{}", r.text);
         let (eq, er) = (p.writes_after(&q, bq), p.writes_after(&rec, br));
         assert!(!eq.is_empty() && !er.is_empty(), "[{n}] control: the chain fires: q={eq:?} rec={er:?}");
@@ -686,7 +748,7 @@ async fn prov_hooks_and_hook_chains_carry_the_actor() {
 
         // Delegated.
         let (bq, br) = (p.write_count(&q), p.write_count(&rec));
-        let r = w.req("PUT", &format!("/v1/{c}/dg"), Some(&dt), Some(json!({"v": "1"}))).await;
+        let r = w.req("PUT", &format!("/act/{c}/dg"), Some(&dt), Some(json!({"v": "1"}))).await;
         assert_eq!(r.status, StatusCode::CREATED, "{}", r.text);
         let (eq, er) = (p.writes_after(&q, bq), p.writes_after(&rec, br));
         assert!(!eq.is_empty() && !er.is_empty(), "[{n}] the chain fires: q={eq:?} rec={er:?}");
@@ -706,7 +768,6 @@ async fn prov_hooks_and_hook_chains_carry_the_actor() {
 /// Both fire in the same sweep, against different targets, so neither can borrow the
 /// other's label.
 /// Kills: the firing path building its frame without the stored registration's actor.
-#[tokio::test(flavor = "multi_thread")]
 async fn prov_a_registration_firing_carries_the_actor() {
     for b in bk() {
         let Some(p) = Pw::new(b.store.clone()) else {
@@ -750,7 +811,7 @@ async fn prov_a_registration_firing_carries_the_actor() {
 async fn start_op(w: &W, tok: &str, route: &str) -> String {
     let rq = Request::builder()
         .method("POST")
-        .uri(format!("/v1/{route}"))
+        .uri(format!("/act/{route}"))
         .header(header::AUTHORIZATION, format!("Bearer {tok}"))
         .header(header::CONTENT_TYPE, "application/json")
         .header("prefer", "respond-async")
@@ -785,7 +846,6 @@ async fn finish_op(w: &W, tok: &str, id: &str) -> Value {
 /// is success + actor.)
 /// Kills: the continuation dropping the record (`start_async` carrying only a bool);
 /// re-checking liveness at completion; the actor lost between kickoff and continuation.
-#[tokio::test(flavor = "multi_thread")]
 async fn prov_an_async_operation_started_under_delegation_carries_the_actor() {
     for b in bk() {
         let Some(p) = Pw::new(b.store.clone()) else {
@@ -834,7 +894,6 @@ async fn prov_an_async_operation_started_under_delegation_carries_the_actor() {
 /// (`persist_object_data`, default) and the atomic-invocation batch
 /// (`persist_atomic`) -- is a committed mutation and records subject and actor.
 /// Kills: dropping the stamp from either commit path.
-#[tokio::test(flavor = "multi_thread")]
 async fn prov_a_verbs_own_bound_write_records_subject_and_actor() {
     for atomic in [false, true] {
         for b in bk() {
@@ -867,7 +926,6 @@ async fn prov_a_verbs_own_bound_write_records_subject_and_actor() {
 /// D6 a: a hook DEPLOYED under delegation is stamped; when it fires for an ORDINARY
 /// write (no actor on the writer) its frame still carries the stamp's actor.
 /// Kills: `fire_hook` not taking the live stamp's actor.
-#[tokio::test(flavor = "multi_thread")]
 async fn prov_a_stamped_hook_carries_the_stamps_actor_for_an_ordinary_write() {
     for b in bk() {
         let Some(p) = Pw::new(b.store.clone()) else {
@@ -880,7 +938,7 @@ async fn prov_a_stamped_hook_carries_the_stamps_actor_for_an_ordinary_write() {
         let (_g, dt) = w.grant(&at, &bob, false).await;
         w.must_deploy(&dt, &format!("{c}/{{id}}:onCreate"), "kind=action", &hook_src(&mark)).await;
         let before = p.write_count(&mark);
-        let r = w.req("PUT", &format!("/v1/{c}/a"), Some(&at), Some(json!({"v": "1"}))).await;
+        let r = w.req("PUT", &format!("/act/{c}/a"), Some(&at), Some(json!({"v": "1"}))).await;
         assert_eq!(r.status, StatusCode::CREATED, "{}", r.text);
         let evs = p.writes_after(&mark, before);
         assert!(!evs.is_empty(), "[{n}] the stamped hook fires");
@@ -895,7 +953,6 @@ async fn prov_a_stamped_hook_carries_the_stamps_actor_for_an_ordinary_write() {
 /// D10: the record is system-owned -- a client write of `$provenance` is refused as
 /// any reserved field, and a refused write moves nothing.
 /// Kills: admitting `$provenance` through the data plane.
-#[tokio::test(flavor = "multi_thread")]
 async fn prov_a_client_cannot_write_the_record() {
     for b in bk() {
         let Some(p) = Pw::new(b.store.clone()) else {
@@ -906,7 +963,12 @@ async fn prov_a_client_cannot_write_the_record() {
         let o = uniq("cw");
         w.obj(&at, &o).await;
         let r = w
-            .req("PUT", &format!("/v1/{o}"), Some(&at), Some(json!({"$provenance": "{\"updated\":{\"subject\":\"mallory\"}}"})))
+            .req(
+                "PUT",
+                &format!("/act/{o}"),
+                Some(&at),
+                Some(json!({"$provenance": "{\"updated\":{\"subject\":\"mallory\"}}"})),
+            )
             .await;
         assert_eq!(r.status, StatusCode::BAD_REQUEST, "[{n}] {}", r.text);
         stamp(&prov(w, &at, &o).await, "updated", &alice, None, &format!("[{n}] unmoved"));
@@ -916,7 +978,6 @@ async fn prov_a_client_cannot_write_the_record() {
 /// D6 a: a delegated POST carrying an `Idempotency-Key` takes the replay-guarded edge
 /// (`invoke_action`'s keyed branch); its frame carries the actor all the same.
 /// Kills: that branch building its executor call without the record.
-#[tokio::test(flavor = "multi_thread")]
 async fn prov_a_keyed_action_carries_the_actor() {
     for b in bk() {
         let Some(p) = Pw::new(b.store.clone()) else {
@@ -931,7 +992,7 @@ async fn prov_a_keyed_action_carries_the_actor() {
         let (_g, dt) = w.grant(&at, &bob, false).await;
         let rq = Request::builder()
             .method("POST")
-            .uri(format!("/v1/{a}:run"))
+            .uri(format!("/act/{a}:run"))
             .header(header::AUTHORIZATION, format!("Bearer {dt}"))
             .header(header::CONTENT_TYPE, "application/json")
             .header("Idempotency-Key", uniq("idem"))
@@ -946,7 +1007,6 @@ async fn prov_a_keyed_action_carries_the_actor() {
 /// D6 a: a NATIVE (host-implemented) verb's frame carries the record, so its writes
 /// record the actor too.
 /// Kills: `invoke_native` running its handler outside the frame's write scope.
-#[tokio::test(flavor = "multi_thread")]
 async fn prov_a_native_verbs_writes_carry_the_actor() {
     for b in bk() {
         // A unique object per run: the PostgreSQL store outlives the test.
@@ -990,7 +1050,7 @@ async fn at_key_cap(w: &W, tok: &str, name: &str) {
 
 async fn at_key_cap_n(w: &W, tok: &str, name: &str, props: usize) {
     let body: serde_json::Map<String, Value> = (0..props).map(|i| (format!("p{i}"), json!("v"))).collect();
-    let r = w.req("PUT", &format!("/v1/{name}"), Some(tok), Some(Value::Object(body))).await;
+    let r = w.req("PUT", &format!("/act/{name}"), Some(tok), Some(Value::Object(body))).await;
     assert_eq!(r.status, StatusCode::CREATED, "{name} at the key cap: {}", r.text);
 }
 
@@ -1000,7 +1060,6 @@ const REWRITER: &str = r#"function invoke(i){ obj.set("p0", String(i)); return "
 /// the fix the first write stored 1025 keys (the record added after the check) and every
 /// later write was refused 413. Each step writes TWICE.
 /// Kills: the record counted by `check_object_size`.
-#[tokio::test(flavor = "multi_thread")]
 async fn prov_an_object_at_the_key_cap_stays_writable() {
     for atomic in [false, true] {
         for b in bk() {
@@ -1016,7 +1075,7 @@ async fn prov_an_object_at_the_key_cap_stays_writable() {
             }
             // Data-plane PUT of an existing key, twice.
             for k in 0..2 {
-                let r = w.req("PUT", &format!("/v1/{dp}"), Some(&at), Some(json!({"p0": format!("w{k}")}))).await;
+                let r = w.req("PUT", &format!("/act/{dp}"), Some(&at), Some(json!({"p0": format!("w{k}")}))).await;
                 assert_eq!(r.status, StatusCode::NO_CONTENT, "[{n}] data-plane write {k} at the cap: {}", r.text);
             }
             // The bound instance's own `object.set` (buffered, or the atomic batch), twice.
@@ -1044,12 +1103,17 @@ async fn prov_an_object_at_the_key_cap_stays_writable() {
             at_key_cap_n(w, &at, &pol, 1022).await;
             for k in 0..3 {
                 let r = w
-                    .req("PUT", &format!("/v1/{pol}"), Some(&at), Some(json!({"$policy": {"write": ["owner"], "read": ["owner"]}, "p1": format!("{k}")})))
+                    .req(
+                        "PUT",
+                        &format!("/act/{pol}"),
+                        Some(&at),
+                        Some(json!({"$policy": {"write": ["owner"], "read": ["owner"]}, "p1": format!("{k}")})),
+                    )
                     .await;
                 assert_eq!(r.status, StatusCode::NO_CONTENT, "[{n}] $policy write {k} at the cap: {}", r.text);
             }
             // Over the cap by one USER key is still refused (the cap did not move).
-            let r = w.req("PUT", &format!("/v1/{dp}"), Some(&at), Some(json!({"extra": "x"}))).await;
+            let r = w.req("PUT", &format!("/act/{dp}"), Some(&at), Some(json!({"extra": "x"}))).await;
             assert_eq!(r.status, StatusCode::PAYLOAD_TOO_LARGE, "[{n}] the documented cap still binds: {}", r.text);
         }
     }
@@ -1057,7 +1121,6 @@ async fn prov_an_object_at_the_key_cap_stays_writable() {
 
 /// B1, bytes: one property sized just under the byte cap; a rewrite must still land.
 /// Kills: the record counted by the byte cap.
-#[tokio::test(flavor = "multi_thread")]
 async fn prov_an_object_at_the_byte_cap_stays_writable() {
     for b in bk() {
         let Some(p) = Pw::new(b.store.clone()) else {
@@ -1072,8 +1135,15 @@ async fn prov_an_object_at_the_byte_cap_stays_writable() {
         let used = "$owner".len() + alice.len() + "small".len() + 1 + "big".len();
         let big = "x".repeat(1024 * 1024 - 20 - used);
         for k in 0..2 {
-            let r = w.req("PUT", &format!("/v1/{o}"), Some(&at), Some(json!({"big": big.clone(), "small": format!("{k}")}))).await;
-            assert_eq!(r.status, if k == 0 { StatusCode::CREATED } else { StatusCode::NO_CONTENT }, "[{n}] write {k} just under the byte cap: {}", r.text);
+            let r = w
+                .req("PUT", &format!("/act/{o}"), Some(&at), Some(json!({"big": big.clone(), "small": format!("{k}")})))
+                .await;
+            assert_eq!(
+                r.status,
+                if k == 0 { StatusCode::CREATED } else { StatusCode::NO_CONTENT },
+                "[{n}] write {k} just under the byte cap: {}",
+                r.text
+            );
         }
     }
 }
@@ -1082,7 +1152,6 @@ async fn prov_an_object_at_the_byte_cap_stays_writable() {
 /// `obj.get`, not in the event payload -- which is what makes excluding it from the caps
 /// safe.
 /// Kills: the record leaking into a representation / a verb's view.
-#[tokio::test(flavor = "multi_thread")]
 async fn prov_the_record_never_surfaces_outside_the_facet() {
     for b in bk() {
         let Some(p) = Pw::new(b.store.clone()) else {
@@ -1091,9 +1160,9 @@ async fn prov_the_record_never_surfaces_outside_the_facet() {
         let (n, w) = (b.name, &p.w);
         let (_alice, at, _bob, _bt) = pair();
         let (o, v) = (uniq("sf"), uniq("sv"));
-        let r = w.req("PUT", &format!("/v1/{o}"), Some(&at), Some(json!({"k": "1"}))).await;
+        let r = w.req("PUT", &format!("/act/{o}"), Some(&at), Some(json!({"k": "1"}))).await;
         assert_eq!(r.status, StatusCode::CREATED, "{}", r.text);
-        let g = w.req("GET", &format!("/v1/{o}"), Some(&at), None).await;
+        let g = w.req("GET", &format!("/act/{o}"), Some(&at), None).await;
         assert!(!g.text.contains("provenance"), "[{n}] representation: {}", g.text);
         w.obj(&at, &v).await;
         w.must_deploy(
@@ -1115,7 +1184,6 @@ async fn prov_the_record_never_surfaces_outside_the_facet() {
 /// anonymous write (the event's `subject` is null), and a principal whose subject is
 /// literally `anonymous` is refused (restact#276: reserved), so it cannot be confused with it.
 /// Kills: recording `principal.label()` (which renders both as "anonymous").
-#[tokio::test(flavor = "multi_thread")]
 async fn prov_an_anonymous_write_has_no_subject_and_a_user_named_anonymous_is_refused() {
     for b in bk() {
         let (Some(p), Some(pn)) = (Pw::anonymous_mode(b.store.clone()), Pw::new(b.store.clone())) else {
@@ -1123,7 +1191,7 @@ async fn prov_an_anonymous_write_has_no_subject_and_a_user_named_anonymous_is_re
         };
         let (n, w, wn) = (b.name, &p.w, &pn.w);
         let (anon, named) = (uniq("an"), uniq("nm"));
-        let r = w.req("PUT", &format!("/v1/{anon}"), None, Some(json!({"k": "1"}))).await;
+        let r = w.req("PUT", &format!("/act/{anon}"), None, Some(json!({"k": "1"}))).await;
         assert_eq!(r.status, StatusCode::CREATED, "[{n}] anonymous create: {}", r.text);
         let f = facet(w, None, &anon).await;
         assert_eq!(f.status, StatusCode::OK, "[{n}] {}", f.text);
@@ -1136,12 +1204,12 @@ async fn prov_an_anonymous_write_has_no_subject_and_a_user_named_anonymous_is_re
         // anonymous principal by being REFUSED (restact#276: the subject is reserved), so
         // no record can carry it; an ordinary subject records itself.
         let tok = token("anonymous");
-        let r = wn.req("PUT", &format!("/v1/{named}"), Some(&tok), Some(json!({"k": "1"}))).await;
+        let r = wn.req("PUT", &format!("/act/{named}"), Some(&tok), Some(json!({"k": "1"}))).await;
         assert_eq!(r.status, StatusCode::UNAUTHORIZED, "[{n}] named-anonymous create: {}", r.text);
-        let g = wn.req("GET", &format!("/v1/{named}"), Some(&token("alice")), None).await;
+        let g = wn.req("GET", &format!("/act/{named}"), Some(&token("alice")), None).await;
         assert_eq!(g.status, StatusCode::NOT_FOUND, "[{n}] the refused create left an object: {}", g.text);
         let tok = token("alice");
-        let r = wn.req("PUT", &format!("/v1/{named}"), Some(&tok), Some(json!({"k": "1"}))).await;
+        let r = wn.req("PUT", &format!("/act/{named}"), Some(&tok), Some(json!({"k": "1"}))).await;
         assert_eq!(r.status, StatusCode::CREATED, "[{n}] control: an ordinary subject creates: {}", r.text);
         let rec = prov(wn, &tok, &named).await;
         stamp(&rec, "created", "alice", None, &format!("[{n}] an ordinary subject"));
@@ -1153,7 +1221,6 @@ async fn prov_an_anonymous_write_has_no_subject_and_a_user_named_anonymous_is_re
 /// (fail closed, as the switch check is), and when the grant reads again it fires WITH
 /// its actor.
 /// Kills: a second, error-swallowing read of the grant for the actor.
-#[tokio::test(flavor = "multi_thread")]
 async fn prov_a_firing_never_runs_without_its_actor() {
     use crate::tests::grants_exchange_tests::HookStore;
     use std::sync::atomic::Ordering as O;
@@ -1179,7 +1246,11 @@ async fn prov_a_firing_never_runs_without_its_actor() {
         hs.fail.store(true, O::SeqCst);
         w.sweep().await;
         hs.fail.store(false, O::SeqCst);
-        assert_eq!(p.write_count(&t), before, "[{n}] an unreadable grant: the firing is skipped, not run without its actor");
+        assert_eq!(
+            p.write_count(&t),
+            before,
+            "[{n}] an unreadable grant: the firing is skipped, not run without its actor"
+        );
         w.sweep().await;
         let evs = p.writes_after(&t, before);
         assert!(!evs.is_empty(), "[{n}] readable again: it fires");
@@ -1215,12 +1286,19 @@ async fn prov_a_frames_actor_is_restored_after_a_stamped_hop_and_never_leaks() {
                 w.obj(&at, o).await;
             }
             // The stamped elevated verb: deployed under delegation (actor bob).
-            w.must_deploy(&dt, &format!("{door}:run"), "kind=action&runs_as=owner&exec=public", &writer_src(&door_t)).await;
+            w.must_deploy(&dt, &format!("{door}:run"), "kind=action&runs_as=owner&exec=public", &writer_src(&door_t))
+                .await;
             // Alice's own verb: compose the stamped one, THEN write its own target.
             let outer_src = format!(
                 r#"function invoke(i){{ compose("{door}:run",""); obj.setAt("{outer_t}","k","after"); return "ok"; }}"#
             );
-            w.must_deploy(&at, &format!("{outer}:run"), &format!("kind=action&exec=public&calls={door}:run"), &outer_src).await;
+            w.must_deploy(
+                &at,
+                &format!("{outer}:run"),
+                &format!("kind=action&exec=public&calls={door}:run"),
+                &outer_src,
+            )
+            .await;
             w.must_deploy(&at, &format!("{dgv}:run"), "kind=action&exec=public", &writer_src(&dg_t)).await;
             w.must_deploy(&at, &format!("{ownv}:run"), "kind=action&exec=public", &writer_src(&own_t)).await;
             let (c0, c1, c2) = (p.write_count(&outer_t), p.write_count(&dg_t), p.write_count(&own_t));
@@ -1233,7 +1311,10 @@ async fn prov_a_frames_actor_is_restored_after_a_stamped_hop_and_never_leaks() {
             let ev = p.writes_after(&outer_t, c0);
             assert!(!ev.is_empty(), "[{n}] round {round}: outer wrote");
             for e in &ev {
-                assert!(e.get("actor").is_none(), "[{n}] round {round}: the outer frame inherited the inner hop's actor: {e}");
+                assert!(
+                    e.get("actor").is_none(),
+                    "[{n}] round {round}: the outer frame inherited the inner hop's actor: {e}"
+                );
             }
             stamp(&prov(w, &at, &outer_t).await, "updated", &alice, None, &format!("[{n}] round {round} outer"));
             // The stamped hop itself carried bob.
@@ -1253,7 +1334,6 @@ async fn prov_a_frames_actor_is_restored_after_a_stamped_hop_and_never_leaks() {
 /// ADR-0111 D8 item 7. An operator `admin-reown` of an object is a committed `$owner`
 /// mutation: the facet's `updated.subject` is the operator and it carries no `actor`;
 /// `created` is untouched. Kills: `reown_blocking` writing the new owner without stamping.
-#[tokio::test(flavor = "multi_thread")]
 async fn prov_an_operator_reown_stamps_the_operator() {
     for b in bk() {
         let n = b.name;
@@ -1280,4 +1360,51 @@ async fn prov_an_operator_reown_stamps_the_operator() {
         assert!(after["updated"].get("actor").is_none(), "[{n}] no actor on an operator write: {after}");
         assert_eq!(after["created"]["subject"], json!(alice), "[{n}] created is unchanged: {after}");
     }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn prov_core_mutation_and_facet_gating() {
+    crate::tests::test_support::run_async_cases!(
+        prov_records_every_committed_mutation_kind,
+        prov_delegated_write_records_the_actor_and_never_a_grant_id,
+        prov_a_pre_feature_object_has_no_members_until_it_is_written,
+        prov_facet_is_read_gated_exactly_like_get,
+        prov_a_failed_write_leaves_no_provenance_change,
+        prov_event_actor_for_a_delegated_invoke_that_writes,
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn prov_runs_as_isolation_hooks_and_registrations() {
+    crate::tests::test_support::run_async_cases!(
+        prov_the_record_is_unchanged_across_a_runs_as_switch,
+        prov_a_stamped_elevated_frame_carries_the_stamps_actor,
+        prov_frames_under_process_isolation,
+        prov_hooks_and_hook_chains_carry_the_actor,
+        prov_a_registration_firing_carries_the_actor,
+        prov_an_async_operation_started_under_delegation_carries_the_actor,
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn prov_bound_write_stamps_keyed_and_native_verbs() {
+    crate::tests::test_support::run_async_cases!(
+        prov_a_verbs_own_bound_write_records_subject_and_actor,
+        prov_a_stamped_hook_carries_the_stamps_actor_for_an_ordinary_write,
+        prov_a_client_cannot_write_the_record,
+        prov_a_keyed_action_carries_the_actor,
+        prov_a_native_verbs_writes_carry_the_actor,
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn prov_caps_visibility_anonymous_and_reown() {
+    crate::tests::test_support::run_async_cases!(
+        prov_an_object_at_the_key_cap_stays_writable,
+        prov_an_object_at_the_byte_cap_stays_writable,
+        prov_the_record_never_surfaces_outside_the_facet,
+        prov_an_anonymous_write_has_no_subject_and_a_user_named_anonymous_is_refused,
+        prov_a_firing_never_runs_without_its_actor,
+        prov_an_operator_reown_stamps_the_operator,
+    );
 }

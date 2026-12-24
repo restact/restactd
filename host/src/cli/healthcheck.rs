@@ -60,7 +60,7 @@ fn probe(addr: SocketAddr, path: &str, timeout: Duration) -> Probe {
     // ureq 3's global timeout covers the whole call, the connect included, so it alone bounds the
     // probe. A 3xx or 4xx/5xx is a response to report, not an error, and the probe never follows
     // a redirect or reads a proxy variable.
-    let agent: ureq::Agent = ureq::Agent::config_builder()
+    let agent: ureq::Agent = crate::ureq_tls::agent_config()
         .timeout_global(Some(timeout))
         .max_redirects(0)
         .http_status_as_error(false)
@@ -140,7 +140,13 @@ fn first_connection_by(
 
 /// Probe `/healthz`, or `/readyz` when `ready`, at the addresses `bind` names.
 pub(super) fn run(var: &'static str, bind: &str, ready: bool, timeout: Duration) -> Result<(), Failure> {
-    run_with(var, bind, timeout, move |b| targets(var, b), |addr, left| probe(addr, if ready { "/readyz" } else { "/healthz" }, left))
+    run_with(
+        var,
+        bind,
+        timeout,
+        move |b| targets(var, b),
+        |addr, left| probe(addr, if ready { "/readyz" } else { "/healthz" }, left),
+    )
 }
 
 /// `run` with the resolver and the probe injected. The deadline starts before resolution, and the
@@ -170,7 +176,10 @@ fn run_with(
             return Err(Failure { code: 1, msg: format!("timed out resolving {var} {bind:?}") })
         }
         Err(RecvTimeoutError::Disconnected) => {
-            return Err(Failure { code: 1, msg: format!("the resolver thread for {var} {bind:?} ended without an answer") })
+            return Err(Failure {
+                code: 1,
+                msg: format!("the resolver thread for {var} {bind:?} ended without an answer"),
+            })
         }
     };
     first_connection_by(deadline, addrs, try_addr)

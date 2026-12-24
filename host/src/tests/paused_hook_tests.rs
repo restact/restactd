@@ -26,8 +26,8 @@ use serde_json::{json, Value};
 use tower::ServiceExt;
 
 use crate::app_state::AppState;
-use crate::tests::grants_tests::{backends, state_on, token, uniq};
 use crate::store::{DeploymentRecord, Store};
+use crate::tests::grants_tests::{backends, state_on, token, uniq};
 
 const RUNNER_REL: &str = "../examples/js-runner/target/wasm32-wasip2/release/js_runner.wasm";
 
@@ -132,7 +132,7 @@ impl Fx {
     /// Bob registers a JS action under `route` (a pattern route like `pw<tag>/{id}:onCreate`).
     async fn deploy(&self, route: &str, src: &str, extra: &str) -> Resp {
         let q = format!("verb={route}&kind=action&object=allow&lang=text/javascript&wall_ms=30000{extra}");
-        raw(&self.st, "POST", &format!("/v1/modules?{q}"), &self.bob, Some("text/javascript"), src).await
+        raw(&self.st, "POST", &format!("/act/modules?{q}"), &self.bob, Some("text/javascript"), src).await
     }
 
     async fn deploy_ok(&self, route: &str, src: &str) {
@@ -141,19 +141,19 @@ impl Fx {
     }
 
     async fn put_code(&self, route: &str, src: &str) -> Resp {
-        raw(&self.st, "PUT", &format!("/v1/{}/code", enc(route)), &self.bob, Some("text/javascript"), src).await
+        raw(&self.st, "PUT", &format!("/act/{}/code", enc(route)), &self.bob, Some("text/javascript"), src).await
     }
 
     /// Alice creates the object at `path`.
     async fn create(&self, path: &str) -> StatusCode {
-        raw(&self.st, "PUT", &format!("/v1/{path}"), &self.alice, Some("application/json"), r#"{"k":"v"}"#)
+        raw(&self.st, "PUT", &format!("/act/{path}"), &self.alice, Some("application/json"), r#"{"k":"v"}"#)
             .await
             .status
     }
 
     /// The marker object's text as bob (empty when nothing has fired yet).
     async fn hits(&self) -> String {
-        raw(&self.st, "GET", &format!("/v1/mk{}/hits", self.tag), &self.bob, None, "").await.text
+        raw(&self.st, "GET", &format!("/act/mk{}/hits", self.tag), &self.bob, None, "").await.text
     }
 
     async fn fired(&self, label: &str, object: &str) -> bool {
@@ -162,7 +162,7 @@ impl Fx {
     }
 
     async fn meta(&self, route: &str) -> Value {
-        let r = raw(&self.st, "GET", &format!("/v1/{}/meta", enc(route)), &self.bob, None, "").await;
+        let r = raw(&self.st, "GET", &format!("/act/{}/meta", enc(route)), &self.bob, None, "").await;
         assert_eq!(r.status, StatusCode::OK, "meta {route}: {}", r.text);
         r.json
     }
@@ -181,14 +181,15 @@ impl Fx {
     /// fire the hook (`object` must be a path not yet created).
     async fn assert_paused(&self, route: &str, label: &str, object: &str) {
         let meta = self.meta(route).await;
-        assert_eq!(meta["verb"]["paused"], json!(true), "precondition: meta shows paused: {meta}");
+        assert_eq!(meta["paused"], json!(true), "precondition: meta shows paused: {meta}");
+        assert!(meta["verb"].get("paused").is_none(), "paused is a meta member, never inside verb: {meta}");
         assert_eq!(self.create(object).await, StatusCode::CREATED);
         assert!(!self.fired(label, object).await, "precondition: the paused hook must not fire: {}", self.hits().await);
     }
 
     async fn assert_resumed(&self, route: &str, label: &str, object: &str) {
         let meta = self.meta(route).await;
-        assert!(meta["verb"].get("paused").is_none(), "meta must carry no `paused` member: {meta}");
+        assert!(meta.get("paused").is_none(), "meta must carry no `paused` member: {meta}");
         assert_eq!(self.create(object).await, StatusCode::CREATED);
         assert!(self.fired(label, object).await, "the resumed hook must fire for {object}: {}", self.hits().await);
     }
@@ -206,7 +207,6 @@ macro_rules! each_backend {
 }
 
 // 1
-#[tokio::test]
 async fn paused_hook_is_not_fired() {
     each_backend!(fx, {
         let route = format!("{}/{{id}}:onCreate", fx.root("pw"));
@@ -222,7 +222,6 @@ async fn paused_hook_is_not_fired() {
 }
 
 // 2
-#[tokio::test]
 async fn paused_hook_does_not_fall_through_to_an_ancestor_hook() {
     each_backend!(fx, {
         let far = format!("{}:onCreate", fx.root("pa"));
@@ -236,30 +235,43 @@ async fn paused_hook_does_not_fall_through_to_an_ancestor_hook() {
         fx.seed_paused(&near);
         let p2 = format!("{}/b/2", fx.root("pa"));
         fx.assert_paused(&near, "near", &p2).await;
-        assert!(!fx.fired("far", &p2).await, "a paused hook must not fall through to the ancestor hook: {}", fx.hits().await);
+        assert!(
+            !fx.fired("far", &p2).await,
+            "a paused hook must not fall through to the ancestor hook: {}",
+            fx.hits().await
+        );
     });
 }
 
 // 3
-#[tokio::test]
 async fn paused_hook_direct_invocation_runs_as_caller() {
     each_backend!(fx, {
         let route = format!("{}/{{id}}:onCreate", fx.root("pw"));
         fx.deploy_ok(&route, &marker(&fx.tag, "h", 1)).await;
-        let pol = raw(&fx.st, "PUT", &format!("/v1/{}/policy", enc(&route)), &fx.bob, Some("application/json"),
-            r#"{"execute":["owner","sub:carol"]}"#).await;
+        let pol = raw(
+            &fx.st,
+            "PUT",
+            &format!("/act/{}/policy", enc(&route)),
+            &fx.bob,
+            Some("application/json"),
+            r#"{"execute":["owner","sub:carol"]}"#,
+        )
+        .await;
         assert_eq!(pol.status, StatusCode::NO_CONTENT, "{}", pol.text);
         fx.seed_paused(&route);
         let p1 = format!("{}/1", fx.root("pw"));
         fx.assert_paused(&route, "h", &p1).await;
-        let r = raw(&fx.st, "POST", &format!("/v1/{}/9:onCreate", fx.root("pw")), &token("carol"), None, "").await;
+        let r = raw(&fx.st, "POST", &format!("/act/{}/9:onCreate", fx.root("pw")), &token("carol"), None, "").await;
         assert_eq!(r.status, StatusCode::OK, "a direct invocation still works: {}", r.text);
-        assert!(r.text.contains(&fx.pw("bob", "carol")), "and runs as the caller (as bob's hook names carol): {}", r.text);
+        assert!(
+            r.text.contains(&fx.pw("bob", "carol")),
+            "and runs as the caller (as bob's hook names carol): {}",
+            r.text
+        );
     });
 }
 
 // 4
-#[tokio::test]
 async fn paused_hook_scheduled_invocation_unaffected() {
     each_backend!(fx, {
         let route = format!("{}/{{id}}:onCreate", fx.root("pw"));
@@ -267,19 +279,29 @@ async fn paused_hook_scheduled_invocation_unaffected() {
         fx.seed_paused(&route);
         fx.assert_paused(&route, "h", &format!("{}/1", fx.root("pw"))).await;
         let target = format!("{}/5:onCreate", fx.root("pw"));
-        let r = raw(&fx.st, "POST", "/v1/schedules", &fx.bob, Some("application/json"),
-            &json!({"target": target, "intervalSeconds": 10}).to_string()).await;
+        let r = raw(
+            &fx.st,
+            "POST",
+            "/act/schedules",
+            &fx.bob,
+            Some("application/json"),
+            &json!({"target": target, "intervalSeconds": 10}).to_string(),
+        )
+        .await;
         assert_eq!(r.status, StatusCode::CREATED, "register the schedule: {}", r.text);
         let t0 = crate::store::now_unix();
         assert_eq!(crate::registrations::fire_due_schedules(&fx.st, t0 + 10).await, 1);
         fx.st.regs.firings_idle().await;
-        assert!(fx.fired("h", &target).await, "the schedule ran the paused hook as its registrant: {}", fx.hits().await);
+        assert!(
+            fx.fired("h", &target).await,
+            "the schedule ran the paused hook as its registrant: {}",
+            fx.hits().await
+        );
         assert!(fx.hits().await.contains(&fx.pw("bob", "bob")), "as bob: {}", fx.hits().await);
     });
 }
 
 // 5
-#[tokio::test]
 async fn paused_hook_composed_invocation_unaffected() {
     each_backend!(fx, {
         let route = format!("{}/{{id}}:onCreate", fx.root("pw"));
@@ -290,14 +312,17 @@ async fn paused_hook_composed_invocation_unaffected() {
         assert_eq!(r.status, StatusCode::CREATED, "{}", r.text);
         fx.seed_paused(&route);
         fx.assert_paused(&route, "h", &format!("{}/1", fx.root("pw"))).await;
-        let r = raw(&fx.st, "POST", &format!("/v1/cp{}:wrap", fx.tag), &fx.bob, None, "").await;
+        let r = raw(&fx.st, "POST", &format!("/act/cp{}:wrap", fx.tag), &fx.bob, None, "").await;
         assert_eq!(r.status, StatusCode::OK, "{}", r.text);
-        assert!(r.text.contains(&format!("ran:{}", fx.pw("bob", "bob"))), "composition gets the paused hook's result: {}", r.text);
+        assert!(
+            r.text.contains(&format!("ran:{}", fx.pw("bob", "bob"))),
+            "composition gets the paused hook's result: {}",
+            r.text
+        );
     });
 }
 
 // 6
-#[tokio::test]
 async fn paused_hook_meta_shows_paused_and_discovery_does_not() {
     each_backend!(fx, {
         let route = format!("{}/{{id}}:onCreate", fx.root("pw"));
@@ -306,9 +331,10 @@ async fn paused_hook_meta_shows_paused_and_discovery_does_not() {
         fx.deploy_ok(&plain, &marker(&fx.tag, "c", 1)).await;
         fx.seed_paused(&route);
         let meta = fx.meta(&route).await;
-        assert_eq!(meta["verb"]["paused"], json!(true), "meta of the paused hook: {meta}");
+        assert_eq!(meta["paused"], json!(true), "meta of the paused hook: {meta}");
+        assert!(meta["verb"].get("paused").is_none(), "paused stays out of the discovery descriptor: {meta}");
         let other = fx.meta(&plain).await;
-        assert!(other["verb"].get("paused").is_none(), "an unpaused verb's meta has no `paused`: {other}");
+        assert!(other.get("paused").is_none(), "an unpaused verb's meta has no `paused`: {other}");
         let d = raw(&fx.st, "GET", "/.well-known/restact", &fx.bob, None, "").await;
         assert_eq!(d.status, StatusCode::OK, "{}", d.text);
         assert!(d.text.contains(&fx.root("pw")), "the paused route is in discovery: {}", d.text);
@@ -337,14 +363,23 @@ async fn resume_by(act: &str) {
                 assert_eq!(r.status, StatusCode::NO_CONTENT, "{}", r.text);
             }
             "rollback" => {
-                let h = raw(&fx.st, "GET", &format!("/v1/{}/history", enc(&route)), &fx.bob, None, "").await;
+                let h = raw(&fx.st, "GET", &format!("/act/{}/history", enc(&route)), &fx.bob, None, "").await;
                 let v1_sha = crate::store::sha256_hex(v1.as_bytes());
                 let entry = h.json["history"]
                     .as_array()
                     .and_then(|a| a.iter().find(|e| e["sourceSha256"] == json!(v1_sha)).cloned())
                     .unwrap_or_else(|| panic!("v1 in the history ring: {}", h.text));
-                let body = json!({"sha256": entry["sha256"], "sourceSha256": v1_sha, "sourceMediaType": "text/javascript"});
-                let r = raw(&fx.st, "POST", &format!("/v1/{}/rollback", enc(&route)), &fx.bob, Some("application/json"), &body.to_string()).await;
+                let body =
+                    json!({"sha256": entry["sha256"], "sourceSha256": v1_sha, "sourceMediaType": "text/javascript"});
+                let r = raw(
+                    &fx.st,
+                    "POST",
+                    &format!("/act/{}/rollback", enc(&route)),
+                    &fx.bob,
+                    Some("application/json"),
+                    &body.to_string(),
+                )
+                .await;
                 assert_eq!(r.status, StatusCode::NO_CONTENT, "{}", r.text);
             }
             _ => {
@@ -357,19 +392,16 @@ async fn resume_by(act: &str) {
 }
 
 // 7
-#[tokio::test]
 async fn paused_cleared_by_code_put() {
     resume_by("code").await;
 }
 
 // 8
-#[tokio::test]
 async fn paused_cleared_by_rollback() {
     resume_by("rollback").await;
 }
 
 // 9
-#[tokio::test]
 async fn paused_cleared_by_reregistration() {
     resume_by("reregister").await;
 }
@@ -384,24 +416,36 @@ async fn carried_by(act: &str) {
         fx.deploy_ok(&route, &marker(&fx.tag, "h", 1)).await;
         fx.seed_paused(&route);
         fx.assert_paused(&route, "h", &format!("{}/1", fx.root("pw"))).await;
-        let url = |what: &str| format!("/v1/{}/{what}", enc(&route));
+        let url = |what: &str| format!("/act/{}/{what}", enc(&route));
         let r = match act {
-            "policy" => raw(&fx.st, "PUT", &url("policy"), &fx.bob, Some("application/json"), r#"{"execute":"public"}"#).await,
+            "policy" => {
+                raw(&fx.st, "PUT", &url("policy"), &fx.bob, Some("application/json"), r#"{"execute":"public"}"#).await
+            }
             "resave" => {
                 let g = raw(&fx.st, "GET", &url("policy"), &fx.bob, None, "").await;
                 assert_eq!(g.status, StatusCode::OK, "{}", g.text);
                 raw(&fx.st, "PUT", &url("policy"), &fx.bob, Some("application/json"), &g.text).await
             }
-            _ => raw(&fx.st, "PUT", &url("props"), &fx.bob, Some("application/json"), r#"{"dataProperties":[{"name":"count","scope":"shared"}]}"#).await,
+            _ => {
+                raw(
+                    &fx.st,
+                    "PUT",
+                    &url("props"),
+                    &fx.bob,
+                    Some("application/json"),
+                    r#"{"dataProperties":[{"name":"count","scope":"shared"}]}"#,
+                )
+                .await
+            }
         };
         assert_eq!(r.status, StatusCode::NO_CONTENT, "the {act} write: {}", r.text);
         let meta = fx.meta(&route).await;
-        assert_eq!(meta["verb"]["paused"], json!(true), "still paused after a {act} write: {meta}");
+        assert_eq!(meta["paused"], json!(true), "still paused after a {act} write: {meta}");
         // The DURABLE record carries it too (the process-isolation worker, PostgreSQL peers and
         // the next restart read this, not the in-memory registry).
         let rec = fx.st.store.deployment(&route).expect("read record").expect("deployment record");
         assert!(rec.paused, "durable record still paused after a {act} write");
-        assert!(fx.reloaded().meta(&route).await["verb"]["paused"] == json!(true), "reload after a {act} write");
+        assert!(fx.reloaded().meta(&route).await["paused"] == json!(true), "reload after a {act} write");
         let p2 = format!("{}/2", fx.root("pw"));
         assert_eq!(fx.create(&p2).await, StatusCode::CREATED);
         assert!(!fx.fired("h", &p2).await, "and still not fired: {}", fx.hits().await);
@@ -409,46 +453,47 @@ async fn carried_by(act: &str) {
 }
 
 // 10
-#[tokio::test]
 async fn paused_carried_by_policy_write() {
     carried_by("policy").await;
 }
 
 // 11
-#[tokio::test]
 async fn paused_carried_by_unchanged_policy_resave() {
     carried_by("resave").await;
 }
 
 // 12
-#[tokio::test]
 async fn paused_carried_by_props_write() {
     carried_by("props").await;
 }
 
-// 10b (restact#254 C2 review m3): a policy PUT at an INSTANCE path of a paused hook creates a
-// shadow registration; it inherits the definition's pause (fail-closed), it is not a new verb.
-#[tokio::test]
-async fn paused_inherited_by_an_instance_path_policy_shadow() {
+// 10b: a policy PUT at an INSTANCE path of a paused hook creates nothing there, so no unpaused copy can fire.
+async fn paused_hook_gets_no_copy_from_an_instance_path_policy_write() {
     each_backend!(fx, {
         let route = format!("{}/{{id}}:onCreate", fx.root("pw"));
         fx.deploy_ok(&route, &marker(&fx.tag, "h", 1)).await;
         fx.seed_paused(&route);
         let inst = format!("{}/7:onCreate", fx.root("pw"));
-        let r = raw(&fx.st, "PUT", &format!("/v1/{}/policy", enc(&inst)), &fx.bob, Some("application/json"), r#"{"execute":"public"}"#).await;
-        assert_eq!(r.status, StatusCode::NO_CONTENT, "instance policy write: {}", r.text);
-        let rec = fx.st.store.deployment(&inst).expect("read record").expect("the shadow has its own record");
-        assert!(rec.paused, "the shadow record is born paused");
+        let r = raw(
+            &fx.st,
+            "PUT",
+            &format!("/act/{}/policy", enc(&inst)),
+            &fx.bob,
+            Some("application/json"),
+            r#"{"execute":"public"}"#,
+        )
+        .await;
+        assert_eq!(r.status, StatusCode::NOT_FOUND, "instance policy write: {}", r.text);
+        assert!(fx.st.store.deployment(&inst).expect("read record").is_none(), "nothing is stored at the instance");
         let meta = fx.meta(&inst).await;
-        assert_eq!(meta["verb"]["paused"], json!(true), "shadow meta shows paused: {meta}");
+        assert_eq!(meta["paused"], json!(true), "the inherited hook is still paused: {meta}");
         let obj = format!("{}/7", fx.root("pw"));
         assert_eq!(fx.create(&obj).await, StatusCode::CREATED);
-        assert!(!fx.fired("h", &obj).await, "the shadow's hook must not fire: {}", fx.hits().await);
+        assert!(!fx.fired("h", &obj).await, "the paused hook must not fire: {}", fx.hits().await);
     });
 }
 
 // 13
-#[tokio::test]
 async fn paused_survives_a_store_reload() {
     each_backend!(fx, {
         let route = format!("{}/{{id}}:onCreate", fx.root("pw"));
@@ -463,15 +508,50 @@ async fn paused_survives_a_store_reload() {
 
 // 14
 /// REGRESSION PIN: intentionally green without the feature. A fresh deploy is never paused.
-#[tokio::test]
 async fn paused_new_verb_is_never_paused() {
     each_backend!(fx, {
         let route = format!("{}/{{id}}:onCreate", fx.root("pw"));
         fx.deploy_ok(&route, &marker(&fx.tag, "h", 1)).await;
         let meta = fx.meta(&route).await;
-        assert!(meta["verb"].get("paused").is_none(), "a fresh deploy's meta has no `paused`: {meta}");
+        assert!(meta.get("paused").is_none(), "a fresh deploy's meta has no `paused`: {meta}");
         let p1 = format!("{}/1", fx.root("pw"));
         assert_eq!(fx.create(&p1).await, StatusCode::CREATED);
         assert!(fx.fired("h", &p1).await, "and it fires: {}", fx.hits().await);
     });
+}
+
+#[test]
+fn paused_hook_firing_invocation_and_visibility_cases() {
+    crate::tests::test_support::run_isolated_async_cases!(
+        unpaused;
+        paused_hook_is_not_fired,
+        paused_hook_does_not_fall_through_to_an_ancestor_hook,
+        paused_hook_direct_invocation_runs_as_caller,
+        paused_hook_scheduled_invocation_unaffected,
+        paused_hook_composed_invocation_unaffected,
+        paused_hook_meta_shows_paused_and_discovery_does_not,
+    );
+}
+
+#[test]
+fn paused_hook_clear_and_carry_write_cases() {
+    crate::tests::test_support::run_isolated_async_cases!(
+        unpaused;
+        paused_cleared_by_code_put,
+        paused_cleared_by_rollback,
+        paused_cleared_by_reregistration,
+        paused_carried_by_policy_write,
+        paused_carried_by_unchanged_policy_resave,
+        paused_carried_by_props_write,
+    );
+}
+
+#[test]
+fn paused_hook_inheritance_reload_and_new_verb_cases() {
+    crate::tests::test_support::run_isolated_async_cases!(
+        unpaused;
+        paused_hook_gets_no_copy_from_an_instance_path_policy_write,
+        paused_survives_a_store_reload,
+        paused_new_verb_is_never_paused,
+    );
 }

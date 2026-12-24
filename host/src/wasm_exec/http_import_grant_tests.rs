@@ -3,7 +3,7 @@
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
-use super::http_probe::{gated_probe_bytes, probe_bytes};
+use super::http_probe::{gated_probe_bytes, probe_bytes, query_probe_bytes};
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::sync::Arc;
 
@@ -64,6 +64,62 @@ fn the_http_imports_are_granted_while_the_token_is_advertised() {
     assert!(r.is_ok(), "the probe deploys with the token advertised: {:?}", r.err());
 }
 
+/// A name that only starts like `request` or `response` is an unknown interface, whatever the HTTP-handler settings.
+#[test]
+fn a_longer_name_is_refused_as_an_unknown_interface() {
+    let cells = [(&[][..], None), (&[TOKEN_HANDLERS][..], None), (&[TOKEN_HANDLERS][..], Some(HttpDecl::default()))];
+    for name in ["rest-act:plugin/requests@0.1.0", "rest-act:plugin/responsex"] {
+        let bytes = crate::tests::link_at_deploy_tests::verb_component(&format!(r#"(import "{name}" (instance))"#));
+        for (advertised, http) in cells.clone() {
+            match exec(advertised).prepare_deploy("o:v", &bytes, true, &opts(http)) {
+                Err(DeployError::DisallowedImport(i)) => assert_eq!(i, name),
+                Err(other) => panic!("{name}: wanted disallowed-import, got {other:?}"),
+                Ok(_) => panic!("{name} deployed"),
+            }
+        }
+    }
+}
+
+/// A name that only starts like a gated capability is an unknown interface too: no rule of the capability it
+/// resembles answers for it, for either kind, with or without the llm connector.
+#[test]
+fn a_capability_look_alike_is_refused_as_an_unknown_interface() {
+    let egress = || match crate::egress::decide_egress_boot(
+        Some("api.example.com:443"),
+        Some("ws/{ws}/connectors"),
+        false,
+        true,
+        Default::default(),
+    ) {
+        crate::egress::EgressBoot::On { config, .. } => config,
+        other => panic!("expected egress to configure, got {other:?}"),
+    };
+    let mut wrong = Vec::new();
+    for short in ["composex", "objects", "object-store", "events", "llms"] {
+        for version in ["", "@0.1.0"] {
+            let name = format!("rest-act:plugin/{short}{version}");
+            let bytes = crate::tests::link_at_deploy_tests::verb_component(&format!(r#"(import "{name}" (instance))"#));
+            for connector in [false, true] {
+                for kind in [VerbKind::Action, VerbKind::Function] {
+                    let mut e = exec(&["composition"]);
+                    if connector {
+                        e.set_egress_config(egress());
+                    }
+                    let mut o = opts(None);
+                    o.kind = kind;
+                    let got = match e.prepare_deploy("o:v", &bytes, true, &o) {
+                        Err(DeployError::DisallowedImport(i)) if i == name => continue,
+                        Err(other) => format!("{other:?}"),
+                        Ok(_) => "deployed".to_string(),
+                    };
+                    wrong.push(format!("{name} {kind:?} connector={connector}: {got}"));
+                }
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "wanted disallowed-import naming the import:\n{}", wrong.join("\n"));
+}
+
 #[test]
 fn a_component_importing_the_http_interfaces_needs_the_declaration() {
     let e = exec(&[TOKEN_HANDLERS, "composition"]);
@@ -121,7 +177,7 @@ fn the_conformance_probe_imports_no_gated_op() {
 }
 
 /// The second fixture carries every op that needs a token of its own, so a host test that exercises
-/// `publish`, `set-at-if`, `remove` or `set-bytes-at` deploys it.
+/// `publish`, `set-at-if`, `remove`, `delete` or `set-bytes-at` deploys it.
 #[test]
 fn the_gated_probe_imports_the_ops_behind_their_own_tokens() {
     let got = plugin_imports(&gated_probe_bytes());
@@ -130,8 +186,79 @@ fn the_gated_probe_imports_the_ops_behind_their_own_tokens() {
         ("request", &["method", "header"]),
         ("response", &["set-status", "set-header", "set-content-type"]),
         ("event", &["publish"]),
-        ("object", &["set", "set-at", "set-at-if", "remove", "remove-at", "set-bytes-at"]),
+        (
+            "object",
+            &[
+                "get",
+                "get-at",
+                "path",
+                "set",
+                "set-at",
+                "set-at-if",
+                "remove",
+                "remove-at",
+                "set-bytes-at",
+                "set-subject-at",
+                "delete",
+                "delete-at",
+            ],
+        ),
         ("compose", &["invoke"]),
     ]);
     assert_eq!(got, all, "examples/http-probe-gated lost or gained an import");
+}
+
+/// The query conformance fixture adds `request.query` and `query-all` (`verb-http-query`) to the base probe and imports
+/// nothing behind any other token, so a server that advertises `verb-http-query` alone accepts it.
+#[test]
+fn the_query_probe_imports_only_the_query_reads_beyond_the_base_probe() {
+    let got = plugin_imports(&query_probe_bytes());
+    let allowed = want(&[
+        ("types", &[]),
+        ("request", &["method", "header", "query", "query-all"]),
+        ("response", &["set-status", "set-header", "set-content-type"]),
+        ("object", &["set", "set-at"]),
+        ("compose", &["invoke"]),
+    ]);
+    assert_eq!(got, allowed, "examples/http-probe-query lost or gained an import");
+}
+
+/// The write-scope conformance fixture: `object` only, no `event`, no gated object function.
+const WSCOPE_PROBE_REL: &str =
+    "../examples/obj-probe-wscope-sdk/target/wasm32-wasip2/release/obj_probe_wscope_sdk.wasm";
+
+fn wscope_probe_bytes() -> Vec<u8> {
+    let p = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(WSCOPE_PROBE_REL);
+    std::fs::read(&p).unwrap_or_else(|e| {
+        panic!("examples/obj-probe-wscope-sdk is not built ({}: {e}): run `scripts/build-examples.sh`", p.display())
+    })
+}
+
+/// The write-scope cells (RESTACT_FIX_OBJPROBE) send `set`, `setat`, `get` and `getat`, so the fixture imports only
+/// those. An interface or function behind another token (`event`, `get-bytes`, `query`, `shape`, `path`) makes a
+/// server without that token refuse the upload, so every write-scope cell fails there. `types`, `log` and the
+/// ambient `identity` are not gated.
+#[test]
+fn the_write_scope_probe_imports_only_the_base_object_ops() {
+    let got = plugin_imports(&wscope_probe_bytes());
+    assert_eq!(
+        got.get("object"),
+        want(&[("object", &["get", "get-at", "set", "set-at"])]).get("object"),
+        "object imports: {got:?}"
+    );
+    let ambient: BTreeSet<&str> = ["types", "log", "identity", "object"].into_iter().collect();
+    let extra: Vec<&String> = got.keys().filter(|i| !ambient.contains(i.as_str())).collect();
+    assert!(extra.is_empty(), "the write-scope probe imports interfaces behind other tokens: {extra:?}");
+}
+
+/// The same bound without a build: the manifest asks the SDK for the `object` world and nothing else, so no
+/// `event`, `http` or `compose` import can arrive through a feature.
+#[test]
+fn the_write_scope_probe_manifest_asks_for_the_object_world_only() {
+    let p = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../examples/obj-probe-wscope-sdk/Cargo.toml");
+    let toml = std::fs::read_to_string(&p)
+        .unwrap_or_else(|e| panic!("examples/obj-probe-wscope-sdk is missing ({}: {e})", p.display()));
+    let dep = toml.lines().find(|l| l.trim_start().starts_with("restact-sdk")).expect("a restact-sdk dependency");
+    let compact: String = dep.chars().filter(|c| !c.is_whitespace()).collect();
+    assert!(compact.contains("features=[\"object\"]"), "restact-sdk must be on the object feature alone: {dep}");
 }

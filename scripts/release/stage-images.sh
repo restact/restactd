@@ -5,7 +5,7 @@
 #
 # Run from the repository root with the release tarballs in dist/tarballs and the runner components in
 # dist/runners. Lays the binaries out as release/image.Dockerfile expects (dist/<flavour>/linux-<arch>/
-# bin/restactd and THIRD-PARTY-LICENSES.txt), builds each flavour (slim, full) twice with a fresh builder, requires a byte-identical
+# bin/restactd, THIRD-PARTY-LICENSES.txt and share/restactd/types/), builds each flavour (slim, full) twice with a fresh builder, requires a byte-identical
 # OCI index, then smokes the amd64 image taken from the very archive publish pushes. Leaves
 # a-<flavour>.tar (the archive to publish) and b-<flavour>.tar in the current directory.
 # stdout carries only `slim=<digest>` and `full=<digest>` (the GITHUB_OUTPUT lines); everything else
@@ -29,8 +29,8 @@ esac
 [[ "$VERSION" =~ ^[0-9A-Za-z.-]+$ ]] || die "the version is not a version"
 [[ "$COMMIT" =~ ^[0-9a-f]{40}$ ]] || die "the commit is not a full sha"
 # BuildKit itself is pinned: a `docker-container` builder otherwise pulls moby/buildkit:buildx-stable-1, which floats.
-# v0.34.1 (2026-10-20); the digest is the multi-platform index's. The setup-buildx step in release.yml carries the same ref.
-BUILDKIT_IMAGE=moby/buildkit:v0.34.1@sha256:99368f3e46177c6405b9740e4461d91cee004128daeecca78d4ceac50ec1da5c
+# The digest is the multi-platform index's. The setup-buildx step in release.yml carries the same ref.
+BUILDKIT_IMAGE=moby/buildkit:v0.35.2@sha256:806a47f64ca083ba5729962932a9a5221cce2caf09948e20e671161835091f0c
 # The -immutable tag is never overwritten upstream; a plain version tag is rebuilt daily and its old digest stops resolving.
 SKOPEO=quay.io/skopeo/stable:v1.25.1-immutable@sha256:497c4983a5dd1bfb85d953edabb534f6d34ddee7db19871d45a3f8eff0173281
 
@@ -54,7 +54,7 @@ for product in restactd restactd-full; do
   done
 done
 
-# Lay the binaries and the third-party notices out as release/image.Dockerfile copies them.
+# Lay the binaries, the third-party notices and the editor type stubs out as release/image.Dockerfile copies them.
 for pair in slim:restactd full:restactd-full; do
   flavour="${pair%%:*}" product="${pair#*:}"
   for arch in $ARCHES; do
@@ -65,6 +65,11 @@ for pair in slim:restactd full:restactd-full; do
     tar -xzf "$tarball" -C "$dest" --strip-components=1 "${product}-v${VERSION}-${triple}/bin/restactd" || die "cannot unpack $tarball"
     tar -xzf "$tarball" -C "$dest" --strip-components=1 "${product}-v${VERSION}-${triple}/THIRD-PARTY-LICENSES.txt" 2>/dev/null \
       && [ -s "$dest/THIRD-PARTY-LICENSES.txt" ] || die "$tarball carries no THIRD-PARTY-LICENSES.txt"
+    rm -rf "$dest/share/restactd/types"
+    tar -xzf "$tarball" -C "$dest" --strip-components=1 "${product}-v${VERSION}-${triple}/share/restactd/types" 2>/dev/null || die "$tarball carries no share/restactd/types"
+    for stub in js/restact.d.ts js/restact-web.d.ts python/restact.pyi python/__builtins__.pyi; do
+      [ -s "$dest/share/restactd/types/$stub" ] || die "$tarball carries no share/restactd/types/$stub"
+    done
   done
 done
 
@@ -72,6 +77,9 @@ done
 find dist/runners -type f -exec chmod 0644 {} + || die "cannot set the runner modes"
 find dist/slim dist/full -name restactd -type f -exec chmod 0755 {} + || die "cannot set the binary mode"
 find dist/slim dist/full -name THIRD-PARTY-LICENSES.txt -type f -exec chmod 0644 {} + || die "cannot set the notices mode"
+find dist/slim dist/full -path '*/share/restactd/types' -type d -exec chmod 0755 {} + || die "cannot set the types directory mode"
+find dist/slim dist/full -path '*/share/restactd/types/*' -type d -exec chmod 0755 {} + || die "cannot set the types directory mode"
+find dist/slim dist/full -path '*/share/restactd/types/*' -type f -exec chmod 0644 {} + || die "cannot set the types file mode"
 
 SOURCE_DATE_EPOCH="$(git log -1 --format=%ct)" || die "cannot read the commit time"
 export SOURCE_DATE_EPOCH

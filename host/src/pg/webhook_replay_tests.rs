@@ -8,13 +8,19 @@ use std::sync::Arc;
 use super::{test_support, PgBackend};
 use crate::pg::shared::PgSharedState;
 use crate::shared_state::SharedState;
+use crate::tests::webhook_replay_tests::{
+    audit_lines, cfg, fill_counts_unexpired_only, fill_gauge_and_warning, github_retention_runs_from_acceptance, id,
+    owner, run_shared_cases, Rig,
+};
 use crate::webhook_replay::*;
-use crate::tests::webhook_replay_tests::{audit_lines, cfg, github_retention_runs_from_acceptance, fill_counts_unexpired_only, fill_gauge_and_warning, id, owner, run_shared_cases, Rig};
 
 pub(crate) fn url(what: &str) -> Option<String> {
     let url = std::env::var("RESTACT_DATABASE_URL").ok().filter(|s| !s.is_empty());
     if url.is_none() {
-        assert!(std::env::var("RESTACT_TEST_REQUIRE_PG").is_err(), "RESTACT_TEST_REQUIRE_PG is set but RESTACT_DATABASE_URL is not");
+        assert!(
+            std::env::var("RESTACT_TEST_REQUIRE_PG").is_err(),
+            "RESTACT_TEST_REQUIRE_PG is set but RESTACT_DATABASE_URL is not"
+        );
         eprintln!("SKIP {what}: RESTACT_DATABASE_URL unset");
     }
     url
@@ -30,42 +36,8 @@ where
     let mut all = test_support::reserve(nodes * test_support::POOLS_WEIGHT + 4);
     let drop_unit = all.split(1);
     let _lockers = test_support::scope(all);
-    let (base, query) = url.split_once('?').map(|(a, b)| (a.to_string(), format!("?{b}"))).unwrap_or((url.clone(), String::new()));
-    let slash = base.rfind('/').expect("database url has a database name");
-    let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
-    let name = format!("pgwr{}x{nanos}", std::process::id());
-    let scratch_url = format!("{}/{name}{query}", &base[..slash]);
-    let mut admin = test_support::raw_connect(&url).await.expect("admin connection");
-    sqlx::query(sqlx::AssertSqlSafe(format!("CREATE DATABASE {name}"))).execute(&mut admin).await.expect("create scratch database");
-    let _drop = DropScratch { url: url.clone(), name, unit: Some(drop_unit) };
-    drop(admin);
+    let (scratch_url, _drop) = test_support::scratch_database(&url, "pgwr", drop_unit).await;
     body(scratch_url).await;
-}
-
-/// Drops the scratch database when the body returns or panics, from its own thread and runtime so an
-/// unwinding test still cleans up.
-pub(crate) struct DropScratch {
-    url: String,
-    name: String,
-    /// Reserved with the test's other units, so the drop never waits on the gate while the test holds its share.
-    unit: Option<test_support::Budget>,
-}
-
-impl Drop for DropScratch {
-    fn drop(&mut self) {
-        let (url, name) = (self.url.clone(), self.name.clone());
-        let unit = self.unit.take();
-        let _ = std::thread::spawn(move || {
-            let Ok(rt) = tokio::runtime::Builder::new_current_thread().enable_all().build() else { return };
-            let _scope = unit.map(test_support::scope);
-            rt.block_on(async {
-                if let Ok(mut c) = test_support::raw_connect(&url).await {
-                    let _ = sqlx::query(sqlx::AssertSqlSafe(format!("DROP DATABASE IF EXISTS {name} WITH (FORCE)"))).execute(&mut c).await;
-                }
-            });
-        })
-        .join();
-    }
 }
 
 fn sql(b: &Arc<PgBackend>, stmt: &'static str, secs: i64) -> io::Result<()> {
@@ -121,19 +93,25 @@ fn db_now(b: &Arc<PgBackend>) -> u64 {
 
 /// Seconds until the row's `lapse_at`, by the database's clock.
 fn lapse_in(b: &Arc<PgBackend>, n: u8) -> f64 {
-    scalar_f64(b, "SELECT extract(epoch FROM (lapse_at - now()))::float8 FROM webhook_replay WHERE id = $1", Some(id(n).to_vec()))
+    scalar_f64(
+        b,
+        "SELECT extract(epoch FROM (lapse_at - now()))::float8 FROM webhook_replay WHERE id = $1",
+        Some(id(n).to_vec()),
+    )
 }
 
 /// Move the row's lapse to `secs` from the database's now (negative: already lapsed).
 fn set_lapse(b: &Arc<PgBackend>, n: u8, secs: i64) {
     let pool = b.pool();
     b.block(async move {
-        sqlx::query("UPDATE webhook_replay SET lapse_at = now() + make_interval(secs => $2::bigint::float8) WHERE id = $1")
-            .bind(id(n).to_vec())
-            .bind(secs)
-            .execute(&pool)
-            .await
-            .map_err(io::Error::other)?;
+        sqlx::query(
+            "UPDATE webhook_replay SET lapse_at = now() + make_interval(secs => $2::bigint::float8) WHERE id = $1",
+        )
+        .bind(id(n).to_vec())
+        .bind(secs)
+        .execute(&pool)
+        .await
+        .map_err(io::Error::other)?;
         Ok(())
     })
     .expect("set lapse");
@@ -308,7 +286,11 @@ async fn pg_a_lost_start_does_not_run_and_answers_as_the_claim_would() {
         set_lapse(&b1, 1, -1);
         let tb = won(c.webhook_claim(&id(1), &owner(0), ret(&b1)), "B re-claims the lapsed claim");
 
-        assert_eq!(a.webhook_start(&id(1), &ta), WebhookStart::InFlight, "B holds a pending claim: A must not run, the answer is 409");
+        assert_eq!(
+            a.webhook_start(&id(1), &ta),
+            WebhookStart::InFlight,
+            "B holds a pending claim: A must not run, the answer is 409"
+        );
         let (state, holder) = row(&b1, 1).unwrap();
         assert_eq!((state.as_str(), holder), ("pending", tb.as_bytes().to_vec()), "A's start changed nothing");
         assert_eq!(c.webhook_start(&id(1), &tb), WebhookStart::Run, "the current holder starts");
@@ -328,7 +310,11 @@ async fn pg_a_start_by_the_still_current_holder_runs_after_the_lease() {
         let t = won(g.webhook_claim(&id(1), &owner(0), ret(&b)), "claim");
         set_lapse(&b, 1, -1);
         assert_eq!(g.webhook_start(&id(1), &t), WebhookStart::Run);
-        assert_eq!(g.webhook_claim(&id(1), &owner(0), ret(&b)), WebhookClaim::InFlight, "the re-stamp renewed the lease");
+        assert_eq!(
+            g.webhook_claim(&id(1), &owner(0), ret(&b)),
+            WebhookClaim::InFlight,
+            "the re-stamp renewed the lease"
+        );
     })
     .await;
 }
@@ -344,7 +330,10 @@ async fn pg_a_lost_holders_accept_and_release_write_a_claim_lost_line() {
         let tb = won(c.webhook_claim(&id(1), &owner(0), ret(&b1)), "B re-claims");
 
         let layer = crate::telemetry::test_capture::CaptureLayer::new();
-        let _g = tracing::subscriber::set_default(tracing_subscriber::layer::SubscriberExt::with(tracing_subscriber::registry(), layer.clone()));
+        let _g = tracing::subscriber::set_default(tracing_subscriber::layer::SubscriberExt::with(
+            tracing_subscriber::registry(),
+            layer.clone(),
+        ));
         assert!(!a.webhook_accept(&id(1), &ta), "the lost holder's accept updates no row");
         assert_eq!(audit_lines(&layer, "claim-lost").len(), 1, "an accept that updated no row is audited");
         assert!(!a.webhook_release(&id(1), &ta), "the lost holder's release updates no row");
@@ -367,7 +356,11 @@ async fn pg_a_github_row_is_retained_72_hours_from_the_database_now() {
         let g = node(&b, 60, 0);
         let t = won(g.webhook_claim(&id(1), &owner(0), Retention::For(72 * 3600)), "claim");
         assert!(g.webhook_accept(&id(1), &t));
-        let left = scalar_i64(&b, "SELECT retain_until - extract(epoch FROM now())::bigint FROM webhook_replay WHERE id = $1", Some(id(1).to_vec()));
+        let left = scalar_i64(
+            &b,
+            "SELECT retain_until - extract(epoch FROM now())::bigint FROM webhook_replay WHERE id = $1",
+            Some(id(1).to_vec()),
+        );
         assert!((72 * 3600 - 5..=72 * 3600 + 5).contains(&left), "retain_until is now() + 72 h in SQL, got {left}");
     })
     .await;
@@ -385,17 +378,19 @@ async fn pg_the_prune_removes_an_expired_row_whatever_the_leaders_cutoff() {
         }
         let pool = b.pool();
         b.block(async move {
-            sqlx::query("UPDATE webhook_replay SET retain_until = extract(epoch FROM now())::bigint - 10 WHERE id = $1")
-                .bind(id(1).to_vec())
-                .execute(&pool)
-                .await
-                .map_err(io::Error::other)?;
+            sqlx::query(
+                "UPDATE webhook_replay SET retain_until = extract(epoch FROM now())::bigint - 10 WHERE id = $1",
+            )
+            .bind(id(1).to_vec())
+            .execute(&pool)
+            .await
+            .map_err(io::Error::other)?;
             Ok(())
         })
         .unwrap();
         // A cutoff of 0 is far in the past: the old prune tests would delete nothing with it.
         let mut c = test_support::raw_connect(&u).await.expect("prune connection");
-        crate::pg::prune_tick(&mut c, 0).await;
+        crate::pg::prune_tick(&mut c, 0, 0).await;
         assert!(row(&b, 1).is_none(), "the expired row went on the guard's own retain_until test");
         assert!(row(&b, 2).is_some(), "an unexpired row stays");
     })
@@ -443,7 +438,10 @@ async fn pg_reset_keeps_the_guard() {
         g.idem_commit("ck", b"x".to_vec());
         g.reset();
         assert_eq!(g.webhook_claim(&id(1), &owner(0), ret(&b)), WebhookClaim::Accepted);
-        assert!(matches!(g.idem_claim("ck"), crate::shared_state::IdemOutcome::Claimed), "the idempotency cache was cleared");
+        assert!(
+            matches!(g.idem_claim("ck"), crate::shared_state::IdemOutcome::Claimed),
+            "the idempotency cache was cleared"
+        );
     })
     .await;
 }
@@ -484,7 +482,7 @@ async fn pg_a_pending_row_past_retain_until_inside_its_lease_is_kept() {
         let t = won(g.webhook_claim(&id(1), &owner(0), ret(&b)), "claim");
         exec(&b, "UPDATE webhook_replay SET retain_until = extract(epoch FROM now())::bigint - 10");
         let mut c = test_support::raw_connect(&u).await.expect("prune connection");
-        crate::pg::prune_tick(&mut c, 0).await;
+        crate::pg::prune_tick(&mut c, 0, 0).await;
         assert!(row(&b, 1).is_some(), "the prune keeps a pending row inside its lease");
         assert_eq!(g.webhook_claim(&id(1), &owner(0), ret(&b)), WebhookClaim::InFlight, "and it is not taken over");
         assert!(g.webhook_accept(&id(1), &t), "the holder still commits");
@@ -502,7 +500,7 @@ async fn pg_a_lapsed_pending_row_past_retain_until_goes() {
         exec(&b, "UPDATE webhook_replay SET retain_until = extract(epoch FROM now())::bigint - 10");
         set_lapse(&b, 1, -1);
         let mut c = test_support::raw_connect(&u).await.expect("prune connection");
-        crate::pg::prune_tick(&mut c, 0).await;
+        crate::pg::prune_tick(&mut c, 0, 0).await;
         assert!(row(&b, 1).is_none(), "a lapsed pending row past retain_until is pruned");
     })
     .await;
@@ -520,11 +518,17 @@ async fn pg_a_takeover_is_refused_at_a_full_cap() {
             let t = won(g.webhook_claim(&id(n), &owner(0), ret(&b)), "claim");
             assert!(g.webhook_accept(&id(n), &t));
         }
-        exec(&b, "INSERT INTO webhook_replay (id, owner, holder, state, retain_until, claimed_at, lapse_at) \
+        exec(
+            &b,
+            "INSERT INTO webhook_replay (id, owner, holder, state, retain_until, claimed_at, lapse_at) \
                   SELECT decode(repeat('03', 32), 'hex'), owner, holder, state, retain_until, claimed_at, lapse_at \
-                  FROM webhook_replay WHERE id = decode(repeat('01', 32), 'hex') LIMIT 1");
-        exec(&b, "UPDATE webhook_replay SET retain_until = extract(epoch FROM now())::bigint - 10 \
-                  WHERE id = decode(repeat('01', 32), 'hex')");
+                  FROM webhook_replay WHERE id = decode(repeat('01', 32), 'hex') LIMIT 1",
+        );
+        exec(
+            &b,
+            "UPDATE webhook_replay SET retain_until = extract(epoch FROM now())::bigint - 10 \
+                  WHERE id = decode(repeat('01', 32), 'hex')",
+        );
         let before = row(&b, 1);
         assert_eq!(
             g.webhook_claim(&id(1), &owner(0), ret(&b)),
@@ -536,7 +540,8 @@ async fn pg_a_takeover_is_refused_at_a_full_cap() {
     .await;
 }
 
-/// A database error on a claim or a start answers `InFlight`: the guard fails closed.
+/// A database error on a claim or a start is refused (the guard fails closed), but never as `InFlight`, which
+/// would attest that a first delivery is running.
 #[tokio::test(flavor = "multi_thread")]
 async fn pg_a_database_error_fails_closed() {
     with_scratch("pg_a_database_error_fails_closed", 1, |u| async move {
@@ -544,29 +549,31 @@ async fn pg_a_database_error_fails_closed() {
         let g = node(&b, 60, 0);
         let t = won(g.webhook_claim(&id(1), &owner(0), ret(&b)), "claim");
         exec(&b, "ALTER TABLE webhook_replay RENAME TO webhook_replay_away");
-        assert_eq!(g.webhook_claim(&id(2), &owner(0), ret(&b)), WebhookClaim::InFlight, "a claim that cannot be recorded is refused");
-        assert_eq!(g.webhook_start(&id(1), &t), WebhookStart::InFlight, "a start that cannot be recorded does not run");
+        let claim = g.webhook_claim(&id(2), &owner(0), ret(&b));
+        assert_eq!(claim, WebhookClaim::Unavailable, "a claim that cannot be recorded");
+        assert_eq!(g.webhook_start(&id(1), &t), WebhookStart::Unavailable);
         exec(&b, "ALTER TABLE webhook_replay_away RENAME TO webhook_replay");
         assert_eq!(g.webhook_start(&id(1), &t), WebhookStart::Run, "the guard recovers with the table");
     })
     .await;
 }
 
-/// A start whose claim was lost and whose row is gone answers `InFlight`; the sender's retry claims afresh.
+/// A start whose claim was lost and whose row is gone is refused with no holder attested; the sender's retry claims
+/// afresh.
 #[tokio::test(flavor = "multi_thread")]
-async fn pg_a_start_whose_row_is_gone_answers_in_flight() {
-    with_scratch("pg_a_start_whose_row_is_gone_answers_in_flight", 1, |u| async move {
+async fn pg_a_start_whose_row_is_gone_is_unavailable() {
+    with_scratch("pg_a_start_whose_row_is_gone_is_unavailable", 1, |u| async move {
         let b = test_support::backend(&u).expect("connect");
         let g = node(&b, 60, 0);
         let t = won(g.webhook_claim(&id(1), &owner(0), ret(&b)), "claim");
         exec(&b, "DELETE FROM webhook_replay");
-        assert_eq!(g.webhook_start(&id(1), &t), WebhookStart::InFlight);
+        assert_eq!(g.webhook_start(&id(1), &t), WebhookStart::Unavailable);
         won(g.webhook_claim(&id(1), &owner(0), ret(&b)), "the retry claims afresh");
     })
     .await;
 }
 
-/// The claim statement itself failing (counts still cached) answers `InFlight` and records nothing.
+/// The claim statement itself failing (counts still cached) is refused, not as in flight, and records nothing.
 #[tokio::test(flavor = "multi_thread")]
 async fn pg_a_failed_claim_statement_fails_closed() {
     with_scratch("pg_a_failed_claim_statement_fails_closed", 1, |u| async move {
@@ -574,9 +581,42 @@ async fn pg_a_failed_claim_statement_fails_closed() {
         let g = node(&b, 60, 1000);
         won(g.webhook_claim(&id(1), &owner(0), ret(&b)), "claim caches the counts");
         exec(&b, "ALTER TABLE webhook_replay RENAME TO webhook_replay_away");
-        assert_eq!(g.webhook_claim(&id(2), &owner(0), ret(&b)), WebhookClaim::InFlight);
+        assert_eq!(g.webhook_claim(&id(2), &owner(0), ret(&b)), WebhookClaim::Unavailable);
         exec(&b, "ALTER TABLE webhook_replay_away RENAME TO webhook_replay");
         assert!(row(&b, 2).is_none(), "the refused claim left no row");
+    })
+    .await;
+}
+
+/// A claim that committed but whose reply was lost takes its own row back, and never another holder's.
+#[tokio::test(flavor = "multi_thread")]
+async fn pg_a_claim_whose_reply_is_lost_leaves_no_row_of_its_own() {
+    with_scratch("pg_a_claim_whose_reply_is_lost_leaves_no_row_of_its_own", 1, |u| async move {
+        let b = test_support::backend(&u).expect("connect");
+        let g = node(&b, 60, 0);
+        crate::pg::shared::LOSE_CLAIM_REPLY.set(true);
+        assert_eq!(g.webhook_claim(&id(1), &owner(0), ret(&b)), WebhookClaim::Unavailable);
+        assert!(row(&b, 1).is_none(), "the row this claim inserted");
+        let t = won(g.webhook_claim(&id(1), &owner(0), ret(&b)), "a resend runs at once");
+
+        crate::pg::shared::LOSE_CLAIM_REPLY.set(true);
+        assert_eq!(g.webhook_claim(&id(1), &owner(0), ret(&b)), WebhookClaim::Unavailable);
+        assert_eq!(g.webhook_start(&id(1), &t), WebhookStart::Run, "the other holder keeps its row");
+    })
+    .await;
+}
+
+/// With no random bytes there is no holder token: refused as unavailable, and nothing recorded.
+#[tokio::test(flavor = "multi_thread")]
+async fn pg_a_failed_random_source_refuses_the_claim_as_unavailable() {
+    with_scratch("pg_a_failed_random_source_refuses_the_claim_as_unavailable", 1, |u| async move {
+        let b = test_support::backend(&u).expect("connect");
+        let g = node(&b, 60, 0);
+        crate::webhook_replay::RANDOM_DOWN.set(true);
+        let claim = g.webhook_claim(&id(1), &owner(0), ret(&b));
+        crate::webhook_replay::RANDOM_DOWN.set(false);
+        assert_eq!(claim, WebhookClaim::Unavailable);
+        assert!(row(&b, 1).is_none(), "nothing was recorded");
     })
     .await;
 }

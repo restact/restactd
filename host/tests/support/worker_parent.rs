@@ -10,6 +10,7 @@
 //! or the one `reply` frame (worker stdout is sacred).
 #![allow(dead_code)]
 
+use crate::kill_on_drop::SpawnOwned;
 use std::collections::HashMap;
 use std::io::{Read, Write};
 use std::path::Path;
@@ -97,7 +98,7 @@ fn compile_sealed(module: &[u8], key: &[u8; 32]) -> Vec<u8> {
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::inherit())
-        .spawn()
+        .spawn_owned()
         .expect("spawn the compile child");
     let mut stdin = child.stdin.take().expect("child stdin");
     let writer = std::thread::spawn(move || stdin.write_all(&req));
@@ -105,7 +106,11 @@ fn compile_sealed(module: &[u8], key: &[u8; 32]) -> Vec<u8> {
     child.stdout.take().expect("child stdout").read_to_end(&mut out).expect("read the compile child");
     let _ = writer.join();
     let status = child.wait().expect("reap the compile child");
-    assert!(out.len() >= 7 && &out[..6] == b"RACR1\n", "compile child ({status}): no response frame ({} bytes)", out.len());
+    assert!(
+        out.len() >= 7 && &out[..6] == b"RACR1\n",
+        "compile child ({status}): no response frame ({} bytes)",
+        out.len()
+    );
     assert_eq!(out[6], 1, "compile child ({status}) refused the component: {:?}", String::from_utf8_lossy(&out[7..]));
     assert!(out.len() >= 15, "compile child ({status}): an ok frame cut short ({} bytes)", out.len());
     let len = u64::from_le_bytes(out[7..15].try_into().expect("8 bytes")) as usize;
@@ -129,7 +134,7 @@ pub fn drive(mut cmd: Command, mut wire: serde_json::Value, components: &[&Path]
     wire["artifact_answer_cap"] = ANSWER_CAP.into();
 
     cmd.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
-    let child = Arc::new(Mutex::new(cmd.spawn().expect("spawn restactd as a worker")));
+    let child = Arc::new(Mutex::new(cmd.spawn_owned().expect("spawn restactd as a worker")));
     let (mut stdin, mut stdout, mut stderr) = {
         let mut c = child.lock().expect("child");
         (c.stdin.take().expect("stdin"), c.stdout.take().expect("stdout"), c.stderr.take().expect("stderr"))
@@ -141,12 +146,15 @@ pub fn drive(mut cmd: Command, mut wire: serde_json::Value, components: &[&Path]
     });
     let done = Arc::new(AtomicBool::new(false));
     let watchdog = {
-        let (child, done) = (child.clone(), done.clone());
+        // Weak, so a panic in this function drops the child, which kills the worker, at once.
+        let (child, done) = (Arc::downgrade(&child), done.clone());
         std::thread::spawn(move || {
             let deadline = Instant::now() + RUN_DEADLINE;
             while !done.load(Ordering::Relaxed) {
                 if Instant::now() > deadline {
-                    let _ = child.lock().expect("child").kill();
+                    if let Some(child) = child.upgrade() {
+                        let _ = child.lock().expect("child").kill();
+                    }
                     return;
                 }
                 std::thread::sleep(Duration::from_millis(100));

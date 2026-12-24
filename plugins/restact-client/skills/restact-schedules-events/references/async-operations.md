@@ -18,6 +18,11 @@ curl -gsS "$BASE/operations/$ID"
 | List own | `GET /operations` | feature `operations-listing`; oldest first, unpaginated (bounded + owner-filtered), always complete; `503` `unavailable` if the store is down, or while the retention prune holds an at-cap owner's old rows (until it commits; after a failed prune, until the next accepted create or prune tick); retry |
 | Cancel | `DELETE /operations/{id}` | best-effort; a cancelled op is `done` with `error.restact_code` `cancelled` (`status` 200) |
 
+A failed operation's `error` can also carry `restact_failure` (the runtime's message and position).
+Each poll, list and cancel decides again from the reading credential: it needs one that may replace
+the failed verb's code. A read that could carry it can get `503` `unavailable` + `Retry-After: 1`
+when the node's blocking-read limit is full.
+
 **Owner-scoped**: another tenant's operations are invisible — `404` on the item
 route, absent from the listing. Poll with the SAME identity that made the
 original request. With auth configured an anonymous caller has no operations:
@@ -31,17 +36,20 @@ Send `Idempotency-Key: <your-key>` on any action you may retry:
 
 ```sh
 curl -gsS -X POST --data-binary 'input' -H "Idempotency-Key: pay-42" \
-  -H "Authorization: Bearer $TOKEN" "$BASE/v1/billing:charge"
+  -H "Authorization: Bearer $TOKEN" "$BASE/act/billing:charge"
 ```
 
 - The key is at most **255 bytes** of printable ASCII, sent once; any other one is `400`
   `invalid-input` and nothing runs.
 - A replay with the same key returns the **original** result — safe against
-  network flakes and duplicated agents.
-- A repeat while the first request is still running → `409`; once it has
+  network flakes and duplicated agents. A synchronous run that ended in an error
+  normally keeps no result, so a repeat after a `500`, `503` or `504` runs the
+  action again.
+- A repeat while the first request is still running → `409` `request-in-flight`
+  with `Retry-After: 1` (repeat with the same key, no sooner than that); once it has
   finished, a repeat replays its result whatever the body. A request whose
-  client timed out or disconnected keeps its key until its verb ends: `409`
-  meanwhile, then a replay. Under process isolation a worker lost without a reply leaves its key at `409` ("lost before it answered"), and so does a store fault at the commit when the host can't tell what was written: send a new key.
+  client timed out or disconnected keeps its key until its verb ends:
+  `request-in-flight` meanwhile, then a replay. Under process isolation a worker lost without a reply leaves its key at `409` `conflict` ("lost before it answered"), and so does a store fault at the commit when the host can't tell what was written: read back the state the call would have changed, and send a new key only if the write is missing. On a PostgreSQL host a key whose first request recorded no outcome does the same after a few minutes. On a `409` `conflict` for a key, do not simply repeat: find out what happened first.
 - `503` `unavailable` while the whole server's table of in-flight keys is full;
   `429` `quota` (`Retry-After: 1`) while one caller holds its share of it.
   Retry with backoff.

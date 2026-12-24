@@ -5,7 +5,7 @@ seed — the object model drives everything downstream.
 
 ## Objects first
 
-Everything in a REST:ACT app hangs off **objects** — server-side data at `/v1/<path>`, a plain
+Everything in a REST:ACT app hangs off **objects** — server-side data at `/act/<path>`, a plain
 noun you `GET`/`PUT`/`DELETE`. Model the domain as an object tree before you think about verbs:
 
 - **Prototype/collection nodes** (`app`, `app/widget`) hold shared config and are the anchor for
@@ -55,7 +55,8 @@ Two places state can live; choose deliberately:
 - **Object properties** (data plane) — declared properties with per-property ACLs (`read`/`write`
   matcher lists), scope (`instance` default, or `shared` = one value on the definition ancestor),
   `final` (write-once), `inherit` (opt-in value inheritance up the ancestry; a caller gets an inherited value only if
-  they could read it on the ancestor that holds it, and only on an object that has stored data of its own), and a `default`.
+  they could read it on the ancestor that holds it, and only on an object that has stored data of its own; one read
+  inherits at most 32 MiB parsed, else `507`; a bound verb is not refused and resolves each value when it asks), and a `default`.
   Directly `GET`/`PUT`-able (subject to ACLs). Use for the object's own durable fields.
 - **Verb-managed state** — a verb reads/writes properties via the `object` capability under
   run-as-caller rules (it can never write what the caller couldn't). Use when a write needs
@@ -78,7 +79,7 @@ object grant too (or an owner-run verb); an undeclared property is governed by t
   authority no matter who triggers it. Use for a **curated mutation any caller may trigger but only
   the owner may perform**: a global counter advance whose backing object stays owner-only-writable, a
   moderation hook, a veto that must read owner-gated state. Caveat: a runs-as-owner frame carries the
-  owner's SUBJECT only (no groups) — a matcher that needs the *caller's* groups must run as the caller.
+  owner's SUBJECT only (no groups) — a matcher that needs the *caller's* groups must run as the caller. Everything such a verb composes (and everything a hook or a schedule or subscription firing composes) must be code its own owner wrote with their own credential: after a write-share holder or an agent replaces a helper, the call fails (`503` `unavailable`, or `403` `delegation-bound`) until its owner saves the code again, and a policy write does not end it. Those verbs must also belong to you or to an owner an exact `calls` entry reached when the verb was last saved; a `*:name` pattern reaches only your own, and another principal's verb, or a shadow another object's owner defines at a declared route, answers `503` until you choose that verb or the route stops reaching it. Saving a verb records the owner each of its exact routes reaches now, so check who owns each first: a shadow would be lent your authority.
 
 ## Role & group token design
 

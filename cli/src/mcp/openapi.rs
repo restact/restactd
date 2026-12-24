@@ -40,7 +40,7 @@ use rmcp::model::JsonObject;
 use serde_json::{Map, Value};
 
 use restact::discovery::{DiscoveryDoc, VerbKind};
-use restact::host::HostClient;
+use restact::host::{DiscoveryHttpFailure, DiscoveryTooLarge, HostClient};
 use restact::output::sanitize_line;
 
 /// The two schemas (if any) an OpenAPI document contributes for one REST:ACT route.
@@ -120,7 +120,7 @@ impl SchemaIndex {
     /// real name/binding/capabilities; the schema index only cares about route+kind+
     /// requestBody/responses). A path with neither method, or with an operation
     /// lacking the marker entirely (the object data-plane's own `GET/PUT/DELETE
-    /// /v1/<obj>`, say), contributes nothing — see the `m5.openapi.yaml` fixture's
+    /// /act/<obj>`, say), contributes nothing — see the `m5.openapi.yaml` fixture's
     /// "doc-only route".
     // `pub(crate)`, not `pub` or private: `load` is the only production entry point
     // (a document always arrives via a file/URL), but `tools.rs`'s unit tests build a
@@ -182,14 +182,14 @@ impl SchemaIndex {
 }
 
 /// An OpenAPI path key -> the discovery-document route it corresponds to: strip a
-/// leading `/v1/` (the normal case — every bound verb lives under `/v1/...`), else
-/// strip a leading `/` (covers an unbound verb like `/:bulkImport`, which has no `/v1`
+/// leading `/act/` (the normal case — every bound verb lives under `/act/...`), else
+/// strip a leading `/` (covers an unbound verb like `/:bulkImport`, which has no `/act`
 /// segment at all). Discovery routes and OpenAPI paths share the `{id}` template
 /// syntax verbatim (verified against a real host's discovery document, e.g.
 /// `counters/{id}:increment` in `cli/tests/fixtures/discovery-real.json`), so this is an
 /// exact string match, never a template-aware comparison.
 fn route_key(path: &str) -> String {
-    if let Some(rest) = path.strip_prefix("/v1/") {
+    if let Some(rest) = path.strip_prefix("/act/") {
         rest.to_string()
     } else if let Some(rest) = path.strip_prefix('/') {
         rest.to_string()
@@ -209,11 +209,7 @@ fn route_key(path: &str) -> String {
 /// as one).
 fn extract_input(doc: &Value, op: &Value, path: &str) -> Option<Arc<JsonObject>> {
     let content = op.get("requestBody")?.get("content")?.as_object()?;
-    let schema = pick_content(
-        content,
-        &["application/json", "application/restact+json"],
-        true,
-    )?;
+    let schema = pick_content(content, &["application/json", "application/restact+json"], true)?;
     let resolved = resolve_refs(doc, schema).or_else(|| {
         eprintln!(
             "restact mcp: openapi path '{}': requestBody schema has an unresolvable \
@@ -270,16 +266,8 @@ fn resolved_schema_is_object(resolved: &Value) -> bool {
 /// None") — an unrecognized-media-type response is common (any `produces` value) and
 /// not worth guessing at.
 fn extract_output(doc: &Value, op: &Value, path: &str) -> Option<Arc<JsonObject>> {
-    let content = op
-        .get("responses")?
-        .get("200")?
-        .get("content")?
-        .as_object()?;
-    let schema = pick_content(
-        content,
-        &["application/restact+json", "application/json"],
-        false,
-    )?;
+    let content = op.get("responses")?.get("200")?.get("content")?.as_object()?;
+    let schema = pick_content(content, &["application/restact+json", "application/json"], false)?;
     let resolved = resolve_refs(doc, schema).or_else(|| {
         eprintln!(
             "restact mcp: openapi path '{}': 200 response schema has an unresolvable \
@@ -293,24 +281,14 @@ fn extract_output(doc: &Value, op: &Value, path: &str) -> Option<Arc<JsonObject>
 
 /// Pick a `{content}` map's schema by media-type preference, falling back to the first
 /// entry present when `fallback_to_first` is set (input only — see `extract_input`).
-fn pick_content<'a>(
-    content: &'a Map<String, Value>,
-    prefer: &[&str],
-    fallback_to_first: bool,
-) -> Option<&'a Value> {
+fn pick_content<'a>(content: &'a Map<String, Value>, prefer: &[&str], fallback_to_first: bool) -> Option<&'a Value> {
     for media_type in prefer {
-        if let Some(schema) = content
-            .get(*media_type)
-            .and_then(|entry| entry.get("schema"))
-        {
+        if let Some(schema) = content.get(*media_type).and_then(|entry| entry.get("schema")) {
             return Some(schema);
         }
     }
     if fallback_to_first {
-        content
-            .values()
-            .next()
-            .and_then(|entry| entry.get("schema"))
+        content.values().next().and_then(|entry| entry.get("schema"))
     } else {
         None
     }
@@ -345,12 +323,7 @@ fn resolve_refs(doc: &Value, schema: &Value) -> Option<Value> {
 /// mutually-referencing schema (`TreeNode` containing `TreeNode` children, say) rewrites
 /// the inner `$ref` and stops — it does not re-walk a schema already in flight. Returns
 /// `false` (abort) the instant any `$ref` is non-local or unresolvable, at any depth.
-fn collect_refs(
-    doc: &Value,
-    node: &mut Value,
-    defs: &mut Map<String, Value>,
-    visited: &mut HashSet<String>,
-) -> bool {
+fn collect_refs(doc: &Value, node: &mut Value, defs: &mut Map<String, Value>, visited: &mut HashSet<String>) -> bool {
     match node {
         Value::Object(map) => {
             if let Some(Value::String(ref_str)) = map.get("$ref").cloned() {
@@ -359,8 +332,7 @@ fn collect_refs(
                 };
                 map.insert("$ref".to_string(), Value::String(format!("#/$defs/{name}")));
                 if visited.insert(name.to_string()) {
-                    let Some(referenced) = doc.pointer(&format!("/components/schemas/{name}"))
-                    else {
+                    let Some(referenced) = doc.pointer(&format!("/components/schemas/{name}")) else {
                         return false;
                     };
                     let mut referenced = referenced.clone();
@@ -412,7 +384,7 @@ fn parse_document(text: &str) -> anyhow::Result<Value> {
             let mut o = serde_saphyr::Options::default();
             o.strict_booleans = true;
             Ok(serde_saphyr::from_str_with_options(text, o)?)
-        },
+        }
     }
 }
 
@@ -460,11 +432,7 @@ fn redact_url(url: &str) -> String {
 pub async fn load(value: &str, env_var: &str) -> anyhow::Result<Option<LoadedDoc>> {
     if is_http_url(value) {
         match fetch_and_parse(value.trim()).await {
-            Ok((doc, raw, format)) => Ok(Some(LoadedDoc {
-                schemas: SchemaIndex::build(&doc),
-                raw,
-                format,
-            })),
+            Ok((doc, raw, format)) => Ok(Some(LoadedDoc { schemas: SchemaIndex::build(&doc), raw, format })),
             Err(err) => {
                 eprintln!(
                     "restact mcp: fetching/parsing OpenAPI document {} (from {env_var}) \
@@ -477,16 +445,10 @@ pub async fn load(value: &str, env_var: &str) -> anyhow::Result<Option<LoadedDoc
         }
     } else {
         let label = file_label(value, env_var);
-        let text = std::fs::read_to_string(value)
-            .map_err(|err| LocalFileError(format!("reading {label}: {err}")))?;
-        let doc = parse_document(&text)
-            .map_err(|err| LocalFileError(format!("parsing {label}: {err}")))?;
+        let text = std::fs::read_to_string(value).map_err(|err| LocalFileError(format!("reading {label}: {err}")))?;
+        let doc = parse_document(&text).map_err(|err| LocalFileError(format!("parsing {label}: {err}")))?;
         let format = sniff_format(&text);
-        Ok(Some(LoadedDoc {
-            schemas: SchemaIndex::build(&doc),
-            raw: text,
-            format,
-        }))
+        Ok(Some(LoadedDoc { schemas: SchemaIndex::build(&doc), raw: text, format }))
     }
 }
 
@@ -508,9 +470,8 @@ fn is_http_url(value: &str) -> bool {
 fn file_label(value: &str, env_var: &str) -> String {
     let value = value.trim();
     let before_slash = value.split('/').next().unwrap_or("");
-    let authority_userinfo = value.split_once("://").is_some_and(|(_, rest)| {
-        rest.split('/').next().unwrap_or("").contains('@')
-    });
+    let authority_userinfo =
+        value.split_once("://").is_some_and(|(_, rest)| rest.split('/').next().unwrap_or("").contains('@'));
     if value.starts_with("//") || before_slash.contains('@') || authority_userinfo {
         return format!("the OpenAPI file named by {env_var}");
     }
@@ -542,7 +503,7 @@ async fn fetch_and_parse(url: &str) -> anyhow::Result<(Value, String, DocFormat)
 }
 
 /// `fetch_and_parse`, optionally with a bearer. Only the caller-specific fetch of the host's own
-/// same-origin document passes one (`fetch_for_caller`); every other fetch is bearer-free.
+/// document under the host's base URL passes one (`fetch_for_caller`); every other fetch is bearer-free.
 async fn fetch_and_parse_as(
     url: &str,
     bearer: Option<&str>,
@@ -565,8 +526,7 @@ async fn fetch_and_parse_as(
         anyhow::bail!("HTTP {status}");
     }
     let bytes = read_capped_body(response, MAX_OPENAPI_DOC_BYTES).await?;
-    let text = String::from_utf8(bytes)
-        .map_err(|err| anyhow::anyhow!("response body is not valid UTF-8: {err}"))?;
+    let text = String::from_utf8(bytes).map_err(|err| anyhow::anyhow!("response body is not valid UTF-8: {err}"))?;
     let doc = parse_document(&text)?;
     let format = sniff_format(&text);
     Ok((doc, text, format))
@@ -598,11 +558,7 @@ async fn read_capped_body(response: reqwest::Response, max_bytes: usize) -> anyh
 /// raw `HostConfig.openapi` value the way `load` does).
 async fn fetch_doc(url: &str) -> anyhow::Result<LoadedDoc> {
     let (doc, raw, format) = fetch_and_parse(url).await?;
-    Ok(LoadedDoc {
-        schemas: SchemaIndex::build(&doc),
-        raw,
-        format,
-    })
+    Ok(LoadedDoc { schemas: SchemaIndex::build(&doc), raw, format })
 }
 
 /// Join a discovery-advertised `service.openapi` URI reference against the discovery
@@ -648,23 +604,16 @@ async fn resolve_advertised(host_base_url: &str, discovery_doc: &DiscoveryDoc) -
     }
 }
 
-/// Whether `url` has the same origin (scheme, host and port) as `base`.
-fn same_origin(url: &str, base: &str) -> bool {
-    match (reqwest::Url::parse(url), reqwest::Url::parse(base)) {
-        (Ok(a), Ok(b)) => a.origin().is_tuple() && a.origin() == b.origin(),
-        _ => false,
-    }
-}
-
 /// The caller's own view of the host's document. Since the host lists a verb only to a caller
 /// who may read or invoke it, its advertised `/openapi.json` differs per caller, and the shared
 /// anonymous copy lacks every verb the caller alone can see. When `bearer` is set and the
-/// advertised URL is on the host's own origin, fetch it WITH that bearer, for this request
-/// only: the result is returned to the caller and never stored. A cross-origin advertisement,
-/// an unadvertised document and an operator override (which the caller of this function never
-/// asks about) get no bearer: `None`, and the shared document applies. A failed fetch is `None`
-/// too, so it never fails the call; it logs one line per host (`logged` is that host's flag),
-/// not one per call. `timeout` is the bridge's configured request timeout.
+/// advertised URL resolves under the host's base URL (its origin and path prefix), fetch it WITH
+/// that bearer, for this request only: the result is returned to the caller and never stored. A
+/// cross-origin or out-of-prefix advertisement, an unadvertised document and an operator override
+/// (which the caller of this function never asks about) get no bearer: `None`, and the shared
+/// document applies. A failed fetch is `None` too, so it never fails the call; it logs one line
+/// per host (`logged` is that host's flag), not one per call. `timeout` is the bridge's
+/// configured request timeout.
 pub async fn fetch_for_caller(
     host_name: &str,
     host_base_url: &str,
@@ -675,7 +624,11 @@ pub async fn fetch_for_caller(
 ) -> Option<SchemaIndex> {
     let reference = discovery_doc.service.openapi.as_deref()?;
     let url = join_against_discovery_url(host_base_url, reference)?;
-    if !same_origin(&url, host_base_url) {
+    let under_base = match (reqwest::Url::parse(&url), reqwest::Url::parse(host_base_url)) {
+        (Ok(u), Ok(b)) => restact::host::is_under_base(&u, &b),
+        _ => false,
+    };
+    if !under_base {
         return None;
     }
     match fetch_and_parse_as(&url, Some(bearer), timeout).await {
@@ -730,6 +683,29 @@ pub async fn resolve_from_discovery(
     None
 }
 
+/// Why discovery failed, for the log: no body text, and no error text that could quote one.
+fn discovery_failure_reason(err: &anyhow::Error) -> String {
+    if let Some(failure) = err.downcast_ref::<DiscoveryHttpFailure>() {
+        let status = failure.status.as_u16();
+        return match &failure.location {
+            Some(to) => format!("discovery answered HTTP {status}, a redirect to {to}"),
+            None => format!("discovery answered HTTP {status}"),
+        };
+    }
+    if err.is::<serde_json::Error>() {
+        return "the discovery document is not valid".to_string();
+    }
+    if err.is::<DiscoveryTooLarge>() {
+        return "the discovery document is too large".to_string();
+    }
+    // A redirect the client's own policy refused: its cause is that policy's text, which names an origin.
+    let refused = err.downcast_ref::<reqwest::Error>().filter(|e| e.is_redirect());
+    match refused.and_then(std::error::Error::source) {
+        Some(why) => sanitize_line(&why.to_string()),
+        None => "host unreachable".to_string(),
+    }
+}
+
 /// The full per-host resolution chain (module doc), run once at startup by `main.rs`
 /// for each configured host. `env_value` is that host's own resolved
 /// `RESTACT_MCP_OPENAPI[_<NAME>]`, if any (`HostConfig.openapi`); when set, this is the
@@ -755,10 +731,11 @@ pub async fn resolve(
 
     let discovery_doc = match host.with_bearer(None).discover().await {
         Ok(doc) => doc,
-        Err(_) => {
+        Err(err) => {
             eprintln!(
-                "restact mcp: host '{host_name}' OpenAPI document source: none yet (host \
-                 unreachable at startup — will retry on the first successful tools/list)"
+                "restact mcp: host '{host_name}' OpenAPI document source: none yet ({} at startup — will \
+                 retry on the first successful tools/list)",
+                discovery_failure_reason(&err)
             );
             return Ok(None);
         }
@@ -777,557 +754,20 @@ pub async fn resolve(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::OnceLock;
 
     const YAML_FIXTURE: &str = include_str!("../../tests/fixtures/m5.openapi.yaml");
     const JSON_FIXTURE: &str = include_str!("../../tests/fixtures/m5.openapi.json");
 
-    #[test]
-    fn same_origin_compares_scheme_host_and_effective_port() {
-        let base = "https://host.example";
-        let cases: &[(&str, &str, bool)] = &[
-            ("https://host.example/openapi.json", base, true),
-            // The default port, spelled or not.
-            ("https://host.example:443/openapi.json", base, true),
-            ("https://host.example/openapi.json", "https://host.example:443", true),
-            ("https://host.example:8443/openapi.json", base, false),
-            ("http://host.example:80/x", "http://host.example", true),
-            // Host case does not matter.
-            ("https://HOST.Example/openapi.json", base, true),
-            // Userinfo is not part of the origin, and is never a different host.
-            ("https://user:pw@host.example/openapi.json", base, true),
-            ("https://host.example@evil.example/openapi.json", base, false),
-            // A trailing dot is a different host name.
-            ("https://host.example./openapi.json", base, false),
-            // The scheme is part of the origin.
-            ("http://host.example/openapi.json", base, false),
-            ("http://host.example:443/openapi.json", "https://host.example", false),
-            // An IPv6 literal.
-            ("http://[::1]:8080/openapi.json", "http://[::1]:8080", true),
-            ("http://[::1]:9090/openapi.json", "http://[::1]:8080", false),
-            ("http://[::1]:8080/openapi.json", "http://127.0.0.1:8080", false),
-            // A scheme-relative reference is not an absolute URL: never the same origin.
-            ("//other/x", base, false),
-            ("//host.example/x", base, false),
-            // An unparseable base or URL.
-            ("https://host.example/x", "not a url", false),
-            ("not a url", base, false),
-        ];
-        for (url, base, want) in cases {
-            assert_eq!(same_origin(url, base), *want, "same_origin({url:?}, {base:?})");
-        }
+    fn parsed_fixture() -> &'static Value {
+        static DOC: OnceLock<Value> = OnceLock::new();
+        DOC.get_or_init(|| parse_document(YAML_FIXTURE).unwrap())
     }
 
-    fn parsed_fixture() -> Value {
-        parse_document(YAML_FIXTURE).unwrap()
+    fn fixture_index() -> &'static SchemaIndex {
+        static IDX: OnceLock<SchemaIndex> = OnceLock::new();
+        IDX.get_or_init(|| SchemaIndex::build(parsed_fixture()))
     }
-
-    // --- Sniffing / both formats ------------------------------------------------------
-
-    #[test]
-    fn sniffs_json_by_leading_brace() {
-        let value = parse_document(r#"{"paths": {}}"#).unwrap();
-        assert_eq!(value["paths"], serde_json::json!({}));
-    }
-
-    #[test]
-    fn sniffs_yaml_when_not_leading_brace() {
-        let value = parse_document("paths: {}\n").unwrap();
-        assert_eq!(value["paths"], serde_json::json!({}));
-    }
-
-    #[test]
-    fn leading_whitespace_before_the_brace_still_sniffs_as_json() {
-        let value = parse_document("  \n  {\"paths\": {}}").unwrap();
-        assert_eq!(value["paths"], serde_json::json!({}));
-    }
-
-    #[test]
-    fn yaml_and_json_fixtures_parse_to_the_same_document() {
-        let yaml_doc = parse_document(YAML_FIXTURE).unwrap();
-        let json_doc = parse_document(JSON_FIXTURE).unwrap();
-        assert_eq!(yaml_doc, json_doc);
-    }
-
-    #[test]
-    fn malformed_yaml_is_an_error() {
-        let err = parse_document("paths: [this is not: valid").unwrap_err();
-        assert!(!err.to_string().is_empty());
-    }
-
-    #[test]
-    fn malformed_json_leading_brace_is_an_error() {
-        let err = parse_document("{not valid json").unwrap_err();
-        assert!(!err.to_string().is_empty());
-    }
-
-    // --- Matching rules (D3) -----------------------------------------------------------
-
-    #[test]
-    fn function_and_action_routes_are_indexed() {
-        let index = SchemaIndex::build(&parsed_fixture());
-        assert!(index
-            .lookup("docs/{id}:wordCount", VerbKind::Function)
-            .is_some());
-        assert!(index
-            .lookup("docs/{id}:summarize", VerbKind::Action)
-            .is_some());
-    }
-
-    #[test]
-    fn v1_prefix_is_stripped_from_the_route_key() {
-        let index = SchemaIndex::build(&parsed_fixture());
-        // `/v1/docs/{id}:wordCount` in the OpenAPI doc -> `docs/{id}:wordCount`, the
-        // exact discovery-document route form (see route_key's doc comment).
-        assert!(index
-            .lookup("docs/{id}:wordCount", VerbKind::Function)
-            .is_some());
-        assert!(index
-            .lookup("/v1/docs/{id}:wordCount", VerbKind::Function)
-            .is_none());
-    }
-
-    #[test]
-    fn unbound_route_strips_only_the_leading_slash() {
-        let doc = serde_json::json!({
-            "paths": {
-                "/:bulkImport": {
-                    "post": {
-                        "x-restact-verb": {"name": "bulkImport", "kind": "action"},
-                        "responses": {"200": {"content": {"application/json": {"schema": {"type": "object"}}}}}
-                    }
-                }
-            }
-        });
-        let index = SchemaIndex::build(&doc);
-        assert!(index.lookup(":bulkImport", VerbKind::Action).is_some());
-    }
-
-    #[test]
-    fn doc_only_route_with_no_x_restact_verb_contributes_nothing() {
-        let index = SchemaIndex::build(&parsed_fixture());
-        assert!(index.lookup("docs/{id}", VerbKind::Function).is_none());
-    }
-
-    #[test]
-    fn method_kind_mismatch_is_skipped_with_a_warning() {
-        let index = SchemaIndex::build(&parsed_fixture());
-        // Declared `kind: action` under `get:` — neither kind matches an indexed entry.
-        assert!(index
-            .lookup("docs/{id}:mismatched", VerbKind::Function)
-            .is_none());
-        assert!(index
-            .lookup("docs/{id}:mismatched", VerbKind::Action)
-            .is_none());
-    }
-
-    #[test]
-    fn empty_document_yields_an_empty_index() {
-        let index = SchemaIndex::build(&serde_json::json!({}));
-        assert_eq!(index.route_count(), 0);
-    }
-
-    // --- Extraction preferences (D4) ----------------------------------------------------
-
-    #[test]
-    fn input_prefers_application_json_over_restact_json() {
-        let doc = serde_json::json!({
-            "paths": {
-                "/v1/x:y": {
-                    "post": {
-                        "x-restact-verb": {"kind": "action"},
-                        "requestBody": {"content": {
-                            "application/restact+json": {"schema": {"type": "object", "properties": {"from": {"const": "restact"}}}},
-                            "application/json": {"schema": {"type": "object", "properties": {"from": {"const": "json"}}}}
-                        }},
-                        "responses": {}
-                    }
-                }
-            }
-        });
-        let index = SchemaIndex::build(&doc);
-        let schemas = index.lookup("x:y", VerbKind::Action).unwrap();
-        let input = schemas.input.as_ref().unwrap();
-        assert_eq!(
-            input["properties"]["from"]["const"],
-            serde_json::json!("json")
-        );
-    }
-
-    #[test]
-    fn input_falls_back_to_the_first_content_entry_when_no_preferred_media_type_present() {
-        let index = SchemaIndex::build(&parsed_fixture());
-        let schemas = index
-            .lookup("docs/{id}:legacyImport", VerbKind::Action)
-            .unwrap();
-        let input = schemas.input.as_ref().unwrap();
-        assert!(input["properties"].get("raw").is_some());
-    }
-
-    #[test]
-    fn output_prefers_restact_json_over_plain_json() {
-        let index = SchemaIndex::build(&parsed_fixture());
-        let schemas = index
-            .lookup("docs/{id}:summarize", VerbKind::Action)
-            .unwrap();
-        let output = schemas.output.as_ref().unwrap();
-        // Only the application/restact+json variant has "language".
-        assert!(output["properties"].get("language").is_some());
-    }
-
-    #[test]
-    fn absent_request_body_is_none_input_without_a_warning_worthy_condition() {
-        let index = SchemaIndex::build(&parsed_fixture());
-        let schemas = index.lookup("docs/{id}:mismatched", VerbKind::Function);
-        // (mismatched is skipped entirely — see method_kind_mismatch test — but this
-        // documents that a route with truly no requestBody, if it HAD been indexed,
-        // reads as input: None rather than panicking; covered directly below.)
-        assert!(schemas.is_none());
-
-        let doc = serde_json::json!({
-            "paths": {"/v1/x:y": {"get": {
-                "x-restact-verb": {},
-                "responses": {"200": {"content": {"application/json": {"schema": {"type": "object"}}}}}
-            }}}
-        });
-        let index = SchemaIndex::build(&doc);
-        let schemas = index.lookup("x:y", VerbKind::Function).unwrap();
-        assert!(schemas.input.is_none());
-        assert!(schemas.output.is_some());
-    }
-
-    #[test]
-    fn non_object_input_becomes_none_with_a_warning() {
-        let index = SchemaIndex::build(&parsed_fixture());
-        let schemas = index.lookup("docs/{id}:bulkTag", VerbKind::Action).unwrap();
-        assert!(schemas.input.is_none());
-    }
-
-    #[test]
-    fn bare_top_level_ref_to_an_object_schema_is_recognized_as_object_input() {
-        // Regression: a requestBody schema that's nothing but `{"$ref": "..."}` resolves
-        // (via resolve_refs) to `{"$ref": "#/$defs/RefObjectBody", "$defs": {...}}` — the
-        // "type" lives on the DEREFERENCED node, not the wrapper. The object-type check
-        // must follow the ref one hop, not discard a genuinely object-typed schema.
-        let index = SchemaIndex::build(&parsed_fixture());
-        let schemas = index
-            .lookup("docs/{id}:refObject", VerbKind::Action)
-            .unwrap();
-        let input = schemas.input.as_ref().unwrap_or_else(|| {
-            panic!("expected Some(input) for a bare top-level $ref to an object component")
-        });
-        assert_eq!(input["$ref"], "#/$defs/RefObjectBody");
-        assert!(input["$defs"]["RefObjectBody"]["properties"]["tag"].is_object());
-    }
-
-    #[test]
-    fn bare_top_level_ref_to_a_non_object_schema_still_falls_back_to_none() {
-        // Same bare-$ref shape as above, but the referenced component is a string enum —
-        // genuinely not representable as MCP tool arguments, so this must still discard
-        // to None (+ warning), not be swept up by a too-permissive ref-following fix.
-        let index = SchemaIndex::build(&parsed_fixture());
-        let schemas = index
-            .lookup("docs/{id}:refNonObject", VerbKind::Action)
-            .unwrap();
-        assert!(schemas.input.is_none());
-    }
-
-    // --- $defs bundling + cycle guard ---------------------------------------------------
-
-    #[test]
-    fn local_ref_is_bundled_into_defs_and_rewritten() {
-        let index = SchemaIndex::build(&parsed_fixture());
-        let schemas = index
-            .lookup("docs/{id}:wordCount", VerbKind::Function)
-            .unwrap();
-        let input = schemas.input.as_ref().unwrap();
-        let options_ref = &input["properties"]["options"]["$ref"];
-        assert_eq!(options_ref, "#/$defs/CountOptions");
-        assert!(input["$defs"]["CountOptions"]["properties"]["caseSensitive"].is_object());
-    }
-
-    #[test]
-    fn nested_refs_are_bundled_transitively() {
-        let doc = serde_json::json!({
-            "paths": {"/v1/x:y": {"post": {
-                "x-restact-verb": {"kind": "action"},
-                "requestBody": {"content": {"application/json": {"schema": {
-                    "type": "object",
-                    "properties": {"a": {"$ref": "#/components/schemas/A"}}
-                }}}},
-                "responses": {}
-            }}},
-            "components": {"schemas": {
-                "A": {"type": "object", "properties": {"b": {"$ref": "#/components/schemas/B"}}},
-                "B": {"type": "object", "properties": {"value": {"type": "string"}}}
-            }}
-        });
-        let index = SchemaIndex::build(&doc);
-        let schemas = index.lookup("x:y", VerbKind::Action).unwrap();
-        let input = schemas.input.as_ref().unwrap();
-        assert_eq!(input["properties"]["a"]["$ref"], "#/$defs/A");
-        assert_eq!(input["$defs"]["A"]["properties"]["b"]["$ref"], "#/$defs/B");
-        assert!(input["$defs"]["B"]["properties"]["value"].is_object());
-    }
-
-    #[test]
-    fn cyclic_refs_do_not_infinite_loop_and_still_bundle() {
-        let doc = serde_json::json!({
-            "paths": {"/v1/x:y": {"post": {
-                "x-restact-verb": {"kind": "action"},
-                "requestBody": {"content": {"application/json": {"schema": {
-                    "type": "object",
-                    "properties": {"root": {"$ref": "#/components/schemas/TreeNode"}}
-                }}}},
-                "responses": {}
-            }}},
-            "components": {"schemas": {
-                "TreeNode": {
-                    "type": "object",
-                    "properties": {
-                        "value": {"type": "string"},
-                        "children": {"type": "array", "items": {"$ref": "#/components/schemas/TreeNode"}}
-                    }
-                }
-            }}
-        });
-        let index = SchemaIndex::build(&doc);
-        let schemas = index.lookup("x:y", VerbKind::Action).unwrap();
-        let input = schemas.input.as_ref().unwrap();
-        assert_eq!(input["properties"]["root"]["$ref"], "#/$defs/TreeNode");
-        let tree_node = &input["$defs"]["TreeNode"];
-        assert_eq!(
-            tree_node["properties"]["children"]["items"]["$ref"],
-            "#/$defs/TreeNode"
-        );
-    }
-
-    #[test]
-    fn non_local_ref_makes_the_whole_schema_none() {
-        let doc = serde_json::json!({
-            "paths": {"/v1/x:y": {"post": {
-                "x-restact-verb": {"kind": "action"},
-                "requestBody": {"content": {"application/json": {"schema": {
-                    "type": "object",
-                    "properties": {"a": {"$ref": "https://example.com/external.json#/Thing"}}
-                }}}},
-                "responses": {}
-            }}}
-        });
-        let index = SchemaIndex::build(&doc);
-        let schemas = index.lookup("x:y", VerbKind::Action).unwrap();
-        assert!(schemas.input.is_none());
-    }
-
-    #[test]
-    fn unresolvable_local_ref_makes_the_whole_schema_none() {
-        let doc = serde_json::json!({
-            "paths": {"/v1/x:y": {"post": {
-                "x-restact-verb": {"kind": "action"},
-                "requestBody": {"content": {"application/json": {"schema": {
-                    "type": "object",
-                    "properties": {"a": {"$ref": "#/components/schemas/Missing"}}
-                }}}},
-                "responses": {}
-            }}},
-            "components": {"schemas": {}}
-        });
-        let index = SchemaIndex::build(&doc);
-        let schemas = index.lookup("x:y", VerbKind::Action).unwrap();
-        assert!(schemas.input.is_none());
-    }
-
-    // --- load(): file-vs-url semantics ---------------------------------------------------
-
-    #[tokio::test]
-    async fn load_from_a_file_path_reads_and_indexes_it() {
-        let path = concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/tests/fixtures/m5.openapi.yaml"
-        );
-        let doc = load(path, "RESTACT_MCP_OPENAPI").await.unwrap().unwrap();
-        assert!(doc
-            .schemas
-            .lookup("docs/{id}:wordCount", VerbKind::Function)
-            .is_some());
-    }
-
-    #[tokio::test]
-    async fn load_from_a_json_file_path_reads_and_indexes_it() {
-        let path = concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/tests/fixtures/m5.openapi.json"
-        );
-        let doc = load(path, "RESTACT_MCP_OPENAPI").await.unwrap().unwrap();
-        assert!(doc
-            .schemas
-            .lookup("docs/{id}:summarize", VerbKind::Action)
-            .is_some());
-    }
-
-    // --- M5-R2: LoadedDoc retains the raw text + sniffed format -------------------------
-
-    #[tokio::test]
-    async fn load_from_a_yaml_file_retains_the_raw_text_and_tags_it_yaml() {
-        let path = concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/tests/fixtures/m5.openapi.yaml"
-        );
-        let doc = load(path, "RESTACT_MCP_OPENAPI").await.unwrap().unwrap();
-        assert_eq!(doc.format, DocFormat::Yaml);
-        assert_eq!(doc.raw, YAML_FIXTURE);
-        assert!(doc.raw.contains("x-restact-verb"));
-    }
-
-    #[tokio::test]
-    async fn load_from_a_json_file_retains_the_raw_text_and_tags_it_json() {
-        let path = concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/tests/fixtures/m5.openapi.json"
-        );
-        let doc = load(path, "RESTACT_MCP_OPENAPI").await.unwrap().unwrap();
-        assert_eq!(doc.format, DocFormat::Json);
-        assert_eq!(doc.raw, JSON_FIXTURE);
-    }
-
-    #[tokio::test]
-    async fn load_from_a_url_serving_json_retains_the_raw_text_and_tags_it_json() {
-        // JSON_FIXTURE's first non-whitespace byte is `{` regardless of the response's
-        // own content-type header — sniffing is on the BODY, not the header (see
-        // `sniff_format`'s doc comment).
-        let (url, _handle) = restact::testing::mock_once(
-            200,
-            "content-type: application/yaml\r\n",
-            JSON_FIXTURE.as_bytes(),
-        )
-        .await;
-        let doc = load(&url, "RESTACT_MCP_OPENAPI").await.unwrap().unwrap();
-        assert_eq!(doc.format, DocFormat::Json);
-        assert_eq!(doc.raw, JSON_FIXTURE);
-    }
-
-    #[tokio::test]
-    async fn load_from_a_url_fetch_failure_retains_nothing() {
-        // The warn-degrade path (`load`'s `Ok(None)` branch on a fetch/parse failure) —
-        // there is no successfully-loaded document to retain raw text or a format for.
-        let (url, _handle) =
-            restact::testing::mock_once(500, "content-type: text/plain\r\n", b"boom").await;
-        assert!(load(&url, "RESTACT_MCP_OPENAPI").await.unwrap().is_none());
-    }
-
-    #[tokio::test]
-    async fn load_from_a_url_with_an_oversized_body_degrades_like_any_other_fetch_failure() {
-        // `read_capped_body`'s size cap (`fetch_and_parse`): a body over
-        // `MAX_OPENAPI_DOC_BYTES` must fail the fetch and hit the same warn-and-degrade
-        // path as a network error or non-2xx status — never buffered whole, never
-        // handed to the YAML/JSON parser. (This exercises the byte-counting cap
-        // end-to-end over a real TCP mock server, not just the pure helper in
-        // isolation — `mock_once` sends a genuine `Content-Length`, so this doesn't by
-        // itself prove the cap survives a lying header, but `read_capped_body` counts
-        // received bytes rather than trusting that header at all.)
-        let oversized: &'static [u8] =
-            Box::leak(vec![b'a'; MAX_OPENAPI_DOC_BYTES + 1].into_boxed_slice());
-        let (url, _handle) =
-            restact::testing::mock_once(200, "content-type: application/yaml\r\n", oversized)
-                .await;
-        assert!(load(&url, "RESTACT_MCP_OPENAPI").await.unwrap().is_none());
-    }
-
-    #[tokio::test]
-    async fn load_from_a_missing_file_path_is_a_startup_error() {
-        let err = load("/no/such/file.openapi.yaml", "RESTACT_MCP_OPENAPI").await.unwrap_err();
-        assert!(err.to_string().contains("no/such/file.openapi.yaml"));
-    }
-
-    #[tokio::test]
-    async fn load_from_a_file_with_unparseable_content_is_a_startup_error() {
-        let dir = std::env::temp_dir();
-        let path = dir.join(format!(
-            "restact-mcp-openapi-test-{}.yaml",
-            std::process::id()
-        ));
-        std::fs::write(&path, "paths: [this is not: valid").unwrap();
-        let err = load(path.to_str().unwrap(), "RESTACT_MCP_OPENAPI").await.unwrap_err();
-        let _ = std::fs::remove_file(&path);
-        assert!(err.to_string().contains("parsing OpenAPI file"));
-    }
-
-    #[tokio::test]
-    async fn load_from_a_url_fetches_and_indexes_it() {
-        let (url, _handle) = restact::testing::mock_once(
-            200,
-            "content-type: application/yaml\r\n",
-            JSON_FIXTURE.as_bytes(),
-        )
-        .await;
-        let doc = load(&url, "RESTACT_MCP_OPENAPI").await.unwrap().unwrap();
-        assert!(doc
-            .schemas
-            .lookup("docs/{id}:wordCount", VerbKind::Function)
-            .is_some());
-    }
-
-    #[tokio::test]
-    async fn load_from_a_url_that_fails_warns_and_returns_none_not_an_error() {
-        let (url, _handle) =
-            restact::testing::mock_once(500, "content-type: text/plain\r\n", b"boom").await;
-        let result = load(&url, "RESTACT_MCP_OPENAPI").await.unwrap();
-        assert!(result.is_none());
-    }
-
-    #[tokio::test]
-    async fn load_from_a_url_with_unparseable_body_warns_and_returns_none_not_an_error() {
-        let (url, _handle) = restact::testing::mock_once(
-            200,
-            "content-type: application/json\r\n",
-            b"not json and not yaml: [",
-        )
-        .await;
-        let result = load(&url, "RESTACT_MCP_OPENAPI").await.unwrap();
-        assert!(result.is_none());
-    }
-
-    // --- M3: URL-join cases (discovery-advertised `service.openapi`) --------------------
-
-    #[test]
-    fn join_absolute_path_reference_replaces_the_whole_path() {
-        let resolved =
-            join_against_discovery_url("http://host.example:8080", "/openapi.json").unwrap();
-        assert_eq!(resolved, "http://host.example:8080/openapi.json");
-    }
-
-    #[test]
-    fn join_path_relative_reference_resolves_against_the_discovery_urls_own_directory() {
-        // The discovery URL is `{base}/.well-known/restact` (ADR-0054: "resolved
-        // relative to the discovery document's own URL") — a path-relative reference
-        // (no leading slash) replaces only the last segment ("restact"), landing
-        // *inside* `.well-known/`, not at the host root the way the absolute-path case
-        // above does.
-        let resolved =
-            join_against_discovery_url("http://host.example:8080", "openapi.json").unwrap();
-        assert_eq!(
-            resolved,
-            "http://host.example:8080/.well-known/openapi.json"
-        );
-    }
-
-    #[test]
-    fn join_absolute_url_reference_passes_through_unchanged() {
-        let resolved = join_against_discovery_url(
-            "http://host.example:8080",
-            "https://spec.example.com/spec.yaml",
-        )
-        .unwrap();
-        assert_eq!(resolved, "https://spec.example.com/spec.yaml");
-    }
-
-    #[test]
-    fn join_under_a_prefixed_base_keeps_the_prefix_the_server_wrote_once() {
-        let resolved =
-            join_against_discovery_url("http://host.example:8080/restact", "/restact/openapi.json").unwrap();
-        assert_eq!(resolved, "http://host.example:8080/restact/openapi.json");
-    }
-
-    // --- M3: resolution chain (env > discovery-advertised > conventional probe > none) -
 
     fn discovery_with_openapi(reference: &str) -> DiscoveryDoc {
         serde_json::from_value(serde_json::json!({
@@ -1341,191 +781,350 @@ mod tests {
         serde_json::from_value(serde_json::json!({"service": {}, "verbs": []})).unwrap()
     }
 
-    #[tokio::test]
-    async fn resolve_from_discovery_uses_the_advertised_document_and_never_probes() {
-        let (url, handle) = restact::testing::mock_once(
-            200,
-            "content-type: application/json\r\n",
-            br#"{"paths": {}}"#,
-        )
-        .await;
-        let discovery_doc = discovery_with_openapi("/spec.json");
-        let doc = resolve_from_discovery("test-host", &url, &discovery_doc).await;
-        assert!(doc.is_some());
-        // Only ONE response was ever served (`mock_once`) — the captured request's
-        // path proves it was consumed by the ADVERTISED fetch (the joined
-        // `/spec.json`), not by a conventional probe (`/openapi.json`/`.yaml`), which
-        // would only ever be attempted if the advertised step were skipped or came
-        // second.
-        let captured = handle.await.unwrap();
-        assert_eq!(captured.path, "/spec.json");
+    #[test]
+    fn parse_document_sniffs_formats_yaml12_scalars_and_rejects_malformed() {
+        for (label, raw) in [
+            ("leading brace json", r#"{"paths": {}}"#),
+            ("yaml without leading brace", "paths: {}\n"),
+            ("whitespace before json brace", "  \n  {\"paths\": {}}"),
+        ] {
+            let value = parse_document(raw).unwrap_or_else(|e| panic!("{label}: {e}"));
+            assert_eq!(value["paths"], serde_json::json!({}), "{label}");
+        }
+        assert_eq!(*parsed_fixture(), parse_document(JSON_FIXTURE).unwrap(), "yaml and json fixtures match");
+
+        for (label, bad) in [("malformed yaml", "paths: [this is not: valid"), ("malformed json", "{not valid json")] {
+            let err = parse_document(bad).expect_err(label);
+            assert!(!err.to_string().is_empty(), "{label}");
+        }
+
+        // YAML 1.2 scalars: yes/no/on/off stay strings; 0o17 is octal 15; 017 is decimal 17.
+        let v = parse_document("e: [yes, no, on, off, y, n]\n").unwrap();
+        assert_eq!(v["e"], serde_json::json!(["yes", "no", "on", "off", "y", "n"]));
+        let nums = parse_document("a: 0o17\nb: 017\n").unwrap();
+        assert_eq!(nums["a"], serde_json::json!(15));
+        assert!(nums["b"].is_number() && nums["b"].as_f64() == Some(17.0));
+    }
+
+    #[test]
+    fn schema_index_fixture_matching_extraction_and_local_refs() {
+        let index = fixture_index();
+
+        // Indexed routes & /act/ prefix stripped.
+        assert!(index.lookup("docs/{id}:wordCount", VerbKind::Function).is_some());
+        assert!(index.lookup("docs/{id}:summarize", VerbKind::Action).is_some());
+        assert!(index.lookup("/act/docs/{id}:wordCount", VerbKind::Function).is_none());
+
+        // Doc-only route and method/kind mismatch are not indexed.
+        assert!(index.lookup("docs/{id}", VerbKind::Function).is_none());
+        assert!(index.lookup("docs/{id}:mismatched", VerbKind::Function).is_none());
+        assert!(index.lookup("docs/{id}:mismatched", VerbKind::Action).is_none());
+
+        // Extraction preferences & fallback media types.
+        let legacy = index.lookup("docs/{id}:legacyImport", VerbKind::Action).unwrap();
+        assert!(legacy.input.as_ref().unwrap()["properties"].get("raw").is_some());
+        let summarize = index.lookup("docs/{id}:summarize", VerbKind::Action).unwrap();
+        assert!(summarize.output.as_ref().unwrap()["properties"].get("language").is_some());
+
+        // Non-object input & bare top-level $ref (object vs non-object).
+        assert!(index.lookup("docs/{id}:bulkTag", VerbKind::Action).unwrap().input.is_none());
+        let ref_obj = index.lookup("docs/{id}:refObject", VerbKind::Action).unwrap().input.as_ref().unwrap();
+        assert_eq!(ref_obj["$ref"], "#/$defs/RefObjectBody");
+        assert!(ref_obj["$defs"]["RefObjectBody"]["properties"]["tag"].is_object());
+        assert!(index.lookup("docs/{id}:refNonObject", VerbKind::Action).unwrap().input.is_none());
+
+        // Local $ref bundled into $defs and rewritten.
+        let wc = index.lookup("docs/{id}:wordCount", VerbKind::Function).unwrap().input.as_ref().unwrap();
+        assert_eq!(wc["properties"]["options"]["$ref"], "#/$defs/CountOptions");
+        assert!(wc["$defs"]["CountOptions"]["properties"]["caseSensitive"].is_object());
+    }
+
+    #[test]
+    fn schema_index_inline_routes_media_preference_and_ref_edge_cases() {
+        // Empty document.
+        assert_eq!(SchemaIndex::build(&serde_json::json!({})).route_count(), 0);
+
+        // Unbound route strips only the leading slash.
+        let unbound = serde_json::json!({
+            "paths": {"/:bulkImport": {"post": {
+                "x-restact-verb": {"name": "bulkImport", "kind": "action"},
+                "responses": {"200": {"content": {"application/json": {"schema": {"type": "object"}}}}}
+            }}}
+        });
+        assert!(SchemaIndex::build(&unbound).lookup(":bulkImport", VerbKind::Action).is_some());
+
+        // Input prefers application/json over application/restact+json.
+        let pref = serde_json::json!({
+            "paths": {"/act/x:y": {"post": {
+                "x-restact-verb": {"kind": "action"},
+                "requestBody": {"content": {
+                    "application/restact+json": {"schema": {"type": "object", "properties": {"from": {"const": "restact"}}}},
+                    "application/json": {"schema": {"type": "object", "properties": {"from": {"const": "json"}}}}
+                }},
+                "responses": {}
+            }}}
+        });
+        let pref_in = SchemaIndex::build(&pref).lookup("x:y", VerbKind::Action).unwrap().input.clone().unwrap();
+        assert_eq!(pref_in["properties"]["from"]["const"], serde_json::json!("json"));
+
+        // Absent requestBody leaves input None while keeping output.
+        let no_body = serde_json::json!({
+            "paths": {"/act/x:y": {"get": {
+                "x-restact-verb": {},
+                "responses": {"200": {"content": {"application/json": {"schema": {"type": "object"}}}}}
+            }}}
+        });
+        let nb = SchemaIndex::build(&no_body);
+        let nb_s = nb.lookup("x:y", VerbKind::Function).unwrap();
+        assert!(nb_s.input.is_none() && nb_s.output.is_some());
+
+        // Transitive nested refs.
+        let nested = serde_json::json!({
+            "paths": {"/act/x:y": {"post": {
+                "x-restact-verb": {"kind": "action"},
+                "requestBody": {"content": {"application/json": {"schema": {
+                    "type": "object", "properties": {"a": {"$ref": "#/components/schemas/A"}}
+                }}}},
+                "responses": {}
+            }}},
+            "components": {"schemas": {
+                "A": {"type": "object", "properties": {"b": {"$ref": "#/components/schemas/B"}}},
+                "B": {"type": "object", "properties": {"value": {"type": "string"}}}
+            }}
+        });
+        let n_in = SchemaIndex::build(&nested).lookup("x:y", VerbKind::Action).unwrap().input.clone().unwrap();
+        assert_eq!(n_in["properties"]["a"]["$ref"], "#/$defs/A");
+        assert_eq!(n_in["$defs"]["A"]["properties"]["b"]["$ref"], "#/$defs/B");
+        assert!(n_in["$defs"]["B"]["properties"]["value"].is_object());
+
+        // Cyclic refs bundle without looping.
+        let cyclic = serde_json::json!({
+            "paths": {"/act/x:y": {"post": {
+                "x-restact-verb": {"kind": "action"},
+                "requestBody": {"content": {"application/json": {"schema": {
+                    "type": "object", "properties": {"root": {"$ref": "#/components/schemas/TreeNode"}}
+                }}}},
+                "responses": {}
+            }}},
+            "components": {"schemas": {"TreeNode": {
+                "type": "object",
+                "properties": {
+                    "value": {"type": "string"},
+                    "children": {"type": "array", "items": {"$ref": "#/components/schemas/TreeNode"}}
+                }
+            }}}
+        });
+        let c_in = SchemaIndex::build(&cyclic).lookup("x:y", VerbKind::Action).unwrap().input.clone().unwrap();
+        assert_eq!(c_in["properties"]["root"]["$ref"], "#/$defs/TreeNode");
+        assert_eq!(c_in["$defs"]["TreeNode"]["properties"]["children"]["items"]["$ref"], "#/$defs/TreeNode");
+
+        // Non-local and unresolvable local refs drop the schema to None.
+        for (label, doc) in [
+            (
+                "non-local ref",
+                serde_json::json!({
+                    "paths": {"/act/x:y": {"post": {
+                        "x-restact-verb": {"kind": "action"},
+                        "requestBody": {"content": {"application/json": {"schema": {
+                            "type": "object", "properties": {"a": {"$ref": "https://example.com/external.json#/Thing"}}
+                        }}}},
+                        "responses": {}
+                    }}}
+                }),
+            ),
+            (
+                "unresolvable local ref",
+                serde_json::json!({
+                    "paths": {"/act/x:y": {"post": {
+                        "x-restact-verb": {"kind": "action"},
+                        "requestBody": {"content": {"application/json": {"schema": {
+                            "type": "object", "properties": {"a": {"$ref": "#/components/schemas/Missing"}}
+                        }}}},
+                        "responses": {}
+                    }}},
+                    "components": {"schemas": {}}
+                }),
+            ),
+        ] {
+            let idx = SchemaIndex::build(&doc);
+            assert!(idx.lookup("x:y", VerbKind::Action).unwrap().input.is_none(), "{label}");
+        }
     }
 
     #[tokio::test]
-    async fn resolve_from_discovery_falls_through_to_probe_when_the_advertised_fetch_fails() {
-        let (url, handle) = restact::testing::mock_sequence(vec![
+    async fn load_from_files_valid_and_startup_error_cases() {
+        let yaml_path = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/m5.openapi.yaml");
+        let yaml_doc = load(yaml_path, "RESTACT_MCP_OPENAPI").await.unwrap().unwrap();
+        assert_eq!(yaml_doc.format, DocFormat::Yaml);
+        assert_eq!(yaml_doc.raw, YAML_FIXTURE);
+        assert!(yaml_doc.raw.contains("x-restact-verb"));
+        assert!(yaml_doc.schemas.lookup("docs/{id}:wordCount", VerbKind::Function).is_some());
+
+        let json_path = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/m5.openapi.json");
+        let json_doc = load(json_path, "RESTACT_MCP_OPENAPI").await.unwrap().unwrap();
+        assert_eq!(json_doc.format, DocFormat::Json);
+        assert_eq!(json_doc.raw, JSON_FIXTURE);
+        assert!(json_doc.schemas.lookup("docs/{id}:summarize", VerbKind::Action).is_some());
+
+        let missing = load("/no/such/file.openapi.yaml", "RESTACT_MCP_OPENAPI").await.unwrap_err();
+        assert!(missing.to_string().contains("no/such/file.openapi.yaml"));
+
+        let bad_path = std::env::temp_dir().join(format!("restact-mcp-openapi-test-{}.yaml", std::process::id()));
+        std::fs::write(&bad_path, "paths: [this is not: valid").unwrap();
+        let bad_err = load(bad_path.to_str().unwrap(), "RESTACT_MCP_OPENAPI").await.unwrap_err();
+        let _ = std::fs::remove_file(&bad_path);
+        assert!(bad_err.to_string().contains("parsing OpenAPI file"));
+    }
+
+    #[tokio::test]
+    async fn load_from_urls_fetches_sniffs_and_degrades_on_failure_or_oversize() {
+        // Sniffed by body even with yaml content-type header.
+        let (url, _h) =
+            restact::testing::mock_once(200, "content-type: application/yaml\r\n", JSON_FIXTURE.as_bytes()).await;
+        let doc = load(&url, "RESTACT_MCP_OPENAPI").await.unwrap().unwrap();
+        assert_eq!(doc.format, DocFormat::Json);
+        assert_eq!(doc.raw, JSON_FIXTURE);
+        assert!(doc.schemas.lookup("docs/{id}:wordCount", VerbKind::Function).is_some());
+
+        // 500 error, unparseable body, and oversized body all warn-and-degrade to Ok(None).
+        let (url500, _h) = restact::testing::mock_once(500, "content-type: text/plain\r\n", b"boom").await;
+        assert!(load(&url500, "RESTACT_MCP_OPENAPI").await.unwrap().is_none(), "500 degrades");
+
+        let (url_bad, _h) =
+            restact::testing::mock_once(200, "content-type: application/json\r\n", b"not json and not yaml: [").await;
+        assert!(load(&url_bad, "RESTACT_MCP_OPENAPI").await.unwrap().is_none(), "unparseable degrades");
+
+        let oversized: &'static [u8] = Box::leak(vec![b'a'; MAX_OPENAPI_DOC_BYTES + 1].into_boxed_slice());
+        let (url_big, _h) = restact::testing::mock_once(200, "content-type: application/yaml\r\n", oversized).await;
+        assert!(load(&url_big, "RESTACT_MCP_OPENAPI").await.unwrap().is_none(), "oversized degrades");
+    }
+
+    #[test]
+    fn join_against_discovery_url_cases() {
+        let cases = [
+            ("absolute path", "http://host.example:8080", "/openapi.json", "http://host.example:8080/openapi.json"),
+            (
+                "path-relative",
+                "http://host.example:8080",
+                "openapi.json",
+                "http://host.example:8080/.well-known/openapi.json",
+            ),
+            (
+                "absolute url",
+                "http://host.example:8080",
+                "https://spec.example.com/spec.yaml",
+                "https://spec.example.com/spec.yaml",
+            ),
+            (
+                "prefixed base",
+                "http://host.example:8080/restact",
+                "/restact/openapi.json",
+                "http://host.example:8080/restact/openapi.json",
+            ),
+        ];
+        for (label, base, reference, want) in cases {
+            assert_eq!(join_against_discovery_url(base, reference).unwrap(), want, "{label}");
+        }
+    }
+
+    #[tokio::test]
+    async fn resolve_from_discovery_precedence_and_fallback() {
+        // Advertised wins without probing.
+        let (url, h) =
+            restact::testing::mock_once(200, "content-type: application/json\r\n", br#"{"paths": {}}"#).await;
+        assert!(resolve_from_discovery("test-host", &url, &discovery_with_openapi("/spec.json")).await.is_some());
+        assert_eq!(h.await.unwrap().path, "/spec.json");
+
+        // Advertised 500 falls through to /openapi.json.
+        let (url, h) = restact::testing::mock_sequence(vec![
             (500, "content-type: text/plain\r\n".to_string(), b"boom" as &[u8]),
-            (
-                200,
-                "content-type: application/json\r\n".to_string(),
-                br#"{"paths": {}}"# as &[u8],
-            ),
+            (200, "content-type: application/json\r\n".to_string(), br#"{"paths": {}}"# as &[u8]),
         ])
         .await;
-        let discovery_doc = discovery_with_openapi("/spec.json");
-        let doc = resolve_from_discovery("test-host", &url, &discovery_doc).await;
-        assert!(doc.is_some());
-        let captured = handle.await.unwrap();
-        assert_eq!(captured.len(), 2);
-        assert_eq!(captured[0].path, "/spec.json");
-        assert_eq!(captured[1].path, "/openapi.json");
-    }
+        assert!(resolve_from_discovery("test-host", &url, &discovery_with_openapi("/spec.json")).await.is_some());
+        let cap = h.await.unwrap();
+        assert_eq!((cap.len(), cap[0].path.as_str(), cap[1].path.as_str()), (2, "/spec.json", "/openapi.json"));
 
-    #[tokio::test]
-    async fn resolve_from_discovery_probes_json_then_yaml_when_nothing_is_advertised() {
-        let (url, handle) = restact::testing::mock_sequence(vec![
+        // Unadvertised probes /openapi.json then /openapi.yaml.
+        let (url, h) = restact::testing::mock_sequence(vec![
             (404, String::new(), b"" as &[u8]),
-            (
-                200,
-                "content-type: application/yaml\r\n".to_string(),
-                b"paths: {}\n" as &[u8],
-            ),
+            (200, "content-type: application/yaml\r\n".to_string(), b"paths: {}\n" as &[u8]),
         ])
         .await;
-        let discovery_doc = discovery_without_openapi();
-        let doc = resolve_from_discovery("test-host", &url, &discovery_doc)
-            .await
-            .unwrap();
+        let doc = resolve_from_discovery("test-host", &url, &discovery_without_openapi()).await.unwrap();
         assert_eq!(doc.format, DocFormat::Yaml);
-        let captured = handle.await.unwrap();
-        assert_eq!(captured[0].path, "/openapi.json");
-        assert_eq!(captured[1].path, "/openapi.yaml");
-    }
+        let cap = h.await.unwrap();
+        assert_eq!((cap[0].path.as_str(), cap[1].path.as_str()), ("/openapi.json", "/openapi.yaml"));
 
-    #[tokio::test]
-    async fn resolve_from_discovery_returns_none_when_nothing_resolves() {
-        let (url, _handle) = restact::testing::mock_sequence(vec![
+        // Nothing resolves -> None.
+        let (url, _h) = restact::testing::mock_sequence(vec![
             (404, String::new(), b"" as &[u8]),
             (404, String::new(), b"" as &[u8]),
         ])
         .await;
-        let discovery_doc = discovery_without_openapi();
-        let doc = resolve_from_discovery("test-host", &url, &discovery_doc).await;
-        assert!(doc.is_none());
+        assert!(resolve_from_discovery("test-host", &url, &discovery_without_openapi()).await.is_none());
     }
 
     #[tokio::test]
-    async fn resolve_env_file_override_wins_without_ever_contacting_the_host() {
-        let path = concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/tests/fixtures/m5.openapi.yaml"
-        );
-        // Nothing listens on this address — if `resolve` fell through to discovery
-        // when an env override is configured, this would fail to connect instead of
-        // returning the env-loaded document (env decides the WHOLE chain when set;
-        // see the module doc / `resolve`'s own doc comment).
-        let host = HostClient::new("http://127.0.0.1:1", None).unwrap();
-        let doc = resolve("test-host", Some(path), "RESTACT_MCP_OPENAPI", &host)
-            .await
-            .unwrap()
-            .unwrap();
-        assert!(doc
-            .schemas
-            .lookup("docs/{id}:wordCount", VerbKind::Function)
-            .is_some());
-    }
+    async fn resolve_env_override_chain() {
+        let unreachable = HostClient::new("http://127.0.0.1:1", None).unwrap();
 
-    #[tokio::test]
-    async fn resolve_env_bad_file_is_a_startup_error() {
-        let host = HostClient::new("http://127.0.0.1:1", None).unwrap();
-        let err = resolve("test-host", Some("/no/such/file.yaml"), "RESTACT_MCP_OPENAPI", &host)
-            .await
-            .unwrap_err();
+        let path = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/m5.openapi.yaml");
+        let doc = resolve("test-host", Some(path), "RESTACT_MCP_OPENAPI", &unreachable).await.unwrap().unwrap();
+        assert!(doc.schemas.lookup("docs/{id}:wordCount", VerbKind::Function).is_some());
+
+        let err =
+            resolve("test-host", Some("/no/such/file.yaml"), "RESTACT_MCP_OPENAPI", &unreachable).await.unwrap_err();
         assert!(err.to_string().contains("no/such/file.yaml"));
+
+        let (env_url, _h) = restact::testing::mock_once(500, "content-type: text/plain\r\n", b"boom").await;
+        assert!(resolve("test-host", Some(&env_url), "RESTACT_MCP_OPENAPI", &unreachable).await.unwrap().is_none());
     }
 
     #[tokio::test]
-    async fn resolve_env_bad_url_degrades_to_none_and_does_not_fall_through() {
-        let (env_url, _handle) =
-            restact::testing::mock_once(500, "content-type: text/plain\r\n", b"boom").await;
-        let host = HostClient::new("http://127.0.0.1:1", None).unwrap();
-        let result = resolve("test-host", Some(&env_url), "RESTACT_MCP_OPENAPI", &host).await.unwrap();
-        assert!(result.is_none());
-    }
+    async fn resolve_no_env_chain() {
+        let unreachable = HostClient::new("http://127.0.0.1:1", None).unwrap();
+        assert!(
+            resolve("test-host", None, "RESTACT_MCP_OPENAPI", &unreachable).await.unwrap().is_none(),
+            "down host degrades"
+        );
 
-    #[tokio::test]
-    async fn resolve_no_env_and_host_unreachable_degrades_to_none_at_startup() {
-        // The "host down at startup" edge case: no env configured, and discovery
-        // itself can't be reached — this must not be a startup error (the bridge
-        // still starts; `bridge.rs`'s lazy re-resolution retries once the host is up).
-        let host = HostClient::new("http://127.0.0.1:1", None).unwrap();
-        let result = resolve("test-host", None, "RESTACT_MCP_OPENAPI", &host).await.unwrap();
-        assert!(result.is_none());
-    }
-
-    #[tokio::test]
-    async fn resolve_no_env_uses_the_discovery_advertised_document() {
-        let (url, handle) = restact::testing::mock_sequence(vec![
+        // Uses discovery-advertised document.
+        let (url, h) = restact::testing::mock_sequence(vec![
             (
                 200,
                 "content-type: application/json\r\n".to_string(),
                 br#"{"service": {"openapi": "/spec.json"}, "verbs": []}"# as &[u8],
             ),
-            (
-                200,
-                "content-type: application/json\r\n".to_string(),
-                br#"{"paths": {}}"# as &[u8],
-            ),
+            (200, "content-type: application/json\r\n".to_string(), br#"{"paths": {}}"# as &[u8]),
         ])
         .await;
         let host = HostClient::new(&url, None).unwrap();
         let doc = resolve("test-host", None, "RESTACT_MCP_OPENAPI", &host).await.unwrap().unwrap();
         assert_eq!(doc.raw, r#"{"paths": {}}"#);
-        let captured = handle.await.unwrap();
-        assert_eq!(captured[0].path, "/.well-known/restact");
-        assert_eq!(captured[1].path, "/spec.json");
-    }
+        let cap = h.await.unwrap();
+        assert_eq!((cap[0].path.as_str(), cap[1].path.as_str()), ("/.well-known/restact", "/spec.json"));
 
-    #[tokio::test]
-    async fn resolve_no_env_falls_back_to_conventional_probe_when_not_advertised() {
-        let (url, handle) = restact::testing::mock_sequence(vec![
-            (
-                200,
-                "content-type: application/json\r\n".to_string(),
-                br#"{"service": {}, "verbs": []}"# as &[u8],
-            ),
-            (
-                200,
-                "content-type: application/json\r\n".to_string(),
-                br#"{"paths": {}}"# as &[u8],
-            ),
+        // Falls back to conventional probe when not advertised.
+        let (url, h) = restact::testing::mock_sequence(vec![
+            (200, "content-type: application/json\r\n".to_string(), br#"{"service": {}, "verbs": []}"# as &[u8]),
+            (200, "content-type: application/json\r\n".to_string(), br#"{"paths": {}}"# as &[u8]),
         ])
         .await;
         let host = HostClient::new(&url, None).unwrap();
-        let doc = resolve("test-host", None, "RESTACT_MCP_OPENAPI", &host).await.unwrap();
-        assert!(doc.is_some());
-        let captured = handle.await.unwrap();
-        assert_eq!(captured[1].path, "/openapi.json");
-    }
+        assert!(resolve("test-host", None, "RESTACT_MCP_OPENAPI", &host).await.unwrap().is_some());
+        assert_eq!(h.await.unwrap()[1].path, "/openapi.json");
 
-    #[tokio::test]
-    async fn resolve_no_env_returns_none_when_nothing_resolves() {
-        let (url, _handle) = restact::testing::mock_sequence(vec![
-            (
-                200,
-                "content-type: application/json\r\n".to_string(),
-                br#"{"service": {}, "verbs": []}"# as &[u8],
-            ),
+        // Nothing resolves -> None.
+        let (url, _h) = restact::testing::mock_sequence(vec![
+            (200, "content-type: application/json\r\n".to_string(), br#"{"service": {}, "verbs": []}"# as &[u8]),
             (404, String::new(), b"" as &[u8]),
             (404, String::new(), b"" as &[u8]),
         ])
         .await;
         let host = HostClient::new(&url, None).unwrap();
-        let result = resolve("test-host", None, "RESTACT_MCP_OPENAPI", &host).await.unwrap();
-        assert!(result.is_none());
+        assert!(resolve("test-host", None, "RESTACT_MCP_OPENAPI", &host).await.unwrap().is_none());
     }
-
-    // --- restact#273: the YAML parser swap is pinned end to end ---------------------------
 
     const GOLDEN_CORPUS: &[(&str, &str)] = &[
         ("docs.openapi.yaml", "openapi/examples/docs.openapi.yaml"),
@@ -1535,8 +1134,6 @@ mod tests {
         ("m5-scripts.openapi.yaml", "cli/scripts/mcp/fixtures/m5.openapi.yaml"),
     ];
 
-    /// Every committed YAML document parses, through the real loader, to the JSON snapshot
-    /// recorded with the pre-swap parser. A replacement parser must reproduce it exactly.
     #[test]
     fn yaml_corpus_parses_to_the_committed_golden_json() {
         let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
@@ -1551,43 +1148,13 @@ mod tests {
         }
     }
 
-    fn yaml_value(body: &str) -> serde_json::Value {
-        parse_document(body).unwrap()
-    }
-
-    /// yes/no/on/off are plain strings, not booleans.
-    #[test]
-    fn yaml_12_yes_no_on_off_stay_strings() {
-        let v = yaml_value("e: [yes, no, on, off, y, n]\n");
-        assert_eq!(v["e"], serde_json::json!(["yes", "no", "on", "off", "y", "n"]));
-    }
-
-    /// YAML 1.2: `0o17` is octal 15; a leading-zero `017` is decimal 17 (not octal 15).
-    #[test]
-    fn yaml_12_octal_and_leading_zero_integers() {
-        let v = yaml_value("a: 0o17\nb: 017\n");
-        assert_eq!(v["a"], serde_json::json!(15));
-        // the parser reads a leading-zero decimal through the YAML 1.2 float rule, so it
-        // arrives as 17.0. The value is what is pinned, not the int/float type.
-        assert!(v["b"].is_number());
-        assert_eq!(v["b"].as_f64(), Some(17.0));
-    }
-
-    // ---- serde-saphyr effective parse limits ------------------------------------
-    // These pin the limits THIS crate gets from `serde_saphyr::Options::default()` (its default `Budget`), so a
-    // dependency bump that loosens any default fails here instead of silently widening what an
-    // operator-supplied or remote YAML document may cost. A bump that loosens a limit must also set it back
-    // explicitly. Pinned values (the parser's default `Budget`): max_depth 64, max_nodes 250_000, max_total_scalar_bytes 64 MiB,
-    // alias/anchor ratio 10x once there are >= 100 aliases, max_events 1_000_000.
     mod yaml_limits {
         use super::*;
 
-        /// Parse through the bridge's document parser; the text is sniffed as YAML (first byte is not `{`).
         fn yaml_load(text: &str) -> anyhow::Result<Value> {
             parse_document(text)
         }
 
-        /// Block mappings nested `depth` levels: `a:\n  a:\n    a: 1`.
         fn nested_block(depth: usize) -> String {
             let mut s = String::new();
             for i in 0..depth {
@@ -1598,46 +1165,30 @@ mod tests {
             s.push_str("v: 1\n");
             s
         }
-        /// Flow sequences nested `depth` levels: `[[[1]]]`.
+
         fn nested_flow(depth: usize) -> String {
             format!("{}1{}\n", "[".repeat(depth), "]".repeat(depth))
         }
 
-        // yaml_load(text) is the production entry this module pins; see each crate's wrapper.
-
         #[test]
-        fn nesting_up_to_the_default_depth_is_accepted() {
+        fn depth_and_ordinary_anchors() {
             yaml_load(&nested_block(32)).expect("32 levels of block nesting must parse");
-        }
-
-        #[test]
-        fn nesting_beyond_the_default_depth_of_64_is_refused() {
+            yaml_load("base: &b {x: 1}\nuse: *b\nother: *b\n").expect("a few aliases are fine");
             assert!(yaml_load(&nested_block(65)).is_err(), "65 block levels must be refused (limit 64)");
             assert!(yaml_load(&nested_block(500)).is_err(), "500 block levels must be refused");
             assert!(yaml_load(&nested_flow(500)).is_err(), "500 flow levels must be refused");
         }
 
         #[test]
-        fn a_document_with_more_than_250k_nodes_is_refused() {
+        fn node_budget_and_alias_expansion_bombs_are_refused() {
             let big = format!("[{}]\n", vec!["1"; 300_000].join(","));
             assert!(yaml_load(&big).is_err(), "300k scalars exceed the 250k node budget");
             let ok = format!("[{}]\n", vec!["1"; 1_000].join(","));
             yaml_load(&ok).expect("1k scalars must parse");
-        }
 
-        #[test]
-        fn a_document_with_more_than_64_mib_of_scalar_text_is_refused() {
-            let huge = format!("k: \"{}\"\n", "x".repeat(70 * 1024 * 1024));
-            assert!(yaml_load(&huge).is_err(), "a 70 MiB scalar exceeds the 64 MiB scalar budget");
-        }
-
-        #[test]
-        fn alias_expansion_bombs_are_refused() {
-            // One anchor, thousands of aliases of it: the alias/anchor ratio guard (10x past 100 aliases).
             let aliases = vec!["*a"; 2_000].join(",");
             let ratio = format!("x: &a 1\ny: [{aliases}]\n");
             assert!(yaml_load(&ratio).is_err(), "2000 aliases of one anchor must be refused");
-            // Classic nested expansion (each level references the previous ten times).
             let mut lol = String::from("l0: &l0 [a,a,a,a,a,a,a,a,a,a]\n");
             for i in 1..9 {
                 let p = i - 1;
@@ -1647,8 +1198,9 @@ mod tests {
         }
 
         #[test]
-        fn ordinary_anchors_and_aliases_still_parse() {
-            yaml_load("base: &b {x: 1}\nuse: *b\nother: *b\n").expect("a few aliases are fine");
+        fn scalar_bytes_budget_over_64_mib_is_refused() {
+            let huge = format!("k: \"{}\"\n", "x".repeat(70 * 1024 * 1024));
+            assert!(yaml_load(&huge).is_err(), "a 70 MiB scalar exceeds the 64 MiB scalar budget");
         }
     }
 }

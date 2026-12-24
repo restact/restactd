@@ -195,7 +195,7 @@ does not consume them.
 - Events draft §Publishing events, §Delivering events to clients (SSE) and
   §"The read set of an invocation".
 
-## Amendment (2026-11-05, stackumi/restact#64): where the read-set requirement lives
+## Amendment (2026-11-05, restact/restact#64): where the read-set requirement lives
 
 The spec split moved the read-set requirements to the events draft, whose "The read set of an
 invocation" defines `Restact-Read-Set` and `Restact-Read-Set-Coarse` for a server that advertises

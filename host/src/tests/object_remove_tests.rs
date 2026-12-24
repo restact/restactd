@@ -16,7 +16,7 @@
 //!
 //! Every behaviour test loops [`backends`] (Mem, Fs and, under `--features postgres` with
 //! `RESTACT_DATABASE_URL`, PostgreSQL). Tests that count lifecycle hooks need the JS runner and print a
-//! SKIP without it. Process isolation is covered black-box by `scripts/remove-test.sh`.
+//! SKIP without it. Process isolation is covered black-box by `scripts/cas-test.sh`.
 //!
 //! A bounded credential (a path-scoped sub-token) cannot reach `remove-at`: sub-tokens may not
 //! invoke verbs and delegated grants carry no path bounds. So there is no verb-tier test that a
@@ -34,11 +34,11 @@ use tracing_subscriber::layer::SubscriberExt as _;
 
 use crate::app_state::AppState;
 use crate::auth::Principal;
-use crate::tests::fault_store_tests::FaultStore;
-use crate::tests::grants_tests::{backends, token, uniq, SECRET};
 use crate::policy::{PropAcl, PropScope, PropertyDef, Subject};
 use crate::store::{FsStore, Store};
 use crate::telemetry::test_capture::CaptureLayer;
+use crate::tests::fault_store_tests::FaultStore;
+use crate::tests::grants_tests::{backends, token, uniq, SECRET};
 use crate::wasm_exec::{InvokeError, NativeCtx, NativeHandler, NativeVerbSpec, VerbKind, WasmtimeExecutor};
 use crate::InvocationError;
 
@@ -97,7 +97,14 @@ fn principal(sub: &str) -> Principal {
     }
 }
 
-fn pdef(name: &str, scope: PropScope, final_: bool, inherit: bool, default: Option<&str>, write: Subject) -> PropertyDef {
+fn pdef(
+    name: &str,
+    scope: PropScope,
+    final_: bool,
+    inherit: bool,
+    default: Option<&str>,
+    write: Subject,
+) -> PropertyDef {
     PropertyDef {
         name: name.to_string(),
         scope,
@@ -158,7 +165,18 @@ fn interpreter() -> NativeHandler {
                 "query" => match ctx.query(a(1), None, false, None, 100, None) {
                     Ok((rows, _)) => rows
                         .iter()
-                        .map(|r| format!("{}={}", r.path, r.readable.keys().filter(|k| !k.starts_with('$')).cloned().collect::<Vec<_>>().join(",")))
+                        .map(|r| {
+                            format!(
+                                "{}={}",
+                                r.path,
+                                r.readable
+                                    .keys()
+                                    .filter(|k| !k.starts_with('$'))
+                                    .cloned()
+                                    .collect::<Vec<_>>()
+                                    .join(",")
+                            )
+                        })
                         .collect::<Vec<_>>()
                         .join(";"),
                     Err(e) => format!("ERR:{}:{}", e.code, e.message),
@@ -220,7 +238,14 @@ impl Fx {
     async fn governed(store: Arc<dyn Store>, atomic: bool) -> Fx {
         Fx::build(store, atomic, None, None, true, true).await
     }
-    async fn build(store: Arc<dyn Store>, atomic: bool, runner: Option<&str>, root: Option<String>, native_props: bool, governed: bool) -> Fx {
+    async fn build(
+        store: Arc<dyn Store>,
+        atomic: bool,
+        runner: Option<&str>,
+        root: Option<String>,
+        native_props: bool,
+        governed: bool,
+    ) -> Fx {
         let fault = FaultStore::new(store);
         let dynstore: Arc<dyn Store> = fault.clone();
         let mut exec = WasmtimeExecutor::new(dynstore.clone()).expect("executor");
@@ -231,14 +256,24 @@ impl Fx {
         let granted = |kind: VerbKind, data: bool, child: bool| {
             let mut s = NativeVerbSpec::new(kind, crate::policy::Policy::default_for("alice"));
             s.granted_data = data;
+            // The held cells park a verb inside its wall while other requests run, so the wall must outlast that hold on a loaded runner.
+            s.limits.wall_clock_ms = 60_000;
             s.data_properties = if native_props { declared(child) } else { Vec::new() };
             s
         };
         // `{id}` objects, and `{p}/{c}` children (the inherit cells need a parent).
         for (pattern, child) in [(format!("{root}/{{id}}"), false), (format!("{root}/{{p}}/{{c}}"), true)] {
             exec.register_native_verb(&format!("{pattern}:run"), granted(VerbKind::Action, true, child), interpreter());
-            exec.register_native_verb(&format!("{pattern}:frun"), granted(VerbKind::Function, true, child), interpreter());
-            exec.register_native_verb(&format!("{pattern}:nogrant"), granted(VerbKind::Action, false, child), interpreter());
+            exec.register_native_verb(
+                &format!("{pattern}:frun"),
+                granted(VerbKind::Function, true, child),
+                interpreter(),
+            );
+            exec.register_native_verb(
+                &format!("{pattern}:nogrant"),
+                granted(VerbKind::Action, false, child),
+                interpreter(),
+            );
         }
         let exec = Arc::new(exec);
         let st = crate::tests::http_tests::mk_state(exec.clone(), Some(SECRET.to_vec()), Default::default());
@@ -261,7 +296,7 @@ impl Fx {
     }
 
     async fn call(&self, method: &str, path: &str, who: Option<&str>, ctype: Option<&str>, body: &str) -> Resp {
-        let mut b = Request::builder().method(method).uri(format!("/v1/{path}"));
+        let mut b = Request::builder().method(method).uri(format!("/act/{path}"));
         if let Some(t) = who {
             b = b.header(header::AUTHORIZATION, format!("Bearer {t}"));
         }
@@ -282,7 +317,12 @@ impl Fx {
     }
     async fn must_put(&self, who: &str, path: &str, body: &str) {
         let r = self.put(who, path, body).await;
-        assert!(matches!(r.status, StatusCode::CREATED | StatusCode::NO_CONTENT), "setup PUT {path}: {} {}", r.status, r.body);
+        assert!(
+            matches!(r.status, StatusCode::CREATED | StatusCode::NO_CONTENT),
+            "setup PUT {path}: {} {}",
+            r.status,
+            r.body
+        );
     }
     /// An object alice owns that bob may also write, with these members.
     async fn seed(&self, path: &str, members: Value) {
@@ -301,12 +341,8 @@ impl Fx {
         self.seed_raw_policy(path, members, OPEN)
     }
     fn seed_raw_policy(&self, path: &str, members: Value, policy: &str) {
-        let mut m: crate::store::Attrs = members
-            .as_object()
-            .expect("object")
-            .iter()
-            .map(|(k, v)| (k.clone(), v.clone()))
-            .collect();
+        let mut m: crate::store::Attrs =
+            members.as_object().expect("object").iter().map(|(k, v)| (k.clone(), v.clone())).collect();
         m.insert("$owner".into(), "alice".into());
         m.insert("$policy".into(), policy.into());
         self.st.store.put_attrs(path, &m).expect("raw seed");
@@ -336,12 +372,20 @@ impl Fx {
     /// Deploy bob's `onChange` and `onCreate` hooks, each counting its runs per object on `<root>/hits`.
     async fn hooks(&self) {
         let hits = self.p("hits");
-        self.must_put(&self.alice, &hits, r#"{"x":"1","$policy":{"read":["public"],"write":["public"],"delete":["owner"]}}"#).await;
+        self.must_put(
+            &self.alice,
+            &hits,
+            r#"{"x":"1","$policy":{"read":["public"],"write":["public"],"delete":["owner"]}}"#,
+        )
+        .await;
         for (hook, prefix) in [("onChange", "h_"), ("onCreate", "c_")] {
             let src = format!(
                 r#"function invoke(i){{ var e={{}}; try{{e=JSON.parse(i);}}catch(x){{}} var k="{prefix}"+String(e.object||"direct").replace(/[^A-Za-z0-9]/g,"_"); var n=Number(obj.getAt("{hits}",k)||"0")+1; obj.setAt("{hits}",k,String(n)); return "ran"; }}"#
             );
-            let q = format!("verb={}/{{id}}:{hook}&kind=action&exec=public&object=allow&lang=text/javascript&wall_ms=30000", self.root);
+            let q = format!(
+                "verb={}/{{id}}:{hook}&kind=action&exec=public&object=allow&lang=text/javascript&wall_ms=30000",
+                self.root
+            );
             let r = self.call("POST", &format!("modules?{q}"), Some(&self.bob), Some("text/javascript"), &src).await;
             assert_eq!(r.status, StatusCode::CREATED, "deploy {hook}: {}", r.body);
         }
@@ -351,9 +395,14 @@ impl Fx {
     async fn trace(&self, path: &str) -> Trace {
         let (replay, _rx) = self.exec.event_bus().subscribe(path, 0);
         let count = |name: &str| {
-            replay.iter().filter_map(|e| serde_json::from_str::<Value>(&e.data).ok()).filter(|p| p["event"].as_str() == Some(name)).count()
+            replay
+                .iter()
+                .filter_map(|e| serde_json::from_str::<Value>(&e.data).ok())
+                .filter(|p| p["event"].as_str() == Some(name))
+                .count()
         };
-        let hits: Value = serde_json::from_str(&self.get(Some(&self.alice), &self.p("hits")).await.body).unwrap_or(Value::Null);
+        let hits: Value =
+            serde_json::from_str(&self.get(Some(&self.alice), &self.p("hits")).await.body).unwrap_or(Value::Null);
         let key = path.replace(|c: char| !c.is_ascii_alphanumeric(), "_");
         let n = |p: &str| hits[format!("{p}{key}")].as_str().and_then(|s| s.parse::<u64>().ok()).unwrap_or(0);
         let exists = self.get(Some(&self.alice), path).await.status == StatusCode::OK;
@@ -380,21 +429,48 @@ impl Fx {
         self.try_run(who, verb, path, ops).unwrap_or_else(|e| panic!("invoke {path}:{verb} failed: {e:?}\nops:\n{ops}"))
     }
     fn try_run(&self, who: &str, verb: &str, path: &str, ops: &str) -> Result<Vec<String>, InvokeError> {
-        let out = self.exec.invoke(&format!("{path}:{verb}"), Some(Self::kind_of(verb)), &principal(who), ops.as_bytes().to_vec())?;
+        let out = self.exec.invoke(
+            &format!("{path}:{verb}"),
+            Some(Self::kind_of(verb)),
+            &principal(who),
+            ops.as_bytes().to_vec(),
+        )?;
         Ok(String::from_utf8_lossy(&out).lines().map(String::from).collect())
     }
 
     /// Invoke `ops` as `who` on `path`, parked inside the invocation at its `gate` line while `during`
     /// runs. The caller's script must contain `getat <gate> x`. Returns the invocation's result and the
     /// WARN events its commit logged.
-    async fn held<F, Fut>(&self, who: &str, path: &str, ops: &str, during: F) -> (Result<Vec<String>, InvokeError>, Vec<String>)
+    async fn held<F, Fut>(
+        &self,
+        who: &str,
+        path: &str,
+        ops: &str,
+        during: F,
+    ) -> (Result<Vec<String>, InvokeError>, Vec<String>)
+    where
+        F: FnOnce() -> Fut,
+        Fut: std::future::Future<Output = ()>,
+    {
+        self.held_verb(who, "run", path, ops, during).await
+    }
+
+    /// [`Self::held`] for the action `verb`.
+    async fn held_verb<F, Fut>(
+        &self,
+        who: &str,
+        verb: &str,
+        path: &str,
+        ops: &str,
+        during: F,
+    ) -> (Result<Vec<String>, InvokeError>, Vec<String>)
     where
         F: FnOnce() -> Fut,
         Fut: std::future::Future<Output = ()>,
     {
         let park = self.fault.park_next_get_attrs(&self.gate());
         let exec = self.exec.clone();
-        let (route, pr, input) = (format!("{path}:run"), principal(who), ops.as_bytes().to_vec());
+        let (route, pr, input) = (format!("{path}:{verb}"), principal(who), ops.as_bytes().to_vec());
         let layer = CaptureLayer::new();
         let l2 = layer.clone();
         let th = std::thread::spawn(move || {
@@ -426,7 +502,6 @@ impl Fx {
 // Discovery
 // ---------------------------------------------------------------------------------------------
 
-#[tokio::test]
 async fn vr_discovery_advertises_object_remove() {
     for b in backends() {
         let fx = Fx::new(b.store.clone(), false, None).await;
@@ -434,7 +509,8 @@ async fn vr_discovery_advertises_object_remove() {
         let resp = crate::grants::test_router(&fx.st).oneshot(req).await.unwrap();
         let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX).await.unwrap();
         let doc: Value = serde_json::from_slice(&bytes).expect("discovery json");
-        let features: Vec<&str> = doc["service"]["features"].as_array().expect("features").iter().filter_map(|v| v.as_str()).collect();
+        let features: Vec<&str> =
+            doc["service"]["features"].as_array().expect("features").iter().filter_map(|v| v.as_str()).collect();
         assert!(features.contains(&"object-remove"), "[{}] features: {features:?}", b.name);
         // The token sits beside its sibling object tokens, not instead of them.
         assert!(features.contains(&"verb-object-query"), "[{}] fixture sanity: {features:?}", b.name);
@@ -443,7 +519,8 @@ async fn vr_discovery_advertises_object_remove() {
 
 #[test]
 fn vr_schema_declares_object_remove() {
-    let schema: Value = serde_json::from_str(include_str!("../../../openapi/x-restact-extension.schema.json")).expect("schema");
+    let schema: Value =
+        serde_json::from_str(include_str!("../../../openapi/x-restact-extension.schema.json")).expect("schema");
     let tokens = schema["$defs"]["featureToken"]["enum"].as_array().expect("featureToken enum");
     assert!(tokens.iter().any(|t| t == "object-remove"), "featureToken lacks object-remove");
 }
@@ -452,7 +529,6 @@ fn vr_schema_declares_object_remove() {
 // D1: the order of checks
 // ---------------------------------------------------------------------------------------------
 
-#[tokio::test]
 async fn vr_remove_unsets_a_bound_property_and_leaves_the_rest() {
     for b in backends() {
         let n = b.name;
@@ -467,7 +543,6 @@ async fn vr_remove_unsets_a_bound_property_and_leaves_the_rest() {
 }
 
 /// A removal of a property that is not set succeeds and changes nothing: no stamp, no event, no new ETag.
-#[tokio::test]
 async fn vr_removing_an_unset_property_succeeds_and_leaves_no_trace() {
     for b in backends() {
         let n = b.name;
@@ -485,7 +560,6 @@ async fn vr_removing_an_unset_property_succeeds_and_leaves_no_trace() {
 }
 
 /// D1 step 1: a verb without the `object` grant gets `forbidden`, as `set` does.
-#[tokio::test]
 async fn vr_without_the_object_grant_remove_is_forbidden() {
     for b in backends() {
         let n = b.name;
@@ -503,7 +577,6 @@ async fn vr_without_the_object_grant_remove_is_forbidden() {
 }
 
 /// D1 step 2: a `function` verb gets `forbidden-side-effect`, and nothing is buffered or written.
-#[tokio::test]
 async fn vr_a_function_verb_gets_forbidden_side_effect() {
     for b in backends() {
         let n = b.name;
@@ -522,9 +595,20 @@ async fn vr_a_function_verb_gets_forbidden_side_effect() {
     }
 }
 
+#[test]
+fn vr_discovery_advertises_unsets_unset_object_cases() {
+    crate::tests::test_support::run_isolated_async_cases!(
+        unpaused;
+        vr_discovery_advertises_object_remove,
+        vr_remove_unsets_a_bound_property_and_leaves_the_rest,
+        vr_removing_an_unset_property_succeeds_and_leaves_no_trace,
+        vr_without_the_object_grant_remove_is_forbidden,
+        vr_a_function_verb_gets_forbidden_side_effect,
+    );
+}
+
 /// D1 step 3: reserved and unaddressable names are refused exactly as `set` and `set-at` refuse them,
 /// and no verb removes `$policy`.
-#[tokio::test]
 async fn vr_reserved_names_and_bad_paths_are_forbidden() {
     for b in backends() {
         let n = b.name;
@@ -556,7 +640,6 @@ async fn vr_reserved_names_and_bad_paths_are_forbidden() {
 }
 
 /// D1 step 4: a removal never creates an object; the answer is `not-found`.
-#[tokio::test]
 async fn vr_remove_on_a_free_path_is_not_found_and_creates_nothing() {
     for b in backends() {
         let n = b.name;
@@ -576,7 +659,6 @@ async fn vr_remove_on_a_free_path_is_not_found_and_creates_nothing() {
 
 /// D1 step 4 reads the invocation's view: a `set` earlier in the same invocation makes the object exist
 /// for the removal, yet the whole is a no-op that creates no object (D5).
-#[tokio::test]
 async fn vr_set_then_remove_on_a_fresh_object_creates_nothing() {
     for atomic in [false, true] {
         for b in backends() {
@@ -587,8 +669,16 @@ async fn vr_set_then_remove_on_a_fresh_object_creates_nothing() {
             assert_eq!(out, ["ok"], "[{n}] control");
             assert_eq!(fx.members(&control).await, json!({"a":"1"}), "[{n}] control: a lone set creates the object");
             let out = fx.run("bob", "run", &fresh, "set a 1\nrm a\nget a");
-            assert_eq!(out, ["ok", "ok", "<none>"], "[{n}] the removal sees the buffered set and the read sees it gone");
-            assert_eq!(fx.get(Some(&fx.alice), &fresh).await.status, StatusCode::NOT_FOUND, "[{n}] nothing was created");
+            assert_eq!(
+                out,
+                ["ok", "ok", "<none>"],
+                "[{n}] the removal sees the buffered set and the read sees it gone"
+            );
+            assert_eq!(
+                fx.get(Some(&fx.alice), &fresh).await.status,
+                StatusCode::NOT_FOUND,
+                "[{n}] nothing was created"
+            );
             assert!(fx.stored(&fresh).is_none(), "[{n}]");
             let t = fx.trace(&fresh).await;
             assert_eq!((t.change_events, t.create_events), (0, 0), "[{n}] no event: {t:?}");
@@ -603,7 +693,6 @@ async fn vr_set_then_remove_on_a_fresh_object_creates_nothing() {
 // ---------------------------------------------------------------------------------------------
 
 /// Bound path: `set n`, `remove n`, then a removal of another name answers `not-found`.
-#[tokio::test]
 async fn vr1487_a_bound_set_then_remove_leaves_no_object_in_view() {
     for atomic in [false, true] {
         for b in backends() {
@@ -612,9 +701,17 @@ async fn vr1487_a_bound_set_then_remove_leaves_no_object_in_view() {
             let (tomb, untouched) = (fx.p("t1-tomb"), fx.p("t1-untouched"));
             let out = fx.run("bob", "run", &tomb, "set n 1\nrm n\nrm m");
             assert_eq!(&out[..2], ["ok", "ok"], "[{n}] {out:?}");
-            assert_eq!(code(&out[2]), "not-found", "[{n}] a path whose only buffered writes cancel holds no object: {out:?}");
+            assert_eq!(
+                code(&out[2]),
+                "not-found",
+                "[{n}] a path whose only buffered writes cancel holds no object: {out:?}"
+            );
             let control = fx.run("bob", "run", &untouched, "rm m");
-            assert_eq!(code(&control[0]), "not-found", "[{n}] control: an untouched free path answers not-found: {control:?}");
+            assert_eq!(
+                code(&control[0]),
+                "not-found",
+                "[{n}] control: an untouched free path answers not-found: {control:?}"
+            );
             for p in [&tomb, &untouched] {
                 assert_eq!(fx.get(Some(&fx.alice), p).await.status, StatusCode::NOT_FOUND, "[{n}] {p} was not created");
                 assert!(fx.stored(p).is_none(), "[{n}] {p} has no stored record");
@@ -623,8 +720,18 @@ async fn vr1487_a_bound_set_then_remove_leaves_no_object_in_view() {
     }
 }
 
+#[test]
+fn vr_reserved_names_free_remove_bound_cases() {
+    crate::tests::test_support::run_isolated_async_cases!(
+        unpaused;
+        vr_reserved_names_and_bad_paths_are_forbidden,
+        vr_remove_on_a_free_path_is_not_found_and_creates_nothing,
+        vr_set_then_remove_on_a_fresh_object_creates_nothing,
+        vr1487_a_bound_set_then_remove_leaves_no_object_in_view,
+    );
+}
+
 /// Every buffered property cancelled, in either order of removal: still no object in view, none created.
-#[tokio::test]
 async fn vr1487_a_bound_set_set_remove_remove_leaves_no_object_in_view_and_creates_none() {
     for atomic in [false, true] {
         for b in backends() {
@@ -644,7 +751,6 @@ async fn vr1487_a_bound_set_set_remove_remove_leaves_no_object_in_view_and_creat
 }
 
 /// Guard: a property that is still set keeps the object in view and the commit creates it.
-#[tokio::test]
 async fn vr1487_a_bound_object_with_a_property_left_set_stays_in_view_and_is_created() {
     for atomic in [false, true] {
         for b in backends() {
@@ -652,14 +758,17 @@ async fn vr1487_a_bound_object_with_a_property_left_set_stays_in_view_and_is_cre
             let fx = Fx::new(b.store.clone(), atomic, None).await;
             let o = fx.p("t3");
             let out = fx.run("bob", "run", &o, "set a 1\nset n 2\nrm n\nrm m\nget n\nget a");
-            assert_eq!(out, ["ok", "ok", "ok", "ok", "<none>", "1"], "[{n}] a removal of an unset name succeeds while a is set: {out:?}");
+            assert_eq!(
+                out,
+                ["ok", "ok", "ok", "ok", "<none>", "1"],
+                "[{n}] a removal of an unset name succeeds while a is set: {out:?}"
+            );
             assert_eq!(fx.members(&o).await, json!({"a":"1"}), "[{n}] the commit creates the object holding a");
         }
     }
 }
 
 /// A foreign free path under atomic-invocation: the same rule through `set-at` / `remove-at`.
-#[tokio::test]
 async fn vr1487_atomic_a_foreign_set_at_then_remove_at_leaves_no_object_in_view() {
     for b in backends() {
         let n = b.name;
@@ -679,22 +788,42 @@ async fn vr1487_atomic_a_foreign_set_at_then_remove_at_leaves_no_object_in_view(
 
 /// Guard and negative at a foreign path: a property left set keeps it in view and the commit creates it;
 /// with every property removed the commit creates none and the last removal is `not-found`.
-#[tokio::test]
 async fn vr1487_atomic_a_foreign_path_follows_its_remaining_properties() {
     for b in backends() {
         let n = b.name;
         let fx = Fx::new(b.store.clone(), true, None).await;
         let (home, kept, gone) = (fx.p("t5-home"), fx.p("t5-kept"), fx.p("t5-gone"));
         fx.seed(&home, json!({"k":"0"})).await;
-        let out = fx.run("bob", "run", &home, &format!("setat {kept} a 1\nsetat {kept} n 2\nrmat {kept} n\nrmat {kept} m"));
-        assert_eq!(out, ["ok", "ok", "ok", "ok"], "[{n}] a is still set, so a removal of an unset name succeeds: {out:?}");
+        let out =
+            fx.run("bob", "run", &home, &format!("setat {kept} a 1\nsetat {kept} n 2\nrmat {kept} n\nrmat {kept} m"));
+        assert_eq!(
+            out,
+            ["ok", "ok", "ok", "ok"],
+            "[{n}] a is still set, so a removal of an unset name succeeds: {out:?}"
+        );
         assert_eq!(fx.members(&kept).await, json!({"a":"1"}), "[{n}] the commit creates the object holding a");
-        let out = fx.run("bob", "run", &home, &format!("setat {gone} a 1\nsetat {gone} n 2\nrmat {gone} n\nrmat {gone} a\nrmat {gone} m"));
+        let out = fx.run(
+            "bob",
+            "run",
+            &home,
+            &format!("setat {gone} a 1\nsetat {gone} n 2\nrmat {gone} n\nrmat {gone} a\nrmat {gone} m"),
+        );
         assert_eq!(&out[..4], ["ok", "ok", "ok", "ok"], "[{n}] {out:?}");
         assert_eq!(code(&out[4]), "not-found", "[{n}] every buffered property was removed: {out:?}");
         assert_eq!(fx.get(Some(&fx.alice), &gone).await.status, StatusCode::NOT_FOUND, "[{n}] the commit creates none");
         assert!(fx.stored(&gone).is_none(), "[{n}]");
     }
+}
+
+#[test]
+fn vr1487_a_bound_object_foreign_path_cases() {
+    crate::tests::test_support::run_isolated_async_cases!(
+        unpaused;
+        vr1487_a_bound_set_set_remove_remove_leaves_no_object_in_view_and_creates_none,
+        vr1487_a_bound_object_with_a_property_left_set_stays_in_view_and_is_created,
+        vr1487_atomic_a_foreign_set_at_then_remove_at_leaves_no_object_in_view,
+        vr1487_atomic_a_foreign_path_follows_its_remaining_properties,
+    );
 }
 
 /// The per-owner object-count cap counts only paths that commit as an object. Bob's cap is one, so a
@@ -705,7 +834,6 @@ fn capped_one() -> Arc<dyn Store> {
 
 /// Control for the cap cells: two real creations against a cap of one are refused, so the cells below
 /// fail for the miscount and not because the cap is not enforced.
-#[tokio::test]
 async fn vr1487_cap_control_two_real_creations_exceed_a_cap_of_one() {
     for atomic in [false, true] {
         let n = format!("atomic={atomic}");
@@ -718,7 +846,6 @@ async fn vr1487_cap_control_two_real_creations_exceed_a_cap_of_one() {
 }
 
 /// A bound `set` then `remove` is not a pending create for the foreign write that follows.
-#[tokio::test]
 async fn vr1487_cap_a_cancelled_bound_path_is_not_a_pending_create() {
     for atomic in [false, true] {
         let n = format!("atomic={atomic}");
@@ -726,14 +853,20 @@ async fn vr1487_cap_a_cancelled_bound_path_is_not_a_pending_create() {
         let (bound, foreign) = (fx.p("c1-bound"), fx.p("c1-foreign"));
         let out = fx.run("bob", "run", &bound, &format!("set n 1\nrm n\nsetat {foreign} a 1"));
         assert_eq!(&out[..2], ["ok", "ok"], "[{n}] {out:?}");
-        assert_eq!(out[2], "ok", "[{n}] the cancelled bound path creates nothing, so one creation fits the cap: {out:?}");
+        assert_eq!(
+            out[2], "ok",
+            "[{n}] the cancelled bound path creates nothing, so one creation fits the cap: {out:?}"
+        );
         assert_eq!(fx.members(&foreign).await, json!({"a":"1"}), "[{n}]");
-        assert_eq!(fx.get(Some(&fx.alice), &bound).await.status, StatusCode::NOT_FOUND, "[{n}] the bound path was not created");
+        assert_eq!(
+            fx.get(Some(&fx.alice), &bound).await.status,
+            StatusCode::NOT_FOUND,
+            "[{n}] the bound path was not created"
+        );
     }
 }
 
 /// A cancelled foreign path is not a pending create for a later foreign creation.
-#[tokio::test]
 async fn vr1487_atomic_cap_a_cancelled_foreign_path_is_not_a_pending_create() {
     let fx = Fx::new(capped_one(), true, None).await;
     let (home, p, q) = (fx.p("c2-home"), fx.p("c2-cancelled"), fx.p("c2-real"));
@@ -745,7 +878,6 @@ async fn vr1487_atomic_cap_a_cancelled_foreign_path_is_not_a_pending_create() {
 }
 
 /// The same cancelled foreign path, then the bound creation.
-#[tokio::test]
 async fn vr1487_atomic_cap_a_cancelled_foreign_path_does_not_block_the_bound_creation() {
     let fx = Fx::new(capped_one(), true, None).await;
     let (bound, p) = (fx.p("c3-bound"), fx.p("c3-cancelled"));
@@ -755,10 +887,20 @@ async fn vr1487_atomic_cap_a_cancelled_foreign_path_does_not_block_the_bound_cre
     assert_eq!(fx.members(&bound).await, json!({"a":"1"}));
 }
 
+#[test]
+fn vr1487_cap_control_cancelled_foreign_path_cases() {
+    crate::tests::test_support::run_isolated_async_cases!(
+        unpaused;
+        vr1487_cap_control_two_real_creations_exceed_a_cap_of_one,
+        vr1487_cap_a_cancelled_bound_path_is_not_a_pending_create,
+        vr1487_atomic_cap_a_cancelled_foreign_path_is_not_a_pending_create,
+        vr1487_atomic_cap_a_cancelled_foreign_path_does_not_block_the_bound_creation,
+    );
+}
+
 /// Guard: after a cancelled `set`/`remove`, the invocation's other reads answer as at an untouched free
 /// path. The foreign half is atomic-invocation only: at `conditional` a `set-at` commits at the call, so
 /// there is no buffered path to cancel.
-#[tokio::test]
 async fn vr1487_reads_after_a_cancelled_set_and_remove_match_an_untouched_free_path() {
     for atomic in [false, true] {
         for b in backends() {
@@ -783,7 +925,6 @@ async fn vr1487_reads_after_a_cancelled_set_and_remove_match_an_untouched_free_p
 /// A cancelled path's cached creation admission is forgotten: re-creating it re-runs the owner-count
 /// check, so with a cap of one the second real creation is refused at the call, as if the cancelled pair
 /// never ran, and the other creation still commits.
-#[tokio::test]
 async fn vr1487_cap_a_recreated_bound_path_is_counted_again() {
     for atomic in [false, true] {
         let n = format!("atomic={atomic}");
@@ -793,11 +934,14 @@ async fn vr1487_cap_a_recreated_bound_path_is_counted_again() {
         assert_eq!(&out[..3], ["ok", "ok", "ok"], "[{n}] {out:?}");
         assert_eq!(code(&out[3]), "quota", "[{n}] the re-creation is the second creation: {out:?}");
         assert_eq!(fx.members(&foreign).await, json!({"a":"1"}), "[{n}] the foreign creation commits");
-        assert_eq!(fx.get(Some(&fx.alice), &bound).await.status, StatusCode::NOT_FOUND, "[{n}] the bound path was not created");
+        assert_eq!(
+            fx.get(Some(&fx.alice), &bound).await.status,
+            StatusCode::NOT_FOUND,
+            "[{n}] the bound path was not created"
+        );
     }
 }
 
-#[tokio::test]
 async fn vr1487_atomic_cap_a_recreated_foreign_path_is_counted_again_after_a_bound_creation() {
     let fx = Fx::new(capped_one(), true, None).await;
     let (bound, p) = (fx.p("c5-bound"), fx.p("c5-cancelled"));
@@ -808,7 +952,6 @@ async fn vr1487_atomic_cap_a_recreated_foreign_path_is_counted_again_after_a_bou
     assert_eq!(fx.get(Some(&fx.alice), &p).await.status, StatusCode::NOT_FOUND);
 }
 
-#[tokio::test]
 async fn vr1487_atomic_cap_a_recreated_foreign_path_is_counted_again_after_another_foreign_creation() {
     let fx = Fx::new(capped_one(), true, None).await;
     let (home, p, q) = (fx.p("c6-home"), fx.p("c6-cancelled"), fx.p("c6-real"));
@@ -819,9 +962,19 @@ async fn vr1487_atomic_cap_a_recreated_foreign_path_is_counted_again_after_anoth
     assert_eq!(fx.get(Some(&fx.alice), &p).await.status, StatusCode::NOT_FOUND);
 }
 
+#[test]
+fn vr1487_reads_after_recreated_foreign_path_cases() {
+    crate::tests::test_support::run_isolated_async_cases!(
+        unpaused;
+        vr1487_reads_after_a_cancelled_set_and_remove_match_an_untouched_free_path,
+        vr1487_cap_a_recreated_bound_path_is_counted_again,
+        vr1487_atomic_cap_a_recreated_foreign_path_is_counted_again_after_a_bound_creation,
+        vr1487_atomic_cap_a_recreated_foreign_path_is_counted_again_after_another_foreign_creation,
+    );
+}
+
 /// D1 step 4: a bound `remove` of a `shared` name skips the existence check, and clears the verb's
 /// shared state, which is keyed on the definition and not on `this`.
-#[tokio::test]
 async fn vr_bound_remove_of_a_shared_name_clears_the_shared_state() {
     for b in backends() {
         let n = b.name;
@@ -833,9 +986,17 @@ async fn vr_bound_remove_of_a_shared_name_clears_the_shared_state() {
         assert_eq!(fx.run("bob", "run", &o2, "get cnt"), ["5"], "[{n}] control: the state is shared across instances");
         let out = fx.run("bob", "run", &free, "rm cnt");
         assert_eq!(out, ["ok"], "[{n}] no object is needed for a shared name: {out:?}");
-        assert_eq!(fx.run("bob", "run", &o1, "get cnt"), ["<none>"], "[{n}] the shared value is gone for every instance");
+        assert_eq!(
+            fx.run("bob", "run", &o1, "get cnt"),
+            ["<none>"],
+            "[{n}] the shared value is gone for every instance"
+        );
         assert_eq!(fx.run("bob", "run", &o2, "get cnt"), ["<none>"], "[{n}]");
-        assert_eq!(fx.get(Some(&fx.alice), &free).await.status, StatusCode::NOT_FOUND, "[{n}] and no object was created");
+        assert_eq!(
+            fx.get(Some(&fx.alice), &free).await.status,
+            StatusCode::NOT_FOUND,
+            "[{n}] and no object was created"
+        );
         // Removing a shared name that holds nothing is a no-op success.
         assert_eq!(fx.run("bob", "run", &free, "rm cnt"), ["ok"], "[{n}]");
     }
@@ -843,7 +1004,6 @@ async fn vr_bound_remove_of_a_shared_name_clears_the_shared_state() {
 
 /// D1 step 3 and 5: a foreign `remove-at` refuses a `shared` name, and a shared name's own write ACL
 /// decides a bound `remove`.
-#[tokio::test]
 async fn vr_shared_names_follow_set() {
     for b in backends() {
         let n = b.name;
@@ -863,16 +1023,21 @@ async fn vr_shared_names_follow_set() {
 }
 
 /// D1 step 5: a reader without write gets `forbidden`; a non-reader gets the answer of a free path.
-#[tokio::test]
 async fn vr_a_non_reader_gets_the_free_path_answer_and_a_reader_gets_forbidden() {
     for b in backends() {
         let n = b.name;
         let fx = Fx::new(b.store.clone(), false, None).await;
-        let (home, hidden, readable, free) = (fx.p("auth-home"), fx.p("auth-hidden"), fx.p("auth-readable"), fx.p("auth-free"));
+        let (home, hidden, readable, free) =
+            (fx.p("auth-home"), fx.p("auth-hidden"), fx.p("auth-readable"), fx.p("auth-free"));
         fx.seed(&home, json!({"a":"1"})).await;
         fx.seed_with_policy(&hidden, json!({"a":"1"}), OWNER_ONLY).await;
         fx.seed_with_policy(&readable, json!({"a":"1"}), PUBLIC_READ).await;
-        let out = fx.run("bob", "run", &home, &format!("rmat {hidden} a\nrmat {free} a\nrmat {readable} a\nsetat {readable} a 9"));
+        let out = fx.run(
+            "bob",
+            "run",
+            &home,
+            &format!("rmat {hidden} a\nrmat {free} a\nrmat {readable} a\nsetat {readable} a 9"),
+        );
         let blank = |s: &str, p: &str| s.replace(p, "<P>");
         assert_eq!(code(&out[0]), "not-found", "[{n}] a non-reader: {out:?}");
         assert_eq!(
@@ -895,7 +1060,6 @@ async fn vr_a_non_reader_gets_the_free_path_answer_and_a_reader_gets_forbidden()
 
 /// A bound removal by a non-reader never reveals that the object exists: every refusal at an
 /// existing hidden object is the free path's `not-found`, whatever the declared write ACL says.
-#[tokio::test]
 async fn vr_a_bound_removal_by_a_non_reader_is_the_free_path_answer_for_every_refusal() {
     for atomic in [false, true] {
         for b in backends() {
@@ -906,21 +1070,39 @@ async fn vr_a_bound_removal_by_a_non_reader_is_the_free_path_answer_for_every_re
             let at_hidden = fx.run("bob", "run", &hidden, "rm locked\nrm a\nrm cnt\nrm lockcnt");
             let at_free = fx.run("bob", "run", &free, "rm locked\nrm a\nrm cnt\nrm lockcnt");
             let blank = |s: &str, p: &str| s.replace(p, "<P>");
-            assert_eq!(code(&at_hidden[0]), "not-found", "[{n}] a declared write ACL refusing a non-reader: {at_hidden:?}");
+            assert_eq!(
+                code(&at_hidden[0]),
+                "not-found",
+                "[{n}] a declared write ACL refusing a non-reader: {at_hidden:?}"
+            );
             assert_eq!(code(&at_hidden[1]), "not-found", "[{n}] an undeclared name: {at_hidden:?}");
             // Lines 2-3 are the verb's own shared names: the shared ACL decides, the same at both paths.
             for i in 0..4 {
-                assert_eq!(blank(&at_hidden[i], &hidden), blank(&at_free[i], &free), "[{n}] line {i}: status, code and message equal a free path's");
+                assert_eq!(
+                    blank(&at_hidden[i], &hidden),
+                    blank(&at_free[i], &free),
+                    "[{n}] line {i}: status, code and message equal a free path's"
+                );
             }
             assert_eq!(fx.members(&hidden).await, json!({"locked":"x","a":"1"}), "[{n}] nothing removed");
         }
     }
 }
 
+#[test]
+fn vr_bound_remove_names_reader_removal_cases() {
+    crate::tests::test_support::run_isolated_async_cases!(
+        unpaused;
+        vr_bound_remove_of_a_shared_name_clears_the_shared_state,
+        vr_shared_names_follow_set,
+        vr_a_non_reader_gets_the_free_path_answer_and_a_reader_gets_forbidden,
+        vr_a_bound_removal_by_a_non_reader_is_the_free_path_answer_for_every_refusal,
+    );
+}
+
 /// Under atomic invocation a foreign `remove-at` runs the creation gate at the call, as `set-at`
 /// does: an ownerless legacy object under no governing anchor is refused at the call with the
 /// same answer, not accepted and then lost when the commit gate discards the write set.
-#[tokio::test]
 async fn vr_atomic_remove_at_runs_the_creation_gate_at_the_call_like_set_at() {
     for b in backends() {
         let n = b.name;
@@ -939,7 +1121,6 @@ async fn vr_atomic_remove_at_runs_the_creation_gate_at_the_call_like_set_at() {
 
 /// Authority is decided before `final` and before presence: a caller without authority learns nothing
 /// about what is stored.
-#[tokio::test]
 async fn vr_authority_is_decided_before_final_and_presence() {
     for b in backends() {
         let n = b.name;
@@ -948,8 +1129,16 @@ async fn vr_authority_is_decided_before_final_and_presence() {
         fx.seed(&home, json!({"a":"1"})).await;
         fx.seed_with_policy(&set_once, json!({"once":"v","a":"1"}), PUBLIC_READ).await;
         fx.seed_with_policy(&unset_once, json!({"a":"1"}), PUBLIC_READ).await;
-        let out = fx.run("bob", "run", &home, &format!("rmat {set_once} once\nrmat {unset_once} once\nrmat {set_once} nosuch\nrmat {unset_once} nosuch"));
-        assert!(out.iter().all(|l| code(l) == "forbidden"), "[{n}] the same authority answer whatever is stored: {out:?}");
+        let out = fx.run(
+            "bob",
+            "run",
+            &home,
+            &format!("rmat {set_once} once\nrmat {unset_once} once\nrmat {set_once} nosuch\nrmat {unset_once} nosuch"),
+        );
+        assert!(
+            out.iter().all(|l| code(l) == "forbidden"),
+            "[{n}] the same authority answer whatever is stored: {out:?}"
+        );
         let bound = fx.run("bob", "run", &set_once, "rm once");
         assert_eq!(code(&bound[0]), "forbidden", "[{n}] bound: authority before property-final: {bound:?}");
         assert_eq!(fx.members(&set_once).await["once"], "v", "[{n}]");
@@ -957,7 +1146,6 @@ async fn vr_authority_is_decided_before_final_and_presence() {
 }
 
 /// D1 step 5: a declared write ACL refuses a removal as it refuses a set.
-#[tokio::test]
 async fn vr_a_declared_write_acl_refuses_removal() {
     for b in backends() {
         let n = b.name;
@@ -977,7 +1165,6 @@ async fn vr_a_declared_write_acl_refuses_removal() {
 
 /// D1 step 6: a `final` property that is set gives `property-final`; an unset one is a no-op that
 /// leaves the write-once slot open.
-#[tokio::test]
 async fn vr_a_set_final_property_gives_property_final_and_an_unset_one_is_a_no_op() {
     for b in backends() {
         let n = b.name;
@@ -999,11 +1186,21 @@ async fn vr_a_set_final_property_gives_property_final_and_an_unset_one_is_a_no_o
     }
 }
 
+#[test]
+fn vr_atomic_remove_decided_declared_final_cases() {
+    crate::tests::test_support::run_isolated_async_cases!(
+        unpaused;
+        vr_atomic_remove_at_runs_the_creation_gate_at_the_call_like_set_at,
+        vr_authority_is_decided_before_final_and_presence,
+        vr_a_declared_write_acl_refuses_removal,
+        vr_a_set_final_property_gives_property_final_and_an_unset_one_is_a_no_op,
+    );
+}
+
 // ---------------------------------------------------------------------------------------------
 // D5: consistency, default level
 // ---------------------------------------------------------------------------------------------
 
-#[tokio::test]
 async fn vr_default_level_a_buffered_remove_is_discarded_on_a_trap_and_a_foreign_one_survives() {
     for b in backends() {
         let n = b.name;
@@ -1019,14 +1216,17 @@ async fn vr_default_level_a_buffered_remove_is_discarded_on_a_trap_and_a_foreign
         // remove-at of the verb's own object is the bound remove: buffered, so discarded on a trap.
         let err = fx.try_run("bob", "run", &own_alias, &format!("rmat {own_alias} c\nfail"));
         assert!(err.is_err(), "[{n}]");
-        assert_eq!(fx.members(&own_alias).await, json!({"c":"3"}), "[{n}] remove-at of its own object behaves as remove");
+        assert_eq!(
+            fx.members(&own_alias).await,
+            json!({"c":"3"}),
+            "[{n}] remove-at of its own object behaves as remove"
+        );
         // Without the trap the same call commits.
         assert_eq!(fx.run("bob", "run", &own_alias, &format!("rmat {own_alias} c")), ["ok"], "[{n}]");
         assert_eq!(fx.members(&own_alias).await, json!({}), "[{n}]");
     }
 }
 
-#[tokio::test]
 async fn vr_last_call_wins_and_reads_see_the_removal() {
     for b in backends() {
         let n = b.name;
@@ -1036,16 +1236,26 @@ async fn vr_last_call_wins_and_reads_see_the_removal() {
         fx.seed(&other, json!({"x":"1"})).await;
         let out = fx.run("bob", "run", &home, "rm a\nget a\nset a 5\nget a\nrm a\nget a\nrm b\nset b 7\nset c 9\nrm c");
         assert_eq!(&out[..6], ["ok", "<none>", "ok", "5", "ok", "<none>"], "[{n}] {out:?}");
-        assert_eq!(fx.members(&home).await, json!({"b":"7"}), "[{n}] remove-then-set keeps the set; set-then-remove removes");
+        assert_eq!(
+            fx.members(&home).await,
+            json!({"b":"7"}),
+            "[{n}] remove-then-set keeps the set; set-then-remove removes"
+        );
         // Foreign: each call lands at once at the default level.
-        let out = fx.run("bob", "run", &home, &format!("rmat {other} x\ngetat {other} x\nsetat {other} x 3\ngetat {other} x\nrmat {other} x\ngetat {other} x"));
+        let out = fx.run(
+            "bob",
+            "run",
+            &home,
+            &format!(
+                "rmat {other} x\ngetat {other} x\nsetat {other} x 3\ngetat {other} x\nrmat {other} x\ngetat {other} x"
+            ),
+        );
         assert_eq!(out, ["ok", "<none>", "ok", "3", "ok", "<none>"], "[{n}] {out:?}");
         assert_eq!(fx.members(&other).await, json!({}), "[{n}]");
     }
 }
 
 /// After a removal an `inherit` property reads as the inherited value, then as its default.
-#[tokio::test]
 async fn vr_a_removed_inherit_property_reads_as_the_inherited_value_then_the_default() {
     for b in backends() {
         let n = b.name;
@@ -1062,7 +1272,6 @@ async fn vr_a_removed_inherit_property_reads_as_the_inherited_value_then_the_def
 }
 
 /// A racing protection change drops the one removal it refuses, with a warning, and the other names commit.
-#[tokio::test]
 async fn vr_default_level_a_racing_final_drops_one_removal_with_a_warning() {
     for b in backends() {
         let n = b.name;
@@ -1095,8 +1304,18 @@ async fn vr_default_level_a_racing_final_drops_one_removal_with_a_warning() {
     }
 }
 
+#[test]
+fn vr_default_level_call_removed_racing_cases() {
+    crate::tests::test_support::run_isolated_async_cases!(
+        unpaused;
+        vr_default_level_a_buffered_remove_is_discarded_on_a_trap_and_a_foreign_one_survives,
+        vr_last_call_wins_and_reads_see_the_removal,
+        vr_a_removed_inherit_property_reads_as_the_inherited_value_then_the_default,
+        vr_default_level_a_racing_final_drops_one_removal_with_a_warning,
+    );
+}
+
 /// When every name in a commit is dropped, nothing is stored, stamped, published or hooked.
-#[tokio::test]
 async fn vr_a_commit_whose_every_removal_was_refused_leaves_no_trace() {
     let Some(runner) = have_runner() else { return };
     for b in backends() {
@@ -1127,13 +1346,16 @@ async fn vr_a_commit_whose_every_removal_was_refused_leaves_no_trace() {
             .await;
         res.expect("the invocation itself succeeds");
         assert_eq!(fx.members(&gone).await, json!({"a":"1","k":"v0"}), "[{n}] the removal was dropped");
-        assert_eq!(Some(fx.trace(&gone).await), before.into_inner().unwrap(), "[{n}] a dropped removal records no stamp, event, hook or ETag change");
+        assert_eq!(
+            Some(fx.trace(&gone).await),
+            before.into_inner().unwrap(),
+            "[{n}] a dropped removal records no stamp, event, hook or ETag change"
+        );
     }
 }
 
 /// A removal of a property that another writer removed first has no effect at commit: no stamp by the
 /// verb, no extra event, no extra hook.
-#[tokio::test]
 async fn vr_a_removal_that_finds_the_property_already_gone_has_no_effect() {
     let Some(runner) = have_runner() else { return };
     for b in backends() {
@@ -1163,7 +1385,6 @@ async fn vr_a_removal_that_finds_the_property_already_gone_has_no_effect() {
 // D5: atomic-invocation
 // ---------------------------------------------------------------------------------------------
 
-#[tokio::test]
 async fn vr_atomic_bound_and_foreign_removals_commit_together_or_not_at_all() {
     for b in backends() {
         let n = b.name;
@@ -1182,7 +1403,6 @@ async fn vr_atomic_bound_and_foreign_removals_commit_together_or_not_at_all() {
     }
 }
 
-#[tokio::test]
 async fn vr_atomic_get_at_sees_a_buffered_foreign_removal_before_it_commits() {
     for b in backends() {
         let n = b.name;
@@ -1190,14 +1410,31 @@ async fn vr_atomic_get_at_sees_a_buffered_foreign_removal_before_it_commits() {
         let (home, other) = (fx.p("atr-home"), fx.p("atr-other"));
         fx.seed(&home, json!({"a":"1"})).await;
         fx.seed(&other, json!({"b":"2","c":"3"})).await;
-        let out = fx.run("bob", "run", &home, &format!("rmat {other} b\ngetat {other} b\ngetat {other} c\nrmat {other} c\nsetat {other} c 4\ngetat {other} c"));
+        let out = fx.run(
+            "bob",
+            "run",
+            &home,
+            &format!(
+                "rmat {other} b\ngetat {other} b\ngetat {other} c\nrmat {other} c\nsetat {other} c 4\ngetat {other} c"
+            ),
+        );
         assert_eq!(out, ["ok", "<none>", "3", "ok", "ok", "4"], "[{n}] {out:?}");
         assert_eq!(fx.members(&other).await, json!({"c":"4"}), "[{n}] remove-then-set keeps the set");
     }
 }
 
+#[test]
+fn vr_a_commit_removal_bound_sees_cases() {
+    crate::tests::test_support::run_isolated_async_cases!(
+        unpaused;
+        vr_a_commit_whose_every_removal_was_refused_leaves_no_trace,
+        vr_a_removal_that_finds_the_property_already_gone_has_no_effect,
+        vr_atomic_bound_and_foreign_removals_commit_together_or_not_at_all,
+        vr_atomic_get_at_sees_a_buffered_foreign_removal_before_it_commits,
+    );
+}
+
 /// A foreign removal counts toward the 32-path cap with a foreign set, once per path.
-#[tokio::test]
 async fn vr_atomic_removals_count_toward_the_32_path_cap() {
     for b in backends() {
         let n = b.name;
@@ -1221,13 +1458,17 @@ async fn vr_atomic_removals_count_toward_the_32_path_cap() {
         assert!(out[..32].iter().all(|l| l == "ok"), "[{n}] the first 32 distinct paths are accepted: {out:?}");
         assert_eq!(out[32], "ok", "[{n}] a path already buffered does not count again");
         assert_eq!(code(&out[33]), "object-too-large", "[{n}] the 33rd distinct path is refused: {}", out[33]);
-        assert_eq!(code(&out[34]), "object-too-large", "[{n}] control: a set-at is refused by the same cap: {}", out[34]);
+        assert_eq!(
+            code(&out[34]),
+            "object-too-large",
+            "[{n}] control: a set-at is refused by the same cap: {}",
+            out[34]
+        );
     }
 }
 
 /// The 33-path cap is the same kind of limit as the per-object cap, so it carries the same
 /// code, `object-too-large`, and the 413 that goes with it.
-#[tokio::test]
 async fn vr_atomic_path_cap_refusal_is_object_too_large() {
     for b in backends() {
         let n = b.name;
@@ -1245,7 +1486,6 @@ async fn vr_atomic_path_cap_refusal_is_object_too_large() {
 }
 
 /// A removal the commit refuses discards the whole write set, as a refused `set-at` does.
-#[tokio::test]
 async fn vr_atomic_a_removal_refused_at_commit_discards_everything() {
     for b in backends() {
         let n = b.name;
@@ -1276,7 +1516,6 @@ async fn vr_atomic_a_removal_refused_at_commit_discards_everything() {
 }
 
 /// An object deleted while the verb ran is not a refusal: its removals simply have no effect.
-#[tokio::test]
 async fn vr_atomic_an_object_deleted_meanwhile_is_not_a_refusal() {
     for b in backends() {
         let n = b.name;
@@ -1293,28 +1532,51 @@ async fn vr_atomic_an_object_deleted_meanwhile_is_not_a_refusal() {
             .await;
         res.expect("the invocation succeeds: a deleted target is not a refusal");
         assert_eq!(fx.members(&home).await, json!({"k":"v0"}), "[{n}] the rest of the write set committed");
-        assert_eq!(fx.get(Some(&fx.alice), &other).await.status, StatusCode::NOT_FOUND, "[{n}] and the removal did not resurrect the object");
+        assert_eq!(
+            fx.get(Some(&fx.alice), &other).await.status,
+            StatusCode::NOT_FOUND,
+            "[{n}] and the removal did not resurrect the object"
+        );
     }
+}
+
+#[test]
+fn vr_atomic_removals_path_removal_object_cases() {
+    crate::tests::test_support::run_isolated_async_cases!(
+        unpaused;
+        vr_atomic_removals_count_toward_the_32_path_cap,
+        vr_atomic_path_cap_refusal_is_object_too_large,
+        vr_atomic_a_removal_refused_at_commit_discards_everything,
+        vr_atomic_an_object_deleted_meanwhile_is_not_a_refusal,
+    );
 }
 
 // ---------------------------------------------------------------------------------------------
 // D5: shape and query
 // ---------------------------------------------------------------------------------------------
 
-#[tokio::test]
 async fn vr_query_reads_committed_state_so_a_buffered_removal_and_a_buffered_set_are_both_invisible() {
     for atomic in [false, true] {
         for b in backends() {
             let n = format!("{} atomic={atomic}", b.name);
             let fx = Fx::new(b.store.clone(), atomic, None).await;
             let o = fx.p("q-obj");
+            let dir = fx.p("");
             fx.seed(&o, json!({"a":"1","b":"2"})).await;
-            let out = fx.run("bob", "run", &o, &format!("query {o}\nset c 3\nrm a\nquery {o}"));
+            let out = fx.run("bob", "run", &o, &format!("query {dir}\nset c 3\nrm a\nquery {dir}"));
             assert_eq!(out[0], format!("{o}=a,b"), "[{n}] control: the row before the writes: {out:?}");
-            assert_eq!(out[3], format!("{o}=a,b"), "[{n}] a buffered set and a buffered removal are both invisible to query: {out:?}");
+            assert_eq!(
+                out[3],
+                format!("{o}=a,b"),
+                "[{n}] a buffered set and a buffered removal are both invisible to query: {out:?}"
+            );
             assert_eq!(fx.members(&o).await, json!({"b":"2","c":"3"}), "[{n}] and both commit with the invocation");
-            let out = fx.run("bob", "run", &o, &format!("query {o}"));
-            assert_eq!(out[0], format!("{o}=b,c"), "[{n}] a later invocation's query sees the committed state: {out:?}");
+            let out = fx.run("bob", "run", &o, &format!("query {dir}"));
+            assert_eq!(
+                out[0],
+                format!("{o}=b,c"),
+                "[{n}] a later invocation's query sees the committed state: {out:?}"
+            );
         }
     }
 }
@@ -1323,7 +1585,6 @@ async fn vr_query_reads_committed_state_so_a_buffered_removal_and_a_buffered_set
 // D6: hooks, events and provenance
 // ---------------------------------------------------------------------------------------------
 
-#[tokio::test]
 async fn vr_an_effective_removal_fires_on_change_only_stamps_and_moves_the_etag() {
     let Some(runner) = have_runner() else { return };
     for b in backends() {
@@ -1346,12 +1607,15 @@ async fn vr_an_effective_removal_fires_on_change_only_stamps_and_moves_the_etag(
         }
         // The event carries no property name.
         let (replay, _rx) = fx.exec.event_bus().subscribe(&o, 0);
-        let last = replay.iter().filter_map(|e| serde_json::from_str::<Value>(&e.data).ok()).rfind(|p| p["event"] == "onChange").expect("a change event");
+        let last = replay
+            .iter()
+            .filter_map(|e| serde_json::from_str::<Value>(&e.data).ok())
+            .rfind(|p| p["event"] == "onChange")
+            .expect("a change event");
         assert!(!last.to_string().contains("\"a\""), "[{n}] a change event names no property: {last}");
     }
 }
 
-#[tokio::test]
 async fn vr_a_set_plus_a_removal_is_one_stamp_one_event_one_hook() {
     let Some(runner) = have_runner() else { return };
     for b in backends() {
@@ -1370,7 +1634,6 @@ async fn vr_a_set_plus_a_removal_is_one_stamp_one_event_one_hook() {
 }
 
 /// A verb-tier removal that changes nothing records nothing at all (unlike the data plane, where a PUT is recorded).
-#[tokio::test]
 async fn vr_a_removal_with_no_effect_fires_no_hook_and_publishes_nothing() {
     let Some(runner) = have_runner() else { return };
     for b in backends() {
@@ -1385,27 +1648,41 @@ async fn vr_a_removal_with_no_effect_fires_no_hook_and_publishes_nothing() {
     }
 }
 
+#[test]
+fn vr_query_reads_effective_plus_removal_cases() {
+    crate::tests::test_support::run_isolated_async_cases!(
+        unpaused;
+        vr_query_reads_committed_state_so_a_buffered_removal_and_a_buffered_set_are_both_invisible,
+        vr_an_effective_removal_fires_on_change_only_stamps_and_moves_the_etag,
+        vr_a_set_plus_a_removal_is_one_stamp_one_event_one_hook,
+        vr_a_removal_with_no_effect_fires_no_hook_and_publishes_nothing,
+    );
+}
+
 /// Removing the last data member leaves the object, and it is listed only to its owner.
-#[tokio::test]
 async fn vr_removing_the_last_member_keeps_the_object_and_lists_it_only_to_its_owner() {
     for b in backends() {
         let n = b.name;
         let fx = Fx::new(b.store.clone(), false, None).await;
-        let (o, probe) = (fx.p("last"), fx.p("zprobe"));
+        let (o, probe, dir) = (fx.p("last"), fx.p("zprobe"), fx.p(""));
         fx.seed(&o, json!({"only":"1"})).await;
         fx.seed(&probe, json!({"p":"1"})).await;
         let row = format!("{o}=only");
-        let listed = fx.run("bob", "run", &probe, &format!("query {o}"));
+        let listed = fx.run("bob", "run", &probe, &format!("query {dir}"));
         assert!(listed[0].contains(&row), "[{n}] control: bob lists it while it has a member: {listed:?}");
         assert_eq!(fx.run("bob", "run", &o, "rm only"), ["ok"], "[{n}]");
         let g = fx.get(Some(&fx.alice), &o).await;
         assert_eq!(g.status, StatusCode::OK, "[{n}] the object still exists: {}", g.body);
         assert_eq!(fx.stored(&o).expect("stored")["$owner"], "alice", "[{n}] with its owner");
         assert_eq!(fx.prov(&o).await["updated"]["subject"], "bob", "[{n}] and its provenance");
-        let as_bob = fx.run("bob", "run", &probe, &format!("query {o}"));
-        assert!(as_bob.iter().all(|l| l.is_empty()), "[{n}] with no readable member, another caller does not list it: {as_bob:?}");
-        let as_alice = fx.run("alice", "run", &probe, &format!("query {o}"));
-        assert!(as_alice[0].starts_with(&format!("{o}=")), "[{n}] its owner still does: {as_alice:?}");
+        let as_bob = fx.run("bob", "run", &probe, &format!("query {dir}"));
+        assert_eq!(
+            as_bob,
+            [format!("{probe}=p")],
+            "[{n}] with no readable member, another caller does not list it (only the probe row): {as_bob:?}"
+        );
+        let as_alice = fx.run("alice", "run", &probe, &format!("query {dir}"));
+        assert_eq!(as_alice, [format!("{o}=;{probe}=p")], "[{n}] its owner still does: {as_alice:?}");
         fx.must_put(&fx.alice, &o, r#"{"only":"2"}"#).await;
         assert_eq!(fx.members(&o).await["only"], "2", "[{n}] and it can be set again");
     }
@@ -1415,7 +1692,6 @@ async fn vr_removing_the_last_member_keeps_the_object_and_lists_it_only_to_its_o
 // Persistence and cross-state visibility
 // ---------------------------------------------------------------------------------------------
 
-#[tokio::test]
 async fn vr_a_removal_is_seen_by_a_second_state_on_the_same_store() {
     for b in backends() {
         let n = b.name;
@@ -1424,13 +1700,16 @@ async fn vr_a_removal_is_seen_by_a_second_state_on_the_same_store() {
         fx.seed(&o, json!({"a":"1","b":"2"})).await;
         let second = Fx::sharing_root(b.store.clone(), &fx).await;
         assert_eq!(fx.run("bob", "run", &o, "rm a"), ["ok"], "[{n}]");
-        assert_eq!(second.members(&o).await, json!({"b":"2"}), "[{n}] another state (another node, on PostgreSQL) reads the removal");
+        assert_eq!(
+            second.members(&o).await,
+            json!({"b":"2"}),
+            "[{n}] another state (another node, on PostgreSQL) reads the removal"
+        );
         let out = second.run("bob", "run", &o, "get a\nget b");
         assert_eq!(out, ["<none>", "2"], "[{n}] and a verb there reads it too");
     }
 }
 
-#[tokio::test]
 async fn vr_a_removal_survives_a_restart_on_the_filesystem_store() {
     let dir = tempfile::tempdir().expect("tempdir");
     let o;
@@ -1461,7 +1740,7 @@ impl Fx {
         let q = format!("verb={}/{pattern}:{verb}&kind={kind}&exec=public&object=allow&wall_ms=30000", self.root);
         let req = Request::builder()
             .method("POST")
-            .uri(format!("/v1/modules?{q}"))
+            .uri(format!("/act/modules?{q}"))
             .header(header::AUTHORIZATION, format!("Bearer {}", self.alice))
             .header(header::CONTENT_TYPE, "application/wasm")
             .body(Body::from(wasm.to_vec()))
@@ -1492,7 +1771,6 @@ const PROBE_CHILD_PROPS: &str = r#"{"dataProperties":[{"name":"inh","inherit":tr
 
 /// A guest component links against the new imports and removes a property of its bound object
 /// and of another object, seeing the refusals the WIT contract names.
-#[tokio::test]
 async fn vrw_a_wasm_verb_removes_through_the_wit_imports() {
     let Some(wasm) = have_probe() else { return };
     for b in backends() {
@@ -1503,7 +1781,13 @@ async fn vrw_a_wasm_verb_removes_through_the_wit_imports() {
         fx.seed_raw(&o, json!({"a":"1","b":"2","once":"v","locked":"x"}));
         fx.seed(&other, json!({"a":"1"})).await;
         let out = fx
-            .probe("bob", "wrun", VerbKind::Action, &o, &format!("rm a\nget a\nrmat {other} a\nrmat {free} a\nrm $policy\nrm once\nrm locked\nrm nosuch"))
+            .probe(
+                "bob",
+                "wrun",
+                VerbKind::Action,
+                &o,
+                &format!("rm a\nget a\nrmat {other} a\nrmat {free} a\nrm $policy\nrm once\nrm locked\nrm nosuch"),
+            )
             .expect("invoke");
         assert_eq!(&out[..2], ["ok", "<none>"], "[{n}] {out:?}");
         assert_eq!(out[2], "ok", "[{n}] {out:?}");
@@ -1517,7 +1801,17 @@ async fn vrw_a_wasm_verb_removes_through_the_wit_imports() {
     }
 }
 
-#[tokio::test]
+#[test]
+fn vr_removing_last_removal_survives_wasm_cases() {
+    crate::tests::test_support::run_isolated_async_cases!(
+        unpaused;
+        vr_removing_the_last_member_keeps_the_object_and_lists_it_only_to_its_owner,
+        vr_a_removal_is_seen_by_a_second_state_on_the_same_store,
+        vr_a_removal_survives_a_restart_on_the_filesystem_store,
+        vrw_a_wasm_verb_removes_through_the_wit_imports,
+    );
+}
+
 async fn vrw_a_wasm_function_verb_is_refused_and_a_non_reader_gets_the_free_path_answer() {
     let Some(wasm) = have_probe() else { return };
     for b in backends() {
@@ -1528,19 +1822,21 @@ async fn vrw_a_wasm_function_verb_is_refused_and_a_non_reader_gets_the_free_path
         let (o, hidden, free) = (fx.p("w2"), fx.p("w2-hidden"), fx.p("w2-free"));
         fx.seed(&o, json!({"a":"1"})).await;
         fx.seed_with_policy(&hidden, json!({"a":"1"}), OWNER_ONLY).await;
-        let out = fx.probe("bob", "wfn", VerbKind::Function, &o, &format!("set a 2\nrm a\nrmat {o} a\nget a")).expect("invoke");
+        let out = fx
+            .probe("bob", "wfn", VerbKind::Function, &o, &format!("set a 2\nrm a\nrmat {o} a\nget a"))
+            .expect("invoke");
         assert_eq!(code(&out[0]), "forbidden-side-effect", "[{n}] control: {out:?}");
         assert_eq!(code(&out[1]), "forbidden-side-effect", "[{n}] {out:?}");
         assert_eq!(code(&out[2]), "forbidden-side-effect", "[{n}] {out:?}");
         assert_eq!(out[3], "1", "[{n}] nothing was buffered");
-        let out = fx.probe("bob", "wrun", VerbKind::Action, &o, &format!("rmat {hidden} a\nrmat {free} a")).expect("invoke");
+        let out =
+            fx.probe("bob", "wrun", VerbKind::Action, &o, &format!("rmat {hidden} a\nrmat {free} a")).expect("invoke");
         assert_eq!(code(&out[0]), "not-found", "[{n}] {out:?}");
         assert_eq!(out[0].replace(&hidden, "<P>"), out[1].replace(&free, "<P>"), "[{n}] the free-path answer");
         assert_eq!(fx.members(&hidden).await, json!({"a":"1"}), "[{n}]");
     }
 }
 
-#[tokio::test]
 async fn vrw_a_wasm_verb_commits_and_discards_removals_per_level() {
     let Some(wasm) = have_probe() else { return };
     for atomic in [false, true] {
@@ -1555,14 +1851,17 @@ async fn vrw_a_wasm_verb_commits_and_discards_removals_per_level() {
             assert!(err.is_err(), "[{n}] the component ends in an error");
             assert_eq!(fx.members(&home).await, json!({"a":"1"}), "[{n}] the bound removal is discarded");
             let expect_other = if atomic { json!({"b":"2"}) } else { json!({}) };
-            assert_eq!(fx.members(&other).await, expect_other, "[{n}] the foreign removal survives at the default level and is discarded under atomic-invocation");
+            assert_eq!(
+                fx.members(&other).await,
+                expect_other,
+                "[{n}] the foreign removal survives at the default level and is discarded under atomic-invocation"
+            );
         }
     }
 }
 
 /// `set-at-if` compares `expected` with what `get-at` returns, so after a removal `expected = none` succeeds
 /// and an `expected` holding the removed value is a precondition failure.
-#[tokio::test]
 async fn vrw_set_at_if_compares_against_the_state_after_a_removal() {
     let Some(wasm) = have_probe() else { return };
     for b in backends() {
@@ -1573,7 +1872,13 @@ async fn vrw_set_at_if_compares_against_the_state_after_a_removal() {
         fx.seed(&home, json!({"x":"1"})).await;
         fx.seed(&o, json!({"a":"old"})).await;
         let out = fx
-            .probe("bob", "wrun", VerbKind::Action, &home, &format!("rmat {o} a\nsetatif {o} a stale old\nsetatif {o} a fresh -\nsetatif {o} a again -"))
+            .probe(
+                "bob",
+                "wrun",
+                VerbKind::Action,
+                &home,
+                &format!("rmat {o} a\nsetatif {o} a stale old\nsetatif {o} a fresh -\nsetatif {o} a again -"),
+            )
             .expect("invoke");
         assert_eq!(out[0], "ok", "[{n}] {out:?}");
         assert_eq!(code(&out[1]), "precondition-failed", "[{n}] the removed value no longer matches: {out:?}");
@@ -1587,14 +1892,21 @@ async fn vrw_set_at_if_compares_against_the_state_after_a_removal() {
         let out = fx.probe("bob", "wkid", VerbKind::Action, &child, "rm inh").expect("invoke");
         assert_eq!(out[0], "ok", "[{n}] {out:?}");
         // A later invocation sees the committed removal.
-        let out = fx.probe("bob", "wkid", VerbKind::Action, &child, &format!("getat {child} inh\nsetatif {child} inh n -\nsetatif {child} inh n pv")).expect("invoke");
+        let out = fx
+            .probe(
+                "bob",
+                "wkid",
+                VerbKind::Action,
+                &child,
+                &format!("getat {child} inh\nsetatif {child} inh n -\nsetatif {child} inh n pv"),
+            )
+            .expect("invoke");
         assert_eq!(out[0], "pv", "[{n}] control: get-at reads the inherited value after the removal: {out:?}");
         assert_eq!(code(&out[1]), "precondition-failed", "[{n}] none does not match an inherited value: {out:?}");
         assert_eq!(out[2], "ok", "[{n}] the inherited value does: {out:?}");
     }
 }
 
-#[tokio::test]
 async fn vrw_shape_reads_committed_state_so_a_buffered_removal_and_a_buffered_set_are_both_invisible() {
     let Some(wasm) = have_probe() else { return };
     for b in backends() {
@@ -1608,6 +1920,17 @@ async fn vrw_shape_reads_committed_state_so_a_buffered_removal_and_a_buffered_se
         assert_eq!(out[0], out[3], "[{n}] shape is unchanged by a buffered set and a buffered removal: {out:?}");
         assert!(!out[3].contains('c'), "[{n}] the buffered set is invisible: {out:?}");
     }
+}
+
+#[test]
+fn vrw_a_wasm_verb_compares_reads_cases() {
+    crate::tests::test_support::run_isolated_async_cases!(
+        unpaused;
+        vrw_a_wasm_function_verb_is_refused_and_a_non_reader_gets_the_free_path_answer,
+        vrw_a_wasm_verb_commits_and_discards_removals_per_level,
+        vrw_set_at_if_compares_against_the_state_after_a_removal,
+        vrw_shape_reads_committed_state_so_a_buffered_removal_and_a_buffered_set_are_both_invisible,
+    );
 }
 
 // ---- restact#784: the shared write core refuses a verb's removal of a reserved name ----
@@ -1647,7 +1970,6 @@ fn assert_reserved_namespace_refusal(r: Result<bool, InvokeError>, name: &str, c
 
 /// A verb removal of `$policy` / `$owner` is refused by the core, the object is untouched, and an absent
 /// object answers the same (the refusal precedes any store read).
-#[tokio::test]
 async fn vr784_core_refuses_a_verb_removal_of_policy_and_owner() {
     for b in backends() {
         let n = b.name;
@@ -1658,8 +1980,16 @@ async fn vr784_core_refuses_a_verb_removal_of_policy_and_owner() {
         assert!(before.contains_key("$policy"), "[{n}] control: a policy is stored");
         for name in ["$policy", "$owner"] {
             // alice owns the object, so she could remove its `$policy` through the data plane; `$owner` is refused the same.
-            assert_reserved_namespace_refusal(core_verb_remove(&fx, "alice", &o, name), name, &format!("[{n}] existing, {name}"));
-            assert_reserved_namespace_refusal(core_verb_remove(&fx, "alice", &absent, name), name, &format!("[{n}] absent, {name}"));
+            assert_reserved_namespace_refusal(
+                core_verb_remove(&fx, "alice", &o, name),
+                name,
+                &format!("[{n}] existing, {name}"),
+            );
+            assert_reserved_namespace_refusal(
+                core_verb_remove(&fx, "alice", &absent, name),
+                name,
+                &format!("[{n}] absent, {name}"),
+            );
         }
         assert_eq!(fx.stored(&o).expect("stored"), before, "[{n}] the object is untouched");
         assert!(fx.stored(&absent).is_none(), "[{n}] nothing was created");
@@ -1667,7 +1997,6 @@ async fn vr784_core_refuses_a_verb_removal_of_policy_and_owner() {
 }
 
 /// Every other `$`- or `@`-prefixed name is refused the same way.
-#[tokio::test]
 async fn vr784_core_refuses_a_verb_removal_of_any_reserved_prefix() {
     for b in backends() {
         let n = b.name;
@@ -1683,7 +2012,6 @@ async fn vr784_core_refuses_a_verb_removal_of_any_reserved_prefix() {
 }
 
 /// Control: an ordinary name is removed by the same entry, so the refusal is by name, not by entry.
-#[tokio::test]
 async fn vr784_core_still_removes_an_ordinary_name_for_a_verb() {
     for b in backends() {
         let n = b.name;
@@ -1696,7 +2024,6 @@ async fn vr784_core_still_removes_an_ordinary_name_for_a_verb() {
 }
 
 /// The data plane's `"$policy": null` (`verb_remove = false`) still removes the policy.
-#[tokio::test]
 async fn vr784_data_plane_policy_null_still_removes_the_policy() {
     for b in backends() {
         let n = b.name;
@@ -1727,6 +2054,17 @@ async fn vr784_data_plane_policy_null_still_removes_the_policy() {
     }
 }
 
+#[test]
+fn vr784_core_refuses_verb_still_plane_cases() {
+    crate::tests::test_support::run_isolated_async_cases!(
+        unpaused;
+        vr784_core_refuses_a_verb_removal_of_policy_and_owner,
+        vr784_core_refuses_a_verb_removal_of_any_reserved_prefix,
+        vr784_core_still_removes_an_ordinary_name_for_a_verb,
+        vr784_data_plane_policy_null_still_removes_the_policy,
+    );
+}
+
 // ---------------------------------------------------------------------------------------------
 // #955: the object-data snapshot takes the bound instance key and the `@shared/<def>` key.
 // The coordinator maps keys onto a fixed array of non-reentrant stripe locks, so two keys on one
@@ -1737,8 +2075,8 @@ mod snapshot_stripes_955 {
     use super::*;
     use crate::coordinator::{Coordinator, FileLockCoordinator, InProcessCoordinator};
     use crate::quota::Quotas;
-    use crate::wasm_exec::StoreRole;
     use crate::store::{MemStore, RegistrationRecord, Store as VerbStore};
+    use crate::wasm_exec::StoreRole;
     use std::sync::Mutex;
     use std::time::Duration;
 
@@ -1775,7 +2113,11 @@ mod snapshot_stripes_955 {
         fn stripe_of(&self, key: &str) -> usize {
             self.inner.stripe_of(key)
         }
-        fn with_locks(&self, keys: &[&str], body: &mut dyn FnMut() -> Result<(), InvokeError>) -> Result<(), InvokeError> {
+        fn with_locks(
+            &self,
+            keys: &[&str],
+            body: &mut dyn FnMut() -> Result<(), InvokeError>,
+        ) -> Result<(), InvokeError> {
             self.inner.with_locks(keys, body)
         }
         fn claim_schedule(&self, rec: &RegistrationRecord, prev: u64) -> std::io::Result<Option<u64>> {
@@ -1796,7 +2138,8 @@ mod snapshot_stripes_955 {
     /// declares a `shared` property, so its invocation loads the two-key snapshot.
     fn exec_over(coordinator: Arc<dyn Coordinator>, root: &str) -> Arc<WasmtimeExecutor> {
         let store: Arc<dyn VerbStore> = Arc::new(MemStore::new());
-        let exec = WasmtimeExecutor::with_backends(store, coordinator, Arc::new(Quotas::from_env()), StoreRole::Worker).expect("executor");
+        let exec = WasmtimeExecutor::with_backends(store, coordinator, Arc::new(Quotas::from_env()), StoreRole::Worker)
+            .expect("executor");
         let mut spec = NativeVerbSpec::new(VerbKind::Action, crate::policy::Policy::default_for("alice"));
         spec.granted_data = true;
         spec.data_properties = declared(false);
@@ -1824,7 +2167,11 @@ mod snapshot_stripes_955 {
         let stripe = |k: &str| tap.stripe_of(k);
         let coordinator: Arc<dyn Coordinator> = tap.clone();
         let object = format!("{root}/obj");
-        assert_eq!(stripe(&object), stripe(&format!("@shared/{root}/{{id}}")), "fixture: the two snapshot keys share a stripe");
+        assert_eq!(
+            stripe(&object),
+            stripe(&format!("@shared/{root}/{{id}}")),
+            "fixture: the two snapshot keys share a stripe"
+        );
         let exec = exec_over(coordinator, &root);
         invoke_bounded(&exec, &object).expect("first invoke");
         invoke_bounded(&exec, &object).expect("second invoke: no stripe was left held");
@@ -1834,7 +2181,6 @@ mod snapshot_stripes_955 {
         }
     }
 
-    #[test]
     fn snapshot_with_two_keys_on_one_stripe_returns_in_process() {
         let store: Arc<dyn VerbStore> = Arc::new(MemStore::new());
         let c = Arc::new(InProcessCoordinator::new(store).expect("coordinator"));
@@ -1845,7 +2191,6 @@ mod snapshot_stripes_955 {
     /// The coordinator an isolation worker runs under delegates `lock_for` to the same in-process
     /// stripes, so the same collision applies. Covered at the executor seam, not by spawning a
     /// worker subprocess (the worker runs this same function over this same coordinator type).
-    #[test]
     fn snapshot_with_two_keys_on_one_stripe_returns_under_file_lock_coordinator() {
         let dir = tempfile::tempdir().unwrap();
         let store: Arc<dyn VerbStore> = Arc::new(MemStore::new());
@@ -1858,7 +2203,6 @@ mod snapshot_stripes_955 {
     /// follow the same order, whatever the keys' string order is, or two requests can each hold the
     /// stripe the other wants. Here the shared key sorts first as a string (`@` precedes letters) but
     /// has the higher stripe index.
-    #[test]
     fn snapshot_takes_stripes_in_the_order_with_locks_does() {
         let store: Arc<dyn VerbStore> = Arc::new(MemStore::new());
         let tap = Tap::over(Arc::new(InProcessCoordinator::new(store).expect("coordinator")));
@@ -1873,5 +2217,679 @@ mod snapshot_stripes_955 {
             vec![stripe(&object), stripe(&format!("@shared/{root}/{{id}}"))],
             "the snapshot must take the instance stripe then the (higher) shared stripe, ascending as with_locks does"
         );
+    }
+
+    #[test]
+    fn snapshot_with_keys_stripe_stripes_cases() {
+        crate::tests::test_support::run_cases!(
+            snapshot_with_two_keys_on_one_stripe_returns_in_process,
+            snapshot_with_two_keys_on_one_stripe_returns_under_file_lock_coordinator,
+            snapshot_takes_stripes_in_the_order_with_locks_does,
+        );
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// restactd#1273: get-at on the verb's own bound path reads the invocation's buffered writes
+// ---------------------------------------------------------------------------------------------
+
+const PY_RUNNER_REL: &str = "../examples/py-runner/target/wasm32-wasip2/release/py_runner.wasm";
+
+fn have_py_runner() -> Option<String> {
+    let p = std::env::var("RESTACT_PY_RUNNER_WASM")
+        .ok()
+        .filter(|p| !p.is_empty())
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(PY_RUNNER_REL));
+    if p.exists() {
+        return Some(p.to_string_lossy().into_owned());
+    }
+    if std::env::var("RESTACT_REQUIRE_PY").as_deref() == Ok("1") {
+        panic!("RESTACT_REQUIRE_PY=1 but py-runner unavailable at {}", p.display());
+    }
+    eprintln!("  (skip) py-runner unavailable");
+    None
+}
+
+/// The script language of `interpreter` in JavaScript. `getself` reads through `obj.path()`.
+const GA_JS: &str = r#"function invoke(i){
+  function R(f){ try { var v=f(); return (v===undefined||v===null)?"<none>":String(v); }
+    catch(e){ var p=String(e&&e.message).split("\x01"); return "ERR:"+(p[2]||"untagged"); } }
+  var out=[];
+  i.split("\n").forEach(function(l){
+    if(!l.trim()) return;
+    var w=l.split(" ");
+    out.push(R(function(){
+      switch(w[0]){
+        case "set": obj.set(w[1],w[2]); return "ok";
+        case "get": return obj.get(w[1]);
+        case "rm": obj.remove(w[1]); return "ok";
+        case "setat": obj.setAt(w[1],w[2],w[3]); return "ok";
+        case "getat": return obj.getAt(w[1],w[2]);
+        case "getself": return obj.getAt(obj.path(),w[1]);
+        case "rmat": obj.removeAt(w[1],w[2]); return "ok";
+      }
+      return "ERR:unknown";
+    }));
+  });
+  return out.join("\n");
+}"#;
+
+/// The same script language in Python.
+const GA_PY: &str = r#"def invoke(i):
+    out = []
+    for l in i.split("\n"):
+        if l.strip() == "":
+            continue
+        w = l.split(" ")
+        r = ""
+        try:
+            if w[0] == "set":
+                obj.set(w[1], w[2])
+                r = "ok"
+            elif w[0] == "rm":
+                obj.remove(w[1])
+                r = "ok"
+            elif w[0] == "setat":
+                obj.set_at(w[1], w[2], w[3])
+                r = "ok"
+            elif w[0] == "rmat":
+                obj.remove_at(w[1], w[2])
+                r = "ok"
+            else:
+                if w[0] == "get":
+                    v = obj.get(w[1])
+                elif w[0] == "getself":
+                    v = obj.get_at(obj.path(), w[1])
+                else:
+                    v = obj.get_at(w[1], w[2])
+                if v is None:
+                    r = "<none>"
+                else:
+                    r = str(v)
+        except Exception as e:
+            r = "ERR:" + str(e)
+        out.append(r)
+    return "\n".join(out)"#;
+
+impl Fx {
+    /// Deploy a script verb as `<root>/<pattern>:<verb>` (an action; bob deploys, so it runs as its caller).
+    async fn deploy_script(&self, pattern: &str, verb: &str, lang: &str, src: &str) {
+        let q = format!(
+            "verb={}/{pattern}:{verb}&kind=action&exec=public&object=allow&lang={lang}&wall_ms=30000",
+            self.root
+        );
+        let r = self.call("POST", &format!("modules?{q}"), Some(&self.bob), Some(lang), src).await;
+        assert_eq!(r.status, StatusCode::CREATED, "deploy {verb} ({lang}): {}", r.body);
+    }
+}
+
+type GaRun<'a> = dyn Fn(&str, &str) -> Vec<String> + 'a;
+
+/// One get-at-self case: label, members the bound object holds before the call (None: absent), script, expected lines.
+type GaCase = (&'static str, Option<Value>, String, Vec<&'static str>);
+
+fn ga_cases(o: &str, other: &str) -> Vec<GaCase> {
+    vec![
+        (
+            "set then get-at(self) sees the buffered value",
+            None,
+            format!("set note x\nget note\ngetat {o} note"),
+            vec!["ok", "x", "x"],
+        ),
+        (
+            "set over a stored value: get-at(self) sees the new value, not the stored one",
+            Some(json!({"note":"old"})),
+            format!("getat {o} note\nset note new\ngetat {o} note"),
+            vec!["old", "ok", "new"],
+        ),
+        (
+            "set-at(self) then get-at(self) sees the buffered value",
+            None,
+            format!("setat {o} note x\ngetat {o} note\nget note"),
+            vec!["ok", "x", "x"],
+        ),
+        (
+            "remove-at(self) then get-at(self) is absent, a sibling is untouched",
+            Some(json!({"note":"old","keep":"1"})),
+            format!("rmat {o} note\ngetat {o} note\nget note\ngetat {o} keep"),
+            vec!["ok", "<none>", "<none>", "1"],
+        ),
+        (
+            "remove then get-at(self) is absent",
+            Some(json!({"note":"old","keep":"1"})),
+            format!("rm note\ngetat {o} note\nget note"),
+            vec!["ok", "<none>", "<none>"],
+        ),
+        (
+            "a name never written reads like the bound get: absent object",
+            None,
+            format!("get note\ngetat {o} note"),
+            vec!["<none>", "<none>"],
+        ),
+        (
+            "a name never written reads like the bound get: stored value",
+            Some(json!({"note":"stored"})),
+            format!("get note\ngetat {o} note"),
+            vec!["stored", "stored"],
+        ),
+        (
+            "a different path reads the store, whatever the bound buffer holds",
+            Some(json!({"note":"mine"})),
+            format!("set note bound\ngetat {other} note\ngetat {o}/kid note\nget note"),
+            vec!["ok", "theirs", "<none>", "bound"],
+        ),
+        (
+            "a foreign write is read back from the foreign path, the bound value is untouched",
+            Some(json!({"note":"mine"})),
+            format!("setat {other} note y\nget note\ngetat {other} note\ngetat {o} note"),
+            vec!["ok", "mine", "y", "mine"],
+        ),
+    ]
+}
+
+/// Runs every `ga_cases` case through `run` and returns the mismatches, so one failing case does not hide the rest.
+async fn ga_check(fx: &Fx, n: &str, run: &GaRun<'_>) -> Vec<String> {
+    let mut bad = Vec::new();
+    let other = fx.p("ga-other");
+    fx.seed(&other, json!({"note":"theirs"})).await;
+    for i in 0..ga_cases("", "").len() {
+        let o = fx.p(&format!("ga{i}"));
+        let (label, seed, ops, want) = ga_cases(&o, &other).swap_remove(i);
+        if let Some(m) = seed {
+            fx.seed(&o, m).await;
+        }
+        let got = run(&o, &ops);
+        if got != want {
+            bad.push(format!("[{n}] {label}: wanted {want:?}, got {got:?}"));
+        }
+    }
+    bad
+}
+
+/// An absent child under a parent holding an `inherit` value: the bound get and get-at(self) agree before the
+/// verb's own write makes the object exist (restact#539: no inherited value, no default) and after it.
+async fn ga_check_inherit(fx: &Fx, n: &str, run: &GaRun<'_>) -> Vec<String> {
+    let (parent, child) = (fx.p("gi"), fx.p("gi/kid"));
+    fx.seed(&parent, json!({"inh":"pv"})).await;
+    let got = run(&child, &format!("get inh\ngetat {child} inh\nset a 1\nget inh\ngetat {child} inh"));
+    let want = ["<none>", "<none>", "ok", "pv", "pv"];
+    if got == want {
+        Vec::new()
+    } else {
+        vec![format!("[{n}] inherit on an absent child, then after the verb's own set: wanted {want:?}, got {got:?}")]
+    }
+}
+
+fn ga_fail(mut bad: Vec<String>, tier: &str) {
+    bad.sort();
+    assert!(bad.is_empty(), "{tier}: get-at on the bound path disagrees with the bound view:\n{}", bad.join("\n"));
+}
+
+/// The host-implemented interpreter, both consistency levels: the same call path a guest reaches.
+async fn ga_native_get_at_on_the_bound_path_reads_the_buffer() {
+    let mut bad = Vec::new();
+    for atomic in [false, true] {
+        for b in backends() {
+            let n = format!("native {} atomic={atomic}", b.name);
+            let fx = Fx::new(b.store.clone(), atomic, None).await;
+            bad.extend(ga_check(&fx, &n, &|p, ops| fx.run("bob", "run", p, ops)).await);
+            bad.extend(ga_check_inherit(&fx, &n, &|p, ops| fx.run("bob", "run", p, ops)).await);
+        }
+    }
+    ga_fail(bad, "native");
+}
+
+/// ACL parity (C1): get-at(self) never exceeds what the bound get shows the caller. A caller who may write but not
+/// read gets the same answer from both, whatever it buffered; the owner reads its own buffered write through either.
+async fn ga_native_get_at_on_the_bound_path_keeps_the_callers_read_gate() {
+    const HIDDEN: &str = r#"{"read":["owner"],"write":["public"],"delete":["owner"]}"#;
+    let mut bad = Vec::new();
+    for atomic in [false, true] {
+        for b in backends() {
+            let n = format!("{} atomic={atomic}", b.name);
+            let fx = Fx::new(b.store.clone(), atomic, None).await;
+            let hidden = fx.p("ga-acl");
+            fx.seed_with_policy(&hidden, json!({"note":"secret"}), HIDDEN).await;
+            // Without the read grant both reads refuse the same way before anything is buffered.
+            let blind = fx.run("bob", "run", &hidden, &format!("get note\ngetat {hidden} note"));
+            if blind != ["<none>", "<none>"] {
+                bad.push(format!("[{n}] unbuffered, a non-reader: wanted [<none>, <none>], got {blind:?}"));
+            }
+            let ops = format!("set note x\nget note\ngetat {hidden} note");
+            let out = fx.run("bob", "run", &hidden, &ops);
+            if out[1] != out[2] {
+                bad.push(format!("[{n}] a non-reader sees get={:?} but get-at(self)={:?}", out[1], out[2]));
+            }
+            for leak in ["x", "secret"] {
+                if out[2] == leak {
+                    bad.push(format!("[{n}] a non-reader's get-at(self) returned {leak:?}: {out:?}"));
+                }
+            }
+            // Control: the owner reads its own buffered write through either (on a copy bob has not written to).
+            let mine = fx.p("ga-acl-owner");
+            fx.seed_with_policy(&mine, json!({"note":"secret"}), HIDDEN).await;
+            let out = fx.run("alice", "run", &mine, &format!("set note x\nget note\ngetat {mine} note"));
+            if out != ["ok", "x", "x"] {
+                bad.push(format!(
+                    "[{n}] the owner's buffered write through get-at(self): wanted [ok, x, x], got {out:?}"
+                ));
+            }
+        }
+    }
+    ga_fail(bad, "acl");
+}
+
+/// The JavaScript tier: `obj.getAt` by literal path and through `obj.path()`.
+async fn ga_js_get_at_on_the_bound_path_reads_the_buffer() {
+    let Some(runner) = have_runner() else { return };
+    let mut bad = Vec::new();
+    for atomic in [false, true] {
+        for b in backends() {
+            let n = format!("js {} atomic={atomic}", b.name);
+            let fx = Fx::new(b.store.clone(), atomic, Some(&runner)).await;
+            fx.deploy_script("{id}", "js", "text/javascript", GA_JS).await;
+            fx.deploy_script("{p}/{c}", "js", "text/javascript", GA_JS).await;
+            bad.extend(ga_check(&fx, &n, &|p, ops| fx.run("bob", "js", p, ops)).await);
+            bad.extend(ga_check_inherit(&fx, &n, &|p, ops| fx.run("bob", "js", p, ops)).await);
+            let o = fx.p("ga-self");
+            let got = fx.run(
+                "bob",
+                "js",
+                &o,
+                &format!("set note x\ngetself note\nsetat {o} k v\ngetself k\nrm note\ngetself note"),
+            );
+            if got != ["ok", "x", "ok", "v", "ok", "<none>"] {
+                bad.push(format!("[{n}] obj.getAt(obj.path(), ..) after buffered writes: got {got:?}"));
+            }
+        }
+    }
+    ga_fail(bad, "js");
+}
+
+/// The Python tier: `obj.get_at` by literal path and through `obj.path()`.
+async fn ga_py_get_at_on_the_bound_path_reads_the_buffer() {
+    let Some(py) = have_py_runner() else { return };
+    let mut bad = Vec::new();
+    for atomic in [false, true] {
+        for b in backends() {
+            let n = format!("py {} atomic={atomic}", b.name);
+            let fx = Fx::new(b.store.clone(), atomic, None).await;
+            crate::bootstrap::bootstrap_py_runner(&fx.st, &py);
+            fx.deploy_script("{id}", "py", "text/x-python", GA_PY).await;
+            fx.deploy_script("{p}/{c}", "py", "text/x-python", GA_PY).await;
+            bad.extend(ga_check(&fx, &n, &|p, ops| fx.run("bob", "py", p, ops)).await);
+            bad.extend(ga_check_inherit(&fx, &n, &|p, ops| fx.run("bob", "py", p, ops)).await);
+            let o = fx.p("ga-self");
+            let got = fx.run(
+                "bob",
+                "py",
+                &o,
+                &format!("set note x\ngetself note\nsetat {o} k v\ngetself k\nrm note\ngetself note"),
+            );
+            if got != ["ok", "x", "ok", "v", "ok", "<none>"] {
+                bad.push(format!("[{n}] obj.get_at(obj.path(), ..) after buffered writes: got {got:?}"));
+            }
+        }
+    }
+    ga_fail(bad, "py");
+}
+
+/// A compiled Wasm component reaching get-at through the WIT import.
+async fn ga_wasm_get_at_on_the_bound_path_reads_the_buffer() {
+    let Some(wasm) = have_probe() else { return };
+    let mut bad = Vec::new();
+    for atomic in [false, true] {
+        for b in backends() {
+            let n = format!("wasm {} atomic={atomic}", b.name);
+            let fx = Fx::for_probe(b.store.clone(), atomic).await;
+            fx.deploy_probe(&wasm, "wrun", "action", None).await;
+            fx.deploy_probe_on("{p}/{c}", &wasm, "wrun", "action", Some(PROBE_CHILD_PROPS)).await;
+            let run = |p: &str, ops: &str| fx.probe("bob", "wrun", VerbKind::Action, p, ops).expect("invoke");
+            bad.extend(ga_check(&fx, &n, &run).await);
+            bad.extend(ga_check_inherit(&fx, &n, &run).await);
+        }
+    }
+    ga_fail(bad, "wasm");
+}
+
+#[test]
+fn ga_get_at_on_the_bound_path_cases() {
+    crate::tests::test_support::run_isolated_async_cases!(
+        unpaused;
+        ga_native_get_at_on_the_bound_path_reads_the_buffer,
+        ga_native_get_at_on_the_bound_path_keeps_the_callers_read_gate,
+        ga_js_get_at_on_the_bound_path_reads_the_buffer,
+        ga_py_get_at_on_the_bound_path_reads_the_buffer,
+        ga_wasm_get_at_on_the_bound_path_reads_the_buffer,
+    );
+}
+
+// ---------------------------------------------------------------------------------------------
+// restactd#1273 and ADR-0061: get-at(self) is a fresh read for the names this call did not write, so a
+// compare-and-swap loop on obj.path() sees committed values
+// ---------------------------------------------------------------------------------------------
+
+/// A JavaScript verb for the compare-and-swap cells. `casinc n` is one read-modify-write of the bound object's
+/// `n` through `obj.path()`; `comp route|ops` composes `route` with `ops` (`;` is a newline).
+const CAS_JS: &str = r#"function invoke(i){
+  function R(f){ try { var v=f(); return (v===undefined||v===null)?"<none>":String(v); }
+    catch(e){ var p=String(e&&e.message).split("\x01"); return "ERR:"+(p[2]||"untagged"); } }
+  var out=[];
+  i.split("\n").forEach(function(l){
+    if(!l.trim()) return;
+    var w=l.split(" ");
+    out.push(R(function(){
+      switch(w[0]){
+        case "set": obj.set(w[1],w[2]); return "ok";
+        case "get": return obj.get(w[1]);
+        case "setat": obj.setAt(w[1],w[2],w[3]); return "ok";
+        case "getat": return obj.getAt(w[1],w[2]);
+        case "getself": return obj.getAt(obj.path(),w[1]);
+        case "casinc": {
+          var p=obj.path(), v=obj.getAt(p,w[1]);
+          var n=String(Number(v===null||v===undefined?0:v)+1);
+          obj.setAtIf(p,w[1],n,v===null||v===undefined?undefined:v);
+          return n;
+        }
+        case "comp": return compose(w[1],w.slice(2).join(" ").split(";").join("\n")).split("\n").join(",");
+      }
+      return "ERR:unknown";
+    }));
+  });
+  return out.join("\n");
+}"#;
+
+impl Fx {
+    /// Deploy [`CAS_JS`] as `<root>/{id}:cas`, composing any `:cas` (bob deploys, so it runs as its caller).
+    async fn deploy_cas_js(&self) {
+        let q = format!(
+            "verb={}/{{id}}:cas&kind=action&exec=public&object=allow&compose=allow&calls=*:cas&lang=text/javascript&wall_ms=30000",
+            self.root
+        );
+        let r = self.call("POST", &format!("modules?{q}"), Some(&self.bob), Some("text/javascript"), CAS_JS).await;
+        assert_eq!(r.status, StatusCode::CREATED, "deploy cas: {}", r.body);
+    }
+}
+
+/// Two compare-and-swap increments of the bound object in one call both land, and a foreign commit between the
+/// snapshot and the read is the value the swap compares against. Default level only: `set-at-if` is refused under
+/// atomic-invocation.
+async fn ga_js_cas_on_the_bound_path_reads_committed_values() {
+    let Some(runner) = have_runner() else { return };
+    let mut bad = Vec::new();
+    for b in backends() {
+        let n = format!("js {}", b.name);
+        let fx = Fx::new(b.store.clone(), false, Some(&runner)).await;
+        fx.deploy_cas_js().await;
+        let get = |p: &str| fx.stored(p).and_then(|m| m.get("n").cloned()).unwrap_or(Value::Null);
+
+        let o = fx.p("cas-two");
+        fx.seed(&o, json!({"n":"5"})).await;
+        let got = fx.run("bob", "cas", &o, "casinc n\ncasinc n\ngetself n");
+        if got != ["6", "7", "7"] || get(&o) != json!("7") {
+            bad.push(format!("[{n}] two increments on self: got {got:?}, stored {}", get(&o)));
+        }
+
+        // A name this call wrote answers from its buffer; the swap then compares against the store.
+        let o = fx.p("cas-after-set");
+        fx.seed(&o, json!({"n":"5"})).await;
+        let got = fx.run("bob", "cas", &o, "set w mine\ngetself w\ncasinc n\ngetself n");
+        if got != ["ok", "mine", "6", "6"] {
+            bad.push(format!("[{n}] a CAS beside a buffered write: got {got:?}"));
+        }
+
+        // A foreign commit after the snapshot: the read sees it, so the swap succeeds on its first try.
+        let o = fx.p("cas-raced");
+        fx.seed(&o, json!({"n":"5"})).await;
+        let ops = format!("{}\ncasinc n\ngetself n", fx.gate_line());
+        let (res, _) = fx.held_verb("bob", "cas", &o, &ops, || async { fx.seed(&o, json!({"n":"6"})).await }).await;
+        let got = res.unwrap_or_else(|e| panic!("held cas: {e:?}"));
+        if got != ["1", "7", "7"] || get(&o) != json!("7") {
+            bad.push(format!("[{n}] a CAS after a foreign commit: got {got:?}, stored {}", get(&o)));
+        }
+    }
+    ga_fail(bad, "js cas");
+}
+
+/// A foreign commit between the snapshot and get-at(self) is visible for a name this call did not write, at both
+/// consistency levels; a name it did write keeps the buffered value.
+async fn ga_js_get_at_on_the_bound_path_reads_foreign_commits() {
+    let Some(runner) = have_runner() else { return };
+    let mut bad = Vec::new();
+    for atomic in [false, true] {
+        for b in backends() {
+            let n = format!("js {} atomic={atomic}", b.name);
+            let fx = Fx::new(b.store.clone(), atomic, Some(&runner)).await;
+            fx.deploy_cas_js().await;
+            let o = fx.p("raced");
+            fx.seed(&o, json!({"n":"5","w":"old"})).await;
+            let ops = format!("set w mine\n{}\ngetself n\ngetself w\nget n", fx.gate_line());
+            let (res, _) = fx
+                .held_verb("bob", "cas", &o, &ops, || async { fx.seed(&o, json!({"n":"6","w":"foreign"})).await })
+                .await;
+            let got = res.unwrap_or_else(|e| panic!("held read: {e:?}"));
+            // `get` answers from the snapshot, which is what the bound view is; get-at(self) reads past it.
+            if got != ["ok", "1", "6", "mine", "5"] {
+                bad.push(format!("[{n}] get-at(self) after a foreign commit: got {got:?}"));
+            }
+        }
+    }
+    ga_fail(bad, "js foreign commit");
+}
+
+/// A composed child's committed write to the bound object is visible to the parent's get-at(self) for a name the
+/// parent did not write.
+async fn ga_js_get_at_on_the_bound_path_reads_a_composed_childs_commit() {
+    let Some(runner) = have_runner() else { return };
+    let mut bad = Vec::new();
+    for b in backends() {
+        let n = format!("js {}", b.name);
+        let fx = Fx::new(b.store.clone(), false, Some(&runner)).await;
+        fx.deploy_cas_js().await;
+        let (o, kid) = (fx.p("parent"), fx.p("kid"));
+        fx.seed(&o, json!({"n":"5","w":"old"})).await;
+        fx.seed(&kid, json!({"x":"1"})).await;
+        let ops =
+            format!("set w mine\ncomp {kid}:cas setat {o} n 9;setat {o} w theirs\ngetself n\ngetself w\ncasinc n");
+        let got = fx.run("bob", "cas", &o, &ops);
+        if got != ["ok", "ok,ok", "9", "mine", "10"] {
+            bad.push(format!("[{n}] a composed child's commit to the bound object: got {got:?}"));
+        }
+    }
+    ga_fail(bad, "js composed child");
+}
+
+/// An inheriting child reads its holder fresh through get-at(self): the holder's value changed by this call's own
+/// foreign write is the value read. Default level, where a foreign write commits at the call.
+async fn ga_native_get_at_on_the_bound_path_reads_a_changed_holder() {
+    let mut bad = Vec::new();
+    for b in backends() {
+        let n = format!("native {}", b.name);
+        let fx = Fx::new(b.store.clone(), false, None).await;
+        let (parent, child) = (fx.p("hold"), fx.p("hold/kid"));
+        fx.seed(&parent, json!({"inh":"pv"})).await;
+        fx.seed(&child, json!({"a":"1"})).await;
+        let got =
+            fx.run("bob", "run", &child, &format!("getat {child} inh\nsetat {parent} inh pv2\ngetat {child} inh"));
+        if got != ["pv", "ok", "pv2"] {
+            bad.push(format!("[{n}] get-at(self) of an inherited member after the holder changed: got {got:?}"));
+        }
+    }
+    ga_fail(bad, "native holder");
+}
+
+/// A `shared` name is the definition's state, not the bound object's, so get-at(self) reads it fresh even while
+/// this call is creating the object: another writer's commit after the snapshot is visible, at both levels.
+async fn ga_native_get_at_on_the_bound_path_reads_a_shared_name_fresh_on_a_new_object() {
+    let mut bad = Vec::new();
+    for atomic in [false, true] {
+        for b in backends() {
+            let n = format!("native {} atomic={atomic}", b.name);
+            let fx = Fx::new(b.store.clone(), atomic, None).await;
+            let (o, other) = (fx.p("sh-new"), fx.p("sh-other"));
+            fx.seed(&other, json!({"a":"1"})).await;
+            let ops = format!("{}\ngetat {o} cnt\nget cnt", fx.gate_line());
+            let (res, _) = fx
+                .held("bob", &o, &ops, || async { assert_eq!(fx.run("bob", "run", &other, "set cnt 7"), ["ok"]) })
+                .await;
+            let got = res.unwrap_or_else(|e| panic!("held read: {e:?}"));
+            // `get` answers from the snapshot, which is what the bound view is; get-at(self) reads past it.
+            if got != ["1", "7", "<none>"] {
+                bad.push(format!(
+                    "[{n}] get-at(self) of a shared name on an absent object, after a commit: got {got:?}"
+                ));
+            }
+        }
+    }
+    ga_fail(bad, "native shared");
+}
+
+#[test]
+fn ga_get_at_on_the_bound_path_is_fresh_cases() {
+    crate::tests::test_support::run_isolated_async_cases!(
+        unpaused;
+        ga_js_cas_on_the_bound_path_reads_committed_values,
+        ga_js_get_at_on_the_bound_path_reads_foreign_commits,
+        ga_js_get_at_on_the_bound_path_reads_a_composed_childs_commit,
+        ga_native_get_at_on_the_bound_path_reads_a_changed_holder,
+        ga_native_get_at_on_the_bound_path_reads_a_shared_name_fresh_on_a_new_object,
+    );
+}
+
+const HELD_NAMES: usize = 1024;
+const HELD_BYTES: usize = 1024 * 1024;
+
+/// `<op> r0` to `<op> r<n-1>`, one per line.
+fn removals(op: &str, n: usize) -> String {
+    (0..n).map(|i| format!("{op} r{i}")).collect::<Vec<_>>().join("\n")
+}
+
+/// The names one invocation removes are held until it commits, so they are bounded per object by the
+/// object's own property limit. A name already held costs nothing, `set` is not affected, and the
+/// removals taken before the refusal still commit.
+#[tokio::test(flavor = "multi_thread")]
+async fn removed_names_held_for_one_object_are_bounded_by_the_property_limit() {
+    for b in backends() {
+        let n = b.name;
+        let fx = Fx::new(b.store.clone(), false, None).await;
+        let o = fx.p("held-count");
+        fx.seed_raw(&o, json!({"keep":"1","r0":"1","r1023":"1","last":"1","once":"1","locked":"1"}));
+        let out = fx.run(
+            "bob",
+            "run",
+            &o,
+            &format!("{}\nrm last\nrm r0\nset late 1\nrm late\nrm locked\nrm once", removals("rm", HELD_NAMES)),
+        );
+        assert!(out[..HELD_NAMES].iter().all(|l| l == "ok"), "[{n}] the object's own number of names fits");
+        assert_eq!(code(&out[HELD_NAMES]), "object-too-large", "[{n}] {}", out[HELD_NAMES]);
+        assert_eq!(out[HELD_NAMES + 1], "ok", "[{n}] a name already held");
+        assert_eq!(out[HELD_NAMES + 2], "ok", "[{n}] a set is not a removal");
+        assert_eq!(code(&out[HELD_NAMES + 3]), "object-too-large", "[{n}] a set name counts once removed");
+        assert_eq!(code(&out[HELD_NAMES + 4]), "forbidden", "[{n}] authority is decided before the bound");
+        assert_eq!(code(&out[HELD_NAMES + 5]), "property-final", "[{n}] and so is final");
+        let m = fx.stored(&o).expect("stored");
+        assert!(!m.contains_key("r0") && !m.contains_key("r1023"), "[{n}] the admitted removals committed");
+        assert!(["keep", "last", "late"].iter().all(|k| m.contains_key(*k)), "[{n}] a refused removal removes nothing");
+    }
+}
+
+/// Names a call sets and leaves set are not removals, so they use none of the bound.
+#[tokio::test(flavor = "multi_thread")]
+async fn names_left_set_do_not_use_the_removal_bound() {
+    for b in backends() {
+        let n = b.name;
+        let fx = Fx::new(b.store.clone(), false, None).await;
+        let o = fx.p("held-mixed");
+        fx.seed(&o, json!({"a":"1"})).await;
+        let sets = (0..600).map(|i| format!("set s{i} 1")).collect::<Vec<_>>().join("\n");
+        let out = fx.run("bob", "run", &o, &format!("{sets}\n{}", removals("rm", 600)));
+        assert!(out.iter().all(|l| l == "ok"), "[{n}] {:?}", out.iter().find(|l| *l != "ok"));
+        assert!(fx.stored(&o).expect("stored").contains_key("s599"), "[{n}]");
+    }
+}
+
+/// A removal that is not held leaves a pending create as it was: in view while a property is set, and
+/// not created once none is.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_unstorable_removal_leaves_a_pending_create_as_it_was() {
+    for b in backends() {
+        let n = b.name;
+        let fx = Fx::new(b.store.clone(), false, None).await;
+        let o = fx.p("held-free");
+        let long = "x".repeat(HELD_BYTES + 1);
+        let out = fx.run("bob", "run", &o, &format!("rm {long}\nset n 1\nrm {long}\nrm n\nrm {long}"));
+        assert_eq!(code(&out[0]), "not-found", "[{n}]");
+        assert_eq!(&out[1..4], ["ok", "ok", "ok"], "[{n}]");
+        assert_eq!(code(&out[4]), "not-found", "[{n}]");
+        assert!(fx.stored(&o).is_none(), "[{n}] no object was created");
+    }
+}
+
+/// A shared name is declared, so its removals are finite already and do not use the object's bound.
+#[tokio::test(flavor = "multi_thread")]
+async fn removed_names_of_shared_state_are_counted_apart_from_the_object() {
+    for b in backends() {
+        let n = b.name;
+        let fx = Fx::new(b.store.clone(), false, None).await;
+        let o = fx.p("held-shared");
+        fx.seed(&o, json!({"a":"1"})).await;
+        fx.run("bob", "run", &o, "set cnt 5");
+        let out = fx.run("bob", "run", &o, &format!("{}\nrm over\nrm cnt", removals("rm", HELD_NAMES)));
+        assert_eq!(code(&out[HELD_NAMES]), "object-too-large", "[{n}]");
+        assert_eq!(out[HELD_NAMES + 1], "ok", "[{n}]");
+        assert_eq!(fx.run("bob", "run", &o, "get cnt"), ["<none>"], "[{n}]");
+    }
+}
+
+/// A buffered foreign removal has the bound per foreign object.
+#[tokio::test(flavor = "multi_thread")]
+async fn atomic_removed_names_held_for_a_foreign_object_are_bounded() {
+    for b in backends() {
+        let n = b.name;
+        let fx = Fx::new(b.store.clone(), true, None).await;
+        let (home, p, q) = (fx.p("held-home"), fx.p("held-far"), fx.p("held-far2"));
+        for o in [&home, &p, &q] {
+            fx.seed(o, json!({"r0":"1","last":"1"})).await;
+        }
+        let ops = format!("{}\nrmat {p} last\nrmat {q} last", removals(&format!("rmat {p}"), HELD_NAMES));
+        let out = fx.run("bob", "run", &home, &ops);
+        assert!(out[..HELD_NAMES].iter().all(|l| l == "ok"), "[{n}]");
+        assert_eq!(code(&out[HELD_NAMES]), "object-too-large", "[{n}]");
+        assert_eq!(out[HELD_NAMES + 1], "ok", "[{n}] another object has its own bound");
+        let m = fx.stored(&p).expect("stored");
+        assert!(!m.contains_key("r0") && m.contains_key("last"), "[{n}]");
+        assert!(!fx.stored(&q).expect("stored").contains_key("last"), "[{n}]");
+    }
+}
+
+/// The names' text is bounded too. A name too long for any object to hold is not kept: its removal
+/// succeeds, has no effect and leaves the whole bound to the others.
+#[tokio::test(flavor = "multi_thread")]
+async fn removed_name_text_is_bounded_and_an_unstorable_name_is_not_held() {
+    for atomic in [false, true] {
+        for b in backends() {
+            let n = format!("{} atomic={atomic}", b.name);
+            let fx = Fx::new(b.store.clone(), atomic, None).await;
+            let (o, far) = (fx.p("held-text"), fx.p("held-text-far"));
+            fx.seed(&o, json!({"a":"1"})).await;
+            fx.seed(&far, json!({"a":"1"})).await;
+            for op in if atomic { vec!["rm".to_string(), format!("rmat {far}")] } else { vec!["rm".to_string()] } {
+                let long = |c: &str, len: usize| format!("{op} {}", c.repeat(len));
+                let ops = [
+                    long("x", HELD_BYTES + 1),
+                    long("y", HELD_BYTES + 1),
+                    long("z", HELD_BYTES - 1),
+                    format!("{op} a"),
+                    format!("{op} b"),
+                ]
+                .join("\n");
+                let out = fx.run("bob", "run", &o, &ops);
+                assert_eq!(&out[..4], ["ok", "ok", "ok", "ok"], "[{n}] {op}");
+                assert_eq!(code(&out[4]), "object-too-large", "[{n}] {op}");
+                assert!(out[4].len() < 300, "[{n}] the refusal does not quote the name");
+            }
+            assert!(!fx.stored(&o).expect("stored").contains_key("a"), "[{n}]");
+        }
     }
 }

@@ -146,9 +146,10 @@ pub(crate) fn parse(src: &str) -> Result<CronExpr, CronError> {
         return Err(CronError::DomAndDow);
     }
     if expr.dom_restricted {
-        let fits = MONTH_MAX_DAYS.iter().zip(1u32..).any(|(&max, m)| {
-            expr.months >> m & 1 == 1 && (expr.dom & (u32::MAX >> (31 - max)) & !1) != 0
-        });
+        let fits = MONTH_MAX_DAYS
+            .iter()
+            .zip(1u32..)
+            .any(|(&max, m)| expr.months >> m & 1 == 1 && (expr.dom & (u32::MAX >> (31 - max)) & !1) != 0);
         if !fits {
             return Err(CronError::NeverFires);
         }

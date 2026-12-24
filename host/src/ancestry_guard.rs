@@ -1,9 +1,9 @@
 //! The ancestor-creation guard's shared vocabulary (restact#292): the switch, the origin of a
 //! creating write, the operator-exemption signal and the one refusal text. The decision
-//! itself is `ExecCtx::admit_creation` (`wasm_exec/ancestry.rs`).
+//! itself is `ExecCtx::guard_creation` (`wasm_exec/ancestry.rs`).
 
-use axum::http::HeaderMap;
 use crate::store::AttrsExt;
+use axum::http::HeaderMap;
 
 use crate::app_state::AppState;
 use crate::auth::Principal;
@@ -68,7 +68,7 @@ impl AncestryGuard {
 /// a verb frame carries none, and nothing derives one for it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CreateOrigin {
-    /// The server's own write for a request (a data-plane write, a deploy or auto-create).
+    /// The server's own write for a request (a data-plane write or a deploy).
     /// `operator_exempt` is decided once, at the edge, by [`operator_origin`]; `signal_absent`
     /// records that the caller is an operator but sent no signal, for the operator log.
     Request { operator_exempt: bool, signal_absent: bool },

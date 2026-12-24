@@ -20,14 +20,293 @@ const FORWARD: &[&str] = &[
     "RESTACT_TEST_REQUIRE_PG",
     "RESTACT_JS_RUNNER_WASM",
     "RESTACT_PY_RUNNER_WASM",
-    "RESTACT_DEMO_WASM",
-    "RESTACT_RENDER_WASM",
-    "RESTACT_RENDER_PDF_WASM",
     "RESTACT_REQUIRE_JS",
     "RESTACT_REQUIRE_PY",
     "RESTACT_REQUIRE_DEMO",
     "RESTACT_REQUIRE_SDK",
 ];
+
+/// Registers an action at `route` on a stub worker's parent: it resolves a call before it spawns a worker, so
+/// the stubbed reply is reached only for a route it holds.
+pub(crate) fn register_stub_route(inner: &crate::wasm_exec::WasmtimeExecutor, route: &str) {
+    let spec = crate::wasm_exec::NativeVerbSpec::new(
+        crate::wasm_exec::VerbKind::Action,
+        crate::policy::Policy::default_for("stub"),
+    );
+    inner.register_native_verb(route, spec, Arc::new(|_| Ok(Vec::new())));
+}
+
+/// Declares `members` on every object `route` binds, readable only by `read` (a stub verb carries the declaration).
+pub(crate) fn declare_members(
+    exec: &crate::wasm_exec::WasmtimeExecutor,
+    route: &str,
+    members: &[&str],
+    read: Vec<crate::policy::Subject>,
+) {
+    declare(exec, route, members, read, false, None);
+}
+
+/// [`declare_members`] for members an object takes from its ancestors, else from `default`.
+pub(crate) fn declare_inherited(
+    exec: &crate::wasm_exec::WasmtimeExecutor,
+    route: &str,
+    members: &[&str],
+    read: crate::policy::Subject,
+    default: Option<&str>,
+) {
+    declare(exec, route, members, vec![read], true, default);
+}
+
+fn declare(
+    exec: &crate::wasm_exec::WasmtimeExecutor,
+    route: &str,
+    members: &[&str],
+    read: Vec<crate::policy::Subject>,
+    inherit: bool,
+    default: Option<&str>,
+) {
+    let mut spec = crate::wasm_exec::NativeVerbSpec::new(
+        crate::wasm_exec::VerbKind::Action,
+        crate::policy::Policy::default_for("alice"),
+    );
+    spec.data_properties = members
+        .iter()
+        .map(|name| crate::policy::PropertyDef {
+            name: name.to_string(),
+            scope: crate::policy::PropScope::Instance,
+            final_: false,
+            ty: None,
+            default: default.map(serde_json::Value::from),
+            inherit,
+            acl: crate::policy::PropAcl { read: read.clone(), write: vec![crate::policy::Subject::Owner] },
+        })
+        .collect();
+    exec.register_native_verb(route, spec, Arc::new(|_| Ok(Vec::new())));
+}
+
+/// Runs `f` and returns its result with every log event it raised, as `(target, message)`.
+pub(crate) fn logged<T>(f: impl FnOnce() -> T) -> (T, Vec<(String, String)>) {
+    use tracing_subscriber::layer::SubscriberExt as _;
+    crate::telemetry::test_capture::keep_callsite_registry_in_many_mode();
+    let layer = crate::telemetry::test_capture::CaptureLayer::new();
+    let out = tracing::subscriber::with_default(tracing_subscriber::registry().with(layer.clone()), || {
+        tracing::callsite::rebuild_interest_cache();
+        f()
+    });
+    let events =
+        layer.events().into_iter().map(|e| (e.target, e.fields.get("message").cloned().unwrap_or_default())).collect();
+    (out, events)
+}
+
+/// The request that writes a secrets-mount value. Tests whose subject is not the write door use this or [`seal`], so
+/// a change of door is one edit. `path` is the object path, with or without `/act/`; no token sends it anonymously.
+pub(crate) fn seal_request(token: Option<&str>, path: &str, value: &str) -> axum::http::Request<axum::body::Body> {
+    let path = path.strip_prefix("/act/").unwrap_or(path);
+    let mut req = axum::http::Request::builder()
+        .method("POST")
+        .uri(format!("/act/{path}:seal"))
+        .header(axum::http::header::CONTENT_TYPE, "application/json");
+    if let Some(token) = token {
+        req = req.header(axum::http::header::AUTHORIZATION, format!("Bearer {token}"));
+    }
+    req.body(axum::body::Body::from(serde_json::json!({ "value": value }).to_string())).expect("seal request")
+}
+
+/// Writes a secrets-mount value over HTTP. Assert only on success or the refusal status and on what the body must
+/// not contain: a success status, `ETag` and `Location` depend on the door.
+pub(crate) async fn seal(
+    app: &Arc<crate::AppState>,
+    token: Option<&str>,
+    path: &str,
+    value: &str,
+) -> (axum::http::StatusCode, String) {
+    let router = crate::build_router(app.clone(), Vec::new());
+    let resp = tower::ServiceExt::oneshot(router, seal_request(token, path, value)).await.expect("router");
+    let status = resp.status();
+    let body = axum::body::to_bytes(resp.into_body(), usize::MAX).await.expect("body");
+    (status, String::from_utf8_lossy(&body).into_owned())
+}
+
+/// Writes a secrets-mount value through the executor. The `Ok` flag says the slot was created.
+pub(crate) fn seal_core<E: crate::executors::Executor + ?Sized>(
+    exec: &E,
+    who: &crate::auth::Principal,
+    path: &str,
+    value: &[u8],
+) -> Result<bool, crate::wasm_exec::InvokeError> {
+    crate::executors::Executor::secret_seal(
+        exec,
+        path,
+        who,
+        zeroize::Zeroizing::new(value.to_vec()),
+        None,
+        crate::ancestry_guard::CreateOrigin::REQUEST,
+    )
+    .map(|sealed| sealed.created)
+}
+
+type IsolatedCase = (&'static str, fn() -> std::pin::Pin<Box<dyn std::future::Future<Output = ()>>>);
+
+/// A case's panic payload as text.
+fn panic_text(p: &(dyn std::any::Any + Send)) -> String {
+    p.downcast_ref::<&str>()
+        .map(|s| (*s).to_string())
+        .or_else(|| p.downcast_ref::<String>().cloned())
+        .unwrap_or_else(|| "(non-string panic)".to_string())
+}
+
+fn report_failures(total: usize, failed: Vec<(&'static str, String)>) {
+    if failed.is_empty() {
+        return;
+    }
+    let mut msg = format!("{} of {total} cases failed:\n", failed.len());
+    for (name, why) in &failed {
+        msg.push_str(&format!("  - {name}: {why}\n"));
+    }
+    panic!("{msg}");
+}
+
+/// Runs every case in order, each on a fresh thread named after it, so no thread-local counter, override or armed
+/// seam one case leaves behind reaches the next; process-wide state (environment, statics) still carries over
+/// from case to case. Fails once at the end naming each case that panicked, instead of stopping at the first and
+/// hiding the rest. Use `run_cases!`.
+pub(crate) fn run_each(cases: &[(&'static str, fn())]) {
+    let mut failed = Vec::new();
+    for (name, case) in cases {
+        let case = *case;
+        let joined =
+            std::thread::Builder::new().name((*name).to_string()).spawn(case).expect("a thread for the case").join();
+        if let Err(p) = joined {
+            failed.push((*name, panic_text(&*p)));
+        }
+    }
+    report_failures(cases.len(), failed);
+}
+
+pub(crate) type LocalCase<'a> = std::pin::Pin<Box<dyn std::future::Future<Output = ()> + 'a>>;
+
+/// The async twin of [`run_each`] for a multi-thread runtime, where a task hops threads and thread-locals mean nothing: the
+/// cases run one after another in the caller's runtime and task. A case that needs a runtime of its own uses
+/// `run_isolated_async_cases!`. Use `run_async_cases!`.
+pub(crate) async fn run_each_async(cases: Vec<(&'static str, LocalCase<'_>)>) {
+    let total = cases.len();
+    let mut failed = Vec::new();
+    for (name, mut case) in cases {
+        let outcome = std::future::poll_fn(|cx| {
+            match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| case.as_mut().poll(cx))) {
+                Ok(std::task::Poll::Pending) => std::task::Poll::Pending,
+                Ok(std::task::Poll::Ready(())) => std::task::Poll::Ready(Ok(())),
+                Err(p) => std::task::Poll::Ready(Err(p)),
+            }
+        })
+        .await;
+        if let Err(p) = outcome {
+            failed.push((name, panic_text(&*p)));
+        }
+    }
+    report_failures(total, failed);
+}
+
+/// `run_cases!(a, b, c)`: calls each `fn a()` in order and reports every one that panics, by name.
+macro_rules! run_cases {
+    ($($f:path),+ $(,)?) => {
+        $crate::tests::test_support::run_each(&[$((stringify!($f), (|| $f()) as fn())),+])
+    };
+}
+pub(crate) use run_cases;
+
+/// `run_async_cases!(a, b, c)`: awaits each `async fn a()` in order and reports every one that panics, by name.
+macro_rules! run_async_cases {
+    ($($f:path),+ $(,)?) => {
+        $crate::tests::test_support::run_each_async(vec![$((
+            stringify!($f),
+            ::std::boxed::Box::pin($f()) as ::std::pin::Pin<::std::boxed::Box<dyn ::std::future::Future<Output = ()> + '_>>,
+        )),+])
+        .await
+    };
+}
+pub(crate) use run_async_cases;
+
+/// Runs each case on its own thread, on a fresh current-thread runtime (clock paused when `start_paused`), so no
+/// case sees a sibling's timers, paused-clock advances or spawned tasks, and reports every failing case by name.
+/// For cases whose invariants assume a runtime of their own. Use `run_isolated_async_cases!`.
+pub(crate) fn run_each_isolated(start_paused: bool, cases: &[IsolatedCase]) {
+    let mut failed = Vec::new();
+    for (name, case) in cases {
+        let case = *case;
+        let joined = std::thread::Builder::new()
+            .name((*name).to_string())
+            .spawn(move || {
+                let rt = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .start_paused(start_paused)
+                    .build()
+                    .expect("a test runtime");
+                rt.block_on(case());
+            })
+            .expect("a thread for the case")
+            .join();
+        if let Err(p) = joined {
+            failed.push((*name, panic_text(&*p)));
+        }
+    }
+    report_failures(cases.len(), failed);
+}
+
+/// `run_isolated_async_cases!(paused; a, b)` (or `unpaused`): each `async fn` on its own runtime, by name on failure.
+macro_rules! run_isolated_async_cases {
+    (paused; $($f:path),+ $(,)?) => { $crate::tests::test_support::run_isolated_async_cases!(@ true; $($f),+) };
+    (unpaused; $($f:path),+ $(,)?) => { $crate::tests::test_support::run_isolated_async_cases!(@ false; $($f),+) };
+    (@ $paused:literal; $($f:path),+) => {
+        $crate::tests::test_support::run_each_isolated($paused, &[$((
+            stringify!($f),
+            (|| ::std::boxed::Box::pin($f()) as ::std::pin::Pin<::std::boxed::Box<dyn ::std::future::Future<Output = ()>>>) as fn() -> ::std::pin::Pin<::std::boxed::Box<dyn ::std::future::Future<Output = ()>>>,
+        )),+])
+    };
+}
+pub(crate) use run_isolated_async_cases;
+
+/// Seed the repository bundles `rels` (paths under the repository root) the way boot does: plan every manifest, then
+/// apply (ADR-0193). A refused plan or a failed required entry panics; an optional entry that does not apply only warns,
+/// so a caller asserts the state it needs afterwards.
+pub(crate) fn seed_bundles(st: &crate::AppState, rels: &[&str]) {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
+    let dirs: Vec<std::path::PathBuf> = rels.iter().map(|r| root.join(r)).collect();
+    let plan =
+        crate::seed::plan(&crate::write_rules::WriteRules::from_state(st), &dirs).expect("the seed plan is accepted");
+    crate::seed::apply(st, &plan).expect("the seed applies");
+}
+
+/// Seed only the playground's example scripts: the manifest entries of `examples/restact-seed.json` that name
+/// `playground/examples/*`, with their files, in a scratch bundle. The scripting-tier tests need these six verbs, not the
+/// demo and renderer components the whole `examples` bundle adds (each a compile).
+pub(crate) fn seed_playground_scripts(st: &crate::AppState) {
+    const PREFIX: &str = "playground/examples/";
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../examples");
+    let manifest: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(root.join("restact-seed.json")).expect("the examples manifest reads"))
+            .expect("the examples manifest parses");
+    let entries: Vec<serde_json::Value> = manifest["entries"]
+        .as_array()
+        .expect("entries")
+        .iter()
+        .filter(|e| e["module"].as_str().is_some_and(|m| m.starts_with(PREFIX)))
+        .cloned()
+        .collect();
+    assert!(!entries.is_empty(), "the examples manifest names no playground script");
+    let dir = tempfile::tempdir().expect("scratch bundle");
+    for e in &entries {
+        let module = e["module"].as_str().expect("module");
+        std::fs::create_dir_all(dir.path().join(PREFIX)).expect("scratch dir");
+        std::fs::copy(root.join(module), dir.path().join(module)).expect("copy the script");
+    }
+    let scratch = serde_json::json!({ "restact_seed": 1, "entries": entries });
+    std::fs::write(dir.path().join("restact-seed.json"), serde_json::to_vec(&scratch).expect("serialize"))
+        .expect("write the manifest");
+    let plan = crate::seed::plan(&crate::write_rules::WriteRules::from_state(st), &[dir.path().to_path_buf()])
+        .expect("the seed plan is accepted");
+    crate::seed::apply(st, &plan).expect("the seed applies");
+}
 
 /// A port that refuses connections and stays reserved while the guard lives: one socket that is
 /// bound but never `listen()`ed, so on Linux the kernel answers a connect with RST and no bind (std or
@@ -63,39 +342,77 @@ impl ClosedPort {
     }
 }
 
-/// Has whatever listened on `addr` let go of it, within `within`? A rebind alone can't tell
-/// (restact#1093): the lib tests run in one process, so another test's bound-but-unlistened
-/// socket (a [`ClosedPort`], or a connect's ephemeral source port) may hold a freed port, and
-/// the rebind then fails with AddrInUse though nothing listens. So a successful bind or a refused
-/// connect both count as released. The connect probe runs at most once: if it is accepted,
-/// something listens there and retrying can't change that, while each further probe could use up
-/// another test's one-shot listener that took the port (restact#1033). Only a bind is retried.
-pub(crate) fn port_released(addr: SocketAddr, within: std::time::Duration) -> bool {
-    let deadline = std::time::Instant::now() + within;
-    let mut probed = false;
-    loop {
-        match std::net::TcpListener::bind(addr) {
-            Ok(_) => return true,
-            Err(e) if e.kind() == std::io::ErrorKind::AddrInUse && !probed => {
-                probed = true;
-                match std::net::TcpStream::connect_timeout(&addr, std::time::Duration::from_millis(200)) {
-                    Err(e) if e.kind() == std::io::ErrorKind::ConnectionRefused => return true,
-                    Ok(_) => return false,
-                    Err(_) => {}
-                }
+/// One listening socket, followed by its inode: once it closes, its port may still be held by a child process's copy
+/// until its `exec` (restactd#2326) or by another test's socket (restact#1093), so the port alone says too little.
+pub(crate) struct ListeningSocket {
+    addr: SocketAddr,
+    inode: Option<String>,
+}
+
+impl ListeningSocket {
+    pub(crate) fn of(listener: &std::net::TcpListener) -> Self {
+        Self { addr: listener.local_addr().expect("addr"), inode: socket_inode(listener) }
+    }
+
+    /// Has the socket stopped listening, within `within`? With an inode nothing is dialled, so another test's one-shot
+    /// listener is not used up (restact#1033); without `/proc` one refused connect counts as released.
+    pub(crate) fn released(&self, within: std::time::Duration) -> bool {
+        let deadline = std::time::Instant::now() + within;
+        let mut absent = 0;
+        let mut probed = false;
+        loop {
+            if std::net::TcpListener::bind(self.addr).is_ok() {
+                return true;
             }
-            Err(_) => {}
+            match &self.inode {
+                // A table read while other sockets come and go can miss a row, so one absence is not enough.
+                Some(inode) if inode_listens(inode) => absent = 0,
+                Some(_) => absent += 1,
+                None if !probed => {
+                    probed = true;
+                    let probe = std::net::TcpStream::connect_timeout(&self.addr, std::time::Duration::from_millis(200));
+                    if probe.is_err_and(|e| e.kind() == std::io::ErrorKind::ConnectionRefused) {
+                        return true;
+                    }
+                }
+                None => {}
+            }
+            if absent >= 2 {
+                return true;
+            }
+            if std::time::Instant::now() >= deadline {
+                return false;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
         }
-        if std::time::Instant::now() >= deadline {
-            return false;
-        }
-        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+
+    /// Panic unless the socket is released within 5 s.
+    pub(crate) fn assert_released(&self) {
+        assert!(
+            self.released(std::time::Duration::from_secs(5)),
+            "the port is free after Drop: the server's own socket still listens on {}",
+            self.addr
+        );
     }
 }
 
-/// Panic unless the port at `addr` is released within 5 s ([`port_released`]).
-pub(crate) fn assert_port_released(addr: SocketAddr) {
-    assert!(port_released(addr, std::time::Duration::from_secs(5)), "the port is free after Drop: {addr} is still listened on");
+/// The inode in `/proc/self/fd/<n>` (`socket:[<inode>]`), or `None` where there is no such link.
+fn socket_inode(listener: &std::net::TcpListener) -> Option<String> {
+    use std::os::fd::AsRawFd as _;
+    let link = std::fs::read_link(format!("/proc/self/fd/{}", listener.as_raw_fd())).ok()?;
+    Some(link.to_str()?.strip_prefix("socket:[")?.strip_suffix(']')?.to_string())
+}
+
+/// Does a socket with this inode listen, by the kernel's table (state `0A` in field 3, the inode in field 9)? An
+/// unreadable IPv4 table counts as listening, so it can't hide a leak; the IPv6 one is missing where IPv6 is off.
+fn inode_listens(inode: &str) -> bool {
+    let Ok(v4) = std::fs::read_to_string("/proc/net/tcp") else { return true };
+    let v6 = std::fs::read_to_string("/proc/net/tcp6").unwrap_or_default();
+    v4.lines().chain(v6.lines()).any(|row| {
+        let fields: Vec<&str> = row.split_whitespace().collect();
+        fields.get(3) == Some(&"0A") && fields.get(9) == Some(&inode)
+    })
 }
 
 /// The core of every one-shot loopback test server (restact#1054): the egress, LLM, wasm_exec and
@@ -142,18 +459,18 @@ impl LoopbackServer {
     /// Bind `bind_spec` (e.g. `localhost:0`, `127.0.0.2:0`) and run `serve` on its own thread.
     pub(crate) fn start(bind_spec: &str, serve: impl FnOnce(Incoming) + Send + 'static) -> Self {
         use std::net::ToSocketAddrs as _;
-        let bind_to = bind_spec
-            .to_socket_addrs()
-            .expect("resolve the bind address")
-            .next()
-            .expect("at least one address");
+        let bind_to =
+            bind_spec.to_socket_addrs().expect("resolve the bind address").next().expect("at least one address");
         let listener = std::net::TcpListener::bind(bind_to).expect("bind a loopback listener");
         Self::from_listener(listener, serve)
     }
 
     /// Run `serve` on an already-bound listener, so a caller that must pick the port itself (see
     /// [`bind_same_port_pair`]) holds it from the moment it is chosen.
-    pub(crate) fn from_listener(listener: std::net::TcpListener, serve: impl FnOnce(Incoming) + Send + 'static) -> Self {
+    pub(crate) fn from_listener(
+        listener: std::net::TcpListener,
+        serve: impl FnOnce(Incoming) + Send + 'static,
+    ) -> Self {
         let addr = listener.local_addr().expect("addr");
         let keep_bound = listener.try_clone().expect("clone the listening socket");
         let stop = Arc::new(AtomicBool::new(false));
@@ -163,10 +480,132 @@ impl LoopbackServer {
     }
 }
 
+/// A one-shot TLS origin on loopback, serving a self-signed certificate for
+/// `cert_name`. The point is the NAME: the host verifies the certificate
+/// against the connector's DECLARED host, so a certificate for anything else
+/// must be rejected — the argument part 3 could only make in prose.
+///
+/// Its bind, keep-bound, stop and wake-up core is `test_support::LoopbackServer`
+/// (restact#1033, restact#1054).
+pub(crate) struct TlsListener {
+    server: LoopbackServer,
+    /// The serving thread's report on the one connection (restact#1045).
+    saw: std::sync::mpsc::Receiver<TlsSaw>,
+}
+
+impl std::ops::Deref for TlsListener {
+    type Target = LoopbackServer;
+    fn deref(&self) -> &Self::Target {
+        &self.server
+    }
+}
+
+/// What the TLS server saw of its one connection. A refused, misrouted, reset or plaintext
+/// connection never yields a parsed ClientHello, so `sni.is_some()` proves a TLS client
+/// really began a handshake with this listener.
+#[derive(Debug, Default)]
+pub(crate) struct TlsSaw {
+    /// A complete ClientHello was parsed.
+    pub(crate) client_hello: bool,
+    /// Its server_name (SNI), if it carried one.
+    pub(crate) sni: Option<String>,
+    /// The handshake finished and the request was read.
+    pub(crate) completed: bool,
+}
+
+impl TlsListener {
+    /// The serving thread's report. Bounded, so a dial that never reaches the listener fails
+    /// the test instead of hanging it: no report in time reads as "saw nothing".
+    pub(crate) fn server_saw(&self) -> TlsSaw {
+        self.saw.recv_timeout(std::time::Duration::from_secs(5)).unwrap_or_default()
+    }
+
+    pub(crate) fn start(cert_name: &str) -> Self {
+        use std::io::{Read, Write};
+        let cert = rcgen::generate_simple_self_signed(vec![cert_name.to_string()]).expect("self-signed certificate");
+        let der = cert.cert.der().to_vec();
+        let key = cert.signing_key.serialize_der();
+        // ring stays the provider (ADR-0133 decision 3); rustls 0.23.48 deprecates it for lacking post-quantum key exchange (restactd#1993).
+        #[allow(deprecated)]
+        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let cfg = rustls::ServerConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
+            .expect("protocol versions")
+            .with_no_client_auth()
+            .with_single_cert(
+                vec![rustls::pki_types::CertificateDer::from(der)],
+                rustls::pki_types::PrivateKeyDer::try_from(key).expect("key"),
+            )
+            .expect("server config");
+        let cfg = Arc::new(cfg);
+        let (tx, saw) = std::sync::mpsc::channel();
+        // Bound to `localhost` because callers dial that name, and the egress resolver pins its
+        // FIRST address, which may be `::1`.
+        let server = LoopbackServer::start("localhost:0", move |incoming| {
+            let Some(mut sock) = incoming.next() else {
+                return;
+            };
+            // Parse the ClientHello first, so the SNI is recorded even if the client then
+            // abandons the handshake over the certificate.
+            let mut acceptor = rustls::server::Acceptor::default();
+            sock.set_read_timeout(Some(std::time::Duration::from_secs(5))).ok();
+            let accepted = loop {
+                match acceptor.read_tls(&mut sock) {
+                    Ok(0) | Err(_) => {
+                        let _ = tx.send(TlsSaw::default());
+                        return;
+                    }
+                    Ok(_) => {}
+                }
+                match acceptor.accept() {
+                    Ok(Some(accepted)) => break accepted,
+                    Ok(None) => {}
+                    Err(_) => {
+                        let _ = tx.send(TlsSaw::default());
+                        return;
+                    }
+                }
+            };
+            let mut saw = TlsSaw {
+                client_hello: true,
+                sni: accepted.client_hello().server_name().map(str::to_string),
+                completed: false,
+            };
+            let Ok(mut conn) = accepted.into_connection(cfg) else {
+                let _ = tx.send(saw);
+                return;
+            };
+            let mut tls = rustls::Stream::new(&mut conn, &mut sock);
+            let mut buf = [0u8; 8192];
+            // A handshake failure ends here, which is the point of the
+            // wrong-name case: nothing is ever served.
+            if tls.read(&mut buf).is_err() {
+                let _ = tx.send(saw);
+                return;
+            }
+            saw.completed = true;
+            let _ = tx.send(saw);
+            let body = r#"{"tls":"ok"}"#;
+            let _ = tls.write_all(
+                format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n\
+                     Content-Length: {}\r\n\r\n{body}",
+                    body.len()
+                )
+                .as_bytes(),
+            );
+            let _ = tls.flush();
+        });
+        Self { server, saw }
+    }
+}
+
 /// Two bound listeners on one port: `127.0.0.2` and `127.0.0.1`. The kernel proves a port free
 /// on one address only, so the second bind can lose to another process; that retries with a fresh
 /// port. `first` is the first `127.0.0.2` candidate (a test injects one whose port is taken).
-pub(crate) fn bind_same_port_pair(first: Option<std::net::TcpListener>) -> (std::net::TcpListener, std::net::TcpListener) {
+pub(crate) fn bind_same_port_pair(
+    first: Option<std::net::TcpListener>,
+) -> (std::net::TcpListener, std::net::TcpListener) {
     let mut first = first;
     loop {
         let a = first.take().unwrap_or_else(|| std::net::TcpListener::bind("127.0.0.2:0").expect("bind 127.0.0.2"));
@@ -189,7 +628,7 @@ impl Drop for LoopbackServer {
     }
 }
 
-static PROXY_ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+pub(crate) static TEST_ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 const PROXY_KEYS: [&str; 6] = ["HTTP_PROXY", "http_proxy", "ALL_PROXY", "all_proxy", "HTTPS_PROXY", "https_proxy"];
 const NO_PROXY_KEYS: [&str; 2] = ["NO_PROXY", "no_proxy"];
 
@@ -203,7 +642,7 @@ pub(crate) struct ProxyEnv {
 
 impl ProxyEnv {
     pub(crate) fn route_all_to(proxy_url: &str) -> Self {
-        let _lock = PROXY_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _lock = TEST_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let saved = PROXY_KEYS.iter().chain(NO_PROXY_KEYS.iter()).map(|k| (*k, std::env::var_os(k))).collect();
         for k in PROXY_KEYS {
             std::env::set_var(k, proxy_url);
@@ -233,7 +672,10 @@ const PROXY: &[&str] = &["HTTP_PROXY", "http_proxy", "ALL_PROXY", "all_proxy", "
 /// is not forwarded. Pure, so the selection is testable on synthetic names.
 fn keys_to_scrub<'a>(inherited: impl Iterator<Item = &'a str>) -> Vec<&'a str> {
     inherited
-        .filter(|k| ((k.starts_with("RESTACT_") || k.starts_with(OPENTELEMETRY_ENV_PREFIX)) && !FORWARD.contains(k)) || PROXY.contains(k))
+        .filter(|k| {
+            ((k.starts_with("RESTACT_") || k.starts_with(OPENTELEMETRY_ENV_PREFIX)) && !FORWARD.contains(k))
+                || PROXY.contains(k)
+        })
         .collect()
 }
 
@@ -311,7 +753,10 @@ pub(crate) fn pw(store: &dyn crate::store::Store, owner: &str, subject: &str) ->
 /// What a verb that reads its caller must see: 43 characters of unpadded base64url, never the real name.
 pub(crate) fn assert_pairwise_shape(seen: &str, real: &str, what: &str) {
     assert_eq!(seen.len(), 43, "{what}: a pairwise subject is 43 characters, got {seen:?}");
-    assert!(seen.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_'), "{what}: base64url alphabet: {seen:?}");
+    assert!(
+        seen.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_'),
+        "{what}: base64url alphabet: {seen:?}"
+    );
     assert_ne!(seen, real, "{what}: the real subject must not reach the verb");
 }
 
@@ -341,7 +786,15 @@ mod tests {
         let got = keys_to_scrub(names.iter().copied());
         assert_eq!(
             got,
-            ["RESTACT_X_1030", "RESTACT_SECRETS_URL", otel_x.as_str(), otel_endpoint.as_str(), "HTTP_PROXY", "https_proxy", "ALL_PROXY"]
+            [
+                "RESTACT_X_1030",
+                "RESTACT_SECRETS_URL",
+                otel_x.as_str(),
+                otel_endpoint.as_str(),
+                "HTTP_PROXY",
+                "https_proxy",
+                "ALL_PROXY"
+            ]
         );
     }
 
@@ -370,16 +823,28 @@ mod tests {
         }
     }
 
-    /// A loopback port below every common ephemeral range (Linux 32768+, macOS 49152+). Once freed,
-    /// no other test's `:0` bind or outgoing connect can be handed it, so a post-Drop check on it
-    /// can't be fooled by a parallel test (restact#1093).
-    fn non_ephemeral_spec() -> String {
-        let seed = std::process::id() ^ std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).expect("clock").subsec_nanos();
+    /// A listener on a loopback port below every common ephemeral range (Linux 32768+, macOS 49152+). Once freed, no
+    /// other test's `:0` bind or outgoing connect can be handed the port (restact#1093).
+    fn non_ephemeral_listener() -> std::net::TcpListener {
+        let seed = std::process::id()
+            ^ std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).expect("clock").subsec_nanos();
         (0..200)
             .map(|i| 20_000 + (seed % 10_000 + i) % 10_000)
-            .find(|&p| std::net::TcpListener::bind(("127.0.0.1", p as u16)).is_ok())
-            .map(|p| format!("127.0.0.1:{p}"))
+            .find_map(|p| std::net::TcpListener::bind(("127.0.0.1", p as u16)).ok())
             .expect("a free port in 20000..30000")
+    }
+
+    /// Retries `bind` for up to 5 s: a freed port stays held while a child another test is starting has a copy of
+    /// its socket (restactd#2326).
+    fn bind_freed<T>(mut bind: impl FnMut() -> std::io::Result<T>) -> T {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            match bind() {
+                Ok(bound) => return bound,
+                Err(e) if std::time::Instant::now() >= deadline => panic!("the freed port cannot be bound: {e}"),
+                Err(_) => std::thread::sleep(std::time::Duration::from_millis(5)),
+            }
+        }
     }
 
     /// The pair helper moves to a fresh port when the first candidate's port is taken on 127.0.0.1.
@@ -402,7 +867,7 @@ mod tests {
     #[test]
     fn a_served_server_keeps_its_port_bound_until_drop() {
         use std::io::{Read, Write};
-        let s = LoopbackServer::start(&non_ephemeral_spec(), |incoming| {
+        let s = LoopbackServer::from_listener(non_ephemeral_listener(), |incoming| {
             if let Some(mut sock) = incoming.next() {
                 let mut buf = [0u8; 256];
                 let _ = sock.read(&mut buf);
@@ -421,30 +886,67 @@ mod tests {
         }
         let err = std::net::TcpListener::bind(addr).expect_err("the port must still be held");
         assert_eq!(err.kind(), std::io::ErrorKind::AddrInUse);
+        let socket = ListeningSocket::of(&s._keep_bound);
         drop(s);
-        assert_port_released(addr);
+        socket.assert_released();
     }
 
-    /// restact#1093: another test's bound-but-unlistened socket (a [`ClosedPort`], or a connect's
-    /// ephemeral source port) can take a freed port at any moment. A rebind then fails with
-    /// AddrInUse although no listener holds it, so the release check must still pass.
+    /// restact#1093: a socket that is bound but does not listen can take a freed port. The rebind then fails with
+    /// AddrInUse although the listener is gone, so the release check must still pass.
     #[test]
     fn a_port_held_by_a_socket_that_does_not_listen_counts_as_released() {
-        let holder = ClosedPort::bind();
-        let addr: SocketAddr = format!("127.0.0.1:{}", holder.port()).parse().expect("addr");
-        // The repro: the plain rebind check is fooled.
+        use socket2::{Domain, Protocol, Socket, Type};
+        let l = non_ephemeral_listener();
+        let (socket, addr) = (ListeningSocket::of(&l), l.local_addr().expect("addr"));
+        drop(l);
+        socket.assert_released();
+        let holder = Socket::new(Domain::IPV4, Type::STREAM, Some(Protocol::TCP)).expect("socket");
+        bind_freed(|| holder.bind(&addr.into()));
         let err = std::net::TcpListener::bind(addr).expect_err("the holder keeps the port bound");
         assert_eq!(err.kind(), std::io::ErrorKind::AddrInUse);
-        assert!(port_released(addr, std::time::Duration::from_secs(2)), "no listener holds the port");
+        assert!(socket.released(std::time::Duration::from_secs(5)), "no listener holds the port");
     }
 
-    /// restact#1093: the release check still fails while a listener holds the port.
+    /// The release check fails while the listener itself is still open.
     #[test]
     fn a_port_with_a_live_listener_is_not_released() {
         let l = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
-        let addr = l.local_addr().expect("addr");
-        assert!(!port_released(addr, std::time::Duration::from_millis(300)), "a listener holds the port");
+        let socket = ListeningSocket::of(&l);
+        assert!(!socket.released(std::time::Duration::from_millis(300)), "the listener holds the port");
         drop(l);
+    }
+
+    /// restactd#2326: a child another test is starting holds a copy of the listening socket until its `exec`, so the
+    /// port still accepts after `Drop`. The check waits for the copy to close.
+    #[test]
+    fn a_copy_of_the_socket_that_closes_soon_counts_as_released() {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        let (socket, copy) = (ListeningSocket::of(&l), l.try_clone().expect("copy the descriptor"));
+        drop(l);
+        let addr = copy.local_addr().expect("addr");
+        std::net::TcpStream::connect(addr).expect("the port still accepts through the copy");
+        let closer = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(100));
+            drop(copy);
+        });
+        socket.assert_released();
+        closer.join().expect("the copy closes");
+    }
+
+    /// restactd#2326: another test's listener on the freed port is not the dropped server's, and the check must not
+    /// use up its one connection (restact#1033). Only the kernel's socket table can tell the two apart.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn an_unrelated_listener_on_the_freed_port_counts_as_released_and_is_not_dialled() {
+        let l = non_ephemeral_listener();
+        let (socket, addr) = (ListeningSocket::of(&l), l.local_addr().expect("addr"));
+        drop(l);
+        socket.assert_released();
+        let other = bind_freed(|| std::net::TcpListener::bind(addr));
+        assert!(socket.released(std::time::Duration::from_secs(5)), "the listener there is another one");
+        other.set_nonblocking(true).expect("nonblocking");
+        let err = other.accept().expect_err("the check dialled the unrelated listener");
+        assert_eq!(err.kind(), std::io::ErrorKind::WouldBlock);
     }
 
     /// `Drop` wakes a handler blocked in `accept`, and its wake-up connect is never handed to the

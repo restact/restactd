@@ -27,6 +27,7 @@ ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$ROOT" || exit 1
 
 . ./scripts/lib/test-host.sh   # cwd is the repo root here (cd above)
+test_host_seed_default   # verify-discovery must validate a populated discovery document, not an empty host's
 test_host_preflight
 B="${RESTACT_BASE:-http://127.0.0.1:$RESTACT_TEST_PORT}"
 RESTACT="$ROOT/target/debug/restact"
@@ -132,8 +133,8 @@ esac
 
 say "strict binding: object first, then deploy"
 code="$(curl -gs -o /dev/null -w '%{http_code}' -X PUT -H 'Content-Type: application/json' \
-  -H "Authorization: Bearer $TOKEN" --data-binary '{"name":"e2e"}' "$B/v1/e2e")"
-if [ "$code" = 201 ]; then ok "PUT /v1/e2e creates the object ($code)"; else bad "PUT /v1/e2e -> $code (a first PUT creates: 201)"; fi
+  -H "Authorization: Bearer $TOKEN" --data-binary '{"name":"e2e"}' "$B/act/e2e")"
+if [ "$code" = 201 ]; then ok "PUT /act/e2e creates the object ($code)"; else bad "PUT /act/e2e -> $code (a first PUT creates: 201)"; fi
 
 TPL="$CLIENT/restact-publish-verbs/references/templates"
 # deploy VERB FILE [flags]: restact deploy, token from $TOKEN unless the caller clears it
@@ -237,7 +238,7 @@ if read -r -t 10 -u "${MCP[0]}" tools_line; then
   # (ADR-0054, M6, no RESTACT_MCP_OPENAPI override here) rather than the bare
   # unenriched fallback: build_catalog only ever sets outputSchema when SOME
   # document described a response for the route at all (see
-  # cli/scripts/mcp/m6-advertised-openapi.sh for the same reasoning against a live
+  # cli/scripts/mcp/m0-core.sh's M6 section for the same reasoning against a live
   # host).
   if printf '%s' "$tools_line" | jq -e '(.result.tools[] | select(.name=="e2e__hello")) | .outputSchema != null' >/dev/null 2>&1; then
     ok "bootstrap: e2e__hello tool schema is enriched from the host's advertised /openapi.json (outputSchema present)"
@@ -405,7 +406,7 @@ else
     *.wasm*.js*.py*) ok "unsupported language -> refused locally, naming the supported extensions" ;;
     *) bad "unsupported-language refusal does not name the extensions: $out" ;;
   esac
-  nope="$(curl -gs -o /dev/null -w '%{http_code}' -H "Authorization: Bearer $TOKEN" "$B/v1/e2e:nope/code")"
+  nope="$(curl -gs -o /dev/null -w '%{http_code}' -H "Authorization: Bearer $TOKEN" "$B/act/e2e:nope/code")"
   case "$nope" in
     404|405) ok "nothing was deployed for the refused language ($nope)" ;;
     *) bad "e2e:nope/code answered $nope after a refused deploy (expected 404/405)" ;;

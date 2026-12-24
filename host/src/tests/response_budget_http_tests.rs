@@ -97,7 +97,10 @@ fn assert_unavailable(r: &Resp, what: &str) {
     assert_eq!(r.status, StatusCode::SERVICE_UNAVAILABLE, "{what}: {}", r.text());
     assert!(r.text().contains("\"restact_code\":\"unavailable\""), "{what}: {}", r.text());
     assert_eq!(
-        r.headers.get(header::CONTENT_TYPE).and_then(|v| v.to_str().ok()).map(|s| s.starts_with("application/problem+json")),
+        r.headers
+            .get(header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .map(|s| s.starts_with("application/problem+json")),
         Some(true),
         "{what}: content type"
     );
@@ -118,10 +121,10 @@ async fn settled(b: &Arc<ResponseBudget>, want: usize) -> usize {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_large_object_get_at_a_full_budget_is_503_and_takes_nothing() {
     let st = state(Some(CAP));
-    put_ok(&st, "/v1/rb-obj", "application/json", json_of(200 * KIB)).await;
+    put_ok(&st, "/act/rb-obj", "application/json", json_of(200 * KIB)).await;
     let b = budget(&st);
     let _held = fill(&b);
-    let r = collect(call(&st, get("/v1/rb-obj")).await).await;
+    let r = collect(call(&st, get("/act/rb-obj")).await).await;
     assert_unavailable(&r, "a 200 KiB object with the budget full");
     assert_eq!(b.used_bytes(), CAP, "the refused response took nothing");
 }
@@ -129,11 +132,15 @@ async fn a_large_object_get_at_a_full_budget_is_503_and_takes_nothing() {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_response_with_room_is_charged_until_its_body_is_read_and_dropped() {
     let st = state(Some(CAP));
-    put_ok(&st, "/v1/rb-blob", "application/octet-stream", vec![b'b'; 200 * KIB]).await;
+    put_ok(&st, "/act/rb-blob", "application/octet-stream", vec![b'b'; 200 * KIB]).await;
     let b = budget(&st);
-    let resp = call(&st, get("/v1/rb-blob")).await;
+    let resp = call(&st, get("/act/rb-blob")).await;
     assert_eq!(resp.status(), StatusCode::OK);
-    assert_eq!(resp.headers().get(header::CONTENT_LENGTH).map(|v| v.as_bytes()), Some(&b"204800"[..]), "the exact length survives the wrapper");
+    assert_eq!(
+        resp.headers().get(header::CONTENT_LENGTH).map(|v| v.as_bytes()),
+        Some(&b"204800"[..]),
+        "the exact length survives the wrapper"
+    );
     assert!(b.used_bytes() >= 200 * KIB, "charged while the body is unpolled (used {})", b.used_bytes());
     let r = collect(resp).await;
     assert_eq!(r.body.len(), 200 * KIB);
@@ -144,25 +151,30 @@ async fn a_response_with_room_is_charged_until_its_body_is_read_and_dropped() {
 #[tokio::test(flavor = "multi_thread")]
 async fn small_responses_and_problems_flow_at_a_full_budget() {
     let st = state(Some(CAP));
-    put_ok(&st, "/v1/rb-small", "application/json", json_of(KIB)).await;
+    put_ok(&st, "/act/rb-small", "application/json", json_of(KIB)).await;
     let b = budget(&st);
     let _held = fill(&b);
-    let small = collect(call(&st, get("/v1/rb-small")).await).await;
+    let small = collect(call(&st, get("/act/rb-small")).await).await;
     assert_eq!(small.status, StatusCode::OK, "a 1 KiB object is exempt: {}", small.text());
     let health = collect(call(&st, get("/healthz")).await).await;
     assert_eq!(health.status, StatusCode::OK, "/healthz is exempt");
-    let absent = collect(call(&st, get("/v1/rb-absent")).await).await;
-    assert_eq!(absent.status, StatusCode::NOT_FOUND, "an absent object is a small problem, not a 503: {}", absent.text());
+    let absent = collect(call(&st, get("/act/rb-absent")).await).await;
+    assert_eq!(
+        absent.status,
+        StatusCode::NOT_FOUND,
+        "an absent object is a small problem, not a 503: {}",
+        absent.text()
+    );
     assert_eq!(b.used_bytes(), CAP, "none of them was charged");
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_head_is_never_charged() {
     let st = state(Some(CAP));
-    put_ok(&st, "/v1/rb-blob", "application/octet-stream", vec![b'b'; 200 * KIB]).await;
+    put_ok(&st, "/act/rb-blob", "application/octet-stream", vec![b'b'; 200 * KIB]).await;
     let b = budget(&st);
     let _held = fill(&b);
-    let r = collect(call(&st, req("HEAD", "/v1/rb-blob", None, Vec::new())).await).await;
+    let r = collect(call(&st, req("HEAD", "/act/rb-blob", None, Vec::new())).await).await;
     assert_eq!(r.status, StatusCode::OK, "a HEAD at a full budget is served");
     assert_eq!(r.headers.get(header::CONTENT_LENGTH).map(|v| v.as_bytes()), Some(&b"204800"[..]));
     assert_eq!(b.used_bytes(), CAP, "nothing was charged");
@@ -171,14 +183,19 @@ async fn a_head_is_never_charged() {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_not_modified_is_never_charged() {
     let st = state(Some(CAP));
-    put_ok(&st, "/v1/rb-blob", "application/octet-stream", vec![b'b'; 200 * KIB]).await;
+    put_ok(&st, "/act/rb-blob", "application/octet-stream", vec![b'b'; 200 * KIB]).await;
     let b = budget(&st);
-    let first = call(&st, get("/v1/rb-blob")).await;
+    let first = call(&st, get("/act/rb-blob")).await;
     let etag = first.headers().get(header::ETAG).expect("a blob GET carries an ETag").clone();
     drop(collect(first).await);
     assert_eq!(settled(&b, 0).await, 0);
     let _held = fill(&b);
-    let rq = Request::builder().method("GET").uri("/v1/rb-blob").header(header::IF_NONE_MATCH, etag).body(Body::empty()).expect("request");
+    let rq = Request::builder()
+        .method("GET")
+        .uri("/act/rb-blob")
+        .header(header::IF_NONE_MATCH, etag)
+        .body(Body::empty())
+        .expect("request");
     let r = collect(call(&st, rq).await).await;
     assert_eq!(r.status, StatusCode::NOT_MODIFIED);
     assert_eq!(b.used_bytes(), CAP, "nothing was charged");
@@ -186,7 +203,7 @@ async fn a_not_modified_is_never_charged() {
 
 /// A POST of 1 KiB to an action that answers 200 KiB, held at a full budget.
 async fn held_post(st: &Arc<AppState>) -> tokio::task::JoinHandle<Resp> {
-    let (st2, rq) = (st.clone(), req("POST", "/v1/rb/1:big", Some("text/plain"), vec![b'q'; KIB]));
+    let (st2, rq) = (st.clone(), req("POST", "/act/rb/1:big", Some("text/plain"), vec![b'q'; KIB]));
     tokio::spawn(async move { collect(call(&st2, rq).await).await })
 }
 
@@ -194,7 +211,7 @@ async fn held_post(st: &Arc<AppState>) -> tokio::task::JoinHandle<Resp> {
 async fn an_unsafe_request_whose_response_does_not_fit_waits_for_room() {
     let st = state(Some(CAP));
     let b = budget(&st);
-    let ok = collect(call(&st, req("POST", "/v1/rb/1:big", Some("text/plain"), vec![b'q'; KIB])).await).await;
+    let ok = collect(call(&st, req("POST", "/act/rb/1:big", Some("text/plain"), vec![b'q'; KIB])).await).await;
     assert_eq!(ok.status, StatusCode::OK, "the action answers 200 KiB with room: {}", ok.text().len());
     assert_eq!(ok.body.len(), 200 * KIB);
     drop(ok);
@@ -205,7 +222,10 @@ async fn an_unsafe_request_whose_response_does_not_fit_waits_for_room() {
     let early = tokio::time::timeout(Duration::from_millis(300), &mut post).await;
     assert!(early.is_err(), "a POST must wait, not be answered or refused, while the budget is full");
     drop(held);
-    let r = tokio::time::timeout(Duration::from_secs(5), post).await.expect("it completes once there is room").expect("join");
+    let r = tokio::time::timeout(Duration::from_secs(5), post)
+        .await
+        .expect("it completes once there is room")
+        .expect("join");
     assert_eq!(r.status, StatusCode::OK, "{}", r.text().len());
     assert_eq!(r.body.len(), 200 * KIB, "the full body");
 }
@@ -227,7 +247,7 @@ async fn a_waiting_response_holds_no_request_body_charge() {
 fn sse_req(after: u64) -> Request<Body> {
     Request::builder()
         .method("GET")
-        .uri("/v1/rb-sse")
+        .uri("/act/rb-sse")
         .header(header::ACCEPT, "text/event-stream")
         .header("last-event-id", after.to_string())
         .body(Body::empty())
@@ -239,14 +259,18 @@ fn event_data(kib: usize) -> String {
 }
 
 async fn next_frame(body: &mut Body) -> String {
-    let f = tokio::time::timeout(Duration::from_secs(5), body.frame()).await.expect("a frame within 5 s").expect("a frame").expect("ok");
+    let f = tokio::time::timeout(Duration::from_secs(5), body.frame())
+        .await
+        .expect("a frame within 5 s")
+        .expect("a frame")
+        .expect("ok");
     String::from_utf8_lossy(f.into_data().expect("data frame").as_ref()).into_owned()
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn an_sse_replay_is_charged_at_subscribe_and_returned_as_frames_are_formatted() {
     let st = state(Some(CAP));
-    put_ok(&st, "/v1/rb-sse", "application/json", br#"{"k":"v"}"#.to_vec()).await;
+    put_ok(&st, "/act/rb-sse", "application/json", br#"{"k":"v"}"#.to_vec()).await;
     let b = budget(&st);
     let mut first_seq = 0;
     for i in 0..4 {
@@ -289,7 +313,7 @@ async fn an_sse_replay_is_charged_at_subscribe_and_returned_as_frames_are_format
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn an_sse_replay_larger_than_the_budget_runs_alone_in_an_empty_budget_and_is_refused_in_a_used_one() {
     let st = state(Some(CAP));
-    put_ok(&st, "/v1/rb-sse", "application/json", br#"{"k":"v"}"#.to_vec()).await;
+    put_ok(&st, "/act/rb-sse", "application/json", br#"{"k":"v"}"#.to_vec()).await;
     let b = budget(&st);
     let mut first_seq = 0;
     for i in 0..6 {
@@ -321,7 +345,7 @@ async fn an_sse_replay_larger_than_the_budget_runs_alone_in_an_empty_budget_and_
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_head_event_stream_request_is_never_charged_or_refused() {
     let st = state(Some(CAP));
-    put_ok(&st, "/v1/rb-sse", "application/json", br#"{"k":"v"}"#.to_vec()).await;
+    put_ok(&st, "/act/rb-sse", "application/json", br#"{"k":"v"}"#.to_vec()).await;
     let b = budget(&st);
     let first = st.event_bus.publish("rb-sse", "say", &event_data(50));
     let held = fill(&b);
@@ -337,24 +361,25 @@ async fn a_head_event_stream_request_is_never_charged_or_refused() {
 #[tokio::test(flavor = "multi_thread")]
 async fn without_a_budget_nothing_is_refused() {
     let st = state(None);
-    put_ok(&st, "/v1/rb-obj", "application/json", json_of(200 * KIB)).await;
-    let r = collect(call(&st, get("/v1/rb-obj")).await).await;
+    put_ok(&st, "/act/rb-obj", "application/json", json_of(200 * KIB)).await;
+    let r = collect(call(&st, get("/act/rb-obj")).await).await;
     assert_eq!(r.status, StatusCode::OK, "no budget, no refusal");
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_large_blob_on_the_fs_store_is_charged_like_any_other() {
     let dir = tempfile::tempdir().expect("tempdir");
-    let store: Arc<dyn Store> = Arc::new(crate::store::FsStore::open_with_object_cap(dir.path(), None).expect("open FsStore"));
+    let store: Arc<dyn Store> =
+        Arc::new(crate::store::FsStore::open_with_object_cap(dir.path(), None).expect("open FsStore"));
     let st = state_on(store, Some(CAP));
     let payload: Vec<u8> = (0..200 * KIB).map(|i| (i % 251) as u8).collect();
-    put_ok(&st, "/v1/rb-blob", "application/octet-stream", payload.clone()).await;
+    put_ok(&st, "/act/rb-blob", "application/octet-stream", payload.clone()).await;
     let b = budget(&st);
     let held = fill(&b);
-    let r = collect(call(&st, get("/v1/rb-blob")).await).await;
+    let r = collect(call(&st, get("/act/rb-blob")).await).await;
     assert_unavailable(&r, "a 200 KiB blob on Fs with the budget full");
     drop(held);
-    let r = collect(call(&st, get("/v1/rb-blob")).await).await;
+    let r = collect(call(&st, get("/act/rb-blob")).await).await;
     assert_eq!(r.status, StatusCode::OK);
     assert_eq!(r.body.as_ref(), payload.as_slice(), "the exact bytes");
 }
@@ -363,7 +388,10 @@ async fn a_large_blob_on_the_fs_store_is_charged_like_any_other() {
 #[tokio::test(flavor = "multi_thread")]
 async fn pg_a_large_blob_is_charged_like_any_other() {
     let Some(url) = std::env::var("RESTACT_DATABASE_URL").ok().filter(|s| !s.is_empty()) else {
-        assert!(std::env::var("RESTACT_TEST_REQUIRE_PG").is_err(), "RESTACT_TEST_REQUIRE_PG is set but RESTACT_DATABASE_URL is not");
+        assert!(
+            std::env::var("RESTACT_TEST_REQUIRE_PG").is_err(),
+            "RESTACT_TEST_REQUIRE_PG is set but RESTACT_DATABASE_URL is not"
+        );
         eprintln!("SKIP postgres leg of response_budget_http_tests: RESTACT_DATABASE_URL unset");
         return;
     };
@@ -371,13 +399,13 @@ async fn pg_a_large_blob_is_charged_like_any_other() {
     let store: Arc<dyn Store> = Arc::new(crate::pg::PgStore::from_backend_with_object_cap(backend, None));
     let st = state_on(store, Some(CAP));
     let payload: Vec<u8> = (0..200 * KIB).map(|i| (i % 251) as u8).collect();
-    put_ok(&st, "/v1/rb-blob-pg", "application/octet-stream", payload.clone()).await;
+    put_ok(&st, "/act/rb-blob-pg", "application/octet-stream", payload.clone()).await;
     let b = budget(&st);
     let held = fill(&b);
-    let r = collect(call(&st, get("/v1/rb-blob-pg")).await).await;
+    let r = collect(call(&st, get("/act/rb-blob-pg")).await).await;
     assert_unavailable(&r, "a 200 KiB blob on PostgreSQL with the budget full");
     drop(held);
-    let r = collect(call(&st, get("/v1/rb-blob-pg")).await).await;
+    let r = collect(call(&st, get("/act/rb-blob-pg")).await).await;
     assert_eq!(r.status, StatusCode::OK);
     assert_eq!(r.body.as_ref(), payload.as_slice(), "the exact bytes");
 }

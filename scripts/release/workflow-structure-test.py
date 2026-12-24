@@ -14,15 +14,21 @@ import copy, hashlib, json, re, sys, os, tempfile
 import yaml
 
 NIGHTLY_CRON = '23 6 * * 1'
-PRIVATE_ID = '1255628624'
 # The publish job's parsed YAML, frozen: the nightly work must not change it by a byte. A deliberate
 # change to publish updates this digest in the same change.
-PUBLISH_FROZEN_SHA256 = '5630f17442b4f7cca3413c1b966846ddb19e463283c1f56f560f79b729987f96'
-ROUTED = "${{ github.repository_id == '1255628624' && '%s' || 'ubuntu-latest' }}"
+PUBLISH_FROZEN_SHA256 = '26684f24aa319a27ccfa0274333d88eda19122cf2f23f027d4834a662726d71d'
+# Every job runs on this pinned hosted label; ROUTED is a visibility-routed runs-on expression, which the mutants put back.
+HOSTED_LABEL = 'ubuntu-26.04'
+REFUSAL_STEP = {'name': 'refuse a non-hosted runner unless the repository is private', 'if': "${{ runner.environment != 'github-hosted' }}", 'run': 'exit 1'}
+ROUTED = "${{ github.event.repository.private == true && '%s' || 'ubuntu-latest' }}"
 PIN = re.compile(r'^[^@\s]+@[0-9a-f]{40}$')
-RETENTION = "${{ github.repository_id == '1255628624' && 1 || 7 }}"
-NOT_PRIVATE = "github.repository_id != '1255628624'"
-IS_PRIVATE = "${{ github.repository_id == '1255628624' }}"
+RETENTION = "${{ github.event.repository.private == true && 1 || 7 }}"
+NOT_NIGHTLY_SHAPE = "github.event.repository.private != true && needs.preflight.outputs.channel != 'nightly'"   # build-hosted, docs, the docs .sha256 and pins steps
+NIGHTLY_OK = "(github.event.repository.private == true || vars.NIGHTLY_PRERELEASE == 'true')"
+# `private == false` is true for a missing field too (null and false both coerce to 0), so publish compares the
+# JSON text, which is 'null' when the field is absent.
+CONFIRMED_PUBLIC = "toJSON(github.event.repository.private) == 'false'"
+IS_PRIVATE = "${{ github.event.repository.private == true }}"
 ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), '..', '..'))
 
 
@@ -58,14 +64,16 @@ def needs_closure(jobs, name, seen=None):
     return seen
 
 
-def guard_first(job):
-    ss = steps(job)
-    if not ss:
-        return False
-    g = ss[0]
-    c = str(g.get('if', ''))
-    return ("runner.environment != 'github-hosted'" in c and 'github.repository_id' in c
-            and re.search(r'\bexit 1\b', g.get('run', '')) is not None)
+def runner_guard_steps(job):
+    """Steps that refuse a non-hosted runner: with every job on a hosted label there is nothing for them to refuse."""
+    return [x for x in steps(job) if 'runner.environment' in str(x.get('if', '')) or 'non-hosted runner' in str(x.get('name', ''))]
+
+
+def check_runner(out, prefix, name, job, label=HOSTED_LABEL):
+    if job.get('runs-on') != label:
+        out.append(f'{prefix}05-RUNNER {name}: runs-on must be the literal {label}, got {job.get("runs-on")!r}')
+    if runner_guard_steps(job):
+        out.append(f'{prefix}06-NOGUARD {name}: no runner-refusal step (every job runs hosted)')
 
 
 def retention(v):
@@ -128,29 +136,23 @@ def check_release(t, d):
     for n in jobs:
         if n != 'preflight' and 'preflight' not in needs_closure(jobs, n):
             out.append(f'R04-PREFLIGHT {n}: does not depend on preflight')
-    place = {'preflight': 'arc-light', 'verify': 'arc-light', 'runners': 'arc-restact',
-             'build-linux-x86_64': 'arc-restact', 'image': 'arc-restact', 'publish-nightly': 'arc-light'}
-    for n, pool in place.items():
-        if n not in jobs:
-            continue
-        if jobs[n].get('runs-on') != ROUTED % pool:
-            out.append(f'R05-RUNNER {n}: runs-on must be the routed {pool} expression, got {jobs[n].get("runs-on")!r}')
-        if not guard_first(jobs[n]):
-            out.append(f'R06-GUARD {n}: first step must be the fail-closed runner guard')
+    for n in ('preflight', 'verify', 'runners', 'build-linux-x86_64', 'image', 'publish-nightly'):
+        if n in jobs:
+            check_runner(out, 'R', n, jobs[n])
     bh = jobs['build-hosted']
     inc = (bh.get('strategy', {}).get('matrix', {}) or {}).get('include', [])
     if {i.get('os') for i in inc} != {'ubuntu-24.04-arm', 'macos-15'} or bh.get('runs-on') != '${{ matrix.os }}':
         out.append('R07-HOSTED build-hosted: matrix must be exactly ubuntu-24.04-arm and macos-15, runs-on ${{ matrix.os }}')
-    if 'github.repository_id' not in str(bh.get('if', '')):
-        out.append('R07-HOSTED build-hosted: must be skipped on a private repository, decided on github.repository_id')
+    if 'github.event.repository.private' not in str(bh.get('if', '')):
+        out.append('R07-HOSTED build-hosted: must be skipped on a private repository, decided on github.event.repository.private')
     pub = jobs['publish']
-    if pub.get('runs-on') != 'ubuntu-latest':
-        out.append('R08-PUBLISH publish: runs-on must be the literal ubuntu-latest')
+    if pub.get('runs-on') != HOSTED_LABEL:
+        out.append(f'R08-PUBLISH publish: runs-on must be the literal {HOSTED_LABEL}')
     if pub.get('environment') != 'release':
         out.append('R08-PUBLISH publish: environment must be release')
     c = str(pub.get('if', ''))
-    if "github.event_name == 'push'" not in c or 'repository.private' not in c:
-        out.append('R08-PUBLISH publish: if must require a push event and a non-private repository')
+    if "github.event_name == 'push'" not in c or CONFIRMED_PUBLIC not in c:
+        out.append(f'R08-PUBLISH publish: if must require a push event and a repository confirmed public ({CONFIRMED_PUBLIC})')
     priv = {'id-token', 'attestations', 'packages'}
     for n, job in jobs.items():
         p = job.get('permissions') or {}
@@ -216,8 +218,7 @@ def check_docker(t, d):
             out.append(f'D03-NOPUSH docker.yml mentions {pat}: the dev validation builds and checks, it never publishes')
     jobs = d['jobs']
     for n, job in jobs.items():
-        if job.get('runs-on') != ROUTED % 'arc-restact' or not guard_first(job):
-            out.append(f'D05-RUNNER {n}: must be the routed arc-restact job with the guard first')
+        check_runner(out, 'D', n, job)
     body = '\n'.join('\n'.join(runs(j)) for j in jobs.values())
     for s in ('scripts/ci/image-structure.sh', 'scripts/ci/image-boot-smoke.sh'):
         if s not in body:
@@ -237,7 +238,7 @@ def check_action(t, d):
         out.append(f'A05-SCRIPTS release-build runs {m}, which does not exist or is not executable')
     envs = [s.get('env', {}) for s in r.get('steps', []) if 'build-target.sh' in s.get('run', '')]
     if not any(str(e.get('RESTACT_RELEASE_WORK', '')).startswith('${{ runner.temp }}') for e in envs):
-        out.append('A07-WORKDIR release-build must set RESTACT_RELEASE_WORK under ${{ runner.temp }} (ARC dind shares only the work tree and /tmp)')
+        out.append('A07-WORKDIR release-build must set RESTACT_RELEASE_WORK under ${{ runner.temp }} (job-scoped scratch, kept out of the checkout and $HOME)')
     if '${{' in body:
         out.append('A02-INJECTION release-build: a ${{ }} expression inside run: (pass it through env:)')
     for s in r.get('steps', []):
@@ -300,11 +301,6 @@ def norm(c):
     return ' '.join((m.group(1) if m else c).split())
 
 
-def private_id(d):
-    m = re.search(r"github\.repository_id == '(\d+)'", str(d['jobs']['preflight'].get('runs-on', '')))
-    return m.group(1) if m else '<private repository id not found in the routed runs-on>'
-
-
 def job_text(job):
     """The job's YAML plus the contents of every release/ci script it calls."""
     t = yaml.safe_dump(job)
@@ -324,8 +320,8 @@ def makefile_recipe(target):
 
 
 def published_if(d):
-    return ("github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') && github.repository == 'stackumi/restactd' "
-            f"&& github.repository_id != '{private_id(d)}' && !github.event.repository.private && !cancelled() && !failure()")
+    return ("github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') && github.repository == 'restact/restactd' "
+            f"&& {CONFIRMED_PUBLIC} && !cancelled() && !failure()")
 
 
 def packs_runners(text):
@@ -342,12 +338,11 @@ def check_release_r1(t, d):
     out = []
     jobs = d['jobs']
     pub = jobs['publish']
-    pid = private_id(d)
     want_pub = published_if(d)
     if norm(pub.get('if', '')) != want_pub:
         out.append(f'R22-PUBLISH-IF publish: if must be exactly [{want_pub}], got [{norm(pub.get("if", ""))}]')
-    if norm(jobs['build-hosted'].get('if', '')) != NOT_PRIVATE:
-        out.append(f'R23-HOSTED-IF build-hosted: if must be exactly [{NOT_PRIVATE}] (the event payload is not guaranteed on every trigger), got [{norm(jobs["build-hosted"].get("if", ""))}]')
+    if norm(jobs['build-hosted'].get('if', '')) != NOT_NIGHTLY_SHAPE:
+        out.append(f'R23-HOSTED-IF build-hosted: if must be exactly [{NOT_NIGHTLY_SHAPE}] (an unknown visibility counts as public; a nightly is x86_64 only), got [{norm(jobs["build-hosted"].get("if", ""))}]')
     for n, job in jobs.items():
         if n == 'publish':
             continue
@@ -506,10 +501,10 @@ def check_release_docs(t, d):
     needs = [needs] if isinstance(needs, str) else list(needs or [])
     if 'preflight' not in needs:
         out.append(f'R50-DOCS-NEEDS docs: must need preflight, got {needs}')
-    if j.get('runs-on') != 'ubuntu-latest':
-        out.append(f'R50-DOCS-HOSTED docs: runs-on must be the literal ubuntu-latest (Docker, the Playwright image and public registries), got {j.get("runs-on")!r}')
-    if norm(j.get('if', '')) != NOT_PRIVATE:
-        out.append(f'R50-DOCS-IF docs: if must be exactly [{NOT_PRIVATE}] like build-hosted, got [{norm(j.get("if", ""))}]')
+    if j.get('runs-on') != HOSTED_LABEL:
+        out.append(f'R50-DOCS-HOSTED docs: runs-on must be the literal {HOSTED_LABEL} (Docker, the Playwright image and public registries), got {j.get("runs-on")!r}')
+    if norm(j.get('if', '')) != NOT_NIGHTLY_SHAPE:
+        out.append(f'R50-DOCS-IF docs: if must be exactly [{NOT_NIGHTLY_SHAPE}] like build-hosted, got [{norm(j.get("if", ""))}]')
     # The only cache-named input allowed is setup-node's `package-manager-cache: false`, and it is required
     # there: the release never caches, and the input says so instead of resting on an upstream default.
     j2 = copy.deepcopy(j)
@@ -535,6 +530,9 @@ def check_release_docs(t, d):
         e = _docs_env(j, ss[i_chk])
         if e.get('DOCS_SITE') != 'https://restact.org' or e.get('DOCS_BASE') != '/docs':
             out.append(f'R50-DOCS-ENV docs: make docs-site-check must run with DOCS_SITE=https://restact.org and DOCS_BASE=/docs, got {e.get("DOCS_SITE")!r} / {e.get("DOCS_BASE")!r}')
+        # Source links in the published docs point at the release tag, not at a moving main.
+        if e.get('DOCS_REF') != 'v${{ needs.preflight.outputs.version }}':
+            out.append(f'R50-DOCS-ENV docs: make docs-site-check must run with DOCS_REF=v${{{{ needs.preflight.outputs.version }}}}, got {e.get("DOCS_REF")!r}')
     if i_tar is None:
         out.append('R50-DOCS-PACK docs: must run scripts/release/docs-tarball.sh')
     else:
@@ -561,8 +559,8 @@ def check_release_docs(t, d):
     elif 'cd assets' not in vruns:
         out.append('R50-DOCS-VERIFY-SHA verify: the .sha256 check must run in assets')
     shastep = [x for x in steps(jobs['verify']) if re.search(r'sha256sum\s+-c\s+--strict\s+"?restactd-docs-v', x.get('run', ''))]
-    if shastep and shastep[0].get('if') != "${{ github.repository_id != '1255628624' }}":
-        out.append("R50-DOCS-VERIFY-IF verify: the docs .sha256 step must carry exactly `if: ${{ github.repository_id != '1255628624' }}` like the pins step, got " + repr(shastep[0].get('if')))
+    if shastep and shastep[0].get('if') != '${{ %s }}' % NOT_NIGHTLY_SHAPE:
+        out.append('R50-DOCS-VERIFY-IF verify: the docs .sha256 step must carry exactly `if: ${{ %s }}` like the pins step, got ' % NOT_NIGHTLY_SHAPE + repr(shastep[0].get('if')))
     v = jobs['verify'].get('needs')
     v = [v] if isinstance(v, str) else list(v or [])
     if 'docs' not in v:
@@ -694,8 +692,12 @@ def check_release_r2(t, d):
                     out.append(f'R39-PRIVATE-FLAG {n}: {flag} belongs to the {want_job} job only')
                 if (x.get('env') or {}).get('PRIVATE') != IS_PRIVATE:
                     out.append(f'R39-PRIVATE-FLAG {n}: {flag} must hang on env PRIVATE: {IS_PRIVATE} exactly (the key build-hosted skips on), got {(x.get("env") or {}).get("PRIVATE")!r}')
-                if not re.search(r'if \[ "\$PRIVATE" = true \]; then [^\n]*' + re.escape(flag), r):
-                    out.append(f'R39-PRIVATE-FLAG {n}: {flag} must be set only under `if [ "$PRIVATE" = true ]`')
+                xo = flag == '--x86-only'   # the three-target set follows the channel too: a nightly is x86_64 only in a public repository
+                cond = r'if \[ "\$PRIVATE" = true \]' + (r' \|\| \[ "\$CHANNEL" = nightly \]' if xo else '') + '; then [^\n]*'
+                if not re.search(cond + re.escape(flag), r):
+                    out.append(f'R39-PRIVATE-FLAG {n}: {flag} must be set only under `if [ "$PRIVATE" = true ]' + (' || [ "$CHANNEL" = nightly ]' if xo else '') + '`')
+                if xo and (x.get('env') or {}).get('CHANNEL') != '${{ needs.preflight.outputs.channel }}':
+                    out.append(f'R39-PRIVATE-FLAG {n}: --x86-only must also hang on env CHANNEL: needs.preflight.outputs.channel, got {(x.get("env") or {}).get("CHANNEL")!r}')
     for n, job in jobs.items():
         for x in steps(job):
             r = x.get('run', '')
@@ -858,12 +860,16 @@ _is_calpair = lambda x: 'check-calibrated-pair.sh' in x.get('run', '')
 # is reported. `mutator` returns False when the mutation could not be applied (the feature is absent).
 REAL_MUTANTS = [
     ('publish: && changed to ||', lambda d: _pub_if(d, lambda c: c.replace(' && ', ' || ', 1)), 'R22-PUBLISH-IF'),
-    ('publish: the ! dropped from private', lambda d: _pub_if(d, lambda c: c.replace('!github.event.repository.private', 'github.event.repository.private')), 'R22-PUBLISH-IF'),
+    ('publish: decided on the private side', lambda d: _pub_if(d, lambda c: c.replace(CONFIRMED_PUBLIC, "toJSON(github.event.repository.private) == 'true'")), 'R22-PUBLISH-IF'),
+    ('publish: an unknown visibility counts as public', lambda d: _pub_if(d, lambda c: c.replace(CONFIRMED_PUBLIC, 'github.event.repository.private != true')), 'R22-PUBLISH-IF'),
+    ('publish: a missing field counts as public (private == false coerces null to false)', lambda d: _pub_if(d, lambda c: c.replace(CONFIRMED_PUBLIC, 'github.event.repository.private == false')), 'R22-PUBLISH-IF'),
     ('publish: always() for !cancelled() && !failure()', lambda d: _pub_if(d, lambda c: c.replace('!cancelled() && !failure()', 'always()')), 'R22-PUBLISH-IF'),
     ('publish: the tag-ref condition dropped', lambda d: _pub_if(d, lambda c: c.replace("startsWith(github.ref, 'refs/tags/v') && ", '')), 'R22-PUBLISH-IF'),
-    ('publish: the repository pin dropped', lambda d: _pub_if(d, lambda c: c.replace("github.repository == 'stackumi/restactd' && ", '')), 'R22-PUBLISH-IF'),
-    ('publish: the repository_id guard dropped', lambda d: _pub_if(d, lambda c: re.sub(r"github\.repository_id != '\d+' && ", '', c)), 'R22-PUBLISH-IF'),
-    ('build-hosted: if inverted', lambda d: _sub_if(d['jobs']['build-hosted'], "github.repository_id != '1255628624'", "github.repository_id == '1255628624'"), 'R23-HOSTED-IF'),
+    ('publish: the repository pin dropped', lambda d: _pub_if(d, lambda c: c.replace("github.repository == 'restact/restactd' && ", '')), 'R22-PUBLISH-IF'),
+    ('publish: the visibility guard dropped', lambda d: _pub_if(d, lambda c: c.replace(CONFIRMED_PUBLIC + ' && ', '')), 'R22-PUBLISH-IF'),
+    ('publish: decided on the repository id', lambda d: _pub_if(d, lambda c: c.replace(CONFIRMED_PUBLIC, "github.repository_id != '42'")), 'R22-PUBLISH-IF'),
+    ('build-hosted: the old private-only skip (a public nightly would build)', lambda d: d['jobs']['build-hosted'].__setitem__('if', '${{ github.event.repository.private != true }}'), 'R23-HOSTED-IF'),
+    ('build-hosted: if inverted', lambda d: _sub_if(d['jobs']['build-hosted'], "github.event.repository.private != true", "github.event.repository.private == true"), 'R23-HOSTED-IF'),
     ('--push added to a non-publish job', lambda d: _add_step(d['jobs']['build-linux-x86_64'], {'run': 'docker buildx build --push -t x .'}), 'R24-NOPUSH'),
     ('the checksums attestation step given an if:', _attest_if, 'R25-ATTEST-IF'),
     ('a build version from github.ref_name', lambda d: _build_version(d, '${{ github.ref_name }}'), 'R26-VERSION-SRC'),
@@ -944,7 +950,10 @@ R2_MUTANTS = [
     ('publish: upload without asset-names.sh', lambda d: _step_sub(d['jobs']['publish'], _is_upload, 'scripts/release/asset-names.sh', 'ls'), 'R38-UPLOAD'),
     ('verify: --x86-only keyed on the event name', lambda d: _set_env(d['jobs']['verify'], _is_xonly, 'PRIVATE', "${{ github.event_name == 'workflow_dispatch' }}"), 'R39-PRIVATE-FLAG'),
     ('image: --amd64-only keyed on the event name', lambda d: _set_env(d['jobs']['image'], _is_aonly, 'PRIVATE', "${{ github.event_name != 'push' }}"), 'R39-PRIVATE-FLAG'),
-    ('verify: --x86-only always passed', lambda d: _step_sub(d['jobs']['verify'], _is_xonly, 'if [ "$PRIVATE" = true ]; then', 'if true; then'), 'R39-PRIVATE-FLAG'),
+    ('verify: --x86-only always passed', lambda d: _step_sub(d['jobs']['verify'], _is_xonly, 'if [ "$PRIVATE" = true ] || [ "$CHANNEL" = nightly ]; then', 'if true; then'), 'R39-PRIVATE-FLAG'),
+    ('verify: --x86-only for a private repository only (the nightly channel dropped)', lambda d: _step_sub(d['jobs']['verify'], _is_xonly, ' || [ "$CHANNEL" = nightly ]', ''), 'R39-PRIVATE-FLAG'),
+    ('verify: --x86-only for a nightly only (the private test dropped)', lambda d: _step_sub(d['jobs']['verify'], _is_xonly, '[ "$PRIVATE" = true ] || ', ''), 'R39-PRIVATE-FLAG'),
+    ('verify: --x86-only CHANNEL read from the input', lambda d: _set_env(d['jobs']['verify'], _is_xonly, 'CHANNEL', '${{ inputs.channel }}'), 'R39-PRIVATE-FLAG'),
     ('image: --amd64-only under the inverse condition', lambda d: _step_sub(d['jobs']['image'], _is_aonly, '"$PRIVATE" = true', '"$PRIVATE" != true'), 'R39-PRIVATE-FLAG'),
     ('the pins comparison made non-fatal', lambda d: _step_sub(d['jobs']['verify'], _is_pins, '|| { echo', '|| true || { echo'), 'R41-PINS-EXEC'),
     ('the digest comparison replaced by true', lambda d: _step_sub(d['jobs']['publish'], _is_digest, '[ -n "$want" ] && [ "$got" = "$want" ]', 'true'), 'R42-DIGEST-EXEC'),
@@ -1072,10 +1081,10 @@ def check_release_r3(t, d):
     # --verify-tag: the draft is created only for a tag that exists.
     if res['absent'] is not None and not any(c.startswith('release create') and '--verify-tag' in c for c in res['absent'][1]):
         out.append('R43-STATE-EXEC publish: gh release create must pass --verify-tag')
-    # R48: the pins step runs whenever the repository is not private, nothing narrower.
+    # R48: the pins step runs for a public run that is not a nightly, nothing narrower.
     i_pins = _find(d['jobs']['verify'], _is_pins)
-    if i_pins is None or steps(d['jobs']['verify'])[i_pins].get('if') != '${{ %s }}' % NOT_PRIVATE:
-        out.append('R48-PINS-IF verify: the pins step must carry exactly `if: ${{ %s }}`' % NOT_PRIVATE)
+    if i_pins is None or steps(d['jobs']['verify'])[i_pins].get('if') != '${{ %s }}' % NOT_NIGHTLY_SHAPE:
+        out.append('R48-PINS-IF verify: the pins step must carry exactly `if: ${{ %s }}`' % NOT_NIGHTLY_SHAPE)
     # R49: the assets step, executed: it passes a consistent directory and fails on a bare line, a stray file, a tampered file.
     for case, ok in (('good', True), ('bare', False), ('stray', False), ('tampered', False)):
         rc = exec_sum_step(d, case)
@@ -1131,6 +1140,7 @@ R3_MUTANTS = [
     ('sha256sum -c without --strict', lambda d: _step_sub(d['jobs']['publish'], _is_sumc, ' --strict', ''), 'R47-STRICT'),
     ('the sum step: asset-names.sh || true', lambda d: _step_sub(d['jobs']['publish'], _is_sumc, 'scripts/release/asset-names.sh assets > /dev/null', 'scripts/release/asset-names.sh assets > /dev/null || true'), 'R49-SUM-EXEC'),
     ('the sum step: --ignore-missing', lambda d: _step_sub(d['jobs']['publish'], _is_sumc, 'sha256sum -c --strict', 'sha256sum -c --ignore-missing'), 'R47-STRICT'),
+    ('the pins step on the old private-only skip', lambda d: _set_key(d['jobs']['verify'], _is_pins, 'if', '${{ github.event.repository.private != true }}'), 'R48-PINS-IF'),
     ('the pins step narrowed to never run', lambda d: _set_key(d['jobs']['verify'], _is_pins, 'if', '${{ false }}'), 'R48-PINS-IF'),
     ('create without --verify-tag', lambda d: _step_sub(d['jobs']['publish'], _is_create, ' --verify-tag', ''), 'R43-STATE-EXEC'),
     ('pins: only the x86_64 target compared', lambda d: _step_sub(d['jobs']['verify'], _is_pins, 'for target in x86_64-unknown-linux-gnu aarch64-unknown-linux-gnu aarch64-apple-darwin; do', 'for target in x86_64-unknown-linux-gnu; do'), 'R41-PINS-EXEC'),
@@ -1197,6 +1207,8 @@ DOCS_MUTANTS = [
     ('verify docs-sha step without its private skip', lambda d: [x.pop('if') for x in steps(d['jobs']['verify']) if 'restactd-docs-v' in x.get('run', '') and 'sha256sum' in x.get('run', '')], 'R50-DOCS-VERIFY-IF'),
     ('verify docs-sha step on the visibility flag', lambda d: [x.__setitem__('if', '${{ !github.event.repository.private }}') for x in steps(d['jobs']['verify']) if 'restactd-docs-v' in x.get('run', '') and 'sha256sum' in x.get('run', '')], 'R50-DOCS-VERIFY-IF'),
     ('docs without the private skip', lambda d: d['jobs']['docs'].pop('if'), 'R50-DOCS-IF'),
+    ('docs on the old private-only skip (a public nightly would build the docs)', lambda d: d['jobs']['docs'].__setitem__('if', '${{ github.event.repository.private != true }}'), 'R50-DOCS-IF'),
+    ('verify docs-sha step on the old private-only skip', lambda d: [x.__setitem__('if', '${{ github.event.repository.private != true }}') for x in steps(d['jobs']['verify']) if 'restactd-docs-v' in x.get('run', '') and 'sha256sum' in x.get('run', '')], 'R50-DOCS-VERIFY-IF'),
     ('docs routed to arc-restact', lambda d: d['jobs']['docs'].__setitem__('runs-on', ROUTED % 'arc-restact'), 'R50-DOCS-HOSTED'),
     ('docs without needs preflight', lambda d: d['jobs']['docs'].__setitem__('needs', []), 'R50-DOCS-NEEDS'),
     ('docs with cache: pnpm', _docs_cache, 'R50-DOCS-NOCACHE'),
@@ -1205,6 +1217,8 @@ DOCS_MUTANTS = [
     ('docs without DOCS_SITE_IN_IMAGE', lambda d: d['jobs']['docs'].get('env', {}).pop('DOCS_SITE_IN_IMAGE', None), 'R50-DOCS-SETUP'),
     ('docs gate without DOCS_SITE', lambda d: _docs_env_del(d, 'DOCS_SITE'), 'R50-DOCS-ENV'),
     ('docs gate without DOCS_BASE', lambda d: _docs_env_del(d, 'DOCS_BASE'), 'R50-DOCS-ENV'),
+    ('docs gate without DOCS_REF', lambda d: _docs_env_del(d, 'DOCS_REF'), 'R50-DOCS-ENV'),
+    ('docs gate with DOCS_REF on main', lambda d: _docs_step(d, _is_docs_chk).setdefault('env', {}).__setitem__('DOCS_REF', 'main'), 'R50-DOCS-ENV'),
     ('docs gate with the wrong base', lambda d: _docs_step(d, _is_docs_chk).setdefault('env', {}).__setitem__('DOCS_BASE', '/'), 'R50-DOCS-ENV'),
     ('docs gate replaced by a bare build', lambda d: _docs_step(d, _is_docs_chk).__setitem__('run', 'cd docs-site && pnpm build'), 'R50-DOCS-GATE'),
     ('docs artifact renamed so verify would miss it', _docs_upload_name, 'R50-DOCS-UPLOAD'),
@@ -1230,8 +1244,8 @@ esac
 """
 
 PF_ENV = {'TAG': '${{ github.ref_name }}', 'DISPATCH_VERSION': '${{ inputs.version }}', 'EVENT': '${{ github.event_name }}',
-          'CHANNEL': '${{ inputs.channel }}', 'REPO_ID': '${{ github.repository_id }}',
-          'GH_TOKEN': '${{ github.token }}', 'GH_REPO': '${{ github.repository }}'}
+          'CHANNEL': '${{ inputs.channel }}', 'PRIVATE': '${{ github.event.repository.private }}',
+          'NIGHTLY_PRERELEASE': '${{ vars.NIGHTLY_PRERELEASE }}', 'GH_TOKEN': '${{ github.token }}', 'GH_REPO': '${{ github.repository }}'}
 
 
 def _pf_run(refuse=True, skip=True, ref=True, chan=True, nightly_dispatch=True, skip_dispatch=False, push_dry=False):
@@ -1245,8 +1259,8 @@ def _pf_run(refuse=True, skip=True, ref=True, chan=True, nightly_dispatch=True, 
         lines.append('  echo "channel=release" >> "$GITHUB_OUTPUT"')
     lines.append(f'elif {nightly_cond}; then')
     if refuse:
-        lines += ['  if [ "$REPO_ID" != 1255628624 ]; then',
-                  '    echo "::error::nightly prereleases are built only in the private repository" >&2',
+        lines += ['  if [ "$PRIVATE" != true ] && [ "$NIGHTLY_PRERELEASE" != true ]; then',
+                  '    echo "::error::nightly prereleases are built only in the private repository or when the NIGHTLY_PRERELEASE repository variable is true" >&2',
                   '    exit 1', '  fi']
     lines.append('  flags=()')
     if skip:
@@ -1265,12 +1279,12 @@ def _pf_step(job):
     return next((s for s in steps(job) if 'preflight.sh' in s.get('run', '')), None)
 
 
-def _pf_case(d, event, channel='', repo=PRIVATE_ID, ref='refs/heads/main', tag='v0.1.0', version='0.1.0-dev', skip=False, fail=False):
+def _pf_case(d, event, channel='', private='true', ref='refs/heads/main', tag='v0.1.0', version='0.1.0-dev', skip=False, fail=False):
     """Run the real channel step against a stub preflight.sh: (rc, stdout+stderr, GITHUB_OUTPUT text, [argv lines])."""
     import subprocess
     st = _pf_step(d['jobs']['preflight'])
     ctx = {'github.event_name': event, 'inputs.channel': channel, 'inputs.version': version, 'github.ref_name': tag,
-           'github.repository_id': repo, 'github.ref': ref}
+           'github.event.repository.private': private, 'github.ref': ref}
     with tempfile.TemporaryDirectory(prefix='wst-pf-') as tmp:
         fp = os.path.join(tmp, 'scripts', 'release', 'preflight.sh')
         os.makedirs(os.path.dirname(fp))
@@ -1278,7 +1292,7 @@ def _pf_case(d, event, channel='', repo=PRIVATE_ID, ref='refs/heads/main', tag='
         os.chmod(fp, 0o755)
         outf, logf = os.path.join(tmp, 'out'), os.path.join(tmp, 'log')
         env = {'PATH': os.environ['PATH'], 'HOME': tmp, 'GITHUB_OUTPUT': outf, 'STUB_LOG': logf,
-               'GITHUB_EVENT_NAME': event, 'GITHUB_REF_NAME': tag, 'GITHUB_REF': ref, 'GITHUB_REPOSITORY_ID': repo}
+               'GITHUB_EVENT_NAME': event, 'GITHUB_REF_NAME': tag, 'GITHUB_REF': ref}
         if skip:
             env['STUB_SKIP'] = '1'
         if fail:
@@ -1355,7 +1369,7 @@ def check_nightly_step(d):
         return None
 
     need('a tag push', _pf_case(d, 'push', tag='v0.1.0'), with_channel(called(['--tag', 'v0.1.0'], ['--nightly', '--dispatch-version']), 'release'))
-    need('a tag push in a public repository', _pf_case(d, 'push', repo='1', tag='v0.1.0'), with_channel(called(['--tag', 'v0.1.0'], ['--nightly']), 'release'))
+    need('a tag push in a public repository', _pf_case(d, 'push', private='false', tag='v0.1.0'), with_channel(called(['--tag', 'v0.1.0'], ['--nightly']), 'release'))
     sched = _pf_case(d, 'schedule')
     need('a schedule in the private repository', sched, with_channel(called(['--nightly', '--ref', 'refs/heads/main', '--skip-unchanged'], ['--tag', '--dispatch-version']), 'nightly'))
     need('a schedule: preflight.sh output reaches GITHUB_OUTPUT', sched, lambda rc, text, o, log: None if 'tag=nightly-20261112' in o.split('\n') and 'version=0.0.0-nightly.20261112' in o.split('\n') else f'GITHUB_OUTPUT lost the preflight lines: {o!r}')
@@ -1366,9 +1380,9 @@ def check_nightly_step(d):
     need('a dispatch with channel nightly from another ref', _pf_case(d, 'workflow_dispatch', channel='nightly', ref='refs/heads/topic'),
          lambda rc, text, o, log: None if log and '--ref' in tokens(log[0]) and tokens(log[0])[tokens(log[0]).index('--ref') + 1] == 'refs/heads/topic' else f'--ref must carry the dispatch ref refs/heads/topic, got {log}')
     need('a dispatch with channel dry-run', _pf_case(d, 'workflow_dispatch', channel='dry-run', version='0.1.0-dev'), with_channel(called(['--dispatch-version', '0.1.0-dev'], ['--nightly', '--tag']), 'dry-run'))
-    need('a dry-run dispatch in a public repository', _pf_case(d, 'workflow_dispatch', channel='dry-run', repo='1', version='0.1.0-dev'), with_channel(called(['--dispatch-version', '0.1.0-dev'], ['--nightly']), 'dry-run'))
-    need('a schedule outside the private repository', _pf_case(d, 'schedule', repo='1'), refused)
-    need('a nightly dispatch outside the private repository', _pf_case(d, 'workflow_dispatch', channel='nightly', repo='1'), refused)
+    need('a dry-run dispatch in a public repository', _pf_case(d, 'workflow_dispatch', channel='dry-run', private='false', version='0.1.0-dev'), with_channel(called(['--dispatch-version', '0.1.0-dev'], ['--nightly']), 'dry-run'))
+    need('a schedule outside the private repository', _pf_case(d, 'schedule', private='false'), refused)
+    need('a nightly dispatch outside the private repository', _pf_case(d, 'workflow_dispatch', channel='nightly', private='false'), refused)
     need('a failing preflight.sh on the nightly path', _pf_case(d, 'schedule', fail=True), lambda rc, text, o, log: None if rc != 0 and not chan_lines(o) else f'the step must fail and write no channel line: rc={rc} out={o!r}')
     return out
 
@@ -1431,7 +1445,7 @@ def check_release_nightly(t, d):
     out = []
     jobs = d['jobs']
     pf = jobs['preflight']
-    want_if = f"github.event_name != 'schedule' || github.repository_id == '{PRIVATE_ID}'"
+    want_if = "github.event_name != 'schedule' || github.event.repository.private == true || vars.NIGHTLY_PRERELEASE == 'true'"
     if norm(pf.get('if', '')) != want_if:
         out.append(f'N02-PREFLIGHT-IF preflight: if must be exactly [{want_if}] so a copied schedule in another repository skips everything, got [{norm(pf.get("if", ""))}]')
     pstep = _pf_step(pf)
@@ -1462,7 +1476,7 @@ def check_release_nightly(t, d):
     need = [need] if isinstance(need, str) else list(need or [])
     if sorted(need) != ['preflight', 'verify']:
         out.append(f'N16-NEEDS publish-nightly: needs must be exactly [preflight, verify], got {need}')
-    want_pn = (f"!cancelled() && github.repository_id == '{PRIVATE_ID}' && github.ref == 'refs/heads/main' && needs.preflight.result == 'success' "
+    want_pn = ("!cancelled() && " + NIGHTLY_OK + " && github.ref == 'refs/heads/main' && needs.preflight.result == 'success' "
                "&& needs.verify.result == 'success' && needs.preflight.outputs.channel == 'nightly' && needs.preflight.outputs.skip != 'true'")
     if norm(pn.get('if', '')) != want_pn:
         out.append(f'N16-IF publish-nightly: if must be exactly [{want_pn}] (explicit results: image, build-hosted and docs are skipped transitive needs), got [{norm(pn.get("if", ""))}]')
@@ -1471,15 +1485,15 @@ def check_release_nightly(t, d):
     if pn.get('timeout-minutes') != 15:
         out.append(f'N16-TIMEOUT publish-nightly: timeout-minutes must be 15, got {pn.get("timeout-minutes")}')
     pt = yaml.safe_dump(pn)
-    for pat in ('attest', 'docker', 'push-images', 'skopeo', 'id-token', 'packages', 'repository.private'):
+    for pat in ('attest', 'docker', 'push-images', 'skopeo', 'id-token', 'packages', 'repository_id'):
         if pat in pt:
-            out.append(f'N16-SCOPE publish-nightly: mentions {pat}; it makes no attestation, no image and decides on the repository id alone')
+            out.append(f'N16-SCOPE publish-nightly: mentions {pat}; it makes no attestation, no image and decides on the visibility flag alone')
     ss = steps(pn)
     ck = [s for s in ss if str(s.get('uses', '')).startswith('actions/checkout@')]
     dl = [s for s in ss if str(s.get('uses', '')).startswith('actions/download-artifact@')]
     rn_ = [s for s in ss if 'publish-nightly.sh' in s.get('run', '')]
-    if len(ss) != 4 or len(ck) != 1 or len(dl) != 1 or len(rn_) != 1:
-        out.append(f'N16-STEPS publish-nightly: steps must be exactly the guard, checkout, download release-assets and the publish-nightly.sh call, got {len(ss)}')
+    if len(ss) != 3 or len(ck) != 1 or len(dl) != 1 or len(rn_) != 1:
+        out.append(f'N16-STEPS publish-nightly: steps must be exactly checkout, download release-assets and the publish-nightly.sh call, got {len(ss)}')
     else:
         if not (ss.index(ck[0]) < ss.index(dl[0]) < ss.index(rn_[0])):
             out.append('N16-STEPS publish-nightly: order must be checkout, download, publish')
@@ -1494,18 +1508,12 @@ def check_release_nightly(t, d):
         call = ' '.join(rn_[0]['run'].split())
         if call != 'scripts/release/publish-nightly.sh --tag "$TAG" --version "$VERSION" --sha "$SHA" --assets assets':
             out.append(f'N16-CALL publish-nightly: the run must be exactly scripts/release/publish-nightly.sh --tag "$TAG" --version "$VERSION" --sha "$SHA" --assets assets, got {call!r}')
-    # Every nightly decision hangs on the repository id, never on the visibility flag.
-    for what, text in (('the preflight if', str(pf.get('if', ''))), ('the channel step', yaml.safe_dump(pstep or {}))):
-        if 'repository.private' in text:
-            out.append(f'N20-REPO-ID {what}: a nightly decision must use github.repository_id, never github.event.repository.private')
-    # The event payload is not guaranteed on every trigger (a schedule's is not a webhook's): only the push-only publish job may read it.
+    # Every nightly decision hangs on the visibility flag, never the repository id (which survives the flip).
     # Every string in a job, and in the workflow-level env/defaults, is normalised (case, spaces around dots, ['x'] index syntax) first.
-    for n, part in [(n, job) for n, job in jobs.items() if n != 'publish'] + [(k, d[k]) for k in ('env', 'defaults') if k in d]:
+    for n, part in list(jobs.items()) + [(k, d[k]) for k in ('env', 'defaults') if k in d]:
         text = _norm_expr(part)
-        if 'github.event.repository' in text:
-            out.append(f'N20-REPO-ID {n}: reads github.event.repository.* (not guaranteed on every trigger); decide on github.repository_id')
-        if 'github_event_path' in text:
-            out.append(f'N20-REPO-ID {n}: reads $GITHUB_EVENT_PATH (the payload is not guaranteed on every trigger); decide on github.repository_id')
+        if 'repository_id' in text:
+            out.append(f'N20-REPO-ID {n}: reads the repository id; decide on github.event.repository.private')
     return out
 
 
@@ -1557,9 +1565,12 @@ def _drop_key(job_fn, key):
 
 NIGHTLY_MUTANTS = [
     ('preflight: the schedule repository condition removed', lambda d: d['jobs']['preflight'].pop('if'), 'N02-PREFLIGHT-IF'),
-    ('preflight: the condition on the visibility flag', lambda d: d['jobs']['preflight'].__setitem__('if', "${{ github.event_name != 'schedule' || !github.event.repository.private }}"), 'N02-PREFLIGHT-IF'),
+    ('preflight: the condition on the negated visibility flag', lambda d: d['jobs']['preflight'].__setitem__('if', "${{ github.event_name != 'schedule' || !github.event.repository.private }}"), 'N02-PREFLIGHT-IF'),
     ('preflight: the condition inverted', lambda d: _sub_if(d['jobs']['preflight'], "github.event_name != 'schedule'", "github.event_name == 'schedule'"), 'N02-PREFLIGHT-IF'),
-    ('preflight: an id other than the private repository', lambda d: _sub_if(d['jobs']['preflight'], PRIVATE_ID, '42'), 'N02-PREFLIGHT-IF'),
+    ('preflight: the repository variable dropped', lambda d: _sub_if(d['jobs']['preflight'], " || vars.NIGHTLY_PRERELEASE == 'true'", ''), 'N02-PREFLIGHT-IF'),
+    ('preflight: the variable read as truthy', lambda d: _sub_if(d['jobs']['preflight'], "vars.NIGHTLY_PRERELEASE == 'true'", 'vars.NIGHTLY_PRERELEASE'), 'N02-PREFLIGHT-IF'),
+    ('preflight: a repository that is not confirmed private', lambda d: _sub_if(d['jobs']['preflight'], '== true', '== false'), 'N02-PREFLIGHT-IF'),
+    ('preflight: the condition on the repository id', lambda d: d['jobs']['preflight'].__setitem__('if', "${{ github.event_name != 'schedule' || github.repository_id == '42' }}"), 'N02-PREFLIGHT-IF'),
     ('preflight: GH_TOKEN dropped from the step', lambda d: _pf_step(d['jobs']['preflight'])['env'].pop('GH_TOKEN'), 'N03-GH-ENV'),
     ('preflight: GH_REPO dropped from the step', lambda d: _pf_step(d['jobs']['preflight'])['env'].pop('GH_REPO'), 'N03-GH-ENV'),
     ('preflight: GH_TOKEN from a secret', lambda d: _pf_step(d['jobs']['preflight'])['env'].__setitem__('GH_TOKEN', '${{ secrets.NIGHTLY_TOKEN }}'), 'N03-GH-ENV'),
@@ -1591,15 +1602,19 @@ NIGHTLY_MUTANTS = [
     ('publish-nightly: absent', lambda d: d['jobs'].pop('publish-nightly'), 'R03-JOBS'),
     ('publish-nightly: also needs image', lambda d: _pn(d).__setitem__('needs', ['preflight', 'verify', 'image']), 'N16-NEEDS'),
     ('publish-nightly: not gated on verify', lambda d: _pn(d).__setitem__('needs', ['preflight']), 'N16-NEEDS'),
-    ('publish-nightly: the repository id dropped', lambda d: _pn_if(d, f"github.repository_id == '{PRIVATE_ID}' && ", ''), 'N16-IF'),
-    ('publish-nightly: the repository id changed', lambda d: _pn_if(d, PRIVATE_ID, '42'), 'N16-IF'),
+    ('publish-nightly: the visibility test dropped', lambda d: _pn_if(d, NIGHTLY_OK + " && ", ''), 'N16-IF'),
+    ('publish-nightly: the repository variable dropped', lambda d: _pn_if(d, " || vars.NIGHTLY_PRERELEASE == 'true'", ''), 'N16-IF'),
+    ('publish-nightly: the private test dropped', lambda d: _pn_if(d, 'github.event.repository.private == true || ', ''), 'N16-IF'),
+    ('publish-nightly: the variable read as truthy', lambda d: _pn_if(d, "vars.NIGHTLY_PRERELEASE == 'true'", 'vars.NIGHTLY_PRERELEASE'), 'N16-IF'),
+    ('publish-nightly: not confirmed private', lambda d: _pn_if(d, 'private == true', 'private == false'), 'N16-IF'),
     ('publish-nightly: the main ref dropped', lambda d: _pn_if(d, "github.ref == 'refs/heads/main' && ", ''), 'N16-IF'),
     ('publish-nightly: the channel condition dropped', lambda d: _pn_if(d, " && needs.preflight.outputs.channel == 'nightly'", ''), 'N16-IF'),
     ('publish-nightly: the skip condition dropped', lambda d: _pn_if(d, " && needs.preflight.outputs.skip != 'true'", ''), 'N16-IF'),
     ('publish-nightly: the verify result dropped', lambda d: _pn_if(d, " && needs.verify.result == 'success'", ''), 'N16-IF'),
     ('publish-nightly: the preflight result dropped', lambda d: _pn_if(d, " && needs.preflight.result == 'success'", ''), 'N16-IF'),
     ('publish-nightly: an implicit success() instead of explicit results', lambda d: _pn(d).__setitem__('if', "${{ !cancelled() }}"), 'N16-IF'),
-    ('publish-nightly: decided on the visibility flag', lambda d: _pn_if(d, f"github.repository_id == '{PRIVATE_ID}'", 'github.event.repository.private'), 'N16-IF'),
+    ('publish-nightly: decided on the repository id', lambda d: _pn_if(d, 'github.event.repository.private == true', "github.repository_id == '42'"), 'N16-IF'),
+    ('publish-nightly: a truthy visibility flag', lambda d: _pn_if(d, 'github.event.repository.private == true', 'github.event.repository.private'), 'N16-IF'),
     ('publish-nightly: an environment', lambda d: _pn(d).__setitem__('environment', 'release'), 'N16-ENV'),
     ('publish-nightly: a 30 minute timeout', lambda d: _pn(d).__setitem__('timeout-minutes', 30), 'N16-TIMEOUT'),
     ('publish-nightly: an attestation step', lambda d: _add_step(_pn(d), {'uses': 'actions/attest-build-provenance@a2bbfa25375fe432b6a289bc6b6cd05ecd0c4c32', 'with': {'subject-checksums': 'assets/checksums.txt'}}), 'N16-SCOPE'),
@@ -1610,22 +1625,23 @@ NIGHTLY_MUTANTS = [
     ('publish-nightly: the wrong artifact', lambda d: _set_with(_pn(d), lambda x: str(x.get('uses', '')).startswith('actions/download-artifact@'), 'name', 'build-x86_64-unknown-linux-gnu'), 'N16-DOWNLOAD'),
     ('publish-nightly: the token from a secret', lambda d: _pn_step(d, _is_pn_run)['env'].__setitem__('GH_TOKEN', '${{ secrets.NIGHTLY_TOKEN }}'), 'N16-ENV-VARS'),
     ('publish-nightly: the sha from the event', lambda d: _pn_step(d, _is_pn_run)['env'].__setitem__('SHA', '${{ github.event.after }}'), 'N16-ENV-VARS'),
-    ('build-hosted: the visibility flag in bracket spelling', lambda d: d['jobs']['build-hosted'].__setitem__('if', "${{ !github.event['repository']['private'] }}"), 'N20-REPO-ID'),
-    ('build-hosted: the visibility flag in double-quoted bracket spelling', lambda d: d['jobs']['build-hosted'].__setitem__('if', '${{ !github.event["repository"].private }}'), 'N20-REPO-ID'),
-    ('build-hosted: the visibility flag with spaces around the dots', lambda d: d['jobs']['build-hosted'].__setitem__('if', '${{ !github . event . repository . private }}'), 'N20-REPO-ID'),
-    ('build-hosted: the visibility flag in mixed case', lambda d: d['jobs']['build-hosted'].__setitem__('if', '${{ !GitHub.Event.Repository.Private }}'), 'N20-REPO-ID'),
-    ('a workflow-level env reading the visibility flag', lambda d: d.__setitem__('env', {'PRIV': '${{ github.event.repository.private }}'}), 'N20-REPO-ID'),
-    ('a workflow-level default reading the visibility flag', lambda d: d.__setitem__('defaults', {'run': {'working-directory': '${{ github.event.repository.name }}'}}), 'N20-REPO-ID'),
-    ('build-hosted: a run reading $GITHUB_EVENT_PATH', lambda d: d['jobs']['build-hosted']['steps'].append({'run': 'jq .repository.private "$GITHUB_EVENT_PATH"'}), 'N20-REPO-ID'),
-    ('build-hosted: the visibility flag put back on its if', lambda d: d['jobs']['build-hosted'].__setitem__('if', '${{ !github.event.repository.private }}'), 'N20-REPO-ID'),
-    ('an upload-artifact retention from the visibility flag', lambda d: [x['with'].__setitem__('retention-days', '${{ github.event.repository.private && 1 || 7 }}') for x in steps(d['jobs']['runners']) if str(x.get('uses', '')).startswith('actions/upload-artifact@')], 'N20-REPO-ID'),
+    ('build-hosted: the repository id in bracket spelling', lambda d: d['jobs']['build-hosted'].__setitem__('if', "${{ github['repository_id'] != '42' }}"), 'N20-REPO-ID'),
+    ('build-hosted: the repository id in double-quoted bracket spelling', lambda d: d['jobs']['build-hosted'].__setitem__('if', '${{ github["repository_id"] != 42 }}'), 'N20-REPO-ID'),
+    ('build-hosted: the repository id with spaces around the dots', lambda d: d['jobs']['build-hosted'].__setitem__('if', '${{ github . repository_id != 42 }}'), 'N20-REPO-ID'),
+    ('build-hosted: the repository id in mixed case', lambda d: d['jobs']['build-hosted'].__setitem__('if', '${{ GitHub.Repository_Id != 42 }}'), 'N20-REPO-ID'),
+    ('a workflow-level env reading the repository id', lambda d: d.__setitem__('env', {'RID': '${{ github.repository_id }}'}), 'N20-REPO-ID'),
+    ('a workflow-level default reading the repository id', lambda d: d.__setitem__('defaults', {'run': {'working-directory': '${{ github.repository_id }}'}}), 'N20-REPO-ID'),
+    ('build-hosted: a run reading $GITHUB_REPOSITORY_ID', lambda d: d['jobs']['build-hosted']['steps'].append({'run': 'test "$GITHUB_REPOSITORY_ID" != 42'}), 'N20-REPO-ID'),
+    ('build-hosted: the repository id put back on its if', lambda d: d['jobs']['build-hosted'].__setitem__('if', "${{ github.repository_id != '42' }}"), 'N20-REPO-ID'),
+    ('an upload-artifact retention from the repository id', lambda d: [x['with'].__setitem__('retention-days', "${{ github.repository_id == '42' && 1 || 7 }}") for x in steps(d['jobs']['runners']) if str(x.get('uses', '')).startswith('actions/upload-artifact@')], 'N20-REPO-ID'),
     ('publish-nightly: the version from the tag output', lambda d: _pn_step(d, _is_pn_run)['env'].__setitem__('VERSION', '${{ needs.preflight.outputs.tag }}'), 'N16-EXEC'),
     ('publish-nightly: the tag from the ref name', lambda d: _pn_step(d, _is_pn_run)['env'].__setitem__('TAG', '${{ github.ref_name }}'), 'N16-ENV-VARS'),
     ('publish-nightly: the --sha argument dropped', lambda d: _step_sub(_pn(d), _is_pn_run, ' --sha "$SHA"', ''), 'N16-CALL'),
     ('publish-nightly: the assets from elsewhere', lambda d: _step_sub(_pn(d), _is_pn_run, '--assets assets', '--assets .'), 'N16-CALL'),
-    ('publish-nightly: a hosted literal runner', lambda d: _pn(d).__setitem__('runs-on', 'ubuntu-latest'), 'R05-RUNNER'),
-    ('publish-nightly: the heavy pool', lambda d: _pn(d).__setitem__('runs-on', ROUTED % 'arc-restact'), 'R05-RUNNER'),
-    ('publish-nightly: the guard step removed', lambda d: _pn(d)['steps'].pop(0), 'R06-GUARD'),
+    ('publish-nightly: a floating label', lambda d: _pn(d).__setitem__('runs-on', 'ubuntu-latest'), 'R05-RUNNER'),
+    ('publish-nightly: a visibility-routed expression', lambda d: _pn(d).__setitem__('runs-on', ROUTED % 'arc-restact'), 'R05-RUNNER'),
+    ('publish-nightly: a self-hosted label', lambda d: _pn(d).__setitem__('runs-on', 'self-hosted'), 'R05-RUNNER'),
+    ('publish-nightly: a runner-refusal step added', lambda d: _pn(d)['steps'].insert(0, copy.deepcopy(REFUSAL_STEP)), 'R06-NOGUARD'),
     ('publish-nightly: id-token', lambda d: _pn(d)['permissions'].__setitem__('id-token', 'write'), 'R09-PRIV'),
     ('publish-nightly: contents read only', lambda d: _pn(d)['permissions'].__setitem__('contents', 'read'), 'R09-PRIV'),
     ('publish-nightly: no permissions block', lambda d: _pn(d).pop('permissions'), 'R09-PRIV'),
@@ -1679,15 +1695,20 @@ MUTANTS = [
     ('release', 'verify granted contents write', "  verify:\n    needs: preflight\n", "  verify:\n    permissions:\n      contents: write\n    needs: preflight\n", 'R09-PRIV'),
     ('release', 'write-all top-level permissions', "permissions:\n  contents: read\n\njobs:", "permissions: write-all\n\njobs:", 'R-PERMS'),
     ('release', 'verify drops its preflight dependency', "  verify:\n    needs: preflight\n", "  verify:\n", 'R04-PREFLIGHT'),
-    ('release', 'the image job on a hosted literal', "  image:\n    needs: [preflight, runners]\n    if: ${{ !cancelled() && !failure() && needs.preflight.result == 'success' && needs.preflight.outputs.channel != 'nightly' }}\n    runs-on: ${{ github.repository_id == '1255628624' && 'arc-restact' || 'ubuntu-latest' }}", "  image:\n    needs: [preflight, runners]\n    if: ${{ !cancelled() && !failure() && needs.preflight.result == 'success' && needs.preflight.outputs.channel != 'nightly' }}\n    runs-on: ubuntu-latest", 'R05-RUNNER'),
-    ('release', 'a heavy job on the light pool', "  runners:\n    needs: preflight\n    if: ${{ needs.preflight.outputs.skip != 'true' }}\n    runs-on: ${{ github.repository_id == '1255628624' && 'arc-restact'", "  runners:\n    needs: preflight\n    if: ${{ needs.preflight.outputs.skip != 'true' }}\n    runs-on: ${{ github.repository_id == '1255628624' && 'arc-light'", 'R05-RUNNER'),
-    ('release', 'the guard step removed from runners', "  runners:\n    needs: preflight\n    if: ${{ needs.preflight.outputs.skip != 'true' }}\n    runs-on: ${{ github.repository_id == '1255628624' && 'arc-restact' || 'ubuntu-latest' }}\n    timeout-minutes: 60\n    steps:\n      - name: refuse a non-hosted runner unless the repository is private\n        if: ${{ runner.environment != 'github-hosted' && github.repository_id != '1255628624' }}\n        run: |\n          echo \"::error::wrong runner\" >&2\n          exit 1\n", "  runners:\n    needs: preflight\n    if: ${{ needs.preflight.outputs.skip != 'true' }}\n    runs-on: ${{ github.repository_id == '1255628624' && 'arc-restact' || 'ubuntu-latest' }}\n    timeout-minutes: 60\n    steps:\n", 'R06-GUARD'),
+    ('release', 'the image job on a floating label', "  image:\n    needs: [preflight, runners]\n    if: ${{ !cancelled() && !failure() && needs.preflight.result == 'success' && needs.preflight.outputs.channel != 'nightly' }}\n    runs-on: ubuntu-26.04", "  image:\n    needs: [preflight, runners]\n    if: ${{ !cancelled() && !failure() && needs.preflight.result == 'success' && needs.preflight.outputs.channel != 'nightly' }}\n    runs-on: ubuntu-latest", 'R05-RUNNER'),
+    ('release', 'runners back on the routed expression', "  runners:\n    needs: preflight\n    if: ${{ needs.preflight.outputs.skip != 'true' }}\n    runs-on: ubuntu-26.04", "  runners:\n    needs: preflight\n    if: ${{ needs.preflight.outputs.skip != 'true' }}\n    runs-on: ${{ github.event.repository.private == true && 'arc-restact' || 'ubuntu-latest' }}", 'R05-RUNNER'),
+    ('release', 'a runner-refusal step added to runners', "  runners:\n    needs: preflight\n    if: ${{ needs.preflight.outputs.skip != 'true' }}\n    runs-on: ubuntu-26.04\n    timeout-minutes: 60\n    steps:\n", "  runners:\n    needs: preflight\n    if: ${{ needs.preflight.outputs.skip != 'true' }}\n    runs-on: ubuntu-26.04\n    timeout-minutes: 60\n    steps:\n      - name: refuse a non-hosted runner unless the repository is private\n        if: ${{ runner.environment != 'github-hosted' }}\n        run: exit 1\n", 'R06-NOGUARD'),
     ('release', 'a self-hosted label in the hosted matrix', "- os: macos-15", "- os: arc-restact", 'R07-HOSTED'),
-    ('release', 'build-hosted without the private skip', "    if: ${{ github.repository_id != '1255628624' }}\n", "", 'R07-HOSTED'),
-    ('release', 'publish on a self-hosted pool', "    runs-on: ubuntu-latest\n    environment: release", "    runs-on: ${{ github.repository_id == '1255628624' && 'arc-restact' || 'ubuntu-latest' }}\n    environment: release", 'R08-PUBLISH'),
+    ('release', 'build-hosted without the private skip', "    if: ${{ github.event.repository.private != true && needs.preflight.outputs.channel != 'nightly' }}\n", "", 'R07-HOSTED'),
+    ('release', 'publish on the routed pool', "    runs-on: ubuntu-26.04\n    environment: release", "    runs-on: ${{ github.event.repository.private == true && 'arc-restact' || 'ubuntu-latest' }}\n    environment: release", 'R08-PUBLISH'),
+    ('release', 'publish on a floating label', "    runs-on: ubuntu-26.04\n    environment: release", "    runs-on: ubuntu-latest\n    environment: release", 'R08-PUBLISH'),
+    ('release', 'a floating label in the hosted matrix', "- os: macos-15", "- os: macos-latest", 'R07-HOSTED'),
     ('release', 'publish without the release environment', "    environment: release\n", "", 'R08-PUBLISH'),
     ('release', 'publish that also runs on dispatch', "github.event_name == 'push' && ", "", 'R08-PUBLISH'),
-    ('release', 'publish that ignores a private repository', " && !github.event.repository.private && !cancelled()", " && !cancelled()", 'R08-PUBLISH'),
+    ('release', 'publish that ignores a private repository', " && " + CONFIRMED_PUBLIC + " && !cancelled()", " && !cancelled()", 'R08-PUBLISH'),
+    ('release', 'publish that runs on a private repository', CONFIRMED_PUBLIC + " && !cancelled()", "toJSON(github.event.repository.private) == 'true' && !cancelled()", 'R08-PUBLISH'),
+    ('release', 'publish that runs when visibility is unknown', CONFIRMED_PUBLIC + " && !cancelled()", "github.event.repository.private != true && !cancelled()", 'R08-PUBLISH'),
+    ('release', 'publish that treats a missing field as public', CONFIRMED_PUBLIC + " && !cancelled()", "github.event.repository.private == false && !cancelled()", 'R08-PUBLISH'),
     ('release', 'id-token granted to a build job', "  build-hosted:\n    needs: [preflight, runners]\n", "  build-hosted:\n    permissions:\n      id-token: write\n    needs: [preflight, runners]\n", 'R09-PRIV'),
     ('release', 'a cache in a build', "      - run: scripts/release/build-runners.sh\n", "      - uses: actions/cache@8d9e4a1c5b7f3a2d6e0c9b8a7f6e5d4c3b2a1f0e # v4\n        with:\n          path: target\n          key: k\n      - run: scripts/release/build-runners.sh\n", 'R-BANNED'),
     ('release', 'a QEMU step', "      - uses: docker/setup-buildx-action", "      - uses: docker/setup-qemu-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3\n      - uses: docker/setup-buildx-action", 'R-BANNED'),
@@ -1697,8 +1718,8 @@ MUTANTS = [
     ('release', 'no subject-checksums attestation', "          subject-checksums: checksums.txt\n", "          subject-path: dist/x\n", 'R14-ATTEST'),
     ('release', 'an unguarded image push', "        if: ${{ vars.PUBLISH_APPROVED == 'true' }}\n", "", 'R15-PUSH'),
     ('release', 'skopeo from the runner PATH', "docker run --rm -v \"$PWD:/w\" quay.io/skopeo/stable@sha256:1111111111111111111111111111111111111111111111111111111111111111 copy", "skopeo copy", 'R21-SKOPEO'),
-    ('release', 'an artifact kept for the default 90 days', "          name: runners\n          path: dist/runners\n          retention-days: ${{ github.repository_id == '1255628624' && 1 || 7 }}\n", "          name: runners\n          path: dist/runners\n", 'R16-RETENTION'),
-    ('release', 'an artifact kept for one day', "          name: runners\n          path: dist/runners\n          retention-days: ${{ github.repository_id == '1255628624' && 1 || 7 }}\n", "          name: runners\n          path: dist/runners\n          retention-days: 1\n", 'R16-RETENTION'),
+    ('release', 'an artifact kept for the default 90 days', "          name: runners\n          path: dist/runners\n          retention-days: ${{ github.event.repository.private == true && 1 || 7 }}\n", "          name: runners\n          path: dist/runners\n", 'R16-RETENTION'),
+    ('release', 'an artifact kept for one day', "          name: runners\n          path: dist/runners\n          retention-days: ${{ github.event.repository.private == true && 1 || 7 }}\n", "          name: runners\n          path: dist/runners\n          retention-days: 1\n", 'R16-RETENTION'),
     ('release', 'hosted build not using the composite action', "      - uses: ./.github/actions/release-build\n        with:\n          target: ${{ matrix.target }}\n", "      - run: cargo build --release\n", 'R17-BUILD'),
     ('release', 'a workflow input interpolated into a shell', "scripts/release/preflight.sh --dispatch-version \"$DISPATCH_VERSION\"", "scripts/release/preflight.sh --dispatch-version ${{ inputs.version }}", 'R18-INJECTION'),
     ('release', 'the tag name interpolated into a shell', "gh release edit \"$TAG\" --draft=false", "gh release edit ${{ github.ref_name }} --draft=false", 'R18-INJECTION'),
@@ -1708,7 +1729,9 @@ MUTANTS = [
     ('docker', 'a tag trigger', "on:\n  workflow_dispatch:", "on:\n  push:\n    tags: ['v*']\n  workflow_dispatch:", 'D01-TRIGGER'),
     ('docker', 'a registry login and push', "      - run: docker build", "      - uses: docker/login-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3\n      - run: docker build", 'D03-NOPUSH'),
     ('docker', 'the -pg variant', "restactd-check:default .", "restactd-check:default . && docker build -t restactd-check:pg --build-arg WITH_PG=1 -pg .", 'D03-NOPUSH'),
-    ('docker', 'a hosted literal runner', "runs-on: ${{ github.repository_id == '1255628624' && 'arc-restact' || 'ubuntu-latest' }}", "runs-on: ubuntu-latest", 'D05-RUNNER'),
+    ('docker', 'a floating label', "runs-on: ubuntu-26.04", "runs-on: ubuntu-latest", 'D05-RUNNER'),
+    ('docker', 'a visibility-routed expression', "runs-on: ubuntu-26.04", "runs-on: ${{ github.event.repository.private == true && 'arc-restact' || 'ubuntu-latest' }}", 'D05-RUNNER'),
+    ('docker', 'a runner-refusal step added', "    steps:\n", "    steps:\n      - name: refuse a non-hosted runner unless the repository is private\n        if: ${{ runner.environment != 'github-hosted' }}\n        run: exit 1\n", 'D06-NOGUARD'),
     ('docker', 'a missing boot smoke', "      - run: scripts/ci/image-boot-smoke.sh restactd-check:default\n", "", 'D06-CHECKS'),
     ('action', 'a non-composite action', "using: composite", "using: node20", 'A01-COMPOSITE'),
     ('action', 'an input interpolated into a shell', "run: scripts/release/build-target.sh \"$TARGET\" \"$VERSION\"", "run: scripts/release/build-target.sh ${{ inputs.target }} \"$VERSION\"", 'A02-INJECTION'),
@@ -1814,6 +1837,428 @@ NOTICES_MUTANTS = [
 GOOD = {'release': 'release.good.yml', 'docker': 'docker.good.yml', 'action': 'action.good.yml'}
 REAL = {'release': '.github/workflows/release.yml', 'docker': '.github/workflows/docker.yml',
         'action': '.github/actions/release-build/action.yml'}
+
+
+# ---- nightly prereleases from a public repository (restact/restactd#2139) ------------------------------
+# Written first, red until release.yml changed. The nightly path is allowed when the repository is private OR the
+# repository variable NIGHTLY_PRERELEASE is 'true'; the nightly SHAPE (x86_64 only: no build-hosted, docs, pins
+# check or three-target checksums) is keyed on the preflight channel, not on privacy. Conditions are EVALUATED
+# (a small GitHub-expression evaluator), the preflight step and the checksums step are EXECUTED against stubs,
+# so the cases pin behaviour and not the spelling of an expression. The older exact-spelling rules (N02, N16-IF,
+# R23, R39, R48, R50-DOCS-IF, R50-DOCS-VERIFY-IF and the good fixture) were updated to the public-nightly
+# spellings and are kept beside these, which pin the behaviour.
+
+_GH_TOK = re.compile(r"\s*(?:(\d+(?:\.\d+)?)|'((?:[^']|'')*)'|([A-Za-z_][\w.\-]*)|(==|!=|&&|\|\||[()!,]))")
+
+
+def _gh_tokens(s):
+    pos, out = 0, []
+    s = s.strip()
+    while pos < len(s):
+        m = _GH_TOK.match(s, pos)
+        if not m:
+            raise ValueError(f'cannot tokenize {s[pos:pos + 20]!r} in {s!r}')
+        num, string, ident, op = m.groups()
+        out.append(('n', float(num)) if num else ('s', string.replace("''", "'")) if string is not None else ('i', ident) if ident else ('o', op))
+        pos = m.end()
+    return out
+
+
+def _gh_num(v):
+    if v is None:
+        return 0.0
+    if isinstance(v, bool):
+        return 1.0 if v else 0.0
+    if isinstance(v, (int, float)):
+        return float(v)
+    if v.strip() == '':
+        return 0.0
+    try:
+        return float(v)
+    except ValueError:
+        return float('nan')
+
+
+def _gh_truthy(v):
+    return not (v is None or v is False or v == '' or (isinstance(v, (int, float)) and not isinstance(v, bool) and (v == 0 or v != v)))
+
+
+def _gh_eq(a, b):
+    if type(a) is type(b) or (a is None and b is None):
+        return a.lower() == b.lower() if isinstance(a, str) else a == b
+    return _gh_num(a) == _gh_num(b)
+
+
+def _gh_json(v):
+    return 'null' if v is None else 'true' if v is True else 'false' if v is False else json.dumps(v)
+
+
+def gh_eval(expr, ctx):
+    """Evaluate a GitHub Actions expression: == != && || ! ( ), literals, context lookups, toJSON, startsWith and the status
+    functions (cancelled, failure, success, always). Loose equality as GitHub does it (null, false and '' coerce to 0)."""
+    toks = _gh_tokens(expr)
+    i = [0]
+
+    def peek():
+        return toks[i[0]] if i[0] < len(toks) else (None, None)
+
+    def take():
+        i[0] += 1
+        return toks[i[0] - 1]
+
+    def p_or():
+        v = p_and()
+        while peek() == ('o', '||'):
+            take()
+            r = p_and()
+            v = v if _gh_truthy(v) else r
+        return v
+
+    def p_and():
+        v = p_eq()
+        while peek() == ('o', '&&'):
+            take()
+            r = p_eq()
+            v = r if _gh_truthy(v) else v
+        return v
+
+    def p_eq():
+        v = p_un()
+        while peek() in (('o', '=='), ('o', '!=')):
+            op = take()[1]
+            r = p_un()
+            v = _gh_eq(v, r) if op == '==' else not _gh_eq(v, r)
+        return v
+
+    def p_un():
+        if peek() == ('o', '!'):
+            take()
+            return not _gh_truthy(p_un())
+        return p_pri()
+
+    def p_pri():
+        k, v = take()
+        if (k, v) == ('o', '('):
+            r = p_or()
+            assert take() == ('o', ')')
+            return r
+        if k in ('n', 's'):
+            return v
+        if k != 'i':
+            raise ValueError(f'unexpected {v!r} in {expr!r}')
+        if peek() == ('o', '('):
+            take()
+            args = []
+            while peek() != ('o', ')'):
+                args.append(p_or())
+                if peek() == ('o', ','):
+                    take()
+            take()
+            f = v.lower()
+            if f == 'cancelled' or f == 'failure':
+                return False
+            if f in ('success', 'always'):
+                return True
+            if f == 'tojson':
+                return _gh_json(args[0])
+            if f == 'startswith':
+                return isinstance(args[0], str) and args[0].lower().startswith(str(args[1]).lower())
+            raise ValueError(f'unknown function {v} in {expr!r}')
+        if v in ('true', 'false', 'null'):
+            return {'true': True, 'false': False, 'null': None}[v]
+        cur = ctx
+        for part in v.split('.'):
+            cur = cur.get(part) if isinstance(cur, dict) else None
+        return cur
+
+    r = p_or()
+    if i[0] != len(toks):
+        raise ValueError(f'trailing tokens in {expr!r}')
+    return r
+
+
+def gh_cond(value, ctx):
+    """A job or step if: (with or without the wrapper) as a boolean. A missing if: runs."""
+    if value is None:
+        return True
+    s = str(value).strip()
+    m = re.fullmatch(r'\$\{\{(.*)\}\}', s, re.S)
+    return _gh_truthy(gh_eval(m.group(1) if m else s, ctx))
+
+
+def gh_subst(value, ctx):
+    """An env value with every expression evaluated: true and false as text, null as the empty string."""
+    def one(m):
+        v = gh_eval(m.group(1), ctx)
+        return '' if v is None else 'true' if v is True else 'false' if v is False else str(v)
+    return re.sub(r'\$\{\{(.*?)\}\}', one, str(value))
+
+
+def gh_ctx(event='workflow_dispatch', private=False, var='', channel='dry-run', skip='false', ref='refs/heads/main',
+           repo='restact/restactd', ref_name='main', chan_input='', version='0.1.0-dev', pre='success', ver='success'):
+    return {'github': {'event_name': event, 'ref': ref, 'ref_name': ref_name, 'repository': repo, 'sha': 'a' * 40,
+                       'token': 'tok', 'event': {'repository': {'private': private}}},
+            'vars': {'NIGHTLY_PRERELEASE': var},
+            'inputs': {'channel': chan_input, 'version': version},
+            'needs': {'preflight': {'result': pre, 'outputs': {'channel': channel, 'skip': skip, 'version': '0.0.0-nightly.20261112',
+                                                              'tag': 'nightly-20261112', 'prerelease': 'true'}},
+                      'verify': {'result': ver}}}
+
+
+def _is_checksums_step(x):
+    return 'checksums.sh' in x.get('run', '')
+
+
+def _exec_checksums_step(d, ctx):
+    """Run the real pack-and-checksums step of verify against stubs; the argv checksums.sh got, or an error string."""
+    import subprocess
+    st = next((x for x in steps(d['jobs']['verify']) if _is_checksums_step(x)), None)
+    if st is None:
+        return 'verify has no step that runs checksums.sh'
+    with tempfile.TemporaryDirectory(prefix='wst-ck-') as tmp:
+        for n, body in (('package.sh', ''), ('checksums.sh', 'for a in "$@"; do if [ -d "$a" ]; then echo x > "$a/checksums.txt"; fi; done\n')):
+            fp = os.path.join(tmp, 'scripts', 'release', n)
+            os.makedirs(os.path.dirname(fp), exist_ok=True)
+            open(fp, 'w').write('#!/usr/bin/env bash\nif [ "$(basename "$0")" = checksums.sh ]; then echo "$*" >> "$STUB_LOG"; fi\n' + body + 'exit 0\n')
+            os.chmod(fp, 0o755)
+        os.makedirs(os.path.join(tmp, 'bin'))
+        open(os.path.join(tmp, 'bin', 'git'), 'w').write('#!/usr/bin/env bash\necho 1700000000\n')
+        os.chmod(os.path.join(tmp, 'bin', 'git'), 0o755)
+        os.makedirs(os.path.join(tmp, 'assets'))
+        logf = os.path.join(tmp, 'log')
+        env = {'PATH': os.path.join(tmp, 'bin') + os.pathsep + os.environ['PATH'], 'HOME': tmp, 'STUB_LOG': logf, 'RUNNER_TEMP': tmp}
+        for k, v in (st.get('env') or {}).items():
+            env[k] = gh_subst(v, ctx)
+        r = subprocess.run(['bash', '--noprofile', '--norc', '-eo', 'pipefail', '-c', st['run']], cwd=tmp, env=env, capture_output=True, text=True)
+        if r.returncode != 0:
+            return f'the step failed (exit {r.returncode}): {(r.stderr or r.stdout).strip()[:160]}'
+        log = open(logf).read().strip().split('\n') if os.path.exists(logf) else []
+        return log
+
+
+def _pf_case_public(d, event, channel='', private=False, var='', ref='refs/heads/main', tag='v0.1.0', version='0.1.0-dev', skip=False):
+    """_pf_case with the repository variable and the expression evaluator: (rc, text, GITHUB_OUTPUT, [argv lines])."""
+    import subprocess
+    st = _pf_step(d['jobs']['preflight'])
+    ctx = gh_ctx(event=event, private=private, var=var, ref=ref, ref_name=tag, chan_input=channel, version=version)
+    with tempfile.TemporaryDirectory(prefix='wst-pfp-') as tmp:
+        fp = os.path.join(tmp, 'scripts', 'release', 'preflight.sh')
+        os.makedirs(os.path.dirname(fp))
+        open(fp, 'w').write(PF_STUB)
+        os.chmod(fp, 0o755)
+        outf, logf = os.path.join(tmp, 'out'), os.path.join(tmp, 'log')
+        env = {'PATH': os.environ['PATH'], 'HOME': tmp, 'GITHUB_OUTPUT': outf, 'STUB_LOG': logf,
+               'GITHUB_EVENT_NAME': event, 'GITHUB_REF_NAME': tag, 'GITHUB_REF': ref}
+        if skip:
+            env['STUB_SKIP'] = '1'
+        for k, v in (st.get('env') or {}).items():
+            env[k] = gh_subst(v, ctx)
+        r = subprocess.run(['bash', '--noprofile', '--norc', '-eo', 'pipefail', '-c', st['run']], cwd=tmp, env=env, capture_output=True, text=True)
+        rd_ = lambda f: open(f).read() if os.path.exists(f) else ''
+        return r.returncode, r.stdout + r.stderr, rd_(outf), [l for l in rd_(logf).split('\n') if l]
+
+
+PRIVATE_ONLY = "${{ github.event.repository.private != true }}"
+
+
+def private_only_reverts():
+    """[(name, fn(d) -> bool)]: each puts back one of origin/main's private-only spellings (restact/restactd#2139)."""
+    def set_if(job, pred, val):
+        def f(d):
+            for x in ([d['jobs'][job]] if pred is None else steps(d['jobs'][job])):
+                if pred is None or pred(x):
+                    x['if'] = val
+                    return True
+            return False
+        return f
+
+    def sub_run(job, pred, old, new):
+        def f(d):
+            return bool(_step_sub(d['jobs'][job], pred, old, new))
+        return f
+    is_docs_sha = lambda x: 'restactd-docs-v' in x.get('run', '') and 'sha256sum' in x.get('run', '')
+    return [
+        ('the preflight job if on private only', set_if('preflight', None, "${{ github.event_name != 'schedule' || github.event.repository.private == true }}")),
+        ('the preflight step refusing unless private', sub_run('preflight', lambda x: 'preflight.sh' in x.get('run', ''), 'if [ "$PRIVATE" != true ] && [ "${NIGHTLY_PRERELEASE,,}" != true ]; then', 'if [ "$PRIVATE" != true ]; then')),
+        ('publish-nightly on private only', lambda d: bool(d['jobs']['publish-nightly'].update({'if': d['jobs']['publish-nightly']['if'].replace(
+            "(github.event.repository.private == true || vars.NIGHTLY_PRERELEASE == 'true')", 'github.event.repository.private == true')}) or True)),
+        ('build-hosted skipped for private only', set_if('build-hosted', None, PRIVATE_ONLY)),
+        ('docs skipped for private only', set_if('docs', None, PRIVATE_ONLY)),
+        ('the docs .sha256 step skipped for private only', set_if('verify', is_docs_sha, PRIVATE_ONLY)),
+        ('the pins step skipped for private only', set_if('verify', _is_pins, PRIVATE_ONLY)),
+        ('checksums.sh --x86-only for private only', sub_run('verify', _is_xonly, ' || [ "$CHANNEL" = nightly ]', '')),
+    ]
+
+
+def public_nightly_cases(d):
+    """[(description, None | why not)] for the public-nightly design. Every case reads the file it is given."""
+    res = []
+    jobs = d['jobs']
+
+    def case(desc, why):
+        res.append((desc, why))
+
+    def cond_case(desc, value, ctx, want):
+        try:
+            got = gh_cond(value, ctx)
+        except Exception as e:   # an expression this evaluator cannot read is a failure of the file, not of the test
+            case(desc, f'the condition {value!r} cannot be evaluated: {e}')
+            return
+        case(desc, None if got == want else f'{"runs" if got else "skips"} but must {"run" if want else "skip"}; if: {norm(value) if value else "(none)"}')
+
+    # 1. preflight's job if, for schedule: private OR the variable.
+    pif = jobs['preflight'].get('if')
+    for ev, priv, var, want, why in (
+            ('schedule', True, '', True, 'a private schedule runs (unchanged)'),
+            ('schedule', False, 'true', True, 'a public schedule with NIGHTLY_PRERELEASE=true runs'),
+            ('schedule', False, 'True', True, 'a public schedule with NIGHTLY_PRERELEASE=True runs (expression comparison ignores case)'),
+            ('schedule', False, 'TRUE', True, 'a public schedule with NIGHTLY_PRERELEASE=TRUE runs (expression comparison ignores case)'),
+            ('schedule', False, '', False, 'a public schedule with the variable unset does nothing'),
+            ('schedule', False, 'false', False, 'a public schedule with NIGHTLY_PRERELEASE=false does nothing'),
+            ('schedule', False, 'yes', False, 'a public schedule with NIGHTLY_PRERELEASE=yes does nothing (only true counts)'),
+            ('schedule', None, '', False, 'a schedule with an unknown visibility and no variable does nothing'),
+            ('workflow_dispatch', False, '', True, 'a public dispatch still reaches the step (unchanged)'),
+            ('push', False, '', True, 'a public tag push still reaches the step (unchanged)')):
+        cond_case(f'P01 preflight if: {why}', pif, gh_ctx(event=ev, private=priv, var=var), want)
+
+    # 1b. preflight's nightly branch, executed.
+    st = _pf_step(jobs['preflight'])
+    if st is None or 'vars.NIGHTLY_PRERELEASE' not in ' '.join(str(v) for v in (st.get('env') or {}).values()):
+        case('P02 preflight step: the repository variable reaches the step through env:', 'no env: value reads vars.NIGHTLY_PRERELEASE (never inline in run:)')
+    else:
+        case('P02 preflight step: the repository variable reaches the step through env:', None)
+    if st is not None:
+        toks = lambda line: line.split()
+
+        def ran_nightly(rc, text, o, log, extra=()):
+            if rc != 0:
+                return f'exit {rc}: {text.strip()[:140]}'
+            if len(log) != 1 or '--nightly' not in toks(log[0]) or any(w not in toks(log[0]) for w in extra):
+                return f'preflight.sh must be called once with --nightly {" ".join(extra)}, got {log}'
+            ch = [l for l in o.split('\n') if l.startswith('channel=')]
+            return None if ch == ['channel=nightly'] else f'GITHUB_OUTPUT must hold exactly one channel=nightly line, got {ch}'
+
+        def refused(rc, text, o, log):
+            if rc == 0:
+                return 'a nightly in a public repository without the variable must fail the step'
+            if '::error::' not in text:
+                return f'the refusal must be an ::error::, got {text.strip()[:140]!r}'
+            if log:
+                return f'preflight.sh must not run before the refusal, got {log}'
+            if [l for l in o.split('\n') if l.startswith('channel=')]:
+                return 'no channel line may be written on a refusal'
+            return None
+
+        def other(want_flag, want_chan, absent):
+            def f(rc, text, o, log):
+                if rc != 0:
+                    return f'exit {rc}: {text.strip()[:140]}'
+                if len(log) != 1 or want_flag not in toks(log[0]) or absent in toks(log[0]):
+                    return f'preflight.sh must be called once with {want_flag} and without {absent}, got {log}'
+                ch = [l for l in o.split('\n') if l.startswith('channel=')]
+                return None if ch == [f'channel={want_chan}'] else f'GITHUB_OUTPUT must hold exactly one channel={want_chan} line, got {ch}'
+            return f
+        for desc, c, chk in (
+                ('P03 a public schedule with NIGHTLY_PRERELEASE=true builds the nightly (--nightly --skip-unchanged)', _pf_case_public(d, 'schedule', private=False, var='true'),
+                 lambda *a: ran_nightly(*a, extra=('--skip-unchanged', '--ref'))),
+                ('P03 a public channel=nightly dispatch with NIGHTLY_PRERELEASE=true builds the nightly', _pf_case_public(d, 'workflow_dispatch', channel='nightly', private=False, var='true'),
+                 lambda *a: ran_nightly(*a, extra=('--ref',))),
+                ('P03 a public schedule with NIGHTLY_PRERELEASE=True builds the nightly (the shell check agrees with the expressions)', _pf_case_public(d, 'schedule', private=False, var='True'),
+                 lambda *a: ran_nightly(*a, extra=('--skip-unchanged', '--ref'))),
+                ('P03 a public channel=nightly dispatch with NIGHTLY_PRERELEASE=TRUE builds the nightly', _pf_case_public(d, 'workflow_dispatch', channel='nightly', private=False, var='TRUE'),
+                 lambda *a: ran_nightly(*a, extra=('--ref',))),
+                ('P03 a public schedule without the variable is refused', _pf_case_public(d, 'schedule', private=False, var=''), refused),
+                ('P03 a public nightly dispatch without the variable is refused', _pf_case_public(d, 'workflow_dispatch', channel='nightly', private=False, var=''), refused),
+                ('P03 a public nightly dispatch with NIGHTLY_PRERELEASE=false is refused', _pf_case_public(d, 'workflow_dispatch', channel='nightly', private=False, var='false'), refused),
+                ('P03 a private nightly dispatch without the variable still builds (unchanged)', _pf_case_public(d, 'workflow_dispatch', channel='nightly', private=True, var=''),
+                 lambda *a: ran_nightly(*a, extra=('--ref',))),
+                ('P03 a private schedule with the variable false still builds (unchanged)', _pf_case_public(d, 'schedule', private=True, var='false'),
+                 lambda *a: ran_nightly(*a, extra=('--skip-unchanged',))),
+                ('P03 a public dry-run dispatch is unchanged even with the variable set', _pf_case_public(d, 'workflow_dispatch', channel='dry-run', private=False, var='true', version='0.1.0-dev'),
+                 other('--dispatch-version', 'dry-run', '--nightly')),
+                ('P03 a public tag push is unchanged even with the variable set', _pf_case_public(d, 'push', private=False, var='true', tag='v0.1.0'),
+                 other('--tag', 'release', '--nightly'))):
+            try:
+                rc, text, o, log = c
+            except TypeError:
+                case(desc, 'the step did not run')
+                continue
+            case(desc, chk(rc, text, o, log))
+
+    # 1c. publish-nightly's if.
+    pn = jobs.get('publish-nightly', {}).get('if')
+    base = dict(event='schedule', channel='nightly')
+    for desc, kw, want in (
+            ('a private nightly publishes (unchanged)', dict(private=True), True),
+            ('a public nightly with NIGHTLY_PRERELEASE=true publishes', dict(private=False, var='true'), True),
+            ('a public nightly with NIGHTLY_PRERELEASE=TRUE publishes (expression comparison ignores case)', dict(private=False, var='TRUE'), True),
+            ('a public nightly without the variable does not publish', dict(private=False, var=''), False),
+            ('a public nightly with NIGHTLY_PRERELEASE=false does not publish', dict(private=False, var='false'), False),
+            ('an unknown visibility without the variable does not publish', dict(private=None, var=''), False),
+            ('a public nightly off main does not publish', dict(private=False, var='true', ref='refs/heads/topic'), False),
+            ('a public run that is not a nightly does not publish', dict(private=False, var='true', channel='dry-run', event='workflow_dispatch'), False),
+            ('a skipped (unchanged) public nightly does not publish', dict(private=False, var='true', skip='true'), False),
+            ('a public nightly whose verify failed does not publish', dict(private=False, var='true', ver='failure'), False),
+            ('a public nightly whose preflight failed does not publish', dict(private=False, var='true', pre='failure'), False)):
+        cond_case('P04 publish-nightly if: ' + desc, pn, gh_ctx(**{**base, **kw}), want)
+
+    # 2. the nightly shape follows the channel, whatever the visibility.
+    shape = [(n, jobs[n].get('if'), 'job') for n in ('build-hosted', 'docs') if n in jobs]
+    for x in steps(jobs['verify']):
+        if 'restactd-docs-v' in x.get('run', '') and 'sha256sum' in x.get('run', ''):
+            shape.append(('verify: the docs tarball .sha256 step', x.get('if'), 'step'))
+        if 'update-restact-pins.sh' in x.get('run', ''):
+            shape.append(('verify: the pins updater step', x.get('if'), 'step'))
+    if len(shape) != 4:
+        case('P05 the jobs and steps that make a build three-target and docs-bearing exist', f'expected build-hosted, docs, the docs .sha256 step and the pins step, found {[s[0] for s in shape]}')
+    for n, v, kind in shape:
+        for priv, chan, want, why in (
+                (False, 'release', True, 'runs for a public release'),
+                (False, 'dry-run', True, 'runs for a public dry run (unchanged)'),
+                (None, 'release', True, 'runs for an unknown visibility (counts as public, unchanged)'),
+                (False, 'nightly', False, 'is skipped for a nightly in a public repository'),
+                (True, 'nightly', False, 'is skipped for a private nightly (unchanged)'),
+                (True, 'dry-run', False, 'is skipped for a private dry run (unchanged)')):
+            cond_case(f'P05 {n} {why}', v, gh_ctx(private=priv, channel=chan, var='true' if chan == 'nightly' else ''), want)
+    # Anything else that keys on privacy to mean "skip" must also skip for a public nightly.
+    for jn, job in jobs.items():
+        if jn in ('preflight', 'publish', 'publish-nightly'):
+            continue
+        for what, v in [(jn, job.get('if'))] + [(f'{jn}: {x.get("name") or x.get("uses") or x.get("run", "")[:30]}', x.get('if')) for x in steps(job)]:
+            if v is not None and 'repository.private' in str(v):
+                cond_case(f'P06 {what}: a private-keyed skip also skips a public nightly', v, gh_ctx(private=False, channel='nightly', var='true'), False)
+
+    # 2b. the checksums step selects the x86-only asset set for a nightly channel, whatever the visibility.
+    for desc, priv, chan, want in (
+            ('a public nightly packs the x86-only set', False, 'nightly', True),
+            ('a private nightly packs the x86-only set (unchanged)', True, 'nightly', True),
+            ('a private dry run packs the x86-only set (unchanged)', True, 'dry-run', True),
+            ('a public release packs the full set (unchanged)', False, 'release', False),
+            ('a public dry run packs the full set (unchanged)', False, 'dry-run', False)):
+        r = _exec_checksums_step(d, gh_ctx(private=priv, channel=chan, var='true' if chan == 'nightly' else ''))
+        if isinstance(r, str):
+            case(f'P07 checksums.sh: {desc}', r)
+        elif len(r) != 1:
+            case(f'P07 checksums.sh: {desc}', f'checksums.sh must be called once, got {r}')
+        else:
+            got = '--x86-only' in r[0].split()
+            case(f'P07 checksums.sh: {desc}', None if got == want else f'called as [{r[0]}]; --x86-only must be {"present" if want else "absent"}')
+
+    # 3. unchanged: the v* publish job, the retention days, and a public schedule with the variable unset.
+    pub = jobs['publish'].get('if')
+    for desc, kw, want in (
+            ('a v* tag push in restact/restactd, public, publishes', dict(event='push', ref='refs/tags/v0.1.0', ref_name='v0.1.0', private=False), True),
+            ('an unknown visibility does not publish', dict(event='push', ref='refs/tags/v0.1.0', ref_name='v0.1.0', private=None), False),
+            ('a private repository does not publish', dict(event='push', ref='refs/tags/v0.1.0', ref_name='v0.1.0', private=True), False),
+            ('a fork does not publish', dict(event='push', ref='refs/tags/v0.1.0', ref_name='v0.1.0', private=False, repo='someone/restactd'), False),
+            ('a public nightly schedule with the variable set does not publish a release', dict(event='schedule', private=False, var='true', channel='nightly'), False),
+            ('a public dispatch does not publish a release', dict(event='workflow_dispatch', private=False, var='true'), False)):
+        cond_case('P08 publish if (unchanged): ' + desc, pub, gh_ctx(**kw), want)
+    bad = [f'{jn}: {x.get("with", {}).get("name")}' for jn, job in jobs.items() for x in steps(job)
+           if str(x.get('uses', '')).startswith('actions/upload-artifact@') and (x.get('with') or {}).get('retention-days') != RETENTION]
+    case('P09 retention-days stay keyed on privacy on every upload (unchanged)', None if not bad else f'not exactly [{RETENTION}]: {bad}')
+    case('P10 the publish job is byte-for-byte what it was (unchanged)', '; '.join(check_publish_frozen(d)) or None)
+    return res
 
 
 def main():
@@ -1977,8 +2422,46 @@ def main():
         mv = check_release_local_notices(mut) if rlx else []
         row(bool(mv) and mut != rlx, f'release-local.sh: [{name}] is rejected as S06-LOCAL', 'reported: ' + (' | '.join(mv) or 'nothing'))
     row(not check_release_local_notices(rlx), 'release-local.sh runs the notices commands on code lines, check-notices first')
+    # restact/restactd#2139: nightly prereleases from a public repository.
+    for desc, why in public_nightly_cases(rd):
+        row(why is None, f'public nightly: {desc}', why or '')
+    # The P-cases must fail on the old private-only spellings: each revert alone, then all together.
+    reverts = private_only_reverts()
+    for name, fn in reverts + [('all of them', None)]:
+        md = copy.deepcopy(rd)
+        if fn is None:
+            applied = all(f(md) for _, f in reverts)
+        else:
+            applied = fn(md)
+        failed = [dsc for dsc, why in public_nightly_cases(md) if why is not None] if applied else []
+        row(applied and bool(failed), f'public nightly cases fail with {name} restored',
+            'the revert did not apply to release.yml' if not applied else 'every public-nightly case still passes')
     print(f'\n{ok} passed, {bad} failed')
     sys.exit(1 if bad else 0)
 
 
-main()
+if '--check-tmpdir' in sys.argv[1:]:
+    import shutil
+    import tempfile
+    _td = tempfile.mkdtemp(prefix='workflow-structure-tmp.')
+    _prev_tmp = os.environ.get('TMPDIR')
+    os.environ['TMPDIR'] = _td
+    tempfile.tempdir = _td
+    try:
+        try:
+            main()
+        except SystemExit as _e:
+            _left = sorted(os.listdir(_td))
+            if _left:
+                print(f'FAIL workflow-structure-test leaves entries in TMPDIR: {_left[:5]}', file=sys.stderr)
+                sys.exit(1)
+            raise _e
+    finally:
+        if _prev_tmp is None:
+            os.environ.pop('TMPDIR', None)
+        else:
+            os.environ['TMPDIR'] = _prev_tmp
+        tempfile.tempdir = None
+        shutil.rmtree(_td, ignore_errors=True)
+else:
+    main()

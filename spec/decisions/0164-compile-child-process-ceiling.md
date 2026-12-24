@@ -15,6 +15,12 @@ unenforced ceiling he ruled that a host which cannot enforce it refuses to boot,
 fingerprint mismatch or a probe with no answer (D2). **Feature token:** none. **Driven by:** restactd#1386.
 **Depends on:** ADR-0119 (its one compile function and verified deserialize).
 
+**Amended (2026-12-08, restactd#1405):** a reset whose quiesce times out, or is skipped because the wasm in-flight cap is `0` or above 4294967295, no longer goes on. It answers `503 unavailable` having changed nothing (ADR-0047's amendment of that date), which closes Residual risk 11.
+
+**Amended (2026-12-09, restactd#2130):** the probe proves each allocation by the growth of the child's `VmData` while it is held, and reads a success that grew less than three quarters of what was asked, a second thread that never started, or a `VmData` that could not be read as a *broken probe*: its evidence cannot be trusted, whether the build's probe allocation was optimized away or the platform refused a thread (for example `EAGAIN`), so neither verdict on the ceiling stands. The refusal names the cause. The host refuses to boot on a broken probe, and `RESTACT_COMPILE_ALLOW_UNENFORCED` never covers it (D2): that override waives a ceiling the probe proved unenforced or could not commit under, and a broken probe proves nothing, so booting on it would waive a check that never ran.
+
+**Amended 2026-12-23, accepted by Christopher Byrd (restactd#1716).** D4's wait rule differs for a first use and a reload: each waits for at least half of the time it has left, at most 64 first uses wait, a waiting first use holds no component bytes, and an isolation worker states its time left.
+
 **Amends** three earlier decisions:
 
 - ADR-0082's 2026-11-11 amendment, whose compiled-unit cap was taken to bound compile memory and does not;
@@ -148,12 +154,13 @@ three must fail. The host refuses to start in any of these cases:
 - the tight probe allocated, so the ceiling is not enforced (Linux);
 - the loose probe could not, so the ceiling cannot be met (Linux);
 - the fingerprints differ;
-- a probe gave no answer within 10 s.
+- a probe gave no answer within 10 s;
+- a probe is broken: a success whose allocation did not grow `VmData` by at least three quarters of what was asked, a second thread that never started, or a `VmData` the child could not read (the check runs after the fingerprint check, on both probes, on Linux).
 
 An operator whose platform does not enforce the ceiling can set `RESTACT_COMPILE_ALLOW_UNENFORCED`. The host then starts
 despite the first two cases, logs an error-level warning that names the failed check, and says in its boot line that
-the ceiling is not enforced. Every other limit still applies. The override does not cover the last two cases. With
-either of them no compile can succeed, and the cause is the build or its packaging, not the platform. Refusing by
+the ceiling is not enforced. Every other limit still applies. The override does not cover the last three cases. With
+a fingerprint mismatch or no answer no compile can succeed, and with a broken probe the ceiling check never ran, so there is nothing for the override to waive; a failed fingerprint or answer points at the build or its packaging, and a broken probe at either the build or the platform (the refusal says which it saw). Refusing by
 default means nobody runs without the bound by accident; the override means a platform such as a kernel before 4.7 can
 still run restactd, by the operator's explicit choice.
 
@@ -223,10 +230,13 @@ A rollback is planned against the verb's history, and the plan is checked again 
   fill the queue and make the others' deploys answer `429`. An operator who needs fairness configures authentication.
 - **Limits on waiting.** A principal may have eight compiles waiting, beyond any running. The ninth waiter is refused
   at once with `429 quota` and `Retry-After`. Past 64 waiting host-wide, `503 unavailable`.
-- **The wait.** A compile starts at once if a slot is free and nobody is ahead of it. Otherwise it waits only until its
-  deadline less the CPU limit, so a compile that starts has time to finish. A compile that cannot get a slot in time
-  answers `503 unavailable` with `Retry-After`. A request whose compiled form is cached never waits, and its cached
-  form is read and opened off the threads that serve requests.
+- **The wait.** A compile starts at once if a slot is free and nobody is ahead of it. Otherwise a deploy waits only until its deadline less the CPU limit, so a compile that starts has time to finish. A first use or a reload waits until its deadline less the CPU limit or for half of the time it has left, whichever is longer. A first use has an isolation worker's deadline or its call tree's, which are often no longer than the CPU limit, so the deploy rule left it no wait at all. It gives up the deploy's guarantee: a compile that starts late can be cut at the deadline. The CPU limit is a ceiling, and measured compiles need a small part of it. At most 64 first uses wait at once. A compile that cannot get a slot in time answers `503 unavailable` with `Retry-After`. A request whose compiled form is cached never waits, and its cached form is read and opened off the threads that serve requests.
+- **An isolation worker states its time left.** Its question to the parent carries the time its call tree has left, and the parent waits by the smaller of that and its own deadline. The value can only shorten a wait.
+- **No bytes while waiting.** A first use does not hold the component's bytes while it waits for a slot.
+
+  *Amended 2026-12-23, accepted by Christopher Byrd (restactd#1716).* A first use or a reload waits at most one wall backstop, and with no deadline for the CPU limit. A worker's stated time left also bounds the compile that follows the wait. A first use that shares another caller's compile waits by its own rule, fixed when it arrives, while that compile is queued, and until its deadline once it runs. It does not count toward the 64.
+
+  A first use that shares a compile holds none of the component's bytes while it waits, because only the caller that leads the compile reads them. What bounds the callers that wait this way is the wasm execution permit each one's call holds: at most `RESTACT_MAX_WASM_INFLIGHT` on the host (256 by default), and, within that, one authenticated principal's requests at most `RESTACT_MAX_WASM_INFLIGHT_PER_PRINCIPAL` (64) and all anonymous requests together, under authentication, at most `RESTACT_MAX_WASM_INFLIGHT_ANONYMOUS` (128). Schedule and subscription firings are exempt from the per-principal cap; at most four run at once. With the host-wide cap at `0` there is no host-wide bound.
 - **No permit while waiting.** Deploys and verb-property writes resolve their compile before they take a wasm execution
   permit, so they hold neither a permit nor a thread while they wait.
 - **The order of the checks does not change**, for a deploy or a verb-property write.
@@ -262,9 +272,9 @@ A rollback is planned against the verb's history, and the plan is checked again 
   deadline, only the wall backstop. After its quiesce and before its wipe, the reset takes one slot for all its
   built-ins, ahead of every deploy, and waits at most one backstop for it. If none comes, the reset answers
   `503 unavailable` having changed nothing, and the operator runs it again. Every compile in the reseed, runner
-  registration included, uses that one slot. When the quiesce drained every wasm execution permit, the reset keeps
-  them through the wipe and the reseed, so no deploy can take a built-in's name in between; when the quiesce timed
-  out, that stays as best-effort as ADR-0047 made it (Residual risk 11). Like the checkpoint (ADR-0125 D5), the reset
+  registration included, uses that one slot. The reset keeps every wasm execution permit
+  through the wipe and the reseed, so no deploy can take a built-in's name in between; a reset whose quiesce cannot
+  drain them refuses before the wipe (ADR-0047, amendment 2026-12-08). Like the checkpoint (ADR-0125 D5), the reset
   is exempt from the request timeout, so its answer reaches the operator. The off switch, authentication and the admin
   lock answer before any wait, and the reset is bounded by its quiesce, one backstop and its reseed. The cost: when
   another compile holds the slot as the reset starts, invocations wait up to one backstop longer than before.
@@ -402,7 +412,7 @@ the failed check, and an error-level line says what that costs.
   does not enforce `RLIMIT_DATA` for `mmap` could not run restactd at all. Lost to a refusal by default with an
   explicit override.
 - **The override covers every probe failure.** A fingerprint mismatch or a probe with no answer means no compile can
-  succeed, so booting would only give a host whose every deploy fails. Lost.
+  succeed, so booting would only give a host whose every deploy fails, and a broken probe proves nothing about the ceiling, so booting on it would waive a check that never ran. Lost.
 - **The request holds the slot.** A client that closed its connection would free the slot while its child ran on, so
   a loop of abandoned requests could run children outside the pool. Lost to the slot belonging to the compile.
 - **Charge every request that reaches the queue.** Simpler, but a principal holding the slot would then drain the
@@ -412,6 +422,14 @@ the failed check, and an error-level line says what that costs.
 - **The reset's wait bounded below the request timeout**, instead of exempting the reset. The wait would have to fit
   in the timeout less the quiesce, which leaves nothing under a short timeout, and a reset whose reseed compiles cold
   could still meet `504`. Lost to the exemption the checkpoint already has.
+
+- *Amended 2026-12-23, accepted by Christopher Byrd (restactd#1716).* The options considered for the first-use and reload wait, besides the rule taken:
+  - **A constant floor of 5 s.** It does not follow the timeouts an operator sets, and a deadline of 5 s or less is spent waiting and ends `504`.
+  - **A smaller reserve**, a fixed expected compile time in place of the CPU limit. The number is as arbitrary as the floor, and with that much time or less left the wait is nothing again, so composed calls, hooks and lowered timeouts stay as they were.
+  - **Measured compile times.** A restarted host has no history. An uploader decides how long its components take, so one principal could move an average for everyone, and a time stored per component needs a new stored field and is wrong after an engine upgrade or on another machine.
+  - **More slots, or slots by core count.** Each slot adds up to 1,216 MiB at the defaults, so counted memory would grow with the machine, and one principal can fill any fixed number of slots. The operator has `RESTACT_COMPILE_CONCURRENCY`.
+  - **A background pass that compiles after start.** It breaks D3's rule that boot compiles no stored module, so it needs a ruling of its own, with turns per owner, a budget and way given to live calls.
+  - **A setting for the wait.** An operator has no figure to base it on, four settings already move the wait, and a long value brings back `504` unless the wait stays capped. A setting can be added later; a shipped one is hard to remove.
 
 ## Consequences
 
@@ -500,10 +518,17 @@ the failed check, and an error-level line says what that costs.
    host itself if the child's OOM score could not be set.
 10. **A Wasmtime upgrade that raises a runner's cost past the ceiling** withdraws that runner at boot. The black-box
     suite registers both runners at the defaults, so this shows on the upgrade's pull request.
-11. **A reset whose quiesce times out does not stop deploys during its reseed.** As before this ADR, under ADR-0047's
-    best-effort reset, the wasm permits are then free, and a deploy of an already cached component, which needs no
-    slot, can take a built-in's name before the reseed registers it. The window is the reseed's own length. Refusing
-    such a reset would close it, at the cost of letting a long invocation delay a reset (follow-up to file).
+11. **Closed (2026-12-08).** A reset whose quiesce timed out used to leave the wasm permits free during its reseed, so
+    a deploy of an already cached component, which needs no slot, could take a built-in's name before the reseed
+    registered it. Such a reset now refuses with `503` and changes nothing (ADR-0047, amendment 2026-12-08), at the
+    cost of letting a long invocation delay a reset.
+
+12. *Amended 2026-12-23, accepted by Christopher Byrd (restactd#1716).* A first use that ends in `503` can hold a wasm execution permit, and under isolation a worker, for
+    half of the time it had left, or longer where that time is more than twice the CPU limit.
+    One that shares a compile can hold them longer still: it waits to its deadline while the compile runs, and answers `503` if that
+    compile ends with nothing to share, no slot is free and its own limit has passed.
+13. *Amended 2026-12-23, accepted by Christopher Byrd (restactd#1716).* First uses are served in arrival order, so one principal's burst goes ahead of other principals'
+    first uses.
 
 ## References
 

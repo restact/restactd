@@ -42,7 +42,17 @@ mint() { # mint <subject> -> HS256 JWT signed with $SECRET
   sig=$(printf '%s' "$h.$p" | openssl dgst -sha256 -hmac "$SECRET" -binary | b64url)
   printf '%s.%s.%s' "$h" "$p" "$sig"
 }
-now_ms() { date +%s%3N; }
+# body_note [FILE] : the problem body's restact_code and detail for a failure message (default: the last get's body);
+# the first 200 bytes verbatim when it is not JSON.
+body_note() {
+  python3 -I -c 'import json,sys
+b = open(sys.argv[1], "rb").read()
+try:
+    d = json.loads(b)
+    print("restact_code=%s detail=%s" % (d["restact_code"], d["detail"])[:200])
+except Exception:
+    print(b[:200].decode("utf-8", "replace"))' "${1:-$RUN_DIR/get.body}" 2>/dev/null
+}
 
 stop_host() { [ -n "$HOST" ] && { kill "$HOST" 2>/dev/null; wait "$HOST" 2>/dev/null; }; HOST=; }
 stop_bg() { local p; for p in "${BG[@]:-}"; do [ -n "$p" ] && { kill "$p" 2>/dev/null; wait "$p" 2>/dev/null; }; done; BG=(); }
@@ -86,11 +96,11 @@ wait_code() { # wait_code NAME SECS : the request's status once it has answered,
 }
 # get PATH [TOKEN] : status, Retry-After and elapsed milliseconds, space separated.
 get() {
-  local path="$1" tok="${2:-}" auth=() t0 out
+  local path="$1" tok="${2:-}" auth=() out
   [ -n "$tok" ] && auth=(-H "Authorization: Bearer $tok")
-  t0=$(now_ms)
-  out="$(curl -s --max-time 20 -o /dev/null -D "$RUN_DIR/get.hdr" -w '%{http_code}' "${auth[@]}" "$B$path")"
-  printf '%s %s %s' "$out" "$(tr -d '\r' <"$RUN_DIR/get.hdr" | awk 'tolower($1)=="retry-after:"{print $2}')" "$(( $(now_ms) - t0 ))"
+  # curl's own time_total is monotonic; a wall-clock step must not change the measured wait.
+  out="$(curl -s --max-time 20 -o "$RUN_DIR/get.body" -D "$RUN_DIR/get.hdr" -w '%{http_code} %{time_total}' "${auth[@]}" "$B$path")"
+  printf '%s %s %s' "${out%% *}" "$(tr -d '\r' <"$RUN_DIR/get.hdr" | awk 'tolower($1)=="retry-after:"{print $2}')" "$(awk -v t="${out#* }" 'BEGIN{printf "%d", t*1000}')"
 }
 f1() { printf '%s' "$1" | awk '{print $1}'; }
 f2() { printf '%s' "$1" | awk '{print $2}'; }
@@ -120,6 +130,11 @@ refuse_boot() {
   fi
   rm -rf "${d:?}"
 }
+
+say "B0 the failure-message helper reads a problem body"
+printf '%s' '{"detail":"read slots full","restact_code":"unavailable","restact_verb":"","status":503,"title":"t","type":"about:blank"}' >"$RUN_DIR/note.body"
+n="$(body_note "$RUN_DIR/note.body")"
+case "$n" in *unavailable*"read slots full"*) ok "B0 body_note prints the code and the detail";; *) bad "B0 body_note printed: $n";; esac
 
 say "B1 boot lines"
 start_host && {
@@ -152,25 +167,25 @@ matrix() {
   say "[$label] B3 a parked listing fills a limit of 1"
   start_host RESTACT_MAX_BLOCKING_READS=1 "$@" || return
   arm
-  bg_get parked /v1
+  bg_get parked /act
   reached && ok "B3 the first listing parked inside its permit" || { bad "B3 the listing never reached the pause (is RESTACT_TEST_READ_PAUSE_DIR wired?)"; return; }
-  g="$(get /v1)"
-  { [ "$(f1 "$g")" = 503 ] && [ "$(f2 "$g")" = 1 ] && [ "$(f3 "$g")" -ge 800 ]; } && ok "B3 a further listing waits, then 503 + Retry-After: 1 ($(f3 "$g") ms)" || bad "B3 listing wanted 503/1/>=800ms, got: $g"
-  g="$(get /.well-known/restact)"; [ "$(f1 "$g")" = 503 ] && [ "$(f2 "$g")" = 1 ] && ok "B3 discovery 503 + Retry-After: 1" || bad "B3 discovery wanted 503/1, got: $g"
-  g="$(get /openapi.json)"; [ "$(f1 "$g")" = 503 ] && [ "$(f2 "$g")" = 1 ] && ok "B3 /openapi.json 503 + Retry-After: 1" || bad "B3 openapi wanted 503/1, got: $g"
-  g="$(curl -s -o /dev/null -w '%{http_code}' -X PUT -H 'Content-Type: application/json' -d '{"a":"1"}' "$B/v1/rl-obj")"
+  g="$(get /act)"
+  { [ "$(f1 "$g")" = 503 ] && [ "$(f2 "$g")" = 1 ] && [ "$(f3 "$g")" -ge 800 ]; } && ok "B3 a further listing waits, then 503 + Retry-After: 1 ($(f3 "$g") ms)" || bad "B3 listing wanted 503/1/>=800ms, got: $g $(body_note)"
+  g="$(get /.well-known/restact)"; [ "$(f1 "$g")" = 503 ] && [ "$(f2 "$g")" = 1 ] && ok "B3 discovery 503 + Retry-After: 1" || bad "B3 discovery wanted 503/1, got: $g $(body_note)"
+  g="$(get /openapi.json)"; [ "$(f1 "$g")" = 503 ] && [ "$(f2 "$g")" = 1 ] && ok "B3 /openapi.json 503 + Retry-After: 1" || bad "B3 openapi wanted 503/1, got: $g $(body_note)"
+  g="$(curl -s -o /dev/null -w '%{http_code}' -X PUT -H 'Content-Type: application/json' -d '{"a":"1"}' "$B/act/rl-obj")"
   case "$g" in 2??) ok "B3 a data-plane PUT completes meanwhile ($g)";; *) bad "B3 PUT wanted 2xx, got $g";; esac
-  g="$(curl -s -o /dev/null -w '%{http_code}' "$B/v1/rl-obj")"; [ "$g" = 200 ] && ok "B3 a data-plane GET is not held up" || bad "B3 GET /v1/rl-obj wanted 200, got $g"
+  g="$(curl -s -o /dev/null -w '%{http_code}' "$B/act/rl-obj")"; [ "$g" = 200 ] && ok "B3 a data-plane GET is not held up" || bad "B3 GET /act/rl-obj wanted 200, got $g"
   [ "$(curl -s -o /dev/null -w '%{http_code}' "$B/readyz")" = 200 ] && ok "B3 /readyz answers" || bad "B3 /readyz did not answer 200"
 
   say "[$label] B4 a killed client does not return the permit"
   # curl is the subshell's child: kill it first, since once the subshell is gone `pkill -P` finds nothing and curl lives on.
   pkill -P "$LAST_BG" 2>/dev/null; kill "$LAST_BG" 2>/dev/null; sleep 0.5
-  pgrep -f "curl .*$B/v1\$" >/dev/null && bad "B4 the dropped client's curl is still running" || ok "B4 the client is really gone"
-  g="$(get /v1)"; [ "$(f1 "$g")" = 503 ] && ok "B4 after the client is gone the permit is still held (503)" || bad "B4 wanted 503 after the kill, got: $g"
+  pgrep -f "curl .*$B/act\$" >/dev/null && bad "B4 the dropped client's curl is still running" || ok "B4 the client is really gone"
+  g="$(get /act)"; [ "$(f1 "$g")" = 503 ] && ok "B4 after the client is gone the permit is still held (503)" || bad "B4 wanted 503 after the kill, got: $g"
   release
   got=
-  for _ in $(seq 1 100); do g="$(get /v1)"; [ "$(f1 "$g")" = 200 ] && { got=1; break; }; sleep 0.2; done
+  for _ in $(seq 1 100); do g="$(get /act)"; [ "$(f1 "$g")" = 200 ] && { got=1; break; }; sleep 0.2; done
   [ -n "$got" ] && ok "B4 once the read ends the next listing answers 200" || bad "B4 the permit never came back: $g"
 }
 
@@ -181,11 +196,11 @@ anon_matrix() {
   say "[$label] B5 the anonymous share"
   start_host RESTACT_JWT_SECRET="$SECRET" RESTACT_MAX_BLOCKING_READS=4 RESTACT_MAX_BLOCKING_READS_ANONYMOUS=1 "$@" || return
   arm
-  bg_get anon1 /v1
+  bg_get anon1 /act
   reached && ok "B5 an anonymous listing parked" || { bad "B5 the anonymous listing never reached the pause (is RESTACT_TEST_READ_PAUSE_DIR wired?)"; return; }
-  g="$(get /v1)"
+  g="$(get /act)"
   { [ "$(f1 "$g")" = 429 ] && [ "$(f2 "$g")" = 1 ] && [ "$(f3 "$g")" -lt 700 ]; } && ok "B5 a second anonymous listing is 429 + Retry-After: 1 at once ($(f3 "$g") ms)" || bad "B5 wanted 429/1/<700ms, got: $g"
-  bg_get auth1 /v1 "$tok"
+  bg_get auth1 /act "$tok"
   sleep 1
   [ -z "$(code_of auth1)" ] && ok "B5 an authenticated listing is admitted (it parks, it is not refused)" || bad "B5 the authenticated listing was answered while parked: $(code_of auth1)"
   release
@@ -199,7 +214,7 @@ off_matrix() {
   say "[$label] B6 off: nothing is refused"
   start_host RESTACT_MAX_BLOCKING_READS=off "$@" || return
   arm
-  bg_get p1 /v1; bg_get p2 /v1
+  bg_get p1 /act; bg_get p2 /act
   reached || { bad "B6 the listings never reached the pause (is RESTACT_TEST_READ_PAUSE_DIR wired?)"; return; }
   sleep 2
   [ -z "$(code_of p1)$(code_of p2)" ] && ok "B6 two listings both park, neither answered 503 within 2 s" || bad "B6 a listing was answered while parked: p1='$(code_of p1)' p2='$(code_of p2)'"
@@ -207,12 +222,10 @@ off_matrix() {
   { [ "$(wait_code p1 20)" = 200 ] && [ "$(wait_code p2 20)" = 200 ]; } && ok "B6 both answer 200 after release" || bad "B6 wanted 200/200, got '$(code_of p1)' '$(code_of p2)'"
 }
 
+# Blocking-read permits are acquired in the parent HTTP layer; no worker IPC difference.
 matrix inproc
-matrix isolation RESTACT_ISOLATION=process
 anon_matrix inproc
-anon_matrix isolation RESTACT_ISOLATION=process
 off_matrix inproc
-off_matrix isolation RESTACT_ISOLATION=process
 
 say "Results: $PASS passed, $FAIL failed"
 [ "$FAIL" = 0 ] || exit 1

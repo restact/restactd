@@ -7,10 +7,10 @@ description: Build a whole application on a REST:ACT host by seeding it over HTT
 
 > If the restactd repo is checked out, prefer its canonical docs (`docs/`) — the references bundled here are self-contained distillations for when it is not.
 
-An application here is not a monolith — it is **objects** (server-side data at `/v1/<path>`)
-with **verbs** bound to them (`GET /v1/obj:fn`, `POST /v1/obj:action`) plus the **policies**
+An application here is not a monolith — it is **objects** (server-side data at `/act/<path>`)
+with **verbs** bound to them (`GET /act/obj:fn`, `POST /act/obj:action`) plus the **policies**
 that gate both. You build it by seeding those over plain HTTP against a running host. This
-skill is the seeding discipline; the raw request mechanics (tokens, `POST /v1/modules`) are
+skill is the seeding discipline; the raw request mechanics (tokens, `POST /act/modules`) are
 the `restact-publish-verbs` skill (restact-client plugin, if installed).
 
 ## The seeding order invariant
@@ -23,14 +23,14 @@ script safe under every object-binding mode:
    <mime>...` — it parses `/.well-known/restact` and prints an OK/MISSING table, exit 1 on
    any gap. (A missing feature = host built/configured without it; a missing language = no
    runner, so a source upload of that type returns `415`.)
-2. **Create objects owner-first** with `PUT /v1/<path>` — prototypes/system objects first,
+2. **Create objects owner-first** with `PUT /act/<path>` — prototypes/system objects first,
    then every per-object noun, all owned by the seeding principal (the "wizard").
-3. **Bind verbs** with `POST /v1/modules?verb=<obj>:<verb>&kind=...`. Generic base verbs on a
+3. **Bind verbs** with `POST /act/modules?verb=<obj>:<verb>&kind=...`. Generic base verbs on a
    collection are inherited by every object beneath; more-specific definitions override by
    depth (the ancestor walk). **A new verb is born owner-only** (feature `verb-private-default`,
    ADR-0108): pass `&exec=public` for every verb the app's other users must call, or they get
-   `403`; omit it only for admin-only verbs. Finer grants go through `PUT /v1/<obj>:<verb>/policy`.
-4. **Set property ACLs and object `$policy`** with `PUT /v1/<obj>:<verb>/props` and data-plane
+   `403`; omit it only for admin-only verbs. Finer grants go through `PUT /act/<obj>:<verb>/policy`.
+4. **Set property ACLs and object `$policy`** with `PUT /act/<obj>:<verb>/props` and data-plane
    `$policy` writes — *after* the verbs exist (a property ACL is declared on its carrier verb).
 5. **Register schedules/subscriptions** and any per-role config last.
 
@@ -41,12 +41,13 @@ must never roll backward on a re-seed (keep `max(live, seed)`).
 ## Why object-first — strict binding
 
 Under `RESTACT_OBJECT_BINDING=strict` a verb may be deployed **only on an object that already
-exists AND is owned by the deployer** (ADR-0030); `auto-create` creates a missing object,
-`implicit` (default) treats the planes as independent. Object-first ordering works under **all
-three** — so write the seed object-first even if you target `implicit` today, and it stays
+exists AND is owned by the deployer, who may write it** (ADR-0030);
+`implicit` treats the planes as independent. Object-first ordering works under **both**
+modes — so write the seed object-first even if you target `implicit` today, and it stays
 portable. Everything the seed creates is owned by the seeding principal, so that principal can
 bind the shared prototype verbs; per-object verbs bind to their concrete nouns, which exist by
-then. `DELETE /v1/<obj>` cascades to every verb anchored at the object + shared state in the coupled modes.
+then. `DELETE /act/<obj>` cascades to every verb anchored at the object + shared state under `strict`, and is
+`409` while one of them runs as its owner or has the invoker grant (delete that verb's code first). `?_cascade=refuse` (feature `delete-refuse-cascade`) refuses it while any verb would go.
 
 ## Shared-library concatenation for script verbs
 
@@ -57,7 +58,7 @@ defining `invoke(input)`. To share helpers across verbs, **concatenate** a `_lib
 ```sh
 body="$(cat "$LIB" "$VERBS/${base}.js")"     # lib first, then the verb
 curl -X POST -H 'Content-Type: text/javascript' -H "Authorization: Bearer $TOK" \
-  --data-binary "$body" "$B/v1/modules?verb=${enc}&kind=${kind}&lang=text/javascript"
+  --data-binary "$body" "$B/act/modules?verb=${enc}&kind=${kind}&lang=text/javascript"
 ```
 
 Keep the library free of a trailing `invoke` so the verb file supplies it. See
@@ -67,7 +68,7 @@ Keep the library free of a trailing `invoke` so the verb file supplies it. See
 
 If the host advertises `admin-reset` (enabled by `RESTACT_ADMIN_RESET=<matcher>`), a clean
 re-seed is: probe discovery for the token → `POST /admin/reset` as an admitted principal (wipes
-ALL tenant state, re-runs the startup bootstrap) → re-run the idempotent seed onto the clean
+ALL tenant state, re-runs the startup wiring and `RESTACT_SEED_DIRS` seeding) → re-run the idempotent seed onto the clean
 slate. Without the feature, the seed's own idempotency is the only reset — groom strays with
 individual `DELETE`s. Treat the seed script + its object data file as the app's restorable
 checkpoint (stamp the data file with a format version so a stale/foreign file is refused).

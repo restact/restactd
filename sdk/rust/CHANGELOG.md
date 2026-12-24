@@ -12,10 +12,13 @@ restactd. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.
 - `object::set_bytes` and `object::set_bytes_at` wrap the `object` interface's `set-bytes` and `set-bytes-at`, so a compiled verb can write an object's binary value under the authority a binary `PUT` of it would need. The JavaScript and Python tiers read binary values but do not write them.
 - Typed property values (ADR-0136): `object::PropertyValue` (`Text`/`Json`), and an optional `json` Cargo feature with `TryFrom` conversions to and from `serde_json::Value`. `json` takes effect with `object`; the SDK does not validate a `Json` payload, and the host refuses a bad one with `invalid-input`.
 - `object::remove` and `object::remove_at` wrap the `object` interface's `remove` and `remove-at`, which remove a property under the authority that sets it.
+- `object::delete`, `object::delete_at`, `object::remove_bytes` and `object::remove_bytes_at` wrap the `object` interface's functions of the same names; `delete` and `delete_at` (feature `object-delete`) delete an object under the authority a data-plane `DELETE` needs, and the `remove_bytes` pair (feature `object-binary-write`) removes only its binary value.
 - Package metadata (`description`, `repository`, `readme`, `documentation`, `keywords`, `categories`), a README with an example verb, crate-level docs and `[package.metadata.docs.rs]` settings so the crate can be published and documented on docs.rs (#497).
+- `http::request::api_root` wraps the `request` interface's `api-root`: the path of the API root a client reaches, the base URL's path prefix then `/act`. Needs a host that advertises `request-api-root`.
+- `http::request::query` and `query_all` wrap the `request` interface's `query` and `query-all`: the first value, or every value in order, of a query parameter the verb declared in `request_query`. Needs a host that advertises `verb-http-query`.
 
 ### Changed
 
 - The crate is licensed under Apache-2.0 only (`license = "Apache-2.0"`), replacing the provisional dual licence.
 - BREAKING: `object::get`, `set`, `get_at`, `set_at` and `set_at_if` take and return `PropertyValue` instead of `String`/`&str`; query rows carry it too.
-- The bindings are generated in `build.rs` with `wit-bindgen-rust` 0.63 instead of `wit_bindgen::generate!` on a pinned 0.44. The built components' imports and exports are unchanged, the public API is unchanged, and `rust-version` is 1.88 (#233).
+- The bindings are generated in `build.rs` with `wit-bindgen-rust` 0.64 instead of `wit_bindgen::generate!` on a pinned 0.44. The built components' imports and exports are unchanged, the public API is unchanged, and `rust-version` is 1.88 (#233).

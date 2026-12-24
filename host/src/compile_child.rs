@@ -47,6 +47,9 @@ const PROBE_LOOSE_MARGIN: u64 = 512 * MIB;
 const PROBE_TIGHT_MARGIN: u64 = 64 * MIB;
 const PROBE_ALLOC: usize = 128 << 20;
 const PROBE_CHUNK: usize = 64 << 10;
+/// VmData growth (KiB) that proves one probe allocation was really made: three quarters of what was asked.
+/// A success below it means the optimizer removed the allocation, which the ceiling check cannot see through.
+pub(crate) const PROBE_PROVEN_KIB: u64 = (PROBE_ALLOC as u64 >> 10) * 3 / 4;
 
 const EXIT_WATCHDOG: i32 = 3;
 const EXIT_PARENT_GONE: i32 = 4;
@@ -62,7 +65,7 @@ const EXIT_BAD_REQUEST: i32 = 1;
 const KIND_OK: u8 = 1;
 const KIND_REFUSED: u8 = 2;
 const KIND_PROBE: u8 = 3;
-const PROBE_LEN: usize = 3 + 1 + 4 + 8 + 8 + 1 + 32;
+const PROBE_LEN: usize = 3 + 1 + 4 + 8 + 8 + 1 + 32 + 3 * 8 + 1 + 1 + 4;
 
 // ------------------------------------------------------------------ classes
 
@@ -318,9 +321,10 @@ pub(crate) struct DriveOptions {
     pub pid_sink: Option<Arc<AtomicU32>>,
     /// Called right after a successful spawn: the point a compile starts to cost the host.
     pub on_spawn: Option<Box<dyn Fn() + Send>>,
-    /// Panic right after the spawn, to prove the guard reaps before the lease is released.
+    /// Panic once this check, given the child's pid, says the child has started, to prove the guard reaps before the
+    /// lease is released. A check still false after `PANIC_START_BOUND` panics anyway, naming the unmet condition.
     #[cfg(test)]
-    pub panic_after_spawn: bool,
+    pub panic_after_spawn: Option<StartCheck>,
     /// A wall backstop other than the derived one, so a CPU-limit test is not raced by the wall stop on a loaded box;
     /// `ChildConfig::backstop` sets it, and the child's own watchdog follows the same value.
     #[cfg(test)]
@@ -341,7 +345,7 @@ impl DriveOptions {
             pid_sink: None,
             on_spawn: None,
             #[cfg(test)]
-            panic_after_spawn: false,
+            panic_after_spawn: None,
             #[cfg(test)]
             wall_backstop: None,
             #[cfg(test)]
@@ -404,9 +408,23 @@ impl Drop for ChildGuard {
     }
 }
 
+/// A test's own observation that the child has started, so no fixed delay decides it on a loaded box.
+#[cfg(test)]
+pub(crate) type StartCheck = Arc<dyn Fn(u32) -> bool + Send + Sync>;
+
+/// The longest the driver waits for a `StartCheck` before it fails the test instead of spinning; under the deploy
+/// rig's 5 s wall backstop, so a start that never comes is reported as this bound and not as the wall stop.
+#[cfg(test)]
+const PANIC_START_BOUND: Duration = Duration::from_secs(3);
+
 #[cfg(test)]
 fn inject_panic() {
     panic!("injected panic after the spawn");
+}
+
+#[cfg(test)]
+fn inject_unmet_start_panic() {
+    panic!("the start condition was not met within {PANIC_START_BOUND:?}: the child never showed it had started");
 }
 
 pub(crate) fn drive(cmd: Command, input: &[u8], opts: DriveOptions) -> Driven {
@@ -419,7 +437,8 @@ pub(crate) fn drive_then<R>(mut cmd: Command, input: &[u8], opts: DriveOptions, 
     let backstop = opts.backstop();
     // Declared before the guard, so on an unwind the child is gone before the slot frees.
     let _lease = opts.lease;
-    let mut driven = Driven { status: None, kill: None, frame: FrameState::None, pid: None, wall_stop: None, spawn_failed: None };
+    let mut driven =
+        Driven { status: None, kill: None, frame: FrameState::None, pid: None, wall_stop: None, spawn_failed: None };
     #[cfg(test)]
     if let Some(s) = &opts.seams {
         s.pass(crate::compile_cache::GateStage::AfterGrant);
@@ -430,7 +449,8 @@ pub(crate) fn drive_then<R>(mut cmd: Command, input: &[u8], opts: DriveOptions, 
     }
     // A test probe (debug builds only) reads the child's own stderr line, so the child writes to the server's.
     #[cfg(debug_assertions)]
-    let child_stderr = if std::env::var_os(crate::worker::TEST_PROBE_VAR).is_some() { Stdio::inherit() } else { Stdio::null() };
+    let child_stderr =
+        if std::env::var_os(crate::worker::TEST_PROBE_VAR).is_some() { Stdio::inherit() } else { Stdio::null() };
     #[cfg(not(debug_assertions))]
     let child_stderr = Stdio::null();
     cmd.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(child_stderr);
@@ -483,8 +503,11 @@ pub(crate) fn drive_then<R>(mut cmd: Command, input: &[u8], opts: DriveOptions, 
             .is_err();
     }
 
-    let (kill_after, kill_reason) =
-        if opts.deadline <= backstop { (opts.deadline, KillReason::Deadline) } else { (backstop, KillReason::WallBackstop) };
+    let (kill_after, kill_reason) = if opts.deadline <= backstop {
+        (opts.deadline, KillReason::Deadline)
+    } else {
+        (backstop, KillReason::WallBackstop)
+    };
     let mut guard = guard;
     let mut frame: Option<FrameState> = None;
     let mut kill = None;
@@ -525,10 +548,15 @@ pub(crate) fn drive_then<R>(mut cmd: Command, input: &[u8], opts: DriveOptions, 
             break;
         }
         std::thread::sleep(Duration::from_millis(10));
-        // Once the child has had time to start, so a test sees it run before the unwind kills it.
+        // Only once the test has seen the child start, so the unwind never kills it uncounted.
         #[cfg(test)]
-        if opts.panic_after_spawn && spawned.elapsed() >= Duration::from_millis(100) {
-            inject_panic();
+        if let Some(started) = &opts.panic_after_spawn {
+            if started(guard.0.id()) {
+                inject_panic();
+            }
+            if spawned.elapsed() >= PANIC_START_BOUND {
+                inject_unmet_start_panic();
+            }
         }
     }
     if kill.is_some() {
@@ -854,7 +882,14 @@ pub(crate) struct CompileFailure {
 
 impl CompileFailure {
     pub(crate) fn in_process(e: &dyn std::fmt::Display) -> Self {
-        CompileFailure { class: Class::Refused, reason: Some(Refusal::Engine), detail: format!("{e:#}"), status: None, charge: None, limit: None }
+        CompileFailure {
+            class: Class::Refused,
+            reason: Some(Refusal::Engine),
+            detail: format!("{e:#}"),
+            status: None,
+            charge: None,
+            limit: None,
+        }
     }
 }
 
@@ -939,8 +974,17 @@ pub(crate) fn compile_in_child(
 
 /// The caller-facing failure for `class`: the child's own message for a refusal, a fixed sentence that
 /// names the limit for a breach.
-pub(crate) fn failure(class: Class, reason: Option<Refusal>, msg: String, mem_mb: u64, cpu_s: u32, cap: u64, status: Option<String>) -> CompileFailure {
-    let charge = (reason == Some(Refusal::Charge)).then(|| crate::wasm_exec::component_charge::charged_bytes(&msg)).flatten();
+pub(crate) fn failure(
+    class: Class,
+    reason: Option<Refusal>,
+    msg: String,
+    mem_mb: u64,
+    cpu_s: u32,
+    cap: u64,
+    status: Option<String>,
+) -> CompileFailure {
+    let charge =
+        (reason == Some(Refusal::Charge)).then(|| crate::wasm_exec::component_charge::charged_bytes(&msg)).flatten();
     let detail = match (class, reason) {
         (Class::Memory, _) => {
             format!("compiling the component needs more memory than this host allows (RESTACT_COMPILE_MAX_MEMORY_MB = {mem_mb})")
@@ -951,7 +995,9 @@ pub(crate) fn failure(class: Class, reason: Option<Refusal>, msg: String, mem_mb
         (Class::Refused, Some(Refusal::Artifact)) => {
             format!("the compiled component is larger than this host allows ({cap} bytes)")
         }
-        (Class::Refused, Some(Refusal::Charge)) => crate::wasm_exec::component_charge::ceiling_detail(crate::wasm_exec::component_charge::CEILING),
+        (Class::Refused, Some(Refusal::Charge)) => {
+            crate::wasm_exec::component_charge::ceiling_detail(crate::wasm_exec::component_charge::CEILING)
+        }
         (Class::Refused, _) => msg,
         (Class::Deadline | Class::Busy | Class::OomKilled, _) => "the host is busy compiling; retry later".to_string(),
         _ => "the host could not compile the component".to_string(),
@@ -978,8 +1024,56 @@ pub(crate) struct ProbeReport {
     pub rlimit_core: u64,
     pub baseline_kib: u64,
     pub fingerprint: Option<Fingerprint>,
+    /// VmData growth in KiB measured while each allocation was held (the reserve before its drop, each thread's
+    /// pieces before they drop): the proof that a success allocated.
+    pub reserve_growth_kib: u64,
+    pub main_thread_growth_kib: u64,
+    pub second_thread_growth_kib: u64,
+    /// The second thread never ran, so its `false` says nothing about the ceiling.
+    pub second_thread_spawn_failed: bool,
+    /// The errno of the refused spawn; 0 when there is none (a thread that panicked has no errno either).
+    pub second_thread_spawn_errno: i32,
+    /// The child could not read its own VmData, so no growth figure above was measured.
+    pub measurement_unavailable: bool,
     /// The parent's wall time for the whole probe round trip, spawn included; not on the wire.
     pub round_trip_ms: u64,
+}
+
+impl ProbeReport {
+    /// The figures the broken-probe refusal prints, so an operator's report carries them.
+    pub(crate) fn growth_summary(&self) -> String {
+        format!(
+            "reserve ok={} grew {} KiB, main thread ok={} grew {} KiB, second thread ok={} grew {} KiB, spawn failed={}, VmData unreadable={}",
+            self.reserve_ok,
+            self.reserve_growth_kib,
+            self.main_thread_ok,
+            self.main_thread_growth_kib,
+            self.second_thread_ok,
+            self.second_thread_growth_kib,
+            self.second_thread_spawn_failed,
+            self.measurement_unavailable
+        )
+    }
+
+    /// Why this report proves nothing about the ceiling, or `None` when every success grew VmData by at least
+    /// `PROBE_PROVEN_KIB`: the probe's own allocation did not happen, a thread never started, or nothing could be
+    /// measured. A platform fault is named as one so the operator is not sent after the build.
+    pub(crate) fn unproven_cause(&self) -> Option<String> {
+        if self.measurement_unavailable {
+            return Some("the child could not read VmData from /proc/self/status, so it measured nothing".to_string());
+        }
+        if self.second_thread_spawn_failed {
+            let why = match self.second_thread_spawn_errno {
+                0 => "no OS error".to_string(),
+                n => std::io::Error::from_raw_os_error(n).to_string(),
+            };
+            return Some(format!("the second thread never started ({why})"));
+        }
+        let short = (self.reserve_ok && self.reserve_growth_kib < PROBE_PROVEN_KIB)
+            || (self.main_thread_ok && self.main_thread_growth_kib < PROBE_PROVEN_KIB)
+            || (self.second_thread_ok && self.second_thread_growth_kib < PROBE_PROVEN_KIB);
+        short.then(|| "a probe allocation did not grow the child's data segment".to_string())
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1006,6 +1100,12 @@ fn decode_probe(p: &[u8]) -> Option<ProbeReport> {
         rlimit_core: u64::from_le_bytes(p[8..16].try_into().ok()?),
         baseline_kib: u64::from_le_bytes(p[16..24].try_into().ok()?),
         fingerprint,
+        reserve_growth_kib: u64::from_le_bytes(p[57..65].try_into().ok()?),
+        main_thread_growth_kib: u64::from_le_bytes(p[65..73].try_into().ok()?),
+        second_thread_growth_kib: u64::from_le_bytes(p[73..81].try_into().ok()?),
+        second_thread_spawn_failed: p[81] == 1,
+        measurement_unavailable: p[82] == 1,
+        second_thread_spawn_errno: i32::from_le_bytes(p[83..87].try_into().ok()?),
         round_trip_ms: 0,
     })
 }
@@ -1145,19 +1245,47 @@ pub(crate) fn child_main() -> ! {
     std::process::exit(code)
 }
 
+/// The child's VmData in KiB, or `None` when it cannot be read. One read into a stack buffer: it allocates
+/// nothing, so it works under a data limit that has just refused an allocation.
 #[cfg(target_os = "linux")]
-fn vm_data_kib() -> u64 {
-    std::fs::read_to_string("/proc/self/status")
-        .ok()
-        .and_then(|s| {
-            s.lines().find_map(|l| l.strip_prefix("VmData:").and_then(|r| r.split_whitespace().next()).and_then(|n| n.parse().ok()))
-        })
-        .unwrap_or(0)
+fn vm_data_kib() -> Option<u64> {
+    let mut buf = [0u8; 8192];
+    let n = std::fs::File::open("/proc/self/status").and_then(|mut f| f.read(&mut buf)).ok()?;
+    parse_vm_data_kib(&buf[..n])
+}
+
+/// The `VmData` figure of a `/proc/self/status` read, in KiB. It works on bytes because the `Name:` line can hold
+/// any byte, and it ignores an unterminated last line, which a short or full buffer may have cut mid-number.
+#[cfg(any(target_os = "linux", test))]
+pub(crate) fn parse_vm_data_kib(status: &[u8]) -> Option<u64> {
+    let complete = &status[..status.iter().rposition(|&b| b == b'\n')?];
+    complete.split(|&b| b == b'\n').find_map(|line| {
+        let rest = line.strip_prefix(b"VmData:")?;
+        let digits = rest.trim_ascii_start();
+        let end = digits.iter().position(|b| !b.is_ascii_digit()).unwrap_or(digits.len());
+        if end == 0 || digits.get(end).is_some_and(|b| !b.is_ascii_whitespace()) {
+            return None;
+        }
+        digits[..end].iter().try_fold(0u64, |n, d| n.checked_mul(10)?.checked_add(u64::from(d - b'0')))
+    })
 }
 
 #[cfg(not(target_os = "linux"))]
-fn vm_data_kib() -> u64 {
-    0
+fn vm_data_kib() -> Option<u64> {
+    None
+}
+
+/// The probe's VmData reading; the `probe-no-measure` seam makes it unreadable.
+fn probe_vm_data_kib() -> Option<u64> {
+    if seam("probe-no-measure") {
+        return None;
+    }
+    vm_data_kib()
+}
+
+/// VmData growth between two readings; `None` when either was unreadable.
+fn growth_kib(before: Option<u64>, after: Option<u64>) -> Option<u64> {
+    Some(after?.saturating_sub(before?))
 }
 
 /// Set the limits the order in D1 requires and return the probe's baseline and `oom_score_adj` read-back.
@@ -1178,9 +1306,12 @@ fn set_limits(h: &Header) -> Result<(u64, i32), i32> {
         }
         let _ = std::fs::write("/proc/self/oom_score_adj", b"1000");
         if probe {
-            oom = std::fs::read_to_string("/proc/self/oom_score_adj").ok().and_then(|s| s.trim().parse().ok()).unwrap_or(0);
+            oom = std::fs::read_to_string("/proc/self/oom_score_adj")
+                .ok()
+                .and_then(|s| s.trim().parse().ok())
+                .unwrap_or(0);
         }
-        baseline = vm_data_kib();
+        baseline = vm_data_kib().unwrap_or(0);
     }
     let data = if probe { baseline.saturating_mul(1024).saturating_add(h.mem_bytes) } else { h.mem_bytes };
     let set = |res, soft: u64, hard: u64| setrlimit(res, Rlimit { current: Some(soft), maximum: Some(hard) });
@@ -1350,7 +1481,8 @@ fn compile_and_reply(h: &Header, bytes: &[u8], maps: std::io::Result<std::fs::Fi
     // ship, and a confined child that lost the file would otherwise skip the check silently.
     #[cfg(target_os = "linux")]
     {
-        let read = if seam("maps-unreadable") { Err(std::io::ErrorKind::PermissionDenied.into()) } else { read_maps(maps) };
+        let read =
+            if seam("maps-unreadable") { Err(std::io::ErrorKind::PermissionDenied.into()) } else { read_maps(maps) };
         let mut text = match read {
             Ok(bytes) => String::from_utf8_lossy(&bytes).into_owned(),
             Err(e) => {
@@ -1408,28 +1540,50 @@ fn proc_report(ppid: u32, tcp_port: Option<u16>, maps: std::io::Result<std::fs::
 }
 
 /// Try `PROBE_ALLOC` bytes in 64 KiB pieces, kept until the total is reached: brk on the main thread,
-/// a thread arena grown by `mprotect` on another.
-fn chunks_fit() -> bool {
+/// a thread arena grown by `mprotect` on another. Returns whether they fit and the VmData growth while they
+/// are held (`None`: unreadable); `black_box` keeps the optimizer from deleting an allocation nothing reads.
+fn chunks_fit() -> (bool, Option<u64>) {
+    let before = probe_vm_data_kib();
     let mut held: Vec<Vec<u8>> = Vec::new();
     for _ in 0..PROBE_ALLOC / PROBE_CHUNK {
         let mut v: Vec<u8> = Vec::new();
         if v.try_reserve(PROBE_CHUNK).is_err() {
-            return false;
+            return (false, growth_kib(before, probe_vm_data_kib()));
         }
-        held.push(v);
+        held.push(std::hint::black_box(v));
     }
-    true
+    let grew = growth_kib(before, probe_vm_data_kib());
+    std::hint::black_box(&held);
+    (true, grew)
 }
 
 fn run_probe(h: &Header, baseline: u64, oom: i32) -> Result<(), i32> {
+    // The second thread goes first: the other two probes leave a tight child no room for its stack, and a spawn
+    // refused for that reason would read as a broken probe.
+    let spawned = if seam("probe-spawn-fail") {
+        Err(std::io::Error::from_raw_os_error(11))
+    } else {
+        std::thread::Builder::new().spawn(chunks_fit)
+    };
+    let (second, second_thread_spawn_errno) = match spawned {
+        Ok(t) => (t.join().ok(), 0),
+        Err(e) => (None, e.raw_os_error().unwrap_or(0)),
+    };
+    let second_thread_spawn_failed = second.is_none();
+    let (second_thread_ok, second_growth) = second.unwrap_or((false, Some(0)));
+    // Measured before the drop: glibc unmaps a block this size on free.
+    let before = probe_vm_data_kib();
     let mut big: Vec<u8> = Vec::new();
     let reserve_ok = big.try_reserve_exact(PROBE_ALLOC).is_ok();
+    std::hint::black_box(&mut big);
+    let reserve_growth = growth_kib(before, probe_vm_data_kib());
     drop(big);
-    let main_thread_ok = chunks_fit();
-    let second_thread_ok = std::thread::Builder::new().spawn(chunks_fit).ok().and_then(|t| t.join().ok()).unwrap_or(false);
-    let fingerprint = matches!(h.mode, Mode::ProbeLoose)
-        .then(|| child_engine(false).ok().map(|e| Fingerprint::of(&e)))
-        .flatten();
+    let (main_thread_ok, main_growth) = chunks_fit();
+    let measurement_unavailable = [reserve_growth, main_growth, second_growth].iter().any(Option::is_none);
+    let [reserve_growth, main_growth, second_growth] =
+        [reserve_growth, main_growth, second_growth].map(|g| g.unwrap_or(0));
+    let fingerprint =
+        matches!(h.mode, Mode::ProbeLoose).then(|| child_engine(false).ok().map(|e| Fingerprint::of(&e))).flatten();
     // 9 = unknown: the dumpable flag is Linux-only (#1463).
     #[cfg(target_os = "linux")]
     let dumpable = rustix::process::dumpable_behavior().map_or(9, |d| d as u8);
@@ -1443,6 +1597,12 @@ fn run_probe(h: &Header, baseline: u64, oom: i32) -> Result<(), i32> {
     p.extend_from_slice(&baseline.to_le_bytes());
     p.push(u8::from(fingerprint.is_some()));
     p.extend_from_slice(fingerprint.as_ref().map_or(&[0u8; 32], |f| f.as_bytes()));
+    for g in [reserve_growth, main_growth, second_growth] {
+        p.extend_from_slice(&g.to_le_bytes());
+    }
+    p.push(u8::from(second_thread_spawn_failed));
+    p.push(u8::from(measurement_unavailable));
+    p.extend_from_slice(&second_thread_spawn_errno.to_le_bytes());
     let io = |_: std::io::Error| EXIT_BAD_REQUEST;
     let mut reply = std::io::stdout().lock();
     reply.write_all(RESPONSE_MAGIC).map_err(io)?;

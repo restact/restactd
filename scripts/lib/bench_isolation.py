@@ -16,6 +16,7 @@ import subprocess
 import sys
 import threading
 import time
+import zlib
 
 PROVENANCE = '{"created":{"at":"2026-01-01T00:00:00Z"},"updated":{"at":"2026-01-01T00:00:00Z"}}'
 OWNER = "anonymous"
@@ -50,6 +51,34 @@ def write_file(path, data):
         os.close(fd)
 
 
+def object_log(paths):
+    """A whole objects.log at the worst that creates alone leave: a base of 1,000-path lines, then one-path add lines
+    up to just under the length that makes a fold due (the base again plus 1 MiB, ADR-0218 D9)."""
+    def frame(value):
+        data = json.dumps(value, separators=(",", ":")).encode()
+        return b"%08x %s\n" % (zlib.crc32(data), data)
+
+    lines = [frame({"add": [p]}) for p in paths]
+    after = [0] * (len(paths) + 1)  # after[k]: bytes of the one-path lines from k on
+    for k in range(len(paths) - 1, -1, -1):
+        after[k] = after[k + 1] + len(lines[k])
+
+    def base(k):
+        return b"".join(frame({"add": paths[i:min(i + 1000, k)]}) for i in range(0, k, 1000))
+
+    # The fewest paths in the base that leave the rest under the threshold, with a little room.
+    low, high = 0, len(paths)
+    while low < high:
+        mid = (low + high) // 2
+        if after[mid] <= len(base(mid)) + 1024 * 1024 - 4096:
+            high = mid
+        else:
+            low = mid + 1
+    body = base(low)
+    tail = b"".join(lines[low:])
+    return frame({"format": "restact-objects/1", "epoch": os.urandom(16).hex(), "base": len(body)}) + body + tail
+
+
 def cmd_now(_a):
     print("%.6f" % time.time())
 
@@ -77,7 +106,7 @@ def cmd_wait_ready(a):
 
 
 def cmd_seed_fs(a):
-    """Write what FsStore writes: deployments.json, blobs, blob-refs, objects.json, object-counts.json, state/."""
+    """Write what FsStore writes: deployments.json, blobs, blob-refs, objects.log, object-counts.json, state/."""
     store = os.path.join(a.data, "store")
     with open(os.path.join(store, "deployments.json")) as f:
         records = json.load(f)
@@ -113,7 +142,7 @@ def cmd_seed_fs(a):
             doc = json.dumps({"$owner": OWNER, "$provenance": PROVENANCE, "k": "v%d" % i}, separators=(",", ":"))
             write_file(os.path.join(state, hashlib.sha256(p.encode()).hexdigest() + ".json"), doc.encode())
         paths.sort()
-        write_file(os.path.join(store, "objects.json"), json.dumps(paths, separators=(",", ":")).encode())
+        write_file(os.path.join(store, "objects.log"), object_log(paths))
         write_file(os.path.join(store, "object-counts.json"), json.dumps({OWNER: {"n": a.objects, "bytes": 0}}).encode())
     out({"seed_s": round(time.time() - t0, 3)})
 

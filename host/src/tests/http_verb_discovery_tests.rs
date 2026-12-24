@@ -12,9 +12,9 @@ use serde_json::{json, Value};
 use tower::ServiceExt;
 
 use crate::app_state::AppState;
-use crate::tests::grants_tests::{token, uniq};
 use crate::http_verb::{HttpDecl, HttpVerbsConfig, Redirects};
 use crate::registry::VerbInfo;
+use crate::tests::grants_tests::{token, uniq};
 use crate::tests::sec_principal_tests::{build, Cfg};
 
 fn schema() -> Value {
@@ -31,11 +31,17 @@ fn state_with(cfg: Option<HttpVerbsConfig>) -> Arc<AppState> {
 }
 
 fn names(v: &Value) -> Vec<String> {
-    v.as_array().unwrap_or_else(|| panic!("expected an array, got {v}")).iter().map(|s| s.as_str().expect("string").to_string()).collect()
+    v.as_array()
+        .unwrap_or_else(|| panic!("expected an array, got {v}"))
+        .iter()
+        .map(|s| s.as_str().expect("string").to_string())
+        .collect()
 }
 
 fn decl(headers: &[&str], produces: &[&str], redirects: Redirects) -> HttpDecl {
     HttpDecl {
+        request_query: Vec::new(),
+        request_query_any: false,
         request_headers: headers.iter().map(|s| s.to_string()).collect(),
         produces: produces.iter().map(|s| s.to_string()).collect(),
         redirects,
@@ -46,6 +52,7 @@ fn decl(headers: &[&str], produces: &[&str], redirects: Redirects) -> HttpDecl {
 /// A synthetic wasm verb whose component imports exactly `imports`.
 fn wasm_verb(imports: &[&str], http: Option<HttpDecl>) -> VerbInfo {
     VerbInfo {
+        owner_authored: false,
         http,
         route: "t11:probe".to_string(),
         name: "probe".to_string(),
@@ -56,10 +63,10 @@ fn wasm_verb(imports: &[&str], http: Option<HttpDecl>) -> VerbInfo {
         action_calls: vec![],
         limits: crate::wasm_exec::Limits::default(),
         source_media_type: "application/wasm".to_string(),
-        granted_compose: false,
-        granted_data: false,
-        granted_event: false,
-        granted_llm: false,
+        granted_compose: imports.contains(&"compose"),
+        granted_data: imports.contains(&"object"),
+        granted_event: imports.contains(&"event"),
+        granted_llm: imports.contains(&"llm"),
         produces: Some("text/html".to_string()),
         description: None,
         requires: Vec::new(),
@@ -69,6 +76,7 @@ fn wasm_verb(imports: &[&str], http: Option<HttpDecl>) -> VerbInfo {
         invoker_grant: false,
         elevated: None,
         policy: crate::policy::Policy::owner_only("alice"),
+        paused: false,
     }
 }
 
@@ -87,12 +95,7 @@ fn http() -> Option<HttpDecl> {
 }
 
 fn world_and_interfaces(vi: &VerbInfo) -> (String, Vec<String>) {
-    let both = [
-        crate::discovery::verb_descriptor_json(vi),
-        crate::discovery::verb_descriptor_redacted(vi),
-    ];
-    let first = &both[0]["capabilities"];
-    assert_eq!(first["world"], both[1]["capabilities"]["world"], "full and redacted renderings agree");
+    let first = &crate::discovery::verb_descriptor_json(vi)["capabilities"];
     let ifaces = names(&first["interfaces"]);
     let mut once = ifaces.clone();
     once.sort();
@@ -103,7 +106,6 @@ fn world_and_interfaces(vi: &VerbInfo) -> (String, Vec<String>) {
 
 // ---- the world table ------------------------------------------------------------------------
 
-#[test]
 fn an_http_component_reports_the_http_handler_world_that_extends_its_base() {
     let cases: [(&[&str], &str); 5] = [
         (&["host", "request", "response"], "plugin-http-handler"),
@@ -129,7 +131,6 @@ fn an_http_component_reports_the_http_handler_world_that_extends_its_base() {
     }
 }
 
-#[test]
 fn an_http_component_with_no_extending_world_reports_its_base_world_unchanged() {
     let cases: [(&[&str], &str); 4] = [
         (&["host", "compose", "request", "response"], "plugin-compose"),
@@ -147,7 +148,6 @@ fn an_http_component_with_no_extending_world_reports_its_base_world_unchanged() 
 
 /// A component that imports `request` and `response` itself and an HTTP declaration that adds them again
 /// must not list either twice.
-#[test]
 fn a_component_importing_request_and_response_lists_each_once() {
     let (_, ifaces) = world_and_interfaces(&wasm_verb(&["host", "request", "response"], http()));
     for i in ["rest-act:plugin/request", "rest-act:plugin/response"] {
@@ -155,7 +155,6 @@ fn a_component_importing_request_and_response_lists_each_once() {
     }
 }
 
-#[test]
 fn an_http_verb_lists_request_and_response_even_when_the_component_imports_neither() {
     let (world, ifaces) = world_and_interfaces(&wasm_verb(&["host"], http()));
     assert_eq!(world, "plugin-http-handler");
@@ -180,7 +179,6 @@ fn an_http_script_verb_reports_the_world_its_grants_select() {
     }
 }
 
-#[test]
 fn a_verb_that_is_not_an_http_verb_keeps_its_world_and_lists_neither_interface() {
     let cases = [
         (wasm_verb(&["host", "identity", "object", "request", "response"], None), "plugin-object"),
@@ -203,26 +201,30 @@ fn a_verb_that_is_not_an_http_verb_keeps_its_world_and_lists_neither_interface()
 
 // ---- the descriptor's httpVerb --------------------------------------------------------------
 
-#[test]
 fn the_descriptor_carries_the_declaration_with_the_produces_type_first() {
-    let mut vi = script_verb(&[], Some(decl(&["x-b", "x-a"], &["text/csv", "text/html", "application/xml"], Redirects::SameOrigin)));
+    let mut vi = script_verb(
+        &[],
+        Some(decl(&["x-b", "x-a"], &["text/csv", "text/html", "application/xml"], Redirects::SameOrigin)),
+    );
     vi.produces = Some("text/html".to_string());
-    for d in [crate::discovery::verb_descriptor_json(&vi), crate::discovery::verb_descriptor_redacted(&vi)] {
-        let h = &d["httpVerb"];
-        let mut headers = names(&h["requestHeaders"]);
-        headers.sort();
-        assert_eq!(headers, ["x-a", "x-b"], "{d}");
-        assert_eq!(names(&h["produces"]), ["text/html", "text/csv", "application/xml"], "the produces type first, once: {d}");
-        assert_eq!(h["redirects"], "same-origin", "{d}");
-        assert!(h.get("verify").is_none(), "an unverified verb has no verify member: {d}");
-    }
+    let d = crate::discovery::verb_descriptor_json(&vi);
+    let h = &d["httpVerb"];
+    let mut headers = names(&h["requestHeaders"]);
+    headers.sort();
+    assert_eq!(headers, ["x-a", "x-b"], "{d}");
+    assert_eq!(
+        names(&h["produces"]),
+        ["text/html", "text/csv", "application/xml"],
+        "the produces type first, once: {d}"
+    );
+    assert_eq!(h["redirects"], "same-origin", "{d}");
+    assert!(h.get("verify").is_none(), "an unverified verb has no verify member: {d}");
     // Control: a verb that is not an HTTP verb has no member at all.
     let plain = crate::discovery::verb_descriptor_json(&script_verb(&[], None));
     assert!(plain.get("httpVerb").is_none(), "{plain}");
 }
 
 /// ADR-0161 D24: a verify-gated verb's descriptor names the scheme and nothing else of the gate.
-#[test]
 fn a_verify_gated_descriptor_names_the_scheme_and_nothing_else_of_the_gate() {
     let mut d = decl(&["x-github-event"], &[], Redirects::None);
     d.verify = Some(crate::http_verb::VerifyDecl {
@@ -231,19 +233,14 @@ fn a_verify_gated_descriptor_names_the_scheme_and_nothing_else_of_the_gate() {
         accepted_by: "alice".to_string(),
     });
     let vi = script_verb(&[], Some(d));
-    for (which, desc) in [
-        ("full", crate::discovery::verb_descriptor_json(&vi)),
-        ("redacted", crate::discovery::verb_descriptor_redacted(&vi)),
-    ] {
-        assert_eq!(desc["httpVerb"]["verify"], json!({"scheme": "github"}), "[{which}] {desc}");
-        let text = desc.to_string();
-        for leak in ["t23w-hook-key", "secrets/", "accepted_by", "acceptedBy", "alice"] {
-            assert!(!text.contains(leak), "[{which}] the descriptor must not carry `{leak}`: {desc}");
-        }
+    let desc = crate::discovery::verb_descriptor_json(&vi);
+    assert_eq!(desc["httpVerb"]["verify"], json!({"scheme": "github"}), "{desc}");
+    let text = desc.to_string();
+    for leak in ["t23w-hook-key", "secrets/", "accepted_by", "acceptedBy", "alice"] {
+        assert!(!text.contains(leak), "the descriptor must not carry `{leak}`: {desc}");
     }
 }
 
-#[test]
 fn a_descriptor_with_no_declared_fields_still_carries_the_required_members() {
     let d = crate::discovery::verb_descriptor_json(&wasm_verb(&["host"], http()));
     let h = &d["httpVerb"];
@@ -254,7 +251,6 @@ fn a_descriptor_with_no_declared_fields_still_carries_the_required_members() {
 
 /// The x-restact schema is the contract: its `$defs.verb`, `httpVerb` and `world` are strict, so the
 /// emitted members must be declared, required members present, and the enums respected.
-#[test]
 fn an_http_verb_descriptor_satisfies_the_x_restact_schema() {
     let schema = schema();
     let verb_props = schema["$defs"]["verb"]["properties"].as_object().expect("verb props");
@@ -263,40 +259,43 @@ fn an_http_verb_descriptor_satisfies_the_x_restact_schema() {
     assert_eq!(hv["additionalProperties"], json!(false), "the pin needs a strict httpVerb");
     let worlds = names(&schema["$defs"]["world"]["enum"]);
     let verbs = [
-        wasm_verb(&["host", "identity", "object", "request", "response"], Some(decl(&["x-a"], &["text/csv"], Redirects::ListedOrigins))),
+        wasm_verb(
+            &["host", "identity", "object", "request", "response"],
+            Some(decl(&["x-a"], &["text/csv"], Redirects::ListedOrigins)),
+        ),
         script_verb(&["object", "compose", "event"], Some(decl(&["x-a", "x-b"], &[], Redirects::SameOrigin))),
         script_verb(&[], http()),
     ];
     for vi in &verbs {
-        for d in [crate::discovery::verb_descriptor_json(vi), crate::discovery::verb_descriptor_redacted(vi)] {
-            for k in d.as_object().expect("object").keys() {
-                assert!(verb_props.contains_key(k), "$defs.verb does not declare `{k}`: {d}");
-            }
-            let h = d["httpVerb"].as_object().unwrap_or_else(|| panic!("an http verb carries httpVerb: {d}"));
-            for k in h.keys() {
-                assert!(hv_props.contains_key(k), "$defs.httpVerb does not declare `{k}`: {d}");
-            }
-            for req in names(&hv["required"]) {
-                assert!(h.contains_key(&req), "httpVerb lacks required `{req}`: {d}");
-            }
-            let redirects = names(&hv_props["redirects"]["enum"]);
-            assert!(redirects.contains(&h["redirects"].as_str().unwrap_or("").to_string()), "{d}");
-            let headers = names(&h["requestHeaders"]);
-            assert!(headers.len() <= 16, "{d}");
-            for n in &headers {
-                assert!(
-                    !n.is_empty() && n.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || "!#$%&'*+.^_`|~-".contains(c)),
-                    "header name `{n}` breaks the schema pattern: {d}"
-                );
-            }
-            let produces = names(&h["produces"]);
-            let mut dedup = produces.clone();
-            dedup.sort();
-            dedup.dedup();
-            assert_eq!(dedup.len(), produces.len(), "produces items are unique: {d}");
-            let world = d["capabilities"]["world"].as_str().expect("world");
-            assert!(worlds.contains(&world.to_string()), "world `{world}` is not in the schema's enum: {d}");
+        let d = crate::discovery::verb_descriptor_json(vi);
+        for k in d.as_object().expect("object").keys() {
+            assert!(verb_props.contains_key(k), "$defs.verb does not declare `{k}`: {d}");
         }
+        let h = d["httpVerb"].as_object().unwrap_or_else(|| panic!("an http verb carries httpVerb: {d}"));
+        for k in h.keys() {
+            assert!(hv_props.contains_key(k), "$defs.httpVerb does not declare `{k}`: {d}");
+        }
+        for req in names(&hv["required"]) {
+            assert!(h.contains_key(&req), "httpVerb lacks required `{req}`: {d}");
+        }
+        let redirects = names(&hv_props["redirects"]["enum"]);
+        assert!(redirects.contains(&h["redirects"].as_str().unwrap_or("").to_string()), "{d}");
+        let headers = names(&h["requestHeaders"]);
+        assert!(headers.len() <= 16, "{d}");
+        for n in &headers {
+            assert!(
+                !n.is_empty()
+                    && n.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || "!#$%&'*+.^_`|~-".contains(c)),
+                "header name `{n}` breaks the schema pattern: {d}"
+            );
+        }
+        let produces = names(&h["produces"]);
+        let mut dedup = produces.clone();
+        dedup.sort();
+        dedup.dedup();
+        assert_eq!(dedup.len(), produces.len(), "produces items are unique: {d}");
+        let world = d["capabilities"]["world"].as_str().expect("world");
+        assert!(worlds.contains(&world.to_string()), "world `{world}` is not in the schema's enum: {d}");
     }
     let tokens = names(&schema["$defs"]["featureToken"]["enum"]);
     assert!(tokens.contains(&"verb-http-handler".to_string()));
@@ -304,7 +303,6 @@ fn an_http_verb_descriptor_satisfies_the_x_restact_schema() {
 
 // ---- service.httpVerbs ----------------------------------------------------------------------
 
-#[test]
 fn the_ceiling_is_advertised_sorted_and_only_when_the_switch_is_on() {
     let on = state_with(Some(HttpVerbsConfig::for_test(&["x-b", "accept", "x-a"], &[], false)));
     let svc = crate::discovery::service_config_json(&on);
@@ -318,7 +316,6 @@ fn the_ceiling_is_advertised_sorted_and_only_when_the_switch_is_on() {
     assert!(!names(&svc["features"]).contains(&"verb-http-handler".to_string()));
 }
 
-#[test]
 fn the_advertised_ceiling_never_lists_a_denied_name() {
     // The default ceiling, built through the real parse, never reaches the deny.
     let vals = crate::http_verb::EnvValues { handlers: Some("1"), ..Default::default() };
@@ -339,23 +336,29 @@ fn the_advertised_ceiling_never_lists_a_denied_name() {
 
 /// A header this server reads identity from is on the deny, so discovery never offers it to a verb author:
 /// not an operator-named one, and not a default name an operator has turned into one.
-#[test]
 fn the_advertised_ceiling_never_lists_a_header_the_server_reads_identity_from() {
     use crate::http_verb::IdentityHeader;
     let identity = ["X-Auth-Subject", "Accept-Language"]
         .map(|n| IdentityHeader { name: n.to_string(), source: "RESTACT_TRUSTED_IDENTITY_HEADER" })
         .to_vec();
-    let vals = crate::http_verb::EnvValues { handlers: Some("1"), request_headers: Some("x-ok"), identity, ..Default::default() };
+    let vals = crate::http_verb::EnvValues {
+        handlers: Some("1"),
+        request_headers: Some("x-ok"),
+        identity,
+        ..Default::default()
+    };
     let cfg = crate::http_verb::config_from_values(&vals).expect("parses").expect("on");
     let st = state_with(Some(cfg));
     let ceiling = names(&crate::discovery::service_config_json(&st)["httpVerbs"]["requestHeaders"]);
-    assert!(ceiling.contains(&"x-ok".to_string()) && ceiling.contains(&"accept".to_string()), "control: the rest is listed: {ceiling:?}");
+    assert!(
+        ceiling.contains(&"x-ok".to_string()) && ceiling.contains(&"accept".to_string()),
+        "control: the rest is listed: {ceiling:?}"
+    );
     for id in ["x-auth-subject", "accept-language"] {
         assert!(!ceiling.contains(&id.to_string()), "{id} carries identity here and is never advertised: {ceiling:?}");
     }
 }
 
-#[test]
 fn service_http_verbs_satisfies_the_x_restact_schema() {
     let schema = schema();
     let def = &schema["$defs"]["httpVerbs"];
@@ -393,7 +396,8 @@ async fn call(st: &Arc<AppState>, method: &str, uri: &str, tok: &str, ct: &str, 
 async fn operation(st: &Arc<AppState>, verb: &str, query: &str) -> Value {
     let tok = token("alice");
     let wasm = crate::tests::link_at_deploy_tests::verb_component("");
-    let (s, body) = call(st, "POST", &format!("/v1/modules?verb={verb}&{query}"), &tok, "application/wasm", wasm).await;
+    let (s, body) =
+        call(st, "POST", &format!("/act/modules?verb={verb}&{query}"), &tok, "application/wasm", wasm).await;
     assert_eq!(s, StatusCode::CREATED, "deploy {verb}: {body}");
     let (s, doc) = call(st, "GET", "/openapi.json", &tok, "application/json", Vec::new()).await;
     assert_eq!(s, StatusCode::OK, "{doc}");
@@ -420,7 +424,6 @@ fn http_state() -> Arc<AppState> {
 /// Statuses the draft refuses outright, which an operation must never list.
 const REFUSED: [&str; 13] = ["100", "101", "206", "304", "301", "307", "308", "401", "407", "412", "416", "429", "500"];
 
-#[tokio::test(flavor = "multi_thread")]
 async fn a_same_origin_function_lists_302_and_a_function_without_a_grant_does_not() {
     let st = http_state();
     let p = uniq("t11");
@@ -444,7 +447,6 @@ async fn a_same_origin_function_lists_302_and_a_function_without_a_grant_does_no
     assert!(s.contains(&"200".to_string()), "control: {s:?}");
 }
 
-#[tokio::test(flavor = "multi_thread")]
 async fn an_action_with_a_redirect_grant_lists_303_not_302() {
     let st = http_state();
     let p = uniq("t11");
@@ -462,20 +464,19 @@ async fn an_action_with_a_redirect_grant_lists_303_not_302() {
     assert!(s.contains(&"201".to_string()), "control: {s:?}");
 }
 
-#[tokio::test(flavor = "multi_thread")]
 async fn declared_request_headers_are_header_parameters_and_undeclared_ones_are_not() {
     let st = http_state();
     let p = uniq("t11");
     let op = operation(&st, &format!("{p}:hdrs"), "kind=function&http=true&request_headers=x-a").await;
     let params = op["parameters"].as_array().expect("parameters");
-    let headers: Vec<&str> = params.iter().filter(|x| x["in"] == "header").map(|x| x["name"].as_str().expect("name")).collect();
+    let headers: Vec<&str> =
+        params.iter().filter(|x| x["in"] == "header").map(|x| x["name"].as_str().expect("name")).collect();
     assert_eq!(headers, ["x-a"], "only the declared field is a header parameter: {params:?}");
     let hp = params.iter().find(|x| x["name"] == "x-a").expect("x-a");
     assert_eq!(hp["required"], json!(false), "a header a verb may read is optional: {hp}");
     assert!(hp["schema"].is_object(), "{hp}");
 }
 
-#[tokio::test(flavor = "multi_thread")]
 async fn a_verb_that_is_not_an_http_verb_keeps_its_operation_unchanged() {
     let st = http_state();
     let p = uniq("t11");
@@ -488,7 +489,6 @@ async fn a_verb_that_is_not_an_http_verb_keeps_its_operation_unchanged() {
 
 /// An accessor verb's operation lists only the statuses its name admits (ADR-0161 D24; the draft's Status
 /// section): `201` from `create`, `204` from `create`, `update`, `set` and `delete`.
-#[tokio::test(flavor = "multi_thread")]
 async fn an_accessor_operation_lists_only_the_statuses_its_name_admits() {
     let st = http_state();
     let p = uniq("t11acc");
@@ -503,21 +503,29 @@ async fn an_accessor_operation_lists_only_the_statuses_its_name_admits() {
     for (name, kind, created, no_content) in cases {
         let s = statuses(&operation(&st, &format!("{p}/%7Bid%7D:{name}"), &format!("kind={kind}&http=true")).await);
         assert_eq!(s.contains(&"201".to_string()), created, "{name}: 201 is listed only for create: {s:?}");
-        assert_eq!(s.contains(&"204".to_string()), no_content, "{name}: 204 is listed only for create, update, set and delete: {s:?}");
+        assert_eq!(
+            s.contains(&"204".to_string()),
+            no_content,
+            "{name}: 204 is listed only for create, update, set and delete: {s:?}"
+        );
         for ok in ["200", "400", "403", "404", "409", "410", "415", "422"] {
             assert!(s.contains(&ok.to_string()), "{name}: baseline {ok} is listed: {s:?}");
         }
-        assert!(!s.contains(&"302".to_string()) && !s.contains(&"303".to_string()), "{name}: an accessor never redirects: {s:?}");
+        assert!(
+            !s.contains(&"302".to_string()) && !s.contains(&"303".to_string()),
+            "{name}: an accessor never redirects: {s:?}"
+        );
     }
 }
 
 /// OpenAPI 3.1 ignores a header parameter named `Accept`, `Content-Type` or `Authorization`, so listing one
 /// documents nothing; the media types ride in the content objects instead.
-#[tokio::test(flavor = "multi_thread")]
 async fn accept_and_content_type_are_not_header_parameters() {
     let st = state_with(Some(HttpVerbsConfig::for_test(&["accept", "content-type", "x-a"], &[], false)));
     let p = uniq("t11");
-    let op = operation(&st, &format!("{p}:mediahdrs"), "kind=function&http=true&request_headers=accept,content-type,x-a").await;
+    let op =
+        operation(&st, &format!("{p}:mediahdrs"), "kind=function&http=true&request_headers=accept,content-type,x-a")
+            .await;
     let headers: Vec<String> = op["parameters"]
         .as_array()
         .expect("parameters")
@@ -529,13 +537,79 @@ async fn accept_and_content_type_are_not_header_parameters() {
 }
 
 /// A redirect response names where its target comes from.
-#[tokio::test(flavor = "multi_thread")]
 async fn a_redirect_response_declares_a_location_header() {
     let st = http_state();
     let p = uniq("t11");
     for (verb, kind, code) in [("fnloc", "function", "302"), ("actloc", "action", "303")] {
         let op = operation(&st, &format!("{p}:{verb}"), &format!("kind={kind}&http=true&redirects=same-origin")).await;
-        let h = op["responses"][code]["headers"].as_object().unwrap_or_else(|| panic!("{code} declares `headers`: {}", op["responses"][code]));
+        let h = op["responses"][code]["headers"]
+            .as_object()
+            .unwrap_or_else(|| panic!("{code} declares `headers`: {}", op["responses"][code]));
         assert!(h.keys().any(|k| k.eq_ignore_ascii_case("location")), "{code} declares Location: {h:?}");
+    }
+}
+
+#[test]
+fn http_verb_world_and_interface_reporting_cases() {
+    crate::tests::test_support::run_cases!(
+        an_http_component_reports_the_http_handler_world_that_extends_its_base,
+        an_http_component_with_no_extending_world_reports_its_base_world_unchanged,
+        a_component_importing_request_and_response_lists_each_once,
+        an_http_verb_lists_request_and_response_even_when_the_component_imports_neither,
+        a_verb_that_is_not_an_http_verb_keeps_its_world_and_lists_neither_interface,
+    );
+}
+
+#[test]
+fn http_verb_descriptor_and_ceiling_schema_cases() {
+    crate::tests::test_support::run_cases!(
+        the_descriptor_carries_the_declaration_with_the_produces_type_first,
+        a_verify_gated_descriptor_names_the_scheme_and_nothing_else_of_the_gate,
+        a_descriptor_with_no_declared_fields_still_carries_the_required_members,
+        an_http_verb_descriptor_satisfies_the_x_restact_schema,
+        the_ceiling_is_advertised_sorted_and_only_when_the_switch_is_on,
+        the_advertised_ceiling_never_lists_a_denied_name,
+        the_advertised_ceiling_never_lists_a_header_the_server_reads_identity_from,
+        service_http_verbs_satisfies_the_x_restact_schema,
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn http_verb_openapi_redirects_and_parameters_cases() {
+    crate::tests::test_support::run_async_cases!(
+        a_same_origin_function_lists_302_and_a_function_without_a_grant_does_not,
+        an_action_with_a_redirect_grant_lists_303_not_302,
+        declared_request_headers_are_header_parameters_and_undeclared_ones_are_not,
+        a_verb_that_is_not_an_http_verb_keeps_its_operation_unchanged,
+        an_accessor_operation_lists_only_the_statuses_its_name_admits,
+        accept_and_content_type_are_not_header_parameters,
+        a_redirect_response_declares_a_location_header,
+    );
+}
+
+// ---- relative Location and the API root (ADR-0161) -------------------------------
+
+#[test]
+fn both_new_tokens_are_advertised_exactly_when_verb_http_handler_is() {
+    let on = state_with(Some(HttpVerbsConfig::for_test(&["x-a"], &[], false)));
+    let svc = crate::discovery::service_config_json(&on);
+    let f = names(&svc["features"]);
+    for tok in ["verb-http-handler", "verb-relative-location", "request-api-root"] {
+        assert!(f.contains(&tok.to_string()), "{tok} is advertised with the switch on: {f:?}");
+    }
+    let off = state_with(None);
+    let f = names(&crate::discovery::service_config_json(&off)["features"]);
+    for tok in ["verb-http-handler", "verb-relative-location", "request-api-root"] {
+        assert!(!f.contains(&tok.to_string()), "{tok} is not advertised with the switch off: {f:?}");
+    }
+}
+
+/// The schema's feature enum is strict; a token the host advertises must be in it. Adding the two
+/// tokens to `$defs/featureToken` needs a maintainer's approval (the x-restact schema is a standard).
+#[test]
+fn the_x_restact_schema_lists_both_new_tokens() {
+    let tokens = names(&schema()["$defs"]["featureToken"]["enum"]);
+    for tok in ["verb-relative-location", "request-api-root"] {
+        assert!(tokens.contains(&tok.to_string()), "{tok} is missing from the featureToken enum");
     }
 }

@@ -28,11 +28,7 @@ pub(crate) struct BoundedMap<V> {
 
 impl<V> BoundedMap<V> {
     pub(crate) fn new(cap: usize) -> Self {
-        Self {
-            cap,
-            map: HashMap::new(),
-            order: VecDeque::new(),
-        }
+        Self { cap, map: HashMap::new(), order: VecDeque::new() }
     }
     pub(crate) fn get(&self, k: &str) -> Option<&V> {
         self.map.get(k)
@@ -75,10 +71,7 @@ impl<V> BoundedMap<V> {
                         held.entry(owner(kk, v0)).or_insert((0, pos)).0 += 1;
                     }
                 }
-                let Some(pos) = held
-                    .values()
-                    .max_by(|a, b| a.0.cmp(&b.0).then(b.1.cmp(&a.1)))
-                    .map(|&(_, pos)| pos)
+                let Some(pos) = held.values().max_by(|a, b| a.0.cmp(&b.0).then(b.1.cmp(&a.1))).map(|&(_, pos)| pos)
                 else {
                     return;
                 };
@@ -105,15 +98,15 @@ impl<V> BoundedMap<V> {
     /// Insertion-ordered iteration (oldest first) — the operations listing
     /// (ADR-0049). Skips keys already evicted from the map.
     pub(crate) fn entries(&self) -> impl Iterator<Item = (&String, &V)> {
-        self.order
-            .iter()
-            .filter_map(move |k| self.map.get(k).map(|v| (k, v)))
+        self.order.iter().filter_map(move |k| self.map.get(k).map(|v| (k, v)))
     }
 }
 
 pub(crate) struct AppState {
     /// The decoded-route byte bound for deploys and `PUT :code`/`:policy` (#862, `RESTACT_MAX_ROUTE_BYTES`).
     pub(crate) max_route_bytes: usize,
+    /// The parsed `RESTACT_PUBLIC_ORIGIN` (#1863): the origin of an MCP resource uri, else `http://<Host>`.
+    pub(crate) public_origin: Option<String>,
     /// ADR-0117 D1: the parsed `RESTACT_ALLOWED_HOSTS`; the Host guard reads it.
     pub(crate) host_allowlist: crate::origin_guard::HostAllowlist,
     /// ADR-0117 D3: the parsed `RESTACT_CORS_ALLOW_ORIGIN`, shared with `cors_layer`.
@@ -173,8 +166,7 @@ pub(crate) struct AppState {
     /// `RESTACT_MAX_SSE_STREAMS`.
     pub(crate) sse_limiter: Arc<tokio::sync::Semaphore>,
     /// Server-wide object-binding policy (ADR-0030): whether deploying a verb on a
-    /// not-yet-existing object is a no-op (`Implicit`), creates the object
-    /// (`AutoCreate`), or is refused (`Strict`). Set by `RESTACT_OBJECT_BINDING`;
+    /// not-yet-existing object is a no-op (`Implicit`) or is refused (`Strict`). Set by `RESTACT_OBJECT_BINDING`;
     /// advertised in discovery. Drives the deploy-time gate (`management`) and the
     /// object-DELETE cascade (`data_plane`).
     pub(crate) object_binding: crate::policy::ObjectBinding,
@@ -241,8 +233,8 @@ pub(crate) struct AppState {
     /// `POST /admin/reown`; `None` (default) -> 404 and no `admin-reown` token.
     pub(crate) reown_policy: Option<Vec<crate::policy::Subject>>,
     /// The configured wasm in-flight cap (`RESTACT_MAX_WASM_INFLIGHT`; 0 =
-    /// unbounded). The admin reset's best-effort quiesce acquires this many
-    /// permits so running invocations drain before the wipe.
+    /// unbounded). The admin reset's quiesce acquires this many permits so
+    /// running invocations drain before the wipe, and refuses when it cannot.
     pub(crate) wasm_permits: usize,
     /// Durable checkpoints (ADR-0048): `Some(matchers)` when
     /// `RESTACT_ADMIN_CHECKPOINT` enables `POST /admin/checkpoint` for matching
@@ -265,11 +257,11 @@ pub(crate) struct AppState {
     /// today's fully-generated document; `Some(base)` → each request MERGES it
     /// with the live generated parts (`openapi_doc::merge_openapi_base`).
     pub(crate) openapi_base: Option<serde_json::Value>,
-    /// Per-principal mint rate limit for `POST /v1/tokens/sub` (ADR-0092 D2).
+    /// Per-principal mint rate limit for `POST /act/tokens/sub` (ADR-0092 D2).
     /// In-process, fixed-window; see [`crate::sub_tokens::MintRateLimiter`].
     pub(crate) sub_token_mint_rate: crate::sub_tokens::MintRateLimiter,
     /// The operator's `RESTACT_SUB_TOKENS` switch (restact#186): off leaves
-    /// `POST /v1/tokens/sub` unmounted and `path-scoped-tokens` unadvertised.
+    /// `POST /act/tokens/sub` unmounted and `path-scoped-tokens` unadvertised.
     /// It gates minting only; verifying an issued sub-token is unaffected.
     pub(crate) sub_tokens_enabled: bool,
     /// Is the optional remote MCP facet enabled (ADR-0093 D1, `RESTACT_MCP`)?
@@ -320,7 +312,8 @@ pub(crate) struct AppState {
 /// that failed to run.
 pub(crate) struct ReadyPing {
     pub(crate) done: std::sync::Arc<std::sync::atomic::AtomicBool>,
-    pub(crate) result: futures_util::future::Shared<futures_util::future::BoxFuture<'static, Result<(), Option<String>>>>,
+    pub(crate) result:
+        futures_util::future::Shared<futures_util::future::BoxFuture<'static, Result<(), Option<String>>>>,
 }
 
 impl AppState {
@@ -402,15 +395,8 @@ mod tests {
         m.insert_evicting_fair("running".into(), false, |&done| done, one); // oldest, NOT evictable
         m.insert_evicting_fair("done1".into(), true, |&done| done, one);
         m.insert_evicting_fair("done2".into(), true, |&done| done, one); // over cap → evict done1, not running
-        assert_eq!(
-            m.get("running"),
-            Some(&false),
-            "a running entry is never evicted"
-        );
-        assert!(
-            m.get("done1").is_none(),
-            "the oldest settled entry was evicted"
-        );
+        assert_eq!(m.get("running"), Some(&false), "a running entry is never evicted");
+        assert!(m.get("done1").is_none(), "the oldest settled entry was evicted");
         assert_eq!(m.get("done2"), Some(&true));
     }
 
@@ -476,11 +462,7 @@ mod tests {
         m.insert_evicting_fair("a".into(), false, |&done| done, one); // in-flight
         m.insert_evicting_fair("b".into(), false, |&done| done, one); // in-flight
         m.insert_evicting_fair("c".into(), true, |&done| done, one); // settled
-        assert_eq!(
-            m.count_non_evictable(|&done| done),
-            2,
-            "two in-flight ops counted"
-        );
+        assert_eq!(m.count_non_evictable(|&done| done), 2, "two in-flight ops counted");
         // Settling an entry drops it from the non-evictable count.
         *m.get_mut("a").unwrap() = true;
         assert_eq!(m.count_non_evictable(|&done| done), 1);

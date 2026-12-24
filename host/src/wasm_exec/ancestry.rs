@@ -3,13 +3,20 @@
 
 use super::*;
 use crate::ancestry_guard::{claim_detail, AncestryGuard, CreateOrigin, CLAIM_CODE};
-use crate::store::{check_probe_deadline, is_probe_timeout, probe_deadline, probe_row_is_foreign, Probe, ProbeDeadline, FOREIGN_DESCENDANT_BOUND};
+use crate::store::{
+    check_probe_deadline, is_probe_timeout, probe_deadline, probe_row_is_foreign, Probe, ProbeDeadline,
+    FOREIGN_DESCENDANT_BOUND,
+};
 use crate::telemetry::facade::TARGET_ANCESTRY;
 
 /// What the walks found.
 enum Finding {
     Clear,
-    Foreign { kind: &'static str, path: String, owner: Option<String> },
+    Foreign {
+        kind: &'static str,
+        path: String,
+        owner: Option<String>,
+    },
     Bound,
     /// Something foreign lies below, but the operator exemption covers it.
     Exempted,
@@ -28,27 +35,26 @@ impl ExecCtx {
         origin: CreateOrigin,
         site: &str,
     ) -> std::result::Result<(), InvokeError> {
-        self.admit_creation_pending(path, principal, creates, origin, site, 0)
+        if !creates {
+            return Ok(());
+        }
+        // The count comes first: it is a cheap read, and a creation over the cap is refused
+        // whatever lies below the path.
+        self.check_object_count(path, principal, 0)?;
+        self.guard_creation(path, principal, origin, site, false)
     }
 
-    /// [`Self::admit_creation`] for a site that buffers its writes: `pending` is how many other
-    /// objects this invocation has already staged for creation under the same principal, which the
-    /// owner's count has not seen yet.
-    pub(crate) fn admit_creation_pending(
+    /// The guard alone, for a creation of `path`. `hidden`: the answer is for an object the caller may
+    /// not read, so an operator exemption admits nothing and is not logged.
+    pub(super) fn guard_creation(
         &self,
         path: &str,
         principal: &Principal,
-        creates: bool,
         origin: CreateOrigin,
         site: &str,
-        pending: u64,
+        hidden: bool,
     ) -> std::result::Result<(), InvokeError> {
-        if creates {
-            // The count comes first: it is a cheap read, and a creation over the cap is refused
-            // whatever lies below the path.
-            self.check_object_count(path, principal, pending)?;
-        }
-        if !creates || !self.ancestry_guard.is_on() {
+        if !self.ancestry_guard.is_on() {
             return Ok(());
         }
         let exempt = matches!(origin, CreateOrigin::Request { operator_exempt: true, .. });
@@ -60,10 +66,12 @@ impl ExecCtx {
         match finding {
             Finding::Clear => Ok(()),
             Finding::Exempted => {
-                tracing::info!(
-                    target: TARGET_ANCESTRY,
-                    "ancestor-claim: exempt create of '{x}' by sub:{who_e}"
-                );
+                if !hidden {
+                    tracing::info!(
+                        target: TARGET_ANCESTRY,
+                        "ancestor-claim: exempt create of '{x}' by sub:{who_e}"
+                    );
+                }
                 Ok(())
             }
             Finding::Foreign { kind, path: p, owner } => {
@@ -105,10 +113,8 @@ impl ExecCtx {
         pending: u64,
     ) -> std::result::Result<(), InvokeError> {
         let Some(cap) = self.store.object_cap() else { return Ok(()) };
-        let held = self
-            .store
-            .owner_object_count(principal.label())
-            .map_err(|e| super::data::store_fault(path, "read", &e))?;
+        let held =
+            self.store.owner_object_count(principal.label()).map_err(|e| super::data::store_fault(path, "read", &e))?;
         if held.saturating_add(pending) >= cap {
             return Err(InvokeError::Quota(crate::quota::QuotaHit::objects()));
         }
@@ -183,16 +189,11 @@ impl ExecCtx {
 
     /// Every uploaded definition anchored at `path` or below, as `(route, anchor, owner)`, read
     /// from the store so a definition this node has not loaded yet counts.
-    fn definitions_at_or_below(
-        &self,
-        path: &str,
-    ) -> std::result::Result<Vec<(String, String, String)>, InvokeError> {
+    fn definitions_at_or_below(&self, path: &str) -> std::result::Result<Vec<(String, String, String)>, InvokeError> {
         let want = crate::registry::split_segments(path).join("/");
         let below = format!("{want}/");
-        let recs = self
-            .store
-            .deployments_anchored_under(path)
-            .map_err(|e| super::data::store_fault(path, "read", &e))?;
+        let recs =
+            self.store.deployments_anchored_under(path).map_err(|e| super::data::store_fault(path, "read", &e))?;
         Ok(recs
             .into_iter()
             .filter_map(|r| {
@@ -213,10 +214,7 @@ impl ExecCtx {
         if anchor == creating {
             return Ok(true);
         }
-        let attrs = self
-            .store
-            .get_attrs(anchor)
-            .map_err(|e| super::data::store_fault(anchor, "read", &e))?;
+        let attrs = self.store.get_attrs(anchor).map_err(|e| super::data::store_fault(anchor, "read", &e))?;
         Ok(!crate::ancestry_guard::anchor_owned_by(&attrs, def_owner))
     }
 }

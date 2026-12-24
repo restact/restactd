@@ -1,6 +1,6 @@
 ---
 name: restact-publish-verbs
-description: Publish, update, and manage verbs on a REST:ACT (restact) server. Use when deploying JavaScript, Python, or wasm code to POST /v1/modules, writing a restact verb or lens, replacing verb code, setting verb policy, or debugging 415 unsupported-language / 422 invalid-source deploy errors. Deploys with the restact CLI; includes JS/Python verb templates.
+description: Publish, update, and manage verbs on a REST:ACT (restact) server. Use when deploying JavaScript, Python, or wasm code to POST /act/modules, writing a restact verb or lens, replacing verb code, setting verb policy, or debugging 415 unsupported-language / 422 invalid-source deploy errors. Deploys with the restact CLI; includes JS/Python verb templates.
 ---
 
 # Publishing verbs to a REST:ACT server
@@ -55,8 +55,12 @@ description: Publish, update, and manage verbs on a REST:ACT (restact) server. U
 > **The `restact` CLI.** Deploys use `restact deploy`. Point it at a server with
 > `--url <base-url>` or `RESTACT_URL`, and give it a token in `RESTACT_TOKEN`
 > (never on the command line). If `restact` is not on `PATH`, install it with
-> `cargo install --locked --git https://github.com/stackumi/restactd restact`. The
+> `cargo install --locked --rev efeb6a871acc9c0c8c0b7218d3e29370553ae6bf --git https://github.com/restact/restactd restact`. The
 > plugin's MCP bootstrap caches the same build under `~/.cache/restact/restact/`.
+
+> On a grant context, a deploy answers `403` `delegation-bound` while the grant is read-only. Ask the user to run
+> `restact grant set AGENT --write` in their own terminal; the agent never runs `restact grant` commands
+> (see `restact-auth-tokens`).
 
 > A token over plain `http://` to a non-loopback host is refused. Use https, or
 > `restact context add NAME --url http://… --allow-plaintext`,
@@ -65,7 +69,7 @@ description: Publish, update, and manage verbs on a REST:ACT (restact) server. U
 ## Workflow
 
 1. **Check the language** (above) and `service.objectBinding` — under `strict`,
-   create the object first (`PUT /v1/<obj>`), then deploy, or you get `409`.
+   create the object first (`PUT /act/<obj>`), then deploy, or you get `409`.
 2. **Write the verb** — one file, one entry point: `function invoke(input)` /
    `def invoke(input)`. Start from a template in `references/templates/`
    (`hello`, `counter`, `whoami` in both JS and Python). The contract and
@@ -81,26 +85,28 @@ description: Publish, update, and manage verbs on a REST:ACT (restact) server. U
    restact deploy ./look.js --verb 'rooms/{id}:look' --kind function \
        --lib ./_lib.js
    restact deploy ./sum.js --verb docs:summarize \
-       --calls docs:wordCount --produces application/json
+       --calls docs:wordCount
    restact deploy ./wc2.js --verb docs:wordCount --update   # replace code
    ```
+
+   A script verb answers `application/json` unless it declares another `--produces` type; a verb that returns text sets `--produces text/plain`.
 
    The language comes from the file extension (`.wasm`, `.js`, `.py`); any other
    extension is refused locally. Set the server with `--url <base-url>` or
    `RESTACT_URL` and the token in `RESTACT_TOKEN`. Further flags: `--description`,
    `--input-schema FILE`, `--output-schema FILE` (JSON Schema 2020-12, host feature
    `verb-schemas`), `--fuel`, `--mem-mb`, `--wall-ms`, `--runs-as owner|caller`,
-   `--deny <cap>`, `--create-only`, and for an HTTP-shaped verb `--http`,
-   `--request-header`, `--http-produces`, `--redirects` (host feature `verb-http-handler`). `--update` replaces only the code and takes no other option except `--lib`.
+   `--allow <cap>` (needed for `event`, `llm`, `webhook`), `--deny <cap>`, `--create-only`, and for an HTTP-shaped verb `--http`,
+   `--request-header`, `--request-query` (feature `verb-http-query`), `--http-produces`, `--redirects` (host feature `verb-http-handler`). `--update` replaces only the code and takes no other option except `--lib`; where the verb is only inherited, it creates your own definition and says `created`. A deploy of an existing route without `--update` resets every option it leaves out (the policy, the data-property declarations and the capability grants are kept); `restact deploy` warns on stderr, naming the flags, before it does.
 
    Raw form and every query param (`kind`, `calls`, `produces`, `lang`, `fuel`,
-   `mem_mb`, `wall_ms`, `runs_as`, `exec`, `object/compose/event=deny`, and the
-   HTTP-verb `http`, `request_headers`, `http_produces`, `redirects`, `verify`, `verify_secret` (`references/verifiers.md`); `runs_as` is `owner|caller`, default `caller`):
+   `mem_mb`, `wall_ms`, `runs_as`, `exec`, `object/compose=deny`, `event/llm/webhook=allow`, and the
+   HTTP-verb `http`, `request_headers`, `request_query`, `http_produces`, `redirects`, `verify`, `verify_secret` (`references/verifiers.md`); `runs_as` is `owner|caller`, default `caller`):
    `references/publish-options.md`.
 4. **Test immediately** — invoke it (`restact-http-basics` skill,
    `restact call`). A `422` at deploy names the
-   syntax error; a runtime exception surfaces as `script-error` with the
-   message in the problem `detail` (your debugging channel).
+   syntax error; a runtime exception surfaces as `script-error`, with its
+   message and position in `restact_failure` when you may replace the verb.
 5. **Set policy if needed** — a new verb is owner-only on hosts advertising
    `verb-private-default` (older hosts: public-read/public-execute/owner-write);
    `exec=public` at deploy opens execution, `PUT …/policy` sets anything else:
@@ -119,7 +125,7 @@ Deploy with `http` (CLI `--http`; host feature `verb-http-handler`) when the cal
 `Location`, a `404`/`422` that says why, a redirect or a download name. A script defines `handle(input)` and
 returns `{status, headers, body}`; the status table, header rules and `request_headers`/`http_produces`/
 `redirects` are in `references/script-verb-contract.md` and `references/publish-options.md`. A refused response
-is `500 invalid-verb-response`. `PUT :verb/code` and rollback keep the declaration; a `POST /v1/modules` redeploy that omits `http`
+is `500 invalid-verb-response`. `PUT :verb/code` and rollback keep the declaration; a `POST /act/modules` redeploy that omits `http`
 (or the bridge's `http: false`) drops it.
 
 ## Choosing kind and declaring calls
@@ -140,7 +146,7 @@ is `500 invalid-verb-response`. `PUT :verb/code` and rollback keep the declarati
 |---|---|
 | `401` | mutations need a token once auth is on — `restact-auth-tokens` skill |
 | `403` | not the route owner / wasm `disallowed-import` |
-| `409` | strict binding: `PUT /v1/<obj>` first (own the object) |
+| `409` | strict binding: `PUT /act/<obj>` first (own the object) |
 | `415` | language not in `acceptedSourceLanguages` |
 | `422` | syntax error — read `detail`, fix, redeploy |
 

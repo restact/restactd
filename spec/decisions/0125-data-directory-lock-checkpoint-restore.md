@@ -15,6 +15,7 @@ Ruling (Christopher Byrd, 2026-11-18): this D1 amendment is approved as written.
 Amended by [ADR-0173](0173-pairwise-caller-identity.md): D3 step 2's list of entries a data directory without a store may hold gains `identity.key`; a checkpoint carries `store/identity.key-id` and `store/identity.mode` but not the key, and a restore leaves the live key in place.
 Amended 2026-11-17 (#1512): the store's artifacts are under `<data-dir>/store/`, so a snapshot, the restore staging directory and `pre-restore-<ts>/` mirror the data directory (D3), and `verify_store_root` takes the store root.
 Amended by [ADR-0161](0161-http-shaped-verbs-in-the-reference-host.md): the filesystem replay guard's file is a store artifact that checkpoints and restores carry.
+Amended by [ADR-0218](0218-object-index-append-only-log.md) (2026-12-22): `objects.log` replaces `objects.json` in D2's copy order and D3's artifact list. A live checkpoint copies it under the shared index lock, the verifier reads it with the log's own reader, and a snapshot of the `restact-fsstore/2` format is refused too.
 
 Proposed 2026-10-21, from the command-line design of 2026-10-20. Accepted 2026-10-27.
 The lock (restact#508), the commands (restact#522) and D5's admin-operation lock (restact#551) are
@@ -392,7 +393,7 @@ A reset is the one writer that deletes blobs, so a checkpoint and a reset never 
   draft or registry text changes. A second server on a directory in use does not start.
 - restact-mcp bridge: unaffected; it has no checkpoint tool and gains none.
 - `plugins/` skills: `restact-host-config-deploy` mentions `checkpoint` and `restore`.
-- Embedders, stackumi among them: the data-directory lock, taken in `open_backends`. Their own
+- Embedders: the data-directory lock, taken in `open_backends`. Their own
   binaries carry neither command (ADR-0124 D1).
 
 ## Residual risk
@@ -420,6 +421,6 @@ restact#555, restact#223, restact#215. ADR-0024, ADR-0045, ADR-0047, ADR-0048, A
 ADR-0052, ADR-0071, ADR-0072, ADR-0092, ADR-0109, ADR-0117, ADR-0124. `docs/operate/storage.md`,
 `docs/operate/docker.md`.
 
-## Amendment (2026-11-10, stackumi/restact#74, restactd#1149): a server-ended deadline is 504
+## Amendment (2026-11-10, restact/restact#74, restactd#1149): a server-ended deadline is 504
 
 The core draft answers a request the server ends at its own deadline with `504` `timeout`, and `408` only for a request whose content was still arriving. Read this record's `408` for a deadline as `504`.

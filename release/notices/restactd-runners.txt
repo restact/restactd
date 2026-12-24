@@ -57,6 +57,7 @@ fastrand Apache-2.0 OR MIT
 find-msvc-tools MIT OR Apache-2.0
 fnv Apache-2.0  OR  MIT
 foldhash Zlib
+form_urlencoded MIT OR Apache-2.0
 funty MIT
 generic-array MIT
 get-size-derive2 MIT OR Apache-2.0
@@ -75,6 +76,8 @@ icu_properties Unicode-3.0
 icu_properties_data Unicode-3.0
 icu_provider Unicode-3.0
 id-arena MIT OR Apache-2.0
+idna MIT OR Apache-2.0
+idna_adapter Apache-2.0 OR MIT
 indexmap Apache-2.0 OR MIT
 interpolator MIT OR Apache-2.0
 is-macro Apache-2.0
@@ -108,6 +111,7 @@ num-traits MIT OR Apache-2.0
 object Apache-2.0 OR MIT
 once_cell MIT OR Apache-2.0
 ordermap Apache-2.0 OR MIT
+percent-encoding MIT OR Apache-2.0
 phf MIT
 phf_codegen MIT
 phf_generator MIT
@@ -182,7 +186,9 @@ unicode-normalization (MIT OR Apache-2.0) AND Unicode-3.0
 unicode-width MIT OR Apache-2.0
 unicode_names2 (MIT OR Apache-2.0) AND Unicode-DFS-2016
 unicode_names2_generator MIT OR Apache-2.0
+url MIT OR Apache-2.0
 utf8_iter Apache-2.0 OR MIT
+utf_types Apache-2.0 OR MIT
 version_check MIT OR Apache-2.0
 wasi Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT
 wasip2 Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT
@@ -248,6 +254,7 @@ Used by:
   fastrand
   find-msvc-tools
   fnv
+  form_urlencoded
   get-size-derive2
   get-size2
   getopts
@@ -258,6 +265,8 @@ Used by:
   heck
   hybrid-array
   id-arena
+  idna
+  idna_adapter
   indexmap
   is-macro
   itertools
@@ -277,6 +286,7 @@ Used by:
   object
   once_cell
   ordermap
+  percent-encoding
   postcard
   prettyplease
   proc-macro2
@@ -314,7 +324,9 @@ Used by:
   unicode-width
   unicode_names2
   unicode_names2_generator
+  url
   utf8_iter
+  utf_types
   version_check
 --------------------------------------------------------------------------------
                               Apache License
@@ -4173,14 +4185,14 @@ DEALINGS IN THE SOFTWARE.
 
 TOOLCHAIN COMPONENTS
 
-Rust standard library (std, core, alloc) 1.99.1: MIT OR Apache-2.0
+Rust standard library (std, core, alloc) 1.100.1: MIT OR Apache-2.0
 wasi-libc (WASI SDK) 24.0: Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT
 compiler-rt (WASI SDK) 24.0: Apache-2.0 WITH LLVM-exception
 
 --------------------------------------------------------------------------------
-Rust standard library (std, core, alloc) 1.99.1
+Rust standard library (std, core, alloc) 1.100.1
 --------------------------------------------------------------------------------
-== rust-lang/rust 1.99.1: COPYRIGHT ==
+== rust-lang/rust 1.100.1: COPYRIGHT ==
 
 Short version for non-lawyers:
 
@@ -4217,7 +4229,7 @@ any given Rust release. We also produce a `COPYRIGHT-library.html` file which on
 covers the subset of source code used in the Rust Standard Library, as opposed
 to the toolchain as a whole.
 
-== rust-lang/rust 1.99.1: LICENSE-MIT ==
+== rust-lang/rust 1.100.1: LICENSE-MIT ==
 
 Copyright (c) The Rust Project Contributors
 
@@ -4245,7 +4257,7 @@ OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
 IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 
-== rust-lang/rust 1.99.1: LICENSE-APACHE ==
+== rust-lang/rust 1.100.1: LICENSE-APACHE ==
 
                               Apache License
                         Version 2.0, January 2004

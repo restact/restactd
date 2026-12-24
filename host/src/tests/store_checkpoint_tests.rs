@@ -4,13 +4,16 @@
 
 use std::collections::BTreeMap;
 use std::fs;
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
 use std::process::Command;
 use std::sync::mpsc;
-use std::os::unix::fs::OpenOptionsExt;
 use std::time::Duration;
 
-use crate::store::{checkpoint_plan, copy_snapshot, copy_snapshot_with, sha256_hex, verify_snapshot, verify_store_root, DeploymentRecord, FsStore, Store};
+use crate::store::{
+    checkpoint_plan, copy_snapshot, copy_snapshot_with, sha256_hex, verify_snapshot, verify_store_root,
+    DeploymentRecord, FsStore, Store,
+};
 
 fn deployment(route: &str, sha: &str) -> DeploymentRecord {
     serde_json::from_value(serde_json::json!({
@@ -146,7 +149,39 @@ fn verify_store_root_rejects_each_corruption() {
             }),
         ),
         ("deployments.json that is not JSON", Box::new(|s| fs::write(s.join("deployments.json"), "nope").unwrap())),
-        ("objects.json that is not JSON", Box::new(|s| fs::write(s.join("objects.json"), "nope").unwrap())),
+        (
+            "a state file holding the member name serde_json reserves, under a payload that parses",
+            Box::new(|s| {
+                let f = fs::read_dir(s.join("state")).unwrap().next().unwrap().unwrap().path();
+                fs::write(f, r#"{"p":{"$serde_json::private::RawValue":"{\"a\":1}"}}"#).unwrap();
+            }),
+        ),
+        (
+            "a state file holding the reserved member name after a repeated member",
+            Box::new(|s| {
+                let f = fs::read_dir(s.join("state")).unwrap().next().unwrap().unwrap().path();
+                fs::write(f, r#"{"a":1,"a":2,"p":{"$serde_json::private::RawValue":"{\"b\":1}"}}"#).unwrap();
+            }),
+        ),
+        (
+            "a deployment schema holding the member name serde_json reserves",
+            Box::new(|s| {
+                let p = s.join("deployments.json");
+                let mut v: serde_json::Value = serde_json::from_slice(&fs::read(&p).unwrap()).unwrap();
+                v[0]["input_schema"] = serde_json::json!({"const": {"$serde_json::private::RawValue": "{\"a\":1}"}});
+                fs::write(p, v.to_string()).unwrap();
+            }),
+        ),
+        (
+            "a deployment whose kind is neither function nor action",
+            Box::new(|s| {
+                let p = s.join("deployments.json");
+                let mut v: serde_json::Value = serde_json::from_slice(&fs::read(&p).unwrap()).unwrap();
+                v[0]["kind"] = serde_json::json!("actoin");
+                fs::write(p, v.to_string()).unwrap();
+            }),
+        ),
+        ("objects.log that is not a log", Box::new(|s| fs::write(s.join("objects.log"), "nope").unwrap())),
         (
             "a state file that is not JSON",
             Box::new(|s| {
@@ -156,16 +191,28 @@ fn verify_store_root_rejects_each_corruption() {
         ),
         (
             "a foreign format.json",
-            Box::new(|s| fs::write(s.join("format.json"), r#"{"format":"restact-fsstore/999","createdAt":1}"#).unwrap()),
+            Box::new(|s| {
+                fs::write(s.join("format.json"), r#"{"format":"restact-fsstore/999","createdAt":1}"#).unwrap()
+            }),
         ),
-        ("a deployment naming a missing blob", Box::new(|s| fs::remove_file(blob_of(s, b"fake component bytes")).unwrap())),
-        ("a $blob reference to a missing blob", Box::new(|s| fs::remove_file(blob_of(s, b"binary object bytes")).unwrap())),
+        (
+            "a deployment naming a missing blob",
+            Box::new(|s| fs::remove_file(blob_of(s, b"fake component bytes")).unwrap()),
+        ),
+        (
+            "a $blob reference to a missing blob",
+            Box::new(|s| fs::remove_file(blob_of(s, b"binary object bytes")).unwrap()),
+        ),
         (
             "an in-memory dump",
             Box::new(|s| {
                 for e in fs::read_dir(s).unwrap() {
                     let p = e.unwrap().path();
-                    if p.is_dir() { fs::remove_dir_all(p).unwrap() } else { fs::remove_file(p).unwrap() }
+                    if p.is_dir() {
+                        fs::remove_dir_all(p).unwrap()
+                    } else {
+                        fs::remove_file(p).unwrap()
+                    }
                 }
                 fs::write(s.join("memstore.json"), r#"{"format":"restact-memstore-dump/1"}"#).unwrap();
             }),
@@ -198,7 +245,7 @@ fn live_copy_takes_index_files_then_state_then_blobs() {
     let names: Vec<String> =
         plan.iter().map(|p| p.strip_prefix(root.path()).unwrap().to_string_lossy().into_owned()).collect();
     let pos = |n: &str| names.iter().position(|x| x == n).unwrap_or_else(|| panic!("{n} is in the plan: {names:?}"));
-    let last_index = ["deployments.json", "objects.json", "registrations.json", "grants.json", "format.json"]
+    let last_index = ["deployments.json", "objects.log", "registrations.json", "grants.json", "format.json"]
         .iter()
         .map(|n| pos(n))
         .max()
@@ -349,7 +396,10 @@ fn snapshot_files_do_not_inherit_the_source_modes() {
             0,
             "{rel}: mode {mode:o} carries bits beyond the process default {allowed:o} (the source's bits leaked)"
         );
-        assert!(mode & 0o200 != 0, "{rel}: mode {mode:o} must stay writable by its owner, even from a read-only source");
+        assert!(
+            mode & 0o200 != 0,
+            "{rel}: mode {mode:o} must stay writable by its owner, even from a read-only source"
+        );
     }
 }
 
@@ -358,7 +408,7 @@ fn snapshot_files_do_not_inherit_the_source_modes() {
 /// left behind shows how far it got: the index files before `state/`, and `state/` before `blobs/`.
 #[test]
 fn the_real_checkpoint_copies_index_files_then_state_then_blobs() {
-    let index = ["deployments.json", "objects.json", "registrations.json", "grants.json", "format.json"];
+    let index = ["deployments.json", "objects.log", "registrations.json", "grants.json", "format.json"];
     // Stop at state/: every index file is already there, blobs/ is not.
     let root = tempfile::tempdir().unwrap();
     let store = populated(root.path());
@@ -383,7 +433,10 @@ fn the_real_checkpoint_copies_index_files_then_state_then_blobs() {
     fs::write(snap.join("store").join("blobs"), "obstruction").unwrap();
     assert!(store.checkpoint(&snap).is_err(), "control: the obstruction stops the copy");
     let st = snap.join("store");
-    assert!(st.join("state").is_dir() && fs::read_dir(st.join("state")).unwrap().count() > 0, "state/ was copied before blobs/");
+    assert!(
+        st.join("state").is_dir() && fs::read_dir(st.join("state")).unwrap().count() > 0,
+        "state/ was copied before blobs/"
+    );
     assert!(st.join("format.json").exists(), "the index files were copied before blobs/");
 }
 
@@ -402,7 +455,11 @@ fn history_entry(sha: &str, source: Option<&str>) -> serde_json::Value {
 fn verify_store_root_checks_the_blobs_a_history_entry_names() {
     let missing = "ab".repeat(32);
     for (what, entry, ok) in [
-        ("a history entry naming a blob the snapshot holds", history_entry(&sha256_hex(b"fake component bytes"), None), true),
+        (
+            "a history entry naming a blob the snapshot holds",
+            history_entry(&sha256_hex(b"fake component bytes"), None),
+            true,
+        ),
         ("history[].sha256 naming a missing blob", history_entry(&missing, None), false),
         (
             "history[].source_sha256 naming a missing blob",
@@ -435,7 +492,8 @@ fn write_stamp_replaces_the_file_instead_of_writing_through_it() {
     fs::hard_link(&precious, dir.path().join("CHECKPOINT.json")).unwrap();
     crate::checkpoint::write_stamp(dir.path(), 5, "live").unwrap();
     assert_eq!(fs::read_to_string(&precious).unwrap(), "precious bytes", "the linked file was written through");
-    let stamp: serde_json::Value = serde_json::from_slice(&fs::read(dir.path().join("CHECKPOINT.json")).unwrap()).unwrap();
+    let stamp: serde_json::Value =
+        serde_json::from_slice(&fs::read(dir.path().join("CHECKPOINT.json")).unwrap()).unwrap();
     assert_eq!(stamp["reason"], "live", "{stamp}");
 }
 
@@ -468,7 +526,8 @@ fn a_file_swapped_in_during_the_copy_is_refused_without_hanging() {
             while !s2.load(std::sync::atomic::Ordering::SeqCst) {
                 n += 1;
                 let bad = sc.join(format!("bad-{n}"));
-                let made = if kind == "fifo" { fs::hard_link(&f2, &bad) } else { std::os::unix::fs::symlink(&secret, &bad) };
+                let made =
+                    if kind == "fifo" { fs::hard_link(&f2, &bad) } else { std::os::unix::fs::symlink(&secret, &bad) };
                 if made.is_ok() {
                     let _ = fs::rename(&bad, &v2);
                 }
@@ -488,7 +547,9 @@ fn a_file_swapped_in_during_the_copy_is_refused_without_hanging() {
             for i in 0..4000 {
                 let snap = snap_base.join(format!("snap-{i}"));
                 if store.checkpoint(&snap).is_ok() {
-                    leaked |= fs::read(snap.join("store").join("blobs").join(&name)).map(|b| b.starts_with(SECRET)).unwrap_or(false);
+                    leaked |= fs::read(snap.join("store").join("blobs").join(&name))
+                        .map(|b| b.starts_with(SECRET))
+                        .unwrap_or(false);
                 }
                 let _ = fs::remove_dir_all(&snap);
                 if leaked {
@@ -503,5 +564,45 @@ fn a_file_swapped_in_during_the_copy_is_refused_without_hanging() {
         assert!(cycles.load(std::sync::atomic::Ordering::Relaxed) > 0, "{kind}: test setup: the swapper never ran");
         let leaked = got.unwrap_or_else(|_| panic!("{kind}: the copy hung on a swapped-in file"));
         assert!(!leaked, "{kind}: the symlink target's bytes were copied into the snapshot");
+    }
+}
+
+/// No log line may carry what a damaged index line holds (ADR-0100 D10): a write, the snapshot
+/// check and the boot open name the file and the byte only.
+#[test]
+fn a_wrongly_typed_object_index_is_reported_by_position_never_by_value() {
+    // (the damaged line's JSON, what it must not echo); each carries a right checksum
+    let cases = [
+        (r#""SENTINEL-value""#, "SENTINEL-value"),
+        (r#"{"add":[8675309867]}"#, "8675309867"),
+        (r#"{"add":["secret/SENTINEL-path",7]}"#, "SENTINEL-path"),
+        (r#"{"SENTINEL-key":["a"]}"#, "SENTINEL-key"),
+    ];
+    for (json, sentinel) in cases {
+        let root = tempfile::tempdir().unwrap();
+        let store = populated(root.path());
+        let index = root.path().join("objects.log");
+        let mut bytes = fs::read(&index).unwrap();
+        let at = bytes.len();
+        bytes.extend(format!("{:08x} {json}\n", crc32fast::hash(json.as_bytes())).into_bytes());
+        fs::write(&index, bytes).unwrap();
+        let expected = format!(
+            "{} is damaged at byte {at}; the object index cannot be read and the file was left untouched",
+            index.display()
+        );
+
+        let write = store.put_attrs("docs/new", &BTreeMap::new()).expect_err("a damaged index refuses").to_string();
+        assert!(!write.contains(sentinel), "the write error echoes the line");
+        assert!(write == expected, "the write error is not the path, the byte and the fixed sentence");
+
+        let check = verify_store_root(root.path()).expect_err("a damaged index fails the check");
+        assert!(!check.contains(sentinel), "the snapshot check echoes the line");
+        assert!(check == expected, "the check is not the path, the byte and the fixed sentence");
+
+        drop(store);
+        let open = FsStore::open(root.path()).err().expect("the boot open refuses").to_string();
+        assert!(!open.contains(sentinel), "the open refusal echoes the line");
+        assert!(open.contains(&expected), "the open refusal does not name the file and the byte");
+        assert!(open.ends_with("then start the host again"), "the open refusal lost its remedy");
     }
 }

@@ -8,6 +8,8 @@ description: Bump or check the restactd lockstep version (workspace crates, Carg
 The full ritual is `docs/project/releasing.md`. This is the order of operations.
 
 1. Put the release notes under `## [Unreleased]` in `CHANGELOG.md` (a final version refuses an empty section).
+   A release candidate leaves that heading in place: the `-rc.N` bump does not rename it, `scripts/release/notes.sh`
+   reads it for the candidate's notes, and the final version's bump renames it. Never hand-write an `[X.Y.Z-rc.N]` heading.
 2. Bump, on a branch: `scripts/release/bump-version.sh X.Y.Z[-rc.N] [--sdk A.B.C] [--date YYYY-MM-DD]`.
    It edits the root `Cargo.toml` (version and `=` requirements), the members' `Cargo.lock` lines and the
    changelog heading; `--sdk` also edits `sdk/rust` and the `restact-sdk` entries of the SDK locks. A bad or

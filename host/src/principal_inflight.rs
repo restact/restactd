@@ -28,7 +28,8 @@ use std::sync::{Arc, Mutex};
 use tokio::sync::oneshot;
 
 /// The detail of the per-principal refusal, shared with the embedder seam.
-pub(crate) const QUOTA_DETAIL: &str = "too many of this caller's requests are running on this node; retry when one finishes";
+pub(crate) const QUOTA_DETAIL: &str =
+    "too many of this caller's requests are running on this node; retry when one finishes";
 
 /// Live per-principal counts plus the two caps. `None` = that bucket is not capped.
 pub(crate) struct PrincipalInflight {
@@ -138,11 +139,7 @@ impl PrincipalInflight {
     }
 
     /// The slot decision without the HTTP response: `Err(())` = the principal is at its cap.
-    pub(crate) fn try_slot(
-        self: &Arc<Self>,
-        state: &AppState,
-        principal: &Principal,
-    ) -> Result<Option<Slot>, ()> {
+    pub(crate) fn try_slot(self: &Arc<Self>, state: &AppState, principal: &Principal) -> Result<Option<Slot>, ()> {
         self.take(self.cap_for(state, principal), principal.label().to_string())
     }
 
@@ -170,7 +167,12 @@ impl PrincipalInflight {
         }
     }
 
-    async fn wait_for(self: &Arc<Self>, cap: Option<u32>, key: String, deadline: tokio::time::Instant) -> Result<Option<Slot>, ()> {
+    async fn wait_for(
+        self: &Arc<Self>,
+        cap: Option<u32>,
+        key: String,
+        deadline: tokio::time::Instant,
+    ) -> Result<Option<Slot>, ()> {
         let Some(cap) = cap else { return Ok(None) };
         let (id, mut rx) = {
             let mut m = self.map.lock_safe();
@@ -287,7 +289,11 @@ pub(crate) fn parse_cap(raw: Option<&str>, var: &str, unit: &str, default: u32) 
 }
 
 fn effective_global(global: usize) -> usize {
-    if global == 0 { 256 } else { global }
+    if global == 0 {
+        256
+    } else {
+        global
+    }
 }
 
 /// Parse `RESTACT_MAX_WASM_INFLIGHT_PER_PRINCIPAL`. `global` is `RESTACT_MAX_WASM_INFLIGHT`
@@ -330,8 +336,8 @@ pub(crate) fn from_env(global: usize) -> Result<PrincipalInflight, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::tests::http_tests::{fresh_state, mk_state};
     use crate::store::MemStore;
+    use crate::tests::http_tests::{fresh_state, mk_state};
     use crate::wasm_exec::WasmtimeExecutor;
     use axum::http::StatusCode;
 
@@ -492,7 +498,10 @@ mod tests {
         }
         drop(held);
         let slot = waiter.await.unwrap().expect("the live waiter is served").expect("a capped principal gets a slot");
-        assert!(pi.try_acquire(&st, &p("alice"), "").is_err(), "the count moved to the waiter's slot, so alice is still at her cap");
+        assert!(
+            pi.try_acquire(&st, &p("alice"), "").is_err(),
+            "the count moved to the waiter's slot, so alice is still at her cap"
+        );
         drop(slot);
         assert_eq!(pi.live_keys(), 0, "the entry goes with the last slot");
     }

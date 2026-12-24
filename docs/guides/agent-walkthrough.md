@@ -1,22 +1,83 @@
 # Walkthrough: an agent calls a verb on an object
 
-This walkthrough deploys a verb, shows it to an AI agent as an MCP tool, calls it against an object and reads the object back. It uses only the release archives: no Rust toolchain and no checkout. [Use restactd from AI agents](ai-agents.md) has the reference for each piece.
+An agent can use the same function you call with curl. The [`restact mcp` bridge](ai-agents.md#2-use-the-restact-mcp-bridge)
+reads the server's discovery document and offers verbs as tools through the
+Model Context Protocol (MCP).
 
-You need `restactd` running and `restact` on your `PATH`, as set up in [Install](../start/install.md#unpack-and-run). The server is at `http://127.0.0.1:8080`. If yours is elsewhere, set `RESTACT_URL` for the `restact` commands below and `RESTACT_MCP_HOST_URL` for the bridge. Run the commands in a second terminal, because `restactd` holds the first; set `VERSION`, `TARGET` and the `export PATH=` line from Install there too, since a new terminal does not have them.
+Try the [book club's shortlist](#ask-an-agent-for-the-shortlist) if you have it
+running. For a standalone example, [build a counter](#1-deploy-a-verb-bound-to-objects)
+and let an agent change it.
+
+## Before you start
+
+Keep the [quickstart server](../start/quickstart.md#start-a-local-server) running
+in one terminal with JavaScript enabled. The examples use a local server without
+authentication. Anyone who can reach it can change the code and data.
+
+In a second terminal, put the [`restact` client](../start/install.md#unpack-and-run)
+on your `PATH`. If you're working from a checkout, run these commands from its root.
+
+```sh
+cargo build -p restact
+export PATH="$PWD/target/debug:$PATH"
+```
+
+Use a shell without `RESTACT_TOKEN` or `RESTACT_MCP_*` settings for the local demo.
+The commands use `--url` so they won't pick up a saved server or its stored token.
+Change the port if you started your server elsewhere.
+
+```sh
+BASE=http://127.0.0.1:8080
+restact --url "$BASE" discover
+```
+
+## Ask an agent for the shortlist
+
+This optional example uses the [updated shortlist](../start/quickstart.md#change-the-rule-at-the-same-url)
+with *Foundation* saved as the last pick. Keep the same `BASE` and make sure
+[`restact` is on your path](#before-you-start).
+
+If you've [connected an MCP client](#3-connect-an-mcp-client), try this prompt.
+
+> Use `call_function` to call `library:shortlist` with input `{"maxPages":300}`.
+> Which books can we finish in 300 pages or fewer?
+
+You can also make the tool call yourself. These messages start an MCP session
+over standard input and output, then ask the bridge to call the function.
+
+```sh
+printf '%s\n' \
+  '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"book-club","version":"1"}}}' \
+  '{"jsonrpc":"2.0","method":"notifications/initialized"}' \
+  '{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"call_function","arguments":{"route":"library:shortlist","input":{"maxPages":300}}}}' |
+  restact --url "$BASE" mcp
+```
+
+Look for the reply with `"id":2`. Its first text block contains the same JSON
+array you got with curl.
+
+```json
+["Dune Messiah"]
+```
+
+The bridge passes the input object as JSON text. If you get an empty list,
+check that you replaced the original function, which expected a number.
 
 ## 1. Deploy a verb bound to objects
 
-A verb deployed at `counters/{id}:bump` is bound to every object under `counters/`, and `obj` is the object it was called on. This one keeps a count in the object's data:
+The counter example needs only the [local setup](#before-you-start). One action
+at `counters/{id}:bump` can count separately for `counters/a`, `counters/b` and
+so on. The URL of each call determines which object `obj` refers to.
 
 ```sh
 cat > bump.js <<'EOF'
-function invoke(input) {
-  const n = (obj.get("n") ?? 0) + 1;
-  obj.set("n", n);
-  return { n };
+function invoke() {
+  const n = Number(obj.get("n") ?? 0) + 1
+  obj.set("n", n)
+  return { n }
 }
 EOF
-restact deploy bump.js --verb 'counters/{id}:bump' --kind action
+restact --url "$BASE" deploy bump.js --verb 'counters/{id}:bump' --kind action
 ```
 
 ```text
@@ -25,72 +86,77 @@ deployed counters/{id}:bump
 
 ## 2. See it as a tool
 
-`restact mcp` is the bridge: it reads the server's discovery document and offers each verb as an MCP tool. An MCP client starts it over standard input and output. To see what it offers without a client, send it the opening messages by hand and pick out the tools that name `counters`:
+Send the bridge a `tools/list` request and look for the counter in the response.
 
 ```sh
 printf '%s\n' \
   '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"check","version":"0"}}}' \
   '{"jsonrpc":"2.0","method":"notifications/initialized"}' \
   '{"jsonrpc":"2.0","id":2,"method":"tools/list"}' |
-  restact mcp 2>/dev/null | grep -o '"name":"counters[^"]*"'
+  restact --url "$BASE" mcp | grep -o '"name":"counters[^"]*"'
 ```
 
 ```text
 "name":"counters_-id-__bump"
 ```
 
-The verb's route `counters/{id}:bump` becomes the tool name `counters_-id-__bump`. Because the route is bound to a pattern, the tool takes one argument beyond the verb's own input: `__path`, the concrete object to call it on. Next to the verb's tool the bridge offers the fixed tools, among them `invoke_verb`, `get_object` and `deploy_verb`.
+The bridge turns the route pattern into a tool name. The tool takes an extra
+argument, `__path`, to select the counter. The bridge also offers tools such as
+`call_function`, `call_action`, `get_object` and, by default, `deploy_verb`.
 
 ## 3. Connect an MCP client
 
-Any MCP client that can start a stdio server works. For Claude Code, put this in `.mcp.json` in your project directory, with the full path to the `restact` binary you unpacked (`command -v restact` prints it):
+Any MCP client that can start a server over standard input and output works.
+For Claude Code, add this entry to `.mcp.json` in your project. Use the absolute
+path printed by `command -v restact` and the same server address as `BASE`.
 
 ```json
 {
   "mcpServers": {
     "restact": {
       "command": "/path/to/restact",
-      "args": ["mcp"]
+      "args": ["--url", "http://127.0.0.1:8080", "mcp"]
     }
   }
 }
 ```
 
-With no environment set, the bridge talks to `http://127.0.0.1:8080` and acts as an anonymous caller, which is what an unconfigured server allows. For another server or a token, add `RESTACT_MCP_HOST_URL` and `RESTACT_MCP_BEARER` under an `env` key; [the bridge settings](ai-agents.md#2-use-the-restact-mcp-bridge) list the rest. Start Claude Code in that directory and approve the `restact` server when it asks.
+Start the client in that directory and approve the server when prompted.
+This example connects anonymously. On a shared server,
+[give the agent a grant](ai-agents.md#keep-your-own-token-away-from-the-agent)
+and select its context in place of `--url`.
 
 ## 4. Call the verb on an object
 
-Ask the agent: "Call the counters bump verb on counters/a twice, then read counters/a." It finds the tool from step 2 and makes these calls:
+Ask your agent to use the tools.
+
+> Call the counters bump verb on counters/a twice, then read counters/a.
+
+Starting with a fresh counter, expect these results.
 
 ```text
-counters_-id-__bump   {"__path": "counters/a"}    ->  {"n":1}
-counters_-id-__bump   {"__path": "counters/a"}    ->  {"n":2}
-get_object            {"path": "counters/a"}      ->  {"n":2}
+counters_-id-__bump   {"__path":"counters/a"}    →  {"n":1}
+counters_-id-__bump   {"__path":"counters/a"}    →  {"n":2}
+get_object            {"path":"counters/a"}      →  {"n":2}
 ```
 
-`invoke_verb` reaches the same verb by route, so it also works for a verb deployed after the agent connected: `invoke_verb` with `{"route": "counters/a:bump"}` returns `{"n":3}` here. The object is ordinary data, so you can read it yourself:
+Check the value yourself.
 
 ```sh
-restact get counters/a
+restact --url "$BASE" get counters/a
 ```
 
-```text
-{"n":3}
+```json
+{"n":2}
 ```
+
+If the client cached an older tool list, it can call `call_action` with
+`{"route":"counters/a:bump"}` instead. Each call increments the counter.
 
 ## 5. Let the agent deploy a verb
 
-The agent can also write the verb. `deploy_verb` takes these arguments:
-
-| Argument | Meaning |
-|---|---|
-| `object` | The object part of the route, `counters/{id}` for the verb above. |
-| `verb` | The verb name, camelCase. |
-| `kind` | `function` (called with `GET`, cannot write) or `action` (called with `POST`). |
-| `source` | The verb's code. |
-| `language` | The source's media type, `text/javascript` or `text/x-python`. It defaults to `text/javascript` on a new verb; a name such as `javascript` is refused with `415`. |
-
-For example, a verb that sets the count back to zero:
+Ask the agent to add a reset action to the counter. It can call `deploy_verb`
+with these arguments.
 
 ```json
 {
@@ -98,10 +164,16 @@ For example, a verb that sets the count back to zero:
   "verb": "reset",
   "kind": "action",
   "language": "text/javascript",
-  "source": "function invoke(input) { obj.set(\"n\", 0); return { n: 0 }; }"
+  "source": "function invoke() { obj.set(\"n\", 0); return { n: 0 }; }"
 }
 ```
 
-The bridge tells the client the tool list changed, so `counters_-id-__reset` appears; `invoke_verb` with `{"route": "counters/a:reset"}` works at once. The bridge's other options, such as hiding the deploy tools, are in [Use restactd from AI agents](ai-agents.md#2-use-the-restact-mcp-bridge).
+The bridge tells the client the tool list changed. Ask it to call
+`counters_-id-__reset` with `{"__path":"counters/a"}`, or `call_action` with
+`{"route":"counters/a:reset"}`. Read the counter again to verify `{"n":0}`.
 
-The agent acts with the token you gave the bridge, so it can deploy and write only what that caller may. A server with no authentication lets every caller do both, so read [Add authentication](authentication.md) before pointing an agent at one that others can reach.
+On this open local server the calls are anonymous. With a bearer token the
+bridge also [limits writes by other people's actions](ai-agents.md#2-use-the-restact-mcp-bridge).
+Read [Add authentication](authentication.md) before sharing a server.
+
+When you're done, Ctrl-C in the server terminal clears the in-memory store.

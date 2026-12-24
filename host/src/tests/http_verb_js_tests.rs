@@ -39,7 +39,11 @@ fn runner() -> Option<String> {
     if p.exists() {
         return Some(p.to_string_lossy().into_owned());
     }
-    assert!(std::env::var("RESTACT_REQUIRE_JS").as_deref() != Ok("1"), "RESTACT_REQUIRE_JS=1 but the runner is unavailable at {}", p.display());
+    assert!(
+        std::env::var("RESTACT_REQUIRE_JS").as_deref() != Ok("1"),
+        "RESTACT_REQUIRE_JS=1 but the runner is unavailable at {}",
+        p.display()
+    );
     eprintln!("  (skip) runner unavailable: {}", p.display());
     None
 }
@@ -58,7 +62,15 @@ fn open_at(store: Arc<dyn Store>, js: &str, atomic: bool) -> Arc<AppState> {
     st
 }
 
-async fn send(st: &Arc<AppState>, method: &str, uri: &str, tok: &str, ct: &str, body: Vec<u8>, extra: &[(&str, &str)]) -> Out {
+async fn send(
+    st: &Arc<AppState>,
+    method: &str,
+    uri: &str,
+    tok: &str,
+    ct: &str,
+    body: Vec<u8>,
+    extra: &[(&str, &str)],
+) -> Out {
     let mut b = Request::builder()
         .method(method)
         .uri(uri)
@@ -68,18 +80,28 @@ async fn send(st: &Arc<AppState>, method: &str, uri: &str, tok: &str, ct: &str, 
     for (k, v) in extra {
         b = b.header(*k, *v);
     }
-    let resp = crate::build_router(st.clone(), Vec::new()).oneshot(b.body(Body::from(body)).expect("request")).await.expect("response");
+    let resp = crate::build_router(st.clone(), Vec::new())
+        .oneshot(b.body(Body::from(body)).expect("request"))
+        .await
+        .expect("response");
     let status = resp.status();
-    let headers = resp.headers().iter().map(|(n, v)| (n.as_str().to_string(), String::from_utf8_lossy(v.as_bytes()).into_owned())).collect();
+    let headers = resp
+        .headers()
+        .iter()
+        .map(|(n, v)| (n.as_str().to_string(), String::from_utf8_lossy(v.as_bytes()).into_owned()))
+        .collect();
     let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX).await.expect("body");
     Out { status, headers, text: String::from_utf8_lossy(&bytes).into_owned() }
 }
 
-/// Deploy `src` as `<fresh ns>:run` and return the route. `query` is the rest of the deploy query.
+/// Deploy `src` as `<fresh ns>:run` and return the route. `query` is the rest of the deploy query. A call tree runs
+/// every frame under one wall, and the 2 s default 504s a composing cell on a loaded runner (restactd#2107), so a
+/// deploy that names no `wall_ms` gets a generous one; none of these cells asserts timing.
 async fn deploy(st: &Arc<AppState>, tok: &str, kind: &str, query: &str, src: &str, who: &str) -> String {
     let route = format!("{}:run", uniq(who).replace('-', ""));
-    let q = format!("verb={route}&kind={kind}&lang=text/javascript{query}");
-    let r = send(st, "POST", &format!("/v1/modules?{q}"), tok, "text/javascript", src.as_bytes().to_vec(), &[]).await;
+    let wall = if query.contains("wall_ms=") { "" } else { "&wall_ms=30000" };
+    let q = format!("verb={route}&kind={kind}&lang=text/javascript{query}{wall}");
+    let r = send(st, "POST", &format!("/act/modules?{q}"), tok, "text/javascript", src.as_bytes().to_vec(), &[]).await;
     assert_eq!(r.status, StatusCode::CREATED, "deploy {q}: {}", r.text);
     route
 }
@@ -93,11 +115,11 @@ async fn http_function(st: &Arc<AppState>, tok: &str, query: &str, src: &str) ->
 }
 
 async fn post(st: &Arc<AppState>, tok: &str, route: &str, extra: &[(&str, &str)]) -> Out {
-    send(st, "POST", &format!("/v1/{route}"), tok, "application/json", b"{}".to_vec(), extra).await
+    send(st, "POST", &format!("/act/{route}"), tok, "application/json", b"{}".to_vec(), extra).await
 }
 
 async fn get(st: &Arc<AppState>, tok: &str, route: &str, extra: &[(&str, &str)]) -> Out {
-    send(st, "GET", &format!("/v1/{route}"), tok, "application/json", Vec::new(), extra).await
+    send(st, "GET", &format!("/act/{route}"), tok, "application/json", Vec::new(), extra).await
 }
 
 /// A call of `request` or `response` in a verb that is not an HTTP verb ends the invocation as `500 trap`.
@@ -129,7 +151,13 @@ macro_rules! cell {
 }
 
 cell!(a_handle_return_sets_the_status_a_header_and_the_body, |st, tok, be| {
-    let route = http_action(&st, &tok, "", r#"function handle(i){ return {status: 201, headers: {Location: "/x"}, body: "ok"}; }"#).await;
+    let route = http_action(
+        &st,
+        &tok,
+        "",
+        r#"function handle(i){ return {status: 201, headers: {Location: "/x"}, body: "ok"}; }"#,
+    )
+    .await;
     let o = post(&st, &tok, &route, &[]).await;
     assert_eq!(o.status, StatusCode::CREATED, "[{be}] {}", o.text);
     assert_eq!(o.header("location"), Some("/x"), "[{be}] {:?}", o.headers);
@@ -163,13 +191,15 @@ cell!(a_non_http_verb_with_a_function_named_handle_still_runs_invoke, |st, tok, 
 });
 
 cell!(a_refused_set_status_answers_500_and_names_the_call, |st, tok, be| {
-    let route = http_action(&st, &tok, "", "function handle(i){ response.setStatus(401); return {body: 'unreached'}; }").await;
+    let route =
+        http_action(&st, &tok, "", "function handle(i){ response.setStatus(401); return {body: 'unreached'}; }").await;
     let o = post(&st, &tok, &route, &[]).await;
     assert_refused(&o, &format!("[{be}] uncaught"));
     assert!(o.text.contains("response.setStatus"), "[{be}] the detail names the JavaScript setter: {}", o.text);
     assert!(!o.text.contains("unreached"), "[{be}] {}", o.text);
     // A script that catches the refusal and carries on is still refused: the refusal is sticky.
-    let src = "function handle(i){ try { response.setStatus(401); } catch (e) {} return {status: 200, body: 'carried-on'}; }";
+    let src =
+        "function handle(i){ try { response.setStatus(401); } catch (e) {} return {status: 200, body: 'carried-on'}; }";
     let route = http_action(&st, &tok, "", src).await;
     let o = post(&st, &tok, &route, &[]).await;
     assert_refused(&o, &format!("[{be}] caught"));
@@ -181,7 +211,8 @@ cell!(a_refused_set_status_answers_500_and_names_the_call, |st, tok, be| {
     let route = http_action(&st, &tok, "", "function invoke(i){ response.setStatus(401); return 'x'; }").await;
     assert_refused(&post(&st, &tok, &route, &[]).await, &format!("[{be}] invoke"));
     // The control: a status the kind admits is applied.
-    let route = http_action(&st, &tok, "", "function handle(i){ response.setStatus(404); return {body: 'gone'}; }").await;
+    let route =
+        http_action(&st, &tok, "", "function handle(i){ response.setStatus(404); return {body: 'gone'}; }").await;
     let o = post(&st, &tok, &route, &[]).await;
     assert_eq!(o.status, StatusCode::NOT_FOUND, "[{be}] control: {}", o.text);
 });
@@ -214,13 +245,20 @@ cell!(a_global_call_in_a_non_http_verb_traps, |st, tok, be| {
     for call in calls {
         // A call, and a call the script catches: either way the invocation ends.
         let plain = format!("function invoke(i){{ {call}; return 'RAN_OK'; }}");
-        let caught = format!("function invoke(i){{ try {{ {call}; }} catch (e) {{ return 'RAN_OK'; }} return 'RAN_OK'; }}");
+        let caught =
+            format!("function invoke(i){{ try {{ {call}; }} catch (e) {{ return 'RAN_OK'; }} return 'RAN_OK'; }}");
         for (label, src) in [("plain", plain), ("caught", caught)] {
             let route = deploy(&st, &tok, "action", "", &src, "t12s").await;
             let o = post(&st, &tok, &route, &[("x-a", "alpha")]).await;
             assert_trap(&o, &format!("[{be}] {call} ({label}, action)"));
             let name = call.split('(').next().unwrap_or(call);
-            assert!(o.text.contains(name) && o.text.contains("http=true") && !o.text.contains("backtrace"), "[{be}] {call}: the detail names the call and http=true: {}", o.text);
+            let body: serde_json::Value = serde_json::from_str(&o.text).expect("problem body");
+            let message = body["restact_failure"]["message"].as_str().unwrap_or_default();
+            assert!(
+                message.contains(name) && message.contains("http=true") && !message.contains("backtrace"),
+                "[{be}] {call}: the message names the call and http=true: {}",
+                o.text
+            );
             let route = deploy(&st, &tok, "function", "", &src, "t12s").await;
             let o = get(&st, &tok, &route, &[("x-a", "alpha")]).await;
             assert_trap(&o, &format!("[{be}] {call} ({label}, function)"));
@@ -253,7 +291,13 @@ cell!(an_oversized_returned_key_gets_a_bounded_detail, |st, tok, be| {
 });
 
 cell!(a_returned_undefined_status_leaves_the_setters_status, |st, tok, be| {
-    let route = http_action(&st, &tok, "", "function handle(i){ response.setStatus(202); return {status: undefined, body: 'x'}; }").await;
+    let route = http_action(
+        &st,
+        &tok,
+        "",
+        "function handle(i){ response.setStatus(202); return {status: undefined, body: 'x'}; }",
+    )
+    .await;
     let o = post(&st, &tok, &route, &[]).await;
     assert_eq!(o.status, StatusCode::ACCEPTED, "[{be}] {}", o.text);
 });
@@ -288,13 +332,23 @@ cell!(a_returned_member_replaces_the_setter_value_and_an_absent_one_leaves_it, |
     let route = http_action(&st, &tok, "", src).await;
     let o = post(&st, &tok, &route, &[]).await;
     assert_eq!(o.status, StatusCode::CREATED, "[{be}] a returned status replaces setStatus: {}", o.text);
-    assert_eq!(o.header("content-language"), Some("fr"), "[{be}] a returned header replaces setHeader: {:?}", o.headers);
+    assert_eq!(
+        o.header("content-language"),
+        Some("fr"),
+        "[{be}] a returned header replaces setHeader: {:?}",
+        o.headers
+    );
 
     let src = "function handle(i){ response.setStatus(202); response.setHeader('Content-Language', 'en'); return {body: 'only-body'}; }";
     let route = http_action(&st, &tok, "", src).await;
     let o = post(&st, &tok, &route, &[]).await;
     assert_eq!(o.status, StatusCode::ACCEPTED, "[{be}] an absent status leaves setStatus: {}", o.text);
-    assert_eq!(o.header("content-language"), Some("en"), "[{be}] an absent headers member leaves setHeader: {:?}", o.headers);
+    assert_eq!(
+        o.header("content-language"),
+        Some("en"),
+        "[{be}] an absent headers member leaves setHeader: {:?}",
+        o.headers
+    );
     assert!(o.text.contains("only-body"), "[{be}] {}", o.text);
 
     // A returned headers object that omits a field the script set leaves that field.
@@ -331,7 +385,9 @@ cell!(a_returned_header_a_setter_would_refuse_is_refused_the_same_way, |st, tok,
         ("a network-path Location", 201, "Location", "//evil.example/x"),
         ("a control character in a value", 200, "Content-Language", "en\\r\\nX: y"),
     ] {
-        let src = format!("function handle(i){{ return {{status: {status}, headers: {{'{name}': '{value}'}}, body: 'x'}}; }}");
+        let src = format!(
+            "function handle(i){{ return {{status: {status}, headers: {{'{name}': '{value}'}}, body: 'x'}}; }}"
+        );
         let route = http_action(&st, &tok, "", &src).await;
         let o = post(&st, &tok, &route, &[]).await;
         assert_refused(&o, &format!("[{be}] {label}"));
@@ -403,7 +459,13 @@ cell!(request_method_and_header_work_in_an_http_verb, |st, tok, be| {
         assert_eq!(o.status, StatusCode::OK, "[{be}] {label}: {}", o.text);
         assert!(o.text.contains("POST|alpha"), "[{be}] {label}: {}", o.text);
     }
-    let route = http_function(&st, &tok, q, "function handle(i){ return {body: request.method() + '|' + request.header('x-a')}; }").await;
+    let route = http_function(
+        &st,
+        &tok,
+        q,
+        "function handle(i){ return {body: request.method() + '|' + request.header('x-a')}; }",
+    )
+    .await;
     let o = get(&st, &tok, &route, &[("x-a", "beta")]).await;
     assert!(o.text.contains("GET|beta"), "[{be}] function: {}", o.text);
 
@@ -417,15 +479,29 @@ cell!(request_method_and_header_work_in_an_http_verb, |st, tok, be| {
     let src = "function handle(i){ try { request.header('x-b'); return {body: 'leaked'}; } catch (e) { return {body: String(e.message)}; } }";
     let route = http_action(&st, &tok, q, src).await;
     let o = post(&st, &tok, &route, &[("x-b", "nope")]).await;
-    assert!(o.text.contains("request_headers") && !o.text.contains("leaked") && !o.text.contains("nope"), "[{be}] {}", o.text);
+    assert!(
+        o.text.contains("request_headers") && !o.text.contains("leaked") && !o.text.contains("nope"),
+        "[{be}] {}",
+        o.text
+    );
 });
 
 // An error the script lets escape is a guest-raised `invalid-input`, which the host answers 422.
 cell!(an_escaped_request_header_error_answers_422_naming_the_declaration, |st, tok, be| {
-    let route = http_action(&st, &tok, "&request_headers=x-a", "function handle(i){ request.header('x-b'); return {body: 'unreached'}; }").await;
+    let route = http_action(
+        &st,
+        &tok,
+        "&request_headers=x-a",
+        "function handle(i){ request.header('x-b'); return {body: 'unreached'}; }",
+    )
+    .await;
     let o = post(&st, &tok, &route, &[("x-b", "nope")]).await;
     assert_eq!(o.status, StatusCode::UNPROCESSABLE_ENTITY, "[{be}] {}", o.text);
-    assert!(o.text.contains("request_headers") && !o.text.contains("unreached") && !o.text.contains("nope"), "[{be}] {}", o.text);
+    assert!(
+        o.text.contains("request_headers") && !o.text.contains("unreached") && !o.text.contains("nope"),
+        "[{be}] {}",
+        o.text
+    );
 });
 
 // The callee frame's own declaration decides: a plain function composed from an HTTP verb traps on its own
@@ -436,14 +512,39 @@ cell!(the_callee_frames_own_declaration_decides_the_trap, |st, tok, be| {
     let root = http_action(&st, &tok, &format!("&calls={plain_kid}"), &root_src).await;
     let o = post(&st, &tok, &root, &[]).await;
     assert_trap(&o, &format!("[{be}] a plain callee's method()"));
-    assert!(!o.text.contains("c=GET") && !o.text.contains("c=POST"), "[{be}] the callee did not answer a method: {}", o.text);
+    assert!(
+        !o.text.contains("c=GET") && !o.text.contains("c=POST"),
+        "[{be}] the callee did not answer a method: {}",
+        o.text
+    );
 
     let http_kid = http_function(&st, &tok, "", "function handle(i){ return {body: request.method()}; }").await;
-    let ok_root = deploy(&st, &tok, "action", &format!("&calls={http_kid}"), &format!("function invoke(i){{ return 'c=' + compose('{http_kid}', ''); }}"), "t12r").await;
+    let ok_root = deploy(
+        &st,
+        &tok,
+        "action",
+        &format!("&calls={http_kid}"),
+        &format!("function invoke(i){{ return 'c=' + compose('{http_kid}', ''); }}"),
+        "t12r",
+    )
+    .await;
     let o = post(&st, &tok, &ok_root, &[]).await;
-    assert_eq!(o.status, StatusCode::OK, "[{be}] control: a plain root composing an HTTP function that reads its own method: {}", o.text);
+    assert_eq!(
+        o.status,
+        StatusCode::OK,
+        "[{be}] control: a plain root composing an HTTP function that reads its own method: {}",
+        o.text
+    );
     assert!(o.text.contains("c=GET"), "[{be}] control: {}", o.text);
-    let bad_root = deploy(&st, &tok, "action", &format!("&calls={http_kid}"), &format!("function invoke(i){{ var c = compose('{http_kid}', ''); return 'RAN_OK ' + request.method(); }}"), "t12q").await;
+    let bad_root = deploy(
+        &st,
+        &tok,
+        "action",
+        &format!("&calls={http_kid}"),
+        &format!("function invoke(i){{ var c = compose('{http_kid}', ''); return 'RAN_OK ' + request.method(); }}"),
+        "t12q",
+    )
+    .await;
     let o = post(&st, &tok, &bad_root, &[]).await;
     assert_trap(&o, &format!("[{be}] the plain root's own call"));
 });
@@ -453,7 +554,9 @@ cell!(a_composed_child_declaring_the_same_name_reads_none_in_javascript, |st, to
     let q = "&request_headers=x-a";
     let child_src = "function handle(i){ return {body: String(request.header('x-a'))}; } function invoke(i){ return String(request.header('x-a')); }";
     let child = http_function(&st, &tok, q, child_src).await;
-    let parent_src = format!("function handle(i){{ return {{body: 'p=' + request.header('x-a') + ';c=' + compose('{child}', '')}}; }}");
+    let parent_src = format!(
+        "function handle(i){{ return {{body: 'p=' + request.header('x-a') + ';c=' + compose('{child}', '')}}; }}"
+    );
     let parent = http_action(&st, &tok, &format!("{q}&calls={child}"), &parent_src).await;
     let o = post(&st, &tok, &parent, &[("x-a", "alpha")]).await;
     assert_eq!(o.status, StatusCode::OK, "[{be}] {}", o.text);
@@ -473,16 +576,22 @@ cell!(a_lifecycle_hook_fired_by_an_http_verb_reads_none, |st, tok, be| {
     // A hook fired by a write inside a verb runs within what is left of that root verb's wall, so the root gets the long limit too.
     let wq = format!("{q}&wall_ms=30000");
     let hq = format!("verb={root}/%7Bid%7D:onCreate&kind=action&lang=text/javascript&http=true{wq}");
-    let r = send(&st, "POST", &format!("/v1/modules?{hq}"), &tok, "text/javascript", hook.into_bytes(), &[]).await;
+    let r = send(&st, "POST", &format!("/act/modules?{hq}"), &tok, "text/javascript", hook.into_bytes(), &[]).await;
     assert_eq!(r.status, StatusCode::CREATED, "[{be}] deploy the hook: {}", r.text);
-    let src = format!("function handle(i){{ obj.setAt('{root}/w1', 'k', 'v'); return {{body: 'self=' + request.header('x-a')}}; }}");
+    let src = format!(
+        "function handle(i){{ obj.setAt('{root}/w1', 'k', 'v'); return {{body: 'self=' + request.header('x-a')}}; }}"
+    );
     let route = http_action(&st, &tok, &wq, &src).await;
     let o = post(&st, &tok, &route, &[("x-a", "alpha")]).await;
     assert_eq!(o.status, StatusCode::OK, "[{be}] {}", o.text);
     assert!(o.text.contains("self=alpha"), "[{be}] control: the verb itself reads the value: {}", o.text);
-    let l = send(&st, "GET", &format!("/v1/{log}"), &tok, "application/json", Vec::new(), &[]).await;
+    let l = send(&st, "GET", &format!("/act/{log}"), &tok, "application/json", Vec::new(), &[]).await;
     assert_eq!(l.status, StatusCode::OK, "[{be}] the hook ran and logged (the intercept fired): {}", l.text);
-    assert!(l.text.contains("null") && !l.text.contains("alpha") && !l.text.contains("ERR"), "[{be}] the hook read none: {}", l.text);
+    assert!(
+        l.text.contains("null") && !l.text.contains("alpha") && !l.text.contains("ERR"),
+        "[{be}] the hook read none: {}",
+        l.text
+    );
 });
 
 // ---- a trap ends only the trapping verb's invocation -----------------------------------------------------
@@ -496,7 +605,11 @@ cell!(a_calling_verb_catches_a_callees_trap, |st, tok, be| {
     let caller = deploy(&st, &tok, "action", &format!("&calls={kid}"), &src, "t17a").await;
     let o = post(&st, &tok, &caller, &[]).await;
     assert_eq!(o.status, StatusCode::OK, "[{be}] a caller that catches the callee's trap answers: {}", o.text);
-    assert!(o.text.contains("CAUGHT:") && o.text.contains("trap") && !o.text.contains("returned"), "[{be}] the caught code is trap: {}", o.text);
+    assert!(
+        o.text.contains("CAUGHT:") && o.text.contains("trap") && !o.text.contains("returned"),
+        "[{be}] the caught code is trap: {}",
+        o.text
+    );
     // The intercept: the same callee, run as the root, is the trap the caller caught.
     let kid_route = deploy(&st, &tok, "action", "", "function invoke(i){ return request.method(); }", "t17r").await;
     assert_trap(&post(&st, &tok, &kid_route, &[]).await, &format!("[{be}] the callee alone traps"));
@@ -506,13 +619,28 @@ cell!(a_calling_verb_catches_a_callees_trap, |st, tok, be| {
     assert_trap(&post(&st, &tok, &bare, &[]).await, &format!("[{be}] an uncaught callee trap"));
 });
 
+// A `script-error` the callee really ended with is not mistaken for one the caller typed.
+cell!(an_uncaught_callee_script_error_stays_script_error, |st, tok, be| {
+    let kid = deploy(&st, &tok, "function", "", "function invoke(i){ throw new Error('callee-boom'); }", "sek").await;
+    let src = format!("function invoke(i){{ return compose('{kid}', ''); }}");
+    let caller = deploy(&st, &tok, "action", &format!("&calls={kid}"), &src, "sea").await;
+    let o = post(&st, &tok, &caller, &[]).await;
+    assert_eq!(o.status, StatusCode::UNPROCESSABLE_ENTITY, "[{be}] {}", o.text);
+    assert!(o.text.contains("script-error") && o.text.contains("callee-boom"), "[{be}] {}", o.text);
+    assert!(!o.text.contains("only the host may raise"), "[{be}] {}", o.text);
+});
+
 cell!(an_http_verb_catches_a_callees_trap, |st, tok, be| {
     let kid = deploy(&st, &tok, "function", "", "function invoke(i){ return request.method(); }", "t17k").await;
     let src = format!("function handle(i){{ try {{ compose('{kid}', ''); }} catch (e) {{ return {{body: 'caught:' + String(e.message)}}; }} return {{body: 'returned'}}; }}");
     let route = http_action(&st, &tok, &format!("&calls={kid}"), &src).await;
     let o = post(&st, &tok, &route, &[]).await;
     assert_eq!(o.status, StatusCode::OK, "[{be}] {}", o.text);
-    assert!(o.text.contains("caught:") && o.text.contains("trap") && !o.text.contains("returned"), "[{be}] the caught code is trap: {}", o.text);
+    assert!(
+        o.text.contains("caught:") && o.text.contains("trap") && !o.text.contains("returned"),
+        "[{be}] the caught code is trap: {}",
+        o.text
+    );
 });
 
 // The trap discards the callee's frame, never the caller's. The control callee makes the same write without the
@@ -530,15 +658,33 @@ async fn a_caught_callee_trap_keeps_the_callers_writes() {
             ] {
                 let be = format!("{}/{}/{label}", b.name, if atomic { "atomic" } else { "default" });
                 let ns = uniq("t17w").replace('-', "");
-                let q = format!("verb={ns}/%7Bid%7D:kid&kind=action&lang=text/javascript&object=allow");
-                let r = send(&st, "POST", &format!("/v1/modules?{q}"), &tok, "text/javascript", kid_src.as_bytes().to_vec(), &[]).await;
+                let q = format!("verb={ns}/%7Bid%7D:kid&kind=action&lang=text/javascript&object=allow&wall_ms=30000");
+                let r = send(
+                    &st,
+                    "POST",
+                    &format!("/act/modules?{q}"),
+                    &tok,
+                    "text/javascript",
+                    kid_src.as_bytes().to_vec(),
+                    &[],
+                )
+                .await;
                 assert_eq!(r.status, StatusCode::CREATED, "[{be}] deploy the child: {}", r.text);
                 // The edge is the concrete object: `{id}` in a declared edge names a literal object.
                 let caller_src = format!(
                     "function invoke(i){{ obj.set('mark', '1'); try {{ compose('{ns}/o1:kid', ''); }} catch (e) {{ return 'caught:' + String(e.message); }} return 'returned'; }}"
                 );
-                let q = format!("verb={ns}/%7Bid%7D:run&kind=action&lang=text/javascript&object=allow&calls={ns}/o1:kid");
-                let r = send(&st, "POST", &format!("/v1/modules?{q}"), &tok, "text/javascript", caller_src.into_bytes(), &[]).await;
+                let q = format!("verb={ns}/%7Bid%7D:run&kind=action&lang=text/javascript&object=allow&wall_ms=30000&calls={ns}/o1:kid");
+                let r = send(
+                    &st,
+                    "POST",
+                    &format!("/act/modules?{q}"),
+                    &tok,
+                    "text/javascript",
+                    caller_src.into_bytes(),
+                    &[],
+                )
+                .await;
                 assert_eq!(r.status, StatusCode::CREATED, "[{be}] deploy the caller: {}", r.text);
 
                 let o = post(&st, &tok, &format!("{ns}/o1:run"), &[]).await;
@@ -546,7 +692,11 @@ async fn a_caught_callee_trap_keeps_the_callers_writes() {
                 if want_k {
                     assert!(o.text.contains("returned"), "[{be}] control: the callee ran to completion: {}", o.text);
                 } else {
-                    assert!(o.text.contains("caught:") && o.text.contains("trap"), "[{be}] the callee trapped and the caller caught trap: {}", o.text);
+                    assert!(
+                        o.text.contains("caught:") && o.text.contains("trap"),
+                        "[{be}] the callee trapped and the caller caught trap: {}",
+                        o.text
+                    );
                 }
                 let d = get(&st, &tok, &format!("{ns}/o1"), &[]).await;
                 assert_eq!(d.status, StatusCode::OK, "[{be}] the object exists: {}", d.text);
@@ -570,15 +720,161 @@ cell!(a_swallowed_stack_overflow_runs_no_write, |st, tok, be| {
     let o = post(&st, &tok, &route, &[]).await;
     assert_eq!(o.status, StatusCode::INSUFFICIENT_STORAGE, "[{be}] {}", o.text);
     assert!(o.text.contains("memory-limit"), "[{be}] {}", o.text);
-    let l = send(&st, "GET", &format!("/v1/{root}/fin"), &tok, "application/json", Vec::new(), &[]).await;
-    assert_eq!(l.status, StatusCode::NOT_FOUND, "[{be}] the write after the swallowed overflow never happened: {}", l.text);
+    let l = send(&st, "GET", &format!("/act/{root}/fin"), &tok, "application/json", Vec::new(), &[]).await;
+    assert_eq!(
+        l.status,
+        StatusCode::NOT_FOUND,
+        "[{be}] the write after the swallowed overflow never happened: {}",
+        l.text
+    );
 });
 
 // A source nested deeper than the parser can follow is refused at deploy as `422` `invalid-source`.
 cell!(a_source_nested_deeper_than_the_parser_can_follow_is_422_invalid_source, |st, tok, be| {
     let src = format!("function invoke(i){{ return {}1{}; }}", "(".repeat(100_000), ")".repeat(100_000));
     let route = format!("{}:run", uniq("deep").replace('-', ""));
-    let r = send(&st, "POST", &format!("/v1/modules?verb={route}&kind=function&lang=text/javascript"), &tok, "text/javascript", src.into_bytes(), &[]).await;
+    let r = send(
+        &st,
+        "POST",
+        &format!("/act/modules?verb={route}&kind=function&lang=text/javascript"),
+        &tok,
+        "text/javascript",
+        src.into_bytes(),
+        &[],
+    )
+    .await;
     assert_eq!(r.status, StatusCode::UNPROCESSABLE_ENTITY, "[{be}] {}", r.text);
     assert!(r.text.contains("invalid-source"), "[{be}] {}", r.text);
 });
+
+// ---- relative Location and request.apiRoot() (features `verb-relative-location`, `request-api-root`) ----
+
+cell!(a_relative_location_is_resolved_against_the_route_and_the_resolved_value_is_sent, |st, tok, be| {
+    for (value, want) in [("orders/17", "/act/orders/17"), ("./orders:view", "/act/orders:view"), ("../../x", "/x")] {
+        let src =
+            format!("function handle(i){{ return {{status: 201, headers: {{Location: '{value}'}}, body: 'ok'}}; }}");
+        let route = http_action(&st, &tok, "", &src).await;
+        let o = post(&st, &tok, &route, &[]).await;
+        assert_eq!(o.status, StatusCode::CREATED, "[{be}] {value}: {}", o.text);
+        assert_eq!(o.header("location"), Some(want), "[{be}] {value}: {:?}", o.headers);
+    }
+    // The query of the request is part of the base: a bare fragment keeps it.
+    let src = "function handle(i){ return {status: 201, headers: {Location: '#f'}}; }";
+    let route = http_action(&st, &tok, "&request_query=q", src).await;
+    let o = send(&st, "POST", &format!("/act/{route}?q=1"), &tok, "application/json", b"{}".to_vec(), &[]).await;
+    assert_eq!(o.header("location"), Some(format!("/act/{route}?q=1#f").as_str()), "[{be}] {:?}", o.headers);
+});
+
+cell!(a_relative_location_the_rules_refuse_is_a_500_and_sends_no_location, |st, tok, be| {
+    for (what, value) in [
+        ("a colon in the first segment", "orders:view"),
+        ("dot segments that leave //", "..//evil.example/"),
+        ("an encoded slash", "%2F%2Fevil.example/"),
+        ("a space", "a b"),
+    ] {
+        let src = format!("function handle(i){{ return {{status: 201, headers: {{Location: '{value}'}}}}; }}");
+        let route = http_action(&st, &tok, "", &src).await;
+        let o = post(&st, &tok, &route, &[]).await;
+        assert_refused(&o, &format!("[{be}] {what}"));
+        assert!(o.header("location").is_none(), "[{be}] {what}: a refused value was sent: {:?}", o.headers);
+        if value == "orders:view" {
+            assert!(o.text.contains("./"), "[{be}] the detail names the ./ form: {}", o.text);
+        }
+    }
+    // A redirect still needs its grant, relative or not.
+    let route =
+        http_action(&st, &tok, "", "function handle(i){ return {status: 303, headers: {Location: 'x'}}; }").await;
+    assert_refused(&post(&st, &tok, &route, &[]).await, &format!("[{be}] 303 with no grant"));
+    let route = http_action(
+        &st,
+        &tok,
+        "&redirects=same-origin",
+        "function handle(i){ return {status: 303, headers: {Location: 'x'}}; }",
+    )
+    .await;
+    let o = post(&st, &tok, &route, &[]).await;
+    assert_eq!(o.status, StatusCode::SEE_OTHER, "[{be}] {}", o.text);
+    assert_eq!(o.header("location"), Some("/act/x"), "[{be}] {:?}", o.headers);
+});
+
+// The base of a frame that sees the synthetic request is the URL a request to its route would have, so an object
+// path holding `?` is encoded rather than read as the start of a query.
+cell!(a_composed_frame_resolves_a_relative_location_against_its_percent_encoded_route, |st, tok, be| {
+    let ns = uniq("t12e").replace('-', "");
+    let (kid, enc) = (format!("{ns}?q/c:kid"), format!("{ns}%3Fq/c:kid"));
+    let q = format!("verb={enc}&kind=function&lang=text/javascript&http=true&wall_ms=30000");
+    let src = "function invoke(i){ response.setHeader('Location', '..//x'); return 'ok'; }";
+    let r =
+        send(&st, "POST", &format!("/act/modules?{q}"), &tok, "text/javascript", src.as_bytes().to_vec(), &[]).await;
+    assert_eq!(r.status, StatusCode::CREATED, "[{be}] deploy {q}: {}", r.text);
+    let parent_src = format!("function handle(i){{ return {{body: 'c=' + compose('{kid}', '')}}; }}");
+    let parent = http_action(&st, &tok, &format!("&calls={enc}"), &parent_src).await;
+    let o = post(&st, &tok, &parent, &[]).await;
+    // One dot segment up from /act/<ns>%3Fq/ leaves /act//x, which stays under /act; read as a query it would be //x.
+    assert_eq!(o.status, StatusCode::OK, "[{be}] {}", o.text);
+    assert_eq!(o.text, "c=ok", "[{be}]");
+});
+
+cell!(request_api_root_is_act_in_the_root_frame_and_in_a_composed_frame, |st, tok, be| {
+    let route = http_action(&st, &tok, "", "function handle(i){ return {body: 'root=' + request.apiRoot()}; }").await;
+    let o = post(&st, &tok, &route, &[]).await;
+    assert_eq!(o.status, StatusCode::OK, "[{be}] {}", o.text);
+    assert_eq!(o.text, "root=/act", "[{be}]");
+    let kid = http_function(&st, &tok, "", "function invoke(i){ return request.apiRoot(); }").await;
+    let src =
+        format!("function handle(i){{ return {{body: 'p=' + request.apiRoot() + ';c=' + compose('{kid}', '')}}; }}");
+    let parent = http_action(&st, &tok, &format!("&calls={kid}"), &src).await;
+    let o = post(&st, &tok, &parent, &[]).await;
+    assert_eq!(o.status, StatusCode::OK, "[{be}] {}", o.text);
+    assert_eq!(o.text, "p=/act;c=/act", "[{be}] the composed frame answered /act");
+});
+
+// Negative: a verb that is not an HTTP verb has no request global to read the root from.
+cell!(request_api_root_in_a_non_http_verb_traps, |st, tok, be| {
+    let route =
+        deploy(&st, &tok, "action", "", "function invoke(i){ request.apiRoot(); return 'RAN_OK'; }", "t12r").await;
+    assert_trap(&post(&st, &tok, &route, &[]).await, &format!("[{be}] request.apiRoot() without http=true"));
+});
+
+/// An HTTP verb's repeat under the key of a running call is refused like any other action's.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_repeat_of_a_running_keyed_http_verb_is_request_in_flight() {
+    const HELD: &str = r#"function handle(i){ for (;;) { if (String(obj.getAt(obj.path(), "release")) === "1") break; } return {status: 200, body: "ran"}; }"#;
+    let Some(js) = runner() else { return };
+    for b in backends() {
+        let st = open(b.store.clone(), &js);
+        let tok = token("alice");
+        let route = http_action(&st, &tok, "&fuel=100000000000", HELD).await;
+        let object = route.split(':').next().unwrap().to_string();
+        let release = |v: &str| format!(r#"{{"release":"{v}"}}"#).into_bytes();
+        let uri = format!("/act/{object}");
+        let put = send(&st, "PUT", &uri, &tok, "application/json", release("0"), &[]).await;
+        assert!(put.status.is_success(), "[{}] setup: {}", b.name, put.text);
+
+        let idle = st.wasm_limiter.available_permits();
+        let first = {
+            let (st, tok, route) = (st.clone(), tok.clone(), route.clone());
+            tokio::spawn(async move { post(&st, &tok, &route, &[("idempotency-key", "k-http")]).await })
+        };
+        let t = std::time::Instant::now();
+        while st.wasm_limiter.available_permits() >= idle {
+            assert!(t.elapsed() < std::time::Duration::from_secs(20), "[{}] the verb never started", b.name);
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        // Bounded, so a repeat that ran the verb instead fails here rather than spinning on the latch.
+        let repeat = tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            post(&st, &tok, &route, &[("idempotency-key", "k-http")]),
+        )
+        .await;
+        let put = send(&st, "PUT", &uri, &tok, "application/json", release("1"), &[]).await;
+        assert!(put.status.is_success(), "[{}] release: {}", b.name, put.text);
+        let first = first.await.expect("first");
+        assert_eq!(first.status, StatusCode::OK, "[{}] {}", b.name, first.text);
+
+        let repeat = repeat.expect("the repeat must be answered while the first runs");
+        assert_eq!(repeat.status, StatusCode::CONFLICT, "[{}] {}", b.name, repeat.text);
+        assert!(repeat.text.contains(r#""restact_code":"request-in-flight""#), "[{}] {}", b.name, repeat.text);
+        assert_eq!(repeat.header("retry-after"), Some("1"), "[{}] {}", b.name, repeat.text);
+    }
+}

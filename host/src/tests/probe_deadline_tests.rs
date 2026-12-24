@@ -31,15 +31,14 @@ use crate::executors::Executor;
 use crate::process_exec::ProcessExecutor;
 use crate::store::{is_probe_timeout, probe_deadline_passed, FsStore, MemStore, Probe, ProbeDeadline, Store};
 use crate::tests::grants_tests::{token, SECRET};
-use crate::tests::wasi_wall_tests::{bounded, wait_opts, MARGIN};
+use crate::tests::wall_rig::Written;
+use crate::tests::wasi_wall_tests::{bounded, setup, wait_opts, MARGIN};
 use crate::wasm_exec::{DeployOptions, InvokeError, VerbKind, WasmtimeExecutor};
 
 const PROBE_REL: &str = "../examples/obj-probe/target/wasm32-wasip1/release/obj_probe.wasm";
 const JS_REL: &str = "../examples/js-runner/target/wasm32-wasip2/release/js_runner.wasm";
 const PY_REL: &str = "../examples/py-runner/target/wasm32-wasip2/release/py_runner.wasm";
 const CHILDREN: usize = 10;
-/// How long a read of `c0`'s FIFO is held before it is answered: past every deadline below.
-const WRITE_C0_AT: Duration = Duration::from_millis(600);
 
 // ---- fixtures -------------------------------------------------------------------------------
 
@@ -80,8 +79,9 @@ fn state_file(dir: &Path, path: &str) -> PathBuf {
 
 /// Replace each path's state file with a FIFO; returns the first one's saved bytes.
 fn to_fifos(dir: &Path, paths: &[String]) -> Vec<u8> {
-    let saved = std::fs::read(state_file(dir, &paths[0]))
-        .unwrap_or_else(|e| panic!("the state file of {} is not where the filesystem store keeps it ({e}): the rig is stale", paths[0]));
+    let saved = std::fs::read(state_file(dir, &paths[0])).unwrap_or_else(|e| {
+        panic!("the state file of {} is not where the filesystem store keeps it ({e}): the rig is stale", paths[0])
+    });
     for p in paths {
         let f = state_file(dir, p);
         std::fs::remove_file(&f).unwrap_or_else(|e| panic!("remove {}: {e}", f.display()));
@@ -91,12 +91,12 @@ fn to_fifos(dir: &Path, paths: &[String]) -> Vec<u8> {
     saved
 }
 
-/// Answer the first read of `path`'s FIFO with `bytes`, `hold` after that read began; the flag is set
-/// once they are in. A write-only open of a FIFO fails (`ENXIO`) until a reader has it open, so the
+/// Answer the first read of `path`'s FIFO with `bytes`, `hold` after that read began; `wrote` is stamped
+/// as they go in. A write-only open of a FIFO fails (`ENXIO`) until a reader has it open, so the
 /// writer waits for the reader and the answer is `hold` after the read began, whenever that is. The
 /// closing of a FIFO with no reader frees its buffer, so a write that raced a reader still starting
 /// (a worker process spawning) would be lost and the reader would block for good.
-fn write_later(dir: &Path, path: &str, bytes: Vec<u8>, hold: Duration, wrote: Arc<AtomicBool>) {
+fn write_later(dir: &Path, path: &str, bytes: Vec<u8>, hold: Duration, wrote: Arc<Written>) {
     use std::io::Write;
     use std::os::unix::fs::OpenOptionsExt;
     // The platform's flag: a literal is Linux's value only.
@@ -112,9 +112,9 @@ fn write_later(dir: &Path, path: &str, bytes: Vec<u8>, hold: Duration, wrote: Ar
             }
         };
         std::thread::sleep(hold);
-        if w.write_all(&bytes).is_ok() {
-            wrote.store(true, Ordering::SeqCst);
-        }
+        // Stamped first, so the caller never reads it unset after the bytes are in; the margin only gets stricter.
+        let _ = wrote.set(Instant::now());
+        let _ = w.write_all(&bytes);
     });
 }
 
@@ -165,14 +165,15 @@ fn put_own(s: &dyn Store, path: &str) {
 
 /// A deadline already passed: no row is read and the answer is the typed timeout, on both stores.
 /// The Fs rows are FIFOs nobody writes, so any read of one hangs the cell.
-#[test]
 fn a_probe_whose_deadline_has_passed_reads_no_row_and_times_out() {
     let mem = MemStore::new();
     for i in 0..3 {
         put_own(&mem, &child("ws", i));
     }
     let _g = ProbeDeadline::enter(Some(past()));
-    let e = mem.probe_foreign_descendant("ws", Some("alice"), 100).expect_err("the mem probe must refuse past its deadline");
+    let e = mem
+        .probe_foreign_descendant("ws", Some("alice"), 100)
+        .expect_err("the mem probe must refuse past its deadline");
     assert_eq!(e.kind(), std::io::ErrorKind::TimedOut, "{e}");
     assert!(is_probe_timeout(&e), "the error carries the typed marker: {e}");
     drop(_g);
@@ -199,7 +200,6 @@ fn a_probe_whose_deadline_has_passed_reads_no_row_and_times_out() {
 
 /// A deadline that passes while a row is being read: the walk stops before the next row instead of
 /// visiting them all. `c0` is held for 400 ms against a 150 ms deadline, and `c1..` never answer.
-#[test]
 fn a_probe_stops_at_the_row_boundary_after_its_deadline_passes() {
     let dir = tempfile::tempdir().unwrap();
     let d = dir.path().to_path_buf();
@@ -208,14 +208,17 @@ fn a_probe_stops_at_the_row_boundary_after_its_deadline_passes() {
     let store = FsStore::open(&d).unwrap();
     seed_children(&store, "ws");
     let saved = to_fifos(&d, &paths);
-    let wrote = Arc::new(AtomicBool::new(false));
+    let wrote = Arc::new(Written::new());
     write_later(&d, &paths[0], saved, Duration::from_millis(400), wrote.clone());
     let (r, took) = bounded("fs probe deadline partway", move |_rt| {
         let _g = ProbeDeadline::enter(Instant::now().checked_add(Duration::from_millis(150)));
         let t = Instant::now();
         (store.probe_foreign_descendant("ws", Some("alice"), 100), t.elapsed())
     });
-    assert!(took >= Duration::from_millis(350), "ended after {took:?}, before c0 was written: no read was held, the rig proved nothing");
+    assert!(
+        took >= Duration::from_millis(350),
+        "ended after {took:?}, before c0 was written: no read was held, the rig proved nothing"
+    );
     let e = r.expect_err("the probe must stop at its deadline, not walk on to the unanswered rows");
     assert_eq!(e.kind(), std::io::ErrorKind::TimedOut, "{e}");
     assert!(is_probe_timeout(&e), "{e}");
@@ -223,7 +226,6 @@ fn a_probe_stops_at_the_row_boundary_after_its_deadline_passes() {
 }
 
 /// No deadline in scope: the probe answers as it always did. Pinned; true before the change.
-#[test]
 fn a_probe_with_no_deadline_scope_is_unchanged() {
     let dir = tempfile::tempdir().unwrap();
     let fs = FsStore::open(dir.path()).unwrap();
@@ -243,7 +245,6 @@ fn a_probe_with_no_deadline_scope_is_unchanged() {
 }
 
 /// A deadline still in the future, and an explicit `None`, change no answer either.
-#[test]
 fn a_probe_inside_a_future_or_empty_deadline_scope_answers_as_without_one() {
     let dir = tempfile::tempdir().unwrap();
     let fs = FsStore::open(dir.path()).unwrap();
@@ -262,7 +263,6 @@ fn a_probe_inside_a_future_or_empty_deadline_scope_answers_as_without_one() {
 
 /// The scope restores what it found, nested or not, and a nested scope only tightens: a later or empty
 /// deadline inside an earlier one never loosens it. A probe's timeout leaves nothing behind.
-#[test]
 fn the_deadline_scope_restores_the_previous_value_on_drop_and_a_nested_one_only_tightens() {
     use crate::store::probe_deadline;
     assert!(!probe_deadline_passed(), "no scope, no deadline");
@@ -290,7 +290,8 @@ fn the_deadline_scope_restores_the_previous_value_on_drop_and_a_nested_one_only_
     }
     // Tighter wins in either order, and each drop restores what was there.
     let now = Instant::now();
-    let (near, mid, far) = (now + Duration::from_secs(1800), now + Duration::from_secs(3600), now + Duration::from_secs(7200));
+    let (near, mid, far) =
+        (now + Duration::from_secs(1800), now + Duration::from_secs(3600), now + Duration::from_secs(7200));
     {
         let _a = ProbeDeadline::enter(Some(mid));
         assert_eq!(probe_deadline(), Some(mid));
@@ -324,9 +325,24 @@ fn the_deadline_scope_restores_the_previous_value_on_drop_and_a_nested_one_only_
     assert!(matches!(mem.probe_foreign_descendant("ws", Some("alice"), 100), Ok(Probe::None)));
 }
 
+#[test]
+fn store_walk_probe_deadline_cases() {
+    crate::tests::test_support::run_cases!(
+        a_probe_whose_deadline_has_passed_reads_no_row_and_times_out,
+        a_probe_stops_at_the_row_boundary_after_its_deadline_passes,
+        a_probe_with_no_deadline_scope_is_unchanged,
+        a_probe_inside_a_future_or_empty_deadline_scope_answers_as_without_one,
+        the_deadline_scope_restores_the_previous_value_on_drop_and_a_nested_one_only_tightens,
+    );
+}
+
 // ---- B. the verb tier, through the real frame -------------------------------------------------
 
-type Out = (Result<Vec<u8>, InvokeError>, Duration, bool, bool);
+/// What the verb answered, how long the call took, how long it ran on after c0's bytes went in (`None`: never
+/// written, so no read was held), and whether `p` exists afterwards.
+type Out = (Result<Vec<u8>, InvokeError>, Duration, Option<Duration>, bool);
+/// An [`Out`] and the verb wall that attempt ran under.
+type Walled = (Duration, Out);
 
 #[derive(Clone, Copy)]
 struct Cell {
@@ -344,25 +360,58 @@ fn opts(media: Option<&str>) -> DeployOptions {
     o
 }
 
+fn walled_opts(media: Option<&str>, wall: Duration) -> DeployOptions {
+    let mut o = opts(media);
+    o.limits.wall_clock_ms = u64::try_from(wall.as_millis()).unwrap();
+    o
+}
+
 const JS: &str = "text/javascript";
 const PY: &str = "text/x-python";
 
 /// Deploy `verb` (obj-probe, or the script), seed `p/c0..c9` as alice's, hold their reads, and run
-/// `input`, which creates `p`. Returns the outcome, the elapsed time, whether `c0`'s write fired and
-/// whether `p` exists afterwards.
-fn run_creating(what: &'static str, cell: Cell, js_src: Option<&'static str>, input: &'static str) -> Option<Out> {
+/// `input`, which creates `p`. Returns an [`Out`] and the verb wall it ran under.
+fn run_creating(what: &'static str, cell: Cell, js_src: Option<&'static str>, input: &'static str) -> Option<Walled> {
     run_creating_in(what, cell, js_src.map(|s| (JS, s)), input)
 }
 
 /// `run_creating` with a script of either tier: `(media type, source)`.
-fn run_creating_in(what: &'static str, cell: Cell, script: Option<(&'static str, &'static str)>, input: &'static str) -> Option<Out> {
+fn run_creating_in(
+    what: &'static str,
+    cell: Cell,
+    script: Option<(&'static str, &'static str)>,
+    input: &'static str,
+) -> Option<Walled> {
+    // The wall starts with the frame, so a busy machine can spend all of it before the first read.
+    until_held(
+        |wall| run_creating_once(what, cell, script, input, wall).map(|out| (wall, out)),
+        |out| out.as_ref().is_none_or(|(_, (_, _, wrote, _))| wrote.is_some()),
+        |out| {
+            let Some((wall, (r, _, _, p_exists))) = out else { return };
+            assert!(matches!(r, Err(InvokeError::Timeout)), "{what}: past its {wall:?} wall, got {r:?}");
+            assert!(!p_exists, "{what}: a creation past its {wall:?} wall was admitted");
+        },
+    )
+}
+
+fn run_creating_once(
+    what: &'static str,
+    cell: Cell,
+    script: Option<(&'static str, &'static str)>,
+    input: &'static str,
+    wall: Duration,
+) -> Option<Out> {
     let wasm = match script {
         None => Some(read_artifact(PROBE_REL, "obj_probe.wasm", crate::tests::require_artifact::Artifact::Demo)?),
         Some(_) => None,
     };
     let runner = match script {
-        Some((JS, _)) => Some((JS, read_artifact(JS_REL, "js-runner.wasm", crate::tests::require_artifact::Artifact::Js)?)),
-        Some((PY, _)) => Some((PY, read_artifact(PY_REL, "py_runner.wasm", crate::tests::require_artifact::Artifact::Py)?)),
+        Some((JS, _)) => {
+            Some((JS, read_artifact(JS_REL, "js-runner.wasm", crate::tests::require_artifact::Artifact::Js)?))
+        }
+        Some((PY, _)) => {
+            Some((PY, read_artifact(PY_REL, "py_runner.wasm", crate::tests::require_artifact::Artifact::Py)?))
+        }
         Some((m, _)) => panic!("no runner for {m}"),
         None => None,
     };
@@ -382,53 +431,62 @@ fn run_creating_in(what: &'static str, cell: Cell, script: Option<(&'static str,
     let paths: Vec<String> = (0..CHILDREN).map(|i| child("p", i)).collect();
     let _guard = FifoGuard::new(&d, paths.clone());
     let out = bounded(what, move |_rt| {
-        let store = Arc::new(FsStore::open(&d).unwrap());
-        seed_children(&*store, "p");
-        let mut inner = WasmtimeExecutor::new(store.clone()).unwrap();
-        inner.set_ancestry_guard(AncestryGuard::Objects);
-        inner.set_atomic_invocation(cell.atomic);
-        let exec: Arc<dyn Executor> = if let Some(bin) = bin {
-            FsStore::open(&d).unwrap().page_token_key(&[7u8; 32]).unwrap();
-            let mut pe = ProcessExecutor::new(inner, Some(data.to_str().unwrap().to_string())).unwrap();
-            pe.set_confinement(None);
-            pe.with_test_compile_child();
-            pe.set_exe(bin);
-            pe.set_worker_timeout_ms(10_000);
-            if let Some((m, r)) = &runner {
-                pe.register_script_runtime(m, r).expect("register the runner");
-            }
-            Arc::new(pe)
-        } else {
-            if let Some((m, r)) = &runner {
-                inner.register_script_runtime(m, r).expect("register the runner");
-            }
-            Arc::new(inner)
-        };
-        match (&wasm, script) {
-            (Some(w), _) => exec.deploy("wl:mk", w, opts(None)).expect("deploy obj-probe"),
-            (None, Some((m, src))) => exec.deploy_source("wl:mk", src.as_bytes(), opts(Some(m))).expect("deploy the script"),
-            (None, None) => unreachable!("a cell has a wasm or a script"),
-        };
+        let (store, exec) = setup(|| {
+            let store = Arc::new(FsStore::open(&d).unwrap());
+            seed_children(&*store, "p");
+            let mut inner = WasmtimeExecutor::new(store.clone()).unwrap();
+            inner.set_ancestry_guard(AncestryGuard::Objects);
+            inner.set_atomic_invocation(cell.atomic);
+            let exec: Arc<dyn Executor> = if let Some(bin) = bin {
+                FsStore::open(&d).unwrap().page_token_key(&[7u8; 32]).unwrap();
+                let mut pe = ProcessExecutor::new(inner, Some(data.to_str().unwrap().to_string())).unwrap();
+                pe.set_confinement(None);
+                pe.with_test_compile_child();
+                pe.set_exe(bin);
+                // Longer than the hang guard: a worker that ignores the wall fails the cell instead of ending in the kill's Timeout.
+                pe.set_worker_timeout_ms(30_000);
+                if let Some((m, r)) = &runner {
+                    pe.register_script_runtime(m, r).expect("register the runner");
+                }
+                Arc::new(pe)
+            } else {
+                if let Some((m, r)) = &runner {
+                    inner.register_script_runtime(m, r).expect("register the runner");
+                }
+                Arc::new(inner)
+            };
+            match (&wasm, script) {
+                (Some(w), _) => exec.deploy("wl:mk", w, walled_opts(None, wall)).expect("deploy obj-probe"),
+                (None, Some((m, src))) => {
+                    exec.deploy_source("wl:mk", src.as_bytes(), walled_opts(Some(m), wall)).expect("deploy the script")
+                }
+                (None, None) => unreachable!("a cell has a wasm or a script"),
+            };
+            (store, exec)
+        });
         let saved = to_fifos(&d, &paths);
-        let wrote = Arc::new(AtomicBool::new(false));
-        write_later(&d, &paths[0], saved, WRITE_C0_AT, wrote.clone());
+        let wrote = Arc::new(Written::new());
+        write_later(&d, &paths[0], saved, held_past(wall), wrote.clone());
         let t = Instant::now();
         let r = exec.invoke("wl:mk", Some(VerbKind::Action), &alice(), input.as_bytes().to_vec());
-        let took = t.elapsed();
+        let end = Instant::now();
+        let took = end - t;
         let p_exists = !store.get_attrs("p").unwrap().is_empty();
-        (r, took, wrote.load(Ordering::SeqCst), p_exists)
+        (r, took, wrote.get().map(|w| end.saturating_duration_since(*w)), p_exists)
     });
     Some(out)
 }
 
 /// The invocation ends at its wall with the typed timeout, because the probe stopped at the wall, and
 /// the creation the timed-out probe could not clear did not happen (fail closed).
-fn assert_ends_at_wall(what: &str, out: Out) {
-    let (r, took, wrote, p_exists) = out;
-    assert!(wrote, "{what}: the read of c0 was never held, so the rig proved nothing");
-    assert!(took >= Duration::from_millis(500), "{what}: ended after {took:?}, before c0's FIFO was written, so no read was held");
+fn assert_ends_at_wall(what: &str, (wall, out): Walled) {
+    let (r, took, after_write, p_exists) = out;
+    let after_write =
+        after_write.unwrap_or_else(|| panic!("{what}: the read of c0 was never held, so the rig proved nothing"));
+    assert!(took >= held_past(wall), "{what}: ended after {took:?}, before c0's FIFO was written, so no read was held");
     assert!(matches!(r, Err(InvokeError::Timeout)), "{what}: want Err(Timeout), got {r:?}");
-    assert!(took < MARGIN, "{what}: ended after {took:?}, the wall limit is 300 ms");
+    // From c0's release, past the wall by then: a worker's start comes before the wall and is not the wall's to bound.
+    assert!(after_write < MARGIN, "{what}: ended {after_write:?} after c0 was released, past its {wall:?} wall");
     assert!(!p_exists, "{what}: a creation whose probe timed out was admitted anyway");
 }
 
@@ -439,7 +497,6 @@ const ISOLATED: Cell = Cell { process: true, atomic: false };
 /// A creating `set-at` under a prefix holding many of the caller's own descendants outlives the wall
 /// inside the probe: the invocation answers `timeout`. Without a deadline in the walk it blocks on
 /// `c1`, and the verb's own error code would be refused as a forged host code (not a timeout).
-#[test]
 fn a_creating_set_at_ends_at_the_wall_when_the_probe_outlives_it() {
     for (n, cell) in [("per-write", IN_PROCESS), ("atomic-invocation", ATOMIC)] {
         let Some(out) = run_creating("set-at probe wall", cell, None, "setat p k v") else { return };
@@ -447,7 +504,6 @@ fn a_creating_set_at_ends_at_the_wall_when_the_probe_outlives_it() {
     }
 }
 
-#[test]
 fn a_creating_set_at_ends_at_the_wall_under_process_isolation() {
     let Some(out) = run_creating("set-at probe wall, isolated", ISOLATED, None, "setat p k v") else { return };
     assert_ends_at_wall("set-at, process isolation", out);
@@ -457,10 +513,11 @@ fn a_creating_set_at_ends_at_the_wall_under_process_isolation() {
 /// verb with its own error. A timeout the guest could catch ends as that trap, not as a timeout; a
 /// timeout that traps the frame ends it at the first `setat`, so the second never runs. That the
 /// timeout leaves no "admitted" memo behind is the trap ending the frame, not something this cell shows.
-#[test]
 fn a_guest_cannot_catch_the_probe_timeout_in_a_wasm_verb() {
     for (n, cell) in [("per-write", IN_PROCESS), ("atomic-invocation", ATOMIC)] {
-        let Some(out) = run_creating("swallow wasm", cell, None, "multi\nsetat p k v\nsetat p k w\ntrap") else { return };
+        let Some(out) = run_creating("swallow wasm", cell, None, "multi\nsetat p k v\nsetat p k w\ntrap") else {
+            return;
+        };
         assert_ends_at_wall(&format!("multi swallow, {n}"), out);
     }
 }
@@ -468,9 +525,10 @@ fn a_guest_cannot_catch_the_probe_timeout_in_a_wasm_verb() {
 /// Pins the ancestor-claim refusal reaching the guest as a value it can catch, under both consistency
 /// levels: `set-at` returns it, `multi` renders an `ERR:` line, and the next write goes on. The probe-timeout
 /// marker itself is pinned by the `probe_timeout_trap_tests` unit cells in `wasm_exec.rs`.
-#[test]
 fn a_refusal_that_is_not_the_probe_timeout_still_reaches_the_guest_as_a_value() {
-    let Some(wasm) = read_artifact(PROBE_REL, "obj_probe.wasm", crate::tests::require_artifact::Artifact::Demo) else { return };
+    let Some(wasm) = read_artifact(PROBE_REL, "obj_probe.wasm", crate::tests::require_artifact::Artifact::Demo) else {
+        return;
+    };
     for (n, atomic) in [("per-write", false), ("atomic-invocation", true)] {
         let store = Arc::new(MemStore::new());
         store.put_attrs("q/x", &owned("bob")).unwrap();
@@ -490,10 +548,10 @@ fn a_refusal_that_is_not_the_probe_timeout_still_reaches_the_guest_as_a_value() 
 }
 
 const JS_RETHROW: &str = r#"function invoke(i){ try { obj.setAt("p","k","v"); } catch (e) { throw new Error("swallowed:" + String(e && e.message)); } return "returned"; }"#;
-const JS_SWALLOW_AND_RETURN: &str = r#"function invoke(i){ try { obj.setAt("p","k","v"); } catch (e) { return "caught"; } return "returned"; }"#;
+const JS_SWALLOW_AND_RETURN: &str =
+    r#"function invoke(i){ try { obj.setAt("p","k","v"); } catch (e) { return "caught"; } return "returned"; }"#;
 
 /// A script that catches the `set-at` error and fails with its own error still answers `timeout`.
-#[test]
 fn a_guest_cannot_catch_the_probe_timeout_in_a_javascript_verb() {
     for (n, cell) in [("per-write", IN_PROCESS), ("atomic-invocation", ATOMIC)] {
         let Some(out) = run_creating("swallow js", cell, Some(JS_RETHROW), "") else { return };
@@ -503,16 +561,26 @@ fn a_guest_cannot_catch_the_probe_timeout_in_a_javascript_verb() {
 
 /// The same script returning success after the catch. The at-return wall check also turns this into a
 /// timeout; the cell pins that the creation is still not admitted and the walk still stopped.
-#[test]
 fn a_javascript_verb_that_catches_the_probe_timeout_and_returns_success_still_times_out() {
     let Some(out) = run_creating("swallow js ok", IN_PROCESS, Some(JS_SWALLOW_AND_RETURN), "") else { return };
     assert_ends_at_wall("js catch and return", out);
 }
 
+#[test]
+fn verb_set_at_probe_deadline_cases() {
+    crate::tests::test_support::run_cases!(
+        a_creating_set_at_ends_at_the_wall_when_the_probe_outlives_it,
+        a_creating_set_at_ends_at_the_wall_under_process_isolation,
+        a_guest_cannot_catch_the_probe_timeout_in_a_wasm_verb,
+        a_refusal_that_is_not_the_probe_timeout_still_reaches_the_guest_as_a_value,
+        a_guest_cannot_catch_the_probe_timeout_in_a_javascript_verb,
+        a_javascript_verb_that_catches_the_probe_timeout_and_returns_success_still_times_out,
+    );
+}
+
 // ---- set-subject-at writes through the same path, so it stops at the same wall ------------------
 
 /// A creating `set-subject-at` runs the ancestor-creation probe as `set-at` does, so it ends at the wall too.
-#[test]
 fn a_creating_set_subject_at_ends_at_the_wall_when_the_probe_outlives_it() {
     for (n, cell) in [("per-write", IN_PROCESS), ("atomic-invocation", ATOMIC)] {
         let Some(out) = run_creating("set-subject-at probe wall", cell, None, "setsubjectat p k") else { return };
@@ -520,16 +588,20 @@ fn a_creating_set_subject_at_ends_at_the_wall_when_the_probe_outlives_it() {
     }
 }
 
-#[test]
 fn a_creating_set_subject_at_ends_at_the_wall_under_process_isolation() {
-    let Some(out) = run_creating("set-subject-at probe wall, isolated", ISOLATED, None, "setsubjectat p k") else { return };
+    let Some(out) = run_creating("set-subject-at probe wall, isolated", ISOLATED, None, "setsubjectat p k") else {
+        return;
+    };
     assert_ends_at_wall("set-subject-at, process isolation", out);
 }
 
-#[test]
 fn a_guest_cannot_catch_a_set_subject_at_probe_timeout_in_a_wasm_verb() {
     for (n, cell) in [("per-write", IN_PROCESS), ("atomic-invocation", ATOMIC)] {
-        let Some(out) = run_creating("swallow set-subject-at wasm", cell, None, "multi\nsetsubjectat p k\nsetsubjectat p j\ntrap") else { return };
+        let Some(out) =
+            run_creating("swallow set-subject-at wasm", cell, None, "multi\nsetsubjectat p k\nsetsubjectat p j\ntrap")
+        else {
+            return;
+        };
         assert_ends_at_wall(&format!("multi swallow set-subject-at, {n}"), out);
     }
 }
@@ -537,7 +609,6 @@ fn a_guest_cannot_catch_a_set_subject_at_probe_timeout_in_a_wasm_verb() {
 const JS_SUBJECT_RETHROW: &str = r#"function invoke(i){ try { obj.setSubjectAt("p","k"); } catch (e) { throw new Error("swallowed:" + String(e && e.message)); } return "returned"; }"#;
 const PY_SUBJECT_RETHROW: &str = "def invoke(i):\n    try:\n        obj.set_subject_at('p', 'k')\n    except Exception as e:\n        raise Exception('swallowed:' + str(e))\n    return 'returned'\n";
 
-#[test]
 fn a_guest_cannot_catch_a_set_subject_at_probe_timeout_in_a_javascript_verb() {
     for (n, cell) in [("per-write", IN_PROCESS), ("atomic-invocation", ATOMIC)] {
         let Some(out) = run_creating("swallow set-subject-at js", cell, Some(JS_SUBJECT_RETHROW), "") else { return };
@@ -545,12 +616,24 @@ fn a_guest_cannot_catch_a_set_subject_at_probe_timeout_in_a_javascript_verb() {
     }
 }
 
-#[test]
 fn a_guest_cannot_catch_a_set_subject_at_probe_timeout_in_a_python_verb() {
     for (n, cell) in [("per-write", IN_PROCESS), ("atomic-invocation", ATOMIC)] {
-        let Some(out) = run_creating_in("swallow set-subject-at py", cell, Some((PY, PY_SUBJECT_RETHROW)), "") else { return };
+        let Some(out) = run_creating_in("swallow set-subject-at py", cell, Some((PY, PY_SUBJECT_RETHROW)), "") else {
+            return;
+        };
         assert_ends_at_wall(&format!("python set-subject-at catch and rethrow, {n}"), out);
     }
+}
+
+#[test]
+fn verb_set_subject_at_probe_deadline_cases() {
+    crate::tests::test_support::run_cases!(
+        a_creating_set_subject_at_ends_at_the_wall_when_the_probe_outlives_it,
+        a_creating_set_subject_at_ends_at_the_wall_under_process_isolation,
+        a_guest_cannot_catch_a_set_subject_at_probe_timeout_in_a_wasm_verb,
+        a_guest_cannot_catch_a_set_subject_at_probe_timeout_in_a_javascript_verb,
+        a_guest_cannot_catch_a_set_subject_at_probe_timeout_in_a_python_verb,
+    );
 }
 
 // ---- the write scope and the probe trap, each alone ----------------------------------------------
@@ -560,127 +643,193 @@ fn a_guest_cannot_catch_a_set_subject_at_probe_timeout_in_a_python_verb() {
 // than the tree deadline, and a request deadline is shorter than the frame's epoch deadline, so only
 // the write scope, or only the trap, can end the cell.
 
-/// A composed child with a 300 ms wall under a root with 5 s: the tree deadline is the root's, so only
+/// A composed child whose wall is 10 s shorter than its root's: the tree deadline is the root's, so only
 /// the child's own write scope stops its probe after `c0`. Without it the walk blocks on `c1`, which
 /// is never answered, and the cell's hang guard fails it.
-fn run_composed_child(what: &'static str, op: &'static str) -> Option<Out> {
+fn run_composed_child(what: &'static str, op: &'static str) -> Option<Walled> {
+    until_held(
+        |wall| run_composed_child_once(what, op, wall).map(|out| (wall, out)),
+        |out| out.as_ref().is_none_or(|(_, (_, _, wrote, _))| wrote.is_some()),
+        |out| {
+            let Some((wall, (r, _, _, p_exists))) = out else { return };
+            assert!(child_timed_out(r), "{what}: past the child's {wall:?} wall, got {r:?}");
+            assert!(!p_exists, "{what}: a creation past the child's {wall:?} wall was admitted");
+        },
+    )
+}
+
+fn run_composed_child_once(what: &'static str, op: &'static str, wall: Duration) -> Option<Out> {
     let wasm = read_artifact(PROBE_REL, "obj_probe.wasm", crate::tests::require_artifact::Artifact::Demo)?;
     let dir = tempfile::tempdir().unwrap();
     let d = crate::store::fs_store_root(dir.path());
     let paths: Vec<String> = (0..CHILDREN).map(|i| child("p", i)).collect();
     let _guard = FifoGuard::new(&d, paths.clone());
     let out = bounded(what, move |_rt| {
-        let store = Arc::new(FsStore::open(&d).unwrap());
-        seed_children(&*store, "p");
-        let mut exec = WasmtimeExecutor::new(store.clone()).unwrap();
-        exec.set_ancestry_guard(AncestryGuard::Objects);
-        exec.deploy("wl:mk", &wasm, opts(None)).expect("deploy the child");
-        let mut root = opts(None);
-        root.limits.wall_clock_ms = 5_000;
-        root.grant_compose = true;
-        root.allowed_calls = ["wl:mk".to_string()].into_iter().collect();
-        exec.deploy("wo:root", &wasm, root).expect("deploy the root");
+        let (store, exec) = setup(|| {
+            let store = Arc::new(FsStore::open(&d).unwrap());
+            seed_children(&*store, "p");
+            let mut exec = WasmtimeExecutor::new(store.clone()).unwrap();
+            exec.set_ancestry_guard(AncestryGuard::Objects);
+            exec.deploy("wl:mk", &wasm, walled_opts(None, wall)).expect("deploy the child");
+            let mut root = walled_opts(None, wall + Duration::from_secs(10));
+            root.grant_compose = true;
+            root.allowed_calls = ["wl:mk".to_string()].into_iter().collect();
+            exec.deploy("wo:root", &wasm, root).expect("deploy the root");
+            (store, exec)
+        });
         let saved = to_fifos(&d, &paths);
-        let wrote = Arc::new(AtomicBool::new(false));
-        write_later(&d, &paths[0], saved, WRITE_C0_AT, wrote.clone());
+        let wrote = Arc::new(Written::new());
+        write_later(&d, &paths[0], saved, held_past(wall), wrote.clone());
         let t = Instant::now();
         let r = exec.invoke("wo:root", Some(VerbKind::Action), &alice(), format!("call wl:mk {op}").into_bytes());
-        let took = t.elapsed();
+        let end = Instant::now();
+        let took = end - t;
         let p_exists = !store.get_attrs("p").unwrap().is_empty();
-        (r, took, wrote.load(Ordering::SeqCst), p_exists)
+        (r, took, wrote.get().map(|w| end.saturating_duration_since(*w)), p_exists)
     });
     Some(out)
 }
 
-fn assert_child_ends_at_its_wall(what: &str, out: Out) {
-    let (r, took, wrote, p_exists) = out;
-    assert!(wrote, "{what}: the read of c0 was never held, so the rig proved nothing");
-    assert!(took >= Duration::from_millis(500), "{what}: ended after {took:?}, before c0's FIFO was written");
-    // The child's frame times out; the root's `call` rethrows that as its own error.
+/// The child's frame timed out and the root's `call` rethrew that as its own error.
+fn child_timed_out(r: &Result<Vec<u8>, InvokeError>) -> bool {
+    matches!(r, Err(InvokeError::Guest { code, message }) if code == "timeout" && message.contains("sub-verb wall-clock"))
+}
+
+fn assert_child_ends_at_its_wall(what: &str, (wall, out): Walled) {
+    let (r, took, after_write, p_exists) = out;
+    let after_write =
+        after_write.unwrap_or_else(|| panic!("{what}: the read of c0 was never held, so the rig proved nothing"));
+    assert!(took >= held_past(wall), "{what}: ended after {took:?}, before c0's FIFO was written");
+    assert!(child_timed_out(&r), "{what}: the child's write timed out and the root rethrows it; got {r:?}");
+    // The root's wall is at most 9.7 s past c0's release, less what ran before the first read.
     assert!(
-        matches!(&r, Err(InvokeError::Guest { code, message }) if code == "timeout" && message.contains("sub-verb wall-clock")),
-        "{what}: the child's write timed out and the root rethrows it; got {r:?}"
+        after_write < MARGIN,
+        "{what}: ended {after_write:?} after c0 was released, near the root's wall, not the child's {wall:?}"
     );
-    assert!(took < Duration::from_secs(3), "{what}: ended after {took:?}, near the root's 5 s wall, not the child's 300 ms");
     assert!(!p_exists, "{what}: a creation whose probe timed out was admitted anyway");
 }
 
-#[test]
 fn a_composed_child_creating_set_at_stops_at_its_wall() {
     let Some(out) = run_composed_child("composed set-at", "setat p k v") else { return };
     assert_child_ends_at_its_wall("composed set-at", out);
 }
 
-#[test]
 fn a_composed_child_creating_set_subject_at_stops_at_its_wall() {
     let Some(out) = run_composed_child("composed set-subject-at", "setsubjectat p k") else { return };
     assert_child_ends_at_its_wall("composed set-subject-at", out);
 }
 
-/// A request deadline of 300 ms inside a 5 s verb wall: the probe stops at the request deadline, but the
+/// Run `attempt` from scratch under a longer wall or request deadline each time its call spent the whole of it
+/// before it reached the held read, as a busy machine makes it. The last attempt is returned, held or not;
+/// `refused` checks each attempt that is not, since an expired deadline must admit nothing either.
+fn until_held<T>(attempt: impl Fn(Duration) -> T, held: impl Fn(&T) -> bool, refused: impl Fn(&T)) -> T {
+    let mut out = attempt(Duration::from_millis(300));
+    for ms in [1_000, 2_000] {
+        if held(&out) {
+            break;
+        }
+        refused(&out);
+        out = attempt(Duration::from_millis(ms));
+    }
+    out
+}
+
+/// How long the read of `c0` is held under a wall or request deadline: past it, whenever the read began.
+fn held_past(deadline: Duration) -> Duration {
+    deadline + Duration::from_millis(300)
+}
+
+/// A short request deadline inside a 10 s verb wall: the probe stops at the request deadline, but the
 /// epoch deadline follows the wall, so nothing else ends the frame. Without the trap `multi` renders the
 /// timeout as an `ERR:` line, runs the next command and the call returns its output. That command is a
 /// read, since a write would meet the passed deadline in its own probe and trap there. `parent` is the
 /// object being created: `p` for a foreign create, `wl` (the route's bound object) for a bound one.
 fn run_past_request_deadline(what: &'static str, parent: &'static str, input: &'static str) -> Option<Out> {
+    until_held(
+        |deadline| run_under_request_deadline(what, parent, input, deadline),
+        |out| out.as_ref().is_none_or(|(_, _, wrote, _)| wrote.is_some()),
+        |out| {
+            let Some((r, _, _, p_exists)) = out else { return };
+            assert!(matches!(r, Err(InvokeError::Timeout)), "{what}: a call past its deadline must time out");
+            assert!(!p_exists, "{what}: a creation past its deadline was admitted");
+        },
+    )
+}
+
+fn run_under_request_deadline(
+    what: &'static str,
+    parent: &'static str,
+    input: &'static str,
+    deadline: Duration,
+) -> Option<Out> {
     let wasm = read_artifact(PROBE_REL, "obj_probe.wasm", crate::tests::require_artifact::Artifact::Demo)?;
     let dir = tempfile::tempdir().unwrap();
     let d = crate::store::fs_store_root(dir.path());
     let paths: Vec<String> = (0..CHILDREN).map(|i| child(parent, i)).collect();
     let _guard = FifoGuard::new(&d, paths.clone());
     let out = bounded(what, move |_rt| {
-        let store = Arc::new(FsStore::open(&d).unwrap());
-        seed_children(&*store, parent);
-        let mut exec = WasmtimeExecutor::new(store.clone()).unwrap();
-        exec.set_ancestry_guard(AncestryGuard::Objects);
-        let mut o = opts(None);
-        o.limits.wall_clock_ms = 5_000;
-        exec.deploy("wl:mk", &wasm, o).expect("deploy obj-probe");
+        let (store, exec) = setup(|| {
+            let store = Arc::new(FsStore::open(&d).unwrap());
+            seed_children(&*store, parent);
+            let mut exec = WasmtimeExecutor::new(store.clone()).unwrap();
+            exec.set_ancestry_guard(AncestryGuard::Objects);
+            let mut o = opts(None);
+            o.limits.wall_clock_ms = 10_000;
+            exec.deploy("wl:mk", &wasm, o).expect("deploy obj-probe");
+            (store, exec)
+        });
         let saved = to_fifos(&d, &paths);
-        let wrote = Arc::new(AtomicBool::new(false));
-        write_later(&d, &paths[0], saved, WRITE_C0_AT, wrote.clone());
+        let wrote = Arc::new(Written::new());
+        write_later(&d, &paths[0], saved, held_past(deadline), wrote.clone());
         let t = Instant::now();
-        let r = crate::wasm_exec::with_request_deadline(Instant::now().checked_add(Duration::from_millis(300)), || {
+        let r = crate::wasm_exec::with_request_deadline(Instant::now().checked_add(deadline), || {
             exec.invoke("wl:mk", Some(VerbKind::Action), &alice(), input.as_bytes().to_vec())
         });
-        let took = t.elapsed();
+        let end = Instant::now();
+        let took = end - t;
         let p_exists = !store.get_attrs(parent).unwrap().is_empty();
-        (r, took, wrote.load(Ordering::SeqCst), p_exists)
+        (r, took, wrote.get().map(|w| end.saturating_duration_since(*w)), p_exists)
     });
     Some(out)
 }
 
 fn assert_trapped(what: &str, out: Out) {
     let (r, took, wrote, p_exists) = out;
-    assert!(wrote, "{what}: the read of c0 was never held, so the rig proved nothing");
-    assert!(matches!(r, Err(InvokeError::Timeout)), "{what}: the probe timeout must end the frame; the guest went on and returned {:?}", r.as_ref().map(|b| String::from_utf8_lossy(b).to_string()));
-    assert!(took < Duration::from_secs(3), "{what}: ended after {took:?}, near the 5 s wall");
+    assert!(wrote.is_some(), "{what}: the read of c0 was never held, so the rig proved nothing");
+    assert!(
+        matches!(r, Err(InvokeError::Timeout)),
+        "{what}: the probe timeout must end the frame; the guest went on and returned {:?}",
+        r.as_ref().map(|b| String::from_utf8_lossy(b).to_string())
+    );
+    assert!(took < Duration::from_secs(8), "{what}: ended after {took:?}, near the 10 s wall");
     assert!(!p_exists, "{what}: a creation whose probe timed out was admitted anyway");
 }
 
-#[test]
 fn a_set_at_probe_timeout_traps_before_the_wall() {
     let Some(out) = run_past_request_deadline("set-at trap", "p", "multi\nsetat p k v\nget x") else { return };
     assert_trapped("set-at", out);
 }
 
-#[test]
 fn a_set_subject_at_probe_timeout_traps_before_the_wall() {
-    let Some(out) = run_past_request_deadline("set-subject-at trap", "p", "multi\nsetsubjectat p k\nget x") else { return };
+    let Some(out) = run_past_request_deadline("set-subject-at trap", "p", "multi\nsetsubjectat p k\nget x") else {
+        return;
+    };
     assert_trapped("set-subject-at", out);
 }
 
 /// The bound form: `set-subject` creating the route's own object runs the same probe over its children.
-#[test]
 fn a_bound_set_subject_probe_timeout_traps_before_the_wall() {
-    let Some(out) = run_past_request_deadline("bound set-subject trap", "wl", "multi\nsetsubject k\nget x") else { return };
+    let Some(out) = run_past_request_deadline("bound set-subject trap", "wl", "multi\nsetsubject k\nget x") else {
+        return;
+    };
     assert_trapped("bound set-subject", out);
 }
 
 // ---- over HTTP: commit time and the data plane --------------------------------------------------
 
 fn app(store: Arc<dyn Store>, atomic: bool) -> Arc<crate::app_state::AppState> {
-    let coord: Arc<dyn crate::coordinator::Coordinator> = Arc::new(crate::coordinator::InProcessCoordinator::new(store.clone()).expect("coordinator"));
+    let coord: Arc<dyn crate::coordinator::Coordinator> =
+        Arc::new(crate::coordinator::InProcessCoordinator::new(store.clone()).expect("coordinator"));
     let mut exec = WasmtimeExecutor::with_backends(
         store.clone(),
         coord.clone(),
@@ -691,7 +840,12 @@ fn app(store: Arc<dyn Store>, atomic: bool) -> Arc<crate::app_state::AppState> {
     exec.set_atomic_invocation(atomic);
     exec.set_policy_inheritance(true);
     exec.set_ancestry_guard(AncestryGuard::Objects);
-    let st = crate::tests::http_tests::mk_state_bound(Arc::new(exec), Some(SECRET.to_vec()), Default::default(), crate::policy::ObjectBinding::Implicit);
+    let st = crate::tests::http_tests::mk_state_bound(
+        Arc::new(exec),
+        Some(SECRET.to_vec()),
+        Default::default(),
+        crate::policy::ObjectBinding::Implicit,
+    );
     let mut st = Arc::try_unwrap(st).unwrap_or_else(|_| panic!("state already shared"));
     st.store = store;
     st.coordinator = coord;
@@ -706,7 +860,14 @@ struct Http {
     text: String,
 }
 
-async fn http(st: &Arc<crate::app_state::AppState>, method: &str, uri: &str, ctype: &str, body: &str, deadline: Option<Duration>) -> Http {
+async fn http(
+    st: &Arc<crate::app_state::AppState>,
+    method: &str,
+    uri: &str,
+    ctype: &str,
+    body: &str,
+    deadline: Option<Duration>,
+) -> Http {
     let mut req = Request::builder()
         .method(method)
         .uri(uri)
@@ -726,11 +887,50 @@ async fn http(st: &Arc<crate::app_state::AppState>, method: &str, uri: &str, cty
 
 /// A creating write is refused, not committed unprobed, when its commit re-probe runs after the
 /// tree deadline. The bound `set` passes its call-time probe over ordinary rows. Then it reads
-/// `gate`, a FIFO whose writer first swaps the bound object's children for held FIFOs (`c0` answers at
-/// 1.5 s, `c1..` never) and then releases the read. The frame returns inside its 1 s wall, so the
-/// at-return verdict is not what answers: the commit's re-probe is held past the wall.
-async fn commit_cell(atomic: bool, what: &'static str) {
+/// `gate`, a FIFO whose writer first swaps the bound object's children for held FIFOs (`c0` answers
+/// past the wall, `c1..` never) and then releases the read. Only the commit's re-probe reads the held `c0`, so
+/// a read of it shows that the frame returned inside its wall and the at-return verdict is not what answered.
+fn commit_cell(atomic: bool, what: &'static str) {
     let Some(runner) = crate::tests::anchored_definitions_tests::have_runner() else { return };
+    // The wall starts with the frame, so a busy machine can spend all of it before the commit.
+    let (wall, out) = until_held(
+        |wall| (wall, commit_past_the_wall(atomic, what, &runner, wall)),
+        |(_, out)| out.wrote,
+        |(wall, out)| assert_commit_refused(what, *wall, out),
+    );
+    assert!(
+        out.wrote,
+        "{what}: the commit's re-probe never read c0 under a {wall:?} wall (answered after {:?}), so nothing was held",
+        out.took
+    );
+    assert!(out.took >= held_past(wall), "{what}: answered after {:?}, before c0's FIFO was written", out.took);
+    assert_commit_refused(what, wall, &out);
+}
+
+fn assert_commit_refused(what: &str, wall: Duration, out: &CommitOut) {
+    let r = &out.reply;
+    assert_eq!(r.status, StatusCode::GATEWAY_TIMEOUT, "{what}: {wall:?} wall: want 504, got {}: {}", r.status, r.text);
+    assert_eq!(
+        r.json["restact_code"],
+        serde_json::json!("timeout"),
+        "{what}: the refusal is the timeout, not the claim code: {}",
+        r.text
+    );
+    assert!(!r.text.contains("ancestor-claim"), "{what}: {}", r.text);
+    assert!(!out.stored, "{what}: a creation past its {wall:?} wall was committed");
+}
+
+struct CommitOut {
+    reply: Http,
+    took: Duration,
+    /// Whether the commit's re-probe read `c0` and was held.
+    wrote: bool,
+    /// Whether the bound object exists afterwards.
+    stored: bool,
+}
+
+fn commit_past_the_wall(atomic: bool, what: &'static str, runner: &str, wall: Duration) -> CommitOut {
+    let runner = runner.to_string();
     let dir = tempfile::tempdir().unwrap();
     let d = dir.path().to_path_buf();
     let t = crate::tests::ancestry_guard_tests::tag();
@@ -740,24 +940,28 @@ async fn commit_cell(atomic: bool, what: &'static str) {
     let gate = state_file(&d, "gate");
     guard.gate = Some(gate.clone());
     let stop = guard.stop.clone();
-    let c0_delay = Duration::from_millis(1500);
-    let released = Arc::new(AtomicBool::new(false));
-    let c0_written = Arc::new(AtomicBool::new(false));
-    let (out, took) = {
+    let wall_ms = wall.as_millis();
+    let c0_written = Arc::new(Written::new());
+    let (reply, took) = {
         let store: Arc<dyn Store> = Arc::new(FsStore::open(&d).unwrap());
-        let (released2, c0_written2) = (released.clone(), c0_written.clone());
+        let c0_written2 = c0_written.clone();
         let (d2, rows2) = (d.clone(), rows.clone());
         let bound2 = bound.clone();
         bounded(what, move |rt| {
+            let st = setup(|| {
+                rt.block_on(async {
+                    let st = app(store.clone(), atomic);
+                    crate::bootstrap::bootstrap_js_runner(&st, &runner);
+                    let put = http(&st, "PUT", &format!("/act/{t}"), "application/json", r#"{"k":"v"}"#, None).await;
+                    assert_eq!(put.status, StatusCode::CREATED, "seed {t}: {}", put.text);
+                    let src = r#"function invoke(i){ obj.set("k","v"); try { obj.getAt("gate","k"); } catch (e) {} return "ok"; }"#;
+                    let uri = format!("/act/modules?verb={t}/{{id}}:mk&kind=action&exec=public&lang=text/javascript&wall_ms={wall_ms}");
+                    let dep = http(&st, "POST", &uri, "text/javascript", src, None).await;
+                    assert_eq!(dep.status, StatusCode::CREATED, "deploy: {}", dep.text);
+                    st
+                })
+            });
             rt.block_on(async {
-                let st = app(store.clone(), atomic);
-                crate::bootstrap::bootstrap_js_runner(&st, &runner);
-                let put = http(&st, "PUT", &format!("/v1/{t}"), "application/json", r#"{"k":"v"}"#, None).await;
-                assert_eq!(put.status, StatusCode::CREATED, "seed {t}: {}", put.text);
-                let src = r#"function invoke(i){ obj.set("k","v"); try { obj.getAt("gate","k"); } catch (e) {} return "ok"; }"#;
-                let uri = format!("/v1/modules?verb={t}/{{id}}:mk&kind=action&exec=public&lang=text/javascript&wall_ms=1000");
-                let dep = http(&st, "POST", &uri, "text/javascript", src, None).await;
-                assert_eq!(dep.status, StatusCode::CREATED, "deploy: {}", dep.text);
                 seed_children(&*store, &bound2);
                 // `gate` is a FIFO before the verb runs; its bytes are a real state file's, which a read parses.
                 store.put_attrs("gate", &owned("alice")).unwrap();
@@ -775,8 +979,7 @@ async fn commit_cell(atomic: bool, what: &'static str) {
                         if !swapped {
                             swapped = true;
                             let saved = to_fifos(&d3, &rows2);
-                            write_later(&d3, &rows2[0], saved, c0_delay, c0_written2.clone());
-                            released2.store(true, Ordering::SeqCst);
+                            write_later(&d3, &rows2[0], saved, held_past(wall), c0_written2.clone());
                         }
                         let _ = w.write_all(&gate_bytes);
                         drop(w);
@@ -786,36 +989,42 @@ async fn commit_cell(atomic: bool, what: &'static str) {
                     }
                 });
                 let t0 = Instant::now();
-                let r = http(&st, "POST", &format!("/v1/{bound2}:mk"), "text/plain", "", None).await;
+                let r = http(&st, "POST", &format!("/act/{bound2}:mk"), "text/plain", "", None).await;
                 (r, t0.elapsed())
             })
         })
     };
-    assert!(released.load(Ordering::SeqCst), "{what}: the verb never reached the gate, so the commit re-probe was never held");
-    assert!(took >= Duration::from_millis(1400), "{what}: answered after {took:?}, before c0's FIFO was written: the commit's re-probe never waited");
-    assert_eq!(out.status, StatusCode::GATEWAY_TIMEOUT, "{what}: want 504, got {}: {}", out.status, out.text);
-    assert_eq!(out.json["restact_code"], serde_json::json!("timeout"), "{what}: the refusal is the timeout, not the claim code: {}", out.text);
-    assert!(!out.text.contains("ancestor-claim"), "{what}: {}", out.text);
     let store = FsStore::open(&d).unwrap();
-    assert!(store.get_attrs(&bound).unwrap().is_empty(), "{what}: a creation whose commit probe timed out was committed unprobed");
-    assert!(c0_written.load(Ordering::SeqCst), "{what}: c0 was never written");
-    drop(guard);
+    let stored = !store.get_attrs(&bound).unwrap().is_empty();
+    CommitOut { reply, took, wrote: c0_written.get().is_some(), stored }
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_commit_whose_reprobe_runs_past_the_deadline_is_refused_per_write() {
-    commit_cell(false, "commit, per-write").await;
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_commit_whose_reprobe_runs_past_the_deadline_is_refused_under_atomic_invocation() {
-    commit_cell(true, "commit, atomic-invocation").await;
+#[test]
+fn a_commit_whose_reprobe_runs_past_the_deadline_is_refused() {
+    commit_cell(false, "commit, per-write");
+    commit_cell(true, "commit, atomic-invocation");
 }
 
 /// The data plane passes the request's deadline (the timeout layer's `RequestDeadline`) to its one
 /// probe per request: a `PUT` that creates `p` over a held walk answers `504 timeout` at the deadline.
-#[test]
 fn a_data_plane_create_ends_at_the_request_deadline_when_the_probe_outlives_it() {
+    let (r, took, wrote, stored) = until_held(
+        put_under_request_deadline,
+        |(_, _, wrote, _)| *wrote,
+        |(r, _, _, stored)| {
+            assert_eq!(r.status, StatusCode::GATEWAY_TIMEOUT, "{}", r.text);
+            assert!(!stored, "a create past its deadline was committed");
+        },
+    );
+    assert!(wrote, "the read of c0 was never held, so the rig proved nothing");
+    assert!(took >= Duration::from_millis(500), "answered after {took:?}, before c0's FIFO was written");
+    assert_eq!(r.status, StatusCode::GATEWAY_TIMEOUT, "{}", r.text);
+    assert_eq!(r.json["restact_code"], serde_json::json!("timeout"), "{}", r.text);
+    assert!(!stored, "a create whose probe timed out was committed");
+}
+
+/// The answer to the `PUT`, how long it took, whether the read was held, and whether `p` was stored.
+fn put_under_request_deadline(deadline: Duration) -> (Http, Duration, bool, bool) {
     let dir = tempfile::tempdir().unwrap();
     let d = dir.path().to_path_buf();
     let paths: Vec<String> = (0..CHILDREN).map(|i| child("p", i)).collect();
@@ -827,21 +1036,33 @@ fn a_data_plane_create_ends_at_the_request_deadline_when_the_probe_outlives_it()
             seed_children(&*store, "p");
             let st = app(store, false);
             let saved = to_fifos(&d2, &paths);
-            let wrote = Arc::new(AtomicBool::new(false));
-            write_later(&d2, &paths[0], saved, WRITE_C0_AT, wrote.clone());
+            let wrote = Arc::new(Written::new());
+            write_later(&d2, &paths[0], saved, held_past(deadline), wrote.clone());
             let t = Instant::now();
-            let r = tokio::time::timeout(MARGIN, http(&st, "PUT", "/v1/p", "application/json", r#"{"k":"v"}"#, Some(Duration::from_millis(300))))
-                .await
-                .unwrap_or_else(|_| panic!("the PUT never answered within {MARGIN:?}"));
-            (r, t.elapsed(), wrote.load(Ordering::SeqCst))
+            let r = tokio::time::timeout(
+                deadline + MARGIN,
+                http(&st, "PUT", "/act/p", "application/json", r#"{"k":"v"}"#, Some(deadline)),
+            )
+            .await
+            .unwrap_or_else(|_| panic!("the PUT never answered within {MARGIN:?} of its deadline"));
+            (r, t.elapsed(), wrote.get().is_some())
         })
     });
-    assert!(wrote, "the read of c0 was never held, so the rig proved nothing");
-    assert!(took >= Duration::from_millis(500), "answered after {took:?}, before c0's FIFO was written");
-    assert_eq!(r.status, StatusCode::GATEWAY_TIMEOUT, "{}", r.text);
-    assert_eq!(r.json["restact_code"], serde_json::json!("timeout"), "{}", r.text);
     let store = FsStore::open(&d).unwrap();
-    assert!(store.get_attrs("p").unwrap().is_empty(), "a create whose probe timed out was committed");
+    let stored = !store.get_attrs("p").unwrap().is_empty();
+    (r, took, wrote, stored)
+}
+
+#[test]
+fn composed_child_and_request_deadline_probe_cases() {
+    crate::tests::test_support::run_cases!(
+        a_composed_child_creating_set_at_stops_at_its_wall,
+        a_composed_child_creating_set_subject_at_stops_at_its_wall,
+        a_set_at_probe_timeout_traps_before_the_wall,
+        a_set_subject_at_probe_timeout_traps_before_the_wall,
+        a_bound_set_subject_probe_timeout_traps_before_the_wall,
+        a_data_plane_create_ends_at_the_request_deadline_when_the_probe_outlives_it,
+    );
 }
 
 /// A request deadline far away, over ordinary rows: the create is admitted as before. Pinned.
@@ -851,6 +1072,6 @@ async fn a_data_plane_create_with_a_distant_request_deadline_is_unchanged() {
     let store: Arc<dyn Store> = Arc::new(FsStore::open(dir.path()).unwrap());
     seed_children(&*store, "p");
     let st = app(store, false);
-    let r = http(&st, "PUT", "/v1/p", "application/json", r#"{"k":"v"}"#, Some(Duration::from_secs(3600))).await;
+    let r = http(&st, "PUT", "/act/p", "application/json", r#"{"k":"v"}"#, Some(Duration::from_secs(3600))).await;
     assert_eq!(r.status, StatusCode::CREATED, "{}", r.text);
 }

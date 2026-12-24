@@ -60,7 +60,11 @@ impl GateState {
 
 impl Gate {
     const fn new(total: u32) -> Self {
-        Self { state: Mutex::new(GateState { free: total, next_ticket: 0, serving: 0, abandoned: Vec::new() }), cv: Condvar::new(), total }
+        Self {
+            state: Mutex::new(GateState { free: total, next_ticket: 0, serving: 0, abandoned: Vec::new() }),
+            cv: Condvar::new(),
+            total,
+        }
     }
 
     fn lock(&self) -> MutexGuard<'_, GateState> {
@@ -143,10 +147,7 @@ impl Budget {
 
     /// Count one raw connection against the units still unspent.
     fn spend_one(&mut self) {
-        assert!(
-            self.spent < self.held,
-            "this PG test opened more raw connections than it reserved units for"
-        );
+        assert!(self.spent < self.held, "this PG test opened more raw connections than it reserved units for");
         self.spent += 1;
     }
 }
@@ -276,7 +277,11 @@ pub(crate) fn connect_patient_with_bounds(url: &str, bounds: EventLogBounds) -> 
     connect_with_env_and_bounds(url, PATIENT_LIMITS, Some(bounds))
 }
 
-fn connect_with_env_and_bounds(url: &str, vars: &[(&str, &str)], bounds: Option<EventLogBounds>) -> io::Result<PgBackends> {
+fn connect_with_env_and_bounds(
+    url: &str,
+    vars: &[(&str, &str)],
+    bounds: Option<EventLogBounds>,
+) -> io::Result<PgBackends> {
     let budget = backend_budget();
     let env = allow_plaintext();
     let saved: Vec<_> = vars.iter().map(|(k, _)| (*k, std::env::var_os(k))).collect();
@@ -316,13 +321,84 @@ pub(crate) async fn raw_connect(url: &str) -> sqlx::Result<sqlx::PgConnection> {
     sqlx::PgConnection::connect(url).await
 }
 
+/// A scratch database name no other call in this process gets: the pid and the clock tell processes apart, and
+/// a process-wide counter tells apart two calls that read the clock in the same nanosecond (restactd#1930).
+/// `prefix` starts with a lowercase letter and holds only lowercase letters, digits and `_`, so the name needs
+/// no quoting.
+fn scratch_db_name(prefix: &str) -> String {
+    let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
+    scratch_db_name_at(prefix, nanos)
+}
+
+fn scratch_db_name_at(prefix: &str, nanos: u128) -> String {
+    static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    assert!(
+        prefix.bytes().next().is_some_and(|c| c.is_ascii_lowercase())
+            && prefix.bytes().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'_'),
+        "scratch database prefix {prefix:?} must start with a lowercase letter and hold only lowercase letters, digits and _"
+    );
+    let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let name = format!("{prefix}{}x{}x{seq}", std::process::id(), nanos % 10u128.pow(19));
+    // PostgreSQL cuts a longer name to 63 bytes with only a notice, and the counter is what it would cut.
+    assert!(name.len() <= 63, "scratch database name {name} is longer than PostgreSQL's 63-byte limit");
+    name
+}
+
+/// Create a fresh scratch database over `admin` and return its name. The only way test code creates a database
+/// (`tests/pg_test_isolation_guards.rs`), so every name comes from [`scratch_db_name`].
+pub(crate) async fn create_scratch_database(admin: &mut sqlx::PgConnection, prefix: &str) -> sqlx::Result<String> {
+    let name = scratch_db_name(prefix);
+    sqlx::query(sqlx::AssertSqlSafe(format!("CREATE DATABASE {name}"))).execute(&mut *admin).await?;
+    Ok(name)
+}
+
+/// A fresh scratch database on `url`'s server: its URL, and the guard that drops it. The admin connection comes
+/// from the thread's [`scope`]; `drop_unit` is one unit kept for the drop.
+pub(crate) async fn scratch_database(url: &str, prefix: &str, drop_unit: Budget) -> (String, DropScratch) {
+    let (base, query) = url.split_once('?').map_or((url, String::new()), |(a, b)| (a, format!("?{b}")));
+    let slash = base.rfind('/').expect("database url has a database name");
+    let mut admin = raw_connect(url).await.expect("admin connection");
+    let name = create_scratch_database(&mut admin, prefix).await.expect("create scratch database");
+    let scratch_url = format!("{}/{name}{query}", &base[..slash]);
+    (scratch_url, DropScratch { url: url.to_string(), name, unit: Some(drop_unit) })
+}
+
+/// Drops the scratch database when the test returns or panics, from its own thread and runtime so an
+/// unwinding test still cleans up.
+pub(crate) struct DropScratch {
+    url: String,
+    name: String,
+    /// Reserved with the test's other units, so the drop never waits on the gate while the test holds its share.
+    unit: Option<Budget>,
+}
+
+impl Drop for DropScratch {
+    fn drop(&mut self) {
+        let (url, name) = (self.url.clone(), self.name.clone());
+        let unit = self.unit.take();
+        let _ = std::thread::spawn(move || {
+            let Ok(rt) = tokio::runtime::Builder::new_current_thread().enable_all().build() else { return };
+            let _scope = unit.map(scope);
+            rt.block_on(async {
+                if let Ok(mut c) = raw_connect(&url).await {
+                    let _ = sqlx::query(sqlx::AssertSqlSafe(format!("DROP DATABASE IF EXISTS {name} WITH (FORCE)")))
+                        .execute(&mut c)
+                        .await;
+                }
+            });
+        })
+        .join();
+    }
+}
+
 /// The bare backend under a connected set, for a test that needs the pool.
 pub(crate) fn node_of(pg: &PgBackends) -> Arc<PgBackend> {
     pg.event_transport.backend().clone()
 }
 
-/// Delete the objects under `tag` and the exact paths `also` in one statement (a row at a time starves the
-/// tests waiting for connection units), crediting owners as `delete_attrs` does. Returns (deleted under `tag`, left under it).
+/// Delete the objects under `tag`, their replay-floor tombstones and the exact paths `also` in one statement
+/// (a row at a time starves the tests waiting for connection units), crediting owners as `delete_attrs` does.
+/// Returns (deleted under `tag`, left under it).
 pub(crate) fn remove_tagged(pg: &Arc<PgBackend>, tag: &str, also: &[String]) -> io::Result<(i64, i64)> {
     let pool = pg.pool();
     let (tag, also) = (tag.to_owned(), also.to_vec());
@@ -330,6 +406,7 @@ pub(crate) fn remove_tagged(pg: &Arc<PgBackend>, tag: &str, also: &[String]) -> 
         let io = |e: sqlx::Error| io::Error::other(e.to_string());
         let deleted: i64 = sqlx::query_scalar(
             "WITH gone AS (DELETE FROM object_attrs WHERE starts_with(object_path, $1) OR object_path = ANY($2) \
+             OR starts_with(object_path, '@replay-floor/' || $1) \
              RETURNING object_path, CASE WHEN jsonb_typeof(attrs->'$owner') = 'string' THEN attrs->>'$owner' END AS owner), \
              by_owner AS (SELECT owner, count(*) AS n FROM gone WHERE owner IS NOT NULL GROUP BY owner), \
              credit AS (UPDATE object_counts c SET n = GREATEST(c.n - b.n, 0) FROM by_owner b WHERE c.owner = b.owner RETURNING 1) \
@@ -341,11 +418,14 @@ pub(crate) fn remove_tagged(pg: &Arc<PgBackend>, tag: &str, also: &[String]) -> 
         .await
         .map_err(io)?;
         // Only the tag counts: a sibling test may write an `also` path again between the two statements.
-        let left: i64 = sqlx::query_scalar("SELECT count(*) FROM object_attrs WHERE starts_with(object_path, $1)")
-            .bind(&tag)
-            .fetch_one(&pool)
-            .await
-            .map_err(io)?;
+        let left: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM object_attrs \
+             WHERE starts_with(object_path, $1) OR starts_with(object_path, '@replay-floor/' || $1)",
+        )
+        .bind(&tag)
+        .fetch_one(&pool)
+        .await
+        .map_err(io)?;
         Ok((deleted, left))
     })
 }
@@ -358,6 +438,56 @@ pub(crate) fn scope_for(nodes: u32, lockers: u32) -> Scope {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn scratch_names_read_in_the_same_nanosecond_differ() {
+        let (a, b) = (scratch_db_name_at("t", 7), scratch_db_name_at("t", 7));
+        assert_ne!(a, b, "two names from one clock reading must differ");
+    }
+
+    #[test]
+    fn scratch_names_are_distinct_under_a_thread_burst() {
+        let start = Arc::new(std::sync::Barrier::new(16));
+        let names: Vec<String> = (0..16)
+            .map(|_| {
+                let start = start.clone();
+                std::thread::spawn(move || {
+                    start.wait();
+                    (0..500).map(|_| scratch_db_name("burst")).collect::<Vec<_>>()
+                })
+            })
+            .collect::<Vec<_>>()
+            .into_iter()
+            .flat_map(|h| h.join().unwrap())
+            .collect();
+        let distinct: std::collections::HashSet<&String> = names.iter().collect();
+        assert_eq!(distinct.len(), names.len());
+    }
+
+    #[test]
+    fn scratch_names_are_plain_identifiers_within_the_postgres_limit() {
+        let n = scratch_db_name_at("rprace", u128::from(u64::MAX));
+        assert!(n.len() <= 63, "{n} is longer than PostgreSQL's 63-byte identifier limit");
+        assert!(n.bytes().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'_'), "{n}");
+    }
+
+    #[test]
+    #[should_panic(expected = "scratch database prefix")]
+    fn a_scratch_prefix_that_needs_quoting_is_refused() {
+        let _ = scratch_db_name("Bad-Name");
+    }
+
+    #[test]
+    #[should_panic(expected = "scratch database prefix")]
+    fn a_scratch_prefix_starting_with_a_digit_is_refused() {
+        let _ = scratch_db_name("1x");
+    }
+
+    #[test]
+    #[should_panic(expected = "63-byte limit")]
+    fn a_scratch_name_past_the_postgres_limit_is_refused() {
+        let _ = scratch_db_name("a_prefix_long_enough_to_push_the_name_past_63");
+    }
 
     #[test]
     #[should_panic(expected = "whole budget")]
@@ -403,7 +533,10 @@ mod tests {
     #[test]
     fn a_backend_holds_its_units() {
         let Some(url) = std::env::var("RESTACT_DATABASE_URL").ok().filter(|s| !s.is_empty()) else {
-            assert!(std::env::var("RESTACT_TEST_REQUIRE_PG").is_err(), "RESTACT_TEST_REQUIRE_PG is set but RESTACT_DATABASE_URL is not");
+            assert!(
+                std::env::var("RESTACT_TEST_REQUIRE_PG").is_err(),
+                "RESTACT_TEST_REQUIRE_PG is set but RESTACT_DATABASE_URL is not"
+            );
             eprintln!("SKIP a_backend_holds_its_units: RESTACT_DATABASE_URL unset");
             return;
         };

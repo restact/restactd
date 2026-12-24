@@ -14,8 +14,8 @@ use std::sync::Arc;
 use axum::http::StatusCode;
 use serde_json::json;
 
-use crate::tests::anchored_definitions_tests::{raw, R};
 use crate::app_state::AppState;
+use crate::tests::anchored_definitions_tests::{raw, R};
 use crate::tests::grants_tests::{backends, state_on, token};
 use crate::wasm_exec::is_addressable_object_path;
 
@@ -89,7 +89,11 @@ fn assert_cap_refusal(n: &str, what: &str, r: &R) {
 /// The state of `state_on` plus its executor, whose bus carries the lifecycle events.
 fn state_and_exec(store: Arc<dyn crate::store::Store>) -> (Arc<AppState>, Arc<crate::wasm_exec::WasmtimeExecutor>) {
     let exec = Arc::new(crate::wasm_exec::WasmtimeExecutor::new(store.clone()).expect("executor"));
-    let st = crate::tests::http_tests::mk_state(exec.clone(), Some(crate::tests::grants_tests::SECRET.to_vec()), Default::default());
+    let st = crate::tests::http_tests::mk_state(
+        exec.clone(),
+        Some(crate::tests::grants_tests::SECRET.to_vec()),
+        Default::default(),
+    );
     let mut st = Arc::try_unwrap(st).unwrap_or_else(|_| panic!("state already shared"));
     st.store = store;
     (Arc::new(st), exec)
@@ -119,35 +123,39 @@ async fn a_path_over_the_cap_is_refused_for_every_data_plane_method() {
             ("PATCH", json, r#"{"k":"new"}"#),
             ("DELETE", None, ""),
         ] {
-            let r = raw(&st, method, &format!("/v1/{long}"), Some(&tok), ctype, body).await;
+            let r = raw(&st, method, &format!("/act/{long}"), Some(&tok), ctype, body).await;
             assert_cap_refusal(n, &format!("{method} at {} bytes", long.len()), &r);
             assert!(!r.text.contains("secretval"), "[{n}] {method}: leaked stored data");
         }
         // A refused DELETE publishes no lifecycle event (no spurious onDelete per attempt).
         let (replay, _rx) = exec.event_bus().subscribe(&long, 0);
-        assert!(replay.is_empty(), "[{n}] a refused request published events: {:?}", replay.iter().map(|e| e.name.clone()).collect::<Vec<_>>());
+        assert!(
+            replay.is_empty(),
+            "[{n}] a refused request published events: {:?}",
+            replay.iter().map(|e| e.name.clone()).collect::<Vec<_>>()
+        );
         let after = st.store.get_attrs(&long).expect("attrs");
         assert_eq!(after.get("k").and_then(|v| v.as_str()), Some("secretval"), "[{n}] the seeded row is untouched");
         st.store.delete_attrs(&long).ok();
 
         // A fresh PUT stores nothing.
         let fresh = path_of(&format!("{t}f"), CAP + 1);
-        let r = raw(&st, "PUT", &format!("/v1/{fresh}"), Some(&tok), json, r#"{"k":"new"}"#).await;
+        let r = raw(&st, "PUT", &format!("/act/{fresh}"), Some(&tok), json, r#"{"k":"new"}"#).await;
         assert_cap_refusal(n, "fresh PUT", &r);
         assert!(!exists(&st, &fresh), "[{n}] nothing stored");
 
         // Far over the cap, and as a binary PUT.
         let huge = path_of(&format!("{t}h"), 4 * CAP);
-        let r = raw(&st, "PUT", &format!("/v1/{huge}"), Some(&tok), json, r#"{"k":"new"}"#).await;
+        let r = raw(&st, "PUT", &format!("/act/{huge}"), Some(&tok), json, r#"{"k":"new"}"#).await;
         assert_cap_refusal(n, "PUT at 4096 bytes", &r);
-        let r = raw(&st, "PUT", &format!("/v1/{fresh}"), Some(&tok), Some("image/png"), "bytes").await;
+        let r = raw(&st, "PUT", &format!("/act/{fresh}"), Some(&tok), Some("image/png"), "bytes").await;
         assert_cap_refusal(n, "binary PUT", &r);
 
         // Control: the same shape one byte under the refusal is served.
         let ok = path_of(&format!("{t}ok"), CAP);
-        let r = raw(&st, "PUT", &format!("/v1/{ok}"), Some(&tok), json, r#"{"k":"v"}"#).await;
+        let r = raw(&st, "PUT", &format!("/act/{ok}"), Some(&tok), json, r#"{"k":"v"}"#).await;
         assert_eq!(r.status, StatusCode::CREATED, "[{n}] control PUT at the cap: {}", r.text);
-        let r = raw(&st, "GET", &format!("/v1/{ok}"), Some(&tok), None, "").await;
+        let r = raw(&st, "GET", &format!("/act/{ok}"), Some(&tok), None, "").await;
         assert_eq!(r.status, StatusCode::OK, "[{n}] control GET at the cap: {}", r.text);
     }
 }
@@ -160,11 +168,11 @@ async fn a_multibyte_path_is_capped_in_bytes_over_http() {
         let st = state_on(b.store.clone());
         let tok = token("alice");
         let seg = "%C3%A9".repeat(100);
-        let uri = format!("/v1/{}/{seg}/{seg}/{seg}/{seg}/{seg}/{seg}", tag());
+        let uri = format!("/act/{}/{seg}/{seg}/{seg}/{seg}/{seg}/{seg}", tag());
         let r = raw(&st, "PUT", &uri, Some(&tok), Some("application/json"), r#"{"k":"v"}"#).await;
         assert_cap_refusal(n, "PUT of 600 two-byte characters", &r);
         // 4 segments of 100 two-byte characters are 800 bytes, plus the tag and separators: under the cap.
-        let ok = format!("/v1/{}/{seg}/{seg}/{seg}/{seg}", tag());
+        let ok = format!("/act/{}/{seg}/{seg}/{seg}/{seg}", tag());
         let r = raw(&st, "PUT", &ok, Some(&tok), Some("application/json"), r#"{"k":"v"}"#).await;
         assert_eq!(r.status, StatusCode::CREATED, "[{n}] control under the cap: {}", r.text);
     }
@@ -183,7 +191,7 @@ async fn a_path_of_exactly_the_cap_lives_a_full_life_on_every_store() {
         for (kind, first, second) in [("plain", r#"{"k":"1"}"#, r#"{"k":"2"}"#), ("anchor", anchor, r#"{"k":"2"}"#)] {
             for len in [CAP, 1000, 80] {
                 let path = path_of(&format!("{t}{kind}"), len);
-                let uri = format!("/v1/{path}");
+                let uri = format!("/act/{path}");
                 let what = format!("{kind} at {len} bytes");
                 let r = raw(&st, "PUT", &uri, Some(&tok), json, first).await;
                 assert_eq!(r.status, StatusCode::CREATED, "[{n}] create {what}: {}", r.text);
@@ -224,7 +232,7 @@ async fn deploy_probe(st: &Arc<AppState>, wasm: &[u8], t: &str) {
     let q = format!("verb={t}/{{id}}:run&kind=action&exec=public&wall_ms=30000&object=allow");
     let req = axum::http::Request::builder()
         .method("POST")
-        .uri(format!("/v1/modules?{q}"))
+        .uri(format!("/act/modules?{q}"))
         .header(axum::http::header::AUTHORIZATION, format!("Bearer {}", token("alice")))
         .header(axum::http::header::CONTENT_TYPE, "application/wasm")
         .body(axum::body::Body::from(wasm.to_vec()))
@@ -237,7 +245,7 @@ async fn deploy_probe(st: &Arc<AppState>, wasm: &[u8], t: &str) {
 }
 
 async fn run_probe(st: &Arc<AppState>, route_obj: &str, script: &str) -> R {
-    raw(st, "POST", &format!("/v1/{route_obj}:run"), Some(&token("alice")), Some("text/plain"), script).await
+    raw(st, "POST", &format!("/act/{route_obj}:run"), Some(&token("alice")), Some("text/plain"), script).await
 }
 
 /// A `:verb` route whose object part is over the cap is refused before the verb runs; at the cap it runs.
@@ -274,7 +282,9 @@ async fn the_verb_tier_refuses_a_path_over_the_cap() {
         let t = tag();
         deploy_probe(&st, &wasm, &t).await;
         let home = format!("{t}/home");
-        let r = raw(&st, "PUT", &format!("/v1/{home}"), Some(&token("alice")), Some("application/json"), r#"{"k":"1"}"#).await;
+        let r =
+            raw(&st, "PUT", &format!("/act/{home}"), Some(&token("alice")), Some("application/json"), r#"{"k":"1"}"#)
+                .await;
         assert_eq!(r.status, StatusCode::CREATED, "[{n}] seed home: {}", r.text);
 
         let over = path_of(&format!("{t}o"), CAP + 1);

@@ -81,6 +81,8 @@ where structured):
 | `pathPrefixes` | no | JSON-encoded array of URL path prefixes (each beginning with `/`). When present, a request path not under one of them is refused. Absent = any path on the destination. |
 | `limits` | no | JSON-encoded `{"maxRequestBytes", "maxResponseBytes", "timeoutMs"}`, decimal strings. Each is **clamped to the host ceiling**, never raised past it (the ADR-0071 clamp posture). Absent members take the host ceilings. |
 
+Absent means that the member has no value: the record does not store it, and no inherited value or declared default applies to it. A call is refused `egress-connector-invalid` when a member the host needs has a value the caller may not read, whether the record stores it, an ancestor holds it or it is the declared default. The host never passes over such a value for a farther one or for the default. The answer does not name the member.
+
 Every other member is the embedder's (the companion [ADR-0095] adds `kind`, `purity`, `meterTier`,
 `budget`; an embedder may add its own). The host ignores members it does not read and never
 validates them. A connector whose required members are absent or malformed is **refused with the

@@ -19,8 +19,8 @@
 //! vacuously. The hooks and verbs are JavaScript, so the js-runner artifact is required: a test
 //! skips with a note when it is absent, and panics when `RESTACT_REQUIRE_JS=1`.
 
-use std::sync::atomic::{AtomicI64, Ordering};
 use crate::store::AttrsExt;
+use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::Arc;
 
 use axum::body::Body;
@@ -29,9 +29,9 @@ use serde_json::{json, Value};
 use tower::ServiceExt;
 
 use crate::app_state::AppState;
+use crate::store::{MemStore, Store};
 use crate::tests::grants_tests::{backends, state_on, token, uniq, SECRET};
 use crate::tests::http_tests::{with_reown_policy, with_secrets};
-use crate::store::{MemStore, Store};
 
 const RUNNER_REL: &str = "../examples/js-runner/target/wasm32-wasip2/release/js_runner.wasm";
 
@@ -179,14 +179,14 @@ impl Fx {
     }
 
     async fn put_obj(&self, who: &str, path: &str) -> StatusCode {
-        raw(&self.st, "PUT", &format!("/v1/{path}"), Some(self.tok(who)), Some("application/json"), r#"{"k":"v"}"#)
+        raw(&self.st, "PUT", &format!("/act/{path}"), Some(self.tok(who)), Some("application/json"), r#"{"k":"v"}"#)
             .await
             .status
     }
 
     async fn deploy(&self, who: &str, route: &str, src: &str, extra: &str) -> Resp {
         let q = format!("verb={route}&kind=action&object=allow&lang=text/javascript&wall_ms=30000{extra}");
-        raw(&self.st, "POST", &format!("/v1/modules?{q}"), Some(self.tok(who)), Some("text/javascript"), src).await
+        raw(&self.st, "POST", &format!("/act/modules?{q}"), Some(self.tok(who)), Some("text/javascript"), src).await
     }
 
     async fn deploy_ok(&self, who: &str, route: &str, src: &str, extra: &str) {
@@ -238,13 +238,13 @@ impl Fx {
     }
 
     async fn meta(&self, who: &str, route: &str) -> Value {
-        let r = raw(&self.st, "GET", &format!("/v1/{}/meta", enc(route)), Some(self.tok(who)), None, "").await;
+        let r = raw(&self.st, "GET", &format!("/act/{}/meta", enc(route)), Some(self.tok(who)), None, "").await;
         assert_eq!(r.status, StatusCode::OK, "meta {route} as {who}: {}", r.text);
         r.json
     }
 
     async fn policy(&self, who: &str, route: &str) -> Value {
-        let r = raw(&self.st, "GET", &format!("/v1/{}/policy", enc(route)), Some(self.tok(who)), None, "").await;
+        let r = raw(&self.st, "GET", &format!("/act/{}/policy", enc(route)), Some(self.tok(who)), None, "").await;
         assert_eq!(r.status, StatusCode::OK, "policy {route} as {who}: {}", r.text);
         r.json
     }
@@ -275,7 +275,7 @@ impl Fx {
     /// the subject it reads, which is `pw(owner, who)`, so the owner is part of the answer.
     async fn fired(&self, owner: &str, who: &str, label: &str, object: &str) -> bool {
         let name = sanitize(&self.pw(owner, who));
-        let r = raw(&self.st, "GET", &format!("/v1/mk{}s{name}/hits", self.tag), Some(self.tok(who)), None, "").await;
+        let r = raw(&self.st, "GET", &format!("/act/mk{}s{name}/hits", self.tag), Some(self.tok(who)), None, "").await;
         r.text.contains(&format!("\"{label}_{}\"", sanitize(object)))
     }
 
@@ -292,14 +292,15 @@ impl Fx {
     /// The `elev` probe's `subj` is neither bob's real name nor what the elevated frame sees as bob; a substring
     /// check would not do, since a pairwise subject is a random token that can hold "bob".
     fn assert_not_run_as_bob(&self, text: &str, ctx: &str) {
-        let v: Value = serde_json::from_str(text).unwrap_or_else(|e| panic!("{ctx}: the probe answers JSON ({e}): {text}"));
+        let v: Value =
+            serde_json::from_str(text).unwrap_or_else(|e| panic!("{ctx}: the probe answers JSON ({e}): {text}"));
         let subj = v["subj"].as_str().unwrap_or_else(|| panic!("{ctx}: the probe names a subject: {text}"));
         assert_ne!(subj, "bob", "{ctx}: an invoke does not run as bob: {text}");
         assert_ne!(subj, self.pw("bob", "bob"), "{ctx}: an invoke does not run as bob: {text}");
     }
 
     async fn invoke(&self, who: &str, route: &str) -> Resp {
-        raw(&self.st, "POST", &format!("/v1/{}", enc(route)), Some(self.tok(who)), None, "").await
+        raw(&self.st, "POST", &format!("/act/{}", enc(route)), Some(self.tok(who)), None, "").await
     }
 }
 
@@ -345,7 +346,6 @@ fn valid_body(path: &str) -> Value {
 }
 
 // 1
-#[tokio::test]
 async fn reown_off_is_404_including_options() {
     for b in backends() {
         let n = b.name;
@@ -354,14 +354,30 @@ async fn reown_off_is_404_including_options() {
         // The control: with the route on, the same call is served (a precondition false without
         // the feature, so the 404s below cannot pass vacuously).
         let on = gate_state(b.store.clone(), true);
-        let r = raw(&on, "POST", "/admin/reown", Some(&token("op")), Some("application/json"), &valid_body(&path).to_string()).await;
+        let r = raw(
+            &on,
+            "POST",
+            "/admin/reown",
+            Some(&token("op")),
+            Some("application/json"),
+            &valid_body(&path).to_string(),
+        )
+        .await;
         assert_eq!(r.status, StatusCode::OK, "[{n}] control: the operator's dry run when the route is on: {}", r.text);
         let o = raw(&on, "OPTIONS", "/admin/reown", None, None, "").await;
         assert_ne!(o.status, StatusCode::NOT_FOUND, "[{n}] control: OPTIONS is served when the route is on");
 
         let off = gate_state(b.store.clone(), false);
         for (who, tok) in [("operator", Some(token("op"))), ("anonymous", None)] {
-            let r = raw(&off, "POST", "/admin/reown", tok.as_deref(), Some("application/json"), &valid_body(&path).to_string()).await;
+            let r = raw(
+                &off,
+                "POST",
+                "/admin/reown",
+                tok.as_deref(),
+                Some("application/json"),
+                &valid_body(&path).to_string(),
+            )
+            .await;
             assert_eq!(r.status, StatusCode::NOT_FOUND, "[{n}] off: POST as {who}: {}", r.text);
         }
         let o = raw(&off, "OPTIONS", "/admin/reown", None, None, "").await;
@@ -372,7 +388,6 @@ async fn reown_off_is_404_including_options() {
 }
 
 // 2
-#[tokio::test]
 async fn reown_on_advertises_the_token() {
     for b in backends() {
         let st = gate_state(b.store.clone(), true);
@@ -383,61 +398,107 @@ async fn reown_on_advertises_the_token() {
 }
 
 // 3
-#[tokio::test]
 async fn reown_invalid_credential_is_401() {
     for b in backends() {
         let st = gate_state(b.store.clone(), true);
-        let r = raw(&st, "POST", "/admin/reown", Some("not.a.jwt"), Some("application/json"), &valid_body("ws/x").to_string()).await;
+        let r = raw(
+            &st,
+            "POST",
+            "/admin/reown",
+            Some("not.a.jwt"),
+            Some("application/json"),
+            &valid_body("ws/x").to_string(),
+        )
+        .await;
         assert_eq!(r.status, StatusCode::UNAUTHORIZED, "[{}] {}", b.name, r.text);
     }
 }
 
 // 4
-#[tokio::test]
 async fn reown_anonymous_is_401() {
     for b in backends() {
         let st = gate_state(b.store.clone(), true);
         let r = raw(&st, "POST", "/admin/reown", None, Some("application/json"), &valid_body("ws/x").to_string()).await;
-        assert_eq!(r.status, StatusCode::UNAUTHORIZED, "[{}] auth is configured, so no credential is 401: {}", b.name, r.text);
+        assert_eq!(
+            r.status,
+            StatusCode::UNAUTHORIZED,
+            "[{}] auth is configured, so no credential is 401: {}",
+            b.name,
+            r.text
+        );
     }
 }
 
+#[test]
+fn reown_off_including_advertises_credential_401_cases() {
+    crate::tests::test_support::run_isolated_async_cases!(
+        unpaused;
+        reown_off_is_404_including_options,
+        reown_on_advertises_the_token,
+        reown_invalid_credential_is_401,
+        reown_anonymous_is_401,
+    );
+}
+
 // 5
-#[tokio::test]
 async fn reown_sub_token_is_403() {
     for b in backends() {
         let st = gate_state(b.store.clone(), true);
+        let ws = format!("ws{}", new_tag());
         // Even the operator's own path-scoped sub-token (ADR-0092 D4) is refused on admin routes.
-        let mk = raw(&st, "PUT", "/v1/ws/1", Some(&token("op")), Some("application/json"), r#"{"k":"v"}"#).await;
+        let mk = raw(&st, "PUT", &format!("/act/{ws}/1"), Some(&token("op")), Some("application/json"), r#"{"k":"v"}"#)
+            .await;
         assert_eq!(mk.status, StatusCode::CREATED, "[{}] the operator owns ws/1: {}", b.name, mk.text);
-        let mint = raw(&st, "POST", "/v1/tokens/sub", Some(&token("op")), Some("application/json"), r#"{"prefix":"ws/1"}"#).await;
+        let mint = raw(
+            &st,
+            "POST",
+            "/act/tokens/sub",
+            Some(&token("op")),
+            Some("application/json"),
+            &format!(r#"{{"prefix":"{ws}/1"}}"#),
+        )
+        .await;
         assert_eq!(mint.status, StatusCode::OK, "[{}] mint the sub-token: {}", b.name, mint.text);
         let sub = mint.json["token"].as_str().expect("token").to_string();
-        let r = raw(&st, "POST", "/admin/reown", Some(&sub), Some("application/json"), &valid_body("ws/1/a").to_string()).await;
+        let r = raw(
+            &st,
+            "POST",
+            "/admin/reown",
+            Some(&sub),
+            Some("application/json"),
+            &valid_body(&format!("{ws}/1/a")).to_string(),
+        )
+        .await;
         assert_eq!(r.status, StatusCode::FORBIDDEN, "[{}] {}", b.name, r.text);
     }
 }
 
 // 6
-#[tokio::test]
 async fn reown_non_operator_is_403() {
     for b in backends() {
         let st = gate_state(b.store.clone(), true);
-        let r = raw(&st, "POST", "/admin/reown", Some(&token("alice")), Some("application/json"), &valid_body("ws/x").to_string()).await;
+        let r = raw(
+            &st,
+            "POST",
+            "/admin/reown",
+            Some(&token("alice")),
+            Some("application/json"),
+            &valid_body("ws/x").to_string(),
+        )
+        .await;
         assert_eq!(r.status, StatusCode::FORBIDDEN, "[{}] {}", b.name, r.text);
         assert_eq!(code_of(&r), "forbidden", "[{}] {}", b.name, r.text);
     }
 }
 
 // 7
-#[test]
 fn parse_reown_matchers_accepts_sub_only() {
-    let subs = crate::policy::parse_reown_matchers(Some("sub:op1, sub:op2"), true).expect("two sub: matchers are accepted");
+    let subs =
+        crate::policy::parse_reown_matchers(Some("sub:op1, sub:op2"), true).expect("two sub: matchers are accepted");
     assert_eq!(crate::policy::render_subjects(&subs), vec!["sub:op1".to_string(), "sub:op2".to_string()]);
 }
 
 // 8
-#[test]
 fn parse_reown_matchers_refuses_each_non_sub_token() {
     // (value, the offending token the error must name)
     for (raw_value, offender) in [
@@ -459,11 +520,11 @@ fn parse_reown_matchers_refuses_each_non_sub_token() {
 }
 
 // 9
-#[test]
 fn parse_reown_matchers_refuses_anonymous_and_authless() {
     let e = crate::policy::parse_reown_matchers(Some("sub:anonymous"), true).expect_err("sub:anonymous is refused");
     assert!(e.contains("anonymous"), "must name sub:anonymous, got {e:?}");
-    let e = crate::policy::parse_reown_matchers(Some("sub:op,sub:anonymous"), true).expect_err("anonymous anywhere in the list");
+    let e = crate::policy::parse_reown_matchers(Some("sub:op,sub:anonymous"), true)
+        .expect_err("anonymous anywhere in the list");
     assert!(e.contains("anonymous"), "must name sub:anonymous, got {e:?}");
     let e = crate::policy::parse_reown_matchers(Some("sub:op"), false).expect_err("an open host has one identity");
     assert!(e.contains("authentication"), "must name the missing authentication, got {e:?}");
@@ -473,10 +534,18 @@ fn parse_reown_matchers_refuses_anonymous_and_authless() {
     assert!(crate::policy::parse_reown_matchers(Some(""), true).is_err(), "empty leaves the route off");
 }
 
+#[test]
+fn parse_reown_matchers_accepts_refuses_anonymous_cases() {
+    crate::tests::test_support::run_cases!(
+        parse_reown_matchers_accepts_sub_only,
+        parse_reown_matchers_refuses_each_non_sub_token,
+        parse_reown_matchers_refuses_anonymous_and_authless,
+    );
+}
+
 // ---- the body ---------------------------------------------------------------------------
 
 // 10
-#[tokio::test]
 async fn reown_body_refusals_are_400_and_change_nothing() {
     each_backend!(fx, {
         fx.seed().await;
@@ -522,8 +591,20 @@ async fn reown_body_refusals_are_400_and_change_nothing() {
             ("body is an array".into(), json!([])),
         ];
         for p in [
-            "/ws", "/v1/ws", "v1/ws", "ws:v", "ws/acme:v", "@x", "ws/@x", "ws/../x", "ws//x", "ws/", "tokens/grants",
-            "tokens/grants/g1", "tokens/exchange", "tokens/exchange/x",
+            "/ws",
+            "/act/ws",
+            "act/ws",
+            "ws:v",
+            "ws/acme:v",
+            "@x",
+            "ws/@x",
+            "ws/../x",
+            "ws//x",
+            "ws/",
+            "tokens/grants",
+            "tokens/grants/g1",
+            "tokens/exchange",
+            "tokens/exchange/x",
         ] {
             rows.push((format!("path {p:?}"), with("path", json!(p))));
         }
@@ -548,12 +629,11 @@ async fn reown_body_refusals_are_400_and_change_nothing() {
         assert_eq!(fx.verb_owner("bob", &fx.hook()).await, "bob");
         let m = fx.meta("bob", &fx.elev()).await;
         assert_eq!(m["verb"]["runsAs"], json!("owner"), "still elevated: {m}");
-        assert!(fx.meta("bob", &fx.hook()).await["verb"].get("paused").is_none(), "still unpaused");
+        assert!(fx.meta("bob", &fx.hook()).await.get("paused").is_none(), "still unpaused");
     });
 }
 
 // 11
-#[tokio::test]
 async fn reown_from_anonymous_is_allowed() {
     for b in backends() {
         let tag = new_tag();
@@ -564,7 +644,7 @@ async fn reown_from_anonymous_is_allowed() {
         let mut st = Arc::try_unwrap(st).unwrap_or_else(|_| panic!("state already shared"));
         st.store = b.store.clone();
         let anon = Arc::new(st);
-        let r = raw(&anon, "PUT", &format!("/v1/{path}"), None, Some("application/json"), r#"{"k":"v"}"#).await;
+        let r = raw(&anon, "PUT", &format!("/act/{path}"), None, Some("application/json"), r#"{"k":"v"}"#).await;
         assert_eq!(r.status, StatusCode::CREATED, "[{}] anonymous create: {}", b.name, r.text);
 
         // The same store, now behind an auth-on host.
@@ -573,15 +653,25 @@ async fn reown_from_anonymous_is_allowed() {
         let r = raw(&st, "POST", "/admin/reown", Some(&token("op")), Some("application/json"), &body.to_string()).await;
         assert_eq!(r.status, StatusCode::OK, "[{}] {}", b.name, r.text);
         assert_eq!(r.json["objects"], json!(1), "[{}] {}", b.name, r.text);
-        let got = raw(&st, "GET", &format!("/v1/{path}?meta=policy"), Some(&token("alice")), None, "").await;
+        let got = raw(&st, "GET", &format!("/act/{path}?meta=policy"), Some(&token("alice")), None, "").await;
         assert_eq!(got.json["owner"], json!("alice"), "[{}] the anonymous object is now alice's: {}", b.name, got.text);
     }
+}
+
+#[test]
+fn reown_sub_token_operator_refusals_anonymous_cases() {
+    crate::tests::test_support::run_isolated_async_cases!(
+        unpaused;
+        reown_sub_token_is_403,
+        reown_non_operator_is_403,
+        reown_body_refusals_are_400_and_change_nothing,
+        reown_from_anonymous_is_allowed,
+    );
 }
 
 // ---- selection --------------------------------------------------------------------------
 
 // 12
-#[tokio::test]
 async fn reown_exact_path_moves_object_and_verbs_on_it() {
     each_backend!(fx, {
         fx.seed().await;
@@ -606,7 +696,6 @@ async fn reown_exact_path_moves_object_and_verbs_on_it() {
 }
 
 // 13
-#[tokio::test]
 async fn reown_subtree_moves_descendants_and_pattern_routes() {
     each_backend!(fx, {
         fx.seed().await;
@@ -624,7 +713,6 @@ async fn reown_subtree_moves_descendants_and_pattern_routes() {
 }
 
 // 14
-#[tokio::test]
 async fn reown_leaves_other_owners_untouched_and_unreported() {
     each_backend!(fx, {
         fx.seed().await;
@@ -639,7 +727,6 @@ async fn reown_leaves_other_owners_untouched_and_unreported() {
 }
 
 // 15
-#[tokio::test]
 async fn reown_never_selects_native_verbs() {
     for b in backends() {
         let n = b.name;
@@ -665,24 +752,40 @@ async fn reown_never_selects_native_verbs() {
         let mut st = Arc::try_unwrap(st).unwrap_or_else(|_| panic!("state already shared"));
         st.store = b.store.clone();
         let st = with_reown_policy(Arc::new(st), &["sub:op"]);
-        let put = raw(&st, "PUT", &format!("/v1/{acme}"), Some(&token("bob")), Some("application/json"), r#"{"k":"v"}"#).await;
+        let put =
+            raw(&st, "PUT", &format!("/act/{acme}"), Some(&token("bob")), Some("application/json"), r#"{"k":"v"}"#)
+                .await;
         assert_eq!(put.status, StatusCode::CREATED, "[{n}] {}", put.text);
-        let before = raw(&st, "GET", &format!("/v1/{route}/policy"), Some(&token("bob")), None, "").await;
+        let before = raw(&st, "GET", &format!("/act/{route}/policy"), Some(&token("bob")), None, "").await;
         assert_eq!(before.json["owner"], json!("bob"), "[{n}] precondition: the native is bob's: {}", before.text);
 
         let body = json!({"from": "bob", "to": "alice", "path": acme, "subtree": true});
         let r = raw(&st, "POST", "/admin/reown", Some(&token("op")), Some("application/json"), &body.to_string()).await;
         assert_eq!(r.status, StatusCode::OK, "[{n}] {}", r.text);
         assert_eq!(r.json["objects"], json!(1), "[{n}] the object moved: {}", r.text);
-        assert!(!r.text.contains(":nat"), "[{n}] a native verb is not a stored deployment, so never reported: {}", r.text);
-        let after = raw(&st, "GET", &format!("/v1/{route}/policy"), Some(&token("bob")), None, "").await;
+        assert!(
+            !r.text.contains(":nat"),
+            "[{n}] a native verb is not a stored deployment, so never reported: {}",
+            r.text
+        );
+        let after = raw(&st, "GET", &format!("/act/{route}/policy"), Some(&token("bob")), None, "").await;
         assert_eq!(after.json["owner"], json!("bob"), "[{n}] and its policy is unchanged: {}", after.text);
         assert_eq!(after.json, before.json, "[{n}] byte for byte");
     }
 }
 
+#[test]
+fn reown_exact_path_moves_other_selects_cases() {
+    crate::tests::test_support::run_isolated_async_cases!(
+        unpaused;
+        reown_exact_path_moves_object_and_verbs_on_it,
+        reown_subtree_moves_descendants_and_pattern_routes,
+        reown_leaves_other_owners_untouched_and_unreported,
+        reown_never_selects_native_verbs,
+    );
+}
+
 // 16
-#[tokio::test]
 async fn reown_skips_and_counts_secret_slots() {
     let tag = new_tag();
     let ws = format!("ws/s{tag}");
@@ -698,11 +801,15 @@ async fn reown_skips_and_counts_secret_slots() {
     let st = with_secrets(Arc::new(st), "ws/{ws}/secrets/{name}", Arc::new(backend));
     let st = with_reown_policy(st, &["sub:op"]);
 
-    let put = raw(&st, "PUT", &format!("/v1/{ws}"), Some(&token("bob")), Some("application/json"), r#"{"k":"v"}"#).await;
+    let put =
+        raw(&st, "PUT", &format!("/act/{ws}"), Some(&token("bob")), Some("application/json"), r#"{"k":"v"}"#).await;
     assert_eq!(put.status, StatusCode::CREATED, "{}", put.text);
     // Bob's value-less slot under the mount, written as the store holds it.
     let attrs: crate::store::Attrs =
-        [("$owner".to_string(), "bob".to_string()), ("version".to_string(), "0".to_string())].into_iter().map(|(k, v)| (k, serde_json::Value::from(v))).collect();
+        [("$owner".to_string(), "bob".to_string()), ("version".to_string(), "0".to_string())]
+            .into_iter()
+            .map(|(k, v)| (k, serde_json::Value::from(v)))
+            .collect();
     store.put_attrs(&slot, &attrs).expect("seed the slot");
 
     let body = json!({"from": "bob", "to": "alice", "path": ws, "subtree": true});
@@ -719,7 +826,6 @@ async fn reown_skips_and_counts_secret_slots() {
 // ---- per-verb effects -------------------------------------------------------------------
 
 // 17
-#[tokio::test]
 async fn reown_clears_runs_as_and_invoker_grant() {
     each_backend!(fx, {
         fx.seed().await;
@@ -729,8 +835,16 @@ async fn reown_clears_runs_as_and_invoker_grant() {
         assert_eq!(m["verb"]["invoker"], json!(true), "{m}");
         let r = fx.invoke("carol", &fx.elev()).await;
         let (bob_in_bobs, carol_in_bobs) = (fx.pw("bob", "bob"), fx.pw("bob", "carol"));
-        assert!(r.text.contains(&format!("\"subj\":\"{bob_in_bobs}\"")), "control: the elevated frame acts as bob: {}", r.text);
-        assert!(r.text.contains(&format!("\"inv\":\"{carol_in_bobs}\"")), "control: the grant exposes the originator: {}", r.text);
+        assert!(
+            r.text.contains(&format!("\"subj\":\"{bob_in_bobs}\"")),
+            "control: the elevated frame acts as bob: {}",
+            r.text
+        );
+        assert!(
+            r.text.contains(&format!("\"inv\":\"{carol_in_bobs}\"")),
+            "control: the grant exposes the originator: {}",
+            r.text
+        );
 
         let resp = fx.op_ok(&fx.acme, false).await;
         let e = entry(&resp, &fx.elev());
@@ -747,13 +861,20 @@ async fn reown_clears_runs_as_and_invoker_grant() {
         assert!(m["verb"].get("invoker").is_none(), "no invoker grant after the move: {m}");
         let r = fx.invoke("carol", &fx.elev()).await;
         assert_eq!(r.status, StatusCode::OK, "{}", r.text);
-        assert!(r.text.contains(&format!("\"subj\":\"{}\"", fx.pw("alice", "carol"))), "now it runs as its caller: {}", r.text);
-        assert!(!r.text.contains(&bob_in_bobs) && !r.text.contains(&fx.pw("alice", "alice")), "as neither owner: {}", r.text);
+        assert!(
+            r.text.contains(&format!("\"subj\":\"{}\"", fx.pw("alice", "carol"))),
+            "now it runs as its caller: {}",
+            r.text
+        );
+        assert!(
+            !r.text.contains(&bob_in_bobs) && !r.text.contains(&fx.pw("alice", "alice")),
+            "as neither owner: {}",
+            r.text
+        );
     });
 }
 
 // 18
-#[tokio::test]
 async fn reown_pauses_a_moved_hook() {
     each_backend!(fx, {
         fx.seed().await;
@@ -767,7 +888,8 @@ async fn reown_pauses_a_moved_hook() {
         assert_eq!(e["paused"], json!(true), "{e}");
         assert_eq!(e["runsAsCleared"], json!(false), "{e}");
         let m = fx.meta("alice", &fx.hook()).await;
-        assert_eq!(m["verb"]["paused"], json!(true), "{m}");
+        assert_eq!(m["paused"], json!(true), "{m}");
+        assert!(m["verb"].get("paused").is_none(), "paused is not in verb: {m}");
         let n1 = format!("{}/n1", fx.acme);
         fx.create(&n1).await;
         assert!(!fx.fired_under_any_owner("bob", "h", &n1).await, "the paused hook must not fire as bob");
@@ -776,7 +898,6 @@ async fn reown_pauses_a_moved_hook() {
 }
 
 // 19
-#[tokio::test]
 async fn reown_keeps_actions_deployed_by_and_history() {
     each_backend!(fx, {
         fx.seed().await;
@@ -787,13 +908,17 @@ async fn reown_keeps_actions_deployed_by_and_history() {
         let hist = |who: &'static str| {
             let fx = &fx;
             async move {
-                let r = raw(&fx.st, "GET", &format!("/v1/{}/history", enc(&fx.v())), Some(fx.tok(who)), None, "").await;
+                let r =
+                    raw(&fx.st, "GET", &format!("/act/{}/history", enc(&fx.v())), Some(fx.tok(who)), None, "").await;
                 assert_eq!(r.status, StatusCode::OK, "history as {who}: {}", r.text);
                 r.json
             }
         };
         let hist_before = hist("bob").await;
-        assert!(!hist_before["history"].as_array().expect("history").is_empty(), "precondition: there is history: {hist_before}");
+        assert!(
+            !hist_before["history"].as_array().expect("history").is_empty(),
+            "precondition: there is history: {hist_before}"
+        );
         assert_eq!(hist_before["deployedBy"], json!("bob"));
 
         fx.op_ok(&fx.acme, false).await;
@@ -806,31 +931,52 @@ async fn reown_keeps_actions_deployed_by_and_history() {
         assert_eq!(pol_after, pol_b, "the actions are kept exactly as they were");
         let hist_after = hist("alice").await;
         assert_eq!(hist_after["history"], hist_before["history"], "no history entry is added or lost");
-        assert_eq!(hist_after["deployedBy"], json!("bob"), "deployedBy still names who deployed the code: {hist_after}");
+        assert_eq!(
+            hist_after["deployedBy"],
+            json!("bob"),
+            "deployedBy still names who deployed the code: {hist_after}"
+        );
         assert_eq!(hist_after["owner"], json!("alice"));
         assert_eq!(hist_after["sha256"], hist_before["sha256"], "the code is untouched");
     });
 }
 
+#[test]
+fn reown_skips_counts_runs_moved_actions_cases() {
+    crate::tests::test_support::run_isolated_async_cases!(
+        unpaused;
+        reown_skips_and_counts_secret_slots,
+        reown_clears_runs_as_and_invoker_grant,
+        reown_pauses_a_moved_hook,
+        reown_keeps_actions_deployed_by_and_history,
+    );
+}
+
 // 20
-#[tokio::test]
 async fn reown_new_owner_resumes_the_hook_and_it_runs_as_new_owner() {
     each_backend!(fx, {
         fx.seed().await;
         fx.op_ok(&fx.acme, true).await;
         let n1 = format!("{}/n1", fx.acme);
         fx.create(&n1).await;
-        assert_eq!(fx.meta("alice", &fx.hook()).await["verb"]["paused"], json!(true), "precondition: paused");
-        assert!(!fx.fired_under_any_owner("bob", "h", &n1).await && !fx.fired_under_any_owner("alice", "h", &n1).await, "precondition: not fired");
+        assert_eq!(fx.meta("alice", &fx.hook()).await["paused"], json!(true), "precondition: paused");
+        assert!(
+            !fx.fired_under_any_owner("bob", "h", &n1).await && !fx.fired_under_any_owner("alice", "h", &n1).await,
+            "precondition: not fired"
+        );
 
         // Alice PUTs the hook's code, unchanged.
         let put = raw(
-            &fx.st, "PUT", &format!("/v1/{}/code", enc(&fx.hook())), Some(&fx.alice), Some("text/javascript"),
+            &fx.st,
+            "PUT",
+            &format!("/act/{}/code", enc(&fx.hook())),
+            Some(&fx.alice),
+            Some("text/javascript"),
             &marker(&fx.tag, "h", 1),
         )
         .await;
         assert_eq!(put.status, StatusCode::NO_CONTENT, "{}", put.text);
-        assert!(fx.meta("alice", &fx.hook()).await["verb"].get("paused").is_none(), "paused is gone");
+        assert!(fx.meta("alice", &fx.hook()).await.get("paused").is_none(), "paused is gone");
         let n2 = format!("{}/n2", fx.acme);
         fx.create(&n2).await;
         assert!(fx.fired("alice", "alice", "h", &n2).await, "it runs as alice now");
@@ -839,7 +985,6 @@ async fn reown_new_owner_resumes_the_hook_and_it_runs_as_new_owner() {
 }
 
 // 21
-#[tokio::test]
 async fn reown_code_put_keeps_runs_as_off_until_reregistration() {
     each_backend!(fx, {
         fx.seed().await;
@@ -847,7 +992,12 @@ async fn reown_code_put_keeps_runs_as_off_until_reregistration() {
         assert!(fx.meta("alice", &fx.elev()).await["verb"].get("runsAs").is_none(), "precondition: cleared");
         // A code PUT does not restore it.
         let put = raw(
-            &fx.st, "PUT", &format!("/v1/{}/code", enc(&fx.elev())), Some(&fx.alice), Some("text/javascript"), INVOKER_JS,
+            &fx.st,
+            "PUT",
+            &format!("/act/{}/code", enc(&fx.elev())),
+            Some(&fx.alice),
+            Some("text/javascript"),
+            INVOKER_JS,
         )
         .await;
         assert_eq!(put.status, StatusCode::NO_CONTENT, "{}", put.text);
@@ -860,54 +1010,69 @@ async fn reown_code_put_keeps_runs_as_off_until_reregistration() {
         let m = fx.meta("alice", &fx.elev()).await;
         assert_eq!(m["verb"]["runsAs"], json!("owner"), "{m}");
         let r = fx.invoke("carol", &fx.elev()).await;
-        assert!(r.text.contains(&format!("\"subj\":\"{}\"", fx.pw("alice", "alice"))), "now it acts as its new owner: {}", r.text);
+        assert!(
+            r.text.contains(&format!("\"subj\":\"{}\"", fx.pw("alice", "alice"))),
+            "now it acts as its new owner: {}",
+            r.text
+        );
     });
 }
 
 // 22
-#[tokio::test]
 async fn reown_policy_resave_does_not_resume() {
     each_backend!(fx, {
         fx.seed().await;
         fx.op_ok(&fx.acme, true).await;
-        assert_eq!(fx.meta("alice", &fx.hook()).await["verb"]["paused"], json!(true), "precondition: paused");
-        let url = format!("/v1/{}/policy", enc(&fx.hook()));
+        assert_eq!(fx.meta("alice", &fx.hook()).await["paused"], json!(true), "precondition: paused");
+        let url = format!("/act/{}/policy", enc(&fx.hook()));
         let g = raw(&fx.st, "GET", &url, Some(&fx.alice), None, "").await;
         assert_eq!(g.status, StatusCode::OK, "{}", g.text);
         let p = raw(&fx.st, "PUT", &url, Some(&fx.alice), Some("application/json"), &g.text).await;
         assert_eq!(p.status, StatusCode::NO_CONTENT, "{}", p.text);
-        assert_eq!(fx.meta("alice", &fx.hook()).await["verb"]["paused"], json!(true), "still paused after a re-save");
+        assert_eq!(fx.meta("alice", &fx.hook()).await["paused"], json!(true), "still paused after a re-save");
     });
 }
 
 // 23
-#[tokio::test]
 async fn reown_old_owner_loses_manage() {
     each_backend!(fx, {
         fx.seed().await;
         // Control: bob manages his own verb.
-        let url = format!("/v1/{}/policy", enc(&fx.v()));
+        let url = format!("/act/{}/policy", enc(&fx.v()));
         let g = raw(&fx.st, "GET", &url, Some(&fx.bob), None, "").await;
         assert_eq!(g.status, StatusCode::OK, "control: {}", g.text);
         fx.op_ok(&fx.acme, false).await;
         let p = raw(&fx.st, "PUT", &url, Some(&fx.bob), Some("application/json"), r#"{"execute":["public"]}"#).await;
         assert_eq!(p.status, StatusCode::FORBIDDEN, "bob's policy PUT: {}", p.text);
-        let d = raw(&fx.st, "DELETE", &format!("/v1/{}/code", enc(&fx.v())), Some(&fx.bob), None, "").await;
+        let d = raw(&fx.st, "DELETE", &format!("/act/{}/code", enc(&fx.v())), Some(&fx.bob), None, "").await;
         assert_eq!(d.status, StatusCode::FORBIDDEN, "bob's code DELETE: {}", d.text);
         // Nothing happened to the verb.
         assert_eq!(fx.verb_owner("alice", &fx.v()).await, "alice");
     });
 }
 
+#[test]
+fn reown_new_owner_keeps_resave_loses_cases() {
+    crate::tests::test_support::run_isolated_async_cases!(
+        unpaused;
+        reown_new_owner_resumes_the_hook_and_it_runs_as_new_owner,
+        reown_code_put_keeps_runs_as_off_until_reregistration,
+        reown_policy_resave_does_not_resume,
+        reown_old_owner_loses_manage,
+    );
+}
+
 // 24
-#[tokio::test]
 async fn reown_unblocks_a_strict_binding_root() {
     let Some(runner) = have_runner() else { return };
     for b in backends() {
         let n = b.name;
         let exec = crate::wasm_exec::WasmtimeExecutor::new(b.store.clone()).expect("executor");
         let st = crate::tests::http_tests::mk_state_bound(
-            Arc::new(exec), Some(SECRET.to_vec()), Default::default(), crate::policy::ObjectBinding::Strict,
+            Arc::new(exec),
+            Some(SECRET.to_vec()),
+            Default::default(),
+            crate::policy::ObjectBinding::Strict,
         );
         let mut st = Arc::try_unwrap(st).unwrap_or_else(|_| panic!("state already shared"));
         st.store = b.store.clone();
@@ -915,7 +1080,12 @@ async fn reown_unblocks_a_strict_binding_root() {
         assert_eq!(fx.put_obj("bob", &fx.acme).await, StatusCode::CREATED, "[{n}] bob creates the root");
         let route = format!("{}:av", fx.acme);
         let before = fx.deploy("alice", &route, &marker(&fx.tag, "a", 1), "").await;
-        assert_eq!(before.status, StatusCode::FORBIDDEN, "[{n}] strict: alice cannot deploy under bob's root: {}", before.text);
+        assert_eq!(
+            before.status,
+            StatusCode::FORBIDDEN,
+            "[{n}] strict: alice cannot deploy under bob's root: {}",
+            before.text
+        );
         fx.op_ok(&fx.acme, false).await;
         let after = fx.deploy("alice", &route, &marker(&fx.tag, "a", 1), "").await;
         assert_eq!(after.status, StatusCode::CREATED, "[{n}] the root is hers now: {}", after.text);
@@ -925,7 +1095,6 @@ async fn reown_unblocks_a_strict_binding_root() {
 // ---- per-object effects -----------------------------------------------------------------
 
 // 25
-#[tokio::test]
 async fn reown_object_move_fires_no_hook() {
     each_backend!(fx, {
         fx.seed().await;
@@ -936,7 +1105,10 @@ async fn reown_object_move_fires_no_hook() {
         // Control: a data-plane change of one of carol's objects fires the hook and publishes.
         let carols = format!("{}/carols", fx.acme);
         assert_eq!(fx.put_obj("carol", &carols).await, StatusCode::NO_CONTENT);
-        assert!(fx.fired("carol", "carol", "c", &carols).await, "control: the onChange hook fires for a data-plane change");
+        assert!(
+            fx.fired("carol", "carol", "c", &carols).await,
+            "control: the onChange hook fires for a data-plane change"
+        );
 
         let x = format!("{}/x", fx.acme);
         let resp = fx.op_ok(&fx.acme, true).await;
@@ -951,7 +1123,6 @@ async fn reown_object_move_fires_no_hook() {
 
 // 25b
 /// ADR-0111 D3: an object reown publishes no event (`$owner` is not part of the representation).
-#[tokio::test]
 async fn reown_publishes_no_event() {
     each_backend!(fx, {
         fx.seed().await;
@@ -971,7 +1142,6 @@ async fn reown_publishes_no_event() {
 // ---- the whole call ---------------------------------------------------------------------
 
 // 26
-#[tokio::test]
 async fn reown_is_idempotent_on_retry() {
     each_backend!(fx, {
         fx.seed().await;
@@ -983,8 +1153,18 @@ async fn reown_is_idempotent_on_retry() {
     });
 }
 
+#[test]
+fn reown_unblocks_strict_move_event_idempotent_cases() {
+    crate::tests::test_support::run_isolated_async_cases!(
+        unpaused;
+        reown_unblocks_a_strict_binding_root,
+        reown_object_move_fires_no_hook,
+        reown_publishes_no_event,
+        reown_is_idempotent_on_retry,
+    );
+}
+
 // 27
-#[tokio::test]
 async fn reown_response_is_sorted() {
     each_backend!(fx, {
         fx.seed().await;
@@ -998,7 +1178,6 @@ async fn reown_response_is_sorted() {
 }
 
 // 28
-#[tokio::test]
 async fn reown_dry_run_changes_nothing_and_matches_the_real_shape() {
     each_backend!(fx, {
         fx.seed().await;
@@ -1010,7 +1189,7 @@ async fn reown_dry_run_changes_nothing_and_matches_the_real_shape() {
         assert_eq!(fx.obj_owner(&format!("{}/x", fx.acme)).await, "bob");
         assert_eq!(fx.verb_owner("bob", &fx.elev()).await, "bob");
         assert_eq!(fx.meta("bob", &fx.elev()).await["verb"]["runsAs"], json!("owner"), "still elevated");
-        assert!(fx.meta("bob", &fx.hook()).await["verb"].get("paused").is_none(), "no hook paused");
+        assert!(fx.meta("bob", &fx.hook()).await.get("paused").is_none(), "no hook paused");
         let pre = format!("{}/pre", fx.acme);
         fx.create(&pre).await;
         assert!(fx.fired("bob", "bob", "h", &pre).await, "bob's hook still fires");
@@ -1047,24 +1226,48 @@ impl FailStore {
 }
 
 impl Store for FailStore {
-    fn put_blob(&self, a: &str, b: &[u8]) -> std::io::Result<()> { self.inner.put_blob(a, b) }
-    fn put_data_blob(&self, a: &str, b: &[u8], pin: &crate::store::BlobPin) -> std::io::Result<()> { self.inner.put_data_blob(a, b, pin) }
-    fn release_blob_pins(&self, scope: &str, tree: Option<&str>) -> std::io::Result<crate::store::Reclaimed> { self.inner.release_blob_pins(scope, tree) }
-    fn discard_writer_temp(&self, pid: u32) -> std::io::Result<()> { self.inner.discard_writer_temp(pid) }
-    fn recount_blob_refs(&self) -> std::io::Result<()> { self.inner.recount_blob_refs() }
-    fn reclaim_unreferenced_blobs(&self) -> std::io::Result<crate::store::Reclaimed> { self.inner.reclaim_unreferenced_blobs() }
-    fn get_blob_bounded(&self, a: &str, max: u64) -> std::io::Result<crate::store::BlobRead> { self.inner.get_blob_bounded(a, max) }
-    fn put_deployment(&self, r: &crate::store::DeploymentRecord) -> std::io::Result<()> { self.inner.put_deployment(r) }
+    fn put_blob(&self, a: &str, b: &[u8]) -> std::io::Result<()> {
+        self.inner.put_blob(a, b)
+    }
+    fn put_data_blob(&self, a: &str, b: &[u8], pin: &crate::store::BlobPin) -> std::io::Result<()> {
+        self.inner.put_data_blob(a, b, pin)
+    }
+    fn release_blob_pins(&self, scope: &str, tree: Option<&str>) -> std::io::Result<crate::store::Reclaimed> {
+        self.inner.release_blob_pins(scope, tree)
+    }
+    fn discard_writer_temp(&self, pid: u32) -> std::io::Result<()> {
+        self.inner.discard_writer_temp(pid)
+    }
+    fn recount_blob_refs(&self) -> std::io::Result<()> {
+        self.inner.recount_blob_refs()
+    }
+    fn reclaim_unreferenced_blobs(&self) -> std::io::Result<crate::store::Reclaimed> {
+        self.inner.reclaim_unreferenced_blobs()
+    }
+    fn get_blob_bounded(&self, a: &str, max: u64) -> std::io::Result<crate::store::BlobRead> {
+        self.inner.get_blob_bounded(a, max)
+    }
+    fn put_deployment(&self, r: &crate::store::DeploymentRecord) -> std::io::Result<()> {
+        self.inner.put_deployment(r)
+    }
     fn deployments(&self) -> std::io::Result<Vec<crate::store::DeploymentRecord>> {
         if self.fail_deployments.load(Ordering::SeqCst) {
             return Err(std::io::Error::other("injected deployments read failure"));
         }
         self.inner.deployments()
     }
-    fn delete_deployment(&self, r: &str) -> std::io::Result<()> { self.inner.delete_deployment(r) }
-    fn label(&self) -> &'static str { self.inner.label() }
-    fn backend_tag(&self) -> &'static str { self.inner.backend_tag() }
-    fn get_attrs(&self, p: &str) -> std::io::Result<crate::store::Attrs> { self.inner.get_attrs(p) }
+    fn delete_deployment(&self, r: &str) -> std::io::Result<()> {
+        self.inner.delete_deployment(r)
+    }
+    fn label(&self) -> &'static str {
+        self.inner.label()
+    }
+    fn backend_tag(&self) -> &'static str {
+        self.inner.backend_tag()
+    }
+    fn get_attrs(&self, p: &str) -> std::io::Result<crate::store::Attrs> {
+        self.inner.get_attrs(p)
+    }
     fn put_attrs(&self, p: &str, a: &crate::store::Attrs) -> std::io::Result<()> {
         if self.countdown.load(Ordering::SeqCst) > 0 && self.countdown.fetch_sub(1, Ordering::SeqCst) == 1 {
             return Err(std::io::Error::other("injected store failure"));
@@ -1078,52 +1281,147 @@ impl Store for FailStore {
         }
         self.inner.put_attrs_owner_move(p, a)
     }
-    fn delete_attrs(&self, p: &str) -> std::io::Result<()> { self.inner.delete_attrs(p) }
-    fn object_cap(&self) -> Option<u64> { self.inner.object_cap() }
-    fn owner_object_count(&self, o: &str) -> std::io::Result<u64> { self.inner.owner_object_count(o) }
-    fn storage_cap(&self) -> Option<u64> { self.inner.storage_cap() }
-    fn owner_stored_bytes(&self, o: &str) -> std::io::Result<u64> { self.inner.owner_stored_bytes(o) }
-    fn put_attrs_batch(&self, w: &[(String, crate::store::Attrs)]) -> std::io::Result<()> { self.inner.put_attrs_batch(w) }
-    fn recount_owner_objects(&self) -> std::io::Result<()> { self.inner.recount_owner_objects() }
-    fn list_objects(&self) -> std::io::Result<Vec<String>> { self.inner.list_objects() }
-    fn object_children(&self, parent: &str, after: Option<&str>, limit: usize) -> std::io::Result<(Vec<String>, Option<String>)> { self.inner.object_children(parent, after, limit) }
-    fn probe_foreign_descendant(&self, prefix: &str, owner: Option<&str>, bound: usize) -> std::io::Result<crate::store::Probe> { self.inner.probe_foreign_descendant(prefix, owner, bound) }
-    fn put_registration(&self, r: &crate::store::RegistrationRecord) -> std::io::Result<()> { self.inner.put_registration(r) }
-    fn create_registration(&self, r: &crate::store::RegistrationRecord, cap: usize) -> std::io::Result<bool> { self.inner.create_registration(r, cap) }
-    fn registrations(&self) -> std::io::Result<Vec<crate::store::RegistrationRecord>> { self.inner.registrations() }
-    fn registration_present_shared(&self, id: &str) -> std::io::Result<Option<bool>> { self.inner.registration_present_shared(id) }
-    fn delete_registration(&self, id: &str) -> std::io::Result<()> { self.inner.delete_registration(id) }
-    fn put_grant(&self, r: &crate::store::GrantRecord) -> std::io::Result<()> { self.inner.put_grant(r) }
-    fn create_grant_record(&self, r: &crate::store::GrantRecord, now: u64, prune: usize, cap: usize) -> std::io::Result<Option<usize>> {
+    fn delete_attrs(&self, p: &str) -> std::io::Result<()> {
+        self.inner.delete_attrs(p)
+    }
+    fn object_cap(&self) -> Option<u64> {
+        self.inner.object_cap()
+    }
+    fn owner_object_count(&self, o: &str) -> std::io::Result<u64> {
+        self.inner.owner_object_count(o)
+    }
+    fn storage_cap(&self) -> Option<u64> {
+        self.inner.storage_cap()
+    }
+    fn owner_stored_bytes(&self, o: &str) -> std::io::Result<u64> {
+        self.inner.owner_stored_bytes(o)
+    }
+    fn put_attrs_batch(&self, w: &[(String, crate::store::Attrs)]) -> std::io::Result<()> {
+        self.inner.put_attrs_batch(w)
+    }
+    fn put_delete_batch(&self, w: &[(String, crate::store::Attrs)], d: &[String]) -> std::io::Result<()> {
+        self.inner.put_delete_batch(w, d)
+    }
+    fn recount_owner_objects(&self) -> std::io::Result<()> {
+        self.inner.recount_owner_objects()
+    }
+    fn list_objects(&self) -> std::io::Result<Vec<String>> {
+        self.inner.list_objects()
+    }
+    fn object_children(
+        &self,
+        parent: &str,
+        after: Option<&str>,
+        limit: usize,
+    ) -> std::io::Result<(Vec<String>, Option<String>)> {
+        self.inner.object_children(parent, after, limit)
+    }
+    fn probe_foreign_descendant(
+        &self,
+        prefix: &str,
+        owner: Option<&str>,
+        bound: usize,
+    ) -> std::io::Result<crate::store::Probe> {
+        self.inner.probe_foreign_descendant(prefix, owner, bound)
+    }
+    fn put_registration(&self, r: &crate::store::RegistrationRecord) -> std::io::Result<()> {
+        self.inner.put_registration(r)
+    }
+    fn create_registration(&self, r: &crate::store::RegistrationRecord, cap: usize) -> std::io::Result<bool> {
+        self.inner.create_registration(r, cap)
+    }
+    fn registrations(&self) -> std::io::Result<Vec<crate::store::RegistrationRecord>> {
+        self.inner.registrations()
+    }
+    fn registration_present_shared(&self, id: &str) -> std::io::Result<Option<bool>> {
+        self.inner.registration_present_shared(id)
+    }
+    fn delete_registration(&self, id: &str) -> std::io::Result<()> {
+        self.inner.delete_registration(id)
+    }
+    fn put_grant(&self, r: &crate::store::GrantRecord) -> std::io::Result<()> {
+        self.inner.put_grant(r)
+    }
+    fn create_grant_record(
+        &self,
+        r: &crate::store::GrantRecord,
+        now: u64,
+        prune: usize,
+        cap: usize,
+    ) -> std::io::Result<Option<usize>> {
         self.inner.create_grant_record(r, now, prune, cap)
     }
-    fn record_exchange(&self, id: &str, now: u64, r: Option<&crate::store::SecretRotation>) -> std::io::Result<Option<crate::store::GrantRecord>> {
+    fn record_exchange(
+        &self,
+        id: &str,
+        now: u64,
+        r: Option<&crate::store::SecretRotation>,
+    ) -> std::io::Result<Option<crate::store::GrantRecord>> {
         self.inner.record_exchange(id, now, r)
     }
-    fn consume_client_code(&self, h: &str) -> std::io::Result<Option<crate::store::GrantRecord>> { self.inner.consume_client_code(h) }
-    fn set_initial_secret(&self, id: &str, now: u64, h: &str) -> std::io::Result<bool> { self.inner.set_initial_secret(id, now, h) }
-    fn patch_grant_fields(&self, id: &str, subject: &str, now: u64, p: &crate::store::GrantPatch) -> std::io::Result<Option<crate::store::GrantRecord>> {
+    fn consume_client_code(&self, h: &str) -> std::io::Result<Option<crate::store::GrantRecord>> {
+        self.inner.consume_client_code(h)
+    }
+    fn set_initial_secret(&self, id: &str, now: u64, h: &str) -> std::io::Result<bool> {
+        self.inner.set_initial_secret(id, now, h)
+    }
+    fn patch_grant_fields(
+        &self,
+        id: &str,
+        subject: &str,
+        now: u64,
+        p: &crate::store::GrantPatch,
+    ) -> std::io::Result<Option<crate::store::GrantRecord>> {
         self.inner.patch_grant_fields(id, subject, now, p)
     }
-    fn grants(&self) -> std::io::Result<Vec<crate::store::GrantRecord>> { self.inner.grants() }
-    fn delete_grant(&self, id: &str) -> std::io::Result<()> { self.inner.delete_grant(id) }
-    fn grants_of_subject(&self, s: &str) -> std::io::Result<Vec<crate::store::GrantRecord>> { self.inner.grants_of_subject(s) }
-    fn exchanged_grants_for_actor(&self, a: &str) -> std::io::Result<Vec<crate::store::GrantRecord>> { self.inner.exchanged_grants_for_actor(a) }
-    fn grants_for_actor(&self, a: &str) -> std::io::Result<Vec<crate::store::GrantRecord>> { self.inner.grants_for_actor(a) }
-    fn wipe_all(&self) -> std::io::Result<()> { self.inner.wipe_all() }
-    fn page_token_key(&self, fresh: &[u8; 32]) -> std::io::Result<zeroize::Zeroizing<[u8; 32]>> { self.inner.page_token_key(fresh) }
-    fn load_page_token_key(&self) -> std::io::Result<Option<zeroize::Zeroizing<[u8; 32]>>> { self.inner.load_page_token_key() }
-    fn load_identity_key(&self) -> std::io::Result<Option<zeroize::Zeroizing<[u8; 32]>>> { self.inner.load_identity_key() }
-    fn put_identity_key(&self, key: &[u8; 32], replace: bool) -> std::io::Result<zeroize::Zeroizing<[u8; 32]>> { self.inner.put_identity_key(key, replace) }
-    fn identity_key_id(&self) -> std::io::Result<Option<[u8; 32]>> { self.inner.identity_key_id() }
-    fn put_identity_key_id(&self, id: &[u8; 32]) -> std::io::Result<()> { self.inner.put_identity_key_id(id) }
-    fn identity_mode(&self) -> std::io::Result<Option<crate::identity::IdentityMode>> { self.inner.identity_mode() }
-    fn put_identity_mode(&self, mode: crate::identity::IdentityMode) -> std::io::Result<()> { self.inner.put_identity_mode(mode) }
-    fn checkpoint(&self, dest: &std::path::Path) -> std::io::Result<()> { self.inner.checkpoint(dest) }
+    fn grants(&self) -> std::io::Result<Vec<crate::store::GrantRecord>> {
+        self.inner.grants()
+    }
+    fn delete_grant(&self, id: &str) -> std::io::Result<()> {
+        self.inner.delete_grant(id)
+    }
+    fn grants_of_subject(&self, s: &str) -> std::io::Result<Vec<crate::store::GrantRecord>> {
+        self.inner.grants_of_subject(s)
+    }
+    fn exchanged_grants_for_actor(&self, a: &str) -> std::io::Result<Vec<crate::store::GrantRecord>> {
+        self.inner.exchanged_grants_for_actor(a)
+    }
+    fn grants_for_actor(&self, a: &str) -> std::io::Result<Vec<crate::store::GrantRecord>> {
+        self.inner.grants_for_actor(a)
+    }
+    fn wipe_all(&self) -> std::io::Result<()> {
+        self.inner.wipe_all()
+    }
+    fn page_token_key(&self, fresh: &[u8; 32]) -> std::io::Result<zeroize::Zeroizing<[u8; 32]>> {
+        self.inner.page_token_key(fresh)
+    }
+    fn load_page_token_key(&self) -> std::io::Result<Option<zeroize::Zeroizing<[u8; 32]>>> {
+        self.inner.load_page_token_key()
+    }
+    fn load_identity_key(&self) -> std::io::Result<Option<zeroize::Zeroizing<[u8; 32]>>> {
+        self.inner.load_identity_key()
+    }
+    fn put_identity_key(&self, key: &[u8; 32], replace: bool) -> std::io::Result<zeroize::Zeroizing<[u8; 32]>> {
+        self.inner.put_identity_key(key, replace)
+    }
+    fn identity_key_id(&self) -> std::io::Result<Option<[u8; 32]>> {
+        self.inner.identity_key_id()
+    }
+    fn put_identity_key_id(&self, id: &[u8; 32]) -> std::io::Result<()> {
+        self.inner.put_identity_key_id(id)
+    }
+    fn identity_mode(&self) -> std::io::Result<Option<crate::identity::IdentityMode>> {
+        self.inner.identity_mode()
+    }
+    fn put_identity_mode(&self, mode: crate::identity::IdentityMode) -> std::io::Result<()> {
+        self.inner.put_identity_mode(mode)
+    }
+    fn checkpoint(&self, dest: &std::path::Path) -> std::io::Result<()> {
+        self.inner.checkpoint(dest)
+    }
 }
 
 // 29
-#[tokio::test]
 async fn reown_partial_failure_is_500_with_counts() {
     let Some(runner) = have_runner() else { return };
     let fs = FailStore::new(Arc::new(MemStore::new()));
@@ -1149,7 +1447,6 @@ async fn reown_partial_failure_is_500_with_counts() {
 }
 
 // 30
-#[tokio::test]
 async fn reown_is_visible_to_a_peer_after_reload_route() {
     let Some(runner) = have_runner() else { return };
     for b in backends() {
@@ -1162,14 +1459,29 @@ async fn reown_is_visible_to_a_peer_after_reload_route() {
             peer.st.exec.reload_route(&route);
         }
         assert_eq!(peer.verb_owner("alice", &a.hook()).await, "alice", "[{}] node B sees the new owner", b.name);
-        assert_eq!(peer.meta("alice", &a.hook()).await["verb"]["paused"], json!(true), "[{}] and paused", b.name);
+        assert_eq!(peer.meta("alice", &a.hook()).await["paused"], json!(true), "[{}] and paused", b.name);
         let m = peer.meta("alice", &a.elev()).await;
         assert!(m["verb"].get("runsAs").is_none(), "[{}] and no runsAs: {m}", b.name);
         // The peer does not fire the paused hook either.
         let n1 = format!("{}/n1", a.acme);
         peer.create(&n1).await;
-        assert!(!peer.fired_under_any_owner("bob", "h", &n1).await, "[{}] node B must not fire the paused hook", b.name);
+        assert!(
+            !peer.fired_under_any_owner("bob", "h", &n1).await,
+            "[{}] node B must not fire the paused hook",
+            b.name
+        );
     }
+}
+
+#[test]
+fn reown_response_sorted_changes_failure_visible_cases() {
+    crate::tests::test_support::run_isolated_async_cases!(
+        unpaused;
+        reown_response_is_sorted,
+        reown_dry_run_changes_nothing_and_matches_the_real_shape,
+        reown_partial_failure_is_500_with_counts,
+        reown_is_visible_to_a_peer_after_reload_route,
+    );
 }
 
 // ---- the review notes (Task B review, F3) -----------------------------------------------
@@ -1180,14 +1492,13 @@ async fn reown_is_visible_to_a_peer_after_reload_route() {
 /// writes either land before the move (and the new owner then holds that policy) or are refused
 /// `403` after it. A lost update would leave the OLD owner on the record after a 200 reown, or a
 /// policy PUT answering 204 for a verb the old owner no longer holds.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn reown_and_policy_put_serialize_on_the_verb() {
     let Some(runner) = have_runner() else { return };
     for b in backends() {
         let n = b.name;
         let fx = Arc::new(Fx::on(b.store.clone(), &runner, None));
         fx.seed().await;
-        let url = format!("/v1/{}/policy", enc(&fx.v()));
+        let url = format!("/act/{}/policy", enc(&fx.v()));
         let mut writers = Vec::new();
         for i in 0..8 {
             let fx = fx.clone();
@@ -1198,7 +1509,12 @@ async fn reown_and_policy_put_serialize_on_the_verb() {
             }));
         }
         let reown = fx.op_reown(&fx.acme, false, false).await;
-        assert_eq!(reown.status, StatusCode::OK, "[{n}] a Conflict inside set_policy must never surface as a 500: {}", reown.text);
+        assert_eq!(
+            reown.status,
+            StatusCode::OK,
+            "[{n}] a Conflict inside set_policy must never surface as a 500: {}",
+            reown.text
+        );
         for w in writers {
             let s = w.await.expect("join");
             assert!(
@@ -1207,7 +1523,11 @@ async fn reown_and_policy_put_serialize_on_the_verb() {
             );
         }
         // The move stuck: bob's writes cannot have restored the old owner.
-        assert_eq!(fx.verb_owner("alice", &fx.v()).await, "alice", "[{n}] the reown is not lost to a racing policy PUT");
+        assert_eq!(
+            fx.verb_owner("alice", &fx.v()).await,
+            "alice",
+            "[{n}] the reown is not lost to a racing policy PUT"
+        );
         let p = raw(&fx.st, "PUT", &url, Some(&fx.bob), Some("application/json"), r#"{"execute":["public"]}"#).await;
         assert_eq!(p.status, StatusCode::FORBIDDEN, "[{n}] after the reown bob is refused: {}", p.text);
     }
@@ -1218,7 +1538,6 @@ async fn reown_and_policy_put_serialize_on_the_verb() {
 /// must never surface from the reown as a 500: the reown re-reads the record under the verb
 /// lock, so a concurrent redeploy by `from` is moved (it won) or skipped (the reown won). Drives
 /// redeploys and the reown at once and asserts the call stays 200.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn reown_racing_a_redeploy_never_500s() {
     let Some(runner) = have_runner() else { return };
     for b in backends() {
@@ -1246,6 +1565,14 @@ async fn reown_racing_a_redeploy_never_500s() {
         let again = fx.op_reown(&fx.acme, false, false).await;
         assert_eq!(again.status, StatusCode::OK, "[{n}] {}", again.text);
     }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn reown_and_policy_redeploy_cases() {
+    crate::tests::test_support::run_async_cases!(
+        reown_and_policy_put_serialize_on_the_verb,
+        reown_racing_a_redeploy_never_500s,
+    );
 }
 
 // ---- C4 fix round 1: I1, I2, m1, m3, m4, m5, m7 ---------------------------
@@ -1315,12 +1642,24 @@ impl ProbeStore {
 }
 
 impl Store for ProbeStore {
-    fn put_blob(&self, a: &str, b: &[u8]) -> std::io::Result<()> { self.inner.put_blob(a, b) }
-    fn put_data_blob(&self, a: &str, b: &[u8], pin: &crate::store::BlobPin) -> std::io::Result<()> { self.inner.put_data_blob(a, b, pin) }
-    fn release_blob_pins(&self, scope: &str, tree: Option<&str>) -> std::io::Result<crate::store::Reclaimed> { self.inner.release_blob_pins(scope, tree) }
-    fn discard_writer_temp(&self, pid: u32) -> std::io::Result<()> { self.inner.discard_writer_temp(pid) }
-    fn recount_blob_refs(&self) -> std::io::Result<()> { self.inner.recount_blob_refs() }
-    fn reclaim_unreferenced_blobs(&self) -> std::io::Result<crate::store::Reclaimed> { self.inner.reclaim_unreferenced_blobs() }
+    fn put_blob(&self, a: &str, b: &[u8]) -> std::io::Result<()> {
+        self.inner.put_blob(a, b)
+    }
+    fn put_data_blob(&self, a: &str, b: &[u8], pin: &crate::store::BlobPin) -> std::io::Result<()> {
+        self.inner.put_data_blob(a, b, pin)
+    }
+    fn release_blob_pins(&self, scope: &str, tree: Option<&str>) -> std::io::Result<crate::store::Reclaimed> {
+        self.inner.release_blob_pins(scope, tree)
+    }
+    fn discard_writer_temp(&self, pid: u32) -> std::io::Result<()> {
+        self.inner.discard_writer_temp(pid)
+    }
+    fn recount_blob_refs(&self) -> std::io::Result<()> {
+        self.inner.recount_blob_refs()
+    }
+    fn reclaim_unreferenced_blobs(&self) -> std::io::Result<crate::store::Reclaimed> {
+        self.inner.reclaim_unreferenced_blobs()
+    }
     fn get_blob_bounded(&self, a: &str, max: u64) -> std::io::Result<crate::store::BlobRead> {
         if self.fail_blob.load(Ordering::SeqCst) {
             return Err(std::io::Error::other("injected blob read failure"));
@@ -1356,10 +1695,18 @@ impl Store for ProbeStore {
         }
         Ok(rec)
     }
-    fn delete_deployment(&self, r: &str) -> std::io::Result<()> { self.inner.delete_deployment(r) }
-    fn label(&self) -> &'static str { self.inner.label() }
-    fn backend_tag(&self) -> &'static str { self.inner.backend_tag() }
-    fn get_attrs(&self, p: &str) -> std::io::Result<crate::store::Attrs> { self.inner.get_attrs(p) }
+    fn delete_deployment(&self, r: &str) -> std::io::Result<()> {
+        self.inner.delete_deployment(r)
+    }
+    fn label(&self) -> &'static str {
+        self.inner.label()
+    }
+    fn backend_tag(&self) -> &'static str {
+        self.inner.backend_tag()
+    }
+    fn get_attrs(&self, p: &str) -> std::io::Result<crate::store::Attrs> {
+        self.inner.get_attrs(p)
+    }
     fn put_attrs(&self, p: &str, a: &crate::store::Attrs) -> std::io::Result<()> {
         if self.panic_attrs.load(Ordering::SeqCst) {
             panic!("injected: the store panicked in put_attrs");
@@ -1387,48 +1734,144 @@ impl Store for ProbeStore {
         }
         self.inner.put_attrs_owner_move(p, a)
     }
-    fn delete_attrs(&self, p: &str) -> std::io::Result<()> { self.inner.delete_attrs(p) }
-    fn object_cap(&self) -> Option<u64> { self.inner.object_cap() }
-    fn owner_object_count(&self, o: &str) -> std::io::Result<u64> { self.inner.owner_object_count(o) }
-    fn storage_cap(&self) -> Option<u64> { self.inner.storage_cap() }
-    fn owner_stored_bytes(&self, o: &str) -> std::io::Result<u64> { self.inner.owner_stored_bytes(o) }
-    fn put_attrs_batch(&self, w: &[(String, crate::store::Attrs)]) -> std::io::Result<()> { self.inner.put_attrs_batch(w) }
-    fn recount_owner_objects(&self) -> std::io::Result<()> { self.inner.recount_owner_objects() }
-    fn list_objects(&self) -> std::io::Result<Vec<String>> { self.inner.list_objects() }
-    fn object_children(&self, parent: &str, after: Option<&str>, limit: usize) -> std::io::Result<(Vec<String>, Option<String>)> { self.inner.object_children(parent, after, limit) }
-    fn probe_foreign_descendant(&self, prefix: &str, owner: Option<&str>, bound: usize) -> std::io::Result<crate::store::Probe> { self.inner.probe_foreign_descendant(prefix, owner, bound) }
-    fn put_registration(&self, r: &crate::store::RegistrationRecord) -> std::io::Result<()> { self.inner.put_registration(r) }
-    fn create_registration(&self, r: &crate::store::RegistrationRecord, cap: usize) -> std::io::Result<bool> { self.inner.create_registration(r, cap) }
-    fn registrations(&self) -> std::io::Result<Vec<crate::store::RegistrationRecord>> { self.inner.registrations() }
-    fn registration_present_shared(&self, id: &str) -> std::io::Result<Option<bool>> { self.inner.registration_present_shared(id) }
-    fn delete_registration(&self, id: &str) -> std::io::Result<()> { self.inner.delete_registration(id) }
-    fn put_grant(&self, r: &crate::store::GrantRecord) -> std::io::Result<()> { self.inner.put_grant(r) }
-    fn create_grant_record(&self, r: &crate::store::GrantRecord, now: u64, prune: usize, cap: usize) -> std::io::Result<Option<usize>> {
+    fn delete_attrs(&self, p: &str) -> std::io::Result<()> {
+        self.inner.delete_attrs(p)
+    }
+    fn object_cap(&self) -> Option<u64> {
+        self.inner.object_cap()
+    }
+    fn owner_object_count(&self, o: &str) -> std::io::Result<u64> {
+        self.inner.owner_object_count(o)
+    }
+    fn storage_cap(&self) -> Option<u64> {
+        self.inner.storage_cap()
+    }
+    fn owner_stored_bytes(&self, o: &str) -> std::io::Result<u64> {
+        self.inner.owner_stored_bytes(o)
+    }
+    fn put_attrs_batch(&self, w: &[(String, crate::store::Attrs)]) -> std::io::Result<()> {
+        self.inner.put_attrs_batch(w)
+    }
+    fn put_delete_batch(&self, w: &[(String, crate::store::Attrs)], d: &[String]) -> std::io::Result<()> {
+        self.inner.put_delete_batch(w, d)
+    }
+    fn recount_owner_objects(&self) -> std::io::Result<()> {
+        self.inner.recount_owner_objects()
+    }
+    fn list_objects(&self) -> std::io::Result<Vec<String>> {
+        self.inner.list_objects()
+    }
+    fn object_children(
+        &self,
+        parent: &str,
+        after: Option<&str>,
+        limit: usize,
+    ) -> std::io::Result<(Vec<String>, Option<String>)> {
+        self.inner.object_children(parent, after, limit)
+    }
+    fn probe_foreign_descendant(
+        &self,
+        prefix: &str,
+        owner: Option<&str>,
+        bound: usize,
+    ) -> std::io::Result<crate::store::Probe> {
+        self.inner.probe_foreign_descendant(prefix, owner, bound)
+    }
+    fn put_registration(&self, r: &crate::store::RegistrationRecord) -> std::io::Result<()> {
+        self.inner.put_registration(r)
+    }
+    fn create_registration(&self, r: &crate::store::RegistrationRecord, cap: usize) -> std::io::Result<bool> {
+        self.inner.create_registration(r, cap)
+    }
+    fn registrations(&self) -> std::io::Result<Vec<crate::store::RegistrationRecord>> {
+        self.inner.registrations()
+    }
+    fn registration_present_shared(&self, id: &str) -> std::io::Result<Option<bool>> {
+        self.inner.registration_present_shared(id)
+    }
+    fn delete_registration(&self, id: &str) -> std::io::Result<()> {
+        self.inner.delete_registration(id)
+    }
+    fn put_grant(&self, r: &crate::store::GrantRecord) -> std::io::Result<()> {
+        self.inner.put_grant(r)
+    }
+    fn create_grant_record(
+        &self,
+        r: &crate::store::GrantRecord,
+        now: u64,
+        prune: usize,
+        cap: usize,
+    ) -> std::io::Result<Option<usize>> {
         self.inner.create_grant_record(r, now, prune, cap)
     }
-    fn record_exchange(&self, id: &str, now: u64, r: Option<&crate::store::SecretRotation>) -> std::io::Result<Option<crate::store::GrantRecord>> {
+    fn record_exchange(
+        &self,
+        id: &str,
+        now: u64,
+        r: Option<&crate::store::SecretRotation>,
+    ) -> std::io::Result<Option<crate::store::GrantRecord>> {
         self.inner.record_exchange(id, now, r)
     }
-    fn consume_client_code(&self, h: &str) -> std::io::Result<Option<crate::store::GrantRecord>> { self.inner.consume_client_code(h) }
-    fn set_initial_secret(&self, id: &str, now: u64, h: &str) -> std::io::Result<bool> { self.inner.set_initial_secret(id, now, h) }
-    fn patch_grant_fields(&self, id: &str, subject: &str, now: u64, p: &crate::store::GrantPatch) -> std::io::Result<Option<crate::store::GrantRecord>> {
+    fn consume_client_code(&self, h: &str) -> std::io::Result<Option<crate::store::GrantRecord>> {
+        self.inner.consume_client_code(h)
+    }
+    fn set_initial_secret(&self, id: &str, now: u64, h: &str) -> std::io::Result<bool> {
+        self.inner.set_initial_secret(id, now, h)
+    }
+    fn patch_grant_fields(
+        &self,
+        id: &str,
+        subject: &str,
+        now: u64,
+        p: &crate::store::GrantPatch,
+    ) -> std::io::Result<Option<crate::store::GrantRecord>> {
         self.inner.patch_grant_fields(id, subject, now, p)
     }
-    fn grants(&self) -> std::io::Result<Vec<crate::store::GrantRecord>> { self.inner.grants() }
-    fn delete_grant(&self, id: &str) -> std::io::Result<()> { self.inner.delete_grant(id) }
-    fn grants_of_subject(&self, s: &str) -> std::io::Result<Vec<crate::store::GrantRecord>> { self.inner.grants_of_subject(s) }
-    fn exchanged_grants_for_actor(&self, a: &str) -> std::io::Result<Vec<crate::store::GrantRecord>> { self.inner.exchanged_grants_for_actor(a) }
-    fn grants_for_actor(&self, a: &str) -> std::io::Result<Vec<crate::store::GrantRecord>> { self.inner.grants_for_actor(a) }
-    fn wipe_all(&self) -> std::io::Result<()> { self.inner.wipe_all() }
-    fn page_token_key(&self, fresh: &[u8; 32]) -> std::io::Result<zeroize::Zeroizing<[u8; 32]>> { self.inner.page_token_key(fresh) }
-    fn load_page_token_key(&self) -> std::io::Result<Option<zeroize::Zeroizing<[u8; 32]>>> { self.inner.load_page_token_key() }
-    fn load_identity_key(&self) -> std::io::Result<Option<zeroize::Zeroizing<[u8; 32]>>> { self.inner.load_identity_key() }
-    fn put_identity_key(&self, key: &[u8; 32], replace: bool) -> std::io::Result<zeroize::Zeroizing<[u8; 32]>> { self.inner.put_identity_key(key, replace) }
-    fn identity_key_id(&self) -> std::io::Result<Option<[u8; 32]>> { self.inner.identity_key_id() }
-    fn put_identity_key_id(&self, id: &[u8; 32]) -> std::io::Result<()> { self.inner.put_identity_key_id(id) }
-    fn identity_mode(&self) -> std::io::Result<Option<crate::identity::IdentityMode>> { self.inner.identity_mode() }
-    fn put_identity_mode(&self, mode: crate::identity::IdentityMode) -> std::io::Result<()> { self.inner.put_identity_mode(mode) }
-    fn checkpoint(&self, dest: &std::path::Path) -> std::io::Result<()> { self.inner.checkpoint(dest) }
+    fn grants(&self) -> std::io::Result<Vec<crate::store::GrantRecord>> {
+        self.inner.grants()
+    }
+    fn delete_grant(&self, id: &str) -> std::io::Result<()> {
+        self.inner.delete_grant(id)
+    }
+    fn grants_of_subject(&self, s: &str) -> std::io::Result<Vec<crate::store::GrantRecord>> {
+        self.inner.grants_of_subject(s)
+    }
+    fn exchanged_grants_for_actor(&self, a: &str) -> std::io::Result<Vec<crate::store::GrantRecord>> {
+        self.inner.exchanged_grants_for_actor(a)
+    }
+    fn grants_for_actor(&self, a: &str) -> std::io::Result<Vec<crate::store::GrantRecord>> {
+        self.inner.grants_for_actor(a)
+    }
+    fn wipe_all(&self) -> std::io::Result<()> {
+        self.inner.wipe_all()
+    }
+    fn page_token_key(&self, fresh: &[u8; 32]) -> std::io::Result<zeroize::Zeroizing<[u8; 32]>> {
+        self.inner.page_token_key(fresh)
+    }
+    fn load_page_token_key(&self) -> std::io::Result<Option<zeroize::Zeroizing<[u8; 32]>>> {
+        self.inner.load_page_token_key()
+    }
+    fn load_identity_key(&self) -> std::io::Result<Option<zeroize::Zeroizing<[u8; 32]>>> {
+        self.inner.load_identity_key()
+    }
+    fn put_identity_key(&self, key: &[u8; 32], replace: bool) -> std::io::Result<zeroize::Zeroizing<[u8; 32]>> {
+        self.inner.put_identity_key(key, replace)
+    }
+    fn identity_key_id(&self) -> std::io::Result<Option<[u8; 32]>> {
+        self.inner.identity_key_id()
+    }
+    fn put_identity_key_id(&self, id: &[u8; 32]) -> std::io::Result<()> {
+        self.inner.put_identity_key_id(id)
+    }
+    fn identity_mode(&self) -> std::io::Result<Option<crate::identity::IdentityMode>> {
+        self.inner.identity_mode()
+    }
+    fn put_identity_mode(&self, mode: crate::identity::IdentityMode) -> std::io::Result<()> {
+        self.inner.put_identity_mode(mode)
+    }
+    fn checkpoint(&self, dest: &std::path::Path) -> std::io::Result<()> {
+        self.inner.checkpoint(dest)
+    }
 }
 
 /// A coordinator that records `notify_registry_change` (the in-process one is a no-op), and
@@ -1451,20 +1894,28 @@ impl RecCoord {
 }
 
 impl Coordinator for RecCoord {
-    fn lock_for(&self, key: &str) -> Arc<std::sync::Mutex<()>> { self.inner.lock_for(key) }
-    fn stripe_of(&self, key: &str) -> usize { self.inner.stripe_of(key) }
+    fn lock_for(&self, key: &str) -> Arc<std::sync::Mutex<()>> {
+        self.inner.lock_for(key)
+    }
+    fn stripe_of(&self, key: &str) -> usize {
+        self.inner.stripe_of(key)
+    }
     fn with_locks(&self, keys: &[&str], body: &mut dyn FnMut() -> Result<(), InvokeError>) -> Result<(), InvokeError> {
         self.inner.with_locks(keys, body)
     }
     fn claim_schedule(&self, rec: &crate::store::RegistrationRecord, prev: u64) -> std::io::Result<Option<u64>> {
         self.inner.claim_schedule(rec, prev)
     }
-    fn claim_subscription_fire(&self, id: &str, seq: u64) -> bool { self.inner.claim_subscription_fire(id, seq) }
+    fn claim_subscription_fire(&self, id: &str, seq: u64) -> bool {
+        self.inner.claim_subscription_fire(id, seq)
+    }
     fn notify_registry_change(&self, route: &str) {
         self.notes.lock().unwrap().push(route.to_string());
         self.inner.notify_registry_change(route)
     }
-    fn notify_registration_change(&self) { self.inner.notify_registration_change() }
+    fn notify_registration_change(&self) {
+        self.inner.notify_registration_change()
+    }
 }
 
 /// An auth-on, reown-on state over `exec`/`store`, with `coord` as BOTH the executor's and the
@@ -1488,96 +1939,397 @@ struct ConflictExec {
 }
 
 impl Executor for ConflictExec {
-    fn identity_disclosed(&self) -> bool { self.inner.identity_disclosed() }
-    fn verb_creation_gate(&self, route: &str, owner: &str) -> Result<(), crate::quota::VerbCapRefusal> { self.inner.verb_creation_gate(route, owner) }
-    fn deploy(&self, route: &str, wasm: &[u8], opts: DeployOptions) -> Result<DeployInfo, DeployError> { self.inner.deploy(route, wasm, opts) }
-    fn deploy_source(&self, route: &str, source: &[u8], opts: DeployOptions) -> Result<DeployInfo, DeployError> { self.inner.deploy_source(route, source, opts) }
-    fn withdraw_script_runtime(&self, mt: &str) { self.inner.withdraw_script_runtime(mt) }
-    fn register_script_runtime(&self, mt: &str, wasm: &[u8]) -> Result<String, crate::wasm_exec::RunnerRegisterError> { self.inner.register_script_runtime(mt, wasm) }
-    fn prepare_deploy(&self, route: &str, bytes: &[u8], want_wasm: bool, opts: &DeployOptions) -> Result<crate::wasm_exec::PreparedDeploy, DeployError> { self.inner.prepare_deploy(route, bytes, want_wasm, opts) }
-    fn commit_deploy(&self, route: &str, bytes: &[u8], prepared: crate::wasm_exec::PreparedDeploy, opts: DeployOptions) -> Result<DeployInfo, DeployError> { self.inner.commit_deploy(route, bytes, prepared, opts) }
-    fn object_create_held(&self, p: &str, who: &crate::auth::Principal) -> Result<bool, InvokeError> { self.inner.object_create_held(p, who) }
-    fn object_fire_created(&self, p: &str, who: &crate::auth::Principal) { self.inner.object_fire_created(p, who) }
-    fn object_publish_created(&self, p: &str, who: &crate::auth::Principal) { self.inner.object_publish_created(p, who) }
-    fn object_discard_created(&self, p: &str) { self.inner.object_discard_created(p) }
-    fn replay_floor(&self, topic: &str) -> Result<u64, InvokeError> { self.inner.replay_floor(topic) }
-    fn invoke(&self, route: &str, required: Option<VerbKind>, principal: &crate::auth::Principal, input: Vec<u8>) -> Result<Vec<u8>, InvokeError> {
+    fn identity_disclosed(&self) -> bool {
+        self.inner.identity_disclosed()
+    }
+    fn verb_creation_gate(&self, route: &str, owner: &str) -> Result<(), crate::quota::VerbCapRefusal> {
+        self.inner.verb_creation_gate(route, owner)
+    }
+    fn deploy(&self, route: &str, wasm: &[u8], opts: DeployOptions) -> Result<DeployInfo, DeployError> {
+        self.inner.deploy(route, wasm, opts)
+    }
+    fn deploy_source(&self, route: &str, source: &[u8], opts: DeployOptions) -> Result<DeployInfo, DeployError> {
+        self.inner.deploy_source(route, source, opts)
+    }
+    fn withdraw_script_runtime(&self, mt: &str) {
+        self.inner.withdraw_script_runtime(mt)
+    }
+    fn register_script_runtime(&self, mt: &str, wasm: &[u8]) -> Result<String, crate::wasm_exec::RunnerRegisterError> {
+        self.inner.register_script_runtime(mt, wasm)
+    }
+    fn prepare_deploy(
+        &self,
+        route: &str,
+        bytes: &[u8],
+        want_wasm: bool,
+        opts: &DeployOptions,
+    ) -> Result<crate::wasm_exec::PreparedDeploy, DeployError> {
+        self.inner.prepare_deploy(route, bytes, want_wasm, opts)
+    }
+    fn commit_deploy(
+        &self,
+        route: &str,
+        bytes: &[u8],
+        prepared: crate::wasm_exec::PreparedDeploy,
+        opts: DeployOptions,
+    ) -> Result<DeployInfo, DeployError> {
+        self.inner.commit_deploy(route, bytes, prepared, opts)
+    }
+    fn replay_floor(&self, topic: &str) -> Result<u64, InvokeError> {
+        self.inner.replay_floor(topic)
+    }
+    fn invoke(
+        &self,
+        route: &str,
+        required: Option<VerbKind>,
+        principal: &crate::auth::Principal,
+        input: Vec<u8>,
+    ) -> Result<Vec<u8>, InvokeError> {
         self.inner.invoke(route, required, principal, input)
     }
-    fn invoke_http(&self, route: &str, required: Option<VerbKind>, principal: &crate::auth::Principal, input: Vec<u8>, entry: crate::http_verb::frame::HttpEntry) -> Result<crate::http_verb::frame::HttpOutcome, InvokeError> {
+    fn invoke_http(
+        &self,
+        route: &str,
+        required: Option<VerbKind>,
+        principal: &crate::auth::Principal,
+        input: Vec<u8>,
+        entry: crate::http_verb::frame::HttpEntry,
+    ) -> Result<crate::http_verb::frame::HttpOutcome, InvokeError> {
         self.inner.invoke_http(route, required, principal, input, entry)
     }
-    fn descriptors(&self) -> Vec<crate::registry::VerbInfo> { self.inner.descriptors() }
-    fn script_languages(&self) -> Vec<String> { self.inner.script_languages() }
-    fn resolve_kind(&self, route: &str) -> Option<VerbKind> { self.inner.resolve_kind(route) }
-    fn resolve_defining_route(&self, route: &str) -> Option<String> { self.inner.resolve_defining_route(route) }
-    fn verb_policy(&self, route: &str) -> Option<crate::policy::Policy> { self.inner.verb_policy(route) }
-    fn verb_registration_at(&self, route: &str) -> Option<ExactRegistration> { self.inner.verb_registration_at(route) }
-    fn verb_code(&self, route: &str) -> Option<(Vec<u8>, String)> { self.inner.verb_code(route) }
-    fn verb_source(&self, route: &str) -> Option<(Vec<u8>, String, String)> { self.inner.verb_source(route) }
-    fn verb_info(&self, route: &str) -> Option<crate::registry::VerbInfo> { self.inner.verb_info(route) }
-    fn set_advertised_features(&self, features: std::sync::Arc<std::collections::BTreeSet<String>>) { self.inner.set_advertised_features(features) }
-    fn advertised_features(&self) -> Option<std::sync::Arc<std::collections::BTreeSet<String>>> { self.inner.advertised_features() }
-    fn verb_paused(&self, route: &str) -> bool { self.inner.verb_paused(route) }
-    fn replace_code(&self, route: &str, wasm: &[u8], by: Option<String>, via: Option<crate::store::DelegatedWrite>, hint: Option<crate::wasm_exec::PreparedReplace>) -> Option<Result<DeployInfo, DeployError>> { self.inner.replace_code(route, wasm, by, via, hint) }
-    fn replace_source(&self, route: &str, source: &[u8], mt: &str, by: Option<String>, via: Option<crate::store::DelegatedWrite>, hint: Option<crate::wasm_exec::PreparedReplace>) -> Option<Result<DeployInfo, DeployError>> {
+    fn descriptors(&self) -> Vec<crate::registry::VerbInfo> {
+        self.inner.descriptors()
+    }
+    fn script_languages(&self) -> Vec<String> {
+        self.inner.script_languages()
+    }
+    fn resolve_kind(&self, route: &str) -> Option<VerbKind> {
+        self.inner.resolve_kind(route)
+    }
+    fn resolve_defining_route(&self, route: &str) -> Option<String> {
+        self.inner.resolve_defining_route(route)
+    }
+    fn query_refusal(
+        &self,
+        route: &str,
+        required: crate::wasm_exec::VerbKind,
+        principal: &crate::auth::Principal,
+        account: &crate::http_verb::webhook::account::CostAccount,
+        q: &crate::query_params::ParsedQuery,
+    ) -> Option<crate::wasm_exec::InvokeError> {
+        self.inner.query_refusal(route, required, principal, account, q)
+    }
+    fn verb_policy(&self, route: &str) -> Option<crate::policy::Policy> {
+        self.inner.verb_policy(route)
+    }
+    fn verb_registration_at(&self, route: &str) -> Option<ExactRegistration> {
+        self.inner.verb_registration_at(route)
+    }
+    fn native_write_conflict(
+        &self,
+        route: &str,
+        write: crate::registry::NativeWrite,
+    ) -> Option<crate::registry::NativeConflict> {
+        self.inner.native_write_conflict(route, write)
+    }
+    fn try_verb_code(&self, route: &str) -> std::io::Result<Option<(Vec<u8>, String)>> {
+        self.inner.try_verb_code(route)
+    }
+    fn try_verb_source(&self, route: &str) -> std::io::Result<Option<(Vec<u8>, String, String)>> {
+        self.inner.try_verb_source(route)
+    }
+    fn try_verb_history(&self, route: &str) -> std::io::Result<Option<crate::store::DeploymentRecord>> {
+        self.inner.try_verb_history(route)
+    }
+    fn verb_info(&self, route: &str) -> Option<crate::registry::VerbInfo> {
+        self.inner.verb_info(route)
+    }
+    fn set_advertised_features(&self, features: std::sync::Arc<std::collections::BTreeSet<String>>) {
+        self.inner.set_advertised_features(features)
+    }
+    fn advertised_features(&self) -> Option<std::sync::Arc<std::collections::BTreeSet<String>>> {
+        self.inner.advertised_features()
+    }
+    fn replace_code(
+        &self,
+        route: &str,
+        wasm: &[u8],
+        by: Option<String>,
+        via: Option<crate::store::DelegatedWrite>,
+        hint: Option<crate::wasm_exec::PreparedReplace>,
+    ) -> Option<Result<DeployInfo, DeployError>> {
+        self.inner.replace_code(route, wasm, by, via, hint)
+    }
+    fn replace_source(
+        &self,
+        route: &str,
+        source: &[u8],
+        mt: &str,
+        by: Option<String>,
+        via: Option<crate::store::DelegatedWrite>,
+        hint: Option<crate::wasm_exec::PreparedReplace>,
+    ) -> Option<Result<DeployInfo, DeployError>> {
         self.inner.replace_source(route, source, mt, by, via, hint)
     }
-    fn prepare_replace(&self, route: &str, bytes: &[u8], mt: Option<&str>) -> Option<crate::wasm_exec::PreparedReplace> { self.inner.prepare_replace(route, bytes, mt) }
-    fn prepare_rollback(&self, route: &str, sha: &str, src: Option<&str>, mt: Option<&str>) -> Option<crate::wasm_exec::PreparedReplace> { self.inner.prepare_rollback(route, sha, src, mt) }
-    fn set_policy(&self, route: &str, policy: crate::policy::Policy, by: Option<String>, via: Option<crate::store::DelegatedWrite>) -> Option<Result<(), DeployError>> {
+    fn code_target(&self, route: &str) -> std::io::Result<Option<crate::wasm_exec::CodeTarget>> {
+        self.inner.code_target(route)
+    }
+    fn prepare_override(
+        &self,
+        from: &crate::wasm_exec::InheritedDefinition,
+        copy: &crate::wasm_exec::OverrideWrite,
+        bytes: &[u8],
+    ) -> Option<crate::wasm_exec::PreparedReplace> {
+        self.inner.prepare_override(from, copy, bytes)
+    }
+    fn commit_override(
+        &self,
+        from: &crate::wasm_exec::InheritedDefinition,
+        copy: &crate::wasm_exec::OverrideWrite,
+        bytes: &[u8],
+        hint: Option<crate::wasm_exec::PreparedReplace>,
+    ) -> Result<crate::wasm_exec::Overridden, DeployError> {
+        self.inner.commit_override(from, copy, bytes, hint)
+    }
+    fn prepare_replace(
+        &self,
+        route: &str,
+        bytes: &[u8],
+        mt: Option<&str>,
+    ) -> Option<crate::wasm_exec::PreparedReplace> {
+        self.inner.prepare_replace(route, bytes, mt)
+    }
+    fn prepare_rollback(
+        &self,
+        route: &str,
+        sha: &str,
+        src: Option<&str>,
+        mt: Option<&str>,
+    ) -> Option<crate::wasm_exec::PreparedReplace> {
+        self.inner.prepare_rollback(route, sha, src, mt)
+    }
+    fn set_policy(
+        &self,
+        route: &str,
+        policy: crate::policy::Policy,
+        by: Option<String>,
+        via: Option<crate::store::DelegatedWrite>,
+    ) -> Option<Result<(), DeployError>> {
         if self.conflict.load(Ordering::SeqCst) {
             return Some(Err(DeployError::Conflict("a verb's owner cannot be changed (ownership is fixed)".into())));
         }
         self.inner.set_policy(route, policy, by, via)
     }
-    fn verb_props(&self, route: &str) -> Option<Vec<crate::store::PropertyDefRecord>> { self.inner.verb_props(route) }
-    fn set_properties(&self, route: &str, props: Vec<crate::store::PropertyDefRecord>, writer: Option<String>, via: Option<crate::store::DelegatedWrite>) -> Option<Result<(), DeployError>> { self.inner.set_properties(route, props, writer, via) }
-    fn reown(&self, route: &str, from: &str, to: &str) -> Option<Result<ReownVerbOutcome, DeployError>> { self.inner.reown(route, from, to) }
-    fn verb_history(&self, route: &str) -> Option<crate::store::DeploymentRecord> { self.inner.verb_history(route) }
-    fn rollback(&self, route: &str, sha: &str, src: Option<&str>, mt: Option<&str>, by: Option<String>, via: Option<crate::store::DelegatedWrite>, hint: Option<crate::wasm_exec::PreparedReplace>) -> Option<Result<DeployInfo, DeployError>> {
+    fn verb_props(&self, route: &str) -> Option<Vec<crate::store::PropertyDefRecord>> {
+        self.inner.verb_props(route)
+    }
+    fn set_properties(
+        &self,
+        route: &str,
+        props: Vec<crate::store::PropertyDefRecord>,
+        writer: Option<String>,
+        via: Option<crate::store::DelegatedWrite>,
+    ) -> Option<Result<crate::executors::PropsWrite, DeployError>> {
+        self.inner.set_properties(route, props, writer, via)
+    }
+    fn visit_property_overlaps(
+        &self,
+        rec: &crate::store::DeploymentRecord,
+        visit: &mut dyn FnMut(crate::executors::DeclarationOverlap),
+    ) -> std::io::Result<()> {
+        self.inner.visit_property_overlaps(rec, visit)
+    }
+    fn reown(&self, route: &str, from: &str, to: &str) -> Option<Result<ReownVerbOutcome, DeployError>> {
+        self.inner.reown(route, from, to)
+    }
+    fn rollback(
+        &self,
+        route: &str,
+        sha: &str,
+        src: Option<&str>,
+        mt: Option<&str>,
+        by: Option<String>,
+        via: Option<crate::store::DelegatedWrite>,
+        hint: Option<crate::wasm_exec::PreparedReplace>,
+    ) -> Option<Result<DeployInfo, DeployError>> {
         self.inner.rollback(route, sha, src, mt, by, via, hint)
     }
-    fn remove(&self, route: &str) -> Option<Result<(), DeployError>> { self.inner.remove(route) }
-    fn reload_route(&self, route: &str) { self.inner.reload_route(route) }
-    fn refresh_held(&self, route: &str) -> std::io::Result<()> { self.inner.refresh_held(route) }
-    fn refresh_definitions(&self, route: &str) -> std::io::Result<()> { self.inner.refresh_definitions(route) }
-    fn reload_all(&self) { self.inner.reload_all() }
-    fn reset(&self) -> Result<(), InvokeError> { self.inner.reset() }
-    fn checkpoint(&self, dest: &std::path::Path) -> std::io::Result<()> { self.inner.checkpoint(dest) }
-    fn object_get(&self, p: &str, who: &crate::auth::Principal) -> Option<crate::store::Attrs> { self.inner.object_get(p, who) }
-    fn object_put(&self, p: &str, who: &crate::auth::Principal, incoming: crate::store::Attrs, pre: Option<crate::Preconditions>) -> Result<bool, InvokeError> {
+    fn remove(&self, route: &str) -> Option<Result<(), DeployError>> {
+        self.inner.remove(route)
+    }
+    fn reload_route(&self, route: &str) {
+        self.inner.reload_route(route)
+    }
+    fn refresh_held(&self, route: &str) -> std::io::Result<()> {
+        self.inner.refresh_held(route)
+    }
+    fn refresh_definitions(&self, route: &str) -> std::io::Result<()> {
+        self.inner.refresh_definitions(route)
+    }
+    fn reload_all(&self) {
+        self.inner.reload_all()
+    }
+    fn reset(&self) -> Result<(), InvokeError> {
+        self.inner.reset()
+    }
+    fn checkpoint(&self, dest: &std::path::Path) -> std::io::Result<()> {
+        self.inner.checkpoint(dest)
+    }
+    fn object_get(&self, p: &str, who: &crate::auth::Principal) -> Option<crate::store::Attrs> {
+        self.inner.object_get(p, who)
+    }
+    fn object_get_checked(
+        &self,
+        p: &str,
+        who: &crate::auth::Principal,
+    ) -> std::result::Result<Option<crate::store::Attrs>, crate::wasm_exec::InvokeError> {
+        self.inner.object_get_checked(p, who)
+    }
+    fn object_get_withheld(
+        &self,
+        p: &str,
+        who: &crate::auth::Principal,
+    ) -> std::result::Result<
+        Option<(crate::store::Attrs, Vec<crate::wasm_exec::Withheld>)>,
+        crate::wasm_exec::InvokeError,
+    > {
+        self.inner.object_get_withheld(p, who)
+    }
+    fn object_put(
+        &self,
+        p: &str,
+        who: &crate::auth::Principal,
+        incoming: crate::store::Attrs,
+        pre: Option<crate::Preconditions>,
+    ) -> Result<bool, InvokeError> {
         self.inner.object_put(p, who, incoming, pre)
     }
-    fn object_put_origin(&self, p: &str, who: &crate::auth::Principal, incoming: crate::store::Attrs, removals: std::collections::BTreeSet<String>, pre: Option<crate::Preconditions>, origin: crate::ancestry_guard::CreateOrigin) -> Result<bool, InvokeError> {
+    fn object_put_origin(
+        &self,
+        p: &str,
+        who: &crate::auth::Principal,
+        incoming: crate::store::Attrs,
+        removals: std::collections::BTreeSet<String>,
+        pre: Option<crate::Preconditions>,
+        origin: crate::ancestry_guard::CreateOrigin,
+    ) -> Result<bool, InvokeError> {
         self.inner.object_put_origin(p, who, incoming, removals, pre, origin)
     }
-    fn query_objects(&self, prefix: &str, order_by: Option<&str>, descending: bool, predicate: Option<(&str, &str)>, limit: usize, token: Option<&str>, who: &crate::auth::Principal)
-        -> Result<(Vec<crate::store::QueryObject>, Option<String>), crate::PageTokenError> {
+    fn query_objects(
+        &self,
+        prefix: &str,
+        order_by: Option<&str>,
+        descending: bool,
+        predicate: Option<(&str, &str)>,
+        limit: usize,
+        token: Option<&str>,
+        who: &crate::auth::Principal,
+    ) -> Result<(Vec<crate::store::QueryObject>, Option<String>), crate::PageTokenError> {
         self.inner.query_objects(prefix, order_by, descending, predicate, limit, token, who)
     }
-    fn object_put_blob_origin(&self, p: &str, who: &crate::auth::Principal, ct: &str, bytes: Vec<u8>, pre: Option<crate::Preconditions>, origin: crate::ancestry_guard::CreateOrigin) -> Result<bool, InvokeError> { self.inner.object_put_blob_origin(p, who, ct, bytes, pre, origin) }
-    fn object_provenance(&self, p: &str, who: &crate::auth::Principal) -> Result<Option<serde_json::Value>, InvokeError> { self.inner.object_provenance(p, who) }
-    fn object_get_blob_checked(&self, p: &str, who: &crate::auth::Principal) -> Result<Option<(String, Vec<u8>)>, InvokeError> { self.inner.object_get_blob_checked(p, who) }
-    fn object_directly_readable(&self, p: &str, who: &crate::auth::Principal) -> bool { self.inner.object_directly_readable(p, who) }
-    fn object_directly_readable_checked(&self, p: &str, who: &crate::auth::Principal) -> Result<bool, InvokeError> { self.inner.object_directly_readable_checked(p, who) }
-    fn readers_can_read(&self, p: &str, who: &crate::auth::Principal) -> bool { self.inner.readers_can_read(p, who) }
-    fn object_get_repr(&self, p: &str, who: &crate::auth::Principal) -> ObjectRepr { self.inner.object_get_repr(p, who) }
-    fn object_owner(&self, p: &str) -> Result<Option<String>, InvokeError> { self.inner.object_owner(p) }
-    fn object_policy(&self, p: &str, who: &crate::auth::Principal, raw: bool) -> Result<Option<(String, crate::store::ObjectPolicyRecord, Option<String>)>, InvokeError> {
+    fn object_put_blob_origin(
+        &self,
+        p: &str,
+        who: &crate::auth::Principal,
+        ct: &str,
+        bytes: Vec<u8>,
+        pre: Option<crate::Preconditions>,
+        origin: crate::ancestry_guard::CreateOrigin,
+    ) -> Result<bool, InvokeError> {
+        self.inner.object_put_blob_origin(p, who, ct, bytes, pre, origin)
+    }
+    fn object_access(
+        &self,
+        p: &str,
+        who: &crate::auth::Principal,
+    ) -> Result<Option<crate::executors::ObjectAccess>, InvokeError> {
+        self.inner.object_access(p, who)
+    }
+    fn object_provenance(
+        &self,
+        p: &str,
+        who: &crate::auth::Principal,
+    ) -> Result<Option<serde_json::Value>, InvokeError> {
+        self.inner.object_provenance(p, who)
+    }
+    fn object_get_blob_checked(
+        &self,
+        p: &str,
+        who: &crate::auth::Principal,
+    ) -> Result<Option<(String, Vec<u8>)>, InvokeError> {
+        self.inner.object_get_blob_checked(p, who)
+    }
+    fn object_directly_readable(&self, p: &str, who: &crate::auth::Principal) -> bool {
+        self.inner.object_directly_readable(p, who)
+    }
+    fn object_directly_readable_checked(&self, p: &str, who: &crate::auth::Principal) -> Result<bool, InvokeError> {
+        self.inner.object_directly_readable_checked(p, who)
+    }
+    fn object_write_allowed_checked(&self, p: &str, who: &crate::auth::Principal) -> Result<bool, InvokeError> {
+        self.inner.object_write_allowed_checked(p, who)
+    }
+    fn readers_can_read(&self, p: &str, who: &crate::auth::Principal) -> crate::policy::Decision {
+        self.inner.readers_can_read(p, who)
+    }
+    fn object_get_repr(&self, p: &str, who: &crate::auth::Principal) -> ObjectRepr {
+        self.inner.object_get_repr(p, who)
+    }
+    fn object_owner(&self, p: &str) -> Result<Option<String>, InvokeError> {
+        self.inner.object_owner(p)
+    }
+    fn object_policy(
+        &self,
+        p: &str,
+        who: &crate::auth::Principal,
+        raw: bool,
+    ) -> Result<Option<(String, crate::store::ObjectPolicyRecord, Option<String>)>, InvokeError> {
         self.inner.object_policy(p, who, raw)
     }
-    fn object_own_policy_raw(&self, p: &str) -> Option<String> { self.inner.object_own_policy_raw(p) }
-    fn accessor_read_advisory(&self, r: &str, who: &crate::auth::Principal, anon: bool) -> Option<crate::executors::AccessorAdvisory> { self.inner.accessor_read_advisory(r, who, anon) }
-    fn object_delete(&self, p: &str, who: &crate::auth::Principal, cascade: bool, pre: Option<&crate::Preconditions>) -> Result<(), InvokeError> {
-        self.inner.object_delete(p, who, cascade, pre)
+    fn object_own_policy_raw(&self, p: &str) -> std::result::Result<Option<String>, crate::wasm_exec::InvokeError> {
+        self.inner.object_own_policy_raw(p)
     }
-    fn quota_exceeded(&self, tenant: &str) -> Option<crate::quota::QuotaHit> { self.inner.quota_exceeded(tenant) }
-    fn quota_debit(&self, tenant: &str, fuel: u64) { self.inner.quota_debit(tenant, fuel) }
-    fn secret_mount_put(&self, p: &str, who: &crate::auth::Principal, value: zeroize::Zeroizing<Vec<u8>>, other: crate::store::Attrs, pre: &crate::Preconditions) -> Result<bool, InvokeError> {
-        self.inner.secret_mount_put(p, who, value, other, pre)
+    fn accessor_read_advisory(
+        &self,
+        r: &str,
+        who: &crate::auth::Principal,
+        anon: bool,
+    ) -> Option<crate::executors::AccessorAdvisory> {
+        self.inner.accessor_read_advisory(r, who, anon)
     }
-    fn secret_mount_delete(&self, p: &str, who: &crate::auth::Principal, pre: &crate::Preconditions, cascade: bool) -> Result<(), InvokeError> { self.inner.secret_mount_delete(p, who, pre, cascade) }
+    fn object_delete(
+        &self,
+        p: &str,
+        who: &crate::auth::Principal,
+        cascade: bool,
+        pre: Option<&crate::Preconditions>,
+    ) -> Result<(), InvokeError> {
+        self.inner.object_delete(p, who, crate::wasm_exec::CascadeMode::of_coupled(cascade), pre)
+    }
+    fn quota_exceeded(&self, tenant: &str) -> Option<crate::quota::QuotaHit> {
+        self.inner.quota_exceeded(tenant)
+    }
+    fn quota_debit(&self, tenant: &str, fuel: u64) {
+        self.inner.quota_debit(tenant, fuel)
+    }
+    fn secret_seal(
+        &self,
+        p: &str,
+        who: &crate::auth::Principal,
+        value: zeroize::Zeroizing<Vec<u8>>,
+        if_version: Option<&str>,
+        origin: crate::ancestry_guard::CreateOrigin,
+    ) -> Result<crate::wasm_exec::Sealed, InvokeError> {
+        self.inner.secret_seal(p, who, value, if_version, origin)
+    }
+    fn secret_mount_delete(
+        &self,
+        p: &str,
+        who: &crate::auth::Principal,
+        pre: &crate::Preconditions,
+        cascade: bool,
+    ) -> Result<(), InvokeError> {
+        self.inner.secret_mount_delete(p, who, pre, cascade)
+    }
 }
 
 /// Every `admin reown by` audit line captured so far.
@@ -1600,7 +2352,6 @@ fn capture() -> (CaptureLayer, tracing::subscriber::DefaultGuard) {
 /// A store fault on the blob read inside the per-verb move must leave the store and this node's
 /// registry in agreement: a half-moved verb (store says alice, registry says bob) would leave bob
 /// with manage and elevation here, and his next policy PUT would write him back as owner.
-#[tokio::test]
 async fn reown_blob_read_fault_leaves_store_and_registry_in_agreement() {
     let Some(runner) = have_runner() else { return };
     for b in backends() {
@@ -1627,17 +2378,36 @@ async fn reown_blob_read_fault_leaves_store_and_registry_in_agreement() {
             let inv = fx.invoke("carol", &elev).await;
             assert_eq!(inv.status, StatusCode::OK, "[{n}] {}", inv.text);
             fx.assert_not_run_as_bob(&inv.text, &format!("[{n}] after the reown"));
-            let put = raw(&fx.st, "PUT", &format!("/v1/{}/policy", enc(&elev)), Some(&fx.bob), Some("application/json"), r#"{"execute":["public"]}"#).await;
+            let put = raw(
+                &fx.st,
+                "PUT",
+                &format!("/act/{}/policy", enc(&elev)),
+                Some(&fx.bob),
+                Some("application/json"),
+                r#"{"execute":["public"]}"#,
+            )
+            .await;
             assert_eq!(put.status, StatusCode::FORBIDDEN, "[{n}] the old owner is refused manage: {}", put.text);
         }
 
         // A retry completes the move.
         let retry = fx.op_ok(&fx.acme, false).await;
-        assert!(routes(&retry).contains(&elev) || rec.owner == "alice", "[{n}] the retry moves what the fault stopped: {retry}");
+        assert!(
+            routes(&retry).contains(&elev) || rec.owner == "alice",
+            "[{n}] the retry moves what the fault stopped: {retry}"
+        );
         assert_eq!(fx.verb_owner("alice", &elev).await, "alice", "[{n}] after the retry alice owns it");
         let m = fx.meta("alice", &elev).await;
         assert!(m["verb"].get("runsAs").is_none(), "[{n}] and it is no longer elevated: {m}");
-        let put = raw(&fx.st, "PUT", &format!("/v1/{}/policy", enc(&elev)), Some(&fx.bob), Some("application/json"), r#"{"execute":["public"]}"#).await;
+        let put = raw(
+            &fx.st,
+            "PUT",
+            &format!("/act/{}/policy", enc(&elev)),
+            Some(&fx.bob),
+            Some("application/json"),
+            r#"{"execute":["public"]}"#,
+        )
+        .await;
         assert_eq!(put.status, StatusCode::FORBIDDEN, "[{n}] bob is refused after the retry: {}", put.text);
         let inv = fx.invoke("carol", &elev).await;
         fx.assert_not_run_as_bob(&inv.text, &format!("[{n}]"));
@@ -1647,7 +2417,6 @@ async fn reown_blob_read_fault_leaves_store_and_registry_in_agreement() {
 // 34 (I1b)
 /// A store fault while reading the deployment records inside the per-verb move is a 500, never a
 /// 200 that silently skips the verb (leaving it bob's and elevated).
-#[tokio::test]
 async fn reown_deployment_read_fault_is_500_not_a_silent_skip() {
     let Some(runner) = have_runner() else { return };
     for b in backends() {
@@ -1661,7 +2430,12 @@ async fn reown_deployment_read_fault_is_500_not_a_silent_skip() {
         ps.dep_reads_ok.store(1, Ordering::SeqCst);
         let r = fx.op_reown(&fx.acme, false, false).await;
         ps.dep_reads_ok.store(-1, Ordering::SeqCst);
-        assert_eq!(r.status, StatusCode::INTERNAL_SERVER_ERROR, "[{n}] a store fault is a 500, never a 200 that skips the verb: {}", r.text);
+        assert_eq!(
+            r.status,
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "[{n}] a store fault is a 500, never a 200 that skips the verb: {}",
+            r.text
+        );
 
         // Nothing is left half-done: store and registry agree, and the retry finishes it.
         let rec = ps.deployment(&elev).expect("store read").expect("record");
@@ -1678,7 +2452,6 @@ async fn reown_deployment_read_fault_is_500_not_a_silent_skip() {
 /// client or proxy timeout): the move still completes on the blocking pool, so its record must
 /// too. (The line must be emitted where the dispatch is carried across `spawn_blocking`, as
 /// `invoke.rs` does, or from a drop guard on the handler side.)
-#[tokio::test]
 async fn reown_audit_line_is_written_when_the_response_is_dropped() {
     let Some(runner) = have_runner() else { return };
     let (layer, _guard) = capture();
@@ -1726,7 +2499,6 @@ async fn reown_audit_line_is_written_when_the_response_is_dropped() {
 /// restact#674: an operator-supplied path carrying a bidi override or other format character is
 /// escaped in the audit line, as a control character is, so the line cannot be made to read
 /// differently in an operator's viewer.
-#[tokio::test]
 async fn reown_audit_line_escapes_bidi_and_format_characters_in_the_path() {
     let Some(runner) = have_runner() else { return };
     let (layer, _guard) = capture();
@@ -1739,18 +2511,32 @@ async fn reown_audit_line_escapes_bidi_and_format_characters_in_the_path() {
     let body = Bytes::from(json!({"from": "bob", "to": "alice", "path": crafted, "subtree": true}).to_string());
     let _ = crate::admin_reown::admin_reown(State(fx.st.clone()), headers, body).await;
     let lines = audit_lines(&layer);
-    assert_eq!(lines.len(), 1, "the crafted-path call must reach the audit line (else this test is vacuous): {lines:?}");
+    assert_eq!(
+        lines.len(),
+        1,
+        "the crafted-path call must reach the audit line (else this test is vacuous): {lines:?}"
+    );
     for c in ['\u{202e}', '\u{200b}', '\u{2066}', '\u{feff}'] {
         assert!(!lines[0].contains(c), "U+{:04X} reached the audit line raw: {:?}", c as u32, lines[0]);
     }
     assert!(lines[0].contains("\\u{202e}"), "escaped form present: {:?}", lines[0]);
 }
 
+#[test]
+fn reown_blob_read_fault_line_escapes_cases() {
+    crate::tests::test_support::run_isolated_async_cases!(
+        unpaused;
+        reown_blob_read_fault_leaves_store_and_registry_in_agreement,
+        reown_deployment_read_fault_is_500_not_a_silent_skip,
+        reown_audit_line_is_written_when_the_response_is_dropped,
+        reown_audit_line_escapes_bidi_and_format_characters_in_the_path,
+    );
+}
+
 // 36 (m1)
 /// A `set_policy` conflict on the policy PUT is a 409 `conflict`, never a 503 `unavailable`: a
 /// reown that lands between the PUT's owner read and its write makes the executor answer
 /// `Conflict`. Driven through the handler's error arm with an executor that answers it.
-#[tokio::test]
 async fn policy_put_set_policy_conflict_is_409() {
     let Some(runner) = have_runner() else { return };
     let store: Arc<dyn Store> = Arc::new(MemStore::new());
@@ -1761,7 +2547,7 @@ async fn policy_put_set_policy_conflict_is_409() {
     let st = state_with(exec.clone(), store, None);
     let fx = Fx::with_state(st, &runner, None);
     fx.seed().await;
-    let url = format!("/v1/{}/policy", enc(&fx.v()));
+    let url = format!("/act/{}/policy", enc(&fx.v()));
     let body = r#"{"execute":["public"]}"#;
     let ok = raw(&fx.st, "PUT", &url, Some(&fx.bob), Some("application/json"), body).await;
     assert_eq!(ok.status, StatusCode::NO_CONTENT, "control: the PUT works while no conflict is injected: {}", ok.text);
@@ -1774,7 +2560,6 @@ async fn policy_put_set_policy_conflict_is_409() {
 
 // 37 (m3)
 /// The audit line of a call that stopped part-way carries a marker a success line does not.
-#[tokio::test]
 async fn reown_audit_line_marks_a_partway_stop() {
     let Some(runner) = have_runner() else { return };
     let (layer, _guard) = capture();
@@ -1787,19 +2572,26 @@ async fn reown_audit_line_marks_a_partway_stop() {
     fs.arm(0);
     let lines = audit_lines(&layer);
     assert_eq!(lines.len(), 1, "one audit line for the failed call: {lines:?}");
-    assert!(lines[0].to_lowercase().contains("part-way"), "the failed call's line says it stopped part-way: {}", lines[0]);
+    assert!(
+        lines[0].to_lowercase().contains("part-way"),
+        "the failed call's line says it stopped part-way: {}",
+        lines[0]
+    );
 
     let retry = fx.op_ok(&fx.acme, true).await;
     assert_eq!(retry["objects"], json!(1), "{retry}");
     let lines = audit_lines(&layer);
     assert_eq!(lines.len(), 2, "{lines:?}");
-    assert!(!lines[1].to_lowercase().contains("part-way"), "a completed call's line carries no such marker: {}", lines[1]);
+    assert!(
+        !lines[1].to_lowercase().contains("part-way"),
+        "a completed call's line carries no such marker: {}",
+        lines[1]
+    );
 }
 
 // 38 (m4)
 /// `from`/`to` are matched exactly against the stored owner, so a value with leading or trailing
 /// whitespace can only orphan what it moves (or move nothing): it is refused, and nothing moves.
-#[tokio::test]
 async fn reown_subject_with_surrounding_whitespace_is_400_and_moves_nothing() {
     each_backend!(fx, {
         fx.seed().await;
@@ -1808,7 +2600,14 @@ async fn reown_subject_with_surrounding_whitespace_is_400_and_moves_nothing() {
         ok["dryRun"] = json!(true);
         let r = fx.reown(Some(&fx.op), &ok).await;
         assert_eq!(r.status, StatusCode::OK, "control: {}", r.text);
-        for (k, v) in [("from", " bob"), ("from", "bob "), ("from", "\u{a0}bob"), ("to", " alice"), ("to", "alice "), ("to", "al ice\u{a0}")] {
+        for (k, v) in [
+            ("from", " bob"),
+            ("from", "bob "),
+            ("from", "\u{a0}bob"),
+            ("to", " alice"),
+            ("to", "alice "),
+            ("to", "al ice\u{a0}"),
+        ] {
             let mut b = base.clone();
             b[k] = json!(v);
             let r = fx.reown(Some(&fx.op), &b).await;
@@ -1821,10 +2620,19 @@ async fn reown_subject_with_surrounding_whitespace_is_400_and_moves_nothing() {
     });
 }
 
+#[test]
+fn policy_put_conflict_line_surrounding_cases() {
+    crate::tests::test_support::run_isolated_async_cases!(
+        unpaused;
+        policy_put_set_policy_conflict_is_409,
+        reown_audit_line_marks_a_partway_stop,
+        reown_subject_with_surrounding_whitespace_is_400_and_moves_nothing,
+    );
+}
+
 // 39 (m5)
 /// With the route off an oversized body is a 404 (the gate comes before the body), and with it on
 /// a body over the route's own small cap (~64 KiB) is a 413 while a small valid body is served.
-#[tokio::test]
 async fn reown_body_limit_is_after_the_off_gate_and_small_when_on() {
     for b in backends() {
         let n = b.name;
@@ -1838,7 +2646,15 @@ async fn reown_body_limit_is_after_the_off_gate_and_small_when_on() {
         assert_eq!(r.status, StatusCode::NOT_FOUND, "[{n}] off: anonymous too");
 
         let on = gate_state(b.store.clone(), true);
-        let small = raw(&on, "POST", "/admin/reown", Some(&token("op")), Some("application/json"), &valid_body(&path).to_string()).await;
+        let small = raw(
+            &on,
+            "POST",
+            "/admin/reown",
+            Some(&token("op")),
+            Some("application/json"),
+            &valid_body(&path).to_string(),
+        )
+        .await;
         assert_eq!(small.status, StatusCode::OK, "[{n}] control: a small valid body is served: {}", small.text);
         let big = format!(r#"{{"from":"bob","to":"alice","path":"{path}","pad":"{}"}}"#, "x".repeat(100 * 1024));
         let r = raw(&on, "POST", "/admin/reown", Some(&token("op")), Some("application/json"), &big).await;
@@ -1849,12 +2665,17 @@ async fn reown_body_limit_is_after_the_off_gate_and_small_when_on() {
 // 40 (m7)
 /// A reown notifies the registry-change coordinator for every verb it moves (peers reload the
 /// route from the shared store), and a dry run or a refused call notifies nothing.
-#[tokio::test]
 async fn reown_notifies_the_registry_change_coordinator() {
     let Some(runner) = have_runner() else { return };
     let store: Arc<dyn Store> = Arc::new(MemStore::new());
     let coord = RecCoord::new(store.clone());
-    let exec = WasmtimeExecutor::with_backends(store.clone(), coord.clone(), Arc::new(crate::quota::Quotas::from_env()), crate::wasm_exec::StoreRole::Server).expect("executor");
+    let exec = WasmtimeExecutor::with_backends(
+        store.clone(),
+        coord.clone(),
+        Arc::new(crate::quota::Quotas::from_env()),
+        crate::wasm_exec::StoreRole::Server,
+    )
+    .expect("executor");
     let st = state_with(Arc::new(exec), store, Some(coord.clone()));
     let fx = Fx::with_state(st, &runner, None);
     fx.seed().await;
@@ -1880,7 +2701,13 @@ async fn reown_notifies_the_registry_change_coordinator() {
 fn rec_state(ps: &Arc<ProbeStore>) -> (Arc<AppState>, Arc<RecCoord>) {
     let store: Arc<dyn Store> = ps.clone();
     let coord = RecCoord::new(store.clone());
-    let exec = WasmtimeExecutor::with_backends(store.clone(), coord.clone(), Arc::new(crate::quota::Quotas::from_env()), crate::wasm_exec::StoreRole::Server).expect("executor");
+    let exec = WasmtimeExecutor::with_backends(
+        store.clone(),
+        coord.clone(),
+        Arc::new(crate::quota::Quotas::from_env()),
+        crate::wasm_exec::StoreRole::Server,
+    )
+    .expect("executor");
     (state_with(Arc::new(exec), store, Some(coord.clone())), coord)
 }
 
@@ -1893,7 +2720,11 @@ async fn assert_failed_write_recovers(fx: &Fx, store: &Arc<dyn Store>, coord: &R
     assert_eq!(reg.policy.owner, rec.owner, "[{label}] registry and store agree on the owner (store: {})", rec.owner);
     assert_eq!(reg.runs_as_owner, rec.runs_as_owner, "[{label}] ... on runs_as");
     assert_eq!(reg.invoker_grant, rec.invoker_grant, "[{label}] ... on the invoker grant");
-    assert!(coord.notes().contains(&elev), "[{label}] peers are told to reload the route after a write was attempted: {:?}", coord.notes());
+    assert!(
+        coord.notes().contains(&elev),
+        "[{label}] peers are told to reload the route after a write was attempted: {:?}",
+        coord.notes()
+    );
 
     let retry = fx.op_reown(&fx.acme, false, false).await;
     assert_eq!(retry.status, StatusCode::OK, "[{label}] the retry succeeds: {}", retry.text);
@@ -1903,7 +2734,15 @@ async fn assert_failed_write_recovers(fx: &Fx, store: &Arc<dyn Store>, coord: &R
     let reg = fx.st.exec.verb_registration_at(&elev).expect("registered");
     assert_eq!(reg.policy.owner, "alice", "[{label}] the registry says alice");
     assert!(!reg.runs_as_owner && !reg.invoker_grant, "[{label}] and not elevated");
-    let put = raw(&fx.st, "PUT", &format!("/v1/{}/policy", enc(&elev)), Some(&fx.bob), Some("application/json"), r#"{"execute":["public"]}"#).await;
+    let put = raw(
+        &fx.st,
+        "PUT",
+        &format!("/act/{}/policy", enc(&elev)),
+        Some(&fx.bob),
+        Some("application/json"),
+        r#"{"execute":["public"]}"#,
+    )
+    .await;
     assert_eq!(put.status, StatusCode::FORBIDDEN, "[{label}] bob is refused manage: {}", put.text);
     let inv = fx.invoke("carol", &elev).await;
     fx.assert_not_run_as_bob(&inv.text, &format!("[{label}]"));
@@ -1913,7 +2752,6 @@ async fn assert_failed_write_recovers(fx: &Fx, store: &Arc<dyn Store>, coord: &R
 /// `put_deployment` that COMMITS and then reports an error (PostgreSQL's lost COMMIT ack) is a
 /// 500 that must still reload the route and notify peers: the store says alice, so the registry
 /// may not keep bob.
-#[tokio::test]
 async fn reown_put_deployment_committed_then_error_reloads_and_notifies() {
     let Some(runner) = have_runner() else { return };
     let ps = ProbeStore::new(Arc::new(MemStore::new()));
@@ -1929,11 +2767,20 @@ async fn reown_put_deployment_committed_then_error_reloads_and_notifies() {
     assert_failed_write_recovers(&fx, &store, &coord, "committed-then-error").await;
 }
 
+#[test]
+fn reown_body_limit_registry_deployment_cases() {
+    crate::tests::test_support::run_isolated_async_cases!(
+        unpaused;
+        reown_body_limit_is_after_the_off_gate_and_small_when_on,
+        reown_notifies_the_registry_change_coordinator,
+        reown_put_deployment_committed_then_error_reloads_and_notifies,
+    );
+}
+
 // 42 (I1-residual b, store does not commit)
 /// `put_deployment` that errors WITHOUT committing is a 500 that leaves bob owning in both the
 /// store and the registry, still notifies peers (they hold no stale state, but the call is
 /// uniform on any failure after a write was attempted), and a retry moves the verb.
-#[tokio::test]
 async fn reown_put_deployment_error_leaves_agreement_notifies_and_retry_moves() {
     let Some(runner) = have_runner() else { return };
     let ps = ProbeStore::new(Arc::new(MemStore::new()));
@@ -1953,7 +2800,6 @@ async fn reown_put_deployment_error_leaves_agreement_notifies_and_retry_moves() 
 /// The same on the default FsStore with the data dir refusing the manifest write: the store's
 /// reads must not run ahead of the disk, so store, disk and registry all still say bob, and a
 /// retry (once the dir is writable) moves the verb instead of answering 200 with it skipped.
-#[tokio::test]
 async fn reown_fs_manifest_write_failure_leaves_agreement_and_retry_moves() {
     use std::os::unix::fs::PermissionsExt;
     let Some(runner) = have_runner() else { return };
@@ -1999,7 +2845,6 @@ async fn reown_fs_manifest_write_failure_leaves_agreement_and_retry_moves() {
 /// A transient indexing failure AFTER the store write (a legacy record whose code fails to compile
 /// once) is a 500, but the store already says alice: the registry must follow it, peers must be
 /// told, and a retry leaves the verb moved. (Removing the reload from this branch survived.)
-#[tokio::test]
 async fn reown_index_failure_after_the_write_reloads_and_notifies() {
     let Some(runner) = have_runner() else { return };
     let ps = ProbeStore::new(Arc::new(MemStore::new()));
@@ -2018,22 +2863,47 @@ async fn reown_index_failure_after_the_write_reloads_and_notifies() {
     assert_eq!(reg.policy.owner, "alice", "the registry follows the store after the failed indexing");
     assert!(!reg.runs_as_owner && !reg.invoker_grant, "and is no longer elevated");
     assert!(coord.notes().contains(&elev), "peers are told to reload: {:?}", coord.notes());
-    let put = raw(&fx.st, "PUT", &format!("/v1/{}/policy", enc(&elev)), Some(&fx.bob), Some("application/json"), r#"{"execute":["public"]}"#).await;
+    let put = raw(
+        &fx.st,
+        "PUT",
+        &format!("/act/{}/policy", enc(&elev)),
+        Some(&fx.bob),
+        Some("application/json"),
+        r#"{"execute":["public"]}"#,
+    )
+    .await;
     assert_eq!(put.status, StatusCode::FORBIDDEN, "bob is refused manage: {}", put.text);
     let retry = fx.op_reown(&fx.acme, false, false).await;
     assert_eq!(retry.status, StatusCode::OK, "{}", retry.text);
     // The reown wrote back the record it read as legacy, which has no script binding, so the verb is refused and
     // runs as nobody.
-    assert!(store.deployment(&elev).unwrap().unwrap().source_sha256.is_none(), "precondition: the stored record is the legacy one");
+    assert!(
+        store.deployment(&elev).unwrap().unwrap().source_sha256.is_none(),
+        "precondition: the stored record is the legacy one"
+    );
     let inv = fx.invoke("carol", &elev).await;
-    assert_eq!(inv.status, StatusCode::UNPROCESSABLE_ENTITY, "after the retry the scriptless verb is refused: {}", inv.text);
+    assert_eq!(
+        inv.status,
+        StatusCode::UNPROCESSABLE_ENTITY,
+        "after the retry the scriptless verb is refused: {}",
+        inv.text
+    );
     assert!(inv.text.contains("script frame"), "after the retry: refused for its missing script: {}", inv.text);
+}
+
+#[test]
+fn reown_put_deployment_manifest_failure_cases() {
+    crate::tests::test_support::run_isolated_async_cases!(
+        unpaused;
+        reown_put_deployment_error_leaves_agreement_notifies_and_retry_moves,
+        reown_fs_manifest_write_failure_leaves_agreement_and_retry_moves,
+        reown_index_failure_after_the_write_reloads_and_notifies,
+    );
 }
 
 // 45 (m-b)
 /// A panic inside the blocking closure still writes exactly one audit line, marked part-way: verbs
 /// may already have moved, so the operator's record must exist.
-#[tokio::test]
 async fn reown_panic_in_the_blocking_closure_still_writes_one_partway_audit_line() {
     let Some(runner) = have_runner() else { return };
     let (layer, _guard) = capture();
@@ -2044,7 +2914,11 @@ async fn reown_panic_in_the_blocking_closure_still_writes_one_partway_audit_line
     let r = fx.op_reown(&fx.acme, true, false).await;
     ps.panic_attrs.store(false, Ordering::SeqCst);
     assert_eq!(r.status, StatusCode::INTERNAL_SERVER_ERROR, "{}", r.text);
-    assert_eq!(fx.verb_owner("alice", &fx.v()).await, "alice", "precondition: verbs had already moved when the closure panicked");
+    assert_eq!(
+        fx.verb_owner("alice", &fx.v()).await,
+        "alice",
+        "precondition: verbs had already moved when the closure panicked"
+    );
     let lines = audit_lines(&layer);
     assert_eq!(lines.len(), 1, "exactly one audit line for the panicked call: {lines:?}");
     assert!(lines[0].to_lowercase().contains("part-way"), "marked as stopped part-way: {}", lines[0]);
@@ -2054,7 +2928,6 @@ async fn reown_panic_in_the_blocking_closure_still_writes_one_partway_audit_line
 /// The audit event is emitted inside the request's span (the `http.server` span of
 /// `/admin/reown`), so the exported log record keeps its trace and span ids: the span must cross
 /// `spawn_blocking` along with the dispatch.
-#[tokio::test]
 async fn reown_audit_event_carries_the_request_span() {
     let Some(runner) = have_runner() else { return };
     let (layer, _guard) = capture();
@@ -2116,7 +2989,9 @@ async fn reown_with_anchor_held(binding: crate::policy::ObjectBinding) -> (Strin
     held_rx.recv().expect("the anchor is held");
     let body = json!({"from": "bob", "to": "alice", "path": "ws/a", "subtree": true, "dryRun": false}).to_string();
     let st2 = st.clone();
-    let call = tokio::spawn(async move { raw(&st2, "POST", "/admin/reown", Some(&token("op")), Some("application/json"), &body).await });
+    let call = tokio::spawn(async move {
+        raw(&st2, "POST", "/admin/reown", Some(&token("op")), Some("application/json"), &body).await
+    });
     if binding.is_coupled() {
         tokio::time::sleep(std::time::Duration::from_millis(300)).await;
     } else {
@@ -2130,11 +3005,13 @@ async fn reown_with_anchor_held(binding: crate::policy::ObjectBinding) -> (Strin
     let returned = call.is_finished();
     release_tx.send(()).unwrap();
     holder.join().expect("holder");
-    let r = tokio::time::timeout(std::time::Duration::from_secs(30), call).await.expect("the call finishes after the release").expect("join");
+    let r = tokio::time::timeout(std::time::Duration::from_secs(30), call)
+        .await
+        .expect("the call finishes after the release")
+        .expect("join");
     (during, r.status, returned, r.text)
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn reown_under_a_coupled_binding_waits_for_the_anchor_lock() {
     let (during, status, returned, text) = reown_with_anchor_held(crate::policy::ObjectBinding::Strict).await;
     assert_eq!(during, "bob", "reown moved the verb while the anchor lock was held (coupled binding)");
@@ -2142,7 +3019,6 @@ async fn reown_under_a_coupled_binding_waits_for_the_anchor_lock() {
     assert_eq!(status, StatusCode::OK, "{text}");
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn reown_under_an_implicit_binding_takes_no_anchor_lock() {
     let (during, status, returned, text) = reown_with_anchor_held(crate::policy::ObjectBinding::Implicit).await;
     assert_eq!(during, "alice", "implicit binding: no anchor lock, so the move is not held up");
@@ -2150,24 +3026,38 @@ async fn reown_under_an_implicit_binding_takes_no_anchor_lock() {
     assert_eq!(status, StatusCode::OK, "{text}");
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn reown_under_coupled_implicit_cases() {
+    crate::tests::test_support::run_async_cases!(
+        reown_under_a_coupled_binding_waits_for_the_anchor_lock,
+        reown_under_an_implicit_binding_takes_no_anchor_lock,
+    );
+}
+
 // ---- ADR-0148 cell 5 (restactd#252): the object ETag covers `$owner` ---------------------------
 
 /// Reassigning a public-read object's `$owner` from alice to carol moves bob's tag, and the new
 /// owner's `PUT` with the pre-move tag is `412`, then succeeds with a fresh tag. Fails today: the
 /// tag is over the readable map, which never holds `$owner`, so the move leaves it unchanged.
-#[tokio::test]
 async fn adr0148_c5_an_owner_reassignment_moves_the_tag() {
     for b in backends() {
         let n = b.name;
         let st = with_reown_policy(state_on(b.store.clone()), &["sub:op"]);
         let (alice, bob, carol, op) = (token("alice"), token("bob"), token("carol"), token("op"));
         let path = format!("ws{}/c5", new_tag());
-        let r = raw(&st, "PUT", &format!("/v1/{path}"), Some(&alice), Some("application/json"), r#"{"k":"v"}"#).await;
+        let r = raw(&st, "PUT", &format!("/act/{path}"), Some(&alice), Some("application/json"), r#"{"k":"v"}"#).await;
         assert_eq!(r.status, StatusCode::CREATED, "[{n}] {}", r.text);
         let tag_of = |who: String| {
             let (st, path) = (st.clone(), path.clone());
             async move {
-                let resp = crate::tests::grants_tests::send(crate::grants::test_router(&st), "GET", &format!("/v1/{path}"), Some(&who), None).await;
+                let resp = crate::tests::grants_tests::send(
+                    crate::grants::test_router(&st),
+                    "GET",
+                    &format!("/act/{path}"),
+                    Some(&who),
+                    None,
+                )
+                .await;
                 assert_eq!(resp.status, StatusCode::OK, "{}", resp.text);
                 resp.headers.get(header::ETAG).and_then(|v| v.to_str().ok()).expect("ETag").to_string()
             }
@@ -2183,7 +3073,7 @@ async fn adr0148_c5_an_owner_reassignment_moves_the_tag() {
             async move {
                 let rb = Request::builder()
                     .method("PUT")
-                    .uri(format!("/v1/{path}"))
+                    .uri(format!("/act/{path}"))
                     .header(header::AUTHORIZATION, format!("Bearer {carol}"))
                     .header(header::CONTENT_TYPE, "application/json")
                     .header(header::IF_MATCH, tag);
@@ -2191,9 +3081,23 @@ async fn adr0148_c5_an_owner_reassignment_moves_the_tag() {
             }
         };
         // The new owner's PUT with the pre-move tag: refused (members are unchanged since).
-        assert_eq!(put(carol_before, r#"{"k":"x"}"#).await, StatusCode::PRECONDITION_FAILED, "[{n}] ADR-0148: the pre-move tag is refused");
+        assert_eq!(
+            put(carol_before, r#"{"k":"x"}"#).await,
+            StatusCode::PRECONDITION_FAILED,
+            "[{n}] ADR-0148: the pre-move tag is refused"
+        );
         assert_eq!(st.store.get_attrs(&path).unwrap().get("k"), Some(&json!("v")), "[{n}] nothing written");
         let fresh = tag_of(carol.clone()).await;
         assert_eq!(put(fresh, r#"{"k":"x"}"#).await, StatusCode::NO_CONTENT, "[{n}] a fresh tag succeeds");
     }
+}
+
+#[test]
+fn reown_panic_blocking_event_owner_cases() {
+    crate::tests::test_support::run_isolated_async_cases!(
+        unpaused;
+        reown_panic_in_the_blocking_closure_still_writes_one_partway_audit_line,
+        reown_audit_event_carries_the_request_span,
+        adr0148_c5_an_owner_reassignment_moves_the_tag,
+    );
 }

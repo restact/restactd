@@ -60,7 +60,7 @@ async fn world(w: &W) -> (String, String, String, String, String, String, String
     .await;
     // Stamp the function under bob's delegation, then kill the grant: a dead stamp.
     let (g, dt) = w.grant(&at, &bob, false).await;
-    let r = w.src("PUT", &format!("/v1/{f}:who/code"), &dt, WHO).await;
+    let r = w.src("PUT", &format!("/act/{f}:who/code"), &dt, WHO).await;
     assert!(r.status.is_success(), "delegated code replacement: {}", r.text);
     w.kill(&at, &g).await;
     (at, f, hop, rew, forge, fhop, inj)
@@ -69,21 +69,23 @@ async fn world(w: &W) -> (String, String, String, String, String, String, String
 async fn gate(w: &W) {
     let (at, f, hop, rew, forge, fhop, inj) = world(w).await;
     // Control: the function itself refuses directly (the host's own answer).
-    let direct = w.req("GET", &format!("/v1/{f}:who"), None, None).await;
+    let direct = w.req("GET", &format!("/act/{f}:who"), None, None).await;
     bound(&direct, "control: direct hit of the dead stamp");
-    let host_detail = serde_json::from_str::<Value>(&direct.text).unwrap()["detail"]
-        .as_str()
-        .unwrap()
-        .to_string();
+    let host_detail = serde_json::from_str::<Value>(&direct.text).unwrap()["detail"].as_str().unwrap().to_string();
 
     // 1. A verb that throws the code with no real refusal: 422, the code absent.
-    for (what, route) in [("forging verb", format!("{forge}:run")), ("hop over a forging verb", format!("{fhop}:run"))] {
+    for (what, route) in [("forging verb", format!("{forge}:run")), ("hop over a forging verb", format!("{fhop}:run"))]
+    {
         let r = w.hit(&at, &route).await;
         assert_eq!(r.status, StatusCode::UNPROCESSABLE_ENTITY, "{what}: {}", r.text);
         assert_ne!(code(&r), "delegation-bound", "{what}: {}", r.text);
         let v: Value = serde_json::from_str(&r.text).unwrap();
         assert_eq!(v["restact_code"], "invalid-input", "{what}: {}", r.text);
-        assert!(v["detail"].as_str().unwrap().contains("delegation-bound"), "{what}: the detail names the attempted code: {}", r.text);
+        assert!(
+            v["detail"].as_str().unwrap().contains("delegation-bound"),
+            "{what}: the detail names the attempted code: {}",
+            r.text
+        );
     }
 
     // 2. A real refusal propagated through a hop: 403 with the HOST's detail.
@@ -106,7 +108,10 @@ async fn gate(w: &W) {
     let r = w.hit(&at, &format!("{inj}:run")).await;
     bound(&r, "injecting hop");
     let d = serde_json::from_str::<Value>(&r.text).unwrap()["detail"].as_str().unwrap().to_string();
-    assert!(!d.contains("MARKER") && !d.contains('\n') && !d.contains("FORGED"), "guest text in the host detail: {d:?}");
+    assert!(
+        !d.contains("MARKER") && !d.contains('\n') && !d.contains("FORGED"),
+        "guest text in the host detail: {d:?}"
+    );
     assert_eq!(d, host_detail, "injecting hop: exactly the host's sentence");
 }
 
@@ -138,10 +143,19 @@ async fn tree_isolation(w: &W) {
     .await;
     let r = w.hit(&at, &format!("{outer}:run")).await;
     assert_eq!(w.text(&at, &mark, "r").await, "refused", "the hook was really refused in its own tree");
-    assert_eq!(r.status, StatusCode::UNPROCESSABLE_ENTITY, "a refusal in another tree must not honour this tree's forgery: {}", r.text);
+    assert_eq!(
+        r.status,
+        StatusCode::UNPROCESSABLE_ENTITY,
+        "a refusal in another tree must not honour this tree's forgery: {}",
+        r.text
+    );
     let v: Value = serde_json::from_str(&r.text).unwrap();
     assert_eq!(v["restact_code"], "invalid-input", "{}", r.text);
-    assert!(v["detail"].as_str().unwrap().contains("delegation-bound"), "the detail names the attempted code: {}", r.text);
+    assert!(
+        v["detail"].as_str().unwrap().contains("delegation-bound"),
+        "the detail names the attempted code: {}",
+        r.text
+    );
 }
 
 #[tokio::test(flavor = "multi_thread")]

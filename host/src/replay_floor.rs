@@ -39,7 +39,11 @@ pub(crate) fn mark_seq(attrs: &Attrs, epoch: &str, boot_seq: u64) -> u64 {
     }
     let Some((e, seq)) = v.as_str().and_then(|s| s.rsplit_once(':')) else { return u64::MAX };
     let Ok(seq) = seq.parse::<u64>() else { return u64::MAX };
-    if e == epoch { seq } else { boot_seq }
+    if e == epoch {
+        seq
+    } else {
+        boot_seq
+    }
 }
 
 /// What a late delivery may do with a topic's events (ADR-0156 D8, ADR-0158 D7/D8).
@@ -81,7 +85,15 @@ impl ReadProps {
             .collect();
         names.sort();
         names.dedup();
-        Self(names.into_iter().map(|n| { let v = attrs.get(&n).cloned(); (n, v) }).collect())
+        Self(
+            names
+                .into_iter()
+                .map(|n| {
+                    let v = attrs.get(&n).cloned();
+                    (n, v)
+                })
+                .collect(),
+        )
     }
 
     /// Whether the committed map holds a different value (or none, or a new one) for any of them.
@@ -124,7 +136,9 @@ pub type TombstoneLock<'a> = dyn Fn(&str, &mut dyn FnMut() -> std::io::Result<()
 /// one it withholds, anywhere a current or later boot serves from. A mark that cannot be read withholds
 /// everything and stays, and so does one the retained events cannot be checked against.
 fn removable(attrs: &Attrs, path: &str, r: &Retained) -> bool {
-    let Some((e, seq)) = attrs.get(ATTR).and_then(|v| v.as_str()).and_then(|s| s.rsplit_once(':')) else { return false };
+    let Some((e, seq)) = attrs.get(ATTR).and_then(|v| v.as_str()).and_then(|s| s.rsplit_once(':')) else {
+        return false;
+    };
     let Ok(seq) = seq.parse::<u64>() else { return false };
     r.withholds(path, e, seq) == Some(false)
 }
@@ -144,7 +158,12 @@ pub(crate) fn sweep_tombstones_locked(
     let mut removed = 0;
     let mut cursor = None;
     loop {
-        let q = crate::store::Query { prefix: TOMBSTONE_PREFIX.to_string(), limit: SWEEP_PAGE, cursor: cursor.take(), ..Default::default() };
+        let q = crate::store::Query {
+            prefix: TOMBSTONE_PREFIX.to_string(),
+            limit: SWEEP_PAGE,
+            cursor: cursor.take(),
+            ..Default::default()
+        };
         let (rows, next) = store.query(&q)?;
         let r = &gather()?;
         for row in rows {
@@ -285,8 +304,16 @@ mod tests {
     #[test]
     fn a_pending_mark_withholds_all_of_its_own_epoch_and_the_boot_history_of_another() {
         assert_eq!(mark_seq(&attrs(Some("pending:e1")), "e1", 3), u64::MAX);
-        assert_eq!(mark_seq(&attrs(Some("pending:e1")), "e2", 5), 5, "a parent that died before replacing it leaves one boot's cost");
-        assert_eq!(mark_seq(&attrs(Some("pending:a:b")), "a:b", 3), u64::MAX, "the epoch is everything after the prefix");
+        assert_eq!(
+            mark_seq(&attrs(Some("pending:e1")), "e2", 5),
+            5,
+            "a parent that died before replacing it leaves one boot's cost"
+        );
+        assert_eq!(
+            mark_seq(&attrs(Some("pending:a:b")), "a:b", 3),
+            u64::MAX,
+            "the epoch is everything after the prefix"
+        );
         assert_eq!(mark_seq(&attrs(Some("pending")), "e1", 3), u64::MAX, "an unqualified one withholds everything");
         assert!(is_pending("pending") && is_pending("pending:e") && !is_pending("e:3"));
     }

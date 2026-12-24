@@ -40,7 +40,7 @@ paths:
   # the collection here, same addressing as m0-bridge.sh's demo:record comment). Its
   # requestBody carries a plain property (`name`) plus one local $ref (`GreetOptions`), so the
   # suite can assert both the inline property AND a bundled `$defs` entry survive enrichment.
-  /v1/demo:greet:
+  /act/demo:greet:
     get:
       operationId: demoGreet
       summary: Greet a caller by name, optionally shouting.

@@ -22,10 +22,12 @@ use tower::ServiceExt;
 use zeroize::Zeroizing;
 
 use crate::app_state::AppState;
-use crate::tests::grants_tests::{backends, token, uniq, SECRET};
 use crate::http_verb::HttpVerbsConfig;
 use crate::secrets::{SecretMeta, SecretsBackend};
 use crate::store::Store;
+use crate::tests::fault_store_tests::FaultStore;
+use crate::tests::grants_tests::{backends, token, uniq, SECRET};
+use crate::tests::test_support::seal;
 
 const MOUNT: &str = "ws/{ws}/secrets/{name}";
 const NOT_BOUND_PREFIX: &str = "secret-not-bound";
@@ -72,7 +74,13 @@ const CEILING: [&str; 4] = ["x-a", "x-b", "x-github-event", "x-hub-signature-256
 /// A host over `store` with HTTP verbs `http` (and webhook verification when `webhooks`), a
 /// secrets mount over an in-memory backend and mediated egress, so a component may import `llm`.
 fn host_with(store: Arc<dyn Store>, http: Option<HttpVerbsConfig>, auth: bool) -> Arc<AppState> {
-    let cfg = match crate::egress::decide_egress_boot(Some("api.example.com:443"), Some("ws/{ws}/connectors"), false, true, Default::default()) {
+    let cfg = match crate::egress::decide_egress_boot(
+        Some("api.example.com:443"),
+        Some("ws/{ws}/connectors"),
+        false,
+        true,
+        Default::default(),
+    ) {
         crate::egress::EgressBoot::On { config, .. } => config,
         other => panic!("expected the feature to configure, got {other:?}"),
     };
@@ -99,6 +107,7 @@ fn host(store: Arc<dyn Store>, webhooks: bool) -> Arc<AppState> {
 
 struct R {
     status: StatusCode,
+    retry_after: Option<String>,
     text: String,
     json: Value,
 }
@@ -111,21 +120,29 @@ impl R {
         self.json["detail"].as_str().unwrap_or("")
     }
     fn warnings(&self) -> Vec<String> {
-        self.json["warnings"].as_array().map(|a| a.iter().filter_map(|w| w.as_str().map(String::from)).collect()).unwrap_or_default()
+        self.json["warnings"]
+            .as_array()
+            .map(|a| a.iter().filter_map(|w| w.as_str().map(String::from)).collect())
+            .unwrap_or_default()
     }
 }
 
 async fn send(st: &Arc<AppState>, method: &str, uri: &str, tok: Option<&str>, ct: &str, body: Vec<u8>) -> R {
-    let mut b = Request::builder().method(method).uri(uri).header(header::HOST, "localhost").header(header::CONTENT_TYPE, ct);
+    let mut b =
+        Request::builder().method(method).uri(uri).header(header::HOST, "localhost").header(header::CONTENT_TYPE, ct);
     if let Some(t) = tok {
         b = b.header(header::AUTHORIZATION, format!("Bearer {t}"));
     }
-    let resp = crate::build_router(st.clone(), Vec::new()).oneshot(b.body(Body::from(body)).expect("request")).await.expect("response");
+    let resp = crate::build_router(st.clone(), Vec::new())
+        .oneshot(b.body(Body::from(body)).expect("request"))
+        .await
+        .expect("response");
     let status = resp.status();
+    let retry_after = resp.headers().get(header::RETRY_AFTER).and_then(|v| v.to_str().ok()).map(String::from);
     let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX).await.expect("body");
     let text = String::from_utf8_lossy(&bytes).to_string();
     let json = serde_json::from_str(&text).unwrap_or(Value::Null);
-    R { status, text, json }
+    R { status, retry_after, text, json }
 }
 
 fn code_a() -> Vec<u8> {
@@ -142,7 +159,7 @@ fn importing(iface: &str) -> Vec<u8> {
 }
 
 async fn deploy_code(st: &Arc<AppState>, who: &str, query: &str, code: Vec<u8>) -> R {
-    send(st, "POST", &format!("/v1/modules?{query}"), Some(&token(who)), "application/wasm", code).await
+    send(st, "POST", &format!("/act/modules?{query}"), Some(&token(who)), "application/wasm", code).await
 }
 
 async fn deploy(st: &Arc<AppState>, who: &str, query: &str) -> R {
@@ -150,7 +167,12 @@ async fn deploy(st: &Arc<AppState>, who: &str, query: &str) -> R {
 }
 
 fn record_json(st: &Arc<AppState>, route: &str) -> Option<Value> {
-    st.store.deployments().expect("deployments").into_iter().find(|r| r.route == route).map(|r| serde_json::to_value(r).expect("record"))
+    st.store
+        .deployments()
+        .expect("deployments")
+        .into_iter()
+        .find(|r| r.route == route)
+        .map(|r| serde_json::to_value(r).expect("record"))
 }
 
 /// The record's `http.verify`, when the verb is verify-gated.
@@ -159,7 +181,14 @@ fn verify_of(st: &Arc<AppState>, route: &str) -> Option<Value> {
 }
 
 fn requires_of(st: &Arc<AppState>, route: &str) -> Vec<String> {
-    record_json(st, route).map(|r| r["requires"].as_array().map(|a| a.iter().filter_map(|v| v.as_str().map(String::from)).collect()).unwrap_or_default()).unwrap_or_default()
+    record_json(st, route)
+        .map(|r| {
+            r["requires"]
+                .as_array()
+                .map(|a| a.iter().filter_map(|v| v.as_str().map(String::from)).collect())
+                .unwrap_or_default()
+        })
+        .unwrap_or_default()
 }
 
 fn route(tag: &str) -> String {
@@ -170,17 +199,17 @@ fn entry(route: &str, owner: &str) -> String {
     format!(r#"{{"route":"{route}","owner":"{owner}"}}"#)
 }
 
-/// A secret reference under the mount, written by `who` through the data plane. `verifiers` is the
-/// member's text as stored.
+/// A secret reference under the mount, written by `who`. `verifiers` is the member's text as stored.
 async fn put_ref(st: &Arc<AppState>, who: Option<&str>, value: &str, verifiers: Option<&str>) -> String {
     let path = format!("ws/1/secrets/{}", uniq("k"));
-    let mut body = json!({ "value": value });
-    if let Some(v) = verifiers {
-        body["verifiers"] = Value::String(v.to_string());
-    }
     let tok = who.map(token);
-    let r = send(st, "PUT", &format!("/v1/{path}"), tok.as_deref(), "application/json", body.to_string().into_bytes()).await;
-    assert!(r.status.is_success(), "setup: the reference is written: {} {}", r.status, r.text);
+    if let Some(v) = verifiers {
+        let body = json!({ "verifiers": v }).to_string().into_bytes();
+        let r = send(st, "PUT", &format!("/act/{path}"), tok.as_deref(), "application/json", body).await;
+        assert!(r.status.is_success(), "setup: the reference is written: {} {}", r.status, r.text);
+    }
+    let (status, text) = seal(st, tok.as_deref(), &path, value).await;
+    assert!(status.is_success(), "setup: the value is written: {status} {text}");
     path
 }
 
@@ -220,20 +249,28 @@ fn assert_secret_refusal(r: &R, code: &str, ctx: &str) {
 }
 
 async fn grant_write(st: &Arc<AppState>, owner: &str, route: &str, to: &str) {
-    let got = send(st, "GET", &format!("/v1/{route}/policy"), Some(&token(owner)), "application/json", Vec::new()).await;
+    let got =
+        send(st, "GET", &format!("/act/{route}/policy"), Some(&token(owner)), "application/json", Vec::new()).await;
     assert_eq!(got.status, StatusCode::OK, "{}", got.text);
     let mut p = got.json.clone();
     if let Some(w) = p["write"].as_str() {
         p["write"] = json!([w]);
     }
     p["write"].as_array_mut().expect("write list").push(Value::String(format!("sub:{to}")));
-    let r = send(st, "PUT", &format!("/v1/{route}/policy"), Some(&token(owner)), "application/json", p.to_string().into_bytes()).await;
+    let r = send(
+        st,
+        "PUT",
+        &format!("/act/{route}/policy"),
+        Some(&token(owner)),
+        "application/json",
+        p.to_string().into_bytes(),
+    )
+    .await;
     assert_eq!(r.status, StatusCode::NO_CONTENT, "setup: write granted: {}", r.text);
 }
 
 // ---- a valid deployment ----------------------------------------------------------------------
 
-#[tokio::test(flavor = "multi_thread")]
 async fn a_verify_deploy_records_the_gate_the_stamps_and_the_acceptor() {
     for be in backends() {
         let st = host(be.store.clone(), true);
@@ -244,13 +281,16 @@ async fn a_verify_deploy_records_the_gate_the_stamps_and_the_acceptor() {
         assert_eq!(v["accepted_by"], "alice", "[{}] the deployment that set verify is recorded: {v}", be.name);
         assert!(v.to_string().contains(&reference), "[{}] the reference path is kept: {v}", be.name);
         let req = requires_of(&st, &r);
-        assert!(req.iter().any(|t| t == "verb-http-handler") && req.iter().any(|t| t == "webhook-verification"), "[{}] stamped: {req:?}", be.name);
-        // A verify-gated verb holds no llm unless the deployment grants it.
-        assert!(!record_json(&st, &r).expect("record")["granted_llm"].as_bool().unwrap_or(false), "[{}]", be.name);
+        assert!(
+            req.iter().any(|t| t == "verb-http-handler") && req.iter().any(|t| t == "webhook-verification"),
+            "[{}] stamped: {req:?}",
+            be.name
+        );
+        // A verify-gated verb holds no llm unless its code imports it and the deployment grants it.
+        assert!(!st.exec.verb_info(&r).expect("deployed").granted_llm, "[{}]", be.name);
     }
 }
 
-#[tokio::test(flavor = "multi_thread")]
 async fn the_response_carries_warnings_always_and_the_effective_http() {
     for be in backends() {
         let st = host(be.store.clone(), true);
@@ -276,7 +316,6 @@ async fn the_response_carries_warnings_always_and_the_effective_http() {
     }
 }
 
-#[tokio::test(flavor = "multi_thread")]
 async fn a_profile_deploy_that_removes_http_warns() {
     let st = host(Arc::new(crate::store::MemStore::new()), true);
     let r = route("rm");
@@ -294,7 +333,6 @@ async fn a_profile_deploy_that_removes_http_warns() {
 
 // ---- the record's invariants ------------------------------------------------------------------
 
-#[tokio::test(flavor = "multi_thread")]
 async fn each_invariant_refuses_a_verify_deploy_and_deploys_nothing() {
     for be in backends() {
         let st = host(be.store.clone(), true);
@@ -307,8 +345,16 @@ async fn each_invariant_refuses_a_verify_deploy_and_deploys_nothing() {
         let pattern = format!("{}/%7Bid%7D:recv", uniq("t20"));
         type QueryFor = Box<dyn Fn(&str, &str) -> String>;
         let cases: Vec<(&str, String, QueryFor)> = vec![
-            ("no http=true", route("a"), Box::new(|r, k| format!("verb={r}&kind=action&exec=public&verify=github&verify_secret={k}"))),
-            ("no verify_secret", route("b"), Box::new(|r, _| format!("verb={r}&kind=action&exec=public&http=true&verify=github"))),
+            (
+                "no http=true",
+                route("a"),
+                Box::new(|r, k| format!("verb={r}&kind=action&exec=public&verify=github&verify_secret={k}")),
+            ),
+            (
+                "no verify_secret",
+                route("b"),
+                Box::new(|r, _| format!("verb={r}&kind=action&exec=public&http=true&verify=github")),
+            ),
             ("a function", route("c"), Box::new(|r, k| gated_q(r, k, "").replace("kind=action", "kind=function"))),
             ("a pattern route", pattern, Box::new(|r, k| gated_q(r, k, ""))),
             ("an accessor name", accessor, Box::new(|r, k| gated_q(r, k, ""))),
@@ -319,12 +365,25 @@ async fn each_invariant_refuses_a_verify_deploy_and_deploys_nothing() {
             let reference = bound_ref(&st, "alice", &r).await;
             let resp = deploy(&st, "alice", &q(&r, &reference)).await;
             assert_invalid(&resp, &format!("[{}] {label}", be.name));
-            assert!(record_json(&st, &r.replace("%7B", "{").replace("%7D", "}")).is_none(), "[{}] {label}: nothing was stored", be.name);
+            assert!(
+                record_json(&st, &r.replace("%7B", "{").replace("%7D", "}")).is_none(),
+                "[{}] {label}: nothing was stored",
+                be.name
+            );
         }
     }
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_verify_deploy_carries_removes_refuses_cases() {
+    crate::tests::test_support::run_async_cases!(
+        a_verify_deploy_records_the_gate_the_stamps_and_the_acceptor,
+        the_response_carries_warnings_always_and_the_effective_http,
+        a_profile_deploy_that_removes_http_warns,
+        each_invariant_refuses_a_verify_deploy_and_deploys_nothing,
+    );
+}
+
 async fn a_verify_deploy_whose_execute_does_not_admit_anonymous_says_so() {
     for be in backends() {
         let st = host(be.store.clone(), true);
@@ -343,41 +402,66 @@ async fn a_verify_deploy_whose_execute_does_not_admit_anonymous_says_so() {
     }
 }
 
-#[tokio::test(flavor = "multi_thread")]
 async fn an_anonymous_owner_may_not_verify() {
-    let st = host_with(Arc::new(crate::store::MemStore::new()), Some(HttpVerbsConfig::for_test(&CEILING, &[], true)), false);
+    let st =
+        host_with(Arc::new(crate::store::MemStore::new()), Some(HttpVerbsConfig::for_test(&CEILING, &[], true)), false);
     let r = route("anon");
     // The control: with no authentication configured the deployment is open, and a plain HTTP
     // verb deploys as the anonymous owner.
-    let ok = send(&st, "POST", &format!("/v1/modules?verb={}&kind=action&http=true", route("anonctl")), None, "application/wasm", code_a()).await;
+    let ok = send(
+        &st,
+        "POST",
+        &format!("/act/modules?verb={}&kind=action&http=true", route("anonctl")),
+        None,
+        "application/wasm",
+        code_a(),
+    )
+    .await;
     assert_eq!(ok.status, StatusCode::CREATED, "control: {}", ok.text);
     let reference = put_ref(&st, None, GOOD_VALUE, Some(&format!("[{}]", entry(&r, "anonymous")))).await;
-    let resp = send(&st, "POST", &format!("/v1/modules?{}", gated_q(&r, &reference, "")), None, "application/wasm", code_a()).await;
+    let resp =
+        send(&st, "POST", &format!("/act/modules?{}", gated_q(&r, &reference, "")), None, "application/wasm", code_a())
+            .await;
     assert_invalid(&resp, "an anonymous owner");
     assert!(resp.detail().contains("anonymous"), "names the rule: {}", resp.text);
     assert!(record_json(&st, &r).is_none());
 }
 
-#[tokio::test(flavor = "multi_thread")]
 async fn a_policy_write_that_drops_public_execute_is_refused() {
     for be in backends() {
         let st = host(be.store.clone(), true);
         let r = route("pol");
         gated_ok(&st, "alice", &r, "").await;
         let tok = token("alice");
-        let got = send(&st, "GET", &format!("/v1/{r}/policy"), Some(&tok), "application/json", Vec::new()).await;
+        let got = send(&st, "GET", &format!("/act/{r}/policy"), Some(&tok), "application/json", Vec::new()).await;
         assert_eq!(got.status, StatusCode::OK, "{}", got.text);
 
         // The control: a write that keeps public execute is accepted.
-        let same = send(&st, "PUT", &format!("/v1/{r}/policy"), Some(&tok), "application/json", got.json.to_string().into_bytes()).await;
+        let same = send(
+            &st,
+            "PUT",
+            &format!("/act/{r}/policy"),
+            Some(&tok),
+            "application/json",
+            got.json.to_string().into_bytes(),
+        )
+        .await;
         assert_eq!(same.status, StatusCode::NO_CONTENT, "[{}] control: {}", be.name, same.text);
 
         let mut tight = got.json.clone();
         tight["execute"] = json!(["owner"]);
-        let resp = send(&st, "PUT", &format!("/v1/{r}/policy"), Some(&tok), "application/json", tight.to_string().into_bytes()).await;
+        let resp = send(
+            &st,
+            "PUT",
+            &format!("/act/{r}/policy"),
+            Some(&tok),
+            "application/json",
+            tight.to_string().into_bytes(),
+        )
+        .await;
         assert_invalid(&resp, &format!("[{}] a policy that drops public execute", be.name));
         assert!(resp.detail().contains("exec=public"), "[{}] {}", be.name, resp.text);
-        let after = send(&st, "GET", &format!("/v1/{r}/policy"), Some(&tok), "application/json", Vec::new()).await;
+        let after = send(&st, "GET", &format!("/act/{r}/policy"), Some(&tok), "application/json", Vec::new()).await;
         assert_eq!(after.json["execute"], got.json["execute"], "[{}] the stored policy is unchanged", be.name);
         assert!(verify_of(&st, &r).is_some(), "[{}] still gated", be.name);
     }
@@ -385,7 +469,6 @@ async fn a_policy_write_that_drops_public_execute_is_refused() {
 
 // ---- the secret checks, in order ----------------------------------------------------------------
 
-#[tokio::test(flavor = "multi_thread")]
 async fn a_reference_outside_the_mount_is_secret_not_mount_before_anything_else() {
     for be in backends() {
         let st = host(be.store.clone(), true);
@@ -400,6 +483,15 @@ async fn a_reference_outside_the_mount_is_secret_not_mount_before_anything_else(
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_verify_deploy_owner_write_cases() {
+    crate::tests::test_support::run_async_cases!(
+        a_verify_deploy_whose_execute_does_not_admit_anonymous_says_so,
+        an_anonymous_owner_may_not_verify,
+        a_policy_write_that_drops_public_execute_is_refused,
+        a_reference_outside_the_mount_is_secret_not_mount_before_anything_else,
+    );
+}
+
 async fn an_absent_or_unreadable_reference_is_secret_denied_alike_and_before_the_binding() {
     for be in backends() {
         let st = host(be.store.clone(), true);
@@ -419,7 +511,11 @@ async fn an_absent_or_unreadable_reference_is_secret_denied_alike_and_before_the
             be.name
         );
         for d in [unreadable.detail(), missing.detail()] {
-            assert!(!d.contains("verifiers") && !d.contains(NOT_BOUND_PREFIX), "[{}] says nothing of the binding: {d}", be.name);
+            assert!(
+                !d.contains("verifiers") && !d.contains(NOT_BOUND_PREFIX),
+                "[{}] says nothing of the binding: {d}",
+                be.name
+            );
         }
         assert!(record_json(&st, &r).is_none(), "[{}]", be.name);
         // The control: bob's own bound reference deploys.
@@ -428,7 +524,33 @@ async fn an_absent_or_unreadable_reference_is_secret_denied_alike_and_before_the
     }
 }
 
-#[tokio::test(flavor = "multi_thread")]
+/// A store fault on the reference read is `503 unavailable`, not the refusal an absent one gets, and
+/// nothing is stored.
+async fn a_store_fault_reading_the_reference_is_unavailable_and_stores_nothing() {
+    for be in backends() {
+        let fault = FaultStore::new(be.store.clone());
+        let st = host(fault.clone(), true);
+        let r = route("flt");
+        let reference = bound_ref(&st, "alice", &r).await;
+        fault.fail_get_attrs(&reference);
+        let refused = deploy(&st, "alice", &gated_q(&r, &reference, "")).await;
+        assert!(fault.injected() >= 1, "[{}] the fault fired", be.name);
+        assert_eq!(
+            (refused.status, refused.code()),
+            (StatusCode::SERVICE_UNAVAILABLE, "unavailable"),
+            "[{}] {}",
+            be.name,
+            refused.text
+        );
+        assert_eq!(refused.retry_after.as_deref(), Some("1"), "[{}] a repeat is safe and is invited", be.name);
+        assert!(!refused.text.contains("injected"), "[{}] no store error text: {}", be.name, refused.text);
+        assert!(record_json(&st, &r).is_none(), "[{}] nothing was stored", be.name);
+        fault.heal();
+        let healed = deploy(&st, "alice", &gated_q(&r, &reference, "")).await;
+        assert_eq!(healed.status, StatusCode::CREATED, "[{}] control: {}", be.name, healed.text);
+    }
+}
+
 async fn an_unbound_route_is_secret_not_bound_and_says_which_case_with_the_entry_expected() {
     for be in backends() {
         let st = host(be.store.clone(), true);
@@ -447,13 +569,23 @@ async fn an_unbound_route_is_secret_not_bound_and_says_which_case_with_the_entry
             let reference = put_ref(&st, Some("alice"), GOOD_VALUE, verifiers.as_deref()).await;
             let resp = deploy(&st, "alice", &gated_q(&r, &reference, "")).await;
             assert_secret_refusal(&resp, "secret-not-bound", &format!("[{}] {label}", be.name));
-            assert!(resp.detail().contains(&want), "[{}] {label}: prints the entry expected, byte for byte: {}", be.name, resp.text);
+            assert!(
+                resp.detail().contains(&want),
+                "[{}] {label}: prints the entry expected, byte for byte: {}",
+                be.name,
+                resp.text
+            );
             assert!(record_json(&st, &r).is_none(), "[{}] {label}", be.name);
             details.push((label, resp.detail().replace(&reference, "<ref>")));
         }
         let by = |l: &str| details.iter().find(|(n, _)| *n == l).map(|(_, d)| d.clone()).expect("case");
         assert_ne!(by("a malformed member"), by("lists another route"), "[{}] the two cases are told apart", be.name);
-        assert!(by("a malformed member").contains("verifiers"), "[{}] names the member: {}", be.name, by("a malformed member"));
+        assert!(
+            by("a malformed member").contains("verifiers"),
+            "[{}] names the member: {}",
+            be.name,
+            by("a malformed member")
+        );
         // The control: the exact entry deploys.
         let reference = put_ref(&st, Some("alice"), GOOD_VALUE, Some(&format!("[{other},{want}]"))).await;
         let ok = deploy(&st, "alice", &gated_q(&r, &reference, "")).await;
@@ -461,7 +593,6 @@ async fn an_unbound_route_is_secret_not_bound_and_says_which_case_with_the_entry
     }
 }
 
-#[tokio::test(flavor = "multi_thread")]
 async fn a_short_key_is_secret_too_short_with_the_remedy_and_never_the_length() {
     for be in backends() {
         let st = host(be.store.clone(), true);
@@ -481,7 +612,6 @@ async fn a_short_key_is_secret_too_short_with_the_remedy_and_never_the_length() 
     }
 }
 
-#[tokio::test(flavor = "multi_thread")]
 async fn the_secret_checks_answer_the_first_that_applies() {
     for be in backends() {
         let st = host(be.store.clone(), true);
@@ -496,14 +626,30 @@ async fn the_secret_checks_answer_the_first_that_applies() {
     }
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn an_absent_unreadable_route_secret_checks_cases() {
+    crate::tests::test_support::run_async_cases!(
+        an_absent_or_unreadable_reference_is_secret_denied_alike_and_before_the_binding,
+        a_store_fault_reading_the_reference_is_unavailable_and_stores_nothing,
+        an_unbound_route_is_secret_not_bound_and_says_which_case_with_the_entry_expected,
+        a_short_key_is_secret_too_short_with_the_remedy_and_never_the_length,
+        the_secret_checks_answer_the_first_that_applies,
+    );
+}
+
 // ---- warnings ---------------------------------------------------------------------------------
 
-#[tokio::test(flavor = "multi_thread")]
 async fn a_secret_that_verifies_two_routes_warns_and_one_that_verifies_one_does_not() {
     for be in backends() {
         let st = host(be.store.clone(), true);
         let r = route("two");
-        let reference = put_ref(&st, Some("alice"), GOOD_VALUE, Some(&format!("[{},{}]", entry(&r, "alice"), entry(&route("peer"), "alice")))).await;
+        let reference = put_ref(
+            &st,
+            Some("alice"),
+            GOOD_VALUE,
+            Some(&format!("[{},{}]", entry(&r, "alice"), entry(&route("peer"), "alice"))),
+        )
+        .await;
         let resp = deploy(&st, "alice", &gated_q(&r, &reference, "")).await;
         assert_eq!(resp.status, StatusCode::CREATED, "[{}] {}", be.name, resp.text);
         assert!(
@@ -518,7 +664,6 @@ async fn a_secret_that_verifies_two_routes_warns_and_one_that_verifies_one_does_
     }
 }
 
-#[tokio::test(flavor = "multi_thread")]
 async fn verify_on_a_caller_run_verb_that_imports_object_warns_of_anonymous_storage() {
     for be in backends() {
         let st = host(be.store.clone(), true);
@@ -543,7 +688,6 @@ async fn verify_on_a_caller_run_verb_that_imports_object_warns_of_anonymous_stor
 
 // ---- owner only -------------------------------------------------------------------------------
 
-#[tokio::test(flavor = "multi_thread")]
 async fn only_the_owner_sets_keeps_or_clears_verify() {
     for be in backends() {
         let st = host(be.store.clone(), true);
@@ -557,16 +701,33 @@ async fn only_the_owner_sets_keeps_or_clears_verify() {
         let p = deploy(&st, "alice", &format!("verb={plain_route}&kind=action&exec=public&http=true")).await;
         assert_eq!(p.status, StatusCode::CREATED, "{}", p.text);
         grant_write(&st, "alice", &plain_route, "bob").await;
-        let control = send(&st, "PUT", &format!("/v1/{plain_route}/code"), Some(&token("bob")), "application/wasm", code_b()).await;
-        assert!(control.status.is_success(), "[{}] control: a grantee replaces a verb that is not gated: {} {}", be.name, control.status, control.text);
+        let control =
+            send(&st, "PUT", &format!("/act/{plain_route}/code"), Some(&token("bob")), "application/wasm", code_b())
+                .await;
+        assert!(
+            control.status.is_success(),
+            "[{}] control: a grantee replaces a verb that is not gated: {} {}",
+            be.name,
+            control.status,
+            control.text
+        );
 
-        let bob_code = send(&st, "PUT", &format!("/v1/{gated_route}/code"), Some(&token("bob")), "application/wasm", code_b()).await;
+        let bob_code =
+            send(&st, "PUT", &format!("/act/{gated_route}/code"), Some(&token("bob")), "application/wasm", code_b())
+                .await;
         assert_eq!(bob_code.status, StatusCode::FORBIDDEN, "[{}] a non-owner replace: {}", be.name, bob_code.text);
         assert_eq!(bob_code.code(), "forbidden", "[{}]", be.name);
 
         let keep = deploy(&st, "bob", &format!("verb={gated_route}&kind=action&exec=public")).await;
-        assert_eq!(keep.status, StatusCode::FORBIDDEN, "[{}] a non-owner profile replace that keeps verify: {}", be.name, keep.text);
-        let clear = deploy(&st, "bob", &format!("verb={gated_route}&kind=action&exec=public&verify=none&runs_as=caller")).await;
+        assert_eq!(
+            keep.status,
+            StatusCode::FORBIDDEN,
+            "[{}] a non-owner profile replace that keeps verify: {}",
+            be.name,
+            keep.text
+        );
+        let clear =
+            deploy(&st, "bob", &format!("verb={gated_route}&kind=action&exec=public&verify=none&runs_as=caller")).await;
         assert_eq!(clear.status, StatusCode::FORBIDDEN, "[{}] a non-owner clear: {}", be.name, clear.text);
 
         // A non-owner may not set verify on an existing verb either.
@@ -575,23 +736,30 @@ async fn only_the_owner_sets_keeps_or_clears_verify() {
         assert_eq!(set.status, StatusCode::FORBIDDEN, "[{}] a non-owner sets verify: {}", be.name, set.text);
         assert!(verify_of(&st, &plain_route).is_none(), "[{}] nothing was set", be.name);
 
-        assert_eq!(record_json(&st, &gated_route).expect("record"), before, "[{}] the gated record is untouched", be.name);
+        assert_eq!(
+            record_json(&st, &gated_route).expect("record"),
+            before,
+            "[{}] the gated record is untouched",
+            be.name
+        );
         // The owner keeps it.
-        let own = send(&st, "PUT", &format!("/v1/{gated_route}/code"), Some(&token("alice")), "application/wasm", code_b()).await;
+        let own =
+            send(&st, "PUT", &format!("/act/{gated_route}/code"), Some(&token("alice")), "application/wasm", code_b())
+                .await;
         assert!(own.status.is_success(), "[{}] the owner replaces: {}", be.name, own.text);
     }
 }
 
 // ---- replacement keeps the gate -----------------------------------------------------------------
 
-#[tokio::test(flavor = "multi_thread")]
 async fn a_code_replacement_keeps_verify_and_who_accepted_it() {
     for be in backends() {
         let st = host(be.store.clone(), true);
         let r = route("keepc");
         gated_ok(&st, "alice", &r, "").await;
         let before = verify_of(&st, &r).expect("gated");
-        let resp = send(&st, "PUT", &format!("/v1/{r}/code"), Some(&token("alice")), "application/wasm", code_b()).await;
+        let resp =
+            send(&st, "PUT", &format!("/act/{r}/code"), Some(&token("alice")), "application/wasm", code_b()).await;
         assert!(resp.status.is_success(), "[{}] {}", be.name, resp.text);
         assert_eq!(verify_of(&st, &r), Some(before), "[{}] PUT :code keeps verify", be.name);
         let req = requires_of(&st, &r);
@@ -600,6 +768,15 @@ async fn a_code_replacement_keeps_verify_and_who_accepted_it() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_secret_verifies_caller_owner_replacement_cases() {
+    crate::tests::test_support::run_async_cases!(
+        a_secret_that_verifies_two_routes_warns_and_one_that_verifies_one_does_not,
+        verify_on_a_caller_run_verb_that_imports_object_warns_of_anonymous_storage,
+        only_the_owner_sets_keeps_or_clears_verify,
+        a_code_replacement_keeps_verify_and_who_accepted_it,
+    );
+}
+
 async fn a_profile_deploy_that_omits_verify_keeps_the_gate_and_the_declared_headers() {
     for be in backends() {
         let st = host(be.store.clone(), true);
@@ -609,9 +786,18 @@ async fn a_profile_deploy_that_omits_verify_keeps_the_gate_and_the_declared_head
         let resp = deploy_code(&st, "alice", &format!("verb={r}&kind=action&exec=public"), code_b()).await;
         assert_eq!(resp.status, StatusCode::CREATED, "[{}] {}", be.name, resp.text);
         let after = record_json(&st, &r).expect("record");
-        assert_eq!(after["http"], before["http"], "[{}] the whole http declaration, request headers and verify, is kept", be.name);
+        assert_eq!(
+            after["http"], before["http"],
+            "[{}] the whole http declaration, request headers and verify, is kept",
+            be.name
+        );
         assert!(after["http"]["request_headers"].to_string().contains("x-github-event"), "[{}] {after}", be.name);
-        assert!(resp.json["http"].to_string().contains("x-github-event"), "[{}] the response names what it kept: {}", be.name, resp.text);
+        assert!(
+            resp.json["http"].to_string().contains("x-github-event"),
+            "[{}] the response names what it kept: {}",
+            be.name,
+            resp.text
+        );
         assert!(resp.json["http"].to_string().contains("github"), "[{}] {}", be.name, resp.text);
 
         // The kept record is re-checked: the same omission with execute no longer public is refused.
@@ -622,7 +808,6 @@ async fn a_profile_deploy_that_omits_verify_keeps_the_gate_and_the_declared_head
     }
 }
 
-#[tokio::test(flavor = "multi_thread")]
 async fn a_kept_gate_is_checked_against_the_reference_again() {
     for be in backends() {
         let st = host(be.store.clone(), true);
@@ -632,19 +817,47 @@ async fn a_kept_gate_is_checked_against_the_reference_again() {
         let unbound = send(
             &st,
             "PUT",
-            &format!("/v1/{reference}"),
+            &format!("/act/{reference}"),
             Some(&token("alice")),
             "application/json",
-            json!({ "value": GOOD_VALUE, "verifiers": "[]" }).to_string().into_bytes(),
+            json!({ "verifiers": "[]" }).to_string().into_bytes(),
         )
         .await;
         assert!(unbound.status.is_success(), "setup: {}", unbound.text);
         let resp = deploy(&st, "alice", &format!("verb={r}&kind=action&exec=public")).await;
-        assert_secret_refusal(&resp, "secret-not-bound", &format!("[{}] the carried-over record is re-checked", be.name));
+        assert_secret_refusal(
+            &resp,
+            "secret-not-bound",
+            &format!("[{}] the carried-over record is re-checked", be.name),
+        );
     }
 }
 
-#[tokio::test(flavor = "multi_thread")]
+/// A kept gate refuses a query declaration added by a later deploy that does not mention verify, and a deploy that
+/// clears the gate (`verify=none`) may declare one.
+async fn a_verify_gated_verb_cannot_gain_a_query_declaration_on_a_redeploy() {
+    for be in backends() {
+        let st = host(be.store.clone(), true);
+        let r = route("qkeep");
+        gated_ok(&st, "alice", &r, "").await;
+        let before = record_json(&st, &r).expect("record");
+        for extra in ["request_query=tag", "request_query=*"] {
+            let resp = deploy(&st, "alice", &format!("verb={r}&kind=action&exec=public&http=true&{extra}")).await;
+            assert_invalid(&resp, &format!("[{}] {extra} on a kept gate", be.name));
+            assert!(resp.detail().contains("request_query"), "[{}] {}", be.name, resp.text);
+            assert_eq!(record_json(&st, &r).expect("record")["http"], before["http"], "[{}] unchanged", be.name);
+        }
+        // Control: with the gate cleared the same declaration deploys, so the refusal above is the gate's.
+        let ok = deploy(
+            &st,
+            "alice",
+            &format!("verb={r}&kind=action&exec=public&http=true&verify=none&runs_as=caller&request_query=tag"),
+        )
+        .await;
+        assert_eq!(ok.status, StatusCode::CREATED, "[{}] {}", be.name, ok.text);
+    }
+}
+
 async fn a_rollback_keeps_verify() {
     for be in backends() {
         let st = host(be.store.clone(), true);
@@ -652,13 +865,22 @@ async fn a_rollback_keeps_verify() {
         gated_ok(&st, "alice", &r, "").await;
         let first = record_json(&st, &r).expect("record");
         let before = verify_of(&st, &r).expect("gated");
-        let rep = send(&st, "PUT", &format!("/v1/{r}/code"), Some(&token("alice")), "application/wasm", code_b()).await;
+        let rep =
+            send(&st, "PUT", &format!("/act/{r}/code"), Some(&token("alice")), "application/wasm", code_b()).await;
         assert!(rep.status.is_success(), "[{}] {}", be.name, rep.text);
-        let hist = send(&st, "GET", &format!("/v1/{r}/history"), Some(&token("alice")), "application/json", Vec::new()).await;
+        let hist =
+            send(&st, "GET", &format!("/act/{r}/history"), Some(&token("alice")), "application/json", Vec::new()).await;
         let sha = hist.json["history"][0]["sha256"].as_str().unwrap_or_default().to_string();
-        assert_eq!(sha, first["sha256"].as_str().unwrap_or_default(), "[{}] the history holds the first code: {}", be.name, hist.text);
+        assert_eq!(
+            sha,
+            first["sha256"].as_str().unwrap_or_default(),
+            "[{}] the history holds the first code: {}",
+            be.name,
+            hist.text
+        );
         let body = json!({ "sha256": sha }).to_string().into_bytes();
-        let rb = send(&st, "POST", &format!("/v1/{r}/rollback"), Some(&token("alice")), "application/json", body).await;
+        let rb =
+            send(&st, "POST", &format!("/act/{r}/rollback"), Some(&token("alice")), "application/json", body).await;
         assert!(rb.status.is_success(), "[{}] {} {}", be.name, rb.status, rb.text);
         assert_eq!(record_json(&st, &r).expect("record")["sha256"], first["sha256"], "[{}] rolled back", be.name);
         assert_eq!(verify_of(&st, &r), Some(before), "[{}] a rollback keeps verify", be.name);
@@ -671,7 +893,6 @@ fn clear_q(r: &str, extra: &str) -> String {
     format!("verb={r}&kind=action&exec=public&verify=none{extra}")
 }
 
-#[tokio::test(flavor = "multi_thread")]
 async fn clearing_the_gate_of_an_owner_run_verb_needs_runs_as() {
     for be in backends() {
         let st = host(be.store.clone(), true);
@@ -685,11 +906,26 @@ async fn clearing_the_gate_of_an_owner_run_verb_needs_runs_as() {
         assert_eq!(resp.detail(), F5_DETAIL, "[{}] the exact detail", be.name);
         assert_eq!(record_json(&st, &r).expect("record"), before, "[{}] the record is unchanged on refusal", be.name);
         assert!(verify_of(&st, &r).is_some(), "[{}] still verify-gated", be.name);
-        assert_eq!(record_json(&st, &r).expect("record")["runs_as_owner"], true, "[{}] still runs as its owner", be.name);
+        assert_eq!(
+            record_json(&st, &r).expect("record")["runs_as_owner"],
+            true,
+            "[{}] still runs as its owner",
+            be.name
+        );
     }
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_profile_deploy_gate_keeps_owner_cases() {
+    crate::tests::test_support::run_async_cases!(
+        a_profile_deploy_that_omits_verify_keeps_the_gate_and_the_declared_headers,
+        a_kept_gate_is_checked_against_the_reference_again,
+        a_verify_gated_verb_cannot_gain_a_query_declaration_on_a_redeploy,
+        a_rollback_keeps_verify,
+        clearing_the_gate_of_an_owner_run_verb_needs_runs_as,
+    );
+}
+
 async fn clearing_with_runs_as_caller_deploys_and_the_verb_runs_as_the_caller() {
     for be in backends() {
         let st = host(be.store.clone(), true);
@@ -701,11 +937,14 @@ async fn clearing_with_runs_as_caller_deploys_and_the_verb_runs_as_the_caller() 
         let rec = record_json(&st, &r).expect("record");
         assert!(!rec["runs_as_owner"].as_bool().unwrap_or(false), "[{}] runs as the caller", be.name);
         let req = requires_of(&st, &r);
-        assert!(!req.iter().any(|t| t == "webhook-verification"), "[{}] the stamp goes with the gate: {req:?}", be.name);
+        assert!(
+            !req.iter().any(|t| t == "webhook-verification"),
+            "[{}] the stamp goes with the gate: {req:?}",
+            be.name
+        );
     }
 }
 
-#[tokio::test(flavor = "multi_thread")]
 async fn clearing_with_runs_as_owner_and_public_execute_deploys_with_a_warning() {
     for be in backends() {
         let st = host(be.store.clone(), true);
@@ -715,18 +954,24 @@ async fn clearing_with_runs_as_owner_and_public_execute_deploys_with_a_warning()
         assert_eq!(resp.status, StatusCode::CREATED, "[{}] {}", be.name, resp.text);
         assert!(verify_of(&st, &r).is_none(), "[{}]", be.name);
         assert_eq!(record_json(&st, &r).expect("record")["runs_as_owner"], true, "[{}]", be.name);
-        assert!(resp.warnings().iter().any(|w| w.contains("anyone") && w.contains("owner")), "[{}] anyone may now run it as its owner: {}", be.name, resp.text);
+        assert!(
+            resp.warnings().iter().any(|w| w.contains("anyone") && w.contains("owner")),
+            "[{}] anyone may now run it as its owner: {}",
+            be.name,
+            resp.text
+        );
 
         // The control: the same on a verb whose execute does not admit the anonymous principal.
         let r2 = route("f5o2");
         gated_ok(&st, "alice", &r2, "&runs_as=owner").await;
-        let quiet = deploy(&st, "alice", &format!("verb={r2}&kind=action&verify=none&runs_as=owner&exec=owner&http=true")).await;
+        let quiet =
+            deploy(&st, "alice", &format!("verb={r2}&kind=action&verify=none&runs_as=owner&exec=owner&http=true"))
+                .await;
         assert_eq!(quiet.status, StatusCode::CREATED, "[{}] {}", be.name, quiet.text);
         assert!(quiet.warnings().is_empty(), "[{}] owner-only execute needs no warning: {}", be.name, quiet.text);
     }
 }
 
-#[tokio::test(flavor = "multi_thread")]
 async fn clearing_the_gate_of_a_caller_run_verb_needs_no_runs_as() {
     for be in backends() {
         let st = host(be.store.clone(), true);
@@ -745,7 +990,6 @@ fn llm_code() -> Vec<u8> {
     importing("rest-act:plugin/llm@0.1.0")
 }
 
-#[tokio::test(flavor = "multi_thread")]
 async fn llm_and_verify_refuse_each_other_whatever_the_order() {
     for be in backends() {
         let st = host(be.store.clone(), true);
@@ -761,12 +1005,19 @@ async fn llm_and_verify_refuse_each_other_whatever_the_order() {
 
         // llm first, verify second: the verb holds llm, so verify is refused.
         let r2 = route("llm2");
-        let first = deploy_code(&st, "alice", &format!("verb={r2}&kind=action&exec=public&http=true&llm=allow"), llm_code()).await;
+        let first =
+            deploy_code(&st, "alice", &format!("verb={r2}&kind=action&exec=public&http=true&llm=allow"), llm_code())
+                .await;
         assert_eq!(first.status, StatusCode::CREATED, "[{}] setup: {}", be.name, first.text);
         let k2 = bound_ref(&st, "alice", &r2).await;
         let second = deploy_code(&st, "alice", &gated_q(&r2, &k2, ""), llm_code()).await;
         assert_invalid(&second, &format!("[{}] verify on a verb that holds llm", be.name));
-        assert!(second.detail().contains(LLM_DETAIL) && second.detail().contains("llm=deny"), "[{}] {}", be.name, second.text);
+        assert!(
+            second.detail().contains(LLM_DETAIL) && second.detail().contains("llm=deny"),
+            "[{}] {}",
+            be.name,
+            second.text
+        );
         assert!(verify_of(&st, &r2).is_none(), "[{}] verify was not set", be.name);
 
         // verify first, llm second: the gate is kept, so the grant is refused.
@@ -776,7 +1027,8 @@ async fn llm_and_verify_refuse_each_other_whatever_the_order() {
         assert_eq!(gated_first.status, StatusCode::CREATED, "[{}] llm=deny deploys: {}", be.name, gated_first.text);
         assert!(!record_json(&st, &r3).expect("record")["granted_llm"].as_bool().unwrap_or(false), "[{}]", be.name);
         let before = record_json(&st, &r3).expect("record");
-        let grant = deploy_code(&st, "alice", &format!("verb={r3}&kind=action&exec=public&llm=allow"), llm_code()).await;
+        let grant =
+            deploy_code(&st, "alice", &format!("verb={r3}&kind=action&exec=public&llm=allow"), llm_code()).await;
         assert_invalid(&grant, &format!("[{}] llm=allow on a verify-gated verb", be.name));
         assert!(grant.detail().contains(LLM_DETAIL), "[{}] {}", be.name, grant.text);
         assert_eq!(record_json(&st, &r3).expect("record"), before, "[{}] unchanged on refusal", be.name);
@@ -784,17 +1036,54 @@ async fn llm_and_verify_refuse_each_other_whatever_the_order() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn clearing_with_runs_owner_gate_verify_cases() {
+    crate::tests::test_support::run_async_cases!(
+        clearing_with_runs_as_caller_deploys_and_the_verb_runs_as_the_caller,
+        clearing_with_runs_as_owner_and_public_execute_deploys_with_a_warning,
+        clearing_the_gate_of_a_caller_run_verb_needs_no_runs_as,
+        llm_and_verify_refuse_each_other_whatever_the_order,
+    );
+}
+
+async fn a_code_replacement_that_adds_an_llm_import_to_a_verify_gated_verb_grants_no_llm() {
+    for be in backends() {
+        let st = host(be.store.clone(), true);
+        let r = route("llmput");
+        gated_ok(&st, "alice", &r, "").await;
+        assert!(
+            !st.exec.verb_info(&r).expect("deployed").granted_llm,
+            "[{}] control: no llm import, no effective llm",
+            be.name
+        );
+        // The verb was deployed with no llm flag, so the record holds no llm grant, and a code write changes no
+        // grant: the import is accepted and gives nothing (ADR-0205).
+        let put =
+            send(&st, "PUT", &format!("/act/{r}/code"), Some(&token("alice")), "application/wasm", llm_code()).await;
+        assert!(put.status.is_success(), "[{}] code that adds an llm import: {} {}", be.name, put.status, put.text);
+        assert!(!st.exec.verb_info(&r).expect("deployed").granted_llm, "[{}] still no llm", be.name);
+
+        let ok = send(&st, "PUT", &format!("/act/{r}/code"), Some(&token("alice")), "application/wasm", code_b()).await;
+        assert!(
+            ok.status.is_success(),
+            "[{}] a replacement without the import is fine: {} {}",
+            be.name,
+            ok.status,
+            ok.text
+        );
+    }
+}
+
 async fn a_verify_gated_verb_that_does_not_import_llm_deploys_without_llm_deny() {
     let st = host(Arc::new(crate::store::MemStore::new()), true);
     let r = route("nollm");
     gated_ok(&st, "alice", &r, "").await;
     // The control for the refusals above: the refusal is the grant's, not verify's.
     let r2 = route("llmok");
-    let ok = deploy_code(&st, "alice", &format!("verb={r2}&kind=action&exec=public&http=true&llm=allow"), llm_code()).await;
+    let ok =
+        deploy_code(&st, "alice", &format!("verb={r2}&kind=action&exec=public&http=true&llm=allow"), llm_code()).await;
     assert_eq!(ok.status, StatusCode::CREATED, "{}", ok.text);
 }
 
-#[tokio::test(flavor = "multi_thread")]
 async fn the_llm_parameter_stays_strict_under_verify() {
     let st = host(Arc::new(crate::store::MemStore::new()), true);
     let r = route("llmbad");
@@ -806,14 +1095,18 @@ async fn the_llm_parameter_stays_strict_under_verify() {
 
 // ---- object-cas (C-1) ------------------------------------------------------------------------------------
 
-#[tokio::test(flavor = "multi_thread")]
 async fn http_with_object_cas_is_refused_naming_both() {
     for be in backends() {
         let st = host(be.store.clone(), true);
         let r = route("cas");
         let resp = deploy(&st, "alice", &format!("verb={r}&kind=action&http=true&requires=object-cas")).await;
         assert_invalid(&resp, &format!("[{}] http with object-cas", be.name));
-        assert!(resp.detail().contains("http") && resp.detail().contains("object-cas"), "[{}] names both: {}", be.name, resp.text);
+        assert!(
+            resp.detail().contains("http") && resp.detail().contains("object-cas"),
+            "[{}] names both: {}",
+            be.name,
+            resp.text
+        );
         assert!(record_json(&st, &r).is_none(), "[{}]", be.name);
         // The controls: each half alone deploys.
         let cas = deploy(&st, "alice", &format!("verb={}&kind=action&requires=object-cas", route("casonly"))).await;
@@ -823,9 +1116,18 @@ async fn http_with_object_cas_is_refused_naming_both() {
     }
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn a_code_replacement_gated_parameter_object_cases() {
+    crate::tests::test_support::run_async_cases!(
+        a_code_replacement_that_adds_an_llm_import_to_a_verify_gated_verb_grants_no_llm,
+        a_verify_gated_verb_that_does_not_import_llm_deploys_without_llm_deny,
+        the_llm_parameter_stays_strict_under_verify,
+        http_with_object_cas_is_refused_naming_both,
+    );
+}
+
 // ---- the parameter-list detail ------------------------------------------------------------------------------
 
-#[tokio::test(flavor = "multi_thread")]
 async fn an_unadvertised_token_names_the_feature_in_the_unknown_parameter_detail() {
     let store = || -> Arc<dyn Store> { Arc::new(crate::store::MemStore::new()) };
     // Only verb-http-handler is on.
@@ -858,7 +1160,6 @@ async fn an_unadvertised_token_names_the_feature_in_the_unknown_parameter_detail
     assert!(resp.detail().contains("frobnicate") && !resp.detail().contains("needs the feature"), "{}", resp.text);
 }
 
-#[tokio::test(flavor = "multi_thread")]
 async fn no_deploy_detail_says_not_supported_by_this_server() {
     for webhooks in [false, true] {
         let st = host(Arc::new(crate::store::MemStore::new()), webhooks);
@@ -881,7 +1182,6 @@ async fn no_deploy_detail_says_not_supported_by_this_server() {
 
 // ---- a verify-gated verb with only the webhook switch off --------------------------------------------------
 
-#[tokio::test(flavor = "multi_thread")]
 async fn a_verify_gated_verb_answers_501_naming_webhook_verification_when_only_that_switch_is_off() {
     for be in backends() {
         let on = host(be.store.clone(), true);
@@ -890,7 +1190,8 @@ async fn a_verify_gated_verb_answers_501_naming_webhook_verification_when_only_t
 
         // A restart with HTTP verbs on and webhook verification off.
         let off = host(be.store.clone(), false);
-        let resp = send(&off, "POST", &format!("/v1/{r}"), Some(&token("alice")), "application/json", b"{}".to_vec()).await;
+        let resp =
+            send(&off, "POST", &format!("/act/{r}"), Some(&token("alice")), "application/json", b"{}".to_vec()).await;
         assert_eq!(resp.status, StatusCode::NOT_IMPLEMENTED, "[{}] {}", be.name, resp.text);
         assert_eq!(resp.code(), "unsupported-feature", "[{}] {}", be.name, resp.text);
         assert!(resp.detail().contains("webhook-verification"), "[{}] names the token: {}", be.name, resp.text);
@@ -899,9 +1200,17 @@ async fn a_verify_gated_verb_answers_501_naming_webhook_verification_when_only_t
     }
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn an_unadvertised_token_detail_gated_cases() {
+    crate::tests::test_support::run_async_cases!(
+        an_unadvertised_token_names_the_feature_in_the_unknown_parameter_detail,
+        no_deploy_detail_says_not_supported_by_this_server,
+        a_verify_gated_verb_answers_501_naming_webhook_verification_when_only_that_switch_is_off,
+    );
+}
+
 // ---- verify=none clears the http declaration with the gate (D22) ----------------------------------
 
-#[tokio::test(flavor = "multi_thread")]
 async fn verify_none_without_http_drops_the_declaration_and_warns() {
     for be in backends() {
         let st = host(be.store.clone(), true);
@@ -912,13 +1221,21 @@ async fn verify_none_without_http_drops_the_declaration_and_warns() {
         let rec = record_json(&st, &r).expect("record");
         assert!(rec["http"].is_null(), "[{}] the declaration goes with the gate: {}", be.name, rec["http"]);
         assert!(resp.json["http"].is_null(), "[{}] the response shows no http: {}", be.name, resp.text);
-        assert!(resp.warnings().iter().any(|w| w.contains("removes the http declaration")), "[{}] the drop warns: {}", be.name, resp.text);
+        assert!(
+            resp.warnings().iter().any(|w| w.contains("removes the http declaration")),
+            "[{}] the drop warns: {}",
+            be.name,
+            resp.text
+        );
         let req = requires_of(&st, &r);
-        assert!(!req.iter().any(|t| t == "verb-http-handler" || t == "webhook-verification"), "[{}] stamps go too: {req:?}", be.name);
+        assert!(
+            !req.iter().any(|t| t == "verb-http-handler" || t == "webhook-verification"),
+            "[{}] stamps go too: {req:?}",
+            be.name
+        );
     }
 }
 
-#[tokio::test(flavor = "multi_thread")]
 async fn verify_none_with_http_true_declares_http_again_without_the_gate() {
     for be in backends() {
         let st = host(be.store.clone(), true);
@@ -929,20 +1246,36 @@ async fn verify_none_with_http_true_declares_http_again_without_the_gate() {
         let rec = record_json(&st, &r).expect("record");
         assert!(rec["http"].is_object(), "[{}] http is declared again: {rec}", be.name);
         assert!(rec["http"]["verify"].is_null(), "[{}] without the gate", be.name);
-        assert!(!rec["http"].to_string().contains("x-github-event"), "[{}] the old headers do not carry over: {rec}", be.name);
-        assert!(!resp.warnings().iter().any(|w| w.contains("removes the http declaration")), "[{}] {}", be.name, resp.text);
+        assert!(
+            !rec["http"].to_string().contains("x-github-event"),
+            "[{}] the old headers do not carry over: {rec}",
+            be.name
+        );
+        assert!(
+            !resp.warnings().iter().any(|w| w.contains("removes the http declaration")),
+            "[{}] {}",
+            be.name,
+            resp.text
+        );
     }
 }
 
 // ---- parameter hygiene ----------------------------------------------------------------------------
 
-#[tokio::test(flavor = "multi_thread")]
 async fn a_code_replacement_with_a_verify_parameter_does_not_blame_the_switch() {
     for be in backends() {
         let st = host(be.store.clone(), true);
         let r = route("putcode");
         gated_ok(&st, "alice", &r, "").await;
-        let resp = send(&st, "PUT", &format!("/v1/{r}/code?verify=none"), Some(&token("alice")), "application/wasm", code_b()).await;
+        let resp = send(
+            &st,
+            "PUT",
+            &format!("/act/{r}/code?verify=none"),
+            Some(&token("alice")),
+            "application/wasm",
+            code_b(),
+        )
+        .await;
         assert_invalid(&resp, &format!("[{}] PUT :code takes no parameters", be.name));
         assert!(resp.detail().contains("takes no parameters"), "[{}] {}", be.name, resp.text);
         assert!(!resp.detail().contains("does not advertise"), "[{}] the switch is on: {}", be.name, resp.text);
@@ -950,6 +1283,14 @@ async fn a_code_replacement_with_a_verify_parameter_does_not_blame_the_switch() 
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn verify_none_without_http_replacement_cases() {
+    crate::tests::test_support::run_async_cases!(
+        verify_none_without_http_drops_the_declaration_and_warns,
+        verify_none_with_http_true_declares_http_again_without_the_gate,
+        a_code_replacement_with_a_verify_parameter_does_not_blame_the_switch,
+    );
+}
+
 async fn a_repeated_verify_parameter_is_refused() {
     for be in backends() {
         let st = host(be.store.clone(), true);
@@ -963,7 +1304,6 @@ async fn a_repeated_verify_parameter_is_refused() {
     }
 }
 
-#[tokio::test(flavor = "multi_thread")]
 async fn a_non_canonical_secret_reference_is_refused() {
     for be in backends() {
         let st = host(be.store.clone(), true);
@@ -978,13 +1318,14 @@ async fn a_non_canonical_secret_reference_is_refused() {
 
 // ---- warnings and details that name the right cause -------------------------------------------------
 
-#[tokio::test(flavor = "multi_thread")]
 async fn a_standard_webhooks_secret_that_is_not_base64_says_so_under_secret_too_short() {
     for be in backends() {
         let st = host(be.store.clone(), true);
         let r = route("b64");
-        let reference = put_ref(&st, Some("alice"), "this is !! not base64 ??", Some(&format!("[{}]", entry(&r, "alice")))).await;
-        let q = format!("verb={r}&kind=action&exec=public&http=true&verify=standard-webhooks&verify_secret={reference}");
+        let reference =
+            put_ref(&st, Some("alice"), "this is !! not base64 ??", Some(&format!("[{}]", entry(&r, "alice")))).await;
+        let q =
+            format!("verb={r}&kind=action&exec=public&http=true&verify=standard-webhooks&verify_secret={reference}");
         let resp = deploy(&st, "alice", &q).await;
         assert_secret_refusal(&resp, "secret-too-short", &format!("[{}] not base64", be.name));
         assert!(resp.detail().contains("not valid base64"), "[{}] names the real cause: {}", be.name, resp.text);
@@ -993,6 +1334,14 @@ async fn a_standard_webhooks_secret_that_is_not_base64_says_so_under_secret_too_
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_repeated_verify_canonical_webhooks_cases() {
+    crate::tests::test_support::run_async_cases!(
+        a_repeated_verify_parameter_is_refused,
+        a_non_canonical_secret_reference_is_refused,
+        a_standard_webhooks_secret_that_is_not_base64_says_so_under_secret_too_short,
+    );
+}
+
 async fn clearing_a_verb_that_never_had_a_gate_draws_no_owner_run_warning() {
     for be in backends() {
         let st = host(be.store.clone(), true);
@@ -1001,19 +1350,34 @@ async fn clearing_a_verb_that_never_had_a_gate_draws_no_owner_run_warning() {
         assert_eq!(first.status, StatusCode::CREATED, "[{}] {}", be.name, first.text);
         let resp = deploy(&st, "alice", &clear_q(&r, "&runs_as=owner&http=true")).await;
         assert_eq!(resp.status, StatusCode::CREATED, "[{}] {}", be.name, resp.text);
-        assert!(!resp.warnings().iter().any(|w| w.contains("anyone")), "[{}] there was no gate to clear: {}", be.name, resp.text);
+        assert!(
+            !resp.warnings().iter().any(|w| w.contains("anyone")),
+            "[{}] there was no gate to clear: {}",
+            be.name,
+            resp.text
+        );
     }
 }
 
-#[tokio::test(flavor = "multi_thread")]
 async fn the_anonymous_storage_warning_needs_the_object_grant() {
     for be in backends() {
         let st = host(be.store.clone(), true);
         let r = route("objdeny");
         let reference = bound_ref(&st, "alice", &r).await;
-        let resp = deploy_code(&st, "alice", &gated_q(&r, &reference, "&object=deny"), importing("rest-act:plugin/object@0.1.0")).await;
+        let resp = deploy_code(
+            &st,
+            "alice",
+            &gated_q(&r, &reference, "&object=deny"),
+            importing("rest-act:plugin/object@0.1.0"),
+        )
+        .await;
         assert_eq!(resp.status, StatusCode::CREATED, "[{}] {}", be.name, resp.text);
-        assert!(!resp.warnings().iter().any(|w| w == ANON_STORAGE), "[{}] no storage is granted: {}", be.name, resp.text);
+        assert!(
+            !resp.warnings().iter().any(|w| w == ANON_STORAGE),
+            "[{}] no storage is granted: {}",
+            be.name,
+            resp.text
+        );
     }
 }
 
@@ -1022,7 +1386,6 @@ async fn the_anonymous_storage_warning_needs_the_object_grant() {
 /// A deployed verify-gated verb is listed with `httpVerb.verify == {scheme}` by discovery and by
 /// `/openapi.json`, to an authenticated caller and to an anonymous one, and neither rendering carries
 /// the secret reference, its path or the acceptor (ADR-0161 D24).
-#[tokio::test(flavor = "multi_thread")]
 async fn discovery_and_openapi_render_verify_as_the_scheme_only() {
     for be in backends() {
         let st = host(be.store.clone(), true);
@@ -1040,16 +1403,49 @@ async fn discovery_and_openapi_render_verify_as_the_scheme_only() {
         for (who, bearer) in [("alice", Some(tok.as_str())), ("anonymous", None)] {
             let disc = send(&st, "GET", "/.well-known/restact", bearer, "application/json", Vec::new()).await;
             assert_eq!(disc.status, StatusCode::OK, "[{} {who}] {}", be.name, disc.text);
-            let entry = disc.json["verbs"].as_array().expect("verbs").iter().find(|e| e["route"] == r.as_str()).cloned().unwrap_or_else(|| panic!("[{} {who}] the verb is listed: {}", be.name, disc.text));
-            assert_eq!(entry["verb"]["httpVerb"]["verify"], json!({"scheme": "github"}), "[{} {who}] discovery: {entry}", be.name);
-            let control = disc.json["verbs"].as_array().expect("verbs").iter().find(|e| e["route"] == plain_route.as_str()).cloned().unwrap_or_else(|| panic!("[{} {who}] control listed", be.name));
-            assert!(control["verb"]["httpVerb"].get("verify").is_none(), "[{} {who}] an unverified verb has no verify: {control}", be.name);
+            let entry = disc.json["verbs"]
+                .as_array()
+                .expect("verbs")
+                .iter()
+                .find(|e| e["route"] == r.as_str())
+                .cloned()
+                .unwrap_or_else(|| panic!("[{} {who}] the verb is listed: {}", be.name, disc.text));
+            assert_eq!(
+                entry["verb"]["httpVerb"]["verify"],
+                json!({"scheme": "github"}),
+                "[{} {who}] discovery: {entry}",
+                be.name
+            );
+            let control = disc.json["verbs"]
+                .as_array()
+                .expect("verbs")
+                .iter()
+                .find(|e| e["route"] == plain_route.as_str())
+                .cloned()
+                .unwrap_or_else(|| panic!("[{} {who}] control listed", be.name));
+            assert!(
+                control["verb"]["httpVerb"].get("verify").is_none(),
+                "[{} {who}] an unverified verb has no verify: {control}",
+                be.name
+            );
 
             let oa = send(&st, "GET", "/openapi.json", bearer, "application/json", Vec::new()).await;
             assert_eq!(oa.status, StatusCode::OK, "[{} {who}] {}", be.name, oa.text);
-            let ops: Vec<&Value> = oa.json["paths"].as_object().expect("paths").iter().filter(|(k, _)| k.ends_with(r.rsplit(':').next().unwrap())).flat_map(|(_, item)| item.as_object().expect("item").values()).collect();
+            let ops: Vec<&Value> = oa.json["paths"]
+                .as_object()
+                .expect("paths")
+                .iter()
+                .filter(|(k, _)| k.ends_with(r.rsplit(':').next().unwrap()))
+                .flat_map(|(_, item)| item.as_object().expect("item").values())
+                .collect();
             assert_eq!(ops.len(), 1, "[{} {who}] one operation for the verb: {}", be.name, oa.json["paths"]);
-            assert_eq!(ops[0]["x-restact-verb"]["httpVerb"]["verify"], json!({"scheme": "github"}), "[{} {who}] openapi: {}", be.name, ops[0]);
+            assert_eq!(
+                ops[0]["x-restact-verb"]["httpVerb"]["verify"],
+                json!({"scheme": "github"}),
+                "[{} {who}] openapi: {}",
+                be.name,
+                ops[0]
+            );
 
             for (what, text) in [("discovery", entry.to_string()), ("openapi", ops[0].to_string())] {
                 for leak in [reference.as_str(), "ws/1/secrets", "accepted_by", "acceptedBy"] {
@@ -1058,4 +1454,13 @@ async fn discovery_and_openapi_render_verify_as_the_scheme_only() {
             }
         }
     }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn clearing_a_verb_storage_openapi_cases() {
+    crate::tests::test_support::run_async_cases!(
+        clearing_a_verb_that_never_had_a_gate_draws_no_owner_run_warning,
+        the_anonymous_storage_warning_needs_the_object_grant,
+        discovery_and_openapi_render_verify_as_the_scheme_only,
+    );
 }

@@ -53,14 +53,19 @@ impl Fx {
         Snap {
             rows: paths.iter().map(|p| self.s.get_attrs(p).unwrap()).collect(),
             listed,
-            counts: owners.iter().map(|o| (self.s.owner_object_count(o).unwrap(), self.s.owner_stored_bytes(o).unwrap())).collect(),
+            counts: owners
+                .iter()
+                .map(|o| (self.s.owner_object_count(o).unwrap(), self.s.owner_stored_bytes(o).unwrap()))
+                .collect(),
         }
     }
 
     /// `state/` holds one `<sha256>.json` per row and nothing else: no temp and no shadow of a refused batch.
     fn state_names(&self) -> Vec<String> {
-        let mut names: Vec<String> =
-            std::fs::read_dir(self.dir.path().join("state")).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).collect();
+        let mut names: Vec<String> = std::fs::read_dir(self.dir.path().join("state"))
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
         names.sort();
         names
     }
@@ -69,7 +74,11 @@ impl Fx {
         let stray: Vec<_> = self
             .state_names()
             .into_iter()
-            .filter(|n| !(n.len() == 64 + ".json".len() && n.ends_with(".json") && n[..64].bytes().all(|b| b.is_ascii_hexdigit())))
+            .filter(|n| {
+                !(n.len() == 64 + ".json".len()
+                    && n.ends_with(".json")
+                    && n[..64].bytes().all(|b| b.is_ascii_hexdigit()))
+            })
             .collect();
         assert!(stray.is_empty(), "{case}: state/ holds a temp or shadow file after the batch: {stray:?}");
     }
@@ -125,49 +134,63 @@ fn run_fail_at(fx: &Fx, case: &str, writes: &[(&str, Attrs)], fail: &str, paths:
     fx.assert_refused_whole(case, r, &before, paths, owners);
 }
 
-#[test]
 fn fsb_fast_path_failure_at_the_middle_key_leaves_every_row_as_it_was() {
     let fx = Fx::new(None);
     seed_plain(&fx);
     run_fail_at(&fx, "fast mid", &[(A, row("new")), (B, row("new")), (C, row("new"))], B, &[A, B, C], &[]);
 }
 
-#[test]
 fn fsb_fast_path_failure_at_the_first_key_leaves_every_row_as_it_was() {
     let fx = Fx::new(None);
     seed_plain(&fx);
     run_fail_at(&fx, "fast first", &[(A, row("new")), (B, row("new")), (C, row("new"))], A, &[A, B, C], &[]);
 }
 
-#[test]
 fn fsb_fast_path_failure_at_the_last_key_leaves_every_row_as_it_was() {
     let fx = Fx::new(None);
     seed_plain(&fx);
     run_fail_at(&fx, "fast last", &[(A, row("new")), (B, row("new")), (C, row("new"))], C, &[A, B, C], &[]);
 }
 
-#[test]
 fn fsb_slow_path_failure_at_the_middle_key_leaves_rows_and_counts_as_they_were() {
     let fx = Fx::new(None);
     seed_owned(&fx);
-    run_fail_at(&fx, "slow mid", &[(A, owned("bob", "new")), (B, owned("bob", "new")), (C, owned("bob", "new"))], B, &[A, B, C], &["alice", "bob"]);
+    run_fail_at(
+        &fx,
+        "slow mid",
+        &[(A, owned("bob", "new")), (B, owned("bob", "new")), (C, owned("bob", "new"))],
+        B,
+        &[A, B, C],
+        &["alice", "bob"],
+    );
 }
 
-#[test]
 fn fsb_slow_path_failure_at_the_first_key_leaves_rows_and_counts_as_they_were() {
     let fx = Fx::new(None);
     seed_owned(&fx);
-    run_fail_at(&fx, "slow first", &[(A, owned("bob", "new")), (B, owned("bob", "new")), (C, owned("bob", "new"))], A, &[A, B, C], &["alice", "bob"]);
+    run_fail_at(
+        &fx,
+        "slow first",
+        &[(A, owned("bob", "new")), (B, owned("bob", "new")), (C, owned("bob", "new"))],
+        A,
+        &[A, B, C],
+        &["alice", "bob"],
+    );
 }
 
-#[test]
 fn fsb_slow_path_failure_at_the_last_key_leaves_rows_and_counts_as_they_were() {
     let fx = Fx::new(None);
     seed_owned(&fx);
-    run_fail_at(&fx, "slow last", &[(A, owned("bob", "new")), (B, owned("bob", "new")), (C, owned("bob", "new"))], C, &[A, B, C], &["alice", "bob"]);
+    run_fail_at(
+        &fx,
+        "slow last",
+        &[(A, owned("bob", "new")), (B, owned("bob", "new")), (C, owned("bob", "new"))],
+        C,
+        &[A, B, C],
+        &["alice", "bob"],
+    );
 }
 
-#[test]
 fn fsb_a_new_key_before_the_failure_is_neither_readable_nor_listed() {
     let fx = Fx::new(None);
     seed_plain(&fx);
@@ -177,7 +200,6 @@ fn fsb_a_new_key_before_the_failure_is_neither_readable_nor_listed() {
     assert!(!fx.s.list_objects().unwrap().contains(&N.to_string()), "the created row is not listed");
 }
 
-#[test]
 fn fsb_an_index_write_failure_after_a_new_state_file_removes_that_file() {
     let fx = Fx::new(None);
     seed_plain(&fx);
@@ -190,14 +212,12 @@ fn fsb_an_index_write_failure_after_a_new_state_file_removes_that_file() {
     assert_eq!(fx.state_names(), names_before, "the new key's state file is gone and nothing else was added");
 }
 
-#[test]
 fn fsb_a_repeated_path_returns_to_its_value_before_the_batch() {
     let fx = Fx::new(None);
     seed_plain(&fx);
     run_fail_at(&fx, "repeat", &[(A, row("first")), (A, row("second")), (B, row("new"))], B, &[A, B, C], &[]);
 }
 
-#[test]
 fn fsb_creates_under_a_cap_leave_the_owner_counts_exact_when_the_batch_is_refused() {
     let fx = Fx::new(Some(3));
     fx.s.put_attrs(A, &owned("alice", "old")).unwrap();
@@ -205,11 +225,11 @@ fn fsb_creates_under_a_cap_leave_the_owner_counts_exact_when_the_batch_is_refuse
     run_fail_at(&fx, "cap", &[(N, owned("alice", "new")), (n2, owned("alice", "new"))], n2, &[A, N, n2], &["alice"]);
     // The slot the refused batch held is free: the cap still admits two creates.
     fx.s.set_fail_state_write_for(None);
-    fx.s.put_attrs_batch(&batch(&[(N, owned("alice", "ok")), (n2, owned("alice", "ok"))])).expect("two creates fit a cap of 3 beside one row");
+    fx.s.put_attrs_batch(&batch(&[(N, owned("alice", "ok")), (n2, owned("alice", "ok"))]))
+        .expect("two creates fit a cap of 3 beside one row");
     assert_eq!(fx.s.owner_object_count("alice").unwrap(), 3);
 }
 
-#[test]
 fn fsb_a_refused_batch_that_raised_blob_refs_never_leaves_them_lower() {
     let fx = Fx::new(None);
     let bytes = b"fsb blob";
@@ -218,16 +238,25 @@ fn fsb_a_refused_batch_that_raised_blob_refs_never_leaves_them_lower() {
     fx.s.put_attrs(A, &owned("alice", "old")).unwrap();
     fx.s.put_attrs(B, &owned("alice", "old")).unwrap();
     let refs_before = fx.s.put_attrs(C, &blob_row("alice", &sha, bytes.len())).map(|()| fx.refs(&sha)).unwrap();
-    run_fail_at(&fx, "blob", &[(A, blob_row("alice", &sha, bytes.len())), (B, owned("alice", "new"))], B, &[A, B, C], &["alice"]);
+    run_fail_at(
+        &fx,
+        "blob",
+        &[(A, blob_row("alice", &sha, bytes.len())), (B, owned("alice", "new"))],
+        B,
+        &[A, B, C],
+        &["alice"],
+    );
     assert!(fx.refs(&sha) >= refs_before, "the blob's reference count stays at or above its value before the batch");
 }
 
 /// A refused batch whose rollback also fails is a different answer from a rolled-back one: the host cannot
 /// say what is stored, so the fault is typed apart (the engine keeps the unknown-outcome mark for it) and the
 /// owner counts are rebuilt from the rows that are there.
-#[test]
 fn fsb_a_refused_batch_whose_rollback_fails_answers_the_torn_fault() {
-    for (case, rows) in [("fast", [(A, row("new")), (B, row("new")), (C, row("new"))]), ("slow", [(A, owned("bob", "new")), (B, owned("bob", "new")), (C, owned("bob", "new"))])] {
+    for (case, rows) in [
+        ("fast", [(A, row("new")), (B, row("new")), (C, row("new"))]),
+        ("slow", [(A, owned("bob", "new")), (B, owned("bob", "new")), (C, owned("bob", "new"))]),
+    ] {
         let fx = Fx::new(None);
         if case == "fast" {
             seed_plain(&fx);
@@ -240,8 +269,16 @@ fn fsb_a_refused_batch_whose_rollback_fails_answers_the_torn_fault() {
         assert!(is_batch_torn(&e), "{case}: a rollback that failed is the torn fault, got {e}");
         assert!(!is_batch_rolled_back(&e), "{case}: and not the rolled-back one");
         // The keys before the armed one are in place, the armed one still holds its row.
-        assert_eq!((fx.s.get_attrs(A).unwrap(), fx.s.get_attrs(B).unwrap()), (rows[0].1.clone(), rows[1].1.clone()), "{case}: the written rows stay");
-        assert_eq!(fx.s.get_attrs(C).unwrap(), if case == "fast" { row("old") } else { owned("alice", "old") }, "{case}: the armed row is as it was");
+        assert_eq!(
+            (fx.s.get_attrs(A).unwrap(), fx.s.get_attrs(B).unwrap()),
+            (rows[0].1.clone(), rows[1].1.clone()),
+            "{case}: the written rows stay"
+        );
+        assert_eq!(
+            fx.s.get_attrs(C).unwrap(),
+            if case == "fast" { row("old") } else { owned("alice", "old") },
+            "{case}: the armed row is as it was"
+        );
         if case == "slow" {
             // The counts follow the rows that are in place.
             let (alice, bob) = (fx.s.owner_object_count("alice").unwrap(), fx.s.owner_object_count("bob").unwrap());
@@ -256,7 +293,6 @@ fn fsb_a_refused_batch_whose_rollback_fails_answers_the_torn_fault() {
 }
 
 /// The rolled-back fault is what a plain refusal answers, and a batch that lands answers neither.
-#[test]
 fn fsb_a_refused_batch_that_was_put_back_answers_the_rolled_back_fault() {
     let fx = Fx::new(None);
     seed_plain(&fx);
@@ -269,7 +305,6 @@ fn fsb_a_refused_batch_that_was_put_back_answers_the_rolled_back_fault() {
 }
 
 /// A shadow that cannot be removed for a row the batch never wrote is a leaked temp file, not a torn batch.
-#[test]
 fn fsb_a_shadow_that_cannot_be_removed_for_an_unwritten_row_does_not_tear_the_batch() {
     let fx = Fx::new(None);
     seed_plain(&fx);
@@ -279,7 +314,10 @@ fn fsb_a_shadow_that_cannot_be_removed_for_an_unwritten_row_does_not_tear_the_ba
     let r = fx.s.put_attrs_batch(&batch(&[(A, row("new")), (B, row("new")), (C, row("new"))]));
     fx.s.set_fail_shadow_unlink(false);
     let e = r.expect_err("refused");
-    assert!(is_batch_rolled_back(&e) && !is_batch_torn(&e), "an unwritten row's leaked shadow keeps the batch rolled back, got {e}");
+    assert!(
+        is_batch_rolled_back(&e) && !is_batch_torn(&e),
+        "an unwritten row's leaked shadow keeps the batch rolled back, got {e}"
+    );
     let after = fx.snap(&[A, B, C], &[]);
     assert_eq!((after.rows, after.listed), (before.rows, before.listed), "every row is as it was");
     let temps = fx.state_names().into_iter().filter(|n| n.ends_with(".tmp")).count();
@@ -287,7 +325,6 @@ fn fsb_a_shadow_that_cannot_be_removed_for_an_unwritten_row_does_not_tear_the_ba
 }
 
 /// A batch put back whole gives back the blob references it raised.
-#[test]
 fn fsb_a_rolled_back_batch_gives_back_the_blob_references_it_raised() {
     let fx = Fx::new(None);
     let bytes = b"fsb refs";
@@ -297,13 +334,19 @@ fn fsb_a_rolled_back_batch_gives_back_the_blob_references_it_raised() {
     fx.s.put_attrs(B, &owned("alice", "old")).unwrap();
     fx.s.put_attrs(C, &blob_row("alice", &sha, bytes.len())).unwrap();
     let refs_before = fx.refs(&sha);
-    run_fail_at(&fx, "refs", &[(A, blob_row("alice", &sha, bytes.len())), (B, owned("alice", "new"))], B, &[A, B, C], &["alice"]);
+    run_fail_at(
+        &fx,
+        "refs",
+        &[(A, blob_row("alice", &sha, bytes.len())), (B, owned("alice", "new"))],
+        B,
+        &[A, B, C],
+        &["alice"],
+    );
     assert_eq!(fx.refs(&sha), refs_before, "the references are back to their value before the batch");
 }
 
 /// A batch whose rollback failed may leave a row that names the blob, so the references it raised stay: giving them
 /// back would let a later delete reclaim bytes a stored row still points at.
-#[test]
 fn fsb_a_torn_batch_keeps_the_blob_references_it_raised() {
     let fx = Fx::new(None);
     let bytes = b"fsb torn refs";
@@ -315,14 +358,15 @@ fn fsb_a_torn_batch_keeps_the_blob_references_it_raised() {
     let refs_before = fx.refs(&sha);
     fx.arm(B);
     fx.s.set_fail_undo(true);
-    let e = fx.s.put_attrs_batch(&batch(&[(A, blob_row("alice", &sha, bytes.len())), (B, owned("alice", "new"))])).expect_err("refused");
+    let e =
+        fx.s.put_attrs_batch(&batch(&[(A, blob_row("alice", &sha, bytes.len())), (B, owned("alice", "new"))]))
+            .expect_err("refused");
     assert!(is_batch_torn(&e), "got {e}");
     assert_eq!(fx.refs(&sha), refs_before + 1, "row A may name the blob, so its reference stays");
     assert!(fx.dir.path().join("blobs").join(format!("{sha}.wasm")).is_file(), "the blob is still stored");
 }
 
 /// A row naming an absent blob is refused as the absent-blob fault, not as a generic rolled-back batch.
-#[test]
 fn fsb_an_absent_blob_on_the_batch_path_stays_the_blob_gone_fault() {
     let fx = Fx::new(None);
     seed_owned(&fx);
@@ -333,7 +377,6 @@ fn fsb_an_absent_blob_on_the_batch_path_stays_the_blob_gone_fault() {
 
 /// A fault before any row is written (the counts, the blob references) answers as a batch that was put back,
 /// and the counts it had raised go back.
-#[test]
 fn fsb_a_fault_before_any_row_is_written_is_a_rolled_back_refusal_with_the_counts_restored() {
     let fx = Fx::new(None);
     let bytes = b"fsb early";
@@ -358,7 +401,6 @@ fn fsb_a_fault_before_any_row_is_written_is_a_rolled_back_refusal_with_the_count
     assert_eq!(fx.s.get_attrs(A).unwrap(), owned("alice", "old"));
 }
 
-#[test]
 fn fsb_control_unfaulted_batches_land_whole() {
     let fx = Fx::new(None);
     seed_owned(&fx);
@@ -375,15 +417,18 @@ fn fsb_control_unfaulted_batches_land_whole() {
     fx.arm("fsb/not-in-the-batch");
     fx.s.put_attrs_batch(&batch(&[(A, row("again")), (B, row("again"))])).unwrap();
     assert_eq!(fx.s.get_attrs(A).unwrap(), row("again"));
+    assert_eq!(fx.s.owner_object_count("bob").unwrap(), 1, "the two rows that dropped $owner are no longer his");
     // Armed on a written key, the batch is refused: the seam fires.
     fx.arm(B);
-    assert!(fx.s.put_attrs_batch(&batch(&[(A, row("x")), (B, row("x"))])).is_err(), "the seam refuses a batch that writes the armed key");
+    assert!(
+        fx.s.put_attrs_batch(&batch(&[(A, row("x")), (B, row("x"))])).is_err(),
+        "the seam refuses a batch that writes the armed key"
+    );
 }
 
 /// Parity: the other stores refuse a batch whole, which is the behaviour the filesystem store now owes. The last row
 /// names a blob with no bytes, so the store refuses the batch after the earlier rows were accepted: Mem checks it
 /// before inserting, PostgreSQL raises inside the one transaction. Green already; it pins the contract.
-#[test]
 fn fsb_every_backend_refuses_a_batch_whose_last_row_names_an_absent_blob_without_writing_the_earlier_rows() {
     for b in crate::tests::grants_tests::backends() {
         let tag = crate::tests::grants_tests::uniq("fsbpar");
@@ -391,7 +436,11 @@ fn fsb_every_backend_refuses_a_batch_whose_last_row_names_an_absent_blob_without
         let ghost = sha256_hex(format!("no bytes for {tag}").as_bytes());
         let r = b.store.put_attrs_batch(&batch(&[(&p1, row("x")), (&p2, blob_row("alice", &ghost, 3))]));
         assert!(r.is_err(), "[{}] a batch naming an absent blob is refused", b.name);
-        assert!(b.store.get_attrs(&p1).unwrap().is_empty(), "[{}] the earlier row of a refused batch is absent", b.name);
+        assert!(
+            b.store.get_attrs(&p1).unwrap().is_empty(),
+            "[{}] the earlier row of a refused batch is absent",
+            b.name
+        );
         assert!(b.store.get_attrs(&p2).unwrap().is_empty(), "[{}] the refused row is absent", b.name);
         assert!(!b.store.list_objects().unwrap().contains(&p1), "[{}] and unlisted", b.name);
         // Control: the same shape with the bytes present lands whole.
@@ -402,4 +451,48 @@ fn fsb_every_backend_refuses_a_batch_whose_last_row_names_an_absent_blob_without
         assert_eq!(b.store.get_attrs(&p1).unwrap(), row("x"), "[{}] control: the batch lands", b.name);
         assert!(!b.store.get_attrs(&p2).unwrap().is_empty(), "[{}] control: the blob row lands", b.name);
     }
+}
+
+#[test]
+fn fsb_fast_and_slow_path_key_failure_rollback_cases() {
+    crate::tests::test_support::run_cases!(
+        fsb_fast_path_failure_at_the_middle_key_leaves_every_row_as_it_was,
+        fsb_fast_path_failure_at_the_first_key_leaves_every_row_as_it_was,
+        fsb_fast_path_failure_at_the_last_key_leaves_every_row_as_it_was,
+        fsb_slow_path_failure_at_the_middle_key_leaves_rows_and_counts_as_they_were,
+        fsb_slow_path_failure_at_the_first_key_leaves_rows_and_counts_as_they_were,
+        fsb_slow_path_failure_at_the_last_key_leaves_rows_and_counts_as_they_were,
+    );
+}
+
+#[test]
+fn fsb_new_key_index_repeat_and_cap_rollback_cases() {
+    crate::tests::test_support::run_cases!(
+        fsb_a_new_key_before_the_failure_is_neither_readable_nor_listed,
+        fsb_an_index_write_failure_after_a_new_state_file_removes_that_file,
+        fsb_a_repeated_path_returns_to_its_value_before_the_batch,
+        fsb_creates_under_a_cap_leave_the_owner_counts_exact_when_the_batch_is_refused,
+        fsb_a_refused_batch_that_raised_blob_refs_never_leaves_them_lower,
+    );
+}
+
+#[test]
+fn fsb_torn_vs_rolled_back_fault_and_blob_ref_cases() {
+    crate::tests::test_support::run_cases!(
+        fsb_a_refused_batch_whose_rollback_fails_answers_the_torn_fault,
+        fsb_a_refused_batch_that_was_put_back_answers_the_rolled_back_fault,
+        fsb_a_shadow_that_cannot_be_removed_for_an_unwritten_row_does_not_tear_the_batch,
+        fsb_a_rolled_back_batch_gives_back_the_blob_references_it_raised,
+        fsb_a_torn_batch_keeps_the_blob_references_it_raised,
+        fsb_an_absent_blob_on_the_batch_path_stays_the_blob_gone_fault,
+    );
+}
+
+#[test]
+fn fsb_pre_write_fault_unfaulted_control_and_absent_blob_cases() {
+    crate::tests::test_support::run_cases!(
+        fsb_a_fault_before_any_row_is_written_is_a_rolled_back_refusal_with_the_counts_restored,
+        fsb_control_unfaulted_batches_land_whole,
+        fsb_every_backend_refuses_a_batch_whose_last_row_names_an_absent_blob_without_writing_the_earlier_rows,
+    );
 }

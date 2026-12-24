@@ -8,6 +8,10 @@ summary: >-
 ---
 # ADR-0145 - Per-owner deployed-verb quota (restactd#988)
 
+Amended by [ADR-0193](0193-startup-seeding.md) (D4): seeded verbs are the boot verbs; they are never refused and count toward `anonymous`.
+
+Amended by [ADR-0215](0215-saving-code-over-an-inherited-verb.md): `PUT :verb/policy` never creates, and a creating `PUT :verb/code` is counted against the caller (D3).
+
 Accepted 2026-11-04 by Chris Byrd (approved for the first release). Follows ADR-0129 (the object
 count cap) and applies the same shape to deployed verbs; it changes nothing in that ADR. No feature token. **No `wit/` change**, no draft, registry or
 x-restact change.
@@ -38,6 +42,8 @@ object caps do not see it.
    answers 404 without one. Refusing only uploads would let `:code` and `:policy` writes at instance
    paths create unbounded records past the cap. The check runs after every authorization answer, so a
    403 is never replaced by a 429.
+
+   *Amended by ADR-0215:* `PUT :verb/policy` never creates. `PUT :verb/code` at an instance path creates a record owned by the caller, whose count decides.
 4. **Never refused.** A replace, a rollback, a policy or props write on an existing record, and a
    delete.
 5. **Exempt, but counted.** Boot deploys (`bootstrap.rs`: the example content) and native verbs are

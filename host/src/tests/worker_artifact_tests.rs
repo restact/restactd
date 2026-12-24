@@ -10,7 +10,8 @@
 //! WasmtimeExecutor::set_artifact_channel(&mut self, boot_key: CacheKey, ask: Arc<ArtifactAsk>)
 //! ```
 //!
-//! `ask(sha, fp)` is what the worker sends as `{kind: "artifact", sha, fp}` (`fp` is its engine's fingerprint);
+//! `ask(sha, fp)` is what the worker sends as `{kind: "artifact", sha, fp, left_ms}` (`fp` is its engine's fingerprint,
+//! `left_ms` its time left, which the closure adds);
 //! the production closure is `frames::ask` over stdio. A channel error is the worker's exit, not a verb error;
 //! the one cell whose stand-in returns one checks the executor still fails cleanly. With the channel set, `pre_for_sha_linked` takes neither the compile child path
 //! nor the in-process one, and `compile()` and deploys answer an error.
@@ -59,7 +60,10 @@ fn digest_of(bytes: &[u8]) -> [u8; 32] {
 fn sealed(bytes: &[u8], key: &CacheKey) -> Vec<u8> {
     let engine = crate::compile_child::child_engine(false).expect("engine");
     let comp = Component::new(&engine, bytes).expect("component");
-    seal(key, &Fingerprint::of(&engine), &digest_of(bytes), &comp, |a| CensusPolicy::default().check_artifact(a).map(|c| c.encode())).expect("seal")
+    seal(key, &Fingerprint::of(&engine), &digest_of(bytes), &comp, |a| {
+        CensusPolicy::default().check_artifact(a).map(|c| c.encode())
+    })
+    .expect("seal")
 }
 
 fn entry_answer(entry: Vec<u8>) -> DecodedAnswer {
@@ -67,7 +71,8 @@ fn entry_answer(entry: Vec<u8>) -> DecodedAnswer {
 }
 
 fn failed_answer(class: &str, detail: &str, retry_after: u64, charge: bool) -> DecodedAnswer {
-    let mut f = json!({"id": 1, "ok": true, "outcome": "failed", "class": class, "detail": detail, "retry_after": retry_after});
+    let mut f =
+        json!({"id": 1, "ok": true, "outcome": "failed", "class": class, "detail": detail, "retry_after": retry_after});
     if charge {
         f["charge"] = true.into();
     }
@@ -117,7 +122,9 @@ impl Seed {
 }
 
 /// An ask that always answers with `answer()`, counting its calls and recording the fingerprints it was given.
-fn answering(answer: impl Fn() -> DecodedAnswer + Send + Sync + 'static) -> (Arc<Ask>, Arc<AtomicUsize>, Arc<Mutex<Vec<Fingerprint>>>) {
+fn answering(
+    answer: impl Fn() -> DecodedAnswer + Send + Sync + 'static,
+) -> (Arc<Ask>, Arc<AtomicUsize>, Arc<Mutex<Vec<Fingerprint>>>) {
     let calls = Arc::new(AtomicUsize::new(0));
     let fps = Arc::new(Mutex::new(Vec::new()));
     let (c, f) = (calls.clone(), fps.clone());
@@ -206,14 +213,21 @@ fn a_worker_charges_its_own_cache_to_the_requests_principal() {
     s.invoke(&w, Some("alice")).unwrap();
     assert_eq!(calls.load(Ordering::SeqCst), 1, "the component came from the parent's answer");
     let got = w.loaded_stats();
-    assert_eq!(got.principal_bytes, want.principal_bytes, "the worker's charge equals the in-process one, to the caller");
+    assert_eq!(
+        got.principal_bytes, want.principal_bytes,
+        "the worker's charge equals the in-process one, to the caller"
+    );
     assert_eq!((got.anonymous_bytes, got.host_bytes), (0, 0), "and to no other key class: {got:?}");
 
     let (ask, _, _) = serving(&s.bytes, K_B);
     let w = s.worker(s.store.clone(), ask);
     s.invoke(&w, None).unwrap();
     let got = w.loaded_stats();
-    assert_eq!((got.anonymous_bytes > 0, got.principal_bytes, got.host_bytes), (true, 0, 0), "an anonymous caller is the anonymous key: {got:?}");
+    assert_eq!(
+        (got.anonymous_bytes > 0, got.principal_bytes, got.host_bytes),
+        (true, 0, 0),
+        "an anonymous caller is the anonymous key: {got:?}"
+    );
 }
 
 // ---------------------------------------------------------------------------------------------- B18
@@ -228,7 +242,11 @@ fn parent_and_worker_engines_share_a_fingerprint() {
     s.invoke(&w, Some("alice")).unwrap();
     let sent = fps.lock().unwrap().clone();
     assert_eq!(sent.len(), 1, "the worker asked once");
-    assert_eq!(sent[0].as_bytes(), parent.engine_fingerprint().as_bytes(), "the query carries the print of the parent's engine");
+    assert_eq!(
+        sent[0].as_bytes(),
+        parent.engine_fingerprint().as_bytes(),
+        "the query carries the print of the parent's engine"
+    );
     assert_eq!(sent[0].as_bytes(), compile_child.as_bytes(), "and of the compile child's");
     assert_eq!(sent[0].as_bytes(), w.engine_fingerprint().as_bytes(), "and is the worker engine's own");
 }
@@ -264,7 +282,11 @@ fn in_process(s: &Seed, mode: &str, ceiling: Option<u64>, gated: bool) -> Invoke
         std::fs::write(dir.path().join("gate.1"), "").unwrap();
     }
     let run = || s.invoke(&e, Some("alice"));
-    let r = if gated { crate::wasm_exec::with_request_deadline(Some(Instant::now() + Duration::from_millis(1500)), run) } else { run() };
+    let r = if gated {
+        crate::wasm_exec::with_request_deadline(Some(Instant::now() + Duration::from_millis(1500)), run)
+    } else {
+        run()
+    };
     r.expect_err("the in-process reference refuses")
 }
 
@@ -287,7 +309,9 @@ fn in_worker(s: &Seed, store: Arc<dyn Store>, answer: DecodedAnswer) -> (InvokeE
         // `DecodedAnswer` is not `Clone`: rebuild it from the held one's parts.
         let g = a.lock().unwrap();
         Ok(match g.as_ref().unwrap() {
-            DecodedAnswer::Ok { id, fields, tail } => DecodedAnswer::Ok { id: *id, fields: fields.clone(), tail: tail.clone() },
+            DecodedAnswer::Ok { id, fields, tail } => {
+                DecodedAnswer::Ok { id: *id, fields: fields.clone(), tail: tail.clone() }
+            }
             DecodedAnswer::Err { id, code } => DecodedAnswer::Err { id: *id, code: code.clone() },
         })
     });
@@ -342,7 +366,11 @@ fn a_charge_refusal_is_remembered_so_the_worker_asks_once() {
     let second = s.invoke(&w, Some("alice")).expect_err("refused again");
     assert!(matches!(first, InvokeError::Trap(_)), "{first:?}");
     assert_eq!(format!("{first:?}"), format!("{second:?}"), "the same refusal");
-    assert_eq!(calls.load(Ordering::SeqCst), 1, "a repeat is answered from compile_negative, as in-process, without asking again");
+    assert_eq!(
+        calls.load(Ordering::SeqCst),
+        1,
+        "a repeat is answered from compile_negative, as in-process, without asking again"
+    );
 }
 
 #[test]
@@ -350,7 +378,9 @@ fn a_busy_answer_never_asks_a_caller_to_retry_in_zero_seconds() {
     let s = Seed::new(21);
     let (got, _) = in_worker(&s, s.store.clone(), failed_answer("busy", "the compile queue is full", 0, false));
     match got {
-        InvokeError::Busy { retry_after_secs, .. } => assert_eq!(retry_after_secs, 1, "a zero hint is one second, as in-process"),
+        InvokeError::Busy { retry_after_secs, .. } => {
+            assert_eq!(retry_after_secs, 1, "a zero hint is one second, as in-process")
+        }
         other => panic!("{other:?}"),
     }
 }
@@ -381,7 +411,16 @@ fn an_ok_false_answer_fails_the_verb_internal_and_runs_nothing() {
 #[test]
 fn a_refusal_names_no_principal() {
     let s = Seed::new(24);
-    let (got, _) = in_worker(&s, s.store.clone(), failed_answer("refused", "the stored component could not be compiled within this host's compile limits", 0, false));
+    let (got, _) = in_worker(
+        &s,
+        s.store.clone(),
+        failed_answer(
+            "refused",
+            "the stored component could not be compiled within this host's compile limits",
+            0,
+            false,
+        ),
+    );
     let (detail, _) = detail_and_retry(&got);
     assert!(!detail.contains("alice"), "{detail}");
 }

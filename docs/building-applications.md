@@ -26,18 +26,21 @@ with that user's authority, so every read is checked against what the user may r
 > If everything your platform does can be expressed as uploaded
 > verbs over object data, you don't need to. Run the stock `restactd` binary and deploy verbs to it.
 > Embed when the platform itself needs to do something untrusted code can't be given directly:
-> talk to another server (federation, outbound HTTP), serve a non-`/v1` URL (WebFinger, an
+> talk to another server (federation, outbound HTTP), serve a non-`/act` URL (WebFinger, an
 > ActivityPub actor document), or expose a privileged primitive (a cross-user indexed query) as a
 > verb users may compose but not bypass.
 
 ## The embedding API
 
-The host is a Rust library, `restactd`, as well as the stock `restactd` binary. Your application is its own crate that depends on it.
+The `restactd` crate provides both the Rust library and the stock server.
+This example assumes your application and the `restactd` checkout are
+sibling directories. Adjust the path to your checkout or use a Git
+dependency pinned to a commit.
 
 ```toml
 # Cargo.toml of your platform crate
 [dependencies]
-restactd = { path = "../restactd/host" }   # or a git dep; the crate is not on crates.io
+restactd = { path = "../restactd/host" }
 ```
 
 ```rust
@@ -77,30 +80,19 @@ isolation label are process-global, so a second call after a failure keeps the f
 would make Rust print a second `Error:` line after the one the host logged.
 Both print the build line on stdout before the host's own boot output (a process-isolation worker
 never prints it). Your binary keeps every operational knob in [Configuration](configuration.md).
-Embedding only adds native verbs and routes and, opt-in, the reference host's own built-in
-static site (`HostBuilder::with_builtin_site()`).
-A default `HostBuilder` never mounts it, so `GET /` and the other site paths are free for your own
-routes.
+Embedding only adds native verbs and routes. The reference host serves no website, so `GET /` and
+every other path outside the API are free for your own routes.
 
 ### `HostBuilder`
 
-A builder collected before serving. Four chainable methods:
+A builder collected before serving. Three chainable methods:
 
 ```rust
 HostBuilder::new()
     .register_native_verb(route, spec, handler)   // a host-implemented verb
-    .register_route(method, path, handler)        // a custom non-/v1 HTTP route
-    .with_builtin_site()                          // opt in to the reference host's own site
+    .register_route(method, path, handler)        // a custom non-/act HTTP route
     .reserve_subject_prefix("agent:")             // keep a subject namespace for your own HS256 principals
 ```
-
-`with_builtin_site()` mounts
-the reference host's demo static site and
-its `repo_doc` fallback, which serves several top-level directories of the process's working
-directory read-only. That is a disclosure surface, not something to turn on casually off-box. It's
-idempotent, takes no argument, and there's no disabling counterpart: off is the default, so a
-plain `HostBuilder::new()` never mounts it and `GET /`/`GET /index.html`/etc. are ordinary
-custom-route territory for your own `register_route` calls.
 
 `HostBuilder` is `Clone` and cheap to clone (handlers are `Arc`s). That matters for process isolation. Under `RESTACT_ISOLATION=process` the per-request worker re-execs your binary and re-runs `main`, which rebuilds the same builder, so your native verbs resolve identically in the parent and the worker. The only rule: build the `HostBuilder` deterministically (the worker must produce
 the same registrations the parent did). The worker receives only an allowlisted environment, so decide what to
@@ -112,12 +104,68 @@ cannot do that (a test harness, for example) names one that can with `HostBuilde
 stock `restactd`. The path is resolved once at boot, and a path that does not resolve refuses boot. The boot probe runs the named binary exactly as it runs the default, and a binary that gives no
 answer refuses boot.
 
+### Debug builds and the scripting tiers
+
+Cargo reads `[profile]` settings only from the root manifest of the workspace it is building, so your crate does not
+inherit the `[profile.dev.package.*]` overrides in restactd's `Cargo.toml`. Those overrides optimize the Cranelift
+compile path, which a debug build otherwise leaves unoptimized. Without them, a debug build of your binary can need more
+than the compile child's CPU limit (`RESTACT_COMPILE_CPU_SECONDS`, 30 seconds by default) to compile the JavaScript or
+Python runner on a cold compile cache. The host then logs a warning that names the limit and boots with that tier off, so
+`PUT text/javascript` or `text/x-python` answers `415`. A release build is not affected. To keep the tiers in debug
+builds, copy the overrides into the root `Cargo.toml` of your workspace:
+
+```toml
+[profile.dev.package.cranelift-codegen]
+opt-level = 3
+debug = "line-tables-only"
+[profile.dev.package.cranelift-frontend]
+opt-level = 3
+debug = "line-tables-only"
+[profile.dev.package.cranelift-bforest]
+opt-level = 3
+debug = "line-tables-only"
+[profile.dev.package.cranelift-entity]
+opt-level = 3
+debug = "line-tables-only"
+[profile.dev.package.cranelift-bitset]
+opt-level = 3
+debug = "line-tables-only"
+[profile.dev.package.cranelift-control]
+opt-level = 3
+debug = "line-tables-only"
+[profile.dev.package.regalloc2]
+opt-level = 3
+debug = "line-tables-only"
+[profile.dev.package.wasmtime-internal-cranelift]
+opt-level = 3
+debug = "line-tables-only"
+[profile.dev.package.wasmtime-environ]
+opt-level = 3
+debug = "line-tables-only"
+[profile.dev.package.wasmparser]
+opt-level = 3
+debug = "line-tables-only"
+[profile.dev.package.gimli]
+opt-level = 3
+debug = "line-tables-only"
+[profile.dev.package.object]
+opt-level = 3
+debug = "line-tables-only"
+[profile.dev.package.wasmtime]
+opt-level = 1
+debug = "line-tables-only"
+```
+
+The list follows restactd's own `Cargo.toml`, so compare the two when you move to a newer restactd.
+
 ### Native verbs
 
 A native verb is the trusted analogue of an uploaded one. It is resolved, composed,
 accessor-dispatched, run-as-caller, policy-checked, and quota'd exactly like any verb. It's just
 backed by a Rust function instead of a wasm component, and is protocol-invisible (a client cannot
-tell). It consumes no fuel (it's TCB code) and is bounded by wall-time + the per-tenant quota. A native root's `limits.wall_clock_ms` bounds the verbs it composes, not its own host work.
+tell). It consumes no fuel (it's TCB code), is exempt from the memory and compute limits, and is bounded by wall-time + the per-tenant quota. Its descriptor in discovery, `:verb/meta` and `/openapi.json` therefore carries `maxDurationSeconds` and no `maxComputeUnits` or `maxMemoryBytes`. A native verb's `limits.wall_clock_ms` (2 s by default) is its wall like a wasm verb's, and a native root's wall bounds the verbs it composes. The calls that reach the store, the bus, another verb or outside work (`set_at`/`set_value_at`/`set_subject_at`, `remove_at`, `delete_at`, `remove_bytes_at`, `publish`, `compose` and `block_on`) are refused with `timeout` after the wall and take no effect; the bound `set`/`set_value`/`set_subject`/`remove` still return `Ok` and are dropped with the buffer at the verdict. A handler that returns after the wall answers `504` and commits nothing it buffered, whether it returns a success or an error. Native code cannot be stopped, so the `504` is sent when the handler returns (or at the request timeout if it never does); keep slow work inside the wall.
+
+A native verb's errors keep their code and status, with one exception: only the host's quota, deadline and idempotency checks raise `quota`, `timeout` and `request-in-flight`, so a native that returns one of them answers `422` `invalid-input` naming the code, with no `Retry-After`. A refusal the host itself raised in the same request, such as a composed call's `quota` or `timeout` or the commit's `quota`, keeps its status when the native passes it up. A native fronting a busy or slow upstream answers `unavailable` (`503`) instead.
 
 ```rust
 use restactd::{NativeCtx, NativeVerbSpec, Policy, VerbKind};
@@ -135,8 +183,8 @@ builder = builder.register_native_verb("ctr/{id}:bump", spec, handler);
 
 [`NativeVerbSpec`](../host/src/wasm_exec/native.rs) carries everything a deployed verb would:
 `kind`, `policy`, `produces`, `data_properties`, `runs_as_owner`, `limits`, `imports`, `allowed_calls`,
-and the capability grants (`granted_data` / `granted_compose` / `granted_event` / `granted_llm`, plus
-`invoker_grant` for `invoker()`). The grants are deny-by-default: a verb that
+the capability grants (`granted_data` / `granted_compose` / `granted_event` / `granted_llm`, plus
+`invoker_grant` for `invoker()`), and `shadow` (`Shadow::Deny` by default; see below). The grants are deny-by-default: a verb that
 doesn't set `granted_data` provably can't reach object data, same as an uploaded verb whose world
 doesn't import `object`.
 
@@ -149,6 +197,8 @@ identical capability cores so native and wasm behavior match:
 | `get` / `set` / `get_at` / `set_at` | object-data capability (ACL- & scope-aware, run-as-caller); a path, property name or value holding U+0000 is `invalid-input`, and so is a `set_at` path over 1024 bytes (`get_at` returns `Ok(None)` there; `get` and `set` take no path); `get` and `get_at` return `Ok(None)` for absent or unreadable and fail `unavailable` on a store fault |
 | `get_value` / `set_value` / `get_value_at` / `set_value_at` | the same, with JSON values instead of strings |
 | `remove(name)` / `remove_at(path, name)` | remove a property, under the same authority as `set` |
+| `delete()` / `delete_at(path)` | delete an object (feature `object-delete`), under the authority of a data-plane `DELETE`; never removes a verb under strict binding |
+| `remove_bytes()` / `remove_bytes_at(path)` | remove a binary value only, authorized as `set_bytes` |
 | `get_bytes(path)` | read a binary object value `(content_type, bytes)` ([binary values](#binary--media-values)); `Ok(None)` for absent or unreadable, `unavailable` on a store fault, `internal` for a dangling or corrupt blob |
 | `query(prefix, order_by, descending, predicate, limit, cursor)` | the [ordered collection query](#the-query-primitive-collections), ACL-filtered as the caller |
 | `compose(verb, input)` | invoke another verb under the shared attenuated budget |
@@ -161,20 +211,36 @@ identical capability cores so native and wasm behavior match:
 | `block_on(future)` | drive an `async` future to completion (e.g. an outbound HTTP call) from the synchronous handler |
 | `object_path()` | the bound object's path (for accessor verbs) |
 
-Native verbs are defaults registered by the embedder. An uploaded verb at the same `(object, verb)` key
-takes precedence over the native, and removing the upload brings the native back. Precedence compares
-the route patterns first, so an upload at a more specific pattern outranks a native at a less specific
-one, and a native at a more specific pattern outranks an upload at a less specific one. This lets a
-platform ship a built-in such as `timeline:rank` that each user can replace on their own object.
+Native verbs are defaults registered by the embedder, and an upload can never write one's own route: a
+`POST /act/modules`, `PUT :verb/code`, `DELETE :verb/code`, `PUT :verb/policy`, `PUT :verb/props` or `POST :verb/rollback`
+at the native's exact `(object, verb)` key is `403`, whatever the native's policy. Precedence compares the route patterns first, so
+an upload at a more specific pattern (a deeper one, or one of the same depth with a literal where the native has
+`{id}`) outranks the native on the paths it matches, and a native at a more specific pattern outranks an upload
+at a less specific one. That more specific upload is refused `403` by default, so a built-in cannot be displaced
+by whoever can deploy. To let each user replace a built-in such as `timeline:rank` on their own object, register
+it with `.shadow(Shadow::Allow)`:
 
-Who may upload follows the usual deploy rules: the object's owner under a coupled binding mode. At the
-native's exact key the native's own write policy also applies. A native registered with
-`Policy::default_for("anonymous")`, as the examples are, admits no named user there on an authenticated
-host.
+```rust
+use restactd::Shadow;
+
+let spec = NativeVerbSpec::new(VerbKind::Function, Policy::default_for("anonymous")).shadow(Shadow::Allow);
+builder = builder.register_native_verb("timeline/{id}:rank", spec, handler);
+```
+
+With `Shadow::Allow` the more specific upload is admitted under every other deploy rule and wins where resolution
+says, and removing it brings the native back. The opt-in is per native verb. At a native's own route the native is
+always the definition: a record stored there before the native was registered is never resolved, listed or served,
+and no verb-management write reaches it. The properties it declared keep their access rules. It answers again if the
+host stops registering the native. An operator reset wipes it with the rest of the stored state and leaves the natives
+registered. A definition stored at a more specific route that already wins over a `Shadow::Deny` native keeps
+winning, and its owner can remove it but not replace it. List the verb names an application relies on before
+registering a native verb under one of them with the default.
+
+Who may upload a more specific route follows the usual deploy rules: under `strict` binding, the object's owner, who must also be allowed to write it.
 
 ### Custom routes
 
-Native verbs live under `/v1`. To serve URLs the protocol doesn't define (a WebFinger endpoint, an
+Native verbs live under `/act`. To serve URLs the protocol doesn't define (a WebFinger endpoint, an
 ActivityPub actor document or inbox, an OAuth callback), register a plain HTTP route:
 
 ```rust
@@ -206,7 +272,10 @@ maps to an `application/problem+json` response with the status you chose and the
 read/query/invoke handle (`object_get`/`object_put`/`object_get_blob`/`object_put_blob`/`query_objects`/
 `invoke`/`resolve_kind`, each taking an explicit `&Principal`). It deliberately does not expose the
 control-plane methods (`reset`/`remove`/`set_policy`/…), so a custom route can't reach them by
-construction. `invoke`, `object_put` and `object_put_blob` can run guest code (a verb, or a lifecycle
+construction. `object_get` and `object_get_blob` answer `Ok(None)` for an absent or unreadable object, and an
+`InvocationError` `unavailable` (answer `503`) when the store cannot be read. `query_objects` takes the `GET /act` listing prefix grammar: any other prefix returns
+`PageTokenError::PrefixRefused` before anything is read, with the listing's text and never the prefix, and the
+route maps it to its own status. `invoke`, `object_put` and `object_put_blob` can run guest code (a verb, or a lifecycle
 hook), so each takes the request's in-flight slot and a global permit first. A request over its
 per-principal cap gets `quota` at once (answer `429` with `Retry-After: 1`); a saturated host gets
 `unavailable` after waiting up to 5 s (answer `503` with `Retry-After: 1`). The slot is billed to
@@ -219,19 +288,20 @@ held against the row owner's `RESTACT_QUOTA_STORAGE_BYTES` residency cap. To cha
 hook to the hook's owner, as on the data plane. Only the in-flight-slot `quota` is retried after a
 second. A lifetime calls or fuel cap (the default when `RESTACT_QUOTA_WINDOW_SECS` is unset) and a
 storage cap do not expire, so send no `Retry-After` for them; a windowed cap resets in the number of
-seconds its `quota` message names, so send that. `object_put_blob` refuses a content type that is not exactly one media type with
-`invalid-input`; an empty one is stored as `application/octet-stream`. The host authenticates the request before your handler runs: a request that
-presents a bearer or identity header which fails verification gets the same `401` as `/v1` and never
+seconds its `quota` message names, so send that. `object_put_blob` refuses a content type that is not exactly one ASCII media type with
+`invalid-input`; an empty one is stored as `application/octet-stream`. A `$policy` given to `object_put` is
+the policy's JSON text and follows the data plane's rules: an unknown member, a bad shape or an unknown
+subject matcher is `invalid-input` and nothing is stored, and a valid one is stored in canonical form. The host authenticates the request before your handler runs: a request that
+presents a bearer or identity header which fails verification gets the same `401` as `/act` and never
 reaches the handler, and a request with no credential runs as anonymous. The host owns
 `Authorization: Bearer` on custom routes, including on a host with no auth configured (any bearer
 gets `401`), so a route cannot accept its own bearer scheme; other schemes (`Signature`, `Basic`)
 reach the handler. Federation routes then verify their own HTTP signatures and choose the principal;
-a public WebFinger uses `Principal::anonymous`. A `register_route` path at or under `/v1` would
+a public WebFinger uses `Principal::anonymous`. A `register_route` path at or under `/act` would
 shadow an object, so the host refuses to start and names the path. [`RouteResponse`](../host/src/custom_routes.rs)
 has `ok(content_type, body)`, `json(body)`, `status(code, msg)`, and `.with_header(name, value)`.
 Custom routes are mounted only in the parent's router; a `(path, method)` pair that collides with a
-built-in route panics at startup (an operator error, surfaced loudly). The built-in site paths are free custom-route territory
-unless `with_builtin_site()` is on, in which case they collide like any other built-in.
+built-in route panics at startup (an operator error, surfaced loudly). `GET /` and the other paths outside the API are free custom-route territory.
 
 ## The enablers
 
@@ -244,7 +314,7 @@ predicate-filtered, cursor-paginated query. A native verb reaches it via `ctx.qu
 the foundation of any collection: a timeline, an outbox, a search result, a leaderboard. Uploaded
 verbs reach the same primitive through the `object` capability's `query` (feature
 `verb-object-query`), which returns an ACL-filtered, cursor-paginated page under a host-clamped
-per-call cap. The separate `object-query` token gates only the `GET /v1?filter=/read_mask=` listing
+per-call cap. The separate `object-query` token gates only the `GET /act?filter=/readMask=` listing
 refinement.
 
 ```rust
@@ -262,20 +332,29 @@ let (rows, next) = ctx.query(
 // issue for this query and caller is InvocationError { code: "invalid-input" }.
 ```
 
-ACL filtering happens above the store (`Executor::query_objects`): the listing is always ⊆ what
-the caller could read, with honest keyset pagination (it over-fetches so a page is never silently
-truncated by ACL drops). On the PostgreSQL backend this is a real indexed SQL query with a
-`(order, path)` keyset, not a scan. Uploaded verbs can call `object.query` directly, or compose a
+The prefix is empty or ends in `/`, as the `GET /act` listing prefix does. Any other prefix, or one no object path can begin with, fails the invocation with `invalid-input` before anything is read, from a native verb's `ctx.query` and from an uploaded verb's `object.query` alike. A verb without the `object` grant still gets an empty page.
+
+ACL filtering happens above the store (`Executor::query_objects`, and `Executor::list_page` for `GET /act`): the listing is always ⊆ what
+the caller could read, with keyset pagination: a row the caller may not read is left out, and the
+cursor says whether to go on. On the PostgreSQL backend this is a real SQL query with a
+`(order, path)` keyset, not a scan, except for an ordering by a property whose read access depends on the object, which every store places row by row. Uploaded verbs can call `object.query` directly, or compose a
 native query verb you expose (e.g. `feed:candidates`) when the platform should control exactly what is
-queryable. The same primitive backs `GET /v1` object listing
+queryable. The same primitive backs `GET /act` object listing
 (`order_by`-by-path, `filter=`, `pageToken`).
 
 > [!TIP]
 > Paginate via the cursor and don't infer "done" from a short page. To bound per-request
 > work (a low-privilege query over a large store would otherwise scan everything), `query()` caps the
-> candidates it examines per call; if it hits the cap it returns a short page plus a continuation
+> candidates it examines per call, and ends a page whose returned values reach 64 MiB. At either it
+> returns a short page, possibly an empty one, plus a continuation
 > cursor. So a `next` of `Some(cursor)` means "call again from here," even when fewer than `limit`
-> rows came back; only `next == None` means the collection is exhausted.
+> rows came back; only `next == None` means the collection is exhausted. The exception is an
+> ordering by a property whose read access depends on the object (an `owner` or `prop:` ACL): placing
+> the first row needs every row, so past 10,000 rows under the prefix the call fails `501`
+> `unsupported-feature` instead. Narrow the prefix, for example `tasks/<owner>/`.
+>
+> `GET /act` and the `/mcp` `list_objects` tool stop at the request's deadline with `504` `timeout`.
+> A native verb's `ctx.query` has no such deadline.
 
 ### Binary / media values
 
@@ -283,7 +362,7 @@ An object can hold a binary value beside its properties (an avatar, a header ima
 content-addressed blob with a tiny `$blob` reference in the attribute map, not base64 in JSON
 (features `binary-values` + `object-binary`):
 
-- Data plane: `PUT /v1/users/alice/avatar` with `Content-Type: image/png` stores the bytes; a
+- Data plane: `PUT /act/users/alice/avatar` with `Content-Type: image/png` stores the bytes; a
   `GET` serves them back with that content type + an opaque `ETag` (not the content hash). The object's representation
   is the bytes. Internally the dedup'd blob store holds them and the object keeps a tiny
   `$blob` reference, so the per-object size cap bounds the reference, not the media.
@@ -320,7 +399,13 @@ let handler = std::sync::Arc::new(|ctx: &mut NativeCtx| {
 
 This is the general seam (`text/html`, `application/json`, `application/activity+json`, JSON:API's
 `application/vnd.api+json`, …), not an ActivityPub one-off. The mechanism is in the host; each
-representation's *document shape* is yours.
+representation's *document shape* is yours. A type the host cannot send as written (a non-ASCII
+parameter, say) is served as `application/octet-stream` and as an attachment, since nothing vouches
+for what the verb meant.
+
+When a function reads `Accept`, its `200` and `304` carry `Vary: Authorization, Accept` and its `ETag`
+covers the content type as well as the bytes, so a cache keeps the representations apart. Under
+`RESTACT_ISOLATION=process` a native verb is not given `Accept`.
 
 ### Run as the caller
 
@@ -411,4 +496,5 @@ see a live native verb (`sys:objects`), a native query verb (`sys:query`), and a
 
 - [Authoring Verbs](authoring-verbs.md): the other side, writing the uploaded verbs your users deploy.
 - [HTTP API](http-api.md): the wire surface your native verbs and routes sit beside.
+- [Call a host from a browser app](guides/browser-apps.md): CORS, tokens and showing a verb's HTML in a sandboxed frame.
 - [Architecture](architecture.md): where native verbs, the embedding seam, the query primitive, and blobs live in the code.

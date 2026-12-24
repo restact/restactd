@@ -6,8 +6,8 @@ use std::sync::Arc;
 
 use super::*;
 use crate::shared_state::SharedState;
-use crate::webhook_replay::{Retention, WebhookClaim};
 use crate::tests::webhook_replay_tests::{cfg, id, open_fs, owner, ManualClock, LOG, T0};
+use crate::webhook_replay::{Retention, WebhookClaim};
 
 const RET: Retention = Retention::Until(T0 + 600);
 
@@ -68,7 +68,10 @@ fn restoring_an_older_snapshot_forgets_a_later_identity() {
     }
     restore_locked(&live, &snap, &snap).map_err(|_| "restore failed").unwrap();
     assert!(matches!(answer(&live, &clock, 1), WebhookClaim::Accepted));
-    assert!(matches!(answer(&live, &clock, 2), WebhookClaim::Claimed(_)), "an identity accepted after the snapshot is forgotten");
+    assert!(
+        matches!(answer(&live, &clock, 2), WebhookClaim::Claimed(_)),
+        "an identity accepted after the snapshot is forgotten"
+    );
 }
 
 #[test]
@@ -84,7 +87,10 @@ fn restoring_a_snapshot_without_a_guard_file_restores_an_empty_guard() {
         accept(&g, 1);
     }
     restore_locked(&live, &snap, &snap).map_err(|_| "restore failed").unwrap();
-    assert!(matches!(answer(&live, &clock, 1), WebhookClaim::Claimed(_)), "the live guard was replaced by the empty one");
+    assert!(
+        matches!(answer(&live, &clock, 1), WebhookClaim::Claimed(_)),
+        "the live guard was replaced by the empty one"
+    );
 }
 
 /// An operator reset wipes the store, then the data directory is restored; the identity accepted

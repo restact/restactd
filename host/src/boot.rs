@@ -7,8 +7,7 @@ use crate::*;
 /// propagation, and registration (schedule/subscription) reconcile. One boxed closure
 /// (it captures the PG transport once) so backend selection stays a single value, not
 /// three parallel spawn handles + Arc clones (review M-F).
-type ListenerSpawner =
-    Box<dyn FnOnce(Arc<events::EventBus>, Arc<dyn Executor>, Arc<registrations::RegState>) + Send>;
+type ListenerSpawner = Box<dyn FnOnce(Arc<events::EventBus>, Arc<dyn Executor>, Arc<registrations::RegState>) + Send>;
 
 /// The selected backends (ADR-0050): they must all AGREE on the same store, so one
 /// function picks them together.
@@ -37,17 +36,18 @@ pub(crate) const NO_POSTGRES_MESSAGE: &str = "RESTACT_DATABASE_URL is set but th
 /// Where snapshots go: `RESTACT_CHECKPOINT_DIR`, else `<data-dir>/snapshots` (an in-memory store
 /// dumps under the temp dir, diagnostics only). The server and `restactd checkpoint` share it.
 pub(crate) fn checkpoint_dir_setting(data_dir: Option<&str>) -> std::path::PathBuf {
-    env_opt("RESTACT_CHECKPOINT_DIR")
-        .map(std::path::PathBuf::from)
-        .unwrap_or_else(|| match data_dir {
-            Some(dir) => std::path::Path::new(dir).join("snapshots"),
-            None => std::env::temp_dir().join("restact-snapshots"),
-        })
+    env_opt("RESTACT_CHECKPOINT_DIR").map(std::path::PathBuf::from).unwrap_or_else(|| match data_dir {
+        Some(dir) => std::path::Path::new(dir).join("snapshots"),
+        None => std::env::temp_dir().join("restact-snapshots"),
+    })
 }
 
 /// A checkpoint directory under `<data-dir>/store/` is refused at boot: it would hold snapshots inside
 /// the tree an isolation worker is granted, and a copy would include itself (#1512).
-pub(crate) fn refuse_checkpoint_dir_under_store(data_dir: &str, checkpoint_dir: &std::path::Path) -> Result<(), BootError> {
+pub(crate) fn refuse_checkpoint_dir_under_store(
+    data_dir: &str,
+    checkpoint_dir: &std::path::Path,
+) -> Result<(), BootError> {
     let data = std::fs::canonicalize(data_dir).unwrap_or_else(|_| std::path::PathBuf::from(data_dir));
     if !crate::store::under_store_root(&crate::store::resolve_loose(checkpoint_dir), &data) {
         return Ok(());
@@ -73,7 +73,12 @@ pub(crate) fn refuse_checkpoint_dir_under_store(data_dir: &str, checkpoint_dir: 
 /// asked for durability, and falling back to `MemStore` would silently lose every
 /// write at the next restart. An UNSET data dir keeps meaning ephemeral in-memory —
 /// that path is unchanged.
-pub(crate) fn open_backends(pg_url: Option<&str>, data_dir: Option<&str>, object_cap: Option<u64>, storage_cap: Option<u64>) -> Result<Backends, BootError> {
+pub(crate) fn open_backends(
+    pg_url: Option<&str>,
+    data_dir: Option<&str>,
+    object_cap: Option<u64>,
+    storage_cap: Option<u64>,
+) -> Result<Backends, BootError> {
     #[cfg(feature = "postgres")]
     if let Some(url) = pg_url {
         if let Err(e) = pg::resync_interval() {
@@ -129,9 +134,10 @@ pub(crate) fn open_backends(pg_url: Option<&str>, data_dir: Option<&str>, object
     let cross_process = env_wants_cross_process_locks(data_dir);
     let data_dir_lock = data_dir.map(|dir| lock_data_dir(dir, cross_process)).transpose()?.flatten();
     let store: Arc<dyn Store> = match data_dir {
-        Some(dir) => match refuse_old_layout(dir)
-            .map(|()| FsStore::open_with_caps(crate::store::fs_store_root(std::path::Path::new(dir)), object_cap, storage_cap))?
-        {
+        Some(dir) => match refuse_old_layout(dir).map(|()| {
+            FsStore::open_with_caps(crate::store::fs_store_root(std::path::Path::new(dir)), object_cap, storage_cap)
+                .map(FsStore::with_folding)
+        })? {
             Ok(s) => {
                 // The replay log and the identity key are parent-only files at the data-directory root; a live
                 // checkpoint carries the log and never the key.
@@ -176,20 +182,14 @@ pub(crate) fn open_backends(pg_url: Option<&str>, data_dir: Option<&str>, object
     let shared: Arc<dyn SharedState> = match fs_dir {
         Some(dir) => match InProcessSharedState::with_replay_fs(std::path::Path::new(dir), replay_cfg, clock) {
             Ok(s) => Arc::new(s),
-            Err(e) => return Err(fatal_cannot_open_data_dir(dir, &format_args!("cannot open the webhook replay log: {e}"))),
+            Err(e) => {
+                return Err(fatal_cannot_open_data_dir(dir, &format_args!("cannot open the webhook replay log: {e}")))
+            }
         },
         None => Arc::new(InProcessSharedState::with_replay(replay_cfg, clock)),
     };
     let quotas = Arc::new(Quotas::from_env());
-    Ok(Backends {
-        store,
-        coordinator,
-        shared,
-        quotas,
-        event_transport: None,
-        listeners: None,
-        data_dir_lock,
-    })
+    Ok(Backends { store, coordinator, shared, quotas, event_transport: None, listeners: None, data_dir_lock })
 }
 
 /// A data directory holding the store's files at its top level, not under `store/`, is refused: never
@@ -249,17 +249,14 @@ fn lock_data_dir(dir: &str, cross_process: bool) -> Result<Option<Arc<datadir_lo
         // problem) gets the cannot-open pair and its advice, in both modes.
         Err(datadir_lock::ServerRefusal::LocksDir(e))
             if cross_process
-                && matches!(
-                    e.kind(),
-                    std::io::ErrorKind::AlreadyExists | std::io::ErrorKind::NotADirectory
-                ) =>
+                && matches!(e.kind(), std::io::ErrorKind::AlreadyExists | std::io::ErrorKind::NotADirectory) =>
         {
             let locks = path.join(coordinator::LOCK_SUBDIR);
-            return Err(fatal_cross_process_locks(&coordinator::locks_dir_error(&locks, &e)))
+            return Err(fatal_cross_process_locks(&coordinator::locks_dir_error(&locks, &e)));
         }
-        Err(
-            datadir_lock::ServerRefusal::LocksDir(e) | datadir_lock::ServerRefusal::Open(e),
-        ) => return Err(fatal_cannot_open_data_dir(dir, &e)),
+        Err(datadir_lock::ServerRefusal::LocksDir(e) | datadir_lock::ServerRefusal::Open(e)) => {
+            return Err(fatal_cannot_open_data_dir(dir, &e))
+        }
         Err(e) => {
             tracing::error!(target: telemetry::facade::TARGET_BOOT, "fatal: {e}");
             return Err(BootError::refused(e));
@@ -394,7 +391,10 @@ pub(crate) fn governed_creation_refused() -> bool {
 }
 
 /// The one address `RESTACT_BIND` resolves to, or the refusal text: none, or several (restact#555).
-pub(crate) fn single_bind_address(setting: &str, resolved: &[std::net::SocketAddr]) -> Result<std::net::SocketAddr, String> {
+pub(crate) fn single_bind_address(
+    setting: &str,
+    resolved: &[std::net::SocketAddr],
+) -> Result<std::net::SocketAddr, String> {
     match resolved {
         [one] => Ok(*one),
         [] => Err(format!("RESTACT_BIND={setting} resolves to no address")),
@@ -413,10 +413,7 @@ pub(crate) fn pg_op_timeout_ms_from_env() -> u64 {
 
 /// Parse a `u64` env var, falling back to `default` if unset or unparseable.
 pub(crate) fn env_u64(key: &str, default: u64) -> u64 {
-    std::env::var(key)
-        .ok()
-        .and_then(|s| s.parse().ok())
-        .unwrap_or(default)
+    std::env::var(key).ok().and_then(|s| s.parse().ok()).unwrap_or(default)
 }
 
 /// Parse a `u64` env var that refuses to start on a malformed value instead of falling back:
@@ -445,7 +442,10 @@ pub(crate) fn parse_count_strict(key: &str, raw: Option<&str>, default: u64) -> 
     let n = parse_u64_strict(key, raw, default)?;
     match usize::try_from(n) {
         Ok(n) if n <= tokio::sync::Semaphore::MAX_PERMITS => Ok(n),
-        _ => Err(format!("{key}={n} is above {}, the most permits a limit can hold; refusing to start", tokio::sync::Semaphore::MAX_PERMITS)),
+        _ => Err(format!(
+            "{key}={n} is above {}, the most permits a limit can hold; refusing to start",
+            tokio::sync::Semaphore::MAX_PERMITS
+        )),
     }
 }
 
@@ -515,14 +515,11 @@ pub(crate) fn build_oidc_config() -> Result<Option<oidc::OidcConfig>, String> {
     if !any_set {
         return Ok(None); // feature off
     }
-    let nonblank = |k: &str| -> Result<Option<String>, String> {
-        Ok(env_set(k)?.filter(|v| !v.trim().is_empty()))
-    };
+    let nonblank = |k: &str| -> Result<Option<String>, String> { Ok(env_set(k)?.filter(|v| !v.trim().is_empty())) };
     let issuer = nonblank("RESTACT_OIDC_ISSUER")?;
     let jwks_url = nonblank("RESTACT_OIDC_JWKS_URL")?;
     let audience = nonblank("RESTACT_OIDC_AUDIENCE")?;
-    let (Some(issuer), Some(jwks_url), Some(audience)) = (issuer.clone(), jwks_url.clone(), audience.clone())
-    else {
+    let (Some(issuer), Some(jwks_url), Some(audience)) = (issuer.clone(), jwks_url.clone(), audience.clone()) else {
         let missing: Vec<&str> = [
             ("RESTACT_OIDC_ISSUER", issuer.is_none()),
             ("RESTACT_OIDC_JWKS_URL", jwks_url.is_none()),
@@ -565,8 +562,7 @@ pub(crate) fn build_oidc_config() -> Result<Option<oidc::OidcConfig>, String> {
         jwks_url,
         audience,
         header,
-        subject_claim: nonblank("RESTACT_OIDC_SUBJECT_CLAIM")?
-            .unwrap_or_else(oidc::OidcConfig::default_subject_claim),
+        subject_claim: nonblank("RESTACT_OIDC_SUBJECT_CLAIM")?.unwrap_or_else(oidc::OidcConfig::default_subject_claim),
         ttl_secs,
     }))
 }
@@ -649,17 +645,18 @@ pub(crate) fn env_switch(key: &str) -> Result<bool, String> {
 /// restact#433: the minimum HS256 secret length in bytes (RFC 7518 section 3.2).
 const HS256_MIN_SECRET_BYTES: usize = 32;
 
+/// A well-known example value. It is public and passes the length floor, so a host or
+/// `token mint` using it would sign with a secret anyone can read.
+const DOCUMENTED_PLACEHOLDER_SECRET: &str = "replace-with-at-least-32-random-bytes";
+
 /// restact#415: the shared-secret and trusted-header auth variables, checked as
 /// one unit before any is used. A value that is set but unusable (non-Unicode, or
 /// an empty/blank secret or identity header name) refuses boot, and so does a
 /// roles/scopes/groups header without the identity header that gives it meaning.
 /// Returns the HS256 secret.
 pub(crate) fn check_auth_env() -> Result<Option<Vec<u8>>, String> {
-    const SIBLINGS: [&str; 3] = [
-        "RESTACT_TRUSTED_ROLES_HEADER",
-        "RESTACT_TRUSTED_SCOPES_HEADER",
-        "RESTACT_TRUSTED_GROUPS_HEADER",
-    ];
+    const SIBLINGS: [&str; 3] =
+        ["RESTACT_TRUSTED_ROLES_HEADER", "RESTACT_TRUSTED_SCOPES_HEADER", "RESTACT_TRUSTED_GROUPS_HEADER"];
     let secret = env_set("RESTACT_JWT_SECRET")?;
     if secret.as_deref().is_some_and(|s| s.trim().is_empty()) {
         return Err("RESTACT_JWT_SECRET is set but empty; unset it or give it a value".into());
@@ -667,9 +664,12 @@ pub(crate) fn check_auth_env() -> Result<Option<Vec<u8>>, String> {
     if let Some(s) = secret.as_deref() {
         if s.len() < HS256_MIN_SECRET_BYTES {
             return Err(format!(
-                "RESTACT_JWT_SECRET is too short: an HS256 secret must be at least {HS256_MIN_SECRET_BYTES} bytes (the hash output size); generate one with `openssl rand -base64 32`"
+                "RESTACT_JWT_SECRET is too short: an HS256 secret must be at least {HS256_MIN_SECRET_BYTES} bytes (the hash output size); generate one with `openssl rand -base64 48`"
             ));
         }
+    }
+    if secret.as_deref().is_some_and(|s| s.trim() == DOCUMENTED_PLACEHOLDER_SECRET) {
+        return Err("RESTACT_JWT_SECRET is a published example value, so anyone could sign tokens with it; generate one with `openssl rand -base64 48`".into());
     }
     let identity = env_set("RESTACT_TRUSTED_IDENTITY_HEADER")?;
     if identity.as_deref().is_some_and(|s| s.trim().is_empty()) {
@@ -750,6 +750,7 @@ pub(crate) enum ProbeCheck {
     CouldNotCommit,
     Fingerprint,
     NoAnswer,
+    BrokenProbe,
 }
 
 impl std::fmt::Display for ProbeCheck {
@@ -759,6 +760,7 @@ impl std::fmt::Display for ProbeCheck {
             ProbeCheck::CouldNotCommit => "could not commit",
             ProbeCheck::Fingerprint => "fingerprint",
             ProbeCheck::NoAnswer => "no answer",
+            ProbeCheck::BrokenProbe => "broken probe",
         })
     }
 }
@@ -778,8 +780,7 @@ pub(crate) enum ProbeDecision {
 }
 
 /// Decide the boot from the loose and tight probe children (ADR-0164 D2). Pure: the caller runs the
-/// probes. The override covers only *not enforced* and *could not commit*: with a fingerprint mismatch
-/// or no answer no compile can succeed, and the cause is the build, not the platform.
+/// probes. The override covers only what a probe proved (*not enforced*, *could not commit*), never a broken probe.
 pub(crate) fn decide_compile_probe(
     loose: Result<crate::compile_child::ProbeReport, crate::compile_child::ProbeError>,
     tight: Result<crate::compile_child::ProbeReport, crate::compile_child::ProbeError>,
@@ -787,14 +788,16 @@ pub(crate) fn decide_compile_probe(
     platform: Platform,
     parent: &restact_cwasm::Fingerprint,
 ) -> ProbeDecision {
-    let no_cover = if allow_unenforced { format!("; {ALLOW_UNENFORCED} does not cover this check") } else { String::new() };
+    let no_cover =
+        if allow_unenforced { format!("; {ALLOW_UNENFORCED} does not cover this check") } else { String::new() };
     let refuse = |check: ProbeCheck, why: String| ProbeDecision::Refuse {
         text: format!("compile child probe failed ({check}): {why}{no_cover}"),
         check,
     };
     let (loose, tight) = match (loose, tight) {
         (Ok(l), Ok(t)) => (l, t),
-        (Err(crate::compile_child::ProbeError::NoAnswer(e)), _) | (_, Err(crate::compile_child::ProbeError::NoAnswer(e))) => {
+        (Err(crate::compile_child::ProbeError::NoAnswer(e)), _)
+        | (_, Err(crate::compile_child::ProbeError::NoAnswer(e))) => {
             return refuse(
                 ProbeCheck::NoAnswer,
                 format!("a probe child gave no answer ({e}); this binary cannot be re-executed as the compile child"),
@@ -808,7 +811,23 @@ pub(crate) fn decide_compile_probe(
         );
     }
     if platform == Platform::MacOs {
-        return ProbeDecision::Boot { note: Some("compile memory ceiling is not enforced on this platform".to_string()) };
+        return ProbeDecision::Boot {
+            note: Some("compile memory ceiling is not enforced on this platform".to_string()),
+        };
+    }
+    if let Some(cause) =
+        loose.unproven_cause().map(|c| ("loose", c)).or_else(|| tight.unproven_cause().map(|c| ("tight", c)))
+    {
+        return refuse(
+            ProbeCheck::BrokenProbe,
+            format!(
+                "the {} probe proves nothing about the ceiling: {}; if that is not a fault of this platform, this build's probe is broken (loose: {}; tight: {})",
+                cause.0,
+                cause.1,
+                loose.growth_summary(),
+                tight.growth_summary()
+            ),
+        );
     }
     let failed = if !(loose.reserve_ok && loose.main_thread_ok && loose.second_thread_ok) {
         Some((
@@ -854,6 +873,15 @@ pub(crate) fn bend_probes(loose: ProbeResult, tight: ProbeResult) -> (ProbeResul
                 t.reserve_ok = true;
                 t.main_thread_ok = true;
                 t.second_thread_ok = true;
+                t.reserve_growth_kib = crate::compile_child::PROBE_PROVEN_KIB;
+                t.main_thread_growth_kib = crate::compile_child::PROBE_PROVEN_KIB;
+                t.second_thread_growth_kib = crate::compile_child::PROBE_PROVEN_KIB;
+            }
+        }
+        "broken-probe" => {
+            if let Ok(t) = tight.as_mut() {
+                t.reserve_ok = true;
+                t.reserve_growth_kib = 0;
             }
         }
         "could-not-commit" => {
@@ -960,7 +988,8 @@ fn operator_secret_paths() -> std::io::Result<Vec<std::path::PathBuf>> {
 #[cfg(feature = "postgres")]
 fn pg_confine_inputs(url: &str) -> Result<confine::StoreInputs, String> {
     use std::str::FromStr;
-    let opts = sqlx::postgres::PgConnectOptions::from_str(url).map_err(|_| "RESTACT_DATABASE_URL is not a valid PostgreSQL URL".to_string())?;
+    let opts = sqlx::postgres::PgConnectOptions::from_str(url)
+        .map_err(|_| "RESTACT_DATABASE_URL is not a valid PostgreSQL URL".to_string())?;
     let extra_read = pg_extra_read(url, opts.get_socket().map(|s| s.as_path()), pg_raw_env, passwd_home);
     Ok(confine::StoreInputs::Pg { port: opts.get_port(), extra_read })
 }
@@ -1025,7 +1054,8 @@ pub(crate) fn pg_default_passfile(
     env: &impl Fn(&str) -> Option<String>,
     home: &impl Fn() -> Option<std::path::PathBuf>,
 ) -> Option<std::path::PathBuf> {
-    let url_password = url::Url::parse(url).is_ok_and(|u| u.password().is_some() || u.query_pairs().any(|(k, _)| k == "password"));
+    let url_password =
+        url::Url::parse(url).is_ok_and(|u| u.password().is_some() || u.query_pairs().any(|(k, _)| k == "password"));
     if env("PGPASSFILE").is_some_and(|f| !f.is_empty()) || env("PGPASSWORD").is_some() || url_password {
         return None;
     }
@@ -1040,7 +1070,8 @@ pub(crate) fn worker_plan_inputs(
     pg_url: Option<&str>,
     compile_cache_root: Option<std::path::PathBuf>,
 ) -> Result<confine::PlanInputs, String> {
-    let mut withheld = operator_secret_paths().map_err(|e| format!("worker confinement: cannot resolve a secret path: {e}"))?;
+    let mut withheld =
+        operator_secret_paths().map_err(|e| format!("worker confinement: cannot resolve a secret path: {e}"))?;
     let store = match (pg_url, data_dir) {
         #[cfg(feature = "postgres")]
         (Some(url), _) => pg_confine_inputs(url)?,
@@ -1053,7 +1084,10 @@ pub(crate) fn worker_plan_inputs(
     };
     // `CompileCacheConfig::resolve` keeps a relative RESTACT_COMPILE_CACHE_DIR as written, and the plan needs absolute paths.
     let compile_cache_root = compile_cache_root
-        .map(|r| std::path::absolute(&r).map_err(|e| format!("worker confinement: cannot resolve RESTACT_COMPILE_CACHE_DIR: {e}")))
+        .map(|r| {
+            std::path::absolute(&r)
+                .map_err(|e| format!("worker confinement: cannot resolve RESTACT_COMPILE_CACHE_DIR: {e}"))
+        })
         .transpose()?;
     Ok(confine::PlanInputs { abi: abi.unwrap_or(1), store, compile_cache_root, withheld })
 }
@@ -1100,7 +1134,11 @@ pub(crate) fn plan_worker_confinement(
 /// What boot does with the result of applying the real plan in a child (I5). Pure so the modes are pinned without a
 /// kernel: a plan that does not apply is the same fail-closed refusal as a kernel without Landlock under `required`,
 /// and the same warning with unconfined workers under `best-effort`.
-pub(crate) fn decide_after_probe(mode: confine::ConfinementMode, abi: u32, probed: Result<(), String>) -> ConfinementDecision {
+pub(crate) fn decide_after_probe(
+    mode: confine::ConfinementMode,
+    abi: u32,
+    probed: Result<(), String>,
+) -> ConfinementDecision {
     use confine::{ConfinementMode, VARIABLE};
     match (mode, probed) {
         (ConfinementMode::Off, _) => ConfinementDecision::Off,
@@ -1117,11 +1155,16 @@ pub(crate) fn decide_after_probe(mode: confine::ConfinementMode, abi: u32, probe
 /// Prove the plan applies on this kernel by applying it in a child of this binary, which must report it fully
 /// enforced with `no_new_privs` (a kernel can report Landlock and still refuse the ruleset). Returns the plan the
 /// workers apply, or `None` when `best-effort` found it does not apply. Says what is on in the boot line.
-pub(crate) fn confirm_worker_confinement(mode: confine::ConfinementMode, plan: Option<confine::ConfinePlan>) -> Result<Option<confine::ConfinePlan>, BootError> {
+pub(crate) fn confirm_worker_confinement(
+    mode: confine::ConfinementMode,
+    plan: Option<confine::ConfinePlan>,
+) -> Result<Option<confine::ConfinePlan>, BootError> {
     const TARGET: &str = telemetry::facade::TARGET_BOOT;
     let Some(mut plan) = plan else { return Ok(None) };
     let probe = |plan: &confine::ConfinePlan| {
-        std::env::current_exe().map_err(|e| format!("cannot find this binary to run the boot probe: {e}")).and_then(|exe| confine::probe_apply(&exe, plan))
+        std::env::current_exe()
+            .map_err(|e| format!("cannot find this binary to run the boot probe: {e}"))
+            .and_then(|exe| confine::probe_apply(&exe, plan))
     };
     let mut probed = probe(&plan);
     // The socket filter is the one part of the plan `best-effort` may drop on its own: Landlock keeps confining the
@@ -1131,7 +1174,7 @@ pub(crate) fn confirm_worker_confinement(mode: confine::ConfinementMode, plan: O
         if probe(&bare).is_ok() {
             tracing::warn!(
                 target: TARGET,
-                "warning: worker confinement: the seccomp socket filter is unavailable ({why}); {}=best-effort runs the workers with Landlock and no socket filter, so a worker can still open UDP, MPTCP and SCTP sockets",
+                "warning: worker confinement: the seccomp socket filter is unavailable ({why}); {}=best-effort runs the workers with Landlock and no socket filter, so a worker can still open UDP, MPTCP and SCTP sockets, start a process and run a program from memory",
                 confine::VARIABLE
             );
             plan = bare;
@@ -1157,7 +1200,6 @@ pub(crate) fn confirm_worker_confinement(mode: confine::ConfinementMode, plan: O
         }
     }
 }
-
 
 #[cfg(test)]
 pub(crate) fn jwks_url_is_secure(url: &str) -> bool {
@@ -1196,25 +1238,54 @@ pub(crate) fn build_audit_executor() -> anyhow::Result<WasmtimeExecutor> {
     if let Some(url) = std::env::var("RESTACT_DATABASE_URL").ok().filter(|s| !s.is_empty()) {
         let pg::PgWorkerBackends { store, .. } = pg::connect_audit(&url)?;
         let coordinator: Arc<dyn Coordinator> = Arc::new(InProcessCoordinator::new(store.clone())?);
-        return WasmtimeExecutor::with_backends_and_cache(store, coordinator, quotas, wasm_exec::StoreRole::Worker, None, key, identity, wasi_limits::WasiLimits::default(), wasm_exec::component_charge::default_bound());
+        return WasmtimeExecutor::with_backends_and_cache(
+            store,
+            coordinator,
+            quotas,
+            wasm_exec::StoreRole::Worker,
+            None,
+            key,
+            identity,
+            wasi_limits::WasiLimits::default(),
+            wasm_exec::component_charge::default_bound(),
+        );
     }
-    let dir = std::env::var("RESTACT_DATA_DIR").map_err(|_| anyhow::anyhow!("the audit requires RESTACT_DATA_DIR or RESTACT_DATABASE_URL"))?;
+    let dir = std::env::var("RESTACT_DATA_DIR")
+        .map_err(|_| anyhow::anyhow!("the audit requires RESTACT_DATA_DIR or RESTACT_DATABASE_URL"))?;
     let store: Arc<dyn Store> = Arc::new(FsStore::open(crate::store::fs_store_root(std::path::Path::new(&dir)))?);
     let coordinator: Arc<dyn Coordinator> = Arc::new(InProcessCoordinator::new(store.clone())?);
-    WasmtimeExecutor::with_backends_and_cache(store, coordinator, quotas, wasm_exec::StoreRole::Worker, None, key, identity, wasi_limits::WasiLimits::default(), wasm_exec::component_charge::default_bound())
+    WasmtimeExecutor::with_backends_and_cache(
+        store,
+        coordinator,
+        quotas,
+        wasm_exec::StoreRole::Worker,
+        None,
+        key,
+        identity,
+        wasi_limits::WasiLimits::default(),
+        wasm_exec::component_charge::default_bound(),
+    )
 }
 
 /// The auth switches the audit computes from its own environment, through the server's own
 /// parsing (ADR-0124 D1: a command may read the variables the server reads). `Err` is what the
 /// server would refuse to boot on.
-pub(crate) fn audit_guard_env() -> Result<(bool, ancestry_guard::AncestryGuard), String> {
+pub(crate) fn audit_guard_env() -> Result<(bool, ancestry_guard::AncestryGuard, policy::ObjectBinding), String> {
     let secret = check_auth_env()?;
     let oidc = build_oidc_config()?;
     let trusted = env_opt("RESTACT_TRUSTED_IDENTITY_HEADER").is_some();
     let auth = policy::auth_configured(secret.is_some(), oidc.is_some(), trusted);
-    let (binding, _) = policy::resolve_object_binding(env_opt("RESTACT_OBJECT_BINDING").as_deref(), auth);
-    let guard = ancestry_guard::AncestryGuard::from_config(auth, binding.is_coupled(), wasm_exec::policy_inheritance_from_env());
-    Ok((auth, guard))
+    let raw_binding = env_opt("RESTACT_OBJECT_BINDING");
+    if let Some(msg) = policy::removed_binding_value(raw_binding.as_deref()) {
+        return Err(msg.to_string());
+    }
+    let (binding, _) = policy::resolve_object_binding(raw_binding.as_deref(), auth);
+    let guard = ancestry_guard::AncestryGuard::from_config(
+        auth,
+        binding.is_coupled(),
+        wasm_exec::policy_inheritance_from_env(),
+    );
+    Ok((auth, guard, binding))
 }
 
 /// `RESTACT_BIND`, or its loopback default. The server binds it and `restactd healthcheck` probes

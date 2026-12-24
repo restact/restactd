@@ -8,6 +8,8 @@ summary: >-
 ---
 # ADR-0113 — An authenticated host defaults to `strict` object binding
 
+Amended by [ADR-0189](0189-remove-auto-create-binding.md): an explicit `auto-create` refuses to boot, so D2 honors `implicit` and `strict` only.
+
 Driven by restact#282. Changes ADR-0030's default (`implicit`) to be posture-dependent and moves ADR-0079's
 `strict` adoption from downstream configuration to the upstream default. No feature token: discovery's
 `objectBinding` is unchanged and advertises the resolved mode.

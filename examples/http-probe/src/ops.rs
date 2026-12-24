@@ -1,6 +1,6 @@
 //! The op interpreter both probe fixtures share: `examples/http-probe` (what the HTTP Verbs checks deploy) and
-//! `examples/http-probe-gated` include this file. Its input is a JSON array of ops, run in order, or
-//! `{"ops": [...]}` for a caller that can only send an object (the MCP facet's `invoke_verb`); the payload it
+//! `examples/http-probe-gated` and `examples/http-probe-query` include this file. Its input is a JSON array of ops, run in order, or
+//! `{"ops": [...]}` for a caller that can only send an object (the MCP facet's `call_action`); the payload it
 //! returns is the text the `body` and `compose` ops append.
 //!
 //!   {"op":"set-status","value":<u16>}                  -> response.set-status
@@ -17,20 +17,36 @@
 //!   {"op":"fail","code":..,"message":..}               -> return an invocation-error
 //!
 //! The ops below need a token beyond `verb-http-handler` (events, `object-cas`, `object-remove`,
-//! `object-binary-write`), so they compile only under the `gated` feature and only `http-probe-gated` has them;
+//! `object-delete`, `object-binary-write`), so they compile only under the `gated` feature and only `http-probe-gated` has them;
 //! `http-probe`'s component never imports `event` or those `object` functions.
 //!
 //!   {"op":"publish","topic":..,"name":..,"data":<string, default "">} -> event.publish
 //!   {"op":"set-at-if","path":..,"value":<json>,"expected":<json, optional>} -> object.set-at-if(path, "value", ..)
 //!   {"op":"remove","name":..}                          -> object.remove
 //!   {"op":"remove-at","path":..,"name":..}             -> object.remove-at
+//!   {"op":"delete"}                                    -> object.delete
+//!   {"op":"delete-at","path":..}                       -> object.delete-at
 //!   {"op":"set-bytes-at","path":..,"content_type":..,"data":<string>} -> object.set-bytes-at(path, content_type, data bytes)
+//!   {"op":"set-subject-at","path":..,"name":..}        -> object.set-subject-at(path, name)
+//!
+//! Also gated, for the read-your-writes cells: `set`, `set-at` and `set-at-if` take an optional `name` (default
+//! "value"), `set-at-if` and `get-at` use `object.path()` when `path` is absent, and:
+//!
+//!   {"op":"get","name":..}                             -> append get=<value|<none>>;
+//!   {"op":"get-at","path":..,"name":..}                -> append at=<value|<none>>;
+//!   {"op":"set-from-get","suffix":..}                  -> object.set(name, object.get(name) + suffix)
+//!
+//! The query ops compile only under the `query` feature and only `http-probe-query` has them: a server without
+//! `verb-http-query` refuses a component that imports them, so no other probe may.
+//!
+//!   {"op":"query","name":..}                           -> append request.query(name) (nothing when absent), or ERR:<code>:<message>;
+//!   {"op":"query-all","name":..}                       -> append "[" + request.query-all(name) joined by "|" + "]", or ERR:<code>:<message>;
 //!
 //! A setter, write or compose that fails does not stop the script: `ERR:<code>:<message>;` is
 //! appended and the run goes on.
-use crate::bindings::rest_act::plugin::{compose, object, request, response};
 #[cfg(feature = "gated")]
 use crate::bindings::rest_act::plugin::event;
+use crate::bindings::rest_act::plugin::{compose, object, request, response};
 use crate::bindings::{InvocationError, Payload};
 use serde_json::Value;
 
@@ -49,8 +65,32 @@ fn property(v: &Value) -> object::PropertyValue {
     }
 }
 
+/// The member an op names; "value" when it names none.
+fn member(op: &Value) -> &str {
+    op.get("name").and_then(Value::as_str).unwrap_or("value")
+}
+
+/// The path an op names, or the bound object's own.
+#[cfg(feature = "gated")]
+fn target(op: &Value) -> Result<String, InvocationError> {
+    match op.get("path") {
+        Some(_) => Ok(text(op, "path")?.to_string()),
+        None => object::path().ok_or_else(|| err("invalid-input", "no bound object path")),
+    }
+}
+
+#[cfg(feature = "gated")]
+fn shown(v: Option<object::PropertyValue>) -> String {
+    match v {
+        Some(object::PropertyValue::Text(s)) | Some(object::PropertyValue::Json(s)) => s,
+        None => "<none>".to_string(),
+    }
+}
+
 fn hex_bytes(s: &str) -> Result<Vec<u8>, InvocationError> {
-    let digit = |b: u8| (b as char).to_digit(16).ok_or_else(|| err("invalid-input", "body-hex needs an even-length hex string"));
+    let digit = |b: u8| {
+        (b as char).to_digit(16).ok_or_else(|| err("invalid-input", "body-hex needs an even-length hex string"))
+    };
     if s.len() % 2 != 0 {
         return Err(err("invalid-input", "body-hex needs an even-length hex string"));
     }
@@ -62,7 +102,8 @@ fn note(out: &mut Vec<u8>, code: &str, message: &str) {
 }
 
 pub fn run(input: Payload) -> Result<Payload, InvocationError> {
-    let parsed: Value = serde_json::from_slice(&input).map_err(|e| err("invalid-input", &format!("not a JSON array of ops: {e}")))?;
+    let parsed: Value =
+        serde_json::from_slice(&input).map_err(|e| err("invalid-input", &format!("not a JSON array of ops: {e}")))?;
     let ops: Vec<Value> = match parsed {
         Value::Object(mut o) => match o.remove("ops") {
             Some(Value::Array(a)) => a,
@@ -99,13 +140,13 @@ pub fn run(input: Payload) -> Result<Payload, InvocationError> {
             },
             "set" => {
                 let v = op.get("value").ok_or_else(|| err("invalid-input", "set needs a `value`"))?;
-                if let Err(e) = object::set("value", &property(v)) {
+                if let Err(e) = object::set(member(op), &property(v)) {
                     note(&mut out, &e.code, &e.message);
                 }
             }
             "set-at" => {
                 let v = op.get("value").ok_or_else(|| err("invalid-input", "set-at needs a `value`"))?;
-                if let Err(e) = object::set_at(text(op, "path")?, "value", &property(v)) {
+                if let Err(e) = object::set_at(text(op, "path")?, member(op), &property(v)) {
                     note(&mut out, &e.code, &e.message);
                 }
             }
@@ -120,7 +161,21 @@ pub fn run(input: Payload) -> Result<Payload, InvocationError> {
             "set-at-if" => {
                 let expected = op.get("expected").map(property);
                 let v = property(op.get("value").ok_or_else(|| err("invalid-input", "set-at-if needs a `value`"))?);
-                if let Err(e) = object::set_at_if(text(op, "path")?, "value", &v, expected.as_ref()) {
+                if let Err(e) = object::set_at_if(&target(op)?, member(op), &v, expected.as_ref()) {
+                    note(&mut out, &e.code, &e.message);
+                }
+            }
+            #[cfg(feature = "gated")]
+            "get" => out.extend_from_slice(format!("get={};", shown(object::get(member(op)))).as_bytes()),
+            #[cfg(feature = "gated")]
+            "get-at" => {
+                let v = shown(object::get_at(&target(op)?, member(op)));
+                out.extend_from_slice(format!("at={v};").as_bytes());
+            }
+            #[cfg(feature = "gated")]
+            "set-from-get" => {
+                let v = shown(object::get(member(op))) + text(op, "suffix")?;
+                if let Err(e) = object::set(member(op), &object::PropertyValue::Text(v)) {
                     note(&mut out, &e.code, &e.message);
                 }
             }
@@ -137,9 +192,27 @@ pub fn run(input: Payload) -> Result<Payload, InvocationError> {
                 }
             }
             #[cfg(feature = "gated")]
+            "delete" => {
+                if let Err(e) = object::delete() {
+                    note(&mut out, &e.code, &e.message);
+                }
+            }
+            #[cfg(feature = "gated")]
+            "delete-at" => {
+                if let Err(e) = object::delete_at(text(op, "path")?) {
+                    note(&mut out, &e.code, &e.message);
+                }
+            }
+            #[cfg(feature = "gated")]
             "set-bytes-at" => {
                 let data = text(op, "data")?.as_bytes().to_vec();
                 if let Err(e) = object::set_bytes_at(text(op, "path")?, text(op, "content_type")?, &data) {
+                    note(&mut out, &e.code, &e.message);
+                }
+            }
+            #[cfg(feature = "gated")]
+            "set-subject-at" => {
+                if let Err(e) = object::set_subject_at(text(op, "path")?, member(op)) {
                     note(&mut out, &e.code, &e.message);
                 }
             }
@@ -147,6 +220,17 @@ pub fn run(input: Payload) -> Result<Payload, InvocationError> {
             "header" => match request::header(text(op, "name")?) {
                 Ok(Some(v)) => out.extend_from_slice(v.as_bytes()),
                 Ok(None) => {}
+                Err(e) => note(&mut out, &e.code, &e.message),
+            },
+            #[cfg(feature = "query")]
+            "query" => match request::query(text(op, "name")?) {
+                Ok(Some(v)) => out.extend_from_slice(v.as_bytes()),
+                Ok(None) => {}
+                Err(e) => note(&mut out, &e.code, &e.message),
+            },
+            #[cfg(feature = "query")]
+            "query-all" => match request::query_all(text(op, "name")?) {
+                Ok(v) => out.extend_from_slice(format!("[{}]", v.join("|")).as_bytes()),
                 Err(e) => note(&mut out, &e.code, &e.message),
             },
             "trap" => unreachable!("http-probe was asked to trap"),

@@ -1,0 +1,168 @@
+//! The locks a write takes besides its own (ADR-0209): on its governing anchor, so that it and a
+//! `DELETE` of that anchor run one after the other, and for a creation on its missing parents, so
+//! that it and a parent's own creation do.
+
+use super::{ExecCtx, InvokeError};
+use crate::auth::Principal;
+use crate::telemetry::facade::TARGET_ANCESTRY;
+use serde_json::Value;
+
+/// What a write that lost its anchor or a parent to another write answers. It names no object.
+pub(super) const MOVED_DETAIL: &str = "the policy that governs this object changed while the write was in progress";
+
+/// The deepest parent a creation locks by name. Every deeper one is held as the path's prefix of
+/// this many segments, so one creation names at most 5 keys (ADR-0209).
+const PARENT_LOCK_DEPTH: usize = 4;
+
+/// `path`'s first [`PARENT_LOCK_DEPTH`] segments, when it has more.
+fn fold_prefix(path: &str) -> Option<&str> {
+    path.match_indices('/').nth(PARENT_LOCK_DEPTH - 1).map(|(end, _)| &path[..end])
+}
+
+fn marked(policy: Option<&Value>) -> bool {
+    policy.and_then(Value::as_str).is_some_and(crate::store::object_policy_marked_inherit)
+}
+
+/// What one write holds and needs, across the passes of [`with_governor_hold`].
+pub(super) struct GovernorHold<'a> {
+    exclusive: &'a [&'a str],
+    /// `(object, anchor)` of each newly governed object the first pass found.
+    seen: Vec<(String, String)>,
+    /// The keys for the missing parents of its creations.
+    parents: Vec<String>,
+    /// The prefixes its deep marked creations take exclusively.
+    prefixes: Vec<String>,
+    /// The second pass, which holds every key in the three above.
+    second: bool,
+    rerun: bool,
+}
+
+impl GovernorHold<'_> {
+    /// Ask before storing a write that creates `object` or makes it newly governed. `anchor` is its
+    /// nearest marked anchor now, given when newly governed; `missing` the parents a creation found
+    /// nothing stored at; `marked_birth` whether it creates the object with a marked `$policy`.
+    /// `Ok(true)`: store it. `Ok(false)`: store nothing, the body runs again with these held. A second
+    /// pass that needs a key it does not hold, or finds another anchor, or none, is a `409 conflict`.
+    pub(super) fn admit(
+        &mut self,
+        object: &str,
+        anchor: Option<&str>,
+        missing: &[String],
+        marked_birth: bool,
+        principal: &Principal,
+    ) -> Result<bool, InvokeError> {
+        let parents: Vec<&str> = missing.iter().map(|p| fold_prefix(p).unwrap_or(p)).collect();
+        // A marked object deeper than the fold meets the creations below it on its prefix.
+        let prefix = fold_prefix(object).filter(|_| marked_birth);
+        if !self.second {
+            let mut held = true;
+            if let Some(anchor) = anchor {
+                self.seen.push((object.to_string(), anchor.to_string()));
+                held = self.exclusive.contains(&anchor);
+            }
+            for &parent in &parents {
+                held &= self.exclusive.contains(&parent);
+                self.parents.push(parent.to_string());
+            }
+            if let Some(prefix) = prefix {
+                held &= self.exclusive.contains(&prefix);
+                self.prefixes.push(prefix.to_string());
+            }
+            self.rerun |= !held;
+            return Ok(held);
+        }
+        let expected = self.seen.iter().find(|(o, _)| o == object).map(|(_, a)| a.as_str());
+        let exclusive = |key: &str| self.exclusive.contains(&key) || self.prefixes.iter().any(|p| p == key);
+        let held = |key: &str| {
+            exclusive(key) || self.seen.iter().any(|(_, a)| a == key) || self.parents.iter().any(|p| p == key)
+        };
+        let anchor_held = match anchor {
+            None => expected.is_none(),
+            Some(a) => expected.is_none_or(|e| e == a) && held(a),
+        };
+        if anchor_held && parents.iter().all(|p| held(p)) && prefix.is_none_or(exclusive) {
+            return Ok(true);
+        }
+        let who = crate::egress::escape_field(principal.label());
+        tracing::warn!(
+            target: TARGET_ANCESTRY,
+            "governing anchor or parent changed: refused write of '{}' by {who} (was below '{}')",
+            crate::egress::escape_field(object),
+            crate::egress::escape_field(expected.or(anchor).unwrap_or("(none)"))
+        );
+        Err(InvokeError::Refused { code: "conflict".into(), detail: MOVED_DETAIL.into() })
+    }
+}
+
+/// A locked body's result.
+type Held = Result<(), InvokeError>;
+
+/// One acquisition around a body: the keys it takes exclusively, then shared.
+type Lock<'a> = dyn FnMut(&[&str], &[&str], &mut dyn FnMut() -> Held) -> Held + 'a;
+
+/// Run `body` under `lock(exclusive, [], body)`. When `body` asked for a key it does not hold, run it
+/// once more under one new acquisition that holds those too. An ordinary refusal is never run again.
+pub(super) fn with_governor_hold(
+    exclusive: &[&str],
+    lock: &mut Lock<'_>,
+    body: &mut dyn FnMut(&mut GovernorHold<'_>) -> Held,
+) -> Held {
+    let mut hold = GovernorHold {
+        exclusive,
+        seen: Vec::new(),
+        parents: Vec::new(),
+        prefixes: Vec::new(),
+        second: false,
+        rerun: false,
+    };
+    lock(exclusive, &[], &mut || body(&mut hold))?;
+    if !hold.rerun {
+        return Ok(());
+    }
+    let prefixes = hold.prefixes.clone();
+    let taken: Vec<&str> = exclusive.iter().copied().chain(prefixes.iter().map(String::as_str)).collect();
+    // A key wanted both ways is asked for once, exclusively.
+    let others: Vec<String> =
+        (hold.seen.iter().map(|(_, a)| a)).chain(&hold.parents).filter(|k| !prefixes.contains(k)).cloned().collect();
+    let shared: Vec<&str> = others.iter().map(String::as_str).collect();
+    hold.second = true;
+    lock(&taken, &shared, &mut || body(&mut hold))
+}
+
+impl ExecCtx {
+    /// [`with_governor_hold`] under the coordinator's locks.
+    pub(super) fn with_governed_locks(
+        &self,
+        exclusive: &[&str],
+        body: &mut dyn FnMut(&mut GovernorHold<'_>) -> Held,
+    ) -> Held {
+        with_governor_hold(
+            exclusive,
+            &mut |exclusive, shared, locked| self.coordinator.with_locks_shared(exclusive, shared, locked),
+            body,
+        )
+    }
+
+    /// Whether a write that takes an object's `$policy` from `before` to `after` puts it newly under
+    /// an anchor above: created or left with no policy of its own, or no longer a marked anchor,
+    /// whose descendants then pass to the one above.
+    pub(super) fn newly_governed(&self, created: bool, before: Option<&Value>, after: Option<&Value>) -> bool {
+        self.policy_inheritance
+            && match after {
+                None => created || before.is_some(),
+                Some(_) => marked(before) && !marked(after),
+            }
+    }
+
+    /// Whether this write creates an object with a marked `$policy`, on a host where the creations
+    /// below it must wait for it (ADR-0209).
+    pub(super) fn marked_birth(&self, created: bool, policy: Option<&Value>) -> bool {
+        created && self.policy_inheritance && self.ancestry_guard.is_on() && marked(policy)
+    }
+
+    /// The path of `object_path`'s nearest marked anchor, a failed walk refused as at the gate.
+    pub(super) fn marked_anchor_path(&self, object_path: &str) -> Result<Option<String>, InvokeError> {
+        let found = self.nearest_marked_anchor(object_path).map_err(|e| self.anchor_walk_refusal(object_path, &e))?;
+        Ok(found.map(|(path, _)| path))
+    }
+}

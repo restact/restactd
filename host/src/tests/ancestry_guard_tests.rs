@@ -15,8 +15,8 @@
 //! `true`): the flag must come out `auth && (coupled || inheritance)`, the same value `serve()`
 //! computes, so the "off" cells keep their meaning.
 
-use std::collections::BTreeMap;
 use crate::store::AttrsExt;
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use axum::body::Body;
@@ -24,12 +24,13 @@ use axum::http::{header, Request, StatusCode};
 use serde_json::Value;
 use tower::ServiceExt;
 
-use crate::tests::anchored_definitions_tests::{have_runner, raw, R};
 use crate::app_state::AppState;
-use crate::tests::grants_tests::{backends, token, uniq, SECRET};
-use crate::tests::http_tests::{mk_state_bound, with_reown_policy};
 use crate::policy::ObjectBinding;
 use crate::store::Store;
+use crate::tests::anchored_definitions_tests::{have_runner, raw, raw_send, R};
+use crate::tests::grants_tests::{backends, token, uniq, SECRET};
+use crate::tests::http_tests::{mk_state_bound, with_reown_policy};
+use crate::tests::test_support::seal_request;
 use crate::wasm_exec::WasmtimeExecutor;
 
 const MOUNT: &str = "ws/{ws}/secrets/{name}";
@@ -50,9 +51,9 @@ pub(crate) struct Cfg {
 
 impl Cfg {
     /// Implicit binding with policy inheritance on: the guard is on through inheritance alone.
-    pub(crate) const INHERIT: Cfg = Cfg { binding: ObjectBinding::Implicit, inheritance: true, atomic: false, auth: true };
+    pub(crate) const INHERIT: Cfg =
+        Cfg { binding: ObjectBinding::Implicit, inheritance: true, atomic: false, auth: true };
     const STRICT: Cfg = Cfg { binding: ObjectBinding::Strict, inheritance: false, atomic: false, auth: true };
-    const AUTO: Cfg = Cfg { binding: ObjectBinding::AutoCreate, inheritance: false, atomic: false, auth: true };
     fn atomic(self, on: bool) -> Cfg {
         Cfg { atomic: on, ..self }
     }
@@ -61,8 +62,8 @@ impl Cfg {
     }
 }
 
-/// The guard-on configurations: the three ways the switch comes on.
-const ON: [Cfg; 3] = [Cfg::INHERIT, Cfg::STRICT, Cfg::AUTO];
+/// The guard-on configurations: the two ways the switch comes on.
+const ON: [Cfg; 2] = [Cfg::INHERIT, Cfg::STRICT];
 
 struct Sink;
 impl crate::secrets::SecretsBackend for Sink {
@@ -120,7 +121,8 @@ pub(crate) fn state_with_backend(
     runner: Option<&str>,
     backend: Arc<dyn crate::secrets::SecretsBackend>,
 ) -> Arc<AppState> {
-    let coord: Arc<dyn crate::coordinator::Coordinator> = Arc::new(crate::coordinator::InProcessCoordinator::new(store.clone()).expect("coordinator"));
+    let coord: Arc<dyn crate::coordinator::Coordinator> =
+        Arc::new(crate::coordinator::InProcessCoordinator::new(store.clone()).expect("coordinator"));
     let mut exec = WasmtimeExecutor::with_backends(
         store.clone(),
         coord.clone(),
@@ -180,7 +182,15 @@ fn owner_of(st: &Arc<AppState>, path: &str) -> Option<String> {
     st.store.get_attrs(path).expect("get_attrs").str_of("$owner").map(String::from)
 }
 
-async fn call(st: &Arc<AppState>, method: &str, uri: &str, who: Option<&str>, headers: &[(&str, &str)], ctype: Option<&str>, body: &str) -> R {
+async fn call(
+    st: &Arc<AppState>,
+    method: &str,
+    uri: &str,
+    who: Option<&str>,
+    headers: &[(&str, &str)],
+    ctype: Option<&str>,
+    body: &str,
+) -> R {
     let mut b = Request::builder().method(method).uri(uri);
     if let Some(w) = who {
         b = b.header(header::AUTHORIZATION, format!("Bearer {}", token(w)));
@@ -191,7 +201,10 @@ async fn call(st: &Arc<AppState>, method: &str, uri: &str, who: Option<&str>, he
     for (k, v) in headers {
         b = b.header(*k, *v);
     }
-    let resp = crate::grants::test_router(st).oneshot(b.body(Body::from(body.to_string())).expect("request")).await.expect("response");
+    let resp = crate::grants::test_router(st)
+        .oneshot(b.body(Body::from(body.to_string())).expect("request"))
+        .await
+        .expect("response");
     let status = resp.status();
     let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX).await.expect("body");
     let text = String::from_utf8_lossy(&bytes).to_string();
@@ -200,24 +213,24 @@ async fn call(st: &Arc<AppState>, method: &str, uri: &str, who: Option<&str>, he
 }
 
 async fn put_json(st: &Arc<AppState>, who: &str, path: &str) -> R {
-    raw(st, "PUT", &format!("/v1/{path}"), Some(&token(who)), Some("application/json"), r#"{"k":"v"}"#).await
+    raw(st, "PUT", &format!("/act/{path}"), Some(&token(who)), Some("application/json"), r#"{"k":"v"}"#).await
 }
 
 async fn put_blob(st: &Arc<AppState>, who: &str, path: &str) -> R {
-    raw(st, "PUT", &format!("/v1/{path}"), Some(&token(who)), Some("application/octet-stream"), "raw-bytes").await
+    raw(st, "PUT", &format!("/act/{path}"), Some(&token(who)), Some("application/octet-stream"), "raw-bytes").await
 }
 
 async fn put_secret(st: &Arc<AppState>, who: &str, path: &str) -> R {
-    raw(st, "PUT", &format!("/v1/{path}"), Some(&token(who)), Some("application/json"), r#"{"value":"s3cret"}"#).await
+    raw_send(st, seal_request(Some(&token(who)), path, "s3cret")).await
 }
 
 async fn deploy_js(st: &Arc<AppState>, who: &str, query: &str, src: &str) -> R {
-    let uri = format!("/v1/modules?{query}&lang=text/javascript&wall_ms=30000");
+    let uri = format!("/act/modules?{query}&lang=text/javascript&wall_ms=30000");
     raw(st, "POST", &uri, Some(&token(who)), Some("text/javascript"), src).await
 }
 
 async fn invoke(st: &Arc<AppState>, who: &str, route: &str) -> R {
-    raw(st, "POST", &format!("/v1/{route}"), Some(&token(who)), None, "").await
+    raw(st, "POST", &format!("/act/{route}"), Some(&token(who)), None, "").await
 }
 
 /// The one detail text of every `ancestor-claim` refusal (ADR-0118 D4).
@@ -252,17 +265,14 @@ fn assert_not_claim(r: &R, ctx: &str) {
 
 // ---- the status table and discovery ---------------------------------------------------------
 
-#[test]
 fn ancestor_claim_renders_409_in_the_status_table() {
     assert_eq!(crate::http_util::restact_status_for("ancestor-claim"), StatusCode::CONFLICT);
 }
 
-#[tokio::test]
 async fn discovery_advertises_the_guard_token_exactly_when_the_switch_is_on() {
     let cases = [
         (Cfg::INHERIT, true),
         (Cfg::STRICT, true),
-        (Cfg::AUTO, true),
         (Cfg { binding: ObjectBinding::Implicit, inheritance: false, atomic: false, auth: true }, false),
         (Cfg { binding: ObjectBinding::Strict, inheritance: false, atomic: false, auth: false }, false),
         (Cfg { binding: ObjectBinding::Implicit, inheritance: true, atomic: false, auth: false }, false),
@@ -282,9 +292,8 @@ async fn discovery_advertises_the_guard_token_exactly_when_the_switch_is_on() {
     }
 }
 
-// ---- the data plane: write_object_props_pre and object_put_blob -----------------------------
+// ---- the data plane: write_object_props_as and object_put_blob -----------------------------
 
-#[tokio::test]
 async fn a_json_create_above_a_foreign_descendant_is_refused() {
     for cfg in ON {
         for b in backends() {
@@ -292,24 +301,43 @@ async fn a_json_create_above_a_foreign_descendant_is_refused() {
             let st = state(b.store.clone(), cfg, None);
             let t = tag();
             let (x, child) = (format!("{t}/a"), format!("{t}/a/b"));
-            assert_eq!(put_json(&st, "alice", &child).await.status, StatusCode::CREATED, "[{n}] control: alice creates the descendant");
+            assert_eq!(
+                put_json(&st, "alice", &child).await.status,
+                StatusCode::CREATED,
+                "[{n}] control: alice creates the descendant"
+            );
             let r = put_json(&st, "bob", &x).await;
             assert_claim(&r, &x, &format!("[{n}] bob creates above alice's object"));
             assert!(!exists(&st, &x), "[{n}] a refused create stores nothing");
             // The owner of the descendant may create above it, and so may anyone where nothing foreign lies below.
-            assert_eq!(put_json(&st, "alice", &x).await.status, StatusCode::CREATED, "[{n}] the descendant's owner creates the ancestor");
-            assert_eq!(put_json(&st, "bob", &format!("{t}/free")).await.status, StatusCode::CREATED, "[{n}] control: nothing below");
+            assert_eq!(
+                put_json(&st, "alice", &x).await.status,
+                StatusCode::CREATED,
+                "[{n}] the descendant's owner creates the ancestor"
+            );
+            assert_eq!(
+                put_json(&st, "bob", &format!("{t}/free")).await.status,
+                StatusCode::CREATED,
+                "[{n}] control: nothing below"
+            );
             // The writer's own descendants are not foreign.
             assert_eq!(put_json(&st, "bob", &format!("{t}/m/n")).await.status, StatusCode::CREATED);
-            assert_eq!(put_json(&st, "bob", &format!("{t}/m")).await.status, StatusCode::CREATED, "[{n}] own descendants never block");
+            assert_eq!(
+                put_json(&st, "bob", &format!("{t}/m")).await.status,
+                StatusCode::CREATED,
+                "[{n}] own descendants never block"
+            );
             // A sibling sharing the name prefix is not below X.
             assert_eq!(put_json(&st, "alice", &format!("{t}/pq/z")).await.status, StatusCode::CREATED);
-            assert_eq!(put_json(&st, "bob", &format!("{t}/p")).await.status, StatusCode::CREATED, "[{n}] 'p' is not above 'pq/z'");
+            assert_eq!(
+                put_json(&st, "bob", &format!("{t}/p")).await.status,
+                StatusCode::CREATED,
+                "[{n}] 'p' is not above 'pq/z'"
+            );
         }
     }
 }
 
-#[tokio::test]
 async fn ownerless_and_anonymous_owned_descendants_are_foreign_to_every_writer() {
     for cfg in ON {
         for b in backends() {
@@ -329,13 +357,27 @@ async fn ownerless_and_anonymous_owned_descendants_are_foreign_to_every_writer()
             // The reserved subject cannot be presented as a credential, so it is no way around the rule.
             let x = format!("{t}/leg");
             let r = put_json(&st, "anonymous", &x).await;
-            assert!(!r.status.is_success(), "[{n}] a credential naming 'anonymous' is refused: {} {}", r.status, r.text);
+            assert!(
+                !r.status.is_success(),
+                "[{n}] a credential naming 'anonymous' is refused: {} {}",
+                r.status,
+                r.text
+            );
             assert!(!exists(&st, &x), "[{n}] nothing stored for it either");
         }
     }
 }
 
-#[tokio::test]
+#[test]
+fn discovery_advertises_guard_create_anonymous_cases() {
+    crate::tests::test_support::run_isolated_async_cases!(
+        unpaused;
+        discovery_advertises_the_guard_token_exactly_when_the_switch_is_on,
+        a_json_create_above_a_foreign_descendant_is_refused,
+        ownerless_and_anonymous_owned_descendants_are_foreign_to_every_writer,
+    );
+}
+
 async fn the_guard_is_off_when_its_premise_is_gone() {
     // Implicit binding with inheritance off: anyone may already deploy anywhere, so nothing is closed.
     let off = Cfg { binding: ObjectBinding::Implicit, inheritance: false, atomic: false, auth: true };
@@ -351,14 +393,13 @@ async fn the_guard_is_off_when_its_premise_is_gone() {
             let r = if cfg.auth {
                 put_json(&st, "bob", &format!("{t}/a")).await
             } else {
-                raw(&st, "PUT", &format!("/v1/{t}/a"), None, Some("application/json"), r#"{"k":"v"}"#).await
+                raw(&st, "PUT", &format!("/act/{t}/a"), None, Some("application/json"), r#"{"k":"v"}"#).await
             };
             assert_eq!(r.status, StatusCode::CREATED, "[{n}] guard off (auth {}): {}", cfg.auth, r.text);
         }
     }
 }
 
-#[tokio::test]
 async fn a_blob_create_above_a_foreign_descendant_is_refused() {
     for cfg in ON {
         for b in backends() {
@@ -371,12 +412,15 @@ async fn a_blob_create_above_a_foreign_descendant_is_refused() {
             assert_claim(&r, &x, &format!("[{n}] a non-JSON PUT"));
             assert!(!exists(&st, &x), "[{n}] no blob record stored");
             assert!(!r.text.contains("raw-bytes"));
-            assert_eq!(put_blob(&st, "bob", &format!("{t}/blob-free")).await.status, StatusCode::CREATED, "[{n}] control");
+            assert_eq!(
+                put_blob(&st, "bob", &format!("{t}/blob-free")).await.status,
+                StatusCode::CREATED,
+                "[{n}] control"
+            );
         }
     }
 }
 
-#[tokio::test]
 async fn a_secret_mount_create_above_a_foreign_descendant_is_refused() {
     for cfg in [Cfg::INHERIT, Cfg::STRICT] {
         for b in backends() {
@@ -389,14 +433,23 @@ async fn a_secret_mount_create_above_a_foreign_descendant_is_refused() {
             assert_claim(&r, &x, &format!("[{n}] a mount slot above a foreign object"));
             assert!(!exists(&st, &x), "[{n}] no slot stored");
             let free = format!("ws/{w}/secrets/s2");
-            assert_eq!(put_secret(&st, "bob", &free).await.status, StatusCode::CREATED, "[{n}] control: a free slot");
+            assert!(put_secret(&st, "bob", &free).await.status.is_success(), "[{n}] control: a free slot");
         }
     }
 }
 
+#[test]
+fn the_guard_premise_create_mount_cases() {
+    crate::tests::test_support::run_isolated_async_cases!(
+        unpaused;
+        the_guard_is_off_when_its_premise_is_gone,
+        a_blob_create_above_a_foreign_descendant_is_refused,
+        a_secret_mount_create_above_a_foreign_descendant_is_refused,
+    );
+}
+
 /// The creation predicate is the write's own "no stored state before it": an update to an
 /// existing, ownerless object that has a foreign descendant is not a creation, at every site.
-#[tokio::test]
 async fn updating_an_existing_ownerless_object_is_not_a_creation() {
     for cfg in [Cfg::INHERIT, Cfg::INHERIT.atomic(true)] {
         for b in backends() {
@@ -413,7 +466,7 @@ async fn updating_an_existing_ownerless_object_is_not_a_creation() {
             let r = put_blob(&st, "bob", &format!("{t}/k")).await;
             assert_eq!(r.status, StatusCode::NO_CONTENT, "[{n}] blob update of an ownerless object: {}", r.text);
             let r = put_secret(&st, "bob", &format!("ws/{t}/secrets/u")).await;
-            assert_eq!(r.status, StatusCode::NO_CONTENT, "[{n}] secret-slot update of an ownerless slot: {}", r.text);
+            assert!(r.status.is_success(), "[{n}] secret-slot update of an ownerless slot: {}", r.text);
         }
     }
     // The verb tier: a bound set and a foreign set-at on an existing ownerless object.
@@ -427,14 +480,36 @@ async fn updating_an_existing_ownerless_object_is_not_a_creation() {
                 seed_open(&st, &format!("{t}/{o}"), None);
                 seed(&st, &format!("{t}/{o}/c"), Some("alice"));
             }
-            let r = deploy_js(&st, "alice", &format!("verb={t}/bs:mk&kind=action&exec=public"), r#"function invoke(i){ obj.set("k","bob"); return "ok"; }"#).await;
+            let r = deploy_js(
+                &st,
+                "alice",
+                &format!("verb={t}/bs:mk&kind=action&exec=public"),
+                r#"function invoke(i){ obj.set("k","bob"); return "ok"; }"#,
+            )
+            .await;
             assert_eq!(r.status, StatusCode::CREATED, "{}", r.text);
-            let r = deploy_js(&st, "alice", &format!("verb={t}/u:at&kind=action&exec=public"), &format!(r#"function invoke(i){{ obj.setAt("{t}/sa","k","bob"); return "ok"; }}"#)).await;
+            let r = deploy_js(
+                &st,
+                "alice",
+                &format!("verb={t}/u:at&kind=action&exec=public"),
+                &format!(r#"function invoke(i){{ obj.setAt("{t}/sa","k","bob"); return "ok"; }}"#),
+            )
+            .await;
             assert_eq!(r.status, StatusCode::CREATED, "{}", r.text);
             let r = invoke(&st, "bob", &format!("{t}/bs:mk")).await;
-            assert_eq!(r.status, StatusCode::OK, "[{n} atomic={atomic}] bound set on an existing ownerless object: {}", r.text);
+            assert_eq!(
+                r.status,
+                StatusCode::OK,
+                "[{n} atomic={atomic}] bound set on an existing ownerless object: {}",
+                r.text
+            );
             let r = invoke(&st, "bob", &format!("{t}/u:at")).await;
-            assert_eq!(r.status, StatusCode::OK, "[{n} atomic={atomic}] set-at on an existing ownerless object: {}", r.text);
+            assert_eq!(
+                r.status,
+                StatusCode::OK,
+                "[{n} atomic={atomic}] set-at on an existing ownerless object: {}",
+                r.text
+            );
         }
     }
 }
@@ -455,8 +530,7 @@ fn set_at_caught(target: &str) -> String {
 
 /// A bound `object.set` that would create the bound object, and a foreign `set-at`, refuse AT THE
 /// CALL: uncaught, the caller sees `409 ancestor-claim`; caught, the verb sees the code. Both
-/// consistency levels, every coupled mode and inheritance alone.
-#[tokio::test]
+/// consistency levels, `strict` binding and inheritance alone.
 async fn a_verb_creating_above_a_foreign_descendant_is_refused_at_the_call() {
     let Some(runner) = have_runner() else { return };
     for cfg in ON {
@@ -468,13 +542,22 @@ async fn a_verb_creating_above_a_foreign_descendant_is_refused_at_the_call() {
                 // Pattern verbs anchored at an object that exists (so strict deploys), run on instances that do not.
                 assert_eq!(put_json(&st, "alice", &t).await.status, StatusCode::CREATED);
                 for (name, src) in [("mk", BOUND_SET.to_string()), ("try", BOUND_SET_CAUGHT.to_string())] {
-                    let r = deploy_js(&st, "alice", &format!("verb={t}/{{id}}:{name}&kind=action&exec=public"), &src).await;
+                    let r =
+                        deploy_js(&st, "alice", &format!("verb={t}/{{id}}:{name}&kind=action&exec=public"), &src).await;
                     assert_eq!(r.status, StatusCode::CREATED, "[{n}] deploy {name}: {}", r.text);
                 }
                 let sa = format!("{t}/shared");
-                let r = deploy_js(&st, "alice", &format!("verb={t}/{{id}}:at&kind=action&exec=public"), &set_at_src(&sa)).await;
+                let r =
+                    deploy_js(&st, "alice", &format!("verb={t}/{{id}}:at&kind=action&exec=public"), &set_at_src(&sa))
+                        .await;
                 assert_eq!(r.status, StatusCode::CREATED, "{}", r.text);
-                let r = deploy_js(&st, "alice", &format!("verb={t}/{{id}}:atry&kind=action&exec=public"), &set_at_caught(&sa)).await;
+                let r = deploy_js(
+                    &st,
+                    "alice",
+                    &format!("verb={t}/{{id}}:atry&kind=action&exec=public"),
+                    &set_at_caught(&sa),
+                )
+                .await;
                 assert_eq!(r.status, StatusCode::CREATED, "{}", r.text);
 
                 let bound = format!("{t}/7");
@@ -498,7 +581,11 @@ async fn a_verb_creating_above_a_foreign_descendant_is_refused_at_the_call() {
                 // Controls: the same verbs where nothing foreign lies below.
                 let r = invoke(&st, "bob", &format!("{t}/9:mk")).await;
                 assert_eq!(r.status, StatusCode::OK, "[{n}] control bound set: {}", r.text);
-                assert_eq!(owner_of(&st, &format!("{t}/9")).as_deref(), Some("bob"), "[{n}] control: the caller owns what it created");
+                assert_eq!(
+                    owner_of(&st, &format!("{t}/9")).as_deref(),
+                    Some("bob"),
+                    "[{n}] control: the caller owns what it created"
+                );
                 // The object's owner running the same verb above their own descendant is admitted.
                 let r = invoke(&st, "alice", &format!("{bound}:mk")).await;
                 assert_eq!(r.status, StatusCode::OK, "[{n}] the descendant's owner may create above it: {}", r.text);
@@ -509,7 +596,6 @@ async fn a_verb_creating_above_a_foreign_descendant_is_refused_at_the_call() {
 
 /// An accessor that turns a data-plane write into a verb call: the verb's refused create is the
 /// caller-visible 409, not a 500 or a swallowed error.
-#[tokio::test]
 async fn an_uncaught_refusal_through_accessor_dispatch_is_a_409() {
     let Some(runner) = have_runner() else { return };
     for b in backends() {
@@ -521,65 +607,30 @@ async fn an_uncaught_refusal_through_accessor_dispatch_is_a_409() {
         assert_eq!(r.status, StatusCode::CREATED, "{}", r.text);
         let x = format!("{t}/5");
         seed(&st, &format!("{x}/c"), Some("alice"));
-        let r = raw(&st, "PATCH", &format!("/v1/{x}"), Some(&token("bob")), Some("application/json"), r#"{"k":"v"}"#).await;
+        let r = raw(&st, "PATCH", &format!("/act/{x}"), Some(&token("bob")), Some("application/json"), r#"{"k":"v"}"#)
+            .await;
         assert_claim(&r, &x, &format!("[{n}] a PATCH dispatched to the :set accessor"));
         assert!(!exists(&st, &x));
         let ok = format!("{t}/6");
-        let r = raw(&st, "PATCH", &format!("/v1/{ok}"), Some(&token("bob")), Some("application/json"), r#"{"k":"v"}"#).await;
-        assert_eq!(r.status, StatusCode::OK, "[{n}] control: the accessor creates where nothing foreign lies below: {}", r.text);
+        let r = raw(&st, "PATCH", &format!("/act/{ok}"), Some(&token("bob")), Some("application/json"), r#"{"k":"v"}"#)
+            .await;
+        assert_eq!(
+            r.status,
+            StatusCode::OK,
+            "[{n}] control: the accessor creates where nothing foreign lies below: {}",
+            r.text
+        );
     }
 }
 
-// ---- auto-create ----------------------------------------------------------------------------
-
-#[tokio::test]
-async fn auto_create_checks_the_guard_before_the_deploy() {
-    let Some(runner) = have_runner() else { return };
-    for b in backends() {
-        let n = b.name;
-        let st = state(b.store.clone(), Cfg::AUTO, Some(&runner));
-        let t = tag();
-        let x = format!("{t}/a");
-        seed(&st, &format!("{x}/b"), Some("bob"));
-        let route = format!("{x}:act");
-        let r = deploy_js(&st, "carol", &format!("verb={route}&kind=action&exec=public"), BOUND_SET).await;
-        assert_claim(&r, &x, &format!("[{n}] a deploy whose auto-created object would sit above bob's"));
-        assert!(st.store.deployment(&route).expect("deployment").is_none(), "[{n}] the refusal came before the deploy: no definition stored");
-        assert!(!exists(&st, &x), "[{n}] and no object was created");
-        let r = raw(&st, "GET", &format!("/v1/{route}/code"), Some(&token("carol")), None, "").await;
-        assert_eq!(r.status, StatusCode::NOT_FOUND, "[{n}] nothing is registered: {}", r.text);
-        // Control: a route whose object would sit above nothing foreign deploys and materializes.
-        let ok = format!("{t}/ok");
-        let r = deploy_js(&st, "carol", &format!("verb={ok}:act&kind=action&exec=public"), BOUND_SET).await;
-        assert_eq!(r.status, StatusCode::CREATED, "[{n}] control: {}", r.text);
-        assert_eq!(owner_of(&st, &ok).as_deref(), Some("carol"), "[{n}] control: the object was created for the deployer");
-    }
-}
-
-/// A materialization failure rolls the deploy back and returns that error: the definition must not
-/// exist above objects whose backing object was never created (restact#371).
-#[tokio::test]
-async fn a_failed_materialization_rolls_the_deploy_back() {
-    let Some(runner) = have_runner() else { return };
-    for b in backends() {
-        let n = b.name;
-        let fs = crate::tests::fault_store_tests::FaultStore::new(b.store.clone());
-        let st = state(fs.clone(), Cfg::AUTO, Some(&runner));
-        let t = tag();
-        let obj = format!("{t}/fm");
-        fs.fail_put_attrs(&obj);
-        let route = format!("{obj}:act");
-        let r = deploy_js(&st, "carol", &format!("verb={route}&kind=action&exec=public"), BOUND_SET).await;
-        assert!(fs.injected() >= 1, "[{n}] the injected fault must have fired (else this passes vacuously)");
-        assert!(!r.status.is_success(), "[{n}] the deploy reports the materialization error, not 201: {} {}", r.status, r.text);
-        assert!(st.store.deployment(&route).expect("deployment").is_none(), "[{n}] the deploy was rolled back: no definition stored");
-        let r = raw(&st, "GET", &format!("/v1/{route}/code"), Some(&token("carol")), None, "").await;
-        assert_eq!(r.status, StatusCode::NOT_FOUND, "[{n}] the verb is not registered: {}", r.text);
-        // Healed, the same deploy succeeds (the rollback left nothing behind).
-        fs.heal();
-        let r = deploy_js(&st, "carol", &format!("verb={route}&kind=action&exec=public"), BOUND_SET).await;
-        assert_eq!(r.status, StatusCode::CREATED, "[{n}] after healing: {}", r.text);
-    }
+#[test]
+fn updating_an_existing_creating_refusal_cases() {
+    crate::tests::test_support::run_isolated_async_cases!(
+        unpaused;
+        updating_an_existing_ownerless_object_is_not_a_creation,
+        a_verb_creating_above_a_foreign_descendant_is_refused_at_the_call,
+        an_uncaught_refusal_through_accessor_dispatch_is_a_409,
+    );
 }
 
 // ---- definitions listed by the store, not by this node's registry (restact#549) -------------
@@ -587,25 +638,29 @@ async fn a_failed_materialization_rolls_the_deploy_back() {
 /// A coupled DELETE removes every definition anchored at the object as the STORE lists them. A
 /// definition deployed through another node that this node's registry has not loaded yet (its
 /// notification lost or late) is removed too.
-#[tokio::test]
 async fn a_coupled_delete_removes_a_definition_this_nodes_registry_has_not_loaded() {
     let Some(runner) = have_runner() else { return };
     for b in backends() {
         let n = b.name;
-        let node_b = state(b.store.clone(), Cfg::AUTO, Some(&runner));
-        let node_a = state(b.store.clone(), Cfg::AUTO, Some(&runner));
+        let node_b = state(b.store.clone(), Cfg::STRICT, Some(&runner));
+        let node_a = state(b.store.clone(), Cfg::STRICT, Some(&runner));
         let t = tag();
         let obj = format!("{t}/lag");
         let route = format!("{obj}:act");
+        assert_eq!(
+            put_json(&node_a, "carol", &obj).await.status,
+            StatusCode::CREATED,
+            "[{n}] carol creates the anchor"
+        );
         let r = deploy_js(&node_a, "carol", &format!("verb={route}&kind=action&exec=public"), BOUND_SET).await;
         assert_eq!(r.status, StatusCode::CREATED, "[{n}] deploy on node A: {}", r.text);
         assert!(node_a.store.deployment(&route).expect("deployment").is_some(), "[{n}] the definition is stored");
         // The intercept: node B really has not loaded it (else this passes vacuously).
-        let r = raw(&node_b, "GET", &format!("/v1/{route}/code"), Some(&token("carol")), None, "").await;
+        let r = raw(&node_b, "GET", &format!("/act/{route}/code"), Some(&token("carol")), None, "").await;
         assert_eq!(r.status, StatusCode::NOT_FOUND, "[{n}] node B's registry must lack the definition: {}", r.text);
-        assert!(exists(&node_b, &obj), "[{n}] the anchor object exists (auto-created by the deploy)");
+        assert!(exists(&node_b, &obj), "[{n}] the anchor object exists");
 
-        let r = raw(&node_b, "DELETE", &format!("/v1/{obj}"), Some(&token("carol")), None, "").await;
+        let r = raw(&node_b, "DELETE", &format!("/act/{obj}"), Some(&token("carol")), None, "").await;
         assert!(r.status.is_success(), "[{n}] the owner's delete on node B: {} {}", r.status, r.text);
         assert!(!exists(&node_b, &obj), "[{n}] the object is gone");
         assert!(
@@ -617,31 +672,41 @@ async fn a_coupled_delete_removes_a_definition_this_nodes_registry_has_not_loade
 
 /// The same cascade on one node, where the registry and the store agree: the definition and the
 /// definitions of patterns beneath the object are removed, and a sibling's are not.
-#[tokio::test]
 async fn a_coupled_delete_removes_exactly_the_definitions_anchored_at_the_object() {
     let Some(runner) = have_runner() else { return };
     for b in backends() {
         let n = b.name;
-        let st = state(b.store.clone(), Cfg::AUTO, Some(&runner));
+        let st = state(b.store.clone(), Cfg::STRICT, Some(&runner));
         let t = tag();
         let obj = format!("{t}/one");
         let sib = format!("{t}/onex");
         let routes = [format!("{obj}:act"), format!("{obj}/{{id}}:act"), format!("{sib}:act")];
+        for o in [&obj, &sib] {
+            assert_eq!(put_json(&st, "carol", o).await.status, StatusCode::CREATED, "[{n}] carol creates {o}");
+        }
         for route in &routes {
             let r = deploy_js(&st, "carol", &format!("verb={route}&kind=action&exec=public"), BOUND_SET).await;
             assert_eq!(r.status, StatusCode::CREATED, "[{n}] deploy {route}: {}", r.text);
         }
-        let r = raw(&st, "DELETE", &format!("/v1/{obj}"), Some(&token("carol")), None, "").await;
+        let r = raw(&st, "DELETE", &format!("/act/{obj}"), Some(&token("carol")), None, "").await;
         assert!(r.status.is_success(), "[{n}] delete: {} {}", r.status, r.text);
-        assert!(st.store.deployment(&routes[0]).expect("deployment").is_none(), "[{n}] the bound definition is removed");
-        assert!(st.store.deployment(&routes[1]).expect("deployment").is_none(), "[{n}] the pattern beneath the object is removed");
-        assert!(st.store.deployment(&routes[2]).expect("deployment").is_some(), "[{n}] a sibling object's definition stays");
+        assert!(
+            st.store.deployment(&routes[0]).expect("deployment").is_none(),
+            "[{n}] the bound definition is removed"
+        );
+        assert!(
+            st.store.deployment(&routes[1]).expect("deployment").is_none(),
+            "[{n}] the pattern beneath the object is removed"
+        );
+        assert!(
+            st.store.deployment(&routes[2]).expect("deployment").is_some(),
+            "[{n}] a sibling object's definition stays"
+        );
     }
 }
 
 /// `Store::deployments_anchored_under` on every backend: a route at or beneath the object, a
 /// superset the caller refines by anchor, and never a sibling that merely shares the prefix.
-#[test]
 fn the_store_lists_the_definitions_at_or_beneath_an_object_and_not_a_sibling() {
     for b in backends() {
         let n = b.name;
@@ -666,17 +731,19 @@ fn the_store_lists_the_definitions_at_or_beneath_an_object_and_not_a_sibling() {
             b.store.put_deployment(&rec).expect("put");
         }
         let listed = |p: &str| {
-            let mut v: Vec<String> = b.store.deployments_anchored_under(p).expect("list").into_iter().map(|r| r.route).collect();
+            let mut v: Vec<String> =
+                b.store.deployments_anchored_under(p).expect("list").into_iter().map(|r| r.route).collect();
             v.sort();
             v
         };
         let x = format!("{t}/x");
         // The cascade's refinement: anchored exactly at the object.
         let anchored = |p: &str| -> Vec<String> {
-            let mut v: Vec<String> = crate::registry::anchored_at(b.store.deployments_anchored_under(p).expect("list"), p)
-                .into_iter()
-                .map(|r| r.route)
-                .collect();
+            let mut v: Vec<String> =
+                crate::registry::anchored_at(b.store.deployments_anchored_under(p).expect("list"), p)
+                    .into_iter()
+                    .map(|r| r.route)
+                    .collect();
             v.sort();
             v
         };
@@ -720,9 +787,19 @@ fn the_store_lists_routes_by_prefix_and_verb_on_every_backend() {
             vec![format!("{t}/x:a"), format!("{t}:a"), format!("{t}x:a")],
             "[{n}] prefix + verb, bytewise order"
         );
-        assert_eq!(b.store.deployment_routes(&format!("{t}:"), None).expect("list"), vec![format!("{t}:a")], "[{n}] prefix with the colon, any verb");
-        assert!(b.store.deployment_routes(&format!("{t}\0"), None).expect("list").is_empty(), "[{n}] a NUL lists nothing");
-        assert!(b.store.deployment_routes("", Some("a")).expect("list").is_empty(), "[{n}] an empty prefix lists nothing");
+        assert_eq!(
+            b.store.deployment_routes(&format!("{t}:"), None).expect("list"),
+            vec![format!("{t}:a")],
+            "[{n}] prefix with the colon, any verb"
+        );
+        assert!(
+            b.store.deployment_routes(&format!("{t}\0"), None).expect("list").is_empty(),
+            "[{n}] a NUL lists nothing"
+        );
+        assert!(
+            b.store.deployment_routes("", Some("a")).expect("list").is_empty(),
+            "[{n}] an empty prefix lists nothing"
+        );
         // A prefix made only of U+10FFFF has no upper bound: the range is open-ended, not empty.
         let top = format!("{}{t}", '\u{10FFFF}');
         let top_route = format!("{top}:a");
@@ -731,7 +808,10 @@ fn the_store_lists_routes_by_prefix_and_verb_on_every_backend() {
         }))
         .expect("record");
         b.store.put_deployment(&rec).expect("put");
-        assert!(b.store.deployment_routes("\u{10FFFF}", Some("a")).expect("list").contains(&top_route), "[{n}] a U+10FFFF-only prefix lists its routes");
+        assert!(
+            b.store.deployment_routes("\u{10FFFF}", Some("a")).expect("list").contains(&top_route),
+            "[{n}] a U+10FFFF-only prefix lists its routes"
+        );
         b.store.delete_deployment(&top_route).expect("cleanup");
         for r in &routes {
             b.store.delete_deployment(r).expect("cleanup");
@@ -739,10 +819,17 @@ fn the_store_lists_routes_by_prefix_and_verb_on_every_backend() {
     }
 }
 
+#[test]
+fn ancestor_claim_renders_lists_routes_cases() {
+    crate::tests::test_support::run_cases!(
+        ancestor_claim_renders_409_in_the_status_table,
+        the_store_lists_the_definitions_at_or_beneath_an_object_and_not_a_sibling,
+    );
+}
+
 /// The registrants whose lifecycle hooks a process-isolation worker may charge come from the same
 /// source as the hooks the worker loads, the store: a hook a peer stored and this node's registry
 /// has not loaded yet still names its registrant. A non-hook verb's owner does not.
-#[test]
 fn the_hook_registrants_include_a_hook_this_nodes_registry_has_not_loaded() {
     for b in backends() {
         let n = b.name;
@@ -771,13 +858,16 @@ fn the_hook_registrants_include_a_hook_this_nodes_registry_has_not_loaded() {
 /// The cascade removes only what is anchored at the deleted object. Definitions anchored at a
 /// different object beneath it (`X/lit`) stay, and a foreign owner's definition there does not
 /// refuse the delete.
-#[tokio::test]
 async fn a_coupled_delete_keeps_the_definitions_anchored_at_other_objects_beneath_it() {
     let Some(runner) = have_runner() else { return };
     for b in backends() {
         let n = b.name;
-        let node = state(b.store.clone(), Cfg::AUTO, Some(&runner));
-        let before = state(b.store.clone(), Cfg { binding: ObjectBinding::Implicit, inheritance: false, atomic: false, auth: true }, Some(&runner));
+        let node = state(b.store.clone(), Cfg::STRICT, Some(&runner));
+        let before = state(
+            b.store.clone(),
+            Cfg { binding: ObjectBinding::Implicit, inheritance: false, atomic: false, auth: true },
+            Some(&runner),
+        );
         let t = tag();
         let obj = format!("{t}/tree");
         let own = format!("{obj}:act");
@@ -789,25 +879,44 @@ async fn a_coupled_delete_keeps_the_definitions_anchored_at_other_objects_beneat
             assert_eq!(r.status, StatusCode::CREATED, "[{n}] dave's deploy {route}: {}", r.text);
         }
         seed(&before, &obj, Some("carol"));
-        let r = raw(&node, "DELETE", &format!("/v1/{obj}"), Some(&token("carol")), None, "").await;
+        let r = raw(&node, "DELETE", &format!("/act/{obj}"), Some(&token("carol")), None, "").await;
         assert!(r.status.is_success(), "[{n}] carol may delete her object; dave's verbs at X/lit are not hers to remove and not hers to be refused over: {} {}", r.status, r.text);
-        assert!(node.store.deployment(&own).expect("deployment").is_none(), "[{n}] the definition anchored at the object is removed");
+        assert!(
+            node.store.deployment(&own).expect("deployment").is_none(),
+            "[{n}] the definition anchored at the object is removed"
+        );
         for route in &others {
-            assert!(node.store.deployment(route).expect("deployment").is_some(), "[{n}] {route} is anchored at another object and stays");
+            assert!(
+                node.store.deployment(route).expect("deployment").is_some(),
+                "[{n}] {route} is anchored at another object and stays"
+            );
         }
     }
+}
+
+#[test]
+fn a_coupled_delete_removes_exactly_keeps_cases() {
+    crate::tests::test_support::run_isolated_async_cases!(
+        unpaused;
+        a_coupled_delete_removes_a_definition_this_nodes_registry_has_not_loaded,
+        a_coupled_delete_removes_exactly_the_definitions_anchored_at_the_object,
+        a_coupled_delete_keeps_the_definitions_anchored_at_other_objects_beneath_it,
+    );
 }
 
 /// Negative: the store-side listing does not widen what a DELETE may remove. A definition anchored
 /// at the object that the caller may not write still refuses the whole delete, whether or not this
 /// node's registry had loaded it.
-#[tokio::test]
 async fn a_coupled_delete_still_refuses_an_unloaded_definition_the_caller_may_not_remove() {
     let Some(runner) = have_runner() else { return };
     for b in backends() {
         let n = b.name;
-        let node_b = state(b.store.clone(), Cfg::AUTO, Some(&runner));
-        let before = state(b.store.clone(), Cfg { binding: ObjectBinding::Implicit, inheritance: false, atomic: false, auth: true }, Some(&runner));
+        let node_b = state(b.store.clone(), Cfg::STRICT, Some(&runner));
+        let before = state(
+            b.store.clone(),
+            Cfg { binding: ObjectBinding::Implicit, inheritance: false, atomic: false, auth: true },
+            Some(&runner),
+        );
         let t = tag();
         let obj = format!("{t}/own");
         // Dave's pattern definition predates the coupled mode: its anchor was never created. Carol's
@@ -816,10 +925,15 @@ async fn a_coupled_delete_still_refuses_an_unloaded_definition_the_caller_may_no
         let r = deploy_js(&before, "dave", &format!("verb={route}&kind=action&exec=public"), BOUND_SET).await;
         assert_eq!(r.status, StatusCode::CREATED, "[{n}] dave's deploy: {}", r.text);
         seed(&before, &obj, Some("carol"));
-        let r = raw(&node_b, "GET", &format!("/v1/{t}/own/7:act/code"), Some(&token("dave")), None, "").await;
+        let r = raw(&node_b, "GET", &format!("/act/{t}/own/7:act/code"), Some(&token("dave")), None, "").await;
         assert_eq!(r.status, StatusCode::NOT_FOUND, "[{n}] node B's registry must lack the definition: {}", r.text);
-        let r = raw(&node_b, "DELETE", &format!("/v1/{obj}"), Some(&token("carol")), None, "").await;
-        assert_eq!(r.status, StatusCode::FORBIDDEN, "[{n}] carol may not remove dave's verb, so the delete is refused: {}", r.text);
+        let r = raw(&node_b, "DELETE", &format!("/act/{obj}"), Some(&token("carol")), None, "").await;
+        assert_eq!(
+            r.status,
+            StatusCode::FORBIDDEN,
+            "[{n}] carol may not remove dave's verb, so the delete is refused: {}",
+            r.text
+        );
         assert!(exists(&node_b, &obj), "[{n}] the object stays");
         assert!(node_b.store.deployment(&route).expect("deployment").is_some(), "[{n}] and so does dave's definition");
     }
@@ -827,7 +941,6 @@ async fn a_coupled_delete_still_refuses_an_unloaded_definition_the_caller_may_no
 
 /// The ancestor-creation check reads definitions from the store too: a foreign orphan definition
 /// that this node's registry has not loaded still refuses the creation of its anchor.
-#[tokio::test]
 async fn the_creation_guard_sees_a_definition_this_nodes_registry_has_not_loaded() {
     let Some(runner) = have_runner() else { return };
     for b in backends() {
@@ -835,23 +948,30 @@ async fn the_creation_guard_sees_a_definition_this_nodes_registry_has_not_loaded
         let t = tag();
         let x = format!("{t}/lagp");
         let node_b = state(b.store.clone(), Cfg::STRICT, Some(&runner));
-        let before = state(b.store.clone(), Cfg { binding: ObjectBinding::Implicit, inheritance: false, atomic: false, auth: true }, Some(&runner));
+        let before = state(
+            b.store.clone(),
+            Cfg { binding: ObjectBinding::Implicit, inheritance: false, atomic: false, auth: true },
+            Some(&runner),
+        );
         let route = format!("{x}/{{id}}:v");
         let r = deploy_js(&before, "alice", &format!("verb={route}&kind=action&exec=public"), BOUND_SET).await;
         assert_eq!(r.status, StatusCode::CREATED, "[{n}] {}", r.text);
         assert!(!exists(&before, &x), "[{n}] the fixture is an orphan: its anchor is absent");
-        let r = raw(&node_b, "GET", &format!("/v1/{x}/7:v/code"), Some(&token("alice")), None, "").await;
+        let r = raw(&node_b, "GET", &format!("/act/{x}/7:v/code"), Some(&token("alice")), None, "").await;
         assert_eq!(r.status, StatusCode::NOT_FOUND, "[{n}] node B's registry must lack the definition: {}", r.text);
         let r = put_json(&node_b, "bob", &x).await;
         assert_claim(&r, &x, &format!("[{n}] bob creates the anchor of a definition node B has not loaded"));
         assert!(!exists(&node_b, &x), "[{n}] nothing stored");
-        assert_eq!(put_json(&node_b, "alice", &x).await.status, StatusCode::CREATED, "[{n}] control: the definition's owner may create it");
+        assert_eq!(
+            put_json(&node_b, "alice", &x).await.status,
+            StatusCode::CREATED,
+            "[{n}] control: the definition's owner may create it"
+        );
     }
 }
 
-// ---- definitions (coupled modes only) -------------------------------------------------------
+// ---- definitions (strict binding only) -------------------------------------------------------
 
-#[tokio::test]
 async fn a_foreign_orphan_definition_below_the_object_refuses_its_creation() {
     let Some(runner) = have_runner() else { return };
     for b in backends() {
@@ -859,7 +979,11 @@ async fn a_foreign_orphan_definition_below_the_object_refuses_its_creation() {
         let t = tag();
         let x = format!("{t}/p");
         // Alice's pattern definition predates the coupled mode: its anchor object was never created.
-        let before = state(b.store.clone(), Cfg { binding: ObjectBinding::Implicit, inheritance: false, atomic: false, auth: true }, Some(&runner));
+        let before = state(
+            b.store.clone(),
+            Cfg { binding: ObjectBinding::Implicit, inheritance: false, atomic: false, auth: true },
+            Some(&runner),
+        );
         let y = format!("{t}/q");
         for route in [format!("{x}/{{id}}:v"), format!("{y}/deep/{{id}}:v")] {
             let r = deploy_js(&before, "alice", &format!("verb={route}&kind=action&exec=public"), BOUND_SET).await;
@@ -871,14 +995,27 @@ async fn a_foreign_orphan_definition_below_the_object_refuses_its_creation() {
         let r = put_json(&st, "bob", &x).await;
         assert_claim(&r, &x, &format!("[{n}] bob creates the anchor of alice's definition"));
         assert!(!exists(&st, &x), "[{n}] nothing stored");
-        assert_eq!(put_json(&st, "alice", &x).await.status, StatusCode::CREATED, "[{n}] the definition's owner may create its anchor");
+        assert_eq!(
+            put_json(&st, "alice", &x).await.status,
+            StatusCode::CREATED,
+            "[{n}] the definition's owner may create its anchor"
+        );
         // The same holds for a definition anchored deeper below X.
         let r = put_json(&st, "bob", &y).await;
         assert_claim(&r, &y, &format!("[{n}] bob creates above a deeper orphan"));
     }
 }
 
-#[tokio::test]
+#[test]
+fn a_coupled_delete_guard_orphan_cases() {
+    crate::tests::test_support::run_isolated_async_cases!(
+        unpaused;
+        a_coupled_delete_still_refuses_an_unloaded_definition_the_caller_may_not_remove,
+        the_creation_guard_sees_a_definition_this_nodes_registry_has_not_loaded,
+        a_foreign_orphan_definition_below_the_object_refuses_its_creation,
+    );
+}
+
 async fn under_implicit_binding_a_foreign_pattern_does_not_refuse_creation() {
     let Some(runner) = have_runner() else { return };
     for b in backends() {
@@ -896,7 +1033,6 @@ async fn under_implicit_binding_a_foreign_pattern_does_not_refuse_creation() {
 
 // ---- the operator exemption -----------------------------------------------------------------
 
-#[tokio::test]
 async fn the_operator_exemption_needs_the_request_signal_and_a_direct_request() {
     let Some(runner) = have_runner() else { return };
     for cfg in [Cfg::INHERIT, Cfg::STRICT] {
@@ -906,7 +1042,7 @@ async fn the_operator_exemption_needs_the_request_signal_and_a_direct_request() 
             let t = tag();
             let hdr = [SIGNAL];
             let body = r#"{"k":"v"}"#;
-            let mk = |x: &str| format!("/v1/{x}");
+            let mk = |x: &str| format!("/act/{x}");
             for x in ["x1", "x2", "x3", "x4", "x5"] {
                 seed(&st, &format!("{t}/{x}/c"), Some("alice"));
             }
@@ -914,7 +1050,16 @@ async fn the_operator_exemption_needs_the_request_signal_and_a_direct_request() 
             let x = format!("{t}/x1");
             let r = call(&st, "PUT", &mk(&x), Some("op"), &[], Some("application/json"), body).await;
             assert_claim(&r, &x, &format!("[{n}] the operator without the signal"));
-            let r = call(&st, "PUT", &mk(&x), Some("op"), &[("X-Restact-Operator-Exempt", "yes")], Some("application/json"), body).await;
+            let r = call(
+                &st,
+                "PUT",
+                &mk(&x),
+                Some("op"),
+                &[("X-Restact-Operator-Exempt", "yes")],
+                Some("application/json"),
+                body,
+            )
+            .await;
             assert_claim(&r, &x, &format!("[{n}] the operator with another value"));
             // Not the operator: the signal alone exempts nobody.
             let r = call(&st, "PUT", &mk(&x), Some("bob"), &hdr, Some("application/json"), body).await;
@@ -923,7 +1068,11 @@ async fn the_operator_exemption_needs_the_request_signal_and_a_direct_request() 
             // The operator, on a direct request, with the signal: admitted, owned by the operator.
             let r = call(&st, "PUT", &mk(&x), Some("op"), &hdr, Some("application/json"), body).await;
             assert_eq!(r.status, StatusCode::CREATED, "[{n}] the operator with the signal: {}", r.text);
-            assert_eq!(owner_of(&st, &x).as_deref(), Some("op"), "[{n}] the exempt create is the operator's own object");
+            assert_eq!(
+                owner_of(&st, &x).as_deref(),
+                Some("op"),
+                "[{n}] the exempt create is the operator's own object"
+            );
             // The blob site honours the same rule.
             let xb = format!("{t}/x2");
             let r = call(&st, "PUT", &mk(&xb), Some("op"), &[], Some("application/octet-stream"), "raw").await;
@@ -935,7 +1084,8 @@ async fn the_operator_exemption_needs_the_request_signal_and_a_direct_request() 
             let v = tag();
             if cfg.binding.is_coupled() {
                 // Strict needs the anchor object first.
-                let r = deploy_js(&st, "alice", &format!("verb={v}/{{id}}:mk&kind=action&exec=public"), BOUND_SET).await;
+                let r =
+                    deploy_js(&st, "alice", &format!("verb={v}/{{id}}:mk&kind=action&exec=public"), BOUND_SET).await;
                 assert_eq!(r.status, StatusCode::CONFLICT, "pre-deploy: anchor absent under strict: {}", r.text);
                 assert_eq!(put_json(&st, "alice", &v).await.status, StatusCode::CREATED);
             }
@@ -953,7 +1103,6 @@ async fn the_operator_exemption_needs_the_request_signal_and_a_direct_request() 
 // ---- accessor-bound and orphan paths --------------------------------------------------------
 
 /// An operator write that accessor dispatch turns into a verb call gets no exemption.
-#[tokio::test]
 async fn an_operator_write_dispatched_to_an_accessor_is_not_exempt() {
     let Some(runner) = have_runner() else { return };
     for b in backends() {
@@ -965,9 +1114,21 @@ async fn an_operator_write_dispatched_to_an_accessor_is_not_exempt() {
         assert_eq!(r.status, StatusCode::CREATED, "{}", r.text);
         let x = format!("{t}/5");
         seed(&st, &format!("{x}/c"), Some("alice"));
-        let r = call(&st, "PATCH", &format!("/v1/{x}"), Some("op"), &[SIGNAL], Some("application/json"), r#"{"k":"v"}"#).await;
+        let r =
+            call(&st, "PATCH", &format!("/act/{x}"), Some("op"), &[SIGNAL], Some("application/json"), r#"{"k":"v"}"#)
+                .await;
         assert_claim(&r, &x, &format!("[{n}] an operator PATCH that dispatches to :set"));
     }
+}
+
+#[test]
+fn under_implicit_binding_exemption_write_cases() {
+    crate::tests::test_support::run_isolated_async_cases!(
+        unpaused;
+        under_implicit_binding_a_foreign_pattern_does_not_refuse_creation,
+        the_operator_exemption_needs_the_request_signal_and_a_direct_request,
+        an_operator_write_dispatched_to_an_accessor_is_not_exempt,
+    );
 }
 
 // ---- the operator signal's edge decision and the bootstrap degrade ---------------------------
@@ -978,7 +1139,6 @@ fn principal_of(sub: &str) -> crate::auth::Principal {
 
 /// The exemption is decided once at the edge, and only a direct, unscoped, undelegated request by an
 /// operator carrying the exact signal gets it.
-#[test]
 fn the_edge_decision_exempts_only_a_direct_unscoped_operator_request_with_the_signal() {
     use crate::ancestry_guard::{operator_origin, CreateOrigin};
     let st = state(Arc::new(crate::store::MemStore::new()), Cfg::STRICT, None);
@@ -1009,13 +1169,13 @@ fn the_edge_decision_exempts_only_a_direct_unscoped_operator_request_with_the_si
 }
 
 /// A guard refusal while bootstrapping a backing object prints a boot `warning:` and boot goes on.
-#[test]
 fn bootstrap_degrades_with_a_warning_when_the_guard_refuses_a_backing_object() {
     let layer = crate::telemetry::test_capture::CaptureLayer::new();
-    let _g = tracing::subscriber::set_default(
-        tracing_subscriber::layer::SubscriberExt::with(tracing_subscriber::registry(), layer.clone()),
-    );
-    let st = state(Arc::new(crate::store::MemStore::new()), Cfg::AUTO, None);
+    let _g = tracing::subscriber::set_default(tracing_subscriber::layer::SubscriberExt::with(
+        tracing_subscriber::registry(),
+        layer.clone(),
+    ));
+    let st = state(Arc::new(crate::store::MemStore::new()), Cfg::STRICT, None);
     let t = tag();
     seed(&st, &format!("{t}/bk/child"), Some("alice"));
     crate::bootstrap::ensure_backing_object(&st, &format!("{t}/bk:act"));
@@ -1027,16 +1187,28 @@ fn bootstrap_degrades_with_a_warning_when_the_guard_refuses_a_backing_object() {
     );
 }
 
+#[test]
+fn the_hook_registrants_decision_warning_cases() {
+    crate::tests::test_support::run_cases!(
+        the_hook_registrants_include_a_hook_this_nodes_registry_has_not_loaded,
+        the_edge_decision_exempts_only_a_direct_unscoped_operator_request_with_the_signal,
+        bootstrap_degrades_with_a_warning_when_the_guard_refuses_a_backing_object,
+    );
+}
+
 // ---- the signal is honoured only on a direct, full-authority request (HTTP wiring) ------------
 
 async fn put_with_bearer(st: &Arc<AppState>, bearer: &str, path: &str) -> R {
     let b = Request::builder()
         .method("PUT")
-        .uri(format!("/v1/{path}"))
+        .uri(format!("/act/{path}"))
         .header(header::AUTHORIZATION, format!("Bearer {bearer}"))
         .header(header::CONTENT_TYPE, "application/json")
         .header(SIGNAL.0, SIGNAL.1);
-    let resp = crate::grants::test_router(st).oneshot(b.body(Body::from(r#"{"k":"v"}"#)).expect("request")).await.expect("response");
+    let resp = crate::grants::test_router(st)
+        .oneshot(b.body(Body::from(r#"{"k":"v"}"#)).expect("request"))
+        .await
+        .expect("response");
     let status = resp.status();
     let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX).await.expect("body");
     let text = String::from_utf8_lossy(&bytes).to_string();
@@ -1062,7 +1234,6 @@ fn delegated_op_token(st: &Arc<AppState>, op: &str, actor: &str) -> Option<Strin
 
 /// A delegated token and a path-scoped sub-token naming an operator get no exemption even with
 /// the signal: the refusal is the same as for anyone.
-#[tokio::test]
 async fn a_delegated_or_sub_scoped_operator_gets_no_exemption_even_with_the_signal() {
     for cfg in [Cfg::INHERIT, Cfg::STRICT] {
         for b in backends() {
@@ -1076,7 +1247,12 @@ async fn a_delegated_or_sub_scoped_operator_gets_no_exemption_even_with_the_sign
             assert_eq!(r.status, StatusCode::CREATED, "[{n}] control: no foreign descendant: {}", r.text);
             seed(&st, &format!("{t}/e/c"), Some("alice"));
             let r = put_with_bearer(&st, &token("op"), &format!("{t}/e")).await;
-            assert_eq!(r.status, StatusCode::CREATED, "[{n}] control: the operator with the signal is exempt: {}", r.text);
+            assert_eq!(
+                r.status,
+                StatusCode::CREATED,
+                "[{n}] control: the operator with the signal is exempt: {}",
+                r.text
+            );
 
             if let Some(dt) = delegated_op_token(&st, "op", "bob") {
                 let x = format!("{t}/d");
@@ -1084,10 +1260,18 @@ async fn a_delegated_or_sub_scoped_operator_gets_no_exemption_even_with_the_sign
                 assert_claim(&r, &x, &format!("[{n}] a delegated operator token with the signal"));
                 assert!(!exists(&st, &x), "[{n}] nothing stored");
             }
-            let sub = crate::tests::grants_tests::token_with("op", serde_json::json!({"aud": "restact-subtoken", "prefix": t}));
+            let sub = crate::tests::grants_tests::token_with(
+                "op",
+                serde_json::json!({"aud": "restact-subtoken", "prefix": t}),
+            );
             let x = format!("{t}/s");
             let r = put_with_bearer(&st, &sub, &x).await;
-            assert!(!r.status.is_success(), "[{n}] a sub-scoped operator token with the signal: {} {}", r.status, r.text);
+            assert!(
+                !r.status.is_success(),
+                "[{n}] a sub-scoped operator token with the signal: {} {}",
+                r.status,
+                r.text
+            );
             assert!(!exists(&st, &x), "[{n}] nothing stored");
         }
     }
@@ -1095,7 +1279,6 @@ async fn a_delegated_or_sub_scoped_operator_gets_no_exemption_even_with_the_sign
 
 /// An operator's exempt direct create fires its `onCreate` hook; the hook's own create above a
 /// foreign descendant is refused: the hook is a verb frame and carries no exemption.
-#[tokio::test]
 async fn a_hook_fired_by_an_exempt_create_is_not_itself_exempt() {
     let Some(runner) = have_runner() else { return };
     for b in backends() {
@@ -1112,7 +1295,8 @@ async fn a_hook_fired_by_an_exempt_create_is_not_itself_exempt() {
         // The operator's own create is exempt (alice owns something below it).
         let x = format!("{t}/x");
         seed(&st, &format!("{x}/c"), Some("alice"));
-        let r = call(&st, "PUT", &format!("/v1/{x}"), Some("op"), &[SIGNAL], Some("application/json"), r#"{"k":"v"}"#).await;
+        let r = call(&st, "PUT", &format!("/act/{x}"), Some("op"), &[SIGNAL], Some("application/json"), r#"{"k":"v"}"#)
+            .await;
         assert_eq!(r.status, StatusCode::CREATED, "[{n}] the exempt create: {}", r.text);
         let mut seen = String::new();
         for _ in 0..100 {
@@ -1131,7 +1315,10 @@ async fn a_hook_fired_by_an_exempt_create_is_not_itself_exempt() {
 
 fn capture_lines() -> (crate::telemetry::test_capture::CaptureLayer, tracing::subscriber::DefaultGuard) {
     let layer = crate::telemetry::test_capture::CaptureLayer::new();
-    let g = tracing::subscriber::set_default(tracing_subscriber::layer::SubscriberExt::with(tracing_subscriber::registry(), layer.clone()));
+    let g = tracing::subscriber::set_default(tracing_subscriber::layer::SubscriberExt::with(
+        tracing_subscriber::registry(),
+        layer.clone(),
+    ));
     (layer, g)
 }
 
@@ -1145,55 +1332,79 @@ fn claim_lines(layer: &crate::telemetry::test_capture::CaptureLayer) -> Vec<Stri
 }
 
 /// A walk that reaches its check limit refuses, and the operator line says so.
-#[test]
 fn the_check_limit_refusal_logs_the_bound() {
     for b in backends() {
         let n = b.name;
         let fs = crate::tests::fault_store_tests::FaultStore::new(b.store.clone());
-        let st = state(fs.clone(), Cfg::AUTO, None);
+        let st = state(fs.clone(), Cfg::STRICT, None);
         let t = tag();
         fs.force_probe_bound();
         let (layer, _g) = capture_lines();
         crate::bootstrap::ensure_backing_object(&st, &format!("{t}/bk:act"));
         assert!(!exists(&st, &format!("{t}/bk")), "[{n}] the refused backing object was not created");
         let lines = claim_lines(&layer);
-        assert!(lines.iter().any(|m| m.contains("check limit reached") && m.contains(&format!("{t}/bk"))), "[{n}] {lines:?}");
+        assert!(
+            lines.iter().any(|m| m.contains("check limit reached") && m.contains(&format!("{t}/bk"))),
+            "[{n}] {lines:?}"
+        );
     }
 }
 
 /// An ownerless descendant is foreign, and the line says the owner is `(none)`.
-#[test]
 fn an_ownerless_descendant_logs_none_as_its_owner() {
     for b in backends() {
         let n = b.name;
-        let st = state(b.store.clone(), Cfg::AUTO, None);
+        let st = state(b.store.clone(), Cfg::STRICT, None);
         let t = tag();
         seed(&st, &format!("{t}/bk/child"), None);
         let (layer, _g) = capture_lines();
         crate::bootstrap::ensure_backing_object(&st, &format!("{t}/bk:act"));
         let lines = claim_lines(&layer);
         assert!(
-            lines.iter().any(|m| m.contains("first foreign object") && m.contains(&format!("{t}/bk/child")) && m.contains("owned by (none)")),
+            lines.iter().any(|m| m.contains("first foreign object")
+                && m.contains(&format!("{t}/bk/child"))
+                && m.contains("owned by (none)")),
             "[{n}] {lines:?}"
         );
     }
 }
 
+#[test]
+fn the_check_limit_descendant_cases() {
+    crate::tests::test_support::run_cases!(
+        the_check_limit_refusal_logs_the_bound,
+        an_ownerless_descendant_logs_none_as_its_owner,
+    );
+}
+
 /// A foreign definition refuses, and the line names the `definition` kind.
-#[tokio::test]
 async fn a_foreign_definition_logs_the_definition_kind() {
     let Some(runner) = have_runner() else { return };
     for b in backends() {
         let n = b.name;
         let t = tag();
         let x = format!("{t}/p");
-        let before = state(b.store.clone(), Cfg { binding: ObjectBinding::Implicit, inheritance: false, atomic: false, auth: true }, Some(&runner));
+        let before = state(
+            b.store.clone(),
+            Cfg { binding: ObjectBinding::Implicit, inheritance: false, atomic: false, auth: true },
+            Some(&runner),
+        );
         let r = deploy_js(&before, "alice", &format!("verb={x}/{{id}}:v&kind=action&exec=public"), BOUND_SET).await;
         assert_eq!(r.status, StatusCode::CREATED, "[{n}] {}", r.text);
-        let st = state(b.store.clone(), Cfg::AUTO, Some(&runner));
+        let st = state(b.store.clone(), Cfg::STRICT, Some(&runner));
         let (layer, _g) = capture_lines();
         crate::bootstrap::ensure_backing_object(&st, &format!("{x}:act"));
         let lines = claim_lines(&layer);
         assert!(lines.iter().any(|m| m.contains("first foreign definition")), "[{n}] {lines:?}");
     }
+}
+
+#[test]
+fn a_delegated_scoped_fired_definition_cases() {
+    crate::tests::test_support::run_isolated_async_cases!(
+        unpaused;
+        a_delegated_or_sub_scoped_operator_gets_no_exemption_even_with_the_signal,
+        a_hook_fired_by_an_exempt_create_is_not_itself_exempt,
+        a_foreign_definition_logs_the_definition_kind,
+    );
 }

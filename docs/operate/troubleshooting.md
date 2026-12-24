@@ -63,7 +63,7 @@ The directory is not writable by the server's user, or its `store/deployments.js
 
 ### The data directory has the old layout
 
-The host (or an offline command such as `restactd audit`, `checkpoint` or `restore`) exits on a data directory whose top level holds `format.json`, `deployments.json`, `objects.json`, `state/` or `blobs/`. The filesystem store keeps its files in `<data-dir>/store/` (format `restact-fsstore/2`), and nothing migrates a directory written by an older release. The host exits 1 and the offline commands exit 2, before they change anything.
+The host (or an offline command such as `restactd audit`, `checkpoint` or `restore`) exits on a data directory whose top level holds `format.json`, `deployments.json`, `objects.json`, `state/` or `blobs/`. The filesystem store keeps its files in `<data-dir>/store/` (format `restact-fsstore/3`), and nothing migrates a directory written by an older release. A `store/` with an older format stamp is refused too. The host exits 1 and the offline commands exit 2, before they change anything.
 
 Start the host on a new, empty data directory, or restore a snapshot written by this release with `restactd restore --from <snapshot>`. A snapshot of the older format is refused. If the message says the directory is the store directory, point `RESTACT_DATA_DIR` at its parent. See [Filesystem](storage.md#filesystem).
 
@@ -123,7 +123,31 @@ A `RESTACT_IDENTITY_DISCLOSE_REAL` that is not a boolean, or a `RESTACT_IDENTITY
 Error: refusing to boot: could not read the deployments from the store: <error>
 ```
 
-The host could not list its deployed verbs. Serving from an empty list would apply none of their property declarations, so a property declared private would read as public, and the host exits instead. Fix the store (the PostgreSQL connection, or the data directory's permissions and disk) and start again. Under `RESTACT_ISOLATION=process`, a worker that cannot list them cannot be refused at startup, so it answers every request `503` with `Retry-After: 1` until the store reads again. `restactd audit` exits 1 for the same reason instead of auditing an empty registry.
+The host could not list its deployed verbs. Serving from an empty list would apply none of their property declarations, so a property declared private would read as public, and the host exits instead. Fix the store (the PostgreSQL connection, or the data directory's permissions and disk) and start again. Under `RESTACT_ISOLATION=process`, a worker that cannot list them cannot be refused at startup, so it answers every request `503` with `Retry-After: 1` and the detail "the list of deployed verbs could not be read; retry" until the store reads again. `restactd audit` exits 1 for the same reason instead of auditing an empty registry.
+
+### A stored verb record has an unknown `kind`
+
+```text
+fatal: cannot open RESTACT_DATA_DIR=/data: deployments manifest at /data/store/deployments.json is corrupt (Data error at line 1 column 214: a verb record's kind is neither 'function' nor 'action'; the restact.guest.wasm log line names the record); refusing to load — set that record's kind to 'function' or 'action', or restore deployments from a backup
+```
+
+On PostgreSQL the identity key check is the first to read the records, so it reports the refusal:
+
+```text
+fatal: identity key: invalid deployments record: a verb record's kind is neither 'function' nor 'action'; the restact.guest.wasm log line names the record
+```
+
+The server never writes such a record, so the store was changed outside it. The record is refused whole: it is not run, rewritten or removed. The error holds no stored text. A `WARN` line on the log target `restact.guest.wasm` gives the route, the field and the value, escaped and cut short if long:
+
+```text
+refused a deployment record: route 'notes/{id}:summarize', field kind, value 'actoin'
+```
+
+The default log filter shows it. If `RESTACT_LOG` hides that target, add `restact.guest.wasm=warn` and start again. `restactd checkpoint`, `restore`, `reown`, `audit` and `identity-key` print the line on stderr.
+
+Find the record by its route and set the field to `function` or `action`: in `<data-dir>/store/deployments.json` with the server stopped, or in the `record` column of the PostgreSQL `deployments` table. A field such as `history[0].kind` is an earlier version kept in the same record. Or restore from a backup.
+
+A server already running on PostgreSQL does not stop: each reconcile logs that it could not read the store, and keeps the verbs it holds until the row is fixed. Under `RESTACT_ISOLATION=process` each call's worker reads the records itself, so calls answer `503` until then.
 
 ### Refuses to start over an authentication setting
 
@@ -132,7 +156,8 @@ A set-but-unusable authentication setting stops the host before it serves, and t
 - Only some of `RESTACT_OIDC_ISSUER`, `RESTACT_OIDC_JWKS_URL` and `RESTACT_OIDC_AUDIENCE` are set, or any `RESTACT_OIDC_*` variable is set while one of the three is missing or blank. OIDC errors start with `fatal: OIDC configuration:`.
 - `RESTACT_OIDC_JWKS_URL` is a remote `http://` URL or does not parse, `RESTACT_OIDC_JWKS_TTL_SECS` is not a whole number, or `RESTACT_OIDC_JWT_HEADER` is not a valid header name.
 - `RESTACT_JWT_SECRET` or `RESTACT_TRUSTED_IDENTITY_HEADER` is set but empty or blank.
-- `RESTACT_JWT_SECRET` is shorter than 32 bytes. The message reads `RESTACT_JWT_SECRET is too short`. Generate a secret with `openssl rand -base64 32`.
+- `RESTACT_JWT_SECRET` is shorter than 32 bytes. The message reads `RESTACT_JWT_SECRET is too short`. Generate a secret with `openssl rand -base64 48`.
+- `RESTACT_JWT_SECRET` is `replace-with-at-least-32-random-bytes`, the example value from the docs, which anyone can read. The message reads `RESTACT_JWT_SECRET is a published example value`. `restactd token mint` refuses it too. Generate a secret with `openssl rand -base64 48`.
 - `RESTACT_TRUSTED_ROLES_HEADER`, `RESTACT_TRUSTED_SCOPES_HEADER` or `RESTACT_TRUSTED_GROUPS_HEADER` is set without `RESTACT_TRUSTED_IDENTITY_HEADER`.
 - Any of these variables holds a value that is not valid UTF-8.
 
@@ -158,7 +183,7 @@ Use the `restactd-full` download or the `-full` image, build with `--features po
 
 ### Compile ceiling boot refusals
 
-The host re-runs its own binary twice at boot to check that the compile memory ceiling holds, and prints one `compile ceiling:` line with the limits. Two refusals:
+The host re-runs its own binary twice at boot to check that the compile memory ceiling holds, and prints one `compile ceiling:` line with the limits. Three refusals:
 
 ```text
 fatal: compile memory ceiling check failed (not enforced): this kernel does not apply RLIMIT_DATA to the compile child's allocations; set RESTACT_COMPILE_ALLOW_UNENFORCED=1 to boot anyway, at the cost that one compile can then use all of this host's memory
@@ -171,6 +196,12 @@ fatal: compile child probe failed (fingerprint): ... RESTACT_COMPILE_ALLOW_UNENF
 ```
 
 The binary cannot be re-executed as its compile child, or the child's engine differs from the host's. The override never covers these two; run the binary the host was built as.
+
+```text
+fatal: compile child probe failed (broken probe): ... RESTACT_COMPILE_ALLOW_UNENFORCED does not cover this check
+```
+
+A probe allocation did not grow the child's data segment, the probe's second thread never started, or the child could not read its own `VmData` from `/proc/self/status`, so the probe's answer proves nothing about the ceiling. The refusal names which one. A spawn error (`os error 11` is a thread or process limit, or a thread stack the kernel refused to map) or an unreadable `/proc` is the platform's; an allocation that did not grow means the binary's probe is broken. The override never covers any of them; fix the platform, or report the build that produced the binary.
 
 With `RESTACT_ISOLATION=process`, `RESTACT_COMPILE_CACHE_DIR=off` (or no usable cache root) also refuses boot, because the host serves every component a worker asks for from the cache, compiling it on a miss. A cache directory under the store, under any other path a worker may read, or holding one (the store, a TLS or password file), refuses boot too, unless `RESTACT_WORKER_CONFINEMENT=off`.
 
@@ -230,7 +261,7 @@ The same configuration with `RESTACT_WEBHOOK_VERIFICATION` set to on is refused,
 
 ### Refuses to start over a connection setting
 
-`RESTACT_MAX_CONNECTIONS`, `RESTACT_HEADER_READ_TIMEOUT_MS` and `RESTACT_SEND_TIMEOUT_MS` refuse boot on a value that is not a whole number or `off`, and the two timeouts refuse a value under 1000 (a milliseconds mistake) or over 86400000 (24 hours). `RESTACT_PROBE_BIND` refuses a non-loopback address, a host name, port 0, the port of `RESTACT_BIND`, and an address it cannot bind. Each message names the variable and the value. Fix the value, or set `off` to remove the limit (`RESTACT_PROBE_BIND=off` turns the probe listener off). In the image the probe listener takes port 8081, so a `--network host` run or a `RESTACT_BIND` on that port needs `RESTACT_PROBE_BIND=off` or another port.
+`RESTACT_MAX_CONNECTIONS`, `RESTACT_MAX_CONNECTIONS_PER_SOURCE`, `RESTACT_HEADER_READ_TIMEOUT_MS` and `RESTACT_SEND_TIMEOUT_MS` refuse boot on a value that is not a whole number or `off` (the per-source share also refuses a value above `RESTACT_MAX_CONNECTIONS`), and the two timeouts refuse a value under 1000 (a milliseconds mistake) or over 86400000 (24 hours). `RESTACT_PROBE_BIND` refuses a non-loopback address, a host name, port 0, the port of `RESTACT_BIND`, and an address it cannot bind. Each message names the variable and the value. Fix the value, or set `off` to remove the limit (`RESTACT_PROBE_BIND=off` turns the probe listener off). In the image the probe listener takes port 8081, so a `--network host` run or a `RESTACT_BIND` on that port needs `RESTACT_PROBE_BIND=off` or another port.
 
 ### Export is configured but nothing arrives
 
@@ -246,7 +277,7 @@ The binary was built without `--features otel`. See [OpenTelemetry](observabilit
 
 ### Connections reset under load
 
-Clients see "connection reset" or "connection refused" with no status, and the log carries `connection cap reached`. The node holds `RESTACT_MAX_CONNECTIONS` open connections and resets new ones at accept; the request never reached a handler, so retrying, or letting a proxy retry another upstream, is safe. Count what holds the slots: event streams (`RESTACT_MAX_SSE_STREAMS`), requests in handlers (`RESTACT_MAX_INFLIGHT`), and idle keep-alive connections from a proxy's pool. Raise the cap when those are legitimate (the open-file limit follows it), or lower the proxy's pool. Connections that never finish a request head are closed after `RESTACT_HEADER_READ_TIMEOUT_MS`, and a client that stops reading a response is cut after `RESTACT_SEND_TIMEOUT_MS`. If idle connections close just as a proxy reuses them and it returns `502`, the proxy's idle timeout is above the host's: lower it or raise `RESTACT_HEADER_READ_TIMEOUT_MS`.
+Clients see "connection reset" or "connection refused" with no status, and the log carries `connection cap reached` or, with `RESTACT_MAX_CONNECTIONS_PER_SOURCE` set, `per-source connection share reached`. The second means one client address holds its whole share, whether or not the node has room; behind a proxy every connection has the proxy's address, so the share must be off there (limit per client at the proxy). For the first, the node holds `RESTACT_MAX_CONNECTIONS` open connections and resets new ones at accept; the request never reached a handler, so retrying, or letting a proxy retry another upstream, is safe. Count what holds the slots: event streams (`RESTACT_MAX_SSE_STREAMS`), requests in handlers (`RESTACT_MAX_INFLIGHT`), and idle keep-alive connections from a proxy's pool. Raise the cap when those are legitimate (the open-file limit follows it), or lower the proxy's pool. Connections that never finish a request head are closed after `RESTACT_HEADER_READ_TIMEOUT_MS`, and a client that stops reading a response is cut after `RESTACT_SEND_TIMEOUT_MS`. If idle connections close just as a proxy reuses them and it returns `502`, the proxy's idle timeout is above the host's: lower it or raise `RESTACT_HEADER_READ_TIMEOUT_MS`.
 
 ### `503` on large reads
 
@@ -288,7 +319,7 @@ Once any authentication is configured, anonymous callers cannot deploy, change v
 
 ```sh
 curl -X POST -H "Authorization: Bearer $TOKEN" --data-binary @verb.wasm \
-  'localhost:8080/v1/modules?verb=mine:hi&kind=function'
+  'localhost:8080/act/modules?verb=mine:hi&kind=function'
 ```
 
 If you do send a token and still get `401`, the body says why:
@@ -297,22 +328,40 @@ If you do send a token and still get `401`, the body says why:
 {"detail":"invalid bearer token: bad signature encoding","restact_code":"unauthorized",…}
 ```
 
-Check that the token is signed with the host's `RESTACT_JWT_SECRET` (the same value on every node of a cluster), has not expired, and, for OIDC, that the issuer, audience and JWKS URL match. Custom routes give a token that fails verification the same `401` as `/v1`; it is never served as anonymous.
+Check that the token is signed with the host's `RESTACT_JWT_SECRET` (the same value on every node of a cluster), has not expired, and, for OIDC, that the issuer, audience and JWKS URL match. Custom routes give a token that fails verification the same `401` as `/act`; it is never served as anonymous.
+
+### `409 object-binding` when deleting an object
+
+Under strict binding a `DELETE` of an object removes the verbs anchored at it, but not one that runs as its owner or has the invoker grant. The problem lists those verbs in `restact_blocking_verbs`, at most 16. Delete each with `DELETE /act/<verb>/code` (use `curl -g` for a route with `{id}`), then delete the object. The list may be incomplete when it holds 16, so repeat until the object goes.
 
 ### `409 object-binding` when deploying a verb
 
 ```json
-{"detail":"object 'mine' does not exist; create it (PUT /v1/mine) before deploying a verb on it (strict object-binding)","restact_code":"object-binding",…}
+{"detail":"object 'mine' does not exist; create it (PUT /act/mine) before deploying a verb on it (strict object-binding)","restact_code":"object-binding",…}
 ```
 
 With authentication on, `RESTACT_OBJECT_BINDING` defaults to `strict`: a verb can bind only to an object that already exists. Create the object first, then deploy:
 
 ```sh
 curl -X PUT -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' \
-  -d '{"name":"mine"}' localhost:8080/v1/mine
+  -d '{"name":"mine"}' localhost:8080/act/mine
 ```
 
 For a wildcard route such as `ws/{id}:action`, create the collection root (`ws`) first. Property values on the data plane are typed, so `{"a":1}` is stored as a number; a value outside the rules (a number beyond ±(2^53−1) such as `1e21`, nesting past 64 levels, a non-string `$owner`) is refused with `400` `invalid-input`.
+
+### Recovering from `governing-anchor`
+
+A `DELETE` of an object whose `$policy` carries `inherit: true` answers `409` with this code while an object below it stores no `$policy` and has no nearer anchor, or when the check passes 10,000 objects below it. Deleting the anchor would leave those objects on the default policy, which anyone may read. The refusal is not retryable and names no object; the operator log names the first one (`governing-anchor: refused delete of …`). The anchor's owner picks one: delete the objects below it first; give each a `$policy` of its own; or rewrite the anchor's `$policy` without `inherit` and then delete it, which does move those objects to the default policy.
+
+### A `409 conflict` below a governing anchor
+
+With `RESTACT_POLICY_INHERITANCE` on, a write that creates an object with no `$policy` of its own below a governing anchor, removes an object's `$policy` there, or un-marks a nested anchor, waits its turn against a `DELETE` of that anchor. If the anchor was deleted, un-marked or replaced by a nearer one during the write, the answer is `409` `conflict` with the detail "the policy that governs this object changed while the write was in progress", and nothing is stored by the refused write. A verb can handle the code when the write is made at the call (`set-at` or `set-bytes-at` on another object under the `conditional` level, or `set-at-if`, in a verb that is not an HTTP verb); a refusal at commit fails the invocation, and foreign writes that already landed under the `conditional` level stay. With `RESTACT_GOVERNED_CREATION` on and no anchor left above the object, a creation or a `$policy` removal gets governed creation's refusal instead: `403` on the data plane and from a write made at the call, while a write committed after the verb returns is dropped and the call succeeds (an atomic write set that held a verb's delete answers `409` `conflict` instead).
+
+A creation also gets this `409`, with the same detail, when a parent path changed while it was in progress, for example a parent was deleted, or a parent deep in the tree was created with an inherited policy. This needs authentication configured, and applies to a creation that carries its own `$policy` too. Send it again; the second attempt is decided against what is stored now. A parent whose policy does not admit the caller gives the ordinary `404` or `403` instead.
+
+Two causes of `409` `conflict` involve no anchor or parent: a verb's write to a path it already deleted in the same invocation, and an atomic write set that held a verb's delete and was discarded because the commit refused one of its writes, in which case nothing in the set was stored and the object remains.
+
+Before sending the write again, check that the anchor is still there and still marked. A plain `GET` does not show the mark: `GET /act/<anchor>?meta=policy&raw=1` shows `inherit: true` to whoever may set the anchor's `$policy`, and anyone else gets `404` there and should ask that owner. With no marked anchor above the object, the same write stores it with no inherited policy, readable by anyone, unless `RESTACT_GOVERNED_CREATION` refuses it. The operator log names the object, the anchor and the caller (`governing anchor or parent changed: refused write of …`).
 
 ### Recovering from `ancestor-claim`
 
@@ -322,7 +371,7 @@ For a wildcard route such as `ws/{id}:action`, create the collection root (`ws`)
 
 With the ancestor-creation guard on, nobody may create an object above something another principal owns. The refusal is not retryable. The host's operator log names the first foreign object or definition that blocked it (`ancestor-claim: refused create of …`). A store written before the guard can already hold such claims.
 
-1. List them with `restactd audit ancestry` (see [Audit a store for ancestor claims](storage.md#audit-a-store-for-ancestor-claims)). It runs beside a live server and changes nothing. Run it with the server's environment and working directory, so it applies the same guard settings and finds the same bootstrap files; bootstrap state shows as `host-bootstrap` and is not counted (the host seeds example content only with `RESTACT_EXAMPLES=1`, and the audit follows the same variable).
+1. List them with `restactd audit ancestry` (see [Audit a store for ancestor claims](storage.md#audit-a-store-for-ancestor-claims)). It runs beside a live server and changes nothing. Run it with the server's environment and working directory, so it applies the same guard settings and reads the same seed directories; seeded state shows as `host-bootstrap` and is not counted (the audit follows `RESTACT_SEED_DIRS`).
 2. For a refused create, pick one remedy: use a different path; have the descendants' owners delete first; or have the operator create the object directly (an `RESTACT_ADMIN_REOWN` subject sends `X-Restact-Operator-Exempt: ancestor-claim`), then reown it, without `subtree`, to the intended owner.
 3. For a claimed ancestor or an orphan definition in the audit, `POST /admin/reown` the ancestor to its rightful owner. With the server stopped, or no `RESTACT_ADMIN_REOWN` subject, run `restactd reown` instead (see [Move ownership offline](storage.md#move-ownership-offline)). An orphan definition is reowned with `subtree: true`, or by reowning its anchor path, which also selects the deployments anchored there. Reown pauses the object's lifecycle hooks and withdraws runs-as-owner.
 4. If a same-level pattern pair is listed, accept the new winner (the leftmost literal) or delete one of the two verbs.
@@ -349,7 +398,7 @@ The stored component imports an interface this host no longer provides, or provi
 
 A stored component compiles on its first call after a restart, unless the compile cache holds it. That compile runs in the same memory-capped child as a deploy, under `RESTACT_COMPILE_MAX_MEMORY_MB` and `RESTACT_COMPILE_CPU_SECONDS`. The `500` means it was refused: the limits were lowered since the deploy, or an upgrade made it need more. The host writes `compile refused: class=<class> origin=lazy sha256=<12 hex> ...` to stderr with the limits, and answers the same for ten minutes without compiling again. Raise the limit, or redeploy a smaller component. A component refused for its loaded-component charge, such as one deployed under a higher ceiling than this host holds now, writes `compile refused: class=refused reason=charge origin=load sha256=<12 hex> charge=<bytes> ceiling=<bytes>` instead, once, and the `500` carries the memory-bound detail rather than the compile-limits one.
 
-A `503 unavailable` with `Retry-After` means the compile needed more CPU time than allowed (usually a loaded host; it is remembered for a minute only after two refusals in a row) or no compile slot came free before the request deadline. Retry. Calls that arrive together for the same component share one compile, and a cached verb's first call never waits for another verb's compile. A `504` means the request deadline passed while the compile ran.
+A `503 unavailable` with `Retry-After` means the compile needed more CPU time than allowed (usually a loaded host; it is remembered for a minute only after two refusals in a row) or no compile slot came free in time. A first call waits for a slot until its deadline less `RESTACT_COMPILE_CPU_SECONDS` or for half of the time it has left, whichever is longer; with 64 first calls already waiting, the next is refused at once. Retry. If it keeps happening and the host has the memory, raise `RESTACT_COMPILE_CONCURRENCY`. Calls that arrive together for the same component share one compile, and a cached verb's first call never waits for another verb's compile. A `504` means the request deadline passed while the compile ran.
 
 ### `503` naming the verb's stored code
 
@@ -365,19 +414,25 @@ At startup and on a reload, the host reads each deployed verb's code from the st
 
 The first form carries `Retry-After: 1`. The read failed, usually a store under load or a failover, and the same call can succeed once the store answers. What lifts the refusal depends on the store. On PostgreSQL the reconcile tick (`RESTACT_PG_RESYNC_INTERVAL_SECS`) re-reads the code and lifts it. The filesystem store has no tick, so a retry does not heal it: only a restart lifts the refusal, or the owner redeploying the verb.
 
+Under `RESTACT_ISOLATION=process` the first form also answers a call whose worker could not start on the store, for example because `store/page-token.key` or `store/format.json` cannot be read. The verb did not run, and its `Idempotency-Key` or webhook delivery is free to be sent again. The worker writes `the worker could not open the store or build its executor: <error>` to stderr. If every isolated call answers this, fix what that line names; retrying alone does not help. A worker that cannot set up the write locks in `store/locks/` when it starts, for example because `stripe.key` is missing or invalid, exits instead: the call answers `500` `internal`, its `Idempotency-Key` or webhook delivery stays claimed, and stderr has a `fatal:` line that names the problem.
+
 The second form has no `Retry-After`. The store answered and has no such code, or the bytes it holds fail their content check, so a retry cannot clear it. The usual causes are an incomplete backup or copy of the data directory, a removed file, or a damaged one. The verb's owner heals it by redeploying the verb or by deleting it, on every store. An operator restores the blob from a snapshot (see [Backup and restore](storage.md#backup-and-restore)); a restart lifts the refusal, and on PostgreSQL so does the next reconcile tick.
+
+### `503` on a verb shared with `readers:`
+
+A call, a schedule or subscription create, or a `:verb` request answers `503` `unavailable` with `Retry-After: 1` and the detail `a store read needed to decide this request failed; retry`. A `readers:<path>` matcher in the verb's policy could not be checked, because the host could not read what it needs, and no other matcher admits the caller. The log has `object store error while resolving a readers: matcher for '<path>'`. Repair the store and retry. A caller whom another matcher admits, such as `owner`, is not affected.
 
 ### `503` on every request after a failed reset
 
 ```json
-{"detail":"the verb's stored code could not be read; retry","restact_code":"unavailable",…}
+{"detail":"the list of deployed verbs could not be read; retry","restact_code":"unavailable",…}
 ```
 
-`POST /admin/reset` failed to wipe the store, and the host then could not list what the wipe left. It cannot say which property declarations still apply, so it refuses every request that reads or writes object data or a deployment, `/mcp` and event subscriptions included, with the same `503` and `Retry-After: 1`. `/healthz`, `/readyz`, discovery, `/openapi.json` and `POST /admin/reset` stay open. Run the reset again once the store is healthy: a reset that wipes lifts the refusal at once. On PostgreSQL the next reconcile tick lifts it too, if the list reads. On the filesystem store a restart does.
+`POST /admin/reset` failed to wipe the store, and the host then could not list what the wipe left. It cannot say which property declarations still apply, so it refuses every request that reads or writes object data or a deployment, `/mcp` and event subscriptions included, with this `503` and `Retry-After: 1`. `/healthz`, `/readyz`, discovery, `/openapi.json` and `POST /admin/reset` stay open. Run the reset again once the store is healthy: a reset that wipes lifts the refusal at once. On PostgreSQL the next reconcile tick lifts it too, if the list reads. On the filesystem store a restart does.
 
 ### `503` on a call, or a lifecycle hook that did not run, after many verbs were deployed
 
-A call to a verb that worked before answers `503 unavailable` with `Retry-After`, or a write succeeds but its `onCreate`, `onChange` or `onDelete` hook logged a failure. The host keeps compiled components loaded only up to `RESTACT_LOADED_COMPONENTS_MAX_BYTES` and drops the least recently used for space, so a verb or hook that was dropped is loaded again at its next use. With the disk compile cache on that is a quick open that takes no compile slot. With `RESTACT_COMPILE_CACHE_DIR=off`, or the entry gone from disk, the reload compiles, takes a turn in the deploy queue and, if no slot comes free before the request deadline, answers the same busy `503`; a hook that waited too long is logged and the write stays committed. Retry, then check the boot line `loaded components: up to N bytes per process; runners pinned: M bytes` against how many verbs you deploy and call (see [Performance](performance.md#sizing)); raise the variable, or turn the disk cache on. A reload is never charged to a fuel or call quota.
+A call to a verb that worked before answers `503 unavailable` with `Retry-After`, or a write succeeds but its `onCreate`, `onChange` or `onDelete` hook logged a failure. The host keeps compiled components loaded only up to `RESTACT_LOADED_COMPONENTS_MAX_BYTES` and drops the least recently used for space, so a verb or hook that was dropped is loaded again at its next use. With the disk compile cache on that is a quick open that takes no compile slot. With `RESTACT_COMPILE_CACHE_DIR=off`, or the entry gone from disk, the reload compiles, takes a turn in the deploy queue and, if no slot comes free in time (its deadline less `RESTACT_COMPILE_CPU_SECONDS`, or half of the time it has left, whichever is longer), answers the same busy `503`; a hook that waited too long is logged and the write stays committed. Retry, then check the boot line `loaded components: up to N bytes per process; runners pinned: M bytes` against how many verbs you deploy and call (see [Performance](performance.md#sizing)); raise the variable, or turn the disk cache on. A reload is never charged to a fuel or call quota.
 
 ### `500 invalid-verb-response` from an HTTP verb
 
@@ -403,11 +458,11 @@ A sender reports failed deliveries to a verb deployed with `verify`. The host lo
 | `mismatch` | `403` | The signature differs. The key stored at the reference is not the sender's, or the body was changed on the way (a proxy that re-encodes it). |
 | `not-bound` | `503` | The reference's `verifiers` no longer lists this route and owner. Add the entry. |
 | `secret-denied` | `503` | The owner can no longer read the reference. |
-| `secret-unavailable` | `503` | The secrets backend did not answer. Senders that retry recover on their own. |
+| `secret-unavailable` | `503` | The secrets backend or the object store did not answer. Senders that retry recover on their own. |
 | `key-too-short` | `503` | The stored key is under 16 bytes. Generate a longer one at the sender (`openssl rand -hex 32`) and write it to the reference again. |
 | `owner-changed` | `503` | The verb's owner changed after the deploy. Redeploy it as the new owner and list that owner in `verifiers`. |
-| `replay`, `in-flight` | `200`, `409` | An earlier delivery with the same signature was accepted, or still runs. Not a fault. |
-| `guard-full` | `503` | One of two limits, told apart by the audit line's `scope` and the response detail. With a `scope`, the replay guard is full: for `owner`, raise `RESTACT_WEBHOOK_MAX_REPLAY_IDS_PER_OWNER` or move the receiver to an owner of its own; for `host`, raise `RESTACT_WEBHOOK_MAX_REPLAY_IDS`. No `Retry-After` is sent, since identities last up to 72 hours. With no `scope`, this node's claim capacity is full: it is starting too many deliveries and idempotent calls at once. That is transient, the response carries `Retry-After: 1`, and the sender's retry succeeds once the node drains. No variable is named, since the capacity follows the database pool size (`RESTACT_PG_POOL_SIZE`) on PostgreSQL and is 16 on the other stores. |
+| `replay`, `in-flight` | `200`, `409` | An earlier delivery with the same signature was accepted, or still runs (`request-in-flight`, with `Retry-After: 1`). Not a fault. |
+| `guard-full` | `503` | The host could not record the delivery, told apart by the audit line's `scope` and the response detail. With the detail `the replay guard could not record this delivery; retry later`, the guard could not record it: its store did not answer (PostgreSQL; the host log has `webhook replay guard ... failed`), the replay log could not be written (a filesystem host), the system gave no random bytes, or the claim was lost before the verb started. The response carries `Retry-After: 1` and the verb did not run. With a `scope`, the replay guard is full: for `owner`, raise `RESTACT_WEBHOOK_MAX_REPLAY_IDS_PER_OWNER` or move the receiver to an owner of its own; for `host`, raise `RESTACT_WEBHOOK_MAX_REPLAY_IDS`. No `Retry-After` is sent, since identities last up to 72 hours. With no `scope` and a detail that names the claim capacity, this node's claim capacity is full: it is starting too many deliveries and idempotent calls at once. That is transient, the response carries `Retry-After: 1`, and the sender's retry succeeds once the node drains. No variable is named, since the capacity follows the database pool size (`RESTACT_PG_POOL_SIZE`) on PostgreSQL and is 16 on the other stores. |
 | `quota` | `429` | The owner's webhook account is spent for the window, has too many deliveries in flight on this node (`RESTACT_MAX_WASM_INFLIGHT_PER_PRINCIPAL` sets that share), or has used its share of this node's claim capacity for deliveries still starting (a quarter of it; `Retry-After: 1`, nothing was claimed). The detail says which. |
 | `rate-limited` | `403`, `503` | A repeated mismatch or key load within the host's limit for protecting the secrets backend. |
 | none | `503`, `429` | No `reason`, no `webhook-audit:` line and no `restact.webhook.deliveries` count. The delivery's reads before its signature check could not take a blocking-read permit: `503` when every permit stayed taken for 1 s, `429` when the anonymous share is full under authentication, since a sender is anonymous until its signature verifies. Nothing ran. A sender that retries recovers; one that does not loses the delivery until it is redelivered. See [`too many reads in progress`](#budget-exhaustion) and raise `RESTACT_MAX_BLOCKING_READS` or its anonymous share if deliveries bunch up. |
@@ -428,7 +483,7 @@ A `function` verb is invoked with `GET`, an `action` with `POST`. Match the meth
 {"detail":"no runtime for source language 'text/javascript'","restact_code":"unsupported-language","status":415,…}
 ```
 
-The host started without the scripting tier because the runner component was not found. With `RESTACT_EXAMPLES=1` you will also see warnings like `could not bootstrap JS example 'hello:greet': unsupported source language: text/javascript`. Build the runner and point the host at it:
+The host started without the scripting tier because the runner component was not found. With `RESTACT_SEED_DIRS` naming a bundle that lists script verbs as `optional` entries, the boot log counts them as skipped, because no runtime is registered for their language. Build the runner and point the host at it:
 
 ```sh
 ./scripts/build-js-runner.sh      # QuickJS runner, needs cargo-component
@@ -460,7 +515,7 @@ The script failed the syntax check at deploy time:
 {"detail":"Error: invalid property name\n    at verb:1:19\n","restact_code":"invalid-source","status":422,"title":"Unprocessable Entity",…}
 ```
 
-The `detail` carries the interpreter's message and position. Fix the script and upload again. Runtime errors appear later, at invocation, as `script-error`.
+The `detail` carries the interpreter's message and position. For JavaScript nested too deeply to parse it reads `source rejected during validation:` and the limit, `script stack limit exceeded` or `memory limit exceeded`, with no position: flatten the nesting. Fix the script and upload again. Runtime errors appear later, at invocation, as `script-error`, and a WebAssembly trap as `trap`. Both have a fixed `detail`. To see what the runtime said, call as someone who may replace the verb's code and read `restact_failure` ([Errors](../reference/errors.md#a-failed-verbs-runtime-message)). For a failed lifecycle hook, schedule or subscription firing, look in the host's log.
 
 ### `501` feature not supported
 
@@ -479,26 +534,25 @@ If the feature is missing from the list, the host does not support it. If it is 
 ### curl changes the `{id}` in a route
 
 ```sh
-curl -X POST --data-binary @verb.wasm 'localhost:8080/v1/modules?verb=things/{id}:poke&kind=function'
+curl -X POST --data-binary @verb.wasm 'localhost:8080/act/modules?verb=things/{id}:poke&kind=function'
 ```
 
-This deploys the verb as `things/id:poke`. curl treats `{id}` as a glob set and sends only `id`. The same happens when you call `GET /v1/things/{id}:poke`. Pass `-g` (globoff), or URL-encode the braces as `%7B` and `%7D`:
+This deploys the verb as `things/id:poke`. curl treats `{id}` as a glob set and sends only `id`. The same happens when you call `GET /act/things/{id}:poke`. Pass `-g` (globoff), or URL-encode the braces as `%7B` and `%7D`:
 
 ```sh
-curl -g -X POST --data-binary @verb.wasm 'localhost:8080/v1/modules?verb=things/{id}:poke&kind=function'
+curl -g -X POST --data-binary @verb.wasm 'localhost:8080/act/modules?verb=things/{id}:poke&kind=function'
 ```
 
-Remove the wrongly named verb with `DELETE /v1/things/id:poke/code` (answers `204`), then deploy again with `-g`.
+Remove the wrongly named verb with `DELETE /act/things/id:poke/code` (answers `204`), then deploy again with `-g`.
 
 ## Deploy validation errors
 
-`POST /v1/modules` rejects a bad upload with a specific code:
+`POST /act/modules` rejects a bad upload with a specific code:
 
 | Status | `restact_code` | Cause |
 |---|---|---|
 | `400` | `invalid-component` | The body is not a WebAssembly component, or uses a WebAssembly feature the host refuses (the detail carries the engine's reason, such as `exceptions proposal not enabled` or `gc types are disallowed`), or declares a component-typed import or an instance-export alias of a component (the detail names the construct), or compiles more functions than `RESTACT_MAX_COMPONENT_FUNCTIONS` allows (the detail names which limit fired and both numbers; split the component, raise `RESTACT_MAX_COMPONENT_FUNCTIONS`, or flatten deeply nested instantiation, which a fixed limit of 2048 component instances caps; see [An invalid component](../reference/errors.md#an-invalid-component)), or compiles to something the host cannot keep loaded within its memory bound for one component, 128 MiB (the detail says `the compiled component needs more memory to keep loaded than this host allows`; the host also writes `compile refused: class=refused reason=charge origin=deploy sha256=<12 hex> charge=<bytes> ceiling=<bytes>` to stderr, with `charge=unmeasured` when the component's census could not be read, and a repeat upload of the same bytes is answered from the refusal cache and logs nothing more; see [An invalid component](../reference/errors.md#an-invalid-component)), or it lacks the `invoke` export of the verb world (the detail names the export). Build with `cargo component build --release`, or with the SDK's `cargo build --target wasm32-wasip2`. |
-| `400` | `invalid-input` | A bad query parameter. Examples: `exec must be 'public' or 'owner' (got 'nobody')`; `verb name 'b_x' is not a valid identifier (camelCase: [a-z][a-zA-Z0-9]*)`. |
-| `400` | (none) | The `verb` query parameter is missing: `Failed to deserialize query string: missing field `verb``. |
+| `400` | `invalid-input` | A bad query parameter. Examples: `exec must be 'public' or 'owner' (got 'nobody')`; `verb name 'b_x' is not a valid identifier (camelCase: [a-z][a-zA-Z0-9]*)`. A missing `verb` or a number parameter such as `fuel` that is not a number is the same code (the detail names the field). |
 | `401` | `unauthorized` | Anonymous deploy on a host with auth configured. |
 | `403` | `disallowed-import` | The component imports something outside the sandbox, such as sockets or filesystem access beyond the allow-list, or an interface the host does not provide (the detail names it, with control characters shown as spaces, invisible formatting characters removed, and a very long name cut with `…`). Remove the import. |
 | `409` | `object-binding` | Strict binding and the object does not exist; see above. |
@@ -520,14 +574,17 @@ Every invocation runs under fuel, wall-clock, memory and quota limits. The statu
 | `429` | `quota` | `too many of this caller's requests are running on this node; retry when one finishes` | The caller already has its maximum number of verbs or object reads (data-plane `GET`/`HEAD`, the facet's `get_object`) running on this node (`RESTACT_MAX_WASM_INFLIGHT_PER_PRINCIPAL`; `RESTACT_MAX_WASM_INFLIGHT_ANONYMOUS` for anonymous callers when authentication is configured). It carries `Retry-After: 1`; retry when one of the caller's calls finishes, or raise the cap. |
 | `429` | `quota` | `too many of this caller's schedule or subscription writes are running on this node; retry when one finishes` | The caller already has its maximum number of schedule or subscription creates and deletes in progress on this node (`RESTACT_MAX_REGISTRATION_WRITES_PER_PRINCIPAL`, 4 by default). It carries `Retry-After: 1`; retry when one of them finishes, or raise the cap. |
 | `504` | `timeout` | `wall-clock deadline exceeded` | The verb ran past its `wall_ms` (ceiling `RESTACT_MAX_VERB_WALL_MS`, default 30 seconds). Time spent sleeping or waiting on a WASI clock counts. In a call tree the root verb's `wall_ms` bounds the whole tree, so raise the root's. The same status covers `RESTACT_REQUEST_TIMEOUT_MS`. A request body that arrives too slowly is cut with `408`, also `timeout`. |
-| `507` | `memory-limit` | `memory limit exceeded` | The verb's linear memories together needed more than its `mem_mb` (ceiling `RESTACT_MAX_VERB_MEMORY_MB`, default 512), or it grew past a memory maximum its own module declares (a JavaScript verb's runner declares 160 MiB). A JavaScript verb also gets it when it exhausts the runner's own 24 MiB script heap, with `script heap limit exceeded` (or `memory limit exceeded` when the store limit binds first); raising `mem_mb` does not raise that heap, so shrink what the script holds. It also gets it when the script recurses past the runner's 192 KiB stack, with `script stack limit exceeded`; that error cannot be caught, so make the recursion shallower or iterate. |
+| `507` | `memory-limit` | `memory limit exceeded` | The verb's linear memories together needed more than its `mem_mb` (ceiling `RESTACT_MAX_VERB_MEMORY_MB`, default 512), or it grew past a memory maximum its own module declares (a JavaScript verb's runner declares 160 MiB). A JavaScript verb also gets it when it exhausts the runner's own 24 MiB script heap, with `script heap limit exceeded` (or `memory limit exceeded` when the store limit binds first); raising `mem_mb` does not raise that heap, so shrink what the script holds. A refused heap allocation ends the call, so a script that catches the failure and returns still gets `507`. It also gets it when the script recurses past the runner's 192 KiB stack, with `script stack limit exceeded`; that error cannot be caught, so make the recursion shallower or iterate. |
 | `508` | `composition-cycle` | | A verb called itself, or composition went too deep or too wide. |
 | `429` | `quota` | `too many requests from unauthenticated callers are in progress; retry later` | Authentication is configured and unauthenticated requests already hold their share of the request slots (`RESTACT_MAX_INFLIGHT_ANONYMOUS`, half of `RESTACT_MAX_INFLIGHT` by default). The request did nothing, so retry after `Retry-After: 1`. A request with a bad or expired token counts as unauthenticated and can get this instead of a `401`. If your real clients are unauthenticated, raise the share or set it to `off`. |
 | `429` | `quota` | `the server's buffer for request bodies from unauthenticated callers is full; retry later` | The same, for the body budget (`RESTACT_MAX_INFLIGHT_BODY_BYTES_ANONYMOUS`, half of the budget by default). |
 | `503` | `unavailable` | `the server's buffer for request bodies is full; retry later` | The node's budget for buffered request bodies (`RESTACT_MAX_INFLIGHT_BODY_BYTES`, 256 MiB by default) is taken by other uploads. The request did nothing, so retry after `Retry-After: 1`. If it recurs with little traffic, a few large uploads or stalled clients are holding the budget: raise it, or look for clients that send a body slowly. |
-| `503` | `unavailable` | `too many reads in progress; retry later` | Every blocking-read permit (`RESTACT_MAX_BLOCKING_READS`, 64 per node by default) stayed taken for 1 s. Listings, `?meta`, `:verb` property reads, discovery, `/openapi.json`, event subscribes, schedule and subscription list and item reads, a schedule or subscription create's reads and a webhook delivery's reads before its signature check share it. Retry after `Retry-After: 1`. If it recurs with little traffic, slow store reads or a flood of dropped requests are holding the permits: check the store's latency first, then raise the limit. |
+| `503` | `unavailable` | `too many reads in progress; retry later` | Every blocking-read permit (`RESTACT_MAX_BLOCKING_READS`, 64 per node by default) stayed taken for 1 s. Listings, `?meta`, `:verb` property reads, discovery, `/openapi.json`, event subscribes, schedule and subscription list and item reads, a schedule or subscription create's reads, a webhook delivery's reads before its signature check, and a poll, listing or cancel of an operation that failed with runtime text share it. Retry after `Retry-After: 1`. If it recurs with little traffic, slow store reads or a flood of dropped requests are holding the permits: check the store's latency first, then raise the limit. |
 | `429` | `quota` | `this caller already has its share of the idempotent or asynchronous requests this node is starting; retry shortly` | The caller has used its share (a quarter) of this node's claim capacity for idempotent calls and for `respond-async` starts, keyed or not. The response carries `Retry-After: 1` and nothing was claimed or started, so a retry, with the same key if it had one, is safe. A test or client that fires many keyed or `respond-async` calls at once as one caller sees this; spread the load or retry after the header. |
 | `503` | `unavailable` | `too many idempotent or asynchronous requests are being started on this node; retry later` | Every permit of this node's claim capacity (`RESTACT_PG_POOL_SIZE` on PostgreSQL, else 16) stayed taken for a second. It covers idempotent calls and every `respond-async` start. The response carries `Retry-After: 1` and nothing was claimed or started. A database that answers slowly is the usual cause. |
+| `409` | `request-in-flight` | `a request with Idempotency-Key '...' is already in progress` | The first call under this key is still running. Repeat with the same key after `Retry-After: 1`. On PostgreSQL, a node that stops during a keyed call, a database write that fails while it settles or releases the key (`commit_failed` or `release_failed` in the host log), or a claim whose reply is lost can leave the key answering this for a few minutes with nothing running; it then answers `conflict` (next row). |
+| `409` | `conflict` | `the first request with this Idempotency-Key was lost before it answered and may have run; ...` or `the first request with this Idempotency-Key recorded no outcome; it may have run or may still be running, ...` | The host does not run the call again under this key. Do not simply repeat it: read back the state the call would have changed, and send a new key only if the write is missing. The first message follows a worker lost without a reply under process isolation, or a store fault at the commit. The second is PostgreSQL only: the key has been claimed with no outcome for longer than any request on the answering node could hold it. The first call can still be running, for example when `RESTACT_REQUEST_TIMEOUT_MS` is `0` or the nodes have different limits. On PostgreSQL the key is removed once it is older than both `RESTACT_PG_RETENTION_SECS` and that limit, and a request with that key then runs. |
+| `503` | `unavailable` | `the Idempotency-Key could not be claimed; retry later` | PostgreSQL did not answer the claim; the host log has `claim_failed`. Nothing ran and the response carries `Retry-After: 1`, so repeat with the same key. PostgreSQL can still record a claim the host gave up on, so for a while a repeat can answer `request-in-flight` (a webhook delivery, for up to its claim lease); a key then answers `conflict`. |
 | `429` | `quota` | `the owner's webhook account has too many deliveries starting on this node; retry shortly` | A signed webhook delivery, the same share for the owner's webhook account. `Retry-After: 1`; nothing was claimed. |
 | `503` | `unavailable` | `this node is starting too many deliveries (its claim capacity, not the replay guard); retry later` | A signed webhook delivery found the claim capacity full for a second. `Retry-After: 1`; the audit reason is `guard-full` with no `scope`. |
 | `429` | `quota` | `too many reads from unauthenticated callers are in progress; retry later` | The anonymous share of the same limit (`RESTACT_MAX_BLOCKING_READS_ANONYMOUS`, half by default) is full. Authenticated callers are not affected. |
@@ -535,7 +592,7 @@ Every invocation runs under fuel, wall-clock, memory and quota limits. The statu
 | `503` | `unavailable` | `the server is fetching its identity provider's keys; retry later` | OIDC is configured and 256 requests are already waiting on one fetch of the identity provider's keys, each carrying a token whose `kid` the host does not hold (a new or rotated key, or a flood of made-up ones). The request did nothing, so retry after `Retry-After: 1`. The default anonymous share answers `429` before this, so it appears only where that share or the request cap was raised or turned off. If it recurs, check that the host can reach `RESTACT_OIDC_JWKS_URL`. |
 | `503` | `unavailable` | `too many concurrent event subscriptions`, `backing store is unreachable` | `RESTACT_MAX_SSE_STREAMS` reached, or `/readyz` reporting the store down. Retry later; the first case clears when a subscriber disconnects. |
 
-The per-verb limits are set at deploy time, with `fuel`, `mem_mb` and `wall_ms` query parameters on `POST /v1/modules`. The host clamps each to its ceiling, so a request above the ceiling is silently lowered, not refused. A real example, a verb deployed with `fuel=1`:
+The per-verb limits are set at deploy time, with `fuel`, `mem_mb` and `wall_ms` query parameters on `POST /act/modules`. The host clamps each to its ceiling, so a request above the ceiling is silently lowered, not refused. A real example, a verb deployed with `fuel=1`:
 
 ```json
 {"detail":"CPU budget exhausted","restact_code":"cpu-budget","restact_verb":":b1","status":429,"title":"Too Many Requests",…}

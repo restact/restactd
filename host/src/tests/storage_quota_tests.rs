@@ -21,10 +21,10 @@ use tower::ServiceExt;
 use crate::app_state::AppState;
 use crate::auth::Principal;
 use crate::executors::Executor;
-use crate::tests::grants_tests::{token, uniq, SECRET};
-use crate::tests::http_tests::mk_state_bound;
 use crate::policy::ObjectBinding;
 use crate::store::{FsStore, MemStore, Store};
+use crate::tests::grants_tests::{token, uniq, SECRET};
+use crate::tests::http_tests::mk_state_bound;
 use crate::wasm_exec::{InvokeError, WasmtimeExecutor};
 
 pub(crate) struct Be {
@@ -38,7 +38,10 @@ pub(crate) struct Be {
 #[cfg(feature = "postgres")]
 fn pg_store(cap: Option<u64>) -> Option<Arc<dyn Store>> {
     let Some(url) = std::env::var("RESTACT_DATABASE_URL").ok().filter(|s| !s.is_empty()) else {
-        assert!(std::env::var("RESTACT_TEST_REQUIRE_PG").is_err(), "RESTACT_TEST_REQUIRE_PG is set but RESTACT_DATABASE_URL is not");
+        assert!(
+            std::env::var("RESTACT_TEST_REQUIRE_PG").is_err(),
+            "RESTACT_TEST_REQUIRE_PG is set but RESTACT_DATABASE_URL is not"
+        );
         eprintln!("SKIP postgres leg of storage_quota_tests: RESTACT_DATABASE_URL unset");
         return None;
     };
@@ -86,7 +89,12 @@ struct Host {
 
 fn host(store: Arc<dyn Store>) -> Host {
     let exec = Arc::new(WasmtimeExecutor::new(store.clone()).expect("executor"));
-    let st = mk_state_bound(exec.clone() as Arc<dyn Executor>, Some(SECRET.to_vec()), Default::default(), ObjectBinding::Implicit);
+    let st = mk_state_bound(
+        exec.clone() as Arc<dyn Executor>,
+        Some(SECRET.to_vec()),
+        Default::default(),
+        ObjectBinding::Implicit,
+    );
     let mut st = Arc::try_unwrap(st).unwrap_or_else(|_| panic!("state already shared"));
     st.store = store;
     Host { st: Arc::new(st), exec }
@@ -100,11 +108,15 @@ struct R {
 }
 
 async fn req(st: &Arc<AppState>, method: &str, path: &str, who: &str, ctype: Option<&str>, body: Vec<u8>) -> R {
-    let mut b = Request::builder().method(method).uri(format!("/v1/{path}")).header(header::AUTHORIZATION, format!("Bearer {}", token(who)));
+    let mut b = Request::builder()
+        .method(method)
+        .uri(format!("/act/{path}"))
+        .header(header::AUTHORIZATION, format!("Bearer {}", token(who)));
     if let Some(c) = ctype {
         b = b.header(header::CONTENT_TYPE, c);
     }
-    let resp = crate::grants::test_router(st).oneshot(b.body(Body::from(body)).expect("request")).await.expect("response");
+    let resp =
+        crate::grants::test_router(st).oneshot(b.body(Body::from(body)).expect("request")).await.expect("response");
     let status = resp.status();
     let headers = resp.headers().clone();
     let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX).await.expect("body");
@@ -133,12 +145,21 @@ fn assert_storage_quota(r: &R, ctx: &str) {
     assert_eq!(r.json["restact_code"], "quota", "{ctx}: {}", r.text);
     let detail = r.json["detail"].as_str().unwrap_or("");
     assert!(detail.contains("storage"), "{ctx}: the detail names the storage dimension: {detail:?}");
-    assert!(r.headers.get(header::RETRY_AFTER).is_none(), "{ctx}: stored bytes do not expire, so no Retry-After: {:?}", r.headers);
+    assert!(
+        r.headers.get(header::RETRY_AFTER).is_none(),
+        "{ctx}: stored bytes do not expire, so no Retry-After: {:?}",
+        r.headers
+    );
 }
 
 #[track_caller]
 fn assert_stored(r: &R, ctx: &str) {
-    assert!(matches!(r.status, StatusCode::CREATED | StatusCode::NO_CONTENT | StatusCode::OK), "{ctx}: want a stored write, got {}: {}", r.status, r.text);
+    assert!(
+        matches!(r.status, StatusCode::CREATED | StatusCode::NO_CONTENT | StatusCode::OK),
+        "{ctx}: want a stored write, got {}: {}",
+        r.status,
+        r.text
+    );
 }
 
 fn tag() -> String {
@@ -154,7 +175,14 @@ fn exists(st: &Arc<AppState>, path: &str) -> bool {
 }
 
 fn principal(sub: &str) -> Principal {
-    Principal { subject: Some(sub.to_string()), scopes: vec![], roles: vec![], groups: vec![], claims: BTreeMap::new(), sub_scope: None }
+    Principal {
+        subject: Some(sub.to_string()),
+        scopes: vec![],
+        roles: vec![],
+        groups: vec![],
+        claims: BTreeMap::new(),
+        sub_scope: None,
+    }
 }
 
 /// H1: a binary PUT that would take its owner past the cap is `429 quota`, stores nothing and
@@ -254,7 +282,10 @@ async fn h4_a_write_into_another_owners_object_is_charged_to_that_owner() {
         let (alice, bob) = (format!("alice{t}"), format!("bob{t}"));
         let (x, y) = (format!("{t}/x"), format!("{t}/y"));
         let policy = format!(r#"{{"read":["public"],"write":["owner","sub:{bob}"],"delete":["owner"]}}"#);
-        assert_stored(&put_json(&h.st, &alice, &x, &format!(r#"{{"k":"v","$policy":{policy}}}"#)).await, &format!("[{n}] alice creates x"));
+        assert_stored(
+            &put_json(&h.st, &alice, &x, &format!(r#"{{"k":"v","$policy":{policy}}}"#)).await,
+            &format!("[{n}] alice creates x"),
+        );
         assert_stored(&put_bin(&h.st, &alice, &x, 40, b'a').await, &format!("[{n}] alice stores 40 bytes in x"));
         assert_stored(&put_bin(&h.st, &alice, &y, 50, b'y').await, &format!("[{n}] alice stores 50 in y"));
         assert_eq!(held(&h.st, &alice), 90, "[{n}]");
@@ -288,14 +319,20 @@ async fn h5_a_hidden_object_answers_like_an_empty_path_at_the_callers_cap() {
         let private = BTreeMap::from([
             ("k".to_string(), Value::from("v")),
             ("$owner".to_string(), Value::from(alice.clone())),
-            ("$policy".to_string(), Value::from(r#"{"read":["owner"],"write":["owner"],"delete":["owner"],"inherit":false}"#)),
+            (
+                "$policy".to_string(),
+                Value::from(r#"{"read":["owner"],"write":["owner"],"delete":["owner"],"inherit":false}"#),
+            ),
         ]);
         h.st.store.put_attrs(&hidden, &private).expect("seed the hidden object");
         assert_stored(&put_bin(&h.st, &bob, &format!("{t}/held"), 96, b'h').await, &format!("[{n}] bob holds 96"));
         // Below his cap the hidden object keeps its answer and the empty path is written.
         let r = put_bin(&h.st, &bob, &hidden, 4, b'x').await;
         assert_eq!(r.status, StatusCode::NOT_FOUND, "[{n}] control: 404 while bob has room: {}", r.text);
-        assert_stored(&put_bin(&h.st, &bob, &empty, 4, b'e').await, &format!("[{n}] control: the empty path is written"));
+        assert_stored(
+            &put_bin(&h.st, &bob, &empty, 4, b'e').await,
+            &format!("[{n}] control: the empty path is written"),
+        );
         assert_eq!(held(&h.st, &bob), 100, "[{n}] bob is at his cap");
         // At bob's cap: both answer the same storage refusal.
         let hr = put_bin(&h.st, &bob, &hidden, 1, b'x').await;
@@ -319,12 +356,26 @@ async fn h5b_a_hidden_owners_cap_does_not_leak_to_the_caller() {
         let (alice, bob) = (format!("alice{t}"), format!("bob{t}"));
         let hidden = format!("{t}/hidden");
         assert_stored(
-            &put_json(&h.st, &alice, &hidden, r#"{"k":"v","$policy":{"read":["owner"],"write":["owner"],"delete":["owner"],"inherit":false}}"#).await,
+            &put_json(
+                &h.st,
+                &alice,
+                &hidden,
+                r#"{"k":"v","$policy":{"read":["owner"],"write":["owner"],"delete":["owner"],"inherit":false}}"#,
+            )
+            .await,
             &format!("[{n}] alice's private object"),
         );
-        assert_stored(&put_bin(&h.st, &alice, &format!("{t}/fill"), 100, b'f').await, &format!("[{n}] alice is at her cap"));
+        assert_stored(
+            &put_bin(&h.st, &alice, &format!("{t}/fill"), 100, b'f').await,
+            &format!("[{n}] alice is at her cap"),
+        );
         let r = put_bin(&h.st, &bob, &hidden, 5, b'x').await;
-        assert_eq!(r.status, StatusCode::NOT_FOUND, "[{n}] bob has room, so the hidden object answers 404, not alice's 429: {}", r.text);
+        assert_eq!(
+            r.status,
+            StatusCode::NOT_FOUND,
+            "[{n}] bob has room, so the hidden object answers 404, not alice's 429: {}",
+            r.text
+        );
     }
 }
 

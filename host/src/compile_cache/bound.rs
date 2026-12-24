@@ -260,9 +260,19 @@ impl BoundLock<'_> {
     }
 }
 
-#[cfg(test)]
+/// Unlocks rather than only closing: a child forked before its exec holds a copy of the open file
+/// description, and the lock would outlive this value until that copy closes.
 impl Drop for BoundLock<'_> {
     fn drop(&mut self) {
+        let _ = rustix::fs::flock(&self.fd, FlockOperation::Unlock);
+        #[cfg(test)]
+        self.record();
+    }
+}
+
+#[cfg(test)]
+impl BoundLock<'_> {
+    fn record(&self) {
         let phases = PHASES.with(|p| std::mem::take(&mut *p.borrow_mut()));
         if self.pass {
             self.cache.bound_seams().record_pass(self.since.elapsed(), phases);
@@ -453,6 +463,8 @@ impl CompileCache {
                     if Instant::now() >= end {
                         return Err(Skip::Busy);
                     }
+                    #[cfg(test)]
+                    self.bound_seams().record_lock_poll();
                     std::thread::sleep(POLL);
                 }
                 Err(e) => return Err(Skip::LockFailed(e)),
@@ -493,6 +505,8 @@ impl CompileCache {
                 gate.pass();
             }
             if self.bound_seams().take_abandon() {
+                // A dead writer holds no lock, whatever child another test is starting.
+                let _ = rustix::fs::flock(&file, FlockOperation::Unlock);
                 drop(file);
                 return Ok(());
             }
@@ -521,10 +535,11 @@ impl CompileCache {
         #[cfg(test)]
         self.locked_hook(&dirs, &lock);
         let entry = format!("{hex}.cwasm");
-        let replaced = match phase!("stat replaced", rustix::fs::statat(&dirs.dir, entry.as_str(), AtFlags::SYMLINK_NOFOLLOW)) {
-            Ok(st) if st.st_mode & 0o170000 == 0o100000 => self.counted(u64::try_from(st.st_size).unwrap_or(0)),
-            _ => 0,
-        };
+        let replaced =
+            match phase!("stat replaced", rustix::fs::statat(&dirs.dir, entry.as_str(), AtFlags::SYMLINK_NOFOLLOW)) {
+                Ok(st) if st.st_mode & 0o170000 == 0o100000 => self.counted(u64::try_from(st.st_size).unwrap_or(0)),
+                _ => 0,
+            };
         #[cfg(test)]
         let forced = self.bound_seams().forced_errno(&FailPoint::Renameat).map(Errno::from_raw_os_error);
         #[cfg(not(test))]
@@ -550,7 +565,15 @@ impl CompileCache {
 
     /// The reserve step, under the lock: read the total, apply the in-flight limit, make room, record the
     /// reservation, create and lock the in-flight file. The lock drops on return.
-    fn reserve(&self, dirs: &Dirs, lock: BoundLock<'_>, hex: &str, l: u64, name: &str, ctx: &StoreCtx) -> Result<OwnedFd, Skip> {
+    fn reserve(
+        &self,
+        dirs: &Dirs,
+        lock: BoundLock<'_>,
+        hex: &str,
+        l: u64,
+        name: &str,
+        ctx: &StoreCtx,
+    ) -> Result<OwnedFd, Skip> {
         let cap = self.cfg.max_bytes;
         let pinned_write = self.is_pinned(hex);
         let pins = self.bound.pins.lock_safe().clone();
@@ -572,7 +595,9 @@ impl CompileCache {
 
         if ctx.seen == Seen::Miss {
             let entry = format!("{hex}.cwasm");
-            if let Ok(st) = phase!("stat entry", rustix::fs::statat(&dirs.dir, entry.as_str(), AtFlags::SYMLINK_NOFOLLOW)) {
+            if let Ok(st) =
+                phase!("stat entry", rustix::fs::statat(&dirs.dir, entry.as_str(), AtFlags::SYMLINK_NOFOLLOW))
+            {
                 if st.st_mode & 0o170000 == 0o100000 {
                     return Err(Skip::AlreadyWritten);
                 }
@@ -672,12 +697,15 @@ impl CompileCache {
         let back = |lock: &BoundLock<'_>| {
             let _ = lock.write_total(total.saturating_sub(l));
         };
-        let fd = match phase!("create inflight", rustix::fs::openat(
-            &dirs.inflight,
-            name,
-            OFlags::RDWR | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC,
-            Mode::RUSR | Mode::WUSR,
-        )) {
+        let fd = match phase!(
+            "create inflight",
+            rustix::fs::openat(
+                &dirs.inflight,
+                name,
+                OFlags::RDWR | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+                Mode::RUSR | Mode::WUSR,
+            )
+        ) {
             Ok(fd) => fd,
             Err(e) => {
                 back(&lock);
@@ -702,7 +730,8 @@ impl CompileCache {
             Skip::ScanFailed(e)
         };
         // Raw types: an entry the directory does not type is statted below, and a failure there fails the scan.
-        let names = phase!("list", list_names(&dirs.dir)).map_err(|e| fail(Errno::from_io_error(&e).unwrap_or(Errno::IO)))?;
+        let names =
+            phase!("list", list_names(&dirs.dir)).map_err(|e| fail(Errno::from_io_error(&e).unwrap_or(Errno::IO)))?;
         let mut s = Scan { total: 0, pinned_bytes: 0, inflight_bytes: 0, entries: 0, candidates: Vec::new() };
         #[cfg(test)]
         let mut stat_time = Duration::ZERO;
@@ -876,7 +905,8 @@ impl CompileCache {
         }
         let quiet = matches!(skip, Skip::NoRoom) && self.bound.over_cap_warned.load(Ordering::Relaxed);
         if skip.loud() && !quiet {
-            let key = if skip.per_process() { self.cfg.root.join(self.fp_name()).join("bound") } else { path.to_path_buf() };
+            let key =
+                if skip.per_process() { self.cfg.root.join(self.fp_name()).join("bound") } else { path.to_path_buf() };
             self.refuse_write_at(&key, path, &format!("not cached: {reason}"));
         } else {
             tracing::debug!(
@@ -1032,5 +1062,31 @@ fn touch_now() -> rustix::fs::Timestamps {
     rustix::fs::Timestamps {
         last_access: rustix::fs::Timespec { tv_sec: 0, tv_nsec: rustix::fs::UTIME_OMIT },
         last_modification: rustix::fs::Timespec { tv_sec: 0, tv_nsec: rustix::fs::UTIME_NOW },
+    }
+}
+
+#[cfg(test)]
+mod lock_tests {
+    use super::*;
+
+    #[test]
+    fn a_dropped_bound_lock_is_free_while_a_copy_of_its_descriptor_is_open() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("cc");
+        let cfg = super::super::CompileCacheConfig::resolve(|k: &str| {
+            (k == "RESTACT_COMPILE_CACHE_DIR").then(|| root.to_str().unwrap().to_string())
+        })
+        .expect("resolve is not fatal")
+        .expect("a fresh private root enables the disk cache");
+        let cache = CompileCache::for_engine(cfg, &wasmtime::Engine::default());
+        let Ok(dirs) = cache.dirs(true) else { panic!("the cache directories are usable") };
+        let Ok(lock) = cache.lock(&dirs, Wait::Call) else { panic!("a fresh lock is free") };
+        // What a child forked before its exec holds: the same open file description.
+        let copy = lock.fd.try_clone().unwrap();
+        cache.bound_seams().set_budget(Duration::ZERO);
+        assert!(matches!(cache.lock(&dirs, Wait::Call), Err(Skip::Busy)), "control: a held lock is busy");
+        drop(lock);
+        assert!(cache.lock(&dirs, Wait::Call).is_ok(), "the copy kept the dropped lock");
+        drop(copy);
     }
 }

@@ -10,7 +10,7 @@
 //!
 //! The backends are the executor's store (Mem, Fs and PostgreSQL when `RESTACT_DATABASE_URL` is set);
 //! the host's idempotency table is the in-process one here. The process-isolation and PostgreSQL
-//! `Idempotency-Key` legs, and the killed-worker cells, are `scripts/http-verb-edge-test.sh`.
+//! `Idempotency-Key` legs, and the killed-worker cells, are `scripts/http-verbs-test.sh`.
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use super::http_probe::probe_bytes;
@@ -30,6 +30,9 @@ use crate::tests::grants_tests::{backends, token, uniq, SECRET};
 
 const SHA: &str = "http-edge-test:probe";
 const DEADLINE: Duration = Duration::from_secs(10);
+// A cell parks a frame at the gate while it does other work; a wall the hold can pass ends the frame as Timeout
+// on a loaded runner, so the cells' own wall is far above any hold.
+const WALL_MS: u64 = 60_000;
 
 struct Edge {
     st: Arc<AppState>,
@@ -54,9 +57,11 @@ impl R {
 /// A host over `store` with the HTTP-verb switch on and `origins` as the listed redirect origins.
 fn edge_on(store: Arc<dyn Store>, origins: &[&str]) -> Edge {
     let exec = WasmtimeExecutor::new(store.clone()).expect("executor");
-    let (component, _census) = crate::compile_cache::load_component(None, &exec.ctx.engine, &probe_bytes()).expect("the probe is a component");
+    let (component, _census) =
+        crate::compile_cache::load_component(None, &exec.ctx.engine, &probe_bytes()).expect("the probe is a component");
     let ip = exec.ctx.linker.instantiate_pre(&component).expect("the host defines every import the probe uses");
-    let pre: VerbPre = Arc::new(PluginObjectComposeEventLlmHttpHandlerPre::new(ip).expect("the probe implements the verb world"));
+    let pre: VerbPre =
+        Arc::new(PluginObjectComposeEventLlmHttpHandlerPre::new(ip).expect("the probe implements the verb world"));
     exec.ctx.pre_cache.lock_safe().insert(SHA, pre, 0, &super::pre_cache::Key::Host);
     let exec = Arc::new(exec);
     let st = crate::tests::http_tests::mk_state(exec.clone(), Some(SECRET.to_vec()), Default::default());
@@ -86,7 +91,10 @@ async fn send(e: &Edge, method: &str, uri: &str, who: &str, extra: &[(&str, &str
     for (k, v) in extra {
         b = b.header(*k, *v);
     }
-    let resp = crate::build_router(e.st.clone(), Vec::new()).oneshot(b.body(Body::from(body)).expect("request")).await.expect("response");
+    let resp = crate::build_router(e.st.clone(), Vec::new())
+        .oneshot(b.body(Body::from(body)).expect("request"))
+        .await
+        .expect("response");
     let (status, headers) = (resp.status(), resp.headers().clone());
     let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX).await.expect("body");
     let text = String::from_utf8_lossy(&bytes).to_string();
@@ -101,7 +109,9 @@ async fn deploy(e: &Edge, route: &str, kind: &str, extra: &str) {
     for kv in extra.split('&').filter(|s| !s.is_empty()) {
         let (k, v) = kv.split_once('=').expect("key=value");
         match k {
-            "redirects" => redirects = if v == "same-origin" { Redirects::SameOrigin } else { Redirects::ListedOrigins },
+            "redirects" => {
+                redirects = if v == "same-origin" { Redirects::SameOrigin } else { Redirects::ListedOrigins }
+            }
             "http_produces" => produces = v.split(',').map(str::to_string).collect(),
             "calls" => calls = v.split(',').map(str::to_string).collect(),
             other => panic!("unknown fixture parameter {other}"),
@@ -112,9 +122,13 @@ async fn deploy(e: &Edge, route: &str, kind: &str, extra: &str) {
         object,
         verb,
         DeployedVerb {
+            call_owners: Default::default(),
+            declared: Default::default(),
+            owner_authored: false,
+            code_writer: crate::registry::CodeWriter::NotOwner,
             sha256: SHA.to_string(),
             kind: if kind == "action" { VerbKind::Action } else { VerbKind::Function },
-            limits: Limits::default(),
+            limits: Limits { wall_clock_ms: WALL_MS, ..Limits::default() },
             imports: [
                 "rest-act:plugin/request@0.1.0",
                 "rest-act:plugin/response@0.1.0",
@@ -136,7 +150,14 @@ async fn deploy(e: &Edge, route: &str, kind: &str, extra: &str) {
             produces: None,
             description: None,
             requires: Vec::new(),
-            http: Some(HttpDecl { request_headers: Vec::new(), produces, redirects, verify: None }),
+            http: Some(HttpDecl {
+                request_query: Vec::new(),
+                request_query_any: false,
+                request_headers: Vec::new(),
+                produces,
+                redirects,
+                verify: None,
+            }),
             schemas: Default::default(),
             data_properties: vec![],
             runs_as_owner: false,
@@ -175,11 +196,11 @@ fn compose(route: &str) -> Value {
 /// GET a function; its ops ride in `?input=`.
 async fn get(e: &Edge, route: &str, script: &[Value], extra: &[(&str, &str)]) -> R {
     let input = String::from_utf8(ops(script)).unwrap();
-    send(e, "GET", &format!("/v1/{route}?input={}", enc(&input)), "alice", extra, "application/json", Vec::new()).await
+    send(e, "GET", &format!("/act/{route}?input={}", enc(&input)), "alice", extra, "application/json", Vec::new()).await
 }
 
 async fn post(e: &Edge, route: &str, who: &str, script: &[Value], extra: &[(&str, &str)]) -> R {
-    send(e, "POST", &format!("/v1/{route}"), who, extra, "application/json", ops(script)).await
+    send(e, "POST", &format!("/act/{route}"), who, extra, "application/json", ops(script)).await
 }
 
 fn value_of(e: &Edge, path: &str) -> Option<String> {
@@ -203,9 +224,11 @@ fn gate(e: &Edge, route: &str) -> Gate {
     let (reached_tx, release_rx) = (std::sync::Mutex::new(reached_tx), std::sync::Mutex::new(release_rx));
     let object = route.split(':').next().unwrap();
     seed(e, object);
+    let mut spec = NativeVerbSpec::new(VerbKind::Function, Policy::owner_only("alice"));
+    spec.limits.wall_clock_ms = WALL_MS;
     e.exec.register_native_verb(
         route,
-        NativeVerbSpec::new(VerbKind::Function, Policy::owner_only("alice")),
+        spec,
         Arc::new(move |_ctx: &mut NativeCtx| {
             reached_tx.lock().unwrap().send(()).ok();
             // The 20 s bound keeps a broken test from hanging.
@@ -312,7 +335,8 @@ async fn the_etag_covers_the_content_language_and_is_framed() {
     let e = edge();
     let route = format!("{}/m:tag", uniq("t7"));
     deploy(&e, &route, "function", "").await;
-    let tag = |r: &R| r.h("etag").unwrap_or_else(|| panic!("a 200 carries an ETag: {} {}", r.status, r.text)).to_string();
+    let tag =
+        |r: &R| r.h("etag").unwrap_or_else(|| panic!("a 200 carries an ETag: {} {}", r.status, r.text)).to_string();
 
     let fr = get(&e, &route, &[hdr("Content-Language", "fr"), body("same body")], &[]).await;
     let de = get(&e, &route, &[hdr("Content-Language", "de"), body("same body")], &[]).await;
@@ -332,13 +356,33 @@ async fn html_stays_inline_and_svg_set_inline_becomes_an_attachment_with_its_fil
     let route = format!("{}/m:page", uniq("t7"));
     deploy(&e, &route, "function", "&http_produces=text/html,image/svg+xml").await;
 
-    let page = get(&e, &route, &[ctype("text/html"), hdr("Content-Disposition", "inline; filename=\"p.html\""), body("<p>x</p>")], &[]).await;
+    let page = get(
+        &e,
+        &route,
+        &[ctype("text/html"), hdr("Content-Disposition", "inline; filename=\"p.html\""), body("<p>x</p>")],
+        &[],
+    )
+    .await;
     assert_eq!(page.status, StatusCode::OK, "{}", page.text);
-    assert_eq!(page.h("content-disposition"), Some("inline; filename=\"p.html\""), "html is the one script-capable type kept inline");
+    assert_eq!(
+        page.h("content-disposition"),
+        Some("inline; filename=\"p.html\""),
+        "html is the one script-capable type kept inline"
+    );
 
-    let svg = get(&e, &route, &[ctype("image/svg+xml"), hdr("Content-Disposition", "inline; filename=\"logo.svg\""), body("<svg/>")], &[]).await;
+    let svg = get(
+        &e,
+        &route,
+        &[ctype("image/svg+xml"), hdr("Content-Disposition", "inline; filename=\"logo.svg\""), body("<svg/>")],
+        &[],
+    )
+    .await;
     assert_eq!(svg.status, StatusCode::OK, "{}", svg.text);
-    assert_eq!(svg.h("content-disposition"), Some("attachment; filename=\"logo.svg\""), "forced to attachment, the file name kept");
+    assert_eq!(
+        svg.h("content-disposition"),
+        Some("attachment; filename=\"logo.svg\""),
+        "forced to attachment, the file name kept"
+    );
     // Hardening runs last, so the headers it sets are on a verb-built response too.
     assert_eq!(svg.h("x-content-type-options"), Some("nosniff"));
     assert!(svg.h("content-security-policy").is_some(), "the strict CSP is on the response");
@@ -349,7 +393,14 @@ async fn respond_async_is_ignored_for_an_http_verb() {
     let e = edge();
     let route = format!("{}/m:run", uniq("t7"));
     deploy(&e, &route, "action", "&redirects=same-origin").await;
-    let r = post(&e, &route, "alice", &[status(201), hdr("Location", "/made/1"), body("made")], &[("prefer", "respond-async")]).await;
+    let r = post(
+        &e,
+        &route,
+        "alice",
+        &[status(201), hdr("Location", "/made/1"), body("made")],
+        &[("prefer", "respond-async")],
+    )
+    .await;
     assert_eq!(r.status, StatusCode::CREATED, "the verb's own response, not 202: {}", r.text);
     assert_eq!(r.h("location"), Some("/made/1"), "the verb's Location, not an operation resource");
     assert_eq!(r.text, "made");
@@ -362,16 +413,36 @@ async fn the_cors_layer_exposes_content_disposition() {
         None,
         crate::auth::TrustedHeaders::default(),
         None,
+        &crate::tests::cors_registry_tests::every_token(),
+        &Default::default(),
     )
     .expect("CORS on");
-    let app = axum::Router::new().route("/v1", axum::routing::get(|| async { "ok" })).layer(layer);
+    let app = axum::Router::new().route("/act", axum::routing::get(|| async { "ok" })).layer(layer);
     let resp = app
-        .oneshot(Request::builder().method("GET").uri("/v1").header(header::ORIGIN, "http://localhost:8090").body(Body::empty()).unwrap())
+        .oneshot(
+            Request::builder()
+                .method("GET")
+                .uri("/act")
+                .header(header::ORIGIN, "http://localhost:8090")
+                .body(Body::empty())
+                .unwrap(),
+        )
         .await
         .unwrap();
-    let exposed = resp.headers().get(header::ACCESS_CONTROL_EXPOSE_HEADERS).and_then(|v| v.to_str().ok()).unwrap_or("").to_ascii_lowercase();
-    assert!(exposed.contains("location") && exposed.contains("etag"), "control: the layer exposes headers at all: {exposed}");
-    assert!(exposed.contains("content-disposition"), "a browser reads the file name off an HTTP verb's response: {exposed}");
+    let exposed = resp
+        .headers()
+        .get(header::ACCESS_CONTROL_EXPOSE_HEADERS)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    assert!(
+        exposed.contains("location") && exposed.contains("etag"),
+        "control: the layer exposes headers at all: {exposed}"
+    );
+    assert!(
+        exposed.contains("content-disposition"),
+        "a browser reads the file name off an HTTP verb's response: {exposed}"
+    );
 }
 
 // ---- Idempotency-Key ----------------------------------------------------------------------------
@@ -385,10 +456,18 @@ async fn an_idempotent_replay_returns_the_original_status_and_headers_to_that_ca
         deploy(&e, &route, "action", "").await;
         seed(&e, &obj);
 
-        let first = post(&e, &route, "alice", &[set("v1"), status(201), hdr("Content-Language", "fr"), body("first")], &[("idempotency-key", "k1")]).await;
+        let first = post(
+            &e,
+            &route,
+            "alice",
+            &[set("v1"), status(201), hdr("Content-Language", "fr"), body("first")],
+            &[("idempotency-key", "k1")],
+        )
+        .await;
         assert_eq!(first.status, StatusCode::CREATED, "[{}] {}", be.name, first.text);
         // A replay answers whatever the second request asked for; only the stored response may come back.
-        let again = post(&e, &route, "alice", &[set("v2"), status(200), body("second")], &[("idempotency-key", "k1")]).await;
+        let again =
+            post(&e, &route, "alice", &[set("v2"), status(200), body("second")], &[("idempotency-key", "k1")]).await;
         assert_eq!(again.status, StatusCode::CREATED, "[{}] the original status: {}", be.name, again.text);
         assert_eq!(again.h("content-language"), Some("fr"), "[{}] the original header fields", be.name);
         assert_eq!(again.text, "first", "[{}] the original body", be.name);
@@ -396,7 +475,12 @@ async fn an_idempotent_replay_returns_the_original_status_and_headers_to_that_ca
 
         // The claim is scoped to the principal: bob's use of the same key is his own run.
         let bob = post(&e, &route, "bob", &[status(202), body("bob's")], &[("idempotency-key", "k1")]).await;
-        assert_eq!((bob.status, bob.text.as_str()), (StatusCode::ACCEPTED, "bob's"), "[{}] another principal never replays alice's", be.name);
+        assert_eq!(
+            (bob.status, bob.text.as_str()),
+            (StatusCode::ACCEPTED, "bob's"),
+            "[{}] another principal never replays alice's",
+            be.name
+        );
     }
 }
 
@@ -411,7 +495,12 @@ async fn a_4xx_result_is_not_replayed_and_the_second_call_runs() {
         assert_eq!(first.status.as_u16(), code, "{}", first.text);
         assert_eq!(first.text, "refused", "the verb's own body");
         let second = post(&e, &route, "alice", &[status(201), body("ran")], &[("idempotency-key", &key)]).await;
-        assert_eq!((second.status, second.text.as_str()), (StatusCode::CREATED, "ran"), "a {code} released the claim, so the second call ran: {}", second.text);
+        assert_eq!(
+            (second.status, second.text.as_str()),
+            (StatusCode::CREATED, "ran"),
+            "a {code} released the claim, so the second call ran: {}",
+            second.text
+        );
     }
 }
 
@@ -430,7 +519,10 @@ async fn an_envelope_without_the_format_byte_is_not_read_as_v2() {
     for (name, bytes) in seeded {
         let key = format!("k-{}", name.replace(' ', "-"));
         let ck = format!("alice\u{0}{route}\u{0}{key}");
-        assert!(matches!(e.st.shared.idem_claim(&ck), crate::shared_state::IdemOutcome::Claimed), "{name}: setup claims the key");
+        assert!(
+            matches!(e.st.shared.idem_claim(&ck), crate::shared_state::IdemOutcome::Claimed),
+            "{name}: setup claims the key"
+        );
         e.st.shared.idem_commit(&ck, bytes);
         let r = post(&e, &route, "alice", &[status(201), body("ran")], &[("idempotency-key", &key)]).await;
         assert_eq!(r.status, StatusCode::INTERNAL_SERVER_ERROR, "{name}: {}", r.text);
@@ -458,18 +550,23 @@ async fn a_disconnected_keyed_request_keeps_its_claim_and_the_commit_is_replayed
         let (route2, slow2) = (route.clone(), slow.clone());
         let h = tokio::spawn(async move { post(&e2, &route2, "alice", &slow2, &[("idempotency-key", "kd")]).await });
         let reached = g.reached;
-        tokio::task::spawn_blocking(move || reached.recv_timeout(DEADLINE)).await.unwrap().unwrap_or_else(|_| panic!("[{}] the verb never reached the gate", be.name));
+        tokio::task::spawn_blocking(move || reached.recv_timeout(DEADLINE))
+            .await
+            .unwrap()
+            .unwrap_or_else(|_| panic!("[{}] the verb never reached the gate", be.name));
         h.abort();
         assert!(h.await.unwrap_err().is_cancelled(), "[{}] the first request is dropped while its verb runs", be.name);
 
-        let during = post(&e, &route, "alice", &[set("v2"), status(200), body("second")], &[("idempotency-key", "kd")]).await;
+        let during =
+            post(&e, &route, "alice", &[set("v2"), status(200), body("second")], &[("idempotency-key", "kd")]).await;
         assert_eq!(during.status, StatusCode::CONFLICT, "[{}] a resend during the run: {}", be.name, during.text);
-        assert_eq!(during.json["restact_code"], "conflict", "[{}] {}", be.name, during.text);
+        assert_eq!(during.json["restact_code"], "request-in-flight", "[{}] {}", be.name, during.text);
 
         g.release.send(()).ok();
         let t = Instant::now();
         let settled = loop {
-            let r = post(&e, &route, "alice", &[set("v2"), status(200), body("second")], &[("idempotency-key", "kd")]).await;
+            let r = post(&e, &route, "alice", &[set("v2"), status(200), body("second")], &[("idempotency-key", "kd")])
+                .await;
             if r.status != StatusCode::CONFLICT {
                 break r;
             }

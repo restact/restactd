@@ -1,5 +1,7 @@
 //! `http-probe`: a test verb for the HTTP verb frame (ADR-0161). The ops it runs are listed in `ops.rs`; this
-//! component has none of the ops that need a token beyond `verb-http-handler`, which `http-probe-gated` adds.
+//! component has none of the ops that need a token beyond `verb-http-handler`, which `http-probe-gated` and
+//! `http-probe-query` add.
+#[rustfmt::skip]
 #[allow(warnings)]
 mod bindings;
 mod ops;

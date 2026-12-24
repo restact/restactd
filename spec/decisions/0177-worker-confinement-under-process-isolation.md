@@ -3,12 +3,12 @@ status: accepted
 amends: [164]
 summary: >-
   Under RESTACT_ISOLATION=process each worker confines itself before it reads its request: a Landlock domain limited to the
-  store, the compile cache and the system libraries, plus a seccomp socket() filter. RESTACT_WORKER_CONFINEMENT defaults to
+  store and the system libraries, plus a seccomp filter (sockets, exec, new processes). RESTACT_WORKER_CONFINEMENT defaults to
   required, so a host without Landlock refuses to start. Workers get an allowlisted environment; the compile child gets its own domain.
 ---
 # ADR-0177 — Workers confine themselves under process isolation
 
-**Amended by [ADR-0180](0180-workers-hold-no-compile-cache-key.md) (2026-11-18):** D4's grants drop the cache root, every execute right and the global `/proc` read; D5 adds the cache root to the withheld paths and drops the default key from stdin; D6's exec, fork and ptrace denial becomes possible; D7 reads one request frame at step 4 and sends queries only after step 8; D8's workers spawn no child; D9's `WireRequest` drops the compile limits and cache root and carries K_b and the artifact answer cap; and the #1511 residual is replaced.
+**Amended by [ADR-0180](0180-workers-hold-no-compile-cache-key.md) (2026-11-18):** D4's grants drop the cache root, every execute right and the global `/proc` read; D5 adds the cache root to the withheld paths and drops the default key from stdin; D6's exec, fork and ptrace denial becomes possible (added 2026-12-24, restactd#1720); D7 reads one request frame at step 4 and sends queries only after step 8; D8's workers spawn no child; D9's `WireRequest` drops the compile limits and cache root and carries K_b and the artifact answer cap; and the #1511 residual is replaced.
 
 **Status.** Accepted 2026-11-17: a maintainer ruled on the design (Option B, defaults D1 to D9, and the socket filter of B2c). **Date:**
 2026-11-17 · **Amends:** ADR-0164 (the compile child gets a Landlock domain) · **Feature token:** none · **Driven by:** restactd#1512 ·
@@ -103,7 +103,9 @@ seccompiler's architecture-validation prologue. That is stricter than the `EACCE
 and the runners never make such a call. On any other architecture, or where the filter cannot install, `required` refuses to
 start, `best-effort` warns and runs with Landlock only, and `off` skips it. Landlock still limits a PostgreSQL worker's TCP to the database port on ABI 4 and newer.
 
-*Amended by [ADR-0180](0180-workers-hold-no-compile-cache-key.md):* no rule carries execute, so no program file can be run by path. Landlock does not path-check a memfd, so a worker can still run code through `memfd_create` and `execveat`, but it keeps the same domain, seccomp filter and `no_new_privs` and gains no reach. The denial of exec, fork and ptrace stays possible and is tracked in [#1720](https://github.com/stackumi/restactd/issues/1720).
+*Amended by [ADR-0180](0180-workers-hold-no-compile-cache-key.md):* no rule carries execute, so no program file can be run by path. Landlock does not path-check a memfd, so the filter refuses exec itself.
+
+*Amended 2026-12-24 (restactd#1720):* the filter also refuses `execve`, `execveat`, `ptrace`, `fork`, `vfork` and any `clone` without `CLONE_THREAD`, with `EACCES`, for both kinds. A worker therefore starts no process and runs no second program, a memfd included; an escape can still run native code inside the worker. `clone3` passes its flags in memory, which a filter cannot read, so it answers `ENOSYS` and glibc starts the thread with `clone`. The x32 numbers of `execve`, `ptrace` and `execveat` differ from the plain ones and are named separately. Where `best-effort` drops the filter, a worker can still do all of this.
 
 **D7. The worker's sequence.** A worker runs these steps while it is single-threaded, in this order:
 
@@ -169,8 +171,8 @@ which also closes the start-up window ADR-0178 D2 leaves open.
   compromised server with `CAP_SETUID` could become root. It would also need group modes on the data directory and a redesign of
   the owner checks in the store and the cache. It adds only kernels without Landlock and macOS over this decision. Not planned.
 - **seccomp alone.** A syscall denylist cuts the kernel surface but cannot say which files or ports a worker may use, and it does
-  not stop the `/proc` routes. It is the socket filter here, beside Landlock, and a wider denylist (exec, fork, ptrace, the mount
-  family) waits until workers spawn no compile child.
+  not stop the `/proc` routes. It is the socket filter here, beside Landlock, which also refuses exec, new processes and ptrace now that workers spawn no
+  compile child. A wider denylist (the mount family) is not part of this decision.
 - **Only the non-dumpable parent (ADR-0178).** It breaks operator tooling and covers about two of the routes above. It stays as the
   second layer.
 - **A default of `best-effort`.** An operator who set isolation for its boundary would run unconfined on a kernel without

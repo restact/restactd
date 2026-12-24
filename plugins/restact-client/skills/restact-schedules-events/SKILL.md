@@ -1,6 +1,6 @@
 ---
 name: restact-schedules-events
-description: Automate a REST:ACT (restact) server — async operations, timers, and event-driven verbs. Use for 202 Accepted responses and /operations/{id} polling, Idempotency-Key retry-safe actions, registering schedules (POST /v1/schedules with intervalSeconds), or event subscriptions (POST /v1/subscriptions) that fire a verb when an object publishes.
+description: Automate a REST:ACT (restact) server — async operations, timers, and event-driven verbs. Use for 202 Accepted responses and /operations/{id} polling, Idempotency-Key retry-safe actions, registering schedules (POST /act/schedules with intervalSeconds), or event subscriptions (POST /act/subscriptions) that fire a verb when an object publishes.
 ---
 
 # Async, schedules & subscriptions
@@ -8,13 +8,13 @@ description: Automate a REST:ACT (restact) server — async operations, timers, 
 > **Prefer the bundled MCP tools when available** for the target verbs
 > themselves. This plugin ships the `restact` MCP server (the `restact mcp`
 > bridge, launched via `.mcp.json`) — its `tools/call` maps onto the same
-> `GET`/`POST /v1/<obj>:<verb>` invocation these mechanisms fire into.
+> `GET`/`POST /act/<obj>:<verb>` invocation these mechanisms fire into.
 > Registering and inspecting the mechanisms has dedicated MCP tools, which
 > send your configured bearer for you: `create_schedule` (needs the
 > `schedules` feature), `create_subscription` (needs `verb-subscriptions`),
 > `list_registrations`, `delete_registration` (requires `kind`:
-> `"schedule"` or `"subscription"`) and `get_operation` (needs
-> `async-operations`). The three writes are listed only when the bridge runs
+> `"schedule"` or `"subscription"`) and `get_operation` (takes `name`,
+> `operations/<id>`; needs `async-operations`). The three writes are listed only when the bridge runs
 > with `--allow-registrations`; a tool whose feature the host does not
 > advertise is absent. The HTTP workflow below is the same wire contract, for
 > clients without MCP.
@@ -41,7 +41,7 @@ description: Automate a REST:ACT (restact) server — async operations, timers, 
 
 The `Location` header is your handle. It is a reference: on a server with a path prefix it
 reads `/restact/operations/<id>`, and the script resolves it against the base URL (a bare
-id works too). The token goes only to the base URL's own origin.
+id works too). The token goes only to a URL under the base URL (its origin and path prefix).
 
 ```sh
 scripts/watch-operation.sh <base-url> <Location-as-received> --token "$TOKEN"
@@ -50,26 +50,26 @@ scripts/watch-operation.sh <base-url> <Location-as-received> --token "$TOKEN"
 Polls until `done: true`, prints the final `{result}` or `{error}`, exits
 nonzero on error/timeout. **Operations are owner-scoped** — poll with the same
 identity that invoked, or you'll see `404`. For actions you might retry, always
-send an `Idempotency-Key` (same key → same result, no double execution).
+send an `Idempotency-Key` (same key → same result, no double execution after a lost answer; a synchronous run that ended in an error keeps no result, so a repeat runs it again).
 Full semantics + the retry pattern: `references/async-operations.md`.
 
 ## Schedules (periodic server-side work)
 
 ```sh
 curl -gsS -X POST -H 'Content-Type: application/json' -H "Authorization: Bearer $TOKEN" \
-  --data-binary '{"target":"npc:tick","intervalSeconds":60}' "$BASE/v1/schedules"
+  --data-binary '{"target":"npc:tick","intervalSeconds":60}' "$BASE/act/schedules"
 ```
 
 The target must be a deployed **action** you may execute; it fires under
 *your* authority and quota. Servers enforce an interval floor and per-tenant
-registration caps. List/read/delete under `/v1/schedules[/{id}]` (you see only
+registration caps. List/read/delete under `/act/schedules[/{id}]` (you see only
 yours). Details: `references/schedules-subscriptions.md`.
 
 ## Subscriptions (react to object events)
 
 ```sh
 curl -gsS -X POST -H 'Content-Type: application/json' -H "Authorization: Bearer $TOKEN" \
-  --data-binary '{"topic":"rooms/lobby","target":"npc:react"}' "$BASE/v1/subscriptions"
+  --data-binary '{"topic":"rooms/lobby","target":"npc:react"}' "$BASE/act/subscriptions"
 ```
 
 Fires your action with the event as input whenever `rooms/lobby` publishes
@@ -92,7 +92,7 @@ read access (feature `verb-subscriptions-read-gate`). Details: `references/sched
 Registrations persist and keep firing (and consuming your quota) until
 deleted. When an experiment ends: call `list_registrations`, then
 `delete_registration` (with its `kind`) for each id you registered. Without
-MCP: `GET /v1/schedules` + `GET /v1/subscriptions` with your token, `DELETE`
+MCP: `GET /act/schedules` + `GET /act/subscriptions` with your token, `DELETE`
 each id you registered.
 
 ## Related skills

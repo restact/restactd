@@ -58,7 +58,10 @@ pub(super) fn worker_script(dir: &Path, level: &str, hold: Option<&Hold>, pg_url
     let pg = pg_url
         .map(|u| format!("RESTACT_DATABASE_URL='{u}'\nRESTACT_PG_ALLOW_PLAINTEXT=1\nexport RESTACT_DATABASE_URL RESTACT_PG_ALLOW_PLAINTEXT\n"))
         .unwrap_or_default();
-    let body = format!("#!/bin/sh\nRESTACT_CONSISTENCY='{level}'\nexport RESTACT_CONSISTENCY\n{pg}{wait}exec '{}' \"$@\"\n", host.display());
+    let body = format!(
+        "#!/bin/sh\nRESTACT_CONSISTENCY='{level}'\nexport RESTACT_CONSISTENCY\n{pg}{wait}exec '{}' \"$@\"\n",
+        host.display()
+    );
     std::fs::write(&script, body).unwrap();
     std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
     script
@@ -138,12 +141,23 @@ impl Rig {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn build(be: Be, level: &str, hold: bool, stub: Option<String>, calls_cap: Option<u64>, pg: Option<(Arc<dyn Store>, String)>, tune: &Tune) -> Rig {
+    fn build(
+        be: Be,
+        level: &str,
+        hold: bool,
+        stub: Option<String>,
+        calls_cap: Option<u64>,
+        pg: Option<(Arc<dyn Store>, String)>,
+        tune: &Tune,
+    ) -> Rig {
         let dir = tempfile::tempdir().expect("tempdir");
         let pg_url = pg.as_ref().map(|p| p.1.clone());
         let store: Arc<dyn Store> = match pg {
             Some((s, _)) => s,
-            None => Arc::new(FsStore::open_with_caps(crate::store::fs_store_root(dir.path()), None, tune.storage_cap).expect("store")),
+            None => Arc::new(
+                FsStore::open_with_caps(crate::store::fs_store_root(dir.path()), None, tune.storage_cap)
+                    .expect("store"),
+            ),
         };
         let fault = tune.fault.then(|| crate::tests::fault_store_tests::FaultStore::new(store.clone()));
         let store: Arc<dyn Store> = match &fault {
@@ -173,7 +187,11 @@ impl Rig {
                 a
             }
             Be::Proc => {
-                let mut pe = crate::process_exec::ProcessExecutor::new(inner, pg_url.is_none().then(|| dir.path().to_str().unwrap().to_string())).expect("process executor");
+                let mut pe = crate::process_exec::ProcessExecutor::new(
+                    inner,
+                    pg_url.is_none().then(|| dir.path().to_str().unwrap().to_string()),
+                )
+                .expect("process executor");
                 pe.set_confinement(None);
                 pe.with_test_compile_child();
                 let exe = match stub {
@@ -193,7 +211,9 @@ impl Rig {
             }
         };
         // The handler token is advertised, as a host with the switch on does; a worker takes the set from the request.
-        exec.set_advertised_features(Arc::new(std::collections::BTreeSet::from([crate::http_verb::TOKEN_HANDLERS.to_string()])));
+        exec.set_advertised_features(Arc::new(std::collections::BTreeSet::from([
+            crate::http_verb::TOKEN_HANDLERS.to_string()
+        ])));
         Rig { be, exec, store, bus, quotas, dir, sha, hold, fault, wasm }
     }
 
@@ -203,7 +223,16 @@ impl Rig {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn put_record(&self, route: &str, kind: &str, sha: &str, imports: &[&str], http: Option<&HttpDecl>, calls: &[&str], extra: Value) {
+    fn put_record(
+        &self,
+        route: &str,
+        kind: &str,
+        sha: &str,
+        imports: &[&str],
+        http: Option<&HttpDecl>,
+        calls: &[&str],
+        extra: Value,
+    ) {
         let mut v = json!({
             "route": route, "kind": kind, "sha256": sha,
             "fuel": 200_000_000u64, "memory_bytes": 32 * 1024 * 1024, "wall_clock_ms": 5_000,
@@ -266,18 +295,33 @@ impl Rig {
 
     /// [`Self::http`] under a request context, which is where the edge reads the claim's fate
     /// (`unknown_outcome`) and where the operator's listed origins come from.
-    fn http_in(&self, ctx: &Arc<crate::request::RequestContext>, route: &str, ops: &[Value]) -> Result<HttpOutcome, InvokeError> {
+    fn http_in(
+        &self,
+        ctx: &Arc<crate::request::RequestContext>,
+        route: &str,
+        ops: &[Value],
+    ) -> Result<HttpOutcome, InvokeError> {
         crate::request::with_request(ctx.clone(), || self.http(route, ops, "POST"))
     }
 }
 
 /// A request context as the edge builds it, with the operator's listed redirect origins.
 fn edge_ctx(origins: &[&str]) -> Arc<crate::request::RequestContext> {
-    Arc::new(crate::request::RequestContext::new("POST", Vec::new()).with_redirect_origins(origins.iter().map(|o| o.to_string()).collect()))
+    Arc::new(
+        crate::request::RequestContext::new("POST", Vec::new())
+            .with_redirect_origins(origins.iter().map(|o| o.to_string()).collect()),
+    )
 }
 
 fn decl() -> HttpDecl {
-    HttpDecl { request_headers: Vec::new(), produces: Vec::new(), redirects: Redirects::None, verify: None }
+    HttpDecl {
+        request_query: Vec::new(),
+        request_query_any: false,
+        request_headers: Vec::new(),
+        produces: Vec::new(),
+        redirects: Redirects::None,
+        verify: None,
+    }
 }
 
 fn backends() -> [Be; 2] {
@@ -386,7 +430,8 @@ fn the_stored_probe_runs_on_both_backends() {
     for be in backends() {
         let r = Rig::new(be, "conditional");
         let w = world(&r, Some(decl()), &[]);
-        let o = r.http(&w.route, &[body("hi")], "POST").unwrap_or_else(|e| panic!("[{be:?}] the probe did not run: {e:?}"));
+        let o =
+            r.http(&w.route, &[body("hi")], "POST").unwrap_or_else(|e| panic!("[{be:?}] the probe did not run: {e:?}"));
         assert_eq!(text(&o), "hi", "[{be:?}]");
     }
 }
@@ -401,9 +446,15 @@ fn the_outcome_carries_the_status_the_header_fields_and_the_content_type() {
         let r = Rig::new(be, "conditional");
         let d = HttpDecl { produces: vec!["text/csv".into()], ..decl() };
         let w = world(&r, Some(d), &[]);
-        let o = r.http(&w.route, &[status(202), header("content-language", "en"), ctype("text/csv"), body("a,b")], "POST").expect("runs");
+        let o = r
+            .http(&w.route, &[status(202), header("content-language", "en"), ctype("text/csv"), body("a,b")], "POST")
+            .expect("runs");
         assert_eq!(o.status, 202, "[{be:?}] the status the verb set");
-        assert!(o.headers.iter().any(|(n, v)| n == "content-language" && v == "en"), "[{be:?}] the header field: {:?}", o.headers);
+        assert!(
+            o.headers.iter().any(|(n, v)| n == "content-language" && v == "en"),
+            "[{be:?}] the header field: {:?}",
+            o.headers
+        );
         assert_eq!(o.content_type.as_deref(), Some("text/csv"), "[{be:?}] the content type");
         assert_eq!(text(&o), "a,b", "[{be:?}]");
         // Control: nothing set is a 200 with none of it.
@@ -420,13 +471,16 @@ fn the_assembled_response_is_checked_under_isolation() {
         let r = Rig::new(be, "conditional");
         let d = HttpDecl { redirects: Redirects::SameOrigin, ..decl() };
         let w = world(&r, Some(d), &[]);
-        for (name, ops) in [("303 without Location", vec![status(303), body("")]), ("204 with a body", vec![status(204), body("x")])] {
+        for (name, ops) in
+            [("303 without Location", vec![status(303), body("")]), ("204 with a body", vec![status(204), body("x")])]
+        {
             let e = r.http(&w.route, &ops, "POST").expect_err(&format!("[{be:?}] {name} must be refused"));
             let (s, code, _, _) = served(e);
             assert_eq!((s, code.as_str()), (500, "invalid-verb-response"), "[{be:?}] {name}");
         }
         // Controls: a 302 with a same-origin Location and a 204 without a body are served.
-        let o = r.http(&w.route, &[status(303), header("location", "/elsewhere")], "POST").expect("a complete redirect");
+        let o =
+            r.http(&w.route, &[status(303), header("location", "/elsewhere")], "POST").expect("a complete redirect");
         assert_eq!(o.status, 303, "[{be:?}] control");
         let o = r.http(&w.route, &[status(204)], "POST").expect("an empty 204");
         assert_eq!(o.status, 204, "[{be:?}] control");
@@ -463,11 +517,15 @@ fn the_root_sees_the_entrys_method_and_a_hook_inside_the_call_sees_post() {
             let w = world(&r, Some(decl()), &[]);
             // The bound object's hook records the method it sees as `m` on `hk/probe`.
             r.seed("hk/probe", None);
-            let hook = crate::wasm_exec::invoke_http_tests::guest(true, crate::wasm_exec::invoke_http_tests::HOOK_RECORDS_METHOD);
+            let hook = crate::wasm_exec::invoke_http_tests::guest(
+                true,
+                crate::wasm_exec::invoke_http_tests::HOOK_RECORDS_METHOD,
+            );
             r.put_hook(&w.bound, &hook, &["rest-act:plugin/request@0.1.0", "rest-act:plugin/object@0.1.0"]);
             let o = r.http(&w.route, &[json!({"op": "method"}), set("v1")], method).expect("runs");
             assert_eq!(text(&o), method, "[{be:?}] the root sees the entry's method");
-            let m = r.store.get_attrs("hk/probe").unwrap_or_default().get("m").and_then(|v| v.as_str().map(str::to_string));
+            let m =
+                r.store.get_attrs("hk/probe").unwrap_or_default().get("m").and_then(|v| v.as_str().map(str::to_string));
             assert_eq!(m.as_deref(), Some("POST"), "[{be:?}] {method}: the hook ran and saw the synthetic request");
         }
     }
@@ -486,15 +544,30 @@ fn a_409_discards_the_writes_hooks_and_events_and_a_201_commits_them_under_isola
             let o = r.http(&w.route, &writes(&w, Some(409)), "POST").expect("runs");
             assert_eq!(o.status, 409, "[{be:?}/{level}] the status reaches the outcome");
             assert_eq!(text(&o), "done", "[{be:?}/{level}] the body is still served");
-            assert_eq!((r.value(&w.bound).as_deref(), r.value(&w.foreign).as_deref()), (Some("v0"), Some("v0")), "[{be:?}/{level}] writes discarded");
+            assert_eq!(
+                (r.value(&w.bound).as_deref(), r.value(&w.foreign).as_deref()),
+                (Some("v0"), Some("v0")),
+                "[{be:?}/{level}] writes discarded"
+            );
             assert!(!r.fired(&w.mark_bound) && !r.fired(&w.mark_foreign), "[{be:?}/{level}] no hook fired");
-            assert!(r.events(&w.topic).is_empty() && r.events(&w.bound).is_empty() && r.events(&w.foreign).is_empty(), "[{be:?}/{level}] no event published");
+            assert!(
+                r.events(&w.topic).is_empty() && r.events(&w.bound).is_empty() && r.events(&w.foreign).is_empty(),
+                "[{be:?}/{level}] no event published"
+            );
 
             let o = r.http(&w.route, &writes(&w, Some(201)), "POST").expect("runs");
             assert_eq!(o.status, 201, "[{be:?}/{level}]");
-            assert_eq!((r.value(&w.bound).as_deref(), r.value(&w.foreign).as_deref()), (Some("v1"), Some("v2")), "[{be:?}/{level}] a 201 commits");
+            assert_eq!(
+                (r.value(&w.bound).as_deref(), r.value(&w.foreign).as_deref()),
+                (Some("v1"), Some("v2")),
+                "[{be:?}/{level}] a 201 commits"
+            );
             assert!(r.fired(&w.mark_bound) && r.fired(&w.mark_foreign), "[{be:?}/{level}] hooks fired");
-            assert_eq!(r.events(&w.topic), vec!["note".to_string()], "[{be:?}/{level}] the buffered event is published after the commit");
+            assert_eq!(
+                r.events(&w.topic),
+                vec!["note".to_string()],
+                "[{be:?}/{level}] the buffered event is published after the commit"
+            );
         }
     }
 }
@@ -507,10 +580,20 @@ fn remove_and_remove_at_are_buffered_under_isolation() {
             for (code, removed) in [(409u16, false), (201, true)] {
                 let r = Rig::new(be, level);
                 let w = world(&r, Some(decl()), &[]);
-                let o = r.http(&w.route, &[remove("value"), remove_at(&w.foreign, "value"), status(code), body("done")], "POST").expect("runs");
+                let o = r
+                    .http(
+                        &w.route,
+                        &[remove("value"), remove_at(&w.foreign, "value"), status(code), body("done")],
+                        "POST",
+                    )
+                    .expect("runs");
                 assert_eq!((o.status, text(&o).as_str()), (code, "done"), "[{be:?}/{level}]");
                 let want = if removed { None } else { Some("v0") };
-                assert_eq!((r.value(&w.bound).as_deref(), r.value(&w.foreign).as_deref()), (want, want), "[{be:?}/{level}] {code}");
+                assert_eq!(
+                    (r.value(&w.bound).as_deref(), r.value(&w.foreign).as_deref()),
+                    (want, want),
+                    "[{be:?}/{level}] {code}"
+                );
             }
         }
     }
@@ -547,11 +630,18 @@ fn an_http_frame_may_not_compose_an_action_or_a_star_edge_under_isolation() {
             let fun_input = serde_json::to_string(&[body("ran")]).unwrap();
 
             let t = text(&r.http(&w.route, &[compose("cm/act:go", &act_input)], "POST").expect("runs"));
-            assert!(t.contains("ERR:forbidden-side-effect:") && t.contains("an HTTP verb may call only functions in this version"), "[{be:?}/{level}] {t}");
+            assert!(
+                t.contains("ERR:forbidden-side-effect:")
+                    && t.contains("an HTTP verb may call only functions in this version"),
+                "[{be:?}/{level}] {t}"
+            );
             assert_eq!(r.value(&w.foreign).as_deref(), Some("v0"), "[{be:?}/{level}] the action did not run");
 
             let t = text(&r.http(&w.route, &[compose("cm/fun:peek", &fun_input)], "POST").expect("runs"));
-            assert!(t.contains("ERR:forbidden-side-effect:") && t.contains("'*:' pattern") && !t.contains("ran"), "[{be:?}/{level}] {t}");
+            assert!(
+                t.contains("ERR:forbidden-side-effect:") && t.contains("'*:' pattern") && !t.contains("ran"),
+                "[{be:?}/{level}] {t}"
+            );
 
             let t = text(&r.http(&exact.route, &[compose("cm/fun:peek", &fun_input)], "POST").expect("runs"));
             assert_eq!(t, "ran", "[{be:?}/{level}] control: an exact edge to a function is admitted");
@@ -590,7 +680,9 @@ pub(crate) fn floor_across_a_policy_change(r: &Rig) -> FloorOut {
     let hold = r.hold.clone().unwrap();
     let exec = r.exec.clone();
     let route = w.route.clone();
-    let h = std::thread::spawn(move || exec.invoke_http(&route, None, &who("alice"), serde_json::to_vec(&ops).unwrap(), entry("POST")));
+    let h = std::thread::spawn(move || {
+        exec.invoke_http(&route, None, &who("alice"), serde_json::to_vec(&ops).unwrap(), entry("POST"))
+    });
     hold.wait_started();
     policy_change(r, &w.topic);
     hold.release();
@@ -613,8 +705,15 @@ pub(crate) fn floor_across_a_policy_change(r: &Rig) -> FloorOut {
 fn an_event_published_across_a_policy_change_is_dropped_with_a_gap_under_isolation() {
     let r = Rig::held(Be::Proc, "conditional");
     let f = floor_across_a_policy_change(&r);
-    assert!(!r.events(&f.topic).contains(&"note".to_string()), "the event built before the change was published across it");
-    assert!(f.topic_live.iter().any(|x| x.0 == 0 && x.1 == "gap"), "its subscriber got no seq-0 gap: {:?}", f.topic_live);
+    assert!(
+        !r.events(&f.topic).contains(&"note".to_string()),
+        "the event built before the change was published across it"
+    );
+    assert!(
+        f.topic_live.iter().any(|x| x.0 == 0 && x.1 == "gap"),
+        "its subscriber got no seq-0 gap: {:?}",
+        f.topic_live
+    );
     assert_eq!(r.events(&f.other).len(), 1, "control: the topic no change touched keeps its event");
     assert_eq!(r.events(&f.before).len(), 1, "control: a change made before the frame started does not drop its event");
     assert_eq!(f.status, 201, "the outcome carries the status");
@@ -624,14 +723,21 @@ fn an_event_published_across_a_policy_change_is_dropped_with_a_gap_under_isolati
 
 /// Run a held frame whose stored record is rewritten after the parent has pinned it and before the worker
 /// starts. Returns the error, which must be the retryable 503.
-fn redeployed_between(r: &Rig, w: &W, ops: Vec<Value>, rewrite: impl FnOnce()) -> (InvokeError, Arc<crate::request::RequestContext>) {
+fn redeployed_between(
+    r: &Rig,
+    w: &W,
+    ops: Vec<Value>,
+    rewrite: impl FnOnce(),
+) -> (InvokeError, Arc<crate::request::RequestContext>) {
     let hold = r.hold.clone().expect("a held rig");
     let exec = r.exec.clone();
     let route = w.route.clone();
     let ctx = edge_ctx(&[]);
     let ctx2 = ctx.clone();
     let h = std::thread::spawn(move || {
-        crate::request::with_request(ctx2, || exec.invoke_http(&route, None, &who("alice"), serde_json::to_vec(&ops).unwrap(), entry("POST")))
+        crate::request::with_request(ctx2, || {
+            exec.invoke_http(&route, None, &who("alice"), serde_json::to_vec(&ops).unwrap(), entry("POST"))
+        })
     });
     hold.wait_started();
     rewrite();
@@ -654,11 +760,23 @@ fn a_redeploy_between_the_lookup_and_the_start_is_a_retryable_503_that_ran_nothi
     let r = Rig::held(Be::Proc, "atomic-invocation");
     let w = world(&r, Some(decl()), &[]);
     let (e, ctx) = redeployed_between(&r, &w, writes(&w, Some(201)), || {
-        r.put_record(&w.route, "action", &r.sha, &ALL_IMPORTS, Some(&decl()), &[], json!({"description": "redeployed"}));
+        r.put_record(
+            &w.route,
+            "action",
+            &r.sha,
+            &ALL_IMPORTS,
+            Some(&decl()),
+            &[],
+            json!({"description": "redeployed"}),
+        );
     });
     assert_retryable_503(e);
     assert!(!ctx.unknown_outcome(), "the verb never ran, so the edge releases its claim");
-    assert_eq!((r.value(&w.bound).as_deref(), r.value(&w.foreign).as_deref()), (Some("v0"), Some("v0")), "no persisted write");
+    assert_eq!(
+        (r.value(&w.bound).as_deref(), r.value(&w.foreign).as_deref()),
+        (Some("v0"), Some("v0")),
+        "no persisted write"
+    );
     assert!(!r.fired(&w.mark_bound) && !r.fired(&w.mark_foreign), "no hook fired");
     assert!(r.events(&w.topic).is_empty(), "no event published");
 }
@@ -676,7 +794,11 @@ fn a_narrowing_redeploy_never_yields_persisted_writes_with_a_500() {
     });
     assert_retryable_503(e);
     assert!(!ctx.unknown_outcome(), "the verb never ran, so the edge releases its claim");
-    assert_eq!((r.value(&w.bound).as_deref(), r.value(&w.foreign).as_deref()), (Some("v0"), Some("v0")), "no persisted write");
+    assert_eq!(
+        (r.value(&w.bound).as_deref(), r.value(&w.foreign).as_deref()),
+        (Some("v0"), Some("v0")),
+        "no persisted write"
+    );
 }
 
 /// Control for the two above: with no rewrite the same held frame runs and commits.
@@ -688,7 +810,9 @@ fn an_unchanged_deployment_passes_the_pin() {
     let exec = r.exec.clone();
     let route = w.route.clone();
     let ops = writes(&w, Some(201));
-    let h = std::thread::spawn(move || exec.invoke_http(&route, None, &who("alice"), serde_json::to_vec(&ops).unwrap(), entry("POST")));
+    let h = std::thread::spawn(move || {
+        exec.invoke_http(&route, None, &who("alice"), serde_json::to_vec(&ops).unwrap(), entry("POST"))
+    });
     hold.wait_started();
     hold.release();
     h.join().unwrap().expect("runs");
@@ -732,7 +856,10 @@ fn a_forged_worker_answer_is_turned_into_a_500_invalid_verb_response() {
         assert!(ctx.unknown_outcome(), "{name}: the worker may have committed, so the edge accepts the claim");
     }
     // Control: an honest answer through the same stub is served, so the refusals above are the check's.
-    let (r, w) = forged_rig(&forged(json!({"status": 201, "headers": [["content-language", "en"]], "content_type": null}), json!({})));
+    let (r, w) = forged_rig(&forged(
+        json!({"status": 201, "headers": [["content-language", "en"]], "content_type": null}),
+        json!({}),
+    ));
     let ctx = edge_ctx(&[]);
     let o = r.http_in(&ctx, &w.route, &[body("x")]).expect("an honest answer");
     assert_eq!(o.status, 201, "control");
@@ -749,14 +876,30 @@ fn a_forged_account_mark_or_status_in_the_reply_changes_nothing() {
         json!({"status": 418, "cost_account": {"Principal": "mallory"}, "mark": "forged", "http_entry": {"cost_account": {"Webhook": "mallory"}, "mark": "forged"}}),
     );
     let (r, w) = forged_rig(&reply);
-    assert!(r.quotas.exceeded("acct-x").is_none() && r.quotas.exceeded("evil").is_none(), "control: nothing is debited yet");
-    let o = r.exec.invoke_http(&w.route, None, &who("alice"), serde_json::to_vec(&[body("x")]).unwrap(), entry("POST").with_account(CostAccount::principal("acct-x"))).expect("runs");
+    assert!(
+        r.quotas.exceeded("acct-x").is_none() && r.quotas.exceeded("evil").is_none(),
+        "control: nothing is debited yet"
+    );
+    let o = r
+        .exec
+        .invoke_http(
+            &w.route,
+            None,
+            &who("alice"),
+            serde_json::to_vec(&[body("x")]).unwrap(),
+            entry("POST").with_account(CostAccount::principal("acct-x")),
+        )
+        .expect("runs");
     assert!(r.quotas.exceeded("acct-x").is_some(), "the debit landed on the entry's account");
     assert!(r.quotas.exceeded("evil").is_none(), "the forged account was never billed");
     assert_eq!(o.status, 201, "the status is http.status, not the top-level 418");
     let none = (0, 0);
     assert_eq!(r.quotas.account_usage(&CostAccount::webhook("mallory")), none, "a typed webhook forge bills nothing");
-    assert_eq!(r.quotas.account_usage(&CostAccount::principal("mallory")), none, "a typed principal forge bills nothing");
+    assert_eq!(
+        r.quotas.account_usage(&CostAccount::principal("mallory")),
+        none,
+        "a typed principal forge bills nothing"
+    );
     assert_eq!(r.quotas.account_egress_usage(&CostAccount::webhook("mallory")), (0, 0, 0), "nor does it tally egress");
 }
 
@@ -769,11 +912,17 @@ fn the_parent_publishes_a_workers_events_only_below_400() {
             let w = world(&r, Some(decl()), &[]);
             let ev = json!([[w.topic, "note", "{}", true]]);
             let reply = forged(json!({"status": code, "headers": [], "content_type": null}), json!({"events": ev}));
-            std::fs::write(r.dir.path().join("reply.json"), crate::frames::reply_frame(reply.to_string().as_bytes())).unwrap();
+            std::fs::write(r.dir.path().join("reply.json"), crate::frames::reply_frame(reply.to_string().as_bytes()))
+                .unwrap();
             (r, w)
         };
         let o = r.http(&w.route, &[body("x")], "POST").expect("runs");
-        assert_eq!(r.events(&w.topic).contains(&"note".to_string()), published, "status {code}: the worker's event is {}", if published { "published" } else { "dropped" });
+        assert_eq!(
+            r.events(&w.topic).contains(&"note".to_string()),
+            published,
+            "status {code}: the worker's event is {}",
+            if published { "published" } else { "dropped" }
+        );
         assert_eq!(o.status, code);
     }
 }
@@ -790,7 +939,8 @@ fn a_breaching_reply_publishes_none_of_its_events() {
         let r = Rig::stubbed(&json!({}));
         let w = world(&r, Some(decl()), &[]);
         let reply = forged(http, json!({"events": json!([[w.topic, "note", "{}", true]])}));
-        std::fs::write(r.dir.path().join("reply.json"), crate::frames::reply_frame(reply.to_string().as_bytes())).unwrap();
+        std::fs::write(r.dir.path().join("reply.json"), crate::frames::reply_frame(reply.to_string().as_bytes()))
+            .unwrap();
         let e = r.http(&w.route, &[body("x")], "POST").expect_err(name);
         assert_eq!(served(e).1, "invalid-verb-response", "{name}");
         assert!(!r.events(&w.topic).contains(&"note".to_string()), "{name}: the breaching reply's event was published");
@@ -806,11 +956,18 @@ fn listed_redirect_origins_hold_under_isolation() {
         let r = Rig::new(be, "conditional");
         let d = HttpDecl { redirects: Redirects::ListedOrigins, ..decl() };
         let w = world(&r, Some(d), &[]);
-        let go = |ctx: &Arc<crate::request::RequestContext>, url: &str| r.http_in(ctx, &w.route, &[status(303), header("location", url), body("")]);
+        let go = |ctx: &Arc<crate::request::RequestContext>, url: &str| {
+            r.http_in(ctx, &w.route, &[status(303), header("location", url), body("")])
+        };
         let listed = edge_ctx(&["https://ok.example"]);
-        let o = go(&listed, "https://ok.example/x").unwrap_or_else(|e| panic!("[{be:?}] a listed origin was refused: {e:?}"));
+        let o = go(&listed, "https://ok.example/x")
+            .unwrap_or_else(|e| panic!("[{be:?}] a listed origin was refused: {e:?}"));
         assert_eq!(o.status, 303, "[{be:?}]");
-        assert!(o.headers.iter().any(|(n, v)| n == "location" && v.starts_with("https://ok.example")), "[{be:?}] {:?}", o.headers);
+        assert!(
+            o.headers.iter().any(|(n, v)| n == "location" && v.starts_with("https://ok.example")),
+            "[{be:?}] {:?}",
+            o.headers
+        );
         let e = go(&listed, "https://evil.example/x").expect_err("an unlisted origin");
         let (st, code, _, _) = served(e);
         assert_eq!((st, code.as_str()), (500, "invalid-verb-response"), "[{be:?}] unlisted");
@@ -819,8 +976,44 @@ fn listed_redirect_origins_hold_under_isolation() {
     }
 }
 
+/// A `#f` Location keeps the request's query, which counts against the 8192-byte header total, and the worker
+/// holds that query masked: both backends serve exactly 8192 bytes, and refuse one byte more without committing or
+/// marking the outcome unknown. Kills: a mask that encodes shorter than the request's own query.
+#[test]
+fn a_fragment_location_meets_the_header_total_alike_on_both_backends() {
+    let mut refusals = Vec::new();
+    for be in backends() {
+        let r = Rig::new(be, "conditional");
+        let w = world(&r, Some(decl()), &[]);
+        let path = format!("/act/{}", w.route);
+        // `'` is sent as `%27`; the pad brings the field name and value to exactly 8192 bytes.
+        let pad = 8192 - "location".len() - path.len() - "?".len() - 3 * 2000 - "#f".len();
+        let go = |ctx: &Arc<crate::request::RequestContext>, pad: usize, value: &str| {
+            let target = format!("{path}?{}{}", "'".repeat(2000), "a".repeat(pad));
+            let ops = [set(value), status(201), header("location", "#f"), body("")];
+            let e = entry("POST").with_target(&target);
+            let input = serde_json::to_vec(&ops).unwrap();
+            crate::request::with_request(ctx.clone(), || r.exec.invoke_http(&w.route, None, &who("alice"), input, e))
+        };
+        let o =
+            go(&edge_ctx(&[]), pad, "v1").unwrap_or_else(|e| panic!("[{be:?}] 8192 bytes are within the total: {e:?}"));
+        let sent: usize = o.headers.iter().map(|(n, v)| n.len() + v.len()).sum();
+        assert_eq!(sent, 8192, "[{be:?}]");
+        let ctx = edge_ctx(&[]);
+        let (st, code, detail, _) = served(go(&ctx, pad + 1, "v2").expect_err("one byte over the total"));
+        assert_eq!((st, code.as_str()), (500, "invalid-verb-response"), "[{be:?}] {detail}");
+        assert!(!ctx.unknown_outcome(), "[{be:?}] a plain refusal, not a worker-integrity breach");
+        assert_eq!(r.value(&w.bound).as_deref(), Some("v1"), "[{be:?}] the refused run committed nothing");
+        refusals.push(detail);
+    }
+    assert_eq!(refusals[0], refusals[1], "the two backends refuse with one detail");
+}
+
 /// The server's request-header configuration with the default ceiling, as the switch alone gives it.
-fn header_cfg(deny_identity: &[crate::http_verb::IdentityHeader], extra_ceiling: &[&str]) -> crate::http_verb::HttpVerbsConfig {
+fn header_cfg(
+    deny_identity: &[crate::http_verb::IdentityHeader],
+    extra_ceiling: &[&str],
+) -> crate::http_verb::HttpVerbsConfig {
     let v = crate::http_verb::EnvValues { handlers: Some("on"), ..Default::default() };
     let mut cfg = crate::http_verb::config_from_values(&v).expect("config").expect("the switch is on");
     Arc::make_mut(&mut cfg.ceiling).extend(extra_ceiling.iter().map(|s| s.to_string()));
@@ -839,7 +1032,10 @@ fn a_stored_cookie_is_501_from_the_parent_under_isolation() {
         let mut raw = axum::http::HeaderMap::new();
         raw.insert("cookie", "session=s3cr3t".parse().unwrap());
         let e = entry("POST").with_request(&raw, &header_cfg(&[], &[]));
-        let err = r.exec.invoke_http(&w.route, None, &who("alice"), serde_json::to_vec(&[body("x")]).unwrap(), e).expect_err("refused");
+        let err = r
+            .exec
+            .invoke_http(&w.route, None, &who("alice"), serde_json::to_vec(&[body("x")]).unwrap(), e)
+            .expect_err("refused");
         let (status, code, detail, _) = served(err);
         assert_eq!((status, code.as_str()), (501, "unsupported-feature"), "[{be:?}] {detail}");
         assert!(!detail.to_ascii_lowercase().contains("cookie") && !detail.contains("s3cr3t"), "[{be:?}] {detail}");
@@ -856,7 +1052,10 @@ fn a_stored_oidc_token_header_is_501_from_the_parent_under_isolation() {
         raw.insert("x-id-token", "eyJ.tok.en".parse().unwrap());
         let idh = [crate::http_verb::IdentityHeader { name: "X-Id-Token".into(), source: "RESTACT_OIDC_JWT_HEADER" }];
         let e = entry("POST").with_request(&raw, &header_cfg(&idh, &["x-id-token"]));
-        let err = r.exec.invoke_http(&w.route, None, &who("alice"), serde_json::to_vec(&[body("x")]).unwrap(), e).expect_err("refused");
+        let err = r
+            .exec
+            .invoke_http(&w.route, None, &who("alice"), serde_json::to_vec(&[body("x")]).unwrap(), e)
+            .expect_err("refused");
         let (status, code, detail, _) = served(err);
         assert_eq!((status, code.as_str()), (501, "unsupported-feature"), "[{be:?}] {detail}");
         assert!(!detail.to_ascii_lowercase().contains("x-id-token") && !detail.contains("eyJ"), "[{be:?}] {detail}");
@@ -910,14 +1109,104 @@ fn an_over_quota_caller_gets_429_before_a_400_under_isolation() {
     let send = |v: &[u8]| {
         let mut raw = axum::http::HeaderMap::new();
         raw.insert("x-github-event", axum::http::HeaderValue::from_bytes(v).unwrap());
-        r.exec.invoke_http(&w.route, None, &who("alice"), serde_json::to_vec(&[body("x")]).unwrap(), entry("POST").with_request(&raw, &cfg))
+        r.exec.invoke_http(
+            &w.route,
+            None,
+            &who("alice"),
+            serde_json::to_vec(&[body("x")]).unwrap(),
+            entry("POST").with_request(&raw, &cfg),
+        )
     };
     let _ = send(b"push");
     let (st, code, detail, _) = served(send(b"a\x80b").expect_err("refused"));
     assert_eq!((st, code.as_str()), (429, "quota"), "{detail}");
 }
 
+/// The parent hands a worker only the query pairs the pinned record declares, and only to a caller its execute
+/// policy admits on a matching kind; a worker never holds a name the verb did not declare, so a guest can never
+/// show a regression here. A refused or undeclared name is not in the serialised hand-over either.
+/// Kills: a hand-over that carries the raw query, or selects it before the execute and kind gates.
+#[test]
+fn the_worker_is_handed_only_the_declared_query_pairs() {
+    use crate::http_verb::frame::HttpEntry;
+    use crate::process_exec::HttpRun;
+    use crate::query_params::ParsedQuery;
+    let r = Rig::new(Be::InProc, "conditional");
+    let wasm = r.wasm.clone().expect("in-process executor");
+    let q = Arc::new(ParsedQuery::parse("tag=a&zz=secret-b&tag=c"));
+    let star = world(&r, Some(HttpDecl { request_query: vec!["tag".into()], request_query_any: true, ..decl() }), &[]);
+    let strict = world(&r, Some(HttpDecl { request_query: vec!["tag".into()], ..decl() }), &[]);
+    let wire = |route: &str, e: HttpEntry, required: Option<VerbKind>, p: &Principal| {
+        let e = e.with_query(q.clone()).with_target("/act/a:b?tag=a&zz=secret-b&tag=c");
+        let run = HttpRun::new(&wasm, route, &e, required, p).expect("a run");
+        let json = serde_json::to_string(&run.wire).unwrap();
+        assert!(!json.contains("zz") && !json.contains("secret-b"), "the raw query reached the hand-over: {json}");
+        run.wire.query
+    };
+    let want = vec![("tag".to_string(), "a".to_string()), ("tag".to_string(), "c".to_string())];
+    let none: Vec<(String, String)> = Vec::new();
+    assert_eq!(wire(&star.route, entry("POST"), Some(VerbKind::Action), &who("alice")), want, "route, owner");
+    assert_eq!(wire(&star.route, entry("POST"), None, &who("alice")), want, "route, any kind");
+    assert_eq!(wire(&star.route, HttpEntry::accessor("PUT"), Some(VerbKind::Action), &who("alice")), want, "accessor");
+    assert_eq!(wire(&star.route, entry("POST"), Some(VerbKind::Action), &who("bob")), none, "a caller refused execute");
+    assert_eq!(wire(&star.route, entry("POST"), Some(VerbKind::Function), &who("alice")), none, "a kind mismatch");
+    assert_eq!(
+        wire(&strict.route, entry("POST"), Some(VerbKind::Action), &who("alice")),
+        none,
+        "a refused route query"
+    );
+    assert_eq!(
+        wire(&strict.route, HttpEntry::accessor("PUT"), Some(VerbKind::Action), &who("alice")),
+        none,
+        "a refused accessor query"
+    );
+}
+
 mod webhook_account;
+
+/// A policy that names each of two `readers:` objects in several entries costs the parent one read of each
+/// per request, with the same answers on both backends (ADR-0108 D7). The parent's checks are the root
+/// pre-check and, under isolation, the gate that selects the declared header fields; the worker reads its
+/// own store handle, which the parent's fault store does not count.
+#[test]
+fn repeated_readers_entries_cost_the_parent_one_read_per_path_per_request() {
+    for be in backends() {
+        let r = Rig::tuned(be, "conditional", &Tune { fault: true, ..Tune::default() });
+        let w = world(&r, Some(decl()), &[]);
+        let alice = who("alice");
+        let (ws1, ws2) = ("irw/ws1", "irw/ws2");
+        for (path, read) in [(ws1, r#"["owner","sub:bob"]"#), (ws2, r#"["owner"]"#)] {
+            let mut a = Attrs::new();
+            a.insert("n".into(), json!("1"));
+            a.insert("$policy".into(), json!(format!(r#"{{"read":{read},"write":["owner"],"delete":["owner"]}}"#)));
+            r.exec.object_put(path, &alice, a, None).unwrap_or_else(|e| panic!("seed {path}: {e:?}"));
+        }
+        let mut execute: Vec<String> = Vec::new();
+        for _ in 0..3 {
+            execute.extend([ws1, ws2].map(|p| format!("readers:{p}")));
+        }
+        r.put_record(&w.route, "action", &r.sha, &ALL_IMPORTS, Some(&decl()), &[], json!({"execute": execute}));
+        let fault = r.fault.clone().expect("fault store");
+
+        for (who_, want) in [("bob", 200u16), ("carol", 403), ("bob", 200)] {
+            let before = fault.get_attrs_log().len();
+            let got = crate::request::with_request(edge_ctx(&[]), || {
+                r.exec.invoke_http(&w.route, None, &who(who_), serde_json::to_vec(&[body("x")]).unwrap(), entry("POST"))
+            });
+            let status = match got {
+                Ok(o) => o.status,
+                Err(e) => served(e).0,
+            };
+            assert_eq!(status, want, "[{be:?}] {who_}");
+            let log = fault.get_attrs_log()[before..].to_vec();
+            for p in [ws1, ws2] {
+                let n = log.iter().filter(|l| l.as_str() == p).count();
+                assert!(n <= 1, "[{be:?}] {who_}: the parent read {p} {n} times in one request: {log:?}");
+            }
+            assert!(log.iter().any(|l| l == ws1), "[{be:?}] {who_}: the counter did not see the walk: {log:?}");
+        }
+    }
+}
 
 /// The worker's reply flag comes from the request context it runs the invocation in, and an HTTP frame
 /// runs in a context of its own: a commit fault must still reach the flag (ADR-0161 D21).
@@ -930,7 +1219,14 @@ fn a_commit_fault_in_an_http_frame_reaches_the_workers_unknown_outcome_flag() {
     fault.fail_put_attrs(&w.bound);
     let wasm = r.wasm.clone().expect("in-process executor");
     let (out, flagged) = crate::worker::run_in_request_context(|| {
-        wasm.invoke_metered_http(&w.route, None, &who("alice"), serde_json::to_vec(&[set("v1")]).unwrap(), &entry("POST"), Vec::new())
+        wasm.invoke_metered_http(
+            &w.route,
+            None,
+            &who("alice"),
+            serde_json::to_vec(&[set("v1")]).unwrap(),
+            &entry("POST"),
+            Vec::new(),
+        )
     });
     assert!(fault.injected() > 0, "the commit's write must have hit the fault");
     assert!(out.0.is_err(), "a faulted commit fails the invocation");

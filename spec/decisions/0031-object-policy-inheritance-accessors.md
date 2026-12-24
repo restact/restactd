@@ -9,6 +9,8 @@ summary: >-
 ---
 # ADR-0031 — Object-level policy, property value inheritance, and accessor-verb dispatch
 
+Amended by [ADR-0200](0200-nested-anchor-policy-managed-by-anchor-above.md): a governed object's $policy is managed by the nearest marked anchor above it alone, so the "and, for an anchor that is itself governed, its own owner too" clause no longer holds.
+
 ## Context
 
 CRUD on the bare-object data plane ([ADR-0023](0023-object-data-capability.md)) had three gaps that
@@ -105,6 +107,11 @@ inherited values or defaults into the object's attributes. It keeps holder-admit
 separate map, and the bound `get` falls back to the gated default as before. Where this ADR names
 `inherited_value_for` or snapshot seeding (here, Rationale, Consequences), it describes the code
 before that amendment.*
+
+**Amendment (2026-12-23, restactd#2360):** the values one read inherits, with the declared defaults it
+uses, may take at most 32 MiB once parsed (the host's estimate). Past that the read answers `507`
+`memory-limit`. See the amendment of the same date in [ADR-0112](0112-property-acl-only-narrows.md).
+Accepted by Christopher Byrd, 2026-12-23.
 
 **Existence is "has its own stored data"; inheritance only *enriches* an existing object.** An object
 exists on the data plane iff it has its own stored attributes (the same notion as `GET /v1`).

@@ -22,7 +22,7 @@ function invoke(input) {
 ```sh
 curl -gs -o /dev/null -w '%{http_code}\n' -X POST \
   -H 'Content-Type: text/javascript' --data-binary @tick.js \
-  'http://localhost:8080/v1/modules?verb=heartbeat:tick&kind=action&lang=text/javascript'
+  'http://localhost:8080/act/modules?verb=heartbeat:tick&kind=action&lang=text/javascript'
 ```
 
 ```text
@@ -34,12 +34,12 @@ curl -gs -o /dev/null -w '%{http_code}\n' -X POST \
 ```sh
 curl -i -X POST -H 'Content-Type: application/json' \
   -d '{"target":"heartbeat:tick","intervalSeconds":10}' \
-  http://localhost:8080/v1/schedules
+  http://localhost:8080/act/schedules
 ```
 
 ```http
 HTTP/1.1 201 Created
-location: /v1/schedules/sch-0-AdKFRNknAN1IU5xghK6QBA
+location: /act/schedules/sch-0-AdKFRNknAN1IU5xghK6QBA
 
 {"createdAt":1792341560,"id":"sch-0-AdKFRNknAN1IU5xghK6QBA","intervalSeconds":10,"kind":"schedule","nextFireAt":1792341570,"owner":"anonymous","target":"heartbeat:tick"}
 ```
@@ -47,14 +47,14 @@ location: /v1/schedules/sch-0-AdKFRNknAN1IU5xghK6QBA
 Wait half a minute and read the counter:
 
 ```sh
-curl http://localhost:8080/v1/heartbeat
+curl http://localhost:8080/act/heartbeat
 ```
 
 ```json
 {"count":"3"}
 ```
 
-`lastFiredAt` appears on the schedule record after its first run and advances each time it runs. List schedules with `GET /v1/schedules` and remove one with `DELETE /v1/schedules/<id>`, which answers `204`. Once that answers `204` (or an operator reset returns), the schedule never fires again and a restart does not bring it back; a run already under way may finish.
+`lastFiredAt` appears on the schedule record after its first run and advances each time it runs. List schedules with `GET /act/schedules` and remove one with `DELETE /act/schedules/<id>`, which answers `204`. Once that answers `204` (or an operator reset returns), the schedule never fires again and a restart does not bring it back; a run already under way may finish.
 
 A body with a member the host does not know is refused `400`.
 
@@ -64,7 +64,7 @@ A schedule record also says how its last run went and when the next is due:
 {"id":"sch-0-AdKFRNknAN1IU5xghK6QBA","kind":"schedule","intervalSeconds":10,"lastFiredAt":1792341663,"nextFireAt":1792341673,"lastOutcome":"error","lastError":{"code":"trap","at":1792341663},"consecutiveFailures":3,"owner":"anonymous","target":"heartbeat:tick"}
 ```
 
-`lastOutcome` is `ok`, `error` or `skipped`. `consecutiveFailures` counts failed runs in a row and an `ok` resets it. `lastError.code` is a standard error code such as `trap` or `timeout`; if the action fails with a code of its own you see `application-error`, if the host failed you see `internal`, and the message is never kept. `lastError` stays after a later `ok`; only `lastOutcome` and `consecutiveFailures` change. `skipped` means the host did not run the action, because you were over quota (`quota`) or the delegation behind the registration ended (`delegation-bound`); it leaves the failure count alone. Subscriptions carry the same members, without `nextFireAt`. You cannot set any of them.
+`lastOutcome` is `ok`, `error` or `skipped`. `consecutiveFailures` counts failed runs in a row and an `ok` resets it. `lastError.code` is a standard error code such as `trap` or `timeout`; a script that does not catch an error gives `script-error`, if the action fails with a code of its own you see `application-error`, if the host failed you see `internal`, and the message is never kept. `lastError` stays after a later `ok`; only `lastOutcome` and `consecutiveFailures` change. `skipped` means the host did not run the action, because you were over quota (`quota`), the delegation behind the registration ended (`delegation-bound`), or the target's code, or the code of a verb it composes, was written under a delegation (`delegation-bound`; the paragraph on lent authority below says how to find that verb); it leaves the failure count alone. Subscriptions carry the same members, without `nextFireAt`. You cannot set any of them.
 
 Registration is validated up front:
 
@@ -74,17 +74,18 @@ Registration is validated up front:
 | a `target` that is not a deployed verb | `400`, `target 'nope:x' does not resolve to a deployed verb` |
 | a `target` that is a function | `400`; only actions can be scheduled |
 | any create while the host is busy with reads | `503` with `Retry-After: 1`; nothing was registered, so retry it |
+| any create whose store write fails | `503` with no `Retry-After`; the outcome is unknown, so list your registrations before repeating it (with PostgreSQL, wait a minute first: the list can lag by `RESTACT_PG_RESYNC_INTERVAL_SECS`) |
 
 ## 3. Register a subscription
 
 A subscription binds a topic, which is an object path, to an action. Any change to that object fires the action.
 
 ```sh
-curl -X PUT -H 'Content-Type: application/json' -d '{"color":"red"}' http://localhost:8080/v1/widget/7
+curl -X PUT -H 'Content-Type: application/json' -d '{"color":"red"}' http://localhost:8080/act/widget/7
 
 curl -X POST -H 'Content-Type: application/json' \
   -d '{"topic":"widget/7","target":"heartbeat:tick"}' \
-  http://localhost:8080/v1/subscriptions
+  http://localhost:8080/act/subscriptions
 ```
 
 ```json
@@ -94,11 +95,11 @@ curl -X POST -H 'Content-Type: application/json' \
 Change the widget and read the counter again:
 
 ```sh
-curl -X PUT -H 'Content-Type: application/json' -d '{"color":"teal"}' http://localhost:8080/v1/widget/7
-curl http://localhost:8080/v1/heartbeat
+curl -X PUT -H 'Content-Type: application/json' -d '{"color":"teal"}' http://localhost:8080/act/widget/7
+curl http://localhost:8080/act/heartbeat
 ```
 
-The count goes up by one. The topic must exist and be readable by the person registering. Registering on a missing or unreadable object answers `404`, with the same answer in both cases. A host that is busy with reads can answer the create `503` with `Retry-After: 1`; nothing was registered, so retry it.
+The count goes up by one. The topic must exist and be readable by the person registering. Registering on a missing or unreadable object answers `404`, with the same answer in both cases. A host that is busy with reads can answer the create `503` with `Retry-After: 1`; nothing was registered, so retry it. A `503` with no `Retry-After` leaves the outcome unknown: list your subscriptions before repeating it, after the same wait with PostgreSQL.
 
 ## What the action receives
 
@@ -122,6 +123,10 @@ Up to four owners' firings run at once (fewer when `RESTACT_MAX_WASM_INFLIGHT` i
 
 Both kinds of firing run as the person who registered them. They carry that person's subject and nothing else, so a target must be executable by the registrant's subject alone. Registering a target the registrant cannot execute is refused with `403`, because the registration would never fire.
 
+A firing lends the registrant's authority to the target and to everything it composes, so each of those verbs that does not run as its owner runs only when its own owner wrote its current code with their own credential. The registration records the owner of the target's definition when you create it, and a firing runs only a target that belongs to you or to that owner. If another principal defines a more specific verb at the target's route afterwards, the firing records `error` with `lastError.code` `unavailable` and runs nothing; delete the registration and create it again once you have checked what the route now reaches. If a write-share holder replaced the target's code, a firing records `error` with `lastError.code` `unavailable` and does not run it, until the target's owner saves the code again. Code written by the owner's delegated token is `skipped` with `delegation-bound`, and so is a target that runs as its owner whose delegation has ended, whether or not the registration recorded the grant.
+
+To find the verb, look at the target and what it composes. `ownedByCaller` `false` in discovery on a verb you own is one sign that you did not write all of it (discovery has no owner filter, and it shows `false` on other principals' verbs too), and `GET <route>/history` shows `deployedBy` and `deployedVia` for each save. Neither is complete: a verb reowned to its writer and an agent that saves unchanged bytes again show neither. So when in doubt, save again, with your own credential, each verb you own that the firing reaches, and the next firing runs them. Saving a verb records the owner of the verb each of its exact routes reaches now, so check who owns each one first: a verb another principal put at a more specific route is a shadow, and saving would lend it your authority. A refusal for a verb that belongs to another principal is different: first find who owns the verb the route reaches. If another principal deployed it at a more specific route (a shadow), creating the registration again would record that principal as the target's owner and lend them your authority, so the fix is the route (a different target, or the shadow removed), not a new registration; delete the registration and create it again only once you have checked that the route reaches a verb you chose. See [Lent authority](../http-api.md#lent-authority).
+
 ## Restarts
 
 Registrations are stored with your data, so they survive a restart. A restarted host resumes each schedule from its last recorded firing. If one or more intervals were missed while the host was down, it fires once to catch up and then returns to the normal rhythm; it does not replay every missed interval.
@@ -133,7 +138,7 @@ To check it, register the 10-second schedule above, stop the host for about 35 s
 Once you configure authentication ([Add authentication](authentication.md)), an anonymous caller cannot register or delete anything (`401`). Schedules and subscriptions are owned by the caller who made them, and an anonymous caller owns none: its lists are empty and a `GET` of an id is `404`:
 
 ```sh
-curl -H "Authorization: Bearer $BOB" http://localhost:8080/v1/schedules
+curl -H "Authorization: Bearer $BOB" http://localhost:8080/act/schedules
 ```
 
 ```json

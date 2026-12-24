@@ -1,0 +1,16 @@
+[package]
+name = "obj-probe-wscope-sdk"
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0"
+rust-version = "1.88"
+publish = false
+
+# Write-scope conformance probe: `object` alone, so a server without `event` or `get-bytes` still accepts it.
+[dependencies]
+restact-sdk = { path = "../../sdk/rust", features = ["object"] }
+
+[lib]
+crate-type = ["cdylib"]
+
+[workspace]

@@ -10,9 +10,9 @@
 //! * `RESTACT_REQUIRE_PY=1`   the monty runner (`scripts/build-py-runner.sh`)
 //! * `RESTACT_REQUIRE_DEMO=1` the example verbs (`scripts/build-examples.sh`)
 //!
-//! [`scrub_nested_cargo_env`] lives here too: the tests that spawn a nested `cargo build --bin
+//! [`prepare_nested_cargo`] lives here too: the tests that spawn a nested `cargo build --bin
 //! restactd` call it so cargo's per-package test env cannot dirty ring's build fingerprint
-//! (restact#411).
+//! (restact#411), and so the build uses the pinned toolchain.
 //!
 //! Integration tests include this with `#[path = "../src/tests/require_artifact.rs"] mod
 //! require_artifact;`; the lib's unit tests reach it as `crate::tests::require_artifact` (declared in
@@ -94,40 +94,74 @@ pub fn scrub_nested_cargo_env(cmd: &mut std::process::Command) {
     }
 }
 
+/// Prepare a nested `cargo build`. A directly run test binary has no `RUSTUP_TOOLCHAIN`, and rustup would then
+/// install whatever a dependency's own `rust-toolchain.toml` names, so the repository's pin is named instead.
+pub fn prepare_nested_cargo(cmd: &mut std::process::Command) {
+    prepare_nested_cargo_with(cmd, std::env::var_os("RUSTUP_TOOLCHAIN").as_deref());
+}
+
+fn prepare_nested_cargo_with(cmd: &mut std::process::Command, toolchain: Option<&std::ffi::OsStr>) {
+    scrub_nested_cargo_env(cmd);
+    if toolchain.is_none() {
+        if let Some(pin) = pinned_toolchain() {
+            cmd.env("RUSTUP_TOOLCHAIN", pin);
+        }
+    }
+}
+
+/// The channel in the repository's `rust-toolchain.toml`; `None` outside a checkout.
+fn pinned_toolchain() -> Option<String> {
+    let file = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../rust-toolchain.toml");
+    let text = std::fs::read_to_string(file).ok()?;
+    text.lines().find_map(|line| {
+        let value = line.trim().strip_prefix("channel")?.trim_start().strip_prefix('=')?;
+        value.trim().strip_prefix('"')?.split('"').next().map(str::to_owned)
+    })
+}
+
 #[cfg(test)]
 mod scrub_tests {
     use super::is_per_package_var;
 
+    fn toolchain_override(cmd: &std::process::Command) -> Option<Option<&std::ffi::OsStr>> {
+        cmd.get_envs().find(|(k, _)| *k == "RUSTUP_TOOLCHAIN").map(|(_, v)| v)
+    }
+
+    #[test]
+    fn a_nested_cargo_build_without_a_toolchain_gets_the_repository_pin() {
+        let pin = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../rust-toolchain.toml");
+        let pin = std::fs::read_to_string(pin).unwrap();
+        let mut cmd = std::process::Command::new("cargo");
+        super::prepare_nested_cargo_with(&mut cmd, None);
+        let named = toolchain_override(&cmd).flatten().and_then(|v| v.to_str()).expect("RUSTUP_TOOLCHAIN is set");
+        assert!(
+            !named.is_empty() && pin.contains(&format!("channel = \"{named}\"")),
+            "not the pinned channel: {named}"
+        );
+        assert!(cmd.get_envs().any(|(k, v)| k == "CARGO_MANIFEST_DIR" && v.is_none()), "still scrubbed");
+    }
+
+    #[test]
+    fn a_nested_cargo_build_keeps_the_toolchain_it_inherits() {
+        let mut cmd = std::process::Command::new("cargo");
+        super::prepare_nested_cargo_with(&mut cmd, Some(std::ffi::OsStr::new("some-toolchain")));
+        assert_eq!(toolchain_override(&cmd), None, "a set value is left alone");
+    }
+
     #[test]
     fn nested_cargo_build_drops_per_package_env() {
-        for k in [
-            "CARGO_PKG_NAME",
-            "CARGO_PKG_VERSION_MAJOR",
-            "CARGO_MANIFEST_DIR",
-            "CARGO_MANIFEST_PATH",
-            "OUT_DIR",
-        ] {
+        for k in ["CARGO_PKG_NAME", "CARGO_PKG_VERSION_MAJOR", "CARGO_MANIFEST_DIR", "CARGO_MANIFEST_PATH", "OUT_DIR"] {
             assert!(is_per_package_var(k), "{k} must be scrubbed");
         }
-        for k in [
-            "CARGO",
-            "CARGO_HOME",
-            "RUSTUP_TOOLCHAIN",
-            "CARGO_TARGET_DIR",
-            "CARGO_INCREMENTAL",
-            "RUSTFLAGS",
-        ] {
+        for k in ["CARGO", "CARGO_HOME", "RUSTUP_TOOLCHAIN", "CARGO_TARGET_DIR", "CARGO_INCREMENTAL", "RUSTFLAGS"] {
             assert!(!is_per_package_var(k), "{k} must be kept");
         }
         // Against the real test environment: every per-package variable cargo exported here is
         // removed from the command, and nothing else is touched.
         let mut cmd = std::process::Command::new("cargo");
         super::scrub_nested_cargo_env(&mut cmd);
-        let removed: Vec<String> = cmd
-            .get_envs()
-            .filter(|(_, v)| v.is_none())
-            .map(|(k, _)| k.to_string_lossy().into_owned())
-            .collect();
+        let removed: Vec<String> =
+            cmd.get_envs().filter(|(_, v)| v.is_none()).map(|(k, _)| k.to_string_lossy().into_owned()).collect();
         let expected: Vec<String> = std::env::vars_os()
             .filter_map(|(k, _)| k.to_str().map(str::to_owned))
             .filter(|k| is_per_package_var(k))

@@ -3,8 +3,10 @@ slug: capability-confinement
 name: 'Capability confinement: a verb never exceeds its caller'
 sources:
   - path: host/src/wasm_exec/data.rs
+  - path: host/src/wasm_exec/data/inherit_pass.rs
   - path: host/src/wasm_exec.rs
   - path: host/src/wasm_exec/types.rs
+  - path: host/src/wasm_exec/creation.rs
   - path: host/src/wasm_exec/props.rs
   - path: host/src/policy.rs
   - path: host/src/store.rs
@@ -16,10 +18,13 @@ sources:
   - path: spec/decisions/0022-review-hardening-decisions.md
   - path: spec/decisions/0023-object-data-capability.md
   - path: spec/decisions/0044-runs-as-owner.md
+  - path: spec/decisions/0196-lent-authority-runs-only-owner-written-code.md
+  - path: spec/decisions/0197-lent-authority-reaches-only-owners-its-lender-chose.md
   - path: spec/decisions/0046-atomic-invocation-consistency.md
   - path: scripts/spike-smoke.sh
   - path: scripts/auth-test.sh
   - path: host/src/identity.rs
+  - path: host/src/write_scope.rs
   - path: spec/decisions/0173-pairwise-caller-identity.md
 ---
 
@@ -29,7 +34,7 @@ The threat model is **untrusted, possibly malicious uploads** (ADR-0003). A verb
 (ADR-0008): effective authority is the caller's authority intersected with the verb's declared
 capabilities and the object/verb policy. The one deliberate exception is `?runs_as=owner`
 (ADR-0044), which switches to the owner's subject-only principal (`registrant_principal` in
-`host/src/wasm_exec.rs`) only AFTER the execute check has passed against the real caller.
+`host/src/wasm_exec.rs`) only AFTER the execute check has passed against the real caller. That narrows C1 for what the switched frame composes: a frame whose authority is lent (below a `runs_as=owner` switch or a hook's root, or in a schedule or subscription firing) runs a verb that does not switch itself only when `DeployedVerb.code_writer` shows its owner wrote the current code with a full-authority credential (ADR-0196; the check is in `invoke_core_resolved`, before the switch). Before that writer check, a lent frame refuses a non-switching, non-native callee whose owner is neither the lender nor the owner pinned for the exact edge that admitted the call (`CallerCtx.pinned_owner`, read from `DeploymentRecord.call_owners` when the calling verb was written, or from `RegistrationRecord.target_owner` for a firing's root), so a `*:` pattern or a shadowing definition never runs a stranger's code on lent authority (ADR-0197).
 
 **C1 — the `object` capability never exceeds the caller.** The bound `get`/`set`/`remove` and
 `get-at`/`remove-at` resolve through `ExecCtx::buffered_prop_read_checked` / `buffered_prop_write_check` / `object_get_at_checked` in
@@ -39,11 +44,22 @@ property's ACL registry-wide against the object's `$owner` — identical to the 
 `read_object_checked` / `write_object_props_as`. The write-authorization core is factored once:
 `check_object_write` / `check_object_size` (data.rs), shared verbatim by the data plane, the
 buffered capability checks, and the ADR-0046 atomic commit (`persist_atomic` in wasm_exec.rs).
+The rules of a write that creates an object are one ordered list (`wasm_exec/creation.rs`): the write calls ask their
+admission rules from it, and the answer for an object the caller may not read walks the whole list over an empty path.
+`HostState::get_at_bound` answers a `get-at` of the bound object's own path (a literal comparison, as `set-at` makes) from the invocation's buffer for the names it wrote or removed, through the bound `get`'s read gate, and from a fresh store read for every other name (ADR-0080 amendment).
+
+`delete` and `delete-at` are not property helpers: both run the data plane's `ExecCtx::object_delete_as` (its `delete_authority` decides `$policy.delete` and the governing anchor). `delete-at` runs it at the call; a bound `delete` is checked against the snapshot at the call and run at commit, before the frame's other bound writes, and it closes only the deleted path, so the verb's `shared` members stay writable. Where a frame's writes commit together (the `atomic-invocation` level, and every HTTP frame) both buffer instead (`ObjData.deleted`, `ForeignBuf.deleted`, counted against `MAX_FOREIGN_PATHS`): `persist_atomic` re-runs the delete's checks under the sorted lock set (`delete_checks_locked`, with the other deleted paths as `departing`, so an anchor can go with the objects below it), then records each `onDelete` boundary and tombstone (`delete_prepare_locked`), and commits the deletions with the puts in one `Store::put_delete_batch`; the hooks fire after the locks are released.
+The data plane's cascading delete (strict binding) needs, for each anchored definition, the authority of a direct verb delete, and refuses `object-binding`, removing nothing, while one runs as its owner or has the invoker grant (ADR-0217). A request that carries `_cascade=refuse` is refused at the same point while any verb would be removed (ADR-0219).
+`remove-bytes` and `remove-bytes-at` take the binary reference off an object as a binary write would put it on: the same `blob_write_gate` through `ExecCtx::remove_blob_gate`, which answers a caller who may not read the object as an absent one (`not-found`). A removal of the bound object, or of a foreign one at the atomic level, is a tombstone of the three `$blob*` members that commits with the frame's writes; at the default level `ExecCtx::object_remove_blob` removes it at the call under the object's lock and fires `onChange`. A removal where no `$blob` is in view writes and publishes nothing.
+An inherited value follows the call's own writes: a write to another object drops every remembered value, the bound `get` and `get-at` walk the holders with the call's buffered writes in place of the stored records, under the same holder checks, and a successful `set-at-if` of the bound object's path replaces the loaded value and any buffered write of that name; the first such swap on an object loaded as absent also loads the stored row, owner included, and ends the pending create (ADR-0080 amendment). A `delete-at` drops every remembered value too, and a held `delete` of the bound object is skipped by that walk, so no `get` or `get-at` of the frame takes a value from a holder the call deleted (ADR-0080, ADR-0208).
+The values an object inherits are resolved by one pass over its ancestors (`ExecCtx::inherit_pass` in `host/src/wasm_exec/data/inherit_pass.rs`), which applies the holder checks and counts only what the caller may read toward the bound on one read's answer (ADR-0112). It also reports the nearest value or default it passed over because the caller may not read it, which only the host's own reads of a connector or a budget use. A bound verb is not refused for it: past the bound its snapshot seeds none and each `get` resolves its own value, and a frame keeps at most the bound of them (`keep_inherited`). A frame on lent authority (ADR-0196) seeds and keeps none: each `get` resolves the value again.
 A change to authorization belongs in that shared core, never in one caller of it.
+The write core also judges every incoming `$policy` by the data plane's rule before it reads the store, and stores it canonical (`canonical_policy_text` in `host/src/write_rules.rs`, ADR-0031).
+One rule is deliberately applied at every call site instead, through one helper: the invocation write scope (ADR-0187). It is not authorization of the caller, it is a deny-only bound the caller sets on one request, and it must also cover writes the shared core never sees (`event.publish`, the `runs_as` switch, a typed connector call). `write_scope_refusal`, beside `write_stateless_refusal` in `data.rs`, is the single predicate for a write by path: every write import and `publish` ask it. The `runs_as` switch in `invoke_core` and the connector call ask `TreeWriteScope::admits_owner` instead, since they decide on the owner of the verb or connector, not a path. The commit re-asks `write_scope_refusal` for each written object as a backstop. A new write function added without the call is unscoped, so the per-function cells in `scripts/verb-contract-test.sh` are its guard.
 Property values are typed JSON (ADR-0136): every writer (data plane, verb `set`/`set-at`/`set-at-if`, native `set_value`, lifecycle) passes `canonical_json::normalize_value` in `host/src/canonical_json.rs`, the single admission point for the I-JSON number rule and the `MAX_VALUE_DEPTH` bound (64 levels, a constant, not an environment variable); typed values grant no authority.
 
 **C2 — function purity.** Each frame carries its verb kind; a `function` may not mutate observable
-state: `object.set`/`set-at`/`remove`/`remove-at` and `event.publish` refuse with `403 forbidden-side-effect`, and
+state: `object.set`/`set-at`/`remove`/`remove-at`/`delete`/`delete-at`/`remove-bytes`/`remove-bytes-at` and `event.publish` refuse with `403 forbidden-side-effect`, and
 `compose.invoke` refuses a function→action edge, judged by the kind recorded for the edge when the caller was written
 (`DeploymentRecord.action_calls`, ADR-0043). Deploy-time, `validate_function_call_edges`
 (`wasm_exec/deploy.rs`) rejects a function whose declared call list names a deployed action, and
@@ -52,7 +68,9 @@ state: `object.set`/`set-at`/`remove`/`remove-at` and `event.publish` refuse wit
 
 The subject-matcher vocabulary (`public`/`owner`/`sub:`/`role:`/`group:`/`scope:`/`claim:`,
 plus the instance-only `prop:<name>`) lives in `host/src/policy.rs` and is shared by verb policy,
-property ACLs and `$policy`. The black-box proof is shell: `scripts/spike-smoke.sh`
+property ACLs and `$policy`. Verb policy also has `readers:<path>`, so a verb-policy check answers one of
+admits, refuses or could not tell (`policy::Decision`): the last is a store read that failed, is never an
+admission, and is answered `503` when no other matcher admits. The black-box proof is shell: `scripts/spike-smoke.sh`
 (the security spine) and `scripts/auth-test.sh`.
 
 **Identity is per frame and pairwise by default (ADR-0173).** The ambient `identity` interface answers from the

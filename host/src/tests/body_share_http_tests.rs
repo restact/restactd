@@ -83,7 +83,10 @@ fn assert_quota(r: &Resp, what: &str) {
     assert!(r.body.contains("\"restact_code\":\"quota\""), "{what}: {}", r.body);
     assert!(r.body.contains(BODY_DETAIL), "{what}: {}", r.body);
     assert_eq!(
-        r.headers.get(header::CONTENT_TYPE).and_then(|v| v.to_str().ok()).map(|s| s.starts_with("application/problem+json")),
+        r.headers
+            .get(header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .map(|s| s.starts_with("application/problem+json")),
         Some(true),
         "{what}: content type"
     );
@@ -111,9 +114,13 @@ async fn r1_an_anonymous_body_over_the_share_is_refused_with_429_part_way() {
     let st = state(true, false);
     let b = budget(&st);
     let _held = hold_anonymous(&b, 20 * KIB);
-    let r = call(&st, post("/v1/x:act", &[], streamed(8 * KIB))).await;
+    let r = call(&st, post("/act/x:act", &[], streamed(8 * KIB))).await;
     assert_quota(&r, "an anonymous 8 KiB body with 4 KiB of share free");
-    assert_eq!(settled(&b, 20 * KIB, 20 * KIB).await, (20 * KIB, 20 * KIB), "the refused request returns what it charged");
+    assert_eq!(
+        settled(&b, 20 * KIB, 20 * KIB).await,
+        (20 * KIB, 20 * KIB),
+        "the refused request returns what it charged"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -121,7 +128,7 @@ async fn r2_a_bad_credential_is_charged_to_the_share_like_no_credential() {
     let st = state(true, false);
     let b = budget(&st);
     let _held = hold_anonymous(&b, 20 * KIB);
-    let r = call(&st, post("/v1/x:act", &[("authorization", "Bearer junk")], streamed(8 * KIB))).await;
+    let r = call(&st, post("/act/x:act", &[("authorization", "Bearer junk")], streamed(8 * KIB))).await;
     assert_quota(&r, "a junk bearer is not a subject");
 }
 
@@ -131,7 +138,7 @@ async fn r3_a_full_share_does_not_refuse_an_authenticated_caller() {
     let b = budget(&st);
     let _held = hold_anonymous(&b, 20 * KIB);
     let alice = bearer(&token("alice"));
-    let r = call(&st, post("/v1/x:act", &[("authorization", &alice)], streamed(32 * KIB))).await;
+    let r = call(&st, post("/act/x:act", &[("authorization", &alice)], streamed(32 * KIB))).await;
     assert_eq!(r.status, StatusCode::NOT_FOUND, "admitted (the verb is not deployed): {}", r.body);
     assert_eq!(settled(&b, 20 * KIB, 20 * KIB).await, (20 * KIB, 20 * KIB), "alice's bytes never touched the share");
 }
@@ -147,7 +154,12 @@ async fn r4_a_declared_length_over_the_shares_room_is_refused_before_the_body_is
         flag.store(true, Ordering::SeqCst);
         f
     }));
-    let rq = Request::builder().method("POST").uri("/v1/x:act").header(header::CONTENT_LENGTH, 8 * KIB).body(body).expect("request");
+    let rq = Request::builder()
+        .method("POST")
+        .uri("/act/x:act")
+        .header(header::CONTENT_LENGTH, 8 * KIB)
+        .body(body)
+        .expect("request");
     let r = call(&st, rq).await;
     assert_quota(&r, "a declared 8 KiB body with 4 KiB of share free");
     assert!(!polled.load(Ordering::SeqCst), "the body must not be polled (no 100 Continue, nothing read)");
@@ -159,7 +171,7 @@ async fn r5_when_the_node_is_full_but_the_share_has_room_the_answer_is_503() {
     let b = budget(&st);
     let held = b.charge_for(Some("alice"));
     assert!(held.try_take(60 * KIB).is_ok());
-    let r = call(&st, post("/v1/x:act", &[], streamed(8 * KIB))).await;
+    let r = call(&st, post("/act/x:act", &[], streamed(8 * KIB))).await;
     assert_eq!(r.status, StatusCode::SERVICE_UNAVAILABLE, "{}", r.body);
     assert!(r.body.contains("\"restact_code\":\"unavailable\""), "{}", r.body);
     assert_eq!(r.headers.get(header::RETRY_AFTER).map(|v| v.as_bytes()), Some(&b"1"[..]));
@@ -170,8 +182,13 @@ async fn r5_when_the_node_is_full_but_the_share_has_room_the_answer_is_503() {
 async fn r6_an_open_host_has_no_share() {
     let st = state(false, false);
     let b = budget(&st);
-    let r = call(&st, post("/v1/x:act", &[], streamed(40 * KIB))).await;
-    assert_eq!(r.status, StatusCode::NOT_FOUND, "everyone is anonymous on an open host, so there is no share: {}", r.body);
+    let r = call(&st, post("/act/x:act", &[], streamed(40 * KIB))).await;
+    assert_eq!(
+        r.status,
+        StatusCode::NOT_FOUND,
+        "everyone is anonymous on an open host, so there is no share: {}",
+        r.body
+    );
     assert_eq!(settled(&b, 0, 0).await, (0, 0));
 }
 
@@ -223,7 +240,7 @@ async fn r9_a_webhook_shaped_delivery_is_still_anonymous_until_it_carries_a_cred
         ("x-slack-signature", "v0=00"),
         ("x-slack-request-timestamp", "1"),
     ];
-    let r = call(&st, post("/v1/x:act", &hdrs, streamed(8 * KIB))).await;
+    let r = call(&st, post("/act/x:act", &hdrs, streamed(8 * KIB))).await;
     assert_quota(&r, "a delivery carries no credential at the classifier");
 }
 
@@ -231,10 +248,15 @@ async fn r9_a_webhook_shaped_delivery_is_still_anonymous_until_it_carries_a_cred
 async fn r10_the_layer_never_answers_401_and_bodiless_requests_are_not_refused() {
     let st = state(true, false);
     let b = budget(&st);
-    let r = call(&st, post("/v1/x:act", &[("authorization", "Bearer junk")], streamed(KIB))).await;
+    let r = call(&st, post("/act/x:act", &[("authorization", "Bearer junk")], streamed(KIB))).await;
     assert_eq!(r.status, StatusCode::UNAUTHORIZED, "with room, a bad credential is the handler's 401: {}", r.body);
     let _held = hold_anonymous(&b, SHARE);
-    let rq = Request::builder().method("GET").uri("/v1/x").header("authorization", "Bearer junk").body(Body::empty()).expect("request");
+    let rq = Request::builder()
+        .method("GET")
+        .uri("/act/x")
+        .header("authorization", "Bearer junk")
+        .body(Body::empty())
+        .expect("request");
     let r = call(&st, rq).await;
     assert_eq!(r.status, StatusCode::UNAUTHORIZED, "a bodiless request never meets the share: {}", r.body);
 }
@@ -244,7 +266,7 @@ async fn r11_an_admitted_anonymous_body_returns_its_share_at_the_response_head()
     let st = state(true, false);
     let b = budget(&st);
     let _held = hold_anonymous(&b, 4 * KIB);
-    let r = call(&st, post("/v1/x:act", &[], streamed(8 * KIB))).await;
+    let r = call(&st, post("/act/x:act", &[], streamed(8 * KIB))).await;
     assert_admitted(&r, "an 8 KiB body with 20 KiB of share free");
     assert_eq!(settled(&b, 4 * KIB, 4 * KIB).await, (4 * KIB, 4 * KIB), "node and share settle to the held amount");
 }
@@ -259,14 +281,14 @@ async fn r12_the_layer_trusts_the_class_the_slot_step_decided() {
     let b = budget(&st);
     let _held = hold_anonymous(&b, SHARE);
 
-    let mut rq = post("/v1/x:act", &[], streamed(8 * KIB));
+    let mut rq = post("/act/x:act", &[], streamed(8 * KIB));
     rq.extensions_mut().insert(CallerClass(Some(verified("alice"))));
     let r = call(&st, rq).await;
     assert_admitted(&r, "a class of alice with no credential on the request");
     assert_eq!(settled(&b, SHARE, SHARE).await, (SHARE, SHARE), "charged with a subject, so the share is untouched");
 
     let alice = bearer(&token("alice"));
-    let mut rq = post("/v1/x:act", &[("authorization", &alice)], streamed(8 * KIB));
+    let mut rq = post("/act/x:act", &[("authorization", &alice)], streamed(8 * KIB));
     rq.extensions_mut().insert(CallerClass(None));
     let r = call(&st, rq).await;
     assert_quota(&r, "a class of anonymous with a valid token on the request: the layer does not re-classify");

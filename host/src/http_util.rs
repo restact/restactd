@@ -10,32 +10,40 @@ use axum::{
     body::Body,
     http::{
         header::{ALLOW, CONTENT_TYPE, ETAG},
-        HeaderValue, StatusCode,
+        HeaderValue, StatusCode, Uri,
     },
     response::Response,
 };
 
 use crate::wasm_exec::InvokeError;
 
+pub(crate) async fn healthz() -> &'static str {
+    "ok\n"
+}
+
+/// The 404 for a path nothing routes (ADR-0194 D2): `problem+json` naming the request path. The router's fallback,
+/// the dark admin and delegation routes and the reserved paths all answer it, so a client cannot tell them apart.
+pub(crate) fn not_found_response(req_path: &str) -> Response {
+    problem(StatusCode::NOT_FOUND, "not-found", format!("no resource at {req_path}"), req_path)
+}
+
+/// Axum-handler form of [`not_found_response`], mountable as a fallback.
+pub(crate) async fn not_found(uri: Uri) -> Response {
+    not_found_response(uri.path())
+}
+
 pub(crate) fn options_response(methods: &[&str]) -> Response {
     let mut resp = Response::new(Body::empty());
     *resp.status_mut() = StatusCode::NO_CONTENT;
-    resp.headers_mut().insert(
-        ALLOW,
-        HeaderValue::from_str(&methods.join(", ")).unwrap_or(HeaderValue::from_static("OPTIONS")),
-    );
+    resp.headers_mut()
+        .insert(ALLOW, HeaderValue::from_str(&methods.join(", ")).unwrap_or(HeaderValue::from_static("OPTIONS")));
     resp
 }
 
 /// The 405 for a fixed route: `Allow` reads the same slice the route's OPTIONS does, so they agree.
 pub(crate) fn not_allowed(methods: &[&str]) -> Response {
     let list = methods.join(", ");
-    let mut r = problem(
-        StatusCode::METHOD_NOT_ALLOWED,
-        "method-not-allowed",
-        format!("this path supports {list}"),
-        "",
-    );
+    let mut r = problem(StatusCode::METHOD_NOT_ALLOWED, "method-not-allowed", format!("this path supports {list}"), "");
     if let Ok(hv) = HeaderValue::from_str(&list) {
         r.headers_mut().insert(ALLOW, hv);
     }
@@ -60,7 +68,8 @@ pub(crate) fn invoke_error_to_problem(verb: &str, e: InvokeError) -> Response {
         // keeps the absence of a retry time too.
         InvokeError::Guest { code, message: text } | InvokeError::Remote { code, detail: text, .. }
             if code == "quota"
-                && (*text == crate::quota::QuotaHit::objects().detail() || *text == crate::quota::QuotaHit::storage().detail()) =>
+                && (*text == crate::quota::QuotaHit::objects().detail()
+                    || *text == crate::quota::QuotaHit::storage().detail()) =>
         {
             Some(None)
         }
@@ -69,9 +78,24 @@ pub(crate) fn invoke_error_to_problem(verb: &str, e: InvokeError) -> Response {
     };
     // The retry hint rides the error, not the status, so no other 503 gains the header (ADR-0161 D13).
     let retry_hint = matches!(&e, InvokeError::Superseded(_));
+    let parameter = match &e {
+        InvokeError::BadParameter { parameter, .. } => Some(parameter.clone()),
+        _ => None,
+    };
+    let blocking = match &e {
+        InvokeError::BlockedByVerbs { verbs, .. } => Some(verbs.clone()),
+        _ => None,
+    };
     let (status, code, detail) = invoke_error_parts(e);
     let absent = code == "verb-not-deployed";
-    let mut resp = problem(status, &code, detail, verb);
+    let mut resp = match blocking {
+        Some(verbs) => {
+            let mut body = problem_value(status, &code, detail, verb);
+            body["restact_blocking_verbs"] = serde_json::json!(verbs);
+            problem_response(status, &body)
+        }
+        None => problem_naming(status, &code, detail, verb, parameter.as_deref()),
+    };
     if retry_hint {
         resp.headers_mut().insert(axum::http::header::RETRY_AFTER, HeaderValue::from_static("1"));
     }
@@ -102,7 +126,9 @@ pub(crate) fn invoke_error_parts(e: InvokeError) -> (StatusCode, String, String)
         OutOfMemory => (StatusCode::INSUFFICIENT_STORAGE, "memory-limit".into(), "memory limit exceeded".into()),
         OutOfFuel => (StatusCode::TOO_MANY_REQUESTS, "cpu-budget".into(), "CPU budget exhausted".into()),
         // Shared-pool exhaustion is a compute-budget condition (frozen §Errors).
-        BudgetExhausted => (StatusCode::TOO_MANY_REQUESTS, "cpu-budget".into(), "shared request compute budget exhausted".into()),
+        BudgetExhausted => {
+            (StatusCode::TOO_MANY_REQUESTS, "cpu-budget".into(), "shared request compute budget exhausted".into())
+        }
         // Cycle, depth, and fan-out are all composition-bound violations → 508.
         Composition(m) => (StatusCode::LOOP_DETECTED, "composition-cycle".into(), m),
         // An object or an unaddressable route: neutral text, never "no verb deployed" (ADR-0138 D7).
@@ -113,6 +139,7 @@ pub(crate) fn invoke_error_parts(e: InvokeError) -> (StatusCode, String, String)
         // sub-invocation's host failure, its code is reserved — honor the
         // matching status; application codes fall back to 422.
         Guest { code, message } => (restact_status(&code), code, message),
+        ScriptLimit { limit, detail } => (restact_status(limit.code()), limit.code().into(), detail),
         MethodMismatch(k) => (
             StatusCode::METHOD_NOT_ALLOWED,
             "method-not-allowed".into(),
@@ -125,10 +152,16 @@ pub(crate) fn invoke_error_parts(e: InvokeError) -> (StatusCode, String, String)
         Quota(hit) => (StatusCode::TOO_MANY_REQUESTS, "quota".into(), hit.detail()),
         TooLarge(m) => (StatusCode::PAYLOAD_TOO_LARGE, "object-too-large".into(), m),
         FunctionSideEffect(m) => (StatusCode::FORBIDDEN, "forbidden-side-effect".into(), m),
-        BadRequest(m) => (StatusCode::BAD_REQUEST, "invalid-input".into(), m),
+        BadRequest(m) | BadParameter { detail: m, .. } => (StatusCode::BAD_REQUEST, "invalid-input".into(), m),
         // A worker's reply takes the table's status for its code, never the wire's own number (ADR-0147).
         Remote { code, detail, .. } => (restact_status(&code), code, detail),
-        Trap(m) => (StatusCode::INTERNAL_SERVER_ERROR, "trap".into(), format!("guest trapped: {m}")),
+        // Only a fault of the host's own reaches here: a guest's trap is a `VerbFailed`.
+        Trap(m) => {
+            crate::failure::log_host_fault(&m);
+            (StatusCode::INTERNAL_SERVER_ERROR, "trap".into(), crate::failure::host_fault_detail(&m).into())
+        }
+        // ADR-0214: the fixed sentence; what the runtime said never reaches `detail`.
+        VerbFailed(failure) => (restact_status(failure.code()), failure.code().into(), failure.detail().into()),
         // ADR-0087 R5: the secrets backend was unreachable at runtime — 503,
         // never a fallback to storing the value. `unavailable` is minted under
         // the frozen draft §Errors table's own extension point ("Additional
@@ -141,32 +174,85 @@ pub(crate) fn invoke_error_parts(e: InvokeError) -> (StatusCode, String, String)
         // creating-write rule): the status comes from the ONE table below,
         // exactly as it does for a guest-propagated reserved code.
         Refused { code, detail } => (restact_status(&code), code, detail),
+        BlockedByVerbs { detail, .. } => (restact_status("object-binding"), "object-binding".into(), detail),
     }
 }
 
 /// The `restact_code` values the draft's error table registers (plus `trap`). A registration
 /// records these as they are.
 const REGISTERED_CODES: &[&str] = &[
-    "timeout", "cpu-budget", "quota", "memory-limit", "composition-cycle", "disallowed-import",
-    "not-declared", "forbidden", "forbidden-side-effect", "invalid-call-graph", "unauthorized",
-    "unsupported-feature", "unsupported-consistency", "conflict", "precondition-failed",
-    "property-final", "object-too-large", "not-found", "verb-not-deployed", "method-not-allowed",
-    "object-binding", "invalid-filter", "invalid-component", "ancestor-claim", "verb-unlinkable",
-    "invalid-source", "invalid-input", "delegation-bound", "trap", "application-error",
+    "timeout",
+    "cpu-budget",
+    "quota",
+    "memory-limit",
+    "composition-cycle",
+    "disallowed-import",
+    "not-declared",
+    "forbidden",
+    "forbidden-side-effect",
+    "invalid-call-graph",
+    "unauthorized",
+    "unsupported-feature",
+    "unsupported-consistency",
+    "conflict",
+    "request-in-flight",
+    "precondition-failed",
+    "property-final",
+    "object-too-large",
+    "not-found",
+    "verb-not-deployed",
+    "method-not-allowed",
+    "object-binding",
+    "invalid-filter",
+    "invalid-component",
+    "ancestor-claim",
+    "governing-anchor",
+    "verb-unlinkable",
+    "invalid-source",
+    "invalid-input",
+    "delegation-bound",
+    "trap",
+    "script-error",
+    "application-error",
     // The `llm` discovery codes the draft registers.
-    "connector-kind-mismatch", "llm-provider-unsupported", "llm-model-not-allowed",
-    "llm-request-too-large", "llm-calls-exceeded", "budget-unconfigured", "budget-ungoverned",
-    "budget-exhausted", "typed-call-unavailable-under-isolation", "llm-upstream-error",
+    "connector-kind-mismatch",
+    "llm-provider-unsupported",
+    "llm-model-not-allowed",
+    "llm-request-too-large",
+    "llm-calls-exceeded",
+    "budget-unconfigured",
+    "budget-ungoverned",
+    "budget-exhausted",
+    "typed-call-unavailable-under-isolation",
+    "llm-upstream-error",
     // Core and connectors codes (restact#1088).
-    "unavailable", "internal", "unsupported-language", "payload-too-large", "cancelled",
-    "egress-denied", "egress-connector-ungoverned", "egress-not-allowed",
-    "egress-blocked-address", "egress-connector-invalid", "egress-bounds-exceeded",
-    "egress-redirect-refused", "egress-upstream-error", "connector-birth-ungoverned",
-    "splice-slot-conflict", "splice-body-not-json", "placeholder-in-caller-data",
-    "secret-not-declared", "secret-not-bound", "secret-not-mount", "secret-denied",
-    "secret-too-short", "secret-unresolvable", "secret-not-utf8",
+    "unavailable",
+    "internal",
+    "unsupported-language",
+    "payload-too-large",
+    "cancelled",
+    "egress-denied",
+    "egress-connector-ungoverned",
+    "egress-not-allowed",
+    "egress-blocked-address",
+    "egress-connector-invalid",
+    "egress-bounds-exceeded",
+    "egress-redirect-refused",
+    "egress-upstream-error",
+    "connector-birth-ungoverned",
+    "splice-slot-conflict",
+    "splice-body-not-json",
+    "placeholder-in-caller-data",
+    "secret-not-declared",
+    "secret-not-bound",
+    "secret-not-mount",
+    "secret-denied",
+    "secret-too-short",
+    "secret-unresolvable",
+    "secret-not-utf8",
     // The HTTP-verbs draft's codes.
-    "invalid-verb-response", "signature-invalid",
+    "invalid-verb-response",
+    "signature-invalid",
 ];
 
 /// Host-side failure codes that are not registered: a registration records them as `internal`.
@@ -178,6 +264,10 @@ const HOST_SIDE_CODES: &[&str] = &["route-error"];
 /// `application-error`. Only these fixed strings are ever returned,
 /// so no guest-chosen text can reach a stored record.
 pub(crate) fn registration_error_code(e: InvokeError) -> &'static str {
+    // The firing already logged it; mapping a host fault through the HTTP table would log it again.
+    if matches!(e, InvokeError::Trap(_)) {
+        return "trap";
+    }
     let (_, code, _detail) = invoke_error_parts(e);
     if let Some(c) = REGISTERED_CODES.iter().find(|c| **c == code) {
         c
@@ -216,8 +306,10 @@ pub(crate) const CODES: &[(&str, u16, bool)] = &[
     ("unsupported-feature", 501, false),
     ("unsupported-consistency", 501, false),
     ("conflict", 409, true),
+    ("request-in-flight", 409, false),
     ("property-final", 409, false),
     ("ancestor-claim", 409, false),
+    ("governing-anchor", 409, false),
     ("precondition-failed", 412, false),
     ("not-found", 404, true),
     ("verb-not-deployed", 404, false),
@@ -252,6 +344,7 @@ pub(crate) const CODES: &[(&str, u16, bool)] = &[
     ("budget-ungoverned", 403, false),
     ("budget-exhausted", 429, false),
     ("trap", 500, false),
+    ("script-error", 422, false),
     ("internal", 500, false),
     ("invalid-input", 422, true),
     ("application-error", 422, false),
@@ -260,7 +353,7 @@ pub(crate) const CODES: &[(&str, u16, bool)] = &[
     ("invalid-component", 422, false),
     ("invalid-filter", 422, false),
     ("invalid-source", 422, false),
-    ("object-binding", 422, false),
+    ("object-binding", 409, false),
     ("payload-too-large", 413, false),
     ("unsupported-language", 422, false),
     ("route-error", 422, false),
@@ -313,27 +406,102 @@ pub(crate) fn problem_value(status: StatusCode, code: &str, detail: String, verb
     })
 }
 
+/// A `400 invalid-input` for a query parameter the call may not carry, naming it as the problem's source.
+pub(crate) fn query_param_problem(verb: &str, r: &crate::query_params::QueryRefusal) -> Response {
+    problem_naming(StatusCode::BAD_REQUEST, "invalid-input", r.detail.clone(), verb, Some(&r.parameter))
+}
+
+/// [`problem`], with an `errors[]` member naming the query parameter at fault when there is one (core, "Query
+/// parameters").
+pub(crate) fn problem_naming(
+    status: StatusCode,
+    code: &str,
+    detail: String,
+    verb: &str,
+    parameter: Option<&str>,
+) -> Response {
+    let mut body = problem_value(status, code, detail, verb);
+    if let Some(parameter) = parameter {
+        body["errors"] = serde_json::json!([{ "source": { "parameter": parameter } }]);
+    }
+    problem_response(status, &body)
+}
+
+/// The answer of a request that ran out of time, from the timeout layer or from work that stopped itself at
+/// the same deadline.
+pub(crate) fn deadline_problem() -> Response {
+    problem(StatusCode::GATEWAY_TIMEOUT, "timeout", "request exceeded the deadline".into(), "/act")
+}
+
 /// RFC 9457 Problem Details response with a `restact_code`.
 pub(crate) fn problem(status: StatusCode, code: &str, detail: String, verb: &str) -> Response {
-    let body = problem_value(status, code, detail, verb);
-    let mut resp = Response::new(Body::from(serde_json::to_vec(&body).unwrap_or_default()));
+    problem_response(status, &problem_value(status, code, detail, verb))
+}
+
+/// The problem for a failed verb, carrying its `restact_failure` member. No cache keeps it: the member is
+/// for this caller alone (ADR-0214).
+pub(crate) fn failed_verb_problem(
+    verb: &str,
+    failure: &crate::failure::Failure,
+    member: serde_json::Value,
+) -> Response {
+    let status = restact_status(failure.code());
+    let mut body = problem_value(status, failure.code(), failure.detail().into(), verb);
+    body["restact_failure"] = member;
+    let mut resp = problem_response(status, &body);
+    resp.headers_mut().insert(axum::http::header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    resp
+}
+
+/// The Problem Details response for `body`, with the headers its status carries.
+fn problem_response(status: StatusCode, body: &serde_json::Value) -> Response {
+    let mut resp = Response::new(Body::from(serde_json::to_vec(body).unwrap_or_default()));
     *resp.status_mut() = status;
-    resp.headers_mut()
-        .insert(CONTENT_TYPE, HeaderValue::from_static("application/problem+json"));
+    resp.headers_mut().insert(CONTENT_TYPE, HeaderValue::from_static("application/problem+json"));
     // MOD-E2: a `401` MUST carry a `WWW-Authenticate` challenge (RFC 9110 §11 / RFC
     // 6750). REST:ACT authenticates with a bearer token, so advertise `Bearer`.
     if status == StatusCode::UNAUTHORIZED {
-        resp.headers_mut().insert(
-            axum::http::header::WWW_AUTHENTICATE,
-            HeaderValue::from_static("Bearer"),
-        );
+        resp.headers_mut().insert(axum::http::header::WWW_AUTHENTICATE, HeaderValue::from_static("Bearer"));
     }
     // A rate/budget rejection (`429`) and a body-read cut (`408`) carry an advisory `Retry-After`
     // (RFC 9110 §10.2.3). A `504` does not: a deadline the server enforced recurs on retry.
     if status == StatusCode::TOO_MANY_REQUESTS || status == StatusCode::REQUEST_TIMEOUT {
-        resp.headers_mut()
-            .insert(axum::http::header::RETRY_AFTER, HeaderValue::from_static("1"));
+        resp.headers_mut().insert(axum::http::header::RETRY_AFTER, HeaderValue::from_static("1"));
     }
+    resp
+}
+
+/// A failed blocking task (a tokio `JoinError`, whose text carries the panic message) goes to the log under
+/// `$target`; the expression is the fixed detail a response may carry, never the failure.
+macro_rules! task_failed {
+    ($target:expr, $what:literal, $join:expr) => {{
+        tracing::error!(target: $target, "{} task failed: {}", $what, $join);
+        concat!("the ", $what, " task failed")
+    }};
+    ($target:expr, $what:literal, $route:expr, $join:expr) => {{
+        tracing::error!(target: $target, route = $route, "{} task failed: {}", $what, $join);
+        concat!("the ", $what, " task failed")
+    }};
+}
+pub(crate) use task_failed;
+
+/// 409 `request-in-flight` + `Retry-After`: another run holds this request's claim. Answer it only when the claim
+/// store says so, since the code attests that the first is still running.
+pub(crate) fn request_in_flight_problem(detail: String, instance: &str) -> Response {
+    let mut resp = problem(StatusCode::CONFLICT, "request-in-flight", detail, instance);
+    resp.headers_mut().insert(axum::http::header::RETRY_AFTER, HeaderValue::from_static("1"));
+    resp
+}
+
+/// 503 `unavailable` + `Retry-After`: the store could not say whether the key is free, so nothing was run.
+pub(crate) fn claim_unavailable_problem(instance: &str) -> Response {
+    let mut resp = problem(
+        StatusCode::SERVICE_UNAVAILABLE,
+        "unavailable",
+        "the Idempotency-Key could not be claimed; retry later".to_string(),
+        instance,
+    );
+    resp.headers_mut().insert(axum::http::header::RETRY_AFTER, HeaderValue::from_static("1"));
     resp
 }
 
@@ -342,12 +510,7 @@ pub(crate) const WASM_SATURATED_DETAIL: &str = "too many verbs executing; retry 
 
 /// 503 `unavailable` + `Retry-After`: the host is at its in-flight wasm cap.
 pub(crate) fn wasm_saturated_problem(verb: &str) -> Response {
-    let mut resp = problem(
-        StatusCode::SERVICE_UNAVAILABLE,
-        "unavailable",
-        WASM_SATURATED_DETAIL.to_string(),
-        verb,
-    );
+    let mut resp = problem(StatusCode::SERVICE_UNAVAILABLE, "unavailable", WASM_SATURATED_DETAIL.to_string(), verb);
     resp.headers_mut().insert(axum::http::header::RETRY_AFTER, HeaderValue::from_static("1"));
     resp
 }
@@ -355,7 +518,12 @@ pub(crate) fn wasm_saturated_problem(verb: &str) -> Response {
 /// 503 `unavailable` + `Retry-After`: every blocking-read permit is taken and the wait ran out (ADR-0175).
 /// The detail names no number.
 pub(crate) fn reads_saturated_problem(instance: &str) -> Response {
-    let mut resp = problem(StatusCode::SERVICE_UNAVAILABLE, "unavailable", "too many reads in progress; retry later".to_string(), instance);
+    let mut resp = problem(
+        StatusCode::SERVICE_UNAVAILABLE,
+        "unavailable",
+        "too many reads in progress; retry later".to_string(),
+        instance,
+    );
     resp.headers_mut().insert(axum::http::header::RETRY_AFTER, HeaderValue::from_static("1"));
     resp
 }
@@ -439,16 +607,14 @@ pub(crate) fn validation_internal_problem(verb: &str, detail: &str) -> Response 
 pub(crate) fn json_response(status: StatusCode, value: serde_json::Value) -> Response {
     let mut resp = Response::new(Body::from(serde_json::to_vec(&value).unwrap_or_default()));
     *resp.status_mut() = status;
-    resp.headers_mut()
-        .insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
+    resp.headers_mut().insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
     resp
 }
 
 pub(crate) fn octet_response(status: StatusCode, bytes: Vec<u8>) -> Response {
     let mut resp = Response::new(Body::from(bytes));
     *resp.status_mut() = status;
-    resp.headers_mut()
-        .insert(CONTENT_TYPE, HeaderValue::from_static("application/octet-stream"));
+    resp.headers_mut().insert(CONTENT_TYPE, HeaderValue::from_static("application/octet-stream"));
     resp
 }
 
@@ -490,8 +656,8 @@ pub(crate) fn media_base(ct: &str) -> String {
 /// The strict Content-Security-Policy on every served verb output, stored blob and stored verb source: no script,
 /// no plugins, no frames loaded, no form submission, inline style and remote images only.
 /// `frame-ancestors` does not fall back to `default-src`, so it is spelled out: only a page on
-/// the host's own origin may frame the response (the built-in site's docs page frames
-/// `docs:renderHTML` output in a sandboxed iframe), and every other origin is refused.
+/// the host's own origin may frame the response, so an embedder serving its UI from that origin can show a
+/// verb's HTML in a sandboxed iframe, and every other origin is refused (ADR-0194 D6).
 /// The bare `sandbox` gives the response an opaque origin (no same-origin storage or cookies)
 /// and blocks `<meta http-equiv=refresh>` navigation, which no other directive covers (ADR-0023).
 pub(crate) const STRICT_CSP: &str = "default-src 'none'; style-src 'unsafe-inline'; img-src http: https:; \
@@ -519,18 +685,21 @@ pub(crate) fn is_script_capable_media_type(ct: &str) -> bool {
 /// `nosniff`, the strict CSP, and `Content-Disposition: attachment` for a script-capable type
 /// other than HTML (HTML stays inline: docs pages, render-html). A value that is not exactly one
 /// media type (a comma list, a slash-less value) fails closed: a browser may read it as a
-/// script-capable type the classifier did not see, so it is an attachment too. Callers must not
+/// script-capable type the classifier did not see, so it is an attachment too, and so is one
+/// that is not ASCII or that `HeaderValue` refuses: the caller then sends a fallback type, so
+/// nothing vouches for what the verb meant. Callers pass the type the verb CHOSE and must not
 /// insert these headers themselves.
 pub(crate) fn harden_verb_output_headers(headers: &mut axum::http::HeaderMap, content_type: &str) {
     use axum::http::HeaderValue;
     headers.insert("x-content-type-options", HeaderValue::from_static("nosniff"));
     headers.insert("content-security-policy", HeaderValue::from_static(STRICT_CSP));
     let base = media_base(content_type);
-    if !is_single_media_type(content_type) || (base != "text/html" && is_script_capable_media_type(&base)) {
-        headers.insert(
-            axum::http::header::CONTENT_DISPOSITION,
-            HeaderValue::from_static("attachment"),
-        );
+    if !is_single_media_type(content_type)
+        || !content_type.is_ascii()
+        || HeaderValue::from_str(content_type).is_err()
+        || (base != "text/html" && is_script_capable_media_type(&base))
+    {
+        headers.insert(axum::http::header::CONTENT_DISPOSITION, HeaderValue::from_static("attachment"));
     }
 }
 
@@ -553,6 +722,13 @@ pub(crate) fn is_single_media_type(ct: &str) -> bool {
 mod tests {
     use super::*;
     use crate::wasm_exec::VerbKind;
+
+    #[test]
+    fn request_in_flight_is_a_409_that_no_verb_may_raise() {
+        let row = CODES.iter().find(|r| r.0 == "request-in-flight").expect("CODES has no row for request-in-flight");
+        assert_eq!((row.1, row.2), (409, false));
+        assert!(is_host_code("request-in-flight") && !guest_raisable("request-in-flight"));
+    }
 
     #[test]
     fn exactly_the_four_codes_are_guest_raisable() {
@@ -579,6 +755,153 @@ mod tests {
         assert!(!HOST_SIDE_CODES.contains(&"quota-exceeded"), "quota-exceeded is not a host-side code");
     }
 
+    mod rust_source {
+        include!(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/support/rust_source.rs"));
+    }
+
+    /// Every `.rs` file under `src/`, by path from it, but the test modules kept in files of their own.
+    fn production_sources(root: &std::path::Path, dir: &std::path::Path) -> Vec<(String, String)> {
+        let mut out = Vec::new();
+        for entry in std::fs::read_dir(dir).unwrap() {
+            let path = entry.unwrap().path();
+            let name = path.file_name().unwrap().to_string_lossy().into_owned();
+            if path.is_dir() && name != "tests" {
+                out.extend(production_sources(root, &path));
+            } else if name.ends_with(".rs") && name != "tests.rs" && !name.ends_with("_tests.rs") {
+                let from_root = path.strip_prefix(root).unwrap().to_string_lossy().into_owned();
+                out.push((from_root, std::fs::read_to_string(&path).unwrap()));
+            }
+        }
+        out
+    }
+
+    /// `src` without its comments and without any `#[cfg(test)]` item; literals stay. An item ends at its
+    /// `;` or at the brace that closes its body; a field, arm or expression also ends at a `,`.
+    fn without_test_items(src: &str) -> String {
+        const ATTR: &str = "#[cfg(test)]";
+        // The same length in characters: brackets are matched where comments and literals are blank.
+        let code: Vec<char> = rust_source::blank_source(src, false).chars().collect();
+        let mut kept: Vec<char> = rust_source::blank_source(src, true).chars().collect();
+        let starts = |at: usize, s: &str| s.chars().enumerate().all(|(n, c)| code.get(at + n) == Some(&c));
+        let mut i = 0;
+        while i < code.len() {
+            if !starts(i, ATTR) {
+                i += 1;
+                continue;
+            }
+            let mut j = i + ATTR.len();
+            // Further attributes belong to the same item.
+            loop {
+                while code.get(j).is_some_and(|c| c.is_whitespace()) {
+                    j += 1;
+                }
+                if !starts(j, "#[") {
+                    break;
+                }
+                let mut depth = 0;
+                while j < code.len() {
+                    depth += i32::from(code[j] == '[') - i32::from(code[j] == ']');
+                    j += 1;
+                    if depth == 0 && code[j - 1] == ']' {
+                        break;
+                    }
+                }
+            }
+            // The item's first word past its visibility and qualifiers: a declaration's commas are inside it.
+            let rest: String = code[j..].iter().take(100).collect();
+            let declaration = rest
+                .split(|c: char| !(c.is_alphanumeric() || c == '_'))
+                .find(|w| !["", "pub", "crate", "super", "self", "in", "unsafe", "async", "extern"].contains(w))
+                .is_some_and(|w| {
+                    ["mod", "use", "fn", "struct", "enum", "trait", "impl", "type", "const", "static", "let"]
+                        .contains(&w)
+                });
+            let mut depth = 0;
+            let mut ended = false;
+            while j < code.len() && !ended {
+                match code[j] {
+                    '{' | '(' | '[' => depth += 1,
+                    // The enclosing item's closer: a last field or arm with no comma.
+                    '}' | ')' | ']' if depth == 0 => {
+                        ended = true;
+                        break;
+                    }
+                    c @ ('}' | ')' | ']') => {
+                        depth -= 1;
+                        ended = depth == 0 && c == '}';
+                    }
+                    ';' => ended = depth == 0,
+                    ',' => ended = depth == 0 && !declaration,
+                    _ => {}
+                }
+                j += 1;
+            }
+            // Misread brackets would hide all that follows from the scan.
+            assert!(
+                ended,
+                "the test item at line {} has no end: {:?}",
+                1 + kept[..i].iter().filter(|c| **c == '\n').count(),
+                rest.lines().next()
+            );
+            for c in &mut kept[i..j] {
+                if *c != '\n' {
+                    *c = ' ';
+                }
+            }
+            i = j;
+        }
+        kept.into_iter().collect()
+    }
+
+    #[test]
+    fn the_scan_skips_each_test_item_and_keeps_what_follows() {
+        let src = r##"
+#[cfg(test)]
+mod elsewhere;
+#[cfg(test)]
+use crate::{hidden_use, other};
+fn a() { ie("kept-a") }
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod inline {
+    // an unmatched } in a comment
+    /* and { one /* nested */ here */
+    fn t<'a>(x: &'a str) { let _ = ("}", r#"}"#, '}', '\'', ie("hidden-mod")); }
+    const Q: [char; 2] = ['\'','{'];
+    const B: &[u8] = br#"a " } b"#;
+}
+fn b() { ie("kept-below-inline-module") }
+struct S {
+    #[cfg(test)]
+    probe: Option<u8>,
+    kept: u8,
+}
+impl S {
+    #[cfg(test)]
+    pub(crate) fn seam<A, B>(&self) where A: Copy, B: Copy { ie("hidden-fn") }
+    fn c(&self) { ie("kept-c") }
+}
+fn d() {
+    let _ = S {
+        #[cfg(test)]
+        probe: None
+    };
+    ie("kept-d")
+}
+#[cfg(test)]
+static HOOK: [u8; 2] = [0; 2];
+const E: &str = "#[cfg(test)]";
+fn f() { ie("kept-f") }
+"##;
+        let kept = without_test_items(src);
+        for m in ["kept-a", "kept-below-inline-module", "kept: u8", "kept-c", "kept-d", "kept-f"] {
+            assert!(kept.contains(m), "{m} was skipped:\n{kept}");
+        }
+        for h in ["elsewhere", "hidden_use", "hidden-mod", "probe", "hidden-fn", "HOOK"] {
+            assert!(!kept.contains(h), "{h} is test code:\n{kept}");
+        }
+    }
+
     /// Every code string the host mints (`problem(`, `ie(`, `Refused { code:`) has a row, so a code
     /// minted only at the HTTP layer cannot be forged by a verb.
     #[test]
@@ -588,38 +911,19 @@ mod tests {
             let rest = rest.strip_prefix('"')?;
             let end = rest.find('"')?;
             let lit = &rest[..end];
-            (!lit.is_empty() && lit.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')).then(|| lit.to_string())
+            (!lit.is_empty() && lit.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-'))
+                .then(|| lit.to_string())
         }
-        let sources: &[(&str, &str)] = &[
-            ("http_util.rs", include_str!("http_util.rs")),
-            ("wasm_exec.rs", include_str!("wasm_exec.rs")),
-            ("lib.rs", include_str!("lib.rs")),
-            ("boot.rs", include_str!("boot.rs")),
-            ("custom_routes.rs", include_str!("custom_routes.rs")),
-            ("demo.rs", include_str!("demo.rs")),
-            ("edge_auth.rs", include_str!("edge_auth.rs")),
-            ("sse.rs", include_str!("sse.rs")),
-            ("worker.rs", include_str!("worker.rs")),
-            ("server.rs", include_str!("server.rs")),
-            ("server/access_log.rs", include_str!("server/access_log.rs")),
-            ("server/dispatch.rs", include_str!("server/dispatch.rs")),
-            ("server/middleware.rs", include_str!("server/middleware.rs")),
-            ("server/router.rs", include_str!("server/router.rs")),
-            ("server/serve.rs", include_str!("server/serve.rs")),
-            ("invoke.rs", include_str!("invoke.rs")),
-            ("management.rs", include_str!("management.rs")),
-            ("data_plane.rs", include_str!("data_plane.rs")),
-            ("registrations.rs", include_str!("registrations.rs")),
-            ("egress.rs", include_str!("egress.rs")),
-            ("wasm_exec/data.rs", include_str!("wasm_exec/data.rs")),
-            ("wasm_exec/native.rs", include_str!("wasm_exec/native.rs")),
-            ("object_list.rs", include_str!("object_list.rs")),
-            ("mcp_facet.rs", include_str!("mcp_facet.rs")),
-        ];
+        let src_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        let sources = production_sources(&src_dir, &src_dir);
+        // A walk that lost its way would pass having read nothing.
+        for expected in ["lib.rs", "sse.rs", "wasm_exec/data.rs", "server/dispatch.rs"] {
+            assert!(sources.iter().any(|(n, _)| n == expected), "{expected} is not scanned");
+        }
         let mut checked = 0;
-        for (name, src) in sources {
-            // Production code only: the unit tests below the module marker mint test-only codes.
-            let src = src.split("#[cfg(test)]").next().unwrap_or(src);
+        for (name, src) in &sources {
+            // Production code only: test items mint test-only codes.
+            let src = &without_test_items(src);
             for opener in ["problem(", "ie(", "Refused { code: ", "Refused {code: "] {
                 for (at, _) in src.match_indices(opener) {
                     let after = at + opener.len();
@@ -636,16 +940,31 @@ mod tests {
                 }
             }
         }
-        assert!(checked > 50, "the scan found only {checked} literals");
+        assert!(checked > 300, "the scan found only {checked} literals");
     }
 
     #[test]
     fn a_worker_reply_takes_the_status_of_its_code_not_the_wires() {
-        let (s, c, _) = invoke_error_parts(InvokeError::Remote { status: 401, code: "invalid-input".into(), detail: "d".into(), over_limit: false });
+        let (s, c, _) = invoke_error_parts(InvokeError::Remote {
+            status: 401,
+            code: "invalid-input".into(),
+            detail: "d".into(),
+            over_limit: false,
+        });
         assert_eq!((s, c.as_str()), (StatusCode::UNPROCESSABLE_ENTITY, "invalid-input"));
-        let (s, _, _) = invoke_error_parts(InvokeError::Remote { status: 200, code: "internal".into(), detail: "d".into(), over_limit: false });
+        let (s, _, _) = invoke_error_parts(InvokeError::Remote {
+            status: 200,
+            code: "internal".into(),
+            detail: "d".into(),
+            over_limit: false,
+        });
         assert_eq!(s, StatusCode::INTERNAL_SERVER_ERROR);
-        let (s, _, _) = invoke_error_parts(InvokeError::Remote { status: 100, code: "unauthorized".into(), detail: "d".into(), over_limit: false });
+        let (s, _, _) = invoke_error_parts(InvokeError::Remote {
+            status: 100,
+            code: "unauthorized".into(),
+            detail: "d".into(),
+            over_limit: false,
+        });
         assert_eq!(s, StatusCode::UNAUTHORIZED);
     }
 
@@ -700,6 +1019,8 @@ mod tests {
         assert!(attached("text/html,image/svg+xml,"));
         assert!(attached("svg"));
         assert!(attached("image/svg+xml;x=\u{e9}"));
+        // Inline as a type, so only the rule for a value HeaderValue refuses makes this an attachment.
+        assert!(attached("text/html;x=\u{e9}"));
         assert!(attached("application/xml"));
         assert!(!attached("text/html"));
         assert!(!attached("TEXT/HTML; charset=utf-8"));
@@ -712,7 +1033,7 @@ mod tests {
         assert_eq!(colon_verb(":bulkImport"), ":bulkImport");
         // Splits on the LAST colon, like the route grammar.
         assert_eq!(colon_verb("a:b:c"), ":c");
-        // MIN-9: no colon (a bare-object data-plane path, or a site-asset name) → no
+        // No colon (a bare-object data-plane path, or any unrouted path) → no
         // verb, so restact_verb is empty rather than echoing a non-verb path.
         assert_eq!(colon_verb("index.html"), "");
         assert_eq!(colon_verb("room/1"), "");
@@ -723,7 +1044,8 @@ mod tests {
     #[test]
     fn restact_status_maps_verb_unlinkable_to_500() {
         assert_eq!(restact_status("verb-unlinkable"), StatusCode::INTERNAL_SERVER_ERROR);
-        let (s, code, _) = invoke_error_parts(InvokeError::Refused { code: "verb-unlinkable".into(), detail: "x".into() });
+        let (s, code, _) =
+            invoke_error_parts(InvokeError::Refused { code: "verb-unlinkable".into(), detail: "x".into() });
         assert_eq!((s, code.as_str()), (StatusCode::INTERNAL_SERVER_ERROR, "verb-unlinkable"));
     }
 
@@ -753,12 +1075,12 @@ mod tests {
         assert_eq!(code, "timeout");
         assert_eq!(s, StatusCode::GATEWAY_TIMEOUT);
         // No Retry-After on a 504 (a deadline the server enforced recurs on retry); the body-cut 408 keeps it.
-        let r = problem(StatusCode::GATEWAY_TIMEOUT, "timeout", "x".into(), "/v1");
+        let r = problem(StatusCode::GATEWAY_TIMEOUT, "timeout", "x".into(), "/act");
         assert!(r.headers().get(axum::http::header::RETRY_AFTER).is_none());
         let r = invoke_error_to_problem("v", InvokeError::Timeout);
         assert_eq!(r.status(), StatusCode::GATEWAY_TIMEOUT);
         assert!(r.headers().get(axum::http::header::RETRY_AFTER).is_none());
-        let r = problem(StatusCode::REQUEST_TIMEOUT, "timeout", "x".into(), "/v1");
+        let r = problem(StatusCode::REQUEST_TIMEOUT, "timeout", "x".into(), "/act");
         assert_eq!(r.headers().get(axum::http::header::RETRY_AFTER).map(|v| v.as_bytes()), Some(&b"1"[..]));
     }
 
@@ -780,39 +1102,15 @@ mod tests {
         assert_eq!(restact_status("unsupported-consistency"), StatusCode::NOT_IMPLEMENTED);
         // ADR-0095 D7: the `llm` typed-connector's ONE-execution-locus refusal
         // — a standing gap in what this server does, so 501.
-        assert_eq!(
-            restact_status("typed-call-unavailable-under-isolation"),
-            StatusCode::NOT_IMPLEMENTED
-        );
+        assert_eq!(restact_status("typed-call-unavailable-under-isolation"), StatusCode::NOT_IMPLEMENTED);
         // D8's own `llm` typed-connector codes.
-        assert_eq!(
-            restact_status("budget-unconfigured"),
-            StatusCode::UNPROCESSABLE_ENTITY
-        );
-        assert_eq!(
-            restact_status("llm-provider-unsupported"),
-            StatusCode::UNPROCESSABLE_ENTITY
-        );
-        assert_eq!(
-            restact_status("connector-kind-mismatch"),
-            StatusCode::UNPROCESSABLE_ENTITY
-        );
-        assert_eq!(
-            restact_status("llm-model-not-allowed"),
-            StatusCode::FORBIDDEN
-        );
-        assert_eq!(
-            restact_status("llm-request-too-large"),
-            StatusCode::PAYLOAD_TOO_LARGE
-        );
-        assert_eq!(
-            restact_status("llm-calls-exceeded"),
-            StatusCode::TOO_MANY_REQUESTS
-        );
-        assert_eq!(
-            restact_status("llm-upstream-error"),
-            StatusCode::BAD_GATEWAY
-        );
+        assert_eq!(restact_status("budget-unconfigured"), StatusCode::UNPROCESSABLE_ENTITY);
+        assert_eq!(restact_status("llm-provider-unsupported"), StatusCode::UNPROCESSABLE_ENTITY);
+        assert_eq!(restact_status("connector-kind-mismatch"), StatusCode::UNPROCESSABLE_ENTITY);
+        assert_eq!(restact_status("llm-model-not-allowed"), StatusCode::FORBIDDEN);
+        assert_eq!(restact_status("llm-request-too-large"), StatusCode::PAYLOAD_TOO_LARGE);
+        assert_eq!(restact_status("llm-calls-exceeded"), StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(restact_status("llm-upstream-error"), StatusCode::BAD_GATEWAY);
         // ADR-0095 D8's budget-plane taxonomy (amendment §8).
         assert_eq!(restact_status("budget-unconfigured"), StatusCode::UNPROCESSABLE_ENTITY);
         assert_eq!(restact_status("budget-ungoverned"), StatusCode::FORBIDDEN);
@@ -829,7 +1127,12 @@ mod tests {
 
     #[test]
     fn invoke_error_parts_maps_each_variant() {
-        let hit = crate::quota::QuotaHit { dimension: "calls", retry_after_secs: Some(60), pre_run: false, webhook_account: false };
+        let hit = crate::quota::QuotaHit {
+            dimension: "calls",
+            retry_after_secs: Some(60),
+            pre_run: false,
+            webhook_account: false,
+        };
         let (s, c, d) = invoke_error_parts(InvokeError::Quota(hit));
         assert_eq!((s, c.as_str()), (StatusCode::TOO_MANY_REQUESTS, "quota"));
         assert_eq!(d, "per-tenant calls quota exhausted; window resets in ~60s");
@@ -844,8 +1147,7 @@ mod tests {
         assert_eq!((s, c.as_str(), d.as_str()), (StatusCode::FORBIDDEN, "forbidden-side-effect", "nope"));
 
         // A guest error whose code is reserved adopts that code's status.
-        let (s, c, d) =
-            invoke_error_parts(InvokeError::Guest { code: "forbidden".into(), message: "no".into() });
+        let (s, c, d) = invoke_error_parts(InvokeError::Guest { code: "forbidden".into(), message: "no".into() });
         assert_eq!((s, c.as_str(), d.as_str()), (StatusCode::FORBIDDEN, "forbidden", "no"));
 
         // A worker-mapped remote failure takes the status of its code, not the wire's.
@@ -860,7 +1162,12 @@ mod tests {
         // The wire's status number never decides: a 400 `invalid-input` is the table's 422, and an
         // unregistered code is 422 whatever number it travels with.
         for (st, code) in [(400u16, "invalid-input"), (400, "out-of-stock")] {
-            let (s, ..) = invoke_error_parts(InvokeError::Remote { status: st, code: code.into(), detail: "d".into(), over_limit: false });
+            let (s, ..) = invoke_error_parts(InvokeError::Remote {
+                status: st,
+                code: code.into(),
+                detail: "d".into(),
+                over_limit: false,
+            });
             assert_eq!(s, StatusCode::UNPROCESSABLE_ENTITY, "{st} {code}");
         }
         let (s, c, _) = invoke_error_parts(InvokeError::BadRequest("d".into()));
@@ -872,40 +1179,96 @@ mod tests {
         assert_eq!(registration_error_code(InvokeError::Trap("x".into())), "trap");
         assert_eq!(registration_error_code(InvokeError::Timeout), "timeout");
         assert_eq!(registration_error_code(InvokeError::Guest { code: "quota".into(), message: "m".into() }), "quota");
-        assert_eq!(registration_error_code(InvokeError::Guest { code: "sold-out".into(), message: "m".into() }), "application-error");
         assert_eq!(
-            registration_error_code(InvokeError::Remote { status: 422, code: "sold-out".into(), detail: "d".into(), over_limit: false }),
+            registration_error_code(InvokeError::Guest { code: "sold-out".into(), message: "m".into() }),
             "application-error"
         );
-        assert_eq!(registration_error_code(InvokeError::Refused { code: "route-error".into(), detail: "d".into() }), "internal");
+        assert_eq!(
+            registration_error_code(InvokeError::Remote {
+                status: 422,
+                code: "sold-out".into(),
+                detail: "d".into(),
+                over_limit: false
+            }),
+            "application-error"
+        );
+        assert_eq!(
+            registration_error_code(InvokeError::Refused { code: "route-error".into(), detail: "d".into() }),
+            "internal"
+        );
         for code in ["script-runtime", "script-frame", "totally-made-up"] {
             assert_eq!(
-                registration_error_code(InvokeError::Remote { status: 500, code: code.into(), detail: "d".into(), over_limit: false }),
+                registration_error_code(InvokeError::Remote {
+                    status: 500,
+                    code: code.into(),
+                    detail: "d".into(),
+                    over_limit: false
+                }),
                 "application-error",
                 "{code}"
             );
         }
-        assert_eq!(registration_error_code(InvokeError::Guest { code: "route-error".into(), message: "m".into() }), "internal");
+        assert_eq!(
+            registration_error_code(InvokeError::Guest { code: "route-error".into(), message: "m".into() }),
+            "internal"
+        );
         // These names are no host's code, so a verb's use of one is its own.
-        for code in ["quota-exceeded", "store-error", "host-error", "too-large", "egress-busy", "egress-method-refused"] {
-            assert_eq!(registration_error_code(InvokeError::Guest { code: code.into(), message: "m".into() }), "application-error", "{code}");
+        for code in ["quota-exceeded", "store-error", "host-error", "too-large", "egress-busy", "egress-method-refused"]
+        {
+            assert_eq!(
+                registration_error_code(InvokeError::Guest { code: code.into(), message: "m".into() }),
+                "application-error",
+                "{code}"
+            );
         }
-        for code in ["unavailable", "egress-denied", "secret-denied", "splice-slot-conflict", "cancelled", "llm-upstream-error", "budget-exhausted", "connector-kind-mismatch", "typed-call-unavailable-under-isolation", "invalid-verb-response", "signature-invalid"] {
-            assert_eq!(registration_error_code(InvokeError::Guest { code: code.into(), message: "m".into() }), code, "{code} is registered");
+        for code in [
+            "unavailable",
+            "egress-denied",
+            "secret-denied",
+            "splice-slot-conflict",
+            "cancelled",
+            "llm-upstream-error",
+            "budget-exhausted",
+            "connector-kind-mismatch",
+            "typed-call-unavailable-under-isolation",
+            "invalid-verb-response",
+            "signature-invalid",
+        ] {
+            assert_eq!(
+                registration_error_code(InvokeError::Guest { code: code.into(), message: "m".into() }),
+                code,
+                "{code} is registered"
+            );
         }
         assert_eq!(registration_error_code(InvokeError::Unavailable("u".into())), "unavailable");
         assert_eq!(registration_error_code(InvokeError::Internal("i".into())), "internal");
-        assert_eq!(registration_error_code(InvokeError::Guest { code: "invalid-input".into(), message: "m".into() }), "invalid-input");
+        assert_eq!(
+            registration_error_code(InvokeError::Guest { code: "invalid-input".into(), message: "m".into() }),
+            "invalid-input"
+        );
         // Every variant the host mints on its own lands in the vocabulary.
-        let hit = || crate::quota::QuotaHit { dimension: "calls", retry_after_secs: None, pre_run: false, webhook_account: false };
+        let hit = || crate::quota::QuotaHit {
+            dimension: "calls",
+            retry_after_secs: None,
+            pre_run: false,
+            webhook_account: false,
+        };
         for e in [
-            InvokeError::OutOfMemory, InvokeError::OutOfFuel, InvokeError::BudgetExhausted,
-            InvokeError::Composition("c".into()), InvokeError::NotFound, InvokeError::VerbNotDeployed,
-            InvokeError::MethodMismatch(VerbKind::Function), InvokeError::Unauthorized,
-            InvokeError::Forbidden("f".into()), InvokeError::PropertyFinal("p".into()),
-            InvokeError::PreconditionFailed("p".into()), InvokeError::Quota(hit()),
-            InvokeError::TooLarge("t".into()), InvokeError::FunctionSideEffect("s".into()),
-            ] {
+            InvokeError::OutOfMemory,
+            InvokeError::OutOfFuel,
+            InvokeError::BudgetExhausted,
+            InvokeError::Composition("c".into()),
+            InvokeError::NotFound,
+            InvokeError::VerbNotDeployed,
+            InvokeError::MethodMismatch(VerbKind::Function),
+            InvokeError::Unauthorized,
+            InvokeError::Forbidden("f".into()),
+            InvokeError::PropertyFinal("p".into()),
+            InvokeError::PreconditionFailed("p".into()),
+            InvokeError::Quota(hit()),
+            InvokeError::TooLarge("t".into()),
+            InvokeError::FunctionSideEffect("s".into()),
+        ] {
             let name = format!("{e:?}");
             assert_ne!(registration_error_code(e), "application-error", "{name} is a host code");
         }

@@ -16,7 +16,14 @@ use crate::tests::sec_principal_tests::{build, Cfg};
 const READ: &str = "object-data-read";
 const ACCESS: &str = "object-data-access";
 
-async fn send(st: &Arc<AppState>, method: &str, uri: &str, tok: &str, ct: &str, body: Vec<u8>) -> (StatusCode, Value, String) {
+async fn send(
+    st: &Arc<AppState>,
+    method: &str,
+    uri: &str,
+    tok: &str,
+    ct: &str,
+    body: Vec<u8>,
+) -> (StatusCode, Value, String) {
     let req = Request::builder()
         .method(method)
         .uri(uri)
@@ -66,7 +73,7 @@ async fn a_verb_requiring_the_read_tier_deploys_and_runs() {
     let (s, _, text) = send(
         &st,
         "POST",
-        &format!("/v1/modules?verb={route}&kind=function&requires={READ}"),
+        &format!("/act/modules?verb={route}&kind=function&requires={READ}"),
         &alice,
         "application/wasm",
         crate::tests::link_at_deploy_tests::verb_component(""),
@@ -74,7 +81,7 @@ async fn a_verb_requiring_the_read_tier_deploys_and_runs() {
     .await;
     assert_ne!(s, StatusCode::NOT_IMPLEMENTED, "{READ} is advertised, so the deploy is not refused: {text}");
     assert_eq!(s, StatusCode::CREATED, "{text}");
-    let (s, _, text) = send(&st, "GET", &format!("/v1/{route}"), &alice, "application/json", Vec::new()).await;
+    let (s, _, text) = send(&st, "GET", &format!("/act/{route}"), &alice, "application/json", Vec::new()).await;
     assert_ne!(s, StatusCode::NOT_IMPLEMENTED, "the verb runs: {text}");
     assert_eq!(s, StatusCode::OK, "{text}");
 }
@@ -88,7 +95,7 @@ async fn an_unadvertised_token_still_refuses_the_deploy() {
     let (s, v, text) = send(
         &st,
         "POST",
-        &format!("/v1/modules?verb={route}&kind=function&requires=object-data-read-nope"),
+        &format!("/act/modules?verb={route}&kind=function&requires=object-data-read-nope"),
         &token("alice"),
         "application/wasm",
         crate::tests::link_at_deploy_tests::verb_component(""),

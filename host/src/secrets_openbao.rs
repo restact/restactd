@@ -74,10 +74,7 @@ impl OpenBaoSecretsBackend {
             .map_err(|_| {
                 io::Error::new(
                     io::ErrorKind::InvalidInput,
-                    format!(
-                        "RESTACT_SECRETS_URL='{}' is not a valid URL",
-                        crate::telemetry::redact_secrets_url(url)
-                    ),
+                    format!("RESTACT_SECRETS_URL='{}' is not a valid URL", crate::telemetry::redact_secrets_url(url)),
                 )
             })?
             .origin()
@@ -100,7 +97,7 @@ impl OpenBaoSecretsBackend {
         // fail-closed, never a silently-followed second hop that leaks the
         // token, and never a redirect response merely accepted because
         // nothing checked its status.
-        let agent: ureq::Agent = ureq::Agent::config_builder()
+        let agent: ureq::Agent = crate::ureq_tls::agent_config()
             .max_redirects(0)
             // ureq 3 reads `HTTP_PROXY`/`HTTPS_PROXY`/`ALL_PROXY` by default; ureq 2 never did.
             .proxy(None)
@@ -134,13 +131,13 @@ impl OpenBaoSecretsBackend {
     fn key_url(&self, kind: &str, key: &str) -> io::Result<String> {
         let invalid = |msg: &'static str| io::Error::new(io::ErrorKind::InvalidInput, msg);
         if !Self::key_addressable(key) {
-            return Err(invalid("openbao: the secret key has an empty or relative path segment or a control character"));
+            return Err(invalid(
+                "openbao: the secret key has an empty or relative path segment or a control character",
+            ));
         }
         let mut url = url::Url::parse(&self.base_url).map_err(|_| invalid("openbao: the request URL is not valid"))?;
         {
-            let mut segs = url
-                .path_segments_mut()
-                .map_err(|_| invalid("openbao: the request URL is not valid"))?;
+            let mut segs = url.path_segments_mut().map_err(|_| invalid("openbao: the request URL is not valid"))?;
             segs.clear().push("v1");
             for seg in self.mount.split('/').filter(|s| !s.is_empty()) {
                 segs.push(seg);
@@ -167,11 +164,7 @@ impl OpenBaoSecretsBackend {
     /// exactly what `Cargo.toml` already declares.
     fn read_body(resp: ureq::http::Response<ureq::Body>) -> io::Result<String> {
         let mut body = String::new();
-        resp.into_body()
-            .into_reader()
-            .take(MAX_RESPONSE_BYTES)
-            .read_to_string(&mut body)
-            .map_err(io::Error::other)?;
+        resp.into_body().into_reader().take(MAX_RESPONSE_BYTES).read_to_string(&mut body).map_err(io::Error::other)?;
         Ok(body)
     }
 }
@@ -233,12 +226,7 @@ impl SecretsBackend for OpenBaoSecretsBackend {
         if !Self::key_addressable(key) {
             return Ok(None);
         }
-        let resp = match self
-            .agent
-            .get(&self.metadata_url(key)?)
-            .header("X-Vault-Token", self.token.as_str())
-            .call()
-        {
+        let resp = match self.agent.get(&self.metadata_url(key)?).header("X-Vault-Token", self.token.as_str()).call() {
             Ok(r) => r,
             Err(ureq::Error::StatusCode(404)) => return Ok(None),
             Err(e) => return Err(map_ureq_err(e, &self.base_url)),
@@ -248,17 +236,13 @@ impl SecretsBackend for OpenBaoSecretsBackend {
         let parsed: KvMetadataResponse = serde_json::from_str(&body).map_err(map_openbao_parse_err)?;
         let data = parsed.data;
         let current_key = data.current_version.to_string();
-        let current_created = data
-            .versions
-            .get(&current_key)
-            .map(|v| v.created_time.clone())
-            .ok_or_else(|| {
-                io::Error::other(format!(
-                    "openbao: metadata response for current_version={} has no matching \
+        let current_created = data.versions.get(&current_key).map(|v| v.created_time.clone()).ok_or_else(|| {
+            io::Error::other(format!(
+                "openbao: metadata response for current_version={} has no matching \
                      entry in its own versions map (unexpected shape)",
-                    data.current_version
-                ))
-            })?;
+                data.current_version
+            ))
+        })?;
         // Version "1"'s created_time is the secret's birth — stable across every
         // later rotation (the D2b `created_at is birth-only` contract). Falls back
         // to the current version's own timestamp only in the defensive case where
@@ -282,11 +266,7 @@ impl SecretsBackend for OpenBaoSecretsBackend {
         // every version, matching R5's "purge" semantics. Idempotent: OpenBao
         // itself returns success deleting an absent key, and a 404 is treated
         // the same way here defensively (a crashed half-delete completes on retry).
-        let resp = match self
-            .agent
-            .delete(&self.metadata_url(key)?)
-            .header("X-Vault-Token", self.token.as_str())
-            .call()
+        let resp = match self.agent.delete(&self.metadata_url(key)?).header("X-Vault-Token", self.token.as_str()).call()
         {
             Ok(r) => r,
             Err(ureq::Error::StatusCode(404)) => return Ok(()),
@@ -300,12 +280,7 @@ impl SecretsBackend for OpenBaoSecretsBackend {
         if !Self::key_addressable(key) {
             return Ok(None);
         }
-        let resp = match self
-            .agent
-            .get(&self.data_url(key)?)
-            .header("X-Vault-Token", self.token.as_str())
-            .call()
-        {
+        let resp = match self.agent.get(&self.data_url(key)?).header("X-Vault-Token", self.token.as_str()).call() {
             Ok(r) => r,
             Err(ureq::Error::StatusCode(404)) => return Ok(None),
             Err(e) => return Err(map_ureq_err(e, &self.base_url)),
@@ -319,19 +294,14 @@ impl SecretsBackend for OpenBaoSecretsBackend {
         let Some(inner) = parsed.data.data else {
             return Ok(None);
         };
-        let mut value_b64 = Zeroizing::new(
-            inner
-                .get("value_b64")
-                .and_then(|v| v.as_str())
-                .map(str::to_string)
-                .ok_or_else(|| {
-                    io::Error::other(
-                        "openbao: stored secret is missing its value_b64 field \
+        let mut value_b64 =
+            Zeroizing::new(inner.get("value_b64").and_then(|v| v.as_str()).map(str::to_string).ok_or_else(|| {
+                io::Error::other(
+                    "openbao: stored secret is missing its value_b64 field \
                          (unexpected shape — was this key written by something \
                          other than this adapter?)",
-                    )
-                })?,
-        );
+                )
+            })?);
         let bytes = base64_decode(&value_b64).map_err(io::Error::other);
         value_b64.zeroize();
         Ok(Some(Zeroizing::new(bytes?)))
@@ -343,12 +313,20 @@ impl SecretsBackend for OpenBaoSecretsBackend {
         // so `ping()` validates network reachability + token validity without
         // assuming anything about how narrowly the token's policy is scoped to
         // the configured mount.
-        let resp = self
-            .agent
-            .get(&self.dial_url(format!("{}/v1/auth/token/lookup-self", self.base_url))?)
-            .header("X-Vault-Token", self.token.as_str())
-            .call()
-            .map_err(|e| map_ureq_err(e, &self.base_url))?;
+        let url = format!("{}/v1/auth/token/lookup-self", self.base_url);
+        let resp =
+            self.agent.get(&self.dial_url(url.clone())?).header("X-Vault-Token", self.token.as_str()).call().map_err(
+                |e| match e {
+                    ureq::Error::StatusCode(_) => map_ureq_err(e, &self.base_url),
+                    // A refused connection's text does not name the address. Only the operator reads this one, so it
+                    // can; `map_ureq_err` also feeds a 503 `detail` any caller can read, so it must not.
+                    other => io::Error::other(format!(
+                        "openbao: {}: {}",
+                        crate::telemetry::redact_secrets_url(&url),
+                        crate::telemetry::redact_secrets_url_in(&other.to_string(), &self.base_url)
+                    )),
+                },
+            )?;
         require_status(&resp, &[200], "the boot ping")
     }
 
@@ -439,31 +417,35 @@ fn read_token_file(path: &str) -> io::Result<Zeroizing<String>> {
     Ok(token)
 }
 
+/// The rustls error behind a failed handshake: ureq hands it on inside the I/O error of the read that met it.
+fn rustls_error(e: &ureq::Error) -> Option<&rustls::Error> {
+    match e {
+        ureq::Error::Rustls(e) => Some(e),
+        ureq::Error::Io(e) => e.get_ref()?.downcast_ref(),
+        _ => None,
+    }
+}
+
 /// Map a `ureq` error from a live OpenBao call to an `io::Error` fit to reach
 /// stderr AND, via `InvokeError::Unavailable`, an HTTP 503 `detail` seen by
 /// any caller. ADR-0100 D10:
-/// - a `Status` error's response BODY is operator/OpenBao-controlled content
+/// - a status error's response BODY is operator/OpenBao-controlled content
 ///   (e.g. a policy-engine error naming an internal path) that this adapter
 ///   has no business echoing to an arbitrary invoker; replaced with the HTTP
 ///   status code plus a short FIXED class, never the body text itself.
-/// - a `Transport` error's `Display` reproduces the exact request URL it was
-///   given, verbatim -- `base_url` is `self.base_url`, so any userinfo it
-///   carries is scrubbed the same way `redact_url_in` scrubs a JWKS fetch
-///   error in `oidc.rs`.
-///
-/// ADR-0100 hardening fix round 1 (I-1 defence in depth, 2026-09-28):
-/// `redact_secrets_url_in`, not plain `redact_url_in`, so a query string or
-/// fragment riding along the dialed URL never reaches this line either --
-/// `redact_url_in` alone stops the userinfo but leaves the query/fragment
-/// untouched, and this is the ONE Transport-arm call site, reached from the
-/// boot-check fatal (`secrets.rs`) and an anonymous caller's runtime 503
-/// `detail` alike.
+/// - a certificate for another host makes rustls name both hosts, so that one
+///   gets a fixed text.
+/// - any other error may quote a URL, so the userinfo, query and fragment of
+///   one are removed.
 fn map_ureq_err(e: ureq::Error, base_url: &str) -> io::Error {
+    use rustls::CertificateError::{NotValidForName, NotValidForNameContext};
+    if let Some(rustls::Error::InvalidCertificate(NotValidForName | NotValidForNameContext { .. })) = rustls_error(&e) {
+        return io::Error::other("openbao: the certificate is not valid for the configured host");
+    }
     match e {
-        ureq::Error::StatusCode(code) => io::Error::other(format!(
-            "openbao: status={code} ({})",
-            openbao_status_class(code)
-        )),
+        ureq::Error::StatusCode(code) => {
+            io::Error::other(format!("openbao: status={code} ({})", openbao_status_class(code)))
+        }
         other => io::Error::other(format!(
             "openbao: {}",
             crate::telemetry::redact_secrets_url_in(&other.to_string(), base_url)
@@ -484,11 +466,7 @@ fn map_ureq_err(e: ureq::Error, base_url: &str) -> io::Error {
 /// those keep serde's own text.
 fn map_openbao_parse_err(e: serde_json::Error) -> io::Error {
     if e.classify() == serde_json::error::Category::Data {
-        io::Error::other(format!(
-            "openbao: unexpected response shape at line {} column {}",
-            e.line(),
-            e.column()
-        ))
+        io::Error::other(format!("openbao: unexpected response shape at line {} column {}", e.line(), e.column()))
     } else {
         io::Error::other(format!("openbao: malformed response: {e}"))
     }
@@ -584,6 +562,7 @@ fn parse_rfc3339_to_unix(s: &str) -> io::Result<u64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::tests::test_support::TlsListener;
     use std::collections::HashMap;
     use std::io::{BufRead, BufReader, Write};
     use std::net::{TcpListener, TcpStream};
@@ -621,6 +600,27 @@ mod tests {
         assert!(!msg.contains("SENTINELF"), "fragment leaked: {msg:?}");
     }
 
+    /// rustls names the dialed host when the certificate is for another; a caller may read this text.
+    #[test]
+    fn map_ureq_err_never_names_the_host_of_a_certificate_mismatch() {
+        // A real handshake failure carries the rustls error the mapping looks for.
+        let origin = TlsListener::start("localhost");
+        let agent: ureq::Agent = crate::ureq_tls::agent_config().proxy(None).build().into();
+        let real = agent.get(&format!("https://localhost:{}/", origin.port)).call().expect_err("self-signed");
+        assert!(rustls_error(&real).is_some(), "a handshake failure is not recognised: {real:?}");
+
+        let mismatch = rustls::Error::InvalidCertificate(rustls::CertificateError::NotValidForNameContext {
+            expected: rustls::pki_types::ServerName::try_from("vault.internal").unwrap(),
+            presented: vec!["DnsName(\"other.internal\")".into()],
+        });
+        for e in [ureq::Error::Rustls(mismatch.clone()), ureq::Error::Io(io::Error::other(mismatch))] {
+            assert!(e.to_string().contains("vault.internal"), "control: rustls names the host");
+            let text = map_ureq_err(e, "https://vault.internal:8200").to_string();
+            assert!(!text.contains("internal"), "a host name reached the mapped error: {text}");
+            assert_eq!(text, "openbao: the certificate is not valid for the configured host");
+        }
+    }
+
     /// restact#1045: the test agents in this module must go direct. ureq 3 reads `*_PROXY` by
     /// default, so a variable another test sets would route them through it. `test_agent()` is
     /// the no-proxy agent the transport test dials with.
@@ -635,6 +635,25 @@ mod tests {
             .call()
             .expect("the test agent must reach the local mock directly, not via a dead proxy");
         assert_eq!(resp.status().as_u16(), 200);
+    }
+
+    // ureq gets no default provider from its features, so an agent without one panics on `https`.
+    #[test]
+    fn an_https_ping_reports_a_certificate_error() {
+        use std::os::unix::fs::PermissionsExt;
+        let origin = TlsListener::start("localhost");
+        let dir = tempfile::tempdir().expect("tempdir");
+        let token = dir.path().join("token");
+        std::fs::write(&token, "test-token").expect("write token");
+        std::fs::set_permissions(&token, std::fs::Permissions::from_mode(0o600)).expect("chmod token");
+        let url = format!("https://localhost:{}/secret", origin.port);
+        let backend = OpenBaoSecretsBackend::open(&url, token.to_str().expect("utf-8 path")).expect("open");
+        let e = backend.ping().expect_err("a self-signed certificate must be refused");
+        assert!(e.to_string().contains("certificate"), "not a certificate error: {e}");
+        let saw = origin.server_saw();
+        assert_eq!(saw.sni.as_deref(), Some("localhost"), "no TLS ClientHello reached the listener: {saw:?}");
+        assert!(!saw.completed, "the handshake must not complete");
+        assert!(rustls::crypto::CryptoProvider::get_default().is_none(), "a process-wide provider was installed");
     }
 
     // --- pure parsing: URL + RFC3339 -----------------------------------------
@@ -677,10 +696,7 @@ mod tests {
         // 2018-03-22T02:36:43Z, cross-checked against `date -u -d @1521686203`.
         assert_eq!(parse_rfc3339_to_unix("2018-03-22T02:36:43Z").unwrap(), 1_521_686_203);
         // Fractional seconds are truncated, not rounded or rejected.
-        assert_eq!(
-            parse_rfc3339_to_unix("2018-03-22T02:36:43.986212308Z").unwrap(),
-            1_521_686_203
-        );
+        assert_eq!(parse_rfc3339_to_unix("2018-03-22T02:36:43.986212308Z").unwrap(), 1_521_686_203);
         // 2000-01-01T00:00:00Z is a well-known anchor (Y2K).
         assert_eq!(parse_rfc3339_to_unix("2000-01-01T00:00:00Z").unwrap(), 946_684_800);
     }
@@ -833,13 +849,7 @@ mod tests {
         let _ = stream.flush();
     }
 
-    fn mock_route(
-        method: &str,
-        path: &str,
-        token: &str,
-        body: &str,
-        state: &Arc<Mutex<MockKvState>>,
-    ) -> (u16, String) {
+    fn mock_route(method: &str, path: &str, token: &str, body: &str, state: &Arc<Mutex<MockKvState>>) -> (u16, String) {
         if token != MOCK_TOKEN {
             return (403, r#"{"errors":["permission denied"]}"#.to_string());
         }
@@ -870,12 +880,7 @@ mod tests {
                 None => (404, r#"{"errors":[]}"#.to_string()),
                 Some(_) => {
                     let value_b64 = st.values.get(key).cloned().unwrap_or_default();
-                    (
-                        200,
-                        format!(
-                            r#"{{"data":{{"data":{{"value_b64":"{value_b64}"}},"metadata":{{}}}}}}"#
-                        ),
-                    )
+                    (200, format!(r#"{{"data":{{"data":{{"value_b64":"{value_b64}"}},"metadata":{{}}}}}}"#))
                 }
             },
             ("GET", "metadata") => match st.versions.get(key) {
@@ -884,9 +889,7 @@ mod tests {
                     let versions_json: Vec<String> = created_times
                         .iter()
                         .enumerate()
-                        .map(|(i, unix)| {
-                            format!(r#""{}":{{"created_time":"{}"}}"#, i + 1, unix_to_rfc3339(*unix))
-                        })
+                        .map(|(i, unix)| format!(r#""{}":{{"created_time":"{}"}}"#, i + 1, unix_to_rfc3339(*unix)))
                         .collect();
                     (
                         200,
@@ -955,8 +958,14 @@ mod tests {
     #[test]
     fn key_urls_for_a_plain_key_are_unchanged() {
         let b = url_backend();
-        assert_eq!(b.data_url("ws/w1/secrets/github").unwrap(), "http://127.0.0.1:8200/v1/secret/data/ws/w1/secrets/github");
-        assert_eq!(b.metadata_url("ws/w1/secrets/github").unwrap(), "http://127.0.0.1:8200/v1/secret/metadata/ws/w1/secrets/github");
+        assert_eq!(
+            b.data_url("ws/w1/secrets/github").unwrap(),
+            "http://127.0.0.1:8200/v1/secret/data/ws/w1/secrets/github"
+        );
+        assert_eq!(
+            b.metadata_url("ws/w1/secrets/github").unwrap(),
+            "http://127.0.0.1:8200/v1/secret/metadata/ws/w1/secrets/github"
+        );
     }
 
     #[test]
@@ -975,7 +984,11 @@ mod tests {
         ];
         for (key, enc) in cases {
             assert_eq!(b.data_url(key).unwrap(), format!("http://127.0.0.1:8200/v1/secret/data/{enc}"), "{key}");
-            assert_eq!(b.metadata_url(key).unwrap(), format!("http://127.0.0.1:8200/v1/secret/metadata/{enc}"), "{key}");
+            assert_eq!(
+                b.metadata_url(key).unwrap(),
+                format!("http://127.0.0.1:8200/v1/secret/metadata/{enc}"),
+                "{key}"
+            );
         }
     }
 
@@ -983,8 +996,19 @@ mod tests {
     fn key_urls_refuse_empty_dot_and_dotdot_segments() {
         let b = url_backend();
         for key in [
-            "ws/../secrets/x", "a/b/../../../../sys/mounts", "ws/./x", "ws//x", "/ws/x", "ws/x/", ".", "..", "",
-            "ws/w1/secrets/git\thub", "ws/w1/secrets/git\nhub", "ws/w1/secrets/git\rhub", "ws/w1/secrets/.\t.",
+            "ws/../secrets/x",
+            "a/b/../../../../sys/mounts",
+            "ws/./x",
+            "ws//x",
+            "/ws/x",
+            "ws/x/",
+            ".",
+            "..",
+            "",
+            "ws/w1/secrets/git\thub",
+            "ws/w1/secrets/git\nhub",
+            "ws/w1/secrets/git\rhub",
+            "ws/w1/secrets/.\t.",
             "ws/w1/secrets/\u{0}x",
         ] {
             let e = b.data_url(key).unwrap_err();
@@ -1070,8 +1094,7 @@ mod tests {
             use std::os::unix::fs::PermissionsExt;
             std::fs::set_permissions(&token_path, std::fs::Permissions::from_mode(0o600)).unwrap();
         }
-        let backend =
-            OpenBaoSecretsBackend::open(&format!("{base}/secret"), token_path.to_str().unwrap()).unwrap();
+        let backend = OpenBaoSecretsBackend::open(&format!("{base}/secret"), token_path.to_str().unwrap()).unwrap();
         assert!(backend.ping().is_err());
     }
 
@@ -1227,8 +1250,7 @@ mod tests {
         });
         let dir = tempfile::tempdir().unwrap();
         let token_path = write_test_token(dir.path(), "s.test-token\n");
-        let backend =
-            OpenBaoSecretsBackend::open(&format!("http://{addr}/secret"), &token_path).unwrap();
+        let backend = OpenBaoSecretsBackend::open(&format!("http://{addr}/secret"), &token_path).unwrap();
         let result = backend.resolve("leak");
         assert!(
             result.is_err(),
@@ -1380,10 +1402,8 @@ mod tests {
         // OpenBao's normal write-success shape), then meta()'s own GET
         // read-back (200, with a real metadata body) to build the returned
         // `SecretMeta`.
-        let base = start_sequenced_stub(vec![
-            ("HTTP/1.1 204 No Content", ""),
-            ("HTTP/1.1 200 OK", VALID_METADATA_BODY),
-        ]);
+        let base =
+            start_sequenced_stub(vec![("HTTP/1.1 204 No Content", ""), ("HTTP/1.1 200 OK", VALID_METADATA_BODY)]);
         let backend = open_test_backend(&base);
         assert!(backend.put("k", b"v").is_ok(), "a 204 on put's write is OpenBao's normal success shape");
     }

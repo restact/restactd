@@ -7,7 +7,7 @@
 
 use restact::exit;
 use restact::output::{sanitize_line, sanitize_text};
-use restact::problem::Problem;
+use restact::problem::{loggable_location, Problem};
 use serde_json::{json, Value};
 use std::time::Duration;
 
@@ -26,31 +26,26 @@ pub struct CliError {
 }
 
 /// The one-line error for a problem answer. The title is one line; the detail may span lines but
-/// is cleaned of bidi and format characters, as every server-supplied string is.
+/// is cleaned of bidi and format characters, as every server-supplied string is. A failed verb's
+/// own runtime text follows, indented.
 pub fn problem_message(problem: &Problem) -> String {
-    let head = problem
-        .restact_code
-        .as_deref()
-        .or(problem.title.as_deref())
-        .unwrap_or("unknown");
-    format!(
+    let head = problem.restact_code.as_deref().or(problem.title.as_deref()).unwrap_or("unknown");
+    let mut message = format!(
         "{} (HTTP {}): {}",
         sanitize_line(head),
         problem.status.unwrap_or(0),
         sanitize_text(problem.detail.as_deref().unwrap_or(""))
-    )
+    );
+    if let Some(failure) = problem.failure_text() {
+        message.push_str("\n  ");
+        message.push_str(&failure);
+    }
+    message
 }
 
 impl CliError {
     pub fn new(exit: u8, message: impl Into<String>) -> CliError {
-        CliError {
-            exit,
-            status: None,
-            problem: None,
-            message: message.into(),
-            reported: false,
-            answer: None,
-        }
+        CliError { exit, status: None, problem: None, message: message.into(), reported: false, answer: None }
     }
 
     pub fn usage(message: impl Into<String>) -> CliError {
@@ -77,10 +72,9 @@ impl CliError {
 }
 
 /// The failure for a 3xx answer the command does not follow.
-pub fn redirect_error(status: u16, location: Option<&str>) -> CliError {
-    let to = location
-        .map(|l| format!(" to {}", sanitize_line(l)))
-        .unwrap_or_default();
+pub fn redirect_error(status: u16, answered: &reqwest::Url, location: Option<&str>) -> CliError {
+    // A Location may carry userinfo or a signed query, so only the stripped target is shown.
+    let to = location.and_then(|l| loggable_location(answered, l)).map(|t| format!(" to {t}")).unwrap_or_default();
     let mut e = CliError::new(
         exit::for_http_status(status),
         format!("the server answered {status} and redirects{to}; restact does not follow redirects"),
@@ -101,7 +95,11 @@ pub struct Reply {
     pub content_type: Option<String>,
     pub etag: Option<String>,
     pub location: Option<String>,
+    /// The URL that answered, which a relative `location` resolves against.
+    pub url: reqwest::Url,
     pub warnings: Vec<restact::warning::AccessorReadBoundary>,
+    /// The `Restact-Write-Scope` the host says it applied.
+    pub write_scope: Option<String>,
     pub body: Vec<u8>,
 }
 
@@ -123,8 +121,16 @@ pub struct Client {
     stream_http: reqwest::Client,
     base: String,
     bearer: Option<String>,
+    /// A grant context's token source; it replaces `bearer` and renews it once on a 401.
+    grant: Option<restact::grant::GrantSession<restact::grant::PlatformStore>>,
     max_bytes: u64,
     verbose: bool,
+}
+
+impl From<restact::grant::GrantError> for CliError {
+    fn from(e: restact::grant::GrantError) -> CliError {
+        CliError::new(e.exit_code(), e.to_string())
+    }
 }
 
 impl Client {
@@ -160,9 +166,31 @@ impl Client {
             stream_http,
             base: base.trim_end_matches('/').to_string(),
             bearer,
+            grant: None,
             max_bytes,
             verbose,
         })
+    }
+
+    /// Send the grant's exchanged token instead of a stored one.
+    pub fn with_grant(mut self, grant: restact::grant::GrantSession<restact::grant::PlatformStore>) -> Client {
+        self.grant = Some(grant);
+        self
+    }
+
+    /// The bearer for the next request: the grant's cached token (exchanged when none is held or
+    /// it is nearly spent), else the stored or environment token.
+    async fn current_bearer(&self) -> Result<Option<String>, CliError> {
+        match &self.grant {
+            Some(g) => Ok(Some(g.token().await?.value.expose().to_string())),
+            None => Ok(self.bearer.clone()),
+        }
+    }
+
+    /// A new token after a 401. The caller retries once and a second 401 is final.
+    async fn renewed_bearer(&self, e: &CliError) -> Option<Result<String, CliError>> {
+        let g = self.grant.as_ref().filter(|_| e.status == Some(401))?;
+        Some(g.refresh().await.map(|t| t.value.expose().to_string()).map_err(CliError::from))
     }
 
     pub fn base(&self) -> &str {
@@ -177,12 +205,23 @@ impl Client {
     /// `{method} {base}{path}` with the given headers and body. A 2xx comes back as a [`Reply`];
     /// every other outcome is a [`CliError`].
     pub async fn request(&self, method: &str, path: &str, opts: Opts) -> Result<Reply, CliError> {
+        let bearer = self.current_bearer().await?;
+        match self.send(method, path, &opts, bearer.as_deref()).await {
+            Err(e) => match self.renewed_bearer(&e).await {
+                Some(fresh) => self.send(method, path, &opts, Some(&fresh?)).await,
+                None => Err(e),
+            },
+            ok => ok,
+        }
+    }
+
+    async fn send(&self, method: &str, path: &str, opts: &Opts, bearer: Option<&str>) -> Result<Reply, CliError> {
         let url = format!("{}{path}", self.base);
         if self.verbose {
             eprintln!("> {method} {}", restact::output::sanitize(&url));
         }
-        let method = reqwest::Method::from_bytes(method.as_bytes())
-            .map_err(|_| CliError::usage("invalid HTTP method"))?;
+        let method =
+            reqwest::Method::from_bytes(method.as_bytes()).map_err(|_| CliError::usage("invalid HTTP method"))?;
         let redirect_ok = opts.redirect_ok;
         let mut req = self.http.request(method, &url);
         for (k, v) in &opts.headers {
@@ -191,10 +230,10 @@ impl Client {
         for (k, v) in &opts.extra_headers {
             req = req.header(k.as_str(), v);
         }
-        if let Some(b) = opts.body {
-            req = req.body(b);
+        if let Some(b) = &opts.body {
+            req = req.body(b.clone());
         }
-        if let Some(t) = &self.bearer {
+        if let Some(t) = bearer {
             req = req.bearer_auth(t);
         }
         let resp = req.send().await.map_err(|e| self.transport_error(&e))?;
@@ -209,12 +248,8 @@ impl Client {
         if self.verbose {
             eprintln!("> OPTIONS {}", restact::output::sanitize(&url));
         }
-        let resp = self
-            .http
-            .request(reqwest::Method::OPTIONS, &url)
-            .send()
-            .await
-            .map_err(|e| self.transport_error(&e))?;
+        let resp =
+            self.http.request(reqwest::Method::OPTIONS, &url).send().await.map_err(|e| self.transport_error(&e))?;
         if self.verbose {
             eprintln!("< {}", resp.status().as_u16());
         }
@@ -239,6 +274,25 @@ impl Client {
         accept: impl Fn(&str) -> bool,
         what: &str,
     ) -> Result<reqwest::Response, CliError> {
+        let bearer = self.current_bearer().await?;
+        match self.open_stream_with(path, headers, idle, &accept, what, bearer.as_deref()).await {
+            Err(e) => match self.renewed_bearer(&e).await {
+                Some(fresh) => self.open_stream_with(path, headers, idle, &accept, what, Some(&fresh?)).await,
+                None => Err(e),
+            },
+            ok => ok,
+        }
+    }
+
+    async fn open_stream_with(
+        &self,
+        path: &str,
+        headers: &[(&'static str, String)],
+        idle: Duration,
+        accept: &dyn Fn(&str) -> bool,
+        what: &str,
+        bearer: Option<&str>,
+    ) -> Result<reqwest::Response, CliError> {
         let url = format!("{}{path}", self.base);
         if self.verbose {
             eprintln!("> GET {}", restact::output::sanitize(&url));
@@ -247,17 +301,12 @@ impl Client {
         for (k, v) in headers {
             req = req.header(*k, v);
         }
-        if let Some(t) = &self.bearer {
+        if let Some(t) = bearer {
             req = req.bearer_auth(t);
         }
         let resp = match tokio::time::timeout(idle, req.send()).await {
             Ok(r) => r.map_err(|e| self.transport_error(&e))?,
-            Err(_) => {
-                return Err(CliError::transport(format!(
-                    "cannot reach {}: the request timed out",
-                    self.base
-                )))
-            }
+            Err(_) => return Err(CliError::transport(format!("cannot reach {}: the request timed out", self.base))),
         };
         let status = resp.status().as_u16();
         if (200..300).contains(&status) {
@@ -277,11 +326,7 @@ impl Client {
                 exit::FAILED,
                 format!(
                     "the server answered {status} with {}, not {what}",
-                    if ct.is_empty() {
-                        "no Content-Type".to_string()
-                    } else {
-                        sanitize_line(&ct)
-                    }
+                    if ct.is_empty() { "no Content-Type".to_string() } else { sanitize_line(&ct) }
                 ),
             );
             e.status = Some(status);
@@ -291,10 +336,7 @@ impl Client {
         match tokio::time::timeout(idle, self.finish(resp, false)).await {
             Ok(Err(e)) => Err(e),
             Ok(Ok(_)) => Err(CliError::new(exit::FAILED, "unexpected answer")),
-            Err(_) => Err(CliError::transport(format!(
-                "cannot reach {}: the request timed out",
-                self.base
-            ))),
+            Err(_) => Err(CliError::transport(format!("cannot reach {}: the request timed out", self.base))),
         }
     }
 
@@ -304,29 +346,18 @@ impl Client {
         if self.verbose {
             eprintln!("< {status}");
         }
-        let location = resp
-            .headers()
-            .get(reqwest::header::LOCATION)
-            .map(|v| String::from_utf8_lossy(v.as_bytes()).into_owned());
-        let content_type = resp
-            .headers()
-            .get(reqwest::header::CONTENT_TYPE)
-            .and_then(|v| v.to_str().ok())
-            .map(str::to_string);
-        let etag = resp
-            .headers()
-            .get(reqwest::header::ETAG)
-            .and_then(|v| v.to_str().ok())
-            .map(str::to_string);
+        let location = restact::problem::sent_location(resp.headers());
+        let content_type =
+            resp.headers().get(reqwest::header::CONTENT_TYPE).and_then(|v| v.to_str().ok()).map(str::to_string);
+        let etag = resp.headers().get(reqwest::header::ETAG).and_then(|v| v.to_str().ok()).map(str::to_string);
         let warnings = restact::warning::parse_restact_warnings(
-            resp.headers()
-                .get_all("restact-warning")
-                .iter()
-                .filter_map(|v| v.to_str().ok()),
+            resp.headers().get_all("restact-warning").iter().filter_map(|v| v.to_str().ok()),
         );
+        let write_scope = resp.headers().get("restact-write-scope").and_then(|v| v.to_str().ok()).map(str::to_string);
         if resp.content_length().is_some_and(|n| n > self.max_bytes) {
             return Err(self.too_large());
         }
+        let url = resp.url().clone();
         let mut body: Vec<u8> = Vec::new();
         while let Some(chunk) = resp.chunk().await.map_err(|e| self.transport_error(&e))? {
             if (body.len() + chunk.len()) as u64 > self.max_bytes {
@@ -336,17 +367,10 @@ impl Client {
         }
         let located = redirect_ok && matches!(status, 302 | 303) && location.is_some();
         if (200..300).contains(&status) || located {
-            return Ok(Reply {
-                status,
-                content_type,
-                etag,
-                location,
-                warnings,
-                body,
-            });
+            return Ok(Reply { status, content_type, etag, location, url, warnings, write_scope, body });
         }
         if (300..400).contains(&status) {
-            return Err(redirect_error(status, location.as_deref()));
+            return Err(redirect_error(status, &url, location.as_deref()));
         }
         let problem = Problem::from_http(status, content_type.as_deref(), &body);
         let message = problem_message(&problem);
@@ -358,10 +382,7 @@ impl Client {
     }
 
     fn too_large(&self) -> CliError {
-        CliError::transport(format!(
-            "the response is larger than --max-bytes ({} bytes)",
-            self.max_bytes
-        ))
+        CliError::transport(format!("the response is larger than --max-bytes ({} bytes)", self.max_bytes))
     }
 
     fn transport_error(&self, e: &reqwest::Error) -> CliError {
@@ -407,10 +428,10 @@ mod prefixed_base_tests {
     async fn a_request_goes_to_the_prefixed_path_exactly_once() {
         let host = mock_router(|_| (200, String::new(), b"{}".to_vec())).await;
         let c = client(&format!("{}/restact/", host.url));
-        c.get("/v1/a").await.unwrap();
-        c.request("POST", "/v1/a:act", Opts::default()).await.unwrap();
+        c.get("/act/a").await.unwrap();
+        c.request("POST", "/act/a:act", Opts::default()).await.unwrap();
         let seen: Vec<String> = host.requests().into_iter().map(|r| r.path).collect();
-        assert_eq!(seen, vec!["/restact/v1/a", "/restact/v1/a:act"]);
+        assert_eq!(seen, vec!["/restact/act/a", "/restact/act/a:act"]);
     }
 
     #[tokio::test]
@@ -418,7 +439,7 @@ mod prefixed_base_tests {
         let body = br#"{"callId":"1","statusUrl":"/restact/operations/1"}"#.to_vec();
         let host = mock_router(move |_| (202, "content-type: application/json\r\n".into(), body.clone())).await;
         let c = client(&format!("{}/restact", host.url));
-        let reply = c.request("POST", "/v1/a:act", Opts::default()).await.unwrap();
+        let reply = c.request("POST", "/act/a:act", Opts::default()).await.unwrap();
         assert_eq!(reply.status, 202);
         let v: Value = serde_json::from_slice(&reply.body).unwrap();
         assert_eq!(v["statusUrl"], "/restact/operations/1");

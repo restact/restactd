@@ -1,5 +1,5 @@
 {
-  "$comment": "Script-visible surface of the guest-imported WIT interfaces, as the JS (examples/js-runner) and Python (examples/py-runner) runners expose it. Checked by scripts/check-verb-types.py against sdk/js/restact.d.ts, sdk/python/restact.pyi and sdk/python/__builtins__.pyi. A null side needs an exempt entry: an open issue number, or by_design with the reason.",
+  "$comment": "Script-visible surface of the guest-imported WIT interfaces, as the JS (examples/js-runner) and Python (examples/py-runner) runners expose it. Checked by scripts/check-verb-types.py against sdk/js/restact.d.ts, sdk/js/restact-web.d.ts, sdk/python/restact.pyi and sdk/python/__builtins__.pyi. A null side needs an exempt entry: an open issue number, or by_design with the reason. A row's value_params and value_return name the parameters and the return the runners carry as a typed property value (feature typed-values), and value_fields names the query-row members that do; both stubs must type those with the tier's value_types alias, never string. Positions absent from these lists (a query predicate value, a cursor, compose and publish text, verb input) are strings. The web list names the web-platform globals the JS runner provides (sdk/js/restact-web.d.ts): those examples/js-runner/src/web/mod.rs registers, self, and the engine's own (the engine list); each must be in the runner's PINNED_GLOBALS.",
   "version": 1,
   "functions": {
     "host.log": {
@@ -60,23 +60,28 @@
     },
     "object.get": {
       "js": "obj.get",
-      "py": "obj.get"
+      "py": "obj.get",
+      "value_return": true
     },
     "object.set": {
       "js": "obj.set",
-      "py": "obj.set"
+      "py": "obj.set",
+      "value_params": ["value"]
     },
     "object.get-at": {
       "js": "obj.getAt",
-      "py": "obj.get_at"
+      "py": "obj.get_at",
+      "value_return": true
     },
     "object.set-at": {
       "js": "obj.setAt",
-      "py": "obj.set_at"
+      "py": "obj.set_at",
+      "value_params": ["value"]
     },
     "object.set-at-if": {
       "js": "obj.setAtIf",
-      "py": "obj.set_at_if"
+      "py": "obj.set_at_if",
+      "value_params": ["value", "expected"]
     },
     "object.set-subject": {
       "js": "obj.setSubject",
@@ -93,6 +98,22 @@
     "object.remove-at": {
       "js": "obj.removeAt",
       "py": "obj.remove_at"
+    },
+    "object.delete": {
+      "js": "obj.delete",
+      "py": "obj.delete"
+    },
+    "object.delete-at": {
+      "js": "obj.deleteAt",
+      "py": "obj.delete_at"
+    },
+    "object.remove-bytes": {
+      "js": "obj.removeBytes",
+      "py": "obj.remove_bytes"
+    },
+    "object.remove-bytes-at": {
+      "js": "obj.removeBytesAt",
+      "py": "obj.remove_bytes_at"
     },
     "object.shape": {
       "js": "obj.shape",
@@ -138,6 +159,18 @@
       "js": "request.header",
       "py": "request.header"
     },
+    "request.api-root": {
+      "js": "request.apiRoot",
+      "py": "request.api_root"
+    },
+    "request.query": {
+      "js": "request.query",
+      "py": "request.query"
+    },
+    "request.query-all": {
+      "js": "request.queryAll",
+      "py": "request.query_all"
+    },
     "response.set-status": {
       "js": "response.setStatus",
       "py": "response.set_status"
@@ -151,10 +184,41 @@
       "py": "response.set_content_type"
     }
   },
+  "value_types": {
+    "js": "RestactValue",
+    "py": "PropertyValue"
+  },
+  "value_fields": [
+    { "js": "RestactQueryRow.properties", "py": "QueryRow.properties" },
+    { "js": "RestactQueryRow.orderValue", "py": "QueryRow.order_value" }
+  ],
   "extras": {
     "js": [
-      "console.log"
+      "console.debug",
+      "console.error",
+      "console.info",
+      "console.log",
+      "console.warn"
     ],
     "py": []
+  },
+  "web": {
+    "js": [
+      "DOMException",
+      "TextDecoder",
+      "TextEncoder",
+      "URL",
+      "URLSearchParams",
+      "atob",
+      "btoa",
+      "crypto",
+      "navigator",
+      "performance",
+      "queueMicrotask",
+      "reportError",
+      "self",
+      "structuredClone"
+    ],
+    "engine": ["DOMException", "atob", "btoa", "performance", "queueMicrotask"]
   }
 }

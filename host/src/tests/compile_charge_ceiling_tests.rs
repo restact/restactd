@@ -127,7 +127,10 @@ pub(crate) fn deploy_opts() -> DeployOptions {
 #[test]
 fn the_padded_pair_straddles_the_ceiling() {
     let (under, over) = (charged(&padded_verb(PAD_UNDER)), charged(&padded_verb(PAD_UNDER + 1)));
-    eprintln!("padded verb: {PAD_UNDER} types charged {under}, {} types charged {over}, ceiling {CEILING}", PAD_UNDER + 1);
+    eprintln!(
+        "padded verb: {PAD_UNDER} types charged {under}, {} types charged {over}, ceiling {CEILING}",
+        PAD_UNDER + 1
+    );
     assert!(under <= CEILING, "{PAD_UNDER} padded types must be charged at or under the ceiling: {under}");
     assert!(over > CEILING, "{} padded types must be charged over the ceiling: {over}", PAD_UNDER + 1);
 }
@@ -147,7 +150,8 @@ fn rig(child: bool) -> Rig {
 
 pub(crate) fn rig_with(child: bool, tweak: impl FnOnce(&mut WasmtimeExecutor)) -> Rig {
     let dir = tempfile::tempdir().unwrap();
-    let mut exec = WasmtimeExecutor::new_with_compile_cache(Arc::new(MemStore::new()), Some(cache_in(dir.path()))).expect("executor");
+    let mut exec = WasmtimeExecutor::new_with_compile_cache(Arc::new(MemStore::new()), Some(cache_in(dir.path())))
+        .expect("executor");
     if child {
         let cfg = ChildConfig::new(real_exe()).memory_mb(1024).cpu_seconds(120).deadline(Duration::from_secs(120));
         exec.set_compile_mode(CompileMode::Child(cfg));
@@ -168,7 +172,7 @@ pub(crate) struct Reply {
 pub(crate) async fn deploy(st: &Arc<AppState>, verb: &str, bytes: &[u8]) -> Reply {
     let mut req = Request::builder()
         .method("POST")
-        .uri(format!("/v1/modules?verb={verb}&wall_ms=30000"))
+        .uri(format!("/act/modules?verb={verb}&wall_ms=30000"))
         .header(header::CONTENT_TYPE, "application/wasm")
         .header(header::AUTHORIZATION, format!("Bearer {}", token("alice")))
         .body(Body::from(bytes.to_vec()))
@@ -184,7 +188,8 @@ async fn over_is_refused_and_under_is_accepted(child: bool) {
     let r = rig(child);
     let over = deploy(&r.st, "k1over:run", &padded_verb(PAD_UNDER + 1)).await;
     assert_eq!(over.status, StatusCode::BAD_REQUEST, "a shape charged over the ceiling is a 400: {}", over.text);
-    let body: serde_json::Value = serde_json::from_str(&over.text).unwrap_or_else(|e| panic!("a problem body ({e}): {}", over.text));
+    let body: serde_json::Value =
+        serde_json::from_str(&over.text).unwrap_or_else(|e| panic!("a problem body ({e}): {}", over.text));
     assert_eq!(body["restact_code"], "invalid-component", "{}", over.text);
     assert!(over.text.contains(&d8_detail()), "D8's fixed detail, naming the ceiling: {}", over.text);
     assert!(!over.text.contains("verb world"), "refused for its charge, not its shape: {}", over.text);
@@ -192,7 +197,11 @@ async fn over_is_refused_and_under_is_accepted(child: bool) {
 
     let under = deploy(&r.st, "k1under:run", &padded_verb(PAD_UNDER)).await;
     assert_eq!(under.status, StatusCode::CREATED, "a shape charged at or under the ceiling deploys: {}", under.text);
-    assert_eq!(cwasm_files(&r.dir.path().join("cc")).len(), 1, "and its entry is stored, so the refusal above was the charge's");
+    assert_eq!(
+        cwasm_files(&r.dir.path().join("cc")).len(),
+        1,
+        "and its entry is stored, so the refusal above was the charge's"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -249,8 +258,10 @@ fn k1_a_refused_frame_with_reason_byte_6_is_read_and_carries_its_message() {
 fn k1_the_parent_writes_the_detail_from_its_own_ceiling_whatever_the_frame_says() {
     let tmp = tempfile::tempdir().unwrap();
     let mode = CompileMode::Child(ChildConfig::new(charge_frame_exe(tmp.path(), "the childs own words")));
-    let engine = WasmtimeExecutor::new(Arc::new(MemStore::new())).unwrap().compile(&padded_verb(0)).unwrap().engine().clone();
-    let f = crate::compile_cache::load_component_with(&mode, None, &engine, &padded_verb(0)).expect_err("a refused frame refuses the compile");
+    let engine =
+        WasmtimeExecutor::new(Arc::new(MemStore::new())).unwrap().compile(&padded_verb(0)).unwrap().engine().clone();
+    let f = crate::compile_cache::load_component_with(&mode, None, &engine, &padded_verb(0))
+        .expect_err("a refused frame refuses the compile");
     assert_eq!(f.class, Class::Refused, "{f:?}");
     assert_eq!(f.detail, d8_detail(), "the parent's sentence, not the frame's message");
     assert!(!f.detail.contains("childs"), "{f:?}");
@@ -276,7 +287,11 @@ fn c4_a_frame_of_the_cap_plus_the_entry_overhead_of_1066_is_read_and_one_byte_mo
     let mut o = DriveOptions::new(Duration::from_secs(10), 30, cap);
     o.artifact_cap = cap;
     let d = drive(framing_stub(cap + 1066, cap + 1066), b"", o);
-    assert!(matches!(d.frame, FrameState::Ok(ref b) if b.len() as u64 == cap + 1066), "the largest sealed entry crosses the frame: {:?}", d.class());
+    assert!(
+        matches!(d.frame, FrameState::Ok(ref b) if b.len() as u64 == cap + 1066),
+        "the largest sealed entry crosses the frame: {:?}",
+        d.class()
+    );
     assert_eq!(d.class(), Class::Ok);
 
     let mut o = DriveOptions::new(Duration::from_secs(10), 30, cap);
@@ -302,13 +317,20 @@ fn c4_an_artifact_of_exactly_the_cap_is_compiled_stored_and_opened_and_one_byte_
     let tmp = tempfile::tempdir().unwrap();
     let cfg = cache_in(tmp.path());
     let cache = crate::compile_cache::CompileCache::for_engine(cfg.clone(), &engine);
-    let mode = |cap: u64| CompileMode::Child(ChildConfig::new(real_exe()).memory_mb(1024).artifact_cap(cap).deadline(Duration::from_secs(60)));
+    let mode = |cap: u64| {
+        CompileMode::Child(
+            ChildConfig::new(real_exe()).memory_mb(1024).artifact_cap(cap).deadline(Duration::from_secs(60)),
+        )
+    };
 
     let exact = crate::compile_cache::load_component_with(&mode(len), Some(&cache), &engine, &wasm);
     assert!(exact.is_ok(), "an artifact of exactly the cap passes: {:?}", exact.err());
     assert_eq!(cwasm_files(cfg.root()).len(), 1, "and its sealed entry, census included, was stored");
     let entry_len = std::fs::metadata(&cwasm_files(cfg.root())[0]).unwrap().len();
-    assert!(entry_len > len, "the stored entry is larger than its artifact by the header, the tag and the census: {entry_len} vs {len}");
+    assert!(
+        entry_len > len,
+        "the stored entry is larger than its artifact by the header, the tag and the census: {entry_len} vs {len}"
+    );
 
     let tmp2 = tempfile::tempdir().unwrap();
     let over = crate::compile_cache::load_component_with(&mode(len - 1), None, &engine, &wasm);
@@ -326,7 +348,9 @@ fn c4_the_stores_and_the_opens_entry_caps_allow_the_artifact_plus_the_overhead()
     let tmp = tempfile::tempdir().unwrap();
     let cfg = cache_in(tmp.path()).with_max_entry_bytes(len);
     let cache = crate::compile_cache::CompileCache::for_engine(cfg.clone(), &engine);
-    let mode = CompileMode::Child(ChildConfig::new(real_exe()).memory_mb(1024).artifact_cap(len).deadline(Duration::from_secs(60)));
+    let mode = CompileMode::Child(
+        ChildConfig::new(real_exe()).memory_mb(1024).artifact_cap(len).deadline(Duration::from_secs(60)),
+    );
     crate::compile_cache::load_component_with(&mode, Some(&cache), &engine, &wasm).expect("compiles at the exact cap");
     assert_eq!(cwasm_files(cfg.root()).len(), 1, "the store wrote the entry past the artifact cap by the overhead");
     let again = crate::compile_cache::load_component_with(&mode, Some(&cache), &engine, &wasm);
@@ -417,5 +441,8 @@ fn the_black_box_suites_padded_demo_pair_straddles_the_ceiling() {
     let (under, over) = (make(nu), make(no));
     assert!(under <= CEILING, "the under shape ({nu} padded types) is charged {under}, over the ceiling {CEILING}");
     assert!(over > CEILING, "the over shape ({no} padded types) is charged {over}, not over the ceiling {CEILING}");
-    assert!(CEILING - under >= 1 << 20 && over - CEILING >= 1 << 20, "the pair keeps 1 MiB clear of the ceiling: under {under}, over {over}, ceiling {CEILING}");
+    assert!(
+        CEILING - under >= 1 << 20 && over - CEILING >= 1 << 20,
+        "the pair keeps 1 MiB clear of the ceiling: under {under}, over {over}, ceiling {CEILING}"
+    );
 }

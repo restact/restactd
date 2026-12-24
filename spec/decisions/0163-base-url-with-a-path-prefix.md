@@ -84,13 +84,22 @@ reference in a cached response.
 
 - **Conformance runner.** `join_base` appends a path the runner writes to `RESTACT_BASE_URL` as text.
   `resolve_ref` resolves a server-supplied reference against the URL of the request that returned it,
-  and `location_id` takes an operation id from the last non-empty segment of a `Location`. A reference
-  that resolves to another origin carries no `authorization` header.
+  and `location_id` takes an operation id from the last non-empty segment of a `Location`.
 - **`restact` and the MCP bridge.** Both join as text; the bridge resolves `service.openapi` against
   `<base>/.well-known/restact`. How the CLI follows `Location` and the operation resource, and the bridge's own hint,
   are checked separately.
 - **Skills.** Each says the URL it is given is a base URL, appends paths to it as text, follows `Location`
   by resolving it against the request URL, and never tries the origin's root.
+- **Credentials stay under the base URL.** A server that shares its origin shares it with other
+  applications, so the origin is not the boundary of what the caller's token was issued for. A request to a
+  reference a server returned carries the caller's bearer only when the reference resolves under the base
+  URL: the same origin, and a path equal to the prefix or under it segment by segment, after dot segments
+  are resolved (`/restact` does not cover `/restactx`); a path holding an encoded slash or backslash is not
+  under the base, since proxies decode them. Anything else is requested without an
+  `authorization` header. The conformance runner's `send_ref`, the CLI's operation follow, the bridge's
+  per-caller `service.openapi` fetch and the `watch-operation.sh` skill script all apply this rule; the shell
+  script sends a reference with a dot segment or a backslash without the token, rather than resolving it. With an
+  empty prefix it is the same-origin rule, still without the encoded separators.
 
 ## Alternatives considered
 
@@ -125,6 +134,8 @@ skills and the client-facing docs describe the base URL.
 - The bridge's own `Location` hint still names the root path.
 - A server behind a proxy that strips the prefix must still write it into references (D4); the host cannot
   detect a mount it does not know.
+- The one absolute URL the reference host writes, a `/mcp` blob resource's uri, takes its origin from the operator's
+  `RESTACT_PUBLIC_ORIGIN` and never from a request (ADR-0153 amendment 2026-12-15); it carries no prefix.
 
 ## References
 

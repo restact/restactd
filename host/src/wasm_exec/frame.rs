@@ -35,7 +35,8 @@ pub(crate) const HOST_ERROR_TAG: &str = "\u{1}restact-host-error\u{1}";
 
 /// Codes the script runners mint themselves and refuse a script's hand-built tag for; the host
 /// trusts them from a script frame. Both runners declare the same list; a unit test pins them.
-pub(crate) const RUNNER_CODES: &[&str] = &["cpu-budget", "memory-limit", "internal", "invalid-verb-response"];
+pub(crate) const RUNNER_CODES: &[&str] =
+    &["cpu-budget", "memory-limit", "internal", "invalid-verb-response", "script-error"];
 
 /// The heap a frame's verb runs in: `Some` for a source-language deployment (one with a
 /// `source_sha256`), `None` for a compiled or native verb.
@@ -54,6 +55,10 @@ pub(crate) const VALIDATE_FUEL_PER_BYTE: u64 = 5500;
 
 /// The default `RESTACT_SOURCE_VALIDATE_WALL_MS` (restact#491, ADR-0123).
 pub(crate) const DEFAULT_SOURCE_VALIDATE_WALL_MS: u64 = 5000;
+/// The wall bound on validating a host-shipped example source at boot or reset. The operator's
+/// `RESTACT_SOURCE_VALIDATE_WALL_MS` bounds untrusted uploads; a trusted file needs only a backstop
+/// (ADR-0123).
+pub(crate) const SEED_SOURCE_VALIDATE_WALL_MS: u64 = 60_000;
 /// The floor of `RESTACT_SOURCE_VALIDATE_WALL_MS`.
 pub(crate) const MIN_SOURCE_VALIDATE_WALL_MS: u64 = 100;
 
@@ -131,7 +136,10 @@ mod tests {
             let e = resolve_source_validate_wall_ms(Some(bad), 30_000).unwrap_err();
             assert!(e.contains("RESTACT_SOURCE_VALIDATE_WALL_MS"), "{e}");
         }
-        assert!(resolve_source_validate_wall_ms(Some("5000"), 1000).is_err(), "explicit value above a lowered max wall");
+        assert!(
+            resolve_source_validate_wall_ms(Some("5000"), 1000).is_err(),
+            "explicit value above a lowered max wall"
+        );
     }
 
     /// Pin the host side of the cross-crate frame contract (ADR-0024). The runner
@@ -217,10 +225,8 @@ mod tests {
         // The embedder's value can only lower the cap: the unset and empty arm yields the pinned
         // constant, and the parsed value is bounded above by it. Together with the empty guest
         // environment pin, restactd's effective cap is always `MAX_INTERRUPT_TICKS`.
-        let seam = JS
-            .split_once("fn tick_cap(")
-            .unwrap_or_else(|| panic!("the js-runner must define the `tick_cap` seam"))
-            .1;
+        let seam =
+            JS.split_once("fn tick_cap(").unwrap_or_else(|| panic!("the js-runner must define the `tick_cap` seam")).1;
         let seam = seam.split("\n}\n").next().unwrap_or(seam);
         assert!(
             seam.lines().any(|l| l.trim() == "let Some(raw) = raw else { return Ok(MAX_INTERRUPT_TICKS) };"),
@@ -232,10 +238,8 @@ mod tests {
         );
         // Every run arm of `invoke` takes the cap from `tick_cap`; an HTTP verb's `handle` is no
         // exception. Scoped to `invoke`'s body, so a guard arm, an extra arm or a shadowed `cap` shows.
-        let body = JS
-            .split_once("fn invoke(payload")
-            .unwrap_or_else(|| panic!("the js-runner must define `Guest::invoke`"))
-            .1;
+        let body =
+            JS.split_once("fn invoke(payload").unwrap_or_else(|| panic!("the js-runner must define `Guest::invoke`")).1;
         let body = body.split("\n    }\n").next().unwrap_or(body);
         assert_eq!(body.matches("let cap").count(), 1, "`invoke` must bind `cap` once");
         assert!(body.contains("let cap = tick_cap("), "`invoke` must read `cap` from `tick_cap`");
@@ -288,7 +292,7 @@ mod tests {
         assert!(has_line(PY, &decl), "py-runner must declare the host-error tag as the host spells it");
         // By value: the copies can agree on a list that has lost a code, and a lost code turns a
         // runner's own fault into a 422.
-        assert_eq!(RUNNER_CODES, ["cpu-budget", "memory-limit", "internal", "invalid-verb-response"]);
+        assert_eq!(RUNNER_CODES, ["cpu-budget", "memory-limit", "internal", "invalid-verb-response", "script-error"]);
         let codes = format!(
             "const RUNNER_CODES: &[&str] = &[{}];",
             RUNNER_CODES.iter().map(|c| format!("\"{c}\"")).collect::<Vec<_>>().join(", ")
@@ -298,7 +302,8 @@ mod tests {
         // The sentence a forged host code is answered with is spelled once in each of the three places
         // that write it (`gate_guest_codes` and both runners); the shape is pinned here.
         let forged = "format!(\"the verb raised '{code}', a code only the host may raise: {message}\"";
-        for (who, src) in [("js-runner", JS), ("py-runner", PY), ("gate_guest_codes", include_str!("../wasm_exec.rs"))] {
+        for (who, src) in [("js-runner", JS), ("py-runner", PY), ("gate_guest_codes", include_str!("../wasm_exec.rs"))]
+        {
             assert!(src.contains(forged), "{who} must word a forged host code as the other two do");
         }
         // The counting allocator owns the cap; QuickJS's own limit would refuse first, unrecorded.

@@ -5,6 +5,7 @@
 //! a SEPARATE `hooklog` object (via the `object` capability's `set-at`, ADR-0033),
 //! so a test can observe that the hook fired and for which event — without writing
 //! back to the object being mutated (which would be circular for `onDelete`).
+#[rustfmt::skip]
 #[allow(warnings)]
 mod bindings;
 

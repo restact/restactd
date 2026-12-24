@@ -1,0 +1,39 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: John Preston <johnprestonmail@gmail.com>
+Date: Thu, 12 Nov 2026 21:18:30 +0400
+Subject: [PATCH] Throw a SyntaxError for `#x in` followed by an escaped
+ identifier
+
+js_parse_expr_binary() takes the `#x in obj` path when peek_token()
+reports `in` after a private name, but peek_token() ends an identifier at
+a backslash and next_token() does not: in `#x ina` or `in\u...` the real
+token is an identifier. The parser then failed without reporting an error,
+so eval() and new Function() returned JS_EXCEPTION with nothing pending
+and the catch clause received the internal JS_UNINITIALIZED marker as an
+ordinary value. The token is now checked with js_parse_expect(), which
+reports the syntax error.
+
+Backported from TelegramMessenger/quickjs 6d30cf2 (quickjs-ng#1917).
+Upstream: https://github.com/TelegramMessenger/quickjs/commit/6d30cf203ba0be2f422072d9d686e93e559e74db
+License: MIT
+---
+ quickjs.c | 4 +---
+ 1 file changed, 1 insertion(+), 3 deletions(-)
+
+diff --git a/quickjs.c b/quickjs.c
+index a4ab979..458ed9d 100644
+--- a/quickjs.c
++++ b/quickjs.c
+@@ -29658,9 +29658,7 @@ static __exception int js_parse_expr_binary(JSParseState *s, int level,
+         atom = JS_DupAtom(s->ctx, s->token.u.ident.atom);
+         if (next_token(s))
+             goto fail_private_in;
+-        if (s->token.val != TOK_IN)
+-            goto fail_private_in;
+-        if (next_token(s))
++        if (js_parse_expect(s, TOK_IN))
+             goto fail_private_in;
+         if (js_parse_expr_binary(s, level - 1, parse_flags)) {
+         fail_private_in:
+-- 
+2.56.1

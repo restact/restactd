@@ -8,7 +8,7 @@
 //! The rig seeds one store through a healthy server executor, arms a [`FaultStore`] over it, and builds a
 //! fresh executor (`Worker` role, as an isolation worker restores, and `Server` role, as a restart does).
 //! Every reader of the declarations is one test, on each store backend, for a missing blob and for a read
-//! error. Process isolation is driven by `scripts/fenced-record-test.sh` and the PostgreSQL worker cells in
+//! error. Process isolation is driven by `scripts/verb-contract-test.sh` and the PostgreSQL worker cells in
 //! `pg/fenced_record_tests.rs`.
 //!
 //! Not testable here: an event payload carries no declared property value (only the writer's subject), so
@@ -68,19 +68,28 @@ fn bytes() -> Option<Bytes> {
 }
 
 fn executor(store: Arc<dyn Store>, role: StoreRole) -> Result<Arc<WasmtimeExecutor>, String> {
-    let coord: Arc<dyn crate::coordinator::Coordinator> = Arc::new(crate::coordinator::InProcessCoordinator::new(store.clone()).expect("coordinator"));
-    WasmtimeExecutor::with_backends(store, coord, Arc::new(crate::quota::Quotas::from_env()), role).map(Arc::new).map_err(|e| e.to_string())
+    let coord: Arc<dyn crate::coordinator::Coordinator> =
+        Arc::new(crate::coordinator::InProcessCoordinator::new(store.clone()).expect("coordinator"));
+    WasmtimeExecutor::with_backends(store, coord, Arc::new(crate::quota::Quotas::from_env()), role)
+        .map(Arc::new)
+        .map_err(|e| e.to_string())
 }
 
 fn state(exec: Arc<WasmtimeExecutor>, store: Arc<dyn Store>) -> Arc<AppState> {
-    let st = crate::tests::http_tests::mk_state(exec, Some(crate::tests::grants_tests::SECRET.to_vec()), Default::default());
+    let st =
+        crate::tests::http_tests::mk_state(exec, Some(crate::tests::grants_tests::SECRET.to_vec()), Default::default());
     let mut st = Arc::try_unwrap(st).unwrap_or_else(|_| panic!("state already shared"));
     st.store = store;
     Arc::new(st)
 }
 
-fn state_spanning(exec: Arc<WasmtimeExecutor>, store: Arc<dyn Store>, coord: Arc<dyn crate::coordinator::Coordinator>) -> Arc<AppState> {
-    let st = crate::tests::http_tests::mk_state(exec, Some(crate::tests::grants_tests::SECRET.to_vec()), Default::default());
+fn state_spanning(
+    exec: Arc<WasmtimeExecutor>,
+    store: Arc<dyn Store>,
+    coord: Arc<dyn crate::coordinator::Coordinator>,
+) -> Arc<AppState> {
+    let st =
+        crate::tests::http_tests::mk_state(exec, Some(crate::tests::grants_tests::SECRET.to_vec()), Default::default());
     let mut st = Arc::try_unwrap(st).unwrap_or_else(|_| panic!("state already shared"));
     st.store = store;
     st.coordinator = coord;
@@ -93,7 +102,14 @@ struct R {
     text: String,
 }
 
-async fn call(st: &Arc<AppState>, method: &str, path: &str, who: Option<&str>, ctype: Option<&str>, body: Vec<u8>) -> R {
+async fn call(
+    st: &Arc<AppState>,
+    method: &str,
+    path: &str,
+    who: Option<&str>,
+    ctype: Option<&str>,
+    body: Vec<u8>,
+) -> R {
     let mut b = Request::builder().method(method).uri(path);
     if let Some(t) = who {
         b = b.header(header::AUTHORIZATION, format!("Bearer {t}"));
@@ -101,7 +117,8 @@ async fn call(st: &Arc<AppState>, method: &str, path: &str, who: Option<&str>, c
     if let Some(c) = ctype {
         b = b.header(header::CONTENT_TYPE, c);
     }
-    let resp = crate::grants::test_router(st).oneshot(b.body(Body::from(body)).expect("request")).await.expect("response");
+    let resp =
+        crate::grants::test_router(st).oneshot(b.body(Body::from(body)).expect("request")).await.expect("response");
     let status = resp.status();
     let retry_after = resp.headers().get(header::RETRY_AFTER).and_then(|v| v.to_str().ok()).map(String::from);
     let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX).await.expect("body");
@@ -124,7 +141,15 @@ impl World {
     async fn seed(store: Arc<dyn Store>, b: &Bytes) -> World {
         let tag: String = uniq("fr").chars().filter(|c| c.is_ascii_alphanumeric()).collect::<String>().to_lowercase();
         let fault = FaultStore::new(store.clone());
-        let w = World { store: store.clone(), fault, alice: token(&uniq("alice")), bob: token(&uniq("bob")), root: format!("fr{tag}"), wc: b.wc.clone(), probe: b.probe.clone() };
+        let w = World {
+            store: store.clone(),
+            fault,
+            alice: token(&uniq("alice")),
+            bob: token(&uniq("bob")),
+            root: format!("fr{tag}"),
+            wc: b.wc.clone(),
+            probe: b.probe.clone(),
+        };
         let st = state(executor(store.clone(), StoreRole::Server).expect("server executor"), store);
         let r = &w.root;
         w.deploy(&st, &w.alice, &format!("{r}/{{id}}:open"), &w.wc, "").await;
@@ -132,25 +157,48 @@ impl World {
         w.deploy(&st, &w.bob, &format!("{r}/{{id}}:peek"), &w.probe, "&object=allow").await;
         w.declare(&st, &format!("{r}/{{id}}:open")).await;
         let body = format!(r#"{{"secret":"{SECRET_VALUE}","note":"open","sealed":"orig","$policy":{OPEN_POLICY}}}"#);
-        let put = call(&st, "PUT", &format!("/v1/{r}/1"), Some(&w.alice), Some("application/json"), body.into_bytes()).await;
+        let put =
+            call(&st, "PUT", &format!("/act/{r}/1"), Some(&w.alice), Some("application/json"), body.into_bytes()).await;
         assert!(put.status.is_success(), "seed the object: {} {}", put.status, put.text);
         w
     }
 
     async fn deploy(&self, st: &Arc<AppState>, who: &str, route: &str, bytes: &[u8], extra: &str) {
-        let r = call(st, "POST", &format!("/v1/modules?verb={route}&kind=action&exec=public&wall_ms=30000{extra}"), Some(who), Some("application/wasm"), bytes.to_vec()).await;
+        let r = call(
+            st,
+            "POST",
+            &format!("/act/modules?verb={route}&kind=action&exec=public&wall_ms=30000{extra}"),
+            Some(who),
+            Some("application/wasm"),
+            bytes.to_vec(),
+        )
+        .await;
         assert_eq!(r.status, StatusCode::CREATED, "deploy {route}: {}", r.text);
     }
 
     /// `secret` is owner-only; `sealed` is final.
     async fn declare(&self, st: &Arc<AppState>, route: &str) {
         let props = r#"{"dataProperties":[{"name":"secret","acl":{"read":["owner"],"write":["owner"]}},{"name":"sealed","final":true,"acl":{"read":["public"],"write":["public"]}}]}"#;
-        let r = call(st, "PUT", &format!("/v1/{route}/props"), Some(&self.alice), Some("application/json"), props.as_bytes().to_vec()).await;
+        let r = call(
+            st,
+            "PUT",
+            &format!("/act/{route}/props"),
+            Some(&self.alice),
+            Some("application/json"),
+            props.as_bytes().to_vec(),
+        )
+        .await;
         assert_eq!(r.status, StatusCode::NO_CONTENT, "declare properties on {route}: {}", r.text);
     }
 
     fn sha_of(&self, route: &str) -> String {
-        self.store.deployments().expect("deployments").into_iter().find(|r| r.route == route).unwrap_or_else(|| panic!("no record {route}")).sha256
+        self.store
+            .deployments()
+            .expect("deployments")
+            .into_iter()
+            .find(|r| r.route == route)
+            .unwrap_or_else(|| panic!("no record {route}"))
+            .sha256
     }
 
     fn arm(&self, route: &str, fault: Fault) {
@@ -164,7 +212,8 @@ impl World {
     /// A fresh executor over the faulted store, as an isolation worker or a restarted server builds one.
     fn fresh(&self, role: StoreRole) -> (Arc<WasmtimeExecutor>, Arc<AppState>) {
         let fs: Arc<dyn Store> = self.fault.clone();
-        let exec = executor(fs.clone(), role).unwrap_or_else(|e| panic!("{role:?} executor over the faulted store: {e}"));
+        let exec =
+            executor(fs.clone(), role).unwrap_or_else(|e| panic!("{role:?} executor over the faulted store: {e}"));
         let st = state(exec.clone(), fs);
         (exec, st)
     }
@@ -174,21 +223,29 @@ impl World {
     fn fresh_spanning(&self, role: StoreRole) -> (Arc<WasmtimeExecutor>, Arc<AppState>) {
         let fs: Arc<dyn Store> = self.fault.clone();
         let coord: Arc<dyn crate::coordinator::Coordinator> =
-            Arc::new(crate::tests::multi_node_mem_tests::SpanningCoord(crate::coordinator::InProcessCoordinator::new(fs.clone()).expect("coordinator")));
+            Arc::new(crate::tests::multi_node_mem_tests::SpanningCoord(
+                crate::coordinator::InProcessCoordinator::new(fs.clone()).expect("coordinator"),
+            ));
         let exec = Arc::new(
-            WasmtimeExecutor::with_backends(fs.clone(), coord.clone(), Arc::new(crate::quota::Quotas::from_env()), role).unwrap_or_else(|e| panic!("{role:?} executor: {e}")),
+            WasmtimeExecutor::with_backends(
+                fs.clone(),
+                coord.clone(),
+                Arc::new(crate::quota::Quotas::from_env()),
+                role,
+            )
+            .unwrap_or_else(|e| panic!("{role:?} executor: {e}")),
         );
         let st = state_spanning(exec.clone(), fs, coord);
         (exec, st)
     }
 
     fn obj(&self) -> String {
-        format!("/v1/{}/1", self.root)
+        format!("/act/{}/1", self.root)
     }
 
     /// A probe command as bob.
     async fn probe(&self, st: &Arc<AppState>, cmd: &str) -> R {
-        call(st, "POST", &format!("/v1/{}p/1:probe", self.root), Some(&self.bob), None, cmd.as_bytes().to_vec()).await
+        call(st, "POST", &format!("/act/{}p/1:probe", self.root), Some(&self.bob), None, cmd.as_bytes().to_vec()).await
     }
 }
 
@@ -216,7 +273,6 @@ macro_rules! each {
 
 // ---- 1: the data plane ----------------------------------------------------------------------
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn fenced_anonymous_get_hides_an_owner_only_property() {
     each!(b, w, fault, role, st, label, {
         let r = call(&st, "GET", &w.obj(), None, None, Vec::new()).await;
@@ -232,13 +288,12 @@ async fn fenced_anonymous_get_hides_an_owner_only_property() {
 
 // ---- 2: another owner's verb, get-at and get -------------------------------------------------
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn fenced_another_owners_verb_cannot_read_the_property() {
     each!(b, w, fault, role, st, label, {
         let r = w.probe(&st, &format!("getat {}/1 secret", w.root)).await;
         assert_eq!(r.status, StatusCode::OK, "{label} control: the indexed probe runs: {}", r.text);
         assert_eq!(r.text, "<none>", "{label} get-at returned a declared owner-only property");
-        let r = call(&st, "POST", &format!("/v1/{}/1:peek", w.root), Some(&w.bob), None, b"get secret".to_vec()).await;
+        let r = call(&st, "POST", &format!("/act/{}/1:peek", w.root), Some(&w.bob), None, b"get secret".to_vec()).await;
         assert_eq!(r.status, StatusCode::OK, "{label} control: the indexed bound verb runs: {}", r.text);
         assert_eq!(r.text, "<none>", "{label} a bound get returned it");
         let r = w.probe(&st, &format!("getat {}/1 note", w.root)).await;
@@ -248,28 +303,51 @@ async fn fenced_another_owners_verb_cannot_read_the_property() {
 
 // ---- 3: query and listing --------------------------------------------------------------------
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn fenced_query_and_listing_do_not_expose_the_property() {
     each!(b, w, fault, role, st, label, {
         let r = w.probe(&st, &format!("qry {}/ secret 0 10", w.root)).await;
         assert_eq!(r.status, StatusCode::OK, "{label} control: obj.query runs: {}", r.text);
         assert!(r.text.contains(&format!("{}/1", w.root)), "{label} control: the object is listed: {}", r.text);
-        assert!(!names_secret(&r.text), "{label} obj.query projected or ordered by a declared owner-only property: {}", r.text);
-        let l = call(&st, "GET", &format!("/v1?prefix={}/", w.root), Some(&w.bob), None, Vec::new()).await;
+        assert!(
+            !names_secret(&r.text),
+            "{label} obj.query projected or ordered by a declared owner-only property: {}",
+            r.text
+        );
+        let l = call(&st, "GET", &format!("/act?prefix={}/", w.root), Some(&w.bob), None, Vec::new()).await;
         assert!(l.text.contains(&format!("{}/1", w.root)), "{label} control: the listing names the object: {}", l.text);
         assert!(!names_secret(&l.text), "{label} the listing carried it: {}", l.text);
-        let f = call(&st, "GET", &format!("/v1?prefix={}/&filter=secret%3D{SECRET_VALUE}", w.root), Some(&w.bob), None, Vec::new()).await;
-        assert!(!f.text.contains(&format!("{}/1", w.root)), "{label} a filter on a declared owner-only property matched for another principal: {}", f.text);
-        let m = call(&st, "GET", &format!("/v1?prefix={}/&read_mask=secret", w.root), Some(&w.bob), None, Vec::new()).await;
+        let f = call(
+            &st,
+            "GET",
+            &format!("/act?prefix={}/&filter=secret%3D{SECRET_VALUE}", w.root),
+            Some(&w.bob),
+            None,
+            Vec::new(),
+        )
+        .await;
+        assert!(
+            !f.text.contains(&format!("{}/1", w.root)),
+            "{label} a filter on a declared owner-only property matched for another principal: {}",
+            f.text
+        );
+        let m = call(&st, "GET", &format!("/act?prefix={}/&read_mask=secret", w.root), Some(&w.bob), None, Vec::new())
+            .await;
         assert!(!names_secret(&m.text), "{label} a projection exposed it: {}", m.text);
-        let fo = call(&st, "GET", &format!("/v1?prefix={}/&filter=secret%3D{SECRET_VALUE}", w.root), Some(&w.alice), None, Vec::new()).await;
+        let fo = call(
+            &st,
+            "GET",
+            &format!("/act?prefix={}/&filter=secret%3D{SECRET_VALUE}", w.root),
+            Some(&w.alice),
+            None,
+            Vec::new(),
+        )
+        .await;
         assert!(fo.text.contains(&format!("{}/1", w.root)), "{label} control: the owner's filter matches: {}", fo.text);
     });
 }
 
 // ---- 5: shape --------------------------------------------------------------------------------
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn fenced_shape_does_not_name_the_property() {
     each!(b, w, fault, role, st, label, {
         let r = w.probe(&st, &format!("shapeat {}/1", w.root)).await;
@@ -279,52 +357,95 @@ async fn fenced_shape_does_not_name_the_property() {
     });
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn fenced_anonymous_hides_owners_listing_name_cases() {
+    crate::tests::test_support::run_async_cases!(
+        fenced_anonymous_get_hides_an_owner_only_property,
+        fenced_another_owners_verb_cannot_read_the_property,
+        fenced_query_and_listing_do_not_expose_the_property,
+        fenced_shape_does_not_name_the_property,
+    );
+}
+
 // ---- 6: writes and final ---------------------------------------------------------------------
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn fenced_declared_writes_and_final_still_refuse_a_non_owner() {
     each!(b, w, fault, role, st, label, {
-        let r = call(&st, "PUT", &w.obj(), Some(&w.bob), Some("application/json"), br#"{"secret":"hacked"}"#.to_vec()).await;
+        let r = call(&st, "PUT", &w.obj(), Some(&w.bob), Some("application/json"), br#"{"secret":"hacked"}"#.to_vec())
+            .await;
         assert!(!r.status.is_success(), "{label} a non-owner wrote an owner-only property: {} {}", r.status, r.text);
         let r = w.probe(&st, &format!("setat {}/1 secret hacked", w.root)).await;
         assert_ne!(r.text, "ok", "{label} a verb of another owner wrote it");
-        let r = call(&st, "PUT", &w.obj(), Some(&w.bob), Some("application/json"), br#"{"sealed":"changed"}"#.to_vec()).await;
+        let r = call(&st, "PUT", &w.obj(), Some(&w.bob), Some("application/json"), br#"{"sealed":"changed"}"#.to_vec())
+            .await;
         assert!(!r.status.is_success(), "{label} a final property was written twice: {} {}", r.status, r.text);
         let stored = w.store.get_attrs(&format!("{}/1", w.root)).unwrap_or_default();
-        assert_eq!(stored.get("secret").and_then(|v| v.as_str()), Some(SECRET_VALUE), "{label} the stored secret changed");
+        assert_eq!(
+            stored.get("secret").and_then(|v| v.as_str()),
+            Some(SECRET_VALUE),
+            "{label} the stored secret changed"
+        );
         assert_eq!(stored.get("sealed").and_then(|v| v.as_str()), Some("orig"), "{label} the final property changed");
-        let ok = call(&st, "PUT", &w.obj(), Some(&w.alice), Some("application/json"), br#"{"secret":"rotated"}"#.to_vec()).await;
+        let ok =
+            call(&st, "PUT", &w.obj(), Some(&w.alice), Some("application/json"), br#"{"secret":"rotated"}"#.to_vec())
+                .await;
         assert!(ok.status.is_success(), "{label} control: the owner may write it: {} {}", ok.status, ok.text);
     });
 }
 
 // ---- the verb itself: 503 ---------------------------------------------------------------------
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn fenced_verb_answers_unavailable_and_indexed_routes_still_run() {
     each!(b, w, fault, role, st, label, {
-        let r = call(&st, "POST", &format!("/v1/{}/1:open", w.root), Some(&w.bob), None, b"a b c".to_vec()).await;
-        assert_eq!(r.status, StatusCode::SERVICE_UNAVAILABLE, "{label} a verb whose code cannot be read answers 503, not 404 or Superseded: {}", r.text);
+        let r = call(&st, "POST", &format!("/act/{}/1:open", w.root), Some(&w.bob), None, b"a b c".to_vec()).await;
+        assert_eq!(
+            r.status,
+            StatusCode::SERVICE_UNAVAILABLE,
+            "{label} a verb whose code cannot be read answers 503, not 404 or Superseded: {}",
+            r.text
+        );
         assert!(r.text.contains("unavailable"), "{label} the code is `unavailable`: {}", r.text);
         match fault {
-            Fault::ReadError => assert_eq!(r.retry_after.as_deref(), Some("1"), "{label} a transient read error is retryable"),
-            Fault::Missing => assert_eq!(r.retry_after, None, "{label} a missing blob needs an operator, no retry hint"),
+            Fault::ReadError => {
+                assert_eq!(r.retry_after.as_deref(), Some("1"), "{label} a transient read error is retryable")
+            }
+            Fault::Missing => {
+                assert_eq!(r.retry_after, None, "{label} a missing blob needs an operator, no retry hint")
+            }
         }
         let ok = w.probe(&st, "get nothing").await;
-        assert_eq!(ok.status, StatusCode::OK, "{label} an indexed route runs while another record is fenced: {}", ok.text);
+        assert_eq!(
+            ok.status,
+            StatusCode::OK,
+            "{label} an indexed route runs while another record is fenced: {}",
+            ok.text
+        );
     });
 }
 
 // ---- a property write on a fenced verb is refused whole ---------------------------------------
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_property_write_on_a_fenced_verb_is_refused_and_stores_nothing() {
     each!(b, w, fault, role, st, label, {
         let route = format!("{}/{{id}}:open", w.root);
         let before = serde_json::to_value(w.store.deployment(&route).unwrap().expect("record")).unwrap();
         let props = r#"{"dataProperties":[{"name":"secret","acl":{"read":["public"],"write":["public"]}}]}"#;
-        let r = call(&st, "PUT", &format!("/v1/{route}/props"), Some(&w.alice), Some("application/json"), props.as_bytes().to_vec()).await;
-        assert_eq!(r.status, StatusCode::SERVICE_UNAVAILABLE, "{label} the owner learns the code is unreadable: {} {}", r.status, r.text);
+        let r = call(
+            &st,
+            "PUT",
+            &format!("/act/{route}/props"),
+            Some(&w.alice),
+            Some("application/json"),
+            props.as_bytes().to_vec(),
+        )
+        .await;
+        assert_eq!(
+            r.status,
+            StatusCode::SERVICE_UNAVAILABLE,
+            "{label} the owner learns the code is unreadable: {} {}",
+            r.status,
+            r.text
+        );
         let after = serde_json::to_value(w.store.deployment(&route).unwrap().expect("record")).unwrap();
         assert_eq!(before, after, "{label} a refused property write changed the stored record");
         let g = call(&st, "GET", &w.obj(), Some(&w.bob), None, Vec::new()).await;
@@ -334,7 +455,6 @@ async fn a_property_write_on_a_fenced_verb_is_refused_and_stores_nothing() {
 
 // ---- 8: shadowing ----------------------------------------------------------------------------
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn fenced_record_still_shadows_a_less_specific_verb() {
     let Some(b) = bytes() else { return };
     for backend in backends() {
@@ -349,15 +469,31 @@ async fn fenced_record_still_shadows_a_less_specific_verb() {
                 w.arm(&specific, fault);
                 let (_e, st) = w.fresh(role);
                 let label = format!("[{} {fault:?} {role:?}]", backend.name);
-                let r = call(&st, "POST", &format!("/v1/{}s/1:go", w.root), Some(&w.bob), None, b"get x".to_vec()).await;
-                assert_eq!(r.status, StatusCode::SERVICE_UNAVAILABLE, "{label} the less specific verb ran in place of the fenced one: {} {}", r.status, r.text);
+                let r =
+                    call(&st, "POST", &format!("/act/{}s/1:go", w.root), Some(&w.bob), None, b"get x".to_vec()).await;
+                assert_eq!(
+                    r.status,
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "{label} the less specific verb ran in place of the fenced one: {} {}",
+                    r.status,
+                    r.text
+                );
             }
         }
     }
 }
 
-/// An accessor verb is the host's default for its key: a fenced `:get` still answers in its place.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn fenced_declared_writes_answers_write_still_cases() {
+    crate::tests::test_support::run_async_cases!(
+        fenced_declared_writes_and_final_still_refuse_a_non_owner,
+        fenced_verb_answers_unavailable_and_indexed_routes_still_run,
+        a_property_write_on_a_fenced_verb_is_refused_and_stores_nothing,
+        fenced_record_still_shadows_a_less_specific_verb,
+    );
+}
+
+/// An accessor verb is the host's default for its key: a fenced `:get` still answers in its place.
 async fn fenced_accessor_still_shadows_the_native_default() {
     let Some(b) = bytes() else { return };
     for backend in backends() {
@@ -366,15 +502,37 @@ async fn fenced_accessor_still_shadows_the_native_default() {
                 let w = World::seed(backend.store.clone(), &b).await;
                 let seed = state(executor(backend.store.clone(), StoreRole::Server).unwrap(), backend.store.clone());
                 let acc = format!("{}a/{{id}}:get", w.root);
-                let up = call(&seed, "POST", &format!("/v1/modules?verb={acc}&kind=function&exec=public&wall_ms=30000"), Some(&w.alice), Some("application/wasm"), w.wc.clone()).await;
+                let up = call(
+                    &seed,
+                    "POST",
+                    &format!("/act/modules?verb={acc}&kind=function&exec=public&wall_ms=30000"),
+                    Some(&w.alice),
+                    Some("application/wasm"),
+                    w.wc.clone(),
+                )
+                .await;
                 assert_eq!(up.status, StatusCode::CREATED, "deploy the accessor {acc}: {}", up.text);
-                let put = call(&seed, "PUT", &format!("/v1/{}a/1", w.root), Some(&w.alice), Some("application/json"), br#"{"k":"v"}"#.to_vec()).await;
+                let put = call(
+                    &seed,
+                    "PUT",
+                    &format!("/act/{}a/1", w.root),
+                    Some(&w.alice),
+                    Some("application/json"),
+                    br#"{"k":"v"}"#.to_vec(),
+                )
+                .await;
                 assert!(put.status.is_success(), "seed: {} {}", put.status, put.text);
                 w.arm(&acc, fault);
                 let (_e, st) = w.fresh(role);
                 let label = format!("[{} {fault:?} {role:?}]", backend.name);
-                let r = call(&st, "GET", &format!("/v1/{}a/1", w.root), Some(&w.bob), None, Vec::new()).await;
-                assert_eq!(r.status, StatusCode::SERVICE_UNAVAILABLE, "{label} the native GET ran in place of the fenced accessor: {} {}", r.status, r.text);
+                let r = call(&st, "GET", &format!("/act/{}a/1", w.root), Some(&w.bob), None, Vec::new()).await;
+                assert_eq!(
+                    r.status,
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "{label} the native GET ran in place of the fenced accessor: {} {}",
+                    r.status,
+                    r.text
+                );
             }
         }
     }
@@ -390,24 +548,41 @@ fn enc_route(r: &str) -> String {
 /// the declarations stand) and then deletes it.
 async fn owner_heals(w: &World, st: &Arc<AppState>, label: &str) {
     let route = format!("{}/{{id}}:open", w.root);
-    let q = format!("/v1/modules?verb={route}&kind=action&exec=public&wall_ms=30000&object=allow");
+    let q = format!("/act/modules?verb={route}&kind=action&exec=public&wall_ms=30000&object=allow");
     let nope = call(st, "POST", &q, Some(&w.bob), Some("application/wasm"), w.probe.clone()).await;
-    assert!(nope.status == StatusCode::FORBIDDEN || nope.status == StatusCode::UNAUTHORIZED, "{label} a non-owner redeployed over a fenced verb: {} {}", nope.status, nope.text);
-    let del_path = format!("/v1/{}/code", enc_route(&route));
+    assert!(
+        nope.status == StatusCode::FORBIDDEN || nope.status == StatusCode::UNAUTHORIZED,
+        "{label} a non-owner redeployed over a fenced verb: {} {}",
+        nope.status,
+        nope.text
+    );
+    let del_path = format!("/act/{}/code", enc_route(&route));
     let no_del = call(st, "DELETE", &del_path, Some(&w.bob), None, Vec::new()).await;
-    assert!(!no_del.status.is_success(), "{label} a non-owner deleted a fenced verb: {} {}", no_del.status, no_del.text);
+    assert!(
+        !no_del.status.is_success(),
+        "{label} a non-owner deleted a fenced verb: {} {}",
+        no_del.status,
+        no_del.text
+    );
     let up = call(st, "POST", &q, Some(&w.alice), Some("application/wasm"), w.probe.clone()).await;
     assert_eq!(up.status, StatusCode::CREATED, "{label} the owner could not redeploy over a fenced verb: {}", up.text);
-    let r = call(st, "POST", &format!("/v1/{}/1:open", w.root), Some(&w.bob), None, format!("getat {}/1 secret", w.root).into_bytes()).await;
+    let r = call(
+        st,
+        "POST",
+        &format!("/act/{}/1:open", w.root),
+        Some(&w.bob),
+        None,
+        format!("getat {}/1 secret", w.root).into_bytes(),
+    )
+    .await;
     assert_eq!(r.status, StatusCode::OK, "{label} the redeployed verb runs: {}", r.text);
     assert_eq!(r.text, "<none>", "{label} the declarations survive the redeploy");
     let del = call(st, "DELETE", &del_path, Some(&w.alice), None, Vec::new()).await;
     assert!(del.status.is_success(), "{label} the owner could not delete the verb: {} {}", del.status, del.text);
-    let gone = call(st, "POST", &format!("/v1/{}/1:open", w.root), Some(&w.bob), None, b"x".to_vec()).await;
+    let gone = call(st, "POST", &format!("/act/{}/1:open", w.root), Some(&w.bob), None, b"x".to_vec()).await;
     assert_eq!(gone.status, StatusCode::NOT_FOUND, "{label} a deleted verb is gone: {}", gone.text);
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn fenced_verb_can_be_redeployed_and_deleted_only_by_its_owner() {
     each!(b, w, fault, role, st, label, {
         owner_heals(&w, &st, &label).await;
@@ -416,7 +591,6 @@ async fn fenced_verb_can_be_redeployed_and_deleted_only_by_its_owner() {
 
 /// The same on a store that spans nodes, where a management write re-reads the stored record under the cluster
 /// lock before it decides.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn fenced_verb_can_be_healed_by_its_owner_on_a_store_that_spans_nodes() {
     let Some(b) = bytes() else { return };
     for backend in backends() {
@@ -432,7 +606,6 @@ async fn fenced_verb_can_be_healed_by_its_owner_on_a_store_that_spans_nodes() {
 }
 
 /// A deleted fenced verb leaves no record behind on a store that spans nodes either.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn the_owner_can_delete_a_fenced_verb_on_a_store_that_spans_nodes() {
     let Some(b) = bytes() else { return };
     for backend in backends() {
@@ -442,16 +615,35 @@ async fn the_owner_can_delete_a_fenced_verb_on_a_store_that_spans_nodes() {
             w.arm(&route, fault);
             let (_e, st) = w.fresh_spanning(StoreRole::Server);
             let label = format!("[{} {fault:?} spanning]", backend.name);
-            let del = call(&st, "DELETE", &format!("/v1/{}/code", enc_route(&route)), Some(&w.alice), None, Vec::new()).await;
-            assert!(del.status.is_success(), "{label} the owner could not delete a fenced verb: {} {}", del.status, del.text);
-            assert!(w.store.deployment(&route).unwrap().is_none(), "{label} the record is still stored after the delete");
+            let del =
+                call(&st, "DELETE", &format!("/act/{}/code", enc_route(&route)), Some(&w.alice), None, Vec::new())
+                    .await;
+            assert!(
+                del.status.is_success(),
+                "{label} the owner could not delete a fenced verb: {} {}",
+                del.status,
+                del.text
+            );
+            assert!(
+                w.store.deployment(&route).unwrap().is_none(),
+                "{label} the record is still stored after the delete"
+            );
         }
     }
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn fenced_accessor_still_redeployed_healed_delete_cases() {
+    crate::tests::test_support::run_async_cases!(
+        fenced_accessor_still_shadows_the_native_default,
+        fenced_verb_can_be_redeployed_and_deleted_only_by_its_owner,
+        fenced_verb_can_be_healed_by_its_owner_on_a_store_that_spans_nodes,
+        the_owner_can_delete_a_fenced_verb_on_a_store_that_spans_nodes,
+    );
+}
+
 // ---- 10: the fence lifts ---------------------------------------------------------------------
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn fenced_verb_runs_again_after_the_store_heals_and_the_node_reloads() {
     let Some(b) = bytes() else { return };
     for backend in backends() {
@@ -461,12 +653,29 @@ async fn fenced_verb_runs_again_after_the_store_heals_and_the_node_reloads() {
                 w.arm(&format!("{}/{{id}}:open", w.root), fault);
                 let (exec, st) = w.fresh(role);
                 let label = format!("[{} {fault:?} {role:?}]", backend.name);
-                let fenced = call(&st, "POST", &format!("/v1/{}/1:open", w.root), Some(&w.bob), None, b"a b".to_vec()).await;
-                assert_eq!(fenced.status, StatusCode::SERVICE_UNAVAILABLE, "{label} fenced before the heal: {}", fenced.text);
+                let fenced =
+                    call(&st, "POST", &format!("/act/{}/1:open", w.root), Some(&w.bob), None, b"a b".to_vec()).await;
+                assert_eq!(
+                    fenced.status,
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "{label} fenced before the heal: {}",
+                    fenced.text
+                );
+                if matches!(fault, Fault::ReadError) {
+                    let body: serde_json::Value = serde_json::from_str(&fenced.text).expect("problem body");
+                    assert_eq!(body["detail"], CODE_UNREAD, "{label} a fenced verb names its own code");
+                }
                 w.fault.heal();
                 crate::executors::Executor::reload_all(exec.as_ref());
-                let r = call(&st, "POST", &format!("/v1/{}/1:open", w.root), Some(&w.bob), None, b"a b".to_vec()).await;
-                assert_eq!(r.status, StatusCode::OK, "{label} the fence lifts on the next reload: {} {}", r.status, r.text);
+                let r =
+                    call(&st, "POST", &format!("/act/{}/1:open", w.root), Some(&w.bob), None, b"a b".to_vec()).await;
+                assert_eq!(
+                    r.status,
+                    StatusCode::OK,
+                    "{label} the fence lifts on the next reload: {} {}",
+                    r.status,
+                    r.text
+                );
                 let g = call(&st, "GET", &w.obj(), Some(&w.bob), None, Vec::new()).await;
                 assert!(!names_secret(&g.text), "{label} the declarations apply after the lift: {}", g.text);
             }
@@ -476,7 +685,18 @@ async fn fenced_verb_runs_again_after_the_store_heals_and_the_node_reloads() {
 
 // ---- 11: the whole list fails ----------------------------------------------------------------
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+const LIST_UNREAD: &str = "the list of deployed verbs could not be read; retry";
+const CODE_UNREAD: &str = "the verb's stored code could not be read; retry";
+
+/// A refusal over an unreadable deployment list names the list, not a verb's code, and is retryable.
+fn assert_list_unread(what: &str, r: &R) {
+    assert_eq!(r.status, StatusCode::SERVICE_UNAVAILABLE, "{what}: {}", r.text);
+    assert_eq!(r.retry_after.as_deref(), Some("1"), "{what}: the refusal says to retry");
+    let body: serde_json::Value = serde_json::from_str(&r.text).unwrap_or_else(|e| panic!("{what}: {e}: {}", r.text));
+    assert_eq!(body["restact_code"], "unavailable", "{what}: {}", r.text);
+    assert_eq!(body["detail"], LIST_UNREAD, "{what}: {}", r.text);
+}
+
 async fn a_worker_that_cannot_list_deployments_answers_busy_to_every_request() {
     let Some(b) = bytes() else { return };
     for backend in backends() {
@@ -488,8 +708,15 @@ async fn a_worker_that_cannot_list_deployments_answers_busy_to_every_request() {
             ("an indexed verb", w.probe(&st, "get x").await),
             ("the data plane", call(&st, "GET", &w.obj(), None, None, Vec::new()).await),
         ] {
-            assert_eq!(r.status, StatusCode::SERVICE_UNAVAILABLE, "[{}] {what} on a worker with no deployment list must answer 503: {} {}", backend.name, r.status, r.text);
-            assert_eq!(r.retry_after.as_deref(), Some("1"), "[{}] {what}: the failure is transient", backend.name);
+            assert_eq!(
+                r.status,
+                StatusCode::SERVICE_UNAVAILABLE,
+                "[{}] {what} on a worker with no deployment list must answer 503: {} {}",
+                backend.name,
+                r.status,
+                r.text
+            );
+            assert_list_unread(&format!("[{}] {what} on a worker", backend.name), &r);
         }
     }
 }
@@ -513,27 +740,32 @@ fn a_server_that_cannot_list_deployments_refuses_to_start() {
 
 // ---- 12: the reload tick keeps what it has ---------------------------------------------------
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_reload_on_a_transient_read_error_keeps_the_registry() {
     let Some(b) = bytes() else { return };
     for backend in backends() {
         let w = World::seed(backend.store.clone(), &b).await;
         let (exec, st) = w.fresh(StoreRole::Server);
         let label = backend.name;
-        let ok = call(&st, "POST", &format!("/v1/{}/1:open", w.root), Some(&w.bob), None, b"a b".to_vec()).await;
+        let ok = call(&st, "POST", &format!("/act/{}/1:open", w.root), Some(&w.bob), None, b"a b".to_vec()).await;
         assert_eq!(ok.status, StatusCode::OK, "[{label}] control: the verb runs before the fault: {}", ok.text);
         w.fault.fail_deployments();
         crate::executors::Executor::reload_all(exec.as_ref());
         assert!(w.fault.injected() >= 1, "[{label}] the reload read the list");
-        let r = call(&st, "POST", &format!("/v1/{}/1:open", w.root), Some(&w.bob), None, b"a b".to_vec()).await;
+        let r = call(&st, "POST", &format!("/act/{}/1:open", w.root), Some(&w.bob), None, b"a b".to_vec()).await;
         assert_eq!(r.status, StatusCode::OK, "[{label}] a failed list wiped the registry: {} {}", r.status, r.text);
         let g = call(&st, "GET", &w.obj(), Some(&w.bob), None, Vec::new()).await;
         assert!(!names_secret(&g.text), "[{label}] the declarations were dropped by a failed reload: {}", g.text);
         w.fault.heal();
         w.fault.fail_get_blob(&w.sha_of(&format!("{}/{{id}}:open", w.root)));
         crate::executors::Executor::reload_all(exec.as_ref());
-        let r = call(&st, "POST", &format!("/v1/{}/1:open", w.root), Some(&w.bob), None, b"a b".to_vec()).await;
-        assert_eq!(r.status, StatusCode::OK, "[{label}] a blob read error on a live entry replaced it: {} {}", r.status, r.text);
+        let r = call(&st, "POST", &format!("/act/{}/1:open", w.root), Some(&w.bob), None, b"a b".to_vec()).await;
+        assert_eq!(
+            r.status,
+            StatusCode::OK,
+            "[{label}] a blob read error on a live entry replaced it: {} {}",
+            r.status,
+            r.text
+        );
     }
 }
 
@@ -558,20 +790,44 @@ async fn script_amplifier(rel: &str, lang: &str, src: &str, boot: fn(&AppState, 
                 let label = format!("[{} {fault:?} {role:?} {lang}]", backend.name);
                 for v in ["j", "k"] {
                     let route = format!("{}{v}/{{id}}:decl", w.root);
-                    let up = call(&seed, "POST", &format!("/v1/modules?verb={route}&kind=action&exec=public&lang={lang}&wall_ms=30000"), Some(&w.alice), Some(lang), src.as_bytes().to_vec()).await;
+                    let up = call(
+                        &seed,
+                        "POST",
+                        &format!("/act/modules?verb={route}&kind=action&exec=public&lang={lang}&wall_ms=30000"),
+                        Some(&w.alice),
+                        Some(lang),
+                        src.as_bytes().to_vec(),
+                    )
+                    .await;
                     assert_eq!(up.status, StatusCode::CREATED, "{label} deploy {route}: {}", up.text);
                     w.declare(&seed, &route).await;
                     let body = format!(r#"{{"secret":"{SECRET_VALUE}","$policy":{OPEN_POLICY}}}"#);
-                    let put = call(&seed, "PUT", &format!("/v1/{}{v}/1", w.root), Some(&w.alice), Some("application/json"), body.into_bytes()).await;
+                    let put = call(
+                        &seed,
+                        "PUT",
+                        &format!("/act/{}{v}/1", w.root),
+                        Some(&w.alice),
+                        Some("application/json"),
+                        body.into_bytes(),
+                    )
+                    .await;
                     assert!(put.status.is_success(), "{label} seed {v}: {} {}", put.status, put.text);
                 }
                 w.arm(&format!("{}j/{{id}}:decl", w.root), fault);
-                assert_eq!(w.sha_of(&format!("{}j/{{id}}:decl", w.root)), w.sha_of(&format!("{}k/{{id}}:decl", w.root)), "{label} control: both script verbs share the runner blob");
+                assert_eq!(
+                    w.sha_of(&format!("{}j/{{id}}:decl", w.root)),
+                    w.sha_of(&format!("{}k/{{id}}:decl", w.root)),
+                    "{label} control: both script verbs share the runner blob"
+                );
                 let (_e, st) = w.fresh(role);
                 for v in ["j", "k"] {
-                    let g = call(&st, "GET", &format!("/v1/{}{v}/1", w.root), Some(&w.bob), None, Vec::new()).await;
+                    let g = call(&st, "GET", &format!("/act/{}{v}/1", w.root), Some(&w.bob), None, Vec::new()).await;
                     assert_eq!(g.status, StatusCode::OK, "{label} control: object {v} is readable: {}", g.text);
-                    assert!(!names_secret(&g.text), "{label} one unreadable runner blob dropped the declarations of script verb {v}: {}", g.text);
+                    assert!(
+                        !names_secret(&g.text),
+                        "{label} one unreadable runner blob dropped the declarations of script verb {v}: {}",
+                        g.text
+                    );
                     let r = w.probe(&st, &format!("getat {}{v}/1 secret", w.root)).await;
                     assert_eq!(r.text, "<none>", "{label} get-at on object {v}");
                 }
@@ -580,21 +836,40 @@ async fn script_amplifier(rel: &str, lang: &str, src: &str, boot: fn(&AppState, 
     }
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn fenced_javascript_runner_blob_does_not_drop_any_script_verbs_declarations() {
-    script_amplifier(JS_REL, "text/javascript", r#"function invoke(i){ return "ok"; }"#, crate::bootstrap::bootstrap_js_runner).await;
+    script_amplifier(
+        JS_REL,
+        "text/javascript",
+        r#"function invoke(i){ return "ok"; }"#,
+        crate::bootstrap::bootstrap_js_runner,
+    )
+    .await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn fenced_verb_runs_cannot_transient_runner_cases() {
+    crate::tests::test_support::run_async_cases!(
+        fenced_verb_runs_again_after_the_store_heals_and_the_node_reloads,
+        a_worker_that_cannot_list_deployments_answers_busy_to_every_request,
+        a_reload_on_a_transient_read_error_keeps_the_registry,
+        fenced_javascript_runner_blob_does_not_drop_any_script_verbs_declarations,
+    );
+}
+
 async fn fenced_python_runner_blob_does_not_drop_any_script_verbs_declarations() {
-    script_amplifier(PY_REL, "text/x-python", "def invoke(i):\n    return 'ok'\n", crate::bootstrap::bootstrap_py_runner).await;
+    script_amplifier(
+        PY_REL,
+        "text/x-python",
+        "def invoke(i):\n    return 'ok'\n",
+        crate::bootstrap::bootstrap_py_runner,
+    )
+    .await;
 }
 
 // ---- 8: the ancestor hook -----------------------------------------------------------------------
 
 /// A fenced, more specific hook still stops resolution: the ancestor's hook must not run in its place
 /// (a hook can be paused by its owner, and the ancestor's owner never consented to run for this object).
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn fenced_hook_still_shadows_the_ancestors_hook() {
     use crate::tests::require_artifact::Artifact;
     let Some(b) = bytes() else { return };
@@ -610,11 +885,21 @@ async fn fenced_hook_still_shadows_the_ancestors_hook() {
                 let seed = state(executor(backend.store.clone(), StoreRole::Server).unwrap(), backend.store.clone());
                 crate::bootstrap::bootstrap_js_runner(&seed, js.to_str().expect("utf8"));
                 let log = format!("{}hlog/x", w.root);
-                let put = call(&seed, "PUT", &format!("/v1/{log}"), Some(&w.alice), Some("application/json"), format!(r#"{{"x":"1","$policy":{OPEN_POLICY}}}"#).into_bytes()).await;
+                let put = call(
+                    &seed,
+                    "PUT",
+                    &format!("/act/{log}"),
+                    Some(&w.alice),
+                    Some("application/json"),
+                    format!(r#"{{"x":"1","$policy":{OPEN_POLICY}}}"#).into_bytes(),
+                )
+                .await;
                 assert!(put.status.is_success(), "seed the log: {} {}", put.status, put.text);
-                let src = format!(r#"function invoke(i){{ var e=JSON.parse(i); obj.setAt("{log}", String(e.object).replace(/[^A-Za-z0-9]/g,"_"), "1"); return "ok"; }}"#);
+                let src = format!(
+                    r#"function invoke(i){{ var e=JSON.parse(i); obj.setAt("{log}", String(e.object).replace(/[^A-Za-z0-9]/g,"_"), "1"); return "ok"; }}"#
+                );
                 let anc = format!("{}h/{{id}}:onCreate", w.root);
-                let up = call(&seed, "POST", &format!("/v1/modules?verb={anc}&kind=action&exec=public&object=allow&lang=text/javascript&wall_ms=30000"), Some(&w.alice), Some("text/javascript"), src.into_bytes()).await;
+                let up = call(&seed, "POST", &format!("/act/modules?verb={anc}&kind=action&exec=public&object=allow&lang=text/javascript&wall_ms=30000"), Some(&w.alice), Some("text/javascript"), src.into_bytes()).await;
                 assert_eq!(up.status, StatusCode::CREATED, "deploy the ancestor hook: {}", up.text);
                 let specific = format!("{}h/a/{{id}}:onCreate", w.root);
                 w.deploy(&seed, &w.alice, &specific, &w.wc, "").await;
@@ -623,12 +908,26 @@ async fn fenced_hook_still_shadows_the_ancestors_hook() {
                 crate::bootstrap::bootstrap_js_runner(&st, js.to_str().expect("utf8"));
                 let label = format!("[{} {fault:?} {role:?}]", backend.name);
                 for o in ["b", "a"] {
-                    let r = call(&st, "PUT", &format!("/v1/{}h/{o}/1", w.root), Some(&w.alice), Some("application/json"), br#"{"k":"v"}"#.to_vec()).await;
+                    let r = call(
+                        &st,
+                        "PUT",
+                        &format!("/act/{}h/{o}/1", w.root),
+                        Some(&w.alice),
+                        Some("application/json"),
+                        br#"{"k":"v"}"#.to_vec(),
+                    )
+                    .await;
                     assert!(r.status.is_success(), "{label} write {o}: {} {}", r.status, r.text);
                 }
                 let attrs = w.store.get_attrs(&log).unwrap_or_default();
-                assert!(attrs.contains_key(&format!("{}h_b_1", w.root)), "{label} control: the ancestor hook runs where no more specific hook exists: {attrs:?}");
-                assert!(!attrs.contains_key(&format!("{}h_a_1", w.root)), "{label} the ancestor hook ran in place of the fenced one: {attrs:?}");
+                assert!(
+                    attrs.contains_key(&format!("{}h_b_1", w.root)),
+                    "{label} control: the ancestor hook runs where no more specific hook exists: {attrs:?}"
+                );
+                assert!(
+                    !attrs.contains_key(&format!("{}h_a_1", w.root)),
+                    "{label} the ancestor hook ran in place of the fenced one: {attrs:?}"
+                );
             }
         }
     }
@@ -638,7 +937,6 @@ async fn fenced_hook_still_shadows_the_ancestors_hook() {
 
 /// A reset whose wipe fails leaves the store as it was, so the registry must still describe it: an
 /// anonymous GET keeps hiding the owner-only property and the verbs still run.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_failed_reset_keeps_every_declaration() {
     let Some(b) = bytes() else { return };
     for backend in backends() {
@@ -653,18 +951,27 @@ async fn a_failed_reset_keeps_every_declaration() {
         for who in [None, Some(w.bob.as_str())] {
             let g = call(&st, "GET", &w.obj(), who, None, Vec::new()).await;
             assert_eq!(g.status, StatusCode::OK, "[{label}] the object is still stored and readable: {}", g.text);
-            assert!(!names_secret(&g.text), "[{label}] a failed reset left the registry empty and served an owner-only property: {}", g.text);
+            assert!(
+                !names_secret(&g.text),
+                "[{label}] a failed reset left the registry empty and served an owner-only property: {}",
+                g.text
+            );
         }
         let g = call(&st, "GET", &w.obj(), Some(&w.alice), None, Vec::new()).await;
         assert!(names_secret(&g.text), "[{label}] control: the owner still reads it: {}", g.text);
-        let r = call(&st, "POST", &format!("/v1/{}/1:open", w.root), Some(&w.bob), None, b"a b c".to_vec()).await;
-        assert_eq!(r.status, StatusCode::OK, "[{label}] the verb still runs after a failed reset: {} {}", r.status, r.text);
+        let r = call(&st, "POST", &format!("/act/{}/1:open", w.root), Some(&w.bob), None, b"a b c".to_vec()).await;
+        assert_eq!(
+            r.status,
+            StatusCode::OK,
+            "[{label}] the verb still runs after a failed reset: {} {}",
+            r.status,
+            r.text
+        );
     }
 }
 
 /// The wipe got as far as the code blobs (the filesystem store removes them first) and then failed: the record
 /// comes back fenced, so its declarations still apply and the verb answers 503.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_failed_reset_that_lost_the_code_blob_fences_the_verb() {
     let Some(b) = bytes() else { return };
     for backend in backends() {
@@ -676,14 +983,28 @@ async fn a_failed_reset_that_lost_the_code_blob_fences_the_verb() {
         assert!(exec.reset().is_err(), "[{label}] the reset must report the failed wipe");
         let g = call(&st, "GET", &w.obj(), None, None, Vec::new()).await;
         assert!(!names_secret(&g.text), "[{label}] a failed reset served an owner-only property: {}", g.text);
-        let r = call(&st, "POST", &format!("/v1/{}/1:open", w.root), Some(&w.bob), None, b"a b".to_vec()).await;
-        assert_eq!(r.status, StatusCode::SERVICE_UNAVAILABLE, "[{label}] the verb with no code answers 503: {}", r.text);
+        let r = call(&st, "POST", &format!("/act/{}/1:open", w.root), Some(&w.bob), None, b"a b".to_vec()).await;
+        assert_eq!(
+            r.status,
+            StatusCode::SERVICE_UNAVAILABLE,
+            "[{label}] the verb with no code answers 503: {}",
+            r.text
+        );
     }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn fenced_python_runner_still_reset_lost_cases() {
+    crate::tests::test_support::run_async_cases!(
+        fenced_python_runner_blob_does_not_drop_any_script_verbs_declarations,
+        fenced_hook_still_shadows_the_ancestors_hook,
+        a_failed_reset_keeps_every_declaration,
+        a_failed_reset_that_lost_the_code_blob_fences_the_verb,
+    );
 }
 
 /// A failed wipe and a failed list read together: the node cannot say what it holds, so every request is
 /// refused until a reconcile reads the store again.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_failed_reset_that_cannot_list_deployments_refuses_until_a_reconcile() {
     let Some(b) = bytes() else { return };
     for backend in backends() {
@@ -695,21 +1016,43 @@ async fn a_failed_reset_that_cannot_list_deployments_refuses_until_a_reconcile()
         assert!(exec.reset().is_err(), "[{label}] the reset must report the failed wipe");
         for (what, r) in [
             ("the data plane", call(&st, "GET", &w.obj(), None, None, Vec::new()).await),
-            ("a verb", call(&st, "POST", &format!("/v1/{}/1:open", w.root), Some(&w.bob), None, b"a b".to_vec()).await),
+            (
+                "a verb",
+                call(&st, "POST", &format!("/act/{}/1:open", w.root), Some(&w.bob), None, b"a b".to_vec()).await,
+            ),
         ] {
-            assert_eq!(r.status, StatusCode::SERVICE_UNAVAILABLE, "[{label}] {what} answered from an empty registry: {} {}", r.status, r.text);
+            assert_eq!(
+                r.status,
+                StatusCode::SERVICE_UNAVAILABLE,
+                "[{label}] {what} answered from an empty registry: {} {}",
+                r.status,
+                r.text
+            );
             assert!(!names_secret(&r.text), "[{label}] {what} served the owner-only property: {}", r.text);
+            assert_list_unread(&format!("[{label}] {what}"), &r);
         }
         w.fault.heal();
         crate::executors::Executor::reload_all(exec.as_ref());
         let g = call(&st, "GET", &w.obj(), None, None, Vec::new()).await;
-        assert_eq!(g.status, StatusCode::OK, "[{label}] a reconcile that read the store lifts the refusal: {} {}", g.status, g.text);
+        assert_eq!(
+            g.status,
+            StatusCode::OK,
+            "[{label}] a reconcile that read the store lifts the refusal: {} {}",
+            g.status,
+            g.text
+        );
         assert!(!names_secret(&g.text), "[{label}] the declarations apply again: {}", g.text);
     }
 }
 
 /// One request with an `Accept` header, answering only the status: an SSE subscribe that is admitted never ends.
-async fn status_of(st: &Arc<AppState>, method: &str, path: &str, who: Option<&str>, accept: Option<&str>) -> StatusCode {
+async fn status_of(
+    st: &Arc<AppState>,
+    method: &str,
+    path: &str,
+    who: Option<&str>,
+    accept: Option<&str>,
+) -> StatusCode {
     let mut b = Request::builder().method(method).uri(path);
     if let Some(t) = who {
         b = b.header(header::AUTHORIZATION, format!("Bearer {t}"));
@@ -732,7 +1075,6 @@ fn with_mcp(exec: Arc<WasmtimeExecutor>, store: Arc<dyn Store>) -> Arc<AppState>
 
 /// While the registry may not describe the store, every request that reads or writes object data or a
 /// deployment is refused with one `503`, whatever door it comes through.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_node_that_cannot_say_what_it_holds_refuses_every_reader_and_writer() {
     let Some(b) = bytes() else { return };
     for backend in backends() {
@@ -744,7 +1086,7 @@ async fn a_node_that_cannot_say_what_it_holds_refuses_every_reader_and_writer() 
         w.fault.fail_deployments();
         assert!(exec.reset().is_err(), "[{label}] the reset must report the failed wipe");
         let mcp = with_mcp(exec.clone(), st.store.clone());
-        let list = format!("/v1?prefix={}/&read_mask=secret&pageSize=100", w.root);
+        let list = format!("/act?prefix={}/&read_mask=secret&pageSize=100", w.root);
         let props = r#"{"dataProperties":[{"name":"secret","acl":{"read":["public"],"write":["public"]}}]}"#;
         let mcp_list = r#"{"jsonrpc":"2.0","id":1,"method":"tools/list"}"#;
         let probe_body = w.probe.clone();
@@ -753,23 +1095,47 @@ async fn a_node_that_cannot_say_what_it_holds_refuses_every_reader_and_writer() 
         let cases: Vec<Case> = vec![
             ("the listing, anonymous", &st, "GET", list.clone(), anon, None, Vec::new()),
             ("the listing, another principal", &st, "GET", list.clone(), bob, None, Vec::new()),
-            ("the unfiltered listing", &st, "GET", "/v1".into(), bob, None, Vec::new()),
+            ("the unfiltered listing", &st, "GET", "/act".into(), bob, None, Vec::new()),
             ("an object subscribe", &st, "GET", w.obj(), bob, None, Vec::new()),
-            ("a host-topic subscribe", &st, "GET", "/v1/@host/checkpoint".into(), bob, None, Vec::new()),
+            ("a host-topic subscribe", &st, "GET", "/act/@host/checkpoint".into(), bob, None, Vec::new()),
             ("a data-plane write", &st, "PUT", w.obj(), bob, Some("application/json"), br#"{"secret":"x"}"#.to_vec()),
             ("a data-plane delete", &st, "DELETE", w.obj(), alice, None, Vec::new()),
             ("the policy meta read", &st, "GET", format!("{}?meta=policy", w.obj()), alice, None, Vec::new()),
-            ("a verb meta read", &st, "GET", format!("/v1/{route}/meta"), bob, None, Vec::new()),
-            ("a verb code read", &st, "GET", format!("/v1/{route}/code"), alice, None, Vec::new()),
-            ("a verb properties write", &st, "PUT", format!("/v1/{route}/props"), alice, Some("application/json"), props.as_bytes().to_vec()),
-            ("a verb delete", &st, "DELETE", format!("/v1/{route}"), alice, None, Vec::new()),
-            ("a deploy over the verb", &st, "POST", format!("/v1/modules?verb={route}&kind=action&exec=public&wall_ms=30000&object=allow"), bob, Some("application/wasm"), probe_body),
+            ("a verb meta read", &st, "GET", format!("/act/{route}/meta"), bob, None, Vec::new()),
+            ("a verb code read", &st, "GET", format!("/act/{route}/code"), alice, None, Vec::new()),
+            (
+                "a verb properties write",
+                &st,
+                "PUT",
+                format!("/act/{route}/props"),
+                alice,
+                Some("application/json"),
+                props.as_bytes().to_vec(),
+            ),
+            ("a verb delete", &st, "DELETE", format!("/act/{route}"), alice, None, Vec::new()),
+            (
+                "a deploy over the verb",
+                &st,
+                "POST",
+                format!("/act/modules?verb={route}&kind=action&exec=public&wall_ms=30000&object=allow"),
+                bob,
+                Some("application/wasm"),
+                probe_body,
+            ),
             ("an operations listing", &st, "GET", "/operations".into(), bob, None, Vec::new()),
-            ("a schedule listing", &st, "GET", "/v1/schedules".into(), bob, None, Vec::new()),
-            ("a schedule read", &st, "GET", "/v1/schedules/none".into(), bob, None, Vec::new()),
-            ("a subscription listing", &st, "GET", "/v1/subscriptions".into(), bob, None, Vec::new()),
-            ("a subscription read", &st, "GET", "/v1/subscriptions/none".into(), bob, None, Vec::new()),
-            ("an MCP tool listing", &mcp, "POST", "/mcp".into(), bob, Some("application/json"), mcp_list.as_bytes().to_vec()),
+            ("a schedule listing", &st, "GET", "/act/schedules".into(), bob, None, Vec::new()),
+            ("a schedule read", &st, "GET", "/act/schedules/none".into(), bob, None, Vec::new()),
+            ("a subscription listing", &st, "GET", "/act/subscriptions".into(), bob, None, Vec::new()),
+            ("a subscription read", &st, "GET", "/act/subscriptions/none".into(), bob, None, Vec::new()),
+            (
+                "an MCP tool listing",
+                &mcp,
+                "POST",
+                "/mcp".into(),
+                bob,
+                Some("application/json"),
+                mcp_list.as_bytes().to_vec(),
+            ),
         ];
         for (what, state, method, path, who, ctype, body) in cases {
             let sse = what.contains("subscribe");
@@ -777,32 +1143,59 @@ async fn a_node_that_cannot_say_what_it_holds_refuses_every_reader_and_writer() 
                 let code = status_of(state, method, &path, who, Some("text/event-stream")).await;
                 R { status: code, retry_after: None, text: String::new() }
             } else if what.contains("MCP") {
-                let mut req = Request::builder().method(method).uri(&path).header(header::HOST, "localhost").header(header::ACCEPT, "application/json, text/event-stream").header("mcp-protocol-version", "2025-11-25");
+                let mut req = Request::builder()
+                    .method(method)
+                    .uri(&path)
+                    .header(header::HOST, "localhost")
+                    .header(header::ACCEPT, "application/json, text/event-stream")
+                    .header("mcp-protocol-version", "2025-11-25");
                 if let Some(t) = who {
                     req = req.header(header::AUTHORIZATION, format!("Bearer {t}"));
                 }
                 if let Some(c) = ctype {
                     req = req.header(header::CONTENT_TYPE, c);
                 }
-                let resp = crate::grants::test_router(state).oneshot(req.body(Body::from(body)).expect("request")).await.expect("response");
-                let (status, retry_after) = (resp.status(), resp.headers().get(header::RETRY_AFTER).and_then(|v| v.to_str().ok()).map(String::from));
-                let text = String::from_utf8_lossy(&axum::body::to_bytes(resp.into_body(), usize::MAX).await.expect("body")).to_string();
+                let resp = crate::grants::test_router(state)
+                    .oneshot(req.body(Body::from(body)).expect("request"))
+                    .await
+                    .expect("response");
+                let (status, retry_after) = (
+                    resp.status(),
+                    resp.headers().get(header::RETRY_AFTER).and_then(|v| v.to_str().ok()).map(String::from),
+                );
+                let text =
+                    String::from_utf8_lossy(&axum::body::to_bytes(resp.into_body(), usize::MAX).await.expect("body"))
+                        .to_string();
                 R { status, retry_after, text }
             } else {
                 call(state, method, &path, who, ctype, body).await
             };
-            assert_eq!(r.status, StatusCode::SERVICE_UNAVAILABLE, "[{label}] {what} answered while the registry is unknown: {} {}", r.status, r.text);
+            assert_eq!(
+                r.status,
+                StatusCode::SERVICE_UNAVAILABLE,
+                "[{label}] {what} answered while the registry is unknown: {} {}",
+                r.status,
+                r.text
+            );
             assert!(!names_secret(&r.text), "[{label}] {what} served the owner-only property: {}", r.text);
             if !sse {
-                assert_eq!(r.retry_after.as_deref(), Some("1"), "[{label}] {what}: the refusal says to retry");
+                assert_list_unread(&format!("[{label}] {what}"), &r);
             }
         }
-        for (what, path) in [("the liveness probe", "/healthz"), ("the readiness probe", "/readyz"), ("discovery", "/.well-known/restact")] {
+        for (what, path) in [
+            ("the liveness probe", "/healthz"),
+            ("the readiness probe", "/readyz"),
+            ("discovery", "/.well-known/restact"),
+        ] {
             let code = status_of(&st, "GET", path, None, None).await;
             assert_eq!(code, StatusCode::OK, "[{label}] {what} stays open while the registry is unknown");
         }
         let stored = w.store.get_attrs(&format!("{}/1", w.root)).unwrap_or_default();
-        assert_eq!(stored.get("secret").and_then(|v| v.as_str()), Some(SECRET_VALUE), "[{label}] a refused write changed the stored object");
+        assert_eq!(
+            stored.get("secret").and_then(|v| v.as_str()),
+            Some(SECRET_VALUE),
+            "[{label}] a refused write changed the stored object"
+        );
         assert!(w.store.deployment(&route).unwrap().is_some(), "[{label}] a refused delete removed the verb record");
         w.fault.heal();
         crate::executors::Executor::reload_all(exec.as_ref());
@@ -814,7 +1207,6 @@ async fn a_node_that_cannot_say_what_it_holds_refuses_every_reader_and_writer() 
 
 /// The operator's retry is a way out: a reset whose wipe succeeds leaves store and registry both empty, so
 /// the refusal lifts without waiting for a reconcile (a filesystem store has none).
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_reset_that_succeeds_lifts_the_refusal() {
     let Some(b) = bytes() else { return };
     for backend in backends() {
@@ -824,16 +1216,25 @@ async fn a_reset_that_succeeds_lifts_the_refusal() {
         w.fault.fail_wipe();
         w.fault.fail_deployments();
         assert!(exec.reset().is_err(), "[{label}] the reset must report the failed wipe");
-        assert_eq!(call(&st, "GET", &w.obj(), None, None, Vec::new()).await.status, StatusCode::SERVICE_UNAVAILABLE, "[{label}] control: refused");
+        assert_eq!(
+            call(&st, "GET", &w.obj(), None, None, Vec::new()).await.status,
+            StatusCode::SERVICE_UNAVAILABLE,
+            "[{label}] control: refused"
+        );
         w.fault.heal();
         exec.reset().unwrap_or_else(|e| panic!("[{label}] the retried reset: {e:?}"));
         let g = call(&st, "GET", &w.obj(), None, None, Vec::new()).await;
-        assert_eq!(g.status, StatusCode::NOT_FOUND, "[{label}] the store is empty and the node answers again: {} {}", g.status, g.text);
+        assert_eq!(
+            g.status,
+            StatusCode::NOT_FOUND,
+            "[{label}] the store is empty and the node answers again: {} {}",
+            g.status,
+            g.text
+        );
     }
 }
 
 /// The executor's own object primitives refuse too, for a caller that is not an HTTP request.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn the_object_primitives_refuse_while_the_registry_is_unknown() {
     use crate::executors::{Executor, ObjectRepr};
     let Some(b) = bytes() else { return };
@@ -848,41 +1249,86 @@ async fn the_object_primitives_refuse_while_the_registry_is_unknown() {
         assert!(exec.reset().is_err(), "[{label}] the reset must report the failed wipe");
         let mut incoming = crate::store::Attrs::new();
         incoming.insert("secret".into(), serde_json::json!("x"));
-        assert!(matches!(Executor::object_get_repr(exec.as_ref(), &path, &who), ObjectRepr::Fault), "[{label}] a read answered from an empty registry");
-        assert!(Executor::object_put(exec.as_ref(), &path, &who, incoming, None).is_err(), "[{label}] a write decided against an empty registry");
-        assert!(Executor::object_delete(exec.as_ref(), &path, &who, false, None).is_err(), "[{label}] a delete decided against an empty registry");
-        assert!(Executor::object_get_blob_checked(exec.as_ref(), &path, &who).is_err(), "[{label}] a blob read answered from an empty registry");
+        assert!(
+            matches!(Executor::object_get_repr(exec.as_ref(), &path, &who), ObjectRepr::Fault),
+            "[{label}] a read answered from an empty registry"
+        );
+        let Err(refusal) = Executor::object_put(exec.as_ref(), &path, &who, incoming, None) else {
+            panic!("[{label}] a write decided against an empty registry");
+        };
+        let (status, code, detail) = crate::http_util::invoke_error_parts(refusal);
+        assert_eq!(
+            (status, code.as_str(), detail.as_str()),
+            (StatusCode::SERVICE_UNAVAILABLE, "unavailable", LIST_UNREAD),
+            "[{label}] the primitive's refusal"
+        );
+        assert!(
+            Executor::object_delete(exec.as_ref(), &path, &who, false, None).is_err(),
+            "[{label}] a delete decided against an empty registry"
+        );
+        assert!(
+            Executor::object_get_blob_checked(exec.as_ref(), &path, &who).is_err(),
+            "[{label}] a blob read answered from an empty registry"
+        );
     }
 }
 
-/// Under `RESTACT_ISOLATION=process` the parent answers the data plane itself, so it must refuse too.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_failed_reset_cannot_succeeds_primitives_cases() {
+    crate::tests::test_support::run_async_cases!(
+        a_failed_reset_that_cannot_list_deployments_refuses_until_a_reconcile,
+        a_node_that_cannot_say_what_it_holds_refuses_every_reader_and_writer,
+        a_reset_that_succeeds_lifts_the_refusal,
+        the_object_primitives_refuse_while_the_registry_is_unknown,
+    );
+}
+
+/// Under `RESTACT_ISOLATION=process` the parent answers the data plane itself, so it must refuse too.
 async fn an_isolating_parent_refuses_while_the_registry_is_unknown() {
     use crate::executors::Executor;
     let Some(b) = bytes() else { return };
     for backend in backends() {
         let w = World::seed(backend.store.clone(), &b).await;
         let fs: Arc<dyn Store> = w.fault.clone();
-        let coord: Arc<dyn crate::coordinator::Coordinator> = Arc::new(crate::coordinator::InProcessCoordinator::new(fs.clone()).expect("coordinator"));
-        let inner = WasmtimeExecutor::with_backends(fs.clone(), coord, Arc::new(crate::quota::Quotas::from_env()), StoreRole::Server).expect("inner executor");
+        let coord: Arc<dyn crate::coordinator::Coordinator> =
+            Arc::new(crate::coordinator::InProcessCoordinator::new(fs.clone()).expect("coordinator"));
+        let inner = WasmtimeExecutor::with_backends(
+            fs.clone(),
+            coord,
+            Arc::new(crate::quota::Quotas::from_env()),
+            StoreRole::Server,
+        )
+        .expect("inner executor");
         let pe = Arc::new(crate::process_exec::ProcessExecutor::new(inner, None).expect("process executor"));
         let label = backend.name;
-        let mut s = Arc::try_unwrap(crate::tests::http_tests::mk_state(pe.clone(), Some(crate::tests::grants_tests::SECRET.to_vec()), Default::default())).unwrap_or_else(|_| panic!("state already shared"));
+        let mut s = Arc::try_unwrap(crate::tests::http_tests::mk_state(
+            pe.clone(),
+            Some(crate::tests::grants_tests::SECRET.to_vec()),
+            Default::default(),
+        ))
+        .unwrap_or_else(|_| panic!("state already shared"));
         s.store = fs;
         let st = Arc::new(s);
         w.fault.fail_wipe();
         w.fault.fail_deployments();
         assert!(Executor::reset(pe.as_ref()).is_err(), "[{label}] the reset must report the failed wipe");
         assert!(pe.restore_refusal().is_some(), "[{label}] the wrapper reports what the inner executor knows");
-        let list = format!("/v1?prefix={}/&read_mask=secret", w.root);
+        let list = format!("/act?prefix={}/&read_mask=secret", w.root);
         for (what, method, path, who, ctype, body) in [
             ("the data plane", "GET", w.obj(), None, None, Vec::new()),
             ("a write", "PUT", w.obj(), Some(w.bob.as_str()), Some("application/json"), br#"{"secret":"x"}"#.to_vec()),
             ("the listing", "GET", list, Some(w.bob.as_str()), None, Vec::new()),
         ] {
             let r = call(&st, method, &path, who, ctype, body).await;
-            assert_eq!(r.status, StatusCode::SERVICE_UNAVAILABLE, "[{label}] {what} answered from an empty registry: {} {}", r.status, r.text);
+            assert_eq!(
+                r.status,
+                StatusCode::SERVICE_UNAVAILABLE,
+                "[{label}] {what} answered from an empty registry: {} {}",
+                r.status,
+                r.text
+            );
             assert!(!names_secret(&r.text), "[{label}] {what} served the owner-only property: {}", r.text);
+            assert_list_unread(&format!("[{label}] {what} on an isolating parent"), &r);
         }
     }
 }
@@ -891,7 +1337,6 @@ async fn an_isolating_parent_refuses_while_the_registry_is_unknown() {
 
 /// A peer redeploys the verb with new code and narrows a property to owner-only. This node holds the old
 /// runnable entry and cannot read the new blob: the narrowed declaration must apply at once.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_redeploy_that_narrows_a_property_applies_when_the_new_code_cannot_be_read() {
     let Some(b) = bytes() else { return };
     for backend in backends() {
@@ -902,13 +1347,29 @@ async fn a_redeploy_that_narrows_a_property_applies_when_the_new_code_cannot_be_
             // Start from a loose declaration: `secret` readable by anyone.
             let seed = state(executor(backend.store.clone(), StoreRole::Server).unwrap(), backend.store.clone());
             let loose = r#"{"dataProperties":[{"name":"secret","acl":{"read":["public"],"write":["owner"]}}]}"#;
-            let r = call(&seed, "PUT", &format!("/v1/{route}/props"), Some(&w.alice), Some("application/json"), loose.as_bytes().to_vec()).await;
+            let r = call(
+                &seed,
+                "PUT",
+                &format!("/act/{route}/props"),
+                Some(&w.alice),
+                Some("application/json"),
+                loose.as_bytes().to_vec(),
+            )
+            .await;
             assert_eq!(r.status, StatusCode::NO_CONTENT, "{label} loosen: {}", r.text);
             let (node, st) = w.fresh(StoreRole::Server);
             let g = call(&st, "GET", &w.obj(), None, None, Vec::new()).await;
             assert!(names_secret(&g.text), "{label} control: the loose declaration lets anyone read it: {}", g.text);
             // A peer redeploys with different code and narrows the property again.
-            let up = call(&seed, "POST", &format!("/v1/modules?verb={route}&kind=action&exec=public&wall_ms=30000&object=allow"), Some(&w.alice), Some("application/wasm"), w.probe.clone()).await;
+            let up = call(
+                &seed,
+                "POST",
+                &format!("/act/modules?verb={route}&kind=action&exec=public&wall_ms=30000&object=allow"),
+                Some(&w.alice),
+                Some("application/wasm"),
+                w.probe.clone(),
+            )
+            .await;
             assert_eq!(up.status, StatusCode::CREATED, "{label} peer redeploy: {}", up.text);
             w.declare(&seed, &route).await;
             let new_sha = w.sha_of(&route);
@@ -918,9 +1379,19 @@ async fn a_redeploy_that_narrows_a_property_applies_when_the_new_code_cannot_be_
             }
             crate::executors::Executor::reload_all(node.as_ref());
             let g = call(&st, "GET", &w.obj(), None, None, Vec::new()).await;
-            assert!(!names_secret(&g.text), "{label} this node kept the old, looser declaration after the peer narrowed it: {}", g.text);
-            let r = call(&st, "POST", &format!("/v1/{}/1:open", w.root), Some(&w.bob), None, b"a b".to_vec()).await;
-            assert_eq!(r.status, StatusCode::SERVICE_UNAVAILABLE, "{label} the superseded code must not run: {} {}", r.status, r.text);
+            assert!(
+                !names_secret(&g.text),
+                "{label} this node kept the old, looser declaration after the peer narrowed it: {}",
+                g.text
+            );
+            let r = call(&st, "POST", &format!("/act/{}/1:open", w.root), Some(&w.bob), None, b"a b".to_vec()).await;
+            assert_eq!(
+                r.status,
+                StatusCode::SERVICE_UNAVAILABLE,
+                "{label} the superseded code must not run: {} {}",
+                r.status,
+                r.text
+            );
         }
     }
 }
@@ -928,7 +1399,6 @@ async fn a_redeploy_that_narrows_a_property_applies_when_the_new_code_cannot_be_
 // ---- a damaged blob is a permanent fault -------------------------------------------------------
 
 /// Bytes that fail content-address verification do not heal on a retry: 503 with no `Retry-After`.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_damaged_code_blob_answers_unavailable_without_a_retry_hint() {
     let Some(b) = bytes() else { return };
     for backend in backends() {
@@ -937,11 +1407,20 @@ async fn a_damaged_code_blob_answers_unavailable_without_a_retry_hint() {
             w.fault.corrupt_get_blob(&w.sha_of(&format!("{}/{{id}}:open", w.root)));
             let (_e, st) = w.fresh(role);
             let label = format!("[{} {role:?}]", backend.name);
-            let r = call(&st, "POST", &format!("/v1/{}/1:open", w.root), Some(&w.bob), None, b"a b".to_vec()).await;
+            let r = call(&st, "POST", &format!("/act/{}/1:open", w.root), Some(&w.bob), None, b"a b".to_vec()).await;
             assert_eq!(r.status, StatusCode::SERVICE_UNAVAILABLE, "{label} a damaged blob answers 503: {}", r.text);
             assert_eq!(r.retry_after, None, "{label} a retry cannot clear damaged bytes");
             let g = call(&st, "GET", &w.obj(), None, None, Vec::new()).await;
             assert!(!names_secret(&g.text), "{label} the declarations still apply: {}", g.text);
         }
     }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_isolating_parent_narrows_code_cases() {
+    crate::tests::test_support::run_async_cases!(
+        an_isolating_parent_refuses_while_the_registry_is_unknown,
+        a_redeploy_that_narrows_a_property_applies_when_the_new_code_cannot_be_read,
+        a_damaged_code_blob_answers_unavailable_without_a_retry_hint,
+    );
 }

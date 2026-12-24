@@ -15,8 +15,8 @@ truthful.
 - `spec/decisions/*.md` (ADRs) — write a new numbered ADR for any non-obvious decision that isn't
   already recorded; amend an existing one with a dated amendment section rather than rewriting it.
 - `plugins/**/references/*.md` cheat-sheets — edit the canonical source, run `make plugins-sync`,
-  and re-bless with `./plugins/tools/sync-vendored.sh --update-lock` only after reviewing the
-  distilled sheet. Never hand-edit a vendored copy.
+  and edit the distilled sheet or add a `Plugins-Reviewed:` commit trailer after reviewing it
+  (`plugins/tools/check-sources-reviewed.sh`). Never hand-edit a vendored copy.
 - `cli/docs/mcp/SPEC-GAPS.md` when a gap is resolved upstream.
 
 Out of scope: rewriting design intent — you document decisions already made, you don't make new
@@ -32,7 +32,7 @@ flag it to the orchestrator instead of guessing.
   they cover in `sources:`; revise a note when that code moves or changes shape, and keep `make check-c4` green.
 - **Records close = issues, not rows.** At a close, file the residuals as GitHub issues (labels,
   Program field, sub-issue / blocked-by links), close the issues the work resolved, and never mint
-  a `D-` id or add a row to `DEFERRED.md`.
+  a `D-` id or add a markdown row.
 - **Absolute dates only.** Convert any relative date reference ("today", "last week", "recently")
   to an absolute date (e.g. `2026-10-14`) before it lands in a doc.
 - **Reference, don't duplicate.** Cross-link between README/CLAUDE.md/docs/ rather than repeating
@@ -73,11 +73,9 @@ flag it to the orchestrator instead of guessing.
   `docs/http-api.md`) by heading, never whole: `grep -n '^##' FILE` (or `rg -n 'TITLE' FILE`) to
   find the section, then Read with `offset`/`limit` around it.
 - **Deferred work is a GitHub issue, never a markdown row.** A deferred item, residual or follow-up
-  is a `gh issue create -R stackumi/restactd` with labels (exactly one type: `bug enhancement
+  is a `gh issue create -R restact/restactd` with labels (exactly one type: `bug enhancement
   documentation flake debt security`; at least one `area:*`), the Project's Program field, and
-  native links (sub-issue, blocked-by). A follow-up that belongs to the stackumi app goes in
-  `stackumi/stackumi`. Never mint a `D-` id; a fix closes its issue with `Closes #n`.
-  `DEFERRED.md` is a frozen stub.
+  native links (sub-issue, blocked-by). Never mint a `D-` id; a fix closes its issue with `Closes #n`.
 
 Report: summarize what you did, test commands run and their results, and any concerns. Never claim
 done with failing tests.

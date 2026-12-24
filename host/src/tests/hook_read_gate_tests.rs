@@ -20,9 +20,9 @@ use tower::ServiceExt;
 use tracing_subscriber::layer::SubscriberExt;
 
 use crate::app_state::AppState;
-use crate::tests::grants_tests::{backends, token, token_with, uniq, SECRET};
 use crate::store::{DeploymentRecord, Store};
 use crate::telemetry::test_capture::CaptureLayer;
+use crate::tests::grants_tests::{backends, token, token_with, uniq, SECRET};
 use crate::wasm_exec::WasmtimeExecutor;
 
 const RUNNER_REL: &str = "../examples/js-runner/target/wasm32-wasip2/release/js_runner.wasm";
@@ -123,7 +123,7 @@ impl Gx {
 
     async fn deploy_as(&self, who: &str, route: &str, src: &str, extra: &str) -> Resp {
         let q = format!("verb={route}&kind=action&object=allow&lang=text/javascript&wall_ms=30000{extra}");
-        raw(&self.st, "POST", &format!("/v1/modules?{q}"), who, Some("text/javascript"), src).await
+        raw(&self.st, "POST", &format!("/act/modules?{q}"), who, Some("text/javascript"), src).await
     }
 
     async fn hook_as(&self, who: &str, route: &str, label: &str, marker_tag: &str) {
@@ -137,15 +137,15 @@ impl Gx {
     }
 
     async fn put(&self, who: &str, path: &str, body: &str) -> StatusCode {
-        raw(&self.st, "PUT", &format!("/v1/{path}"), who, Some("application/json"), body).await.status
+        raw(&self.st, "PUT", &format!("/act/{path}"), who, Some("application/json"), body).await.status
     }
 
     async fn delete(&self, who: &str, path: &str) -> StatusCode {
-        raw(&self.st, "DELETE", &format!("/v1/{path}"), who, None, "").await.status
+        raw(&self.st, "DELETE", &format!("/act/{path}"), who, None, "").await.status
     }
 
     async fn hits_of(&self, who: &str, tag: &str) -> String {
-        raw(&self.st, "GET", &format!("/v1/mk{tag}/hits"), who, None, "").await.text
+        raw(&self.st, "GET", &format!("/act/mk{tag}/hits"), who, None, "").await.text
     }
 
     async fn fired(&self, label: &str, object: &str) -> bool {
@@ -204,7 +204,6 @@ const READ_ALICE: &str = r#"["sub:alice"]"#;
 /// `onChange`: object `$policy` read `["sub:alice"]`, hook owner bob. The hook does not run, and
 /// exactly one `warn` line names the definition route, `bob` and `reason=not-readable`, and
 /// carries neither the concrete path nor the writer's subject.
-#[tokio::test]
 async fn onchange_hook_is_skipped_when_its_registrant_cannot_read() {
     each_backend!(gx, Opts::default(), {
         let route = format!("{}/{{id}}:onChange", gx.root());
@@ -213,12 +212,22 @@ async fn onchange_hook_is_skipped_when_its_registrant_cannot_read() {
         let open = format!("{}/0", gx.root());
         assert_eq!(gx.put(&gx.alice, &open, r#"{"k":"v0"}"#).await, StatusCode::CREATED);
         assert_eq!(gx.put(&gx.alice, &open, r#"{"k":"v1"}"#).await, StatusCode::NO_CONTENT);
-        assert!(gx.fired("chg", &open).await, "control: the hook fires on a readable object: {}", gx.hits_of(&gx.bob, &gx.tag).await);
+        assert!(
+            gx.fired("chg", &open).await,
+            "control: the hook fires on a readable object: {}",
+            gx.hits_of(&gx.bob, &gx.tag).await
+        );
 
         let obj = format!("{}/1", gx.root());
-        assert_eq!(gx.put(&gx.alice, &obj, &Gx::body(serde_json::from_str(READ_ALICE).unwrap())).await, StatusCode::CREATED);
+        assert_eq!(
+            gx.put(&gx.alice, &obj, &Gx::body(serde_json::from_str(READ_ALICE).unwrap())).await,
+            StatusCode::CREATED
+        );
         let (layer, _g) = capture();
-        assert_eq!(gx.put(&gx.alice, &obj, &Gx::body(serde_json::from_str(READ_ALICE).unwrap())).await, StatusCode::NO_CONTENT);
+        assert_eq!(
+            gx.put(&gx.alice, &obj, &Gx::body(serde_json::from_str(READ_ALICE).unwrap())).await,
+            StatusCode::NO_CONTENT
+        );
         assert!(!gx.fired("chg", &obj).await, "the hook must not run for an object its registrant cannot read");
         let lines = hook_lines(&layer);
         assert_eq!(lines.len(), 1, "exactly one hook record for the skipped hook: {lines:?}");
@@ -227,7 +236,10 @@ async fn onchange_hook_is_skipped_when_its_registrant_cannot_read() {
         assert_eq!(level, "WARN");
         assert_eq!(
             msg,
-            &format!("[hook {}/{{id}}:onChange] not fired: registrant 'bob' cannot read the object, reason=not-readable", gx.root())
+            &format!(
+                "[hook {}/{{id}}:onChange] not fired: registrant 'bob' cannot read the object, reason=not-readable",
+                gx.root()
+            )
         );
         assert!(!msg.contains(&obj), "the line names the hook by its definition, never the object: {msg}");
         assert!(!msg.contains("alice"), "the line never carries the writer: {msg}");
@@ -236,7 +248,6 @@ async fn onchange_hook_is_skipped_when_its_registrant_cannot_read() {
 
 // 14
 /// `onCreate` with the same policy is skipped; with no `$policy` it fires.
-#[tokio::test]
 async fn oncreate_hook_is_skipped_when_its_registrant_cannot_read() {
     each_backend!(gx, Opts::default(), {
         let route = format!("{}/{{id}}:onCreate", gx.root());
@@ -253,7 +264,6 @@ async fn oncreate_hook_is_skipped_when_its_registrant_cannot_read() {
 // 15
 /// `onDelete` is gated on the pre-delete snapshot: a policy that denies the registrant skips; one
 /// that admits fires. (An empty snapshot cannot be produced over HTTP; see the report.)
-#[tokio::test]
 async fn ondelete_hook_is_gated_on_the_pre_delete_policy() {
     each_backend!(gx, Opts::default(), {
         let route = format!("{}/{{id}}:onDelete", gx.root());
@@ -261,12 +271,20 @@ async fn ondelete_hook_is_gated_on_the_pre_delete_policy() {
         let admit = format!("{}/1", gx.root());
         assert_eq!(gx.put(&gx.alice, &admit, &Gx::body(json!(["sub:alice", "sub:bob"]))).await, StatusCode::CREATED);
         assert_eq!(gx.delete(&gx.alice, &admit).await, StatusCode::NO_CONTENT);
-        assert!(gx.fired("del", &admit).await, "a snapshot that admits bob fires: {}", gx.hits_of(&gx.bob, &gx.tag).await);
+        assert!(
+            gx.fired("del", &admit).await,
+            "a snapshot that admits bob fires: {}",
+            gx.hits_of(&gx.bob, &gx.tag).await
+        );
         let deny = format!("{}/2", gx.root());
         assert_eq!(gx.put(&gx.alice, &deny, &Gx::body(json!(["sub:alice"]))).await, StatusCode::CREATED);
         let (layer, _g) = capture();
         assert_eq!(gx.delete(&gx.alice, &deny).await, StatusCode::NO_CONTENT);
-        assert!(!gx.fired("del", &deny).await, "a snapshot that denies bob skips: {}", gx.hits_of(&gx.bob, &gx.tag).await);
+        assert!(
+            !gx.fired("del", &deny).await,
+            "a snapshot that denies bob skips: {}",
+            gx.hits_of(&gx.bob, &gx.tag).await
+        );
         let lines = hook_lines(&layer);
         assert!(
             lines.iter().any(|(_, _, m)| m.ends_with("cannot read the object, reason=not-readable")),
@@ -278,7 +296,6 @@ async fn ondelete_hook_is_gated_on_the_pre_delete_policy() {
 // 15 (empty read set)
 /// An `onDelete` whose carried read set admits nobody is refused as `not-readable`, and the hook does
 /// not run.
-#[tokio::test]
 async fn an_empty_pre_delete_read_set_skips_the_hook() {
     each_backend!(gx, Opts::default(), {
         let route = format!("{}/{{id}}:onDelete", gx.root());
@@ -289,7 +306,11 @@ async fn an_empty_pre_delete_read_set_skips_the_hook() {
         // Control: a set that admits everyone fires.
         let open = crate::policy::PreDeleteRead::from_atoms(vec![crate::policy::ReadAtom::Everyone]);
         crate::wasm_exec::fire_hook(gx.exec.ctx(), &obj, "onDelete", payload.clone(), None, Some(&open));
-        assert!(gx.fired("del", &obj).await, "control: the hook fires for a readable set: {}", gx.hits_of(&gx.bob, &gx.tag).await);
+        assert!(
+            gx.fired("del", &obj).await,
+            "control: the hook fires for a readable set: {}",
+            gx.hits_of(&gx.bob, &gx.tag).await
+        );
         let other = format!("{}/8", gx.root());
         let (layer, _g) = capture();
         crate::wasm_exec::fire_hook(gx.exec.ctx(), &other, "onDelete", json!({"object": other}), None, Some(&empty));
@@ -303,7 +324,6 @@ async fn an_empty_pre_delete_read_set_skips_the_hook() {
 // 16
 /// No fall-through: bob's `org/{id}` hook is refused, and alice's ancestor hook (alice can read)
 /// does not run in its place.
-#[tokio::test]
 async fn a_refused_hook_does_not_fall_through_to_an_ancestor_hook() {
     each_backend!(gx, Opts::default(), {
         let near = format!("{}/b/{{id}}:onChange", gx.root());
@@ -317,7 +337,8 @@ async fn a_refused_hook_does_not_fall_through_to_an_ancestor_hook() {
         assert_eq!(gx.put(&gx.alice, &only_far, r#"{"k":"w"}"#).await, StatusCode::NO_CONTENT);
         assert!(
             gx.hits_of(&gx.alice, &atag).await.contains(&key("far", &only_far)),
-            "control: the ancestor hook fires where it is the nearest: {}", gx.hits_of(&gx.alice, &atag).await
+            "control: the ancestor hook fires where it is the nearest: {}",
+            gx.hits_of(&gx.alice, &atag).await
         );
         let obj = format!("{}/b/1", gx.root());
         assert_eq!(gx.put(&gx.alice, &obj, &Gx::body(json!(["sub:alice"]))).await, StatusCode::CREATED);
@@ -325,7 +346,8 @@ async fn a_refused_hook_does_not_fall_through_to_an_ancestor_hook() {
         assert!(!gx.fired("near", &obj).await, "bob's nearer hook is refused");
         assert!(
             !gx.hits_of(&gx.alice, &atag).await.contains(&key("far", &obj)),
-            "and the event is not handed to the ancestor's registrant: {}", gx.hits_of(&gx.alice, &atag).await
+            "and the event is not handed to the ancestor's registrant: {}",
+            gx.hits_of(&gx.alice, &atag).await
         );
     });
 }
@@ -333,7 +355,6 @@ async fn a_refused_hook_does_not_fall_through_to_an_ancestor_hook() {
 // 17a
 /// The principal is the registrant, never the writer: the writer (alice) cannot read but bob can,
 /// so the hook FIRES; the mirror case (writer reads, registrant cannot) is skipped in test 13.
-#[tokio::test]
 async fn the_gate_principal_is_the_registrant_not_the_writer() {
     each_backend!(gx, Opts::default(), {
         let route = format!("{}/{{id}}:onChange", gx.root());
@@ -342,7 +363,11 @@ async fn the_gate_principal_is_the_registrant_not_the_writer() {
         // Alice owns the object but the read list names only bob.
         assert_eq!(gx.put(&gx.alice, &obj, &Gx::body(json!(["sub:bob"]))).await, StatusCode::CREATED);
         assert_eq!(gx.put(&gx.alice, &obj, &Gx::body(json!(["sub:bob"]))).await, StatusCode::NO_CONTENT);
-        assert!(gx.fired("chg", &obj).await, "the registrant can read, so the hook fires: {}", gx.hits_of(&gx.bob, &gx.tag).await);
+        assert!(
+            gx.fired("chg", &obj).await,
+            "the registrant can read, so the hook fires: {}",
+            gx.hits_of(&gx.bob, &gx.tag).await
+        );
     });
 }
 
@@ -350,7 +375,6 @@ async fn the_gate_principal_is_the_registrant_not_the_writer() {
 /// The gate principal is not the identity of a writing verb that runs as its owner: carol invokes
 /// alice's `runs_as=owner` verb, which writes alice's object. Alice (the verb's identity) can
 /// read, bob (the registrant) cannot: the hook is skipped.
-#[tokio::test]
 async fn a_runs_as_owner_writer_does_not_stand_in_for_the_registrant() {
     each_backend!(gx, Opts::default(), {
         let route = format!("{}/{{id}}:onChange", gx.root());
@@ -364,9 +388,13 @@ async fn a_runs_as_owner_writer_does_not_stand_in_for_the_registrant() {
         assert_eq!(gx.put(&gx.alice, &open, r#"{"k":"v0"}"#).await, StatusCode::CREATED);
         let r0 = deploy_poke(&gx, "wo", &open).await;
         assert_eq!(r0.status, StatusCode::OK, "{}", r0.text);
-        assert!(gx.fired("chg", &open).await, "control: the verb write fires the hook: {}", gx.hits_of(&gx.bob, &gx.tag).await);
+        assert!(
+            gx.fired("chg", &open).await,
+            "control: the verb write fires the hook: {}",
+            gx.hits_of(&gx.bob, &gx.tag).await
+        );
         assert_eq!(gx.put(&gx.alice, &obj, &Gx::body(json!(["sub:alice"]))).await, StatusCode::CREATED);
-        let r = raw(&gx.st, "POST", &format!("/v1/wr{}:poke", gx.tag), &token("carol"), None, "").await;
+        let r = raw(&gx.st, "POST", &format!("/act/wr{}:poke", gx.tag), &token("carol"), None, "").await;
         assert_eq!(r.status, StatusCode::OK, "{}", r.text);
         assert!(!gx.fired("chg", &obj).await, "the hook is skipped: {}", gx.hits_of(&gx.bob, &gx.tag).await);
     });
@@ -377,13 +405,12 @@ async fn deploy_poke(gx: &Gx, name: &str, target: &str) -> Resp {
     let route = format!("{name}{}:poke", gx.tag);
     let r = gx.deploy_as(&gx.alice, &route, &src, "&exec=public").await;
     assert_eq!(r.status, StatusCode::CREATED, "deploy {route}: {}", r.text);
-    raw(&gx.st, "POST", &format!("/v1/{route}"), &gx.alice, None, "").await
+    raw(&gx.st, "POST", &format!("/act/{route}"), &gx.alice, None, "").await
 }
 
 // 17c
 /// A registrant who could read the object only through a role, group, scope or claim in its token
 /// is refused: the hook runs as the subject-only principal, as a direct `get-at` by it would.
-#[tokio::test]
 async fn a_role_group_scope_or_claim_only_registrant_is_refused() {
     let Some(runner) = have_runner() else { return };
     let cases: [(&str, Value, &str); 4] = [
@@ -403,12 +430,18 @@ async fn a_role_group_scope_or_claim_only_registrant_is_refused() {
             // Control (the token really carries the credential): bob reads it directly.
             let obj = format!("{}/1", gx.root());
             assert_eq!(gx.put(&gx.alice, &obj, &body).await, StatusCode::CREATED);
-            let direct = raw(&gx.st, "GET", &format!("/v1/{obj}"), &gx.bob, None, "").await;
-            assert_eq!(direct.status, StatusCode::OK, "[{what}] control: bob reads it directly through his token: {}", direct.text);
+            let direct = raw(&gx.st, "GET", &format!("/act/{obj}"), &gx.bob, None, "").await;
+            assert_eq!(
+                direct.status,
+                StatusCode::OK,
+                "[{what}] control: bob reads it directly through his token: {}",
+                direct.text
+            );
             assert_eq!(gx.put(&gx.alice, &obj, &body).await, StatusCode::NO_CONTENT);
             assert!(
                 !gx.fired("chg", &obj).await,
-                "[{what}] the hook runs as bob's subject alone and must be skipped: {}", gx.hits_of(&gx.bob, &gx.tag).await
+                "[{what}] the hook runs as bob's subject alone and must be skipped: {}",
+                gx.hits_of(&gx.bob, &gx.tag).await
             );
         }
     }
@@ -435,40 +468,47 @@ async fn write_path_is_gated(atomic: bool, bound: bool) {
                 // A verb bound to the object itself: `obj.set` writes `this`.
                 (format!("{target}:poke"), r#"function invoke(i){ obj.set("k", "viaverb"); return "ok"; }"#.to_string())
             } else {
-                (format!("wr{}:poke", gx.tag), format!(r#"function invoke(i){{ obj.setAt("{target}", "k", "viaverb"); return "ok"; }}"#))
+                (
+                    format!("wr{}:poke", gx.tag),
+                    format!(r#"function invoke(i){{ obj.setAt("{target}", "k", "viaverb"); return "ok"; }}"#),
+                )
             }
         };
         let (open_route, open_src) = poke(&open);
         let r = gx.deploy_as(&gx.alice, &open_route, &open_src, "&exec=public").await;
         assert_eq!(r.status, StatusCode::CREATED, "deploy {open_route}: {}", r.text);
-        let r = raw(&gx.st, "POST", &format!("/v1/{open_route}"), &gx.alice, None, "").await;
+        let r = raw(&gx.st, "POST", &format!("/act/{open_route}"), &gx.alice, None, "").await;
         assert_eq!(r.status, StatusCode::OK, "{}", r.text);
-        assert!(gx.fired("chg", &open).await, "control: this write path fires the hook: {}", gx.hits_of(&gx.bob, &gx.tag).await);
+        assert!(
+            gx.fired("chg", &open).await,
+            "control: this write path fires the hook: {}",
+            gx.hits_of(&gx.bob, &gx.tag).await
+        );
         let (closed_route, closed_src) = poke(&closed);
         let r = gx.deploy_as(&gx.alice, &closed_route, &closed_src, "&exec=public").await;
         assert_eq!(r.status, StatusCode::CREATED, "deploy {closed_route}: {}", r.text);
-        let r = raw(&gx.st, "POST", &format!("/v1/{closed_route}"), &gx.alice, None, "").await;
+        let r = raw(&gx.st, "POST", &format!("/act/{closed_route}"), &gx.alice, None, "").await;
         assert_eq!(r.status, StatusCode::OK, "{}", r.text);
-        assert!(!gx.fired("chg", &closed).await, "the hook is skipped on this path: {}", gx.hits_of(&gx.bob, &gx.tag).await);
+        assert!(
+            !gx.fired("chg", &closed).await,
+            "the hook is skipped on this path: {}",
+            gx.hits_of(&gx.bob, &gx.tag).await
+        );
     }
 }
 
-#[tokio::test]
 async fn gate_covers_a_bound_object_set() {
     write_path_is_gated(false, true).await;
 }
 
-#[tokio::test]
 async fn gate_covers_a_foreign_set_at() {
     write_path_is_gated(false, false).await;
 }
 
-#[tokio::test]
 async fn gate_covers_the_atomic_commit() {
     write_path_is_gated(true, false).await;
 }
 
-#[tokio::test]
 async fn gate_covers_the_atomic_commit_of_a_bound_set() {
     write_path_is_gated(true, true).await;
 }
@@ -477,7 +517,6 @@ async fn gate_covers_the_atomic_commit_of_a_bound_set() {
 /// An accessor-mediated write is gated too: a `PATCH` dispatched to a `{id}:update` accessor verb
 /// writes through `object.set`, so the hook fires for an object bob can read and is skipped for
 /// one he cannot.
-#[tokio::test]
 async fn gate_covers_an_accessor_mediated_write() {
     each_backend!(gx, Opts::default(), {
         let route = format!("{}/{{id}}:onChange", gx.root());
@@ -492,10 +531,14 @@ async fn gate_covers_an_accessor_mediated_write() {
             .deploy_as(&gx.alice, &acc, r#"function invoke(i){ obj.set("k", "viaacc"); return "ok"; }"#, "&exec=public")
             .await;
         assert_eq!(r.status, StatusCode::CREATED, "deploy {acc}: {}", r.text);
-        let r = raw(&gx.st, "PATCH", &format!("/v1/{open}"), &gx.alice, None, "x").await;
+        let r = raw(&gx.st, "PATCH", &format!("/act/{open}"), &gx.alice, None, "x").await;
         assert!(r.status.is_success(), "accessor dispatch on the open object: {} {}", r.status, r.text);
-        assert!(gx.fired("chg", &open).await, "control: the accessor write fires the hook: {}", gx.hits_of(&gx.bob, &gx.tag).await);
-        let r = raw(&gx.st, "PATCH", &format!("/v1/{closed}"), &gx.alice, None, "x").await;
+        assert!(
+            gx.fired("chg", &open).await,
+            "control: the accessor write fires the hook: {}",
+            gx.hits_of(&gx.bob, &gx.tag).await
+        );
+        let r = raw(&gx.st, "PATCH", &format!("/act/{closed}"), &gx.alice, None, "x").await;
         assert!(r.status.is_success(), "accessor dispatch on the closed object: {} {}", r.status, r.text);
         assert!(!gx.fired("chg", &closed).await, "the hook is skipped: {}", gx.hits_of(&gx.bob, &gx.tag).await);
     });
@@ -504,7 +547,6 @@ async fn gate_covers_an_accessor_mediated_write() {
 // 19
 /// A skip debits no quota. With a per-principal fuel cap of 1, one FIRED hook run exhausts
 /// bob's quota (control); a skipped one must leave it untouched.
-#[tokio::test]
 async fn a_skipped_hook_debits_no_quota() {
     let Some(runner) = have_runner() else { return };
     for b in backends() {
@@ -532,7 +574,6 @@ async fn a_skipped_hook_debits_no_quota() {
 
 // 20
 /// A paused hook on an unreadable object logs the paused line, not the read-gate line.
-#[tokio::test]
 async fn a_paused_hook_on_an_unreadable_object_logs_the_paused_line() {
     each_backend!(gx, Opts::default(), {
         let route = format!("{}/{{id}}:onChange", gx.root());
@@ -549,7 +590,6 @@ async fn a_paused_hook_on_an_unreadable_object_logs_the_paused_line() {
     });
 }
 
-
 // ---- restact#612: a write with no properties needs write authority ----
 
 /// How many `onChange` events the bus retains for `topic`.
@@ -561,7 +601,6 @@ fn r4_change_events(gx: &Gx, topic: &str) -> usize {
 /// An empty-body write by a caller with no write authority fires no `onChange` hook and publishes
 /// no change event, whether the caller can read the object or not; the same object's next write by
 /// its owner does both (the intercept is live).
-#[tokio::test]
 async fn r4_empty_put_without_write_authority_fires_no_hook_and_publishes_no_event() {
     each_backend!(gx, Opts::default(), {
         let route = format!("{}/{{id}}:onChange", gx.root());
@@ -584,8 +623,53 @@ async fn r4_empty_put_without_write_authority_fires_no_hook_and_publishes_no_eve
             assert_eq!(r4_change_events(&gx, &obj), events, "{what}: no change event was published");
             // Control: the owner's write to the same object fires the hook and publishes.
             assert_eq!(gx.put(&gx.alice, &obj, r#"{"k":"v1"}"#).await, StatusCode::NO_CONTENT, "{what}: owner write");
-            assert!(fired(obj.clone()).await, "{what}: control: the owner's write fires the hook: {}", gx.hits_of(&gx.alice, &gx.tag).await);
-            assert_eq!(r4_change_events(&gx, &obj), events + 1, "{what}: control: the owner's write publishes an event");
+            assert!(
+                fired(obj.clone()).await,
+                "{what}: control: the owner's write fires the hook: {}",
+                gx.hits_of(&gx.alice, &gx.tag).await
+            );
+            assert_eq!(
+                r4_change_events(&gx, &obj),
+                events + 1,
+                "{what}: control: the owner's write publishes an event"
+            );
         }
     });
+}
+
+#[test]
+fn hook_read_gate_lifecycle_pre_delete_and_principal_cases() {
+    crate::tests::test_support::run_isolated_async_cases!(
+        unpaused;
+        onchange_hook_is_skipped_when_its_registrant_cannot_read,
+        oncreate_hook_is_skipped_when_its_registrant_cannot_read,
+        ondelete_hook_is_gated_on_the_pre_delete_policy,
+        an_empty_pre_delete_read_set_skips_the_hook,
+        a_refused_hook_does_not_fall_through_to_an_ancestor_hook,
+        the_gate_principal_is_the_registrant_not_the_writer,
+        a_runs_as_owner_writer_does_not_stand_in_for_the_registrant,
+        a_role_group_scope_or_claim_only_registrant_is_refused,
+    );
+}
+
+#[test]
+fn hook_read_gate_verb_sets_atomic_and_accessor_cases() {
+    crate::tests::test_support::run_isolated_async_cases!(
+        unpaused;
+        gate_covers_a_bound_object_set,
+        gate_covers_a_foreign_set_at,
+        gate_covers_the_atomic_commit,
+        gate_covers_the_atomic_commit_of_a_bound_set,
+        gate_covers_an_accessor_mediated_write,
+    );
+}
+
+#[test]
+fn hook_read_gate_quota_paused_and_empty_put_cases() {
+    crate::tests::test_support::run_isolated_async_cases!(
+        unpaused;
+        a_skipped_hook_debits_no_quota,
+        a_paused_hook_on_an_unreadable_object_logs_the_paused_line,
+        r4_empty_put_without_write_authority_fires_no_hook_and_publishes_no_event,
+    );
 }

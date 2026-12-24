@@ -106,7 +106,8 @@ fn install(exec: &WasmtimeExecutor, object: &str, verb: &str, kind: VerbKind, by
 
 /// [`install`] with `owner` as the verb's owner (a lifecycle hook's registrant).
 pub(crate) fn install_as(exec: &WasmtimeExecutor, object: &str, verb: &str, kind: VerbKind, bytes: &[u8], owner: &str) {
-    let (component, _census) = crate::compile_cache::load_component(None, &exec.ctx.engine, bytes).expect("fixture compiles");
+    let (component, _census) =
+        crate::compile_cache::load_component(None, &exec.ctx.engine, bytes).expect("fixture compiles");
     let ip = exec.ctx.linker.instantiate_pre(&component).expect("the host defines every import the fixture uses");
     let pre: VerbPre = Arc::new(PluginObjectComposeEventLlmHttpHandlerPre::new(ip).expect("world"));
     let sha = format!("invoke-http-test:{object}:{verb}");
@@ -115,13 +116,14 @@ pub(crate) fn install_as(exec: &WasmtimeExecutor, object: &str, verb: &str, kind
         object,
         verb,
         DeployedVerb {
+            call_owners: Default::default(),
+            declared: Default::default(),
+            owner_authored: false,
+            code_writer: crate::registry::CodeWriter::NotOwner,
             sha256: sha,
             kind,
             limits: Limits::default(),
-            imports: vec![
-                "rest-act:plugin/request@0.1.0".to_string(),
-                "rest-act:plugin/object@0.1.0".to_string(),
-            ],
+            imports: vec!["rest-act:plugin/request@0.1.0".to_string(), "rest-act:plugin/object@0.1.0".to_string()],
             allowed_calls: Default::default(),
             action_calls: Default::default(),
             policy: Policy::owner_only(owner),
@@ -148,7 +150,8 @@ pub(crate) fn install_as(exec: &WasmtimeExecutor, object: &str, verb: &str, kind
 }
 
 pub(crate) fn seed(exec: &WasmtimeExecutor, path: &str) {
-    exec.object_put(path, &who("alice"), crate::store::Attrs::new(), None).unwrap_or_else(|e| panic!("seed {path}: {e:?}"));
+    exec.object_put(path, &who("alice"), crate::store::Attrs::new(), None)
+        .unwrap_or_else(|e| panic!("seed {path}: {e:?}"));
 }
 
 fn stored_m(exec: &WasmtimeExecutor) -> Option<String> {
@@ -180,7 +183,13 @@ fn the_fixtures_run_under_plain_invoke_and_the_hook_fires() {
 
 // ---- the carrier ----
 
-fn http(exec: &WasmtimeExecutor, route: &str, required: Option<VerbKind>, who_: &str, e: crate::http_verb::frame::HttpEntry) -> Result<HttpOutcome, InvokeError> {
+fn http(
+    exec: &WasmtimeExecutor,
+    route: &str,
+    required: Option<VerbKind>,
+    who_: &str,
+    e: crate::http_verb::frame::HttpEntry,
+) -> Result<HttpOutcome, InvokeError> {
     exec.invoke_http(route, required, &who(who_), Vec::new(), e)
 }
 
@@ -209,13 +218,17 @@ fn a_plain_verb_answers_200_and_the_bytes_under_process_isolation() {
     use crate::process_exec::ProcessExecutor;
     let dir = tempfile::tempdir().expect("tempdir");
     // The worker reads the same directory, so the parent's registry must persist to it.
-    let store: Arc<dyn crate::store::Store> = Arc::new(crate::store::FsStore::open(crate::store::fs_store_root(dir.path())).expect("store"));
+    let store: Arc<dyn crate::store::Store> =
+        Arc::new(crate::store::FsStore::open(crate::store::fs_store_root(dir.path())).expect("store"));
     let mut inner = WasmtimeExecutor::new(store).expect("executor");
     inner.set_quotas(None, Some(1));
     let quotas = inner.ctx.quotas.clone();
     let mut pe = ProcessExecutor::new(inner, Some(dir.path().to_str().unwrap().to_string())).expect("process executor");
     pe.set_confinement(None);
-    crate::store::FsStore::open(crate::store::fs_store_root(dir.path())).expect("worker store").page_token_key(&[7u8; 32]).expect("page-token key");
+    crate::store::FsStore::open(crate::store::fs_store_root(dir.path()))
+        .expect("worker store")
+        .page_token_key(&[7u8; 32])
+        .expect("page-token key");
     let host_bin = crate::tests::delegation_stamp_tests::host_binary().expect("restactd binary");
     pe.with_test_compile_child();
     pe.set_exe(host_bin);
@@ -227,7 +240,15 @@ fn a_plain_verb_answers_200_and_the_bytes_under_process_isolation() {
     assert!(quotas.exceeded("acct-x").is_none(), "control: the account is untouched so far");
 
     // A caller no earlier call debited, so a debit to the caller's own label would show.
-    let o = pe.invoke_http("ih/plainp:run", None, &who("erin"), Vec::new(), entry("POST").with_account(crate::http_verb::webhook::account::CostAccount::principal("acct-x"))).expect("invoke_http");
+    let o = pe
+        .invoke_http(
+            "ih/plainp:run",
+            None,
+            &who("erin"),
+            Vec::new(),
+            entry("POST").with_account(crate::http_verb::webhook::account::CostAccount::principal("acct-x")),
+        )
+        .expect("invoke_http");
     assert_eq!((o.status, o.body.as_slice()), (200, &b"plain-bytes"[..]));
     assert!(quotas.exceeded("acct-x").is_some(), "the debit landed on the entry's account");
     assert!(quotas.exceeded("erin").is_none(), "the caller's own label is not debited at all");
@@ -235,7 +256,8 @@ fn a_plain_verb_answers_200_and_the_bytes_under_process_isolation() {
     // A worker that cannot start: both calls must fail the same way, so neither ran in the parent.
     // Distinct callers, because the one-call cap debits each label after the worker attempt, failed or not.
     pe.set_exe(std::path::PathBuf::from("/nonexistent/restactd-worker"));
-    let broken = Executor::invoke(&pe, "ih/plainp:run", None, &who("carol"), Vec::new()).expect_err("control: no worker");
+    let broken =
+        Executor::invoke(&pe, "ih/plainp:run", None, &who("carol"), Vec::new()).expect_err("control: no worker");
     let got = pe.invoke_http("ih/plainp:run", None, &who("dave"), Vec::new(), entry("POST")).expect_err("no worker");
     assert_eq!(format!("{got:?}"), format!("{broken:?}"));
 }
@@ -246,7 +268,8 @@ fn invoke_http_refuses_what_invoke_refuses() {
     let e = exec_with(None);
     seed(&e, "ih/r");
     install(&e, "ih/r", "get", VerbKind::Function, &guest(true, ECHO_METHOD));
-    let wrong_kind = e.invoke("ih/r:get", Some(VerbKind::Action), &who("alice"), Vec::new()).expect_err("control: kind mismatch");
+    let wrong_kind =
+        e.invoke("ih/r:get", Some(VerbKind::Action), &who("alice"), Vec::new()).expect_err("control: kind mismatch");
     let got = http(&e, "ih/r:get", Some(VerbKind::Action), "alice", entry("POST")).expect_err("kind mismatch");
     assert_eq!(format!("{got:?}"), format!("{wrong_kind:?}"));
     let absent = e.invoke("ih/none:run", None, &who("alice"), Vec::new()).expect_err("control: no verb");
@@ -269,7 +292,8 @@ fn the_root_sees_the_entrys_method_not_the_thread_locals_nor_the_kinds() {
     install(&e, "ih/m", "fn", VerbKind::Function, &guest(true, ECHO_METHOD));
     for (verb, method) in [("act", "PUT"), ("act", "PATCH"), ("act", "DELETE"), ("fn", "GET"), ("fn", "HEAD")] {
         let ctx = Arc::new(crate::request::RequestContext::new("TRACE", vec![]));
-        let o = crate::request::with_request(ctx, || http(&e, &format!("ih/m:{verb}"), None, "alice", entry(method))).expect("runs");
+        let o = crate::request::with_request(ctx, || http(&e, &format!("ih/m:{verb}"), None, "alice", entry(method)))
+            .expect("runs");
         assert_eq!(String::from_utf8_lossy(&o.body), method, "{verb}: the root sees the entry's method");
     }
     // Control: with no thread-local at all the entry still sets the request.
@@ -295,16 +319,40 @@ fn the_entrys_cost_account_is_the_one_the_quota_check_and_debit_see() {
     let e = exec_with(Some((None, Some(1))));
     let opts = crate::tests::link_at_deploy_tests::opts(VerbKind::Action, false, false);
     e.deploy("ih/q:run", &guest(false, PLAIN), opts).expect("deploys");
-    assert!(e.ctx.quotas.exceeded("acct-x").is_none() && e.ctx.quotas.exceeded("alice").is_none(), "control: nothing is debited yet");
+    assert!(
+        e.ctx.quotas.exceeded("acct-x").is_none() && e.ctx.quotas.exceeded("alice").is_none(),
+        "control: nothing is debited yet"
+    );
 
-    http(&e, "ih/q:run", None, "alice", entry("POST").with_account(crate::http_verb::webhook::account::CostAccount::principal("acct-x"))).expect("the first call runs");
+    http(
+        &e,
+        "ih/q:run",
+        None,
+        "alice",
+        entry("POST").with_account(crate::http_verb::webhook::account::CostAccount::principal("acct-x")),
+    )
+    .expect("the first call runs");
     assert!(e.ctx.quotas.exceeded("acct-x").is_some(), "the debit landed on the entry's account");
     assert!(e.ctx.quotas.exceeded("alice").is_none(), "the caller's own label was not debited");
 
-    match http(&e, "ih/q:run", None, "alice", entry("POST").with_account(crate::http_verb::webhook::account::CostAccount::principal("acct-x"))) {
+    match http(
+        &e,
+        "ih/q:run",
+        None,
+        "alice",
+        entry("POST").with_account(crate::http_verb::webhook::account::CostAccount::principal("acct-x")),
+    ) {
         Err(InvokeError::Quota(hit)) => assert!(hit.pre_run, "refused before the verb runs"),
         other => panic!("an account at its cap must refuse the next call: {other:?}"),
     }
-    http(&e, "ih/q:run", None, "alice", entry("POST").with_account(crate::http_verb::webhook::account::CostAccount::principal("acct-y"))).expect("control: another account is unaffected");
-    e.invoke("ih/q:run", None, &who("alice"), Vec::new()).expect("control: plain invoke still bills the caller and alice has room");
+    http(
+        &e,
+        "ih/q:run",
+        None,
+        "alice",
+        entry("POST").with_account(crate::http_verb::webhook::account::CostAccount::principal("acct-y")),
+    )
+    .expect("control: another account is unaffected");
+    e.invoke("ih/q:run", None, &who("alice"), Vec::new())
+        .expect("control: plain invoke still bills the caller and alice has room");
 }

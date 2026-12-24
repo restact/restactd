@@ -1,0 +1,43 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: restactd maintainers <noreply@stackumi.invalid>
+Date: Tue, 1 Dec 2026 07:30:00 -0600
+Subject: [PATCH] Throw out of memory when a bytecode atom cannot be allocated
+
+JS_ReadObjectAtoms read an atom of a bytecode object with __JS_NewAtom,
+which has no context and returns JS_ATOM_NULL, throwing nothing, when the
+atom array cannot grow or the copy of the string cannot be allocated. The
+reader then failed with no exception pending, and JS_ReadObject returned
+JS_EXCEPTION to its caller with nothing thrown.
+
+Array.fromAsync, Iterator.zip and Iterator.zipKeyed are loaded from
+bytecode on first use through this reader. A script was seen to reach the
+refusal with Iterator.zip on a nearly full heap: its catch clause received
+the internal "no exception" marker (typeof 'unknown'), and reading a
+property of it faulted. The other two were not seen to reach it, but share
+the code. The reader now throws the out of memory error. A null atom from the constant-atom branch is malformed
+bytecode, not a refusal, and is left alone.
+
+Upstream: none yet; the change is in neither quickjs-ng (quickjs-ng#1917) nor TelegramMessenger/quickjs
+License: MIT
+---
+ quickjs.c | 5 +++++
+ 1 file changed, 5 insertions(+)
+
+diff --git a/quickjs.c b/quickjs.c
+index a1650bd..d5606a7 100644
+--- a/quickjs.c
++++ b/quickjs.c
+@@ -42405,6 +42405,11 @@ static int JS_ReadObjectAtoms(BCReaderState *s)
+             if (!p)
+                 return -1;
+             atom = __JS_NewAtom(s->ctx->rt, p, type);
++            if (atom == JS_ATOM_NULL) {
++                /* __JS_NewAtom has no context to throw from: a refusal here must still be an exception */
++                JS_ThrowOutOfMemory(s->ctx);
++                return s->error_state = -1;
++            }
+         }
+         if (atom == JS_ATOM_NULL)
+             return s->error_state = -1;
+-- 
+2.56.1

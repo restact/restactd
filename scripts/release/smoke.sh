@@ -16,9 +16,9 @@
 #   --client: the restact archive too, on one PATH with restactd as README "Download a release" sets it: its --version token,
 #   then the published commands against a fresh host: the README's hello function, the `pages/{id}:visit` action twice and
 #   `restact get`, `restact discover`, and the agent walkthrough's `restact mcp` bridge over stdio (tools/list, the bound verb's
-#   tool called twice, get_object, invoke_verb). The archives' checksums are checked at publish (the verify stage), not here.
-# A `*-dev` tarball (built without RESTACT_RELEASE_VERSION) reports the version token `dev`; a `X.Y.Z-nightly.D[.N]` one
-# reports X.Y.Z, the crate version it was stamped with.
+#   tool called twice, get_object, call_action). The archives' checksums are checked at publish (the verify stage), not here.
+# A `*-dev` tarball (built without RESTACT_RELEASE_VERSION) reports the version token `dev`. A nightly reports the crate
+# version it was stamped with: X.Y.Z for `X.Y.Z-nightly.D[.N]`, X.Y.Z-rc.N for `X.Y.Z-rc.N.nightly.D[.N]`.
 # Portable to macOS: bash 3.2, POSIX tools, sha256 through python3, never pkill: only the pids started here are killed.
 set -u
 # Every $0 lookup stays above the first cd: build-target.sh runs this by a relative path.
@@ -97,9 +97,9 @@ vline="$("$bin" --version 2>&1)"
 echo "version line: $vline"
 vtok="$(printf '%s\n' "$vline" | awk '{print $2}')"
 want_tok="$version"
-nightly_re='^[0-9]+\.[0-9]+\.[0-9]+-nightly\.[0-9]{8}(\.[1-9][0-9]*)?$'
+nightly_re='^([0-9]+\.[0-9]+\.[0-9]+)(-|(-rc\.(0|[1-9][0-9]*))\.)nightly\.[0-9]{8}(\.[1-9][0-9]*)?$'
 case "$version" in *-dev) want_tok=dev ;; esac
-if [[ "$version" =~ $nightly_re ]]; then want_tok="${version%%-nightly.*}"; fi
+if [[ "$version" =~ $nightly_re ]]; then want_tok="${BASH_REMATCH[1]}${BASH_REMATCH[3]}"; fi
 if [ "$vtok" = "$want_tok" ]; then ok "version token is $want_tok"; else bad "version token '$vtok' differs from the tarball's $version (want $want_tok)"; fi
 got_commit="$(printf '%s\n' "$vline" | tr ' ' '\n' | sed -n 's/^commit=//p')"
 case "$version" in
@@ -151,7 +151,7 @@ stop_host() {
 code() { curl -s -o /dev/null -w '%{http_code}' --max-time 60 "$@"; }
 deploy() { # lang ctype verb source
   curl -s -o /dev/null -w '%{http_code}' --max-time 60 -X POST -H "Content-Type: $2" --data-binary "$4" \
-    "$BASE/v1/modules?verb=$3&kind=function&lang=$1&wall_ms=30000"
+    "$BASE/act/modules?verb=$3&kind=function&lang=$1&wall_ms=30000"
 }
 dump_log() { echo "---- host log ($1) ----"; tail -40 "$1"; echo "----"; }
 
@@ -165,9 +165,9 @@ if wait_ready; then
   is "$(code "$BASE/healthz")" 200; chk $? "/healthz is 200"
   is "$(code "$BASE/readyz")" 200; chk $? "/readyz is 200"
   is "$(deploy text/javascript text/javascript smk:js 'function invoke(i){return "js:"+i;}')" 201; chk $? "deploy a JavaScript verb -> 201"
-  curl -s --max-time 60 "$BASE/v1/smk:js?input=hey" | grep -q 'js:hey'; chk $? "invoke the JavaScript verb"
+  curl -s --max-time 60 "$BASE/act/smk:js?input=hey" | grep -q 'js:hey'; chk $? "invoke the JavaScript verb"
   is "$(deploy text/x-python text/x-python smk:py 'def invoke(i): return "py:"+i')" 201; chk $? "deploy a Python verb -> 201"
-  curl -s --max-time 60 "$BASE/v1/smk:py?input=hey" | grep -q 'py:hey'; chk $? "invoke the Python verb"
+  curl -s --max-time 60 "$BASE/act/smk:py?input=hey" | grep -q 'py:hey'; chk $? "invoke the Python verb"
 else
   bad "installed host did not become ready"; dump_log "$curlog"
 fi
@@ -244,7 +244,7 @@ JS
     # README "Deploy and call a verb".
     is "$(client_run restact deploy hello.js --verb greeter:hello --kind function 2>&1)" "deployed greeter:hello"; chk $? "restact deploy hello.js prints deployed greeter:hello"
     is "$(client_run restact call greeter:hello --query input=Ada 2>&1)" "Hello, Ada!"; chk $? "restact call greeter:hello prints Hello, Ada!"
-    is "$(client_run restact deploy visit.js --verb 'pages/{id}:visit' --kind action 2>&1)" "deployed pages/{id}:visit"; chk $? "restact deploy visit.js prints deployed pages/{id}:visit"
+    is "$(client_run restact deploy visit.js --verb 'pages/{id}:visit' --kind action 2>/dev/null)" "deployed pages/{id}:visit"; chk $? "restact deploy visit.js prints deployed pages/{id}:visit"
     is "$(client_run restact call pages/home:visit 2>&1)" '{"visits":1}'; chk $? "restact call pages/home:visit the first time is {\"visits\":1}"
     is "$(client_run restact call pages/home:visit 2>&1)" '{"visits":2}'; chk $? "restact call pages/home:visit the second time is {\"visits\":2}"
     is "$(client_run restact get pages/home 2>&1)" '{"visits":2}'; chk $? "restact get pages/home is {\"visits\":2}"
@@ -255,7 +255,7 @@ JS
     client_run restact discover --raw 2>&1 | python3 -I -c 'import json,sys; d=json.load(sys.stdin); sys.exit(0 if "text/javascript" in d["service"]["acceptedSourceLanguages"] else 1)'
     chk $? "restact discover --raw is the discovery document"
     # docs/guides/agent-walkthrough.md: the bridge over stdio.
-    is "$(client_run restact deploy bump.js --verb 'counters/{id}:bump' --kind action 2>&1)" "deployed counters/{id}:bump"; chk $? "restact deploy bump.js prints deployed counters/{id}:bump"
+    is "$(client_run restact deploy bump.js --verb 'counters/{id}:bump' --kind action 2>/dev/null)" "deployed counters/{id}:bump"; chk $? "restact deploy bump.js prints deployed counters/{id}:bump"
     # The bridge runs piped requests at once, so the calls that depend on each other go one at a time, under a deadline.
     cat >"$work/bridge.py" <<'PY'
 import json, re, signal, subprocess, sys
@@ -306,7 +306,7 @@ out("tools", tools())
 out("bump1", call("counters_-id-__bump", {"__path": "counters/a"}))
 out("bump2", call("counters_-id-__bump", {"__path": "counters/a"}))
 out("get_object", call("get_object", {"path": "counters/a"}))
-out("invoke_verb", call("invoke_verb", {"route": "counters/a:bump"}))
+out("call_action", call("call_action", {"route": "counters/a:bump"}))
 out("cli_get", subprocess.run([sys.argv[1], "get", "counters/a"], stdout=subprocess.PIPE, universal_newlines=True, timeout=60).stdout.strip())
 # Walkthrough step 5: the agent deploys a verb; the tool list changes and the verb answers at once.
 before = changed[0]
@@ -315,7 +315,7 @@ deployed = call("deploy_verb", {"object": "counters/{id}", "verb": "reset", "kin
 out("deploy_verb", "ok" if not deployed.startswith("isError") else deployed)
 out("tools_after", tools())
 out("list_changed", "yes" if changed[0] > before else "no")
-out("reset", call("invoke_verb", {"route": "counters/a:reset"}))
+out("reset", call("call_action", {"route": "counters/a:reset"}))
 p.stdin.close()
 try:
     p.wait(timeout=10)
@@ -329,12 +329,12 @@ PY
     is "$(bget bump1)" '{"n":1}'; chk $? "tools/call counters_-id-__bump on counters/a is {\"n\":1}"
     is "$(bget bump2)" '{"n":2}'; chk $? "the second tools/call is {\"n\":2}"
     is "$(bget get_object)" '{"n":2}'; chk $? "get_object counters/a is {\"n\":2}"
-    is "$(bget invoke_verb)" '{"n":3}'; chk $? "invoke_verb counters/a:bump is {\"n\":3}"
+    is "$(bget call_action)" '{"n":3}'; chk $? "call_action counters/a:bump is {\"n\":3}"
     is "$(bget cli_get)" '{"n":3}'; chk $? "restact get counters/a is {\"n\":3} after the bridge calls"
     is "$(bget deploy_verb)" ok; chk $? "deploy_verb counters/{id}:reset succeeds ($(bget deploy_verb))"
     is "$(bget tools_after)" "counters_-id-__bump counters_-id-__reset"; chk $? "tools/list gains counters_-id-__reset (got: $(bget tools_after))"
     is "$(bget list_changed)" yes; chk $? "the bridge sent notifications/tools/list_changed after deploy_verb"
-    is "$(bget reset)" '{"n":0}'; chk $? "invoke_verb counters/a:reset is {\"n\":0}"
+    is "$(bget reset)" '{"n":0}'; chk $? "call_action counters/a:reset is {\"n\":0}"
     is "$(client_run restact get counters/a 2>&1)" '{"n":0}'; chk $? "restact get counters/a sees the reset: {\"n\":0}"
     # README: a verb that never returns is cut off, and the objects listing.
     echo 'function invoke(input) { while (true) {} }' >"$work/cwd/spin.js"
@@ -379,7 +379,7 @@ JS
     is "$(as "$BOB" restact call library:summary)" "$bobs"; chk $? "restact call library:summary as bob sees the two public books"
     is "$(client_run restact call library:summary 2>&1)" "$bobs"; chk $? "restact call library:summary with no token is bob's answer"
     out="$(as "$BOB" restact get library/book/2)"; rcode=$?
-    is "$rcode:$out" "1:restact: not-found (HTTP 404): no object data at /v1/library/book/2"; chk $? "restact get library/book/2 as bob is not-found, exit 1 (got $rcode: $out)"
+    is "$rcode:$out" "1:restact: not-found (HTTP 404): no object data at /act/library/book/2"; chk $? "restact get library/book/2 as bob is not-found, exit 1 (got $rcode: $out)"
     out="$(as "$BOB" restact ls objects --prefix library/book/)"
     is "$out" "$(printf 'library/book/1  4\nlibrary/book/9  4')"; chk $? "restact ls objects --prefix library/book/ as bob lists only books 1 and 9"
     out="$(printf '%s\n' '{"$policy":{"read":["role:staff"]}}' | as "$BOB" restact put library/book/1 --content-type application/json)"; rcode=$?

@@ -8,6 +8,7 @@
 //! resolves to every child (`docs/architecture:renderHTML`, …) via the
 //! inheritance walk, so the host's own docs are rendered live by a sandboxed
 //! REST:ACT verb.
+#[rustfmt::skip]
 #[allow(warnings)]
 mod bindings;
 
@@ -72,18 +73,12 @@ fn render_markdown(md: &str) -> String {
         Event::Html(h) => Event::Text(h),
         Event::InlineHtml(h) => Event::Text(h),
         // Sanitize link/image destinations to safe URL schemes.
-        Event::Start(Tag::Link { link_type, dest_url, title, id }) => Event::Start(Tag::Link {
-            link_type,
-            dest_url: safe_url(dest_url),
-            title,
-            id,
-        }),
-        Event::Start(Tag::Image { link_type, dest_url, title, id }) => Event::Start(Tag::Image {
-            link_type,
-            dest_url: safe_url(dest_url),
-            title,
-            id,
-        }),
+        Event::Start(Tag::Link { link_type, dest_url, title, id }) => {
+            Event::Start(Tag::Link { link_type, dest_url: safe_url(dest_url), title, id })
+        }
+        Event::Start(Tag::Image { link_type, dest_url, title, id }) => {
+            Event::Start(Tag::Image { link_type, dest_url: safe_url(dest_url), title, id })
+        }
         other => other,
     });
     let mut out = String::new();

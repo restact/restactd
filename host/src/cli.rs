@@ -327,7 +327,9 @@ fn identity_key_exit(code: u8, msg: &str) -> std::process::ExitCode {
 fn run_identity_key_create(replace: bool) -> std::process::ExitCode {
     let (code, msg) = match identity_key::run(replace) {
         Ok(identity_key::Done::Created) => (0, "created the identity key".to_string()),
-        Ok(identity_key::Done::Replaced) => (0, "replaced the identity key; every identifier verbs have stored has changed".to_string()),
+        Ok(identity_key::Done::Replaced) => {
+            (0, "replaced the identity key; every identifier verbs have stored has changed".to_string())
+        }
         Ok(identity_key::Done::Present) => (3, "an identity key is already present; nothing changed".to_string()),
         Err(f) => (f.code, crate::datadir_lock::one_line(&f.msg)),
     };
@@ -378,7 +380,7 @@ fn run_token_mint(args: token::MintArgs, json: bool) -> std::process::ExitCode {
 /// Parse argv, then serve with the stock extension set. Help and version print on stdout and
 /// exit 0; a usage error prints on stderr and exits 2. Nothing is read or started before the
 /// parse succeeds. The `healthcheck`, `token`, `checkpoint`, `restore`, `reown` and `audit` subcommands run to completion without starting
-/// a server, opening a store or initialising telemetry. clap stops at the first help or version flag, so `--version extra` prints the
+/// a server or starting its telemetry; the ones that open a store log to stderr only. clap stops at the first help or version flag, so `--version extra` prints the
 /// version and exits 0 rather than reporting `extra` as a usage error.
 #[doc(hidden)]
 pub fn main() -> anyhow::Result<std::process::ExitCode> {
@@ -389,18 +391,29 @@ pub fn main() -> anyhow::Result<std::process::ExitCode> {
         }),
         Ok(Cli { command: Some(Cmd::Healthcheck { ready, timeout }), .. }) => Ok(run_healthcheck(ready, timeout)),
         Ok(Cli { command: Some(Cmd::Checkpoint { out, token_stdin, timeout, json }), .. }) => {
+            reown::install_record_log();
             Ok(run_checkpoint(checkpoint::Args { out, token_stdin, timeout }, json))
         }
-        Ok(Cli { command: Some(Cmd::Restore { from, json }), .. }) => Ok(run_restore(restore::Args { from }, json)),
+        Ok(Cli { command: Some(Cmd::Restore { from, json }), .. }) => {
+            reown::install_record_log();
+            Ok(run_restore(restore::Args { from }, json))
+        }
         Ok(Cli { command: Some(Cmd::Reown { from, to, path, subtree, dry_run, yes, json, no_secrets }), .. }) => {
             Ok(reown::run(reown::Args { from, to, path, subtree, dry_run, yes, json, no_secrets }))
         }
         Ok(Cli { command: Some(Cmd::Audit { command: AuditCmd::Ancestry }), .. }) => Ok(run_audit_ancestry()),
-        Ok(Cli { command: Some(Cmd::IdentityKey { command: IdentityKeyCmd::Create { replace } }), .. }) => Ok(run_identity_key_create(replace)),
-        Ok(Cli { command: Some(Cmd::IdentityKey { command: IdentityKeyCmd::Mode { mode } }), .. }) => Ok(run_identity_key_mode(mode)),
-        Ok(Cli { command: Some(Cmd::Token { command: TokenCmd::Mint { sub, roles, groups, scopes, claims, ttl, json } }), .. }) => {
-            Ok(run_token_mint(token::MintArgs { sub, roles, groups, scopes, claims, ttl }, json))
+        Ok(Cli { command: Some(Cmd::IdentityKey { command: IdentityKeyCmd::Create { replace } }), .. }) => {
+            reown::install_record_log();
+            Ok(run_identity_key_create(replace))
         }
+        Ok(Cli { command: Some(Cmd::IdentityKey { command: IdentityKeyCmd::Mode { mode } }), .. }) => {
+            reown::install_record_log();
+            Ok(run_identity_key_mode(mode))
+        }
+        Ok(Cli {
+            command: Some(Cmd::Token { command: TokenCmd::Mint { sub, roles, groups, scopes, claims, ttl, json } }),
+            ..
+        }) => Ok(run_token_mint(token::MintArgs { sub, roles, groups, scopes, claims, ttl }, json)),
         Err(e) => {
             if e.use_stderr() {
                 eprint!("{}", e.render());

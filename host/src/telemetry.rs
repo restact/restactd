@@ -42,10 +42,10 @@ pub(crate) mod facade;
 /// exporter" already covers that case, so this module never re-checks it);
 /// the non-`otel` build is a set of empty no-ops with the same signatures.
 pub(crate) mod metrics {
-    #[cfg(feature = "otel")]
-    pub(crate) use otel_impl::*;
     #[cfg(not(feature = "otel"))]
     pub(crate) use noop_impl::*;
+    #[cfg(feature = "otel")]
+    pub(crate) use otel_impl::*;
 
     #[cfg(feature = "otel")]
     mod otel_impl {
@@ -215,9 +215,7 @@ fn splice_userinfo(s: &str) -> Option<String> {
     if authority_start > s.len() {
         return None;
     }
-    let authority_end = s[authority_start..]
-        .find(['/', '?', '#'])
-        .map_or(s.len(), |i| authority_start + i);
+    let authority_end = s[authority_start..].find(['/', '?', '#']).map_or(s.len(), |i| authority_start + i);
     let authority = &s[authority_start..authority_end];
     let at = authority.rfind('@')?;
     let cut_end = authority_start + at + 1;
@@ -295,12 +293,11 @@ pub(crate) fn redact_url_in<'a>(text: &'a str, _raw_url: &str) -> std::borrow::C
 /// Unlike [`redact_url_in`], this always returns an owned `String`: the
 /// second pass rescans the ALREADY-stripped text (which may itself be a
 /// fresh allocation), so there is no lifetime `text` and the result could
-/// still borrow from — and `map_ureq_err`'s sole caller immediately
-/// `format!`s the result into an `io::Error` anyway, so zero-copy buys
-/// nothing here.
+/// still borrow from — and its callers immediately `format!` the result into
+/// an `io::Error` anyway, so zero-copy buys nothing here.
 ///
-/// Its only non-test caller (`secrets_openbao.rs`'s `map_ureq_err` Transport
-/// arm) is itself `#[cfg(feature = "openbao")]`-gated, so a default-features
+/// Its only non-test callers are in `secrets_openbao.rs`, itself
+/// `#[cfg(feature = "openbao")]`-gated, so a default-features
 /// build sees this as dead code from the plain (non-`cfg(test)`) lib target
 /// even though the unit tests just above exercise it directly — same
 /// `cfg_attr` shape as [`export_filter`]'s (hardening fix round 1, I-1).
@@ -324,8 +321,7 @@ pub(crate) fn redact_secrets_url_in(text: &str, raw_url: &str) -> String {
         // as one unbroken token inside a longer sentence, never followed by
         // `/`, so unlike `redact_url_in`'s authority-only scan, this must
         // also cover the path to find a query/fragment appended after it.
-        let word_end =
-            s[authority_start..].find(char::is_whitespace).map_or(s.len(), |i| authority_start + i);
+        let word_end = s[authority_start..].find(char::is_whitespace).map_or(s.len(), |i| authority_start + i);
         if let Some(qi) = s[authority_start..word_end].find(['?', '#']) {
             cuts.push((authority_start + qi, word_end));
         }
@@ -345,6 +341,9 @@ pub(crate) fn redact_secrets_url_in(text: &str, raw_url: &str) -> String {
 }
 
 use tracing::{Event, Subscriber};
+#[cfg(feature = "otel")]
+use tracing_subscriber::filter::FilterExt as _;
+use tracing_subscriber::filter::FilterFn;
 use tracing_subscriber::fmt::format::Writer;
 use tracing_subscriber::fmt::{FmtContext, FormatEvent, FormatFields};
 use tracing_subscriber::layer::SubscriberExt;
@@ -456,7 +455,7 @@ fn env_nonempty(key: &str) -> Option<String> {
 ///
 /// A bare `"info"` default would admit EVERY target at INFO, including third-party
 /// crates' own instrumentation — e.g. `rmcp`
-/// logs `tracing::info!(?peer_info, "Service initialized as server")` on target
+/// logs `tracing::info!(?peer_info, "Service started as server")` on target
 /// `rmcp::service` whenever a Streamable HTTP session is created, which would
 /// break D3's byte-identical output. This default instead admits
 /// this crate's own targets at `info` and every other target at `warn` —
@@ -501,8 +500,7 @@ pub const DEFAULT_LOG_FILTER: &str = "warn,restactd=info,restact.=info";
 impl TelemetryConfig {
     /// Read every ADR-0100 telemetry knob from the process environment.
     pub fn from_env() -> Self {
-        let log_filter =
-            env_nonempty("RESTACT_LOG").unwrap_or_else(|| DEFAULT_LOG_FILTER.to_string());
+        let log_filter = env_nonempty("RESTACT_LOG").unwrap_or_else(|| DEFAULT_LOG_FILTER.to_string());
         // M8: trimmed like `RESTACT_LOG` and the endpoint vars (`env_nonempty`)
         // — `"json "` (a trailing-space typo) must still select JSON, not
         // silently fall back to text with no diagnostic.
@@ -514,16 +512,8 @@ impl TelemetryConfig {
             .or_else(|| env_nonempty("OTEL_EXPORTER_OTLP_TRACES_ENDPOINT"))
             .or_else(|| env_nonempty("OTEL_EXPORTER_OTLP_METRICS_ENDPOINT"))
             .or_else(|| env_nonempty("OTEL_EXPORTER_OTLP_LOGS_ENDPOINT"));
-        let sdk_disabled = std::env::var("OTEL_SDK_DISABLED")
-            .ok()
-            .is_some_and(|v| v.eq_ignore_ascii_case("true"));
-        Self {
-            log_filter,
-            format,
-            endpoint,
-            sdk_disabled,
-            is_worker: is_worker(),
-        }
+        let sdk_disabled = std::env::var("OTEL_SDK_DISABLED").ok().is_some_and(|v| v.eq_ignore_ascii_case("true"));
+        Self { log_filter, format, endpoint, sdk_disabled, is_worker: is_worker() }
     }
 }
 
@@ -671,10 +661,9 @@ impl std::fmt::Display for TelemetryError {
                  certificate against the system CA store; http:// is plaintext, for a collector \
                  on a trusted network)"
             ),
-            TelemetryError::Exporter { signal, var } => write!(
-                f,
-                "could not build the OTLP {signal} exporter from {var} (is it an http:// or https:// URL?)"
-            ),
+            TelemetryError::Exporter { signal, var } => {
+                write!(f, "could not build the OTLP {signal} exporter from {var} (is it an http:// or https:// URL?)")
+            }
             TelemetryError::TrustStore { signal, var } => write!(
                 f,
                 "could not build the OTLP {signal} exporter from {var}: an https:// endpoint \
@@ -696,10 +685,9 @@ impl std::fmt::Display for TelemetryError {
                  (parentbased_*/jaeger_remote/xray and any other value are refused — this host \
                  decides sampling locally)"
             ),
-            TelemetryError::SamplerArg => write!(
-                f,
-                "OTEL_TRACES_SAMPLER_ARG must be a finite number between 0 and 1 (or unset)"
-            ),
+            TelemetryError::SamplerArg => {
+                write!(f, "OTEL_TRACES_SAMPLER_ARG must be a finite number between 0 and 1 (or unset)")
+            }
         }
     }
 }
@@ -806,11 +794,7 @@ pub(crate) fn parse_traceparent(value: &str) -> Option<InboundTraceparent> {
         return None;
     }
     let flags = u8::from_str_radix(flags, 16).ok()?;
-    Some(InboundTraceparent {
-        trace_id: trace_id.to_string(),
-        span_id: span_id.to_string(),
-        flags,
-    })
+    Some(InboundTraceparent { trace_id: trace_id.to_string(), span_id: span_id.to_string(), flags })
 }
 
 /// ADR-0100 C.8 — D8's per-site decision, called ONLY from the four deciding
@@ -858,9 +842,15 @@ pub(crate) fn stderr_layer<S>(json: bool) -> impl tracing_subscriber::Layer<S>
 where
     S: Subscriber + for<'a> LookupSpan<'a>,
 {
-    tracing_subscriber::fmt::layer()
-        .event_format(StderrFormat { json })
-        .with_writer(std::io::stderr)
+    tracing_subscriber::fmt::layer().event_format(StderrFormat { json }).with_writer(std::io::stderr)
+}
+
+/// The MCP SDK prints every message it carries, a tool answer included, at `trace`, and an answer may hold a
+/// failed verb's text. Those lines are dropped whatever `RESTACT_LOG` says (ADR-0214).
+pub(crate) fn no_mcp_payloads() -> FilterFn {
+    FilterFn::new(|meta: &tracing::Metadata<'_>| {
+        !(*meta.level() == tracing::Level::TRACE && meta.target().split("::").next() == Some("rmcp"))
+    })
 }
 
 /// The real subscriber install: `EnvFilter` parse, then the stderr layer,
@@ -876,11 +866,9 @@ fn install_subscriber(config: &TelemetryConfig) -> Result<Installed, TelemetryEr
     // checked here, BEFORE any SDK builder's `.build()` runs (D2/RA7: the
     // crate's env resolvers run during `.build()`, so "no endpoint, no SDK"
     // is this check's property, never the SDK's).
-    let otel_export_admitted =
-        config.endpoint.is_some() && !config.sdk_disabled && !config.is_worker;
+    let otel_export_admitted = config.endpoint.is_some() && !config.sdk_disabled && !config.is_worker;
 
-    let filter = EnvFilter::try_new(&config.log_filter)
-        .map_err(|e| TelemetryError::Filter(e.to_string()))?;
+    let filter = EnvFilter::try_new(&config.log_filter).map_err(|e| TelemetryError::Filter(e.to_string()))?;
     let layer = stderr_layer(config.format == LogFormat::Json);
 
     #[cfg(not(feature = "otel"))]
@@ -888,6 +876,7 @@ fn install_subscriber(config: &TelemetryConfig) -> Result<Installed, TelemetryEr
         let _ = otel_export_admitted;
         tracing_subscriber::registry()
             .with(filter)
+            .with(no_mcp_payloads())
             .with(layer)
             .try_init()
             .map_err(|e| TelemetryError::SubscriberInit(e.to_string()))?;
@@ -898,22 +887,14 @@ fn install_subscriber(config: &TelemetryConfig) -> Result<Installed, TelemetryEr
     {
         // The boot refusals and the providers, BEFORE the subscriber: a
         // refused boot installs nothing and builds nothing.
-        let exporting = if otel_export_admitted {
-            Some(otlp::Exporting::build(config)?)
-        } else {
-            None
-        };
+        let exporting = if otel_export_admitted { Some(otlp::Exporting::build(config)?) } else { None };
         // ADR-0100 C.8 (D9): a `RESTACT_WORKER` child builds no exporter, but
         // still gets a REAL (unexported) tracer purely so its spans are
         // assigned real trace/span ids — stderr JSON correlation (D9) has
         // nothing to read otherwise. `graft::worker_tracer` attaches no
         // processor at all (nothing to export to, nothing retained).
         let worker_tracer = (config.is_worker && exporting.is_none()).then(otlp::graft::worker_tracer);
-        let trace_layer = exporting
-            .as_ref()
-            .and_then(otlp::Exporting::tracer)
-            .or(worker_tracer)
-            .map(otlp::trace_layer);
+        let trace_layer = exporting.as_ref().and_then(otlp::Exporting::tracer).or(worker_tracer).map(otlp::trace_layer);
         // ADR-0100 D6: the hand-written log appender, gated by
         // the SAME `export_filter()` D6 gives the trace layer above (applied
         // inside `otlp::log_layer` itself, alongside D6's guest exclusion).
@@ -935,11 +916,10 @@ fn install_subscriber(config: &TelemetryConfig) -> Result<Installed, TelemetryEr
         // widen it either. With every layer per-layer-filtered, `trace_layer`
         // and `log_layer` see spans/events on `export_filter()`'s OWN fixed
         // INFO ceiling, wholly independent of whatever `RESTACT_LOG` says.
+        let stderr_filter =
+            filter.and(no_mcp_payloads().with_max_level_hint(tracing_subscriber::filter::LevelFilter::TRACE));
         let dispatch = tracing::Dispatch::new(
-            tracing_subscriber::registry()
-                .with(layer.with_filter(filter))
-                .with(trace_layer)
-                .with(log_layer),
+            tracing_subscriber::registry().with(layer.with_filter(stderr_filter)).with(trace_layer).with(log_layer),
         );
         if let Err(e) = tracing::dispatcher::set_global_default(dispatch.clone()) {
             if let Some(exporting) = exporting {
@@ -975,16 +955,10 @@ const FACADE_TARGET: &str = concat!(module_path!(), "::facade");
 /// BY NAME even though it is `restact.`-prefixed (D6: the guest-log target
 /// must be excluded structurally ahead of stage C ever minting it, never
 /// merely by relying on the generic prefix rule to happen not to admit it).
-/// Nothing else passes: `rmcp`
-/// (3.1.4, `service.rs:1535`)
-/// emits `tracing::debug!(%id, ?request, …)` on target `rmcp::service`,
-/// carrying a tool call's raw arguments — under the OLD `install_capture()`
-/// `LevelFilter::INFO` floor (reverted by an earlier change) that line would
-/// have been silently absent from every capture at the default level, but a
-/// host run with `RESTACT_LOG=debug` would have hung it straight off stage
-/// C's future exporter. This filter closes that gap at the SOURCE (the
-/// target, not the level) rather than relying on an operator never raising
-/// `RESTACT_LOG`. The `otel` trace layer (`otlp::trace_layer`) wraps this
+/// Nothing else passes: `rmcp` prints each request whole at `trace` on target
+/// `rmcp::service`, a tool call's raw arguments included, so a level gate would hand
+/// them to the exporter once an operator raised `RESTACT_LOG`. The target decides,
+/// not the level. The `otel` trace layer (`otlp::trace_layer`) wraps this
 /// SAME filter rather than inventing its own allowlist, and
 /// `spans_tests.rs`'s `install_capture()` exercises it in tests, so a
 /// third-party target showing up in a captured test means this allowlist —
@@ -1076,9 +1050,7 @@ mod otlp {
     use std::sync::{mpsc, OnceLock};
     use std::time::{Duration, Instant};
 
-    use opentelemetry::logs::{
-        LogRecord as _, Logger as _, LoggerProvider as _, Severity as LogSeverity,
-    };
+    use opentelemetry::logs::{LogRecord as _, Logger as _, LoggerProvider as _, Severity as LogSeverity};
     use opentelemetry::trace::{TraceContextExt as _, TracerProvider as _};
     use opentelemetry::Key;
     use opentelemetry_otlp::{Protocol, WithExportConfig as _};
@@ -1117,8 +1089,8 @@ mod otlp {
         use opentelemetry::{Context, InstrumentationScope, KeyValue};
         use opentelemetry_sdk::logs::{LogProcessor, SdkLogRecord};
         use opentelemetry_sdk::trace::{
-            Sampler, SamplingDecision, SamplingResult, SdkTracer, SdkTracerProvider, ShouldSample,
-            Span as SdkSpan, SpanData, SpanProcessor,
+            Sampler, SamplingDecision, SamplingResult, SdkTracer, SdkTracerProvider, ShouldSample, Span as SdkSpan,
+            SpanData, SpanProcessor,
         };
         use opentelemetry_sdk::Resource;
 
@@ -1414,8 +1386,13 @@ mod otlp {
 
             fn rewrite_span_trace_id(sd: &mut SpanData, new_trace: TraceId) {
                 let sc = &sd.span_context;
-                sd.span_context =
-                    SpanContext::new(new_trace, sc.span_id(), sc.trace_flags(), sc.is_remote(), sc.trace_state().clone());
+                sd.span_context = SpanContext::new(
+                    new_trace,
+                    sc.span_id(),
+                    sc.trace_flags(),
+                    sc.is_remote(),
+                    sc.trace_state().clone(),
+                );
             }
 
             /// Rewrites every link of `sd` whose target trace is already
@@ -1476,10 +1453,8 @@ mod otlp {
                     if root.overflowed != Some(OverflowReason::Aged) {
                         self.roots.fetch_sub(1, Ordering::Relaxed);
                     }
-                    self.global_items.fetch_sub(
-                        root.buffered_spans.len() + root.buffered_logs.len(),
-                        Ordering::Relaxed,
-                    );
+                    self.global_items
+                        .fetch_sub(root.buffered_spans.len() + root.buffered_logs.len(), Ordering::Relaxed);
                     return self.finalize_root(tid, root, sd);
                 }
                 let Some(root) = shard.pending.get_mut(&tid) else {
@@ -1627,10 +1602,7 @@ mod otlp {
                         let flushed_spans = std::mem::take(&mut root.buffered_spans);
                         let flushed_logs = std::mem::take(&mut root.buffered_logs);
                         drop(g);
-                        self.global_items.fetch_sub(
-                            flushed_spans.len() + flushed_logs.len(),
-                            Ordering::Relaxed,
-                        );
+                        self.global_items.fetch_sub(flushed_spans.len() + flushed_logs.len(), Ordering::Relaxed);
                         self.drops.fetch_add(1, Ordering::Relaxed);
                         if !flushed_spans.is_empty() {
                             let mut q = self.aged_span_flush.lock().unwrap_or_else(Self::poisoned);
@@ -1794,107 +1766,202 @@ mod otlp {
                 fake_span(trace, span, SpanId::INVALID)
             }
 
-            /// Per-root item budget: buffering past it degrades to an
+            /// `per_root_overflow_degrades_to_link_and_is_counted`: Per-root item budget: buffering past it degrades to an
             /// unmodified flush plus (when a parent was desired) a link
             /// fallback, and it is counted — memory never grows past the
             /// bound.
-            #[test]
-            fn per_root_overflow_degrades_to_link_and_is_counted() {
-                let t = test_table_with_limits(4, 1_000, 100, 100);
-                let root = tid(1);
-                assert!(t.start_root(root));
-                t.decide(root, Decision::Remote { trace_id: tid(99), span_id: sid(99), flags: TraceFlags::SAMPLED });
-                let mut released = Vec::new();
-                for i in 0..6 {
-                    released.extend(t.on_span_end(fake_span(root, sid(i + 1), sid(0))));
-                }
-                assert_eq!(t.drop_count(), 1, "exactly one overflow must be counted");
-                assert!(released.len() >= 4, "the buffered items must be flushed, not lost");
-                for s in &released {
-                    assert_eq!(s.span_context.trace_id(), root, "an overflowed root's children stay LOCAL, unmodified");
-                }
-                let out = t.on_span_end(fake_root(root, sid(999)));
-                assert!(
-                    out.iter().any(|s| !s.links.links.is_empty()),
-                    "overflow must downgrade the desired Remote grant to a LINK fallback"
-                );
-                assert_eq!(t.pending_root_count(), 0, "the root must no longer be tracked after it ends");
-            }
-
-            /// The GLOBAL item budget bounds memory across every pending
+            ///
+            /// `global_budget_overflow_is_counted_and_bounded`: The GLOBAL item budget bounds memory across every pending
             /// root combined, independent of any one root's own budget.
-            #[test]
-            fn global_budget_overflow_is_counted_and_bounded() {
-                let t = test_table_with_limits(1_000, 2, 100, 100);
-                let a = tid(1);
-                let b = tid(2);
-                assert!(t.start_root(a));
-                assert!(t.start_root(b));
-                t.on_span_end(fake_span(a, sid(1), sid(0)));
-                t.on_span_end(fake_span(b, sid(2), sid(0)));
-                // The third buffered item crosses the global budget of 2,
-                // even though NEITHER root's own (much larger) per-root
-                // budget was reached.
-                t.on_span_end(fake_span(a, sid(3), sid(0)));
-                assert!(t.global_item_count() <= 2, "the global item count must never exceed the budget");
-                assert!(t.drop_count() >= 1, "a global-budget overflow must be counted");
-            }
-
-            /// Fix round 2 (m2): the per-root check counts
+            ///
+            /// `per_root_budget_counts_spans_and_logs_together`: the per-root check counts
             /// SPANS and LOGS together against the SAME budget (the ADR's
-            /// "256 spans+logs") — before this fix the SPAN side compared
-            /// only `buffered_spans.len()`, so a root could hold up to
+            /// "256 spans+logs") — a SPAN side that compared
+            /// only `buffered_spans.len()` would let a root hold up to
             /// `max_items_per_root` spans PLUS `max_items_per_root` logs
             /// (511 items at the production limit) before overflowing. Logs
             /// are buffered FIRST here specifically because the log side's
-            /// own check already counted both together before this fix — a
+            /// own check already counted both together — a
             /// test that buffers spans first and logs second would pass
             /// even with the span-side bug present, since the log side's
             /// pre-existing combined check would catch the overflow anyway.
+            ///
+            /// `buffered_logs_count_against_the_per_root_budget_and_overflow_the_same_way`: A buffered LOG record counts against the SAME
+            /// per-root/global item budgets a buffered SPAN does (the
+            /// ADR's "256 spans+logs") — overflowing via logs alone
+            /// degrades to an unmodified flush plus a link fallback, and is
+            /// counted, exactly like the span side.
+            ///
+            /// The global budget counter must
+            /// return to its starting value — every buffered-then-flushed
+            /// record was counted going in and must be uncounted coming
+            /// out, or a log-only overflow would leak budget forever.
+            ///
+            /// A decision made AFTER a log-only overflow must still be
+            /// downgraded to a Link fallback — the SAME pre-existing
+            /// `GraftTable::decide` fallback a span-triggered overflow
+            /// already relies on; this proves the log side's `overflowed`
+            /// flag feeds that same mechanism.
             #[test]
-            fn per_root_budget_counts_spans_and_logs_together() {
+            fn per_root_and_global_span_log_budgets() {
                 use opentelemetry::logs::{Logger as _, LoggerProvider as _};
                 use opentelemetry_sdk::logs::SdkLoggerProvider;
+
+                // Per-root span overflow degrades to link fallback and is counted.
+                {
+                    let t = test_table_with_limits(4, 1_000, 100, 100);
+                    let root = tid(1);
+                    assert!(t.start_root(root));
+                    t.decide(
+                        root,
+                        Decision::Remote { trace_id: tid(99), span_id: sid(99), flags: TraceFlags::SAMPLED },
+                    );
+                    let mut released = Vec::new();
+                    for i in 0..6 {
+                        released.extend(t.on_span_end(fake_span(root, sid(i + 1), sid(0))));
+                    }
+                    assert_eq!(t.drop_count(), 1, "exactly one overflow must be counted");
+                    assert!(released.len() >= 4, "the buffered items must be flushed, not lost");
+                    for s in &released {
+                        assert_eq!(
+                            s.span_context.trace_id(),
+                            root,
+                            "an overflowed root's children stay LOCAL, unmodified"
+                        );
+                    }
+                    let out = t.on_span_end(fake_root(root, sid(999)));
+                    assert!(out.iter().any(|s| !s.links.links.is_empty()), "overflow must downgrade Remote to LINK");
+                    assert_eq!(t.pending_root_count(), 0);
+                }
+
+                // Global item budget bounds memory across pending roots combined.
+                {
+                    let t = test_table_with_limits(1_000, 2, 100, 100);
+                    let (a, b) = (tid(1), tid(2));
+                    assert!(t.start_root(a), "the first root is tracked");
+                    assert!(t.start_root(b), "the second root is tracked");
+                    t.on_span_end(fake_span(a, sid(1), sid(0)));
+                    t.on_span_end(fake_span(b, sid(2), sid(0)));
+                    // The third buffered item crosses the global budget of 2,
+                    // even though NEITHER root's own (much larger) per-root
+                    // budget was reached.
+                    t.on_span_end(fake_span(a, sid(3), sid(0)));
+                    assert!(t.global_item_count() <= 2, "global item count must never exceed budget");
+                    assert!(t.drop_count() >= 1, "global-budget overflow must be counted");
+                }
 
                 let provider = SdkLoggerProvider::builder().build();
                 let logger = provider.logger("test");
                 let scope = InstrumentationScope::builder("test").build();
-                let t = test_table_with_limits(256, 10_000, 100, 100);
-                let root = tid(1);
-                assert!(t.start_root(root));
-                for i in 0..200u64 {
-                    let mut rec = logger.create_log_record();
-                    rec.set_trace_context(root, sid(i + 1), Some(TraceFlags::SAMPLED));
-                    let forwarded = t.on_log_emit(&mut rec, &scope);
-                    assert!(!forwarded, "harness: the decision is still Unknown, so every log must buffer");
+
+                // Per-root budget counts spans and logs together (200 logs + 60 spans > 256).
+                {
+                    let t = test_table_with_limits(256, 10_000, 100, 100);
+                    let root = tid(1);
+                    assert!(t.start_root(root));
+                    for i in 0..200u64 {
+                        let mut rec = logger.create_log_record();
+                        rec.set_trace_context(root, sid(i + 1), Some(TraceFlags::SAMPLED));
+                        assert!(!t.on_log_emit(&mut rec, &scope), "every log must buffer while Unknown");
+                    }
+                    assert_eq!(t.drop_count(), 0);
+                    // 60 more SPANS: 200 + 60 = 260, past the 256-item budget —
+                    // but a SPANS-ONLY count (an undercount) sees only 60 <= 256
+                    // and misses it entirely.
+                    for i in 0..60u64 {
+                        t.on_span_end(fake_span(root, sid(300 + i), sid(0)));
+                    }
+                    assert!(t.drop_count() >= 1, "200 logs + 60 spans must overflow 256-item per-root budget");
                 }
-                assert_eq!(t.drop_count(), 0, "harness: 200 logs alone must not overflow a 256-item root");
-                // 60 more SPANS: 200 + 60 = 260, past the 256-item budget —
-                // but a SPANS-ONLY count (the m2 bug) sees only 60 <= 256
-                // and misses it entirely.
-                for i in 0..60u64 {
-                    t.on_span_end(fake_span(root, sid(300 + i), sid(0)));
+
+                // Buffered logs alone overflow per-root budget, uncount global items, and downgrade later Remote to Link.
+                {
+                    let t = test_table_with_limits(4, 1_000, 100, 100);
+                    let root = tid(1);
+                    assert!(t.start_root(root));
+                    // The log side only ever buffers while the decision is
+                    // still `Unknown` (unchanged, pre-existing design) — so a
+                    // PURE log overflow happens with no decision made yet.
+                    let mut forwarded = 0usize;
+                    for _ in 0..6 {
+                        let mut rec = logger.create_log_record();
+                        rec.set_trace_context(root, sid(1), Some(TraceFlags::SAMPLED));
+                        if t.on_log_emit(&mut rec, &scope) {
+                            forwarded += 1;
+                        }
+                    }
+                    assert_eq!(t.drop_count(), 1);
+                    assert_eq!(forwarded, 1);
+                    assert_eq!(t.global_item_count(), 0, "global item counter must return to 0 after flush");
+                    t.decide(
+                        root,
+                        Decision::Remote { trace_id: tid(99), span_id: sid(99), flags: TraceFlags::SAMPLED },
+                    );
+                    let out = t.on_span_end(fake_root(root, sid(999)));
+                    assert!(
+                        out.iter().any(|s| !s.links.links.is_empty()),
+                        "log overflow downgrades later Remote to LINK"
+                    );
                 }
-                assert!(
-                    t.drop_count() >= 1,
-                    "m2: 200 buffered logs plus 60 more spans (260 total, past the 256-item budget) must \
-                     overflow when spans and logs are counted TOGETHER — a spans-only count would miss this"
-                );
             }
 
-            /// The concurrent-root budget: beyond it, a new root is simply
+            /// `root_count_budget_stops_tracking_new_roots`: The concurrent-root budget: beyond it, a new root is simply
             /// never tracked — its trace behaves exactly as it did before
             /// C.8 (no graft, no link, no `parent_source`).
+            ///
+            /// `sharded_roots_resolve_independently`: Sharding: many concurrently-pending roots, deliberately
+            /// chosen to land in different shards (`shard_for` keys on the
+            /// trace id's low byte), all resolve independently and
+            /// correctly — no cross-shard interference.
             #[test]
-            fn root_count_budget_stops_tracking_new_roots() {
-                let t = test_table_with_limits(10, 10_000, 2, 100);
-                assert!(t.start_root(tid(1)));
-                assert!(t.start_root(tid(2)));
-                assert!(!t.start_root(tid(3)), "a third concurrent root must be refused once the budget is full");
-                assert_eq!(t.pending_root_count(), 2);
+            fn root_count_budget_and_sharded_resolution() {
+                // Concurrent-root budget stops tracking new roots past max_roots.
+                {
+                    let t = test_table_with_limits(10, 10_000, 2, 100);
+                    assert!(t.start_root(tid(1)));
+                    assert!(t.start_root(tid(2)));
+                    assert!(!t.start_root(tid(3)), "third concurrent root refused");
+                    assert_eq!(t.pending_root_count(), 2);
+                }
+
+                // Sharded roots resolve independently across all shards.
+                {
+                    let t = test_table_with_limits(10, 10_000, 1_000, 100);
+                    let roots: Vec<TraceId> = (0..(SHARDS as u128 * 2)).map(tid).collect();
+                    for r in &roots {
+                        assert!(t.start_root(*r));
+                    }
+                    assert_eq!(t.pending_root_count(), roots.len());
+                    for (i, r) in roots.iter().enumerate() {
+                        if i % 2 == 0 {
+                            t.decide(
+                                *r,
+                                Decision::Remote {
+                                    trace_id: tid(9000 + i as u128),
+                                    span_id: sid(9000 + i as u64),
+                                    flags: TraceFlags::SAMPLED,
+                                },
+                            );
+                        }
+                    }
+                    for (i, r) in roots.iter().enumerate() {
+                        let root_span_id = sid(9990 + i as u64);
+                        let out = t.on_span_end(fake_root(*r, root_span_id));
+                        let root_span =
+                            out.iter().find(|s| s.span_context.span_id() == root_span_id).expect("root present");
+                        if i % 2 == 0 {
+                            assert_eq!(root_span.span_context.trace_id(), tid(9000 + i as u128));
+                            assert!(root_span.parent_span_is_remote);
+                        } else {
+                            assert_eq!(root_span.span_context.trace_id(), *r);
+                            assert!(!root_span.parent_span_is_remote);
+                        }
+                    }
+                    assert_eq!(t.pending_root_count(), 0);
+                }
             }
 
-            /// Age sweep: an age-sweep FLUSHES a root's
+            /// `age_sweep_flushes_a_root_that_never_ends_and_marks_it_overflowed`: Age sweep: an age-sweep FLUSHES a root's
             /// buffer whose `http.server` span never ends in time (a slow
             /// upload with no body timeout is the realistic case) —
             /// unmodified, never dropped — and downgrades a desired `Remote`
@@ -1906,198 +1973,77 @@ mod otlp {
             /// (now-overflowed) entry still present), but its CONCURRENT-ROOT
             /// budget slot is freed immediately, not held until the root
             /// actually ends — a root whose `http.server` never closes must
-            /// not hold that slot forever (review finding m5: "4,096 such
-            /// roots turn adoption off until the host restarts"). Superseded
-            /// round 1's assertion that the slot stayed held until the root
-            /// actually ended — that shape is exactly the m5 defect the
-            /// round-2 review found.
-            #[test]
-            fn age_sweep_flushes_a_root_that_never_ends_and_marks_it_overflowed() {
-                let t = test_table_with_limits(1_000, 1_000, 100, 100);
-                let root = tid(1);
-                assert!(t.start_root(root));
-                t.decide(root, Decision::Remote { trace_id: tid(99), span_id: sid(99), flags: TraceFlags::SAMPLED });
-                t.on_span_end(fake_span(root, sid(1), sid(0)));
-                assert_eq!(t.pending_root_count(), 1);
-                std::thread::sleep(Duration::from_millis(5));
-                let flushed_roots = t.sweep_aged(Duration::from_millis(1));
-                assert_eq!(flushed_roots, 1);
-                assert_eq!(
-                    t.pending_root_count(),
-                    0,
-                    "m5: an aged-out root must free its concurrent-root slot immediately, not hold it until \
-                     it actually ends"
-                );
-                assert!(t.drop_count() >= 1, "an age-sweep flush must be counted too");
-                let drained = t.drain_aged_span_flush();
-                assert_eq!(drained.len(), 1, "the buffered child span must be FLUSHED, not dropped");
-                assert_eq!(
-                    drained[0].span_context.trace_id(),
-                    root,
-                    "flushed UNMODIFIED — still under the LOCAL trace id, never rewritten"
-                );
-                // The root itself finally ends, very late: it must still
-                // get the link fallback, never nothing, and must NOT
-                // double-free the slot it already gave up above.
-                let out = t.on_span_end(fake_root(root, sid(999)));
-                assert!(
-                    out.iter().any(|s| !s.links.links.is_empty()),
-                    "the aged-out root's eventual end must still carry the link fallback, not export with \
-                     no parent, no link and no parent_source at all"
-                );
-                assert_eq!(
-                    t.pending_root_count(),
-                    0,
-                    "the slot was already freed at age-out; the root's eventual real end must not \
-                     decrement it a second time"
-                );
-            }
-
-            /// m5's whole point: freeing the slot at age-out (not at the
+            /// not hold that slot forever (4,096 such roots would turn adoption off until the host restarts). An assertion
+            /// that the slot stays held until the root actually ends would pin exactly that defect.
+            ///
+            /// `age_sweep_freeing_the_slot_lets_a_new_root_start`: The point: freeing the slot at age-out (not at the
             /// root's eventual real end, which may never come) lets a NEW
             /// root actually start once the concurrent-root budget would
             /// otherwise be full.
-            #[test]
-            fn age_sweep_freeing_the_slot_lets_a_new_root_start() {
-                let t = test_table_with_limits(1_000, 1_000, 1, 100);
-                let stuck = tid(1);
-                assert!(t.start_root(stuck), "the only slot must be free at the start");
-                let fresh = tid(2);
-                assert!(
-                    !t.start_root(fresh),
-                    "harness: with max_roots=1 a second root must be refused while the first is still live"
-                );
-                std::thread::sleep(Duration::from_millis(5));
-                t.sweep_aged(Duration::from_millis(1));
-                assert!(
-                    t.start_root(fresh),
-                    "m5: once the stuck root ages out its slot must be free for a NEW root to take"
-                );
-                assert_eq!(t.pending_root_count(), 1);
-            }
-
-            /// A [`link_waiters`] entry — a span parked because
+            ///
+            /// `link_waiters_entry_is_evicted_by_the_same_age_rule_when_its_kickoff_never_finalizes`: A [`link_waiters`] entry — a span parked because
             /// its link target trace was still pending — is evicted by the
             /// SAME age rule when that target never finalizes, and its
             /// parked span is flushed (never silently lost) exactly like an
             /// aged-out root's buffer.
+            ///
+            /// `age_sweep_flushes_a_root_that_never_ends_and_marks_it_overflowed`: The root itself finally ends, very late: it must still
+            /// get the link fallback, never nothing, and must NOT
+            /// double-free the slot it already gave up above.
             #[test]
-            fn link_waiters_entry_is_evicted_by_the_same_age_rule_when_its_kickoff_never_finalizes() {
-                let t = test_table_with_limits(1_000, 1_000, 100, 100);
-                let kickoff = tid(1);
-                assert!(t.start_root(kickoff));
-                let continuation_root = tid(2);
-                let mut parked = fake_root(continuation_root, sid(1));
-                parked.links.links.push(Link::new(
-                    SpanContext::new(kickoff, sid(2), TraceFlags::SAMPLED, false, TraceState::default()),
-                    Vec::new(),
-                    0,
-                ));
-                let out = t.on_span_end(parked);
-                assert!(out.is_empty(), "a span linking to a STILL-PENDING trace must be parked, not forwarded");
-                std::thread::sleep(Duration::from_millis(5));
-                t.sweep_aged(Duration::from_millis(1));
-                let drained = t.drain_aged_span_flush();
-                assert!(
-                    drained.iter().any(|s| s.span_context.trace_id() == continuation_root),
-                    "a link_waiters entry whose kickoff never finalizes must be evicted (flushed, not lost) \
-                     by the same age rule; drained: {:?}",
-                    drained.iter().map(|s| s.span_context.trace_id()).collect::<Vec<_>>()
-                );
-            }
+            fn age_sweep_flushes_roots_frees_slots_and_evicts_link_waiters() {
+                // Age sweep flushes never-ending root unmodified, frees its slot, and preserves link fallback at eventual end.
+                {
+                    let t = test_table_with_limits(1_000, 1_000, 100, 100);
+                    let root = tid(1);
+                    assert!(t.start_root(root));
+                    t.decide(
+                        root,
+                        Decision::Remote { trace_id: tid(99), span_id: sid(99), flags: TraceFlags::SAMPLED },
+                    );
+                    t.on_span_end(fake_span(root, sid(1), sid(0)));
+                    assert_eq!(t.pending_root_count(), 1);
+                    std::thread::sleep(Duration::from_millis(5));
+                    assert_eq!(t.sweep_aged(Duration::from_millis(1)), 1);
+                    assert_eq!(t.pending_root_count(), 0, "aged-out root frees concurrent-root slot immediately");
+                    assert!(t.drop_count() >= 1);
+                    let drained = t.drain_aged_span_flush();
+                    assert_eq!(drained.len(), 1);
+                    assert_eq!(drained[0].span_context.trace_id(), root);
+                    let out = t.on_span_end(fake_root(root, sid(999)));
+                    assert!(out.iter().any(|s| !s.links.links.is_empty()));
+                    assert_eq!(t.pending_root_count(), 0, "must not double-free slot");
+                }
 
-            /// A buffered LOG record counts against the SAME
-            /// per-root/global item budgets a buffered SPAN does (the
-            /// ADR's "256 spans+logs") — overflowing via logs alone
-            /// degrades to an unmodified flush plus a link fallback, and is
-            /// counted, exactly like the span side.
-            #[test]
-            fn buffered_logs_count_against_the_per_root_budget_and_overflow_the_same_way() {
-                use opentelemetry::logs::{Logger as _, LoggerProvider as _};
-                use opentelemetry_sdk::logs::SdkLoggerProvider;
+                // Freeing the slot at age-out lets a new root start with max_roots=1.
+                {
+                    let t = test_table_with_limits(1_000, 1_000, 1, 100);
+                    assert!(t.start_root(tid(1)));
+                    assert!(!t.start_root(tid(2)));
+                    std::thread::sleep(Duration::from_millis(5));
+                    t.sweep_aged(Duration::from_millis(1));
+                    assert!(t.start_root(tid(2)));
+                    assert_eq!(t.pending_root_count(), 1);
+                }
 
-                let provider = SdkLoggerProvider::builder().build();
-                let logger = provider.logger("test");
-                let scope = InstrumentationScope::builder("test").build();
-                let t = test_table_with_limits(4, 1_000, 100, 100);
-                let root = tid(1);
-                assert!(t.start_root(root));
-                // The log side only ever buffers while the decision is
-                // still `Unknown` (unchanged, pre-existing design) — so a
-                // PURE log overflow happens with no decision made yet.
-                let mut forwarded = 0usize;
-                for _ in 0..6 {
-                    let mut rec = logger.create_log_record();
-                    rec.set_trace_context(root, sid(1), Some(TraceFlags::SAMPLED));
-                    if t.on_log_emit(&mut rec, &scope) {
-                        forwarded += 1;
-                    }
+                // link_waiters entry is evicted and flushed by the same age rule.
+                {
+                    let t = test_table_with_limits(1_000, 1_000, 100, 100);
+                    let kickoff = tid(1);
+                    assert!(t.start_root(kickoff));
+                    let continuation_root = tid(2);
+                    let mut parked = fake_root(continuation_root, sid(1));
+                    parked.links.links.push(Link::new(
+                        SpanContext::new(kickoff, sid(2), TraceFlags::SAMPLED, false, TraceState::default()),
+                        Vec::new(),
+                        0,
+                    ));
+                    assert!(t.on_span_end(parked).is_empty());
+                    std::thread::sleep(Duration::from_millis(5));
+                    t.sweep_aged(Duration::from_millis(1));
+                    let drained = t.drain_aged_span_flush();
+                    assert!(drained.iter().any(|s| s.span_context.trace_id() == continuation_root));
                 }
-                assert_eq!(t.drop_count(), 1, "exactly one overflow must be counted");
-                assert_eq!(
-                    forwarded, 1,
-                    "the first 5 records are buffered-then-flushed-via-sink (never returned to the caller); \
-                     only the 6th, arriving AFTER `overflowed` was set, is forwarded directly"
-                );
-                // m6: the global budget counter must
-                // return to its starting value — every buffered-then-flushed
-                // record was counted going in and must be uncounted coming
-                // out, or a log-only overflow would leak budget forever.
-                assert_eq!(
-                    t.global_item_count(),
-                    0,
-                    "the global item counter must return to 0 once the overflowed root's buffer is flushed"
-                );
-                // A decision made AFTER a log-only overflow must still be
-                // downgraded to a Link fallback — the SAME pre-existing
-                // `GraftTable::decide` fallback a span-triggered overflow
-                // already relies on; this proves the log side's `overflowed`
-                // flag feeds that same mechanism.
-                t.decide(root, Decision::Remote { trace_id: tid(99), span_id: sid(99), flags: TraceFlags::SAMPLED });
-                let out = t.on_span_end(fake_root(root, sid(999)));
-                assert!(
-                    out.iter().any(|s| !s.links.links.is_empty()),
-                    "a log-triggered overflow must downgrade a LATER-decided Remote grant to a LINK \
-                     fallback too"
-                );
-            }
-
-            /// Sharding: many concurrently-pending roots, deliberately
-            /// chosen to land in different shards (`shard_for` keys on the
-            /// trace id's low byte), all resolve independently and
-            /// correctly — no cross-shard interference.
-            #[test]
-            fn sharded_roots_resolve_independently() {
-                let t = test_table_with_limits(10, 10_000, 1_000, 100);
-                let roots: Vec<TraceId> = (0..(SHARDS as u128 * 2)).map(tid).collect();
-                for r in &roots {
-                    assert!(t.start_root(*r));
-                }
-                assert_eq!(t.pending_root_count(), roots.len());
-                for (i, r) in roots.iter().enumerate() {
-                    if i % 2 == 0 {
-                        t.decide(
-                            *r,
-                            Decision::Remote { trace_id: tid(9000 + i as u128), span_id: sid(9000 + i as u64), flags: TraceFlags::SAMPLED },
-                        );
-                    }
-                }
-                for (i, r) in roots.iter().enumerate() {
-                    let root_span_id = sid(9990 + i as u64);
-                    let out = t.on_span_end(fake_root(*r, root_span_id));
-                    let root_span = out
-                        .iter()
-                        .find(|s| s.span_context.span_id() == root_span_id)
-                        .expect("root present");
-                    if i % 2 == 0 {
-                        assert_eq!(root_span.span_context.trace_id(), tid(9000 + i as u128));
-                        assert!(root_span.parent_span_is_remote);
-                    } else {
-                        assert_eq!(root_span.span_context.trace_id(), *r);
-                        assert!(!root_span.parent_span_is_remote);
-                    }
-                }
-                assert_eq!(t.pending_root_count(), 0);
             }
         }
 
@@ -2158,7 +2104,12 @@ mod otlp {
         /// still be downgraded LATER, after this line is written, by a
         /// post-decision overflow in `on_span_end`/`on_log_emit` — this
         /// function never claims otherwise.
-        fn correlation_text(local: TraceId, remote: TraceId, outcome: Option<Decision>, reason: Option<OverflowReason>) -> String {
+        fn correlation_text(
+            local: TraceId,
+            remote: TraceId,
+            outcome: Option<Decision>,
+            reason: Option<OverflowReason>,
+        ) -> String {
             match outcome {
                 Some(Decision::Remote { .. }) => format!(
                     "trace {local} granted adoption under inbound trace {remote} (export falls back to a \
@@ -2199,27 +2150,16 @@ mod otlp {
             const R: u128 = 2;
 
             #[test]
-            fn remote_says_granted_adoption_never_adopted() {
+            fn correlation_text_matrix() {
                 let msg = correlation_text(
                     tid(L),
                     tid(R),
                     Some(Decision::Remote { trace_id: tid(R), span_id: sid(1), flags: TraceFlags::SAMPLED }),
                     None,
                 );
-                assert!(
-                    msg.contains("granted adoption"),
-                    "a fresh Remote grant must say adoption was GRANTED (the auth-time decision), not that \
-                     it already exported that way; got {msg:?}"
-                );
-                assert!(!msg.contains("adopted"), "must never claim the export already happened; got {msg:?}");
-                assert!(
-                    msg.contains("falls back to a link") && msg.contains("overflows"),
-                    "must name the later downgrade condition; got {msg:?}"
-                );
-            }
+                assert!(msg.contains("granted adoption") && !msg.contains("adopted"), "remote: {msg:?}");
+                assert!(msg.contains("falls back to a link") && msg.contains("overflows"), "remote: {msg:?}");
 
-            #[test]
-            fn link_with_no_reason_or_budget_reason_blames_the_budget() {
                 for reason in [None, Some(OverflowReason::Budget)] {
                     let msg = correlation_text(
                         tid(L),
@@ -2228,38 +2168,31 @@ mod otlp {
                         reason,
                     );
                     assert!(
-                        msg.contains("not adopted") && msg.contains("per-root/global budget"),
-                        "reason={reason:?}: must blame the budget, not age; got {msg:?}"
+                        msg.contains("not adopted")
+                            && msg.contains("per-root/global budget")
+                            && !msg.contains("aged out"),
+                        "reason={reason:?}: {msg:?}"
                     );
-                    assert!(!msg.contains("aged out"), "reason={reason:?}: must not blame age; got {msg:?}");
                 }
-            }
 
-            #[test]
-            fn link_with_aged_reason_blames_age_not_budget() {
-                let msg = correlation_text(
+                let aged = correlation_text(
                     tid(L),
                     tid(R),
                     Some(Decision::Link { trace_id: tid(R), span_id: sid(1), flags: TraceFlags::SAMPLED }),
                     Some(OverflowReason::Aged),
                 );
                 assert!(
-                    msg.contains("not adopted") && msg.contains("aged out"),
-                    "an age-out downgrade must blame AGE; got {msg:?}"
+                    aged.contains("not adopted")
+                        && aged.contains("aged out")
+                        && aged.contains(&ROOT_MAX_AGE.as_secs().to_string())
+                        && !aged.contains("budget"),
+                    "aged: {aged:?}"
                 );
-                assert!(
-                    msg.contains(&ROOT_MAX_AGE.as_secs().to_string()),
-                    "must name the actual age bound, not a hand-typed number; got {msg:?}"
-                );
-                assert!(!msg.contains("budget"), "must not also blame the budget; got {msg:?}");
-            }
 
-            #[test]
-            fn untracked_says_not_grafted() {
-                let msg = correlation_text(tid(L), tid(R), None, None);
+                let untracked = correlation_text(tid(L), tid(R), None, None);
                 assert!(
-                    msg.contains("not grafted") && msg.contains("not tracked"),
-                    "an untracked root (never started, or already ended) must say so; got {msg:?}"
+                    untracked.contains("not grafted") && untracked.contains("not tracked"),
+                    "untracked: {untracked:?}"
                 );
             }
         }
@@ -2451,88 +2384,82 @@ mod otlp {
         mod route_subject_ext_tests {
             use super::*;
 
-            #[test]
-            fn continuation_root_inherits_the_kickoffs_route_subject_ext() {
-                let registry = tracing_subscriber::registry();
-                tracing::subscriber::with_default(registry, || {
-                    let kickoff = tracing::info_span!("fake_kickoff");
-                    let _entered = kickoff.enter();
-                    set_route_subject_ext(
-                        &tracing::Span::current(),
-                        RouteSubjectExt {
-                            http_route: Some("/v1/{*path}".to_string()),
-                            verb_route: Some("c8pinten/a:spin".to_string()),
-                            enduser_id: Some("subject-x".to_string()),
-                            auth_actor: Some("actor-x".to_string()),
-                            auth_grant_id: Some("grant-x".to_string()),
-                        },
-                    );
-                    let cont = new_async_root_linked_to_kickoff();
-                    let got = route_subject_ext_of(&cont)
-                        .expect("the continuation's new root must carry a copied RouteSubjectExt");
-                    assert_eq!(got.http_route.as_deref(), Some("/v1/{*path}"));
-                    assert_eq!(got.verb_route.as_deref(), Some("c8pinten/a:spin"));
-                    assert_eq!(got.enduser_id.as_deref(), Some("subject-x"));
-                    // ADR-0109 D9: the delegated actor and grant id are carried too.
-                    assert_eq!(got.auth_actor.as_deref(), Some("actor-x"));
-                    assert_eq!(got.auth_grant_id.as_deref(), Some("grant-x"));
-                });
-            }
-
-            /// The merge walks ancestors nearest-first and never overwrites
+            /// `the_walk_reaches_a_field_set_on_an_ancestor_further_up`: The merge walks ancestors nearest-first and never overwrites
             /// a field already found — mirroring `on_event`'s own rule —
             /// so a `verb_route` set on a CHILD of the kickoff (the shape
             /// `on_new_span` actually uses: `restact.invoke`, a descendant
             /// of `http.server`) is still found by the walk that seeds the
             /// continuation.
-            #[test]
-            fn the_walk_reaches_a_field_set_on_an_ancestor_further_up() {
-                let registry = tracing_subscriber::registry();
-                tracing::subscriber::with_default(registry, || {
-                    let root = tracing::info_span!("fake_http_server");
-                    let _r = root.enter();
-                    set_route_subject_ext(
-                        &tracing::Span::current(),
-                        RouteSubjectExt { http_route: Some("/v1/{*path}".to_string()), ..Default::default() },
-                    );
-                    let child = tracing::info_span!("fake_invoke");
-                    let _c = child.enter();
-                    set_route_subject_ext(
-                        &tracing::Span::current(),
-                        RouteSubjectExt { verb_route: Some("c8pinten/a:spin".to_string()), ..Default::default() },
-                    );
-                    let cont = new_async_root_linked_to_kickoff();
-                    let got = route_subject_ext_of(&cont)
-                        .expect("the continuation's new root must carry a copied RouteSubjectExt");
-                    assert_eq!(got.http_route.as_deref(), Some("/v1/{*path}"));
-                    assert_eq!(got.verb_route.as_deref(), Some("c8pinten/a:spin"));
-                });
-            }
-
-            /// Fix round 2 (m1): calling
+            ///
+            /// `setting_it_twice_on_the_same_span_replaces_rather_than_panics`: calling
             /// `set_route_subject_ext` twice on the SAME span must not
-            /// panic (the raw `ExtensionsMut::insert` it used to call does,
+            /// panic (the raw `ExtensionsMut::insert` does,
             /// once the type is already present) — the second call replaces
             /// the first's value entirely.
             #[test]
-            fn setting_it_twice_on_the_same_span_replaces_rather_than_panics() {
+            fn route_subject_ext_inheritance_walk_and_overwrite() {
                 let registry = tracing_subscriber::registry();
                 tracing::subscriber::with_default(registry, || {
-                    let span = tracing::info_span!("fake_span");
-                    set_route_subject_ext(
-                        &span,
-                        RouteSubjectExt { http_route: Some("/v1/first".to_string()), ..Default::default() },
-                    );
-                    set_route_subject_ext(
-                        &span,
-                        RouteSubjectExt { http_route: Some("/v1/second".to_string()), ..Default::default() },
-                    );
-                    let got = route_subject_ext_of(&span).expect("the second call must still leave a value");
-                    assert_eq!(
-                        got.http_route.as_deref(),
-                        Some("/v1/second"),
-                        "the second call must replace the first's value, not panic or be ignored"
-                    );
+                    // Direct inheritance including delegated actor and grant id.
+                    {
+                        let kickoff = tracing::info_span!("fake_kickoff");
+                        let _entered = kickoff.enter();
+                        set_route_subject_ext(
+                            &tracing::Span::current(),
+                            RouteSubjectExt {
+                                http_route: Some("/act/{*path}".to_string()),
+                                verb_route: Some("c8pinten/a:spin".to_string()),
+                                enduser_id: Some("subject-x".to_string()),
+                                auth_actor: Some("actor-x".to_string()),
+                                auth_grant_id: Some("grant-x".to_string()),
+                            },
+                        );
+                        let cont = new_async_root_linked_to_kickoff();
+                        let got = route_subject_ext_of(&cont).expect("copied RouteSubjectExt");
+                        assert_eq!(got.http_route.as_deref(), Some("/act/{*path}"));
+                        assert_eq!(got.verb_route.as_deref(), Some("c8pinten/a:spin"));
+                        assert_eq!(got.enduser_id.as_deref(), Some("subject-x"));
+                        // ADR-0109 D9: the delegated actor and grant id are carried too.
+                        assert_eq!(got.auth_actor.as_deref(), Some("actor-x"));
+                        assert_eq!(got.auth_grant_id.as_deref(), Some("grant-x"));
+                    }
+
+                    // Ancestor walk merges fields across parent and child spans.
+                    {
+                        let root = tracing::info_span!("fake_http_server");
+                        let _r = root.enter();
+                        set_route_subject_ext(
+                            &tracing::Span::current(),
+                            RouteSubjectExt { http_route: Some("/act/{*path}".to_string()), ..Default::default() },
+                        );
+                        let child = tracing::info_span!("fake_invoke");
+                        let _c = child.enter();
+                        set_route_subject_ext(
+                            &tracing::Span::current(),
+                            RouteSubjectExt { verb_route: Some("c8pinten/a:spin".to_string()), ..Default::default() },
+                        );
+                        let cont = new_async_root_linked_to_kickoff();
+                        let got = route_subject_ext_of(&cont).expect("merged RouteSubjectExt");
+                        assert_eq!(got.http_route.as_deref(), Some("/act/{*path}"));
+                        assert_eq!(got.verb_route.as_deref(), Some("c8pinten/a:spin"));
+                    }
+
+                    // Setting twice on the same span replaces rather than panics.
+                    {
+                        let span = tracing::info_span!("fake_span");
+                        set_route_subject_ext(
+                            &span,
+                            RouteSubjectExt { http_route: Some("/act/first".to_string()), ..Default::default() },
+                        );
+                        set_route_subject_ext(
+                            &span,
+                            RouteSubjectExt { http_route: Some("/act/second".to_string()), ..Default::default() },
+                        );
+                        assert_eq!(
+                            route_subject_ext_of(&span).expect("value").http_route.as_deref(),
+                            Some("/act/second")
+                        );
+                    }
                 });
             }
         }
@@ -2569,9 +2496,8 @@ mod otlp {
                 attributes: &[KeyValue],
                 links: &[Link],
             ) -> SamplingResult {
-                let local_sampled_link = links
-                    .iter()
-                    .any(|l| !l.span_context.is_remote() && l.span_context.is_sampled());
+                let local_sampled_link =
+                    links.iter().any(|l| !l.span_context.is_remote() && l.span_context.is_sampled());
                 if local_sampled_link {
                     return SamplingResult {
                         decision: SamplingDecision::RecordAndSample,
@@ -2638,29 +2564,21 @@ mod otlp {
             use super::*;
 
             #[test]
-            fn traceidratio_with_arg_unset_defaults_to_1() {
-                assert_eq!(parse_sampler_arg_from(None).unwrap(), 1.0);
+            fn sampler_arg_and_resolution_cases() {
+                for raw in [None, Some(""), Some("   ")] {
+                    assert_eq!(parse_sampler_arg_from(raw).unwrap(), 1.0, "parse_sampler_arg_from({raw:?})");
+                }
                 let (sampler, ratio) = resolve_sampler_from(Some("traceidratio"), None).unwrap();
                 assert_eq!(ratio, 1.0);
                 assert!(matches!(sampler, Sampler::TraceIdRatioBased(r) if r == 1.0));
-            }
+                assert_eq!(resolve_sampler_from(Some("traceidratio"), Some("")).unwrap().1, 1.0);
 
-            #[test]
-            fn arg_is_ignored_for_always_on_and_always_off() {
                 let (sampler, ratio) = resolve_sampler_from(Some("always_on"), Some("not-a-number")).unwrap();
                 assert!(matches!(sampler, Sampler::AlwaysOn));
                 assert_eq!(ratio, 1.0);
                 let (sampler, ratio) = resolve_sampler_from(Some("always_off"), Some("2.5")).unwrap();
                 assert!(matches!(sampler, Sampler::AlwaysOff));
                 assert_eq!(ratio, 0.0);
-            }
-
-            #[test]
-            fn an_empty_arg_counts_as_unset() {
-                assert_eq!(parse_sampler_arg_from(Some("")).unwrap(), 1.0);
-                assert_eq!(parse_sampler_arg_from(Some("   ")).unwrap(), 1.0);
-                let (_, ratio) = resolve_sampler_from(Some("traceidratio"), Some("")).unwrap();
-                assert_eq!(ratio, 1.0);
             }
         }
 
@@ -2773,10 +2691,7 @@ mod otlp {
         /// stderr correlation.
         pub(crate) fn worker_tracer() -> SdkTracer {
             use opentelemetry::trace::TracerProvider as _;
-            SdkTracerProvider::builder()
-                .with_sampler(Sampler::AlwaysOn)
-                .build()
-                .tracer("restactd")
+            SdkTracerProvider::builder().with_sampler(Sampler::AlwaysOn).build().tracer("restactd")
         }
 
         /// The `TRACEPARENT` a `RESTACT_WORKER` child inherited, parsed
@@ -2918,8 +2833,7 @@ mod otlp {
     where
         S: Subscriber + for<'a> LookupSpan<'a>,
     {
-        let spans_only =
-            tracing_subscriber::filter::filter_fn(|meta: &tracing::Metadata<'_>| meta.is_span());
+        let spans_only = tracing_subscriber::filter::filter_fn(|meta: &tracing::Metadata<'_>| meta.is_span());
         tracing_opentelemetry::layer()
             .with_tracer(tracer)
             .with_location(false)
@@ -2945,10 +2859,7 @@ mod otlp {
     /// signal path is appended HERE to the generic base URL, as a path
     /// segment (no `//`, a base path kept); a per-signal variable is used
     /// verbatim. Returns the endpoint and the variable it came from.
-    fn signal_endpoint(
-        per_signal_var: &'static str,
-        path: &str,
-    ) -> Option<(String, &'static str)> {
+    fn signal_endpoint(per_signal_var: &'static str, path: &str) -> Option<(String, &'static str)> {
         if let Some(v) = super::env_nonempty(per_signal_var) {
             return Some((v.trim().to_string(), per_signal_var));
         }
@@ -2971,6 +2882,8 @@ mod otlp {
     /// no CA trust store (PR #161 review B1); any `https` hop such as a redirect then
     /// fails closed. There is no skip-verify.
     fn exporter_rustls(https: bool) -> Result<rustls::ClientConfig, ()> {
+        // ring stays the provider (ADR-0133 decision 3); rustls 0.23.48 deprecates it for lacking post-quantum key exchange (restactd#1993).
+        #[allow(deprecated)]
         let provider = std::sync::Arc::new(rustls::crypto::ring::default_provider());
         let builder = rustls::ClientConfig::builder_with_provider(provider)
             .with_safe_default_protocol_versions()
@@ -3207,10 +3120,8 @@ mod otlp {
                     // (never re-stamped once already flushed, so a record
                     // made before the decision stays local — C.8a's own
                     // constraint).
-                    let graft_log_processor = graft::GraftLogProcessor::new(
-                        BatchLogProcessor::builder(exporter).build(),
-                        &resource,
-                    );
+                    let graft_log_processor =
+                        graft::GraftLogProcessor::new(BatchLogProcessor::builder(exporter).build(), &resource);
                     let provider = SdkLoggerProvider::builder()
                         .with_log_processor(graft_log_processor)
                         .with_resource(resource)
@@ -3251,26 +3162,17 @@ mod otlp {
                 "telemetry: otlp {} {signals} sampler={ratio:?} enduser=raw export={export}",
                 redact_url(shown)
             );
-            Ok(Self {
-                tracer_provider,
-                meter_provider,
-                log_provider,
-                boot_line,
-            })
+            Ok(Self { tracer_provider, meter_provider, log_provider, boot_line })
         }
 
         pub(super) fn tracer(&self) -> Option<SdkTracer> {
-            self.tracer_provider
-                .as_ref()
-                .map(|p| p.tracer("restactd"))
+            self.tracer_provider.as_ref().map(|p| p.tracer("restactd"))
         }
 
         /// ADR-0100 D6: the `SdkLogger` [`log_layer`] emits
         /// through — one per process, mirroring [`Self::tracer`]'s pattern.
         pub(super) fn logger(&self) -> Option<SdkLogger> {
-            self.log_provider
-                .as_ref()
-                .map(|p| p.logger("restactd"))
+            self.log_provider.as_ref().map(|p| p.logger("restactd"))
         }
 
         pub(super) fn boot_line(&self) -> &str {
@@ -3430,24 +3332,18 @@ mod otlp {
     }
 
     /// The nearest ancestor of `span` (self included) named `http.server` —
-    /// the request-root span shape the access log's `enduser.id` must
-    /// survive onto once its own `restact.auth` span has closed (§6-6: "the
-    /// extension must carry it onto the request span when auth records
-    /// it"). `restact.auth` is minted only on the `/v1/{*path}` dispatch
-    /// path and by `upload_module`, both of which nest under `http.server` —
-    /// review C.7b m-2: this no longer also matches
-    /// `restact.mcp.call_tool`, because `restact.auth` is never minted
-    /// under it (MCP authenticates directly on the call-tool span itself),
-    /// so that branch never matched anything; see the `on_record` comment
-    /// below for the full scope note (carried to C.8).
+    /// the request-root span the access log's `enduser.id`, actor and grant id
+    /// must survive onto once their `restact.auth` span has closed (§6-6: "the
+    /// extension must carry it onto the request span when auth records it").
+    /// `restact.auth` nests under it on every path, a facet tool call included
+    /// (`restact.mcp.call_tool` is a child of `http.server` too).
     fn find_request_root<'a, S>(
         span: &tracing_subscriber::registry::SpanRef<'a, S>,
     ) -> Option<tracing_subscriber::registry::SpanRef<'a, S>>
     where
         S: for<'lt> LookupSpan<'lt>,
     {
-        span.scope()
-            .find(|s| s.metadata().target() == FACADE_TARGET && s.metadata().name() == facade::SPAN_HTTP_SERVER)
+        span.scope().find(|s| s.metadata().target() == FACADE_TARGET && s.metadata().name() == facade::SPAN_HTTP_SERVER)
     }
 
     /// `tracing::Level` → OTel `Severity`, the base value of each range
@@ -3499,12 +3395,7 @@ mod otlp {
     where
         S: Subscriber + for<'lt> LookupSpan<'lt>,
     {
-        fn on_new_span(
-            &self,
-            attrs: &tracing::span::Attributes<'_>,
-            id: &tracing::span::Id,
-            ctx: LayerContext<'_, S>,
-        ) {
+        fn on_new_span(&self, attrs: &tracing::span::Attributes<'_>, id: &tracing::span::Id, ctx: LayerContext<'_, S>) {
             // `restact.verb.route` is set ONLY at `invoke_span` creation
             // (never re-recorded afterward), so it is captured here, from
             // the span's OWN creation attributes, and stored on ITS OWN
@@ -3523,19 +3414,11 @@ mod otlp {
             if let Some(rs) = ext.get_mut::<RouteSubjectExt>() {
                 rs.verb_route = Some(value);
             } else {
-                ext.insert(RouteSubjectExt {
-                    verb_route: Some(value),
-                    ..Default::default()
-                });
+                ext.insert(RouteSubjectExt { verb_route: Some(value), ..Default::default() });
             }
         }
 
-        fn on_record(
-            &self,
-            id: &tracing::span::Id,
-            values: &tracing::span::Record<'_>,
-            ctx: LayerContext<'_, S>,
-        ) {
+        fn on_record(&self, id: &tracing::span::Id, values: &tracing::span::Record<'_>, ctx: LayerContext<'_, S>) {
             let Some(span) = ctx.span(id) else { return };
             // Facade-minted spans only (see `on_new_span`'s matching gate) —
             // a non-facade span sharing one of these NAMES (impossible today,
@@ -3557,10 +3440,7 @@ mod otlp {
                     if let Some(rs) = ext.get_mut::<RouteSubjectExt>() {
                         rs.http_route = Some(value);
                     } else {
-                        ext.insert(RouteSubjectExt {
-                            http_route: Some(value),
-                            ..Default::default()
-                        });
+                        ext.insert(RouteSubjectExt { http_route: Some(value), ..Default::default() });
                     }
                 }
             }
@@ -3569,25 +3449,6 @@ mod otlp {
             // closes before the access-log event fires), carried onto the
             // nearest request-root ancestor (self included) so it outlives
             // the span that first recorded it (§6-6).
-            //
-            // Review C.7b m-2 (2026-09-25): this used to also match
-            // `SPAN_HTTP_SERVER` and `SPAN_MCP_CALL_TOOL`, for
-            // `record_auth_success`'s other two "current span" shapes — the
-            // router-wide ambient `http.server` case (a static/custom route
-            // with no dedicated `restact.auth` span) and the MCP transport
-            // (which authenticates directly on `restact.mcp.call_tool`,
-            // again with no dedicated `restact.auth` span). Both arms were
-            // DEAD: neither `http_server_span` nor `mcp_call_tool_span`
-            // (facade.rs) declares an `ENDUSER_ID` field, so
-            // `record_auth_success`'s `span.record(ENDUSER_ID, ..)` on
-            // either is a documented no-op (facade.rs's own comment on that
-            // function), and this hook's `NamedFieldVisitor` never saw a
-            // value from them. Removed rather than fixed here: an MCP tool
-            // call or a static/custom route's access-log records carry no
-            // `enduser.id` in this change. C.8, which owns those
-            // authenticate call sites, carries the fix (declare the field
-            // on those spans, or hoist auth through a dedicated
-            // `restact.auth` span the way `upload_module` already was).
             if name == facade::SPAN_AUTH {
                 let mut v = NamedFieldVisitor::new(facade::ENDUSER_ID);
                 values.record(&mut v);
@@ -3597,10 +3458,7 @@ mod otlp {
                         if let Some(rs) = ext.get_mut::<RouteSubjectExt>() {
                             rs.enduser_id = Some(value);
                         } else {
-                            ext.insert(RouteSubjectExt {
-                                enduser_id: Some(value),
-                                ..Default::default()
-                            });
+                            ext.insert(RouteSubjectExt { enduser_id: Some(value), ..Default::default() });
                         }
                     }
                 }
@@ -3626,28 +3484,6 @@ mod otlp {
                                 rs.auth_grant_id = grant.value;
                             }
                         }
-                    }
-                }
-            }
-
-            // ADR-0100 D4: MCP authenticates
-            // DIRECTLY under `restact.mcp.call_tool` (no dedicated
-            // `restact.auth` child to carry FROM), so `record_auth_success`'s
-            // `enduser.id` lands on THIS span itself — recorded onto its OWN
-            // extension (never an ancestor walk; this span already outlives
-            // every log event inside the tool call).
-            if name == facade::SPAN_MCP_CALL_TOOL {
-                let mut v = NamedFieldVisitor::new(facade::ENDUSER_ID);
-                values.record(&mut v);
-                if let Some(value) = v.value {
-                    let mut ext = span.extensions_mut();
-                    if let Some(rs) = ext.get_mut::<RouteSubjectExt>() {
-                        rs.enduser_id = Some(value);
-                    } else {
-                        ext.insert(RouteSubjectExt {
-                            enduser_id: Some(value),
-                            ..Default::default()
-                        });
                     }
                 }
             }
@@ -3826,20 +3662,20 @@ pub mod metrics_probe {
 
     fn flatten(metrics: &ResourceMetrics) -> Vec<Point> {
         fn attrs<'a>(it: impl Iterator<Item = &'a KeyValue>) -> BTreeMap<String, String> {
-            it.map(|kv| (kv.key.as_str().to_string(), kv.value.as_str().into_owned()))
-                .collect()
+            it.map(|kv| (kv.key.as_str().to_string(), kv.value.as_str().into_owned())).collect()
         }
         fn points<T: AsF64>(name: &str, unit: &str, data: &MetricData<T>, out: &mut Vec<Point>) {
-            let mut push = |a: BTreeMap<String, String>, bounds: Vec<f64>, bucket_counts: Vec<u64>, value: Option<f64>| {
-                out.push(Point {
-                    instrument: name.to_string(),
-                    attrs: a,
-                    unit: unit.to_string(),
-                    bounds,
-                    bucket_counts,
-                    value,
-                });
-            };
+            let mut push =
+                |a: BTreeMap<String, String>, bounds: Vec<f64>, bucket_counts: Vec<u64>, value: Option<f64>| {
+                    out.push(Point {
+                        instrument: name.to_string(),
+                        attrs: a,
+                        unit: unit.to_string(),
+                        bounds,
+                        bucket_counts,
+                        value,
+                    });
+                };
             match data {
                 MetricData::Histogram(h) => h.data_points().for_each(|p| {
                     push(attrs(p.attributes()), p.bounds().collect(), p.bucket_counts().collect(), None);
@@ -3851,8 +3687,7 @@ pub mod metrics_probe {
                     push(attrs(p.attributes()), Vec::new(), Vec::new(), Some(p.value().as_f64()));
                 }),
                 MetricData::ExponentialHistogram(h) => {
-                    h.data_points()
-                        .for_each(|p| push(attrs(p.attributes()), Vec::new(), Vec::new(), None));
+                    h.data_points().for_each(|p| push(attrs(p.attributes()), Vec::new(), Vec::new(), None));
                 }
             }
         }
@@ -3903,9 +3738,7 @@ pub mod metrics_probe {
         pub fn new() -> Self {
             let sink = Sink::default();
             // A reader that exports only when `collect` flushes it.
-            let reader = PeriodicReader::builder(sink.clone())
-                .with_interval(Duration::from_secs(3600))
-                .build();
+            let reader = PeriodicReader::builder(sink.clone()).with_interval(Duration::from_secs(3600)).build();
             let provider = super::otlp::meter_provider_builder().with_reader(reader).build();
             Self { provider, sink }
         }
@@ -3973,13 +3806,9 @@ fn init_with<I: Into<Installed>>(
     config: TelemetryConfig,
     install: impl FnOnce(&TelemetryConfig) -> Result<I, TelemetryError>,
 ) -> Result<TelemetryGuard, TelemetryError> {
-    let mut claimed = state
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mut claimed = state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     if *claimed {
-        return Ok(TelemetryGuard {
-            installed: Installed::default(),
-        });
+        return Ok(TelemetryGuard { installed: Installed::default() });
     }
 
     let installed: Installed = install(&config)?.into();
@@ -3998,10 +3827,7 @@ fn init_with<I: Into<Installed>>(
     // print site, so still exactly one line.
     if !config.is_worker {
         #[cfg(feature = "otel")]
-        let line = installed
-            .otlp
-            .as_ref()
-            .map_or_else(|| boot_line(&config), |e| e.boot_line().to_string());
+        let line = installed.otlp.as_ref().map_or_else(|| boot_line(&config), |e| e.boot_line().to_string());
         #[cfg(not(feature = "otel"))]
         let line = boot_line(&config);
         eprintln!("{line}");
@@ -4046,10 +3872,7 @@ impl Visit for FieldVisitor {
         if field.name() == "message" {
             self.message = rendered;
         } else {
-            self.fields.insert(
-                field.name().to_string(),
-                serde_json::Value::String(rendered),
-            );
+            self.fields.insert(field.name().to_string(), serde_json::Value::String(rendered));
         }
     }
 
@@ -4057,32 +3880,25 @@ impl Visit for FieldVisitor {
         if field.name() == "message" {
             self.message = value.to_string();
         } else {
-            self.fields.insert(
-                field.name().to_string(),
-                serde_json::Value::String(value.to_string()),
-            );
+            self.fields.insert(field.name().to_string(), serde_json::Value::String(value.to_string()));
         }
     }
 
     fn record_i64(&mut self, field: &Field, value: i64) {
-        self.fields
-            .insert(field.name().to_string(), serde_json::Value::from(value));
+        self.fields.insert(field.name().to_string(), serde_json::Value::from(value));
     }
 
     fn record_u64(&mut self, field: &Field, value: u64) {
-        self.fields
-            .insert(field.name().to_string(), serde_json::Value::from(value));
+        self.fields.insert(field.name().to_string(), serde_json::Value::from(value));
     }
 
     fn record_bool(&mut self, field: &Field, value: bool) {
-        self.fields
-            .insert(field.name().to_string(), serde_json::Value::from(value));
+        self.fields.insert(field.name().to_string(), serde_json::Value::from(value));
     }
 
     fn record_f64(&mut self, field: &Field, value: f64) {
         if let Some(n) = serde_json::Number::from_f64(value) {
-            self.fields
-                .insert(field.name().to_string(), serde_json::Value::Number(n));
+            self.fields.insert(field.name().to_string(), serde_json::Value::Number(n));
         }
     }
 }
@@ -4122,12 +3938,7 @@ where
     S: Subscriber + for<'a> LookupSpan<'a>,
     N: for<'a> FormatFields<'a> + 'static,
 {
-    fn format_event(
-        &self,
-        ctx: &FmtContext<'_, S, N>,
-        mut writer: Writer<'_>,
-        event: &Event<'_>,
-    ) -> std::fmt::Result {
+    fn format_event(&self, ctx: &FmtContext<'_, S, N>, mut writer: Writer<'_>, event: &Event<'_>) -> std::fmt::Result {
         let mut visitor = FieldVisitor::default();
         event.record(&mut visitor);
 
@@ -4142,14 +3953,8 @@ where
             // the top-level `target` this layer itself sets).
             let mut obj = serde_json::Map::new();
             obj.insert("ts".to_string(), serde_json::Value::String(now_rfc3339()));
-            obj.insert(
-                "level".to_string(),
-                serde_json::Value::String(event.metadata().level().to_string()),
-            );
-            obj.insert(
-                "target".to_string(),
-                serde_json::Value::String(event.metadata().target().to_string()),
-            );
+            obj.insert("level".to_string(), serde_json::Value::String(event.metadata().level().to_string()));
+            obj.insert("target".to_string(), serde_json::Value::String(event.metadata().target().to_string()));
             // `trace_id` is always present, so a consumer's schema never has
             // to branch on whether the key exists. It is the OTel trace id of
             // the event's current span (32 lowercase hex, the SAME id that
@@ -4162,31 +3967,15 @@ where
             // `Id::into_u64()`, never an OTel-format id — and stays empty
             // outside any span.
             #[cfg(feature = "otel")]
-            let trace_id = ctx
-                .lookup_current()
-                .and_then(|span| otlp::trace_id_of(&span.id()))
-                .unwrap_or_default();
+            let trace_id = ctx.lookup_current().and_then(|span| otlp::trace_id_of(&span.id())).unwrap_or_default();
             #[cfg(not(feature = "otel"))]
             let trace_id = String::new();
-            obj.insert(
-                "trace_id".to_string(),
-                serde_json::Value::String(trace_id),
-            );
-            let span_id = ctx
-                .lookup_current()
-                .map(|span| format!("{:x}", span.id().into_u64()))
-                .unwrap_or_default();
+            obj.insert("trace_id".to_string(), serde_json::Value::String(trace_id));
+            let span_id = ctx.lookup_current().map(|span| format!("{:x}", span.id().into_u64())).unwrap_or_default();
             obj.insert("span_id".to_string(), serde_json::Value::String(span_id));
-            obj.insert(
-                "message".to_string(),
-                serde_json::Value::String(visitor.message),
-            );
-            obj.insert(
-                "fields".to_string(),
-                serde_json::Value::Object(visitor.fields),
-            );
-            let line = serde_json::to_string(&serde_json::Value::Object(obj))
-                .unwrap_or_else(|_| "{}".to_string());
+            obj.insert("message".to_string(), serde_json::Value::String(visitor.message));
+            obj.insert("fields".to_string(), serde_json::Value::Object(visitor.fields));
+            let line = serde_json::to_string(&serde_json::Value::Object(obj)).unwrap_or_else(|_| "{}".to_string());
             write!(writer, "{line}")?;
         } else if !visitor.message.is_empty() {
             // Exactly the message field, nothing else (D3, RA6) — unchanged
@@ -4202,11 +3991,8 @@ where
             // `key=value` pairs instead (alphabetical — `serde_json::Map`
             // without the `preserve_order` feature is a `BTreeMap`, so this
             // is deterministic).
-            let rendered: Vec<String> = visitor
-                .fields
-                .iter()
-                .map(|(k, v)| format!("{k}={}", field_value_as_text(v)))
-                .collect();
+            let rendered: Vec<String> =
+                visitor.fields.iter().map(|(k, v)| format!("{k}={}", field_value_as_text(v))).collect();
             write!(writer, "{}", rendered.join(" "))?;
         }
         // A truly field-less, message-less event writes nothing before the
@@ -4222,9 +4008,7 @@ where
 /// `serde_json` (already an unconditional host dependency) has no clock. The
 /// calendar arithmetic is Howard Hinnant's well-known `civil_from_days`.
 fn now_rfc3339() -> String {
-    let dur = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap_or_default();
+    let dur = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default();
     let secs = dur.as_secs() as i64;
     let millis = dur.subsec_millis();
 
@@ -4304,154 +4088,132 @@ mod tests {
             is_worker: true,
         };
         let first = init(cfg("info"));
-        assert!(
-            first.is_ok(),
-            "first init() call must succeed: {first:?}",
-            first = first.err()
-        );
+        assert!(first.is_ok(), "first init() call must succeed: {first:?}", first = first.err());
         // A second call — even with a different filter directive — must
         // still succeed (idempotent no-op), never error and never install a
         // second subscriber.
         let second = init(cfg("debug"));
-        assert!(
-            second.is_ok(),
-            "second init() call must be an idempotent no-op, not an error"
-        );
+        assert!(second.is_ok(), "second init() call must be an idempotent no-op, not an error");
     }
 
-    /// D3/RA6: the stderr text formatter writes EXACTLY the message field
+    /// `format_event_text_mode_is_byte_exact_inside_an_entered_span_with_fields`: D3/RA6: the stderr text formatter writes EXACTLY the message field
     /// plus `\n`, even for an event recorded inside an entered span that
     /// itself carries a field — no `myspan: ` prefix, no other fields.
-    #[test]
-    fn format_event_text_mode_is_byte_exact_inside_an_entered_span_with_fields() {
-        let buf = Arc::new(Mutex::new(Vec::new()));
-        let make_writer = {
-            let buf = buf.clone();
-            move || BufWriter(buf.clone())
-        };
-        let layer = tracing_subscriber::fmt::layer()
-            .event_format(StderrFormat { json: false })
-            .with_writer(make_writer);
-        let subscriber = tracing_subscriber::registry().with(layer);
-        tracing::subscriber::with_default(subscriber, || {
-            let span = tracing::info_span!("myspan", span_field = "sf");
-            let _entered = span.enter();
-            tracing::info!(event_field = "ef", "hello world");
-        });
-        assert_eq!(captured_text(&buf), "hello world\n");
-    }
-
-    /// `RESTACT_LOG_FORMAT=json`: one parseable JSON object per line,
-    /// carrying `level`/`target`/`message` at the top level and the event's
-    /// own fields NESTED under `fields` (R-B4-1 / review I1 — the field
-    /// used to be merged into the top level, which let it shadow a
-    /// canonical key; see the shadowing test below for that regression).
-    #[test]
-    fn format_event_json_mode_produces_one_parseable_line_with_fields() {
-        let buf = Arc::new(Mutex::new(Vec::new()));
-        let make_writer = {
-            let buf = buf.clone();
-            move || BufWriter(buf.clone())
-        };
-        let layer = tracing_subscriber::fmt::layer()
-            .event_format(StderrFormat { json: true })
-            .with_writer(make_writer);
-        let subscriber = tracing_subscriber::registry().with(layer);
-        tracing::subscriber::with_default(subscriber, || {
-            tracing::info!(answer = 42, "hello world");
-        });
-        let text = captured_text(&buf);
-        let line = text.trim_end_matches('\n');
-        assert_eq!(text.matches('\n').count(), 1, "exactly one line: {text:?}");
-        let v: serde_json::Value = serde_json::from_str(line).expect("valid JSON line");
-        assert_eq!(v["message"], "hello world");
-        assert_eq!(v["level"], "INFO");
-        assert_eq!(v["target"], "restactd::telemetry::tests");
-        assert_eq!(v["fields"]["answer"], 42);
-        assert_eq!(v["trace_id"], "");
-        assert_eq!(v["span_id"], "");
-        assert_eq!(
-            v.as_object().expect("object").len(),
-            7,
-            "exactly the seven canonical top-level keys, nothing else: {v}"
-        );
-    }
-
-    /// R-B4-1 (review I1): an event field named `level`, `target`, `ts`,
-    /// `trace_id` or `span_id` must NEVER shadow the canonical value — it
-    /// must show up under `fields` instead. This is exactly the mutation
-    /// the review executed live to prove the old (top-level-merge) code was
-    /// broken; kept as a permanent regression pin.
-    #[test]
-    fn format_event_json_mode_event_field_named_like_a_canonical_key_cannot_shadow_it() {
-        let buf = Arc::new(Mutex::new(Vec::new()));
-        let make_writer = {
-            let buf = buf.clone();
-            move || BufWriter(buf.clone())
-        };
-        let layer = tracing_subscriber::fmt::layer()
-            .event_format(StderrFormat { json: true })
-            .with_writer(make_writer);
-        let subscriber = tracing_subscriber::registry().with(layer);
-        tracing::subscriber::with_default(subscriber, || {
-            tracing::info!(
-                ts = "SHADOW_TS",
-                trace_id = "SHADOW_TID",
-                span_id = "SHADOW_SID",
-                level = "SHADOW_LVL",
-                target = "SHADOW_TGT",
-                "m"
-            );
-        });
-        let text = captured_text(&buf);
-        let line = text.trim_end_matches('\n');
-        let v: serde_json::Value = serde_json::from_str(line).expect("valid JSON line");
-        // Canonical top-level values must be the REAL ones, untouched.
-        assert_eq!(v["level"], "INFO", "real level must survive: {v}");
-        assert_eq!(
-            v["target"], "restactd::telemetry::tests",
-            "real target must survive: {v}"
-        );
-        assert_ne!(
-            v["ts"], "SHADOW_TS",
-            "canonical ts must not be shadowed: {v}"
-        );
-        assert_eq!(
-            v["trace_id"], "",
-            "canonical trace_id must not be shadowed: {v}"
-        );
-        assert_eq!(
-            v["span_id"], "",
-            "canonical span_id must not be shadowed: {v}"
-        );
-        // The colliding names must still be VISIBLE, just nested.
-        assert_eq!(v["fields"]["ts"], "SHADOW_TS");
-        assert_eq!(v["fields"]["trace_id"], "SHADOW_TID");
-        assert_eq!(v["fields"]["span_id"], "SHADOW_SID");
-        assert_eq!(v["fields"]["level"], "SHADOW_LVL");
-        assert_eq!(v["fields"]["target"], "SHADOW_TGT");
-    }
-
-    /// R-B4-6 (review M1): a message-less event must never print a bare
+    ///
+    /// `format_event_text_mode_message_less_event_prints_fields_not_a_blank_line`: a message-less event must never print a bare
     /// blank line in text mode — it prints its fields as space-joined
     /// `key=value` pairs instead.
     #[test]
-    fn format_event_text_mode_message_less_event_prints_fields_not_a_blank_line() {
-        let buf = Arc::new(Mutex::new(Vec::new()));
-        let make_writer = {
-            let buf = buf.clone();
-            move || BufWriter(buf.clone())
-        };
-        let layer = tracing_subscriber::fmt::layer()
-            .event_format(StderrFormat { json: false })
-            .with_writer(make_writer);
-        let subscriber = tracing_subscriber::registry().with(layer);
-        tracing::subscriber::with_default(subscriber, || {
-            tracing::info!(a = 1, b = "two");
-        });
-        let text = captured_text(&buf);
-        assert_ne!(text, "\n", "must not be a bare blank line: {text:?}");
-        assert_eq!(text, "a=1 b=two\n");
+    fn format_event_text_mode_cases() {
+        // Inside entered span with fields -> exact message + '\n'.
+        {
+            let buf = Arc::new(Mutex::new(Vec::new()));
+            let make_writer = {
+                let buf = buf.clone();
+                move || BufWriter(buf.clone())
+            };
+            let layer =
+                tracing_subscriber::fmt::layer().event_format(StderrFormat { json: false }).with_writer(make_writer);
+            let subscriber = tracing_subscriber::registry().with(layer);
+            tracing::subscriber::with_default(subscriber, || {
+                let span = tracing::info_span!("myspan", span_field = "sf");
+                let _entered = span.enter();
+                tracing::info!(event_field = "ef", "hello world");
+            });
+            assert_eq!(captured_text(&buf), "hello world\n");
+        }
+
+        // Message-less event prints space-joined key=value fields, not a blank line.
+        {
+            let buf = Arc::new(Mutex::new(Vec::new()));
+            let make_writer = {
+                let buf = buf.clone();
+                move || BufWriter(buf.clone())
+            };
+            let layer =
+                tracing_subscriber::fmt::layer().event_format(StderrFormat { json: false }).with_writer(make_writer);
+            let subscriber = tracing_subscriber::registry().with(layer);
+            tracing::subscriber::with_default(subscriber, || {
+                tracing::info!(a = 1, b = "two");
+            });
+            let text = captured_text(&buf);
+            assert_ne!(text, "\n");
+            assert_eq!(text, "a=1 b=two\n");
+        }
+    }
+
+    /// `format_event_json_mode_produces_one_parseable_line_with_fields`: `RESTACT_LOG_FORMAT=json`: one parseable JSON object per line,
+    /// carrying `level`/`target`/`message` at the top level and the event's
+    /// own fields NESTED under `fields` (a top-level merge of the event's fields
+    /// would let one shadow a canonical key; see the shadowing test below).
+    ///
+    /// `format_event_json_mode_event_field_named_like_a_canonical_key_cannot_shadow_it`: an event field named `level`, `target`, `ts`,
+    /// `trace_id` or `span_id` must NEVER shadow the canonical value — it
+    /// must show up under `fields` instead; a top-level merge of event fields would
+    /// break that. Kept as a permanent regression pin.
+    #[test]
+    fn format_event_json_mode_cases() {
+        // One parseable JSON line with canonical keys and nested fields.
+        {
+            let buf = Arc::new(Mutex::new(Vec::new()));
+            let make_writer = {
+                let buf = buf.clone();
+                move || BufWriter(buf.clone())
+            };
+            let layer =
+                tracing_subscriber::fmt::layer().event_format(StderrFormat { json: true }).with_writer(make_writer);
+            let subscriber = tracing_subscriber::registry().with(layer);
+            tracing::subscriber::with_default(subscriber, || {
+                tracing::info!(answer = 42, "hello world");
+            });
+            let text = captured_text(&buf);
+            let line = text.trim_end_matches('\n');
+            assert_eq!(text.matches('\n').count(), 1, "exactly one line: {text:?}");
+            let v: serde_json::Value = serde_json::from_str(line).expect("valid JSON line");
+            // Canonical top-level values must be the REAL ones, untouched.
+            assert_eq!(v["message"], "hello world");
+            assert_eq!(v["level"], "INFO");
+            assert_eq!(v["target"], "restactd::telemetry::tests");
+            assert_eq!(v["fields"]["answer"], 42);
+            assert_eq!(v["trace_id"], "");
+            assert_eq!(v["span_id"], "");
+            assert_eq!(v.as_object().expect("object").len(), 7);
+        }
+
+        // Event fields named like canonical keys nest under `fields`, never shadow top-level keys.
+        {
+            let buf = Arc::new(Mutex::new(Vec::new()));
+            let make_writer = {
+                let buf = buf.clone();
+                move || BufWriter(buf.clone())
+            };
+            let layer =
+                tracing_subscriber::fmt::layer().event_format(StderrFormat { json: true }).with_writer(make_writer);
+            let subscriber = tracing_subscriber::registry().with(layer);
+            tracing::subscriber::with_default(subscriber, || {
+                tracing::info!(
+                    ts = "SHADOW_TS",
+                    trace_id = "SHADOW_TID",
+                    span_id = "SHADOW_SID",
+                    level = "SHADOW_LVL",
+                    target = "SHADOW_TGT",
+                    "m"
+                );
+            });
+            let text = captured_text(&buf);
+            let v: serde_json::Value = serde_json::from_str(text.trim_end_matches('\n')).expect("valid JSON line");
+            assert_eq!(v["level"], "INFO");
+            assert_eq!(v["target"], "restactd::telemetry::tests");
+            assert_ne!(v["ts"], "SHADOW_TS");
+            assert_eq!(v["trace_id"], "");
+            assert_eq!(v["span_id"], "");
+            // The colliding names must still be VISIBLE, just nested.
+            assert_eq!(v["fields"]["ts"], "SHADOW_TS");
+            assert_eq!(v["fields"]["trace_id"], "SHADOW_TID");
+            assert_eq!(v["fields"]["span_id"], "SHADOW_SID");
+            assert_eq!(v["fields"]["level"], "SHADOW_LVL");
+            assert_eq!(v["fields"]["target"], "SHADOW_TGT");
+        }
     }
 
     /// R-B4-2 (review I3): a FAILED install must never claim the latch — the
@@ -4479,28 +4241,16 @@ mod tests {
             *calls_for_first.lock().expect("calls mutex") += 1;
             Err::<(), _>(TelemetryError::SubscriberInit("boom".to_string()))
         });
-        assert!(
-            first.is_err(),
-            "a failing install must surface its error: {first:?}"
-        );
-        assert!(
-            !*state.lock().expect("state mutex"),
-            "a failed install must leave the latch UNCLAIMED"
-        );
+        assert!(first.is_err(), "a failing install must surface its error: {first:?}");
+        assert!(!*state.lock().expect("state mutex"), "a failed install must leave the latch UNCLAIMED");
 
         let calls_for_second = calls.clone();
         let second = init_with(&state, cfg(), move |_| {
             *calls_for_second.lock().expect("calls mutex") += 1;
             Ok(())
         });
-        assert!(
-            second.is_ok(),
-            "the call after a failed one must get a REAL install attempt: {second:?}"
-        );
-        assert!(
-            *state.lock().expect("state mutex"),
-            "a succeeded install must claim the latch"
-        );
+        assert!(second.is_ok(), "the call after a failed one must get a REAL install attempt: {second:?}");
+        assert!(*state.lock().expect("state mutex"), "a succeeded install must claim the latch");
         assert_eq!(
             *calls.lock().expect("calls mutex"),
             2,
@@ -4545,15 +4295,9 @@ mod tests {
                 })
             })
             .collect();
-        let results: Vec<_> = handles
-            .into_iter()
-            .map(|h| h.join().expect("thread join"))
-            .collect();
+        let results: Vec<_> = handles.into_iter().map(|h| h.join().expect("thread join")).collect();
 
-        assert!(
-            results.iter().all(|r| r.is_ok()),
-            "every racing first call must succeed: {results:?}"
-        );
+        assert!(results.iter().all(|r| r.is_ok()), "every racing first call must succeed: {results:?}");
         assert_eq!(
             install_count.load(std::sync::atomic::Ordering::SeqCst),
             1,
@@ -4591,9 +4335,8 @@ mod tests {
             move || BufWriter(buf.clone())
         };
         let filter = EnvFilter::try_new(DEFAULT_LOG_FILTER).expect("DEFAULT_LOG_FILTER must parse");
-        let layer = tracing_subscriber::fmt::layer()
-            .event_format(StderrFormat { json: false })
-            .with_writer(make_writer);
+        let layer =
+            tracing_subscriber::fmt::layer().event_format(StderrFormat { json: false }).with_writer(make_writer);
         let subscriber = tracing_subscriber::registry().with(filter).with(layer);
         tracing::subscriber::with_default(subscriber, || {
             tracing::info!(target: "restact.access", "dot-prefixed-access-admitted");
@@ -4630,391 +4373,246 @@ mod tests {
              either (it starts with \"restactd\", not \"restact_other\"): {text:?}"
         );
     }
-
     // ── ADR-0100 D10: redact_url / redact_url_in ─────────
 
+    // ── ADR-0100 D10: redact_url / redact_url_in / redact_secrets_url ─────────
+
+    /// `redact_url_handles_a_password_containing_at`: The LAST `@` before the path is the authority boundary.
+    ///
+    /// ── ADR-0100 hardening: direct unit
+    /// pins on redact_secrets_url / redact_secrets_url_in, the two functions
+    /// that a process boot alone would guard, and a boot cannot be constructed
+    /// with a query or fragment in RESTACT_SECRETS_URL at all (it refuses at the front
+    /// door). These test the pure functions directly, bypassing that
+    /// refusal entirely, so the redaction itself stays guarded even though
+    /// no live boot can exercise it end to end. ────────────────
+    ///
+    /// ── redact_url_in is a GENERIC scrub —
+    /// structural (find the authority's last `@`), never a known-prefix
+    /// `.replace()` of `_raw_url`'s own userinfo. These pin that genericity
+    /// directly; every one passes against the structural scan by design (the
+    /// scan never special-cases `_raw_url`'s spelling, so a
+    /// percent-encoded or differently-spelled userinfo scrubs the same way).
+    ///
+    /// `redact_url_in_strips_a_percent_encoded_userinfo_the_raw_url_never_names`: `_raw_url` names a DIFFERENT (unencoded) userinfo; the text under
+    /// scrub carries a percent-encoded one instead. A known-prefix
+    /// `.replace()` of `_raw_url`'s own userinfo would miss this entirely.
+    ///
+    /// ── The lenient hand-
+    /// scan fallback is DELETED. `redact_url`'s decision is EXACTLY: (1) no
+    /// `@` in raw -> return raw unchanged; (2) parse fails, OR the parsed URL
+    /// has empty username AND no password despite raw carrying an `@` (the
+    /// `@` is unaccounted for) -> the fixed literal `<unparseable url>`,
+    /// NEVER any of the input; (3) else splice the RAW string (preserving
+    /// the operator's own spelling) and verify the splice by re-parsing it
+    /// and comparing to the parsed URL with credentials cleared -- a mismatch
+    /// also falls back to the placeholder. These are the cheap (`--lib`,
+    /// no process) direct pins; `adr0100_b6_sec_log_hygiene.rs` pins the
+    /// live surfaces (banner/error-line/secrets-fatal) for a subset of the
+    /// same repros.
+    ///
+    /// `redact_url_preserves_the_operators_own_spelling_case_and_path_bytes`: redact_url must NOT re-serialize through url::Url (which
+    /// lowercases the host and resolves ".." segments) -- only the
+    /// userinfo span is cut from the RAW string; the operator's own
+    /// case and an unresolved ".." segment both survive byte for byte.
     #[test]
-    fn redact_url_strips_user_and_password() {
-        assert_eq!(
-            redact_url("https://u:p@host.example:8443/a/b?q=1#f"),
-            "https://host.example:8443/a/b?q=1#f"
-        );
+    fn redact_url_strips_userinfo_and_preserves_operator_spelling() {
+        for (label, input, want) in [
+            ("user+pass", "https://u:p@host.example:8443/a/b?q=1#f", "https://host.example:8443/a/b?q=1#f"),
+            ("user-only", "http://tok@127.0.0.1/x", "http://127.0.0.1/x"),
+            ("password with @", "https://u:p@ss@host.example/x", "https://host.example/x"),
+            (
+                "preserves case and dot segments",
+                "https://u:p@Host.Example:8443/a/../keys",
+                "https://Host.Example:8443/a/../keys",
+            ),
+        ] {
+            assert_eq!(redact_url(input), want, "case: {label}");
+        }
+    }
+
+    /// `redact_url_with_no_at_sign_is_byte_identical_uppercase_host_included`: No '@' at all -> step 1 returns raw UNCHANGED without ever calling
+    /// url::Url::parse -- no lowercasing, no dot-segment resolution.
+    #[test]
+    fn redact_url_without_at_sign_is_borrowed_and_byte_identical() {
+        for (label, url) in [
+            ("plain https", "https://host.example/keys/jwks"),
+            ("uppercase host + dot segments", "http://Host.Example:443/a/../keys"),
+            ("trailing dot", "http://host.example./a"),
+        ] {
+            let out = redact_url(url);
+            assert!(matches!(out, std::borrow::Cow::Borrowed(_)), "case {label}: must borrow");
+            assert_eq!(out, url, "case {label}: byte-identical");
+        }
+    }
+
+    /// `redact_url_returns_the_placeholder_for_an_unencoded_slash_in_the_password`: `url::Url::parse` rejects this outright (InvalidPort: the
+    /// authority is cut at the raw, unencoded `/`, leaving "u:SENT" as an
+    /// invalid host:port).
+    ///
+    /// `redact_url_returns_the_placeholder_for_a_missing_scheme_colon`: No "://" at all -> url::Url::parse fails (RelativeUrlWithoutBase).
+    ///
+    /// `redact_url_returns_the_placeholder_for_a_single_slash_after_the_scheme`: `vault+https` is not a WHATWG special scheme, so "vault+https:/…"
+    /// parses as cannot-be-a-base with NO host -- the '@' inside it is
+    /// never recognized as userinfo (unaccounted for).
+    ///
+    /// `redact_url_returns_the_placeholder_when_the_at_sign_is_unaccounted_for`: The ruling's own example: "u" parses as the whole authority (host
+    /// "u"), so username/password are both empty even though raw carries
+    /// an '@' -- it landed in the path ("/SENTPW@host"), never userinfo.
+    ///
+    /// `redact_url_returns_the_placeholder_for_a_raw_hash_in_the_userinfo`: an unencoded '#' inside the userinfo is InvalidPort, same
+    /// family as the slash case above.
+    ///
+    /// `redact_url_returns_the_placeholder_for_a_scheme_less_url`: "c7ru:SENTINEL@…" has no "//" -> cannot-be-a-base, no host; the
+    /// '@' is unaccounted for, same family as the vault+https case.
+    ///
+    /// `redact_url_returns_the_placeholder_when_a_raw_backslash_would_mismatch_the_splice`: A backslash terminates the AUTHORITY for a special scheme
+    /// (WHATWG) exactly like '/', but the ruling's own splice boundary
+    /// ("through the last '@' before the first '/', '?', or '#'") is
+    /// spelled only in terms of those three bytes. A raw scan that
+    /// forgets the backslash would keep looking past it, misidentify
+    /// "host\u:p@" as the userinfo span to cut, and silently rewrite the
+    /// REAL host ("host") to the attacker-chosen one after the '@'
+    /// ("evil.example") -- exactly the host-confusion the step-3
+    /// re-parse-and-compare check exists to catch (the mismatch forces
+    /// the placeholder instead of a wrong-but-plausible-looking URL).
+    ///
+    /// `redact_url_returns_the_placeholder_for_a_second_at_sign_past_a_backslash_host_confusion`: every OTHER placeholder pin above happens to be
+    /// caught at step 2 (parse fails, or username/password both empty)
+    /// -- none of them actually reaches step 3's re-parse-and-compare
+    /// check, so skipping that check entirely would leave every existing pin
+    /// GREEN (a masked mutation). This input is engineered to reach
+    /// step 3 with parsed username "u"/password "SENTINEL" both
+    /// non-empty (a backslash terminates the AUTHORITY for a special
+    /// scheme, same as '/', at "ho", so url::Url::parse succeeds with
+    /// host "ho"), while the naive raw splice -- whose own authority
+    /// terminator set is only '/'/'?'/'#', never backslash -- keeps
+    /// scanning past the backslash and finds a SECOND, later '@' as
+    /// "the last one", cutting through "ho\x@" instead of "u:SENTINEL@"
+    /// and silently returning "https://evil.example/path" -- the WRONG
+    /// host -- if the equality check is skipped. The step-3 check
+    /// catches the mismatch and forces the placeholder instead.
+    ///
+    /// `redact_url_returns_the_placeholder_for_an_at_sign_outside_the_authority_review_b6_c7b_sec_r3_n1`: accepted cost, pinned here: an
+    /// ordinary URL with a literal `@` in its PATH or QUERY -- never
+    /// userinfo at all -- is syntactically indistinguishable from
+    /// `scheme://user[:pass]@host` at the point `url::Url::parse` has
+    /// already consumed it (`https://host/a@b` parses with an EMPTY
+    /// username and no password, the SAME shape `redact_url` step 2
+    /// uses to detect "the `@` is unaccounted for"). The ruling prefers
+    /// returning the placeholder over ANY risk of instead printing a
+    /// wrongly-scrubbed (or entirely unscrubbed) URL that turns out to
+    /// carry a real credential -- so an ordinary `@`-bearing path or
+    /// query is mangled to the placeholder too, a known and accepted
+    /// cost, not a bug.
+    #[test]
+    fn redact_url_unparseable_and_ambiguous_inputs_return_placeholder() {
+        for (label, input) in [
+            ("unencoded slash in password", "https://u:SENT/PW@host.example/jwks"),
+            ("missing scheme colon", "https//u:SENTPW@host.example/jwks"),
+            ("single slash after non-special scheme", "vault+https:/c7ru:SENTPW@bao/x"),
+            ("unencoded slash in s3 password", "s3://c7ru:SENT/PW@bucket/key"),
+            ("unaccounted @ in path", "https://u/SENTPW@host"),
+            ("raw hash in userinfo", "https://u:SENTINEL#PW@jwks.c7s.example/keys/jwks"),
+            ("raw question mark in userinfo", "https://u:SENTINEL?PW@jwks.c7s.example/keys/jwks"),
+            ("scheme-less with @", "c7ru:SENTINEL@jwks.c7s.example/keys/jwks"),
+            ("raw backslash host confusion", "https://host\\u:p@evil.example/x"),
+            ("second @ past backslash", "https://u:SENTINEL@ho\\x@evil.example/path"),
+            // Credential retention: the input has no `//` after its scheme, which `url::Url::parse` still accepts (WHATWG
+            // leniency) as username "u", password "SENTINEL", host "host.example". The raw scan in `splice_userinfo`
+            // takes the FIRST literal "://" (the query's own embedded URL) for the authority and cuts "a@", leaving
+            // the real "u:SENTINEL@" in place; reparsing yields the credential back with the host unchanged. A step-3
+            // check that compared only `host_str()` would accept that and the credential would reach the caller
+            // verbatim, so only full `Url` equality against the cleared parse refuses it. Every other row here reaches
+            // step 3 through a host-shift shape and would not catch that weakening.
+            ("credential retention with embedded url in query", "https:u:SENTINEL@host.example/x?r=http://a@b"),
+            ("@ in path outside authority", "https://host.example/a@b/jwks"),
+            ("@ in query outside authority", "https://host.example/jwks?tenant=a@b"),
+        ] {
+            let out = redact_url(input);
+            assert_eq!(out, "<unparseable url>", "case: {label} ({input:?})");
+            assert!(!out.contains("evil.example"), "case: {label}");
+        }
     }
 
     #[test]
-    fn redact_url_strips_a_user_only_userinfo() {
-        assert_eq!(redact_url("http://tok@127.0.0.1/x"), "http://127.0.0.1/x");
+    fn redact_secrets_url_cases() {
+        for (label, input, want) in [
+            (
+                "userinfo+query+fragment",
+                "http://u:SENTINELPW@host.example:8200/secret?tok=SENTINELQ#SENTINELF",
+                "http://host.example:8200/secret",
+            ),
+            ("query only", "http://127.0.0.1:8200/secret?tok=SENTINELQ", "http://127.0.0.1:8200/secret"),
+            ("fragment only", "http://127.0.0.1:8200/secret#SENTINELF", "http://127.0.0.1:8200/secret"),
+            ("no-op clean url", "http://127.0.0.1:8200/secret", "http://127.0.0.1:8200/secret"),
+        ] {
+            assert_eq!(redact_secrets_url(input), want, "case: {label}");
+        }
     }
 
     #[test]
-    fn redact_url_is_a_no_op_and_borrowed_with_no_userinfo() {
-        let url = "https://host.example/keys/jwks";
-        assert!(matches!(redact_url(url), std::borrow::Cow::Borrowed(_)));
-        assert_eq!(redact_url(url), url);
-    }
-
-    #[test]
-    fn redact_url_handles_a_password_containing_at() {
-        // The LAST `@` before the path is the authority boundary.
-        assert_eq!(
-            redact_url("https://u:p@ss@host.example/x"),
-            "https://host.example/x"
-        );
-    }
-
-    // ── ADR-0100 hardening fix round 1 (I-1/I-2, 2026-09-28): direct unit
-    // pins on redact_secrets_url / redact_secrets_url_in, the two functions
-    // a review's I-2 flagged as guarded only through a process
-    // boot that I-1 now makes impossible to construct with a query or
-    // fragment in RESTACT_SECRETS_URL at all (it refuses at the front
-    // door). These test the pure functions directly, bypassing that
-    // refusal entirely, so the redaction itself stays guarded even though
-    // no live boot can any longer exercise it end to end. ────────────────
-
-    #[test]
-    fn redact_secrets_url_strips_userinfo_query_and_fragment() {
-        assert_eq!(
-            redact_secrets_url("http://u:SENTINELPW@host.example:8200/secret?tok=SENTINELQ#SENTINELF"),
-            "http://host.example:8200/secret"
-        );
-    }
-
-    #[test]
-    fn redact_secrets_url_strips_a_query_with_no_userinfo() {
-        assert_eq!(
-            redact_secrets_url("http://127.0.0.1:8200/secret?tok=SENTINELQ"),
-            "http://127.0.0.1:8200/secret"
-        );
-    }
-
-    #[test]
-    fn redact_secrets_url_strips_a_bare_fragment_with_no_userinfo() {
-        assert_eq!(
-            redact_secrets_url("http://127.0.0.1:8200/secret#SENTINELF"),
-            "http://127.0.0.1:8200/secret"
-        );
-    }
-
-    #[test]
-    fn redact_secrets_url_is_a_no_op_with_neither_userinfo_nor_query_nor_fragment() {
-        let url = "http://127.0.0.1:8200/secret";
-        assert_eq!(redact_secrets_url(url), url);
-    }
-
-    #[test]
-    fn redact_secrets_url_in_strips_userinfo_query_and_fragment_from_embedded_text() {
+    fn redact_secrets_url_in_embedded_text_cases() {
+        // Userinfo + query + fragment stripped.
         let raw = "http://u:SENTINELPW@127.0.0.1:1/secret?tok=SENTINELQ#SENTINELF";
-        let text = format!("openbao: {raw}: Connection Failed");
-        let out = redact_secrets_url_in(&text, raw);
-        assert!(!out.contains("SENTINELPW"), "{out:?}");
-        assert!(!out.contains("SENTINELQ"), "{out:?}");
-        assert!(!out.contains("SENTINELF"), "{out:?}");
-        assert!(out.contains("127.0.0.1:1"), "the host:port must survive: {out:?}");
+        let out = redact_secrets_url_in(&format!("openbao: {raw}: Connection Failed"), raw);
+        assert!(!out.contains("SENTINELPW") && !out.contains("SENTINELQ") && !out.contains("SENTINELF"), "{out:?}");
+        assert!(out.contains("127.0.0.1:1"), "{out:?}");
+
+        // Query without userinfo stripped.
+        let raw2 = "http://127.0.0.1:1/secret?tok=SENTINELQ";
+        let out2 = redact_secrets_url_in(&format!("openbao: {raw2}: Connection Failed"), raw2);
+        assert!(!out2.contains("SENTINELQ") && out2.contains("127.0.0.1:1"), "{out2:?}");
+
+        // Clean URL is a no-op.
+        let raw3 = "http://127.0.0.1:1/secret";
+        let text3 = format!("openbao: {raw3}: Connection Failed");
+        assert_eq!(redact_secrets_url_in(&text3, raw3), text3);
     }
 
+    /// `redact_url_in_leaves_an_at_sign_after_the_authority_untouched`: `@` here is in the path/query, past the authority boundary (the
+    /// first `/`/`?`/`#`/whitespace after `://`) — never userinfo.
     #[test]
-    fn redact_secrets_url_in_strips_a_query_with_no_userinfo_from_embedded_text() {
-        let raw = "http://127.0.0.1:1/secret?tok=SENTINELQ";
-        let text = format!("openbao: {raw}: Connection Failed");
-        let out = redact_secrets_url_in(&text, raw);
-        assert!(!out.contains("SENTINELQ"), "{out:?}");
-        assert!(out.contains("127.0.0.1:1"), "the host:port must survive: {out:?}");
-    }
-
-    #[test]
-    fn redact_secrets_url_in_is_a_no_op_with_no_userinfo_query_or_fragment() {
-        let raw = "http://127.0.0.1:1/secret";
-        let text = format!("openbao: {raw}: Connection Failed");
-        assert_eq!(redact_secrets_url_in(&text, raw), text);
-    }
-
-    #[test]
-    fn redact_url_in_strips_every_occurrence_of_the_known_urls_userinfo() {
+    fn redact_url_in_embedded_text_and_no_op_cases() {
+        // Every occurrence stripped.
         let raw = "http://u:SENTINEL@127.0.0.1:1/secret";
         let text = format!("fetch: {raw}: connection refused (retried {raw})");
         let out = redact_url_in(&text, raw);
-        assert!(!out.contains("SENTINEL"), "{out:?}");
-        assert!(out.contains("127.0.0.1:1/secret"), "{out:?}");
-    }
+        assert!(!out.contains("SENTINEL") && out.contains("127.0.0.1:1/secret"), "{out:?}");
 
-    #[test]
-    fn redact_url_in_is_a_no_op_and_borrowed_when_the_known_url_has_no_userinfo() {
-        let raw = "http://127.0.0.1:1/secret";
-        let text = format!("fetch: {raw}: connection refused");
-        assert!(matches!(
-            redact_url_in(&text, raw),
-            std::borrow::Cow::Borrowed(_)
-        ));
-    }
-
-    // ── B-1(b) (2026-09-24, round-1 fix): redact_url_in is a GENERIC scrub —
-    // structural (find the authority's last `@`), never a known-prefix
-    // `.replace()` of `_raw_url`'s own userinfo. These pin that genericity
-    // directly; every one already passes against the round-1 implementation
-    // above (GREEN by design, per the brief's Phase A convention — the
-    // structural scan never special-cases `_raw_url`'s spelling, so a
-    // percent-encoded or differently-spelled userinfo scrubs the same way).
-
-    #[test]
-    fn redact_url_in_strips_a_percent_encoded_userinfo_the_raw_url_never_names() {
-        // `_raw_url` names a DIFFERENT (unencoded) userinfo; the text under
-        // scrub carries a percent-encoded one instead. A known-prefix
-        // `.replace()` of `_raw_url`'s own userinfo would miss this entirely.
-        let raw = "http://tok@127.0.0.1:1/secret";
-        let text = "fetch: http://user%3Aname%40x:p%3Dss@127.0.0.1:1/secret: refused";
-        let out = redact_url_in(text, raw);
-        assert!(!out.contains("user%3Aname%40x"), "{out:?}");
-        assert!(!out.contains("p%3Dss"), "{out:?}");
-        assert!(out.contains("127.0.0.1:1/secret"), "{out:?}");
-    }
-
-    #[test]
-    fn redact_url_in_strips_userinfo_from_two_differently_spelled_urls_in_one_text() {
-        let raw = "http://ignored@example.invalid/unused";
-        let text = "first http://a:SECRET1@host-one/x then http://SECRET2@host-two/y";
-        let out = redact_url_in(text, raw);
-        assert!(!out.contains("SECRET1"), "{out:?}");
-        assert!(!out.contains("SECRET2"), "{out:?}");
-        assert!(out.contains("host-one/x"), "{out:?}");
-        assert!(out.contains("host-two/y"), "{out:?}");
-    }
-
-    #[test]
-    fn redact_url_in_leaves_an_at_sign_after_the_authority_untouched() {
-        // `@` here is in the path/query, past the authority boundary (the
-        // first `/`/`?`/`#`/whitespace after `://`) — never userinfo.
-        let raw = "http://h/p?a=b@c";
-        let text = "fetch: http://h/p?a=b@c: refused";
-        assert!(matches!(
-            redact_url_in(text, raw),
-            std::borrow::Cow::Borrowed(_)
-        ));
-        assert_eq!(redact_url_in(text, raw), text);
-    }
-
-    #[test]
-    fn redact_url_in_is_byte_identical_when_the_text_has_no_scheme_separator_at_all() {
-        let raw = "http://tok@127.0.0.1:1/secret";
-        let text = "fetch failed: connection refused, no URL in this message";
-        assert!(matches!(
-            redact_url_in(text, raw),
-            std::borrow::Cow::Borrowed(_)
-        ));
-        assert_eq!(redact_url_in(text, raw), text);
-    }
-
-    // ── Round 2, R2-B1 (2026-09-24): the lenient hand-
-    // scan fallback is DELETED. `redact_url`'s decision is EXACTLY: (1) no
-    // `@` in raw -> return raw unchanged; (2) parse fails, OR the parsed URL
-    // has empty username AND no password despite raw carrying an `@` (the
-    // `@` is unaccounted for) -> the fixed literal `<unparseable url>`,
-    // NEVER any of the input; (3) else splice the RAW string (preserving
-    // the operator's own spelling) and verify the splice by re-parsing it
-    // and comparing to the parsed URL with credentials cleared -- a mismatch
-    // also falls back to the placeholder. These are the cheap (`--lib`,
-    // no process) direct pins; `adr0100_b6_sec_log_hygiene.rs` pins the
-    // live surfaces (banner/error-line/secrets-fatal) for a subset of the
-    // same repros.
-
-    #[test]
-    fn redact_url_returns_the_placeholder_for_an_unencoded_slash_in_the_password() {
-        // `url::Url::parse` rejects this outright (InvalidPort: the
-        // authority is cut at the raw, unencoded `/`, leaving "u:SENT" as an
-        // invalid host:port).
-        assert_eq!(
-            redact_url("https://u:SENT/PW@host.example/jwks"),
-            "<unparseable url>"
+        // Generic percent-encoded userinfo stripped even when raw_url differs.
+        let out_pct = redact_url_in(
+            "fetch: http://user%3Aname%40x:p%3Dss@127.0.0.1:1/secret: refused",
+            "http://tok@127.0.0.1:1/secret",
         );
-    }
-
-    #[test]
-    fn redact_url_returns_the_placeholder_for_a_missing_scheme_colon() {
-        // No "://" at all -> url::Url::parse fails (RelativeUrlWithoutBase).
-        assert_eq!(
-            redact_url("https//u:SENTPW@host.example/jwks"),
-            "<unparseable url>"
-        );
-    }
-
-    #[test]
-    fn redact_url_returns_the_placeholder_for_a_single_slash_after_the_scheme() {
-        // `vault+https` is not a WHATWG special scheme, so "vault+https:/…"
-        // parses as cannot-be-a-base with NO host -- the '@' inside it is
-        // never recognized as userinfo (unaccounted for).
-        assert_eq!(
-            redact_url("vault+https:/c7ru:SENTPW@bao/x"),
-            "<unparseable url>"
-        );
-    }
-
-    #[test]
-    fn redact_url_returns_the_placeholder_for_an_unencoded_slash_in_an_s3_password() {
-        assert_eq!(
-            redact_url("s3://c7ru:SENT/PW@bucket/key"),
-            "<unparseable url>"
-        );
-    }
-
-    #[test]
-    fn redact_url_returns_the_placeholder_when_the_at_sign_is_unaccounted_for() {
-        // The ruling's own example: "u" parses as the whole authority (host
-        // "u"), so username/password are both empty even though raw carries
-        // an '@' -- it landed in the path ("/SENTPW@host"), never userinfo.
-        assert_eq!(redact_url("https://u/SENTPW@host"), "<unparseable url>");
-    }
-
-    #[test]
-    fn redact_url_returns_the_placeholder_for_a_raw_hash_in_the_userinfo() {
-        // m-2's original repro, re-pinned to the R2-B1
-        // ruling: an unencoded '#' inside the userinfo is InvalidPort, same
-        // family as the slash case above.
-        assert_eq!(
-            redact_url("https://u:SENTINEL#PW@jwks.c7s.example/keys/jwks"),
-            "<unparseable url>"
-        );
-    }
-
-    #[test]
-    fn redact_url_returns_the_placeholder_for_a_raw_question_mark_in_the_userinfo() {
-        assert_eq!(
-            redact_url("https://u:SENTINEL?PW@jwks.c7s.example/keys/jwks"),
-            "<unparseable url>"
-        );
-    }
-
-    #[test]
-    fn redact_url_returns_the_placeholder_for_a_scheme_less_url() {
-        // "c7ru:SENTINEL@…" has no "//" -> cannot-be-a-base, no host; the
-        // '@' is unaccounted for, same family as the vault+https case.
-        assert_eq!(
-            redact_url("c7ru:SENTINEL@jwks.c7s.example/keys/jwks"),
-            "<unparseable url>"
-        );
-    }
-
-    #[test]
-    fn redact_url_returns_the_placeholder_when_a_raw_backslash_would_mismatch_the_splice() {
-        // A backslash terminates the AUTHORITY for a special scheme
-        // (WHATWG) exactly like '/', but the ruling's own splice boundary
-        // ("through the last '@' before the first '/', '?', or '#'") is
-        // spelled only in terms of those three bytes. A raw scan that
-        // forgets the backslash would keep looking past it, misidentify
-        // "host\u:p@" as the userinfo span to cut, and silently rewrite the
-        // REAL host ("host") to the attacker-chosen one after the '@'
-        // ("evil.example") -- exactly the host-confusion the step-3
-        // re-parse-and-compare check exists to catch (the mismatch forces
-        // the placeholder instead of a wrong-but-plausible-looking URL).
-        let out = redact_url("https://host\\u:p@evil.example/x");
-        assert_eq!(out, "<unparseable url>");
         assert!(
-            !out.contains("evil.example"),
-            "must never silently swap in the wrong host: {out:?}"
+            !out_pct.contains("user%3Aname%40x")
+                && !out_pct.contains("p%3Dss")
+                && out_pct.contains("127.0.0.1:1/secret"),
+            "{out_pct:?}"
         );
-    }
 
-    #[test]
-    fn redact_url_with_no_at_sign_is_byte_identical_uppercase_host_included() {
-        // No '@' at all -> step 1 returns raw UNCHANGED without ever calling
-        // url::Url::parse -- no lowercasing, no dot-segment resolution.
-        let url = "http://Host.Example:443/a/../keys";
-        assert!(matches!(redact_url(url), std::borrow::Cow::Borrowed(_)));
-        assert_eq!(redact_url(url), url);
-    }
-
-    #[test]
-    fn redact_url_with_no_at_sign_is_byte_identical_trailing_dot_included() {
-        let url = "http://host.example./a";
-        assert!(matches!(redact_url(url), std::borrow::Cow::Borrowed(_)));
-        assert_eq!(redact_url(url), url);
-    }
-
-    #[test]
-    fn redact_url_returns_the_placeholder_for_a_second_at_sign_past_a_backslash_host_confusion() {
-        // ROUND 2 GAP (self-found in Phase B mutation verification, not in
-        // the review): every OTHER placeholder pin above happens to be
-        // caught at step 2 (parse fails, or username/password both empty)
-        // -- none of them actually reaches step 3's re-parse-and-compare
-        // check, so skipping that check entirely left every existing pin
-        // GREEN (a masked mutation). This input is engineered to reach
-        // step 3 with parsed username "u"/password "SENTINEL" both
-        // non-empty (a backslash terminates the AUTHORITY for a special
-        // scheme, same as '/', at "ho", so url::Url::parse succeeds with
-        // host "ho"), while the naive raw splice -- whose own authority
-        // terminator set is only '/'/'?'/'#', never backslash -- keeps
-        // scanning past the backslash and finds a SECOND, later '@' as
-        // "the last one", cutting through "ho\x@" instead of "u:SENTINEL@"
-        // and silently returning "https://evil.example/path" -- the WRONG
-        // host -- if the equality check is skipped. The step-3 check
-        // catches the mismatch and forces the placeholder instead.
-        assert_eq!(
-            redact_url("https://u:SENTINEL@ho\\x@evil.example/path"),
-            "<unparseable url>"
+        // Two differently spelled URLs in one text both scrubbed.
+        let out_two = redact_url_in(
+            "first http://a:SECRET1@host-one/x then http://SECRET2@host-two/y",
+            "http://ignored@example.invalid/unused",
         );
-    }
+        assert!(!out_two.contains("SECRET1") && !out_two.contains("SECRET2"), "{out_two:?}");
+        assert!(out_two.contains("host-one/x") && out_two.contains("host-two/y"), "{out_two:?}");
 
-    #[test]
-    fn redact_url_returns_the_placeholder_for_a_credential_retention_shape_review_b6_c7b_sec_r3_m2() {
-        // R3-m2 / MUT-L (weakening this file's step-3
-        // check from full `Url` equality to `host_str() == host_str()`):
-        // every OTHER pin here happens to reach step 3 through a host-SHIFT
-        // shape (the splice cuts a DIFFERENT span than the real userinfo, so
-        // the reparsed host itself changes) -- none of them exercises a
-        // CREDENTIAL-RETENTION shape, where the splice cuts the WRONG span
-        // but the host is untouched either way, so a host-only comparison
-        // wrongly agrees.
-        //
-        // This input has no `//` after its scheme (`https:u:SENTINEL@…`),
-        // which `url::Url::parse` still accepts for a special scheme (WHATWG
-        // leniency) with username "u"/password "SENTINEL"/host
-        // "host.example" -- but the RAW textual scan in `splice_userinfo`
-        // finds its "authority" at the FIRST literal `"://"` in the whole
-        // string, which here is the query's OWN embedded URL
-        // (`r=http://a@b`), not the real scheme separator. It then treats
-        // `"a@b"` as a userinfo span and cuts `"a@"`, leaving the REAL
-        // `"u:SENTINEL@"` untouched in the splice result
-        // (`"https:u:SENTINEL@host.example/x?r=http://b"`). Reparsing that
-        // result yields the credential BACK (username "u", password
-        // "SENTINEL" again, both non-empty) -- so it fails a full-equality
-        // compare against `cleared` (empty username/password) correctly,
-        // but its HOST ("host.example") still matches `cleared`'s host,
-        // because the host was never touched by either splice. A
-        // host-only step-3 check therefore wrongly accepts the spliced
-        // result, and the credential reaches the caller verbatim --
-        // empirically confirmed live against this exact input with the
-        // MUT-L mutation applied (mutation table, close-out brief R3-m2).
-        assert_eq!(
-            redact_url("https:u:SENTINEL@host.example/x?r=http://a@b"),
-            "<unparseable url>"
-        );
-    }
-
-    #[test]
-    fn redact_url_returns_the_placeholder_for_an_at_sign_outside_the_authority_review_b6_c7b_sec_r3_n1() {
-        // R3-n1 (RULED accepted cost, pinned here): an
-        // ordinary URL with a literal `@` in its PATH or QUERY -- never
-        // userinfo at all -- is syntactically indistinguishable from
-        // `scheme://user[:pass]@host` at the point `url::Url::parse` has
-        // already consumed it (`https://host/a@b` parses with an EMPTY
-        // username and no password, the SAME shape `redact_url` step 2
-        // uses to detect "the `@` is unaccounted for"). The ruling prefers
-        // returning the placeholder over ANY risk of instead printing a
-        // wrongly-scrubbed (or entirely unscrubbed) URL that turns out to
-        // carry a real credential -- so an ordinary `@`-bearing path or
-        // query is mangled to the placeholder too, a known and accepted
-        // cost, not a bug.
-        assert_eq!(redact_url("https://host.example/a@b/jwks"), "<unparseable url>");
-        assert_eq!(redact_url("https://host.example/jwks?tenant=a@b"), "<unparseable url>");
-    }
-
-    #[test]
-    fn redact_url_preserves_the_operators_own_spelling_case_and_path_bytes() {
-        // R2-n1: redact_url must NOT re-serialize through url::Url (which
-        // lowercases the host and resolves ".." segments) -- only the
-        // userinfo span is cut from the RAW string; the operator's own
-        // case and an unresolved ".." segment both survive byte for byte.
-        assert_eq!(
-            redact_url("https://u:p@Host.Example:8443/a/../keys"),
-            "https://Host.Example:8443/a/../keys"
-        );
+        // No-op & borrowed cases: no userinfo, `@` after authority, no scheme separator.
+        for (label, text, raw_u) in [
+            ("no userinfo", "fetch: http://127.0.0.1:1/secret: connection refused", "http://127.0.0.1:1/secret"),
+            ("@ past authority", "fetch: http://h/p?a=b@c: refused", "http://h/p?a=b@c"),
+            (
+                "no scheme separator",
+                "fetch failed: connection refused, no URL in this message",
+                "http://tok@127.0.0.1:1/secret",
+            ),
+        ] {
+            let out = redact_url_in(text, raw_u);
+            assert!(matches!(out, std::borrow::Cow::Borrowed(_)), "case {label}: must borrow");
+            assert_eq!(out, text, "case {label}: byte-identical");
+        }
     }
 }

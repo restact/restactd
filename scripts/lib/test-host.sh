@@ -6,7 +6,10 @@
 #
 # RESTACT_GUESTS_PREBUILT=1 (set by scripts/ci/lanes.sh): build_guest only checks that the prebuilt artifact exists (require_guest never builds).
 #
-# Also exports RESTACT_DOCS_DIR (default: scripts/fixtures/docs) for the hosts the suite starts.
+# Sources lib/mono.sh (mono_ms, mono_s) for elapsed-time bounds.
+#
+# Also exports RESTACT_SEED_DIRS (default: empty, so suites that do not use the example/doc bundles skip
+# startup seeding). Call test_host_seed_default after sourcing this file in suites that rely on seeded examples/docs.
 #
 # RESTACT_TEST_PORT   the loopback port the suite's primary host binds (default 8080, so CI is
 #                     unchanged). Set it to a free port where something else (e.g. a k3d load
@@ -26,16 +29,22 @@ RESTACT_TEST_PORT="${RESTACT_TEST_PORT:-8080}"
 export RESTACT_TEST_PORT
 export RESTACT_BIND="127.0.0.1:$RESTACT_TEST_PORT"
 
-# Every suite host seeds the committed fixture docs, never the live docs/ tree, so a prose edit
-# under docs/ cannot change a verdict (restact#372). An explicit RESTACT_DOCS_DIR wins.
-RESTACT_DOCS_DIR="${RESTACT_DOCS_DIR:-$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)/scripts/fixtures/docs}"
-export RESTACT_DOCS_DIR
+# shellcheck source=scripts/lib/mono.sh
+. "$(dirname "${BASH_SOURCE[0]}")/mono.sh"
 
-# Example content (demo verbs, JS/Python example verbs, docs objects, docs:renderHTML) is off by default
-# (restact#677); the suites assert on it, so their hosts opt in. A suite that tests the default
-# unsets it explicitly AFTER sourcing this file. An explicit RESTACT_EXAMPLES wins.
-RESTACT_EXAMPLES="${RESTACT_EXAMPLES:-1}"
-export RESTACT_EXAMPLES
+# Default to empty RESTACT_SEED_DIRS so unrelated suites skip seeding the example verbs and fixture docs on every
+# host boot (ADR-0193). Suites that rely on the seeded examples/docs call test_host_seed_default right after sourcing
+# this file (never the live docs/ tree, so a prose edit under docs/ cannot change a verdict; restact#372).
+# A caller that pre-sets RESTACT_SEED_DIRS before sourcing (even to the empty string) keeps it: the default never overwrites it.
+_TH_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
+_TH_SEED_EXPLICIT="${RESTACT_SEED_DIRS+x}"
+RESTACT_SEED_DIRS="${RESTACT_SEED_DIRS-}"
+export RESTACT_SEED_DIRS
+test_host_seed_default() {
+  [ -z "$_TH_SEED_EXPLICIT" ] || return 0
+  RESTACT_SEED_DIRS="$_TH_ROOT/examples:$_TH_ROOT/scripts/fixtures/docs"
+  export RESTACT_SEED_DIRS
+}
 
 # macOS has no Landlock, and `required` (the default under RESTACT_ISOLATION=process) refuses to start without it,
 # so a suite run there confines nothing. An explicit RESTACT_WORKER_CONFINEMENT wins (the rule: lib/confinement-default.sh).
@@ -101,19 +110,20 @@ test_host_adopt() { TEST_HOST_ADOPTED="$TEST_HOST_ADOPTED ${2:-$RESTACT_TEST_POR
 # A short fixed poll misreads a slow boot as a start.
 # shellcheck disable=SC2034  # the TEST_HOST_* results are read by the calling suite
 test_host_wait_exit() {
-  local pid="$1" bound="$2" t0=$SECONDS; shift 2
+  local pid="$1" bound="$2" t0 now; t0=$(mono_s); shift 2
   TEST_HOST_EXIT='' TEST_HOST_SERVED=0
   while kill -0 "$pid" 2>/dev/null; do
     { [ $# -gt 0 ] && "$@" >/dev/null 2>&1; } && TEST_HOST_SERVED=1
-    if [ "$TEST_HOST_SERVED" = 1 ] || [ $((SECONDS - t0)) -ge "$bound" ]; then
-      TEST_HOST_WAITED=$((SECONDS - t0))
+    now=$(mono_s)
+    if [ "$TEST_HOST_SERVED" = 1 ] || [ $((now - t0)) -ge "$bound" ]; then
+      TEST_HOST_WAITED=$((now - t0))
       kill "$pid" 2>/dev/null; wait "$pid" 2>/dev/null
       return 1
     fi
     sleep 0.1
   done
   wait "$pid"; TEST_HOST_EXIT=$?
-  TEST_HOST_WAITED=$((SECONDS - t0))
+  TEST_HOST_WAITED=$(($(mono_s) - t0))
   [ "$TEST_HOST_EXIT" -le 128 ]
 }
 
@@ -185,6 +195,13 @@ test_host_kill_port() {
   return 0
 }
 
+# test_host_lock_rows [FILE] : the rows of /proc/locks (or FILE), read ten times over, so expect repeats. The kernel
+# gives the table out in pieces, and a lock released between two of them can hide the row of one that is still held.
+test_host_lock_rows() {
+  local f="${1:-/proc/locks}"
+  cat "$f" "$f" "$f" "$f" "$f" "$f" "$f" "$f" "$f" "$f"
+}
+
 # test_host_lock_key_probe LOCKFILE : the /proc/locks key (MAJ:MIN:INODE, hex device) of LOCKFILE, read back from the
 # kernel: take our own flock on a fresh file beside it and copy the device the kernel prints on that row. For when
 # findmnt is missing or says nothing usable. The row is told apart by our pid (flock(1) forks unless -F, so the
@@ -200,7 +217,8 @@ test_host_lock_key_probe() {
   # shellcheck disable=SC2016  # an awk program, not a shell expansion
   prog='$2 == "FLOCK" && $4 == "WRITE" && ($5 == a || $5 == b) && split($6, k, ":") == 3 && k[3] == i { print $6; exit }'
   # shellcheck disable=SC2016  # $$ and $PPID are meant to expand in the inner shell, which is the lock holder
-  row="$(flock -x -w 5 "$probe" sh -c 'awk -v a="$$" -v b="$PPID" -v i="$1" "$2" /proc/locks' sh "$pino" "$prog" 2>/dev/null)"
+  row="$(flock -x -w 5 "$probe" sh -c "$(declare -f test_host_lock_rows)"'
+    test_host_lock_rows | awk -v a="$$" -v b="$PPID" -v i="$1" "$2"' sh "$pino" "$prog" 2>/dev/null)"
   rm -f "$probe"
   [ -n "$row" ] || return 1
   printf '%s:%s\n' "${row%:*}" "$ino"
@@ -220,15 +238,20 @@ test_host_lock_key() {
 }
 
 # test_host_lock_held PID LOCKFILE [ROWS] : status 0 if /proc/locks (or the file ROWS, for synthetic rows in a suite)
-# shows PID holding a write flock on LOCKFILE; 1 if it does not, 2 if no key for LOCKFILE can be built.
+# shows PID holding a write flock on LOCKFILE at some point during the reads; 1 if not (TEST_HOST_LOCK_SEEN then says what was seen), 2 if no key for LOCKFILE can be built.
 # The lock file's recorded pid alone is not proof: a crashed host leaves it behind, and the pid may since
 # belong to anything. A POSIX or read lock, a waiter ("->" rows) and a lock on another device with the same inode
 # number do not count.
 test_host_lock_held() {
-  local pid="$1" lock="$2" locks="${3:-/proc/locks}" key
+  local pid="$1" lock="$2" locks="${3:-/proc/locks}" key rows
+  TEST_HOST_LOCK_SEEN=''
   [ -r "$locks" ] || return 1
   key="$(test_host_lock_key "$lock")" || return 2
-  awk -v p="$pid" -v want="$key" '$2 == "FLOCK" && $4 == "WRITE" && $5 == p && $6 == want { f = 1 } END { exit !f }' "$locks"
+  rows="$(test_host_lock_rows "$locks")"
+  awk -v p="$pid" -v want="$key" '$2 == "FLOCK" && $4 == "WRITE" && $5 == p && $6 == want { f = 1 } END { exit !f }' <<<"$rows" && return 0
+  # shellcheck disable=SC2034  # read by the callers' messages
+  TEST_HOST_LOCK_SEEN="looked for $key; $(awk -v p="$pid" -v i=":${key##*:}" '{ n++ } ($5 == p || $6 == p || index($0 " ", i " ")) && !s[$0]++ { r = r "; " $0 } END { print n + 0 " rows in ten reads" (r == "" ? ", none for the pid or inode" : r) }' <<<"$rows")"
+  return 1
 }
 
 # test_host_kill_locked [PORT [SIGNAL]] : for a restactd lsof cannot see, whose data directory is
@@ -266,7 +289,7 @@ test_host_kill_locked() {
     echo "note: :$port is bound and $lock names pid $pid, but its /proc/locks key could not be worked out (no usable findmnt, and the flock probe beside it failed); leaving it alone." >&2
     return 0
   elif [ "$held" -ne 0 ]; then
-    echo "note: $lock names pid $pid, but /proc/locks does not show that pid holding the lock (the file is stale); leaving :$port alone." >&2
+    echo "note: $lock names pid $pid, but /proc/locks does not show that pid holding the lock (the file is stale); leaving :$port alone. [$TEST_HOST_LOCK_SEEN]" >&2
     return 0
   fi
   if ! kill -"$sig" "$pid" 2>/dev/null; then

@@ -20,13 +20,14 @@
 //!
 //! The user writes `function invoke(input) { ... }`; in an HTTP verb (mode 0x03) a script may define
 //! `function handle(input)` instead and return `{status, headers, body}`. The runner exposes the host
-//! capabilities as JS globals — `log`/`console.log`, `compose(verb, input)`,
+//! capabilities as JS globals — `log` and `console.{log,info,debug,warn,error}`, `compose(verb, input)`,
 //! `publish(topic, name, data)` (event.publish, ADR-0030; gated by the event grant),
 //! `obj.get(k)`/`obj.set(k, v)`/`obj.getAt(path, k)`,
-//! `obj.remove(k)`/`obj.removeAt(path, k)`, and the ambient caller
+//! `obj.remove(k)`/`obj.removeAt(path, k)`, `obj.delete()`/`obj.deleteAt(path)`,
+//! `obj.removeBytes()`/`obj.removeBytesAt(path)`, and the ambient caller
 //! identity `caller.subject()`/`caller.isAnonymous()`/`caller.roles()`/
 //! `caller.scopes()`/`caller.groups()`/`caller.claim(name)` (ADR-0027), and the HTTP view of the
-//! frame, `request.method()`/`request.header(name)` and `response.setStatus(n)`/`setHeader(n, v)`/
+//! frame, `request.method()`/`request.apiRoot()`/`request.header(name)`/`request.query(name)`/`request.queryAll(name)` and `response.setStatus(n)`/`setHeader(n, v)`/
 //! `setContentType(v)` (ADR-0161 D6) — each
 //! bridging to the matching WIT import. Per-verb authority (grants, ACLs, call
 //! graph) is still
@@ -39,8 +40,13 @@
 //! The one environment value the runner reads is `RESTACT_JS_MAX_TICKS`, set by an embedder with no
 //! wasm fuel to lower the interrupt-tick cap (it can never raise it; see `tick_cap`). restactd gives
 //! guests an empty environment, so the built-in cap always applies there.
+#[rustfmt::skip]
 #[allow(warnings)]
 mod bindings;
+#[cfg(test)]
+mod console_tests;
+#[cfg(test)]
+mod finalization_registry_tests;
 mod heap;
 #[cfg(test)]
 mod heap_alloc_tests;
@@ -49,20 +55,68 @@ mod heap_cap_tests;
 #[cfg(test)]
 mod heap_code_tests;
 #[cfg(test)]
+mod internal_error_tests;
+#[cfg(test)]
+mod memlimit_fork_tests;
+#[cfg(test)]
+mod oom_shape_tests;
+#[cfg(test)]
+mod pending_jobs_tests;
+#[cfg(test)]
+mod promise_jobs_tests;
+#[cfg(test)]
+mod qjs_fork_fix_tests;
+#[cfg(test)]
+mod qjs_lazy_global_tests;
+#[cfg(test)]
+mod rebase_regression_tests;
+#[cfg(test)]
+mod refusal_backstop_tests;
+#[cfg(test)]
+mod rope_compare_tests;
+#[cfg(test)]
+mod stack_interrupt_tests;
+#[cfg(test)]
 mod stack_overflow_tests;
+mod web;
+#[cfg(test)]
+mod web_clone_tests;
+#[cfg(test)]
+mod web_crypto_tests;
+#[cfg(test)]
+mod web_heap_measure;
+#[cfg(test)]
+mod web_hostile_tests;
+#[cfg(test)]
+mod web_lazy_tests;
+#[cfg(test)]
+mod web_misc_tests;
+#[cfg(test)]
+mod web_text_tests;
+#[cfg(test)]
+mod web_url_tests;
 
-use bindings::rest_act::plugin::host::{log, LogLevel};
+#[cfg(not(test))]
+use bindings::rest_act::plugin::host::log;
+use bindings::rest_act::plugin::host::LogLevel;
 use bindings::rest_act::plugin::{compose, event, identity, llm, object, request, response};
 use bindings::{Guest, InvocationError, Payload};
+#[cfg(test)]
+use console_tests::log;
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
+use std::collections::hash_map::DefaultHasher;
+use std::collections::HashMap;
+use std::hash::BuildHasherDefault;
 use std::rc::Rc;
 
-use rquickjs::function::Opt;
+use rquickjs::convert::Coerced;
+use rquickjs::function::{Opt, Rest};
 use rquickjs::object::Filter;
+use rquickjs::FromJs;
 use rquickjs::{
     Array, ArrayBuffer, CatchResultExt, CaughtError, Context, Ctx, Exception, Function, IntoJs, Module, Object,
-    Runtime, TypedArray, Value,
+    Persistent, Promise, Runtime, Value,
 };
 
 struct Component;
@@ -191,63 +245,40 @@ const STACK_LIMIT_DETAIL: &str = "script stack limit exceeded";
 /// fuel/epoch/memory limits, and a cleaner error than a raw wasm trap.
 /// The interrupt handler bounds CPU for hosts with no fuel: after `max_ticks` calls it aborts the
 /// script and keeps doing so. Script code cannot catch the abort, and the returned flag lets the
-/// caller report `cpu-budget` whatever error the abort surfaced as. A few QuickJS builtins (the
-/// Promise constructor, thenable lookup, `using` disposal) swallow it and let the script resume;
-/// the handler then stops the whole instance (a wasm trap, not `cpu-budget`) once it is called
-/// `BACKSTOP_CALLS` more times after the trip. The vendored QuickJS (ADR-0182) charges its native
+/// caller report `cpu-budget` whatever error the abort surfaced as. The builtins that catch an
+/// error pass it on, so a trip ends the call where it is raised. Should a helper ever let the script resume, the handler
+/// stops the whole instance (a wasm trap, not `cpu-budget`) once it is called `BACKSTOP_CALLS` more times after the trip.
+/// The vendored QuickJS (ADR-0182) charges its native
 /// builtins by the work they do, so they reach the handler about every 10M fuel; what it does not
 /// charge (a realloc's copy of a heap-sized block, compilation, hashing and the rest of `quickjs/POLL-INVENTORY.md`)
 /// still needs a host with no fuel to bring its own wall-clock bound. `max_ticks` is at most
 /// `MAX_INTERRUPT_TICKS`; an embedder lowers it through `RESTACT_JS_MAX_TICKS` (see `tick_cap`).
-/// A stack overflow is handled the same way without a trip: the engine remembers it
-/// (`stack_overflowed`) and polls at every call and backward branch from then on, the handler stops the
-/// script at each and counts those calls toward the backstop, and `run_mode` reports `memory-limit`
-/// instead of `cpu-budget`.
+/// A stack overflow or a refused allocation is handled the same way without a trip: the engine remembers it
+/// (`stack_overflowed`, `heap_refused`) and the handler stops the script at each poll. After a refusal the engine ends
+/// the call itself (at every poll, when a native call returns and at the entry of a catch or finally clause), so those calls
+/// are not counted toward `BACKSTOP_CALLS`; after an overflow the handler counts them toward `OVERFLOW_BACKSTOP_CALLS`, since the overflow error alone stops
+/// nothing a builtin swallows. `run_mode` reports `memory-limit`
+/// instead of `cpu-budget` for a refusal, and `cpu-budget` for a trip whatever else the engine flagged. The host imports
+/// check the handler's trip and the engine's flags too (`live`), and the answer checks them, since a callback can return a value
+/// after a stop.
 fn new_runtime(max_ticks: u32, heap: usize) -> Result<(Runtime, Rc<Cell<bool>>, heap::Record), InvocationError> {
     // The counting allocator owns the heap cap (< the host's 32 MiB memory limiter, so this one
     // bites) and records a refusal; `set_memory_limit` would refuse first and leave no record.
     let heap_alloc = heap::CountingAlloc::deferred();
+    heap_alloc.register();
     let (refused, cap) = (heap_alloc.record(), heap_alloc.cap());
     let rt = Runtime::new_with_alloc(heap_alloc).map_err(|e| err("internal", e.to_string()))?;
     ENGINE.with(|e| e.set(std::ptr::null_mut()));
+    TRIPPED.with(|t| t.set(false));
     cap.set(heap);
     // Stack cap, measured in the shadow stack, which the vendored QuickJS checks on wasm32 (ADR-0182).
     // Interpreted recursion reaches it before Wasmtime's 1 MiB native stack (see `STACK_LIMIT_BYTES`), so
     // the overflow is uncatchable and `run_mode` reports it, not the engine's trap.
     rt.set_max_stack_size(STACK_LIMIT_BYTES);
     let tripped = Rc::new(Cell::new(false));
-    let flag = tripped.clone();
-    let mut ticks: u32 = 0;
-    let mut after_trip: u32 = 0;
-    let mut after_overflow: u32 = 0;
-    rt.set_interrupt_handler(Some(Box::new(move || {
-        // After an overflow the engine polls at every call and backward branch, and this stops the script
-        // first, before a tick is counted: the overflow is not a trip, so a swallow on a host with a small
-        // cap still ends `memory-limit` (`run_mode`). The calls count toward the backstop, with its own allowance.
-        if stack_overflowed_in_engine() {
-            after_overflow += 1;
-            if after_overflow > OVERFLOW_BACKSTOP_CALLS {
-                backstop();
-            }
-            return true;
-        }
-        ticks = ticks.saturating_add(1);
-        // Read the monotonic clock and discard it, so a host with no fuel or epochs can end a
-        // runaway script by trapping in its clock import at its deadline. On the costliest simple
-        // loop measured the handler runs about every 7.8M fuel (under a millisecond), and the read
-        // costs well under 1%.
-        core::hint::black_box(std::time::Instant::now());
-        if ticks > max_ticks {
-            flag.set(true);
-        }
-        if flag.get() {
-            after_trip += 1;
-            if after_trip > BACKSTOP_CALLS {
-                backstop();
-            }
-        }
-        flag.get()
-    })));
+    TRIP_FLAG.with(|f| *f.borrow_mut() = Some(tripped.clone()));
+    POLL.with(|p| p.set(PollState { ticks: 0, max: max_ticks, after_trip: 0, after_overflow: 0 }));
+    rt.set_interrupt_handler(Some(Box::new(poll_tick)));
     Ok((rt, tripped, refused))
 }
 
@@ -264,6 +295,8 @@ extern "C" {
     /// Defined by the vendored QuickJS (ADR-0182), declared in no header: whether this runtime ever raised its
     /// stack overflow. Only the engine sets it, so a script cannot, and a swallowing builtin cannot clear it.
     fn JS_HasStackOverflowed(rt: *mut rquickjs::qjs::JSRuntime) -> bool;
+    /// The same for a refused allocation: set where the engine meets the refusal, whether or not it reports it.
+    fn JS_HasHeapRefused(rt: *mut rquickjs::qjs::JSRuntime) -> bool;
 }
 
 thread_local! {
@@ -271,8 +304,129 @@ thread_local! {
     /// whose runtime rquickjs does not expose. `run_mode` sets it once its context exists and clears it
     /// before the runtime is dropped; `new_runtime` clears it, so a runtime nobody registered reads false.
     static ENGINE: Cell<*mut rquickjs::qjs::JSRuntime> = const { Cell::new(std::ptr::null_mut()) };
+    /// Whether the handler tripped the tick cap in this call, for the host imports and the handle-return check, which have no
+    /// handle on the `Rc` `new_runtime` returns. `new_runtime` clears it.
+    static TRIPPED: Cell<bool> = const { Cell::new(false) };
+    /// The handler's counters for the call in progress; `new_runtime` resets them. Native code that charges the interrupt budget
+    /// (`web::meter`, through `JS_ChargeInterrupt`) reaches the same handler, so a trip from either reads the same.
+    static POLL: Cell<PollState> = const { Cell::new(PollState { ticks: 0, max: 0, after_trip: 0, after_overflow: 0 }) };
+    /// The flag `new_runtime` returned, so a trip raised by native code reaches the caller's copy.
+    static TRIP_FLAG: RefCell<Option<Rc<Cell<bool>>>> = const { RefCell::new(None) };
 }
 
+#[derive(Clone, Copy)]
+struct PollState {
+    ticks: u32,
+    max: u32,
+    after_trip: u32,
+    after_overflow: u32,
+}
+
+/// One tick of the interrupt budget: the engine's handler at every poll that reaches it, a `web::meter` charge for native work
+/// included. True when the script must stop.
+fn poll_tick() -> bool {
+    // Every call reads the clock, the overflow branch included, so a host with no fuel can end a runaway
+    // script by trapping in the import (ADR-0182, the clock-trap contract).
+    core::hint::black_box(std::time::Instant::now());
+    // After an overflow or a refusal the engine polls at every call and backward branch, and this stops the
+    // script before a tick is counted: neither is a trip, so a swallow on a host with a small cap still ends
+    // `memory-limit` (`run_mode`). Only an overflow's calls count toward the backstop: after a refusal the engine
+    // ends every call itself, however many disposers or handlers a script has queued (ADR-0179 D9).
+    if stopping_in_engine() {
+        if stack_overflowed_in_engine() {
+            let mut s = POLL.with(Cell::get);
+            s.after_overflow += 1;
+            POLL.with(|p| p.set(s));
+            if s.after_overflow > OVERFLOW_BACKSTOP_CALLS {
+                backstop();
+            }
+        }
+        return true;
+    }
+    let mut s = POLL.with(Cell::get);
+    s.ticks = s.ticks.saturating_add(1);
+    if s.ticks > s.max {
+        TRIPPED.with(|t| t.set(true));
+        TRIP_FLAG.with(|f| {
+            if let Some(flag) = f.borrow().as_ref() {
+                flag.set(true);
+            }
+        });
+    }
+    let tripped = tripped_in_handler();
+    if tripped {
+        s.after_trip += 1;
+    }
+    POLL.with(|p| p.set(s));
+    if tripped && s.after_trip > BACKSTOP_CALLS {
+        backstop();
+    }
+    tripped
+}
+
+/// Whether the engine is stopping the script: it raised its stack overflow or met a refused allocation.
+fn stopping_in_engine() -> bool {
+    stack_overflowed_in_engine() || heap_refused_in_engine()
+}
+
+/// Whether the engine's heap-refused flag is set in the registered runtime.
+fn heap_refused_in_engine() -> bool {
+    let rt = ENGINE.with(|e| e.get());
+    // SAFETY: as in `stack_overflowed_in_engine`.
+    !rt.is_null() && unsafe { JS_HasHeapRefused(rt) }
+}
+
+/// The answer a stopped call ends with, from the stops in the order `run_mode` reports them: a trip, then a stack overflow,
+/// then a refusal. Nothing the script computed after the stop is read, so the text is fixed.
+fn stop_answer(tripped: bool, overflowed: bool, refused: Option<heap::Cause>) -> Option<InvocationError> {
+    if tripped {
+        return Some(cpu_budget());
+    }
+    if overflowed {
+        return Some(stack_limit());
+    }
+    refused.map(|cause| {
+        err(
+            "memory-limit",
+            match cause {
+                heap::Cause::Cap => "script heap limit exceeded",
+                heap::Cause::Backing => "memory limit exceeded",
+            },
+        )
+    })
+}
+
+/// Whether the handler tripped the tick cap in the call in progress.
+fn tripped_in_handler() -> bool {
+    TRIPPED.with(|t| t.get())
+}
+
+/// The stop the engine itself raised in the call in progress (an overflow or a refusal), read from its flags.
+fn engine_stop() -> Option<InvocationError> {
+    stop_answer(false, stack_overflowed_in_engine(), heap_refused_in_engine().then_some(heap::Cause::Cap))
+}
+
+/// The answer the call in progress must end with, if it has stopped: the handler's trip, then the engine's own stops, in the
+/// order of `stop_answer`. Nothing reads script's result once this is `Some`.
+fn stopped_now() -> Option<InvocationError> {
+    stop_answer(tripped_in_handler(), false, None).or_else(engine_stop)
+}
+
+/// Called by every host import that takes an argument, after it has converted its arguments and before it acts. Converting an
+/// argument runs script (a `toJSON`, a getter), and a callback that returns after the call stopped (a trip the handler raised, a
+/// refusal an opcode ignored) hands back a value the script never computed. The import then neither
+/// calls the host nor reaches an effect (a log line, an event), and raises the stop's own error; the call ends with its fixed text
+/// (`run_mode`). The imports that take no argument (`obj.path`, `obj.getBytes`, `obj.shape`, the ambient `caller` reads and
+/// `request.method`) have no script value to carry and carry no check: they cause no effect, and no builtin turns a stop into a value, so the
+/// script does not run on to them.
+fn live(ctx: &Ctx) -> rquickjs::Result<()> {
+    match stopped_now() {
+        Some(e) => Err(throw(ctx, &e.code, &e.message)),
+        None => Ok(()),
+    }
+}
+
+/// Whether the engine raised its stack overflow in the registered runtime.
 fn stack_overflowed_in_engine() -> bool {
     let rt = ENGINE.with(|e| e.get());
     // SAFETY: a non-null pointer is the runtime that owns the calling handler, alive until `EngineGuard` clears it.
@@ -308,6 +462,25 @@ fn stack_overflowed(ctx: &Ctx) -> bool {
     unsafe { JS_HasStackOverflowed(rquickjs::qjs::JS_GetRuntime(ctx.as_raw().as_ptr())) }
 }
 
+/// Whether the engine met a refused allocation in this runtime during the call. The record the counting allocator keeps
+/// says why; this is the engine's own flag, which also covers a refusal the engine ignored.
+fn heap_refused(ctx: &Ctx) -> bool {
+    // SAFETY: `ctx` is a live context of the runtime.
+    unsafe { JS_HasHeapRefused(rquickjs::qjs::JS_GetRuntime(ctx.as_raw().as_ptr())) }
+}
+
+/// Starts the next call on a runtime that stopped: a refused allocation or an overflow ends the call and the engine runs no
+/// script after it, so a test that reuses the runtime afterwards (to read what the call left, or to release it) says so
+/// here. The runner serves one call per runtime and never needs this.
+#[cfg(test)]
+fn reset_stopping(ctx: &Ctx) {
+    extern "C" {
+        fn JS_ResetStopping(rt: *mut rquickjs::qjs::JSRuntime);
+    }
+    // SAFETY: `ctx` is a live context of the runtime.
+    unsafe { JS_ResetStopping(rquickjs::qjs::JS_GetRuntime(ctx.as_raw().as_ptr())) }
+}
+
 /// The error an overflowed stack reports, the way an exhausted heap does (ADR-0179): the code the
 /// host already maps to 507, with a fixed detail.
 fn stack_limit() -> InvocationError {
@@ -335,9 +508,11 @@ fn forged_sentence(code: &str, message: &str) -> String {
 }
 
 /// Codes the host trusts only from a runner that raised them itself (pinned to the host's list).
-const RUNNER_CODES: &[&str] = &["cpu-budget", "memory-limit", "internal", "invalid-verb-response"];
+const RUNNER_CODES: &[&str] = &["cpu-budget", "memory-limit", "internal", "invalid-verb-response", "script-error"];
 
 thread_local! {
+    /// Set by the first `invoke`; a wasm instance has one copy of thread-local state, so this is per instance.
+    static SERVED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// The tagged messages `throw` built for a runner code, so a script that types the tag itself
     /// is not mistaken for the host (ADR-0147).
     static MINTED: std::cell::RefCell<std::collections::HashSet<String>> = std::cell::RefCell::new(std::collections::HashSet::new());
@@ -356,7 +531,8 @@ fn binary_to_js<'js>(ctx: &Ctx<'js>, v: Option<(String, Vec<u8>)>) -> rquickjs::
     }
     let out = Object::new(ctx.clone())?;
     out.set("contentType", content_type)?;
-    out.set("data", TypedArray::<u8>::new(ctx.clone(), data)?)?;
+    // The bytes are copied into the script heap, so the cap counts them (an adopted `Vec` would not be).
+    out.set("data", web::buffer::new_uint8_array(ctx, &data)?)?;
     Ok(out.into_value())
 }
 
@@ -382,7 +558,13 @@ fn js_to_pv<'js>(ctx: &Ctx<'js>, v: Value<'js>) -> rquickjs::Result<object::Prop
     if let Some(s) = v.as_string() {
         return Ok(object::PropertyValue::Text(s.to_string()?));
     }
-    let bad = || throw(ctx, "invalid-input", "a property value must be a string, number, boolean, array or object (not null/undefined)");
+    let bad = || {
+        throw(
+            ctx,
+            "invalid-input",
+            "a property value must be a string, number, boolean, array or object (not null/undefined)",
+        )
+    };
     if v.is_undefined() || v.is_null() {
         return Err(bad());
     }
@@ -456,7 +638,7 @@ impl<'js> IntoJs<'js> for JsQueryPage {
 }
 
 /// One completion (ADR-0095 D3) crossing into JS as
-/// `{ text, stopReason, model, usage: { inputTokens, outputTokens,
+/// `{ text, droppedContent, stopReason, model, usage: { inputTokens, outputTokens,
 /// cacheReadTokens, estimatedUsdMicros, meterTier } }` — the D3 illustrative
 /// js-runner binding's exact shape. `estimatedUsdMicros` is `null`, not
 /// `undefined`, when the connector's meter tier reports none
@@ -477,6 +659,7 @@ impl<'js> IntoJs<'js> for JsCompletion {
         usage.set("meterTier", self.0.usage.meter_tier)?;
         let o = Object::new(ctx.clone())?;
         o.set("text", self.0.text)?;
+        o.set("droppedContent", self.0.dropped_content)?;
         o.set("stopReason", self.0.stop_reason)?;
         o.set("model", self.0.model)?;
         o.set("usage", usage)?;
@@ -506,15 +689,13 @@ impl<'js> IntoJs<'js> for JsCompletion {
 /// but the code did not: a malformed request surfaced as a raw, untagged
 /// rquickjs conversion error (`Error converting from js 'X' into type 'Y'`)
 /// instead.
-fn read_completion_request<'js>(
-    ctx: &Ctx<'js>,
-    req: &Object<'js>,
-) -> rquickjs::Result<llm::CompletionRequest> {
+fn read_completion_request<'js>(ctx: &Ctx<'js>, req: &Object<'js>) -> rquickjs::Result<llm::CompletionRequest> {
     let invalid = |detail: String| throw(ctx, "invalid-input", &detail);
     // A read that failed with a pending exception ran guest code (a getter, a `toString`), and the exception may be
     // the uncatchable overflow or interrupt: it stays as raised. Only a value of the wrong type is `invalid-input`
     // (the rule `js_to_pv` follows, ADR-0182).
-    let field = |e: rquickjs::Error, detail: String| if matches!(e, rquickjs::Error::Exception) { e } else { invalid(detail) };
+    let field =
+        |e: rquickjs::Error, detail: String| if matches!(e, rquickjs::Error::Exception) { e } else { invalid(detail) };
 
     let connector: String = req
         .get::<_, Option<String>>("connector")
@@ -526,10 +707,9 @@ fn read_completion_request<'js>(
     let model: Option<String> = req
         .get::<_, Option<String>>("model")
         .map_err(|e| field(e, "`model` must be a string when present".to_string()))?;
-    let max_output_tokens: Option<u32> =
-        req.get::<_, Option<u32>>("maxOutputTokens").map_err(|e| {
-            field(e, "`maxOutputTokens` must be a non-negative integer when present".to_string())
-        })?;
+    let max_output_tokens: Option<u32> = req
+        .get::<_, Option<u32>>("maxOutputTokens")
+        .map_err(|e| field(e, "`maxOutputTokens` must be a non-negative integer when present".to_string()))?;
     let temperature: Option<f32> = req
         .get::<_, Option<f32>>("temperature")
         .map_err(|e| field(e, "`temperature` must be a number when present".to_string()))?;
@@ -551,29 +731,13 @@ fn read_completion_request<'js>(
         messages.push(llm::Message { role, content });
     }
     if messages.is_empty() {
-        return Err(invalid(
-            "`messages` must contain at least one entry".to_string(),
-        ));
+        return Err(invalid("`messages` must contain at least one entry".to_string()));
     }
-    Ok(llm::CompletionRequest {
-        connector,
-        system,
-        messages,
-        model,
-        max_output_tokens,
-        temperature,
-    })
+    Ok(llm::CompletionRequest { connector, system, messages, model, max_output_tokens, temperature })
 }
 
 /// The WIT argument tuple `obj.query(opts)` builds from its options object.
-type QueryArgs = (
-    String,
-    Option<String>,
-    bool,
-    Option<(String, String)>,
-    u32,
-    Option<object::QueryCursor>,
-);
+type QueryArgs = (String, Option<String>, bool, Option<(String, String)>, u32, Option<object::QueryCursor>);
 
 /// Read the `obj.query(opts)` options object into [`QueryArgs`]. Every field is
 /// optional and defaults to the WIT default (whole store, path order, ascending, no
@@ -602,29 +766,99 @@ fn query_opts(opts: Opt<Object<'_>>) -> rquickjs::Result<QueryArgs> {
         }),
         None => None,
     };
-    Ok((
-        prefix.unwrap_or_default(),
-        order_by,
-        descending.unwrap_or(false),
-        predicate,
-        limit.unwrap_or(0),
-        cursor,
-    ))
+    Ok((prefix.unwrap_or_default(), order_by, descending.unwrap_or(false), predicate, limit.unwrap_or(0), cursor))
 }
 
 /// Recover `(code, message)` from an uncaught exception carrying the host tag;
-/// `None` for a genuine script-level throw.
+/// `None` for a genuine script-level throw, a tag whose code has no closing U+0001 included.
 fn host_error_from(caught: &CaughtError) -> Option<(String, String)> {
     let msg = match caught {
         CaughtError::Exception(e) => e.message()?,
         _ => return None,
     };
-    let rest = msg.strip_prefix(HOST_ERR_TAG)?;
-    let (code, message) = rest.split_once('\u{1}').unwrap_or((rest, ""));
+    let (code, message) = msg.strip_prefix(HOST_ERR_TAG)?.split_once('\u{1}')?;
     if RUNNER_CODES.contains(&code) && !MINTED.with(|m| m.borrow().contains(msg.as_str())) {
         return Some(("invalid-input".to_string(), forged_sentence(code, message)));
     }
     Some((code.to_string(), message.to_string()))
+}
+
+/// The most of a log line the runner hands the host: built from many arguments, a line lives outside the script heap.
+const LOG_LINE_MAX_BYTES: usize = 64 * 1024;
+
+/// Appends the `i`th argument's text to a log line, cut at [`LOG_LINE_MAX_BYTES`] on a character boundary.
+fn push_bounded(line: &mut String, i: usize, text: &str) {
+    if line.len() < LOG_LINE_MAX_BYTES {
+        if i > 0 {
+            line.push(' ');
+        }
+        let mut fits = text.len().min(LOG_LINE_MAX_BYTES.saturating_sub(line.len()));
+        while !text.is_char_boundary(fits) {
+            fits -= 1;
+        }
+        line.push_str(&text[..fits]);
+    }
+}
+
+/// Refuse any argument to a no-argument destructive method: a path meant for the `At` form must never act on the bound object.
+fn no_args(ctx: &Ctx, args: &Rest<Value>, message: &str) -> rquickjs::Result<()> {
+    if args.0.is_empty() {
+        Ok(())
+    } else {
+        Err(throw(ctx, "invalid-input", message))
+    }
+}
+
+/// A logging global: any number of arguments of any type, each formatted by [`log_text`] and joined with a space,
+/// written at `level`. Every argument is formatted, past the line bound too, so one that cannot be still throws.
+fn log_fn<'js>(ctx: &Ctx<'js>, level: LogLevel) -> rquickjs::Result<Function<'js>> {
+    Function::new(ctx.clone(), move |ctx: Ctx<'js>, args: Rest<Value<'js>>| -> rquickjs::Result<()> {
+        let mut line = String::new();
+        for (i, v) in args.0.into_iter().enumerate() {
+            let text = log_text(&ctx, v)?;
+            push_bounded(&mut line, i, &text);
+        }
+        live(&ctx)?;
+        log(level, &line);
+        Ok(())
+    })
+}
+
+/// One logged value as text (the formats are in docs/guides/javascript.md). Formatting runs script, so its failure stays
+/// raised and nothing is logged, the rule `js_to_pv` follows.
+fn log_text<'js>(ctx: &Ctx<'js>, v: Value<'js>) -> rquickjs::Result<String> {
+    if let Some(s) = v.as_string() {
+        return s.to_string();
+    }
+    if let Some(sym) = v.as_symbol() {
+        let d = sym.description()?;
+        return Ok(if d.is_undefined() {
+            "Symbol()".to_string()
+        } else {
+            format!("Symbol({})", Coerced::<String>::from_js(ctx, d)?.0)
+        });
+    }
+    if let Some(f) = v.as_function() {
+        let name: Value = f.get("name")?;
+        return Ok(match name.as_string().map(|s| s.to_string()).transpose()? {
+            Some(n) if !n.is_empty() => format!("[Function: {n}]"),
+            _ => "[Function (anonymous)]".to_string(),
+        });
+    }
+    if v.is_error() {
+        let text = Coerced::<String>::from_js(ctx, v.clone())?.0;
+        let stack: Value = v.as_object().map_or_else(|| Ok(Value::new_undefined(ctx.clone())), |o| o.get("stack"))?;
+        return Ok(match stack.as_string().map(|s| s.to_string()).transpose()? {
+            Some(st) if !st.trim().is_empty() => format!("{text}\n{}", st.trim_end()),
+            _ => text,
+        });
+    }
+    if v.is_object() {
+        if let Some(j) = ctx.json_stringify(v.clone())? {
+            return j.to_string();
+        }
+    }
+    Ok(Coerced::<String>::from_js(ctx, v)?.0)
 }
 
 /// Install the host-capability globals a script may call. The lifetime `'js` is
@@ -633,24 +867,26 @@ fn host_error_from(caught: &CaughtError) -> Option<(String, String)> {
 fn install_globals<'js>(ctx: &Ctx<'js>) -> rquickjs::Result<()> {
     let g = ctx.globals();
 
-    // log(msg) and console.log(msg) → host.log.
-    let log_fn = Function::new(ctx.clone(), |msg: String| log(LogLevel::Info, &msg))?;
-    g.set("log", log_fn.clone())?;
+    // log(...) and console.{log,info,debug,warn,error}(...) → host.log at the method's level.
+    g.set("log", log_fn(ctx, LogLevel::Info)?)?;
     let console = Object::new(ctx.clone())?;
-    console.set("log", log_fn)?;
+    console.set("log", log_fn(ctx, LogLevel::Info)?)?;
+    console.set("info", log_fn(ctx, LogLevel::Info)?)?;
+    console.set("debug", log_fn(ctx, LogLevel::Debug)?)?;
+    console.set("warn", log_fn(ctx, LogLevel::Warn)?)?;
+    console.set("error", log_fn(ctx, LogLevel::Error)?)?;
     g.set("console", console)?;
 
     // compose(verb, input?) → callee output string; throws on a compose error.
-    let compose_fn = Function::new(
-        ctx.clone(),
-        |ctx: Ctx, verb: String, input: Opt<String>| -> rquickjs::Result<String> {
+    let compose_fn =
+        Function::new(ctx.clone(), |ctx: Ctx, verb: String, input: Opt<String>| -> rquickjs::Result<String> {
+            live(&ctx)?;
             let body = input.0.unwrap_or_default();
             match compose::invoke(&verb, body.as_bytes()) {
                 Ok(out) => Ok(String::from_utf8_lossy(&out).into_owned()),
                 Err(e) => Err(throw(&ctx, &e.code, &e.message)),
             }
-        },
-    )?;
+        })?;
     g.set("compose", compose_fn)?;
 
     // publish(topic, name, data?) → event.publish (ADR-0030); throws if the verb
@@ -658,6 +894,7 @@ fn install_globals<'js>(ctx: &Ctx<'js>) -> rquickjs::Result<()> {
     let publish_fn = Function::new(
         ctx.clone(),
         |ctx: Ctx, topic: String, name: String, data: Opt<String>| -> rquickjs::Result<()> {
+            live(&ctx)?;
             match event::publish(&topic, &name, &data.0.unwrap_or_default()) {
                 Ok(()) => Ok(()),
                 Err(e) => Err(throw(&ctx, &e.code, &e.message)),
@@ -689,10 +926,17 @@ fn install_globals<'js>(ctx: &Ctx<'js>) -> rquickjs::Result<()> {
             }
         })?,
     )?;
-    obj.set("get", Function::new(ctx.clone(), |ctx: Ctx<'js>, key: String| opt_pv_to_js(&ctx, object::get(&key)))?)?;
+    obj.set(
+        "get",
+        Function::new(ctx.clone(), |ctx: Ctx<'js>, key: String| -> rquickjs::Result<Value<'js>> {
+            live(&ctx)?;
+            opt_pv_to_js(&ctx, object::get(&key))
+        })?,
+    )?;
     obj.set(
         "getAt",
-        Function::new(ctx.clone(), |ctx: Ctx<'js>, path: String, key: String| {
+        Function::new(ctx.clone(), |ctx: Ctx<'js>, path: String, key: String| -> rquickjs::Result<Value<'js>> {
+            live(&ctx)?;
             opt_pv_to_js(&ctx, object::get_at(&path, &key))
         })?,
     )?;
@@ -705,6 +949,7 @@ fn install_globals<'js>(ctx: &Ctx<'js>) -> rquickjs::Result<()> {
     obj.set(
         "getBytesAt",
         Function::new(ctx.clone(), |ctx: Ctx<'js>, path: String| -> rquickjs::Result<Value<'js>> {
+            live(&ctx)?;
             binary_to_js(&ctx, object::get_bytes_at(&path))
         })?,
     )?;
@@ -712,6 +957,7 @@ fn install_globals<'js>(ctx: &Ctx<'js>) -> rquickjs::Result<()> {
         "set",
         Function::new(ctx.clone(), |ctx: Ctx<'js>, key: String, val: Value<'js>| -> rquickjs::Result<()> {
             let val = js_to_pv(&ctx, val)?;
+            live(&ctx)?;
             object::set(&key, &val).map_err(|e| throw(&ctx, &e.code, &e.message))
         })?,
     )?;
@@ -720,13 +966,48 @@ fn install_globals<'js>(ctx: &Ctx<'js>) -> rquickjs::Result<()> {
     obj.set(
         "remove",
         Function::new(ctx.clone(), |ctx: Ctx, key: String| -> rquickjs::Result<()> {
+            live(&ctx)?;
             object::remove(&key).map_err(|e| throw(&ctx, &e.code, &e.message))
         })?,
     )?;
     obj.set(
         "removeAt",
         Function::new(ctx.clone(), |ctx: Ctx, path: String, key: String| -> rquickjs::Result<()> {
+            live(&ctx)?;
             object::remove_at(&path, &key).map_err(|e| throw(&ctx, &e.code, &e.message))
+        })?,
+    )?;
+    // obj.delete / obj.deleteAt → the object-delete feature: delete the bound object / another object
+    // (a data-plane DELETE's authority), and obj.removeBytes / obj.removeBytesAt remove its binary
+    // value only. Same errors as remove.
+    obj.set(
+        "delete",
+        Function::new(ctx.clone(), |ctx: Ctx, args: Rest<Value>| -> rquickjs::Result<()> {
+            live(&ctx)?;
+            no_args(&ctx, &args, "obj.delete takes no arguments; use obj.deleteAt(path)")?;
+            object::delete().map_err(|e| throw(&ctx, &e.code, &e.message))
+        })?,
+    )?;
+    obj.set(
+        "deleteAt",
+        Function::new(ctx.clone(), |ctx: Ctx, path: String| -> rquickjs::Result<()> {
+            live(&ctx)?;
+            object::delete_at(&path).map_err(|e| throw(&ctx, &e.code, &e.message))
+        })?,
+    )?;
+    obj.set(
+        "removeBytes",
+        Function::new(ctx.clone(), |ctx: Ctx, args: Rest<Value>| -> rquickjs::Result<()> {
+            live(&ctx)?;
+            no_args(&ctx, &args, "obj.removeBytes takes no arguments; use obj.removeBytesAt(path)")?;
+            object::remove_bytes().map_err(|e| throw(&ctx, &e.code, &e.message))
+        })?,
+    )?;
+    obj.set(
+        "removeBytesAt",
+        Function::new(ctx.clone(), |ctx: Ctx, path: String| -> rquickjs::Result<()> {
+            live(&ctx)?;
+            object::remove_bytes_at(&path).map_err(|e| throw(&ctx, &e.code, &e.message))
         })?,
     )?;
     // obj.setSubject / obj.setSubjectAt → object-set-subject: write the caller's real subject
@@ -734,12 +1015,14 @@ fn install_globals<'js>(ctx: &Ctx<'js>) -> rquickjs::Result<()> {
     obj.set(
         "setSubject",
         Function::new(ctx.clone(), |ctx: Ctx, key: String| -> rquickjs::Result<()> {
+            live(&ctx)?;
             object::set_subject(&key).map_err(|e| throw(&ctx, &e.code, &e.message))
         })?,
     )?;
     obj.set(
         "setSubjectAt",
         Function::new(ctx.clone(), |ctx: Ctx, path: String, key: String| -> rquickjs::Result<()> {
+            live(&ctx)?;
             object::set_subject_at(&path, &key).map_err(|e| throw(&ctx, &e.code, &e.message))
         })?,
     )?;
@@ -751,6 +1034,7 @@ fn install_globals<'js>(ctx: &Ctx<'js>) -> rquickjs::Result<()> {
             ctx.clone(),
             |ctx: Ctx<'js>, path: String, key: String, val: Value<'js>| -> rquickjs::Result<()> {
                 let val = js_to_pv(&ctx, val)?;
+                live(&ctx)?;
                 object::set_at(&path, &key, &val).map_err(|e| throw(&ctx, &e.code, &e.message))
             },
         )?,
@@ -780,8 +1064,8 @@ fn install_globals<'js>(ctx: &Ctx<'js>) -> rquickjs::Result<()> {
                     Some(v) => js_to_expected(&ctx, v)?,
                     None => None,
                 };
-                object::set_at_if(&path, &key, &val, expected.as_ref())
-                    .map_err(|e| throw(&ctx, &e.code, &e.message))
+                live(&ctx)?;
+                object::set_at_if(&path, &key, &val, expected.as_ref()).map_err(|e| throw(&ctx, &e.code, &e.message))
             },
         )?,
     )?;
@@ -803,27 +1087,24 @@ fn install_globals<'js>(ctx: &Ctx<'js>) -> rquickjs::Result<()> {
     // A pure read, so `function` verbs may call it (view verbs are the point).
     obj.set(
         "query",
-        Function::new(ctx.clone(), |opts: Opt<Object>| -> rquickjs::Result<JsQueryPage> {
+        Function::new(ctx.clone(), |ctx: Ctx, opts: Opt<Object>| -> rquickjs::Result<JsQueryPage> {
             let (prefix, order_by, descending, predicate, limit, cursor) = query_opts(opts)?;
+            live(&ctx)?;
             let pred = predicate.as_ref().map(|(k, v)| (k.as_str(), v.as_str()));
-            Ok(JsQueryPage(object::query(
-                &prefix,
-                order_by.as_deref(),
-                descending,
-                pred,
-                limit,
-                cursor.as_ref(),
-            )))
+            Ok(JsQueryPage(object::query(&prefix, order_by.as_deref(), descending, pred, limit, cursor.as_ref())))
         })?,
     )?;
     obj.set("shape", Function::new(ctx.clone(), || JsShape(object::shape()))?)?;
     obj.set(
         "shapeAt",
-        Function::new(ctx.clone(), |path: String| JsShape(object::shape_at(&path)))?,
+        Function::new(ctx.clone(), |ctx: Ctx, path: String| -> rquickjs::Result<JsShape> {
+            live(&ctx)?;
+            Ok(JsShape(object::shape_at(&path)))
+        })?,
     )?;
     g.set("obj", obj)?;
 
-    // llm.complete(req) → { text, stopReason, model, usage } (ADR-0095 D3):
+    // llm.complete(req) → { text, droppedContent, stopReason, model, usage } (ADR-0095 D3):
     // ONE bounded, synchronous, text-only model completion through a
     // governed connector object, named by `req.connector`. Present in every
     // runner build from the `llm` import on (the runner's world is the SUPERSET
@@ -843,16 +1124,14 @@ fn install_globals<'js>(ctx: &Ctx<'js>) -> rquickjs::Result<()> {
     let llm_obj = Object::new(ctx.clone())?;
     llm_obj.set(
         "complete",
-        Function::new(
-            ctx.clone(),
-            |ctx: Ctx<'js>, req: Object<'js>| -> rquickjs::Result<JsCompletion> {
-                let request = read_completion_request(&ctx, &req)?;
-                match llm::complete(&request) {
-                    Ok(resp) => Ok(JsCompletion(resp)),
-                    Err(e) => Err(throw(&ctx, &e.code, &e.message)),
-                }
-            },
-        )?,
+        Function::new(ctx.clone(), |ctx: Ctx<'js>, req: Object<'js>| -> rquickjs::Result<JsCompletion> {
+            let request = read_completion_request(&ctx, &req)?;
+            live(&ctx)?;
+            match llm::complete(&request) {
+                Ok(resp) => Ok(JsCompletion(resp)),
+                Err(e) => Err(throw(&ctx, &e.code, &e.message)),
+            }
+        })?,
     )?;
     g.set("llm", llm_obj)?;
 
@@ -882,7 +1161,13 @@ fn install_globals<'js>(ctx: &Ctx<'js>) -> rquickjs::Result<()> {
             identity::groups().into_js(&ctx)
         })?,
     )?;
-    caller.set("claim", Function::new(ctx.clone(), |name: String| identity::claim(&name))?)?;
+    caller.set(
+        "claim",
+        Function::new(ctx.clone(), |ctx: Ctx, name: String| -> rquickjs::Result<Option<String>> {
+            live(&ctx)?;
+            Ok(identity::claim(&name))
+        })?,
+    )?;
     // invoker() (ADR-0084): UNLIKE every other `caller.*` binding above, this
     // one is NOT ambient — the host returns null unless THIS verb was deployed
     // with the `?invoker=1` grant. No JS-side gating needed: the host enforces
@@ -905,12 +1190,35 @@ fn install_globals<'js>(ctx: &Ctx<'js>) -> rquickjs::Result<()> {
     // in a verb deployed without `http=true` any call, `method()` and `header()` included, ends 500 `trap`.
     let request_obj = Object::new(ctx.clone())?;
     request_obj.set("method", Function::new(ctx.clone(), request::method)?)?;
+    request_obj.set("apiRoot", Function::new(ctx.clone(), request::api_root)?)?;
     request_obj.set(
         "header",
         Function::new(ctx.clone(), |ctx: Ctx<'js>, name: String| -> rquickjs::Result<Value<'js>> {
+            live(&ctx)?;
             match request::header(&name) {
                 Ok(Some(v)) => v.into_js(&ctx),
                 Ok(None) => Ok(Value::new_null(ctx.clone())),
+                Err(e) => Err(throw(&ctx, &e.code, &e.message)),
+            }
+        })?,
+    )?;
+    request_obj.set(
+        "query",
+        Function::new(ctx.clone(), |ctx: Ctx<'js>, name: String| -> rquickjs::Result<Value<'js>> {
+            live(&ctx)?;
+            match request::query(&name) {
+                Ok(Some(v)) => v.into_js(&ctx),
+                Ok(None) => Ok(Value::new_null(ctx.clone())),
+                Err(e) => Err(throw(&ctx, &e.code, &e.message)),
+            }
+        })?,
+    )?;
+    request_obj.set(
+        "queryAll",
+        Function::new(ctx.clone(), |ctx: Ctx<'js>, name: String| -> rquickjs::Result<Value<'js>> {
+            live(&ctx)?;
+            match request::query_all(&name) {
+                Ok(v) => v.into_js(&ctx),
                 Err(e) => Err(throw(&ctx, &e.code, &e.message)),
             }
         })?,
@@ -921,24 +1229,246 @@ fn install_globals<'js>(ctx: &Ctx<'js>) -> rquickjs::Result<()> {
         "setStatus",
         Function::new(ctx.clone(), |ctx: Ctx<'js>, status: Value<'js>| -> rquickjs::Result<()> {
             // The same integer-in-range rule as a returned `status`; the host's table decides the rest.
-            let status = status.as_number().and_then(status_u16).ok_or_else(|| rquickjs::Error::new_from_js("value", "u16"))?;
+            let status =
+                status.as_number().and_then(status_u16).ok_or_else(|| rquickjs::Error::new_from_js("value", "u16"))?;
+            live(&ctx)?;
             response::set_status(status).map_err(|e| throw(&ctx, &e.code, &e.message))
         })?,
     )?;
     response_obj.set(
         "setHeader",
         Function::new(ctx.clone(), |ctx: Ctx, name: String, value: String| -> rquickjs::Result<()> {
+            live(&ctx)?;
             response::set_header(&name, &value).map_err(|e| throw(&ctx, &e.code, &e.message))
         })?,
     )?;
     response_obj.set(
         "setContentType",
         Function::new(ctx.clone(), |ctx: Ctx, value: String| -> rquickjs::Result<()> {
+            live(&ctx)?;
             response::set_content_type(&value).map_err(|e| throw(&ctx, &e.code, &e.message))
         })?,
     )?;
     g.set("response", response_obj)?;
+    web::install(ctx)?;
+    #[cfg(test)]
+    install_test_absorber(ctx)?;
     Ok(())
+}
+
+/// Test-only globals `__absorb(f)` and `new __AbsorbCtor(f)`: each calls `f` and drops whatever it threw, as a builtin that
+/// catches an exception does, the second through the native-constructor path. The cells that show a script is stopped after a
+/// refusal or an overflow use them, so they do not depend on which engine builtins still catch errors. They are compiled only
+/// into test builds, and `js_runner_absorber_guard` checks the shipped runner has none of these globals. `__stopped()` reports what the
+/// host imports see (`stopped_now`), so a cell can tell a script that a stop reached from one it did not.
+#[cfg(test)]
+fn install_test_absorber<'js>(ctx: &Ctx<'js>) -> rquickjs::Result<()> {
+    ctx.globals().set(
+        "__absorb",
+        Function::new(ctx.clone(), |ctx: Ctx<'js>, f: Function<'js>| {
+            if f.call::<_, Value>(()).is_err() {
+                let _ = ctx.catch();
+            }
+        })?,
+    )?;
+    ctx.globals().set(
+        "__AbsorbCtor",
+        Function::new(ctx.clone(), |ctx: Ctx<'js>, f: Function<'js>| -> rquickjs::Result<Object<'js>> {
+            if f.call::<_, Value>(()).is_err() {
+                let _ = ctx.catch();
+            }
+            Object::new(ctx)
+        })?
+        .with_constructor(true),
+    )?;
+    ctx.globals().set("__stopped", Function::new(ctx.clone(), || stopped_now().is_some())?)
+}
+
+// Engine-regression harnesses probe QuickJS itself through scripts that leave jobs queued and drain the queue their own way;
+// they run without the runner's drain. Per thread, test builds only.
+#[cfg(test)]
+thread_local! {
+    static ENGINE_PROBE: Cell<bool> = const { Cell::new(false) };
+}
+
+#[cfg(test)]
+pub(crate) struct EngineProbe;
+
+#[cfg(test)]
+impl EngineProbe {
+    pub(crate) fn enter() -> EngineProbe {
+        ENGINE_PROBE.set(true);
+        EngineProbe
+    }
+}
+
+#[cfg(test)]
+impl Drop for EngineProbe {
+    fn drop(&mut self) {
+        ENGINE_PROBE.set(false);
+    }
+}
+
+/// Whether the call runs the queued promise jobs (always, outside engine-regression tests).
+#[cfg(not(test))]
+fn drains_queue() -> bool {
+    true
+}
+
+/// Under test, an engine-regression probe leaves the queued jobs unrun.
+#[cfg(test)]
+fn drains_queue() -> bool {
+    !ENGINE_PROBE.get()
+}
+
+/// The promises rejected while they had no handler and still have none: what a call that ends with one fails on. Each is keyed
+/// by its object, so a handler attached later takes it off in constant time however many are listed; `order` says which was
+/// reported first. The fixed hasher keeps the runner free of the platform's random seed.
+#[derive(Default)]
+struct UnhandledList {
+    order: u64,
+    by_promise: HashMap<PromiseKey, u64, BuildHasherDefault<DefaultHasher>>,
+}
+
+/// A listed promise. Its equality is the saved object's; under test each comparison is counted, which pins the list's cost
+/// without a clock.
+#[derive(Eq)]
+struct PromiseKey(Persistent<Promise<'static>>);
+
+impl std::hash::Hash for PromiseKey {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        self.0.hash(state);
+    }
+}
+
+impl PartialEq for PromiseKey {
+    fn eq(&self, other: &Self) -> bool {
+        #[cfg(test)]
+        KEY_COMPARISONS.set(KEY_COMPARISONS.get() + 1);
+        self.0 == other.0
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    pub(crate) static KEY_COMPARISONS: Cell<u64> = const { Cell::new(0) };
+}
+
+impl UnhandledList {
+    fn oldest(&self) -> Option<Persistent<Promise<'static>>> {
+        self.by_promise.iter().min_by_key(|(_, order)| **order).map(|(p, _)| p.0.clone())
+    }
+}
+
+type Unhandled = Rc<RefCell<UnhandledList>>;
+
+/// The host's rejection tracker: a rejection with no handler is listed, and a handler attached later takes it off again.
+fn track_rejection<'js>(ctx: &Ctx<'js>, unhandled: &Unhandled, promise: Value<'js>, handled: bool) {
+    let Some(promise) = promise.into_promise() else { return };
+    let mut list = unhandled.borrow_mut();
+    let key = PromiseKey(Persistent::save(ctx, promise));
+    if handled {
+        list.by_promise.remove(&key);
+    } else {
+        let order = list.order;
+        list.order += 1;
+        list.by_promise.insert(key, order);
+    }
+}
+
+/// The answer for an error a call ended with: an UNCAUGHT host-capability error surfaces with its original code
+/// (property-final -> 409, forbidden -> 403); a script-level throw, including a host error the script caught and
+/// replaced, is a generic script-error.
+fn failure(caught: &CaughtError) -> InvocationError {
+    match host_error_from(caught) {
+        Some((code, message)) => InvocationError { code, message },
+        None => err("script-error", caught.to_string()),
+    }
+}
+
+/// The answer for an entry-point promise that is still pending when the queue is empty. The text echoes nothing of the script.
+fn never_settled() -> InvocationError {
+    err("script-error", "the entry point returned a promise that never settled")
+}
+
+/// Run every queued promise job to completion under the call's own budget (ADR-0024). The stops are read before each job, so
+/// no job starts once the call has tripped, overflowed or been refused, whatever a builtin swallowed on the way. A job that
+/// throws ends the drain and fails the call like an uncaught throw.
+fn drain_jobs(ctx: &Ctx) -> Result<(), InvocationError> {
+    // SAFETY: `ctx` is a live context of the runtime.
+    let rt = unsafe { rquickjs::qjs::JS_GetRuntime(ctx.as_raw().as_ptr()) };
+    loop {
+        if let Some(stop) = stopped_now() {
+            return Err(stop);
+        }
+        // Only the call's one context ever runs a job, so the context a failed job reports is not read.
+        let mut failed: *mut rquickjs::qjs::JSContext = std::ptr::null_mut();
+        // SAFETY: `rt` is the runtime of `ctx`, which holds its lock for the whole closure this runs in. A failed job leaves its
+        // exception pending on the runtime, and `from_error` takes it from there. Unlike rquickjs's own job step this does not
+        // resume a Rust panic a callback stashed; wasm32 aborts on panic, so none is stashed there.
+        match unsafe { rquickjs::qjs::JS_ExecutePendingJob(rt, &mut failed) } {
+            0 => return Ok(()),
+            1 => {}
+            _ => return Err(failure(&CaughtError::from_error(ctx, rquickjs::Error::Exception))),
+        }
+    }
+}
+
+/// The call's answer once its entry point returned `ret` normally: run the queue, then read what the entry settled to. A
+/// promise (an `async` entry, or one returned) answers its resolved value and fails like a throw when rejected; any other
+/// promise rejected with no handler when the queue is empty fails the call; an entry promise still pending then fails it too.
+fn settle<'js>(ctx: &Ctx<'js>, unhandled: &Unhandled, ret: Value<'js>) -> Result<Value<'js>, InvocationError> {
+    drain_jobs(ctx)?;
+    if let Some(stop) = stopped_now() {
+        return Err(stop);
+    }
+    let entry = ret.clone().into_promise();
+    if let Some(promise) = &entry {
+        if promise.state() == rquickjs::promise::PromiseState::Rejected {
+            // Read as the call's answer, so it is no longer unhandled.
+            track_rejection(ctx, unhandled, promise.clone().into_value(), true);
+            return Err(rejection(ctx, promise));
+        }
+    }
+    first_unhandled(ctx, unhandled)?;
+    match entry {
+        Some(promise) => match promise.result::<Value>() {
+            Some(Ok(v)) => Ok(v),
+            Some(Err(e)) => Err(failure(&CaughtError::from_error(ctx, e))),
+            None => Err(never_settled()),
+        },
+        None => Ok(ret),
+    }
+}
+
+/// Fails with the reason of the oldest promise still rejected with no handler, as a throw of it would.
+fn first_unhandled(ctx: &Ctx, unhandled: &Unhandled) -> Result<(), InvocationError> {
+    let first = unhandled.borrow().oldest();
+    match first {
+        Some(promise) => {
+            let promise = promise.restore(ctx).map_err(|e| err("script-error", e.to_string()))?;
+            Err(rejection(ctx, &promise))
+        }
+        None => Ok(()),
+    }
+}
+
+/// Run the queue dry, then fail the call if a stop landed or a rejection is still unhandled. It runs wherever script has just run
+/// with no other check after it: at the top level, and after the answer was read (a `toJSON` or a getter can queue work).
+fn quiesce(ctx: &Ctx, unhandled: &Unhandled) -> Result<(), InvocationError> {
+    drain_jobs(ctx)?;
+    if let Some(stop) = stopped_now() {
+        return Err(stop);
+    }
+    first_unhandled(ctx, unhandled)
+}
+
+/// A rejected promise's reason, as the error a throw of it would have ended the call with.
+fn rejection<'js>(ctx: &Ctx<'js>, promise: &Promise<'js>) -> InvocationError {
+    match promise.result::<Value>() {
+        Some(Err(e)) => failure(&CaughtError::from_error(ctx, e)),
+        _ => err("script-error", "a promise was rejected"),
+    }
 }
 
 /// The error for a `handle` return the runner cannot apply (ADR-0161 D16), minted here like
@@ -966,7 +1496,11 @@ fn printable<'a>(name: &'a str, placeholder: &'a str) -> &'a str {
 /// Apply the `{status, headers, body}` a `handle` returned through the response setters and
 /// produce the body bytes. `undefined` counts as `{}`; an absent member leaves earlier setter calls
 /// in force and a returned one replaces them (ADR-0161 D16).
-fn apply_handle_return<'js>(ctx: &Ctx<'js>, ret: Value<'js>) -> Result<Vec<u8>, InvocationError> {
+fn apply_handle_return<'js>(
+    ctx: &Ctx<'js>,
+    ret: Value<'js>,
+    after_read: &dyn Fn() -> Result<(), InvocationError>,
+) -> Result<Vec<u8>, InvocationError> {
     const SHAPE: &str = "return {status, headers, body}";
     if ret.is_undefined() {
         return Ok(Vec::new());
@@ -998,8 +1532,13 @@ fn apply_handle_return<'js>(ctx: &Ctx<'js>, ret: Value<'js>) -> Result<Vec<u8>, 
     // Own properties only, non-enumerable ones included, so a misspelled key cannot hide and an
     // inherited member is never applied.
     let (mut has_status, mut has_headers, mut has_body) = (false, false, false);
-    for key in obj.own_keys::<String>(Filter::new().string()) {
+    for key in obj.own_keys::<Value>(Filter::new().string().symbol()) {
         let key = key.map_err(script_err)?;
+        // A symbol's description is the script's own text, so it stays out of the attested detail.
+        let Some(key) = key.as_string() else {
+            return Err(bad_return("handle returned a symbol key; its keys are status, headers, body".to_string()));
+        };
+        let key = key.to_string().map_err(script_err)?;
         match key.as_str() {
             "status" => has_status = true,
             "headers" => has_headers = true,
@@ -1022,12 +1561,19 @@ fn apply_handle_return<'js>(ctx: &Ctx<'js>, ret: Value<'js>) -> Result<Vec<u8>, 
     let status = member(has_status, "status")?;
     let headers = member(has_headers, "headers")?;
     let body = member(has_body, "body")?;
-    if !status.is_undefined() {
+    // Everything the handle supplies is read into plain values first: a getter, a Proxy trap or a `toJSON` is script, and a
+    // value it computes after the call stopped is not the script's own. Then the stop is checked once, and nothing below runs script.
+    let status = if status.is_undefined() {
+        None
+    } else {
         let Some(n) = status.as_number().and_then(status_u16) else {
-            return Err(bad_return("handle returned a status that is not an HTTP status code (an integer)".to_string()));
+            return Err(bad_return(
+                "handle returned a status that is not an HTTP status code (an integer)".to_string(),
+            ));
         };
-        response::set_status(n)?;
-    }
+        Some(n)
+    };
+    let mut fields: Vec<(String, String)> = Vec::new();
     if !headers.is_undefined() {
         let Some(h) = headers.as_object().filter(|_| !headers.is_array() && !headers.is_function()) else {
             return Err(bad_return("handle returned headers that are not an object of names to strings".to_string()));
@@ -1036,19 +1582,36 @@ fn apply_handle_return<'js>(ctx: &Ctx<'js>, ret: Value<'js>) -> Result<Vec<u8>, 
             let name = name.map_err(script_err)?;
             let value: Value = h.get(name.as_str()).map_err(script_err)?;
             let Some(value) = value.as_string().map(|v| v.to_string()) else {
-                return Err(bad_return(format!("handle returned header '{}' with a value that is not a string", printable(&name, "(unprintable field name)"))));
+                return Err(bad_return(format!(
+                    "handle returned header '{}' with a value that is not a string",
+                    printable(&name, "(unprintable field name)")
+                )));
             };
             let value = value.map_err(|e| err("script-error", e.to_string()))?;
-            // Names match case-insensitively; content-type has its own setter and declared set.
-            let r = if name.eq_ignore_ascii_case("content-type") {
-                response::set_content_type(&value)
-            } else {
-                response::set_header(&name, &value)
-            };
-            r?;
+            fields.push((name, value));
         }
     }
-    value_to_bytes(ctx, body)
+    let body = value_to_bytes(ctx, body);
+    // The reads above are script, and what they queued runs before anything is applied; the bytes already read stay the body.
+    if body.is_ok() {
+        after_read()?;
+    }
+    if let Some(stop) = stopped_now() {
+        return Err(stop);
+    }
+    if let Some(n) = status {
+        response::set_status(n)?;
+    }
+    for (name, value) in &fields {
+        // Names match case-insensitively; content-type has its own setter and declared set.
+        let r = if name.eq_ignore_ascii_case("content-type") {
+            response::set_content_type(value)
+        } else {
+            response::set_header(name, value)
+        };
+        r?;
+    }
+    body
 }
 
 /// Coerce a JS return value to response bytes: a string passes through; a `Uint8Array` or
@@ -1079,12 +1642,7 @@ fn value_to_bytes<'js>(ctx: &Ctx<'js>, v: Value<'js>) -> Result<Vec<u8>, Invocat
                 Some(b) => Ok(b.to_vec()),
                 None => Err(err("script-error", "invoke returned a detached or out-of-bounds buffer")),
             };
-        } else if ctx
-            .globals()
-            .get::<_, Value>("ArrayBuffer")
-            .map(|ctor| obj.is_instance_of(&ctor))
-            .unwrap_or(false)
-        {
+        } else if ctx.globals().get::<_, Value>("ArrayBuffer").map(|ctor| obj.is_instance_of(&ctor)).unwrap_or(false) {
             // `ArrayBuffer::from_object` declines a detached buffer, so it is recognised by class.
             return Err(err("script-error", "invoke returned a detached or out-of-bounds buffer"));
         }
@@ -1153,18 +1711,26 @@ fn run_mode(script: &[u8], input: &[u8], max_ticks: u32, heap: usize, http: bool
     let _engine = EngineGuard::new(&ctx);
     let script = script.to_vec();
     let input = String::from_utf8_lossy(input).into_owned();
+    let unhandled: Unhandled = Rc::default();
+    if drains_queue() {
+        let list = unhandled.clone();
+        rt.set_host_promise_rejection_tracker(Some(Box::new(move |ctx, promise, _reason, handled| {
+            track_rejection(&ctx, &list, promise, handled)
+        })));
+    }
 
-    let (result, overflowed) = ctx.with(|ctx| {
+    let (result, overflowed, engine_refused) = ctx.with(|ctx| {
         let result = (|| -> Result<Vec<u8>, InvocationError> {
             install_globals(&ctx).map_err(|e| err("internal", e.to_string()))?;
             // Defining the entry point does not execute it; only the script's top level runs.
             ctx.eval::<(), _>(script).catch(&ctx).map_err(|e| err("script-error", e.to_string()))?;
-            // Mode 0x01 never looks for `handle`; in mode 0x03 a defined `handle` must be callable.
+            // A microtask checkpoint: work the top level queued runs before the entry is called, as in any host that evaluates a script.
+            if drains_queue() {
+                quiesce(&ctx, &unhandled)?;
+            }
+            // Mode 0x01 never looks for `handle`; in mode 0x03 a `handle` that is not a function counts as none.
             let handle: Option<Function> = if http {
-                match ctx.globals().get::<_, Value>("handle").map_err(|e| err("script-error", e.to_string()))? {
-                    v if v.is_undefined() => None,
-                    v => Some(v.into_function().ok_or_else(|| err("invalid-input", "handle is not a function"))?),
-                }
+                ctx.globals().get::<_, Value>("handle").map_err(|e| err("script-error", e.to_string()))?.into_function()
             } else {
                 None
             };
@@ -1179,42 +1745,44 @@ fn run_mode(script: &[u8], input: &[u8], max_ticks: u32, heap: usize, http: bool
                     ctx.globals().get("invoke").map_err(|_| err("invalid-input", missing))?
                 }
             };
-            match entry.call::<_, Value>((input,)).catch(&ctx) {
-                Ok(ret) if handle.is_some() => apply_handle_return(&ctx, ret),
-                Ok(ret) => value_to_bytes(&ctx, ret),
-                // An UNCAUGHT host-capability error surfaces with its original code
-                // (property-final → 409, forbidden → 403); a script-level throw — incl.
-                // a host error the script caught and replaced — is a generic script-error.
-                Err(caught) => match host_error_from(&caught) {
-                    Some((code, message)) => Err(InvocationError { code, message }),
-                    None => Err(err("script-error", caught.to_string())),
-                },
+            let called = entry.call::<_, Value>((input,)).catch(&ctx);
+            // A return after a stop is not the script's own: neither the status and headers of a handle nor the bytes of an
+            // answer are read from it.
+            if called.is_ok() {
+                if let Some(stop) = stopped_now() {
+                    return Err(stop);
+                }
+            }
+            // A throw runs no queued job: the call already failed. A normal return runs them all before its answer is read.
+            let ret = match called {
+                Ok(ret) if drains_queue() => settle(&ctx, &unhandled, ret)?,
+                Ok(ret) => ret,
+                Err(caught) => return Err(failure(&caught)),
+            };
+            let after_read = || if drains_queue() { quiesce(&ctx, &unhandled) } else { Ok(()) };
+            if handle.is_some() {
+                apply_handle_return(&ctx, ret, &after_read)
+            } else {
+                let body = value_to_bytes(&ctx, ret);
+                if body.is_ok() {
+                    after_read()?;
+                }
+                body
             }
         })();
-        (result, stack_overflowed(&ctx))
+        // The list holds values of this runtime, so it is emptied while the runtime is locked and alive.
+        unhandled.borrow_mut().by_promise.clear();
+        (result, stack_overflowed(&ctx), heap_refused(&ctx))
     });
-    // One check for every path above: a trip wins over whatever the aborted script produced,
-    // a stack overflow included (a script that overflowed after the trip was cut off for CPU).
-    if tripped.get() {
-        return Err(cpu_budget());
-    }
-    // An overflow ends the call whatever the script returned or threw afterwards: it is the
-    // engine's flag, never the error's text or class, that decides, so a guest's own `RangeError`
-    // with the same words stays ordinary. It also wins over a heap refusal the script caught earlier.
-    if overflowed {
-        return Err(stack_limit());
-    }
-    // A refused allocation makes the engine throw an error it words itself; once the heap refused
-    // anything, a `script-error` is exhaustion and carries a fixed text, never the script's.
-    match (refused.get(), result) {
-        (Some(cause), Err(e)) if e.code == "script-error" => Err(err(
-            "memory-limit",
-            match cause {
-                heap::Cause::Cap => "script heap limit exceeded",
-                heap::Cause::Backing => "memory limit exceeded",
-            },
-        )),
-        (_, result) => result,
+    // One check for every path above, in this order (`stop_answer`). A trip wins over whatever the aborted script produced, a
+    // stack overflow included. An overflow ends the call whatever the script returned or threw afterwards: it is the engine's
+    // flag, never the error's text or class, that decides, so a guest's own `RangeError` with the same words stays ordinary, and
+    // it wins over a heap refusal the script caught earlier. A refused allocation (ADR-0179) ends the call too: the engine
+    // stops the script at the refusal, so what follows is never the script's own, and a value or tag it produced before is not
+    // read. The allocator's record names the cause; the engine's flag covers a refusal it ignored.
+    match stop_answer(tripped.get(), overflowed, refused.get().or(engine_refused.then_some(heap::Cause::Cap))) {
+        Some(stop) => Err(stop),
+        None => result,
     }
 }
 
@@ -1227,22 +1795,27 @@ fn validate(script: &[u8]) -> Result<Vec<u8>, InvocationError> {
 /// compiles the source with `COMPILE_ONLY`, WITHOUT evaluating it. Strict-module
 /// parsing is a superset of the strict-script syntax the runner uses at invoke,
 /// so this never rejects a valid verb (it only tolerates `import`/`export`, which
-/// then fail at invoke). Returns an empty payload on success, or a `syntax-error`
-/// the host maps to 422.
+/// then fail at invoke). Returns an empty payload on success, a `syntax-error`, or `memory-limit`
+/// when the parse overflowed the stack; the host maps both to 422.
 fn validate_with_heap(script: &[u8], heap: usize) -> Result<Vec<u8>, InvocationError> {
     let (rt, _, _) = new_runtime(MAX_INTERRUPT_TICKS, heap)?;
     let ctx = Context::full(&rt).map_err(|e| err("internal", e.to_string()))?;
     let script = script.to_vec();
     ctx.with(|ctx| match Module::declare(ctx.clone(), "verb", script).catch(&ctx) {
         Ok(_declared) => Ok(Vec::new()), // parsed; deliberately not evaluated
+        // The engine's flag decides, never the text: a source too deep for the parser has no position to report.
+        Err(_) if stack_overflowed(&ctx) => Err(stack_limit()),
         Err(e) => Err(err("syntax-error", e.to_string())),
     })
 }
 
 impl Guest for Component {
     fn invoke(payload: Payload) -> Result<Payload, InvocationError> {
-        // A pooled instance serves many verbs: forget the previous call's minted codes (ADR-0147).
-        MINTED.with(|m| m.borrow_mut().clear());
+        // Fail closed before reading the frame: an unchecked out-of-memory path in the vendored QuickJS
+        // can corrupt low linear memory on wasm32, so a used instance never serves again (ADR-0171).
+        if SERVED.with(|s| s.replace(true)) {
+            return Err(err("internal", "a runner instance serves one call"));
+        }
         let f = parse_frame(&payload).map_err(|m| err("internal", m))?;
         let heap = effective_heap(f.heap_cap);
         // Read per frame, before the mode dispatch, so a malformed value fails validate (deploy) too.
@@ -1262,7 +1835,9 @@ bindings::export!(Component with_types_in bindings);
 
 #[cfg(test)]
 mod tests {
-    use super::{effective_heap, parse_frame, run, FRAME_RUN, FRAME_VALIDATE, MIN_SCRIPT_HEAP_BYTES, SCRIPT_HEAP_BYTES};
+    use super::{
+        effective_heap, parse_frame, run, FRAME_RUN, FRAME_VALIDATE, MIN_SCRIPT_HEAP_BYTES, SCRIPT_HEAP_BYTES,
+    };
 
     /// Build a frame exactly as the host's `frame()` does, for round-trip tests.
     fn frame(mode: u8, script: &[u8], input: &[u8]) -> Vec<u8> {
@@ -1275,9 +1850,9 @@ mod tests {
     }
 
     #[test]
-    fn parse_frame_roundtrips_run_and_validate() {
-        let run = frame(FRAME_RUN, b"code", b"in");
-        let f = parse_frame(&run).unwrap();
+    fn parse_frame_roundtrips_and_malformed_failures() {
+        let run_f = frame(FRAME_RUN, b"code", b"in");
+        let f = parse_frame(&run_f).unwrap();
         assert_eq!(f.mode, FRAME_RUN);
         assert_eq!(f.heap_cap, None);
         assert_eq!(f.script, b"code");
@@ -1294,16 +1869,22 @@ mod tests {
         let empty = frame(FRAME_RUN, b"", b"");
         let f = parse_frame(&empty).unwrap();
         assert!(f.script.is_empty() && f.input.is_empty());
-    }
 
-    /// #1088: a payload the host would never build is a host fault, so the runner answers
-    /// `internal` (the detail keeps saying which part failed), never a runner-private code.
-    #[test]
-    fn a_malformed_frame_answers_internal() {
-        use super::{Component, Guest};
+        // #1088: a payload the host would never build is a host fault, so the runner answers
+        // `internal` (the detail keeps saying which part failed), never a runner-private code.
+        // Declared script length runs past the buffer → rejected, never an OOB read.
         let mut oob = vec![0x52, 0x41, FRAME_RUN];
         oob.extend_from_slice(&100u32.to_le_bytes());
         oob.extend_from_slice(b"short");
+        for (label, raw) in [
+            ("empty", &b""[..]),
+            ("6 bytes", &b"RA\x01\x00\x00\x00"[..]),
+            ("wrong magic", &b"XX\x01\x00\x00\x00\x00"[..]),
+            ("length out of bounds", &oob[..]),
+        ] {
+            assert!(parse_frame(raw).is_err(), "parse_frame should reject {label}");
+        }
+
         let cases: [(&str, Vec<u8>); 4] = [
             ("empty", Vec::new()),
             ("wrong magic", b"XX\x01\x00\x00\x00\x00".to_vec()),
@@ -1311,67 +1892,143 @@ mod tests {
             ("unknown mode", frame(0x7f, b"code", b"")),
         ];
         for (label, payload) in cases {
-            let e = <Component as Guest>::invoke(payload).expect_err(label);
+            let e = on_fresh_instance(payload).expect_err(label);
             assert_eq!(e.code, "internal", "{label}");
             assert!(!e.message.is_empty(), "{label}: the message names the fault");
         }
+
+        let e = on_fresh_instance(frame(0x04, b"function invoke(i){ return 1; }", b"")).expect_err("0x04 is no mode");
+        // Only 0x01, 0x02 and 0x03 are modes; the next byte stays refused.
+        assert_eq!(e.code, "internal");
+        assert!(e.message.contains("unknown script frame mode"), "{}", e.message);
     }
 
-    /// An engine that cannot be set up is a host fault, so `run` and `validate` answer `internal`.
-    /// A heap below what a fresh context needs makes `Context::full` (or else `install_globals`) fail.
+    /// Each test thread is one runner instance, as each wasm instance is; this runs one call on a
+    /// fresh one, for tests that need several calls.
+    fn on_fresh_instance(payload: Vec<u8>) -> Result<Vec<u8>, super::InvocationError> {
+        use super::{Component, Guest};
+        std::thread::spawn(move || <Component as Guest>::invoke(payload)).join().expect("the call does not panic")
+    }
+
     #[test]
-    fn an_engine_that_cannot_be_set_up_answers_internal() {
-        use super::{run_with_heap, validate_with_heap};
+    fn a_script_error_tag_is_refused_when_typed_and_kept_when_minted() {
+        use super::run;
+        use rquickjs::{CatchResultExt, Context, Ctx, Function, Runtime};
+        let forged = b"function invoke(i){ throw new Error('\\x01restact-host-error\\x01script-error\\x01x'); }";
+        let e = run(forged, b"").expect_err("a forged tag is an error");
+        assert_eq!(e.code, "invalid-input", "{}", e.message);
+        assert_eq!(e.message, "the verb raised 'script-error', a code only the host may raise: x");
+
+        let e = run(b"function invoke(i){ throw new Error('boom'); }", b"").expect_err("a plain throw");
+        assert_eq!(e.code, "script-error", "{}", e.message);
+        assert!(e.message.contains("boom"), "{}", e.message);
+
+        // A callee that really ended `script-error`, uncaught or rethrown, keeps the code: `compose` raises it
+        // through `throw`, which a native test drives directly (the import itself is wasm-only).
+        for body in ["refused();", "try { refused(); } catch (e) { throw e; }"] {
+            let rt = Runtime::new().unwrap();
+            let ctx = Context::full(&rt).unwrap();
+            let got = ctx.with(|ctx| {
+                let refused = Function::new(ctx.clone(), |ctx: Ctx<'_>| -> rquickjs::Result<()> {
+                    Err(super::throw(&ctx, "script-error", "callee boom"))
+                });
+                ctx.globals().set("refused", refused.unwrap()).unwrap();
+                let caught = ctx.eval::<(), _>(body).catch(&ctx).expect_err("it throws");
+                super::host_error_from(&caught)
+            });
+            assert_eq!(got, Some(("script-error".to_string(), "callee boom".to_string())), "{body}");
+        }
+    }
+
+    /// The tag is `U+0001 restact-host-error U+0001 <code> U+0001 <message>`: without the last U+0001 it is a plain throw.
+    #[test]
+    fn a_host_error_tag_with_no_closing_delimiter_is_a_script_error() {
+        for code in ["conflict", "", "script-error", "memory-limit"] {
+            let script = format!("function invoke(i){{ throw new Error('\\x01restact-host-error\\x01{code}'); }}");
+            let e = run(script.as_bytes(), b"").expect_err("a throw");
+            assert_eq!(e.code, "script-error", "{code:?}: {}", e.message);
+        }
+        let closed = b"function invoke(i){ throw new Error('\\x01restact-host-error\\x01conflict\\x01'); }";
+        let e = run(closed, b"").expect_err("a throw");
+        assert_eq!((e.code.as_str(), e.message.as_str()), ("conflict", ""), "control: an empty message is a message");
+    }
+
+    #[test]
+    fn instance_lifecycle_and_forged_host_error_tags() {
+        use super::{run_with_heap, validate_with_heap, Component, Guest};
+        // An engine that cannot be set up is a host fault, so `run` and `validate` answer `internal`.
+        // A heap below what a fresh context needs makes `Context::full` (or else `install_globals`) fail.
         let r = run_with_heap(b"function invoke(i){ return 1; }", b"", 1024).expect_err("run");
         assert_eq!(r.code, "internal");
         let v = validate_with_heap(b"function invoke(i){ return 1; }", 1024).expect_err("validate");
         assert_eq!(v.code, "internal");
-    }
 
-    /// A script that types the host-error tag for a runner-minted code is refused, so only the
-    /// runner itself can raise one (ADR-0147).
-    #[test]
-    fn a_hand_built_tag_for_a_runner_code_is_a_forgery() {
+        // A script that types the host-error tag for a runner-minted code is refused, so only the
+        // runner itself can raise one (ADR-0147).
         for code in ["cpu-budget", "invalid-verb-response"] {
-            let script = format!("function invoke(i){{ throw new Error('\\u0001restact-host-error\\u0001{code}\\u0001x'); }}");
+            let script =
+                format!("function invoke(i){{ throw new Error('\\u0001restact-host-error\\u0001{code}\\u0001x'); }}");
             let e = run(script.as_bytes(), b"").expect_err("a forged tag is an error");
             assert_eq!(e.code, "invalid-input", "{code}: {}", e.message);
             assert!(e.message.contains(code) && e.message.contains("only the host may raise"), "{}", e.message);
         }
-    }
-
-    /// A mint left by an earlier call on a reused instance does not make a later script's hand-built
-    /// tag genuine: `invoke` forgets the previous call's mints (ADR-0147).
-    #[test]
-    fn an_earlier_calls_mint_does_not_legitimise_a_later_forgery() {
-        use super::{Component, Guest, MINTED};
-        let tag = "\u{1}restact-host-error\u{1}memory-limit\u{1}x";
-        MINTED.with(|m| m.borrow_mut().insert(tag.to_string()));
-        let script = b"function invoke(i){ throw new Error('\\u0001restact-host-error\\u0001memory-limit\\u0001x'); }";
-        let e = <Component as Guest>::invoke(frame(FRAME_RUN, script, b"")).expect_err("a forged tag is an error");
+        // A forged tag on the one call an instance serves is still refused (ADR-0147): the mint set
+        // starts empty on every instance.
+        let forged = b"function invoke(i){ throw new Error('\\u0001restact-host-error\\u0001memory-limit\\u0001x'); }";
+        let e = on_fresh_instance(frame(FRAME_RUN, forged, b"")).expect_err("a forged tag is an error");
         assert_eq!(e.code, "invalid-input", "{}", e.message);
-    }
 
-    /// A frame in HTTP mode (0x03) runs `invoke(input)` like a plain run. A script with no `handle`
-    /// runs `invoke(input)` in mode 0x03 exactly as in 0x01.
-    #[test]
-    fn an_http_mode_frame_runs_invoke_like_a_plain_run() {
-        use super::{Component, Guest};
-        let script = b"function invoke(i){ return 'A' + i; }";
-        let plain = <Component as Guest>::invoke(frame(0x01, script, b"x")).expect("mode 0x01 runs");
-        let http = <Component as Guest>::invoke(frame(0x03, script, b"x"))
+        // A runner instance serves one call: a second `invoke` on it is refused `internal` before its frame
+        // is read, in RUN and in VALIDATE mode, so memory a refused allocation corrupted never serves a
+        // later call. The refusal is the same whatever the second frame holds and whatever the first answered.
+        // The guard does not make a fresh instance fail: a first call on each of several instances runs.
+        let ok = b"function invoke(i){ return 1; }";
+        let bad = b"function invoke(i){ throw new Error('boom'); }";
+        for (label, first, second) in [
+            ("run after run", frame(FRAME_RUN, ok, b""), frame(FRAME_RUN, ok, b"")),
+            ("run after a failed run", frame(FRAME_RUN, bad, b""), frame(FRAME_RUN, ok, b"")),
+            ("validate after run", frame(FRAME_RUN, ok, b""), frame(FRAME_VALIDATE, ok, b"")),
+            ("run after validate", frame(FRAME_VALIDATE, ok, b""), frame(FRAME_RUN, ok, b"")),
+            ("validate after validate", frame(FRAME_VALIDATE, ok, b""), frame(FRAME_VALIDATE, ok, b"")),
+            ("http after run", frame(FRAME_RUN, ok, b""), frame(0x03, ok, b"")),
+        ] {
+            // A thread per pair keeps the cells independent of the harness's threads.
+            let r = std::thread::spawn(move || {
+                let _ = <Component as Guest>::invoke(first);
+                <Component as Guest>::invoke(second)
+            })
+            .join()
+            .expect("the calls do not panic");
+            let e = r.expect_err(label);
+            assert_eq!(e.code, "internal", "{label}: {}", e.message);
+            assert_eq!(e.message, "a runner instance serves one call", "{label}");
+        }
+        let ok_frame = frame(FRAME_RUN, ok, b"");
+        // The refusal comes before the frame is parsed: a second call whose frame is garbage gets the
+        // one-call refusal, not the frame parser's error, so nothing of its payload is read on a used instance.
+        let (used, fresh) = std::thread::spawn(move || {
+            let _ = <Component as Guest>::invoke(ok_frame);
+            let used = <Component as Guest>::invoke(b"not a frame".to_vec()).expect_err("refused").message;
+            let fresh = on_fresh_instance(b"not a frame".to_vec()).expect_err("a fresh instance parses it").message;
+            (used, fresh)
+        })
+        .join()
+        .expect("the calls do not panic");
+        assert_eq!(used, "a runner instance serves one call");
+        assert_ne!(used, fresh, "a used instance's refusal is not the frame parser's: {used}");
+
+        // Fresh instances each serve their first call.
+        assert_eq!(on_fresh_instance(frame(FRAME_RUN, ok, b"")).expect("run"), b"1");
+        assert!(on_fresh_instance(frame(FRAME_VALIDATE, ok, b"")).is_ok(), "validate");
+        assert_eq!(on_fresh_instance(frame(FRAME_RUN, ok, b"")).expect("run on another instance"), b"1");
+        let invoke_script = b"function invoke(i){ return 'A' + i; }";
+        let plain = on_fresh_instance(frame(0x01, invoke_script, b"x")).expect("mode 0x01 runs");
+        // A frame in HTTP mode (0x03) runs `invoke(input)` like a plain run: a script with no `handle`
+        // answers in 0x03 exactly as in 0x01.
+        let http = on_fresh_instance(frame(0x03, invoke_script, b"x"))
             .unwrap_or_else(|e| panic!("mode 0x03 must run invoke: {}: {}", e.code, e.message));
         assert_eq!(http, plain, "0x03 answers what 0x01 answers");
         assert!(String::from_utf8_lossy(&http).contains('A'), "control: the script ran");
-    }
-
-    /// Only 0x01, 0x02 and 0x03 are modes; the next byte stays refused.
-    #[test]
-    fn mode_0x04_is_still_an_unknown_script_frame_mode() {
-        use super::{Component, Guest};
-        let e = <Component as Guest>::invoke(frame(0x04, b"function invoke(i){ return 1; }", b"")).expect_err("0x04 is no mode");
-        assert_eq!(e.code, "internal");
-        assert!(e.message.contains("unknown script frame mode"), "{}", e.message);
     }
 
     /// The flagged frame of ADR-0171: bit 0x80 of the mode byte, then a little-endian u32 heap cap.
@@ -1384,10 +2041,10 @@ mod tests {
         f
     }
 
-    /// A flagged frame parses to the mode without the flag, the cap, the script and the input, in
-    /// every mode; an unflagged frame carries no cap.
     #[test]
-    fn a_flagged_frame_parses_with_its_cap() {
+    fn flagged_frame_heap_cap_parsing_and_enforcement() {
+        // A flagged frame parses to the mode without the flag, the cap, the script and the input, in
+        // every mode; an unflagged frame carries no cap.
         for mode in [FRAME_RUN, FRAME_VALIDATE, 0x03] {
             let payload = capped(mode, 4 * 1024 * 1024, b"code", b"in");
             let f = parse_frame(&payload).unwrap();
@@ -1397,12 +2054,10 @@ mod tests {
             assert_eq!(f.input, b"in");
         }
         assert_eq!(parse_frame(&frame(FRAME_RUN, b"code", b"in")).unwrap().heap_cap, None);
-    }
 
-    /// The flag adds exactly four bytes: a frame cut inside the cap field, or whose script length
-    /// runs past the end behind a valid cap, fails closed.
-    #[test]
-    fn a_flagged_frame_fails_closed_when_truncated() {
+        // Truncated flagged frames fail closed.
+        // The flag adds exactly four bytes: a frame cut inside the cap field, or whose script length
+        // runs past the end behind a valid cap, fails closed.
         let mut short = vec![0x52, 0x41, 0x81];
         short.extend_from_slice(&[0x00, 0x10]);
         assert!(parse_frame(&short).is_err(), "two of four cap bytes");
@@ -1416,74 +2071,50 @@ mod tests {
         oob.extend_from_slice(&100u32.to_le_bytes());
         oob.extend_from_slice(b"short");
         assert!(parse_frame(&oob).is_err(), "script length out of bounds");
-    }
 
-    /// Only 0x80 is an option bit, so a reserved bit (0x40, or any other) or an unknown mode fails
-    /// closed with or without the flag.
-    #[test]
-    fn a_reserved_bit_or_unknown_mode_fails_closed() {
-        let ok = MIN_SCRIPT_HEAP_BYTES as u32;
-        assert!(parse_frame(&capped(0x41, ok, b"code", b"")).is_err(), "0x40 | 0x80 | run");
+        // Reserved bits and unknown modes fail closed with or without the flag.
+        let floor = MIN_SCRIPT_HEAP_BYTES as u32;
+        // Only 0x80 is an option bit, so a reserved bit (0x40, or any other) or an unknown mode fails
+        // closed with or without the flag.
+        assert!(parse_frame(&capped(0x41, floor, b"code", b"")).is_err(), "0x40 | 0x80 | run");
         for bit in [0x04u8, 0x08, 0x10, 0x20, 0x40] {
-            assert!(parse_frame(&capped(FRAME_RUN | bit, ok, b"code", b"")).is_err(), "flagged, bit {bit:#x}");
+            assert!(parse_frame(&capped(FRAME_RUN | bit, floor, b"code", b"")).is_err(), "flagged, bit {bit:#x}");
             assert!(parse_frame(&frame(FRAME_RUN | bit, b"code", b"")).is_err(), "unflagged, bit {bit:#x}");
         }
-        assert!(parse_frame(&capped(0x05, ok, b"code", b"")).is_err(), "flagged unknown mode");
-        assert!(parse_frame(&capped(0x00, ok, b"code", b"")).is_err(), "flagged mode zero");
-    }
+        assert!(parse_frame(&capped(0x05, floor, b"code", b"")).is_err(), "flagged unknown mode");
+        assert!(parse_frame(&capped(0x00, floor, b"code", b"")).is_err(), "flagged mode zero");
 
-    /// The floor: a cap one byte under it, or zero, is a malformed frame; the floor itself parses.
-    /// The measured minimum heap for a trivial script is about 116 KB natively (so 1 MiB leaves
-    /// wide margin for the wasm build).
-    #[test]
-    fn a_cap_below_the_floor_fails_closed() {
-        assert_eq!(MIN_SCRIPT_HEAP_BYTES, 1024 * 1024, "the pinned floor: the measured minimum rounded up to a whole MiB");
-        let floor = MIN_SCRIPT_HEAP_BYTES as u32;
+        // Floor enforcement and effective_heap clamping.
+        // The floor: a cap one byte under it, or zero, is a malformed frame; the floor itself parses.
+        // The measured minimum heap for a trivial script is about 116 KB natively (so 1 MiB leaves
+        // wide margin for the wasm build).
+        assert_eq!(
+            MIN_SCRIPT_HEAP_BYTES,
+            1024 * 1024,
+            "the pinned floor: the measured minimum rounded up to a whole MiB"
+        );
         assert_eq!(parse_frame(&capped(FRAME_RUN, floor, b"code", b"")).unwrap().heap_cap, Some(floor));
         assert!(parse_frame(&capped(FRAME_RUN, floor - 1, b"code", b"")).is_err());
         assert!(parse_frame(&capped(FRAME_RUN, 0, b"code", b"")).is_err());
-    }
-
-    /// The effective heap is the smaller of the cap and the built-in heap: a cap only lowers it.
-    #[test]
-    fn a_cap_only_lowers_the_heap() {
+        // The effective heap is the smaller of the cap and the built-in heap: a cap only lowers it.
         assert_eq!(effective_heap(None), SCRIPT_HEAP_BYTES);
         assert_eq!(effective_heap(Some(4 * 1024 * 1024)), 4 * 1024 * 1024);
         assert_eq!(effective_heap(Some(SCRIPT_HEAP_BYTES as u32)), SCRIPT_HEAP_BYTES);
         assert_eq!(effective_heap(Some(64 * 1024 * 1024)), SCRIPT_HEAP_BYTES, "above 24 MiB is 24 MiB, not an error");
         assert_eq!(effective_heap(Some(u32::MAX)), SCRIPT_HEAP_BYTES);
-    }
 
-    /// End to end through the guest entry point: a flagged frame under the floor answers `internal`,
-    /// and one at the floor runs the trivial script.
-    #[test]
-    fn the_guest_entry_point_honours_the_flag() {
-        use super::{Component, Guest};
+        // End to end through Guest::invoke.
+        // End to end through the guest entry point: a flagged frame under the floor answers `internal`,
+        // and one at the floor runs the trivial script.
         let script = b"function invoke(i){ return i; }";
-        let floor = MIN_SCRIPT_HEAP_BYTES as u32;
-        let ok = <Component as Guest>::invoke(capped(FRAME_RUN, floor, script, b"hi")).expect("runs at the floor");
-        assert_eq!(ok, b"hi");
-        let e = <Component as Guest>::invoke(capped(FRAME_RUN, floor - 1, script, b"hi")).expect_err("under the floor");
+        assert_eq!(on_fresh_instance(capped(FRAME_RUN, floor, script, b"hi")).expect("runs at the floor"), b"hi");
+        let e = on_fresh_instance(capped(FRAME_RUN, floor - 1, script, b"hi")).expect_err("under the floor");
         assert_eq!(e.code, "internal");
         let mem = b"function invoke(i){ var k = []; for (var n = 0; n < 8; n++) k.push('x'.repeat(1048576) + n); return String(k.length); }";
-        let e = <Component as Guest>::invoke(capped(FRAME_RUN, 4 * 1024 * 1024, mem, b"")).expect_err("over the cap");
+        let e = on_fresh_instance(capped(FRAME_RUN, 4 * 1024 * 1024, mem, b"")).expect_err("over the cap");
         assert_eq!(e.code, "memory-limit");
         assert_eq!(e.message, "script heap limit exceeded");
-        assert_eq!(<Component as Guest>::invoke(frame(FRAME_RUN, mem, b"")).expect("uncapped"), b"8");
-    }
-
-    #[test]
-    fn parse_frame_fails_closed_on_bad_input() {
-        // Too short to hold the 7-byte header.
-        assert!(parse_frame(b"").is_err());
-        assert!(parse_frame(b"RA\x01\x00\x00\x00").is_err()); // 6 bytes
-        // Wrong magic.
-        assert!(parse_frame(b"XX\x01\x00\x00\x00\x00").is_err());
-        // Declared script length runs past the buffer → rejected, never an OOB read.
-        let mut oob = vec![0x52, 0x41, FRAME_RUN];
-        oob.extend_from_slice(&100u32.to_le_bytes()); // claims 100 script bytes
-        oob.extend_from_slice(b"short");
-        assert!(parse_frame(&oob).is_err());
+        assert_eq!(on_fresh_instance(frame(FRAME_RUN, mem, b"")).expect("uncapped"), b"8");
     }
 
     /// ADR-0126: the detail the host writes into a `memory-limit` refusal (host constants only).
@@ -1509,18 +2140,47 @@ mod tests {
         let ctx = Context::full(&rt).unwrap();
         ctx.with(|ctx| {
             install(&ctx, v).unwrap();
-            ctx.eval::<String, _>(format!("(function(){{ {body} }})()"))
-                .catch(&ctx)
-                .map_err(|caught| {
-                    super::host_error_from(&caught)
-                        .unwrap_or_else(|| ("script-error".to_string(), caught.to_string()))
-                })
+            ctx.eval::<String, _>(format!("(function(){{ {body} }})()")).catch(&ctx).map_err(|caught| {
+                super::host_error_from(&caught).unwrap_or_else(|| ("script-error".to_string(), caught.to_string()))
+            })
         })
     }
 
-    /// A value crosses as `{ contentType, data }` with `data` a `Uint8Array` holding the bytes.
     #[test]
-    fn a_binary_value_becomes_content_type_and_a_uint8array() {
+    fn retained_get_bytes_results_end_the_call_at_the_script_heap_cap() {
+        use rquickjs::{CatchResultExt, Context, Ctx, Function, Value};
+        // 64 retained values of 1 MiB are far past an 8 MiB heap; a result held outside the heap would let the loop finish.
+        let (rt, tripped, refused) = super::new_runtime(super::MAX_INTERRUPT_TICKS, 8 << 20).unwrap();
+        let ctx = Context::full(&rt).unwrap();
+        let _engine = super::EngineGuard::new(&ctx);
+        fn install<'js>(ctx: &Ctx<'js>) -> rquickjs::Result<()> {
+            ctx.globals().set(
+                "fetched",
+                Function::new(ctx.clone(), |ctx: Ctx<'js>| -> rquickjs::Result<Value<'js>> {
+                    super::binary_to_js(&ctx, Some(("application/octet-stream".into(), vec![7; 1 << 20])))
+                })?,
+            )
+        }
+        let (survived, stop) = ctx.with(|ctx| {
+            install(&ctx).unwrap();
+            let r = ctx
+                .eval::<String, _>(
+                    "var keep = []; for (var i = 0; i < 64; i++) { keep.push(fetched().data); } 'survived'",
+                )
+                .catch(&ctx);
+            let stop = super::stop_answer(
+                tripped.get(),
+                super::stack_overflowed(&ctx),
+                refused.get().or(super::heap_refused(&ctx).then_some(super::heap::Cause::Cap)),
+            );
+            (r.is_ok(), stop)
+        });
+        assert_eq!(stop.map(|e| e.code), Some("memory-limit".to_string()), "survived: {survived}");
+    }
+
+    #[test]
+    fn binary_to_js_conversion_and_tagged_refusals() {
+        // A value crosses as `{ contentType, data }` with `data` a `Uint8Array` holding the bytes.
         let bytes = vec![0x89, b'P', b'N', b'G', 0, 255, 128];
         let out = with_fetched(
             "var r = fetched(); return JSON.stringify([r.contentType, r.data instanceof Uint8Array, r.data.length, Array.from(r.data)]);",
@@ -1535,17 +2195,11 @@ mod tests {
         )
         .unwrap();
         assert_eq!(out, "application/octet-stream:0");
-    }
-
-    #[test]
-    fn no_value_is_undefined() {
         assert_eq!(with_fetched("return String(fetched());", None).unwrap(), "undefined");
-    }
 
-    /// A refusal (a content type that starts with the host-error tag) is raised, catchably, with
-    /// the code and detail the tag carries; it is never returned as a value.
-    #[test]
-    fn a_tagged_refusal_is_a_catchable_memory_limit_error() {
+        // Tagged refusal throws catchably and preserves code/detail when uncaught.
+        // A refusal (a content type that starts with the host-error tag) is raised, catchably, with
+        // the code and detail the tag carries; it is never returned as a value.
         let refusal = Some((format!("{TAG}memory-limit\u{1}{DETAIL}"), vec![]));
         // Uncaught: the original code and detail survive to the invocation error.
         let (code, message) = with_fetched("var r = fetched(); return 'returned ' + typeof r;", refusal.clone())
@@ -1559,78 +2213,60 @@ mod tests {
         )
         .expect("a caught refusal is the script's own result");
         assert_eq!(out, "true:true");
-    }
 
-    /// The tag is recognised at the START of the content type only: an ordinary value whose type
-    /// merely mentions it later is a value.
-    #[test]
-    fn the_tag_is_recognised_only_as_a_prefix() {
+        // Tag only recognised at start of content type.
+        // The tag is recognised at the START of the content type only: an ordinary value whose type
+        // merely mentions it later is a value.
         let ct = format!("image/png; note={TAG}memory-limit\u{1}x");
-        let out = with_fetched("var r = fetched(); return r.data.length + ':' + (r.contentType.length > 0);", Some((ct, vec![1, 2])))
-            .expect("not a refusal");
+        let out = with_fetched(
+            "var r = fetched(); return r.data.length + ':' + (r.contentType.length > 0);",
+            Some((ct, vec![1, 2])),
+        )
+        .expect("not a refusal");
         assert_eq!(out, "2:true");
     }
 
-    /// ADR-0126 D7 (restact#561): a returned `Uint8Array` or `ArrayBuffer` leaves as the raw bytes,
-    /// as a Python `bytes` already does, not as `{"0":137,...}`.
     #[test]
-    fn a_returned_uint8array_is_the_raw_bytes() {
-        let png = [0x89u8, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0xff];
-        let out = run(b"function invoke(){ return new Uint8Array([137,80,78,71,13,10,26,10,0,255]); }", b"")
-            .expect("runs");
-        assert_eq!(out, png);
-        assert_eq!(run(b"function invoke(){ return new Uint8Array(0); }", b"").unwrap(), b"");
-    }
-
-    #[test]
-    fn a_returned_arraybuffer_is_the_raw_bytes() {
-        let out = run(b"function invoke(){ return new Uint8Array([1,2,3,250]).buffer; }", b"").expect("runs");
-        assert_eq!(out, [1, 2, 3, 250]);
-    }
-
-    /// A view over part of a larger buffer returns only the view.
-    #[test]
-    fn a_returned_subarray_is_only_the_view() {
-        let out = run(b"function invoke(){ return new Uint8Array([1,2,3,4,5]).subarray(1,4); }", b"").expect("runs");
-        assert_eq!(out, [2, 3, 4]);
-    }
-
-    /// A detached buffer has no bytes to read: it is a `script-error`, not an empty or `{}` body.
-    #[test]
-    fn a_returned_detached_buffer_is_a_script_error() {
-        for src in [
-            &b"function invoke(){ var b = new ArrayBuffer(8); b.transfer(); return b; }"[..],
-            &b"function invoke(){ var b = new ArrayBuffer(8); var v = new Uint8Array(b); b.transfer(); return v; }"[..],
+    fn return_value_encoding_raw_bytes_and_buffer_errors() {
+        let png: &[u8] = &[0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0xff];
+        for (label, src, want) in [
+            // ADR-0126 D7 (restact#561): a returned `Uint8Array` or `ArrayBuffer` leaves as the raw bytes,
+            // as a Python `bytes` already does, not as `{"0":137,...}`.
+            ("uint8array", &b"function invoke(){ return new Uint8Array([137,80,78,71,13,10,26,10,0,255]); }"[..], png),
+            ("empty uint8array", &b"function invoke(){ return new Uint8Array(0); }"[..], &b""[..]),
+            (
+                "arraybuffer",
+                &b"function invoke(){ return new Uint8Array([1,2,3,250]).buffer; }"[..],
+                &[1u8, 2, 3, 250][..],
+            ),
+            // A view over part of a larger buffer returns only the view.
+            (
+                "subarray",
+                &b"function invoke(){ return new Uint8Array([1,2,3,4,5]).subarray(1,4); }"[..],
+                &[2u8, 3, 4][..],
+            ),
+            // Everything else is unchanged: a string passes through, a plain array and an object are JSON.
+            ("string", &b"function invoke(){ return 'hi'; }"[..], &b"hi"[..]),
+            ("array json", &b"function invoke(){ return [1,2]; }"[..], &b"[1,2]"[..]),
+            ("object json", &b"function invoke(){ return {a:1}; }"[..], &br#"{"a":1}"#[..]),
         ] {
-            let e = run(src, b"").expect_err("a detached buffer is refused");
-            assert_eq!(e.code, "script-error");
-            assert!(e.message.contains("detached or out-of-bounds"), "{}", e.message);
+            assert_eq!(run(src, b"").expect(label), want, "{label}");
+        }
+        for (label, src) in [
+            // A detached buffer has no bytes to read: it is a `script-error`, not an empty or `{}` body.
+            ("detached arraybuffer", &b"function invoke(){ var b = new ArrayBuffer(8); b.transfer(); return b; }"[..]),
+            ("detached uint8array", &b"function invoke(){ var b = new ArrayBuffer(8); var v = new Uint8Array(b); b.transfer(); return v; }"[..]),
+            // A length-tracking view over a resizable buffer shrunk below the view's offset is out of
+            // bounds: the same `script-error`.
+            ("out-of-bounds resized view", &b"function invoke(){ var b = new ArrayBuffer(8, {maxByteLength: 16}); var v = new Uint8Array(b, 6); b.resize(2); return v; }"[..]),
+        ] {
+            let e = run(src, b"").expect_err(label);
+            assert_eq!(e.code, "script-error", "{label}");
+            assert!(e.message.contains("detached or out-of-bounds"), "{label}: {}", e.message);
         }
     }
 
-    /// A length-tracking view over a resizable buffer shrunk below the view's offset is out of
-    /// bounds: the same `script-error`.
-    #[test]
-    fn a_returned_out_of_bounds_view_is_a_script_error() {
-        let e = run(
-            b"function invoke(){ var b = new ArrayBuffer(8, {maxByteLength: 16}); var v = new Uint8Array(b, 6); b.resize(2); return v; }",
-            b"",
-        )
-        .expect_err("an out-of-bounds view is refused");
-        assert_eq!(e.code, "script-error");
-        assert!(e.message.contains("detached or out-of-bounds"), "{}", e.message);
-    }
-
-    /// Everything else is unchanged: a string passes through, a plain array and an object are JSON.
-    #[test]
-    fn other_return_values_keep_their_encoding() {
-        assert_eq!(run(b"function invoke(){ return 'hi'; }", b"").unwrap(), b"hi");
-        assert_eq!(run(b"function invoke(){ return [1,2]; }", b"").unwrap(), b"[1,2]");
-        assert_eq!(run(b"function invoke(){ return {a:1}; }", b"").unwrap(), br#"{"a":1}"#);
-    }
-
-    /// NOTE: the native QuickJS build is a SUPERSET of the shipped wasm32-wasip2 runner (it also has
-    /// `Atomics`, compiled out under `__wasi__`); the authoritative pin runs through the real runner
+    /// NOTE: this runs the native QuickJS build; the authoritative pin runs through the real runner
     /// in `host/src/tests/http_tests.rs` (`js_runner_verb_globals_are_exactly_the_pinned_allowlist`).
     /// restact#198: pin EXACTLY which globals an untrusted JS verb can see. The runner uses
     /// `Context::full` plus `install_globals`; an rquickjs bump (or a feature change) that adds
@@ -1638,13 +2274,19 @@ mod tests {
     /// fails on any addition OR removal: review the new global, then update the list.
     #[test]
     fn verb_visible_globals_are_exactly_the_pinned_allowlist() {
-        let out = run(
-            b"function invoke(){ return JSON.stringify(Object.getOwnPropertyNames(globalThis).sort()); }",
-            b"",
-        )
-        .expect("the probe script runs");
+        let out =
+            run(b"function invoke(){ return JSON.stringify(Object.getOwnPropertyNames(globalThis).sort()); }", b"")
+                .expect("the probe script runs");
         let got: Vec<String> = serde_json_lite(&String::from_utf8(out).unwrap());
-        let want: Vec<&str> = PINNED_GLOBALS.to_vec();
+        // The test absorbers and the stop probe are the globals a test build adds; the shipped runner's list is PINNED_GLOBALS alone.
+        for name in ["__absorb", "__AbsorbCtor", "__stopped"] {
+            assert!(
+                !PINNED_GLOBALS.contains(&name),
+                "the pinned list is the shipped runner's: the test global {name} does not belong in it"
+            );
+        }
+        let mut want: Vec<&str> = PINNED_GLOBALS.to_vec();
+        want.extend(["__absorb", "__AbsorbCtor", "__stopped"]);
         let extra: Vec<&String> = got.iter().filter(|g| !want.contains(&g.as_str())).collect();
         let missing: Vec<&&str> = want.iter().filter(|w| !got.iter().any(|g| g == **w)).collect();
         assert!(
@@ -1711,8 +2353,12 @@ mod tests {
         "SuppressedError",
         "Symbol",
         "SyntaxError",
+        "TextDecoder",
+        "TextEncoder",
         "TypeError",
         "URIError",
+        "URL",
+        "URLSearchParams",
         "Uint16Array",
         "Uint32Array",
         "Uint8Array",
@@ -1725,6 +2371,7 @@ mod tests {
         "caller",
         "compose",
         "console",
+        "crypto",
         "decodeURI",
         "decodeURIComponent",
         "encodeURI",
@@ -1737,14 +2384,18 @@ mod tests {
         "isNaN",
         "llm",
         "log",
+        "navigator",
         "obj",
         "parseFloat",
         "parseInt",
         "performance",
         "publish",
         "queueMicrotask",
+        "reportError",
         "request",
         "response",
+        "self",
+        "structuredClone",
         "undefined",
         "unescape",
     ];
@@ -1769,7 +2420,9 @@ mod http_mode_tests {
     }
 
     fn call(mode: u8, script: &str) -> Result<Vec<u8>, super::InvocationError> {
-        <Component as Guest>::invoke(frame(mode, script, "in"))
+        // One runner instance serves one call, so each call gets a thread of its own.
+        let payload = frame(mode, script, "in");
+        std::thread::spawn(move || <Component as Guest>::invoke(payload)).join().expect("the call does not panic")
     }
 
     fn refusal(script: &str) -> String {
@@ -1779,34 +2432,77 @@ mod http_mode_tests {
     }
 
     #[test]
-    fn a_key_outside_status_headers_body_is_refused_naming_it() {
-        let m = refusal("function handle(i){ return { statusCode: 201 }; }");
-        assert!(m.contains("handle returned 'statusCode'; its keys are status, headers, body"), "{m}");
-        // One stray key spoils an otherwise valid object, and the stray one is named.
-        let m = refusal("function handle(i){ return { body: 'x', bodyy: 'y' }; }");
-        assert!(m.contains("handle returned 'bodyy'; its keys are status, headers, body"), "{m}");
+    fn handle_own_symbol_keys_are_unknown_keys() {
+        const WANT: &str = "handle returned a symbol key; its keys are status, headers, body";
+        for script in [
+            "function handle(i){ return { [Symbol('s')]: 1 }; }",
+            "function handle(i){ return { [Symbol()]: 1 }; }",
+            "function handle(i){ return { [Symbol.for('s')]: 1 }; }",
+            "function handle(i){ return { body: 'x', [Symbol.toStringTag]: 'y' }; }",
+            "function handle(i){ return { status: 201, headers: {}, body: 'x', [Symbol('s')]: undefined }; }",
+            "function handle(i){ const o = { body: 'x' }; Object.defineProperty(o, Symbol('s'), { value: 1, enumerable: false }); return o; }",
+        ] {
+            let m = refusal(script);
+            assert!(m.contains(WANT), "{script}: {m}");
+        }
+        // The description is the script's own text, and none of it rides into the attested detail.
+        let m = refusal("function handle(i){ return { [Symbol('hunter2')]: 1 }; }");
+        assert!(m.contains(WANT) && !m.contains("hunter2"), "{m}");
     }
 
     #[test]
-    fn a_return_that_is_not_an_object_is_refused_naming_its_type() {
-        for (expr, ty) in [("'ok'", "string"), ("7", "number"), ("true", "boolean")] {
-            let m = refusal(&format!("function handle(i){{ return {expr}; }}"));
-            assert!(m.contains(&format!("handle returned a {ty}; return {{status, headers, body}}")), "{m}");
+    fn handle_inherited_symbol_keys_are_ignored() {
+        for script in [
+            "function handle(i){ const o = Object.create({ [Symbol('p')]: 1 }); o.body = 'x'; return o; }",
+            "class R { get [Symbol.toStringTag]() { return 'R'; } } function handle(i){ const o = new R(); o.body = 'x'; return o; }",
+        ] {
+            assert_eq!(call(HTTP, script).unwrap_or_else(|e| panic!("{script}: {e:?}")), b"x", "{script}");
         }
     }
 
     #[test]
-    fn null_and_an_array_are_not_objects() {
-        let m = refusal("function handle(i){ return null; }");
-        assert!(m.contains("handle returned null; return {status, headers, body}"), "{m}");
-        let m = refusal("function handle(i){ return [1]; }");
-        assert!(m.contains("handle returned an array; return {status, headers, body}"), "{m}");
+    fn handle_own_keys_are_listed_once() {
+        // A second listing throws, which would answer `script-error` instead.
+        const TRAP: &str = "var n = 0; const once = { ownKeys(t) { if (++n > 1) throw new Error('listed twice'); return Reflect.ownKeys(t); } };";
+        let ok = format!("{TRAP} function handle(i){{ return new Proxy({{ body: 'x' }}, once); }}");
+        assert_eq!(call(HTTP, &ok).unwrap_or_else(|e| panic!("{e:?}")), b"x");
+        let symbol =
+            format!("{TRAP} function handle(i){{ return new Proxy({{ body: 'x', [Symbol('s')]: 1 }}, once); }}");
+        let m = refusal(&symbol);
+        assert!(m.contains("handle returned a symbol key"), "{m}");
     }
 
-    /// A key or header name the script chose is echoed only when it is a short token, so a huge or
-    /// control-laden name cannot ride into the detail the host attests.
     #[test]
-    fn a_key_or_header_name_is_echoed_only_when_it_is_a_short_token() {
+    fn handle_invalid_return_shapes_keys_and_types_refused() {
+        for (script, want) in [
+            (
+                "function handle(i){ return { statusCode: 201 }; }",
+                "handle returned 'statusCode'; its keys are status, headers, body",
+            ),
+            // One stray key spoils an otherwise valid object, and the stray one is named.
+            (
+                "function handle(i){ return { body: 'x', bodyy: 'y' }; }",
+                "handle returned 'bodyy'; its keys are status, headers, body",
+            ),
+            ("function handle(i){ return 'ok'; }", "handle returned a string; return {status, headers, body}"),
+            ("function handle(i){ return 7; }", "handle returned a number; return {status, headers, body}"),
+            ("function handle(i){ return true; }", "handle returned a boolean; return {status, headers, body}"),
+            ("function handle(i){ return null; }", "handle returned null; return {status, headers, body}"),
+            ("function handle(i){ return [1]; }", "handle returned an array; return {status, headers, body}"),
+            (
+                "function handle(i){ return function(){}; }",
+                "handle returned a function; return {status, headers, body}",
+            ),
+            ("function handle(i){ return Symbol(); }", "handle returned a symbol; return {status, headers, body}"),
+            ("function handle(i){ return 10n; }", "handle returned a bigint; return {status, headers, body}"),
+        ] {
+            let m = refusal(script);
+            assert!(m.contains(want), "{script}: {m}");
+        }
+
+        // Token-echo sanitization for huge or control-laden keys/header names.
+        // A key or header name the script chose is echoed only when it is a short token, so a huge or
+        // control-laden name cannot ride into the detail the host attests.
         let m = refusal("function handle(i){ return { ['k'.repeat(1000000)]: 1 }; }");
         assert!(m.len() < 200, "{} bytes", m.len());
         assert!(m.contains("handle returned '(unprintable key)'; its keys are status, headers, body"), "{m}");
@@ -1823,144 +2519,131 @@ mod http_mode_tests {
         assert!(m.contains("handle returned 'statusCode'; its keys are status, headers, body"), "{m}");
         let m = refusal("function handle(i){ return { headers: { 'Content-Language': 5 } }; }");
         assert!(m.contains("header 'Content-Language' with a value that is not a string"), "{m}");
-    }
 
-    #[test]
-    fn a_status_that_is_not_an_integer_status_is_a_bad_return() {
-        for ret in ["{ status: null }", "{ status: '201' }", "{ status: 201.5 }", "{ status: NaN }", "{ status: 70000 }", "{ status: -1 }"] {
-            let m = refusal(&format!("function handle(i){{ return {ret}; }}"));
-            assert!(m.contains("handle returned a status that is not an HTTP status code"), "{ret}: {m}");
-        }
-    }
-
-    #[test]
-    fn headers_that_are_not_an_object_of_strings_are_a_bad_return() {
-        for ret in ["{ headers: null }", "{ headers: [] }", "{ headers: 5 }", "{ headers: 'a: b' }"] {
-            let m = refusal(&format!("function handle(i){{ return {ret}; }}"));
-            assert!(m.contains("handle returned headers that are not an object of names to strings"), "{ret}: {m}");
-        }
-        let m = refusal("function handle(i){ return { headers: { 'Content-Language': 5 } }; }");
-        assert!(m.contains("a value that is not a string"), "{m}");
-    }
-
-    #[test]
-    fn members_left_undefined_are_absent() {
-        let ok = call(HTTP, "function handle(i){ return { status: undefined, headers: undefined, body: 'x' }; }").unwrap();
-        assert_eq!(ok, b"x");
-    }
-
-    #[test]
-    fn a_function_a_symbol_and_a_bigint_are_not_objects() {
-        for (expr, what) in [("function(){}", "a function"), ("Symbol()", "a symbol"), ("10n", "a bigint")] {
-            let m = refusal(&format!("function handle(i){{ return {expr}; }}"));
-            assert!(m.contains(&format!("handle returned {what}; return {{status, headers, body}}")), "{expr}: {m}");
-        }
-    }
-
-    #[test]
-    fn set_status_refuses_what_a_status_cannot_be_before_the_host_is_called() {
-        let probe = |arg: &str| {
-            let src = format!("function invoke(i){{ try {{ response.setStatus({arg}); return 'applied'; }} catch (e) {{ return 'threw'; }} }}");
-            call(super::FRAME_RUN, &src).unwrap_or_else(|e| panic!("{arg}: {e:?}"))
-        };
-        for arg in ["201.5", "70000", "-1", "NaN", "'201'"] {
-            assert_eq!(probe(arg), b"threw", "{arg}");
-        }
-    }
-
-    #[test]
-    fn only_own_properties_are_the_return() {
+        // Only own properties count; inherited ones are ignored, own non-enumerable stray keys are refused.
         // An inherited member is not applied, and an own non-enumerable stray key is still refused.
-        let ok = call(HTTP, "class R { get status() { return 201; } get body() { return 'inh'; } } function handle(i){ return new R(); }").unwrap();
-        assert_eq!(ok, b"");
+        assert_eq!(call(HTTP, "class R { get status() { return 201; } get body() { return 'inh'; } } function handle(i){ return new R(); }").unwrap(), b"");
         assert_eq!(call(HTTP, "function handle(i){ return Object.create({ body: 'inh' }); }").unwrap(), b"");
         let m = refusal("function handle(i){ const o = { body: 'x' }; Object.defineProperty(o, 'statusCode', { value: 1, enumerable: false }); return o; }");
         assert!(m.contains("handle returned 'statusCode'"), "{m}");
     }
 
     #[test]
-    fn a_handle_that_is_not_a_function_is_invalid_input_in_mode_0x03_only() {
-        let e = call(HTTP, "var handle = { status: 201 }; function invoke(i){ return 'invoke'; }").expect_err("not callable");
-        assert_eq!(e.code, "invalid-input", "{}", e.message);
-        assert!(e.message.contains("handle is not a function"), "{}", e.message);
-        assert_eq!(call(super::FRAME_RUN, "var handle = { status: 201 }; function invoke(i){ return 'invoke'; }").unwrap(), b"invoke");
-    }
-
-    #[test]
-    fn the_missing_entry_message_names_the_entries_of_the_mode() {
-        let e = call(HTTP, "var x = 1;").expect_err("nothing to call");
-        assert!(e.message.contains("script must define a function `handle(input)` or `invoke(input)`"), "{}", e.message);
-        let e = call(super::FRAME_RUN, "var x = 1;").expect_err("nothing to call");
-        assert!(e.message.contains("script must define a function `invoke(input)`") && !e.message.contains("handle"), "{}", e.message);
-    }
-
-    #[test]
-    fn undefined_counts_as_an_empty_object() {
-        for script in [
-            "function handle(i){ }",
-            "function handle(i){ return undefined; }",
-            "function handle(i){ return {}; }",
+    fn handle_status_headers_and_set_status_validation() {
+        for ret in [
+            "{ status: null }",
+            "{ status: '201' }",
+            "{ status: 201.5 }",
+            "{ status: NaN }",
+            "{ status: 70000 }",
+            "{ status: -1 }",
         ] {
-            assert_eq!(call(HTTP, script).unwrap_or_else(|e| panic!("{script}: {e:?}")), b"", "{script}");
+            let m = refusal(&format!("function handle(i){{ return {ret}; }}"));
+            assert!(m.contains("handle returned a status that is not an HTTP status code"), "{ret}: {m}");
+        }
+        for ret in ["{ headers: null }", "{ headers: [] }", "{ headers: 5 }", "{ headers: 'a: b' }"] {
+            let m = refusal(&format!("function handle(i){{ return {ret}; }}"));
+            assert!(m.contains("handle returned headers that are not an object of names to strings"), "{ret}: {m}");
+        }
+        let m = refusal("function handle(i){ return { headers: { 'Content-Language': 5 } }; }");
+        assert!(m.contains("a value that is not a string"), "{m}");
+        assert_eq!(
+            call(HTTP, "function handle(i){ return { status: undefined, headers: undefined, body: 'x' }; }").unwrap(),
+            b"x"
+        );
+
+        for arg in ["201.5", "70000", "-1", "NaN", "'201'"] {
+            let src = format!("function invoke(i){{ try {{ response.setStatus({arg}); return 'applied'; }} catch (e) {{ return 'threw'; }} }}");
+            assert_eq!(call(super::FRAME_RUN, &src).unwrap_or_else(|e| panic!("{arg}: {e:?}")), b"threw", "{arg}");
         }
     }
 
     #[test]
-    fn body_follows_the_return_rules_of_invoke() {
-        let ok = |expr: &str| call(HTTP, &format!("function handle(i){{ return {{ body: {expr} }}; }}")).unwrap();
-        assert_eq!(ok("'plain'"), b"plain");
-        assert_eq!(ok("{a:1}"), br#"{"a":1}"#);
-        assert_eq!(ok("new Uint8Array([104, 105])"), b"hi");
-        assert_eq!(ok("undefined"), b"");
-        assert_eq!(ok("null"), b"");
-    }
-
-    #[test]
-    fn handle_receives_the_input_text() {
-        assert_eq!(call(HTTP, "function handle(i){ return { body: 'got:' + i }; }").unwrap(), b"got:in");
-    }
-
-    #[test]
-    fn without_a_handle_the_return_of_invoke_keeps_its_meaning() {
-        // An object with a `status` key is a body here, not a response.
-        assert_eq!(call(HTTP, "function invoke(i){ return { status: 201 }; }").unwrap(), br#"{"status":201}"#);
-        assert_eq!(call(HTTP, "function invoke(i){ return 'text'; }").unwrap(), b"text");
-        // `handle` wins when both exist.
+    fn handle_entry_resolution_and_missing_entry_errors() {
+        // Only a function counts as a defined `handle`.
+        for value in ["{ status: 201 }", "5", "null", "undefined", "'handle'", "[]", "Symbol('handle')"] {
+            let src = format!("var handle = {value}; function invoke(i){{ return 'invoke'; }}");
+            assert_eq!(call(HTTP, &src).unwrap_or_else(|e| panic!("{value}: {e:?}")), b"invoke", "{value}");
+        }
+        for value in ["(i) => ({ body: 'handle' })", "(function (i) { return { body: 'handle' }; }).bind(null)"] {
+            let src = format!("var handle = {value}; function invoke(i){{ return 'invoke'; }}");
+            assert_eq!(call(HTTP, &src).unwrap_or_else(|e| panic!("{value}: {e:?}")), b"handle", "{value}");
+        }
+        let e = call(HTTP, "var handle = 5;").expect_err("nothing to call");
+        assert_eq!(e.code, "invalid-input", "{}", e.message);
+        assert!(e.message.contains("`handle(input)` or `invoke(input)`"), "{}", e.message);
         assert_eq!(
-            call(HTTP, "function invoke(i){ return 'invoke'; } function handle(i){ return { body: 'handle' }; }").unwrap(),
-            b"handle"
+            call(super::FRAME_RUN, "var handle = { status: 201 }; function invoke(i){ return 'invoke'; }").unwrap(),
+            b"invoke"
         );
-    }
 
-    #[test]
-    fn a_script_with_neither_function_is_invalid_input() {
         let e = call(HTTP, "var x = 1;").expect_err("nothing to call");
         assert_eq!(e.code, "invalid-input", "{}", e.message);
-    }
+        assert!(
+            e.message.contains("script must define a function `handle(input)` or `invoke(input)`"),
+            "{}",
+            e.message
+        );
+        let e = call(super::FRAME_RUN, "var x = 1;").expect_err("nothing to call");
+        assert!(
+            e.message.contains("script must define a function `invoke(input)`") && !e.message.contains("handle"),
+            "{}",
+            e.message
+        );
 
-    #[test]
-    fn mode_run_never_looks_for_handle() {
+        // Mode 0x01 never falls back to handle.
         // Only `handle`: mode 0x01 asks for `invoke` and does not fall back.
         let e = call(super::FRAME_RUN, "function handle(i){ return { body: 'x' }; }").expect_err("no invoke");
         assert_eq!(e.code, "invalid-input", "{}", e.message);
         // Both: `invoke` runs, and a `handle` that would be refused in mode 0x03 is never called.
         assert_eq!(
-            call(super::FRAME_RUN, "function handle(i){ return { statusCode: 1 }; } function invoke(i){ return 'invoke-ran'; }").unwrap(),
+            call(
+                super::FRAME_RUN,
+                "function handle(i){ return { statusCode: 1 }; } function invoke(i){ return 'invoke-ran'; }"
+            )
+            .unwrap(),
             b"invoke-ran"
         );
     }
 
     #[test]
-    fn request_and_response_are_installed_in_both_modes() {
-        let probe = "function invoke(i){ return [typeof request.method, typeof request.header, typeof response.setStatus, \
+    fn handle_bodies_inputs_fallback_and_globals() {
+        for script in
+            ["function handle(i){ }", "function handle(i){ return undefined; }", "function handle(i){ return {}; }"]
+        {
+            assert_eq!(call(HTTP, script).unwrap_or_else(|e| panic!("{script}: {e:?}")), b"", "{script}");
+        }
+        for (expr, want) in [
+            ("'plain'", &b"plain"[..]),
+            ("{a:1}", &br#"{"a":1}"#[..]),
+            ("new Uint8Array([104, 105])", &b"hi"[..]),
+            ("undefined", &b""[..]),
+            ("null", &b""[..]),
+        ] {
+            assert_eq!(
+                call(HTTP, &format!("function handle(i){{ return {{ body: {expr} }}; }}")).unwrap(),
+                want,
+                "{expr}"
+            );
+        }
+        assert_eq!(call(HTTP, "function handle(i){ return { body: 'got:' + i }; }").unwrap(), b"got:in");
+        // An object with a `status` key is a body here, not a response.
+        assert_eq!(call(HTTP, "function invoke(i){ return { status: 201 }; }").unwrap(), br#"{"status":201}"#);
+        assert_eq!(call(HTTP, "function invoke(i){ return 'text'; }").unwrap(), b"text");
+        // `handle` wins when both exist.
+        assert_eq!(
+            call(HTTP, "function invoke(i){ return 'invoke'; } function handle(i){ return { body: 'handle' }; }")
+                .unwrap(),
+            b"handle"
+        );
+
+        let probe =
+            "function invoke(i){ return [typeof request.method, typeof request.apiRoot, typeof request.header, typeof response.setStatus, \
                      typeof response.setHeader, typeof response.setContentType].join(','); }";
-        let want = b"function,function,function,function,function";
+        let want = b"function,function,function,function,function,function";
         assert_eq!(call(super::FRAME_RUN, probe).unwrap(), want);
         assert_eq!(call(HTTP, probe).unwrap(), want);
-    }
 
-    #[test]
-    fn a_top_level_binding_shadows_the_global_in_both_modes() {
         let shadow = "const response = { setStatus: 'mine' }; let request = 5; \
                       function invoke(i){ return typeof response.setStatus + ':' + request; } \
                       function handle(i){ return { body: typeof response.setStatus + ':' + request }; }";
@@ -1998,88 +2681,42 @@ mod interrupt_tests {
         }
     }
     #[test]
-    fn infinite_loop_trips_cpu_budget() {
-        assert_eq!(code("function invoke(i){ while(true){} }"), "cpu-budget");
-    }
-
-    /// An HTTP verb's `handle` runs under the same cap as `invoke` (ADR-0161 D16).
-    #[test]
-    fn an_http_handle_loop_trips_cpu_budget() {
+    fn interrupt_trip_semantics_and_precedence() {
+        for (label, script) in [
+            ("infinite loop", "function invoke(i){ while(true){} }"),
+            ("uncatchable trip", "function invoke(i){ try { while(true){} } catch(e) { return 'swallowed'; } }"),
+            ("loop in finally", "function invoke(i){ try { while(true){} } finally { while(true){} } }"),
+            // The handler stays tripped, so a finally block cannot keep computing and return a value.
+            ("work in finally", "function invoke(i){ try { while(true){} } finally { var n = 0; for (var k = 0; k < 5000000; k++) n += k; return 'ran'; } }"),
+            ("loop after caught exception", "function invoke(i){ try { throw new Error('x'); } catch(e) {} while(true){} }"),
+            // The uncatchable abort replaces a host-error-tagged exception that was in flight when the
+            // finally started looping, so the result is `cpu-budget`, not the original `forbidden`.
+            ("trip beats host-error tag in flight", "function invoke(i){ try { throw new Error('\\u0001restact-host-error\\u0001forbidden\\u0001no'); } finally { while(true){} } }"),
+            // The test absorber swallows the abort (one trip, a short unwind), then the script
+            // throws a host-error-tagged error. Without the final check this surfaces as `forbidden`.
+            ("trip beats host-error tag after swallowed trip", "function invoke(i){ __absorb(()=>{ while(true){} }); throw new Error('\\u0001restact-host-error\\u0001forbidden\\u0001no'); }"),
+            ("spinning ArrayBuffer getter", "function invoke(i){ Object.defineProperty(globalThis,'ArrayBuffer',{get(){ while(true){} }, configurable:true}); return {a:1}; }"),
+            ("spinning invoke getter", "Object.defineProperty(globalThis,'invoke',{get(){ while(true){} }});"),
+            ("spinning top-level Promise", "new Promise(()=>{ while(true){} });"),
+            // The script's top level runs at load, before `invoke` is looked up.
+            ("top-level loop", "while(true){} function invoke(i){ return 'x'; }"),
+        ] {
+            assert_eq!(code(script), "cpu-budget", "{label}");
+        }
+        // An HTTP verb's `handle` runs under the same cap as `invoke` (ADR-0161 D16).
         let (tx, rx) = mpsc::channel();
         std::thread::spawn(move || {
-            let _ = tx.send(super::run_mode(b"function handle(i){ while(true){} }", b"", CAP, super::SCRIPT_HEAP_BYTES, true));
+            // An HTTP verb's `handle` runs under the embedder's cap too (ADR-0161 D16).
+            let _ = tx.send(super::run_mode(
+                b"function handle(i){ while(true){} }",
+                b"",
+                CAP,
+                super::SCRIPT_HEAP_BYTES,
+                true,
+            ));
         });
         let r = rx.recv_timeout(Duration::from_secs(30)).expect("the handle loop must be cut off, not run forever");
         assert_eq!(r.expect_err("a capped handle loop").code, "cpu-budget");
-    }
-
-    #[test]
-    fn trip_is_uncatchable() {
-        assert_eq!(
-            code("function invoke(i){ try { while(true){} } catch(e) { return 'swallowed'; } }"),
-            "cpu-budget"
-        );
-    }
-
-    #[test]
-    fn loop_in_finally_trips_cpu_budget() {
-        assert_eq!(
-            code("function invoke(i){ try { while(true){} } finally { while(true){} } }"),
-            "cpu-budget"
-        );
-        // The handler stays tripped, so a finally block cannot keep computing and return a value.
-        assert_eq!(
-            code("function invoke(i){ try { while(true){} } finally { var n = 0; for (var k = 0; k < 5000000; k++) n += k; return 'ran'; } }"),
-            "cpu-budget"
-        );
-    }
-
-    #[test]
-    fn loop_after_a_caught_exception_trips_cpu_budget() {
-        assert_eq!(
-            code("function invoke(i){ try { throw new Error('x'); } catch(e) {} while(true){} }"),
-            "cpu-budget"
-        );
-    }
-
-    #[test]
-    fn trip_beats_the_host_error_tag_mapping() {
-        // The uncatchable abort replaces a host-error-tagged exception that was in flight when the
-        // finally started looping, so the result is `cpu-budget`, not the original `forbidden`.
-        assert_eq!(
-            code(
-                "function invoke(i){ try { throw new Error('\\u0001restact-host-error\\u0001forbidden\\u0001no'); } \
-                 finally { while(true){} } }"
-            ),
-            "cpu-budget"
-        );
-    }
-
-    #[test]
-    fn trip_beats_a_host_error_tag_thrown_after_a_swallowed_trip() {
-        // The Promise constructor swallows the abort (one trip, a short unwind), then the script
-        // throws a host-error-tagged error. Without the final check this surfaces as `forbidden`.
-        assert_eq!(
-            code(
-                "function invoke(i){ new Promise(()=>{ while(true){} }); \
-                 throw new Error('\\u0001restact-host-error\\u0001forbidden\\u0001no'); }"
-            ),
-            "cpu-budget"
-        );
-    }
-
-    #[test]
-    fn a_spinning_arraybuffer_getter_cannot_turn_a_trip_into_ok() {
-        assert_eq!(
-            code("function invoke(i){ Object.defineProperty(globalThis,'ArrayBuffer',{get(){ while(true){} }, configurable:true}); return {a:1}; }"),
-            "cpu-budget"
-        );
-    }
-
-    #[test]
-    fn a_spinning_invoke_getter_is_cpu_budget_not_invalid_input() {
-        assert_eq!(code("Object.defineProperty(globalThis,'invoke',{get(){ while(true){} }});"), "cpu-budget");
-        assert_eq!(code("new Promise(()=>{ while(true){} });"), "cpu-budget");
     }
 
     /// Child half of the backstop tests: runs the script in `BACKSTOP_SCRIPT` and, if it ever
@@ -2093,74 +2730,77 @@ mod interrupt_tests {
         }
     }
 
-    /// Run `script` in a child process and return its exit code, killing it after 30 s.
+    /// Run `script` in a child process and return its exit code, killing it after 30 s. A filter that
+    /// matches no test exits 0, so the child's libtest output must show its one test ran.
     fn child_exit(script: &str) -> Option<i32> {
+        use std::io::Read;
         let mut child = std::process::Command::new(std::env::current_exe().unwrap())
             .args(["--exact", "interrupt_tests::backstop_child", "--ignored", "--nocapture"])
             .env("BACKSTOP_SCRIPT", script)
-            .stdout(std::process::Stdio::null())
+            .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::null())
             .spawn()
             .unwrap();
         let start = std::time::Instant::now();
-        loop {
+        let code = loop {
             if let Some(status) = child.try_wait().unwrap() {
-                return status.code();
+                break status.code();
             }
             if start.elapsed() > Duration::from_secs(30) {
                 let _ = child.kill();
                 let _ = child.wait();
-                return None;
+                break None;
             }
             std::thread::sleep(Duration::from_millis(50));
-        }
+        };
+        let mut stdout = String::new();
+        child.stdout.take().unwrap().read_to_string(&mut stdout).unwrap();
+        assert!(
+            stdout.lines().any(|l| l.trim() == "running 1 test"),
+            "the child ran no test (a wrong path passes vacuously):\n{stdout}"
+        );
+        code
     }
 
-    /// Builtins that catch the abort without honouring its uncatchable flag let the script resume;
-    /// the handler's backstop must stop the instance.
+    /// Swallowing builtins and async functions honour the uncatchable flag (exit 0); only the test absorber hits the backstop.
     #[test]
-    fn swallowing_builtins_hit_the_backstop() {
-        for (name, script) in [
-            ("Promise constructor", "function invoke(i){ while(true){ new Promise(()=>{ while(true){} }); } }"),
-            ("Promise.try", "function invoke(i){ while(true){ Promise.try(()=>{ while(true){} }); } }"),
-            ("thenable getter", "function invoke(i){ while(true){ Promise.resolve({ get then(){ while(true){} } }); } }"),
-            ("Promise.all iterator", "function invoke(i){ while(true){ Promise.all({ [Symbol.iterator](){ while(true){} } }); } }"),
-            ("Promise.race iterator", "function invoke(i){ while(true){ Promise.race({ [Symbol.iterator](){ while(true){} } }); } }"),
-            ("using", "function invoke(i){ while(true){ try { using x = { [Symbol.dispose](){ while(true){} } }; throw 1; } catch(e){} } }"),
-            ("DisposableStack", "function invoke(i){ while(true){ try { const s = new DisposableStack(); s.defer(()=>{ while(true){} }); s.defer(()=>{ throw 1; }); s.dispose(); } catch(e){} } }"),
+    fn swallowing_builtins_and_async_functions_backstop() {
+        // A builtin that catches the abort must hand an uncatchable one on: the call then ends as `cpu-budget` and the child exits 0.
+        // A site that still swallowed it would let the script resume, and the handler's backstop must stop the instance: the test-only
+        // absorber stands in for such a site, since the shipped engine has none.
+        for (name, script, exit) in [
+            ("Promise constructor", "function invoke(i){ while(true){ new Promise(()=>{ while(true){} }); } }", 0),
+            ("Promise.try", "function invoke(i){ while(true){ Promise.try(()=>{ while(true){} }); } }", 0),
+            ("thenable getter", "function invoke(i){ while(true){ Promise.resolve({ get then(){ while(true){} } }); } }", 0),
+            ("Promise.all iterator", "function invoke(i){ while(true){ Promise.all({ [Symbol.iterator](){ while(true){} } }); } }", 0),
+            ("Promise.race iterator", "function invoke(i){ while(true){ Promise.race({ [Symbol.iterator](){ while(true){} } }); } }", 0),
+            ("using", "function invoke(i){ while(true){ try { using x = { [Symbol.dispose](){ while(true){} } }; throw 1; } catch(e){} } }", 0),
+            ("DisposableStack", "function invoke(i){ while(true){ try { const s = new DisposableStack(); s.defer(()=>{ while(true){} }); s.defer(()=>{ throw 1; }); s.dispose(); } catch(e){} } }", 0),
+            ("for await over a sync iterator", "function invoke(i){ while(true){ (async function(){ for await (var x of { [Symbol.iterator](){ return { next(){ while(true){} } }; } }) {} })(); } }", 0),
+            ("Reflect.defineProperty", "function invoke(i){ while(true){ Reflect.defineProperty(new Float64Array(1), 0, { value: { valueOf(){ while(true){} } } }); } }", 0),
+            ("iterator close on a throw", "function invoke(i){ while(true){ try { for (var x of { [Symbol.iterator](){ return { next(){ return { done: false }; }, return(){ while(true){} } }; } }) { throw 1; } } catch(e){} } }", 0),
+            // The async generator's resolution path hands an uncatchable error on too.
+            (
+                "async generator resolution",
+                "function invoke(i){ Object.defineProperty(Object.prototype, 'then', { get(){ while(true){} }, configurable: true }); while(true){ (async function*(){})().next(); } }",
+                0,
+            ),
+            // Async functions honour the uncatchable flag, so the run ends with `cpu-budget` and the child
+            // exits 0. Run in a child so that a regression shows as this test failing, not as the whole
+            // test binary exiting.
+            ("async function", "function invoke(i){ while(true){ (async () => { while(true){} })(); } }", 0),
+            ("test absorber", "function invoke(i){ while(true){ __absorb(()=>{ while(true){} }); } }", BACKSTOP_EXIT),
         ] {
-            assert_eq!(child_exit(script), Some(BACKSTOP_EXIT), "{name}: the instance must be stopped");
+            assert_eq!(child_exit(script), Some(exit), "{name}");
         }
     }
 
-    /// Async functions honour the uncatchable flag, so the run ends with `cpu-budget` and the child
-    /// exits 0. Run in a child so that a regression shows as this test failing, not as the whole
-    /// test binary exiting.
     #[test]
-    fn async_functions_do_not_need_the_backstop() {
-        assert_eq!(child_exit("function invoke(i){ while(true){ (async () => { while(true){} })(); } }"), Some(0));
-    }
-
-    #[test]
-    fn top_level_loop_trips_cpu_budget() {
-        // The script's top level runs at load, before `invoke` is looked up.
-        assert_eq!(code("while(true){} function invoke(i){ return 'x'; }"), "cpu-budget");
-    }
-
-    #[test]
-    fn finite_work_under_the_cap_is_unaffected() {
+    fn finite_work_production_run_and_validate_controls() {
         let out = run_capped("function invoke(i){ var s = 0; for (var k = 0; k < 1000; k++) s += k; return s; }")
-        .expect("a short loop finishes under the cap");
+            .expect("a short loop finishes under the cap");
         assert_eq!(out, b"499500");
-    }
-
-    #[test]
-    fn production_run_still_works() {
         assert_eq!(run(b"function invoke(){ return 'hi'; }", b"").unwrap(), b"hi");
-    }
-
-    #[test]
-    fn validate_of_a_valid_script_is_unaffected() {
         assert_eq!(validate(b"function invoke(i){ return 1; }").unwrap(), b"");
         assert_eq!(validate(b"while(true){}").unwrap(), b"", "validate compiles, never runs");
     }
@@ -2180,33 +2820,27 @@ mod tick_cap_tests {
     }
 
     #[test]
-    fn unset_and_blank_use_the_built_in_cap() {
+    fn tick_cap_valid_clamping_and_blank_values() {
         assert_eq!(tick_cap(None).unwrap(), MAX_INTERRUPT_TICKS);
-        assert_eq!(cap("").unwrap(), MAX_INTERRUPT_TICKS);
-        assert_eq!(cap("  ").unwrap(), MAX_INTERRUPT_TICKS);
+        for (raw, want) in [
+            ("", MAX_INTERRUPT_TICKS),
+            ("  ", MAX_INTERRUPT_TICKS),
+            ("1", 1),
+            ("20", 20),
+            (" 20 ", 20),
+            ("007", 7),
+            ("4000000", MAX_INTERRUPT_TICKS),
+            ("4000001", MAX_INTERRUPT_TICKS),
+            ("18446744073709551616", MAX_INTERRUPT_TICKS),
+            ("123456789012345678901234567890", MAX_INTERRUPT_TICKS),
+        ] {
+            assert_eq!(cap(raw).unwrap(), want, "{raw:?}");
+        }
     }
 
     #[test]
-    fn a_positive_integer_at_or_below_the_cap_is_taken_as_is() {
-        assert_eq!(cap("1").unwrap(), 1);
-        assert_eq!(cap("20").unwrap(), 20);
-        assert_eq!(cap(" 20 ").unwrap(), 20);
-        assert_eq!(cap("007").unwrap(), 7);
-        assert_eq!(cap("4000000").unwrap(), MAX_INTERRUPT_TICKS);
-    }
-
-    #[test]
-    fn a_value_above_the_cap_clamps_and_never_raises_it() {
-        assert_eq!(cap("4000001").unwrap(), MAX_INTERRUPT_TICKS);
-        assert_eq!(cap("18446744073709551616").unwrap(), MAX_INTERRUPT_TICKS);
-        assert_eq!(cap("123456789012345678901234567890").unwrap(), MAX_INTERRUPT_TICKS);
-    }
-
-    #[test]
-    fn anything_else_is_refused_as_internal_without_echoing_the_value() {
-        let bad = [
-            "0", "-5", "+5", "1e3", "0x10", "1_000", "12abc", "abc", "1.5", "\u{0663}\u{0662}", "9x9secret",
-        ];
+    fn tick_cap_invalid_and_non_utf8_values_refused_internal() {
+        let bad = ["0", "-5", "+5", "1e3", "0x10", "1_000", "12abc", "abc", "1.5", "\u{0663}\u{0662}", "9x9secret"];
         for raw in bad {
             let e = cap(raw).expect_err(raw);
             assert_eq!(e.code, "internal", "{raw:?}");
@@ -2215,15 +2849,13 @@ mod tick_cap_tests {
                 assert!(!e.message.contains(raw), "{raw:?}: the message must not echo the value: {}", e.message);
             }
         }
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn a_non_utf8_value_is_refused_as_internal() {
-        use std::os::unix::ffi::OsStrExt;
-        let e = tick_cap(Some(OsStr::from_bytes(&[0xff, 0xfe, b'1']))).expect_err("non-UTF-8");
-        assert_eq!(e.code, "internal");
-        assert!(e.message.contains(VAR), "{}", e.message);
+        #[cfg(unix)]
+        {
+            use std::os::unix::ffi::OsStrExt;
+            let e = tick_cap(Some(OsStr::from_bytes(&[0xff, 0xfe, b'1']))).expect_err("non-UTF-8");
+            assert_eq!(e.code, "internal");
+            assert!(e.message.contains(VAR), "{}", e.message);
+        }
     }
 }
 
@@ -2305,44 +2937,26 @@ mod tick_env_tests {
         frame_in_child(ticks, "run", script)
     }
 
-    /// An HTTP verb's `handle` runs under the embedder's cap too (ADR-0161 D16).
     #[test]
-    fn a_lowered_cap_cuts_a_spinning_handle_in_http_mode() {
+    fn tick_env_cap_enforcement_and_validation_matrix() {
         assert_eq!(
             frame_in_child(Some("20"), "http", "function handle(i){ while(true){} }"),
-            "err\tcpu-budget\tscript CPU budget exhausted"
+            "err\tcpu-budget\tscript CPU budget exhausted",
+            "spinning handle"
         );
-    }
-
-    #[test]
-    fn a_lowered_cap_cuts_a_spinning_script_with_cpu_budget() {
-        assert_eq!(
-            run_in_child(Some("20"), SPIN),
-            "err\tcpu-budget\tscript CPU budget exhausted"
-        );
-    }
-
-    /// The same script, differing only in the variable: it finishes without one and trips under 20.
-    #[test]
-    fn the_variable_alone_decides_whether_the_busy_script_finishes() {
+        assert_eq!(run_in_child(Some("20"), SPIN), "err\tcpu-budget\tscript CPU budget exhausted", "spinning invoke");
+        // The same script, differing only in the variable: it finishes without one and trips under 20.
         assert_eq!(run_in_child(None, BUSY), format!("ok\t{BUSY_OUT}"), "control: no variable");
         assert_eq!(
             run_in_child(Some("20"), BUSY),
-            "err\tcpu-budget\tscript CPU budget exhausted"
+            "err\tcpu-budget\tscript CPU budget exhausted",
+            "busy under 20 ticks"
         );
-    }
-
-    /// Pin: a larger or blank value changes nothing (the clamp's number is asserted in the seam table).
-    #[test]
-    fn a_larger_or_blank_value_is_not_refused() {
+        // Pin: a larger or blank value changes nothing (the clamp's number is asserted in the seam table).
         for raw in ["4000001", "123456789012345678901234567890", "", "  "] {
             assert_eq!(run_in_child(Some(raw), BUSY), format!("ok\t{BUSY_OUT}"), "{raw:?}");
         }
-    }
-
-    /// A bad value fails every frame, run and validate alike, and the script is never evaluated.
-    #[test]
-    fn an_invalid_value_fails_every_frame_with_internal() {
+        // A bad value fails every frame, run and validate alike, and the script is never evaluated.
         for raw in ["abc", "0", "-1"] {
             for mode in ["run", "validate"] {
                 let r = frame_in_child(Some(raw), mode, "function invoke(i){ return 1; }");
@@ -2374,6 +2988,8 @@ mod builtin_abort_tests {
     /// A dense array of 2**19 elements costs about 6 ticks to build (its list copy is charged), so the cells over one run
     /// under a cap a little above that, and their builtin must take the call past it.
     const DENSE_CAP: u32 = 8;
+    /// The cap of the 16-bit key cell: its setup is a join of 2 Mi characters, which a cap of 3 would not let finish.
+    const WIDE_KEY_CAP: u32 = 12;
     const WALL: Duration = Duration::from_secs(10);
 
     /// Child half: runs `ABORT_SCRIPT` and prints the outcome on a marked line. Returning from
@@ -2438,7 +3054,10 @@ mod builtin_abort_tests {
     pub(super) fn expect_abort_at(name: &str, script: &str, ticks: u32) {
         let got = outcome(name, script, ticks);
         // The line is `err<TAB>code<TAB>message`: the code is what must be cpu-budget.
-        assert!(got.starts_with("err\tcpu-budget\t"), "{name}: the builtin must be cut off with cpu-budget, got {got:?}");
+        assert!(
+            got.starts_with("err\tcpu-budget\t"),
+            "{name}: the builtin must be cut off with cpu-budget, got {got:?}"
+        );
     }
 
     /// A string of 2**bits 'a's built by doubling concatenation, not by `repeat`: once `repeat` polls, a victim built with
@@ -2592,6 +3211,65 @@ mod builtin_abort_tests {
         sort_of_aliased_long_strings => "var x = 'a'; while (x.length < (1 << 19)) x = x + x; var s = [x, x].join(''); Array(4096).fill(s).sort()";
     }
 
+    // The TypedArray constructors from an array-like and from another element type, and TypedArray.from, each element read
+    // and converted in one native loop. The sources are as large as the 24 MiB heap allows.
+    abort_cases! {
+        typedarray_new_from_arraylike_holes => "new Uint8Array({ length: 1 << 22 })";
+        typedarray_new_from_arraylike_wide_elements => "new Float64Array({ length: 1 << 20 })";
+        typedarray_new_from_typedarray_u8_to_f64 => "var u = new Uint8Array(1 << 20); new Float64Array(u)";
+        typedarray_new_from_typedarray_u8_to_u16 => "var u = new Uint8Array(1 << 21); new Uint16Array(u)";
+        typedarray_new_from_typedarray_f64_to_i32 => "var f = new Float64Array(1 << 19); new Int32Array(f)";
+        typedarray_new_from_typedarray_bigint_to_biguint => "var b = new BigInt64Array(1 << 19); new BigUint64Array(b)";
+        typedarray_from_arraylike => "Uint8Array.from({ length: 1 << 21 })";
+        typedarray_from_typedarray => "var u = new Uint8Array(1 << 20); Uint8Array.from(u)";
+        // The 31 and 33 element cases are the debit of the elements after the last poll, which the loop around them would not
+        // otherwise reach.
+        typedarray_new_from_31_element_arraylike_in_a_loop => "var o = { length: 31 }; for (var j = 0; j < 3000; j++) { new Uint8Array(o); }";
+        typedarray_new_from_33_element_arraylike_in_a_loop => "var o = { length: 33 }; for (var j = 0; j < 3000; j++) { new Uint8Array(o); }";
+        typedarray_new_from_31_element_typedarray_in_a_loop => "var u = new Uint8Array(31); for (var j = 0; j < 3000; j++) { new Float64Array(u); }";
+        typedarray_from_31_element_arraylike_in_a_loop => "var o = { length: 31 }; for (var j = 0; j < 3000; j++) { Uint8Array.from(o); }";
+    }
+
+    // An Array with its iterator removed is read as an array-like; the dense one is built by `dense!`, under `DENSE_CAP`.
+    dense_abort_cases! {
+        typedarray_new_from_dense_array_without_iterator => concat!("var a = ", dense!("19"), "; a[Symbol.iterator] = undefined; new Uint8Array(a)");
+        typedarray_from_dense_array => concat!("var a = ", dense!("19"), "; Uint8Array.from(a)");
+    }
+
+    // Array with, toSpliced and toSorted copy their source an index at a time, String.raw appends a template string per index,
+    // TypedArray join reads and converts each element: one native loop each, over a source as large as the heap allows.
+    abort_cases! {
+        array_with_arraylike => "Array.prototype.with.call({ length: 1 << 20 }, 0, 1)";
+        array_to_spliced_arraylike => "Array.prototype.toSpliced.call({ length: 1 << 20 }, 0, 0, 1)";
+        array_to_sorted_arraylike => "Array.prototype.toSorted.call({ length: 1 << 20 })";
+        array_with_holey_array => "new Array(1 << 20).with(0, 1)";
+        array_to_spliced_holey_array => "new Array(1 << 20).toSpliced(0, 0, 1)";
+        array_to_sorted_holey_array => "new Array(1 << 20).toSorted()";
+        string_raw_arraylike => "String.raw({ raw: { length: 1 << 20 } })";
+        string_raw_with_substitutions => "String.raw.apply(null, [{ raw: { length: 60000 } }].concat(new Array(59999).fill('s')))";
+        typedarray_join => "new Uint8Array(1 << 21).join()";
+        typedarray_join_with_separator => "new Uint8Array(1 << 20).join(', ')";
+        typedarray_join_wide_elements => "new Float64Array(1 << 19).join()";
+        typedarray_to_locale_string => "new Uint8Array(1 << 18).toLocaleString()";
+        typedarray_slice_species_of_another_type => "var u = new Uint8Array(1 << 20); u.constructor = { [Symbol.species]: function (n) { return new Float64Array(n); } }; u.slice()";
+        // The 31 and 33 element cases are the debit of the indices after the last poll, which the loop around them would not
+        // otherwise reach.
+        array_with_31_element_arraylike_in_a_loop => "var o = { length: 31 }; for (var j = 0; j < 3000; j++) { Array.prototype.with.call(o, 0, 1); }";
+        array_with_33_element_arraylike_in_a_loop => "var o = { length: 33 }; for (var j = 0; j < 3000; j++) { Array.prototype.with.call(o, 0, 1); }";
+        array_to_spliced_31_element_arraylike_in_a_loop => "var o = { length: 31 }; for (var j = 0; j < 3000; j++) { Array.prototype.toSpliced.call(o, 0, 0, 1); }";
+        array_to_sorted_31_element_arraylike_in_a_loop => "var o = { length: 31 }; for (var j = 0; j < 3000; j++) { Array.prototype.toSorted.call(o); }";
+        string_raw_31_element_arraylike_in_a_loop => "var t = { raw: { length: 31 } }; for (var j = 0; j < 3000; j++) { String.raw(t); }";
+        typedarray_join_31_elements_in_a_loop => "var u = new Uint8Array(31); for (var j = 0; j < 3000; j++) { u.join(); }";
+    }
+
+    // A dense array, built by dense! under DENSE_CAP: the copy of 2**19 elements.
+    dense_abort_cases! {
+        array_with_dense_array => concat!("var a = ", dense!("19"), "; a.with(0, 1)");
+        array_to_spliced_dense_array => concat!("var a = ", dense!("19"), "; a.toSpliced(0, 0, 1)");
+        array_to_sorted_dense_array => concat!("var a = ", dense!("19"), "; a.toSorted()");
+        string_raw_dense_array => concat!("var a = ", dense!("19"), "; String.raw({ raw: a })");
+    }
+
     // The sweep's sites. Setup is by doubling and by builtins that a 3-tick cap does not trip in (see
     // `the_sweep_victims_finish_under_the_cap`): a cell that ended in its own setup would pass without reaching its builtin.
     abort_cases! {
@@ -2669,6 +3347,29 @@ mod builtin_abort_tests {
         // A rope hashed leaf by leaf, unflattened: 2**29 characters from 28 nodes.
         map_has_rope_key => "var r = 'ab'; for (var i = 0; i < 28; i++) r = r + r; new Map().has(r)";
         set_add_rope_key => "var r = 'ab'; for (var i = 0; i < 28; i++) r = r + r; new Set().add(r)";
+        // Flat 8-bit keys of 4 Mi characters, and a BigInt key of 15,625 limbs (the size limit) hashed 400 times.
+        map_has_flat_key => concat!("new Map().has([", big!(22), "].join(''))");
+        property_name_long_flat => concat!("var o = {}; o[[", big!(22), "].join('')] = 1");
+        symbol_for_long_flat => concat!("Symbol.for([", big!(22), "].join(''))");
+        map_has_bigint_key => "var m = new Map(), b = (1n << 1000000n) - 1n; for (var j = 0; j < 400; j++) m.has(b)";
+    }
+
+    // A 16-bit key of 2 Mi characters with its one wide character last: the pass that looks for it and the hash after it run
+    // in the loops of hash_string_poll that the 8-bit cells above do not reach. About 12 ticks, so the setup has its own cap.
+    #[test]
+    fn a_wide_key_is_cut_off_while_it_is_hashed() {
+        let build = concat!("var k = [", big!(21), ", '\\u0100'].join('');");
+        expect_ok_at("wide key setup", &format!("function invoke(i){{ {build} return 'done'; }}"), WIDE_KEY_CAP);
+        for (name, hash) in
+            [("map", "new Map().has(k)"), ("property name", "var o = {}; o[k] = 1"), ("Symbol.for", "Symbol.for(k)")]
+        {
+            let bare = format!("function invoke(i){{ {build} {hash}; return 'done'; }}");
+            expect_abort_at(&format!("wide key as {name} bare"), &bare, WIDE_KEY_CAP);
+            let caught = format!(
+                "function invoke(i){{ {build} try {{ {hash}; }} catch (e) {{ return 'caught'; }} return 'done'; }}"
+            );
+            expect_abort_at(&format!("wide key as {name} caught"), &caught, WIDE_KEY_CAP);
+        }
     }
 
     // The long fast arrays: the builder is charged, so these run under `DENSE_CAP` and their builtin takes the call past it.
@@ -2763,6 +3464,8 @@ mod builtin_abort_tests {
             ("a dense list", concat!("function f() {} var d = ", dense_list!(), ";")),
             ("254-capture subjects", "var re = new RegExp('(a)'.repeat(254), 'g'), s = 'a'.repeat(254 * 19);"),
             ("254 named groups", "var re = new RegExp(Array.from({ length: 254 }, function (_, i) { return '(?<n' + i + '>a)'; }).join(''), 'd'), s = 'a'.repeat(254);"),
+            ("flat key", concat!("var k = [", big!(22), "].join('');")),
+            ("bigint key", "var m = new Map(), b = (1n << 1000000n) - 1n;"),
             ("latin1 and wide space strings", "var s = '\\u00e9'; while (s.length < (1 << 21)) s = s + s; var w = '\\u3000'; while (w.length < (1 << 21)) w = w + w; var x = '\\u2125'; while (x.length < (1 << 19)) x = x + x;"),
         ] {
             expect_ok(name, &format!("function invoke(i){{ {setup} return 'done'; }}"));
@@ -2908,6 +3611,505 @@ mod builtin_abort_tests {
         }
     }
 
+    /// A construction cut off while it fills its result frees the half-built typed array and its buffer, and the intermediate
+    /// array `TypedArray.from` collects an iterable into: the memory in use after the abort is what it was before.
+    #[test]
+    fn an_aborted_typed_array_construction_frees_what_it_holds() {
+        // An iterable whose items are strings: the collected array is cut off holding some of them.
+        const ITERABLE: &str = "var w = { [Symbol.iterator]() { var n = 0; return { next() { return n++ < (1 << 22) ? { value: 'k' + n, done: false } : { done: true }; } }; } };";
+        for (setup, script, what) in [
+            ("var o = { length: 1 << 22 }; o.length;", "new Uint8Array(o)", "constructor from an array-like"),
+            ("var o = { length: 1 << 20 }; o.length;", "new Float64Array(o)", "wide constructor from an array-like"),
+            ("var u = new Uint8Array(1 << 20); u[0] = 1;", "new Float64Array(u)", "constructor from a typed array"),
+            (
+                "var b = new BigInt64Array(1 << 19); b[0] = 1n;",
+                "new BigUint64Array(b)",
+                "constructor from a bigint typed array",
+            ),
+            ("var o = { length: 1 << 21 }; o.length;", "Uint8Array.from(o)", "from an array-like"),
+            ("var u = new Uint8Array(1 << 20); u[0] = 1;", "Uint8Array.from(u)", "from a typed array"),
+            (ITERABLE, "new Uint16Array(w)", "constructor from an iterable"),
+            (ITERABLE, "Uint16Array.from(w)", "from an iterable"),
+            (ITERABLE, "Uint16Array.from(w, function (c) { return 1; })", "from an iterable with a mapping function"),
+        ] {
+            an_aborted_script_leaves_nothing_behind(setup, script, what);
+        }
+    }
+
+    /// A call cut off at any point of its work frees what it holds: a name list or an iterator in its build, its sort, its
+    /// release or the array it fills, a join or a localized string in the copy. The cap is raised one tick at a time from the
+    /// least that lets `setup` finish, so the abort lands in each phase of the call, and the memory in use after each is what
+    /// it was before (the result is dropped by the statement).
+    fn a_call_cut_off_at_every_tick_leaves_nothing_behind(
+        setup: &str,
+        script: &str,
+        what: &str,
+        span: u32,
+        step: usize,
+        release: &str,
+    ) {
+        sweep_cuts(setup, script, what, span, step, release, false, "");
+    }
+
+    /// The same sweep from the first cap at which `plain` (the call without its callback) finishes, so every cut it counts
+    /// lies in the work the callback adds.
+    fn a_walk_cut_off_at_every_tick_leaves_nothing_behind(
+        setup: &str,
+        plain: &str,
+        script: &str,
+        what: &str,
+        span: u32,
+    ) {
+        sweep_cuts(setup, script, what, span, 1, "", false, plain);
+    }
+
+    /// The same sweep over the last `span` ticks before the call finishes, for a stage that comes after a long build.
+    fn a_call_cut_off_in_its_last_ticks_leaves_nothing_behind(setup: &str, script: &str, what: &str, span: u32) {
+        sweep_cuts(setup, script, what, span, 1, "", true, "");
+    }
+
+    // The sweeps differ in a few independent knobs, and every wrapper above fixes most of them.
+    #[allow(clippy::too_many_arguments)]
+    fn sweep_cuts(
+        setup: &str,
+        script: &str,
+        what: &str,
+        span: u32,
+        step: usize,
+        release: &str,
+        from_end: bool,
+        plain: &str,
+    ) {
+        let ready = |cap: u32| {
+            let (rt, _, _) = crate::new_runtime(cap, 24 << 20).unwrap();
+            let ctx = rquickjs::Context::full(&rt).unwrap();
+            let ok = ctx.with(|c| {
+                let ok = c.eval::<(), _>(setup).is_ok();
+                let _ = c.catch();
+                ok
+            });
+            (ok, rt, ctx)
+        };
+        let first = (1u32..).find(|cap| ready(*cap).0).unwrap();
+        let first = if from_end {
+            let finishes = |cap: u32| {
+                let (_, rt, ctx) = ready(cap);
+                let _ = &rt;
+                ctx.with(|c| {
+                    let ok = c.eval::<(), _>(script).is_ok();
+                    let _ = c.catch();
+                    ok
+                })
+            };
+            let done = (first..).step_by(8).find(|cap| finishes(*cap)).unwrap();
+            done.saturating_sub(span).max(first)
+        } else {
+            first
+        };
+        let first = if plain.is_empty() {
+            first
+        } else {
+            (first..)
+                .find(|cap| {
+                    let (_, rt, ctx) = ready(*cap);
+                    let _ = &rt;
+                    ctx.with(|c| {
+                        let ok = c.eval::<(), _>(plain).is_ok();
+                        let _ = c.catch();
+                        ok
+                    })
+                })
+                .unwrap()
+        };
+        // A reference leaked to an object the script still holds frees nothing until the script lets go of it, so `release`
+        // drops the script's own references and the memory is compared with a run that never made the call.
+        let settled = |rt: &rquickjs::Runtime, ctx: &rquickjs::Context| {
+            ctx.with(|c| {
+                crate::reset_stopping(&c);
+                c.eval::<(), _>(release).unwrap()
+            });
+            rt.run_gc();
+            rt.memory_usage().malloc_size
+        };
+        let control = if release.is_empty() {
+            0
+        } else {
+            let (_, rt, ctx) = ready(first);
+            settled(&rt, &ctx)
+        };
+        let mut cut = 0;
+        for cap in (first..first + span).step_by(step) {
+            let (ok, rt, ctx) = ready(cap);
+            assert!(ok, "{what}: the setup is cut off at {cap} ticks but not at {first}");
+            rt.run_gc();
+            let before = rt.memory_usage().malloc_size;
+            ctx.with(|c| {
+                if c.eval::<(), _>(script).is_err() {
+                    cut += 1;
+                }
+                let _ = c.catch();
+            });
+            rt.run_gc();
+            let after = rt.memory_usage().malloc_size;
+            assert!(
+                after < before + (1 << 14),
+                "{what} cut off at {cap} ticks left {} bytes behind",
+                after.saturating_sub(before)
+            );
+            if !release.is_empty() {
+                let released = settled(&rt, &ctx);
+                assert!(
+                    released < control + (1 << 14),
+                    "{what} cut off at {cap} ticks kept {} bytes alive past its owner",
+                    released.saturating_sub(control)
+                );
+            }
+        }
+        assert!(cut > 0, "{what} was never cut off over {span} ticks from {first}");
+    }
+
+    const STRING_KEYS: &str = "var o = {}; for (var k = 0; k < 60000; k++) o['k' + k] = 1; o.k0;";
+    const INTEGER_KEYS: &str = "var o = {}; for (var k = 0; k < 60000; k++) o[k] = 1; o[0];";
+
+    /// A list of 60,000 names of each kind, through each reader of it: the count and fill passes, the sort of the integer
+    /// names, the array of values, the iterator's own table, and the release of the list.
+    #[test]
+    fn an_aborted_name_list_of_string_keys_frees_what_it_holds() {
+        for (script, what) in [
+            ("Object.keys(o)", "Object.keys"),
+            ("Object.values(o)", "Object.values"),
+            ("Object.entries(o)", "Object.entries"),
+            ("JSON.stringify(o)", "JSON.stringify"),
+            ("for (var q in o) {}", "for-in"),
+            ("Reflect.ownKeys(o)", "Reflect.ownKeys"),
+        ] {
+            a_call_cut_off_at_every_tick_leaves_nothing_behind(STRING_KEYS, script, what, 40, 3, "");
+        }
+    }
+
+    #[test]
+    fn an_aborted_name_list_of_integer_keys_frees_what_it_holds() {
+        for (script, what) in [
+            ("Object.keys(o)", "Object.keys of integer keys"),
+            ("Object.entries(o)", "Object.entries of integer keys"),
+            ("JSON.stringify(o)", "JSON.stringify of integer keys"),
+            ("for (var q in o) {}", "for-in over integer keys"),
+        ] {
+            a_call_cut_off_at_every_tick_leaves_nothing_behind(INTEGER_KEYS, script, what, 60, 3, "");
+        }
+        // JSON.stringify releases its key array a chunk at a time after it has written every member, so the cut lands inside
+        // that release only in the last ticks before the call finishes.
+        a_call_cut_off_in_its_last_ticks_leaves_nothing_behind(
+            INTEGER_KEYS,
+            "JSON.stringify(o)",
+            "JSON.stringify of integer keys, near its end",
+            16,
+        );
+    }
+
+    /// A copy of the properties, a seal and a freeze, and the descriptor object of each property, cut off mid-loop free what they
+    /// hold: the half-filled target, and the descriptors already made. A Proxy takes the same loops with its own, dearer, charge.
+    #[test]
+    fn an_aborted_property_loop_of_spread_assign_freeze_seal_and_descriptors_frees_what_it_holds() {
+        const PROXY_KEYS: &str =
+            "var o = {}; for (var k = 0; k < 30000; k++) o['k' + k] = 1; var p = new Proxy(o, {}); p.k0;";
+        for (setup, script, what) in [
+            (STRING_KEYS, "({ ...o })", "object spread"),
+            (STRING_KEYS, "Object.assign({}, o)", "Object.assign"),
+            (STRING_KEYS, "Object.freeze(o)", "Object.freeze"),
+            (STRING_KEYS, "Object.seal(o)", "Object.seal"),
+            (STRING_KEYS, "Object.getOwnPropertyDescriptors(o)", "Object.getOwnPropertyDescriptors"),
+            (PROXY_KEYS, "({ ...p })", "object spread of a Proxy"),
+            (PROXY_KEYS, "Object.assign({}, p)", "Object.assign of a Proxy"),
+            (PROXY_KEYS, "Object.freeze(p)", "Object.freeze of a Proxy"),
+            (PROXY_KEYS, "Object.getOwnPropertyDescriptors(p)", "Object.getOwnPropertyDescriptors of a Proxy"),
+        ] {
+            a_call_cut_off_at_every_tick_leaves_nothing_behind(setup, script, what, 40, 3, "");
+        }
+    }
+
+    /// A text of many numbers that each cost strtod a charge of their own is cut off between them.
+    #[test]
+    fn an_aborted_json_parse_of_heavy_numbers_frees_what_it_holds() {
+        a_call_cut_off_at_every_tick_leaves_nothing_behind(
+            "var n = '1234567890'.repeat(60) + 'e-100', t = '[' + Array(3000).fill(n).join(',') + ']'; t.charCodeAt(0);",
+            "JSON.parse(t)",
+            "JSON.parse of heavy numbers",
+            60,
+            3,
+            "",
+        );
+    }
+
+    /// The names of a fast array and of a String object are made from its indices, and a long list of a prototype's names is
+    /// released before for-in turns to its slow path; the 200,000 names of that prototype are cut at every tick, since the
+    /// release is a short part of the call, and the prototype is dropped afterwards because a reference leaked to it frees
+    /// nothing while the script holds it.
+    #[test]
+    fn an_aborted_name_list_of_an_array_a_string_object_and_a_prototype_frees_what_it_holds() {
+        for (setup, script, what, release) in [
+            ("var a = new Array(200000).fill(0); a.length;", "Object.keys(a)", "Object.keys of a fast array", ""),
+            ("var a = new Array(200000).fill(0); a.length;", "for (var q in a) {}", "for-in over a fast array", ""),
+            (
+                "var a = new Array(200000).fill(0); a.length;",
+                "JSON.stringify(Object.keys(a))",
+                "JSON.stringify of the keys of a fast array",
+                "",
+            ),
+            (
+                "var s = new String('a'.repeat(200000)); s.length;",
+                "Object.keys(s)",
+                "Object.keys of a String object",
+                "",
+            ),
+            (
+                "var s = new String('a'.repeat(200000)); s.length;",
+                "for (var q in s) {}",
+                "for-in over a String object",
+                "",
+            ),
+            (
+                "var p = {}; for (var k = 0; k < 200000; k++) p['k' + k] = 1; var o = Object.create(p); o.x = 1; p.k0;",
+                "for (var q in o) {}",
+                "for-in over an object whose prototype holds many enumerable names",
+                "o = null; p = null;",
+            ),
+        ] {
+            a_call_cut_off_at_every_tick_leaves_nothing_behind(setup, script, what, 40, 1, release);
+        }
+    }
+
+    /// A reviver walk cut off at any tick frees the parse record, the property names it listed, the context object and the
+    /// value it holds. The sweep starts at a cap the plain parse fits under, so every cut it counts lies in the walk.
+    #[test]
+    fn an_aborted_json_parse_reviver_walk_frees_what_it_holds() {
+        const RV: &str =
+            "var rv = function (k, v) { return v; }, rvdel = function (k, v) { return k === '' ? v : undefined; };";
+        for (setup, script, what) in [
+            ("var t = '[' + '1,'.repeat(1499) + '1]';", "JSON.parse(t, rv)", "reviver over an array"),
+            ("var t = '[' + '1,'.repeat(1499) + '1]';", "JSON.parse(t, rvdel)", "deleting reviver over an array"),
+            ("var t = '[' + '[1,2],'.repeat(399) + '[1,2]]';", "JSON.parse(t, rv)", "reviver over nested arrays"),
+            ("var p = []; for (var i = 0; i < 600; i++) p.push('\"k' + i + '\":\"v' + i + '\"'); var t = '{' + p.join(',') + '}';", "JSON.parse(t, rv)", "reviver over an object of strings"),
+            ("var p = []; for (var i = 0; i < 600; i++) p.push('\"' + i + '\":{}'); var t = '{' + p.join(',') + '}';", "JSON.parse(t, rvdel)", "deleting reviver over integer keys"),
+        ] {
+            a_walk_cut_off_at_every_tick_leaves_nothing_behind(&format!("{RV} {setup}"), "JSON.parse(t)", script, what, 40);
+        }
+    }
+
+    /// The record the parse keeps for the reviver is freed in chunks that poll, so a cut off in that free, after the walk
+    /// has finished, leaves the parse result, the record and the revived value freed too. The sweep starts at the cap the
+    /// plain parse fits under.
+    #[test]
+    fn an_aborted_json_parse_record_free_frees_what_it_holds() {
+        const RV: &str = "var rv = function (k, v) { return typeof v === 'object' && !Array.isArray(v) ? {} : v; };";
+        a_walk_cut_off_at_every_tick_leaves_nothing_behind(
+            &format!("{RV} var t = '[' + '{{}},'.repeat(9999) + '{{}}]';"),
+            "JSON.parse(t)",
+            "JSON.parse(t, rv)",
+            "reviver replacing objects",
+            60,
+        );
+    }
+
+    /// What a sweep of caps over a JSON.stringify scenario found: the cuts the script took, those whose stack names stringify (a
+    /// poll of the call itself, not of the loop around it), and the caps after which memory stayed in use.
+    struct StringifySweep {
+        cuts: usize,
+        inside: usize,
+        leaks: Vec<(u32, usize)>,
+    }
+
+    /// The caps from the least that lets `setup` finish, `span` of them, one tick apart: the abort lands at a different point of
+    /// the call at each, and the memory in use after each is compared with what it was before.
+    fn sweep_stringify(setup: &str, script: &str, span: u32) -> StringifySweep {
+        let ready = |cap: u32| {
+            let (rt, _, _) = crate::new_runtime(cap, 24 << 20).unwrap();
+            let ctx = rquickjs::Context::full(&rt).unwrap();
+            let ok = ctx.with(|c| {
+                let ok = c.eval::<(), _>(setup).is_ok();
+                let _ = c.catch();
+                ok
+            });
+            (ok, rt, ctx)
+        };
+        let first = (1u32..).find(|cap| ready(*cap).0).unwrap();
+        let mut found = StringifySweep { cuts: 0, inside: 0, leaks: Vec::new() };
+        for cap in first..first + span {
+            let (ok, rt, ctx) = ready(cap);
+            assert!(ok, "the setup is cut off at {cap} ticks but not at {first}");
+            rt.run_gc();
+            let before = rt.memory_usage().malloc_size;
+            ctx.with(|c| {
+                if c.eval::<(), _>(script).is_err() {
+                    found.cuts += 1;
+                    let e = c.catch();
+                    let stack =
+                        rquickjs::Exception::from_value(e).map(|x| x.stack().unwrap_or_default()).unwrap_or_default();
+                    if stack.contains("stringify") {
+                        found.inside += 1;
+                    }
+                } else {
+                    let _ = c.catch();
+                }
+            });
+            rt.run_gc();
+            let after = rt.memory_usage().malloc_size;
+            if after >= before + (1 << 12) {
+                found.leaks.push((cap, (after - before) as usize));
+            }
+        }
+        found
+    }
+
+    /// JSON.stringify cut off at each tick leaves nothing behind. A pad loop of varying length shifts where the tick falls in the
+    /// call, so across the scenarios every poll of it is cut (a leak planted at each was found); each scenario is cut inside it.
+    #[test]
+    fn an_aborted_json_stringify_frees_what_it_holds() {
+        const SMALL: &str = "var vals = [undefined, 1, 'ab', null, true, [], {}, { a: 'x', b: [1, 'y'] }, { c: { d: 'z' } }, ['p', 'q']], ks = ['a', 'c'], n = vals.length; n;";
+        let small =
+            |call: &str| format!("for (var j = 0; j < 60000; j++) {{ for (var q = 0; q < j % 7; q++) {{}} {call}; }}");
+        let pad = |n: u32| format!("for (var q = 0; q < {n}; q++) {{}}");
+        let mut scenarios: Vec<(String, String, String, u32)> = vec![
+            (SMALL.into(), small("JSON.stringify(vals[j % n])"), "calls of small values".into(), 40),
+            (SMALL.into(), small("JSON.stringify(vals[j % n], [])"), "calls with an empty replacer array".into(), 40),
+            (SMALL.into(), small("JSON.stringify(vals[j % n], ks)"), "calls with a replacer array".into(), 40),
+            (
+                "var s = 'a'.repeat(1 << 21); s.charCodeAt(0);".into(),
+                "JSON.stringify(s)".into(),
+                "a long string".into(),
+                80,
+            ),
+            (
+                "var s = '\"'.repeat(1 << 20); s.charCodeAt(0);".into(),
+                "JSON.stringify(s)".into(),
+                "a long string of escapes".into(),
+                60,
+            ),
+        ];
+        for n in [100, 300] {
+            scenarios.push((
+                format!("var r = Array.from({{ length: {n} }}, (_, i) => 'k' + i); r.length;"),
+                small("JSON.stringify(1, r)"),
+                format!("calls with a replacer array of {n}"),
+                40,
+            ));
+        }
+        for (k, len) in [4194304, 3600000, 4000000, 3800000].into_iter().enumerate() {
+            scenarios.push((
+                format!("var s = 'a'.repeat({len}), a = [s, s]; s.charCodeAt(0);"),
+                format!("{} JSON.stringify(a)", pad(k as u32 * 1500)),
+                format!("two strings of {len} characters"),
+                170,
+            ));
+        }
+        for k in 0..12u32 {
+            scenarios.push((
+                "var s = 'a'.repeat(1500000), a = [s, String.fromCharCode(256)]; s.charCodeAt(0);".into(),
+                format!("{} JSON.stringify(a)", pad(k * 700)),
+                format!("1500000 narrow characters, then a wide one, padded by {}", k * 700),
+                45,
+            ));
+        }
+        let mut failures = Vec::new();
+        for (setup, script, what, span) in &scenarios {
+            let found = sweep_stringify(setup, script, *span);
+            eprintln!(
+                "SWEEP {what}: {} cuts, {} inside JSON.stringify, leaks {:?}",
+                found.cuts, found.inside, found.leaks
+            );
+            if !found.leaks.is_empty() {
+                failures.push(format!("{what} left memory behind after {:?}", found.leaks));
+            }
+            if found.inside == 0 {
+                failures.push(format!("{what} was never cut inside JSON.stringify ({} cuts)", found.cuts));
+            }
+        }
+        assert!(failures.is_empty(), "{failures:#?}");
+    }
+
+    /// A number of more than 1,024 characters is read from its leading digits and a decimal exponent and must round correctly.
+    /// The random cases compare with `Number`, which rounds them right; an exact halfway point and a lone digit far beyond the
+    /// kept ones decide a rounding `Number` gets wrong, so those name the correctly rounded value.
+    #[test]
+    fn json_parse_of_long_numbers_matches_number() {
+        expect_ok_at(
+            "long numbers",
+            "function invoke(i){ \
+               var seed = 12345; function rnd(n) { seed = (seed * 1103515245 + 12345) % 2147483648; return seed % n; } \
+               function digits(n) { var s = ''; for (var k = 0; k < n; k++) s += rnd(10); return s; } \
+               function check(t, want) { var a = JSON.parse(t), b = arguments.length > 1 ? want : Number(t); if (!Object.is(a, b)) throw new Error(t.length + ' chars: ' + a + ' vs ' + b + ' for ' + t.slice(0, 40)); } \
+               for (var c = 0; c < 24; c++) { \
+                 var sign = rnd(3) === 0 ? '-' : '', n = 1030 + rnd(500), t; \
+                 switch (c % 4) { \
+                   case 0: t = sign + (1 + rnd(9)) + digits(n) + 'e-' + (n - 5 + rnd(10)); break; \
+                   case 1: t = sign + '0.' + '0'.repeat(rnd(300)) + (1 + rnd(9)) + digits(n); break; \
+                   case 2: t = sign + (1 + rnd(9)) + '.' + digits(n) + 'E' + (rnd(2) ? '+' : '-') + rnd(200); break; \
+                   default: t = sign + '0.' + digits(n) + 'e' + (rnd(2) ? '+' : '-') + rnd(300); \
+                 } \
+                 check(t); \
+               } \
+               var half = '9007199254740993' + '0'.repeat(1100); \
+               check(half + 'e-1100', 9007199254740992); check(half + '1e-1101', 9007199254740994); \
+               check('-' + half + 'e-1100', -9007199254740992); check('-' + half + '1e-1101', -9007199254740994); \
+               check('0.' + '0'.repeat(1500), 0); check('-0.' + '0'.repeat(1500), -0); check('0.' + '0'.repeat(1100) + '1', 0); \
+               check('1' + '0'.repeat(1500) + 'e-1500', 1); check('1' + '0'.repeat(1500) + 'e-1501', 0.1); check('1e' + '0'.repeat(1500) + '5', 100000); \
+               check('1.5e-' + '0'.repeat(1500) + '400', 0); check('1' + '0'.repeat(400) + 'e-999999999999999', 0); \
+               return 'done'; }",
+            100,
+        );
+    }
+
+    /// Each localized string is a fresh flat copy of 40,000 characters (a slice shares its source and a repeat spends the
+    /// cut on its own copy), so the append that is cut off is the last holder of it and a leak is over the harness's margin.
+    #[test]
+    fn an_aborted_typedarray_to_locale_string_of_long_results_frees_what_it_holds() {
+        a_call_cut_off_at_every_tick_leaves_nothing_behind(
+            "var u = new Uint8Array(100), big = 'a'.repeat(40001); Number.prototype.toLocaleString = function () { return big.replace('a', 'b'); }; u[0] = 1;",
+            "u.toLocaleString()",
+            "toLocaleString",
+            8,
+            1,
+            "",
+        );
+    }
+
+    /// One test per operation, so a failure names the builtin that left memory behind.
+    macro_rules! leak_cases {
+        ($($name:ident => $setup:expr, $script:expr;)*) => {$(
+            #[test]
+            fn $name() {
+                an_aborted_script_leaves_nothing_behind($setup, $script, stringify!($name));
+            }
+        )*};
+    }
+
+    // A copy, a template string or a join cut off while it fills its result frees the half-built array or string and, for a
+    // species slice, the typed array the constructor returned: the memory in use after the abort is what it was before.
+    leak_cases! {
+        an_aborted_array_with_of_an_arraylike_frees_what_it_holds => "var o = { length: 1 << 20 }; o.length;", "Array.prototype.with.call(o, 0, 1)";
+        an_aborted_array_to_spliced_of_an_arraylike_frees_what_it_holds => "var o = { length: 1 << 20 }; o.length;", "Array.prototype.toSpliced.call(o, 0, 0, 1)";
+        an_aborted_array_to_sorted_of_an_arraylike_frees_what_it_holds => "var o = { length: 1 << 20 }; o.length;", "Array.prototype.toSorted.call(o)";
+        an_aborted_string_raw_of_an_arraylike_frees_what_it_holds => "var o = { length: 1 << 20 }; o.length;", "String.raw({ raw: o })";
+        an_aborted_string_raw_of_a_long_template_frees_what_it_holds => "var o = { raw: { length: 1 << 19 } }; o.raw.length;", "String.raw(o)";
+        an_aborted_typedarray_join_frees_what_it_holds => "var u = new Uint8Array(1 << 21); u[0] = 1;", "u.join()";
+        an_aborted_wide_typedarray_join_frees_what_it_holds => "var u = new Float64Array(1 << 19); u[0] = 1;", "u.join(', ')";
+        an_aborted_typedarray_join_with_a_long_separator_frees_what_it_holds => "var u = new Uint8Array(1 << 14), s = 'a'.repeat(1 << 12); u[0] = 1;", "u.join(s)";
+        an_aborted_typedarray_join_with_a_long_wide_separator_frees_what_it_holds => "var u = new Uint8Array(1 << 12), s = String.fromCharCode(256).repeat(1 << 12); u[0] = 1;", "u.join(s)";
+        an_aborted_json_parse_of_a_long_wide_text_frees_what_it_holds => "var s = String.fromCharCode(256); while (s.length < (1 << 20)) s = s + s; s.length;", "JSON.parse('\"' + s + '\"')";
+        an_aborted_json_parse_of_a_long_latin1_text_frees_what_it_holds => "var s = String.fromCharCode(233); while (s.length < (1 << 21)) s = s + s; s.length;", "JSON.parse('\"' + s + '\"')";
+        an_aborted_json_parse_of_a_long_ascii_literal_frees_what_it_holds => "var s = 'x'; while (s.length < (1 << 19)) s = s + s; var t = '\"' + s + '\"'; t.charCodeAt(0);", "JSON.parse(t)";
+        an_aborted_json_parse_of_a_long_escaped_literal_frees_what_it_holds => "var s = '\\\\n'; while (s.length < (1 << 19)) s = s + s; var t = '\"' + s + '\"'; t.charCodeAt(0);", "JSON.parse(t)";
+        an_aborted_json_parse_of_a_long_wide_literal_frees_what_it_holds => "var s = String.fromCharCode(256); while (s.length < (1 << 17)) s = s + s; var t = '\"' + s + '\"'; t.charCodeAt(0);", "JSON.parse(t)";
+        an_aborted_json_parse_of_a_long_latin1_literal_frees_what_it_holds => "var s = String.fromCharCode(233); while (s.length < (1 << 17)) s = s + s; var t = '\"' + s + '\"'; t.charCodeAt(0);", "JSON.parse(t)";
+        an_aborted_json_parse_of_long_whitespace_frees_what_it_holds => "var s = ' '; while (s.length < (1 << 19)) s = s + s; var t = '[' + s + '1]'; t.charCodeAt(0);", "JSON.parse(t)";
+        an_aborted_json_parse_of_long_newlines_frees_what_it_holds => "var s = '\\n'; while (s.length < (1 << 19)) s = s + s; var t = '{\"a\":[' + s + '1]}'; t.charCodeAt(0);", "JSON.parse(t)";
+        an_aborted_json_parse_of_a_long_number_frees_what_it_holds => "var s = '7'; while (s.length < (1 << 19)) s = s + s; var t = '[' + s + ']'; t.charCodeAt(0);", "JSON.parse(t)";
+        an_aborted_json_parse_of_a_long_fraction_frees_what_it_holds => "var s = '7'; while (s.length < (1 << 19)) s = s + s; var t = '[1.' + s + 'e5]'; t.charCodeAt(0);", "JSON.parse(t)";
+        an_aborted_json_parse_of_a_long_identifier_frees_what_it_holds => "var s = 'x'; while (s.length < (1 << 19)) s = s + s; var t = '[' + s + ']'; t.charCodeAt(0);", "JSON.parse(t)";
+        an_aborted_json_parse_error_scan_frees_what_it_holds => "var s = '\\n'; while (s.length < (1 << 19)) s = s + s; var t = '[' + s + '-]'; t.charCodeAt(0);", "JSON.parse(t)";
+        an_aborted_typedarray_slice_into_another_type_frees_what_it_holds => "var u = new Uint8Array(1 << 20); u[0] = 1; u.constructor = { [Symbol.species]: function (n) { return new Float64Array(n); } };", "u.slice()";
+    }
+
     /// The running result of `**` is freed when one of its multiplications is cut off.
     #[test]
     fn an_aborted_pow_frees_its_result() {
@@ -2953,7 +4155,51 @@ mod builtin_abort_tests {
     /// host cell that compares sizes holds the cost.
     #[test]
     fn regexp_forward_named_back_references_finish_under_the_cap() {
-        expect_ok("forward back-references", "function invoke(i){ var p = '\\\\k<a>'.repeat(16000) + '(?<a>x)'; new RegExp(p); return 'done'; }");
+        expect_ok(
+            "forward back-references",
+            "function invoke(i){ var p = '\\\\k<a>'.repeat(16000) + '(?<a>x)'; new RegExp(p); return 'done'; }",
+        );
+    }
+
+    // JSON.parse's reviver walk costs about 5,000 fuel a value (a call and a context object of its own) and polls 7 units at
+    // each. The victims hold enough values for the walk to pass the cap while the text parses under it (the cells below
+    // check that), so the cut lands in the walk.
+    abort_cases! {
+        json_parse_reviver_over_array => "var t = '[' + '1,'.repeat(1499) + '1]'; JSON.parse(t, function (k, v) { return v; })";
+        json_parse_reviver_over_object => "var p = []; for (var i = 0; i < 1000; i++) p.push('\"k' + i + '\":1'); JSON.parse('{' + p.join(',') + '}', function (k, v) { return v; })";
+        json_parse_reviver_over_integer_keys => "var p = []; for (var i = 0; i < 1000; i++) p.push('\"' + i + '\":1'); JSON.parse('{' + p.join(',') + '}', function (k, v) { return v; })";
+        json_parse_reviver_that_deletes_over_array => "var t = '[' + '1,'.repeat(1499) + '1]'; JSON.parse(t, function (k, v) { return k === '' ? v : undefined; })";
+        json_parse_reviver_over_nested_arrays => "var t = '[' + '[1,2],'.repeat(519) + '[1,2]]'; JSON.parse(t, function (k, v) { return v; })";
+    }
+
+    /// The texts of the reviver cells parse under the cap on their own, so those cells end in the walk.
+    #[test]
+    fn the_reviver_victims_parse_under_the_cap() {
+        expect_ok(
+            "array text",
+            "function invoke(i){ var t = '[' + '1,'.repeat(1499) + '1]'; JSON.parse(t); return 'done'; }",
+        );
+        expect_ok("object text", "function invoke(i){ var p = []; for (var i = 0; i < 1000; i++) p.push('\"k' + i + '\":1'); JSON.parse('{' + p.join(',') + '}'); return 'done'; }");
+        expect_ok("integer-key text", "function invoke(i){ var p = []; for (var i = 0; i < 1000; i++) p.push('\"' + i + '\":1'); JSON.parse('{' + p.join(',') + '}'); return 'done'; }");
+        expect_ok(
+            "nested text",
+            "function invoke(i){ var t = '[' + '[1,2],'.repeat(519) + '[1,2]]'; JSON.parse(t); return 'done'; }",
+        );
+    }
+
+    /// A long source is cut off by the cap while it is converted, not after: the conversion polls every chunk.
+    #[test]
+    fn json_parse_of_a_long_text_is_cut_off_in_its_conversion() {
+        expect_abort(
+            "long text",
+            &format!("function invoke(i){{ var s = {}; JSON.parse('\"' + s + '\"'); return 'done'; }}", big!(21)),
+        );
+    }
+
+    /// A long string literal is cut off by the cap while it is read.
+    #[test]
+    fn json_parse_of_a_long_string_literal_is_cut_off_within_it() {
+        expect_abort("long literal", "function invoke(i){ var s = 'x'; while (s.length < (1 << 19)) s = s + s; var t = '\"' + s + '\"'; t.charCodeAt(0); JSON.parse(t); return 'done'; }");
     }
 
     /// The victim builders must themselves finish under the cap their cell runs under, or a cell would end in its builder
@@ -2965,7 +4211,11 @@ mod builtin_abort_tests {
     #[test]
     fn the_victim_builders_finish_under_the_cap() {
         for build in [dense!("18"), dense!("19")] {
-            expect_ok_at("victim builder", &format!("function invoke(i){{ var a = {build}; return 'done'; }}"), DENSE_CAP);
+            expect_ok_at(
+                "victim builder",
+                &format!("function invoke(i){{ var a = {build}; return 'done'; }}"),
+                DENSE_CAP,
+            );
         }
         expect_ok("filled victim", "function invoke(i){ var a = Array(1 << 13).fill(1); return 'done'; }");
         // The sort victims are filled.
@@ -2975,15 +4225,29 @@ mod builtin_abort_tests {
         expect_ok("string builder", "function invoke(i){ var s = 'x'.repeat(65536), a = [s]; while (a.length < 32) a = a.concat(a); return 'done'; }");
         // The string victims of the search, comparison and sort cells, built by doubling.
         for bits in [20, 21, 22] {
-            expect_ok("string victim", &format!("function invoke(i){{ var s = 'a'; while (s.length < (1 << {bits})) s = s + s; return 'done'; }}"));
+            expect_ok(
+                "string victim",
+                &format!(
+                    "function invoke(i){{ var s = 'a'; while (s.length < (1 << {bits})) s = s + s; return 'done'; }}"
+                ),
+            );
         }
         // The victims of the JSON, normalize and sort cells, which `repeat` would trip under the cap.
         expect_ok("bigint digits", "function invoke(i){ var t = '9'; while (t.length < 300000) t = t + t; t = t.slice(0, 300000); return 'done'; }");
         expect_ok("bigint operands", "function invoke(i){ var a = (1n << 1000000n) - 1n, b = (1n << 500000n) + 1n, c = (1n << 480000n) - 1n, d = (1n << 300000n) - 1n; return 'done'; }");
-        expect_ok("hex digits", "function invoke(i){ var t = 'f'; while (t.length < 262144) t = t + t; return 'done'; }");
+        expect_ok(
+            "hex digits",
+            "function invoke(i){ var t = 'f'; while (t.length < 262144) t = t + t; return 'done'; }",
+        );
         expect_ok("normalize victims", "function invoke(i){ var t = '\\u0100'; while (t.length < (1 << 14)) t = t + t; var u = 'a'; while (u.length < (1 << 18)) u = u + u; var w = '\\u0323'; while (w.length < (1 << 16)) w = w + w; return 'done'; }");
-        expect_ok("json text", "function invoke(i){ var t = '{\"a\":[1,2]},'; while (t.length < (1 << 18)) t = t + t; return 'done'; }");
-        expect_ok("normalize text", "function invoke(i){ var t = '\\u0301\\u0323'; while (t.length < (1 << 17)) t = t + t; return 'done'; }");
+        expect_ok(
+            "json text",
+            "function invoke(i){ var t = '{\"a\":[1,2]},'; while (t.length < (1 << 18)) t = t + t; return 'done'; }",
+        );
+        expect_ok(
+            "normalize text",
+            "function invoke(i){ var t = '\\u0301\\u0323'; while (t.length < (1 << 17)) t = t + t; return 'done'; }",
+        );
         expect_ok("flat 1 MiB string", "function invoke(i){ var x = 'a'; while (x.length < (1 << 19)) x = x + x; var s = [x, x].join(''); return 'done'; }");
         expect_ok("long strings in an array", "function invoke(i){ var s = 'a'.repeat(4096), a = Array(4096).fill(s), t = 'a'.repeat(4095) + 'b'; return 'done'; }");
         expect_ok("long keys", "function invoke(i){ var p = 'p'.repeat(1000), k = []; for (var i = 0; i < 300; i++) { k.push(p + i); } return 'done'; }");
@@ -3025,6 +4289,15 @@ mod builtin_abort_tests {
         sort => "Array(1 << 13).fill(1)", "v.length = 0", "v.sort()", super::CAP;
         indexof => dense!("19"), "v.length = 0", "v.indexOf(2)", super::DENSE_CAP;
         typedarray_set => "new Uint8Array(1 << 19)", "v.buffer.transfer()", concat!("v.set(", dense!("19"), ")"), super::DENSE_CAP;
+        reentrant_array_with_arraylike => "{ length: 1 << 16 }", "v.length = 0", "Array.prototype.with.call(v, 0, 1)", super::CAP;
+        reentrant_array_to_spliced_arraylike => "{ length: 1 << 16 }", "v.length = 0", "Array.prototype.toSpliced.call(v, 0, 0, 1)", super::CAP;
+        reentrant_array_to_sorted_arraylike => "{ length: 1 << 16 }", "v.length = 0", "Array.prototype.toSorted.call(v)", super::CAP;
+        reentrant_array_with_dense => dense!("19"), "v.length = 0", "v.with(0, 1)", super::DENSE_CAP;
+        reentrant_array_to_spliced_dense => dense!("19"), "v.length = 0", "v.toSpliced(0, 0, 1)", super::DENSE_CAP;
+        reentrant_string_raw => "{ length: 1 << 16 }", "v.length = 0", "String.raw({ raw: v })", super::CAP;
+        reentrant_typedarray_join => "new Uint8Array(1 << 19)", "v.buffer.transfer()", "v.join()", super::CAP;
+        reentrant_typedarray_join_wide => "new Float64Array(1 << 18)", "v.buffer.transfer()", "v.join()", super::CAP;
+        reentrant_typedarray_slice_species => "new Uint8Array(1 << 19)", "v.buffer.transfer()", "v.constructor = { [Symbol.species]: function (n) { return new Float64Array(n); } }; v.slice()", super::CAP;
     }
 }
 
@@ -3035,17 +4308,20 @@ mod builtin_abort_tests {
 mod interpreted_unwind_tests {
     use super::*;
 
-    const PREPARE: &str = "Error.prepareStackTrace = function(){ globalThis.cb = (globalThis.cb | 0) + 1; return ''; };";
+    const PREPARE: &str =
+        "Error.prepareStackTrace = function(){ globalThis.cb = (globalThis.cb | 0) + 1; return ''; };";
     const LIMIT: &str = "Error.stackTraceLimit = { valueOf(){ globalThis.cb = (globalThis.cb | 0) + 1; return 5; } };";
     const BARE: &str = "function invoke(i){ for (;;) {} }";
     const CAUGHT: &str = "function invoke(i){ try { for (;;) {} } catch (e) { return 'caught'; } }";
     // A native frame trips here (regexp backtracking), not a bytecode frame.
     const RE_BARE: &str = "function invoke(i){ /(a+)+b/.test('a'.repeat(40)); }";
-    const RE_CAUGHT: &str = "function invoke(i){ try { /(a+)+b/.test('a'.repeat(40)); } catch (e) { return 'caught'; } }";
+    const RE_CAUGHT: &str =
+        "function invoke(i){ try { /(a+)+b/.test('a'.repeat(40)); } catch (e) { return 'caught'; } }";
     // Iterator close runs `return` only for a catchable error; each counts its calls in `cb`.
     const ITER: &str = "var it = { [Symbol.iterator]() { return { next() { return { value: [1, 2], done: false }; }, \
         return() { globalThis.cb = (globalThis.cb | 0) + 1; return {}; } }; } };";
-    const ITER_GETTER: &str = "var it = { [Symbol.iterator]() { return { next() { return { value: [1, 2], done: false }; }, \
+    const ITER_GETTER: &str =
+        "var it = { [Symbol.iterator]() { return { next() { return { value: [1, 2], done: false }; }, \
         get return() { globalThis.cb = (globalThis.cb | 0) + 1; return undefined; } }; } };";
 
     /// How many hook callbacks ran during a call. `trips` says whether the 3-tick cap must cut it off.
@@ -3312,7 +4588,9 @@ mod value_crossing_tests {
                     let e = c.catch();
                     rquickjs::Exception::from_value(e.clone())
                         .map(|x| x.message())
-                        .ok().flatten().unwrap_or_else(|| format!("{e:?}"))
+                        .ok()
+                        .flatten()
+                        .unwrap_or_else(|| format!("{e:?}"))
                 }
                 Err(e) => panic!("{script}: not a pending exception: {e}"),
             }
@@ -3345,9 +4623,7 @@ mod value_crossing_tests {
         let (rt, _, _) = crate::new_runtime(8, 24 << 20).unwrap();
         let ctx = rquickjs::Context::full(&rt).unwrap();
         ctx.with(|c| {
-            let n: usize = c
-                .eval(format!("{DENSE19}.length"))
-                .unwrap();
+            let n: usize = c.eval(format!("{DENSE19}.length")).unwrap();
             assert_eq!(n, 1 << 19);
         });
     }

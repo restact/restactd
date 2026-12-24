@@ -22,18 +22,15 @@ use crate::*;
 /// reactor or holding a blocking-pool thread.
 /// ADR-0100 D4: records onto whatever `restact.auth` span is already
 /// CURRENT, rather than minting its own — this function is shared by every
-/// authenticated call site. The span itself is
-/// NOT always minted by [`handle_v1`] specifically — most call sites mint
-/// theirs through [`authenticate_in_span`] below, and a handful that predate
-/// that helper (`handle_v1`, `list_objects_handler`, `upload_module`, and
-/// the async-operations listing/poll/cancel handlers) mint their own by
-/// hand around a direct call to this function instead; MCP's `call_tool`
-/// also calls this function directly, under `restact.mcp.call_tool` (never
-/// `restact.auth`). Either way, exactly one `restact.auth` span exists per
-/// request by the time this function records onto it — enforced by
-/// `spans_tests.rs`'s
-/// `no_authenticate_request_call_outside_the_helper_the_ad_hoc_wrappers_
-/// and_mcp` structural pin, not by this doc comment.
+/// authenticated call site. Most call sites mint their span through
+/// [`authenticate_in_span`] below, the MCP facet's included; a handful that
+/// predate that helper (`handle_act`, `list_objects_handler`, `upload_module`,
+/// and the async-operations listing/poll/cancel handlers) mint their own by
+/// hand around a direct call to this function instead. Either way, exactly
+/// one `restact.auth` span exists per request by the time this function
+/// records onto it — enforced by `spans_tests.rs`'s
+/// `no_authenticate_request_call_outside_the_helper_and_the_ad_hoc_wrappers`
+/// structural pin, not by this doc comment.
 #[allow(clippy::result_large_err)] // the Err is a ready-to-return axum Response
 pub(crate) async fn authenticate_request(
     state: &AppState,
@@ -46,9 +43,7 @@ pub(crate) async fn authenticate_request(
             telemetry::facade::record_auth_success(&span, principal, *mechanism, deleg.as_ref());
             // D4/D8 (orchestrator ruling): `restact.agent.turn_id` from
             // `X-Restact-Turn-Id`, non-anonymous principals only.
-            let raw = headers
-                .get(telemetry::facade::TURN_ID_HEADER)
-                .and_then(|v| v.to_str().ok());
+            let raw = headers.get(telemetry::facade::TURN_ID_HEADER).and_then(|v| v.to_str().ok());
             telemetry::facade::record_turn_id(&span, principal, raw);
             // `restact.auth.decisions` (D5, §6-5): ONLY when a credential was
             // actually presented — an anonymous request never increments
@@ -73,24 +68,16 @@ pub(crate) async fn authenticate_request(
 /// ADR-0100 D4: the ONE facade helper for a call site
 /// that authenticates with no dedicated `restact.auth` span already wrapping
 /// it. `/admin/reset`, checkpoint restore, the sub-token mint, the three
-/// `/v1/schedules*`/`/v1/subscriptions*` handlers, and every
-/// embedder-registered custom route route through this instead of calling
-/// `authenticate_request` directly. This is NOT
-/// the only path onto a `restact.auth` span, and getting one is not
-/// enforced "by construction" merely by this function existing — a call
-/// site may still mint its own span by hand and call `authenticate_request`
-/// directly instead. `handle_v1`, `list_objects_handler`, `upload_module`,
-/// and the async-operations listing/poll/cancel handlers do exactly that
-/// (they predate this helper); MCP's `call_tool` calls
-/// `authenticate_request` directly too, under
-/// `restact.mcp.call_tool` (it cannot use this helper — its call runs from
-/// inside the `rmcp` SDK's own tool-call dispatch, already current under
-/// that span, so D4 documents that span as MCP's auth span instead of
-/// minting a second one). What actually closes the gap is a structural pin,
-/// `spans_tests.rs`'s `no_authenticate_request_call_outside_the_helper_the_
-/// ad_hoc_wrappers_and_mcp`: any NEW direct call to `authenticate_request`
-/// outside its fixed allowlist fails that test, so a new authenticating
-/// call site belongs here instead.
+/// `/act/schedules*`/`/act/subscriptions*` handlers, the MCP facet's `POST /mcp`
+/// (ADR-0212) and every embedder-registered custom route route through this
+/// instead of calling `authenticate_request` directly. A call site may still
+/// mint its own span by hand and call `authenticate_request` directly
+/// (`handle_act`, `list_objects_handler`, `upload_module`, and the
+/// async-operations listing/poll/cancel handlers do; they predate this
+/// helper). What closes the gap is a structural pin, `spans_tests.rs`'s
+/// `no_authenticate_request_call_outside_the_helper_and_the_ad_hoc_wrappers`:
+/// any NEW direct call to `authenticate_request` outside its fixed allowlist
+/// fails that test, so a new authenticating call site belongs here instead.
 #[allow(clippy::result_large_err)] // the Err is a ready-to-return axum Response
 pub(crate) async fn authenticate_in_span(
     state: &AppState,
@@ -98,9 +85,7 @@ pub(crate) async fn authenticate_in_span(
 ) -> Result<(Principal, Option<delegation::Delegation>), Response> {
     use tracing::Instrument as _;
     let auth_span = telemetry::facade::auth_span();
-    async { authenticate_request(state, headers).await }
-        .instrument(auth_span)
-        .await
+    async { authenticate_request(state, headers).await }.instrument(auth_span).await
 }
 
 /// [`budget_class`] mirrors this order for the anonymous shares; a new mechanism or a new refusal
@@ -133,7 +118,8 @@ pub(crate) async fn authenticate_request_inner(
                 "",
             ));
         }
-        return reserve_subject(state, p, "trusted-header", D8_DETAIL_TRUSTED_HEADER).map(|p| (p, Some("trusted-header"), None));
+        return reserve_subject(state, p, "trusted-header", D8_DETAIL_TRUSTED_HEADER)
+            .map(|p| (p, Some("trusted-header"), None));
     }
     if let Some(verifier) = &state.oidc {
         if let Some(token) = verifier.extract_bearer(headers) {
@@ -185,7 +171,7 @@ pub(crate) async fn authenticate_request_inner(
                     return Err(problem(
                         StatusCode::INTERNAL_SERVER_ERROR,
                         "internal",
-                        format!("auth task failed: {join}"),
+                        crate::http_util::task_failed!(telemetry::facade::TARGET_AUTH, "auth", join).to_string(),
                         "",
                     ))
                 }
@@ -207,12 +193,9 @@ pub(crate) async fn authenticate_request_inner(
     }
     match auth::authenticate(token, state.jwt_secret.as_deref(), store::now_unix(), state.jwt_max_ttl) {
         Ok(p) => reserve_subject(state, p, "hs256", D8_DETAIL_HS256).map(|p| (p, mechanism, None)),
-        Err(AuthError::InvalidToken(m)) => Err(problem(
-            StatusCode::UNAUTHORIZED,
-            "unauthorized",
-            format!("invalid bearer token: {m}"),
-            "",
-        )),
+        Err(AuthError::InvalidToken(m)) => {
+            Err(problem(StatusCode::UNAUTHORIZED, "unauthorized", format!("invalid bearer token: {m}"), ""))
+        }
     }
 }
 
@@ -226,7 +209,12 @@ pub(crate) async fn authenticate_request_inner(
 /// grant's; `anonymous` is (see `delegated_principal`). A refusal is the ordinary
 /// invalid-credential problem and does not say why, so no rule is an oracle.
 #[allow(clippy::result_large_err)] // the Err is a ready-to-return axum Response
-fn reserve_subject(state: &AppState, p: Principal, mechanism: &'static str, detail: &str) -> Result<Principal, Response> {
+fn reserve_subject(
+    state: &AppState,
+    p: Principal,
+    mechanism: &'static str,
+    detail: &str,
+) -> Result<Principal, Response> {
     let Some(sub) = p.subject.as_deref() else { return Ok(p) };
     if let Some(class) = state.subject_rules.classify(sub, mechanism, client_subjects_reserved()) {
         // One operator-visible line naming the mechanism and the rule class, never the
@@ -261,13 +249,10 @@ fn client_subjects_reserved() -> bool {
 /// The bearer token of an `Authorization` header (MIN-5: the `Bearer` auth-scheme
 /// is case-insensitive, RFC 9110 §11.1).
 pub(crate) fn bearer_token(headers: &HeaderMap) -> Option<&str> {
-    headers
-        .get(axum::http::header::AUTHORIZATION)
-        .and_then(|v| v.to_str().ok())
-        .and_then(|s| {
-            let (scheme, rest) = s.split_once(' ')?;
-            scheme.eq_ignore_ascii_case("bearer").then_some(rest)
-        })
+    headers.get(axum::http::header::AUTHORIZATION).and_then(|v| v.to_str().ok()).and_then(|s| {
+        let (scheme, rest) = s.split_once(' ')?;
+        scheme.eq_ignore_ascii_case("bearer").then_some(rest)
+    })
 }
 
 /// ADR-0109 D4, per request: load the grant the verified delegated token names,
@@ -300,25 +285,24 @@ async fn delegated_principal(
             problem(
                 StatusCode::INTERNAL_SERVER_ERROR,
                 "internal",
-                format!("auth task failed: {e}"),
+                crate::http_util::task_failed!(telemetry::facade::TARGET_AUTH, "auth", e).to_string(),
                 "",
             )
         })?
         .map_err(|e| {
             tracing::warn!(target: telemetry::facade::TARGET_STORE, "delegation: grant read: {e}");
-            problem(
-                StatusCode::SERVICE_UNAVAILABLE,
-                "unavailable",
-                "grant store unavailable".into(),
-                "",
-            )
+            problem(StatusCode::SERVICE_UNAVAILABLE, "unavailable", "grant store unavailable".into(), "")
         })?;
     let Some(g) = loaded else {
         return Err(unauthorized());
     };
     // restact#276: a grant whose subject is the reserved `anonymous` (e.g. a legacy or
     // directly stored record) never yields a delegated principal either.
-    if !g.binds_its_actor(store::now_unix()) || g.subject != sub || g.actor_id() != act || g.subject == ANONYMOUS_SUBJECT {
+    if !g.binds_its_actor(store::now_unix())
+        || g.subject != sub
+        || g.actor_id() != act
+        || g.subject == ANONYMOUS_SUBJECT
+    {
         return Err(unauthorized());
     }
     let principal = Principal {
@@ -329,11 +313,7 @@ async fn delegated_principal(
         claims: g.snapshot.claims.clone(),
         sub_scope: None,
     };
-    let d = delegation::Delegation {
-        actor: act,
-        grant: g.id.clone(),
-        read_only: g.read_only,
-    };
+    let d = delegation::Delegation { actor: act, grant: g.id.clone(), read_only: g.read_only };
     Ok((principal, d))
 }
 
@@ -345,22 +325,15 @@ async fn delegated_principal(
 /// mutating method (`POST`/`PUT`/`PATCH`/`DELETE`); reads (`GET`/`OPTIONS`/`HEAD`)
 /// are always allowed, and with no auth configured the deployment is intentionally
 /// open so anonymous may write. Apply right after `authenticate_request` on every
-/// mutating path (`handle_v1`'s data-plane and verb branches, module upload).
-pub(crate) fn deny_anonymous_mutation(
-    state: &AppState,
-    principal: &Principal,
-    method: &Method,
-) -> Option<Response> {
-    let mutating = matches!(
-        *method,
-        Method::POST | Method::PUT | Method::PATCH | Method::DELETE
-    );
+/// mutating path (`handle_act`'s data-plane and verb branches, module upload).
+pub(crate) fn deny_anonymous_mutation(state: &AppState, principal: &Principal, method: &Method) -> Option<Response> {
+    let mutating = matches!(*method, Method::POST | Method::PUT | Method::PATCH | Method::DELETE);
     if mutating && state.is_anonymous_under_auth(principal) {
         return Some(problem(
             StatusCode::UNAUTHORIZED,
             "unauthorized",
             "authentication required to mutate on this server".into(),
-            "/v1",
+            "/act",
         ));
     }
     None

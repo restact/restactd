@@ -5,7 +5,7 @@ use crate::*;
 /// A safe read/query/invoke view of the execution backend for a custom route handler
 /// (ADR-0052 Phase 2). Deliberately a NARROW facade: it surfaces the principal-gated
 /// data-plane + query + verb-invocation methods, and **not** the `Executor`
-/// control-plane methods (`reset`/`remove`/`set_policy`/`replace_code`/…) the `/v1` HTTP
+/// control-plane methods (`reset`/`remove`/`set_policy`/`replace_code`/…) the `/act` HTTP
 /// plane gates — so a custom route can't reach them by construction. Every
 /// method takes an explicit `&Principal`: there is no ambient authority, and the handler
 /// resolves identity itself (e.g. from a verified HTTP signature, or `Principal::anonymous`
@@ -57,10 +57,11 @@ impl RouteExecutor {
     /// The wait happens only on a multi-thread runtime (production, and where custom routes run on
     /// the blocking pool); otherwise the permit is taken without waiting.
     fn admit(&self) -> Result<(Option<principal_inflight::Slot>, invoke::InflightPermit), InvocationError> {
-        let slot = self.state.principal_inflight.try_slot(&self.state, &self.requester).map_err(|()| InvocationError {
-            code: "quota".into(),
-            message: principal_inflight::QUOTA_DETAIL.into(),
-        })?;
+        let slot = self
+            .state
+            .principal_inflight
+            .try_slot(&self.state, &self.requester)
+            .map_err(|()| InvocationError { code: "quota".into(), message: principal_inflight::QUOTA_DETAIL.into() })?;
         let limiter = &self.state.wasm_limiter;
         let mut permit = invoke::try_acquire_wasm_permit(limiter);
         if permit.is_none() {
@@ -69,29 +70,31 @@ impl RouteExecutor {
             if let Ok(h) = tokio::runtime::Handle::try_current() {
                 if h.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread {
                     let wait = std::time::Duration::from_secs(5);
-                    permit = tokio::task::block_in_place(|| h.block_on(invoke::acquire_wasm_permit(limiter, Some(wait))));
+                    permit =
+                        tokio::task::block_in_place(|| h.block_on(invoke::acquire_wasm_permit(limiter, Some(wait))));
                 }
             }
         }
         match permit {
             Some(p) => Ok((slot, p)),
-            None => Err(InvocationError {
-                code: "unavailable".into(),
-                message: http_util::WASM_SATURATED_DETAIL.into(),
-            }),
+            None => {
+                Err(InvocationError { code: "unavailable".into(), message: http_util::WASM_SATURATED_DETAIL.into() })
+            }
         }
     }
-    /// Read an object's representation — the caller-readable properties, ACL-gated.
+    /// Read an object's representation — the caller-readable properties, ACL-gated. A store fault is
+    /// an `Err` (`unavailable`); an absent or unreadable object is `Ok(None)`.
     pub fn object_get(
         &self,
         path: &str,
         principal: &Principal,
-    ) -> Option<crate::store::Attrs> {
-        self.inner.object_get(path, principal)
+    ) -> Result<Option<crate::store::Attrs>, InvocationError> {
+        self.inner.object_get_checked(path, principal).map_err(route_error)
     }
     /// Merge properties into an object's data, ACL/`final`-gated. `principal` pays one call
     /// against its `RESTACT_QUOTA_CALLS`, as a data-plane JSON `PUT` does; a refused write is not
     /// charged. Values must be strings until typed values land (ADR-0136 D8 step 1); any other JSON type is refused `invalid-input`.
+    /// A `$policy` is judged and stored as the data plane's: an invalid one is `invalid-input`, a valid one canonical.
     pub fn object_put(
         &self,
         path: &str,
@@ -126,9 +129,9 @@ impl RouteExecutor {
     /// `principal` pays one call; the stored bytes are charged to the row's `$owner` against
     /// `RESTACT_QUOTA_STORAGE_BYTES` (ADR-0152), as a data-plane blob `PUT` does. An over-cap write
     /// is refused `quota` and stores nothing.
-    /// A non-empty `content_type` that is not exactly one media type (a comma list, no slash,
-    /// inner whitespace) or holds a control character is refused `invalid-input`; an empty one
-    /// is stored as `application/octet-stream`.
+    /// A non-empty `content_type` that is not exactly one ASCII media type (a comma list, no
+    /// slash, inner whitespace, a non-ASCII character) or holds a control character is refused
+    /// `invalid-input`; an empty one is stored as `application/octet-stream`.
     pub fn object_put_blob(
         &self,
         path: &str,
@@ -146,7 +149,14 @@ impl RouteExecutor {
         }
         let created = self
             .inner
-            .object_put_blob_origin(path, principal, content_type, bytes, None, crate::ancestry_guard::CreateOrigin::REQUEST)
+            .object_put_blob_origin(
+                path,
+                principal,
+                content_type,
+                bytes,
+                None,
+                crate::ancestry_guard::CreateOrigin::REQUEST,
+            )
             .map_err(route_error)?;
         self.inner.quota_debit(tenant, 0);
         Ok(created)
@@ -163,8 +173,7 @@ impl RouteExecutor {
         token: Option<&str>,
         principal: &Principal,
     ) -> Result<(Vec<crate::store::QueryObject>, Option<String>), crate::PageTokenError> {
-        self.inner
-            .query_objects(prefix, order_by, descending, predicate, limit, token, principal)
+        self.inner.query_objects(prefix, order_by, descending, predicate, limit, token, principal)
     }
     /// Invoke a verb (function/action) by route, AS `principal`; returns its output bytes.
     /// The route takes no leading slash (`"things/x:verb"`).
@@ -322,8 +331,7 @@ impl RouteError {
 /// [`RouteResponse`] or a [`RouteError`] (mapped to RFC 9457). It runs on the blocking
 /// pool, so it may block (e.g. `NativeCtx::block_on` outbound HTTP) without starving the
 /// async reactor.
-pub type RouteHandler =
-    Arc<dyn Fn(RouteContext) -> Result<RouteResponse, RouteError> + Send + Sync>;
+pub type RouteHandler = Arc<dyn Fn(RouteContext) -> Result<RouteResponse, RouteError> + Send + Sync>;
 
 /// One registered custom route (method + path + handler).
 #[derive(Clone)]
@@ -344,125 +352,106 @@ pub(crate) fn custom_route_handler(
     // `register_route` only admits methods `MethodFilter` can express; the `GET` fallback
     // is therefore unreachable for registered routes (defensive, not a downgrade path).
     let filter = MethodFilter::try_from(method).unwrap_or(MethodFilter::GET);
-    on(
-        filter,
-        move |State(state): State<Arc<AppState>>, req: axum::extract::Request| {
-            let handler = handler.clone();
-            async move {
-                let (parts, body) = req.into_parts();
-                // A sub-token has no authority on any custom route (refused below,
-                // before the handler runs), and a request that presents a credential
-                // which fails verification is refused here with the same `401` body
-                // `/v1` answers. A request with no credential runs as anonymous. This
-                // one resolution is also the principal `RouteContext::mediated_call`
-                // spends.
-                let (principal, deleg) = match authenticate_in_span(&state, &parts.headers).await {
-                    Ok(x) => x,
-                    Err(refusal) => {
-                        // A bearer naming the delegated audience: a router that
-                        // recognises delegation answers the surface refusal (`403`);
-                        // one that does not answers the authentication refusal.
-                        if bearer_token(&parts.headers).is_some_and(auth::names_delegated_aud)
-                            && delegation_recognised()
-                        {
-                            return delegation::bound(
-                                parts.uri.path(),
-                                "a delegated token may not use this surface",
-                            );
-                        }
-                        return refusal;
+    on(filter, move |State(state): State<Arc<AppState>>, req: axum::extract::Request| {
+        let handler = handler.clone();
+        async move {
+            let (parts, body) = req.into_parts();
+            // A sub-token has no authority on any custom route (refused below,
+            // before the handler runs), and a request that presents a credential
+            // which fails verification is refused here with the same `401` body
+            // `/act` answers. A request with no credential runs as anonymous. This
+            // one resolution is also the principal `RouteContext::mediated_call`
+            // spends.
+            let (principal, deleg) = match authenticate_in_span(&state, &parts.headers).await {
+                Ok(x) => x,
+                Err(refusal) => {
+                    // A bearer naming the delegated audience: a router that
+                    // recognises delegation answers the surface refusal (`403`);
+                    // one that does not answers the authentication refusal.
+                    if bearer_token(&parts.headers).is_some_and(auth::names_delegated_aud) && delegation_recognised() {
+                        return delegation::bound(parts.uri.path(), "a delegated token may not use this surface");
                     }
-                };
-                // ADR-0100 C.8 (D8 (iv)): this IS the authorizing resolution
-                // for every custom route — an adopted-or-linked traceparent here
-                // covers the whole D8 surface for this site. A failed credential
-                // never gets this far (refused above), so it neither parents nor
-                // links.
-                telemetry::decide_graft(
-                    parts.headers.get("traceparent").and_then(|v| v.to_str().ok()),
-                    !principal.is_anonymous(),
-                );
-                if let Some(resp) = sub_tokens::deny_unscoped(&principal, parts.uri.path()) {
-                    return resp;
+                    return refusal;
                 }
-                // ADR-0109 D7: embedder custom routes are refused under delegation.
-                // The host cannot know what a handler touches. The refusal keys on
-                // the delegation record, never on the principal: an anonymous
-                // principal carries no record, so the principal alone could not tell
-                // a delegated caller.
-                if let Some(resp) = delegation::deny_surface(&deleg, parts.uri.path()) {
-                    return resp;
-                }
-                // Bound the body read; an oversized body is a clean 413, not a silently
-                // empty request fed to the handler (B3).
-                let bytes = match axum::body::to_bytes(body, MAX_REQUEST_BODY_BYTES)
-                    .await
-                {
-                    Ok(b) => b,
-                    Err(_) => return body_too_large_problem(),
-                };
-                let headers: Vec<(String, String)> = parts
-                    .headers
-                    .iter()
-                    .filter_map(|(k, v)| {
-                        v.to_str().ok().map(|s| (k.as_str().to_ascii_lowercase(), s.to_string()))
-                    })
-                    .collect();
-                let rc = RouteContext {
-                    exec: RouteExecutor::new(&state, principal.clone()),
-                    state: state.clone(),
-                    principal,
-                    method: parts.method.as_str().to_string(),
-                    path: parts.uri.path().to_string(),
-                    query: parts.uri.query().unwrap_or("").to_string(),
-                    headers,
-                    body: bytes.to_vec(),
-                };
-                // The handler runs on the blocking pool (it may `block_on`). A panic →
-                // 500; a returned `Err(RouteError)` → an RFC 9457 problem.
-                //
-                // ADR-0100 D4: carries the calling task's span AND dispatch across
-                // the `spawn_blocking` hop (see `invoke.rs::run_wasm_blocking`'s
-                // longer comment on why both are needed) — an embedder's route
-                // handler may reach `RouteContext::mediated_call`, which creates
-                // `restact.egress.call`.
-                let carry_span = tracing::Span::current();
-                let carry_dispatch = tracing::dispatcher::get_default(Clone::clone);
-                // A handler's writes and invokes can first-compile a stored component; the
-                // request deadline bounds that wait like it does on the data plane.
-                let deadline = parts
-                    .extensions
-                    .get::<crate::compile_cache::sched::RequestDeadline>()
-                    .map(|d| d.0);
-                let resp = match tokio::task::spawn_blocking(move || {
-                    tracing::dispatcher::with_default(&carry_dispatch, || {
-                        let _entered = carry_span.enter();
+            };
+            // ADR-0100 C.8 (D8 (iv)): this IS the authorizing resolution
+            // for every custom route — an adopted-or-linked traceparent here
+            // covers the whole D8 surface for this site. A failed credential
+            // never gets this far (refused above), so it neither parents nor
+            // links.
+            telemetry::decide_graft(
+                parts.headers.get("traceparent").and_then(|v| v.to_str().ok()),
+                !principal.is_anonymous(),
+            );
+            if let Some(resp) = sub_tokens::deny_unscoped(&principal, parts.uri.path()) {
+                return resp;
+            }
+            // ADR-0109 D7: embedder custom routes are refused under delegation.
+            // The host cannot know what a handler touches. The refusal keys on
+            // the delegation record, never on the principal: an anonymous
+            // principal carries no record, so the principal alone could not tell
+            // a delegated caller.
+            if let Some(resp) = delegation::deny_surface(&deleg, parts.uri.path()) {
+                return resp;
+            }
+            // Bound the body read; an oversized body is a clean 413, not a silently
+            // empty request fed to the handler (B3).
+            let bytes = match axum::body::to_bytes(body, MAX_REQUEST_BODY_BYTES).await {
+                Ok(b) => b,
+                Err(_) => return body_too_large_problem(),
+            };
+            let headers: Vec<(String, String)> = parts
+                .headers
+                .iter()
+                .filter_map(|(k, v)| v.to_str().ok().map(|s| (k.as_str().to_ascii_lowercase(), s.to_string())))
+                .collect();
+            let rc = RouteContext {
+                exec: RouteExecutor::new(&state, principal.clone()),
+                state: state.clone(),
+                principal,
+                method: parts.method.as_str().to_string(),
+                path: parts.uri.path().to_string(),
+                query: parts.uri.query().unwrap_or("").to_string(),
+                headers,
+                body: bytes.to_vec(),
+            };
+            // The handler runs on the blocking pool (it may `block_on`). A panic →
+            // 500; a returned `Err(RouteError)` → an RFC 9457 problem.
+            //
+            // ADR-0100 D4: carries the calling task's span AND dispatch across
+            // the `spawn_blocking` hop (see `invoke.rs::run_wasm_blocking`'s
+            // longer comment on why both are needed) — an embedder's route
+            // handler may reach `RouteContext::mediated_call`, which creates
+            // `restact.egress.call`.
+            let carry_span = tracing::Span::current();
+            let carry_dispatch = tracing::dispatcher::get_default(Clone::clone);
+            // A handler's writes and invokes can first-compile a stored component; the
+            // request deadline bounds that wait like it does on the data plane.
+            let deadline = parts.extensions.get::<crate::compile_cache::sched::RequestDeadline>().map(|d| d.0);
+            let resp = match tokio::task::spawn_blocking(move || {
+                tracing::dispatcher::with_default(&carry_dispatch, || {
+                    let _entered = carry_span.enter();
+                    crate::wasm_exec::on_blocking_pool(|| {
                         crate::wasm_exec::with_request_deadline(deadline, || handler(rc))
                     })
                 })
-                .await
-                {
-                    Ok(Ok(resp)) => resp,
-                    Ok(Err(e)) => {
-                        let status = StatusCode::from_u16(e.status)
-                            .unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
-                        return crate::http_util::problem(status, "route-error", e.detail, "");
-                    }
-                    Err(_) => RouteResponse::status(500, "route handler panicked"),
-                };
-                let mut builder = Response::builder()
-                    .status(
-                        StatusCode::from_u16(resp.status)
-                            .unwrap_or(StatusCode::INTERNAL_SERVER_ERROR),
-                    )
-                    .header(CONTENT_TYPE, resp.content_type);
-                for (k, v) in resp.headers {
-                    builder = builder.header(k, v);
+            })
+            .await
+            {
+                Ok(Ok(resp)) => resp,
+                Ok(Err(e)) => {
+                    let status = StatusCode::from_u16(e.status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
+                    return crate::http_util::problem(status, "route-error", e.detail, "");
                 }
-                builder
-                    .body(Body::from(resp.body))
-                    .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
+                Err(_) => RouteResponse::status(500, "route handler panicked"),
+            };
+            let mut builder = Response::builder()
+                .status(StatusCode::from_u16(resp.status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR))
+                .header(CONTENT_TYPE, resp.content_type);
+            for (k, v) in resp.headers {
+                builder = builder.header(k, v);
             }
-        },
-    )
+            builder.body(Body::from(resp.body)).unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
+        }
+    })
 }

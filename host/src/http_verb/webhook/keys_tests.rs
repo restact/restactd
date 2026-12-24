@@ -11,6 +11,7 @@
 use super::keys::{wrap_for_boot, KeyCache, KeyRefusal, OwnerTag, RefreshOutcome, ResolvedKey};
 use crate::quota::{ManualClock, QuotaClock};
 use crate::secrets::{InvalidatingBackend, SecretMeta, SecretsBackend};
+use crate::tests::test_support::seal;
 use std::collections::{HashMap, HashSet};
 use std::io;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -209,14 +210,17 @@ async fn done<T>(h: tokio::task::JoinHandle<T>) -> T {
     tokio::time::timeout(secs(10), h).await.expect("task finished").expect("task joined")
 }
 
-fn spawn_lookup(c: &Arc<KeyCache>, o: OwnerTag, r: &'static str) -> tokio::task::JoinHandle<Result<ResolvedKey, KeyRefusal>> {
+fn spawn_lookup(
+    c: &Arc<KeyCache>,
+    o: OwnerTag,
+    r: &'static str,
+) -> tokio::task::JoinHandle<Result<ResolvedKey, KeyRefusal>> {
     let c = c.clone();
     tokio::spawn(async move { c.lookup(o, r).await })
 }
 
 // ---- single flight -------------------------------------------------------------------------------------
 
-#[tokio::test(flavor = "multi_thread")]
 async fn fifty_concurrent_misses_for_one_reference_make_one_backend_call() {
     let (be, _clk, cache) = fixture(&[("ws/1/secrets/k", SENTINEL_STR)]);
     let latch = be.hold("ws/1/secrets/k");
@@ -235,7 +239,6 @@ async fn fifty_concurrent_misses_for_one_reference_make_one_backend_call() {
 
 // ---- the 30 s lifetime ---------------------------------------------------------------------------------
 
-#[tokio::test(flavor = "multi_thread")]
 async fn a_key_serves_for_thirty_seconds_then_resolves_again() {
     let (be, clk, cache) = fixture(&[("r", "key-one-0123456789")]);
     let first = cache.lookup(A, "r").await.expect("resolved");
@@ -252,7 +255,6 @@ async fn a_key_serves_for_thirty_seconds_then_resolves_again() {
     assert!(after.resolved_at > first.resolved_at);
 }
 
-#[tokio::test(flavor = "multi_thread")]
 async fn sweep_drops_expired_entries_and_keeps_live_ones() {
     let (be, clk, cache) = fixture(&[("r", "key-one-0123456789"), ("bad", "")]);
     be.fail("bad");
@@ -295,21 +297,30 @@ async fn negative_is_remembered_for_five_seconds(make_bad: impl Fn(&TestBackend)
     assert_eq!(be.resolves(), 3);
 }
 
-#[tokio::test(flavor = "multi_thread")]
 async fn a_backend_error_is_remembered_for_five_seconds_then_retried() {
     negative_is_remembered_for_five_seconds(|be| be.fail("r")).await;
 }
 
-#[tokio::test(flavor = "multi_thread")]
 async fn an_empty_resolve_is_remembered_for_five_seconds_then_retried() {
     negative_is_remembered_for_five_seconds(|be| be.remove("r")).await;
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn single_flight_lifetimes_and_negative_caching() {
+    crate::tests::test_support::run_async_cases!(
+        fifty_concurrent_misses_for_one_reference_make_one_backend_call,
+        a_key_serves_for_thirty_seconds_then_resolves_again,
+        sweep_drops_expired_entries_and_keeps_live_ones,
+        a_backend_error_is_remembered_for_five_seconds_then_retried,
+        an_empty_resolve_is_remembered_for_five_seconds_then_retried,
+    );
+}
+
 // ---- one resolve per owner -----------------------------------------------------------------------------
 
-#[tokio::test(flavor = "multi_thread")]
 async fn a_second_resolve_for_one_owner_is_refused_at_once_and_holds_no_permit() {
-    let (be, _clk, cache) = fixture(&[("r1", "key-r1-0123456789ab"), ("r2", "key-r2-0123456789ab"), ("r3", "key-r3-0123456789ab")]);
+    let (be, _clk, cache) =
+        fixture(&[("r1", "key-r1-0123456789ab"), ("r2", "key-r2-0123456789ab"), ("r3", "key-r3-0123456789ab")]);
     assert_eq!(cache.free_permits(), 4);
     let l1 = be.hold("r1");
     let first = spawn_lookup(&cache, A, "r1");
@@ -323,7 +334,8 @@ async fn a_second_resolve_for_one_owner_is_refused_at_once_and_holds_no_permit()
     assert_eq!(cache.free_permits(), 3, "no permit taken");
 
     let sharer = spawn_lookup(&cache, A, "r1");
-    let other_owner = tokio::time::timeout(secs(5), cache.lookup(B, "r3")).await.expect("B resolves in parallel").expect("B's key");
+    let other_owner =
+        tokio::time::timeout(secs(5), cache.lookup(B, "r3")).await.expect("B resolves in parallel").expect("B's key");
     assert_eq!(bytes(&other_owner), b"key-r3-0123456789ab");
 
     l1.release();
@@ -339,7 +351,6 @@ async fn a_second_resolve_for_one_owner_is_refused_at_once_and_holds_no_permit()
 
 // ---- four permits --------------------------------------------------------------------------------------
 
-#[tokio::test(flavor = "multi_thread")]
 async fn a_fifth_owners_miss_waits_for_a_permit_and_then_proceeds() {
     let refs = ["p0", "p1", "p2", "p3"];
     let mut pairs: Vec<(&str, &str)> = refs.iter().map(|r| (*r, "held-key-0123456789")).collect();
@@ -371,7 +382,6 @@ async fn a_fifth_owners_miss_waits_for_a_permit_and_then_proceeds() {
 
 // ---- the refresh after a mismatch ----------------------------------------------------------------------
 
-#[tokio::test(flavor = "multi_thread")]
 async fn a_mismatch_on_an_old_key_refreshes_once_and_returns_the_rotated_key() {
     let (be, clk, cache) = fixture(&[("r", "old-key-0123456789ab")]);
     let old = cache.lookup(A, "r").await.expect("resolved");
@@ -390,7 +400,6 @@ async fn a_mismatch_on_an_old_key_refreshes_once_and_returns_the_rotated_key() {
     assert_eq!(be.resolves(), 2);
 }
 
-#[tokio::test(flavor = "multi_thread")]
 async fn a_mismatch_on_a_key_under_five_seconds_old_is_final_and_makes_no_call() {
     let (be, clk, cache) = fixture(&[("r", "old-key-0123456789ab")]);
     let k = cache.lookup(A, "r").await.expect("resolved");
@@ -415,7 +424,11 @@ async fn failed_refresh_is_a_mismatch_and_spends_the_five_second_window(make_bad
     let flood = cache.refresh(A, "r", old.resolved_at).await;
     assert!(matches!(flood, RefreshOutcome::Mismatch), "got {flood:?}");
     assert_eq!(be.resolves(), 2, "a refresh inside 5 s of the failed attempt makes no call");
-    assert_eq!(bytes(&cache.lookup(A, "r").await.expect("still cached")), b"old-key-0123456789ab", "the cached key serves out its 30 s");
+    assert_eq!(
+        bytes(&cache.lookup(A, "r").await.expect("still cached")),
+        b"old-key-0123456789ab",
+        "the cached key serves out its 30 s"
+    );
     assert_eq!(be.resolves(), 2);
     clk.advance(2 * MS);
     be.heal("r");
@@ -427,19 +440,17 @@ async fn failed_refresh_is_a_mismatch_and_spends_the_five_second_window(make_bad
     assert_eq!(be.resolves(), 3);
 }
 
-#[tokio::test(flavor = "multi_thread")]
 async fn a_refresh_whose_resolve_fails_is_a_mismatch_and_counts_for_the_window() {
     failed_refresh_is_a_mismatch_and_spends_the_five_second_window(|be| be.fail("r")).await;
 }
 
-#[tokio::test(flavor = "multi_thread")]
 async fn a_refresh_whose_resolve_is_empty_is_a_mismatch_and_counts_for_the_window() {
     failed_refresh_is_a_mismatch_and_spends_the_five_second_window(|be| be.remove("r")).await;
 }
 
-#[tokio::test(flavor = "multi_thread")]
 async fn a_refresh_with_every_permit_held_is_refused_rate_limited_and_makes_no_call() {
-    let (be, clk, cache) = fixture(&[("r", "old-key-0123456789ab"), ("h0", "x"), ("h1", "x"), ("h2", "x"), ("h3", "x")]);
+    let (be, clk, cache) =
+        fixture(&[("r", "old-key-0123456789ab"), ("h0", "x"), ("h1", "x"), ("h2", "x"), ("h3", "x")]);
     let k = cache.lookup(A, "r").await.expect("resolved");
     clk.advance(ms(5_001));
     let hs = ["h0", "h1", "h2", "h3"];
@@ -461,7 +472,6 @@ async fn a_refresh_with_every_permit_held_is_refused_rate_limited_and_makes_no_c
     }
 }
 
-#[tokio::test(flavor = "multi_thread")]
 async fn concurrent_refreshes_for_one_reference_make_one_call_between_them() {
     let (be, clk, cache) = fixture(&[("r", "old-key-0123456789ab")]);
     let old = cache.lookup(A, "r").await.expect("resolved");
@@ -491,7 +501,6 @@ async fn concurrent_refreshes_for_one_reference_make_one_call_between_them() {
 
 // ---- a write that lands while a resolve is in flight ---------------------------------------------------
 
-#[tokio::test(flavor = "multi_thread")]
 async fn a_lookup_started_after_a_mount_write_is_never_served_the_pre_write_key() {
     let (be, _clk, cache) = fixture(&[("r", "old-key-0123456789ab")]);
     let inner: Arc<dyn SecretsBackend> = be.clone();
@@ -516,7 +525,6 @@ async fn a_lookup_started_after_a_mount_write_is_never_served_the_pre_write_key(
     assert_eq!(be.resolves(), 2, "the fresh result was cached");
 }
 
-#[tokio::test(flavor = "multi_thread")]
 async fn a_refresh_started_after_a_mount_write_is_never_served_the_pre_write_key() {
     let (be, clk, cache) = fixture(&[("r", "old-key-0123456789ab")]);
     let inner: Arc<dyn SecretsBackend> = be.clone();
@@ -542,7 +550,6 @@ async fn a_refresh_started_after_a_mount_write_is_never_served_the_pre_write_key
 
 // ---- one memory of failures ----------------------------------------------------------------------------
 
-#[tokio::test(flavor = "multi_thread")]
 async fn a_failed_lookup_then_a_refresh_inside_five_seconds_makes_one_backend_call() {
     let (be, clk, cache) = fixture(&[]);
     be.fail("r");
@@ -556,7 +563,6 @@ async fn a_failed_lookup_then_a_refresh_inside_five_seconds_makes_one_backend_ca
     assert_eq!(be.resolves(), 1, "the refresh shares the lookup's failure window");
 }
 
-#[tokio::test(flavor = "multi_thread")]
 async fn a_failed_refresh_then_a_lookup_inside_five_seconds_makes_one_backend_call() {
     let (be, clk, cache) = fixture(&[("r", "old-key-0123456789ab")]);
     let old = cache.lookup(A, "r").await.expect("resolved");
@@ -575,7 +581,6 @@ async fn a_failed_refresh_then_a_lookup_inside_five_seconds_makes_one_backend_ca
 
 // ---- the refresh path's owner bound --------------------------------------------------------------------
 
-#[tokio::test(flavor = "multi_thread")]
 async fn a_refresh_for_an_owner_with_a_resolve_in_flight_is_refused_at_once() {
     let (be, clk, cache) = fixture(&[("r1", "old-key-0123456789ab"), ("r2", "key-r2-0123456789ab")]);
     let old = cache.lookup(A, "r1").await.expect("resolved");
@@ -584,7 +589,8 @@ async fn a_refresh_for_an_owner_with_a_resolve_in_flight_is_refused_at_once() {
     let held = spawn_lookup(&cache, A, "r2");
     l2.entered().await;
     assert_eq!(cache.free_permits(), 3);
-    let out = tokio::time::timeout(secs(5), cache.refresh(A, "r1", old.resolved_at)).await.expect("refused, not queued");
+    let out =
+        tokio::time::timeout(secs(5), cache.refresh(A, "r1", old.resolved_at)).await.expect("refused, not queued");
     assert!(matches!(out, RefreshOutcome::RateLimited), "got {out:?}");
     assert_eq!(be.resolves_of("r1"), 1, "no call");
     assert_eq!(cache.free_permits(), 3, "no permit taken");
@@ -594,7 +600,6 @@ async fn a_refresh_for_an_owner_with_a_resolve_in_flight_is_refused_at_once() {
 
 // ---- expired entries -----------------------------------------------------------------------------------
 
-#[tokio::test(flavor = "multi_thread")]
 async fn a_lookup_that_hits_an_expired_entry_drops_it_before_any_fill() {
     let (be, clk, cache) = fixture(&[("r1", "old-key-0123456789ab"), ("r2", "key-r2-0123456789ab")]);
     cache.lookup(A, "r1").await.expect("resolved");
@@ -611,7 +616,6 @@ async fn a_lookup_that_hits_an_expired_entry_drops_it_before_any_fill() {
 
 // ---- the other invalidation and failure paths ----------------------------------------------------------
 
-#[tokio::test(flavor = "multi_thread")]
 async fn a_put_through_the_decorator_drops_a_remembered_failure() {
     let (be, _clk, cache) = fixture(&[]);
     be.fail("r");
@@ -625,7 +629,6 @@ async fn a_put_through_the_decorator_drops_a_remembered_failure() {
     assert_eq!(be.resolves(), 2);
 }
 
-#[tokio::test(flavor = "multi_thread")]
 async fn invalidate_clears_a_failed_refreshs_window() {
     let (be, clk, cache) = fixture(&[("r", "old-key-0123456789ab")]);
     let old = cache.lookup(A, "r").await.expect("resolved");
@@ -636,11 +639,13 @@ async fn invalidate_clears_a_failed_refreshs_window() {
     be.heal("r");
     be.set("r", b"rotated-key-0123456789");
     cache.invalidate("r");
-    assert!(matches!(cache.refresh(A, "r", old.resolved_at).await, RefreshOutcome::Refreshed(_)), "the write reopened the refresh");
+    assert!(
+        matches!(cache.refresh(A, "r", old.resolved_at).await, RefreshOutcome::Refreshed(_)),
+        "the write reopened the refresh"
+    );
     assert_eq!(be.resolves(), 3);
 }
 
-#[tokio::test(flavor = "multi_thread")]
 async fn a_backend_that_panics_in_resolve_frees_the_permit_and_the_owner_and_is_remembered() {
     let (be, clk, cache) = fixture(&[("bad", "x"), ("r2", "key-r2-0123456789ab")]);
     be.panic_on("bad");
@@ -658,7 +663,6 @@ async fn a_backend_that_panics_in_resolve_frees_the_permit_and_the_owner_and_is_
 
 // ---- a dropped request ---------------------------------------------------------------------------------
 
-#[tokio::test(flavor = "multi_thread")]
 async fn a_dropped_lookup_leaves_its_permit_held_and_still_fills_the_cache() {
     let (be, _clk, cache) = fixture(&[("r", "key-0123456789abcdef")]);
     let latch = be.hold("r");
@@ -680,7 +684,6 @@ async fn a_dropped_lookup_leaves_its_permit_held_and_still_fills_the_cache() {
 
 // ---- invalidation --------------------------------------------------------------------------------------
 
-#[tokio::test(flavor = "multi_thread")]
 async fn a_put_or_delete_through_the_decorator_drops_the_references_entry() {
     let (be, _clk, cache) = fixture(&[("r", "key-one-0123456789"), ("other", "other-key-0123456789")]);
     let inner: Arc<dyn SecretsBackend> = be.clone();
@@ -703,7 +706,6 @@ async fn a_put_or_delete_through_the_decorator_drops_the_references_entry() {
     assert_eq!(be.resolves(), 4, "the delete dropped R's entry");
 }
 
-#[tokio::test(flavor = "multi_thread")]
 async fn a_delete_through_the_decorator_drops_a_remembered_failure_too() {
     let (be, _clk, cache) = fixture(&[]);
     be.fail("r");
@@ -719,7 +721,6 @@ async fn a_delete_through_the_decorator_drops_a_remembered_failure_too() {
 
 /// The mount's own write path (a data-plane PUT then DELETE) invalidates when the backend is wrapped the
 /// way boot wraps it.
-#[tokio::test(flavor = "multi_thread")]
 async fn the_mounts_put_and_delete_invalidate_through_the_boot_wrapping() {
     use crate::tests::grants_tests::{token, SECRET};
     use axum::body::Body;
@@ -741,20 +742,23 @@ async fn the_mounts_put_and_delete_invalidate_through_the_boot_wrapping() {
     let st = crate::tests::http_tests::with_secrets(st, MOUNT, wired);
     let tok = token("alice");
 
-    let send = |method: &'static str, body: Option<&'static str>| {
+    let delete = || {
         let st = st.clone();
         let tok = tok.clone();
         async move {
-            let mut b = Request::builder().method(method).uri(format!("/v1/{REF}")).header(header::HOST, "localhost").header(header::AUTHORIZATION, format!("Bearer {tok}"));
-            if body.is_some() {
-                b = b.header(header::CONTENT_TYPE, "application/json");
-            }
-            let resp = crate::build_router(st, Vec::new()).oneshot(b.body(Body::from(body.unwrap_or(""))).expect("request")).await.expect("response");
+            let req = Request::builder()
+                .method("DELETE")
+                .uri(format!("/act/{REF}"))
+                .header(header::HOST, "localhost")
+                .header(header::AUTHORIZATION, format!("Bearer {tok}"))
+                .body(Body::empty())
+                .expect("request");
+            let resp = crate::build_router(st, Vec::new()).oneshot(req).await.expect("response");
             resp.status()
         }
     };
 
-    let put1 = send("PUT", Some(r#"{"value":"first-key-0123456789abcdef"}"#)).await;
+    let put1 = seal(&st, Some(&tok), REF, "first-key-0123456789abcdef").await.0;
     assert!(put1.is_success(), "setup: the mount accepted the write: {put1}");
     let k1 = cache.lookup(A, REF).await.expect("resolved");
     assert_eq!(bytes(&k1), b"first-key-0123456789abcdef");
@@ -762,13 +766,13 @@ async fn the_mounts_put_and_delete_invalidate_through_the_boot_wrapping() {
     let after_fill = counting.resolves.load(Ordering::SeqCst);
     assert_eq!(after_fill, 1, "the second lookup was served from the cache");
 
-    let put2 = send("PUT", Some(r#"{"value":"second-key-0123456789abcdef"}"#)).await;
+    let put2 = seal(&st, Some(&tok), REF, "second-key-0123456789abcdef").await.0;
     assert!(put2.is_success(), "setup: the rotation was accepted: {put2}");
     let k2 = cache.lookup(A, REF).await.expect("resolved");
-    assert_eq!(counting.resolves.load(Ordering::SeqCst), 2, "the mount's PUT dropped the entry");
+    assert_eq!(counting.resolves.load(Ordering::SeqCst), 2, "the mount's value write dropped the entry");
     assert_eq!(bytes(&k2), b"second-key-0123456789abcdef");
 
-    let del = send("DELETE", None).await;
+    let del = delete().await;
     assert!(del.is_success(), "setup: the mount accepted the delete: {del}");
     assert_eq!(cache.lookup(A, REF).await.expect_err("purged"), KeyRefusal::SecretUnavailable);
     assert_eq!(counting.resolves.load(Ordering::SeqCst), 3, "the mount's DELETE dropped the entry");
@@ -812,7 +816,6 @@ fn the_server_boot_wraps_the_configured_backend_with_the_invalidating_decorator(
 
 // ---- no secret bytes leak ------------------------------------------------------------------------------
 
-#[tokio::test(flavor = "multi_thread")]
 async fn no_debug_output_or_error_text_carries_key_bytes() {
     let (be, clk, cache) = fixture(&[("r", SENTINEL_STR), ("bad", "")]);
     be.fail("bad");
@@ -855,7 +858,6 @@ fn assert_released_at_every_wake(seen: &Arc<Mutex<Vec<(usize, bool)>>>, what: &s
     }
 }
 
-#[tokio::test(flavor = "multi_thread")]
 async fn a_successful_resolve_returns_its_permit_before_it_wakes_a_waiter() {
     let (_be, _clk, cache) = fixture(&[("r", "key-0123456789abcdef")]);
     let seen = probe(&cache);
@@ -864,7 +866,6 @@ async fn a_successful_resolve_returns_its_permit_before_it_wakes_a_waiter() {
     assert_eq!(cache.free_permits(), 4);
 }
 
-#[tokio::test(flavor = "multi_thread")]
 async fn a_failed_resolve_returns_its_permit_before_it_wakes_a_waiter() {
     let (be, _clk, cache) = fixture(&[("r", "key-0123456789abcdef")]);
     be.fail("r");
@@ -874,7 +875,6 @@ async fn a_failed_resolve_returns_its_permit_before_it_wakes_a_waiter() {
     assert_eq!(cache.free_permits(), 4);
 }
 
-#[tokio::test(flavor = "multi_thread")]
 async fn a_panicking_resolve_returns_its_permit_before_it_wakes_a_waiter() {
     let (be, _clk, cache) = fixture(&[("bad", "x")]);
     be.panic_on("bad");
@@ -884,7 +884,6 @@ async fn a_panicking_resolve_returns_its_permit_before_it_wakes_a_waiter() {
     assert_eq!(cache.free_permits(), 4);
 }
 
-#[tokio::test(flavor = "multi_thread")]
 async fn a_refresh_returns_its_permit_before_it_wakes_a_waiter() {
     let (_be, clk, cache) = fixture(&[("r", "old-key-0123456789ab")]);
     let old = cache.lookup(A, "r").await.expect("resolved");
@@ -893,4 +892,78 @@ async fn a_refresh_returns_its_permit_before_it_wakes_a_waiter() {
     cache.refresh(A, "r", old.resolved_at).await;
     assert_released_at_every_wake(&seen, "refresh");
     assert_eq!(cache.free_permits(), 4);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn owner_and_permit_bounds() {
+    crate::tests::test_support::run_async_cases!(
+        a_second_resolve_for_one_owner_is_refused_at_once_and_holds_no_permit,
+        a_fifth_owners_miss_waits_for_a_permit_and_then_proceeds,
+        a_refresh_for_an_owner_with_a_resolve_in_flight_is_refused_at_once,
+        a_refresh_with_every_permit_held_is_refused_rate_limited_and_makes_no_call,
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn refresh_after_mismatch_and_concurrency() {
+    crate::tests::test_support::run_async_cases!(
+        a_mismatch_on_an_old_key_refreshes_once_and_returns_the_rotated_key,
+        a_mismatch_on_a_key_under_five_seconds_old_is_final_and_makes_no_call,
+        a_refresh_whose_resolve_fails_is_a_mismatch_and_counts_for_the_window,
+        a_refresh_whose_resolve_is_empty_is_a_mismatch_and_counts_for_the_window,
+        concurrent_refreshes_for_one_reference_make_one_call_between_them,
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn inflight_mount_write_isolation() {
+    crate::tests::test_support::run_async_cases!(
+        a_lookup_started_after_a_mount_write_is_never_served_the_pre_write_key,
+        a_refresh_started_after_a_mount_write_is_never_served_the_pre_write_key,
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn shared_failure_memory_and_expired_drop() {
+    crate::tests::test_support::run_async_cases!(
+        a_failed_lookup_then_a_refresh_inside_five_seconds_makes_one_backend_call,
+        a_failed_refresh_then_a_lookup_inside_five_seconds_makes_one_backend_call,
+        a_lookup_that_hits_an_expired_entry_drops_it_before_any_fill,
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn invalidation_and_decorator_paths() {
+    crate::tests::test_support::run_async_cases!(
+        a_put_through_the_decorator_drops_a_remembered_failure,
+        invalidate_clears_a_failed_refreshs_window,
+        a_put_or_delete_through_the_decorator_drops_the_references_entry,
+        a_delete_through_the_decorator_drops_a_remembered_failure_too,
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn panic_recovery_and_dropped_lookup() {
+    crate::tests::test_support::run_async_cases!(
+        a_backend_that_panics_in_resolve_frees_the_permit_and_the_owner_and_is_remembered,
+        a_dropped_lookup_leaves_its_permit_held_and_still_fills_the_cache,
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn mount_boot_wrapping_and_no_secret_leak() {
+    crate::tests::test_support::run_async_cases!(
+        the_mounts_put_and_delete_invalidate_through_the_boot_wrapping,
+        no_debug_output_or_error_text_carries_key_bytes,
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn permit_and_owner_slot_returned_before_waking_waiter() {
+    crate::tests::test_support::run_async_cases!(
+        a_successful_resolve_returns_its_permit_before_it_wakes_a_waiter,
+        a_failed_resolve_returns_its_permit_before_it_wakes_a_waiter,
+        a_panicking_resolve_returns_its_permit_before_it_wakes_a_waiter,
+        a_refresh_returns_its_permit_before_it_wakes_a_waiter,
+    );
 }

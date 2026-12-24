@@ -11,7 +11,7 @@ summary: >-
 Amended by [ADR-0161](0161-http-shaped-verbs-in-the-reference-host.md): an HTTP verb's facet result carries `_meta["restact/http-response"]`.
 
 **Status.** Proposed 2026-11-05. **Origin.** restactd#1142, from the review of #1098. **Feature token:** none.
-The normative wording is open as stackumi/restact#91.
+The normative wording is open as restact/restact#91.
 
 ## Context
 
@@ -50,6 +50,23 @@ cannot classify their output without turning ordinary JSON results into blobs.
 
 - No verb output is rewritten on the facet. A JSON result of an undeclared verb keeps its structured shape.
 - The image, audio and blob blocks are a reading of "MUST NOT rewrite" against "all other content as text".
-  stackumi/restact#91 asks the maintainers to amend the paragraph; until then this ADR stays proposed.
+  restact/restact#91 asks the maintainers to amend the paragraph; until then this ADR stays proposed.
 - The `restact mcp` bridge applies this rule over HTTP (restactd#1171, `cli/docs/mcp/DESIGN.md` D31). HTTP carries no
   declared-type marker, so it classifies an absent or `application/octet-stream` body by content.
+
+## Amendment 2026-12-15: the origin of a resource uri (restactd#1863, approved by Nathan Byrd)
+
+Item 3's `http://<Host>` is wrong behind a proxy that terminates TLS or renames the host: a client that follows the
+uri reaches a name or scheme it cannot use. `RESTACT_PUBLIC_ORIGIN` names the origin instead. Set, the uri is that
+value, then the same percent-encoded path; unset, the form in item 3 stays and a host that never sets it is unchanged.
+
+- The value is a scheme and an authority only: `http` or `https`, and equal to its own canonical origin, so upper case,
+  a default port, userinfo, a path, a query, a fragment, a trailing `/`, port `0`, a port above 65535, a non-canonical
+  IPv6 literal, the literal `null`, an internal space, a `*` and an empty label are refused. A host name may end in one
+  dot, and surrounding whitespace is refused, not trimmed. This is restact-js's `publicOrigin` rule, so a host and its
+  JavaScript front agree. A malformed value refuses boot (exit 1) naming the variable.
+- It comes from configuration only. `Forwarded` and `X-Forwarded-*` stay ignored, so no request field steers a uri.
+- It is a label. It is not checked against `RESTACT_ALLOWED_HOSTS`, adds no name to it, and is not same-origin for the
+  cross-origin check, so a browser page on it still needs `RESTACT_CORS_ALLOW_ORIGIN`.
+- The parent resolves it at boot; the facet runs in the parent, so a worker never reads it and both executor backends
+  write the same uri.

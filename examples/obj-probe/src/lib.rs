@@ -35,6 +35,7 @@
 //! The `call` form lets a test compose two object-mutating verbs to prove the
 //! component data path never deadlocks (no store lock is held across a nested
 //! invocation).
+#[rustfmt::skip]
 #[allow(warnings)]
 mod bindings;
 
@@ -71,12 +72,7 @@ fn err(code: &str, msg: &str) -> InvocationError {
 
 /// Render an object-shape (ADR-0033) into a deterministic, test-assertable line.
 fn fmt_shape(s: &object::ObjectShape) -> String {
-    format!(
-        "props=[{}] children=[{}] verbs=[{}]",
-        s.properties.join(","),
-        s.children.join(","),
-        s.verbs.join(",")
-    )
+    format!("props=[{}] children=[{}] verbs=[{}]", s.properties.join(","), s.children.join(","), s.verbs.join(","))
 }
 
 /// A content type argument: `-` is empty; otherwise as [`pct`].

@@ -17,7 +17,7 @@ use sha2::{Digest, Sha256};
 use std::fmt;
 use wasmtime::component::Component;
 use wasmtime::Engine;
-use zeroize::{Zeroizing, ZeroizeOnDrop};
+use zeroize::{ZeroizeOnDrop, Zeroizing};
 
 /// Magic and format version. Any other leading bytes are refused.
 const HEADER: &[u8; 8] = b"RACWCC2\n";
@@ -164,7 +164,14 @@ impl fmt::Debug for Fingerprint {
     }
 }
 
-fn mac_for(key: &CacheKey, fp: &Fingerprint, digest: &[u8; 32], len: [u8; LEN_LEN], census: &[u8], artifact: &[u8]) -> Hmac<Sha256> {
+fn mac_for(
+    key: &CacheKey,
+    fp: &Fingerprint,
+    digest: &[u8; 32],
+    len: [u8; LEN_LEN],
+    census: &[u8],
+    artifact: &[u8],
+) -> Hmac<Sha256> {
     let mut mac = key.mac.clone();
     mac.update(HEADER);
     mac.update(LABEL);
@@ -199,6 +206,11 @@ fn split(entry: &[u8]) -> Result<(&[u8], Body<'_>), Error> {
     // A length running past the entry cannot carry a valid tag; report it as one.
     let (census, artifact) = entry[fixed..].split_at_checked(end - fixed).ok_or(Error::Tag)?;
     Ok((tag, Body { len, census, artifact }))
+}
+
+/// The census length `entry` declares, for a diagnostic line; `None` when it does not parse as an entry's frame.
+pub fn census_len(entry: &[u8]) -> Option<usize> {
+    split(entry).ok().map(|(_, body)| body.census.len())
 }
 
 /// Seal `component` for the component bytes that hash to `digest`. The artifact is produced here

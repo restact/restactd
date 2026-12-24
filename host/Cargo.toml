@@ -12,8 +12,6 @@ categories = ["web-programming::http-server", "wasm"]
 # The published crate carries the source, the WIT it binds (host/wit, a byte-identical copy of the
 # canonical wit/, scripts/check-host-wit.sh) and the sqlx migrations (under src/); no tests/.
 include = ["src/**", "build/**", "build.rs", "wit/**", "Cargo.toml", "/README.md"]
-# publish = false stays until the flip-day change that publishes the crates.
-publish = false
 
 [package.metadata.docs.rs]
 features = ["postgres", "otel", "openbao"]
@@ -30,6 +28,16 @@ path = "src/lib.rs"
 name = "restactd"
 path = "src/main.rs"
 
+# Its own main: the isolation worker is a re-exec of the test binary (tests/native_block_on_2059.rs).
+[[test]]
+name = "native_block_on_2059"
+harness = false
+
+# Same shape: the isolation worker is a re-exec of the test binary (tests/native_forged_codes_2075.rs).
+[[test]]
+name = "native_forged_codes_2075"
+harness = false
+
 [features]
 default = []
 # PostgreSQL backend for active-active scaling (ADR-0050); selected by `RESTACT_DATABASE_URL`.
@@ -43,7 +51,6 @@ otel = [
     "dep:opentelemetry-otlp",
     "dep:tracing-opentelemetry",
     "dep:reqwest",
-    "dep:rustls",
     "dep:rustls-platform-verifier",
 ]
 
@@ -64,7 +71,7 @@ tokio = { version = "1", features = ["full"] }
 # `CancellationToken`, the type of an MCP call's `RequestContext::ct`; already in the tree through rmcp, adds no crate.
 tokio-util = { version = "0.7", default-features = false }
 # Outer request timeout and a global in-flight cap so slow verbs can't saturate the blocking pool.
-tower = { version = "0.5", features = ["limit"] }
+tower = { version = "0.5", features = ["limit", "util"] }
 # Only `cors::CorsLayer` is used; it derives `Vary` from the config, so this host emits `Vary: origin` alone.
 tower-http = { version = "0.7", features = ["timeout", "cors"] }
 # SSE (ADR-0030): wraps the per-topic broadcast receiver as a stream.
@@ -74,9 +81,10 @@ futures-util = { version = "0.3", default-features = false }
 serde = { version = "1", features = ["derive"] }
 # RFC 8785 number formatting; already in the tree, adds no crate.
 ryu = "1"
-serde_json = "1"
+# float_roundtrip: a schema number is reflected as the binary64 its text names, not one ULP off.
+serde_json = { version = "1", features = ["float_roundtrip"] }
 # YAML `RESTACT_OPENAPI_SPEC` (ADR-0055); pure Rust, unlike serde_yaml (`unsafe-libyaml`, RUSTSEC-2024-0449).
-serde-saphyr = { version = "~2.1", default-features = false, features = ["deserialize"] }
+serde-saphyr = { version = "~2.2", default-features = false, features = ["deserialize"] }
 
 # ADR-0100: no `tracing-log`, or `ureq`'s debug request logs (secret headers) would reach stderr; keep it off.
 tracing = "0.1"
@@ -103,20 +111,19 @@ opentelemetry-otlp = { version = "0.33", optional = true, default-features = fal
 tracing-opentelemetry = { version = "0.34", optional = true, default-features = false }
 # Exporter TLS (ADR-0100 D12, ADR-0133): per-client ClientConfig, no skip-verify, `SSL_CERT_FILE` replaces roots.
 reqwest = { version = "0.13", optional = true, default-features = false, features = ["rustls-no-provider", "blocking"] }
-rustls = { version = "0.23", optional = true, default-features = false, features = ["ring", "std"] }
 rustls-platform-verifier = { version = "0.7", optional = true }
 
 # WebAssembly execution. Default features minus `cache` (ADR-0119 D1); keep equal to wasmtime's defaults minus `cache`.
-wasmtime = { version = "50.0.3", default-features = false, features = ["anyhow", "async", "backtrace", "gc", "gc-copying", "gc-drc", "gc-null", "wat", "profiling", "parallel-compilation", "cranelift", "pooling-allocator", "demangle", "addr2line", "coredump", "debug-builtins", "runtime", "component-model", "component-model-async", "threads", "stack-switching", "std", "debug", "compile-time-builtins", "wit-parser"] }
+wasmtime = { version = "51.0.2", default-features = false, features = ["anyhow", "async", "backtrace", "gc", "gc-copying", "gc-drc", "gc-null", "wat", "profiling", "parallel-compilation", "cranelift", "pooling-allocator", "demangle", "addr2line", "coredump", "debug-builtins", "runtime", "component-model", "component-model-async", "threads", "stack-switching", "std", "debug", "compile-time-builtins", "wit-parser"] }
 # Sealed compile-cache entries (ADR-0119 D7); holds the one reviewed `unsafe`, so this crate keeps `forbid`.
 restact-cwasm.workspace = true
-wasmtime-wasi = "50.0.3"
+wasmtime-wasi = "51.0.2"
 # The census decodes Wasmtime's artifact metadata (ADR-0168); same version as wasmtime, so one copy is in the lock.
-wasmtime-environ = { version = "50.0.3", default-features = false, features = ["component-model"] }
+wasmtime-environ = { version = "51.0.2", default-features = false, features = ["component-model"] }
 # The census decodes that metadata with the same format crate Wasmtime uses.
 postcard = { version = "1.1.3", default-features = false, features = ["alloc"] }
 # Counts an upload's defined functions before it is compiled (ADR-0082); the version wasmtime already pulls in.
-wasmparser = { version = "0.261", default-features = false, features = ["std", "component-model"] }
+wasmparser = { version = "0.263", default-features = false, features = ["std", "component-model"] }
 anyhow = "1"
 
 # Upload content addressing.
@@ -129,8 +136,13 @@ hmac = "0.13"
 base64 = "0.23"
 # CSPRNG so async-operation ids are unguessable; already in the tree, adds no crate.
 getrandom = "0.4"
-jsonwebtoken = { version = "11", default-features = false, features = ["rust_crypto"] }
-ureq = { version = "~3.5", default-features = false, features = ["rustls", "gzip"] }
+# Line checksums of the object index log; already in the tree, adds no crate.
+crc32fast = "1.5"
+jsonwebtoken = { version = "12", default-features = false, features = ["rust_crypto"] }
+# ureq's `rustls` feature would pull aws-lc-rs, so its parts are named and `ureq_tls.rs` passes `ring` (ADR-0133).
+ureq = { version = "~3.6", default-features = false, features = ["rustls-no-provider", "rustls-webpki-roots", "gzip"] }
+# The provider for every `ureq` agent and the exporter's client config.
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 # ChaCha20-Poly1305 for sealed page tokens (ADR-0071); already in the tree, adds no crate.
 ring = "0.17"
 # Spec-correct URL parsing for `redact_url` (ADR-0100 D10); already in the tree, adds no crate.
@@ -163,7 +175,7 @@ rustix = { version = "1", features = ["event", "fs", "process"] }
 
 # Landlock confinement of the isolation worker (ADR-0177); Linux only, safe wrapper over the raw syscalls.
 [target.'cfg(target_os = "linux")'.dependencies]
-landlock = "=0.4.7"
+landlock = "=0.4.8"
 # The worker's socket() filter, built as data and installed with seccomp(2); no serde, no JSON policy parsing.
 seccompiler = { version = "=0.5.0", default-features = false }
 # Syscall numbers and socket constants for that filter; already in the tree through seccompiler.
@@ -182,7 +194,5 @@ tempfile = "3"
 wat = "1"
 # TLS origin for the egress adversarial fixture (ADR-0094 D7); `ring`, no second crypto provider.
 rcgen = { version = "0.14.7", default-features = false, features = ["pem", "ring"] }
-# The listener for that fixture, on the same rustls as ureq.
-rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 # Paused time (`start_paused`) for the connection-deadline tests; dev-only, so a release build never links it.
 tokio = { version = "1", features = ["test-util"] }

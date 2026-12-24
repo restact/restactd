@@ -16,9 +16,9 @@ use serde_json::{json, Value};
 use tower::ServiceExt;
 
 use crate::app_state::AppState;
+use crate::store::{Attrs, Store};
 use crate::tests::fault_store_tests::FaultStore;
 use crate::tests::grants_tests::{backends, token, uniq, SECRET};
-use crate::store::{Attrs, Store};
 use crate::wasm_exec::WasmtimeExecutor;
 
 pub(crate) const FLOOR: &str = "$replay-floor";
@@ -125,7 +125,12 @@ impl Fx {
     }
 
     /// A fixture over an already-built executor (a `ProcessExecutor` for the isolation cells) and its parent bus.
-    pub(crate) fn over(store: Arc<dyn Store>, exec: Arc<dyn crate::executors::Executor>, bus: Arc<crate::events::EventBus>, inherit: bool) -> Fx {
+    pub(crate) fn over(
+        store: Arc<dyn Store>,
+        exec: Arc<dyn crate::executors::Executor>,
+        bus: Arc<crate::events::EventBus>,
+        inherit: bool,
+    ) -> Fx {
         let st = crate::tests::http_tests::mk_state(exec, Some(SECRET.to_vec()), Default::default());
         let mut st = Arc::try_unwrap(st).unwrap_or_else(|_| panic!("state already shared"));
         st.store = store;
@@ -163,16 +168,31 @@ impl Fx {
     }
 
     pub(crate) async fn put(&self, who: &str, path: &str, body: &str) -> Resp {
-        self.call("PUT", &format!("/v1/{path}"), who, Some("application/json"), body.as_bytes()).await
+        self.call("PUT", &format!("/act/{path}"), who, Some("application/json"), body.as_bytes()).await
     }
 
     pub(crate) async fn must_put(&self, who: &str, path: &str, body: &str) {
         let r = self.put(who, path, body).await;
-        assert!(matches!(r.status, StatusCode::CREATED | StatusCode::NO_CONTENT), "setup PUT {path}: {} {}", r.status, r.text());
+        assert!(
+            matches!(r.status, StatusCode::CREATED | StatusCode::NO_CONTENT),
+            "setup PUT {path}: {} {}",
+            r.status,
+            r.text()
+        );
+    }
+
+    /// Delete marked anchor `path` although it still governs a stored object, a state no write through this
+    /// host leaves (ADR-0209): the walk's query sees nothing below. Otherwise the delete is refused `409`,
+    /// so this is the only way a stored descendant keeps its history past its anchor.
+    async fn delete_past_the_walk(&self, raced: &FaultStore, who: &str, path: &str) {
+        raced.empty_queries(true);
+        let r = self.call("DELETE", &format!("/act/{path}"), who, None, b"").await;
+        raced.empty_queries(false);
+        assert!(r.status.is_success(), "setup DELETE {path}: {} {}", r.status, r.text());
     }
 
     async fn delete(&self, who: &str, path: &str) {
-        let r = self.call("DELETE", &format!("/v1/{path}"), who, None, b"").await;
+        let r = self.call("DELETE", &format!("/act/{path}"), who, None, b"").await;
         assert!(r.status.is_success(), "setup DELETE {path}: {} {}", r.status, r.text());
     }
 
@@ -206,11 +226,13 @@ impl Fx {
     }
 
     async fn try_delete(&self, who: &str, path: &str) -> Resp {
-        self.call("DELETE", &format!("/v1/{path}"), who, None, b"").await
+        self.call("DELETE", &format!("/act/{path}"), who, None, b"").await
     }
 
     pub(crate) fn mark(&self, path: &str) -> Option<(String, u64)> {
-        self.stored(path).get(FLOOR).map(|v| parse_mark(v.as_str().unwrap_or_else(|| panic!("{FLOOR} is a string, got {v}"))))
+        self.stored(path)
+            .get(FLOOR)
+            .map(|v| parse_mark(v.as_str().unwrap_or_else(|| panic!("{FLOOR} is a string, got {v}"))))
     }
 
     /// Subscribe to `topic` as `who` and read until a frame whose data holds `until` (empty: do not wait),
@@ -218,8 +240,8 @@ impl Fx {
     pub(crate) async fn sse(&self, who: &str, topic: &str, cur: Cur, until: &str) -> Stream {
         use tokio_stream::StreamExt;
         let uri = match cur {
-            Cur::After(n) => format!("/v1/{topic}?after={n}"),
-            _ => format!("/v1/{topic}"),
+            Cur::After(n) => format!("/act/{topic}?after={n}"),
+            _ => format!("/act/{topic}"),
         };
         let mut b = Request::builder()
             .method("GET")
@@ -232,7 +254,9 @@ impl Fx {
         let resp = crate::grants::test_router(&self.st).oneshot(b.body(Body::empty()).unwrap()).await.unwrap();
         let status = resp.status();
         if status != StatusCode::OK {
-            let text = String::from_utf8_lossy(&axum::body::to_bytes(resp.into_body(), usize::MAX).await.expect("body")).to_string();
+            let text =
+                String::from_utf8_lossy(&axum::body::to_bytes(resp.into_body(), usize::MAX).await.expect("body"))
+                    .to_string();
             return Stream { status, frames: parse_frames(&text), text };
         }
         let mut stream = resp.into_body().into_data_stream();
@@ -244,7 +268,8 @@ impl Fx {
                 _ => break,
             }
         }
-        while let Ok(Some(Ok(chunk))) = tokio::time::timeout(std::time::Duration::from_millis(200), stream.next()).await {
+        while let Ok(Some(Ok(chunk))) = tokio::time::timeout(std::time::Duration::from_millis(200), stream.next()).await
+        {
             text.push_str(&String::from_utf8_lossy(&chunk));
         }
         Stream { status, frames: parse_frames(&text), text }
@@ -257,16 +282,28 @@ pub(crate) fn assert_resume_withholds(n: &str, s: &Stream, secrets: &[&str], sen
     assert_eq!(s.status, StatusCode::OK, "[{n}] bob subscribes: {}", s.text);
     assert!(s.has(sentinel), "[{n}] the event after the change is delivered (the stream is live): {}", s.text);
     for m in secrets {
-        assert!(!s.has(m), "[{n}] ADR-0158 D1: an event published before the authorization change ({m}) must not be replayed: {}", s.text);
+        assert!(
+            !s.has(m),
+            "[{n}] ADR-0158 D1: an event published before the authorization change ({m}) must not be replayed: {}",
+            s.text
+        );
     }
     if let Some(min) = s.frames.iter().filter(|f| f.event != "gap").filter_map(|f| f.id).min() {
-        assert!(min > floor_seq, "[{n}] no replayed frame may be at or below the floor ({min} <= {floor_seq}): {}", s.text);
+        assert!(
+            min > floor_seq,
+            "[{n}] no replayed frame may be at or below the floor ({min} <= {floor_seq}): {}",
+            s.text
+        );
     }
     let gaps = s.gaps();
     assert_eq!(gaps.len(), 1, "[{n}] ADR-0158 D6: one gap frame for a cursor resume the floor cut: {}", s.text);
     assert_eq!(s.frames[0].event, "gap", "[{n}] the gap comes ahead of the replay: {}", s.text);
     let v: Value = serde_json::from_str(&gaps[0].data).expect("gap data is JSON");
-    assert!(v.get("missed").is_none(), "[{n}] the gap names no count (withheld events must not be counted): {}", gaps[0].data);
+    assert!(
+        v.get("missed").is_none(),
+        "[{n}] the gap names no count (withheld events must not be counted): {}",
+        gaps[0].data
+    );
 }
 
 // ---- the mark ---------------------------------------------------------------------------------
@@ -274,7 +311,6 @@ pub(crate) fn assert_resume_withholds(n: &str, s: &Stream, secrets: &[&str], sen
 /// Set, change, remove or create-with a `$policy` stamps `$replay-floor` = `<epoch>:<seq>`, `seq` the bus
 /// high-water at the write; an unchanged `$policy` and a member-only write leave it alone; an object with
 /// no policy has none.
-#[tokio::test]
 async fn a_policy_write_stamps_the_bus_high_water() {
     for b in backends() {
         let n = b.name;
@@ -289,13 +325,19 @@ async fn a_policy_write_stamps_the_bus_high_water() {
         }
         let head = fx.publish(&fx.p("noise"), "probe0");
         fx.must_put(&fx.alice, &o, &format!(r#"{{"k":"v",{}"#, &policy(&["owner", "sub:bob"], false)[1..])).await;
-        let (epoch, seq) = fx.mark(&o).unwrap_or_else(|| panic!("[{n}] ADR-0158 D3: creating an object with a `$policy` stamps `$replay-floor`"));
+        let (epoch, seq) = fx
+            .mark(&o)
+            .unwrap_or_else(|| panic!("[{n}] ADR-0158 D3: creating an object with a `$policy` stamps `$replay-floor`"));
         assert_eq!(seq, head, "[{n}] the mark is the bus high-water at the write, read before the write's own events");
         assert!(!epoch.is_empty(), "[{n}] the mark names an epoch");
 
         let head = fx.publish(&fx.p("noise"), "probe1");
         fx.must_put(&fx.alice, &o, &policy(&["owner"], false)).await;
-        assert_eq!(fx.mark(&o), Some((epoch.clone(), head)), "[{n}] a changed `$policy` moves the mark to the new high-water, same epoch");
+        assert_eq!(
+            fx.mark(&o),
+            Some((epoch.clone(), head)),
+            "[{n}] a changed `$policy` moves the mark to the new high-water, same epoch"
+        );
 
         let before = fx.mark(&o);
         fx.publish(&fx.p("noise"), "probe2");
@@ -306,12 +348,15 @@ async fn a_policy_write_stamps_the_bus_high_water() {
 
         let head = fx.publish(&fx.p("noise"), "probe3");
         fx.must_put(&fx.alice, &o, r#"{"$policy":null}"#).await;
-        assert_eq!(fx.mark(&o), Some((epoch.clone(), head)), "[{n}] removing the `$policy` (null) is a change: the mark moves and stays");
+        assert_eq!(
+            fx.mark(&o),
+            Some((epoch.clone(), head)),
+            "[{n}] removing the `$policy` (null) is a change: the mark moves and stays"
+        );
     }
 }
 
 /// Two hosts' buses are two epochs: a mark names the sequence space it was taken in.
-#[tokio::test]
 async fn each_bus_mints_its_own_epoch() {
     let a = Fx::on(Arc::new(crate::store::MemStore::new()), false);
     let b = Fx::on(Arc::new(crate::store::MemStore::new()), false);
@@ -326,7 +371,6 @@ async fn each_bus_mints_its_own_epoch() {
 /// The mark never shows: not in a GET body, a listing row, `?meta=policy` or `?meta=provenance`; a client
 /// write naming it is `400`; the ETag ignores it. The first assertion proves the mark exists, so the
 /// invisibility checks cannot pass vacuously.
-#[tokio::test]
 async fn the_mark_is_invisible_unwritable_and_outside_the_etag() {
     for b in backends() {
         let n = b.name;
@@ -337,10 +381,10 @@ async fn the_mark_is_invisible_unwritable_and_outside_the_etag() {
         let value = fx.stored(&o)[FLOOR].as_str().unwrap().to_string();
 
         let uris = [
-            format!("/v1/{o}"),
-            format!("/v1/{o}?meta=policy"),
-            format!("/v1/{o}?meta=provenance"),
-            format!("/v1?prefix={}/", fx.root),
+            format!("/act/{o}"),
+            format!("/act/{o}?meta=policy"),
+            format!("/act/{o}?meta=provenance"),
+            format!("/act?prefix={}/", fx.root),
         ];
         for u in &uris {
             let r = fx.get(&fx.alice, u).await;
@@ -354,11 +398,15 @@ async fn the_mark_is_invisible_unwritable_and_outside_the_etag() {
         assert_eq!(fx.mark(&o).map(|m| m.1), Some(seq), "[{n}] and writes nothing");
 
         let tag = |r: &Resp| r.headers.get(header::ETAG).expect("etag").to_str().unwrap().to_string();
-        let t0 = tag(&fx.get(&fx.alice, &format!("/v1/{o}")).await);
+        let t0 = tag(&fx.get(&fx.alice, &format!("/act/{o}")).await);
         let mut attrs = fx.stored(&o);
         attrs.insert(FLOOR.to_string(), json!(format!("planted:{}", seq + 1000)));
         fx.st.store.put_attrs(&o, &attrs).expect("plant");
-        assert_eq!(tag(&fx.get(&fx.alice, &format!("/v1/{o}")).await), t0, "[{n}] ADR-0158 D3: the mark is outside the ETag basis");
+        assert_eq!(
+            tag(&fx.get(&fx.alice, &format!("/act/{o}")).await),
+            t0,
+            "[{n}] ADR-0158 D3: the mark is outside the ETag basis"
+        );
     }
 }
 
@@ -366,13 +414,22 @@ async fn the_mark_is_invisible_unwritable_and_outside_the_etag() {
 
 /// The #78 scenario. alice narrows the read list to owner-only and restores it; bob resumes with a cursor
 /// from before; the narrowed window's events are withheld and a gap is sent.
-#[tokio::test]
 async fn a_resume_never_replays_what_was_published_while_the_reader_was_out_header() {
     narrow_and_restore(Cur::Header(0)).await;
 }
 
+#[test]
+fn a_policy_write_mints_invisible_replays_cases() {
+    crate::tests::test_support::run_isolated_async_cases!(
+        unpaused;
+        a_policy_write_stamps_the_bus_high_water,
+        each_bus_mints_its_own_epoch,
+        the_mark_is_invisible_unwritable_and_outside_the_etag,
+        a_resume_never_replays_what_was_published_while_the_reader_was_out_header,
+    );
+}
+
 /// Same through `?after=`.
-#[tokio::test]
 async fn a_resume_never_replays_what_was_published_while_the_reader_was_out_after() {
     narrow_and_restore(Cur::After(0)).await;
 }
@@ -401,7 +458,6 @@ async fn narrow_and_restore(kind: Cur) {
 
 /// A subscribe with no cursor starts after the floor and sends no gap (ADR-0096: nothing to repair).
 /// The whole retained history, the secret window included, is not replayed.
-#[tokio::test]
 async fn a_fresh_subscribe_starts_after_the_floor_without_a_gap() {
     for b in backends() {
         let n = b.name;
@@ -423,7 +479,6 @@ async fn a_fresh_subscribe_starts_after_the_floor_without_a_gap() {
 }
 
 /// A floor at or below the cursor changes nothing: events the ring evicted still give one `gap`, with no count (ADR-0169).
-#[tokio::test]
 async fn a_floor_below_the_cursor_leaves_the_eviction_gap_alone() {
     for b in backends() {
         let n = b.name;
@@ -449,7 +504,6 @@ async fn a_floor_below_the_cursor_leaves_the_eviction_gap_alone() {
 /// the resume includes the events published while he was shut out, and a number would tell him how many
 /// (ADR-0169). More events follow the restore than the ring tracks one by one, so the tally's untracked
 /// term is in play.
-#[tokio::test]
 async fn a_resume_gap_after_a_narrow_and_restore_names_no_count() {
     for b in backends() {
         let n = b.name;
@@ -473,13 +527,27 @@ async fn a_resume_gap_after_a_narrow_and_restore_names_no_count() {
         let gaps = s.gaps();
         assert_eq!(gaps.len(), 1, "[{n}] control: the resume past evicted events gets one gap: {:.300}", s.text);
         let v: Value = serde_json::from_str(&gaps[0].data).expect("gap data is JSON");
-        assert!(v.get("missed").is_none(), "[{n}] the gap counts events evicted while bob could not read t: {}", gaps[0].data);
+        assert!(
+            v.get("missed").is_none(),
+            "[{n}] the gap counts events evicted while bob could not read t: {}",
+            gaps[0].data
+        );
     }
+}
+
+#[test]
+fn a_resume_replays_subscribe_below_cases() {
+    crate::tests::test_support::run_isolated_async_cases!(
+        unpaused;
+        a_resume_never_replays_what_was_published_while_the_reader_was_out_after,
+        a_fresh_subscribe_starts_after_the_floor_without_a_gap,
+        a_floor_below_the_cursor_leaves_the_eviction_gap_alone,
+        a_resume_gap_after_a_narrow_and_restore_names_no_count,
+    );
 }
 
 /// A replay that holds an `onCreate` boundary above the floor sends no gap whatever the ring evicted
 /// (ADR-0143 D1).
-#[tokio::test]
 async fn a_held_boundary_above_the_floor_sends_no_gap() {
     for b in backends() {
         let n = b.name;
@@ -497,7 +565,11 @@ async fn a_held_boundary_above_the_floor_sends_no_gap() {
         fx.publish(&o, "reborn");
         let s = fx.sse(&fx.bob, &o, Cur::Header(cursor), "reborn").await;
         assert!(s.has("reborn"), "[{n}] {}", s.text);
-        assert!(s.frames.iter().any(|f| f.event == "onCreate"), "[{n}] the replay holds the new incarnation's onCreate: {}", s.text);
+        assert!(
+            s.frames.iter().any(|f| f.event == "onCreate"),
+            "[{n}] the replay holds the new incarnation's onCreate: {}",
+            s.text
+        );
         assert!(s.gaps().is_empty(), "[{n}] no gap when a boundary is held: {}", s.text);
         assert!(!s.has("bulk"), "[{n}] nothing of the earlier incarnation: {}", s.text);
     }
@@ -506,7 +578,6 @@ async fn a_held_boundary_above_the_floor_sends_no_gap() {
 // ---- the walk: inherited policy ---------------------------------------------------------------
 
 /// The governing anchor's policy change withholds its descendant's earlier events.
-#[tokio::test]
 async fn an_anchor_policy_change_withholds_a_descendants_earlier_events() {
     for b in backends() {
         let n = b.name;
@@ -524,7 +595,6 @@ async fn an_anchor_policy_change_withholds_a_descendants_earlier_events() {
 }
 
 /// Creating a `$policy` on an intermediate ancestor withholds the descendant's earlier events.
-#[tokio::test]
 async fn creating_an_intermediate_policy_withholds_a_descendants_earlier_events() {
     for b in backends() {
         let n = b.name;
@@ -543,7 +613,6 @@ async fn creating_an_intermediate_policy_withholds_a_descendants_earlier_events(
 
 /// Removing an intermediate `$policy` (it unmarks the ancestor, so the governing anchor changes) withholds
 /// the descendant's earlier events.
-#[tokio::test]
 async fn removing_an_intermediate_policy_withholds_a_descendants_earlier_events() {
     for b in backends() {
         let n = b.name;
@@ -561,9 +630,19 @@ async fn removing_an_intermediate_policy_withholds_a_descendants_earlier_events(
     }
 }
 
+#[test]
+fn a_held_boundary_policy_intermediate_withholds_cases() {
+    crate::tests::test_support::run_isolated_async_cases!(
+        unpaused;
+        a_held_boundary_above_the_floor_sends_no_gap,
+        an_anchor_policy_change_withholds_a_descendants_earlier_events,
+        creating_an_intermediate_policy_withholds_a_descendants_earlier_events,
+        removing_an_intermediate_policy_withholds_a_descendants_earlier_events,
+    );
+}
+
 /// Reowning the governing anchor (the operator's online door) withholds the descendant's earlier events and
 /// stamps the anchor.
-#[tokio::test]
 async fn reowning_the_governing_anchor_withholds_a_descendants_earlier_events() {
     for b in backends() {
         let n = b.name;
@@ -575,7 +654,10 @@ async fn reowning_the_governing_anchor_withholds_a_descendants_earlier_events() 
         let e0 = fx.publish(&x, "R0");
         let e1 = fx.publish(&x, "R1-secret");
         fx.reown("alice", "carol", &a).await;
-        assert!(fx.mark(&a) > before && fx.mark(&a).is_some_and(|m| m.1 >= e1), "[{n}] ADR-0158 D3: reown stamps the anchor with the high-water");
+        assert!(
+            fx.mark(&a) > before && fx.mark(&a).is_some_and(|m| m.1 >= e1),
+            "[{n}] ADR-0158 D3: reown stamps the anchor with the high-water"
+        );
         fx.publish(&x, "R3-after");
         let s = fx.sse(&fx.bob, &x, Cur::Header(e0), "R3-after").await;
         assert_resume_withholds(n, &s, &["R1-secret"], "R3-after", e1);
@@ -584,7 +666,6 @@ async fn reowning_the_governing_anchor_withholds_a_descendants_earlier_events() 
 
 /// Reowning an object stamps it and withholds its earlier events, for a cursor resume (gap) and a fresh
 /// subscribe (none).
-#[tokio::test]
 async fn reowning_an_object_withholds_its_earlier_events() {
     for b in backends() {
         let n = b.name;
@@ -611,7 +692,6 @@ async fn reowning_an_object_withholds_its_earlier_events() {
 /// A policy change on an unrelated anchor, an ancestor of an object with its own policy, and (inheritance
 /// off) the ancestor of a policy-less object are not authorization changes for the object: its earlier
 /// events are replayed and no gap is sent. It breaks if the floor reads too much.
-#[tokio::test]
 async fn a_change_the_object_does_not_depend_on_withholds_nothing() {
     for b in backends() {
         let n = b.name;
@@ -633,7 +713,11 @@ async fn a_change_the_object_does_not_depend_on_withholds_nothing() {
         fx.publish(&own, "W2");
         // `x` lost its governing anchor's old state, so it IS cut by the change to `a`; `own` and the unrelated `other` are not.
         let s = fx.sse(&fx.bob, &own, Cur::Header(co), "W2").await;
-        assert!(s.has("W1-kept") && s.has("W2"), "[{n}] an object with its own policy keeps its history across an ancestor's change: {}", s.text);
+        assert!(
+            s.has("W1-kept") && s.has("W2"),
+            "[{n}] an object with its own policy keeps its history across an ancestor's change: {}",
+            s.text
+        );
         assert!(s.gaps().is_empty(), "[{n}] and gets no gap: {}", s.text);
         let _ = cx;
 
@@ -647,14 +731,17 @@ async fn a_change_the_object_does_not_depend_on_withholds_nothing() {
         off.must_put(&off.alice, &oa, &policy(&["owner", "sub:bob", "sub:carol"], true)).await;
         off.publish(&ox, "Y2");
         let s = off.sse(&off.bob, &ox, Cur::Header(c), "Y2").await;
-        assert!(s.has("Y1-kept") && s.has("Y2"), "[{n}] inheritance off: only the object's own mark counts: {}", s.text);
+        assert!(
+            s.has("Y1-kept") && s.has("Y2"),
+            "[{n}] inheritance off: only the object's own mark counts: {}",
+            s.text
+        );
         assert!(s.gaps().is_empty(), "[{n}] {}", s.text);
     }
 }
 
 /// A mark counts only in the epoch that took it. A planted mark of another epoch is ignored; the same
 /// object's real epoch, with a seq above the earlier events, withholds them.
-#[tokio::test]
 async fn a_mark_counts_only_in_its_own_epoch() {
     for b in backends() {
         let n = b.name;
@@ -674,12 +761,27 @@ async fn a_mark_counts_only_in_its_own_epoch() {
         plant(format!("{epoch}-from-another-boot:{}", high + 1_000_000));
         fx.publish(&o, "P3-after");
         let s = fx.sse(&fx.bob, &o, Cur::Header(e0), "P3-after").await;
-        assert!(s.has("P1-old") && s.has("P3-after") && s.gaps().is_empty(), "[{n}] ADR-0158 D2: a mark from another epoch is ignored: {}", s.text);
+        assert!(
+            s.has("P1-old") && s.has("P3-after") && s.gaps().is_empty(),
+            "[{n}] ADR-0158 D2: a mark from another epoch is ignored: {}",
+            s.text
+        );
 
         plant(format!("{epoch}:{high}"));
         let s = fx.sse(&fx.bob, &o, Cur::Header(e0), "P3-after").await;
         assert_resume_withholds(n, &s, &["P1-old", "P2-old"], "P3-after", high);
     }
+}
+
+#[test]
+fn reowning_the_governing_object_depend_counts_cases() {
+    crate::tests::test_support::run_isolated_async_cases!(
+        unpaused;
+        reowning_the_governing_anchor_withholds_a_descendants_earlier_events,
+        reowning_an_object_withholds_its_earlier_events,
+        a_change_the_object_does_not_depend_on_withholds_nothing,
+        a_mark_counts_only_in_its_own_epoch,
+    );
 }
 
 // ---- store faults -----------------------------------------------------------------------------
@@ -689,7 +791,6 @@ async fn a_mark_counts_only_in_its_own_epoch() {
 /// the `n`th read, for each `n`, is a refusal (`503`, or the gate's `404` when only the gate's read failed)
 /// and never `200`. The sweep covers a floor read the walk adds whatever the read order. Asserts the fault
 /// fired. It breaks if the floor swallows a fault and replays.
-#[tokio::test]
 async fn a_store_fault_while_reading_the_floor_never_opens_a_stream() {
     for b in backends() {
         let n = b.name;
@@ -700,7 +801,11 @@ async fn a_store_fault_while_reading_the_floor_never_opens_a_stream() {
         fx.must_put(&fx.alice, &x, r#"{"k":"v"}"#).await;
         let e0 = fx.publish(&x, "F0");
         fx.publish(&x, "F1");
-        assert_eq!(fx.sse(&fx.bob, &x, Cur::Header(e0), "F1").await.status, StatusCode::OK, "[{n}] control: no fault, the subscribe opens");
+        assert_eq!(
+            fx.sse(&fx.bob, &x, Cur::Header(e0), "F1").await.status,
+            StatusCode::OK,
+            "[{n}] control: no fault, the subscribe opens"
+        );
         let mut fired = 0;
         for nth in 1..=12 {
             let before = faulty.injected();
@@ -708,13 +813,23 @@ async fn a_store_fault_while_reading_the_floor_never_opens_a_stream() {
             let s = fx.sse(&fx.bob, &x, Cur::Header(e0), "").await;
             if faulty.injected() > before {
                 fired += 1;
-                assert_ne!(s.status, StatusCode::OK, "[{n}] a fault on read #{nth} of the anchor opened a stream: {}", s.text);
+                assert_ne!(
+                    s.status,
+                    StatusCode::OK,
+                    "[{n}] a fault on read #{nth} of the anchor opened a stream: {}",
+                    s.text
+                );
             }
         }
         assert!(fired >= 1, "[{n}] the fault must have fired, or this proves nothing");
         faulty.fail_get_attrs(&a);
         let s = fx.sse(&fx.bob, &x, Cur::Header(e0), "").await;
-        assert_eq!(s.status, StatusCode::SERVICE_UNAVAILABLE, "[{n}] a dead anchor read answers 503, not 404: {}", s.text);
+        assert_eq!(
+            s.status,
+            StatusCode::SERVICE_UNAVAILABLE,
+            "[{n}] a dead anchor read answers 503, not 404: {}",
+            s.text
+        );
         assert!(s.text.contains("unavailable"), "[{n}] {}", s.text);
     }
 }
@@ -722,7 +837,6 @@ async fn a_store_fault_while_reading_the_floor_never_opens_a_stream() {
 /// A fault in the floor's own read, with the object readable, answers `503` and never opens a stream that
 /// replays without it. The sweep fails the `n`th read of the object, so some `n` lands on the floor's read
 /// after the gate's reads passed.
-#[tokio::test]
 async fn a_fault_in_the_floor_itself_answers_503() {
     for b in backends() {
         let n = b.name;
@@ -749,7 +863,6 @@ async fn a_fault_in_the_floor_itself_answers_503() {
 
 /// An event sequence that cannot be read refuses a subscribe and a `$policy` write with `503`, and the
 /// write changes nothing: the host never commits an authorization change it cannot mark.
-#[tokio::test]
 async fn an_unreadable_event_sequence_refuses_the_subscribe_and_the_policy_write() {
     struct Broken;
     impl crate::events::EventTransport for Broken {
@@ -785,31 +898,56 @@ async fn an_unreadable_event_sequence_refuses_the_subscribe_and_the_policy_write
     }
 }
 
+#[test]
+fn a_store_fault_floor_event_cases() {
+    crate::tests::test_support::run_isolated_async_cases!(
+        unpaused;
+        a_store_fault_while_reading_the_floor_never_opens_a_stream,
+        a_fault_in_the_floor_itself_answers_503,
+        an_unreadable_event_sequence_refuses_the_subscribe_and_the_policy_write,
+    );
+}
+
 // ---- tombstones: a deleted marked anchor (ADR-0158 D4) ----------------------------------------
 
 /// Deleting a marked anchor hands its descendants to the default `read=[public]`, so anyone could replay
 /// their history. The anchor leaves a tombstone, and the descendant's replay stops at it: a cursorless
 /// subscriber (carol, who could not read before) gets none of the earlier events and no gap, a cursor
 /// resume (bob) gets one gap without `missed`.
-#[tokio::test]
 async fn deleting_a_marked_anchor_withholds_the_descendants_earlier_events() {
     for b in backends() {
         let n = b.name;
-        let fx = Fx::on(b.store.clone(), true);
+        let raced = FaultStore::new(b.store.clone());
+        let fx = Fx::on(raced.clone(), true);
         let (a, x) = (fx.p("a"), fx.p("a/x"));
         fx.must_put(&fx.alice, &a, &policy(&["owner", "sub:bob"], true)).await;
         fx.must_put(&fx.alice, &x, r#"{"k":"v"}"#).await;
         let e0 = fx.publish(&x, "T0");
         let e1 = fx.publish(&x, "T1-secret");
-        assert_ne!(fx.sse(&fx.carol(), &x, Cur::Fresh, "").await.status, StatusCode::OK, "[{n}] control: carol cannot read under the anchor");
-        fx.delete(&fx.alice, &a).await;
-        let t = fx.tomb(&a).unwrap_or_else(|| panic!("[{n}] ADR-0158 D4: deleting a marked anchor stores @replay-floor/{a}"));
+        assert_ne!(
+            fx.sse(&fx.carol(), &x, Cur::Fresh, "").await.status,
+            StatusCode::OK,
+            "[{n}] control: carol cannot read under the anchor"
+        );
+        fx.delete_past_the_walk(&raced, &fx.alice, &a).await;
+        let t = fx
+            .tomb(&a)
+            .unwrap_or_else(|| panic!("[{n}] ADR-0158 D4: deleting a marked anchor stores @replay-floor/{a}"));
         assert!(t.1 >= e1, "[{n}] the tombstone holds the high-water at the deletion ({t:?} vs {e1})");
         fx.publish(&x, "T3-after");
         let c = fx.sse(&fx.carol(), &x, Cur::Fresh, "T3-after").await;
-        assert_eq!(c.status, StatusCode::OK, "[{n}] with the anchor gone the default policy lets carol read: {}", c.text);
+        assert_eq!(
+            c.status,
+            StatusCode::OK,
+            "[{n}] with the anchor gone the default policy lets carol read: {}",
+            c.text
+        );
         assert!(c.has("T3-after"), "[{n}] the event after the deletion is delivered: {}", c.text);
-        assert!(!c.has("T1-secret") && !c.has("T0"), "[{n}] ADR-0158 D4: carol replays nothing from before the deletion: {}", c.text);
+        assert!(
+            !c.has("T1-secret") && !c.has("T0"),
+            "[{n}] ADR-0158 D4: carol replays nothing from before the deletion: {}",
+            c.text
+        );
         assert!(c.gaps().is_empty(), "[{n}] a cursorless subscribe gets no gap: {}", c.text);
         let s = fx.sse(&fx.bob, &x, Cur::Header(e0), "T3-after").await;
         assert_resume_withholds(n, &s, &["T1-secret"], "T3-after", e1);
@@ -823,7 +961,6 @@ async fn deleting_a_marked_anchor_withholds_the_descendants_earlier_events() {
 /// policy and an unmarked one. Events published between the deletion and the re-creation are above the
 /// tombstone and replay. The re-created policy stamps its own mark, so the two policy variants pin that a
 /// tombstone never replaces it.
-#[tokio::test]
 async fn re_creating_the_anchor_does_not_lift_the_tombstone() {
     let variants: [(&str, Option<String>); 3] = [
         ("no policy", None),
@@ -833,13 +970,14 @@ async fn re_creating_the_anchor_does_not_lift_the_tombstone() {
     for b in backends() {
         for (label, new_a) in &variants {
             let n = format!("{}/{label}", b.name);
-            let fx = Fx::on(b.store.clone(), true);
+            let raced = FaultStore::new(b.store.clone());
+            let fx = Fx::on(raced.clone(), true);
             let (a, x) = (fx.p("a"), fx.p("a/x"));
             fx.must_put(&fx.alice, &a, &policy(&["owner", "sub:bob"], true)).await;
             fx.must_put(&fx.alice, &x, r#"{"k":"v"}"#).await;
             let e0 = fx.publish(&x, "T0");
             let e1 = fx.publish(&x, "T1-secret");
-            fx.delete(&fx.alice, &a).await;
+            fx.delete_past_the_walk(&raced, &fx.alice, &a).await;
             let mid = fx.publish(&x, "T2-between");
             fx.must_put(&fx.alice, &a, new_a.as_deref().unwrap_or(r#"{"k":"v"}"#)).await;
             if new_a.is_none() {
@@ -849,7 +987,11 @@ async fn re_creating_the_anchor_does_not_lift_the_tombstone() {
             let s = fx.sse(&fx.alice, &x, Cur::Header(e0), "T3-after").await;
             assert_resume_withholds(&n, &s, &["T1-secret"], "T3-after", e1);
             if new_a.is_none() {
-                assert!(s.has("T2-between"), "[{n}] an event above the tombstone (seq {mid}) still replays: {}", s.text);
+                assert!(
+                    s.has("T2-between"),
+                    "[{n}] an event above the tombstone (seq {mid}) still replays: {}",
+                    s.text
+                );
             }
         }
     }
@@ -858,7 +1000,6 @@ async fn re_creating_the_anchor_does_not_lift_the_tombstone() {
 /// Deleting an object whose `$policy` is NOT marked inherits to no one, so it leaves no tombstone and cuts
 /// nothing; neither does deleting a plain object. A descendant's history replays whole with no gap.
 /// The key assertion breaks if a tombstone is written for an unmarked policy.
-#[tokio::test]
 async fn deleting_an_unmarked_policy_or_a_plain_object_leaves_no_tombstone() {
     for b in backends() {
         let n = b.name;
@@ -871,7 +1012,10 @@ async fn deleting_an_unmarked_policy_or_a_plain_object_leaves_no_tombstone() {
         fx.publish(&ux, "U1-kept");
         fx.delete(&fx.alice, &u).await;
         fx.delete(&fx.alice, &plain).await;
-        assert!(fx.tomb(&u).is_none(), "[{n}] ADR-0158 D4: an unmarked policy governs no descendant, so its deletion leaves nothing");
+        assert!(
+            fx.tomb(&u).is_none(),
+            "[{n}] ADR-0158 D4: an unmarked policy governs no descendant, so its deletion leaves nothing"
+        );
         assert!(fx.tomb(&plain).is_none(), "[{n}] a plain object leaves nothing");
         fx.publish(&ux, "U2");
         let s = fx.sse(&fx.alice, &ux, Cur::Header(e0), "U2").await;
@@ -879,9 +1023,18 @@ async fn deleting_an_unmarked_policy_or_a_plain_object_leaves_no_tombstone() {
     }
 }
 
+#[test]
+fn deleting_a_marked_anchor_unmarked_cases() {
+    crate::tests::test_support::run_isolated_async_cases!(
+        unpaused;
+        deleting_a_marked_anchor_withholds_the_descendants_earlier_events,
+        re_creating_the_anchor_does_not_lift_the_tombstone,
+        deleting_an_unmarked_policy_or_a_plain_object_leaves_no_tombstone,
+    );
+}
+
 /// The tombstone is written whatever `RESTACT_POLICY_INHERITANCE` says, so turning inheritance on later
 /// finds it (D4); while it is off the walk is not consulted, so the tombstone cuts nothing.
-#[tokio::test]
 async fn the_tombstone_is_written_with_inheritance_off_and_cuts_nothing_while_it_is_off() {
     for b in backends() {
         let n = b.name;
@@ -895,7 +1048,11 @@ async fn the_tombstone_is_written_with_inheritance_off_and_cuts_nothing_while_it
         assert!(fx.tomb(&a).is_some(), "[{n}] ADR-0158 D4: the tombstone is written with inheritance off");
         fx.publish(&x, "H2");
         let s = fx.sse(&fx.bob, &x, Cur::Header(e0), "H2").await;
-        assert!(s.has("H1-kept") && s.has("H2") && s.gaps().is_empty(), "[{n}] inheritance off: the anchor never governed x, so nothing is cut: {}", s.text);
+        assert!(
+            s.has("H1-kept") && s.has("H2") && s.gaps().is_empty(),
+            "[{n}] inheritance off: the anchor never governed x, so nothing is cut: {}",
+            s.text
+        );
     }
 }
 
@@ -903,11 +1060,11 @@ async fn the_tombstone_is_written_with_inheritance_off_and_cuts_nothing_while_it
 /// unmarked-or-absent middle is cut by the deleted anchor, and a deleted marked INTERMEDIATE anchor cuts
 /// what it governed. An unrelated anchor's deletion, and a deletion above a nearer surviving anchor, cut
 /// nothing.
-#[tokio::test]
 async fn a_tombstone_reaches_exactly_the_descendants_whose_walk_crosses_it() {
     for b in backends() {
         let n = b.name;
-        let fx = Fx::on(b.store.clone(), true);
+        let raced = FaultStore::new(b.store.clone());
+        let fx = Fx::on(raced.clone(), true);
         let (a, m, mx, other, ox) = (fx.p("a"), fx.p("a/m"), fx.p("a/m/x"), fx.p("other"), fx.p("a/y"));
         fx.must_put(&fx.alice, &a, &policy(&["owner", "sub:bob"], true)).await;
         fx.must_put(&fx.alice, &m, &policy(&["owner", "sub:bob"], true)).await;
@@ -920,22 +1077,34 @@ async fn a_tombstone_reaches_exactly_the_descendants_whose_walk_crosses_it() {
         fx.publish(&ox, "Y1-secret");
         // Control: deleting the anchor ABOVE a nearer marked anchor does not touch what `m` governs.
         // The deletion is `a`'s, so only `a/y` (governed by `a`) is cut.
-        fx.delete(&fx.alice, &a).await;
+        fx.delete_past_the_walk(&raced, &fx.alice, &a).await;
         fx.publish(&mx, "M2");
         let s = fx.sse(&fx.alice, &mx, Cur::Header(m0), "M2").await;
-        assert!(s.has("M1-secret") && s.has("M2") && s.gaps().is_empty(), "[{n}] `m` still governs a/m/x, so a's tombstone is not on its walk: {}", s.text);
+        assert!(
+            s.has("M1-secret") && s.has("M2") && s.gaps().is_empty(),
+            "[{n}] `m` still governs a/m/x, so a's tombstone is not on its walk: {}",
+            s.text
+        );
         // An unrelated anchor's deletion cuts nobody.
         fx.delete(&fx.alice, &other).await;
         let m3 = fx.publish(&mx, "M3");
         let s = fx.sse(&fx.alice, &mx, Cur::Header(m0), "M3").await;
-        assert!(s.has("M1-secret") && s.has("M3") && s.gaps().is_empty(), "[{n}] an unrelated deletion cuts nothing: {}", s.text);
+        assert!(
+            s.has("M1-secret") && s.has("M3") && s.gaps().is_empty(),
+            "[{n}] an unrelated deletion cuts nothing: {}",
+            s.text
+        );
         // The deleted anchor cuts what it governed.
         fx.publish(&ox, "Y2-after");
         let s = fx.sse(&fx.alice, &ox, Cur::Header(y0), "Y2-after").await;
-        assert!(!s.has("Y1-secret") && s.has("Y2-after"), "[{n}] ADR-0158 D5: a/y was governed by the deleted anchor: {}", s.text);
+        assert!(
+            !s.has("Y1-secret") && s.has("Y2-after"),
+            "[{n}] ADR-0158 D5: a/y was governed by the deleted anchor: {}",
+            s.text
+        );
         assert_eq!(s.gaps().len(), 1, "[{n}] one gap: {}", s.text);
         // Deleting the marked intermediate cuts what it governed.
-        fx.delete(&fx.alice, &m).await;
+        fx.delete_past_the_walk(&raced, &fx.alice, &m).await;
         fx.publish(&mx, "M4-after");
         let s = fx.sse(&fx.alice, &mx, Cur::Header(m0), "M4-after").await;
         assert_resume_withholds(n, &s, &["M1-secret", "M2", "M3"], "M4-after", m3);
@@ -944,7 +1113,6 @@ async fn a_tombstone_reaches_exactly_the_descendants_whose_walk_crosses_it() {
 
 /// A descendant with its own `$policy` governs itself, so a deleted ancestor anchor leaves its history alone.
 /// It breaks if the floor reads tombstones for an object with its own policy.
-#[tokio::test]
 async fn a_descendant_with_its_own_policy_is_not_cut_by_a_deleted_anchor() {
     for b in backends() {
         let n = b.name;
@@ -961,28 +1129,49 @@ async fn a_descendant_with_its_own_policy_is_not_cut_by_a_deleted_anchor() {
     }
 }
 
+#[test]
+fn the_tombstone_written_reaches_policy_cases() {
+    crate::tests::test_support::run_isolated_async_cases!(
+        unpaused;
+        the_tombstone_is_written_with_inheritance_off_and_cuts_nothing_while_it_is_off,
+        a_tombstone_reaches_exactly_the_descendants_whose_walk_crosses_it,
+        a_descendant_with_its_own_policy_is_not_cut_by_a_deleted_anchor,
+    );
+}
+
 /// A tombstone write that fails refuses the DELETE `503`, deletes nothing and leaves no tombstone; once the
 /// store heals the same DELETE succeeds and records one (ADR-0143 D3's rule). Asserts the fault fired.
 /// The `onDelete` boundary is not asserted:
 /// ADR-0143 D2 lets a refusal after it leave the event behind.
-#[tokio::test]
 async fn a_tombstone_that_cannot_be_written_refuses_the_delete_with_503() {
     for b in backends() {
         let n = b.name;
         let faulty = FaultStore::new(b.store.clone());
         let fx = Fx::on(faulty.clone(), true);
-        let (a, x) = (fx.p("a"), fx.p("a/x"));
+        let a = fx.p("a");
         fx.must_put(&fx.alice, &a, &policy(&["owner", "sub:bob"], true)).await;
-        fx.must_put(&fx.alice, &x, r#"{"k":"v"}"#).await;
         let before = fx.stored(&a);
         let injected = faulty.injected();
         faulty.fail_put_attrs(&format!("@replay-floor/{a}"));
         let r = fx.try_delete(&fx.alice, &a).await;
-        assert!(faulty.injected() > injected, "[{n}] the tombstone write was never attempted, so nothing was proven (DELETE answered {})", r.status);
-        assert_eq!(r.status, StatusCode::SERVICE_UNAVAILABLE, "[{n}] ADR-0158 D4: an unwritable tombstone refuses the delete: {}", r.text());
+        assert!(
+            faulty.injected() > injected,
+            "[{n}] the tombstone write was never attempted, so nothing was proven (DELETE answered {})",
+            r.status
+        );
+        assert_eq!(
+            r.status,
+            StatusCode::SERVICE_UNAVAILABLE,
+            "[{n}] ADR-0158 D4: an unwritable tombstone refuses the delete: {}",
+            r.text()
+        );
         assert!(r.text().contains("unavailable"), "[{n}] {}", r.text());
         assert_eq!(fx.stored(&a), before, "[{n}] nothing was deleted");
-        assert_eq!(fx.get(&fx.alice, &format!("/v1/{a}")).await.status, StatusCode::OK, "[{n}] the anchor is still readable");
+        assert_eq!(
+            fx.get(&fx.alice, &format!("/act/{a}")).await.status,
+            StatusCode::OK,
+            "[{n}] the anchor is still readable"
+        );
         assert!(fx.tomb(&a).is_none(), "[{n}] no tombstone from the refused delete");
         faulty.heal();
         let r = fx.try_delete(&fx.alice, &a).await;
@@ -993,7 +1182,6 @@ async fn a_tombstone_that_cannot_be_written_refuses_the_delete_with_503() {
 
 /// An event sequence that cannot be read refuses the delete of a marked anchor `503` and deletes nothing:
 /// the host never removes an anchor it cannot mark.
-#[tokio::test]
 async fn an_unreadable_event_sequence_refuses_the_delete_of_a_marked_anchor() {
     struct Broken;
     impl crate::events::EventTransport for Broken {
@@ -1031,7 +1219,6 @@ async fn an_unreadable_event_sequence_refuses_the_delete_of_a_marked_anchor() {
 /// here) and an intermediate path with nothing stored. A path ABOVE the anchor is not on the walk and is
 /// not read (the fault must not fire, and the stream opens). Asserts each fault fired or, for the control,
 /// did not.
-#[tokio::test]
 async fn an_unreadable_tombstone_on_the_walk_answers_503() {
     for b in backends() {
         let n = b.name;
@@ -1042,29 +1229,55 @@ async fn an_unreadable_tombstone_on_the_walk_answers_503() {
         fx.must_put(&fx.alice, &mx, r#"{"k":"v"}"#).await;
         let e0 = fx.publish(&mx, "Z0");
         fx.publish(&mx, "Z1");
-        assert_eq!(fx.sse(&fx.bob, &mx, Cur::Header(e0), "Z1").await.status, StatusCode::OK, "[{n}] control: no fault, the subscribe opens");
+        assert_eq!(
+            fx.sse(&fx.bob, &mx, Cur::Header(e0), "Z1").await.status,
+            StatusCode::OK,
+            "[{n}] control: no fault, the subscribe opens"
+        );
         for tomb_of in [a.clone(), fx.p("a/m")] {
             let before = faulty.injected();
             faulty.fail_get_attrs(&format!("@replay-floor/{tomb_of}"));
             let s = fx.sse(&fx.bob, &mx, Cur::Header(e0), "").await;
-            assert!(faulty.injected() > before, "[{n}] the tombstone read of {tomb_of} never happened, so the floor ignores it (status {})", s.status);
-            assert_eq!(s.status, StatusCode::SERVICE_UNAVAILABLE, "[{n}] ADR-0158 D5: an unreadable tombstone at {tomb_of} refuses: {}", s.text);
+            assert!(
+                faulty.injected() > before,
+                "[{n}] the tombstone read of {tomb_of} never happened, so the floor ignores it (status {})",
+                s.status
+            );
+            assert_eq!(
+                s.status,
+                StatusCode::SERVICE_UNAVAILABLE,
+                "[{n}] ADR-0158 D5: an unreadable tombstone at {tomb_of} refuses: {}",
+                s.text
+            );
             assert!(s.text.contains("unavailable"), "[{n}] {}", s.text);
             faulty.heal();
         }
         let before = faulty.injected();
         faulty.fail_get_attrs(&format!("@replay-floor/{}", fx.root));
         let s = fx.sse(&fx.bob, &mx, Cur::Header(e0), "Z1").await;
-        assert_eq!(faulty.injected(), before, "[{n}] the walk stops at the marked anchor: a tombstone above it is never read");
+        assert_eq!(
+            faulty.injected(),
+            before,
+            "[{n}] the walk stops at the marked anchor: a tombstone above it is never read"
+        );
         assert_eq!(s.status, StatusCode::OK, "[{n}] {}", s.text);
     }
+}
+
+#[test]
+fn a_tombstone_cannot_event_walk_cases() {
+    crate::tests::test_support::run_isolated_async_cases!(
+        unpaused;
+        a_tombstone_that_cannot_be_written_refuses_the_delete_with_503,
+        an_unreadable_event_sequence_refuses_the_delete_of_a_marked_anchor,
+        an_unreadable_tombstone_on_the_walk_answers_503,
+    );
 }
 
 /// A tombstone is invisible and unwritable: `GET`, `PUT`, `PATCH`, `DELETE` and an event subscription on
 /// `@replay-floor/<path>` are refused (the reserved `@` namespace) and the body never shows the mark; the
 /// listing and a prefix query never name it; it does not count toward the owner's objects; a checkpoint
 /// carries it. Each assertion needs a stored tombstone first.
-#[tokio::test]
 async fn a_tombstone_is_invisible_unwritable_uncounted_and_checkpointed() {
     for b in backends() {
         let n = b.name;
@@ -1074,34 +1287,62 @@ async fn a_tombstone_is_invisible_unwritable_uncounted_and_checkpointed() {
         fx.alice = token(&owner);
         let (a, x) = (fx.p("a"), fx.p("a/x"));
         fx.must_put(&fx.alice, &a, &policy(&["owner", "sub:bob"], true)).await;
-        fx.must_put(&fx.alice, &x, r#"{"k":"v"}"#).await;
         fx.publish(&x, "V0");
         fx.delete(&fx.alice, &a).await;
-        let mark = fx.tomb(&a).unwrap_or_else(|| panic!("[{n}] precondition: deleting the marked anchor stored a tombstone"));
+        // restactd#2241: an anchor that governs a stored object cannot be deleted, so the descendant is stored only
+        // after it; the events below were published on its path while the anchor governed it.
+        fx.must_put(&fx.alice, &x, r#"{"k":"v"}"#).await;
+        let mark =
+            fx.tomb(&a).unwrap_or_else(|| panic!("[{n}] precondition: deleting the marked anchor stored a tombstone"));
         let key = format!("@replay-floor/{a}");
         for method in ["GET", "PUT", "PATCH", "DELETE"] {
             let ct = (method != "GET" && method != "DELETE").then_some("application/json");
-            let r = fx.call(method, &format!("/v1/{key}"), &fx.alice, ct, br#"{"k":"v"}"#).await;
+            let r = fx.call(method, &format!("/act/{key}"), &fx.alice, ct, br#"{"k":"v"}"#).await;
             assert_eq!(r.status, StatusCode::BAD_REQUEST, "[{n}] {method} on the reserved key: {}", r.text());
-            assert!(!r.text().contains("$replay-floor") && !r.text().contains(&mark.0), "[{n}] {method} body shows the mark: {}", r.text());
+            assert!(
+                !r.text().contains("$replay-floor") && !r.text().contains(&mark.0),
+                "[{n}] {method} body shows the mark: {}",
+                r.text()
+            );
         }
         assert_eq!(fx.tomb(&a), Some(mark.clone()), "[{n}] the refused requests changed nothing");
         let s = fx.sse(&fx.alice, &key, Cur::Fresh, "").await;
         assert_ne!(s.status, StatusCode::OK, "[{n}] an event subscription on the reserved key: {}", s.text);
-        for uri in ["/v1".to_string(), "/v1?prefix=@replay-floor/".to_string(), format!("/v1?prefix={}/", fx.root), "/v1?prefix=%40replay".to_string()] {
+        for uri in [
+            "/act".to_string(),
+            "/act?prefix=@replay-floor/".to_string(),
+            format!("/act?prefix={}/", fx.root),
+            "/act?prefix=%40replay".to_string(),
+        ] {
             let r = fx.get(&fx.alice, &uri).await;
-            assert!(!r.text().contains("replay-floor") && !r.text().contains(&mark.0), "[{n}] GET {uri} names the tombstone: {}", r.text());
+            assert!(
+                !r.text().contains("replay-floor") && !r.text().contains(&mark.0),
+                "[{n}] GET {uri} names the tombstone: {}",
+                r.text()
+            );
         }
-        let listed = fx.get(&fx.alice, &format!("/v1?prefix={}/", fx.root)).await;
-        assert!(listed.text().contains(&x), "[{n}] control: the listing shows the surviving descendant: {}", listed.text());
-        assert_eq!(fx.st.store.owner_object_count(&owner).expect("count"), 1, "[{n}] a tombstone is not one of the owner's objects (only {x} is)");
+        let listed = fx.get(&fx.alice, &format!("/act?prefix={}/", fx.root)).await;
+        assert!(
+            listed.text().contains(&x),
+            "[{n}] control: the listing shows the surviving descendant: {}",
+            listed.text()
+        );
+        assert_eq!(
+            fx.st.store.owner_object_count(&owner).expect("count"),
+            1,
+            "[{n}] a tombstone is not one of the owner's objects (only {x} is)"
+        );
         let dir = tempfile::tempdir().expect("tempdir");
         match fx.st.store.supports_checkpoint() {
             false => assert_eq!(n, "postgres", "[{n}] only PostgreSQL has no file checkpoint"),
             true => {
                 fx.st.store.checkpoint(dir.path()).expect("checkpoint");
                 let carried = match n {
-                    "fs" => crate::store::FsStore::open(dir.path().join(crate::store::STORE_SUBDIR)).expect("open the snapshot").get_attrs(&key).expect("read").contains_key(FLOOR),
+                    "fs" => crate::store::FsStore::open(dir.path().join(crate::store::STORE_SUBDIR))
+                        .expect("open the snapshot")
+                        .get_attrs(&key)
+                        .expect("read")
+                        .contains_key(FLOOR),
                     _ => std::fs::read_to_string(dir.path().join("memstore.json")).expect("dump").contains(&key),
                 };
                 assert!(carried, "[{n}] a checkpoint carries the tombstone");
@@ -1128,6 +1369,12 @@ fn no_lock(_: &str, body: &mut dyn FnMut() -> std::io::Result<()>) -> std::io::R
     body()
 }
 
+/// Removes the tombstones other tests left on a database they share, so a sweep's count is the test's own.
+fn clear_tombstones(s: &dyn Store) {
+    let none = fixed(crate::events::Retained::new(vec![]));
+    crate::replay_floor::sweep_tombstones_locked(s, &none, &no_lock).expect("clear tombstones");
+}
+
 /// A gather that always yields `r`.
 fn fixed(r: crate::events::Retained) -> impl Fn() -> std::io::Result<crate::events::Retained> {
     move || Ok(r.clone())
@@ -1144,7 +1391,8 @@ fn src(epoch: Option<&str>, events: &[(&str, u64)]) -> crate::events::RetainedSo
 
 /// The durable log record as a store holds it: the epoch and the events as JSON.
 fn put_log(s: &dyn Store, epoch: Option<&str>, events: &[(&str, u64)]) {
-    let log: Vec<Value> = events.iter().map(|(t, q)| json!({"seq": q, "topic": t, "name": "n", "data": "{}"})).collect();
+    let log: Vec<Value> =
+        events.iter().map(|(t, q)| json!({"seq": q, "topic": t, "name": "n", "data": "{}"})).collect();
     let mut a = Attrs::new();
     a.insert("log".to_string(), json!(serde_json::to_string(&log).expect("log")));
     if let Some(e) = epoch {
@@ -1158,12 +1406,12 @@ fn put_log(s: &dyn Store, epoch: Option<&str>, events: &[(&str, u64)]) {
 /// mark, one on a sibling path that shares the prefix, and one elsewhere withhold nothing. It touches no
 /// object or other `@` key, and a second run removes nothing. Exclusive on PostgreSQL: the sweep takes every
 /// tombstone in the store, other tests' included.
-#[tokio::test]
 async fn the_sweep_removes_only_tombstones_that_withhold_no_retained_event() {
     use crate::replay_floor::sweep_tombstones_locked;
     for b in crate::tests::grants_tests::backends_exclusive() {
         let n = b.name;
         let s = &b.store;
+        clear_tombstones(&**s);
         seed(&**s, "@replay-floor/sw/gone", Some("cur:10"));
         seed(&**s, "@replay-floor/sw/live", Some("cur:11"));
         seed(&**s, "@replay-floor/sw/above", Some("cur:3"));
@@ -1181,14 +1429,33 @@ async fn the_sweep_removes_only_tombstones_that_withhold_no_retained_event() {
         assert!(!kept(&**s, "@replay-floor/sw/gone"), "[{n}] nothing retained under it: removed");
         assert!(kept(&**s, "@replay-floor/sw/live"), "[{n}] an event below its mark is retained under it: kept");
         assert!(!kept(&**s, "@replay-floor/sw/above"), "[{n}] the only event under it is above its mark: removed");
-        assert!(!kept(&**s, "@replay-floor/sw/sib"), "[{n}] events only under a sibling path that shares its prefix: removed");
-        assert!(kept(&**s, "@replay-floor/sw/foreign"), "[{n}] another epoch's tombstone is kept while any event is retained under it");
+        assert!(
+            !kept(&**s, "@replay-floor/sw/sib"),
+            "[{n}] events only under a sibling path that shares its prefix: removed"
+        );
+        assert!(
+            kept(&**s, "@replay-floor/sw/foreign"),
+            "[{n}] another epoch's tombstone is kept while any event is retained under it"
+        );
         assert!(!kept(&**s, "@replay-floor/sw/foreign-none"), "[{n}] ...and removed when none is");
         assert!(kept(&**s, "@replay-floor/sw/corrupt"), "[{n}] a mark that cannot be read withholds everything");
-        assert!(kept(&**s, "@shared/sw-def") && kept(&**s, "sw/object"), "[{n}] nothing but tombstones is touched (an object's own mark included)");
+        assert!(
+            kept(&**s, "@shared/sw-def") && kept(&**s, "sw/object"),
+            "[{n}] nothing but tombstones is touched (an object's own mark included)"
+        );
         assert_eq!(removed, 4, "[{n}] the sweep reports what it removed");
-        assert_eq!(sweep_tombstones_locked(&**s, &fixed(r.clone()), &no_lock).expect("second sweep"), 0, "[{n}] idempotent");
-        for k in ["@replay-floor/sw/live", "@replay-floor/sw/foreign", "@replay-floor/sw/corrupt", "@shared/sw-def", "sw/object"] {
+        assert_eq!(
+            sweep_tombstones_locked(&**s, &fixed(r.clone()), &no_lock).expect("second sweep"),
+            0,
+            "[{n}] idempotent"
+        );
+        for k in [
+            "@replay-floor/sw/live",
+            "@replay-floor/sw/foreign",
+            "@replay-floor/sw/corrupt",
+            "@shared/sw-def",
+            "sw/object",
+        ] {
             s.delete_attrs(k).expect("cleanup");
         }
     }
@@ -1196,18 +1463,29 @@ async fn the_sweep_removes_only_tombstones_that_withhold_no_retained_event() {
 
 /// Every place a current or later boot serves events from holds an event the tombstone withholds, or none:
 /// a source of an unrecorded epoch has no comparable seqs, so it withholds whatever it holds.
-#[tokio::test]
 async fn a_tombstone_is_kept_while_any_source_holds_an_event_it_withholds() {
     use crate::replay_floor::sweep_tombstones_locked;
     for b in crate::tests::grants_tests::backends_exclusive() {
         let n = b.name;
         let s = &b.store;
         let cells: [(&str, Vec<crate::events::RetainedSource>, bool); 5] = [
-            ("a log of another epoch holds an event under the path", vec![src(Some("cur"), &[]), src(Some("elsewhere"), &[("fe/t/x", 40)])], true),
-            ("a log of the tombstone's epoch holds one below its seq", vec![src(Some("logged"), &[("fe/t/x", 7)])], true),
+            (
+                "a log of another epoch holds an event under the path",
+                vec![src(Some("cur"), &[]), src(Some("elsewhere"), &[("fe/t/x", 40)])],
+                true,
+            ),
+            (
+                "a log of the tombstone's epoch holds one below its seq",
+                vec![src(Some("logged"), &[("fe/t/x", 7)])],
+                true,
+            ),
             ("...and one above its seq", vec![src(Some("logged"), &[("fe/t/x", 8)])], false),
             ("a log of an unrecorded epoch holds one", vec![src(None, &[("fe/t", 99)])], true),
-            ("every source holds events elsewhere only", vec![src(Some("cur"), &[("fe/u", 1)]), src(Some("logged"), &[("fe/tt/x", 1)])], false),
+            (
+                "every source holds events elsewhere only",
+                vec![src(Some("cur"), &[("fe/u", 1)]), src(Some("logged"), &[("fe/tt/x", 1)])],
+                false,
+            ),
         ];
         for (what, sources, keeps) in cells {
             seed(&**s, "@replay-floor/fe/t", Some("logged:7"));
@@ -1218,14 +1496,24 @@ async fn a_tombstone_is_kept_while_any_source_holds_an_event_it_withholds() {
     }
 }
 
+#[test]
+fn a_tombstone_invisible_removes_kept_cases() {
+    crate::tests::test_support::run_isolated_async_cases!(
+        unpaused;
+        a_tombstone_is_invisible_unwritable_uncounted_and_checkpointed,
+        the_sweep_removes_only_tombstones_that_withhold_no_retained_event,
+        a_tombstone_is_kept_while_any_source_holds_an_event_it_withholds,
+    );
+}
+
 /// A delete of the path between the gathering and the removal rewrites the tombstone with a fresher mark and
 /// an event the gathered set predates; the sweep re-reads under the path's lock and keeps it.
-#[tokio::test]
 async fn the_sweep_rereads_a_tombstone_under_the_lock() {
     use crate::replay_floor::sweep_tombstones_locked;
     for b in crate::tests::grants_tests::backends_exclusive() {
         let n = b.name;
         let s = b.store.clone();
+        clear_tombstones(&*s);
         seed(&*s, "@replay-floor/rr/a", Some("cur:3"));
         let r = crate::events::Retained::new(vec![src(Some("cur"), &[])]);
         let s2 = s.clone();
@@ -1242,7 +1530,6 @@ async fn the_sweep_rereads_a_tombstone_under_the_lock() {
 
 /// The sweep reads tombstones through a paginated prefix query, never a listing of every object, and pages
 /// past one page of them. Kills: `list_objects` (the fault would fail it) and a sweep that stops at page one.
-#[tokio::test]
 async fn the_sweep_pages_through_a_prefix_query() {
     use crate::replay_floor::sweep_tombstones_locked;
     for b in crate::tests::grants_tests::backends_exclusive() {
@@ -1254,10 +1541,14 @@ async fn the_sweep_pages_through_a_prefix_query() {
         seed(&*faulty, "pg-object", Some("gone:1"));
         faulty.fail_list_objects();
         let r = crate::events::Retained::new(vec![]);
-        let removed = sweep_tombstones_locked(&*faulty, &fixed(r), &no_lock).expect("the sweep does not list every object");
+        let removed =
+            sweep_tombstones_locked(&*faulty, &fixed(r), &no_lock).expect("the sweep does not list every object");
         assert!(removed >= 450, "[{n}] removed {removed}");
         faulty.heal();
-        assert!((0..450).all(|i| !kept(&*faulty, &format!("@replay-floor/pg/{i:04}"))), "[{n}] every tombstone, past the first page, is gone");
+        assert!(
+            (0..450).all(|i| !kept(&*faulty, &format!("@replay-floor/pg/{i:04}"))),
+            "[{n}] every tombstone, past the first page, is gone"
+        );
         assert!(kept(&*faulty, "pg-object"), "[{n}] an object outside the prefix is untouched");
         faulty.delete_attrs("pg-object").expect("cleanup");
     }
@@ -1268,7 +1559,6 @@ async fn the_sweep_pages_through_a_prefix_query() {
 /// tombstone that withholds one of them stays, whatever its epoch. One with nothing under its path, or whose
 /// path only shares a prefix with an event's topic, goes. A record that cannot be read or parsed keeps every
 /// tombstone. Kills: a rule that judges only this bus's rings.
-#[tokio::test]
 async fn a_boot_without_a_log_keeps_what_the_stored_log_still_serves() {
     for b in crate::tests::grants_tests::backends_exclusive() {
         let n = b.name;
@@ -1289,23 +1579,36 @@ async fn a_boot_without_a_log_keeps_what_the_stored_log_still_serves() {
         seed_all();
         crate::replay_floor::sweep_once(&*store, &bus, &coord);
         assert!(!kept(&*store, "@replay-floor/so/own"), "[{n}] nothing retained under this boot's own tombstone");
-        assert!(kept(&*store, "@replay-floor/so/a"), "[{n}] a tombstone of another epoch stays while the log holds an event under it");
+        assert!(
+            kept(&*store, "@replay-floor/so/a"),
+            "[{n}] a tombstone of another epoch stays while the log holds an event under it"
+        );
         assert!(!kept(&*store, "@replay-floor/so/z"), "[{n}] the log's only event under so/z is above the mark");
         assert!(!kept(&*store, "@replay-floor/so/zz"), "[{n}] so/z is a sibling of so/zz, not under it");
         assert!(!kept(&*store, "@replay-floor/so/q"), "[{n}] nothing under so/q anywhere");
         assert!(kept(&*store, "@replay-floor/so/s"), "[{n}] the log's event at the mark's seq is withheld");
-        assert_eq!(store.get_attrs("@events/log").expect("read").get("epoch"), Some(&json!("logged-epoch")), "[{n}] the sweep never writes the log");
+        assert_eq!(
+            store.get_attrs("@events/log").expect("read").get("epoch"),
+            Some(&json!("logged-epoch")),
+            "[{n}] the sweep never writes the log"
+        );
         seed_all();
         faulty.fail_get_attrs("@events/log");
         crate::replay_floor::sweep_once(&*store, &bus, &coord);
         faulty.heal();
-        assert!(kept(&*store, "@replay-floor/so/q") && kept(&*store, "@replay-floor/so/own"), "[{n}] a log that cannot be read keeps every tombstone");
+        assert!(
+            kept(&*store, "@replay-floor/so/q") && kept(&*store, "@replay-floor/so/own"),
+            "[{n}] a log that cannot be read keeps every tombstone"
+        );
         seed_all();
         let mut bad = Attrs::new();
         bad.insert("log".to_string(), json!("not json"));
         store.put_attrs("@events/log", &bad).expect("corrupt record");
         crate::replay_floor::sweep_once(&*store, &bus, &coord);
-        assert!(kept(&*store, "@replay-floor/so/q") && kept(&*store, "@replay-floor/so/own"), "[{n}] a log that cannot be parsed keeps every tombstone");
+        assert!(
+            kept(&*store, "@replay-floor/so/q") && kept(&*store, "@replay-floor/so/own"),
+            "[{n}] a log that cannot be parsed keeps every tombstone"
+        );
         for k in ["own", "a", "z", "zz", "q", "s"] {
             store.delete_attrs(&format!("@replay-floor/so/{k}")).expect("cleanup");
         }
@@ -1313,10 +1616,19 @@ async fn a_boot_without_a_log_keeps_what_the_stored_log_still_serves() {
     }
 }
 
+#[test]
+fn the_sweep_rereads_pages_cases() {
+    crate::tests::test_support::run_isolated_async_cases!(
+        unpaused;
+        the_sweep_rereads_a_tombstone_under_the_lock,
+        the_sweep_pages_through_a_prefix_query,
+        a_boot_without_a_log_keeps_what_the_stored_log_still_serves,
+    );
+}
+
 /// With events off nothing publishes, so nothing is retained under any path and a create, delete cycle's
 /// tombstone goes at the next sweep; the store does not grow with the cycles. The bus here is one that has
 /// published nothing, as a host serving with `RESTACT_DISABLE_EVENTS` has.
-#[tokio::test]
 async fn with_events_off_a_delete_cycle_leaves_no_tombstone_after_a_sweep() {
     for b in crate::tests::grants_tests::backends_exclusive() {
         let n = b.name;
@@ -1328,14 +1640,16 @@ async fn with_events_off_a_delete_cycle_leaves_no_tombstone_after_a_sweep() {
             seed(&*store, &format!("@replay-floor/off/{i}"), Some(&format!("{epoch}:0")));
         }
         crate::replay_floor::sweep_once(&*store, &bus, &coord);
-        assert!((0..60).all(|i| !kept(&*store, &format!("@replay-floor/off/{i}"))), "[{n}] no tombstone survives a sweep with no event retained");
+        assert!(
+            (0..60).all(|i| !kept(&*store, &format!("@replay-floor/off/{i}"))),
+            "[{n}] no tombstone survives a sweep with no event retained"
+        );
     }
 }
 
 /// Through the data plane, then a sweep on the bus the writes used: the deleted anchor's tombstone stays
 /// while the ring holds its subtree's events, and a childless anchor's stays while its own `onDelete` is
 /// retained. Kills: a sweep that removes by age alone.
-#[tokio::test]
 async fn a_deleted_anchor_keeps_its_tombstone_while_its_events_are_retained() {
     for b in crate::tests::grants_tests::backends_exclusive() {
         let n = b.name;
@@ -1343,9 +1657,11 @@ async fn a_deleted_anchor_keeps_its_tombstone_while_its_events_are_retained() {
         let coord = crate::coordinator::InProcessCoordinator::new(fx.st.store.clone()).expect("coordinator");
         let (a, x, q) = (fx.p("a"), fx.p("a/x"), fx.p("q"));
         fx.must_put(&fx.alice, &a, &policy(&["owner", "sub:bob"], true)).await;
-        fx.must_put(&fx.alice, &x, r#"{"k":"v"}"#).await;
         fx.publish(&x, "T0");
         fx.delete(&fx.alice, &a).await;
+        // restactd#2241: an anchor that governs a stored object cannot be deleted, so the descendant is stored only
+        // after it; the events below were published on its path while the anchor governed it.
+        fx.must_put(&fx.alice, &x, r#"{"k":"v"}"#).await;
         fx.must_put(&fx.alice, &q, &policy(&["owner", "sub:bob"], true)).await;
         fx.delete(&fx.alice, &q).await;
         assert!(fx.tomb(&a).is_some() && fx.tomb(&q).is_some(), "[{n}] both deletes left a tombstone");
@@ -1360,7 +1676,6 @@ async fn a_deleted_anchor_keeps_its_tombstone_while_its_events_are_retained() {
 /// A tombstone written just before the sweep reads a page withholds events published before it, and the page is
 /// judged against a set gathered after that read. The deletion lands inside the second page's query (the first
 /// query is the sweep's probe). Kills: a sweep that gathers once, and one that gathers before the page's query.
-#[tokio::test]
 async fn a_tombstone_written_while_the_sweep_pages_is_kept() {
     for b in crate::tests::grants_tests::backends_exclusive() {
         let n = b.name;
@@ -1382,8 +1697,24 @@ async fn a_tombstone_written_while_the_sweep_pages_is_kept() {
         );
         let coord = crate::coordinator::InProcessCoordinator::new(store.clone()).expect("coordinator");
         crate::replay_floor::sweep_once(&*store, &bus, &coord);
-        assert!(kept(&*store, "@replay-floor/zz/a"), "[{n}] the event under zz/a is still retained and its mark covers it");
-        assert!((0..250).all(|i| !kept(&*store, &format!("@replay-floor/aa/{i:04}"))), "[{n}] the removable tombstones went");
+        assert!(
+            kept(&*store, "@replay-floor/zz/a"),
+            "[{n}] the event under zz/a is still retained and its mark covers it"
+        );
+        assert!(
+            (0..250).all(|i| !kept(&*store, &format!("@replay-floor/aa/{i:04}"))),
+            "[{n}] the removable tombstones went"
+        );
         store.delete_attrs("@replay-floor/zz/a").expect("cleanup");
     }
+}
+
+#[test]
+fn with_events_delete_anchor_written_cases() {
+    crate::tests::test_support::run_isolated_async_cases!(
+        unpaused;
+        with_events_off_a_delete_cycle_leaves_no_tombstone_after_a_sweep,
+        a_deleted_anchor_keeps_its_tombstone_while_its_events_are_retained,
+        a_tombstone_written_while_the_sweep_pages_is_kept,
+    );
 }

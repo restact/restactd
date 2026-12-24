@@ -1,6 +1,6 @@
 ---
 name: restact-http-basics
-description: Interact with any live REST:ACT (restact) server over HTTP. Use whenever the user gives a REST:ACT server URL or mentions restact, /.well-known/restact discovery, invoking verbs (GET /v1/obj:fn, POST /v1/obj:action), applications built on a REST:ACT host, or debugging restact_code problem+json errors. Covers discovery-first workflow, addressing grammar, invocation, and error triage; the entry point for the other restact-client skills.
+description: Interact with any live REST:ACT (restact) server over HTTP. Use whenever the user gives a REST:ACT server URL or mentions restact, /.well-known/restact discovery, invoking verbs (GET /act/obj:fn, POST /act/obj:action), applications built on a REST:ACT host, or debugging restact_code problem+json errors. Covers discovery-first workflow, addressing grammar, invocation, and error triage; the entry point for the other restact-client skills.
 ---
 
 # REST:ACT over HTTP — the basics
@@ -8,7 +8,7 @@ description: Interact with any live REST:ACT (restact) server over HTTP. Use whe
 > **Prefer the bundled MCP tools when available.** This plugin ships the
 > `restact` MCP server (the `restact mcp` bridge, launched via `.mcp.json`) —
 > if `mcp__restact__*` tools are present, call them directly instead of curl
-> (`tools/call` maps to `GET`/`POST /v1/<obj>:<verb>`, with schemas enriched
+> (`tools/call` maps to `GET`/`POST /act/<obj>:<verb>`, with schemas enriched
 > from the server's `GET /openapi.json`); its built-in `list_objects`/
 > `get_object`/`put_object`/`delete_object` tools cover the data plane too, so
 > curl is only ever the fallback for whatever neither the spec nor a tool can
@@ -22,7 +22,7 @@ description: Interact with any live REST:ACT (restact) server over HTTP. Use whe
 
 > **The URL you are given is a base URL.** It may carry a path, such as
 > `https://h.example/restact`. Append every path to it as text
-> (`<base>/v1/...`, `<base>/.well-known/restact`); never resolve a path as a
+> (`<base>/act/...`, `<base>/.well-known/restact`); never resolve a path as a
 > reference, which drops the prefix. Follow `Location`, `service.openapi` and
 > any other URI reference by resolving it against the URL of the request that
 > returned it. Never try the origin's root. Object paths and routes (a
@@ -33,8 +33,8 @@ description: Interact with any live REST:ACT (restact) server over HTTP. Use whe
 > read it right after discovery, before reaching for curl to guess at a
 > request/response shape. Use curl only for what neither document answers.
 
-REST:ACT extends REST: an object (`/v1/<obj>`) holds data (the noun), and
-**verbs** (`/v1/<obj>:<verb>`) are sandboxed programs deployed onto it. A
+REST:ACT extends REST: an object (`/act/<obj>`) holds data (the noun), and
+**verbs** (`/act/<obj>:<verb>`) are sandboxed programs deployed onto it. A
 **function** is pure → invoked with `GET` (safe, cacheable). An **action** has
 side effects → invoked with `POST`. The host enforces the method (`405` on a
 mismatch).
@@ -51,7 +51,7 @@ it carries no request/response schemas. Once you have it:
    discovery does.
 3. If the operator configured a base document (`RESTACT_OPENAPI_SPEC`,
    ADR-0055), the document ALSO documents the bare-object **data plane** —
-   real per-property schemas for `GET`/`PUT`/`DELETE /v1/<obj>` — instead of
+   real per-property schemas for `GET`/`PUT`/`DELETE /act/<obj>` — instead of
    the generator's permissive placeholder. A host with no base configured just
    has no data-plane paths there; that's not a bug.
 
@@ -62,8 +62,12 @@ neither document answers.
 > line. Point it at a server with `--url <base-url>` or `RESTACT_URL`, and give
 > it a token in `RESTACT_TOKEN` (never on the command line). If `restact` is not
 > on `PATH`, install it with
-> `cargo install --locked --git https://github.com/stackumi/restactd restact`.
+> `cargo install --locked --rev efeb6a871acc9c0c8c0b7218d3e29370553ae6bf --git https://github.com/restact/restactd restact`.
 > The plugin's MCP bootstrap caches the same build under `~/.cache/restact/restact/`.
+
+> An agent should run on a grant context, not a stored full token. The user creates the grant in their own
+> terminal (`restact grant create AGENT`, read-only unless `--write`); the agent never runs `restact grant`
+> commands, and works through the bridge's tools (see `restact-auth-tokens`).
 
 > A token over plain `http://` to a non-loopback host is refused. Use https, or
 > `restact context add NAME --url http://… --allow-plaintext`,
@@ -94,9 +98,10 @@ taken from discovery, input placement, problem+json decoding). A function is a
 `GET`, an action a `POST`; `--get` / `--post` override that:
 
 ```sh
-restact call docs:wordCount --query input='some text'      # function (GET)
-restact call demo:run --input 'echo hi'                    # action (POST); demo:run exists only on a host started with RESTACT_EXAMPLES=1
+restact call docs:wordCount --input 'some text'            # function (GET): --input is the ?input= query; --input-file FILE or - sends the GET body
+restact call demo:run --input 'echo hi'                    # action (POST); demo:run exists only on a host whose RESTACT_SEED_DIRS names examples/
 restact call notes:publish --idempotency-key k1            # retry-safe
+restact call ws/1:summarize --write-scope ws/1             # bound every write of the call to ws/1 (or --write-scope-none)
 restact call docs:render --accept text/html -o out.html    # pick the Accept type, save the body
 restact call hooks:recv --input x --header x-event-type=push  # only headers the verb declares
 ```
@@ -104,9 +109,9 @@ restact call hooks:recv --input x --header x-event-type=push  # only headers the
 Raw curl equivalents (when you need something `restact call` doesn't cover):
 
 ```sh
-curl -gsS -X GET  --data-binary 'input' "$BASE/v1/docs:wordCount"    # body input
-curl -gsS 'http://host/v1/docs:wordCount?input=urlencoded%20input'   # query input
-curl -gsS -X POST --data-binary 'input' "$BASE/v1/demo:run" \
+curl -gsS -X GET  --data-binary 'input' "$BASE/act/docs:wordCount"    # body input
+curl -gsS 'http://host/act/docs:wordCount?input=urlencoded%20input'   # query input
+curl -gsS -X POST --data-binary 'input' "$BASE/act/demo:run" \
      -H "Authorization: Bearer $TOKEN"
 ```
 
@@ -136,7 +141,7 @@ schedules): `references/http-cheatsheet.md`.
 | `405` | wrong method for the verb kind (or POST/DELETE on a plain data object) |
 | `415` on upload | no runner for that language — check `acceptedSourceLanguages` |
 | `422 invalid-source` | your JS/Python didn't parse — `detail` names the line |
-| `409` on deploy | strict object binding — `PUT /v1/<obj>` first, then deploy |
+| `409` on deploy | strict object binding — `PUT /act/<obj>` first, then deploy |
 | curl error about `{}` | you forgot `-g` |
 
 ## Sanity-checking a server

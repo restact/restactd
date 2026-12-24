@@ -25,8 +25,14 @@ const LARGE: usize = 2000;
 
 fn record(route: &str, sha: &str) -> DeploymentRecord {
     DeploymentRecord {
+        call_owners: Default::default(),
+        code_written_by: None,
+        code_full_authority: false,
+        code_written_delegated: false,
+        declarations_written_by: None,
+        props_written_by: None,
         route: route.to_string(),
-        kind: "action".to_string(),
+        kind: crate::wasm_exec::VerbKind::Action,
         sha256: sha.to_string(),
         fuel: 1,
         memory_bytes: 2,
@@ -44,6 +50,7 @@ fn record(route: &str, sha: &str) -> DeploymentRecord {
         granted_data: false,
         granted_event: false,
         granted_llm: false,
+        grants_held: None,
         http: None,
         produces: None,
         description: None,
@@ -77,7 +84,8 @@ fn seeded(n: usize) -> Arc<dyn Store> {
 
 fn build(store: &Arc<dyn Store>, role: StoreRole) -> WasmtimeExecutor {
     let coordinator: Arc<dyn Coordinator> = Arc::new(InProcessCoordinator::new(store.clone()).expect("coordinator"));
-    WasmtimeExecutor::with_backends(store.clone(), coordinator, Arc::new(crate::quota::Quotas::from_env()), role).expect("executor")
+    WasmtimeExecutor::with_backends(store.clone(), coordinator, Arc::new(crate::quota::Quotas::from_env()), role)
+        .expect("executor")
 }
 
 /// Comparisons a restore of `n` records made, beyond what an empty store's restore makes.
@@ -136,10 +144,11 @@ fn a_restore_lists_sorted_and_resolves_literal_over_wildcard_in_both_roles() {
     let store = seeded(0);
     let sha = sha256_hex(&COMPONENT);
     store.put_blob(&sha, &COMPONENT).unwrap();
-    let mut routes: Vec<String> = ["zz:run", "items/{id}:run", "items/7:run", "items:run", "items/{id}/sub/{id}:run", ":root"]
-        .iter()
-        .map(|r| r.to_string())
-        .collect();
+    let mut routes: Vec<String> =
+        ["zz:run", "items/{id}:run", "items/7:run", "items:run", "items/{id}/sub/{id}:run", ":root"]
+            .iter()
+            .map(|r| r.to_string())
+            .collect();
     for i in 0..60 {
         routes.push(format!("bulk/b{i:03}:run"));
     }

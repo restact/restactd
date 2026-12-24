@@ -6,12 +6,12 @@ write a single file defining the entry point:
 ```js
 function invoke(input) {
   // ... your logic ...
-  return "some text or an object";
+  return "some text or an object";  // text needs produces=text/plain; an object is JSON
 }
 ```
 
 `invoke(input)` is the ONLY thing the host looks for: `input` is the request's UTF-8
-string body (see "Input delivery" above); a common idiom is to parse it as JSON up
+string body, `""` when there is none, ill-formed bytes as U+FFFD (see "Input delivery" above); a common idiom is to parse it as JSON up
 front:
 
 ```js
@@ -29,15 +29,18 @@ way (declared `calls`, property ACLs, grants, policy) regardless of language:
 
 | Global | What it does |
 |---|---|
-| `log(msg)` / `console.log(msg)` | structured logging |
+| `log(...)` / `console.log(...)`, `console.info`/`debug`/`warn`/`error` | structured logging at the method's level; any number of values of any type, joined with a space (an object as its JSON, an `Error` with its stack); a value that cannot be formatted (a cycle, a BigInt inside an object, a throwing `toJSON`) throws and writes nothing |
 | `compose(verb, input?)` | call another verb by route; returns its output string; throws on a compose error (the callee must be in this verb's declared `calls`); only the code `verb-not-deployed` means nothing is deployed there, any other code is a refusal |
 | `publish(topic, name, data?)` | publish an event; `data` is empty or a JSON object with no top-level `$` member, the name is not `onCreate`/`onChange`/`onDelete`/`gap`, and the host adds `$publisher` (this verb's route); the topic is at most 1024 bytes (`invalid-input`), and event data over 64 KiB stamped, or an invocation's published total over 4 MiB, is `413 payload-too-large` |
 | `obj.get(name)` | read a property of `this` object; `undefined` if absent OR read-denied — the two cases are indistinguishable, by design (no oracle) |
-| `obj.set(name, value)` | write a property of `this`; buffered until the call commits (not visible via `obj.get`/`obj.shape` until then); throws at the call for a write-ACL denial or a `final` property, and for a refused creation (the anchor's write policy, the governed-creation gate, a secrets-mount or connector path); on an existing object the caller may not read it throws what an absent object would: the creation refusal, else `not-found` |
+| `obj.set(name, value)` | write a property of `this`; buffered until the call succeeds (`obj.get` sees it at once; `obj.shape` and `obj.query` do not until it commits); throws at the call for a write-ACL denial or a `final` property, and for a refused creation (the anchor's write policy, the governed-creation gate, a secrets-mount or connector path); on an existing object the caller may not read it throws what an absent object would: the creation refusal, else `not-found` |
 | `obj.getAt(path, name)` | read a property of ANOTHER object at `path` (ACL-gated as the caller) |
-| `obj.setAt(path, name, value)` | write a property of another object at `path`; unlike `obj.set`, this commits IMMEDIATELY, not buffered |
-| `obj.remove(name)` | remove a property of the bound object (buffered like `obj.set`); removing an unset property succeeds; throws `property-final` for a set `final` property |
-| `obj.removeAt(path, name)` | remove a property of another object at `path`; commits IMMEDIATELY like `obj.setAt`; throws `not-found` when no object is stored there |
+| `obj.setAt(path, name, value)` | write a property of another object at `path`; unlike `obj.set`, this commits at the call (held until success under `atomic-invocation` and in an HTTP verb) |
+| `obj.remove(name)` | remove a property of the bound object (buffered like `obj.set`); removing an unset property succeeds; throws `property-final` for a set `final` property, and `object-too-large` past 1,024 distinct names (or 1 MiB of names) held for one object in a call |
+| `obj.removeAt(path, name)` | remove a property of another object at `path`; commits at the call like `obj.setAt` (held until success under `atomic-invocation` and in an HTTP verb); throws `not-found` when no object is stored there |
+| `obj.delete()` | delete `this` object (feature `object-delete`, as a data-plane DELETE by the runs-as principal); takes no arguments; buffered like `obj.set`; under strict binding refused `object-binding` when a verb is anchored at the object; later writes to it throw `conflict` |
+| `obj.deleteAt(path)` | delete another object; commits at the call like `obj.setAt` (held until success under `atomic-invocation` and in an HTTP verb); throws `not-found` when none is stored |
+| `obj.removeBytes()` / `obj.removeBytesAt(path)` | remove the binary value of `this` / another object, nothing else; succeeds where there is none |
 | `obj.shape()` | `{properties, children, verbs}` of `this` object, reflecting only committed state |
 | `obj.shapeAt(path)` | same shape summary for another object at `path` |
 | `obj.setSubject(name)` / `obj.setSubjectAt(path, name)` | store the caller's REAL subject in a property of `this` / another object (a `set` of it, same checks); feature `object-set-subject`; refused for an anonymous caller and, on a pairwise host, unless the verb's owner started the work (directly or through a `runs_as=owner` verb, with each verb below it owned by the same principal; a verb of yours called from someone else's verb is not exempt) or the caller's own (not delegated) token carries the `identity:disclose` scope. An older runner lacks these |
@@ -47,6 +50,10 @@ way (declared `calls`, property ACLs, grants, policy) regardless of language:
 | `caller.roles()` / `caller.scopes()` / `caller.groups()` | string arrays (may be empty) |
 | `caller.claim(name)` | a single scalar claim value, or `null`; `null` unless the operator lists the name or discloses |
 | `caller.actor()` | feature `identity-actor`: the string `"delegated"` when a delegated token bounds this frame (the actor's id on a host that discloses real identities), else `null` |
+
+**Web platform subset (JavaScript only).** Pure computation, no grant, no host import: `TextEncoder`/`TextDecoder` (UTF-8 only; other labels throw `RangeError`), `crypto.getRandomValues` and `crypto.randomUUID` (host secure random; **no `crypto.subtle`**), `structuredClone` (no `transfer`, no `SharedArrayBuffer`; functions, symbols and proxies throw `DataCloneError`), `URL` and `URLSearchParams` (non-ASCII host names throw `TypeError`, use `xn--`; very long input is refused), `self`, `navigator.userAgent` (`"restactd"`) and `reportError`. Feature-detect with `typeof X === "function"`: a verb deployed before the runner gained a name keeps its old runner until you redeploy it, and a missing name is a `ReferenceError` (`422`). Random draws and clocks make a function's answer vary between calls.
+
+**Not available:** `fetch`, `Request`/`Response`/`Headers`, `XMLHttpRequest`, `WebSocket`, `Worker`, `setTimeout`/`setInterval`/`setImmediate` (no event loop), `EventTarget`/`Event`, `AbortController`, `Blob`/`File`/`FormData`, streams, `Intl`, `Temporal`, `Buffer`, `process`, `WebAssembly`, `localStorage`/`indexedDB`, `performance.mark`/`measure`, and the `console` methods beyond `log`/`info`/`debug`/`warn`/`error`. Use `Uint8Array`, `TextEncoder`, `atob` and `globalThis` where a library wants `Buffer` or `global`. Reasons: the repository guide docs/guides/javascript.md.
 
 ### Gotchas
 
@@ -62,16 +69,19 @@ way (declared `calls`, property ACLs, grants, policy) regardless of language:
   itself, not the stripped suffix).
 - **`obj.get`/`obj.getAt` can't distinguish "absent" from "read-denied".** Both return
   `undefined`. Don't use a missing value as an authorization oracle.
-- **`obj.set` is buffered; `obj.setAt` commits immediately.** A property you `obj.set`
-  on `this` isn't visible to `obj.get`/`obj.shape` (yours or anyone else's, in the same
-  call) until the whole invocation commits. A property you `obj.setAt` on another
-  object writes through right away.
-- **`obj.shape`/`obj.shapeAt` reflect committed state only** — they never see your own
-  in-flight buffered `obj.set` writes from this same call.
+- **`obj.set` is buffered; `obj.setAt` commits at the call.** `obj.get` sees what you
+  `obj.set` on `this` in the same call; other requests see it once the call succeeds.
+  `obj.remove`, `obj.delete` and `obj.removeBytes` are held the same way. `obj.setAt`,
+  `obj.removeAt`, `obj.deleteAt` and `obj.removeBytesAt` on another object write through
+  right away, unless the host runs `atomic-invocation` or the verb is an HTTP verb, which
+  hold them until success.
+- **`obj.shape`/`obj.shapeAt`/`obj.query` reflect committed state only.** They never see a
+  write this call still holds: a `query` row matches, orders and reads as stored, and an
+  object the write would create has no row, and one whose delete is still held keeps its row. Read your own write back with `obj.get`/`obj.getAt`.
 
 ### Examples
 
-**Hello (string echo):**
+**Hello (string echo; deploy with `produces: "text/plain"`, since a verb deployed without `produces` defaults to `application/json` and a bare string is not JSON):**
 
 ```js
 function invoke(input) {

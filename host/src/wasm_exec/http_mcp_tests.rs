@@ -1,11 +1,11 @@
-//! The host's MCP facet for HTTP-shaped verbs (ADR-0161 D15): `invoke_verb` of an HTTP verb answers
+//! The host's MCP facet for HTTP-shaped verbs (ADR-0161 D15): `call_action` or `call_function` of an HTTP verb answers
 //! with the verb's own response as the tool result, `_meta["restact/http-response"]` carries its status,
 //! and a status of 400 or more is a tool error that opens with the draft's sentence.
 //!
 //! The verb is `examples/http-probe`, installed into the registry and the pre-instantiation cache as
 //! `http_edge_tests` does (its ops ride in the tool's `input`). Every cell drives `POST /mcp` through the
 //! real router, the way a client does. The process-isolation leg is not here: the facet harness is
-//! in-process only, and `scripts/http-verb-edge-test.sh` owns the worker legs.
+//! in-process only, and `scripts/http-verbs-test.sh` owns the worker legs.
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use super::http_probe::probe_bytes;
@@ -38,56 +38,66 @@ fn host_with_probes(routes: &[(&str, &str)]) -> Arc<AppState> {
 fn host_with_probes_as(routes: &[(&str, &str)], http: bool) -> Arc<AppState> {
     let store: Arc<dyn crate::store::Store> = Arc::new(crate::store::MemStore::new());
     let exec = WasmtimeExecutor::new(store.clone()).expect("executor");
-    let (component, _census) = crate::compile_cache::load_component(None, &exec.ctx.engine, &probe_bytes()).expect("the probe is a component");
+    let (component, _census) =
+        crate::compile_cache::load_component(None, &exec.ctx.engine, &probe_bytes()).expect("the probe is a component");
     let ip = exec.ctx.linker.instantiate_pre(&component).expect("the host defines every import the probe uses");
-    let pre: VerbPre = Arc::new(PluginObjectComposeEventLlmHttpHandlerPre::new(ip).expect("the probe implements the verb world"));
+    let pre: VerbPre =
+        Arc::new(PluginObjectComposeEventLlmHttpHandlerPre::new(ip).expect("the probe implements the verb world"));
     exec.ctx.pre_cache.lock_safe().insert(SHA, pre, 0, &super::pre_cache::Key::Host);
     for (route, kind) in routes {
-    let (object, verb) = route.split_once(':').expect("object:verb");
-    exec.ctx.registry.insert(
-        object,
-        verb,
-        DeployedVerb {
-            sha256: SHA.to_string(),
-            kind: if *kind == "action" { VerbKind::Action } else { VerbKind::Function },
-            limits: Limits::default(),
-            imports: [
-                "rest-act:plugin/request@0.1.0",
-                "rest-act:plugin/response@0.1.0",
-                "rest-act:plugin/object@0.1.0",
-                "rest-act:plugin/compose@0.1.0",
-            ]
-            .iter()
-            .map(|s| s.to_string())
-            .collect(),
-            allowed_calls: Default::default(),
-            action_calls: Default::default(),
-            policy: Policy::default_for("alice"),
-            granted_compose: true,
-            granted_data: true,
-            granted_event: false,
-            granted_llm: false,
-            source_media_type: "application/wasm".into(),
-            source_sha256: None,
-            produces: if http { None } else { Some("application/json".to_string()) },
-            description: None,
-            requires: Vec::new(),
-            http: http.then(|| HttpDecl {
-                request_headers: vec!["accept".to_string()],
-                produces: ["application/json", "text/plain", "image/png", "audio/mpeg", "application/octet-stream"].map(String::from).to_vec(),
-                redirects: Redirects::SameOrigin,
-                verify: None,
-            }),
-            schemas: Default::default(),
-            data_properties: vec![],
-            runs_as_owner: false,
-            invoker_grant: false,
-            elevated: None,
-            paused: false,
-            code_fault: None,
-            native: None,
-        },
-    );
+        let (object, verb) = route.split_once(':').expect("object:verb");
+        exec.ctx.registry.insert(
+            object,
+            verb,
+            DeployedVerb {
+                call_owners: Default::default(),
+                declared: Default::default(),
+                owner_authored: false,
+                code_writer: crate::registry::CodeWriter::NotOwner,
+                sha256: SHA.to_string(),
+                kind: if *kind == "action" { VerbKind::Action } else { VerbKind::Function },
+                limits: Limits::default(),
+                imports: [
+                    "rest-act:plugin/request@0.1.0",
+                    "rest-act:plugin/response@0.1.0",
+                    "rest-act:plugin/object@0.1.0",
+                    "rest-act:plugin/compose@0.1.0",
+                ]
+                .iter()
+                .map(|s| s.to_string())
+                .collect(),
+                allowed_calls: Default::default(),
+                action_calls: Default::default(),
+                policy: Policy::default_for("alice"),
+                granted_compose: true,
+                granted_data: true,
+                granted_event: false,
+                granted_llm: false,
+                source_media_type: "application/wasm".into(),
+                source_sha256: None,
+                produces: if http { None } else { Some("application/json".to_string()) },
+                description: None,
+                requires: Vec::new(),
+                http: http.then(|| HttpDecl {
+                    request_query: Vec::new(),
+                    request_query_any: false,
+                    request_headers: vec!["accept".to_string()],
+                    produces: ["application/json", "text/plain", "image/png", "audio/mpeg", "application/octet-stream"]
+                        .map(String::from)
+                        .to_vec(),
+                    redirects: Redirects::SameOrigin,
+                    verify: None,
+                }),
+                schemas: Default::default(),
+                data_properties: vec![],
+                runs_as_owner: false,
+                invoker_grant: false,
+                elevated: None,
+                paused: false,
+                code_fault: None,
+                native: None,
+            },
+        );
     }
     let exec = Arc::new(exec);
     let st = crate::tests::http_tests::mk_state(exec, Some(SECRET.to_vec()), Default::default());
@@ -100,14 +110,14 @@ fn host_with_probes_as(routes: &[(&str, &str)], http: bool) -> Arc<AppState> {
     st
 }
 
-/// `tools/call invoke_verb` as alice, over `POST /mcp` with the headers a Streamable HTTP client sends.
+/// `tools/call` of `tool` as alice, over `POST /mcp` with the headers a Streamable HTTP client sends.
 /// `ops` is the probe's script, sent as the tool's `input`.
-async fn invoke_verb(st: &Arc<AppState>, route: &str, ops: &[Value]) -> Value {
+async fn facet(st: &Arc<AppState>, tool: &str, route: &str, ops: &[Value]) -> Value {
     let body = json!({
         "jsonrpc": "2.0",
         "id": 1,
         "method": "tools/call",
-        "params": {"name": "invoke_verb", "arguments": {"route": route, "input": ops}}
+        "params": {"name": tool, "arguments": {"route": route, "input": ops}}
     });
     let req = Request::builder()
         .method("POST")
@@ -122,7 +132,8 @@ async fn invoke_verb(st: &Arc<AppState>, route: &str, ops: &[Value]) -> Value {
     let resp = crate::build_router(st.clone(), Vec::new()).oneshot(req).await.expect("response");
     assert_eq!(resp.status(), StatusCode::OK);
     let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX).await.expect("body");
-    let v: Value = serde_json::from_slice(&bytes).unwrap_or_else(|e| panic!("a JSON-RPC answer: {e}: {}", String::from_utf8_lossy(&bytes)));
+    let v: Value = serde_json::from_slice(&bytes)
+        .unwrap_or_else(|e| panic!("a JSON-RPC answer: {e}: {}", String::from_utf8_lossy(&bytes)));
     assert!(v.get("error").is_none(), "a tool result, not a protocol error: {v}");
     v["result"].clone()
 }
@@ -145,11 +156,29 @@ fn text_of(result: &Value, i: usize) -> &str {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn an_http_verb_called_by_the_wrong_tool_is_405_and_does_not_run() {
+    let base = uniq("t2232");
+    let (act, func) = (format!("{base}/m:act"), format!("{base}/m:fun"));
+    let st = host_with_probes(&[(&act, "action"), (&func, "function")]);
+    // Had the probe run, it would answer 418.
+    let ops = [op_status(418)];
+    for (tool, route, other) in [("call_function", &act, "call_action"), ("call_action", &func, "call_function")] {
+        let r = facet(&st, tool, route, &ops).await;
+        assert_eq!(r["isError"], true, "{r}");
+        assert_eq!(r["structuredContent"]["status"], 405, "{tool}: {r}");
+        assert_eq!(r["structuredContent"]["restact_code"], "method-not-allowed", "{tool}: {r}");
+        assert!(r["structuredContent"]["detail"].as_str().is_some_and(|d| d.contains(other)), "{tool}: {r}");
+        assert!(r["_meta"].get("restact/http-response").is_none(), "the verb answered nothing: {r}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn a_201_json_answer_is_the_envelope_with_its_location_and_http_response_meta() {
     let route = format!("{}/m:make", uniq("t10"));
     let st = host_with_probe(&route, "action");
-    let r = invoke_verb(
+    let r = facet(
         &st,
+        "call_action",
         &route,
         &[op_status(201), op_header("Location", "/things/7"), op_ctype("application/json"), op_body(r#"{"id":7}"#)],
     )
@@ -170,7 +199,7 @@ async fn a_201_json_answer_is_the_envelope_with_its_location_and_http_response_m
 async fn a_200_json_answer_is_the_envelope_not_the_bare_body() {
     let route = format!("{}/m:ok", uniq("t10"));
     let st = host_with_probe(&route, "action");
-    let r = invoke_verb(&st, &route, &[op_ctype("application/json"), op_body(r#"{"id":7}"#)]).await;
+    let r = facet(&st, "call_action", &route, &[op_ctype("application/json"), op_body(r#"{"id":7}"#)]).await;
     assert_eq!(r["isError"], false, "{r}");
     assert_eq!(r["structuredContent"], json!({"status": 200, "body": {"id": 7}}), "{r}");
     assert!(text_of(&r, 0).starts_with("the verb answered 200"), "{r}");
@@ -182,7 +211,7 @@ async fn a_200_json_answer_is_the_envelope_not_the_bare_body() {
 async fn a_text_answer_carries_its_body_as_a_string_in_the_envelope() {
     let route = format!("{}/m:txt", uniq("t10"));
     let st = host_with_probe(&route, "action");
-    let r = invoke_verb(&st, &route, &[op_ctype("text/plain"), op_body("hello")]).await;
+    let r = facet(&st, "call_action", &route, &[op_ctype("text/plain"), op_body("hello")]).await;
     assert_eq!(r["isError"], false, "{r}");
     assert_eq!(r["structuredContent"], json!({"status": 200, "body": "hello"}), "{r}");
     assert_eq!(text_of(&r, 1), "hello", "{r}");
@@ -192,7 +221,13 @@ async fn a_text_answer_carries_its_body_as_a_string_in_the_envelope() {
 async fn a_409_answer_is_a_tool_error_with_the_envelope_and_the_lead_sentence() {
     let route = format!("{}/m:clash", uniq("t10"));
     let st = host_with_probe(&route, "action");
-    let r = invoke_verb(&st, &route, &[op_status(409), op_ctype("application/json"), op_body(r#"{"restact_code":"conflict"}"#)]).await;
+    let r = facet(
+        &st,
+        "call_action",
+        &route,
+        &[op_status(409), op_ctype("application/json"), op_body(r#"{"restact_code":"conflict"}"#)],
+    )
+    .await;
     assert_eq!(r["isError"], true, "{r}");
     assert_eq!(text_of(&r, 0), LEAD_409, "{r}");
     assert_eq!(text_of(&r, 1), r#"{"restact_code":"conflict"}"#, "the verb's body follows as text: {r}");
@@ -209,7 +244,8 @@ async fn a_409_answer_is_a_tool_error_with_the_envelope_and_the_lead_sentence() 
 async fn a_plain_text_409_leads_with_the_same_sentence() {
     let route = format!("{}/m:clash", uniq("t10"));
     let st = host_with_probe(&route, "action");
-    let r = invoke_verb(&st, &route, &[op_status(409), op_ctype("text/plain"), op_body("already there")]).await;
+    let r =
+        facet(&st, "call_action", &route, &[op_status(409), op_ctype("text/plain"), op_body("already there")]).await;
     assert_eq!(r["isError"], true, "{r}");
     assert_eq!(text_of(&r, 0), LEAD_409, "{r}");
     assert_eq!(text_of(&r, 1), "already there", "{r}");
@@ -222,8 +258,9 @@ async fn a_plain_text_409_leads_with_the_same_sentence() {
 async fn a_verb_reading_accept_through_the_facet_sees_none_of_the_mcp_requests() {
     let route = format!("{}/m:peek", uniq("t10"));
     let st = host_with_probe(&route, "action");
-    let r = invoke_verb(
+    let r = facet(
         &st,
+        "call_action",
         &route,
         &[op_ctype("text/plain"), op_body("accept=["), json!({"op": "header", "name": "accept"}), op_body("]")],
     )
@@ -231,7 +268,10 @@ async fn a_verb_reading_accept_through_the_facet_sees_none_of_the_mcp_requests()
     assert_eq!(r["isError"], false, "{r}");
     let t = r["structuredContent"]["body"].as_str().unwrap_or_else(|| panic!("a text body in the envelope: {r}"));
     assert!(t.starts_with("accept=["), "the verb ran and answered: {r}");
-    assert!(!t.contains("event-stream") && !t.contains("application/json"), "the MCP request's Accept reached the verb: {t}");
+    assert!(
+        !t.contains("event-stream") && !t.contains("application/json"),
+        "the MCP request's Accept reached the verb: {t}"
+    );
 }
 
 /// The control for the cell above: the same verb called over plain HTTP, sent an `Accept`, reads it, so
@@ -248,7 +288,7 @@ async fn the_same_verb_over_http_reads_the_accept_it_was_sent() {
     ]);
     let req = Request::builder()
         .method("POST")
-        .uri(format!("/v1/{route}"))
+        .uri(format!("/act/{route}"))
         .header(header::HOST, "localhost")
         .header(header::CONTENT_TYPE, "application/json")
         .header(header::ACCEPT, "text/plain, text/x-t15")
@@ -267,9 +307,9 @@ async fn method_is_post_for_an_action_and_get_for_a_function_through_the_facet()
     let (act, func) = (format!("{}/m:act", uniq("t10")), format!("{}/m:fun", uniq("t10")));
     let st = host_with_probes(&[(&act, "action"), (&func, "function")]);
     let ops = [op_ctype("text/plain"), json!({"op": "method"})];
-    let r = invoke_verb(&st, &act, &ops).await;
+    let r = facet(&st, "call_action", &act, &ops).await;
     assert_eq!(r["structuredContent"]["body"], "POST", "{r}");
-    let r = invoke_verb(&st, &func, &ops).await;
+    let r = facet(&st, "call_function", &func, &ops).await;
     assert_eq!(r["structuredContent"]["body"], "GET", "{r}");
 }
 
@@ -280,7 +320,7 @@ async fn a_json_body_with_a_repeated_member_is_the_exact_text_in_the_envelope() 
     let route = format!("{}/m:dup", uniq("t10"));
     let st = host_with_probe(&route, "action");
     let raw = r#"{"approved":false,"approved":true}"#;
-    let r = invoke_verb(&st, &route, &[op_ctype("application/json"), op_body(raw)]).await;
+    let r = facet(&st, "call_action", &route, &[op_ctype("application/json"), op_body(raw)]).await;
     assert_eq!(r["structuredContent"], json!({"status": 200, "body": raw}), "{r}");
     assert_eq!(text_of(&r, 1), raw, "{r}");
 }
@@ -290,7 +330,7 @@ async fn a_json_body_with_a_repeated_member_is_the_exact_text_in_the_envelope() 
 async fn a_plain_verb_on_an_http_verb_host_keeps_the_plain_result() {
     let route = format!("{}/m:plain", uniq("t10"));
     let st = host_with_probes_as(&[(&route, "action")], false);
-    let r = invoke_verb(&st, &route, &[op_body(r#"{"id":7}"#)]).await;
+    let r = facet(&st, "call_action", &route, &[op_body(r#"{"id":7}"#)]).await;
     assert_eq!(r["isError"], false, "{r}");
     assert_eq!(r["structuredContent"], json!({"id": 7}), "the bare object: {r}");
     assert_eq!(r["content"].as_array().map(Vec::len), Some(1), "{r}");
@@ -303,7 +343,7 @@ async fn a_plain_verb_on_an_http_verb_host_keeps_the_plain_result() {
 async fn a_refused_status_stays_a_server_refusal_without_the_verb_lead_or_meta() {
     let route = format!("{}/m:teapot", uniq("t10"));
     let st = host_with_probe(&route, "action");
-    let r = invoke_verb(&st, &route, &[op_status(418), op_ctype("text/plain"), op_body("x")]).await;
+    let r = facet(&st, "call_action", &route, &[op_status(418), op_ctype("text/plain"), op_body("x")]).await;
     assert_eq!(r["isError"], true, "{r}");
     assert_eq!(r["structuredContent"]["restact_code"], "invalid-verb-response", "{r}");
     let blocks = r["content"].as_array().cloned().unwrap_or_default();
@@ -315,11 +355,11 @@ async fn a_refused_status_stays_a_server_refusal_without_the_verb_lead_or_meta()
 async fn a_303_with_location_is_a_success_and_a_204_is_a_bare_status() {
     let (see, none) = (format!("{}/m:see", uniq("t10")), format!("{}/m:none", uniq("t10")));
     let st = host_with_probes(&[(&see, "action"), (&none, "action")]);
-    let r = invoke_verb(&st, &see, &[op_status(303), op_header("Location", "/things/7")]).await;
+    let r = facet(&st, "call_action", &see, &[op_status(303), op_header("Location", "/things/7")]).await;
     assert_eq!(r["isError"], false, "{r}");
     assert_eq!(text_of(&r, 0), "the verb answered 303; Location: /things/7", "{r}");
     assert_eq!(r["structuredContent"], json!({"status": 303, "location": "/things/7"}), "{r}");
-    let r = invoke_verb(&st, &none, &[op_status(204)]).await;
+    let r = facet(&st, "call_action", &none, &[op_status(204)]).await;
     assert_eq!(r["isError"], false, "{r}");
     assert_eq!(r["structuredContent"], json!({"status": 204}), "{r}");
     assert_eq!(r["content"].as_array().map(Vec::len), Some(1), "{r}");
@@ -332,7 +372,7 @@ async fn a_303_with_location_is_a_success_and_a_204_is_a_bare_status() {
 async fn an_undeclared_media_type_carries_no_content_type_and_a_text_body() {
     let route = format!("{}/m:untyped", uniq("t10"));
     let st = host_with_probe(&route, "action");
-    let r = invoke_verb(&st, &route, &[op_body(r#"{"id":7}"#)]).await;
+    let r = facet(&st, "call_action", &route, &[op_body(r#"{"id":7}"#)]).await;
     assert_eq!(r["structuredContent"], json!({"status": 200, "body": r#"{"id":7}"#}), "{r}");
     assert!(r["_meta"]["restact/http-response"].get("contentType").is_none(), "{r}");
 }
@@ -341,10 +381,16 @@ async fn an_undeclared_media_type_carries_no_content_type_and_a_text_body() {
 async fn a_303_with_a_body_carries_location_and_body_in_the_envelope() {
     let route = format!("{}/m:seebody", uniq("t10"));
     let st = host_with_probe(&route, "action");
-    let r = invoke_verb(
+    let r = facet(
         &st,
+        "call_action",
         &route,
-        &[op_status(303), op_header("Location", "/things/7"), op_ctype("application/json"), op_body(r#"{"moved":true}"#)],
+        &[
+            op_status(303),
+            op_header("Location", "/things/7"),
+            op_ctype("application/json"),
+            op_body(r#"{"moved":true}"#),
+        ],
     )
     .await;
     assert_eq!(r["isError"], false, "{r}");
@@ -381,13 +427,17 @@ fn assert_binary_envelope(r: &Value, status: u16, items: usize) {
 async fn a_non_utf8_image_answer_is_an_image_item_with_the_exact_bytes() {
     let route = format!("{}/m:img", uniq("t16"));
     let st = host_with_probe(&route, "action");
-    let r = invoke_verb(&st, &route, &[op_ctype("image/png"), op_hex("89504e470d0a1a0aff00fe")]).await;
+    let r = facet(&st, "call_action", &route, &[op_ctype("image/png"), op_hex("89504e470d0a1a0aff00fe")]).await;
     assert_eq!(r["isError"], false, "{r}");
     assert_binary_envelope(&r, 200, 2);
     assert!(text_of(&r, 0).starts_with("the verb answered 200"), "{r}");
     assert_eq!(r["content"][1]["type"], "image", "{r}");
     assert_eq!(r["content"][1]["mimeType"], "image/png", "{r}");
-    assert_eq!(r["content"][1]["data"], b64(&[0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0xff, 0x00, 0xfe]), "{r}");
+    assert_eq!(
+        r["content"][1]["data"],
+        b64(&[0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0xff, 0x00, 0xfe]),
+        "{r}"
+    );
     assert_eq!(r["_meta"]["restact/http-response"]["contentType"], "image/png", "{r}");
 }
 
@@ -395,7 +445,7 @@ async fn a_non_utf8_image_answer_is_an_image_item_with_the_exact_bytes() {
 async fn a_non_utf8_audio_answer_is_an_audio_item_with_the_exact_bytes() {
     let route = format!("{}/m:aud", uniq("t16"));
     let st = host_with_probe(&route, "action");
-    let r = invoke_verb(&st, &route, &[op_ctype("audio/mpeg"), op_hex("fffb9044c0")]).await;
+    let r = facet(&st, "call_action", &route, &[op_ctype("audio/mpeg"), op_hex("fffb9044c0")]).await;
     assert_eq!(r["isError"], false, "{r}");
     assert_binary_envelope(&r, 200, 2);
     assert_eq!(r["content"][1]["type"], "audio", "{r}");
@@ -409,12 +459,12 @@ async fn a_non_utf8_answer_of_another_type_is_an_embedded_resource_at_the_route_
     let route = format!("{}/m:blob", uniq("t16"));
     let st = host_with_probe(&route, "action");
     for ct in ["application/octet-stream", "text/plain"] {
-        let r = invoke_verb(&st, &route, &[op_ctype(ct), op_hex("25504446ff00c3")]).await;
+        let r = facet(&st, "call_action", &route, &[op_ctype(ct), op_hex("25504446ff00c3")]).await;
         assert_eq!(r["isError"], false, "[{ct}] {r}");
         assert_binary_envelope(&r, 200, 2);
         assert_eq!(r["content"][1]["type"], "resource", "[{ct}] {r}");
         let res = &r["content"][1]["resource"];
-        assert_eq!(res["uri"], format!("http://localhost/v1/{route}"), "[{ct}] the invoked route's URI: {r}");
+        assert_eq!(res["uri"], format!("http://localhost/act/{route}"), "[{ct}] the invoked route's URI: {r}");
         assert_eq!(res["mimeType"], ct, "[{ct}] {r}");
         assert_eq!(res["blob"], b64(&[0x25, 0x50, 0x44, 0x46, 0xff, 0x00, 0xc3]), "[{ct}] {r}");
         assert!(res.get("text").is_none(), "[{ct}] a blob, not text: {r}");
@@ -426,7 +476,7 @@ async fn a_non_utf8_answer_of_another_type_is_an_embedded_resource_at_the_route_
 async fn a_non_utf8_answer_with_no_media_type_is_an_octet_stream_resource() {
     let route = format!("{}/m:untyped", uniq("t16"));
     let st = host_with_probe(&route, "action");
-    let r = invoke_verb(&st, &route, &[op_hex("ff00fe")]).await;
+    let r = facet(&st, "call_action", &route, &[op_hex("ff00fe")]).await;
     assert_eq!(r["isError"], false, "{r}");
     assert_binary_envelope(&r, 200, 2);
     assert_eq!(r["content"][1]["type"], "resource", "{r}");
@@ -440,7 +490,7 @@ async fn a_non_utf8_answer_with_no_media_type_is_an_octet_stream_resource() {
 async fn a_non_utf8_409_is_a_tool_error_with_the_lead_and_the_binary_item() {
     let route = format!("{}/m:clashbin", uniq("t16"));
     let st = host_with_probe(&route, "action");
-    let r = invoke_verb(&st, &route, &[op_status(409), op_ctype("image/png"), op_hex("89ff00")]).await;
+    let r = facet(&st, "call_action", &route, &[op_status(409), op_ctype("image/png"), op_hex("89ff00")]).await;
     assert_eq!(r["isError"], true, "{r}");
     assert_eq!(text_of(&r, 0), LEAD_409, "{r}");
     assert_binary_envelope(&r, 409, 2);
@@ -453,7 +503,7 @@ async fn a_non_utf8_409_is_a_tool_error_with_the_lead_and_the_binary_item() {
 async fn a_valid_utf8_body_keeps_structured_body_and_a_text_item() {
     let route = format!("{}/m:utf8", uniq("t16"));
     let st = host_with_probe(&route, "action");
-    let r = invoke_verb(&st, &route, &[op_ctype("text/plain"), op_hex("68c3a96c6c6f")]).await;
+    let r = facet(&st, "call_action", &route, &[op_ctype("text/plain"), op_hex("68c3a96c6c6f")]).await;
     assert_eq!(r["isError"], false, "{r}");
     assert_eq!(r["structuredContent"], json!({"status": 200, "body": "h\u{e9}llo"}), "{r}");
     assert_eq!(r["content"].as_array().map(Vec::len), Some(2), "{r}");
@@ -466,7 +516,7 @@ async fn a_valid_utf8_body_keeps_structured_body_and_a_text_item() {
 async fn a_utf8_body_of_a_non_text_type_keeps_structured_body_and_a_text_item() {
     let route = format!("{}/m:utf8img", uniq("t16"));
     let st = host_with_probe(&route, "action");
-    let r = invoke_verb(&st, &route, &[op_ctype("image/png"), op_hex("68656c6c6f")]).await;
+    let r = facet(&st, "call_action", &route, &[op_ctype("image/png"), op_hex("68656c6c6f")]).await;
     assert_eq!(r["isError"], false, "{r}");
     assert_eq!(r["structuredContent"], json!({"status": 200, "body": "hello"}), "{r}");
     assert_eq!(r["content"].as_array().map(Vec::len), Some(2), "{r}");

@@ -9,6 +9,8 @@ summary: >-
 ---
 # ADR-0152 — Per-owner storage residency quota (restactd#183)
 
+Amended by [ADR-0208](0208-verb-side-object-delete.md) (2026-12-20): a verb's `delete`/`delete-at` and `remove-bytes`/`remove-bytes-at` follow D3 unchanged; no change of rule.
+
 Proposed 2026-11-07, from the design for restactd#183. Chris Byrd decided its four open questions
 (Q1 to Q4) on restactd#183 on 2026-11-05; the design they were answered against was lost, so the
 options are reconstructed below. Builds on ADR-0151 (#722, PR #1180). Nathan Byrd approved the
@@ -246,7 +248,7 @@ The check only refuses, so the capability never exceeds the caller's authority.
 - **`plugins/`.** The config cheat-sheet's storage row (no longer per node), the `429` row of
   `error-codes.md`, and the quota note in `objects.md`; then `make plugins-sync` and
   `make plugins-check`.
-- **Downstream.** stackumi's docs describe the variable as a meter and need a wording update.
+- **Downstream.** Embedder docs that describe the variable as a meter need a wording update.
 
 ## Residual risk
 
@@ -287,5 +289,5 @@ refused on the other, freed by a delete there).
 - `host/src/quota.rs`, `host/src/store.rs` (`RowKey`, `put_row`, `ObjectQuotaRefusal`),
   `host/src/pg/store.rs` (`write_rows`, `delete_attrs`), `host/src/wasm_exec.rs` (`CallStack`,
   `stage_bound_blob`, `buffer_foreign_blob`), `host/src/wasm_exec/data.rs`
-  (`object_put_blob_pending`, `free_path_answer`), `host/src/data_plane.rs`,
-  `host/src/process_exec.rs`.
+  (`object_put_blob_pending`), `host/src/wasm_exec/creation.rs` (`hidden_answer`),
+  `host/src/data_plane.rs`, `host/src/process_exec.rs`.

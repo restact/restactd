@@ -61,7 +61,8 @@ fn opts() -> DeployOptions {
     DeployOptions {
         http: None,
         kind: VerbKind::Action,
-        limits: Limits::default(),
+        // No cell here tests the wall, and a loaded machine can stall a trivial guest past the 2 s default.
+        limits: Limits { wall_clock_ms: 30_000, ..Limits::default() },
         allowed_calls: HashSet::new(),
         source_media_type: "application/wasm".to_string(),
         policy: Policy::default_for("anonymous"),
@@ -101,8 +102,7 @@ fn sha_raw(bytes: &[u8]) -> [u8; 32] {
 }
 
 fn env_of(pairs: &[(&str, &str)]) -> impl Fn(&str) -> Option<String> {
-    let m: HashMap<String, String> =
-        pairs.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect();
+    let m: HashMap<String, String> = pairs.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect();
     move |k| m.get(k).cloned()
 }
 
@@ -151,7 +151,6 @@ fn out_of(r: Result<Vec<u8>, InvokeError>) -> String {
 
 // ------------------------------------------------- T1: layout, modes (D2, D3, D4)
 
-#[test]
 fn first_load_writes_a_private_entry_under_a_private_root_with_a_32_byte_key() {
     let tmp = tempfile::tempdir().unwrap();
     let cfg = cfg_in(tmp.path());
@@ -177,10 +176,8 @@ fn first_load_writes_a_private_entry_under_a_private_root_with_a_32_byte_key() {
     assert_eq!(mode(&fp), 0o700);
     // Beside the entry sit exactly the bound's lock file and its in-flight directory (ADR-0172 D2),
     // the directory empty once the write settled; no temporary file is left.
-    let names: Vec<String> = std::fs::read_dir(&fp)
-        .unwrap()
-        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
-        .collect();
+    let names: Vec<String> =
+        std::fs::read_dir(&fp).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).collect();
     assert!(
         names.iter().all(|n| n.ends_with(".cwasm") || n == "bound" || n == "inflight"),
         "no stray temp files: {names:?}"
@@ -197,8 +194,10 @@ fn first_load_writes_a_private_entry_under_a_private_root_with_a_32_byte_key() {
     let comp = exec.compile(&wasm).unwrap();
     let engine = comp.engine().clone();
     let fpr = restact_cwasm::Fingerprint::of(&engine);
-    restact_cwasm::open(&engine, cfg.key(), &fpr, &sha_raw(&wasm), &std::fs::read(&entry).unwrap(), |_, _| Ok::<_, String>(()))
-        .expect("the stored entry verifies under the resolved key");
+    restact_cwasm::open(&engine, cfg.key(), &fpr, &sha_raw(&wasm), &std::fs::read(&entry).unwrap(), |_, _| {
+        Ok::<_, String>(())
+    })
+    .expect("the stored entry verifies under the resolved key");
 }
 
 /// The effective uid without `unsafe`: the owner of a file we just created.
@@ -209,7 +208,6 @@ fn unsafe_free_euid() -> u32 {
 
 // ------------------------------------------------------ T2: a second ctx hits
 
-#[test]
 fn a_second_executor_on_the_same_root_loads_from_cache_without_touching_the_entry() {
     let tmp = tempfile::tempdir().unwrap();
     let cfg = cfg_in(tmp.path());
@@ -232,17 +230,38 @@ fn a_second_executor_on_the_same_root_loads_from_cache_without_touching_the_entr
 
 // ---------------------------------- T3: tampering recompiles, never loads (D5)
 
-#[test]
 fn every_kind_of_tampered_entry_is_rejected_recompiled_and_rewritten() {
     type Mutation = (&'static str, fn(Vec<u8>) -> Vec<u8>);
     let mutations: Vec<Mutation> = vec![
-        ("flip the first byte", |mut b| { b[0] ^= 1; b }),
-        ("flip a byte in the tag area", |mut b| { let i = 20.min(b.len() - 1); b[i] ^= 1; b }),
-        ("flip a byte in the middle", |mut b| { let i = b.len() / 2; b[i] ^= 1; b }),
-        ("flip the last byte", |mut b| { let i = b.len() - 1; b[i] ^= 1; b }),
-        ("truncate to half", |mut b| { let n = b.len() / 2; b.truncate(n); b }),
+        ("flip the first byte", |mut b| {
+            b[0] ^= 1;
+            b
+        }),
+        ("flip a byte in the tag area", |mut b| {
+            let i = 20.min(b.len() - 1);
+            b[i] ^= 1;
+            b
+        }),
+        ("flip a byte in the middle", |mut b| {
+            let i = b.len() / 2;
+            b[i] ^= 1;
+            b
+        }),
+        ("flip the last byte", |mut b| {
+            let i = b.len() - 1;
+            b[i] ^= 1;
+            b
+        }),
+        ("truncate to half", |mut b| {
+            let n = b.len() / 2;
+            b.truncate(n);
+            b
+        }),
         ("truncate to empty", |_| Vec::new()),
-        ("append a byte", |mut b| { b.push(0); b }),
+        ("append a byte", |mut b| {
+            b.push(0);
+            b
+        }),
         ("replace with 100 bytes of 0xFF", |_| vec![0xFF; 100]),
     ];
     for (label, mutate) in mutations {
@@ -278,7 +297,6 @@ fn every_kind_of_tampered_entry_is_rejected_recompiled_and_rewritten() {
     }
 }
 
-#[test]
 fn a_tampered_entry_for_a_deployed_verb_still_returns_the_right_output() {
     let Some(demo) = demo_bytes() else {
         crate::tests::require_artifact::missing(crate::tests::require_artifact::Artifact::Demo, "demo.wasm");
@@ -309,10 +327,12 @@ fn a_tampered_entry_for_a_deployed_verb_still_returns_the_right_output() {
 
 // -------------------------------------------- T4: substitution between components
 
-#[test]
 fn an_entry_for_component_b_planted_at_component_as_path_never_runs_as_a() {
     let (Some(a), Some(b)) = (demo_bytes(), wc_bytes()) else {
-        crate::tests::require_artifact::missing(crate::tests::require_artifact::Artifact::Demo, "demo.wasm / word_count.wasm");
+        crate::tests::require_artifact::missing(
+            crate::tests::require_artifact::Artifact::Demo,
+            "demo.wasm / word_count.wasm",
+        );
         return;
     };
     assert_ne!(sha_hex(&a), sha_hex(&b));
@@ -338,7 +358,10 @@ fn an_entry_for_component_b_planted_at_component_as_path_never_runs_as_a() {
             let engine = executor(tempfile::tempdir().unwrap().path(), &cfg).compile(&b).unwrap().engine().clone();
             let comp_b = wasmtime::component::Component::from_binary(&engine, &b).unwrap();
             let fpr = restact_cwasm::Fingerprint::of(&engine);
-            let sealed = restact_cwasm::seal(cfg.key(), &fpr, &sha_raw(&b), &comp_b, |a| crate::wasm_exec::component_charge::census_of(a).map(|c| c.encode())).unwrap();
+            let sealed = restact_cwasm::seal(cfg.key(), &fpr, &sha_raw(&b), &comp_b, |a| {
+                crate::wasm_exec::component_charge::census_of(a).map(|c| c.encode())
+            })
+            .unwrap();
             std::fs::write(&pa, sealed).unwrap();
         }
         let e2 = executor(data.path(), &cfg);
@@ -349,9 +372,19 @@ fn an_entry_for_component_b_planted_at_component_as_path_never_runs_as_a() {
     }
 }
 
+#[test]
+fn first_load_writes_executor_tampered_entry_cases() {
+    crate::tests::test_support::run_cases!(
+        first_load_writes_a_private_entry_under_a_private_root_with_a_32_byte_key,
+        a_second_executor_on_the_same_root_loads_from_cache_without_touching_the_entry,
+        every_kind_of_tampered_entry_is_rejected_recompiled_and_rewritten,
+        a_tampered_entry_for_a_deployed_verb_still_returns_the_right_output,
+        an_entry_for_component_b_planted_at_component_as_path_never_runs_as_a,
+    );
+}
+
 // -------------------------- T5: foreign key, and a valid tag over a bad artifact
 
-#[test]
 fn an_entry_sealed_under_another_key_is_rejected_and_recompiled() {
     let tmp = tempfile::tempdir().unwrap();
     let cfg = cfg_in(tmp.path());
@@ -362,7 +395,10 @@ fn an_entry_sealed_under_another_key_is_rejected_and_recompiled() {
     let fpr = restact_cwasm::Fingerprint::of(&engine);
     let attacker: Vec<u8> = (0..32u8).map(|i| i.wrapping_mul(13).wrapping_add(1)).collect();
     let attacker = restact_cwasm::CacheKey::from_bytes(&attacker).unwrap();
-    let planted = restact_cwasm::seal(&attacker, &fpr, &sha_raw(&wasm), &comp, |a| crate::wasm_exec::component_charge::census_of(a).map(|c| c.encode())).unwrap();
+    let planted = restact_cwasm::seal(&attacker, &fpr, &sha_raw(&wasm), &comp, |a| {
+        crate::wasm_exec::component_charge::census_of(a).map(|c| c.encode())
+    })
+    .unwrap();
     let path = entry_path(cfg.root(), &wasm);
     std::fs::write(&path, &planted).unwrap();
 
@@ -374,7 +410,6 @@ fn an_entry_sealed_under_another_key_is_rejected_and_recompiled() {
     assert_ne!(std::fs::read(&path).unwrap(), planted, "and is overwritten with a host-sealed one");
 }
 
-#[test]
 fn a_good_tag_over_an_artifact_wasmtime_refuses_is_rejected_not_fatal() {
     let tmp = tempfile::tempdir().unwrap();
     let cfg = cfg_in(tmp.path());
@@ -410,7 +445,9 @@ fn a_good_tag_over_an_artifact_wasmtime_refuses_is_rejected_not_fatal() {
     let admit = crate::wasm_exec::component_charge::CensusPolicy::default();
     assert!(
         matches!(
-            restact_cwasm::open(comp.engine(), cfg.key(), &fpr, &sha_raw(&wasm), &sealed, |c, n| admit.admit(c, n).map(|_| ())),
+            restact_cwasm::open(comp.engine(), cfg.key(), &fpr, &sha_raw(&wasm), &sealed, |c, n| admit
+                .admit(c, n)
+                .map(|_| ())),
             Err(restact_cwasm::Error::Artifact(_))
         ),
         "the hand-forged entry must pass the tag check and fail in wasmtime"
@@ -426,7 +463,6 @@ fn a_good_tag_over_an_artifact_wasmtime_refuses_is_rejected_not_fatal() {
 
 // ----------------------------------------------------------- T6: key file (D3)
 
-#[test]
 fn an_operator_key_file_that_is_missing_or_the_wrong_size_is_a_fatal_resolve_error() {
     let tmp = tempfile::tempdir().unwrap();
     let root = tmp.path().join("cc");
@@ -451,7 +487,6 @@ fn an_operator_key_file_that_is_missing_or_the_wrong_size_is_a_fatal_resolve_err
     }
 }
 
-#[test]
 fn an_operator_key_is_used_instead_of_the_default_and_no_default_key_is_created() {
     let tmp = tempfile::tempdir().unwrap();
     let root = tmp.path().join("cc");
@@ -470,10 +505,10 @@ fn an_operator_key_is_used_instead_of_the_default_and_no_default_key_is_created(
     let fpr = restact_cwasm::Fingerprint::of(comp.engine());
     let entry = std::fs::read(entry_path(&root, &wasm)).unwrap();
     let operator = restact_cwasm::CacheKey::from_bytes(&(0..64u8).collect::<Vec<_>>()).unwrap();
-    restact_cwasm::open(comp.engine(), &operator, &fpr, &sha_raw(&wasm), &entry, |_, _| Ok::<_, String>(())).expect("sealed under the operator key");
+    restact_cwasm::open(comp.engine(), &operator, &fpr, &sha_raw(&wasm), &entry, |_, _| Ok::<_, String>(()))
+        .expect("sealed under the operator key");
 }
 
-#[test]
 fn an_operator_key_file_readable_by_group_or_other_is_still_used() {
     let tmp = tempfile::tempdir().unwrap();
     let kf = tmp.path().join("operator.key");
@@ -486,13 +521,23 @@ fn an_operator_key_file_readable_by_group_or_other_is_still_used() {
     assert!(matches!(r, Ok(Some(_))), "D3: used, with a warning: {r:?}");
 }
 
+#[test]
+fn an_entry_sealed_over_file_used_cases() {
+    crate::tests::test_support::run_cases!(
+        an_entry_sealed_under_another_key_is_rejected_and_recompiled,
+        a_good_tag_over_an_artifact_wasmtime_refuses_is_rejected_not_fatal,
+        an_operator_key_file_that_is_missing_or_the_wrong_size_is_a_fatal_resolve_error,
+        an_operator_key_is_used_instead_of_the_default_and_no_default_key_is_created,
+        an_operator_key_file_readable_by_group_or_other_is_still_used,
+    );
+}
+
 // ------------------------------- T7: unsafe default key or root -> cache off
 
 fn resolve_dir(root: &Path) -> Result<Option<CompileCacheConfig>, String> {
     CompileCacheConfig::resolve(env_of(&[("RESTACT_COMPILE_CACHE_DIR", root.to_str().unwrap())]))
 }
 
-#[test]
 fn a_default_key_file_with_loose_mode_turns_the_disk_cache_off_and_is_not_regenerated() {
     let tmp = tempfile::tempdir().unwrap();
     let root = tmp.path().join("cc");
@@ -511,18 +556,20 @@ fn a_default_key_file_with_loose_mode_turns_the_disk_cache_off_and_is_not_regene
     assert!(matches!(resolve_dir(&root), Ok(Some(_))), "0400 is stricter than 0600 and fine");
 }
 
-#[test]
 fn a_default_key_file_of_the_wrong_size_or_type_turns_the_disk_cache_off() {
     for (label, setup) in [
         ("31 bytes", Box::new(|k: &Path| std::fs::write(k, vec![1u8; 31]).unwrap()) as Box<dyn Fn(&Path)>),
         ("33 bytes", Box::new(|k: &Path| std::fs::write(k, vec![1u8; 33]).unwrap())),
         ("a directory", Box::new(|k: &Path| std::fs::create_dir(k).unwrap())),
-        ("a symlink to a good key", Box::new(|k: &Path| {
-            let real = k.parent().unwrap().join("real-key");
-            std::fs::write(&real, vec![1u8; 32]).unwrap();
-            std::fs::set_permissions(&real, std::fs::Permissions::from_mode(0o600)).unwrap();
-            std::os::unix::fs::symlink(&real, k).unwrap();
-        })),
+        (
+            "a symlink to a good key",
+            Box::new(|k: &Path| {
+                let real = k.parent().unwrap().join("real-key");
+                std::fs::write(&real, vec![1u8; 32]).unwrap();
+                std::fs::set_permissions(&real, std::fs::Permissions::from_mode(0o600)).unwrap();
+                std::os::unix::fs::symlink(&real, k).unwrap();
+            }),
+        ),
     ] {
         let tmp = tempfile::tempdir().unwrap();
         let root = tmp.path().join("cc");
@@ -537,7 +584,6 @@ fn a_default_key_file_of_the_wrong_size_or_type_turns_the_disk_cache_off() {
     }
 }
 
-#[test]
 fn a_root_with_a_group_or_other_write_bit_turns_the_disk_cache_off() {
     for bad in [0o770u32, 0o720, 0o707, 0o702, 0o777] {
         let tmp = tempfile::tempdir().unwrap();
@@ -555,7 +601,6 @@ fn a_root_with_a_group_or_other_write_bit_turns_the_disk_cache_off() {
     assert!(matches!(resolve_dir(&root), Ok(Some(_))));
 }
 
-#[test]
 fn a_root_that_is_not_a_directory_turns_the_disk_cache_off() {
     let tmp = tempfile::tempdir().unwrap();
     let root = tmp.path().join("cc");
@@ -563,7 +608,6 @@ fn a_root_that_is_not_a_directory_turns_the_disk_cache_off() {
     assert!(matches!(resolve_dir(&root), Ok(None)));
 }
 
-#[test]
 fn two_hosts_resolving_one_new_root_at_once_agree_on_one_key() {
     let tmp = tempfile::tempdir().unwrap();
     let root = tmp.path().join("cc");
@@ -578,21 +622,34 @@ fn two_hosts_resolving_one_new_root_at_once_agree_on_one_key() {
     let engine = wasmtime::Engine::default();
     let fpr = restact_cwasm::Fingerprint::of(&engine);
     let comp = wasmtime::component::Component::from_binary(&engine, &tiny("probe")).unwrap();
-    let probe = |c: &CompileCacheConfig| restact_cwasm::seal(c.key(), &fpr, &[9u8; 32], &comp, |a| crate::wasm_exec::component_charge::census_of(a).map(|c| c.encode())).unwrap();
+    let probe = |c: &CompileCacheConfig| {
+        restact_cwasm::seal(c.key(), &fpr, &[9u8; 32], &comp, |a| {
+            crate::wasm_exec::component_charge::census_of(a).map(|c| c.encode())
+        })
+        .unwrap()
+    };
     let first = probe(&cfgs[0]);
     assert!(cfgs.iter().all(|c| probe(c) == first), "the loser reads the winner's key file");
-    let mut names: Vec<String> = std::fs::read_dir(&root)
-        .unwrap()
-        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
-        .collect();
+    let mut names: Vec<String> =
+        std::fs::read_dir(&root).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).collect();
     names.sort();
     assert!(names.iter().all(|n| n == "key" || n == "v1"), "no temporary key files left behind: {names:?}");
     assert_eq!(std::fs::metadata(root.join("key")).unwrap().len(), 32);
 }
 
+#[test]
+fn a_default_file_wrong_group_directory_cases() {
+    crate::tests::test_support::run_cases!(
+        a_default_key_file_with_loose_mode_turns_the_disk_cache_off_and_is_not_regenerated,
+        a_default_key_file_of_the_wrong_size_or_type_turns_the_disk_cache_off,
+        a_root_with_a_group_or_other_write_bit_turns_the_disk_cache_off,
+        a_root_that_is_not_a_directory_turns_the_disk_cache_off,
+        two_hosts_resolving_one_new_root_at_once_agree_on_one_key,
+    );
+}
+
 // ---------------------------------------------- T8: location (D2)
 
-#[test]
 fn cache_dir_off_and_no_home_or_xdg_disable_the_disk_cache() {
     let tmp = tempfile::tempdir().unwrap();
     let home = tmp.path().to_str().unwrap();
@@ -602,7 +659,6 @@ fn cache_dir_off_and_no_home_or_xdg_disable_the_disk_cache() {
     assert!(!tmp.path().join(".cache").exists(), "nothing was created anywhere");
 }
 
-#[test]
 fn the_default_root_is_xdg_cache_home_when_absolute_else_home_dot_cache() {
     // Absolute XDG_CACHE_HOME wins.
     let tmp = tempfile::tempdir().unwrap();
@@ -624,12 +680,10 @@ fn the_default_root_is_xdg_cache_home_when_absolute_else_home_dot_cache() {
     let tmp = tempfile::tempdir().unwrap();
     let home = tmp.path().join("home");
     std::fs::create_dir(&home).unwrap();
-    let cfg = CompileCacheConfig::resolve(env_of(&[
-        ("XDG_CACHE_HOME", "relative/cache"),
-        ("HOME", home.to_str().unwrap()),
-    ]))
-    .unwrap()
-    .unwrap();
+    let cfg =
+        CompileCacheConfig::resolve(env_of(&[("XDG_CACHE_HOME", "relative/cache"), ("HOME", home.to_str().unwrap())]))
+            .unwrap()
+            .unwrap();
     assert_eq!(cfg.root(), home.join(".cache").join("restactd"));
     assert_eq!(mode(&home.join(".cache").join("restactd")), 0o700, "created 0700 (D2)");
     assert!(!Path::new("relative").exists());
@@ -642,7 +696,6 @@ fn the_default_root_is_xdg_cache_home_when_absolute_else_home_dot_cache() {
     assert!(matches!(CompileCacheConfig::resolve(env_of(&[("XDG_CACHE_HOME", "rel")])), Ok(None)));
 }
 
-#[test]
 fn max_bytes_defaults_to_two_gib_and_honours_the_variable() {
     let tmp = tempfile::tempdir().unwrap();
     let root = tmp.path().join("cc");
@@ -660,7 +713,6 @@ fn max_bytes_defaults_to_two_gib_and_honours_the_variable() {
 
 // -------------------- the disk cache OFF: compiles still work, nothing is written
 
-#[test]
 fn with_the_disk_cache_off_compiles_work_and_nothing_is_written() {
     // Everything the default resolution could write to (HOME/.cache/restactd, XDG_CACHE_HOME/restactd)
     // lives under `tmp`; with `off` the walk of `tmp` must find no cache artefact at all.
@@ -730,7 +782,6 @@ fn sweep_fixture(max_bytes: &str) -> (tempfile::TempDir, CompileCacheConfig, res
     (tmp, cfg, fpr, cur)
 }
 
-#[test]
 fn the_sweep_removes_stale_other_fingerprint_directories_only() {
     let (_tmp, cfg, fpr, cur) = sweep_fixture("1073741824");
     let v1 = cfg.root().join("v1");
@@ -742,7 +793,7 @@ fn the_sweep_removes_stale_other_fingerprint_directories_only() {
     let mixed = v1.join("2222222222222222");
     fake_entry(&mixed, 4, 100, 90);
     fake_entry(&mixed, 5, 100, 1); // the NEWEST entry decides: this directory stays
-    // The current fingerprint's directory is never swept for age, however old.
+                                   // The current fingerprint's directory is never swept for age, however old.
     age(&entry_in(&cur), 60);
 
     cfg.sweep(&fpr);
@@ -754,6 +805,17 @@ fn the_sweep_removes_stale_other_fingerprint_directories_only() {
     assert!(cfg.root().join("key").is_file(), "the key is never swept");
 }
 
+#[test]
+fn cache_dir_home_root_defaults_disk_cases() {
+    crate::tests::test_support::run_cases!(
+        cache_dir_off_and_no_home_or_xdg_disable_the_disk_cache,
+        the_default_root_is_xdg_cache_home_when_absolute_else_home_dot_cache,
+        max_bytes_defaults_to_two_gib_and_honours_the_variable,
+        with_the_disk_cache_off_compiles_work_and_nothing_is_written,
+        the_sweep_removes_stale_other_fingerprint_directories_only,
+    );
+}
+
 fn entry_in(dir: &Path) -> PathBuf {
     std::fs::read_dir(dir)
         .unwrap()
@@ -762,7 +824,6 @@ fn entry_in(dir: &Path) -> PathBuf {
         .expect("an entry")
 }
 
-#[test]
 fn over_the_cap_the_sweep_deletes_oldest_first_down_to_three_quarters() {
     // 6 fake entries of 100_000 bytes + the one small real entry; cap 500_000 => target 375_000.
     // Total ~600k+: delete the 3 oldest (leaves ~300k+real); two would leave ~400k+, still over.
@@ -783,7 +844,6 @@ fn over_the_cap_the_sweep_deletes_oldest_first_down_to_three_quarters() {
     assert!(cfg.root().join("key").is_file());
 }
 
-#[test]
 fn under_the_cap_the_sweep_deletes_nothing_from_the_current_fingerprint() {
     let (_tmp, cfg, fpr, cur) = sweep_fixture("1073741824");
     let fakes: Vec<PathBuf> = (1..=3u8).map(|n| fake_entry(&cur, 0x20 + n, 10_000, 100)).collect();
@@ -879,7 +939,10 @@ fn victim_in(tmp: &Path) -> Victim {
 
 impl Victim {
     fn assert_untouched(&self, why: &str) {
-        assert!(self.olddir.is_dir() && self.old_file.is_file(), "{why}: the old directory outside the root was deleted");
+        assert!(
+            self.olddir.is_dir() && self.old_file.is_file(),
+            "{why}: the old directory outside the root was deleted"
+        );
         assert!(self.fresh.is_file(), "{why}: the fresh file outside the root was deleted");
     }
 }
@@ -896,7 +959,6 @@ fn plain_root(tmp: &Path, max_bytes: &str) -> (PathBuf, CompileCacheConfig, rest
     (root, cfg, fpr)
 }
 
-#[test]
 fn a_symlinked_v1_makes_the_sweep_leave_the_link_target_alone() {
     let tmp = tempfile::tempdir().unwrap();
     let (root, cfg, fpr) = plain_root(tmp.path(), "1073741824");
@@ -907,6 +969,14 @@ fn a_symlinked_v1_makes_the_sweep_leave_the_link_target_alone() {
 }
 
 #[test]
+fn over_the_sweep_deletes_makes_cases() {
+    crate::tests::test_support::run_cases!(
+        over_the_cap_the_sweep_deletes_oldest_first_down_to_three_quarters,
+        under_the_cap_the_sweep_deletes_nothing_from_the_current_fingerprint,
+        a_symlinked_v1_makes_the_sweep_leave_the_link_target_alone,
+    );
+}
+
 fn a_symlinked_foreign_fingerprint_dir_makes_the_sweep_leave_the_link_target_alone() {
     let tmp = tempfile::tempdir().unwrap();
     let (root, cfg, fpr) = plain_root(tmp.path(), "1073741824");
@@ -920,7 +990,6 @@ fn a_symlinked_foreign_fingerprint_dir_makes_the_sweep_leave_the_link_target_alo
     assert!(victim.olddir.is_dir() && victim.old_file.is_file() && victim.fresh.is_file(), "link target intact");
 }
 
-#[test]
 fn a_symlinked_current_fingerprint_dir_makes_the_sweep_trim_nothing_through_it() {
     let tmp = tempfile::tempdir().unwrap();
     // A cap of 1000 bytes forces trimming of anything the sweep believes is the current directory.
@@ -938,7 +1007,6 @@ fn a_symlinked_current_fingerprint_dir_makes_the_sweep_trim_nothing_through_it()
     victim.assert_untouched("<root>/v1/<current> is a symlink");
 }
 
-#[test]
 fn a_symlinked_root_turns_the_disk_cache_off_and_touches_nothing_behind_the_link() {
     // Decision (ADR-0119 D2: "a directory owned by the effective uid"): the root is checked
     // WITHOUT following a final symlink. A link there means the directory is not the one the
@@ -982,7 +1050,6 @@ fn within_10s<T: Send + 'static>(what: &str, release: &Path, f: impl FnOnce() ->
     }
 }
 
-#[test]
 fn a_fifo_at_an_entry_path_is_rejected_and_the_component_still_loads() {
     let tmp = tempfile::tempdir().unwrap();
     let cfg = cfg_in(tmp.path());
@@ -1006,6 +1073,15 @@ fn a_fifo_at_an_entry_path_is_rejected_and_the_component_still_loads() {
 }
 
 #[test]
+fn a_symlinked_foreign_current_root_entry_cases() {
+    crate::tests::test_support::run_cases!(
+        a_symlinked_foreign_fingerprint_dir_makes_the_sweep_leave_the_link_target_alone,
+        a_symlinked_current_fingerprint_dir_makes_the_sweep_trim_nothing_through_it,
+        a_symlinked_root_turns_the_disk_cache_off_and_touches_nothing_behind_the_link,
+        a_fifo_at_an_entry_path_is_rejected_and_the_component_still_loads,
+    );
+}
+
 fn a_fifo_at_the_default_key_path_disables_the_cache_promptly() {
     let tmp = tempfile::tempdir().unwrap();
     let root = tmp.path().join("cc");
@@ -1020,7 +1096,6 @@ fn a_fifo_at_the_default_key_path_disables_the_cache_promptly() {
     assert_eq!(r, Ok(false), "D3: a default key that is not a regular file turns the disk cache off (not fatal)");
 }
 
-#[test]
 fn a_fifo_as_the_operator_key_file_is_a_prompt_fatal_error() {
     let tmp = tempfile::tempdir().unwrap();
     let kf = tmp.path().join("operator.key");
@@ -1077,7 +1152,6 @@ fn huge_component(data_len: usize) -> Vec<u8> {
     comp
 }
 
-#[test]
 fn an_entry_larger_than_the_entry_cap_is_never_written() {
     const ENTRY_CAP: usize = 1024 * 1024; // the test cap, set through `with_max_entry_bytes`
     let wasm = huge_component(ENTRY_CAP + (ENTRY_CAP / 16));
@@ -1089,7 +1163,11 @@ fn an_entry_larger_than_the_entry_cap_is_never_written() {
     // Guard against a vacuous pass: the sealed entry would really exceed the cap.
     assert!(comp.serialize().unwrap().len() > ENTRY_CAP, "the fixture's artifact exceeds the entry cap");
     let on_disk: Vec<PathBuf> = std::fs::read_dir(cfg.root().join("v1"))
-        .map(|d| d.flatten().flat_map(|f| std::fs::read_dir(f.path()).into_iter().flatten().flatten().map(|e| e.path())).collect())
+        .map(|d| {
+            d.flatten()
+                .flat_map(|f| std::fs::read_dir(f.path()).into_iter().flatten().flatten().map(|e| e.path()))
+                .collect()
+        })
         .unwrap_or_default();
     assert!(
         on_disk.iter().all(|p| p.metadata().map(|m| m.len() <= ENTRY_CAP as u64).unwrap_or(true)),
@@ -1097,7 +1175,6 @@ fn an_entry_larger_than_the_entry_cap_is_never_written() {
     );
 }
 
-#[test]
 fn off_in_any_case_disables_the_disk_cache() {
     let tmp = tempfile::tempdir().unwrap();
     let home = tmp.path().to_str().unwrap();
@@ -1106,6 +1183,16 @@ fn off_in_any_case_disables_the_disk_cache() {
         assert!(matches!(r, Ok(None)), "RESTACT_COMPILE_CACHE_DIR={v} disables the disk cache");
     }
     assert!(!tmp.path().join(".cache").exists(), "nothing was created");
+}
+
+#[test]
+fn a_fifo_default_operator_larger_case_cases() {
+    crate::tests::test_support::run_cases!(
+        a_fifo_at_the_default_key_path_disables_the_cache_promptly,
+        a_fifo_as_the_operator_key_file_is_a_prompt_fatal_error,
+        an_entry_larger_than_the_entry_cap_is_never_written,
+        off_in_any_case_disables_the_disk_cache,
+    );
 }
 
 // ------------------------------------------------------------------------------------------
@@ -1140,7 +1227,6 @@ fn empty_victim(tmp: &Path) -> PathBuf {
     v
 }
 
-#[test]
 fn a_write_never_creates_anything_behind_a_symlinked_v1_and_warns_once() {
     let wasm = tiny("alpha");
     let tmp = tempfile::tempdir().unwrap();
@@ -1154,7 +1240,6 @@ fn a_write_never_creates_anything_behind_a_symlinked_v1_and_warns_once() {
     assert_eq!(s.refused_writes, 1, "the refused write is counted once for the same entry path: {s:?}");
 }
 
-#[test]
 fn a_write_never_goes_through_a_symlinked_fingerprint_dir() {
     let wasm = tiny("alpha");
     let fp = real_fp_name(&wasm);
@@ -1173,7 +1258,6 @@ fn a_write_never_goes_through_a_symlinked_fingerprint_dir() {
 // Decision (D2's spirit: a directory an untrusted party can write is not trusted): a `v1` or
 // fingerprint directory with a group or other write bit is not written into. The component still
 // loads (recompiled), the write is skipped with one warning; the rest of the cache is unaffected.
-#[test]
 fn a_group_or_other_writable_v1_or_fingerprint_dir_is_not_written_into() {
     let wasm = tiny("alpha");
     let fp = real_fp_name(&wasm);
@@ -1197,7 +1281,6 @@ fn a_group_or_other_writable_v1_or_fingerprint_dir_is_not_written_into() {
 
 // ------------------------------------------- restact#381: a reset re-registers runners warm
 
-#[test]
 fn reset_then_register_script_runtime_does_not_recompile_or_reload_the_runner() {
     // Needs a component that fits the plugin world (so the pre-instantiation is cached): the
     // real JS runner, as process_exec's tests do; skipped when it is not built.
@@ -1240,14 +1323,22 @@ fn reset_then_register_script_runtime_does_not_recompile_or_reload_the_runner() 
     // the registered runtime.
     let mut distinct = wasm.clone();
     distinct.extend_from_slice(&[0x00, 0x02, 0x01, b'x']);
-    let other = exec
-        .register_script_runtime("text/javascript", &distinct)
-        .expect("a byte-distinct runner registers");
+    let other = exec.register_script_runtime("text/javascript", &distinct).expect("a byte-distinct runner registers");
     assert_ne!(other, sha, "different bytes, different hash");
     assert_eq!(other, sha_hex(&distinct));
     let last = stats(&exec);
     assert_eq!(last.misses, after.misses + 1, "the distinct runner is compiled, not served warm: {last:?}");
     assert_eq!(exec.script_runner_sha("text/javascript").as_deref(), Some(other.as_str()));
+}
+
+#[test]
+fn a_write_creates_goes_other_register_cases() {
+    crate::tests::test_support::run_cases!(
+        a_write_never_creates_anything_behind_a_symlinked_v1_and_warns_once,
+        a_write_never_goes_through_a_symlinked_fingerprint_dir,
+        a_group_or_other_writable_v1_or_fingerprint_dir_is_not_written_into,
+        reset_then_register_script_runtime_does_not_recompile_or_reload_the_runner,
+    );
 }
 
 // ==========================================================================================
@@ -1317,7 +1408,9 @@ mod bound {
         let tmp = tempfile::tempdir().unwrap();
         let cache = server(&cfg_cap(tmp.path(), 1 << 30), engine);
         load(&cache, engine, bytes);
-        std::fs::metadata(fpd(&cache).join(format!("{}.cwasm", sha_hex(bytes)))).expect("the scratch entry was written").len()
+        std::fs::metadata(fpd(&cache).join(format!("{}.cwasm", sha_hex(bytes))))
+            .expect("the scratch entry was written")
+            .len()
     }
 
     /// One entry's rounded size, the unit every cap below is a multiple of.
@@ -1343,14 +1436,20 @@ mod bound {
         std::fs::read_dir(dir)
             .map(|d| {
                 d.flatten()
-                    .filter_map(|e| Some((e.file_name().to_string_lossy().into_owned(), std::fs::symlink_metadata(e.path()).ok()?)))
+                    .filter_map(|e| {
+                        Some((e.file_name().to_string_lossy().into_owned(), std::fs::symlink_metadata(e.path()).ok()?))
+                    })
                     .collect()
             })
             .unwrap_or_default()
     }
 
     pub(super) fn cwasm_files(dir: &Path) -> Vec<PathBuf> {
-        listing(dir).into_iter().filter(|(n, m)| n.ends_with(".cwasm") && m.is_file()).map(|(n, _)| dir.join(n)).collect()
+        listing(dir)
+            .into_iter()
+            .filter(|(n, m)| n.ends_with(".cwasm") && m.is_file())
+            .map(|(n, _)| dir.join(n))
+            .collect()
     }
 
     pub(super) fn entries_sum(dir: &Path) -> u64 {
@@ -1422,28 +1521,48 @@ mod bound {
         e.raw_os_error()
     }
 
-    /// Wait until `gate` has seen `n` writers; fail loudly when the pause point was never reached.
-    pub(super) fn wait_entered(gate: &StageGate, n: usize, release: bool) {
-        let end = std::time::Instant::now() + Duration::from_secs(10);
+    /// Far past a component load on a loaded machine, so only a writer that is stuck spends it, and half the time
+    /// the gate holds the first writer, so none leaves it while the others arrive.
+    const WRITER_WAIT: Duration = Duration::from_secs(StageGate::MAX_HOLD.as_secs() / 2);
+
+    /// Wait until `gate` has seen `n` of `writers`. A held writer cannot finish, so one that did never
+    /// reached the pause point; one still running when the wait ends is only slow, or blocked before it.
+    pub(super) fn wait_entered<T>(gate: &StageGate, writers: &[std::thread::JoinHandle<T>], n: usize, release: bool) {
+        let end = std::time::Instant::now() + WRITER_WAIT;
         while gate.entered() < n {
-            if std::time::Instant::now() > end {
+            let finished = writers.iter().any(std::thread::JoinHandle::is_finished);
+            if finished || std::time::Instant::now() > end {
+                let entered = gate.entered();
                 if release {
                     gate.release();
                 }
+                assert!(
+                    !finished,
+                    "{entered} of {n} writers reached the pause point between the reserve and the bulk write, and a \
+                     writer thread finished or panicked: the seam's call site is missing or the write does not park there"
+                );
                 panic!(
-                    "{} of {n} writers reached the pause point between the reserve and the bulk write: \
-                     the seam's call site is missing or the write does not park there",
-                    gate.entered()
+                    "the wait ran out after {WRITER_WAIT:?} with {entered} of {n} writers at the pause point and the \
+                     rest still running: a slow machine, or a writer blocked before the pause point"
                 );
             }
             std::thread::sleep(Duration::from_millis(5));
         }
     }
 
-    pub(super) fn hold_flock(path: &Path) -> std::fs::File {
+    pub(super) struct HeldFlock(std::fs::File);
+
+    /// Unlocks, since a child another test forks may hold a copy of the descriptor.
+    impl Drop for HeldFlock {
+        fn drop(&mut self) {
+            let _ = rustix::fs::flock(&self.0, FlockOperation::Unlock);
+        }
+    }
+
+    pub(super) fn hold_flock(path: &Path) -> HeldFlock {
         let f = std::fs::File::options().read(true).write(true).open(path).unwrap();
         rustix::fs::flock(&f, FlockOperation::NonBlockingLockExclusive).expect("the test takes the lock");
-        f
+        HeldFlock(f)
     }
 
     /// Events captured on this thread while `f` runs.
@@ -1467,7 +1586,6 @@ mod bound {
 
     // ---------------------------------------------------------------- the bound and the pass
 
-    #[test]
     fn a_flood_of_distinct_components_stays_under_the_cap() {
         let engine = engine();
         let e = measured(&engine);
@@ -1493,7 +1611,6 @@ mod bound {
         assert!(cache.stats().evicted >= 1, "and evicted entries");
     }
 
-    #[test]
     fn concurrent_writers_never_pass_the_cap() {
         let engine = engine();
         let e = measured(&engine);
@@ -1529,6 +1646,7 @@ mod bound {
                         std::thread::sleep(Duration::from_millis(1));
                         continue;
                     }
+                    let f = HeldFlock(f);
                     let sum = dir_sum(&dir);
                     checks.fetch_add(1, Ordering::SeqCst);
                     if sum > cap {
@@ -1560,7 +1678,6 @@ mod bound {
         assert!(inflight_files(&dir).is_empty(), "nothing is left in flight");
     }
 
-    #[test]
     fn the_running_total_recovers() {
         let engine = engine();
         // (a, b, e) a missing, short or wrongly-tagged `bound`: the first write scans, deletes nothing.
@@ -1583,11 +1700,13 @@ mod bound {
             load(&second, &engine, &comp(9));
             assert_eq!(stored_total(&dir), Some(entries_sum(&dir)), "{damage}: the scan restored the exact total");
             assert_eq!(second.stats().evicted, 0, "{damage}: with room, a scan deletes nothing");
-            assert!((0..4).all(|i| present(&dir, &comp(i))) && present(&dir, &comp(9)), "{damage}: every entry survives");
+            assert!(
+                (0..4).all(|i| present(&dir, &comp(i))) && present(&dir, &comp(9)),
+                "{damage}: every entry survives"
+            );
         }
     }
 
-    #[test]
     fn a_zero_total_over_a_full_directory_is_corrected_by_the_boot_pass() {
         // A stored 0 with the files over the cap: the boot pass evicts to the low-water mark and rewrites it.
         let (_tmp, cfg, fpr, cur) = sweep_fixture("500000");
@@ -1596,11 +1715,14 @@ mod bound {
         }
         write_bound(&cur, 0);
         cfg.sweep(&fpr);
-        assert!(entries_sum(&cur) <= 375_000, "the boot pass evicts to three quarters of the cap: {}", entries_sum(&cur));
+        assert!(
+            entries_sum(&cur) <= 375_000,
+            "the boot pass evicts to three quarters of the cap: {}",
+            entries_sum(&cur)
+        );
         assert_eq!(stored_total(&cur), Some(entries_sum(&cur)), "and rewrites the total from its scan");
     }
 
-    #[test]
     fn entries_deleted_behind_the_cache_s_back_are_not_a_reason_to_evict() {
         let engine = engine();
         // Entries deleted behind the cache's back: the next pass deletes no survivor and corrects the total.
@@ -1625,6 +1747,16 @@ mod bound {
     }
 
     #[test]
+    fn a_flood_distinct_pass_total_cases() {
+        crate::tests::test_support::run_cases!(
+            a_flood_of_distinct_components_stays_under_the_cap,
+            concurrent_writers_never_pass_the_cap,
+            the_running_total_recovers,
+            a_zero_total_over_a_full_directory_is_corrected_by_the_boot_pass,
+            entries_deleted_behind_the_cache_s_back_are_not_a_reason_to_evict,
+        );
+    }
+
     fn a_pass_deletes_dead_in_flight_files_and_keeps_live_ones() {
         let (_tmp, cfg, fpr, cur) = sweep_fixture(&ROOMY.to_string());
         let inflight = cur.join("inflight");
@@ -1654,7 +1786,6 @@ mod bound {
         );
     }
 
-    #[test]
     fn the_reservation_comes_first_and_failures_never_undercount() {
         let engine = engine();
         let io = errno(rustix::io::Errno::IO);
@@ -1671,7 +1802,6 @@ mod bound {
         assert!(!present(&dir, &comp(0)), "(a) and no entry appeared");
     }
 
-    #[test]
     fn a_failed_reservation_write_writes_no_entry() {
         let engine = engine();
         let io = errno(rustix::io::Errno::IO);
@@ -1685,7 +1815,6 @@ mod bound {
         assert!(inflight_files(&dir).is_empty(), "(b) and leaves no in-flight file");
     }
 
-    #[test]
     fn a_failed_rename_unlinks_its_file_and_never_subtracts_the_old_entry() {
         let engine = engine();
         let tmp = tempfile::tempdir().unwrap();
@@ -1705,10 +1834,23 @@ mod bound {
         assert_eq!(second.bound_seams().fired(&FailPoint::Renameat), 1, "the forced rename failure fired");
         assert_eq!(std::fs::read(&entry).unwrap(), bad, "(c) the old entry stays");
         assert!(inflight_files(&dir).is_empty(), "(c) the in-flight file is gone");
-        assert_eq!(stored_total(&dir), Some(before), "(c) the total is back where it was, with nothing subtracted for the old entry");
+        assert_eq!(
+            stored_total(&dir),
+            Some(before),
+            "(c) the total is back where it was, with nothing subtracted for the old entry"
+        );
     }
 
     #[test]
+    fn a_pass_deletes_comes_reservation_rename_cases() {
+        crate::tests::test_support::run_cases!(
+            a_pass_deletes_dead_in_flight_files_and_keeps_live_ones,
+            the_reservation_comes_first_and_failures_never_undercount,
+            a_failed_reservation_write_writes_no_entry,
+            a_failed_rename_unlinks_its_file_and_never_subtracts_the_old_entry,
+        );
+    }
+
     fn a_total_below_the_replaced_entry_clamps_at_zero() {
         let engine = engine();
         let e = measured(&engine);
@@ -1725,7 +1867,6 @@ mod bound {
         assert_eq!(stored_total(&dir), Some(0), "(d) a settle that subtracts more than the total leaves 0");
     }
 
-    #[test]
     fn the_total_counts_each_entry_rounded_up_to_4_kib() {
         let engine = engine();
         let tmp = tempfile::tempdir().unwrap();
@@ -1738,13 +1879,13 @@ mod bound {
         for i in 1..4 {
             load(&cache, &engine, &comp(i));
         }
-        let expect: u64 = cwasm_files(&dir).iter().map(|p| std::fs::metadata(p).unwrap().len().div_ceil(PAGE) * PAGE).sum();
+        let expect: u64 =
+            cwasm_files(&dir).iter().map(|p| std::fs::metadata(p).unwrap().len().div_ceil(PAGE) * PAGE).sum();
         assert_eq!(stored_total(&dir), Some(expect), "four entries count each one rounded");
     }
 
     // ----------------------------------------------------------------------- the lifecycle of one write
 
-    #[test]
     fn a_write_that_cannot_fit_still_serves_its_call() {
         let engine = engine();
         let e = measured(&engine);
@@ -1759,7 +1900,6 @@ mod bound {
         assert_eq!(s.evicted, 0, "and nothing was evicted to make room it could not make");
     }
 
-    #[test]
     fn a_busy_lock_skips_the_write_without_failing_the_call() {
         let engine = engine();
         let tmp = tempfile::tempdir().unwrap();
@@ -1782,6 +1922,7 @@ mod bound {
         assert!(!present(&dir, &comp(1)), "a write that cannot take the lock writes nothing");
         assert!(took >= budget - Duration::from_millis(20), "it waited out its budget, polling: {took:?}");
         assert!(took < Duration::from_secs(3), "and then gave up within budget plus the compile: {took:?}");
+        assert!(cache.bound_seams().lock_polls() >= 1, "a held lock is polled, and the seam counts it");
         assert!(skipped_n(&cache, "busy") >= 1, "the skip is counted as busy: {:?}", cache.skipped_by_reason());
         drop(held);
         load(&cache, &engine, &comp(2));
@@ -1789,6 +1930,15 @@ mod bound {
     }
 
     #[test]
+    fn a_total_below_counts_cannot_lock_cases() {
+        crate::tests::test_support::run_cases!(
+            a_total_below_the_replaced_entry_clamps_at_zero,
+            the_total_counts_each_entry_rounded_up_to_4_kib,
+            a_write_that_cannot_fit_still_serves_its_call,
+            a_busy_lock_skips_the_write_without_failing_the_call,
+        );
+    }
+
     fn an_unusable_bound_file_or_a_lock_error_skips_at_once() {
         let engine = engine();
         type Setup = fn(&Path, &Path);
@@ -1799,9 +1949,13 @@ mod bound {
                 std::fs::write(d.join("bound"), b"").unwrap();
                 std::fs::set_permissions(d.join("bound"), std::fs::Permissions::from_mode(0o666)).unwrap();
             }),
-            ("bound is a symlink to a file outside the root", |d, o| symlink(o.join("target.txt"), d.join("bound")).unwrap()),
+            ("bound is a symlink to a file outside the root", |d, o| {
+                symlink(o.join("target.txt"), d.join("bound")).unwrap()
+            }),
             ("inflight is a file", |d, _| std::fs::write(d.join("inflight"), b"x").unwrap()),
-            ("inflight is a symlink to a directory outside the root", |d, o| symlink(o.join("tdir"), d.join("inflight")).unwrap()),
+            ("inflight is a symlink to a directory outside the root", |d, o| {
+                symlink(o.join("tdir"), d.join("inflight")).unwrap()
+            }),
             ("flock fails with ENOLCK", |_, _| {}),
             ("flock fails with EOPNOTSUPP", |_, _| {}),
         ];
@@ -1815,41 +1969,50 @@ mod bound {
             std::fs::set_permissions(outside.join("target.txt"), std::fs::Permissions::from_mode(0o600)).unwrap();
             let target_mtime = mtime(&outside.join("target.txt"));
             let cache = server(&cfg_cap(tmp.path(), 1 << 30), &engine);
-            cache.bound_seams().set_budget(Duration::from_secs(2));
             let dir = make_fp_dir(&cache);
             setup(&dir, &outside);
             match label {
-                "flock fails with ENOLCK" => cache.bound_seams().force(FailPoint::Flock, errno(rustix::io::Errno::NOLCK)),
-                "flock fails with EOPNOTSUPP" => cache.bound_seams().force(FailPoint::Flock, errno(rustix::io::Errno::OPNOTSUPP)),
+                "flock fails with ENOLCK" => {
+                    cache.bound_seams().force(FailPoint::Flock, errno(rustix::io::Errno::NOLCK))
+                }
+                "flock fails with EOPNOTSUPP" => {
+                    cache.bound_seams().force(FailPoint::Flock, errno(rustix::io::Errno::OPNOTSUPP))
+                }
                 _ => {}
             }
-            // Warm the compiler outside the timed window: a cold first compile under a loaded suite is not the lock wait this measures.
-            let _ = load_component(None, &engine, &comp(0));
-            let started = std::time::Instant::now();
             let (_, layer) = capturing(|| load(&cache, &engine, &comp(0)));
-            let took = started.elapsed();
             let mut check = |ok: bool, what: String| {
                 if !ok {
                     problems.push(format!("{label}: {what}"));
                 }
             };
-            check(took < Duration::from_secs(1), format!("an unusable lock skips at once, no polling: {took:?}"));
+            // Counted, not timed: the load also compiles, which can take seconds on a busy machine.
+            let polls = cache.bound_seams().lock_polls();
+            check(polls == 0, format!("an unusable lock skips at once, but it was polled {polls} times"));
             if label.starts_with("flock") {
-                check(cache.bound_seams().fired(&FailPoint::Flock) >= 1, "the forced flock failure never fired".to_string());
+                check(
+                    cache.bound_seams().fired(&FailPoint::Flock) >= 1,
+                    "the forced flock failure never fired".to_string(),
+                );
             }
             check(cwasm_files(&dir).is_empty(), format!("nothing is written: {:?}", cwasm_files(&dir)));
             let warned = messages(&layer, "WARN").into_iter().filter(|m| m.contains("bound")).count();
             check(warned == 1, format!("one warning names the bound, saw {warned}"));
-            check(std::fs::read(outside.join("target.txt")).unwrap() == b"untouched", "the link's target changed".to_string());
+            check(
+                std::fs::read(outside.join("target.txt")).unwrap() == b"untouched",
+                "the link's target changed".to_string(),
+            );
             check(mtime(&outside.join("target.txt")) == target_mtime, "the link's target was touched".to_string());
-            check(std::fs::read_dir(outside.join("tdir")).unwrap().count() == 0, "something was created behind a link".to_string());
+            check(
+                std::fs::read_dir(outside.join("tdir")).unwrap().count() == 0,
+                "something was created behind a link".to_string(),
+            );
         }
         assert!(problems.is_empty(), "unusable bound handling:\n{}", problems.join("\n"));
     }
 
     // ------------------------------------------------------------------------------------- the logs
 
-    #[test]
     fn the_rate_limited_line_logs_once_per_minute_per_process() {
         let engine = engine();
         let e = measured(&engine);
@@ -1861,7 +2024,8 @@ mod bound {
             }
         });
         assert!(cache.stats().passes >= 2, "the flood ran at least two passes inside the minute");
-        let info: Vec<String> = messages(&layer, "INFO").into_iter().filter(|m| m.contains("least recently used")).collect();
+        let info: Vec<String> =
+            messages(&layer, "INFO").into_iter().filter(|m| m.contains("least recently used")).collect();
         assert_eq!(info.len(), 1, "one info line for the minute: {info:?}");
         assert!(info[0].contains("RESTACT_COMPILE_CACHE_MAX_BYTES"), "it names the variable: {}", info[0]);
         let n: u64 = info[0]
@@ -1876,7 +2040,6 @@ mod bound {
         assert_eq!(messages(&layer, "WARN").len(), 0, "an eviction is not a warning");
     }
 
-    #[test]
     fn writes_skipped_for_in_flight_room_are_counted_on_the_line() {
         let engine = engine();
         let e = measured(&engine);
@@ -1890,20 +2053,21 @@ mod bound {
             let (p, engine) = (parked.clone(), engine.clone());
             std::thread::spawn(move || load(&p, &engine, &comp(0)))
         };
-        wait_entered(&gate, 1, true);
+        wait_entered(&gate, std::slice::from_ref(&writer), 1, true);
         let other = server(&cfg, &engine);
         let (_, layer) = capturing(|| load(&other, &engine, &comp(1)));
         gate.release();
         writer.join().unwrap();
         assert_eq!(skipped_n(&other, "too many writes in flight"), 1, "the second write found the quarter taken");
-        let lines: Vec<String> =
-            messages(&layer, "INFO").into_iter().filter(|m| m.contains("not cached while a quarter of the cap was in flight")).collect();
+        let lines: Vec<String> = messages(&layer, "INFO")
+            .into_iter()
+            .filter(|m| m.contains("not cached while a quarter of the cap was in flight"))
+            .collect();
         assert_eq!(lines.len(), 1, "the skip is reported on the rate-limited line: {:?}", messages(&layer, "INFO"));
     }
 
     // ------------------------------------------------------------------------ recency and refresh
 
-    #[test]
     fn a_recently_loaded_entry_outlives_older_ones() {
         let engine = engine();
         let e = measured(&engine);
@@ -1936,6 +2100,15 @@ mod bound {
     }
 
     #[test]
+    fn an_unusable_bound_limited_flight_loaded_cases() {
+        crate::tests::test_support::run_cases!(
+            an_unusable_bound_file_or_a_lock_error_skips_at_once,
+            the_rate_limited_line_logs_once_per_minute_per_process,
+            writes_skipped_for_in_flight_room_are_counted_on_the_line,
+            a_recently_loaded_entry_outlives_older_ones,
+        );
+    }
+
     fn refreshes_happen_at_most_once_per_ten_seconds() {
         let engine = engine();
         let tmp = tempfile::tempdir().unwrap();
@@ -1954,7 +2127,6 @@ mod bound {
         assert_eq!(mtime(&path), refreshed, "a second load a second later left it alone");
     }
 
-    #[test]
     fn a_rejected_entry_is_not_refreshed() {
         let engine = engine();
         let e = measured(&engine);
@@ -1980,7 +2152,6 @@ mod bound {
         assert!(within(mtime(&path), old, 2), "a rejected entry is never refreshed");
     }
 
-    #[test]
     fn a_rewrite_is_accounted_once() {
         let engine = engine();
         let tmp = tempfile::tempdir().unwrap();
@@ -2004,7 +2175,6 @@ mod bound {
         );
     }
 
-    #[test]
     fn the_order_survives_clock_steps() {
         let engine = engine();
         // An entry stamped an hour ahead is refreshed at its first hit, not left to invert the order.
@@ -2020,11 +2190,26 @@ mod bound {
     }
 
     #[test]
+    fn refreshes_happen_most_entry_accounted_survives_cases() {
+        crate::tests::test_support::run_cases!(
+            refreshes_happen_at_most_once_per_ten_seconds,
+            a_rejected_entry_is_not_refreshed,
+            a_rewrite_is_accounted_once,
+            the_order_survives_clock_steps,
+        );
+    }
+
     fn two_entries_a_millisecond_apart_are_evicted_in_time_order() {
         let (_tmp, cfg, fpr, cur) = sweep_fixture("1073741824");
         let real = entry_in(&cur);
         let real_len = round_up(std::fs::metadata(&real).unwrap().len());
-        let whole_second = SystemTime::UNIX_EPOCH + Duration::from_secs((SystemTime::now() - Duration::from_secs(5000)).duration_since(SystemTime::UNIX_EPOCH).unwrap().as_secs());
+        let whole_second = SystemTime::UNIX_EPOCH
+            + Duration::from_secs(
+                (SystemTime::now() - Duration::from_secs(5000))
+                    .duration_since(SystemTime::UNIX_EPOCH)
+                    .unwrap()
+                    .as_secs(),
+            );
         let older = cur.join(format!("{}.cwasm", "ee".repeat(32))); // sorts AFTER the newer by name
         let newer = cur.join(format!("{}.cwasm", "11".repeat(32)));
         std::fs::write(&older, vec![1u8; 96 * 1024]).unwrap();
@@ -2045,7 +2230,6 @@ mod bound {
 
     // ----------------------------------------------------- concurrency: one write in two phases
 
-    #[test]
     fn the_bulk_write_runs_outside_the_bound_lock() {
         let engine = engine();
         let tmp = tempfile::tempdir().unwrap();
@@ -2058,7 +2242,7 @@ mod bound {
             let (p, engine) = (parked.clone(), engine.clone());
             std::thread::spawn(move || load(&p, &engine, &comp(0)))
         };
-        wait_entered(&gate, 1, true);
+        wait_entered(&gate, std::slice::from_ref(&slow), 1, true);
         let dir = fpd(&parked);
 
         let other = server(&cfg, &engine);
@@ -2095,7 +2279,6 @@ mod bound {
         restact_cwasm::Fingerprint::of(engine)
     }
 
-    #[test]
     fn one_writer_per_sha() {
         let engine = engine();
         let tmp = tempfile::tempdir().unwrap();
@@ -2108,7 +2291,7 @@ mod bound {
             let (p, engine) = (parked.clone(), engine.clone());
             std::thread::spawn(move || load(&p, &engine, &comp(0)))
         };
-        wait_entered(&gate, 1, true);
+        wait_entered(&gate, std::slice::from_ref(&first), 1, true);
         let dir = fpd(&parked);
         let second = server(&cfg, &engine);
         load(&second, &engine, &comp(0));
@@ -2123,7 +2306,11 @@ mod bound {
         let abandoner = server(&cfg, &engine);
         abandoner.bound_seams().abandon_writes(1);
         load(&abandoner, &engine, &comp(1));
-        assert_eq!(abandoner.bound_seams().abandoned(), 1, "the abandon seam fired: a writer died after its reservation");
+        assert_eq!(
+            abandoner.bound_seams().abandoned(),
+            1,
+            "the abandon seam fired: a writer died after its reservation"
+        );
         assert_eq!(inflight_files(&dir).len(), 1, "it left its in-flight file behind");
         let reclaimer = server(&cfg, &engine);
         load(&reclaimer, &engine, &comp(1));
@@ -2133,7 +2320,6 @@ mod bound {
         assert_eq!(stored_total(&dir), Some(entries_sum(&dir)), "with its L subtracted exactly");
     }
 
-    #[test]
     fn in_flight_writes_cannot_empty_the_cache() {
         let engine = engine();
         let e = measured(&engine);
@@ -2163,7 +2349,7 @@ mod bound {
                 std::thread::spawn(move || load(&p, &engine, &comp(i)))
             })
             .collect();
-        wait_entered(&gate, 4, true);
+        wait_entered(&gate, &writers, 4, true);
 
         // (a) one more unpinned write is skipped, evicts nothing, and still serves its call.
         let probe = server(&cfg, &engine);
@@ -2216,6 +2402,15 @@ mod bound {
     }
 
     #[test]
+    fn two_entries_millisecond_write_per_writes_cases() {
+        crate::tests::test_support::run_cases!(
+            two_entries_a_millisecond_apart_are_evicted_in_time_order,
+            the_bulk_write_runs_outside_the_bound_lock,
+            one_writer_per_sha,
+            in_flight_writes_cannot_empty_the_cache,
+        );
+    }
+
     fn a_writer_that_dies_between_reserve_and_rename_only_over_counts() {
         let engine = engine();
         let e = measured(&engine);
@@ -2246,7 +2441,6 @@ mod bound {
         assert_eq!(stored_total(&dir), Some(entries_sum(&dir)), "the total is the file sum again");
     }
 
-    #[test]
     fn a_scan_that_cannot_stat_an_entry_fails_closed() {
         let engine = engine();
         let tmp = tempfile::tempdir().unwrap();
@@ -2289,7 +2483,7 @@ mod bound {
             let (p, engine) = (parked.clone(), engine.clone());
             std::thread::spawn(move || load(&p, &engine, &comp(7)))
         };
-        wait_entered(&gate, 1, true);
+        wait_entered(&gate, std::slice::from_ref(&writer), 1, true);
         drop_bound(&dir);
         let failing = server(&cfg, &engine);
         let stat = FailPoint::StatEntry(sha_hex(&comp(0)));
@@ -2301,10 +2495,13 @@ mod bound {
         assert!(present(&dir, &comp(7)), "the parked writer's entry settled");
         assert_eq!(stored_total(&dir), None, "its subtraction wrote nothing: bound still reads unknown");
         load(&server(&cfg, &engine), &engine, &comp(9));
-        assert_eq!(stored_total(&dir), Some(entries_sum(&dir)), "the next write scanned and the total equals the file sum");
+        assert_eq!(
+            stored_total(&dir),
+            Some(entries_sum(&dir)),
+            "the next write scanned and the total equals the file sum"
+        );
     }
 
-    #[test]
     fn the_stale_directory_sweep_removes_inflight() {
         let (tmp, cfg, fpr, _cur) = sweep_fixture("1073741824");
         let v1 = cfg.root().join("v1");
@@ -2351,7 +2548,6 @@ mod bound {
         round_up(cap.div_ceil(16_384))
     }
 
-    #[test]
     fn small_entries_count_at_the_floor() {
         let engine = engine();
         let e = measured(&engine);
@@ -2378,7 +2574,7 @@ mod bound {
             let (p, engine) = (parked.clone(), engine.clone());
             std::thread::spawn(move || load(&p, &engine, &comp(3)))
         };
-        wait_entered(&gate, 1, true);
+        wait_entered(&gate, std::slice::from_ref(&slow), 1, true);
         let names = inflight_files(&dir);
         let reserved = inflight_reserved(&dir);
         let total = stored_total(&dir);
@@ -2411,6 +2607,15 @@ mod bound {
     }
 
     #[test]
+    fn a_writer_dies_cannot_directory_count_cases() {
+        crate::tests::test_support::run_cases!(
+            a_writer_that_dies_between_reserve_and_rename_only_over_counts,
+            a_scan_that_cannot_stat_an_entry_fails_closed,
+            the_stale_directory_sweep_removes_inflight,
+            small_entries_count_at_the_floor,
+        );
+    }
+
     fn a_full_directory_holds_at_most_16384_entries() {
         let engine = engine();
         for cap in [1u64 << 30, 16u64 << 30] {
@@ -2424,7 +2629,11 @@ mod bound {
                 std::fs::File::create(&p).unwrap().set_modified(base + Duration::from_secs(i)).unwrap();
             }
             load(&cache, &engine, &comp(0));
-            assert_eq!(cache.stats().evicted, 4097, "cap {cap}: 16,384 empty entries count at m each, which is the cap");
+            assert_eq!(
+                cache.stats().evicted,
+                4097,
+                "cap {cap}: 16,384 empty entries count at m each, which is the cap"
+            );
             assert!(
                 (0..4097u64).all(|i| !dir.join(format!("{:064x}.cwasm", i + 1)).exists()),
                 "cap {cap}: the 4,097 oldest are gone"
@@ -2436,7 +2645,6 @@ mod bound {
         }
     }
 
-    #[test]
     fn an_entry_whose_type_is_unknown_and_cannot_be_statted_fails_the_scan_closed() {
         let engine = engine();
         let tmp = tempfile::tempdir().unwrap();
@@ -2464,7 +2672,6 @@ mod bound {
         assert!((0..3).all(|i| present(&dir, &comp(i))), "no entry was evicted");
     }
 
-    #[test]
     fn a_live_in_flight_file_of_unknown_type_is_still_counted_at_its_reservation() {
         let engine = engine();
         let tmp = tempfile::tempdir().unwrap();
@@ -2484,7 +2691,6 @@ mod bound {
         assert_eq!(stored_total(&dir), Some(entries_sum(&dir) + 8192), "the scan counted the file at its L");
     }
 
-    #[test]
     fn the_boot_pass_logs_what_it_evicts() {
         let engine = engine();
         let tmp = tempfile::tempdir().unwrap();
@@ -2506,8 +2712,17 @@ mod bound {
             "the eviction line names the count: {infos:?}"
         );
     }
-}
 
+    #[test]
+    fn a_full_directory_whose_flight_pass_cases() {
+        crate::tests::test_support::run_cases!(
+            a_full_directory_holds_at_most_16384_entries,
+            an_entry_whose_type_is_unknown_and_cannot_be_statted_fails_the_scan_closed,
+            a_live_in_flight_file_of_unknown_type_is_still_counted_at_its_reservation,
+            the_boot_pass_logs_what_it_evicts,
+        );
+    }
+}
 
 // ==========================================================================================
 // Cells that name API ADR-0172 adds to `CompileCache`, in one place. The names, as these cells use them:
@@ -2527,7 +2742,6 @@ mod needs_new_api {
 
     use crate::compile_cache::{Seen, StageGate, StoreCtx};
 
-    #[test]
     fn a_load_after_a_miss_whose_entry_appeared_is_not_rewritten_but_a_rejected_one_is() {
         let engine = engine();
         let tmp = tempfile::tempdir().unwrap();
@@ -2538,14 +2752,21 @@ mod needs_new_api {
         let dir = fpd(&first);
         let path = path_of(&dir, &w);
         let component = wasmtime::component::Component::from_binary(&engine, &w).unwrap();
-        let sealed = restact_cwasm::seal(cfg.key(), first.fingerprint(), &sha_raw(&w), &component, |a| crate::wasm_exec::component_charge::census_of(a).map(|c| c.encode())).unwrap();
+        let sealed = restact_cwasm::seal(cfg.key(), first.fingerprint(), &sha_raw(&w), &component, |a| {
+            crate::wasm_exec::component_charge::census_of(a).map(|c| c.encode())
+        })
+        .unwrap();
         let hex = sha_hex(&w);
 
         // The caller missed, but the entry exists by the time the write takes the lock: skip.
         let ino = std::fs::metadata(&path).unwrap().ino();
         let second = server(&cfg, &engine);
         second.store(&path, &hex, &sealed, &StoreCtx::call(Seen::Miss));
-        assert_eq!(std::fs::metadata(&path).unwrap().ino(), ino, "a valid entry that appeared meanwhile is not replaced");
+        assert_eq!(
+            std::fs::metadata(&path).unwrap().ino(),
+            ino,
+            "a valid entry that appeared meanwhile is not replaced"
+        );
         assert_eq!(skipped_n(&second, "already written"), 1, "the skip is counted");
 
         // The caller saw a rejected entry: it is replaced.
@@ -2558,7 +2779,6 @@ mod needs_new_api {
         assert_eq!(std::fs::read(&path).unwrap(), sealed, "a rejected entry is still rewritten");
     }
 
-    #[test]
     fn a_pinned_write_goes_ahead_while_the_in_flight_quarter_is_full() {
         let engine = engine();
         let e = measured(&engine);
@@ -2584,7 +2804,7 @@ mod needs_new_api {
                 std::thread::spawn(move || load(&p, &engine, &comp(i)))
             })
             .collect();
-        wait_entered(&gate, 4, true);
+        wait_entered(&gate, &writers, 4, true);
 
         let pinned = server(&cfg, &engine);
         pinned.pin(&sha_hex(&comp(200)));
@@ -2596,6 +2816,14 @@ mod needs_new_api {
         for w in writers {
             w.join().unwrap();
         }
+    }
+
+    #[test]
+    fn a_load_after_write_cases() {
+        crate::tests::test_support::run_cases!(
+            a_load_after_a_miss_whose_entry_appeared_is_not_rewritten_but_a_rejected_one_is,
+            a_pinned_write_goes_ahead_while_the_in_flight_quarter_is_full,
+        );
     }
 }
 
@@ -2675,7 +2903,6 @@ mod wiring {
 
     // -------------------------------------------------------------------------- recency
 
-    #[test]
     fn a_call_served_from_memory_keeps_its_entry_recent() {
         let engine = engine();
         let v = verb(0);
@@ -2707,7 +2934,6 @@ mod wiring {
 
     // ----------------------------------------------------------------------- pins
 
-    #[test]
     fn the_registered_runner_survives_a_flood() {
         let engine = engine();
         let runner = verb(900);
@@ -2728,7 +2954,6 @@ mod wiring {
         assert!(!planted[0].exists(), "an unpinned entry went in its place");
     }
 
-    #[test]
     fn a_runner_a_record_names_is_pinned_though_another_is_registered() {
         let engine = engine();
         let (r1, r2) = (runner(910), runner(911));
@@ -2788,7 +3013,6 @@ mod wiring {
         ColdWorld { _tmp: tmp, _data: data, exec: Arc::new(exec), dir }
     }
 
-    #[test]
     fn no_bound_wait_runs_under_the_pre_cache_guard() {
         let world = cold_world(1 << 30);
         let (exec, dir) = (world.exec.clone(), world.dir.clone());
@@ -2823,6 +3047,15 @@ mod wiring {
     }
 
     #[test]
+    fn a_call_served_runner_record_wait_cases() {
+        crate::tests::test_support::run_cases!(
+            a_call_served_from_memory_keeps_its_entry_recent,
+            the_registered_runner_survives_a_flood,
+            a_runner_a_record_names_is_pinned_though_another_is_registered,
+            no_bound_wait_runs_under_the_pre_cache_guard,
+        );
+    }
+
     fn a_lazy_loads_lock_wait_is_the_call_budget_not_the_deploy_budget() {
         let world = cold_world(1 << 30);
         let dir = world.dir.clone();
@@ -2838,7 +3071,6 @@ mod wiring {
         assert!(!present(&dir, &verb(1)), "nothing was written while the lock was held");
     }
 
-    #[test]
     fn a_deploy_waits_up_to_its_own_two_second_budget() {
         let world = cold_world(1 << 30);
         let dir = world.dir.clone();
@@ -2851,7 +3083,6 @@ mod wiring {
         assert!(!present(&dir, &verb(4)), "and then skips the write");
     }
 
-    #[test]
     fn a_settle_that_times_out_leaves_no_file_in_flight_and_never_undercounts() {
         let engine = engine();
         let tmp = tempfile::tempdir().unwrap();
@@ -2865,15 +3096,28 @@ mod wiring {
             let (cache, engine) = (cache.clone(), engine.clone());
             std::thread::spawn(move || load(&cache, &engine, &comp(0)))
         };
-        wait_entered(&gate, 1, true);
+        wait_entered(&gate, std::slice::from_ref(&writer), 1, true);
         let lock = hold_flock(&dir.join("bound"));
         cache.bound_seams().set_budget(Duration::from_millis(100));
         gate.release();
         writer.join().unwrap();
         drop(lock);
-        assert!(inflight_files(&dir).is_empty(), "a writer whose settle gave up unlinks its file: {:?}", inflight_files(&dir));
+        assert!(
+            inflight_files(&dir).is_empty(),
+            "a writer whose settle gave up unlinks its file: {:?}",
+            inflight_files(&dir)
+        );
         let total = stored_total(&dir).expect("the reservation was written");
         assert!(total >= entries_sum(&dir), "the total never undercounts: {total} < {}", entries_sum(&dir));
+    }
+
+    #[test]
+    fn a_lazy_loads_waits_times_cases() {
+        crate::tests::test_support::run_cases!(
+            a_lazy_loads_lock_wait_is_the_call_budget_not_the_deploy_budget,
+            a_deploy_waits_up_to_its_own_two_second_budget,
+            a_settle_that_times_out_leaves_no_file_in_flight_and_never_undercounts,
+        );
     }
 }
 
@@ -2894,7 +3138,6 @@ mod needs_wiring {
 
     // ------------------------------------------------------------------------------ runners over the cap
 
-    #[test]
     fn runners_over_the_cap_warn_stay_and_are_rewritten() {
         let engine = engine();
         let (r1, r2) = (verb(920), verb(921));
@@ -2950,15 +3193,25 @@ mod needs_wiring {
             exec.register_script_runtime("text/javascript", &r1).expect("registers");
             exec.register_script_runtime("text/x-python", &r2).expect("registers");
             let ((), layer) = capturing(|| exec.boot_compile_cache_pass(hold));
-            assert!(messages(&layer, "WARN").iter().any(|m| m.contains("RESTACT_COMPILE_CACHE_MAX_BYTES")), "the boot warning");
+            assert!(
+                messages(&layer, "WARN").iter().any(|m| m.contains("RESTACT_COMPILE_CACHE_MAX_BYTES")),
+                "the boot warning"
+            );
             let dir = fp_dir(cfg.root());
             let (c, layer) = capturing(|| exec.compile(&verb(1)));
             c.expect("Ok");
-            assert!(!present(&dir, &verb(1)) && present(&dir, &r1) && present(&dir, &r2), "only the runners are cached");
+            assert!(
+                !present(&dir, &verb(1)) && present(&dir, &r1) && present(&dir, &r2),
+                "only the runners are cached"
+            );
             assert!(
                 messages(&layer, "DEBUG").iter().any(|m| m.contains("no room beside the pinned runners")),
                 "no room beside the pinned runners, at debug: {:?}",
-                layer.events().into_iter().map(|ev| ev.fields.get("message").cloned().unwrap_or_default()).collect::<Vec<_>>()
+                layer
+                    .events()
+                    .into_iter()
+                    .map(|ev| ev.fields.get("message").cloned().unwrap_or_default())
+                    .collect::<Vec<_>>()
             );
             assert!(messages(&layer, "WARN").is_empty(), "and not a warning once the boot pass has warned");
         }
@@ -2979,7 +3232,6 @@ mod needs_wiring {
 
     // ------------------------------------------------------------------------------ the hold and the boot pass
 
-    #[test]
     fn the_hold_evicts_nothing_and_the_boot_pass_rearms() {
         let engine = engine();
         let (r1, r2) = (verb(930), verb(931));
@@ -2997,7 +3249,10 @@ mod needs_wiring {
         exec.compile(&verb(1)).expect("Ok");
         exec.compile(&verb(2)).expect("Ok");
         exec.compile(&verb(3)).expect("Ok");
-        assert!(present(&dir, &verb(1)) && present(&dir, &verb(2)), "an unpinned write that fits is written while held");
+        assert!(
+            present(&dir, &verb(1)) && present(&dir, &verb(2)),
+            "an unpinned write that fits is written while held"
+        );
         assert!(!present(&dir, &verb(3)), "one that does not fit is skipped while held");
         exec.register_script_runtime("text/x-python", &r2).expect("registers");
         assert!(present(&dir, &r2), "a pinned write past the cap is written while held");
@@ -3009,7 +3264,10 @@ mod needs_wiring {
         exec.boot_compile_cache_pass(hold);
         assert!(stats(&exec).evicted > 0, "the boot pass evicts: {:?}", stats(&exec));
         assert!(dir_sum(&dir) <= cap / 4 * 3, "down to three quarters of the cap: {}", dir_sum(&dir));
-        assert!(present(&dir, &r1) && present(&dir, &r2), "the runners registered during the hold are pinned, however old");
+        assert!(
+            present(&dir, &r1) && present(&dir, &r2),
+            "the runners registered during the hold are pinned, however old"
+        );
         let evicted = stats(&exec).evicted;
         for i in 10..16 {
             exec.compile(&verb(i)).expect("Ok");
@@ -3029,12 +3287,15 @@ mod needs_wiring {
         }
         drop(hold2);
         exec2.compile(&verb(1)).expect("Ok");
-        assert!(present(&dir2, &verb(1)) && stats(&exec2).evicted >= 1, "eviction is on once the guard is gone: {:?}", stats(&exec2));
+        assert!(
+            present(&dir2, &verb(1)) && stats(&exec2).evicted >= 1,
+            "eviction is on once the guard is gone: {:?}",
+            stats(&exec2)
+        );
     }
 
     // ------------------------------------------------------------------------------ a failed probe makes the cache read-only
 
-    #[test]
     fn a_failed_probe_makes_the_cache_read_only() {
         let engine = engine();
         let old = verb(940);
@@ -3052,7 +3313,11 @@ mod needs_wiring {
         let (hold, layer) = capturing(|| exec.hold_compile_cache());
         let warned: Vec<String> = messages(&layer, "WARN").into_iter().filter(|m| m.contains("cannot lock")).collect();
         assert_eq!(warned.len(), 1, "one warning at the probe: {:?}", messages(&layer, "WARN"));
-        assert!(warned[0].contains(&dir.display().to_string()) && warned[0].contains("read-only"), "it names the directory: {}", warned[0]);
+        assert!(
+            warned[0].contains(&dir.display().to_string()) && warned[0].contains("read-only"),
+            "it names the directory: {}",
+            warned[0]
+        );
         let fired = cache.bound_seams().fired(&FailPoint::Flock);
         assert!(fired >= 1, "the forced lock error fired at the probe");
 
@@ -3078,7 +3343,6 @@ mod needs_wiring {
 
     // ------------------------------------------------------------------------------ skip logs after the boot warning
 
-    #[test]
     fn bound_skips_warn_once_then_log_at_debug_after_the_boot_warning() {
         let engine = engine();
         let e = unit(&engine, &comp(0));
@@ -3098,10 +3362,26 @@ mod needs_wiring {
         load(&cache, &engine, &comp(0));
         load(&cache, &engine, &comp(1));
         let (_, layer) = capturing(|| cache.boot_pass(hold));
-        assert!(messages(&layer, "WARN").iter().any(|m| m.contains("RESTACT_COMPILE_CACHE_MAX_BYTES")), "the boot warning");
+        assert!(
+            messages(&layer, "WARN").iter().any(|m| m.contains("RESTACT_COMPILE_CACHE_MAX_BYTES")),
+            "the boot warning"
+        );
         let (_, layer) = capturing(|| load(&cache, &engine, &comp(2)));
         assert!(messages(&layer, "WARN").is_empty(), "no warning after it: {:?}", messages(&layer, "WARN"));
-        assert!(messages(&layer, "DEBUG").iter().any(|m| m.contains("no room beside the pinned runners")), "a debug line says why");
+        assert!(
+            messages(&layer, "DEBUG").iter().any(|m| m.contains("no room beside the pinned runners")),
+            "a debug line says why"
+        );
+    }
+
+    #[test]
+    fn runners_over_warn_evicts_probe_once_cases() {
+        crate::tests::test_support::run_cases!(
+            runners_over_the_cap_warn_stay_and_are_rewritten,
+            the_hold_evicts_nothing_and_the_boot_pass_rearms,
+            a_failed_probe_makes_the_cache_read_only,
+            bound_skips_warn_once_then_log_at_debug_after_the_boot_warning,
+        );
     }
 }
 
@@ -3127,7 +3407,9 @@ mod figures {
     fn writeback() -> (u64, u64) {
         let info = std::fs::read_to_string("/proc/meminfo").unwrap_or_default();
         let kb = |key: &str| {
-            info.lines().find_map(|l| l.strip_prefix(key)?.trim().trim_end_matches("kB").trim().parse().ok()).unwrap_or(0)
+            info.lines()
+                .find_map(|l| l.strip_prefix(key)?.trim().trim_end_matches("kB").trim().parse().ok())
+                .unwrap_or(0)
         };
         (kb("Dirty:"), kb("Writeback:"))
     }

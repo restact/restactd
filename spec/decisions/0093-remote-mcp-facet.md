@@ -1,9 +1,13 @@
 ---
 status: accepted
 summary: >-
-  An optional MCP facet mounts at /mcp on the host's own router (RESTACT_MCP=1, off by default), speaking Streamable HTTP statelessly via rmcp. It authenticates through the ordinary identity chain, refuses sub-tokens centrally, and exposes a fixed four-tool set (invoke_verb, list_verbs, list_objects, get_object), never per-route tools. Advertised as mcp-facet only when enabled.
+  An optional MCP facet mounts at /mcp on the host's own router (RESTACT_MCP=1, off by default), speaking Streamable HTTP statelessly via rmcp. It authenticates through the ordinary identity chain, refuses sub-tokens centrally, and exposes a fixed six-tool set (ADR-0211), never per-route tools. Advertised as mcp-facet only when enabled.
 ---
 # ADR-0093 — Remote MCP facet (feature `mcp-facet`)
+
+Amended by [ADR-0211](0211-mcp-facet-six-tools.md): D4's list is six tools, with `call_function` and `call_action` in place of `invoke_verb` and with `get_operation` added (amended 2026-12-21).
+
+Amended by [ADR-0212](0212-mcp-facet-failed-credential-is-http-401.md): under D3 every `POST /mcp` is authenticated before its message is read, and under D6 item 3 a refusal of the `/mcp` request itself is an HTTP response, not a tool error (amended 2026-12-22).
 
 - Feature token: `mcp-facet` (Specification Required registry addition)
 
@@ -82,7 +86,10 @@ unauthenticated caller resolves to the anonymous principal exactly as it would o
 
 - On an anonymous-open host, the facet is anonymous-open too — the same posture, one more
   door. Operators gate the facet with the same perimeter they gate the HTTP plane with.
-- **Delegated tokens ([ADR-0109] D7) are refused at the facet too**, as are the sub-tokens below.
+- **A delegated token is admitted while delegation is on, and bound as over HTTP; sub-tokens are refused, below.**
+  *Amended 2026-12-01 ([ADR-0188](0188-mcp-facet-admits-delegated-tokens.md)): this bullet said the facet refused
+  delegated tokens. Where `mcp-delegated-tokens` is advertised the facet authenticates one on each call and each
+  tool has the outcome of the equivalent HTTP request made with it; with delegation off it is `401`, as over HTTP.*
 - **Path-scoped sub-tokens ([ADR-0092], v1-narrowed) are refused at the facet.** A
   sub-token's entire v1 authority is exactly one operation — a direct `GET`/`HEAD` read of
   an in-scope stored representation — and the central deny gate already refuses

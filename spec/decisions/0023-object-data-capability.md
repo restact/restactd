@@ -13,9 +13,9 @@ A verb could only `log` and (gated) `compose`. It could not read or write the da
 bound to. That makes verbs pure input-to-output functions and omits the property that makes REST:ACT
 more than a FaaS gateway: code that **acts on server-side data** — its own object (`this`), and
 ultimately its ancestors and other ACL-permitted paths. This is the "world" / object-graph capability
-tier anticipated in [`concepts.md`](https://github.com/stackumi/restact-specs/blob/main/concepts.md) §6 and
+tier anticipated in [`concepts.md`](https://github.com/restact/restact/blob/main/concepts.md) §6 and
 [ADR-0009](0009-layered-capability-interfaces.md), reserved by name in the
-[capability-interfaces registry](https://github.com/stackumi/restact-specs/blob/main/registries/capability-interfaces.md). It reuses the property model
+[capability-interfaces registry](https://github.com/restact/restact/blob/main/registries/capability-interfaces.md). It reuses the property model
 of [ADR-0020](0020-declared-data-properties.md) (scope `instance`/`shared`, write-once `final`,
 per-property ACLs). Every verb is a component ([ADR-0024](0024-js-scripting-embed-interpret.md)), so the
 capability is exposed through WIT.
@@ -150,7 +150,7 @@ Driven by restact#583. The direction: a caller who may not read an object is ans
 object were absent, at HTTP and inside verbs. The wording: a non-reader gets whatever an absent
 object at that same path would get. The standard text is the draft's §Representations subsection
 "Refusing a caller who may not read" (`{#non-reader}`) in
-[stackumi/restact-specs#23](https://github.com/stackumi/restact-specs/pull/23), a standard change
+[restact/restact#23](https://github.com/restact/restact/pull/23), a standard change
 that merges only with the maintainer's approval. It amends this ADR's write-ACL denial answer
 (`forbidden`, Decision above), the data-plane `DELETE` answer that rests on it, and the
 ownership-gate answer of [ADR-0030](0030-object-binding-modes.md) under a coupled binding mode.
@@ -170,9 +170,12 @@ ownership-gate answer of [ADR-0030](0030-object-binding-modes.md) under a couple
   anchor walk visits strict ancestors only, so the object's own record plays no part): not-found
   under an anchor that refuses the caller both `write` and `read`; that anchor's `403` where its
   `read` admits the caller (ADR-0062 rule 5, unchanged); governed creation's `403` where no anchor
-  reaches the path and the write carries no `$policy` (ADR-0085). A verb definition or verb-property
-  write under `strict`: `409` `object-binding`, with the absent object's detail. At the verb tier the
-  same refusals are an `invocation-error` with code `not-found` or `forbidden`.
+  reaches the path and the write carries no `$policy` (ADR-0085). Where those rules admit the write and
+  its precondition holds, a write over a per-object cap is `413` `object-too-large`, counted over what
+  the caller's own writes would create, never over the stored object. (Amended 2026-12-23 (#2414),
+  accepted by Christopher Byrd.) A verb definition or verb-property write under `strict`: `409`
+  `object-binding`, with the absent object's detail. At the verb tier the same refusals are an
+  `invocation-error` with code `not-found` or `forbidden`.
 - **A3: where the absent answer is a success.** A write the creation rules admit, and a deploy under
   `auto-create`, would succeed at a free path, which the server cannot mimic. It refuses with `404`
   `not-found` and never creates the object or defines the verb; the gate never yields its

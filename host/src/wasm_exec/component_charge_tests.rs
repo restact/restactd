@@ -2,8 +2,8 @@
 use super::component_charge::{
     census_of, census_of_info, charge, default_bound, exceeds_ceiling, floor, resolve, Census, CEILING, CENSUS_VERSION,
     CHARGE_GRANULE, C_ARGUMENT, C_CANONICAL, C_COMPONENT_IMPORT, C_CORE_EXPORT, C_CORE_IMPORT, C_EXPORT_ITEM,
-    C_EXPORT_NAME, C_FUNCTION, C_GLOBAL, C_INITIALIZER, C_INTERNED_STRING, C_MEMORY_TABLE_TAG, C_MODULE, C_SEGMENT, C_TABLE_SLOT, C_TYPE,
-    C_TYPE_BYTE, C_TYPE_ENTRY, C_VALTYPE, MAX_ARTIFACT_BYTES, VARIABLE,
+    C_EXPORT_NAME, C_FUNCTION, C_GLOBAL, C_INITIALIZER, C_INTERNED_STRING, C_MEMORY_TABLE_TAG, C_MODULE, C_SEGMENT,
+    C_TABLE_SLOT, C_TYPE, C_TYPE_BYTE, C_TYPE_ENTRY, C_VALTYPE, MAX_ARTIFACT_BYTES, VARIABLE,
 };
 use wasmtime::component::Linker;
 use wasmtime::{Config, Engine};
@@ -78,7 +78,6 @@ fn numbered() -> Census {
     c
 }
 
-#[test]
 fn with_an_empty_census_the_charge_is_64_kib_plus_twice_the_image_rounded_up() {
     let e = Census::default();
     assert_eq!(charge(0, &e), CHARGE_GRANULE, "an image of 0 is the base alone");
@@ -88,7 +87,6 @@ fn with_an_empty_census_the_charge_is_64_kib_plus_twice_the_image_rounded_up() {
     assert_eq!(charge(3 * MIB, &e), 6 * MIB + CHARGE_GRANULE);
 }
 
-#[test]
 fn charge_never_decreases_and_is_always_a_granule_multiple() {
     for field in 0..FIELDS {
         let mut last = 0;
@@ -108,7 +106,6 @@ fn charge_never_decreases_and_is_always_a_granule_multiple() {
     }
 }
 
-#[test]
 fn the_largest_image_the_ceiling_accepts_is_charged_exactly_the_ceiling() {
     let e = Census::default();
     assert_eq!(charge(67_076_096, &e), 134_217_728);
@@ -120,7 +117,6 @@ fn the_largest_image_the_ceiling_accepts_is_charged_exactly_the_ceiling() {
     }
 }
 
-#[test]
 fn each_census_term_adds_its_coefficient() {
     // 65,536 items make every sum a multiple of 64 KiB, so rounding adds nothing.
     let n = 65_536;
@@ -135,7 +131,6 @@ fn each_census_term_adds_its_coefficient() {
     assert_eq!(charge(0, &all) - base, n * COEFFICIENTS.iter().sum::<u64>(), "the terms add");
 }
 
-#[test]
 fn an_overflowing_census_saturates_over_the_ceiling() {
     for field in 0..FIELDS {
         let c = only(field, u64::MAX);
@@ -153,6 +148,16 @@ fn an_overflowing_census_saturates_over_the_ceiling() {
 }
 
 #[test]
+fn charge_formula_monotonicity_ceiling_and_overflow() {
+    crate::tests::test_support::run_cases!(
+        with_an_empty_census_the_charge_is_64_kib_plus_twice_the_image_rounded_up,
+        charge_never_decreases_and_is_always_a_granule_multiple,
+        the_largest_image_the_ceiling_accepts_is_charged_exactly_the_ceiling,
+        each_census_term_adds_its_coefficient,
+        an_overflowing_census_saturates_over_the_ceiling,
+    );
+}
+
 fn census_round_trips() {
     let c = numbered();
     let bytes = c.encode();
@@ -185,64 +190,54 @@ fn census_round_trips() {
 }
 
 #[test]
-fn coefficients_are_pinned_to_the_census_version() {
+fn census_serialization_and_pinned_constants() {
+    census_round_trips();
     // A change to the table needs a version bump, and the other way round: edit both and this together.
     assert_eq!(
         (CENSUS_VERSION, COEFFICIENTS.to_vec()),
         (1, vec![80, 320, 320, 144, 320, 64, 8, 32, 16_384, 1_120, 112, 80, 288, 512, 256, 256, 256, 160, 224]),
         "the coefficient table and the census version move together"
     );
-}
-
-#[test]
-fn the_ceiling_is_twice_the_artifact_cap_and_equals_the_floor() {
     assert_eq!(CEILING, 2 * MAX_ARTIFACT_BYTES);
     assert_eq!(CEILING, 128 * MIB);
     assert_eq!(floor(), CEILING);
     assert_eq!(default_bound(), 4 * CEILING);
-}
-
-#[test]
-fn floor_and_default_are_128_and_512_mib() {
     assert_eq!(floor(), 128 * MIB, "a different ceiling moves the approved floor and goes to a maintainer");
     assert_eq!(default_bound(), 512 * MIB);
     assert_eq!(default_bound(), 4 * floor());
 }
 
 #[test]
-fn unset_gives_the_default() {
+fn bound_env_var_resolution() {
     assert_eq!(resolve(env(None)), Ok(512 * MIB));
     assert_eq!(resolve(env(None)), Ok(default_bound()));
-}
-
-#[test]
-fn a_whole_number_at_or_above_the_floor_is_taken() {
-    assert_eq!(resolve(env(Some("134217728"))), Ok(128 * MIB));
-    assert_eq!(resolve(env(Some("134217729"))), Ok(128 * MIB + 1));
-    assert_eq!(resolve(env(Some("17179869184"))), Ok(16 * 1024 * MIB), "there is no ceiling on the bound");
-}
-
-#[test]
-fn a_value_below_the_floor_is_refused_naming_the_variable_and_the_floor() {
+    for (v, want) in [("134217728", 128 * MIB), ("134217729", 128 * MIB + 1), ("17179869184", 16 * 1024 * MIB)] {
+        assert_eq!(resolve(env(Some(v))), Ok(want), "{v}");
+    }
     for v in ["134217727", "1", "65536"] {
         let e = resolve(env(Some(v))).expect_err(v);
         assert!(e.contains(VARIABLE), "{v}: {e}");
         assert!(e.contains(&floor().to_string()) || e.contains("128 MiB"), "{v} names the floor: {e}");
     }
-}
-
-#[test]
-fn zero_off_negative_fraction_and_text_are_each_refused_naming_the_variable() {
-    for v in ["0", "off", "OFF", "-1", "+1", "+134217728", "-134217728", "1.5", "134217728.0", "abc", "512MiB", "1e9", "99999999999999999999999"] {
+    for v in [
+        "",
+        "0",
+        "off",
+        "OFF",
+        "-1",
+        "+1",
+        "+134217728",
+        "-134217728",
+        "1.5",
+        "134217728.0",
+        "abc",
+        "512MiB",
+        "1e9",
+        "99999999999999999999999",
+    ] {
         let e = resolve(env(Some(v))).expect_err(v);
         assert!(e.contains(VARIABLE), "{v}: {e}");
     }
-}
-
-#[test]
-fn the_empty_string_is_refused_naming_the_variable() {
-    let e = resolve(env(Some(""))).expect_err("empty");
-    assert!(e.contains(VARIABLE), "{e}");
 }
 
 // The census: exact counts on hand-built components, compiled and serialized by the test's engine.
@@ -281,7 +276,6 @@ fn module_names(names: &[&str], section: &str) -> String {
     format!("(core module {customs})")
 }
 
-#[test]
 fn interned_strings_grow_by_one_per_distinct_name() {
     let base = census(&component(&module_names(&[], "name")));
     assert_eq!(base.interned_strings, 0, "a module with no names interns nothing");
@@ -308,15 +302,11 @@ fn interned_strings_grow_by_one_per_distinct_name() {
     );
     assert_eq!(c.interned_strings, e + 2 * m, "export names plus import module and field names");
     // Two modules in one component add.
-    let two = census(&format!(
-        "(component {} {})",
-        module_names(&["aaa", "bbb"], "name"),
-        module_names(&["ccc"], "name")
-    ));
+    let two =
+        census(&format!("(component {} {})", module_names(&["aaa", "bbb"], "name"), module_names(&["ccc"], "name")));
     assert_eq!(two.interned_strings, 3, "the counts of two modules add");
 }
 
-#[test]
 fn functions_exports_and_imports_of_core_modules_are_counted() {
     // Module a defines two functions and exports both; b imports them and defines three more.
     let c = census(
@@ -332,7 +322,6 @@ fn functions_exports_and_imports_of_core_modules_are_counted() {
     assert_eq!(c.modules, 2);
 }
 
-#[test]
 fn globals_memories_tables_and_tags_are_counted_imported_ones_too() {
     let c = census(
         r#"(component
@@ -346,7 +335,6 @@ fn globals_memories_tables_and_tags_are_counted_imported_ones_too() {
     assert_eq!(c.memories_tables_tags, (1 + 1) + (1 + 2) + (1 + 1), "a: memory and table; b: 3 memories and 2 tables");
 }
 
-#[test]
 fn a_rec_groups_members_and_each_types_parameters_and_results_are_counted() {
     let c = census(
         r#"(component (core module
@@ -359,7 +347,6 @@ fn a_rec_groups_members_and_each_types_parameters_and_results_are_counted() {
     assert_eq!(c.core_valtypes, 7, "1 + 2 + 0 + 4 across the four members");
 }
 
-#[test]
 fn duplicate_type_declarations_in_one_module_are_counted_as_declared_not_as_interned() {
     let dup: String = (0..5).map(|_| "(type (func))").collect();
     let c = census(&format!("(component (core module {dup} (func (type 0)) (func (type 4))))"));
@@ -368,7 +355,6 @@ fn duplicate_type_declarations_in_one_module_are_counted_as_declared_not_as_inte
     assert_eq!(c.functions, 2);
 }
 
-#[test]
 fn data_segments_and_passive_element_segments_are_counted_together() {
     let c = census(
         r#"(component (core module (memory 1) (table 4 funcref) (func)
@@ -377,7 +363,6 @@ fn data_segments_and_passive_element_segments_are_counted_together() {
     assert_eq!(c.segments, 3 + 2);
 }
 
-#[test]
 fn precomputed_slots_run_to_each_segments_top_gaps_included() {
     let c = census(
         r#"(component (core module (table 100 funcref) (func)
@@ -385,13 +370,10 @@ fn precomputed_slots_run_to_each_segments_top_gaps_included() {
             (elem (i32.const 50) func 0)))"#,
     );
     assert_eq!(c.table_slots, 51, "slots 0..51 of the one table, the gap between the segments counted");
-    let sparse = census(
-        r#"(component (core module (table 5000 funcref) (func) (elem (i32.const 4095) func 0)))"#,
-    );
+    let sparse = census(r#"(component (core module (table 5000 funcref) (func) (elem (i32.const 4095) func 0)))"#);
     assert_eq!(sparse.table_slots, 4096, "a one-entry segment at a high offset is charged for every slot below it");
 }
 
-#[test]
 fn static_modules_are_counted_and_a_fused_adapter_is_one_more() {
     let two = census("(component (core module (func)) (core module (func)))");
     assert_eq!(two.modules, 2);
@@ -414,6 +396,25 @@ fn static_modules_are_counted_and_a_fused_adapter_is_one_more() {
 }
 
 #[test]
+fn census_core_module_items_and_strings() {
+    crate::tests::test_support::run_cases!(
+        interned_strings_grow_by_one_per_distinct_name,
+        functions_exports_and_imports_of_core_modules_are_counted,
+        globals_memories_tables_and_tags_are_counted_imported_ones_too,
+    );
+}
+
+#[test]
+fn census_core_types_segments_slots_and_adapters() {
+    crate::tests::test_support::run_cases!(
+        a_rec_groups_members_and_each_types_parameters_and_results_are_counted,
+        duplicate_type_declarations_in_one_module_are_counted_as_declared_not_as_interned,
+        data_segments_and_passive_element_segments_are_counted_together,
+        precomputed_slots_run_to_each_segments_top_gaps_included,
+        static_modules_are_counted_and_a_fused_adapter_is_one_more,
+    );
+}
+
 fn component_type_bytes_grow_with_a_records_field_count() {
     let rec = |n: usize| -> u64 {
         let fields: String = (0..n).map(|i| format!(r#" (field "f{i}" u32)"#)).collect();
@@ -437,7 +438,6 @@ fn fan_out(k: usize, ascription: &str) -> String {
     )
 }
 
-#[test]
 fn an_instance_exported_under_several_names_two_levels_deep_counts_every_copy() {
     // 27 type leaves, plus the root's instance, 3 copies of the second and 9 of the first: 40 items; the root's
     // one name, 3 + 9 + 27 below it: 40 names.
@@ -447,15 +447,19 @@ fn an_instance_exported_under_several_names_two_levels_deep_counts_every_copy() 
     assert_eq!((c4.export_items, c4.export_names), (4 * 4 * 4 + 1 + 4 + 16, 1 + 4 + 16 + 64));
 }
 
-#[test]
-fn an_export_ascribed_the_empty_instance_type_is_counted_the_same() {
+fn an_export_ascribed_the_empty_instance_type_is_counted_as_wasmtime_records_it() {
+    // The inliner records only what the ascribed type exports, so the census, which reads its output,
+    // counts the root alone.
     let plain = census(&fan_out(3, ""));
     let ascribed = census(&fan_out(3, "(instance)"));
-    assert_eq!((ascribed.export_items, ascribed.export_names), (40, 40), "the ascription hides no leaf");
-    assert_eq!((plain.export_items, plain.export_names), (ascribed.export_items, ascribed.export_names));
+    assert_eq!((plain.export_items, plain.export_names), (40, 40));
+    assert_eq!(
+        (ascribed.export_items, ascribed.export_names),
+        (1, 1),
+        "the ascribed type exports nothing below the root"
+    );
 }
 
-#[test]
 fn initializers_and_arguments_count_apart() {
     let none: String = (0..5).map(|_| "(core instance (instantiate $m))").collect();
     let c = census(&format!("(component (core module $m) {none})"));
@@ -487,7 +491,6 @@ fn lifts_and_lowers(k: usize) -> String {
     )
 }
 
-#[test]
 fn canonical_entries_grow_with_each_lift_and_lower() {
     let n = |k: usize| census(&lifts_and_lowers(k)).canonical_entries;
     let (a, b, c) = (n(2), n(12), n(22));
@@ -496,7 +499,6 @@ fn canonical_entries_grow_with_each_lift_and_lower() {
     assert_eq!(b - a, c - b, "linear in the number of lift and lower pairs");
 }
 
-#[test]
 fn component_imports_are_counted() {
     let n = |k: usize| -> u64 {
         let imports: String = (0..k).map(|i| format!(r#"(import "f{i}" (func $f{i}))"#)).collect();
@@ -509,7 +511,6 @@ fn component_imports_are_counted() {
     assert!(b > a);
 }
 
-#[test]
 fn a_component_importing_a_core_module_is_counted_but_can_never_be_kept() {
     // The `Import` kind of field 18 (a name-keyed map of arguments) arises only from an imported core module.
     // No host linker supplies one, so no entry that uses it is kept and field 18 needs no coefficient of its own.
@@ -522,13 +523,32 @@ fn a_component_importing_a_core_module_is_counted_but_can_never_be_kept() {
     let c = census_of(&artifact).expect("the census counts the Import arguments");
     assert!(c.instantiation_args >= 1, "{c:?}");
     let engine = engine();
-    let (component, _) = crate::compile_cache::load_component(None, &engine, &wat::parse_str(wat).expect("wat")).expect("compile");
+    let (component, _) =
+        crate::compile_cache::load_component(None, &engine, &wat::parse_str(wat).expect("wat")).expect("compile");
     let linker: Linker<()> = Linker::new(&engine);
     let kept: Result<_, _> = linker.instantiate_pre(&component);
     assert!(kept.is_err(), "an empty linker cannot satisfy an imported core module");
 }
 
 #[test]
+fn census_component_types_and_export_fan_out() {
+    crate::tests::test_support::run_cases!(
+        component_type_bytes_grow_with_a_records_field_count,
+        an_instance_exported_under_several_names_two_levels_deep_counts_every_copy,
+        an_export_ascribed_the_empty_instance_type_is_counted_as_wasmtime_records_it,
+    );
+}
+
+#[test]
+fn census_initializers_canonicals_and_imports() {
+    crate::tests::test_support::run_cases!(
+        initializers_and_arguments_count_apart,
+        canonical_entries_grow_with_each_lift_and_lower,
+        component_imports_are_counted,
+        a_component_importing_a_core_module_is_counted_but_can_never_be_kept,
+    );
+}
+
 fn a_non_elf_artifact_a_truncated_one_and_one_with_no_info_section_are_each_an_error() {
     assert!(census_of(b"this is not an ELF file").is_err());
     assert!(census_of(&[]).is_err());
@@ -563,7 +583,6 @@ fn info_section(elf: &[u8]) -> Vec<u8> {
     panic!("no .wasmtime.info section")
 }
 
-#[test]
 fn a_trailing_byte_fails_the_decode() {
     // `postcard::from_bytes`, which the load uses, ignores a remainder; the census refuses one, so a format
     // that appended a field cannot be counted as if it had not.
@@ -578,15 +597,17 @@ fn a_trailing_byte_fails_the_decode() {
     assert!(census_of_info(&[]).is_err());
 }
 
-#[test]
 fn one_wasmtime_environ_at_wasmtime_s_version() {
     // Two copies would decode the artifact with a format that is not the one Wasmtime loads.
     let lock = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).parent().expect("workspace root").join("Cargo.lock");
-    let text = std::fs::read_to_string(&lock).unwrap_or_else(|e| panic!("Cargo.lock is unreadable at {}: {e}", lock.display()));
+    let text = std::fs::read_to_string(&lock)
+        .unwrap_or_else(|e| panic!("Cargo.lock is unreadable at {}: {e}", lock.display()));
     let versions = |name: &str| -> Vec<String> {
         text.split("[[package]]")
             .filter(|b| b.lines().any(|l| l.trim() == format!("name = \"{name}\"")))
-            .filter_map(|b| b.lines().find_map(|l| l.trim().strip_prefix("version = ").map(|v| v.trim_matches('"').to_string())))
+            .filter_map(|b| {
+                b.lines().find_map(|l| l.trim().strip_prefix("version = ").map(|v| v.trim_matches('"').to_string()))
+            })
             .collect()
     };
     let (env, wasmtime) = (versions("wasmtime-environ"), versions("wasmtime"));
@@ -594,3 +615,11 @@ fn one_wasmtime_environ_at_wasmtime_s_version() {
     assert_eq!(env, wasmtime, "exactly one wasmtime-environ, at wasmtime's version");
 }
 
+#[test]
+fn census_invalid_artifacts_trailing_byte_and_lockfile_version() {
+    crate::tests::test_support::run_cases!(
+        a_non_elf_artifact_a_truncated_one_and_one_with_no_info_section_are_each_an_error,
+        a_trailing_byte_fails_the_decode,
+        one_wasmtime_environ_at_wasmtime_s_version,
+    );
+}

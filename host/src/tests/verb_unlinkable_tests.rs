@@ -19,6 +19,8 @@
 //! Run with `CARGO_BUILD_JOBS=3 cargo test -p restactd verb_unlinkable -- --test-threads=2`.
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
+use std::collections::hash_map::RandomState;
+use std::hash::{BuildHasher, Hasher};
 use std::sync::Arc;
 
 use axum::body::Body;
@@ -28,9 +30,9 @@ use tower::ServiceExt;
 
 use crate::auth::Principal;
 use crate::executors::Executor;
-use crate::tests::grants_tests::{backends, state_on, uniq};
 use crate::process_exec::ProcessExecutor;
 use crate::store::{sha256_hex, FsStore, Store};
+use crate::tests::grants_tests::{backends, state_on, uniq};
 use crate::wasm_exec::{Limits, WasmtimeExecutor};
 use crate::AppState;
 
@@ -54,7 +56,9 @@ fn cases() -> Vec<Case> {
         Case {
             label: "removed interface",
             import: REMOVED_IMPORT,
-            wasm: crate::tests::link_at_deploy_tests::verb_component(&format!(r#"(import "{REMOVED_IMPORT}" (instance (export "gone" (func))))"#)),
+            wasm: crate::tests::link_at_deploy_tests::verb_component(&format!(
+                r#"(import "{REMOVED_IMPORT}" (instance (export "gone" (func))))"#
+            )),
             known_at_boot: true,
         },
         Case {
@@ -102,7 +106,11 @@ fn assert_unlinkable(got: &(u16, String, String), route: &str, case: &Case, ctx:
     let (status, code, detail) = got;
     assert_eq!((*status, code.as_str()), (500, "verb-unlinkable"), "{ctx}: {code}: {detail}");
     assert!(detail.contains(route), "{ctx}: the detail names the verb route `{route}`: {detail}");
-    assert!(detail.contains(case.import.split('@').next().unwrap()), "{ctx}: the detail names the import `{}`: {detail}", case.import);
+    assert!(
+        detail.contains(case.import.split('@').next().unwrap()),
+        "{ctx}: the detail names the import `{}`: {detail}",
+        case.import
+    );
     assert!(!detail.to_lowercase().contains("trapped"), "{ctx}: the guest never ran, so it did not trap: {detail}");
 }
 
@@ -117,10 +125,7 @@ fn each_inprocess_backend(case: &Case, mut f: impl FnMut(&str, &str, Arc<dyn Sto
 
 /// An Fs data directory and the process-isolation executor over it (the worker opens the same
 /// directory as its own store). Returns (store, in-process executor, process executor, keep-alive).
-fn process_over_fs(
-    case: &Case,
-    route: &str,
-) -> (Arc<dyn Store>, Arc<dyn Executor>, tempfile::TempDir) {
+fn process_over_fs(case: &Case, route: &str) -> (Arc<dyn Store>, Arc<dyn Executor>, tempfile::TempDir) {
     let dir = tempfile::tempdir().unwrap();
     let fs = Arc::new(FsStore::open(crate::store::fs_store_root(dir.path())).unwrap());
     fs.page_token_key(&[7u8; 32]).expect("page-token key");
@@ -136,7 +141,6 @@ fn process_over_fs(
 
 // ---- 1. the answer ---------------------------------------------------------------------------
 
-#[test]
 fn invoking_a_stored_verb_that_no_longer_links_is_500_verb_unlinkable() {
     for case in cases() {
         each_inprocess_backend(&case, |ctx, route, store| {
@@ -146,7 +150,6 @@ fn invoking_a_stored_verb_that_no_longer_links_is_500_verb_unlinkable() {
     }
 }
 
-#[test]
 fn process_isolation_answers_the_same_500_verb_unlinkable() {
     for case in cases() {
         let route = format!("{}:probe", tag());
@@ -176,7 +179,6 @@ fn cache_cfg(dir: &std::path::Path) -> crate::compile_cache::CompileCacheConfig 
     .expect("a fresh private root enables the disk cache")
 }
 
-#[test]
 fn a_link_failure_is_remembered_so_later_calls_load_nothing_more() {
     for case in cases() {
         let data = tempfile::tempdir().unwrap();
@@ -190,7 +192,10 @@ fn a_link_failure_is_remembered_so_later_calls_load_nothing_more() {
         assert_unlinkable(&first, &route, &case, ctx);
         let after_first = loads(&exec);
         if !case.known_at_boot {
-            assert!(after_first >= 1, "{ctx}: linking a changed signature must load the component once (the probe is live)");
+            assert!(
+                after_first >= 1,
+                "{ctx}: linking a changed signature must load the component once (the probe is live)"
+            );
         }
         for n in 2..=3 {
             let again = call(&exec, &route);
@@ -204,15 +209,26 @@ fn a_link_failure_is_remembered_so_later_calls_load_nothing_more() {
 
 /// What discovery shows for `route`: everything but the limits object, which has no equality.
 fn descriptor(exec: &dyn Executor, route: &str) -> String {
-    let d = exec.descriptors().into_iter().find(|d| d.route == route).unwrap_or_else(|| panic!("{route} is not in discovery"));
+    let d = exec
+        .descriptors()
+        .into_iter()
+        .find(|d| d.route == route)
+        .unwrap_or_else(|| panic!("{route} is not in discovery"));
     format!(
         "{} {} {:?} {:?} {:?} {} {}{}{}{}",
-        d.route, d.name, d.kind, d.imports, d.allowed_calls, d.source_media_type,
-        d.granted_compose as u8, d.granted_data as u8, d.granted_event as u8, d.granted_llm as u8
+        d.route,
+        d.name,
+        d.kind,
+        d.imports,
+        d.allowed_calls,
+        d.source_media_type,
+        d.granted_compose as u8,
+        d.granted_data as u8,
+        d.granted_event as u8,
+        d.granted_llm as u8
     )
 }
 
-#[test]
 fn an_unlinkable_verb_stays_listed_with_its_descriptor_unchanged() {
     for case in cases() {
         each_inprocess_backend(&case, |ctx, route, store| {
@@ -227,7 +243,12 @@ fn an_unlinkable_verb_stays_listed_with_its_descriptor_unchanged() {
 }
 
 async fn http(st: &Arc<AppState>, uri: &str) -> (StatusCode, Value, String) {
-    let r = Request::builder().method("GET").uri(uri).header(header::ACCEPT, "application/json").body(Body::empty()).unwrap();
+    let r = Request::builder()
+        .method("GET")
+        .uri(uri)
+        .header(header::ACCEPT, "application/json")
+        .body(Body::empty())
+        .unwrap();
     let resp = crate::grants::test_router(st).oneshot(r).await.expect("response");
     let status = resp.status();
     let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX).await.unwrap();
@@ -243,7 +264,7 @@ async fn http_get_of_an_unlinkable_verb_is_a_500_problem_and_discovery_still_lis
             seed(be.store.as_ref(), &route, &case);
             let st = state_on(be.store.clone());
             let ctx = format!("{}/{}", be.name, case.label);
-            let (s, body, text) = http(&st, &format!("/v1/{route}")).await;
+            let (s, body, text) = http(&st, &format!("/act/{route}")).await;
             assert_eq!(s, StatusCode::INTERNAL_SERVER_ERROR, "{ctx}: {text}");
             assert_eq!(body["restact_code"], "verb-unlinkable", "{ctx}: {text}");
             let detail = body["detail"].as_str().unwrap_or_default();
@@ -276,18 +297,24 @@ fn lines_for<'a>(text: &'a str, route: &str) -> Vec<&'a str> {
     text.lines().filter(|l| l.contains("verb-unlinkable:") && l.contains(route)).collect()
 }
 
-#[test]
 fn each_unlinkable_verb_is_logged_once_at_boot_or_on_its_first_failed_link_never_per_call() {
     for case in cases() {
         each_inprocess_backend(&case, |ctx, route, store| {
             let (exec, boot) = logged(|| WasmtimeExecutor::new(store).unwrap());
             let at_boot = lines_for(&boot, route);
             if case.known_at_boot {
-                assert_eq!(at_boot.len(), 1, "{ctx}: the stored import names show it cannot link, so boot logs it once: {boot}");
+                assert_eq!(
+                    at_boot.len(),
+                    1,
+                    "{ctx}: the stored import names show it cannot link, so boot logs it once: {boot}"
+                );
                 let l = at_boot[0];
                 assert!(l.contains(case.import.split('@').next().unwrap()), "{ctx}: the line names the import: {l}");
             } else {
-                assert!(at_boot.is_empty(), "{ctx}: the host does not link at boot, so a changed signature is not yet logged: {boot}");
+                assert!(
+                    at_boot.is_empty(),
+                    "{ctx}: the host does not link at boot, so a changed signature is not yet logged: {boot}"
+                );
             }
             let (_, calls) = logged(|| {
                 for _ in 0..3 {
@@ -296,7 +323,11 @@ fn each_unlinkable_verb_is_logged_once_at_boot_or_on_its_first_failed_link_never
             });
             let in_calls = lines_for(&calls, route);
             let expected = if case.known_at_boot { 0 } else { 1 };
-            assert_eq!(in_calls.len(), expected, "{ctx}: three calls log {expected} line(s) in total, not one per call: {calls}");
+            assert_eq!(
+                in_calls.len(),
+                expected,
+                "{ctx}: three calls log {expected} line(s) in total, not one per call: {calls}"
+            );
             if let Some(l) = in_calls.first() {
                 assert!(l.contains(case.import.split('@').next().unwrap()), "{ctx}: the line names the import: {l}");
             }
@@ -324,8 +355,11 @@ impl Host {
     fn start(dir: &std::path::Path, isolated: bool, secret: Option<&str>) -> Host {
         let errlog = dir.join("host.stderr");
         let outlog = dir.join("host.stdout");
-        let js = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../examples/js-runner/target/wasm32-wasip2/release/js_runner.wasm");
-        let mut cmd = crate::tests::test_support::host_command(crate::tests::delegation_stamp_tests::host_binary().expect("restactd binary"));
+        let js = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../examples/js-runner/target/wasm32-wasip2/release/js_runner.wasm");
+        let mut cmd = crate::tests::test_support::host_command(
+            crate::tests::delegation_stamp_tests::host_binary().expect("restactd binary"),
+        );
         cmd.env("RESTACT_BIND", "127.0.0.1:0")
             .env("RESTACT_DATA_DIR", dir)
             .env("RESTACT_JS_RUNNER_WASM", js)
@@ -350,7 +384,11 @@ impl Host {
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(300);
         loop {
             let out = std::fs::read_to_string(&outlog).unwrap_or_default();
-            if let Some(port) = out.lines().find_map(|l| l.strip_prefix("REST:ACT host on http://")).and_then(|a| a.trim().rsplit(':').next()?.parse::<u16>().ok()) {
+            if let Some(port) = out
+                .lines()
+                .find_map(|l| l.strip_prefix("REST:ACT host on http://"))
+                .and_then(|a| a.trim().rsplit(':').next()?.parse::<u16>().ok())
+            {
                 host.port = port;
                 break;
             }
@@ -358,7 +396,11 @@ impl Host {
                 let log = std::fs::read_to_string(&host.errlog).unwrap_or_default();
                 let tail: Vec<&str> = log.lines().rev().take(40).collect();
                 let tail: Vec<&str> = tail.into_iter().rev().collect();
-                panic!("the host never printed its address (exited: {:?}); stderr tail:\n{}", host.child.try_wait(), tail.join("\n"));
+                panic!(
+                    "the host never printed its address (exited: {:?}); stderr tail:\n{}",
+                    host.child.try_wait(),
+                    tail.join("\n")
+                );
             }
             std::thread::sleep(std::time::Duration::from_millis(100));
         }
@@ -371,7 +413,11 @@ impl Host {
                 let log = std::fs::read_to_string(&host.errlog).unwrap_or_default();
                 let tail: Vec<&str> = log.lines().rev().take(40).collect();
                 let tail: Vec<&str> = tail.into_iter().rev().collect();
-                panic!("the host never became healthy (exited: {:?}); stderr tail:\n{}", host.child.try_wait(), tail.join("\n"));
+                panic!(
+                    "the host never became healthy (exited: {:?}); stderr tail:\n{}",
+                    host.child.try_wait(),
+                    tail.join("\n")
+                );
             }
             std::thread::sleep(std::time::Duration::from_millis(100));
         }
@@ -409,7 +455,12 @@ impl Host {
         if let Some(a) = &auth {
             h.push(("Authorization", a));
         }
-        let (s, b) = self.request("POST", &format!("/v1/modules?verb={route}&kind=function&lang=text/javascript&wall_ms=30000&calls={calls}"), &h, src);
+        let (s, b) = self.request(
+            "POST",
+            &format!("/act/modules?verb={route}&kind=function&lang=text/javascript&wall_ms=30000&calls={calls}"),
+            &h,
+            src,
+        );
         assert!(s == 200 || s == 201, "deploy {route}: {s} {b}");
     }
 
@@ -422,7 +473,8 @@ impl Host {
 fn seeded_dir(f: impl FnOnce(&FsStore)) -> tempfile::TempDir {
     let dir = tempfile::tempdir().unwrap();
     // The key goes where the server looks for it, beside `store/`.
-    let fs = FsStore::open(crate::store::fs_store_root(dir.path())).unwrap().with_identity_key_dir(dir.path().to_path_buf());
+    let fs =
+        FsStore::open(crate::store::fs_store_root(dir.path())).unwrap().with_identity_key_dir(dir.path().to_path_buf());
     fs.page_token_key(&[7u8; 32]).expect("page-token key");
     // A store with data boots only with its identity key (ADR-0173 D3).
     crate::identity::IdentityConfig::for_store(&fs).expect("identity key");
@@ -448,38 +500,55 @@ fn seed_with(store: &dyn Store, route: &str, case: &Case, extra: Value) {
 
 /// The `restact_code` of a problem body.
 fn code_of(body: &str) -> String {
-    serde_json::from_str::<Value>(body).ok().and_then(|v| v["restact_code"].as_str().map(str::to_string)).unwrap_or_default()
+    serde_json::from_str::<Value>(body)
+        .ok()
+        .and_then(|v| v["restact_code"].as_str().map(str::to_string))
+        .unwrap_or_default()
+}
+
+/// An HS256 key made at run time, at the host's 32-byte minimum.
+fn jwt_key() -> String {
+    let part = || RandomState::new().build_hasher().finish();
+    format!("{:016x}{:016x}", part(), part())
 }
 
 /// A process-isolated host logs each unlinkable verb once across several calls, however many
 /// workers they spawn.
-#[test]
 fn a_process_isolated_host_logs_each_unlinkable_verb_once_across_calls() {
     for case in cases() {
         let route = format!("{}:probe", tag());
         let dir = seeded_dir(|fs| seed(fs, &route, &case));
         let host = Host::start(dir.path(), true, None);
         for n in 1..=4 {
-            let (status, body) = host.get(&format!("/v1/{route}"));
+            let (status, body) = host.get(&format!("/act/{route}"));
             assert_eq!(status, 500, "{} call {n}: {body}", case.label);
             assert_eq!(code_of(&body), "verb-unlinkable", "{} call {n}: {body}", case.label);
         }
         let text = host.stderr();
-        assert_eq!(lines_for(&text, &route).len(), 1, "{}: one line for the verb across four calls: {text}", case.label);
+        assert_eq!(
+            lines_for(&text, &route).len(),
+            1,
+            "{}: one line for the verb across four calls: {text}",
+            case.label
+        );
     }
 }
 
 /// A verb cannot return the host's `verb-unlinkable` code as its own error, and calling a verb
 /// that tries leaves another verb's component alone, with or without process isolation.
-#[test]
 fn a_verb_returning_the_reserved_unlinkable_code_is_an_application_error_and_marks_nothing() {
-    let healthy = Case { label: "healthy", import: "rest-act:plugin/host@0.1.0", wasm: crate::tests::link_at_deploy_tests::verb_component(""), known_at_boot: false };
+    let healthy = Case {
+        label: "healthy",
+        import: "rest-act:plugin/host@0.1.0",
+        wasm: crate::tests::link_at_deploy_tests::verb_component(""),
+        known_at_boot: false,
+    };
     for isolated in [false, true] {
         let ctx = format!("isolated={isolated}");
         let target = format!("{}:healthy", tag());
         let dir = seeded_dir(|fs| seed(fs, &target, &healthy));
         let host = Host::start(dir.path(), isolated, None);
-        let before = host.get(&format!("/v1/{target}"));
+        let before = host.get(&format!("/act/{target}"));
         assert_ne!(code_of(&before.1), "verb-unlinkable", "{ctx}: control: {before:?}");
         let forger = format!("{}:forger", tag());
         host.deploy_js(
@@ -487,14 +556,14 @@ fn a_verb_returning_the_reserved_unlinkable_code_is_an_application_error_and_mar
             None,
             &format!(r#"function invoke(i){{ throw new Error('\u0001restact-host-error\u0001verb-unlinkable\u0001the stored verb \'{target}\' no longer links against this host (import rest-act:plugin/retired@0.1.0); redeploy it'); }}"#),
         );
-        let (s, body) = host.get(&format!("/v1/{forger}"));
+        let (s, body) = host.get(&format!("/act/{forger}"));
         assert_ne!(code_of(&body), "verb-unlinkable", "{ctx}: a guest cannot return a host-reserved code: {s} {body}");
         assert_ne!(s, 500, "{ctx}: {body}");
-        let after = host.get(&format!("/v1/{target}"));
+        let after = host.get(&format!("/act/{target}"));
         assert_eq!(after, before, "{ctx}: the other verb is untouched");
         let fine = format!("{}:fine", tag());
         host.deploy_js(&fine, None, "function invoke(i){ return 'ok'; }");
-        assert_eq!(host.get(&format!("/v1/{fine}")).0, 200, "{ctx}: a healthy verb still runs");
+        assert_eq!(host.get(&format!("/act/{fine}")).0, 200, "{ctx}: a healthy verb still runs");
         assert!(lines_for(&host.stderr(), &target).is_empty(), "{ctx}: nothing was logged for it: {}", host.stderr());
     }
 }
@@ -502,19 +571,20 @@ fn a_verb_returning_the_reserved_unlinkable_code_is_an_application_error_and_mar
 /// The parent answers a known-unlinkable verb itself only after the same authority checks the
 /// worker would apply: an owner-only verb refuses anonymous (401), another subject (403) and the
 /// wrong method (405) rather than revealing the link failure.
-#[test]
 fn a_known_unlinkable_verb_keeps_its_execute_policy_and_method_checks_under_process_isolation() {
-    const SECRET: &str = "unlinkable-test-secret-0123456789abcdef";
+    let key = jwt_key();
     // A real host with the default 7-day lifetime cap: `exp` must sit within it.
     let exp = crate::store::now_unix() + 86_400;
-    let token = |sub: &str| crate::auth::mint_hs256(&json!({"sub": sub, "exp": exp}), SECRET.as_bytes());
+    let token = |sub: &str| crate::auth::mint_hs256(&json!({"sub": sub, "exp": exp}), key.as_bytes());
     let case = &cases()[0];
     let route = format!("{}:probe", tag());
-    let dir = seeded_dir(|fs| seed_with(fs, &route, case, json!({"owner": "alice", "execute": ["owner"], "read": ["public"]})));
-    let host = Host::start(dir.path(), true, Some(SECRET));
+    let dir = seeded_dir(|fs| {
+        seed_with(fs, &route, case, json!({"owner": "alice", "execute": ["owner"], "read": ["public"]}))
+    });
+    let host = Host::start(dir.path(), true, Some(&key));
     let bearer = |t: &str| format!("Bearer {t}");
     let (alice, bob) = (bearer(&token("alice")), bearer(&token("bob")));
-    let path = format!("/v1/{route}");
+    let path = format!("/act/{route}");
     for n in 1..=2 {
         let (s, b) = host.request("GET", &path, &[("Authorization", &alice)], "");
         assert_eq!((s, code_of(&b).as_str()), (500, "verb-unlinkable"), "owner call {n}: {b}");
@@ -527,9 +597,48 @@ fn a_known_unlinkable_verb_keeps_its_execute_policy_and_method_checks_under_proc
     assert_eq!(s, 405, "the wrong method, after the hash is known: {b}");
 }
 
+/// While a `readers:` rule cannot be checked, the parent does not name the link failure: the answer is the undecided
+/// `503` (ADR-0108 D7), and the `500` is back once the store reads again.
+fn a_known_unlinkable_verb_whose_readers_rule_cannot_be_checked_is_503_under_process_isolation() {
+    let key = jwt_key();
+    let exp = crate::store::now_unix() + 86_400;
+    let bearer =
+        |sub: &str| format!("Bearer {}", crate::auth::mint_hs256(&json!({"sub": sub, "exp": exp}), key.as_bytes()));
+    let (alice, bob) = (bearer("alice"), bearer("bob"));
+    let case = &cases()[0];
+    let (route, acl) = (format!("{}:probe", tag()), format!("{}acl", tag()));
+    let dir = seeded_dir(|fs| {
+        seed_with(
+            fs,
+            &route,
+            case,
+            json!({"owner": "alice", "execute": [format!("readers:{acl}")], "read": ["public"]}),
+        )
+    });
+    let host = Host::start(dir.path(), true, Some(&key));
+    let path = format!("/act/{route}");
+    let call = || host.request("GET", &path, &[("Authorization", &bob)], "");
+    let object = json!({"$policy": {"read": ["public"], "write": ["owner"], "delete": ["owner"]}}).to_string();
+    let fields = [("Authorization", alice.as_str()), ("Content-Type", "application/json")];
+    let (s, b) = host.request("PUT", &format!("/act/{acl}"), &fields, &object);
+    assert!(s == 200 || s == 201, "setup: the named object: {s} {b}");
+    let (s, b) = call();
+    assert_eq!((s, code_of(&b).as_str()), (500, "verb-unlinkable"), "control: {b}");
+
+    let record =
+        crate::store::fs_store_root(dir.path()).join("state").join(format!("{}.json", sha256_hex(acl.as_bytes())));
+    let saved = std::fs::read(&record).expect("the named object's record");
+    std::fs::write(&record, b"{").expect("inject the fault");
+    let (s, b) = call();
+    std::fs::write(&record, saved).expect("restore");
+    assert_eq!((s, code_of(&b).as_str()), (503, "unavailable"), "while the rule cannot be checked: {b}");
+    assert!(b.contains(crate::wasm_exec::UNDECIDED_DETAIL), "the undecided answer: {b}");
+    let (s, b) = call();
+    assert_eq!((s, code_of(&b).as_str()), (500, "verb-unlinkable"), "after the store reads again: {b}");
+}
+
 /// A `runs_as=owner` verb is never answered from the parent's map: the worker decides, since it
 /// applies the delegation checks first.
-#[test]
 fn a_runs_as_owner_unlinkable_verb_is_left_to_the_worker() {
     let case = &cases()[0];
     for owner in [false, true] {
@@ -544,14 +653,15 @@ fn a_runs_as_owner_unlinkable_verb_is_left_to_the_worker() {
 
 /// The boot line is keyed by the component too: a redeploy to a different unlinkable component
 /// is logged again.
-#[test]
 fn a_redeploy_to_a_different_unlinkable_component_is_logged_again() {
     let a = &cases()[0];
     let other = "rest-act:plugin/retired-too@0.1.0";
     let b = &Case {
         label: "another removed interface",
         import: other,
-        wasm: crate::tests::link_at_deploy_tests::verb_component(&format!(r#"(import "{other}" (instance (export "gone" (func))))"#)),
+        wasm: crate::tests::link_at_deploy_tests::verb_component(&format!(
+            r#"(import "{other}" (instance (export "gone" (func))))"#
+        )),
         known_at_boot: true,
     };
     let be = &backends()[1];
@@ -568,7 +678,6 @@ fn a_redeploy_to_a_different_unlinkable_component_is_logged_again() {
 }
 
 /// A wildcard verb is named by its deployed pattern, not by the caller's concrete route.
-#[test]
 fn the_detail_and_the_log_name_the_deployed_route_pattern() {
     let case = &cases()[0];
     for be in backends() {
@@ -583,7 +692,6 @@ fn the_detail_and_the_log_name_the_deployed_route_pattern() {
 }
 
 /// A changed signature names the function the linker rejected, as deploy does.
-#[test]
 fn the_detail_names_the_function_the_linker_rejected() {
     let case = &cases()[1];
     let be = &backends()[0];
@@ -597,7 +705,6 @@ fn the_detail_names_the_function_the_linker_rejected() {
 /// A verb that passes on a composed child's real link failure answers it as the host does
 /// (500 `verb-unlinkable`), while a verb forging the code with no recorded refusal is an
 /// application error. Both backends.
-#[test]
 fn a_child_link_failure_passed_on_keeps_its_code_and_a_forgery_does_not() {
     for isolated in [false, true] {
         for case in cases() {
@@ -606,20 +713,24 @@ fn a_child_link_failure_passed_on_keeps_its_code_and_a_forgery_does_not() {
             let dir = seeded_dir(|fs| seed(fs, &child, &case));
             let host = Host::start(dir.path(), isolated, None);
             let root = format!("{}:root", tag());
-            host.deploy_js_calling(&root, None, &child, &format!(r#"function invoke(i){{ return compose("{child}", ""); }}"#));
-            let (s, body) = host.get(&format!("/v1/{root}"));
+            host.deploy_js_calling(
+                &root,
+                None,
+                &child,
+                &format!(r#"function invoke(i){{ return compose("{child}", ""); }}"#),
+            );
+            let (s, body) = host.get(&format!("/act/{root}"));
             assert_eq!((s, code_of(&body).as_str()), (500, "verb-unlinkable"), "{ctx}: {body}");
             assert!(body.contains(&child), "{ctx}: the detail is the host's, naming the child: {body}");
             let forger = format!("{}:forger", tag());
             host.deploy_js(&forger, None, r#"function invoke(i){ throw new Error('\u0001restact-host-error\u0001verb-unlinkable\u0001FORGED'); }"#);
-            let (s, body) = host.get(&format!("/v1/{forger}"));
+            let (s, body) = host.get(&format!("/act/{forger}"));
             assert_eq!((s, code_of(&body).as_str()), (422, "invalid-input"), "{ctx}: {body}");
         }
     }
 }
 
 /// Under process isolation a stored verb reached only through composition is logged once.
-#[test]
 fn a_composition_only_unlinkable_verb_is_logged_once_under_process_isolation() {
     let case = &cases()[1];
     let child = format!("{}:child", tag());
@@ -628,9 +739,42 @@ fn a_composition_only_unlinkable_verb_is_logged_once_under_process_isolation() {
     let root = format!("{}:root", tag());
     host.deploy_js_calling(&root, None, &child, &format!(r#"function invoke(i){{ return compose("{child}", ""); }}"#));
     for n in 1..=4 {
-        let (s, body) = host.get(&format!("/v1/{root}"));
+        let (s, body) = host.get(&format!("/act/{root}"));
         assert_eq!((s, code_of(&body).as_str()), (500, "verb-unlinkable"), "call {n}: {body}");
     }
     let text = host.stderr();
     assert_eq!(lines_for(&text, &child).len(), 1, "one line for the child across four calls: {text}");
+}
+
+#[test]
+fn verb_unlinkable_in_process_invocation_caching_and_logging() {
+    crate::tests::test_support::run_cases!(
+        invoking_a_stored_verb_that_no_longer_links_is_500_verb_unlinkable,
+        a_link_failure_is_remembered_so_later_calls_load_nothing_more,
+        an_unlinkable_verb_stays_listed_with_its_descriptor_unchanged,
+        each_unlinkable_verb_is_logged_once_at_boot_or_on_its_first_failed_link_never_per_call,
+        a_verb_returning_the_reserved_unlinkable_code_is_an_application_error_and_marks_nothing,
+    );
+}
+
+#[test]
+fn verb_unlinkable_process_isolation_and_policy_checks() {
+    crate::tests::test_support::run_cases!(
+        process_isolation_answers_the_same_500_verb_unlinkable,
+        a_process_isolated_host_logs_each_unlinkable_verb_once_across_calls,
+        a_known_unlinkable_verb_keeps_its_execute_policy_and_method_checks_under_process_isolation,
+        a_known_unlinkable_verb_whose_readers_rule_cannot_be_checked_is_503_under_process_isolation,
+        a_runs_as_owner_unlinkable_verb_is_left_to_the_worker,
+        a_composition_only_unlinkable_verb_is_logged_once_under_process_isolation,
+    );
+}
+
+#[test]
+fn verb_unlinkable_redeploy_detail_and_child_forgery_cases() {
+    crate::tests::test_support::run_cases!(
+        a_redeploy_to_a_different_unlinkable_component_is_logged_again,
+        the_detail_and_the_log_name_the_deployed_route_pattern,
+        the_detail_names_the_function_the_linker_rejected,
+        a_child_link_failure_passed_on_keeps_its_code_and_a_forgery_does_not,
+    );
 }

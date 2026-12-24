@@ -1,5 +1,5 @@
 // workerd calibration of the wasm-runner pair, the counterpart of ../node/calibrate.mjs:
-//   node calibrate.mjs --run run1 [--only validate,hash,fuel,d13] [--filter NAME] [--port 9291]
+//   node calibrate.mjs --run run1 [--only validate,hash,fuel,bulk,d13] [--filter NAME] [--port 9291]
 // Starts workerd (worker.capnp) in a cgroup scope capped at 8 GiB, sends each frame over HTTP and
 // times the round trip from outside the isolate (a Worker's own clocks do not advance during
 // synchronous execution). Memory figures: the instance's linear memory (reported by the Worker; never
@@ -13,6 +13,7 @@ import { join, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { trappedRecord } from '../trapped.mjs';
 import { frame, runScript, parseEnvelope, MODE_RUN, MODE_VALIDATE, MIB } from '../node/lib.mjs';
+import { BULK_FIXTURES, BULK_REPEATS } from '../bulk.mjs';
 
 const here = dirname(fileURLToPath(import.meta.url));
 const arg = (k, d) => { const i = process.argv.indexOf(`--${k}`); return i > 0 ? process.argv[i + 1] : d; };
@@ -24,7 +25,7 @@ const outDir = join(here, '..', 'runs', runId);
 mkdirSync(outDir, { recursive: true });
 const inputs = join(here, '..', 'node', 'inputs');
 const input = (f) => new Uint8Array(readFileSync(join(inputs, f)));
-const manifest = JSON.parse(readFileSync(join(inputs, 'manifest.json'), 'utf8'));
+const manifest = () => JSON.parse(readFileSync(join(inputs, 'manifest.json'), 'utf8'));
 const load1 = () => Number(readFileSync('/proc/loadavg', 'utf8').split(' ')[0]);
 const memAvailKiB = () => Number(readFileSync('/proc/meminfo', 'utf8').match(/^MemAvailable:\s+(\d+)/m)[1]);
 const mib = (n) => +(n / MIB).toFixed(3);
@@ -100,7 +101,7 @@ const items = {
   // VALIDATE at the sizes of the native run, with the shapes' functions and the adversarial shapes it accepts.
   async validate() {
     const rows = [];
-    for (const m of manifest.filter((x) => x.name.includes(nameFilter))) {
+    for (const m of manifest().filter((x) => x.name.includes(nameFilter))) {
       const r = await timed('compiler', frame(MODE_VALIDATE, input(m.file)));
       const row = { name: m.name, bytes: m.bytes, functions: m.functions, adversarial: !!m.adversarial, cold_ms: r.cold_ms, warm_ms: r.warm_ms, times_ms: r.times_ms };
       if (r.first.capped) Object.assign(row, { capped: '>8 GiB (capped)', error: r.first.error });
@@ -152,6 +153,30 @@ const items = {
       }
       const [r1, r2] = runs;
       rows.push({ verb: f, runs, fuel_per_second_slope: (r2.fuel - r1.fuel) / ((r2.time_ms - r1.time_ms) / 1000), fuel_per_second_large_run: r2.fuel / (r2.time_ms / 1000) });
+    }
+    return rows;
+  },
+
+  // One bulk operation per frame, each a stretch of work Wasmtime checks no fuel in. The Worker does not report the fuel
+  // it settled with, so the items carry a time only.
+  async bulk() {
+    const rows = [];
+    for (const b of BULK_FIXTURES.filter((x) => x.name.includes(nameFilter))) {
+      const v = await call('compiler', frame(MODE_VALIDATE, input(b.file)));
+      if (!v.out?.ok) throw new Error(`${b.name}: VALIDATE refused the fixture: ${v.out?.err ?? v.error}`);
+      const e = parseEnvelope(v.out.ok);
+      const fr = frame(MODE_RUN, runScript(e.artifact, { sha256: e.sha256, memory: BigInt(b.capMiB) * BigInt(MIB) }));
+      const times = [];
+      for (let i = 0; i < BULK_REPEATS; i++) {
+        // A big resident set restarts workerd, as `timed` does, so one repeat's memory is not the next one's.
+        if (server && server.exitCode === null && status('VmRSS') > 1.5 * 1024 * MIB) await stop();
+        await waitMem();
+        const r = await call('runner', fr);
+        if (r.capped || !r.out?.ok) throw new Error(`${b.name}: the fixture did not return: ${r.error ?? r.out?.err}`);
+        times.push(r.wall);
+      }
+      console.error(`  bulk ${b.name}: ${min(times).toFixed(1)} ms`);
+      rows.push({ name: b.name, time_ms: min(times), times_ms: times });
     }
     return rows;
   },

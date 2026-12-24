@@ -77,7 +77,8 @@ fn row_has(f: &Fixture, key: &str) -> bool {
 
 fn reserved_micros(f: &Fixture) -> String {
     let attrs = f.exec.object_get(STATE, &registrant_principal("alice")).expect("state readable");
-    let totals: serde_json::Value = serde_json::from_str(attrs.get("totals").and_then(|v| v.as_str()).unwrap()).unwrap();
+    let totals: serde_json::Value =
+        serde_json::from_str(attrs.get("totals").and_then(|v| v.as_str()).unwrap()).unwrap();
     totals.get("reservedUsdMicros").and_then(|v| v.as_str()).unwrap_or("0").to_string()
 }
 
@@ -98,7 +99,9 @@ fn reserve_under_a_state_read_fault_is_unavailable_not_unconfigured() {
 #[test]
 fn reserve_on_a_state_that_is_genuinely_absent_stays_unconfigured() {
     let f = fixture();
-    f.exec.object_delete(STATE, &registrant_principal("alice"), false, None).expect("delete state");
+    f.exec
+        .object_delete(STATE, &registrant_principal("alice"), crate::wasm_exec::CascadeMode::None, None)
+        .expect("delete state");
     let e = reserve(f.exec.ctx(), &f.budget, req(), WALL, 1_000, FOLD_AFTER).expect_err("absent state refuses");
     assert_eq!(code(&e), BUDGET_UNCONFIGURED, "got {e:?}");
 }
@@ -137,7 +140,9 @@ fn reconcile_under_a_state_read_fault_is_unavailable_not_unconfigured() {
 fn reconcile_with_a_genuinely_absent_row_is_ok() {
     let f = fixture();
     let r = reserved(&f);
-    f.exec.object_delete(ROW1, &registrant_principal("alice"), false, None).expect("delete row");
+    f.exec
+        .object_delete(ROW1, &registrant_principal("alice"), crate::wasm_exec::CascadeMode::None, None)
+        .expect("delete row");
     reconcile(f.exec.ctx(), &f.budget, r, ReconcileOutcome::Tier1, WALL, 2_000, FOLD_AFTER)
         .expect("an absent row is not an error");
 }
@@ -176,17 +181,17 @@ fn release_under_a_state_read_fault_is_unavailable_not_unconfigured() {
 fn release_with_a_genuinely_absent_row_is_ok_and_returns_the_reservation() {
     let f = fixture();
     let r = reserved(&f);
-    f.exec.object_delete(ROW1, &registrant_principal("alice"), false, None).expect("delete row");
+    f.exec
+        .object_delete(ROW1, &registrant_principal("alice"), crate::wasm_exec::CascadeMode::None, None)
+        .expect("delete row");
     release(f.exec.ctx(), &f.budget, &r, WALL, 2_000, FOLD_AFTER).expect("an absent row is not an error");
     assert_eq!(reserved_micros(&f), "0", "the reservation was released");
 }
 
 // ---- the other read sites ----
 
-/// `resolve_budget` reads `state` several times (owner, own policy, the config read). Each read's
-/// fault is a 503 or, for the policy lookup that has no error channel, a fail-closed
-/// `budget-ungoverned`; never `budget-unconfigured`, and at least the owner read and the config
-/// read must come back `unavailable`.
+/// `resolve_budget` reads `state` several times (owner, own policy, the config read). A fault on any
+/// of them is `unavailable`, never `budget-unconfigured` or `budget-ungoverned`.
 #[test]
 fn resolve_budget_under_a_one_shot_state_read_fault_is_unavailable_never_unconfigured() {
     let f = fixture();
@@ -201,12 +206,11 @@ fn resolve_budget_under_a_one_shot_state_read_fault_is_unavailable_never_unconfi
             match &e {
                 InvokeError::Unavailable(_) => unavailable += 1,
                 InvokeError::Refused { code, .. } if code == "unavailable" => unavailable += 1,
-                InvokeError::Refused { code, .. } if code == "budget-ungoverned" => {}
                 other => panic!("read {n}: {other:?}"),
             }
         }
     }
-    assert!(unavailable >= 2, "expected the owner read and the config read to answer unavailable, got {unavailable}");
+    assert!(unavailable >= 3, "the owner, own-policy and config reads are each faulted, got {unavailable}");
 }
 
 /// The fold's row consultation: a fault must refuse the reserve, not bill the estimate over a

@@ -141,14 +141,18 @@ fn rig(t: &Tier, be: Be, atomic: bool) -> Option<(Arc<dyn Executor>, tempfile::T
     let exec: Arc<dyn Executor> = match be {
         Be::InProc => Arc::new(inner),
         Be::Proc => {
-            let mut pe = crate::process_exec::ProcessExecutor::new(inner, Some(dir.path().to_str().unwrap().to_string())).expect("process executor");
+            let mut pe =
+                crate::process_exec::ProcessExecutor::new(inner, Some(dir.path().to_str().unwrap().to_string()))
+                    .expect("process executor");
             pe.set_confinement(None);
             pe.with_test_compile_child();
             pe.set_exe(crate::tests::delegation_stamp_tests::host_binary().expect("restactd binary"));
             Arc::new(pe)
         }
     };
-    exec.set_advertised_features(Arc::new(std::collections::BTreeSet::from([crate::http_verb::TOKEN_HANDLERS.to_string()])));
+    exec.set_advertised_features(Arc::new(std::collections::BTreeSet::from([
+        crate::http_verb::TOKEN_HANDLERS.to_string()
+    ])));
     Some((exec, dir))
 }
 
@@ -158,10 +162,25 @@ fn deploy(exec: &Arc<dyn Executor>, t: &Tier, be: Be, src: &str, http: bool, dat
 }
 
 /// As [`deploy`], granting `compose` with `calls` declared as the verb's edges.
-fn deploy_calling(exec: &Arc<dyn Executor>, t: &Tier, be: Be, src: &str, http: bool, data: bool, calls: &[&str]) -> String {
+fn deploy_calling(
+    exec: &Arc<dyn Executor>,
+    t: &Tier,
+    be: Be,
+    src: &str,
+    http: bool,
+    data: bool,
+    calls: &[&str],
+) -> String {
     let route = format!("scr{}:run", NEXT.fetch_add(1, Ordering::SeqCst));
     let opts = DeployOptions {
-        http: http.then(|| HttpDecl { request_headers: Vec::new(), produces: Vec::new(), redirects: Redirects::None, verify: None }),
+        http: http.then(|| HttpDecl {
+            request_query: Vec::new(),
+            request_query_any: false,
+            request_headers: Vec::new(),
+            produces: Vec::new(),
+            redirects: Redirects::None,
+            verify: None,
+        }),
         kind: VerbKind::Action,
         limits: Limits { wall_clock_ms: 30_000, ..Limits::default() },
         allowed_calls: calls.iter().map(|c| c.to_string()).collect(),
@@ -290,12 +309,26 @@ fn plain_trap(t: &Tier, route_src: &str) {
     for be in [Be::InProc, Be::Proc] {
         let Some((exec, _dir)) = rig(t, be, false) else { return };
         let route = deploy(&exec, t, be, route_src, false, false);
-        let r = call_plain(&exec, &route);
-        let (s, c, d) = r.as_ref().expect_err(&format!("[{}/{be:?}] the call must end the invocation, got {r:?}", t.name)).clone();
+        let r = exec.invoke(&route, Some(VerbKind::Action), &who(), Vec::new());
+        let e = r.expect_err(&format!("[{}/{be:?}] the call must end the invocation", t.name));
+        let d = match &e {
+            crate::wasm_exec::InvokeError::VerbFailed(f) => f.snapshot()["message"].as_str().unwrap_or("").to_string(),
+            other => panic!("[{}/{be:?}] not a failed verb: {other:?}", t.name),
+        };
+        let (s, c, _, _) = super::http_isolation_tests::served(e);
         assert_eq!((s, c.as_str()), (500, "trap"), "[{}/{be:?}] {route_src}: {d}", t.name);
-        // The detail names the call as the verb's language spells it, and the declaration it needs.
-        let spelled = t.calls.iter().map(|c| c.split('(').next().unwrap_or(c)).find(|n| route_src.contains(n)).expect("a known call");
-        assert!(d.contains(spelled) && d.contains("http=true") && !d.contains("backtrace"), "[{}/{be:?}] {spelled}: {d}", t.name);
+        // The message names the call as the verb's language spells it, and the declaration it needs.
+        let spelled = t
+            .calls
+            .iter()
+            .map(|c| c.split('(').next().unwrap_or(c))
+            .find(|n| route_src.contains(n))
+            .expect("a known call");
+        assert!(
+            d.contains(spelled) && d.contains("http=true") && !d.contains("backtrace"),
+            "[{}/{be:?}] {spelled}: {d}",
+            t.name
+        );
     }
 }
 
@@ -317,12 +350,27 @@ fn a_trap_discards_the_frames_writes(t: &Tier) {
         let trapper = deploy(&exec, t, be, &t.write_then_call.replace("@P", "disc/r"), false, true);
         let (s, c, _) = call_plain(&exec, &trapper).expect_err("the verb traps");
         assert_eq!((s, c.as_str()), (500, "trap"), "[{}/{be:?}]", t.name);
-        assert_eq!(call_plain(&exec, &reader).as_deref(), Ok("none"), "[{}/{be:?}] the trapped frame's write is discarded", t.name);
+        assert_eq!(
+            call_plain(&exec, &reader).as_deref(),
+            Ok("none"),
+            "[{}/{be:?}] the trapped frame's write is discarded",
+            t.name
+        );
 
         let writer = deploy(&exec, t, be, &t.write_only.replace("@P", "disc/w"), false, true);
-        assert_eq!(call_plain(&exec, &writer).as_deref(), Ok("ran"), "[{}/{be:?}] control: the same write without the call commits", t.name);
+        assert_eq!(
+            call_plain(&exec, &writer).as_deref(),
+            Ok("ran"),
+            "[{}/{be:?}] control: the same write without the call commits",
+            t.name
+        );
         let wreader = deploy(&exec, t, be, &t.read.replace("@P", "disc/w"), false, true);
-        assert_eq!(call_plain(&exec, &wreader).as_deref(), Ok("v"), "[{}/{be:?}] control: the write is readable", t.name);
+        assert_eq!(
+            call_plain(&exec, &wreader).as_deref(),
+            Ok("v"),
+            "[{}/{be:?}] control: the write is readable",
+            t.name
+        );
     }
 }
 
@@ -341,9 +389,24 @@ fn a_callees_trap_keeps_the_callers_writes(t: &Tier) {
             let kid = deploy(&exec, t, be, &child_src, false, true);
             let caller = deploy_calling(&exec, t, be, &t.catching_caller.replace("@K", &kid), false, true, &[&kid]);
             let want_answer = if want_c == "none" { "caught" } else { "ran" };
-            assert_eq!(call_plain(&exec, &caller).as_deref(), Ok(want_answer), "[{}/{be:?}] {label}: the caller's answer", t.name);
-            assert_eq!(call_plain(&exec, &reader_m).as_deref(), Ok("1"), "[{}/{be:?}] {label}: the caller's write survives", t.name);
-            assert_eq!(call_plain(&exec, &reader_c).as_deref(), Ok(want_c), "[{}/{be:?}] {label}: the callee's write", t.name);
+            assert_eq!(
+                call_plain(&exec, &caller).as_deref(),
+                Ok(want_answer),
+                "[{}/{be:?}] {label}: the caller's answer",
+                t.name
+            );
+            assert_eq!(
+                call_plain(&exec, &reader_m).as_deref(),
+                Ok("1"),
+                "[{}/{be:?}] {label}: the caller's write survives",
+                t.name
+            );
+            assert_eq!(
+                call_plain(&exec, &reader_c).as_deref(),
+                Ok(want_c),
+                "[{}/{be:?}] {label}: the callee's write",
+                t.name
+            );
         }
     }
 }
@@ -363,7 +426,12 @@ fn plain_without_calls_and_http_with_calls_still_work(t: &Tier) {
     for be in [Be::InProc, Be::Proc] {
         let Some((exec, _dir)) = rig(t, be, false) else { return };
         let route = deploy(&exec, t, be, t.untouched, false, false);
-        assert_eq!(call_plain(&exec, &route).as_deref(), Ok("ran"), "[{}/{be:?}] a plain verb that touches no global", t.name);
+        assert_eq!(
+            call_plain(&exec, &route).as_deref(),
+            Ok("ran"),
+            "[{}/{be:?}] a plain verb that touches no global",
+            t.name
+        );
     }
     let src = if t.media == "text/javascript" {
         "function handle(i){ response.setStatus(201); return {body: request.method()}; }"

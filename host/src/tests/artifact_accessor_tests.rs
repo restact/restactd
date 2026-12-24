@@ -21,10 +21,10 @@ use sha2::{Digest, Sha256};
 
 use crate::compile_cache::artifact::{Answer, ArtifactServer, AskClass};
 use crate::compile_cache::lazy::{LazyCompiler, Negative};
-use crate::compile_cache::sched::{LazyNegativeCache, Scheduler};
+use crate::compile_cache::sched::{LazyNegativeCache, Lease, Scheduler};
 use crate::compile_cache::CompileCache;
 use crate::compile_child::{ChildConfig, Class};
-use crate::tests::compile_deploy_tests::{read_lines, wat_unique};
+use crate::tests::compile_deploy_tests::{read_lines, wat_unique, SLOW_CPU};
 use crate::tests::compile_lazy_tests::stub_exe;
 use crate::wasm_exec::component_charge::CensusPolicy;
 
@@ -42,12 +42,15 @@ fn rig(slots: usize) -> Rig {
     let home = tempfile::tempdir().unwrap();
     let root = home.path().join("cc");
     let lookup = move |k: &str| (k == "RESTACT_COMPILE_CACHE_DIR").then(|| root.to_string_lossy().into_owned());
-    let cfg = crate::compile_cache::CompileCacheConfig::resolve(lookup).expect("not fatal").expect("a fresh root enables the cache");
+    let cfg = crate::compile_cache::CompileCacheConfig::resolve(lookup)
+        .expect("not fatal")
+        .expect("a fresh root enables the cache");
     // The child's own engine settings, so its fingerprint is the cache's.
     let engine = crate::compile_child::child_engine(false).expect("engine");
     let cache = Arc::new(CompileCache::for_engine(cfg, &engine));
     let child_dir = tempfile::tempdir().unwrap();
-    let child = ChildConfig::new(stub_exe(child_dir.path())).memory_mb(128).cpu_seconds(2).deadline(Duration::from_secs(120));
+    let child =
+        ChildConfig::new(stub_exe(child_dir.path())).memory_mb(128).cpu_seconds(2).deadline(Duration::from_secs(120));
     let sched = Scheduler::new(slots, 2);
     let lazy = LazyCompiler {
         cfg: child,
@@ -97,7 +100,8 @@ impl Rig {
 
     /// Put the entry for `bytes` on disk under K the way a first use does, outside any server.
     fn seed(&self, bytes: &[u8]) {
-        let (_, _, pending, _, lease) = self.lazy.compile(bytes, None).unwrap_or_else(|f| panic!("seed compile: {f:?}"));
+        let (_, _, pending, _, lease) =
+            self.lazy.compile(bytes, None).unwrap_or_else(|f| panic!("seed compile: {f:?}"));
         pending.expect("a compile yields an entry to store").store(&self.cache);
         drop(lease);
         assert!(self.entry_path(bytes).exists(), "the seed wrote the entry");
@@ -134,7 +138,6 @@ fn entry(a: Answer) -> Vec<u8> {
 
 // ---------------------------------------------------------------------------------------------- B4
 
-#[test]
 fn a_hit_is_served_as_boot_key_bytes_without_a_compile() {
     let r = rig(2);
     let bytes = wat_unique(1);
@@ -148,11 +151,14 @@ fn a_hit_is_served_as_boot_key_bytes_without_a_compile() {
     let st = s.stats();
     assert_eq!((st.hits, st.compiles), (1, 0), "{st:?}");
     assert_eq!(r.opens(s.boot_key(), &bytes, &e), Ok(()), "the bytes open under K_b");
-    assert_eq!(r.opens(r.k(), &bytes, &e), Err(Error::Tag), "and never under K: the worker's copy carries no cache-key tag");
+    assert_eq!(
+        r.opens(r.k(), &bytes, &e),
+        Err(Error::Tag),
+        "and never under K: the worker's copy carries no cache-key tag"
+    );
     assert_ne!(s.boot_key().as_bytes(), r.k().as_bytes());
 }
 
-#[test]
 fn the_boot_key_is_per_boot_and_fresh_random_bytes() {
     let r = rig(1);
     let (a, b) = (r.server(), r.server());
@@ -162,7 +168,6 @@ fn the_boot_key_is_per_boot_and_fresh_random_bytes() {
     assert_ne!(a.boot_key().as_bytes(), [0u8; 32].as_slice());
 }
 
-#[test]
 fn the_boot_key_type_is_wiped_on_drop() {
     fn wiped<T: zeroize::ZeroizeOnDrop>(_: &T) {}
     let r = rig(1);
@@ -172,7 +177,6 @@ fn the_boot_key_type_is_wiped_on_drop() {
 
 // ---------------------------------------------------------------------------------------------- miss
 
-#[test]
 fn a_miss_compiles_stores_under_the_cache_key_and_serves_boot_key_bytes() {
     let r = rig(2);
     let bytes = wat_unique(2);
@@ -192,7 +196,6 @@ fn a_miss_compiles_stores_under_the_cache_key_and_serves_boot_key_bytes() {
     assert_eq!((r.spawned(), s.stats().hits), (1, 1), "the second ask is a hit");
 }
 
-#[test]
 fn a_missing_blob_is_missing_not_failed_and_compiles_nothing() {
     let r = rig(1);
     let bytes = wat_unique(3);
@@ -203,7 +206,6 @@ fn a_missing_blob_is_missing_not_failed_and_compiles_nothing() {
     assert!(!r.entry_path(&bytes).exists());
 }
 
-#[test]
 fn a_compile_that_produces_no_component_is_failed_with_the_lazy_failure_and_stores_nothing() {
     let r = rig(1);
     let bytes = wat_unique(4);
@@ -221,7 +223,6 @@ fn a_compile_that_produces_no_component_is_failed_with_the_lazy_failure_and_stor
     assert!(!r.entry_path(&bytes).exists(), "a refused compile writes no entry");
 }
 
-#[test]
 fn a_busy_compile_is_failed_busy_with_retry_after() {
     let r = rig(1);
     let bytes = wat_unique(5);
@@ -236,7 +237,6 @@ fn a_busy_compile_is_failed_busy_with_retry_after() {
 
 // ---------------------------------------------------------------------------------------------- B5
 
-#[test]
 fn a_tampered_entry_is_recompiled_by_the_parent_and_served() {
     let r = rig(2);
     let bytes = wat_unique(6);
@@ -257,7 +257,6 @@ fn a_tampered_entry_is_recompiled_by_the_parent_and_served() {
     assert_eq!(r.opens(r.k(), &bytes, &healed), Ok(()), "the rewritten entry verifies under K (ADR-0119 D5)");
 }
 
-#[test]
 fn a_tampered_entry_never_reaches_the_worker_even_resealed() {
     // The attacker-controlled bytes must not be re-tagged: reseal verifies under K first.
     let r = rig(2);
@@ -285,7 +284,6 @@ fn a_tampered_entry_never_reaches_the_worker_even_resealed() {
 
 // ---------------------------------------------------------------------------------------------- B6
 
-#[test]
 fn concurrent_asks_for_one_sha_compile_once() {
     const N: usize = 6;
     let r = rig(4);
@@ -315,7 +313,6 @@ fn concurrent_asks_for_one_sha_compile_once() {
 
 // ---------------------------------------------------------------------------------------------- B7
 
-#[test]
 fn a_reload_ask_takes_the_principals_ring_turn() {
     let r = rig(1);
     let bytes = wat_unique(9);
@@ -333,10 +330,17 @@ fn a_reload_ask_takes_the_principals_ring_turn() {
     };
     let end = Instant::now() + Duration::from_secs(10);
     while r.sched.queued_keys().is_empty() {
-        assert!(Instant::now() < end, "the reload ask never queued in the scheduler's ring (the intercept did not fire)");
+        assert!(
+            Instant::now() < end,
+            "the reload ask never queued in the scheduler's ring (the intercept did not fire)"
+        );
         std::thread::sleep(Duration::from_millis(10));
     }
-    assert_eq!(r.sched.queued_keys(), vec![ring.clone()], "queued in the caller's FIFO and no other: not a key from the sha");
+    assert_eq!(
+        r.sched.queued_keys(),
+        vec![ring.clone()],
+        "queued in the caller's FIFO and no other: not a key from the sha"
+    );
     assert_ne!(ring, sha);
     drop(lease);
     let e = entry(asker.join().unwrap());
@@ -345,7 +349,6 @@ fn a_reload_ask_takes_the_principals_ring_turn() {
 
 // ---------------------------------------------------------------------------------------------- B14
 
-#[test]
 fn the_pinned_runner_is_served_from_the_memo() {
     let r = rig(2);
     let bytes = wat_unique(10);
@@ -362,14 +365,17 @@ fn the_pinned_runner_is_served_from_the_memo() {
     std::fs::remove_file(r.entry_path(&bytes)).unwrap();
     let second = entry(s.answer(&sha, AskClass::Reload, "bob", soon(), &blob));
     let b = s.stats();
-    assert_eq!((b.file_reads, b.verifies), (a.file_reads, a.verifies), "no file read and no K verify on the second ask: {b:?}");
+    assert_eq!(
+        (b.file_reads, b.verifies),
+        (a.file_reads, a.verifies),
+        "no file read and no K verify on the second ask: {b:?}"
+    );
     assert_eq!(b.memo_hits, 1, "{b:?}");
     assert_eq!(first, second, "the memo holds the same K_b bytes");
     assert_eq!(r.opens(s.boot_key(), &bytes, &second), Ok(()));
     assert_eq!(r.spawned(), 1, "only the seed compiled");
 }
 
-#[test]
 fn an_unpinned_sha_is_never_memoized() {
     let r = rig(2);
     let bytes = wat_unique(11);
@@ -380,10 +386,13 @@ fn an_unpinned_sha_is_never_memoized() {
     let _ = entry(s.answer(&sha, AskClass::First, "alice", soon(), &blob));
     let _ = entry(s.answer(&sha, AskClass::Reload, "alice", soon(), &blob));
     let st = s.stats();
-    assert_eq!((st.file_reads, st.verifies, st.memo_hits), (2, 2, 0), "each ask of an ordinary sha reads and verifies: {st:?}");
+    assert_eq!(
+        (st.file_reads, st.verifies, st.memo_hits),
+        (2, 2, 0),
+        "each ask of an ordinary sha reads and verifies: {st:?}"
+    );
 }
 
-#[test]
 fn a_memo_is_per_boot_key_so_a_new_server_serves_its_own_key() {
     let r = rig(2);
     let bytes = wat_unique(12);
@@ -399,10 +408,8 @@ fn a_memo_is_per_boot_key_so_a_new_server_serves_its_own_key() {
     assert_eq!(r.opens(a.boot_key(), &bytes, &eb), Err(Error::Tag), "one boot's memo is no other boot's entry");
 }
 
-
 // ------------------------------------------------------------------------------ reload, flights, memo bound
 
-#[test]
 fn a_tampered_entry_is_recompiled_on_a_reload_ask_too() {
     let r = rig(2);
     let bytes = wat_unique(20);
@@ -424,10 +431,9 @@ fn a_tampered_entry_is_recompiled_on_a_reload_ask_too() {
 }
 
 /// With the slot held, a reload of S waits in the ring. A first ask of S must take its own turn in the priority
-/// class, not queue behind that reload's flight: with a 2 s deadline (the compile CPU limit) it has no time to
-/// wait for a slot and answers busy at once. As a follower of the reload's flight it would wait out its whole
-/// deadline and answer deadline.
-#[test]
+/// class, not queue behind that reload's flight: with a 2 s deadline (the compile CPU limit) it waits half of it
+/// for a slot and answers busy. As a follower of the reload's flight it would wait out its whole deadline and
+/// answer deadline.
 fn a_first_ask_does_not_wait_behind_another_principals_reload_turn() {
     let r = rig(1);
     let bytes = wat_unique(21);
@@ -454,14 +460,273 @@ fn a_first_ask_does_not_wait_behind_another_principals_reload_turn() {
         Answer::Failed(f) => assert_eq!(f.class, Class::Busy, "its own acquire found no slot, after {took:?}: {f:?}"),
         other => panic!("expected busy from its own turn, got {other:?}"),
     }
-    assert!(took < Duration::from_millis(1500), "waited {took:?} behind the other principal's reload");
+    assert!(
+        took >= Duration::from_millis(900) && took < Duration::from_millis(1900),
+        "about half of its 2 s, not the whole of it behind the other principal's reload: {took:?}"
+    );
     assert_eq!(r.sched.queued_keys(), vec!["p".to_string()], "the reload still holds its ring turn");
     drop(lease);
     let e = entry(reloader.join().unwrap());
     assert_eq!(r.opens(s.boot_key(), &bytes, &e), Ok(()));
 }
 
+/// A first use waiting for a slot holds no component bytes, so it reads them again once it has one.
+fn a_waiting_first_use_reads_the_component_again_once_it_has_the_slot() {
+    let r = rig(1);
+    let bytes = wat_unique(22);
+    let sha = hex_of(&bytes);
+    let rt = tokio::runtime::Builder::new_current_thread().enable_time().build().unwrap();
+    let lease = rt.block_on(r.sched.acquire_lazy(None)).expect("the free slot");
+    let s = Arc::new(r.server());
+    let (blob, reads) = blob_of(&bytes);
+    let asker = {
+        let (s, sha) = (s.clone(), sha.clone());
+        std::thread::spawn(move || s.answer(&sha, AskClass::First, "p", soon(), &blob))
+    };
+    let end = Instant::now() + Duration::from_secs(10);
+    while r.sched.priority_waiters() == 0 {
+        assert!(Instant::now() < end, "the first use never waited for a slot (the intercept did not fire)");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let while_waiting = reads.load(Ordering::SeqCst);
+    drop(lease);
+    let e = entry(asker.join().unwrap());
+    assert_eq!(r.opens(s.boot_key(), &bytes, &e), Ok(()));
+    let all = reads.load(Ordering::SeqCst);
+    assert!(all > while_waiting, "no read after the grant ({while_waiting} before, {all} in all): the bytes were held");
+}
+
+/// A rig whose child and scheduler outlast these cells, so only a request deadline or a slot wait ends one.
+fn slow_rig() -> Rig {
+    let mut r = rig(1);
+    r.lazy.cfg = r.lazy.cfg.clone().cpu_seconds(SLOW_CPU);
+    r.sched = Scheduler::new(1, SLOW_CPU);
+    r.lazy.sched = r.sched.clone();
+    r
+}
+
+fn in_secs(n: u64) -> Option<Instant> {
+    Some(Instant::now() + Duration::from_secs(n))
+}
+
+fn wait_for(what: &str, mut f: impl FnMut() -> bool) {
+    let end = Instant::now() + Duration::from_secs(30);
+    while !f() {
+        assert!(Instant::now() < end, "timed out waiting for: {what}");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+fn assert_busy(a: Answer) {
+    match a {
+        Answer::Failed(f) => assert_eq!((f.class, f.retry_after), (Class::Busy, 1), "{f:?}"),
+        other => panic!("expected busy, got {other:?}"),
+    }
+}
+
+/// One ask on its own thread, returning the answer and how long it took.
+fn ask<'s, 'e>(
+    t: &'s std::thread::Scope<'s, 'e>,
+    s: &'e ArtifactServer,
+    sha: &'e str,
+    who: &'static str,
+    secs: u64,
+    blob: &'e (dyn Fn(&str) -> Option<Vec<u8>> + Sync),
+) -> std::thread::ScopedJoinHandle<'s, (Answer, Duration)> {
+    t.spawn(move || {
+        let start = Instant::now();
+        let a = s.answer(sha, AskClass::First, who, in_secs(secs), blob);
+        (a, start.elapsed())
+    })
+}
+
+fn flag(r: &Rig, name: &str) {
+    std::fs::write(r.child_dir.path().join(name), "").unwrap();
+}
+
+fn held_slot(r: &Rig) -> Lease {
+    let rt = tokio::runtime::Builder::new_current_thread().enable_time().build().unwrap();
+    rt.block_on(r.sched.acquire_lazy(None)).expect("the free slot")
+}
+
+fn a_sharer_that_outlives_the_queued_phase_waits_for_the_leaders_compile() {
+    let r = slow_rig();
+    let bytes = wat_unique(24);
+    let sha = hex_of(&bytes);
+    let s = r.server();
+    let (blob, _) = blob_of(&bytes);
+    std::thread::scope(|t| {
+        let lease = held_slot(&r);
+        let first = ask(t, &s, &sha, "p", 60, &blob);
+        wait_for("the leader to queue", || r.sched.priority_waiters() == 1);
+        let started = Instant::now();
+        let second = ask(t, &s, &sha, "q", 14, &blob);
+        std::thread::sleep(Duration::from_millis(500));
+        flag(&r, "gate.1");
+        drop(lease);
+        wait_for("the leader's child", || r.spawned() == 1);
+        // Past the sharer's give-up time of 7 s, short of its deadline.
+        std::thread::sleep(Duration::from_secs(8).saturating_sub(started.elapsed()));
+        assert!(!second.is_finished(), "a sharer of a running compile waits to its deadline");
+        flag(&r, "go.1");
+        entry(first.join().unwrap().0);
+        entry(second.join().unwrap().0);
+    });
+    assert_eq!(r.spawned(), 1);
+}
+
+fn a_sharer_that_takes_the_lead_keeps_its_first_give_up_time() {
+    let r = slow_rig();
+    let bytes = wat_unique(25);
+    let sha = hex_of(&bytes);
+    let s = r.server();
+    let (blob, _) = blob_of(&bytes);
+    std::thread::scope(|t| {
+        let _lease = held_slot(&r);
+        // The leader gives up at 6 s and the sharer at 9 s; half of what the sharer has left at 6 s would end at 12 s.
+        let first = ask(t, &s, &sha, "p", 12, &blob);
+        wait_for("the leader to queue", || r.sched.priority_waiters() == 1);
+        let second = ask(t, &s, &sha, "q", 18, &blob);
+        let mut took_the_lead = false;
+        wait_for("the second asker to give up", || {
+            took_the_lead |= first.is_finished() && r.sched.priority_waiters() == 1;
+            second.is_finished()
+        });
+        assert_busy(first.join().unwrap().0);
+        let (a, took) = second.join().unwrap();
+        assert!(took_the_lead, "the second asker never queued for the slot itself");
+        assert_busy(a);
+        assert!(
+            took >= Duration::from_secs(7) && took < Duration::from_millis(10_500),
+            "9 s from its arrival: {took:?}"
+        );
+    });
+}
+
+fn a_sharer_past_its_give_up_time_still_takes_a_free_slot() {
+    let r = slow_rig();
+    let bytes = wat_unique(26);
+    let sha = hex_of(&bytes);
+    let s = r.server();
+    let (blob, _) = blob_of(&bytes);
+    flag(&r, "gate.1");
+    std::thread::scope(|t| {
+        // The leader's compile ends on its deadline at 12 s, after the sharer's give-up time of 8 s.
+        let first = ask(t, &s, &sha, "p", 12, &blob);
+        wait_for("the leader's child", || r.spawned() == 1);
+        let second = ask(t, &s, &sha, "q", 16, &blob);
+        match first.join().unwrap().0 {
+            Answer::Failed(f) => assert_eq!(f.class, Class::Deadline, "{f:?}"),
+            other => panic!("expected the leader's deadline, got {other:?}"),
+        }
+        let (a, took) = second.join().unwrap();
+        assert!(took > Duration::from_secs(8), "the sharer led only after its give-up time: {took:?}");
+        entry(a);
+    });
+    assert_eq!(r.spawned(), 2);
+}
+
+fn a_sharer_past_its_give_up_time_answers_busy_as_soon_as_the_leader_queues() {
+    let r = slow_rig();
+    let bytes = wat_unique(27);
+    let sha = hex_of(&bytes);
+    let s = r.server();
+    let (read, _) = blob_of(&bytes);
+    let (entered, at_read) = std::sync::mpsc::channel();
+    let (release, released) = std::sync::mpsc::channel::<()>();
+    let (entered, released) = (Mutex::new(Some(entered)), Mutex::new(released));
+    let blob = move |sha: &str| {
+        if let Some(e) = entered.lock().unwrap().take() {
+            e.send(()).unwrap();
+            let _ = released.lock().unwrap().recv_timeout(Duration::from_secs(30));
+        }
+        read(sha)
+    };
+    std::thread::scope(|t| {
+        let lease = held_slot(&r);
+        let first = ask(t, &s, &sha, "p", 60, &blob);
+        at_read.recv_timeout(Duration::from_secs(30)).expect("the leader reads");
+        let second = ask(t, &s, &sha, "q", 12, &blob);
+        // Past the sharer's give-up time of 6 s, with the leader not yet queued.
+        std::thread::sleep(Duration::from_secs(7));
+        assert!(!second.is_finished(), "a sharer of a compile that is not queued yet waits");
+        release.send(()).unwrap();
+        let (a, took) = second.join().unwrap();
+        assert_busy(a);
+        assert!(took < Duration::from_secs(11), "at once, not at its deadline: {took:?}");
+        drop(lease);
+        entry(first.join().unwrap().0);
+    });
+}
+
+fn a_waiting_sharer_holds_no_component_bytes() {
+    let r = slow_rig();
+    let bytes = wat_unique(28);
+    let sha = hex_of(&bytes);
+    let s = r.server();
+    let (blob, reads) = blob_of(&bytes);
+    std::thread::scope(|t| {
+        let lease = held_slot(&r);
+        let first = ask(t, &s, &sha, "p", 60, &blob);
+        wait_for("the leader to queue", || r.sched.priority_waiters() == 1);
+        let sharers: Vec<_> = (0..4).map(|_| ask(t, &s, &sha, "q", 60, &blob)).collect();
+        std::thread::sleep(Duration::from_secs(1));
+        assert!(sharers.iter().all(|h| !h.is_finished()), "control: the sharers are waiting");
+        assert_eq!(reads.load(Ordering::SeqCst), 1, "only the leader has read the component");
+        drop(lease);
+        for h in std::iter::once(first).chain(sharers) {
+            entry(h.join().unwrap().0);
+        }
+    });
+    assert_eq!(reads.load(Ordering::SeqCst), 2, "the leader's two reads, before and after its wait, are all");
+    assert_eq!(r.spawned(), 1);
+}
+
 #[test]
+fn artifact_accessor_sharers_of_one_compile() {
+    crate::tests::test_support::run_cases!(
+        a_sharer_that_outlives_the_queued_phase_waits_for_the_leaders_compile,
+        a_sharer_that_takes_the_lead_keeps_its_first_give_up_time,
+        a_sharer_past_its_give_up_time_still_takes_a_free_slot,
+        a_sharer_past_its_give_up_time_answers_busy_as_soon_as_the_leader_queues,
+        a_waiting_sharer_holds_no_component_bytes,
+    );
+}
+
+fn two_first_asks_for_one_cold_sha_take_one_waiting_place() {
+    let r = slow_rig();
+    let bytes = wat_unique(23);
+    let sha = hex_of(&bytes);
+    let rt = tokio::runtime::Builder::new_current_thread().enable_time().build().unwrap();
+    let lease = rt.block_on(r.sched.acquire_lazy(None)).expect("the free slot");
+    let s = r.server();
+    let (blob, _) = blob_of(&bytes);
+    let (s_ref, sha_ref, blob_ref) = (&s, &sha, &blob);
+    std::thread::scope(|t| {
+        let first = t.spawn(|| s.answer(&sha, AskClass::First, "p", soon(), &blob));
+        let end = Instant::now() + Duration::from_secs(60);
+        while r.sched.priority_waiters() == 0 {
+            assert!(!first.is_finished() && Instant::now() < end, "the first asker never waited for a slot");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let own = Some(Instant::now() + Duration::from_secs(3));
+        let asked = Instant::now();
+        let second = t.spawn(move || s_ref.answer(sha_ref, AskClass::First, "q", own, blob_ref));
+        let mut most = 0;
+        while !second.is_finished() {
+            most = most.max(r.sched.priority_waiters());
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(most, 1, "the second asker took a place of its own");
+        let took = asked.elapsed();
+        assert_busy(second.join().unwrap());
+        assert!(took >= Duration::from_millis(750) && took < Duration::from_secs(3), "about half of 3 s: {took:?}");
+        drop(lease);
+        entry(first.join().unwrap());
+    });
+    assert_eq!(r.spawned(), 1);
+}
+
 fn the_memo_holds_a_bounded_number_of_runners() {
     use crate::compile_cache::artifact::MEMO_MAX_ENTRIES;
     let r = rig(2);
@@ -485,11 +750,13 @@ fn the_memo_holds_a_bounded_number_of_runners() {
     }
     let end = s.stats();
     assert!(end.memo_hits >= 1 && end.memo_hits <= MEMO_MAX_ENTRIES as u64, "memo answers: {end:?}");
-    assert!(end.file_reads - mid.file_reads >= (n - MEMO_MAX_ENTRIES) as u64, "runners past the cap are read again: {mid:?} -> {end:?}");
+    assert!(
+        end.file_reads - mid.file_reads >= (n - MEMO_MAX_ENTRIES) as u64,
+        "runners past the cap are read again: {mid:?} -> {end:?}"
+    );
     assert!(end.verifies - mid.verifies >= (n - MEMO_MAX_ENTRIES) as u64, "and verified again: {mid:?} -> {end:?}");
 }
 
-#[test]
 fn a_malformed_sha_reads_nothing_and_compiles_nothing() {
     let r = rig(1);
     let good = hex_of(&wat_unique(30));
@@ -520,7 +787,6 @@ fn a_malformed_sha_reads_nothing_and_compiles_nothing() {
     assert_eq!(r.spawned(), 0);
 }
 
-#[test]
 fn a_sha_pinned_after_the_server_is_built_is_memoized() {
     let r = rig(2);
     let bytes = wat_unique(31);
@@ -536,7 +802,6 @@ fn a_sha_pinned_after_the_server_is_built_is_memoized() {
     assert_eq!(a, b);
 }
 
-#[test]
 fn a_blob_whose_hash_differs_from_the_asked_sha_is_missing() {
     let r = rig(1);
     let asked = wat_unique(32);
@@ -550,7 +815,6 @@ fn a_blob_whose_hash_differs_from_the_asked_sha_is_missing() {
     assert!(!r.entry_path(&asked).exists() && !r.entry_path(&other).exists());
 }
 
-#[test]
 fn a_follower_gets_the_leaders_failure() {
     let r = rig(2);
     let bytes = wat_unique(34);
@@ -588,7 +852,6 @@ fn a_follower_gets_the_leaders_failure() {
 /// `#[cfg(test)]`: while set, the server's own entry-file reads find nothing, as when an entry keeps vanishing after
 /// the compile child's open of it). Every pass then sees a build and no usable entry. With no deadline the ask must
 /// still end: busy, retry in a second.
-#[test]
 fn an_entry_that_keeps_vanishing_answers_busy_not_forever() {
     let r = rig(2);
     let bytes = wat_unique(40);
@@ -623,7 +886,6 @@ fn an_entry_that_keeps_vanishing_answers_busy_not_forever() {
 
 /// Six simultaneous reloads of one missing sha from three principals share the ring's one compile: a herd's
 /// later askers must not run out of passes while the compile waits for its turn.
-#[test]
 fn a_reload_herd_shares_one_compile_and_none_is_busy() {
     let r = rig(1);
     let bytes = wat_unique(42);
@@ -662,7 +924,6 @@ fn a_reload_herd_shares_one_compile_and_none_is_busy() {
     assert_eq!(r.opens(s.boot_key(), &bytes, &entries[0]), Ok(()));
 }
 
-#[test]
 fn two_reload_askers_share_one_compile_through_the_ring() {
     let r = rig(1);
     let bytes = wat_unique(41);
@@ -694,4 +955,54 @@ fn two_reload_askers_share_one_compile_through_the_ring() {
     assert_eq!(r.spawned(), 1, "one compile for both principals' reloads");
     assert_eq!(ea, eb);
     assert_eq!(r.opens(s.boot_key(), &bytes, &ea), Ok(()));
+}
+
+#[test]
+fn artifact_accessor_hit_miss_boot_key_and_errors() {
+    crate::tests::test_support::run_cases!(
+        a_hit_is_served_as_boot_key_bytes_without_a_compile,
+        the_boot_key_is_per_boot_and_fresh_random_bytes,
+        the_boot_key_type_is_wiped_on_drop,
+        a_miss_compiles_stores_under_the_cache_key_and_serves_boot_key_bytes,
+        a_missing_blob_is_missing_not_failed_and_compiles_nothing,
+        a_compile_that_produces_no_component_is_failed_with_the_lazy_failure_and_stores_nothing,
+        a_busy_compile_is_failed_busy_with_retry_after,
+    );
+}
+
+#[test]
+fn artifact_accessor_tampering_and_concurrency() {
+    crate::tests::test_support::run_cases!(
+        a_tampered_entry_is_recompiled_by_the_parent_and_served,
+        a_tampered_entry_never_reaches_the_worker_even_resealed,
+        concurrent_asks_for_one_sha_compile_once,
+        a_reload_ask_takes_the_principals_ring_turn,
+        the_pinned_runner_is_served_from_the_memo,
+    );
+}
+
+#[test]
+fn artifact_accessor_memo_bounds_and_validation() {
+    crate::tests::test_support::run_cases!(
+        an_unpinned_sha_is_never_memoized,
+        a_memo_is_per_boot_key_so_a_new_server_serves_its_own_key,
+        a_tampered_entry_is_recompiled_on_a_reload_ask_too,
+        a_first_ask_does_not_wait_behind_another_principals_reload_turn,
+        a_waiting_first_use_reads_the_component_again_once_it_has_the_slot,
+        two_first_asks_for_one_cold_sha_take_one_waiting_place,
+        the_memo_holds_a_bounded_number_of_runners,
+        a_malformed_sha_reads_nothing_and_compiles_nothing,
+        a_sha_pinned_after_the_server_is_built_is_memoized,
+        a_blob_whose_hash_differs_from_the_asked_sha_is_missing,
+    );
+}
+
+#[test]
+fn artifact_accessor_herd_and_vanishing_entry() {
+    crate::tests::test_support::run_cases!(
+        a_follower_gets_the_leaders_failure,
+        an_entry_that_keeps_vanishing_answers_busy_not_forever,
+        a_reload_herd_shares_one_compile_and_none_is_busy,
+        two_reload_askers_share_one_compile_through_the_ring,
+    );
 }

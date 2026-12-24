@@ -8,11 +8,15 @@ publish = false
 
 [dependencies]
 wit-bindgen-rt = { version = "0.44.0", features = ["bitflags"] }
-serde_json = "=1.0.154"
+serde_json = "=1.0.157"
 
 [features]
 default = ["gated"]
 gated = []
+
+# ops.rs is shared with the sibling probes and tests their features too.
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(feature, values("query"))'] }
 
 [lib]
 crate-type = ["cdylib"]

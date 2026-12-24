@@ -48,7 +48,8 @@ fn with_store<T>(
     // A missing or empty directory is fine for `create` (the key is made before the first boot), and so is a fresh
     // volume holding only `lost+found`; anything else must be a complete store, so a mistyped RESTACT_DATA_DIR is
     // refused instead of gaining a store layout and a key.
-    let fresh = may_create && std::fs::read_dir(&dir).map(|d| d.flatten().all(|e| e.file_name() == "lost+found")).unwrap_or(true);
+    let fresh = may_create
+        && std::fs::read_dir(&dir).map(|d| d.flatten().all(|e| e.file_name() == "lost+found")).unwrap_or(true);
     if !fresh {
         super::checkpoint::check_offline_root(&dir, doing, who)?;
     }
@@ -74,7 +75,11 @@ fn open_pg<T>(f: impl FnOnce(&dyn Store) -> Result<T, Failure>) -> Result<T, Fai
         Ok(b) => f(b.store.as_ref()),
         Err(e) => {
             let msg = crate::datadir_lock::one_line(&e.to_string());
-            Err(if matches!(e.kind(), InvalidInput | InvalidData) { fail(2, msg) } else { fail(1, format!("cannot use the database: {msg}")) })
+            Err(if matches!(e.kind(), InvalidInput | InvalidData) {
+                fail(2, msg)
+            } else {
+                fail(1, format!("cannot use the database: {msg}"))
+            })
         }
     }
 }
@@ -117,7 +122,10 @@ fn apply_mode(store: &dyn Store, mode: IdentityMode) -> Result<ModeDone, Failure
     }
     // A pairwise store with no key would boot into a refusal (or run keyless), so the switch is refused here.
     if mode == IdentityMode::Pairwise && store.load_identity_key().map_err(io)?.is_none() {
-        return Err(fail(1, "this store holds no identity key, so it cannot be pairwise: run `restactd identity-key create` first"));
+        return Err(fail(
+            1,
+            "this store holds no identity key, so it cannot be pairwise: run `restactd identity-key create` first",
+        ));
     }
     store.put_identity_mode(mode).map_err(io)?;
     Ok(ModeDone::Switched)
@@ -132,33 +140,50 @@ mod pg_tests {
 
     #[tokio::test(flavor = "multi_thread")]
     async fn pg_mode_switches_reports_already_and_refuses_pairwise_without_a_key() {
-        crate::pg::identity_key_tests::with_scratch("pg_mode_switches_reports_already_and_refuses_pairwise_without_a_key", |u| {
-            let s = crate::pg::identity_key_tests::node(&u);
-            let refused = apply_mode(s.as_ref(), Pairwise).err().expect("pairwise with no key is refused");
-            assert_eq!((refused.code, refused.msg.contains("identity-key create")), (1, true), "{}", refused.msg);
-            assert!(s.identity_mode().unwrap().is_none(), "a refusal records nothing");
+        crate::pg::identity_key_tests::with_scratch(
+            "pg_mode_switches_reports_already_and_refuses_pairwise_without_a_key",
+            |u| {
+                let s = crate::pg::identity_key_tests::node(&u);
+                let refused = apply_mode(s.as_ref(), Pairwise).err().expect("pairwise with no key is refused");
+                assert_eq!((refused.code, refused.msg.contains("identity-key create")), (1, true), "{}", refused.msg);
+                assert!(s.identity_mode().unwrap().is_none(), "a refusal records nothing");
 
-            assert!(matches!(apply_mode(s.as_ref(), Real), Ok(ModeDone::Switched)), "real needs no key");
-            assert_eq!(s.identity_mode().unwrap(), Some(Real));
-            assert!(matches!(apply_mode(s.as_ref(), Real), Ok(ModeDone::Already)));
+                assert!(matches!(apply_mode(s.as_ref(), Real), Ok(ModeDone::Switched)), "real needs no key");
+                assert_eq!(s.identity_mode().unwrap(), Some(Real));
+                assert!(matches!(apply_mode(s.as_ref(), Real), Ok(ModeDone::Already)));
 
-            s.put_identity_key(&KEY, false).unwrap();
-            assert!(matches!(apply_mode(s.as_ref(), Pairwise), Ok(ModeDone::Switched)), "with a key, pairwise switches");
-            assert_eq!(crate::pg::identity_key_tests::node(&u).identity_mode().unwrap(), Some(Pairwise), "another node sees it");
-        })
+                s.put_identity_key(&KEY, false).unwrap();
+                assert!(
+                    matches!(apply_mode(s.as_ref(), Pairwise), Ok(ModeDone::Switched)),
+                    "with a key, pairwise switches"
+                );
+                assert_eq!(
+                    crate::pg::identity_key_tests::node(&u).identity_mode().unwrap(),
+                    Some(Pairwise),
+                    "another node sees it"
+                );
+            },
+        )
         .await;
     }
 
     #[tokio::test(flavor = "multi_thread")]
     async fn pg_mode_on_a_database_without_the_identity_mode_table_says_to_start_a_node_once() {
-        crate::pg::identity_key_tests::with_scratch("pg_mode_on_a_database_without_the_identity_mode_table_says_to_start_a_node_once", |u| {
-            let s = crate::pg::identity_key_tests::node(&u);
-            crate::pg::identity_key_tests::drop_identity_mode_table(&u);
-            let e = apply_mode(s.as_ref(), Real).err().expect("a missing table is refused");
-            assert_eq!(e.code, 1, "{}", e.msg);
-            assert!(!e.msg.contains("does not exist"), "no raw driver text: {}", e.msg);
-            assert!(e.msg.contains("identity_mode") && e.msg.contains("start a restactd node"), "names the table and the remedy: {}", e.msg);
-        })
+        crate::pg::identity_key_tests::with_scratch(
+            "pg_mode_on_a_database_without_the_identity_mode_table_says_to_start_a_node_once",
+            |u| {
+                let s = crate::pg::identity_key_tests::node(&u);
+                crate::pg::identity_key_tests::drop_identity_mode_table(&u);
+                let e = apply_mode(s.as_ref(), Real).err().expect("a missing table is refused");
+                assert_eq!(e.code, 1, "{}", e.msg);
+                assert!(!e.msg.contains("does not exist"), "no raw driver text: {}", e.msg);
+                assert!(
+                    e.msg.contains("identity_mode") && e.msg.contains("start a restactd node"),
+                    "names the table and the remedy: {}",
+                    e.msg
+                );
+            },
+        )
         .await;
     }
 }

@@ -8,8 +8,8 @@
 //! the ORDINARY router where a test pins that something stays dark.
 //!
 //! **Seams this file pins** (the implementer follows them, never the reverse):
-//! - The exchange is `POST /v1/tokens/exchange`, form-encoded, on `live_routes`;
-//!   redeem is `POST /v1/tokens/grants/redeem`, JSON, on `live_routes`.
+//! - The exchange is `POST /act/tokens/exchange`, form-encoded, on `live_routes`;
+//!   redeem is `POST /act/tokens/grants/redeem`, JSON, on `live_routes`.
 //! - The request's *source* is the `axum::extract::ConnectInfo<SocketAddr>`
 //!   request extension (tests insert it; `serve()` must start the server with
 //!   connect info). Absent, every request shares one `unknown` source.
@@ -38,15 +38,18 @@ use sha2::{Digest, Sha256};
 use tower::ServiceExt;
 
 use crate::app_state::AppState;
-use crate::tests::grants_tests::{backends, backends_exclusive, call, code, create, mark_exchanged, rec, state_on, stored, token, token_with, uniq, Resp, SECRET};
 use crate::store::{now_unix, GrantActor, GrantPatch, GrantRecord, GrantSnapshot, Store};
+use crate::tests::grants_tests::{
+    backends, backends_exclusive, call, code, create, mark_exchanged, rec, state_on, stored, token, token_with, uniq,
+    Resp, SECRET,
+};
 
 const GRANT_TYPE: &str = "urn:ietf:params:oauth:grant-type:token-exchange";
 const SUBJECT_TYPE: &str = "urn:restact:params:oauth:token-type:grant";
 pub(crate) const SECRET_TYPE: &str = "urn:restact:params:oauth:token-type:grant-secret";
 pub(crate) const ACCESS_TYPE: &str = "urn:ietf:params:oauth:token-type:access_token";
-const EXCHANGE: &str = "/v1/tokens/exchange";
-const REDEEM: &str = "/v1/tokens/grants/redeem";
+const EXCHANGE: &str = "/act/tokens/exchange";
+const REDEEM: &str = "/act/tokens/grants/redeem";
 
 // ---- helpers --------------------------------------------------------------
 
@@ -56,16 +59,10 @@ static SRC: AtomicU32 = AtomicU32::new(0);
 /// limiter never couples two tests (or two requests of one test).
 pub(crate) fn fresh_source() -> SocketAddr {
     let n = SRC.fetch_add(1, Ordering::Relaxed)
-        ^ (std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.subsec_nanos())
-            .unwrap_or(0)
+        ^ (std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.subsec_nanos()).unwrap_or(0)
             << 8);
     let n = n.wrapping_add(SRC.fetch_add(1, Ordering::Relaxed));
-    SocketAddr::from((
-        [10, (n >> 16) as u8, (n >> 8) as u8, n as u8],
-        40_000 + (n % 20_000) as u16,
-    ))
+    SocketAddr::from(([10, (n >> 16) as u8, (n >> 8) as u8, n as u8], 40_000 + (n % 20_000) as u16))
 }
 
 type Form = Vec<(String, String)>;
@@ -169,9 +166,9 @@ fn aud_has(claims: &Value, want: &str) -> bool {
 /// Alice's object and a real path-scoped sub-token over it.
 async fn sub_token_of(st: &Arc<AppState>, owner_tok: &str) -> String {
     let obj = uniq("ws");
-    let put = call(st, "PUT", &format!("/v1/{obj}"), Some(owner_tok), Some(json!({"name": "x"}))).await;
+    let put = call(st, "PUT", &format!("/act/{obj}"), Some(owner_tok), Some(json!({"name": "x"}))).await;
     assert_eq!(put.status, StatusCode::CREATED, "{}", put.text);
-    let m = call(st, "POST", "/v1/tokens/sub", Some(owner_tok), Some(json!({"prefix": obj}))).await;
+    let m = call(st, "POST", "/act/tokens/sub", Some(owner_tok), Some(json!({"prefix": obj}))).await;
     assert_eq!(m.status, StatusCode::OK, "{}", m.text);
     m.json["token"].as_str().expect("sub-token").to_string()
 }
@@ -235,48 +232,147 @@ impl HookStore {
 }
 
 impl Store for HookStore {
-    fn put_blob(&self, a: &str, b: &[u8]) -> std::io::Result<()> { self.inner.put_blob(a, b) }
-    fn put_data_blob(&self, a: &str, b: &[u8], pin: &crate::store::BlobPin) -> std::io::Result<()> { self.inner.put_data_blob(a, b, pin) }
-    fn release_blob_pins(&self, scope: &str, tree: Option<&str>) -> std::io::Result<crate::store::Reclaimed> { self.inner.release_blob_pins(scope, tree) }
-    fn discard_writer_temp(&self, pid: u32) -> std::io::Result<()> { self.inner.discard_writer_temp(pid) }
-    fn recount_blob_refs(&self) -> std::io::Result<()> { self.inner.recount_blob_refs() }
-    fn reclaim_unreferenced_blobs(&self) -> std::io::Result<crate::store::Reclaimed> { self.inner.reclaim_unreferenced_blobs() }
-    fn get_blob_bounded(&self, a: &str, max: u64) -> std::io::Result<crate::store::BlobRead> { self.inner.get_blob_bounded(a, max) }
-    fn put_deployment(&self, r: &crate::store::DeploymentRecord) -> std::io::Result<()> { self.inner.put_deployment(r) }
-    fn deployments(&self) -> std::io::Result<Vec<crate::store::DeploymentRecord>> { self.inner.deployments() }
-    fn delete_deployment(&self, r: &str) -> std::io::Result<()> { self.inner.delete_deployment(r) }
-    fn label(&self) -> &'static str { self.inner.label() }
-    fn backend_tag(&self) -> &'static str { self.inner.backend_tag() }
-    fn get_attrs(&self, p: &str) -> std::io::Result<crate::store::Attrs> { self.inner.get_attrs(p) }
-    fn put_attrs(&self, p: &str, a: &crate::store::Attrs) -> std::io::Result<()> { self.inner.put_attrs(p, a) }
-    fn delete_attrs(&self, p: &str) -> std::io::Result<()> { self.inner.delete_attrs(p) }
-    fn object_cap(&self) -> Option<u64> { self.inner.object_cap() }
-    fn owner_object_count(&self, o: &str) -> std::io::Result<u64> { self.inner.owner_object_count(o) }
-    fn storage_cap(&self) -> Option<u64> { self.inner.storage_cap() }
-    fn owner_stored_bytes(&self, o: &str) -> std::io::Result<u64> { self.inner.owner_stored_bytes(o) }
-    fn put_attrs_owner_move(&self, p: &str, a: &crate::store::Attrs) -> std::io::Result<()> { self.inner.put_attrs_owner_move(p, a) }
-    fn put_attrs_batch(&self, w: &[(String, crate::store::Attrs)]) -> std::io::Result<()> { self.inner.put_attrs_batch(w) }
-    fn recount_owner_objects(&self) -> std::io::Result<()> { self.inner.recount_owner_objects() }
-    fn list_objects(&self) -> std::io::Result<Vec<String>> { self.inner.list_objects() }
-    fn object_children(&self, parent: &str, after: Option<&str>, limit: usize) -> std::io::Result<(Vec<String>, Option<String>)> { self.inner.object_children(parent, after, limit) }
-    fn probe_foreign_descendant(&self, prefix: &str, owner: Option<&str>, bound: usize) -> std::io::Result<crate::store::Probe> { self.inner.probe_foreign_descendant(prefix, owner, bound) }
-    fn put_registration(&self, r: &crate::store::RegistrationRecord) -> std::io::Result<()> { self.inner.put_registration(r) }
-    fn create_registration(&self, r: &crate::store::RegistrationRecord, cap: usize) -> std::io::Result<bool> { self.inner.create_registration(r, cap) }
-    fn registrations(&self) -> std::io::Result<Vec<crate::store::RegistrationRecord>> { self.inner.registrations() }
-    fn registration_present_shared(&self, id: &str) -> std::io::Result<Option<bool>> { self.inner.registration_present_shared(id) }
-    fn delete_registration(&self, id: &str) -> std::io::Result<()> { self.inner.delete_registration(id) }
-    fn put_grant(&self, r: &GrantRecord) -> std::io::Result<()> { self.chk()?; self.inner.put_grant(r) }
-    fn create_grant_record(&self, r: &GrantRecord, now: u64, prune: usize, cap: usize) -> std::io::Result<Option<usize>> {
+    fn put_blob(&self, a: &str, b: &[u8]) -> std::io::Result<()> {
+        self.inner.put_blob(a, b)
+    }
+    fn put_data_blob(&self, a: &str, b: &[u8], pin: &crate::store::BlobPin) -> std::io::Result<()> {
+        self.inner.put_data_blob(a, b, pin)
+    }
+    fn release_blob_pins(&self, scope: &str, tree: Option<&str>) -> std::io::Result<crate::store::Reclaimed> {
+        self.inner.release_blob_pins(scope, tree)
+    }
+    fn discard_writer_temp(&self, pid: u32) -> std::io::Result<()> {
+        self.inner.discard_writer_temp(pid)
+    }
+    fn recount_blob_refs(&self) -> std::io::Result<()> {
+        self.inner.recount_blob_refs()
+    }
+    fn reclaim_unreferenced_blobs(&self) -> std::io::Result<crate::store::Reclaimed> {
+        self.inner.reclaim_unreferenced_blobs()
+    }
+    fn get_blob_bounded(&self, a: &str, max: u64) -> std::io::Result<crate::store::BlobRead> {
+        self.inner.get_blob_bounded(a, max)
+    }
+    fn put_deployment(&self, r: &crate::store::DeploymentRecord) -> std::io::Result<()> {
+        self.inner.put_deployment(r)
+    }
+    fn deployments(&self) -> std::io::Result<Vec<crate::store::DeploymentRecord>> {
+        self.inner.deployments()
+    }
+    fn delete_deployment(&self, r: &str) -> std::io::Result<()> {
+        self.inner.delete_deployment(r)
+    }
+    fn label(&self) -> &'static str {
+        self.inner.label()
+    }
+    fn backend_tag(&self) -> &'static str {
+        self.inner.backend_tag()
+    }
+    fn get_attrs(&self, p: &str) -> std::io::Result<crate::store::Attrs> {
+        self.inner.get_attrs(p)
+    }
+    fn put_attrs(&self, p: &str, a: &crate::store::Attrs) -> std::io::Result<()> {
+        self.inner.put_attrs(p, a)
+    }
+    fn delete_attrs(&self, p: &str) -> std::io::Result<()> {
+        self.inner.delete_attrs(p)
+    }
+    fn object_cap(&self) -> Option<u64> {
+        self.inner.object_cap()
+    }
+    fn owner_object_count(&self, o: &str) -> std::io::Result<u64> {
+        self.inner.owner_object_count(o)
+    }
+    fn storage_cap(&self) -> Option<u64> {
+        self.inner.storage_cap()
+    }
+    fn owner_stored_bytes(&self, o: &str) -> std::io::Result<u64> {
+        self.inner.owner_stored_bytes(o)
+    }
+    fn put_attrs_owner_move(&self, p: &str, a: &crate::store::Attrs) -> std::io::Result<()> {
+        self.inner.put_attrs_owner_move(p, a)
+    }
+    fn put_attrs_batch(&self, w: &[(String, crate::store::Attrs)]) -> std::io::Result<()> {
+        self.inner.put_attrs_batch(w)
+    }
+    fn put_delete_batch(&self, w: &[(String, crate::store::Attrs)], d: &[String]) -> std::io::Result<()> {
+        self.inner.put_delete_batch(w, d)
+    }
+    fn recount_owner_objects(&self) -> std::io::Result<()> {
+        self.inner.recount_owner_objects()
+    }
+    fn list_objects(&self) -> std::io::Result<Vec<String>> {
+        self.inner.list_objects()
+    }
+    fn object_children(
+        &self,
+        parent: &str,
+        after: Option<&str>,
+        limit: usize,
+    ) -> std::io::Result<(Vec<String>, Option<String>)> {
+        self.inner.object_children(parent, after, limit)
+    }
+    fn probe_foreign_descendant(
+        &self,
+        prefix: &str,
+        owner: Option<&str>,
+        bound: usize,
+    ) -> std::io::Result<crate::store::Probe> {
+        self.inner.probe_foreign_descendant(prefix, owner, bound)
+    }
+    fn put_registration(&self, r: &crate::store::RegistrationRecord) -> std::io::Result<()> {
+        self.inner.put_registration(r)
+    }
+    fn create_registration(&self, r: &crate::store::RegistrationRecord, cap: usize) -> std::io::Result<bool> {
+        self.inner.create_registration(r, cap)
+    }
+    fn registrations(&self) -> std::io::Result<Vec<crate::store::RegistrationRecord>> {
+        self.inner.registrations()
+    }
+    fn registration_present_shared(&self, id: &str) -> std::io::Result<Option<bool>> {
+        self.inner.registration_present_shared(id)
+    }
+    fn delete_registration(&self, id: &str) -> std::io::Result<()> {
+        self.inner.delete_registration(id)
+    }
+    fn put_grant(&self, r: &GrantRecord) -> std::io::Result<()> {
+        self.chk()?;
+        self.inner.put_grant(r)
+    }
+    fn create_grant_record(
+        &self,
+        r: &GrantRecord,
+        now: u64,
+        prune: usize,
+        cap: usize,
+    ) -> std::io::Result<Option<usize>> {
         self.chk()?;
         self.inner.create_grant_record(r, now, prune, cap)
     }
-    fn record_exchange(&self, id: &str, now: u64, r: Option<&crate::store::SecretRotation>) -> std::io::Result<Option<GrantRecord>> {
+    fn record_exchange(
+        &self,
+        id: &str,
+        now: u64,
+        r: Option<&crate::store::SecretRotation>,
+    ) -> std::io::Result<Option<GrantRecord>> {
         self.chk()?;
         self.inner.record_exchange(id, now, r)
     }
-    fn consume_client_code(&self, h: &str) -> std::io::Result<Option<GrantRecord>> { self.chk()?; self.inner.consume_client_code(h) }
-    fn set_initial_secret(&self, id: &str, now: u64, h: &str) -> std::io::Result<bool> { self.chk()?; self.inner.set_initial_secret(id, now, h) }
-    fn patch_grant_fields(&self, id: &str, subject: &str, now: u64, p: &GrantPatch) -> std::io::Result<Option<GrantRecord>> {
+    fn consume_client_code(&self, h: &str) -> std::io::Result<Option<GrantRecord>> {
+        self.chk()?;
+        self.inner.consume_client_code(h)
+    }
+    fn set_initial_secret(&self, id: &str, now: u64, h: &str) -> std::io::Result<bool> {
+        self.chk()?;
+        self.inner.set_initial_secret(id, now, h)
+    }
+    fn patch_grant_fields(
+        &self,
+        id: &str,
+        subject: &str,
+        now: u64,
+        p: &GrantPatch,
+    ) -> std::io::Result<Option<GrantRecord>> {
         self.chk()?;
         self.inner.patch_grant_fields(id, subject, now, p)
     }
@@ -286,7 +382,10 @@ impl Store for HookStore {
         self.fire();
         r
     }
-    fn delete_grant(&self, id: &str) -> std::io::Result<()> { self.chk()?; self.inner.delete_grant(id) }
+    fn delete_grant(&self, id: &str) -> std::io::Result<()> {
+        self.chk()?;
+        self.inner.delete_grant(id)
+    }
     fn grants_of_subject(&self, s: &str) -> std::io::Result<Vec<GrantRecord>> {
         self.chk()?;
         let r = self.inner.grants_of_subject(s);
@@ -305,16 +404,36 @@ impl Store for HookStore {
         self.fire();
         r
     }
-    fn wipe_all(&self) -> std::io::Result<()> { self.inner.wipe_all() }
-    fn page_token_key(&self, fresh: &[u8; 32]) -> std::io::Result<zeroize::Zeroizing<[u8; 32]>> { self.inner.page_token_key(fresh) }
-    fn load_page_token_key(&self) -> std::io::Result<Option<zeroize::Zeroizing<[u8; 32]>>> { self.inner.load_page_token_key() }
-    fn load_identity_key(&self) -> std::io::Result<Option<zeroize::Zeroizing<[u8; 32]>>> { self.inner.load_identity_key() }
-    fn put_identity_key(&self, key: &[u8; 32], replace: bool) -> std::io::Result<zeroize::Zeroizing<[u8; 32]>> { self.inner.put_identity_key(key, replace) }
-    fn identity_key_id(&self) -> std::io::Result<Option<[u8; 32]>> { self.inner.identity_key_id() }
-    fn put_identity_key_id(&self, id: &[u8; 32]) -> std::io::Result<()> { self.inner.put_identity_key_id(id) }
-    fn identity_mode(&self) -> std::io::Result<Option<crate::identity::IdentityMode>> { self.inner.identity_mode() }
-    fn put_identity_mode(&self, mode: crate::identity::IdentityMode) -> std::io::Result<()> { self.inner.put_identity_mode(mode) }
-    fn checkpoint(&self, dest: &std::path::Path) -> std::io::Result<()> { self.inner.checkpoint(dest) }
+    fn wipe_all(&self) -> std::io::Result<()> {
+        self.inner.wipe_all()
+    }
+    fn page_token_key(&self, fresh: &[u8; 32]) -> std::io::Result<zeroize::Zeroizing<[u8; 32]>> {
+        self.inner.page_token_key(fresh)
+    }
+    fn load_page_token_key(&self) -> std::io::Result<Option<zeroize::Zeroizing<[u8; 32]>>> {
+        self.inner.load_page_token_key()
+    }
+    fn load_identity_key(&self) -> std::io::Result<Option<zeroize::Zeroizing<[u8; 32]>>> {
+        self.inner.load_identity_key()
+    }
+    fn put_identity_key(&self, key: &[u8; 32], replace: bool) -> std::io::Result<zeroize::Zeroizing<[u8; 32]>> {
+        self.inner.put_identity_key(key, replace)
+    }
+    fn identity_key_id(&self) -> std::io::Result<Option<[u8; 32]>> {
+        self.inner.identity_key_id()
+    }
+    fn put_identity_key_id(&self, id: &[u8; 32]) -> std::io::Result<()> {
+        self.inner.put_identity_key_id(id)
+    }
+    fn identity_mode(&self) -> std::io::Result<Option<crate::identity::IdentityMode>> {
+        self.inner.identity_mode()
+    }
+    fn put_identity_mode(&self, mode: crate::identity::IdentityMode) -> std::io::Result<()> {
+        self.inner.put_identity_mode(mode)
+    }
+    fn checkpoint(&self, dest: &std::path::Path) -> std::io::Result<()> {
+        self.inner.checkpoint(dest)
+    }
 }
 
 // =========================================================================
@@ -328,7 +447,6 @@ impl Store for HookStore {
 /// A caller needs no `Authorization` header. Kills: a missing/wrong claim, a
 /// `kid` (which would send the token to the IdP), a `grant_secret` for a
 /// principal, a missing no-store.
-#[tokio::test(flavor = "multi_thread")]
 async fn deleg_exchange_principal_actor_gets_a_delegated_token() {
     for b in backends() {
         let n = b.name;
@@ -367,7 +485,6 @@ async fn deleg_exchange_principal_actor_gets_a_delegated_token() {
 /// DELEG-TTL-CLAMP. `expires_in` <= the advertised max (900) and <= the grant's
 /// remaining life; the token's `exp` never passes the grant's `expires_at`. A
 /// long grant gets exactly 900. Kills: no clamp to the grant, no clamp to the max.
-#[tokio::test(flavor = "multi_thread")]
 async fn deleg_ttl_clamp() {
     for b in backends() {
         let n = b.name;
@@ -397,7 +514,6 @@ async fn deleg_ttl_clamp() {
 /// other part valid, and it precedes step 4 (an unknown grant is still `400`).
 /// The actor is proven only by `actor_token`. A sub-token or delegated token in
 /// the header is the same `400` (step 1 first), and issues nothing.
-#[tokio::test(flavor = "multi_thread")]
 async fn deleg_exchange_mismatch_step1_authorization_header() {
     for b in backends() {
         let n = b.name;
@@ -430,7 +546,6 @@ async fn deleg_exchange_mismatch_step1_authorization_header() {
 /// token) and step 4 (an unknown grant). `requested_token_type` = access token is
 /// accepted. Malformed requests (wrong grant_type, a missing or wrong-typed
 /// member, a JSON body) are `400` `invalid_request` too.
-#[tokio::test(flavor = "multi_thread")]
 async fn deleg_exchange_mismatch_step2_and_malformed() {
     for b in backends() {
         let n = b.name;
@@ -455,7 +570,13 @@ async fn deleg_exchange_mismatch_step2_and_malformed() {
             }
         }
         // The one allowed requested_token_type.
-        ok(xchg_raw(&st, &with(base(&id, &bt, ACCESS_TYPE), "requested_token_type", ACCESS_TYPE), None, fresh_source()).await);
+        ok(xchg_raw(
+            &st,
+            &with(base(&id, &bt, ACCESS_TYPE), "requested_token_type", ACCESS_TYPE),
+            None,
+            fresh_source(),
+        )
+        .await);
 
         let good = base(&id, &bt, ACCESS_TYPE);
         for (label, f) in [
@@ -478,6 +599,16 @@ async fn deleg_exchange_mismatch_step2_and_malformed() {
     }
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn deleg_exchange_principal_clamp_mismatch_step2_cases() {
+    crate::tests::test_support::run_async_cases!(
+        deleg_exchange_principal_actor_gets_a_delegated_token,
+        deleg_ttl_clamp,
+        deleg_exchange_mismatch_step1_authorization_header,
+        deleg_exchange_mismatch_step2_and_malformed,
+    );
+}
+
 /// Step 3: the actor token is VERIFIED before it is classified. A forged token
 /// (wrong key), an expired one, garbage, and a forged token that CLAIMS a
 /// delegated or sub-token audience all get `401`, never `403` (so an unverified
@@ -485,7 +616,6 @@ async fn deleg_exchange_mismatch_step2_and_malformed() {
 /// classified, `403` `delegation-bound` (PX-3) -- and that precedes step 4 (an
 /// unknown grant id is still `403`). Kills: classify-before-verify, reading
 /// unverified claims, a 403 for a forgery.
-#[tokio::test(flavor = "multi_thread")]
 async fn deleg_exchange_mismatch_step3_verify_then_classify() {
     for b in backends() {
         let n = b.name;
@@ -495,9 +625,13 @@ async fn deleg_exchange_mismatch_step3_verify_then_classify() {
         let other = b"another-secret";
         let forged_plain = crate::auth::mint_hs256(&json!({"sub": bob, "exp": 9_999_999_999u64}), other);
         let forged_delegated = crate::auth::mint_hs256(
-            &json!({"sub": bob, "aud": crate::auth::DELEGATED_AUD, "exp": 9_999_999_999u64}), other);
+            &json!({"sub": bob, "aud": crate::auth::DELEGATED_AUD, "exp": 9_999_999_999u64}),
+            other,
+        );
         let forged_sub = crate::auth::mint_hs256(
-            &json!({"sub": bob, "aud": crate::auth::SUBTOKEN_AUD, "prefix": "x", "exp": 9_999_999_999u64}), other);
+            &json!({"sub": bob, "aud": crate::auth::SUBTOKEN_AUD, "prefix": "x", "exp": 9_999_999_999u64}),
+            other,
+        );
         let expired = crate::auth::mint_hs256(&json!({"sub": bob, "exp": 100u64}), SECRET);
         for (label, t) in [
             ("forged", forged_plain),
@@ -527,7 +661,6 @@ async fn deleg_exchange_mismatch_step3_verify_then_classify() {
 /// client grant ALL answer `401` `invalid_grant` with a byte-identical body.
 /// Kills: any distinguishing detail (a 404, a different message, a different
 /// `error`), and dispatching on the DECLARED type instead of `actor.kind`.
-#[tokio::test(flavor = "multi_thread")]
 async fn deleg_exchange_mismatch_steps4_and_5_are_indistinguishable() {
     for b in backends() {
         let n = b.name;
@@ -536,7 +669,7 @@ async fn deleg_exchange_mismatch_steps4_and_5_are_indistinguishable() {
         let live = create(&st, &token(&alice), &bob, json!({})).await["id"].as_str().unwrap().to_string();
         let revoked = create(&st, &token(&alice), &bob, json!({})).await["id"].as_str().unwrap().to_string();
         assert_eq!(
-            call(&st, "DELETE", &format!("/v1/tokens/grants/{revoked}"), Some(&token(&alice)), None).await.status,
+            call(&st, "DELETE", &format!("/act/tokens/grants/{revoked}"), Some(&token(&alice)), None).await.status,
             StatusCode::NO_CONTENT
         );
         let mut expired = rec(&alice, &bob);
@@ -589,7 +722,6 @@ async fn deleg_exchange_mismatch_steps4_and_5_are_indistinguishable() {
 
 /// E1: `exchanged_at` is set by the FIRST successful exchange, never moved by a
 /// later one, never set by a failed one. `last_used_at` follows every success.
-#[tokio::test(flavor = "multi_thread")]
 async fn e1_exchanged_at_is_set_once_by_success_only() {
     for b in backends() {
         let n = b.name;
@@ -619,7 +751,6 @@ async fn e1_exchanged_at_is_set_once_by_success_only() {
 /// the exchange holds a stale, live copy.) `401` (the indistinguishable refusal)
 /// or `500` are both what the amendment allows. Kills: an unconditional
 /// `put_grant`-style write, and issuing the token before the write is committed.
-#[tokio::test(flavor = "multi_thread")]
 async fn e1_a_grant_revoked_between_check_and_write_issues_no_token() {
     for b in backends() {
         let n = b.name;
@@ -631,11 +762,23 @@ async fn e1_a_grant_revoked_between_check_and_write_issues_no_token() {
         let r = xchg(&st, &id, &token(&bob), ACCESS_TYPE).await;
         assert!(
             r.status == StatusCode::UNAUTHORIZED || r.status == StatusCode::INTERNAL_SERVER_ERROR,
-            "[{n}] {}: {}", r.status, r.text
+            "[{n}] {}: {}",
+            r.status,
+            r.text
         );
         assert!(!r.text.contains("access_token"), "[{n}] no token for a revoked grant: {}", r.text);
         assert!(stored(&b.store, &id).is_none(), "[{n}] the exchange must not resurrect a revoked grant");
     }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn deleg_exchange_mismatch_steps4_once_grant_cases() {
+    crate::tests::test_support::run_async_cases!(
+        deleg_exchange_mismatch_step3_verify_then_classify,
+        deleg_exchange_mismatch_steps4_and_5_are_indistinguishable,
+        e1_exchanged_at_is_set_once_by_success_only,
+        e1_a_grant_revoked_between_check_and_write_issues_no_token,
+    );
 }
 
 /// N3 (the exchange half): a PATCH that lands between the exchange's read and its
@@ -643,14 +786,14 @@ async fn e1_a_grant_revoked_between_check_and_write_issues_no_token() {
 /// PATCH narrows it to `read_only: true`; the exchange still succeeds, records
 /// `exchanged_at`, and the narrowing SURVIVES. Kills: a whole-record write from a
 /// stale read (which would silently widen the grant again).
-#[tokio::test(flavor = "multi_thread")]
 async fn n3_an_exchange_does_not_undo_a_concurrent_patch() {
     for b in backends() {
         let n = b.name;
         let hs = HookStore::new(b.store.clone());
         let st = state_on(hs.clone());
         let (alice, bob) = (uniq("alice"), uniq("bob"));
-        let id = create(&st, &token(&alice), &bob, json!({"read_only": false})).await["id"].as_str().unwrap().to_string();
+        let id =
+            create(&st, &token(&alice), &bob, json!({"read_only": false})).await["id"].as_str().unwrap().to_string();
         hs.arm(Hook::Narrow, &id, &alice);
         let r = xchg(&st, &id, &token(&bob), ACCESS_TYPE).await;
         assert_eq!(r.status, StatusCode::OK, "[{n}] {}", r.text);
@@ -667,7 +810,6 @@ async fn n3_an_exchange_does_not_undo_a_concurrent_patch() {
 /// grant keeps both narrowings, and the token it issued does not outlive the
 /// NARROWED expiry. Kills: a whole-record read-modify-write, and a token whose
 /// `exp` comes from the stale read.
-#[tokio::test(flavor = "multi_thread")]
 async fn x1_a_patch_narrowing_read_only_and_expiry_survives_the_exchange() {
     for b in backends() {
         let n = b.name;
@@ -698,7 +840,6 @@ async fn x1_a_patch_narrowing_read_only_and_expiry_survives_the_exchange() {
 /// written (two exchanges presenting one secret cannot both win); a good rotation
 /// swaps the hash and remembers the old one; a missing grant is `None`. Kills: a
 /// write that skips the liveness condition, a rotation without compare-and-swap.
-#[test]
 fn x1_record_exchange_is_conditional_on_liveness_and_the_presented_secret() {
     use crate::store::SecretRotation;
     for b in backends() {
@@ -723,7 +864,10 @@ fn x1_record_exchange_is_conditional_on_liveness_and_the_presented_secret() {
         client.secret_hash = Some("h0".into());
         b.store.put_grant(&client).unwrap();
         let wrong = SecretRotation { expected_hash: "not-h0".into(), new_hash: "h1".into() };
-        assert!(b.store.record_exchange(&client.id, now, Some(&wrong)).unwrap().is_none(), "[{n}] stale secret: refused");
+        assert!(
+            b.store.record_exchange(&client.id, now, Some(&wrong)).unwrap().is_none(),
+            "[{n}] stale secret: refused"
+        );
         let g = stored(&b.store, &client.id).unwrap();
         assert!(g.secret_hash.as_deref() == Some("h0") && g.exchanged_at.is_none(), "[{n}] and nothing written");
         let good = SecretRotation { expected_hash: "h0".into(), new_hash: "h1".into() };
@@ -734,7 +878,10 @@ fn x1_record_exchange_is_conditional_on_liveness_and_the_presented_secret() {
         assert_eq!(g.superseded_secrets, vec!["h0".to_string()], "[{n}] the old hash is remembered");
         assert!(g.exchanged_at.is_some() && g.last_used_at.is_some(), "[{n}]");
         // The same secret again (two racing exchanges) loses.
-        assert!(b.store.record_exchange(&client.id, now, Some(&good)).unwrap().is_none(), "[{n}] a replayed rotation loses");
+        assert!(
+            b.store.record_exchange(&client.id, now, Some(&good)).unwrap().is_none(),
+            "[{n}] a replayed rotation loses"
+        );
     }
 }
 
@@ -749,7 +896,6 @@ fn x1_record_exchange_is_conditional_on_liveness_and_the_presented_secret() {
 /// can be what trips. The real actor from another source is untouched, so the
 /// GRANT is not the key (a party that learns a grant id cannot exhaust its
 /// actor's refreshes). Kills: no limiter, a per-grant limiter.
-#[tokio::test(flavor = "multi_thread")]
 async fn deleg_exchange_rate_limit_per_source_never_the_grant() {
     for b in backends() {
         let n = b.name;
@@ -789,7 +935,6 @@ async fn deleg_exchange_rate_limit_per_source_never_the_grant() {
 /// The per-ACTOR key: one verified principal that keeps presenting someone
 /// else's grant, from a different source every time, is limited by who it is.
 /// Bob, the grant's real actor, is unaffected.
-#[tokio::test(flavor = "multi_thread")]
 async fn deleg_exchange_rate_limit_per_actor_never_the_grant() {
     for b in backends() {
         let n = b.name;
@@ -808,7 +953,11 @@ async fn deleg_exchange_rate_limit_per_actor_never_the_grant() {
         }
         let r = limited.unwrap_or_else(|| panic!("[{n}] 400 failures by one actor never hit 429"));
         assert_eq!(code(&r), "quota", "[{n}] {}", r.text);
-        assert_eq!(xchg(&st, &id, &mt, ACCESS_TYPE).await.status, StatusCode::TOO_MANY_REQUESTS, "[{n}] still limited from a fresh source");
+        assert_eq!(
+            xchg(&st, &id, &mt, ACCESS_TYPE).await.status,
+            StatusCode::TOO_MANY_REQUESTS,
+            "[{n}] still limited from a fresh source"
+        );
         ok(xchg(&st, &id, &token(&bob), ACCESS_TYPE).await);
         // I5: the LIMITED actor's own valid exchange (it is the
         // actor of another user's grant) still succeeds; only its failures are 429.
@@ -816,6 +965,16 @@ async fn deleg_exchange_rate_limit_per_actor_never_the_grant() {
         ok(xchg(&st, &own, &mt, ACCESS_TYPE).await);
         assert_eq!(xchg(&st, &id, &mt, ACCESS_TYPE).await.status, StatusCode::TOO_MANY_REQUESTS, "[{n}]");
     }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn n3_an_exchange_patch_rate_limit_cases() {
+    crate::tests::test_support::run_async_cases!(
+        n3_an_exchange_does_not_undo_a_concurrent_patch,
+        x1_a_patch_narrowing_read_only_and_expiry_survives_the_exchange,
+        deleg_exchange_rate_limit_per_source_never_the_grant,
+        deleg_exchange_rate_limit_per_actor_never_the_grant,
+    );
 }
 
 // =========================================================================
@@ -831,8 +990,7 @@ async fn deleg_exchange_rate_limit_per_actor_never_the_grant() {
 /// revokes, all three succeed again. Kills: the sub-token mint missing the
 /// refusal (the grants POST/PATCH sites are pinned by
 /// `grants_tests::deleg_actor_of_a_live_grant_cannot_mint_or_renew`), the refusal binding a
-/// merely-named actor, and a second predicate that is not `is_bound_actor`.
-#[tokio::test(flavor = "multi_thread")]
+/// merely-named actor, and a second predicate that is not `binding_grants`.
 async fn deleg_actor_no_mint_and_named_not_bound_through_the_exchange() {
     for b in backends() {
         let n = b.name;
@@ -840,17 +998,23 @@ async fn deleg_actor_no_mint_and_named_not_bound_through_the_exchange() {
         let (alice, bob, carol, stranger) = (uniq("alice"), uniq("bob"), uniq("carol"), uniq("stranger"));
         let bt = token(&bob);
         let obj = uniq("ws");
-        assert_eq!(call(&st, "PUT", &format!("/v1/{obj}"), Some(&bt), Some(json!({"name": "x"}))).await.status, StatusCode::CREATED);
+        assert_eq!(
+            call(&st, "PUT", &format!("/act/{obj}"), Some(&bt), Some(json!({"name": "x"}))).await.status,
+            StatusCode::CREATED
+        );
         let mint = |tok: String| {
             let (st, obj) = (st.clone(), obj.clone());
-            async move { call(&st, "POST", "/v1/tokens/sub", Some(&tok), Some(json!({"prefix": obj}))).await }
+            async move { call(&st, "POST", "/act/tokens/sub", Some(&tok), Some(json!({"prefix": obj}))).await }
         };
         let mine = create(&st, &bt, &carol, json!({})).await["id"].as_str().unwrap().to_string();
         let ag = create(&st, &token(&alice), &bob, json!({})).await["id"].as_str().unwrap().to_string();
 
         // Named, not exchanged: bob is free.
         create(&st, &bt, &carol, json!({})).await;
-        status(call(&st, "PATCH", &format!("/v1/tokens/grants/{mine}"), Some(&bt), Some(json!({"label": "a"}))).await, StatusCode::OK);
+        status(
+            call(&st, "PATCH", &format!("/act/tokens/grants/{mine}"), Some(&bt), Some(json!({"label": "a"}))).await,
+            StatusCode::OK,
+        );
         let m = mint(bt.clone()).await;
         assert_eq!(m.status, StatusCode::OK, "[{n}] named-only is not bound: {}", m.text);
 
@@ -858,32 +1022,51 @@ async fn deleg_actor_no_mint_and_named_not_bound_through_the_exchange() {
         ok(xchg(&st, &ag, &bt, ACCESS_TYPE).await);
         let r = status(mint(bt.clone()).await, StatusCode::FORBIDDEN);
         assert_eq!(code(&r), "delegation-bound", "[{n}] sub-token mint: {}", r.text);
-        let r = status(call(&st, "POST", "/v1/tokens/grants", Some(&bt), Some(json!({"actor": carol}))).await, StatusCode::FORBIDDEN);
+        let r = status(
+            call(&st, "POST", "/act/tokens/grants", Some(&bt), Some(json!({"actor": carol}))).await,
+            StatusCode::FORBIDDEN,
+        );
         assert_eq!(code(&r), "delegation-bound", "[{n}] {}", r.text);
-        let r = status(call(&st, "PATCH", &format!("/v1/tokens/grants/{mine}"), Some(&bt), Some(json!({"label": "b"}))).await, StatusCode::FORBIDDEN);
+        let r = status(
+            call(&st, "PATCH", &format!("/act/tokens/grants/{mine}"), Some(&bt), Some(json!({"label": "b"}))).await,
+            StatusCode::FORBIDDEN,
+        );
         assert_eq!(code(&r), "delegation-bound", "[{n}] {}", r.text);
-        status(call(&st, "GET", "/v1/tokens/grants", Some(&bt), None).await, StatusCode::OK);
+        status(call(&st, "GET", "/act/tokens/grants", Some(&bt), None).await, StatusCode::OK);
         // The stranger mints normally (on its own object).
         let sobj = uniq("ws");
         let st_tok = token(&stranger);
-        call(&st, "PUT", &format!("/v1/{sobj}"), Some(&st_tok), Some(json!({"name": "x"}))).await;
-        assert_eq!(call(&st, "POST", "/v1/tokens/sub", Some(&st_tok), Some(json!({"prefix": sobj}))).await.status, StatusCode::OK, "[{n}]");
+        call(&st, "PUT", &format!("/act/{sobj}"), Some(&st_tok), Some(json!({"name": "x"}))).await;
+        assert_eq!(
+            call(&st, "POST", "/act/tokens/sub", Some(&st_tok), Some(json!({"prefix": sobj}))).await.status,
+            StatusCode::OK,
+            "[{n}]"
+        );
         // Revoking his own is still allowed ...
-        assert_eq!(call(&st, "DELETE", &format!("/v1/tokens/grants/{mine}"), Some(&bt), None).await.status, StatusCode::NO_CONTENT, "[{n}]");
+        assert_eq!(
+            call(&st, "DELETE", &format!("/act/tokens/grants/{mine}"), Some(&bt), None).await.status,
+            StatusCode::NO_CONTENT,
+            "[{n}]"
+        );
 
         // ... and once alice revokes, bob is free again.
-        assert_eq!(call(&st, "DELETE", &format!("/v1/tokens/grants/{ag}"), Some(&token(&alice)), None).await.status, StatusCode::NO_CONTENT);
+        assert_eq!(
+            call(&st, "DELETE", &format!("/act/tokens/grants/{ag}"), Some(&token(&alice)), None).await.status,
+            StatusCode::NO_CONTENT
+        );
         assert_eq!(mint(bt.clone()).await.status, StatusCode::OK, "[{n}] after the grant ends");
-        status(call(&st, "POST", "/v1/tokens/grants", Some(&bt), Some(json!({"actor": carol}))).await, StatusCode::CREATED);
+        status(
+            call(&st, "POST", "/act/tokens/grants", Some(&bt), Some(json!({"actor": carol}))).await,
+            StatusCode::CREATED,
+        );
     }
 }
 
-/// The sub-token mint calls `grants::is_bound_actor`, and nothing else: a grant
+/// The sub-token mint calls `grants::binding_grants`, and nothing else: a grant
 /// that only has `last_used_at` (never `exchanged_at`) does not bind; one that is
 /// exchanged but expired, or carries stored `prefixes`, does not bind; one that
 /// is exchanged and live does. Kills: a predicate reading `last_used_at`, one
 /// ignoring liveness, one ignoring `exchanged_at`.
-#[tokio::test(flavor = "multi_thread")]
 async fn d7_sub_token_mint_applies_the_one_predicate() {
     for b in backends() {
         let n = b.name;
@@ -891,8 +1074,11 @@ async fn d7_sub_token_mint_applies_the_one_predicate() {
         let bob = uniq("bob");
         let bt = token(&bob);
         let obj = uniq("ws");
-        assert_eq!(call(&st, "PUT", &format!("/v1/{obj}"), Some(&bt), Some(json!({"name": "x"}))).await.status, StatusCode::CREATED);
-        let mint = || call(&st, "POST", "/v1/tokens/sub", Some(&bt), Some(json!({"prefix": obj})));
+        assert_eq!(
+            call(&st, "PUT", &format!("/act/{obj}"), Some(&bt), Some(json!({"name": "x"}))).await.status,
+            StatusCode::CREATED
+        );
+        let mint = || call(&st, "POST", "/act/tokens/sub", Some(&bt), Some(json!({"prefix": obj})));
 
         let mut used_only = rec(&uniq("alice"), &bob);
         used_only.last_used_at = Some(now_unix());
@@ -920,8 +1106,7 @@ async fn d7_sub_token_mint_applies_the_one_predicate() {
 /// DELEG-NO-REDELEGATION / DELEG-SUBTOKEN-NOT-A-PATH-IN at the token endpoints:
 /// a delegated token or a sub-token as the exchange's `actor_token`, and on
 /// redeem, is `403` `delegation-bound`. (A delegated token on the grants API and
-/// on `POST /v1/tokens/sub` is `401` when recognition is off: D12.)
-#[tokio::test(flavor = "multi_thread")]
+/// on `POST /act/tokens/sub` is `401` when recognition is off: D12.)
 async fn deleg_no_redelegation_at_the_token_endpoints() {
     let _g = client_lock().await;
     for b in backends() {
@@ -964,6 +1149,146 @@ async fn deleg_no_redelegation_at_the_token_endpoints() {
 }
 
 // =========================================================================
+// `restact_bound_by` through the real exchange, and where it must not appear
+// =========================================================================
+
+/// The list and the refusal come from one read: a revoke that lands right after it cannot leave
+/// a refusal with an empty array, or let the request through.
+async fn bound_by_and_the_refusal_come_from_one_store_read() {
+    for b in backends() {
+        let n = b.name;
+        let hs = HookStore::new(b.store.clone());
+        let st = state_on(hs.clone());
+        let bob = uniq("bob");
+        let bt = token(&bob);
+        let obj = uniq("ws");
+        assert_eq!(
+            call(&st, "PUT", &format!("/act/{obj}"), Some(&bt), Some(json!({"name": "x"}))).await.status,
+            StatusCode::CREATED
+        );
+        for (uri, body) in
+            [("/act/tokens/grants", json!({"actor": "carol"})), ("/act/tokens/sub", json!({"prefix": obj}))]
+        {
+            let alice = uniq("alice");
+            let g = rec(&alice, &bob);
+            b.store.put_grant(&g).expect("put");
+            mark_exchanged(&b.store, &g.id);
+            hs.arm(Hook::Revoke, &g.id, &alice);
+            let r = status(call(&st, "POST", uri, Some(&bt), Some(body)).await, StatusCode::FORBIDDEN);
+            assert!(stored(&b.store, &g.id).is_none(), "[{n}] {uri}: the revoke hook never fired");
+            assert_eq!(
+                r.json["restact_bound_by"],
+                json!([{"id": g.id, "expires_at": g.expires_at}]),
+                "[{n}] {uri}: {}",
+                r.text
+            );
+        }
+    }
+}
+
+/// The mint's refusal holds grant ids, so it is `no-store` like the grants API's.
+async fn bound_by_sub_token_mint_refusal_is_no_store() {
+    for b in backends() {
+        let n = b.name;
+        let st = state_on(b.store.clone());
+        let (alice, bob) = (uniq("alice"), uniq("bob"));
+        let bt = token(&bob);
+        let g = create(&st, &token(&alice), &bob, json!({})).await;
+        let id = g["id"].as_str().unwrap().to_string();
+        ok(xchg(&st, &id, &bt, ACCESS_TYPE).await);
+        let r = status(
+            call(&st, "POST", "/act/tokens/sub", Some(&bt), Some(json!({"prefix": "x"}))).await,
+            StatusCode::FORBIDDEN,
+        );
+        let cc = r.headers.get(header::CACHE_CONTROL).and_then(|v| v.to_str().ok()).unwrap_or("");
+        assert!(cc.contains("no-store"), "[{n}] got Cache-Control {cc:?}: {}", r.text);
+        assert_eq!(r.json["restact_bound_by"], json!([{"id": id, "expires_at": g["expires_at"]}]), "[{n}] {}", r.text);
+    }
+}
+
+/// Every other `delegation-bound` refusal names no grant, even when the caller's subject is
+/// itself a bound actor.
+async fn bound_by_is_absent_from_every_other_delegation_bound_refusal() {
+    let _g = client_lock().await;
+    for b in backends() {
+        let n = b.name;
+        let hs = HookStore::new(b.store.clone());
+        let st = state_on(hs.clone());
+        let (alice, bob, carol) = (uniq("alice"), uniq("bob"), uniq("carol"));
+        let at = token(&alice);
+        let obj = uniq("ws");
+        assert_eq!(
+            call(&st, "PUT", &format!("/act/{obj}"), Some(&at), Some(json!({"name": "x"}))).await.status,
+            StatusCode::CREATED
+        );
+        // Alice's credentials are made first; then she becomes a bound actor herself.
+        let m = call(&st, "POST", "/act/tokens/sub", Some(&at), Some(json!({"prefix": obj}))).await;
+        assert_eq!(m.status, StatusCode::OK, "{}", m.text);
+        let sub = m.json["token"].as_str().expect("sub-token").to_string();
+        let ab = create(&st, &at, &bob, json!({})).await["id"].as_str().unwrap().to_string();
+        let real = ok(xchg(&st, &ab, &token(&bob), ACCESS_TYPE).await);
+        let delegated = real.json["access_token"].as_str().expect("delegated").to_string();
+        let second = create(&st, &at, &bob, json!({})).await["id"].as_str().unwrap().to_string();
+        let (cg, verifier) = client_grant(&st, &at, json!({})).await;
+        let ca = create(&st, &token(&carol), &alice, json!({})).await["id"].as_str().unwrap().to_string();
+        ok(xchg(&st, &ca, &at, ACCESS_TYPE).await);
+
+        let unnamed = |r: Resp, what: &str| {
+            let r = status(r, StatusCode::FORBIDDEN);
+            assert_eq!(code(&r), "delegation-bound", "[{n}] {what}: {}", r.text);
+            assert!(r.json.get("restact_bound_by").is_none(), "[{n}] {what}: {}", r.text);
+            assert!(!r.text.contains(&ca), "[{n}] {what} names alice's binding grant: {}", r.text);
+        };
+        for (label, t) in [("delegated", &delegated), ("sub-token", &sub)] {
+            let post = json!({"actor": carol});
+            unnamed(call(&st, "POST", "/act/tokens/grants", Some(t), Some(post)).await, &format!("{label} POST"));
+            let uri = format!("/act/tokens/grants/{second}");
+            let patch = json!({"label": "x"});
+            unnamed(call(&st, "PATCH", &uri, Some(t), Some(patch)).await, &format!("{label} PATCH"));
+            let mint = call(&st, "POST", "/act/tokens/sub", Some(t), Some(json!({"prefix": obj}))).await;
+            if label == "delegated" {
+                unnamed(mint, "delegated mint");
+            } else {
+                // A sub-token's mint refusal is `forbidden`, not `delegation-bound`; it names nothing either.
+                let mint = status(mint, StatusCode::FORBIDDEN);
+                assert!(!mint.text.contains("restact_bound_by") && !mint.text.contains(&ca), "[{n}] {}", mint.text);
+            }
+            unnamed(xchg(&st, &second, t, ACCESS_TYPE).await, &format!("{label} actor_token"));
+            let mut req = Request::builder()
+                .method("POST")
+                .uri(REDEEM)
+                .header(header::CONTENT_TYPE, "application/json")
+                .header(header::AUTHORIZATION, format!("Bearer {t}"))
+                .body(Body::from(json!({"code": cg["code"], "code_verifier": verifier}).to_string()))
+                .expect("request");
+            req.extensions_mut().insert(axum::extract::ConnectInfo(fresh_source()));
+            let r = resp_of(crate::grants::test_router(&st).oneshot(req).await.expect("response")).await;
+            unnamed(r, &format!("{label} redeem"));
+        }
+        let put = call(&st, "PUT", &format!("/act/{obj}"), Some(&delegated), Some(json!({"name": "y"}))).await;
+        unnamed(put, "read-only grant write");
+
+        // A store that cannot answer is 503, and names nothing.
+        hs.fail.store(true, Ordering::SeqCst);
+        for (uri, body) in
+            [("/act/tokens/grants", json!({"actor": carol})), ("/act/tokens/sub", json!({"prefix": obj}))]
+        {
+            let r = status(call(&st, "POST", uri, Some(&at), Some(body)).await, StatusCode::SERVICE_UNAVAILABLE);
+            assert!(!r.text.contains("restact_bound_by") && !r.text.contains(&ca), "[{n}] {uri}: {}", r.text);
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn bound_by_exchange_cases() {
+    crate::tests::test_support::run_async_cases!(
+        bound_by_and_the_refusal_come_from_one_store_read,
+        bound_by_sub_token_mint_refusal_is_no_store,
+        bound_by_is_absent_from_every_other_delegation_bound_refusal,
+    );
+}
+
+// =========================================================================
 // Client actors (D8) and redeem
 // =========================================================================
 
@@ -994,7 +1319,7 @@ async fn client_grant(st: &Arc<AppState>, owner_tok: &str, extra: Value) -> (Val
             b.insert(k.clone(), v.clone());
         }
     }
-    let r = status(call(st, "POST", "/v1/tokens/grants", Some(owner_tok), Some(body)).await, StatusCode::CREATED);
+    let r = status(call(st, "POST", "/act/tokens/grants", Some(owner_tok), Some(body)).await, StatusCode::CREATED);
     (r.json, verifier)
 }
 
@@ -1035,7 +1360,6 @@ pub(crate) async fn signed_in_with(st: &Arc<AppState>, owner_tok: &str, extra: V
 /// label}`, a one-time `code`, NO `code_challenge` and no secret on the wire; two
 /// grants never share an id or a code; the code has >= 128 bits. It shows in the
 /// subject's list with the host-assigned id beside the label.
-#[tokio::test(flavor = "multi_thread")]
 async fn deleg_client_create_returns_a_client_id_and_a_code() {
     let _g = client_lock().await;
     for b in backends() {
@@ -1047,22 +1371,35 @@ async fn deleg_client_create_returns_a_client_id_and_a_code() {
         assert_eq!(g1["actor"]["kind"], "client", "[{n}] {g1}");
         assert_eq!(g1["actor"]["label"], "Claude Code (official)", "[{n}] {g1}");
         let aid = g1["actor"]["id"].as_str().expect("actor id");
-        let rest = aid.strip_prefix("client:").unwrap_or_else(|| panic!("[{n}] actor id must be client:<random>: {aid}"));
-        assert!(rest.len() >= 22 && rest.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_'), "[{n}] {aid}");
+        let rest =
+            aid.strip_prefix("client:").unwrap_or_else(|| panic!("[{n}] actor id must be client:<random>: {aid}"));
+        assert!(
+            rest.len() >= 22 && rest.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_'),
+            "[{n}] {aid}"
+        );
         assert_ne!(g1["actor"]["id"], g2["actor"]["id"], "[{n}] ids are random");
         let (c1, c2) = (g1["code"].as_str().expect("code"), g2["code"].as_str().expect("code"));
         assert!(c1.len() >= 22 && c1 != c2, "[{n}] a one-time code of >= 128 random bits");
         assert!(g1.get("secret").is_none() && g1.get("grant_secret").is_none(), "[{n}] no secret before redeem: {g1}");
-        let list = status(call(&st, "GET", "/v1/tokens/grants", Some(&at), None).await, StatusCode::OK);
+        let list = status(call(&st, "GET", "/act/tokens/grants", Some(&at), None).await, StatusCode::OK);
         assert!(!list.text.contains(c1), "[{n}] the code is shown once, at creation: {}", list.text);
         assert!(list.text.contains(aid), "[{n}] the list names the client by its host-assigned id");
     }
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn deleg_actor_mint_token_redelegation_create_cases() {
+    crate::tests::test_support::run_async_cases!(
+        deleg_actor_no_mint_and_named_not_bound_through_the_exchange,
+        d7_sub_token_mint_applies_the_one_predicate,
+        deleg_no_redelegation_at_the_token_endpoints,
+        deleg_client_create_returns_a_client_id_and_a_code,
+    );
+}
+
 /// D8 refusals at creation: `actor` AND `client` together, a method other than
 /// `S256`, a missing or malformed challenge, a missing label: each `400`
 /// `invalid-input`, and nothing is created.
-#[tokio::test(flavor = "multi_thread")]
 async fn deleg_client_create_refusals() {
     let _g = client_lock().await;
     let b = backends().into_iter().next().expect("a backend");
@@ -1072,30 +1409,35 @@ async fn deleg_client_create_refusals() {
     let good = json!({"label": "L", "code_challenge": ch, "code_challenge_method": "S256"});
     // Positive control: the well-formed request IS accepted (otherwise every
     // refusal below would pass for the wrong reason).
-    status(call(&st, "POST", "/v1/tokens/grants", Some(&at), Some(json!({"client": good}))).await, StatusCode::CREATED);
+    status(
+        call(&st, "POST", "/act/tokens/grants", Some(&at), Some(json!({"client": good}))).await,
+        StatusCode::CREATED,
+    );
     let mut cases: Vec<(&str, Value)> = vec![
         ("actor and client", json!({"actor": uniq("bob"), "client": good})),
         ("plain method", json!({"client": {"label": "L", "code_challenge": ch, "code_challenge_method": "plain"}})),
         ("no method", json!({"client": {"label": "L", "code_challenge": ch}})),
         ("no challenge", json!({"client": {"label": "L", "code_challenge_method": "S256"}})),
-        ("short challenge", json!({"client": {"label": "L", "code_challenge": "abc", "code_challenge_method": "S256"}})),
+        (
+            "short challenge",
+            json!({"client": {"label": "L", "code_challenge": "abc", "code_challenge_method": "S256"}}),
+        ),
         ("no label", json!({"client": {"code_challenge": ch, "code_challenge_method": "S256"}})),
         ("client not an object", json!({"client": "x"})),
     ];
     cases.push(("prefixes", json!({"client": good, "prefixes": []})));
     for (label, body) in cases {
-        let r = status(call(&st, "POST", "/v1/tokens/grants", Some(&at), Some(body)).await, StatusCode::BAD_REQUEST);
+        let r = status(call(&st, "POST", "/act/tokens/grants", Some(&at), Some(body)).await, StatusCode::BAD_REQUEST);
         assert_eq!(code(&r), "invalid-input", "{label}: {}", r.text);
     }
-    let list = call(&st, "GET", "/v1/tokens/grants", Some(&at), None).await;
+    let list = call(&st, "GET", "/act/tokens/grants", Some(&at), None).await;
     assert_eq!(list.json["grants"].as_array().map(Vec::len), Some(1), "only the control was created: {}", list.text);
 }
 
 /// D8 steps 5-6. Redeem (unauthenticated JSON `{code, code_verifier}`) gives
 /// `{grant_id, grant_secret, actor}` exactly once, `no-store`. The secret has
-/// >= 256 bits and is stored ONLY hashed (the stored record, serialised, does not
+/// at least 256 bits and is stored ONLY hashed (the stored record, serialised, does not
 /// contain it). The grant is live afterwards and not yet exchanged.
-#[tokio::test(flavor = "multi_thread")]
 async fn deleg_client_redeem_gives_the_secret_once() {
     let _g = client_lock().await;
     for b in backends() {
@@ -1113,7 +1455,10 @@ async fn deleg_client_redeem_gives_the_secret_once() {
         let stored_g = stored(&b.store, g["id"].as_str().unwrap()).expect("stored");
         let h = stored_g.secret_hash.clone().expect("a secret_hash is stored");
         assert_ne!(h, secret, "[{n}] stored hashed");
-        assert!(!serde_json::to_string(&stored_g).unwrap().contains(secret), "[{n}] the secret is nowhere in the stored record");
+        assert!(
+            !serde_json::to_string(&stored_g).unwrap().contains(secret),
+            "[{n}] the secret is nowhere in the stored record"
+        );
         assert!(stored_g.is_live(now_unix()) && stored_g.exchanged_at.is_none(), "[{n}] redeem is not an exchange");
         // Once.
         let r2 = status(redeem(&st, &c, &v).await, StatusCode::UNAUTHORIZED);
@@ -1125,7 +1470,6 @@ async fn deleg_client_redeem_gives_the_secret_once() {
 /// verifier spends it (so the right one then fails); an unknown code, a wrong
 /// verifier, a spent code and a revoked grant all answer `401` with one identical
 /// body. Kills: a code that survives a failed attempt (online guessing).
-#[tokio::test(flavor = "multi_thread")]
 async fn deleg_client_redeem_failure_consumes_the_code() {
     let _g = client_lock().await;
     for b in backends() {
@@ -1140,14 +1484,31 @@ async fn deleg_client_redeem_failure_consumes_the_code() {
         let unknown = status(redeem(&st, "no-such-code-xxxxxxxxxxxxxxxxxxxx", &v).await, StatusCode::UNAUTHORIZED);
         // A revoked grant.
         let (g2, v2) = client_grant(&st, &at, json!({})).await;
-        assert_eq!(call(&st, "DELETE", &format!("/v1/tokens/grants/{}", g2["id"].as_str().unwrap()), Some(&at), None).await.status, StatusCode::NO_CONTENT);
+        assert_eq!(
+            call(&st, "DELETE", &format!("/act/tokens/grants/{}", g2["id"].as_str().unwrap()), Some(&at), None)
+                .await
+                .status,
+            StatusCode::NO_CONTENT
+        );
         let revoked = status(redeem(&st, g2["code"].as_str().unwrap(), &v2).await, StatusCode::UNAUTHORIZED);
         for (label, r) in [("right after wrong", &right_after), ("unknown", &unknown), ("revoked", &revoked)] {
             assert_eq!(r.text, wrong.text, "[{n}] {label}: every redeem failure answers identically");
         }
         assert_eq!(oauth_error(&wrong), "invalid_grant", "[{n}] {}", wrong.text);
-        assert!(stored(&b.store, g["id"].as_str().unwrap()).is_some_and(|g| g.secret_hash.is_none()), "[{n}] no secret was ever issued");
+        assert!(
+            stored(&b.store, g["id"].as_str().unwrap()).is_some_and(|g| g.secret_hash.is_none()),
+            "[{n}] no secret was ever issued"
+        );
     }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn deleg_client_create_redeem_failure_cases() {
+    crate::tests::test_support::run_async_cases!(
+        deleg_client_create_refusals,
+        deleg_client_redeem_gives_the_secret_once,
+        deleg_client_redeem_failure_consumes_the_code,
+    );
 }
 
 /// D8: the code lives at most 120 s. At 90 s it still redeems; at 121 s it does
@@ -1158,7 +1519,6 @@ async fn deleg_client_redeem_failure_consumes_the_code() {
 /// loaded box overruns. 90 s leaves 30 s of real slack; the expiry side (121 s) cannot
 /// flake, since elapsed real time only pushes it further past the TTL. The product has
 /// no injectable clock beyond this skew, so the margin is widened instead.
-#[tokio::test(flavor = "multi_thread")]
 async fn deleg_client_code_expires_after_120_seconds() {
     let _g = client_lock().await;
     assert_eq!(crate::grants::CLIENT_CODE_TTL_SECS, 120);
@@ -1184,7 +1544,6 @@ async fn deleg_client_code_expires_after_120_seconds() {
 /// (not the one presented), `subject` = the user, and a token whose `act.sub` is
 /// the `client:<random>` id. The stored hash changes on every exchange and is
 /// never the secret. The secret is not a bearer for any other route.
-#[tokio::test(flavor = "multi_thread")]
 async fn deleg_client_exchange_rotates_the_secret_every_time() {
     let _g = client_lock().await;
     for b in backends() {
@@ -1214,7 +1573,7 @@ async fn deleg_client_exchange_rotates_the_secret_every_time() {
 
         // The secret is only the exchange's actor_token: no bearer elsewhere.
         for t in [&s2, &s0] {
-            let r = call(&st, "GET", "/v1/tokens/grants", Some(t), None).await;
+            let r = call(&st, "GET", "/act/tokens/grants", Some(t), None).await;
             assert_eq!(r.status, StatusCode::UNAUTHORIZED, "[{n}] {}", r.text);
         }
     }
@@ -1227,7 +1586,6 @@ async fn deleg_client_exchange_rotates_the_secret_every_time() {
 /// the real secret still works afterwards. Kills: single-previous-hash memory, a
 /// reuse that only refuses, a never-valid secret that revokes (a grant-killing
 /// DoS for anyone who learns a grant id).
-#[tokio::test(flavor = "multi_thread")]
 async fn deleg_client_reuse_of_a_superseded_secret_revokes_the_grant() {
     let _g = client_lock().await;
     for b in backends() {
@@ -1238,7 +1596,8 @@ async fn deleg_client_reuse_of_a_superseded_secret_revokes_the_grant() {
         // Never-valid: ordinary 401, same body as the mismatch cases, no revoke.
         let (gid, s0, _) = signed_in(&st, &at).await;
         let never = status(xchg(&st, &gid, &B64.encode([9u8; 32]), SECRET_TYPE).await, StatusCode::UNAUTHORIZED);
-        let unknown = status(xchg(&st, "no-such-grant", &B64.encode([9u8; 32]), SECRET_TYPE).await, StatusCode::UNAUTHORIZED);
+        let unknown =
+            status(xchg(&st, "no-such-grant", &B64.encode([9u8; 32]), SECRET_TYPE).await, StatusCode::UNAUTHORIZED);
         assert_eq!(never.text, unknown.text, "[{n}] a never-valid secret is steps 4/5's identical 401");
         assert!(stored(&b.store, &gid).unwrap().is_live(now_unix()), "[{n}] and does not revoke");
         let s1 = ok(xchg(&st, &gid, &s0, SECRET_TYPE).await).json["grant_secret"].as_str().unwrap().to_string();
@@ -1254,9 +1613,21 @@ async fn deleg_client_reuse_of_a_superseded_secret_revokes_the_grant() {
         let s1 = ok(xchg(&st, &gid, &s0, SECRET_TYPE).await).json["grant_secret"].as_str().unwrap().to_string();
         let s2 = ok(xchg(&st, &gid, &s1, SECRET_TYPE).await).json["grant_secret"].as_str().unwrap().to_string();
         status(xchg(&st, &gid, &s0, SECRET_TYPE).await, StatusCode::UNAUTHORIZED);
-        assert!(stored(&b.store, &gid).is_none_or(|g| !g.is_live(now_unix())), "[{n}] a secret two rotations old revokes too");
+        assert!(
+            stored(&b.store, &gid).is_none_or(|g| !g.is_live(now_unix())),
+            "[{n}] a secret two rotations old revokes too"
+        );
         status(xchg(&st, &gid, &s2, SECRET_TYPE).await, StatusCode::UNAUTHORIZED);
     }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn deleg_client_code_exchange_reuse_cases() {
+    crate::tests::test_support::run_async_cases!(
+        deleg_client_code_expires_after_120_seconds,
+        deleg_client_exchange_rotates_the_secret_every_time,
+        deleg_client_reuse_of_a_superseded_secret_revokes_the_grant,
+    );
 }
 
 /// On the client-secret path, from a source that is already limited:
@@ -1264,7 +1635,6 @@ async fn deleg_client_reuse_of_a_superseded_secret_revokes_the_grant() {
 /// answer yet still revokes the grant (ADR-0109 D8: "whatever the source").
 /// Kills: a limit check ahead of the secret success path, and one ahead of the
 /// reuse revoke.
-#[tokio::test(flavor = "multi_thread")]
 async fn deleg_limited_source_still_exchanges_a_secret_and_reuse_still_revokes() {
     let _g = client_lock().await;
     for b in backends() {
@@ -1297,7 +1667,6 @@ async fn deleg_limited_source_still_exchanges_a_secret_and_reuse_still_revokes()
 /// Dispatch on `actor.kind`, never the declared type: a client grant's secret
 /// declared as an access token is `401`, and the secret is not spent (it still
 /// exchanges afterwards).
-#[tokio::test(flavor = "multi_thread")]
 async fn deleg_client_secret_declared_as_a_bearer_is_refused() {
     let _g = client_lock().await;
     let b = backends().into_iter().next().expect("a backend");
@@ -1313,7 +1682,6 @@ async fn deleg_client_secret_declared_as_a_bearer_is_refused() {
 
 /// Redeem: a limited source still redeems a VALID single-use code;
 /// `429` replaces only a failure.
-#[tokio::test(flavor = "multi_thread")]
 async fn deleg_redeem_rate_limit_never_refuses_a_valid_code() {
     let _g = client_lock().await;
     let b = backends().into_iter().next().expect("a backend");
@@ -1341,11 +1709,19 @@ async fn deleg_redeem_rate_limit_never_refuses_a_valid_code() {
     assert_eq!(bad.status, StatusCode::TOO_MANY_REQUESTS, "{}", bad.text);
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn deleg_limited_source_secret_rate_cases() {
+    crate::tests::test_support::run_async_cases!(
+        deleg_limited_source_still_exchanges_a_secret_and_reuse_still_revokes,
+        deleg_client_secret_declared_as_a_bearer_is_refused,
+        deleg_redeem_rate_limit_never_refuses_a_valid_code,
+    );
+}
+
 /// M3: a VERIFIED sub-token is a known subject, so its refusals count against
 /// that subject's actor key too (from fresh sources, so only the actor key can
 /// be what limits it). The subject's own later failure is then `429`, while its
 /// valid ordinary exchange still succeeds.
-#[tokio::test(flavor = "multi_thread")]
 async fn deleg_a_verified_sub_token_counts_against_its_subject() {
     let b = backends().into_iter().next().expect("a backend");
     let st = state_on(b.store.clone());
@@ -1370,7 +1746,6 @@ async fn deleg_a_verified_sub_token_counts_against_its_subject() {
 /// I1: past `FAIL_MAP_MAX` live keys, a NEW key is limited (fail closed), not
 /// silently unlimited; a tracked key under its budget is unaffected. Since a
 /// limit replaces only a failure's answer, no valid proof is refused by this.
-#[test]
 fn a_full_failure_map_fails_closed_for_new_keys() {
     use crate::grants::{FailLimiter, FAIL_MAP_MAX};
     let l = FailLimiter::new(5);
@@ -1381,10 +1756,17 @@ fn a_full_failure_map_fails_closed_for_new_keys() {
     assert!(l.limited("a-new-key"), "a new key past the map bound is limited, not unlimited");
 }
 
+#[test]
+fn x1_record_exchange_failure_cases() {
+    crate::tests::test_support::run_cases!(
+        x1_record_exchange_is_conditional_on_liveness_and_the_presented_secret,
+        a_full_failure_map_fails_closed_for_new_keys,
+    );
+}
+
 /// B2: a dual-stack listener presents an IPv4 peer as `::ffff:a.b.c.d`. Two
 /// different mapped peers are two sources, a mapped peer keys like its plain
 /// IPv4 form, and genuine IPv6 peers are still keyed by /64.
-#[test]
 fn source_key_maps_ipv4_mapped_peers_to_their_ipv4_address() {
     let key = |a: SocketAddr| {
         let mut req = Request::builder().body(Body::empty()).expect("request");
@@ -1405,7 +1787,6 @@ fn source_key_maps_ipv4_mapped_peers_to_their_ipv4_address() {
 /// Every value: unset and `on` enable, `off` disables (trimmed, case-insensitive);
 /// anything else, the empty string, `0`, `false`, `no`, `yes`, `1`, `true`,
 /// `disabled`, refuses boot with a message naming the variable.
-#[test]
 fn restact_delegation_parsing_is_an_exact_recognised_set() {
     use crate::grants::parse_delegation_switch as p;
     assert_eq!(p(None), Ok(true));
@@ -1419,6 +1800,14 @@ fn restact_delegation_parsing_is_an_exact_recognised_set() {
         let e = p(Some(bad)).expect_err(&format!("{bad:?} must refuse boot"));
         assert!(e.contains("RESTACT_DELEGATION"), "the refusal names the variable: {e}");
     }
+}
+
+#[test]
+fn source_key_maps_parsing_cases() {
+    crate::tests::test_support::run_cases!(
+        source_key_maps_ipv4_mapped_peers_to_their_ipv4_address,
+        restact_delegation_parsing_is_an_exact_recognised_set,
+    );
 }
 
 fn seed_every_kind_of_grant(store: &Arc<dyn Store>, alice: &str, bob: &str) -> Vec<String> {
@@ -1443,14 +1832,15 @@ fn seed_every_kind_of_grant(store: &Arc<dyn Store>, alice: &str, bob: &str) -> V
 /// the old ids no longer exchange and the owners must re-grant. A bad value
 /// refuses boot and touches nothing; an off boot whose revocation cannot be
 /// committed refuses boot; an on boot never touches the store.
-#[tokio::test(flavor = "multi_thread")]
 async fn restact_delegation_off_boot_revokes_everything_and_on_revives_nothing() {
     let _g = client_lock().await;
     for b in backends_exclusive() {
         let n = b.name;
         let (alice, bob) = (uniq("alice"), uniq("bob"));
         let ids = seed_every_kind_of_grant(&b.store, &alice, &bob);
-        let mine = |s: &Arc<dyn Store>| -> Vec<GrantRecord> { s.grants().unwrap().into_iter().filter(|g| ids.contains(&g.id)).collect() };
+        let mine = |s: &Arc<dyn Store>| -> Vec<GrantRecord> {
+            s.grants().unwrap().into_iter().filter(|g| ids.contains(&g.id)).collect()
+        };
 
         // A bad value: refuses, touches nothing.
         let e = crate::grants::boot_delegation_switch(b.store.as_ref(), Some("maybe")).expect_err("bad value");
@@ -1489,7 +1879,11 @@ async fn restact_delegation_off_boot_revokes_everything_and_on_revives_nothing()
         hs.fail.store(true, Ordering::SeqCst);
         let e = crate::grants::boot_delegation_switch(hs.as_ref(), Some("off")).expect_err("must refuse boot");
         assert!(!e.is_empty(), "[{n}]");
-        assert_eq!(crate::grants::boot_delegation_switch(hs.as_ref(), Some("on")), Ok(true), "[{n}] on never touches the store");
+        assert_eq!(
+            crate::grants::boot_delegation_switch(hs.as_ref(), Some("on")),
+            Ok(true),
+            "[{n}] on never touches the store"
+        );
     }
 }
 
@@ -1497,13 +1891,21 @@ async fn restact_delegation_off_boot_revokes_everything_and_on_revives_nothing()
 /// what an off server mounts) the exchange and the redeem answer `404` with the
 /// same body as a path that does not exist. A guard for the off state, green
 /// today; it must stay green.
-#[tokio::test(flavor = "multi_thread")]
 async fn off_state_exchange_and_redeem_are_404_on_the_ordinary_router() {
     let b = backends().into_iter().next().expect("a backend");
     let st = crate::tests::grants_tests::state_off(b.store.clone());
     for (uri, body) in [(EXCHANGE, "grant_type=x"), (REDEEM, "{}")] {
         let req = Request::builder().method("POST").uri(uri).body(Body::from(body)).unwrap();
-        let r = resp_of(crate::build_router_with(st.clone(), vec![], false).oneshot(req).await.unwrap()).await;
+        let r = resp_of(crate::build_router_with(st.clone(), vec![]).oneshot(req).await.unwrap()).await;
         assert_eq!(r.status, StatusCode::NOT_FOUND, "{uri}: {}", r.text);
     }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn deleg_a_verified_boot_exchange_cases() {
+    crate::tests::test_support::run_async_cases!(
+        deleg_a_verified_sub_token_counts_against_its_subject,
+        restact_delegation_off_boot_revokes_everything_and_on_revives_nothing,
+        off_state_exchange_and_redeem_are_404_on_the_ordinary_router,
+    );
 }

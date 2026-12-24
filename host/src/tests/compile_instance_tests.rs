@@ -19,13 +19,11 @@ use std::time::{Duration, Instant, SystemTime};
 use crate::compile_cache::sched::Scheduler;
 use crate::compile_cache::slots::SlotFiles;
 
-fn locked(path: &Path) -> bool {
-    let f = File::open(path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
-    rustix::fs::flock(&f, rustix::fs::FlockOperation::NonBlockingLockExclusive).is_err()
-}
+use crate::tests::compile_iso_tests::locked;
 
 fn names(dir: &Path) -> Vec<String> {
-    let mut v: Vec<String> = std::fs::read_dir(dir).unwrap().flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect();
+    let mut v: Vec<String> =
+        std::fs::read_dir(dir).unwrap().flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect();
     v.sort();
     v
 }
@@ -69,7 +67,15 @@ fn a_killed_holder_frees_its_slot() {
     let d = tempfile::tempdir().unwrap();
     let file = d.path().join("compile-0.lock");
     std::fs::write(&file, b"").unwrap();
-    let mut holder = Command::new("flock").arg("-x").arg("-o").arg(&file).args(["sleep", "30"]).stdout(Stdio::null()).stderr(Stdio::null()).spawn().expect("util-linux flock");
+    let mut holder = Command::new("flock")
+        .arg("-x")
+        .arg("-o")
+        .arg(&file)
+        .args(["sleep", "30"])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("util-linux flock");
     let end = Instant::now() + Duration::from_secs(5);
     while !locked(&file) {
         assert!(Instant::now() < end, "the holder never took the lock");
@@ -108,7 +114,8 @@ fn a_parents_lease_holds_a_slot_file_a_worker_waits_on_and_the_other_way_round()
     drop(lease);
     let g = worker.acquire(Duration::from_millis(500)).expect("freed when the lease drops");
 
-    let waited = rt.block_on(async { tokio::time::timeout(Duration::from_millis(300), sched.acquire_priority()).await });
+    let waited =
+        rt.block_on(async { tokio::time::timeout(Duration::from_millis(300), sched.acquire_priority()).await });
     assert!(waited.is_err(), "a slot a worker holds blocks the parent's compile, though its own count is free");
     drop(g);
     let again = rt.block_on(async { tokio::time::timeout(Duration::from_secs(2), sched.acquire_priority()).await });
@@ -126,11 +133,14 @@ fn a_reload_whose_slot_file_never_comes_answers_busy_and_hands_the_turn_on() {
     let rt = rt();
     let (a, b, _) = rt.block_on(async {
         tokio::join!(
-            // First in line, with a deadline that leaves 0.5 s for the file.
+            // First in line, with a deadline that leaves 0.75 s for the file.
             sched.join_reload("s", "ka", Some(Instant::now() + Duration::from_millis(1500))),
             sched.join_reload("t", "kb", Some(Instant::now() + Duration::from_secs(10))),
             // Freed well after ka's wait ends, so a stalled runtime cannot hand ka the file.
-            async { tokio::time::sleep(Duration::from_millis(2000)).await; drop(held) },
+            async {
+                tokio::time::sleep(Duration::from_millis(2000)).await;
+                drop(held)
+            },
         )
     });
     assert!(matches!(a, Joined::Busy), "no slot file within the wait is busy");
@@ -175,7 +185,12 @@ fn an_unusable_cache_root_refuses_with_the_path_and_the_fix() {
     let d = tempfile::tempdir().unwrap();
     let root = d.path().join("not-a-dir");
     std::fs::write(&root, b"").unwrap();
-    let Err(e) = crate::compile_cache::instance::Instance::create(&root) else { panic!("a root that is a file cannot hold instances") };
+    let Err(e) = crate::compile_cache::instance::Instance::create(&root) else {
+        panic!("a root that is a file cannot hold instances")
+    };
     let m = e.to_string();
-    assert!(m.contains(&root.display().to_string()) && m.contains("RESTACT_COMPILE_CACHE_DIR") && m.contains("flock"), "{m}");
+    assert!(
+        m.contains(&root.display().to_string()) && m.contains("RESTACT_COMPILE_CACHE_DIR") && m.contains("flock"),
+        "{m}"
+    );
 }

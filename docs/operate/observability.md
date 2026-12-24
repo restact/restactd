@@ -29,12 +29,12 @@ Read the boot summary after every deployment: it states the store, the authentic
 With `RESTACT_ACCESS_LOG_INVOCATIONS=1` also set, an invocation line looks like this in text mode, and the same fields appear under `fields` in JSON mode. It carries the method, path, subject and status, and no error code:
 
 ```text
-access method=GET path=/v1/demo:run subject=alice status=405
+access method=GET path=/act/demo:run subject=alice status=405
 ```
 
 The access log is the complete per-route record. Metric route labels fold into an overflow series when a host has very many distinct routes, and the access line does not.
 
-When the connection cap is full, the host logs `warning: connection cap reached (RESTACT_MAX_CONNECTIONS=N): refused M connection(s) since the last report, K open` on the `restact.connections` target: the first refusal at once, then at most one line every 10 seconds. It names no client address. Header timeouts, send stalls and client resets log at debug on the same target.
+When the connection cap is full, the host logs `warning: connection cap reached (RESTACT_MAX_CONNECTIONS=N): refused M connection(s) since the last report, K open` on the `restact.connections` target: the first refusal at once, then at most one line every 10 seconds. It names no client address. With `RESTACT_MAX_CONNECTIONS_PER_SOURCE` on, a connection reset because its source holds that many logs `warning: per-source connection share reached (RESTACT_MAX_CONNECTIONS_PER_SOURCE=N): refused M connection(s) since the last report` on the same target, throttled the same way and also naming no address. Header timeouts, send stalls and client resets log at debug on the same target.
 
 Values that callers control (paths, subjects, error text from a verb) are escaped before they are logged, so one request cannot forge a second log line. Verb `log` output is rate-limited per tenant and in total (`RESTACT_GUEST_LOG_RATE_PER_SEC`, `RESTACT_GUEST_LOG_BURST`, `RESTACT_GUEST_LOG_CEILING_PER_SEC`).
 
@@ -104,7 +104,7 @@ The sampling decision is always made by the host. An incoming `traceparent` head
 | `restact.egress.call` | A mediated outbound call. |
 | `restact.schedule.fire`, `restact.subscription.deliver` | Timer and subscription work. |
 | `restact.async.continuation` | The background part of a `202` request; linked to the request that started it. |
-| `restact.mcp.call_tool` | A tool call through the `/mcp` facet. |
+| `restact.mcp.call_tool` | A tool call through the `/mcp` facet. The caller is resolved before it, in a `restact.auth` span beside it. |
 
 Spans carry the caller's subject as `enduser.id`.
 
@@ -139,7 +139,7 @@ webhook-audit: reason=guard-full scheme=github route=github/acme:recv scope=owne
 webhook-audit: outcome=unknown scheme=github route=github/acme:recv
 ```
 
-A refusal carries one `reason` from a closed set: `too-large`, `wrong-route`, `missing-header`, `malformed-header`, `stale-timestamp`, `future-timestamp`, `mismatch`, `not-bound`, `secret-denied`, `secret-unavailable`, `key-too-short`, `owner-changed`, `replay`, `in-flight`, `guard-full`, `quota` and `rate-limited`. `guard-full` adds `scope=owner` or `scope=host` when the replay guard is full; with no `scope` it is the node's claim capacity, a transient refusal that carries `Retry-After: 1`. `replay` and `in-flight` are a delivery that lost its start to a claim held by an earlier delivery, possibly on another node. `rate-limited` is a mismatch the host did not recheck against the backend, or a second key load for one owner, both withheld to protect the secrets backend. The [troubleshooting page](troubleshooting.md#webhook-deliveries-fail) maps each reason to a fix.
+A refusal carries one `reason` from a closed set: `too-large`, `wrong-route`, `missing-header`, `malformed-header`, `stale-timestamp`, `future-timestamp`, `mismatch`, `not-bound`, `secret-denied`, `secret-unavailable`, `key-too-short`, `owner-changed`, `replay`, `in-flight`, `guard-full`, `quota` and `rate-limited`. `guard-full` adds `scope=owner` or `scope=host` when the replay guard is full; with no `scope` it is a transient refusal that carries `Retry-After: 1`: the node's claim capacity, or a replay guard that could not record the delivery (its database did not answer, its log could not be written, or the system gave no random bytes). `replay` and `in-flight` are a delivery that lost its start to a claim held by an earlier delivery, possibly on another node. `rate-limited` is a mismatch the host did not recheck against the backend, or a second key load for one owner, both withheld to protect the secrets backend. The [troubleshooting page](troubleshooting.md#webhook-deliveries-fail) maps each reason to a fix.
 
 A delivery the blocking-read limiter refuses (`503` or `429`, before its signature check) writes no line and is not counted in `restact.webhook.deliveries`; the invocation access log (`RESTACT_ACCESS_LOG_INVOCATIONS`) and tracing show it when enabled. A delivery that ran has no reason. Its line carries an `outcome` instead. `outcome=released` is a verb that failed, answered `400` or more, or was refused by the host after the signature check, and the claim is freed so a resend runs again. `outcome=unknown` means the worker was lost, or a store fault hit at the commit, after the verb may have committed. The host keeps the claim, so a resend is answered as a replay and the verb is not run twice. An accepted delivery writes no line.
 
@@ -167,7 +167,7 @@ Count `429`, `504` and `507` responses in your proxy or from the access log to s
 ## What to alert on
 
 - `/readyz` failing for more than a few probe intervals.
-- The `connection cap reached` warning repeating: the node is at `RESTACT_MAX_CONNECTIONS`, from load, slow clients or a flood.
+- The `connection cap reached` warning repeating: the node is at `RESTACT_MAX_CONNECTIONS`, from load, slow clients or a flood. The `per-source connection share reached` warning repeating: one source holds its whole share (a flood from one address), or a proxy sits in front of a host where the share should be off.
 - A rising rate of `5xx` (a verb that runs past its wall-clock limit counts here, as a `504`), and of `429` with `restact_code: quota`.
 - `restact.events.dropped` above zero, and `restact.guest.log.dropped` climbing.
 - `restact.store.op.duration` and `restact.worker.spawn.duration` p99.

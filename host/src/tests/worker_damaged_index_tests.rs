@@ -1,4 +1,4 @@
-//! A damaged `objects.json` under process isolation. The server opened the store before the file
+//! A damaged `objects.log` under process isolation. The server opened the store before the file
 //! was damaged; each invocation then runs in a REAL worker process that opens the data directory
 //! itself. The worker must not die at open: a verb that needs no object access still answers,
 //! and a verb that queries objects gets `503 unavailable`, the same as in-process.
@@ -56,7 +56,8 @@ fn a_damaged_object_index_does_not_break_a_worker_that_needs_no_objects() {
     let dir = tempfile::tempdir().unwrap();
     let store: Arc<dyn Store> = Arc::new(FsStore::open(crate::store::fs_store_root(dir.path())).unwrap());
     // The in-process executor over the same directory, with its own cold handle.
-    let inproc = WasmtimeExecutor::new(Arc::new(FsStore::open(crate::store::fs_store_root(dir.path())).unwrap())).unwrap();
+    let inproc =
+        WasmtimeExecutor::new(Arc::new(FsStore::open(crate::store::fs_store_root(dir.path())).unwrap())).unwrap();
     let inner = WasmtimeExecutor::new(store).unwrap();
     let mut pe = ProcessExecutor::new(inner, Some(dir.path().to_str().unwrap().to_string())).unwrap();
     pe.set_confinement(None);
@@ -73,11 +74,13 @@ fn a_damaged_object_index_does_not_break_a_worker_that_needs_no_objects() {
     // Control: with an intact index both answer.
     let anon = Principal::anonymous();
     for (name, exec) in [("process-isolation", &pe as &dyn Executor), ("in-process", &inproc as &dyn Executor)] {
-        let out = exec.invoke("wrk:plain", Some(VerbKind::Action), &anon, Vec::new()).unwrap_or_else(|e| panic!("{name}: control plain: {e:?}"));
+        let out = exec
+            .invoke("wrk:plain", Some(VerbKind::Action), &anon, Vec::new())
+            .unwrap_or_else(|e| panic!("{name}: control plain: {e:?}"));
         assert_eq!(out, b"plain-ok", "{name}");
     }
 
-    let index = crate::store::fs_store_root(dir.path()).join("objects.json");
+    let index = crate::store::fs_store_root(dir.path()).join("objects.log");
     let garbage: &[u8] = b"{ this is not json";
     std::fs::write(&index, garbage).unwrap();
 
@@ -91,7 +94,9 @@ fn a_damaged_object_index_does_not_break_a_worker_that_needs_no_objects() {
         }
         let err = match exec.invoke("wrk:query", Some(VerbKind::Action), &anon, Vec::new()) {
             Err(e) => e,
-            Ok(out) => panic!("{name}: obj.query over a damaged index must fail, got {}", String::from_utf8_lossy(&out)),
+            Ok(out) => {
+                panic!("{name}: obj.query over a damaged index must fail, got {}", String::from_utf8_lossy(&out))
+            }
         };
         let (status, code, detail) = crate::http_util::invoke_error_parts(err);
         assert_eq!((status, code.as_str()), (StatusCode::SERVICE_UNAVAILABLE, "unavailable"), "{name}: {detail}");

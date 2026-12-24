@@ -9,8 +9,8 @@ nothing and granting nothing. Its whole authority is the bearer token it forward
 end to end, from the first `tools/list` to the verb an agent forges and calls a moment later.
 
 This file records the decisions behind that translation, grouped by the milestone that added them.
-The milestone numbers match the black-box suites in `cli/scripts/mcp/` (`m0-bridge.sh`,
-`m1-resources.sh` and so on), and the code comments cite sections the same way (`DESIGN.md M5, D6`).
+The milestone numbers are the section headers inside the black-box suites in `cli/scripts/mcp/` (`m0-core.sh`,
+`m4-transport.sh`, `m7-data-blobs.sh`, `m9-admin-reg.sh`, `m10-auth-delegation.sh`, `m14-http-verbs.sh`; each file's `MCP_SECTIONS` lists them), and the code comments cite sections the same way (`DESIGN.md M5, D6`).
 
 ## M0 — bridge core
 
@@ -19,9 +19,9 @@ The milestone numbers match the black-box suites in `cli/scripts/mcp/` (`m0-brid
 | MCP surface | ← REST:ACT surface |
 |---|---|
 | `tools/list` | the `/.well-known/restact` discovery document (verbs, kinds, limits, declared capabilities) |
-| `tools/call` | `GET /v1/<obj>:<fn>` (pure function) / `POST /v1/<obj>:<action>` |
-| `resources/list` / `resources/read` | the object data plane, `GET /v1` / `GET /v1/<obj>` |
-| `deploy_verb` / `delete_verb` (built-in tools) | `POST /v1/modules` (new route) / `PUT /v1/<obj>:<verb>/code` (redeploy an existing route) / `DELETE /v1/<obj>:<verb>/code` |
+| `tools/call` | `GET /act/<obj>:<fn>` (pure function) / `POST /act/<obj>:<action>` |
+| `resources/list` / `resources/read` | the object data plane, `GET /act` / `GET /act/<obj>` |
+| `deploy_verb` / `delete_verb` (built-in tools) | `POST /act/modules` (new route) / `PUT /act/<obj>:<verb>/code` (redeploy an existing route) / `DELETE /act/<obj>:<verb>/code` |
 | RFC 9457 problem response | an MCP tool error (`isError: true`), never a protocol-level error |
 
 `tools/list` is the whole bridge in miniature: one GET against a document the host already
@@ -83,7 +83,7 @@ to the host in response to an MCP request, staying a faithful pass-through rathe
 independent poller.
 
 The bridge keeps no catalog between requests. The host lists verbs per caller (a listing shows only
-what the caller may read or invoke), so every `tools/list`, `tools/call` and `invoke_verb` fetches
+what the caller may read or invoke), so every `tools/list`, `tools/call` (`call_function` and `call_action` included) fetches
 discovery with that request's own bearer and builds its catalog from it; a catalog kept across
 requests would show one caller's private tools to another. A tool that is not in the caller's
 discovery is an unknown tool. After a successful `deploy_verb`/`delete_verb` (M2 — see below), the
@@ -123,15 +123,15 @@ error, because it isn't the host telling the agent no, it's the bridge failing t
 The same holds for the discovery fetch a tool call makes first. An HTTP answer from discovery (any
 status) inside a tool call is a tool error, never a protocol error: `list_objects` with a prefix,
 any tool given request options, `host_features`, the admin, registration and blob tools,
-`deploy_verb`, `invoke_verb` and a discovered-verb tool alike. A problem body comes back as the
+`deploy_verb`, `call_function`, `call_action` and a discovered-verb tool alike. A problem body comes back as the
 problem; anything else as the usual `HTTP <status>` problem line. The client core reports the answer
-as the typed `host::DiscoveryHttpFailure` (status, content type, size-capped body) and the bridge
-decides by that type, never by message text. A failure with no HTTP answer (connection refused, DNS,
+as the typed `host::DiscoveryHttpFailure` (status, content type, size-capped body, and a redirect's `Location` resolved and without userinfo,
+query or fragment) and the bridge decides by that type, never by message text. A failure with no HTTP answer (connection refused, DNS,
 TLS) stays the protocol error "discovery failed: ...", as does a failed `tools/list`; so does a
-discovery document that is too large (`host::DiscoveryTooLarge`). The client core reads every
-non-success body to at most 64 KiB and a discovery document to at most 8 MiB, stopping at the cap
+discovery document that is too large (`host::DiscoveryTooLarge`). The client core reads a
+non-success body to at most 64 KiB (128 KiB for a verb call or an object read, whose problem may carry `restact_failure`) and a discovery document to at most 8 MiB, stopping at the cap
 without reading the rest of the stream; a 2xx answer stops at the caller's cap: `RESTACT_MCP_MAX_BLOB_BYTES` on the inline
-paths (`get_object`, `resources/read`, `invoke_verb`, a discovered verb's tool), 25 MiB
+paths (`get_object`, `resources/read`, `call_function`, `call_action`, a discovered verb's tool), 25 MiB
 elsewhere, and code and blob fetches at their own limit. A request deadline overrun is a
 tool error on every tool (it names `RESTACT_MCP_REQUEST_TIMEOUT_SECS`), since the host is slow
 rather than the bridge broken.
@@ -143,7 +143,7 @@ The ordinary path — an agent calls a plain function tool:
 ```
 agent:  tools/call {"name": "docs__wordCount", "arguments": {"path": "notes/1"}}
 bridge: catalog lookup docs__wordCount -> route "docs:wordCount"
-bridge: GET /v1/docs:wordCount   body {"path": "notes/1"}
+bridge: GET /act/docs:wordCount   body {"path": "notes/1"}
 host:   200 OK   {"count": 412}
 bridge: CallToolResult { content: [text "412"], structuredContent: {"count": 412} }
 ```
@@ -153,11 +153,15 @@ The refusal path — the same shape, but the host says no:
 ```
 agent:  tools/call {"name": "docs__redact", "arguments": {"path": "notes/1"}}
 bridge: catalog lookup docs__redact -> route "docs:redact"
-bridge: POST /v1/docs:redact   body {"path": "notes/1"}
+bridge: POST /act/docs:redact   body {"path": "notes/1"}
 host:   403 application/problem+json
         {"type": "...", "title": "Forbidden", "restact_code": "forbidden-side-effect", ...}
 bridge: CallToolResult { isError: true, structuredContent: <problem document, verbatim> }
 ```
+
+A failed verb's `restact_failure` member (ADR-0214) stays in `structuredContent` as sent. The text
+line, and a failed `resources/read`'s message, add it indented and labelled as the verb's runtime
+text, bounded and cleaned of control characters, because the verb's author writes it.
 
 Both traces are the same request/response shape from MCP's point of view — the difference is
 entirely in the HTTP status the host returned, which is exactly the point: the bridge doesn't
@@ -174,15 +178,15 @@ special-case failure, it forwards it.
   async processing) is currently returned to the agent as an ordinary successful tool result
   carrying the operation resource (`{"name":"operations/<id>","done":false}`) as text — there's no
   MCP progress-notification mapping yet. An agent that wants to poll calls `get_operation` with
-  that id, which works but isn't ergonomic. Deferred to a milestone that actually exercises an async verb.
+  that name, which works but isn't ergonomic. Deferred to a milestone that actually exercises an async verb.
 - **A contested tool name can change when a colliding route is removed** (see Tool-name encoding
   above). A name never moves onto a different route while both routes exist, so a co-tenant's
   later route cannot take over a name; it can only make the plain name disappear. But
   whenever the agent's own route stops being listed for this caller (deleted, hidden by policy, or
   redeployed verify-gated), a sole remaining colliding route holds the plain name.
   Accepted, since REST:ACT routes (not MCP tool names) are the identifier space meant to be
-  stable across a verb's lifetime; a caller that must not depend on a tool name uses `invoke_verb`
-  with the raw route.
+  stable across a verb's lifetime; a caller that must not depend on a tool name uses `call_function`
+  or `call_action` with the raw route.
 - **Discovery parsing is all-or-nothing per host, per verb entry.** `cli/src/discovery.rs`'s `VerbKind` is a
   closed two-variant enum (`function`/`action`); a malformed verb entry, or a future third `kind`
   value a newer host might introduce, fails that whole host's `serde_json::from_slice` — and
@@ -200,16 +204,15 @@ special-case failure, it forwards it.
 
 | MCP surface | ← REST:ACT surface |
 |---|---|
-| `resources/list` | `GET /v1` (feature `object-listing`) — one entry per client-addressable object with stored data the caller may read |
-| `resources/read` | `GET /v1/<obj>` (feature `data-plane`), query string passed through verbatim |
+| `resources/list` | `GET /act` (feature `object-listing`) — one entry per client-addressable object with stored data the caller may read |
+| `resources/read` | `GET /act/<obj>` (feature `data-plane`), query string passed through verbatim |
 
 ### The URI is the object's real URL
 
-A resource's `uri` is exactly `{RESTACT_MCP_HOST_URL}/v1/{path}` — the same URL a caller would `curl`
-directly, not an opaque or bridge-invented identifier. This mirrors the M0 tool-name encoding
-decision in spirit (encode as little as possible) but goes further: there's nothing *to* encode,
-because MCP resource URIs are arbitrary strings, not a constrained identifier space like tool
-names. Three consequences fall out of this for free:
+A resource's `uri` is exactly `{RESTACT_MCP_HOST_URL}/act/{path}` — the same URL a caller would `curl`
+directly, not an opaque or bridge-invented identifier. Only what a URL path cannot carry raw is
+percent-encoded, once, with the set the server's own MCP endpoint uses (`/` and `:` stay as they
+are), so a listed URI reads back the object it names. Three consequences fall out of this for free:
 
 - **Self-describing.** An agent (or a human reading a transcript) can tell what a resource is and
   which host it came from just by looking at the URI, with no bridge-side lookup table.
@@ -231,7 +234,7 @@ feature list rather than assuming either capability exists.
 
 - `object-listing` absent → `resources/list` degrades to an empty list, not an error. A host that
   only implements the small core (function-as-a-service, no object data plane at all — the draft
-  explicitly allows a server to omit it, see [the draft](https://github.com/stackumi/restact/blob/main/draft-byrd-restact-protocol-00.md)
+  explicitly allows a server to omit it, see [the draft](https://github.com/restact/restact/blob/main/draft-byrd-restact-protocol-00.md)
   around the object-collection-listing section) is still a valid bridge target; it just exposes no
   resources.
 - `data-plane` absent → `resources/read` fails with a clear error naming the missing feature,
@@ -244,17 +247,17 @@ token, but for a different thing — it's the **verb-side "world" capability tie
 `object` interface grant is scoped to (`draft-byrd-restact-protocol-00.md` §"world" tier / object
 capability, and the reference host's discovery document lists it under `defaultCapabilities.world`
 plus the service `features` array, distinct from the HTTP object-collection-listing feature). The
-token this section's `GET /v1/<obj>` (bare-object data plane) is actually gated on is **`data-plane`**
+token this section's `GET /act/<obj>` (bare-object data plane) is actually gated on is **`data-plane`**
 (ADR-0023; see `http-api.md`'s "Data plane (the noun)" section). The bridge reads `data-plane`, not
 `object-data-access`, for `resources/read`.
 
 ### `RESTACT_MCP_PAGE_SIZE`
 
 MCP's `resources/list` has no page-size parameter — only an opaque `cursor` in, an opaque
-`nextCursor` out (the client never chooses a page size). The host's `GET /v1`, by contrast, takes
+`nextCursor` out (the client never chooses a page size). The host's `GET /act`, by contrast, takes
 an explicit `pageSize` and defaults to 1000 objects per page. `RESTACT_MCP_PAGE_SIZE` (optional) lets
-an operator set the `pageSize` the bridge sends on every `GET /v1`, independent of what any given
-MCP client asks for — mainly so the black-box suite (`scripts/m1-resources.sh`) can force
+an operator set the `pageSize` the bridge sends on every `GET /act`, independent of what any given
+MCP client asks for — mainly so the black-box suite (`cli/scripts/mcp/m0-core.sh`'s M1 rounds) can force
 multi-page listings deterministically without seeding 1000 objects. The host's `nextPageToken` and
 MCP's `nextCursor`/`cursor` carry the identical opaque value **verbatim** in both directions — the
 bridge treats the cursor as a token to echo, never something to parse or reconstruct, the same
@@ -284,7 +287,7 @@ reference host's data-plane `GET` handler has no 401/403 branch at all — `obje
 `object_get_repr` return the identical `None` for "no data ever stored here" and "data stored, but
 this caller may not read it" (`host/src/executors.rs`), specifically so a caller who lacks read
 authority can't distinguish "forbidden" from "doesn't exist" and enumerate objects by their error
-codes. `scripts/m1-resources.sh`'s JWT round exercises exactly this: an anonymous read of an
+codes. `cli/scripts/mcp/m0-core.sh`'s M1 rounds's JWT round exercises exactly this: an anonymous read of an
 owner-read-restricted object comes back `-32002` — the same code as a genuinely missing object —
 and the assertion is that the bridge still turns it into a clean protocol error and stays alive,
 not that it gets a bespoke unauthorized-read signal (there isn't one to get).
@@ -292,8 +295,8 @@ not that it gets a bespoke unauthorized-read signal (there isn't one to get).
 ### Request-flow trace
 
 ```
-agent:  resources/read {"uri": "http://host:8080/v1/library/book/1?meta=policy"}
-bridge: validate URI is under RESTACT_MCP_HOST_URL -> GET /v1/library/book/1?meta=policy
+agent:  resources/read {"uri": "http://host:8080/act/library/book/1?meta=policy"}
+bridge: validate URI is under RESTACT_MCP_HOST_URL -> GET /act/library/book/1?meta=policy
 host:   200 OK   {"owner":"anonymous","read":["public"],"write":["owner"],"delete":["owner"]}
 bridge: ReadResourceResult { contents: [{ uri, mimeType: "application/json", text: <body verbatim> }] }
 ```
@@ -301,11 +304,11 @@ bridge: ReadResourceResult { contents: [{ uri, mimeType: "application/json", tex
 The not-found path — a missing object OR a read the caller isn't authorized for, indistinguishably:
 
 ```
-agent:  resources/read {"uri": "http://host:8080/v1/library/book/999"}
-bridge: GET /v1/library/book/999
+agent:  resources/read {"uri": "http://host:8080/act/library/book/999"}
+bridge: GET /act/library/book/999
 host:   404 application/problem+json
         {"type": "about:blank", "title": "Not Found", "restact_code": "not-found", "status": 404,
-         "detail": "no object data at /v1/library/book/999"}
+         "detail": "no object data at /act/library/book/999"}
 bridge: JSON-RPC error { code: -32002, message: "<problem detail>" }   // resource not found
 ```
 
@@ -314,7 +317,7 @@ bridge: JSON-RPC error { code: -32002, message: "<problem detail>" }   // resour
 - **No `resources/subscribe`.** The host's `event-subscriptions` feature (SSE on a bare-object
   `GET` with `Accept: text/event-stream`) would map naturally onto MCP resource subscriptions, but
   that's deferred — M1 only wires the request/response half of the resources capability.
-- **`read_mask`/`filter` on `GET /v1` (the `object-query` feature) aren't exposed.** MCP's
+- **`readMask`/`filter` on `GET /act` (the `object-query` feature) aren't exposed.** MCP's
   `resources/list` has no room for arbitrary query parameters either, so there's no obvious MCP
   surface to put them on yet; every listed resource is the bare `{uri, name, mimeType}` shape today.
 
@@ -324,8 +327,8 @@ bridge: JSON-RPC error { code: -32002, message: "<problem detail>" }   // resour
 
 | MCP surface | ← REST:ACT surface |
 |---|---|
-| `deploy_verb` (built-in tool) | `POST /v1/modules?verb=<obj>:<verb>&kind=<kind>&lang=<language>` (route not yet in the catalog) / `PUT /v1/<obj>:<verb>/code` with `Content-Type: <language>` (route already in the catalog — a redeploy) |
-| `delete_verb` (built-in tool) | `DELETE /v1/<obj>:<verb>/code` |
+| `deploy_verb` (built-in tool) | `POST /act/modules?verb=<obj>:<verb>&kind=<kind>&lang=<language>` (route not yet in the catalog) / `PUT /act/<obj>:<verb>/code` with `Content-Type: <language>` (route already in the catalog — a redeploy) |
+| `delete_verb` (built-in tool) | `DELETE /act/<obj>:<verb>/code` |
 | `notifications/tools/list_changed` | fired after a successful `deploy_verb`/`rollback_verb`/`delete_verb`: on the SAME session on 2025-11-25, on every live `subscriptions/listen` stream (tagged with its subscription id) on 2026-07-28 |
 
 `deploy_verb`/`delete_verb` are the forge: the mechanism behind the README's motivating scenario
@@ -344,14 +347,14 @@ output media type). There is deliberately no raw-wasm path exposed to `deploy_ve
 never builds components (see CLAUDE.md's "pure Rust, no wasm target"), so every deploy through the
 bridge is a source-language upload the host's interpreted runtime compiles/parses itself.
 
-The bridge decides `POST /v1/modules` vs `PUT /v1/<obj>:<verb>/code` by fetching **fresh discovery**
+The bridge decides `POST /act/modules` vs `PUT /act/<obj>:<verb>/code` by fetching **fresh discovery**
 from the host at the start of `deploy_impl` (`forge.rs`'s own `host.discover()` call — the same
 no-cache posture as `list_tools`/`list_resources_impl`, not a read of the bridge's own in-memory
 catalog, which may be stale or simply not have been built yet this session): if `<obj>:<verb>`
 already names a route in that just-fetched discovery document, redeploying it is a `PUT` to that
 route's `/code` property (idempotent replace); if it's a brand-new route, that same `PUT` would
 404 — a route can't have a property until it exists — so the bridge uses the host's
-route-creating `POST /v1/modules` instead. This mirrors the host's own verb-properties model
+route-creating `POST /act/modules` instead. This mirrors the host's own verb-properties model
 (`http-api.md`'s "Verb properties" table: `PUT .../code` is "upload/replace", i.e. an existing
 object's property write) rather than inventing a bridge-side "does this route exist" heuristic
 independent of what the host itself would say.
@@ -390,7 +393,7 @@ maps the M0 way — an MCP tool error (`isError: true`, the problem document as 
 — not the M1 way (`resources/read` has no result channel to attach an error to, hence a protocol
 error there). Concretely, verified empirically against the reference host:
 
-- Unparseable source (`POST /v1/modules` with broken JS) → `422`, `restact_code: invalid-source`,
+- Unparseable source (`POST /act/modules` with broken JS) → `422`, `restact_code: invalid-source`,
   rejected at **deploy** time, not merely at first invoke — the host's compile-only parse catches
   it up front.
 - A source language the host has no runtime for → `415`, `restact_code: unsupported-language`.
@@ -408,12 +411,12 @@ The forge loop — deploy, notice the notification, call the forged tool:
 agent:  tools/call {"name": "deploy_verb", "arguments": {
           "object": "demo", "verb": "shout", "kind": "function",
           "source": "function invoke(input) { ... }" }}
-bridge: catalog lookup demo:shout -> not found -> POST /v1/modules?verb=demo:shout&kind=function&lang=text/javascript
+bridge: catalog lookup demo:shout -> not found -> POST /act/modules?verb=demo:shout&kind=function&lang=text/javascript
 host:   201 Created
 bridge: CallToolResult { content: [text naming "demo:shout" and the new tool "demo__shout"] }
 bridge: refreshes its catalog, emits notifications/tools/list_changed   -- same session, no poll needed
 agent:  tools/call {"name": "demo__shout", "arguments": {"name": "forge"}}
-bridge: catalog lookup demo__shout -> route "demo:shout" -> GET /v1/demo:shout   body {"name":"forge"}
+bridge: catalog lookup demo__shout -> route "demo:shout" -> GET /act/demo:shout   body {"name":"forge"}
 host:   200 OK   {"shout": "FORGE!"}
 bridge: CallToolResult { content: [text "FORGE!"], structuredContent: {"shout": "FORGE!"} }
 ```
@@ -424,7 +427,7 @@ knows it:
 ```
 agent:  tools/call {"name": "deploy_verb", "arguments": {
           "object": "demo", "verb": "shout", "kind": "function", "source": "<new source>" }}
-bridge: catalog lookup demo:shout -> found -> PUT /v1/demo:shout/code   Content-Type: text/javascript
+bridge: catalog lookup demo:shout -> found -> PUT /act/demo:shout/code   Content-Type: text/javascript
 host:   204 No Content
 bridge: CallToolResult { content: [text naming "demo:shout" and "demo__shout"] }
 ```
@@ -432,7 +435,7 @@ bridge: CallToolResult { content: [text naming "demo:shout" and "demo__shout"] }
 ### Recorded residuals
 
 - **No `calls`/`produces` validation beyond what the host itself enforces.** `deploy_verb` forwards
-  these straight through to `POST /v1/modules`'s own query parameters; the bridge doesn't
+  these straight through to `POST /act/modules`'s own query parameters; the bridge doesn't
   pre-validate a `calls` entry against the current catalog (e.g. catching a typo'd callee before
   the host does), since the host's own call-graph capability check is already the authoritative
   gate (deny-by-default imports, per CLAUDE.md).
@@ -449,7 +452,7 @@ bridge: CallToolResult { content: [text naming "demo:shout" and "demo__shout"] }
 ## M3 — the demo
 
 M3 adds no new bridge behavior — no `cli/src/mcp/` change lands with it. It is the README's motivating
-scenario, scripted end to end (`scripts/m3-demo.sh`): an agent
+scenario, scripted end to end (`cli/scripts/mcp/m0-core.sh`'s `run_forge_loop_demo`): an agent
 is asked an aggregate question the current verb catalog can't answer, forges a small JS verb that
 reads the object data it needs, and answers — composing M1 (resources = the raw data) and M2 (the
 forge) rather than introducing a third mapping. (A walkthrough of the same scenario that a person can
@@ -458,7 +461,7 @@ run, against a real book library rather than the 8-book seed below, is the repos
 
 ### The seed data and the gap
 
-`scripts/m3-demo.sh`'s inline seed step seeds 8 `library/book/<n>` objects (`{title, pages}`, `pages` a numeric
+`cli/scripts/mcp/m0-core.sh`'s `run_forge_loop_demo`'s inline seed step seeds 8 `library/book/<n>` objects (`{title, pages}`, `pages` a numeric
 string). Before any deploy, `tools/list` has no
 tool for "how many pages total" — the host only has per-book data, no aggregate verb — and
 `resources/list` shows exactly those 8 objects as MCP resources (M1). That gap is the demo's setup:
@@ -496,12 +499,12 @@ assumed from the docs:
 - **`shape-at` needs no binding at the queried path.** `object::shape_at(path)` takes an arbitrary
   path and runs the identical `object_shape` logic `shape()` uses for the bound object — it doesn't
   require `library/book` to itself be a materialized object (it isn't; only `library/book/1..8`
-  are — `GET /v1/library/book` 404s). This is what keeps the route `library:totalPages` (object arg
+  are — `GET /act/library/book` 404s). This is what keeps the route `library:totalPages` (object arg
   `library`, matching the natural "aggregate over the library" framing) instead of forcing the
   bridge's `deploy_verb` object argument to the two-segment `library/book`.
 - **No `calls` declaration is needed for any of this.** `calls` gates the **compose** call graph
   (`compose(verb, input)`); the object-data capability (`obj.get`/`getAt`/`shape`/`shapeAt`) is a
-  separate grant that a `POST /v1/modules` deploy gets **by default** — `deploy_verb`'s bridge
+  separate grant that a `POST /act/modules` deploy gets **by default** — `deploy_verb`'s bridge
   arguments have no way to send `object=deny` (see `cli/src/host.rs`'s `post_module`, and M2's
   `DESIGN.md` section on `deploy_verb`'s arguments), and the host's own default is `grant_data =
   object != "deny"` (`host/src/management.rs`). So the anonymous caller this suite runs as reads the
@@ -514,18 +517,18 @@ assumed from the docs:
 agent:  tools/list                                              -- no library__totalPages yet
 agent:  resources/list                                          -- 8 library/book/<n> resources (M1)
 agent:  tools/call deploy_verb {object:"library", verb:"totalPages", kind:"function", source:"<js above>"}
-bridge: catalog lookup library:totalPages -> not found -> POST /v1/modules?verb=library:totalPages&kind=function&lang=text/javascript
+bridge: catalog lookup library:totalPages -> not found -> POST /act/modules?verb=library:totalPages&kind=function&lang=text/javascript
 host:   201 Created
 bridge: refreshes its catalog, emits notifications/tools/list_changed   -- same session
 agent:  tools/call library__totalPages {}
-bridge: catalog lookup library__totalPages -> route "library:totalPages" -> GET /v1/library:totalPages
+bridge: catalog lookup library__totalPages -> route "library:totalPages" -> GET /act/library:totalPages
 host:   200 OK   {"totalPages": 3600, "books": 8}
 agent:  tools/call delete_verb {object:"library", verb:"totalPages"}    -- cleanup
 ```
 
 ### Recorded residuals
 
-- **The seed data is fixed, not randomized.** `scripts/m3-demo.sh`'s inline seed step's 8 books have deterministic
+- **The seed data is fixed, not randomized.** `cli/scripts/mcp/m0-core.sh`'s `run_forge_loop_demo`'s inline seed step's 8 books have deterministic
   page counts (`n*100`) precisely so the suite can assert the **exact** sum (3600) rather
   than "some plausible number" — a residual shared with every other milestone suite's preference for
   exact assertions over fuzzy ones, not new to M3.
@@ -616,7 +619,8 @@ seen caller's token. The real operational risk is the *opposite* direction: a no
 any network caller that simply omits the header acts with that env identity. Operators binding
 non-loopback should treat an env bearer as "default identity for anyone who can reach this port,"
 not as a private secret the bridge protects on their behalf — the bridge forwards headers
-verbatim and never mints, validates, or exchanges tokens itself.
+verbatim and never mints, validates, or exchanges tokens itself. The one exception is a stdio bridge on a
+`restact` grant context, which exchanges the grant for its own short-lived token; a listening bridge never does.
 
 Loopback is no boundary either: every local user and process can connect to a listener. So
 `RESTACT_MCP_LISTEN` together with `RESTACT_MCP_FILE_ROOT` or a fallback bearer (`RESTACT_MCP_BEARER`
@@ -628,7 +632,7 @@ neither part, and stdio, are unchanged.
 
 **Residual: a client's token follows the host a call addresses.** The bridge cannot tell which host
 issued a client's token, so a call that addresses a host sends the client's `Authorization` header to
-it. The same holds for a built-in tool (deploy, data, admin, `invoke_verb`) called without `host`: it
+it. The same holds for a built-in tool (deploy, data, admin, `call_function`, `call_action`) called without `host`: it
 goes to the first configured host and carries the client's token. A host also writes its own tool
 descriptions, so a hostile host can lure an agent into calling one of its tools and receive the token
 that way. Listing no longer leaks it, since fan-out calls never carry the client's header. The stricter
@@ -696,7 +700,7 @@ caller: POST /mcp   Authorization: Bearer alice-jwt   Mcp-Session-Id: <sid>
         {"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"demo__secret","arguments":{}}}
 bridge: StreamableHttpService -> Parts into message extensions -> RequestContext.extensions
 bridge: bearer_override resolves: header present -> "alice-jwt" (step 1, overrides any env bearer)
-bridge: GET /v1/demo:secret   Authorization: Bearer alice-jwt
+bridge: GET /act/demo:secret   Authorization: Bearer alice-jwt
 host:   200 OK   {"secret": "top-secret"}
 bridge: CallToolResult { content: [text "..."], structuredContent: {"secret": "top-secret"} }
 ```
@@ -706,11 +710,11 @@ Multi-host tool routing and the built-in `host` argument:
 ```
 agent:  tools/list                                   -- alpha--mh__thing, beta--mh__thing, deploy_verb (once)
 agent:  tools/call {"name": "beta--mh__thing", "arguments": {}}
-bridge: strip "beta--" prefix -> catalog lookup on host "beta" -> route "mh:thing" -> GET host-B's /v1/mh:thing
+bridge: strip "beta--" prefix -> catalog lookup on host "beta" -> route "mh:thing" -> GET host-B's /act/mh:thing
 host B: 200 OK   {"who": "host-b"}
 agent:  tools/call {"name": "deploy_verb", "arguments": {
           "object": "forge", "verb": "stamp", "kind": "function", "source": "...", "host": "beta" }}
-bridge: resolve host arg "beta" -> POST host-B's /v1/modules?verb=forge:stamp&kind=function&lang=text/javascript
+bridge: resolve host arg "beta" -> POST host-B's /act/modules?verb=forge:stamp&kind=function&lang=text/javascript
 host B: 201 Created                                   -- lands on host B, NOT the default host
 ```
 
@@ -805,7 +809,7 @@ An OpenAPI operation enriches a discovered tool **iff** it carries an `x-restact
 descriptor's *content* as an override of what discovery says, since discovery remains the sole
 authority on what verbs exist and what kind they are — "degrade, don't fail" applied to a second
 data source, not just a second feature token). The route key is the OpenAPI path with its leading
-`/v1/` stripped (or a bare leading `/` for an unbound verb, covering `/:bulkImport`-shaped paths),
+`/act/` stripped (or a bare leading `/` for an unbound verb, covering `/:bulkImport`-shaped paths),
 matched **exactly** as a string against the discovered route — both sides use the same `{id}`-style
 template syntax for a path parameter, so no template normalization is needed. The operation's HTTP
 method must agree with the discovered `kind` (`get` ↔ `function`, `post` ↔ `action`); a mismatch is
@@ -902,18 +906,18 @@ an existing client might already be parsing.
 A field-reported wart, fixed here: the PUT-redeploy path (an existing route, `204 No Content`,
 empty response body) previously still populated `structured_content.host` with the empty body
 wrapped as `{"$raw": ""}`, which is not useful information — it's the shape of "nothing," reported
-as if it were something. Both deploy paths (`POST /v1/modules` for a new route, `PUT .../code` for
+as if it were something. Both deploy paths (`POST /act/modules` for a new route, `PUT .../code` for
 a redeploy) now normalize to the same rule: `structuredContent` always carries `route` and `tool`;
 `host` appears **only** when the host's response body is actually meaningful (non-empty). A
 204-empty-body redeploy now yields exactly `{"route": "...", "tool": "..."}`, with no `host` key at
-all — verified directly by `scripts/m5-affordances.sh`'s redeploy assert, which checks for the
+all — verified directly by `cli/scripts/mcp/m0-core.sh`'s M5 section's redeploy assert, which checks for the
 key's absence, not merely a falsy value.
 
 ### D10 — resource templates: the data-plane URL shape, once per host
 
 `list_resource_templates` (an empty default through M0–M4 — there was no REST:ACT analogue worth
 filling it with yet) now advertises one `ResourceTemplate` per host that advertises the
-`data-plane` feature: name `restact-object`, `uriTemplate` `{host_base}/v1/{+path}`, `mimeType`
+`data-plane` feature: name `restact-object`, `uriTemplate` `{host_base}/act/{+path}`, `mimeType`
 `application/json`. This is the MCP-native answer to "don't make me call `resources/list` and
 enumerate everything just to figure out how to construct a read" — an agent that already knows an
 object's path (e.g. from a tool's own description, or from context) can build the read URI
@@ -923,14 +927,14 @@ shape.
 ### Empirical finding: the host's own 400 on an invalid verb name
 
 Verified directly against the reference host while writing this milestone's black-box suite (curl,
-not inference from the spec text): `POST /v1/modules?verb=demo:Bad-Name&kind=function&lang=...`
+not inference from the spec text): `POST /act/modules?verb=demo:Bad-Name&kind=function&lang=...`
 (a non-camelCase verb name — capital letter, a hyphen) is rejected with `400`, `restact_code:
 invalid-input`, `detail: "verb name 'Bad-Name' is not a valid identifier (camelCase:
 [a-z][a-zA-Z0-9]*)"`, `restact_verb: ":Bad-Name"` — a distinct problem shape from the broken-source
 `422 invalid-source` case M2 already covers. The bridge does no verb-name pre-validation of its own
 (an explicit non-goal — the host is authoritative on what names it accepts, and duplicating that
 rule bridge-side risks the two drifting), so this surfaces through the same M0-established
-problem-to-tool-error path as any other host refusal; `scripts/m5-affordances.sh` pins this exact
+problem-to-tool-error path as any other host refusal; `cli/scripts/mcp/m0-core.sh`'s M5 section pins this exact
 `400`/`invalid-input` shape as its own assert, separate from the 422 case.
 
 ### Request-flow trace: an enriched `tools/list`, then the guide
@@ -1003,7 +1007,7 @@ surfaced three confirmed problems M5 itself didn't catch, all fixed in one follo
    (~line 830): `children` is built by filtering `self.object_paths()` (every FULL path already in
    the store) by `strip_prefix(&prefix)`, then collecting the surviving `p` — the untruncated
    original path — never the stripped suffix. The working demo verb
-   (`scripts/m3-demo.sh`'s `TOTAL_PAGES_JS`) already used children directly and correctly; the
+   (`cli/scripts/mcp/m0-core.sh`'s `run_forge_loop_demo`'s `TOTAL_PAGES_JS`) already used children directly and correctly; the
    guide's own worked example simply disagreed with the guide's own working demo. Fixed: the
    example now passes each child straight to `getAt`, renamed its property to `pages` to match the
    demo domain, and the gotchas bullet states the "full object paths" reading explicitly, citing
@@ -1107,7 +1111,7 @@ known, separately tracked spec gap (SPEC-GAPS (a)), not something M6 works aroun
 tool enriched from the reference host's OWN advertised document can look identical in SHAPE to the
 bridge's pre-M6 unenriched fallback; the reliable "did enrichment actually happen" signal is
 `outputSchema`'s mere PRESENCE (`tools::build_catalog` only ever sets it when some document
-described a 200 response at all), not its shape — `scripts/m6-advertised-openapi.sh`'s round 1
+described a 200 response at all), not its shape — `cli/scripts/mcp/m0-core.sh`'s M6 section's round 1
 asserts presence for exactly this reason, and its round 2 (env override) instead asserts a REAL
 non-permissive shape from `scripts/fixtures/m5.openapi.yaml`, precisely because an operator-
 supplied document CAN describe real shapes where the reference host's own generated one cannot yet.
@@ -1155,12 +1159,12 @@ bridge: Tool { name: "demo__greet", outputSchema: <now present>, ... }
   invoke it (ADR-0139), and its `/openapi.json` follows the same rule, so the shared per-host
   document (fetched with no bearer, kept in `docs`) is the anonymous view: safe to share, and
   missing every verb a caller alone can see. When a request has a bearer, the host has no operator
-  override, and the advertised URL has the host's own origin (scheme, host and port),
+  override, and the advertised URL resolves under the base URL (same origin, and a path equal to or under its prefix),
   `openapi::fetch_for_caller` fetches that URL with the caller's bearer for this request only.
   The result is never written to `docs`. `refresh_catalog_for` does this on every catalog build
   of the target host for `tools/list` and for a dynamic tool call, so a call sees the same
-  `outputSchema` `tools/list` advertised; `invoke_verb` shapes its result without a schema and
-  skips the fetch. The fetch uses `RESTACT_MCP_REQUEST_TIMEOUT_SECS` (30 s when unset). A cross-origin advertised URL, the conventional probe and any
+  `outputSchema` `tools/list` advertised; `call_function` and `call_action` shape their result
+  without a schema and skip the fetch. The fetch uses `RESTACT_MCP_REQUEST_TIMEOUT_SECS` (30 s when unset). A cross-origin or out-of-prefix advertised URL, the conventional probe and any
   `RESTACT_MCP_OPENAPI[_<NAME>]` value stay bearer-free: the bearer goes only to the host it
   belongs to. A failed per-caller fetch logs one stderr line per host (not per call) and falls back
   to the shared document; it never fails the call. There is no per-bearer cache: the fetch costs one request
@@ -1186,10 +1190,10 @@ unambiguously spec-first instruction recipe.
 
 | MCP surface | ← REST:ACT surface |
 |---|---|
-| `list_objects` (built-in tool) | `GET /v1` (ACL-filtered listing; `prefix`/`pageSize`/`pageToken`) |
-| `get_object` (built-in tool) | `GET /v1/<path>` |
-| `put_object` (built-in tool) | `PUT /v1/<path>` (upsert-merge) |
-| `delete_object` (built-in tool) | `DELETE /v1/<path>` |
+| `list_objects` (built-in tool) | `GET /act` (ACL-filtered listing; `prefix`/`pageSize`/`pageToken`) |
+| `get_object` (built-in tool) | `GET /act/<path>` |
+| `put_object` (built-in tool) | `PUT /act/<path>` (upsert-merge) |
+| `delete_object` (built-in tool) | `DELETE /act/<path>` |
 
 ### D13 — four tools, not one generic "data" tool
 
@@ -1225,9 +1229,33 @@ independent of `RESTACT_MCP_ALLOW_DEPLOY`: an operator running a read-only demo 
 want agents free to write object data (or vice versa — deploy allowed, but the operator doesn't
 want agents mutating seeded data directly), so the two knobs don't imply each other either way.
 
+They overlap in one place. Under strict object binding the host deletes an object's verbs with the object, so with
+`RESTACT_MCP_ALLOW_DEPLOY` off `delete_object` asks the host to remove none (ADR-0219, restactd#2336). The bridge cannot
+check for verbs itself: discovery hides verbs from a caller, and one can be deployed between a check and the delete.
+So `bridge::keep_verbs_on_delete` reads discovery for every such call, with the caller's bearer and from the addressed
+host, and picks one of three:
+
+| Discovery | Sent |
+|---|---|
+| advertises `delete-refuse-cascade` | `DELETE ...?_cascade=refuse` |
+| no token, `objectBinding` `implicit` or absent | a plain `DELETE`, which removes no verb |
+| no token, any other mode, or unreadable | nothing: a tool error |
+
+The tool has no argument for the parameter, and with deploys on the delete is plain and discovery is not read for it.
+
+A data write (`put_object`, `delete_object`, `put_blob`) treats any 2xx as success, because an object's accessor verb may
+serve it and answer in plain text or HTML. When that body is not empty and not JSON, the result carries one more text
+block naming the content type and saying that an accessor verb, or something in between such as a proxy, may have
+answered. The bridge cannot tell the two apart, so the note reports no error and advises no retry. It repeats nothing
+else from the answer.
+
+Of the content type, only the media type without its parameters is shown, because the server's text is not to be
+trusted: it must be two RFC 9110 tokens of at most 100 characters in all, and anything else is called unreadable. The
+note and the "body that is not JSON" errors of D31 both do this.
+
 ### D16 — `list_objects`'s `prefix`: head server-side, tail bridge-side (SPEC-GAPS j)
 
-`GET /v1` originally had no `prefix` parameter, so `list_objects` applied its `prefix` argument
+`GET /act` originally had no `prefix` parameter, so `list_objects` applied its `prefix` argument
 bridge-side over the page the host returned: a pure narrowing of an already-ACL-filtered result, with
 no client-side ACL logic, but a small `pageSize` could return an empty page while matches remained.
 The host now takes `prefix` (feature `object-listing-prefix`; the prefix must be empty or end in `/`;
@@ -1265,11 +1293,11 @@ bridge: instructions: "1) read restact-mcp:spec/openapi FIRST ... 2) read and wr
 
 agent:  resources/read restact-mcp:spec/openapi         -- learns library/book's field schema
 agent:  tools/call list_objects {prefix: "library/book"}
-bridge: GET /v1?pageSize=...  -> host returns a page -> bridge narrows to the "library/book" prefix
+bridge: GET /act?pageSize=...  -> host returns a page -> bridge narrows to the "library/book" prefix
 agent:  tools/call get_object {path: "library/book/1"}
-bridge: GET /v1/library/book/1 -> host's stored properties, shaped as structuredContent
+bridge: GET /act/library/book/1 -> host's stored properties, shaped as structuredContent
 agent:  tools/call put_object {path: "library/book/1", value: {pages: "412"}}
-bridge: PUT /v1/library/book/1 (JSON body) -> 204 -> success result naming the path
+bridge: PUT /act/library/book/1 (JSON body) -> 204 -> success result naming the path
 ```
 
 ### Recorded residuals
@@ -1284,7 +1312,7 @@ bridge: PUT /v1/library/book/1 (JSON body) -> 204 -> success result naming the p
   `delete_verb`'s own existing posture (neither checks for a "management" feature either) rather
   than introducing a new, asymmetric gating rule just for these four.
 
-## M8 — static generic invocation: `invoke_verb`
+## M8 — static generic invocation: `call_function` and `call_action`
 
 ### Why: a live field failure the bridge could not see
 
@@ -1310,18 +1338,22 @@ at connect time, does not re-list on `tools/list_changed` (the notification is a
 clients MAY ignore it), and rejects a call to any tool name absent from its cached list *before
 the request ever reaches the bridge* — so the bridge's own refresh-and-retry never got a chance
 to run. Nothing the bridge emits can fix a client that never asks again. The defense has to be a
-tool that is ALREADY in the list the client cached at connect time: a static, always-present
-generic invoker.
+tool that is ALREADY in the list the client cached at connect time: static, always-present
+generic invokers.
 
 ### The mapping (new surface; M0–M7's mapping is otherwise unchanged)
 
 | MCP surface | ← REST:ACT surface |
 |---|---|
-| `invoke_verb` (built-in tool) | `GET /v1/<route>` (route resolves to a `function`) / `POST /v1/<route>` (route resolves to an `action`) — the identical invocation surface the route's own dynamic tool uses (`HostClient::invoke`) |
+| `call_function` (built-in tool) | `GET /act/<route>`, for a route that resolves to a `function` |
+| `call_action` (built-in tool) | `POST /act/<route>`, for a route that resolves to an `action` |
+
+Both use the invocation surface the route's own dynamic tool uses (`HostClient::invoke`).
 
 ### D18 — arguments: the RAW route, exactly as discovery spells it
 
-`invoke_verb` takes `{route, input?}` (plus the shared multi-host `host?` — see D21). `route` is
+`call_function` takes `{route, input?, query?}` and `call_action` `{route, input?, idempotency_key?, query?}` (`query`
+with `verb-http-query`; plus the shared multi-host `host?` — see D21). Every built-in tool refuses an argument its schema does not list with `-32602`, sending nothing, so `call_function` refuses an `idempotency_key`. The one exception is `random_string` on a tool whose schema lists no property, a filler parameter that a client may show a model there: it is ignored. The check reads the schema built with every gate and feature on, so an option the host lacks still gets the refusal that names the feature. A discovered verb's own tool is not checked: its arguments are the verb's. The host's `/mcp` facet answers the same call with a `400` `invalid-input` tool error instead; the bridge keeps the protocol error it gives for every other bad argument. `route` is
 the verb's address exactly as the discovery document advertises it (`tasks:addTask`,
 `task/3:detailView`, `:bulkImport`) — NOT the M0-encoded MCP tool name. Two reasons: the route is
 the identifier space REST:ACT itself declares stable (M0's own contested-name residual says encoded
@@ -1334,14 +1366,17 @@ verb cannot tell which surface called it.
 
 ### D19 — kind resolution: the caller's own discovery, then the host's word — never guess
 
-The method is derived from the verb's kind. Resolution (`bridge::call_invoke_verb_impl`): one
+The method is derived from the verb's kind. Resolution (`bridge::call_verb_tool_impl`, one body for both tools): one
 discovery fetch of the target host with the caller's bearer (a route forged seconds ago, by this
 session or any other channel entirely, resolves without a session restart), then
 `Catalog::resolve_route_kind`. A route the listing carries has its kind there.
 
+A route whose kind is not the called tool's is a tool error naming the other tool, decided as soon
+as the kind is known and before the foreign-action decision, so the verb is never invoked.
+
 A route the listing omits says nothing about whether the verb is deployed: the host lists a verb
 only to a caller who may read or invoke it (ADR-0139), and a client must not infer from absence
-that none is deployed. The bridge then sends `OPTIONS /v1/<route>` WITHOUT a credential. An
+that none is deployed. The bridge then sends `OPTIONS /act/<route>` WITHOUT a credential. An
 `Allow` with `GET` is a function and with `POST` an action, and the call goes out with the
 caller's bearer, so a caller who may not invoke the verb gets the host's own 401 or 403 as a tool
 error. Only an `OPTIONS` 404 is reported as not deployed. Any other answer (405, 501, or no usable
@@ -1368,11 +1403,11 @@ filtering host without it, a writer's plain `POST` could replace that verb.
 
 ### D20 — ungated by design: invocation is not a write knob
 
-`invoke_verb` is present regardless of `RESTACT_MCP_ALLOW_DEPLOY` and `RESTACT_MCP_ALLOW_DATA_WRITES`
+`call_function` and `call_action` are present regardless of `RESTACT_MCP_ALLOW_DEPLOY` and `RESTACT_MCP_ALLOW_DATA_WRITES`
 (and dispatchable at the call layer regardless too — there is no gate to enforce in layer two).
-It grants nothing the dynamic verb tools don't already grant: invocation under the caller's own
+They grant nothing the dynamic verb tools don't already grant: invocation under the caller's own
 forwarded bearer, with the host's execute policy deciding every call — and no existing knob has
-ever gated the dynamic tools. Gating it on either write flag would also break its reason to
+ever gated the dynamic tools. Gating them on either write flag would also break their reason to
 exist: a read-only bridge (`ALLOW_DEPLOY=false`) pointed at a host whose verbs change underneath
 it is EXACTLY the deployment where a cached tool list goes stale.
 
@@ -1386,16 +1421,14 @@ shaping are identical to the dynamic tools (apart from D29's declared-object-out
 (`tools::json_success_result`, the renamed M7 `data_read_result`) with `call_tool`'s dynamic arm
 and the data-plane reads, and a REST:ACT problem becomes the same `isError: true` tool error with
 the problem document as structured content (status included), per M0's posture. Annotations:
-NONE, mirroring the discovered-action posture (D5) — until call time the bridge can't know
-whether the route is a function or an action, and a tool spanning both may only honestly
-advertise its most dangerous branch's hints, which for an action is none (D13's argument read in
-reverse: there the annotation loss justified splitting tools; here the split already exists as
-the dynamic tools, and this is the deliberate catch-all).
+`call_function` is `readOnlyHint: true`; `call_action` carries none, mirroring the discovered-action
+posture (D5), since the bridge cannot know whether an action is destructive. Two tools rather than
+one, so each carries the hints of its kind (D13's argument).
 
 Affordances updated alongside: `initialize`'s instructions (step 3, plus the forge step) teach
-when to reach for `invoke_verb` (any verb missing from a possibly-cached tool list; a
+when to reach for `call_function` and `call_action` (any verb missing from a possibly-cached tool list; a
 just-deployed verb when the client never re-lists), and `deploy_verb`'s success text now hands
-the agent both call paths — the dynamic tool name AND an immediate `invoke_verb` recipe naming
+the agent both call paths — the dynamic tool name AND an immediate recipe, for the tool of the verb's kind, naming
 the route — so the exact session shape that failed in the field gets its next step from the
 deploy result itself.
 
@@ -1405,31 +1438,31 @@ deploy result itself.
 agent:  tools/call {"name":"deploy_verb","arguments":{"object":"expenses","verb":"addExpense","kind":"action","source":"..."}}
 bridge: 201 Created -> "Deployed 'expenses:addExpense' ... callable as MCP tool
         'expenses__addExpense' once tools/list_changed has been picked up — or immediately via
-        the invoke_verb tool with route 'expenses:addExpense' ..."
+        the call_action tool with route 'expenses:addExpense' ..."
 bridge: refreshes catalog, emits notifications/tools/list_changed   -- client ignores it (cached list)
-agent:  tools/call {"name":"invoke_verb","arguments":{"route":"expenses:addExpense","input":{"amount":"12.50"}}}
-bridge: catalog lookup expenses:addExpense -> kind action -> POST /v1/expenses:addExpense
+agent:  tools/call {"name":"call_action","arguments":{"route":"expenses:addExpense","input":{"amount":"12.50"}}}
+bridge: catalog lookup expenses:addExpense -> kind action -> POST /act/expenses:addExpense
 host:   200 OK   {"id":"3"}
 bridge: CallToolResult { content: [text], structuredContent: {"id":"3"} }   -- same shape as the dynamic tool
 ```
 
 ### Recorded residuals
 
-- **The route string must match discovery exactly.** `invoke_verb` does no fuzzy matching, no
+- **The route string must match discovery exactly.** `call_function` and `call_action` do no fuzzy matching, no
   encoded-name acceptance, no `{id}`-template instantiation help — a caller invoking an
   entity-bound verb passes the concrete route (`task/3:detailView`), and a typo'd route is an
   unknown-route refusal (with one wasted re-discovery), not a correction. Deliberate: the
   catalog, built from discovery, is the only source of truth for the reverse mapping (M0), and
   guessing is exactly what D19 rules out.
 - **The unknown-route path costs one `OPTIONS`.** A call fetches only the target host's
-  discovery (the host named by `invoke_verb`'s `host`, or a dynamic tool's `<host>--` prefix), so
+  discovery (the host named by the call's `host` argument, or a dynamic tool's `<host>--` prefix), so
   another host being down or slow cannot fail it; a route the listing omits adds the one
   unauthenticated probe. `tools/list` still fetches every host and fails if one is unreachable.
 - **One route can be listed with two kinds.** A native default and an uploaded verb that shadows it
   can sit under the same route, and two equally specific wildcard templates can match one concrete
   route, each with a different kind. `restact::route::resolve_route_kind` returns
-  `RouteKind::Conflict` for that, not the first entry listed. The bridge refuses the `invoke_verb`
-  call with a tool error ("ambiguous route kind") that names both entries and sends nothing, rather
+  `RouteKind::Conflict` for that, not the first entry listed. The bridge refuses a `call_function` or
+  `call_action` call with a tool error ("ambiguous route kind") that names both entries and sends nothing, rather
   than guess a method. `SchemaIndex` (M5) keys on `(route, kind)` for the same reason.
 
 ## M9 — admin plumbing: opt-in flags, request options, `host_features`, compact output
@@ -1447,10 +1480,12 @@ default open with their M2/M7 meaning:
 
 | Tool or argument | Gate |
 |---|---|
-| `get_verb`, `verb_history`, `get_policy`, `host_features`, `list_registrations`, `get_operation` | none (reads) |
+| `get_verb`, `verb_history`, `get_policy`, `get_provenance`, `get_access`, `host_features`, `list_registrations`, `get_operation` | none (reads) |
 | `deploy_verb` (base args, limits, description, withholds, `if_match`), `delete_verb`, `rollback_verb` | `ALLOW_DEPLOY` |
 | `deploy_verb` `runs_as`/`invoker`/`exec` and `verify: "none"`, `set_verb_policy`, `set_verb_props` | `ALLOW_VERB_ADMIN` |
-| `create_schedule`, `create_subscription`, `delete_registration` | `ALLOW_REGISTRATIONS` + the host's feature |
+| `create_schedule`, `create_subscription`, `delete_registration` | `ALLOW_REGISTRATIONS` + the host's feature; a foreign stateful target is also refused under `refuse` and `read-only` (D34) |
+| a stateful action another principal owns (or not provably the caller's) | `FOREIGN_ACTIONS` (default `read-only`, D34) |
+| `deploy_verb`, `delete_verb`, `rollback_verb`, `set_verb_policy`, `set_verb_props`, `create_schedule`, `create_subscription`, `delete_registration` | refused while `WRITE_SCOPE` is set (D35) |
 | `put_blob` | `ALLOW_DATA_WRITES` + `FILE_ROOT` |
 | `get_blob` | `FILE_ROOT` |
 | `get_blob` `overwrite: true` | `ALLOW_DATA_WRITES` + `FILE_ROOT` |
@@ -1467,15 +1502,15 @@ the catalog; the tasks that read files own the path confinement.
 which token says so depends on the plane. Data plane (`put_object`, `delete_object`): `conditional-requests`.
 Verb plane (`delete_verb`, `rollback_verb`, `set_verb_policy`, `set_verb_props`): `verb-conditional-requests`
 (ADR-0108 D8-D12; `rollback_verb` compares against the current head, not the rollback target). `deploy_verb`'s
-plain redeploy (`PUT :code`) has always enforced it, so either token qualifies. `POST /v1/modules` (a new
+plain redeploy (`PUT :code`) has always enforced it, so either token qualifies. `POST /act/modules` (a new
 route, or an options redeploy) refuses `If-Match` (400 under the token, ignored without), so `deploy_verb`
 learns after its discovery fetch whether the route exists and refuses `if_match` on a create or an options
 redeploy; a conditional replacement is a source-only redeploy. `deploy_verb` also takes `if_none_match: "*"`
-(create-only, `verb-conditional-requests`): it always goes through `POST /v1/modules`, even for a route
+(create-only, `verb-conditional-requests`): it always goes through `POST /act/modules`, even for a route
 discovery lists, so the host's 412 is the authority; combining it with `if_match` is refused. The schema
 lists a parameter only when some host advertises its token, and the call is checked against the chosen host.
 The value to send is `get_verb`'s `etags.code`/`etags.policy`/`etags.props` (only returned when the token is advertised; a facet whose read carried no ETag is absent). The option is never accepted and then sent unenforced (`SPEC-GAPS.md` (k), shipped). `idempotency_key`
-(sent as `Idempotency-Key`) on `invoke_verb`, for an action only; `filter`/`read_mask` on
+(sent as `Idempotency-Key`) on `call_action` only; `filter`/`read_mask` on
 `list_objects`. Each is checked against a FRESH discovery fetch, made only when the option is given:
 `filter`/`read_mask` need `object-query`. An option whose
 feature the host does not advertise is a **tool error naming the feature and the request is not
@@ -1484,7 +1519,7 @@ sent** — a conditional write that silently became unconditional would be worse
 request a call issues except discovery, so a task that makes several requests per call (D23's
 redeploy) applies them to each. A discovered verb's own tool takes no `idempotency_key`: its
 arguments ARE the verb's input body, and a reserved key would collide with a verb's field; use
-`invoke_verb`.
+`call_action`.
 
 **Timeout.** `RESTACT_MCP_REQUEST_TIMEOUT_SECS` (positive integer; `0` or garbage is a startup error)
 replaces the 30 s whole-request deadline for host requests only; the OpenAPI fetch keeps its fixed
@@ -1510,20 +1545,20 @@ as and what the host does on its own clock, so an upgrade must never grant them.
 ### D23 — `deploy_verb` options on a new verb, a refused options redeploy, `created`, the D12 echo
 
 **Decision.** `deploy_verb` takes every option the web UI's deploy panel does, **for a new verb**.
-Ungated (under `ALLOW_DEPLOY`): `fuel`, `mem_mb`, `wall_ms`, `description`, and the four withholds
-`compose`, `object_data`, `event`, `llm`, each a closed enum of `"deny"` only. Under
+Ungated (under `ALLOW_DEPLOY`): `fuel`, `mem_mb`, `wall_ms`, `description`, the withholds `compose`
+and `object_data`, each a closed enum of `"deny"` only, and the grants `event`, `llm` and `webhook`,
+each `"allow"` or `"deny"` and withheld when a new verb omits it. Under
 `ALLOW_VERB_ADMIN`: `runs_as` (`"owner"` only), `invoker` (bool; `false` is omitted, the host takes
 only `invoker=1`), `exec` (`"public"|"owner"`). A value outside its set is `invalid_params` at parse
 time, because the host reads an unknown value as unset and a swallowed "grant" would be
-confidently false. A verb deployed before the server offered `llm-connector` has no `llm`, and the bridge
-cannot grant it; redeploy it with `POST /v1/modules`.
+confidently false.
 
 **The withhold for object data is `object_data`, not `object`.** The host's query parameter is
 `object=deny`, but `object` is already this tool's route-object argument; one JSON key cannot be
 both. The bridge maps `object_data` to the host's `object`.
 
 **Two paths, told apart by discovery.**
-1. New route: `POST /v1/modules` with exactly the given parameters; `created: true`. Nothing is
+1. New route: `POST /act/modules` with exactly the given parameters; `created: true`. Nothing is
    read first.
 2. Existing route, no declaration named: a bare `PUT :code`; `created: false`; policy and
    declarations untouched. `language` defaults to the verb's own `sourceMediaType` from discovery
@@ -1532,19 +1567,24 @@ both. The bridge maps `object_data` to the host's `object`.
 
 **An options redeploy of an existing route: refused without `verb-private-default`, one request with
 it.** Naming any of `calls`, `produces`, `runs_as`, `invoker`, `exec`, a limit, `description` or
-a withhold on a verb that already exists replaces it through `POST /v1/modules`.
+a withhold on a verb that already exists replaces it through `POST /act/modules`.
 *Without the token* it is a tool error that names them and sends nothing: that host builds a fresh default policy
 (read and execute public) and applies it before any caller could put the prior policy back, and the bridge
 cannot make that atomic. A first implementation (declaration-preserving, restoring the policy afterwards) was
 proven by execution to expose an owner-only elevated verb to other principals during the window, and to leave
 it exposed when the restore failed.
 *With the token* ADR-0108 D2/D3 remove the problem rather than manage it: an owner replacement keeps the policy,
-and `exec` replaces `execute` alone. The bridge therefore sends ONE `POST /v1/modules` after reading the
+and `exec` replaces `execute` alone. The bridge therefore sends ONE `POST /act/modules` after reading the
 descriptor (`GET :meta`; unreadable is a refusal, never a lossy replace), and reads, writes and restores no
 policy, so there is no policy window and no restore to fail. The redeploy does replace the source unconditionally, though: `if_match` is refused on it, so a code publish or declaration change landing between the descriptor read and the POST is overwritten (a conditional replacement is a source-only redeploy with `if_match`). Every other declaration is re-declared from the upload
 (D3), so the bridge rebuilds them from the descriptor and overrides only what the caller named: calls (an
 explicit empty list clears them), produces, description, runs_as, invoker (`false` drops it) and the three
-limits. A withhold is carried only when the descriptor shows one the owner could have set: a grant the verb
+limits. One `produces` is not carried: exactly `application/json` on a JavaScript or Python verb whose new code is a script too. It is the type
+the host gives a script that declares none, discovery shows both alike, and sending it back would declare it, so a
+component that later replaced the script would keep answering JSON. An author who did declare it gets the same
+answers while the verb is a script, but the host no longer stores the declaration, and the tool's description says
+so (`SPEC-GAPS.md` (n)). In `http_produces` only that exact value is left out with it; the same type with parameters was
+declared and is carried. A withhold is carried only when the descriptor shows one the owner could have set: a grant the verb
 lacks (compose, object, event) stays withheld so a redeploy never widens, but a FUNCTION is never granted `llm`,
 so its missing `llm` is the host's default and is NOT carried. A function-to-action change would otherwise
 acquire an `llm=deny` nobody chose. The descriptor cannot tell an explicit withhold from a runner that never
@@ -1557,11 +1597,11 @@ policy write; the web UI's deploy path has the same window on such a host. A hos
 token closes it in its upload path (born owner-only, ADR-0108), not in this bridge.
 
 **`if_match` and create-only.** `if_match` only on a plain code redeploy. It is refused on a new route and on
-an options redeploy, both of which go through `POST /v1/modules`. That endpoint ignores `If-Match` on a host
+an options redeploy, both of which go through `POST /act/modules`. That endpoint ignores `If-Match` on a host
 without `verb-conditional-requests` and answers `400` on one with it (ADR-0108 D10), so the bridge
 refuses it either way (D22, `SPEC-GAPS.md` (k)). A create (a route absent from discovery) sends
 `If-None-Match: *` whenever the host advertises `verb-conditional-requests`, so the discovery check and the
-POST are atomic (a verb another caller made in between is a 412, not a replacement). A `POST /v1/modules`
+POST are atomic (a verb another caller made in between is a 412, not a replacement). A `POST /act/modules`
 answered 404/405/501 is reported as a refusal that says the host does not offer the reference deployment
 profile (`verb-reference-deployment`, ADR-0108 D13) and not to retry.
 
@@ -1575,8 +1615,10 @@ fixed vocabularies, and rebuilds the text itself, so nothing the host wrote reac
 `warnings: ["..."]` (also a model-visible text block): an elevated verb that can use `llm` makes its
 `execute` policy the spend policy of every connector it names (upstream ADR-0095 B4). Non-blocking. The
 criterion is structural, because scanning the source for the identifier `llm` misses an owner action
-that never names it and over-warns on strings: a create or options redeploy is granted
-`llm` when it is an action and does not withhold it (an options redeploy counts a carried `llm=deny`); a
+that never names it and over-warns on strings: a create is granted `llm` when it is an action
+deployed with `llm: "allow"` (the host withholds `llm`, `event` and `webhook` unless the deployment
+names them, upstream ADR-0205), and an options redeploy when it says `allow`, or says nothing and the
+descriptor shows the grant, which the host keeps; a
 source-only redeploy reads the grant off the verb's descriptor interfaces, and an unreadable capability
 list counts as granted (over-warning beats a silent miss). The runs-as comes from the argument (create)
 or discovery's `runsAs` (source-only redeploy). The bridge never withholds `llm` from an elevated
@@ -1587,10 +1629,10 @@ create on its own: that would change what a create grants, not what the echo say
 `things/{wsid}` name the verbs `demo:..` and `things/{id}:..`. The bridge compares canonical forms
 (`forge::canonical_route`, a copy of the host's rules: the bridge does not depend on `restactd`)
 and addresses the verb by the route discovery names. A raw string compare let an alias reach the
-create path, whose `POST /v1/modules` replaces the verb with its policy reset to public.
+create path, whose `POST /act/modules` replaces the verb with its policy reset to public.
 
 **Known residual: without `verb-conditional-requests`, the check and the POST are not atomic.** The
-bridge reads discovery, then POSTs a create. On such a host `POST /v1/modules` has no create-only
+bridge reads discovery, then POSTs a create. On such a host `POST /act/modules` has no create-only
 precondition, so a verb created by another caller in between is replaced (policy reset, declarations
 lost), and no bridge-side fix exists. A host that advertises the token closes the race, because the
 bridge then sends `If-None-Match: *` on the create (above); an unadvertised optional feature is never
@@ -1599,7 +1641,7 @@ sent. The born-private upload path alone closes the exposure but not the overwri
 ### D24 — one safe route/URL builder, and the facet refusal
 
 **Defect class.** A route or object path is text the model supplies, and raw interpolation into
-`/v1/<route>/code` let a literal route address a DIFFERENT verb: `a%2Fb`, `a\b`, `a?b`, `a#b`
+`/act/<route>/code` let a literal route address a DIFFERENT verb: `a%2Fb`, `a\b`, `a?b`, `a#b`
 and `demo/../demo` all collapse to another path in the URL layer (dot segments collapse even when
 percent-encoded; `?` and `#` end the path). Live runs through the bridge overwrote and deleted the
 wrong verb. A verb name carrying `/`, `?` or `#` (`pol/policy`) addresses a facet, not a verb.
@@ -1615,13 +1657,13 @@ must stay refused whatever is widened: no encoding reaches them.) `cli/src/route
 - `check_route(route)`: the last `:` splits the verb (as the host does); each object segment is
   `[A-Za-z0-9._~{}-]` and never `.` or `..`; the verb is `[A-Za-z0-9_-]+`.
 - `verb_route(object, verb)` (every `object` + `verb` tool) validates and drops empty object
-  segments; `invoke_route(route)` (`invoke_verb`) does the same and refuses a `/code`, `/policy`,
+  segments; `invoke_route(route)` (`call_function`, `call_action`) does the same and refuses a `/code`, `/policy`,
   `/props`, `/meta`, `/history` or `/rollback` suffix naming the dedicated tools.
 - `HostClient::verb_url` in `cli/src/host.rs` is the only function that turns a verb route into a URL
   and re-runs `check_route`, so a call site that forgot its own check still cannot reach the wire.
 - Who uses it: `deploy_verb` (a CREATE as much as a redeploy: the route rides in the POST query but
-  a route that cannot be addressed afterwards is never created), `delete_verb`, `invoke_verb`,
-  `get_verb`, `verb_history`, `rollback_verb`, `set_verb_policy`, `set_verb_props`, and a
+  a route that cannot be addressed afterwards is never created), `delete_verb`, `call_function`,
+  `call_action`, `get_verb`, `verb_history`, `rollback_verb`, `set_verb_policy`, `set_verb_props`, and a
   templated dynamic verb's substituted `__path`.
 - Existing routes resolve through `forge::canonical_route` to the route discovery names, so
   `demo/`, `/demo` and `things/{wsid}` are the verbs `demo:..` and `things/{id}:..`. A route
@@ -1631,7 +1673,7 @@ must stay refused whatever is widened: no encoding reaches them.) `cli/src/route
 `list_objects`'s `prefix` refuse (`invalid_params`, nothing sent) a path containing `?`, `#` or
 `:`, raw or percent-encoded (`%3A`, `%3F`, `%23`), naming the dedicated tools and `get_policy` for
 `?meta=policy`; and a path with `%`, `\`, a control character or a `.`/`..` segment. The host
-splits a `/v1/` path on its LAST `:` and everything after is a verb facet (a `:` in the object part
+splits a `/act/` path on its LAST `:` and everything after is a verb facet (a `:` in the object part
 is a 501), so no object with one is addressable over HTTP (a verb can still store one). The refusal covers the `prefix` although it is filtered
 bridge-side, so one rule holds on every path-shaped argument.
 
@@ -1639,17 +1681,18 @@ bridge-side, so one rule holds on every path-shaped argument.
 
 | Tool | Host call | Gate |
 |---|---|---|
-| `get_verb {object, verb, source?}` | `GET :meta`, `GET :policy`, with `source: true` `GET :code` | read |
+| `get_verb {object, verb, source?}` | `GET :meta`, `GET :policy`, `GET :props` (only with `data-properties`, or `verb-conditional-requests` for the validator), with `source: true` `GET :code` | read |
 | `verb_history {object, verb}` | `GET :history` (newest first, unreordered) | read |
 | `rollback_verb {object, verb, sha256, sourceSha256?, sourceMediaType?}` | `POST :rollback` | `ALLOW_DEPLOY` |
 | `set_verb_policy {object, verb, policy}` | `PUT :policy` | `ALLOW_VERB_ADMIN` |
 | `set_verb_props {object, verb, dataProperties[]}` | `PUT :props` | `ALLOW_VERB_ADMIN` |
-| `get_policy {path, raw?}` | `GET /v1/<path>?meta=policy[&raw=1]` | read, needs `object-policy-read` |
+| `get_policy {path, raw?}` | `GET /act/<path>?meta=policy[&raw=1]` | read, needs `object-policy-read` |
 
 - **`get_verb` source is TEXT**, read from the raw reply (a source that parses as JSON is still a
   string) and bounded by `RESTACT_MCP_MAX_SOURCE_BYTES` (positive integer, default 262144, inclusive,
   counts bytes). Over the bound is a tool error naming the knob, never a truncation, and the read is
   abandoned at the bound so a huge source is not held whole. A non-UTF-8 body is a tool error.
+- **`get_verb` returns `props`** (the data properties with `default`/`acl`, which `:meta` never carries) from `GET :props`, read only when the host advertises `data-properties` (or `verb-conditional-requests`, which needs the validator); otherwise the feature is absent and nothing is said. Unlike policy, where only 401/403 is soft, any non-2xx on props becomes `propsUnreadable` ("HTTP n", or "no status"), so a verb stays readable when its properties are not. A `meta` member already named `policy` or `props` wins; the facet read then lands under `policyFacet`/`propsFacet`.
 - **`get_verb` also returns the policy** (`:meta` carries none). On 401/403 the answer keeps the
   meta (and source) and says the policy was "not readable"; any other policy failure is a tool
   error.
@@ -1688,8 +1731,8 @@ once an operator needs a character, with a test that the URL layer addresses it 
 ### D26 — blobs: a file root that is checked on the whole path
 
 `put_blob {path, file, content_type}` uploads a file as an object's binary value
-(`PUT /v1/<path>`, raw bytes, exact `Content-Type`); `get_blob {path, file, overwrite?, inline?}`
-saves one (`GET /v1/<path>`) and returns `{bytes, contentType, etag}`. Both need
+(`PUT /act/<path>`, raw bytes, exact `Content-Type`); `get_blob {path, file, overwrite?, inline?}`
+saves one (`GET /act/<path>`) and returns `{bytes, contentType, etag}`. Both need
 `RESTACT_MCP_FILE_ROOT` and the host's `binary-values` (listed only then, and checked against a
 discovery fetch at call time); `put_blob` also needs `RESTACT_MCP_ALLOW_DATA_WRITES`. Neither takes
 `if_match`.
@@ -1746,16 +1789,16 @@ spelling the caller never checked. `cli/src/host.rs` re-runs it, so a call site 
 wire. This is a recorded narrowing like D24's.
 
 **Black box.** The reference host advertises `binary-values` unconditionally (ADR-0053), so the
-"not advertised" direction is unit-tested against a mock host only; `scripts/m9-blobs.sh` covers the
+"not advertised" direction is unit-tested against a mock host only; `cli/scripts/mcp/m7-data-blobs.sh` covers the
 rest against the real host.
 
 ### D27 — registrations and operations: named collections, the registration token
 
-Five tools: `create_schedule {target, intervalSeconds}` (`POST /v1/schedules`),
-`create_subscription {topic, target, event?}` (`POST /v1/subscriptions`), `list_registrations`
-(`GET /v1/schedules` and/or `/v1/subscriptions`, returning `{schedules?, subscriptions?}`),
-`delete_registration {id, kind}` (`DELETE /v1/{schedules|subscriptions}/<id>`) and
-`get_operation {id}` (`GET /operations/<id>`). The three writes need
+Five tools: `create_schedule {target, intervalSeconds}` (`POST /act/schedules`),
+`create_subscription {topic, target, event?}` (`POST /act/subscriptions`), `list_registrations`
+(`GET /act/schedules` and/or `/act/subscriptions`, returning `{schedules?, subscriptions?}`),
+`delete_registration {id, kind}` (`DELETE /act/{schedules|subscriptions}/<id>`) and
+`get_operation {name}` (`GET /operations/<id>`, `name` being exactly `operations/<id>`). The three writes need
 `RESTACT_MCP_ALLOW_REGISTRATIONS` (an `invalid_params` at call time without it); the two reads need
 only the host feature. Bodies live in `registrations.rs`; `cli/src/host.rs`'s `registry_request` is the one
 transport call, and every path is a fixed prefix plus a checked piece, so a refusal sends nothing
@@ -1776,7 +1819,7 @@ a host quirk. The schema lists both `id` and `kind` as required (and `kind` is a
 wrong collection is the host's own tool error. The token that gates the call follows `kind`.
 
 **Checks.** `target` is a plain action route (`<object>:<verb>`, no facet, no climb, no query)
-through the same checker `invoke_verb` uses; `topic` is a plain object path through `data_path`
+through the same checker `call_action` uses; `topic` is a plain object path through `data_path`
 (`@host/checkpoint` is allowed); `intervalSeconds` is a positive whole number (the host enforces its
 own floor); `event` is omitted when absent and refused when present but empty or not a string. An
 `id` is one segment of letters, digits and `-_.~`. A host 4xx/5xx is a tool error carrying the
@@ -1784,7 +1827,7 @@ problem (`status` included), never a protocol error.
 
 ### D28 — provenance reads, delegation stamps and the bound refusal (ADR-0109, M10)
 
-`get_provenance {path}` issues `GET /v1/<path>?meta=provenance` and returns the host's
+`get_provenance {path}` issues `GET /act/<path>?meta=provenance` and returns the host's
 `{created, updated}` body verbatim (each `{subject, at}`; either stamp also carries `actor` when a
 delegated session wrote it). It is a READ tool: no flag, no write gate. It is listed when some host advertises
 `object-provenance` (the host always does; the tool is never tied to `delegated-tokens`) and is
@@ -1795,7 +1838,14 @@ feature-gated reads. A caller who may not read the object gets the host's own re
 `$policy` object is the 404 `get_object` gets: the bridge adds nothing, so existence is never
 revealed.
 
-`get_verb` and `verb_history` pass the host's `boundVia` (descriptor) and `deployedVia` (per history
+`get_access {path}` (ADR-0201) issues `GET /act/<path>?meta=access` and returns the host's `{read, write, delete, manage}` body
+verbatim (unknown members pass through). It is a READ tool with no flag, listed when some host advertises
+`object-access-read` and re-checked against a fresh discovery at call time, where the refusal names the token and
+sends nothing. The path, the refusals and the 404/403/503 mapping are `get_provenance`'s, in the same
+`verb_admin.rs` arm shape. The answer is advisory: a declared member's ACL, a precondition, a quota or an accessor
+verb can still refuse the call it allows. A GET, so the foreign-actions rule (D34) does not apply.
+
+`get_verb` and `verb_history` pass the host's `boundVia` (a top-level member of `meta`) and `deployedVia` (per history
 entry) through verbatim; the bridge neither reads nor reshapes them. Only the tool descriptions
 changed, so a model knows to look for them.
 
@@ -1830,7 +1880,7 @@ MCP schema.
   schema positions (same keyword table as the host), so `const`/`enum`/`default` data is untouched.
 - **Dispatch.** `CatalogEntry.wrapped_input` marks a wrapped tool. The body is `arguments.input`
   (after `__path` is removed); a missing `input`, or any other key, is `invalid_params` naming it.
-  Arguments are never dropped silently. The generic `invoke_verb` tools are unchanged.
+  Arguments are never dropped silently. The generic `call_function` and `call_action` tools are unchanged.
 - **Output.** An object-rooted `outputSchema` becomes the tool's `outputSchema`; any other declared
   one gives none (wrapping would change the result shape clients read). An HTTP verb is the exception:
   its declared output becomes the schema of the `body` member of the result envelope (D32).
@@ -1861,12 +1911,13 @@ redirect, because a verb can choose a `3xx` and its `Location`, and following wo
 bearer and, on 307/308, the body. The other keeps the https-to-http refusal and the hop cap for
 a discovery request that carries no bearer. A discovery request that does carry one, the route
 probe and the caller's OpenAPI fetch use the no-redirect client; a discovery `3xx` is then a
-failure naming the status and `Location`, with the "configure the https URL" advice when an
+failure naming the status and the target, without userinfo, query or fragment, with the "configure the https URL" advice when an
 `http` target points at `https`. A `302`/`303` from
-`invoke_verb` or a verb tool of a plain verb renders as a success (`structuredContent` `{status, location,
-contentType}`, one `HTTP <status>` line, a `get_object` hint for a same-origin `/v1/` target, no
-`resource_link`); any other `3xx` is a tool error naming status and `Location`. The hint is
-given only for a `Location` on the host's own origin under `<base path>/v1/` that `get_object`
+`call_function`, `call_action` or a verb tool of a plain verb renders as a success (`structuredContent` `{status, location,
+contentType}`, one `HTTP <status>` line, a `get_object` hint for a same-origin `/act/` target, no
+`resource_link`); any other `3xx` is a tool error naming the status and the target, without userinfo, query or
+fragment. The hint is
+given only for a `Location` on the host's own origin under `<base path>/act/` that `get_object`
 accepts.
 
 An HTTP verb's redirect is the envelope of D32 instead. A plain verb's tool keeps the object
@@ -1876,7 +1927,7 @@ An HTTP verb's redirect is the envelope of D32 instead. A plain verb's tool keep
 
 A successful verb or object body is returned byte-exact by its Content-Type, the rule the host's own
 `/mcp` facet applies (ADR-0153), shared by every call site that returns a host body: a discovered verb's
-tool, `invoke_verb`, `get_object` (`_meta.etag` kept) and `resources/read` (`tools::body_result`,
+tool, `call_function`, `call_action`, `get_object` (`_meta.etag` kept) and `resources/read` (`tools::body_result`,
 `resources::body_to_read_result`). Let the essence be the media type before `;`, lowercased.
 
 - JSON (`application/json`, `*+json`) that parses with no repeated member name at any depth (ADR-0153 D1):
@@ -1893,7 +1944,10 @@ tool, `invoke_verb`, `get_object` (`_meta.etag` kept) and `resources/read` (`too
   (`application/json` for JSON whose type was absent or octet-stream), and anything else as blob contents.
 
 No `{"$raw":...}` wrapper appears in a success result. Problem bodies, and the admin, registration and forge
-tools that read the host's own JSON endpoints, are unchanged.
+tools that read the host's own JSON endpoints, keep their shapes. A `2xx` from one of those endpoints
+(the object listing behind `list_objects` and `resources/list` included) whose body is not JSON is an
+error naming the method, path and content type; a write whose answer is not needed may answer an empty
+body.
 
 ### D32 — HTTP verbs: the result envelope, whose error it is, deploy parameters (ADR-0161 Channel reach)
 
@@ -1908,10 +1962,10 @@ renders it differently from a plain verb, which keeps D8 and D31 unchanged.
   body, are `{status: N}` and succeed.
 - **Text.** The first block reads "the verb answered NNN", then "; Location: <value>", marked
   "(cross-origin; not followed)" when the `Location` is on another origin, then the body as D31 renders
-  it. A same-origin `/v1/` `Location` adds the `get_object` hint of D30. The status, `Location` and
+  it. A same-origin `/act/` `Location` adds the `get_object` hint of D30. The status, `Location` and
   content type also ride in `_meta["restact/http-response"]` for apps, never as the only carrier.
 - **Redirects.** A `302` from a function and a `303` from an action, when the verb's `redirects` grants
-  them, are successes and never followed. Any other `3xx` is a tool error naming the status and `Location`, as D30 describes for a plain verb.
+  them, are successes and never followed. Any other `3xx` is a tool error naming the status and the stripped target, as D30 describes for a plain verb.
 - **Whose error it is.** An answer opens "the verb answered NNN" and is an error carrying the same
   envelope only when the entry has `httpVerb`, the status is one of 400, 403, 404, 409, 410, 415 or 422,
   and the content type is in `httpVerb.produces`. Anything else keeps the host's "HTTP NNN" problem: a
@@ -1920,18 +1974,22 @@ renders it differently from a plain verb, which keeps D8 and D31 unchanged.
 - **Declared object output.** ADR-0137 D8's rule holds for `body`: a declared object output and a body
   that is not an object is a tool error. It keeps the envelope's `status` and `Location` (the verb
   answered, and may have written) and leaves out `body`, so the result still validates.
-- **Error bodies.** The host's error body is read up to 64 KiB; a longer one is cut and the result says
+- **Error bodies.** The verb's error body is read up to 64 KiB; a longer one is cut and the result says
   so (`(truncated at 64 KiB)`, `_meta["restact/http-response"].truncated`).
-- **`deploy_verb`.** `http`, `request_headers`, `http_produces` and `redirects` are sent to
-  `POST /v1/modules` as the host names them, and refused with a message naming `verb-http-handler`, with
+- **`deploy_verb`.** `http`, `request_headers`, `http_produces`, `redirects` and `request_query` are sent to
+  `POST /act/modules` as the host names them, and refused with a message naming `verb-http-handler`, with
   nothing sent, when the host does not advertise it. They count as options (D23). An options redeploy
-  carries all four over from the descriptor's `httpVerb`; a named argument overrides its own, an empty
+  carries all five over from the descriptor's `httpVerb`; a named argument overrides its own, an empty
   list clears one, and `http: false` is the only way to drop the declaration and sends none of the
-  four. `runs_as` takes `owner` or `caller`, behind `RESTACT_MCP_ALLOW_VERB_ADMIN`; `llm` stays `deny`
-  only. The host's `warnings` array and `Restact-Warning` members and the bridge's own warnings are
+  five. `runs_as` takes `owner` or `caller`, behind `RESTACT_MCP_ALLOW_VERB_ADMIN`. The host's `warnings` array and `Restact-Warning` members and the bridge's own warnings are
   merged (strings only, one line each, bounded), as text blocks and in `structuredContent.warnings`.
   A redeploy sends only the part of `httpVerb.produces` after the verb's own `produces` type, which
   discovery lists first.
+- **`__query` (ADR-0207).** An HTTP verb's tool on a host advertising `verb-http-query` takes a reserved `__query` object argument, and
+  `call_function` and `call_action` a `query` object; all become the call's query pairs, checked against `httpVerb.requestQuery` when discovery lists the
+  route and left to the host for an unlisted one (only `access_token`, `input` and `_` names are refused locally). `__query` is checked against the
+  verb's declaration on every verb tool (a plain verb's tool refuses it; a `*`-only verb's takes it), except that a verb whose own input schema names `__query` and whose tool offers none
+  keeps it as its own input, in the body, with a listing warning.
 - **Header ceiling.** A tool whose declared request-header names are not all within the host's
   `service.httpVerbs.requestHeaders` is listed with "always 501 on this host" in its description. A host
   that advertises no ceiling gets no annotation.
@@ -1942,10 +2000,10 @@ A verb whose discovery entry carries `httpVerb.verify` (the scheme only; the sec
 appears) is called by a sender that signs its requests, never by a tool call, so the bridge treats
 discovery as the one source for "gated" and keeps no list of its own.
 
-- **No tool, no recipe.** The verb is left out of `tools/list` and the catalog. `invoke_verb` refuses
+- **No tool, no recipe.** The verb is left out of `tools/list` and the catalog. `call_function` and `call_action` refuse
   it as a tool error containing "signed deliveries only", before any request to the route.
   `get_verb` and the deploy result carry `reachable: "signed deliveries only"` in `structuredContent`
-  and the text, and the deploy text gives no `invoke_verb` recipe or tool name; its `structuredContent`
+  and the text, and the deploy text gives no `call_function` or `call_action` recipe or tool name; its `structuredContent`
   has no `tool` either (the exception to D9). A deploy decides from the host's answer (the `http.verify`
   of the `201` body), and from what was asked only when the body carries no `http`. A code or options
   redeploy of a gated verb reports it the same way; a deploy that clears the gate does not. Every
@@ -1990,3 +2048,45 @@ fresh server, so the state is one `Arc` shared by every server of the process: a
 reaches the stream another POST holds open. The notification carries no data, so sharing it across
 callers discloses only the timing of a tool-list change, which discovery already exposes; each
 client re-lists under its own bearer.
+
+### D35 — a configured write scope: `RESTACT_MCP_WRITE_SCOPE` (ADR-0203, ADR-0187, ADR-0190)
+
+**Decision.** An operator can bound every write the model makes through the bridge, even through a verb another principal owns and
+the caller may invoke. The variable is the wire value of the `Restact-Write-Scope` field (`none`, or 1 to 16 quoted object paths),
+parsed at startup by the client core's `parse_write_scope_wire`, which reuses the `restact call --write-scope` member rules. Any error exits 2
+naming the variable. The bridge sends one canonical form (members joined by `, `).
+
+- **One table.** `cli/src/mcp/write_scope.rs` classes each built-in tool `Send`, `Plain`, `Refuse` or `Local`, and the resource methods (`resources/list` is `Plain`; a read is `Send` unless the normalised, decoded route is provably `<obj>:<verb>/<property>`), which the handlers read from the table. A resource uri with a dot segment, backslash, control character or bad escape is refused up front, with or without the variable. In multi-host mode `resources/list` leaves out a host without the feature, while a read addressed to it is refused; a discovered verb's tool is `Send`.
+  A test fails for a reserved tool name with no class. The host takes the field only on `/act` object and invocation routes and answers
+  `400` elsewhere (ADR-0187), which is why a safe read elsewhere goes without it and an unsafe request there is refused.
+- **Two guards.** `BridgeServer::with_write_scope` sets the scope as the default of every `HostClient`; the client core then refuses, before
+  sending, a request that carries no scope and is not marked a plain read, and a plain read that is not a `GET` or `HEAD`. A `Refuse` tool is
+  stopped by the call-time gate before any request, and a class mistake cannot put an unbounded write on the wire.
+- **Fail closed on a host without the feature.** The gate reads fresh discovery and refuses every call (but `host_features`) addressed
+  to a host that lacks `invocation-write-scope`, naming the variable and the feature.
+- **Composition with ADR-0190.** The narrower wins: a call ADR-0190 sends with `none` stays `none`, one it refuses stays refused, a configured
+  `none` is `none` everywhere, and an object write that ADR-0190 bounds to its own path goes with that path when it lies inside a configured
+  member and with the configured scope when it does not.
+- **Echo.** The warning of D34 compares the echo with whatever scope the call sent, as parsed scopes with paths compared exactly, and every `Send` result (data, blob and `?meta` tools, scoped resource reads) carries it, not only an invocation. The D34 note on a `403` is added only when ADR-0190 alone chose `none`.
+- **What outlives a request.** The scope binds one call tree. A respond-async call keeps its scope (D7); a schedule, a subscription or a hook does
+  not (D11), so those requests are `Refuse` rather than sent and trusted. The reason that holds for every `Refuse` tool is that the host takes no scope on the route and would change state outside it; the schedule and hook consequences are named only on the tools they are true of.
+
+### D34 — another principal's stateful actions: `RESTACT_MCP_FOREIGN_ACTIONS` (ADR-0190, restactd#1844)
+
+**Decision.** The bridge runs a caller's own actions as they are and gates every other stateful action. `RESTACT_MCP_FOREIGN_ACTIONS`
+is `refuse`, `read-only` (the default) or `allow`, parsed strictly; an error names the variable, never the value. It lives in
+`cli/src/mcp/foreign.rs`, and the two layers are D22's: `tools/list` hides or marks (advisory), and the call-time check decides
+from the discovery fetched for that call with the call's own bearer.
+
+- **Gated** are actions with a bearer that are stateful (an interface outside `host`, `identity`, `request`, `response`, or no
+  `capabilities`) and not provably the caller's. Functions, inert actions and anonymous calls are never gated.
+- **Provably the caller's** is the discovery entry's `ownedByCaller` being JSON `true` (feature `verb-owned-by-caller`) and the
+  action not composing. No marker (or an unadvertised token), a percent-encoded route, a route with an empty object segment, a duplicate or tied entry, or no entry at all is foreign.
+- **`refuse`** refuses the call and hides the tool. **`read-only`** sends the call with `Restact-Write-Scope: none` when the host
+  advertises `invocation-write-scope`, listing the tool with a note; without the token it refuses and hides. A foreign
+  `runs_as=owner` action is refused locally. On a host with the token `put_object` and `delete_object` are always scoped to their own
+  target path and the paths under it (a data request names no verb); without it they are refused only when a listed foreign
+  accessor resolves, and under `refuse` a listed foreign accessor is refused even then. Registrations of a foreign target are refused.
+- The write-scope echo is checked: a missing echo adds a warning, a 403 under a scope adds a note.
+- The marker names are the draft's (restact/restact#241) and are two constants. The shadow race and an inherited
+  verb's false positive wait for the host's pin (#390); an inherited accessor with no token is not refused.

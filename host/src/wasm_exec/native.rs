@@ -3,7 +3,7 @@
 //!
 //! It wraps a [`HostState`] and exposes the SAME object / compose / event / identity
 //! behavior the wasm capability host impls provide — by delegating to them, or for the writes to the same
-//! inner write they call (a native frame has no wall to trap at) — so a native verb is capability-confined, ACL-gated, attenuated, and billed exactly
+//! inner write they call (past its wall a native handler is refused with a `timeout` value, never trapped) — so a native verb is capability-confined, ACL-gated, attenuated, and billed exactly
 //! like a wasm verb (there is ONE implementation of each behavior). It additionally
 //! exposes the ordered `query` primitive (the platform's queryable surface for
 //! composing verbs, e.g. `feed:candidates`).
@@ -16,6 +16,7 @@
 use super::rest_act::plugin::event::Host as _EventHost;
 use super::rest_act::plugin::object::Host as _ObjectHost;
 use super::*;
+use crate::registry::VerbSchemas;
 
 /// What [`NativeCtx::subject`] reads on this host (ADR-0173 D1): the same two forms the `identity`
 /// interface reports to a guest as `subject-kind`. Defined here because the bindgen enum cannot carry docs.
@@ -43,6 +44,42 @@ impl NativeCtx {
         Self { inner, input, keyless_fault: std::sync::atomic::AtomicBool::new(false) }
     }
 
+    /// The frame's wall, for the at-return verdict.
+    pub(super) fn wall(&self) -> &WallGuard {
+        &self.inner.wall
+    }
+
+    /// Run one write-shaped host call the way a guest import does: the ancestor-creation probe is bounded by the
+    /// frame's wall, and a timeout the probe raises counts as a refusal so the frame ends as a timeout. The
+    /// thread's probe flag never outlives the call, so it cannot trap an unrelated import later.
+    fn probed<T>(
+        &mut self,
+        f: impl FnOnce(&mut HostState) -> Result<T, InvocationError>,
+    ) -> Result<T, InvocationError> {
+        let _probe = write_probe_scope(self.inner.wall.deadline);
+        let r = f(&mut self.inner);
+        if PROBE_TIMED_OUT.with(|c| c.replace(false)) && matches!(&r, Err(e) if e.code == "timeout") {
+            self.inner.wall.refused.store(true, Ordering::Release);
+        }
+        r
+    }
+
+    /// The handler-facing error for a trap an import wrapper raised: a refusal for starting past the wall is a
+    /// `timeout` (and latches the frame's refusal), anything else is `internal`.
+    fn trap_ie(&self, e: wasmtime::Error) -> InvocationError {
+        if matches!(e.downcast_ref::<StoreFaultTrap>(), Some(StoreFaultTrap(InvokeError::Timeout))) {
+            self.inner.wall.refused.store(true, Ordering::Release);
+        }
+        if self.inner.wall.refused() {
+            return ie("timeout", "the verb's wall-clock limit passed before this call started".into());
+        }
+        ie("internal", e.to_string())
+    }
+
+    pub(super) fn failed_children(&mut self) -> &mut crate::failure::ChildFailures {
+        &mut self.inner.failed_children
+    }
+
     pub(super) fn keyless_fault(&self) -> bool {
         self.keyless_fault.load(std::sync::atomic::Ordering::Acquire)
     }
@@ -60,6 +97,18 @@ impl NativeCtx {
             return Err(ie("internal", KEYLESS_MESSAGE.into()));
         }
         Ok(())
+    }
+
+    /// The write scope this frame's call tree runs under (ADR-0187).
+    #[cfg(test)]
+    pub(crate) fn tree_write_scope(&self) -> Option<&Arc<crate::write_scope::TreeWriteScope>> {
+        self.inner.write_scope.as_ref()
+    }
+
+    /// The real subject this frame runs as.
+    #[cfg(test)]
+    pub(crate) fn frame_subject(&self) -> Option<String> {
+        self.inner.principal.subject.clone()
     }
 
     /// The per-invocation object-data buffer (merged into the store on success).
@@ -90,7 +139,7 @@ impl NativeCtx {
     /// Write a string to a declared property of the bound object `this` (`object.set`).
     pub fn set(&mut self, name: &str, value: &str) -> Result<(), InvocationError> {
         self.effects_open()?;
-        self.inner.set_value(name.to_string(), serde_json::Value::String(value.to_string()), false)
+        self.probed(|s| s.set_value(name.to_string(), serde_json::Value::String(value.to_string()), false))
     }
     /// Read a property of ANOTHER object by path (`object.get-at`), ACL-gated.
     /// A store fault is `unavailable`, never `None` (which is absent or not readable).
@@ -109,31 +158,52 @@ impl NativeCtx {
     /// [`Self::set`] of any JSON value but `null`; the number rule applies (`invalid-input`).
     pub fn set_value(&mut self, name: &str, value: &serde_json::Value) -> Result<(), InvocationError> {
         self.effects_open()?;
-        let v = crate::canonical_json::normalize_value(value.clone()).map_err(|e| ie("invalid-input", e.to_string()))?;
-        self.inner.set_value(name.to_string(), v, false)
+        let v =
+            crate::canonical_json::normalize_value(value.clone()).map_err(|e| ie("invalid-input", e.to_string()))?;
+        self.probed(|s| s.set_value(name.to_string(), v, false))
     }
     /// [`Self::get_at`] with the stored JSON type.
     pub fn get_value_at(&mut self, path: &str, name: &str) -> Result<Option<serde_json::Value>, InvocationError> {
-        self.inner
-            .get_at_value(path.to_string(), name.to_string())
-            .map_err(crate::wasm_exec::invoke_error_to_ie)
+        self.inner.get_at_value(path.to_string(), name.to_string()).map_err(crate::wasm_exec::invoke_error_to_ie)
     }
     /// [`Self::set_at`] of any JSON value but `null`; the number rule applies (`invalid-input`).
     pub fn set_value_at(&mut self, path: &str, name: &str, value: &serde_json::Value) -> Result<(), InvocationError> {
         self.effects_open()?;
-        let v = crate::canonical_json::normalize_value(value.clone()).map_err(|e| ie("invalid-input", e.to_string()))?;
-        self.inner.set_at_value(path.to_string(), name.to_string(), v, false)
+        let v =
+            crate::canonical_json::normalize_value(value.clone()).map_err(|e| ie("invalid-input", e.to_string()))?;
+        self.probed(|s| s.set_at_value(path.to_string(), name.to_string(), v, false))
     }
 
     /// Remove a property of the bound object `this` (`object.remove`).
     pub fn remove(&mut self, name: &str) -> Result<(), InvocationError> {
         self.effects_open()?;
-        _ObjectHost::remove(&mut self.inner, name.to_string())
+        self.probed(|s| _ObjectHost::remove(s, name.to_string()))
     }
     /// Remove a property of ANOTHER object by path (`object.remove-at`), ACL-gated.
     pub fn remove_at(&mut self, path: &str, name: &str) -> Result<(), InvocationError> {
         self.effects_open()?;
-        _ObjectHost::remove_at(&mut self.inner, path.to_string(), name.to_string())
+        _ObjectHost::remove_at(&mut self.inner, path.to_string(), name.to_string()).map_err(|e| self.trap_ie(e))?
+    }
+
+    /// Delete the bound object `this` (`object.delete`).
+    pub fn delete(&mut self) -> Result<(), InvocationError> {
+        self.effects_open()?;
+        self.probed(|s| s.delete_value())
+    }
+    /// Delete ANOTHER object by path (`object.delete-at`), ACL-gated.
+    pub fn delete_at(&mut self, path: &str) -> Result<(), InvocationError> {
+        self.effects_open()?;
+        self.probed(|s| s.delete_at_value(super::strip_leading_slash(path.to_string())))
+    }
+    /// Remove the binary value of the bound object `this` (`object.remove-bytes`).
+    pub fn remove_bytes(&mut self) -> Result<(), InvocationError> {
+        self.effects_open()?;
+        self.probed(|s| s.remove_bytes_value(None))
+    }
+    /// Remove the binary value of ANOTHER object by path (`object.remove-bytes-at`), ACL-gated.
+    pub fn remove_bytes_at(&mut self, path: &str) -> Result<(), InvocationError> {
+        self.effects_open()?;
+        self.probed(|s| s.remove_bytes_value(Some(super::strip_leading_slash(path.to_string()))))
     }
 
     // ---- compose (ADR-0009/0022) -----------------------------------------------
@@ -142,7 +212,10 @@ impl NativeCtx {
     /// attenuated, budgeted, cycle/fan-out-bounded — through the same `invoke_core`.
     pub fn compose(&mut self, verb: &str, input: Vec<u8>) -> Result<Vec<u8>, InvocationError> {
         self.effects_open()?;
-        self.inner.compose_invoke_inner(verb.to_string(), input)
+        // The child runs its own probe scopes; only this frame's own refusal can leave the flag set.
+        let r = self.inner.compose_invoke_inner(verb.to_string(), input);
+        PROBE_TIMED_OUT.with(|c| c.set(false));
+        r
     }
 
     // ---- event publish (ADR-0039) ----------------------------------------------
@@ -151,12 +224,8 @@ impl NativeCtx {
     pub fn publish(&mut self, topic: &str, name: &str, data: &str) -> Result<(), InvocationError> {
         self.effects_open()?;
         // ADR-0120 D2 (also enforced inside `_EventHost::publish`).
-        _EventHost::publish(
-            &mut self.inner,
-            topic.to_string(),
-            name.to_string(),
-            data.to_string(),
-        )
+        _EventHost::publish(&mut self.inner, topic.to_string(), name.to_string(), data.to_string())
+            .map_err(|e| self.trap_ie(e))?
     }
 
     // ---- identity (ADR-0027, ADR-0173 D9), ambient ------------------------------
@@ -220,14 +289,14 @@ impl NativeCtx {
         // The same consent rule as the Wasm import (ADR-0181), decided before any store access.
         self.inner.subject_consent()?;
         let (v, check_only) = self.inner.subject_write();
-        self.inner.set_value(name.to_string(), v, check_only)
+        self.probed(|s| s.set_value(name.to_string(), v, check_only))
     }
     /// [`Self::set_subject`] on ANOTHER object by path (`object.set-subject-at`), ACL-gated.
     pub fn set_subject_at(&mut self, path: &str, name: &str) -> Result<(), InvocationError> {
         self.effects_open()?;
         self.inner.subject_consent()?;
         let (v, check_only) = self.inner.subject_write();
-        self.inner.set_at_value(path.to_string(), name.to_string(), v, check_only)
+        self.probed(|s| s.set_at_value(path.to_string(), name.to_string(), v, check_only))
     }
 
     // ---- the real identity (ADR-0173 D9) -----------------------------------------
@@ -302,7 +371,8 @@ impl NativeCtx {
     /// an uploaded `timeline:list` composes). Returns each readable object + an opaque,
     /// SEALED continuation token when more remain (ADR-0071 amendment); pass it back as
     /// `cursor` unchanged. A cursor this host did not issue for this exact query and caller
-    /// is `InvocationError { code: "invalid-input" }`.
+    /// is `InvocationError { code: "invalid-input" }`. So is a prefix the object listing refuses (a non-empty
+    /// one without the trailing `/`, or one that cannot begin an object path); it reads nothing.
     #[allow(clippy::too_many_arguments)]
     pub fn query(
         &self,
@@ -336,58 +406,125 @@ impl NativeCtx {
     /// the bytes (verb output is already binary). `None` if absent / not binary /
     /// read-denied; a store fault is `unavailable` and a dangling or corrupt blob `internal`.
     pub fn get_bytes(&self, path: &str) -> Result<Option<(String, Vec<u8>)>, InvocationError> {
-        self.inner
-            .ctx
-            .object_get_blob_checked(path, &self.inner.principal)
-            .map_err(crate::wasm_exec::invoke_error_to_ie)
+        let path = super::strip_leading_slash(path.to_string());
+        // Through the frame's view: a path it deleted reads as absent, and a value it removed or staged as it stands.
+        self.inner.read_blob(&path).map_err(|e| match e.downcast::<StoreFaultTrap>() {
+            Ok(StoreFaultTrap(fault)) => crate::wasm_exec::invoke_error_to_ie(fault),
+            Err(e) => self.trap_ie(e),
+        })
     }
 
     // ---- async I/O bridge (ADR-0052) -------------------------------------------
 
     /// Drive an `async` future to completion from inside the (synchronous) native verb
     /// — e.g. an outbound HTTP call for ActivityPub federation delivery, or a signed
-    /// fetch of a remote actor's key. Spins a temporary current-thread runtime, so it
-    /// works both in-process (on the blocking pool) and inside an isolation worker
-    /// (a plain thread with no ambient runtime). `None` if a runtime cannot be created
-    /// (resource exhaustion), if the thread already has an entered runtime (see the
-    /// invariant below), or once the frame has met a keyless fault. The call BLOCKS the
-    /// thread for the future's duration — bounded by the request/wall-clock budget; for large fan-outs use the
-    /// schedule/async-operation path rather than blocking one request. (Untrusted
-    /// *uploaded* verbs reach the outside through ADR-0051's broker, not this.)
+    /// fetch of a remote actor's key. In-process the future runs on the host's own
+    /// runtime (the verb is on the blocking pool); in an isolation worker, a plain thread
+    /// with no runtime, on a temporary current-thread one. `None` if a runtime cannot be
+    /// created (resource exhaustion), if called from an async context,
+    /// once the frame has met a keyless fault, or once the frame's wall has passed (the future is
+    /// then dropped unpolled and the refusal latches, so the frame ends as a timeout). The call BLOCKS the
+    /// thread for the future's duration and is cut at the frame's wall: a future still running then is dropped,
+    /// `None` is returned and the frame ends as a timeout. For large fan-outs use the schedule/async-operation
+    /// path rather than blocking one request. (Untrusted *uploaded* verbs reach the outside through ADR-0051's
+    /// broker, not this.)
     ///
-    /// INVARIANT: must run on a thread with **no entered tokio runtime** — building a
-    /// runtime from inside one panics. Native verbs satisfy this because invocation is
-    /// always dispatched off-reactor (in-process via `spawn_blocking`; the isolation
-    /// worker on a plain OS thread) — the same discipline wasmtime-wasi's sync shims
-    /// require. Do not call native verbs inline from an async task.
+    /// In-process, tasks the future spawns run on the host runtime and are not cancelled when `block_on` returns.
+    ///
+    /// INVARIANT: never call a native verb inline from an async task; invocation is
+    /// dispatched off-reactor (in-process via the host's blocking hops, the isolation
+    /// worker on a plain OS thread), the same discipline wasmtime-wasi's sync shims require.
     pub fn block_on<F: std::future::Future>(&self, fut: F) -> Option<F::Output> {
         // After a keyless fault the future is dropped unrun (`None`), like the writers' refusal.
         if self.keyless_fault() {
             return None;
         }
-        run_off_reactor(fut)
+        // A call started after the wall takes no effect, as for the writers; one still running at the wall is cut.
+        let wall = &self.inner.wall;
+        if wall.expired() {
+            wall.refused.store(true, Ordering::Release);
+            return None;
+        }
+        let Some(deadline) = wall.deadline else { return run_off_reactor(fut) };
+        // The timer needs the runtime `run_off_reactor` drives the future on, so the bound goes inside the future.
+        let out = run_off_reactor(async move {
+            tokio::time::timeout_at(tokio::time::Instant::from_std(deadline), fut).await.ok()
+        })?;
+        if out.is_none() {
+            wall.refused.store(true, Ordering::Release);
+        }
+        out
     }
 }
 
-/// Drive `fut` to completion on a temporary current-thread runtime. Returns `None` if a
-/// runtime cannot be created OR if called from a thread that **already has an entered
-/// tokio runtime** (building one inside another panics) — so the invariant is enforced,
-/// not merely documented: a misuse degrades to `None` instead of crashing the process.
-/// Native verbs always run off-reactor (`spawn_blocking` / the isolation worker), so the
-/// guard never fires in correct use.
-pub(crate) fn run_off_reactor<F: std::future::Future>(fut: F) -> Option<F::Output> {
-    if tokio::runtime::Handle::try_current().is_ok() {
-        tracing::error!(
-            target: crate::telemetry::facade::TARGET_WASM,
-            "restact: NativeCtx::block_on called from an async context; refusing (would panic)"
-        );
-        return None;
+thread_local! {
+    // True while this thread runs a closure the host handed to `spawn_blocking`. Tokio sets the runtime handle
+    // on a blocking-pool thread and on a worker thread alike and has no public "is this thread inside the
+    // executor" check, so the host marks the one case it can prove.
+    static ON_BLOCKING_POOL: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Restores the previous marker value on drop, so a panic cannot leave a pooled thread marked.
+struct PoolMark(bool);
+
+impl PoolMark {
+    fn set(on: bool) -> Self {
+        Self(ON_BLOCKING_POOL.with(|c| c.replace(on)))
     }
-    tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .ok()
-        .map(|rt| rt.block_on(fut))
+}
+
+impl Drop for PoolMark {
+    fn drop(&mut self) {
+        ON_BLOCKING_POOL.with(|c| c.set(self.0));
+    }
+}
+
+/// Run `f`, a closure the host passes to `spawn_blocking`, with the thread marked as a blocking-pool thread so a
+/// native's [`NativeCtx::block_on`] may drive its future on the runtime. Every host hop that can reach a native
+/// verb goes through this; a hop that skips it makes the native's `block_on` answer `None`.
+pub(crate) fn on_blocking_pool<R>(f: impl FnOnce() -> R) -> R {
+    let _mark = PoolMark::set(true);
+    f()
+}
+
+/// Drive `fut` to completion off the reactor.
+/// - A thread with no tokio runtime (the isolation worker) uses a temporary current-thread runtime.
+/// - A marked blocking-pool thread (see [`on_blocking_pool`]) runs it on the host's runtime, so its timers and
+///   IO are the ones the rest of the host uses. The marker is cleared while the future runs, so a native
+///   reached from inside it is refused rather than nesting a runtime. `block_in_place` lets this work when
+///   a route handler already sits in a `Handle::block_on` on that thread; the one case still left to panic is
+///   a current-thread runtime's `block_on` or a `LocalSet` on the thread.
+/// - Any other thread that carries a handle (a runtime worker, a task poll, an unmarked hop) gets `None`:
+///   blocking there would panic or stall the executor, so a misuse degrades instead of crashing the process.
+///
+/// Returns `None` as well if a temporary runtime cannot be created.
+pub(crate) fn run_off_reactor<F: std::future::Future>(fut: F) -> Option<F::Output> {
+    match tokio::runtime::Handle::try_current() {
+        Ok(handle) if ON_BLOCKING_POOL.with(|c| c.get()) => {
+            let _unmarked = PoolMark::set(false);
+            Some(tokio::task::block_in_place(|| handle.block_on(fut)))
+        }
+        Ok(_) => {
+            tracing::error!(
+                target: crate::telemetry::facade::TARGET_WASM,
+                "restact: NativeCtx::block_on called from an async context; refusing (would panic)"
+            );
+            None
+        }
+        Err(_) => tokio::runtime::Builder::new_current_thread().enable_all().build().ok().map(|rt| rt.block_on(fut)),
+    }
+}
+
+/// Whether an upload may define a route that resolution would prefer over a native verb: a deeper pattern, or
+/// one of the same depth with a literal where the native has `{id}` (ADR-0052 sub-decision 2). A write at the
+/// native's own route is refused whatever this says.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Shadow {
+    /// Refuse such a definition with 403 `forbidden`. The default.
+    #[default]
+    Deny,
+    /// Admit it under every other rule; it wins where resolution says it does.
+    Allow,
 }
 
 /// Metadata for registering a native verb — everything a `DeployedVerb` carries except
@@ -428,6 +565,8 @@ pub struct NativeVerbSpec {
     /// The invoker grant (ADR-0084): whether this native verb may read
     /// `identity.invoker()`. Default false (deny-by-default).
     pub invoker_grant: bool,
+    /// Whether an upload may shadow this verb with a more specific definition. Default [`Shadow::Deny`].
+    pub shadow: Shadow,
 }
 
 impl NativeVerbSpec {
@@ -447,60 +586,126 @@ impl NativeVerbSpec {
             data_properties: Vec::new(),
             runs_as_owner: false,
             invoker_grant: false,
+            shadow: Shadow::Deny,
         }
+    }
+
+    /// Set whether an upload may shadow this verb (builder form of the `shadow` field).
+    #[must_use]
+    pub fn shadow(mut self, shadow: Shadow) -> Self {
+        self.shadow = shadow;
+        self
     }
 }
 
 impl WasmtimeExecutor {
-    /// Register a native (host-implemented) verb (ADR-0052) at `route` — a DEFAULT an
-    /// uploaded verb at the same key shadows. The embedding platform exposes its own
+    /// Register a native (host-implemented) verb (ADR-0052) at `route`. No write names its key, and a
+    /// more specific upload is refused unless `spec.shadow` is [`Shadow::Allow`]. The embedding platform exposes its own
     /// functionality this way; the handler runs capability-confined, ACL-gated,
     /// attenuated, and billed exactly like a wasm verb. Generalizes `bootstrap`.
     pub fn register_native_verb(&self, route: &str, spec: NativeVerbSpec, handler: NativeHandler) {
         let (object_path, verb) = split_route(route);
-        // A native has no record write, so its edges take its own kind: the parent and every worker agree
-        // whatever their registries held at registration (ADR-0043).
-        let action_calls = if spec.kind == VerbKind::Action { spec.allowed_calls.clone() } else { Default::default() };
-        let dv = DeployedVerb {
-            http: None,
-            sha256: format!("native:{route}"),
-            kind: spec.kind,
-            limits: spec.limits,
-            imports: spec.imports,
-            allowed_calls: spec.allowed_calls,
-            action_calls,
-            policy: spec.policy,
-            granted_compose: spec.granted_compose,
-            granted_data: spec.granted_data,
-            granted_event: spec.granted_event,
-            granted_llm: spec.granted_llm,
-            source_media_type: "application/x-native".to_string(),
-            source_sha256: None,
-            produces: spec.produces,
-            // ADR-0102: native (host-registered) verbs carry no description —
-            // the ADR's declared-at-deploy surface is `?description=` on
-            // `POST /v1/modules`, which a native verb never goes through.
-            description: None,
-            requires: Vec::new(),
-            schemas: Default::default(),
-            data_properties: spec.data_properties,
-            runs_as_owner: spec.runs_as_owner,
-            invoker_grant: spec.invoker_grant,
-            elevated: None,
-            paused: false,
-            code_fault: None,
-            native: Some(handler),
+        let deny_shadow = spec.shadow == Shadow::Deny;
+        let dv = native_definition(route, spec, handler);
+        self.ctx.registry.insert_native(object_path, verb, dv, deny_shadow);
+    }
+
+    /// Registers the server-provided `seal` at the mount `pattern` and returns the stored definitions it shadows.
+    pub(crate) fn pin_secret_seal(&self, pattern: &str) -> Vec<crate::registry::Shadowed> {
+        // Nobody passes this policy: every list is empty and no credential can name the owner. The verb is
+        // answered at the HTTP edge, so whatever reaches it through the engine is refused (ADR-0087).
+        let policy = crate::policy::Policy {
+            owner: "\u{0}server".to_string(),
+            read: Vec::new(),
+            execute: Vec::new(),
+            write: Vec::new(),
         };
-        self.ctx.registry.insert(object_path, verb, dv);
+        let mut spec = NativeVerbSpec::new(VerbKind::Action, policy);
+        spec.limits.wall_clock_ms = self.request_deadline_ms;
+        let handler: NativeHandler = Arc::new(|_| {
+            Err(ie("forbidden", "the 'seal' verb is called over HTTP by the client that holds the secret".to_string()))
+        });
+        let mut dv = native_definition(&format!("{pattern}:seal"), spec, handler);
+        dv.description = Some("Stores the secret value held at this path; the value is never read back.".to_string());
+        dv.schemas = VerbSchemas {
+            input: Some(Arc::new(serde_json::json!({
+                "type": "object",
+                "properties": { "value": { "type": "string" }, "ifVersion": { "type": "string" } },
+                "required": ["value"],
+                "additionalProperties": false
+            }))),
+            output: Some(Arc::new(serde_json::json!({
+                "type": "object",
+                "properties": { "version": { "type": "string" } },
+                "required": ["version"]
+            }))),
+        };
+        self.ctx.registry.pin_seal(pattern, dv)
+    }
+
+    /// [`pin_secret_seal`](Self::pin_secret_seal) on the configured mount, if any: the one registration the server
+    /// and an isolation worker share.
+    pub(crate) fn pin_configured_secret_seal(&self) -> Vec<crate::registry::Shadowed> {
+        self.ctx.secrets_mount_pattern().map_or_else(Vec::new, |p| self.pin_secret_seal(p))
+    }
+}
+
+fn native_definition(route: &str, spec: NativeVerbSpec, handler: NativeHandler) -> DeployedVerb {
+    // A native has no record write, so its edges take its own kind: the parent and every worker agree
+    // whatever their registries held at registration (ADR-0043).
+    let action_calls = if spec.kind == VerbKind::Action { spec.allowed_calls.clone() } else { Default::default() };
+    DeployedVerb {
+        owner_authored: false,
+        code_writer: crate::registry::CodeWriter::NotOwner,
+        http: None,
+        sha256: format!("native:{route}"),
+        kind: spec.kind,
+        limits: spec.limits,
+        imports: spec.imports,
+        allowed_calls: spec.allowed_calls,
+        action_calls,
+        call_owners: Default::default(),
+        policy: spec.policy,
+        granted_compose: spec.granted_compose,
+        granted_data: spec.granted_data,
+        granted_event: effective_event_grant(spec.kind, spec.granted_event),
+        granted_llm: spec.granted_llm,
+        declared: DeclaredGrants {
+            compose: spec.granted_compose,
+            data: spec.granted_data,
+            event: spec.granted_event,
+            llm: spec.granted_llm,
+            held: Default::default(),
+            settled: true,
+        },
+        source_media_type: super::NATIVE_SOURCE_MEDIA_TYPE.to_string(),
+        source_sha256: None,
+        produces: spec.produces,
+        // ADR-0102: native (host-registered) verbs carry no description —
+        // the ADR's declared-at-deploy surface is `?description=` on
+        // `POST /act/modules`, which a native verb never goes through.
+        description: None,
+        requires: Vec::new(),
+        schemas: Default::default(),
+        data_properties: spec.data_properties.into_iter().map(std::sync::Arc::new).collect(),
+        runs_as_owner: spec.runs_as_owner,
+        invoker_grant: spec.invoker_grant,
+        elevated: None,
+        paused: false,
+        code_fault: None,
+        native: Some(handler),
     }
 }
 
 /// The guest-visible form of a query's page-token fault.
 fn page_token_ie(e: crate::PageTokenError) -> InvocationError {
     match e {
-        crate::PageTokenError::Refused => ie("invalid-input", e.to_string()),
+        crate::PageTokenError::Refused | crate::PageTokenError::PrefixRefused(_) => ie("invalid-input", e.to_string()),
         // Native queries carry no deadline, so this is unreachable; treated as unavailable.
-        crate::PageTokenError::StoreUnavailable | crate::PageTokenError::DeadlinePassed => ie("unavailable", e.to_string()),
+        crate::PageTokenError::StoreUnavailable | crate::PageTokenError::DeadlinePassed => {
+            ie("unavailable", e.to_string())
+        }
+        crate::PageTokenError::ScanBound => ie("unsupported-feature", e.to_string()),
         crate::PageTokenError::SealFailed => ie("internal", e.to_string()),
     }
 }
@@ -515,12 +720,85 @@ mod tests {
         assert_eq!(page_token_ie(Refused).code, "invalid-input");
         assert_eq!(page_token_ie(StoreUnavailable).code, "unavailable");
         assert_eq!(page_token_ie(SealFailed).code, "internal");
+        assert_eq!(page_token_ie(ScanBound).code, "unsupported-feature");
+        assert_eq!(page_token_ie(PrefixRefused("x")).code, "invalid-input");
     }
 
     #[test]
     fn run_off_reactor_runs_on_a_plain_thread() {
         // No ambient runtime → builds a temporary one and drives the future.
         assert_eq!(run_off_reactor(async { 21 + 21 }), Some(42));
+    }
+
+    /// The in-process server runs a native on a `spawn_blocking` thread, where tokio sets the runtime handle:
+    /// there the future must run (restactd#2059), a timer included. The hop is the production one, so dropping
+    /// its mark fails this test.
+    #[test]
+    fn run_off_reactor_runs_on_a_blocking_pool_thread() {
+        let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap();
+        let got = rt.block_on(async {
+            let limiter = std::sync::Arc::new(tokio::sync::Semaphore::new(1));
+            crate::invoke::run_wasm_blocking(&limiter, || {
+                assert!(
+                    tokio::runtime::Handle::try_current().is_ok(),
+                    "fixture premise: a blocking-pool thread carries the handle"
+                );
+                run_off_reactor(async {
+                    tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                    42
+                })
+            })
+            .await
+            .unwrap()
+        });
+        assert_eq!(got, Some(42));
+    }
+
+    /// A route handler's `Handle::block_on` on a marked thread already holds an entered runtime: the native's
+    /// future still runs instead of panicking.
+    #[test]
+    fn run_off_reactor_nests_under_a_handle_block_on_on_a_blocking_pool_thread() {
+        let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap();
+        let got = rt.block_on(async {
+            tokio::task::spawn_blocking(|| {
+                super::on_blocking_pool(|| {
+                    tokio::runtime::Handle::current().block_on(async { run_off_reactor(async { 1 }) })
+                })
+            })
+            .await
+            .unwrap()
+        });
+        assert_eq!(got, Some(1));
+    }
+
+    /// A native reached from the future of another native's `block_on` is refused, not nested.
+    #[test]
+    fn run_off_reactor_refuses_a_nested_call_on_a_blocking_pool_thread() {
+        let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap();
+        let got = rt.block_on(async {
+            tokio::task::spawn_blocking(|| {
+                super::on_blocking_pool(|| run_off_reactor(async { run_off_reactor(async { 1 }) }))
+            })
+            .await
+            .unwrap()
+        });
+        assert_eq!(got, Some(None));
+    }
+
+    /// A runtime WORKER thread must not block: it refuses (`None`) instead of panicking or deadlocking, as the
+    /// guard has always done for an async context.
+    #[test]
+    fn run_off_reactor_refuses_on_a_runtime_worker_thread() {
+        let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap();
+        let joined = rt.block_on(async {
+            tokio::time::timeout(
+                std::time::Duration::from_secs(10),
+                tokio::spawn(async { run_off_reactor(async { 42 }) }),
+            )
+            .await
+            .expect("no deadlock on a worker thread")
+        });
+        assert_eq!(joined.expect("no panic on a worker thread"), None);
     }
 
     #[tokio::test]

@@ -19,7 +19,7 @@ set -u
 export LC_ALL=C
 
 ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
-SDK_LOCKS="sdk/rust/Cargo.lock examples/word-count-sdk/Cargo.lock examples/summarize-sdk/Cargo.lock examples/clock-probe-sdk/Cargo.lock examples/obj-probe-sdk/Cargo.lock examples/bytes-sdk/Cargo.lock examples/http-sdk/Cargo.lock"
+SDK_LOCKS="sdk/rust/Cargo.lock examples/word-count-sdk/Cargo.lock examples/summarize-sdk/Cargo.lock examples/clock-probe-sdk/Cargo.lock examples/obj-probe-wscope-sdk/Cargo.lock examples/obj-probe-sdk/Cargo.lock examples/bytes-sdk/Cargo.lock examples/http-sdk/Cargo.lock"
 # Workspace crates other than members that must carry an exact `=` requirement in
 # [workspace.dependencies] (a publishable lockstep crate pins them).
 REQUIRED_REQS="restact-cwasm"

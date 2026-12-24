@@ -9,12 +9,18 @@ summary: >-
 ---
 # ADR-0158 — Event replay stops at an authorization change (restactd#1278)
 
+Amended by [ADR-0208](0208-verb-side-object-delete.md) (2026-12-20): under process isolation the host's own worker `onDelete` is never dropped: over budget, with a bad read set or in a reply whose events are not allowed, it is recorded with a deny-all read set and one gap, and a gap on a deleted topic reaches only principals the delete's read set admits.
+
+**Amended 2026-12-23 (restactd#2294): a worker's own `onDelete` is not held to the floor at the republish.** D7's republish check applies to every event of a run except the host's own `onDelete` on an addressable object. That event carries the read set computed under the delete lock (ADR-0159 D1), which says who could read the object just before it was removed, so the set alone decides who receives it, as at the delivery gate. The parent still records it with a set that admits no one, and sends one gap, when the set is missing, oversized or undecodable, when the reply is over its lifecycle budget, or when its events are not allowed. Every other event of the run stays held to the floor, its own `onCreate`, `onChange` and verb events included: a worker's `pending` mark replaces whatever mark was stored, so the parent cannot tell the run's own change from another principal's.
+
 Amended by [ADR-0161](0161-http-shaped-verbs-in-the-reference-host.md): its floor applies to an HTTP frame's events, which wait for the commit.
+
+Amended by [ADR-0199](0199-deleting-a-governing-anchor.md): a marked anchor is not deleted while a stored descendant takes its policy from it, so D4's tombstone now covers only an object created below the anchor's path after the delete or in a race with it; and deleting a marked anchor takes owner authority over its `$policy`.
 
 No gap carries `missed`: not a live lag gap, the PostgreSQL trim gap or the open-time replay gap, on any backend, for the same reason. Accepted 2026-11-18 by Chris Byrd; see ADR-0169 "A lag gap carries no count". Wherever this ADR describes a counted replay gap, read it as count-less.
 
 Accepted 2026-11-10 by Chris Byrd, with Q1 (`prop:` matchers move the floor, D11) and Q2 (tombstones, D4) decided as recommended. On 2026-11-10 he also accepted two amendments: a mark of another epoch withholds every event retained from before the boot, up to `boot_seq` (D2), and the per-path sweep rule (D4). On 2026-11-11 he accepted a third: the isolation republish dates a run by a sequence value reserved at its dispatch on both backends, and a run's own `pending` commit holds back its events like any other change during the run (D7, D10). On 2026-11-18 he accepted a fourth, with verb subscriptions in the same change and the gate's added store reads and the two residual behaviours recorded below: every delivery gate holds an event to the floor, not only one drained from the shared log, and reads the floor itself after its read check, so an event published before a change and judged after it is withheld on every store and both backends (D7, D8, D10). From the design for restactd#1278. He approved the behaviour on 2026-11-10
-(stackumi/restact#78: an authorization floor at every server-visible change, a gap without `missed`,
+(restact/restact#78: an authorization floor at every server-visible change, a gap without `missed`,
 and replay decided at open). Amends:
 
 - ADR-0143: replay also stops at an authorization change, and the gap rule changes;
@@ -25,7 +31,7 @@ and replay decided at open). Amends:
   to the same floor;
 - ADR-0175: an open stream's per-event gate also reads the floor of an event its read check admits.
 
-The draft text is stackumi/restact#112, which needs a maintainer's approval like any change to the
+The draft text is restact/restact#112, which needs a maintainer's approval like any change to the
 standard. It composes with ADR-0156, the deletion floor of restactd#1020, which is in flight. **No
 feature token and no `wit/`, x-restact schema or discovery change.**
 
@@ -282,17 +288,18 @@ predicate holds both (D8).
   value. Marks are read from the same counter (D2), so a mark stamped before the dispatch is below `S0` and one
   stamped after it is at or above `S0`. After the run, the parent reads `floor(topic)` for each topic the run's
   events name. When that floor is at or above `S0`, or cannot be read, every event of the run on that topic is
-  dropped. The topic's exact-topic subscribers on this node that can read it get one seq-0 `gap`. Subtree
+  dropped, except the host's own `onDelete`, which its read set decides. The topic's exact-topic
+  subscribers on this node that can read it get one seq-0 `gap`. Subtree
   streams get nothing, and verb subscriptions never see the events. If the reservation fails, `S0` is 0, which
-  drops the run's events on every marked topic.
+  drops the run's events on every marked topic, except the host's own `onDelete`.
 
   The republished events take new seqs, above any mark stamped during the run, so the delivery gate cannot see a
   change the run overlapped; this check can. The delivery gate then covers the time from the republish to each
   stream's gate.
 
   This includes the run's own commit. A worker's `pending` mark (D11) reads as above `S0`, so a run that changes
-  a property a `prop:` matcher reads loses its events on every topic that mark governs, its own `onChange` among
-  them. The in-process executor dates each event by its own seq instead (D10).
+  a property a `prop:` matcher reads loses its events, the host's own `onDelete` aside, on every topic that mark
+  governs, its own `onChange` among them. The in-process executor dates each event by its own seq instead (D10).
 
 ### D8. Composing with ADR-0143 and ADR-0156
 
@@ -310,7 +317,7 @@ is also no off-switch, since this is an authorization fix. `RESTACT_DISABLE_EVEN
 eventing off.
 
 A host without the floor replays across authorization changes, as before. The conformance check is
-gated on `event-subscriptions` and `object-policy`. Until stackumi/restact#112 merges, it maps to the
+gated on `event-subscriptions` and `object-policy`. Until restact/restact#112 merges, it maps to the
 reference host's own behaviour (`Doc::Restactd`).
 
 ### D10. Parity
@@ -328,7 +335,8 @@ The in-process and isolation backends apply the same floor:
 They differ, on purpose, in what an event is dated by. The in-process executor dates each event by its seq, so a
 delivery gate that judges it before a later change delivers it, and one that judges it after withholds it. An
 isolated run's events are delivered after the run and are dated by `S0`, its dispatch, so an authorization change
-the run itself commits drops all of its events, its own `onChange` included, while in-process the events published
+the run itself commits drops all of its events except the host's own `onDelete`, its own `onChange`
+included, while in-process the events published
 before that commit reach the streams that judge them before it. ADR-0156 D8 makes the same trade for a deletion
 during a run. The difference only ever withholds more.
 
@@ -346,8 +354,8 @@ committed write that changes such a property is an authorization change under D1
   (D2). On the default bus a crash costs one boot; under a durable or PostgreSQL epoch a stale one holds until
   the next real mark. After the run, the parent replaces exactly the reported paths by compare-and-set under the object's
   lock, never over a newer real mark, with events disabled too. The replacing mark is read then, after the
-  commit, so it bounds every event accepted before the commit. D7 has already dropped the run's events on the
-  topics the `pending` mark governs.
+  commit, so it bounds every event accepted before the commit. D7 has already dropped the run's events, except the host's own
+  `onDelete`, on the topics the `pending` mark governs.
 
 ## Threat model
 
@@ -357,7 +365,8 @@ committed write that changes such a property is an authorization change under D1
 - **A verb author** cannot write `$replay-floor` (verbs refuse `$` names) or a tombstone (`@` paths are
   not addressable), and cannot forge the lifecycle events (ADR-0120).
 - **A verb author under isolation** gains nothing by ordering its publishes around its own commit. Every event of
-  a run whose topic's floor reached `S0`, including through the run's own `pending`, is dropped. A run whose
+  a run whose topic's floor reached `S0` except the host's own `onDelete`, including through the run's
+  own `pending`, is dropped. A run whose
   `prop:` write stores `pending` also drops concurrent isolated runs' events on that object until it ends. That
   needs write authority over a property that already decides who reads the object.
 - **A caller who controls a request** that names `$replay-floor` gets `400`. Moving an object's floor
@@ -450,12 +459,12 @@ committed write that changes such a property is an authorization change under D1
    is a maintainer action the host does not mark.
 4. A mark that withholds everything silences live delivery as well as replay. A worker's `pending` mark withholds
    every event judged on its object, and on the subtree it governs, until the parent replaces it after the run. The
-   parent learns which objects to replace only from the worker's reply, so every exit without a usable reply
-   leaves the current-epoch mark in place: the parent's kill at `RESTACT_WORKER_TIMEOUT_MS`; a worker killed by a
-   signal; a reply that does not decode or exceeds the size bound; a failure to wait on the worker or read its
-   output; and the parent stopping before it replaces the marks. A run that stamps more than `MAX_PENDING_MARKS`
-   objects leaves the rest unreported, whatever the exit. The mark withholds for every reader, the owner
-   included. On the default bus a restart bounds it to that boot's history; under a durable or PostgreSQL epoch it
+   parent learns which objects to replace from the worker's reply or, when there is no usable reply, from the
+   `mark` frames the worker sent before it stored each mark. The current-epoch mark stays in place when the parent
+   stops before it replaces it, when the replacement fails, and on the objects past `MAX_PENDING_MARKS` in one
+   run. It also stays when, on PostgreSQL, a statement the worker had already sent commits after the replacement, and
+   when the parent could not read the worker's last frames within the 250 ms it allows. The mark withholds for every
+   reader, the owner included. On the default bus a restart bounds it to that boot's history; under a durable or PostgreSQL epoch it
    holds until the object's next authorization change. An unparseable mark, which only store corruption produces,
    does the same.
    Whether a verb can force one: the marks exist only for a writer of a property a `prop:` read matcher names, who
@@ -492,5 +501,5 @@ committed write that changes such a property is an authorization change under D1
 
 ## References
 
-restactd#1278, #1020, #1259, #983; stackumi/restact#78, #112; ADR-0039, ADR-0050, ADR-0062, ADR-0083,
+restactd#1278, #1020, #1259, #983; restact/restact#78, #112; ADR-0039, ADR-0050, ADR-0062, ADR-0083,
 ADR-0096, ADR-0109, ADR-0110, ADR-0111, ADR-0120, ADR-0131, ADR-0143, ADR-0148, ADR-0156, ADR-0169, ADR-0175.

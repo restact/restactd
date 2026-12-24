@@ -5,8 +5,8 @@
 //! clean, and every scenario deletes what it wrote. The ids (U1.., R1..) name the cells of the design's
 //! test plan.
 
-use crate::tests::BlobUnbounded;
 use crate::store::{sha256_hex, Attrs, BlobPin, FsStore, MemStore, Reclaimed, Store};
+use crate::tests::BlobUnbounded;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -102,10 +102,11 @@ pub(crate) mod sc {
         }
     }
 
-    /// Delete the rows and drop every pin of the scenario, ignoring failures.
+    /// Delete the rows and drop every pin of the scenario. Callers check the tallies next, so a failed delete fails
+    /// here with its own error (an absent row deletes `Ok` on every store).
     pub(crate) fn finish(s: &dyn Store, tag: &str, paths: &[String]) {
         for path in paths {
-            let _ = s.delete_attrs(path);
+            s.delete_attrs(path).unwrap_or_else(|e| panic!("finish: delete {path}: {e}"));
         }
         let _ = s.release_blob_pins(&scope(tag), None);
     }
@@ -170,8 +171,7 @@ pub(crate) mod sc {
     /// shows that an unreferenced data blob IS reclaimed in the same store.
     pub(crate) fn u4_code_is_never_reclaimed(open: Open, tag: &str) {
         let s = open(None);
-        let (data, code_first, data_first) =
-            (blob(tag, "data-only"), blob(tag, "code-first"), blob(tag, "data-first"));
+        let (data, code_first, data_first) = (blob(tag, "data-only"), blob(tag, "code-first"), blob(tag, "data-first"));
         let (p0, pa, pb) = (p(tag, "p0"), p(tag, "pa"), p(tag, "pb"));
         commit(&*s, &p0, &data, &pin(tag, "t0"));
         release(&*s, tag, Some("t0"));
@@ -263,8 +263,7 @@ pub(crate) mod sc {
         let path = p(tag, "p");
         s.put_data_blob(&h1.sha, &h1.bytes, &pin(tag, "t1")).unwrap();
         s.put_data_blob(&h2.sha, &h2.bytes, &pin(tag, "t1")).unwrap();
-        s.put_attrs_batch(&[(path.clone(), row(&h1)), (path.clone(), row(&h2)), (path.clone(), row(&h1))])
-            .unwrap();
+        s.put_attrs_batch(&[(path.clone(), row(&h1)), (path.clone(), row(&h2)), (path.clone(), row(&h1))]).unwrap();
         release(&*s, tag, Some("t1"));
         assert_gone(&*s, &h2, "H2 was named and dropped within the batch");
         assert_kept(&*s, &h1, "H1 is the final value of p");
@@ -313,11 +312,7 @@ pub(crate) mod sc {
         s.put_data_blob(&h3.sha, &h3.bytes, &pin(tag, "t4")).unwrap();
 
         let first = release(&*s, tag, Some("t1"));
-        assert_eq!(
-            first,
-            Reclaimed { blobs: 1, bytes: h1.bytes.len() as u64 },
-            "releasing t1 frees H1 and reports it"
-        );
+        assert_eq!(first, Reclaimed { blobs: 1, bytes: h1.bytes.len() as u64 }, "releasing t1 frees H1 and reports it");
         assert_gone(&*s, &h1, "released tree");
         assert_kept(&*s, &h2, "another tree's pin");
         let again = release(&*s, tag, Some("t1"));
@@ -383,9 +378,9 @@ pub(crate) mod sc {
         }));
         let (s1, p1) = (s.clone(), path.clone());
         let reclaimer = std::thread::spawn(move || s1.delete_attrs(&p1));
-        decided_rx.recv_timeout(WAIT).expect(
-            "the reclaim-decision hook never fired: dropping the last reference did not reach a reclaim",
-        );
+        decided_rx
+            .recv_timeout(WAIT)
+            .expect("the reclaim-decision hook never fired: dropping the last reference did not reach a reclaim");
         let (s2, h2, q2, t) = (s.clone(), h.clone(), q.clone(), pin(tag, "tw"));
         let writer = std::thread::spawn(move || -> std::io::Result<()> {
             s2.put_data_blob(&h2.sha, &h2.bytes, &t)?;
@@ -534,10 +529,9 @@ pub(crate) mod sc {
                             match s.put_attrs(path, &row(b)) {
                                 Ok(()) => match s.blob_unbounded(&b.sha) {
                                     Ok(Some(_)) => {}
-                                    other => fail(format!(
-                                        "{path}: committed {} but its bytes are gone ({other:?})",
-                                        b.sha
-                                    )),
+                                    other => {
+                                        fail(format!("{path}: committed {} but its bytes are gone ({other:?})", b.sha))
+                                    }
                                 },
                                 Err(e) => fail(format!("{path}: a pinned commit was refused: {e}")),
                             }
@@ -571,9 +565,7 @@ pub(crate) mod sc {
         assert_closed(&**s, &paths, "after the stress run");
         let referenced: BTreeSet<String> = paths
             .iter()
-            .filter_map(|path| {
-                s.get_attrs(path).unwrap().get("$blob").and_then(|v| v.as_str().map(str::to_string))
-            })
+            .filter_map(|path| s.get_attrs(path).unwrap().get("$blob").and_then(|v| v.as_str().map(str::to_string)))
             .collect();
         for b in blobs.iter() {
             assert_eq!(
@@ -622,59 +614,33 @@ fn fs_blob_shas(root: &Path) -> BTreeSet<String> {
         .collect()
 }
 
-macro_rules! on_both {
-    ($mem:ident, $fs:ident, |$open:ident| $body:expr) => {
-        #[test]
-        fn $mem() {
-            let $open = &mem_open;
-            $body
-        }
-        #[test]
-        fn $fs() {
-            let tmp = tempfile::tempdir().unwrap();
-            let f = fs_open(tmp.path());
-            let $open = &f;
-            $body
-        }
-    };
+#[test]
+#[allow(clippy::type_complexity)]
+fn u1_to_u9_and_u14_blob_gc_core_cases_mem_and_fs() {
+    let cases: &[(&str, for<'a> fn(sc::Open<'a>, &str))] = &[
+        ("u1", sc::u1_overwrite_reclaims),
+        ("u2", sc::u2_delete_reclaims),
+        ("u3", sc::u3_dedup),
+        ("u4", sc::u4_code_is_never_reclaimed),
+        ("u5", sc::u5_a_pin_protects),
+        ("u6", sc::u6_rule_c_refuses_an_absent_blob),
+        ("u7", sc::u7_noop_diffs_and_strip),
+        ("u8", sc::u8_batch),
+        ("u9", sc::u9_release_is_idempotent_and_scope_wide),
+        ("u14", sc::u14_wipe_clears_meta_and_pins),
+    ];
+    for &(tag, run) in cases {
+        run(&mem_open, tag);
+        let tmp = tempfile::tempdir().unwrap();
+        let f = fs_open(tmp.path());
+        run(&f, tag);
+    }
 }
-
-on_both!(u1_overwrite_reclaims_the_old_blob_mem, u1_overwrite_reclaims_the_old_blob_fs, |open| {
-    sc::u1_overwrite_reclaims(open, "u1")
-});
-on_both!(u2_delete_reclaims_the_blob_mem, u2_delete_reclaims_the_blob_fs, |open| {
-    sc::u2_delete_reclaims(open, "u2")
-});
-on_both!(u3_dedup_keeps_a_shared_blob_until_its_last_reference_mem, u3_dedup_keeps_a_shared_blob_until_its_last_reference_fs, |open| {
-    sc::u3_dedup(open, "u3")
-});
-on_both!(u4_code_blobs_are_never_reclaimed_mem, u4_code_blobs_are_never_reclaimed_fs, |open| {
-    sc::u4_code_is_never_reclaimed(open, "u4")
-});
-on_both!(u5_a_pin_protects_an_unreferenced_blob_until_released_mem, u5_a_pin_protects_an_unreferenced_blob_until_released_fs, |open| {
-    sc::u5_a_pin_protects(open, "u5")
-});
-on_both!(u6_a_row_naming_an_absent_blob_is_refused_and_counts_nothing_mem, u6_a_row_naming_an_absent_blob_is_refused_and_counts_nothing_fs, |open| {
-    sc::u6_rule_c_refuses_an_absent_blob(open, "u6")
-});
-on_both!(u7_noop_diffs_move_no_reference_and_a_strip_reclaims_mem, u7_noop_diffs_move_no_reference_and_a_strip_reclaims_fs, |open| {
-    sc::u7_noop_diffs_and_strip(open, "u7")
-});
-on_both!(u8_batches_net_their_references_and_a_refused_batch_changes_none_mem, u8_batches_net_their_references_and_a_refused_batch_changes_none_fs, |open| {
-    sc::u8_batch(open, "u8")
-});
-on_both!(u9_release_is_idempotent_and_a_scope_release_clears_every_tree_mem, u9_release_is_idempotent_and_a_scope_release_clears_every_tree_fs, |open| {
-    sc::u9_release_is_idempotent_and_scope_wide(open, "u9")
-});
-on_both!(u14_wipe_all_clears_reference_counts_and_pins_mem, u14_wipe_all_clears_reference_counts_and_pins_fs, |open| {
-    sc::u14_wipe_clears_meta_and_pins(open, "u14")
-});
 
 // ---- U10: Fs failure orderings ------------------------------------------------------------
 
 /// U10 (a): the state-file write fails after the counts moved. The restore leaves the old blob counted
 /// (never low: it is still referenced by the row that stays) and the owner count where it was.
-#[test]
 fn u10_fs_a_failed_state_write_never_leaves_a_count_low() {
     use sc::*;
     let tmp = tempfile::tempdir().unwrap();
@@ -707,7 +673,6 @@ fn u10_fs_a_failed_state_write_never_leaves_a_count_low() {
 
 /// U10 (b): the state file lands and the index write fails (`fail_index_write`). The row exists and names
 /// its blob, so its count must stay at least that high: releasing the pin must not reclaim the bytes.
-#[test]
 fn u10_fs_a_failed_index_write_keeps_the_blob_of_the_row_that_landed() {
     use sc::*;
     let tmp = tempfile::tempdir().unwrap();
@@ -751,7 +716,6 @@ fn read_dir_map(dir: &Path) -> BTreeMap<String, Vec<u8>> {
 /// U11: delete `blob-refs/`, reopen, rebuild: identical meta for the live and code blobs. Pins are
 /// dropped at boot. The post-bootstrap pass removes the orphan and the abandoned pin's blob, and keeps a
 /// referenced blob, a history-ring blob and a runner put after the rebuild.
-#[test]
 fn u11_fs_boot_rebuilds_meta_and_the_pass_removes_only_unreferenced_blobs() {
     use sc::*;
     let tmp = tempfile::tempdir().unwrap();
@@ -843,7 +807,10 @@ fn call_sites(needle: &str) -> BTreeMap<String, usize> {
                 continue;
             }
             let src = production_source(&std::fs::read_to_string(&path).unwrap());
-            let n = src.lines().filter(|l| !l.trim_start().starts_with("//") && l.contains(needle) && !l.contains("self.put_blob(")).count();
+            let n = src
+                .lines()
+                .filter(|l| !l.trim_start().starts_with("//") && l.contains(needle) && !l.contains("self.put_blob("))
+                .count();
             if n > 0 {
                 out.insert(path.strip_prefix(root).unwrap().to_string_lossy().into_owned(), n);
             }
@@ -857,7 +824,6 @@ fn call_sites(needle: &str) -> BTreeMap<String, usize> {
 
 /// U12: `put_blob` marks a blob as code, so only the deploy paths (a component, a script source and the
 /// two runners) may call it. Data goes through `put_data_blob`. A new caller must think about `code`.
-#[test]
 fn u12_only_the_four_deploy_sites_call_put_blob_and_data_uses_put_data_blob() {
     let code = call_sites(".put_blob(");
     assert_eq!(
@@ -878,7 +844,6 @@ fn u12_only_the_four_deploy_sites_call_put_blob_and_data_uses_put_data_blob() {
 
 /// U13: a live checkpoint is parked between `state/` and `blobs/`. An overwrite during the park must not
 /// delete the blob the copied `state/` still names; the snapshot verifies; afterwards the blob is gone.
-#[test]
 fn u13_fs_a_live_checkpoint_defers_reclaim_until_the_copy_ends() {
     use sc::*;
     let tmp = tempfile::tempdir().unwrap();
@@ -943,42 +908,40 @@ impl sc::Rig for FsRig {
     }
 }
 
-macro_rules! race_cells {
-    ($($scenario:ident => ($mem:ident, $fs:ident, $tag:literal)),* $(,)?) => {$(
-        #[test]
-        fn $mem() {
-            sc::$scenario(&MemRig(Arc::new(MemStore::new())), $tag);
-        }
-        #[test]
-        fn $fs() {
-            let tmp = tempfile::tempdir().unwrap();
-            sc::$scenario(&FsRig(Arc::new(FsStore::open(tmp.path()).unwrap())), $tag);
-        }
-    )*};
+#[test]
+fn u10_to_u13_fs_failure_boot_and_checkpoint_cases() {
+    crate::tests::test_support::run_cases!(
+        u10_fs_a_failed_state_write_never_leaves_a_count_low,
+        u10_fs_a_failed_index_write_keeps_the_blob_of_the_row_that_landed,
+        u11_fs_boot_rebuilds_meta_and_the_pass_removes_only_unreferenced_blobs,
+        u12_only_the_four_deploy_sites_call_put_blob_and_data_uses_put_data_blob,
+        u13_fs_a_live_checkpoint_defers_reclaim_until_the_copy_ends,
+    );
 }
 
-race_cells! {
-    r1a_reclaim_decided_then_a_writer_arrives =>
-        (r1a_a_writer_arriving_after_the_reclaim_decision_commits_with_its_bytes_mem,
-         r1a_a_writer_arriving_after_the_reclaim_decision_commits_with_its_bytes_fs, "r1a"),
-    r1b_pinned_writer_survives_the_last_reference_dropping =>
-        (r1b_a_pin_taken_before_the_last_reference_drops_keeps_the_blob_mem,
-         r1b_a_pin_taken_before_the_last_reference_drops_keeps_the_blob_fs, "r1b"),
-    r1c_pinned_writer_that_never_commits_is_reclaimed_on_release =>
-        (r1c_a_pinned_writer_that_never_commits_is_reclaimed_on_release_mem,
-         r1c_a_pinned_writer_that_never_commits_is_reclaimed_on_release_fs, "r1c"),
+#[test]
+#[allow(clippy::type_complexity)]
+fn r1_race_cells_mem_and_fs() {
+    let cases: &[(&str, fn(&dyn sc::Rig, &str))] = &[
+        ("r1a", sc::r1a_reclaim_decided_then_a_writer_arrives),
+        ("r1b", sc::r1b_pinned_writer_survives_the_last_reference_dropping),
+        ("r1c", sc::r1c_pinned_writer_that_never_commits_is_reclaimed_on_release),
+    ];
+    for &(tag, scenario) in cases {
+        scenario(&MemRig(Arc::new(MemStore::new())), tag);
+        let tmp = tempfile::tempdir().unwrap();
+        scenario(&FsRig(Arc::new(FsStore::open(tmp.path()).unwrap())), tag);
+    }
 }
 
 // ---- R2 / R3: stress ---------------------------------------------------------------------
 
-#[test]
 fn r2_stress_mem_8_threads_never_removes_a_live_blob_and_leaves_no_orphan() {
     let s = mem_open(None);
     let end = sc::r2_stress(vec![s.clone()], 8, 2_000, "r2m", None);
     sc::stress_cleanup(&*s, &end);
 }
 
-#[test]
 fn r2_stress_fs_8_threads_never_removes_a_live_blob_and_leaves_no_orphan() {
     let tmp = tempfile::tempdir().unwrap();
     let s = fs_open(tmp.path())(None);
@@ -988,7 +951,6 @@ fn r2_stress_fs_8_threads_never_removes_a_live_blob_and_leaves_no_orphan() {
 }
 
 /// R3: the parent and a worker are two `FsStore` handles on one directory.
-#[test]
 fn r3_stress_fs_two_handles_on_one_directory_never_remove_a_live_blob() {
     let tmp = tempfile::tempdir().unwrap();
     let open = fs_open(tmp.path());
@@ -996,6 +958,15 @@ fn r3_stress_fs_two_handles_on_one_directory_never_remove_a_live_blob() {
     let root = tmp.path().to_path_buf();
     let end = sc::r2_stress(vec![parent.clone(), worker], 8, 2_000, "r3f", Some(&|| fs_blob_shas(&root)));
     sc::stress_cleanup(&*parent, &end);
+}
+
+#[test]
+fn r2_and_r3_stress_mem_and_fs() {
+    crate::tests::test_support::run_cases!(
+        r2_stress_mem_8_threads_never_removes_a_live_blob_and_leaves_no_orphan,
+        r2_stress_fs_8_threads_never_removes_a_live_blob_and_leaves_no_orphan,
+        r3_stress_fs_two_handles_on_one_directory_never_remove_a_live_blob,
+    );
 }
 
 // ---- a release ended mid-way, as the isolation parent's SIGKILL ends it --------------------
@@ -1038,27 +1009,21 @@ fn fs_killed_release_leaves(point: crate::store::ReleaseKillPoint, tag: &str) ->
     files_naming(dir.path(), &b.sha)
 }
 
-/// A kill after the meta change and before the pin-index entry is removed leaves an entry the parent's
+/// Killed releases across all three kill points leave nothing after the parent's release.
+///
+/// `fs_a_release_killed_after_its_meta_step_leaves_nothing_after_the_parents_release`: A kill after the meta change and before the pin-index entry is removed leaves an entry the parent's
 /// release visits, because it reads the index directory.
-#[test]
-fn fs_a_release_killed_after_its_meta_step_leaves_nothing_after_the_parents_release() {
-    let left = fs_killed_release_leaves(crate::store::ReleaseKillPoint::AfterMetaStep, "k1fs");
-    assert!(left.is_empty(), "files still hold the blob after the parent's release: {left:?}");
-}
-
-/// A kill between the bytes' removal and the meta's removal leaves a pinned meta with no bytes.
-#[test]
-fn fs_a_release_killed_between_the_bytes_and_the_meta_leaves_nothing_after_the_parents_release() {
-    let left = fs_killed_release_leaves(crate::store::ReleaseKillPoint::AfterBytesRemoved, "k2fs");
-    assert!(left.is_empty(), "files still hold the blob after the parent's release: {left:?}");
-}
-
-/// A kill before the release changes anything leaves the pin and its index entry, which the parent's
+///
+/// `fs_a_release_killed_between_the_bytes_and_the_meta_leaves_nothing_after_the_parents_release`: A kill between the bytes' removal and the meta's removal leaves a pinned meta with no bytes.
+///
+/// `fs_a_release_killed_before_it_changes_anything_is_cleaned_up_by_the_parents_release`: A kill before the release changes anything leaves the pin and its index entry, which the parent's
 /// release finds and reclaims.
-#[test]
-fn fs_a_release_killed_before_it_changes_anything_is_cleaned_up_by_the_parents_release() {
-    let left = fs_killed_release_leaves(crate::store::ReleaseKillPoint::BeforeUnpin, "k3fs");
-    assert!(left.is_empty(), "files still hold the blob after the parent's release: {left:?}");
+fn fs_killed_releases_leave_nothing_after_parents_release() {
+    use crate::store::ReleaseKillPoint::*;
+    for (point, tag) in [(AfterMetaStep, "k1fs"), (AfterBytesRemoved, "k2fs"), (BeforeUnpin, "k3fs")] {
+        let left = fs_killed_release_leaves(point, tag);
+        assert!(left.is_empty(), "{point:?}: files still hold the blob after the parent's release: {left:?}");
+    }
 }
 
 /// The temp file `write_atomic` stages a write to `target` under, for writer `pid`.
@@ -1075,7 +1040,6 @@ fn plant_blob_tmp(blobs: &Path, sha: &str, pid: u32, seq: u32) -> std::path::Pat
 
 /// A writer killed inside `write_atomic` leaves its temp file charged to no owner. No writer runs at boot
 /// (the data-dir lock is held), so the boot pass deletes every temp file and keeps a referenced blob.
-#[test]
 fn fs_the_boot_pass_deletes_leftover_blob_temp_files() {
     let dir = tempfile::tempdir().unwrap();
     let s = FsStore::open(dir.path()).unwrap();
@@ -1098,7 +1062,6 @@ fn fs_the_boot_pass_deletes_leftover_blob_temp_files() {
 
 /// A writer killed inside `write_atomic` of a state file leaves a temp file under `state/`. The boot rebuild
 /// already walks that directory, so it deletes every temp file there and keeps the rows.
-#[test]
 fn fs_the_boot_rebuild_deletes_leftover_state_temp_files() {
     use sc::*;
     let dir = tempfile::tempdir().unwrap();
@@ -1124,7 +1087,6 @@ fn fs_the_boot_rebuild_deletes_leftover_state_temp_files() {
 
 /// The parent's reap removes a dead worker's temp files by the pid in their name, and nothing else:
 /// another writer's temp file (it may still be live) and real blobs stay.
-#[test]
 fn fs_discard_writer_temp_removes_only_that_pids_blob_temp_files() {
     let dir = tempfile::tempdir().unwrap();
     let s = FsStore::open(dir.path()).unwrap();
@@ -1144,10 +1106,9 @@ fn fs_discard_writer_temp_removes_only_that_pids_blob_temp_files() {
     s.discard_writer_temp(7001).unwrap(); // nothing left: still Ok
 }
 
-/// A writer killed inside `write_atomic` of a store-root file (`objects.json`, `object-counts.json`) leaves a
+/// A writer killed inside `write_atomic` of a store-root file (`objects.log`, `object-counts.json`) leaves a
 /// temp file the size of the whole index. The boot rebuild deletes the ones `write_atomic` names and nothing
 /// else in the root: the real files, another `.tmp` file and a directory stay.
-#[test]
 fn fs_the_boot_rebuild_deletes_leftover_root_temp_files() {
     use sc::*;
     let dir = tempfile::tempdir().unwrap();
@@ -1158,8 +1119,8 @@ fn fs_the_boot_rebuild_deletes_leftover_root_temp_files() {
     let s = FsStore::open(root).unwrap();
     commit(&s, &path, &b, &pin(tag, "t1"));
     release(&s, tag, Some("t1"));
-    assert!(root.join("objects.json").is_file(), "setup: the real index sits in the root");
-    let index_tmp = temp_of(root, "objects.json", 4242, 0);
+    assert!(root.join("objects.log").is_file(), "setup: the real index sits in the root");
+    let index_tmp = temp_of(root, "objects.log", 4242, 0);
     let counts_tmp = temp_of(root, "object-counts.json", 4243, 7);
     std::fs::write(&index_tmp, b"[\"half").unwrap();
     std::fs::write(&counts_tmp, b"{\"half").unwrap();
@@ -1173,7 +1134,7 @@ fn fs_the_boot_rebuild_deletes_leftover_root_temp_files() {
     let s2 = FsStore::open(root).unwrap();
     s2.rebuild_derived_state().unwrap();
     assert!(!index_tmp.exists() && !counts_tmp.exists(), "a root temp file survived the boot rebuild");
-    assert!(root.join("objects.json").is_file(), "the real index must stay");
+    assert!(root.join("objects.log").is_file(), "the real index must stay");
     assert!(root.join("object-counts.json").is_file(), "the real tally must stay");
     assert!(other_tmp.exists(), "a .tmp file write_atomic did not name is not this sweep's");
     assert!(dir_tmp.is_dir(), "a directory is not a temp file");
@@ -1181,19 +1142,18 @@ fn fs_the_boot_rebuild_deletes_leftover_root_temp_files() {
 }
 
 /// The reap removes a dead worker's store-root temp files by the pid in the name, and no other root file.
-#[test]
 fn fs_discard_writer_temp_removes_only_that_pids_root_temp_files() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
     let s = FsStore::open(root).unwrap();
     s.put_attrs("tmp5fs/x", &Attrs::new()).unwrap();
-    assert!(root.join("objects.json").is_file(), "setup: the real index sits in the root");
-    let mine = [temp_of(root, "objects.json", 7001, 0), temp_of(root, "object-counts.json", 7001, 3)];
+    assert!(root.join("objects.log").is_file(), "setup: the real index sits in the root");
+    let mine = [temp_of(root, "objects.log", 7001, 0), temp_of(root, "object-counts.json", 7001, 3)];
     for f in &mine {
         std::fs::write(f, b"half").unwrap();
     }
-    let other = temp_of(root, "objects.json", 7002, 0);
-    let longer = temp_of(root, "objects.json", 70011, 0);
+    let other = temp_of(root, "objects.log", 7002, 0);
+    let longer = temp_of(root, "objects.log", 70011, 0);
     std::fs::write(&other, b"half").unwrap();
     std::fs::write(&longer, b"half").unwrap();
 
@@ -1201,13 +1161,12 @@ fn fs_discard_writer_temp_removes_only_that_pids_root_temp_files() {
     assert!(mine.iter().all(|f| !f.exists()), "the dead worker's root temp files must be removed");
     assert!(other.exists(), "another pid's temp file must stay");
     assert!(longer.exists(), "pid 70011 is not pid 7001");
-    assert!(root.join("objects.json").is_file(), "the real index must stay");
+    assert!(root.join("objects.log").is_file(), "the real index must stay");
     assert!(s.get_attrs("tmp5fs/x").is_ok(), "the object must stay");
 }
 
 /// A temp file that cannot be removed (here a directory with a temp file's name) is a warning: it must not
 /// refuse boot or skip the unreferenced-blob pass.
-#[test]
 fn fs_an_unremovable_temp_file_does_not_stop_the_boot_passes() {
     use sc::*;
     let dir = tempfile::tempdir().unwrap();
@@ -1236,7 +1195,6 @@ fn fs_an_unremovable_temp_file_does_not_stop_the_boot_passes() {
 
 /// The runtime recounts run while the host's own writers have temp files in `state/`: they must not delete
 /// one. Only the boot rebuild sweeps.
-#[test]
 fn fs_the_runtime_recounts_leave_a_live_state_temp_file() {
     use sc::*;
     let dir = tempfile::tempdir().unwrap();
@@ -1257,14 +1215,35 @@ fn fs_the_runtime_recounts_leave_a_live_state_temp_file() {
 
 /// The cleanups recognise a leftover by the name `write_atomic` gives it: that name parses back to its target
 /// and writer pid, and a name of another shape does not.
-#[test]
 fn a_temp_file_name_parses_back_to_its_target_and_writer() {
     use crate::store::{parse_temp_file_name, temp_file_name};
-    assert_eq!(parse_temp_file_name(&temp_file_name("objects.json", 7001, 12)), Some(("objects.json", 7001)));
+    assert_eq!(parse_temp_file_name(&temp_file_name("objects.log", 7001, 12)), Some(("objects.log", 7001)));
     assert_eq!(parse_temp_file_name(&temp_file_name("a.b.wasm", 1, 0)), Some(("a.b.wasm", 1)));
-    for other in ["webhook-replay.log.tmp", "objects.json", "objects.json.x.1.tmp", ".1.2.tmp", "a.1.2.tmpx", "a.99999999999.1.tmp"] {
+    for other in [
+        "webhook-replay.log.tmp",
+        "objects.log",
+        "objects.log.x.1.tmp",
+        ".1.2.tmp",
+        "a.1.2.tmpx",
+        "a.99999999999.1.tmp",
+    ] {
         assert_eq!(parse_temp_file_name(other), None, "{other} is not a write_atomic temp name");
     }
+}
+
+#[test]
+fn fs_killed_release_and_temp_file_cleanup_cases() {
+    crate::tests::test_support::run_cases!(
+        fs_killed_releases_leave_nothing_after_parents_release,
+        fs_the_boot_pass_deletes_leftover_blob_temp_files,
+        fs_the_boot_rebuild_deletes_leftover_state_temp_files,
+        fs_discard_writer_temp_removes_only_that_pids_blob_temp_files,
+        fs_the_boot_rebuild_deletes_leftover_root_temp_files,
+        fs_discard_writer_temp_removes_only_that_pids_root_temp_files,
+        fs_an_unremovable_temp_file_does_not_stop_the_boot_passes,
+        fs_the_runtime_recounts_leave_a_live_state_temp_file,
+        a_temp_file_name_parses_back_to_its_target_and_writer,
+    );
 }
 
 /// The releases that must keep a blob, and the one that must free it, on every store.
@@ -1307,12 +1286,8 @@ pub(crate) fn release_guards(open: sc::Open, tag: &str) {
 }
 
 #[test]
-fn mem_release_keeps_what_is_held_and_frees_what_is_not() {
+fn mem_and_fs_release_guards() {
     release_guards(&|cap| Arc::new(MemStore::with_object_cap(cap)), "gmem");
-}
-
-#[test]
-fn fs_release_keeps_what_is_held_and_frees_what_is_not() {
     let tmp = tempfile::tempdir().unwrap();
     release_guards(&|cap| Arc::new(FsStore::open_with_object_cap(tmp.path(), cap).unwrap()), "gfs");
 }

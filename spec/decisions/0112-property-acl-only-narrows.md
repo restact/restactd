@@ -122,6 +122,8 @@ of alice's object, then read her `read:[owner]` value through it. He could do th
 - **A2: a refused holder reads as absent.** The walk continues to the next holder, then to the
   declared `default`. The default belongs to the declaration, not to an ancestor, so its ACL is
   still evaluated against `O`: `O`'s `$owner` (the creator on a creating write) and `O`'s attributes.
+  One reader differs: when the host itself reads a connector or a budget for a call, a refused holder
+  refuses the call ([ADR-0094] D1, [ADR-0095]). The answer names neither the holder nor the member.
 - **A3: an inherited value is never `O`'s stored state.** It is not a `prop:` source. It does not
   make a `final` member set, does not count toward `O`'s size caps, and is never persisted.
   - A verb's snapshot keeps inherited values apart from `O`'s stored values and its own writes. A
@@ -183,7 +185,44 @@ is needed. restact-specs#14 proposes a clarifying sentence.
 
 **Residual.** None open. restact#448, #449, #450 and #451 are fixed.
 
+## Amendment (2026-12-23, restactd#2360)
+
+A read resolves all of an object's inherited members in one pass over its ancestors, nearest first.
+The three conditions of A1 and the rules A2 and A3 are unchanged.
+
+- Each ancestor's record is read and its policy parsed once per read, and one record is held at a
+  time. Only the admitted values are kept.
+- The values admitted, with the declared defaults the read uses, may take at most 32 MiB once parsed
+  (the host's estimate, a fixed limit with no setting). Past that the read is refused `507`
+  `memory-limit`: a `GET` or `HEAD`, a write whose `If-Match`, or `If-None-Match` other than
+  `*`, needs the object's entity tag.
+- Only a value the caller may read counts toward a refusal. A holder with no `$policy` of its own
+  is decided by the anchor above it, so until the pass reaches that anchor it counts what the two
+  verdicts would return separately, and only the one that comes true can refuse. A refused caller
+  gets the answer a small object gives.
+- `?meta=access` and `If-None-Match: *` read no values and never answer it. Listings and queries
+  are not held to the bound.
+- A verb bound to the object is not refused for what the object inherits. When the inherited values
+  it declares are over the bound together, none is loaded before it runs and each `get` resolves its
+  own value when asked, also one that alone is over the bound. A running verb keeps at most the bound
+  of them for repeated gets: a value that does not fit is returned and resolved again by the next
+  `get`, so repeated gets may then see a concurrent write. A frame that runs with lent authority keeps no
+  inherited value: each get resolves it again, so what it returns does not depend on the size of a value its
+  caller may not read. (Sentence amended 2026-12-23, restactd#2360, accepted by Christopher Byrd.)
+- The bound is per read, not per call tree. With the largest stored objects, one call tree 8 frames
+  deep can hold about 696 MiB (calculated, not measured), against 472 MiB with one allowance shared by
+  the tree. It is not shared, because a child's answer would then depend on what its caller inherited.
+
+**Consequences.** A read that returned more than the bound now fails. Smaller values on the
+ancestors, or a value set on the object itself, bring the object back; a write without a tag
+precondition is unaffected.
+
+Accepted by Christopher Byrd, 2026-12-23.
+
 ## References
 
 restact#284; restact#407, #295; ADR-0020, ADR-0023, ADR-0031, ADR-0033, ADR-0042, ADR-0083, ADR-0111,
 ADR-0113.
+
+[ADR-0094]: 0094-mediated-outbound-call.md
+[ADR-0095]: 0095-typed-connectors-llm.md

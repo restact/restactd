@@ -4,7 +4,7 @@
 //! it and remembers the call's first refusal, so the runner can tell exhaustion from a script that
 //! merely throws the engine's text.
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
 use rquickjs::allocator::{Allocator, RustAllocator};
@@ -38,9 +38,54 @@ fn charge(size: usize) -> Option<usize> {
     size.checked_add(7)?.checked_div(8)?.checked_mul(8)?.checked_add(BLOCK_OVERHEAD)
 }
 
+/// The cap and the in-use count of a runtime's counting allocator.
+type Gauge = (Rc<Cell<usize>>, Rc<Cell<usize>>);
+
+thread_local! {
+    /// The cap and the in-use count of the runtime this thread is running, for `Charge`. `CountingAlloc::register` replaces them at
+    /// each runtime's creation; the runner serves one call per runtime.
+    static GAUGE: RefCell<Option<Gauge>> = const { RefCell::new(None) };
+}
+
+/// A hold on the script heap for memory Rust keeps on a script's behalf (scratch a call fills, a copy of its input). It adds a
+/// phantom count to the allocator's in-use total for its life and allocates nothing, so the cap counts what a script can make
+/// Rust hold. Taking one that would pass the cap fails here; the caller then lets the engine refuse the same bytes
+/// (`web::meter::hold`), which ends the call the way every engine allocation does.
+pub(crate) struct Charge(usize);
+
+impl Charge {
+    /// `None` when `bytes` more would pass the cap.
+    pub(crate) fn try_new(bytes: usize) -> Option<Charge> {
+        let need = charge(bytes)?;
+        GAUGE.with(|g| match g.borrow().as_ref() {
+            Some((heap, in_use)) => {
+                let total = in_use.get().checked_add(need).filter(|t| *t <= heap.get())?;
+                in_use.set(total);
+                Some(Charge(need))
+            }
+            None => Some(Charge(0)),
+        })
+    }
+}
+
+impl Drop for Charge {
+    fn drop(&mut self) {
+        GAUGE.with(|g| {
+            if let Some((_, in_use)) = g.borrow().as_ref() {
+                in_use.set(in_use.get().saturating_sub(self.0));
+            }
+        });
+    }
+}
+
 impl CountingAlloc {
     pub(crate) fn new(heap: usize) -> Self {
-        CountingAlloc { inner: RustAllocator, heap: Rc::new(Cell::new(heap)), in_use: Rc::new(Cell::new(0)), record: Rc::new(Cell::new(None)) }
+        CountingAlloc {
+            inner: RustAllocator,
+            heap: Rc::new(Cell::new(heap)),
+            in_use: Rc::new(Cell::new(0)),
+            record: Rc::new(Cell::new(None)),
+        }
     }
 
     /// An allocator that refuses nothing until its cap is set through `cap()`. rquickjs
@@ -48,6 +93,11 @@ impl CountingAlloc {
     /// at creation would crash instead of failing.
     pub(crate) fn deferred() -> Self {
         Self::new(usize::MAX)
+    }
+
+    /// Makes this allocator the one `Charge` counts against on this thread.
+    pub(crate) fn register(&self) {
+        GAUGE.with(|g| *g.borrow_mut() = Some((self.heap.clone(), self.in_use.clone())));
     }
 
     /// The shared cap, in bytes; setting it arms (or moves) the limit.

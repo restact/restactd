@@ -13,10 +13,10 @@ grants); a single matcher may be written as a bare string.
 | `group:<g>` | caller is in the group (feature `caller-groups`) | `groups` (array) |
 | `scope:<s>` | caller's token carries the scope | `scope` (space-separated) |
 | `claim:<k>=<v>` | scalar claim equality | any other string/number/bool claim |
-| `prop:<name>` | caller's subject equals THIS object's `<name>` property value (feature `prop-matchers`; valid ONLY in property ACLs and object `$policy` — `400` in verb policy) | `sub` vs instance data. A verb fills the property with the caller's REAL subject via `obj.setSubject(name)` (needs the caller's token to carry scope `identity:disclose` on a pairwise host, and on OIDC the IdP must issue it; `caller.subject()` is pairwise by default and never matches) |
-| `readers:<path>` | caller may currently `read` the object at `<path>` — the same decision a `GET /v1/<path>` by that caller would reach (feature `readers-matchers`, ADR-0108; valid ONLY in verb policy — `400` in object `$policy` and property ACLs) | the object's `$policy`/anchor at request time |
+| `prop:<name>` | caller's subject equals THIS object's `<name>` property value (feature `prop-matchers`; valid ONLY in property ACLs and object `$policy` — `400` in verb policy) | `sub` vs instance data. Use `obj.setSubject(name)` to store the real subject. On a pairwise host, outside the verb owner's own chain this requires `identity:disclose` on a non-delegated credential. The default `caller.subject()` is pairwise. |
+| `readers:<path>` | caller may currently `read` the object at `<path>` — the same decision a `GET /act/<path>` by that caller would reach (feature `readers-matchers`, ADR-0108; valid ONLY in verb policy — `400` in object `$policy` and property ACLs) | the object's `$policy`/anchor at request time |
 
-## Verb policy (`GET`/`PUT /v1/<obj>:<verb>/policy`)
+## Verb policy (`GET`/`PUT /act/<obj>:<verb>/policy`)
 
 ```json
 { "read": "public", "execute": ["role:editor", "role:admin"], "write": "owner" }
@@ -25,14 +25,19 @@ grants); a single matcher may be written as a bare string.
 - Dimensions: `read` (see code/meta), `execute` (invoke), `write` (replace
   code/policy/props). `owner` is set at deploy and readable in `…/policy`.
 - Defaults: on a host advertising `verb-private-default` (ADR-0108) a verb
-  deployed through `POST /v1/modules` is born `owner` for `read`, `execute` and
+  deployed through `POST /act/modules` is born `owner` for `read`, `execute` and
   `write`; `exec=public` at deploy opens `execute`. Older hosts: `read`/`execute`
   = `public`, `write` = `owner`.
 - `readers:<path>` shares a verb with whoever can see an object, live: sharing
   or unsharing the object changes the verb's audience on the next request with
   no policy write. `<path>` is a concrete object path (no leading `/`, no
-  `{…}`, no `.`/`..`, no verb). An absent or unreadable object admits no one,
-  so keep `owner` in the list: `{"execute": ["owner", "readers:ws/1"]}`.
+  `{…}`, no `.`/`..`, no verb); one leading `/` is removed before the
+  policy is stored, two are `400`. The matcher does not admit a caller who
+  may not read the object, and an absent object or a malformed `$policy`
+  admits no one, so keep `owner` in the list:
+  `{"execute": ["owner", "readers:ws/1"]}`. If the host cannot read what the rule
+  needs and no other matcher admits, the answer is `503` `unavailable` with
+  `Retry-After`.
   **Careful:** an object with no `$policy` of its own and no governing anchor is
   publicly readable by default, so `readers:` pointing at it admits EVERY
   caller, anonymous included. Point it at an object with its own `$policy` or
@@ -49,14 +54,14 @@ grants); a single matcher may be written as a bare string.
 
 ```sh
 curl -gsS -X PUT -H 'Content-Type: application/json' \
-  --data-binary '{"$policy":{"write":["owner","group:builders"]}}' "$BASE/v1/rooms/lobby"
+  --data-binary '{"$policy":{"write":["owner","group:builders"]}}' "$BASE/act/rooms/lobby"
 ```
 
 - Dimensions: `read`, `write`, `delete`. Default = public-read / owner-write /
   owner-delete. Writing a dimension **replaces** its list — include `owner`
   again if you still want it.
-- Set only by the object's owner (the anchor's owner when governed), who needs no `write` grant; read back, by the same principal only, with
-  `GET /v1/<obj>?meta=policy` (add `&raw=1` for only what's explicitly set).
+- Set only by the object's owner (the anchor's owner when governed; a nested anchor's policy is managed by the anchor above it), who needs no `write` grant; read back, by the same principal only, with
+  `GET /act/<obj>?meta=policy` (add `&raw=1` for only what's explicitly set).
 - `$owner` is separate and **fixed**: it can only restate the current owner
   (a no-op); any other value or caller is `403`. Lend access with `$policy`. An operator can recover ownership via `POST /admin/reown` (`RESTACT_ADMIN_REOWN`).
 
@@ -64,13 +69,13 @@ curl -gsS -X PUT -H 'Content-Type: application/json' \
 
 Declared through a verb's `props` profile; each property may carry `acl`
 (read/write matcher lists), `scope` (`instance` default vs `shared`), and
-`final` (write-once). Undeclared properties: public-read, owner-write.
+`final` (write-once). Undeclared properties follow the object's effective policy. A declared ACL can narrow access further.
 
 ## runs-as — whose authority does a verb use?
 
-- Default **runs-as-caller**: a verb executes with the *invoker's* authority.
-  It can never read/write/compose anything the caller couldn't. Your token's
-  claims are what the verb's `caller.*` sees.
+- By default a verb acts as its caller. A composed verb inherits the current
+  principal unless it switches to its owner. `caller.subject()` is pairwise by
+  default, and `caller.claim()` returns only operator-listed claims in this mode.
 - `?runs_as=owner` at deploy (feature `runs-as-owner`): setuid-style — the verb
   executes with its OWNER's subject-only authority (no roles/scopes), while
   billing stays with the caller. The execute policy is still checked against

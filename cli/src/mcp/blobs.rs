@@ -43,9 +43,7 @@ fn shape(file: &str) -> Result<Vec<&std::ffi::OsStr>, String> {
         return Err("the file path holds a NUL byte".to_string());
     }
     if file.ends_with('/') {
-        return Err(format!(
-            "the file path {file:?} ends in '/', so it names a directory"
-        ));
+        return Err(format!("the file path {file:?} ends in '/', so it names a directory"));
     }
     let mut parts = Vec::new();
     for component in Path::new(file).components() {
@@ -73,12 +71,8 @@ fn shape(file: &str) -> Result<Vec<&std::ffi::OsStr>, String> {
 }
 
 fn canonical_root(root: &Path) -> Result<PathBuf, String> {
-    std::fs::canonicalize(root).map_err(|err| {
-        format!(
-            "RESTACT_MCP_FILE_ROOT ({}) is not usable: {err}",
-            root.display()
-        )
-    })
+    std::fs::canonicalize(root)
+        .map_err(|err| format!("RESTACT_MCP_FILE_ROOT ({}) is not usable: {err}", root.display()))
 }
 
 /// Resolve `file` (a path RELATIVE to `root`) for READING by `put_blob`.
@@ -97,12 +91,10 @@ pub(crate) fn resolve_read(root: &Path, file: &str) -> Result<PathBuf, String> {
     let real = std::fs::canonicalize(&joined)
         .map_err(|err| format!("cannot read {file:?} under RESTACT_MCP_FILE_ROOT: {err}"))?;
     if !real.starts_with(&root) {
-        return Err(format!(
-            "{file:?} resolves outside RESTACT_MCP_FILE_ROOT (through a symlink)"
-        ));
+        return Err(format!("{file:?} resolves outside RESTACT_MCP_FILE_ROOT (through a symlink)"));
     }
-    let meta = std::fs::metadata(&real)
-        .map_err(|err| format!("cannot read {file:?} under RESTACT_MCP_FILE_ROOT: {err}"))?;
+    let meta =
+        std::fs::metadata(&real).map_err(|err| format!("cannot read {file:?} under RESTACT_MCP_FILE_ROOT: {err}"))?;
     if !meta.is_file() {
         return Err(format!("{file:?} is not a regular file"));
     }
@@ -121,24 +113,16 @@ pub(crate) fn resolve_read(root: &Path, file: &str) -> Result<PathBuf, String> {
 pub(crate) fn resolve_write(root: &Path, file: &str, overwrite: bool) -> Result<PathBuf, String> {
     let mut parts = shape(file)?;
     let root = canonical_root(root)?;
-    let name = parts
-        .pop()
-        .ok_or_else(|| "the file path names the root itself, not a file".to_string())?;
+    let name = parts.pop().ok_or_else(|| "the file path names the root itself, not a file".to_string())?;
     let mut parent = root.clone();
     for dir in parts {
         parent.push(dir);
         match std::fs::symlink_metadata(&parent) {
             Ok(meta) if meta.file_type().is_symlink() => {
-                return Err(format!(
-                    "{file:?} passes through a symlinked directory; writes never follow a link"
-                ))
+                return Err(format!("{file:?} passes through a symlinked directory; writes never follow a link"))
             }
             Ok(meta) if meta.is_dir() => {}
-            Ok(_) => {
-                return Err(format!(
-                    "{file:?} passes through something that is not a directory"
-                ))
-            }
+            Ok(_) => return Err(format!("{file:?} passes through something that is not a directory")),
             Err(_) => {
                 return Err(format!(
                     "the directory for {file:?} does not exist under RESTACT_MCP_FILE_ROOT; \
@@ -147,21 +131,19 @@ pub(crate) fn resolve_write(root: &Path, file: &str, overwrite: bool) -> Result<
             }
         }
     }
-    let real_parent = std::fs::canonicalize(&parent)
-        .map_err(|err| format!("cannot resolve the directory for {file:?}: {err}"))?;
+    let real_parent =
+        std::fs::canonicalize(&parent).map_err(|err| format!("cannot resolve the directory for {file:?}: {err}"))?;
     if !real_parent.starts_with(&root) {
         return Err(format!("{file:?} resolves outside RESTACT_MCP_FILE_ROOT"));
     }
     let target = real_parent.join(name);
     match std::fs::symlink_metadata(&target) {
-        Ok(meta) if meta.file_type().is_symlink() => Err(format!(
-            "{file:?} is a symlink; a write never goes through a link (even with overwrite)"
-        )),
+        Ok(meta) if meta.file_type().is_symlink() => {
+            Err(format!("{file:?} is a symlink; a write never goes through a link (even with overwrite)"))
+        }
         Ok(meta) if meta.is_dir() => Err(format!("{file:?} is a directory")),
         Ok(meta) if !meta.is_file() => Err(format!("{file:?} is not a regular file")),
-        Ok(_) if !overwrite => Err(format!(
-            "{file:?} already exists; pass overwrite: true to replace it"
-        )),
+        Ok(_) if !overwrite => Err(format!("{file:?} already exists; pass overwrite: true to replace it")),
         Ok(_) => Ok(target),
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(target),
         Err(err) => Err(format!("cannot inspect {file:?}: {err}")),
@@ -173,23 +155,10 @@ pub(crate) fn resolve_write(root: &Path, file: &str, overwrite: bool) -> Result<
 /// interrupted write never leaves a partial file under the real name. Without `overwrite`
 /// the final step is a `hard_link` (which fails on an existing name) rather than a rename,
 /// so a file that appeared since the check is never replaced.
-fn write_atomically(
-    root: &Path,
-    target: &Path,
-    bytes: &[u8],
-    overwrite: bool,
-) -> Result<(), String> {
-    let parent = target
-        .parent()
-        .ok_or_else(|| "the target has no parent directory".to_string())?;
-    let name = target
-        .file_name()
-        .ok_or_else(|| "the target has no file name".to_string())?;
-    let tmp = parent.join(format!(
-        ".{}.restact-mcp-{}.part",
-        name.to_string_lossy(),
-        std::process::id()
-    ));
+fn write_atomically(root: &Path, target: &Path, bytes: &[u8], overwrite: bool) -> Result<(), String> {
+    let parent = target.parent().ok_or_else(|| "the target has no parent directory".to_string())?;
+    let name = target.file_name().ok_or_else(|| "the target has no file name".to_string())?;
+    let tmp = parent.join(format!(".{}.restact-mcp-{}.part", name.to_string_lossy(), std::process::id()));
     let io = |what: &str, err: std::io::Error| format!("{what}: {err}");
     let mut file = OpenOptions::new()
         .write(true)
@@ -266,21 +235,13 @@ fn tool_error(title: &str, detail: &str) -> CallToolResult {
 /// whitespace-only or control characters (it becomes a header value).
 fn check_content_type(content_type: &str) -> Result<(), String> {
     let ok = !content_type.trim().is_empty()
-        && content_type
-            .chars()
-            .all(|c| c.is_ascii_graphic() || c == ' ')
+        && content_type.chars().all(|c| c.is_ascii_graphic() || c == ' ')
         && content_type.contains('/');
     // The host merges a JSON-family body into the object's properties instead of storing
     // a blob (`is_json_media_type`: application/json, text/json, any +json), so a "blob
     // upload" of one would silently rewrite properties. Parameters are ignored.
-    let essence = content_type
-        .split(';')
-        .next()
-        .unwrap_or("")
-        .trim()
-        .to_ascii_lowercase();
-    if ok && (essence == "application/json" || essence == "text/json" || essence.ends_with("+json"))
-    {
+    let essence = content_type.split(';').next().unwrap_or("").trim().to_ascii_lowercase();
+    if ok && (essence == "application/json" || essence == "text/json" || essence.ends_with("+json")) {
         return Err(format!(
             "'content_type' ({content_type:?}) is a JSON type: the host would merge the body \
              into the object's properties instead of storing a blob. Use put_object for \
@@ -291,9 +252,7 @@ fn check_content_type(content_type: &str) -> Result<(), String> {
     if ok {
         Ok(())
     } else {
-        Err(format!(
-            "'content_type' ({content_type:?}) must be a media type like image/png"
-        ))
+        Err(format!("'content_type' ({content_type:?}) must be a media type like image/png"))
     }
 }
 
@@ -305,12 +264,10 @@ pub(crate) async fn call(
     arguments: Option<JsonObject>,
     host: &HostClient,
     bearer: Option<&str>,
+    report: &restact::host::EchoReport,
 ) -> Result<CallToolResult, McpError> {
     let Some(root) = server.file_root() else {
-        return Err(McpError::invalid_params(
-            format!("'{name}' is disabled: RESTACT_MCP_FILE_ROOT is not set"),
-            None,
-        ));
+        return Err(McpError::invalid_params(format!("'{name}' is disabled: RESTACT_MCP_FILE_ROOT is not set"), None));
     };
     let doc = match BridgeServer::discover_for_tool(host, bearer).await? {
         Ok(doc) => doc,
@@ -322,7 +279,7 @@ pub(crate) async fn call(
              advertise; nothing was sent"
         )));
     }
-    let call = host.with_bearer(bearer);
+    let call = host.with_bearer(bearer).with_echo_report(report);
     if name == crate::mcp::admin_tools::PUT_BLOB {
         let args: PutBlobArgs = crate::mcp::forge::deserialize_args(arguments, name)?;
         if let Err(refusal) = crate::mcp::route::check_blob_path(&args.path) {
@@ -354,14 +311,11 @@ pub(crate) async fn call(
         if size == 0 {
             return Ok(tool_error(
                 "file refused",
-                &format!(
-                    "{:?} is empty; the host cannot store an empty binary value; nothing was sent",
-                    args.file
-                ),
+                &format!("{:?} is empty; the host cannot store an empty binary value; nothing was sent", args.file),
             ));
         }
         return match call.put_blob(&args.path, bytes, &args.content_type).await {
-            Ok(Invocation::Ok { status, .. }) => {
+            Ok(reply @ Invocation::Ok { status, .. }) => {
                 let mut result = CallToolResult::success(vec![ContentBlock::text(format!(
                     "Uploaded {size} bytes to '{}' as {}.",
                     args.path, args.content_type
@@ -372,6 +326,7 @@ pub(crate) async fn call(
                     "contentType": args.content_type,
                     "status": status,
                 }));
+                result.content.extend(crate::mcp::tools::non_json_write_note(&reply));
                 Ok(result)
             }
             Ok(Invocation::Problem(problem)) => Ok(problem.into_tool_error()),
@@ -392,11 +347,7 @@ pub(crate) async fn call(
             Err(why) => return Ok(tool_error("file refused", &why)),
         }
     };
-    let cap = if inline {
-        INLINE_MAX_BYTES
-    } else {
-        server.max_blob_bytes()
-    };
+    let cap = if inline { INLINE_MAX_BYTES } else { server.max_blob_bytes() };
     let reply = match call.get_blob_bounded(&args.path, cap).await {
         Ok(BlobFetch::Ok(reply)) => reply,
         Ok(BlobFetch::Problem(problem)) => return Ok(problem.into_tool_error()),
@@ -424,9 +375,7 @@ pub(crate) async fn call(
     out.insert("etag".to_string(), json!(reply.etag));
     let summary = match target {
         Some(target) => {
-            if let Err(why) =
-                write_atomically(root, &target, &reply.bytes, args.overwrite == Some(true))
-            {
+            if let Err(why) = write_atomically(root, &target, &reply.bytes, args.overwrite == Some(true)) {
                 return Ok(tool_error("write failed", &why));
             }
             out.insert("file".to_string(), json!(args.file));
@@ -452,9 +401,7 @@ fn read_bounded(path: &Path, max: usize) -> Result<Result<Vec<u8>, u64>, String>
         .custom_flags(libc::O_NOFOLLOW)
         .open(path)
         .map_err(|err| format!("cannot open the file: {err}"))?;
-    let meta = file
-        .metadata()
-        .map_err(|err| format!("cannot stat the file: {err}"))?;
+    let meta = file.metadata().map_err(|err| format!("cannot stat the file: {err}"))?;
     if !meta.is_file() {
         return Err("not a regular file".to_string());
     }
@@ -503,11 +450,7 @@ mod tests {
             std::fs::create_dir_all(root.join("sub")).unwrap();
             std::fs::write(root.join("sub/b.bin"), b"nested").unwrap();
             std::fs::write(outside.join("secret.txt"), b"secret").unwrap();
-            Fs {
-                base,
-                root,
-                outside,
-            }
+            Fs { base, root, outside }
         }
     }
 
@@ -561,11 +504,7 @@ mod tests {
         assert!(resolve_read(&fs.root, "a.png").is_ok());
         let inside = fs.root.join("a.png");
         let outside = fs.outside.join("secret.txt");
-        for f in [
-            inside.to_str().unwrap(),
-            outside.to_str().unwrap(),
-            "/etc/passwd",
-        ] {
+        for f in [inside.to_str().unwrap(), outside.to_str().unwrap(), "/etc/passwd"] {
             assert!(resolve_read(&fs.root, f).is_err(), "{f} must be refused");
         }
     }
@@ -606,13 +545,7 @@ mod tests {
     fn read_refuses_a_nul_byte_a_trailing_slash_and_a_missing_file() {
         let fs = Fs::new();
         assert!(resolve_read(&fs.root, "a.png").is_ok());
-        for f in [
-            "a.png\0",
-            "a\0.png",
-            "a.png\0/../../x",
-            "a.png/",
-            "missing.png",
-        ] {
+        for f in ["a.png\0", "a\0.png", "a.png\0/../../x", "a.png/", "missing.png"] {
             assert!(resolve_read(&fs.root, f).is_err(), "{f:?} must be refused");
         }
     }
@@ -650,10 +583,7 @@ mod tests {
             ".",
             "./",
         ] {
-            assert!(
-                resolve_write(&fs.root, f, true).is_err(),
-                "{f:?} must be refused even with overwrite"
-            );
+            assert!(resolve_write(&fs.root, f, true).is_err(), "{f:?} must be refused even with overwrite");
         }
     }
 
@@ -680,10 +610,7 @@ mod tests {
     fn write_refuses_an_existing_file_without_overwrite_and_allows_it_with() {
         let fs = Fs::new();
         let err = resolve_write(&fs.root, "a.png", false).unwrap_err();
-        assert!(
-            err.contains("overwrite"),
-            "the refusal must name the option: {err}"
-        );
+        assert!(err.contains("overwrite"), "the refusal must name the option: {err}");
         let got = resolve_write(&fs.root, "a.png", true).unwrap();
         assert!(inside_root(&fs, &got));
         assert_eq!(std::fs::read(fs.root.join("a.png")).unwrap(), b"inside");
@@ -699,16 +626,10 @@ mod tests {
         symlink(fs.root.join("a.png"), fs.root.join("to-inside")).unwrap();
         for f in ["to-secret", "to-dangling", "to-inside"] {
             for overwrite in [false, true] {
-                assert!(
-                    resolve_write(&fs.root, f, overwrite).is_err(),
-                    "{f} (overwrite={overwrite}) must be refused"
-                );
+                assert!(resolve_write(&fs.root, f, overwrite).is_err(), "{f} (overwrite={overwrite}) must be refused");
             }
         }
-        assert_eq!(
-            std::fs::read(fs.outside.join("secret.txt")).unwrap(),
-            b"secret"
-        );
+        assert_eq!(std::fs::read(fs.outside.join("secret.txt")).unwrap(), b"secret");
         assert!(!fs.outside.join("not-yet.txt").exists());
     }
 

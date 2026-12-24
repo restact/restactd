@@ -3,10 +3,12 @@ status: accepted
 amends: [46, 50, 161]
 summary: >-
   The filesystem store's multi-key batch is all or none on any error it returns: hard-linked shadows, stop at the
-  first error, undo by rename and unlink, one objects.json write as the commit point. A rolled-back batch is a known
+  first error, undo by rename and unlink, one appended index record as the commit point. A rolled-back batch is a known
   failure (503, outcome not unknown); a failed undo is torn and keeps the unknown mark. A crash mid-batch can still tear it.
 ---
 # ADR-0184 — The filesystem store's atomic batch rolls back on a write error
+
+Amended by [ADR-0218](0218-object-index-append-only-log.md) (2026-12-22): D3's commit point is one record appended to `objects.log`; D5 also covers an append in doubt, which makes the batch torn even when every row was put back.
 
 **Status.** Accepted 2026-11-24. A maintainer approved the scope (Chris, 2026-11-24: this ADR, with ADR-0185 for the
 commit grant) · **Date:** 2026-11-24 ·
@@ -89,4 +91,4 @@ outcome. A disk-full or permission fault is not a crash, though: the host is ali
 ## References
 `host/src/store.rs` (`FsStore::put_attrs_batch`, `write_batch_rows`, the `BatchRolledBack` and `BatchTorn` faults),
 `host/src/wasm_exec.rs` (`persist_atomic`), `host/src/tests/fs_batch_rollback_tests.rs`,
-`host/src/tests/fs_batch_commit_tests.rs`, `scripts/atomic-test.sh`, ADR-0046, ADR-0050, ADR-0161 D9 and D21, restactd#1793.
+`host/src/tests/fs_batch_commit_tests.rs`, `scripts/cas-test.sh`, ADR-0046, ADR-0050, ADR-0161 D9 and D21, restactd#1793.

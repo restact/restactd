@@ -39,21 +39,27 @@ RESTACT_BASE_URL=https://staging.example.com scripts/run-conformance.sh
 |---|---|---|
 | `RESTACT_BASE_URL` | `http://127.0.0.1:8080` | The server under test; the base URL may carry a path prefix. Paths the runner writes are joined to the base as text; `Location` and `service.openapi` are resolved as RFC 3986 references against the request that returned them, so a server behind a prefix must write them with the prefix. When the base has a path, four more core checks run: `CORE/BASE-01` (discovery answers at the base), `CORE/BASE-02` (the `Location` of an async 202, `service.openapi`, and the `$links` and `$verbs` of an object the run writes each resolve, per RFC 3986, to a URL with the base's origin and path prefix), `CORE/BASE-03` (no discovery `route` carries the prefix) and `CORE/BASE-04` (verb output carries a strict Content-Security-Policy). At a root base URL they are not recorded. |
 | `RESTACT_CONFORMANCE_TOKEN` | *(unset)* | The bearer the runner itself uses for SETUP (fixture deploys, prop declarations). Required once the target host has auth configured — anonymous deploys are `401` and setup aborts. Without it, `OPT/ASYNC-01..03` SKIP when the server declines `Prefer: respond-async` for the anonymous principal. |
-| `RESTACT_TOKEN_ALICE` / `RESTACT_TOKEN_BOB` | *(unset)* | A pair of tokens for two DISTINCT subjects (the delegation checks need them to be literally `alice` and `bob`), enabling the **authorization** checks (owner `200`, anonymous `401`, non-owner `403`, invalid token `401`). Empty/unset → those checks SKIP with "no auth tokens". |
+| `RESTACT_TOKEN_ALICE` / `RESTACT_TOKEN_BOB` | *(unset)* | A pair of tokens for two DISTINCT subjects (the delegation checks need them to be literally `alice` and `bob`), enabling the **authorization** checks (owner `200`, anonymous `401`, non-owner `403`, invalid token `401`). Empty/unset → those checks SKIP with "no auth tokens". A grant creation or change refused `429` is sent again after its `Retry-After` (at most 75 s, three times). |
+| `RESTACT_CONFORMANCE_CORS_ORIGIN` | *(unset)* | An origin the server is configured to allow. `CORE/CORS-01` checks the preflight answers and the allowed and exposed header fields for it; a missing `Access-Control-Allow-Origin` fails. Unset, the check SKIPs. |
 | `RESTACT_CONFORMANCE_REQUIRE_FEATURES` | *(unset)* | Comma-separated feature tokens (`a,b`). A named feature the server does not advertise FAILS instead of SKIPping. |
 | `RESTACT_TOKEN_OPERATOR` | *(unset)* | The operator's bearer, enabling the admin-plane re-own checks and the root-scope replace check (which skips unless its subject is a `sub:` entry of the server's `RESTACT_ADMIN_RESET`). |
 | `RESTACT_TOKEN_GROUPS` | *(unset)* | A bearer whose subject is `gina` with a `groups` claim containing `builders`, enabling the group, delegation and subscription checks. |
 | `RESTACT_TOKEN_CLIENT` | *(unset)* | A bearer whose subject begins `client:`, enabling the delegated client-actor checks. |
 | `RESTACT_TOKEN_DELEGATED_AUD` | *(unset)* | Alice with `aud: ["restact-delegated"]`, validly signed; `CORE/RESERVED-DELEG-AUD-01` expects `401` from a server that does not advertise `delegated-tokens`. |
-| `RESTACT_CONFORMANCE_SECRETS_PATH` | *(unset)* | A path under the secrets mount, used by the delegation secret-value check. |
+| `RESTACT_CONFORMANCE_SECRETS_PATH` | *(unset)* | A path under the secrets mount, used by the delegated `seal` checks (`AUTHZ/DELEG-SECRET-*`) and the `OPT/SECRETS-*` checks (the `seal` verb, the `PUT` refusal, the owner-only birth policy). They write fake secrets under names that start with it and delete them. |
 | `RESTACT_CONFORMANCE_NO_SETUP` | *(unset)* | Set `1` to **skip fixture deployment** — assume the `conf:*` verbs are already deployed. Use when the runner's principal can't deploy, or fixtures are pre-seeded. |
 | `RESTACT_FIX_COUNTER` | *(unset)* | Path to the JavaScript `counter` fixture (source) that increments a `count` attribute; with neither it nor the shipped `counter.js` the declared-data-property checks (`OPT/DATAPROP-*`) SKIP. |
 | `RESTACT_FIX_DEMO` | *(unset)* | Path to the `demo` fixture component (used by some checks). Each unset `RESTACT_FIX_*` variable falls back to its file in `../share/restact-conformance/fixtures/` next to the runner's binary (the release tarball layout); a variable that is set always wins. A wasm fixture variable that is unset or unreadable makes the checks needing it SKIP, naming the variable. |
 | `RESTACT_FIX_WC` | *(unset)* | Path to the `word-count` fixture component. |
 | `RESTACT_CONFORMANCE_ONLY` | *(unset)* | Comma-separated check-id prefixes (`OPT/OBJBIND,AUTHZ/FRESHKEY`); only matching checks run. |
+| `RESTACT_CONFORMANCE_FORCE_FEATURES` | *(unset)* | Comma-separated feature tokens treated as advertised, so checks gated on them run against a server that does not advertise them yet (a test aid). |
 | `RESTACT_CONFORMANCE_TIMING` | *(unset)* | Set to `1` or `true` to append ` [N ms]` to every check line and list the ten slowest checks after the summary. It times the check's own body; fixture setup isn't counted; a check that didn't run shows 0 ms. The output is unchanged when the variable is unset or has any other value. |
 | `RESTACT_CONFORMANCE_NORMALIZED_PATHS` | *(unset)* | Set to `1` for a server whose platform normalizes dot segments first: `CORE/ADDR-03`/`-04` probe the deployed `conf:wc` (SKIP without it) and accept a dotted path that answers as the clean path does, or `400 invalid-input`; `CORE/ADDR-05` (a remaining dot name, literal or percent-encoded) still needs `400 invalid-input`. |
 | `RESTACT_FIX_NET` | *(unset)* | Path to the capability-denial (`net`) fixture component. |
+| `RESTACT_FIX_HTTP` | *(unset)* | Path to the HTTP-verb probe component (`http_probe.wasm`); the `HTTPV-*` checks need it. `RESTACT_FIX_HTTP_QUERY` (`http_probe_query.wasm`) is the query probe the `OPT/HTTPV-QUERY-READ`, `-STAR` and `-FRAMES` checks need; they skip without it. |
+| `RESTACT_FIX_OBJPROBE` | *(unset)* | Path to the write-scope probe (`obj_probe_wscope_sdk.wasm`, base object ops only); every `OPT/WSCOPE-*` check that drives a Wasm verb needs it, except `OPT/WSCOPE-PUBLISH` and the two set-bytes checks. |
+| `RESTACT_FIX_OBJPROBE_EVENT` | *(unset)* | Path to the probe that imports `event` (`obj_probe_sdk.wasm`); only `OPT/WSCOPE-PUBLISH` reads it, and SKIPs naming the variable without it. |
+| `RESTACT_FIX_BYTES` | *(unset)* | Path to the binary-value writer (`bytes_sdk.wasm`); the `OPT/WSCOPE-*` checks that write bytes need it. |
 
 The delegated-schedule checks (`AUTHZ/DELEG-REGISTRATION`, `AUTHZ/DELEG-ELEVATED-DOOR-SCHEDULE`, the schedule leg of `AUTHZ/DELEG-ACTOR`) register their schedules at the server's own minimum interval, which they read from the `400` that a below-floor registration returns ("below the server floor N"; a host that doesn't say gets 10 s), and size each quiet window as that interval plus 6 s. A host with the default floor sees 10 s schedules and 16 s windows. `scripts/conformance-test.sh` starts its hosts with `RESTACT_SCHEDULE_MIN_INTERVAL_SECS=2`. No runner variable sets it. The interval is never below 2 s, even on a host whose floor is lower; a host that accepts a 1 s registration gets the probe as a real schedule, which the runner then deletes. A host whose floor is above about 25 s still times out the fixed `wait_n` and `poll_body` bounds of these checks.
 
@@ -65,14 +71,17 @@ The delegated-schedule checks (`AUTHZ/DELEG-REGISTRATION`, `AUTHZ/DELEG-ELEVATED
 - **Runner deploys fixtures (default).** The suite deploys the `conf:*` verbs it needs via the
   management plane, using `RESTACT_CONFORMANCE_TOKEN` (or anonymously on an open host). The runner's
   principal must be allowed to deploy.
+- **Strict binding.** Against a server reporting `objectBinding` `strict`, the runner
+  creates the object a verb's route hangs from (create-only, as the deploying principal) before each deploy;
+  the checks that assert the binding refusals are exempt and a few non-owner-deploy checks SKIP.
 - **Pre-deployed fixtures.** Deploy the `conf:*` verbs yourself and set
   `RESTACT_CONFORMANCE_NO_SETUP=1`. The suite then only invokes them.
 
 ## Check-id scheme
 
 Every check has an id and a label `<document> §<section>` naming the specification document and
-section that define it. The document is `core`, `objects`, `events`, `delegation`, `connectors` or
-`presentation`; the section is a heading of that draft (`CORE/METH-03` = `core §HTTP Method
+section that define it. The document is `core`, `objects`, `events`, `delegation`, `connectors`,
+`presentation`, `http-verbs` or `mcp`; the section is a heading of that draft (`CORE/METH-03` = `core §HTTP Method
 Semantics`: a GET on an action is `405`; `OPT/OBJLIST-01` = `objects §Object collection listing`;
 `AUTHZ/DELEG-EXCHANGE` = `delegation §Delegated tokens`). The id prefix is `CORE/<AREA>-NN` for a
 mandatory-core behavior and `OPT/<AREA>-NN` for a token-gated feature (e.g. `OPT/COMP-03` = a
@@ -105,7 +114,33 @@ stderr do not change; an unknown format exits 2 like an unknown profile.
   required resource limits (wall-clock `504`, memory `507`); discovery + `OPTIONS` +
   descriptor `kind`/`binding` vocabulary; discovery shape + a valid consistency level.
 - **Idempotency-Key** (`REC/IDEM-01`): a server that honours it replays the original result (or
-  refuses the changed payload with `422`); a server that re-executes is a SKIP.
+  refuses the changed payload with `422`); runs only on a server that advertises `idempotency-key`, else a SKIP; with no `RESTACT_CONFORMANCE_TOKEN` it skips if the repeat re-executes, because a server may ignore an anonymous caller's key.
+- **Keyed asynchronous repeats** (`OPT/IDEM-ASYNC`): a `Prefer: respond-async` repeat under the same key
+  returns the original result without running the action again, under the same operation name or another one;
+  a repeat with another body may be refused `422`. It skips with no `RESTACT_CONFORMANCE_TOKEN`, when the
+  server answers synchronously, and when it cannot tell: a `429`, `503` or `504`, an operation still running
+  after 30 s or ended in one of those errors, an operation evicted before its result could be compared, or a
+  direct `200` that differs from the operation's result, since the draft fixes no common form. A second run
+  fails in every case.
+- **Single rules:** an unknown deploy parameter is refused and deploys nothing (`OPT/DEPLOY-UNKNOWN-PARAM`; a
+  missing `errors` entry is a WARN); on the verb-property plane `%7Bid%7D` names the wildcard
+  (`OPT/WILDCARD-PROP-01`) and elsewhere an object named `{id}` is an ordinary object
+  (`CORE/WILDCARD-NAME-01`); a hook→write→hook chain ends (`OPT/HOOK-CHAIN-BOUND`: its count stays still for 10 s; one still firing
+  after 30 s fails above 256 firings and skips at or below, and reads refused `429` skip it); under strict
+  binding an object `DELETE` needs the authority a direct delete of each bound verb needs
+  (`AUTHZ/CASCADE-PARITY`, with the two-subject tokens). The last and the wildcard check skip when
+  `OPTIONS` on a verb's `policy` or `code` answers `404`, or shows no `PUT` on `policy` or no `DELETE` on `code`;
+  `AUTHZ/CASCADE-PARITY` also when it shows no `GET` on `policy`.
+- **Refusing the cascade** (feature `delete-refuse-cascade`): `?_cascade=refuse` on an object `DELETE` is refused
+  while a verb would go with the object, and another value is `400` (`OPT/DELETE-REFUSE-CASCADE`); it changes no
+  answer to a caller already refused (`AUTHZ/CASCADE-REFUSE-PARITY`, with the two-subject tokens).
+- **Repeats of a running request** (`OPT/IDEM-IN-FLIGHT`, `OPT/WEBHOOK-IN-FLIGHT`): a repeat under the key
+  of a request still running does not execute; it waits, or is refused `409` `request-in-flight` with
+  `Retry-After`. A second delivery of a signed webhook still running is refused that way at once, so a
+  server that holds it for more than 10 seconds fails. Both hold a run open with a JavaScript verb and skip
+  without that tier. With no `RESTACT_CONFORMANCE_TOKEN`, `OPT/IDEM-IN-FLIGHT` skips when the server ignores
+  the anonymous caller's key. The webhook check also needs `RESTACT_CONFORMANCE_WEBHOOK_SECRET_PATH` and
+  `RESTACT_CONFORMANCE_WEBHOOK_OWNER`.
 - **`SHOULD`:** a compute limit answers a runaway loop with `429 cpu-budget` (`CORE/LIM-02`); a WARN
   if not. A server with no per-verb compute limit answers the setup's `fuel` declaration with `501`; the
   setup then deploys that fixture again without it.
@@ -115,7 +150,7 @@ stderr do not change; an unknown format exits 2 like an unknown profile.
   cycle / depth / fan-out → `508`, a shared budget that ends a runaway callee at the compute or the
   wall-clock limit, wildcard targets, runs-as-owner); capability
   denial (`403 disallowed-import`); the code/policy/meta management plane (read/replace code, read/
-  replace policy), per-property `OPTIONS` Allow sets, `415`, oversized-upload `413`, and the code
+  replace policy), per-property `OPTIONS` Allow sets, `CORE/META-ENTRY` (`meta`'s `route`/`verb` equal the discovery entry) and `CORE/VPROP-HEAD` (`Allow` names `HEAD` wherever it names `GET`), `415`, oversized-upload `413`, and the code
   DELETE round-trip; conditional requests (`If-None-Match` → `304`, `If-Match` → `412`); async
   operations (`202`/poll/cancel); the data plane (object listing, declared data properties,
   property inheritance, object policy, object binding); the JavaScript and Python tiers; lifecycle
@@ -137,7 +172,7 @@ stderr do not change; an unknown format exits 2 like an unknown profile.
 - **Exit 0, a mix of PASS + SKIP** — conformant. The SKIPs are features this server doesn't
   advertise; they are not gaps.
 - **Any FAIL** — a real violation (a MUST, or an advertised feature that misbehaves). Fix it.
-- **A WARN** — a `SHOULD` not met; review, but the run still passes.
+- **A WARN** — a `SHOULD` not met, whole check or one part of it; review, but the run still passes.
 - **All-SKIP for a feature you expected** — the server isn't advertising it. Check
   `service.features` in discovery and the host's config/build (an env kill-switch, a missing Cargo
   feature). To get a feature *tested*, advertise it — then it must actually work.

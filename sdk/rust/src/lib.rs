@@ -50,7 +50,7 @@
 //!
 //! ```toml
 //! [dependencies]
-//! restact-sdk = "0.1"                          # add features = ["compose"] etc. to widen the world
+//! restact-sdk = "0.1.0-rc.1"                   # add features = ["compose"] etc. to widen the world
 //!
 //! [lib]
 //! crate-type = ["cdylib"]
@@ -73,7 +73,7 @@
 //! ```
 //!
 //! The resulting `target/wasm32-wasip2/release/<crate>.wasm` is the component you upload to a
-//! REST:ACT host (`POST /v1/modules?verb=docs:wordCount&kind=function`).
+//! REST:ACT host (`POST /act/modules?verb=docs:wordCount&kind=function`).
 
 #[cfg(all(feature = "json", feature = "object"))]
 mod canonical;
@@ -139,8 +139,8 @@ const _: () = {
 // exported `invoke` becomes a `Guest` trait; the world-used `Payload`/
 // `InvocationError` sit at the bindings root; `LogLevel` lives in the `types`
 // interface module (the `plugin` world doesn't `use` it — `host` does).
-pub use bindings::{Guest as InvokeGuest, InvocationError, Payload};
 pub use bindings::rest_act::plugin::types::LogLevel;
+pub use bindings::{Guest as InvokeGuest, InvocationError, Payload};
 
 /// A structured verb error. Maps to an HTTP status + RFC 9457 Problem Details at
 /// the host. Alias of the generated `InvocationError`; the [`ErrorExt`]
@@ -222,10 +222,25 @@ pub mod http {
         pub fn method() -> String {
             raw::method()
         }
+        /// The path of the API root as a client reaches it: the path prefix of the server's base URL,
+        /// then `/act`. The same in every frame. Needs feature `request-api-root`.
+        pub fn api_root() -> String {
+            raw::api_root()
+        }
         /// The value of a request header the verb declared in `request_headers` (case-insensitive),
         /// or `None` when the request does not carry it. An undeclared name is `invalid-input`.
         pub fn header(name: &str) -> Result<Option<String>, Error> {
             raw::header(name)
+        }
+        /// The first value of a query parameter the verb declared in `request_query`, or `None` when the
+        /// request lacks it. An undeclared name is `invalid-input`.
+        pub fn query(name: &str) -> Result<Option<String>, Error> {
+            raw::query(name)
+        }
+        /// Every value of a declared query parameter, in the order sent; empty when the request lacks it. An
+        /// undeclared name is `invalid-input`.
+        pub fn query_all(name: &str) -> Result<Vec<String>, Error> {
+            raw::query_all(name)
         }
     }
 
@@ -323,7 +338,9 @@ pub mod object {
         /// null is `invalid-input` (a property is never null).
         fn try_from(v: serde_json::Value) -> Result<Self, Error> {
             match v {
-                serde_json::Value::Null => Err(<Error as crate::ErrorExt>::invalid_input("a property value may not be null")),
+                serde_json::Value::Null => {
+                    Err(<Error as crate::ErrorExt>::invalid_input("a property value may not be null"))
+                }
                 serde_json::Value::String(s) => Ok(PropertyValue::Text(s)),
                 other => Ok(PropertyValue::Json(crate::canonical::canonical(&other))),
             }
@@ -338,9 +355,13 @@ pub mod object {
             match p {
                 PropertyValue::Text(s) => Ok(serde_json::Value::String(s)),
                 PropertyValue::Json(t) => match serde_json::from_str::<serde_json::Value>(&t) {
-                    Ok(serde_json::Value::Null) => Err(<Error as crate::ErrorExt>::invalid_input("json property value is null")),
+                    Ok(serde_json::Value::Null) => {
+                        Err(<Error as crate::ErrorExt>::invalid_input("json property value is null"))
+                    }
                     Ok(v) => Ok(v),
-                    Err(e) => Err(<Error as crate::ErrorExt>::invalid_input(format!("malformed json property value: {e}"))),
+                    Err(e) => {
+                        Err(<Error as crate::ErrorExt>::invalid_input(format!("malformed json property value: {e}")))
+                    }
                 },
             }
         }
@@ -376,6 +397,26 @@ pub mod object {
     pub fn remove_at(path: &str, name: &str) -> Result<(), Error> {
         raw::remove_at(path, name)
     }
+    /// Delete the bound object `this` (feature `object-delete`), with the authority a data-plane `DELETE` of it
+    /// needs. A component that calls it links only on a host that advertises `object-delete`, and a
+    /// `function` verb gets `forbidden-side-effect`.
+    pub fn delete() -> Result<(), Error> {
+        raw::delete()
+    }
+    /// Delete ANOTHER object by path (feature `object-delete`), with the authority a data-plane `DELETE` of that object
+    /// needs, as `delete`.
+    pub fn delete_at(path: &str) -> Result<(), Error> {
+        raw::delete_at(path)
+    }
+    /// Remove only the binary value of the bound object `this` (feature `object-binary-write`), the inverse of
+    /// `set_bytes`; its properties, `$owner` and `$policy` stay. An object holding no binary value succeeds.
+    pub fn remove_bytes() -> Result<(), Error> {
+        raw::remove_bytes()
+    }
+    /// `remove_bytes` for ANOTHER object by path, under the cross-object intersection of `set_at`.
+    pub fn remove_bytes_at(path: &str) -> Result<(), Error> {
+        raw::remove_bytes_at(path)
+    }
     /// Write the runs-as caller's real subject to a property of the bound object `this`, returning nothing.
     pub fn set_subject(name: &str) -> Result<(), Error> {
         raw::set_subject(name)
@@ -407,10 +448,13 @@ pub mod object {
         raw::set_at_if(path, name, &value, expected.as_ref())
     }
     /// The shape of the bound object `this` (readable properties + children + verbs).
+    /// A call examines at most the first 10,000 direct children in path order, readable
+    /// or not, so the bound counts children the caller cannot read; use [`query`] to see
+    /// them all.
     pub fn shape() -> ObjectShape {
         raw::shape()
     }
-    /// The shape of ANOTHER object by path.
+    /// The shape of ANOTHER object by path, with the same 10,000-child bound as [`shape`].
     pub fn shape_at(path: &str) -> ObjectShape {
         raw::shape_at(path)
     }
@@ -439,16 +483,18 @@ pub mod object {
     }
 
     /// One page of [`query`] results, its rows, and the keyset cursor that continues
-    /// it. A cursor is OPAQUE: it is a host-sealed token carried in `order_value`, with `path`
-    /// empty. Thread the one you were handed back in unchanged; a cursor the host did not
-    /// issue for this exact query and caller is refused, and the invocation fails with
-    /// `invalid-input`.
+    /// it. A cursor is OPAQUE: the server chooses what both members hold. Thread the one you were
+    /// handed back in unchanged and never build or read one; a server may refuse, with
+    /// `invalid-input`, a cursor it did not issue for the same query and caller.
     pub use raw::{QueryCursor, QueryObject, QueryPage};
 
     /// An ordered, prefix-scoped, ACL-filtered, cursor-paginated object query
     /// (feature `verb-object-query`) — a whole page of objects' readable
     /// property maps in ONE host crossing, instead of the O(rows × properties)
     /// `get_at` loop a collection view otherwise costs.
+    ///
+    /// `prefix` is empty or ends in `/`, as the object-listing prefix; any other prefix, or one ending
+    /// in `/` that no object path can begin with, fails the invocation with `invalid-input`.
     ///
     /// `order_by` orders LEXICOGRAPHICALLY over the string value (`None` = path
     /// order), so push down only orderings whose stored encoding is lexicographically

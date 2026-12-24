@@ -45,7 +45,9 @@ interface llm {
     /// is set. `max-output-tokens` is clamped to the host ceiling, never raised
     /// past it. The Connectors draft's §Model Completion includes these bounds:
     /// at most 64 messages and 64 KiB per request, and at most 4 calls per
-    /// invocation tree.
+    /// invocation tree. A finite `temperature` goes to the provider as
+    /// given and is never dropped silently; the reference host refuses a non-finite
+    /// one with `invalid-input`.
     record completion-request {
         connector: string,
         system: option<string>,
@@ -78,9 +80,12 @@ interface llm {
     /// on it). `stop-reason` is protocol-normalized (`"end"` | `"max-tokens"` |
     /// `"stop-sequence"` | `"other"`) by the provider adapter — normalization
     /// loses counterparty nuance by design. `model` is the model the
-    /// counterparty reports having actually used.
+    /// counterparty reports having actually used. `dropped-content` is true
+    /// when the server left a non-text block of the provider's response out of
+    /// `text`, false otherwise; it is not a refusal.
     record completion {
         text: string,
+        dropped-content: bool,
         stop-reason: string,
         model: string,
         usage: usage,

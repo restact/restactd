@@ -20,8 +20,8 @@ use serde_json::{json, Value};
 use tower::ServiceExt;
 
 use crate::app_state::AppState;
-use crate::tests::grants_tests::{backends, token, uniq, SECRET};
 use crate::store::{sha256_hex, Attrs, Store};
+use crate::tests::grants_tests::{backends, token, uniq, SECRET};
 use crate::wasm_exec::WasmtimeExecutor;
 
 const PUBLIC_READ: &str = r#"{"read":["public"],"write":["owner"],"delete":["owner"]}"#;
@@ -71,7 +71,15 @@ impl Fx {
         format!("{}/{rest}", self.root)
     }
 
-    async fn call(&self, method: &str, uri: &str, who: &str, ctype: Option<&str>, body: &[u8], hdrs: &[(&str, &str)]) -> Resp {
+    async fn call(
+        &self,
+        method: &str,
+        uri: &str,
+        who: &str,
+        ctype: Option<&str>,
+        body: &[u8],
+        hdrs: &[(&str, &str)],
+    ) -> Resp {
         let mut b = Request::builder().method(method).uri(uri).header(header::AUTHORIZATION, format!("Bearer {who}"));
         if let Some(c) = ctype {
             b = b.header(header::CONTENT_TYPE, c);
@@ -89,26 +97,31 @@ impl Fx {
     }
 
     async fn get(&self, who: &str, path: &str) -> Resp {
-        self.call("GET", &format!("/v1/{path}"), who, None, b"", &[]).await
+        self.call("GET", &format!("/act/{path}"), who, None, b"", &[]).await
     }
     async fn get_meta_policy_raw(&self, who: &str, path: &str) -> Resp {
-        self.call("GET", &format!("/v1/{path}?meta=policy&raw=1"), who, None, b"", &[]).await
+        self.call("GET", &format!("/act/{path}?meta=policy&raw=1"), who, None, b"", &[]).await
     }
     async fn put(&self, who: &str, path: &str, body: &str, if_match: Option<&str>) -> Resp {
         let h: Vec<(&str, &str)> = if_match.map(|t| ("if-match", t)).into_iter().collect();
-        self.call("PUT", &format!("/v1/{path}"), who, Some("application/json"), body.as_bytes(), &h).await
+        self.call("PUT", &format!("/act/{path}"), who, Some("application/json"), body.as_bytes(), &h).await
     }
     async fn must_put(&self, who: &str, path: &str, body: &str) {
         let r = self.put(who, path, body, None).await;
-        assert!(matches!(r.status, StatusCode::CREATED | StatusCode::NO_CONTENT), "setup PUT {path}: {} {}", r.status, r.text());
+        assert!(
+            matches!(r.status, StatusCode::CREATED | StatusCode::NO_CONTENT),
+            "setup PUT {path}: {} {}",
+            r.status,
+            r.text()
+        );
     }
     async fn put_bin(&self, who: &str, path: &str, ctype: &str, bytes: &[u8], if_match: Option<&str>) -> Resp {
         let h: Vec<(&str, &str)> = if_match.map(|t| ("if-match", t)).into_iter().collect();
-        self.call("PUT", &format!("/v1/{path}"), who, Some(ctype), bytes, &h).await
+        self.call("PUT", &format!("/act/{path}"), who, Some(ctype), bytes, &h).await
     }
     async fn delete(&self, who: &str, path: &str, if_match: Option<&str>) -> Resp {
         let h: Vec<(&str, &str)> = if_match.map(|t| ("if-match", t)).into_iter().collect();
-        self.call("DELETE", &format!("/v1/{path}"), who, None, b"", &h).await
+        self.call("DELETE", &format!("/act/{path}"), who, None, b"", &h).await
     }
     async fn tag(&self, who: &str, path: &str) -> String {
         let r = self.get(who, path).await;
@@ -128,7 +141,6 @@ fn quoted_sha(bytes: &[u8]) -> String {
 
 /// Cell 1. A `$policy`-only write changes the tag; the body is byte-identical. Fails today: the
 /// tag is over the readable map, which never holds `$policy`, so it does not move.
-#[tokio::test]
 async fn adr0148_c1_a_policy_write_changes_the_tag_and_not_the_body() {
     for b in backends() {
         let n = b.name;
@@ -147,7 +159,6 @@ async fn adr0148_c1_a_policy_write_changes_the_tag_and_not_the_body() {
 
 /// Cell 2. A stale tag (taken before a `$policy`-only write) is refused on a member PUT, a
 /// `$policy` PUT and a DELETE, each writing nothing; each then succeeds with the current tag.
-#[tokio::test]
 async fn adr0148_c2_a_stale_tag_is_refused_and_nothing_is_written() {
     for b in backends() {
         let n = b.name;
@@ -166,7 +177,11 @@ async fn adr0148_c2_a_stale_tag_is_refused_and_nothing_is_written() {
         let other = r#"{"read":["owner"],"write":["owner"],"delete":["owner"]}"#;
         let r = fx.put(&fx.alice, &o, &format!(r#"{{"$policy":{other}}}"#), Some(&t0)).await;
         assert_eq!(r.status, StatusCode::PRECONDITION_FAILED, "[{n}] $policy PUT with a pre-policy tag: {}", r.text());
-        assert_eq!(fx.get_meta_policy_raw(&fx.alice, &o).await.body, policy_before.body, "[{n}] the policy is unchanged");
+        assert_eq!(
+            fx.get_meta_policy_raw(&fx.alice, &o).await.body,
+            policy_before.body,
+            "[{n}] the policy is unchanged"
+        );
 
         let r = fx.delete(&fx.alice, &o, Some(&t0)).await;
         assert_eq!(r.status, StatusCode::PRECONDITION_FAILED, "[{n}] DELETE with a pre-policy tag: {}", r.text());
@@ -185,7 +200,6 @@ async fn adr0148_c2_a_stale_tag_is_refused_and_nothing_is_written() {
 
 /// Cell 3. A `$policy: null` removal changes the tag; the same removal with the pre-removal tag
 /// is `412` and the policy remains.
-#[tokio::test]
 async fn adr0148_c3_a_policy_removal_changes_the_tag_and_a_stale_removal_is_refused() {
     for b in backends() {
         let n = b.name;
@@ -211,7 +225,6 @@ async fn adr0148_c3_a_policy_removal_changes_the_tag_and_a_stale_removal_is_refu
 /// Cell 4. Re-`PUT` of the exact stored `$policy` (no member) leaves the tag unchanged. Guard
 /// against a tag that moves on every write; red today only through the setup, so it also pins
 /// that the tag covers the policy at all (a different policy moves it).
-#[tokio::test]
 async fn adr0148_c4_an_identical_policy_rewrite_leaves_the_tag_unchanged() {
     for b in backends() {
         let n = b.name;
@@ -232,7 +245,6 @@ async fn adr0148_c4_an_identical_policy_rewrite_leaves_the_tag_unchanged() {
 
 /// Cell 6. bob (a reader, not a manager) sees the tag change on a `$policy` write while his body
 /// does not, and his `?meta=policy` stays `404`.
-#[tokio::test]
 async fn adr0148_c6_a_reader_sees_the_tag_change_and_nothing_else() {
     for b in backends() {
         let n = b.name;
@@ -245,7 +257,7 @@ async fn adr0148_c6_a_reader_sees_the_tag_change_and_nothing_else() {
         let g1 = fx.get(&fx.bob, &o).await;
         assert_eq!(g1.body, g0.body, "[{n}] bob's body does not change");
         assert_ne!(g1.etag(), g0.etag(), "[{n}] ADR-0148 D9: bob's tag changes");
-        let m = fx.call("GET", &format!("/v1/{o}?meta=policy"), &fx.bob, None, b"", &[]).await;
+        let m = fx.call("GET", &format!("/act/{o}?meta=policy"), &fx.bob, None, b"", &[]).await;
         assert_eq!(m.status, StatusCode::NOT_FOUND, "[{n}] bob's ?meta=policy is still not found: {}", m.text());
     }
 }
@@ -258,7 +270,6 @@ fn readable_of(r: &Resp) -> Attrs {
 
 /// Cell 7(a). The served tag equals neither sha256(JCS(readable)) nor the same over readable
 /// plus `$owner` and `$policy`: the key stops offline guessing.
-#[tokio::test]
 async fn adr0148_c7a_the_tag_is_not_a_plain_hash_of_anything_a_reader_can_compute() {
     for b in backends() {
         let n = b.name;
@@ -269,22 +280,33 @@ async fn adr0148_c7a_the_tag_is_not_a_plain_hash_of_anything_a_reader_can_comput
         let tag = g.etag();
         let readable = readable_of(&g);
         assert_eq!(tag.len(), 66, "[{n}] the tag keeps its format: quoted, 64 hex digits: {tag}");
-        assert_ne!(tag, quoted_sha(&crate::canonical_json::canonical_json_map(&readable)), "[{n}] not sha256(JCS(readable))");
+        assert_ne!(
+            tag,
+            quoted_sha(&crate::canonical_json::canonical_json_map(&readable)),
+            "[{n}] not sha256(JCS(readable))"
+        );
         let stored = fx.stored(&o);
         // `$owner` and `$policy` as stored, and `$policy` as the parsed object.
         let mut with = readable.clone();
         with.insert("$owner".into(), stored["$owner"].clone());
         with.insert("$policy".into(), stored["$policy"].clone());
-        assert_ne!(tag, quoted_sha(&crate::canonical_json::canonical_json_map(&with)), "[{n}] not sha256(JCS(readable + stored $owner/$policy))");
+        assert_ne!(
+            tag,
+            quoted_sha(&crate::canonical_json::canonical_json_map(&with)),
+            "[{n}] not sha256(JCS(readable + stored $owner/$policy))"
+        );
         if let Some(parsed) = stored["$policy"].as_str().and_then(|s| serde_json::from_str::<Value>(s).ok()) {
             with.insert("$policy".into(), parsed);
-            assert_ne!(tag, quoted_sha(&crate::canonical_json::canonical_json_map(&with)), "[{n}] not sha256(JCS(readable + parsed $policy))");
+            assert_ne!(
+                tag,
+                quoted_sha(&crate::canonical_json::canonical_json_map(&with)),
+                "[{n}] not sha256(JCS(readable + parsed $policy))"
+            );
         }
     }
 }
 
 /// Cell 7(b). Two paths with identical members, owner and policy have different tags.
-#[tokio::test]
 async fn adr0148_c7b_the_tag_is_bound_to_the_path() {
     for b in backends() {
         let n = b.name;
@@ -303,7 +325,6 @@ async fn adr0148_c7b_the_tag_is_bound_to_the_path() {
 /// serve the same tag for the same state. The tag is first required to be the keyed form, so
 /// this fails today for the same reason as 7(a) and guards agreement after the change. The cross-node
 /// check on PostgreSQL is `scripts/postgres-test.sh` Phase T.
-#[tokio::test]
 async fn adr0148_c7c_the_server_and_a_worker_key_serve_one_tag() {
     use crate::coordinator::InProcessCoordinator;
     use crate::wasm_exec::StoreRole;
@@ -318,7 +339,8 @@ async fn adr0148_c7c_the_server_and_a_worker_key_serve_one_tag() {
             quoted_sha(&crate::canonical_json::canonical_json_map(&readable_of(&server.get(&server.bob, &o).await))),
             "[{n}] the tag must be the keyed form before agreement means anything"
         );
-        let coordinator: Arc<dyn crate::coordinator::Coordinator> = Arc::new(InProcessCoordinator::new(b.store.clone()).expect("coordinator"));
+        let coordinator: Arc<dyn crate::coordinator::Coordinator> =
+            Arc::new(InProcessCoordinator::new(b.store.clone()).expect("coordinator"));
         let key = crate::page_token::worker_key(b.store.as_ref()).expect("the worker loads the server's key");
         let worker_exec = WasmtimeExecutor::with_backends_and_cache(
             b.store.clone(),
@@ -335,7 +357,8 @@ async fn adr0148_c7c_the_server_and_a_worker_key_serve_one_tag() {
         let st = crate::tests::http_tests::mk_state(Arc::new(worker_exec), Some(SECRET.to_vec()), Default::default());
         let mut st = Arc::try_unwrap(st).unwrap_or_else(|_| panic!("state already shared"));
         st.store = b.store.clone();
-        let worker = Fx { st: Arc::new(st), root: server.root.clone(), alice: server.alice.clone(), bob: server.bob.clone() };
+        let worker =
+            Fx { st: Arc::new(st), root: server.root.clone(), alice: server.alice.clone(), bob: server.bob.clone() };
         assert_eq!(worker.get(&worker.bob, &o).await.etag(), t_server, "[{n}] the worker's key derives the same tag");
         // A conditional write through the worker accepts the server's tag.
         let r = worker.put(&worker.alice, &o, r#"{"a":"2"}"#, Some(&t_server)).await;
@@ -347,18 +370,26 @@ async fn adr0148_c7c_the_server_and_a_worker_key_serve_one_tag() {
 
 /// Cell 8 (inheritance on). An anchor's `$policy` write changes the anchor's tag and not a
 /// governed descendant's (ADR-0148 D3).
-#[tokio::test]
 async fn adr0148_c8_an_anchors_policy_write_changes_its_tag_and_not_a_descendants() {
     for b in backends() {
         let n = b.name;
         let fx = Fx::on(b.store.clone(), true);
         let anchor = fx.p("anchor");
         let child = fx.p("anchor/child");
-        let anchor_policy = |extra: &str| format!(r#"{{"$policy":{{"inherit":true,"read":["public"],"write":["owner"],"delete":["owner"]{extra}}}}}"#);
+        let anchor_policy = |extra: &str| {
+            format!(r#"{{"$policy":{{"inherit":true,"read":["public"],"write":["owner"],"delete":["owner"]{extra}}}}}"#)
+        };
         fx.must_put(&fx.alice, &anchor, &anchor_policy("")).await;
         fx.must_put(&fx.alice, &child, r#"{"a":"1"}"#).await;
         let (ta, tc) = (fx.tag(&fx.alice, &anchor).await, fx.tag(&fx.alice, &child).await);
-        let r = fx.put(&fx.alice, &anchor, r#"{"$policy":{"inherit":true,"read":["public"],"write":["owner","sub:bob"],"delete":["owner"]}}"#, None).await;
+        let r = fx
+            .put(
+                &fx.alice,
+                &anchor,
+                r#"{"$policy":{"inherit":true,"read":["public"],"write":["owner","sub:bob"],"delete":["owner"]}}"#,
+                None,
+            )
+            .await;
         assert_eq!(r.status, StatusCode::NO_CONTENT, "[{n}] {}", r.text());
         assert_ne!(fx.tag(&fx.alice, &anchor).await, ta, "[{n}] the anchor's tag changes with its own policy");
         assert_eq!(fx.tag(&fx.alice, &child).await, tc, "[{n}] ADR-0148 D3: the descendant's tag does not");
@@ -368,7 +399,6 @@ async fn adr0148_c8_an_anchors_policy_write_changes_its_tag_and_not_a_descendant
 // ---- cell 9: binary ------------------------------------------------------------------------
 
 /// Cell 9(a). A binary tag is not the content hash; a `304` repeats it.
-#[tokio::test]
 async fn adr0148_c9a_a_binary_tag_is_not_the_content_hash() {
     for b in backends() {
         let n = b.name;
@@ -379,7 +409,7 @@ async fn adr0148_c9a_a_binary_tag_is_not_the_content_hash() {
         assert_eq!(g.body, PNG, "[{n}] control: the bytes");
         let tag = g.etag();
         assert_ne!(tag, quoted_sha(PNG), "[{n}] ADR-0148 D5: the binary tag is no longer the content hash");
-        let c = fx.call("GET", &format!("/v1/{o}"), &fx.alice, None, b"", &[("if-none-match", &tag)]).await;
+        let c = fx.call("GET", &format!("/act/{o}"), &fx.alice, None, b"", &[("if-none-match", &tag)]).await;
         assert_eq!(c.status, StatusCode::NOT_MODIFIED, "[{n}]");
         assert_eq!(c.etag(), tag, "[{n}] the 304 repeats the tag");
     }
@@ -387,7 +417,6 @@ async fn adr0148_c9a_a_binary_tag_is_not_the_content_hash() {
 
 /// ADR-0148 D1 (amended 2026-11-07): a JSON member written onto a binary object is part of the
 /// binary tag, so a stale-tag member `PUT` is `412` and writes nothing.
-#[tokio::test]
 async fn adr0148_c9d_a_member_write_on_a_binary_object_stales_the_tag() {
     for b in backends() {
         let n = b.name;
@@ -410,7 +439,6 @@ async fn adr0148_c9d_a_member_write_on_a_binary_object_stales_the_tag() {
 /// with the pre-policy tag are `412`; with the current tag they succeed. (If a host refuses the
 /// JSON `$policy` write on a binary object, the setup assert names it and the cell moves to
 /// reassignment, as in cell 5.)
-#[tokio::test]
 async fn adr0148_c9b_a_policy_write_on_a_binary_object_stales_the_tag() {
     for b in backends() {
         let n = b.name;
@@ -432,12 +460,15 @@ async fn adr0148_c9b_a_policy_write_on_a_binary_object_stales_the_tag() {
         let r = fx.put_bin(&fx.alice, &o, "image/png", b"new-bytes", Some(&cur)).await;
         assert!(r.status.is_success(), "[{n}] binary PUT with the current tag: {} {}", r.status, r.text());
         let cur = fx.tag(&fx.alice, &o).await;
-        assert_eq!(fx.delete(&fx.alice, &o, Some(&cur)).await.status, StatusCode::NO_CONTENT, "[{n}] DELETE with the current tag");
+        assert_eq!(
+            fx.delete(&fx.alice, &o, Some(&cur)).await.status,
+            StatusCode::NO_CONTENT,
+            "[{n}] DELETE with the current tag"
+        );
     }
 }
 
 /// Cell 9(c). The same bytes under another content type have another tag.
-#[tokio::test]
 async fn adr0148_c9c_the_content_type_is_in_the_binary_tag() {
     for b in backends() {
         let n = b.name;
@@ -456,7 +487,6 @@ async fn adr0148_c9c_the_content_type_is_in_the_binary_tag() {
 /// Cell 10. For a JSON and a binary object that store `$owner` and `$policy`, the tag `GET` serves
 /// satisfies `If-Match` on `PUT` and `DELETE` and refuses `If-None-Match` on `PUT` with `412`.
 /// The last step (a `$policy` write stales the served tag) is what makes it red today.
-#[tokio::test]
 async fn adr0148_c10_the_tag_get_serves_is_the_tag_writes_compare() {
     for b in backends() {
         let n = b.name;
@@ -479,19 +509,50 @@ async fn adr0148_c10_the_tag_get_serves_is_the_tag_writes_compare() {
                 assert_eq!(fx.put_bin(&fx.alice, &o, "image/png", PNG, None).await.status, StatusCode::CREATED);
                 fx.must_put(&fx.alice, &o, &format!(r#"{{"$policy":{PUBLIC_READ_WRITE}}}"#)).await;
             }
-            assert!(fx.stored(&o).contains_key("$owner") && fx.stored(&o).contains_key("$policy"), "[{n}] {kind}: setup stores both");
+            assert!(
+                fx.stored(&o).contains_key("$owner") && fx.stored(&o).contains_key("$policy"),
+                "[{n}] {kind}: setup stores both"
+            );
             let t = fx.tag(&fx.alice, &o).await;
-            let r = fx.call("PUT", &format!("/v1/{o}"), &fx.alice, Some("application/json"), br#"{"a":"x"}"#, &[("if-none-match", &t)]).await;
-            assert_eq!(r.status, StatusCode::PRECONDITION_FAILED, "[{n}] {kind}: If-None-Match with the served tag: {}", r.text());
+            let r = fx
+                .call(
+                    "PUT",
+                    &format!("/act/{o}"),
+                    &fx.alice,
+                    Some("application/json"),
+                    br#"{"a":"x"}"#,
+                    &[("if-none-match", &t)],
+                )
+                .await;
+            assert_eq!(
+                r.status,
+                StatusCode::PRECONDITION_FAILED,
+                "[{n}] {kind}: If-None-Match with the served tag: {}",
+                r.text()
+            );
             let r = write(if kind == "json" { r#"{"a":"2"}"# } else { "next-bytes" }, Some(t.clone())).await;
-            assert!(r.status.is_success(), "[{n}] {kind}: If-Match with the served tag on PUT: {} {}", r.status, r.text());
+            assert!(
+                r.status.is_success(),
+                "[{n}] {kind}: If-Match with the served tag on PUT: {} {}",
+                r.status,
+                r.text()
+            );
             let t2 = fx.tag(&fx.alice, &o).await;
             // A policy write stales the tag the next GET served.
             fx.must_put(&fx.alice, &o, &format!(r#"{{"$policy":{PUBLIC_READ}}}"#)).await;
             let r = fx.delete(&fx.alice, &o, Some(&t2)).await;
-            assert_eq!(r.status, StatusCode::PRECONDITION_FAILED, "[{n}] {kind}: ADR-0148: a stale tag refuses DELETE: {}", r.text());
+            assert_eq!(
+                r.status,
+                StatusCode::PRECONDITION_FAILED,
+                "[{n}] {kind}: ADR-0148: a stale tag refuses DELETE: {}",
+                r.text()
+            );
             let t3 = fx.tag(&fx.alice, &o).await;
-            assert_eq!(fx.delete(&fx.alice, &o, Some(&t3)).await.status, StatusCode::NO_CONTENT, "[{n}] {kind}: DELETE with the served tag");
+            assert_eq!(
+                fx.delete(&fx.alice, &o, Some(&t3)).await.status,
+                StatusCode::NO_CONTENT,
+                "[{n}] {kind}: DELETE with the served tag"
+            );
         }
     }
 }
@@ -500,7 +561,6 @@ async fn adr0148_c10_the_tag_get_serves_is_the_tag_writes_compare() {
 
 /// ADR-0148 §Threat model. A caller who may not write gets `403`, never a `412` that would show
 /// whether a tag matched, on the state the new tag now covers (a policy it cannot see).
-#[tokio::test]
 async fn adr0148_neg_a_non_writer_gets_403_not_412_with_a_stale_or_a_current_tag() {
     for b in backends() {
         let n = b.name;
@@ -521,4 +581,40 @@ async fn adr0148_neg_a_non_writer_gets_403_not_412_with_a_stale_or_a_current_tag
         }
         assert!(fx.stored(&o).contains_key("$policy"), "[{n}] nothing changed");
     }
+}
+
+#[test]
+fn adr0148_policy_etag_change_stale_and_reader_cases() {
+    crate::tests::test_support::run_isolated_async_cases!(
+        unpaused;
+        adr0148_c1_a_policy_write_changes_the_tag_and_not_the_body,
+        adr0148_c2_a_stale_tag_is_refused_and_nothing_is_written,
+        adr0148_c3_a_policy_removal_changes_the_tag_and_a_stale_removal_is_refused,
+        adr0148_c4_an_identical_policy_rewrite_leaves_the_tag_unchanged,
+        adr0148_c6_a_reader_sees_the_tag_change_and_nothing_else,
+    );
+}
+
+#[test]
+fn adr0148_etag_opacity_path_binding_worker_and_anchor_cases() {
+    crate::tests::test_support::run_isolated_async_cases!(
+        unpaused;
+        adr0148_c7a_the_tag_is_not_a_plain_hash_of_anything_a_reader_can_compute,
+        adr0148_c7b_the_tag_is_bound_to_the_path,
+        adr0148_c7c_the_server_and_a_worker_key_serve_one_tag,
+        adr0148_c8_an_anchors_policy_write_changes_its_tag_and_not_a_descendants,
+    );
+}
+
+#[test]
+fn adr0148_binary_etag_comparison_and_non_writer_cases() {
+    crate::tests::test_support::run_isolated_async_cases!(
+        unpaused;
+        adr0148_c9a_a_binary_tag_is_not_the_content_hash,
+        adr0148_c9d_a_member_write_on_a_binary_object_stales_the_tag,
+        adr0148_c9b_a_policy_write_on_a_binary_object_stales_the_tag,
+        adr0148_c9c_the_content_type_is_in_the_binary_tag,
+        adr0148_c10_the_tag_get_serves_is_the_tag_writes_compare,
+        adr0148_neg_a_non_writer_gets_403_not_412_with_a_stale_or_a_current_tag,
+    );
 }

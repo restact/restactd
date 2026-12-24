@@ -3,8 +3,7 @@
 # default). A library user takes `default-features = false`, so clap, toml, rustix and the MCP
 # stack stay out of its graph.
 #
-# The licence is inherited from the workspace (Apache-2.0); `publish = false` until the release
-# task decides the crates.io question (#476).
+# The licence is inherited from the workspace (Apache-2.0).
 [package]
 name = "restact"
 version.workspace = true
@@ -16,7 +15,6 @@ readme = "README.md"
 keywords = ["rest", "webassembly", "cli", "mcp", "http"]
 categories = ["command-line-utilities", "web-programming::http-client"]
 include = ["src/**", "build/**", "build.rs", "tests/fixtures/**", "Cargo.toml", "/README.md"]
-publish = false
 description = "The REST:ACT command line and client core: HostClient, discovery, RFC 9457 problems, the safe route builder"
 
 [[bin]]
@@ -25,37 +23,13 @@ path = "src/main.rs"
 required-features = ["cli"]
 
 [[test]]
-name = "mcp_bearer_per_host"
-required-features = ["mcp"]
-
-[[test]]
-name = "mcp_debug_log_leak"
-required-features = ["mcp"]
-
-[[test]]
-name = "mcp_list_cache_fields"
-required-features = ["mcp"]
-
-[[test]]
-name = "mcp_listen_guard"
-required-features = ["mcp"]
-
-[[test]]
-name = "mcp_openapi_no_ambient_proxy"
-required-features = ["mcp"]
-
-[[test]]
-name = "mcp_target_token"
-required-features = ["mcp"]
-
-[[test]]
-name = "public_text_425"
+name = "mcp_bin"
 required-features = ["mcp"]
 
 [features]
 default = ["cli", "mcp"]
 # The command line: argument parsing, the config and credentials files, the binary itself.
-cli = ["dep:clap", "dep:toml", "dep:rustix", "dep:tokio", "tokio/macros", "tokio/signal"]
+cli = ["dep:clap", "dep:toml", "dep:rustix", "dep:ring", "dep:tokio", "tokio/macros", "tokio/signal"]
 # `restact mcp`: the MCP bridge (cli/src/mcp/). Its async stack (rmcp, axum, the multi-thread
 # tokio runtime) is built only with this feature, and the runtime starts only inside the
 # subcommand. Without it, `restact mcp` exits 2 naming the feature.
@@ -73,7 +47,7 @@ mcp = [
 ]
 # The request-capturing mock host (`restact::testing`). Off by default so the library carries
 # no test-server code; the bridge and this crate's own tests turn it on.
-testing = ["dep:tokio"]
+testing = ["dep:tokio", "tokio/macros"]
 
 [dependencies]
 anyhow = "1"
@@ -86,7 +60,8 @@ reqwest = { version = "0.13", default-features = false, features = ["rustls-no-p
 rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
 rustls-platform-verifier = "0.7"
 serde = { version = "1", features = ["derive"] }
-serde_json = "1"
+# float_roundtrip: numbers parse to the binary64 their text names, as the host does.
+serde_json = { version = "1", features = ["float_roundtrip"] }
 # The mock host in `restact::testing` and the binary's runtime use tokio directly.
 tokio = { version = "1", features = ["io-util", "net", "rt", "time"], optional = true }
 # Argument parsing, trimmed the way restactd's is (no colour, no env feature, no cargo feature).
@@ -103,7 +78,7 @@ toml = { version = "1", optional = true }
 # `StreamableHttpService` threads each POST's `http::request::Parts` into every MCP request's
 # extensions, which is how `bearer::bearer_override` sees the caller's own `Authorization` header
 # per request with no extra middleware.
-rmcp = { version = "=3.9.0", default-features = false, features = ["server", "transport-io", "transport-streamable-http-server"], optional = true }
+rmcp = { version = "=3.16.0", default-features = false, features = ["server", "transport-io", "transport-streamable-http-server"], optional = true }
 # Hosts rmcp's `StreamableHttpService` (a tower service) at `/mcp` when `RESTACT_MCP_LISTEN` is set
 # (transport.rs). `default-features = false`: just `http1` and `tokio` to nest a tower service
 # behind a TCP listener; all request handling stays inside rmcp.
@@ -116,17 +91,22 @@ http = { version = "1", optional = true }
 # `serde_yaml` (archived, RUSTSEC-2024-0320): `serde-saphyr` is pure Rust with no `unsafe-libyaml`.
 # A discovery-advertised document comes from a possibly hostile host, hence `fetch_and_parse`'s size
 # cap and client timeouts.
-serde-saphyr = { version = "~2.1", default-features = false, features = ["deserialize"], optional = true }
+serde-saphyr = { version = "~2.2", default-features = false, features = ["deserialize"], optional = true }
 # `openapi::fetch_and_parse`'s capped streaming read of `reqwest::Response::bytes_stream()`.
 futures-util = { version = "0.3", optional = true }
 # `libc::O_NOFOLLOW` for the blob file opens (blobs.rs): the per-target constant, no `unsafe`.
 libc = { version = "0.2", optional = true }
-# SHA-256 for tool-name suffixes (tools.rs); already in the tree through rustls, adds no crate.
+# SHA-256 and random bytes: tool-name suffixes (tools.rs) and the grant PKCE pair.
 ring = { version = "0.17", default-features = false, optional = true }
 
 [target.'cfg(unix)'.dependencies]
 # geteuid, for the credentials file's owner check. Already in the tree through wasmtime.
 rustix = { version = "1", default-features = false, features = ["std", "process", "fs"], optional = true }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+# The login Keychain behind the grant secret store; the versions rustls-platform-verifier already resolves.
+security-framework = { version = "=3.7.0", default-features = false }
+security-framework-sys = { version = "=2.17.0", default-features = false }
 
 [dev-dependencies]
 # Turns the `testing` feature on for this crate's own unit and integration tests, so
@@ -136,6 +116,8 @@ tokio = { version = "1", features = ["macros", "rt-multi-thread", "io-util", "ne
 # A local https origin with a certificate from an unknown CA (tests/tls_untrusted_ca.rs).
 rcgen = { version = "0.14.7", default-features = false, features = ["pem", "ring"] }
 tokio-rustls = { version = "0.26", default-features = false, features = ["ring"] }
+# The mock grant host checks a PKCE challenge against its verifier (tests/grant_support).
+ring = { version = "0.17", default-features = false }
 
 [lints]
 workspace = true

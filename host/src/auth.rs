@@ -24,7 +24,7 @@ use sha2::Sha256;
 type HmacSha256 = Hmac<Sha256>;
 
 /// The authenticated caller. An anonymous principal has no subject.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Principal {
     /// The authenticated subject, or `None` for an anonymous caller.
     pub subject: Option<String>,
@@ -48,7 +48,7 @@ pub struct Principal {
 }
 
 /// Path-scoped read-only confinement carried by a sub-token principal (ADR-0092
-/// D1). Minted by `POST /v1/tokens/sub` ([`crate::sub_tokens`]) and recognized on
+/// D1). Minted by `POST /act/tokens/sub` ([`crate::sub_tokens`]) and recognized on
 /// the ordinary HS256 bearer path by [`authenticate`] when the token's `aud`
 /// claim is [`SUBTOKEN_AUD`].
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -113,31 +113,19 @@ pub struct TrustedHeaders {
 /// when the configured subject header is absent or empty on this request (e.g. a
 /// service-token request that should authenticate via bearer instead). This NEVER
 /// returns an anonymous principal: a `Some` always carries a subject.
-pub fn principal_from_trusted_headers(
-    headers: &HeaderMap,
-    cfg: &TrustedHeaders,
-) -> Option<Principal> {
+pub fn principal_from_trusted_headers(headers: &HeaderMap, cfg: &TrustedHeaders) -> Option<Principal> {
     // Off unless the operator configured a subject header.
     let subject_header = cfg.subject_header.as_deref()?;
     // Absent / non-UTF-8 / empty → fall through to the bearer path.
-    let subject = headers
-        .get(subject_header)
-        .and_then(|v| v.to_str().ok())
-        .map(str::trim)
-        .filter(|s| !s.is_empty())?
-        .to_string();
+    let subject =
+        headers.get(subject_header).and_then(|v| v.to_str().ok()).map(str::trim).filter(|s| !s.is_empty())?.to_string();
     // Roles: comma- and/or whitespace-separated (proxies differ); drop empties.
     let roles = cfg
         .roles_header
         .as_deref()
         .and_then(|name| headers.get(name))
         .and_then(|v| v.to_str().ok())
-        .map(|s| {
-            s.split(|c: char| c == ',' || c.is_whitespace())
-                .filter(|t| !t.is_empty())
-                .map(String::from)
-                .collect()
-        })
+        .map(|s| s.split(|c: char| c == ',' || c.is_whitespace()).filter(|t| !t.is_empty()).map(String::from).collect())
         .unwrap_or_default();
     // Scopes: whitespace-separated, mirroring the `scope` claim split below.
     let scopes = cfg
@@ -153,21 +141,9 @@ pub fn principal_from_trusted_headers(
         .as_deref()
         .and_then(|name| headers.get(name))
         .and_then(|v| v.to_str().ok())
-        .map(|s| {
-            s.split(|c: char| c == ',' || c.is_whitespace())
-                .filter(|t| !t.is_empty())
-                .map(String::from)
-                .collect()
-        })
+        .map(|s| s.split(|c: char| c == ',' || c.is_whitespace()).filter(|t| !t.is_empty()).map(String::from).collect())
         .unwrap_or_default();
-    Some(Principal {
-        subject: Some(subject),
-        scopes,
-        roles,
-        groups,
-        claims: BTreeMap::new(),
-        sub_scope: None,
-    })
+    Some(Principal { subject: Some(subject), scopes, roles, groups, claims: BTreeMap::new(), sub_scope: None })
 }
 
 #[derive(Debug)]
@@ -184,7 +160,7 @@ struct Claims {
     roles: Option<Vec<String>>,
     groups: Option<Vec<String>>,
     /// `aud` (ADR-0092 D2/D3): when a member equals [`SUBTOKEN_AUD`], this
-    /// token is a path-scoped sub-token minted by `POST /v1/tokens/sub`, not
+    /// token is a path-scoped sub-token minted by `POST /act/tokens/sub`, not
     /// an ordinary bearer — routed to [`sub_token_principal`] instead of the
     /// ordinary path. RFC 7519 §4.1.3 permits `aud` to be EITHER a single
     /// string OR an array of strings; [`AudClaim`]'s deserializer accepts
@@ -272,16 +248,11 @@ pub fn authenticate(
     // principal is built, so a delegated token can never be served as its
     // subject's ordinary bearer.
     if claims.aud.as_ref().is_some_and(|a| a.contains(DELEGATED_AUD)) {
-        return Err(AuthError::InvalidToken(
-            "delegated tokens are not accepted by this server".into(),
-        ));
+        return Err(AuthError::InvalidToken("delegated tokens are not accepted by this server".into()));
     }
     Ok(Principal {
         subject: claims.sub,
-        scopes: claims
-            .scope
-            .map(|s| s.split_whitespace().map(String::from).collect())
-            .unwrap_or_default(),
+        scopes: claims.scope.map(|s| s.split_whitespace().map(String::from).collect()).unwrap_or_default(),
         roles: claims.roles.unwrap_or_default(),
         groups: claims.groups.unwrap_or_default(),
         claims: extra,
@@ -322,12 +293,7 @@ pub(crate) fn verified_delegated_claims(
     }
     Some(DelegatedClaims {
         sub: c.sub,
-        act_sub: c
-            .act
-            .as_ref()
-            .and_then(|a| a.get("sub"))
-            .and_then(|s| s.as_str())
-            .map(String::from),
+        act_sub: c.act.as_ref().and_then(|a| a.get("sub")).and_then(|s| s.as_str()).map(String::from),
         grant: c.grant.and_then(|g| g.as_str().map(String::from)),
     })
 }
@@ -377,9 +343,7 @@ pub(crate) fn aud_names_delegated(claims: &serde_json::Value) -> bool {
 /// even though the minter could read it directly — narrower than "exactly the
 /// minting principal's matchers", never wider.
 fn sub_token_principal(claims: Claims) -> Result<Principal, AuthError> {
-    let prefix = claims
-        .prefix
-        .ok_or_else(|| AuthError::InvalidToken("sub-token missing 'prefix' claim".into()))?;
+    let prefix = claims.prefix.ok_or_else(|| AuthError::InvalidToken("sub-token missing 'prefix' claim".into()))?;
     Ok(Principal {
         subject: claims.sub,
         scopes: Vec::new(),
@@ -394,7 +358,7 @@ fn sub_token_principal(claims: Claims) -> Result<Principal, AuthError> {
 }
 
 /// Mint an HS256 JWT over `claims` with `secret` — the sole production signer
-/// (ADR-0092 D2; `POST /v1/tokens/sub`). The verifier side (`verify_hs256`
+/// (ADR-0092 D2; `POST /act/tokens/sub`). The verifier side (`verify_hs256`
 /// below) always checks HS256 regardless of a token's header, so minting always
 /// declares it truthfully.
 pub(crate) fn mint_hs256(claims: &serde_json::Value, secret: &[u8]) -> String {
@@ -793,10 +757,7 @@ mod tests {
         let mut mac = HmacSha256::new_from_slice(b"Jefe").unwrap();
         mac.update(b"what do ya want for nothing?");
         let hex: String = mac.finalize().into_bytes().iter().map(|b| format!("{b:02x}")).collect();
-        assert_eq!(
-            hex,
-            "5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843"
-        );
+        assert_eq!(hex, "5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843");
     }
 
     /// Mint an HS256 token over the given header + payload JSON with `secret`.
@@ -813,43 +774,41 @@ mod tests {
         mint(r#"{"alg":"HS256","typ":"JWT"}"#, payload_json, SECRET)
     }
 
+    /// `clock_zero_refuses_a_token_with_a_valid_exp`: Every token has an `exp`, so the clock guard covers every token.
     #[test]
-    fn valid_token_yields_principal() {
+    fn hs256_authentication_basics_and_rejections() {
+        // Valid token yields principal with no sub_scope.
         let t = hs256(r#"{"sub":"alice","exp":9999999999}"#);
         let p = authenticate(Some(&t), Some(SECRET), 1000, None).unwrap();
         assert_eq!(p.subject.as_deref(), Some("alice"));
         assert!(!p.is_anonymous());
-    }
+        assert!(p.sub_scope.is_none());
 
-    #[test]
-    fn no_token_is_anonymous() {
+        // No token or whitespace-only bearer is anonymous.
         let p = authenticate(None, Some(SECRET), 1000, None).unwrap();
         assert!(p.is_anonymous());
         assert_eq!(p.label(), "anonymous");
         // whitespace-only bearer is also anonymous
         assert!(authenticate(Some("   "), Some(SECRET), 1000, None).unwrap().is_anonymous());
-    }
 
-    #[test]
-    fn token_without_secret_is_rejected() {
-        let t = hs256(r#"{"sub":"alice","exp":9999999999}"#);
+        // Token without configured secret is rejected.
         assert!(authenticate(Some(&t), None, 1000, None).is_err());
-    }
 
-    #[test]
-    fn expired_token_rejected() {
-        let t = hs256(r#"{"sub":"alice","exp":100}"#);
-        assert!(verify_hs256(&t, SECRET, 200, None).is_err());
-        // still valid one second before expiry
-        assert!(verify_hs256(&t, SECRET, 99, None).is_ok());
-    }
+        // alg:none / unsigned / garbage signature rejected.
+        // alg is ignored; the signature is what matters. An alg:none token with
+        // an empty / garbage signature must fail HMAC verification.
+        let h = URL_SAFE_NO_PAD.encode(r#"{"alg":"none","typ":"JWT"}"#);
+        let payload = URL_SAFE_NO_PAD.encode(r#"{"sub":"attacker","exp":9999999999}"#);
+        let none_token = format!("{h}.{payload}.");
+        assert!(verify_hs256(&none_token, SECRET, 1000, None).is_err(), "alg:none empty sig");
+        let garbage_sig = format!("{h}.{payload}.{}", URL_SAFE_NO_PAD.encode("garbage"));
+        assert!(verify_hs256(&garbage_sig, SECRET, 1000, None).is_err(), "alg:none garbage sig");
 
-    #[test]
-    fn clock_zero_does_not_resurrect_expired_token() {
-        // SEC-M3 regression: with the wall clock unavailable (now == 0) an
-        // expired token must NOT validate.
-        let t = hs256(r#"{"sub":"alice","exp":100}"#);
-        assert!(verify_hs256(&t, SECRET, 0, None).is_err());
+        // Wrong secret and wrong segment counts rejected.
+        assert!(verify_hs256(&t, b"different-secret", 1000, None).is_err(), "wrong secret");
+        for bad in ["a.b", "a.b.c.d", "nodots"] {
+            assert!(verify_hs256(bad, SECRET, 1000, None).is_err(), "bad segments: {bad}");
+        }
     }
 
     // ---- exp is mandatory and the lifetime is capped (ADR-0176) ----------------------------
@@ -858,51 +817,15 @@ mod tests {
         format!("{:?}", r.expect_err("token must be refused"))
     }
 
-    /// A token with no `exp` never expires, so a leaked one is a permanent credential: it is
-    /// refused on every entry point that verifies an HS256 token.
+    /// `expired_token_rejected`: still valid one second before expiry
     #[test]
-    fn a_token_with_no_exp_is_refused_on_every_entry_point() {
-        let msg = refusal(authenticate(Some(&hs256(r#"{"sub":"alice"}"#)), Some(SECRET), 1000, None));
-        assert!(msg.contains("missing exp"), "{msg}");
-        // Positive control: the same claims with an exp verify, so the refusal above is the exp.
-        assert!(authenticate(Some(&hs256(r#"{"sub":"alice","exp":9999999999}"#)), Some(SECRET), 1000, None).is_ok());
+    fn hs256_expiry_and_nbf_leeway() {
+        // With the wall clock unavailable (now == 0) an
+        // expired token must NOT validate.
+        let t = hs256(r#"{"sub":"alice","exp":100}"#);
+        assert!(verify_hs256(&t, SECRET, 200, None).is_err(), "expired");
+        assert!(verify_hs256(&t, SECRET, 99, None).is_ok(), "1s before expiry");
 
-        let sub = hs256(&format!(r#"{{"sub":"alice","aud":"{SUBTOKEN_AUD}","prefix":"ws/1"}}"#));
-        let msg = refusal(authenticate(Some(&sub), Some(SECRET), 1000, None));
-        assert!(msg.contains("missing exp"), "an exp-less sub-token: {msg}");
-        let sub_ok = hs256(&format!(r#"{{"sub":"alice","aud":"{SUBTOKEN_AUD}","prefix":"ws/1","exp":9999999999}}"#));
-        assert!(authenticate(Some(&sub_ok), Some(SECRET), 1000, None).is_ok(), "control: a sub-token with exp");
-
-        let deleg = |exp: &str| {
-            hs256(&format!(
-                r#"{{"sub":"alice","aud":"{DELEGATED_AUD}","act":{{"sub":"bob"}},"grant":"g1"{exp}}}"#
-            ))
-        };
-        let no_exp = deleg("");
-        assert!(verified_delegated_claims(&no_exp, SECRET, 1000, None).is_none(), "claims of an exp-less delegated token");
-        assert!(!is_verified_delegated(&no_exp, SECRET, 1000, None), "an exp-less delegated token is not verified");
-        let with_exp = deleg(r#","exp":9999999999"#);
-        assert!(verified_delegated_claims(&with_exp, SECRET, 1000, None).is_some(), "control: delegated token with exp");
-        assert!(is_verified_delegated(&with_exp, SECRET, 1000, None), "control: delegated token with exp");
-    }
-
-    /// A null `exp` is the same as an absent one: it must not parse into a token that never expires.
-    #[test]
-    fn a_null_exp_is_refused_like_a_missing_one() {
-        let msg = refusal(authenticate(Some(&hs256(r#"{"sub":"alice","exp":null}"#)), Some(SECRET), 1000, None));
-        assert!(msg.contains("missing exp"), "{msg}");
-    }
-
-    /// Every token has an `exp`, so the clock guard covers every token.
-    #[test]
-    fn clock_zero_refuses_a_token_with_a_valid_exp() {
-        let t = hs256(r#"{"sub":"alice","exp":9999999999}"#);
-        let msg = refusal(authenticate(Some(&t), Some(SECRET), 0, None));
-        assert!(msg.contains("clock unavailable"), "{msg}");
-    }
-
-    #[test]
-    fn nbf_is_honoured_with_one_minute_of_leeway() {
         let at = |nbf: &str| hs256(&format!(r#"{{"sub":"alice","exp":9999999999,"nbf":{nbf}}}"#));
         assert!(authenticate(Some(&at("1060")), Some(SECRET), 1000, None).is_ok(), "nbf = now + 60");
         let msg = refusal(authenticate(Some(&at("1061")), Some(SECRET), 1000, None));
@@ -911,51 +834,91 @@ mod tests {
         assert!(msg.contains("bad claims"), "a non-integer nbf: {msg}");
     }
 
+    /// A token with no `exp` (or null `exp`) is refused on every entry point; clock==0 refuses all tokens.
+    ///
+    /// `a_token_with_no_exp_is_refused_on_every_entry_point`: A token with no `exp` never expires, so a leaked one is a permanent credential: it is
+    /// refused on every entry point that verifies an HS256 token.
+    ///
+    /// `a_null_exp_is_refused_like_a_missing_one`: A null `exp` is the same as an absent one: it must not parse into a token that never expires.
+    #[test]
+    fn hs256_mandatory_exp_and_clock_zero_guards() {
+        // Clock zero refuses both expired and valid-exp tokens (SEC-M3).
+        let expired = hs256(r#"{"sub":"alice","exp":100}"#);
+        assert!(verify_hs256(&expired, SECRET, 0, None).is_err(), "clock 0 expired");
+        let valid_exp = hs256(r#"{"sub":"alice","exp":9999999999}"#);
+        let msg = refusal(authenticate(Some(&valid_exp), Some(SECRET), 0, None));
+        assert!(msg.contains("clock unavailable"), "clock 0 valid exp: {msg}");
+
+        // Missing or null exp refused on ordinary bearer, sub-token, and delegated token entry points.
+        let msg = refusal(authenticate(Some(&hs256(r#"{"sub":"alice"}"#)), Some(SECRET), 1000, None));
+        assert!(msg.contains("missing exp"), "missing exp: {msg}");
+        let msg = refusal(authenticate(Some(&hs256(r#"{"sub":"alice","exp":null}"#)), Some(SECRET), 1000, None));
+        assert!(msg.contains("missing exp"), "null exp: {msg}");
+        // Positive control: the same claims with an exp verify, so the refusal above is the exp.
+        assert!(authenticate(Some(&valid_exp), Some(SECRET), 1000, None).is_ok(), "control: with exp");
+
+        let sub = hs256(&format!(r#"{{"sub":"alice","aud":"{SUBTOKEN_AUD}","prefix":"ws/1"}}"#));
+        let msg = refusal(authenticate(Some(&sub), Some(SECRET), 1000, None));
+        assert!(msg.contains("missing exp"), "an exp-less sub-token: {msg}");
+        let sub_ok = hs256(&format!(r#"{{"sub":"alice","aud":"{SUBTOKEN_AUD}","prefix":"ws/1","exp":9999999999}}"#));
+        assert!(authenticate(Some(&sub_ok), Some(SECRET), 1000, None).is_ok(), "control: a sub-token with exp");
+
+        let deleg = |exp: &str| {
+            hs256(&format!(r#"{{"sub":"alice","aud":"{DELEGATED_AUD}","act":{{"sub":"bob"}},"grant":"g1"{exp}}}"#))
+        };
+        let no_exp = deleg("");
+        assert!(
+            verified_delegated_claims(&no_exp, SECRET, 1000, None).is_none(),
+            "claims of an exp-less delegated token"
+        );
+        assert!(!is_verified_delegated(&no_exp, SECRET, 1000, None), "an exp-less delegated token is not verified");
+        let with_exp = deleg(r#","exp":9999999999"#);
+        assert!(
+            verified_delegated_claims(&with_exp, SECRET, 1000, None).is_some(),
+            "control: delegated token with exp"
+        );
+        assert!(is_verified_delegated(&with_exp, SECRET, 1000, None), "control: delegated token with exp");
+    }
+
     const WEEK: u64 = 604_800;
 
+    /// `the_lifetime_cap_does_not_overflow`: `exp` near `u64::MAX` must be refused by the cap, not wrap past it.
+    ///
+    /// `the_lifetime_cap_reaches_authenticate_and_the_delegated_entry_points`: The cap applies to every token class: a sub-token and a delegated token
+    /// over it are refused with the same rule.
     #[test]
-    fn the_lifetime_cap_is_inclusive_with_sixty_seconds_of_leeway() {
+    fn hs256_lifetime_cap_boundaries_and_entry_points() {
         let now = 1000;
         let at = |life: u64| hs256(&format!(r#"{{"sub":"alice","exp":{}}}"#, now + life));
-        for life in [3600, WEEK, WEEK + 60] {
+        for life in [1, 3600, WEEK, WEEK + 60] {
             assert!(verify_hs256(&at(life), SECRET, now, Some(WEEK)).is_ok(), "life {life}");
         }
         let msg = format!("{:?}", verify_hs256(&at(WEEK + 61), SECRET, now, Some(WEEK)).err().expect("over cap"));
-        assert!(msg.contains("lifetime"), "{msg}");
         // The cap is a ceiling on the remaining lifetime, so nothing is refused for being short.
-        assert!(verify_hs256(&at(1), SECRET, now, Some(WEEK)).is_ok());
+        assert!(msg.contains("lifetime"), "{msg}");
         // No cap: the same over-cap token is accepted, as is a far-future one.
-        assert!(verify_hs256(&at(WEEK + 61), SECRET, now, None).is_ok());
+        assert!(verify_hs256(&at(WEEK + 61), SECRET, now, None).is_ok(), "no cap allows over-week");
         let far = hs256(r#"{"sub":"alice","exp":9999999999}"#);
-        assert!(verify_hs256(&far, SECRET, now, None).is_ok(), "no cap");
+        assert!(verify_hs256(&far, SECRET, now, None).is_ok(), "no cap far");
         let msg = format!("{:?}", verify_hs256(&far, SECRET, now, Some(WEEK)).err().expect("far exp"));
         assert!(msg.contains("lifetime"), "{msg}");
-    }
 
-    /// `exp` near `u64::MAX` must be refused by the cap, not wrap past it.
-    #[test]
-    fn the_lifetime_cap_does_not_overflow() {
-        let t = hs256(&format!(r#"{{"sub":"alice","exp":{}}}"#, u64::MAX));
-        assert!(verify_hs256(&t, SECRET, 1000, Some(WEEK)).is_err());
-        assert!(verify_hs256(&t, SECRET, 1000, Some(u64::MAX)).is_ok(), "a cap that large saturates");
-    }
+        // u64::MAX must not overflow.
+        let max_t = hs256(&format!(r#"{{"sub":"alice","exp":{}}}"#, u64::MAX));
+        assert!(verify_hs256(&max_t, SECRET, now, Some(WEEK)).is_err(), "u64::MAX over cap");
+        assert!(verify_hs256(&max_t, SECRET, now, Some(u64::MAX)).is_ok(), "cap u64::MAX saturates");
 
-    /// The cap applies to every token class: a sub-token and a delegated token
-    /// over it are refused with the same rule.
-    #[test]
-    fn the_lifetime_cap_reaches_authenticate_and_the_delegated_entry_points() {
-        let over = |extra: &str| {
-            hs256(&format!(r#"{{"sub":"alice","exp":{}{extra}}}"#, 1000 + WEEK + 61))
-        };
-        assert!(authenticate(Some(&over("")), Some(SECRET), 1000, Some(WEEK)).is_err());
-        assert!(authenticate(Some(&over("")), Some(SECRET), 1000, None).is_ok());
+        // Cap reaches authenticate, sub-tokens, and delegated entry points.
+        let over = |extra: &str| hs256(&format!(r#"{{"sub":"alice","exp":{}{extra}}}"#, now + WEEK + 61));
+        assert!(authenticate(Some(&over("")), Some(SECRET), now, Some(WEEK)).is_err());
+        assert!(authenticate(Some(&over("")), Some(SECRET), now, None).is_ok());
         let sub = over(&format!(r#","aud":"{SUBTOKEN_AUD}","prefix":"ws/1""#));
-        assert!(authenticate(Some(&sub), Some(SECRET), 1000, Some(WEEK)).is_err(), "an over-cap sub-token");
+        assert!(authenticate(Some(&sub), Some(SECRET), now, Some(WEEK)).is_err(), "an over-cap sub-token");
         let deleg = over(&format!(r#","aud":"{DELEGATED_AUD}","act":{{"sub":"bob"}},"grant":"g1""#));
-        assert!(verified_delegated_claims(&deleg, SECRET, 1000, Some(WEEK)).is_none());
-        assert!(!is_verified_delegated(&deleg, SECRET, 1000, Some(WEEK)));
-        assert!(verified_delegated_claims(&deleg, SECRET, 1000, None).is_some(), "control: no cap");
-        assert!(is_verified_delegated(&deleg, SECRET, 1000, None), "control: no cap");
+        assert!(verified_delegated_claims(&deleg, SECRET, now, Some(WEEK)).is_none());
+        assert!(!is_verified_delegated(&deleg, SECRET, now, Some(WEEK)));
+        assert!(verified_delegated_claims(&deleg, SECRET, now, None).is_some(), "control: no cap");
+        assert!(is_verified_delegated(&deleg, SECRET, now, None), "control: no cap");
     }
 
     #[test]
@@ -977,33 +940,12 @@ mod tests {
         assert!(e.contains("RESTACT_JWT_MAX_TTL_SECS"), "{e}");
     }
 
+    /// `token_mint_claims_round_trip_through_the_verifier_with_the_same_names`: restact#505: `restactd token mint` builds its claims through one function and signs them
+    /// with `mint_hs256`, so the command and the verifier cannot disagree on claim names. This
+    /// fails to compile until `mint_cli_claims` exists with exactly this signature.
     #[test]
-    fn alg_none_and_unsigned_rejected() {
-        // alg is ignored; the signature is what matters. An alg:none token with
-        // an empty / garbage signature must fail HMAC verification.
-        let h = URL_SAFE_NO_PAD.encode(r#"{"alg":"none","typ":"JWT"}"#);
-        let p = URL_SAFE_NO_PAD.encode(r#"{"sub":"attacker","exp":9999999999}"#);
-        let none_token = format!("{h}.{p}.");
-        assert!(verify_hs256(&none_token, SECRET, 1000, None).is_err());
-        let garbage_sig = format!("{h}.{p}.{}", URL_SAFE_NO_PAD.encode("garbage"));
-        assert!(verify_hs256(&garbage_sig, SECRET, 1000, None).is_err());
-    }
-
-    #[test]
-    fn wrong_secret_rejected() {
-        let t = hs256(r#"{"sub":"alice","exp":9999999999}"#);
-        assert!(verify_hs256(&t, b"different-secret", 1000, None).is_err());
-    }
-
-    #[test]
-    fn wrong_segment_count_rejected() {
-        assert!(verify_hs256("a.b", SECRET, 1000, None).is_err());
-        assert!(verify_hs256("a.b.c.d", SECRET, 1000, None).is_err());
-        assert!(verify_hs256("nodots", SECRET, 1000, None).is_err());
-    }
-
-    #[test]
-    fn scopes_roles_groups_and_scalar_claims_are_extracted() {
+    fn claims_extraction_and_cli_mint_round_trip() {
+        // Direct claims extraction: scopes, roles, groups, flattened scalars.
         let t = hs256(
             r#"{"sub":"bob","exp":9999999999,"scope":"read write","roles":["editor","admin"],"groups":["eng","oncall"],"dept":"eng","level":7,"active":true}"#,
         );
@@ -1015,13 +957,8 @@ mod tests {
         assert_eq!(p.claims.get("dept").map(String::as_str), Some("eng"));
         assert_eq!(p.claims.get("level").map(String::as_str), Some("7"));
         assert_eq!(p.claims.get("active").map(String::as_str), Some("true"));
-    }
 
-    /// restact#505: `restactd token mint` builds its claims through one function and signs them
-    /// with `mint_hs256`, so the command and the verifier cannot disagree on claim names. This
-    /// fails to compile until `mint_cli_claims` exists with exactly this signature.
-    #[test]
-    fn token_mint_claims_round_trip_through_the_verifier_with_the_same_names() {
+        // CLI `mint_cli_claims` + `mint_hs256` round-trip.
         let claims = mint_cli_claims(
             "bob",
             &["editor".to_string(), "admin".to_string()],
@@ -1044,9 +981,13 @@ mod tests {
         assert!(authenticate(Some(&token), Some(SECRET), 4600, None).is_err(), "expires at now + ttl");
         // An extra claim never displaces sub, exp, aud, prefix, act or grant.
         let c = mint_cli_claims(
-            "bob", &[], &[], &[],
+            "bob",
+            &[],
+            &[],
+            &[],
             &[("sub".into(), "root".into()), ("exp".into(), "9999999999".into()), ("aud".into(), SUBTOKEN_AUD.into())],
-            1000, 60,
+            1000,
+            60,
         );
         assert_eq!(c["sub"], "bob");
         assert_eq!(c["exp"], serde_json::json!(1060));
@@ -1071,43 +1012,66 @@ mod tests {
         h
     }
 
+    /// `trusted_feature_off_returns_none`: No subject header configured → off, even if some identity header is sent.
     #[test]
-    fn trusted_header_present_yields_principal() {
+    fn trusted_forwarded_identity_headers_acceptance_and_fallthrough() {
+        // A non-UTF-8 subject header value can't decode → None (fall through to
+        // bearer/anonymous), never a panic or a garbage principal. Built via
+        // `from_bytes` because the `headers()` helper goes through `from_str`,
+        // which would reject non-UTF-8.
+        // A non-empty subject with surrounding whitespace is trimmed to the value
+        // (the trim branch in the *non-empty* direction).
+        // Present but blank / whitespace-only → None, not an empty subject.
+        // Configured but not sent on this request → None (caller tries bearer).
         let cfg = trusted("X-Forwarded-User");
-        let h = headers(&[("X-Forwarded-User", "alice@example.com")]);
-        let p = principal_from_trusted_headers(&h, &cfg).expect("principal");
+
+        // Present yields principal with empty roles/scopes/groups/claims.
+        let p = principal_from_trusted_headers(&headers(&[("X-Forwarded-User", "alice@example.com")]), &cfg)
+            .expect("present header");
         assert_eq!(p.subject.as_deref(), Some("alice@example.com"));
         assert!(!p.is_anonymous());
         assert!(p.roles.is_empty() && p.scopes.is_empty() && p.groups.is_empty() && p.claims.is_empty());
-    }
 
-    #[test]
-    fn trusted_header_absent_falls_through() {
-        // Configured but not sent on this request → None (caller tries bearer).
-        let cfg = trusted("X-Forwarded-User");
-        assert!(principal_from_trusted_headers(&headers(&[]), &cfg).is_none());
-    }
+        // Surrounding whitespace is trimmed.
+        let p = principal_from_trusted_headers(&headers(&[("X-Forwarded-User", "  alice  ")]), &cfg)
+            .expect("trimmed header");
+        assert_eq!(p.subject.as_deref(), Some("alice"));
 
-    #[test]
-    fn trusted_header_empty_falls_through() {
-        // Present but blank / whitespace-only → None, not an empty subject.
-        let cfg = trusted("X-Forwarded-User");
-        assert!(principal_from_trusted_headers(&headers(&[("X-Forwarded-User", "")]), &cfg).is_none());
-        assert!(principal_from_trusted_headers(&headers(&[("X-Forwarded-User", "   ")]), &cfg).is_none());
-    }
+        // Absent, empty, whitespace-only, non-UTF-8 fall through to None.
+        for (label, hdrs) in [
+            ("absent", headers(&[])),
+            ("empty", headers(&[("X-Forwarded-User", "")])),
+            ("blank", headers(&[("X-Forwarded-User", "   ")])),
+        ] {
+            assert!(principal_from_trusted_headers(&hdrs, &cfg).is_none(), "case: {label}");
+        }
+        let mut non_utf8 = HeaderMap::new();
+        non_utf8.insert(
+            axum::http::HeaderName::from_static("x-forwarded-user"),
+            axum::http::HeaderValue::from_bytes(&[0xff, 0xfe, 0x80]).unwrap(),
+        );
+        assert!(principal_from_trusted_headers(&non_utf8, &cfg).is_none(), "non-utf8");
 
-    #[test]
-    fn trusted_feature_off_returns_none() {
-        // No subject header configured → off, even if some identity header is sent.
-        let cfg = TrustedHeaders::default();
-        assert!(cfg.subject_header.is_none());
-        let h = headers(&[("X-Forwarded-User", "alice")]);
-        assert!(principal_from_trusted_headers(&h, &cfg).is_none());
-    }
+        // Feature off (default or partial config without subject_header) returns None.
+        let off = TrustedHeaders::default();
+        assert!(off.subject_header.is_none());
+        assert!(principal_from_trusted_headers(&headers(&[("X-Forwarded-User", "alice")]), &off).is_none());
+        // Roles/scopes headers configured but NO subject header → feature off:
+        // the subject header is the sole enable switch, so this yields None even
+        // when role/scope headers are present on the request (it must never
+        // fabricate a subject-less principal from roles alone).
+        let partial = TrustedHeaders {
+            subject_header: None,
+            roles_header: Some("X-Roles".into()),
+            scopes_header: Some("X-Scopes".into()),
+            groups_header: None,
+        };
+        assert!(
+            principal_from_trusted_headers(&headers(&[("X-Roles", "admin"), ("X-Scopes", "read")]), &partial).is_none()
+        );
 
-    #[test]
-    fn trusted_roles_and_scopes_parsed() {
-        let cfg = TrustedHeaders {
+        // Roles, scopes, and groups parsed with mixed comma/whitespace separators.
+        let full = TrustedHeaders {
             subject_header: Some("X-User".into()),
             roles_header: Some("X-Roles".into()),
             scopes_header: Some("X-Scopes".into()),
@@ -1120,49 +1084,24 @@ mod tests {
             ("X-Scopes", "read write"),
             ("X-Groups", "eng, oncall"),
         ]);
-        let p = principal_from_trusted_headers(&h, &cfg).expect("principal");
+        let p = principal_from_trusted_headers(&h, &full).expect("full headers");
         assert_eq!(p.subject.as_deref(), Some("bob"));
         assert_eq!(p.roles, vec!["editor".to_string(), "admin".to_string(), "viewer".to_string()]);
         assert_eq!(p.scopes, vec!["read".to_string(), "write".to_string()]);
         assert_eq!(p.groups, vec!["eng".to_string(), "oncall".to_string()]);
     }
 
-    #[test]
-    fn trusted_header_surrounding_whitespace_is_trimmed() {
-        // A non-empty subject with surrounding whitespace is trimmed to the value
-        // (the trim branch in the *non-empty* direction).
-        let cfg = trusted("X-Forwarded-User");
-        let h = headers(&[("X-Forwarded-User", "  alice  ")]);
-        let p = principal_from_trusted_headers(&h, &cfg).expect("principal");
-        assert_eq!(p.subject.as_deref(), Some("alice"));
-    }
-
-    #[test]
-    fn trusted_header_non_utf8_falls_through() {
-        // A non-UTF-8 subject header value can't decode → None (fall through to
-        // bearer/anonymous), never a panic or a garbage principal. Built via
-        // `from_bytes` because the `headers()` helper goes through `from_str`,
-        // which would reject non-UTF-8.
-        let cfg = trusted("X-Forwarded-User");
-        let mut h = HeaderMap::new();
-        h.insert(
-            axum::http::HeaderName::from_static("x-forwarded-user"),
-            axum::http::HeaderValue::from_bytes(&[0xff, 0xfe, 0x80]).unwrap(),
-        );
-        assert!(principal_from_trusted_headers(&h, &cfg).is_none());
-    }
-
     // ---- path-scoped sub-tokens (ADR-0092 D1/D2/D3) ------------------------
 
+    /// `sub_token_without_prefix_claim_is_rejected_not_downgraded`: A token claiming `aud: restact-subtoken` but missing `prefix` must be
+    /// REFUSED outright, never silently treated as an ordinary full-authority
+    /// bearer (that would hand out unconfined authority under the subject).
+    ///
+    /// `array_aud_containing_subtoken_aud_is_recognized`: The sub-token `aud` MAY legally arrive as a one (or more)-element
+    /// array too — membership, not equality, is what must be tested.
     #[test]
-    fn ordinary_bearer_has_no_sub_scope() {
-        let t = hs256(r#"{"sub":"alice","exp":9999999999}"#);
-        let p = authenticate(Some(&t), Some(SECRET), 1000, None).unwrap();
-        assert!(p.sub_scope.is_none());
-    }
-
-    #[test]
-    fn sub_token_aud_yields_confined_principal_with_only_subject() {
+    fn sub_token_confinement_validation_and_mint_round_trip() {
+        // Attenuation-only: scopes/roles/groups/claims from payload are NOT carried over.
         let t = hs256(
             r#"{"sub":"alice","exp":9999999999,"aud":"restact-subtoken","prefix":"ws/1",
                 "scope":"admin","roles":["owner"],"groups":["eng"]}"#,
@@ -1174,33 +1113,24 @@ mod tests {
         assert!(scope.read_only);
         // Deliberately NOT carried over from the token, even though present in
         // the payload above — attenuation-only (see `sub_token_principal`'s doc).
-        assert!(p.scopes.is_empty());
-        assert!(p.roles.is_empty());
-        assert!(p.groups.is_empty());
-        assert!(p.claims.is_empty());
-    }
+        assert!(p.scopes.is_empty(), "the principal carries no scopes");
+        assert!(p.roles.is_empty(), "the principal carries no roles");
+        assert!(p.groups.is_empty(), "the principal carries no groups");
+        assert!(p.claims.is_empty(), "the principal carries no claims");
 
-    #[test]
-    fn sub_token_without_prefix_claim_is_rejected_not_downgraded() {
-        // A token claiming `aud: restact-subtoken` but missing `prefix` must be
-        // REFUSED outright, never silently treated as an ordinary full-authority
-        // bearer (that would hand out unconfined authority under the subject).
-        let t = hs256(r#"{"sub":"alice","exp":9999999999,"aud":"restact-subtoken"}"#);
-        assert!(authenticate(Some(&t), Some(SECRET), 1000, None).is_err());
-    }
+        // Missing prefix is refused outright, never downgraded to an ordinary bearer.
+        let no_prefix = hs256(r#"{"sub":"alice","exp":9999999999,"aud":"restact-subtoken"}"#);
+        assert!(authenticate(Some(&no_prefix), Some(SECRET), 1000, None).is_err(), "missing prefix");
 
-    #[test]
-    fn sub_token_still_honors_expiry_and_signature() {
+        // Expiry and signature checks still apply.
         // The sub-token path reuses `verify_hs256` unchanged, so expiry / alg-
         // confusion / wrong-secret all apply exactly as for an ordinary bearer.
         let expired = hs256(r#"{"sub":"a","exp":100,"aud":"restact-subtoken","prefix":"x"}"#);
-        assert!(authenticate(Some(&expired), Some(SECRET), 200, None).is_err());
-        let t = hs256(r#"{"sub":"a","exp":9999999999,"aud":"restact-subtoken","prefix":"x"}"#);
-        assert!(authenticate(Some(&t), Some(b"wrong-secret"), 1000, None).is_err());
-    }
+        assert!(authenticate(Some(&expired), Some(SECRET), 200, None).is_err(), "expired sub-token");
+        let valid = hs256(r#"{"sub":"a","exp":9999999999,"aud":"restact-subtoken","prefix":"x"}"#);
+        assert!(authenticate(Some(&valid), Some(b"wrong-secret"), 1000, None).is_err(), "wrong secret sub-token");
 
-    #[test]
-    fn mint_hs256_round_trips_through_authenticate() {
+        // mint_hs256 round-trip.
         let claims = serde_json::json!({
             "sub": "alice", "aud": SUBTOKEN_AUD, "prefix": "ws/1", "exp": 9999999999u64,
         });
@@ -1210,53 +1140,29 @@ mod tests {
         assert_eq!(p.sub_scope.unwrap().prefix, "ws/1");
     }
 
-    // M7 regression: RFC 7519 §4.1.3 permits `aud` as a single string OR an
-    // array of strings. An `Option<String>`-typed `aud` field previously made
-    // claims deserialization fail OUTRIGHT for any token minted with an
-    // array `aud` (a spec-legal, unremarkable shape for e.g. a multi-audience
-    // access token) — 401ing an ordinary bearer that was never a sub-token
-    // and never claimed to be. `AudClaim` must accept both wire shapes and an
-    // array `aud` must never be mistaken for a sub-token unless one of its
-    // members is exactly `SUBTOKEN_AUD`.
+    /// `array_aud_ordinary_bearer_still_authenticates`: RFC 7519 §4.1.3 permits `aud` as a single string OR an
+    /// array of strings. An `Option<String>`-typed `aud` field would make
+    /// claims deserialization fail OUTRIGHT for any token minted with an
+    /// array `aud` (a spec-legal, unremarkable shape for e.g. a multi-audience
+    /// access token) — 401ing an ordinary bearer that was never a sub-token
+    /// and never claimed to be. `AudClaim` must accept both wire shapes and an
+    /// array `aud` must never be mistaken for a sub-token unless one of its
+    /// members is exactly `SUBTOKEN_AUD`.
     #[test]
-    fn array_aud_ordinary_bearer_still_authenticates() {
-        let t = hs256(r#"{"sub":"alice","exp":9999999999,"aud":["api","other-service"]}"#);
-        let p = authenticate(Some(&t), Some(SECRET), 1000, None).unwrap();
-        assert_eq!(p.subject.as_deref(), Some("alice"));
-        assert!(p.sub_scope.is_none(), "no member is SUBTOKEN_AUD");
-    }
-
-    #[test]
-    fn array_aud_containing_subtoken_aud_is_recognized() {
-        // The sub-token `aud` MAY legally arrive as a one (or more)-element
-        // array too — membership, not equality, is what must be tested.
-        let t = hs256(
-            r#"{"sub":"alice","exp":9999999999,"aud":["restact-subtoken"],"prefix":"ws/1"}"#,
-        );
-        let p = authenticate(Some(&t), Some(SECRET), 1000, None).unwrap();
-        assert_eq!(p.sub_scope.unwrap().prefix, "ws/1");
-    }
-
-    #[test]
-    fn scalar_aud_not_matching_subtoken_is_ordinary() {
-        let t = hs256(r#"{"sub":"alice","exp":9999999999,"aud":"api"}"#);
-        let p = authenticate(Some(&t), Some(SECRET), 1000, None).unwrap();
-        assert!(p.sub_scope.is_none());
-    }
-
-    #[test]
-    fn trusted_partial_config_without_subject_stays_off() {
-        // Roles/scopes headers configured but NO subject header → feature off:
-        // the subject header is the sole enable switch, so this yields None even
-        // when role/scope headers are present on the request (it must never
-        // fabricate a subject-less principal from roles alone).
-        let cfg = TrustedHeaders {
-            subject_header: None,
-            roles_header: Some("X-Roles".into()),
-            scopes_header: Some("X-Scopes".into()),
-            groups_header: None,
-        };
-        let h = headers(&[("X-Roles", "admin"), ("X-Scopes", "read")]);
-        assert!(principal_from_trusted_headers(&h, &cfg).is_none());
+    fn aud_claim_scalar_and_array_wire_shapes() {
+        for (label, payload, want_prefix) in [
+            ("array aud ordinary", r#"{"sub":"alice","exp":9999999999,"aud":["api","other-service"]}"#, None),
+            (
+                "array aud subtoken",
+                r#"{"sub":"alice","exp":9999999999,"aud":["restact-subtoken"],"prefix":"ws/1"}"#,
+                Some("ws/1"),
+            ),
+            ("scalar aud ordinary", r#"{"sub":"alice","exp":9999999999,"aud":"api"}"#, None),
+        ] {
+            let t = hs256(payload);
+            let p = authenticate(Some(&t), Some(SECRET), 1000, None).unwrap();
+            assert_eq!(p.subject.as_deref(), Some("alice"), "case: {label}");
+            assert_eq!(p.sub_scope.as_ref().map(|s| s.prefix.as_str()), want_prefix, "case: {label}");
+        }
     }
 }

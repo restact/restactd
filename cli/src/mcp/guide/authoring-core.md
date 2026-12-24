@@ -70,11 +70,14 @@ that string themselves (see the JavaScript section's `JSON.parse` idiom below).
 A verb's return value becomes the tool result:
 
 - A **string** return value passes through as the response body verbatim.
-- An **object or array** return value is JSON-stringified.
+- **Media type.** A JavaScript or Python verb deployed without `produces` defaults to `application/json`, so it
+  should return JSON (an object, array or JSON text). A verb that returns text sets `produces=text/plain`.
+- An **object, array, number or boolean** return value is JSON-stringified.
 - **`null`/`undefined`** (or no return at all) produces an empty body.
-- An **uncaught error**'s message becomes the RFC 9457 problem `detail` your MCP tool
-  call sees as a tool error — treat a verb's thrown error text as caller-visible, never
-  a place to put secrets.
+- An **uncaught error** is a `422` `script-error` tool error with a fixed `detail`. The runtime's
+  message and source position are in `restact_failure`, sent only to a caller who may replace the
+  verb's code. Error text also reaches the host's log, so never put secrets in it. A secret value on the secrets mount is not written by a tool: a
+  person sets it with `restact call <path>:seal -` (stdin) or over HTTP, outside your context.
 
 ## HTTP verbs: your own status, `Location` and header fields
 
@@ -98,6 +101,10 @@ anything). Without it a verb answers `200` with its output.
   (`request.header("accept-language")`, `null` when absent). A name outside the host's
   ceiling, or one it never lets a verb read (credentials and the like), fails the deploy
   `400` naming `request_headers`.
+- **`request_query`.** `handle` can read only the query parameters you list
+  (`request.query("limit")`; `request.query_all` for a repeated one). `"*"` accepts and drops the
+  rest. Needs the host's `verb-http-query` feature, and `http`; not allowed with `verify`. A caller sends them
+  in the `__query` argument of the verb's tool (or the `query` argument of `call_function`/`call_action`), never in the body.
 - **The tool result** is `{status, location?, body?}` in `structuredContent`; read what
   the verb returned at `structuredContent.body`. A status of `400` or more is a tool
   error with the same shape, opening "the verb answered NNN". A redirect is reported,
@@ -107,10 +114,10 @@ anything). Without it a verb answers `200` with its output.
 ```js
 function handle(input) {
   if (input === "") return { status: 422, headers: { "content-type": "text/plain" }, body: "send the text" };
-  const n = (obj.get("count") || 0) + 1;            // numbers each note
+  const n = Number(obj.get("count") || 0) + 1;      // numbers each note
   obj.set("count", n);
   obj.setAt("demo/notes/" + n, "text", input);       // the new resource is a child object
-  return { status: 201, headers: { location: "/v1/demo/notes/" + n, "content-type": "text/plain" }, body: "created" };
+  return { status: 201, headers: { location: "/act/demo/notes/" + n, "content-type": "text/plain" }, body: "created" };
 }
 ```
 
@@ -121,9 +128,11 @@ child it created in `Location`.
 
 A receiver for GitHub, Stripe, Slack or a Standard Webhooks sender deploys with `verify`
 (`github`, `stripe`, `slack` or `standard-webhooks`) and `verify_secret` (a reference under
-the secrets mount whose `verifiers` member lists this route and owner), plus `http: true`,
-an action, a concrete route, `exec: public` and `llm: "deny"` (a script verb is granted `llm`
-by default on a host with mediated egress, and a receiver may not hold it). Only on a host
+the secrets mount whose `verifiers` member lists this route and owner; a tool can write that
+member but not the value, which a person sets with `restact call <path>:seal -` or over HTTP), plus `http: true`,
+an action, a concrete route and `exec: public`. A receiver may not hold `llm`: a new verb
+does not hold it unless deployed with `llm: "allow"`, but a redeploy keeps a stored grant, so
+pass `llm: "deny"` when you turn a verb that holds it into a receiver. Only on a host
 whose discovery lists `webhook-verification`.
 The host checks the signature and refuses a replay before the verb
 runs, so the verb sees only verified deliveries. It never lists as a tool: the deploy result
@@ -163,7 +172,7 @@ called, not before.
 
 ## Reading a deployed verb's source back
 
-`GET {host}/v1/<object>:<verb>/code` (with an `Accept` header naming the source
+`GET {host}/act/<object>:<verb>/code` (with an `Accept` header naming the source
 language, e.g. `text/javascript`) returns the verb's stored source. Useful for seeing
 worked examples already deployed on a host you're pointed at, or for confirming what
 you actually deployed.

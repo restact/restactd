@@ -4,10 +4,11 @@
 //!
 //! The `SharedState` trait mirrors the in-memory contract, which cannot fail, so every
 //! seam but `op_list` is infallible. The PostgreSQL impl can hit a DB error; it logs it
-//! and chooses a SAFE outcome per seam by its risk: `idem_claim` fails **closed**
-//! (`InProgress` → the HTTP layer 409s and the client retries; review SEC-H3 — a
+//! and chooses a SAFE outcome per seam by its risk: `idem_claim` and the webhook
+//! replay guard fail **closed** (`Unavailable` → `503` and the client retries — a
 //! refusal beats letting a transient blip during a double-submit run BOTH
-//! side-effecting actions), `op_create` fails closed (`Saturated`), `op_get` returns
+//! side-effecting actions; never `request-in-flight`, which attests a running
+//! first request), `op_create` fails closed (`Saturated`), `op_get` returns
 //! none, and `op_list` returns the error (the HTTP layer answers 503, since an empty
 //! list would claim the caller has no operations). Quota ([`PgQuotaStore`]) fails
 //! **open** — the cumulative circuit breaker opens on a DB blip rather than blocking
@@ -19,21 +20,33 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use crate::failure::Failure;
 use crate::invoke::random_op_suffix;
 use crate::quota::QuotaStore;
-use crate::shared_state::{IdemOutcome, OpCreate, OperationView, SharedState, MAX_OPERATIONS};
+use crate::shared_state::{IdemOutcome, OpCreate, OpError, OpOutcome, OperationView, SharedState, MAX_OPERATIONS};
 use crate::store::sha256_hex;
 use crate::sync::LockExt;
 use crate::webhook_replay::{
-    FullScope, HolderToken, NearFull, OwnerTag, ReplayConfig, ReplayFill, ReplayId, Retention, WebhookClaim, WebhookStart,
+    FullScope, HolderToken, NearFull, OwnerTag, ReplayConfig, ReplayFill, ReplayId, Retention, WebhookClaim,
+    WebhookStart,
 };
 
 use super::{to_io, PgBackend};
 
-/// An `operations` row as selected for the observable view (done, result, error).
-type OpRow = (bool, Option<Vec<u8>>, Option<serde_json::Value>);
-/// The same, prefixed with the id (the listing query).
-type OpListRow = (String, bool, Option<Vec<u8>>, Option<serde_json::Value>);
+/// `(done, result, error, failure)`.
+type OpRow = (bool, Option<Vec<u8>>, Option<serde_json::Value>, Option<serde_json::Value>);
+/// [`OpRow`] behind the operation's id.
+type OpListRow = (String, bool, Option<Vec<u8>>, Option<serde_json::Value>, Option<serde_json::Value>);
+
+/// A row written before the column, or holding something else, reads as an operation with no failure.
+fn op_view(
+    done: bool,
+    result: Option<Vec<u8>>,
+    error: Option<serde_json::Value>,
+    failure: Option<serde_json::Value>,
+) -> OperationView {
+    OperationView { done, result, error, failure: failure.and_then(Failure::from_record).map(Box::new) }
+}
 
 /// The class key of `op_create`'s per-owner advisory lock (`pg_advisory_xact_lock(class,
 /// hashtext(owner))`). The two-key space never overlaps the single-key locks the coordinator,
@@ -46,6 +59,7 @@ pub struct PgSharedState {
     /// globally unique across nodes even though the counter resets per process.
     op_counter: AtomicU64,
     replay: ReplayState,
+    idem_live_secs: u64,
 }
 
 /// This node's replay-guard configuration and its cached counts. The counts are refreshed from the
@@ -76,10 +90,45 @@ impl CachedCount {
     }
 }
 
+/// Whole-second stamps and a step of the database clock.
+const IDEM_AGE_MARGIN_SECS: u64 = 30;
+
+#[cfg(test)]
+thread_local! {
+    /// Loses this thread's next webhook claim reply after the statement has committed.
+    pub(crate) static LOSE_CLAIM_REPLY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// The oldest a pending claim can be while a live request still holds it: its wait for a wasm permit, which
+/// the request timeout bounds, then its run, bounded as a webhook lease is. With the timeout off the default
+/// stands in, so a longer wait reads as an unknown outcome, which never runs anything twice (ADR-0050).
+pub(crate) fn idem_live_secs(lease_secs: u64, request_timeout_ms: u64) -> u64 {
+    let wait_ms =
+        if request_timeout_ms == 0 { crate::wasm_exec::DEFAULT_REQUEST_TIMEOUT_MS } else { request_timeout_ms };
+    lease_secs.saturating_add(wait_ms.div_ceil(1000)).saturating_add(IDEM_AGE_MARGIN_SECS)
+}
+
 /// Owners tracked in the count cache before it is dropped and refilled.
 const MAX_CACHED_OWNERS: usize = 4096;
 
 impl PgSharedState {
+    /// Best effort: on a failure the row lapses. No row is the usual case, so it is not a lost claim.
+    fn drop_unanswered_claim(&self, id: &ReplayId, token: &HolderToken) {
+        let (pool, id_b, holder_b) = (self.backend.pool(), id.to_vec(), token.as_bytes().to_vec());
+        let r = self.backend.block(async move {
+            sqlx::query("DELETE FROM webhook_replay WHERE id = $1 AND holder = $2 AND state = 'pending'")
+                .bind(id_b)
+                .bind(holder_b)
+                .execute(&pool)
+                .await
+                .map(|_| ())
+                .map_err(to_io)
+        });
+        if let Err(e) = r {
+            self.replay_error("release", &e);
+        }
+    }
+
     #[cfg(test)]
     pub(crate) fn new(backend: Arc<PgBackend>) -> Self {
         use crate::webhook_replay::{ReplayCaps, DEFAULT_HOST_CAP};
@@ -89,7 +138,18 @@ impl PgSharedState {
 
     /// A node with its own caps, lease and count refresh, for the replay guard.
     pub(crate) fn with_replay(backend: Arc<PgBackend>, cfg: ReplayConfig) -> Self {
-        Self { backend, op_counter: AtomicU64::new(0), replay: ReplayState { cfg, counts: Mutex::new(ReplayCounts::default()) } }
+        Self {
+            backend,
+            op_counter: AtomicU64::new(0),
+            idem_live_secs: idem_live_secs(cfg.lease_secs, crate::wasm_exec::DEFAULT_REQUEST_TIMEOUT_MS),
+            replay: ReplayState { cfg, counts: Mutex::new(ReplayCounts::default()) },
+        }
+    }
+
+    /// This node's request timeout, which bounds how long a claim holder waits to run.
+    pub(crate) fn with_request_timeout(mut self, request_timeout_ms: u64) -> Self {
+        self.idem_live_secs = idem_live_secs(self.replay.cfg.lease_secs, request_timeout_ms);
+        self
     }
 
     fn replay_error(&self, op: &str, e: &io::Error) {
@@ -204,61 +264,68 @@ impl SharedState for PgSharedState {
         let pool = self.backend.pool();
         let ck_s = ck_key(ck);
         let owner = ck_owner(ck).to_string();
-        let now = crate::store::now_unix() as i64;
+        let live = self.idem_live_secs.min(i64::MAX as u64) as i64;
         let outcome: io::Result<IdemOutcome> = self.backend.block(async move {
             // Only a proven insert grants the claim. `inserted` is read from the CTE, which is the only
             // place that sees this statement's own insert; the row subqueries run on the statement's
             // snapshot, so they miss both that insert and a conflicting one another node committed after
             // the snapshot was taken (the insert found it at its conflict check and did nothing). A missed row therefore
             // is not an absent one: it is read again in a new statement, which takes a fresh snapshot.
+            // The stamp and the age are both the database's time, so no node's clock enters.
             for _ in 0..3 {
-                let (inserted, state, result): (bool, Option<String>, Option<Vec<u8>>) = sqlx::query_as(
-                    "WITH ins AS ( \
-                         INSERT INTO idempotency (ck, state, owner, created_at) \
-                         VALUES ($1, 'pending', $2, $3) ON CONFLICT (ck) DO NOTHING RETURNING 1 \
-                     ) \
-                     SELECT EXISTS (SELECT 1 FROM ins), \
-                            (SELECT i.state FROM idempotency i WHERE i.ck = $1), \
-                            (SELECT i.result FROM idempotency i WHERE i.ck = $1)",
-                )
-                .bind(&ck_s)
-                .bind(&owner)
-                .bind(now)
-                .fetch_one(&pool)
-                .await
-                .map_err(to_io)?;
+                let (inserted, state, result, age): (bool, Option<String>, Option<Vec<u8>>, Option<i64>) =
+                    sqlx::query_as(
+                        "WITH ins AS ( \
+                             INSERT INTO idempotency (ck, state, owner, created_at) \
+                             VALUES ($1, 'pending', $2, extract(epoch FROM now())::bigint) \
+                             ON CONFLICT (ck) DO NOTHING RETURNING 1 \
+                         ) \
+                         SELECT EXISTS (SELECT 1 FROM ins), \
+                                (SELECT i.state FROM idempotency i WHERE i.ck = $1), \
+                                (SELECT i.result FROM idempotency i WHERE i.ck = $1), \
+                                (SELECT extract(epoch FROM now())::bigint - i.created_at FROM idempotency i WHERE i.ck = $1)",
+                    )
+                    .bind(&ck_s)
+                    .bind(&owner)
+                    .fetch_one(&pool)
+                    .await
+                    .map_err(to_io)?;
                 if inserted {
                     return Ok(IdemOutcome::Claimed);
                 }
-                let seen = match state {
-                    Some(state) => Some((state, result)),
-                    None => sqlx::query_as::<_, (String, Option<Vec<u8>>)>("SELECT state, result FROM idempotency WHERE ck = $1")
-                        .bind(&ck_s)
-                        .fetch_optional(&pool)
-                        .await
-                        .map_err(to_io)?,
+                let seen = match (state, age) {
+                    (Some(state), Some(age)) => Some((state, result, age)),
+                    _ => sqlx::query_as::<_, (String, Option<Vec<u8>>, i64)>(
+                        "SELECT state, result, extract(epoch FROM now())::bigint - created_at \
+                         FROM idempotency WHERE ck = $1",
+                    )
+                    .bind(&ck_s)
+                    .fetch_optional(&pool)
+                    .await
+                    .map_err(to_io)?,
                 };
                 match seen {
-                    Some((state, result)) if state == "done" => return Ok(IdemOutcome::Replay(result.unwrap_or_default())),
+                    Some((state, result, _)) if state == "done" => {
+                        return Ok(IdemOutcome::Replay(result.unwrap_or_default()))
+                    }
+                    // Too old for a live holder: the row is left, so the key is not granted again.
+                    Some((_, _, age)) if age > live => return Ok(IdemOutcome::Unknown),
                     Some(_) => return Ok(IdemOutcome::InProgress),
                     // A release or the prune removed the row between the two statements; claim again.
                     None => {}
                 }
             }
-            Ok(IdemOutcome::InProgress)
+            Ok(IdemOutcome::Unavailable)
         });
         outcome.unwrap_or_else(|e| {
-            // Fail CLOSED (review SEC-H3): a DB error must NOT silently grant the claim —
-            // on a transient blip during a double-submit that would let BOTH side-effecting
-            // actions run. Return InProgress → the HTTP layer 409s and the client retries,
-            // matching the fail-closed posture `claim_subscription_fire` takes for the same
-            // duplicate-side-effect risk (a refusal beats a double-execute).
+            // Fail CLOSED: a grant on a database blip during a double-submit would let both side-effecting
+            // actions run (ADR-0050).
             tracing::error!(
                 target: crate::telemetry::facade::TARGET_STORE_PG,
                 "{} claim_failed fail_closed=true err={e}",
                 crate::telemetry::facade::LOG_PG_IDEMPOTENCY
             );
-            IdemOutcome::InProgress
+            IdemOutcome::Unavailable
         })
     }
 
@@ -389,15 +456,14 @@ impl SharedState for PgSharedState {
         let id_s = id.to_string();
         let owner_s = owner.to_string();
         let r: io::Result<Option<OperationView>> = self.backend.block(async move {
-            let row: Option<OpRow> = sqlx::query_as(
-                "SELECT done, result, error FROM operations WHERE id = $1 AND owner = $2",
-            )
-            .bind(&id_s)
-            .bind(&owner_s)
-            .fetch_optional(&pool)
-            .await
-            .map_err(to_io)?;
-            Ok(row.map(|(done, result, error)| OperationView { done, result, error }))
+            let row: Option<OpRow> =
+                sqlx::query_as("SELECT done, result, error, failure FROM operations WHERE id = $1 AND owner = $2")
+                    .bind(&id_s)
+                    .bind(&owner_s)
+                    .fetch_optional(&pool)
+                    .await
+                    .map_err(to_io)?;
+            Ok(row.map(|(done, result, error, failure)| op_view(done, result, error, failure)))
         });
         r.unwrap_or_else(|e| {
             // ADR-0100 D10: `id` is a caller-chosen
@@ -411,23 +477,24 @@ impl SharedState for PgSharedState {
         })
     }
 
-    fn op_settle(&self, id: &str, outcome: Result<Vec<u8>, serde_json::Value>) {
+    fn op_settle(&self, id: &str, outcome: OpOutcome) {
         let pool = self.backend.pool();
         let id_s = id.to_string();
-        let (result, error) = match outcome {
-            Ok(bytes) => (Some(bytes), None),
-            Err(problem) => (None, Some(problem)),
+        let (result, error, failure) = match outcome {
+            Ok(bytes) => (Some(bytes), None, None),
+            Err(OpError { problem, failure }) => (None, Some(problem), failure.and_then(|f| f.to_record())),
         };
         let r = self.backend.block(async move {
             // `AND NOT cancelled`: a cross-node cancel that arrived while the op ran
             // wins — the late result is discarded (matches the in-process contract).
             sqlx::query(
-                "UPDATE operations SET done = true, result = $2, error = $3 \
+                "UPDATE operations SET done = true, result = $2, error = $3, failure = $4 \
                  WHERE id = $1 AND NOT cancelled",
             )
             .bind(&id_s)
             .bind(&result)
             .bind(&error)
+            .bind(&failure)
             .execute(&pool)
             .await
             .map_err(to_io)?;
@@ -456,7 +523,7 @@ impl SharedState for PgSharedState {
             let updated: Option<OpRow> = sqlx::query_as(
                 "UPDATE operations SET cancelled = true, done = true, error = $3 \
                  WHERE id = $1 AND owner = $2 AND NOT done \
-                 RETURNING done, result, error",
+                 RETURNING done, result, error, failure",
             )
             .bind(&id_s)
             .bind(&owner_s)
@@ -464,19 +531,18 @@ impl SharedState for PgSharedState {
             .fetch_optional(&pool)
             .await
             .map_err(to_io)?;
-            if let Some((done, result, error)) = updated {
-                return Ok(Some(OperationView { done, result, error }));
+            if let Some((done, result, error, failure)) = updated {
+                return Ok(Some(op_view(done, result, error, failure)));
             }
             // No row updated: either already done (return it as-is) or not owned/absent.
-            let existing: Option<OpRow> = sqlx::query_as(
-                "SELECT done, result, error FROM operations WHERE id = $1 AND owner = $2",
-            )
-            .bind(&id_s)
-            .bind(&owner_s)
-            .fetch_optional(&pool)
-            .await
-            .map_err(to_io)?;
-            Ok(existing.map(|(done, result, error)| OperationView { done, result, error }))
+            let existing: Option<OpRow> =
+                sqlx::query_as("SELECT done, result, error, failure FROM operations WHERE id = $1 AND owner = $2")
+                    .bind(&id_s)
+                    .bind(&owner_s)
+                    .fetch_optional(&pool)
+                    .await
+                    .map_err(to_io)?;
+            Ok(existing.map(|(done, result, error, failure)| op_view(done, result, error, failure)))
         });
         r.unwrap_or_else(|e| {
             // ADR-0100 D10: `id` is a caller-chosen
@@ -503,7 +569,7 @@ impl SharedState for PgSharedState {
             // until the next create after a rolled-back prune. The list then errors until then.
             let cap = 2 * MAX_OPERATIONS;
             let rows: Vec<OpListRow> = sqlx::query_as(
-                "SELECT id, done, result, error FROM operations \
+                "SELECT id, done, result, error, failure FROM operations \
                  WHERE owner = $1 ORDER BY created_at, id LIMIT $2",
             )
             .bind(&owner_s)
@@ -516,7 +582,7 @@ impl SharedState for PgSharedState {
             }
             Ok(rows
                 .into_iter()
-                .map(|(id, done, result, error)| (id, OperationView { done, result, error }))
+                .map(|(id, done, result, error, failure)| (id, op_view(done, result, error, failure)))
                 .collect())
         });
         if let Err(e) = &r {
@@ -543,11 +609,11 @@ impl SharedState for PgSharedState {
         }
     }
 
-    // The replay guard fails closed: a database error answers `InFlight` (a 409 the sender retries), never a claim.
+    // The replay guard fails closed: a database error answers `Unavailable` (a 503 the sender retries), never a claim.
     fn webhook_claim(&self, id: &ReplayId, owner: &OwnerTag, retention: Retention) -> WebhookClaim {
         let Some(token) = HolderToken::random() else {
             tracing::error!(target: crate::telemetry::facade::TARGET_STORE_PG, "webhook replay guard: the system random source failed; refusing the claim");
-            return WebhookClaim::Full(FullScope::Host);
+            return WebhookClaim::Unavailable;
         };
         let caps = self.replay.cfg.caps;
         let counts = self.cached_count(None).and_then(|h| match caps.per_owner {
@@ -558,7 +624,7 @@ impl SharedState for PgSharedState {
             Ok(c) => c,
             Err(e) => {
                 self.replay_error("count", &e);
-                return WebhookClaim::InFlight;
+                return WebhookClaim::Unavailable;
             }
         };
         let host_full = host_n >= caps.host;
@@ -568,7 +634,8 @@ impl SharedState for PgSharedState {
             Retention::For(s) => (None, s.min(i64::MAX as u64 / 2) as i64),
         };
         for _ in 0..3 {
-            let (pool, id_b, owner_b, holder_b) = (self.backend.pool(), id.to_vec(), owner.to_vec(), token.as_bytes().to_vec());
+            let (pool, id_b, owner_b, holder_b) =
+                (self.backend.pool(), id.to_vec(), owner.to_vec(), token.as_bytes().to_vec());
             let lease = self.replay.cfg.lease_secs.min(i64::MAX as u64 / 2) as i64;
             let full = host_full || owner_full;
             let row: io::Result<ClaimRow> = self.backend.block(async move {
@@ -589,12 +656,16 @@ impl SharedState for PgSharedState {
                     (false, None) => ClaimRow::Absent,
                 })
             });
+            #[cfg(test)]
+            let row = if LOSE_CLAIM_REPLY.take() { Err(io::Error::other("test: claim reply lost")) } else { row };
             match row {
                 Ok(ClaimRow::Won) => {
                     self.bump_counts(owner, true);
                     if let Some(cap) = caps.per_owner {
                         let after = owner_n + 1;
-                        if after.saturating_mul(5) >= cap.saturating_mul(4) && owner_n.saturating_mul(5) < cap.saturating_mul(4) {
+                        if after.saturating_mul(5) >= cap.saturating_mul(4)
+                            && owner_n.saturating_mul(5) < cap.saturating_mul(4)
+                        {
                             crate::webhook_replay::audit_near_full(&NearFull { owner: *owner, count: after, cap });
                         }
                     }
@@ -609,11 +680,13 @@ impl SharedState for PgSharedState {
                 Ok(ClaimRow::Absent) => {}
                 Err(e) => {
                     self.replay_error("claim", &e);
-                    return WebhookClaim::InFlight;
+                    // The insert may have committed with its reply lost; our fresh token names no one else's row.
+                    self.drop_unanswered_claim(id, &token);
+                    return WebhookClaim::Unavailable;
                 }
             }
         }
-        WebhookClaim::InFlight
+        WebhookClaim::Unavailable
     }
 
     fn webhook_start(&self, id: &ReplayId, token: &HolderToken) -> WebhookStart {
@@ -643,12 +716,14 @@ impl SharedState for PgSharedState {
             .map_err(to_io)?;
             Ok(match state.as_deref() {
                 Some("accepted") => WebhookStart::Accepted,
-                _ => WebhookStart::InFlight,
+                // Pending under another holder, or our own restamp would have matched it.
+                Some(_) => WebhookStart::InFlight,
+                None => WebhookStart::Unavailable,
             })
         });
         r.unwrap_or_else(|e| {
             self.replay_error("start", &e);
-            WebhookStart::InFlight
+            WebhookStart::Unavailable
         })
     }
 
@@ -684,12 +759,14 @@ impl SharedState for PgSharedState {
     fn webhook_release(&self, id: &ReplayId, token: &HolderToken) -> bool {
         let (pool, id_b, holder_b) = (self.backend.pool(), id.to_vec(), token.as_bytes().to_vec());
         let r = self.backend.block(async move {
-            sqlx::query("DELETE FROM webhook_replay WHERE id = $1 AND holder = $2 AND state = 'pending' RETURNING owner")
-                .bind(id_b)
-                .bind(holder_b)
-                .fetch_optional(&pool)
-                .await
-                .map_err(to_io)
+            sqlx::query(
+                "DELETE FROM webhook_replay WHERE id = $1 AND holder = $2 AND state = 'pending' RETURNING owner",
+            )
+            .bind(id_b)
+            .bind(holder_b)
+            .fetch_optional(&pool)
+            .await
+            .map_err(to_io)
         });
         match r {
             Ok(Some(row)) => {
@@ -718,7 +795,12 @@ impl SharedState for PgSharedState {
                 0
             })
         };
-        ReplayFill { owner_count: read(Some(*owner)), owner_cap: cfg.per_owner, host_count: read(None), host_cap: cfg.host }
+        ReplayFill {
+            owner_count: read(Some(*owner)),
+            owner_cap: cfg.per_owner,
+            host_count: read(None),
+            host_cap: cfg.host,
+        }
     }
 }
 
@@ -772,7 +854,11 @@ impl QuotaStore for PgQuotaStore {
         })
     }
 
-    fn usage_many(&self, tenants: &[String], window_secs: Option<u64>) -> std::collections::HashMap<String, (u64, u64)> {
+    fn usage_many(
+        &self,
+        tenants: &[String],
+        window_secs: Option<u64>,
+    ) -> std::collections::HashMap<String, (u64, u64)> {
         let pool = self.backend.pool();
         let tenants_v = tenants.to_vec();
         let window = window_secs.map(|s| s as i64);
@@ -1034,8 +1120,7 @@ mod tests {
         // Exactly the newest MAX_OPERATIONS settled rows survive: the evicted ones are the
         // OLDEST settled ids, and no more were dropped than the bound requires.
         assert_eq!(settled, MAX_OPERATIONS, "eviction keeps the newest {MAX_OPERATIONS} settled, no fewer");
-        let oldest_settled: Vec<&String> =
-            ids[IN_FLIGHT_OLDEST..IN_FLIGHT_OLDEST + evicted.len()].iter().collect();
+        let oldest_settled: Vec<&String> = ids[IN_FLIGHT_OLDEST..IN_FLIGHT_OLDEST + evicted.len()].iter().collect();
         assert_eq!(evicted, oldest_settled, "the oldest settled operations are evicted first");
         for id in evicted {
             assert!(s.op_get(id, &owner).is_none(), "evicted {id} must answer None (404)");
@@ -1144,14 +1229,11 @@ mod tests {
         let (base, query) =
             url.split_once('?').map(|(a, b)| (a.to_string(), format!("?{b}"))).unwrap_or((url.clone(), String::new()));
         let slash = base.rfind('/').expect("database url has a database name");
-        let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
-        let name = format!("pglk{}x{nanos}", std::process::id());
-        let scratch_url = format!("{}/{name}{query}", &base[..slash]);
         let mut admin = crate::pg::test_support::raw_connect(&url).await.expect("admin connection");
-        sqlx::query(sqlx::AssertSqlSafe(format!("CREATE DATABASE {name}")))
-            .execute(&mut admin)
+        let name = crate::pg::test_support::create_scratch_database(&mut admin, "pglk")
             .await
             .expect("create scratch database");
+        let scratch_url = format!("{}/{name}{query}", &base[..slash]);
         if let Some(a) = alter {
             sqlx::query(sqlx::AssertSqlSafe(format!("ALTER DATABASE {name} SET {a}")))
                 .execute(&mut admin)
@@ -1335,7 +1417,7 @@ mod tests {
             assert_eq!(got.len(), locked.len(), "the fixture must hold both rows");
 
             let mut pc = crate::pg::test_support::raw_connect(&url).await.expect("prune connection");
-            let mut prune = tokio::spawn(async move { crate::pg::prune_tick(&mut pc, now - 1_000).await });
+            let mut prune = tokio::spawn(async move { crate::pg::prune_tick(&mut pc, now - 1_000, 0).await });
             let waited = tokio::time::timeout(std::time::Duration::from_secs(2), &mut prune).await;
             held.rollback().await.expect("release the held rows");
             let timed_out = waited.is_err();
@@ -1379,9 +1461,8 @@ mod tests {
         sqlx::query(trig).execute(&mut c).await.expect("create trigger");
         let now = crate::store::now_unix() as i64;
         sqlx::query(seed).bind(now).execute(&mut c).await.expect("seed");
-        crate::pg::prune_tick(&mut c, now - 1_000).await;
-        let sizes: Vec<i64> =
-            sqlx::query_scalar("SELECT n FROM delete_log").fetch_all(&mut c).await.expect("read log");
+        crate::pg::prune_tick(&mut c, now - 1_000, 0).await;
+        let sizes: Vec<i64> = sqlx::query_scalar("SELECT n FROM delete_log").fetch_all(&mut c).await.expect("read log");
         let mut left: Vec<String> = sqlx::query_scalar(keys).fetch_all(&mut c).await.expect("survivors");
         left.sort();
         (sizes, left)
@@ -1453,6 +1534,8 @@ mod tests {
             IdemOutcome::Claimed => "Claimed".into(),
             IdemOutcome::Replay(b) => format!("Replay({})", String::from_utf8_lossy(b)),
             IdemOutcome::InProgress => "InProgress".into(),
+            IdemOutcome::Unavailable => "Unavailable".into(),
+            IdemOutcome::Unknown => "Unknown".into(),
             IdemOutcome::Saturated => "Saturated".into(),
             IdemOutcome::PrincipalSaturated => "PrincipalSaturated".into(),
         }
@@ -1468,7 +1551,10 @@ mod tests {
     async fn wait_until(conn: &mut sqlx::PgConnection, sql: &str, what: &str, claim_finished: impl Fn() -> bool) {
         let deadline = Instant::now() + Duration::from_secs(20);
         loop {
-            let n: i64 = sqlx::query_scalar(sqlx::AssertSqlSafe(sql.to_string())).fetch_one(&mut *conn).await.expect("wait poll");
+            let n: i64 = sqlx::query_scalar(sqlx::AssertSqlSafe(sql.to_string()))
+                .fetch_one(&mut *conn)
+                .await
+                .expect("wait poll");
             if n > 0 {
                 return;
             }
@@ -1502,13 +1588,14 @@ mod tests {
         let ck_owned = ck.to_string();
         let handle = std::thread::spawn(move || claimer.idem_claim(&ck_owned));
 
-        wait_until(&mut other, BLOCKED_BY_THIS_CONNECTION, "the claim to wait on the other node's row", || handle.is_finished()).await;
+        wait_until(&mut other, BLOCKED_BY_THIS_CONNECTION, "the claim to wait on the other node's row", || {
+            handle.is_finished()
+        })
+        .await;
 
         let end = if matches!(how, OtherNode::Rollback) { "ROLLBACK" } else { "COMMIT" };
         sqlx::query(end).execute(&mut other).await.expect("end other transaction");
-        let outcome = tokio::task::spawn_blocking(move || handle.join().expect("claim thread"))
-            .await
-            .expect("join");
+        let outcome = tokio::task::spawn_blocking(move || handle.join().expect("claim thread")).await.expect("join");
         let stored: Option<String> = sqlx::query_scalar("SELECT state FROM idempotency WHERE ck = $1")
             .bind(&key)
             .fetch_optional(&mut other)
@@ -1523,7 +1610,8 @@ mod tests {
     #[tokio::test(flavor = "multi_thread")]
     async fn pg_idem_claim_waiting_on_a_committed_pending_row_is_in_progress() {
         with_scratch("pg_idem_claim_waiting_on_a_committed_pending_row_is_in_progress", None, |url| async move {
-            let (got, stored) = claim_against_open_row(&url, "alice\0POST /v1/c/x:inc\0k-pending", OtherNode::CommitPending).await;
+            let (got, stored) =
+                claim_against_open_row(&url, "alice\0POST /act/c/x:inc\0k-pending", OtherNode::CommitPending).await;
             assert_eq!(got, "InProgress", "a second node must not be granted the claim");
             assert_eq!(stored.as_deref(), Some("pending"));
         })
@@ -1535,7 +1623,8 @@ mod tests {
     #[tokio::test(flavor = "multi_thread")]
     async fn pg_idem_claim_waiting_on_a_committed_done_row_replays_its_result() {
         with_scratch("pg_idem_claim_waiting_on_a_committed_done_row_replays_its_result", None, |url| async move {
-            let (got, stored) = claim_against_open_row(&url, "alice\0POST /v1/c/x:inc\0k-done", OtherNode::CommitDone).await;
+            let (got, stored) =
+                claim_against_open_row(&url, "alice\0POST /act/c/x:inc\0k-done", OtherNode::CommitDone).await;
             assert_eq!(got, "Replay(first-result)");
             assert_eq!(stored.as_deref(), Some("done"));
         })
@@ -1547,9 +1636,31 @@ mod tests {
     #[tokio::test(flavor = "multi_thread")]
     async fn pg_idem_claim_waiting_on_a_rolled_back_row_is_claimed() {
         with_scratch("pg_idem_claim_waiting_on_a_rolled_back_row_is_claimed", None, |url| async move {
-            let (got, stored) = claim_against_open_row(&url, "alice\0POST /v1/c/x:inc\0k-rollback", OtherNode::Rollback).await;
+            let (got, stored) =
+                claim_against_open_row(&url, "alice\0POST /act/c/x:inc\0k-rollback", OtherNode::Rollback).await;
             assert_eq!(got, "Claimed");
             assert_eq!(stored.as_deref(), Some("pending"), "the claim's own row exists");
+        })
+        .await;
+    }
+
+    /// A claim the database cannot answer is still refused, but not as in progress: nothing shows that another
+    /// request is running.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn pg_idem_claim_on_a_database_error_is_neither_granted_nor_in_progress() {
+        with_scratch("pg_idem_claim_on_a_database_error", None, |url| async move {
+            let claimer = PgSharedState::new(op_backend(&url));
+            let mut admin = crate::pg::test_support::raw_connect(&url).await.expect("admin connection");
+            sqlx::query("ALTER TABLE idempotency RENAME TO idempotency_away")
+                .execute(&mut admin)
+                .await
+                .expect("break the claim table");
+            let got =
+                tokio::task::spawn_blocking(move || idem_shape(&claimer.idem_claim("alice\0POST /act/c/x:inc\0k")))
+                    .await
+                    .expect("join");
+            assert!(got != "Claimed" && !got.starts_with("Replay"), "the claim fails closed: {got}");
+            assert_ne!(got, "InProgress", "a database error attests nothing about a first request");
         })
         .await;
     }
@@ -1561,7 +1672,7 @@ mod tests {
             // Two states over one backend: the scratch scope reserves one backend's connections.
             let backend = op_backend(&url);
             let (a, b) = (PgSharedState::new(backend.clone()), PgSharedState::new(backend));
-            let ck = "alice\0POST /v1/c/x:inc\0k-seq";
+            let ck = "alice\0POST /act/c/x:inc\0k-seq";
             let outcomes = tokio::task::spawn_blocking(move || {
                 let r1 = idem_shape(&a.idem_claim(ck));
                 let r2 = idem_shape(&b.idem_claim(ck));
@@ -1581,51 +1692,68 @@ mod tests {
     /// Kills: granting the claim when the fresh read finds no row, and giving up after one attempt.
     #[tokio::test(flavor = "multi_thread")]
     async fn pg_idem_claim_whose_conflicting_row_vanishes_is_claimed_with_its_own_row() {
-        with_scratch("pg_idem_claim_whose_conflicting_row_vanishes_is_claimed_with_its_own_row", None, |url| async move {
-            let claimer = PgSharedState::new(op_backend(&url));
-            let mut other = crate::pg::test_support::raw_connect(&url).await.expect("other node connection");
-            let mut deleter = crate::pg::test_support::raw_connect(&url).await.expect("deleter connection");
-            let ck = "alice\0POST /v1/c/x:inc\0k-vanish";
-            let key = ck_key(ck);
-            sqlx::query("BEGIN").execute(&mut other).await.expect("begin");
-            sqlx::query("INSERT INTO idempotency (ck, state, owner, created_at) VALUES ($1, 'pending', 'alice', $2)")
+        with_scratch(
+            "pg_idem_claim_whose_conflicting_row_vanishes_is_claimed_with_its_own_row",
+            None,
+            |url| async move {
+                let claimer = PgSharedState::new(op_backend(&url));
+                let mut other = crate::pg::test_support::raw_connect(&url).await.expect("other node connection");
+                let mut deleter = crate::pg::test_support::raw_connect(&url).await.expect("deleter connection");
+                let ck = "alice\0POST /act/c/x:inc\0k-vanish";
+                let key = ck_key(ck);
+                sqlx::query("BEGIN").execute(&mut other).await.expect("begin");
+                sqlx::query(
+                    "INSERT INTO idempotency (ck, state, owner, created_at) VALUES ($1, 'pending', 'alice', $2)",
+                )
                 .bind(&key)
                 .bind(crate::store::now_unix() as i64)
                 .execute(&mut other)
                 .await
                 .expect("other node insert");
-            let handle = std::thread::spawn(move || claimer.idem_claim(ck));
-            wait_until(&mut other, BLOCKED_BY_THIS_CONNECTION, "the claim to wait on the other node's row", || handle.is_finished()).await;
+                let handle = std::thread::spawn(move || claimer.idem_claim(ck));
+                wait_until(&mut other, BLOCKED_BY_THIS_CONNECTION, "the claim to wait on the other node's row", || {
+                    handle.is_finished()
+                })
+                .await;
 
-            // Queued now, the lock is granted when the claim's first statement ends; the claim's fresh read then
-            // waits behind it until the row is gone.
-            let locker = tokio::spawn(async move {
-                sqlx::query("BEGIN").execute(&mut deleter).await.expect("begin");
-                sqlx::query("LOCK TABLE idempotency IN ACCESS EXCLUSIVE MODE").execute(&mut deleter).await.expect("lock");
-                deleter
-            });
-            wait_until(
-                &mut other,
-                "SELECT count(*) FROM pg_locks WHERE NOT granted AND locktype = 'relation' \
+                // Queued now, the lock is granted when the claim's first statement ends; the claim's fresh read then
+                // waits behind it until the row is gone.
+                let locker = tokio::spawn(async move {
+                    sqlx::query("BEGIN").execute(&mut deleter).await.expect("begin");
+                    sqlx::query("LOCK TABLE idempotency IN ACCESS EXCLUSIVE MODE")
+                        .execute(&mut deleter)
+                        .await
+                        .expect("lock");
+                    deleter
+                });
+                wait_until(
+                    &mut other,
+                    "SELECT count(*) FROM pg_locks WHERE NOT granted AND locktype = 'relation' \
                  AND mode = 'AccessExclusiveLock' AND relation = 'idempotency'::regclass",
-                "the table lock to queue",
-                || handle.is_finished(),
-            )
-            .await;
-            sqlx::query("COMMIT").execute(&mut other).await.expect("commit other node");
-            let mut deleter = locker.await.expect("lock granted");
-            sqlx::query("DELETE FROM idempotency WHERE ck = $1").bind(&key).execute(&mut deleter).await.expect("delete");
-            sqlx::query("COMMIT").execute(&mut deleter).await.expect("commit delete");
+                    "the table lock to queue",
+                    || handle.is_finished(),
+                )
+                .await;
+                sqlx::query("COMMIT").execute(&mut other).await.expect("commit other node");
+                let mut deleter = locker.await.expect("lock granted");
+                sqlx::query("DELETE FROM idempotency WHERE ck = $1")
+                    .bind(&key)
+                    .execute(&mut deleter)
+                    .await
+                    .expect("delete");
+                sqlx::query("COMMIT").execute(&mut deleter).await.expect("commit delete");
 
-            let outcome = tokio::task::spawn_blocking(move || handle.join().expect("claim thread")).await.expect("join");
-            assert_eq!(idem_shape(&outcome), "Claimed");
-            let stored: Option<String> = sqlx::query_scalar("SELECT state FROM idempotency WHERE ck = $1")
-                .bind(&key)
-                .fetch_optional(&mut other)
-                .await
-                .expect("read row");
-            assert_eq!(stored.as_deref(), Some("pending"), "the grant came with the claim's own row");
-        })
+                let outcome =
+                    tokio::task::spawn_blocking(move || handle.join().expect("claim thread")).await.expect("join");
+                assert_eq!(idem_shape(&outcome), "Claimed");
+                let stored: Option<String> = sqlx::query_scalar("SELECT state FROM idempotency WHERE ck = $1")
+                    .bind(&key)
+                    .fetch_optional(&mut other)
+                    .await
+                    .expect("read row");
+                assert_eq!(stored.as_deref(), Some("pending"), "the grant came with the claim's own row");
+            },
+        )
         .await;
     }
 }

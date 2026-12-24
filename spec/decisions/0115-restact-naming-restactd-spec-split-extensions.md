@@ -2,7 +2,7 @@
 status: accepted
 amends: [114]
 summary: >-
-  The protocol is REST:ACT, the reference server restactd; protocol identifiers keep their names. The specification documents live in the private repo stackumi/restact-specs (wit/ and the x-restact schema stay here). A REST:ACT extension is a separate, token-gated specification that cannot change core; presentation verbs are the first.
+  The protocol is REST:ACT, the reference server restactd; protocol identifiers keep their names. The specification documents live in the private repo restact/restact (wit/ and the x-restact schema stay here). A REST:ACT extension is a separate, token-gated specification that cannot change core; presentation verbs are the first.
 ---
 # ADR-0115 — REST:ACT naming, restactd, the spec repo split, and the extension-specification model
 
@@ -11,14 +11,14 @@ Decided 2026-10-15 and 2026-10-16.
 ## Context
 
 The protocol, its reference server and its specification documents shared one repository and a
-loose set of names (`REST/ACT`, `restact-host`, `stackumi/restact`). The specification needs its own
+loose set of names (`REST/ACT`, `restact-host`, `restact/restact`). The specification needs its own
 review cadence and its own home, and the server needs a name that says it is one implementation of
 the protocol rather than the protocol itself.
 
 ## Decision
 
 1. **Names.** The protocol is `REST:ACT`. The reference server is `restactd`: the package, the
-   library, the binary, the repo `stackumi/restactd` and the image `ghcr.io/stackumi/restactd`.
+   library, the binary, the repo `restact/restactd` and the image `ghcr.io/restact/restactd`.
 2. **Protocol identifiers do not change.** `RESTACT_*` environment variables,
    `/.well-known/restact`, `x-restact`, `vnd.restact.*` media types, the WIT package
    `rest-act:plugin@0.1.0`, feature tokens, `restact-sdk`, `restact-conformance`, the guest error
@@ -27,7 +27,7 @@ the protocol rather than the protocol itself.
    and clients depend on.
 3. **Spec repo split.** The specification documents (the core draft, the concepts document, the
    presentation verbs draft, the registries and the render script) live in the private repo
-   `stackumi/restact-specs`. The presentation verbs document is the Internet-Draft
+   `restact/restact`. The presentation verbs document is the Internet-Draft
    `draft-byrd-restact-presentation-00.md` ("REST:ACT Presentation Verbs"), with a one-line
    `presentation-verbs.md` stub so existing links resolve. `wit/` and
    `openapi/x-restact-extension.schema.json` stay canonical in this repo because the build consumes
@@ -48,7 +48,7 @@ the protocol rather than the protocol itself.
    (Specification Required, additive-only) and the `presentation-verbs` feature token. The core
    no longer registers them; the core's cross-reference for the Feature Tokens registry is its
    IANA section. This amends [ADR-0114](0114-presentation-verbs-normative.md) Decision 4. The
-   section "Extension specifications" (`#extensions`) of the core draft in `stackumi/restact-specs`
+   section "Extension specifications" (`#extensions`) of the core draft in `restact/restact`
    defines the model.
 5. **Visibility.** Both repos stay private for now; going public is #357.
 6. **Guard.** The retired names are checked by `make check-old-name` (`scripts/rebrand/`). This ADR

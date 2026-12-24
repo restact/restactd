@@ -40,7 +40,7 @@ interface object {
     /// The path of the bound object `this` — the CONCRETE object the verb was
     /// invoked on, never the route pattern it was deployed at (feature
     /// `object-self-path`). A verb deployed at `ws/{id}/pages/{id}:render` and
-    /// invoked as `GET /v1/ws/w1/pages/p3:render` reads `ws/w1/pages/p3`, so it
+    /// invoked as `GET /act/ws/w1/pages/p3:render` reads `ws/w1/pages/p3`, so it
     /// can address its own object with `get-at`/`set-at`/`query`/`publish`
     /// without the caller having to pass its own address in as input, and without
     /// stamping a stored copy of it at creation time.
@@ -84,18 +84,20 @@ interface object {
     /// Write a declared data property on ANOTHER object by path, ACL-gated
     /// against the runs-as-caller principal — the **cross-object write-policy
     /// intersection**: the write is permitted only if the CALLER could
-    /// have written it via the data plane (`PUT /v1/<path>`), so a verb is never a
+    /// have written it via the data plane (`PUT /act/<path>`), so a verb is never a
     /// confused deputy. Honors the target property's write ACL + `final`, the
     /// object-level `$policy.write` for undeclared properties, first-writer-owns,
     /// and the per-object size caps. Unlike the bound-object `set` (buffered and
     /// merged only if the whole invocation succeeds), a `set-at` write to a
-    /// FOREIGN object commits synchronously at the call (an explicit external
-    /// effect), so the returned result is authoritative. A `set-at` whose `path`
-    /// is the verb's OWN bound object is equivalent to `set` (buffered, merged on
-    /// success) — so a key never has divergent in-invocation views. Rejects the
-    /// reserved `@`/`$` namespaces and `shared`-scoped properties. A target that
-    /// exists but that the caller may not read is answered as an absent target is
-    /// (a creation refusal, else `not-found`), and nothing is written.
+    /// FOREIGN object commits synchronously at the call (held until the whole
+    /// invocation succeeds at the `atomic-invocation` level, and for a verb
+    /// deployed with `http=true`), an explicit external effect, so the returned
+    /// result is authoritative. A `set-at` whose `path` is the verb's OWN bound
+    /// object is equivalent to `set` (buffered, merged on success) — so a key
+    /// never has divergent in-invocation views. Rejects the reserved `@`/`$`
+    /// namespaces and `shared`-scoped properties. A target that exists but that
+    /// the caller may not read is answered as an absent target is (a creation
+    /// refusal, else `not-found`), and nothing is written.
     set-at: func(path: string, name: string, value: property-value) -> result<_, invocation-error>;
 
     /// Conditional write — a per-property compare-and-swap (feature
@@ -157,12 +159,33 @@ interface object {
     /// `object-remove`), under the same cross-object write-policy intersection
     /// as `set-at`: permitted only if the caller could have removed it through
     /// the data plane, so a verb is never a confused deputy. Like `set-at`, it
-    /// commits synchronously at the call (buffered at the `atomic-invocation`
-    /// level), and a `remove-at` of the verb's OWN bound object is equivalent
+    /// commits synchronously at the call (held until the whole invocation
+    /// succeeds at the `atomic-invocation` level, and for a verb deployed with
+    /// `http=true`), and a `remove-at` of the verb's OWN bound object is equivalent
     /// to `remove`. Returns `not-found` when no object is stored at `path`: a
     /// removal never creates one. Rejects the reserved `@`/`$` namespaces and
     /// `shared`-scoped properties.
     remove-at: func(path: string, name: string) -> result<_, invocation-error>;
+
+    /// Delete the bound object `this` (feature `object-delete`), as a data-plane
+    /// `DELETE /act/<this>` by the runs-as-caller principal would: the same
+    /// authorization, the same `onDelete` event and hook. Actions only (a
+    /// `function` gets `forbidden-side-effect`). It never removes a verb: under
+    /// `strict` object binding, a delete that a data-plane `DELETE` would cascade to
+    /// a stored verb is refused with `object-binding`. Returns `not-found` where no
+    /// object is stored, or the caller may not read it. Like `set`, the host
+    /// commits it only if the whole invocation succeeds.
+    delete: func() -> result<_, invocation-error>;
+
+    /// Delete ANOTHER object by path (feature `object-delete`), under the same
+    /// cross-object intersection as `set-at`, but against the object's `delete`
+    /// policy: permitted only if the caller could have made the same
+    /// `DELETE /act/<path>`, so a verb is never a confused deputy. The answers are
+    /// those of `delete`. Like `set-at`, it commits at the call (held until the
+    /// whole invocation succeeds at the `atomic-invocation` level, and for a verb
+    /// deployed with `http=true`), and a `delete-at` of the verb's OWN bound object is
+    /// equivalent to `delete`. Rejects the reserved `@` namespace.
+    delete-at: func(path: string) -> result<_, invocation-error>;
 
     /// Set data property `name` of `this` to the text of the runs-as principal's
     /// REAL subject (feature `object-set-subject`). It is a `set` of that value
@@ -224,14 +247,14 @@ interface object {
     /// so a verb never names a blob and cannot point an object at bytes it did not
     /// supply. The object's JSON properties are left as they are.
     ///
-    /// `content-type` must be a single media type (`type/subtype` with optional
+    /// `content-type` must be a single ASCII media type (`type/subtype` with optional
     /// parameters, no comma, no control character) and not a JSON type
     /// (`application/json`, `application/<x>+json`, the property form), else
     /// `invalid-input`; `""` stores `application/octet-stream`. `data` over the
     /// host's per-value limit fails with `object-too-large`; a storage or object-count
     /// quota with `quota`.
     ///
-    /// Authorized as a binary `PUT /v1/<this>` by the runs-as-caller principal would
+    /// Authorized as a binary `PUT /act/<this>` by the runs-as-caller principal would
     /// be: the object-level write policy (`$policy.write`, first-writer-owns, the
     /// governed-creation gate), not a property ACL. Fails with `forbidden` on a
     /// denial or without the `object` grant, `forbidden-side-effect` in a `function`,
@@ -245,21 +268,43 @@ interface object {
     /// Write the binary representation of ANOTHER object by path (feature
     /// `object-binary-write`), under the cross-object write-policy intersection of
     /// `set-at`: permitted only if the caller could have made the same binary
-    /// `PUT /v1/<path>`, so a verb is never a confused deputy. Same content-type,
+    /// `PUT /act/<path>`, so a verb is never a confused deputy. Same content-type,
     /// size, quota and error rules as `set-bytes`. Like `set-at`, it commits
-    /// synchronously at the call (buffered at the `atomic-invocation` level), and a
+    /// synchronously at the call (held until the whole invocation succeeds at the
+    /// `atomic-invocation` level, and for a verb deployed with `http=true`), and a
     /// `set-bytes-at` of the verb's OWN bound object is equivalent to `set-bytes`.
     /// Rejects the reserved `@` namespace.
     set-bytes-at: func(path: string, content-type: string, data: list<u8>) -> result<_, invocation-error>;
 
-    /// A keyset continuation cursor for `query`. OPAQUE to the guest: a verb
-    /// threads the `cursor` it received back into the next `query` unmodified and never
-    /// constructs or interprets one. The host seals the scan position with authenticated
-    /// encryption: `order-value` carries the sealed
-    /// token and `path` is always empty. The token is bound to the query (`prefix`,
-    /// ordering, `descending`, `predicate`) and to the subject the query runs as; a cursor
-    /// the host did not issue for that query and subject, or one whose `path` is not
-    /// empty, fails the invocation with `invalid-input`. The first page is `none`.
+    /// Remove the binary representation of the bound object `this` (feature
+    /// `object-binary-write`), the inverse of `set-bytes`. Authorized as
+    /// `set-bytes` is. The object's properties, `$owner` and `$policy` stay.
+    /// Returns `not-found` where no object is stored or the caller may not read
+    /// it; an object holding no binary value succeeds and changes nothing. Like
+    /// `set`, the host persists it only if the whole invocation succeeds.
+    remove-bytes: func() -> result<_, invocation-error>;
+
+    /// Remove the binary representation of ANOTHER object by path (feature
+    /// `object-binary-write`), under the cross-object write-policy intersection of
+    /// `set-bytes-at`. The answers are those of `remove-bytes`. Like `set-at`, it
+    /// commits at the call (held until the whole invocation succeeds at the
+    /// `atomic-invocation` level, and for a verb deployed with `http=true`), and a
+    /// `remove-bytes-at` of the verb's OWN bound object
+    /// is equivalent to `remove-bytes`. Rejects the reserved `@` namespace.
+    remove-bytes-at: func(path: string) -> result<_, invocation-error>;
+
+    /// A keyset continuation cursor for `query`. OPAQUE to the guest: the server
+    /// chooses what both members hold, and a verb threads the `cursor` it received
+    /// back into the next `query` unchanged and never constructs or interprets one.
+    /// A server may refuse, with `invalid-input`, a cursor it did not issue for the
+    /// same query and caller. The first page is `none`.
+    ///
+    /// The reference host seals the scan position with authenticated encryption,
+    /// puts the token in `order-value` and leaves `path` empty. That encoding is its
+    /// own choice, not the contract: the token is bound to the query (`prefix`,
+    /// ordering, `descending`, `predicate`) and to the subject the query runs as, so
+    /// it also refuses its own cursor presented for another query or caller, with
+    /// `invalid-input`.
     record query-cursor {
         order-value: string,
         path: string,
@@ -300,6 +345,8 @@ interface object {
     ///
     /// - `prefix` scopes the scan to a path prefix (e.g. `"tables/t1/rows/"`); `""`
     ///   is the whole store (rarely what a verb wants).
+    ///   A non-empty prefix must end in `/`, as the object-listing prefix; any other
+    ///   prefix fails the invocation with `invalid-input`.
     /// - `order-by` names a property to order on; `none` orders by object path.
     ///   Rows order by the stored value's type first — strings and absent, then
     ///   numbers, booleans, arrays, objects — then within a type: strings

@@ -1,28 +1,32 @@
 # Listing objects and live event streams
 
-## The object collection — `GET /v1` (feature `object-listing`)
+## The object collection — `GET /act` (feature `object-listing`)
 
 ```sh
-curl -gsS "$BASE/v1"                                   # first page
-curl -gsS "$BASE/v1?pageSize=50&pageToken=$NEXT"       # keyset pagination
-curl -gsS "$BASE/v1?prefix=library/book/"              # feature object-listing-prefix
-curl -gsS "$BASE/v1?filter=kind=note"                  # feature object-query
-curl -gsS "$BASE/v1?filter=kind=note&read_mask=title,kind"
+curl -gsS "$BASE/act"                                   # first page
+curl -gsS "$BASE/act?pageSize=50&pageToken=$NEXT"       # keyset pagination
+curl -gsS "$BASE/act?prefix=library/book/"              # feature object-listing-prefix
+curl -gsS "$BASE/act?filter=kind=note"                  # feature object-query
+curl -gsS "$BASE/act?filter=kind=note&readMask=title,kind"
 ```
 
+- The listing takes only `prefix`, `pageSize`, `pageToken`, `filter`, `readMask` and `read_mask`; any other name is `400`.
 - `nextPageToken` is opaque and issued by the server, bound to the filter and the
   caller. Pass it back unchanged; never build one. A token the server did not issue
   for that listing answers `400 invalid-input`. An empty `pageToken` is the first page.
+- A page may be shorter than `pageSize`, even empty, and still carry `nextPageToken`.
+  Go on until there is none. A listing past the request's deadline is `504` `timeout`.
 - Returns `{"objects":[{"path":…,"properties":N}, …], "nextPageToken":…}` —
   only objects **with stored data** that the caller may read (listing ⊆
   readable), ordered by path in byte (code-point) order.
 - `prefix=<P>` keeps paths that begin with P. P is empty or ends in `/` (`ws/7/` lists
   below `ws/7`, not `ws/7` itself). A P without the trailing `/`, or one no path can
-  begin with (leading `/`, `a//`, a `.` or `..` segment, a segment starting `@`, NUL), is `400 invalid-input`.
+  begin with (two leading `/`, `a//`, a `.` or `..` segment, a segment starting `@`, NUL), is `400 invalid-input`.
+  One leading `/` is read as if absent (`/ws/7/` is `ws/7/`, `/` is the empty prefix).
   Encode a literal `+` as `%2B`. The token is bound to its prefix: repeat the same
   `prefix` on every page. Send it only when discovery advertises
   `object-listing-prefix`; an older host may ignore it.
-- `filter=<prop>=<value>` matches a readable property; `read_mask=a,b` adds a
+- `filter=<prop>=<value>` matches a readable property; `readMask=a,b` adds a
   `values` map of just those properties per entry.
 - Different tokens see different lists — an "empty" listing may just mean your
   identity can't read anything.
@@ -33,10 +37,11 @@ A bare-object `GET` content-negotiated to SSE returns a live stream of the
 object's events instead of its representation:
 
 ```sh
-curl -N -gsS -H 'Accept: text/event-stream' "$BASE/v1/rooms/lobby"
+curl -N -gsS -H 'Accept: text/event-stream' "$BASE/act/rooms/lobby"
 ```
 
 - **Read-gated** exactly like a data-plane `GET`.
+- A stream takes only `?after=` and `?scope=`; any other query name is `400`.
 - Each event carries a monotonic `id`. Reconnect with `Last-Event-ID: <id>`
   (or `?after=<id>`) to replay what you missed (neither replay nor a live stream includes events from before the object was last deleted); a `gap` event means you fell
   behind the replay window, or behind the host's live delivery window (a node-wide event flood can do this on any topic) — its data is `{"$publisher":{"kind":"host"}}` and never carries a count; reconcile with a full `GET`, then resume.
@@ -48,7 +53,7 @@ curl -N -gsS -H 'Accept: text/event-stream' "$BASE/v1/rooms/lobby"
   can also arrive mid-stream, when the stream reaches an event only after an edit that
   followed it (you paused reading, the server was busy, or it came through a multi-node log).
 - Every frame's `data` is a JSON object with a `$publisher` member: `{"kind":"host"}` for server events,
-  `{"kind":"verb","verb":"<route pattern>"}` for a verb's. A frame without it is unattested.
+  `{"kind":"verb","verb":"<route pattern>"}` for a verb's. A frame without it, or whose `kind` you do not recognize, is unattested.
 - Streams are capped in number (`503` past the cap, or when the server cannot read its event log; retry) and in lifetime (the server
   ends them periodically; clients are expected to auto-reconnect —
   `EventSource` does).
@@ -58,7 +63,7 @@ curl -N -gsS -H 'Accept: text/event-stream' "$BASE/v1/rooms/lobby"
 ### Browser caveat: same-origin or bust
 
 `EventSource` cannot send an `Authorization` header cross-origin. Browser apps
-against a REST:ACT API on another origin either (a) reverse-proxy `/v1`,
+against a REST:ACT API on another origin either (a) reverse-proxy `/act`,
 `/operations`, and `/.well-known` through the app's own origin, or (b) rely on the server's CORS config
 (`RESTACT_CORS_ALLOW_ORIGIN` on the reference host) for non-SSE calls and keep
 SSE same-origin. curl/server-side clients are unaffected.

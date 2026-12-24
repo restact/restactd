@@ -5,7 +5,7 @@ An HTTP verb deployed with `verify` accepts only deliveries whose signature the 
 ## Deploy
 
 ```
-POST /v1/modules?verb=github/acme:recv&kind=action&lang=text/javascript&http=true
+POST /act/modules?verb=github/acme:recv&kind=action&lang=text/javascript&http=true
     &verify=github&verify_secret=ws/1/secrets/github-acme&exec=public&runs_as=owner&llm=deny
 ```
 
@@ -14,14 +14,20 @@ POST /v1/modules?verb=github/acme:recv&kind=action&lang=text/javascript&http=tru
 | `verify` | `github` \| `stripe` \| `slack` \| `standard-webhooks` \| `none` | the scheme the host checks before the verb runs; `none` clears it |
 | `verify_secret` | a reference under the host's secrets mount | the key; the reference's `verifiers` member must list this route and owner |
 
-Requires `http=true`, `kind=action`, a concrete route (no `{id}`), `exec=public`, `redirects` none, and a non-anonymous owner. The object must exist under strict binding. A redeploy that omits `verify` keeps it; `verify=none` clears it and, for a verb that runs as its owner, needs an explicit `runs_as`. Only the verb's owner may set, keep or clear it. A verify-gated verb cannot hold `llm`; on a host with mediated egress a script verb is granted it by default, so pass `llm=deny`, and its call tree cannot call `set-at-if`. The result's `http.verify` names the scheme and reference.
+Requires `http=true`, `kind=action`, a concrete route (no `{id}`), `exec=public`, `redirects` none, and a non-anonymous owner. The object must exist under strict binding. A redeploy that omits `verify` keeps it; `verify=none` clears it and, for a verb that runs as its owner, needs an explicit `runs_as`. Only the verb's owner may set, keep or clear it. A verify-gated verb cannot hold `llm`: never deploy one with `llm=allow`, and pass `llm=deny` when a redeploy turns a verb that holds `llm` into a receiver, since omitting the flag keeps the stored grant. Its call tree cannot call `set-at-if`. The result's `http.verify` names the scheme and reference.
 
 ## The secret reference
 
-An object at the mount, for example `PUT /v1/ws/1/secrets/github-acme`:
+An object at the mount. Its binding is written with `PUT /act/ws/1/secrets/github-acme`:
 
 ```json
-{"value": "<key, at least 16 bytes>", "verifiers": "[{\"route\":\"github/acme:recv\",\"owner\":\"alice\"}]"}
+{"verifiers": "[{\"route\":\"github/acme:recv\",\"owner\":\"alice\"}]"}
+```
+
+The key (at least 16 bytes) is written by the mount's `seal` verb, from stdin; a `PUT` with a `value` member is `400`. First take the route from discovery and check that its `sourceMediaType` is `application/x-native`; at any other depth `seal` is an ordinary verb someone else may own. See `restact-data-plane`'s `references/objects.md`.
+
+```sh
+jq -Rs '{value: rtrimstr("\n")}' < key.txt | restact call ws/1/secrets/github-acme:seal -
 ```
 
 `verifiers` is a string holding JSON text, a list of `{route, owner}`. The host re-checks the binding and the owner's `read` on every delivery, so removing an entry or the right stops deliveries at once. A key is cached 30 s per node; a write through the mount applies at once on that node, a change made directly in the secrets backend within 30 s. Share a reference across routes only on purpose: a delivery signed with it is accepted once at each.
@@ -43,10 +49,11 @@ Timestamps must be within 300 s of the host clock. Svix sends `svix-*` names by 
 |---|---|
 | verb ran | the verb's own status |
 | same signed delivery after a commit | `200`, empty body, `Restact-Webhook-Replay: 1`; verb not run |
-| same delivery while the first runs | `409 conflict` |
+| same delivery while the first runs | `409 request-in-flight`, `Retry-After: 1` |
 | bad or missing header, stale time, wrong signature | `403 signature-invalid`, detail ends in the reason |
 | key, binding or owner read unconfirmed | `503 unavailable`, `Retry-After: 1` |
 | replay guard full | `503 unavailable`, no `Retry-After`; the detail names the variable to raise |
+| the replay guard unable to record the delivery, or the claim lost before the verb started | `503 unavailable`, `Retry-After: 1`; the verb did not run |
 | owner's webhook account spent, or its share of the claims this node is starting | `429 quota` |
 | the node's claim capacity full for 1 s | `503 unavailable`, `Retry-After: 1` |
 

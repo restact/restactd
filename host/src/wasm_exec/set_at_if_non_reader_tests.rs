@@ -4,7 +4,7 @@
 //! comparing `expected` with a stored value. Spec: the objects draft, "Object Data Access".
 //!
 //! The decision lives in `ExecCtx::object_set_at_if`, which every verb tier (Wasm, JavaScript,
-//! Python) reaches through the same import; `scripts/object-parity-test.sh` and
+//! Python) reaches through the same import; `scripts/cas-test.sh` and
 //! `scripts/py-parity-test.sh` drive the three tiers end to end on both executor backends.
 //! Each negative case has a positive control: a principal who may read keeps the old behaviour.
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
@@ -38,8 +38,20 @@ fn declare(exec: &WasmtimeExecutor, route: &str, name: &str, final_: bool, read:
     declare_with(exec, route, name, final_, false, read, write)
 }
 
-fn declare_with(exec: &WasmtimeExecutor, route: &str, name: &str, final_: bool, inherit: bool, read: Subject, write: Subject) {
+fn declare_with(
+    exec: &WasmtimeExecutor,
+    route: &str,
+    name: &str,
+    final_: bool,
+    inherit: bool,
+    read: Subject,
+    write: Subject,
+) {
     let dv = DeployedVerb {
+        call_owners: Default::default(),
+        declared: Default::default(),
+        owner_authored: false,
+        code_writer: crate::registry::CodeWriter::NotOwner,
         sha256: "deadbeef".into(),
         kind: VerbKind::Function,
         limits: Limits::default(),
@@ -66,7 +78,8 @@ fn declare_with(exec: &WasmtimeExecutor, route: &str, name: &str, final_: bool, 
             default: None,
             inherit,
             acl: PropAcl { read: vec![read], write: vec![write] },
-        }],
+        }
+        .into()],
         runs_as_owner: false,
         invoker_grant: false,
         elevated: None,
@@ -81,7 +94,14 @@ fn stored(exec: &WasmtimeExecutor, path: &str, name: &str) -> Option<serde_json:
     exec.ctx.store.get_attrs(path).unwrap_or_default().get(name).cloned()
 }
 
-fn cas(exec: &WasmtimeExecutor, path: &str, name: &str, value: &str, expected: Option<&str>, by: &Principal) -> Result<(), InvokeError> {
+fn cas(
+    exec: &WasmtimeExecutor,
+    path: &str,
+    name: &str,
+    value: &str,
+    expected: Option<&str>,
+    by: &Principal,
+) -> Result<(), InvokeError> {
     exec.object_set_at_if(path, name, json!(value), expected.map(|e| json!(e)), by)
 }
 
@@ -157,7 +177,8 @@ fn nr_member_acl_write_without_read_never_compares_expected() {
     cas(&e, "acl/1", "open", "o2", Some("o"), &bob).expect("control: a member bob may read swaps on a match");
     let r = cas(&e, "acl/1", "open", "o3", Some("wrong"), &bob);
     assert!(is_precondition_failed(&r), "control: and fails on a mismatch: {r:?}");
-    cas(&e, "acl/1", "m", "alice-was-here", Some("x"), &who("alice")).expect("control: the owner reads m, so a match swaps");
+    cas(&e, "acl/1", "m", "alice-was-here", Some("x"), &who("alice"))
+        .expect("control: the owner reads m, so a match swaps");
 }
 
 /// A principal who lacks write authority is refused for that, not told `precondition-failed`: the
@@ -222,7 +243,11 @@ fn nr_unstored_inherit_member_read_through_its_holder_compares_as_usual() {
     e.ctx.store.put_attrs("hold", &holder).expect("seed the holder");
     seed(&e, "hold/1", OPEN_WRITE, &[("other", "o")]);
     let bob = who("bob");
-    assert_eq!(e.ctx.object_get_at("hold/1", "m", &bob), Some(json!("held")), "vacuity: bob reads it through the holder");
+    assert_eq!(
+        e.ctx.object_get_at("hold/1", "m", &bob),
+        Some(json!("held")),
+        "vacuity: bob reads it through the holder"
+    );
     let r = cas(&e, "hold/1", "m", "x", Some("wrong"), &bob);
     assert!(is_precondition_failed(&r), "a wrong expected fails: {r:?}");
     assert_eq!(stored(&e, "hold/1", "m"), None);

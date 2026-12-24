@@ -11,14 +11,14 @@ that implements them.
 
 | Path | Component | Role |
 |---|---|---|
-| `spec/` | **Decisions** | Maintainer design notes. The protocol specification (the draft, concepts, registries) lives in [stackumi/restact](https://github.com/stackumi/restact). |
+| `spec/` | **Decisions** | Maintainer design notes. The protocol specification (the draft, concepts, registries) lives in [restact/restact](https://github.com/restact/restact). |
 | [`wit/`](../wit/) | **Contract** | The `rest-act:plugin@0.1.0` WIT world — the host/guest interface every verb implements. |
 | [`openapi/`](../openapi/) | **Description format** | The `x-restact` OpenAPI 3.1 extension for describing verbs (kind, binding, capabilities, call graph), plus a strict JSON Schema and a validator. |
 | [`host/`](../host/) | **Reference server** | The Rust implementation: axum HTTP layer + Wasmtime executor. The management and invocation planes. |
 | [`sdk/`](../sdk/) | **Guest SDK** | `restact-sdk` (`sdk/rust/`), the Rust crate for *writing* verbs, plus guidance for other languages. |
 | [`examples/`](../examples/) | **Sample verbs** | `word-count` (function), `summarize` (action + composition), and the test verbs the black-box suites use. |
 | [`conformance/`](../conformance/) | **Conformance suite** | A black-box runner that drives *any* compliant server and is the executable definition of "compliant". |
-| [`site/`](../site/) | **Website + playground** | Static site and an interactive verb playground, served same-origin by the host — opt-in (`RESTACT_BUILTIN_SITE=1`, off by default). |
+| [`examples/playground/`](../examples/playground/) | **Playground** | A static page that calls a host across origins (`make playground`); the host serves no website. |
 | [`scripts/`](../scripts/) | **Dev/test scripts** | Bootstrap, builds, and the black-box test suites. See [Development](development.md). |
 
 ## The host (`host/src/`)
@@ -29,11 +29,11 @@ The reference server has two planes — a **management plane** (deploy and confi
 ```
                        ┌─────────────────────────────────────────────┐
    HTTP request  ───▶  │  server/  (axum: routing, dispatch, errors)  │
-                       │   • /healthz, site + in-repo docs (opt-in)   │
+                       │   • /healthz, /readyz                        │
                        │   • /.well-known/restact  (discovery)        │
-                       │   • /v1/modules           (upload/deploy)    │
-                       │   • /v1/<obj>:<verb>      (invoke)           │
-                       │   • /v1/<obj>:<verb>/<prop> (code/policy/…)  │
+                       │   • /act/modules           (upload/deploy)    │
+                       │   • /act/<obj>:<verb>      (invoke)           │
+                       │   • /act/<obj>:<verb>/<prop> (code/policy/…)  │
                        │   • /operations/{id}      (async)            │
                        └───────┬───────────────┬───────────┬─────────┘
                                │               │           │
@@ -59,13 +59,13 @@ The table covers the core modules and the security-relevant ones. It is not an e
 | Module | Responsibility |
 |---|---|
 | **`lib.rs`** | The **library crate root**: the `run`/`run_default` entry points and `HostBuilder` (the embedding boundary — [Embed restactd in a Rust app](building-applications.md)), the curated `pub use` block and the re-exports of the modules below. **`main.rs`** is a thin binary that calls `restactd::cli::main()`, which runs the `--help`, `--version`, `healthcheck`, `checkpoint`, `restore`, `reown`, `audit ancestry` and `token mint` commands to completion and otherwise calls `restactd::run_default()`. See [HTTP surface](architecture/subsystems/http-surface.md). |
-| **`server/`** | The axum HTTP layer: `serve.rs` (the boot sequence and graceful shutdown), `router.rs` (the route table, `/healthz` and `/readyz`, the static site and curated in-repo doc serving when enabled), `middleware.rs` (body limit, the `http.server` span, CORS), `dispatch.rs` (`handle_v1`, the `GET /v1` listing, preconditions, accessor dispatch) and `access_log.rs`. Discovery, the `:verb/{code,policy,meta,props}` management plane and async operations are the per-concern handler modules `discovery.rs`, `management.rs`, `invoke.rs`, `data_plane.rs`, `object_list.rs` and `registrations.rs`. RFC 9457 problem mapping lives in `http_util.rs`, and the site and bootstrap code in `site.rs` and `bootstrap.rs`. |
+| **`server/`** | The axum HTTP layer: `serve.rs` (the boot sequence and graceful shutdown), `router.rs` (the route table, `/healthz` and `/readyz`), `middleware.rs` (body limit, the `http.server` span, CORS), `dispatch.rs` (`handle_act`, the `GET /act` listing, preconditions, accessor dispatch) and `access_log.rs`. Discovery, the `:verb/{code,policy,meta,props}` management plane and async operations are the per-concern handler modules `discovery.rs`, `management.rs`, `invoke.rs`, `data_plane.rs`, `object_list.rs` and `registrations.rs`. RFC 9457 problem mapping lives in `http_util.rs`, runner registration and startup wiring in `bootstrap.rs`, and the seed manifests in `seed.rs`. |
 | **`boot.rs`**, **`edge_auth.rs`**, **`sse.rs`** | `boot.rs` turns the process environment into running backends (env parsing, the data-dir lock, coordinator selection, `open_backends`, the `fatal_*` boot refusals). `edge_auth.rs` is the per-request identity chain. `sse.rs` is SSE detection, framing and `sse_subscribe`. |
 | **`custom_routes.rs`**, **`worker.rs`**, **`demo.rs`** | `custom_routes.rs` is the embedder route surface (`RouteContext`, `RouteResponse`, `RouteHandler`, the `custom_route_handler` adapter). `worker.rs` is the `RESTACT_WORKER` subprocess side of process isolation. `demo.rs` is `configure_host`, the example and demo content wiring. |
 | **`wasm_exec.rs` + `wasm_exec/`** | `WasmtimeExecutor`. **One execution path** — every verb is a wasip2 **component** (`bindgen!` on the superset `plugin-object-compose-event-llm-http-handler` WIT world). Owns fuel/epoch/memory limits, composition (shared budget, runs-as-caller), the gated `object`/`event`/`identity` capabilities, and data-property enforcement. **Native (host-implemented) verbs** are a `DeployedVerb` kind `invoke_core` dispatches to a Rust fn via `wasm_exec/native.rs`'s `NativeCtx` — the trusted analogue of the sandbox host state, reusing the same capability cores. The **JavaScript/Python tiers** register a shared QuickJS / monty **runner** component and *interpret* the stored source under the same limits/capabilities (no per-upload compilation). |
 | **`registry.rs`** | Verb resolution, keyed on `(object-path-pattern, verb)` with an ancestor walk. `Binding` = Entity (`{id}`) / Collection / Unbound. A `DeployedVerb` carries the component `hash` (or, for a script verb, the shared runner + a `source_sha256`; or a `native` handle), `imports`, `allowed_calls`, and the `PropertyDef` declarations. Native verbs are defaults registered by the embedder. |
-| **`store.rs`** | The `Store` trait: `MemStore` (ephemeral) and the durable `FsStore` (content-addressed `blobs/`, `deployments.json`, `registrations.json`, `grants.json`, a `format.json` layout stamp, all under `<data-dir>/store/`, per-object attribute `state/` + an `objects.json` path index; `@shared/<def-path>` keys hold `shared`-scoped properties). The ordered `query(prefix/order_by/predicate/cursor)` primitive backs `GET /v1` + the native `query` capability — a default scan on Mem/Fs, an indexed SQL query on PostgreSQL (`pg/store.rs`, feature `postgres`). Binary **object values** reuse the blob store via a `$blob` attribute reference. |
-| **`policy.rs`** | Authorization via canonical subject matchers (`public`/`owner`/`sub:`/`role:`/`group:`/`scope:`/`claim:`/`prop:`, plus the verb-policy-only `readers:<path>`). Verb policy actions (`read`/`execute`/`write`) are OR-lists of matchers, as are per-property ACLs and object `$policy`. A verb deployed through `POST /v1/modules` is born owner-only for every action; an object defaults to public read and owner write. See [Capability confinement](architecture/subsystems/capability-confinement.md). |
+| **`store.rs`** | The `Store` trait: `MemStore` (ephemeral) and the durable `FsStore` (content-addressed `blobs/`, `deployments.json`, `registrations.json`, `grants.json`, a `format.json` layout stamp, all under `<data-dir>/store/`, per-object attribute `state/` + the `objects.log` path index, an append-only log in `object_log.rs`; `@shared/<def-path>` keys hold `shared`-scoped properties). The ordered `query(prefix/order_by/predicate/cursor)` primitive backs `GET /act` + the native `query` capability — a default scan on Mem/Fs, an indexed SQL query on PostgreSQL (`pg/store.rs`, feature `postgres`). Binary **object values** reuse the blob store via a `$blob` attribute reference. |
+| **`policy.rs`** | Authorization via canonical subject matchers (`public`/`owner`/`sub:`/`role:`/`group:`/`scope:`/`claim:`/`prop:`, plus the verb-policy-only `readers:<path>`). Verb policy actions (`read`/`execute`/`write`) are OR-lists of matchers, as are per-property ACLs and object `$policy`. A verb deployed through `POST /act/modules` is born owner-only for every action; an object defaults to public read and owner write. See [Capability confinement](architecture/subsystems/capability-confinement.md). |
 | **`auth.rs`** | The ordered identity chain → `Principal`: trusted forwarded-identity header + HS256 JWT. Absent secret → anonymous-only. |
 | **`oidc.rs`** | Generic OIDC/JWKS verification of a forwarded RS256/ES256 bearer JWT: alg pinned from the JWK, audience mandatory, `iss`/`aud`/`exp`/`nbf`/`iat` fail-closed; JWKS fetched over HTTPS behind an injectable seam (TTL-cached, throttled, run off-reactor). Consulted between the trusted header and HS256. |
 | **`quota.rs`** | Per-tenant fuel, call and egress (`egress_calls`, `egress_bytes`, `egress_wall_ms`) quotas, fail-closed — lifetime cumulative or windowed (`RESTACT_QUOTA_WINDOW_SECS`); names the tripped dimension + window rollover for the 429. The object-count and storage-bytes caps are held by the store (`Store::object_cap`), not here. |
@@ -74,10 +74,10 @@ The table covers the core modules and the security-relevant ones. It is not an e
 | **`sync.rs`** | Small synchronization helpers used across the planes. |
 | **`egress.rs`** | The mediated outbound call (`RouteContext::mediated_call`, feature `mediated-egress`): one bounded request through a connector object, with the owner's secrets spliced in host-side. Reachable only from embedder routes. See [HTTP surface](architecture/subsystems/http-surface.md). |
 | **`origin_guard.rs`** | The `Host` allowlist, the cross-origin request check and the non-loopback bind interlock. |
-| **`grants.rs`** | The delegation grants API (`/v1/tokens/grants`), the token exchange, and client-actor code redemption. Answers 404 while `delegated-tokens` is not advertised. |
+| **`grants.rs`** | The delegation grants API (`/act/tokens/grants`), the token exchange, and client-actor code redemption. Answers 404 while `delegated-tokens` is not advertised. |
 | **`delegation.rs`** | The delegation record that rides beside a delegated principal, and the two refusals every edge draws from it. |
-| **`sub_tokens.rs`** | Path-scoped sub-tokens: minting (`POST /v1/tokens/sub`) and the deny-only gate consulted at every `/v1` entry point. |
-| **`secrets.rs`** | The external secrets backend seam. No verb or response ever resolves a value; the mediated-egress splice is the only resolver. |
+| **`sub_tokens.rs`** | Path-scoped sub-tokens: minting (`POST /act/tokens/sub`) and the deny-only gate consulted at every `/act` entry point. |
+| **`secrets.rs`** | The external secrets backend seam. A value is written only by the server's `seal` verb (`server/seal.rs`). No verb or response ever resolves one; the mediated-egress splice and webhook verification are the only resolvers. |
 | **`llm.rs`** | The `llm` typed connector's dispatch, sent through the same `egress.rs` machinery as the mediated call. |
 | **`events.rs`** | The in-memory event bus: a bounded ring per topic for replay, plus a broadcast channel for live SSE fan-out. |
 | **`checkpoint.rs`** | Durable checkpoints (`POST /admin/checkpoint`, off unless `RESTACT_ADMIN_CHECKPOINT` is set) and the `@host/checkpoint` events. |
@@ -106,7 +106,7 @@ only reach capabilities its WIT world *imports*.
   untrusted uploads may call but not bypass. See [Embed restactd in a Rust app](building-applications.md).
 - **Object-data capability.** The `object` interface (`get`/`set` on the bound object's declared
   data properties) is ACL- and scope-aware and attenuated like `compose`; the decision logic is the pure
-  `prop_read`/`prop_write_check`. The bare-object **data plane** (`GET`/`PUT /v1/<obj>`) is the same
+  `prop_read`/`prop_write_check`. The bare-object **data plane** (`GET`/`PUT /act/<obj>`) is the same
   data viewed as the object's representation.
 - **Resource limits (the triad).** Epoch interruption (wall-clock → `504`; time a verb spends sleeping or waiting on a WASI clock counts), fuel (deterministic
   CPU → `429`), and a `ResourceLimiter` (memory → `507`; the limit is the total across all of a verb's linear memories, and tables are capped by their total element count). These are normative regardless of which
@@ -132,7 +132,9 @@ the tree). The host mediates every edge, deny-by-default:
 2. **Authority attenuates, never escalates** — the callee runs with a *subset* of the caller's
    authority (consistent with runs-as-caller).
 3. **One shared budget** — the entire call tree debits a single resource pool (the primary
-   denial-of-wallet defense).
+   denial-of-wallet defense). A callee that traps hands its stale fuel reading back to the pool so the caller
+   can catch the error; the tree is then bounded by its wall, fan-out and depth, and the tenant's quota is
+   charged each trapped frame up to a per-nanosecond ceiling on its run time.
 4. **Bounds** — max depth, max fan-out, and host-side cycle detection (depth over the bound,
    a cycle, and fan-out over the bound each answer `508 composition-cycle`).
 5. **Side-effect rule** — functions chain freely; actions chain only when declared.
@@ -188,15 +190,17 @@ below are relative to `store/` unless they say otherwise.
   stripe. Without process isolation, and on PostgreSQL, the host draws a random seed per process
   and writes no file.
 - **`state/`** — per-object attribute state written by verbs through the data-property ABI;
-  `@shared/<def-path>` keys hold `shared`-scoped properties. An `objects.json` path index backs
+  `@shared/<def-path>` keys hold `shared`-scoped properties. An `objects.log` path index backs
   the ordered listing.
 
 Two data-plane enablers sit on this store:
 
-- **The query primitive (collections).** `Store::query` — ordered (by a property value), prefix-scoped,
-  predicate-filtered, keyset-paginated — backs `GET /v1` object listing and the native `query`
-  capability (ACL-filtered above the store, so listing ⊆ readable). A default scan on Mem/Fs; a real
-  indexed SQL query with a `(order, path)` keyset on PostgreSQL.
+- **The query primitive (collections).** An ordered (by a property value), prefix-scoped,
+  predicate-filtered, keyset-paginated read that backs `GET /act` object listing and the native `query`
+  capability (ACL-filtered above the store, so listing ⊆ readable); a verb's query prefix outside the listing grammar fails the invocation with `invalid-input` before any store read. It takes a page's sort keys
+  first (`Store::page_keys`) and the records a few MiB at a time (`Store::load_rows`), so it does not
+  hold every row it examines at once. A default scan on Mem/Fs; a real indexed SQL query with a
+  `(order, path)` keyset on PostgreSQL.
 - **Binary object values.** A property whose value is binary (an avatar, post media) stores the bytes
   in the content-addressed blob store and keeps a small `$blob` reference in the attribute map — so
   the per-object size cap and whole-map rewrite apply only to the reference, not the media. Served
@@ -204,7 +208,7 @@ Two data-plane enablers sit on this store:
 
 The active-active **PostgreSQL backend** (feature `postgres`, `RESTACT_DATABASE_URL`) is a third `Store` letting N stateless nodes share one
 database. Durability survives restart: an uploaded verb and its compiled module are re-loaded from the
-store (verified by `scripts/persistence-test.sh`).
+store (verified by `scripts/checkpoint-test.sh`).
 
 ## Executor abstraction & portability
 

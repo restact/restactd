@@ -97,8 +97,7 @@ pub trait Coordinator: Send + Sync {
     /// the in-process `with_locks` takes stripes in) and dedupes by identity; `stripe_of`
     /// must return the index `lock_for` uses. Like `lock_for` it takes no cross-process or cross-node lock.
     fn lock_set_for(&self, keys: &[&str]) -> Vec<Arc<Mutex<()>>> {
-        let mut by_stripe: Vec<(usize, &str)> =
-            keys.iter().map(|k| (self.stripe_of(k), *k)).collect();
+        let mut by_stripe: Vec<(usize, &str)> = keys.iter().map(|k| (self.stripe_of(k), *k)).collect();
         // (stripe, key) is a total order, so the result does not depend on input order.
         by_stripe.sort_unstable();
         let mut out: Vec<Arc<Mutex<()>>> = Vec::with_capacity(by_stripe.len());
@@ -127,11 +126,23 @@ pub trait Coordinator: Send + Sync {
     /// sorted per-key mutexes. PostgreSQL: `pg_advisory_lock` per key on one held
     /// connection (the body's `Store` writes go through the pool while the lock is
     /// held → cluster-wide mutual exclusion), released after `body` returns.
-    fn with_locks(
+    fn with_locks(&self, keys: &[&str], body: &mut dyn FnMut() -> Result<(), InvokeError>) -> Result<(), InvokeError>;
+
+    /// [`with_locks`](Self::with_locks) on `exclusive`, also holding each key of `shared` against
+    /// exclusive holders only. A key in both lists is exclusive. Both lists are one acquisition in
+    /// `with_locks`' order, so a caller never takes a lock while holding one (ADR-0209).
+    ///
+    /// The default holds every key exclusively, which is always correct. The single-process
+    /// coordinators keep it: a stream of shared `flock`s can starve a waiting exclusive one.
+    fn with_locks_shared(
         &self,
-        keys: &[&str],
+        exclusive: &[&str],
+        shared: &[&str],
         body: &mut dyn FnMut() -> Result<(), InvokeError>,
-    ) -> Result<(), InvokeError>;
+    ) -> Result<(), InvokeError> {
+        let all: Vec<&str> = exclusive.iter().chain(shared).copied().collect();
+        self.with_locks(&all, body)
+    }
 
     /// Atomically claim the right to fire schedule `rec` (whose `last_fired_unix` the
     /// caller has already advanced to "now"), given its previously-seen
@@ -294,11 +305,7 @@ impl Coordinator for InProcessCoordinator {
         self.stripes.stripe_index(key)
     }
 
-    fn with_locks(
-        &self,
-        keys: &[&str],
-        body: &mut dyn FnMut() -> Result<(), InvokeError>,
-    ) -> Result<(), InvokeError> {
+    fn with_locks(&self, keys: &[&str], body: &mut dyn FnMut() -> Result<(), InvokeError>) -> Result<(), InvokeError> {
         // Acquire by sorted, deduped STRIPE INDEX (not key string): two keys that
         // hash to the same stripe must take that stripe once, and the global sorted
         // order keeps acquisition deadlock-free even when a write set's keys collide
@@ -489,10 +496,7 @@ pub struct FileLockCoordinator {
 /// The error for a `locks` directory that cannot be created. The data-directory lock reports it
 /// in the same words when it is the one that hits the failure first.
 pub(crate) fn locks_dir_error(dir: &Path, e: &io::Error) -> io::Error {
-    io::Error::new(
-        e.kind(),
-        format!("cannot create the cross-process lock directory {}: {e}", dir.display()),
-    )
+    io::Error::new(e.kind(), format!("cannot create the cross-process lock directory {}: {e}", dir.display()))
 }
 
 impl FileLockCoordinator {
@@ -540,8 +544,7 @@ impl FileLockCoordinator {
         let dir = stripe_locks_dir(data_dir);
         fs::create_dir_all(&dir).map_err(|e| locks_dir_error(&dir, &e))?;
         let mut fresh = zeroize::Zeroizing::new([0u8; 32]);
-        getrandom::fill(&mut fresh[..])
-            .map_err(|e| io::Error::other(format!("stripe seed: random source: {e}")))?;
+        getrandom::fill(&mut fresh[..]).map_err(|e| io::Error::other(format!("stripe seed: random source: {e}")))?;
         crate::keyfile::get_or_create(&dir, STRIPE_SEED_FILE, &fresh).map_err(|e| seed_error(data_dir, &e))
     }
 
@@ -576,12 +579,7 @@ impl FileLockCoordinator {
             .write(true)
             .truncate(false)
             .open(path)
-            .map_err(|e| {
-                io::Error::new(
-                    e.kind(),
-                    format!("cannot open the stripe lock file {}: {e}", path.display()),
-                )
-            })
+            .map_err(|e| io::Error::new(e.kind(), format!("cannot open the stripe lock file {}: {e}", path.display())))
     }
 
     /// Take stripe `i`'s exclusive lock, blocking until it is ours.
@@ -608,11 +606,7 @@ impl Coordinator for FileLockCoordinator {
         self.inner.stripe_of(key)
     }
 
-    fn with_locks(
-        &self,
-        keys: &[&str],
-        body: &mut dyn FnMut() -> Result<(), InvokeError>,
-    ) -> Result<(), InvokeError> {
+    fn with_locks(&self, keys: &[&str], body: &mut dyn FnMut() -> Result<(), InvokeError>) -> Result<(), InvokeError> {
         // Same discipline as `InProcessCoordinator::with_locks`, and here it is
         // load-bearing twice over: SORTED so two write sets naming the same keys in
         // opposite order cannot deadlock, and DEDUPED because `flock` is per
@@ -629,9 +623,7 @@ impl Coordinator for FileLockCoordinator {
                 // is the corruption this coordinator exists to prevent. Guards taken so
                 // far drop here, releasing what we held.
                 Err(e) => {
-                    return Err(InvokeError::Trap(format!(
-                        "cross-process write lock (stripe {i}) unavailable: {e}"
-                    )))
+                    return Err(InvokeError::Trap(format!("cross-process write lock (stripe {i}) unavailable: {e}")))
                 }
             }
         }
@@ -685,11 +677,7 @@ impl Coordinator for FileLockCoordinator {
 /// (no lock directory, no syscalls). A PostgreSQL deployment never reaches here —
 /// `open_backends` returns on that branch, and `pg_advisory_lock` already spans
 /// processes and nodes.
-pub(crate) fn wants_cross_process_locks(
-    isolation: Option<&str>,
-    worker: Option<&str>,
-    data_dir: Option<&str>,
-) -> bool {
+pub(crate) fn wants_cross_process_locks(isolation: Option<&str>, worker: Option<&str>, data_dir: Option<&str>) -> bool {
     // No filesystem store → nothing to lock on the filesystem. Isolation with a
     // PostgreSQL backend coordinates via advisory locks; isolation with neither is
     // refused by `serve` (exit 1).
@@ -797,8 +785,8 @@ mod tests {
         std::fs::create_dir_all(stripe_locks_dir(dir.path())).unwrap();
         let path = FileLockCoordinator::stripe_seed_path(dir.path());
         {
-            use std::os::unix::fs::OpenOptionsExt;
             use std::io::Write;
+            use std::os::unix::fs::OpenOptionsExt;
             let mut f = std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&path).unwrap();
             f.write_all(&[7u8; 31]).unwrap();
         }
@@ -831,10 +819,7 @@ mod tests {
     #[test]
     fn two_in_process_coordinators_without_a_data_dir_draw_different_seeds() {
         let (a, b) = (coord(), coord());
-        let same = sample_keys()
-            .iter()
-            .filter(|k| a.stripes.stripe_index(k) == b.stripes.stripe_index(k))
-            .count();
+        let same = sample_keys().iter().filter(|k| a.stripes.stripe_index(k) == b.stripes.stripe_index(k)).count();
         assert!(same < 50, "{same}/1000 keys share a stripe across two processes' seeds");
     }
 
@@ -854,6 +839,74 @@ mod tests {
             std::thread::sleep(Duration::from_millis(10));
         }
         f()
+    }
+
+    /// Whether `second`, asking for one key shared or exclusive, waits while `first` holds it shared
+    /// or exclusive.
+    fn waits(
+        first: &Arc<dyn Coordinator>,
+        first_shared: bool,
+        second: &Arc<dyn Coordinator>,
+        second_shared: bool,
+    ) -> bool {
+        fn take(c: &dyn Coordinator, shared: bool, body: &mut dyn FnMut()) {
+            let (mine, theirs): (&[&str], &[&str]) = if shared { (&[], &["objs/s"]) } else { (&["objs/s"], &[]) };
+            c.with_locks_shared(mine, theirs, &mut || {
+                body();
+                Ok(())
+            })
+            .unwrap();
+        }
+        let held = Arc::new(AtomicBool::new(false));
+        let release = Arc::new(AtomicBool::new(false));
+        let entered = Arc::new(AtomicBool::new(false));
+        let (c, h, r) = (first.clone(), held.clone(), release.clone());
+        let a = std::thread::spawn(move || {
+            take(c.as_ref(), first_shared, &mut || {
+                h.store(true, Ordering::SeqCst);
+                assert!(within(10_000, || r.load(Ordering::SeqCst)), "never released");
+            });
+        });
+        assert!(within(10_000, || held.load(Ordering::SeqCst)), "the first never got the lock");
+        let (c, e) = (second.clone(), entered.clone());
+        let b = std::thread::spawn(move || take(c.as_ref(), second_shared, &mut || e.store(true, Ordering::SeqCst)));
+        let waited = !within(400, || entered.load(Ordering::SeqCst));
+        release.store(true, Ordering::SeqCst);
+        assert!(within(10_000, || entered.load(Ordering::SeqCst)), "the second never got the lock");
+        a.join().unwrap();
+        b.join().unwrap();
+        waited
+    }
+
+    #[test]
+    fn a_shared_lock_and_an_exclusive_one_exclude_each_other() {
+        let dir = tempfile::tempdir().unwrap();
+        let store: Arc<dyn Store> = Arc::new(MemStore::new());
+        let flock = || -> Arc<dyn Coordinator> {
+            Arc::new(FileLockCoordinator::open_server(dir.path(), store.clone()).unwrap())
+        };
+        let one: Arc<dyn Coordinator> = Arc::new(coord());
+        for (name, a, b) in [("in-process", one.clone(), one), ("flock", flock(), flock())] {
+            assert!(waits(&a, true, &b, false), "{name}: an exclusive holder waits for a shared one");
+            assert!(waits(&a, false, &b, true), "{name}: a shared holder waits for an exclusive one");
+        }
+    }
+
+    #[test]
+    fn a_key_asked_both_ways_is_taken_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let store: Arc<dyn Store> = Arc::new(MemStore::new());
+        let all: [Arc<dyn Coordinator>; 2] =
+            [Arc::new(coord()), Arc::new(FileLockCoordinator::open_server(dir.path(), store).unwrap())];
+        for c in all {
+            let done = Arc::new(AtomicBool::new(false));
+            let d = done.clone();
+            std::thread::spawn(move || {
+                c.with_locks_shared(&["objs/s"], &["objs/s"], &mut || Ok(())).unwrap();
+                d.store(true, Ordering::SeqCst);
+            });
+            assert!(within(10_000, || done.load(Ordering::SeqCst)), "a key in both lists self-deadlocked");
+        }
     }
 
     #[test]
@@ -884,8 +937,7 @@ mod tests {
         'outer: for i in 0..LOCK_STRIPES + 1 {
             for j in (i + 1)..(i + 50) {
                 let (ki, kj) = (format!("k{i}"), format!("k{j}"));
-                if c.stripe_of(&ki) == c.stripe_of(&kj)
-                {
+                if c.stripe_of(&ki) == c.stripe_of(&kj) {
                     collide = Some((ki, kj));
                     break 'outer;
                 }
@@ -932,6 +984,7 @@ mod tests {
         let store: Arc<dyn Store> = Arc::new(MemStore::new());
         let c = InProcessCoordinator::new(store.clone()).expect("coordinator");
         let rec = RegistrationRecord {
+            target_owner: None,
             id: "sch-1".into(),
             kind: "schedule".into(),
             owner: "alice".into(),
@@ -989,12 +1042,7 @@ mod tests {
     fn spawn_child(role: &str, dir: &Path, n: usize) -> ChildGuard {
         ChildGuard(
             crate::tests::test_support::host_command(std::env::current_exe().unwrap())
-                .args([
-                    "--exact",
-                    "coordinator::tests::child_process_entrypoint",
-                    "--nocapture",
-                    "--test-threads=1",
-                ])
+                .args(["--exact", "coordinator::tests::child_process_entrypoint", "--nocapture", "--test-threads=1"])
                 .env(CHILD_ROLE, role)
                 .env(CHILD_DIR, dir)
                 .env(CHILD_N, n.to_string())
@@ -1105,10 +1153,7 @@ mod tests {
     fn cross_process_lock_excludes_other_processes_and_is_released_on_holder_death() {
         let dir = tempfile::tempdir().unwrap();
         let mut child = spawn_child("hold", dir.path(), 0);
-        assert!(
-            within(20_000, || dir.path().join("ready").exists()),
-            "child never reported that it holds the lock"
-        );
+        assert!(within(20_000, || dir.path().join("ready").exists()), "child never reported that it holds the lock");
 
         // While the child holds the stripe, THIS process must block.
         let store: Arc<dyn Store> = Arc::new(MemStore::new());
@@ -1174,10 +1219,7 @@ mod tests {
             .unwrap();
         });
         std::thread::sleep(Duration::from_millis(400));
-        assert!(
-            !b_in.load(Ordering::SeqCst),
-            "B entered the critical section while A held the same key's lock"
-        );
+        assert!(!b_in.load(Ordering::SeqCst), "B entered the critical section while A held the same key's lock");
         release.store(true, Ordering::SeqCst);
         assert!(within(10_000, || b_in.load(Ordering::SeqCst)), "B never got the lock after A released");
         ta.join().unwrap();

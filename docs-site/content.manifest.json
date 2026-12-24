@@ -21,6 +21,13 @@
     "label": "Quickstart"
   },
   {
+    "src": "docs/start/coming-from-frameworks.md",
+    "slug": "start/coming-from-frameworks",
+    "group": "Get started",
+    "order": 35,
+    "label": "Coming from Express, FastAPI or Workers"
+  },
+  {
     "src": "docs/start/tutorial.md",
     "slug": "start/tutorial",
     "group": "Get started",
@@ -147,6 +154,13 @@
     "label": "Add authentication"
   },
   {
+    "src": "docs/guides/browser-apps.md",
+    "slug": "guides/browser-apps",
+    "group": "Guides",
+    "order": 105,
+    "label": "Call a host from a browser app"
+  },
+  {
     "src": "docs/guides/ai-agents.md",
     "slug": "guides/ai-agents",
     "group": "Guides",
@@ -187,6 +201,13 @@
     "group": "Operate",
     "order": 20,
     "label": "Storage and scaling"
+  },
+  {
+    "src": "docs/seeding.md",
+    "slug": "operate/seeding",
+    "group": "Operate",
+    "order": 25,
+    "label": "Seed content at startup"
   },
   {
     "src": "docs/operate/observability.md",

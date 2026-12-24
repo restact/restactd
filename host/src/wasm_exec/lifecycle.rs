@@ -8,12 +8,12 @@
 
 use super::*;
 
+use super::component_count::{check_component_count, DEFAULT_MAX_COMPONENT_FUNCTIONS};
+#[cfg(test)]
+use super::component_count::{count_compiled_units, CompileUnits, MAX_COMPONENT_INSTANCES};
 #[cfg(test)]
 use crate::coordinator::InProcessCoordinator;
 use crate::wasi_limits::WasiLimits;
-#[cfg(test)]
-use super::component_count::{count_compiled_units, CompileUnits, MAX_COMPONENT_INSTANCES};
-use super::component_count::{check_component_count, DEFAULT_MAX_COMPONENT_FUNCTIONS};
 
 /// Who is building the executor. Only the `Server` process, once at boot before it serves,
 /// checks the stored deployment key layout and refuses to boot on a non-canonical row; a
@@ -66,21 +66,43 @@ impl WasmtimeExecutor {
     /// worker cannot be reintroduced by a stray call.
     #[cfg(test)]
     pub fn new(store: Arc<dyn VerbStore>) -> Result<Self> {
-        let coordinator: Arc<dyn Coordinator> = Arc::new(InProcessCoordinator::new(store.clone()).expect("coordinator"));
+        let coordinator: Arc<dyn Coordinator> =
+            Arc::new(InProcessCoordinator::new(store.clone()).expect("coordinator"));
         let quotas = Arc::new(Quotas::from_env());
         let key = crate::page_token::server_key(store.as_ref())?;
         let identity = crate::identity::IdentityConfig::for_store(store.as_ref())?;
-        Self::with_backends_and_cache(store, coordinator, quotas, StoreRole::Worker, test_shared_cache(), key, identity, WasiLimits::default(), component_charge::default_bound())
+        Self::with_backends_and_cache(
+            store,
+            coordinator,
+            quotas,
+            StoreRole::Worker,
+            test_shared_cache(),
+            key,
+            identity,
+            WasiLimits::default(),
+            component_charge::default_bound(),
+        )
     }
 
     /// Tests only: [`new`](Self::new) with explicit WASI and table caps.
     #[cfg(test)]
     pub fn new_with_wasi_limits(store: Arc<dyn VerbStore>, limits: WasiLimits) -> Result<Self> {
-        let coordinator: Arc<dyn Coordinator> = Arc::new(InProcessCoordinator::new(store.clone()).expect("coordinator"));
+        let coordinator: Arc<dyn Coordinator> =
+            Arc::new(InProcessCoordinator::new(store.clone()).expect("coordinator"));
         let quotas = Arc::new(Quotas::from_env());
         let key = crate::page_token::server_key(store.as_ref())?;
         let identity = crate::identity::IdentityConfig::for_store(store.as_ref())?;
-        Self::with_backends_and_cache(store, coordinator, quotas, StoreRole::Worker, test_shared_cache(), key, identity, limits, component_charge::default_bound())
+        Self::with_backends_and_cache(
+            store,
+            coordinator,
+            quotas,
+            StoreRole::Worker,
+            test_shared_cache(),
+            key,
+            identity,
+            limits,
+            component_charge::default_bound(),
+        )
     }
 
     /// Tests only: like [`new`](Self::new) with an explicit ADR-0119 disk cache (`None` = off).
@@ -89,11 +111,22 @@ impl WasmtimeExecutor {
         store: Arc<dyn VerbStore>,
         cache: Option<crate::compile_cache::CompileCacheConfig>,
     ) -> Result<Self> {
-        let coordinator: Arc<dyn Coordinator> = Arc::new(InProcessCoordinator::new(store.clone()).expect("coordinator"));
+        let coordinator: Arc<dyn Coordinator> =
+            Arc::new(InProcessCoordinator::new(store.clone()).expect("coordinator"));
         let quotas = Arc::new(Quotas::from_env());
         let key = crate::page_token::server_key(store.as_ref())?;
         let identity = crate::identity::IdentityConfig::for_store(store.as_ref())?;
-        Self::with_backends_and_cache(store, coordinator, quotas, StoreRole::Worker, cache, key, identity, WasiLimits::default(), component_charge::default_bound())
+        Self::with_backends_and_cache(
+            store,
+            coordinator,
+            quotas,
+            StoreRole::Worker,
+            cache,
+            key,
+            identity,
+            WasiLimits::default(),
+            component_charge::default_bound(),
+        )
     }
 
     /// Tests only: [`new_with_compile_cache`](Self::new_with_compile_cache) with the loaded-component bound
@@ -104,11 +137,22 @@ impl WasmtimeExecutor {
         cache: Option<crate::compile_cache::CompileCacheConfig>,
         bound: u64,
     ) -> Result<Self> {
-        let coordinator: Arc<dyn Coordinator> = Arc::new(InProcessCoordinator::new(store.clone()).expect("coordinator"));
+        let coordinator: Arc<dyn Coordinator> =
+            Arc::new(InProcessCoordinator::new(store.clone()).expect("coordinator"));
         let quotas = Arc::new(Quotas::from_env());
         let key = crate::page_token::server_key(store.as_ref())?;
         let identity = crate::identity::IdentityConfig::for_store(store.as_ref())?;
-        Self::with_backends_and_cache(store, coordinator, quotas, StoreRole::Worker, cache, key, identity, WasiLimits::default(), bound)
+        Self::with_backends_and_cache(
+            store,
+            coordinator,
+            quotas,
+            StoreRole::Worker,
+            cache,
+            key,
+            identity,
+            WasiLimits::default(),
+            bound,
+        )
     }
 
     /// Build the executor over `store`, using `coordinator` for write-lock + schedule
@@ -125,7 +169,17 @@ impl WasmtimeExecutor {
     ) -> Result<Self> {
         let key = crate::page_token::server_key(store.as_ref())?;
         let identity = crate::identity::IdentityConfig::for_store(store.as_ref())?;
-        Self::with_backends_and_cache(store, coordinator, quotas, role, test_shared_cache(), key, identity, WasiLimits::default(), component_charge::default_bound())
+        Self::with_backends_and_cache(
+            store,
+            coordinator,
+            quotas,
+            role,
+            test_shared_cache(),
+            key,
+            identity,
+            WasiLimits::default(),
+            component_charge::default_bound(),
+        )
     }
 
     /// `with_backends` with an explicit ADR-0119 disk cache (production passes its own), which must exist
@@ -142,7 +196,18 @@ impl WasmtimeExecutor {
         wasi_limits: WasiLimits,
         loaded_bound: u64,
     ) -> Result<Self> {
-        Self::build(store, coordinator, quotas, role, compile_cache, page_token_key, identity, wasi_limits, loaded_bound, false, false)
+        Self::build(
+            store,
+            coordinator,
+            quotas,
+            role,
+            compile_cache,
+            page_token_key,
+            identity,
+            wasi_limits,
+            loaded_bound,
+            Self::default_engine,
+        )
     }
 
     /// Tests only: [`new`](Self::new) over an engine whose pooling allocator holds exactly one
@@ -152,24 +217,187 @@ impl WasmtimeExecutor {
     /// limit. A pool that cannot be built is an error, never the on-demand fallback.
     #[cfg(test)]
     pub fn new_single_slot_pool(store: Arc<dyn VerbStore>) -> Result<Self> {
-        let coordinator: Arc<dyn Coordinator> = Arc::new(InProcessCoordinator::new(store.clone()).expect("coordinator"));
+        let coordinator: Arc<dyn Coordinator> =
+            Arc::new(InProcessCoordinator::new(store.clone()).expect("coordinator"));
         let quotas = Arc::new(Quotas::from_env());
         let key = crate::page_token::server_key(store.as_ref())?;
         let identity = crate::identity::IdentityConfig::for_store(store.as_ref())?;
-        Self::build(store, coordinator, quotas, StoreRole::Worker, test_shared_cache(), key, identity, WasiLimits::default(), component_charge::default_bound(), true, false)
+        Self::build(
+            store,
+            coordinator,
+            quotas,
+            StoreRole::Worker,
+            test_shared_cache(),
+            key,
+            identity,
+            WasiLimits::default(),
+            component_charge::default_bound(),
+            Self::single_slot_engine,
+        )
     }
 
     /// Tests only: [`new`](Self::new) over an engine on the on-demand allocator, the fallback the
     /// host takes when the pool cannot be reserved at startup (restact#1041).
     #[cfg(test)]
     pub fn new_on_demand(store: Arc<dyn VerbStore>) -> Result<Self> {
-        let coordinator: Arc<dyn Coordinator> = Arc::new(InProcessCoordinator::new(store.clone()).expect("coordinator"));
+        let coordinator: Arc<dyn Coordinator> =
+            Arc::new(InProcessCoordinator::new(store.clone()).expect("coordinator"));
         let quotas = Arc::new(Quotas::from_env());
         let key = crate::page_token::server_key(store.as_ref())?;
         let identity = crate::identity::IdentityConfig::for_store(store.as_ref())?;
-        Self::build(store, coordinator, quotas, StoreRole::Worker, test_shared_cache(), key, identity, WasiLimits::default(), component_charge::default_bound(), false, true)
+        Self::build(
+            store,
+            coordinator,
+            quotas,
+            StoreRole::Worker,
+            test_shared_cache(),
+            key,
+            identity,
+            WasiLimits::default(),
+            component_charge::default_bound(),
+            Self::on_demand_engine,
+        )
     }
 
+    /// Tests only: [`new`](Self::new) with a dedicated engine (bypassing the shared test engine) so
+    /// engine-lifetime tests can observe the pooling allocator and ticker thread dropping with the executor.
+    #[cfg(test)]
+    fn new_fresh_engine(store: Arc<dyn VerbStore>) -> Result<Self> {
+        let coordinator: Arc<dyn Coordinator> =
+            Arc::new(InProcessCoordinator::new(store.clone()).expect("coordinator"));
+        let quotas = Arc::new(Quotas::from_env());
+        let key = crate::page_token::server_key(store.as_ref())?;
+        let identity = crate::identity::IdentityConfig::for_store(store.as_ref())?;
+        Self::build(
+            store,
+            coordinator,
+            quotas,
+            StoreRole::Worker,
+            test_shared_cache(),
+            key,
+            identity,
+            WasiLimits::default(),
+            component_charge::default_bound(),
+            Self::production_engine,
+        )
+    }
+
+    /// The engine the executor serves on: a fresh one built from the production pool, except that the unit
+    /// tests share one process-wide engine whenever they ask for the stock limits.
+    #[cfg(not(test))]
+    fn default_engine(wasi_limits: &WasiLimits) -> Result<(Engine, Arc<Linker<HostState>>)> {
+        Self::production_engine(wasi_limits)
+    }
+
+    #[cfg(test)]
+    fn default_engine(wasi_limits: &WasiLimits) -> Result<(Engine, Arc<Linker<HostState>>)> {
+        if wasi_limits.table_elements == WasiLimits::default().table_elements
+            && max_verb_memory_bytes() == DEFAULT_MAX_VERB_MEMORY_BYTES
+        {
+            Self::test_shared_engine()
+        } else {
+            Self::production_engine(wasi_limits)
+        }
+    }
+
+    /// An engine over `pool`, or over the on-demand allocator when `pool` is `None`.
+    fn new_engine(pool: Option<PoolingAllocationConfig>) -> Result<Engine> {
+        let mut config = engine_config();
+        // The compiled-component cache is the host's own (ADR-0119): wasmtime's cache is
+        // never configured, so no per-user wasmtime configuration file can feed this engine
+        // native code. `compile_cache` in `build` seals and verifies every entry.
+        config.allocation_strategy(match pool {
+            Some(pool) => InstanceAllocationStrategy::Pooling(pool),
+            None => InstanceAllocationStrategy::OnDemand,
+        });
+        Ok(Engine::new(&config)?)
+    }
+
+    /// Starts the epoch ticker for `engine` and builds the component linker ONCE (wasi + host + compose +
+    /// object), reused for every per-component `InstancePre`.
+    fn start_engine(engine: Engine) -> Result<(Engine, Arc<Linker<HostState>>)> {
+        // Weak, so dropping the executor frees the engine and its pool reservation, and the
+        // ticker ends (restact#828).
+        let weak = engine.weak();
+        std::thread::spawn(move || loop {
+            std::thread::sleep(std::time::Duration::from_millis(EPOCH_TICK_MS));
+            let Some(engine) = weak.upgrade() else { break };
+            engine.increment_epoch();
+        });
+        let linker = Arc::new(build_linker(&engine)?);
+        Ok((engine, linker))
+    }
+
+    /// The serving engine. In-process runtime hardening (E-4, ADR-0018): cross-tenant address-space
+    /// isolation (OS process / microVM) is a deferred Executor backend; the pooling allocator bounds blast
+    /// radius and resource exhaustion in-process, and falls back to on-demand if the pool can't initialize.
+    fn production_engine(wasi_limits: &WasiLimits) -> Result<(Engine, Arc<Linker<HostState>>)> {
+        let pool = pooling_config(wasi_limits.table_elements, max_verb_memory_bytes());
+        let engine = match Self::new_engine(Some(pool)) {
+            Ok(e) => e,
+            Err(e) => {
+                tracing::warn!(
+                    target: crate::telemetry::facade::TARGET_WASM,
+                    "warning: pooling allocator unavailable ({e}); using on-demand"
+                );
+                Self::new_engine(None)?
+            }
+        };
+        Self::start_engine(engine)
+    }
+
+    /// Tests only: an engine whose pool holds exactly one component instance and one memory in total.
+    #[cfg(test)]
+    fn single_slot_engine(wasi_limits: &WasiLimits) -> Result<(Engine, Arc<Linker<HostState>>)> {
+        let mut pool = pooling_config(wasi_limits.table_elements, max_verb_memory_bytes());
+        pool.total_component_instances(1);
+        // The memory pool is sharded per thread, so one component slot alone does not
+        // force a shared memory slot; one memory in total does.
+        pool.total_memories(1);
+        let engine = Self::new_engine(Some(pool))
+            .map_err(|e| anyhow::anyhow!("single-slot pooling allocator unavailable: {e}"))?;
+        Self::start_engine(engine)
+    }
+
+    /// Tests only: an engine on the on-demand allocator.
+    #[cfg(test)]
+    fn on_demand_engine(_wasi_limits: &WasiLimits) -> Result<(Engine, Arc<Linker<HostState>>)> {
+        Self::start_engine(Self::new_engine(None)?)
+    }
+
+    /// Tests only: the one engine every stock-limit test executor in the process shares, so the pool is
+    /// reserved and the linker built once. Built from [`pooling_config`] like the serving engine, with the
+    /// slot counts multiplied by [`shared_pool_scale`]: the tests run side by side on this one pool, so it
+    /// holds many production pools' worth of slots instead of one host's. A test that asserts on the pool's
+    /// limits or on slot reuse builds its own engine ([`single_slot_engine`], `new_fresh_engine`) and is
+    /// unaffected by its siblings.
+    #[cfg(test)]
+    fn test_shared_engine() -> Result<(Engine, Arc<Linker<HostState>>)> {
+        type SharedEngine = std::result::Result<(Engine, Arc<Linker<HostState>>), String>;
+        static SHARED: std::sync::OnceLock<SharedEngine> = std::sync::OnceLock::new();
+        let res = SHARED.get_or_init(|| {
+            let scale = shared_pool_scale();
+            let mut pool = pooling_config(WasiLimits::default().table_elements, DEFAULT_MAX_VERB_MEMORY_BYTES);
+            pool.total_component_instances(POOL_COMPONENT_INSTANCES * scale);
+            pool.total_core_instances(POOL_CORE_INSTANCES * scale);
+            pool.total_memories(POOL_MEMORIES * scale);
+            pool.total_tables(POOL_TABLES * scale);
+            let engine = match Self::new_engine(Some(pool)) {
+                Ok(e) => e,
+                Err(e) => {
+                    eprintln!("test engine: a pool of {scale}x the production slots could not be reserved ({e}); the shared engine is on-demand, so pool-limit behaviour is not exercised");
+                    Self::new_engine(None).map_err(|e| e.to_string())?
+                }
+            };
+            Self::start_engine(engine).map_err(|e| e.to_string())
+        });
+        match res {
+            Ok((e, l)) => Ok((e.clone(), Arc::clone(l))),
+            Err(msg) => Err(anyhow::anyhow!("{msg}")),
+        }
+    }
+
+    /// Builds the executor. `make_engine` supplies the engine and linker once the `engine_init` phase has begun.
     #[allow(clippy::too_many_arguments)]
     fn build(
         store: Arc<dyn VerbStore>,
@@ -181,77 +409,12 @@ impl WasmtimeExecutor {
         identity: crate::identity::IdentityConfig,
         wasi_limits: WasiLimits,
         loaded_bound: u64,
-        #[cfg_attr(not(test), allow(unused_variables))] single_slot: bool,
-        #[cfg_attr(not(test), allow(unused_variables))] on_demand: bool,
+        make_engine: impl FnOnce(&WasiLimits) -> Result<(Engine, Arc<Linker<HostState>>)>,
     ) -> Result<Self> {
-        let engine_init = matches!(role, StoreRole::Worker | StoreRole::IsolationWorker).then(|| crate::phase_timing::worker("engine_init"));
-        let mut config = engine_config();
-        // The compiled-component cache is the host's own (ADR-0119): wasmtime's cache is
-        // never configured, so no per-user wasmtime configuration file can feed this engine
-        // native code. `compile_cache` below seals and verifies every entry.
-        // In-process runtime hardening (E-4, ADR-0018). Cross-tenant
-        // address-space isolation (OS process / microVM) is a deferred Executor
-        // backend; this bounds blast radius and resource exhaustion in-process.
-        // Pooling allocator: pre-reserved, bounded instance/memory pools with
-        // guard regions — DoS resistance + deterministic memory. Generous,
-        // tunable limits; falls back to on-demand if the pool can't initialize.
-        let mut pool = PoolingAllocationConfig::default();
-        pool.total_component_instances(1000);
-        pool.total_core_instances(1000);
-        pool.total_memories(256);
-        pool.total_tables(256);
-        // MOD-D2: the pool bounds each slot's elements per table; the ResourceLimiter
-        // caps dynamic growth at the same table-element cap.
-        pool.table_elements(wasi_limits.table_elements);
-        #[cfg(test)]
-        if single_slot {
-            pool.total_component_instances(1);
-            // The memory pool is sharded per thread, so one component slot alone does not
-            // force a shared memory slot; one memory in total does.
-            pool.total_memories(1);
-        }
-        // Per-slot memory reservation = the per-verb memory CEILING (the same
-        // value the management plane clamps `?mem_mb=` to), so every grant the
-        // upload plane can hand out is one the pool can actually back. A slot
-        // below the ceiling let a guest's allocation trap INSIDE its granted
-        // budget (an unaccountable 500 instead of a working verb). Reservation
-        // is virtual address space, not resident memory; an over-large ceiling
-        // that the pool can't reserve falls back to on-demand below.
-        pool.max_memory_size(max_verb_memory_bytes());
-        config.allocation_strategy(InstanceAllocationStrategy::Pooling(pool));
-        #[cfg(test)]
-        if on_demand {
-            config.allocation_strategy(InstanceAllocationStrategy::OnDemand);
-        }
-        let engine = match Engine::new(&config) {
-            Ok(e) => e,
-            #[cfg(test)]
-            Err(e) if single_slot => return Err(anyhow::anyhow!("single-slot pooling allocator unavailable: {e}")),
-            Err(e) => {
-                tracing::warn!(
-                    target: crate::telemetry::facade::TARGET_WASM,
-                    "warning: pooling allocator unavailable ({e}); using on-demand"
-                );
-                config.allocation_strategy(InstanceAllocationStrategy::OnDemand);
-                Engine::new(&config)?
-            }
-        };
-
-        let tick_ms = 10;
-        {
-            // Weak, so dropping the executor frees the engine and its pool reservation, and the
-            // ticker ends (restact#828).
-            let engine = engine.weak();
-            std::thread::spawn(move || loop {
-                std::thread::sleep(std::time::Duration::from_millis(tick_ms));
-                let Some(engine) = engine.upgrade() else { break };
-                engine.increment_epoch();
-            });
-        }
-
-        // Build the component linker ONCE (wasi + host + compose + object),
-        // reused for every per-component InstancePre.
-        let linker = Arc::new(build_linker(&engine)?);
+        let engine_init = matches!(role, StoreRole::Worker | StoreRole::IsolationWorker)
+            .then(|| crate::phase_timing::worker("engine_init"));
+        let tick_ms = EPOCH_TICK_MS;
+        let (engine, linker) = make_engine(&wasi_limits)?;
         let compile_cache = compile_cache.map(|c| Arc::new(crate::compile_cache::CompileCache::for_engine(c, &engine)));
         drop(engine_init);
         let ctx = ExecCtx {
@@ -307,9 +470,7 @@ impl WasmtimeExecutor {
             event_bus: Arc::new(
                 // A worker or a command never opens the durable log: only the serving parent writes its record.
                 if role == StoreRole::Server
-                    && std::env::var("RESTACT_DURABLE_EVENTS")
-                        .map(|v| v == "1" || v == "true")
-                        .unwrap_or(false)
+                    && std::env::var("RESTACT_DURABLE_EVENTS").map(|v| v == "1" || v == "true").unwrap_or(false)
                 {
                     crate::events::EventBus::with_store(store.clone())
                 } else {
@@ -330,12 +491,7 @@ impl WasmtimeExecutor {
             warm_on_deploy: true,
             hooks_enabled: std::env::var("RESTACT_LIFECYCLE_HOOKS")
                 .ok()
-                .map(|v| {
-                    !matches!(
-                        v.trim().to_ascii_lowercase().as_str(),
-                        "off" | "0" | "false" | "no"
-                    )
-                })
+                .map(|v| !matches!(v.trim().to_ascii_lowercase().as_str(), "off" | "0" | "false" | "no"))
                 .unwrap_or(true),
             // Event auto-publish (ADR-0039), on unless RESTACT_DISABLE_EVENTS is set.
             events_enabled: crate::events_enabled(),
@@ -358,6 +514,8 @@ impl WasmtimeExecutor {
             // computed value; an isolation worker sets the one its parent handed it
             // (`run_worker`). The constructor reads no environment variable for it.
             ancestry_guard: crate::ancestry_guard::AncestryGuard::Off,
+            object_binding: crate::policy::ObjectBinding::Strict,
+            object_delete_supported: true,
             verb_cap: None,
             // ADR-0087 D3: the secrets mount PATTERN, read from the SAME env pair
             // (both-or-neither) in the parent and a RESTACT_ISOLATION=process
@@ -373,8 +531,14 @@ impl WasmtimeExecutor {
             // `serve()`'s boot interlock has produced it.
             egress: None,
         };
-        let exec = Self { ctx, store, restore_fault: std::sync::atomic::AtomicBool::new(false) };
-        let restore = matches!(role, StoreRole::Worker | StoreRole::IsolationWorker).then(|| crate::phase_timing::worker("registry_restore"));
+        let exec = Self {
+            ctx,
+            store,
+            restore_fault: std::sync::atomic::AtomicBool::new(false),
+            request_deadline_ms: DEFAULT_REQUEST_TIMEOUT_MS,
+        };
+        let restore = matches!(role, StoreRole::Worker | StoreRole::IsolationWorker)
+            .then(|| crate::phase_timing::worker("registry_restore"));
         exec.load_from_store(role)?;
         drop(restore);
         BLOB_READ.emit_worker("registry_blob_read");
@@ -391,9 +555,7 @@ impl WasmtimeExecutor {
     /// not list the deployments (the client's retry starts a fresh worker), or a node whose failed reset could not
     /// list what was left (its next reconcile lifts it).
     pub(crate) fn restore_refusal(&self) -> Option<InvokeError> {
-        self.restore_fault
-            .load(std::sync::atomic::Ordering::SeqCst)
-            .then(|| code_fault_error(CodeFault::ReadError))
+        self.restore_fault.load(std::sync::atomic::Ordering::SeqCst).then(list_fault_error)
     }
 
     /// [`restore_refusal`](Self::restore_refusal) as a `Result`, for the object primitives that can carry it.
@@ -410,7 +572,11 @@ impl WasmtimeExecutor {
 
     /// Install what [`worker_hand_over`](Self::worker_hand_over) produced, replacing whatever the worker's own
     /// environment yielded, so both backends decide a verb's writes the same way.
-    pub(crate) fn adopt_worker_hand_over(&mut self, connector_prefix: Option<String>, secrets_mount_pattern: Option<String>) {
+    pub(crate) fn adopt_worker_hand_over(
+        &mut self,
+        connector_prefix: Option<String>,
+        secrets_mount_pattern: Option<String>,
+    ) {
         self.ctx.egress_connector_prefix = connector_prefix;
         self.ctx.secrets_mount_pattern = secrets_mount_pattern;
     }
@@ -419,7 +585,8 @@ impl WasmtimeExecutor {
     /// through [`index_one`](Self::index_one) (blob → index → source-runtime register), the
     /// same per-record path the cross-node reload uses (review M-B).
     fn load_from_store(&self, role: StoreRole) -> Result<()> {
-        let mut list = matches!(role, StoreRole::Worker | StoreRole::IsolationWorker).then(|| crate::phase_timing::worker("registry_list"));
+        let mut list = matches!(role, StoreRole::Worker | StoreRole::IsolationWorker)
+            .then(|| crate::phase_timing::worker("registry_list"));
         let recs = match self.store.deployments() {
             Ok(r) => r,
             // An empty registry would apply no declaration, so no role serves from it (ADR-0016). A server
@@ -576,7 +743,9 @@ impl WasmtimeExecutor {
                 // management write decides against it: the owner's redeploy or delete heals it, anyone else is
                 // refused (ADR-0016). Any other unloadable record fails the write closed.
                 let (object_path, verb) = split_route(&rec.route);
-                if !self.index_one(&rec, &mut blobs, false) && !self.ctx.registry.is_fenced_at(object_path, verb, &rec.sha256) {
+                if !self.index_one(&rec, &mut blobs, false)
+                    && !self.ctx.registry.is_fenced_at(object_path, verb, &rec.sha256)
+                {
                     return Err(Self::unloadable(&rec, &blobs));
                 }
             }
@@ -633,11 +802,15 @@ impl WasmtimeExecutor {
                 failed.push((r, e));
             }
         }
-        if failed.is_empty() || !self.ctx.registry.failed_could_outrank(object_path, verb, failed.iter().map(|(r, _)| r.as_str())) {
+        if failed.is_empty()
+            || !self.ctx.registry.failed_could_outrank(object_path, verb, failed.iter().map(|(r, _)| r.as_str()))
+        {
             return Ok(());
         }
         // The error of a candidate that could be the resolved one, not merely the first in set order.
-        let at = failed.iter().position(|(r, _)| self.ctx.registry.failed_could_outrank(object_path, verb, std::iter::once(r.as_str())));
+        let at = failed
+            .iter()
+            .position(|(r, _)| self.ctx.registry.failed_could_outrank(object_path, verb, std::iter::once(r.as_str())));
         Err(failed.swap_remove(at.unwrap_or(0)).1)
     }
 
@@ -647,7 +820,9 @@ impl WasmtimeExecutor {
     fn unloadable(rec: &DeploymentRecord, blobs: &BlobMemo) -> std::io::Error {
         match blobs.0.get(&rec.sha256) {
             Some(Err(e)) if !e.permanent => std::io::Error::other(format!("blob read failed: {}", e.text)),
-            _ => std::io::Error::other(UnloadableRecord("the stored deployment could not be loaded on this node".to_string())),
+            _ => std::io::Error::other(UnloadableRecord(
+                "the stored deployment could not be loaded on this node".to_string(),
+            )),
         }
     }
 
@@ -716,19 +891,20 @@ impl WasmtimeExecutor {
         let want: HashSet<String> = recs.iter().map(|r| r.route.clone()).collect();
         // Drop entries the store no longer carries (a peer removed them during a gap), each
         // re-checked against the store with an indexed single-row read first.
-        for d in self.ctx.registry.descriptors() {
-            let (object_path, verb) = split_route(&d.route);
-            if want.contains(&d.route) || !self.ctx.registry.exists_exact_uploaded(object_path, verb) {
-                continue; // in the store, or a native default (never stored)
+        // Dormant uploads too: their property declarations stay in force until they are dropped.
+        for route in self.ctx.registry.uploaded_routes() {
+            let (object_path, verb) = split_route(&route);
+            if want.contains(&route) {
+                continue;
             }
-            match self.store.deployment(&crate::registry::canonical_route(&d.route)) {
+            match self.store.deployment(&crate::registry::canonical_route(&route)) {
                 Ok(None) => {
                     let (_, gone) = self.ctx.registry.remove_exact_unless_newer_gone(object_path, verb, floor);
                     self.ctx.drop_unreferenced(gone);
                 }
                 Ok(Some(_)) => {}
                 Err(e) => {
-                    let route = crate::egress::escape_field(&d.route);
+                    let route = crate::egress::escape_field(&route);
                     tracing::warn!(
                         target: crate::telemetry::facade::TARGET_WASM,
                         "warning: registry reconcile kept '{route}': store re-check failed: {e}"
@@ -779,7 +955,10 @@ impl WasmtimeExecutor {
         let (object_path, verb) = split_route(&rec.route);
         // #1092: a hook-named FUNCTION can only come from before the deploy-time kind rule. Load it
         // (discovery publishes it as an ordinary verb) but say it should be redeployed.
-        if is_hook_name(verb) && rec.kind == "function" && self.ctx.registry.warn_first(format!("{warn_key}|hook-fn")) {
+        if is_hook_name(verb)
+            && rec.kind == VerbKind::Function
+            && self.ctx.registry.warn_first(format!("{warn_key}|hook-fn"))
+        {
             tracing::warn!(
                 target: crate::telemetry::facade::TARGET_WASM,
                 "warning: '{route_esc}' is a lifecycle hook name deployed as a function; it must be redeployed as an action"
@@ -846,17 +1025,12 @@ impl WasmtimeExecutor {
         // from the record (idempotent) so a reload is self-contained (a process-isolation
         // worker never runs bootstrap; a restart whose runner file is gone still has the
         // runner blob in the store).
-        if rec.source_sha256.is_some()
-            && !self.ctx.withdrawn_runtimes.lock_safe().contains(&rec.source_media_type)
-        {
+        if rec.source_sha256.is_some() && !self.ctx.withdrawn_runtimes.lock_safe().contains(&rec.source_media_type) {
             self.ctx
                 .script_runners
                 .lock_safe()
                 .entry(rec.source_media_type.clone())
-                .or_insert_with(|| ScriptRuntime {
-                    sha256: rec.sha256.clone(),
-                    imports: rec.imports.clone(),
-                });
+                .or_insert_with(|| ScriptRuntime { sha256: rec.sha256.clone(), imports: rec.imports.clone() });
         }
         indexed
     }
@@ -873,21 +1047,13 @@ impl WasmtimeExecutor {
     /// Index stored bytes WITHOUT compiling (lazy; PERF-C2). Imports come from
     /// the record, which is authoritative. The runnable component is compiled on
     /// first invocation.
-    pub(crate) fn index_record(
-        &self,
-        rec: &DeploymentRecord,
-        bytes: &[u8],
-    ) -> std::result::Result<(), DeployError> {
+    pub(crate) fn index_record(&self, rec: &DeploymentRecord, bytes: &[u8]) -> std::result::Result<(), DeployError> {
         self.index_record_checked(rec, looks_like_component(bytes))
     }
 
     /// [`index_record`](Self::index_record) with the per-blob component verdict supplied by
     /// the caller, so a load that indexes many records sharing one blob checks it once.
-    fn index_record_checked(
-        &self,
-        rec: &DeploymentRecord,
-        is_component: bool,
-    ) -> std::result::Result<(), DeployError> {
+    fn index_record_checked(&self, rec: &DeploymentRecord, is_component: bool) -> std::result::Result<(), DeployError> {
         // A record from before ADR-0024 retired the core-module path points at
         // core-module bytes (no source binding, not a component) — it would
         // 500-trap at invoke. Skip it at load with a clear message rather than
@@ -906,28 +1072,32 @@ impl WasmtimeExecutor {
         // The persisted manifest is authoritative: an empty list means the verb imports
         // nothing, so indexing never compiles.
         let imports = rec.imports.clone();
-        let limits = Limits {
-            fuel: rec.fuel,
-            memory_bytes: rec.memory_bytes,
-            wall_clock_ms: rec.wall_clock_ms,
-        };
+        let limits = Limits { fuel: rec.fuel, memory_bytes: rec.memory_bytes, wall_clock_ms: rec.wall_clock_ms };
         let allowed_calls: HashSet<String> = rec.allowed_calls.iter().cloned().collect();
         // Kinds are read, never recomputed, so every node and backend enforce the recorded ones; an
         // undeclared name is ignored and a function loads none (ADR-0043).
-        let action_calls: HashSet<String> = if rec.kind == "action" {
+        let action_calls: HashSet<String> = if rec.kind == VerbKind::Action {
             rec.action_calls.iter().filter(|c| allowed_calls.contains(*c)).cloned().collect()
         } else {
             HashSet::new()
         };
+        let call_owners: std::collections::BTreeMap<String, String> = rec
+            .call_owners
+            .iter()
+            .filter(|(c, _)| allowed_calls.contains(*c))
+            .map(|(c, o)| (c.clone(), o.clone()))
+            .collect();
         let policy = rec.policy();
+        let held = held_grants(rec);
         let granted_compose = rec.granted_compose && declares_compose(&imports);
         let granted_data = rec.granted_data && declares_data(&imports);
-        let granted_event = rec.granted_event && declares_event(&imports);
-        let granted_llm = rec.granted_llm && declares_llm(&imports);
+        let granted_event = effective_event_grant(rec.kind, rec.granted_event && declares_event(&imports));
+        // The record holds the declared grant; `llm` is also never effective for a function (ADR-0095 D4).
+        let granted_llm = effective_llm_grant(rec.kind, &imports, rec.granted_llm);
         // ADR-0111 F5: `$`-prefixed names are host-reserved; the management API
         // refuses new declarations of them, and a legacy stored one is dropped
         // here (inert) so it can never govern a data-plane write.
-        let data_properties: Vec<PropertyDef> = rec
+        let data_properties: Vec<std::sync::Arc<PropertyDef>> = rec
             .data_properties
             .iter()
             .filter(|p| {
@@ -942,7 +1112,7 @@ impl WasmtimeExecutor {
                 }
                 !reserved
             })
-            .map(|p| p.to_def())
+            .map(|p| std::sync::Arc::new(p.to_def()))
             .collect();
         let (object_path, verb) = split_route(&rec.route);
         let gone = self.ctx.registry.insert(
@@ -950,16 +1120,25 @@ impl WasmtimeExecutor {
             verb,
             DeployedVerb {
                 sha256: rec.sha256.clone(),
-                kind: VerbKind::from_str(&rec.kind),
+                kind: rec.kind,
                 limits,
                 imports,
                 allowed_calls,
                 action_calls,
+                call_owners,
                 policy,
                 granted_compose,
                 granted_data,
                 granted_event,
                 granted_llm,
+                declared: DeclaredGrants {
+                    compose: rec.granted_compose,
+                    data: rec.granted_data,
+                    event: rec.granted_event,
+                    llm: rec.granted_llm,
+                    held,
+                    settled: rec.grants_held.is_some(),
+                },
                 http: rec.http.clone(),
                 source_media_type: rec.source_media_type.clone(),
                 source_sha256: rec.source_sha256.clone(),
@@ -967,12 +1146,17 @@ impl WasmtimeExecutor {
                 description: rec.description.clone(),
                 // The union of the stored tokens and the shape's, so a record written without the stamp is refused too.
                 requires: crate::http_verb::stamped(&rec.requires, rec.http.as_ref()),
-                schemas: crate::registry::VerbSchemas { input: rec.input_schema.clone().map(Into::into), output: rec.output_schema.clone().map(Into::into) },
+                schemas: crate::registry::VerbSchemas {
+                    input: rec.input_schema.clone().map(Into::into),
+                    output: rec.output_schema.clone().map(Into::into),
+                },
                 data_properties,
                 runs_as_owner: rec.runs_as_owner,
                 invoker_grant: rec.invoker_grant,
                 elevated: rec.delegation.stamp.clone(),
                 paused: rec.paused,
+                owner_authored: rec.owner_authored(),
+                code_writer: rec.code_writer(),
                 code_fault,
                 native: None,
             },
@@ -984,10 +1168,17 @@ impl WasmtimeExecutor {
     /// would refuse. The upload path is [`Self::compile_code`], which holds the compile to it.
     #[cfg(test)]
     pub fn compile(&self, bytes: &[u8]) -> Result<Component> {
-        let unbounded = crate::wasm_exec::component_charge::CensusPolicy { ceiling: u64::MAX, ..self.ctx.census.clone() };
-        crate::compile_cache::load_component_under(&unbounded, &crate::compile_child::CompileMode::InProcess, self.ctx.compile_cache.as_deref(), &self.ctx.engine, bytes)
-            .map(|(component, _census)| component)
-            .map_err(|f| anyhow::anyhow!("{}", f.detail))
+        let unbounded =
+            crate::wasm_exec::component_charge::CensusPolicy { ceiling: u64::MAX, ..self.ctx.census.clone() };
+        crate::compile_cache::load_component_under(
+            &unbounded,
+            &crate::compile_child::CompileMode::InProcess,
+            self.ctx.compile_cache.as_deref(),
+            &self.ctx.engine,
+            bytes,
+        )
+        .map(|(component, _census)| component)
+        .map_err(|f| anyhow::anyhow!("{}", f.detail))
     }
 
     /// This executor's compile-cache counters (ADR-0119); all zero with the disk cache off.
@@ -1011,6 +1202,11 @@ impl WasmtimeExecutor {
     /// Whether any authentication is configured: the anonymous key's share of the loaded-component bound.
     pub(crate) fn set_loaded_auth(&self, auth: bool) {
         self.ctx.pre_cache.lock_safe().set_auth(auth);
+    }
+
+    /// The most a loaded component may be charged on this host.
+    pub(crate) fn census_ceiling(&self) -> u64 {
+        self.ctx.census.ceiling
     }
 
     /// The fingerprint of this executor's engine, which a compile child's artifact must carry to open here.
@@ -1058,10 +1254,7 @@ impl WasmtimeExecutor {
     /// ids. A non-component upload (e.g. a plain core module) fails here as
     /// `InvalidComponent` — `Component::from_binary` rejects it. Does NOT apply
     /// the import allow-list — callers run `check_imports`.
-    pub(crate) fn compile_code(
-        &self,
-        bytes: &[u8],
-    ) -> std::result::Result<(Component, Vec<String>, u64), DeployError> {
+    pub(crate) fn compile_code(&self, bytes: &[u8]) -> std::result::Result<(Component, Vec<String>, u64), DeployError> {
         self.compile_runner_code(bytes).map_err(|e| e.error)
     }
 
@@ -1078,26 +1271,42 @@ impl WasmtimeExecutor {
         let (component, census) = match &self.ctx.compile_mode {
             crate::compile_child::CompileMode::InProcess => {
                 // Compile memory grows with function count, so refuse before compiling (ADR-0082).
-                check_component_count(bytes, self.ctx.max_component_functions).map_err(|(_, e)| e)
+                check_component_count(bytes, self.ctx.max_component_functions)
+                    .map_err(|(_, e)| e)
                     .map_err(|e| DeployError::invalid_component("", &e))?;
                 self.ctx.load_component(bytes).map_err(|f| {
-                    crate::compile_cache::log_charge_refusal("deploy", self.ctx.census.ceiling, || crate::store::sha256_hex(bytes), &f);
+                    crate::compile_cache::log_charge_refusal(
+                        "deploy",
+                        self.ctx.census.ceiling,
+                        || crate::store::sha256_hex(bytes),
+                        &f,
+                    );
                     DeployError::invalid_component("", &f.detail)
                 })?
             }
             // The child counts and compiles, so this process parses none of the upload.
             mode @ crate::compile_child::CompileMode::Child(_) => {
-                let mode = mode
-                    .with_count_limit(Some(self.ctx.max_component_functions))
-                    .with_parallel(
-                        self.ctx.compile_parallel.load(std::sync::atomic::Ordering::Relaxed) || crate::compile_child::reseed_threads_active(),
+                let mode = mode.with_count_limit(Some(self.ctx.max_component_functions)).with_parallel(
+                    self.ctx.compile_parallel.load(std::sync::atomic::Ordering::Relaxed)
+                        || crate::compile_child::reseed_threads_active(),
+                );
+                crate::compile_cache::load_component_under(
+                    &self.ctx.census,
+                    &mode,
+                    self.ctx.compile_cache.as_deref(),
+                    &self.ctx.engine,
+                    bytes,
+                )
+                .map_err(|f| {
+                    crate::compile_cache::log_charge_refusal(
+                        "deploy",
+                        self.ctx.census.ceiling,
+                        || crate::store::sha256_hex(bytes),
+                        &f,
                     );
-                crate::compile_cache::load_component_under(&self.ctx.census, &mode, self.ctx.compile_cache.as_deref(), &self.ctx.engine, bytes)
-                    .map_err(|f| {
-                        crate::compile_cache::log_charge_refusal("deploy", self.ctx.census.ceiling, || crate::store::sha256_hex(bytes), &f);
-                        let limit = f.limit;
-                        RunnerRegisterError { limit, error: deploy_error_of(f) }
-                    })?
+                    let limit = f.limit;
+                    RunnerRegisterError { limit, error: deploy_error_of(f) }
+                })?
             }
         };
         let imports = self.import_names(&component);
@@ -1107,11 +1316,7 @@ impl WasmtimeExecutor {
 
     /// The interface ids a component imports (e.g. `wasi:sockets/tcp@0.2.6`).
     pub fn import_names(&self, component: &Component) -> Vec<String> {
-        component
-            .component_type()
-            .imports(&self.ctx.engine)
-            .map(|(name, _item)| name.to_string())
-            .collect()
+        component.component_type().imports(&self.ctx.engine).map(|(name, _item)| name.to_string()).collect()
     }
 }
 
@@ -1120,7 +1325,7 @@ pub(crate) fn deploy_error_of(f: crate::compile_child::CompileFailure) -> Deploy
     match f.class.deploy_status() {
         400 => DeployError::invalid_component("", &f.detail),
         500 => DeployError::Internal(f.detail),
-        _ => DeployError::Unavailable(f.detail),
+        _ => DeployError::Unavailable(f.detail, Retry::Invited),
     }
 }
 
@@ -1141,12 +1346,16 @@ pub(crate) fn is_unloadable(e: &std::io::Error) -> bool {
     e.get_ref().is_some_and(|i| i.is::<UnloadableRecord>())
 }
 
-/// The 503 detail for a failed registry refresh: no "retry" for a fault a retry cannot clear.
-pub(crate) fn refresh_failure_detail(e: &std::io::Error) -> String {
+/// The 503 detail for a stored record this node cannot load.
+const UNLOADABLE_DETAIL: &str = "the stored verb cannot be loaded on this node; an operator must repair it";
+
+/// The refusal for a failed registry refresh: a record this node cannot load is lasting, a read error is not.
+pub(crate) fn refresh_failure(e: &std::io::Error) -> InvokeError {
     if is_unloadable(e) {
-        "the stored verb cannot be loaded on this node; an operator must repair it".to_string()
+        InvokeError::Unavailable(UNLOADABLE_DETAIL.to_string())
     } else {
-        "the verb registry could not be refreshed from the store; retry".to_string()
+        let detail = "the verb registry could not be refreshed from the store; retry".to_string();
+        InvokeError::Busy { detail, retry_after_secs: 1 }
     }
 }
 
@@ -1229,6 +1438,63 @@ impl BlobMemo {
     }
 }
 
+/// Epoch tick of the engine's ticker thread.
+const EPOCH_TICK_MS: u64 = 10;
+
+const POOL_COMPONENT_INSTANCES: u32 = 1000;
+const POOL_CORE_INSTANCES: u32 = 1000;
+const POOL_MEMORIES: u32 = 256;
+const POOL_TABLES: u32 = 256;
+/// Tests only: production pools' worth of slots the tests' shared engine always reserves. No test needs more
+/// than one production pool's slots (each test executor could own a full pool of its own), and
+/// a call tree holds one memory per live frame, so a typical test holds a small fraction of one. The floor
+/// covers this many tests at that worst case at once, far past any real peak.
+#[cfg(test)]
+const SHARED_POOL_MIN_SCALE: u32 = 32;
+/// Tests only: the most production pools' worth the shared engine reserves. The memory pool alone is then
+/// 64 x 256 slots of virtual address space (reserved, not resident), well under the 47-bit limit.
+#[cfg(test)]
+const SHARED_POOL_MAX_SCALE: u32 = 64;
+
+/// Tests only: the shared engine's multiplier. The floor holds for any thread count; when the harness is
+/// asked for more than twice the floor in threads (`RUST_TEST_THREADS` or `--test-threads`) it grows to one
+/// pool per two threads, up to the ceiling.
+#[cfg(test)]
+fn shared_pool_scale() -> u32 {
+    let args: Vec<String> = std::env::args().collect();
+    let from_args = args.iter().enumerate().find_map(|(i, a)| match a.strip_prefix("--test-threads") {
+        Some("") => args.get(i + 1).and_then(|v| v.parse::<usize>().ok()),
+        Some(rest) => rest.strip_prefix('=').and_then(|v| v.parse::<usize>().ok()),
+        None => None,
+    });
+    let from_env = std::env::var("RUST_TEST_THREADS").ok().and_then(|v| v.parse::<usize>().ok());
+    let cores = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1);
+    let threads = [from_args, from_env, Some(cores)].into_iter().flatten().max().unwrap_or(1);
+    (threads.div_ceil(2) as u32).clamp(SHARED_POOL_MIN_SCALE, SHARED_POOL_MAX_SCALE)
+}
+
+/// The pooling allocator's limits: pre-reserved, bounded instance and memory pools with guard regions, for
+/// DoS resistance and deterministic memory. One definition for the serving engine and the tests' shared one.
+fn pooling_config(table_elements: usize, max_memory: usize) -> PoolingAllocationConfig {
+    let mut pool = PoolingAllocationConfig::default();
+    pool.total_component_instances(POOL_COMPONENT_INSTANCES);
+    pool.total_core_instances(POOL_CORE_INSTANCES);
+    pool.total_memories(POOL_MEMORIES);
+    pool.total_tables(POOL_TABLES);
+    // MOD-D2: the pool bounds each slot's elements per table; the ResourceLimiter
+    // caps dynamic growth at the same table-element cap.
+    pool.table_elements(table_elements);
+    // Per-slot memory reservation = the per-verb memory CEILING (the same
+    // value the management plane clamps `?mem_mb=` to), so every grant the
+    // upload plane can hand out is one the pool can actually back. A slot
+    // below the ceiling let a guest's allocation trap INSIDE its granted
+    // budget (an unaccountable 500 instead of a working verb). Reservation
+    // is virtual address space, not resident memory; an over-large ceiling
+    // that the pool can't reserve falls back to on-demand.
+    pool.max_memory_size(max_memory);
+    pool
+}
+
 /// The engine settings shared by the serving engine and the compile child's engine, so an artifact
 /// either one makes opens in the other (the fingerprint test pins it). The allocation strategy and
 /// parallel compilation are left to each caller: neither changes the artifact.
@@ -1259,10 +1525,10 @@ pub(crate) fn engine_config() -> Config {
     // atomics) is pinned off.
     config.wasm_threads(false);
     config.max_wasm_stack(1024 * 1024); // 1 MiB guest stack ceiling (bound recursion DoS)
-    // At 16 MiB (wasmtime's default) one byte at each end of a memory buys a 16 MiB copy-on-write
-    // image in compile memory and in the artifact. At 1 MiB a sparse memory costs at most 1 MiB, and
-    // dense data still gets an image (ADR-0164). It is outside wasmtime's compatibility hash, so the
-    // cwasm fingerprint folds it in.
+                                        // At 16 MiB (wasmtime's default) one byte at each end of a memory buys a 16 MiB copy-on-write
+                                        // image in compile memory and in the artifact. At 1 MiB a sparse memory costs at most 1 MiB, and
+                                        // dense data still gets an image (ADR-0164). It is outside wasmtime's compatibility hash, so the
+                                        // cwasm fingerprint folds it in.
     config.memory_guaranteed_dense_image_size(1 << 20);
     config
 }
@@ -1289,11 +1555,19 @@ impl Default for CompileLimits {
 impl CompileLimits {
     /// Read the four variables through `lookup`. `Err` is the fatal boot text and names the variable.
     pub(crate) fn parse(lookup: impl Fn(&str) -> Option<String>) -> std::result::Result<Self, String> {
-        fn int(lookup: &dyn Fn(&str) -> Option<String>, var: &str, lo: u64, hi: u64, def: u64) -> std::result::Result<u64, String> {
+        fn int(
+            lookup: &dyn Fn(&str) -> Option<String>,
+            var: &str,
+            lo: u64,
+            hi: u64,
+            def: u64,
+        ) -> std::result::Result<u64, String> {
             let Some(v) = lookup(var) else { return Ok(def) };
             match v.parse::<u64>() {
                 Ok(n) if (lo..=hi).contains(&n) && v.bytes().all(|b| b.is_ascii_digit()) => Ok(n),
-                _ => Err(format!("{var}={v:?} is not an integer from {lo} to {hi}; set it in that range, or unset it for {def}")),
+                _ => Err(format!(
+                    "{var}={v:?} is not an integer from {lo} to {hi}; set it in that range, or unset it for {def}"
+                )),
             }
         }
         let d = Self::default();
@@ -1369,14 +1643,16 @@ mod tests {
         assert_eq!(units(&format!("(component (component {lower}) (component {lower}))")), 8);
     }
 
-    const LEAF: &str = "(type $r (resource (rep i32))) (core func (canon resource.new $r)) (core func (canon resource.rep $r))";
+    const LEAF: &str =
+        "(type $r (resource (rep i32))) (core func (canon resource.new $r)) (core func (canon resource.rep $r))";
 
     /// A chain `depth` levels deep whose every level instantiates the one below twice; the leaf has two
     /// canonical entries (four units).
     fn chain(depth: usize) -> String {
         let mut w = format!("(component (component $m0 {LEAF})");
         for k in 1..=depth {
-            w += &format!(" (component $m{k} (instance (instantiate $m{p})) (instance (instantiate $m{p})))", p = k - 1);
+            w +=
+                &format!(" (component $m{k} (instance (instantiate $m{p})) (instance (instantiate $m{p})))", p = k - 1);
         }
         w + &format!(" (instance (instantiate $m{depth})))")
     }
@@ -1404,7 +1680,10 @@ mod tests {
         assert!(nested.contains("component-typed import"), "{nested}");
         let aliased = refusal("(component (import \"i\" (instance $i (export \"c\" (component)))) (alias export $i \"c\" (component $c)) (instance (instantiate $c)))");
         assert!(aliased.contains("aliases a component out of an instance"), "{aliased}");
-        let e = check_component_count(&wat::parse_str("(component (import \"c\" (component)))").expect("wat"), usize::MAX).map_err(|(_, e)| e).expect_err("refused");
+        let e =
+            check_component_count(&wat::parse_str("(component (import \"c\" (component)))").expect("wat"), usize::MAX)
+                .map_err(|(_, e)| e)
+                .expect_err("refused");
         assert!(e.contains("component-typed import"), "{e}");
     }
 
@@ -1437,7 +1716,10 @@ mod tests {
         // 40 x 11 + 41 + func 2 = 483 -> 2 + 60
         assert_eq!(units(&nested), 62);
         // small signatures keep the flat two units
-        assert_eq!(units("(component (import \"f\" (func $f (param \"x\" string))) (core func (canon lower (func $f))))"), 2);
+        assert_eq!(
+            units("(component (import \"f\" (func $f (param \"x\" string))) (core func (canon lower (func $f))))"),
+            2
+        );
         // the weight is charged once per flattened instantiation
         let sized = format!("(component (component $l (type $r (record {})) (import \"f\" (func $f (param \"x\" $r))) (core func (canon lower (func $f)))) (instance (instantiate $l)) (instance (instantiate $l)))", fields(80));
         assert_eq!(count(&sized), CompileUnits { units: 24, instances: 3 });
@@ -1447,7 +1729,10 @@ mod tests {
     /// there) are compiled like any other and count once each.
     #[test]
     fn core_types_in_component_type_declarations_count() {
-        assert_eq!(units("(component (import \"x\" (instance (core type (module (type (func)) (type (func (param i32))))))))"), 2);
+        assert_eq!(
+            units("(component (import \"x\" (instance (core type (module (type (func)) (type (func (param i32))))))))"),
+            2
+        );
         assert_eq!(units("(component (type (component (core type (module (type (func)) (type (func (param i64))) (type (func (result i32))))))))"), 3);
         assert_eq!(units("(component (type (instance (type (instance (core type (module (type (func)))))))))"), 1);
     }
@@ -1459,9 +1744,14 @@ mod tests {
         assert!(check_component_count(&at, usize::MAX).map_err(|(_, e)| e).is_ok());
         let over = wat::parse_str(chain(11)).expect("wat");
         let e = check_component_count(&over, usize::MAX).map_err(|(_, e)| e).expect_err("over");
-        assert!(e.contains("instantiates 4096 nested component instances") && e.contains(&format!("the limit is {MAX_COMPONENT_INSTANCES}")), "{e}");
+        assert!(
+            e.contains("instantiates 4096 nested component instances")
+                && e.contains(&format!("the limit is {MAX_COMPONENT_INSTANCES}")),
+            "{e}"
+        );
         // multiplicity pushes the units over a limit the raw definitions are far under
-        let e = check_component_count(&wat::parse_str(chain(5)).expect("wat"), 100).map_err(|(_, e)| e).expect_err("units");
+        let e =
+            check_component_count(&wat::parse_str(chain(5)).expect("wat"), 100).map_err(|(_, e)| e).expect_err("units");
         assert!(e.contains("compiles 128 functions") && e.contains("limit is 100"), "{e}");
     }
 
@@ -1470,7 +1760,10 @@ mod tests {
         let wasm = wat::parse_str("(component (core module (type (func)) (type (func (param i32))) (type (func (param i64)))) (core module (type (func (result i32)))))").expect("wat");
         assert!(check_component_count(&wasm, 4).map_err(|(_, e)| e).is_ok());
         let e = check_component_count(&wasm, 3).map_err(|(_, e)| e).expect_err("over");
-        assert!(e.contains("compiles 4 ") && e.contains("limit is 3") && e.contains("RESTACT_MAX_COMPONENT_FUNCTIONS"), "{e}");
+        assert!(
+            e.contains("compiles 4 ") && e.contains("limit is 3") && e.contains("RESTACT_MAX_COMPONENT_FUNCTIONS"),
+            "{e}"
+        );
     }
 
     /// A deep chain of wide tuples with many type declarations over its top: every declaration walks the whole
@@ -1493,14 +1786,19 @@ mod tests {
     }
 
     /// Runs `f` on its own thread and fails the test, rather than hanging it, if it has not finished in `wait`.
-    fn within<T: Send + 'static>(wait: std::time::Duration, f: impl FnOnce() -> T + Send + 'static) -> (T, std::time::Duration) {
+    fn within<T: Send + 'static>(
+        wait: std::time::Duration,
+        f: impl FnOnce() -> T + Send + 'static,
+    ) -> (T, std::time::Duration) {
         let (tx, rx) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
             let start = std::time::Instant::now();
             let out = f();
             let _ = tx.send((out, start.elapsed()));
         });
-        rx.recv_timeout(wait).unwrap_or_else(|_| panic!("did not finish within {wait:?}: the type walk is not bounded by its step budget"))
+        rx.recv_timeout(wait).unwrap_or_else(|_| {
+            panic!("did not finish within {wait:?}: the type walk is not bounded by its step budget")
+        })
     }
 
     /// The calling thread's CPU time; wall time off unix, where the bounds below are loosened to match.
@@ -1527,7 +1825,11 @@ mod tests {
     #[test]
     fn the_type_walk_over_wide_tuples_is_bounded_by_its_step_budget() {
         let wasm = wide_chain_with_declarations(105, 10_000, 10_000);
-        assert!(wasm.len() > 1_000_000 && wasm.len() < 2_000_000, "the fixture is the 1.5 MB shape: {} bytes", wasm.len());
+        assert!(
+            wasm.len() > 1_000_000 && wasm.len() < 2_000_000,
+            "the fixture is the 1.5 MB shape: {} bytes",
+            wasm.len()
+        );
         let (cpu, _) = within(std::time::Duration::from_secs(30), move || {
             let before = thread_cpu();
             let _ = check_component_count(&wasm, DEFAULT_MAX_COMPONENT_FUNCTIONS).map_err(|(_, e)| e);
@@ -1541,8 +1843,12 @@ mod tests {
     #[test]
     fn the_wide_tuple_chain_is_refused_at_deploy_within_the_budget() {
         let wasm = wide_chain_with_declarations(105, 10_000, 10_000);
-        let exec = std::sync::Arc::new(WasmtimeExecutor::new(std::sync::Arc::new(crate::store::MemStore::new())).expect("executor"));
-        let (res, took) = within(std::time::Duration::from_secs(30), move || exec.compile_code(&wasm).map(|_| ()).map_err(|e| e.to_string()));
+        let exec = std::sync::Arc::new(
+            WasmtimeExecutor::new(std::sync::Arc::new(crate::store::MemStore::new())).expect("executor"),
+        );
+        let (res, took) = within(std::time::Duration::from_secs(30), move || {
+            exec.compile_code(&wasm).map(|_| ()).map_err(|e| e.to_string())
+        });
         assert!(res.is_err(), "the upload must be refused");
         assert!(took < std::time::Duration::from_secs(10), "the refusal took {took:?}");
     }
@@ -1551,7 +1857,7 @@ mod tests {
     /// reservation (restact#828).
     #[test]
     fn a_dropped_executor_frees_its_engine() {
-        let exec = WasmtimeExecutor::new(Arc::new(crate::store::MemStore::new())).expect("executor");
+        let exec = WasmtimeExecutor::new_fresh_engine(Arc::new(crate::store::MemStore::new())).expect("executor");
         let weak = exec.ctx.engine.weak();
         drop(exec);
         let start = std::time::Instant::now();

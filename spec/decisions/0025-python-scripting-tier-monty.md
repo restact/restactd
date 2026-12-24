@@ -11,6 +11,8 @@ summary: >-
 
 Amended by [ADR-0161](0161-http-shaped-verbs-in-the-reference-host.md): the runner frame gains mode `0x03`, which runs an HTTP verb's `handle` and applies its return as the response.
 
+Amended by [ADR-0193](0193-startup-seeding.md) (D1): the example Python verbs are seed content from `examples/playground/examples/` ([ADR-0194](0194-no-builtin-site.md)), applied through `RESTACT_SEED_DIRS`; the host builds none of them.
+
 
 ## Context
 
@@ -96,7 +98,7 @@ accepted, with the mitigations in that sub-decision.
    frozen `rest-act:plugin@0.1.0` package is untouched — *how the host assembles the guest's bytes* is
    a host-layer concern ([ADR-0021](0021-query-string-function-input.md)). The runner targets the
    superset world (`plugin-object-compose-event-llm`) like the JS runner. Its only host-interface footprint beyond
-   that world is `wasi:cli/*`, `wasi:io/*`, and `wasi:random/*` (entropy for the VM's hashing) — which
+   that world is `wasi:cli/*`, `wasi:io/*`, and `wasi:random/*` (entropy for the VM's hashing and an unseeded `random`) — which
    the host **already** satisfies via `wasmtime_wasi::p2::add_to_linker_sync` with an authority-free
    empty `WasiCtx` and **already** allow-lists (`wasm_exec.rs`'s `ALLOWED_IMPORT_PREFIXES` includes
    `wasi:random/`). So the Python runner instantiates through the exact path the JS runner does, with
@@ -140,7 +142,8 @@ accepted, with the mitigations in that sub-decision.
   rayon); it builds to a `wasm32-wasip2` component unpatched.
 - The runner's host-import surface is `wasi:cli/*`, `wasi:io/*`, `wasi:random/*` and `wasi:clocks/*`
   (no filesystem or sockets), all provided and allow-listed by the host; the clocks are served coarse by
-  `verb_wasi_ctx`, and monty never reads them under the runner's `OsPolicy` (std links them).
+  `verb_wasi_ctx`. Under the runner's `OsPolicy` monty reads the wall clock and the random source through
+  them (see the amendment below); a sleep and `os.urandom` are refused.
 
 ## Consequences
 
@@ -157,7 +160,7 @@ accepted, with the mitigations in that sub-decision.
   hard-coded `"text/javascript"` strings lifted to per-language constants. No change to `deploy_source`,
   framing, the data/compose plumbing, or the wasmtime linker.
 - Discovery advertises `text/x-python` in `acceptedSourceLanguages` once the runtime is registered; the
-  [source-languages registry](https://github.com/stackumi/restact-specs/blob/main/registries/source-languages.md) gains a `text/x-python` row describing
+  [source-languages registry](https://github.com/restact/restact/blob/main/registries/source-languages.md) gains a `text/x-python` row describing
   host-interpretation by the embedded monty runner (chosen to match the registry's existing `text/x-rust`
   `x-` convention; there is no IANA-registered `text/python`).
 
@@ -212,6 +215,14 @@ parse-only validation is the contract, consistent with ADR-0024.
   - The py-runner `cargo deny` step is scoped to `wasm32-wasip2` and `x86_64-unknown-linux-gnu`, and
     the `atomic-polyfill` advisory ignore is removed, since it is gated out of both.
   Operators who pin `RESTACT_PY_RUNNER_SHA` must re-pin; the build script prints the new hash.
+- 2026-12-15 (restactd#2199, approved by Chris Byrd): a Python verb reads the wall clock and entropy a
+  JavaScript verb does. The runner's `OsPolicy` sets `DateTimeSource::System` and `RandomStart::System`, so
+  `time.time()`, `datetime.datetime.now()` and the other clock reads go to `wasi:clocks/wall-clock` (served
+  coarse, to 1 ms; `time.monotonic` follows it), and `random` without an explicit seed (the first draw,
+  `random.seed()` and each unseeded `random.Random()`) takes its state from `wasi:random` `get-random-u64`, the
+  interfaces QuickJS reads for `Date.now` and `Math.random`. The zone is UTC and `time.process_time()` is zero, both
+  set explicitly. A sleep suspends as an `OsCall` and is refused, because the host's epoch deadline owns wall
+  time, and so is `os.urandom`.
 
 [ADR-0003]: 0003-untrusted-upload-trust-model.md
 [ADR-0009]: 0009-layered-capability-interfaces.md

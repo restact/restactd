@@ -2,91 +2,138 @@
 # Port knob + port-scoped cleanup (restact#300): RESTACT_TEST_PORT, default 8080.
 . "$(dirname "${BASH_SOURCE[0]}")/lib/test-host.sh"; test_host_preflight
 . "$(dirname "${BASH_SOURCE[0]}")/lib/run-dir.sh"
-# Atomic conditional writes + verb-tier compare-and-swap (ADR-0061).
+# Consolidated object-plane, CAS, self-path, property-removal, object-parity, atomic-invocation,
+# policy-inheritance, governed-creation and refusal-scrub black-box suite.
 #
-# The data plane already computed object ETags and honored `If-Match`, but the
-# check→write window was unlocked (best-effort last-writer-wins). ADR-0061 moves
-# that check INSIDE the object's write lock (feature `atomic-conditional`) and adds
-# a verb-tier per-property CAS `object.set-at-if` / `obj.setAtIf` (feature
-# `object-cas`). This black-box suite starts its own host and asserts:
-#   (1) discovery advertises `atomic-conditional` + `object-cas`;
-#   (2) data-plane `If-Match`: a matching ETag PUT → 204, a stale one → 412, and
-#       the refused write leaves state untouched; `If-Match: *` on absent → 412;
-#   (3) two writers racing ONE object with the SAME (now-stale-for-the-loser) ETag
-#       resolve to exactly one 204 and one 412 — never two successes (the
-#       lost-update-safe guarantee);
-#   (4) the JS `obj.setAtIf` binding: create-if-absent, a matching-value swap, a
-#       stale-expected swap surfacing `precondition-failed` (412), and a bounded
-#       retry-loop appender that never loses an element;
-#   (5) the same matrix under process isolation (the data plane runs in the parent,
-#       so the parent's per-key lock serializes the compare+write);
-#   (6) verb-tier CAS under CONCURRENCY — the cell (1)–(5) leave uncovered, because
-#       `obj.setAtIf` runs wherever the VERB runs: in the parent in-process, but in
-#       the WORKER subprocess under isolation, where the coordinator's per-process
-#       lock stripes provide no mutual exclusion at all. Asserts no 5xx (the
-#       `write_atomic` shared-temp-name race surfaces as `trap` / ENOENT), no lost
-#       appends, and at most one winner among two concurrent writers of one
-#       property — the draft's own wording for `atomic-conditional`;
-#   (7) that a concurrent write storm cannot OPEN an object's `$policy` gate. A
-#       `$policy` is stored in the same per-object state file as any other
-#       attribute, and every degradation path (torn file → `get_attrs` error →
-#       `unwrap_or_default()` → `ObjectPolicy::default`) points at the PUBLIC
-#       default, so corruption or a lost policy write fails OPEN.
+# Groups are independent: each boots its own hosts and tokens, and a group whose host will not boot fails alone.
+# Shares open and HS256 hosts across compatible feature groups while preserving every assertion
+# across both executor backends (in-process and RESTACT_ISOLATION=process) and consistency levels:
+#   Group 1 (open, conditional):        ADR-0061 CAS + If-Match/If-None-Match + concurrent obj.setAtIf +
+#                                       ADR-0080 obj.path() self-path matrix;
+#   Group 2 (open, atomic-invocation):  ADR-0046 discard-on-trap, read-your-writes, set-at-if refused, @x refused,
+#                                       per-verb commit in a call tree;
+#   Group 3 (HS256, conditional):       policy-inheritance flag-off, self-path runs_as=owner,
+#                                       ADR-0127 put-null-removes + object-remove (Wasm/JS/Py) + restart persistence,
+#                                       object-parity (prop: check, inherited bound get, read-set holder,
+#                                       ADR-0136 typed values, U+0000 refusal, 65536 doc ceiling,
+#                                       non-reader set-at-if, declared defaults, corrupt-store fail-closed);
+#   Group 4 (HS256, atomic-invocation): ADR-0112 inherited values gated at holder + object-parity at atomic-invocation;
+#   Group 5 (HS256, policy-inheritance): ADR-0062 prefix-inherited policy + governed-creation gate-off +
+#                                       restactd#1495 refusal-detail identity scrub (JS/Py/delegated/HTTP/legacy) +
+#                                       restactd#2183 caller access facet (?meta=access) +
+#                                       restactd#2329 parent/child creation race, both backends;
+#   Group 6 (HS256, governed-creation): ADR-0085 governed creation + verb write on unreadable object (both
+#                                       consistency levels & backends);
+#   Group 7 (no auth):                  the D2 boot interlock (governed creation without inheritance refuses to boot);
+#   Group 8 (HS256, strict binding):    strict-binding identity-scrub check.
 set -u
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
-cd "$ROOT"
+cd "$ROOT" || exit 2
 TC="$(rustup which cargo 2>/dev/null)"; TC="${TC%/*}"  # the pinned toolchain (rust-toolchain.toml), any host triple
 [ -d "$TC" ] && export PATH="$TC:$HOME/.cargo/bin:$PATH"
 
 B=localhost:$RESTACT_TEST_PORT
 WALL=wall_ms=30000   # incidental: lift the 2 s default verb wall so CPU contention cannot 504 a deploy-and-call (restact#342)
-PASS=0; FAIL=0; HOST=; DATA=; run_dir_init cas; LOG="$RUN_DIR/host.log"
+JA='Content-Type: application/json'
+UIJSON=application/vnd.restact.ui%2Bjson
+PASS=0; FAIL=0; HOST=; DATA=; BLOB=; run_dir_init cas; LOG="$RUN_DIR/host.log"
 JS_RUNNER=examples/js-runner/target/wasm32-wasip2/release/js_runner.wasm
+PY_RUNNER="${RESTACT_PY_RUNNER_WASM:-examples/py-runner/target/wasm32-wasip2/release/py_runner.wasm}"
+OBJ_PROBE=examples/obj-probe/target/wasm32-wasip1/release/obj_probe.wasm
+RM_PROBE=examples/obj-remove-probe/target/wasm32-wasip1/release/obj_remove_probe.wasm
+SECRET="cas-consolidated-secret-$$-padding-to-32-bytes"
+MARK=zzmark1495
+OWN=zzowner1495
+OTH=zzother1495
+ACT=zzactor1495
 
+SKIPPED=0
+skip() { SKIPPED=$((SKIPPED+1)); printf '  \033[33mSKIP\033[0m %s\n' "$*"; }
+# need_js WHAT: true when the JS runner is built; else a loud SKIP (RESTACT_REQUIRE_JS=1 refuses to start without it).
+need_js() { [ "$HAVE_JS" = 1 ] && return 0; skip "$1: JS runner not built (scripts/build-js-runner.sh)"; return 1; }
+# need_probe WHAT: true when the obj-probe guest exists; else a counted SKIP (probe_build already failed the run then).
+need_probe() { [ -f "$OBJ_PROBE" ] && return 0; skip "$1: obj-probe is not built"; return 1; }
 say() { printf '\033[1;34m==>\033[0m %s\n' "$*"; }
 ok()  { PASS=$((PASS+1)); printf '  \033[32mPASS\033[0m %s\n' "$*"; }
 bad() { FAIL=$((FAIL+1)); printf '  \033[31mFAIL\033[0m %s\n' "$*"; }
 code() { local d="$1" w="$2"; shift 2; local c; c="$(curl -gs -o /dev/null -w '%{http_code}' "$@")"; [ "$c" = "$w" ] && ok "$d (HTTP $c)" || bad "$d — wanted $w, got $c"; }
 body() { local d="$1" w="$2"; shift 2; local g; g="$(curl -gs "$@")"; case "$g" in *"$w"*) ok "$d";; *) bad "$d — wanted *$w*, got '$g'";; esac; }
-
-stop_host() { [ -n "$HOST" ] && { kill "$HOST" 2>/dev/null; wait "$HOST" 2>/dev/null; }; HOST=; }
-cleanup()   { local rc=$?; stop_host; [ -n "$DATA" ] && rm -rf "$DATA"; run_dir_finish "$rc"; }
-trap cleanup EXIT
-
-start_host() {
-  stop_host
-  [ -n "$DATA" ] && rm -rf "$DATA"
-  DATA="$(mktemp -d "${TMPDIR:-/tmp}/restact-cas.XXXXXX")"
-  env RESTACT_DATA_DIR="$DATA" RESTACT_JS_RUNNER_WASM="$JS_RUNNER" "$@" ./target/debug/restactd >"$LOG" 2>&1 &
-  HOST=$!
-  for _ in $(seq 1 3000); do curl -sf "$B/healthz" >/dev/null 2>&1 && break; sleep 0.1; done
-  curl -sf "$B/healthz" >/dev/null 2>&1 || { bad "host failed to start (see $LOG)"; return 1; }
+nbody() { local d="$1" w="$2"; shift 2; local g; g="$(curl -gs "$@")"; case "$g" in *"$w"*) bad "$d — '$w' unexpectedly present in '$g'";; *) ok "$d";; esac; }
+exact() { local d="$1" w="$2"; shift 2; local g; g="$(curl -gs "$@")"; [ "$g" = "$w" ] && ok "$d" || bad "$d — wanted '$w', got '$g'"; }
+jf() { python3 -c 'import sys,json; print(json.load(sys.stdin).get(sys.argv[1], ""))' "$1"; }
+is_pw() { [[ "$2" =~ ^[A-Za-z0-9_-]{43}$ ]] && ok "$1" || bad "$1 — '$2' is not a pairwise identifier"; }
+same_val() { [ "$2" = "$3" ] && ok "$1" || bad "$1 — '$2' vs '$3'"; }
+differ_val() { [ "$2" != "$3" ] && ok "$1" || bad "$1 — both are '$2'"; }
+want_sub() { case "$3" in *"$2"*) ok "$1";; *) bad "$1 - wanted *$2*, got '$3'";; esac; }
+etag_of() { curl -gs -o /dev/null -D - "$@" | tr -d '\r' | awk 'tolower($1)=="etag:"{print $2}'; }
+# refused <desc> <name> curl-args: 400 invalid-input whose detail and errors[0] name the query parameter.
+refused() {
+  local d="$1" w="$2"; shift 2; local g c; g="$(curl -gs -w '\n%{http_code}' "$@")"; c="${g##*$'\n'}"; g="${g%$'\n'*}"
+  if [ "$c" = 400 ] && printf '%s' "$g" | jq -e --arg n "$w" --arg q "'" '.restact_code == "invalid-input" and .errors[0].source.parameter == $n and (.detail | contains($q + $n + $q))' >/dev/null 2>&1
+  then ok "$d (400 names $w)"; else bad "$d — wanted 400 naming '$w', got $c $g"; fi
 }
 
-# ETag of an object's current representation (weak, quoted).
-etag_of() { curl -gs -o /dev/null -D - "$B/v1/$1" | awk 'tolower($1)=="etag:"{print $2}' | tr -d '\r'; }
+stop_host() { [ -n "$HOST" ] && { kill "$HOST" 2>/dev/null; wait "$HOST" 2>/dev/null; }; HOST=; }
+cleanup()   { local rc=$?; stop_host; test_host_kill_port; [ -n "$DATA" ] && rm -rf "$DATA"; [ -n "$BLOB" ] && rm -f "$BLOB"; run_dir_finish "$rc"; }
+trap cleanup EXIT
 
-# A single-shot CAS verb: input {exp: string|null, val: string} → setAtIf on
-# cas/slot; throws `precondition-failed` (→ 412) on a stale `exp`.
+# launch_host [KEY=VAL...]: start host on current $DATA.
+launch_host() {
+  stop_host
+  env RESTACT_DATA_DIR="$DATA" RESTACT_JS_RUNNER_WASM="$JS_RUNNER" RESTACT_PY_RUNNER_WASM="$PY_RUNNER" "$@" ./target/debug/restactd >"$LOG" 2>&1 &
+  HOST=$!
+  for _ in $(seq 1 3000); do
+    curl -sf "$B/healthz" >/dev/null 2>&1 && return 0
+    kill -0 "$HOST" 2>/dev/null || break   # a refused boot fails now, not after the full window
+    sleep 0.1
+  done
+  bad "host failed to start (see $LOG)"; stop_host; return 1
+}
+# start_host [KEY=VAL...]: fresh data dir + launch.
+start_host() {
+  HOST_ENV=("$@")
+  stop_host
+  curl -sf "$B/healthz" >/dev/null 2>&1 && { bad "something already answers on $B; refusing to reuse it"; return 1; }
+  [ -n "$DATA" ] && rm -rf "$DATA"
+  DATA="$(mktemp -d "${TMPDIR:-/tmp}/restact-cas.XXXXXX")"
+  launch_host "$@"
+}
+
+# restart_host: the same host configuration over the same data directory, so a restart cell owns its restart.
+restart_host() { launch_host "${HOST_ENV[@]}"; }
+
+mint() { RESTACT_JWT_SECRET="$SECRET" ./target/debug/restactd token mint --sub "$1"; }
+
+# ---- Prerequisites ------------------------------------------------------------------------------
+say "Build host"
+cargo build -p restactd >/dev/null 2>&1 || { echo "host build failed"; exit 2; }
+HAVE_JS=0; [ -f "$JS_RUNNER" ] && HAVE_JS=1
+HAVE_PY=0; [ -f "$PY_RUNNER" ] && HAVE_PY=1
+if [ "$HAVE_JS" = 0 ] && [ "${RESTACT_REQUIRE_JS:-0}" = 1 ]; then echo "FAIL: JS runner missing ($JS_RUNNER) and RESTACT_REQUIRE_JS=1" >&2; exit 2; fi
+if [ "$HAVE_PY" = 0 ] && [ "${RESTACT_REQUIRE_PY:-0}" = 1 ]; then echo "FAIL: Python runner missing ($PY_RUNNER) and RESTACT_REQUIRE_PY=1" >&2; exit 2; fi
+
+# ---- Group 1: CAS (ADR-0061) + Self-path (ADR-0080) on open conditional host --------------------
 CAS_SWAP='function invoke(i){ var p=JSON.parse(i); obj.setAtIf("cas/slot","v",String(p.val), p.exp===null?undefined:String(p.exp)); return "ok"; }'
-# A bounded retry-loop appender: append input to the JSON array at cas/list.items,
-# re-reading + CAS-ing on each 412 — the lost-update-free collection pattern.
 CAS_APPEND='function invoke(i){ for(var k=0;k<50;k++){ var prev=obj.getAt("cas/list","items"); var list=JSON.parse(prev||"[]"); list.push(String(i)); try{ obj.setAtIf("cas/list","items",JSON.stringify(list),prev); return "len:"+list.length; }catch(e){ if(String(e&&e.message).indexOf("\u0001precondition-failed\u0001")<0) throw e; } } throw new Error("retry exhausted"); }'
-# The same bounded retry-loop appender against dedicated objects, for the
-# CONCURRENT legs below: `cas/conc` (lost-update + 5xx assertions) and `pol/conc`
-# (which carries a restrictive `$policy` the storm must not disturb).
 CAS_CONC='function invoke(i){ for(var k=0;k<50;k++){ var prev=obj.getAt("cas/conc","items"); var list=JSON.parse(prev||"[]"); list.push(String(i)); try{ obj.setAtIf("cas/conc","items",JSON.stringify(list),prev); return "len:"+list.length; }catch(e){ if(String(e&&e.message).indexOf("\u0001precondition-failed\u0001")<0) throw e; } } throw new Error("retry exhausted"); }'
 POL_CONC='function invoke(i){ for(var k=0;k<50;k++){ var prev=obj.getAt("pol/conc","items"); var list=JSON.parse(prev||"[]"); list.push(String(i)); try{ obj.setAtIf("pol/conc","items",JSON.stringify(list),prev); return "len:"+list.length; }catch(e){ if(String(e&&e.message).indexOf("\u0001precondition-failed\u0001")<0) throw e; } } throw new Error("retry exhausted"); }'
 
-# Fire $2 concurrent POSTs of distinct bodies (`<tag>1`..`<tag>N`) at route $1 and
-# echo the resulting HTTP status codes, space-separated.
+WHERE='function invoke(i){ return JSON.stringify({p: obj.path()}); }'
+ADDR='function invoke(i){ var me=obj.path();
+  var kids=obj.query({prefix: me + "/", limit: 50}).objects.map(function(o){return o.path;});
+  return JSON.stringify({me: me, title: obj.getAt(me,"title"), kids: kids}); }'
+STAMP='function invoke(i){ obj.setAt("witness/"+i, "saw", obj.path()); return "ok"; }'
+INNER='function invoke(i){ return JSON.stringify({p: obj.path()}); }'
+OUTER='function invoke(i){ return JSON.stringify({outer: obj.path(), inner: JSON.parse(compose("inner/i9:report","")).p}); }'
+HOOK='function invoke(i){ obj.setAt("hookwitness", "saw", obj.path()); return "ok"; }'
+
 concurrent_posts() {
   local route="$1" n="$2" tag="$3" i pids="" pid out
   out="$RUN_DIR/cas-conc.$$"
   rm -f "$out".*
   for i in $(seq 1 "$n"); do
-    curl -gs -o /dev/null -w '%{http_code}' -X POST --data "$tag$i" "$B/v1/$route" >"$out.$i" &
+    curl -gs -o /dev/null -w '%{http_code}' -X POST --data "$tag$i" "$B/act/$route" >"$out.$i" &
     pids="$pids $!"
   done
   for pid in $pids; do wait "$pid"; done
@@ -94,75 +141,240 @@ concurrent_posts() {
   rm -f "$out".*
 }
 
-matrix() {
+# get and get-at answer from the object as the call's own earlier writes leave it.
+RYW_HOLDER='function invoke(i){ var a=obj.get("p"); obj.setAt("ryw/h","p","v2"); return a+"|"+obj.get("p")+"|"+obj.getAt(obj.path(),"p"); }'
+RYW_SWAP='function invoke(i){ var me=obj.path(); obj.setAtIf(me,"p","v2","v1"); var g=obj.get("p"), at=obj.getAt(me,"p"); obj.set("p",g+"x"); return g+"|"+at; }'
+
+# ryw_holder P: the bound child inherits p, and the call writes it on the holder.
+ryw_holder() {
   local p="$1"
+  code "[$p] seed ryw/h" 201 -X PUT -H "$JA" --data '{"p":"v1"}' "$B/act/ryw/h"
+  code "[$p] seed ryw/h/c" 201 -X PUT -H "$JA" --data '{"own":"c"}' "$B/act/ryw/h/c"
+  code "[$p] deploy ryw/h/c:run" 201 -X POST -H 'Content-Type: text/javascript' --data-binary "$RYW_HOLDER" "$B/act/modules?verb=ryw/h/c:run&kind=action&lang=text/javascript&$WALL"
+  code "[$p] declare ryw/h/c:run props" 204 -X PUT -H "$JA" --data '{"dataProperties":[{"name":"p","inherit":true}]}' "$B/act/ryw/h/c:run/props"
+  exact "[$p] get and get-at see the call's set-at of the holder" 'v1|v2|v2' -X POST --data go "$B/act/ryw/h/c:run"
+  body "[$p] the holder write is stored" '"p":"v2"' "$B/act/ryw/h"
+}
 
-  say "[$p] data-plane atomic If-Match"
-  code "[$p] initial PUT box/1"            201 -X PUT -H 'Content-Type: application/json' --data '{"v":"1"}' "$B/v1/box/1"
-  local et; et="$(etag_of box/1)"
+# parsed_body FILE NAME COUNT: a JSON object whose member NAME is COUNT small records.
+parsed_body() { python3 -c 'import json,sys; json.dump({sys.argv[2]: [{"x":1,"y":2}] * int(sys.argv[3])}, open(sys.argv[1], "w"), separators=(",", ":"))' "$1" "$2" "$3"; }
+# restactd#2360: an object's parsed size is capped at write, on the data plane and from a verb.
+parsed_cap_matrix() {
+  local p="$1" d="$RUN_DIR/pc.$$" op
+  local PCJ='function invoke(i){ var v=Array.from({length:Number(i.split(" ")[1])},function(){return {x:1,y:2};}), op=i.split(" ")[0], me=obj.path();
+    if(op==="set") obj.set("k",v); else if(op==="setat") obj.setAt("pc/other","k",v); else obj.setAtIf("pc/cas"+v.length,"k",v,null); return "ok"; }'
+  say "[$p] parsed-size cap"
+  parsed_body "$d.under" k 18000; parsed_body "$d.over" k 50000; parsed_body "$d.a" a 22000; parsed_body "$d.b" b 22000
+  code "[$p] a PUT under the parsed-size cap is stored" 201 -X PUT -H "$JA" --data-binary "@$d.under" "$B/act/pcd/under"
+  body "[$p] a PUT over it is object-too-large" '"restact_code":"object-too-large"' -X PUT -H "$JA" --data-binary "@$d.over" "$B/act/pcd/over"
+  code "[$p] a PUT over it is 413" 413 -X PUT -H "$JA" --data-binary "@$d.over" "$B/act/pcd/over"
+  code "[$p] and stores nothing" 404 "$B/act/pcd/over"
+  code "[$p] the first half is stored" 201 -X PUT -H "$JA" --data-binary "@$d.a" "$B/act/pcd/merge"
+  code "[$p] a second PUT that would pass the cap is 413" 413 -X PUT -H "$JA" --data-binary "@$d.b" "$B/act/pcd/merge"
+  nbody "[$p] and writes nothing" '"b":' "$B/act/pcd/merge"
+  need_js "[$p] parsed-size cap from a verb" || return 0
+  code "[$p] deploy pc/{id}:wr" 201 -X POST -H 'Content-Type: text/javascript' --data-binary "$PCJ" "$B/act/modules?verb=pc/%7Bid%7D:wr&kind=action&lang=text/javascript&fuel=50000000000&$WALL"
+  # PATCH reaches an object through its accessor verb, so it is held to the cap there.
+  code "[$p] deploy pcd/{id}:set" 201 -X POST -H 'Content-Type: text/javascript' --data-binary 'function invoke(i){ obj.set("b",JSON.parse(i).b); return "ok"; }' "$B/act/modules?verb=pcd/%7Bid%7D:set&kind=action&lang=text/javascript&fuel=50000000000&$WALL"
+  code "[$p] a PATCH that would pass the cap is 413" 413 -X PATCH -H "$JA" --data-binary "@$d.b" "$B/act/pcd/merge"
+  nbody "[$p] and the PATCH wrote nothing" '"b":' "$B/act/pcd/merge"
+  for op in set setat cas; do
+    code "[$p] verb $op under the cap" 200 -X POST --data "$op 18000" "$B/act/pc/$op:wr"
+    code "[$p] verb $op over the cap is 413" 413 -X POST --data "$op 50000" "$B/act/pc/$op-over:wr"
+  done
+  code "[$p] a refused bound set stored nothing" 404 "$B/act/pc/set-over"
+  rm -f "$d".*
+}
+
+# cap_answer BASE PATH-SUFFIX CURL-ARGS...: status, headers but Date, and body, the object path written {p}.
+cap_answer() {
+  local path="$1"; shift
+  curl -gs -D - -H 'Expect:' "$@" "$B/$path" | tr -d '\r' | grep -iv '^date:' | sed "s|${path#act/}|{p}|g"
+}
+# restactd#2414: a write over an object cap answers a caller who may not read the object as at an absent path.
+hidden_cap_matrix() {
+  local p="hc-$1" d="$RUN_DIR/hc.$$" AH BH cap free got
+  AH="Authorization: Bearer $(mint alice)"; BH="Authorization: Bearer $(mint bob)"
+  say "[$p] a write over a cap at a hidden object"
+  parsed_body "$d.parsed" k 50000
+  python3 -c 'import json,sys; json.dump({"k": "x" * (1<<20)}, open(sys.argv[1], "w"))' "$d.bytes"
+  python3 -c 'import json,sys; json.dump({"p%d" % i: 1 for i in range(1024)}, open(sys.argv[1], "w"))' "$d.props"
+  for cap in parsed bytes props; do
+    code "[$p] seed a hidden object ($cap)" 201 -X PUT -H "$AH" -H "$JA" -d '{"a":"1","$policy":{"read":["owner"],"write":["owner"],"delete":["owner"]}}' "$B/act/$p/h-$cap"
+    code "[$p] control: bob cannot read it ($cap)" 404 -H "$BH" "$B/act/$p/h-$cap"
+    free="$(cap_answer "act/$p/a-$cap" -X PUT -H "$BH" -H "$JA" --data-binary "@$d.$cap")"
+    want_sub "[$p] the absent path is object-too-large ($cap)" '"restact_code":"object-too-large"' "$free"
+    got="$(cap_answer "act/$p/h-$cap" -X PUT -H "$BH" -H "$JA" --data-binary "@$d.$cap")"
+    same_val "[$p] the hidden object answers as the absent path ($cap)" "$free" "$got"
+    body "[$p] the hidden object is unchanged ($cap)" '{"a":"1"' -H "$AH" "$B/act/$p/h-$cap"
+  done
+  rm -f "$d".*
+  need_js "[$p] a verb's write over a cap at a hidden object" || return 0
+  code "[$p] deploy the writer" 201 -X POST -H "$AH" -H 'Content-Type: text/javascript' --data-binary 'function invoke(i){ obj.setAt(i,"k",Array.from({length:50000},function(){return {x:1,y:2};})); return "ok"; }' "$B/act/modules?verb=$p-w/%7Bid%7D:wr&kind=action&exec=public&lang=text/javascript&fuel=50000000000&$WALL"
+  free="$(cap_answer "act/$p-w/1:wr" -X POST -H "$BH" -H 'Content-Type: text/plain' --data-binary "$p/a-verb")"
+  want_sub "[$p] set-at at an absent path is object-too-large" '"restact_code":"object-too-large"' "$free"
+  code "[$p] seed a hidden object (verb)" 201 -X PUT -H "$AH" -H "$JA" -d '{"a":"1","$policy":{"read":["owner"],"write":["owner"],"delete":["owner"]}}' "$B/act/$p/h-verb"
+  got="$(cap_answer "act/$p-w/1:wr" -X POST -H "$BH" -H 'Content-Type: text/plain' --data-binary "$p/h-verb")"
+  same_val "[$p] set-at at a hidden object answers as at an absent path" "$free" "$got"
+  nbody "[$p] set-at wrote nothing" '"k":' -H "$AH" "$B/act/$p/h-verb"
+  code "[$p] deploy the bound writer" 201 -X POST -H "$AH" -H 'Content-Type: text/javascript' --data-binary 'function invoke(i){ obj.set("k",Array.from({length:50000},function(){return {x:1,y:2};})); return "ok"; }' "$B/act/modules?verb=$p-b/%7Bid%7D:set&kind=action&exec=public&lang=text/javascript&fuel=50000000000&$WALL"
+  local how method type suffix
+  for how in set PATCH; do
+    if [ "$how" = set ]; then method=POST; type='Content-Type: text/plain'; suffix=':set'
+    else method=PATCH; type='Content-Type: application/merge-patch+json'; suffix=''; fi
+    free="$(cap_answer "act/$p-b/a-$how$suffix" -X "$method" -H "$BH" -H "$type" --data-binary '{}' | sed "s|$p-b/a-$how|{p}|g")"
+    want_sub "[$p] bound $how at an absent path is object-too-large" '"restact_code":"object-too-large"' "$free"
+    code "[$p] seed a hidden object (bound $how)" 201 -X PUT -H "$AH" -H "$JA" -d '{"a":"1","$policy":{"read":["owner"],"write":["owner"],"delete":["owner"]}}' "$B/act/$p-b/h-$how"
+    got="$(cap_answer "act/$p-b/h-$how$suffix" -X "$method" -H "$BH" -H "$type" --data-binary '{}' | sed "s|$p-b/h-$how|{p}|g")"
+    same_val "[$p] bound $how at a hidden object answers as at an absent path" "$free" "$got"
+    nbody "[$p] bound $how wrote nothing" '"k":' -H "$AH" "$B/act/$p-b/h-$how"
+  done
+}
+
+# A verb's refused creation answers alike at an absent and a hidden object, wherever the verb runs.
+# The ancestor guard is on under policy inheritance.
+hidden_refusal_matrix() {
+  local p="hr-$1" AH BH why want free got
+  AH="Authorization: Bearer $(mint alice)"; BH="Authorization: Bearer $(mint bob)"
+  need_js "[$p] a verb's refused creation at a hidden object" || return 0
+  code "[$p] deploy the writer" 201 -X POST -H "$AH" -H 'Content-Type: text/javascript' --data-binary 'function invoke(i){ var a=i.split(" "); obj.setAt(a[1],"k",a[0]==="size"?Array.from({length:50000},function(){return {x:1,y:2};}):"v"); return "ok"; }' "$B/act/modules?verb=$p-w/%7Bid%7D:wr&kind=action&exec=public&lang=text/javascript&fuel=50000000000&$WALL"
+  for why in size claim; do
+    case "$why" in size) want=object-too-large ;; claim) want=ancestor-claim ;; esac
+    code "[$p] seed a hidden object ($why)" 201 -X PUT -H "$AH" -H "$JA" -d '{"a":"1","$policy":{"read":["owner"],"write":["owner"],"delete":["owner"]}}' "$B/act/$p/h-$why"
+    if [ "$why" = claim ]; then
+      code "[$p] seed an object below the absent path" 201 -X PUT -H "$AH" -H "$JA" -d '{"a":"1"}' "$B/act/$p/a-$why/c"
+      code "[$p] seed an object below the hidden one" 201 -X PUT -H "$AH" -H "$JA" -d '{"a":"1"}' "$B/act/$p/h-$why/c"
+    fi
+    free="$(cap_answer "act/$p-w/1:wr" -X POST -H "$BH" -H 'Content-Type: text/plain' --data-binary "$why $p/a-$why" | sed "s|$p/a-$why|{p}|g")"
+    want_sub "[$p] the absent path is $want" "\"restact_code\":\"$want\"" "$free"
+    got="$(cap_answer "act/$p-w/1:wr" -X POST -H "$BH" -H 'Content-Type: text/plain' --data-binary "$why $p/h-$why" | sed "s|$p/h-$why|{p}|g")"
+    same_val "[$p] a hidden object answers as an absent path ($why)" "$free" "$got"
+    nbody "[$p] the refused write stored nothing ($why)" '"k":' -H "$AH" "$B/act/$p/h-$why"
+  done
+}
+
+# At the object limit a bound write answers a caller who may not read the object as at an absent path, and
+# a write over a size cap is that refusal first. A seeder holds one object, the limit being per owner.
+count_cap_matrix() {
+  local p="cc-$1" d="$RUN_DIR/cc.$$" how n=0 long sub BH CH SH free got seed base
+  shift
+  start_host RESTACT_OBJECT_BINDING=implicit RESTACT_JWT_SECRET="$SECRET" RESTACT_QUOTA_OBJECTS=3 "$@" || return 1
+  say "[$p] bound writes at the object limit"
+  need_probe "[$p]" || return 0
+  long="$(printf 'x%.0s' $(seq 1 200))"; sub="bob-$long"
+  BH="Authorization: Bearer $(RESTACT_JWT_SECRET="$SECRET" ./target/debug/restactd token mint --sub "$sub" --scope identity:disclose)"
+  code "[$p] deploy the probe" 201 -X POST -H "Authorization: Bearer $(mint alice)" -H 'Content-Type: application/wasm' --data-binary @"$OBJ_PROBE" "$B/act/modules?verb=$p/%7Bid%7D:run&kind=action&exec=public&object=allow&$WALL"
+  code "[$p] declare sec, written by the owner" 204 -X PUT -H "Authorization: Bearer $(mint alice)" -H "$JA" -d '{"dataProperties":[{"name":"sec","acl":{"read":["owner"],"write":["owner"]}}]}' "$B/act/$p/%7Bid%7D:run/props"
+  base="$p"; CH="$BH"
+  # count_cap_cell WANT HOW WHAT OPEN: the write $d.HOW, called by $CH, at an absent and a hidden object below $base.
+  count_cap_cell() {
+    local want="$1" how="$2" what="$3" write="$4" kept="${5:-k}" a h
+    n=$((n+1)); a="$base/a-$n"; h="$base/h-$n"
+    SH="Authorization: Bearer $(mint "seed$n")"
+    seed="{\"a\":\"1\",\"\$policy\":{\"read\":[\"owner\"],\"write\":[\"$write\"],\"delete\":[\"owner\"]}}"
+    code "[$p] seed a hidden object ($what)" 201 -X PUT -H "$SH" -H "$JA" -d "$seed" "$B/act/$h"
+    code "[$p] control: bob cannot read it ($what)" 404 -H "$BH" "$B/act/$h"
+    sed "s|@P@|$a|g" "$d.$how" >"$d.a"; sed "s|@P@|$h|g" "$d.$how" >"$d.h"
+    free="$(cap_answer "act/$a:run" -X POST -H "$CH" -H 'Content-Type: text/plain' --data-binary "@$d.a" | sed "s|$a|{p}|g")"
+    case "$kept" in k) want_sub "[$p] the absent path is $want ($what)" "\"restact_code\":\"$want\"" "$free" ;;
+      *) want_sub "[$p] the absent path is $want ($what)" "ERR:$want:" "$free" ;; esac
+    got="$(cap_answer "act/$h:run" -X POST -H "$CH" -H 'Content-Type: text/plain' --data-binary "@$d.h" | sed "s|$h|{p}|g")"
+    same_val "[$p] the hidden object answers as the absent path ($what)" "$free" "$got"
+    nbody "[$p] the refused write leaves no $kept at the hidden object ($what)" "\"$kept\":" -H "$SH" "$B/act/$h"
+    if [ "$kept" = k ]; then code "[$p] nothing is stored at the absent path ($what)" 404 -H "$BH" "$B/act/$a"
+    else nbody "[$p] nor at the absent path ($what)" "\"$kept\":" -H "$BH" "$B/act/$a"; fi
+  }
+  # The object cap is 1 MiB; with its 204-byte owner, k alone fits and k with the subject in sec does not.
+  python3 - "$d" "$((1048576 - ${#sub} - 100))" <<'PY'
+import sys
+d, k = sys.argv[1], "x" * int(sys.argv[2])
+big = "x" * (1 << 20)
+for how, text in {
+    "set": "set k " + big,
+    "setat": "setat @P@ k " + big,
+    "setsubject": "multi\nset k %s\nsetsubject sec" % k,
+}.items():
+    open("%s.%s" % (d, how), "w").write(text)
+PY
+  count_cap_cell object-too-large set "oversized set" owner
+  count_cap_cell object-too-large setat "oversized set-at on the bound object" owner
+  # The probe's multi reports a refused write in its answer and commits the rest: k, so bob then holds one.
+  count_cap_cell object-too-large setsubject "oversized set-subject" public sec
+  for how in 1 2; do
+    code "[$p] bob fills the limit ($how)" 201 -X PUT -H "$BH" -H "$JA" -d '{"a":"1"}' "$B/act/$p-fill/$how"
+  done
+  printf 'set k v' >"$d.set"; printf 'setat @P@ k v' >"$d.setat"; printf 'setsubject k' >"$d.setsubject"
+  count_cap_cell quota set "set at the limit" owner
+  count_cap_cell quota setat "set-at on the bound object at the limit" owner
+  count_cap_cell quota setsubject "set-subject at the limit" owner
+  # The verb runs as bob, its owner, for a caller who holds nothing: bob's limit answers.
+  base="$p-own"; CH="Authorization: Bearer $(mint carol)"
+  code "[$p] bob deploys a runs_as=owner probe" 201 -X POST -H "$BH" -H 'Content-Type: application/wasm' --data-binary @"$OBJ_PROBE" "$B/act/modules?verb=$base/%7Bid%7D:run&kind=action&exec=public&object=allow&runs_as=owner&$WALL"
+  count_cap_cell quota set "a runs_as=owner set at the owner's limit" owner
+  rm -f "$d".*
+}
+
+cas_and_self_path_matrix() {
+  local p="$1"
+  parsed_cap_matrix "$p"
+
+  say "[$p] data-plane atomic If-Match + ADR-0148 ETag"
+  code "[$p] initial PUT box/1"            201 -X PUT -H "$JA" --data '{"v":"1"}' "$B/act/box/1"
+  local et; et="$(etag_of "$B/act/box/1")"
   [ -n "$et" ] && ok "[$p] object carries an ETag ($et)" || bad "[$p] no ETag on object"
-  code "[$p] matching If-Match commits"    204 -X PUT -H 'Content-Type: application/json' -H "If-Match: $et" --data '{"v":"2"}' "$B/v1/box/1"
-  code "[$p] stale If-Match → 412"         412 -X PUT -H 'Content-Type: application/json' -H "If-Match: $et" --data '{"v":"3"}' "$B/v1/box/1"
-  body "[$p] refused write left state"     '"v":"2"' "$B/v1/box/1"
-  code "[$p] If-Match:* on existing → 204" 204 -X PUT -H 'Content-Type: application/json' -H 'If-Match: *' --data '{"v":"4"}' "$B/v1/box/1"
-  code "[$p] If-Match:* on absent → 412"   412 -X PUT -H 'Content-Type: application/json' -H 'If-Match: *' --data '{"v":"x"}' "$B/v1/absent/1"
-  code "[$p] conditional DELETE stale → 412" 412 -X DELETE -H 'If-Match: "deadbeef"' "$B/v1/box/1"
-  local et2; et2="$(etag_of box/1)"
-  code "[$p] conditional DELETE match → 204" 204 -X DELETE -H "If-Match: $et2" "$B/v1/box/1"
+  code "[$p] matching If-Match commits"    204 -X PUT -H "$JA" -H "If-Match: $et" --data '{"v":"2"}' "$B/act/box/1"
+  code "[$p] stale If-Match → 412"         412 -X PUT -H "$JA" -H "If-Match: $et" --data '{"v":"3"}' "$B/act/box/1"
+  body "[$p] refused write left state"     '"v":"2"' "$B/act/box/1"
+  code "[$p] If-Match:* on existing → 204" 204 -X PUT -H "$JA" -H 'If-Match: *' --data '{"v":"4"}' "$B/act/box/1"
+  code "[$p] If-Match:* on absent → 412"   412 -X PUT -H "$JA" -H 'If-Match: *' --data '{"v":"x"}' "$B/act/absent/1"
+  code "[$p] conditional DELETE stale → 412" 412 -X DELETE -H 'If-Match: "deadbeef"' "$B/act/box/1"
+  local et2; et2="$(etag_of "$B/act/box/1")"
+  code "[$p] conditional DELETE match → 204" 204 -X DELETE -H "If-Match: $et2" "$B/act/box/1"
 
-  # ── ADR-0148 (restact#252): the object ETag covers the object's own $policy ──
-  say "[$p] ADR-0148: a \$policy write changes the ETag; a stale tag is refused and writes nothing"
   local PA='{"read":["public"],"write":["owner"],"delete":["owner"]}' PB='{"read":["public"],"write":["owner","sub:bob"],"delete":["owner"]}'
   local t0 t1 t2 b0 b1 hd g
-  code "[$p] seed pe/1" 201 -X PUT -H 'Content-Type: application/json' --data '{"a":"1"}' "$B/v1/pe/1"
-  t0="$(etag_of pe/1)"; b0="$(curl -gs "$B/v1/pe/1")"
-  code "[$p] \$policy-only PUT" 204 -X PUT -H 'Content-Type: application/json' --data '{"$policy":'"$PA"'}' "$B/v1/pe/1"
-  t1="$(etag_of pe/1)"; b1="$(curl -gs "$B/v1/pe/1")"
+  code "[$p] seed pe/1" 201 -X PUT -H "$JA" --data '{"a":"1"}' "$B/act/pe/1"
+  t0="$(etag_of "$B/act/pe/1")"; b0="$(curl -gs "$B/act/pe/1")"
+  code "[$p] \$policy-only PUT" 204 -X PUT -H "$JA" --data '{"$policy":'"$PA"'}' "$B/act/pe/1"
+  t1="$(etag_of "$B/act/pe/1")"; b1="$(curl -gs "$B/act/pe/1")"
   [ "$b0" = "$b1" ] && ok "[$p] the body is byte-identical after a \$policy write" || bad "[$p] body changed ($b0 vs $b1)"
-  [ -n "$t0" ] && [ -n "$t1" ] && [ "$t0" != "$t1" ] && ok "[$p] ADR-0148: a \$policy write changed the ETag" || bad "[$p] ADR-0148: ETag unchanged by a \$policy write ($t0 -> $t1)"
-  code "[$p] ADR-0148: member PUT with the pre-policy tag -> 412" 412 -X PUT -H 'Content-Type: application/json' -H "If-Match: $t0" --data '{"a":"2"}' "$B/v1/pe/1"
-  body "[$p] the refused member write left a" '"a":"1"' "$B/v1/pe/1"
-  code "[$p] ADR-0148: \$policy PUT with the pre-policy tag -> 412" 412 -X PUT -H 'Content-Type: application/json' -H "If-Match: $t0" --data '{"$policy":'"$PB"'}' "$B/v1/pe/1"
-  g="$(curl -gs "$B/v1/pe/1?meta=policy&raw=1")"
-  case "$g" in *sub:bob*) bad "[$p] ADR-0148: the refused \$policy write was applied ($g)";; *'"write"'*) ok "[$p] the refused \$policy write left the policy";; *) bad "[$p] could not read the raw policy ($g)";; esac
-  code "[$p] ADR-0148: DELETE with the pre-policy tag -> 412" 412 -X DELETE -H "If-Match: $t0" "$B/v1/pe/1"
-  code "[$p] the refused DELETE left the object" 200 "$B/v1/pe/1"
-  code "[$p] member PUT with the current tag -> 204" 204 -X PUT -H 'Content-Type: application/json' -H "If-Match: $t1" --data '{"a":"2"}' "$B/v1/pe/1"
-  # D7: GET the object (keep its tag), GET ?meta=policy&raw=1, then PUT $policy with If-Match.
-  t2="$(etag_of pe/1)"
-  hd="$(curl -gs -o /dev/null -D - "$B/v1/pe/1?meta=policy&raw=1" | tr -d '\r')"
+  [ -n "$t0" ] && [ -n "$t1" ] && [ "$t0" != "$t1" ] && ok "[$p] ADR-0148: a \$policy write changed the ETag" || bad "[$p] ADR-0148: ETag unchanged ($t0 -> $t1)"
+  code "[$p] ADR-0148: member PUT with the pre-policy tag -> 412" 412 -X PUT -H "$JA" -H "If-Match: $t0" --data '{"a":"2"}' "$B/act/pe/1"
+  body "[$p] the refused member write left a" '"a":"1"' "$B/act/pe/1"
+  code "[$p] ADR-0148: \$policy PUT with the pre-policy tag -> 412" 412 -X PUT -H "$JA" -H "If-Match: $t0" --data '{"$policy":'"$PB"'}' "$B/act/pe/1"
+  g="$(curl -gs "$B/act/pe/1?meta=policy&raw=1")"
+  case "$g" in *sub:bob*) bad "[$p] ADR-0148: the refused \$policy write was applied ($g)";; *'"write"'*) ok "[$p] the refused \$policy write left the policy";; *) bad "[$p] could not read raw policy ($g)";; esac
+  code "[$p] ADR-0148: DELETE with the pre-policy tag -> 412" 412 -X DELETE -H "If-Match: $t0" "$B/act/pe/1"
+  code "[$p] the refused DELETE left the object" 200 "$B/act/pe/1"
+  code "[$p] member PUT with the current tag -> 204" 204 -X PUT -H "$JA" -H "If-Match: $t1" --data '{"a":"2"}' "$B/act/pe/1"
+  t2="$(etag_of "$B/act/pe/1")"
+  hd="$(curl -gs -o /dev/null -D - "$B/act/pe/1?meta=policy&raw=1" | tr -d '\r')"
   case "$hd" in *HTTP*' 200'*) ok "[$p] ?meta=policy&raw=1 answers 200";; *) bad "[$p] ?meta=policy&raw=1 did not answer 200 ($hd)";; esac
   case "$(printf '%s' "$hd" | tr 'A-Z' 'a-z')" in *$'\netag:'*) bad "[$p] ADR-0148: ?meta=policy carries an ETag";; *) ok "[$p] ?meta=policy carries no ETag";; esac
-  code "[$p] ADR-0148: the safe sequence's \$policy PUT with If-Match -> 204" 204 -X PUT -H 'Content-Type: application/json' -H "If-Match: $t2" --data '{"$policy":'"$PB"'}' "$B/v1/pe/1"
-  code "[$p] ADR-0148: the same tag is stale after that \$policy write -> 412" 412 -X PUT -H 'Content-Type: application/json' -H "If-Match: $t2" --data '{"$policy":'"$PA"'}' "$B/v1/pe/1"
+  code "[$p] ADR-0148: the safe sequence's \$policy PUT with If-Match -> 204" 204 -X PUT -H "$JA" -H "If-Match: $t2" --data '{"$policy":'"$PB"'}' "$B/act/pe/1"
+  code "[$p] ADR-0148: the same tag is stale after that \$policy write -> 412" 412 -X PUT -H "$JA" -H "If-Match: $t2" --data '{"$policy":'"$PA"'}' "$B/act/pe/1"
 
-  say "[$p] two writers racing one ETag resolve to exactly one 204 + one 412"
-  code "[$p] seed race/1" 201 -X PUT -H 'Content-Type: application/json' --data '{"v":"0"}' "$B/v1/race/1"
-  local ret; ret="$(etag_of race/1)"
-  local c1 c2 f1 f2
+  say "[$p] racing conditional writers + If-None-Match:* + DELETE/GET preconditions"
+  code "[$p] seed race/1" 201 -X PUT -H "$JA" --data '{"v":"0"}' "$B/act/race/1"
+  local ret c1 c2 f1 f2 pid1 pid2 pair
+  ret="$(etag_of "$B/act/race/1")"
   f1="$RUN_DIR/cas-race1.$$"; f2="$RUN_DIR/cas-race2.$$"
-  curl -gs -o /dev/null -w '%{http_code}' -X PUT -H 'Content-Type: application/json' -H "If-Match: $ret" --data '{"v":"A"}' "$B/v1/race/1" >"$f1" &
-  local pid1=$!
-  curl -gs -o /dev/null -w '%{http_code}' -X PUT -H 'Content-Type: application/json' -H "If-Match: $ret" --data '{"v":"B"}' "$B/v1/race/1" >"$f2" &
-  local pid2=$!
+  curl -gs -o /dev/null -w '%{http_code}' -X PUT -H "$JA" -H "If-Match: $ret" --data '{"v":"A"}' "$B/act/race/1" >"$f1" & pid1=$!
+  curl -gs -o /dev/null -w '%{http_code}' -X PUT -H "$JA" -H "If-Match: $ret" --data '{"v":"B"}' "$B/act/race/1" >"$f2" & pid2=$!
   wait "$pid1"; wait "$pid2"
   c1="$(cat "$f1")"; c2="$(cat "$f2")"; rm -f "$f1" "$f2"
-  local pair; pair="$(printf '%s\n%s\n' "$c1" "$c2" | sort | tr '\n' ' ')"
-  case "$pair" in
-    "204 412 ") ok "[$p] exactly one writer won (codes: $c1 $c2)";;
-    *) bad "[$p] racing conditional writers not {204,412} — got $c1 $c2";;
-  esac
+  pair="$(printf '%s\n%s\n' "$c1" "$c2" | sort | tr '\n' ' ')"
+  case "$pair" in "204 412 ") ok "[$p] exactly one writer won (codes: $c1 $c2)";; *) bad "[$p] racing conditional writers not {204,412} — got $c1 $c2";; esac
 
-  say "[$p] If-None-Match: * on object PUT is create-only (restact#182); racing first-creates resolve to one 201 + the rest 412"
-  code "[$p] create-only PUT on absent → 201"   201 -X PUT -H 'Content-Type: application/json' -H 'If-None-Match: *' --data '{"v":"1"}' "$B/v1/co/1"
-  code "[$p] create-only PUT on existing → 412" 412 -X PUT -H 'Content-Type: application/json' -H 'If-None-Match: *' --data '{"v":"2"}' "$B/v1/co/1"
-  body "[$p] refused create-only left state"    '"v":"1"' "$B/v1/co/1"
-  code "[$p] create-only blob PUT on absent → 201"   201 -X PUT -H 'Content-Type: application/octet-stream' -H 'If-None-Match: *' --data-binary 'first' "$B/v1/co/blob"
-  code "[$p] create-only blob PUT on existing → 412" 412 -X PUT -H 'Content-Type: application/octet-stream' -H 'If-None-Match: *' --data-binary 'second' "$B/v1/co/blob"
+  code "[$p] create-only PUT on absent → 201"   201 -X PUT -H "$JA" -H 'If-None-Match: *' --data '{"v":"1"}' "$B/act/co/1"
+  code "[$p] create-only PUT on existing → 412" 412 -X PUT -H "$JA" -H 'If-None-Match: *' --data '{"v":"2"}' "$B/act/co/1"
+  body "[$p] refused create-only left state"    '"v":"1"' "$B/act/co/1"
+  code "[$p] create-only blob PUT on absent → 201"   201 -X PUT -H 'Content-Type: application/octet-stream' -H 'If-None-Match: *' --data-binary 'first' "$B/act/co/blob"
+  code "[$p] create-only blob PUT on existing → 412" 412 -X PUT -H 'Content-Type: application/octet-stream' -H 'If-None-Match: *' --data-binary 'second' "$B/act/co/blob"
   local cn=8 cdir ci cwin=0 cref=0 cc cpids=()
   cdir="$(mktemp -d "${TMPDIR:-/tmp}/cas-co.XXXXXX")"
   for ci in $(seq 1 "$cn"); do
-    curl -gs -o /dev/null -w '%{http_code}' -X PUT -H 'Content-Type: application/json' -H 'If-None-Match: *' --data "{\"w\":\"w$ci\"}" "$B/v1/co/race" >"$cdir/$ci" &
+    curl -gs -o /dev/null -w '%{http_code}' -X PUT -H "$JA" -H 'If-None-Match: *' --data "{\"w\":\"w$ci\"}" "$B/act/co/race" >"$cdir/$ci" &
     cpids+=("$!")
   done
   wait "${cpids[@]}"
@@ -172,126 +384,1536 @@ matrix() {
     && ok "[$p] $cn racing create-only PUTs: one 201, $((cn-1)) × 412" \
     || bad "[$p] racing create-only PUTs not 1×201 + $((cn-1))×412 — got $cwin×201, $cref×412"
 
-  say "[$p] DELETE and GET join the one precondition rule (restact#182)"
-  code "[$p] seed dl/1"                                   201 -X PUT -H 'Content-Type: application/json' --data '{"v":"keep"}' "$B/v1/dl/1"
-  code "[$p] DELETE If-None-Match:* on existing → 412"    412 -X DELETE -H 'If-None-Match: *' "$B/v1/dl/1"
-  body "[$p] the refused DELETE left the object"          '"v":"keep"' "$B/v1/dl/1"
-  code "[$p] seed dl/blob"                                201 -X PUT -H 'Content-Type: application/octet-stream' --data-binary 'bytes' "$B/v1/dl/blob"
-  local bet; bet="$(etag_of dl/blob)"
+  code "[$p] seed dl/1"                                   201 -X PUT -H "$JA" --data '{"v":"keep"}' "$B/act/dl/1"
+  code "[$p] DELETE If-None-Match:* on existing → 412"    412 -X DELETE -H 'If-None-Match: *' "$B/act/dl/1"
+  body "[$p] the refused DELETE left the object"          '"v":"keep"' "$B/act/dl/1"
+  code "[$p] seed dl/blob"                                201 -X PUT -H 'Content-Type: application/octet-stream' --data-binary 'bytes' "$B/act/dl/blob"
+  local bet; bet="$(etag_of "$B/act/dl/blob")"
   [ -n "$bet" ] && ok "[$p] binary value carries an ETag ($bet)" || bad "[$p] no ETag on binary value"
-  code "[$p] DELETE with the binary GET ETag → 204"       204 -X DELETE -H "If-Match: $bet" "$B/v1/dl/blob"
-  code "[$p] GET If-Match on an absent object → 404"      404 -H 'If-Match: "x"' "$B/v1/dl/absent"
-  code "[$p] GET If-None-Match:* on existing → 304"       304 -H 'If-None-Match: *' "$B/v1/dl/1"
+  code "[$p] DELETE with the binary GET ETag → 204"       204 -X DELETE -H "If-Match: $bet" "$B/act/dl/blob"
+  code "[$p] GET If-Match on an absent object → 404"      404 -H 'If-Match: "x"' "$B/act/dl/absent"
+  code "[$p] GET If-None-Match:* on existing → 304"       304 -H 'If-None-Match: *' "$B/act/dl/1"
 
-  say "[$p] verb-tier CAS via obj.setAtIf"
-  code "[$p] deploy cas:swap"   201 -X POST -H 'Content-Type: text/javascript' --data-binary "$CAS_SWAP"   "$B/v1/modules?verb=cas:swap&kind=action&lang=text/javascript&$WALL"
-  code "[$p] deploy cas:append" 201 -X POST -H 'Content-Type: text/javascript' --data-binary "$CAS_APPEND" "$B/v1/modules?verb=cas:append&kind=action&lang=text/javascript&$WALL"
-  # create-if-absent (exp=null), then a matching swap, then a stale swap → 412.
-  body "[$p] CAS create-if-absent"        "ok"  -X POST --data '{"exp":null,"val":"A"}' "$B/v1/cas:swap"
-  body "[$p] cas/slot is A"               '"v":"A"' "$B/v1/cas/slot"
-  body "[$p] CAS matching-value swap"     "ok"  -X POST --data '{"exp":"A","val":"B"}' "$B/v1/cas:swap"
-  code "[$p] CAS stale expected → 412"    412   -X POST --data '{"exp":"A","val":"C"}' "$B/v1/cas:swap"
-  body "[$p] cas/slot still B"            '"v":"B"' "$B/v1/cas/slot"
-  # A second create-if-absent now conflicts (property present) → 412.
-  code "[$p] create-if-absent conflict → 412" 412 -X POST --data '{"exp":null,"val":"Z"}' "$B/v1/cas:swap"
-  # The retry-loop appender: three sequential appends never lose an element.
-  body "[$p] append #1" "len:1" -X POST --data 'x1' "$B/v1/cas:append"
-  body "[$p] append #2" "len:2" -X POST --data 'x2' "$B/v1/cas:append"
-  body "[$p] append #3" "len:3" -X POST --data 'x3' "$B/v1/cas:append"
-  body "[$p] list holds all three" 'x3' "$B/v1/cas/list"
+  if need_js "[$p] verb-tier CAS + self-path"; then
+    say "[$p] read your writes"
+    ryw_holder "$p"
+    code "[$p] seed ryw/own" 201 -X PUT -H "$JA" --data '{"p":"v1"}' "$B/act/ryw/own"
+    code "[$p] deploy ryw/own:run" 201 -X POST -H 'Content-Type: text/javascript' --data-binary "$RYW_SWAP" "$B/act/modules?verb=ryw/own:run&kind=action&lang=text/javascript&$WALL"
+    exact "[$p] get and get-at(self) see the call's own swap" 'v2|v2' -X POST --data go "$B/act/ryw/own:run"
+    body "[$p] a set computed from that get is stored" '"p":"v2x"' "$B/act/ryw/own"
+    say "[$p] verb-tier CAS via obj.setAtIf + concurrency + policy write storm"
+    code "[$p] deploy cas:swap"   201 -X POST -H 'Content-Type: text/javascript' --data-binary "$CAS_SWAP"   "$B/act/modules?verb=cas:swap&kind=action&lang=text/javascript&$WALL"
+    code "[$p] deploy cas:append" 201 -X POST -H 'Content-Type: text/javascript' --data-binary "$CAS_APPEND" "$B/act/modules?verb=cas:append&kind=action&lang=text/javascript&$WALL"
+    body "[$p] CAS create-if-absent"        "ok"  -X POST --data '{"exp":null,"val":"A"}' "$B/act/cas:swap"
+    body "[$p] cas/slot is A"               '"v":"A"' "$B/act/cas/slot"
+    body "[$p] CAS matching-value swap"     "ok"  -X POST --data '{"exp":"A","val":"B"}' "$B/act/cas:swap"
+    code "[$p] CAS stale expected → 412"    412   -X POST --data '{"exp":"A","val":"C"}' "$B/act/cas:swap"
+    body "[$p] cas/slot still B"            '"v":"B"' "$B/act/cas/slot"
+    code "[$p] create-if-absent conflict → 412" 412 -X POST --data '{"exp":null,"val":"Z"}' "$B/act/cas:swap"
+    body "[$p] append #1" "len:1" -X POST --data 'x1' "$B/act/cas:append"
+    body "[$p] append #2" "len:2" -X POST --data 'x2' "$B/act/cas:append"
+    body "[$p] append #3" "len:3" -X POST --data 'x3' "$B/act/cas:append"
+    body "[$p] list holds all three" 'x3' "$B/act/cas/list"
 
-  # ── (6) verb-tier CAS under CONCURRENCY ────────────────────────────────────
-  #
-  # WHY THIS LEG EXISTS, AND WHY THE SUITE PASSED WITHOUT IT. Everything above
-  # that races two writers races them on the DATA PLANE (HTTP PUT + If-Match),
-  # which runs in the PARENT process on both legs — see the `say` line at the
-  # bottom of this file, which is exactly right and is exactly the gap: the
-  # parent's per-key stripe genuinely serializes those writers. `obj.setAtIf` is
-  # not like that. It runs wherever the VERB runs, so under
-  # RESTACT_ISOLATION=process it runs in the WORKER subprocess, on the far side of
-  # a boundary where `InProcessCoordinator`'s stripes are process-local and
-  # therefore void. One cell of the matrix was uncovered — verb-tier CAS,
-  # concurrent, under isolation — and it is where the guarantee is false.
-  say "[$p] verb-tier CAS under CONCURRENCY (obj.setAtIf runs where the VERB runs)"
-  code "[$p] deploy cas:conc" 201 -X POST -H 'Content-Type: text/javascript' --data-binary "$CAS_CONC" "$B/v1/modules?verb=cas:conc&kind=action&lang=text/javascript&$WALL"
-  local n=8 codes bad5xx=0 c
-  codes="$(concurrent_posts cas:conc "$n" c)"
-  for c in $codes; do case "$c" in 5*) bad5xx=$((bad5xx+1));; esac; done
-  [ "$bad5xx" = 0 ] \
-    && ok "[$p] $n concurrent obj.setAtIf invocations, no 5xx (codes: $codes)" \
-    || bad "[$p] $bad5xx of $n concurrent invocations returned 5xx (codes: $codes) — a shared write_atomic temp name races into trap/ENOENT"
-  local got missing="" i
-  got="$(curl -gs "$B/v1/cas/conc")"
-  # The list is stored as a JSON-encoded string, so the representation carries the
-  # elements as `\"c1\"` — match the bare token, which is unique to this leg.
-  for i in $(seq 1 "$n"); do case "$got" in *"c$i"*) ;; *) missing="$missing c$i";; esac; done
-  [ -z "$missing" ] \
-    && ok "[$p] all $n concurrent appends survived (no lost updates)" \
-    || bad "[$p] lost appends:$missing — concurrent CAS writers overwrote each other"
+    code "[$p] deploy cas:conc" 201 -X POST -H 'Content-Type: text/javascript' --data-binary "$CAS_CONC" "$B/act/modules?verb=cas:conc&kind=action&lang=text/javascript&$WALL"
+    local n=8 codes bad5xx=0 c got missing="" i
+    codes="$(concurrent_posts cas:conc "$n" c)"
+    for c in $codes; do case "$c" in 5*) bad5xx=$((bad5xx+1));; esac; done
+    [ "$bad5xx" = 0 ] && ok "[$p] $n concurrent obj.setAtIf invocations, no 5xx (codes: $codes)" || bad "[$p] $bad5xx of $n returned 5xx (codes: $codes)"
+    got="$(curl -gs "$B/act/cas/conc")"
+    for i in $(seq 1 "$n"); do case "$got" in *"c$i"*) ;; *) missing="$missing c$i";; esac; done
+    [ -z "$missing" ] && ok "[$p] all $n concurrent appends survived (no lost updates)" || bad "[$p] lost appends:$missing"
 
-  # The draft is normative here: a server advertising `atomic-conditional`
-  # "guarantees that a single-resource If-Match check-and-write is performed as one
-  # atomic compare-and-swap, so at most one of two concurrent conditional writers
-  # to the same resource succeeds", and "a server MUST NOT claim a level it does
-  # not provide". `object-cas` is the verb-tier form of the same guarantee, so two
-  # concurrent `setAtIf` writers of ONE property must resolve to one winner.
-  local s1 s2 sp1 sp2 sc1 sc2 spair
-  s1="$RUN_DIR/cas-sw1.$$"; s2="$RUN_DIR/cas-sw2.$$"
-  curl -gs -o /dev/null -w '%{http_code}' -X POST --data '{"exp":"B","val":"P"}' "$B/v1/cas:swap" >"$s1" & sp1=$!
-  curl -gs -o /dev/null -w '%{http_code}' -X POST --data '{"exp":"B","val":"Q"}' "$B/v1/cas:swap" >"$s2" & sp2=$!
-  wait "$sp1"; wait "$sp2"
-  sc1="$(cat "$s1")"; sc2="$(cat "$s2")"; rm -f "$s1" "$s2"
-  spair="$(printf '%s\n%s\n' "$sc1" "$sc2" | sort | tr '\n' ' ')"
-  case "$spair" in
-    "200 412 ") ok "[$p] at most one of two concurrent setAtIf writers succeeded ($sc1 $sc2)";;
-    *) bad "[$p] concurrent setAtIf writers not {200,412} — got $sc1 $sc2; the advertised atomic-conditional/object-cas would then be a claim the server does not provide";;
-  esac
+    local s1 s2 sp1 sp2 sc1 sc2 spair
+    s1="$RUN_DIR/cas-sw1.$$"; s2="$RUN_DIR/cas-sw2.$$"
+    curl -gs -o /dev/null -w '%{http_code}' -X POST --data '{"exp":"B","val":"P"}' "$B/act/cas:swap" >"$s1" & sp1=$!
+    curl -gs -o /dev/null -w '%{http_code}' -X POST --data '{"exp":"B","val":"Q"}' "$B/act/cas:swap" >"$s2" & sp2=$!
+    wait "$sp1"; wait "$sp2"
+    sc1="$(cat "$s1")"; sc2="$(cat "$s2")"; rm -f "$s1" "$s2"
+    spair="$(printf '%s\n%s\n' "$sc1" "$sc2" | sort | tr '\n' ' ')"
+    case "$spair" in "200 412 ") ok "[$p] at most one of two concurrent setAtIf writers succeeded ($sc1 $sc2)";; *) bad "[$p] concurrent setAtIf not {200,412} — got $sc1 $sc2";; esac
 
-  # ── (7) a write storm must not open a $policy gate ──────────────────────────
-  #
-  # `$policy` rides the same per-object state file as any other attribute, and its
-  # degradation direction is OPEN: a torn file makes `get_attrs` fail, the executor
-  # read sites swallow that with `unwrap_or_default()`, and
-  # `object_policy_from_attrs` then answers `ObjectPolicy::default()` — public
-  # read, OWNER delete. So a torn or lost `$policy` write silently restores the
-  # permissions it was written to remove. Here the delete gate is closed to
-  # `sub:nobody`; after the storm it must still be closed. A 204 would mean the
-  # gate re-opened to the anonymous owner; a 404 would mean the object's state was
-  # torn away. Both are failures.
-  say "[$p] a concurrent write storm must not open a \$policy gate"
-  code "[$p] PUT pol/conc with delete=sub:nobody" 201 -X PUT -H 'Content-Type: application/json' --data '{"a":"1","$policy":{"delete":["sub:nobody"]}}' "$B/v1/pol/conc"
-  code "[$p] DELETE pol/conc denied" 403 -X DELETE "$B/v1/pol/conc"
-  code "[$p] deploy pol:conc" 201 -X POST -H 'Content-Type: text/javascript' --data-binary "$POL_CONC" "$B/v1/modules?verb=pol:conc&kind=action&lang=text/javascript&$WALL"
-  local pcodes pbad=0
-  pcodes="$(concurrent_posts pol:conc "$n" g)"
-  for c in $pcodes; do case "$c" in 5*) pbad=$((pbad+1));; esac; done
-  [ "$pbad" = 0 ] \
-    && ok "[$p] $n concurrent writes to the governed object, no 5xx (codes: $pcodes)" \
-    || bad "[$p] $pbad of $n concurrent writes to the governed object returned 5xx (codes: $pcodes)"
-  code "[$p] DELETE still denied after the storm" 403 -X DELETE "$B/v1/pol/conc"
+    code "[$p] PUT pol/conc with delete=sub:nobody" 201 -X PUT -H "$JA" --data '{"a":"1","$policy":{"delete":["sub:nobody"]}}' "$B/act/pol/conc"
+    code "[$p] DELETE pol/conc denied" 403 -X DELETE "$B/act/pol/conc"
+    code "[$p] deploy pol:conc" 201 -X POST -H 'Content-Type: text/javascript' --data-binary "$POL_CONC" "$B/act/modules?verb=pol:conc&kind=action&lang=text/javascript&$WALL"
+    local pcodes pbad=0
+    pcodes="$(concurrent_posts pol:conc "$n" g)"
+    for c in $pcodes; do case "$c" in 5*) pbad=$((pbad+1));; esac; done
+    [ "$pbad" = 0 ] && ok "[$p] $n concurrent writes to the governed object, no 5xx (codes: $pcodes)" || bad "[$p] $pbad of $n returned 5xx (codes: $pcodes)"
+    code "[$p] DELETE still denied after the storm" 403 -X DELETE "$B/act/pol/conc"
+
+    # --- ADR-0080 self-path on the same open host ---
+    say "[$p] verb self-path (obj.path(), ADR-0080)"
+    code "[$p] deploy sp/{id}:where"   201 -X POST -H 'Content-Type: text/javascript' --data-binary "$WHERE" "$B/act/modules?verb=sp/%7Bid%7D:where&kind=function&lang=text/javascript&$WALL"
+    code "[$p] deploy ws/{id}/pages/{id}:deep" 201 -X POST -H 'Content-Type: text/javascript' --data-binary "$WHERE" "$B/act/modules?verb=ws/%7Bid%7D/pages/%7Bid%7D:deep&kind=function&lang=text/javascript&$WALL"
+    code "[$p] deploy :rootless (unbound)" 201 -X POST -H 'Content-Type: text/javascript' --data-binary "$WHERE" "$B/act/modules?verb=:rootless&kind=function&lang=text/javascript&$WALL"
+    code "[$p] deploy sp/{id}:nogrant (object=deny)" 201 -X POST -H 'Content-Type: text/javascript' --data-binary "$WHERE" "$B/act/modules?verb=sp/%7Bid%7D:nogrant&kind=function&lang=text/javascript&object=deny&$WALL"
+    exact "[$p] sp/a1 reads sp/a1" '{"p":"sp/a1"}' "$B/act/sp/a1:where"
+    exact "[$p] sp/b2 reads sp/b2" '{"p":"sp/b2"}' "$B/act/sp/b2:where"
+    nbody "[$p] the {id} pattern never surfaces" '{id}' "$B/act/sp/a1:where"
+    exact "[$p] a multi-segment pattern resolves whole" '{"p":"ws/w1/pages/p3"}' "$B/act/ws/w1/pages/p3:deep"
+    exact "[$p] an unbound verb reads null" '{"p":null}' "$B/act/:rootless"
+    exact "[$p] object=deny reads null (deny-by-default)" '{"p":null}' "$B/act/sp/a1:nogrant"
+    exact "[$p] control: bound + granted reads a path" '{"p":"sp/a1"}' "$B/act/sp/a1:where"
+
+    code "[$p] seed note/n1"          201 -X PUT -H "$JA" --data '{"title":"hello"}' "$B/act/note/n1"
+    code "[$p] seed note/n1/blocks/b1" 201 -X PUT -H "$JA" --data '{"text":"one"}' "$B/act/note/n1/blocks/b1"
+    code "[$p] seed note/n1/blocks/b2" 201 -X PUT -H "$JA" --data '{"text":"two"}' "$B/act/note/n1/blocks/b2"
+    code "[$p] deploy note/{id}:addr" 201 -X POST -H 'Content-Type: text/javascript' --data-binary "$ADDR" "$B/act/modules?verb=note/%7Bid%7D:addr&kind=function&lang=text/javascript&$WALL"
+    body "[$p] getAt(self) reads the bound object's own property" '"title":"hello"' "$B/act/note/n1:addr"
+    body "[$p] query(self + \"/\") scopes the subtree" '"note/n1/blocks/b1"' "$B/act/note/n1:addr"
+    body "[$p] …both children"                        '"note/n1/blocks/b2"' "$B/act/note/n1:addr"
+    code "[$p] deploy sp/{id}:stamp (action)" 201 -X POST -H 'Content-Type: text/javascript' --data-binary "$STAMP" "$B/act/modules?verb=sp/%7Bid%7D:stamp&kind=action&lang=text/javascript&$WALL"
+    code "[$p] invoke sp/c3:stamp" 200 -X POST -H 'Content-Type: text/plain' --data 'w1' "$B/act/sp/c3:stamp"
+    body "[$p] the action wrote its own concrete path" '"saw":"sp/c3"' "$B/act/witness/w1"
+
+    code "[$p] deploy inner/{id}:report" 201 -X POST -H 'Content-Type: text/javascript' --data-binary "$INNER" "$B/act/modules?verb=inner/%7Bid%7D:report&kind=function&lang=text/javascript&$WALL"
+    code "[$p] deploy outer/{id}:both"   201 -X POST -H 'Content-Type: text/javascript' --data-binary "$OUTER" "$B/act/modules?verb=outer/%7Bid%7D:both&kind=function&lang=text/javascript&calls=inner/i9:report&$WALL"
+    exact "[$p] each frame reports its own bound object" '{"outer":"outer/o7","inner":"inner/i9"}' "$B/act/outer/o7:both"
+
+    code "[$p] deploy acc/{id}:get" 201 -X POST -H 'Content-Type: text/javascript' --data-binary "$WHERE" "$B/act/modules?verb=acc/%7Bid%7D:get&kind=function&lang=text/javascript&$WALL"
+    exact "[$p] GET /act/acc/x1 dispatches and reads acc/x1" '{"p":"acc/x1"}' "$B/act/acc/x1"
+
+    code "[$p] deploy hk/{id}:onCreate" 201 -X POST -H 'Content-Type: text/javascript' --data-binary "$HOOK" "$B/act/modules?verb=hk/%7Bid%7D:onCreate&kind=action&lang=text/javascript&$WALL"
+    code "[$p] PUT hk/z1 (fires onCreate)" 201 -X PUT -H "$JA" --data '{"v":"1"}' "$B/act/hk/z1"
+    body "[$p] the hook saw hk/z1" '"saw":"hk/z1"' "$B/act/hookwitness"
+  fi
 }
 
-say "Build host"
-cargo build -p restactd >/dev/null 2>&1 || { echo "host build failed"; exit 2; }
-[ -f "$JS_RUNNER" ] || { echo "skip: JS runner not built (scripts/build-js-runner.sh)"; exit 0; }
+# ---- Group 2: Atomic-invocation on open host (ADR-0046) -----------------------------------------
+TRADE='function invoke(i){ obj.set("gold","10"); obj.setAt("vault/1","holder","alice"); if(String(i)==="boom") throw new Error("abort"); return obj.getAt("vault/1","holder")||"none"; }'
+RESV='function invoke(i){ obj.set("a","1"); try { obj.setAt("o/2","@x","v"); return "no-error"; } catch(e){ return String((e&&e.message)||""); } }'
+CAS_REFUSED='function invoke(i){ try { obj.setAtIf("cas/refused","v","X",undefined); return "no-error"; } catch(e){ return String((e&&e.message)||""); } }'
 
-say "Discovery advertises the ADR-0061 feature tokens"
-start_host || exit 1
-body "discovery advertises atomic-conditional" '"atomic-conditional"' "$B/.well-known/restact"
-body "discovery advertises object-cas"         '"object-cas"'         "$B/.well-known/restact"
-# The base level string is unchanged — the guarantee is a feature token, not a level bump.
-body "consistency level still conditional"     '"consistency":"conditional"' "$B/.well-known/restact"
-matrix "inproc"
+# Each verb of a call tree commits or discards its own writes: tree:top fails after its callee committed, tree:catch
+# survives a callee that failed, and returns its error code: a refused call would leave the same objects. Every written
+# object starts at "old", so a discarded write is read back as a value, not as a 404.
+KID='function invoke(i){ obj.setAt("tree/callee-kept","v","new"); return "ok"; }'
+KID_FAIL='function invoke(i){ obj.setAt("tree/callee-discarded","v","new"); throw new Error("callee"); }'
+TOP='function invoke(i){ obj.setAt("tree/caller-discarded","v","new"); compose("tree:kid",""); throw new Error("after " + obj.getAt("tree/callee-kept","v")); }'
+CATCH='function invoke(i){ obj.setAt("tree/caller-kept","v","new"); try { compose("tree:kidfail",""); return "no-error"; } catch(e){ return String(e.message).split("\x01")[2]; } }'
+composed_commit_matrix() {
+  local p="$1" o
+  for o in caller-discarded callee-kept caller-kept callee-discarded; do
+    code "[$p] create tree/$o" 201 -X PUT -H "$JA" --data '{"v":"old"}' "$B/act/tree/$o"
+  done
+  code "[$p] deploy tree:kid" 201 -X POST -H 'Content-Type: text/javascript' --data-binary "$KID" "$B/act/modules?verb=tree:kid&kind=action&lang=text/javascript&$WALL"
+  code "[$p] deploy tree:kidfail" 201 -X POST -H 'Content-Type: text/javascript' --data-binary "$KID_FAIL" "$B/act/modules?verb=tree:kidfail&kind=action&lang=text/javascript&$WALL"
+  code "[$p] deploy tree:top" 201 -X POST -H 'Content-Type: text/javascript' --data-binary "$TOP" "$B/act/modules?verb=tree:top&kind=action&lang=text/javascript&calls=tree:kid&$WALL"
+  code "[$p] deploy tree:catch" 201 -X POST -H 'Content-Type: text/javascript' --data-binary "$CATCH" "$B/act/modules?verb=tree:catch&kind=action&lang=text/javascript&calls=tree:kidfail&$WALL"
+  body "[$p] the caller fails after its callee committed" "after new" -X POST --data-binary 'go' "$B/act/tree:top"
+  body "[$p] the failed caller's own write is discarded" '"v":"old"' "$B/act/tree/caller-discarded"
+  body "[$p] the callee's write outlives its caller's failure" '"v":"new"' "$B/act/tree/callee-kept"
+  exact "[$p] the caller catches its callee's failure" "script-error" -X POST --data-binary 'go' "$B/act/tree:catch"
+  body "[$p] the surviving caller's write is committed" '"v":"new"' "$B/act/tree/caller-kept"
+  body "[$p] the failed callee's write is discarded" '"v":"old"' "$B/act/tree/callee-discarded"
+}
 
-# PROVENANCE — keep this note. The `say` line below has always been correct about
-# the data plane, and that correctness is exactly why the cross-process write
-# defect survived this suite: every pre-existing concurrency assertion on this leg
-# exercises the parent-side data plane, where the in-process lock really does
-# serialize writers. Nothing exercised a write performed by the WORKER, which is
-# where the lock does not exist. Legs (6) and (7) inside `matrix` are that cell.
-say "Under process isolation (the data plane runs in the parent — lock still serializes)"
-start_host RESTACT_ISOLATION=process || exit 1
-matrix "isolation"
+atomic_open_matrix() {
+  local p="$1" c g
+  g="$(curl -gs "$B/.well-known/restact")"
+  case "$g" in *'"object-cas"'*) bad "[$p] atomic-invocation discovery must OMIT object-cas: $g" ;; *) ok "[$p] atomic-invocation discovery omits object-cas" ;; esac
+  body "[$p] discovery advertises atomic-invocation" '"consistency":"atomic-invocation"' "$B/.well-known/restact"
+  body "[$p] atomic-conditional is unaffected" '"atomic-conditional"' "$B/.well-known/restact"
+  code "[$p] deploy bank:trade" 201 -X POST -H 'Content-Type: text/javascript' --data-binary "$TRADE" "$B/act/modules?verb=bank:trade&kind=action&lang=text/javascript&$WALL"
+  c="$(curl -gs -o /dev/null -w '%{http_code}' -X POST --data-binary 'boom' "$B/act/bank:trade")"
+  [ "$c" != "200" ] && ok "[$p] trapping invocation surfaces an error (HTTP $c)" || bad "[$p] trap must not return 200"
+  code "[$p] bound write discarded with the trap (404)"   404 "$B/act/bank"
+  code "[$p] foreign write discarded with the trap (404)" 404 "$B/act/vault/1"
+  body "[$p] success returns the buffered foreign read" "alice" -X POST --data-binary 'ok' "$B/act/bank:trade"
+  body "[$p] bound write committed"   '"gold":"10"'      "$B/act/bank"
+  body "[$p] foreign write committed" '"holder":"alice"' "$B/act/vault/1"
 
-say "Results: $PASS passed, $FAIL failed"
-[ "$FAIL" = 0 ] || exit 1
+  code "[$p] deploy cas:refused" 201 -X POST -H 'Content-Type: text/javascript' --data-binary "$CAS_REFUSED" "$B/act/modules?verb=cas:refused&kind=action&lang=text/javascript&$WALL"
+  code "[$p] the invocation itself does not trap (200)" 200 -X POST --data-binary 'go' "$B/act/cas:refused"
+  body "[$p] the guest sees unsupported-consistency" "unsupported-consistency" -X POST --data-binary 'go' "$B/act/cas:refused"
+  code "[$p] set-at-if wrote nothing (404)" 404 "$B/act/cas/refused"
+
+  ryw_holder "$p"
+
+  code "[$p] deploy resv:probe" 201 -X POST -H 'Content-Type: text/javascript' --data-binary "$RESV" "$B/act/modules?verb=resv:probe&kind=action&lang=text/javascript&$WALL"
+  body "[$p] the guest sees forbidden" "forbidden" -X POST --data-binary 'go' "$B/act/resv:probe"
+  body "[$p] the bound write committed" '"a":"1"' "$B/act/resv"
+  code "[$p] the refused @x created no object (404)" 404 "$B/act/o/2"
+
+  composed_commit_matrix "$p"
+}
+
+# ---- Group 3 & 4 helpers: Remove (ADR-0127) + Object Parity + Atomic Inherit --------------------
+JS_RM='function invoke(i){ var w = i.split(" "); if (w[0] === "rm") { obj.remove(w[1]); return "ok"; } obj.removeAt(w[1], w[2]); return "ok"; }'
+JS_RMANY='function invoke(){ var n = 0; try { for (; n < 1024; n++) obj.remove("r" + n); obj.remove("last"); return "no-error"; } catch (e) { return n + " " + (String(e.code || e.message).indexOf("object-too-large") >= 0 ? "object-too-large" : e.message); } }'
+PY_RM='def invoke(i):
+    w = i.split(" ")
+    if w[0] == "rm":
+        obj.remove(w[1])
+        return "ok"
+    obj.remove_at(w[1], w[2])
+    return "ok"'
+
+run_rm_probe() { curl -gs -X POST -H "$1" -H 'Content-Type: text/plain' --data-binary "$3" "$B/act/$2:wrun"; }
+
+remove_matrix() {
+  local p="rm-$1" AH BH A BOB o o2 o3 other g c e1 e2 pol P1 P2 t0 t1 t2
+  AH="Authorization: Bearer $(mint alice)"; BH="Authorization: Bearer $(mint bob)"
+  A=(-H "$AH"); BOB=(-H "$BH")
+  pol='"$policy":{"read":["public"],"write":["owner","sub:bob"],"delete":["owner"]}'
+  say "[$p] property removal: put-null-removes + object-remove (Wasm/JS/Py)"
+  body "[$p] discovery advertises put-null-removes" '"put-null-removes"' "$B/.well-known/restact"
+  body "[$p] discovery advertises object-remove" '"object-remove"' "$B/.well-known/restact"
+
+  o="$p/basic"
+  code "[$p] seed $o" 201 "${A[@]}" -X PUT -H "$JA" -d '{"a":"1","b":"2","c":"3"}' "$B/act/$o"
+  code "[$p] PUT {a:9,b:null} -> 204" 204 "${A[@]}" -X PUT -H "$JA" -d '{"a":"9","b":null}' "$B/act/$o"
+  body  "[$p] a was set"            '"a":"9"' "${A[@]}" "$B/act/$o"
+  body  "[$p] c is untouched"       '"c":"3"' "${A[@]}" "$B/act/$o"
+  nbody "[$p] b is gone"            '"b"'     "${A[@]}" "$B/act/$o"
+  nbody "[$p] no null on the wire"  'null'    "${A[@]}" "$B/act/$o"
+  code "[$p] null for an absent property -> 204" 204 "${A[@]}" -X PUT -H "$JA" -d '{"nope":null}' "$B/act/$o"
+  body "[$p] ...and the object is unchanged" '"c":"3"' "${A[@]}" "$B/act/$o"
+
+  o="$p/allnull"
+  code "[$p] all-null PUT on a free path -> 201" 201 "${A[@]}" -X PUT -H "$JA" -d '{"a":null,"b":null}' "$B/act/$o"
+  code "[$p] ...creates a readable object" 200 "${A[@]}" "$B/act/$o"
+  code "[$p] ...owned by alice: bob may not write it" 403 "${BOB[@]}" -X PUT -H "$JA" -d '{"z":"1"}' "$B/act/$o"
+
+  o="$p/last"
+  code "[$p] seed $o" 201 "${A[@]}" -X PUT -H "$JA" -d '{"only":"1"}' "$B/act/$o"
+  code "[$p] remove the last member -> 204" 204 "${A[@]}" -X PUT -H "$JA" -d '{"only":null}' "$B/act/$o"
+  code "[$p] the object is still readable" 200 "${A[@]}" "$B/act/$o"
+
+  o="$p/auth"
+  code "[$p] seed $o (public read, owner write)" 201 "${A[@]}" -X PUT -H "$JA" -d '{"a":"1","b":"2","$policy":{"read":["public"],"write":["owner"],"delete":["owner"]}}' "$B/act/$o"
+  code "[$p] control: bob's set is refused" 403 "${BOB[@]}" -X PUT -H "$JA" -d '{"b":"x"}' "$B/act/$o"
+  code "[$p] bob's removal is refused" 403 "${BOB[@]}" -X PUT -H "$JA" -d '{"b":null}' "$B/act/$o"
+  code "[$p] an anonymous removal is refused (M3)" 401 -X PUT -H "$JA" -d '{"b":null}' "$B/act/$o"
+  body "[$p] b is still there" '"b":"2"' "${A[@]}" "$B/act/$o"
+
+  o="$p/owner"
+  code "[$p] seed $o" 201 "${A[@]}" -X PUT -H "$JA" -d '{"a":"1"}' "$B/act/$o"
+  code "[$p] \$owner null -> 400" 400 "${A[@]}" -X PUT -H "$JA" -d '{"a":null,"$owner":null}' "$B/act/$o"
+  body "[$p] a refused PUT removed nothing" '"a":"1"' "${A[@]}" "$B/act/$o"
+
+  if need_js "[$p] remove: declared-property cells"; then
+    o="$p/decl1"
+    code "[$p] seed $o" 201 "${A[@]}" -X PUT -H "$JA" -d '{"locked":"x","once":"v","open":"y","$policy":{"read":["public"],"write":["public"],"delete":["owner"]}}' "$B/act/$o"
+    code "[$p] seed $p/decl2" 201 "${A[@]}" -X PUT -H "$JA" -d '{"k":"1"}' "$B/act/$p/decl2"
+    code "[$p] deploy $p/{id}:decl" 201 "${A[@]}" -X POST -H 'Content-Type: text/javascript' --data-binary 'function invoke(i){ return "ok"; }' "$B/act/modules?verb=$p/%7Bid%7D:decl&kind=action&lang=text/javascript&exec=public&$WALL"
+    code "[$p] declare locked (write: nobody) and once (final)" 204 "${A[@]}" -X PUT -H "$JA" -d '{"dataProperties":[{"name":"locked","acl":{"read":["public"],"write":["sub:nobody"]}},{"name":"once","final":true,"acl":{"read":["public"],"write":["public"]}}]}' "$B/act/$p/%7Bid%7D:decl/props"
+    code "[$p] control: a set of the locked property is refused" 403 "${BOB[@]}" -X PUT -H "$JA" -d '{"locked":"z"}' "$B/act/$o"
+    code "[$p] removing the locked property is refused" 403 "${BOB[@]}" -X PUT -H "$JA" -d '{"locked":null}' "$B/act/$o"
+    code "[$p] control: a second set of the final property is 409" 409 "${BOB[@]}" -X PUT -H "$JA" -d '{"once":"w"}' "$B/act/$o"
+    code "[$p] removing the set final property is 409" 409 "${BOB[@]}" -X PUT -H "$JA" -d '{"once":null}' "$B/act/$o"
+    body "[$p] ...named property-final" 'property-final' "${BOB[@]}" -X PUT -H "$JA" -d '{"once":null}' "$B/act/$o"
+    code "[$p] a refused member refuses the whole PUT" 403 "${BOB[@]}" -X PUT -H "$JA" -d '{"open":null,"locked":null}' "$B/act/$o"
+    body "[$p] ...so open is still there" '"open":"y"' "${A[@]}" "$B/act/$o"
+    o="$p/decl2"
+    code "[$p] removing an unset final property is a no-op" 204 "${A[@]}" -X PUT -H "$JA" -d '{"once":null}' "$B/act/$o"
+    code "[$p] ...and it can still be set once" 204 "${A[@]}" -X PUT -H "$JA" -d '{"once":"first"}' "$B/act/$o"
+  fi
+
+  o="$p/pol"
+  code "[$p] seed $o owner-only" 201 "${A[@]}" -X PUT -H "$JA" -d '{"k":"v","$policy":{"read":["owner"],"write":["owner"],"delete":["owner"]}}' "$B/act/$o"
+  code "[$p] control: an anonymous read is hidden" 404 "$B/act/$o"
+  code "[$p] bob (a non-reader) gets the free-path answer" 404 "${BOB[@]}" -X PUT -H "$JA" -d '{"$policy":null}' "$B/act/$o"
+  o2="$p/pol-pub"
+  code "[$p] seed $o2 public-read, owner-write" 201 "${A[@]}" -X PUT -H "$JA" -d '{"k":"v","$policy":{"read":["public"],"write":["owner"],"delete":["owner"]}}' "$B/act/$o2"
+  code "[$p] bob (a reader) may not remove the policy" 403 "${BOB[@]}" -X PUT -H "$JA" -d '{"$policy":null}' "$B/act/$o2"
+  code "[$p] \$policy null by the owner -> 204" 204 "${A[@]}" -X PUT -H "$JA" -d '{"$policy":null}' "$B/act/$o"
+  code "[$p] the default (public read) now applies" 200 "$B/act/$o"
+
+  o3="$p/pol-etag"
+  P1='{"read":["public"],"write":["owner"],"delete":["owner"]}'
+  P2='{"read":["public"],"write":["owner","sub:bob"],"delete":["owner"]}'
+  code "[$p] seed $o3 with a policy" 201 "${A[@]}" -X PUT -H "$JA" -d '{"a":"1","$policy":'"$P1"'}' "$B/act/$o3"
+  t0="$(etag_of "${A[@]}" "$B/act/$o3")"
+  [ -n "$t0" ] && ok "[$p] $o3 carries an ETag" || bad "[$p] $o3 carries no ETag"
+  code "[$p] rewrite the policy (stales the tag)" 204 "${A[@]}" -X PUT -H "$JA" -d '{"$policy":'"$P2"'}' "$B/act/$o3"
+  code "[$p] ADR-0148: \$policy null with the pre-rewrite tag -> 412" 412 "${A[@]}" -X PUT -H "$JA" -H "If-Match: $t0" -d '{"$policy":null}' "$B/act/$o3"
+  body "[$p] ADR-0148: the refused removal left the policy" 'sub:bob' "${A[@]}" "$B/act/$o3?meta=policy&raw=1"
+  t1="$(etag_of "${A[@]}" "$B/act/$o3")"
+  code "[$p] \$policy null with the current tag -> 204" 204 "${A[@]}" -X PUT -H "$JA" -H "If-Match: $t1" -d '{"$policy":null}' "$B/act/$o3"
+  t2="$(etag_of "${A[@]}" "$B/act/$o3")"
+  [ -n "$t2" ] && [ "$t2" != "$t1" ] && ok "[$p] ADR-0148: removing the policy changed the ETag" || bad "[$p] ADR-0148: ETag unchanged ($t1 -> $t2)"
+
+  # Wasm obj-remove-probe
+  if [ -f "$RM_PROBE" ]; then
+    code "[$p] deploy the probe as $p/{id}:wrun" 201 -H "$AH" -X POST -H 'Content-Type: application/wasm' --data-binary @"$RM_PROBE" "$B/act/modules?verb=$p/%7Bid%7D:wrun&kind=action&exec=public&object=allow&$WALL"
+    o="$p/v1"; other="$p/v1-other"
+    code "[$p] seed $o" 201 -H "$AH" -X PUT -H "$JA" -d "{\"a\":\"1\",\"b\":\"2\",$pol}" "$B/act/$o"
+    code "[$p] seed $other" 201 -H "$AH" -X PUT -H "$JA" -d "{\"x\":\"1\",\"y\":\"2\",$pol}" "$B/act/$other"
+    g="$(run_rm_probe "$BH" "$o" $'rm a\nget a\nget b')"
+    want_sub "[$p] rm answers ok and the read sees it gone" $'ok\n<none>\n2' "$g"
+    nbody "[$p] a is gone from the stored object" '"a"' -H "$AH" "$B/act/$o"
+    body  "[$p] b is untouched" '"b":"2"' -H "$AH" "$B/act/$o"
+    g="$(run_rm_probe "$BH" "$o" 'rm nosuch')"
+    want_sub "[$p] removing an unset property succeeds" 'ok' "$g"
+    g="$(run_rm_probe "$BH" "$o" "rmat $other x")"
+    want_sub "[$p] rmat removes a property of another object" 'ok' "$g"
+    nbody "[$p] x is gone from the other object" '"x"' -H "$AH" "$B/act/$other"
+    g="$(run_rm_probe "$BH" "$o" "rmat $p/never-created x")"
+    want_sub "[$p] rmat on a free path is not-found" 'ERR:not-found' "$g"
+    code  "[$p] ...and creates nothing" 404 -H "$AH" "$B/act/$p/never-created"
+    g="$(run_rm_probe "$BH" "$o" $'rm $policy\nrmat '"$other"' $owner')"
+    want_sub "[$p] policy removal is refused to a verb" 'ERR:forbidden' "$g"
+    body  "[$p] ...the stored policy is intact" '"write"' -H "$AH" "$B/act/$o?meta=policy"
+    code "[$p] seed $p/ro" 201 -H "$AH" -X PUT -H "$JA" -d '{"a":"1","$policy":{"read":["public"],"write":["owner"],"delete":["owner"]}}' "$B/act/$p/ro"
+    code "[$p] seed $p/hidden" 201 -H "$AH" -X PUT -H "$JA" -d '{"a":"1","$policy":{"read":["owner"],"write":["owner"],"delete":["owner"]}}' "$B/act/$p/hidden"
+    want_sub "[$p] a reader without write is forbidden" 'ERR:forbidden' "$(run_rm_probe "$BH" "$o" "rmat $p/ro a")"
+    want_sub "[$p] a non-reader gets not-found" 'ERR:not-found' "$(run_rm_probe "$BH" "$o" "rmat $p/hidden a")"
+    body  "[$p] ...nothing was removed from hidden" '"a":"1"' -H "$AH" "$B/act/$p/hidden"
+    body  "[$p] ...nor from ro" '"a":"1"' -H "$AH" "$B/act/$p/ro"
+    code "[$p] seed $p/t1" 201 -H "$AH" -X PUT -H "$JA" -d "{\"a\":\"1\",$pol}" "$B/act/$p/t1"
+    code "[$p] seed $p/t2" 201 -H "$AH" -X PUT -H "$JA" -d "{\"a\":\"1\",$pol}" "$B/act/$p/t2"
+    c="$(curl -gs -o /dev/null -w '%{http_code}' -X POST -H "$BH" -H 'Content-Type: text/plain' --data-binary $'rm a\nrmat '"$p/t2"$' a\nfail' "$B/act/$p/t1:wrun")"
+    case "$c" in 2??) bad "[$p] fail script returned $c";; *) ok "[$p] a script ending in fail is an error (HTTP $c)";; esac
+    body  "[$p] the buffered bound remove was discarded" '"a":"1"' -H "$AH" "$B/act/$p/t1"
+    nbody "[$p] the foreign remove-at survived the trap" '"a"' -H "$AH" "$B/act/$p/t2"
+    e1="$(etag_of -H "$AH" "$B/act/$o")"
+    run_rm_probe "$BH" "$o" 'rm b' >/dev/null
+    e2="$(etag_of -H "$AH" "$B/act/$o")"
+    if [ -n "$e1" ] && [ "$e1" != "$e2" ]; then ok "[$p] an effective removal moves the ETag"; else bad "[$p] ETag did not move ($e1 -> $e2)"; fi
+    code "[$p] removing the last data member keeps the object" 200 -H "$AH" "$B/act/$o"
+  elif need_probe "[$p] obj-probe cells"; then
+    bad "[$p] $RM_PROBE is not built although $OBJ_PROBE is"
+  else
+    skip "[$p] Wasm obj-remove-probe cells: example verbs not built"
+  fi
+
+  # The names a call's removals hold are bounded by the object's own property limit.
+  if need_js "[$p] remove: held-name bound"; then
+    code "[$p] deploy $p/{id}:rmany" 201 "${A[@]}" -X POST -H 'Content-Type: text/javascript' --data-binary "$JS_RMANY" "$B/act/modules?verb=$p/%7Bid%7D:rmany&kind=action&lang=text/javascript&exec=public&object=allow&$WALL"
+    code "[$p] seed $p/many" 201 "${A[@]}" -X PUT -H "$JA" -d "{\"r0\":\"1\",\"last\":\"1\",$pol}" "$B/act/$p/many"
+    exact "[$p] 1,024 removed names are held and the next is object-too-large" '1024 object-too-large' "${BOB[@]}" -X POST -d '' "$B/act/$p/many:rmany"
+    nbody "[$p] ...the held removals committed" '"r0"' "${A[@]}" "$B/act/$p/many"
+    body  "[$p] ...the refused one removed nothing" '"last":"1"' "${A[@]}" "$B/act/$p/many"
+  fi
+
+  # Runner-tier remove cells (JS + Python)
+  local t lang runner src rp
+  for t in js py; do
+    rp="$p/$t"
+    if [ "$t" = js ]; then lang=text/javascript; runner="$JS_RUNNER"; src="$JS_RM"
+    else lang=text/x-python; runner="$PY_RUNNER"; src="$PY_RM"; fi
+    [ -f "$runner" ] || { skip "[$rp] $t runner not built"; continue; }
+    code "[$rp] deploy action $rp/{id}:rm" 201 -H "$AH" -X POST -H "Content-Type: $lang" --data-binary "$src" "$B/act/modules?verb=$rp/%7Bid%7D:rm&kind=action&lang=$lang&exec=public&object=allow&$WALL"
+    code "[$rp] deploy function $rp/{id}:fn" 201 -H "$AH" -X POST -H "Content-Type: $lang" --data-binary "$src" "$B/act/modules?verb=$rp/%7Bid%7D:fn&kind=function&lang=$lang&exec=public&object=allow&$WALL"
+    o="$rp/o"; other="$rp/other"
+    code "[$rp] seed $o" 201 -H "$AH" -X PUT -H "$JA" -d "{\"a\":\"1\",\"b\":\"2\",\"once\":\"v\",$pol}" "$B/act/$o"
+    code "[$rp] seed $other" 201 -H "$AH" -X PUT -H "$JA" -d "{\"x\":\"1\",\"y\":\"2\",$pol}" "$B/act/$other"
+    code "[$rp] seed $rp/hidden" 201 -H "$AH" -X PUT -H "$JA" -d '{"a":"1","$policy":{"read":["owner"],"write":["owner"],"delete":["owner"]}}' "$B/act/$rp/hidden"
+    code "[$rp] declare once final" 204 -H "$AH" -X PUT -H "$JA" -d '{"dataProperties":[{"name":"once","final":true,"acl":{"read":["public"],"write":["public"]}}]}' "$B/act/$rp/%7Bid%7D:rm/props"
+    exact "[$rp] remove of a set property answers ok" 'ok' -H "$BH" -X POST -d 'rm a' "$B/act/$o:rm"
+    nbody "[$rp] ...and a later GET shows it gone" '"a"' -H "$AH" "$B/act/$o"
+    body  "[$rp] ...b is untouched" '"b":"2"' -H "$AH" "$B/act/$o"
+    exact "[$rp] remove-at of a foreign object answers ok" 'ok' -H "$BH" -X POST -d "rmat $other x" "$B/act/$o:rm"
+    nbody "[$rp] ...x is gone from the other object" '"x"' -H "$AH" "$B/act/$other"
+    body  "[$rp] ...y is untouched" '"y":"2"' -H "$AH" "$B/act/$other"
+    code  "[$rp] a non-reader's remove-at is not-found" 404 -H "$BH" -X POST -d "rmat $rp/hidden a" "$B/act/$o:rm"
+    body  "[$rp] ...named not-found" '"restact_code":"not-found"' -H "$BH" -X POST -d "rmat $rp/hidden a" "$B/act/$o:rm"
+    body  "[$rp] ...nothing was removed from hidden" '"a":"1"' -H "$AH" "$B/act/$rp/hidden"
+    body  "[$rp] a function verb is forbidden-side-effect" 'forbidden-side-effect' -H "$BH" -X GET "$B/act/$o:fn?input=rm%20b"
+    body  "[$rp] ...and b survived" '"b":"2"' -H "$AH" "$B/act/$o"
+    body  "[$rp] a set final property is property-final" 'property-final' -H "$BH" -X POST -d 'rm once' "$B/act/$o:rm"
+    body  "[$rp] ...and it is still set" '"once":"v"' -H "$AH" "$B/act/$o"
+  done
+}
+
+# ---- Object-parity helpers ----
+deploy_props() {
+  local tok="$1" route="$2" kind="$3" src="$4" props="$5" extra="${6:-}"
+  code "deploy $route" 201 -H "Authorization: Bearer $tok" -X POST -H 'Content-Type: text/javascript' \
+    --data-binary "$src" "$B/act/modules?verb=$route&kind=$kind&exec=public&lang=text/javascript&$WALL$extra"
+  code "declare $route props" 204 -H "Authorization: Bearer $tok" -X PUT -H "$JA" \
+    --data "{\"dataProperties\":$props}" "$B/act/$route/props"
+}
+
+P448='[{"name":"editor","acl":{"read":["public"],"write":["public"]}},{"name":"doc","acl":{"read":["public"],"write":["prop:editor"]}}]'
+TWO='function invoke(i){ var out=[]; if (String(i)!=="solo") { try { obj.set("editor","bob"); out.push("editor:ok"); } catch(e){ out.push("editor:refused"); } }
+  try { obj.set("doc", String(i)==="solo" ? "by-alice" : "x"); out.push("doc:ok"); } catch(e){ out.push("doc:refused"); } return out.join(","); }'
+P451='[{"name":"sec","inherit":true,"acl":{"read":["owner"],"write":["owner"]}},{"name":"pub","inherit":true,"acl":{"read":["public"],"write":["owner"]}}]'
+RD='function invoke(i){ return String(obj.get("sec"))+"|"+String(obj.get("pub")); }'
+RW='function invoke(i){ obj.set("rwnote","1"); return String(obj.get("pub")); }'
+PPUB='[{"name":"pub","inherit":true,"acl":{"read":["public"],"write":["owner"]}}]'
+VIEW='function invoke(i){ return JSON.stringify({v: obj.get("pub")}); }'
+TBIG='function invoke(i){ var o=JSON.parse(i), v=new Array(o.n).fill({a:0}); if (o.path) { obj.setAt(o.path, o.k, v); } else { obj.set(o.k, v); } return "ok"; }'
+TJ='function invoke(i){ var o=JSON.parse(i);
+  if (o.op==="get"){ var v=obj.get(o.k); return JSON.stringify({t:(v===null||v===undefined)?"none":typeof v, arr:Array.isArray(v), v:(v===undefined?null:v)}); }
+  if (o.op==="set"){ obj.set(o.k, o.v); return "ok"; }
+  if (o.op==="setat"){ obj.setAt(o.path, o.k, o.v); return "ok"; }
+  if (o.op==="setundef"){ obj.set(o.k, undefined); return "ok"; }
+  if (o.op==="setnull"){ obj.set(o.k, null); return "ok"; }
+  if (o.op==="cas"){ obj.setAtIf(o.path, o.k, o.v, Object.prototype.hasOwnProperty.call(o,"exp") ? o.exp : null); return "ok"; }
+  return "?"; }'
+BADOP='function invoke(i){ try { if (String(i)==="rem") { obj.remove("x"); } else { obj.set("x","1"); } return "ok"; } catch(e){ return "err:" + (e.code || e.message); } }'
+P1106='[{"name":"color","default":"red"},{"name":"tint","default":"blue","inherit":true},{"name":"tally","scope":"shared","default":0}]'
+D1106='function invoke(i){ function f(v){ return (v===null||v===undefined)?"none":JSON.stringify(v); }
+  var o=[]; ["color","tint","tally"].forEach(function(k){ o.push(k+"="+f(obj.get(k))+"/"+f(obj.getAt("w/1",k))); });
+  return o.join(","); }'
+
+# restactd#1273: get-at on the verb's own bound path reads the invocation's buffered writes.
+GA_JS='function invoke(i){ var me=obj.path(), g=function(v){ return (v===null||v===undefined)?"none":String(v); };
+  if(i==="set"){ obj.set("note","x"); return g(obj.get("note"))+"|"+g(obj.getAt(me,"note")); }
+  if(i==="setat"){ obj.setAt(me,"note","y"); return g(obj.getAt(me,"note")); }
+  if(i==="rmat"){ obj.removeAt(me,"note"); return g(obj.getAt(me,"note"))+"|"+g(obj.get("note")); }
+  if(i==="absent"){ return g(obj.get("note"))+"|"+g(obj.getAt(me,"note")); }
+  if(i==="other"){ obj.set("note","bound"); return g(obj.getAt("ga/other","note")); }
+  if(i==="aclset"){ try { obj.set("note","x"); } catch(e){} return g(obj.get("note"))+"|"+g(obj.getAt(me,"note")); }
+  if(i==="cas2"){ var inc=function(){ var v=obj.getAt(me,"n"), nx=String(Number(v)+1); obj.setAtIf(me,"n",nx,v); return nx; };
+    var a=inc(), b=inc(); return a+"|"+b+"|"+g(obj.getAt(me,"n")); }
+  return "?"; }'
+GA_PY='def g(v):
+    if v is None:
+        return "none"
+    return str(v)
+def invoke(i):
+    me = obj.path()
+    if i == "set":
+        obj.set("note", "x")
+        return g(obj.get("note")) + "|" + g(obj.get_at(me, "note"))
+    if i == "setat":
+        obj.set_at(me, "note", "y")
+        return g(obj.get_at(me, "note"))
+    if i == "rmat":
+        obj.remove_at(me, "note")
+        return g(obj.get_at(me, "note")) + "|" + g(obj.get("note"))
+    if i == "absent":
+        return g(obj.get("note")) + "|" + g(obj.get_at(me, "note"))
+    if i == "other":
+        obj.set("note", "bound")
+        return g(obj.get_at("ga/other", "note"))
+    if i == "aclset":
+        try:
+            obj.set("note", "x")
+        except Exception as e:
+            pass
+        return g(obj.get("note")) + "|" + g(obj.get_at(me, "note"))
+    if i == "cas2":
+        a = str(int(obj.get_at(me, "n")) + 1)
+        obj.set_at_if(me, "n", a, obj.get_at(me, "n"))
+        b = str(int(obj.get_at(me, "n")) + 1)
+        obj.set_at_if(me, "n", b, obj.get_at(me, "n"))
+        return a + "|" + b + "|" + g(obj.get_at(me, "n"))
+    return "?"'
+
+corrupt_store() {
+  python3 -I - "$DATA/store/state" "$1" "$2" "$3" <<'PY' || { bad "could not rewrite the stored records"; return 1; }
+import hashlib, json, sys
+state, o7, bp, ol = sys.argv[1:5]
+def edit(path, key, val):
+    f = "%s/%s.json" % (state, hashlib.sha256(path.encode()).hexdigest())
+    d = json.load(open(f))
+    assert "x" in d, f
+    d[key] = val
+    json.dump(d, open(f, "w"))
+edit(o7, "$owner", 7)
+edit(bp, "$policy", '{"read":["public"],"deny":[]}')
+edit(ol, "$policy", '{"read":["public"],"deny":[]}')
+f = "%s/%s.json" % (state, hashlib.sha256(ol.encode()).hexdigest())
+d = json.load(open(f))
+assert "$owner" in d, f
+del d["$owner"]
+json.dump(d, open(f, "w"))
+PY
+}
+
+object_parity_suite() { # object_parity_suite <label> <extra-restart-flags...>
+  local p="$1"; shift
+  local A B_ AH BH J=(-H "$JA")
+  A="$(mint alice)"; B_="$(mint bob)"
+  AH=(-H "Authorization: Bearer $A"); BH=(-H "Authorization: Bearer $B_")
+  need_js "[$p] object parity" || return 0
+
+  say "[$p] object parity: (1) call-time prop: check + (2) inherited bound get + (3) read set"
+  deploy_props "$A" "dd:decl" action 'function invoke(i){ return "d"; }' "$P448"
+  code "[$p] alice seeds dd/1" 201 "${AH[@]}" -X PUT "${J[@]}" --data '{"editor":"alice","$policy":{"read":["public"],"write":["public"],"delete":["owner"]}}' "$B/act/dd/1"
+  code "[$p] alice seeds dd/1 doc" 204 "${AH[@]}" -X PUT "${J[@]}" --data '{"doc":"orig"}' "$B/act/dd/1"
+  deploy_props "$A" 'dd/{id}:two' action "$TWO" "$P448"
+  local R; R="$(curl -gs "${BH[@]}" -X POST "$B/act/dd/1:two")"
+  case "$R" in *editor:ok*) ok "[$p] bob may set editor";; *) bad "[$p] bob may set editor — got '$R'";; esac
+  case "$R" in *doc:refused*) ok "[$p] the guest is refused on doc at the call";; *) bad "[$p] the guest was not refused on doc — got '$R'";; esac
+  body  "[$p] doc did not land" '"doc":"orig"' "${AH[@]}" "$B/act/dd/1"
+  code "[$p] alice seeds dd/3" 201 "${AH[@]}" -X PUT "${J[@]}" --data '{"editor":"alice","$policy":{"write":["public"]}}' "$B/act/dd/3"
+  code "[$p] alice seeds dd/3 doc" 204 "${AH[@]}" -X PUT "${J[@]}" --data '{"doc":"orig"}' "$B/act/dd/3"
+  body  "[$p] control: the stored editor sets doc" 'doc:ok' "${AH[@]}" -X POST --data solo "$B/act/dd/3:two"
+  body  "[$p] control: and it landed" 'by-alice' "${AH[@]}" "$B/act/dd/3"
+
+  deploy_props "$A" "ih:decl" action 'function invoke(i){ return "d"; }' "$P451"
+  code "[$p] alice seeds the holder ih" 201 "${AH[@]}" -X PUT "${J[@]}" --data '{"sec":"S3CRET","pub":"OPEN"}' "$B/act/ih"
+  deploy_props "$A" 'ih/{id}:rd' action "$RD" '[{"name":"unrelated"}]'
+  code "[$p] alice seeds the child ih/7" 201 "${AH[@]}" -X PUT "${J[@]}" --data '{"x":"1"}' "$B/act/ih/7"
+  body  "[$p] vacuity: data plane shows bob the public inherited value" 'OPEN' "${BH[@]}" "$B/act/ih/7"
+  body  "[$p] bob's bound get inherits the public member" 'OPEN' "${BH[@]}" -X POST "$B/act/ih/7:rd"
+  code  "[$p] bob's verb on the absent child runs" 200 "${BH[@]}" -X POST "$B/act/ih/8:rd"
+  nbody "[$p] bob's bound get on an absent child inherits nothing" 'OPEN' "${BH[@]}" -X POST "$B/act/ih/8:rd"
+  nbody "[$p] alice's bound get on an absent child inherits nothing" 'S3CRET' "${AH[@]}" -X POST "$B/act/ih/8:rd"
+  code  "[$p] the data plane reads the absent child as 404" 404 "${BH[@]}" "$B/act/ih/8"
+  deploy_props "$A" 'ih/{id}:rw' action "$RW" '[{"name":"rwnote"}]'
+  body  "[$p] after its own set, bob's bound get inherits the public member" 'OPEN' "${BH[@]}" -X POST "$B/act/ih/9:rw"
+  body  "[$p] the committed child shows the inherited value" 'OPEN' "${BH[@]}" "$B/act/ih/9"
+  nbody "[$p] bob never reads the owner-only holder member" 'S3CRET' "${BH[@]}" -X POST "$B/act/ih/7:rd"
+  body  "[$p] alice reads the owner-only holder member" 'S3CRET' "${AH[@]}" -X POST "$B/act/ih/7:rd"
+
+
+  # restactd#1273: get-at(self) is the bound get's view: the invocation's own buffered writes, the same gates.
+  local ga_lang ga_src ga_t ga_v ga_r ga_cas=1
+  case "$p" in */atomic-invocation) ga_cas=0 ;; esac
+  code "[$p] seed ga/other" 201 "${AH[@]}" -X PUT "${J[@]}" --data '{"note":"theirs","$policy":{"read":["public"],"write":["owner"]}}' "$B/act/ga/other"
+  for ga_lang in js py; do
+    if [ "$ga_lang" = js ]; then ga_t=text/javascript; ga_src="$GA_JS"; ga_v=ga
+    else ga_t=text/x-python; ga_src="$GA_PY"; ga_v=gp; [ "$HAVE_PY" = 1 ] || { skip "[$p] get-at(self) python cells: py runner not built"; continue; }; fi
+    say "[$p] get-at on the bound path ($ga_lang)"
+    code "[$p] deploy $ga_v/{id}:probe" 201 "${AH[@]}" -X POST -H "Content-Type: $ga_t" --data-binary "$ga_src" "$B/act/modules?verb=$ga_v/%7Bid%7D:probe&kind=action&exec=public&lang=$ga_t&$WALL"
+    code "[$p] seed $ga_v/st" 201 "${AH[@]}" -X PUT "${J[@]}" --data '{"note":"old","keep":"1"}' "$B/act/$ga_v/st"
+    exact "[$p] $ga_lang: set then get-at(self) sees the buffered value" 'x|x' "${AH[@]}" -X POST --data set "$B/act/$ga_v/fresh:probe"
+    body  "[$p] $ga_lang: and the commit landed" '"note":"x"' "${AH[@]}" "$B/act/$ga_v/fresh"
+    exact "[$p] $ga_lang: set-at(self) then get-at(self) sees the buffered value" 'y' "${AH[@]}" -X POST --data setat "$B/act/$ga_v/fresh2:probe"
+    exact "[$p] $ga_lang: remove-at(self) then get-at(self) is absent, as the bound get" 'none|none' "${AH[@]}" -X POST --data rmat "$B/act/$ga_v/st:probe"
+    nbody "[$p] $ga_lang: and the removal committed" '"note"' "${AH[@]}" "$B/act/$ga_v/st"
+    exact "[$p] $ga_lang: an object never written reads the same through get and get-at(self)" 'none|none' "${AH[@]}" -X POST --data absent "$B/act/$ga_v/never:probe"
+    code  "[$p] $ga_lang: and the read created nothing" 404 "${AH[@]}" "$B/act/$ga_v/never"
+    # ADR-0061: the comparand is what get-at returns, so two swaps on self in one call both land.
+    code "[$p] seed $ga_v/ctr" 201 "${AH[@]}" -X PUT "${J[@]}" --data '{"n":"5"}' "$B/act/$ga_v/ctr"
+    if [ "$ga_cas" = 1 ]; then
+      exact "[$p] $ga_lang: two set-at-if swaps on self in one call both land" '6|7|7' "${AH[@]}" -X POST --data cas2 "$B/act/$ga_v/ctr:probe"
+      body  "[$p] $ga_lang: and the second value is stored" '"n":"7"' "${AH[@]}" "$B/act/$ga_v/ctr"
+    else
+      code "[$p] $ga_lang: set-at-if on self is refused under atomic-invocation" 501 "${AH[@]}" -X POST --data cas2 "$B/act/$ga_v/ctr:probe"
+      body "[$p] $ga_lang: and the refused swap stored nothing" '"n":"5"' "${AH[@]}" "$B/act/$ga_v/ctr"
+    fi
+    exact "[$p] $ga_lang: get-at of a different path reads the store, not the bound buffer" 'theirs' "${AH[@]}" -X POST --data other "$B/act/$ga_v/fresh3:probe"
+    # C1: a caller who may write but not read gets the bound get's answer, whatever it buffered.
+    code "[$p] seed $ga_v/hid (owner-read, public-write)" 201 "${AH[@]}" -X PUT "${J[@]}" --data '{"note":"secret","$policy":{"read":["owner"],"write":["public"],"delete":["owner"]}}' "$B/act/$ga_v/hid"
+    ga_r="$(curl -gs "${BH[@]}" -X POST --data aclset "$B/act/$ga_v/hid:probe")"
+    case "$ga_r" in
+      *x*|*secret*) bad "[$p] $ga_lang: a non-reader's get-at(self) leaked: '$ga_r'" ;;
+      "${ga_r%%|*}|${ga_r%%|*}") ok "[$p] $ga_lang: a non-reader gets the same answer from get and get-at(self) ($ga_r)" ;;
+      *) bad "[$p] $ga_lang: a non-reader's get and get-at(self) disagree: '$ga_r'" ;;
+    esac
+    # A fresh copy: the non-reader's write above may have committed.
+    code "[$p] seed $ga_v/hid2" 201 "${AH[@]}" -X PUT "${J[@]}" --data '{"note":"secret","$policy":{"read":["owner"],"write":["public"],"delete":["owner"]}}' "$B/act/$ga_v/hid2"
+    exact "[$p] $ga_lang: control: the owner reads its buffered write through both" 'x|x' "${AH[@]}" -X POST --data aclset "$B/act/$ga_v/hid2:probe"
+  done
+
+  case "$p" in isolation/*) ;; *)
+    deploy_props "$A" "rs:decl" action 'function invoke(i){ return "d"; }' "$PPUB"
+    code "[$p] rs holds FAR"        201 "${AH[@]}" -X PUT "${J[@]}" --data '{"pub":"FAR"}'  "$B/act/rs"
+    code "[$p] rs/m holds NEAR"     201 "${AH[@]}" -X PUT "${J[@]}" --data '{"pub":"NEAR"}' "$B/act/rs/m"
+    code "[$p] rs/m/c holds no pub" 201 "${AH[@]}" -X PUT "${J[@]}" --data '{"x":"1"}'      "$B/act/rs/m/c"
+    deploy_props "$A" 'rs/m/c:view' function "$VIEW" "$PPUB" "&produces=$UIJSON"
+    local hdrs rs
+    hdrs="$(curl -gs -D - -o /dev/null "${AH[@]}" "$B/act/rs/m/c:view")"
+    rs="$(printf '%s' "$hdrs" | tr -d '\r' | sed -n 's/^[Rr]estact-[Rr]ead-[Ss]et: //p')"
+    [ -n "$rs" ] && ok "[$p] the ui+json response carries a read set ($rs)" || bad "[$p] no Restact-Read-Set header: $hdrs"
+    case ", $rs," in *", rs/m/c,"*) ok "[$p] the bound object is recorded";; *) bad "[$p] bound object missing from '$rs'";; esac
+    case ", $rs," in *", rs/m,"*) ok "[$p] the holder that supplied the value is recorded";; *) bad "[$p] holder rs/m missing from '$rs'";; esac
+    case ", $rs," in *", rs,"*) bad "[$p] a farther ancestor is recorded: '$rs'";; *) ok "[$p] only the supplying holder is recorded";; esac
+  ;; esac
+
+  # (4)-(5b) typed values (Rust probe + JS), U+0000 refusal, 65536 doc ceiling
+  local cas_ok=1; case "$p" in */atomic-invocation) cas_ok=0 ;; esac
+  say "[$p] (4)-(5b) typed property values, U+0000 refusal, document ceiling"
+  if need_probe "[$p] obj-probe cells"; then
+    code "[$p] deploy tp/{id}:probe" 201 "${AH[@]}" -X POST --data-binary @"$OBJ_PROBE" "$B/act/modules?verb=tp/{id}:probe&kind=action&exec=public&$WALL"
+    code "[$p] alice seeds tp/1" 201 "${AH[@]}" -X PUT "${J[@]}" --data '{"n":5,"s":"5","o":{"z":1,"a":2}}' "$B/act/tp/1"
+    pr() { curl -gs "${AH[@]}" -X POST --data-binary "$1" "$B/act/tp/1:probe"; }
+    prcode() { code "$1" "$2" "${AH[@]}" -X POST --data-binary "$3" "$B/act/tp/1:probe"; }
+    exp1() { local g; g="$(pr "$3")"; [ "$g" = "$2" ] && ok "$1" || bad "$1 — wanted '$2', got '$g'"; }
+    exp1 "[$p] get of a stored number is json:5" 'json:5' 'gett n'
+    exp1 "[$p] get of a stored string \"5\" is text:5" 'text:5' 'gett s'
+    exp1 "[$p] get of a stored object is canonical json" 'json:{"a":2,"z":1}' 'gett o'
+    exp1 "[$p] get of an absent member is none" '<none>' 'gett nope'
+    exp1 "[$p] get-at of a stored number is json:5" 'json:5' 'getatt tp/1 n'
+    exp1 "[$p] set of a json number is ok" 'ok' 'setj k2 5'
+    body "[$p] and the data plane shows it typed" '"k2":5' "${AH[@]}" "$B/act/tp/1"
+    exp1 "[$p] set-at of a json object is ok" 'ok' 'setatj tp/1 k3 {"a":[1]}'
+    body "[$p] and the data plane shows it typed" '"k3":{"a":[1]}' "${AH[@]}" "$B/act/tp/1"
+    exp1 "[$p] text set of 5 stores string" 'ok' 'set k4 5'
+    body "[$p] data plane shows quoted string" '"k4":"5"' "${AH[@]}" "$B/act/tp/1"
+    exp1 "[$p] json string stored as string" 'ok' 'setj k5 "abc"'
+    exp1 "[$p] reads back as text" 'text:abc' 'gett k5'
+    prcode "[$p] set of json null is refused 422" 422 'setj kn null'
+    body   "[$p] refusal names invalid-input" 'invalid-input' "${AH[@]}" -X POST --data-binary 'setj kn null' "$B/act/tp/1:probe"
+    nbody  "[$p] nothing stored under kn" '"kn"' "${AH[@]}" "$B/act/tp/1"
+    prcode "[$p] set of malformed json is refused 422" 422 'setj kb {oops'
+    if [ "$cas_ok" = 1 ]; then
+      exp1 "[$p] set-at-if typed expected matches" 'ok' 'cas tp/1 n 6 j:5'
+      body "[$p] swap landed typed" '"n":6' "${AH[@]}" "$B/act/tp/1"
+      prcode "[$p] TEXT expected never matches number (412)" 412 'cas tp/1 n 7 t:6'
+      body   "[$p] number unchanged" '"n":6' "${AH[@]}" "$B/act/tp/1"
+      prcode "[$p] JSON expected never matches string (412)" 412 'cas tp/1 s 9 j:5'
+      exp1 "[$p] text expected matches string" 'ok' 'cas tp/1 s 9 t:5'
+      body "[$p] new json value landed" '"s":9' "${AH[@]}" "$B/act/tp/1"
+      exp1 "[$p] object expected matches canonically" 'ok' 'cas tp/1 o 1 j:{"z":1,"a":2}'
+      prcode "[$p] expected none on present is 412" 412 'cas tp/1 n 1 -'
+      exp1 "[$p] expected none on absent creates" 'ok' 'cas tp/1 fresh 1 -'
+    fi
+  fi
+
+  code "[$p] deploy ty/{id}:js" 201 "${AH[@]}" -X POST -H 'Content-Type: text/javascript' --data-binary "$TJ" "$B/act/modules?verb=ty/{id}:js&kind=action&exec=public&lang=text/javascript&$WALL"
+  code "[$p] alice seeds ty/1" 201 "${AH[@]}" -X PUT "${J[@]}" --data '{"n":5,"s":"abc","sn":"5","o":{"a":[1]},"b":true,"z":{"z":1,"a":2}}' "$B/act/ty/1"
+  js() { curl -gs "${AH[@]}" -X POST --data "$1" "$B/act/ty/1:js"; }
+  jbody() { local g; g="$(js "$3")"; case "$g" in *"$2"*) ok "$1";; *) bad "$1 — wanted *$2*, got '$g'";; esac; }
+  jcode() { code "$1" "$2" "${AH[@]}" -X POST --data "$3" "$B/act/ty/1:js"; }
+  jbody "[$p] js obj.get number" '{"t":"number","arr":false,"v":5}' '{"op":"get","k":"n"}'
+  jbody "[$p] js obj.get string" '{"t":"string","arr":false,"v":"abc"}' '{"op":"get","k":"s"}'
+  jbody "[$p] js obj.get string 5" '{"t":"string","arr":false,"v":"5"}' '{"op":"get","k":"sn"}'
+  jbody "[$p] js obj.get boolean" '{"t":"boolean","arr":false,"v":true}' '{"op":"get","k":"b"}'
+  jbody "[$p] js obj.get object" '{"t":"object","arr":false,"v":{"a":[1]}}' '{"op":"get","k":"o"}'
+  jbody "[$p] js obj.get absent" '"t":"none"' '{"op":"get","k":"nope"}'
+  jbody "[$p] js obj.set(k, 5)" 'ok' '{"op":"set","k":"n2","v":5}'
+  body  "[$p] data plane number" '"n2":5' "${AH[@]}" "$B/act/ty/1"
+  jbody "[$p] js obj.set(k, {a:[1]})" 'ok' '{"op":"set","k":"o2","v":{"a":[1]}}'
+  body  "[$p] data plane object" '"o2":{"a":[1]}' "${AH[@]}" "$B/act/ty/1"
+  jbody "[$p] js obj.set(k, \"5\")" 'ok' '{"op":"set","k":"s2","v":"5"}'
+  body  "[$p] data plane quoted string" '"s2":"5"' "${AH[@]}" "$B/act/ty/1"
+  jbody "[$p] js obj.set(k, true)" 'ok' '{"op":"set","k":"b2","v":true}'
+  body  "[$p] data plane boolean" '"b2":true' "${AH[@]}" "$B/act/ty/1"
+  jcode "[$p] js obj.set undefined -> 422" 422 '{"op":"setundef","k":"u"}'
+  body  "[$p] names invalid-input" 'invalid-input' "${AH[@]}" -X POST --data '{"op":"setundef","k":"u"}' "$B/act/ty/1:js"
+  jcode "[$p] js obj.set null -> 422" 422 '{"op":"setnull","k":"nl"}'
+  body  "[$p] names invalid-input" 'invalid-input' "${AH[@]}" -X POST --data '{"op":"setnull","k":"nl"}' "$B/act/ty/1:js"
+  nbody "[$p] neither stored" '"nl"' "${AH[@]}" "$B/act/ty/1"
+  if [ "$cas_ok" = 1 ]; then
+    jbody "[$p] js setAtIf object canonical match" 'ok' '{"op":"cas","path":"ty/1","k":"z","v":{"w":0},"exp":{"a":2,"z":1}}'
+    body  "[$p] swap landed" '"z":{"w":0}' "${AH[@]}" "$B/act/ty/1"
+    jcode "[$p] js setAtIf string 5 != number 5 (412)" 412 '{"op":"cas","path":"ty/1","k":"n","v":6,"exp":"5"}'
+    jbody "[$p] js setAtIf number 5 == 5" 'ok' '{"op":"cas","path":"ty/1","k":"n","v":6,"exp":5}'
+    body  "[$p] number landed" '"n":6' "${AH[@]}" "$B/act/ty/1"
+    jcode "[$p] js setAtIf number != string (412)" 412 '{"op":"cas","path":"ty/1","k":"s","v":"x","exp":5}'
+  fi
+
+  # U+0000 refusal + 65536 doc ceiling
+  code "[$p] alice seeds tp/2" 201 "${AH[@]}" -X PUT "${J[@]}" --data '{"x":"1"}' "$B/act/tp/2"
+  pnul() { local out; out="$(printf "$2" | curl -gs -w '\n%{http_code}' "${AH[@]}" -X POST --data-binary @- "$B/act/tp/1:probe")"
+    case "$out" in *$'\n'422) case "$out" in *invalid-input*) ok "$1";; *) bad "$1 — 422 without invalid-input: '$out'";; esac;; *) bad "$1 — wanted 422, got '$out'";; esac; }
+  jnul() { local out; out="$(curl -gs -w '\n%{http_code}' "${AH[@]}" -X POST --data "$2" "$B/act/ty/1:js")"
+    case "$out" in *$'\n'422) case "$out" in *invalid-input*) ok "$1";; *) bad "$1 — 422 without invalid-input: '$out'";; esac;; *) bad "$1 — wanted 422, got '$out'";; esac; }
+  if need_probe "[$p] obj-probe cells"; then
+    pnul "[$p] probe set raw NUL -> 422" 'set kz a\0b'
+    pnul "[$p] probe setj \\u0000 -> 422" 'setj kz "a\\u0000b"'
+    pnul "[$p] probe set NUL name -> 422" 'set a\0b 1'
+    pnul "[$p] probe setj NUL name -> 422" 'setj a\0b 1'
+    pnul "[$p] probe set-at NUL -> 422" 'setat tp/2 kz a\0b'
+    pnul "[$p] probe set-at-json NUL -> 422" 'setatj tp/2 kz "a\\u0000b"'
+    pnul "[$p] probe set-at NUL name -> 422" 'setat tp/2 a\0b 1'
+    exp1 "[$p] control: U+0001 accepted" 'ok' 'setj kc "a\u0001b"'
+  fi
+  jnul "[$p] js obj.set NUL -> 422" '{"op":"set","k":"z","v":"a\u0000b"}'
+  jnul "[$p] js obj.set NUL name -> 422" '{"op":"set","k":"a\u0000b","v":1}'
+  jnul "[$p] js obj.set nested NUL -> 422" '{"op":"set","k":"z","v":{"a":["\u0000"]}}'
+  jnul "[$p] js obj.setAt NUL -> 422" '{"op":"setat","path":"tp/2","k":"z","v":"a\u0000b"}'
+  jnul "[$p] js obj.setAt NUL name -> 422" '{"op":"setat","path":"tp/2","k":"a\u0000b","v":1}'
+  for o in tp/1 tp/2; do
+    need_probe "[$p] obj-probe read" && nbody "[$p] nothing named kz on $o" '"kz"' "${AH[@]}" "$B/act/$o"
+    nbody "[$p] no U+0000 on $o" '\u0000' "${AH[@]}" "$B/act/$o"
+  done
+  nbody "[$p] nothing named z by refused js" '"z":"a' "${AH[@]}" "$B/act/ty/1"
+  nbody "[$p] no U+0000 on ty/1" '\u0000' "${AH[@]}" "$B/act/ty/1"
+  # After the no-U+0000 reads: the control stores the characters backslash-u0000, which those reads would match.
+  if need_probe "[$p] obj-probe cells"; then
+    exp1 "[$p] control: backslash-u0000 text accepted" 'ok' 'setj kd "a\\u0000b"'
+    body "[$p] control: reads back as text" '"kd":"a\\u0000b"' "${AH[@]}" "$B/act/tp/1"
+  fi
+  jbody "[$p] control: js backslash-u0000 accepted" 'ok' '{"op":"set","k":"zc","v":"a\\u0000b"}'
+
+  objs() { awk -v n="$1" 'BEGIN{printf "["; for(i=0;i<n;i++) printf "%s{\"a\":0}", (i?",":""); printf "]"}'; }
+  local CEIL=65536 IN="$RUN_DIR/ceiling.in" c out o
+  code "[$p] deploy ty/{id}:big" 201 "${AH[@]}" -X POST -H 'Content-Type: text/javascript' --data-binary "$TBIG" "$B/act/modules?verb=ty/{id}:big&kind=action&exec=public&lang=text/javascript&fuel=50000000000&$WALL"
+  for o in tp/31 tp/32 tp/33 ty/31 ty/32 ty/33 ty/34; do
+    code "[$p] alice seeds $o" 201 "${AH[@]}" -X PUT "${J[@]}" --data '{"x":"1"}' "$B/act/$o"
+  done
+  vref() { local d="$1" url="$2" out; shift 2; out="$(curl -gs -w '\n%{http_code}' "${AH[@]}" -X POST "$@" "$url")"
+    case "$out" in *$'\n'422) case "$out" in *invalid-input*) ok "$d";; *) bad "$d — 422 without invalid-input: '${out:0:300}'";; esac;; *) bad "$d — wanted 422, got '${out:0:300}'";; esac; }
+  if need_probe "[$p] obj-probe cells"; then
+    { printf 'setj kbig '; objs $((CEIL+1)); } >"$IN"
+    vref "[$p] probe set 65537 objects -> 422" "$B/act/tp/31:probe" --data-binary @"$IN"
+    { printf 'setatj tp/32 kbig '; objs $((CEIL+1)); } >"$IN"
+    vref "[$p] probe set-at 65537 objects -> 422" "$B/act/tp/31:probe" --data-binary @"$IN"
+    if [ "$cas_ok" = 1 ]; then
+      { printf 'cas tp/32 kbig '; objs $((CEIL+1)); printf ' -'; } >"$IN"
+      vref "[$p] probe set-at-if 65537 objects -> 422" "$B/act/tp/31:probe" --data-binary @"$IN"
+    fi
+    # The parsed-size cap is met well below the count ceiling, so the controls stay under it.
+    { printf 'setj kok '; objs 18000; } >"$IN"
+    out="$(curl -gs "${AH[@]}" -X POST --data-binary @"$IN" "$B/act/tp/33:probe")"
+    [ "$out" = ok ] && ok "[$p] control: probe stores 18000 objects" || bad "[$p] control: probe wanted ok, got '${out:0:300}'"
+  fi
+  vref "[$p] js obj.set 65537 objects -> 422" "$B/act/ty/31:big" --data '{"k":"kbig","n":65537}'
+  vref "[$p] js obj.setAt 65537 objects -> 422" "$B/act/ty/31:big" --data '{"path":"ty/32","k":"kbig","n":65537}'
+  for o in tp/31 tp/32 ty/31 ty/32; do nbody "[$p] nothing named kbig on $o" '"kbig"' "${AH[@]}" "$B/act/$o"; done
+  code "[$p] js obj.set 22000 objects fits" 200 "${AH[@]}" -X POST --data '{"k":"ta","n":22000}' "$B/act/ty/33:big"
+  c="$(curl -gs -o /dev/null -w '%{http_code}' "${AH[@]}" -X POST --data '{"k":"tb","n":22000}' "$B/act/ty/33:big")"
+  case "$c" in 413) ok "[$p] second 22000 objects refused (HTTP $c)";; *) bad "[$p] second 22000 wanted 413, got $c";; esac
+  nbody "[$p] refused second property not stored" '"tb"' "${AH[@]}" "$B/act/ty/33"
+  out="$(curl -gs "${AH[@]}" -X POST --data '{"k":"kok","n":18000}' "$B/act/ty/34:big")"
+  [ "$out" = ok ] && ok "[$p] control: js stores 18000 objects" || bad "[$p] control: js wanted ok, got '${out:0:300}'"
+
+  # (9) set-at-if for writer who may not read (conditional only)
+  if [ "$cas_ok" = 1 ]; then
+    local DROPP='{"read":["owner"],"write":["public"],"delete":["owner"]}' OPENP='{"read":["public"],"write":["public"],"delete":["owner"]}'
+    say "[$p] (9) set-at-if for a writer who may not read"
+    pcas() { code "$1" "$2" "${BH[@]}" -X POST --data-binary "$3" "$B/act/tp/1:probe"; }
+    jcas() { code "$1" "$2" "${BH[@]}" -X POST --data "$3" "$B/act/ty/1:js"; }
+    need_probe "[$p] obj-probe vacuity" && code "[$p] vacuity: bob runs probe" 200 "${BH[@]}" -X POST --data-binary 'gett nope' "$B/act/tp/1:probe"
+    code "[$p] alice creates drop box nr/1" 201 "${AH[@]}" -X PUT "${J[@]}" --data "{\"k\":\"x\",\"\$policy\":$DROPP}" "$B/act/nr/1"
+    code "[$p] control: bob cannot read nr/1" 404 "${BH[@]}" "$B/act/nr/1"
+    if need_probe "[$p] obj-probe cells"; then
+      pcas "[$p] probe: stored value -> 412" 412 'cas nr/1 k "bob" t:x'
+      pcas "[$p] probe: wrong value -> 412" 412 'cas nr/1 k "bob" t:zzz'
+      pcas "[$p] probe: none -> 412" 412 'cas nr/1 k "bob" -'
+    fi
+    jcas "[$p] js: stored value -> 412" 412 '{"op":"cas","path":"nr/1","k":"k","v":"bob","exp":"x"}'
+    jcas "[$p] js: wrong value -> 412" 412 '{"op":"cas","path":"nr/1","k":"k","v":"bob","exp":"zzz"}'
+    jcas "[$p] js: none -> 412" 412 '{"op":"cas","path":"nr/1","k":"k","v":"bob"}'
+    body "[$p] stored value never changed" '"k":"x"' "${AH[@]}" "$B/act/nr/1"
+    if need_probe "[$p] obj-probe cells"; then
+      code "[$p] alice creates nr/2" 201 "${AH[@]}" -X PUT "${J[@]}" --data "{\"k\":\"x\",\"\$policy\":$DROPP}" "$B/act/nr/2"
+      code "[$p] control: alice stale -> 412" 412 "${AH[@]}" -X POST --data-binary 'cas nr/2 k "alice" t:zzz' "$B/act/tp/1:probe"
+      code "[$p] control: alice match lands" 200 "${AH[@]}" -X POST --data-binary 'cas nr/2 k "alice" t:x' "$B/act/tp/1:probe"
+      body "[$p] control: stored" '"k":"alice"' "${AH[@]}" "$B/act/nr/2"
+    fi
+    deploy_props "$A" "nrf:decl" action 'function invoke(i){ return "d"; }' '[{"name":"f","final":true,"acl":{"read":["public"],"write":["public"]}}]'
+    code "[$p] alice creates final drop box nrf" 201 "${AH[@]}" -X PUT "${J[@]}" --data "{\"f\":\"x\",\"\$policy\":$DROPP}" "$B/act/nrf"
+    jcas "[$p] js: set final stored value -> 412" 412 '{"op":"cas","path":"nrf","k":"f","v":"bob","exp":"x"}'
+    jcas "[$p] js: set final none -> 412" 412 '{"op":"cas","path":"nrf","k":"f","v":"bob"}'
+    body "[$p] final value unchanged" '"f":"x"' "${AH[@]}" "$B/act/nrf"
+    body "[$p] control: alice told property-final" 'property-final' "${AH[@]}" -X POST --data '{"op":"cas","path":"nrf","k":"f","v":"alice","exp":"x"}' "$B/act/ty/1:js"
+
+    deploy_props "$A" "nrm:decl" action 'function invoke(i){ return "d"; }' '[{"name":"m","acl":{"read":["owner"],"write":["public"]}}]'
+    code "[$p] alice creates nrm" 201 "${AH[@]}" -X PUT "${J[@]}" --data "{\"m\":\"x\",\"open\":\"o\",\"\$policy\":$OPENP}" "$B/act/nrm"
+    code "[$p] control: bob reads nrm" 200 "${BH[@]}" "$B/act/nrm"
+    nbody "[$p] control: not member m" '"m"' "${BH[@]}" "$B/act/nrm"
+    if need_probe "[$p] obj-probe cells"; then
+      pcas "[$p] probe: member stored -> 412" 412 'cas nrm m "bob" t:x'
+      pcas "[$p] probe: member wrong -> 412" 412 'cas nrm m "bob" t:zzz'
+      pcas "[$p] probe: member none -> 412" 412 'cas nrm m "bob" -'
+    fi
+    jcas "[$p] js: member stored -> 412" 412 '{"op":"cas","path":"nrm","k":"m","v":"bob","exp":"x"}'
+    jcas "[$p] js: member none -> 412" 412 '{"op":"cas","path":"nrm","k":"m","v":"bob"}'
+    body "[$p] member unchanged" '"m":"x"' "${AH[@]}" "$B/act/nrm"
+    if need_probe "[$p] obj-probe cells"; then
+      pcas "[$p] control: readable member swaps" 200 'cas nrm open "bob" t:o'
+      pcas "[$p] control: mismatch -> 412" 412 'cas nrm open "bob2" t:o'
+    fi
+    code "[$p] alice creates nr/3" 201 "${AH[@]}" -X PUT "${J[@]}" --data "{\"k\":\"x\",\"\$policy\":$DROPP}" "$B/act/nr/3"
+    deploy_props "$A" "nrr:go" action 'function invoke(i){ obj.setAtIf("nr/3","k","viaowner","x"); return "ok"; }' '[{"name":"nrrnote"}]' '&runs_as=owner'
+    body "[$p] control: runs_as=owner swaps" 'ok' "${BH[@]}" -X POST "$B/act/nrr:go"
+    body "[$p] control: landed" '"k":"viaowner"' "${AH[@]}" "$B/act/nr/3"
+    if need_probe "[$p] obj-probe cells"; then
+      pcas "[$p] probe: none creates at free path" 200 'cas nrfree k "first" -'
+      pcas "[$p] probe: second create-if-absent -> 412" 412 'cas nrfree k "second" -'
+      body "[$p] first value stands" '"k":"first"' "${BH[@]}" "$B/act/nrfree"
+    fi
+  fi
+
+  # (7) declared defaults
+  say "[$p] (7) declared default applies only to inherit instance member"
+  deploy_props "$A" 'w/{id}:dflt' action "$D1106" "$P1106"
+  code "[$p] alice seeds w/1" 201 "${AH[@]}" -X PUT "${J[@]}" --data '{}' "$B/act/w/1"
+  R="$(curl -gs "${AH[@]}" -X POST "$B/act/w/1:dflt")"
+  case "$R" in *tint=*) ok "[$p] vacuity: verb ran ($R)";; *) bad "[$p] verb output: '$R'";; esac
+  case "$R" in *'tint="blue"/"blue"'*) ok "[$p] inherit member reads default";; *) bad "[$p] inherit default missing: '$R'";; esac
+  case "$R" in *'color=none/none'*) ok "[$p] non-inherit reads absent";; *) bad "[$p] non-inherit read default: '$R'";; esac
+  case "$R" in *'tally=none/none'*) ok "[$p] shared reads absent";; *) bad "[$p] shared read default: '$R'";; esac
+  local G; G="$(curl -gs "${AH[@]}" "$B/act/w/1")"
+  case "$G" in *'"tint":"blue"'*) ok "[$p] data plane shows inherit default";; *) bad "[$p] data plane lacks inherit default: '$G'";; esac
+  case "$G" in *'"color"'*) bad "[$p] data plane shows non-inherit default: '$G'";; *) ok "[$p] data plane shows no non-inherit default";; esac
+  local R2; R2="$(curl -gs "${AH[@]}" -X POST "$B/act/w/2:dflt")"
+  case "$R2" in *tint=*) ok "[$p] vacuity: verb ran on absent w/2";; *) bad "[$p] absent w/2 output: '$R2'";; esac
+  case "$R2" in *'tint=none/'*) ok "[$p] absent object's inherit default reads absent";; *) bad "[$p] absent w/2 read default: '$R2'";; esac
+  deploy_props "$A" 'w/{id}:gat' action 'function invoke(i){ var v=obj.getAt("w/3","tint"); return (v===null||v===undefined)?"none":JSON.stringify(v); }' '[{"name":"gatnote"}]'
+  exact "[$p] get-at of absent path's inherit default reads absent" 'none' "${AH[@]}" -X POST "$B/act/w/1:gat"
+  code "[$p] data plane reads absent w/2 as 404" 404 "${AH[@]}" "$B/act/w/2"
+  deploy_props "$A" 'w/{id}:rwd' action 'function invoke(i){ obj.set("rwnote","1"); return JSON.stringify(obj.get("tint")); }' '[{"name":"rwnote"}]'
+  exact "[$p] after its own set bound get reads inherit default" '"blue"' "${AH[@]}" -X POST "$B/act/w/4:rwd"
+
+  # (6) corrupt-store fail-closed (restarts on same $DATA; also verifies remove persistence on inproc/conditional)
+  say "[$p] (6) unresolvable own policy fails closed on blob PUT and bound set/remove"
+  deploy_props "$A" 'cr/{id}:op' action "$BADOP" '[{"name":"unrelated"}]'
+  deploy_props "$A" 'cp/{id}:op' action "$BADOP" '[{"name":"unrelated"}]'
+  deploy_props "$A" 'co/{id}:op' action "$BADOP" '[{"name":"unrelated"}]'
+  code "[$p] alice seeds cr/1" 201 "${AH[@]}" -X PUT "${J[@]}" --data '{"x":"0","$policy":{"read":["public"],"write":["public"]}}' "$B/act/cr/1"
+  code "[$p] alice seeds cp/1" 201 "${AH[@]}" -X PUT "${J[@]}" --data '{"x":"0","$policy":{"read":["public"],"write":["public"]}}' "$B/act/cp/1"
+  code "[$p] alice seeds co/1" 201 "${AH[@]}" -X PUT "${J[@]}" --data '{"x":"0","$policy":{"read":["public"],"write":["public"]}}' "$B/act/co/1"
+  body "[$p] vacuity: before edit bob's bound set lands on cr/1" 'ok' "${BH[@]}" -X POST --data set "$B/act/cr/1:op"
+  [ -n "$BLOB" ] || { BLOB="$(mktemp "${TMPDIR:-/tmp}/restact-object-parity-blob.XXXXXX")"; printf 'PNG' >"$BLOB"; }
+
+  stop_host
+  corrupt_store cr/1 cp/1 co/1 || return
+  launch_host RESTACT_OBJECT_BINDING=implicit RESTACT_JWT_SECRET="$SECRET" "$@" || return
+  for o in cr/1 cp/1 co/1; do
+    code "[$p] control: GET $o -> 503" 503 "${BH[@]}" "$B/act/$o"
+    code "[$p] control: JSON PUT $o -> 503" 503 "${BH[@]}" -X PUT "${J[@]}" --data '{"x":"9"}' "$B/act/$o"
+    code "[$p] blob PUT $o -> 503" 503 "${BH[@]}" -X PUT -H 'Content-Type: image/png' --data-binary @"$BLOB" "$B/act/$o"
+    code "[$p] guest sees refusal at call ($o)" 200 "${BH[@]}" -X POST --data set "$B/act/$o:op"
+    body "[$p] bound set $o unavailable (stranger)" 'unavailable' "${BH[@]}" -X POST --data set "$B/act/$o:op"
+    body "[$p] bound set $o unavailable (owner)" 'unavailable' "${AH[@]}" -X POST --data set "$B/act/$o:op"
+    body "[$p] bound remove $o unavailable (stranger)" 'unavailable' "${BH[@]}" -X POST --data rem "$B/act/$o:op"
+    body "[$p] bound remove $o unavailable (owner)" 'unavailable' "${AH[@]}" -X POST --data rem "$B/act/$o:op"
+  done
+}
+
+atomic_inherit_leg() {
+  local m="$1" A BOB JS PROPS out st
+  need_js "[$m] atomic inherited-holder gate" || return 0
+  A=(-H "Authorization: Bearer $(mint alice)")
+  BOB=(-H "Authorization: Bearer $(mint bob)")
+  JS=(-X POST -H 'Content-Type: text/javascript')
+  PROPS='{"dataProperties":[{"name":"sec","inherit":true,"acl":{"read":["owner"],"write":["owner"]}},{"name":"pub","inherit":true,"acl":{"read":["public"],"write":["owner"]}}]}'
+  say "[$m] Inherited values gated at the holder under atomic-invocation (restact#407)"
+  code "[$m] alice deploys aih:decl" 201 "${A[@]}" "${JS[@]}" --data-binary 'function invoke(i){ return "decl"; }' "$B/act/modules?verb=aih:decl&kind=action&exec=public&lang=text/javascript&$WALL"
+  code "[$m] alice declares sec/pub" 204 "${A[@]}" -X PUT -H "$JA" -d "$PROPS" "$B/act/aih:decl/props"
+  code "[$m] alice stores holder aih" 201 "${A[@]}" -X PUT -H "$JA" -d '{"sec":"S3CRET","pub":"OPEN"}' "$B/act/aih"
+  code "[$m] alice deploys aih/{id}:rd" 201 "${A[@]}" "${JS[@]}" --data-binary 'function invoke(i){ var s=obj.get("sec"); obj.set("touched","1"); return String(s); }' "$B/act/modules?verb=aih/{id}:rd&kind=action&exec=public&lang=text/javascript&$WALL"
+  code "[$m] alice declares probe members" 204 "${A[@]}" -X PUT -H "$JA" -d "$PROPS" "$B/act/aih/{id}:rd/props"
+  code "[$m] alice deploys aihx:go" 201 "${A[@]}" "${JS[@]}" --data-binary 'function invoke(i){ obj.setAt("aih/9","x","1"); return String(obj.getAt("aih/9","sec")); }' "$B/act/modules?verb=aihx:go&kind=action&exec=public&lang=text/javascript&$WALL"
+  nbody "[$m] bob: bound get sec on pending child hides holder value" 'S3CRET' "${BOB[@]}" -X POST "$B/act/aih/7:rd"
+  body  "[$m] writing invocation committed (alice sees touched)" 'touched' "${A[@]}" "$B/act/aih/7"
+  out="$(curl -gs -w '\n%{http_code}' "${BOB[@]}" -X POST "$B/act/aihx:go")"
+  st="${out##*$'\n'}"; out="${out%$'\n'*}"
+  if [ "$st" = 200 ] && [[ "$out" != *S3CRET* ]]; then ok "[$m] bob: foreign get-at on child he creates hides holder value"
+  else bad "[$m] bob: foreign get-at on child he creates (HTTP $st): $out"; fi
+}
+
+# ---- Group 5 helpers: Policy Inheritance (ADR-0062) + Identity Scrub (restactd#1495) ------------
+ANCHOR_SHARED='{"$policy":{"inherit":true,"read":["owner","sub:bob"],"write":["owner","sub:bob"],"delete":["owner"]}}'
+ANCHOR_REVOKED='{"$policy":{"inherit":true,"read":["owner"],"write":["owner"],"delete":["owner"]}}'
+ANCHOR_UNMARKED='{"$policy":{"read":["public"],"write":["owner"],"delete":["owner"]}}'
+
+policy_inheritance_suite() {
+  local m="$1" AH BH CH
+  AH=(-H "Authorization: Bearer $(mint alice)")
+  BH=(-H "Authorization: Bearer $(mint bob)")
+  CH=(-H "Authorization: Bearer $(mint carol)")
+  say "[$m] prefix-inherited object policy (ADR-0062)"
+  body "[$m] feature token object-policy-inheritance present" "object-policy-inheritance" "$B/.well-known/restact"
+  code "[$m] alice creates marked anchor piws" 201 -X PUT "${AH[@]}" -H "$JA" -d "$ANCHOR_SHARED" "$B/act/piws"
+  code "[$m] alice writes child piws/pages/p1" 201 -X PUT "${AH[@]}" -H "$JA" -d '{"body":"secret"}' "$B/act/piws/pages/p1"
+  code "[$m] alice writes deep child piws/pages/p1/blocks/b1" 201 -X PUT "${AH[@]}" -H "$JA" -d '{"text":"deep"}' "$B/act/piws/pages/p1/blocks/b1"
+  code "[$m] owner alice reads child" 200 "${AH[@]}" "$B/act/piws/pages/p1"
+  code "[$m] editor bob reads child" 200 "${BH[@]}" "$B/act/piws/pages/p1"
+  code "[$m] stranger carol 404 on child" 404 "${CH[@]}" "$B/act/piws/pages/p1"
+  code "[$m] anonymous 404 on child" 404 "$B/act/piws/pages/p1"
+  code "[$m] stranger carol 404 at depth 3" 404 "${CH[@]}" "$B/act/piws/pages/p1/blocks/b1"
+  code "[$m] owner alice reads depth 3" 200 "${AH[@]}" "$B/act/piws/pages/p1/blocks/b1"
+  body "[$m] source is the anchor path" '"source":"piws"' "${AH[@]}" "$B/act/piws/pages/p1?meta=policy"
+  code "[$m] stranger carol cannot first-write under tree (404)" 404 -X PUT "${CH[@]}" -H "$JA" -d '{"body":"sneak"}' "$B/act/piws/pages/p2"
+  code "[$m] editor bob first-writes under tree (201)" 201 -X PUT "${BH[@]}" -H "$JA" -d '{"body":"legit"}' "$B/act/piws/pages/p2"
+  code "[$m] carol still 404 on bob-authored child" 404 "${CH[@]}" "$B/act/piws/pages/p2"
+  code "[$m] editor bob cannot rewrite child \$policy (403)" 403 -X PUT "${BH[@]}" -H "$JA" -d '{"$policy":{"read":["public"]}}' "$B/act/piws/pages/p2"
+  code "[$m] anchor owner alice may rewrite child \$policy (204)" 204 -X PUT "${AH[@]}" -H "$JA" -d '{"$policy":{"read":["public"]}}' "$B/act/piws/pages/p2"
+  code "[$m] anonymous reads the now-public child" 200 "$B/act/piws/pages/p2"
+  code "[$m] alice revokes bob at the root" 204 -X PUT "${AH[@]}" -H "$JA" -d "$ANCHOR_REVOKED" "$B/act/piws"
+  code "[$m] bob loses access to governed child p1" 404 "${BH[@]}" "$B/act/piws/pages/p1"
+  code "[$m] alice still reads p1" 200 "${AH[@]}" "$B/act/piws/pages/p1"
+  code "[$m] alice unmarks the anchor" 204 -X PUT "${AH[@]}" -H "$JA" -d "$ANCHOR_UNMARKED" "$B/act/piws"
+  code "[$m] subtree is public again — anonymous reads p1" 200 "$B/act/piws/pages/p1"
+  code "[$m] alice creates sq-anc/inner" 201 -X PUT "${AH[@]}" -H "$JA" -d '{"body":"mine"}' "$B/act/sq-anc/inner"
+  code "[$m] bob PUT sq-anc above it -> 409" 409 -X PUT "${BH[@]}" -H "$JA" -d '{"$policy":{"inherit":true,"read":["owner"],"write":["owner"],"delete":["owner"]}}' "$B/act/sq-anc"
+  body "[$m] ... with ancestor-claim code" '"restact_code":"ancestor-claim"' -X PUT "${BH[@]}" -H "$JA" -d '{"$policy":{"inherit":true,"read":["owner"],"write":["owner"],"delete":["owner"]}}' "$B/act/sq-anc"
+  code "[$m] refused anchor does not exist" 404 "${AH[@]}" "$B/act/sq-anc"
+  code "[$m] alice's object is untouched" 200 "${AH[@]}" "$B/act/sq-anc/inner"
+  code "[$m] alice may create the anchor" 201 -X PUT "${AH[@]}" -H "$JA" -d '{"$policy":{"inherit":true,"read":["owner"],"write":["owner"],"delete":["owner"]}}' "$B/act/sq-anc"
+}
+
+# A nested marked anchor with another owner: its `$policy` is managed by the anchor above it alone (ADR-0200).
+nested_anchor_suite() {
+  local m="$1" AH BH CH
+  AH=(-H "Authorization: Bearer $(mint alice)")
+  BH=(-H "Authorization: Bearer $(mint bob)")
+  CH=(-H "Authorization: Bearer $(mint carol)")
+  local ANC_OPEN='{"$policy":{"inherit":true,"read":["owner","sub:alice","sub:bob"],"write":["owner","sub:alice","sub:bob"],"delete":["owner"]}}'
+  local ANC_ALICE='{"$policy":{"inherit":true,"read":["owner","sub:alice","sub:bob"],"write":["sub:alice"],"delete":["owner"]}}'
+  say "[$m] nested marked anchor with another owner"
+  code "[$m] alice creates outer anchor pinest" 201 -X PUT "${AH[@]}" -H "$JA" -d "$ANC_OPEN" "$B/act/pinest"
+  code "[$m] bob creates pinest/agent" 201 -X PUT "${BH[@]}" -H "$JA" -d '{"k":"v"}' "$B/act/pinest/agent"
+  code "[$m] alice marks pinest/agent" 204 -X PUT "${AH[@]}" -H "$JA" -d "$ANC_OPEN" "$B/act/pinest/agent"
+  body "[$m] outer owner reads the nested anchor's policy back" '"source":"self"' "${AH[@]}" "$B/act/pinest/agent?meta=policy"
+  body "[$m] outer owner reads it back raw" '"inherit":true' "${AH[@]}" "$B/act/pinest/agent?meta=policy&raw=1"
+  code "[$m] nested owner bob reads no policy back" 404 "${BH[@]}" "$B/act/pinest/agent?meta=policy"
+  code "[$m] stranger carol reads no policy back" 404 "${CH[@]}" "$B/act/pinest/agent?meta=policy"
+  code "[$m] anonymous reads no policy back" 404 "$B/act/pinest/agent?meta=policy"
+  code "[$m] nested owner bob may not rewrite its policy" 403 -X PUT "${BH[@]}" -H "$JA" -d "$ANC_OPEN" "$B/act/pinest/agent"
+  code "[$m] nested owner bob may not clear its policy" 403 -X PUT "${BH[@]}" -H "$JA" -d '{"$policy":null}' "$B/act/pinest/agent"
+  code "[$m] outer owner alice rewrites the nested anchor's policy" 204 -X PUT "${AH[@]}" -H "$JA" -d "$ANC_ALICE" "$B/act/pinest/agent"
+  code "[$m] bob is refused the rewritten policy's write" 403 -X PUT "${BH[@]}" -H "$JA" -d '{"k":"again"}' "$B/act/pinest/agent"
+  code "[$m] outer owner alice restores bob's write" 204 -X PUT "${AH[@]}" -H "$JA" -d "$ANC_OPEN" "$B/act/pinest/agent"
+  # Three levels: pinest (alice) / agent (bob) / c1 (alice, marked by the agent): the agent manages c1.
+  code "[$m] alice creates pinest/agent/c1" 201 -X PUT "${AH[@]}" -H "$JA" -d '{"k":"v"}' "$B/act/pinest/agent/c1"
+  code "[$m] the agent marks c1" 204 -X PUT "${BH[@]}" -H "$JA" -d "$ANC_OPEN" "$B/act/pinest/agent/c1"
+  body "[$m] the agent reads c1's policy back" '"source":"self"' "${BH[@]}" "$B/act/pinest/agent/c1?meta=policy"
+  code "[$m] the agent rewrites c1's policy" 204 -X PUT "${BH[@]}" -H "$JA" -d "$ANC_OPEN" "$B/act/pinest/agent/c1"
+  code "[$m] c1's own owner alice does not manage it" 403 -X PUT "${AH[@]}" -H "$JA" -d "$ANC_OPEN" "$B/act/pinest/agent/c1"
+  code "[$m] outer owner alice clears the nested anchor's policy" 204 -X PUT "${AH[@]}" -H "$JA" -d '{"$policy":null}' "$B/act/pinest/agent"
+}
+
+# A verb writes below an anchor and stays running until the gate opens (restactd#2262).
+# The loop is bounded so a gate that never opens ends the call.
+JS_HELD='function invoke(i){ obj.setAt("stw/a/kid","k","v");
+  for (var n=0; n<5000000; n++) { if (obj.getAt("stwgate","open") === "yes") return "released"; }
+  return "gate-never-opened"; }'
+
+# The delete walk must see an object that a live worker created, not only what the parent has indexed.
+live_create_delete_suite() {
+  local m="$1" AH pid out st n del
+  AH=(-H "Authorization: Bearer $(mint alice)")
+  need_js "[$m] delete sees a live verb's creation" || return 0
+  say "[$m] an anchor's delete sees an object a still-running verb created (restactd#2262)"
+  code "[$m] alice creates marked anchor stw" 201 -X PUT "${AH[@]}" -H "$JA" -d '{"$policy":{"inherit":true,"read":["owner"],"write":["owner"],"delete":["owner"]}}' "$B/act/stw"
+  code "[$m] alice creates the gate" 201 -X PUT "${AH[@]}" -H "$JA" -d '{"open":"no"}' "$B/act/stwgate"
+  code "[$m] deploy stwrun:held" 201 "${AH[@]}" -X POST -H 'Content-Type: text/javascript' --data-binary "$JS_HELD" "$B/act/modules?verb=stwrun:held&kind=action&lang=text/javascript&fuel=50000000000&$WALL"
+  code "[$m] a listing under the anchor before the creation" 200 "${AH[@]}" "$B/act?prefix=stw/"
+  out="$RUN_DIR/cas-held.$$"
+  curl -gs -w '\n%{http_code}' "${AH[@]}" -X POST --data go "$B/act/stwrun:held" >"$out" & pid=$!
+  st=
+  for n in $(seq 1 200); do
+    st="$(curl -gs -o /dev/null -w '%{http_code}' "${AH[@]}" "$B/act/stw/a/kid")"
+    [ "$st" = 200 ] && break
+    sleep 0.05
+  done
+  [ "$st" = 200 ] && kill -0 "$pid" 2>/dev/null \
+    && ok "[$m] the verb's object is stored and the verb is still running" \
+    || bad "[$m] the verb was not held after its write (child HTTP $st, response: $(cat "$out"))"
+  del="$(curl -gs -w '\n%{http_code}' -X DELETE "${AH[@]}" "$B/act/stw")"
+  case "$del" in *'"restact_code":"governing-anchor"'*$'\n'409) ok "[$m] DELETE of the anchor → 409 governing-anchor";; *) bad "[$m] DELETE of the anchor wanted 409 governing-anchor, got '$del'";; esac
+  code "[$m] anonymous cannot read the verb's object" 404 "$B/act/stw/a/kid"
+  # The anchor may be gone on a host with the defect; the gate is outside it, so the verb still ends.
+  code "[$m] alice opens the gate" 204 -X PUT "${AH[@]}" -H "$JA" -d '{"open":"yes"}' "$B/act/stwgate"
+  wait "$pid"
+  case "$(cat "$out")" in *released*$'\n'200) ok "[$m] the held verb finished";; *) bad "[$m] the held verb did not finish cleanly: $(cat "$out")";; esac
+  rm -f "$out"
+}
+
+JS_HEAD='function R(f){ try { f(); return {code:"none",msg:""}; } catch(e) { var m=String(e&&e.message), p=m.split("\u0001");
+  return {code: p[2]||"untagged", msg: p.length>3 ? p.slice(3).join(" ") : m}; } }'
+JS_SCRUB_PROBE="$JS_HEAD"'
+function invoke(i){ return JSON.stringify({
+  setat:  R(function(){ obj.setAt("fw/1","k","v"); }),
+  getat:  R(function(){ obj.getAt("hid/1","k"); }),
+  prop:   R(function(){ obj.setAt("dd/1","doc","x"); }),
+  declo:  R(function(){ obj.setAt("fp/1","pk","v"); }),
+  policy: R(function(){ obj.setAt("pw/1","$policy",JSON.stringify({read:["public"]})); }),
+  gov:    R(function(){ obj.setAt("gv/new","k","v"); }),
+  rmat:   R(function(){ obj.removeAt("fw/1","k"); }),
+  cas:    R(function(){ obj.setAtIf("fw/1","k","v",null); }),
+  query:  R(function(){ var q=obj.query({prefix:"hid/",limit:5}); if (q.objects.length) throw new Error("listed"); }),
+  comp:   R(function(){ compose("ex/1:locked",""); }),
+  relay:  R(function(){ compose("cal:inner",""); }),
+  owner:  R(function(){ compose("ro/1:outer",""); }),
+  rsv1:   R(function(){ obj.setAt("tokens/grants/x","k","v"); }),
+  rsv2:   R(function(){ obj.setAt("tokens/exchange/y","k","v"); }),
+  rsvat:  R(function(){ obj.setAtIf("tokens/grants/x","k","v",null); })
+}); }'
+JS_SCRUB_BOUND="$JS_HEAD"'
+function invoke(i){ return JSON.stringify({
+  set:    R(function(){ obj.set("k","v"); }),
+  remove: R(function(){ obj.remove("k"); }),
+  cas:    R(function(){ obj.setAtIf("fw/1","k","v",null); })
+}); }'
+JS_BDD="$JS_HEAD"'
+function invoke(i){ return JSON.stringify({ set: R(function(){ obj.set("doc","x"); }) }); }'
+JS_BFP="$JS_HEAD"'
+function invoke(i){ return JSON.stringify({ set: R(function(){ obj.set("pk","v"); }) }); }'
+JS_INNER='function invoke(i){ obj.setAt("fw/1","k","v"); return "wrote"; }'
+JS_RO='function invoke(i){ return compose("ex2/1:other",""); }'
+JS_NOP='function invoke(i){ return "ok"; }'
+JS_RV='function invoke(i){ return compose("tokens/grants/x:probe",""); }'
+PY_SCRUB_PROBE='import json
+def R(f):
+    try:
+        f()
+        return {"code": "none", "msg": ""}
+    except Exception as e:
+        return {"code": "err", "msg": str(e)}
+def invoke(i):
+    return json.dumps({
+        "setat": R(lambda: obj.set_at("fw/1", "k", "v")),
+        "getat": R(lambda: obj.get_at("hid/1", "k")),
+        "prop":  R(lambda: obj.set_at("dd/1", "doc", "x")),
+        "rmat":  R(lambda: obj.remove_at("fw/1", "k")),
+        "cas":   R(lambda: obj.set_at_if("fw/1", "k", "v", None)),
+        "comp":  R(lambda: compose("ex/1:locked", "")),
+    })'
+
+scrub_deploy() {
+  code "deploy $2" 201 -H "Authorization: Bearer $1" -X POST -H "Content-Type: $4" --data-binary "$5" \
+    "$B/act/modules?verb=$2&kind=$3&lang=$4&$WALL${6:-}"
+}
+scrub_expect() {
+  local got; got="$(printf '%s' "$2" | jq -r "$3.code" 2>/dev/null)"
+  [ "$got" = "$4" ] && ok "$1 provoked ($4)" || bad "$1 not provoked: wanted code '$4', got '$got'"
+}
+scrub_clean() {
+  local who
+  for who in "$MARK" "$OWN" "$OTH"; do
+    case "$2" in *"$who"*) bad "$1 leaks '$who': $2"; return;; esac
+  done
+  ok "$1 names no principal"
+}
+
+identity_scrub_suite() { # identity_scrub_suite <label> <extra-restart-flags...>
+  local p="$1"; shift
+  if ! command -v jq >/dev/null 2>&1 || [ "$HAVE_JS" = 0 ] || [ "$HAVE_PY" = 0 ]; then
+    skip "[$p] identity-scrub needs jq + JS + Python runners"
+    return 0
+  fi
+  local O M J=(-H "$JA") R OT MT G GID X DT actor_tok
+  OT="$(mint "$OWN")"; MT="$(mint "$MARK")"
+  O=(-H "Authorization: Bearer $OT"); M=(-H "Authorization: Bearer $MT")
+
+  say "[$p] refusal-detail identity scrub (restactd#1495)"
+  code "[$p] fw/1" 201 "${O[@]}" -X PUT "${J[@]}" --data '{"k":"orig","$policy":{"read":["public"],"write":["owner"],"delete":["owner"]}}' "$B/act/fw/1"
+  code "[$p] hid/1" 201 "${O[@]}" -X PUT "${J[@]}" --data '{"k":"x","$policy":{"read":["owner"],"write":["owner"]}}' "$B/act/hid/1"
+  code "[$p] pw/1" 201 "${O[@]}" -X PUT "${J[@]}" --data '{"k":"x","$policy":{"read":["public"],"write":["public"]}}' "$B/act/pw/1"
+  code "[$p] gv anchor" 201 "${O[@]}" -X PUT "${J[@]}" --data '{"$policy":{"inherit":true,"read":["public"],"write":["owner"],"delete":["owner"]}}' "$B/act/gv"
+  scrub_deploy "$OT" "dd:decl" action text/javascript "$JS_NOP" '&exec=public'
+  code "[$p] declare dd props" 204 "${O[@]}" -X PUT "${J[@]}" --data '{"dataProperties":[{"name":"editor","acl":{"read":["public"],"write":["public"]}},{"name":"doc","acl":{"read":["public"],"write":["prop:editor"]}}]}' "$B/act/dd:decl/props"
+  code "[$p] dd/1" 201 "${O[@]}" -X PUT "${J[@]}" --data "{\"editor\":\"$OWN\",\"\$policy\":{\"read\":[\"public\"],\"write\":[\"public\"]}}" "$B/act/dd/1"
+  code "[$p] fp/1" 201 "${O[@]}" -X PUT "${J[@]}" --data '{"pk":"orig","$policy":{"read":["public"],"write":["owner"]}}' "$B/act/fp/1"
+  scrub_deploy "$OT" "fp:decl" action text/javascript "$JS_NOP" '&exec=public'
+  code "[$p] declare fp props" 204 "${O[@]}" -X PUT "${J[@]}" --data '{"dataProperties":[{"name":"pk","acl":{"read":["public"],"write":["public"]}}]}' "$B/act/fp:decl/props"
+  scrub_deploy "$OT" "dd/{id}:bound" action text/javascript "$JS_BDD" '&exec=public'
+  scrub_deploy "$OT" "fp/{id}:bound" action text/javascript "$JS_BFP" '&exec=public'
+  scrub_deploy "$OT" "ex/{id}:locked" function text/javascript "$JS_NOP"
+  scrub_deploy "$(mint "$OTH")" "ex2/{id}:other" function text/javascript "$JS_NOP"
+  scrub_deploy "$OT" "cal:inner" action text/javascript "$JS_INNER" '&exec=public'
+  scrub_deploy "$OT" "ro/{id}:outer" function text/javascript "$JS_RO" '&exec=public&runs_as=owner&calls=ex2/1:other'
+  scrub_deploy "$OT" "pr/{id}:run" action text/javascript "$JS_SCRUB_PROBE" '&exec=public&calls=ex/1:locked,cal:inner,ro/1:outer'
+  scrub_deploy "$OT" "fw/{id}:bound" action text/javascript "$JS_SCRUB_BOUND" '&exec=public'
+  scrub_deploy "$OT" "tokens/grants/x:probe" action text/javascript "$JS_SCRUB_BOUND" '&exec=public'
+  scrub_deploy "$OT" "rv:run" action text/javascript "$JS_RV" '&exec=public&calls=tokens/grants/x:probe'
+  scrub_deploy "$OT" "pp/{id}:run" action text/x-python "$PY_SCRUB_PROBE" '&exec=public&calls=ex/1:locked'
+
+  R="$(curl -gs "${M[@]}" -X POST "$B/act/pr/1:run")"
+  printf '%s\n' "$R" | jq . >/dev/null 2>&1 || { bad "[$p] probe did not return JSON: $R"; return; }
+  scrub_expect "[$p] foreign set-at" "$R" .setat forbidden
+  scrub_expect "[$p] get-at without read" "$R" .getat none
+  code "[$p] control: hid/1 unreadable" 404 "${M[@]}" "$B/act/hid/1"
+  scrub_expect "[$p] property ACL" "$R" .prop forbidden
+  scrub_expect "[$p] declared property under object grant" "$R" .declo forbidden
+  scrub_expect "[$p] \$policy write" "$R" .policy forbidden
+  scrub_expect "[$p] governed prefix" "$R" .gov forbidden
+  scrub_expect "[$p] remove-at" "$R" .rmat forbidden
+  scrub_expect "[$p] set-at-if" "$R" .cas forbidden
+  scrub_expect "[$p] compose execute" "$R" .comp forbidden
+  scrub_expect "[$p] relayed callee refusal" "$R" .relay forbidden
+  scrub_expect "[$p] runs-as-owner execute" "$R" .owner forbidden
+  scrub_expect "[$p] query empty" "$R" .query none
+  scrub_clean "[$p] JS probe response" "$R"
+  scrub_expect "[$p] set-at reserved delegation path" "$R" .rsv1 forbidden
+  scrub_expect "[$p] set-at reserved exchange path" "$R" .rsv2 forbidden
+  scrub_expect "[$p] set-at-if reserved delegation path" "$R" .rsvat forbidden
+  local k
+  for k in setat getat prop declo policy gov rmat cas comp relay owner rsv1 rsv2 rsvat; do
+    scrub_clean "[$p] JS $k message" "$(printf '%s' "$R" | jq -r ".$k.msg")"
+  done
+  case "$(printf '%s' "$R" | jq -r .owner.msg)" in *"$OWN"*) bad "[$p] runs-as-owner names '$OWN'";; *) ok "[$p] runs-as-owner names no principal";; esac
+
+  R="$(curl -gs "${M[@]}" -X POST "$B/act/fw/1:bound")"
+  scrub_expect "[$p] bound set" "$R" .set forbidden
+  scrub_expect "[$p] bound remove" "$R" .remove forbidden
+  scrub_expect "[$p] bound set-at-if" "$R" .cas forbidden
+  scrub_clean "[$p] bound probe response" "$R"
+
+  R="$(curl -gs "${M[@]}" -X POST "$B/act/dd/1:bound")"
+  scrub_expect "[$p] bound set prop ACL" "$R" .set forbidden
+  scrub_clean "[$p] bound prop-ACL probe response" "$R"
+  R="$(curl -gs "${M[@]}" -X POST "$B/act/fp/1:bound")"
+  scrub_expect "[$p] bound set object grant" "$R" .set forbidden
+  scrub_clean "[$p] bound object-grant probe response" "$R"
+
+  R="$(curl -gs "${M[@]}" -X POST "$B/act/rv:run")"
+  printf '%s\n' "$R" | jq . >/dev/null 2>&1 || { bad "[$p] reserved-path probe not JSON: $R"; return; }
+  scrub_expect "[$p] bound set at reserved path" "$R" .set forbidden
+  scrub_clean "[$p] reserved-path probe response" "$R"
+  case "$(printf '%s' "$R" | jq -r .set.msg)" in *reserved*) ok "[$p] bound-set refusal is reserved-path";; *) bad "[$p] bound-set refusal: $(printf '%s' "$R" | jq -c .set)";; esac
+
+  # Delegated frame
+  actor_tok="$(mint "$ACT")"
+  G="$(curl -gs -X POST -H "Authorization: Bearer $MT" "${J[@]}" --data "{\"actor\":\"$ACT\"}" "$B/act/tokens/grants")"
+  GID="$(printf '%s' "$G" | jq -r .id 2>/dev/null)"
+  [ -n "$GID" ] && [ "$GID" != null ] && ok "[$p] grant created" || { bad "[$p] no grant: $G"; return; }
+  code "[$p] widen grant" 200 -X PATCH -H "Authorization: Bearer $MT" "${J[@]}" --data '{"read_only":false}' "$B/act/tokens/grants/$GID"
+  X="$(curl -gs -X POST -H 'Content-Type: application/x-www-form-urlencoded' \
+    --data-urlencode 'grant_type=urn:ietf:params:oauth:grant-type:token-exchange' \
+    --data-urlencode "subject_token=$GID" --data-urlencode 'subject_token_type=urn:restact:params:oauth:token-type:grant' \
+    --data-urlencode "actor_token=$actor_tok" --data-urlencode 'actor_token_type=urn:ietf:params:oauth:token-type:access_token' \
+    "$B/act/tokens/exchange")"
+  DT="$(printf '%s' "$X" | jq -r .access_token 2>/dev/null)"
+  [ -n "$DT" ] && [ "$DT" != null ] && ok "[$p] delegated token minted" || { bad "[$p] no delegated token: $X"; return; }
+  R="$(curl -gs -H "Authorization: Bearer $DT" -X POST "$B/act/pr/1:run")"
+  printf '%s\n' "$R" | jq . >/dev/null 2>&1 || { bad "[$p] delegated probe not JSON: $R"; return; }
+  scrub_expect "[$p] delegated foreign set-at" "$R" .setat forbidden
+  scrub_expect "[$p] delegated property ACL" "$R" .prop forbidden
+  scrub_expect "[$p] delegated compose execute" "$R" .comp forbidden
+  scrub_expect "[$p] delegated reserved path" "$R" .rsv1 forbidden
+  scrub_clean "[$p] delegated probe response" "$R"
+  case "$R" in *"$ACT"*) bad "[$p] delegated probe names actor '$ACT': $R";; *) ok "[$p] delegated probe never names actor";; esac
+
+  # Python probe
+  R="$(curl -gs "${M[@]}" -X POST "$B/act/pp/1:run")"
+  printf '%s\n' "$R" | jq . >/dev/null 2>&1 || { bad "[$p] Python probe not JSON: $R"; return; }
+  for k in setat prop rmat cas comp; do
+    case "$(printf '%s' "$R" | jq -r ".$k.msg")" in *forbidden*) ok "[$p] Python $k provoked (forbidden)";; *) bad "[$p] Python $k not provoked: $(printf '%s' "$R" | jq -c ".$k")";; esac
+  done
+  scrub_expect "[$p] Python get-at absent" "$R" .getat none
+  scrub_clean "[$p] Python probe response" "$R"
+
+  # Owner control
+  R="$(curl -gs "${O[@]}" -X POST "$B/act/pr/1:run")"
+  scrub_expect "[$p] owner set-at admitted" "$R" .setat none
+
+  # Direct data-plane, management & registration-cap refusals
+  local body status
+  hit() {
+    local d="$1" want="$2"; shift 2
+    body="$(curl -gs -w '\n%{http_code}' "$@")"; status="${body##*$'\n'}"; body="${body%$'\n'*}"
+    [ "$status" = "$want" ] && ok "[$p] $d provoked (HTTP $status)" || bad "[$p] $d wanted $want, got $status: $body"
+    scrub_clean "[$p] $d body" "$body"
+  }
+  hit "PUT fw/1" 403 "${M[@]}" -X PUT "${J[@]}" --data '{"k":"x"}' "$B/act/fw/1"
+  hit "PUT blob fw/1" 403 "${M[@]}" -X PUT -H 'Content-Type: application/octet-stream' --data-binary 'x' "$B/act/fw/1"
+  hit "DELETE fw/1" 403 "${M[@]}" -X DELETE "$B/act/fw/1"
+  hit "PUT fw/1 with \$owner" 403 "${M[@]}" -X PUT "${J[@]}" --data '{"$owner":"x"}' "$B/act/fw/1"
+  hit "PUT gv/new (governed)" 403 "${M[@]}" -X PUT "${J[@]}" --data '{"k":"x"}' "$B/act/gv/new"
+  hit "PUT fw/1 empty" 403 "${M[@]}" -X PUT "${J[@]}" --data '{}' "$B/act/fw/1"
+  hit "PUT fp/1 pk" 403 "${M[@]}" -X PUT "${J[@]}" --data '{"pk":"x"}' "$B/act/fp/1"
+  hit "PUT dd/1 doc" 403 "${M[@]}" -X PUT "${J[@]}" --data '{"doc":"x"}' "$B/act/dd/1"
+  hit "GET ex/1:locked" 403 "${M[@]}" "$B/act/ex/1:locked"
+  hit "POST modules over cal:inner" 403 "${M[@]}" -X POST -H 'Content-Type: text/javascript' --data-binary "$JS_NOP" "$B/act/modules?verb=cal:inner&kind=action&lang=text/javascript&$WALL"
+  hit "PUT cal:inner/policy" 403 "${M[@]}" -X PUT "${J[@]}" --data '{"execute":["public"]}' "$B/act/cal:inner/policy"
+  hit "POST tokens/sub unreadable" 403 "${M[@]}" -X POST "${J[@]}" --data '{"prefix":"hid/1"}' "$B/act/tokens/sub"
+  code "[$p] first schedule admitted" 201 "${M[@]}" -X POST "${J[@]}" --data '{"target":"cal:inner","intervalSeconds":3600}' "$B/act/schedules"
+  hit "POST schedules past cap" 429 "${M[@]}" -X POST "${J[@]}" --data '{"target":"cal:inner","intervalSeconds":3600}' "$B/act/schedules"
+  code "[$p] first subscription admitted" 201 "${M[@]}" -X POST "${J[@]}" --data '{"topic":"fw/1","target":"cal:inner"}' "$B/act/subscriptions"
+  hit "POST subscriptions past cap" 429 "${M[@]}" -X POST "${J[@]}" --data '{"topic":"fw/1","target":"cal:inner"}' "$B/act/subscriptions"
+
+  # Legacy ownerless object under governed anchor
+  scrub_deploy "$OT" "gv/{id}:bound" action text/javascript "$JS_SCRUB_BOUND" '&exec=public'
+  code "[$p] seed gv/legacy" 201 "${O[@]}" -X PUT "${J[@]}" --data '{"k":"x"}' "$B/act/gv/legacy"
+  stop_host
+  python3 -I - "$DATA/store/state" gv/legacy <<'PY' || { bad "[$p] could not rewrite gv/legacy"; return 1; }
+import hashlib, json, sys
+state, path = sys.argv[1:3]
+f = "%s/%s.json" % (state, hashlib.sha256(path.encode()).hexdigest())
+d = json.load(open(f))
+assert "$owner" in d, f
+del d["$owner"]
+json.dump(d, open(f, "w"))
+PY
+  launch_host RESTACT_OBJECT_BINDING=implicit RESTACT_JWT_SECRET="$SECRET" RESTACT_POLICY_INHERITANCE=1 "$@" || return 1
+  R="$(curl -gs "${M[@]}" -X POST "$B/act/gv/legacy:bound")"
+  printf '%s\n' "$R" | jq . >/dev/null 2>&1 || { bad "[$p] legacy probe not JSON: $R"; return; }
+  scrub_expect "[$p] bound set on ownerless object" "$R" .set forbidden
+  scrub_clean "[$p] legacy probe response" "$R"
+}
+
+# A private parent and another principal's object below it, created at once. One at a time the second of
+# the two is refused, so no round may leave both (restactd#2329). Judged from the stored objects.
+create_race_suite() {
+  local m="$1" out line k v rounds=100
+  say "[$m] a private parent and a child below it, created at once (restactd#2329)"
+  out="$(B="$B" T_ALICE="$(mint alice)" T_BOB="$(mint bob)" python3 -I - "$rounds" <<'PY'
+import json, os, random, sys, threading, time, urllib.error, urllib.request
+base, alice, bob = "http://" + os.environ["B"], os.environ["T_ALICE"], os.environ["T_BOB"]
+def rq(tok, method, path, body=None):
+    req = urllib.request.Request(base + "/act/" + path, method=method,
+        data=None if body is None else json.dumps(body).encode(), headers={"Authorization": "Bearer " + tok})
+    if body is not None:
+        req.add_header("Content-Type", "application/json")
+    try:
+        with urllib.request.urlopen(req, timeout=60) as r:
+            return r.status, r.read()
+    except urllib.error.HTTPError as e:
+        return e.code, e.read()
+private = {"p": "1", "$policy": {"inherit": True, "read": ["owner"], "write": ["owner"], "delete": ["owner"]}}
+def owner(tok, path):
+    st, b = rq(tok, "GET", path + "?meta=policy")
+    return json.loads(b).get("owner") if st == 200 else None
+done = stray = lost = odd = 0
+for i in range(int(sys.argv[1])):
+    box = "crace%d/box" % i
+    res = {}
+    def go(name, tok, path, body):
+        time.sleep(random.random() * 0.003)
+        res[name] = rq(tok, "PUT", path, body)[0]
+    ts = [threading.Thread(target=go, args=("box", alice, box, private))]
+    ts += [threading.Thread(target=go, args=("x%d" % j, bob, box + "/x%d" % j, {"x": "1"})) for j in range(4)]
+    for t in ts: t.start()
+    for t in ts: t.join()
+    if len(res) != 5 or any(s not in (201, 404, 409) for s in res.values()):
+        odd += 1
+        continue
+    done += 1
+    has_box = owner(alice, box) == "alice"
+    # Alice sees a row below her own object; bob sees it when she has none.
+    rows = sum("bob" in (owner(alice, box + "/x%d" % j), owner(bob, box + "/x%d" % j)) for j in range(4))
+    if has_box and rows:
+        stray += 1
+    # A 201 is stored, and a round stores the parent or at least one child.
+    if (res["box"] == 201) != has_box or sum(res["x%d" % j] == 201 for j in range(4)) != rows or not (has_box or rows):
+        lost += 1
+print("done=%d stray=%d lost=%d odd=%d" % (done, stray, lost, odd))
+PY
+)"
+  line="${out##*$'\n'}"
+  for k in "done=$rounds" "stray=0" "lost=0" "odd=0"; do
+    v=" $line "
+    case "$v" in *" $k "*) ok "[$m] creation race: $k";; *) bad "[$m] creation race: wanted $k, got '$line'";; esac
+  done
+}
+
+# ---- Group 6 helpers: Governed Creation (ADR-0085) + Verb Write on Unreadable Object ------------
+governed_creation_suite() {
+  local m="$1" AH BH CH
+  AH=(-H "Authorization: Bearer $(mint alice)")
+  BH=(-H "Authorization: Bearer $(mint bob)")
+  CH=(-H "Authorization: Bearer $(mint carol)")
+  say "[$m] governed creation (ADR-0085)"
+  body "[$m] feature token governed-creation present" "governed-creation" "$B/.well-known/restact"
+  code "[$m] alice PUT zzz/never/seen (no \$policy) -> 403" 403 -X PUT "${AH[@]}" -H "$JA" -d '{"body":"squat"}' "$B/act/zzz/never/seen"
+  code "[$m] refused create does not exist" 404 "${AH[@]}" "$B/act/zzz/never/seen"
+  code "[$m] alice PUT ws-gc (marked self-anchor) -> 201" 201 -X PUT "${AH[@]}" -H "$JA" -d '{"$policy":{"inherit":true,"read":["owner","sub:bob"],"write":["owner","sub:bob"],"delete":["owner"]}}' "$B/act/ws-gc"
+  code "[$m] alice PUT ws-gc/child -> 201" 201 -X PUT "${AH[@]}" -H "$JA" -d '{"body":"under the new anchor"}' "$B/act/ws-gc/child"
+  code "[$m] stranger carol 404 on ws-gc/child" 404 "${CH[@]}" "$B/act/ws-gc/child"
+  code "[$m] editor bob 200 on ws-gc/child" 200 "${BH[@]}" "$B/act/ws-gc/child"
+  code "[$m] alice PUT plain-gc (unmarked self-anchor) -> 201" 201 -X PUT "${AH[@]}" -H "$JA" -d '{"$policy":{"read":["public"],"write":["owner"],"delete":["owner"]}}' "$B/act/plain-gc"
+  code "[$m] anonymous reads plain-gc" 200 "$B/act/plain-gc"
+  code "[$m] policy-less child under plain-gc -> 403" 403 -X PUT "${BH[@]}" -H "$JA" -d '{"body":"x"}' "$B/act/plain-gc/child"
+  code "[$m] alice PUT ws-gc2 (marked anchor) -> 201" 201 -X PUT "${AH[@]}" -H "$JA" -d '{"$policy":{"inherit":true,"read":["owner","sub:bob"],"write":["owner","sub:bob"],"delete":["owner"]}}' "$B/act/ws-gc2"
+  code "[$m] carol cannot first-write under ws-gc2 (404)" 404 -X PUT "${CH[@]}" -H "$JA" -d '{"body":"sneak"}' "$B/act/ws-gc2/p1"
+  code "[$m] bob first-writes under ws-gc2 (201)" 201 -X PUT "${BH[@]}" -H "$JA" -d '{"body":"legit"}' "$B/act/ws-gc2/p1"
+  code "[$m] carol still 404 on bob-authored child" 404 "${CH[@]}" "$B/act/ws-gc2/p1"
+  code "[$m] alice creates sq-gc/inner" 201 -X PUT "${AH[@]}" -H "$JA" -d '{"$policy":{"read":["owner"],"write":["owner"],"delete":["owner"]}}' "$B/act/sq-gc/inner"
+  code "[$m] bob PUT sq-gc above it -> 409" 409 -X PUT "${BH[@]}" -H "$JA" -d '{"$policy":{"inherit":true,"read":["owner"],"write":["owner"],"delete":["owner"]}}' "$B/act/sq-gc"
+  body "[$m] ... ancestor-claim code" '"restact_code":"ancestor-claim"' -X PUT "${BH[@]}" -H "$JA" -d '{"$policy":{"inherit":true,"read":["owner"],"write":["owner"],"delete":["owner"]}}' "$B/act/sq-gc"
+  code "[$m] refused anchor does not exist" 404 "${AH[@]}" "$B/act/sq-gc"
+  code "[$m] alice may create anchor above her own object" 201 -X PUT "${AH[@]}" -H "$JA" -d '{"$policy":{"inherit":true,"read":["owner"],"write":["owner"],"delete":["owner"]}}' "$B/act/sq-gc"
+}
+
+atomic_write_leg() {
+  local m="$1" A BOB JSON=(-X PUT -H "$JA") absent unread shared
+  local SRC='function invoke(i){ try { obj.setAt(String(i),"x","y"); return "wrote"; } catch(e){ return "refused:"+String((e&&e.message)||e); } }'
+  need_js "[$m] verb write to unreadable object" || return 0
+  A=(-H "Authorization: Bearer $(mint alice)")
+  BOB=(-H "Authorization: Bearer $(mint bob)")
+  say "[$m] verb write to unreadable object answered as absent"
+  code "[$m] alice marks owner-only anchor ws" 201 "${A[@]}" "${JSON[@]}" -d '{"$policy":{"inherit":true,"read":["owner"],"write":["owner"],"delete":["owner"]}}' "$B/act/ws"
+  code "[$m] alice stores ws/priv" 201 "${A[@]}" "${JSON[@]}" -d '{"k":"v"}' "$B/act/ws/priv"
+  code "[$m] alice stores ws/shared" 201 "${A[@]}" "${JSON[@]}" -d '{"k":"v","$policy":{"read":["owner","sub:bob"],"write":["owner"],"delete":["owner"]}}' "$B/act/ws/shared"
+  code "[$m] alice deploys vt:w" 201 "${A[@]}" -X POST -H 'Content-Type: text/javascript' --data-binary "$SRC" "$B/act/modules?verb=vt:w&kind=action&exec=public&lang=text/javascript&$WALL"
+  body "[$m] owner writes ws/priv" "wrote" "${A[@]}" -X POST --data-binary 'ws/priv' "$B/act/vt:w"
+  absent="$(curl -gs "${BOB[@]}" -X POST --data-binary 'ws/ghost' "$B/act/vt:w")"
+  unread="$(curl -gs "${BOB[@]}" -X POST --data-binary 'ws/priv' "$B/act/vt:w")"
+  shared="$(curl -gs "${BOB[@]}" -X POST --data-binary 'ws/shared' "$B/act/vt:w")"
+  case "$absent" in *refused:*not-found*) ok "[$m] absent target refused not-found";; *) bad "[$m] absent target: $absent";; esac
+  [ "$unread" = "$absent" ] && ok "[$m] unreadable target answered as absent" || bad "[$m] unreadable '$unread' vs absent '$absent'"
+  case "$unread" in *sub-verb*|*deployed*) bad "[$m] object write not-found names sub-verbs: $unread";; *) ok "[$m] no sub-verb wording";; esac
+  case "$shared" in *forbidden*) ok "[$m] reader without write is forbidden";; *) bad "[$m] readable target: $shared";; esac
+}
+
+# =================================================================================================
+# RUN ALL GROUPS
+# Each group owns its hosts and its tokens: a host that fails to boot fails that group (and its own legs) and the
+# run goes on to the summary, so one broken configuration never hides the verdicts of the others.
+# =================================================================================================
+
+# probe_build: the Wasm probes the object cells deploy. Prebuilt, a missing artifact is exit 2 (the run was set up wrong);
+# otherwise a build that fails is a failure, never a silent skip of the cells that need it.
+probe_build() {
+  local ex path
+  for ex in obj-probe obj-remove-probe; do
+    path="examples/$ex/target/wasm32-wasip1/release/$(echo "$ex" | tr - _).wasm"
+    if guests_prebuilt; then require_guest "$path" || exit 2; ok "$ex prebuilt"
+    elif GUEST_BUILD_LOG="$RUN_DIR/restact-$ex-build.log" build_guest component "$ex"; then ok "$ex builds against the typed WIT"
+    else bad "$ex does not build (see $RUN_DIR/restact-$ex-build.log)"; fi
+  done
+}
+
+# ---- Object access facet (restactd#2183): GET <obj>?meta=access, a caller's own {read, write, delete, manage} ---------
+# access_bits DESC WANT CURL-ARGS...: the four members, in that order, equal WANT (a JSON array of booleans).
+access_bits() { local d="$1" w="$2"; shift 2; local g; g="$(curl -gs "$@" | jq -c '[.read,.write,.delete,.manage]' 2>/dev/null)"; [ "$g" = "$w" ] && ok "$d" || bad "$d — wanted $w, got '$g'"; }
+# same_as_get DESC PATH [CURL-ARGS...]: the facet's answer to a caller who may not read is the 404 a plain GET gives, byte for byte.
+same_as_get() {
+  local d="$1" p="$2" g f; shift 2
+  g="$(curl -gs -w '\n%{http_code}' "$@" "$B/act/$p")"; f="$(curl -gs -w '\n%{http_code}' "$@" "$B/act/$p?meta=access")"
+  case "$g" in *$'\n404') ;; *) bad "$d — control GET is not 404: '$g'"; return;; esac
+  [ "$f" = "$g" ] && ok "$d" || bad "$d — facet '$f' vs GET '$g'"
+}
+
+access_facet_suite() {
+  local m="$1" AH BH CH hd
+  AH=(-H "Authorization: Bearer $(mint alice)")
+  BH=(-H "Authorization: Bearer $(mint bob)")
+  CH=(-H "Authorization: Bearer $(mint carol)")
+  say "[$m] caller's own access to an object (?meta=access)"
+  body "[$m] discovery advertises object-access-read" '"object-access-read"' "$B/.well-known/restact"
+  code "[$m] alice creates acc/own (public read, owner write)" 201 -X PUT "${AH[@]}" -H "$JA" -d '{"k":"v","$policy":{"read":["public"],"write":["owner"],"delete":["owner"]}}' "$B/act/acc/own"
+  access_bits "[$m] the owner holds all four" '[true,true,true,true]' "${AH[@]}" "$B/act/acc/own?meta=access"
+  access_bits "[$m] a reader who is not the owner reads only" '[true,false,false,false]' "${BH[@]}" "$B/act/acc/own?meta=access"
+  access_bits "[$m] an anonymous caller under auth reads only" '[true,false,false,false]' "$B/act/acc/own?meta=access"
+  code "[$m] the answer is 200" 200 "${BH[@]}" "$B/act/acc/own?meta=access"
+  hd="$(curl -gs -o /dev/null -D - "${BH[@]}" "$B/act/acc/own?meta=access" | tr -d '\r' | tr 'A-Z' 'a-z')"
+  case "$hd" in *$'\netag:'*) bad "[$m] the facet carries an ETag";; *) ok "[$m] the facet carries no ETag";; esac
+  case "$hd" in *$'\ncache-control:'*no-store*) ok "[$m] Cache-Control: no-store";; *) bad "[$m] no Cache-Control: no-store ($hd)";; esac
+  case "$hd" in *$'\ncontent-type: application/json'*) ok "[$m] application/json";; *) bad "[$m] not application/json ($hd)";; esac
+  code "[$m] alice creates acc/hidden (owner read)" 201 -X PUT "${AH[@]}" -H "$JA" -d '{"k":"v","$policy":{"read":["owner"],"write":["owner"],"delete":["owner"]}}' "$B/act/acc/hidden"
+  same_as_get "[$m] a non-reader's facet is the GET 404" acc/hidden "${BH[@]}"
+  same_as_get "[$m] an anonymous non-reader's facet is the GET 404" acc/hidden
+  same_as_get "[$m] a missing object's facet is the GET 404" acc/absent "${BH[@]}"
+  code "[$m] alice creates acc/dropbox (owner read, public write)" 201 -X PUT "${AH[@]}" -H "$JA" -d '{"k":"v","$policy":{"read":["owner"],"write":["public"],"delete":["owner"]}}' "$B/act/acc/dropbox"
+  same_as_get "[$m] a write-only caller's facet is the GET 404" acc/dropbox "${BH[@]}"
+  code "[$m] alice creates acc/open (public write)" 201 -X PUT "${AH[@]}" -H "$JA" -d '{"k":"v","$policy":{"read":["public"],"write":["public"],"delete":["owner"]}}' "$B/act/acc/open"
+  access_bits "[$m] a non-owner on a write-public object writes, never manages" '[true,true,false,false]' "${BH[@]}" "$B/act/acc/open?meta=access"
+  code "[$m] control: bob's write to acc/open is admitted" 204 -X PUT "${BH[@]}" -H "$JA" -d '{"k":"bob"}' "$B/act/acc/open"
+  code "[$m] control: bob may not write \$policy of acc/open" 403 -X PUT "${BH[@]}" -H "$JA" -d '{"$policy":{"read":["public"]}}' "$B/act/acc/open"
+
+  # An editor named by a governing anchor writes through it, and still neither deletes nor manages.
+  code "[$m] alice creates the marked anchor accan" 201 -X PUT "${AH[@]}" -H "$JA" -d "$ANCHOR_SHARED" "$B/act/accan"
+  code "[$m] alice writes accan/pages/p1" 201 -X PUT "${AH[@]}" -H "$JA" -d '{"body":"x"}' "$B/act/accan/pages/p1"
+  access_bits "[$m] an editor through the anchor" '[true,true,false,false]' "${BH[@]}" "$B/act/accan/pages/p1?meta=access"
+  access_bits "[$m] the anchor's owner on the child" '[true,true,true,true]' "${AH[@]}" "$B/act/accan/pages/p1?meta=access"
+  same_as_get "[$m] a stranger under the anchor gets the GET 404" accan/pages/p1 "${CH[@]}"
+
+  # A write scope bounds the write side of the answer as it bounds the writes, and the answer echoes it.
+  access_bits "[$m] outside the write scope, only read" '[true,false,false,false]' "${AH[@]}" -H 'Restact-Write-Scope: "acc/elsewhere"' "$B/act/acc/own?meta=access"
+  hd="$(curl -gs -o /dev/null -D - "${AH[@]}" -H 'Restact-Write-Scope: "acc/elsewhere"' "$B/act/acc/own?meta=access" | tr -d '\r' | tr 'A-Z' 'a-z')"
+  case "$hd" in *$'\nrestact-write-scope:'*) ok "[$m] the scoped answer echoes the scope";; *) bad "[$m] the scoped answer does not echo Restact-Write-Scope ($hd)";; esac
+  access_bits "[$m] inside the write scope, all four" '[true,true,true,true]' "${AH[@]}" -H 'Restact-Write-Scope: "acc/own"' "$B/act/acc/own?meta=access"
+  access_bits "[$m] a scope of none leaves only read" '[true,false,false,false]' "${AH[@]}" -H 'Restact-Write-Scope: none' "$B/act/acc/own?meta=access"
+  hd="$(curl -gs -o /dev/null -D - "${AH[@]}" "$B/act/acc/own?meta=access" | tr -d '\r' | tr 'A-Z' 'a-z')"
+  case "$hd" in *$'\nrestact-write-scope:'*) bad "[$m] an unscoped answer carries the scope field";; *) ok "[$m] an unscoped answer carries no scope field";; esac
+}
+
+# object_query_suite <label>: an object path takes no query parameter it did not name (ADR-0216).
+object_query_suite() {
+  local m="$1" AH BH q v a b
+  AH=(-H "Authorization: Bearer $(mint alice)")
+  BH=(-H "Authorization: Bearer $(mint bob)")
+  local own='{"read":["owner"],"write":["owner"],"delete":["owner"]}' pub='{"read":["public"],"write":["owner"],"delete":["owner"]}'
+  say "[$m] query parameters on object paths"
+  code "[$m] alice creates oq/hidden" 201 -X PUT "${AH[@]}" -H "$JA" -d "{\"k\":\"v\",\"\$policy\":$own}" "$B/act/oq/hidden"
+  code "[$m] alice creates oq/readable" 201 -X PUT "${AH[@]}" -H "$JA" -d "{\"k\":\"v\",\"\$policy\":$pub}" "$B/act/oq/readable"
+  refused "[$m] GET refuses zz" zz "${AH[@]}" "$B/act/oq/readable?zz=1"
+  code "[$m] HEAD refuses zz too" 400 -I "${AH[@]}" "$B/act/oq/readable?zz=1"
+  code "[$m] an empty query is accepted" 200 "${AH[@]}" "$B/act/oq/readable?&"
+  for q in input=x read_mask=a prefix=a/ raw=1 after=1 scope=subtree; do
+    refused "[$m] GET refuses $q" "${q%=*}" "${AH[@]}" "$B/act/oq/readable?$q"
+  done
+  # A non-reader cannot tell a hidden object from an absent one.
+  a="$(curl -gs -w '\n%{http_code}' "${BH[@]}" "$B/act/oq/hidden?zz=1")"; b="$(curl -gs -w '\n%{http_code}' "${BH[@]}" "$B/act/oq/absent?zz=1")"
+  [ "${a//oq\/hidden/oq\/X}" = "${b//oq\/absent/oq\/X}" ] && ok "[$m] hidden and absent answer alike" || bad "[$m] hidden and absent differ: '$a' vs '$b'"
+  want_sub "[$m] ... and it is the 404" $'\n404' "$a"
+  refused "[$m] a non-writer PUT of the hidden object" zz -X PUT "${BH[@]}" -H "$JA" -d '{"k":"w"}' "$B/act/oq/hidden?zz=1"
+  refused "[$m] a create by the same request" zz -X PUT "${BH[@]}" -H "$JA" -d '{"k":"w"}' "$B/act/oq/fresh?zz=1"
+  code "[$m] the refused create stored nothing" 404 "${BH[@]}" "$B/act/oq/fresh"
+  for q in zz=1 meta=policy; do
+    refused "[$m] the owner's PUT refuses $q" "${q%=*}" -X PUT "${AH[@]}" -H "$JA" -d '{"k":"changed"}' "$B/act/oq/hidden?$q"
+  done
+  body "[$m] the refused writes left the object" '"k":"v"' "${AH[@]}" "$B/act/oq/hidden"
+  refused "[$m] DELETE refuses zz" zz -X DELETE "${AH[@]}" "$B/act/oq/hidden?zz=1"
+  code "[$m] the object remains" 200 "${AH[@]}" "$B/act/oq/hidden"
+  # Restore what an accepted DELETE would have removed, so the later cells answer for themselves.
+  curl -s -o /dev/null -X PUT "${AH[@]}" -H "$JA" -d "{\"k\":\"v\",\"\$policy\":$own}" "$B/act/oq/hidden"
+  code "[$m] a stranger's DELETE of the hidden object stays 404" 404 -X DELETE "${BH[@]}" "$B/act/oq/hidden?zz=1"
+  refused "[$m] a stale If-Match does not outrank the parameter" zz -X PUT "${AH[@]}" -H 'If-Match: "nope"' -H "$JA" -d '{"k":"w"}' "$B/act/oq/hidden?zz=1"
+  code "[$m] PATCH with no accessor stays 405" 405 -X PATCH "${AH[@]}" -d x "$B/act/oq/hidden?zz=1"
+  for v in GET PUT PATCH POST DELETE; do
+    for q in access_token=sekrit access%5Ftoken=sekrit _x=1 %5Fx=1; do
+      a="$(curl -gs -w '\n%{http_code}' -X "$v" "${AH[@]}" -H "$JA" -d '{}' "$B/act/oq/readable?$q")"
+      case "$a" in *sekrit*) bad "[$m] $v $q echoes the value: $a";; *$'\n400') ok "[$m] $v $q is 400";; *) bad "[$m] $v $q: wanted 400, got $a";; esac
+    done
+  done
+  curl -s -o /dev/null -X PUT "${AH[@]}" -H "$JA" -d "{\"k\":\"v\",\"\$policy\":$pub}" "$B/act/oq/readable"
+  code "[$m] an anonymous write stays 401" 401 -X PUT -H "$JA" -d '{}' "$B/act/oq/hidden?zz=1"
+  refused "[$m] meta=access takes no raw" raw "${AH[@]}" "$B/act/oq/readable?meta=access&raw=1"
+  code "[$m] meta=policy takes raw" 200 "${AH[@]}" "$B/act/oq/readable?meta=policy&raw=1"
+  refused "[$m] meta=policy takes no zz" zz "${BH[@]}" "$B/act/oq/hidden?meta=policy&zz=1"
+  refused "[$m] a stream refuses zz" zz -m 5 "${AH[@]}" -H 'Accept: text/event-stream' "$B/act/oq/readable?zz=1"
+  code "[$m] a stream takes scope" 200 -m 1 "${AH[@]}" -H 'Accept: text/event-stream' "$B/act/oq/readable?scope=subtree"
+}
+
+# object_query_governed <label>: a parameter never turns a refused create into another answer (ADR-0216).
+object_query_governed() {
+  local m="$1" BH a b
+  BH=(-H "Authorization: Bearer $(mint bob)")
+  say "[$m] query parameters under governed creation"
+  a="$(curl -gs -w '\n%{http_code}' -X PUT "${BH[@]}" -H "$JA" -d '{"k":"w"}' "$B/act/oqg/absent")"
+  b="$(curl -gs -w '\n%{http_code}' -X PUT "${BH[@]}" -H "$JA" -d '{"k":"w"}' "$B/act/oqg/absent?zz=1")"
+  want_sub "[$m] control: the create is refused 403" $'\n403' "$a"
+  same_val "[$m] the refused create answers alike with a parameter" "$a" "$b"
+}
+
+tokens() {
+  ALICE_H=(-H "Authorization: Bearer $(mint alice)")
+  BOB_H=(-H "Authorization: Bearer $(mint bob)")
+  CAROL_H=(-H "Authorization: Bearer $(mint carol)")
+}
+
+group_1() { # open conditional host: CAS + self-path
+  if start_host RESTACT_OBJECT_BINDING=implicit; then
+    body "discovery advertises atomic-conditional" '"atomic-conditional"' "$B/.well-known/restact"
+    body "discovery advertises object-cas"         '"object-cas"'         "$B/.well-known/restact"
+    body "discovery advertises object-self-path"   '"object-self-path"'   "$B/.well-known/restact"
+    body "consistency level still conditional"     '"consistency":"conditional"' "$B/.well-known/restact"
+    cas_and_self_path_matrix "inproc"
+  fi
+  if start_host RESTACT_OBJECT_BINDING=implicit RESTACT_ISOLATION=process; then
+    body "discovery advertises object-self-path (isolation)" '"object-self-path"' "$B/.well-known/restact"
+    cas_and_self_path_matrix "isolation"
+  fi
+}
+
+group_2() { # open atomic-invocation host
+  need_js "atomic-invocation matrix" || return 0
+  if start_host RESTACT_CONSISTENCY=atomic-invocation RESTACT_OBJECT_BINDING=implicit; then atomic_open_matrix "inproc"; fi
+  if start_host RESTACT_CONSISTENCY=atomic-invocation RESTACT_OBJECT_BINDING=implicit RESTACT_ISOLATION=process; then atomic_open_matrix "isolation"; fi
+}
+
+group_3() { # HS256 conditional host: flag-off + runs_as=owner + remove + object-parity
+  tokens
+  if start_host RESTACT_OBJECT_BINDING=implicit RESTACT_JWT_SECRET="$SECRET" RESTACT_CONSISTENCY=conditional; then
+    # policy inheritance off: the data plane stays inert (pure data plane, in-process only)
+    nbody "[flag-off] feature token absent" "object-policy-inheritance" "$B/.well-known/restact"
+    code "[flag-off] alice creates 'marked' anchor (inert)" 201 -X PUT "${ALICE_H[@]}" -H "$JA" -d "$ANCHOR_SHARED" "$B/act/piws"
+    code "[flag-off] anyone may first-write under it" 201 -X PUT "${CAROL_H[@]}" -H "$JA" -d '{"body":"x"}' "$B/act/piws/pages/p1"
+    code "[flag-off] policy-less child is world-readable" 200 "$B/act/piws/pages/p1"
+    nbody "[flag-off] no source field in ?meta=policy" '"source"' "${ALICE_H[@]}" "$B/act/piws?meta=policy"
+    if need_js "[rao] runs_as=owner self-path"; then
+      RAO='function invoke(i){ return JSON.stringify({p: obj.path(), as: caller.subject()}); }'
+      code "[rao] alice deploys rao/{id}:where runs_as=owner" 201 "${ALICE_H[@]}" -X POST -H 'Content-Type: text/javascript' --data-binary "$RAO" "$B/act/modules?verb=rao/%7Bid%7D:where&kind=function&lang=text/javascript&runs_as=owner&exec=public&$WALL"
+      code "[rao] alice deploys rao/{id}:plain" 201 "${ALICE_H[@]}" -X POST -H 'Content-Type: text/javascript' --data-binary "$RAO" "$B/act/modules?verb=rao/%7Bid%7D:plain&kind=function&lang=text/javascript&exec=public&$WALL"
+      local r1 r2 rp
+      r1="$(curl -gs "${BOB_H[@]}" "$B/act/rao/x1:where")"; r2="$(curl -gs "${ALICE_H[@]}" "$B/act/rao/x2:where")"; rp="$(curl -gs "${BOB_H[@]}" "$B/act/rao/x1:plain")"
+      same_val "[rao] bob invoke reads rao/x1" 'rao/x1' "$(jf p <<<"$r1")"
+      same_val "[rao] alice invoke reads rao/x2" 'rao/x2' "$(jf p <<<"$r2")"
+      is_pw "[rao] bob switched frame reads pairwise id" "$(jf as <<<"$r1")"
+      same_val "[rao] bob switched reads what alice reads" "$(jf as <<<"$r2")" "$(jf as <<<"$r1")"
+      is_pw "[rao] bob unswitched reads pairwise id" "$(jf as <<<"$rp")"
+      differ_val "[rao] control: bob unswitched differs from owner" "$(jf as <<<"$rp")" "$(jf as <<<"$r1")"
+    fi
+    remove_matrix "inproc"
+    hidden_cap_matrix "inproc"
+    # The restart is this leg's own, so the persistence cells never depend on a later group's restart.
+    code "[rm-persist] seed persist/p" 201 "${ALICE_H[@]}" -X PUT -H "$JA" -d '{"a":"1","b":"2"}' "$B/act/persist/p"
+    code "[rm-persist] remove b" 204 "${ALICE_H[@]}" -X PUT -H "$JA" -d '{"b":null}' "$B/act/persist/p"
+    if restart_host; then
+      body  "[rm-persist] a is still there after restart" '"a":"1"' "${ALICE_H[@]}" "$B/act/persist/p"
+      nbody "[rm-persist] b is still gone after restart" '"b"'     "${ALICE_H[@]}" "$B/act/persist/p"
+    fi
+    object_parity_suite "inproc/conditional" RESTACT_CONSISTENCY=conditional
+  fi
+  if start_host RESTACT_OBJECT_BINDING=implicit RESTACT_JWT_SECRET="$SECRET" RESTACT_CONSISTENCY=conditional RESTACT_ISOLATION=process; then
+    remove_matrix "isolation"
+    hidden_cap_matrix "isolation"
+    object_parity_suite "isolation/conditional" RESTACT_CONSISTENCY=conditional RESTACT_ISOLATION=process
+  fi
+  count_cap_matrix "inproc"
+  count_cap_matrix "isolation" RESTACT_ISOLATION=process
+  count_cap_matrix "isolation-atomic" RESTACT_ISOLATION=process RESTACT_CONSISTENCY=atomic-invocation
+}
+
+group_4() { # HS256 atomic-invocation host: inherited holder gate + object-parity
+  tokens
+  if start_host RESTACT_OBJECT_BINDING=implicit RESTACT_JWT_SECRET="$SECRET" RESTACT_CONSISTENCY=atomic-invocation; then
+    atomic_inherit_leg "inproc+auth"
+    object_parity_suite "inproc/atomic-invocation" RESTACT_CONSISTENCY=atomic-invocation
+  fi
+  if start_host RESTACT_OBJECT_BINDING=implicit RESTACT_JWT_SECRET="$SECRET" RESTACT_CONSISTENCY=atomic-invocation RESTACT_ISOLATION=process; then
+    atomic_inherit_leg "isolation+auth"
+    object_parity_suite "isolation/atomic-invocation" RESTACT_CONSISTENCY=atomic-invocation RESTACT_ISOLATION=process
+  fi
+}
+
+group_5() { # HS256 + policy inheritance: policy-inheritance + gate-off + identity-scrub
+  tokens
+  if start_host RESTACT_OBJECT_BINDING=implicit RESTACT_JWT_SECRET="$SECRET" RESTACT_POLICY_INHERITANCE=1 RESTACT_MAX_SCHEDULES=1 RESTACT_MAX_SUBSCRIPTIONS=1; then
+    policy_inheritance_suite "in-process"
+    nested_anchor_suite "in-process"
+    access_facet_suite "inproc"
+    object_query_suite "inproc"
+    live_create_delete_suite "in-process"
+    create_race_suite "in-process"
+    # governed creation off (inheritance on, gate off)
+    nbody "[gate-off] feature token absent" "governed-creation" "$B/.well-known/restact"
+    code "[gate-off] alice PUT zzz/never/seen (no \$policy) -> 201" 201 -X PUT "${ALICE_H[@]}" -H "$JA" -d '{"body":"squat"}' "$B/act/zzz/never/seen"
+    identity_scrub_suite "inproc" RESTACT_MAX_SCHEDULES=1 RESTACT_MAX_SUBSCRIPTIONS=1
+    hidden_refusal_matrix "inproc"
+  fi
+  if start_host RESTACT_OBJECT_BINDING=implicit RESTACT_JWT_SECRET="$SECRET" RESTACT_POLICY_INHERITANCE=1 RESTACT_ISOLATION=process RESTACT_MAX_SCHEDULES=1 RESTACT_MAX_SUBSCRIPTIONS=1; then
+    nested_anchor_suite "isolation"
+    live_create_delete_suite "isolation"
+    create_race_suite "isolation"
+    identity_scrub_suite "isolation" RESTACT_ISOLATION=process RESTACT_MAX_SCHEDULES=1 RESTACT_MAX_SUBSCRIPTIONS=1
+    hidden_refusal_matrix "isolation"
+    access_facet_suite "isolation"
+    object_query_suite "isolation"
+  fi
+}
+
+group_6() { # HS256 + governed creation: governed-creation + unreadable-write, both levels and backends
+  local lvl
+  for lvl in conditional atomic-invocation; do
+    if start_host RESTACT_OBJECT_BINDING=implicit RESTACT_JWT_SECRET="$SECRET" RESTACT_POLICY_INHERITANCE=1 RESTACT_GOVERNED_CREATION=1 RESTACT_CONSISTENCY="$lvl"; then
+      [ "$lvl" = conditional ] && governed_creation_suite "in-process"
+      [ "$lvl" = conditional ] && object_query_governed "in-process"
+      atomic_write_leg "inproc+$lvl"
+    fi
+    if start_host RESTACT_OBJECT_BINDING=implicit RESTACT_JWT_SECRET="$SECRET" RESTACT_POLICY_INHERITANCE=1 RESTACT_GOVERNED_CREATION=1 RESTACT_CONSISTENCY="$lvl" RESTACT_ISOLATION=process; then
+      [ "$lvl" = conditional ] && object_query_governed "isolation"
+      atomic_write_leg "isolation+$lvl"
+    fi
+  done
+}
+
+group_7() { # D2 boot interlock: governed creation without policy inheritance refuses to start
+  local ec BOOT_PID
+  stop_host
+  [ -n "$DATA" ] && rm -rf "$DATA"
+  DATA="$(mktemp -d "${TMPDIR:-/tmp}/restact-cas-d2.XXXXXX")"
+  env RESTACT_JWT_SECRET="$SECRET" RESTACT_DATA_DIR="$DATA" RESTACT_GOVERNED_CREATION=1 ./target/debug/restactd >"$LOG" 2>&1 &
+  BOOT_PID=$!
+  if ! test_host_wait_exit "$BOOT_PID" 60 curl -sf -m 2 "$B/healthz"; then
+    bad "D2: RESTACT_GOVERNED_CREATION=1 without RESTACT_POLICY_INHERITANCE=1 must refuse to boot: $(test_host_not_refused "$LOG")"
+  else
+    ec=$TEST_HOST_EXIT
+    [ "$ec" != "0" ] && ok "D2: misconfigured boot refused (exit $ec)" || bad "D2: process exited 0 without serving"
+    grep -q "RESTACT_GOVERNED_CREATION=1 requires RESTACT_POLICY_INHERITANCE=1" "$LOG" \
+      && ok "D2: fatal message names RESTACT_POLICY_INHERITANCE" \
+      || bad "D2: fatal message did not name RESTACT_POLICY_INHERITANCE ($LOG)"
+  fi
+  HOST=
+}
+
+group_8() { # strict binding: identity-scrub of a refused deploy
+  need_js "[strict] identity-scrub" || return 0
+  start_host RESTACT_OBJECT_BINDING=strict RESTACT_JWT_SECRET="$SECRET" RESTACT_POLICY_INHERITANCE=1 || return 1
+  local sb_body sb_st
+  curl -gs -o /dev/null -X PUT -H "Authorization: Bearer $(mint "$OWN")" -H "$JA" \
+    --data '{"k":"x","$policy":{"read":["public"],"write":["owner"]}}' "$B/act/anch"
+  sb_body="$(curl -gs -w '\n%{http_code}' -H "Authorization: Bearer $(mint "$MARK")" -X POST -H 'Content-Type: text/javascript' \
+    --data-binary "$JS_NOP" "$B/act/modules?verb=anch:mine&kind=action&lang=text/javascript&$WALL")"
+  sb_st="${sb_body##*$'\n'}"; sb_body="${sb_body%$'\n'*}"
+  [ "$sb_st" = 403 ] && ok "[strict] deploy onto anch provoked (HTTP 403)" || bad "[strict] deploy onto anch wanted 403, got $sb_st: $sb_body"
+  scrub_clean "[strict] deploy onto anch body" "$sb_body"
+}
+
+probe_build
+
+# run_group NAME FN: a group that returns non-zero is recorded as failed; the run continues.
+run_group() {
+  local name="$1"; shift
+  say "=== $name ==="
+  "$@" || bad "group '$name' did not finish"
+}
+run_group "Group 1: open conditional host (CAS + self-path)"                       group_1
+run_group "Group 2: open atomic-invocation host"                                    group_2
+run_group "Group 3: HS256 conditional host (flag-off + runs_as=owner + remove + object-parity)" group_3
+run_group "Group 4: HS256 atomic-invocation host (inherited holder gate + object-parity)"        group_4
+run_group "Group 5: HS256 + policy inheritance (policy-inheritance + gate-off + identity-scrub)" group_5
+run_group "Group 6: HS256 + governed creation (governed-creation + unreadable-write)"           group_6
+run_group "Group 7: governed-creation boot interlock"                               group_7
+run_group "Group 8: strict-binding identity-scrub"                                  group_8
+
+say "Results: $PASS passed, $FAIL failed, $SKIPPED skipped"
+[ "$FAIL" -eq 0 ] || exit 1

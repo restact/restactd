@@ -9,4 +9,4 @@ live here.
 It is published only because restactd depends on it, at the exact same version. Its API is not
 stable and is not meant for use outside restactd.
 
-Source and design notes: <https://github.com/stackumi/restactd>.
+Source and design notes: <https://github.com/restact/restactd>.

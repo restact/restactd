@@ -10,7 +10,7 @@
 # `object-self-path`), `obj.query()` (`verb-object-query`), `obj.set_at_if()`
 # (`object-cas`), `caller.invoker()` (`identity-invoker`) or `caller.actor()`
 # (`identity-actor`): calling one raised a NameError-shaped 422. The cells below are the Python
-# twins of `self-path-test.sh`, `query-test.sh` and `cas-test.sh`, and of the invoker/actor
+# twins of the self-path and CAS cells of `cas-test.sh` and of `query-test.sh`, and of the invoker/actor
 # checks in the conformance runner, and assert the same observable results:
 #   (1) path: the CONCRETE invoked object, never the route pattern; `None` exactly when there
 #       is no bound object (unbound, `object=deny`), each with a positive control; a real
@@ -78,7 +78,7 @@ start_host() {
 }
 
 # deploy DESC VERB KIND SRC [extra query]   (the route is URL-encoded by the caller where it has {id})
-dep() { local d="$1" verb="$2" kind="$3" src="$4"; shift 4; code "$d" 201 ${AUTH[@]+"${AUTH[@]}"} -X POST -H "$PY" --data-binary "$src" "$B/v1/modules?verb=$verb&kind=$kind&lang=text/x-python&$WALL$*"; }
+dep() { local d="$1" verb="$2" kind="$3" src="$4"; shift 4; code "$d" 201 ${AUTH[@]+"${AUTH[@]}"} -X POST -H "$PY" --data-binary "$src" "$B/act/modules?verb=$verb&kind=$kind&lang=text/x-python&$WALL$*"; }
 AUTH=()
 
 # ---- the verbs under test (Python twins of the JS ones) ----------------------
@@ -184,13 +184,13 @@ def invoke(i):
     raise Exception("retry exhausted")'
 CAS_CONC=${CAS_APPEND//cas\/list/cas/conc}
 
-q() { local verb="$1" input="$2"; shift 2; curl -gs -G --data-urlencode "input=$input" "$@" "$B/v1/$verb"; }
+q() { local verb="$1" input="$2"; shift 2; curl -gs -G --data-urlencode "input=$input" "$@" "$B/act/$verb"; }
 qbody() { local d="$1" w="$2" verb="$3" input="$4"; shift 4; local g; g="$(q "$verb" "$input" "$@")"; case "$g" in *"$w"*) ok "$d";; *) bad "$d — wanted *$w*, got '$g'";; esac; }
 qnbody() { local d="$1" w="$2" verb="$3" input="$4"; shift 4; local g; g="$(q "$verb" "$input" "$@")"; case "$g" in *"$w"*) bad "$d — '$w' unexpectedly present in '$g'";; *) ok "$d";; esac; }
 qrefused() {
   local d="$1" verb="$2" input="$3"; shift 3
   local out c
-  out="$(curl -gs -w '\n%{http_code}' -G --data-urlencode "input=$input" "$@" "$B/v1/$verb")"
+  out="$(curl -gs -w '\n%{http_code}' -G --data-urlencode "input=$input" "$@" "$B/act/$verb")"
   c="${out##*$'\n'}"
   case "$out" in
     *invalid-input*) [ "$c" = 422 ] && ok "$d (422 invalid-input)" || bad "$d — wanted 422, got HTTP $c: '$out'";;
@@ -204,7 +204,7 @@ concurrent_posts() {
   out="$RUN_DIR/py-parity-conc.$$"
   rm -f "$out".*
   for i in $(seq 1 "$n"); do
-    curl -gs -o /dev/null -w '%{http_code}' -X POST --data "$tag$i" "$B/v1/$route" >"$out.$i" &
+    curl -gs -o /dev/null -w '%{http_code}' -X POST --data "$tag$i" "$B/act/$route" >"$out.$i" &
     pids="$pids $!"
   done
   for pid in $pids; do wait "$pid"; done
@@ -219,37 +219,37 @@ path_matrix() {
   dep "[$p] deploy ws/{id}/pages/{id}:deep" 'ws/%7Bid%7D/pages/%7Bid%7D:deep' function "$WHERE"
   dep "[$p] deploy :rootless (unbound)" ':rootless' function "$WHERE"
   dep "[$p] deploy sp/{id}:nogrant (object=deny)" 'sp/%7Bid%7D:nogrant' function "$WHERE" '&object=deny'
-  exact "[$p] sp/a1 reads sp/a1" '{"p":"sp/a1"}' "$B/v1/sp/a1:where"
-  exact "[$p] sp/b2 reads sp/b2" '{"p":"sp/b2"}' "$B/v1/sp/b2:where"
-  nbody "[$p] the {id} pattern never surfaces" '{id}' "$B/v1/sp/a1:where"
-  exact "[$p] a multi-segment pattern resolves whole" '{"p":"ws/w1/pages/p3"}' "$B/v1/ws/w1/pages/p3:deep"
-  exact "[$p] an unbound verb reads null" '{"p":null}' "$B/v1/:rootless"
-  exact "[$p] object=deny reads null (deny-by-default)" '{"p":null}' "$B/v1/sp/a1:nogrant"
-  exact "[$p] control: bound + granted reads a path" '{"p":"sp/a1"}' "$B/v1/sp/a1:where"
+  exact "[$p] sp/a1 reads sp/a1" '{"p":"sp/a1"}' "$B/act/sp/a1:where"
+  exact "[$p] sp/b2 reads sp/b2" '{"p":"sp/b2"}' "$B/act/sp/b2:where"
+  nbody "[$p] the {id} pattern never surfaces" '{id}' "$B/act/sp/a1:where"
+  exact "[$p] a multi-segment pattern resolves whole" '{"p":"ws/w1/pages/p3"}' "$B/act/ws/w1/pages/p3:deep"
+  exact "[$p] an unbound verb reads null" '{"p":null}' "$B/act/:rootless"
+  exact "[$p] object=deny reads null (deny-by-default)" '{"p":null}' "$B/act/sp/a1:nogrant"
+  exact "[$p] control: bound + granted reads a path" '{"p":"sp/a1"}' "$B/act/sp/a1:where"
 
   say "[$p] the returned string is a real ADDRESS (get_at / query / set_at)"
-  code "[$p] seed note/n1"           201 -X PUT -H 'Content-Type: application/json' --data '{"title":"hello"}' "$B/v1/note/n1"
-  code "[$p] seed note/n1/blocks/b1" 201 -X PUT -H 'Content-Type: application/json' --data '{"text":"one"}' "$B/v1/note/n1/blocks/b1"
-  code "[$p] seed note/n1/blocks/b2" 201 -X PUT -H 'Content-Type: application/json' --data '{"text":"two"}' "$B/v1/note/n1/blocks/b2"
+  code "[$p] seed note/n1"           201 -X PUT -H 'Content-Type: application/json' --data '{"title":"hello"}' "$B/act/note/n1"
+  code "[$p] seed note/n1/blocks/b1" 201 -X PUT -H 'Content-Type: application/json' --data '{"text":"one"}' "$B/act/note/n1/blocks/b1"
+  code "[$p] seed note/n1/blocks/b2" 201 -X PUT -H 'Content-Type: application/json' --data '{"text":"two"}' "$B/act/note/n1/blocks/b2"
   dep "[$p] deploy note/{id}:addr" 'note/%7Bid%7D:addr' function "$ADDR"
-  body "[$p] get_at(self) reads the bound object's own property" '"title":"hello"' "$B/v1/note/n1:addr"
-  body "[$p] query(self + \"/\") scopes the subtree" '"note/n1/blocks/b1"' "$B/v1/note/n1:addr"
-  body "[$p] ...both children"                      '"note/n1/blocks/b2"' "$B/v1/note/n1:addr"
+  body "[$p] get_at(self) reads the bound object's own property" '"title":"hello"' "$B/act/note/n1:addr"
+  body "[$p] query(self + \"/\") scopes the subtree" '"note/n1/blocks/b1"' "$B/act/note/n1:addr"
+  body "[$p] ...both children"                      '"note/n1/blocks/b2"' "$B/act/note/n1:addr"
   dep "[$p] deploy sp/{id}:stamp (action)" 'sp/%7Bid%7D:stamp' action "$STAMP"
-  code "[$p] invoke sp/c3:stamp" 200 -X POST -H 'Content-Type: text/plain' --data 'w1' "$B/v1/sp/c3:stamp"
-  body "[$p] the action wrote its own concrete path" '"saw":"sp/c3"' "$B/v1/witness/w1"
+  code "[$p] invoke sp/c3:stamp" 200 -X POST -H 'Content-Type: text/plain' --data 'w1' "$B/act/sp/c3:stamp"
+  body "[$p] the action wrote its own concrete path" '"saw":"sp/c3"' "$B/act/witness/w1"
 
   say "[$p] per FRAME under composition"
   dep "[$p] deploy inner/{id}:report" 'inner/%7Bid%7D:report' function "$INNER"
   dep "[$p] deploy outer/{id}:both"   'outer/%7Bid%7D:both'   function "$OUTER" '&calls=inner/i9:report'
-  exact "[$p] each frame reports its own bound object" '{"outer":"outer/o7","inner":"inner/i9"}' "$B/v1/outer/o7:both"
+  exact "[$p] each frame reports its own bound object" '{"outer":"outer/o7","inner":"inner/i9"}' "$B/act/outer/o7:both"
 
   say "[$p] accessor dispatch and lifecycle hooks see the concrete object"
   dep "[$p] deploy acc/{id}:get" 'acc/%7Bid%7D:get' function "$WHERE"
-  exact "[$p] GET /v1/acc/x1 dispatches and reads acc/x1" '{"p":"acc/x1"}' "$B/v1/acc/x1"
+  exact "[$p] GET /act/acc/x1 dispatches and reads acc/x1" '{"p":"acc/x1"}' "$B/act/acc/x1"
   dep "[$p] deploy hk/{id}:onCreate" 'hk/%7Bid%7D:onCreate' action "$HOOK"
-  code "[$p] PUT hk/z1 (fires onCreate)" 201 -X PUT -H 'Content-Type: application/json' --data '{"v":"1"}' "$B/v1/hk/z1"
-  body "[$p] the hook saw hk/z1" '"saw":"hk/z1"' "$B/v1/hookwitness"
+  code "[$p] PUT hk/z1 (fires onCreate)" 201 -X PUT -H 'Content-Type: application/json' --data '{"v":"1"}' "$B/act/hk/z1"
+  body "[$p] the hook saw hk/z1" '"saw":"hk/z1"' "$B/act/hookwitness"
 }
 
 query_matrix() {
@@ -261,7 +261,7 @@ query_matrix() {
   for i in $(seq 0 11); do
     k="$(printf '%04d' "$i")"
     case $((i % 3)) in 0) s=A;; 1) s=B;; *) s=C;; esac
-    curl -gs -o /dev/null -X PUT -H 'Content-Type: application/json' --data "{\"ord\":\"$k\",\"slot\":\"$s\"}" ${AUTH[@]+"${AUTH[@]}"} "$B/v1/t/rows/$k"
+    curl -gs -o /dev/null -X PUT -H 'Content-Type: application/json' --data "{\"ord\":\"$k\",\"slot\":\"$s\"}" ${AUTH[@]+"${AUTH[@]}"} "$B/act/t/rows/$k"
   done
   qbody  "[$p] rows come back under the prefix"  '"path":"t/rows/0000"' q:one '{"prefix":"t/rows/","limit":50}'
   qbody  "[$p] with their property maps"         '"slot":"A"'           q:one '{"prefix":"t/rows/","limit":50}'
@@ -269,7 +269,7 @@ query_matrix() {
   qbody  "[$p] exhausted page has cursor null"   '"cursor":null'        q:one '{"prefix":"t/rows/","limit":50}'
   qnbody "[$p] no \$owner in a row's properties"  '$owner'              q:one '{"prefix":"t/rows/","limit":50}'
   qnbody "[$p] no \$policy in a row's properties" '$policy'             q:one '{"prefix":"t/rows/","limit":50}'
-  code "[$p] seed a sibling tree" 201 -X PUT -H 'Content-Type: application/json' --data '{"ord":"9999"}' "$B/v1/other/1"
+  code "[$p] seed a sibling tree" 201 -X PUT -H 'Content-Type: application/json' --data '{"ord":"9999"}' "$B/act/other/1"
   qnbody "[$p] prefix excludes siblings" 'other/1' q:one '{"prefix":"t/rows/","limit":50}'
   qbody "[$p] ascending starts at 0000"  '{"n":12,"uniq":12,"pages":1,"first":"t/rows/0000","last":"t/rows/0011"}' q:walk '{"prefix":"t/rows/","order_by":"ord","limit":50}'
   qbody "[$p] descending reverses"       '"first":"t/rows/0011","last":"t/rows/0000"' q:walk '{"prefix":"t/rows/","order_by":"ord","descending":true,"limit":50}'
@@ -292,14 +292,14 @@ query_matrix() {
   cur="$(q q:cur '{"prefix":"t/rows/","order_by":"ord","limit":5}')"
   qbody  "[$p] invocation 2 continues at row 5" 't/rows/0005' q:one "{\"prefix\":\"t/rows/\",\"order_by\":\"ord\",\"limit\":5,\"cursor\":$cur}"
   qnbody "[$p] without repeating row 4"         't/rows/0004' q:one "{\"prefix\":\"t/rows/\",\"order_by\":\"ord\",\"limit\":5,\"cursor\":$cur}"
-  body "[$p] parent catches the child's refusal" 'caught:invalid-input' -G --data-urlencode 'input={}' "$B/v1/q:parent"
+  body "[$p] parent catches the child's refusal" 'caught:invalid-input' -G --data-urlencode 'input={}' "$B/act/q:parent"
   qbody "[$p] no grant: an empty page" '"objects":[]' q:nogrant '{"prefix":"t/rows/","cursor":{"order_value":"garbage","path":"x"}}'
   qbody "[$p] no grant: and no cursor" '"cursor":null' q:nogrant '{"prefix":"t/rows/","cursor":{"order_value":"garbage","path":"x"}}'
 }
 
 cap_leg() {
   say "[cap] seed $((CAP + 5)) objects (the cap is $CAP)"
-  seq -f 'big/%04g' 0 $((CAP + 4)) | xargs -P 8 -I{} curl -gs -o /dev/null -X PUT -H 'Content-Type: application/json' --data '{"v":"x"}' "$B/v1/{}"
+  seq -f 'big/%04g' 0 $((CAP + 4)) | xargs -P 8 -I{} curl -gs -o /dev/null -X PUT -H 'Content-Type: application/json' --data '{"v":"x"}' "$B/act/{}"
   qbody "[cap] chunked walk covers all $((CAP + 5))" "{\"n\":$((CAP + 5)),\"uniq\":$((CAP + 5))," q:walk '{"prefix":"big/","limit":400}'
   qbody "[cap] limit 0 yields the cap + a cursor"     "{\"n\":$CAP,\"more\":true}" q:shape '{"prefix":"big/","limit":0}'
   qbody "[cap] an absurd limit clamps to the cap"     "{\"n\":$CAP,\"more\":true}" q:shape '{"prefix":"big/","limit":100000}'
@@ -418,14 +418,21 @@ def invoke(i):
         return "ok"
     return "?"'
 
+# The ceiling cells' verb: {"k":..,"n":..} sets a list of n small dicts (it needs more fuel than the default).
+PBIG='import json
+def invoke(i):
+    o = json.loads(i)
+    obj.set(o["k"], [{"a": 0}] * o["n"])
+    return "ok"'
+
 typed_matrix() {
-  local p="$1" g
+  local p="$1" g g2
   say "[$p] typed property values: str -> text, everything else -> json, None refused"
   dep "[$p] deploy pty/{id}:t" 'pty/%7Bid%7D:t' action "$PT"
-  code "[$p] seed pty/1" 201 -X PUT -H 'Content-Type: application/json' --data '{"n":5,"f":1.5,"s":"abc","sn":"5","b":true,"l":[1,2],"d":{"a":[1]},"z":{"z":1,"a":2}}' "$B/v1/pty/1"
-  py() { curl -gs -X POST --data "$1" "$B/v1/pty/1:t"; }
+  code "[$p] seed pty/1" 201 -X PUT -H 'Content-Type: application/json' --data '{"n":5,"f":1.5,"s":"abc","sn":"5","b":true,"l":[1,2],"d":{"a":[1]},"z":{"z":1,"a":2}}' "$B/act/pty/1"
+  py() { curl -gs -X POST --data "$1" "$B/act/pty/1:t"; }
   pyx() { local d="$1" w="$2" in="$3" g; g="$(py "$in")"; [ "$g" = "$w" ] && ok "$d" || bad "$d — wanted '$w', got '$g'"; }
-  pyc() { code "$1" "$2" -X POST --data "$3" "$B/v1/pty/1:t"; }
+  pyc() { code "$1" "$2" -X POST --data "$3" "$B/act/pty/1:t"; }
   pyx "[$p] obj.get of a stored int is an int"        '{"t":"int","v":5}'        '{"op":"get","k":"n"}'
   pyx "[$p] obj.get of a stored float is a float"     '{"t":"float","v":1.5}'    '{"op":"get","k":"f"}'
   pyx "[$p] obj.get of a stored string is a str"      '{"t":"str","v":"abc"}'    '{"op":"get","k":"s"}'
@@ -435,29 +442,43 @@ typed_matrix() {
   pyx "[$p] obj.get of a stored object is a dict"     '{"t":"dict","v":{"a":[1]}}' '{"op":"get","k":"d"}'
   pyx "[$p] obj.get of an absent member is None"      '{"t":"none","v":null}'    '{"op":"get","k":"nope"}'
   pyx "[$p] obj.set(k, 5) is ok"                      'ok' '{"op":"set","k":"n2","v":5}'
-  body "[$p] and the data plane shows the int, not \"\" or \"5\"" '"n2":5' "$B/v1/pty/1"
+  body "[$p] and the data plane shows the int, not \"\" or \"5\"" '"n2":5' "$B/act/pty/1"
   pyx "[$p] obj.set(k, 2.5) is ok"                    'ok' '{"op":"set","k":"f2","v":2.5}'
-  body "[$p] and the data plane shows the float"      '"f2":2.5' "$B/v1/pty/1"
+  body "[$p] and the data plane shows the float"      '"f2":2.5' "$B/act/pty/1"
   pyx "[$p] obj.set(k, True) is ok"                   'ok' '{"op":"set","k":"b2","v":true}'
-  body "[$p] and the data plane shows the bool"       '"b2":true' "$B/v1/pty/1"
+  body "[$p] and the data plane shows the bool"       '"b2":true' "$B/act/pty/1"
   pyx "[$p] obj.set(k, [1, 2]) is ok"                 'ok' '{"op":"set","k":"l2","v":[1,2]}'
-  body "[$p] and the data plane shows the list"       '"l2":[1,2]' "$B/v1/pty/1"
+  body "[$p] and the data plane shows the list"       '"l2":[1,2]' "$B/act/pty/1"
   pyx "[$p] obj.set(k, {\"a\": [1]}) is ok"           'ok' '{"op":"set","k":"d2","v":{"a":[1]}}'
-  body "[$p] and the data plane shows the dict"       '"d2":{"a":[1]}' "$B/v1/pty/1"
+  body "[$p] and the data plane shows the dict"       '"d2":{"a":[1]}' "$B/act/pty/1"
   pyx "[$p] obj.set(k, \"5\") is ok"                  'ok' '{"op":"set","k":"s2","v":"5"}'
-  body "[$p] and the data plane shows a quoted string" '"s2":"5"' "$B/v1/pty/1"
+  body "[$p] and the data plane shows a quoted string" '"s2":"5"' "$B/act/pty/1"
   pyc "[$p] obj.set(k, None) is refused 422"          422 '{"op":"setnone","k":"nn"}'
-  body "[$p] and it names invalid-input"              'invalid-input' -X POST --data '{"op":"setnone","k":"nn"}' "$B/v1/pty/1:t"
-  nbody "[$p] and nothing was stored under it (it used to store \"\")" '"nn"' "$B/v1/pty/1"
+  body "[$p] and it names invalid-input"              'invalid-input' -X POST --data '{"op":"setnone","k":"nn"}' "$B/act/pty/1:t"
+  nbody "[$p] and nothing was stored under it (it used to store \"\")" '"nn"' "$B/act/pty/1"
   pyx "[$p] set_at_if with a dict expected matches canonically (reordered keys)" 'ok' '{"op":"cas","path":"pty/1","k":"z","v":{"w":0},"exp":{"a":2,"z":1}}'
-  body "[$p] and the swap landed"                     '"z":{"w":0}' "$B/v1/pty/1"
+  body "[$p] and the swap landed"                     '"z":{"w":0}' "$B/act/pty/1"
   pyc "[$p] set_at_if with the str \"5\" never matches the int 5 (412)" 412 '{"op":"cas","path":"pty/1","k":"n","v":6,"exp":"5"}'
   pyx "[$p] set_at_if with the int 5 matches the int 5" 'ok' '{"op":"cas","path":"pty/1","k":"n","v":6,"exp":5}'
-  body "[$p] and the int landed"                      '"n":6' "$B/v1/pty/1"
+  body "[$p] and the int landed"                      '"n":6' "$B/act/pty/1"
   pyc "[$p] set_at_if with an int expected never matches the str \"abc\" (412)" 412 '{"op":"cas","path":"pty/1","k":"s","v":"x","exp":5}'
   pyx "[$p] set_at_if expected=None on an absent member creates it (None means absent)" 'ok' '{"op":"cas","path":"pty/1","k":"fresh","v":1}'
-  body "[$p] and it is typed"                         '"fresh":1' "$B/v1/pty/1"
+  body "[$p] and it is typed"                         '"fresh":1' "$B/act/pty/1"
   pyc "[$p] set_at_if expected=None on a present member is 412" 412 '{"op":"cas","path":"pty/1","k":"n","v":9}'
+
+  # The properties of one object count together against its parsed-size cap: two obj.set of 22000 objects each leave
+  # the second refused 413 and not stored. Controls: the first fits, and 12000 plus 6000 stays under the cap.
+  dep "[$p] deploy pty/{id}:big with extra fuel" 'pty/%7Bid%7D:big' action "$PBIG" '&fuel=50000000000'
+  code "[$p] seed pty/32" 201 -X PUT -H 'Content-Type: application/json' --data '{"x":"1"}' "$B/act/pty/32"
+  code "[$p] seed pty/33" 201 -X PUT -H 'Content-Type: application/json' --data '{"x":"1"}' "$B/act/pty/33"
+  big() { curl -gs -w '\n%{http_code}' -X POST --data "$2" "$B/act/$1:big"; }
+  g="$(big pty/32 '{"k":"ta","n":22000}')"
+  case "$g" in ok*) ok "[$p] obj.set of 22000 objects fits";; *) bad "[$p] obj.set of 22000 objects wanted ok, got '${g:0:300}'";; esac
+  g="$(big pty/32 '{"k":"tb","n":22000}')"
+  case "$g" in *$'\n'413) ok "[$p] a second 22000 objects on the same object is refused";; *) bad "[$p] the second 22000 objects wanted 413, got '${g:0:300}'";; esac
+  nbody "[$p] and the refused second property was not stored" '"tb"' "$B/act/pty/32"
+  g="$(big pty/33 '{"k":"ta","n":12000}')"; g2="$(big pty/33 '{"k":"tb","n":6000}')"
+  case "$g$g2" in ok*ok*) ok "[$p] control: 12000 plus 6000 objects stay under the cap";; *) bad "[$p] control: wanted ok and ok, got '${g:0:100}' '${g2:0:100}'";; esac
 }
 
 validation_matrix() {
@@ -469,7 +490,7 @@ validation_matrix() {
   dep "[$p] deploy val:uncaught" 'val:uncaught' function "$VAL_UNCAUGHT"
   dep "[$p] deploy val:stale"    'val:stale'    action   "$VAL_STALE"
   dep "[$p] deploy val:fncas"    'val:fncas'    function "$VAL_FNCAS"
-  out="$(curl -gs -X POST --data x "$B/v1/val:catch")"
+  out="$(curl -gs -X POST --data x "$B/act/val:catch")"
   for k in limit_neg limit_str descending_int prefix_int predicate_str predicate_missing cursor_int cursor_missing \
            unknown_kwarg too_many twice cas_noargs cas_bad_kwarg \
            get_none get_noargs get_at_int get_at_one set_no_value set_extra set_at_no_value \
@@ -477,20 +498,20 @@ validation_matrix() {
            compose_none compose_input_int publish_data_int publish_data_none publish_extra publish_bogus_kwarg; do
     case "$out" in *"\"$k\":\"invalid-input\""*) ok "[$p] malformed $k is a catchable invalid-input";; *) bad "[$p] malformed $k — got '$out'";; esac
   done
-  out="$(curl -gs -X POST --data x "$B/v1/val:recv")"
+  out="$(curl -gs -X POST --data x "$B/act/val:recv")"
   for k in caller_get caller_set obj_subject obj_claim shape_get shape_set page_get page_subject caller_obj obj_caller; do
     case "$out" in *"\"$k\":\"attribute-error\""*) ok "[$p] $k on the wrong receiver is an AttributeError";; *) bad "[$p] $k — got '$out'";; esac
   done
-  out="$(curl -gs -X POST --data x "$B/v1/val:kw")"
+  out="$(curl -gs -X POST --data x "$B/act/val:kw")"
   for k in set_get claim_kw; do
     case "$out" in *"\"$k\":\"ok\""*) ok "[$p] $k by keyword works";; *) bad "[$p] $k by keyword — got '$out'";; esac
   done
-  code "[$p] an uncaught malformed query is 422"          422 "$B/v1/val:uncaught"
-  body "[$p] ...naming invalid-input"                     '"restact_code":"invalid-input"' "$B/v1/val:uncaught"
-  code "[$p] a stale set_at_if is 412"                    412 -X POST --data x "$B/v1/val:stale"
-  code "[$p] set_at_if from a function verb is 403"       403 "$B/v1/val:fncas"
-  body "[$p] ...naming forbidden-side-effect"             '"restact_code":"forbidden-side-effect"' "$B/v1/val:fncas"
-  nbody "[$p] the refused swap wrote nothing"             '"n":"v"' "$B/v1/val/f"
+  code "[$p] an uncaught malformed query is 422"          422 "$B/act/val:uncaught"
+  body "[$p] ...naming invalid-input"                     '"restact_code":"invalid-input"' "$B/act/val:uncaught"
+  code "[$p] a stale set_at_if is 412"                    412 -X POST --data x "$B/act/val:stale"
+  code "[$p] set_at_if from a function verb is 403"       403 "$B/act/val:fncas"
+  body "[$p] ...naming forbidden-side-effect"             '"restact_code":"forbidden-side-effect"' "$B/act/val:fncas"
+  nbody "[$p] the refused swap wrote nothing"             '"n":"v"' "$B/act/val/f"
 }
 
 cas_matrix() {
@@ -501,31 +522,31 @@ cas_matrix() {
   dep "[$p] deploy cas:catch"  'cas:catch'  action "$CAS_CATCH"
   dep "[$p] deploy cas:append" 'cas:append' action "$CAS_APPEND"
   dep "[$p] deploy cas:conc"   'cas:conc'   action "$CAS_CONC"
-  body "[$p] create-if-absent (expected None)" "ok" -X POST --data '{"exp":null,"val":"A"}' "$B/v1/cas:swap"
-  body "[$p] cas/slot is A"                    '"v":"A"' "$B/v1/cas/slot"
-  body "[$p] a matching-value swap"            "ok" -X POST --data '{"exp":"A","val":"B"}' "$B/v1/cas:swap"
-  code "[$p] a stale expected value is 412"    412  -X POST --data '{"exp":"A","val":"C"}' "$B/v1/cas:swap"
-  body "[$p] cas/slot is still B"              '"v":"B"' "$B/v1/cas/slot"
-  code "[$p] create-if-absent on a present property is 412" 412 -X POST --data '{"exp":null,"val":"Z"}' "$B/v1/cas:swap"
-  body "[$p] the stale swap is catchable and names its code" 'caught:precondition-failed' -X POST --data x "$B/v1/cas:catch"
-  body "[$p] omitted expected is create-if-absent"  "ok" -X POST --data 'first' "$B/v1/cas:omit"
-  code "[$p] and conflicts the second time"        412  -X POST --data 'second' "$B/v1/cas:omit"
-  body "[$p] cas/omit kept the first value"        '"v":"first"' "$B/v1/cas/omit"
-  body "[$p] append #1" "len:1" -X POST --data 'x1' "$B/v1/cas:append"
-  body "[$p] append #2" "len:2" -X POST --data 'x2' "$B/v1/cas:append"
-  body "[$p] append #3" "len:3" -X POST --data 'x3' "$B/v1/cas:append"
-  body "[$p] list holds all three" 'x3' "$B/v1/cas/list"
+  body "[$p] create-if-absent (expected None)" "ok" -X POST --data '{"exp":null,"val":"A"}' "$B/act/cas:swap"
+  body "[$p] cas/slot is A"                    '"v":"A"' "$B/act/cas/slot"
+  body "[$p] a matching-value swap"            "ok" -X POST --data '{"exp":"A","val":"B"}' "$B/act/cas:swap"
+  code "[$p] a stale expected value is 412"    412  -X POST --data '{"exp":"A","val":"C"}' "$B/act/cas:swap"
+  body "[$p] cas/slot is still B"              '"v":"B"' "$B/act/cas/slot"
+  code "[$p] create-if-absent on a present property is 412" 412 -X POST --data '{"exp":null,"val":"Z"}' "$B/act/cas:swap"
+  body "[$p] the stale swap is catchable and names its code" 'caught:precondition-failed' -X POST --data x "$B/act/cas:catch"
+  body "[$p] omitted expected is create-if-absent"  "ok" -X POST --data 'first' "$B/act/cas:omit"
+  code "[$p] and conflicts the second time"        412  -X POST --data 'second' "$B/act/cas:omit"
+  body "[$p] cas/omit kept the first value"        '"v":"first"' "$B/act/cas/omit"
+  body "[$p] append #1" "len:1" -X POST --data 'x1' "$B/act/cas:append"
+  body "[$p] append #2" "len:2" -X POST --data 'x2' "$B/act/cas:append"
+  body "[$p] append #3" "len:3" -X POST --data 'x3' "$B/act/cas:append"
+  body "[$p] list holds all three" 'x3' "$B/act/cas/list"
   say "[$p] set_at_if under CONCURRENCY (it runs where the verb runs)"
   codes="$(concurrent_posts cas:conc "$n" c)"
   for c in $codes; do case "$c" in 5*) bad5xx=$((bad5xx+1));; esac; done
   [ "$bad5xx" = 0 ] && ok "[$p] $n concurrent appenders, no 5xx (codes: $codes)" || bad "[$p] $bad5xx of $n concurrent invocations returned 5xx (codes: $codes)"
-  got="$(curl -gs "$B/v1/cas/conc")"
+  got="$(curl -gs "$B/act/cas/conc")"
   for i in $(seq 1 "$n"); do case "$got" in *"c$i"*) ;; *) missing="$missing c$i";; esac; done
   [ -z "$missing" ] && ok "[$p] all $n concurrent appends survived" || bad "[$p] lost appends:$missing"
   local s1 s2 sp1 sp2 sc1 sc2 spair
   s1="$RUN_DIR/py-parity-sw1.$$"; s2="$RUN_DIR/py-parity-sw2.$$"
-  curl -gs -o /dev/null -w '%{http_code}' -X POST --data '{"exp":"B","val":"P"}' "$B/v1/cas:swap" >"$s1" & sp1=$!
-  curl -gs -o /dev/null -w '%{http_code}' -X POST --data '{"exp":"B","val":"Q"}' "$B/v1/cas:swap" >"$s2" & sp2=$!
+  curl -gs -o /dev/null -w '%{http_code}' -X POST --data '{"exp":"B","val":"P"}' "$B/act/cas:swap" >"$s1" & sp1=$!
+  curl -gs -o /dev/null -w '%{http_code}' -X POST --data '{"exp":"B","val":"Q"}' "$B/act/cas:swap" >"$s2" & sp2=$!
   wait "$sp1"; wait "$sp2"
   sc1="$(cat "$s1")"; sc2="$(cat "$s2")"; rm -f "$s1" "$s2"
   spair="$(printf '%s\n%s\n' "$sc1" "$sc2" | sort | tr '\n' ' ')"
@@ -537,12 +558,13 @@ cas_matrix() {
 
 # The runner's refusals and bounds (monty 1.4 surface): a verb cannot read the host filesystem or
 # reach a module that is not built in, and a hostile hashlib cost ends in the host's budget error.
+# One positive cell: the clock and an unseeded random work.
 sandbox_matrix() {
   local p="$1" out c i
   say "[$p] filesystem and import refusals, and a hostile hashlib cost"
   dep "[$p] deploy sbx:ok (positive control)" 'sbx:ok' action 'def invoke(i):
     return "ok"' '&exec=public'
-  exact "[$p] the control verb answers" 'ok' -X POST --data x "$B/v1/sbx:ok"
+  exact "[$p] the control verb answers" 'ok' -X POST --data x "$B/act/sbx:ok"
   i=0
   for src in "return open('/etc/passwd').read()" "import os
     return str(os.listdir('/'))" "import socket
@@ -550,17 +572,31 @@ sandbox_matrix() {
     i=$((i+1))
     dep "[$p] deploy sbx:r$i" "sbx:r$i" action "def invoke(i):
     $src" '&exec=public'
-    out="$(curl -gs -w '\n%{http_code}' -X POST --data x "$B/v1/sbx:r$i")"; c="${out##*$'\n'}"
+    out="$(curl -gs -w '\n%{http_code}' -X POST --data x "$B/act/sbx:r$i")"; c="${out##*$'\n'}"
     [ "$c" = 422 ] && ok "[$p] sbx:r$i is the script-error status (HTTP 422)" || bad "[$p] sbx:r$i wanted 422, got HTTP $c: '$out'"
     case "$out" in *root:*) bad "[$p] sbx:r$i leaked the host's /etc/passwd: '$out'";; *) ok "[$p] sbx:r$i body carries no passwd content";; esac
-    case "$i" in 1|2) case "$out" in *"unsupported operation"*) ok "[$p] sbx:r$i body carries the runner's refusal text";; *) bad "[$p] sbx:r$i wanted 'unsupported operation' in the body, got '$out'";; esac;; esac
-    case "$i" in 3) case "$out" in *ModuleNotFoundError*) ok "[$p] an unknown import is a ModuleNotFoundError";; *) bad "[$p] import socket wanted ModuleNotFoundError, got '$out'";; esac;; esac
+    local msg; msg="$(printf '%s' "${out%$'\n'*}" | python3 -c 'import json,sys; print((json.load(sys.stdin).get("restact_failure") or {}).get("message",""))' 2>/dev/null)"
+    case "$i" in 1|2) case "$msg" in *"unsupported operation"*) ok "[$p] sbx:r$i message carries the runner's refusal text";; *) bad "[$p] sbx:r$i wanted 'unsupported operation' in restact_failure.message, got '$out'";; esac;; esac
+    case "$i" in 3) case "$msg" in *ModuleNotFoundError*) ok "[$p] an unknown import is a ModuleNotFoundError";; *) bad "[$p] import socket wanted ModuleNotFoundError, got '$out'";; esac;; esac
   done
+  # The clock and an unseeded random read the host's coarse WASI clock and entropy (restactd#2199).
+  dep "[$p] deploy sbx:clock" 'sbx:clock' action 'import time, random, datetime
+def invoke(i):
+    # wallclock-ok: compares the verb'"'"'s clock with the host'"'"'s, bounds no elapsed time
+    good = abs(time.time() - int(i)) < 120 and time.time_ns() % 1000000 == 0
+    good = good and datetime.datetime.now().astimezone().tzname() == "UTC"
+    return ("clock-ok " if good else "clock-bad ") + str(random.random())' '&exec=public'
+  local r1 r2 now
+  now="$(date +%s)"  # wallclock-ok: a timestamp the verb compares, not an elapsed bound
+  r1="$(curl -gs -X POST --data "$now" "$B/act/sbx:clock")"
+  r2="$(curl -gs -X POST --data "$now" "$B/act/sbx:clock")"
+  case "$r1" in "clock-ok "*) ok "[$p] the verb reads the host's 1 ms clock and now() is UTC";; *) bad "[$p] sbx:clock wanted 'clock-ok', got '$r1'";; esac
+  [ "$r1" != "$r2" ] && ok "[$p] an unseeded random is fresh per call" || bad "[$p] two calls drew the same random: '$r1'"
   # A deploy with the default wall (no lifted WALL) so the budget ends the run quickly.
   code "[$p] deploy sbx:burn" 201 ${AUTH[@]+"${AUTH[@]}"} -X POST -H "$PY" --data-binary 'import hashlib
 def invoke(i):
-    return hashlib.pbkdf2_hmac("sha256", b"p", b"s", 2**31-1).hex()' "$B/v1/modules?verb=sbx:burn&kind=action&lang=text/x-python&exec=public"
-  c="$(curl -gs -o /dev/null -m 60 -w '%{http_code}' -X POST --data x "$B/v1/sbx:burn")"
+    return hashlib.pbkdf2_hmac("sha256", b"p", b"s", 2**31-1).hex()' "$B/act/modules?verb=sbx:burn&kind=action&lang=text/x-python&exec=public"
+  c="$(curl -gs -o /dev/null -m 60 -w '%{http_code}' -X POST --data x "$B/act/sbx:burn")"
   case "$c" in 429|504) ok "[$p] pbkdf2 with 2**31-1 rounds (the largest count 1.4.0 accepts; more is a catchable OverflowError) ends in the host budget error (HTTP $c)";; *) bad "[$p] pbkdf2 burn wanted 429 or 504, got HTTP $c";; esac
   code "[$p] the host is still healthy" 200 "$B/healthz"
 }
@@ -572,24 +608,24 @@ absent_matrix() {
   say "[$p] absent object: no inherited value, no declared default (bound get, get_at, data plane)"
   dep "[$p] deploy ab:decl" 'ab:decl' action 'def invoke(i):
     return "d"'
-  code "[$p] declare ab props" 204 -X PUT -H 'Content-Type: application/json' --data "$props" "$B/v1/ab:decl/props"
-  code "[$p] seed the holder ab" 201 -X PUT -H 'Content-Type: application/json' --data '{"pub":"OPEN"}' "$B/v1/ab"
+  code "[$p] declare ab props" 204 -X PUT -H 'Content-Type: application/json' --data "$props" "$B/act/ab:decl/props"
+  code "[$p] seed the holder ab" 201 -X PUT -H 'Content-Type: application/json' --data '{"pub":"OPEN"}' "$B/act/ab"
   dep "[$p] deploy ab/{id}:r" 'ab/%7Bid%7D:r' action 'def invoke(i):
     return {"g": obj.get("pub"), "d": obj.get("dflt"), "ga": obj.get_at("ab/9", "pub"), "gd": obj.get_at("ab/9", "dflt")}'
-  code "[$p] declare ab/{id}:r props" 204 -X PUT -H 'Content-Type: application/json' --data "$props" "$B/v1/ab/%7Bid%7D:r/props"
-  code "[$p] control: the holder's own data plane read" 200 "$B/v1/ab"
-  g="$(curl -gs -X POST "$B/v1/ab/9:r")"
+  code "[$p] declare ab/{id}:r props" 204 -X PUT -H 'Content-Type: application/json' --data "$props" "$B/act/ab/%7Bid%7D:r/props"
+  code "[$p] control: the holder's own data plane read" 200 "$B/act/ab"
+  g="$(curl -gs -X POST "$B/act/ab/9:r")"
   case "$g" in *'"g"'*) ok "[$p] vacuity: the verb ran and answered ($g)";; *) bad "[$p] the verb did not answer as expected: '$g'";; esac
   for k in g d ga gd; do
     case "$g" in *"\"$k\":null"*) ok "[$p] $k reads None on the absent ab/9";; *) bad "[$p] $k did not read None on absent ab/9: '$g'";; esac
   done
-  code "[$p] the data plane reads absent ab/9 as 404" 404 "$B/v1/ab/9"
+  code "[$p] the data plane reads absent ab/9 as 404" 404 "$B/act/ab/9"
   dep "[$p] deploy ab/{id}:w" 'ab/%7Bid%7D:w' action 'def invoke(i):
     obj.set("wnote", "x")
     return {"g": obj.get("pub"), "d": obj.get("dflt")}'
-  code "[$p] declare ab/{id}:w props" 204 -X PUT -H 'Content-Type: application/json' --data '{"dataProperties":[{"name":"wnote"}]}' "$B/v1/ab/%7Bid%7D:w/props"
-  exact "[$p] after its own set, bound get inherits and reads the default" '{"g":"OPEN","d":"DEF"}' -X POST "$B/v1/ab/10:w"
-  body "[$p] the committed ab/10 shows the inherited value" '"pub":"OPEN"' "$B/v1/ab/10"
+  code "[$p] declare ab/{id}:w props" 204 -X PUT -H 'Content-Type: application/json' --data '{"dataProperties":[{"name":"wnote"}]}' "$B/act/ab/%7Bid%7D:w/props"
+  exact "[$p] after its own set, bound get inherits and reads the default" '{"g":"OPEN","d":"DEF"}' -X POST "$B/act/ab/10:w"
+  body "[$p] the committed ab/10 shows the inherited value" '"pub":"OPEN"' "$B/act/ab/10"
 }
 
 identity_matrix() {
@@ -597,7 +633,7 @@ identity_matrix() {
   say "[$p] caller.actor() / caller.invoker() on an unauthenticated host"
   dep "[$p] deploy idn:both" 'idn:both' action 'def invoke(i):
     return {"actor": caller.actor(), "invoker": caller.invoker()}'
-  exact "[$p] with no delegation and no grant both read None" '{"actor":null,"invoker":null}' -X POST --data x "$B/v1/idn:both"
+  exact "[$p] with no delegation and no grant both read None" '{"actor":null,"invoker":null}' -X POST --data x "$B/act/idn:both"
   say "[$p] caller.subject_kind() and obj.set_subject* link (ADR-0173 D6/D7)"
   dep "[$p] deploy idn:kind" 'idn:kind' action 'def invoke(i):
     r = {"kind": caller.subject_kind()}
@@ -608,9 +644,9 @@ identity_matrix() {
         except Exception as e:
             r[n] = "nosubject" if "no subject to write" in str(e) else "ERR:" + str(e)
     return r'
-  body "[$p] subject_kind reads pairwise on a host that does not disclose (ADR-0173 D1)" '"kind":"pairwise"' -X POST --data x "$B/v1/idn:kind"
-  body "[$p] set_subject by the anonymous caller passes the write checks, then refuses: no subject (ADR-0173 D7)" '"set":"nosubject"' -X POST --data x "$B/v1/idn:kind"
-  body "[$p] set_subject_at by the anonymous caller refuses the same way" '"setat":"nosubject"' -X POST --data x "$B/v1/idn:kind"
+  body "[$p] subject_kind reads pairwise on a host that does not disclose (ADR-0173 D1)" '"kind":"pairwise"' -X POST --data x "$B/act/idn:kind"
+  body "[$p] set_subject by the anonymous caller passes the write checks, then refuses: no subject (ADR-0173 D7)" '"set":"nosubject"' -X POST --data x "$B/act/idn:kind"
+  body "[$p] set_subject_at by the anonymous caller refuses the same way" '"setat":"nosubject"' -X POST --data x "$B/act/idn:kind"
 }
 
 [ -f "$PY_RUNNER" ] || { [ "${RESTACT_REQUIRE_PY:-0}" = 1 ] && { echo "RESTACT_REQUIRE_PY=1 but the Python runner is unavailable ($PY_RUNNER)"; exit 2; }; echo "skip: Python runner not built (scripts/build-py-runner.sh)"; exit 0; }
@@ -645,29 +681,29 @@ nr_leg() {
   AUTH=("${A[@]}")
   say "[$p] set_at_if for a writer who may not read (Python tier)"
   dep "[$p] alice deploys nr:cas" 'nr:cas' action "$CAS_NR" '&exec=public'
-  code "[$p] alice creates the drop box nr/1" 201 "${A[@]}" -X PUT "${J[@]}" --data '{"k":"x","$policy":{"read":["owner"],"write":["public"],"delete":["owner"]}}' "$B/v1/nr/1"
-  code "[$p] control: bob cannot read it" 404 "${BOB[@]}" "$B/v1/nr/1"
-  exact "[$p] control: bob can run the verb (a free path create)" 'ok' "${BOB[@]}" -X POST --data '{"path":"nrfree","k":"k","v":"first"}' "$B/v1/nr:cas"
-  body "[$p] a second create-if-absent at that path fails" 'precondition-failed' "${BOB[@]}" -X POST --data '{"path":"nrfree","k":"k","v":"second"}' "$B/v1/nr:cas"
-  body "[$p] drop box: the stored value as expected" 'precondition-failed' "${BOB[@]}" -X POST --data '{"path":"nr/1","k":"k","v":"bob","exp":"x"}' "$B/v1/nr:cas"
-  body "[$p] drop box: a wrong value" 'precondition-failed' "${BOB[@]}" -X POST --data '{"path":"nr/1","k":"k","v":"bob","exp":"zzz"}' "$B/v1/nr:cas"
-  body "[$p] drop box: none (omitted)" 'precondition-failed' "${BOB[@]}" -X POST --data '{"path":"nr/1","k":"k","v":"bob"}' "$B/v1/nr:cas"
-  body  "[$p] the stored value never changed" '"k":"x"' "${A[@]}" "$B/v1/nr/1"
+  code "[$p] alice creates the drop box nr/1" 201 "${A[@]}" -X PUT "${J[@]}" --data '{"k":"x","$policy":{"read":["owner"],"write":["public"],"delete":["owner"]}}' "$B/act/nr/1"
+  code "[$p] control: bob cannot read it" 404 "${BOB[@]}" "$B/act/nr/1"
+  exact "[$p] control: bob can run the verb (a free path create)" 'ok' "${BOB[@]}" -X POST --data '{"path":"nrfree","k":"k","v":"first"}' "$B/act/nr:cas"
+  body "[$p] a second create-if-absent at that path fails" 'precondition-failed' "${BOB[@]}" -X POST --data '{"path":"nrfree","k":"k","v":"second"}' "$B/act/nr:cas"
+  body "[$p] drop box: the stored value as expected" 'precondition-failed' "${BOB[@]}" -X POST --data '{"path":"nr/1","k":"k","v":"bob","exp":"x"}' "$B/act/nr:cas"
+  body "[$p] drop box: a wrong value" 'precondition-failed' "${BOB[@]}" -X POST --data '{"path":"nr/1","k":"k","v":"bob","exp":"zzz"}' "$B/act/nr:cas"
+  body "[$p] drop box: none (omitted)" 'precondition-failed' "${BOB[@]}" -X POST --data '{"path":"nr/1","k":"k","v":"bob"}' "$B/act/nr:cas"
+  body  "[$p] the stored value never changed" '"k":"x"' "${A[@]}" "$B/act/nr/1"
   # Controls on their own object, so a host that wrongly lets bob's `none` overwrite nr/1 cannot break them.
-  code "[$p] alice creates nr/2" 201 "${A[@]}" -X PUT "${J[@]}" --data '{"k":"x","$policy":{"read":["owner"],"write":["public"],"delete":["owner"]}}' "$B/v1/nr/2"
-  body "[$p] control: the owner's stale expected fails" 'precondition-failed' "${A[@]}" -X POST --data '{"path":"nr/2","k":"k","v":"alice","exp":"zzz"}' "$B/v1/nr:cas"
-  exact "[$p] control: the owner's matching swap lands" 'ok' "${A[@]}" -X POST --data '{"path":"nr/2","k":"k","v":"alice","exp":"x"}' "$B/v1/nr:cas"
-  body "[$p] control: and it was stored" '"k":"alice"' "${A[@]}" "$B/v1/nr/2"
+  code "[$p] alice creates nr/2" 201 "${A[@]}" -X PUT "${J[@]}" --data '{"k":"x","$policy":{"read":["owner"],"write":["public"],"delete":["owner"]}}' "$B/act/nr/2"
+  body "[$p] control: the owner's stale expected fails" 'precondition-failed' "${A[@]}" -X POST --data '{"path":"nr/2","k":"k","v":"alice","exp":"zzz"}' "$B/act/nr:cas"
+  exact "[$p] control: the owner's matching swap lands" 'ok' "${A[@]}" -X POST --data '{"path":"nr/2","k":"k","v":"alice","exp":"x"}' "$B/act/nr:cas"
+  body "[$p] control: and it was stored" '"k":"alice"' "${A[@]}" "$B/act/nr/2"
 
   dep "[$p] alice deploys nrm:decl (member acl write, no read)" 'nrm:decl' action 'def invoke(i):
     return "d"' '&exec=public'
-  code "[$p] alice declares m" 204 "${A[@]}" -X PUT "${J[@]}" --data '{"dataProperties":[{"name":"m","acl":{"read":["owner"],"write":["public"]}}]}' "$B/v1/nrm:decl/props"
-  code "[$p] alice creates nrm" 201 "${A[@]}" -X PUT "${J[@]}" --data '{"m":"x","open":"o","$policy":{"read":["public"],"write":["public"],"delete":["owner"]}}' "$B/v1/nrm"
-  code "[$p] control: bob reads the object" 200 "${BOB[@]}" "$B/v1/nrm"
-  body "[$p] member: the stored value as expected" 'precondition-failed' "${BOB[@]}" -X POST --data '{"path":"nrm","k":"m","v":"bob","exp":"x"}' "$B/v1/nr:cas"
-  body "[$p] member: none" 'precondition-failed' "${BOB[@]}" -X POST --data '{"path":"nrm","k":"m","v":"bob"}' "$B/v1/nr:cas"
-  body  "[$p] the member never changed" '"m":"x"' "${A[@]}" "$B/v1/nrm"
-  exact "[$p] control: a member bob may read swaps on a match" 'ok' "${BOB[@]}" -X POST --data '{"path":"nrm","k":"open","v":"o2","exp":"o"}' "$B/v1/nr:cas"
+  code "[$p] alice declares m" 204 "${A[@]}" -X PUT "${J[@]}" --data '{"dataProperties":[{"name":"m","acl":{"read":["owner"],"write":["public"]}}]}' "$B/act/nrm:decl/props"
+  code "[$p] alice creates nrm" 201 "${A[@]}" -X PUT "${J[@]}" --data '{"m":"x","open":"o","$policy":{"read":["public"],"write":["public"],"delete":["owner"]}}' "$B/act/nrm"
+  code "[$p] control: bob reads the object" 200 "${BOB[@]}" "$B/act/nrm"
+  body "[$p] member: the stored value as expected" 'precondition-failed' "${BOB[@]}" -X POST --data '{"path":"nrm","k":"m","v":"bob","exp":"x"}' "$B/act/nr:cas"
+  body "[$p] member: none" 'precondition-failed' "${BOB[@]}" -X POST --data '{"path":"nrm","k":"m","v":"bob"}' "$B/act/nr:cas"
+  body  "[$p] the member never changed" '"m":"x"' "${A[@]}" "$B/act/nrm"
+  exact "[$p] control: a member bob may read swaps on a match" 'ok' "${BOB[@]}" -X POST --data '{"path":"nrm","k":"open","v":"o2","exp":"o"}' "$B/act/nr:cas"
   AUTH=()
 }
 
@@ -682,36 +718,36 @@ http_globals_matrix() {
     dep "[$p] deploys hg:$v calling $c without http=true" "hg:$v" action "def invoke(i):
     $c
     return 'RAN_OK'" '&exec=public'
-    code "[$p] $c in a plain verb is 500" 500 -X POST --data x "$B/v1/hg:$v"
-    body "[$p] $c names the code trap" 'trap' -X POST --data x "$B/v1/hg:$v"
-    nbody "[$p] $c never lets the verb finish" 'RAN_OK' -X POST --data x "$B/v1/hg:$v"
+    code "[$p] $c in a plain verb is 500" 500 -X POST --data x "$B/act/hg:$v"
+    body "[$p] $c names the code trap" 'trap' -X POST --data x "$B/act/hg:$v"
+    nbody "[$p] $c never lets the verb finish" 'RAN_OK' -X POST --data x "$B/act/hg:$v"
     dep "[$p] deploys hg:${v}c catching the call" "hg:${v}c" action "def invoke(i):
     try:
         $c
     except Exception:
         return 'RAN_OK'
     return 'RAN_OK'" '&exec=public'
-    code "[$p] a caught $c is still 500" 500 -X POST --data x "$B/v1/hg:${v}c"
-    body "[$p] a caught $c names the code trap" 'trap' -X POST --data x "$B/v1/hg:${v}c"
-    nbody "[$p] a caught $c never lets the verb finish" 'RAN_OK' -X POST --data x "$B/v1/hg:${v}c"
+    code "[$p] a caught $c is still 500" 500 -X POST --data x "$B/act/hg:${v}c"
+    body "[$p] a caught $c names the code trap" 'trap' -X POST --data x "$B/act/hg:${v}c"
+    nbody "[$p] a caught $c never lets the verb finish" 'RAN_OK' -X POST --data x "$B/act/hg:${v}c"
   done
 
   dep "[$p] deploys hg:ok touching neither global" 'hg:ok' action 'def invoke(i):
     return "RAN_OK"' '&exec=public'
-  exact "[$p] control: a plain verb that touches neither global answers" 'RAN_OK' -X POST --data x "$B/v1/hg:ok"
+  exact "[$p] control: a plain verb that touches neither global answers" 'RAN_OK' -X POST --data x "$B/act/hg:ok"
 
   dep "[$p] deploys hg:shadow assigning both globals" 'hg:shadow' action 'response = "mine"
 request = "also"
 def invoke(i):
     return response + "/" + request' '&exec=public'
-  exact "[$p] a module-level assignment shadows the globals" 'mine/also' -X POST --data x "$B/v1/hg:shadow"
+  exact "[$p] a module-level assignment shadows the globals" 'mine/also' -X POST --data x "$B/act/hg:shadow"
 
   dep "[$p] deploys hg:recv calling a setter on the wrong receiver" 'hg:recv' action 'def invoke(i):
     return obj.set_status(201)' '&exec=public'
-  code "[$p] obj.set_status is an error, not a setter" 422 -X POST --data x "$B/v1/hg:recv"
+  code "[$p] obj.set_status is an error, not a setter" 422 -X POST --data x "$B/act/hg:recv"
   dep "[$p] deploys hg:recv2 calling request.set_status" 'hg:recv2' action 'def invoke(i):
     return request.set_status(201)' '&exec=public'
-  code "[$p] request.set_status is an error, not a setter" 422 -X POST --data x "$B/v1/hg:recv2"
+  code "[$p] request.set_status is an error, not a setter" 422 -X POST --data x "$B/act/hg:recv2"
 }
 
 say "Build host"
@@ -755,7 +791,7 @@ else
     return {"p": obj.path(), "as": caller.subject()}' '&runs_as=owner&exec=public'
   dep "alice deploys rao/{id}:plain (no switch)" 'rao/%7Bid%7D:plain' function 'def invoke(i):
     return {"p": obj.path(), "as": caller.subject()}' '&exec=public'
-  r1=$(curl -gs "${BOB[@]}" "$B/v1/rao/x1:where"); r2=$(curl -gs "${A[@]}" "$B/v1/rao/x2:where"); rp=$(curl -gs "${BOB[@]}" "$B/v1/rao/x1:plain")
+  r1=$(curl -gs "${BOB[@]}" "$B/act/rao/x1:where"); r2=$(curl -gs "${A[@]}" "$B/act/rao/x2:where"); rp=$(curl -gs "${BOB[@]}" "$B/act/rao/x1:plain")
   same "bob's invoke reads rao/x1" 'rao/x1' "$(jf p <<<"$r1")"
   same "alice's own invoke reads rao/x2" 'rao/x2' "$(jf p <<<"$r2")"
   is_pw "bob's switched frame reads a pairwise identifier" "$(jf as <<<"$r1")"
@@ -770,8 +806,8 @@ else
   dep "alice deploys inv:whoUngranted (runs_as=owner)"   'inv:whoUngranted' action "$INV" '&exec=public&runs_as=owner'
   dep "alice deploys act:who" 'act:who' action 'def invoke(i):
     return {"s": caller.subject(), "a": caller.actor()}' '&exec=public'
-  g=$(curl -gs "${BOB[@]}" -X POST --data x "$B/v1/inv:who"); ga=$(curl -gs "${A[@]}" -X POST --data x "$B/v1/inv:who")
-  u=$(curl -gs "${BOB[@]}" -X POST --data x "$B/v1/inv:whoUngranted"); pb=$(curl -gs "${BOB[@]}" -X POST --data x "$B/v1/act:who")
+  g=$(curl -gs "${BOB[@]}" -X POST --data x "$B/act/inv:who"); ga=$(curl -gs "${A[@]}" -X POST --data x "$B/act/inv:who")
+  u=$(curl -gs "${BOB[@]}" -X POST --data x "$B/act/inv:whoUngranted"); pb=$(curl -gs "${BOB[@]}" -X POST --data x "$B/act/act:who")
   is_pw "bob triggers alice's granted verb: subject is pairwise" "$(jf subj <<<"$g")"
   is_pw "...and the invoker is pairwise" "$(jf inv <<<"$g")"
   same "...the subject is what alice reads of her own verb" "$(jf subj <<<"$ga")" "$(jf subj <<<"$g")"
@@ -780,7 +816,7 @@ else
   same "the SAME script without the grant reads the same subject" "$(jf subj <<<"$g")" "$(jf subj <<<"$u")"
   same "...and invoker None" '' "$(jf inv <<<"$u")"
   # actor: no delegation anywhere, so None, whoever calls.
-  aw=$(curl -gs "${A[@]}" -X POST --data x "$B/v1/act:who"); bw=$(curl -gs "${BOB[@]}" -X POST --data x "$B/v1/act:who")
+  aw=$(curl -gs "${A[@]}" -X POST --data x "$B/act/act:who"); bw=$(curl -gs "${BOB[@]}" -X POST --data x "$B/act/act:who")
   is_pw "alice's own call reads a pairwise subject" "$(jf s <<<"$aw")"
   same "alice's own call: actor None" '' "$(jf a <<<"$aw")"
   is_pw "bob's own bearer reads a pairwise subject" "$(jf s <<<"$bw")"
@@ -789,8 +825,8 @@ else
 
   # query ACL parity: a non-owner neither sees the row nor gets an oracle through a predicate.
   dep "alice deploys q:one" 'q:one' function "$Q_ONE" '&exec=public'
-  code "alice seeds vault/1" 201 "${A[@]}" -X PUT -H 'Content-Type: application/json' --data '{"body":"s1","$policy":{"read":["owner"]}}' "$B/v1/vault/1"
-  code "alice seeds vault/3" 201 "${A[@]}" -X PUT -H 'Content-Type: application/json' --data '{"body":"open","$policy":{"read":["public"]}}' "$B/v1/vault/3"
+  code "alice seeds vault/1" 201 "${A[@]}" -X PUT -H 'Content-Type: application/json' --data '{"body":"s1","$policy":{"read":["owner"]}}' "$B/act/vault/1"
+  code "alice seeds vault/3" 201 "${A[@]}" -X PUT -H 'Content-Type: application/json' --data '{"body":"open","$policy":{"read":["public"]}}' "$B/act/vault/3"
   qbody  "owner's query sees s1"            '"body":"s1"'   q:one '{"prefix":"vault/","limit":50}' "${A[@]}"
   qnbody "non-owner's query hides s1"       '"body":"s1"'   q:one '{"prefix":"vault/","limit":50}' "${BOB[@]}"
   qnbody "and the private path"             'vault/1'       q:one '{"prefix":"vault/","limit":50}' "${BOB[@]}"

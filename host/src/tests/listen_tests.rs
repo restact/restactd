@@ -7,9 +7,10 @@
 //! kernel has deferred could otherwise lose a race to a deadline. Cells that need real IO to land
 //! in time run in real time with deadlines of at least 2 s.
 use crate::server::listen::{
-    cap_below_limits_warning, headroom, nofile_plan, parse_deadline_ms, parse_max_connections, parse_probe_bind,
-    serve_listeners, serve_with_limits, ConnLimits, ConnStats, Ended, RefusalLog, SendStallGuard,
-    DEFAULT_HEADER_READ_TIMEOUT_MS, MAX_REQUEST_HEAD_BYTES,
+    cap_below_limits_warning, headroom, nofile_plan, parse_deadline_ms, parse_max_connections,
+    parse_max_connections_per_source, parse_probe_bind, serve_listeners, serve_with_limits, source_key, ConnLimits,
+    ConnStats, Ended, RefusalLog, SendStallGuard, ShareGuard, ShareMap, DEFAULT_HEADER_READ_TIMEOUT_MS,
+    MAX_REQUEST_HEAD_BYTES,
 };
 use axum::body::{Body, Bytes};
 use axum::extract::{ConnectInfo, Path, State};
@@ -33,7 +34,6 @@ const REAL_BOUND: Duration = Duration::from_secs(10);
 
 // ---------------------------------------------------------------- pure cells
 
-#[test]
 fn p1_max_connections_parse() {
     const VAR: &str = "RESTACT_MAX_CONNECTIONS";
     assert_eq!(parse_max_connections(None), Ok(Some(1024)));
@@ -46,8 +46,21 @@ fn p1_max_connections_parse() {
     assert_eq!(parse_max_connections(Some(&max.to_string())), Ok(Some(max)));
     let above = (max as u64 + 1).to_string();
     for raw in [
-        "", "  ", "-1", "+5", "1.0", "1e3", "0x10", "1_000", "1k", "OFF", "Off", "18446744073709551616", &above,
-        "\x1b[31m", "7\nx",
+        "",
+        "  ",
+        "-1",
+        "+5",
+        "1.0",
+        "1e3",
+        "0x10",
+        "1_000",
+        "1k",
+        "OFF",
+        "Off",
+        "18446744073709551616",
+        &above,
+        "\x1b[31m",
+        "7\nx",
     ] {
         let e = parse_max_connections(Some(raw)).expect_err(raw);
         assert!(e.contains(VAR) && e.ends_with("refusing to start"), "{raw:?}: {e}");
@@ -55,7 +68,6 @@ fn p1_max_connections_parse() {
     }
 }
 
-#[test]
 fn p2_deadline_parse_for_both_variables() {
     for (key, default_ms) in [(HEADER_VAR, 75_000u64), (SEND_VAR, 60_000u64)] {
         assert_eq!(parse_deadline_ms(key, None, default_ms), Ok(Some(Duration::from_millis(default_ms))));
@@ -72,7 +84,6 @@ fn p2_deadline_parse_for_both_variables() {
     }
 }
 
-#[test]
 fn p3_nofile_plan() {
     // The raise passes the hard limit back exactly as read.
     let p = nofile_plan(Some(1024), Some(524_288), 1024, 1024);
@@ -80,9 +91,8 @@ fn p3_nofile_plan() {
     let p = nofile_plan(Some(4096), Some(524_288), 1024, 1024);
     assert_eq!((p.raise_to, p.effective_cap), (None, 1024));
     // Short of `needed` even after the raise: the cap clamps and the warning says EMFILE can still come first.
-    let floor_warning = |w: &[String], nums: &[&str]| {
-        w.iter().any(|w| nums.iter().all(|n| w.contains(n)) && w.contains("EMFILE"))
-    };
+    let floor_warning =
+        |w: &[String], nums: &[&str]| w.iter().any(|w| nums.iter().all(|n| w.contains(n)) && w.contains("EMFILE"));
     let p = nofile_plan(Some(256), Some(512), 1024, 1024);
     assert_eq!((p.raise_to, p.effective_cap), (Some(512), 256));
     assert!(floor_warning(&p.warnings, &["1024", "256", "512"]), "{:?}", p.warnings);
@@ -105,7 +115,6 @@ fn p3_nofile_plan() {
     assert!(p.effective_cap <= huge);
 }
 
-#[test]
 fn p3_headroom() {
     assert_eq!(headroom(false, 256, false).0, 1024, "in-process");
     assert_eq!(headroom(true, 256, false).0, 1024 + 4 * 256, "process isolation adds 4 fds per wasm permit");
@@ -117,6 +126,15 @@ fn p3_headroom() {
 }
 
 #[test]
+fn p1_max_connections_parse_plan_cases() {
+    crate::tests::test_support::run_cases!(
+        p1_max_connections_parse,
+        p2_deadline_parse_for_both_variables,
+        p3_nofile_plan,
+        p3_headroom,
+    );
+}
+
 fn p4_cap_below_limits_warning() {
     let w = cap_below_limits_warning(100, 256, 0).expect("cap 100 under inflight 256");
     assert!(w.contains("RESTACT_MAX_CONNECTIONS"), "{w}");
@@ -127,7 +145,6 @@ fn p4_cap_below_limits_warning() {
     assert_eq!(cap_below_limits_warning(300, 0, 256), None);
 }
 
-#[test]
 fn p5_refusal_log_is_throttled() {
     let log = RefusalLog::default();
     assert_eq!(log.note(0), Some(1), "the first refusal logs at once");
@@ -138,7 +155,6 @@ fn p5_refusal_log_is_throttled() {
     assert_eq!(log.note(11), None);
 }
 
-#[tokio::test]
 async fn p6_send_stall_guard_forwards_vectored_writes() {
     let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let c = TcpStream::connect(l.local_addr().unwrap()).await.unwrap();
@@ -146,7 +162,6 @@ async fn p6_send_stall_guard_forwards_vectored_writes() {
     assert!(AsyncWrite::is_write_vectored(&guard), "without it hyper flattens every response body into its buffer");
 }
 
-#[test]
 fn p7_head_envelope_stays_within_seven_eighths_of_the_limit() {
     // hyper 1.12 proto/h1/role.rs:34 (MAX_URI_LEN = u16::MAX - 1); the wire check is the
     // hyper-cap cell. 20 = a 7-byte method, two spaces, `HTTP/1.1`, CRLF. 36 KiB is the largest
@@ -162,7 +177,6 @@ fn p7_head_envelope_stays_within_seven_eighths_of_the_limit() {
     };
 }
 
-#[test]
 fn p8_probe_bind_parse() {
     const VAR: &str = "RESTACT_PROBE_BIND";
     let main = "0.0.0.0:8080";
@@ -174,8 +188,16 @@ fn p8_probe_bind_parse() {
         assert_eq!(parse_probe_bind(Some(ok), main), Ok(Some(ok.parse().unwrap())), "{ok}");
     }
     for bad in [
-        "0.0.0.0:8081", "[::]:8081", "10.0.0.1:8081", "[::ffff:127.0.0.1]:8081", "localhost:8081", "127.0.0.1:0",
-        "127.0.0.1", "", "OFF", "junk",
+        "0.0.0.0:8081",
+        "[::]:8081",
+        "10.0.0.1:8081",
+        "[::ffff:127.0.0.1]:8081",
+        "localhost:8081",
+        "127.0.0.1:0",
+        "127.0.0.1",
+        "",
+        "OFF",
+        "junk",
     ] {
         let e = parse_probe_bind(Some(bad), main).expect_err(bad);
         assert!(e.contains(VAR) && e.contains("loopback") && e.ends_with("refusing to start"), "{bad:?}: {e}");
@@ -184,6 +206,16 @@ fn p8_probe_bind_parse() {
         let e = parse_probe_bind(Some("127.0.0.1:8080"), main).expect_err("the probe port equals the main port");
         assert!(e.contains(VAR) && e.contains("RESTACT_BIND"), "names both variables: {e}");
     }
+}
+
+#[test]
+fn p4_cap_below_throttled_envelope_bind_cases() {
+    crate::tests::test_support::run_cases!(
+        p4_cap_below_limits_warning,
+        p5_refusal_log_is_throttled,
+        p7_head_envelope_stays_within_seven_eighths_of_the_limit,
+        p8_probe_bind_parse,
+    );
 }
 
 // ------------------------------------------------- send-stall guard on duplex (paused)
@@ -217,7 +249,6 @@ fn spawn_pausing_reader(mut client_half: tokio::io::DuplexStream, pause: Duratio
     })
 }
 
-#[tokio::test(start_paused = true)]
 async fn l14d_a_client_that_reads_nothing_is_cut_at_the_send_deadline() {
     let (server_half, _client_half) = tokio::io::duplex(64 * 1024);
     let (r, took) = spawn_guarded_writer(server_half, Duration::from_secs(1)).await.unwrap();
@@ -226,7 +257,6 @@ async fn l14d_a_client_that_reads_nothing_is_cut_at_the_send_deadline() {
     assert!(took <= Duration::from_secs(2), "cut late, after {took:?}");
 }
 
-#[tokio::test(start_paused = true)]
 async fn l14e_a_pause_longer_than_the_deadline_is_a_stall_even_between_reads() {
     let (server_half, client_half) = tokio::io::duplex(64 * 1024);
     let reader = spawn_pausing_reader(client_half, Duration::from_secs(6));
@@ -235,7 +265,6 @@ async fn l14e_a_pause_longer_than_the_deadline_is_a_stall_even_between_reads() {
     reader.abort();
 }
 
-#[tokio::test(start_paused = true)]
 async fn l15d_a_reading_client_is_not_cut() {
     let (server_half, client_half) = tokio::io::duplex(64 * 1024);
     let reader = spawn_pausing_reader(client_half, Duration::from_secs(1));
@@ -244,13 +273,24 @@ async fn l15d_a_reading_client_is_not_cut() {
     assert_eq!(reader.await.unwrap(), BIG_LEN);
 }
 
-#[tokio::test(start_paused = true)]
 async fn l15e_each_read_is_progress_and_restarts_the_timer() {
     let (server_half, client_half) = tokio::io::duplex(64 * 1024);
     let reader = spawn_pausing_reader(client_half, Duration::from_secs(4));
     let (r, _) = spawn_guarded_writer(server_half, Duration::from_secs(5)).await.unwrap();
     r.expect("four seconds between reads is under the five second deadline");
     assert_eq!(reader.await.unwrap(), BIG_LEN);
+}
+
+/// Each case runs on its own paused-clock runtime: their timers and clock advances must not meet.
+#[test]
+fn l14d_a_client_pause_reading_read_cases() {
+    crate::tests::test_support::run_isolated_async_cases!(
+        paused;
+        l14d_a_client_that_reads_nothing_is_cut_at_the_send_deadline,
+        l14e_a_pause_longer_than_the_deadline_is_a_stall_even_between_reads,
+        l15d_a_reading_client_is_not_cut,
+        l15e_each_read_is_progress_and_restarts_the_timer,
+    );
 }
 
 // ---------------------------------------------------------------- loop fixtures
@@ -283,10 +323,7 @@ fn router(h: Arc<Hooks>) -> Router {
     async fn big(State(h): State<Arc<Hooks>>) -> impl axum::response::IntoResponse {
         h.big_entered.fetch_add(1, Ordering::SeqCst);
         let chunks = (0..BIG_LEN / 65_536).map(|_| Ok::<Bytes, Infallible>(Bytes::from(vec![b'x'; 65_536])));
-        (
-            [(axum::http::header::CONTENT_LENGTH, BIG_LEN.to_string())],
-            Body::from_stream(tokio_stream::iter(chunks)),
-        )
+        ([(axum::http::header::CONTENT_LENGTH, BIG_LEN.to_string())], Body::from_stream(tokio_stream::iter(chunks)))
     }
     async fn gate(State(h): State<Arc<Hooks>>) -> String {
         h.gate_entered.fetch_add(1, Ordering::SeqCst);
@@ -315,7 +352,14 @@ fn router(h: Arc<Hooks>) -> Router {
 }
 
 fn limits(max: Option<usize>, header: Option<Duration>, send: Option<Duration>) -> ConnLimits {
-    ConnLimits { max_connections: max, header_read: header, send_stall: send, head_bytes: MAX_REQUEST_HEAD_BYTES, send_buffer: None }
+    ConnLimits {
+        max_connections: max,
+        max_per_source: None,
+        header_read: header,
+        send_stall: send,
+        head_bytes: MAX_REQUEST_HEAD_BYTES,
+        send_buffer: None,
+    }
 }
 
 struct Srv {
@@ -504,7 +548,6 @@ fn default_limits() -> ConnLimits {
 
 // ---------------------------------------------------------------- loop cells
 
-#[tokio::test]
 async fn l1_the_cap_holds_and_the_overflow_gets_a_reset_with_no_bytes() {
     let srv = spawn_srv(limits(Some(2), None, None)).await;
     let _a = TcpStream::connect(srv.addr).await.unwrap();
@@ -517,7 +560,6 @@ async fn l1_the_cap_holds_and_the_overflow_gets_a_reset_with_no_bytes() {
     assert_eq!(srv.stats.open(), 2);
 }
 
-#[tokio::test]
 async fn l2_counted_connections_are_served() {
     let srv = spawn_srv(limits(Some(2), None, None)).await;
     let mut a = Conn::new(srv.addr).await;
@@ -528,7 +570,6 @@ async fn l2_counted_connections_are_served() {
     assert_eq!(body, b"ok");
 }
 
-#[tokio::test]
 async fn l3_a_closed_holder_frees_its_permit() {
     let srv = spawn_srv(limits(Some(2), None, None)).await;
     let a = TcpStream::connect(srv.addr).await.unwrap();
@@ -540,7 +581,17 @@ async fn l3_a_closed_holder_frees_its_permit() {
     assert!(head.starts_with("HTTP/1.1 200"), "{head}");
 }
 
-#[tokio::test]
+#[test]
+fn p6_send_stall_holds_connections_closed_cases() {
+    crate::tests::test_support::run_isolated_async_cases!(
+        unpaused;
+        p6_send_stall_guard_forwards_vectored_writes,
+        l1_the_cap_holds_and_the_overflow_gets_a_reset_with_no_bytes,
+        l2_counted_connections_are_served,
+        l3_a_closed_holder_frees_its_permit,
+    );
+}
+
 async fn l4_the_permit_returns_on_every_path_and_never_twice() {
     let srv = spawn_srv(limits(Some(3), Some(Duration::from_secs(2)), Some(Duration::from_secs(2)))).await;
     let drained = |what: &'static str| {
@@ -583,7 +634,6 @@ async fn l4_the_permit_returns_on_every_path_and_never_twice() {
     poll_until("the fourth refused", REAL_BOUND, || srv.stats.refused() == 1).await;
 }
 
-#[tokio::test(start_paused = true)]
 async fn l5_a_zero_byte_connection_is_cut_at_the_header_deadline() {
     let srv = spawn_srv(limits(None, Some(Duration::from_secs(1)), None)).await;
     let mut c = TcpStream::connect(srv.addr).await.unwrap();
@@ -596,7 +646,6 @@ async fn l5_a_zero_byte_connection_is_cut_at_the_header_deadline() {
     assert!(matches!(c.read(&mut buf).await, Ok(0) | Err(_)));
 }
 
-#[tokio::test]
 async fn l6_a_slowloris_head_is_cut_without_a_response() {
     let srv = spawn_srv(limits(None, Some(Duration::from_secs(1)), None)).await;
     let (mut r, mut w) = TcpStream::connect(srv.addr).await.unwrap().into_split();
@@ -626,7 +675,6 @@ async fn l6_a_slowloris_head_is_cut_without_a_response() {
     drop(writer);
 }
 
-#[tokio::test]
 async fn l7_an_idle_keep_alive_connection_is_closed() {
     let srv = spawn_srv(limits(None, Some(Duration::from_secs(2)), None)).await;
     let mut c = Conn::new(srv.addr).await;
@@ -635,7 +683,6 @@ async fn l7_an_idle_keep_alive_connection_is_closed() {
     read_until_closed(&mut c.s, Duration::from_secs(20)).await;
 }
 
-#[tokio::test]
 async fn l8_a_slow_handler_is_not_cut_by_the_head_deadline() {
     let srv = spawn_srv(limits(None, Some(Duration::from_secs(2)), None)).await;
     let (head, body) = Conn::new(srv.addr).await.get("/sleep/5000").await;
@@ -643,7 +690,17 @@ async fn l8_a_slow_handler_is_not_cut_by_the_head_deadline() {
     assert_eq!(body, b"slept");
 }
 
-#[tokio::test]
+#[test]
+fn l4_the_permit_slowloris_idle_slow_cases() {
+    crate::tests::test_support::run_isolated_async_cases!(
+        unpaused;
+        l4_the_permit_returns_on_every_path_and_never_twice,
+        l6_a_slowloris_head_is_cut_without_a_response,
+        l7_an_idle_keep_alive_connection_is_closed,
+        l8_a_slow_handler_is_not_cut_by_the_head_deadline,
+    );
+}
+
 async fn l9_a_streaming_response_is_not_cut_by_the_head_deadline() {
     let srv = spawn_srv(limits(None, Some(Duration::from_secs(2)), None)).await;
     let mut c = Conn::new(srv.addr).await;
@@ -655,7 +712,6 @@ async fn l9_a_streaming_response_is_not_cut_by_the_head_deadline() {
     assert_eq!(text.matches("chunk\n").count(), 10, "every chunk");
 }
 
-#[tokio::test]
 async fn l10_a_slow_body_is_not_cut_by_the_head_deadline() {
     let srv = spawn_srv(limits(None, Some(Duration::from_secs(2)), None)).await;
     let mut c = Conn::new(srv.addr).await;
@@ -669,7 +725,6 @@ async fn l10_a_slow_body_is_not_cut_by_the_head_deadline() {
     assert_eq!(body, vec![b'b'; 100]);
 }
 
-#[tokio::test]
 async fn l11_the_head_limit() {
     let srv = spawn_srv(default_limits()).await;
     let served = pad_head_response(srv.addr, 15).await;
@@ -683,7 +738,6 @@ async fn l11_the_head_limit() {
     );
 }
 
-#[tokio::test]
 async fn l12_an_h2_preface_is_refused_by_the_http1_connection() {
     let srv = spawn_srv(default_limits()).await;
     let mut c = TcpStream::connect(srv.addr).await.unwrap();
@@ -692,7 +746,17 @@ async fn l12_an_h2_preface_is_refused_by_the_http1_connection() {
     assert!(seen.is_empty() || seen.starts_with(b"HTTP/1.1 "), "never an h2 frame: {seen:?}");
 }
 
-#[tokio::test]
+#[test]
+fn l9_a_streaming_slow_head_preface_cases() {
+    crate::tests::test_support::run_isolated_async_cases!(
+        unpaused;
+        l9_a_streaming_response_is_not_cut_by_the_head_deadline,
+        l10_a_slow_body_is_not_cut_by_the_head_deadline,
+        l11_the_head_limit,
+        l12_an_h2_preface_is_refused_by_the_http1_connection,
+    );
+}
+
 async fn l13_connect_info_carries_the_peer_address() {
     let srv = spawn_srv(default_limits()).await;
     let mut c = Conn::new(srv.addr).await;
@@ -701,7 +765,6 @@ async fn l13_connect_info_carries_the_peer_address() {
     assert_eq!(String::from_utf8_lossy(&body), local);
 }
 
-#[tokio::test(start_paused = true)]
 async fn l14_a_stalled_socket_is_cut_at_the_send_deadline() {
     let srv = spawn_srv(limits(None, None, Some(Duration::from_secs(1)))).await;
     let mut c = small_rcvbuf_client(srv.addr);
@@ -736,7 +799,6 @@ fn burst_bytes() -> usize {
     wmem_max.max(4 << 20)
 }
 
-#[tokio::test]
 async fn l15r_a_client_that_keeps_reading_is_not_cut() {
     let srv = spawn_srv(limits(None, None, Some(Duration::from_secs(10)))).await;
     let mut c = TcpStream::connect(srv.addr).await.unwrap();
@@ -759,7 +821,6 @@ async fn l15r_a_client_that_keeps_reading_is_not_cut() {
     assert!(total >= BIG_LEN, "all 32 MiB arrive, got {total}");
 }
 
-#[tokio::test]
 async fn l16_graceful_shutdown_delivers_the_in_flight_response() {
     let mut srv = spawn_srv(default_limits()).await;
     let mut a = Conn::new(srv.addr).await;
@@ -781,7 +842,6 @@ async fn l16_graceful_shutdown_delivers_the_in_flight_response() {
     assert!(srv.stats.finished());
 }
 
-#[tokio::test(start_paused = true)]
 async fn l17_off_means_no_timer_of_any_kind() {
     let header = parse_deadline_ms(HEADER_VAR, Some("off"), DEFAULT_HEADER_READ_TIMEOUT_MS).unwrap();
     let send = parse_deadline_ms(SEND_VAR, Some("off"), 60_000).unwrap();
@@ -805,7 +865,17 @@ async fn l17_off_means_no_timer_of_any_kind() {
     assert_eq!(srv.stats.open(), 3, "a default deadline survived `off`");
 }
 
-#[tokio::test]
+/// Each case runs on its own paused-clock runtime: their timers and clock advances must not meet.
+#[test]
+fn l5_l14_l17_deadline_cases() {
+    crate::tests::test_support::run_isolated_async_cases!(
+        paused;
+        l5_a_zero_byte_connection_is_cut_at_the_header_deadline,
+        l14_a_stalled_socket_is_cut_at_the_send_deadline,
+        l17_off_means_no_timer_of_any_kind,
+    );
+}
+
 async fn l18_pipelined_requests_are_answered_in_order() {
     let srv = spawn_srv(default_limits()).await;
     let mut c = Conn::new(srv.addr).await;
@@ -818,7 +888,17 @@ async fn l18_pipelined_requests_are_answered_in_order() {
     }
 }
 
-#[tokio::test]
+#[test]
+fn l13_connect_info_client_shutdown_requests_cases() {
+    crate::tests::test_support::run_isolated_async_cases!(
+        unpaused;
+        l13_connect_info_carries_the_peer_address,
+        l15r_a_client_that_keeps_reading_is_not_cut,
+        l16_graceful_shutdown_delivers_the_in_flight_response,
+        l18_pipelined_requests_are_answered_in_order,
+    );
+}
+
 async fn l19_an_upgrade_request_is_answered_as_a_plain_request() {
     let srv = spawn_srv(default_limits()).await;
     let mut c = Conn::new(srv.addr).await;
@@ -827,7 +907,6 @@ async fn l19_an_upgrade_request_is_answered_as_a_plain_request() {
     assert!(c.get("/ok").await.0.starts_with("HTTP/1.1 200"), "the connection serves a second request");
 }
 
-#[tokio::test]
 async fn l20_http10_keep_alive_is_honoured() {
     let srv = spawn_srv(default_limits()).await;
     let mut c = Conn::new(srv.addr).await;
@@ -840,7 +919,6 @@ async fn l20_http10_keep_alive_is_honoured() {
     assert!(c.response().await.0.contains(" 200"), "a second request on the same connection");
 }
 
-#[tokio::test]
 async fn l21_expect_100_continue_is_honoured() {
     let srv = spawn_srv(default_limits()).await;
     let mut c = Conn::new(srv.addr).await;
@@ -901,21 +979,14 @@ async fn spawn_two(main: Side, probe: Side) -> Two {
     let (probe_addr, probe_stats, probe_hooks, probe_fut) = probe_part;
     let (sig, calls) = (signal.clone(), on_stop_calls.clone());
     let handle = tokio::spawn(async move {
-        serve_listeners(
-            main_fut,
-            Some(probe_fut),
-            stop_tx,
-            async move { sig.notified().await },
-            move || {
-                calls.fetch_add(1, Ordering::SeqCst);
-            },
-        )
+        serve_listeners(main_fut, Some(probe_fut), stop_tx, async move { sig.notified().await }, move || {
+            calls.fetch_add(1, Ordering::SeqCst);
+        })
         .await
     });
     Two { main_addr, probe_addr, main_hooks, probe_hooks, main_stats, probe_stats, signal, on_stop_calls, handle }
 }
 
-#[tokio::test]
 async fn l23_the_probe_loop_finishing_first_does_not_end_the_main_drain() {
     let mut t = spawn_two(Side::Real, Side::Real).await;
     let mut held = Conn::new(t.main_addr).await;
@@ -936,7 +1007,17 @@ async fn l23_the_probe_loop_finishing_first_does_not_end_the_main_drain() {
     assert_eq!(t.on_stop_calls.load(Ordering::SeqCst), 1);
 }
 
-#[tokio::test]
+#[test]
+fn l19_an_upgrade_keep_continue_probe_cases() {
+    crate::tests::test_support::run_isolated_async_cases!(
+        unpaused;
+        l19_an_upgrade_request_is_answered_as_a_plain_request,
+        l20_http10_keep_alive_is_honoured,
+        l21_expect_100_continue_is_honoured,
+        l23_the_probe_loop_finishing_first_does_not_end_the_main_drain,
+    );
+}
+
 async fn l23b_the_main_loop_finishing_first_does_not_end_the_probe_drain() {
     let mut t = spawn_two(Side::Real, Side::Real).await;
     let mut held = Conn::new(t.probe_addr).await;
@@ -957,7 +1038,6 @@ async fn l23b_the_main_loop_finishing_first_does_not_end_the_probe_drain() {
     assert_eq!(t.on_stop_calls.load(Ordering::SeqCst), 1);
 }
 
-#[tokio::test]
 async fn l25_a_probe_loop_that_ends_early_takes_the_normal_shutdown_path() {
     let (fault_tx, fault_rx) = tokio::sync::oneshot::channel();
     let mut t = spawn_two(Side::Real, Side::Fault(fault_rx)).await;
@@ -978,7 +1058,6 @@ async fn l25_a_probe_loop_that_ends_early_takes_the_normal_shutdown_path() {
     assert_eq!(ended.faulted, Some("probe"), "a later signal must not overwrite the fault");
 }
 
-#[tokio::test]
 async fn l25_a_main_loop_that_ends_early_takes_the_normal_shutdown_path() {
     let (fault_tx, fault_rx) = tokio::sync::oneshot::channel();
     let mut t = spawn_two(Side::Fault(fault_rx), Side::Real).await;
@@ -1000,6 +1079,16 @@ async fn l25_a_main_loop_that_ends_early_takes_the_normal_shutdown_path() {
     assert_eq!(ended.faulted, Some("main"));
 }
 
+#[test]
+fn l23b_the_main_probe_loop_cases() {
+    crate::tests::test_support::run_isolated_async_cases!(
+        unpaused;
+        l23b_the_main_loop_finishing_first_does_not_end_the_probe_drain,
+        l25_a_probe_loop_that_ends_early_takes_the_normal_shutdown_path,
+        l25_a_main_loop_that_ends_early_takes_the_normal_shutdown_path,
+    );
+}
+
 /// ADR-0169: the boot read-back expects the kernel's doubled value on Linux and warns, naming the sysctl,
 /// when a request above `wmem_max` is clamped.
 #[cfg(target_os = "linux")]
@@ -1008,7 +1097,8 @@ fn p9_send_buffer_read_back_expects_the_doubled_value_and_warns_when_clamped() {
     use crate::server::listen::probe_send_buffer;
     let (got, warning) = probe_send_buffer(65_536).expect("probe");
     assert_eq!((got, warning), (131_072, None));
-    let Some(max) = std::fs::read_to_string("/proc/sys/net/core/wmem_max").ok().and_then(|s| s.trim().parse::<usize>().ok())
+    let Some(max) =
+        std::fs::read_to_string("/proc/sys/net/core/wmem_max").ok().and_then(|s| s.trim().parse::<usize>().ok())
     else {
         return;
     };
@@ -1019,4 +1109,235 @@ fn p9_send_buffer_read_back_expects_the_doubled_value_and_warns_when_clamped() {
     assert!(got < 2 * (max + 4096), "the kernel clamps a request above wmem_max: {got}");
     let w = warning.expect("a clamped request warns");
     assert!(w.contains("net.core.wmem_max"), "{w}");
+}
+
+// ---------------------------------------------------------------- per-source share
+
+const SOURCE_VAR: &str = "RESTACT_MAX_CONNECTIONS_PER_SOURCE";
+
+fn share_limits(global: Option<usize>, per_source: usize) -> ConnLimits {
+    ConnLimits { max_per_source: Some(per_source), ..limits(global, None, None) }
+}
+
+fn s1_per_source_parse() {
+    assert_eq!(parse_max_connections_per_source(None, Some(1024)), Ok(None));
+    for off in ["off", "0", "000", " 0 ", " off "] {
+        assert_eq!(parse_max_connections_per_source(Some(off), Some(1024)), Ok(None), "{off:?}");
+    }
+    assert_eq!(parse_max_connections_per_source(Some("4"), Some(1024)), Ok(Some(4)));
+    assert_eq!(parse_max_connections_per_source(Some(" 64 "), Some(1024)), Ok(Some(64)));
+    assert_eq!(
+        parse_max_connections_per_source(Some("1024"), Some(1024)),
+        Ok(Some(1024)),
+        "equal to the cap is allowed"
+    );
+    assert_eq!(
+        parse_max_connections_per_source(Some("5000"), None),
+        Ok(Some(5000)),
+        "any positive value with the cap off"
+    );
+    for raw in ["", "  ", "-1", "+5", "1.0", "1e3", "0x10", "1k", "OFF", "18446744073709551616", "\x1b[31m", "7\nx"] {
+        let e = parse_max_connections_per_source(Some(raw), Some(1024)).expect_err(raw);
+        assert!(e.contains(SOURCE_VAR) && e.ends_with("refusing to start"), "{raw:?}: {e}");
+        assert!(!e.contains('\x1b') && !e.contains('\n'), "the raw value must appear escaped: {e:?}");
+    }
+    let e = parse_max_connections_per_source(Some("1025"), Some(1024)).expect_err("above the global cap");
+    assert!(e.contains(SOURCE_VAR) && e.contains("RESTACT_MAX_CONNECTIONS") && e.ends_with("refusing to start"), "{e}");
+}
+
+fn s2_source_key_groups_addresses() {
+    let k = |s: &str| source_key(s.parse().unwrap());
+    assert_ne!(k("10.0.0.1"), k("10.0.0.2"));
+    assert_eq!(k("10.0.0.1"), k("10.0.0.1"));
+    assert_eq!(k("::ffff:1.2.3.4"), k("1.2.3.4"), "an IPv4-mapped address is that IPv4 address");
+    assert_ne!(k("::ffff:1.2.3.4"), k("1.2.3.5"));
+    assert_eq!(k("2001:db8:1:2:aaaa::1"), k("2001:db8:1:2:bbbb:cccc:dddd:eeee"), "one /64 shares a key");
+    assert_ne!(k("2001:db8:1:2::1"), k("2001:db8:1:3::1"), "different /64s differ");
+    assert_ne!(k("2001:db8:1:2::1"), k("2001:db8:2:2::1"));
+    assert_ne!(k("::1"), k("127.0.0.1"));
+}
+
+fn s9_share_entries_are_removed_when_the_last_connection_drops() {
+    let map = ShareMap::default();
+    let (a, b) = (source_key("10.0.0.1".parse().unwrap()), source_key("10.0.0.2".parse().unwrap()));
+    let a1 = ShareGuard::try_take(&map, a, 2).expect("first of A");
+    let a2 = ShareGuard::try_take(&map, a, 2).expect("second of A");
+    assert!(ShareGuard::try_take(&map, a, 2).is_none(), "a third of A is over the share");
+    let b1 = ShareGuard::try_take(&map, b, 2).expect("first of B");
+    assert_eq!(ShareGuard::entries(&map), 2);
+    drop(a1);
+    assert_eq!(ShareGuard::entries(&map), 2, "A still holds one");
+    drop(a2);
+    assert_eq!(ShareGuard::entries(&map), 1, "A's entry goes with its last connection");
+    drop(b1);
+    assert_eq!(ShareGuard::entries(&map), 0, "the map holds no more entries than open connections");
+}
+
+fn s9_a_zero_share_leaves_no_entry() {
+    let map = ShareMap::default();
+    assert!(ShareGuard::try_take(&map, source_key("10.0.0.1".parse().unwrap()), 0).is_none());
+    assert_eq!(ShareGuard::entries(&map), 0);
+}
+
+#[test]
+fn s1_per_source_groups_entries_zero_cases() {
+    crate::tests::test_support::run_cases!(
+        s1_per_source_parse,
+        s2_source_key_groups_addresses,
+        s9_share_entries_are_removed_when_the_last_connection_drops,
+        s9_a_zero_share_leaves_no_entry,
+    );
+}
+
+/// A client socket bound to `from` before it connects, or None when the address cannot be bound here.
+async fn connect_from(from: &str, to: SocketAddr) -> Option<TcpStream> {
+    let sock = tokio::net::TcpSocket::new_v4().unwrap();
+    sock.bind(format!("{from}:0").parse().unwrap()).ok()?;
+    Some(sock.connect(to).await.unwrap())
+}
+
+async fn served(c: &mut Conn) {
+    let (head, body) = c.get("/ok").await;
+    assert!(head.starts_with("HTTP/1.1 200"), "{head}");
+    assert_eq!(body, b"ok");
+}
+
+async fn s3_a_source_over_its_share_is_reset_with_no_bytes() {
+    let srv = spawn_srv(share_limits(Some(16), 3)).await;
+    let mut held = Vec::new();
+    for _ in 0..3 {
+        held.push(Conn::new(srv.addr).await);
+    }
+    for c in &mut held {
+        served(c).await;
+    }
+    let mut over = TcpStream::connect(srv.addr).await.unwrap();
+    let seen = read_until_closed(&mut over, REAL_BOUND).await;
+    assert!(seen.is_empty(), "a refused connection gets no HTTP bytes: {seen:?}");
+    poll_until("the refusal counted", REAL_BOUND, || srv.stats.refused() == 1).await;
+    assert_eq!(srv.stats.open(), 3, "the refused connection never counted as open");
+    served(&mut held[0]).await;
+}
+
+async fn s4_closing_a_connection_frees_the_source_a_slot() {
+    let srv = spawn_srv(share_limits(Some(16), 2)).await;
+    let a = TcpStream::connect(srv.addr).await.unwrap();
+    let _b = TcpStream::connect(srv.addr).await.unwrap();
+    poll_until("two open", REAL_BOUND, || srv.stats.open() == 2).await;
+    let mut over = TcpStream::connect(srv.addr).await.unwrap();
+    assert!(read_until_closed(&mut over, REAL_BOUND).await.is_empty());
+    drop(a);
+    poll_until("one open", REAL_BOUND, || srv.stats.open() == 1).await;
+    served(&mut Conn::new(srv.addr).await).await;
+}
+
+async fn s5_another_source_is_served_while_the_first_is_at_its_share() {
+    let srv = spawn_srv(share_limits(Some(16), 2)).await;
+    let _a = TcpStream::connect(srv.addr).await.unwrap();
+    let _b = TcpStream::connect(srv.addr).await.unwrap();
+    poll_until("two open", REAL_BOUND, || srv.stats.open() == 2).await;
+    let Some(other) = connect_from("127.0.0.2", srv.addr).await else {
+        eprintln!("skipped: 127.0.0.2 cannot be bound here");
+        return;
+    };
+    let mut other = Conn { s: other, buf: Vec::new() };
+    served(&mut other).await;
+    let mut over = TcpStream::connect(srv.addr).await.unwrap();
+    assert!(read_until_closed(&mut over, REAL_BOUND).await.is_empty(), "the first source is still at its share");
+}
+
+#[test]
+fn s3_a_source_connection_served_cases() {
+    crate::tests::test_support::run_isolated_async_cases!(
+        unpaused;
+        s3_a_source_over_its_share_is_reset_with_no_bytes,
+        s4_closing_a_connection_frees_the_source_a_slot,
+        s5_another_source_is_served_while_the_first_is_at_its_share,
+    );
+}
+
+async fn s6_a_refused_source_holds_no_global_slot() {
+    // Global cap 4, share 2: after repeated refusals of A, B can still fill the other two slots.
+    let srv = spawn_srv(share_limits(Some(4), 2)).await;
+    let _a1 = TcpStream::connect(srv.addr).await.unwrap();
+    let _a2 = TcpStream::connect(srv.addr).await.unwrap();
+    poll_until("two open", REAL_BOUND, || srv.stats.open() == 2).await;
+    for _ in 0..4 {
+        let mut over = TcpStream::connect(srv.addr).await.unwrap();
+        assert!(read_until_closed(&mut over, REAL_BOUND).await.is_empty());
+    }
+    poll_until("four refusals", REAL_BOUND, || srv.stats.refused() == 4).await;
+    let (Some(b1), Some(b2)) = (connect_from("127.0.0.2", srv.addr).await, connect_from("127.0.0.2", srv.addr).await)
+    else {
+        eprintln!("skipped: 127.0.0.2 cannot be bound here");
+        return;
+    };
+    let (mut b1, mut b2) = (Conn { s: b1, buf: Vec::new() }, Conn { s: b2, buf: Vec::new() });
+    served(&mut b1).await;
+    served(&mut b2).await;
+    assert_eq!(srv.stats.open(), 4);
+    assert_eq!(srv.stats.refused(), 4, "B was never refused");
+}
+
+async fn s7_the_share_is_checked_before_the_global_permit() {
+    // Global cap 2 is full of A's two connections; A's third is over its share, so the per-source
+    // line is the one logged and the global-cap line is not.
+    crate::telemetry::test_capture::keep_callsite_registry_in_many_mode();
+    let layer = crate::telemetry::test_capture::CaptureLayer::new();
+    let _g = tracing::subscriber::set_default(tracing_subscriber::layer::SubscriberExt::with(
+        tracing_subscriber::registry(),
+        layer.clone(),
+    ));
+    let srv = spawn_srv(share_limits(Some(2), 2)).await;
+    let _a = TcpStream::connect(srv.addr).await.unwrap();
+    let _b = TcpStream::connect(srv.addr).await.unwrap();
+    poll_until("two open", REAL_BOUND, || srv.stats.open() == 2).await;
+    let mut over = TcpStream::connect(srv.addr).await.unwrap();
+    assert!(read_until_closed(&mut over, REAL_BOUND).await.is_empty());
+    poll_until("the refusal counted", REAL_BOUND, || srv.stats.refused() == 1).await;
+    let lines: Vec<String> = layer.events().iter().filter_map(|e| e.fields.get("message").cloned()).collect();
+    assert!(lines.iter().any(|m| m.contains(SOURCE_VAR)), "the share refusal is logged: {lines:?}");
+    assert!(
+        !lines.iter().any(|m| m.contains("connection cap reached")),
+        "the global cap was never consulted for it: {lines:?}"
+    );
+}
+
+async fn s8_the_share_warning_names_the_variable_and_never_the_peer() {
+    crate::telemetry::test_capture::keep_callsite_registry_in_many_mode();
+    let layer = crate::telemetry::test_capture::CaptureLayer::new();
+    let _g = tracing::subscriber::set_default(tracing_subscriber::layer::SubscriberExt::with(
+        tracing_subscriber::registry(),
+        layer.clone(),
+    ));
+    let srv = spawn_srv(share_limits(Some(16), 1)).await;
+    let _a = TcpStream::connect(srv.addr).await.unwrap();
+    poll_until("one open", REAL_BOUND, || srv.stats.open() == 1).await;
+    let mut over = TcpStream::connect(srv.addr).await.unwrap();
+    let peer = over.local_addr().unwrap();
+    assert!(read_until_closed(&mut over, REAL_BOUND).await.is_empty());
+    poll_until("the refusal counted", REAL_BOUND, || srv.stats.refused() == 1).await;
+    let mut over2 = TcpStream::connect(srv.addr).await.unwrap();
+    assert!(read_until_closed(&mut over2, REAL_BOUND).await.is_empty());
+    poll_until("two refusals", REAL_BOUND, || srv.stats.refused() == 2).await;
+    let ev: Vec<_> = layer
+        .events()
+        .into_iter()
+        .filter(|e| e.target == crate::telemetry::facade::TARGET_CONNECTIONS && e.level == "WARN")
+        .collect();
+    let lines: Vec<String> = ev.iter().filter_map(|e| e.fields.get("message").cloned()).collect();
+    assert_eq!(lines.len(), 1, "the first refusal logs and the second is throttled: {lines:?}");
+    assert!(lines[0].contains(SOURCE_VAR) && lines[0].contains('1'), "{lines:?}");
+    let all = ev.iter().flat_map(|e| e.fields.values().cloned()).collect::<Vec<_>>().join(" ");
+    assert!(!all.contains("127.0.0.1") && !all.contains(&peer.port().to_string()), "the line names no source: {all}");
+}
+
+#[test]
+fn s6_a_refused_share_warning_cases() {
+    crate::tests::test_support::run_isolated_async_cases!(
+        unpaused;
+        s6_a_refused_source_holds_no_global_slot,
+        s7_the_share_is_checked_before_the_global_permit,
+        s8_the_share_warning_names_the_variable_and_never_the_peer,
+    );
 }

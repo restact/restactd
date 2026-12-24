@@ -13,8 +13,8 @@
 //! length check of a verify secret (ADR-0161 D22) and the webhook key cache (ADR-0161 D17); each holds the
 //! value in a `SecretValue`.
 //! `put`/`delete`/`ping`/`label` DO have live production callers now — the
-//! mediated mount (D4: `wasm_exec::data`'s `secret_mount_put`/
-//! `secret_mount_delete`, tranche c), whose own authorization/creation-gate/lock
+//! mediated mount (D4: `wasm_exec::data`'s `secret_seal`/
+//! `secret_mount_delete`), whose own authorization/creation-gate/lock
 //! logic lives in `wasm_exec::data` (it needs the per-object write lock and the
 //! governed-creation/manage-tightening gates that live there); this module
 //! carries the two backend adapters (the file backend here (D2, tranche a); the
@@ -181,11 +181,7 @@ struct StoredSecret {
 
 impl From<&StoredSecret> for SecretMeta {
     fn from(s: &StoredSecret) -> Self {
-        SecretMeta {
-            version: s.version,
-            created_at_unix: s.created_at_unix,
-            updated_at_unix: s.updated_at_unix,
-        }
+        SecretMeta { version: s.version, created_at_unix: s.created_at_unix, updated_at_unix: s.updated_at_unix }
     }
 }
 
@@ -246,11 +242,7 @@ impl FileSecretsBackend {
             // `serde_json`'s own `Display` unchanged -- every existing byte pin
             // for an empty/malformed-syntax file stays byte-identical.
             if e.classify() == serde_json::error::Category::Data {
-                io::Error::other(format!(
-                    "invalid secrets-file record at line {} column {}",
-                    e.line(),
-                    e.column()
-                ))
+                io::Error::other(format!("invalid secrets-file record at line {} column {}", e.line(), e.column()))
             } else {
                 io::Error::other(e)
             }
@@ -273,12 +265,8 @@ impl SecretsBackend for FileSecretsBackend {
         let mut value_b64 = Zeroizing::new(base64_encode(value));
         let version = map.get(key).map(|s| s.version + 1).unwrap_or(1);
         let created_at_unix = map.get(key).map(|s| s.created_at_unix).unwrap_or(now);
-        let rec = StoredSecret {
-            version,
-            created_at_unix,
-            updated_at_unix: now,
-            value_b64: std::mem::take(&mut *value_b64),
-        };
+        let rec =
+            StoredSecret { version, created_at_unix, updated_at_unix: now, value_b64: std::mem::take(&mut *value_b64) };
         let meta = SecretMeta::from(&rec);
         map.insert(key.to_string(), rec);
         let result = self.write_map(&map);
@@ -313,9 +301,7 @@ impl SecretsBackend for FileSecretsBackend {
         let _guard = self.lock.lock().unwrap_or_else(|e| e.into_inner());
         let mut map = self.read_map()?;
         let out = match map.get(key) {
-            Some(s) => Some(Zeroizing::new(
-                base64_decode(&s.value_b64).map_err(io::Error::other)?,
-            )),
+            Some(s) => Some(Zeroizing::new(base64_decode(&s.value_b64).map_err(io::Error::other)?)),
             None => None,
         };
         zeroize_map(&mut map);
@@ -358,10 +344,7 @@ fn set_owner_only_permissions(path: &Path) -> io::Result<()> {
 
 #[cfg(not(unix))]
 fn set_owner_only_permissions(_path: &Path) -> io::Result<()> {
-    Err(io::Error::new(
-        io::ErrorKind::Unsupported,
-        "the secrets file backend requires unix filesystem permissions",
-    ))
+    Err(io::Error::new(io::ErrorKind::Unsupported, "the secrets file backend requires unix filesystem permissions"))
 }
 
 /// Refuse (D3: the caller treats this as fatal) if `path`, or its containing
@@ -407,10 +390,7 @@ pub(crate) fn check_secure_permissions(path: &Path) -> io::Result<()> {
 
 #[cfg(not(unix))]
 pub(crate) fn check_secure_permissions(_path: &Path) -> io::Result<()> {
-    Err(io::Error::new(
-        io::ErrorKind::Unsupported,
-        "the secrets file backend requires unix filesystem permissions",
-    ))
+    Err(io::Error::new(io::ErrorKind::Unsupported, "the secrets file backend requires unix filesystem permissions"))
 }
 
 /// Monotonic per-process counter making each temp filename unique — the
@@ -429,21 +409,13 @@ fn write_atomic_secure(path: &Path, bytes: &[u8]) -> io::Result<()> {
     use std::os::unix::fs::OpenOptionsExt;
 
     let stem = path.file_name().and_then(|s| s.to_str()).unwrap_or("restact-secrets");
-    let tmp_name = format!(
-        "{stem}.{}.{}.tmp",
-        std::process::id(),
-        SECRETS_TMP_SEQ.fetch_add(1, Ordering::Relaxed)
-    );
+    let tmp_name = format!("{stem}.{}.{}.tmp", std::process::id(), SECRETS_TMP_SEQ.fetch_add(1, Ordering::Relaxed));
     let tmp = match path.parent().filter(|d| !d.as_os_str().is_empty()) {
         Some(dir) => dir.join(tmp_name),
         None => PathBuf::from(tmp_name),
     };
     let staged = (|| -> io::Result<()> {
-        let mut f = fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .open(&tmp)?;
+        let mut f = fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&tmp)?;
         f.write_all(bytes)?;
         f.sync_all()
     })();
@@ -465,10 +437,7 @@ fn write_atomic_secure(path: &Path, bytes: &[u8]) -> io::Result<()> {
 
 #[cfg(not(unix))]
 fn write_atomic_secure(_path: &Path, _bytes: &[u8]) -> io::Result<()> {
-    Err(io::Error::new(
-        io::ErrorKind::Unsupported,
-        "the secrets file backend requires unix filesystem permissions",
-    ))
+    Err(io::Error::new(io::ErrorKind::Unsupported, "the secrets file backend requires unix filesystem permissions"))
 }
 
 // ---------------------------------------------------------------------------
@@ -570,7 +539,9 @@ pub(crate) fn open_secrets_backend_from_env() -> Result<Option<Arc<dyn SecretsBa
                 target: crate::telemetry::facade::TARGET_SECRETS,
                 "fatal: RESTACT_SECRETS_URL and RESTACT_SECRETS_MOUNT must be set together — set both, or neither"
             );
-            Err(BootError::refused("RESTACT_SECRETS_URL and RESTACT_SECRETS_MOUNT must be set together — set both, or neither"))
+            Err(BootError::refused(
+                "RESTACT_SECRETS_URL and RESTACT_SECRETS_MOUNT must be set together — set both, or neither",
+            ))
         }
         Selection::OpenBao(url) => open_openbao_backend(url),
         Selection::FatalOpenBaoNotCompiled => {
@@ -594,7 +565,9 @@ pub(crate) fn open_secrets_backend_from_env() -> Result<Option<Arc<dyn SecretsBa
                 target: crate::telemetry::facade::TARGET_SECRETS,
                 "fatal: RESTACT_SECRETS_URL='{u}' has an unrecognized scheme (expected file: or http(s)://)"
             );
-            Err(BootError::refused(format!("RESTACT_SECRETS_URL='{u}' has an unrecognized scheme (expected file: or http(s)://)")))
+            Err(BootError::refused(format!(
+                "RESTACT_SECRETS_URL='{u}' has an unrecognized scheme (expected file: or http(s)://)"
+            )))
         }
     }
 }
@@ -745,9 +718,7 @@ fn open_openbao_backend(url: String) -> Result<Option<Arc<dyn SecretsBackend>>, 
 /// shape or the compiler catches drift.
 #[cfg(not(feature = "openbao"))]
 fn open_openbao_backend(_url: String) -> Result<Option<Arc<dyn SecretsBackend>>, BootError> {
-    unreachable!(
-        "Selection::OpenBao is only constructed when the `openbao` feature is compiled"
-    )
+    unreachable!("Selection::OpenBao is only constructed when the `openbao` feature is compiled")
 }
 
 // ---------------------------------------------------------------------------
@@ -819,7 +790,7 @@ pub(crate) fn mount_matches(pattern: &str, path: &str) -> bool {
     pat.len() == seg.len() && pat.iter().zip(seg.iter()).all(|(p, s)| is_wild_segment(p) || p == s)
 }
 
-fn is_wild_segment(seg: &str) -> bool {
+pub(crate) fn is_wild_segment(seg: &str) -> bool {
     seg.len() > 2 && seg.starts_with('{') && seg.ends_with('}')
 }
 
@@ -830,25 +801,37 @@ fn is_wild_segment(seg: &str) -> bool {
 /// refusal is defined once and reads identically on every executor backend.
 /// `mount_pattern: None` (the feature not configured) makes this always
 /// `false` — byte-identical to before this ADR.
-pub(crate) fn is_mount_reserved_member(
-    mount_pattern: Option<&str>,
-    object_path: &str,
-    name: &str,
-) -> bool {
+pub(crate) fn is_mount_reserved_member(mount_pattern: Option<&str>, object_path: &str, name: &str) -> bool {
     (name == "value" || name == "version")
-        && mount_pattern
-            .map(|pattern| mount_matches(pattern, object_path))
-            .unwrap_or(false)
+        && mount_pattern.map(|pattern| mount_matches(pattern, object_path)).unwrap_or(false)
+}
+
+/// The boot log: one warning per stored definition the server's `seal` shadows.
+pub(crate) fn warn_shadowed_seal(shadowed: &[crate::registry::Shadowed]) {
+    // Stored routes are tenant text and unbounded in number, so the lines are capped.
+    const LINES: usize = 20;
+    for s in shadowed.iter().take(LINES) {
+        let rest = if s.wholly { "" } else { " for paths on the mount; it still serves its other paths" };
+        tracing::warn!(
+            target: crate::telemetry::facade::TARGET_BOOT,
+            "warning: on the secrets mount the server-provided seal answers in place of the verb {}{rest}",
+            crate::egress::escape_field(&s.route)
+        );
+    }
+    if shadowed.len() > LINES {
+        tracing::warn!(
+            target: crate::telemetry::facade::TARGET_BOOT,
+            "warning: on the secrets mount the server-provided seal answers in place of {} more stored verbs, not listed",
+            shadowed.len() - LINES
+        );
+    }
 }
 
 /// Is `object_path` under the host's configured secrets mount? The one answer the
-/// HTTP layer asks (accessor dispatch, `OPTIONS`/`Allow`, the data plane's mediated
-/// branch), so those sites cannot drift apart. Always `false` with no mount configured.
+/// HTTP layer asks (accessor dispatch, `OPTIONS`/`Allow`, the `seal` edge, the data plane's `PUT`
+/// refusal and `DELETE`), so those sites cannot drift apart. Always `false` with no mount configured.
 pub(crate) fn is_mount_path(state: &crate::app_state::AppState, object_path: &str) -> bool {
-    state
-        .secrets_mount
-        .as_deref()
-        .is_some_and(|pattern| mount_matches(pattern, object_path))
+    state.secrets_mount.as_deref().is_some_and(|pattern| mount_matches(pattern, object_path))
 }
 
 /// Is `name` the `value` member of an object under the configured mount? A slot's value
@@ -872,6 +855,22 @@ pub(crate) fn birth_policy_json() -> String {
         inherit: false,
     };
     serde_json::to_string(&rec).unwrap_or_default()
+}
+
+/// ADR-0087 R1 (amended): the refusal detail for a creating write at the mount whose own `$policy`
+/// grants more than the owner, or `None` when it is owner-only. Judged by what the stored record would
+/// grant: an omitted or empty `read` list falls back to the object default (public read), so it is
+/// broader too; an unparseable value fails closed. An `inherit` mark widens no access to the reference itself.
+/// The detail names the rule, never a principal.
+pub(crate) fn birth_policy_refusal(raw: Option<&str>) -> Option<String> {
+    use crate::policy::Subject;
+    let raw = raw?;
+    let only_owner = |l: &[Subject]| !l.is_empty() && l.iter().all(|s| *s == Subject::Owner);
+    let owner_only = serde_json::from_str::<crate::store::ObjectPolicyRecord>(raw).is_ok_and(|rec| {
+        let p = rec.to_policy();
+        only_owner(&p.read) && only_owner(&p.write) && only_owner(&p.delete)
+    });
+    (!owner_only).then(|| "a secret reference is born owner-only; widen its policy after creating it".to_string())
 }
 
 /// ADR-0087 R1/D5: an RFC 3339 (UTC, second precision, `Z` suffix) rendering of
@@ -1146,10 +1145,7 @@ mod tests {
 
     #[test]
     fn decide_is_fatal_when_exactly_one_env_var_is_set() {
-        assert_eq!(
-            decide(Some("file:/tmp/x.json"), None, false),
-            Selection::FatalPartialConfig
-        );
+        assert_eq!(decide(Some("file:/tmp/x.json"), None, false), Selection::FatalPartialConfig);
         assert_eq!(decide(None, Some("ws/{ws}/secrets/{name}"), false), Selection::FatalPartialConfig);
     }
 
@@ -1251,6 +1247,22 @@ mod tests {
         assert_eq!(rec.write, vec!["owner".to_string()]);
         assert_eq!(rec.delete, vec!["owner".to_string()]);
         assert!(!rec.inherit, "D6.4: the stamp is UNMARKED — a reference governs only itself");
+    }
+
+    #[test]
+    fn birth_policy_refusal_admits_only_owner_only_records() {
+        let ok = |p: &str| assert_eq!(birth_policy_refusal(Some(p)), None, "{p}");
+        let no = |p: &str| assert!(birth_policy_refusal(Some(p)).is_some(), "{p}");
+        assert_eq!(birth_policy_refusal(None), None, "no own policy is the stamp's case");
+        ok(&birth_policy_json());
+        ok(r#"{"read":["owner"]}"#);
+        ok(r#"{"read":["owner"],"write":["owner"]}"#);
+        no(r#"{"write":["owner"]}"#); // an omitted read is the public default
+        no(r#"{"read":[],"write":["owner"],"delete":["owner"]}"#);
+        no(r#"{"read":["owner","sub:bob"]}"#);
+        no(r#"{"read":["owner"],"delete":["public"]}"#);
+        ok(r#"{"inherit":true,"read":["owner"],"write":["owner"],"delete":["owner"]}"#);
+        no("not json");
     }
 
     #[test]

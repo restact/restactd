@@ -43,12 +43,28 @@ fn consenting(sub: &str) -> String {
 
 /// An executor whose host discloses real subjects (no identity key, no pairwise values).
 fn disclosing_executor(store: &Arc<dyn Store>) -> WasmtimeExecutor {
-    let coordinator: Arc<dyn crate::coordinator::Coordinator> = Arc::new(crate::coordinator::InProcessCoordinator::new(store.clone()).expect("coordinator"));
+    let coordinator: Arc<dyn crate::coordinator::Coordinator> =
+        Arc::new(crate::coordinator::InProcessCoordinator::new(store.clone()).expect("coordinator"));
     let key = crate::page_token::server_key(store.as_ref()).expect("page-token key");
     let root = concat!(env!("CARGO_MANIFEST_DIR"), "/../target/test-compile-cache").to_string();
-    let cache = crate::compile_cache::CompileCacheConfig::resolve(move |k| (k == "RESTACT_COMPILE_CACHE_DIR").then(|| root.clone())).ok().flatten();
+    let cache = crate::compile_cache::CompileCacheConfig::resolve(move |k| {
+        (k == "RESTACT_COMPILE_CACHE_DIR").then(|| root.clone())
+    })
+    .ok()
+    .flatten();
     let ic = crate::identity::IdentityConfig { key: None, disclose_real: true, claims: Vec::new() };
-    WasmtimeExecutor::with_backends_and_cache(store.clone(), coordinator, Arc::new(crate::quota::Quotas::from_env()), crate::wasm_exec::StoreRole::Worker, cache, key, ic, crate::wasi_limits::WasiLimits::default(), crate::wasm_exec::component_charge::default_bound()).expect("executor")
+    WasmtimeExecutor::with_backends_and_cache(
+        store.clone(),
+        coordinator,
+        Arc::new(crate::quota::Quotas::from_env()),
+        crate::wasm_exec::StoreRole::Worker,
+        cache,
+        key,
+        ic,
+        crate::wasi_limits::WasiLimits::default(),
+        crate::wasm_exec::component_charge::default_bound(),
+    )
+    .expect("executor")
 }
 
 pub(crate) fn root_path(rel: &str) -> std::path::PathBuf {
@@ -140,12 +156,21 @@ pub(crate) fn split(line: &str) -> (String, String) {
 }
 
 pub(crate) fn enc(s: &str) -> String {
-    s.bytes().map(|b| if b.is_ascii_alphanumeric() || b"-_.~".contains(&b) { (b as char).to_string() } else { format!("%{b:02X}") }).collect()
+    s.bytes()
+        .map(|b| {
+            if b.is_ascii_alphanumeric() || b"-_.~".contains(&b) {
+                (b as char).to_string()
+            } else {
+                format!("%{b:02X}")
+            }
+        })
+        .collect()
 }
 
 impl Fx {
     pub(crate) async fn build(probe: &[u8], runner: &str, w: Where, cfg: Cfg) -> Option<Fx> {
-        let (store, dir, process_exe): (Arc<dyn Store>, Option<tempfile::TempDir>, Option<std::path::PathBuf>) = match w {
+        let (store, dir, process_exe): (Arc<dyn Store>, Option<tempfile::TempDir>, Option<std::path::PathBuf>) = match w
+        {
             Where::Store(s) => (s, None, None),
             Where::Process(cap) => {
                 let Some(host) = crate::tests::delegation_stamp_tests::host_binary() else {
@@ -155,11 +180,18 @@ impl Fx {
                     return None;
                 };
                 let d = tempfile::tempdir().expect("tempdir");
-                let s: Arc<dyn Store> = Arc::new(crate::store::FsStore::open_with_object_cap(crate::store::fs_store_root(d.path()), cap).expect("FsStore"));
+                let s: Arc<dyn Store> = Arc::new(
+                    crate::store::FsStore::open_with_object_cap(crate::store::fs_store_root(d.path()), cap)
+                        .expect("FsStore"),
+                );
                 (s, Some(d), Some(host))
             }
         };
-        let mut inner = if cfg.disclose { disclosing_executor(&store) } else { WasmtimeExecutor::new(store.clone()).expect("executor") };
+        let mut inner = if cfg.disclose {
+            disclosing_executor(&store)
+        } else {
+            WasmtimeExecutor::new(store.clone()).expect("executor")
+        };
         inner.set_atomic_invocation(cfg.atomic);
         inner.set_governed_creation(cfg.governed);
         if cfg.connector {
@@ -172,7 +204,11 @@ impl Fx {
         let st = match process_exe {
             None => crate::tests::http_tests::mk_state(Arc::new(inner), Some(SECRET.to_vec()), Default::default()),
             Some(host) => {
-                let mut pe = crate::process_exec::ProcessExecutor::new(inner, Some(dir.as_ref().expect("dir").path().to_str().expect("utf8").to_string())).expect("process executor");
+                let mut pe = crate::process_exec::ProcessExecutor::new(
+                    inner,
+                    Some(dir.as_ref().expect("dir").path().to_str().expect("utf8").to_string()),
+                )
+                .expect("process executor");
                 pe.with_test_compile_child();
                 pe.set_exe(host);
                 pe.set_confinement(None);
@@ -184,11 +220,25 @@ impl Fx {
         let st = Arc::new(st);
         crate::bootstrap::bootstrap_js_runner(&st, runner);
         let tag: String = uniq("ss").chars().filter(|c| c.is_ascii_alphanumeric()).collect::<String>().to_lowercase();
-        let (alice_s, bob_s, carol_s, eve_s, fay_s) = (uniq("alice"), uniq("bob"), uniq("carol"), uniq("eve"), uniq("fay"));
+        let (alice_s, bob_s, carol_s, eve_s, fay_s) =
+            (uniq("alice"), uniq("bob"), uniq("carol"), uniq("eve"), uniq("fay"));
         let fx = Fx {
-            st, store, bus, root: format!("ss{tag}"),
-            alice: consenting(&alice_s), bob: consenting(&bob_s), carol: consenting(&carol_s), eve: token(&eve_s), fay: token(&fay_s),
-            alice_s, bob_s, carol_s, eve_s, fay_s, _dir: dir, _guard: None,
+            st,
+            store,
+            bus,
+            root: format!("ss{tag}"),
+            alice: consenting(&alice_s),
+            bob: consenting(&bob_s),
+            carol: consenting(&carol_s),
+            eve: token(&eve_s),
+            fay: token(&fay_s),
+            alice_s,
+            bob_s,
+            carol_s,
+            eve_s,
+            fay_s,
+            _dir: dir,
+            _guard: None,
         };
         for (verb, kind, extra) in [
             ("run", "action", "&object=allow"),
@@ -198,15 +248,38 @@ impl Fx {
             ("ownerc", "action", "&object=allow&runs_as=owner&calls=*:run"),
         ] {
             let q = format!("verb={}/{{id}}:{verb}&kind={kind}&exec=public&wall_ms=30000{extra}", fx.root);
-            let r = fx.call("POST", &format!("modules?{q}"), Some(&fx.alice), Some("application/wasm"), probe.to_vec()).await;
-            assert_eq!(r.status, StatusCode::CREATED, "deploy obj-probe as {verb}: rebuild it with scripts/build-examples.sh ({})", r.text);
+            let r = fx
+                .call("POST", &format!("modules?{q}"), Some(&fx.alice), Some("application/wasm"), probe.to_vec())
+                .await;
+            assert_eq!(
+                r.status,
+                StatusCode::CREATED,
+                "deploy obj-probe as {verb}: rebuild it with scripts/build-examples.sh ({})",
+                r.text
+            );
         }
         // A final property (writable once), declared on every `{root}/{id}`.
         let q = format!("verb={}/{{id}}:decl&kind=action&exec=public&lang=text/javascript&wall_ms=30000", fx.root);
-        let r = fx.call("POST", &format!("modules?{q}"), Some(&fx.alice), Some("text/javascript"), br#"function invoke(i){ return "ok"; }"#.to_vec()).await;
+        let r = fx
+            .call(
+                "POST",
+                &format!("modules?{q}"),
+                Some(&fx.alice),
+                Some("text/javascript"),
+                br#"function invoke(i){ return "ok"; }"#.to_vec(),
+            )
+            .await;
         assert_eq!(r.status, StatusCode::CREATED, "deploy the declaring verb: {}", r.text);
         let props = r#"{"dataProperties":[{"name":"once","final":true,"acl":{"read":["public"],"write":["public"]}}]}"#;
-        let r = fx.call("PUT", &format!("{}/{{id}}:decl/props", fx.root), Some(&fx.alice), Some("application/json"), props.as_bytes().to_vec()).await;
+        let r = fx
+            .call(
+                "PUT",
+                &format!("{}/{{id}}:decl/props", fx.root),
+                Some(&fx.alice),
+                Some("application/json"),
+                props.as_bytes().to_vec(),
+            )
+            .await;
         assert_eq!(r.status, StatusCode::NO_CONTENT, "declare props: {}", r.text);
         fx.hooks().await;
         Some(fx)
@@ -221,15 +294,25 @@ impl Fx {
         format!("{}log/runs", self.root)
     }
 
-    pub(crate) async fn call(&self, method: &str, path: &str, who: Option<&str>, ctype: Option<&str>, body: Vec<u8>) -> Resp {
-        let mut b = Request::builder().method(method).uri(format!("/v1/{path}"));
+    pub(crate) async fn call(
+        &self,
+        method: &str,
+        path: &str,
+        who: Option<&str>,
+        ctype: Option<&str>,
+        body: Vec<u8>,
+    ) -> Resp {
+        let mut b = Request::builder().method(method).uri(format!("/act/{path}"));
         if let Some(t) = who {
             b = b.header(header::AUTHORIZATION, format!("Bearer {t}"));
         }
         if let Some(c) = ctype {
             b = b.header(header::CONTENT_TYPE, c);
         }
-        let resp = crate::grants::test_router(&self.st).oneshot(b.body(Body::from(body)).expect("request")).await.expect("response");
+        let resp = crate::grants::test_router(&self.st)
+            .oneshot(b.body(Body::from(body)).expect("request"))
+            .await
+            .expect("response");
         let status = resp.status();
         let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX).await.expect("body");
         Resp { status, text: String::from_utf8_lossy(&bytes).to_string() }
@@ -237,7 +320,12 @@ impl Fx {
 
     pub(crate) async fn put_json(&self, path: &str, body: &str) {
         let r = self.call("PUT", path, Some(&self.alice), Some("application/json"), body.as_bytes().to_vec()).await;
-        assert!(matches!(r.status, StatusCode::CREATED | StatusCode::NO_CONTENT), "setup PUT {path}: {} {}", r.status, r.text);
+        assert!(
+            matches!(r.status, StatusCode::CREATED | StatusCode::NO_CONTENT),
+            "setup PUT {path}: {} {}",
+            r.status,
+            r.text
+        );
     }
 
     /// An object alice owns, with this policy and members.
@@ -254,8 +342,13 @@ impl Fx {
             let src = format!(
                 r#"function invoke(i){{ var e={{}}; try{{e=JSON.parse(i);}}catch(x){{}} var k="{prefix}"+String(e.object||"direct").replace(/[^A-Za-z0-9]/g,"_"); var n=Number(obj.getAt("{log}",k)||"0")+1; obj.setAt("{log}",k,String(n)); return "ran"; }}"#
             );
-            let q = format!("verb={}/{{id}}:{hook}&kind=action&exec=public&object=allow&lang=text/javascript&wall_ms=30000", self.root);
-            let r = self.call("POST", &format!("modules?{q}"), Some(&self.bob), Some("text/javascript"), src.into_bytes()).await;
+            let q = format!(
+                "verb={}/{{id}}:{hook}&kind=action&exec=public&object=allow&lang=text/javascript&wall_ms=30000",
+                self.root
+            );
+            let r = self
+                .call("POST", &format!("modules?{q}"), Some(&self.bob), Some("text/javascript"), src.into_bytes())
+                .await;
             assert_eq!(r.status, StatusCode::CREATED, "deploy {hook}: {}", r.text);
         }
     }
@@ -325,7 +418,8 @@ pub(crate) async fn lanes(probe: &[u8], runner: &str, process: bool, cfg: Cfg) -
         }
     } else {
         for b in backends() {
-            let mut fx = Fx::build(probe, runner, Where::Store(b.store.clone()), cfg).await.expect("in-process fixture");
+            let mut fx =
+                Fx::build(probe, runner, Where::Store(b.store.clone()), cfg).await.expect("in-process fixture");
             let name = format!("{} atomic={}", b.name, cfg.atomic);
             fx._guard = Some(Box::new(b));
             out.push((name, fx));
@@ -347,17 +441,31 @@ async fn core_real_subject(fx: &Fx, n: &str) {
     let pol = fx.prop_for_policy();
     fx.seed(&home, &pol, json!({"a":"1"})).await;
     fx.seed(&other, &pol, json!({"a":"1"})).await;
-    assert!(refused(&fx.get(&fx.bob, &home).await), "[{n}] control: bob does not read the object before `for` names him");
+    assert!(
+        refused(&fx.get(&fx.bob, &home).await),
+        "[{n}] control: bob does not read the object before `for` names him"
+    );
 
     let out = fx.run(Some(&fx.bob), "run", &home, "setsubject for\ngett for").await;
-    assert_eq!(out, ["ok".to_string(), format!("text:{}", fx.bob_s)], "[{n}] set-subject writes bob's real subject as text: {out:?}");
+    assert_eq!(
+        out,
+        ["ok".to_string(), format!("text:{}", fx.bob_s)],
+        "[{n}] set-subject writes bob's real subject as text: {out:?}"
+    );
     let written = fx.for_of(&home).await.unwrap_or_default();
     assert_eq!(written, fx.bob_s, "[{n}] the stored value is the real subject, exactly");
     for owner in [&fx.alice_s, &fx.bob_s, &fx.carol_s] {
-        assert_ne!(written, pw(fx.store.as_ref(), owner, &fx.bob_s), "[{n}] the stored value is not the pairwise subject under owner {owner}");
+        assert_ne!(
+            written,
+            pw(fx.store.as_ref(), owner, &fx.bob_s),
+            "[{n}] the stored value is not the pairwise subject under owner {owner}"
+        );
     }
     assert_eq!(fx.get(&fx.bob, &home).await.status, StatusCode::OK, "[{n}] prop:for now admits bob");
-    assert!(refused(&fx.get(&fx.carol, &home).await), "[{n}] control: carol, whom `for` does not name, is still refused");
+    assert!(
+        refused(&fx.get(&fx.carol, &home).await),
+        "[{n}] control: carol, whom `for` does not name, is still refused"
+    );
 
     let out = fx.run(Some(&fx.bob), "run", &home, &format!("setsubjectat {other} for")).await;
     assert_eq!(out, ["ok"], "[{n}] set-subject-at: {out:?}");
@@ -370,7 +478,11 @@ async fn core_real_subject(fx: &Fx, n: &str) {
     let cpol = format!(r#"{{"read":["owner","prop:for"],"write":["owner","sub:{}"],"delete":["owner"]}}"#, fx.carol_s);
     fx.seed(&third, &cpol, json!({"a":"1"})).await;
     assert_eq!(fx.run(Some(&fx.carol), "run", &third, "setsubject for").await, ["ok"], "[{n}] carol");
-    assert_eq!(fx.for_of(&third).await.unwrap_or_default(), fx.carol_s, "[{n}] carol's call writes carol's subject, not bob's");
+    assert_eq!(
+        fx.for_of(&third).await.unwrap_or_default(),
+        fx.carol_s,
+        "[{n}] carol's call writes carol's subject, not bob's"
+    );
 }
 
 /// A `runs_as=owner` frame writes the owner's real subject; the frame's originator is not written.
@@ -386,7 +498,10 @@ async fn core_runs_as_owner(fx: &Fx, n: &str) {
         assert_eq!(v, fx.alice_s, "[{n}] {path}: the owner's real subject is written");
         assert_ne!(v, fx.bob_s, "[{n}] {path}: not the originator's");
     }
-    assert!(refused(&fx.get(&fx.bob, &home).await), "[{n}] control: `for` names alice, so bob (the invoker) is not admitted");
+    assert!(
+        refused(&fx.get(&fx.bob, &home).await),
+        "[{n}] control: `for` names alice, so bob (the invoker) is not admitted"
+    );
     // Control: the unswitched verb writes the caller's own name.
     let own = fx.p("ro-own");
     fx.seed(&own, &pol, json!({"a":"1"})).await;
@@ -428,7 +543,11 @@ async fn core_hooks_and_events(fx: &Fx, n: &str) {
     let now = fx.mark(&fresh).await;
     assert_eq!(fx.event_names(&fresh).split_at(m.0).1, ["onCreate"], "[{n}] a creation publishes onCreate");
     assert_eq!((now.1 .0 - m.1 .0, now.1 .1 - m.1 .1), (1, 0), "[{n}] and fires the onCreate hook once");
-    assert_eq!(fx.for_of(&fresh).await.unwrap_or_default(), fx.bob_s, "[{n}] the created object holds the real subject");
+    assert_eq!(
+        fx.for_of(&fresh).await.unwrap_or_default(),
+        fx.bob_s,
+        "[{n}] the created object holds the real subject"
+    );
 
     // A foreign change.
     assert_eq!(fx.run(Some(&fx.bob), "run", &home, &format!("setat {fresh} for zzz")).await, ["ok"], "[{n}] setup");
@@ -457,9 +576,21 @@ async fn core_commit_and_trap(fx: &Fx, atomic: bool, n: &str) {
     fx.seed(&other2, &pol, json!({"a":"1"})).await;
     let (b1, b2) = (fx.attrs(&home2), fx.attrs(&other2));
     let r = fx.run_raw(Some(&fx.bob), "run", &home2, &format!("setsubject for\nsetsubjectat {other2} for\ntrap")).await;
-    assert!(refused(&r) && r.text.contains("probe-trap"), "[{n}] the invocation trapped (else the cell is vacuous): {} {}", r.status, r.text);
-    assert_eq!((fx.attrs(&home2), fx.attrs(&other2)), (b1, b2), "[{n}] atomic invocation discards the whole write set on a trap");
-    assert!(fx.for_of(&home2).await.is_none() && fx.for_of(&other2).await.is_none(), "[{n}] nothing of the trapped invocation persists");
+    assert!(
+        refused(&r) && r.text.contains("probe-trap"),
+        "[{n}] the invocation trapped (else the cell is vacuous): {} {}",
+        r.status,
+        r.text
+    );
+    assert_eq!(
+        (fx.attrs(&home2), fx.attrs(&other2)),
+        (b1, b2),
+        "[{n}] atomic invocation discards the whole write set on a trap"
+    );
+    assert!(
+        fx.for_of(&home2).await.is_none() && fx.for_of(&other2).await.is_none(),
+        "[{n}] nothing of the trapped invocation persists"
+    );
 }
 
 /// A hook frame runs as its registrant (bob deploys the hook, alice fires it): `set-subject` there writes bob's
@@ -504,7 +635,8 @@ async fn set_subject_behaviour_under_process_isolation() {
 
 // ---- JavaScript and Python -----------------------------------------------------------------------
 
-pub(crate) const JS_SRC: &str = "function invoke(i){ try { obj.setSubject('for'); return 'ok'; } catch(e){ return 'ERR:'+String(e); } }";
+pub(crate) const JS_SRC: &str =
+    "function invoke(i){ try { obj.setSubject('for'); return 'ok'; } catch(e){ return 'ERR:'+String(e); } }";
 pub(crate) const PY_SRC: &str = "def invoke(i):\n    try:\n        obj.set_subject('for')\n        return 'ok'\n    except Exception as e:\n        return 'ERR:' + str(e)\n";
 
 #[tokio::test(flavor = "multi_thread")]
@@ -524,14 +656,22 @@ async fn set_subject_javascript_and_python_write_the_real_subject() {
                 if lang == "py" && !have_py {
                     continue;
                 }
-                let q = format!("verb={}/{{id}}:{lang}v&kind=action&exec=public&object=allow&wall_ms=30000&lang={ct}", fx.root);
-                let r = fx.call("POST", &format!("modules?{q}"), Some(&fx.alice), Some(ct), src.as_bytes().to_vec()).await;
+                let q = format!(
+                    "verb={}/{{id}}:{lang}v&kind=action&exec=public&object=allow&wall_ms=30000&lang={ct}",
+                    fx.root
+                );
+                let r =
+                    fx.call("POST", &format!("modules?{q}"), Some(&fx.alice), Some(ct), src.as_bytes().to_vec()).await;
                 assert_eq!(r.status, StatusCode::CREATED, "[{n}] deploy {lang}: {}", r.text);
                 let home = fx.p(&format!("{lang}-home"));
                 fx.seed(&home, &fx.prop_for_policy(), json!({"a":"1"})).await;
                 let r = fx.call("POST", &format!("{home}:{lang}v"), Some(&fx.bob), None, b"go".to_vec()).await;
                 assert_eq!((r.status, r.text.trim_matches('"')), (StatusCode::OK, "ok"), "[{n}] {lang}: {}", r.text);
-                assert_eq!(fx.for_of(&home).await.unwrap_or_default(), fx.bob_s, "[{n}] {lang}: the real subject is stored");
+                assert_eq!(
+                    fx.for_of(&home).await.unwrap_or_default(),
+                    fx.bob_s,
+                    "[{n}] {lang}: the real subject is stored"
+                );
                 assert_eq!(fx.get(&fx.bob, &home).await.status, StatusCode::OK, "[{n}] {lang}: prop:for admits bob");
                 assert!(refused(&fx.get(&fx.carol, &home).await), "[{n}] {lang}: control: carol refused");
             }
@@ -754,7 +894,10 @@ async fn core_differential(fx: &Fx, cfg: Cfg, n: &str, baseline_only: bool) {
                 match expect {
                     Expect::Ok => {
                         assert_eq!(code, "ok", "{label} baseline: {lines:?}");
-                        assert_ne!(before, after, "{label} baseline: the write changes the store (else the unchanged check below is vacuous)");
+                        assert_ne!(
+                            before, after,
+                            "{label} baseline: the write changes the store (else the unchanged check below is vacuous)"
+                        );
                     }
                     Expect::Err(c) => assert_eq!(code, c, "{label} baseline: {lines:?}"),
                 }
@@ -762,14 +905,21 @@ async fn core_differential(fx: &Fx, cfg: Cfg, n: &str, baseline_only: bool) {
             } else {
                 let (bcode, bmsg) = baseline.take().expect("the baseline ran first");
                 match expect {
-                    Expect::Ok => {
-                        assert_eq!(code, "forbidden", "{label}: where `set` of \"\" succeeds the anonymous caller gets forbidden: {lines:?}");
-                        assert!(msg.contains("no subject"), "{label}: the message says there is no subject to write: {msg:?}");
+                    // An object the caller may not read answers as an empty path, where the write is allowed.
+                    _ if matches!(expect, Expect::Ok) || matches!(case, Case::NonReader) => {
+                        assert_eq!(
+                            code, "forbidden",
+                            "{label}: where a creation is allowed the anonymous caller gets forbidden: {lines:?}"
+                        );
+                        assert!(
+                            msg.contains("no subject"),
+                            "{label}: the message says there is no subject to write: {msg:?}"
+                        );
                         for who in [&fx.alice_s, &fx.bob_s, &fx.carol_s] {
                             assert!(!msg.contains(who.as_str()), "{label}: the message names a principal: {msg:?}");
                         }
                     }
-                    Expect::Err(_) => {
+                    _ => {
                         assert_eq!(code, bcode, "{label}: the same refusal code as `set`: {lines:?}");
                         assert_eq!(norm(&msg, &p, &ws), bmsg, "{label}: the same message as `set`");
                     }
@@ -788,7 +938,11 @@ async fn core_differential(fx: &Fx, cfg: Cfg, n: &str, baseline_only: bool) {
 async fn set_subject_anonymous_differential_in_process() {
     let (Some(probe), Some(runner)) = (have_probe(), have_runner()) else { return };
     for atomic in [false, true] {
-        for gated in [Cfg::default(), Cfg { governed: true, ..Cfg::default() }, Cfg { connector: true, mount: true, ..Cfg::default() }] {
+        for gated in [
+            Cfg::default(),
+            Cfg { governed: true, ..Cfg::default() },
+            Cfg { connector: true, mount: true, ..Cfg::default() },
+        ] {
             let cfg = Cfg { atomic, ..gated };
             for (n, fx) in lanes(&probe, &runner, false, cfg).await {
                 core_differential(&fx, cfg, &n, false).await;
@@ -821,7 +975,9 @@ async fn set_subject_anonymous_object_count_cap() {
                 let dir = tempfile::tempdir().expect("tempdir");
                 let w = match lane {
                     "mem" => Where::Store(Arc::new(MemStore::with_object_cap(Some(2)))),
-                    "fs" => Where::Store(Arc::new(crate::store::FsStore::open_with_object_cap(dir.path(), Some(2)).expect("FsStore"))),
+                    "fs" => Where::Store(Arc::new(
+                        crate::store::FsStore::open_with_object_cap(dir.path(), Some(2)).expect("FsStore"),
+                    )),
                     _ => Where::Process(Some(2)),
                 };
                 let Some(fx) = Fx::build(&probe, &runner, w, Cfg { atomic, ..Cfg::default() }).await else { continue };
@@ -830,7 +986,10 @@ async fn set_subject_anonymous_object_count_cap() {
                 fx.put_json(&home, &format!(r#"{{"a":"1","$policy":{ANON_RW}}}"#)).await;
                 let fill: Vec<String> = (0..2).map(|i| format!("setat {} k ", fx.p(&format!("oc-fill{i}")))).collect();
                 let filled = fx.run(None, "run", &home, &fill.join("\n")).await;
-                assert!(filled.iter().all(|l| l == "ok"), "[{n}] setup: the anonymous principal fills the cap: {filled:?}");
+                assert!(
+                    filled.iter().all(|l| l == "ok"),
+                    "[{n}] setup: the anonymous principal fills the cap: {filled:?}"
+                );
                 let over = fx.p("oc-over");
                 let op = if subject { format!("setsubjectat {over} k") } else { format!("setat {over} k ") };
                 let out = fx.run(None, "run", &home, &op).await;
@@ -843,7 +1002,12 @@ async fn set_subject_anonymous_object_count_cap() {
             }
             let (set, ss) = (&answers[0], &answers[1]);
             assert_eq!(set.1, "quota", "[{}] baseline: a creating set-at past the cap is quota: {:?}", set.0, set.1);
-            assert_eq!((&ss.1, &ss.2), (&set.1, &set.2), "[{}] set-subject-at answers as set-at does (code and message)", set.0);
+            assert_eq!(
+                (&ss.1, &ss.2),
+                (&set.1, &set.2),
+                "[{}] set-subject-at answers as set-at does (code and message)",
+                set.0
+            );
             assert!(ss.3.is_empty(), "[{}] nothing was created", set.0);
             assert_eq!(ss.4, set.4, "[{}] the same events and hook runs as the refused set-at: none", set.0);
         }
@@ -856,7 +1020,11 @@ async fn set_subject_anonymous_object_count_cap() {
 async fn set_subject_differential_baseline_rows_hold() {
     let (Some(probe), Some(runner)) = (have_probe(), have_runner()) else { return };
     for atomic in [false, true] {
-        for gated in [Cfg::default(), Cfg { governed: true, ..Cfg::default() }, Cfg { connector: true, mount: true, ..Cfg::default() }] {
+        for gated in [
+            Cfg::default(),
+            Cfg { governed: true, ..Cfg::default() },
+            Cfg { connector: true, mount: true, ..Cfg::default() },
+        ] {
             let cfg = Cfg { atomic, ..gated };
             for (n, fx) in lanes(&probe, &runner, false, cfg).await {
                 core_differential(&fx, cfg, &n, true).await;

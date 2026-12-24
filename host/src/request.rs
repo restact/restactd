@@ -24,10 +24,12 @@
 //! that ran, which comes back on the worker's reply and is recorded on the parent's context.
 
 use std::cell::RefCell;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
+use crate::auth::Principal;
+use crate::policy::{Decision, ReadersResolver};
 use crate::sync::LockExt;
 
 /// Safety valve on the read-set collector (ADR-0083): the number of DISTINCT object
@@ -44,6 +46,17 @@ use crate::sync::LockExt;
 /// (see `read_set_headers` in `invoke.rs`).
 const MAX_TRACKED_READS: usize = 4096;
 
+/// Safety valve on the `readers:` memo: the distinct (principal, path) answers one request remembers. Past it
+/// a new pair is asked every time; stored pairs keep answering.
+const MAX_MEMOIZED_READERS: usize = 4096;
+
+/// The `readers:<path>` answers one request has already decided, per principal.
+#[derive(Default)]
+struct ReadersMemo {
+    by_principal: Vec<(Principal, HashMap<String, Decision>)>,
+    entries: usize,
+}
+
 /// A status and the header fields to send with it.
 pub(crate) type HttpResponse = (u16, Vec<(String, String)>);
 
@@ -57,11 +70,15 @@ pub struct RequestContext {
     /// `Date` to verify an HTTP Signature. (An *uploaded* verb's request-context WIT
     /// capability would filter these; native verbs do not need that.)
     headers: Vec<(String, String)>,
+    /// Set once a verb asked for `Accept`: the response then varies on it.
+    accept_read: AtomicBool,
     response_content_type: Mutex<Option<String>>,
     /// The status and header fields an HTTP verb's root frame assembled (ADR-0161 D8).
     http_response: Mutex<Option<HttpResponse>>,
+    /// The verb's own text of its `Location`, which the isolation parent resolves again against its own request target.
+    location_text: Mutex<Option<String>>,
     /// The `produces` of the definition the request-root invocation RAN: `None` until a root run
-    /// records it, then `Some(declared type or None)`. Exactly one root records per request
+    /// records it, then `Some(effective type or None)`. Exactly one root records per request
     /// context (a lifecycle hook runs through `run_tree` and never records); first-record-wins is
     /// only a guard.
     ran_produces: Mutex<Option<Option<String>>>,
@@ -87,6 +104,9 @@ pub struct RequestContext {
     /// Set only by the host's fence check (ADR-0016), never from a guest, so an isolation worker can report it
     /// as a typed field.
     store_fault: Mutex<Option<(String, crate::registry::CodeFault)>>,
+    /// `readers:<path>` answers, keyed by the whole principal asked about and the path (restactd#206).
+    /// Lives and dies with this context, so no request sees another's answers.
+    readers_memo: Mutex<ReadersMemo>,
 }
 
 impl RequestContext {
@@ -94,14 +114,17 @@ impl RequestContext {
         Self {
             method: method.into(),
             headers,
+            accept_read: AtomicBool::new(false),
             response_content_type: Mutex::new(None),
             http_response: Mutex::new(None),
+            location_text: Mutex::new(None),
             ran_produces: Mutex::new(None),
             read_paths: Mutex::new(HashSet::new()),
             read_paths_capped: Mutex::new(false),
             redirect_origins: Vec::new(),
             unknown_outcome: AtomicBool::new(false),
             store_fault: Mutex::new(None),
+            readers_memo: Mutex::new(ReadersMemo::default()),
         }
     }
 
@@ -131,15 +154,45 @@ impl RequestContext {
         self.store_fault.lock_safe().clone()
     }
 
+    fn readers_memo_get(&self, path: &str, principal: &Principal) -> Option<Decision> {
+        let m = self.readers_memo.lock_safe();
+        m.by_principal.iter().find(|(p, _)| p == principal)?.1.get(path).copied()
+    }
+
+    fn readers_memo_put(&self, path: &str, principal: &Principal, answer: Decision) {
+        let mut m = self.readers_memo.lock_safe();
+        if m.entries >= MAX_MEMOIZED_READERS {
+            return;
+        }
+        let slot = match m.by_principal.iter().position(|(p, _)| p == principal) {
+            Some(i) => i,
+            None => {
+                m.by_principal.push((principal.clone(), HashMap::new()));
+                m.by_principal.len() - 1
+            }
+        };
+        if m.by_principal[slot].1.insert(path.to_string(), answer).is_none() {
+            m.entries += 1;
+        }
+    }
+
     /// A request header value by name (case-insensitive), if present.
     pub fn header(&self, name: &str) -> Option<&str> {
         let lname = name.to_ascii_lowercase();
+        if lname == "accept" {
+            self.accept_read.store(true, Ordering::SeqCst);
+        }
         self.headers.iter().find(|(k, _)| *k == lname).map(|(_, v)| v.as_str())
     }
 
     /// The `Accept` header value, if any.
     pub fn accept(&self) -> Option<&str> {
         self.header("accept")
+    }
+
+    /// Did a verb ask for `Accept`, whether or not one was sent?
+    pub(crate) fn accept_read(&self) -> bool {
+        self.accept_read.load(Ordering::SeqCst)
     }
 
     /// Set the response `Content-Type` for THIS invocation (a native verb negotiating
@@ -158,6 +211,15 @@ impl RequestContext {
         *self.http_response.lock_safe() = Some((status, headers));
     }
 
+    pub(crate) fn set_location_text(&self, text: Option<String>) {
+        *self.location_text.lock_safe() = text;
+    }
+
+    /// The `Location` text the root frame's verb set, before it was resolved.
+    pub(crate) fn location_text(&self) -> Option<String> {
+        self.location_text.lock_safe().clone()
+    }
+
     /// The status and fields the root frame set, if it returned successfully.
     pub(crate) fn http_response(&self) -> Option<HttpResponse> {
         self.http_response.lock_safe().clone()
@@ -169,7 +231,7 @@ impl RequestContext {
         self.ran_produces.lock_safe().get_or_insert(produces);
     }
 
-    /// The `produces` of the definition that ran (`None` when the definition declares none, or
+    /// The `produces` of the definition that ran (`None` when the definition has none, or
     /// when no root run recorded one).
     pub fn ran_produces(&self) -> Option<String> {
         self.ran_produces.lock_safe().clone().flatten()
@@ -219,6 +281,24 @@ pub(crate) fn mark_store_fault(route: &str, fault: crate::registry::CodeFault) {
     }
 }
 
+/// The `readers:<path>` resolver for one request's invocation gates: one ask per (principal, path), a walk
+/// that could not tell remembered as that, and no memo without a live request (ADR-0108 D7, "Cost").
+pub(crate) struct RequestScopedReaders<'a>(pub &'a dyn ReadersResolver);
+
+impl ReadersResolver for RequestScopedReaders<'_> {
+    fn principal_can_read(&self, path: &str, principal: &Principal) -> Decision {
+        let Some(ctx) = current() else {
+            return self.0.principal_can_read(path, principal);
+        };
+        if let Some(v) = ctx.readers_memo_get(path, principal) {
+            return v;
+        }
+        let v = self.0.principal_can_read(path, principal);
+        ctx.readers_memo_put(path, principal, v);
+        v
+    }
+}
+
 thread_local! {
     static CURRENT: RefCell<Option<Arc<RequestContext>>> = const { RefCell::new(None) };
 }
@@ -260,6 +340,79 @@ mod tests {
         let (paths, capped) = ctx.read_paths();
         assert_eq!(paths, vec!["a/1".to_string(), "b/2".to_string()]);
         assert!(!capped);
+    }
+
+    /// Answers `true` for subject "alice" and counts the asks per path.
+    struct CountingReaders(Mutex<Vec<String>>);
+    impl ReadersResolver for CountingReaders {
+        fn principal_can_read(&self, path: &str, principal: &Principal) -> Decision {
+            self.0.lock_safe().push(path.to_string());
+            (principal.subject.as_deref() == Some("alice")).into()
+        }
+    }
+
+    fn who(subject: &str) -> Principal {
+        Principal { subject: Some(subject.to_string()), ..Default::default() }
+    }
+
+    #[test]
+    fn readers_memo_answers_each_principal_and_path_once_per_request() {
+        let inner = CountingReaders(Mutex::new(Vec::new()));
+        let memo = RequestScopedReaders(&inner);
+        let mut owner_hop = who("alice");
+        owner_hop.roles.push("editor".to_string());
+        let ctx = Arc::new(RequestContext::new("GET", Vec::new()));
+        with_request(ctx, || {
+            for _ in 0..3 {
+                assert!(memo.principal_can_read("a/x", &who("alice")).admits());
+                assert!(
+                    !memo.principal_can_read("a/x", &who("bob")).admits(),
+                    "bob is not answered from alice's entry"
+                );
+                // The same subject with other attributes (a runs_as=owner hop) is another principal.
+                assert!(memo.principal_can_read("a/x", &owner_hop).admits());
+                assert!(memo.principal_can_read("a/y", &who("alice")).admits());
+            }
+        });
+        let asked = inner.0.lock_safe().clone();
+        assert_eq!(asked, ["a/x", "a/x", "a/x", "a/y"], "one ask per distinct (principal, path)");
+    }
+
+    #[test]
+    fn readers_memo_caps_at_max_memoized_readers_and_stored_pairs_keep_answering() {
+        let inner = CountingReaders(Mutex::new(Vec::new()));
+        let memo = RequestScopedReaders(&inner);
+        with_request(Arc::new(RequestContext::new("GET", Vec::new())), || {
+            for i in 0..MAX_MEMOIZED_READERS {
+                assert!(memo.principal_can_read(&format!("a/{i}"), &who("alice")).admits());
+            }
+            assert_eq!(inner.0.lock_safe().len(), MAX_MEMOIZED_READERS);
+            // A stored pair answers from the memo.
+            assert!(memo.principal_can_read("a/0", &who("alice")).admits());
+            assert_eq!(inner.0.lock_safe().len(), MAX_MEMOIZED_READERS, "a stored pair is not asked again");
+            // A pair past the cap is asked every time, and still answered.
+            assert!(memo.principal_can_read("a/over", &who("alice")).admits());
+            assert!(memo.principal_can_read("a/over", &who("alice")).admits());
+            assert!(!memo.principal_can_read("a/over", &who("bob")).admits());
+            assert_eq!(inner.0.lock_safe().len(), MAX_MEMOIZED_READERS + 3, "past the cap each ask walks");
+        });
+    }
+
+    #[test]
+    fn readers_memo_never_outlives_its_request() {
+        let inner = CountingReaders(Mutex::new(Vec::new()));
+        let memo = RequestScopedReaders(&inner);
+        for _ in 0..2 {
+            with_request(Arc::new(RequestContext::new("GET", Vec::new())), || {
+                assert!(memo.principal_can_read("a/x", &who("alice")).admits());
+                assert!(memo.principal_can_read("a/x", &who("alice")).admits());
+            });
+        }
+        assert_eq!(inner.0.lock_safe().len(), 2, "each request asks once");
+        // No live request: nothing is remembered.
+        assert!(memo.principal_can_read("a/x", &who("alice")).admits());
+        assert!(memo.principal_can_read("a/x", &who("alice")).admits());
+        assert_eq!(inner.0.lock_safe().len(), 4);
     }
 
     #[test]

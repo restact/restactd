@@ -32,13 +32,13 @@ macro_rules! log_head_sql {
 }
 
 #[cfg(test)]
-mod blob_gc_tests;
-#[cfg(test)]
-mod rt_claim_tests;
-#[cfg(test)]
 mod blob_bounded_tests;
+#[cfg(test)]
+mod blob_gc_tests;
 mod coordinator;
 mod events;
+#[cfg(test)]
+mod rt_claim_tests;
 mod shared;
 mod store;
 #[cfg(test)]
@@ -47,6 +47,8 @@ pub(crate) mod test_support;
 pub use coordinator::PgCoordinator;
 pub use events::PgEventTransport;
 pub use shared::{PgQuotaStore, PgSharedState};
+#[cfg(test)]
+pub(crate) use store::take_statement_sizes;
 pub use store::PgStore;
 
 use std::future::Future;
@@ -186,18 +188,13 @@ impl PgBackend {
         // runtime is even built), never retried.
         let opts = connect_options(url)?;
         let acquire = Duration::from_millis(env_u64("RESTACT_PG_ACQUIRE_TIMEOUT_MS", 10_000).max(1));
-        let op_timeout = Duration::from_millis(
-            crate::pg_op_timeout_ms_from_env().max(1),
-        );
+        let op_timeout = Duration::from_millis(crate::pg_op_timeout_ms_from_env().max(1));
         // The eager connect retries a TRANSIENT failure (review 4B-H4: a slow/restarting/
         // failing-over DB would otherwise crash-loop the pod), so give run_blocking a
         // generous setup budget covering the retry schedule. The lazy worker pool opens
         // nothing here, so it keeps the normal op timeout.
-        let setup_timeout = if lazy {
-            op_timeout
-        } else {
-            Duration::from_secs(env_u64("RESTACT_PG_CONNECT_TIMEOUT_SECS", 180).max(1))
-        };
+        let setup_timeout =
+            if lazy { op_timeout } else { Duration::from_secs(env_u64("RESTACT_PG_CONNECT_TIMEOUT_SECS", 180).max(1)) };
         let rt = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(worker_threads)
             .enable_all()
@@ -208,9 +205,7 @@ impl PgBackend {
             // The lock pool is separate (see the field doc) so advisory-lock holders
             // never starve query connections. `acquire_timeout` bounds pool exhaustion
             // (review SEC-H2): the 17th concurrent writer fails fast instead of parking.
-            let mk = |conns: u32| {
-                PgPoolOptions::new().max_connections(conns).acquire_timeout(acquire)
-            };
+            let mk = |conns: u32| PgPoolOptions::new().max_connections(conns).acquire_timeout(acquire);
             let pool = if lazy {
                 mk(sizes.query).connect_lazy_with(opts.clone())
             } else {
@@ -231,18 +226,16 @@ impl PgBackend {
             Ok((pool, lock_pool, listener_pool))
         });
         match result {
-            Ok((pool, lock_pool, listener_pool)) => {
-                Ok(Arc::new(Self {
-                    rt: Some(rt),
-                    handle,
-                    pool,
-                    lock_pool,
-                    listener_pool,
-                    op_timeout,
-                    #[cfg(test)]
-                    budget: std::sync::OnceLock::new(),
-                }))
-            }
+            Ok((pool, lock_pool, listener_pool)) => Ok(Arc::new(Self {
+                rt: Some(rt),
+                handle,
+                pool,
+                lock_pool,
+                listener_pool,
+                op_timeout,
+                #[cfg(test)]
+                budget: std::sync::OnceLock::new(),
+            })),
             Err(e) => {
                 // Don't block-drop `rt` in this async context (it would panic).
                 rt.shutdown_background();
@@ -339,26 +332,23 @@ fn connect_inner(
 ) -> io::Result<PgBackends> {
     let resync = resync_interval()?;
     let replay = crate::webhook_replay::ReplayConfig::from_env().map_err(io::Error::other)?;
+    // Only the serving parent claims keys, and it refuses a malformed value at boot.
+    let request_timeout_ms = env_u64("RESTACT_REQUEST_TIMEOUT_MS", crate::wasm_exec::DEFAULT_REQUEST_TIMEOUT_MS);
     let backend = PgBackend::connect_sized(url, sizes)?;
-    spawn_prune_loop(&backend);
+    spawn_prune_loop(&backend, shared::idem_live_secs(replay.lease_secs, request_timeout_ms));
     // The log head at connect: this node's listener starts here, so it attempts only events committed after it
     // connected. A failed read fails the connect.
     let head = {
         let pool = backend.pool();
         backend.block(async move {
-            sqlx::query_scalar::<_, i64>(concat!("SELECT ", log_head_sql!()))
-                .fetch_one(&pool)
-                .await
-                .map_err(to_io)
+            sqlx::query_scalar::<_, i64>(concat!("SELECT ", log_head_sql!())).fetch_one(&pool).await.map_err(to_io)
         })?
     };
     Ok(PgBackends {
         store: Arc::new(PgStore::from_backend_with_caps(backend.clone(), object_cap, storage_cap)),
         coordinator: Arc::new(PgCoordinator::new(backend.clone())?),
-        shared: Arc::new(PgSharedState::with_replay(backend.clone(), replay)),
-        quotas: Arc::new(crate::quota::Quotas::with_backend(Arc::new(PgQuotaStore::new(
-            backend.clone(),
-        )))),
+        shared: Arc::new(PgSharedState::with_replay(backend.clone(), replay).with_request_timeout(request_timeout_ms)),
+        quotas: Arc::new(crate::quota::Quotas::with_backend(Arc::new(PgQuotaStore::new(backend.clone())))),
         event_transport: Arc::new(PgEventTransport::new(backend, resync, bounds, head)),
     })
 }
@@ -394,7 +384,9 @@ pub(crate) fn parse_event_log_bounds(
     max_rows: Option<&str>,
     max_data: usize,
 ) -> Result<EventLogBounds, String> {
-    let min_bytes = (crate::events::event_charge("", "", "") + max_data + crate::events::MAX_TOPIC_BYTES + MAX_EVENT_NAME_BYTES) as u64;
+    let min_bytes =
+        (crate::events::event_charge("", "", "") + max_data + crate::events::MAX_TOPIC_BYTES + MAX_EVENT_NAME_BYTES)
+            as u64;
     let max_bytes = match max_bytes {
         None => crate::events::DEFAULT_EVENT_TOTAL_MAX_BYTES as u64,
         Some(raw) => parse_positive(EVENT_LOG_MAX_BYTES_VAR, raw)?,
@@ -417,7 +409,10 @@ pub(crate) fn event_log_bounds_from_env() -> io::Result<EventLogBounds> {
         match std::env::var(var) {
             Ok(v) => Ok(Some(v)),
             Err(std::env::VarError::NotPresent) => Ok(None),
-            Err(_) => Err(io::Error::new(io::ErrorKind::InvalidInput, format!("{var} must be a positive whole number; the value is not UTF-8"))),
+            Err(_) => Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("{var} must be a positive whole number; the value is not UTF-8"),
+            )),
         }
     };
     let (bytes, rows) = (read(EVENT_LOG_MAX_BYTES_VAR)?, read(EVENT_LOG_CAP_VAR)?);
@@ -496,15 +491,19 @@ pub fn connect_audit(url: &str) -> io::Result<PgWorkerBackends> {
     connect_options(url).map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, clean(&e)))?;
     let backend = PgBackend::connect_worker(url).map_err(|e| io::Error::new(e.kind(), clean(&e)))?;
     let pool = backend.pool();
-    let migrated: bool = backend.block(async move {
-        sqlx::query_scalar("SELECT to_regclass('_sqlx_migrations') IS NOT NULL")
-            .fetch_one(&pool)
-            .await
-            .map_err(|e| io::Error::other(e.to_string()))
-    })
-    .map_err(|e| io::Error::new(e.kind(), clean(&e)))?;
+    let migrated: bool = backend
+        .block(async move {
+            sqlx::query_scalar("SELECT to_regclass('_sqlx_migrations') IS NOT NULL")
+                .fetch_one(&pool)
+                .await
+                .map_err(|e| io::Error::other(e.to_string()))
+        })
+        .map_err(|e| io::Error::new(e.kind(), clean(&e)))?;
     if !migrated {
-        return Err(io::Error::new(io::ErrorKind::InvalidData, "the database holds no restact schema (it was never migrated by a restactd node)"));
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "the database holds no restact schema (it was never migrated by a restactd node)",
+        ));
     }
     Ok(PgWorkerBackends {
         store: Arc::new(PgStore::from_backend_with_object_cap(backend.clone(), None)),
@@ -561,10 +560,12 @@ const PRUNE_LEADER_KEY: i64 = 0x7245_5354_4163_7401;
 ///
 /// Bounds (env-tunable): `RESTACT_PG_PRUNE_INTERVAL_SECS` (default 300); idempotency
 /// keys + SETTLED operations older than `RESTACT_PG_RETENTION_SECS` (default 3600) are
-/// dropped, and an `onDelete` row's read set is cleared once that old (ADR-0159). The event_log's rows are not pruned
+/// dropped (a pending key only once it is also past `idem_live_secs`), and an `onDelete` row's read set is cleared
+/// once that old (ADR-0159). The event_log's rows are not pruned
 /// here: every publish bounds them by bytes and rows (`restact_event_append`). A subscription's claim cursor is
 /// one row that lives as long as the subscription.
-fn spawn_prune_loop(backend: &PgBackend) {
+fn spawn_prune_loop(backend: &PgBackend, idem_live_secs: u64) {
+    let idem_live = idem_live_secs.min(i64::MAX as u64) as i64;
     let interval = Duration::from_secs(env_u64("RESTACT_PG_PRUNE_INTERVAL_SECS", 300).max(1));
     let retention = env_u64("RESTACT_PG_RETENTION_SECS", 3600) as i64;
     let pool = backend.pool();
@@ -601,11 +602,8 @@ fn spawn_prune_loop(backend: &PgBackend) {
                     continue;
                 }
             }
-            prune_tick(&mut conn, crate::store::now_unix() as i64 - retention).await;
-            let _ = sqlx::query("SELECT pg_advisory_unlock($1)")
-                .bind(PRUNE_LEADER_KEY)
-                .execute(&mut *conn)
-                .await;
+            prune_tick(&mut conn, crate::store::now_unix() as i64 - retention, idem_live).await;
+            let _ = sqlx::query("SELECT pg_advisory_unlock($1)").bind(PRUNE_LEADER_KEY).execute(&mut *conn).await;
         }
     });
 }
@@ -613,12 +611,17 @@ fn spawn_prune_loop(backend: &PgBackend) {
 /// One leader prune tick on the held connection: idempotency keys, settled operations and blob pins older than
 /// `cutoff`, and the read set of every `onDelete` row that old. The event log's rows are bounded on every insert,
 /// never here, and the subscription cursors are never pruned: a cursor lives as long as its subscription.
-pub(crate) async fn prune_tick(conn: &mut sqlx::PgConnection, cutoff: i64) {
+/// A pending key a request may still hold (no older than `idem_live`) stays whatever the retention, or a repeat
+/// would run the action again (ADR-0050).
+pub(crate) async fn prune_tick(conn: &mut sqlx::PgConnection, cutoff: i64, idem_live: i64) {
     prune(
         conn,
         "DELETE FROM idempotency WHERE ck = ANY(ARRAY(\
-         SELECT ck FROM idempotency WHERE created_at < $1 LIMIT $2 FOR UPDATE SKIP LOCKED))",
+         SELECT ck FROM idempotency WHERE created_at < $1 \
+         AND (state <> 'pending' OR extract(epoch FROM now())::bigint - created_at > $3) \
+         LIMIT $2 FOR UPDATE SKIP LOCKED))",
         cutoff,
+        Some(idem_live),
     )
     .await;
     // SKIP LOCKED: `op_create`'s eviction deletes settled rows of the same table, and the two must
@@ -628,6 +631,7 @@ pub(crate) async fn prune_tick(conn: &mut sqlx::PgConnection, cutoff: i64) {
         "DELETE FROM operations WHERE id = ANY(ARRAY(\
          SELECT id FROM operations WHERE done AND created_at < $1 LIMIT $2 FOR UPDATE SKIP LOCKED))",
         cutoff,
+        None,
     )
     .await;
     // The replay guard ages out on its own `retain_until` against the database's now(), so the leader's
@@ -640,6 +644,7 @@ pub(crate) async fn prune_tick(conn: &mut sqlx::PgConnection, cutoff: i64) {
          AND (state = 'accepted' OR COALESCE(lapse_at < now(), true)) \
          AND $1::bigint IS NOT NULL LIMIT $2 FOR UPDATE SKIP LOCKED))",
         cutoff,
+        None,
     )
     .await;
     // The set is needed only until every node has drained its row; a row past the window keeps its place
@@ -650,6 +655,7 @@ pub(crate) async fn prune_tick(conn: &mut sqlx::PgConnection, cutoff: i64) {
         "UPDATE event_log SET pre_delete_read = NULL WHERE seq = ANY(ARRAY(\
          SELECT seq FROM event_log WHERE pre_delete_read IS NOT NULL AND created_at < $1 LIMIT $2 FOR UPDATE SKIP LOCKED))",
         cutoff,
+        None,
     )
     .await;
     // A pin outlives its holder when the node died or the release failed. An expired pin goes, and the blob it kept is
@@ -710,7 +716,11 @@ async fn prune_kill_point(conn: &mut sqlx::PgConnection) -> bool {
     };
     let armed = {
         let mut g = PRUNE_KILL.lock().unwrap_or_else(|e| e.into_inner());
-        if g.as_ref().is_some_and(|(p, _)| *p == pid) { g.take() } else { None }
+        if g.as_ref().is_some_and(|(p, _)| *p == pid) {
+            g.take()
+        } else {
+            None
+        }
     };
     match armed {
         Some((_, kill)) => {
@@ -729,7 +739,7 @@ pub(crate) const PRUNE_BATCH: i64 = 1000;
 /// backlog drains over the following ticks.
 const PRUNE_MAX_BATCHES: usize = 1000;
 
-/// Delete in batches of [`PRUNE_BATCH`] (`$1` cutoff, `$2` batch size) on the leader's held connection
+/// Delete in batches of [`PRUNE_BATCH`] (`$1` cutoff, `$2` batch size, `$3` `extra` if any) on the leader's held connection
 /// until a batch comes up short, the per-tick cap is hit, or one fails; a failure is logged, not
 /// propagated. A short batch can mean rows another statement holds were skipped; the next tick takes them.
 ///
@@ -738,9 +748,13 @@ const PRUNE_MAX_BATCHES: usize = 1000;
 /// Every call site above passes a literal, so taking `&'static str` here satisfies
 /// the bound WITHOUT asserting anything, and keeps a future caller from handing this
 /// helper a runtime-built string without noticing.
-async fn prune(conn: &mut sqlx::PgConnection, sql: &'static str, cutoff: i64) {
+async fn prune(conn: &mut sqlx::PgConnection, sql: &'static str, cutoff: i64, extra: Option<i64>) {
     for _ in 0..PRUNE_MAX_BATCHES {
-        match sqlx::query(sql).bind(cutoff).bind(PRUNE_BATCH).execute(&mut *conn).await {
+        let mut query = sqlx::query(sql).bind(cutoff).bind(PRUNE_BATCH);
+        if let Some(extra) = extra {
+            query = query.bind(extra);
+        }
+        match query.execute(&mut *conn).await {
             Ok(done) if (done.rows_affected() as i64) < PRUNE_BATCH => return,
             Ok(_) => {}
             Err(e) => {
@@ -775,10 +789,9 @@ where
         // timeout fires. The caller's `recv_timeout` below is a slightly-later backstop.
         let r = match tokio::time::timeout(timeout, fut).await {
             Ok(r) => r,
-            Err(_) => Err(io::Error::new(
-                io::ErrorKind::TimedOut,
-                "postgres operation exceeded RESTACT_PG_OP_TIMEOUT_MS",
-            )),
+            Err(_) => {
+                Err(io::Error::new(io::ErrorKind::TimedOut, "postgres operation exceeded RESTACT_PG_OP_TIMEOUT_MS"))
+            }
         };
         let _ = tx.send(r);
     });
@@ -786,10 +799,9 @@ where
     // error) and this only trips if the dedicated runtime itself is wedged.
     match rx.recv_timeout(timeout + Duration::from_secs(1)) {
         Ok(r) => r,
-        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => Err(io::Error::new(
-            io::ErrorKind::TimedOut,
-            "postgres operation timed out (runtime or database wedged)",
-        )),
+        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+            Err(io::Error::new(io::ErrorKind::TimedOut, "postgres operation timed out (runtime or database wedged)"))
+        }
         Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
             Err(io::Error::other("postgres task did not complete (worker panicked)"))
         }
@@ -891,20 +903,8 @@ fn plaintext_optout() -> io::Result<bool> {
 /// statement would hide them. The pin is a startup parameter, so it holds for every pool
 /// and for the isolation worker, and `RESTACT_PG_STATEMENT_TIMEOUT_MS=0` drops only the timeout.
 fn connect_options(url: &str) -> io::Result<PgConnectOptions> {
-    let allow_plaintext = plaintext_optout()?;
-    let mut opts = PgConnectOptions::from_str(url).map_err(to_io)?;
-    if !url.contains("sslmode=") {
-        opts = opts.ssl_mode(if allow_plaintext { PgSslMode::Prefer } else { PgSslMode::Require });
-    }
-    let mode = opts.get_ssl_mode();
-    if matches!(mode, PgSslMode::Disable | PgSslMode::Allow | PgSslMode::Prefer) && !allow_plaintext {
-        return Err(io::Error::other(
-            "RESTACT_DATABASE_URL permits a plaintext/downgradeable TLS connection \
-             (sslmode=disable|allow|prefer); set sslmode=require or verify-full, or set \
-             RESTACT_PG_ALLOW_PLAINTEXT=1 to allow it (loopback/dev only)",
-        ));
-    }
-    if matches!(mode, PgSslMode::Require) {
+    let mut opts = url_options(url)?;
+    if matches!(opts.get_ssl_mode(), PgSslMode::Require) {
         tracing::warn!(
             target: crate::telemetry::facade::TARGET_STORE_PG,
             "warning: postgresql sslmode=require encrypts but does NOT verify the server \
@@ -919,6 +919,29 @@ fn connect_options(url: &str) -> io::Result<PgConnectOptions> {
     Ok(opts)
 }
 
+/// The URL's own rules, without connecting: a worker handed a URL they refuse was spawned wrong.
+pub(crate) fn check_url(url: &str) -> io::Result<()> {
+    url_options(url).map(drop)
+}
+
+/// The options `url` names, refused when they allow a plaintext connection without the opt-out.
+fn url_options(url: &str) -> io::Result<PgConnectOptions> {
+    let allow_plaintext = plaintext_optout()?;
+    let mut opts = PgConnectOptions::from_str(url).map_err(to_io)?;
+    if !url.contains("sslmode=") {
+        opts = opts.ssl_mode(if allow_plaintext { PgSslMode::Prefer } else { PgSslMode::Require });
+    }
+    let mode = opts.get_ssl_mode();
+    if matches!(mode, PgSslMode::Disable | PgSslMode::Allow | PgSslMode::Prefer) && !allow_plaintext {
+        return Err(io::Error::other(
+            "RESTACT_DATABASE_URL permits a plaintext/downgradeable TLS connection \
+             (sslmode=disable|allow|prefer); set sslmode=require or verify-full, or set \
+             RESTACT_PG_ALLOW_PLAINTEXT=1 to allow it (loopback/dev only)",
+        ));
+    }
+    Ok(opts)
+}
+
 // The contract compares the budget's constants, which clippy reads as constant assertions.
 #[cfg(test)]
 #[allow(clippy::assertions_on_constants)]
@@ -926,6 +949,9 @@ mod budget_tests;
 
 #[cfg(test)]
 mod webhook_replay_tests;
+
+#[cfg(test)]
+mod idem_age_tests;
 
 #[cfg(test)]
 mod webhook_account_tests;
@@ -999,7 +1025,11 @@ pub(crate) mod tests {
         let _g = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let _restore = PlaintextEnvRestore::capture();
         std::env::remove_var("RESTACT_PG_ALLOW_PLAINTEXT");
-        for url in ["postgres://u:SENTINEL@h/db?sslmode=disable", "postgres://u:SENTINEL@h:notaport/db", "postgres://u:SENTINEL@h/db?sslmode=bogus"] {
+        for url in [
+            "postgres://u:SENTINEL@h/db?sslmode=disable",
+            "postgres://u:SENTINEL@h:notaport/db",
+            "postgres://u:SENTINEL@h/db?sslmode=bogus",
+        ] {
             let Err(e) = connect_audit(url) else { panic!("{url} was accepted") };
             assert_eq!(e.kind(), io::ErrorKind::InvalidInput, "{url}: {e}");
             assert!(!e.to_string().contains("SENTINEL"), "{e}");
@@ -1134,7 +1164,10 @@ pub(crate) mod tests {
         assert_eq!((d.max_bytes, d.max_rows), (64 * 1024 * 1024, 10_000));
         let b = super::parse_event_log_bounds(Some("1048576"), Some("50"), 64 * 1024).expect("explicit");
         assert_eq!((b.max_bytes, b.max_rows), (1_048_576, 50));
-        assert!(super::parse_event_log_bounds(Some(&E_MIN.to_string()), None, 64 * 1024).is_ok(), "exactly the largest event is allowed");
+        assert!(
+            super::parse_event_log_bounds(Some(&E_MIN.to_string()), None, 64 * 1024).is_ok(),
+            "exactly the largest event is allowed"
+        );
     }
 
     /// restact#669: a zero, empty, signed, fractional or junk value is refused naming its variable, and so is a
@@ -1148,7 +1181,8 @@ pub(crate) mod tests {
             let e = super::parse_event_log_bounds(None, Some(bad), 64 * 1024).expect_err(&format!("cap {bad:?}"));
             assert!(e.contains("RESTACT_PG_EVENT_LOG_CAP"), "{bad:?}: {e}");
         }
-        let e = super::parse_event_log_bounds(Some(&(E_MIN - 1).to_string()), None, 64 * 1024).expect_err("below the largest event");
+        let e = super::parse_event_log_bounds(Some(&(E_MIN - 1).to_string()), None, 64 * 1024)
+            .expect_err("below the largest event");
         assert!(e.contains("RESTACT_PG_EVENT_LOG_MAX_BYTES"), "{e}");
         // The minimum follows the configured data cap.
         assert!(super::parse_event_log_bounds(Some(&E_MIN.to_string()), None, 128 * 1024).is_err());
@@ -1173,7 +1207,11 @@ pub(crate) mod tests {
     #[test]
     fn event_log_bounds_from_env_refuses_a_bad_value() {
         let _g = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        for (var, val) in [("RESTACT_PG_EVENT_LOG_CAP", "0"), ("RESTACT_PG_EVENT_LOG_CAP", "junk"), ("RESTACT_PG_EVENT_LOG_MAX_BYTES", "1000")] {
+        for (var, val) in [
+            ("RESTACT_PG_EVENT_LOG_CAP", "0"),
+            ("RESTACT_PG_EVENT_LOG_CAP", "junk"),
+            ("RESTACT_PG_EVENT_LOG_MAX_BYTES", "1000"),
+        ] {
             let saved = std::env::var_os(var);
             std::env::set_var(var, val);
             let r = super::event_log_bounds_from_env();
@@ -1190,11 +1228,7 @@ pub(crate) mod tests {
     /// forever — `run_blocking` returns `TimedOut`. DB-free.
     #[test]
     fn run_blocking_times_out_on_a_wedged_future() {
-        let rt = tokio::runtime::Builder::new_multi_thread()
-            .worker_threads(1)
-            .enable_all()
-            .build()
-            .expect("runtime");
+        let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(1).enable_all().build().expect("runtime");
         let handle = rt.handle().clone();
         let r: io::Result<()> = run_blocking(&handle, Duration::from_millis(50), async {
             std::future::pending::<()>().await;

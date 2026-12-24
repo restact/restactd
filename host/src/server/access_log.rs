@@ -101,6 +101,6 @@ fn access_log_invocations_enabled() -> bool {
 /// `:verb` suffix (formatted here, once), no new field.
 pub(crate) fn log_invocation_access(method: &str, route: &str, subject: &str, status: StatusCode) {
     if access_log_invocations_enabled() {
-        access_log(method, &format!("/v1/{route}"), subject, status);
+        access_log(method, &format!("/act/{route}"), subject, status);
     }
 }

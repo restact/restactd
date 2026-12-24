@@ -2,16 +2,16 @@
 # seed-template.sh — an ANNOTATED SKELETON for seeding a REST:ACT application over plain HTTP.
 # Adapted from a real seed script; all app-specific names are placeholders. COPY this into
 # your app, then fill in the object model, the verb list, and the property ACLs. Nothing here
-# is host code — it is all the documented REST:ACT surface: POST /v1/modules (deploy verbs),
-# PUT /v1/<obj> (the data plane / nouns), PUT /v1/<obj>:<verb>/props (declared property ACLs),
+# is host code — it is all the documented REST:ACT surface: POST /act/modules (deploy verbs),
+# PUT /act/<obj> (the data plane / nouns), PUT /act/<obj>:<verb>/props (declared property ACLs),
 # and minted HS256 bearer tokens.
 #
 # It is shellcheck-clean and `bash -n`-valid, but it is a TEMPLATE — the deploy calls reference
 # verb source files ($VERBS/*.js) you must supply. Run preflight.sh first (see below).
 set -euo pipefail
 
-B="${APP_BASE:-http://127.0.0.1:8080}"          # host base URL (no trailing /v1)
-SECRET="${RESTACT_JWT_SECRET:-replace-with-at-least-32-random-bytes}"  # MUST match the host's RESTACT_JWT_SECRET
+B="${APP_BASE:-http://127.0.0.1:8080}"          # host base URL (no trailing /act)
+SECRET="${RESTACT_JWT_SECRET:?set it to the secret the host runs with}"  # MUST match the host's RESTACT_JWT_SECRET
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 VERBS="$ROOT/verbs"                             # directory of your *.js / *.py / *.wasm verbs
 LIB="$VERBS/_lib.js"                            # shared JS helpers, concatenated ahead of each verb
@@ -48,21 +48,21 @@ put_obj() {
 	tok="$1"; path="$2"; json="$3"
 	code="$(curl -s -o /dev/null -w '%{http_code}' -X PUT \
 		-H 'Content-Type: application/json' -H "Authorization: Bearer $tok" \
-		--data-binary "$json" "$B/v1/$path")"
+		--data-binary "$json" "$B/act/$path")"
 	case "$code" in
 	200 | 201 | 204) : ;;
-	*) printf '    WARN PUT /v1/%s -> %s\n' "$path" "$code" >&2 ;;
+	*) printf '    WARN PUT /act/%s -> %s\n' "$path" "$code" >&2 ;;
 	esac
 }
 
 # enc_route <route> — URL-encode { } so curl does not glob-expand {id}.
 enc_route() { r="$1"; r="${r//\{/%7B}"; r="${r//\}/%7D}"; printf '%s' "$r"; }
 
-# VERBS ARE BORN PRIVATE (ADR-0108, feature `verb-private-default`): a verb POSTed to /v1/modules gets
+# VERBS ARE BORN PRIVATE (ADR-0108, feature `verb-private-default`): a verb POSTed to /act/modules gets
 # read/execute/write = owner (here: $ADMIN). On an auth host every other user then gets 403. So each
 # deploy below states its choice in extra-query: `exec=public` for a verb the app's users must call
 # (sets execute only; read and write stay owner), no `exec` for an admin-only verb. Finer grants:
-# PUT /v1/<route>/policy. An owner re-deploy keeps the policy, so a re-seed does not reset it.
+# PUT /act/<route>/policy. An owner re-deploy keeps the policy, so a re-seed does not reset it.
 # deploy_js <route> <kind> <base> [extra-query] — source = _lib.js + verbs/<base>.js.
 deploy_js() {
 	route="$1"; kind="$2"; base="$3"; extra="${4:-}"
@@ -72,7 +72,7 @@ deploy_js() {
 	body="$(cat "$LIB" "$VERBS/${base}.js")"     # LIB FIRST — the concat "module system"
 	code="$(curl -s -o /dev/null -w '%{http_code}' -X POST \
 		-H 'Content-Type: text/javascript' -H "Authorization: Bearer $ADMIN" \
-		--data-binary "$body" "$B/v1/modules?${q}")"
+		--data-binary "$body" "$B/act/modules?${q}")"
 	printf '    %-28s %-8s -> %s\n' "$route" "$kind" "$code"
 	case "$code" in 200 | 201) : ;; *) printf 'deploy %s failed (%s)\n' "$route" "$code" >&2; return 1 ;; esac
 }
@@ -85,7 +85,7 @@ deploy_py() {
 	[ -n "$extra" ] && q="${q}&${extra}"
 	code="$(curl -s -o /dev/null -w '%{http_code}' -X POST \
 		-H 'Content-Type: text/x-python' -H "Authorization: Bearer $ADMIN" \
-		--data-binary "@$VERBS/${base}.py" "$B/v1/modules?${q}")"
+		--data-binary "@$VERBS/${base}.py" "$B/act/modules?${q}")"
 	printf '    %-28s %-8s -> %s (python)\n' "$route" "$kind" "$code"
 	case "$code" in 200 | 201) : ;; *) printf 'deploy %s failed (%s)\n' "$route" "$code" >&2; return 1 ;; esac
 }
@@ -98,7 +98,7 @@ deploy_wasm() {
 	[ -n "$extra" ] && q="${q}&${extra}"
 	code="$(curl -s -o /dev/null -w '%{http_code}' -X POST \
 		-H 'Content-Type: application/wasm' -H "Authorization: Bearer $ADMIN" \
-		--data-binary "@$file" "$B/v1/modules?${q}")"
+		--data-binary "@$file" "$B/act/modules?${q}")"
 	printf '    %-28s %-8s -> %s (wasm)\n' "$route" "$kind" "$code"
 	case "$code" in 200 | 201) : ;; *) printf 'deploy %s failed (%s)\n' "$route" "$code" >&2; return 1 ;; esac
 }
@@ -108,7 +108,7 @@ set_props() {
 	route="$1"; props="$2"
 	code="$(curl -s -o /dev/null -w '%{http_code}' -X PUT \
 		-H 'Content-Type: application/json' -H "Authorization: Bearer $ADMIN" \
-		--data-binary "$props" "$B/v1/$route/props")"
+		--data-binary "$props" "$B/act/$route/props")"
 	printf '    props %-24s -> %s\n' "$route" "$code"
 }
 
@@ -125,7 +125,7 @@ put_obj "$ADMIN" app/widget/1001 '{"name":"first widget"}'
 # ============================================================================================
 # 2. BIND VERBS (generic base on the collection is inherited; specific overrides by depth)
 # ============================================================================================
-printf '==> deploying verbs (POST /v1/modules)\n'
+printf '==> deploying verbs (POST /act/modules)\n'
 # Each line states its ADR-0108 choice: exec=public = every user of the app may call it.
 deploy_js  'app:view'            function view                     'exec=public'  # generic: every object under app
 deploy_js  'app/widget:view'     function view-widget             'exec=public'  # override for widgets
@@ -156,6 +156,6 @@ put_obj "$ADMIN" app/widget/1001 '{"$policy":{"write":["owner","group:builders"]
 # ============================================================================================
 printf '==> (re)registering schedules/subscriptions\n'
 # Delete this principal's existing registrations by id so a re-seed does not duplicate them,
-# then POST /v1/schedules and /v1/subscriptions. (Enumerate ids via GET /v1/schedules etc.)
+# then POST /act/schedules and /act/subscriptions. (Enumerate ids via GET /act/schedules etc.)
 
 printf '==> done.\n'
