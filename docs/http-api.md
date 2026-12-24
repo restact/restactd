@@ -378,8 +378,9 @@ curl localhost:8080/act/users/alice/avatar            # -> the PNG bytes (image/
   them, keyed on the bearer token; the `ETag` makes staleness harmless and the `304`
   refreshes both headers).
   Internally the bytes live in the dedup'd blob store and the object keeps a tiny
-  `$blob`/`$blob-type`/`$blob-size` reference, so the per-object size cap bounds the reference, not the
-  media.
+  `$blob`/`$blob-type`/`$blob-size` reference, so the per-object caps count the reference, not the
+  media. A binary write that would take the object's properties and the reference together over a cap is refused
+  `413` `object-too-large`, and its bytes are not stored.
 - A binary value sits beside the object's JSON properties. A binary `PUT` replaces the binary value and
   leaves the properties as they are, and a JSON `PUT` merges properties and leaves the binary value in
   place. A verb still reads the properties with `get` and `get-at`.
@@ -423,7 +424,7 @@ curl localhost:8080/act/users/alice/avatar            # -> the PNG bytes (image/
   - The media type must be a single ASCII type with no control character, else `invalid-input`; an empty one
     stores `application/octet-stream`. A JSON media type (`application/json`, `text/json`, any `+json` type) is refused
     `invalid-input` too, because a client `PUT` with that type writes properties, so no client could overwrite the stored value.
-  - A value over `RESTACT_MAX_BLOB_BYTES` is refused `object-too-large`, and one that would take the
+  - A value over `RESTACT_MAX_BLOB_BYTES`, or a write that would take the object over a per-object cap, is refused `object-too-large`, and one that would take the
     row's `$owner` (not the principal the verb runs as) past `RESTACT_QUOTA_STORAGE_BYTES` is refused `quota`.
   - A path that is empty or in the reserved `@` namespace, or a write the policy refuses, is `forbidden`.
   - A path on the secrets mount, or one containing U+0000, is `invalid-input`. A write that creates

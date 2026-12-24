@@ -277,7 +277,7 @@ An object path a verb names is never percent-decoded, so `%2e%2e` there is an or
   Each is authorized as a binary `PUT` of that object by the principal the verb runs as would be.
   The SDK exposes them as `object::set_bytes` and `object::set_bytes_at`.
   As with `set-at`, `set-bytes-at` writes only where that principal could have written directly. A JSON media type or a malformed one
-  fails `invalid-input`, a value over the size cap `object-too-large`, a write over the storage quota
+  fails `invalid-input`, a value over the size cap, or a write that would take the object over a per-object cap, `object-too-large`, a write over the storage quota
   `quota`, and a refused write `forbidden`; a `function` verb gets `forbidden-side-effect`. The
   object's properties are left as they are. `set-bytes` commits with the verb's own writes, and
   `set-bytes-at` commits as `set-at` does. A later `get-bytes` in the same invocation sees the staged
