@@ -173,7 +173,7 @@ First public release candidate of restactd, v0.1.0-rc.1: the reference host for 
 - A script verb that throws the host-error tag without the `U+0001` that ends the code is answered `422` `script-error`. The text after the tag used to be read as the code.
 - In a JavaScript HTTP verb, a global `handle` that is not a function counts as not defined, and the host calls `invoke`. The call used to be refused `invalid-input`.
 - `restact mcp`'s `put_object`, `delete_object` and `put_blob` add a note to their success result when a `2xx` answer has a body that is not JSON, naming its content type: an accessor verb of the object or something in between, such as a proxy, may have answered.
-- JavaScript verbs have the standard `Atomics` object. `Atomics.wait` throws a `TypeError`, because a call cannot block, and a write to an immutable `ArrayBuffer` is refused. A verb gets it when it is next deployed.
+- JavaScript verbs have the standard `Atomics` object. `Atomics.wait` throws a `TypeError`, because a call cannot block, and there is no `Atomics.waitAsync`. A verb gets it when it is next deployed.
 - A JavaScript `handle` that returns an object with its own symbol key is refused `500` `invalid-verb-response`.
 - `OPTIONS` and a `405` on a function's path or a plain object's path list `HEAD` in `Allow` beside `GET`. The paths already served it.
 - A `HEAD` answered `204` or `304` no longer carries `Content-Length: 0`.

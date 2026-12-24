@@ -85,6 +85,9 @@ fn wait_refuses_to_block_and_notify_wakes_nobody() {
         throws('wait on an unshared buffer', TypeError, function () { return Atomics.wait(new Int32Array(2), 0, 0, 0); });
         throws('wait on a type that cannot wait', TypeError, function () { return Atomics.wait(new Int16Array(new SharedArrayBuffer(8)), 0, 0, 0); });
         throws('wait out of range', RangeError, function () { return Atomics.wait(s, 2, 0, 0); });
+        var order = [], arg = function (n) { return { valueOf: function () { order.push(n); return 0; } }; };
+        throws('wait with converted arguments', TypeError, function () { return Atomics.wait(s, arg('index'), arg('value'), arg('timeout')); });
+        eq('wait converts before it refuses', order.join(), 'index,value,timeout');
         eq('notify', Atomics.notify(s, 0), 0);
         eq('notify with a count', Atomics.notify(s, 0, 1), 0);
         eq('notify on an unshared buffer', Atomics.notify(new Int32Array(2), 0), 0);
@@ -106,6 +109,14 @@ fn no_operation_writes_to_an_immutable_buffer() {
             throws(n + 'compareExchange', TypeError, function () { return Atomics.compareExchange(a, 0, t[1](7), t[1](1)); });
             eq(n + 'load', Atomics.load(a, 0), t[1](7));
         });
+        // The refusal comes before the index and the value are converted or the range is checked.
+        var a = new Int32Array(new Int32Array(2).buffer.transferToImmutable()), ran = 0;
+        var arg = { valueOf: function () { ran++; return 99; } };
+        ['add', 'and', 'or', 'sub', 'xor', 'exchange', 'store', 'compareExchange'].forEach(function (op) {
+            throws(op + ', out of range', TypeError, function () { return Atomics[op](a, arg, arg, arg); });
+        });
+        eq('conversions run', ran, 0);
+        eq('notify', Atomics.notify(a, 0), 0);
         "#,
     );
 }
@@ -142,14 +153,20 @@ fn a_conversion_that_shrinks_or_detaches_the_buffer_is_refused() {
             index: function (a, v) { return Atomics.load(a, { valueOf: function () { v.valueOf(); return 100; } }); },
             count: function (a, v) { return Atomics.notify(a, 100, v); }
         };
-        for (var e in ends) for (var c in calls) {
-            var buf = new ArrayBuffer(4096, { maxByteLength: 8192 }), a = new Int32Array(buf), ran = false;
+        for (var e in ends) for (var c in calls) for (var fixed = 0; fixed < 2; fixed++) {
+            var buf = new ArrayBuffer(4096, { maxByteLength: 8192 }), ran = false;
+            var a = fixed ? new Int32Array(buf, 0, 1024) : new Int32Array(buf);
             try {
                 var got = calls[c](a, { valueOf: function () { if (!ran) { ran = true; ends[e](buf); } return 1; } });
-                bad.push(c + ' ' + e + ': returned ' + show(got));
+                // notify reads no memory of an unshared buffer, so it may also answer that it woke nobody.
+                if (c !== 'count' || got !== 0) bad.push(c + ' ' + e + ': returned ' + show(got));
             } catch (x) { if (!(x instanceof RangeError || x instanceof TypeError)) bad.push(c + ' ' + e + ': threw ' + x); }
             eq(c + ' ' + e + ' ran the conversion', ran, true);
         }
+        var grown = new ArrayBuffer(8, { maxByteLength: 1 << 20 }), g = new Int32Array(grown);
+        eq('add while the buffer grows', Atomics.add(g, 1, { valueOf: function () { grown.resize(1 << 20); return 5; } }), 0);
+        eq('the grown buffer has the sum', g[1], 5);
+        eq('the grown length', g.length, 1 << 18);
         "#,
     );
 }
