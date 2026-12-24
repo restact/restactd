@@ -374,6 +374,7 @@ pub async fn deploy_impl(
         VerbKind::Function => "function",
         VerbKind::Action => "action",
     };
+    let mut result_kind = args.kind;
 
     // A create asks the host for create-only whenever it can (D10); `sent_create_only` is
     // whether the `POST` carries `If-None-Match: *`.
@@ -475,7 +476,18 @@ pub async fn deploy_impl(
     }
 
     match invocation {
-        Invocation::Ok { body, warnings: host_warnings, .. } => {
+        Invocation::Ok { status, body, warnings: host_warnings, .. } => {
+            let (mut created, mut runs_as_owner, mut llm_granted) = (created, runs_as_owner, llm_granted);
+            // A code write answers 201 when it defined the caller's own verb over an inherited one,
+            // which keeps the inherited kind, runs as its caller and holds no `llm` (ADR-0215).
+            if !via_post && status == 201 {
+                (created, runs_as_owner, llm_granted) = (true, false, false);
+                result_kind = match body.get("kind").and_then(Value::as_str) {
+                    Some("function") => VerbKind::Function,
+                    Some("action") => VerbKind::Action,
+                    _ => args.kind,
+                };
+            }
             let mut warnings = Vec::new();
             if runs_as_owner && llm_granted {
                 warnings.push(D12_WARNING.to_string());
@@ -500,7 +512,7 @@ pub async fn deploy_impl(
                 },
             };
             let result = deploy_success_result(
-                (&route, args.kind),
+                (&route, result_kind),
                 tool_name.as_deref(),
                 body,
                 created,

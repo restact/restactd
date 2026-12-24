@@ -1564,7 +1564,10 @@ both. The bridge maps `object_data` to the host's `object`.
 **Two paths, told apart by discovery.**
 1. New route: `POST /act/modules` with exactly the given parameters; `created: true`. Nothing is
    read first.
-2. Existing route, no declaration named: a bare `PUT :code`; `created: false`; policy and
+2. Existing route, no declaration named: a bare `PUT :code`; `created: false`, or `true` when the host answers
+   `201` (the route was only inherited, so the call defined the caller's own verb over it). The call advice then
+   follows the `kind` in the host's answer, and no `llm` warning applies: such a definition runs as its caller
+   and holds no `llm`. A `204` leaves policy and
    declarations untouched. `language` defaults to the verb's own `sourceMediaType` from discovery
    (`text/javascript` only when none is recorded); a create defaults to `text/javascript`. The
    schema carries no `language` default, so an explicit choice is detectable.
