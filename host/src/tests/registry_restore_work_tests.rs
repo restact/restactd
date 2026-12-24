@@ -32,7 +32,7 @@ fn record(route: &str, sha: &str) -> DeploymentRecord {
         declarations_written_by: None,
         props_written_by: None,
         route: route.to_string(),
-        kind: "action".to_string(),
+        kind: crate::wasm_exec::VerbKind::Action,
         sha256: sha.to_string(),
         fuel: 1,
         memory_bytes: 2,

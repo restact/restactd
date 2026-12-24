@@ -521,9 +521,8 @@ fn plan_verb(
     let (media, cap) = module_media(file)?;
 
     let kind = match f.str("kind")? {
-        None | Some("action") => VerbKind::Action,
-        Some("function") => VerbKind::Function,
-        Some(_) => return Err("'kind' must be 'function' or 'action'".into()),
+        None => VerbKind::Action,
+        Some(token) => VerbKind::parse(token).ok_or("'kind' must be 'function' or 'action'")?,
     };
     let mut policy = Policy::default_for("anonymous");
     if let Some(token) = f.str("exec")? {
@@ -797,7 +796,7 @@ impl SeedVerb {
         let mut calls: Vec<String> = o.allowed_calls.iter().cloned().collect();
         calls.sort();
         code && http.is_none()
-            && *kind == o.kind.as_str()
+            && *kind == o.kind
             && (*fuel, *memory_bytes, *wall_clock_ms) == (o.limits.fuel, o.limits.memory_bytes, o.limits.wall_clock_ms)
             && *allowed_calls == calls
             && *source_media_type == o.source_media_type

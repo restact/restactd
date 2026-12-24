@@ -149,6 +149,7 @@ First public release candidate of restactd, v0.1.0-rc.1: the reference host for 
 
 ### Fixed
 
+- A stored verb record whose `kind` is neither `function` nor `action`, which only a store edited outside the server can hold, is refused like any other malformed record instead of being read as an action. The error names the `restact.guest.wasm` log line that identifies the record. For embedders, `VerbKind::parse` replaces `VerbKind::from_str` and `From<&str>`.
 - A mediated call through a connector that stores a member the host needs and the caller may not read is refused `422` `egress-connector-invalid`, and an `llm` call whose budget stores one that the budget's owner may not read is refused `422` `budget-unconfigured` before anything is reserved. The answer does not name the member; the host's log does.
 - The same refusal now covers a value the connector or the budget does not store itself. When the nearest inherited value, or the declared default, is one the reader may not read, the call is refused instead of going on with a farther value, the default or none. An ordinary `GET` is unchanged.
 - When a store read that a `readers:` matcher needs fails and no other matcher admits the caller, the request is answered `503` `unavailable` with `Retry-After`. It used to be answered `401` or `403`, as if the caller had no right. Listings still leave the verb out.
@@ -208,6 +209,7 @@ First public release candidate of restactd, v0.1.0-rc.1: the reference host for 
 - `restact mcp` resolves a relative `Location` against the URL of the request that returned it, so its `get_object` hint names the right object under a path prefix.
 - `restact` and `restact mcp` name the target of a redirect they refuse without its userinfo, query or fragment. They used to print the `Location` as sent, signed query strings and passwords included.
 - `restact mcp` and the `restact` client library read a `Location` that holds non-ASCII characters sent as raw UTF-8, as the command line does. They used to report the header as missing.
+- `restact mcp` and `restact deploy` take exactly `application/json` on a JavaScript or Python verb for the default type. The bridge's `deploy_verb` used to send it back as declared on a redeploy with options, so a component that later replaced the script kept answering as JSON, and `restact deploy` warned that `--produces` would be cleared. A script that did declare `application/json` answers the same after such a redeploy, but the type is no longer stored as declared, so a component that later replaces the script, or overrides it at a child path, does not inherit it. A `.wasm` file over such a script still gets the warning.
 - The resource URIs of `restact mcp` are percent-encoded, so a listed object whose name holds a space, `%`, `?`, `#` or a non-ASCII character reads back.
 - When discovery fails at startup, `restact mcp` logs why (a redirect, an HTTP status or an invalid document) and says `unreachable` only for a connection failure or a timeout. A discovery redirect's `Location` is shown without userinfo, query or fragment, in the log and in every error.
 

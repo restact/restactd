@@ -172,6 +172,15 @@ fn verify_store_root_rejects_each_corruption() {
                 fs::write(p, v.to_string()).unwrap();
             }),
         ),
+        (
+            "a deployment whose kind is neither function nor action",
+            Box::new(|s| {
+                let p = s.join("deployments.json");
+                let mut v: serde_json::Value = serde_json::from_slice(&fs::read(&p).unwrap()).unwrap();
+                v[0]["kind"] = serde_json::json!("actoin");
+                fs::write(p, v.to_string()).unwrap();
+            }),
+        ),
         ("objects.log that is not a log", Box::new(|s| fs::write(s.join("objects.log"), "nope").unwrap())),
         (
             "a state file that is not JSON",

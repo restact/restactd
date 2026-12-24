@@ -955,7 +955,10 @@ impl WasmtimeExecutor {
         let (object_path, verb) = split_route(&rec.route);
         // #1092: a hook-named FUNCTION can only come from before the deploy-time kind rule. Load it
         // (discovery publishes it as an ordinary verb) but say it should be redeployed.
-        if is_hook_name(verb) && rec.kind == "function" && self.ctx.registry.warn_first(format!("{warn_key}|hook-fn")) {
+        if is_hook_name(verb)
+            && rec.kind == VerbKind::Function
+            && self.ctx.registry.warn_first(format!("{warn_key}|hook-fn"))
+        {
             tracing::warn!(
                 target: crate::telemetry::facade::TARGET_WASM,
                 "warning: '{route_esc}' is a lifecycle hook name deployed as a function; it must be redeployed as an action"
@@ -1073,7 +1076,7 @@ impl WasmtimeExecutor {
         let allowed_calls: HashSet<String> = rec.allowed_calls.iter().cloned().collect();
         // Kinds are read, never recomputed, so every node and backend enforce the recorded ones; an
         // undeclared name is ignored and a function loads none (ADR-0043).
-        let action_calls: HashSet<String> = if rec.kind == "action" {
+        let action_calls: HashSet<String> = if rec.kind == VerbKind::Action {
             rec.action_calls.iter().filter(|c| allowed_calls.contains(*c)).cloned().collect()
         } else {
             HashSet::new()
@@ -1088,10 +1091,9 @@ impl WasmtimeExecutor {
         let held = held_grants(rec);
         let granted_compose = rec.granted_compose && declares_compose(&imports);
         let granted_data = rec.granted_data && declares_data(&imports);
-        let granted_event =
-            effective_event_grant(VerbKind::from_str(&rec.kind), rec.granted_event && declares_event(&imports));
+        let granted_event = effective_event_grant(rec.kind, rec.granted_event && declares_event(&imports));
         // The record holds the declared grant; `llm` is also never effective for a function (ADR-0095 D4).
-        let granted_llm = effective_llm_grant(VerbKind::from_str(&rec.kind), &imports, rec.granted_llm);
+        let granted_llm = effective_llm_grant(rec.kind, &imports, rec.granted_llm);
         // ADR-0111 F5: `$`-prefixed names are host-reserved; the management API
         // refuses new declarations of them, and a legacy stored one is dropped
         // here (inert) so it can never govern a data-plane write.
@@ -1118,7 +1120,7 @@ impl WasmtimeExecutor {
             verb,
             DeployedVerb {
                 sha256: rec.sha256.clone(),
-                kind: VerbKind::from_str(&rec.kind),
+                kind: rec.kind,
                 limits,
                 imports,
                 allowed_calls,

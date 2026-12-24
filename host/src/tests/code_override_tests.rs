@@ -1242,7 +1242,7 @@ async fn an_override_of_a_fully_flagged_definition_stores_no_authority() {
         kept_http.verify = None;
         let want = DeploymentRecord {
             route: route.clone(),
-            kind: "action".into(),
+            kind: crate::wasm_exec::VerbKind::Action,
             sha256: crate::store::sha256_hex(&bytes),
             fuel: 1_000,
             memory_bytes: 1 << 20,

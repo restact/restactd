@@ -23,6 +23,7 @@ their target URL to the same port). The shared helper is [`lib/test-host.sh`](li
   `/proc/net/tcp{,6}` (lsof cannot see a non-dumpable listener, and a machine may have no `ss`), and the
   lock's `/proc/locks` key comes from `findmnt`, else a flock probe beside the lock file.
   `test_host_lock_held PID LOCK [ROWS]` takes a rows file for synthetic `/proc/locks` input in a suite.
+  Read `/proc/locks` through `test_host_lock_rows`: one read can miss a held lock while others are released.
   `scripts/ci/lanes.sh` runs each entry in its own process group and, when the entry ends, kills
   any `restactd` left in that group.
 - `test_host_preflight` exits **2** at once, naming the holder, when the port is held by something
