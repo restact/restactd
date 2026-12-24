@@ -1291,14 +1291,22 @@ impl ProcessExecutor {
     }
 
     /// Replaces the `pending` marks a worker named before it stored them, for a run with no usable reply to list them
-    /// (ADR-0158 D11). Called once the worker is gone. On PostgreSQL a statement it had already sent can still commit
-    /// after this, and its mark then stays. The first fault ends it, since each further name could wait as long on a
-    /// store that is failing.
+    /// (ADR-0158 D11). Called once the worker is gone; residual risk 4 there lists what can still leave a mark. The first
+    /// fault ends it, since each further name could wait as long again.
     fn replace_named_marks(&self, exchange: &crate::frames::ExchangeDeadline) {
-        for path in exchange.take_marks() {
-            if !self.inner.replace_pending_replay_floor(&path) {
-                break;
+        let mut names = exchange.take_marks().into_iter();
+        while let Some(path) = names.next() {
+            if self.inner.replace_pending_replay_floor(&path) {
+                continue;
             }
+            let left = names.len();
+            if left > 0 {
+                tracing::warn!(
+                    target: crate::telemetry::facade::TARGET_EVENTS,
+                    "warning: left {left} more objects a lost worker named without replacing their replay-floor marks"
+                );
+            }
+            return;
         }
     }
 

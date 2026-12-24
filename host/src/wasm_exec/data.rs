@@ -4808,7 +4808,8 @@ impl ExecCtx {
         }
         let mut t = crate::store::Attrs::new();
         // A worker's bus cannot read the counter, so its tombstone is `pending` and the parent dates it
-        // after the run (ADR-0158 D11); one the worker neither reports nor names in a `mark` frame stays `pending`, which withholds all.
+        // after the run (ADR-0158 D11); one the worker neither reports nor names in a `mark` frame stays
+        // `pending`, which withholds all.
         self.stamp_prop_replay_floor(object_path, &mut t)?;
         if t.is_empty() {
             return Err(InvokeError::Unavailable("the event sequence could not be read".to_string()));
