@@ -288,11 +288,11 @@ fn query_wall_deadline_outranks_the_caps() {
     }
 }
 
-/// A property-ordered query and a descending first page are one whole-prefix scan inside a single
-/// store call, so the per-batch check never runs in it: the store itself must stop at the deadline.
-/// The deadline passes inside the store call, before its first read (a hook on the call); the
-/// store must read nothing and the call ends `DeadlinePassed`, not `Unavailable`. Mem here; the
-/// filesystem store's mid-scan stop is the FIFO cells below. PostgreSQL ignores the field.
+/// A property-ordered query passes over the whole prefix inside one store call, so the store itself must stop
+/// at the deadline. A descending path page reads no record for its keys, so the check before its first load
+/// stops it. The deadline passes inside the key call, before its first read (a hook on the call): no record is
+/// read and the call ends `DeadlinePassed`, not `Unavailable`. Mem here; the filesystem store's mid-scan stop is
+/// the FIFO cells below.
 #[test]
 fn query_wall_whole_prefix_scan_stops_at_the_deadline() {
     for (what, order_by, descending) in [("descending", None, true), ("order_by", Some("v"), false)] {

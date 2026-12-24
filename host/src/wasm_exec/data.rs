@@ -123,7 +123,7 @@ impl WasmtimeExecutor {
     }
 
     /// Ordered, prefix-scoped, ACL-filtered object query (the Collections query
-    /// conventions; backs `GET /act` and the native `query` capability). Delegates to
+    /// conventions; backs the native `query` capability). Delegates to
     /// the [`ExecCtx::query_objects`] core on the listing plane; the token is sealed
     /// (ADR-0071 amendment A1).
     #[allow(clippy::too_many_arguments)]
@@ -1403,14 +1403,12 @@ impl ExecCtx {
     }
 
     /// Ordered, prefix-scoped, ACL-filtered object query — the security layer over
-    /// [`Store::query`](crate::store::Store::query). Fetch candidate rows in order,
-    /// drop the unaddressable / unreadable, apply the optional equality predicate on
-    /// READABLE attrs (a denied property never matches — no info leak), and OVER-FETCH
-    /// batches until the page (`limit`) fills or the store is exhausted (so ACL drops
-    /// after the store's `LIMIT` never silently truncate a page). Returns each object's
-    /// FULL readable map (callers project `readMask`) + the next cursor (`None` when
-    /// exhausted). Backs both `GET /act` (`object_list.rs`) and the native `query`
-    /// capability (ADR-0052).
+    /// [`Store::page_keys`](crate::store::Store::page_keys) and
+    /// [`Store::load_rows`](crate::store::Store::load_rows). Rows are examined in order, the unaddressable and
+    /// unreadable ones are dropped, the optional equality predicate applies to READABLE attrs (a denied
+    /// property never matches — no info leak), and loads go on until the page fills or the store is exhausted.
+    /// Returns each object's FULL readable map + the next cursor (`None` when exhausted). Backs the native
+    /// `query` capability (ADR-0052); `GET /act` is [`list_page`](Self::list_page).
     ///
     /// The continuation is a SEALED token (ADR-0071 amendment A1): `token` in, token out, bound
     /// to `plane`, the query and the caller; a token not issued for exactly this is
@@ -1558,9 +1556,9 @@ impl ExecCtx {
     ///
     /// `deadline` is the calling frame's wall limit: a host call is not interrupted by the epoch, so it is
     /// checked before every store batch and every row, and past it the call fails with
-    /// [`PageTokenError::DeadlinePassed`], never a short page. The store scan checks it too (Mem and Fs
-    /// before each row read), so the overrun is one store read plus one row's memoised ancestor walk (path
-    /// depth); on PostgreSQL, which ignores it inside a batch, one LIMIT-bounded round trip.
+    /// [`PageTokenError::DeadlinePassed`], never a short page. The store checks it too (Mem and Fs before each
+    /// row read, PostgreSQL between load statements), so the overrun is one store read, on PostgreSQL one
+    /// statement, plus one row's memoised ancestor walk (path depth).
     #[allow(clippy::too_many_arguments)]
     fn query_objects_bounded(
         &self,
@@ -1982,7 +1980,7 @@ impl ExecCtx {
             return Ok(Some(Cursor::with_rank(value, key.path, rank)));
         }
         // Only a string is cut. Descending, the place before all of them is the least string past them.
-        let bound = if identity.descending { prefix_successor(&key.value) } else { Some(key.value) };
+        let bound = if identity.descending { crate::store::prefix_upper_bound(&key.value) } else { Some(key.value) };
         Ok(bound.map(|value| Cursor::with_rank(value, "", 1)))
     }
 
@@ -5919,18 +5917,6 @@ impl Default for ReadLimits {
 fn page_weight(row: &crate::store::QueryObject) -> usize {
     let order = if row.order_rank == 1 { row.order_value.len() } else { 0 };
     crate::store::row_parsed_size(&row.readable).saturating_add(row.path.len()).saturating_add(order)
-}
-
-/// The least string past every string that starts with `prefix`; `None` when every character is the last one.
-fn prefix_successor(prefix: &str) -> Option<String> {
-    let mut chars: Vec<char> = prefix.chars().collect();
-    while let Some(c) = chars.pop() {
-        if let Some(next) = (u32::from(c) + 1..=u32::from(char::MAX)).find_map(char::from_u32) {
-            chars.push(next);
-            return Some(chars.into_iter().collect());
-        }
-    }
-    None
 }
 
 /// One row of a page, and how many members the caller reads on its object.

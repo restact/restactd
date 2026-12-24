@@ -333,6 +333,120 @@ fn a_placed_page_passes_over_no_row() {
     }
 }
 
+/// Several rows leave the window in turn: the page still ends before the first of them in the order.
+#[test]
+fn a_placed_page_ends_before_the_first_row_it_dropped() {
+    for b in backends() {
+        let exec = executor(b.store.clone());
+        let big = "x".repeat(40 * KIB);
+        let (plain, placed) = (root('q'), root('p'));
+        declare_column(&exec, &plain, "k", Subject::Public);
+        declare_column(&exec, &placed, "k", Subject::Owner);
+        let l = limits(30 * KIB, 1 << 30, 64 * KIB);
+        for r in [&plain, &placed] {
+            let rows = [("1", ""), ("5", ""), ("7", &big), ("3", &big), ("6", "")];
+            for (i, (k, filler)) in rows.into_iter().enumerate() {
+                put(&exec, &format!("{r}/r{i:02}"), "bob", &[("k", k), ("filler", filler)]);
+            }
+            let ask = Ask { order: Some("k"), ..ASK };
+            let got: Vec<Vec<String>> = walk(&exec, r, ask, &l).into_iter().map(|p| p.0).collect();
+            assert_eq!(got, [vec!["/r00"], vec!["/r03"], vec!["/r01", "/r04"], vec!["/r02"]], "{}", b.name);
+        }
+    }
+}
+
+/// Rows a page does not return, hidden ones and those of earlier pages, take no room in it.
+#[test]
+fn a_placed_page_end_does_not_move_with_rows_it_does_not_return() {
+    for b in backends() {
+        let exec = executor(b.store.clone());
+        let (alone, among) = (root('a'), root('m'));
+        for r in [&alone, &among] {
+            declare_column(&exec, r, "k", Subject::Owner);
+            seed_rows(&exec, r, "bob", 12, 10 * KIB);
+        }
+        let pad = "p".repeat(200 * KIB);
+        for at in ["r00x", "r05x", "r11x"] {
+            put(&exec, &format!("{among}/{at}"), "alice", &[("k", at), ("pad", &pad), ("$policy", OWNER_ONLY)]);
+        }
+        let ask = Ask { order: Some("k"), ..ASK };
+        let l = limits(35 * KIB, 1 << 30, 64 * KIB);
+        let pages = |r: &str| walk(&exec, r, ask, &l).into_iter().map(|p| p.0).collect::<Vec<_>>();
+        let want = pages(&alone);
+        assert_eq!(want.iter().map(Vec::len).collect::<Vec<_>>(), [3; 4], "{}", b.name);
+        assert_eq!(pages(&among), want, "{}", b.name);
+    }
+}
+
+/// An ancestor counts once for each group of `PLACED_BATCH` rows a placed query examines.
+#[test]
+fn a_placed_query_counts_ancestor_reads_per_group_of_rows() {
+    for b in backends() {
+        let exec = executor(b.store.clone());
+        let r = root('c');
+        let p = format!("{r}/p");
+        declare_column(&exec, &r, "k", Subject::Owner);
+        put(&exec, &r, "bob", &[]);
+        put(&exec, &p, "bob", &[]);
+        for i in 0..2 * PLACED_BATCH + 88 {
+            put(&exec, &format!("{p}/r{i:03}"), "bob", &[("k", &format!("{i:03}"))]);
+        }
+        let ask = |max_reads| {
+            exec.ctx.query_objects_bounded(
+                TokenPlane::Query,
+                &format!("{p}/"),
+                Some("k"),
+                false,
+                None,
+                5,
+                None,
+                &bob(),
+                10_000,
+                &ReadLimits::default(),
+                max_reads,
+                None,
+            )
+        };
+        // Two ancestors, three groups of rows.
+        assert!(matches!(ask(6), Err(PageTokenError::ScanBound)), "{}", b.name);
+        assert_eq!(ask(7).expect("page").0.len(), 5, "{}", b.name);
+    }
+}
+
+#[test]
+fn a_placed_ordering_pages_as_a_plain_one_does() {
+    for b in backends() {
+        let exec = executor(b.store.clone());
+        for seed in 1..=40u64 {
+            println!("{} seed={seed}", b.name);
+            let mut rng = Rng(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15));
+            let (plain, placed) = (root('q'), root('p'));
+            declare_column(&exec, &plain, "k", Subject::Public);
+            declare_column(&exec, &placed, "k", Subject::Owner);
+            for i in 0..3 + rng.below(18) {
+                let k = rng.below(6).to_string();
+                let filler = "f".repeat([0, 1, 10, 40][rng.below(4)] * KIB);
+                let hidden = rng.below(5) == 0;
+                for r in [&plain, &placed] {
+                    let mut members = vec![("filler", filler.as_str())];
+                    // One value in six is no value.
+                    if k != "5" {
+                        members.push(("k", &k));
+                    }
+                    if hidden {
+                        members.push(("$policy", OWNER_ONLY));
+                    }
+                    put(&exec, &format!("{r}/r{i:02}"), if hidden { "alice" } else { "bob" }, &members);
+                }
+            }
+            let ask = Ask { order: Some("k"), descending: rng.below(2) == 1, limit: 1 + rng.below(6), ..ASK };
+            let l = limits((5 + rng.below(60)) * KIB, (1 + rng.below(50)) * KIB, 64 * KIB);
+            let pages = |r: &str| walk(&exec, r, ask, &l).into_iter().map(|p| p.0).collect::<Vec<_>>();
+            assert_eq!(pages(&placed), pages(&plain), "{} seed={seed}", b.name);
+        }
+    }
+}
+
 #[test]
 fn shape_is_the_same_at_any_chunk_size() {
     for b in backends() {

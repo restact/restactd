@@ -152,16 +152,16 @@ pub(crate) fn list_objects_op(
     };
 
     let objects: Vec<serde_json::Value> = rows
-        .iter()
-        .map(|o| {
+        .into_iter()
+        .map(|mut o| {
             let mut entry = serde_json::json!({ "path": o.path, "properties": o.members });
             // AIP-161 readMask: project the requested keys that are readable. Keys
             // outside the readable map (denied or absent) are simply omitted.
             if let Some(names) = &mask {
                 let mut values = serde_json::Map::new();
                 for name in names {
-                    if let Some(v) = o.values.get(name) {
-                        values.insert(name.clone(), v.clone());
+                    if let Some(v) = o.values.remove(name) {
+                        values.insert(name.clone(), v);
                     }
                 }
                 entry["values"] = serde_json::Value::Object(values);
