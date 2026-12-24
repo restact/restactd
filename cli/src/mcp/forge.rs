@@ -704,7 +704,9 @@ fn module_params(
                 p.insert(param, v.to_string());
             }
         }
-        if let Some(v) = d.get("produces").and_then(Value::as_str) {
+        // Sent back, a script's default would be stored as declared and outlive the script.
+        let declared = Some(d).filter(|d| !restact::http_verb::is_script_default_produces(d, language));
+        if let Some(v) = declared.and_then(|d| d.get("produces")).and_then(Value::as_str) {
             p.insert("produces", v.to_string());
         }
         if let Some(v) = d.get("description").and_then(Value::as_str) {

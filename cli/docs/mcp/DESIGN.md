@@ -1579,7 +1579,11 @@ descriptor (`GET :meta`; unreadable is a refusal, never a lossy replace), and re
 policy, so there is no policy window and no restore to fail. The redeploy does replace the source unconditionally, though: `if_match` is refused on it, so a code publish or declaration change landing between the descriptor read and the POST is overwritten (a conditional replacement is a source-only redeploy with `if_match`). Every other declaration is re-declared from the upload
 (D3), so the bridge rebuilds them from the descriptor and overrides only what the caller named: calls (an
 explicit empty list clears them), produces, description, runs_as, invoker (`false` drops it) and the three
-limits. A withhold is carried only when the descriptor shows one the owner could have set: a grant the verb
+limits. One `produces` is not carried: exactly `application/json` on a JavaScript or Python verb. It is the type
+the host gives a script that declares none, discovery shows both alike, and sending it back would declare it, so a
+component that later replaced the script would keep answering JSON. An author who did declare it gets the same
+answers while the verb is a script, but the host no longer stores the declaration, and the tool's description says
+so (`SPEC-GAPS.md` (n)). A withhold is carried only when the descriptor shows one the owner could have set: a grant the verb
 lacks (compose, object, event) stays withheld so a redeploy never widens, but a FUNCTION is never granted `llm`,
 so its missing `llm` is the host's default and is NOT carried. A function-to-action change would otherwise
 acquire an `llm=deny` nobody chose. The descriptor cannot tell an explicit withhold from a runner that never
