@@ -264,6 +264,10 @@ The real control is that the restact org registers no self-hosted runner, so a p
 `runs-on: self-hosted` has no runner to land on. `check-runner-routing` keeps the workflow files honest; a pull
 request runs its own copy of it, so it is hygiene on the trusted branch, not the boundary.
 
+The DCO check ([`dco.yml`](../.github/workflows/dco.yml)) runs on every pull request, drafts included, and
+fails when a non-merge commit lacks a `Signed-off-by:` line matching its author. It is not a required check,
+so a failure does not block a merge.
+
 Once a week, [`weekly-package.yml`](../.github/workflows/weekly-package.yml) checks that every crate
 we publish would still publish: `make package-check-verify` builds each workspace crate from its own
 `.crate` against the live crates.io index, and `make sdk-package-check` dry-runs `restact-sdk`.
