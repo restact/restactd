@@ -53,7 +53,7 @@ preserved).
 
 ## Update
 
-- Claude Code: `/plugin marketplace update restact` (plugins refresh from the repo).
+- Claude Code: `/plugin marketplace update restact`. An installed plugin changes when its `version` does; a marketplace added from a local path loads the current files.
 - Codex/Cursor: `git pull` the checkout, re-run `install-skills.sh` (it refuses
   to clobber skills you edited locally unless `--force`).
 
@@ -99,7 +99,7 @@ The bootstrap script's resolution order, in `plugins/restact-client/mcp/restact-
    `cargo install --locked --rev efeb6a871acc9c0c8c0b7218d3e29370553ae6bf --git https://github.com/restact/restactd restact`, so the build
    uses the committed `Cargo.lock` rather than resolving dependencies afresh. It builds the
    commit the release tag points at (`RESTACT_MCP_RELEASE_REV`), else the
-   tag, else `HEAD` before the first release, into
+   tag, else `HEAD` when no release is pinned, into
    `cargo-install/<commit|tag|head>/` under the same cache dir, so a build of
    an older pin is never run once the pins move. It sets
    `CARGO_NET_GIT_FETCH_WITH_CLI=true` so the fetch uses your git credential
@@ -124,10 +124,9 @@ export CARGO_NET_GIT_FETCH_WITH_CLI=true
 cargo install --locked --rev efeb6a871acc9c0c8c0b7218d3e29370553ae6bf --git https://github.com/restact/restactd --root "${XDG_CACHE_HOME:-$HOME/.cache}"/restact/restact/cargo-install/efeb6a871acc9c0c8c0b7218d3e29370553ae6bf restact
 ```
 
-Before the first release this builds HEAD into the `head` cache dir; the release
-ritual moves it to `--rev <RESTACT_MCP_RELEASE_REV>` and the cache dir named for
-that commit, where the bootstrap looks for the pinned build. The bootstrap picks
-the binary up from that directory, so no override is needed. Set `RESTACT_MCP_BOOTSTRAP_BIN` only for a binary you built somewhere else.
+The release ritual keeps that commit and cache directory equal to the pins, so
+the bootstrap picks the binary up from there with no override. Set
+`RESTACT_MCP_BOOTSTRAP_BIN` only for a binary you built somewhere else.
 
 ## Release ritual (restact binaries)
 
@@ -156,7 +155,7 @@ is refreshed by hand after each release, not automatically:
    names the repository beside cargo or install, or names the crate beside
    `cargo install`, unless it is exactly the canonical command. The only
    `--root` allowed is the XDG cache path ending in `cargo-install/<commit>`
-   (`head` before the first release). The updater pins only a command it reads
+   (`head` when no release is pinned). The updater pins only a command it reads
    exactly, and `--check` refuses any other. The check cannot see shell state
    set elsewhere (aliases, functions, variables, words spliced on purpose), so
    review the commands themselves.
@@ -171,19 +170,20 @@ is refreshed by hand after each release, not automatically:
    while these pins are empty, `RESTACT_MCP_RELEASE_TAG` does not name another
    `v*` tag in the repository (not necessarily the latest), the rev is not
    that tag's commit, or a digest is malformed.
+4. In the same pull request, raise `version` in
+   [`.claude-plugin/marketplace.json`](../.claude-plugin/marketplace.json) and in
+   both `plugins/*/.claude-plugin/plugin.json` (the three must agree). Claude Code
+   keeps an installed plugin unchanged until that field changes, so without it
+   installed users get neither the new pins nor changed skills.
 
-**Pre-first-release posture:** `restact-pins.env` ships with
-`RESTACT_MCP_RELEASE_TAG=""`, `RESTACT_MCP_RELEASE_REV=""` and every `SHA256_*`
-empty — the bootstrap script reads an empty tag as "no release yet" and always
-builds HEAD from source until step 2 above has run at least once. That build
-is never reused silently: each launch prints a stderr line naming it unpinned,
-with the commit and the build date, and how to rebuild.
+**Without pins:** an empty `RESTACT_MCP_RELEASE_TAG`, rev and `SHA256_*` values
+mean that no release is pinned, and the bootstrap builds `HEAD` from source. Each
+launch then prints a stderr line naming the build unpinned, with the commit and
+the build date, and how to rebuild.
 
-The same HEAD build serves the gap after the first release: the pins name a
-published release, so they land in a commit after its tag, and until step 3 is
-committed users get the unpinned build and the warning on every launch. The next
-`v*` tag cannot go out in that state, because the preflight refuses empty
-pins once an earlier `v*` tag exists (the first tag is the only exception).
+**Between a tag and its pins commit** the pins still name the previous release,
+so users run that release's bridge, while the skills on `main` may already
+describe the new one. Do steps 2 to 4 as soon as the release is published.
 
 The updater itself is covered by a network-free fixture test
 (`plugins/tools/test-update-restact-pins.sh`, driven off
@@ -196,7 +196,6 @@ The release workflow builds a nightly prerelease of the conformance runner and i
 on demand (channel `nightly`), always from `main`. It does so while the repository is private or the repository variable
 `NIGHTLY_PRERELEASE` is `true` in any letter case (`True` and `TRUE` count, as in the workflow's expressions); with the variable unset or any other value, a public repository builds none, and a
 `nightly` dispatch fails in `preflight`. Setting the variable to anything else stops the nightlies; the published ones stay.
-restact-js's CI pins one of them for its conformance runner until the first release.
 A nightly is not a release: it has no attestations, no images, no docs site and no non-x86_64 builds, whatever the visibility.
 
 Each nightly gets a tag, `nightly-YYYYMMDD`, and a second build on the same day gets `nightly-YYYYMMDD.2`, then `.3`.

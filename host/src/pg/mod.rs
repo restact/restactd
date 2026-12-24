@@ -47,6 +47,8 @@ pub(crate) mod test_support;
 pub use coordinator::PgCoordinator;
 pub use events::PgEventTransport;
 pub use shared::{PgQuotaStore, PgSharedState};
+#[cfg(test)]
+pub(crate) use store::take_statement_sizes;
 pub use store::PgStore;
 
 use std::future::Future;

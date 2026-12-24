@@ -216,7 +216,7 @@ multiple of 64 bytes. Under path order (effective `order_by` none) the order val
 that field is left empty and opening restores it from the path; a non-empty one there is refused.
 The stored 32 bytes are the AEAD key, with no derivation step.
 
-Superseded in part by ADR-0135 D4: new tokens carry version `0x02`, whose plaintext prepends a one-byte type rank (1 to 5) before `u32be(len(order_value))`; the layout above is the `0x01` format, which still opens (rank 1, a string order value).
+Superseded in part by ADR-0136 D4: new tokens carry version `0x02`, whose plaintext prepends a one-byte type rank (1 to 5) before `u32be(len(order_value))`; the layout above is the `0x01` format, which still opens (rank 1, a string order value). Tokens of pages that end at a cap carry version `0x03` (amendment of 2026-12-23, B3).
 
 **A3. What a token is bound to.** The AEAD's associated data is
 `"restact-page-token" ‖ version ‖ plane ‖ lp(prefix) ‖ opt(order_by) ‖ u8(descending) ‖
@@ -239,7 +239,7 @@ u32be length prefix and `opt` is `0x00` for none or `0x01` then the `lp` value.
   may not read. The first row of the order can be any row, so the prefix is examined in path order and
   past the scan or ancestor-read bound the call fails `unsupported-feature` (`501`) rather than ending
   a page whose cursor would point into an order not yet seen. PostgreSQL places rows the same way,
-  reading the prefix in path order in batches and keeping only the page's window.
+  reading the prefix in path order in batches and keeping only the page's window, at most 64 MiB of it (amendment of 2026-12-23, B4).
 - The predicate is the listing's `filter=` or the query's `predicate`.
 - `subject` is the `Principal.subject` the query runs as (anonymous: none). Under `runs_as=owner`
   (ADR-0044) that is the owner, so such a verb's cursor works only when threaded back into a frame
@@ -377,8 +377,9 @@ unchanged round trip. Python tier: no query bridge.
 ### Residual risk
 
 - Count: a capped empty page still says "at least 10 000 candidates here that you cannot read".
-- Length: a token discloses, to within 64 bytes, the length of its position's path (path order)
-  or of its order value plus path (property order).
+- Length: the token of a full page discloses, to within 64 bytes, the length of its last returned row's
+  path (path order) or of its order value plus path (property order), all of which the caller has just
+  received. The token of a capped page has a fixed length.
 - Nonces: with random 96-bit nonces the chance of any collision after 2^32 tokens under one key is
   about 2^-33, and every caller sets its own issue rate (each page issues one). A collision gives
   the XOR of the two plaintexts and allows forgery under that nonce; with one of the two positions
@@ -404,9 +405,10 @@ Mem and Fs scans check it before each object read. Once it has passed, the invoc
 (504 at the root), as any overrun does. The call never returns a short page, and a JavaScript or Python verb
 cannot catch the error.
 
-- The accepted overrun is one store read plus one row's ancestor walk (memoised, bounded by path depth) on
-  every backend. On PostgreSQL the read is one batch round trip, which the `LIMIT` bounds.
-- `GET /v1`, the `/mcp` listing and the native `query` capability are unchanged: they pass no deadline.
+- The accepted overrun is one record read plus one row's ancestor walk (memoised, bounded by path depth) on
+  every backend. On PostgreSQL the read is one statement, for a page's keys or for a few records.
+- `GET /act` and the `/mcp` listing pass the request's deadline (amendment of 2026-12-23, B5). The native
+  `query` capability passes none.
 - No knob, feature token, `wit/` or spec change.
 
 ## Amendment (2026-12-15, restactd#2202): a refused prefix fails the invocation
@@ -425,6 +427,108 @@ the prefix. The native `query` capability refuses the same way.
   Chris Byrd on 2026-12-15); the spec text for the prefix rule changes in restact/restact.
 - [ADR-0028](0028-object-collection-listing.md) and [ADR-0140](0140-nul-refused-on-every-write-surface.md)
   carry matching amendments.
+
+## Amendment (2026-12-23, restactd#2360): pages bounded by bytes
+
+Accepted by Christopher Byrd, 2026-12-23.
+
+A page of `object.query`, of the native `query` capability and of the object listing is bounded by bytes as well
+as by rows, and the host holds a few records at a time while it builds one. Where a page ends
+depends on the rows the caller receives and on two counts, not on the size of a row it may not read.
+
+**B1. What ends a page.** Rows are examined in the order of the query. A page ends at the first of these:
+
+- it holds `limit` rows and another readable row exists;
+- it holds at least one row, and the next readable row would take it past 64 MiB;
+- 10,000 rows have been examined, or 20,000 ancestor reads counted;
+- no row is left.
+
+In every case but the last the page carries a token, so a page can be shorter than `limit` while rows remain.
+Page by the token, never by a short page. A row larger than the limit is returned on a page of its own.
+
+A row weighs the estimated in-memory size of what the page holds for it: the properties the caller may read
+(inherited values and used defaults included), its path, and its order value when that is a string. The estimate
+is the one the parsed-size limit uses (ADR-0136, amendment of 2026-12-23), so Mem, Fs and PostgreSQL end a page
+at the same row. A row the caller may not read, and a property withheld from the caller, weigh nothing.
+
+**B2. How a page is built.** The store first returns the keys of the next rows (type rank, sort key, path), then
+the records behind them, up to 4 MiB at a time in path order and 16 MiB in property order, and at least one. The
+page loop judges each record, keeps what the caller may read and drops the rest. Where such a load ends is not
+visible.
+
+- A sort key longer than 1,024 bytes is held as its first 1,024 bytes and a SHA-256 digest. Two keys that share
+  those bytes are compared in full, by SQL on PostgreSQL and by reading the row again on Mem and Fs. The order
+  is unchanged: strings by all their bytes.
+- Ancestors are read after the rows they judge, in every load, and are shared between the rows of that load
+  only.
+- The ancestor-read count does not depend on what the host still holds. An ancestor that was read once for a
+  group of rows (max(2 x (limit + 1), 64)) and is read again only because its record was dropped is not
+  counted again.
+- Only the record that was loaded is judged and returned. A row deleted between the two steps, or whose order
+  property changed, is skipped. It counts as examined, and if it now sorts after the page's end a later
+  page returns it. Rows that did not change are neither lost nor repeated.
+
+**B3. Tokens of capped pages.** A page that ends at a full count or at 64 MiB carries the `0x02` token of
+ADR-0136 D4, whose position is the last row returned. A page that ends at one of the two caps carries a token of
+version `0x03`, whose position is the last row examined. Its plaintext is a flag byte, the type rank, the first
+1,024 bytes of the sort key, the key's digest when it was cut, and the path, zero-padded to 1,088 bytes in path
+order and 2,112 bytes in property order. All such tokens of one ordering have the same length, whatever row the
+page ended at. Binding, key and refusal are those of A3 to A5, and `0x01` and `0x02` tokens still open.
+
+When a `0x03` token holds a cut key, the next page reads that row again to continue right after it. If the row
+has changed or is gone, the page starts at the first row that shares the key's first 1,024 bytes. No row is
+skipped; rows sharing those bytes may be returned a second time.
+
+**B4. Placed ordering.** A query ordered by a property whose read access depends on the row keeps at most 64 MiB
+of readable rows while it examines the prefix. If more qualify, the page is shorter and carries a token at its
+last row, which is where a page of the same rows under an ordinary property ends. The `unsupported-feature`
+failure (`501`) is unchanged: it answers the two counts, never the bytes.
+
+**B5. The listing stops with its request.** `GET /act` and the `/mcp` listing pass the request's deadline
+(`RESTACT_REQUEST_TIMEOUT_MS`) to the scan. When it passes, the client receives `504` `timeout`, and
+the scan ends and returns its read permit. The native `query` capability passes no deadline.
+
+### Alternatives considered
+
+- **End the page after a fixed amount of examined data.** The simplest bound, and page ends would then tell a
+  caller how large the rows it may not read are.
+- **Count every ancestor read.** Same objection: large ancestors are dropped sooner and read more often, so
+  their size would move the page end.
+- **Order by the first 1,024 bytes of a string, then by path.** No digests and no second read, but it changes
+  the documented order.
+- **Fail a query whose rows are too large.** One large object would make a shared prefix unreadable for
+  everyone.
+- **Keep the full sort key in every token.** The length of a capped token would follow the value of a row the
+  caller may not read.
+
+### Consequences
+
+- A client that follows the token needs no change. One that takes a short page for the last one loses rows, as it
+  does at the two caps.
+- An embedder's `query_objects` can return a short page with a token, also for `limit = 0`.
+- Property order reads every examined row twice, and an ancestor may be read more than once, so a query that runs
+  close to its deadline can pass it.
+- On PostgreSQL a page takes several short statements in place of one. Each is read to its end, so its
+  connection goes back to the pool clean.
+- Tokens of capped pages are about 1,490 characters in path order and 2,855 in property order.
+- Both executor backends run the same code. No knob, feature token, `wit/`, schema or draft change.
+
+### Residual risk
+
+- **Count.** Unchanged: a capped page says that 10,000 rows were examined, or 20,000 ancestor reads counted, and
+  that some of those rows may be unreadable.
+- **Time.** Unchanged: response time, the wall deadline and PostgreSQL's `statement_timeout` follow the work
+  done, and large rows take longer to read whether or not the caller may read them.
+- **Changed positions.** Rows can repeat after a capped page, as B3 describes, when the row it ended at has an
+  order value over 1,024 bytes and changes before the next page. That row may be one the caller may not read, so
+  a repeat can tell the caller that such a row changed. While it keeps changing, and enough rows share those
+  bytes, the walk may not move on.
+
+### Channel reach
+
+HTTP API: `GET /act` and verbs that call `object.query`. Host MCP facet: inherited through the listing. `restact
+mcp`: forwards tokens unread, no change. Plugins: the data-plane cheat-sheet says that a page may be short for
+any reason and that only a missing token ends the walk. JavaScript, Python and Rust guests: no change.
 
 ## References
 

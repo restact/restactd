@@ -81,6 +81,7 @@ pub(crate) fn prefix_refusal(prefix: &str) -> Option<&'static str> {
 /// other that was not issued for exactly this listing is `400 invalid-input`. `nextPageToken`
 /// is present **only** when at least one further matching readable object exists (never a
 /// silent truncation).
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn list_objects_op(
     state: &Arc<AppState>,
     principal: &Principal,
@@ -89,6 +90,7 @@ pub(crate) fn list_objects_op(
     filter: Option<&str>,
     read_mask: Option<&str>,
     prefix: Option<&str>,
+    deadline: Option<std::time::Instant>,
 ) -> Response {
     let limit = page_size.unwrap_or(DEFAULT_PAGE_SIZE).clamp(1, MAX_PAGE_SIZE);
 
@@ -118,12 +120,13 @@ pub(crate) fn list_objects_op(
     let mask: Option<Vec<String>> =
         read_mask.map(|m| m.split(',').map(|s| s.trim()).filter(|s| !s.is_empty()).map(String::from).collect());
 
-    // `GET /act` orders by PATH (`order_by = None`). The ordered/prefix/filtered work is the
-    // shared `query_objects` primitive (ADR-0028 listing ⊆ readable preserved there). An empty
-    // `pageToken` is the first page (AIP-158).
+    // `GET /act` orders by PATH. The prefix, filter and paging work is the shared page loop behind
+    // `list_page` (ADR-0028 listing ⊆ readable preserved there). An empty `pageToken` is the first
+    // page (AIP-158).
     let token = page_token.filter(|t| !t.is_empty());
     let predicate = eq.as_ref().map(|f| (f.key.as_str(), f.value.as_str()));
-    let (rows, next) = match state.exec.query_objects(prefix, None, false, predicate, limit, token, principal) {
+    let asked: std::collections::BTreeSet<String> = mask.iter().flatten().cloned().collect();
+    let (rows, next) = match state.exec.list_page(prefix, predicate, &asked, limit, token, principal, deadline) {
         Ok(r) => r,
         Err(crate::PageTokenError::Refused) => {
             return problem(
@@ -133,8 +136,9 @@ pub(crate) fn list_objects_op(
                 "",
             );
         }
-        // The listing passes no deadline, so DeadlinePassed cannot occur; it reads as unavailable.
-        Err(crate::PageTokenError::StoreUnavailable | crate::PageTokenError::DeadlinePassed) => {
+        // The scan stops at the request's own deadline, and answers as the timeout layer does.
+        Err(crate::PageTokenError::DeadlinePassed) => return crate::http_util::deadline_problem(),
+        Err(crate::PageTokenError::StoreUnavailable) => {
             return problem(
                 StatusCode::SERVICE_UNAVAILABLE,
                 "unavailable",
@@ -148,16 +152,16 @@ pub(crate) fn list_objects_op(
     };
 
     let objects: Vec<serde_json::Value> = rows
-        .iter()
-        .map(|o| {
-            let mut entry = serde_json::json!({ "path": o.path, "properties": o.readable.len() });
+        .into_iter()
+        .map(|mut o| {
+            let mut entry = serde_json::json!({ "path": o.path, "properties": o.members });
             // AIP-161 readMask: project the requested keys that are readable. Keys
             // outside the readable map (denied or absent) are simply omitted.
             if let Some(names) = &mask {
                 let mut values = serde_json::Map::new();
                 for name in names {
-                    if let Some(v) = o.readable.get(name) {
-                        values.insert(name.clone(), v.clone());
+                    if let Some(v) = o.values.remove(name) {
+                        values.insert(name.clone(), v);
                     }
                 }
                 entry["values"] = serde_json::Value::Object(values);

@@ -482,7 +482,7 @@ workspace "restactd" "Architecture of the restactd reference server." {
         r_wasm_exec_frames = restactd.host.wasm_exec -> restactd.host.frames "uses" "" "Minor"
         r_wasm_exec_http_verb = restactd.host.wasm_exec -> restactd.host.http_verb "uses"
         r_wasm_exec_management = restactd.host.wasm_exec -> restactd.host.management "uses" "" "Minor"
-        r_wasm_exec_page_token = restactd.host.wasm_exec -> restactd.host.page_token "uses" "" "Minor"
+        r_wasm_exec_page_token = restactd.host.wasm_exec -> restactd.host.page_token "uses"
         r_wasm_exec_policy = restactd.host.wasm_exec -> restactd.host.policy "uses"
         r_wasm_exec_process_exec = restactd.host.wasm_exec -> restactd.host.process_exec "uses" "" "Minor"
         r_wasm_exec_query_params = restactd.host.wasm_exec -> restactd.host.query_params "uses" "" "Minor"
@@ -493,6 +493,7 @@ workspace "restactd" "Architecture of the restactd reference server." {
         r_wasm_exec_replay_floor = restactd.host.wasm_exec -> restactd.host.replay_floor "uses" "" "Minor"
         r_wasm_exec_request = restactd.host.wasm_exec -> restactd.host.request "uses"
         r_wasm_exec_store = restactd.host.wasm_exec -> restactd.host.store "uses"
+        r_wasm_exec_strict_json = restactd.host.wasm_exec -> restactd.host.strict_json "uses" "" "Minor"
         r_wasm_exec_sync = restactd.host.wasm_exec -> restactd.host.sync "uses" "" "Minor"
         r_wasm_exec_telemetry = restactd.host.wasm_exec -> restactd.host.telemetry "uses"
         r_wasm_exec_wasi_limits = restactd.host.wasm_exec -> restactd.host.wasi_limits "uses" "" "Minor"
@@ -644,6 +645,7 @@ workspace "restactd" "Architecture of the restactd reference server." {
             include restactd.host.invoke
             include restactd.host.llm
             include restactd.host.management
+            include restactd.host.page_token
             include restactd.host.pg
             include restactd.host.policy
             include restactd.host.process_exec
@@ -735,6 +737,7 @@ workspace "restactd" "Architecture of the restactd reference server." {
             include restactd.host.http_verb
             include restactd.host.identity
             include restactd.host.management
+            include restactd.host.page_token
             include restactd.host.pg
             include restactd.host.policy
             include restactd.host.process_exec
@@ -766,6 +769,7 @@ workspace "restactd" "Architecture of the restactd reference server." {
             exclude r_management_http_verb
             exclude r_management_policy
             exclude r_management_registry
+            exclude r_page_token_store
             exclude r_pg_auth
             exclude r_pg_http_verb
             exclude r_pg_quota
@@ -946,7 +950,6 @@ workspace "restactd" "Architecture of the restactd reference server." {
             exclude r_quota_http_verb
             exclude r_quota_wasm_exec
             exclude r_reown_wasm_exec
-            exclude r_wasm_exec_page_token
             exclude r_wasm_exec_reown
             autoLayout tb
         }
@@ -971,6 +974,7 @@ workspace "restactd" "Architecture of the restactd reference server." {
             exclude r_store_sync
             exclude r_store_wasm_exec
             exclude r_wasm_exec_process_exec
+            exclude r_wasm_exec_strict_json
             exclude r_wasm_exec_sync
             exclude r_wasm_exec_wasi_limits
             autoLayout tb
