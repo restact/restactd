@@ -392,12 +392,80 @@ async fn an_event_topic_drops_one_leading_slash_in_publish_and_in_a_subscription
     }
 }
 
+/// Every `NativeCtx` method that takes a path reads it as the same import of an uploaded verb does.
+fn a_native_verbs_paths_drop_one_leading_slash() {
+    use crate::wasm_exec::{InvocationError, NativeCtx, NativeVerbSpec, WasmtimeExecutor};
+    fn done(r: Result<(), InvocationError>) -> String {
+        r.map_or_else(|e| e.code, |()| "ok".into())
+    }
+    fn call(ctx: &mut NativeCtx, op: &str, p: &str) -> String {
+        match op {
+            "get_at" => ctx.get_at(p, "k").map_or_else(|e| e.code, |v| format!("{v:?}")),
+            "get_value_at" => ctx.get_value_at(p, "k").map_or_else(|e| e.code, |v| format!("{v:?}")),
+            "get_bytes" => ctx.get_bytes(p).map_or_else(|e| e.code, |v| format!("{v:?}")),
+            "query" => ctx.query(p, None, false, None, 10, None).map_or_else(
+                |e| e.code,
+                |(rows, _)| rows.iter().map(|r| r.path.as_str()).collect::<Vec<_>>().join(","),
+            ),
+            "set_at" => done(ctx.set_at(p, "k", "new")),
+            "set_value_at" => done(ctx.set_value_at(p, "k", &json!(7))),
+            "set_subject_at" => done(ctx.set_subject_at(p, "k")),
+            "remove_at" => done(ctx.remove_at(p, "k")),
+            "remove_bytes_at" => done(ctx.remove_bytes_at(p)),
+            "delete_at" => done(ctx.delete_at(p)),
+            other => panic!("unknown op {other}"),
+        }
+    }
+    let alice = crate::auth::Principal { subject: Some("alice".into()), ..Default::default() };
+    // What the call answered, and what the store then holds at the two objects.
+    let run = |op: &'static str, path: &'static str| {
+        let store: Arc<dyn crate::store::Store> = Arc::new(crate::store::MemStore::new());
+        let exec = WasmtimeExecutor::new(store.clone()).expect("executor");
+        let k = BTreeMap::from([("k".to_string(), Value::from("stored"))]);
+        exec.object_put("n/doc", &alice, k, None).expect("seed");
+        exec.object_put_blob("n/blob", &alice, "text/plain", b"hi".to_vec(), None).expect("seed bytes");
+        let mut spec = NativeVerbSpec::new(crate::VerbKind::Action, crate::policy::Policy::default_for("alice"));
+        spec.granted_data = true;
+        exec.register_native_verb("probe:go", spec, Arc::new(move |ctx| Ok(call(ctx, op, path).into_bytes())));
+        let out = exec.invoke("probe:go", Some(crate::VerbKind::Action), &alice, Vec::new()).expect("invoke");
+        for slashed in ["/n/doc", "/n/blob", "//n/doc", "//n/blob"] {
+            assert!(store.get_attrs(slashed).expect("read").is_empty(), "{op} {path}: nothing is stored at {slashed}");
+        }
+        let held = ["n/doc", "n/blob"].map(|p| store.get_attrs(p).expect("read"));
+        (String::from_utf8(out).expect("text"), held)
+    };
+    let cells: [(&'static str, [&'static str; 3]); 10] = [
+        ("get_at", ["n/doc", "/n/doc", "//n/doc"]),
+        ("get_value_at", ["n/doc", "/n/doc", "//n/doc"]),
+        ("get_bytes", ["n/blob", "/n/blob", "//n/blob"]),
+        ("query", ["n/", "/n/", "//n/"]),
+        ("set_at", ["n/doc", "/n/doc", "//n/doc"]),
+        ("set_value_at", ["n/doc", "/n/doc", "//n/doc"]),
+        ("set_subject_at", ["n/doc", "/n/doc", "//n/doc"]),
+        ("remove_at", ["n/doc", "/n/doc", "//n/doc"]),
+        ("remove_bytes_at", ["n/blob", "/n/blob", "//n/blob"]),
+        ("delete_at", ["n/doc", "/n/doc", "//n/doc"]),
+    ];
+    let mut wrong = Vec::new();
+    for (op, [plain, slashed, double]) in cells {
+        let want = run(op, plain);
+        assert!(!["None", ""].contains(&want.0.as_str()), "{op} control: {}", want.0);
+        let got = run(op, slashed);
+        if got != want {
+            wrong.push(format!("{op} {slashed}: {got:?}, and {plain}: {want:?}"));
+        }
+        assert_ne!(run(op, double).0, want.0, "{op}: a second '/' stays and names nothing");
+    }
+    assert!(wrong.is_empty(), "one leading '/' is not part of the path:\n{}", wrong.join("\n"));
+}
+
 #[test]
 fn leading_slash_helper_write_scope_and_readers_cases() {
     crate::tests::test_support::run_cases!(
         the_helper_removes_one_slash_and_the_path_rule_stays_strict,
         a_write_scope_member_drops_one_leading_slash_from_the_scope_and_the_echo,
         a_readers_path_drops_one_leading_slash_and_renders_without_it,
+        a_native_verbs_paths_drop_one_leading_slash,
     );
 }
 
