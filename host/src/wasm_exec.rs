@@ -6535,7 +6535,7 @@ impl WallGuard {
 
 /// Shadow `wasi:clocks/monotonic-clock`'s two subscribe functions with versions that cut the wait to
 /// the calling frame's wall deadline (restact#976), then delegate to wasmtime-wasi's own so the
-/// pollables behave as before. `now`/`resolution` stay the stock ones. wasmtime-wasi 50 links the
+/// pollables behave as before. `now`/`resolution` stay the stock ones. wasmtime-wasi 52 links the
 /// interface once, as `@0.2.12`; the linker resolves a guest's import of any other `0.2.x` to it.
 /// The version is a literal because the linker cannot list its instances. If a wasmtime-wasi bump links
 /// another version, this would shadow a stray instance and leave the stock one unclamped; the

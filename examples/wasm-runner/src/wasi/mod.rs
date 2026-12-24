@@ -4,7 +4,7 @@
 //! Nothing here holds authority: no environment, no input, no files, discarded output. Clocks and
 //! randomness come from the runner's own imports; a clock wait is the host's wait, so the host's
 //! deadline applies to it. The bindings come from the vendored WIT in `wit-wasi/`, which a test pins
-//! to the `wasmtime-wasi 51.0.2` sources, so an interface restactd links and this does not cannot
+//! to the `wasmtime-wasi 52.0.1` sources, so an interface restactd links and this does not cannot
 //! slip in unnoticed.
 use wasmtime::component::{HasSelf, Linker, ResourceTable};
 

@@ -67,6 +67,7 @@ Other new limits and refusals are marked **Breaking** below.
 - **Breaking:** a WebAssembly component that replaces a script verb with no declared `produces` answers `application/octet-stream`, not `application/json`. Declare `produces` to keep a type. A verb record stored by v0.1.0-rc.1 holds `application/json` as a declared type until the verb is redeployed.
 - **Breaking:** a stored verb record whose `kind` is neither `function` nor `action`, which only a store edited outside the server can hold, is refused like any other malformed record instead of being read as an action. The error names the `restact.guest.wasm` log line that identifies the record. For embedders, `VerbKind::parse` replaces `VerbKind::from_str` and `From<&str>`.
 - **Breaking:** the embedder method `RouteExecutor::object_get` returns `Result<Option<Attrs>, InvocationError>` instead of `Option<Attrs>`, so a store fault is an `Err` (`unavailable`) and no longer reads as an absent object.
+- **Breaking:** the runtime is Wasmtime 52.0.1, which refuses some malformed components that earlier releases accepted: such an upload is `400` `invalid-component`, and a stored one no longer runs. Each stored verb is compiled again the first time it runs after the upgrade. An upload that uses the component model's `map` type is refused, as before.
 
 ### Added
 
