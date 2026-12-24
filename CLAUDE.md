@@ -18,7 +18,7 @@ extended by ADR-0033 with `set-at`/`shape`/`shape-at`, ADR-0061 with `set-at-if`
 `query`, ADR-0080 with `path`, ADR-0127 with `remove`/`remove-at`, feature `object-remove`, and ADR-0208 with `delete`/`delete-at`, feature `object-delete`, plus `remove-bytes`/`remove-bytes-at` under `object-binary-write`) —
 **act on the server-side data of the object they're bound to** (`get`/`set`/`get-at`/`set-at`/`shape`, ACL- and
 scope-aware) and **read a whole ACL-filtered, cursor-paginated PAGE of objects under a path prefix**
-(`query`, feature `verb-object-query` — the same `Executor::query_objects` primitive `GET /act` uses,
+(`query`, feature `verb-object-query` — the same page loop `GET /act` uses,
 with a host-clamped per-call page cap) and **learn the CONCRETE path of the object they are bound
 to** (`path`, feature `object-self-path` — the invoked object, never the deployed `{id}` route
 pattern, so a verb can address itself without a stored self-reference; ADR-0080); that data is also

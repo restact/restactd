@@ -16,7 +16,8 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use crate::store::{
-    Cursor, DeploymentRecord, GrantPatch, GrantRecord, Query, QueryRow, RegistrationRecord, SecretRotation, Store,
+    Cursor, DeploymentRecord, GrantPatch, GrantRecord, PageKey, Query, QueryRow, RegistrationRecord, SecretRotation,
+    Store,
 };
 
 /// A one-shot rendezvous for [`FaultStore::park_next_put_deployment`]: the parked
@@ -75,6 +76,11 @@ pub(crate) struct FaultStore {
     before_wipe: Mutex<Option<Box<dyn FnOnce() + Send>>>,
     /// `(skip, hook)`: the hook runs before the query after `skip` more queries have passed.
     before_query: Mutex<Option<QueryHook>>,
+    after_page_keys: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    before_load: Mutex<Option<QueryHook>>,
+    load_log: Mutex<Vec<usize>>,
+    fail_page_keys: std::sync::atomic::AtomicBool,
+    fail_load: std::sync::atomic::AtomicBool,
     fail_put_deployment: std::sync::atomic::AtomicBool,
     fail_put_attrs: Mutex<HashSet<String>>,
     force_probe_bound: std::sync::atomic::AtomicBool,
@@ -146,6 +152,11 @@ impl FaultStore {
             after_blob: Mutex::new(None),
             before_wipe: Mutex::new(None),
             before_query: Mutex::new(None),
+            after_page_keys: Mutex::new(None),
+            before_load: Mutex::new(None),
+            load_log: Mutex::new(Vec::new()),
+            fail_page_keys: std::sync::atomic::AtomicBool::new(false),
+            fail_load: std::sync::atomic::AtomicBool::new(false),
             fail_put_deployment: std::sync::atomic::AtomicBool::new(false),
             fail_put_attrs: Mutex::new(HashSet::new()),
             force_probe_bound: std::sync::atomic::AtomicBool::new(false),
@@ -272,6 +283,26 @@ impl FaultStore {
     /// Arm: `query` returns `Err` of kind `TimedOut`, as a store does when the read's deadline passes.
     pub(crate) fn time_out_queries(&self) {
         self.timeout_query.store(true, Ordering::SeqCst);
+    }
+    /// Run `f` once, after the next `page_keys` has answered and before its rows are loaded.
+    pub(crate) fn after_page_keys(&self, f: Box<dyn FnOnce() + Send>) {
+        *self.after_page_keys.lock().unwrap() = Some(f);
+    }
+    /// Run `f` once, as `before_query_after` does, on a later `load_rows`.
+    pub(crate) fn before_load(&self, skip: usize, f: Box<dyn FnOnce() + Send>) {
+        *self.before_load.lock().unwrap() = Some((skip, f));
+    }
+    /// How many paths each `load_rows` was asked for, in call order.
+    pub(crate) fn load_log(&self) -> Vec<usize> {
+        self.load_log.lock().unwrap().clone()
+    }
+    /// Arm: `page_keys` returns `Err`.
+    pub(crate) fn fail_page_keys(&self) {
+        self.fail_page_keys.store(true, Ordering::SeqCst);
+    }
+    /// Arm: `load_rows` returns `Err`.
+    pub(crate) fn fail_load(&self) {
+        self.fail_load.store(true, Ordering::SeqCst);
     }
     /// While `on`, `query` answers an empty, complete page: what a scan sees of rows written after it ran.
     pub(crate) fn empty_queries(&self, on: bool) {
@@ -453,6 +484,35 @@ impl FaultStore {
     /// How many `get_attrs` errors were actually injected.
     pub(crate) fn injected(&self) -> usize {
         self.injected.load(Ordering::SeqCst)
+    }
+    /// What every store query meets: the count, the one-shot hook and the armed faults. `true` answers empty.
+    fn query_gate(&self) -> io::Result<bool> {
+        self.query_calls.fetch_add(1, Ordering::SeqCst);
+        self.note_read("query", "");
+        let hook = {
+            let mut g = self.before_query.lock().unwrap();
+            match g.take() {
+                Some((0, f)) => Some(f),
+                Some((n, f)) => {
+                    *g = Some((n - 1, f));
+                    None
+                }
+                None => None,
+            }
+        };
+        if let Some(f) = hook {
+            f();
+        }
+        if self.fail_query.load(Ordering::SeqCst) {
+            self.injected.fetch_add(1, Ordering::SeqCst);
+            self.trip();
+            return Err(io::Error::other("injected query failure"));
+        }
+        if self.timeout_query.load(Ordering::SeqCst) {
+            self.injected.fetch_add(1, Ordering::SeqCst);
+            return Err(io::Error::new(io::ErrorKind::TimedOut, "injected query deadline"));
+        }
+        Ok(self.empty_query.load(Ordering::SeqCst))
     }
 }
 
@@ -748,10 +808,35 @@ impl Store for FaultStore {
         self.inner.ordered_query_scans_prefix()
     }
     fn query(&self, q: &Query) -> io::Result<(Vec<QueryRow>, Option<Cursor>)> {
-        self.query_calls.fetch_add(1, Ordering::SeqCst);
-        self.note_read("query", "");
+        if self.query_gate()? {
+            return Ok((Vec::new(), None));
+        }
+        self.inner.query(q)
+    }
+    fn page_keys(&self, q: &Query) -> io::Result<(Vec<PageKey>, Option<Cursor>)> {
+        if self.query_gate()? {
+            return Ok((Vec::new(), None));
+        }
+        if self.fail_page_keys.load(Ordering::SeqCst) {
+            self.injected.fetch_add(1, Ordering::SeqCst);
+            self.trip();
+            return Err(io::Error::other("injected page_keys failure"));
+        }
+        let answer = self.inner.page_keys(q)?;
+        let hook = self.after_page_keys.lock().unwrap().take();
+        if let Some(f) = hook {
+            f();
+        }
+        Ok(answer)
+    }
+    fn load_rows(
+        &self,
+        paths: &[String],
+        max_bytes: usize,
+        deadline: Option<std::time::Instant>,
+    ) -> io::Result<(Vec<QueryRow>, usize)> {
         let hook = {
-            let mut g = self.before_query.lock().unwrap();
+            let mut g = self.before_load.lock().unwrap();
             match g.take() {
                 Some((0, f)) => Some(f),
                 Some((n, f)) => {
@@ -764,19 +849,16 @@ impl Store for FaultStore {
         if let Some(f) = hook {
             f();
         }
-        if self.fail_query.load(Ordering::SeqCst) {
+        self.load_log.lock().unwrap().push(paths.len());
+        if self.fail_load.load(Ordering::SeqCst) {
             self.injected.fetch_add(1, Ordering::SeqCst);
             self.trip();
-            return Err(io::Error::other("injected query failure"));
+            return Err(io::Error::other("injected load_rows failure"));
         }
-        if self.timeout_query.load(Ordering::SeqCst) {
-            self.injected.fetch_add(1, Ordering::SeqCst);
-            return Err(io::Error::new(io::ErrorKind::TimedOut, "injected query deadline"));
-        }
-        if self.empty_query.load(Ordering::SeqCst) {
-            return Ok((Vec::new(), None));
-        }
-        self.inner.query(q)
+        // Each record is read through `get_attrs`, so its log, faults and holds see every row a load takes.
+        crate::store::load_by_path(paths, max_bytes, deadline, |p| {
+            Ok(Some(self.get_attrs(p)?).filter(|a| !a.is_empty()))
+        })
     }
     fn put_registration(&self, r: &RegistrationRecord) -> io::Result<()> {
         self.inner.put_registration(r)
