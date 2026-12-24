@@ -114,6 +114,13 @@ every declaration (name, `scope: instance|shared`, `final`, per-property read/wr
 `acl`) → `204` (feature `data-properties`); each `name` and `type` at most 256 bytes, at most 256 declarations, `scope`, if present, `instance`/`shared`, each `acl.read`/`acl.write` at most 64 matchers of at most 512 bytes, `default` at most 64 KiB (measured as a stored value), the whole array at most 2 MiB once parsed, else `400 invalid-input`; an unknown member, or a missing `dataProperties`, is also `400` (declaration: `name`, `scope`, `final`, `type`, `default`, `inherit`, `acl`; `acl`: `read`, `write`; body: only `dataProperties`), so a typo is never silently dropped; `ETag`/`If-Match`† as for policy. Declared ACLs govern both the data
 plane and in-verb `obj.get`/`obj.set`.
 
+A name can be declared by another verb too, on a pattern that matches the same objects (`notes/{id}` and `notes/7`).
+The `PUT` is `409` `conflict`, storing nothing, when the other rule's owner owns the higher object on the path both
+patterns share, when your rule is `shared`, or when both verbs sit on the same pattern. The detail lists the names:
+rename them, or ask the other owner. Otherwise it is `204` with `Restact-Warning: property-overlap`, and the more
+specific pattern's rule applies alone. `GET …/history` (needs `write`) lists the overlaps in `propertyOverlaps`
+(`name`, `kind`: `same-level`, `instance-over-shared` or `deeper`, and `route` if you may read that verb).
+
 ## Idempotent redeploys
 
 `POST /act/modules` on a route you own **replaces** the verb — safe to re-run in
