@@ -20,6 +20,7 @@
 //! tree has no database harness (the PG legs are `scripts/postgres-test.sh`), so there is no PG
 //! cell here.
 
+use crate::bloat_log::bloat_log;
 use crate::drained;
 use crate::kill_on_drop::{KillOnDrop, SpawnOwned};
 use crate::private_tempdir;
@@ -713,7 +714,13 @@ fn a_directory_that_is_not_a_store_root_is_exit_two_with_nothing_on_stdout() {
     std::fs::create_dir(&empty).unwrap();
     let nofmt = parent.path().join("no-format");
     std::fs::create_dir_all(nofmt.join("store")).unwrap();
-    std::fs::write(nofmt.join("store").join("objects.json"), "{}").unwrap();
+    // A valid, empty object index, so the missing stamp is all that is wrong.
+    std::fs::write(
+        nofmt.join("store").join("objects.log"),
+        r#"9ae4c9b0 {"format":"restact-objects/1","epoch":"00000000000000000000000000000000","base":0}"#.to_owned()
+            + "\n",
+    )
+    .unwrap();
     let foreign = parent.path().join("foreign-format");
     std::fs::create_dir_all(foreign.join("store")).unwrap();
     std::fs::write(foreign.join("store").join("format.json"), r#"{"format":"restact-fsstore/999","createdAt":1}"#)
@@ -775,6 +782,7 @@ fn the_audit_writes_nothing_to_the_store_even_with_findings() {
             assert_eq!(h.deploy(Some(&mint("alice")), "ghost:hello"), 201);
             h.stop();
         }
+        bloat_log(d.path());
         let before = tree(d.path());
         let o = audit_with(d.path(), &guard_on(backend));
         assert_eq!(o.code, 3, "[{name}] control: the run had findings\n{}", o.dump());

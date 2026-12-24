@@ -26,6 +26,7 @@
 //! `cargo test -p restactd --test admin_durable -- reown_offline_392:: --test-threads=1`
 //! (PostgreSQL cells: add `--features postgres`).
 
+use crate::bloat_log::bloat_log;
 use crate::drained;
 use crate::kill_on_drop::{KillOnDrop, SpawnOwned};
 use crate::private_tempdir;
@@ -1058,6 +1059,7 @@ fn d6_a_dry_run_writes_no_audit_line() {
 fn d3_a_dry_run_changes_nothing_takes_no_lock_and_prints_what_the_real_run_prints() {
     require_js!();
     let a = fresh(&plain_base());
+    bloat_log(a.path());
     let before = tree(a.path(), false);
     let dry = go(a.path(), "bob", "alice", "ws/acme", &["--subtree", "--dry-run", "--no-secrets"], &[]);
     assert_eq!(dry.code, 0, "{}", dry.dump());
@@ -1070,12 +1072,57 @@ fn d3_a_dry_run_changes_nothing_takes_no_lock_and_prints_what_the_real_run_print
     // Beside a live server: the dry run reads, exits 0 and the server keeps its lock and store.
     let c = fresh(&plain_base());
     let h = boot(c.path(), &auth_env(INPROC, &[]));
+    bloat_log(c.path());
     let live_before = tree(c.path(), false);
     let live = go(c.path(), "bob", "alice", "ws/acme", &["--subtree", "--dry-run", "--no-secrets"], &[]);
     assert_eq!(live.code, 0, "a dry run runs beside a live server: {}", live.dump());
     assert_eq!(counts(live.done().unwrap()).0, 5, "{}", live.dump());
     assert_eq!(h.get(None, "/healthz").0, 200, "the server keeps serving");
     assert_eq!(tree(c.path(), false), live_before, "the server's holder text and store are untouched");
+}
+
+/// Only a server folds the object index log, so a booted one must.
+fn a_server_folds_the_object_index_log() {
+    require_js!();
+    for (name, backend) in BACKENDS {
+        let d = fresh(&plain_base());
+        let bloated = bloat_log(d.path());
+        let h = boot(d.path(), &auth_env(backend, &[]));
+        assert_eq!(h.get(Some(&mint("bob")), "/act").0, 200, "[{name}]");
+        let len = std::fs::metadata(d.path().join("store/objects.log")).unwrap().len();
+        assert!(len < bloated / 4, "[{name}] the log was not folded: {bloated} -> {len} bytes");
+        h.stop();
+    }
+}
+
+/// A worker never folds, so the server must after one has run, with no listing to prompt it.
+fn a_create_by_an_isolated_action_folds_the_object_index_log() {
+    require_js!();
+    let d = fresh(&plain_base());
+    let h = boot(d.path(), &auth_env(PROCESS, &[]));
+    let tok = mint("bob");
+    let make = r#"function invoke(i){ obj.setAt("made/by-action", "v", "1"); return "ok"; }"#;
+    assert_eq!(h.deploy(Some(&tok), "maker:make", make, ""), 201, "deploy");
+
+    // Appended behind the idle server, as earlier workers' creates would be: past its base plus 1 MiB.
+    let log = d.path().join("store/objects.log");
+    let mut added = String::new();
+    for i in 0..45_000 {
+        let json = format!(r#"{{"add":["grown/{i:06}"]}}"#);
+        added.push_str(&format!("{:08x} {json}\n", crc32fast::hash(json.as_bytes())));
+    }
+    std::fs::OpenOptions::new().append(true).open(&log).unwrap().write_all(added.as_bytes()).unwrap();
+    let header = |b: &[u8]| b.split(|c| *c == b'\n').next().unwrap().to_vec();
+    let grown = std::fs::read(&log).unwrap();
+
+    // Nothing from here to the check may make the server read the index: no listing, no data-plane write.
+    let (code, body) = h.call(Some(&tok), "POST", "/act/maker:make", "application/json", b"{}");
+    assert_eq!(code, 200, "invoke: {body}");
+    let after = std::fs::read(&log).unwrap();
+    assert!(header(&after) != header(&grown), "the log was not folded: {} -> {} bytes", grown.len(), after.len());
+    assert!(after.len() < grown.len() * 2 / 3, "{} -> {} bytes", grown.len(), after.len());
+    assert!(String::from_utf8_lossy(&after).contains("\"made/by-action\""), "the action's create is listed");
+    h.stop();
 }
 
 /// ADR-0131 D3 step 4: busy is exit 6 and names the holder; when the holder reads `server` the
@@ -1245,7 +1292,13 @@ fn d3_a_directory_that_is_not_a_store_root_is_exit_2_and_left_as_it_was() {
     std::fs::create_dir(&empty).unwrap();
     let nofmt = parent.path().join("no-format");
     std::fs::create_dir_all(nofmt.join("store")).unwrap();
-    std::fs::write(nofmt.join("store").join("objects.json"), "[]").unwrap();
+    // A valid, empty object index, so the missing stamp is all that is wrong.
+    std::fs::write(
+        nofmt.join("store").join("objects.log"),
+        r#"9ae4c9b0 {"format":"restact-objects/1","epoch":"00000000000000000000000000000000","base":0}"#.to_owned()
+            + "\n",
+    )
+    .unwrap();
     let foreign = parent.path().join("foreign-format");
     std::fs::create_dir_all(foreign.join("store")).unwrap();
     std::fs::write(foreign.join("store").join("format.json"), r#"{"format":"restact-fsstore/999","createdAt":1}"#)
@@ -2261,6 +2314,8 @@ fn reown_offline_392_batch_03() {
 fn reown_offline_392_batch_04() {
     batch!(
         d3_a_dry_run_changes_nothing_takes_no_lock_and_prints_what_the_real_run_prints,
+        a_server_folds_the_object_index_log,
+        a_create_by_an_isolated_action_folds_the_object_index_log,
         d3_busy_is_exit_6_and_a_server_holder_gets_the_admin_reown_hint,
         a_dropped_hold_releases_the_lock_while_a_forked_child_still_holds_a_copy_of_it,
         d3_the_lock_is_held_through_the_prompt_with_the_holder_reown,

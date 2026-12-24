@@ -23,6 +23,7 @@ mod build_info_478;
 mod build_runner_pins_t3;
 mod cli_505_dockerfile;
 mod connection_defaults_static;
+mod creation_rules_sites;
 mod doc_hidden_surface_845;
 mod engine_detail_names_no_principal;
 mod no_process_exit_in_lib_844;

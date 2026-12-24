@@ -210,8 +210,9 @@ An object path a verb names is never percent-decoded, so `%2e%2e` there is an or
 - `set(name, value)` writes it, or returns an error on a write-ACL denial (`forbidden`), when
   a write-once (`final`) property is already set (`property-final`), or `not-found` when the
   object exists but the caller may not read it. A creation the host refuses fails here, at the call.
-  For an object the caller may neither read nor write, a write over a per-object cap is `object-too-large`, and one that
-  would pass the caller's object limit if it created the object is `quota`, as for an absent object. Writes
+  For an object the caller may neither read nor write, it answers as on an absent object: a creation refusal
+  (`object-too-large`, then `quota` at the object limit, then `ancestor-claim`), else `not-found`. A held write that
+  breaks the size limit and another creation limit is refused for its size. Writes
   to the bound object are held until the verb returns and dropped if it fails. `set`, `set-at` and `set-at-if`
   refuse a name starting with `$` or `@` with `forbidden`, and a path, property name or value
   containing U+0000, or a path over 1024 bytes, with `invalid-input` before anything is buffered.
@@ -340,7 +341,8 @@ To record the real subject for a `prop:` matcher, use `object::set_subject(name)
 the subject of the principal the verb runs as. It returns no subject, but anyone with read
 access to the property can then read the real value.
 
-- An anonymous principal has no subject to store.
+- An anonymous principal has no subject to store: the call is refused, and for an object the caller may not read it
+  answers as for an absent one.
 - On a pairwise host, the caller needs the `identity:disclose` scope on a non-delegated
   credential unless the verb is running on its owner's own call chain.
 - That chain starts when an owner invokes their own verb directly, when a hook runs as its
