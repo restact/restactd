@@ -1174,7 +1174,7 @@ pub(crate) fn confirm_worker_confinement(
         if probe(&bare).is_ok() {
             tracing::warn!(
                 target: TARGET,
-                "warning: worker confinement: the seccomp socket filter is unavailable ({why}); {}=best-effort runs the workers with Landlock and no socket filter, so a worker can still open UDP, MPTCP and SCTP sockets",
+                "warning: worker confinement: the seccomp socket filter is unavailable ({why}); {}=best-effort runs the workers with Landlock and no socket filter, so a worker can still open UDP, MPTCP and SCTP sockets, start a process and run a program from memory",
                 confine::VARIABLE
             );
             plan = bare;
