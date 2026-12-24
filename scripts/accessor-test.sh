@@ -509,6 +509,10 @@ suite_lent_reads() {
   code "[$m] alice restores q"                    204 "${A[@]}" -X PUT -H "$JA" -d '{"q":"old"}' "$B/act/ln"
   body "[$m] runs as caller: the second get answers as the first" $'old\nok\nold' "${A[@]}" -X POST --data "$TWICE" "$B/act/ln/1:plain"
   body "[$m] though its child's write is stored"  '"q":"new"' "${A[@]}" "$B/act/ln"
+  # The same when the verb itself declares the property, which a verb that runs as its caller loads up front.
+  code "[$m] alice restores q again"              204 "${A[@]}" -X PUT -H "$JA" -d '{"q":"old"}' "$B/act/ln"
+  code "[$m] alice declares q on ln/1:lent"       204 "${A[@]}" -X PUT -H "$JA" -d "$PROPS" "$B/act/ln/1:lent/props"
+  body "[$m] runs_as=owner, declaring q: the second get reads the child's write" $'old\nok\nnew' "${BOB[@]}" -X POST --data "$TWICE" "$B/act/ln/1:lent"
 }
 
 # suite_manage_inherit <label>: under a marked anchor the `?meta=policy` read-back follows the
