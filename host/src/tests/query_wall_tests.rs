@@ -288,11 +288,11 @@ fn query_wall_deadline_outranks_the_caps() {
     }
 }
 
-/// A property-ordered query and a descending first page are one whole-prefix scan inside a single
-/// store call, so the per-batch check never runs in it: the store itself must stop at the deadline.
-/// The deadline passes inside the store call, before its first read (a hook on the call); the
-/// store must read nothing and the call ends `DeadlinePassed`, not `Unavailable`. Mem here; the
-/// filesystem store's mid-scan stop is the FIFO cells below. PostgreSQL ignores the field.
+/// A property-ordered query passes over the whole prefix inside one store call, so the store itself must stop
+/// at the deadline. A descending path page reads no record for its keys, so the check before its first load
+/// stops it. The deadline passes inside the key call, before its first read (a hook on the call): no record is
+/// read and the call ends `DeadlinePassed`, not `Unavailable`. Mem here; the filesystem store's mid-scan stop is
+/// the FIFO cells below.
 #[test]
 fn query_wall_whole_prefix_scan_stops_at_the_deadline() {
     for (what, order_by, descending) in [("descending", None, true), ("order_by", Some("v"), false)] {
@@ -349,6 +349,11 @@ fn fifos() -> Vec<String> {
     std::iter::once(0).chain(NEVER_WRITTEN_FROM..ROWS).map(row).collect()
 }
 
+/// A descending path-order page loads its rows last first.
+fn fifos_descending() -> Vec<String> {
+    std::iter::once(ROWS - 1).chain(0..10).map(row).collect()
+}
+
 /// Rows owned by bob under their own owner-only `$policy`: alice reads none, so her page never fills
 /// and the query keeps fetching batches.
 fn seed_rows(_exec: &WasmtimeExecutor, dir: &std::path::Path) {
@@ -386,11 +391,19 @@ fn query_wall_ends_at_the_wall_in_process() {
     assert_ends_at_wall("query in-process", out);
 }
 
-/// A descending first page and a property-ordered query read the whole prefix inside one store
-/// call; the rows from `p/r70` never come back, so a scan that carries on after the wall hangs.
+/// The last row is read first and held past the wall; rows below `p/r10` never come back, so a scan that
+/// carries on after the wall hangs.
 #[test]
 fn query_wall_descending_ends_at_the_wall_in_process() {
-    let Some(out) = run("js descending in-process", false, JS_DESCENDING) else { return };
+    let rig = Rig {
+        what: "js descending in-process",
+        process: false,
+        js_source: Some(JS_DESCENDING),
+        input: b"",
+        seed: seed_rows,
+        fifos: fifos_descending(),
+    };
+    let Some(out) = run_rig(rig) else { return };
     assert_ends_at_wall("js descending in-process", out);
 }
 

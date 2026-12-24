@@ -244,6 +244,10 @@ order, for a verb's `shape`. Mem and Fs skip-scan their sorted path index; Postg
 `object_attrs_parent_path` (migration 0021) over keys of at most 1,024 bytes. Store-parity tests pin that every store
 returns the same children in the same order.
 
+**Paged reads.** A listing or query takes sort keys from `Store::page_keys` and records from `Store::load_rows`,
+which stops after the record that passes its byte limit and fails once the call's deadline has passed.
+`Store::query` returns whole rows and serves the host's own scans.
+
 **Storage residency cap (ADR-0152).** `RESTACT_QUOTA_STORAGE_BYTES` caps the bytes each owner holds, kept
 beside the object count: `{owner:{n,bytes}}` in the Fs `object-counts.json` (an old-format or missing
 file is rebuilt under the lock) and a `bytes` column on the PostgreSQL `object_counts` (migration 0018).
