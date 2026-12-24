@@ -19,6 +19,8 @@
 //! Run with `CARGO_BUILD_JOBS=3 cargo test -p restactd verb_unlinkable -- --test-threads=2`.
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
+use std::collections::hash_map::RandomState;
+use std::hash::{BuildHasher, Hasher};
 use std::sync::Arc;
 
 use axum::body::Body;
@@ -504,6 +506,12 @@ fn code_of(body: &str) -> String {
         .unwrap_or_default()
 }
 
+/// An HS256 key made at run time, at the host's 32-byte minimum.
+fn jwt_key() -> String {
+    let part = || RandomState::new().build_hasher().finish();
+    format!("{:016x}{:016x}", part(), part())
+}
+
 /// A process-isolated host logs each unlinkable verb once across several calls, however many
 /// workers they spawn.
 fn a_process_isolated_host_logs_each_unlinkable_verb_once_across_calls() {
@@ -564,16 +572,16 @@ fn a_verb_returning_the_reserved_unlinkable_code_is_an_application_error_and_mar
 /// worker would apply: an owner-only verb refuses anonymous (401), another subject (403) and the
 /// wrong method (405) rather than revealing the link failure.
 fn a_known_unlinkable_verb_keeps_its_execute_policy_and_method_checks_under_process_isolation() {
-    const SECRET: &str = "unlinkable-test-secret-0123456789abcdef";
+    let key = jwt_key();
     // A real host with the default 7-day lifetime cap: `exp` must sit within it.
     let exp = crate::store::now_unix() + 86_400;
-    let token = |sub: &str| crate::auth::mint_hs256(&json!({"sub": sub, "exp": exp}), SECRET.as_bytes());
+    let token = |sub: &str| crate::auth::mint_hs256(&json!({"sub": sub, "exp": exp}), key.as_bytes());
     let case = &cases()[0];
     let route = format!("{}:probe", tag());
     let dir = seeded_dir(|fs| {
         seed_with(fs, &route, case, json!({"owner": "alice", "execute": ["owner"], "read": ["public"]}))
     });
-    let host = Host::start(dir.path(), true, Some(SECRET));
+    let host = Host::start(dir.path(), true, Some(&key));
     let bearer = |t: &str| format!("Bearer {t}");
     let (alice, bob) = (bearer(&token("alice")), bearer(&token("bob")));
     let path = format!("/act/{route}");
@@ -592,10 +600,10 @@ fn a_known_unlinkable_verb_keeps_its_execute_policy_and_method_checks_under_proc
 /// While a `readers:` rule cannot be checked, the parent does not name the link failure: the answer is the undecided
 /// `503` (ADR-0108 D7), and the `500` is back once the store reads again.
 fn a_known_unlinkable_verb_whose_readers_rule_cannot_be_checked_is_503_under_process_isolation() {
-    const SECRET: &str = "unlinkable-test-secret-0123456789abcdef";
+    let key = jwt_key();
     let exp = crate::store::now_unix() + 86_400;
     let bearer =
-        |sub: &str| format!("Bearer {}", crate::auth::mint_hs256(&json!({"sub": sub, "exp": exp}), SECRET.as_bytes()));
+        |sub: &str| format!("Bearer {}", crate::auth::mint_hs256(&json!({"sub": sub, "exp": exp}), key.as_bytes()));
     let (alice, bob) = (bearer("alice"), bearer("bob"));
     let case = &cases()[0];
     let (route, acl) = (format!("{}:probe", tag()), format!("{}acl", tag()));
@@ -607,7 +615,7 @@ fn a_known_unlinkable_verb_whose_readers_rule_cannot_be_checked_is_503_under_pro
             json!({"owner": "alice", "execute": [format!("readers:{acl}")], "read": ["public"]}),
         )
     });
-    let host = Host::start(dir.path(), true, Some(SECRET));
+    let host = Host::start(dir.path(), true, Some(&key));
     let path = format!("/act/{route}");
     let call = || host.request("GET", &path, &[("Authorization", &bob)], "");
     let object = json!({"$policy": {"read": ["public"], "write": ["owner"], "delete": ["owner"]}}).to_string();
