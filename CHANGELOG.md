@@ -216,6 +216,7 @@ First public release candidate of restactd, v0.1.0-rc.1: the reference host for 
 - `restact mcp` and `restact deploy` take exactly `application/json` on a JavaScript or Python verb for the default type. The bridge's `deploy_verb` used to send it back as declared on a redeploy with options, so a component that later replaced the script kept answering as JSON, and `restact deploy` warned that `--produces` would be cleared. A script that did declare `application/json` answers the same after such a redeploy, but the type is no longer stored as declared, so a component that later replaces the script, or overrides it at a child path, does not inherit it. A `.wasm` file over such a script still gets the warning.
 - The resource URIs of `restact mcp` are percent-encoded, so a listed object whose name holds a space, `%`, `?`, `#` or a non-ASCII character reads back.
 - When discovery fails at startup, `restact mcp` logs why (a redirect, an HTTP status or an invalid document) and says `unreachable` only for a connection failure or a timeout. A discovery redirect's `Location` is shown without userinfo, query or fragment, in the log and in every error.
+- An id in the path of `/operations/{id}`, `/act/schedules/{id}`, `/act/subscriptions/{id}` or `/act/tokens/grants/{id}` that is not valid UTF-8 is refused `400` `invalid-input` with a problem body, as an object path already was. It used to answer in plain text.
 
 ### Compatibility
 

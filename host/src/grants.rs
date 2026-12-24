@@ -22,7 +22,7 @@
 use std::sync::{Arc, LazyLock};
 
 use axum::body::Body;
-use axum::extract::{ConnectInfo, Path, RawQuery, State};
+use axum::extract::{ConnectInfo, RawQuery, State};
 use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
 use axum::response::Response;
 use axum::routing::any;
@@ -33,7 +33,7 @@ use sha2::{Digest, Sha256};
 
 use crate::app_state::AppState;
 use crate::auth::Principal;
-use crate::http_util::{json_response, options_response, problem, problem_value};
+use crate::http_util::{json_response, options_response, problem, problem_value, ItemId};
 use crate::store::{now_unix, GrantActor, GrantRecord, GrantSnapshot, PendingCode, SecretRotation};
 
 /// `grantTtl.defaultSeconds` (D12 reference value): one hour.
@@ -655,7 +655,7 @@ fn own_live(st: &AppState, subject: &str, id: &str, now: u64) -> std::io::Result
 }
 
 /// `GET /act/tokens/grants/{id}` (D2).
-async fn get_grant(State(state): State<Arc<AppState>>, headers: HeaderMap, Path(id): Path<String>) -> Response {
+async fn get_grant(State(state): State<Arc<AppState>>, headers: HeaderMap, ItemId(id): ItemId) -> Response {
     let (_, subject) = match gate(&state, &headers, false, &[]).await {
         Ok(v) => v,
         Err(r) => return r,
@@ -676,7 +676,7 @@ async fn get_grant(State(state): State<Arc<AppState>>, headers: HeaderMap, Path(
 async fn patch_grant(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
-    Path(id): Path<String>,
+    ItemId(id): ItemId,
     body: axum::body::Bytes,
 ) -> Response {
     let (principal, subject) = match gate(&state, &headers, true, &body).await {
@@ -725,7 +725,7 @@ async fn patch_grant(
 
 /// `DELETE /act/tokens/grants/{id}` (D2): `204`, the grant is revoked (its
 /// record is removed). Again, or for another's grant: `404`.
-async fn delete_grant(State(state): State<Arc<AppState>>, headers: HeaderMap, Path(id): Path<String>) -> Response {
+async fn delete_grant(State(state): State<Arc<AppState>>, headers: HeaderMap, ItemId(id): ItemId) -> Response {
     let (_, subject) = match gate(&state, &headers, false, &[]).await {
         Ok(v) => v,
         Err(r) => return r,
