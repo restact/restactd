@@ -197,6 +197,7 @@ First public release candidate of restactd, v0.1.0-rc.1: the reference host for 
 - `restact mcp` reports a successful answer that is not JSON from the object listing, a verb management call, a registration or a deploy as an error, in tools and in `resources/list`, and says when a write may have been applied.
 - `restact mcp` resolves a relative `Location` against the URL of the request that returned it, so its `get_object` hint names the right object under a path prefix.
 - `restact` and `restact mcp` name the target of a redirect they refuse without its userinfo, query or fragment. They used to print the `Location` as sent, signed query strings and passwords included.
+- `restact mcp` and the `restact` client library read a `Location` that holds non-ASCII characters sent as raw UTF-8, as the command line does. They used to report the header as missing.
 - The resource URIs of `restact mcp` are percent-encoded, so a listed object whose name holds a space, `%`, `?`, `#` or a non-ASCII character reads back.
 - When discovery fails at startup, `restact mcp` logs why (a redirect, an HTTP status or an invalid document) and says `unreachable` only for a connection failure or a timeout. A discovery redirect's `Location` is shown without userinfo, query or fragment, in the log and in every error.
 
