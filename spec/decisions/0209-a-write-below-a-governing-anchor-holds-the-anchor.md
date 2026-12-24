@@ -106,9 +106,10 @@ taken once, exclusively. In-process and file locks keep the default: the in-proc
 stream of shared `flock` holders can starve the owner's exclusive request. So on the filesystem and in-memory stores,
 creations under one anchor take turns, and so do creations under one missing parent.
 
-**D6. The walk reads a fresh index.** The descendant walk drops the store's cached path list before its first page. It
-holds the anchor's lock, so every write that held that lock before it has finished. This is one more parse of the index
-file on the filesystem store and nothing on the others.
+**D6. The walk reads a fresh index.** The descendant walk drops the store's cached path list before its first page. At
+commit it holds the anchor's lock, so every write that held that lock before it has finished; the call-time check of a
+buffered verb delete (ADR-0208) walks with no lock, and the commit walks again under it. Each walk is one more parse of
+the index file on the filesystem store (two for a buffered verb delete) and nothing on the others.
 
 ## Alternatives considered
 
