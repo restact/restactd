@@ -1,8 +1,8 @@
 # Per black-box suite: assertion sites, then RESTACT_ISOLATION=process occurrences (scripts/ci/check-suite-floors.sh); a suite may not hold fewer.
 # Regenerate with scripts/ci/check-suite-floors.sh --update (raises, never lowers or drops); lower a line only on purpose.
-accessor-test.sh 435 8
+accessor-test.sh 472 8
 auth-test.sh 359 5
-binary-test.sh 476 13
+binary-test.sh 483 13
 body-budget-test.sh 170 3
 body-deadline-test.sh 45 1
 cas-test.sh 952 11
@@ -31,7 +31,7 @@ query-test.sh 300 5
 quota-deploy-test.sh 63 0
 quota-test.sh 364 14
 read-limit-test.sh 71 0
-replay-floor-test.sh 314 6
+replay-floor-test.sh 338 6
 response-budget-test.sh 95 2
 schedule-test.sh 268 8
 sdk-http-world-test.sh 6 0

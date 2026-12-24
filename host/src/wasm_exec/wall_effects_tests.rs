@@ -51,6 +51,7 @@ fn bound_frame(exec: &Arc<WasmtimeExecutor>) -> HostState {
         pending_create: false,
         ancestry_checked: None,
         inherited: BTreeMap::new(),
+        inherited_bytes: 0,
         stored_instance: BTreeMap::new(),
         inherit_checked: HashSet::new(),
         deleted: false,

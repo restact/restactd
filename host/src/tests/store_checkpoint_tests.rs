@@ -172,7 +172,7 @@ fn verify_store_root_rejects_each_corruption() {
                 fs::write(p, v.to_string()).unwrap();
             }),
         ),
-        ("objects.json that is not JSON", Box::new(|s| fs::write(s.join("objects.json"), "nope").unwrap())),
+        ("objects.log that is not a log", Box::new(|s| fs::write(s.join("objects.log"), "nope").unwrap())),
         (
             "a state file that is not JSON",
             Box::new(|s| {
@@ -236,7 +236,7 @@ fn live_copy_takes_index_files_then_state_then_blobs() {
     let names: Vec<String> =
         plan.iter().map(|p| p.strip_prefix(root.path()).unwrap().to_string_lossy().into_owned()).collect();
     let pos = |n: &str| names.iter().position(|x| x == n).unwrap_or_else(|| panic!("{n} is in the plan: {names:?}"));
-    let last_index = ["deployments.json", "objects.json", "registrations.json", "grants.json", "format.json"]
+    let last_index = ["deployments.json", "objects.log", "registrations.json", "grants.json", "format.json"]
         .iter()
         .map(|n| pos(n))
         .max()
@@ -399,7 +399,7 @@ fn snapshot_files_do_not_inherit_the_source_modes() {
 /// left behind shows how far it got: the index files before `state/`, and `state/` before `blobs/`.
 #[test]
 fn the_real_checkpoint_copies_index_files_then_state_then_blobs() {
-    let index = ["deployments.json", "objects.json", "registrations.json", "grants.json", "format.json"];
+    let index = ["deployments.json", "objects.log", "registrations.json", "grants.json", "format.json"];
     // Stop at state/: every index file is already there, blobs/ is not.
     let root = tempfile::tempdir().unwrap();
     let store = populated(root.path());
@@ -558,40 +558,42 @@ fn a_file_swapped_in_during_the_copy_is_refused_without_hanging() {
     }
 }
 
-/// A wrongly typed `objects.json` makes serde quote the offending value, which no log line may
-/// carry (ADR-0100 D10). The read path and the snapshot check report the parse position only.
+/// No log line may carry what a damaged index line holds (ADR-0100 D10): a write, the snapshot
+/// check and the boot open name the file and the byte only.
 #[test]
 fn a_wrongly_typed_object_index_is_reported_by_position_never_by_value() {
-    // (the damaged bytes, the sentinel serde would echo)
-    let cases = [(r#""SENTINEL-index""#, "SENTINEL-index"), ("[8675309867]", "8675309867")];
-    for (garbage, sentinel) in cases {
-        let serde = serde_json::from_slice::<std::collections::BTreeSet<String>>(garbage.as_bytes()).unwrap_err();
-        assert!(serde.to_string().contains(sentinel), "control: serde's own text quotes the value");
-        let position = format!("{:?} error at line {} column {}", serde.classify(), serde.line(), serde.column());
-
+    // (the damaged line's JSON, what it must not echo); each carries a right checksum
+    let cases = [
+        (r#""SENTINEL-value""#, "SENTINEL-value"),
+        (r#"{"add":[8675309867]}"#, "8675309867"),
+        (r#"{"add":["secret/SENTINEL-path",7]}"#, "SENTINEL-path"),
+        (r#"{"SENTINEL-key":["a"]}"#, "SENTINEL-key"),
+    ];
+    for (json, sentinel) in cases {
         let root = tempfile::tempdir().unwrap();
         let store = populated(root.path());
-        let index = root.path().join("objects.json");
-        fs::write(&index, garbage).unwrap();
-
-        let read = store.put_attrs("docs/new", &BTreeMap::new()).expect_err("a damaged index refuses").to_string();
-        assert!(!read.contains(sentinel), "the read error echoes the value");
+        let index = root.path().join("objects.log");
+        let mut bytes = fs::read(&index).unwrap();
+        let at = bytes.len();
+        bytes.extend(format!("{:08x} {json}\n", crc32fast::hash(json.as_bytes())).into_bytes());
+        fs::write(&index, bytes).unwrap();
         let expected = format!(
-            "{} is corrupt ({position}); the object index cannot be read and the file was left untouched",
+            "{} is damaged at byte {at}; the object index cannot be read and the file was left untouched",
             index.display()
         );
-        assert!(read == expected, "the read error is not the path, the position and the fixed sentence");
+
+        let write = store.put_attrs("docs/new", &BTreeMap::new()).expect_err("a damaged index refuses").to_string();
+        assert!(!write.contains(sentinel), "the write error echoes the line");
+        assert!(write == expected, "the write error is not the path, the byte and the fixed sentence");
 
         let check = verify_store_root(root.path()).expect_err("a damaged index fails the check");
-        assert!(!check.contains(sentinel), "the snapshot check echoes the value");
-        let prefix = format!("{}: objects.json is corrupt", root.path().display());
-        assert!(check.starts_with(&prefix), "the check does not name the store and the file");
-        assert!(check.contains(&position), "the check does not name the position");
+        assert!(!check.contains(sentinel), "the snapshot check echoes the line");
+        assert!(check == expected, "the check is not the path, the byte and the fixed sentence");
 
         drop(store);
         let open = FsStore::open(root.path()).err().expect("the boot open refuses").to_string();
-        assert!(!open.contains(sentinel), "the open refusal echoes the value");
-        assert!(open.contains(&position), "the open refusal does not name the position");
+        assert!(!open.contains(sentinel), "the open refusal echoes the line");
+        assert!(open.contains(&expected), "the open refusal does not name the file and the byte");
         assert!(open.ends_with("then start the host again"), "the open refusal lost its remedy");
     }
 }

@@ -36,6 +36,46 @@ pub(crate) fn register_stub_route(inner: &crate::wasm_exec::WasmtimeExecutor, ro
     inner.register_native_verb(route, spec, Arc::new(|_| Ok(Vec::new())));
 }
 
+/// Declares `members` on every object `route` binds, readable only by `read` (a stub verb carries the declaration).
+pub(crate) fn declare_members(
+    exec: &crate::wasm_exec::WasmtimeExecutor,
+    route: &str,
+    members: &[&str],
+    read: Vec<crate::policy::Subject>,
+) {
+    let mut spec = crate::wasm_exec::NativeVerbSpec::new(
+        crate::wasm_exec::VerbKind::Action,
+        crate::policy::Policy::default_for("alice"),
+    );
+    spec.data_properties = members
+        .iter()
+        .map(|name| crate::policy::PropertyDef {
+            name: name.to_string(),
+            scope: crate::policy::PropScope::Instance,
+            final_: false,
+            ty: None,
+            default: None,
+            inherit: false,
+            acl: crate::policy::PropAcl { read: read.clone(), write: vec![crate::policy::Subject::Owner] },
+        })
+        .collect();
+    exec.register_native_verb(route, spec, Arc::new(|_| Ok(Vec::new())));
+}
+
+/// Runs `f` and returns its result with every log event it raised, as `(target, message)`.
+pub(crate) fn logged<T>(f: impl FnOnce() -> T) -> (T, Vec<(String, String)>) {
+    use tracing_subscriber::layer::SubscriberExt as _;
+    crate::telemetry::test_capture::keep_callsite_registry_in_many_mode();
+    let layer = crate::telemetry::test_capture::CaptureLayer::new();
+    let out = tracing::subscriber::with_default(tracing_subscriber::registry().with(layer.clone()), || {
+        tracing::callsite::rebuild_interest_cache();
+        f()
+    });
+    let events =
+        layer.events().into_iter().map(|e| (e.target, e.fields.get("message").cloned().unwrap_or_default())).collect();
+    (out, events)
+}
+
 /// The request that writes a secrets-mount value. Tests whose subject is not the write door use this or [`seal`], so
 /// a change of door is one edit. `path` is the object path, with or without `/act/`; no token sends it anonymously.
 pub(crate) fn seal_request(token: Option<&str>, path: &str, value: &str) -> axum::http::Request<axum::body::Body> {

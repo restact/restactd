@@ -119,6 +119,8 @@ used through a typed interface additionally carries (string values; JSON-encoded
 | `pricing` | no | JSON-encoded per-million-token USD micros `{"inputPerMTok", "outputPerMTok", "cacheReadPerMTok"}`: the owner's statement of the counterparty's price list, used for Tier-2 reconciliation (D5). The host never knows true billing; every usd figure it records is a **vendor estimate** and is labeled so. |
 | `estimateUsdMicrosPerCall` | yes when `meterTier` ≥ `"1"` | The conservative per-call reservation (D5/D6). |
 
+Absent means that the record does not store the member. A call is refused before anything is reserved, `egress-connector-invalid` for a connector and `budget-unconfigured` for a budget, when the record stores a member the host needs and may not read; the answer does not name the member.
+
 **Budget binding is by owner equality** (amendment item 1). Both records carry their own `$policy` (D1 rule 1
 and D6's `budget-ungoverned` rule), so the effective `$owner` of each is its own stored `$owner`
 ([ADR-0062] resolution step 1), and the check is a **string equality on the two stored `$owner`
@@ -281,6 +283,8 @@ Top-level members (owner-written through the ordinary data plane; **never** writ
 | `periodSeconds` | The period length, seconds. |
 | `subCeilings` | JSON-encoded `{"<principal>": {"ceilingUsdMicros": "<n>"}, …}`. Each entry is an object so a per-principal member can be added later without re-shaping the map. A principal absent from the map is bounded by the root ceiling only. |
 | `totals` | JSON-encoded, the **accrual envelope**, the one member the host writes. |
+
+Absent means that the record does not store the member. A call is refused before anything is reserved, `egress-connector-invalid` for a connector and `budget-unconfigured` for a budget, when the record stores a member the host needs and may not read; the answer does not name the member.
 
 An absent `ceilingUsdMicros`, `ceilingCalls`, `periodSeconds` or `subCeilings` means no such bound. A
 present one that is not a decimal-integer string (for `subCeilings`: not a string holding a JSON object,

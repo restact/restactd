@@ -16,6 +16,7 @@ curl -gsS "$BASE/act/docs/page"        # → {"title":"Hello","body":"…"}
 - A plain `GET`, `PUT` or `DELETE` takes no query parameter (`DELETE` takes `_cascade`, see below): `?zz=1` is `400` once the caller is authorized, so a
   link with a cache-busting or tracking parameter fails. A `:get` HTTP accessor with `*` in `request_query` accepts it.
 - Per-property write ACLs and `final` (write-once) are honored per field.
+- Inherited values and used defaults a caller may read are bounded at 32 MiB parsed per read: past that, `GET`/`HEAD` and a write with `If-Match` answer `507` `memory-limit`. A bound verb is not refused: each `get` resolves its value when asked, and repeated gets may then see a concurrent write. A `runs_as=owner` verb, a verb it composes, a hook or a firing reads an inherited value each time it asks.
 - Caps: ~1024 properties / ~1 MiB / 24 MiB once parsed (the host's estimate of memory) per object (`413` beyond); a JSON document over ~1M values or ~65k objects is `400`; writes are metered
   against the per-tenant quota.
 
@@ -67,7 +68,7 @@ A caller who may read an object but not write or delete it gets `403`, never `41
 who may not read an existing object is answered as if it were absent: `GET` and `DELETE` are the plain
 `404`, and a `PUT` to it gets the answer the same `PUT` gets at an absent path (the creation rules' `403`
 or `404` where they refuse it, then the outcome of any `If-Match` / `If-None-Match` against nothing, then
-`413` `object-too-large` where the write alone is over a per-object cap, `429` `quota` where you are at the object limit, else `404` with nothing written). A `PUT` to a path with nothing stored creates
+`413` `object-too-large` where the write alone is over a per-object cap, `429` `quota` where you are at the object limit, `409` `ancestor-claim`, else `404` with nothing written). A `PUT` to a path with nothing stored creates
 the object, subject to the creation rules; on a readable object the caller cannot delete, `DELETE` is `403`. `If-Match` (a list or `*`) is always `412` for a caller who may write the object but not read it, since they hold no `ETag`. On a secrets mount a `PUT` of a
 reference's members takes these preconditions as usual, but `DELETE` accepts only `If-None-Match: *` (`412` when the
 reference exists; `If-Match` is `400`).
@@ -90,7 +91,7 @@ curl -gsS "$BASE/act/users/alice/avatar" -o got.png    # bytes + stored type + E
 ```
 
 - Over the server's blob cap → `413`.
-- A binary value and JSON properties sit side by side on one object: a binary `PUT` leaves the properties, a JSON `PUT` leaves the binary value, and `GET` serves the binary value when one is stored. A compiled verb can write one too (`set-bytes` / `set-bytes-at`, feature `object-binary-write`), authorized as a binary `PUT` by the principal the verb runs as; a JSON media type is `invalid-input`, over the size cap `object-too-large`, over the storage quota `quota`. Script verbs can read and remove (`remove-bytes`) but not write. A verb can also delete an object (`delete` / `delete-at`, feature `object-delete`) with a data-plane `DELETE`'s authority.
+- A binary value and JSON properties sit side by side on one object: a binary `PUT` leaves the properties, a JSON `PUT` leaves the binary value, and `GET` serves the binary value when one is stored. The per-object caps count the properties and the small reference to the bytes together, so a binary write can be `413` `object-too-large` too. A compiled verb can write one too (`set-bytes` / `set-bytes-at`, feature `object-binary-write`), authorized as a binary `PUT` by the principal the verb runs as; a JSON media type is `invalid-input`, over the size cap `object-too-large`, over the storage quota `quota`. Script verbs can read and remove (`remove-bytes`) but not write. A verb can also delete an object (`delete` / `delete-at`, feature `object-delete`) with a data-plane `DELETE`'s authority.
 - A binary write (`PUT` or a verb's `set-bytes`) fires the same lifecycle hooks and events as a JSON write (`onCreate` new, `onChange` existing), payload unchanged and without the bytes; a refused write fires nothing.
 - A store error reading a binary value → `503` (never `404`); a `$blob` reference whose bytes are missing or corrupt → `500`. A verb's `get-bytes`, `get`, `get-at`, `shape` and `shape-at` fail with the same status on a store fault. A read that keeps losing a race with an overwrite of the same object, or a binary write whose bytes were reclaimed before it committed, is `503` (retry). Bytes are deleted once no object references them.
 - A body-inspecting proxy in front of the host must read bodies the same way; see "Running behind a filtering proxy" in the host's `docs/operate/production.md`.

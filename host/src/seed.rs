@@ -13,7 +13,7 @@ use crate::store::{self, Attrs};
 use crate::wasm_exec::{DeployError, DeployOptions, VerbKind};
 use crate::write_rules::{
     canonical_call_entry, check_description_len, check_members, check_presentation_kind, check_produces_len,
-    check_produces_media, effective_produces, Refusal, WriteRules,
+    check_produces_media, Refusal, WriteRules,
 };
 use crate::AppState;
 use serde_json::{Map, Value};
@@ -591,7 +591,7 @@ fn plan_verb(
         grant_data: grants.data,
         grant_event: grants.event,
         grant_llm: grants.llm,
-        produces: effective_produces(produces, media),
+        produces: produces.map(String::from),
         description: description.map(String::from),
         requires: Vec::new(),
         schemas: Default::default(),
@@ -1203,11 +1203,7 @@ mod tests {
             "every grant defaults to deny"
         );
         assert_eq!(a.opts.kind, VerbKind::Action);
-        assert_eq!(
-            a.opts.produces.as_deref(),
-            Some("application/json"),
-            "a script entry that names none is declared JSON"
-        );
+        assert_eq!(a.opts.produces, None, "a script entry that names none stores no declaration");
         assert!(a.opts.deployed_by.is_none());
         let Body::Verb(b) = &p.dirs[0].entries[1].body else { panic!("verb") };
         assert_eq!(b.opts.policy.execute, vec![Subject::Role("editor".into())]);

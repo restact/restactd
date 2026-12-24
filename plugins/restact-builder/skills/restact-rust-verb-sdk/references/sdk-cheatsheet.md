@@ -95,7 +95,7 @@ the caller's execute permission, then uses the verb owner's subject alone.
 ```rust
 use restact_sdk::object;
 object::get("title")               -> Option<PropertyValue>        // None if absent OR read-denied
-object::set("views", PropertyValue::Json("42".into())) -> Result<(), Error>       // side effect; action-only; `forbidden`; for an object the caller can neither read nor write, `object-too-large` over a per-object cap, `quota` at the object limit, else `not-found`
+object::set("views", PropertyValue::Json("42".into())) -> Result<(), Error>       // side effect; action-only; `forbidden`; for an object the caller can neither read nor write, a creation's refusal (`object-too-large`, then `quota`, then `ancestor-claim`), else `not-found`
 object::get_at("docs/intro", "n")  -> Option<PropertyValue>        // another object, ACL-gated
 object::set_at("docs/intro", "n", PropertyValue::Text("1".into())) -> Result<(), Error>   // cross-object write, subject to the object policy and property ACL
 // PropertyValue = Text(String) | Json(String): a JSON string vs any other JSON value as text (typed-values); feature `json` adds TryFrom<serde_json::Value> both ways
@@ -109,7 +109,7 @@ object::set_at_if(p, n, v, Some("old")) -> Result<(), Error> // per-property com
 object::query(prefix, Some("ord"), false, None, 200, cursor) -> QueryPage // ACL-filtered, ordered page of objects under a prefix (empty, or ending in `/` and able to begin an object path, else `invalid-input`): (prefix, order_by, descending, predicate Option<(name, value)>, limit, cursor Option<&QueryCursor>); the host clamps `limit`; thread page.cursor back in unchanged; past the wall-clock limit the invocation ends with `timeout`
 object::get_bytes()                -> Option<(String, Vec<u8>)>   // (content_type, bytes) of this' $blob
 object::get_bytes_at("users/a/avatar") -> Option<(String, Vec<u8>)>
-object::set_bytes("image/png", &data)  -> Result<(), Error>  // write this' binary value (compiled verbs only; script tiers read and remove, never write); needs host feature `object-binary-write`; capped by the blob limit and quota
+object::set_bytes("image/png", &data)  -> Result<(), Error>  // write this' binary value (compiled verbs only; script tiers read and remove, never write); needs host feature `object-binary-write`; capped by the blob limit, the per-object caps and quota
 object::remove_bytes() / object::remove_bytes_at(path) -> Result<(), Error>  // remove the binary value only; ok when none; needs `object-binary-write`
 object::delete() / object::delete_at(path) -> Result<(), Error>  // delete an object as a data-plane DELETE by the runs-as principal; needs host feature `object-delete`; `not-found`, `forbidden`, `object-binding` (strict binding, a verb is anchored there), `conflict` on a later write to the path
 object::set_bytes_at("users/a/avatar", "image/png", &data) -> Result<(), Error>

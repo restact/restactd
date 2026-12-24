@@ -985,12 +985,17 @@ impl EventBus {
         }
     }
 
-    /// Record that this worker stamped `pending` on `path`, for the response to report.
+    /// Record that this worker is about to store `pending` on `path`: for the response to report, and named to the
+    /// parent now in case no response follows.
     pub fn note_pending(&self, path: &str) {
-        let mut p = self.pending.lock_safe();
-        if p.paths.len() < MAX_PENDING_MARKS && !p.paths.iter().any(|x| x == path) {
+        {
+            let mut p = self.pending.lock_safe();
+            if p.paths.len() >= MAX_PENDING_MARKS || p.paths.iter().any(|x| x == path) {
+                return;
+            }
             p.paths.push(path.to_string());
         }
+        crate::frames::report_mark(path);
     }
 
     /// The paths this worker stamped `pending`, for the parent to replace.
