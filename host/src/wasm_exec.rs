@@ -3859,6 +3859,7 @@ impl HostState {
                 let mut write = Creation {
                     held: true,
                     creates: d.pending_create,
+                    recreates: self.call_stack.recreates(&d.object_path),
                     counted: leaves_set(&d.wrote_instance, &d.instance_attrs),
                     pending,
                     sized: Some(SizedRow {
@@ -4226,6 +4227,7 @@ impl HostState {
         let mut write = Creation {
             held: true,
             creates: d.pending_create,
+            recreates: cs.recreates(path),
             counted: leaves_set(&d.wrote_instance, &d.instance_attrs),
             pending,
             sized: Some(SizedRow { base: &candidate, extra: None, stamps_owner: false }),
@@ -4313,6 +4315,7 @@ impl HostState {
             let mut write = Creation {
                 held: true,
                 creates: buf.pending_create,
+                recreates: cs.recreates(path),
                 counted: leaves_set(&buf.wrote, &buf.attrs),
                 pending: pending_creates,
                 sized: Some(SizedRow { base: &candidate, extra: None, stamps_owner: false }),
@@ -4373,6 +4376,7 @@ impl HostState {
             None => return Err(ie("forbidden", "object-data state unavailable".into())),
         };
         let pending_creates = self.call_stack.pending_creations(&ctx, &self.principal, Some(d), &path);
+        let recreates = self.call_stack.recreates(&path);
         if !d.foreign.contains_key(&path) {
             if d.foreign.len() >= MAX_FOREIGN_PATHS {
                 return Err(ie(
@@ -4479,6 +4483,7 @@ impl HostState {
                 let mut write = Creation {
                     held: true,
                     creates: buf.pending_create,
+                    recreates,
                     counted: leaves_set(&buf.wrote, &buf.attrs),
                     pending: pending_creates,
                     sized: Some(SizedRow {
@@ -8856,6 +8861,11 @@ impl CallStack {
             .map(|(p, _)| p.as_str())
             .collect();
         pending.len() as u64
+    }
+
+    /// Whether the last store write at `path` was a delete, so a write there creates the object again.
+    fn recreates(&self, path: &str) -> bool {
+        self.pending.lock_safe().now.get(path) == Some(&false)
     }
 
     /// Count the frame's pending creations in what it calls or fires until the guard is dropped.

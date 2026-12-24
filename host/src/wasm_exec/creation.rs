@@ -86,6 +86,8 @@ pub(super) struct Creation<'a, 'h> {
     pub(super) held: bool,
     /// False for a write of a stored object, which takes no place in the owner's count and claims no path.
     pub(super) creates: bool,
+    /// The invocation deleted the stored object, so the write takes a place in the count again.
+    pub(super) recreates: bool,
     /// The answer for an object the caller may not read: nothing is admitted, so no exemption is logged.
     pub(super) hidden: bool,
     pub(super) sized: Option<SizedRow<'a>>,
@@ -114,6 +116,7 @@ impl<'a> Creation<'a, '_> {
             pre: None,
             held: false,
             creates: false,
+            recreates: false,
             hidden: false,
             sized: None,
             counted: false,
@@ -210,7 +213,7 @@ impl ExecCtx {
                     }
                 }
                 CreationRule::Count => {
-                    if c.creates && !c.counted {
+                    if (c.creates || c.recreates) && !c.counted {
                         self.check_object_count(c.path, c.principal, c.pending)?;
                     }
                 }
