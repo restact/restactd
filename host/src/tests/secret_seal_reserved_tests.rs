@@ -120,7 +120,7 @@ async fn callers(r: &Rig) -> Vec<(&'static str, Option<&'static str>, Option<Str
         ("the owner", Some("alice"), Some(token("alice"))),
         ("another user", Some("bob"), Some(token("bob"))),
         ("anonymous", None, None),
-        ("a delegated token", Some("alice"), Some(delegated(r, json!({})).await)),
+        ("a delegated token", Some("alice"), Some(delegated(r, json!({"read_only": false})).await)),
     ]
 }
 

@@ -248,6 +248,7 @@ impl Rig {
         inner.set_egress_config(egress.clone());
         let quotas = inner.ctx().quotas().clone();
         inner.set_secrets_mount_pattern(Some(MOUNT.to_string()));
+        inner.pin_secret_seal(MOUNT);
         inner.set_secrets_backend(wrapped.clone());
         let exec: Arc<dyn crate::executors::Executor> = match o.be {
             Be::InProc => Arc::new(inner),
