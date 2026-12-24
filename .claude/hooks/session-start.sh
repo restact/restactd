@@ -7,7 +7,10 @@
 # lines, and every line is length-bounded. The caps are constants on purpose; do not make them
 # overridable, since a larger value pushes the output past the limit.
 set -u
-export LC_ALL=C.UTF-8 # cut -c counts characters, never splitting a multi-byte sequence
+# A UTF-8 locale, so that cut -c counts characters and never splits one. Older macOS has no C.UTF-8.
+for l in C.UTF-8 en_US.UTF-8; do
+  if [ "$(printf '\342\200\224' | LC_ALL=$l wc -m 2>/dev/null | tr -d ' ')" = 1 ]; then export LC_ALL=$l; break; fi
+done
 INPUT=$(cat)
 SRC=$(echo "$INPUT" | jq -r '.source // "unknown"')
 SID=$(echo "$INPUT" | jq -r '.session_id // empty')
@@ -21,6 +24,12 @@ HEAD_MAX=1800  # characters of the head kept when trimming
 TAIL_MAX=4800  # characters of the Next section (or file tail) kept when trimming
 INDEX_LINES=8
 
+# valid: stdin without its invalid UTF-8 sequences, at which macOS sed and cut stop.
+valid() { if command -v iconv >/dev/null; then iconv -c -f UTF-8 -t UTF-8 2>/dev/null; else cat; fi; }
+
+# count -l|-m: wc of stdin without the padding BSD wc adds.
+count() { wc "$1" | tr -d ' '; }
+
 # budget MAX: copy whole lines from stdin while the running character count stays within MAX.
 budget() { awk -v max="$1" '{ n += length($0) + 1; if (n > max) exit; print }'; }
 
@@ -29,28 +38,30 @@ print_own() {
   local f=$1 r=$2 tmp total hend anchor start
   tmp=$(mktemp "${TMPDIR:-/tmp}/session-start.XXXXXX") || return
   # BSD, macOS and musl regex libraries cap a repeat count at 255, so LINE_MAX is matched in 100s.
-  sed -E "s/^((.{100}){$((LINE_MAX / 100))}).+\$/\\1 […line cut]/" "$f" >"$tmp"
-  total=$(wc -l <"$tmp")
-  if [ "$(wc -m <"$tmp")" -le "$WHOLE_MAX" ]; then
+  # A failing sed must not lose the handoff: cut bounds the lines without the mark.
+  valid <"$f" | sed -E "s/^((.{100}){$((LINE_MAX / 100))}).+\$/\\1 […line cut]/" >"$tmp" \
+    || valid <"$f" | cut -c1-"$LINE_MAX" >"$tmp"
+  total=$(count -l <"$tmp")
+  if [ "$(count -m <"$tmp")" -le "$WHOLE_MAX" ]; then
     cat "$tmp"
     rm -f "$tmp"
     return
   fi
-  hend=$(budget "$HEAD_MAX" <"$tmp" | wc -l)
+  hend=$(budget "$HEAD_MAX" <"$tmp" | count -l)
   [ "$hend" -ge 1 ] || hend=1
   head -n "$hend" "$tmp"
   # The real Next section: the FIRST heading or bold label; else the last bare "Next" line.
-  anchor=$(grep -niE '^(#+[[:space:]]*|\*\*)next\b' "$tmp" | head -1 | cut -d: -f1)
-  [ -n "$anchor" ] || anchor=$(grep -niE '^[#*[:space:]-]*next\b' "$tmp" | tail -1 | cut -d: -f1)
+  anchor=$(grep -niE '^(#+[[:space:]]*|\*\*)next([^[:alnum:]_]|$)' "$tmp" | head -1 | cut -d: -f1)
+  [ -n "$anchor" ] || anchor=$(grep -niE '^[#*[:space:]-]*next([^[:alnum:]_]|$)' "$tmp" | tail -1 | cut -d: -f1)
   if [ -n "$anchor" ]; then
     start=$anchor
     [ "$start" -gt "$hend" ] || start=$((hend + 1))
     [ "$start" -le $((hend + 1)) ] || echo "[... handoff trimmed: lines $((hend + 1))-$((start - 1)) of $total omitted; the whole file is $r ...]"
     tail -n +"$start" "$tmp" | budget "$TAIL_MAX"
-    [ "$(tail -n +"$start" "$tmp" | wc -m)" -le "$TAIL_MAX" ] || echo "[... handoff trimmed: the rest is in $r ...]"
+    [ "$(tail -n +"$start" "$tmp" | count -m)" -le "$TAIL_MAX" ] || echo "[... handoff trimmed: the rest is in $r ...]"
   else
     echo "[... handoff trimmed: no Next section found; last lines shown, the whole file is $r ...]"
-    tac "$tmp" | budget "$TAIL_MAX" | tac
+    reverse "$tmp" | budget "$TAIL_MAX" | reverse
   fi
   rm -f "$tmp"
 }
@@ -66,9 +77,9 @@ else
 fi
 if [ -f "$INDEX" ] && [ "$OWN" != "$INDEX" ]; then
   echo "--- .claude/HANDOFF.md (shared index; first $INDEX_LINES lines, read the file for the rest) ---"
-  head -n "$INDEX_LINES" "$INDEX" | cut -c1-160
+  head -n "$INDEX_LINES" "$INDEX" | valid | cut -c1-160
   echo "--- end shared index ---"
 fi
 echo "Recent commits:"
-git -C "$ROOT" log --oneline -5 2>/dev/null | cut -c1-160
+git -C "$ROOT" log --oneline -5 2>/dev/null | valid | cut -c1-160
 exit 0
