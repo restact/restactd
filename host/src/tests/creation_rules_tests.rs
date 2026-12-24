@@ -147,8 +147,8 @@ fn reach(rule: Rule, chan: Chan, atomic: bool) -> Result<(), &'static str> {
             _ => Err("only an atomic write of another object is counted against the frame's foreign paths"),
         },
         Rule::PolicyAuthority => match chan {
-            Put => Ok(()),
-            BinPut | BoundSet | SetAt | SetAtIf | SetBytes | SetBytesAt | Seal | SetSubject | SetSubjectAt => {
+            Put | Seal => Ok(()),
+            BinPut | BoundSet | SetAt | SetAtIf | SetBytes | SetBytesAt | SetSubject | SetSubjectAt => {
                 Err("the write carries no '$policy'")
             }
         },
