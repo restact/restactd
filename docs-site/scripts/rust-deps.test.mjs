@@ -346,6 +346,46 @@ test('a crate-root item resolves through one hop of the root pub use', () => {
   assert.deepEqual(edges.filter((e) => e.from === 'b'), [edge('b', 'auth', 1, true)]);
 });
 
+test('a name the crate root imports without pub resolves to its module', () => {
+  const lib = 'mod app_state;\nmod auth;\nuse app_state::AppState;\nuse auth::AuthError as Denied;\npub(crate) use auth::Principal as Who;\n';
+  const b = 'use crate::AppState;\nuse super::Denied;\nfn f() { crate::Who::new(); }\n';
+  const edges = scan({ 'lib.rs': lib, 'app_state.rs': stub, 'auth.rs': stub, 'b.rs': b });
+  assert.deepEqual(edges.filter((e) => e.from === 'b'), [edge('b', 'app_state', 1, true), edge('b', 'auth', 2, true)]);
+});
+
+test('a crate-root glob brings in the visible items of its module', () => {
+  const lib = 'mod boot;\nmod sse;\nmod store;\npub(crate) use boot::*;\nuse sse::*;\n';
+  const boot = [
+    'pub(crate) use crate::store::Open;', // re-exported by the globbed module
+    'pub struct Plan;',
+    'pub(crate) async unsafe fn run() { pub fn local() {} }',
+    'pub const fn limit() {}',
+    'fn hidden() {}',
+    'impl Plan { pub fn method() {} }',
+  ].join('\n');
+  const sse = 'pub static mut TOPIC: u8 = 0;\npub trait Tap {}\n';
+  const b = 'fn f() { crate::Plan; crate::run(); crate::limit(); crate::Open; crate::TOPIC; }\nuse crate::Tap;\n';
+  const files = { 'lib.rs': lib, 'boot.rs': boot, 'sse.rs': sse, 'store.rs': stub, 'b.rs': b };
+  assert.deepEqual(scan(files).filter((e) => e.from === 'b'), [edge('b', 'boot', 3, false), edge('b', 'sse', 2, true), edge('b', 'store', 1, false)]);
+  const no = 'fn f() { crate::hidden(); crate::local(); crate::method(); }\n';
+  assert.deepEqual(scan({ ...files, 'b.rs': no }).filter((e) => e.from === 'b'), [edge('b', 'lib', 3, false)]);
+});
+
+test('an item or named import of the crate root wins over a glob', () => {
+  const lib = 'mod boot;\nmod store;\nuse boot::*;\nuse store::Open;\nuse ext::Outside;\nstruct Own;\n';
+  const boot = 'pub struct Open;\npub struct Own;\npub struct Outside;\n';
+  const b = 'use crate::{Open, Outside, Own};\n';
+  const edges = scan({ 'lib.rs': lib, 'boot.rs': boot, 'store.rs': stub, 'b.rs': b });
+  assert.deepEqual(edges.filter((e) => e.from === 'b'), [edge('b', 'lib', 2, true), edge('b', 'store', 1, true)]);
+});
+
+test('an import inside an inline mod or a function of lib.rs is not a crate-root name', () => {
+  const lib = 'mod auth;\nmod store;\nmod prelude { pub use crate::auth::Principal; }\nfn f() { use store::Open; }\n';
+  const b = 'use crate::{Open, Principal};\n';
+  const edges = scan({ 'lib.rs': lib, 'auth.rs': stub, 'store.rs': stub, 'b.rs': b });
+  assert.deepEqual(edges.filter((e) => e.from === 'b'), [edge('b', 'lib', 2, true)]);
+});
+
 test('a crate-root item defined in lib.rs resolves to the root', () => {
   const lib = 'pub struct Cfg;\n';
   const b = 'use crate::Cfg;\n';

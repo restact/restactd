@@ -161,25 +161,34 @@ function tokenize(s) {
 }
 
 // Walks a file's tokens, tracking inline `mod x { }` nesting, and returns events in source order:
-//   { k: 'mod', path }                 a declared module (`mod x;` or inline)
-//   { k: 'use', inline, leaves, pub }  one use declaration
+//   { k: 'mod', path, pub }            a declared module (`mod x;` or inline)
+//   { k: 'item', inline, name, pub }   a named item outside any function or impl body
+//   { k: 'use', inline, leaves, pub, top }  one use declaration; `top` is false inside a body
 //   { k: 'path', inline, segs }        a maximal `a::b::c` identifier path in code
 // `inline` is the inline-module stack below the file's own module.
+const ITEM = new Set(['fn', 'struct', 'enum', 'union', 'trait', 'type', 'const', 'static']);
+const ITEM_MODIFIER = new Set(['async', 'const', 'unsafe', 'extern', 'default']);
 function events(src, fileMod) {
   const toks = tokenize(src);
   const ev = [];
   const stack = []; // per open brace: the inline module name it opened, or null
   const inline = [];
+  const isPub = (i) => { // `pub` or `pub(...)` before the item whose keyword is at i
+    let b = i - 1;
+    while (ITEM_MODIFIER.has(toks[b]?.v)) b--;
+    if (toks[b]?.v === ')') { while (b >= 0 && toks[b].v !== '(') b--; b--; }
+    return toks[b]?.v === 'pub';
+  };
   for (let i = 0; i < toks.length; i++) {
     const t = toks[i];
     if (t.v === '{') {
       const mod = toks[i - 2]?.v === 'mod' && toks[i - 1].id ? toks[i - 1].v : null;
       stack.push(mod);
-      if (mod) { inline.push(mod); ev.push({ k: 'mod', path: [...fileMod, ...inline] }); }
+      if (mod) { inline.push(mod); ev.push({ k: 'mod', path: [...fileMod, ...inline], pub: isPub(i - 2) }); }
     } else if (t.v === '}') {
       if (stack.pop()) inline.pop();
     } else if (t.id && t.v === 'mod' && toks[i + 1]?.id) {
-      if (toks[i + 2]?.v === ';') ev.push({ k: 'mod', path: [...fileMod, ...inline, toks[i + 1].v] });
+      if (toks[i + 2]?.v === ';') ev.push({ k: 'mod', path: [...fileMod, ...inline, toks[i + 1].v], pub: isPub(i) });
       i++; // the module name is not a path
     } else if (t.id && t.v === 'use') {
       let j = i + 1, depth = 0;
@@ -188,11 +197,13 @@ function events(src, fileMod) {
         j++;
       }
       const text = j > i + 1 ? src.slice(toks[i + 1].at, toks[j - 1].end) : '';
-      let b = i - 1; // `pub` or `pub(...)` before the keyword
-      if (toks[b]?.v === ')') { while (b >= 0 && toks[b].v !== '(') b--; b--; }
-      ev.push({ k: 'use', inline: [...inline], leaves: expandUseTree(text), pub: toks[b]?.v === 'pub' });
+      ev.push({ k: 'use', inline: [...inline], leaves: expandUseTree(text), pub: isPub(i), top: !stack.includes(null) });
       i = j;
     } else if (t.id && !['.', '::'].includes(toks[i - 1]?.v)) {
+      const name = toks[toks[i + 1]?.v === 'mut' ? i + 2 : i + 1];
+      if (ITEM.has(t.v) && name?.id && !ITEM.has(name.v) && !ITEM_MODIFIER.has(name.v) && !stack.includes(null)) {
+        ev.push({ k: 'item', inline: [...inline], name: name.v, pub: isPub(i) });
+      }
       const segs = [t.v];
       while (toks[i + 1]?.v === '::' && toks[i + 2]?.id) { segs.push(toks[i + 2].v); i += 2; }
       ev.push({ k: 'path', inline: [...inline], segs });
@@ -227,14 +238,14 @@ export function scanCrate({ srcDir, libName, mapModule }) {
   const files = listRs(srcDir).map((rel) => {
     const mod = fileModule(rel);
     const base = rel === 'main.rs' ? [] : mod; // where the file's own `mod` items and paths resolve from
-    return { mod, base, ev: events(stripTest(lex(fs.readFileSync(path.join(srcDir, rel), 'utf8'))), base) };
+    return { rel, mod, base, ev: events(stripTest(lex(fs.readFileSync(path.join(srcDir, rel), 'utf8'))), base) };
   });
   const known = new Set();
   for (const f of files) {
     known.add(f.mod.join('::'));
     for (const e of f.ev) if (e.k === 'mod') known.add(e.path.join('::'));
   }
-  const exports = new Map(); // crate-root `pub use` name -> the module it came from
+  const exports = new Map(); // crate-root name -> the module it came from, [] for the root itself or another crate
 
   // The module a path points into, or null for an external or unresolvable one. `cur` is the
   // referencing module (file module plus inline nesting).
@@ -252,19 +263,40 @@ export function scanCrate({ srcDir, libName, mapModule }) {
     while (k > 0 && !known.has(abs.slice(0, k).join('::'))) k--;
     let m = abs.slice(0, k);
     if (rel && m.length <= cur.length) return null; // did not enter a module declared below `cur`
-    if (m.length === 0 && abs.length > 0) m = exports.get(abs[0]) ?? m; // one hop through the root's pub use
+    if (m.length === 0 && abs.length > 0) m = exports.get(abs[0]) ?? m; // one hop through the root's imports
     return m;
   };
 
-  for (const f of files) {
-    for (const e of f.ev) {
-      if (e.k !== 'use' || !e.pub || f.mod.length) continue;
-      for (const l of e.leaves) {
-        const m = !l.glob && resolve(l.path, [...f.base, ...e.inline]);
-        if (m && m.length) exports.set(l.alias ?? l.path[l.path.length - 1], m);
+  // Adds the names of module `mod` to `names`. Every module sees the root's private names; a glob brings in
+  // only the visible ones of the module it names. A named import or an item wins over a glob.
+  const collect = (mod, names, all, seen) => {
+    const id = mod.join('::');
+    if (seen.has(id)) return;
+    seen.add(id);
+    const put = (name, m) => { if (!names.has(name)) names.set(name, m); };
+    const globs = [];
+    for (const f of files) {
+      if (f.rel === 'main.rs') continue; // the binary's own crate root
+      for (const e of f.ev) {
+        if (!(all || e.pub)) continue;
+        if (e.k === 'mod') {
+          if (e.path.length === mod.length + 1 && e.path.slice(0, -1).join('::') === id) put(e.path[mod.length], e.path);
+          continue;
+        }
+        if (e.k === 'path' || [...f.base, ...e.inline].join('::') !== id) continue;
+        if (e.k === 'item') put(e.name, mod);
+        else if (e.top) {
+          for (const l of e.leaves) {
+            const m = resolve(l.path, mod);
+            if (!l.glob) put(l.alias ?? l.path[l.path.length - 1], m ?? []);
+            else if (m) globs.push(m);
+          }
+        }
       }
     }
-  }
+    for (const g of globs) collect(g, names, false, seen);
+  };
+  collect([], exports, true, new Set());
 
   const acc = new Map();
   for (const f of files) {
