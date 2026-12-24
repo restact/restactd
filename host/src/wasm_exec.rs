@@ -2040,11 +2040,6 @@ impl ObjData {
         Held { foreign: &self.foreign, deleted_bound: self.deleted.then_some(self.object_path.as_str()) }
     }
 
-    /// The foreign creations staged and not yet stored, which count against the owner's object cap.
-    fn staged_creations(&self) -> u64 {
-        self.foreign.values().filter(|b| b.pending_create && leaves_set(&b.wrote, &b.attrs)).count() as u64
-    }
-
     /// The paths this frame creates and has not stored: the bound object and the foreign ones it leaves with a set.
     fn pending_created(&self) -> std::collections::BTreeSet<String> {
         let bound = (self.pending_create && leaves_set(&self.wrote_instance, &self.instance_attrs))
@@ -3235,10 +3230,11 @@ fn discarded_set_outcome(held_delete: bool) -> std::result::Result<(), InvokeErr
 }
 
 /// The ancestor-creation guard's answer for the bound object's creation, asked once per
-/// invocation and reused by every later creating write (`set`, `set-bytes`). Foreign creations
-/// already staged count against the owner too.
+/// invocation and reused by every later creating write (`set`, `set-bytes`). The invocation's other
+/// pending creations count against the owner too.
 fn bound_creation_admission(
     ctx: &ExecCtx,
+    call_stack: &CallStack,
     principal: &Principal,
     d: &mut ObjData,
     site: &str,
@@ -3246,14 +3242,14 @@ fn bound_creation_admission(
     let verdict = match &d.ancestry_checked {
         Some(v) => v.clone(),
         None => {
-            let staged = d.staged_creations();
+            let pending = call_stack.pending_creations(ctx, principal, Some(d), &d.object_path);
             let v = match ctx.admit_creation_pending(
                 &d.object_path,
                 principal,
                 true,
                 crate::ancestry_guard::CreateOrigin::VerbFrame,
                 site,
-                staged,
+                pending,
             ) {
                 Ok(()) => None,
                 Err(InvokeError::Refused { detail, .. }) => Some(detail),
@@ -3716,6 +3712,7 @@ impl HostState {
         } else {
             VerbKind::Action
         };
+        let above = self.call_stack.hold_pending(&self.ctx, &self.principal, self.data.as_ref());
         let core_result = invoke_core(
             &self.ctx,
             &verb,
@@ -3745,6 +3742,7 @@ impl HostState {
                 },
             },
         );
+        drop(above);
         let outcome = crate::telemetry::facade::invoke_outcome(&core_result);
         if let Some(span) = &span {
             crate::telemetry::facade::record_invoke_outcome(span, outcome);
@@ -3833,7 +3831,11 @@ impl HostState {
                 &self.principal,
                 &name,
                 d.pending_create,
-                Some((&value, d)),
+                Some((
+                    &value,
+                    d,
+                    self.call_stack.pending_creations(&self.ctx, &self.principal, Some(d), &d.object_path),
+                )),
             )
         };
         let d = match self.data.as_mut() {
@@ -3872,7 +3874,7 @@ impl HostState {
                 // The ancestor-creation guard, asked once per invocation when this write would
                 // create the bound object; the answer is reused for every later `set`.
                 if d.pending_create {
-                    bound_creation_admission(&self.ctx, &self.principal, d, "verb set")?;
+                    bound_creation_admission(&self.ctx, &self.call_stack, &self.principal, d, "verb set")?;
                 }
                 if check_only {
                     return Err(no_subject_refusal());
@@ -4008,15 +4010,11 @@ impl HostState {
         // commits synchronously, gated exactly as a data-plane PUT by that caller
         // (cross-object write-policy intersection; ADR-0033) — a verb is never a
         // confused deputy.
-        // The bound object's buffered create is not in the owner's count yet; the call-time
-        // count check adds it.
-        let pending = self
-            .data
-            .as_ref()
-            .map_or(0, |d| u64::from(d.pending_create && leaves_set(&d.wrote_instance, &d.instance_attrs)));
+        let pending = self.call_stack.pending_creations(&self.ctx, &self.principal, self.data.as_ref(), &path);
         self.ctx
             .object_set_at_mode(&path, &name, value, &self.principal, pending, check_only)
             .map_err(object_write_error_to_ie)?;
+        self.call_stack.creation_stored(&path);
         self.forget_inherited();
         Ok(())
     }
@@ -4082,16 +4080,12 @@ impl HostState {
         if self.path_closed(&path) {
             return Err(write_after_delete_refusal());
         }
-        // As for `set-at`, except that a swap of the bound object is the pending creation itself.
-        let pending = self
-            .data
-            .as_ref()
-            .filter(|d| d.object_path != path)
-            .map_or(0, |d| u64::from(d.pending_create && leaves_set(&d.wrote_instance, &d.instance_attrs)));
+        let pending = self.call_stack.pending_creations(&self.ctx, &self.principal, self.data.as_ref(), &path);
         let row = self
             .ctx
             .object_set_at_if(&path, &name, value.clone(), expected, &self.principal, pending)
             .map_err(object_write_error_to_ie)?;
+        self.call_stack.creation_stored(&path);
         // A swap of the bound object is stored now (`value` is already in stored form), so the loaded copy
         // takes it; an earlier buffered write of the name must not be shown or committed over it.
         match self.data.as_mut().filter(|d| d.object_path == path) {
@@ -4166,13 +4160,9 @@ impl HostState {
             self.buffer_foreign_blob(&target, ct, data, sha)?;
         } else {
             // Default (`conditional`) level: the foreign write runs as the caller and commits
-            // synchronously, exactly as the data plane's binary PUT by that caller does. The bound
-            // object's buffered create is not in the owner's count yet; the count check adds it.
-            let pending = self
-                .data
-                .as_ref()
-                .map_or(0, |d| u64::from(d.pending_create && leaves_set(&d.wrote_instance, &d.instance_attrs)));
+            // synchronously, exactly as the data plane's binary PUT by that caller does.
             let cs = &self.call_stack;
+            let pending = cs.pending_creations(&ctx, &self.principal, self.data.as_ref(), &target);
             ctx.object_put_blob_pending(
                 &target,
                 &self.principal,
@@ -4185,6 +4175,7 @@ impl HostState {
             )
             .map_err(object_write_error_to_ie)?;
             cs.superseded_by_conditional(&target);
+            cs.creation_stored(&target);
         }
         Ok(())
     }
@@ -4203,8 +4194,8 @@ impl HostState {
             Some(d) => d,
             None => return Err(ie("forbidden", "object-data state unavailable".into())),
         };
-        let staged = d.staged_creations();
         let cs = &self.call_stack;
+        let pending = cs.pending_creations(&ctx, &self.principal, Some(d), path);
         let inflight = |o: &str| cs.inflight_of(o, path);
         let own = || {
             let mut own = data::own_writes(&d.instance_attrs, &d.wrote_instance);
@@ -4217,14 +4208,14 @@ impl HostState {
             &d.stored_instance,
             None,
             true,
-            staged,
+            pending,
             data.len() as u64,
             &inflight,
             &own,
         )
         .map_err(object_write_error_to_ie)?;
         if d.pending_create {
-            bound_creation_admission(&ctx, &self.principal, d, "verb set-bytes")?;
+            bound_creation_admission(&ctx, cs, &self.principal, d, "verb set-bytes")?;
         }
         // The per-object size caps on the candidate, with the `$owner` a create stamps (M1b).
         let mut candidate = d.instance_attrs.clone();
@@ -4260,12 +4251,7 @@ impl HostState {
             Some(d) => d,
             None => return Err(ie("forbidden", "object-data state unavailable".into())),
         };
-        let pending_creates = d
-            .foreign
-            .iter()
-            .filter(|(k, b)| k.as_str() != path && b.pending_create && leaves_set(&b.wrote, &b.attrs))
-            .count() as u64
-            + u64::from(d.pending_create && leaves_set(&d.wrote_instance, &d.instance_attrs));
+        let pending_creates = self.call_stack.pending_creations(&ctx, &self.principal, Some(d), path);
         if !d.foreign.contains_key(path) {
             if d.foreign.len() >= MAX_FOREIGN_PATHS {
                 return Err(ie(
@@ -4393,14 +4379,7 @@ impl HostState {
             Some(d) => d,
             None => return Err(ie("forbidden", "object-data state unavailable".into())),
         };
-        // Creations this invocation has already staged under this principal: the owner's count
-        // has not seen them, so the call-time count check adds them.
-        let pending_creates = d
-            .foreign
-            .iter()
-            .filter(|(k, b)| k.as_str() != path && b.pending_create && leaves_set(&b.wrote, &b.attrs))
-            .count() as u64
-            + u64::from(d.pending_create && leaves_set(&d.wrote_instance, &d.instance_attrs));
+        let pending_creates = self.call_stack.pending_creations(&ctx, &self.principal, Some(d), &path);
         if !d.foreign.contains_key(&path) {
             if d.foreign.len() >= MAX_FOREIGN_PATHS {
                 return Err(ie(
@@ -4857,6 +4836,7 @@ impl HostState {
             let mode = self.ctx.verb_delete_mode();
             self.ctx.object_delete_as(&path, &self.principal, mode, None).map_err(object_write_error_to_ie)?;
             self.call_stack.committed_blob_removed(&path);
+            self.call_stack.creation_deleted(&path);
         }
         if let Some(d) = self.data.as_mut() {
             d.closed_paths.insert(path);
@@ -8700,6 +8680,8 @@ pub(crate) struct CallStack {
     pinned: std::sync::atomic::AtomicBool,
     /// The tree's in-flight binary bytes, for the advisory storage check (ADR-0152 D3).
     inflight: Mutex<InflightBytes>,
+    /// The creations the tree's calling frames hold, for the advisory object-count check (ADR-0129 D4).
+    pending: Mutex<PendingCreations>,
     /// Who pays the tree's fuel, calls, egress and guest log (ADR-0161 D20); `None` is the root caller.
     account: Option<CostAccount>,
     /// The fuel the tree's trapped frames left unmeasured: refunded to the shared pool, charged to the quota.
@@ -8722,6 +8704,24 @@ struct InflightBytes {
     committed: HashMap<String, (String, u64)>,
 }
 
+/// Kept only under an object cap. `above` has one entry for each frame waiting on a composed call: the owner its
+/// creations are charged to and the paths it creates. `stored` is the ones among them that a callee stored
+/// first, which the owner's count already has.
+#[derive(Default)]
+struct PendingCreations {
+    above: Vec<(String, std::collections::BTreeSet<String>)>,
+    stored: HashSet<String>,
+}
+
+/// Takes a calling frame's entry off [`PendingCreations::above`] when its composed call ends, however it ends.
+struct HeldPending(Arc<CallStack>);
+
+impl Drop for HeldPending {
+    fn drop(&mut self) {
+        self.0.pending.lock_safe().above.pop();
+    }
+}
+
 /// The held paths whose write actually landed: the row read back after the commit names the frame's blob.
 /// Read back because a commit that drops its write silently (size caps, governed-tree admission, a
 /// secrets-mount create) still returns Ok.
@@ -8736,7 +8736,8 @@ fn landed_blobs(ctx: &ExecCtx, holds: &HashMap<String, (String, u64, String)>) -
         .collect()
 }
 
-/// Settle a frame in its tree's in-flight blob ledger (ADR-0152 D3), after its commit was attempted or skipped.
+/// Settle a frame in its tree's ledgers (in-flight blobs, ADR-0152 D3; pending creations, ADR-0129 D4), after its
+/// commit was attempted or skipped.
 /// A frame that did not commit landed nothing, but what a failed commit had already removed still counts.
 fn settle_blobs(
     ctx: &ExecCtx,
@@ -8757,6 +8758,14 @@ fn settle_blobs(
         }
     }
     call_stack.end_frame(&d.blob_holds, &landed);
+    if committed {
+        for path in &d.closed_paths {
+            call_stack.creation_deleted(path);
+        }
+        for path in d.pending_created() {
+            call_stack.creation_stored(&path);
+        }
+    }
 }
 
 impl CallStack {
@@ -8766,6 +8775,7 @@ impl CallStack {
             pin: crate::store::BlobPin::new_tree(),
             pinned: std::sync::atomic::AtomicBool::new(false),
             inflight: Mutex::new(InflightBytes::default()),
+            pending: Mutex::new(PendingCreations::default()),
             account: None,
             forfeited: std::sync::atomic::AtomicU64::new(0),
             report_forfeits: false,
@@ -8793,6 +8803,47 @@ impl CallStack {
     /// The account this tree pays: the entry's, else `invoker`'s own label.
     fn billing(&self, invoker: &Principal) -> CostAccount {
         self.account.clone().unwrap_or_else(|| CostAccount::principal(invoker.label()))
+    }
+
+    /// How many objects other than `path` the invocation creates for `principal` and has not stored: those of the
+    /// frame holding `d` and of the frames above it. The owner's count has not seen them, so the call-time count
+    /// check adds them. The answer never depends on what is stored at `path`. Without a cap nothing is counted.
+    fn pending_creations(&self, ctx: &ExecCtx, principal: &Principal, d: Option<&ObjData>, path: &str) -> u64 {
+        if ctx.store.object_cap().is_none() {
+            return 0;
+        }
+        let mut paths = d.map(ObjData::pending_created).unwrap_or_default();
+        let l = self.pending.lock_safe();
+        for (_, held) in l.above.iter().filter(|(owner, _)| owner == principal.label()) {
+            paths.extend(held.iter().cloned());
+        }
+        paths.iter().filter(|p| p.as_str() != path && !l.stored.contains(*p)).count() as u64
+    }
+
+    /// Count the calling frame's pending creations in the frames below until the guard is dropped.
+    fn hold_pending(
+        self: &Arc<Self>,
+        ctx: &ExecCtx,
+        principal: &Principal,
+        d: Option<&ObjData>,
+    ) -> Option<HeldPending> {
+        ctx.store.object_cap()?;
+        let paths = d.map(ObjData::pending_created).filter(|p| !p.is_empty())?;
+        self.pending.lock_safe().above.push((principal.label().to_string(), paths));
+        Some(HeldPending(self.clone()))
+    }
+
+    /// The tree stored `path`: a calling frame that also creates it takes no second slot.
+    fn creation_stored(&self, path: &str) {
+        let mut l = self.pending.lock_safe();
+        if l.above.iter().any(|(_, held)| held.contains(path)) {
+            l.stored.insert(path.to_string());
+        }
+    }
+
+    /// The tree deleted `path`: a calling frame's commit creates it again.
+    fn creation_deleted(&self, path: &str) {
+        self.pending.lock_safe().stored.remove(path);
     }
 
     /// `through(o) - credit(o)`, and whether the tree already accounts `path`'s committed blob (staged
