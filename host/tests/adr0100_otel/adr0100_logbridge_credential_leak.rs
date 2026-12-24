@@ -31,11 +31,12 @@
 //! Run with `cd host && cargo test --test
 //! adr0100_logbridge_credential_leak`.
 
+use crate::kill_on_drop::{KillOnDrop, SpawnOwned};
 use crate::private_tempdir;
 
 use std::io::{Read, Write};
 use std::net::TcpListener;
-use std::process::{Child, Command, Stdio};
+use std::process::{Command, Stdio};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -123,7 +124,7 @@ fn spawn_stub_upstream(port: u16, seen: Arc<Mutex<Option<String>>>) {
 // adr0100_telemetry_boot.rs's `HostProc`, copied rather than shared) ────────
 
 struct HostProc {
-    child: Child,
+    child: KillOnDrop,
     base: String,
     log: Arc<Mutex<Vec<u8>>>,
     _data: tempfile::TempDir,
@@ -154,7 +155,7 @@ impl HostProc {
         for (k, v) in extra_env {
             cmd.env(k, v);
         }
-        let mut child = cmd.spawn().expect("spawn restactd");
+        let mut child = cmd.spawn_owned().expect("spawn restactd");
         let stdout = child.stdout.take().expect("piped stdout");
         let stdout_log = Arc::new(Mutex::new(Vec::new()));
         let stdout_log2 = stdout_log.clone();

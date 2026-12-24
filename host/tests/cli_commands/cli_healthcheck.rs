@@ -8,6 +8,7 @@
 //! control fails and names the cause.
 
 use crate::bound_port;
+use crate::kill_on_drop::SpawnOwned;
 use crate::private_tempdir;
 
 use bound_port::{closed_port, free_port, BoundHost};
@@ -297,7 +298,7 @@ fn the_timeout_bounds_the_tcp_connect() {
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
-        .spawn()
+        .spawn_owned()
         .expect("spawn restactd");
     let t0 = Instant::now();
     let status = loop {

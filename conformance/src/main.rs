@@ -123,6 +123,7 @@ impl Runner {
         // cannot share this constant, so a change to one is made to both.
         const BINDING_CHECKS: &[&str] = &[
             "OPT/OBJBIND",
+            "OPT/DELETE-REFUSE",
             "AUTHZ/FRESHKEY",
             "AUTHZ/WRITE-AUTHORITY",
             "AUTHZ/CASCADE",
@@ -1886,7 +1887,7 @@ fn string_leaves(v: &serde_json::Value, out: &mut Vec<String>) {
 }
 
 /// The rows of the CORS Header Fields registry (`registries/cors-header-fields.md` at restact/restact commit
-/// 366b36c60): (field, binding token; `None` is every server).
+/// bff40dbe7): (field, binding token; `None` is every server).
 const CORS_REQUEST_ROWS: &[(&str, Option<&str>)] = &[
     ("authorization", None),
     ("content-type", None),
@@ -1896,6 +1897,7 @@ const CORS_REQUEST_ROWS: &[(&str, Option<&str>)] = &[
     ("prefer", None),
     ("restact-write-scope", Some("invocation-write-scope")),
     ("last-event-id", Some("event-subscriptions")),
+    ("mcp-protocol-version", Some("mcp-facet")),
 ];
 const CORS_RESPONSE_ROWS: &[(&str, Option<&str>)] = &[
     ("etag", None),
@@ -2596,6 +2598,45 @@ fn checks(r: &mut Runner, disc: &Resp) {
             c.send("PUT", "/act/conf-things/2", &[("content-type", "application/json")], Some(br#""not-an-object""#))?;
         status(&r, 400)
     });
+    // A built-in object method takes no query parameter it did not name (draft §Object data).
+    r.run("OPT/DATAPLANE-QUERY-01", Optional("data-plane"), |c| {
+        let j = &[("content-type", "application/json")];
+        let path = format!("/act/conf-query/a{}", run_uid());
+        stored(&c.send("PUT", &path, j, Some(br#"{"v":"old"}"#))?)?;
+        status(&c.send("GET", &path, &[], None)?, 200).map_err(|e| format!("control, no query: {e}"))?;
+        let zz = format!("{path}?zz=1");
+        let got = c.send("GET", &zz, &[], None)?;
+        vnd_problem(&got, 400, "invalid-input").map_err(|e| format!("GET: {e}"))?;
+        detail_names(&got, "zz")?;
+        let put = c.send("PUT", &zz, j, Some(br#"{"v":"new"}"#))?;
+        vnd_problem(&put, 400, "invalid-input").map_err(|e| format!("PUT: {e}"))?;
+        let now = c.send("GET", &path, &[], None)?;
+        status(&now, 200).and_then(|_| contains(&now.body, "old")).map_err(|e| format!("a refused PUT stored: {e}"))?;
+        vnd_problem(&c.send("DELETE", &zz, &[], None)?, 400, "invalid-input").map_err(|e| format!("DELETE: {e}"))?;
+        status(&c.send("GET", &path, &[], None)?, 200).map_err(|e| format!("a refused DELETE removed the object: {e}"))
+    });
+    // `access_token` and `_` names are refused however they are spelled, and the value is never echoed.
+    r.run("OPT/DATAPLANE-QUERY-02", Optional("data-plane"), |c| {
+        let j = &[("content-type", "application/json")];
+        let path = format!("/act/conf-query/b{}", run_uid());
+        stored(&c.send("PUT", &path, j, Some(br#"{"v":"old"}"#))?)?;
+        for (cell, q) in
+            ["access_token=sekrit9", "access%5Ftoken=sekrit9", "_x=sekrit9", "%5Fx=sekrit9"].into_iter().enumerate()
+        {
+            for (method, body) in [("GET", None), ("PUT", Some(&br#"{"v":"new"}"#[..]))] {
+                let headers: &[(&str, &str)] = if body.is_some() { j } else { &[] };
+                let got = c.send(method, &format!("{path}?{q}"), headers, body)?;
+                if got.body.contains("sekrit9") {
+                    return Err(format!("{method}, query {cell}: the value is echoed"));
+                }
+                vnd_problem(&got, 400, "invalid-input").map_err(|e| format!("{method}, query {cell}: {e}"))?;
+            }
+        }
+        Ok(())
+    });
+    r.run("OPT/DATAPLANE-QUERY-03", Optional("data-plane"), |c| {
+        status(&c.send("GET", &format!("/act/conf-query/absent{}?zz=1", run_uid()), &[], None)?, 404)
+    });
     // The `$` and `@` prefixes are reserved property namespaces: a PUT whose body has a member
     // in either is refused `400 invalid-input` and nothing is stored, not even the ordinary
     // members beside it.
@@ -2637,6 +2678,12 @@ fn checks(r: &mut Runner, disc: &Resp) {
         // An unknown meta facet is a 400; a missing object is a 404.
         status(&c.send("GET", "/act/conf-pol/1?meta=bogus", &[], None)?, 400)?;
         status(&c.send("GET", "/act/conf-pol/absent?meta=policy", &[], None)?, 404)
+    });
+    r.run("OPT/OBJLIST-QUERY-01", Optional("object-listing"), |c| {
+        status(&c.send("GET", "/act?pageSize=1", &[], None)?, 200).map_err(|e| format!("control: {e}"))?;
+        let got = c.send("GET", "/act?zz=1", &[], None)?;
+        vnd_problem(&got, 400, "invalid-input")?;
+        detail_names(&got, "zz")
     });
     // Object collection listing (draft §Object collection listing): GET /act lists
     // the objects with stored data that the caller may read — each as a path +
@@ -3562,6 +3609,29 @@ fn checks(r: &mut Runner, disc: &Resp) {
         status(&b, 400)
             .and_then(|_| contains(&b.body, "invalid-input"))
             .map_err(|e| format!("accessor GET with both ?input= and a body: {e}"))
+    });
+
+    r.run("OPT/ACCESSOR-QUERY-01", Optional("bare-path-accessor-dispatch"), |c| {
+        let wc = fixture("RESTACT_FIX_WC")?;
+        stored(&c.send("PUT", "/act/confqp", &[("content-type", "application/json")], Some(br#"{"k":"v"}"#))?)?;
+        let dep = c.send(
+            "POST",
+            "/act/modules?verb=confqp:get&kind=function",
+            &[("content-type", "application/wasm")],
+            Some(&wc),
+        )?;
+        if dep.status != 201 {
+            return Err(format!(
+                "{UNAVAILABLE}cannot deploy a :get accessor here ({}): {}",
+                dep.status,
+                truncate(&dep.body)
+            ));
+        }
+        let ok = c.send("GET", "/act/confqp?input=alpha%20beta%20gamma", &[], None)?;
+        status(&ok, 200).and_then(|_| contains(&ok.body, "3")).map_err(|e| format!("control, input only: {e}"))?;
+        let got = c.send("GET", "/act/confqp?input=alpha%20beta&zz=1", &[], None)?;
+        vnd_problem(&got, 400, "invalid-input")?;
+        detail_names(&got, "zz")
     });
 
     // Preconditions on a function's output are a plain requirement (RFC 9110 13, draft Verb
@@ -5289,6 +5359,7 @@ fn checks(r: &mut Runner, disc: &Resp) {
     } else {
         r.skip("OPT/OBJBIND-ELEVATED-DELETE", "runs-as-owner or code-management is not advertised");
     }
+    refuse_cascade_check(r, &binding_mode);
     // Under `implicit` the object DELETE removes stored data only; a verb on it survives.
     {
         let mode = binding_mode.clone();
@@ -6384,6 +6455,7 @@ fn checks(r: &mut Runner, disc: &Resp) {
                 "AUTHZ/ANON-401",
                 "AUTHZ/OTHER-403",
                 "AUTHZ/BADTOKEN-401",
+                "AUTHZ/DATAPLANE-QUERY",
                 "AUTHZ/MCP-BADTOKEN-401",
                 "AUTHZ/MCP-ANON-TOOL-ERROR",
                 "AUTHZ/OWNER-FIXED-OBJ",
@@ -6400,6 +6472,7 @@ fn checks(r: &mut Runner, disc: &Resp) {
                 "AUTHZ/WRITE-AUTHORITY-OWNER-403",
                 "AUTHZ/CASCADE-FAILCLOSED",
                 "AUTHZ/CASCADE-PARITY",
+                "AUTHZ/CASCADE-REFUSE-PARITY",
                 "AUTHZ/ANCESTOR-CLAIM",
                 "AUTHZ/ANCESTOR-CLAIM-VERB-FRAME",
                 "AUTHZ/ANCHOR-DELETE",
@@ -9603,6 +9676,132 @@ fn cascade_parity(c: &Client, o: &str, demo: &[u8], ah: &str, bh: &str) -> Resul
     Ok(())
 }
 
+/// `?_cascade=refuse` on an object's DELETE: refused while it would remove a verb, and any other value is `400`.
+fn refuse_cascade_check(r: &mut Runner, binding_mode: &str) {
+    const ID: &str = "OPT/DELETE-REFUSE-CASCADE";
+    const TOK: &str = "delete-refuse-cascade";
+    if !(gate(r, ID, TOK) && gate(r, ID, "code-management") && gate(r, ID, "verb-reference-deployment")) {
+        return;
+    }
+    let mode = binding_mode.to_string();
+    r.run("OPT/DELETE-REFUSE-CASCADE", Level::Optional(TOK), move |c| {
+        let wc = fixture("RESTACT_FIX_WC")?;
+        let o = format!("confrefuse{}", run_uid());
+        let outcome = refuse_cascade(c, &o, &wc, &mode);
+        remove_fixtures(
+            c,
+            &[],
+            &[&format!("/act/{o}:v/code"), &format!("/act/{o}/%7Bid%7D:w/code"), &format!("/act/{o}")],
+        );
+        outcome
+    });
+}
+
+fn refuse_cascade(c: &Client, o: &str, wc: &[u8], mode: &str) -> Result<(), String> {
+    let ct = [("content-type", "application/wasm")];
+    let j = [("content-type", "application/json")];
+    let object = format!("/act/{o}");
+    let guarded = format!("{object}?_cascade=refuse");
+    let (exact, beneath) = (format!("{object}:v"), format!("{object}/%7Bid%7D:w"));
+    stored(&c.send("PUT", &object, &j, Some(br#"{"k":"v"}"#))?)?;
+    status(&c.send("POST", &format!("/act/modules?verb={o}:v&kind=function"), &ct, Some(wc))?, 201)?;
+    status(&c.send("POST", &format!("/act/modules?verb={o}/%7Bid%7D:w&kind=function"), &ct, Some(wc))?, 201)?;
+    let stands = |after: &str| -> Result<(), String> {
+        for path in [object.clone(), format!("{exact}/meta"), format!("{beneath}/meta")] {
+            status(&c.send("GET", &path, &[], None)?, 200).map_err(|e| format!("{after}, GET {path}: {e}"))?;
+        }
+        Ok(())
+    };
+    let bad = c.send("DELETE", &format!("{object}?_cascade=true"), &[], None)?;
+    status(&bad, 400).map_err(|e| format!("another value of _cascade: {e}"))?;
+    contains(&bad.body, "invalid-input")?;
+    contains(&bad.body, "_cascade")?;
+    stands("after the refused value")?;
+    let del = c.send("DELETE", &guarded, &[], None)?;
+    if mode == "implicit" {
+        status(&del, 204).map_err(|e| format!("implicit binding removes no verb: {e}"))?;
+        status(&c.send("GET", &object, &[], None)?, 404)?;
+        for path in [format!("{exact}/meta"), format!("{beneath}/meta")] {
+            status(&c.send("GET", &path, &[], None)?, 200).map_err(|e| format!("the verb stays: {e}"))?;
+        }
+        return Ok(());
+    }
+    status(&del, 409)?;
+    let problem: serde_json::Value =
+        serde_json::from_str(&del.body).map_err(|e| format!("not a problem document: {e}"))?;
+    if problem["restact_code"] != "object-binding" {
+        return Err(format!("restact_code must be object-binding: {}", truncate(&del.body)));
+    }
+    // A server may bound the list and fixes no order.
+    let routes = [format!("{o}:v"), format!("{o}/{{id}}:w")];
+    let listed = problem["restact_blocking_verbs"]
+        .as_array()
+        .is_some_and(|a| !a.is_empty() && a.iter().all(|v| v.as_str().is_some_and(|v| routes.iter().any(|r| r == v))));
+    if !listed {
+        return Err(format!("restact_blocking_verbs must list some of {routes:?}: {}", truncate(&del.body)));
+    }
+    stands("after the refused delete")?;
+    for code in [format!("{exact}/code"), format!("{beneath}/code")] {
+        stored(&c.send("DELETE", &code, &[], None)?)?;
+    }
+    status(&c.send("DELETE", &guarded, &[], None)?, 204).map_err(|e| format!("with no verb left: {e}"))?;
+    status(&c.send("GET", &object, &[], None)?, 404)
+}
+
+/// A caller refused without `?_cascade=refuse` gets the same status and code with it, on an object it may
+/// read, one it may not, and an absent one.
+fn cascade_refuse_parity_check(c: &Client, ah: &str, bh: &str) -> Result<(), String> {
+    let demo = fixture("RESTACT_FIX_DEMO")?;
+    let o = format!("confrpar{}", run_uid());
+    let outcome = cascade_refuse_parity(c, &o, &demo, ah, bh);
+    let a = [("authorization", ah)];
+    for name in [&o, &format!("{o}hidden")] {
+        remove_fixtures(c, &a, &[&format!("/act/{name}:v/code"), &format!("/act/{name}")]);
+    }
+    outcome
+}
+
+fn cascade_refuse_parity(c: &Client, o: &str, demo: &[u8], ah: &str, bh: &str) -> Result<(), String> {
+    let aw = [("authorization", ah), ("content-type", "application/wasm")];
+    let aj = [("authorization", ah), ("content-type", "application/json")];
+    let a = [("authorization", ah)];
+    let b = [("authorization", bh)];
+    let hidden = format!("{o}hidden");
+    for (name, read) in [(o, "public"), (hidden.as_str(), "owner")] {
+        let body = format!(r#"{{"k":"v","$policy":{{"read":["{read}"],"delete":["public"]}}}}"#);
+        stored(&c.send("PUT", &format!("/act/{name}"), &aj, Some(body.as_bytes()))?)?;
+        deploy_replaced(&c.send("POST", &format!("/act/modules?verb={name}:v&kind=action"), &aw, Some(demo))?)?;
+    }
+    let answer = |path: &str| -> Result<(u16, String), String> {
+        let r = c.send("DELETE", path, &b, None)?;
+        let code = serde_json::from_str::<serde_json::Value>(&r.body)
+            .ok()
+            .and_then(|v| v["restact_code"].as_str().map(String::from))
+            .unwrap_or_default();
+        Ok((r.status, code))
+    };
+    for name in [o, hidden.as_str(), &format!("{o}absent")] {
+        let plain = answer(&format!("/act/{name}"))?;
+        if !(400..500).contains(&plain.0) {
+            return Err(format!(
+                "{UNAVAILABLE}the second caller's DELETE answered {}, so nothing is compared",
+                plain.0
+            ));
+        }
+        let with = answer(&format!("/act/{name}?_cascade=refuse"))?;
+        if with != plain {
+            return Err(format!("the parameter changed the answer for {name}: {plain:?} became {with:?}"));
+        }
+    }
+    for name in [o, hidden.as_str()] {
+        status(&c.send("GET", &format!("/act/{name}"), &a, None)?, 200)
+            .map_err(|e| format!("a refused DELETE removes nothing: {e}"))?;
+        status(&c.send("GET", &format!("/act/{name}:v/meta"), &a, None)?, 200)
+            .map_err(|e| format!("the verb stays: {e}"))?;
+    }
+    Ok(())
+}
+
 /// The checks of single rules that need no second caller.
 fn draft_rule_checks(r: &mut Runner) {
     use Level::{Must, Optional};
@@ -10028,6 +10227,17 @@ fn authz_checks(
         && gate(r, "AUTHZ/CASCADE-PARITY", "verb-reference-deployment")
     {
         r.run("AUTHZ/CASCADE-PARITY", Level::Optional("object-binding"), |c| cascade_parity_check(c, &ah, &bh));
+    }
+    const REFUSE_PARITY: &str = "AUTHZ/CASCADE-REFUSE-PARITY";
+    if gate(r, REFUSE_PARITY, "delete-refuse-cascade")
+        && gate(r, REFUSE_PARITY, "object-binding")
+        && gate(r, REFUSE_PARITY, "object-policy")
+        && gate(r, REFUSE_PARITY, "code-management")
+        && gate(r, REFUSE_PARITY, "verb-reference-deployment")
+    {
+        r.run("AUTHZ/CASCADE-REFUSE-PARITY", Level::Optional("delete-refuse-cascade"), |c| {
+            cascade_refuse_parity_check(c, &ah, &bh)
+        });
     }
     r.run("AUTHZ/CASCADE-FAILCLOSED", Level::Optional("object-binding"), |c| {
         let demo = fixture("RESTACT_FIX_DEMO")?;
@@ -11399,6 +11609,33 @@ fn authz_checks(
         // alice (both grants) succeeds through the same verb.
         status(&c.send("POST", "/act/cnarv/1:setter", &[("authorization", ah.as_str())], Some(b"x"))?, 200)
     });
+    // A parameter never tells a non-reader whether an object exists: hidden and absent answer alike.
+    if gate(r, "AUTHZ/DATAPLANE-QUERY", "object-policy") {
+        r.run("AUTHZ/DATAPLANE-QUERY", Level::Optional("data-plane"), |c| {
+            let owner = [("authorization", ah.as_str()), ("content-type", "application/json")];
+            let other = [("authorization", bh.as_str()), ("content-type", "application/json")];
+            let id = run_uid();
+            let (hidden, absent) = (format!("/act/conf-qh/h{id}"), format!("/act/conf-qh/a{id}"));
+            let policy = br#"{"v":"1","$policy":{"read":["owner"],"write":["owner"],"delete":["owner"]}}"#;
+            stored(&c.send("PUT", &hidden, &owner, Some(policy))?)?;
+            let get = |p: &str| c.send("GET", &format!("{p}?zz=1"), &[("authorization", bh.as_str())], None);
+            let (gh, ga) = (get(&hidden)?, get(&absent)?);
+            status(&gh, 404).map_err(|e| format!("GET of a hidden object: {e}"))?;
+            status(&ga, 404).map_err(|e| format!("GET of an absent object: {e}"))?;
+            let put = |p: &str| c.send("PUT", &format!("{p}?zz=1"), &other, Some(br#"{"v":"2"}"#));
+            let (ph, pa) = (put(&hidden)?, put(&absent)?);
+            if (ph.status, problem_code(&ph)) != (pa.status, problem_code(&pa)) {
+                return Err(format!(
+                    "PUT tells a hidden object from an absent one: {} {} vs {} {}",
+                    ph.status,
+                    truncate(&ph.body),
+                    pa.status,
+                    truncate(&pa.body)
+                ));
+            }
+            Ok(())
+        });
+    }
     // The object listing applies per-property read ACL under auth: an object
     // readable only by alice MUST be omitted from bob's `GET /act` (listing ⊆
     // readable). Gated on the object-listing feature (review CI-2 / T-F1). Draft
@@ -15853,9 +16090,11 @@ mod tests {
         assert!(super::Runner::anchoring("OPT/DATAPLANE-04"));
         for id in [
             "OPT/OBJBIND-STRICT",
+            "OPT/DELETE-REFUSE-CASCADE",
             "AUTHZ/FRESHKEY-01",
             "AUTHZ/CASCADE-FAILCLOSED",
             "AUTHZ/CASCADE-PARITY",
+            "AUTHZ/CASCADE-REFUSE-PARITY",
             "AUTHZ/ANCESTOR-CLAIM-VERB-FRAME",
             "AUTHZ/ROOT-SCOPE-DEFINE-403",
         ] {

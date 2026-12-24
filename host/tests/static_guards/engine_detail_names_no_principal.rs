@@ -139,6 +139,20 @@ const ALLOW: &[(&str, &str, &str, usize, &str)] = &[
         1,
         "storage-cap key; the refusal is a fixed quota hit",
     ),
+    (
+        "wasm_exec/data.rs",
+        "",
+        "check_object_size_stamped(&staged, Some((name, value)), Some(principal.label()))",
+        1,
+        "$owner stamp counted in a creation's size; the refusal gives totals, never the name",
+    ),
+    (
+        "wasm_exec/data.rs",
+        "",
+        "check_object_size_stamped(&created, None, Some(principal.label()))",
+        1,
+        "$owner stamp counted in a creation's size; the refusal gives totals, never the name",
+    ),
 ];
 
 fn src_root() -> PathBuf {

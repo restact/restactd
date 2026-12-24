@@ -4,9 +4,10 @@
 //! in-process executor and the `RESTACT_PARENT_DUMPABLE=1` opt-out stay dumpable. Observed black-box
 //! on a spawned host: the kernel's answer to an `environ` read is the dumpable flag's effect (ADR-0178).
 
+use crate::kill_on_drop::{KillOnDrop, SpawnOwned};
 use std::io::{Read, Write};
 use std::net::TcpStream;
-use std::process::{Child, Command, Stdio};
+use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
 use crate::bound_port;
@@ -14,7 +15,7 @@ use crate::bound_port;
 const SECRET: &str = "dumpable-1517-secret-padding-to-32-bytes!";
 
 struct Host {
-    child: Child,
+    child: KillOnDrop,
     port: u16,
     _dir: tempfile::TempDir,
 }
@@ -26,14 +27,14 @@ impl Drop for Host {
     }
 }
 
-fn spawn(env: &[(&str, &str)]) -> (Child, std::path::PathBuf, tempfile::TempDir) {
+fn spawn(env: &[(&str, &str)]) -> (KillOnDrop, std::path::PathBuf, tempfile::TempDir) {
     spawn_with(env, true)
 }
 
 /// `secret` false leaves the host unauthenticated, so a test can deploy a verb without minting a token.
 /// Binds `:0`; a host that gets as far as binding reports the port the OS chose on its boot line, so no
 /// port is reserved here and handed over after a window in which a parallel test could take it.
-fn spawn_with(env: &[(&str, &str)], secret: bool) -> (Child, std::path::PathBuf, tempfile::TempDir) {
+fn spawn_with(env: &[(&str, &str)], secret: bool) -> (KillOnDrop, std::path::PathBuf, tempfile::TempDir) {
     let td = tempfile::tempdir().unwrap();
     let dir = td.path().to_path_buf();
     let log = dir.join("host.log");
@@ -51,7 +52,7 @@ fn spawn_with(env: &[(&str, &str)], secret: bool) -> (Child, std::path::PathBuf,
     for (k, v) in env {
         cmd.env(k, v);
     }
-    (cmd.spawn().expect("spawn restactd"), log, td)
+    (cmd.spawn_owned().expect("spawn restactd"), log, td)
 }
 
 fn healthz(port: u16) -> bool {

@@ -55,7 +55,7 @@ A verb deployed with `http=true` answers with a status, header fields and conten
 - **Header fields.** It sets only `Content-Disposition` (rebuilt by the host), `Cache-Control` (a function:
   `no-store`/`must-revalidate` only), `Content-Language`, `Location`; it reads only the request headers it
   declared in `request_headers`, and only the query parameters it declared in `request_query` (`verb-http-query`).
-- **Query on any verb call.** A name other than `input` that the verb did not declare is `400` and the verb does not run; `access_token`, a `_` name and `?input=` on an action are `400` too; an HTTP verb's `*` in `request_query` accepts and drops the rest. The refusal comes after the execute, kind and quota checks.
+- **Query on any verb call.** A name other than `input` that the verb did not declare is `400` and the verb does not run; `access_token`, a `_` name and `?input=` on an action are `400` too; an HTTP verb's `*` in `request_query` accepts and drops the rest. The refusal comes after the execute, kind and quota checks. Object paths follow the same rule (below).
 - **`Location`.** Only with `201`, `302`, `303` (the last two require it); a path, or an absolute `https` URL
   to an origin the operator listed, or with `verb-relative-location` a relative reference (the host sends it
   resolved to a path). Resolve it against the request URL; a client never auto-follows.
@@ -84,7 +84,7 @@ A verb deployed with `http=true` answers with a status, header fields and conten
 |---|---|---|
 | Write object data | `PUT /act/<obj>` with `Content-Type: application/json` | merges typed properties (any JSON value), a top-level `null` member removes one; per-property write ACL + `final` honored |
 | Read object data | `GET /act/<obj>` | properties the caller may read; no stored data → `404` |
-| Delete object | `DELETE /act/<obj>` | under `strict` binding cascades to anchored verbs; `409` `object-binding` while one runs as its owner or has the invoker grant |
+| Delete object | `DELETE /act/<obj>` | under `strict` binding cascades to anchored verbs; `409` `object-binding` while one runs as its owner or has the invoker grant; `?_cascade=refuse` (feature `delete-refuse-cascade`) refuses while any verb would go |
 | Binary value | `PUT /act/<obj>` with a non-JSON `Content-Type` | features `binary-values`/`object-binary`: stores the bytes as a blob; `GET` serves them back with the stored type + an opaque ETag (not the content hash, ADR-0148); capped by the server (`413` over); sits beside the object's JSON properties, neither `PUT` touches the other; a compiled verb writes one with `set-bytes` (`object-binary-write`); any verb removes one with `remove-bytes`; a verb deletes an object with `delete`/`delete-at` (`object-delete`) |
 | List objects | `GET /act?pageSize=&pageToken=` | feature `object-listing`; ACL-filtered, path-ordered; `pageToken` is server-issued, never built (else `400 invalid-input`) |
 | List under a prefix | `GET /act?prefix=library/book/` | feature `object-listing-prefix`; ends in `/` (else `400 invalid-input`), `%2B` for `+`, same prefix on every page; send only when advertised |
@@ -94,6 +94,9 @@ A verb deployed with `http=true` answers with a status, header fields and conten
 | SSE event stream | `GET /act/<obj>` with `Accept: text/event-stream` | feature `event-subscriptions`; resume with `Last-Event-ID` |
 
 Rules that bite:
+- A query name the request does not take is `400`. Plain `GET`/`PUT`/`DELETE` take none; `?meta=policy` takes `raw` too;
+  a stream takes `scope` and `after`; the listing takes `prefix`, `pageSize`, `pageToken`, `filter`, `readMask`/`read_mask`;
+  an accessor takes `input` (function only) and its `request_query` names (`*` drops the rest). Never `access_token` or `_` names, except `_cascade=refuse` on `DELETE` (check the feature token first).
 - The first writer becomes `$owner`. By default anyone can read and only
   the owner can write or delete. Undeclared properties follow the effective
   object policy. Set `$policy.read` to keep data private.
@@ -163,10 +166,10 @@ Owner-scoped, per-tenant-capped. Registration with the feature disabled → `501
 
 ## Browser calls from another origin
 Only on a host that lists the page's origin (`RESTACT_CORS_ALLOW_ORIGIN`). A script may send `Authorization`,
-`Content-Type`, `If-Match`, `If-None-Match`, `Idempotency-Key`, `Prefer`, `Restact-Write-Scope` and `Last-Event-ID`, and
-read `ETag`, `Location`, `Retry-After`, `Link`, `Allow` and `WWW-Authenticate`, on refusals too. A field tied to a
-feature is listed only while the feature is advertised. A verb's declared request headers are not allowed cross-origin.
-A preflight to a `Host` the server does not serve gets `403`, like any request.
+`Content-Type`, `If-Match`, `If-None-Match`, `Idempotency-Key`, `Prefer`, `Restact-Write-Scope`, `Last-Event-ID` and
+`MCP-Protocol-Version`, and read `ETag`, `Location`, `Retry-After`, `Link`, `Allow` and `WWW-Authenticate`, on
+refusals too. A field tied to a feature is listed only while the feature is advertised. A verb's declared request
+headers are not allowed cross-origin. A preflight to a `Host` the server does not serve gets `403`, like any request.
 
 ## Discovery & health
 

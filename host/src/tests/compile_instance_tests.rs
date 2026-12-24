@@ -133,7 +133,7 @@ fn a_reload_whose_slot_file_never_comes_answers_busy_and_hands_the_turn_on() {
     let rt = rt();
     let (a, b, _) = rt.block_on(async {
         tokio::join!(
-            // First in line, with a deadline that leaves 0.5 s for the file.
+            // First in line, with a deadline that leaves 0.75 s for the file.
             sched.join_reload("s", "ka", Some(Instant::now() + Duration::from_millis(1500))),
             sched.join_reload("t", "kb", Some(Instant::now() + Duration::from_secs(10))),
             // Freed well after ka's wait ends, so a stalled runtime cannot hand ka the file.

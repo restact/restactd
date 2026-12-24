@@ -46,6 +46,9 @@ pub(crate) mod component_charge_w1_tests;
 /// ADR-0213: the CORS lists against a pinned copy of the header field registry.
 #[cfg(test)]
 pub(crate) mod cors_registry_tests;
+/// Query parameters on an object path and on `GET /act` (ADR-0216).
+#[cfg(test)]
+pub(crate) mod data_plane_query_tests;
 #[cfg(test)]
 pub(crate) mod idem_claim_tests;
 #[cfg(test)]
@@ -323,6 +326,9 @@ pub(crate) mod cron_tests;
 mod declaration_cap_tests;
 #[cfg(test)]
 pub(crate) mod dot_segment_tests;
+/// restactd#2414: a write over an object cap answers a non-reader as at an absent path.
+#[cfg(test)]
+mod hidden_size_cap_tests;
 /// A document's value and non-empty-object counts are bounded.
 #[cfg(test)]
 pub(crate) mod json_ceiling_tests;
@@ -429,6 +435,9 @@ pub(crate) mod declared_grants_1947_tests;
 #[cfg(test)]
 mod explicit_allow_2252_tests;
 mod request_in_flight_tests;
+// A representation chosen by `Accept`: `Vary` and the validator (draft §Caching and conditional requests).
+#[cfg(test)]
+mod vary_accept_tests;
 
 // The JavaScript runner's `handle`, `request` and `response` over HTTP.
 #[cfg(test)]

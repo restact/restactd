@@ -1,4 +1,4 @@
-//! Declared query parameters on a verb call (restactd#2206): the decoding of the raw query, the two refusal
+//! Query parameters on a verb call and on an object path: the decoding of the raw query, the two refusal
 //! classes the core draft names, and the admission of declared names. Pure, so both executor backends and
 //! every call path share one answer.
 
@@ -20,13 +20,16 @@ pub(crate) struct QueryParam {
     pub(crate) value: Vec<u8>,
 }
 
+/// Asks an object `DELETE` to remove no verb with the object (ADR-0219).
+const CASCADE_PARAM: &str = "_cascade";
+
 /// A raw query, decoded once; repeats keep request order.
 #[derive(Clone, Default, PartialEq, Eq)]
 pub(crate) struct ParsedQuery {
     params: Vec<QueryParam>,
 }
 
-// A bare path's `access_token` rule is restactd#2255, so a value may be a credential.
+// A value may be a credential (a refused `access_token`), so none is printed.
 impl std::fmt::Debug for ParsedQuery {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(f, "ParsedQuery({} params)", self.params.len())
@@ -88,6 +91,23 @@ impl ParsedQuery {
         Self { params }
     }
 
+    /// Take `_cascade` out of an object `DELETE`'s query, so nothing after sees it: `true` when it asks that no
+    /// verb be removed. Any value but `refuse` is refused.
+    pub(crate) fn take_refuse_cascade(&mut self) -> Result<bool, QueryRefusal> {
+        let mut refuse = false;
+        for p in self.params.iter().filter(|p| p.name == CASCADE_PARAM) {
+            if p.value != b"refuse" {
+                return Err(refusal(
+                    &p.name,
+                    format!("query parameter '{CASCADE_PARAM}' takes only the value 'refuse'"),
+                ));
+            }
+            refuse = true;
+        }
+        self.params.retain(|p| p.name != CASCADE_PARAM);
+        Ok(refuse)
+    }
+
     #[cfg(test)]
     pub(crate) fn params(&self) -> &[QueryParam] {
         &self.params
@@ -123,7 +143,7 @@ fn request_only(name: &str) -> Option<QueryRefusal> {
         refusal(
             name,
             format!(
-                "query parameter '{}' is refused: names that start with '_' are reserved for the protocol, and this server defines none",
+                "query parameter '{}' is refused: names that start with '_' are reserved for the protocol, and this request takes none",
                 shown(name)
             ),
         )
@@ -136,20 +156,15 @@ pub(crate) fn request_only_refusal(q: &ParsedQuery) -> Option<QueryRefusal> {
     q.params.iter().find_map(|p| request_only(&p.name))
 }
 
-/// The declared pairs an accessor dispatched from a bare path reads, in request order, repeats kept. An undeclared
-/// name is not refused here: the object data plane's own rule decides that.
-pub(crate) fn select(decl: &HttpDecl, q: &ParsedQuery) -> Result<Vec<(String, String)>, QueryRefusal> {
-    let mut out = Vec::new();
-    for p in q.params.iter().filter(|p| decl.request_query.contains(&p.name)) {
-        let Ok(v) = String::from_utf8(p.value.clone()) else {
-            return Err(refusal(
-                &p.name,
-                format!("query parameter '{}' has a value that is not UTF-8", shown(&p.name)),
-            ));
-        };
-        out.push((p.name.clone(), v));
-    }
-    Ok(out)
+/// The refusal for a request the server answers itself: an `access_token` or `_` name first, else the
+/// first name not in `allowed`. `takes` says what the request does take.
+pub(crate) fn builtin_refusal(allowed: &[&str], takes: &'static str, q: &ParsedQuery) -> Option<QueryRefusal> {
+    request_only_refusal(q).or_else(|| {
+        q.params
+            .iter()
+            .find(|p| !allowed.contains(&p.name.as_str()))
+            .map(|p| refusal(&p.name, format!("query parameter '{}' is not accepted: {takes}", shown(&p.name))))
+    })
 }
 
 /// Admit `q` for a verb of `kind` with declaration `decl` (`None` for a verb that is not an HTTP verb).

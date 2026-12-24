@@ -13,6 +13,8 @@ curl -gsS "$BASE/act/docs/page"        # → {"title":"Hello","body":"…"}
   (feature `put-null-removes`; same authority as setting it). Values are **typed** (feature `typed-values`): a string, number, boolean, array or object is stored and returned as sent; a top-level `null` removes. Numbers are I-JSON (finite, whole numbers within ±(2^53−1), else `400`), nesting is capped at 64 levels, and `filter=k=5` matches both `"5"` and `5`.
 - `GET` returns the properties the caller may read; an object with no stored
   data is `404`.
+- A plain `GET`, `PUT` or `DELETE` takes no query parameter (`DELETE` takes `_cascade`, see below): `?zz=1` is `400` once the caller is authorized, so a
+  link with a cache-busting or tracking parameter fails. A `:get` HTTP accessor with `*` in `request_query` accepts it.
 - Per-property write ACLs and `final` (write-once) are honored per field.
 - Inherited values and used defaults a caller may read are bounded at 32 MiB parsed per read: past that, `GET`/`HEAD` and a write with `If-Match` answer `507` `memory-limit`. A bound verb is not refused: each `get` resolves its value when asked, and repeated gets may then see a concurrent write. A `runs_as=owner` verb, a verb it composes, a hook or a firing reads an inherited value each time it asks.
 - Caps: ~1024 properties / ~1 MiB / 24 MiB once parsed (the host's estimate of memory) per object (`413` beyond); a JSON document over ~1M values or ~65k objects is `400`; writes are metered
@@ -65,8 +67,8 @@ Both headers work the same on JSON values, binary values (the `ETag` is opaque, 
 A caller who may read an object but not write or delete it gets `403`, never `412` or `400`. A caller
 who may not read an existing object is answered as if it were absent: `GET` and `DELETE` are the plain
 `404`, and a `PUT` to it gets the answer the same `PUT` gets at an absent path (the creation rules' `403`
-or `404` where they refuse it, then the outcome of any `If-Match` / `If-None-Match` against nothing, else
-`404` with nothing written). A `PUT` to a path with nothing stored creates
+or `404` where they refuse it, then the outcome of any `If-Match` / `If-None-Match` against nothing, then
+`413` `object-too-large` where the write alone is over a per-object cap, `429` `quota` where you are at the object limit, else `404` with nothing written). A `PUT` to a path with nothing stored creates
 the object, subject to the creation rules; on a readable object the caller cannot delete, `DELETE` is `403`. `If-Match` (a list or `*`) is always `412` for a caller who may write the object but not read it, since they hold no `ETag`. On a secrets mount a `PUT` of a
 reference's members takes these preconditions as usual, but `DELETE` accepts only `If-None-Match: *` (`412` when the
 reference exists; `If-Match` is `400`).
@@ -129,6 +131,8 @@ curl -gsS "$BASE/act/users/alice/avatar" -o got.png    # bytes + stored type + E
 owner-only). Under `strict` binding (`service.objectBinding`) the delete **cascades to every verb anchored at the object**
 (bound to it, or an `{id}` pattern beneath it); it is all-or-nothing, `403` (`404` if you cannot read the object) unless you could remove every one directly: `manage` on the verb, plus owning and writing the object.
 While one of them runs as its owner or has the invoker grant, the delete is `409` `object-binding` and removes nothing. `restact_blocking_verbs` lists those (at most 16). `DELETE /act/<verb>/code` each, then delete the object.
+
+To delete data and no code, check that discovery lists `delete-refuse-cascade`, then send `DELETE /act/<obj>?_cascade=refuse`: it is `409` `object-binding`, removing nothing, while any verb would go (all listed, at most 16). Without the token do not send it: the server may ignore it and delete the verbs.
 
 Under policy inheritance, deleting a marked anchor (`$policy.inherit: true`) needs the authority that sets its `$policy` (`403`, or `404` if you cannot read it), and is `409` `governing-anchor` while a stored object below it takes its policy from it (not retryable as is). Exits: delete those descendants, give each its own `$policy`, or un-mark the anchor and then delete it. A write that creates an object with no `$policy` below an anchor, removes a `$policy` there or un-marks a nested anchor is `409` `conflict`, storing nothing, if the anchor changed during the write (with governed creation on and no anchor left, a creation or a `$policy` removal gets that rule's `403` instead): before sending the write again, confirm that the anchor is still there and marked (`?meta=policy&raw=1`, answered to whoever may set its `$policy`; a plain `GET` does not show the mark), since with no marked anchor above, the object is stored with no inherited policy. With authentication configured, a creation can also be `409` `conflict` when a parent path changed while it was in progress; send it again.
 

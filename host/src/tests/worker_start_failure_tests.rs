@@ -113,6 +113,7 @@ fn assert_store_fault(rig: &Rig, result: Result<Vec<u8>, InvokeError>, unknown: 
         crate::http_util::invoke_error_parts(crate::wasm_exec::code_fault_error(crate::registry::CodeFault::ReadError));
     assert_eq!(got.0, StatusCode::SERVICE_UNAVAILABLE, "{got:?}");
     assert_eq!(got, want);
+    assert_eq!(got.2, "the verb's stored code could not be read; retry");
     assert_eq!(retry, Some(1), "Retry-After: 1");
     assert!(!unknown, "no guest code ran, so the outcome is known");
     assert_eq!(rig.fuel(), 0, "no fuel is charged");

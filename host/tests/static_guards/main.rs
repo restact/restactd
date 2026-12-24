@@ -5,10 +5,14 @@
 pub(crate) mod batch;
 #[path = "../../build/buildinfo.rs"]
 pub(crate) mod buildinfo;
+#[path = "../common/kill_on_drop.rs"]
+pub(crate) mod kill_on_drop;
 #[path = "../support/mod_tree.rs"]
 pub(crate) mod mod_tree;
 #[path = "../common/private_tempdir.rs"]
 pub(crate) mod private_tempdir;
+#[path = "../support/rust_source.rs"]
+pub(crate) mod rust_source;
 #[path = "../common/shared_compile_cache.rs"]
 pub(crate) mod shared_compile_cache;
 
@@ -26,5 +30,6 @@ mod pg_test_isolation_guards;
 mod public_text_425_scan;
 mod route_check_pin;
 mod shared_compile_cache_selftest;
+mod spawn_owner_2078;
 mod src_layout_842;
 mod supply_chain_static;

@@ -44,7 +44,7 @@ A verb entry takes the parameters of `POST /act/modules` under their HTTP names.
 | `kind` | `action` (the default) or `function`. |
 | `exec` | One subject matcher for who may run the verb. The default is the anonymous caller's default policy. |
 | `calls` | The routes the verb may compose. |
-| `compose`, `object`, `event`, `llm` | Capability grants, `allow` or `deny`. **Every grant defaults to `deny`**, unlike an HTTP deploy: list what the verb needs. |
+| `compose`, `object`, `event`, `llm` | Capability grants, `allow` or `deny`. **Every grant defaults to `deny`**, unlike an HTTP deploy: list what the verb needs. A function never holds `event`, even with `allow`. |
 | `produces`, `description`, `fuel`, `mem_mb`, `wall_ms` | As in an upload, under the same bounds and clamps. A `produces` of `application/vnd.restact.ui+json` needs `kind` `function`, since an action may not declare it. |
 | `optional` | See [failures](#failures). |
 

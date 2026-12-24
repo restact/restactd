@@ -337,7 +337,15 @@ pub(crate) async fn invoke_op(
             // output and evaluate `If-Match` / `If-None-Match` against it: `412`,
             // `304` or `400` (review M-perf3, restact#659).
             if required == VerbKind::Function {
-                let etag = format!("\"{}\"", store::sha256_hex(&bytes));
+                // A verb that read `Accept` chose its representation by it (RFC 9110 §12.5.5): the media type
+                // is then part of the validator and `Vary` names the field.
+                let negotiated = reqctx.accept_read();
+                let etag = if negotiated {
+                    http_etag(served_media_type(chosen.as_deref()), "", "", &bytes)
+                } else {
+                    format!("\"{}\"", store::sha256_hex(&bytes))
+                };
+                let vary = HeaderValue::from_static(if negotiated { "Authorization, Accept" } else { "Authorization" });
                 match pre.evaluate_read(Some(&etag)) {
                     Ok(()) => {}
                     Err(crate::preconditions::ReadPrecondition::Invalid(m)) => {
@@ -359,7 +367,7 @@ pub(crate) async fn invoke_op(
                         // The same cache marking as the 200 below.
                         r.headers_mut()
                             .insert(axum::http::header::CACHE_CONTROL, HeaderValue::from_static("private, no-cache"));
-                        r.headers_mut().insert(axum::http::header::VARY, HeaderValue::from_static("Authorization"));
+                        r.headers_mut().insert(axum::http::header::VARY, vary);
                         return r;
                     }
                 }
@@ -380,7 +388,7 @@ pub(crate) async fn invoke_op(
                 // future opt-in to public caching.)
                 resp.headers_mut()
                     .insert(axum::http::header::CACHE_CONTROL, HeaderValue::from_static("private, no-cache"));
-                resp.headers_mut().insert(axum::http::header::VARY, HeaderValue::from_static("Authorization"));
+                resp.headers_mut().insert(axum::http::header::VARY, vary);
                 return resp;
             }
             produced_response_with_read_set(state, bytes, chosen, Some((&reqctx, &requesting_principal)))
@@ -1303,8 +1311,7 @@ pub(crate) async fn invoke_http_action(
             &principal,
             &key,
             true,
-            // An accessor entry's undeclared names are the data plane's to refuse; a keyed write is not checked.
-            entry.raw_query().filter(|_| !entry.is_accessor()).and_then(|q| QueryCheck::of(VerbKind::Action, q)),
+            entry.raw_query().and_then(|q| QueryCheck::of(VerbKind::Action, q)),
         )
         .await
         {
@@ -2041,6 +2048,11 @@ fn response_media_type(reqctx: &crate::request::RequestContext) -> Option<String
     reqctx.response_content_type().or_else(|| reqctx.ran_produces())
 }
 
+/// The `Content-Type` a verb's output is served with: the chosen one when it is a header value.
+fn served_media_type(chosen: Option<&str>) -> &str {
+    chosen.filter(|c| HeaderValue::from_str(c).is_ok()).unwrap_or("application/octet-stream")
+}
+
 /// A stored idempotent result: the media type the original response was served with (a 4-byte
 /// big-endian length, 0 for none), then the output bytes.
 fn encode_replay(chosen: Option<&str>, bytes: &[u8]) -> Vec<u8> {
@@ -2120,7 +2132,8 @@ fn produced_response_with_read_set(
     // "no type". An invalid header value is sent as octet-stream and hardened as an attachment.
     let undeclared = chosen.is_none();
     let chosen = chosen.unwrap_or_else(|| "application/octet-stream".to_string());
-    let ct = HeaderValue::from_str(&chosen).unwrap_or_else(|_| HeaderValue::from_static("application/octet-stream"));
+    let ct = HeaderValue::from_str(served_media_type(Some(&chosen)))
+        .unwrap_or_else(|_| HeaderValue::from_static("application/octet-stream"));
     let is_presentation = crate::discovery::is_presentation_type(&chosen);
     let mut resp = Response::new(Body::from(bytes));
     *resp.status_mut() = StatusCode::OK;

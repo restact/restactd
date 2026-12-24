@@ -79,13 +79,14 @@
 //! Run with `cd host && RESTACT_REQUIRE_JS=1 cargo test --test
 //! adr0100_b6_c34_mgmt_invoke_egress_llm -- --test-threads=4`.
 
+use crate::kill_on_drop::{KillOnDrop, SpawnOwned};
 use crate::site_pin;
 
 use crate::private_tempdir;
 
 use std::io::Read;
 use std::path::PathBuf;
-use std::process::{Child, Command, Stdio};
+use std::process::{Command, Stdio};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -150,7 +151,7 @@ fn strip_telemetry_env(cmd: &mut Command) {
 }
 
 struct HostProc {
-    child: Child,
+    child: KillOnDrop,
     /// M-4 (review B6-c34.md): used by the `RESTACT_LOG=error` absence test
     /// to fetch `/.well-known/restact` as a presence control — an absence
     /// assertion alone would pass vacuously if the host never reached
@@ -177,7 +178,7 @@ impl HostProc {
             cmd.env(k, v);
         }
         let warm = shared_compile_cache::first_compile_lock(&cmd, &shared_compile_cache::env_runners(&cmd));
-        let mut child = cmd.spawn().expect("spawn restactd");
+        let mut child = cmd.spawn_owned().expect("spawn restactd");
         let stdout = child.stdout.take().expect("piped stdout");
         let stderr = child.stderr.take().expect("piped stderr");
         let stdout_log = Arc::new(Mutex::new(Vec::new()));
@@ -281,7 +282,7 @@ fn run_to_exit(extra_env: &[(&str, &str)], deadline: Duration) -> (Option<i32>, 
         cmd.env(k, v);
     }
     let _first_compile = shared_compile_cache::first_compile_lock(&cmd, &shared_compile_cache::env_runners(&cmd));
-    let mut child = cmd.spawn().expect("spawn restactd");
+    let mut child = cmd.spawn_owned().expect("spawn restactd");
     let mut stderr_pipe = child.stderr.take().expect("piped stderr");
     let log = Arc::new(Mutex::new(Vec::new()));
     let log2 = log.clone();

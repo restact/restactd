@@ -58,6 +58,9 @@ pub(crate) struct FaultStore {
     fail_nth: Mutex<Option<(String, usize, usize)>>,
     injected: AtomicUsize,
     fail_query: std::sync::atomic::AtomicBool,
+    fail_count: std::sync::atomic::AtomicBool,
+    /// Every `owner_object_count` call, faulted ones included.
+    count_reads: AtomicUsize,
     timeout_query: std::sync::atomic::AtomicBool,
     empty_query: std::sync::atomic::AtomicBool,
     fail_create_registration: std::sync::atomic::AtomicBool,
@@ -75,6 +78,7 @@ pub(crate) struct FaultStore {
     fail_blob: Mutex<HashSet<String>>,
     hide_blob: Mutex<HashSet<String>>,
     corrupt_blob: Mutex<HashSet<String>>,
+    replaced_blob: Mutex<std::collections::HashMap<String, Vec<u8>>>,
     fail_routes: std::sync::atomic::AtomicBool,
     fail_deployments: std::sync::atomic::AtomicBool,
     fail_wipe: std::sync::atomic::AtomicBool,
@@ -107,6 +111,12 @@ pub(crate) struct FaultStore {
 }
 
 impl FaultStore {
+    pub(crate) fn fail_object_count(&self) {
+        self.fail_count.store(true, Ordering::SeqCst);
+    }
+    pub(crate) fn object_count_reads(&self) -> usize {
+        self.count_reads.load(Ordering::SeqCst)
+    }
     pub(crate) fn new(inner: Arc<dyn Store>) -> Arc<Self> {
         Arc::new(Self {
             inner,
@@ -118,6 +128,8 @@ impl FaultStore {
             fail_nth: Mutex::new(None),
             injected: AtomicUsize::new(0),
             fail_query: std::sync::atomic::AtomicBool::new(false),
+            fail_count: std::sync::atomic::AtomicBool::new(false),
+            count_reads: AtomicUsize::new(0),
             timeout_query: std::sync::atomic::AtomicBool::new(false),
             empty_query: std::sync::atomic::AtomicBool::new(false),
             fail_create_registration: std::sync::atomic::AtomicBool::new(false),
@@ -134,6 +146,7 @@ impl FaultStore {
             fail_blob: Mutex::new(HashSet::new()),
             hide_blob: Mutex::new(HashSet::new()),
             corrupt_blob: Mutex::new(HashSet::new()),
+            replaced_blob: Mutex::new(Default::default()),
             fail_routes: std::sync::atomic::AtomicBool::new(false),
             fail_deployments: std::sync::atomic::AtomicBool::new(false),
             fail_wipe: std::sync::atomic::AtomicBool::new(false),
@@ -229,6 +242,10 @@ impl FaultStore {
     pub(crate) fn corrupt_get_blob(&self, sha: &str) {
         self.corrupt_blob.lock().unwrap().insert(sha.to_string());
     }
+    /// Arm: `get_blob(sha)` now returns `bytes`, as a store that does not check the content address would.
+    pub(crate) fn replace_blob(&self, sha: &str, bytes: Vec<u8>) {
+        self.replaced_blob.lock().unwrap().insert(sha.to_string(), bytes);
+    }
     /// Arm: `list_objects` and `object_children` now return `Err` (a failed key listing; counted by `injected()`).
     pub(crate) fn fail_list_objects(&self) {
         self.fail_list.store(true, Ordering::SeqCst);
@@ -315,6 +332,7 @@ impl FaultStore {
         self.fail_blob.lock().unwrap().clear();
         self.hide_blob.lock().unwrap().clear();
         self.corrupt_blob.lock().unwrap().clear();
+        self.replaced_blob.lock().unwrap().clear();
     }
     /// How many `get_blob` calls reached this store (ADR-0126: a refused script-frame read
     /// must make none).
@@ -512,6 +530,10 @@ impl Store for FaultStore {
             self.trip();
             return Ok(crate::store::BlobRead::Missing);
         }
+        if let Some(b) = self.replaced_blob.lock().unwrap().get(a) {
+            self.injected.fetch_add(1, Ordering::SeqCst);
+            return Ok(crate::store::BlobRead::Found(b.clone()));
+        }
         let r = self.inner.get_blob_bounded(a, max);
         let hook = self.after_blob.lock().unwrap().take();
         if let Some(f) = hook {
@@ -626,6 +648,10 @@ impl Store for FaultStore {
         self.inner.object_cap()
     }
     fn owner_object_count(&self, o: &str) -> std::io::Result<u64> {
+        self.count_reads.fetch_add(1, Ordering::SeqCst);
+        if self.fail_count.load(Ordering::SeqCst) {
+            return Err(io::Error::other("injected count fault"));
+        }
         self.inner.owner_object_count(o)
     }
     fn storage_cap(&self) -> Option<u64> {

@@ -6,6 +6,7 @@
 //! Cases that need the JS runner or the demo verb skip without it; `RESTACT_REQUIRE_JS=1` /
 //! `RESTACT_REQUIRE_DEMO=1` turn the skip into a failure. Run: `cargo test -p restactd --test admin_durable -- seed_dirs::`.
 
+use crate::kill_on_drop::{KillOnDrop, SpawnOwned};
 use crate::private_tempdir;
 use crate::require_artifact;
 use crate::shared_compile_cache;
@@ -13,7 +14,7 @@ use crate::shared_compile_cache;
 use serde_json::{json, Value};
 use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
+use std::process::{Command, Stdio};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -182,7 +183,7 @@ fn command(data: &Path, o: &Opts) -> Command {
 }
 
 struct Host {
-    child: Child,
+    child: KillOnDrop,
     base: String,
     stdout: Log,
     stderr: Log,
@@ -259,7 +260,7 @@ impl Drop for Host {
 fn start(mut cmd: Command, wait: Duration) -> Boot {
     // Held until the host is up, so hosts booted at once do not each compile the runner cold.
     let warm = shared_compile_cache::first_compile_lock(&cmd, &shared_compile_cache::env_runners(&cmd));
-    let mut child = cmd.spawn().expect("spawn restactd");
+    let mut child = cmd.spawn_owned().expect("spawn restactd");
     let stdout = reader(child.stdout.take().unwrap());
     let stderr = reader(child.stderr.take().unwrap());
     let deadline = Instant::now() + wait;
