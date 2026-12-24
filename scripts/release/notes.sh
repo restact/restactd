@@ -136,6 +136,12 @@ TARGETS="x86_64-unknown-linux-gnu aarch64-unknown-linux-gnu aarch64-apple-darwin
   done
   printf '| `restactd-runners-%s.tar.gz` | the JavaScript, Python and WebAssembly runner components, with `LICENSE` and `THIRD-PARTY-LICENSES.txt` |\n' "$TAG"
   printf '| `restactd-docs-%s.tar.gz` | the documentation site as static files, for restact.org/docs |\n' "$TAG"
+  for p in restactd restactd-full restact restact-conformance; do
+    printf '| `%s-%s.cdx.json` | the CycloneDX SBOM of the `%s` archives |\n' "$p" "$TAG" "$p"
+  done
+  for p in js-runner py-runner wasm-runner; do
+    printf '| `%s-%s.cdx.json` | the CycloneDX SBOM of the %s component |\n' "$p" "$TAG" "$p"
+  done
   printf '| `checksums.txt` | SHA-256 of every file above |\n\n'
   if [ "$HAVE_SLIM" = 1 ]; then
     printf 'Only the `restactd-full` archives and the `-full` image carry PostgreSQL support.\n\n'
@@ -150,6 +156,7 @@ TARGETS="x86_64-unknown-linux-gnu aarch64-unknown-linux-gnu aarch64-apple-darwin
   printf -- '- WIT status: %s\n\n' "$WIT_STATUS"
   printf '## Verify\n\n```sh\nsha256sum -c checksums.txt --ignore-missing\n'
   printf 'gh attestation verify <archive> --repo %s --deny-self-hosted-runners\n' "$REPO"
+  printf 'gh attestation verify <archive> --repo %s --deny-self-hosted-runners --predicate-type https://cyclonedx.org/bom\n' "$REPO"
   if [ "$HAVE_SLIM" = 1 ]; then
     printf 'gh attestation verify oci://ghcr.io/restact/restactd:%s --repo %s --deny-self-hosted-runners\n' "$VERSION" "$REPO"
     printf 'gh attestation verify oci://ghcr.io/restact/restactd:%s-full --repo %s --deny-self-hosted-runners\n' "$VERSION" "$REPO"

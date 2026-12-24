@@ -83,6 +83,8 @@ want  "the downloads name the runners tarball" "restactd-runners-v0.1.0.tar.gz"
 want  "the downloads name the docs tarball" "restactd-docs-v0.1.0.tar.gz"
 if printf '%s\n' "$OUT" | grep -F 'restactd-docs-v0.1.0.tar.gz' | grep -q 'restact\.org/docs'; then ok "the docs tarball row says it is the documentation site as static files for restact.org/docs"; else bad "the docs tarball row says it is for restact.org/docs"; fi
 want  "the downloads name checksums.txt" "checksums.txt"
+for p in restactd restactd-full restact restact-conformance js-runner py-runner wasm-runner; do want "the downloads name $p-v0.1.0.cdx.json" "| \`$p-v0.1.0.cdx.json\` |"; done
+want  "an SBOM verification line" "gh attestation verify <archive> --repo restact/restactd --deny-self-hosted-runners --predicate-type https://cyclonedx.org/bom"
 if printf '%s\n' "$OUT" | grep -F 'Each archive unpacks to' | grep -qF 'THIRD-PARTY-LICENSES.txt'; then ok "the layout line names THIRD-PARTY-LICENSES.txt"; else bad "the layout line names THIRD-PARTY-LICENSES.txt" "line: $(printf '%s\n' "$OUT" | grep -F 'Each archive unpacks to')"; fi
 if printf '%s\n' "$OUT" | grep -F 'restactd-runners-v0.1.0.tar.gz' | grep -qF 'THIRD-PARTY-LICENSES.txt'; then ok "the runners row names THIRD-PARTY-LICENSES.txt"; else bad "the runners row names THIRD-PARTY-LICENSES.txt" "row: $(printf '%s\n' "$OUT" | grep -F 'restactd-runners-v0.1.0.tar.gz')"; fi
 hasre 'postgres' && ok "the notes say which flavour carries PostgreSQL" || bad "the notes never say which flavour carries PostgreSQL"
