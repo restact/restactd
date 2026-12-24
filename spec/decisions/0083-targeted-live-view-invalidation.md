@@ -9,6 +9,9 @@ summary: >-
 ---
 # ADR-0083 — Targeted live-view invalidation (feature `targeted-invalidation`)
 
+Amended by [ADR-0221](0221-site-checks.md): a response carries no `Restact-Read-Set` once a site preparation replaced the input of a frame of the
+request.
+
 Amended by [ADR-0157](0157-binary-writes-fire-hooks-and-events.md): binary writes reach subtree subscribers. Amended by [ADR-0158](0158-sse-replay-authorization-floor.md): a subtree delivery decided after an authorization change that followed the event's publish is suppressed (Chris, 2026-11-18).
 Amended by [ADR-0159](0159-ondelete-carries-its-pre-delete-read-set.md): an `onDelete` carries its pre-delete read set for the subtree gate, and the ring no longer keeps its attributes.
 

@@ -8,6 +8,9 @@ summary: >-
 ---
 # ADR-0214 — A failed verb's runtime text goes only to a caller who may replace its code (restactd#2235)
 
+Amended by [ADR-0221](0221-site-checks.md): a failure that a site check refuses goes out as `422` `result-refused` and keeps `restact_failure` for a
+caller who may replace the code; on a prepared route the code and detail are replaced too.
+
 **Status.** Accepted 2026-12-22. Chris Byrd ruled on 2026-12-22 that `restact_failure` is withheld for an
 owner-only verb, on lent authority and for replaced code (D6, D7), and that this ADR amends the decisions
 below. · **Amends:** ADR-0100 (D3: the stderr filter drops `rmcp`'s `trace` lines; accepted by Christopher Byrd,
