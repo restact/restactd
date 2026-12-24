@@ -27,7 +27,8 @@ network error.
 
 - **D1. One table.** `CORS_FIELDS` in `host/src/server/middleware.rs` holds each field, which list it is in and the
   feature it binds under, and names the registry as its source. Both lists are built from it. `Restact-Warning` is this
-  host's own field, which the registry lets a server add.
+  host's own field, which the registry lets a server add. So are `Mcp-Method` and `Mcp-Name`, under `mcp-facet`: MCP
+  revision `2026-07-28` requires them, and a browser client cannot send them unless the preflight allows them.
 - **D2. A bound row follows discovery.** The layer takes the set `discovery::advertised_features` returns, the one
   `service.features` is rendered from. The tokens the rows name are fixed by boot configuration, so the set is read
   once. `Content-Disposition` is the exception, listed on every host: the registry binds it to `verb-http-handler`, but
