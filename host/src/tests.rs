@@ -320,6 +320,7 @@ pub(crate) mod accessor_name_warning_tests;
 #[cfg(test)]
 pub(crate) mod blob_gc_tests;
 mod creation_admission_cache_tests;
+mod creation_rules_no_subject_tests;
 mod creation_rules_tests;
 #[cfg(test)]
 pub(crate) mod cron_tests;
