@@ -244,6 +244,12 @@ pub fn checks(r: &mut Runner, disc: &Resp) {
 
 // ---- JavaScript -------------------------------------------------------------------------------------------
 
+/// The call ends with the `conflict` tag whose message is `msg`, so the answer says which error ended it.
+fn fails_with(c: &Client, route: &str, case: &str, msg: &str) -> Result<(), String> {
+    let r = invoke(c, route, case)?;
+    vnd_problem(&r, 409, "conflict").and_then(|()| contains(&r.body, msg)).map_err(|e| format!("{case}: {e}"))
+}
+
 /// Throws the tag a refusal carries, with the input as its code.
 fn js_tagged() -> String {
     format!(r#"function invoke(i){{ throw new Error("{TAG}" + i + "\u0001KEPT-MESSAGE"); }}"#)
@@ -525,6 +531,159 @@ function invoke(i){ return v[i](); }"#;
             let src = r#"async function handle(i){ await null; return {status: 201, body: "late " + i}; }"#;
             deploy_http(c, JS, "gcjs-ahandle:go", src)?;
             handled(c, "gcjs-ahandle:go", "in", 201, "", "", b"late in")
+        });
+    }
+
+    // "Queued jobs" of the contract. Its rules hold whether or not the entry point returns a promise.
+    if ready(r, "OPT/JSG-JOBS-RUN", has_js, None) {
+        r.run("OPT/JSG-JOBS-RUN", opt, |c| {
+            // The return value is read once the queue is empty, so the content shows what the jobs did.
+            let src = r#"function invoke(i){
+  var o = {jobs: 0}, one = function(){ o.jobs++; };
+  Promise.resolve().then(one).then(one).then(one);
+  return o;
+}"#;
+            deploy(c, JS, "gcjs-jobs:go", src, "")?;
+            json_answers(&invoke(c, "gcjs-jobs:go", "x")?, &json!({"jobs": 3}), "jobs queued by jobs")
+        });
+    }
+    if ready(r, "OPT/JSG-JOBS-TOP-LEVEL", has_js, None) {
+        r.run("OPT/JSG-JOBS-TOP-LEVEL", opt, |c| {
+            let src = r#"var ran = "not run"; Promise.resolve().then(function(){ ran = "run"; });
+var handled = Promise.reject(new Error("handled")); Promise.resolve().then(function(){ handled.catch(function(){}); });
+function invoke(i){ return ran; }"#;
+            deploy(c, JS, "gcjs-topjob:go", src, "")?;
+            answers(&invoke(c, "gcjs-topjob:go", "x")?, b"run", "a job queued at the top level")?;
+            // The entry point would handle this one, which is too late.
+            let src = format!(
+                r#"var late = Promise.reject(new Error("{TAG}conflict\u0001TOP-LEVEL"));
+function invoke(i){{ late.catch(function(){{}}); return "called"; }}"#
+            );
+            deploy(c, JS, "gcjs-toplate:go", &src, "")?;
+            fails_with(c, "gcjs-toplate:go", "x", "TOP-LEVEL")
+        });
+    }
+    if ready(r, "OPT/JSG-JOBS-UNHANDLED", has_js, None) {
+        r.run("OPT/JSG-JOBS-UNHANDLED", opt, |c| {
+            let src = format!(
+                r#"function tagged(){{ return new Error("{TAG}conflict\u0001UNHANDLED"); }}
+var v = {{
+  none: function(){{ return "returned"; }},
+  error: function(){{ Promise.reject(new Error("boom")); return "returned"; }},
+  "async-error": async function(){{ Promise.reject(new Error("boom")); await null; return "returned"; }},
+  tag: function(){{ Promise.reject(tagged()); return "returned"; }},
+  "async-tag": async function(){{ Promise.reject(tagged()); await null; return "returned"; }},
+  callback: function(){{ Promise.resolve().then(function(){{ throw tagged(); }}); return "returned"; }}
+}};
+function invoke(i){{ return v[i](); }}"#
+            );
+            deploy(c, JS, "gcjs-unhandled:go", &src, "")?;
+            answers(&invoke(c, "gcjs-unhandled:go", "none")?, b"returned", "no rejection")?;
+            for case in ["error", "async-error"] {
+                script_error(&invoke(c, "gcjs-unhandled:go", case)?, case)?;
+            }
+            for case in ["tag", "async-tag", "callback"] {
+                fails_with(c, "gcjs-unhandled:go", case, "UNHANDLED")?;
+            }
+            Ok(())
+        });
+    }
+    if ready(r, "OPT/JSG-JOBS-HANDLED", has_js, None) {
+        r.run("OPT/JSG-JOBS-HANDLED", opt, |c| {
+            let src = r#"function handleLater(p){ Promise.resolve().then(function(){}).then(function(){ p.catch(function(){}); }); }
+var v = {
+  rejected: function(){ handleLater(Promise.reject(new Error("boom"))); return "returned"; },
+  async: async function(){ handleLater(Promise.reject(new Error("boom"))); return "returned"; },
+  callback: function(){ handleLater(Promise.resolve().then(function(){ throw new Error("boom"); })); return "returned"; }
+};
+function invoke(i){ return v[i](); }"#;
+            deploy(c, JS, "gcjs-handled:go", src, "")?;
+            table(
+                c,
+                "gcjs-handled:go",
+                &[("rejected", b"returned"), ("async", b"returned"), ("callback", b"returned")],
+            )
+        });
+    }
+    if ready(r, "OPT/JSG-JOBS-AFTER-READ", has_js, None) {
+        r.run("OPT/JSG-JOBS-AFTER-READ", opt, |c| {
+            let src = format!(
+                r#"function late(){{ Promise.resolve().then(function(){{ throw new Error("{TAG}conflict\u0001AFTER-READ"); }}); return 1; }}
+var v = {{
+  json: function(){{ return {{toJSON: late}}; }},
+  getter: function(){{ return {{get n(){{ return late(); }}}}; }}
+}};
+function invoke(i){{ return v[i](); }}"#
+            );
+            deploy(c, JS, "gcjs-afterread:go", &src, "")?;
+            for case in ["json", "getter"] {
+                fails_with(c, "gcjs-afterread:go", case, "AFTER-READ")?;
+            }
+            Ok(())
+        });
+    }
+    if ready(r, "OPT/JSG-JOBS-ENTRY-THROWS", has_js, None) {
+        r.run("OPT/JSG-JOBS-ENTRY-THROWS", opt, |c| {
+            // The job that must not run would never end, so a server that runs it answers for a limit instead.
+            let src = format!(
+                r#"var v = {{
+  tag: function(){{ Promise.reject(new Error("other")); throw new Error("{TAG}conflict\u0001ENTRY"); }},
+  plain: function(){{ Promise.reject(new Error("{TAG}conflict\u0001OTHER")); throw new Error("boom"); }},
+  job: function(){{ Promise.resolve().then(function(){{ for (;;) {{}} }}); throw new Error("{TAG}conflict\u0001ENTRY"); }}
+}};
+function invoke(i){{ return v[i](); }}"#
+            );
+            deploy(c, JS, "gcjs-entrythrow:go", &src, "")?;
+            for case in ["tag", "job"] {
+                fails_with(c, "gcjs-entrythrow:go", case, "ENTRY")?;
+            }
+            script_error(&invoke(c, "gcjs-entrythrow:go", "plain")?, "plain")
+        });
+    }
+    if ready(r, "OPT/JSG-JOBS-ORDER", has_js, None) {
+        r.run("OPT/JSG-JOBS-ORDER", opt, |c| {
+            let src = format!(
+                r#"function reject(m){{ return Promise.reject(new Error("{TAG}conflict\u0001" + m)); }}
+var v = {{
+  entry: function(){{ reject("OTHER"); return reject("ENTRY"); }},
+  "async-entry": async function(){{ reject("OTHER"); await null; throw new Error("{TAG}conflict\u0001ENTRY"); }},
+  earliest: function(){{ reject("FIRST"); reject("SECOND"); return "returned"; }},
+  pending: function(){{ reject("OTHER"); return new Promise(function(){{}}); }}
+}};
+function invoke(i){{ return v[i](); }}"#
+            );
+            deploy(c, JS, "gcjs-order:go", &src, "")?;
+            for (case, first) in
+                [("entry", "ENTRY"), ("async-entry", "ENTRY"), ("earliest", "FIRST"), ("pending", "OTHER")]
+            {
+                fails_with(c, "gcjs-order:go", case, first)?;
+            }
+            Ok(())
+        });
+    }
+    if ready(r, "OPT/JSG-JOBS-JOB-THROWS", has_js, None) {
+        r.run("OPT/JSG-JOBS-JOB-THROWS", opt, |c| {
+            // Only a job queued as a plain function can throw, and the contract declares nothing that queues one.
+            let src = format!(
+                r#"function boom(){{ throw new Error("{TAG}conflict\u0001JOB"); }}
+var v = {{
+  found: function(){{ return typeof queueMicrotask; }},
+  returned: function(){{ queueMicrotask(boom); return "returned"; }},
+  rejected: function(){{ queueMicrotask(boom); return Promise.reject(new Error("{TAG}conflict\u0001ENTRY")); }},
+  later: function(){{ queueMicrotask(boom); queueMicrotask(function(){{ for (;;) {{}} }}); return "returned"; }}
+}};
+function invoke(i){{ return v[i](); }}"#
+            );
+            deploy(c, JS, "gcjs-jobthrow:go", &src, "")?;
+            let found = invoke(c, "gcjs-jobthrow:go", "found")?;
+            status(&found, 200)?;
+            if found.body != "function" {
+                return Err(format!("{UNAVAILABLE}the runtime has no queueMicrotask, which the contract leaves out"));
+            }
+            for case in ["returned", "rejected", "later"] {
+                fails_with(c, "gcjs-jobthrow:go", case, "JOB")?;
+            }
+            Ok(())
         });
     }
 

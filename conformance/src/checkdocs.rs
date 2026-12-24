@@ -431,6 +431,14 @@ pub static CHECK_DOCS: &[CheckDoc] = rows! {
     "OPT/JSG-INPUT-EMPTY" Core "Verb code: source and executable";
     "OPT/JSG-INPUT-UTF8" Core "Verb code: source and executable";
     "OPT/JSG-INVOKE" Core "Verb code: source and executable";
+    "OPT/JSG-JOBS-AFTER-READ" Core "Errors";
+    "OPT/JSG-JOBS-ENTRY-THROWS" Core "Errors";
+    "OPT/JSG-JOBS-HANDLED" Core "Verb code: source and executable";
+    "OPT/JSG-JOBS-JOB-THROWS" Core "Errors";
+    "OPT/JSG-JOBS-ORDER" Core "Errors";
+    "OPT/JSG-JOBS-RUN" Core "Verb code: source and executable";
+    "OPT/JSG-JOBS-TOP-LEVEL" Core "Verb code: source and executable";
+    "OPT/JSG-JOBS-UNHANDLED" Core "Errors";
     "OPT/JSG-PLAIN-HANDLE" HttpVerbs "The guest contract";
     "OPT/JSG-RETURN-BYTES" Core "Verb code: source and executable";
     "OPT/JSG-RETURN-JSON" Core "Verb code: source and executable";
