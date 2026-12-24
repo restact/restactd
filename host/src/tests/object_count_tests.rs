@@ -172,7 +172,7 @@ fn state_with(
     cfg: Cfg,
     runner: Option<&str>,
     sink: Arc<CountingSink>,
-    setup: impl FnOnce(&WasmtimeExecutor),
+    setup: impl FnOnce(&mut WasmtimeExecutor),
 ) -> Arc<AppState> {
     let coord: Arc<dyn crate::coordinator::Coordinator> =
         Arc::new(crate::coordinator::InProcessCoordinator::new(store.clone()).expect("coordinator"));
@@ -183,7 +183,7 @@ fn state_with(
         crate::wasm_exec::StoreRole::Server,
     )
     .expect("executor");
-    setup(&exec);
+    setup(&mut exec);
     exec.set_atomic_invocation(cfg.atomic);
     exec.set_policy_inheritance(cfg.inheritance);
     exec.set_secrets_mount_pattern(Some(MOUNT.to_string()));
@@ -555,11 +555,21 @@ struct Spy {
     target: Mutex<BeforeWrite>,
     fired: AtomicUsize,
     probes: AtomicUsize,
+    /// The paths of every row read, and how many times an owner's object count was read.
+    reads: Mutex<Vec<String>>,
+    count_reads: AtomicUsize,
 }
 
 impl Spy {
     fn new(inner: Arc<dyn Store>) -> Arc<Self> {
-        Arc::new(Self { inner, target: Mutex::new(None), fired: AtomicUsize::new(0), probes: AtomicUsize::new(0) })
+        Arc::new(Self {
+            inner,
+            target: Mutex::new(None),
+            fired: AtomicUsize::new(0),
+            probes: AtomicUsize::new(0),
+            reads: Mutex::new(Vec::new()),
+            count_reads: AtomicUsize::new(0),
+        })
     }
     /// Run `f` right before the next write that touches `path`.
     fn before_write_of(&self, path: &str, f: Box<dyn FnOnce() + Send>) {
@@ -617,6 +627,7 @@ impl Store for Spy {
         self.inner.backend_tag()
     }
     fn get_attrs(&self, p: &str) -> io::Result<crate::store::Attrs> {
+        self.reads.lock().unwrap().push(p.to_string());
         self.inner.get_attrs(p)
     }
     fn put_attrs(&self, p: &str, a: &crate::store::Attrs) -> io::Result<()> {
@@ -638,6 +649,7 @@ impl Store for Spy {
         self.inner.object_cap()
     }
     fn owner_object_count(&self, o: &str) -> io::Result<u64> {
+        self.count_reads.fetch_add(1, Ordering::SeqCst);
         self.inner.owner_object_count(o)
     }
     fn storage_cap(&self) -> Option<u64> {
@@ -902,25 +914,36 @@ async fn h5b_a_synchronous_foreign_create_counts_the_staged_bound_create() {
     }
 }
 
-/// Runs the operations in its input and answers what each one saw: `["set"]`, `["rm"]`, `["at", path]`,
-/// `["swap", path]`, `["del", path]`, or `["call", route, [operations]]`, which answers with the callee's list. `["try", …]` is a call that answers
-/// `failed` when the callee raises, as `["fail"]` does.
-const OPS: &str = r#"function invoke(i){
-    return JSON.stringify(JSON.parse(i).map(function(op){
+/// `run(ops)` runs the operations and answers what each one saw: `["set"]`, `["rm"]`, `["at", path, name?]`,
+/// `["swap", path, name?]`, `["del", path]`, `["remove-at", path, name]`, `["remove-bytes-at", path]`, or
+/// `["call", route, [operations]]`, which answers with the callee's list. `["try", …]` is a call that answers
+/// `failed` when the callee raises; `["must", …]` is a call whose failure raises here too, as `["fail"]` does.
+/// The property name defaults to `k`.
+macro_rules! ops_run {
+    () => {
+        r#"function run(ops){
+    return ops.map(function(op){
         try {
             if (op[0] === "set") obj.set("k","v");
             else if (op[0] === "rm") obj.remove("k");
-            else if (op[0] === "at") obj.setAt(op[1],"k","v");
+            else if (op[0] === "at") obj.setAt(op[1],op[2] || "k","v");
             else if (op[0] === "del") obj.deleteAt(op[1]);
-            else if (op[0] === "swap") obj.setAtIf(op[1],"k","v",undefined);
-            else if (op[0] === "call") return JSON.parse(compose(op[1], JSON.stringify(op[2])));
+            else if (op[0] === "swap") obj.setAtIf(op[1],op[2] || "k","v",undefined);
+            else if (op[0] === "remove-at") obj.removeAt(op[1],op[2]);
+            else if (op[0] === "remove-bytes-at") obj.removeBytesAt(op[1]);
+            else if (op[0] === "call" || op[0] === "must") return JSON.parse(compose(op[1], JSON.stringify(op[2])));
             else if (op[0] === "try") { try { compose(op[1], JSON.stringify(op[2])); } catch(e) { return "failed"; } }
             else if (op[0] === "fail") throw new Error("asked to fail");
             else return "unknown operation";
             return "ok";
-        } catch(e) { if (op[0] === "fail") throw e; var m = String(e && e.message); return m.indexOf("quota") >= 0 ? "quota" : m; }
-    }));
-}"#;
+        } catch(e) { if (op[0] === "fail" || op[0] === "must") throw e; var m = String(e && e.message); return m.indexOf("quota") >= 0 ? "quota" : m; }
+    });
+}"#
+    };
+}
+const OPS_RUN: &str = ops_run!();
+/// The operations in the input, run by a verb.
+const OPS: &str = concat!(ops_run!(), r#" function invoke(i){ return JSON.stringify(run(JSON.parse(i))); }"#);
 
 /// A composed verb's creation counts the creations the frames above it hold for the same owner, so the refusal
 /// is at the callee's call and the callers' objects are still stored. In each case `$t` is the case's own prefix,
@@ -1211,6 +1234,645 @@ async fn h5d_a_hidden_object_answers_a_composed_creation_like_an_empty_path() {
                 assert_eq!(r.json, serde_json::json!(["ok", ["quota"], "ok"]), "[{n}] bound {bound}: {}", r.text);
             }
             assert_eq!(owner_of(&st, &format!("{t}/hidden")), Some(bob), "[{n}] the hidden object is untouched");
+        }
+    }
+}
+
+// ---- the count across a lifecycle hook -----------------------------------------------------
+
+/// What a deployed hook runs: fixed operations, recording what each saw in `$t/<mark>` when one is named, or
+/// its own source.
+enum HookSrc {
+    Ops(Value, Option<&'static str>),
+    Js(&'static str),
+}
+
+/// A lifecycle hook at `$t/<at>/{id}:<event>`, deployed by `by`.
+struct Hook {
+    by: &'static str,
+    at: &'static str,
+    event: &'static str,
+    src: HookSrc,
+}
+
+fn on(event: &'static str, ops: Value, mark: &'static str) -> Hook {
+    Hook { by: "alice", at: "h", event, src: HookSrc::Ops(ops, Some(mark)) }
+}
+
+/// Deletes the object it was fired for when that object has no `k`, and records which it did.
+const DELETE_UNLESS_K: &str = r#"function invoke(i){ var seen = "kept"; if (obj.get("k") == null) { obj.delete(); seen = "deleted"; } obj.setAt("$t/mark","r",JSON.stringify(seen)); return "ok"; }"#;
+
+struct HookCase {
+    what: &'static str,
+    levels: &'static [bool],
+    cap: u64,
+    by: &'static str,
+    root: &'static str,
+    ops: Value,
+    saw: Value,
+    hooks: Vec<Hook>,
+    /// Objects stored before the call, with their owners.
+    seeded: &'static [(&'static str, &'static str)],
+    /// An object holding a binary value before the call, stored by alice.
+    blob: Option<&'static str>,
+    /// Every path stored afterwards, with its owner.
+    stored: &'static [(&'static str, &'static str)],
+    /// What each hook recorded; `null` for a mark that must stay unwritten. A mark that is not seeded is
+    /// carol's, so it takes no slot of the callers'.
+    marks: Vec<(&'static str, Value)>,
+    /// Properties that must be present (`true`) or absent afterwards.
+    props: &'static [(&'static str, &'static str, bool)],
+    /// A path only the hook reads, which shows the hook ran when nothing it did is stored.
+    hook_reads: Option<&'static str>,
+}
+
+impl HookCase {
+    fn new(what: &'static str, cap: u64, ops: Value, saw: Value) -> Self {
+        HookCase {
+            what,
+            levels: &[false],
+            cap,
+            by: "alice",
+            root: "a:run",
+            ops,
+            saw,
+            hooks: Vec::new(),
+            seeded: &[],
+            blob: None,
+            stored: &[],
+            marks: Vec::new(),
+            props: &[],
+            hook_reads: None,
+        }
+    }
+}
+
+const HOOK_PATHS: &[&str] = &["a", "b", "c", "x", "y", "z", "p", "m", "h/1", "g/1", "hidden"];
+
+async fn deploy_run_and_own(st: &Arc<AppState>, t: &str, n: &str) {
+    for (at, verb, more) in [("", "run", ""), ("h/", "run", ""), ("g/", "run", ""), ("", "own", "&runs_as=owner")] {
+        let query = format!("verb={t}/{at}{{id}}:{verb}&kind=action&exec=public&object=allow&calls=*:run{more}");
+        let r = deploy_js(st, &who(t, "alice"), &query, OPS).await;
+        assert_eq!(r.status, StatusCode::CREATED, "[{n}] deploy {at}{verb}: {}", r.text);
+    }
+}
+
+async fn deploy_hook(st: &Arc<AppState>, t: &str, n: &str, hook: &Hook) {
+    let src = match &hook.src {
+        HookSrc::Js(src) => (*src).to_string(),
+        HookSrc::Ops(ops, mark) => {
+            let record = mark.map(|m| format!(r#"obj.setAt("$t/{m}","r",JSON.stringify(saw));"#)).unwrap_or_default();
+            format!(r#"{OPS_RUN} function invoke(i){{ var saw = run({ops}); {record} return "ok"; }}"#)
+        }
+    };
+    let query = format!("verb={t}/{}/{{id}}:{}&kind=action&object=allow&calls=*:run", hook.at, hook.event);
+    let r = deploy_js(st, &who(t, hook.by), &query, &src.replace("$t", t)).await;
+    assert_eq!(r.status, StatusCode::CREATED, "[{n}] deploy {} at {}: {}", hook.event, hook.at, r.text);
+}
+
+/// A stored object with the properties `k` and `j`; `hidden` is readable and writable by its owner only.
+fn seed_for_hook(st: &Arc<AppState>, t: &str, path: &str, owner: &str) {
+    let mut m = BTreeMap::from([
+        ("k".to_string(), Value::from("v")),
+        ("j".to_string(), Value::from("v")),
+        ("$owner".to_string(), Value::from(who(t, owner))),
+    ]);
+    if path == "hidden" {
+        let policy = r#"{"read":["owner"],"write":["owner"],"delete":["owner"],"inherit":false}"#;
+        m.insert("$policy".to_string(), Value::from(policy));
+    }
+    st.store.put_attrs(&format!("{t}/{path}"), &m).expect("seed");
+}
+
+/// A mark of carol's that any hook may write.
+fn seed_mark(st: &Arc<AppState>, t: &str, mark: &str) {
+    let m = BTreeMap::from([
+        ("$owner".to_string(), Value::from(who(t, "carol"))),
+        ("$policy".to_string(), Value::from(r#"{"read":["public"],"write":["public"],"delete":["owner"]}"#)),
+    ]);
+    st.store.put_attrs(&format!("{t}/{mark}"), &m).expect("seed the mark");
+}
+
+fn recorded(st: &Arc<AppState>, path: &str) -> Value {
+    let attrs = st.store.get_attrs(path).expect("get_attrs");
+    attrs.str_of("r").map(|s| serde_json::from_str(s).expect("a recorded JSON value")).unwrap_or(Value::Null)
+}
+
+/// The count, the owner of every path, the marks and the properties a case leaves behind.
+#[track_caller]
+fn assert_left(st: &Arc<AppState>, t: &str, case: &HookCase, n: &str) {
+    for p in HOOK_PATHS {
+        let want = case.stored.iter().find(|(q, _)| q == p).map(|(_, o)| who(t, o));
+        assert_eq!(owner_of(st, &format!("{t}/{p}")), want, "[{n}] the owner of {p}");
+    }
+    for o in ["alice", "bob"] {
+        let want = case.stored.iter().filter(|(_, q)| *q == o).count() as u64;
+        assert_eq!(count(st, &who(t, o)), want, "[{n}] {o}'s count");
+    }
+    for (mark, want) in &case.marks {
+        assert_eq!(&recorded(st, &format!("{t}/{mark}")), want, "[{n}] what the hook recorded in {mark}");
+    }
+    for (path, prop, present) in case.props {
+        let attrs = st.store.get_attrs(&format!("{t}/{path}")).expect("get_attrs");
+        assert_eq!(attrs.contains_key(*prop), *present, "[{n}] {path} holds {prop}");
+    }
+}
+
+async fn run_hook_case(case: &HookCase, b: &Be, atomic: bool, runner: &str) {
+    let n = format!("{} atomic={atomic}: {}", b.name, case.what);
+    let spy = Spy::new(b.store.clone());
+    let store: Arc<dyn Store> = if case.hook_reads.is_some() { spy.clone() } else { b.store.clone() };
+    let st = plain(store, Cfg::PLAIN.atomic(atomic), Some(runner));
+    let t = tag();
+    for (path, owner) in case.seeded {
+        seed_for_hook(&st, &t, path, owner);
+    }
+    for (mark, _) in &case.marks {
+        if !case.seeded.iter().any(|(p, _)| p == mark) {
+            seed_mark(&st, &t, mark);
+        }
+    }
+    if let Some(path) = case.blob {
+        assert_created(&put_blob(&st, &who(&t, "alice"), &format!("{t}/{path}")).await, &format!("[{n}] the blob"));
+        assert!(st.store.get_attrs(&format!("{t}/{path}")).expect("get_attrs").contains_key("$blob"), "[{n}]");
+    }
+    deploy_run_and_own(&st, &t, &n).await;
+    for hook in &case.hooks {
+        deploy_hook(&st, &t, &n, hook).await;
+    }
+    spy.reads.lock().unwrap().clear();
+    let ops = case.ops.to_string().replace("$t", &t);
+    let uri = format!("/act/{t}/{}", case.root);
+    let r = req(&st, "POST", &uri, Some(&who(&t, case.by)), Some("text/plain"), &ops).await;
+    assert_eq!(r.status, StatusCode::OK, "[{n}] the invocation is admitted: {}", r.text);
+    assert_eq!(r.json, case.saw, "[{n}] what each call saw: {}", r.text);
+    if let Some(p) = case.hook_reads {
+        let path = format!("{t}/{p}");
+        assert!(spy.reads.lock().unwrap().contains(&path), "[{n}] the hook never reached {p}");
+    }
+    assert_left(&st, &t, case, &n);
+}
+
+fn hook_cases() -> Vec<HookCase> {
+    use serde_json::json;
+    let set_then_child = || json!([["set"], ["at", "$t/h/1"]]);
+    let at_x = |mark| on("onCreate", json!([["at", "$t/x"]]), mark);
+    vec![
+        HookCase {
+            hooks: vec![at_x("mark")],
+            stored: &[("a", "alice"), ("h/1", "alice")],
+            marks: vec![("mark", json!(["quota"]))],
+            ..HookCase::new("a set-at hook counts the caller's creation", 2, set_then_child(), json!(["ok", "ok"]))
+        },
+        HookCase {
+            hooks: vec![at_x("mark")],
+            stored: &[("a", "alice"), ("h/1", "alice")],
+            marks: vec![("mark", json!(["quota"]))],
+            ..HookCase::new(
+                "a swap's hook counts the caller's creation",
+                2,
+                json!([["set"], ["swap", "$t/h/1"]]),
+                json!(["ok", "ok"]),
+            )
+        },
+        HookCase {
+            hooks: vec![at_x("mark")],
+            stored: &[("a", "alice"), ("h/1", "alice"), ("x", "alice")],
+            marks: vec![("mark", json!(["ok"]))],
+            ..HookCase::new("control: a slot for the hook too", 3, set_then_child(), json!(["ok", "ok"]))
+        },
+        HookCase {
+            seeded: &[("y", "bob")],
+            hooks: vec![Hook { by: "bob", ..at_x("mark") }],
+            stored: &[("a", "alice"), ("h/1", "alice"), ("x", "bob"), ("y", "bob")],
+            marks: vec![("mark", json!(["ok"]))],
+            ..HookCase::new("control: another owner's hook has its own count", 2, set_then_child(), json!(["ok", "ok"]))
+        },
+        HookCase {
+            seeded: &[("m", "alice")],
+            hooks: vec![at_x("m")],
+            stored: &[("a", "alice"), ("h/1", "alice"), ("m", "alice")],
+            marks: vec![("m", json!(["quota"]))],
+            ..HookCase::new("the hook is refused at its call", 3, set_then_child(), json!(["ok", "ok"]))
+        },
+        HookCase {
+            root: "h/1:run",
+            hooks: vec![Hook { by: "alice", at: "h", event: "onCreate", src: HookSrc::Js(DELETE_UNLESS_K) }],
+            stored: &[("h/1", "alice")],
+            marks: vec![("mark", json!("deleted"))],
+            props: &[("h/1", "k", true)],
+            ..HookCase::new(
+                "a hook's delete of the caller's object makes it pending again",
+                1,
+                json!([["set"], ["swap", "$t/h/1", "m"], ["at", "$t/x"]]),
+                json!(["ok", "ok", "quota"]),
+            )
+        },
+        HookCase {
+            root: "h/1:run",
+            hooks: vec![Hook { by: "alice", at: "h", event: "onCreate", src: HookSrc::Js(DELETE_UNLESS_K) }],
+            stored: &[("h/1", "alice")],
+            marks: vec![("mark", json!("deleted"))],
+            props: &[("h/1", "k", true)],
+            ..HookCase::new(
+                "a hook's delete after a child's write makes it pending again",
+                1,
+                json!([["set"], ["call", "$t/b:run", [["at", "$t/h/1", "m"]]], ["at", "$t/x"]]),
+                json!(["ok", ["ok"], "quota"]),
+            )
+        },
+        HookCase {
+            root: "h/1:run",
+            hooks: vec![at_x("mark")],
+            stored: &[("h/1", "alice"), ("x", "alice")],
+            marks: vec![("mark", json!(["ok"]))],
+            ..HookCase::new(
+                "control: a child storing the caller's object frees its slot for the hook",
+                2,
+                json!([["set"], ["call", "$t/b:run", [["at", "$t/h/1"]]]]),
+                json!(["ok", ["ok"]]),
+            )
+        },
+        HookCase {
+            root: "h/1:run",
+            hooks: vec![at_x("mark")],
+            stored: &[("h/1", "alice"), ("x", "alice")],
+            marks: vec![("mark", json!(["ok"]))],
+            ..HookCase::new(
+                "control: a swap storing the caller's object frees its slot for the hook",
+                2,
+                json!([["set"], ["swap", "$t/h/1", "m"]]),
+                json!(["ok", "ok"]),
+            )
+        },
+        HookCase {
+            seeded: &[("a", "alice")],
+            stored: &[("a", "alice")],
+            ..HookCase::new(
+                "an object a child deleted is pending again for its writer",
+                1,
+                json!([["set"], ["call", "$t/b:run", [["del", "$t/a"]]], ["at", "$t/x"]]),
+                json!(["ok", ["ok"], "quota"]),
+            )
+        },
+        HookCase {
+            seeded: &[("a", "alice"), ("h/1", "alice")],
+            hooks: vec![on("onChange", json!([["del", "$t/a"]]), "mark")],
+            stored: &[("h/1", "alice"), ("x", "alice")],
+            marks: vec![("mark", json!(["ok"]))],
+            ..HookCase::new(
+                "a set that would re-create what a hook deleted is counted",
+                2,
+                json!([["at", "$t/h/1", "m"], ["at", "$t/x"], ["set"]]),
+                json!(["ok", "ok", "quota"]),
+            )
+        },
+        HookCase {
+            hooks: vec![on("onCreate", json!([["at", "$t/g/1"]]), "mark"), Hook { at: "g", ..at_x("mark2") }],
+            stored: &[("a", "alice"), ("h/1", "alice"), ("g/1", "alice")],
+            marks: vec![("mark", json!(["ok"])), ("mark2", json!(["quota"]))],
+            ..HookCase::new("a hook's hook counts the caller's creation", 3, set_then_child(), json!(["ok", "ok"]))
+        },
+        HookCase {
+            levels: &[false, true],
+            hooks: vec![at_x("mark")],
+            stored: &[("a", "alice"), ("h/1", "alice")],
+            marks: vec![("mark", json!(["quota"]))],
+            ..HookCase::new(
+                "the hook of a child's commit counts the caller's creation",
+                2,
+                json!([["set"], ["call", "$t/h/1:run", [["set"]]]]),
+                json!(["ok", ["ok"]]),
+            )
+        },
+        HookCase {
+            levels: &[true],
+            hooks: vec![
+                on("onCreate", json!([["at", "$t/p"], ["call", "$t/g/1:run", [["set"]]]]), "mark"),
+                Hook { at: "g", ..at_x("mark2") },
+            ],
+            stored: &[("a", "alice"), ("h/1", "alice"), ("p", "alice"), ("g/1", "alice")],
+            marks: vec![("mark", json!(["ok", ["ok"]])), ("mark2", json!(["quota"]))],
+            ..HookCase::new(
+                "a hook below a hook counts both frames' buffered creations",
+                4,
+                json!([["set"], ["call", "$t/h/1:run", [["set"]]]]),
+                json!(["ok", ["ok"]]),
+            )
+        },
+        HookCase {
+            levels: &[true],
+            root: "z:run",
+            hooks: vec![at_x("mark")],
+            stored: &[("h/1", "alice"), ("z", "alice"), ("x", "alice")],
+            marks: vec![("mark", json!(["ok"]))],
+            ..HookCase::new(
+                "control: a whole commit is stored before its first hook",
+                3,
+                json!([["set"], ["call", "$t/b:run", [["at", "$t/h/1"], ["at", "$t/z"]]]]),
+                json!(["ok", ["ok", "ok"]]),
+            )
+        },
+        HookCase {
+            seeded: &[("h/1", "alice")],
+            hooks: vec![on("onDelete", json!([["at", "$t/x"], ["at", "$t/y"]]), "mark")],
+            stored: &[("a", "alice"), ("x", "alice")],
+            marks: vec![("mark", json!(["ok", "quota"]))],
+            ..HookCase::new(
+                "a delete's hook has the freed slot and no more",
+                2,
+                json!([["set"], ["del", "$t/h/1"]]),
+                json!(["ok", "ok"]),
+            )
+        },
+        HookCase {
+            seeded: &[("h/1", "alice")],
+            hooks: vec![on("onChange", json!([["at", "$t/x"]]), "mark")],
+            stored: &[("a", "alice"), ("h/1", "alice")],
+            marks: vec![("mark", json!(["quota"]))],
+            props: &[("h/1", "j", false)],
+            ..HookCase::new(
+                "a removal's hook counts the caller's creation",
+                2,
+                json!([["set"], ["remove-at", "$t/h/1", "j"]]),
+                json!(["ok", "ok"]),
+            )
+        },
+        HookCase {
+            blob: Some("h/1"),
+            hooks: vec![on("onChange", json!([["at", "$t/x"]]), "mark")],
+            stored: &[("a", "alice"), ("h/1", "alice")],
+            marks: vec![("mark", json!(["quota"]))],
+            props: &[("h/1", "$blob", false)],
+            ..HookCase::new(
+                "a binary removal's hook counts the caller's creation",
+                2,
+                json!([["set"], ["remove-bytes-at", "$t/h/1"]]),
+                json!(["ok", "ok"]),
+            )
+        },
+        HookCase {
+            hooks: vec![Hook { src: HookSrc::Ops(json!([["at", "$t/x"], ["fail"]]), None), ..at_x("unused") }],
+            stored: &[("a", "alice"), ("h/1", "alice"), ("x", "alice")],
+            ..HookCase::new(
+                "control: what a failed hook stored stays counted",
+                3,
+                json!([["set"], ["at", "$t/h/1"], ["at", "$t/y"]]),
+                json!(["ok", "ok", "quota"]),
+            )
+        },
+        HookCase {
+            levels: &[true],
+            hooks: vec![Hook {
+                src: HookSrc::Ops(json!([["at", "$t/p"], ["must", "$t/g/1:run", [["fail"]]]]), None),
+                ..at_x("unused")
+            }],
+            stored: &[("a", "alice"), ("h/1", "alice"), ("y", "alice")],
+            hook_reads: Some("p"),
+            ..HookCase::new(
+                "control: what a failed hook only buffered is not counted",
+                3,
+                json!([["set"], ["call", "$t/h/1:run", [["set"]]], ["at", "$t/y"]]),
+                json!(["ok", ["ok"], "ok"]),
+            )
+        },
+        HookCase {
+            by: "bob",
+            root: "a:own",
+            hooks: vec![at_x("mark")],
+            stored: &[("a", "alice"), ("h/1", "alice")],
+            marks: vec![("mark", json!(["quota"]))],
+            ..HookCase::new(
+                "below an owner switch the owner's hook counts the owner's creation",
+                2,
+                set_then_child(),
+                json!(["ok", "ok"]),
+            )
+        },
+        HookCase {
+            by: "bob",
+            root: "a:own",
+            hooks: vec![Hook { by: "bob", ..at_x("mark") }],
+            stored: &[("a", "alice"), ("h/1", "alice"), ("x", "bob")],
+            marks: vec![("mark", json!(["ok"]))],
+            ..HookCase::new(
+                "control: below an owner switch the invoker's hook has its own count",
+                2,
+                set_then_child(),
+                json!(["ok", "ok"]),
+            )
+        },
+        HookCase {
+            seeded: &[("m", "alice"), ("hidden", "bob")],
+            hooks: vec![on("onCreate", json!([["at", "$t/hidden"], ["at", "$t/x"]]), "m")],
+            stored: &[("a", "alice"), ("h/1", "alice"), ("m", "alice"), ("hidden", "bob")],
+            marks: vec![("m", json!(["quota", "quota"]))],
+            ..HookCase::new(
+                "a hidden object answers a hook like an empty path",
+                3,
+                set_then_child(),
+                json!(["ok", "ok"]),
+            )
+        },
+    ]
+}
+
+/// A hook's creations count the creations the invocation that fired it still holds for the hook's owner, and
+/// what the hook stores or deletes counts for the invocation's later calls.
+async fn h5e_a_hooks_creation_counts_the_pending_creations_of_the_invocation_that_fired_it() {
+    let Some(runner) = have_runner() else { return };
+    for atomic in [false, true] {
+        for case in hook_cases().iter().filter(|c| c.levels.contains(&atomic)) {
+            for b in backends(Some(case.cap)) {
+                run_hook_case(case, &b, atomic, &runner).await;
+            }
+        }
+    }
+}
+
+/// The same, fired by a binary write at the call; only a component can make one.
+async fn h5e_a_binary_writes_hook_counts_the_pending_creations() {
+    let Some(runner) = have_runner() else { return };
+    let probe = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../examples/obj-probe/target/wasm32-wasip1/release/obj_probe.wasm");
+    let Ok(wasm) = std::fs::read(probe) else {
+        crate::tests::require_artifact::missing(crate::tests::require_artifact::Artifact::Demo, "obj_probe.wasm");
+        return;
+    };
+    let case = HookCase {
+        stored: &[("a", "alice"), ("h/1", "alice")],
+        marks: vec![("mark", serde_json::json!(["quota"]))],
+        props: &[("h/1", "$blob", true)],
+        ..HookCase::new("a set-bytes-at hook", 2, Value::Null, Value::Null)
+    };
+    for b in backends(Some(case.cap)) {
+        let n = format!("{}: {}", b.name, case.what);
+        let st = plain(b.store.clone(), Cfg::PLAIN, Some(&runner));
+        let t = tag();
+        let alice = who(&t, "alice");
+        seed_mark(&st, &t, "mark");
+        let deploy = Request::builder()
+            .method("POST")
+            .uri(format!("/act/modules?verb={t}/{{id}}:bin&kind=action&exec=public&object=allow&wall_ms=30000"))
+            .header(header::AUTHORIZATION, format!("Bearer {}", token(&alice)))
+            .header(header::CONTENT_TYPE, "application/wasm")
+            .body(Body::from(wasm.clone()))
+            .expect("request");
+        let r = respond(&st, deploy).await;
+        assert_eq!(r.status, StatusCode::CREATED, "[{n}] deploy obj-probe: {}", r.text);
+        deploy_hook(&st, &t, &n, &on("onCreate", serde_json::json!([["at", "$t/x"]]), "mark")).await;
+        let ops = format!("multi\nset k v\nsetbytesat {t}/h/1 text/plain raw");
+        let r = req(&st, "POST", &format!("/act/{t}/a:bin"), Some(&alice), Some("text/plain"), &ops).await;
+        assert_eq!(r.status, StatusCode::OK, "[{n}] the invocation is admitted: {}", r.text);
+        assert_eq!(r.text, "ok\nok", "[{n}] what each call saw");
+        assert_left(&st, &t, &case, &n);
+    }
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Skip {
+    HooksOff,
+    Paused,
+    RegistrantOverQuota,
+}
+
+/// A hook that is skipped, for any reason, touches nothing and the call answers as with no hook.
+async fn h5e_a_skipped_hook_leaves_the_call_as_it_was() {
+    use serde_json::json;
+    let Some(runner) = have_runner() else { return };
+    for skip in [Skip::HooksOff, Skip::Paused, Skip::RegistrantOverQuota] {
+        let what = match skip {
+            Skip::HooksOff => "hooks off",
+            Skip::Paused => "a paused hook",
+            Skip::RegistrantOverQuota => "a registrant over its calls quota",
+        };
+        // Only a caller who is not the registrant can run while the registrant is over its quota.
+        let switched = skip == Skip::RegistrantOverQuota;
+        let case = HookCase {
+            stored: &[("a", "alice"), ("h/1", "alice")],
+            marks: vec![("mark", Value::Null)],
+            ..HookCase::new(what, 2, Value::Null, Value::Null)
+        };
+        for b in backends(Some(case.cap)) {
+            let n = format!("{}: {what}", b.name);
+            let mut quotas = None;
+            let st = state_with(
+                b.store.clone(),
+                Cfg::PLAIN,
+                Some(&runner),
+                Arc::new(CountingSink(AtomicUsize::new(0))),
+                |exec| {
+                    exec.set_hooks_enabled(skip != Skip::HooksOff);
+                    if skip == Skip::RegistrantOverQuota {
+                        exec.set_quotas(None, Some(1000));
+                    }
+                    quotas = Some(exec.ctx().quotas().clone());
+                },
+            );
+            let t = tag();
+            seed_mark(&st, &t, "mark");
+            deploy_run_and_own(&st, &t, &n).await;
+            deploy_hook(&st, &t, &n, &on("onCreate", json!([["at", "$t/x"]]), "mark")).await;
+            if skip == Skip::Paused {
+                let route = format!("{t}/h/{{id}}:onCreate");
+                let rec = st.store.deployment(&route).expect("read record").expect("deployment record");
+                let mut v = serde_json::to_value(&rec).expect("record to json");
+                v["paused"] = json!(true);
+                let rec: DeploymentRecord = serde_json::from_value(v).expect("record from json");
+                st.store.put_deployment(&rec).expect("write paused record");
+                st.exec.reload_route(&route);
+            }
+            if skip == Skip::RegistrantOverQuota {
+                let account = crate::http_verb::webhook::account::CostAccount::principal(&who(&t, "alice"));
+                quotas.as_ref().expect("set above").seed_account_usage(&account, 0, 1000);
+            }
+            let (by, root) = if switched { ("bob", "a:own") } else { ("alice", "a:run") };
+            let ops = json!([["set"], ["at", format!("{t}/h/1")]]).to_string();
+            let r = req(&st, "POST", &format!("/act/{t}/{root}"), Some(&who(&t, by)), Some("text/plain"), &ops).await;
+            assert_eq!(r.status, StatusCode::OK, "[{n}] the invocation is admitted: {}", r.text);
+            assert_eq!(r.json, json!(["ok", "ok"]), "[{n}] what each call saw: {}", r.text);
+            assert_left(&st, &t, &case, &n);
+        }
+    }
+}
+
+/// Hooks that fire each other up to the depth limit: the write at the limit fires nothing, and the
+/// caller's creation is still admitted.
+async fn h5e_hooks_at_the_depth_limit_leave_the_call_as_it_was() {
+    use serde_json::json;
+    let Some(runner) = have_runner() else { return };
+    let case = HookCase {
+        stored: &[("a", "alice"), ("h/1", "alice")],
+        ..HookCase::new("the depth limit", 2, json!([["set"], ["at", "$t/h/1"]]), json!(["ok", "ok"]))
+    };
+    for b in backends(Some(case.cap)) {
+        let n = format!("{}: {}", b.name, case.what);
+        let st = plain(b.store.clone(), Cfg::PLAIN, Some(&runner));
+        let t = tag();
+        deploy_run_and_own(&st, &t, &n).await;
+        for (event, src) in [
+            ("onCreate", r#"function invoke(i){ obj.set("n","1"); return "ok"; }"#),
+            ("onChange", r#"function invoke(i){ obj.set("n",String(Number(obj.get("n"))+1)); return "ok"; }"#),
+        ] {
+            deploy_hook(&st, &t, &n, &Hook { by: "alice", at: "h", event, src: HookSrc::Js(src) }).await;
+        }
+        let ops = case.ops.to_string().replace("$t", &t);
+        let uri = format!("/act/{t}/a:run");
+        let r = req(&st, "POST", &uri, Some(&who(&t, "alice")), Some("text/plain"), &ops).await;
+        assert_eq!(r.status, StatusCode::OK, "[{n}] the invocation is admitted: {}", r.text);
+        assert_eq!(r.json, case.saw, "[{n}] what each call saw: {}", r.text);
+        let attrs = st.store.get_attrs(&format!("{t}/h/1")).expect("get_attrs");
+        assert_eq!(attrs.str_of("n"), Some("4"), "[{n}] four firings ran and the fifth did not");
+        assert_left(&st, &t, &case, &n);
+    }
+}
+
+/// The rows a composed call's writes read, and how often a count is read, with and without a cap: a cap
+/// reads counts and no row of its own.
+async fn h5e_a_cap_adds_no_row_read_for_a_composed_write() {
+    use serde_json::json;
+    let Some(runner) = have_runner() else { return };
+    for atomic in [false, true] {
+        let mut uncapped: BTreeMap<&'static str, Vec<usize>> = BTreeMap::new();
+        for cap in [None, Some(100)] {
+            for b in backends(cap) {
+                let n = format!("{} atomic={atomic} cap={cap:?}", b.name);
+                let spy = Spy::new(b.store.clone());
+                let st = plain(spy.clone(), Cfg::PLAIN.atomic(atomic), Some(&runner));
+                let t = tag();
+                let alice = who(&t, "alice");
+                deploy_run_and_own(&st, &t, &n).await;
+                seed(&st, &format!("{t}/c"), &alice);
+                spy.reads.lock().unwrap().clear();
+                spy.count_reads.store(0, Ordering::SeqCst);
+                let ops = json!([[
+                    "call",
+                    format!("{t}/b:run"),
+                    [["set"], ["at", format!("{t}/x")], ["del", format!("{t}/c")]]
+                ]]);
+                let uri = format!("/act/{t}/a:run");
+                let r = req(&st, "POST", &uri, Some(&alice), Some("text/plain"), &ops.to_string()).await;
+                assert_eq!(r.status, StatusCode::OK, "[{n}] {}", r.text);
+                assert_eq!(r.json, json!([["ok", "ok", "ok"]]), "[{n}] {}", r.text);
+                let reads: Vec<usize> = {
+                    let all = spy.reads.lock().unwrap();
+                    ["b", "x", "c"].iter().map(|p| all.iter().filter(|q| **q == format!("{t}/{p}")).count()).collect()
+                };
+                assert!(reads.iter().all(|c| *c > 0), "[{n}] the counter saw no read: {reads:?}");
+                let counted = spy.count_reads.load(Ordering::SeqCst);
+                match cap {
+                    None => {
+                        assert_eq!(counted, 0, "[{n}] no cap, no count read");
+                        uncapped.insert(b.name, reads);
+                    }
+                    Some(_) => {
+                        assert!(counted > 0, "[{n}] control: the count is read under a cap");
+                        assert_eq!(Some(&reads), uncapped.get(b.name), "[{n}] rows read for b, x and c");
+                    }
+                }
+                let stored = [format!("{t}/b"), format!("{t}/x"), format!("{t}/c")];
+                assert_exact(&st, &alice, &stored, 2, &n);
+            }
         }
     }
 }
@@ -1726,6 +2388,17 @@ async fn h1_to_h6_object_count_put_verb_and_commit_cases() {
         h5b_a_synchronous_foreign_create_counts_the_staged_bound_create,
         h5c_a_composed_creation_counts_the_pending_creations_of_the_frames_above,
         h5d_a_hidden_object_answers_a_composed_creation_like_an_empty_path,
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn h5e_object_count_across_a_lifecycle_hook_cases() {
+    crate::tests::test_support::run_async_cases!(
+        h5e_a_hooks_creation_counts_the_pending_creations_of_the_invocation_that_fired_it,
+        h5e_a_binary_writes_hook_counts_the_pending_creations,
+        h5e_a_skipped_hook_leaves_the_call_as_it_was,
+        h5e_hooks_at_the_depth_limit_leave_the_call_as_it_was,
+        h5e_a_cap_adds_no_row_read_for_a_composed_write,
     );
 }
 
