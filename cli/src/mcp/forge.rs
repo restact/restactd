@@ -704,7 +704,9 @@ fn module_params(
                 p.insert(param, v.to_string());
             }
         }
-        if let Some(v) = d.get("produces").and_then(Value::as_str) {
+        // Sent back, a script's default would be stored as declared and outlive the script.
+        let default_produces = restact::http_verb::is_script_default_produces(d, language);
+        if let Some(v) = d.get("produces").and_then(Value::as_str).filter(|_| !default_produces) {
             p.insert("produces", v.to_string());
         }
         if let Some(v) = d.get("description").and_then(Value::as_str) {
@@ -726,8 +728,17 @@ fn module_params(
             p.insert("http", "true".to_string());
             // Discovery lists the verb's `produces` type first, then its `http_produces`; only the
             // latter is sent back, or the list grows by one on every redeploy and keeps a type the
-            // deployer replaced.
-            let own = d.get("produces").and_then(Value::as_str).map(restact::http_verb::media_base);
+            // deployer replaced. A default is not sent as `produces`, so then only that exact value is
+            // left out: the same type with parameters was declared, and nothing else carries it.
+            let own = d.get("produces").and_then(Value::as_str).unwrap_or_default();
+            let is_own = |n: &str| {
+                let base = restact::http_verb::media_base;
+                if default_produces {
+                    n == own
+                } else {
+                    base(n) == base(own)
+                }
+            };
             for (param, key) in [
                 ("request_headers", "requestHeaders"),
                 ("request_query", "requestQuery"),
@@ -738,12 +749,7 @@ fn module_params(
                     .and_then(Value::as_array)
                     .map(|a| a.iter().filter_map(Value::as_str).collect())
                     .unwrap_or_default();
-                let names: Vec<&str> = names
-                    .into_iter()
-                    .filter(|n| {
-                        param != "http_produces" || own.as_deref() != Some(restact::http_verb::media_base(n).as_str())
-                    })
-                    .collect();
+                let names: Vec<&str> = names.into_iter().filter(|n| param != "http_produces" || !is_own(n)).collect();
                 if !names.is_empty() {
                     p.insert(param, names.join(","));
                 }
@@ -2601,6 +2607,67 @@ mod m9_deploy_tests {
                 && all_text(&res).contains("input_schema")
                 && requests_except_discovery(&h).is_empty()
         );
+    }
+
+    /// Discovery shows a script's default type like a declared one, so exactly that value is not sent back.
+    #[test]
+    fn an_options_redeploy_does_not_declare_a_scripts_default_produces() {
+        let sent_as = |new: &str, language: Option<&str>, produces: &str, args: Value| {
+            let mut base = plain_descriptor();
+            base["produces"] = json!(produces);
+            match language {
+                Some(l) => base["sourceMediaType"] = json!(l),
+                None => drop(base.as_object_mut().unwrap().remove("sourceMediaType")),
+            }
+            let mut a = json!({"object": "demo", "verb": "v", "kind": "function", "source": "x", "description": "d"});
+            a.as_object_mut().unwrap().extend(args.as_object().unwrap().clone());
+            let parsed = parse_deploy_args(a.as_object().cloned()).unwrap();
+            let params = module_params("demo:v", "function", new, &parsed, Some(&base));
+            params.into_iter().find(|(k, _)| k == "produces").map(|(_, v)| v)
+        };
+        let sent =
+            |language: Option<&str>, produces: &str, args: Value| sent_as("text/javascript", language, produces, args);
+        for new in ["application/wasm", "text/x-custom"] {
+            let kept = sent_as(new, Some("text/javascript"), "application/json", json!({}));
+            assert_eq!(kept.as_deref(), Some("application/json"), "{new} over a script has another default");
+        }
+        for language in ["text/javascript", "text/x-python"] {
+            assert_eq!(sent(Some(language), "application/json", json!({})), None, "{language}");
+            for declared in
+                ["application/json; charset=utf-8", "Application/JSON", "application/problem+json", "text/html"]
+            {
+                assert_eq!(sent(Some(language), declared, json!({})).as_deref(), Some(declared), "{language}");
+            }
+            let named = sent(Some(language), "application/json", json!({"produces": "application/json"}));
+            assert_eq!(named.as_deref(), Some("application/json"), "{language}: a type the caller names is sent");
+        }
+        for language in [Some("application/wasm"), None] {
+            let kept = sent(language, "application/json", json!({}));
+            assert_eq!(kept.as_deref(), Some("application/json"), "{language:?} has no such default");
+        }
+    }
+
+    /// The default type stays out of `http_produces` as well, where the host would store it as declared.
+    #[tokio::test]
+    async fn an_http_verbs_default_produces_is_not_sent_back_under_either_name() {
+        let mut d = http_descriptor();
+        d["produces"] = json!("application/json");
+        // With parameters it was declared: `http_produces` is the only place left that says so.
+        for (listed, sent) in [
+            (json!(["application/json", "text/csv"]), "text/csv"),
+            (
+                json!(["application/json", "application/json;charset=utf-8", "text/csv"]),
+                "application/json;charset=utf-8,text/csv",
+            ),
+        ] {
+            d["httpVerb"]["produces"] = listed;
+            let h = host_for(http_world(d.clone())).await;
+            let (res, changed) = deploy(&h, json!({"kind": "action", "description": "Louder."})).await;
+            assert!(res.is_error != Some(true) && changed);
+            let q = query(&one_post(&h));
+            assert_eq!(q.get("produces"), None);
+            assert_eq!(q.get("http_produces").map(String::as_str), Some(sent));
+        }
     }
 
     #[test]

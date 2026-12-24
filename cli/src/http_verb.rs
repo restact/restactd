@@ -1,5 +1,6 @@
 //! HTTP-shaped verbs (ADR-0161) in the client core: whose error an HTTP answer is, and the
-//! discovery lookup it needs. The command line and the bridge share it.
+//! discovery lookup it needs. Also which stored `produces` is taken for a script's default. The command
+//! line and the bridge share it.
 
 use crate::discovery::{DiscoveryDoc, VerbDescriptor, VerbKind};
 use crate::route::{route_matches_template, template_outranks};
@@ -35,6 +36,15 @@ pub fn redirect_admitted(verb: &VerbDescriptor, status: u16) -> bool {
         return false;
     }
     matches!((status, verb.kind), (302, VerbKind::Function) | (303, VerbKind::Action))
+}
+
+/// Whether a stored verb's `produces` is taken for the script default when code in `new_language`
+/// replaces it. Discovery shows a script's default `application/json` like a declared one, so exactly
+/// that value counts, and only from a script to a script: a component's default type is another one.
+pub fn is_script_default_produces(verb: &serde_json::Value, new_language: &str) -> bool {
+    let script = |l: &str| matches!(l, "text/javascript" | "text/x-python");
+    let text = |k: &str| verb.get(k).and_then(serde_json::Value::as_str);
+    text("produces") == Some("application/json") && text("sourceMediaType").is_some_and(script) && script(new_language)
 }
 
 /// The media type before any `;` parameter, lowercased.
