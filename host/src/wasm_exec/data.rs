@@ -2450,6 +2450,7 @@ impl ExecCtx {
                     removals: &removals,
                     pre: free_pre,
                     pending,
+                    no_subject: check_only,
                     ..Creation::new(object_path, principal, origin, origin_site(origin))
                 };
                 self.hide_unreadable(&effective, &fresh, &BTreeMap::new(), write, e)

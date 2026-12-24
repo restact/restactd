@@ -3855,6 +3855,7 @@ impl HostState {
                     held: true,
                     pending,
                     sized: Some(SizedRow { base: &staged, extra: Some((name.as_str(), &value)), stamps_owner: true }),
+                    no_subject: check_only,
                     verdict: Some(&mut d.ancestry_checked),
                     ..Creation::new(&d.object_path, &self.principal, CreateOrigin::VerbFrame, "verb set")
                 };
@@ -4438,6 +4439,7 @@ impl HostState {
                             incoming: &incoming,
                             held: true,
                             pending: pending_creates,
+                            no_subject: check_only,
                             verdict: Some(&mut buf.ancestry_checked),
                             ..Creation::new(&path, &self.principal, CreateOrigin::VerbFrame, "verb set-at")
                         };

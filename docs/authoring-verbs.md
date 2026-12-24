@@ -333,7 +333,8 @@ To record the real subject for a `prop:` matcher, use `object::set_subject(name)
 the subject of the principal the verb runs as. It returns no subject, but anyone with read
 access to the property can then read the real value.
 
-- An anonymous principal has no subject to store.
+- An anonymous principal has no subject to store: the call is refused, and for an object the caller may not read it
+  answers as for an absent one.
 - On a pairwise host, the caller needs the `identity:disclose` scope on a non-delegated
   credential unless the verb is running on its owner's own call chain.
 - That chain starts when an owner invokes their own verb directly, when a hook runs as its
