@@ -1,6 +1,7 @@
 //! Fuel cost of the polled builtins on ordinary inputs (ADR-0182 cost budget, design section 4). Opt-in:
 //! `scripts/quickjs-differential.sh` runs this against the pristine and the patched runner, with
-//! `QUICKJS_COST_OUT` naming a file for the table of `name<TAB>fuel` lines it compares. Without that variable
+//! `QUICKJS_COST_OUT` naming a file for the table of `name<TAB>fuel` lines it compares (`name@count` for a row measured
+//! behind several counts of unused names). Without that variable
 //! the test does nothing, so a plain `cargo test` is unchanged.
 //!
 //! A builtin's cost is the fuel of `setup + call` minus the fuel of `setup` alone, so runner start-up and the
@@ -254,8 +255,25 @@ fn builtin_cases(n: usize) -> Vec<(String, String, String, String)> {
     ]
 }
 
-/// Interpreter-only scripts, with `N` the iteration count. No patched builtin runs, so the fuel of the extra
-/// iterations (the cost at 2N minus the cost at N, which cancels start-up and heap layout) must not change at all.
+/// The unused names put before a control or a `json_parse` row, one script for each count: 0, 7, 14 ... 161. Names made
+/// earlier shift the engine's atom numbers and its heap, which moves these rows by up to 2.4% on one runner with no change
+/// to the code they run (ADR-0182, Consequences). Neighbouring counts mostly cost the same, so the counts are spread out.
+fn name_counts() -> impl Iterator<Item = usize> {
+    (0..24).map(|i| i * 7)
+}
+
+/// `count` unused names, declared in a function that is never called.
+fn unused_names(count: usize) -> String {
+    let names: Vec<String> = (0..count).map(|i| format!("zq{i}")).collect();
+    if names.is_empty() {
+        String::new()
+    } else {
+        format!("function zz() {{ var {}; }} ", names.join(", "))
+    }
+}
+
+/// Interpreter-only scripts, with `N` the iteration count. No patched builtin runs, so the extra iterations (the cost at
+/// 2N minus the cost at N, which cancels start-up) must cost both runners the same in some name variant; the gate judges it.
 const CONTROLS: [(&str, &str); 3] = [
     ("control_arithmetic", "var x = 0; for (var i = 0; i < N; i++) x = (x * 31 + i) | 0;"),
     (
@@ -283,12 +301,22 @@ fn print_the_fuel_table() {
 
     let mut table = std::fs::File::create(out).unwrap();
     for (name, body) in CONTROLS {
-        let at = |n: usize| fuel_of(&engine, &component, &script("", &body.replace('N', &n.to_string())));
-        writeln!(table, "{name}\t{}", at(100_000) - at(50_000)).unwrap();
+        for v in name_counts() {
+            let at =
+                |n: usize| fuel_of(&engine, &component, &script(&unused_names(v), &body.replace('N', &n.to_string())));
+            writeln!(table, "{name}@{v}\t{}", at(100_000) - at(50_000)).unwrap();
+        }
     }
     for n in SIZES {
         for (name, setup, call, base) in builtin_cases(n) {
             let k = if n > 10_000 { (1, 3) } else { (50, 100) };
+            if name.starts_with("json_parse/") {
+                for v in name_counts() {
+                    let setup = unused_names(v) + &setup;
+                    writeln!(table, "{name}@{v}\t{}", cost(&engine, &component, &setup, &call, &base, k)).unwrap();
+                }
+                continue;
+            }
             writeln!(table, "{name}\t{}", cost(&engine, &component, &setup, &call, &base, k)).unwrap();
         }
     }

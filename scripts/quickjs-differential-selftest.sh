@@ -124,6 +124,35 @@ check "a control 0.01% under at one offset: fail" 1 'FAIL: an interpreter-only c
 d="$tmp/f4"; fx "$d" control_loop/2047 0 0.0005 0
 check "a control 0.0005% off (inside CONTROL_TOLERANCE_PCT): pass" 0 '' "$d" $none
 
+# a row measured behind several counts of unused names (name@count); the figures are the engine's own
+# fxn DIR OFFSET ROW COUNT:PRISTINE:PATCHED...
+fxn() {
+  local d="$1" off="$2" row="$3" v pr pa; shift 3
+  mkdir -p "$d"
+  for v in "$@"; do
+    IFS=: read -r v pr pa <<<"$v"
+    printf '%s@%s\t%s\n' "$row" "$v" "$pr" >>"$d/cost-pristine-$off.tsv"; printf '%s@%s\t%s\n' "$row" "$v" "$pa" >>"$d/cost-patched-$off.tsv"
+  done
+}
+d="$tmp/n1"; fxn "$d" 0 control_calls 0:87203306:89303441 7:89303306:87203441 14:87203306:87203441
+check "a control whose sides collide at different counts: pass" 0 'control_calls ' "$d" $none
+d="$tmp/n2"; fxn "$d" 0 control_array 0:78211048:77473019 7:78211048:78211291
+check "a control with a cheaper patched figure beside the common one: pass" 0 '' "$d" $none
+d="$tmp/n3"; fxn "$d" 0 control_calls 0:87203306:87754526 7:89303306:89854526
+check "a poll that moves every figure: fail" 1 'FAIL: an interpreter-only control changed \(offset 0: no figure in common\)' "$d" $none
+d="$tmp/n4"; fxn "$d" 0 control_calls 0:87203306:89303441 7:89303306:91403441
+check "a poll that costs what a collision does shares a figure, but its lowest is higher: fail" 1 'offset 0: lowest 87203306 pristine, 89303441 patched' "$d" $none
+d="$tmp/n5"; fxn "$d" 0 control_calls 0:87203306:87203441; fxn "$d" 16 control_calls 0:87203306:87754526
+check "a control with a common figure at one offset of two: fail, naming the other" 1 'changed \(offset 16: no figure in common\)$' "$d" $none
+d="$tmp/n6"; fxn "$d" 0 row_a/2047 0:1000000:1025000 7:1000000:1019000 14:1000000:1018000
+check "the median is over the name counts: 2.5, 1.9 and 1.8% pass the 2% budget" 0 'row_a/2047 +median +\+1\.90%' "$d" $none
+d="$tmp/n7"; fxn "$d" 0 row_a/2047 0:1000000:1019000 7:1000000:1025000 14:1000000:1024000
+check "a median over the name counts of 2.4%: fail" 1 'FAIL: over the cost budget' "$d" $none
+d="$tmp/n8"; fxn "$d" 0 row_a/2047 0:1000:1000 7:1000:1000; sed -i.bak '/@7/d' "$d/cost-patched-0.tsv"
+check "a name count on one side only: fail" 1 'FAIL: a row is on one side only' "$d" $none
+d="$tmp/n9"; fxn "$d" 0 row_a/2047 0:1000:1000 7:1000:1000; fxn "$d" 16 row_a/2047 0:1000:1000
+check "a name count missing at one offset: fail" 1 'measured at 3 of 4 offsets and name counts' "$d" $none
+
 # a table that cannot be judged fails closed
 d="$tmp/g1"; fx "$d" row_a/2047 1.0 1.0; printf 'row_b/2047\t5\n' >>"$d/cost-patched-0.tsv"
 check "a patched row with no pristine figure: fail" 1 'FAIL: a row is on one side only' "$d" $none
