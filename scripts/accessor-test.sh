@@ -447,10 +447,16 @@ suite_inherit_auth() {
 
   # An attacker-chosen declaration on bob's own child.
   code  "[$m] bob deploys ih/8:steal"                   201 "${BOB[@]}" -X POST --data-binary @"$OP" "$B/act/modules?verb=ih/8:steal&kind=action&exec=public&$WALL"
-  code  "[$m] bob declares sec read:[public] on ih/8"   204 "${BOB[@]}" -X PUT -H "$JA" -d '{"dataProperties":[{"name":"sec","inherit":true,"acl":{"read":["public"],"write":["owner"]}}]}' "$B/act/ih/8:steal/props"
+  code  "[$m] bob's sec declaration over alice's is refused" 409 "${BOB[@]}" -X PUT -H "$JA" -d '{"dataProperties":[{"name":"sec","inherit":true,"acl":{"read":["public"],"write":["owner"]}}]}' "$B/act/ih/8:steal/props"
   code  "[$m] bob: steal verb call succeeds (vacuity)"  200 "${BOB[@]}" -X POST --data 'get sec' "$B/act/ih/8:steal"
   nbody "[$m] bob: steal verb's bound get sec"           'S3CRET' "${BOB[@]}" -X POST --data 'get sec' "$B/act/ih/8:steal"
   nbody "[$m] bob GET ih/8 still hides sec"              'S3CRET' "${BOB[@]}" "$B/act/ih/8"
+  # One level down the declaration is accepted, and the holder's ACL still gates the value.
+  code  "[$m] bob PUT ih/8/c (his own grandchild)"       201 "${BOB[@]}" -X PUT -H "$JA" -d '{"x":"1"}' "$B/act/ih/8/c"
+  code  "[$m] bob deploys ih/8/c:steal"                  201 "${BOB[@]}" -X POST --data-binary @"$OP" "$B/act/modules?verb=ih/8/c:steal&kind=action&exec=public&$WALL"
+  code  "[$m] bob declares sec read:[public] on ih/8/c"  204 "${BOB[@]}" -X PUT -H "$JA" -d '{"dataProperties":[{"name":"sec","inherit":true,"acl":{"read":["public"],"write":["owner"]}}]}' "$B/act/ih/8/c:steal/props"
+  code  "[$m] bob: ih/8/c:steal call succeeds (vacuity)" 200 "${BOB[@]}" -X POST --data 'get sec' "$B/act/ih/8/c:steal"
+  nbody "[$m] bob: ih/8/c:steal's bound get sec"         'S3CRET' "${BOB[@]}" -X POST --data 'get sec' "$B/act/ih/8/c:steal"
 
   # Write-then-read: a member the verb writes is the child's own.
   body  "[$m] bob: set sec on ih/9"                      'ok'   "${BOB[@]}" -X POST --data 'set sec mine' "$B/act/ih/9:probe"

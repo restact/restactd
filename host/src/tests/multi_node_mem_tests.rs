@@ -536,6 +536,117 @@ fn props_declarations_on_one_object_serialize_on_a_single_node() {
     assert_eq!(n.st.store.deployment("mps:b").unwrap().unwrap().data_properties.len(), 0);
 }
 
+/// A request with no credential.
+fn send_open(st: &Arc<AppState>, method: &str, uri: &str, ctype: &str, body: Vec<u8>) -> Reply {
+    let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().expect("runtime");
+    rt.block_on(async {
+        let req = Request::builder()
+            .method(method)
+            .uri(uri)
+            .header(header::CONTENT_TYPE, ctype)
+            .body(Body::from(body))
+            .expect("request");
+        let resp = crate::grants::test_router(st).oneshot(req).await.expect("response");
+        let status = resp.status();
+        let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX).await.expect("body");
+        (status, String::from_utf8_lossy(&bytes).to_string())
+    })
+}
+
+/// [`send_open`] on a detached thread; the reply arrives on the channel.
+fn send_open_bg(st: &Arc<AppState>, uri: String, body: String) -> Receiver<Reply> {
+    let (tx, rx) = channel();
+    let st = st.clone();
+    std::thread::spawn(move || {
+        let _ = tx.send(send_open(&st, "PUT", &uri, "application/json", body.into_bytes()));
+    });
+    rx
+}
+
+fn deploy_open(n: &Node, route: &str) {
+    let uri = format!("/act/modules?verb={route}");
+    let (s, b) = send_open(&n.st, "POST", &uri, "application/wasm", verb_component(""));
+    assert_eq!(s, StatusCode::CREATED, "deploy {route}: {b}");
+}
+
+fn put_props_open(n: &Node, route: &str, body: &str) -> Reply {
+    send_open(&n.st, "PUT", &props_uri(route), "application/json", body.as_bytes().to_vec())
+}
+
+/// A node with no authentication configured.
+fn open_node(store: &Arc<dyn Store>, coord: &Arc<dyn Coordinator>) -> Node {
+    let mut n = node(store, coord);
+    let mut st = Arc::try_unwrap(n.st).unwrap_or_else(|_| panic!("state already shared"));
+    st.jwt_secret = None;
+    n.st = Arc::new(st);
+    n
+}
+
+fn shared_count() -> String {
+    r#"{"dataProperties":[{"name":"count","scope":"shared"}]}"#.to_string()
+}
+
+/// A's declaration on `first` is parked between its check and its save; B's on `second` must wait.
+fn assert_second_waits_for_first(first: &str, second: &str, declaration: &str, want: StatusCode) {
+    let fs = crate::tests::fault_store_tests::FaultStore::new(Arc::new(MemStore::new()));
+    let store: Arc<dyn Store> = fs.clone();
+    let coord: Arc<dyn Coordinator> = Arc::new(InProcessCoordinator::new(store.clone()).expect("coordinator"));
+    let n = open_node(&store, &coord);
+    deploy_open(&n, &first.replace('{', "%7B").replace('}', "%7D"));
+    deploy_open(&n, &second.replace('{', "%7B").replace('}', "%7D"));
+    let uri = |r: &str| props_uri(&r.replace('{', "%7B").replace('}', "%7D"));
+    let park = fs.park_next_put_deployment();
+    let ra = send_open_bg(&n.st, uri(first), declaration.into());
+    if !park.wait_reached(Duration::from_secs(10)) {
+        park.release();
+        panic!("{first}: the declaration never reached its save (intercept did not fire)");
+    }
+    let rb = send_open_bg(&n.st, uri(second), declaration.into());
+    let early = rb.recv_timeout(Duration::from_millis(700));
+    park.release();
+    assert!(early.is_err(), "{second} was decided while {first} was between its check and its save: {early:?}");
+    let (sa, ba) = ra.recv_timeout(Duration::from_secs(10)).expect("A answers once released");
+    let (sb, bb) = rb.recv_timeout(Duration::from_secs(10)).expect("B answers once A is done");
+    assert_eq!((sa, sb), (StatusCode::NO_CONTENT, want), "{first} then {second}: {ba} / {bb}");
+}
+
+fn overlapping_patterns_with_wildcard_first_segments_serialize() {
+    assert_second_waits_for_first("{a}/b:x", "p/{c}:y", &shared_count(), StatusCode::CONFLICT);
+    assert_second_waits_for_first("p/{c}:y", "{a}/b:x", &shared_count(), StatusCode::CONFLICT);
+}
+
+fn patterns_with_as_many_segments_and_other_first_segments_serialize() {
+    assert_second_waits_for_first("q/r:x", "s/t:y", COUNT, StatusCode::NO_CONTENT);
+}
+
+/// B's registry does not hold the peer's declaration: the overlap is found in the store.
+fn a_peers_overlapping_declaration_is_found_in_the_store() {
+    let store: Arc<dyn Store> = Arc::new(MemStore::new());
+    let coord: Arc<dyn Coordinator> =
+        Arc::new(SpanningCoord(InProcessCoordinator::new(store.clone()).expect("coordinator")));
+    let (a, b) = (open_node(&store, &coord), open_node(&store, &coord));
+    let (first, second) = ("%7Ba%7D/b:x", "p/%7Bc%7D:y");
+    deploy_open(&a, first);
+    deploy_open(&a, second);
+    b.exec.reload_route("{id}/b:x");
+    b.exec.reload_route("p/{id}:y");
+    let (s, body) = put_props_open(&a, first, &shared_count());
+    assert_eq!(s, StatusCode::NO_CONTENT, "{body}");
+    assert_eq!(b.exec.verb_props("{id}/b:x").map(|p| p.len()), Some(0), "control: B has not loaded it");
+    let (s, body) = put_props_open(&b, second, &shared_count());
+    assert_eq!(s, StatusCode::CONFLICT, "B did not check the stored declarations: {body}");
+    assert_eq!(stored_props(&a, "p/{id}:y"), 0, "the refused declaration stores nothing");
+}
+
+#[test]
+fn overlapping_declaration_lock_cases() {
+    crate::tests::test_support::run_cases!(
+        overlapping_patterns_with_wildcard_first_segments_serialize,
+        patterns_with_as_many_segments_and_other_first_segments_serialize,
+        a_peers_overlapping_declaration_is_found_in_the_store,
+    );
+}
+
 /// Store a root-scope definition (an operator-only deploy over HTTP) as a copy of an ordinary one.
 fn store_root_scope(a: &Node, route: &str, write: Vec<String>) {
     let seed = format!("seed{}:go", a.st.store.deployments().expect("store read").len());
