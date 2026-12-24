@@ -36,7 +36,7 @@ use crate::http_verb::webhook::account::CostAccount;
 use crate::page_token::{PageTokenError, PageTokenKey, Position, QueryIdentity, TokenPlane};
 use crate::policy::{render_subjects, Action, Policy, PropScope, PropertyDef};
 use crate::quota::Quotas;
-use crate::registry::{CodeFault, DeclaredGrants, DeployedVerb, PropertyRule, Registry, VerbInfo};
+use crate::registry::{rule_named, CodeFault, DeclaredGrants, DeployedVerb, PropertyRule, Registry, VerbInfo};
 use crate::store::{now_unix, sha256_hex, DeploymentRecord, PropertyDefRecord, Store as VerbStore};
 use crate::sync::LockExt;
 
@@ -7568,21 +7568,26 @@ fn try_load_frame_snapshot(
     // could read on that ancestor; past the bound, none, and each `get` resolves its
     // own. Defaults are never seeded. Ancestor reads touch DIFFERENT keys; no lock is
     // held across the guest run.
-    let mut found = Vec::new();
     let mut inherit_checked = HashSet::new();
     // An absent object (no stored data) inherits nothing; `get_value` resolves lazily
     // once the verb's own write makes it exist (restact#539).
-    for p in &dv.data_properties {
-        if lent || pending_create || p.scope == PropScope::Shared || instance_attrs.contains_key(&p.name) {
-            continue;
-        }
-        if let Some(rule) = ctx.registry.resolve_property(&instance_key, &p.name) {
-            if rule.inherits() && inherit_checked.insert(p.name.clone()) {
-                found.push(rule);
+    let mut unstored = dv
+        .data_properties
+        .iter()
+        .filter(|p| !(lent || pending_create || p.scope == PropScope::Shared || instance_attrs.contains_key(&p.name)))
+        .peekable();
+    let rules = match unstored.peek() {
+        Some(_) => ctx.registry.effective_properties(&instance_key),
+        None => Vec::new(),
+    };
+    let mut wanted = Vec::new();
+    for p in unstored {
+        if let Some(rule) = rule_named(&rules, &p.name).filter(|r| r.inherits()) {
+            if inherit_checked.insert(p.name.clone()) {
+                wanted.push(rule);
             }
         }
     }
-    let wanted: Vec<&PropertyRule> = found.iter().collect();
     let seeded = ctx.seed_values(&instance_key, &wanted, principal)?;
     drop(guards);
     if seeded.is_none() {

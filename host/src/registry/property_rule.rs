@@ -105,6 +105,11 @@ impl PropertyRule {
     }
 }
 
+/// The rule for `name` among rules sorted by name; `None` = undeclared.
+pub(crate) fn rule_named<'a>(sorted: &'a [PropertyRule], name: &str) -> Option<&'a PropertyRule> {
+    sorted.binary_search_by(|r| r.name().cmp(name)).ok().map(|i| &sorted[i])
+}
+
 /// One declaration that may apply, borrowed from a registry entry under its read lock.
 pub(super) struct Candidate<'a> {
     pub(super) def: &'a Arc<PropertyDef>,

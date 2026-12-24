@@ -2449,7 +2449,8 @@ impl ExecCtx {
             if is_reserved_property(name) {
                 return name == "$create_time" || name == "$update_time";
             }
-            self.member_read_permitted(object_path, &attrs, &acl_owner, name, principal)
+            // [`Self::member_read_permitted`] over the rules this read already holds.
+            rule_named(&rules, name).is_none_or(|r| r.admits_member_read(principal, &acl_owner, &attrs))
         };
         // One verdict per stored member, in key order.
         let admitted: Vec<bool> = attrs.keys().map(|name| admits(name)).collect();

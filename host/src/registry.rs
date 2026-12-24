@@ -15,7 +15,7 @@ use crate::sync::RwLockExt;
 use crate::wasm_exec::{Limits, VerbKind};
 
 mod property_rule;
-pub(crate) use property_rule::PropertyRule;
+pub(crate) use property_rule::{rule_named, PropertyRule};
 use property_rule::{Candidate, Level};
 
 /// A verb's declared input/output JSON Schemas (ADR-0137): documentation only,
@@ -1078,28 +1078,20 @@ impl Registry {
     /// [`Self::resolve_property`] finds it.
     pub(crate) fn effective_properties(&self, object_path: &str) -> Vec<PropertyRule> {
         let concrete = split_segments(object_path);
-        // Gather candidate names: any property declared by an entry whose pattern
-        // matches some ancestor level of the concrete path.
-        let names: Vec<String> = {
-            let r = self.inner.read_safe();
-            let mut names: Vec<String> = Vec::new();
-            for e in r.iter_all() {
-                if pattern_could_resolve(&e.path, &concrete) {
-                    for p in &e.dv.data_properties {
-                        if !names.contains(&p.name) {
-                            names.push(p.name.clone());
-                        }
-                    }
+        let r = self.inner.read_safe();
+        let mut levels: BTreeMap<&str, Level> = BTreeMap::new();
+        for e in r.iter_all() {
+            if e.dv.data_properties.is_empty() || !pattern_could_resolve(&e.path, &concrete) {
+                continue;
+            }
+            for p in &e.dv.data_properties {
+                if !crate::wasm_exec::props::is_reserved_property(&p.name) {
+                    levels.entry(&p.name).or_insert_with(Level::new).add(e.candidate(p));
                 }
             }
-            names
-        };
-        // Resolve each name to its most-specific declaration (read lock released
-        // above, so this re-locks per name without nesting).
-        let mut rules: Vec<PropertyRule> =
-            names.into_iter().filter_map(|n| self.resolve_property(object_path, &n)).collect();
-        rules.sort_by(|a, b| a.name().cmp(b.name()));
-        rules
+        }
+        // The map yields name order, which [`rule_named`] searches.
+        levels.into_values().filter_map(Level::finish).collect()
     }
 
     /// Resolve the verb registered EXACTLY at `(object_path, verb)` — no ancestor
