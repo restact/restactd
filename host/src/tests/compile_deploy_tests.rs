@@ -544,19 +544,22 @@ pub(crate) async fn deploy_at(
 /// How many 20 ms looks a parked stub takes before it gives up: longer than the 120 s deadline the rigs give a child.
 pub(crate) const PARK_LOOKS: u32 = 8_000;
 
-/// The stub children's wait: parked while `gate.$n` exists in `$d` and `go.$n` does not. It ends by itself, with
-/// exit status 90, when `$d` is gone or after `looks` looks, because a test that fails or is killed never writes `go.$n`.
-pub(crate) fn park(looks: u32) -> String {
+/// A shell wait for `file` in `dir`, both quoted shell words. It ends the script with exit status 90 when `dir` is gone
+/// or after `looks` looks, because a test that fails or is killed never writes the file.
+pub(crate) fn wait_for_file(file: &str, dir: &str, looks: u32) -> String {
     format!(
-        r#"if [ -e "$d/gate.$n" ]; then
-  looks=0
-  while [ ! -e "$d/go.$n" ]; do
-    if [ ! -d "$d" ] || [ "$looks" -ge {looks} ]; then exit 90; fi
-    looks=$((looks + 1))
-    sleep 0.02
-  done
-fi"#
+        r#"looks=0
+while [ ! -e {file} ]; do
+  if [ ! -d {dir} ] || [ "$looks" -ge {looks} ]; then exit 90; fi
+  looks=$((looks + 1))
+  sleep 0.02
+done"#
     )
+}
+
+/// The stub children's wait: parked while `gate.$n` exists in `$d` and `go.$n` does not (`wait_for_file`).
+pub(crate) fn park(looks: u32) -> String {
+    format!("if [ -e \"$d/gate.$n\" ]; then\n{}\nfi", wait_for_file(r#""$d/go.$n""#, r#""$d""#, looks))
 }
 
 pub(crate) fn pids(dir: &Path) -> Vec<u32> {

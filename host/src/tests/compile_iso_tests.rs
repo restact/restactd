@@ -827,7 +827,7 @@ fn the_report_names_a_spawn_number_that_more_than_one_child_claimed() {
 
 /// Runs `script` as a stub's shell, then `started`, and returns its exit code, or `None` after killing it when it
 /// outlives `within`.
-fn exit_of(script: &Path, within: Duration, started: impl FnOnce()) -> Option<i32> {
+pub(crate) fn exit_of(script: &Path, within: Duration, started: impl FnOnce()) -> Option<i32> {
     let mut child = std::process::Command::new("/bin/sh")
         .arg(script)
         .stdin(std::process::Stdio::null())
