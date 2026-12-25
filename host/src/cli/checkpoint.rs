@@ -18,8 +18,8 @@ use super::healthcheck::Failure;
 use crate::checkpoint::{remove_stale_partials, write_stamp, PARTIAL_PREFIX};
 use crate::datadir_lock::{acquire_offline, one_line, restore_marker_present, FlockProbe, OfflineRefusal};
 use crate::store::{
-    copy_snapshot, fs_store_root, old_layout_refusal, resolve_loose, sync_dir, sync_tree, under_store_root,
-    verify_snapshot, FORMAT_FILE, STORE_FORMAT, STORE_SUBDIR, WEBHOOK_REPLAY_LOG,
+    copy_of_snapshot, copy_snapshot, fs_store_root, old_layout_refusal, resolve_loose, sync_dir, sync_tree,
+    under_store_root, verify_snapshot, FORMAT_FILE, STORE_FORMAT, STORE_SUBDIR, WEBHOOK_REPLAY_LOG,
 };
 
 /// What the command line asked for.
@@ -477,8 +477,7 @@ fn live(dir: &Path, args: &Args, out: Option<(PathBuf, PathBuf)>, timeout: Durat
         Some((shown_out, resolved)) => {
             let target = out_target(shown_out, resolved);
             publish(&target, created, "live", |p| {
-                copy_snapshot(&snapshot.join(STORE_SUBDIR), Some(&snapshot.join(WEBHOOK_REPLAY_LOG)), p)
-                    .map_err(|e| format!("copying the snapshot failed: {e}"))
+                copy_of_snapshot(&snapshot, p).map_err(|e| format!("copying the snapshot failed: {e}"))
             })?;
             target.shown
         }
