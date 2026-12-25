@@ -70,8 +70,10 @@ enum Fault {
     BoundSlashedExtra,
     /// Another client stores an object after `prefix=/` was read and before `prefix=` is.
     BoundOtherWriter,
-    /// The empty prefix lists nothing.
+    /// The empty prefix lists nothing, in either spelling.
     BoundEmptyRoot,
+    /// `prefix=/` alone lists nothing.
+    BoundEmptySlash,
     /// A `pageSize` cuts the listing after one entry and no token says so.
     BoundCut,
 }
@@ -88,6 +90,7 @@ impl Fault {
                 | BoundSlashedExtra
                 | BoundOtherWriter
                 | BoundEmptyRoot
+                | BoundEmptySlash
                 | BoundCut
         )
     }
@@ -204,7 +207,8 @@ impl State {
         if fault == Fault::BoundOtherWriter && prefix.is_empty() && !slashed {
             entries.push(json!({"path": "zzz/other", "properties": 1}));
         }
-        if fault == Fault::BoundEmptyRoot && prefix.is_empty() {
+        let hides_root = fault == Fault::BoundEmptyRoot || (fault == Fault::BoundEmptySlash && slashed);
+        if hides_root && prefix.is_empty() {
             entries.clear();
         }
         let endless = fault == Fault::Endless || (fault == Fault::EndlessForBob && who == "bob");
@@ -528,10 +532,12 @@ fn an_object_another_client_stores_between_two_listings_passes() {
 #[test]
 fn an_empty_prefix_that_lists_nothing_fails() {
     const ID: &str = "OPT/OBJLIST-PREFIX-01";
-    let (srv, _) = server(Fault::BoundEmptyRoot);
-    let rep = run(&srv, ID);
-    assert_eq!(rep.tag(ID), "FAIL", "{}", rep.dump());
-    assert!(rep.detail(ID).contains("empty prefix"), "{}", rep.dump());
+    for fault in [Fault::BoundEmptyRoot, Fault::BoundEmptySlash] {
+        let (srv, _) = server(fault);
+        let rep = run(&srv, ID);
+        assert_eq!(rep.tag(ID), "FAIL", "{fault:?}: {}", rep.dump());
+        assert!(rep.detail(ID).contains("empty prefix"), "{fault:?}: {}", rep.dump());
+    }
 }
 
 #[test]
