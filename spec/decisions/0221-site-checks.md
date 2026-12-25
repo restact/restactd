@@ -9,7 +9,8 @@ summary: >-
 # ADR-0221 — Site-owned checks on what leaves an address (restactd#2373)
 
 **Status.** Accepted. Accepted by: Nathan Byrd, 2026-12-23, with its amendments to ADR-0052, 0083, 0147 and 0214.
-Amended 2026-12-24 (restactd#2480), approved by Christopher Byrd: D4 names a declared property's refusal. ·
+Amended 2026-12-24 (restactd#2480), approved by Christopher Byrd: D4 names a declared property's refusal.
+Amended 2026-12-24 (restactd#2373), approved by Christopher Byrd: stored reads are judged. ·
 **Date:** 2026-12-23 ·
 **Amends:** ADR-0052 (HostBuilder; a native's word), ADR-0083 (when the read set is withheld), ADR-0147 (one conditional
 reserved code; the refusal record of a covered frame), ADR-0214 (a failure can carry another outward code) ·
@@ -26,7 +27,7 @@ directly, inherited at another address, or overridden below. The promise has to 
 server that delivers the result, whoever wrote the code.
 
 The shared contract fixes coverage, order, outcomes and codes for restactd and restact-js. This record says how this host
-keeps it for step 1: functions, raised errors and `prepare`. Verbs are untrusted and possibly malicious. The embedding
+keeps it for functions, raised errors, stored reads and `prepare`. Verbs are untrusted and possibly malicious. The embedding
 application is trusted, as it is for native verbs (ADR-0052).
 
 A verb's bytes and errors leave the engine through `invoke_core` and `run_tree`. The entity tag, `HEAD`, `304`, MCP
@@ -52,7 +53,7 @@ have to refuse plain object reads; more than 256 registrations; a kind the scope
 host serves and no hook can see yet, unless the check names it in `skip`; and any registration under
 `RESTACT_ISOLATION=process`. An empty list is the same as none.
 
-| Scope | Must name in `skip` in step 1 |
+| Scope | Must name in `skip` until its step lands |
 |---|---|
 | any | `Actions`, and `Responses` when HTTP verbs are on |
 | `under` | also `Listings`, and `Events` when eventing is on |
@@ -61,7 +62,7 @@ host serves and no hook can see yet, unless the check names it in `skip`; and an
 **D3. Coverage follows the called address.** The lookup takes the concrete route the frame was called on, after the alias
 `/a/:v` is joined, and splits it with the registry's own segment splitter. It never looks at the definition, so
 inheritance, an override and an address with no stored object are covered alike. A bare `GET` that a `:list` accessor
-answers is looked up under `:list` and `:get`; the hook is told `:list`. Order is the contract's: deepest path, `route`
+answers is looked up under `:list` and `:get`; the hook is told `:list`. A stored read is looked up as `<path>:get`. Order is the contract's: deepest path, `route`
 before `under`, registration order.
 
 **D4. One judging point per frame.** `invoke_core_resolved` judges a component or script frame, and `invoke_native` a
@@ -107,9 +108,8 @@ fixed text, which names the raised code only when it is one the server attests.
 
 **D7. Outcomes.** A refusal, a malformed answer or a passed byte limit is `422 result-refused` with one fixed detail. A hook
 that returns an error or panics is `500 internal` with a fixed detail and one log line. A passed deadline is `504 timeout`,
-even after an accept. A covered function, response or action over 12 MiB is `500 internal`, which takes precedence over a
-prepared limit. A stored object is bounded when it is written. A
-failure keeps its `restact_failure` member for a caller who may replace the code, so `Failure` carries an outward code and
+even after an accept. A covered function's answer over 12 MiB is `500 internal`, which takes precedence over a prepared
+limit. A stored object is bounded when it is written. A failure keeps its `restact_failure` member for a caller who may replace the code, so `Failure` carries an outward code and
 detail beside its own kind.
 
 **D8. `result-refused` is reserved while a registration exists.** The tree's refusal record carries the flag, and
@@ -125,14 +125,14 @@ falls back to an untargeted refresh.
 
 **D10. Threads, time and panics.** Hooks run on the invocation's blocking thread, holding its wasm permit and principal
 slot, with no host lock held. A stored read holds the same two. It gives its hooks 2,000 ms, and never more than the request
-has left. They burn no fuel. Their time counts against the frame's wall limit, the tree's deadline and
+has left. Hooks burn no fuel. In a call, their time counts against the frame's wall limit, the tree's deadline and
 the wall of every frame that called it, so a hook's time ends with the earliest of them: preparation starts the clock, the guest is armed with what is left, and the clock is read before and
 after each hook. The epoch interrupts guest code only, so a hook that blocks is not cut short; its late result is dropped.
 Each hook runs under `catch_unwind`. A panic is a hook failure, and no shared state is held that it could poison.
 
 **D11. Caching.** Every answer to a call of a covered verb, or to a request for a covered object, has
 `Cache-Control: private` or stricter, for every method, status and kind, skipped ones included. Verb properties, the listing
-`GET /act` and refusals sent before the dispatcher are not marked. A covered binary value is sent `private, no-cache`.
+`GET /act`, refusals sent before the dispatcher and the request timeout's own `504` are not marked. A covered binary value is sent `private, no-cache`.
 
 **D12. Workers come later, and fail closed now.** The parent refuses to start. A worker process whose own builder has
 registrations answers every request `500 internal` before any guest code, since today's request frame has no list to compare.
@@ -160,7 +160,8 @@ the revision and its bounds are required now so that change adds no new argument
 
 - A host without registrations does one `Option` test per frame, stored read and `/act` response. Nothing else changes.
 - A site can promise something about an address and keep the promise when the code there is edited, inherited or replaced.
-- A slow hook uses a wasm permit and a principal slot, and the verb's own wall limit bounds it. A verb with a low
+- A slow hook uses a wasm permit and a principal slot, and the verb's own wall limit, or a stored read's 2,000 ms, bounds the wait
+  for it. A verb with a low
   `wall_ms` can make its own address answer `504`.
 - Hook time is not charged to anyone's quota.
 - A covered verb can pass on fewer host refusals than before: only those its judged result carries.
@@ -197,8 +198,8 @@ Differences from restact-js, all deliberate:
 - **`restact` and `restact mcp`:** no change. The bridge passes on a code it does not know.
 - **Plugins:** the embed-host sheet gains the API, the client error-code sheet and the host config sheet one line each.
 
-Both executors share the engine, but registrations are in-process only (D12). The only store call is `get_attrs`, so the
-memory, file and PostgreSQL stores behave alike.
+Both executors share the engine, but registrations are in-process only (D12). The only store calls are `get_attrs` and the
+blob read of a binary value, so the memory, file and PostgreSQL stores behave alike.
 
 ## Residual risk
 
@@ -208,7 +209,8 @@ memory, file and PostgreSQL stores behave alike.
   it in `restact_failure`. The contract accepts this. Do not prepare data that the function's editor may not see.
 - Time, fuel use, the `Vary: Accept` field and the choice between statuses can each carry a few bits past a check.
 - With a stored **object**, an attacker who may write the member a preparation reads decides the rule. The owner check does
-  not cover a member others may write.
+  not cover a member others may write. Whoever may write a covered object can make a check spend time on it at each read,
+  and make it unreadable by storing refused content.
 - With a **request**, an attacker gains nothing new: the read uses that caller's own permissions.
 - A scope at a deeper address leaves the caller able to choose the text of the address below it, and a function bound to
   `{id}` learns that path through `obj.path()`, so it can read caller text even where a preparation replaced the input.

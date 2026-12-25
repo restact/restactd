@@ -1122,3 +1122,36 @@ async fn a_covered_binary_read_is_revalidated() {
     assert_eq!(field(&plain, header::CACHE_CONTROL), Some("private, max-age=3600"), "an uncovered one is as before");
     assert_eq!(log.count(), 2, "both covered reads were judged");
 }
+
+/// What decides is whether a rule covers `<path>:get`, not whether a check judged the read.
+#[tokio::test]
+async fn an_unjudged_binary_read_is_revalidated_only_where_get_is_covered() {
+    let log = Log::default();
+    let skipped = HostBuilder::new().register_site_check(Scope::under("pets"), REV, skipping_objects(&log));
+    let listed = check_objects(HostBuilder::new(), Scope::route("pets:list"), &log, refuse);
+    for (b, cache) in [(skipped, "private, no-cache"), (listed, "private, max-age=3600")] {
+        let site = host(b);
+        put_bytes(&site, "pets/png", "image/png", b"png").await;
+        let r = read(&site, "pets/png", &[]).await;
+        assert_eq!((r.status, field(&r, header::CACHE_CONTROL)), (StatusCode::OK, Some(cache)));
+    }
+    assert_eq!(log.count(), 0);
+}
+
+#[tokio::test]
+async fn with_accessors_off_the_stored_object_is_judged_and_not_the_accessors_answer() {
+    for (on, kind) in [(true, SiteKind::Function), (false, SiteKind::Object)] {
+        let log = Log::default();
+        let b = check_objects(HostBuilder::new(), Scope::under("/"), &log, accept).register_native_verb(
+            "pets/fido:get",
+            spec(VerbKind::Function),
+            answers("1"),
+        );
+        let site = host_tuned(b, Arc::new(MemStore::new()), |_| {}, |st| st.accessor_dispatch = on);
+        put(&site, OBJ, members());
+        let r = read(&site, OBJ, &[]).await;
+        assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+        assert_eq!(r.json, if on { json!(1) } else { members() }, "accessors on: {on}");
+        assert_eq!(kinds(&log), [(kind, "pets/fido:get".to_string())]);
+    }
+}
