@@ -134,7 +134,7 @@ variant a Wasmtime upgrade adds, or a counted field whose type changes, fails th
 component-level type tables keep their fields private, so they are counted by their encoded size, which follows any
 table an upgrade adds; `ModuleTypes`, `CompiledFunctionsTable`, `ModuleExports`, `StringPool` and `WasmFuncType` also keep private
 fields, counted through public lengths or bounded by the table, and a collection an upgrade adds inside one of them is
-caught by the full-size charge test, not the build. By that classification nothing in Wasmtime 52.0.1 that grows with the input is uncounted, so the
+caught by the full-size charge test, not the build. By that classification nothing in Wasmtime 51.0.2 that grows with the input is uncounted, so the
 charge needs no refusal cap beyond the ceiling. Memory a call's instantiation builds belongs to the call, not to the
 entry.
 
@@ -555,9 +555,9 @@ is no interim version that evicts without them.
   `scripts/compile-ceiling-test.sh`.
 - `docs/configuration.md`, `docs/operate/performance.md`,
   `docs/architecture/subsystems/restact-execution-engine.md`.
-- Wasmtime 52.0.1: `Component::image_range`, the copy-on-write memory images (`vm/cow.rs`), `ModuleInner::drop` and
-  `purge_module`, `Component::from_parts`. `wasmtime-environ` 52.0.1: `component::ComponentArtifacts`,
+- Wasmtime 51.0.2: `Component::image_range`, the copy-on-write memory images (`vm/cow.rs`), `ModuleInner::drop` and
+  `purge_module`, `Component::from_parts`. `wasmtime-environ` 51.0.2: `component::ComponentArtifacts`,
   `obj::ELF_WASMTIME_INFO`, the inliner (`component/translate/inline.rs`, `component/dfg.rs`,
-  `component/translate.rs`) and table initialization (`compile/module_environ.rs`). wasmparser 0.264's limits
+  `component/translate.rs`) and table initialization (`compile/module_environ.rs`). wasmparser 0.263's limits
   (`limits.rs`).
 
