@@ -168,6 +168,11 @@ function checkPairs() {
   return { one_pair: clean, pairs: described, unrecorded: unrecorded.length };
 }
 const pairCheck = checkPairs();
+/** The one pair the two runs recorded; undefined when they recorded none or several (`pair_check` lists those). */
+function measuredPair(...runs) {
+  const pairs = new Map(runs.flatMap((run) => Object.values(run)).map(pairOfRun).filter(Boolean).map((p) => [`${p.compiler}/${p.runner}`, p]));
+  return pairs.size === 1 ? [...pairs.values()][0] : undefined;
+}
 const sh = (c) => execSync(c, { encoding: 'utf8', cwd: here }).trim();
 
 // The existing results.json is read for the pair hashes when no anchors file is present.
@@ -214,18 +219,26 @@ if (rerunId) {
     const [idx, ...rest] = segs;
     const ent = walk(A[item].data, [...nested, idx]), key = ent.name ?? ent.verb;
     // A point with no name (node-hash) is matched by position, and only when the third run lists every point, since a
-    // filtered run would shift the positions.
+    // filtered run would shift the positions. A timing of an object that holds no list (baselines) is read by its path.
     const list3 = walk(R3[item]?.data, nested);
-    const full = list3?.length === walk(A[item].data, nested).length;
+    const full = list3 !== undefined && list3.length === walk(A[item].data, nested).length;
     const e3 = key === undefined ? (full ? list3[idx] : undefined) : list3?.find((x) => (x.name ?? x.verb) === key);
     const v3 = e3 ? walk(e3, rest) : undefined;
-    if (typeof v3 !== 'number') { reruns.push({ path: d.path, point: key, run1: d.a, run2: d.b, run3: null, note: 'not re-run' }); continue; }
+    if (typeof v3 !== 'number') { reruns.push({ path: d.path, point: key, run1: d.a, run2: d.b, run3: null, agrees: agrees(d.a, d.b), note: 'not re-run' }); continue; }
     const vals = [d.a, d.b, v3];
     const pairs = [[0, 1], [0, 2], [1, 2]].map(([i, j]) => ({ lo: Math.min(vals[i], vals[j]), hi: Math.max(vals[i], vals[j]) })).sort((x, y) => (x.hi - x.lo) / x.lo - (y.hi - y.lo) / y.lo);
     const best = pairs[0];
     reruns.push({ path: d.path, point: key, run1: d.a, run2: d.b, run3: v3, closest_pair: [best.lo, best.hi], final: best.lo, agrees: agrees(best.lo, best.hi), run3_load1_start: R3[item].load1_start });
     setAt(A, [item, 'data', ...nested, idx, ...rest], best.lo);
     setAt(B, [item, 'data', ...nested, idx, ...rest], best.lo);
+    // The figures the drivers derived from this timing follow the settled value.
+    for (const row of [A, B].map((R) => walk(R[item].data, [...nested, idx]))) {
+      if (rest[0] === 'runs') {
+        const [small, large] = row.runs;
+        row.fuel_per_second_slope = (large.fuel - small.fuel) / ((large.time_ms - small.time_ms) / 1000);
+        row.fuel_per_second_large_run = large.fuel / (large.time_ms / 1000);
+      } else if (rest[0] === 'hash_ms') row.hash_ms_per_mib = row.hash_ms / row.artifact_mib;
+    }
   }
 }
 
@@ -349,16 +362,16 @@ const anchors = foldAnchors(reference, readAnchorsFiles(), previous.anchors);
 // runs; where the first two disagree, the re-run's lower of the closest two (already folded into both runs
 // above). A workerd run counts only if it started below a 1-minute load of 4. `from` says which runs fed it.
 const LOAD_BAR = 4;
-const fedByRerun = (item, name, key) => reruns.some((r) => r.path.startsWith(`${item}/`) && r.point === name && r.path.endsWith(key));
-function lower(item, name, key, a, b) {
+/** `paths`: the timing's path in the runs, and that of any timing it is derived from. */
+function lower(paths, a, b) {
   if (typeof a !== 'number' || typeof b !== 'number') return { value: a ?? b, from: a == null ? 'second' : 'first' };
-  const third = fedByRerun(item, name, key);
-  return { value: Math.min(a, b), from: third ? 'third (closest pair)' : a <= b ? 'first' : 'second', agrees: third || agrees(a, b) };
+  const rerun = reruns.find((r) => paths.includes(r.path));
+  return { value: Math.min(a, b), from: rerun && rerun.run3 !== null ? 'third (closest pair)' : a <= b ? 'first' : 'second', agrees: rerun ? rerun.agrees : agrees(a, b) };
 }
 const named = (R, item) => Object.fromEntries(pts(R, item).map((p) => [p.name ?? p.verb, p]));
-function publishedNative(item, key = 'time_ms', ctx = (p) => p) {
+function publishedNative(item, key = 'time_ms') {
   const [fa, fb] = [named(A, item), named(B, item)];
-  return Object.fromEntries(Object.keys(fa).map((n) => [n, lower(item, n, key, ctx(fa[n])?.[key], ctx(fb[n] ?? {})?.[key])]));
+  return Object.fromEntries(Object.keys(fa).map((n, i) => [n, lower([`${item}/${i}/${key}`], fa[n][key], fb[n]?.[key])]));
 }
 const counted = (W, item) => (W[item] && W[item].load1_start < LOAD_BAR ? W[item].data : null);
 function published() {
@@ -367,15 +380,15 @@ function published() {
   const nativeT = publishedNative('validate_code_heavy'), nodeT = publishedNative('node-validate', 'warm_ms');
   const [wv] = wd('workerd-validate');
   const rows = pts(A, 'validate_code_heavy').map((p) => ({ name: p.name, bytes: p.bytes, functions: p.functions, peak_bytes: merged.find((m) => m.name === p.name).peak_bytes, native: nativeT[p.name], node: nodeT[p.name], workerd: wv?.find((x) => x.name === p.name) && { value: wv.find((x) => x.name === p.name).warm_ms, from: 'workerd run ' + w1 } }));
-  const hashOf = (item, key) => Object.fromEntries(pts(A, item).map((x, i) => [x.artifact_mib, lower(item, x.name ?? `${x.artifact_mib}`, key, x[key], pts(B, item)[i][key])]));
+  const hashOf = (item) => Object.fromEntries(pts(A, item).map((x, i) => [x.artifact_mib, lower([`${item}/${i}/hash_ms`, `${item}/${i}/hash_ms_per_mib`], x.hash_ms_per_mib, pts(B, item)[i].hash_ms_per_mib)]));
   const wHash = wd('workerd-hash').filter(Boolean);
   const wFuel = wd('workerd-fuel').filter(Boolean);
   const wD13 = wd('workerd-d13').filter(Boolean);
-  const d13Of = (R, key) => lower('d13', 'D13', key, pts(A, R)[0][key], pts(B, R)[0][key]);
+  const d13Of = (R, key) => lower([`${R}/0/${key}`], pts(A, R)[0][key], pts(B, R)[0][key]);
   return {
     rule: 'lower of two agreeing runs; a third run only where the first two disagree; workerd runs count only below a 1-minute load of 4',
     validate_code_heavy: rows,
-    hash_ms_per_mib: { native: hashOf('hash_cost', 'hash_ms_per_mib'), node: hashOf('node-hash', 'hash_ms_per_mib'), workerd: wHash.length ? Object.fromEntries(wHash[0].map((x, i) => [x.artifact_mib, { value: Math.min(...wHash.map((d) => d[i].hash_ms_per_mib)), runs_counted: wHash.length }])) : null },
+    hash_ms_per_mib: { native: hashOf('hash_cost'), node: hashOf('node-hash'), workerd: wHash.length ? Object.fromEntries(wHash[0].map((x, i) => [x.artifact_mib, { value: Math.min(...wHash.map((d) => d[i].hash_ms_per_mib)), runs_counted: wHash.length }])) : null },
     fuel_per_second: { native: pts(A, 'inner_fuel_per_second').map((x, i) => ({ verb: x.verb, value: Math.min(x.fuel_per_second_slope, pts(B, 'inner_fuel_per_second')[i].fuel_per_second_slope) })), node: pts(A, 'node-fuel').map((x, i) => ({ verb: x.verb, value: Math.min(x.fuel_per_second_slope, pts(B, 'node-fuel')[i].fuel_per_second_slope) })), workerd: wFuel.length ? wFuel[0].map((x, i) => ({ verb: x.verb, value: Math.min(...wFuel.map((d) => d[i].fuel_per_second_slope)), runs_counted: wFuel.length })) : null },
     d13_time_ms: { native: d13Of('d13_run', 'time_ms'), node: d13Of('node-d13', 'warm_ms'), workerd: wD13.length ? { value: Math.min(...wD13.map((d) => d[0].warm_ms)), runs_counted: wD13.length } : null },
     adversarial_time_ms: publishedNative('adversarial_shapes'),
@@ -441,7 +454,7 @@ const results = {
   pair_inputs: recordedInputs,
   local_build_sha256: anchors.local ? { compiler: anchors.local.compiler_sha256, runner: anchors.local.runner_sha256 } : previous.local_build_sha256,
   pair_check: pairCheck,
-  measured_pair_sha256_ab: previous.measured_pair_sha256_ab ?? A['node-d13']?.meta.sha256,
+  measured_pair_sha256_ab: measuredPair(A, B),
   load1_at_start: Object.fromEntries(Object.entries(A).map(([k, v]) => [k, { first: v.load1_start, second: B[k]?.load1_start }])),
   agreement,
   items: Object.fromEntries(Object.keys(A).map((k) => [k, { first: A[k].data, second: B[k]?.data }])),

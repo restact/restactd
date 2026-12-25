@@ -68,7 +68,7 @@ their target URL to the same port). The shared helper is [`lib/test-host.sh`](li
 | `http-verbs-test.sh` | HTTP-shaped verbs ([ADR-0161](../spec/decisions/0161-http-shaped-verbs-in-the-reference-host.md)): the request-header ceiling, composition, registrations and accessors, the SDK world, `Idempotency-Key` claim fate, both backends (`make http-verbs-test`; needs the py runner). |
 | `quota-test.sh` | Per-tenant invocation/compute quotas, fail-closed ([ADR-0016](../spec/decisions/0016-persistence-content-addressed-store.md)). |
 | `isolation-test.sh` | The per-request process-isolation backend (`RESTACT_ISOLATION=process`, [ADR-0019](../spec/decisions/0019-process-isolation-backend.md)). |
-| `bench-invoke.sh` | Informational benchmark of latency, cold start and memory per language tier (`oha`). **Not** pass/fail. |
+| `bench-invoke.sh` | Informational benchmark of latency, cold start and memory per language tier, and of a mixed signed-in workload (`oha`). **Not** pass/fail. |
 
 ### Assertion floors
 

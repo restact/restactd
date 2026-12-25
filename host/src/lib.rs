@@ -65,6 +65,7 @@ mod budget;
 mod canonical_json;
 // The UTC cron parser for schedules: only its tests call it until the schedule wiring does.
 mod checkpoint;
+mod civil;
 mod claim_limiter;
 mod compile_cache;
 #[allow(dead_code)]
@@ -374,8 +375,8 @@ impl HostBuilder {
 
     /// Extra time for the site checks, 0 (the default) to 30,000 ms; more stops the host at startup. A stored read and a
     /// listing page each have it on top of their 2,000 ms, and the checks of a called verb may run this long past its
-    /// wall limit. It never passes the wall of a calling verb or the request's deadline, and neither a guest nor a
-    /// preparation gets any of it. A waiting caller keeps its wasm permit and slot that much longer, and a
+    /// wall limit, as may the commit of an HTTP verb's checked answer. It never passes the wall of a calling verb or
+    /// the request's deadline, and neither a guest nor a preparation gets any of it. A waiting caller keeps its wasm permit and slot that much longer, and a
     /// listing holds its blocking-read permit while its checks run. Without registrations it does nothing.
     pub fn site_check_time_ms(mut self, ms: u32) -> Self {
         self.site_check_time_ms = ms;
