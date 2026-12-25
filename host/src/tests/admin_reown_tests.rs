@@ -1978,6 +1978,15 @@ impl Executor for ConflictExec {
     fn replay_floor(&self, topic: &str) -> Result<u64, InvokeError> {
         self.inner.replay_floor(topic)
     }
+    fn judged_topic_read(
+        &self,
+        topic: &str,
+        reader: Option<&crate::auth::Principal>,
+        dated: bool,
+        first: &mut dyn FnMut(),
+    ) -> Result<crate::executors::TopicRead, crate::InvokeError> {
+        self.inner.judged_topic_read(topic, reader, dated, first)
+    }
     fn invoke(
         &self,
         route: &str,

@@ -450,11 +450,12 @@ Nothing can be written below a slot: a write to a path such as `ws/1/secrets/key
 data plane answers `400`; a verb that does not handle the error answers `422`. What is there can be read and deleted,
 and a slot's own other members are written with `PUT`.
 
-**Take the route from discovery before you send a secret.** `seal` is the server's only at the mount's own depth. At any
-other path it is an ordinary verb name that anyone allowed to deploy there may own, so a mistyped path can hand the
-secret to that verb's author. Find the route that discovery lists for the mount (for the mount `ws/{ws}/secrets/{name}`
-it is `ws/{id}/secrets/{id}:seal`), check that its `verb.sourceMediaType` is `application/x-native`, and check that your
-path matches it. `restact call` does not make this check for you. A proxy that logs request bodies sees the value.
+**Take the route from discovery before you send a secret.** On a host with a secrets mount the name `seal` is the
+server's at every path: off the mount a call is `404` `not-found`, and no deployed verb gets the input. A host without a
+mount does not reserve the name, so there a `seal` belongs to whoever deployed it. Find the route that discovery lists
+for the mount (for the mount `ws/{ws}/secrets/{name}` it is `ws/{id}/secrets/{id}:seal`), check that its
+`verb.sourceMediaType` is `application/x-native`, and check that your path matches it. `restact call` does not make this
+check for you. A proxy that logs request bodies sees the value.
 
 ```sh
 restact discover --raw |
@@ -502,7 +503,7 @@ A retry that answers `412` means the reference has moved on, so read its `versio
 | `401` `unauthorized` | a bad credential, or an anonymous caller on a host with authentication |
 | `403` `delegation-bound` | a delegated token |
 | `403` `forbidden` | a path-scoped sub-token, a `Restact-Write-Scope` that does not hold the path, a write the policy refuses, or a reference without a `$policy` that another subject owns |
-| `404` `not-found` | the write is refused and the caller may not read the reference |
+| `404` `not-found` | the path is not on the mount (decided from the path alone, before anything of the request is stored), or the write is refused and the caller may not read the reference |
 | `405` `method-not-allowed` | any method but `POST` and `OPTIONS` |
 | `409` `ancestor-claim`, `429` `quota` | the creation rules, or a tenant or per-principal quota |
 | `412` `precondition-failed` | `ifVersion` does not match, or was sent by a caller who may not read the reference |
@@ -516,11 +517,13 @@ reference's other members (`connectors`, `verifiers`, `$policy`, labels) are wri
 only the lists stored on the reference, and only those count.
 
 **Nothing else reaches it.** A composed call, a lifecycle hook, a schedule, a subscription and an HTTP or webhook verb
-cannot run the server's `seal`, and registering a schedule or subscription that targets it is `403`. A deployment at the
-mount's `seal`, or at a route that would win over it on a mount path, is refused `403` as for any
-[verb the server provides](#deploy-a-verb). Deeper and shallower `seal` routes are ordinary verbs. The `/mcp` facet
-neither lists nor calls a `seal` at the mount, and `restact mcp` offers no tool for it and refuses the call before
-sending anything, wherever [discovery shows it the mount](../cli/docs/mcp/README.md).
+cannot run the server's `seal`, and registering a schedule or subscription that targets it is `403`. A deployment of a
+verb named `seal` at any path is refused `403`, as at any [verb the server provides](#deploy-a-verb), and a composed
+call of one off the mount is `not-found`. A verb stored under the name before the mount was set is not served, and
+`DELETE /act/<route>/code` removes it. A `GET` of `:seal/code`, `:seal/policy`, `:seal/props` or `:seal/history` is
+`404`, at a mount path too, where `:seal/meta` still describes the server's verb. The `/mcp` facet
+neither lists nor calls a `seal` at the mount, and `restact mcp` offers no tool for it and
+[refuses every `seal` call](../cli/docs/mcp/README.md) to such a host before sending anything.
 
 ### Object collection (`GET /act`) and queries
 
@@ -1181,7 +1184,9 @@ a response carries no `Restact-Read-Set` where the application replaced a functi
 A route that resolves to no verb definition answers `404` with `restact_code` `verb-not-deployed` and
 the fixed detail `no verb deployed`, for every method and every caller. Resolution reads only the
 deployed definitions (the ones discovery lists), never the object's stored data or who may read it,
-so the answer says nothing about which objects exist. Other checks keep their place: a `.` or `..`
+so the answer says nothing about which objects exist. The exception is the name `seal` on a host with a
+[secrets mount](#the-secrets-mounts-seal-verb): off the mount it is `404` `not-found`, over HTTP, in composition and at
+`/mcp`, whatever is stored there. Other checks keep their place: a `.` or `..`
 segment is `400`, a bad credential is `401`/`403`, and a wrong method on a deployed verb is `405`.
 A route with an empty segment, and a bare path that names no verb, are plain `404 not-found`. A route
 with an `@` segment is refused `400 invalid-input` at the edge, before resolution (the `@` namespace is
@@ -1526,7 +1531,7 @@ These routes are brief here; the guides carry the worked examples.
 | `POST`/`GET /act/subscriptions`, `GET`/`DELETE /act/subscriptions/{id}` | Register an action to run on each event published to a topic object; owner-scoped like schedules (with authentication configured an anonymous caller owns none). See [Schedules and subscriptions](guides/schedules.md). |
 | `POST /act/tokens/sub` | Mint a short-lived read-only token limited to a path prefix (feature `path-scoped-tokens`; needs `RESTACT_JWT_SECRET`; `RESTACT_SUB_TOKENS=off` removes the route). See [Hand out a path-scoped sub-token](guides/authentication.md#hand-out-a-path-scoped-sub-token). |
 | `POST`/`GET /act/tokens/grants`, `GET`/`PATCH`/`DELETE /act/tokens/grants/{id}`, `POST /act/tokens/grants/redeem`, `POST /act/tokens/exchange` | Delegated-token grants and the token exchange (feature `delegated-tokens`; see `RESTACT_DELEGATION`). Creating or renewing a grant from a credential whose roles, groups, scopes or claims contain U+0000 is `400`. |
-| `/mcp` | The remote MCP facet, mounted only when `RESTACT_MCP=1` (feature `mcp-facet`). Every `POST` is authenticated before its message is read: a credential that fails verification is an HTTP `401` with `WWW-Authenticate: Bearer`, and a request without one is anonymous. A request that sends `Mcp-Session-Id` or `MCP-Protocol-Version` more than once is an HTTP `400`. What a policy or a tool refuses is a tool error, whose one text item serializes the same problem object as `structuredContent`. For a failed verb that object carries [`restact_failure`](reference/errors.md#a-failed-verbs-runtime-message) under the same test as over HTTP, and `get_operation` reads a failed operation as the poll does. Once the credential is accepted, the endpoint's answer to a `POST` is `Cache-Control: no-store`. A refusal made before the endpoint has the whole body (`408`, `429`, `503`) and the request-deadline `504` come without that header and with nothing of a verb's failure. It admits a delegated token while delegation is on (feature `mcp-delegated-tokens`): each tool has the outcome of the equivalent HTTP request made with that token (except `seal` on the secrets mount, below), and `call_action` of an action under a read-only grant is refused `403` `delegation-bound` once its route resolves (`call_function` of an action is the `405` below). A path-scoped sub-token is refused. Its tools are `call_function`, `call_action`, `get_operation`, `list_verbs`, `list_objects` and `get_object`. A call with an argument that the tool's input schema does not list is a `400` `invalid-input` tool error that names one such argument, and nothing runs; what goes inside `input` is the verb's to judge. A tool that takes no arguments ignores one named `random_string`, a filler parameter that a client may show a model on such a tool. A call of the wrong kind is a `405` `method-not-allowed` tool error that names the other tool. With a secrets mount, `seal` at the mount's own depth (such as `ws/{ws}/secrets/{name}:seal`) is not listed, and a call of `seal` there is `403` `forbidden`, answered before the wrong-kind check. A path below the mount, or `seal` anywhere else, is an ordinary invocation. |
+| `/mcp` | The remote MCP facet, mounted only when `RESTACT_MCP=1` (feature `mcp-facet`). Every `POST` is authenticated before its message is read: a credential that fails verification is an HTTP `401` with `WWW-Authenticate: Bearer`, and a request without one is anonymous. A request that sends `Mcp-Session-Id` or `MCP-Protocol-Version` more than once is an HTTP `400`. What a policy or a tool refuses is a tool error, whose one text item serializes the same problem object as `structuredContent`. For a failed verb that object carries [`restact_failure`](reference/errors.md#a-failed-verbs-runtime-message) under the same test as over HTTP, and `get_operation` reads a failed operation as the poll does. Once the credential is accepted, the endpoint's answer to a `POST` is `Cache-Control: no-store`. A refusal made before the endpoint has the whole body (`408`, `429`, `503`) and the request-deadline `504` come without that header and with nothing of a verb's failure. It admits a delegated token while delegation is on (feature `mcp-delegated-tokens`): each tool has the outcome of the equivalent HTTP request made with that token (except `seal` on the secrets mount, below), and `call_action` of an action under a read-only grant is refused `403` `delegation-bound` once its route resolves (`call_function` of an action is the `405` below). A path-scoped sub-token is refused. Its tools are `call_function`, `call_action`, `get_operation`, `list_verbs`, `list_objects` and `get_object`. A call with an argument that the tool's input schema does not list is a `400` `invalid-input` tool error that names one such argument, and nothing runs; what goes inside `input` is the verb's to judge. A tool that takes no arguments ignores one named `random_string`, a filler parameter that a client may show a model on such a tool. A call of the wrong kind is a `405` `method-not-allowed` tool error that names the other tool. With a secrets mount, `seal` at the mount's own depth (such as `ws/{ws}/secrets/{name}:seal`) is not listed, and a call of it there is `403` `forbidden`, answered before the wrong-kind check. `seal` at any other path is `404` `not-found`. Without a mount it is an ordinary invocation. |
 
 ### What the actor's refusal names
 
@@ -1662,9 +1667,14 @@ the shared store, while the other nodes keep serving and writing. A management w
 resync heals the registry. The reset waits for running invocations, not for management writes. Treat it
 as a stopped-cluster operation: stop the other nodes, make sure no management write is in flight, reset on one, then restart them.
 
+From the moment a reset clears the host until the store is wiped, every request except the probes, discovery,
+`/openapi.json` and this route answers `503` `unavailable` with `Retry-After: 1` and the detail "the host is being
+reset; retry". So does a listing, a `?meta` read or an event subscription that is still running then.
+
 When the wipe fails, the host rebuilds its registry from what the store still holds, so property declarations keep
-applying. If it cannot list the store either, it answers every request except the probes, discovery, `/openapi.json`
-and this route with `503` `unavailable` and `Retry-After: 1` until a reset wipes or a reconcile reads the store.
+applying. If it cannot list the store either, or the clear or the wipe stops unexpectedly, it answers every request
+except the probes, discovery, `/openapi.json` and this route with `503` `unavailable` and `Retry-After: 1` until a reset
+wipes or a reconcile reads the store.
 
 ### Operator ownership recovery (`POST /admin/reown`)
 

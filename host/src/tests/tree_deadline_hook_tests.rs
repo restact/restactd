@@ -181,7 +181,7 @@ async fn a_hook_fired_by_a_foreign_write_in_the_tree_is_bounded_by_the_trees_dea
 }
 
 /// Hook fired by the root's BOUND `obj.set`, which is buffered and persisted at the frame's commit
-/// (`persist_object_data_tracked`), so the hook fires from inside the commit. The first half is a
+/// (`persist_object_data_checked`), so the hook fires from inside the commit. The first half is a
 /// control for this path: the same shape with a roomy root wall lets the hook finish.
 #[tokio::test]
 async fn a_hook_fired_by_a_bound_write_at_commit_is_bounded_by_the_trees_deadline() {

@@ -291,6 +291,12 @@ empty arena, and, with it, a 0.001% tolerance on the cost run's interpreter-only
 empty arena counts as live, so the collection trigger and the out-of-memory boundary move by at most the retained arenas
 (up to 31 x 4 KiB).
 
+Approved by Christopher Byrd, 2026-12-24: the controls and the `json_parse` rows are measured over 32 counts of added
+names, a control matches by the majority of its figures, and the limit of `json_parse/2047` and `/2049` is 2.5% (was 2.4%).
+
+Approved by Christopher Byrd, 2026-12-24: a control also fails when its highest patched figure at an offset is more than 2.5%
+above the highest pristine one, because the majority rule alone passes a cost that shows at fewer than half of the name counts.
+
 ## Alternatives considered
 
 - **The series only, with the tree generated into `target/` at build time.** Smallest footprint and integrity by
@@ -338,15 +344,18 @@ empty arena counts as live, so the collection trigger and the out-of-memory boun
   short-needle search, and for a global regexp replace with an empty replacement, whose matches unpatched QuickJS never
   charged; 2.5% on a 16-element input, where fixed per-call work dominates; approved by Nathan Byrd 2026-11-15 and
   2026-11-16), except the named rows in `scripts/quickjs-differential-gate.sh`, up to 3.0%:
-  `proxy_own_keys_non_extensible/16` 3.0, `proxy_own_keys/16` 2.6, `json_parse/2047` and `/2049` 2.4, `json_parse/100000`
+  `proxy_own_keys_non_extensible/16` 3.0, `proxy_own_keys/16` 2.6, `json_parse/2047` and `/2049` 2.5, `json_parse/100000`
   2.7, `string_trim_few/2047`, `/2049` and `/100000` 2.1, `string_is_well_formed/16` 2.6 (Approval). A row is gated on the
   overhead of the per-side medians over eight heap offsets, not on one layout: QuickJS hashes heap addresses, so one layout
-  moves a row's overhead by 1 to 1.5 points with no change to the code. The script builds both runners at each offset (0 to 112
+  moves a row's overhead by 1 to 1.5 points with no change to the code. The number of names in the runner moves the controls
+  and the `json_parse` rows too, so those are measured with 32 counts of added names, 0 to 992 in steps of 32, at each
+  offset, and a `json_parse` row's medians are taken over all of them. The script builds both runners at each offset (0 to 112
   bytes in steps of 16, a zero-initialised array appended to `quickjs.c` in both, which moves the heap start), takes each
   side's median fuel and gates (patched minus pristine) over pristine. The sides are not paired (uncorrelated at one offset),
   and the offsets stay contiguous because pristine costs more at odd multiples of 16. `QUICKJS_DIFF_OFFSETS` sets the list; a
-  control must match at every offset; the T5a correctness corpus runs once per runner. The rows the Approval section names but the list does
-  not (`bigint_parse_hex/16`, `map_has_short_keys` at every size, `map_has_string/16`, `string_trim_both_run/16`,
+  control must match at every offset: more than half of each side's figures over the name counts equal one of the other
+  side's to within 0.001%, and the highest patched figure is at most 2.5% above the highest pristine one; the T5a correctness
+  corpus runs once per runner. The rows the Approval section names but the list does not (`bigint_parse_hex/16`, `map_has_short_keys` at every size, `map_has_string/16`, `string_trim_both_run/16`,
   `ab_resize/2047` and `/2049`, `ta_copywithin/2047` and `/2049`, `ab_transfer/2047` and `/2049`) sit within the default
   budget.
 - The hash tables use a per-runtime key (Amendment, 2026-12-09), so fuel varies by a few steps between runs and results do

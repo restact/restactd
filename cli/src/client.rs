@@ -217,6 +217,7 @@ impl Client {
 
     async fn send(&self, method: &str, path: &str, opts: &Opts, bearer: Option<&str>) -> Result<Reply, CliError> {
         let url = format!("{}{path}", self.base);
+        check_url(&url)?;
         if self.verbose {
             eprintln!("> {method} {}", restact::output::sanitize(&url));
         }
@@ -245,6 +246,7 @@ impl Client {
     /// probe into an authentication test. Only a transport failure is an error.
     pub async fn route_probe(&self, path: &str) -> Result<restact::host::RouteProbe, CliError> {
         let url = format!("{}{path}", self.base);
+        check_url(&url)?;
         if self.verbose {
             eprintln!("> OPTIONS {}", restact::output::sanitize(&url));
         }
@@ -294,6 +296,7 @@ impl Client {
         bearer: Option<&str>,
     ) -> Result<reqwest::Response, CliError> {
         let url = format!("{}{path}", self.base);
+        check_url(&url)?;
         if self.verbose {
             eprintln!("> GET {}", restact::output::sanitize(&url));
         }
@@ -401,6 +404,12 @@ impl Client {
         }
         CliError::transport(msg)
     }
+}
+
+/// An over-long request is the caller's to shorten, not a transport failure; it is checked before the URL is
+/// printed or sent.
+fn check_url(url: &str) -> Result<(), CliError> {
+    restact::cmdargs::check_sent_url(url).map_err(|e| CliError::usage(e.to_string()))
 }
 
 #[cfg(test)]
