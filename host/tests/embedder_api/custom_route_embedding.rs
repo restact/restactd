@@ -99,6 +99,7 @@ fn registered_routes_serve_a_response_with_header_and_an_rfc9457_error() {
         .current_dir(&repo)
         .env("ROUTE_EMBED_CHILD", "1")
         .env("RESTACT_BIND", "127.0.0.1:0")
+        .env_remove("RESTACT_LOG")
         .env_remove("RESTACT_JWT_SECRET")
         .env_remove("RESTACT_DATABASE_URL")
         .env_remove("RESTACT_DATA_DIR")
@@ -147,6 +148,14 @@ fn registered_routes_serve_a_response_with_header_and_an_rfc9457_error() {
         assert!(body.contains(&format!(r#""restact_code":"{code}""#)), "{what}: {body}");
         assert!(body.contains(detail), "{what}, with the detail: {body}");
         assert!(!body.contains("account-taken"), "{what}: an unregistered name is never sent: {body}");
+    }
+
+    let log = String::from_utf8_lossy(&err.lock().unwrap()).into_owned();
+    for (route, code) in [("unregistered", "account-taken"), ("reserved", "request-in-flight")] {
+        assert!(
+            log.lines().any(|l| l.contains(&format!("custom route GET /embed/{route} ")) && l.contains(code)),
+            "the log names the route whose code was replaced ({route}): {log}"
+        );
     }
 
     assert_eq!((ls, lbody.as_str()), (200, "rows=0"), "control: the empty prefix lists");
