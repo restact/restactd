@@ -6489,7 +6489,7 @@ fn checks(r: &mut Runner, disc: &Resp) {
                 // subscription fires → the target's write becomes visible. Delivery
                 // is asynchronous (a worker spawn under process isolation), so poll
                 // up to 30 s and exit on the first sighting; a delivery that never
-                // arrives still fails (restact#332).
+                // arrives still fails.
                 stored(&c.send("PUT", &obj, &hj, Some(br#"{"x":"1"}"#))?)?;
                 for _ in 0..300 {
                     let g = c.send("GET", &format!("/act/{base}"), &[], None)?;
@@ -10467,64 +10467,105 @@ fn read_tier_upload_refused(c: &Client, component: &[u8]) -> Result<(), String> 
     Ok(())
 }
 
-// The draft sentences the strict grantee checks rest on, quoted in their failure notes.
+// What the strict grantee checks rest on, quoted in their failure notes. The draft sentences come first.
 const Q_ROLLBACK_EXEMPT: &str = "the server MUST exempt rollback from the ancestor-ownership requirement";
+const Q_ROLLBACK_RESTORES: &str = "A rollback restores a verb's code";
 const Q_ROLLBACK_KEEPS: &str = "A rollback MUST NOT change the verb's owner or policy";
 const Q_ROLLBACK_WRITES: &str = "A rollback is a write by the principal that requests it";
 const Q_DEPLOY_SETS: &str = "A deployment through any interface sets the code and every declaration it makes";
 const Q_MANAGE_POLICY: &str = "`write`, `execute` and `manage` (changing policy)";
+// Not a draft sentence: the `code` row of the verb property names registry.
 const Q_MANAGE_DELETE: &str = "`manage` (`DELETE`)";
 
-/// A new verb of alice's, on an object whose `$policy` lets bob read and write it, with bob given the verb's `write`.
-/// With `history`, a second code version is in place and the rollback request back to the first is returned.
-fn strict_grantee_verb(c: &Client, ah: &str, prefix: &str, history: bool) -> Result<(String, Option<String>), String> {
+/// What a grantee's rollback needs of the verb.
+const ROLLBACK_PROPERTIES: [(&str, &[&str]); 3] = [("history", &["GET"]), ("rollback", &["POST"]), ("code", &["PUT"])];
+
+/// A new verb of alice's, on an object whose `$policy` lets bob read and write it. The server is asked whether the
+/// verb's properties take `needs` before anything else is done to it.
+fn strict_verb(c: &Client, ah: &str, prefix: &str, needs: &[(&str, &[&str])]) -> Result<String, String> {
     let object = format!("{prefix}-{}", run_uid());
     let route = format!("{object}:v");
     let aj = [("authorization", ah), ("content-type", "application/json")];
     let aw = [("authorization", ah), ("content-type", "application/wasm")];
-    let a_only = [("authorization", ah)];
     let shared = br#"{"$policy":{"read":["owner","sub:bob"],"write":["owner","sub:bob"]}}"#;
     stored(&c.send("PUT", &format!("/act/{object}"), &aj, Some(shared))?)?;
     let demo = fixture("RESTACT_FIX_DEMO")?;
     status(&c.send("POST", &format!("/act/modules?verb={route}&kind=action"), &aw, Some(&demo))?, 201)?;
-    let mut target = None;
-    if history {
-        let code = format!("/act/{route}/code");
-        let first = c.send("GET", &code, &a_only, None)?.etag.ok_or("no ETag on GET code")?;
-        stored(&c.send("PUT", &code, &aw, Some(&fixture("RESTACT_FIX_WC")?))?)?;
-        target = Some(format!("{{\"sha256\":\"{}\"}}", first.trim_matches('"')));
+    properties_take(c, &[("authorization", ah)], &route, needs)?;
+    Ok(route)
+}
+
+fn verb_history(c: &Client, ah: &str, route: &str) -> Result<serde_json::Value, String> {
+    let got = c.send("GET", &format!("/act/{route}/history"), &[("authorization", ah)], None)?;
+    status(&got, 200).map_err(|e| format!("GET history: {e}"))?;
+    Ok(json_of(&got))
+}
+
+/// Puts a second code version in place and returns the rollback request that names the first.
+fn second_version(c: &Client, ah: &str, route: &str) -> Result<serde_json::Value, String> {
+    let aw = [("authorization", ah), ("content-type", "application/wasm")];
+    let code = format!("/act/{route}/code");
+    stored(&c.send("PUT", &code, &aw, Some(&fixture("RESTACT_FIX_WC")?))?)?;
+    let entry = verb_history(c, ah, route)?["history"][0].clone();
+    if !entry["sha256"].is_string() {
+        return Err("GET history after a code write lists no earlier `sha256`".into());
     }
+    let mut target = serde_json::json!({ "sha256": entry["sha256"] });
+    if let Some(source) = entry.get("sourceSha256") {
+        target["sourceSha256"] = source.clone();
+        target["sourceMediaType"] = entry["sourceMediaType"].clone();
+    }
+    Ok(target)
+}
+
+/// Gives bob the verb's `write`.
+fn open_write(c: &Client, ah: &str, route: &str) -> Result<(), String> {
     let policy = format!("/act/{route}/policy");
-    let cur = c.send("GET", &policy, &a_only, None)?;
+    let cur = c.send("GET", &policy, &[("authorization", ah)], None)?;
     status(&cur, 200)?;
     let mut doc: serde_json::Value = serde_json::from_str(&cur.body).map_err(|e| e.to_string())?;
     doc["write"] = serde_json::json!(["owner", "sub:bob"]);
-    policy_written(&c.send("PUT", &policy, &aj, Some(doc.to_string().as_bytes()))?)?;
+    let aj = [("authorization", ah), ("content-type", "application/json")];
+    policy_written(&c.send("PUT", &policy, &aj, Some(doc.to_string().as_bytes()))?)
+}
+
+/// A verb of alice's that bob holds `write` on, with the rollback request for it.
+fn strict_rollback_verb(c: &Client, ah: &str, prefix: &str) -> Result<(String, serde_json::Value), String> {
+    let route = strict_verb(c, ah, prefix, &[("policy", &["GET", "PUT"])])?;
+    properties_take(c, &[("authorization", ah)], &route, &ROLLBACK_PROPERTIES)?;
+    let target = second_version(c, ah, &route)?;
+    open_write(c, ah, &route)?;
     Ok((route, target))
 }
 
 /// The code write that strict binding leaves to a grantee who does not own the object.
-fn grantee_rollback(c: &Client, bh: &str, route: &str, target: &str) -> Result<(), String> {
+fn grantee_rollback(c: &Client, ah: &str, bh: &str, route: &str, target: &serde_json::Value) -> Result<(), String> {
     let bj = [("authorization", bh), ("content-type", "application/json")];
-    let r = c.send("POST", &format!("/act/{route}/rollback"), &bj, Some(target.as_bytes()))?;
-    if (200..300).contains(&r.status) {
-        Ok(())
-    } else {
-        Err(format!(
+    let r = c.send("POST", &format!("/act/{route}/rollback"), &bj, Some(target.to_string().as_bytes()))?;
+    if !(200..300).contains(&r.status) {
+        return Err(format!(
             "a write-grantee's rollback answered {}: \"{Q_ROLLBACK_EXEMPT}\"; body={}",
             r.status,
             truncate(&r.body)
-        ))
+        ));
     }
+    let now = verb_history(c, ah, route)?;
+    if now["sha256"] != target["sha256"] {
+        return Err(format!(
+            "an accepted rollback left the current version at {}, not the chosen {}: \"{Q_ROLLBACK_RESTORES}\"",
+            now["sha256"], target["sha256"]
+        ));
+    }
+    Ok(())
 }
 
 fn strict_redeploy_grantee(c: &Client, ah: &str, bh: &str) -> Result<(), String> {
-    let (route, target) = strict_grantee_verb(c, ah, "confrd2s", true)?;
+    let (route, target) = strict_rollback_verb(c, ah, "confrd2s")?;
     let policy = format!("/act/{route}/policy");
     let a_only = [("authorization", ah)];
     let before = c.send("GET", &policy, &a_only, None)?;
     status(&before, 200)?;
-    grantee_rollback(c, bh, &route, &target.ok_or("no rollback target")?)?;
+    grantee_rollback(c, ah, bh, &route, &target)?;
     // A code grant is not an ownership transfer.
     let after = c.send("GET", &policy, &a_only, None)?;
     if after.status != 200 || after.body != before.body || !after.body.contains("\"owner\":\"alice\"") {
@@ -10539,7 +10580,7 @@ fn strict_redeploy_grantee(c: &Client, ah: &str, bh: &str) -> Result<(), String>
 }
 
 fn strict_owned_by_caller(c: &Client, ah: &str, bh: &str) -> Result<(), String> {
-    let (route, target) = strict_grantee_verb(c, ah, "confo4s", true)?;
+    let (route, target) = strict_rollback_verb(c, ah, "confo4s")?;
     let marker = |want: bool, when: &str, sentence: &str| -> Result<(), String> {
         match owned_bit(c, ah, &route)? {
             Some(got) if got == want => Ok(()),
@@ -10547,7 +10588,7 @@ fn strict_owned_by_caller(c: &Client, ah: &str, bh: &str) -> Result<(), String> 
         }
     };
     marker(true, "before anyone else writes", Q_DEPLOY_SETS)?;
-    grantee_rollback(c, bh, &route, &target.ok_or("no rollback target")?)?;
+    grantee_rollback(c, ah, bh, &route, &target)?;
     marker(false, "after a write-grantee's rollback", Q_ROLLBACK_WRITES)?;
     let demo = fixture("RESTACT_FIX_DEMO")?;
     let aw = [("authorization", ah), ("content-type", "application/wasm")];
@@ -10556,11 +10597,28 @@ fn strict_owned_by_caller(c: &Client, ah: &str, bh: &str) -> Result<(), String> 
     marker(true, "after the owner deployed again", Q_DEPLOY_SETS)
 }
 
-fn strict_redeploy_manage(c: &Client, ah: &str, bh: &str, history: bool) -> Result<(), String> {
-    let (route, target) = strict_grantee_verb(c, ah, "confrd3s", history)?;
+/// Returns why the control did not run, if it did not.
+fn strict_redeploy_manage(c: &Client, ah: &str, bh: &str, history: bool) -> Result<Option<String>, String> {
+    let route = strict_verb(c, ah, "confrd3s", &[("policy", &["GET", "PUT"]), ("code", &["DELETE"])])?;
     // The control: bob's `write` is live, so the refusals below are not a missing grant.
+    let no_control = if history {
+        match properties_take(c, &[("authorization", ah)], &route, &ROLLBACK_PROPERTIES) {
+            Ok(()) => None,
+            Err(e) => match e.strip_prefix(UNAVAILABLE) {
+                Some(why) => Some(why.to_string()),
+                None => return Err(e),
+            },
+        }
+    } else {
+        Some("without verb-history".to_string())
+    };
+    let target = match no_control {
+        None => Some(second_version(c, ah, &route)?),
+        Some(_) => None,
+    };
+    open_write(c, ah, &route)?;
     if let Some(target) = &target {
-        grantee_rollback(c, bh, &route, target)?;
+        grantee_rollback(c, ah, bh, &route, target)?;
     }
     let bj = [("authorization", bh), ("content-type", "application/json")];
     let a_only = [("authorization", ah)];
@@ -10570,8 +10628,9 @@ fn strict_redeploy_manage(c: &Client, ah: &str, bh: &str, history: bool) -> Resu
     status(&before, 200)?;
     status(&c.send("PUT", &policy, &bj, Some(br#"{"write":["sub:bob"],"execute":"public"}"#))?, 403)
         .map_err(|e| format!("a write-grantee's policy write: \"{Q_MANAGE_POLICY}\"; {e}"))?;
-    status(&c.send("DELETE", &format!("/act/{route}/code"), &b_only, None)?, 403)
-        .map_err(|e| format!("a write-grantee's delete: \"{Q_MANAGE_DELETE}\"; {e}"))?;
+    status(&c.send("DELETE", &format!("/act/{route}/code"), &b_only, None)?, 403).map_err(|e| {
+        format!("a write-grantee's delete: the verb property names registry gives {Q_MANAGE_DELETE}; {e}")
+    })?;
     let after = c.send("GET", &policy, &a_only, None)?;
     if after.body != before.body {
         return Err(format!(
@@ -10581,9 +10640,10 @@ fn strict_redeploy_manage(c: &Client, ah: &str, bh: &str, history: bool) -> Resu
         ));
     }
     let still = c.send("POST", &format!("/act/{route}"), &a_only, Some(b"echo alive"))?;
-    status(&still, 200)
-        .and_then(|_| contains(&still.body, "alive"))
-        .map_err(|e| format!("the owner's verb after the refused delete: \"{Q_MANAGE_DELETE}\"; {e}"))
+    status(&still, 200).and_then(|_| contains(&still.body, "alive")).map_err(|e| {
+        format!("the owner's verb after the refused delete (verb property names registry, {Q_MANAGE_DELETE}): {e}")
+    })?;
+    Ok(no_control.map(|why| format!("control not run: {why}, so nothing shows the grantee's `write` is live")))
 }
 
 /// Authorization checks against an owner-only verb (`conf:secret`, owned by
@@ -10720,9 +10780,10 @@ fn authz_checks(r: &mut Runner, alice: &str, bob: &str, has_py: bool, has_js: bo
                 Ok(None)
             });
         }
+        let mut control_note = None;
         r.run("AUTHZ/REDEPLOY-MANAGE-403", shares, |c| {
             if strict {
-                return strict_redeploy_manage(c, &ah, &bh, history);
+                return strict_redeploy_manage(c, &ah, &bh, history).map(|note| control_note = note);
             }
             let demo = fixture("RESTACT_FIX_DEMO")?;
             let aw = [("authorization", ah.as_str()), ("content-type", "application/wasm")];
@@ -10754,11 +10815,8 @@ fn authz_checks(r: &mut Runner, alice: &str, bob: &str, has_py: bool, has_js: bo
             let still = c.send("POST", "/act/confrd3:v", &a_only, Some(b"echo alive"))?;
             status(&still, 200).and_then(|_| contains(&still.body, "alive"))
         });
-        if strict && !history {
-            r.note_pass(
-                "AUTHZ/REDEPLOY-MANAGE-403",
-                "control not run: without verb-history nothing shows the grantee's `write` is live",
-            );
+        if let Some(note) = control_note {
+            r.note_pass("AUTHZ/REDEPLOY-MANAGE-403", &note);
         }
     } else {
         for id in ["AUTHZ/REDEPLOY-GRANTEE", "AUTHZ/REDEPLOY-MANAGE-403"] {
@@ -17742,7 +17800,7 @@ mod tests {
         assert_eq!(
             without_run_uid(&runner_source(), &LASTING_STATE_IDS),
             Vec::<String>::new(),
-            "these checks leave state behind: name their objects with run_uid()"
+            "each of these checks must call run_uid()"
         );
     }
 
