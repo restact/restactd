@@ -148,18 +148,7 @@ pub(crate) async fn handle_act(
     // body, not the extractor's plain-text rejection, for every method alike.
     let path = match path {
         Ok(p) => p,
-        Err(rejection) => {
-            use axum::extract::{path::ErrorKind, rejection::PathRejection};
-            let detail = match &rejection {
-                PathRejection::FailedToDeserializePathParams(e)
-                    if matches!(e.kind(), ErrorKind::InvalidUtf8InPathParam { .. }) =>
-                {
-                    "object path is not valid UTF-8"
-                }
-                _ => "object path could not be read",
-            };
-            return problem(StatusCode::BAD_REQUEST, "invalid-input", detail.into(), "");
-        }
+        Err(rejection) => return http_util::unreadable_path_problem("object path", &rejection),
     };
     // ADR-0187: a verb-property route has no rule for the field, so it is refused; the other two shapes read it, and
     // from here on their response echoes it (a 401, 403 or 404 included).
@@ -803,6 +792,13 @@ async fn handle_act_inner(
     // a `:verb/code|policy|props` write and a rollback are changes. Decided from
     // the method and the grant alone, before policy or existence.
     if let Some(resp) = delegation::deny_change(&deleg, &method, &route) {
+        return resp;
+    }
+    // The name is reserved and this is not the mount: no input is read and nothing is stored, only the
+    // access log's line is written (ADR-0087).
+    if property.is_none() && registry::is_reserved_name(state.secrets_mount.is_some(), verb) {
+        let resp = problem(StatusCode::NOT_FOUND, "not-found", "not found".into(), &route);
+        log_invocation_access(method.as_str(), &route, principal.label(), resp.status());
         return resp;
     }
 

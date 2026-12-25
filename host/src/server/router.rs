@@ -100,9 +100,9 @@ async fn nul_path_guard(req: axum::extract::Request, next: axum::middleware::Nex
     next.run(req).await
 }
 
-/// While the executor cannot say what the store holds (its registry may be empty over stored declarations, ADR-0016),
-/// every route that reads or writes object data or deployments answers `503`, whatever door it comes through. The
-/// probes, discovery and the operator reset (the way out) stay open.
+/// While the executor cannot say what the store holds (a reset's clear and wipe, ADR-0047, or with a registry that may
+/// be empty over stored declarations, ADR-0016), every route that reads or writes object data or deployments answers
+/// `503`, whatever door it comes through. The probes, discovery and the operator reset (the way out) stay open.
 async fn restore_guard(
     State(state): State<Arc<AppState>>,
     req: axum::extract::Request,
