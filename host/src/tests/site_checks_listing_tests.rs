@@ -251,7 +251,12 @@ async fn a_failed_or_late_hook_withholds_one_row_and_lists_the_rest() {
         // A page may end at its hook budget, so the rest is what the tokens reach.
         let masked: Vec<_> = pages(&site, "readMask=name").await.concat();
         assert_eq!(masked, bel_withheld(), "{fault:?}");
-        assert_eq!(routes(&log), get_routes(&PATHS), "{fault:?}");
+        // The late row ends its page and is judged again as the first of the next one.
+        let judged: &[&str] = match fault {
+            Fault::Late => &["pets/ada", "pets/bel", "pets/bel", "pets/cal"],
+            Fault::Error | Fault::Panic => &PATHS,
+        };
+        assert_eq!(routes(&log), get_routes(judged), "{fault:?}");
         let filtered: Vec<_> = pages(&site, "filter=colour=red").await.concat();
         assert_eq!(filtered, [row("pets/ada", Value::Null), row("pets/cal", Value::Null)], "{fault:?}");
         let r = list(&site, "readMask=name").await;
@@ -295,14 +300,68 @@ async fn a_hook_budget_ends_the_page_with_a_token() {
     let log = Log::default();
     let site = world(hanging(&log, &["pets/bel"]));
     let got = pages(&site, "readMask=name").await;
-    let want = bel_withheld();
-    assert_eq!(got, [want[..2].to_vec(), want[2..].to_vec()]);
+    assert_eq!(got, bel_withheld().into_iter().map(|r| vec![r]).collect::<Vec<_>>());
     let seen = log.all();
-    assert_eq!(routes(&log), get_routes(&PATHS), "each row is judged once");
+    let judged = get_routes(&["pets/ada", "pets/bel", "pets/bel", "pets/cal"]);
+    assert_eq!(routes(&log), judged, "only the first row of a page is withheld as late");
     let budget = seen[0].time_left;
     assert!(budget > Duration::from_millis(1500) && budget <= Duration::from_millis(2000), "{budget:?}");
     assert!(seen[1].deadline <= seen[0].deadline, "one budget for the page");
     assert!(seen[2].deadline > seen[0].deadline, "a new one for the next page");
+}
+
+/// The page's time runs out on `pets/bel` once; given a page of its own the row is accepted.
+#[tokio::test]
+async fn a_row_the_page_had_no_time_for_is_on_the_next_page() {
+    let names = PATHS.map(|p| row(p, Value::Null)).to_vec();
+    for (query, want) in [("readMask=name", all_names()), ("filter=colour=red", names)] {
+        assert_eq!(pages(&world(HostBuilder::new()), query).await, [want.clone()], "{query}: the control");
+        let (log, late) = (Log::default(), AtomicUsize::new(0));
+        let b = check_stored(HostBuilder::new(), Scope::under("pets"), &log, move |s| {
+            if s.route == "pets/bel:get" && late.fetch_add(1, Ordering::SeqCst) == 0 {
+                outwait(s.deadline);
+            }
+            true
+        });
+        let got = pages(&world(b), query).await;
+        assert_eq!(got.concat(), want, "{query}");
+        assert_eq!(got.len(), 2, "{query}: {got:?}");
+    }
+}
+
+/// A token after the last row the caller may read would say that a hidden object follows.
+#[tokio::test]
+async fn a_spent_budget_gives_no_token_for_an_object_the_caller_may_not_read() {
+    for (read, token) in [("public", true), ("owner", false)] {
+        for query in ["readMask=name", "filter=colour=red"] {
+            let log = Log::default();
+            let site = host(hanging(&log, &["pets/ada"]));
+            put(&site, "pets/ada", pet("ada"));
+            put_as(&site, "pets/zed", read, "owner", pet("zed"));
+            let r = list(&site, query).await;
+            assert_eq!(routes(&log), get_routes(&["pets/ada"]), "{read} {query}");
+            assert_eq!(r.json["nextPageToken"].is_string(), token, "{read} {query}: {}", r.text);
+        }
+    }
+}
+
+#[tokio::test]
+async fn the_row_past_a_full_page_is_judged_only_for_a_filter_and_a_refused_one_gives_no_token() {
+    let log = Log::default();
+    let site = world(check_stored(HostBuilder::new(), Scope::under("pets"), &log, refuse_marker));
+    let r = list(&site, "pageSize=1&readMask=name").await;
+    assert_eq!(rows(&r), all_names()[..1]);
+    assert!(r.json["nextPageToken"].is_string(), "{}", r.text);
+    assert_eq!(routes(&log), get_routes(&["pets/ada"]), "a mask alone needs no verdict on the next row");
+    let want = [vec![row("pets/ada", Value::Null)], vec![row("pets/cal", Value::Null)]];
+    assert_eq!(pages(&site, "pageSize=1&filter=colour=red").await, want);
+
+    let site = host(check_stored(HostBuilder::new(), Scope::under("pets"), &Log::default(), refuse_marker));
+    put(&site, "pets/ada", pet("ada"));
+    put(&site, "pets/bel", pet(MARKER));
+    let r = list(&site, "pageSize=1&filter=colour=red").await;
+    assert_eq!(rows(&r), [row("pets/ada", Value::Null)]);
+    assert!(r.json.get("nextPageToken").is_none(), "the refused row shows as a token: {}", r.text);
 }
 
 #[tokio::test]
