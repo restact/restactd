@@ -687,15 +687,6 @@ impl ChildConfig {
         self
     }
 
-    /// The running binary: on Linux the running inode, which still execs after an upgrade replaced the file.
-    pub(crate) fn current_exe() -> PathBuf {
-        if cfg!(target_os = "linux") {
-            PathBuf::from("/proc/self/exe")
-        } else {
-            std::env::current_exe().unwrap_or_else(|_| PathBuf::from("restactd"))
-        }
-    }
-
     pub(crate) fn memory_mb(mut self, v: u64) -> Self {
         self.memory_mb = v;
         self

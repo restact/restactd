@@ -10,7 +10,7 @@ summary: >-
 # ADR-0136 — Typed property values (restactd #807, #814)
 
 Accepted 2026-11-01, with D1, D4 and D8 ruled on #814 and the direction approved on #807
-(restact/restact#36). Not yet implemented.
+(restact/restact#36).
 This ADR amends the following:
 
 - [ADR-0013](0013-consistency-and-transactions.md): the object ETag.
@@ -20,7 +20,7 @@ This ADR amends the following:
 - [ADR-0061](0061-atomic-conditional-writes-and-cas.md): CAS equality.
 - [ADR-0071](0071-verb-object-query.md): the query row and its order.
 
-It also fits [ADR-0127](0127-object-property-removal.md) (proposed). There a `null` member removes,
+It also fits [ADR-0127](0127-object-property-removal.md). There a `null` member removes,
 so `null` is never a stored value.
 
 **Standard changes, each needing the maintainer's approval:**
@@ -33,7 +33,7 @@ so `null` is never a stored value.
 
 ## Context
 
-Today every user-data member is a UTF-8 string. The draft reserves richer values as "a reserved
+Without typed values every user-data member is a UTF-8 string. The draft reserves richer values as "a reserved
 increment" (§Native representation) and lets a server refuse a non-string member with `422`. The
 reference host refuses one with `400` (`data_plane.rs`, "must be a string value"). Embedders store
 JSON in string properties, often under CAS. The WIT package
@@ -115,7 +115,7 @@ How each guest maps values:
 - **Python runner:** a `str` maps to `text`. A `dict`, `list`, `int`, `float` or `bool` maps to
   `json`. `None` is refused as a value and means absent as `expected`.
 - **SDK:** exposes the variant. `serde_json::Value` conversions sit behind an optional `json`
-  feature, because the SDK links no `serde_json` today.
+  feature, so the SDK links no `serde_json` unless it is enabled.
 
 **Alternatives.**
 
@@ -162,11 +162,8 @@ serialization. The canonicalizer is an in-tree function. `Cargo.lock` has no JCS
 As a result, stored-value equality is canonical equality, and each stored state has one
 serialization.
 
-**ETag:** `"` + `sha256_hex(JCS(readable map))` + `"`. For an all-string object, JCS bytes equal
-today's input, `serde_json::to_vec(&BTreeMap<String,String>)`. The one exception is a pair of keys
-that order differently by UTF-16 than by code point, which needs a character at or above U+10000
-against one in U+E000–U+FFFF. **ETags therefore do not change in practice**, and a client's cached
-ETags stay valid.
+**ETag:** computed over the RFC 8785 form of the readable map together with the object's stored `$owner` and
+`$policy`, as a keyed tag ([ADR-0148](0148-object-etag-covers-owner-and-policy.md)).
 
 **Alternatives.**
 
@@ -193,7 +190,7 @@ A location inside a value is a JSON Pointer (RFC 6901). This ADR names only that
 
 ### D4. Typed `filter=` and typed keyset order
 
-**Equality.** One rule covers both `GET /v1?filter=key=value` and the verb `query` predicate, since
+**Equality.** One rule covers both `GET /act?filter=key=value` and the verb `query` predicate, since
 they share `query_objects`. The literal stays a string. A caller-readable value matches in two
 cases:
 
@@ -216,7 +213,7 @@ jsonb equality agrees with canonical equality on normalized values.
 This is jsonb's type rank. On PostgreSQL it is a `CASE jsonb_typeof(...)` followed by `attrs->>k`
 (`text_pattern_ops`), `::numeric` and `::boolean`. Comparing numerics agrees with `f64` order,
 because shortest round-trip texts preserve the order of the doubles. An all-string collection pages
-exactly as today.
+in the same order as string comparison.
 
 **Cursor.** The sealed plaintext carries the order value's rank byte (1 to 5, the table above) and
 its canonical text, under page-token version `0x02`; ADR-0071 A2 keeps the `0x01` layout. A `0x01` token decodes its order value as a string, so pagination already in flight across
@@ -238,12 +235,12 @@ text("")`.
 
 ### D5. Advertisement: the `typed-values` token
 
-The reference host advertises `typed-values` unconditionally once #816 lands, with no environment
+The reference host advertises `typed-values` unconditionally, with no environment
 variable. Like `object-self-path`, its off-switch is the token's absence.
 
 A host without the token behaves as follows:
 
-- It refuses non-string data-plane members as today.
+- It refuses non-string data-plane members.
 - It refuses `json(...)` writes with `invalid-input`.
 - It only ever returns `text`.
 
@@ -267,19 +264,20 @@ authority.
   recursion stops at the property, and writes inside a value belong to #812.
 - **`$` members keep their shapes.** `$policy` is accepted as an object and is stored and returned
   as a JSON string. `$owner` is a string. Other `$` names stay host-managed. A non-string value in
-  any `$` member is refused (`400`), as today.
+  any `$` member is refused (`400`).
 - **Readers fail closed.** `object_policy_from_attrs`, the owner match and provenance treat a stored
   non-string `$` member as unparseable: they deny and report no owner. They never coerce. This gets
   a code-reviewer pass.
-- **Caps.** `MAX_OBJECT_BYTES` counts a string's UTF-8 bytes, as today, and any other value's
+- **Caps.** `MAX_OBJECT_BYTES` counts a string's UTF-8 bytes, and any other value's
   canonical bytes. Depth is bounded at 64 levels by the host's single admission point
   (`MAX_VALUE_DEPTH`), leaving room for every store's own wrapping; `unbounded_depth` stays off.
 
 **Threat model.** An attacker who controls a value can store any JSON type within the caps, and
-gains nothing from it. Authority is decided per property before the value is examined. Filters and
-ETags see only the readable view. `$` members cannot be typed. A verb that meets an unexpected type
+gains nothing from it. Authority is decided per property before the value is examined. Filters see only the
+readable view; an ETag also tells a reader that the owner or policy changed (ADR-0148 D9). `$` members cannot be
+typed. A verb that meets an unexpected type
 is confused within the caller's own authority, which is the same exposure arbitrary string contents
-carry today.
+carry.
 
 **Alternative.** Nested ACLs. Rejected, because they would push policy evaluation into the value
 tree.
@@ -308,41 +306,14 @@ No deployed verb's source has to change. The observable changes:
 | 8 | `NativeCtx` (ADR-0052) | Signatures kept, since embedders call `get_at`/`set_at`. A non-string reads as canonical text. Typed siblings are added |
 | 9 | Non-string `dataProperty.default`: refused → admitted (the schema already allows one) | Acceptable |
 
-### D8. Sequencing
+### D8. Stored script verbs, and no stringifying shim
 
-#815's intermediate state is **not acceptable on main**: a data plane storing typed values behind a
-shim that stringifies them at the WIT. That state breaks verbs in three ways:
-
-- A verb reads a stored `5` as `"5"`.
-- Its `set-at-if` with `expected "5"` never matches, so a retry loop spins to its limit.
-- A read-modify-write turns the number into a string.
-
-An embedder can bump to any main revision. The plan avoids that state:
-
-1. **#815: no WIT change and no observable change.** It swaps the type to `serde_json::Value`, and
-   adds D2's canonicalizer and normalization (the ETag is unchanged for strings), D4, and D6's
-   fail-closed readers. The data-plane refusal and the string `default` stay, and the token is not
-   advertised. No path can then store a non-string, so the shim is the identity. Typed cases are
-   unit-tested at store and executor level on Mem, Fs and PostgreSQL.
-2. **#517 (rebind script verbs to the current runner) does not gate #816** (it still
-   needs a design, so it is not small enough to pull forward). #816's release notes require a
-   redeploy of every stored script verb; an embedder's rev bump performs that redeploy.
-3. **#816 is one PR under ADR-0116 D3.** It carries the D1 WIT change and removes the shim. It lifts
-   the refusal and admits typed defaults. It adds the `NativeCtx` siblings and updates both runners,
-   the SDK, examples, conformance, docs and cheat-sheets. It also advertises the token. It brings
-   typed black-box cells on both backends (spike-smoke, `cas-test.sh`, `query-test.sh`,
-   `py-parity-test.sh`, conformance), and the restact#37 PR merges in step.
-
-Tests come first and pin these cases:
-
-- D7 rows 2 and 3;
-- all-string ETag byte-equality;
-- the RFC 8785 vectors;
-- refusal of `json("null")`;
-- the ±2^53 boundary;
-- a `0x01` cursor resuming.
-
-**Alternative.** Ship #815 with the data plane open. Rejected, for the reason above.
+- A stored script verb stays bound to the runner it was deployed with (restactd#517), so one whose
+  runner was built before D1 answers `500` until it is redeployed.
+- Typed storage ships only with the D1 carrier. A data plane that stores typed values behind a shim
+  that stringifies them at the WIT breaks verbs: a stored `5` reads as `"5"`, a `set-at-if` with
+  `expected "5"` never matches, so a retry loop spins to its limit, and a read-modify-write turns the
+  number into a string.
 
 ## Channel reach
 
@@ -368,15 +339,15 @@ Tests come first and pin these cases:
 - ADR-0013, 0023, 0033, 0038, 0052, 0054, 0055, 0061, 0071, 0112, 0116, 0127.
 - RFC 8785, RFC 6901, RFC 7493, RFC 7396.
 
-## Amendment 2026-11-03: U+0000 (restactd#863, ADR-0140)
+## Refused content: U+0000 (restactd#863, ADR-0140)
 
 D2's normalization also refuses a string or member name holding U+0000 (`400 invalid-input` / verb-tier `invalid-input`), because PostgreSQL cannot store it.
 
-## Amendment 2026-12-08: the raw-value member name (restactd#1982)
+## Refused content: the raw-value member name (restactd#1982)
 
 D2's normalization, and `strict_json`, also refuse the member name `$serde_json::private::RawValue` at any depth, and a property of that name (`400 invalid-input` / verb-tier `invalid-input`). When serde_json deserializes into a `Value`, it parses the string under that member as JSON and the result replaces the enclosing object, so a stored one would read back changed or unreadable, and a repeat or U+0000 inside the string would skip every check here. The validator that refuses repeated member names refuses the name too, so every body that rule covers (`POST /mcp` included) refuses it before authorization. The same refusal covers a verb's declared schema (now strictly parsed) and a property default, the other stored `Value`s, and a restore or checkpoint verification refuses a store holding one wherever it sits in a file.
 
-## Amendment 2026-12-08: a ceiling on the values and objects in one JSON document
+## A ceiling on the values and objects in one JSON document
 
 D6's size bounds (the 1 MiB object cap, 1024 properties, a nesting depth of 128) do not bound the number of values. Every JSON document the host parses (a request body, a verb's `json` property value, a stored object) now holds at most 1,048,576 values (every scalar, array and object counts one) and at most 65,536 non-empty objects. A document over either is refused `400 invalid-input` on the data plane and the management routes, and a verb's `set`, `set-at` and `set-at-if` get `invalid-input`; the refusal names the limit. `strict_json` counts both while it parses and while it validates, so the check costs no second pass.
 
@@ -384,11 +355,9 @@ The numbers: the value ceiling is twice the 524,288 values a 1 MiB array of sing
 
 Properties are checked one at a time as they arrive, so a merged object can pass each check and still hold more than the ceiling in total. The object-size check that enforces the 1 MiB and 1024-property caps therefore counts the values and non-empty objects across every property the merged object would hold, and a write that would exceed either is refused `413` like the existing caps. The object's own property map counts as one value and, when it holds any property, one non-empty object, so a stored object stays within the ceiling as a document: a read that parses it never meets one it would refuse, and a body read back and written again is admitted.
 
-The `/mcp` facet's parse charge is in ADR-0165's amendment of the same date.
+The `/mcp` facet's parse charge is in [ADR-0165](0165-request-body-byte-budget.md).
 
-## Amendment 2026-12-23: a limit on the parsed size of an object and of a verb's declarations (restactd#2360)
-
-Accepted by Christopher Byrd.
+## A limit on the parsed size of an object and of a verb's declarations (restactd#2360)
 
 The byte cap and the count ceilings do not bound what a document takes in memory once parsed, which depends on how its values are shaped. One object now also has a limit of 24 MiB parsed, over its merged properties. The host computes an estimate of the parsed size in the same walk that counts values, and every write path that runs the object-size check refuses a write whose result is over it: `413` `object-too-large`. The count ceilings are reported first and stay. A stored object already over the limit stays readable, refuses a write that leaves it over and accepts one that brings it under. A seed over it refuses boot.
 

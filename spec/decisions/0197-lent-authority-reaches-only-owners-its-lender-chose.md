@@ -13,10 +13,6 @@ summary: >-
 restactd#2156; restact-js ADR 0038 section 6 has the shadow half of the hazard and no rule yet ·
 **Relates to:** ADR-0052, ADR-0060, ADR-0062, ADR-0118, ADR-0147. No `wit/`, x-restact schema, registry or draft change.
 
-**Amended** on 2026-12-15 (restactd#2193): the fixed detail says which condition applies and how long the refusal
-lasts, tells the calling verb's owner to check who owns the verb the route reaches first, and names no route or
-principal.
-
 ## Context
 
 ADR-0196 makes a lent frame (below a `runs_as=owner` switch or a hook's root, or in a schedule or subscription
@@ -120,7 +116,7 @@ shadow half applies. An off switch would reopen scenario 1, so there is none.
 
 ## Choices made
 
-Approved by Chris Byrd, 2026-12-14.
+
 
 1. The refusal is `503` `unavailable` (host-attested, the same client guidance as ADR-0196's not-owner refusal).
    Rejected: `403` `forbidden`, which a guest can raise itself and which reads like an `execute` refusal.
@@ -143,7 +139,7 @@ Approved by Chris Byrd, 2026-12-14.
   class verbs and does nothing for exact-edge shadows (scenarios 3 and 4).
 - **Admit the calling verb's own owner on pattern edges.** A pinned library could then dispatch by `*:` to its own
   owner's verbs. It is sound by induction, since every running non-native lent frame's owner is already the lender or
-  a chosen owner, provided natives are excluded. Rejected for now so the rule fails closed (Chris Byrd, 2026-12-14);
+  a chosen owner, provided natives are excluded. Rejected for now so the rule fails closed;
   it can be adopted if a real library needs it.
 - **Run a foreign pattern target as the request caller.** There is no request caller in a firing or a hook, and it
   changes a veto's authority silently.
@@ -175,7 +171,7 @@ Approved by Chris Byrd, 2026-12-14.
 
 - **HTTP API.** The same `503` on invocation, accessor-served data-plane requests, async operation errors and firing
   outcomes; no new request or response member.
-- **The MCP facet.** `invoke_verb` reaches the same path and answers the same code.
+- **The MCP facet.** `call_function` and `call_action` reach the same path and answers the same code.
 - **`restact mcp` bridge.** No change; it passes the problem through.
 - **plugins/.** The error-code, publish-options, app-architecture and schedules cheat-sheets name the rule and what
   ends it.

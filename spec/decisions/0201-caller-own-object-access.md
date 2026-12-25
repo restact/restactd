@@ -1,23 +1,23 @@
 ---
 status: accepted
 summary: >-
-  GET /v1/<obj>?meta=access answers the caller's own read, write, delete and manage decisions for an object, each the
+  GET /act/<obj>?meta=access answers the caller's own read, write, delete and manage decisions for an object, each the
   decision the real gate makes, false for write, delete and manage under a bound the request carries. A non-reader gets
   a GET's 404. No entity tag, no-store, always advertised as object-access-read.
 ---
 # ADR-0201 — A caller's own access to an object (feature `object-access-read`, restactd#2183)
 
-**Status.** Accepted 2026-12-15; the rulings below are Chris Byrd's, 2026-12-15 · **Date:** 2026-12-15 ·
+**Status.** Accepted 2026-12-15 · **Date:** 2026-12-15 ·
 **Amends:** none; it adds a facet to the metadata channel of ADR-0031 · **Feature token:** `object-access-read` ·
 **Driven by:** restactd#2183, a consequence of restactd#1320 · **Relates to:** ADR-0031, ADR-0062, ADR-0109,
 ADR-0175, ADR-0187. The specification text is in the core draft beside `object-policy-read`. No `wit/`
 change; the x-restact schema gains the token in its `featureToken` list.
 
-Amended by [ADR-0199](0199-deleting-a-governing-anchor.md): `delete` also needs the authority a governing anchor's `$policy` write needs, the decision `DELETE` makes.
+
 
 ## Context
 
-`GET /v1/<obj>?meta=policy` answers only whoever may set the policy (ADR-0031, restactd#1320), so a caller who has access through
+`GET /act/<obj>?meta=policy` answers only whoever may set the policy (ADR-0031, restactd#1320), so a caller who has access through
 someone else's grant cannot learn that it may write without writing. A client that wants to show or hide an edit
 control has to try the change and read the refusal, and a write has side effects.
 
@@ -30,7 +30,7 @@ scope.
 
 ### D1 — The facet and its four members
 
-`GET /v1/<obj>?meta=access` answers `200` with `{"read": true, "write": <bool>, "delete": <bool>, "manage": <bool>}`.
+`GET /act/<obj>?meta=access` answers `200` with `{"read": true, "write": <bool>, "delete": <bool>, "manage": <bool>}`.
 It is a `GET` only, like the other `?meta=` facets. Each member is the decision the matching gate makes for the
 request's principal and credential, taken from the one effective policy the read gate resolved
 (`ExecCtx::object_access`, on one ancestor snapshot):
@@ -41,7 +41,7 @@ request's principal and credential, taken from the one effective policy the read
   row with no `$owner` is not yet created, so under a marked anchor the anchor's `write` policy must admit the
   caller, and under `RESTACT_GOVERNED_CREATION` with no anchor a write without its own `$policy` is refused. A
   declared member's `acl` is not consulted.
-- `delete` is `allows_delete`.
+- `delete` is `allows_delete` and, for a governing anchor, the authority to write its `$policy` (ADR-0199).
 - `manage` is whether the caller may set `$policy`: `may_set_policy`, and on a row with no `$owner` also the creation
   gate admitting a write that carries its own `$policy`, the decision a `$policy` write gets. Holding it also admits
   `?meta=policy`, which is gated on `may_set_policy` alone.

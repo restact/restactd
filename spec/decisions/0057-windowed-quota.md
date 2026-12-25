@@ -6,9 +6,7 @@ summary: >-
 ---
 # ADR-0057 — Windowed per-tenant quota (`RESTACT_QUOTA_WINDOW_SECS`)
 
-Amended by [ADR-0152](0152-residency-storage-quota.md): `RESTACT_QUOTA_STORAGE_BYTES` is now a durable per-owner cap on bytes held, not a write meter.
-
-Numbered 0057 alongside the unrelated [ADR-0114](0114-presentation-verbs-normative.md) (presentation verbs, formerly also numbered 0057); a bare "ADR-0057" in code and docs means this record.
+A bare "ADR-0057" in code and docs means this record, not [ADR-0114](0114-presentation-verbs-normative.md) (presentation verbs).
 
 ## Context
 
@@ -36,8 +34,8 @@ Design choices, deliberately minimal:
   debit, not at a global epoch — tenants roll over independently.
 - **Fixed window, not sliding.** A sliding window needs a per-tenant debit log; the fixed window
   needs one timestamp. The overshoot semantics of the existing soft cap (check-then-debit) already tolerate boundary fuzz of this order.
-- **Storage is NOT windowed.** `RESTACT_QUOTA_STORAGE_BYTES` meters a *level* (bytes currently
-  stored), not a *rate*; stored blobs don't evaporate with time, so their tally must not either.
+- **Storage is NOT windowed.** `RESTACT_QUOTA_STORAGE_BYTES` caps a *level* (the bytes each owner
+  holds, [ADR-0152](0152-residency-storage-quota.md)), not a *rate*; stored blobs don't evaporate with time, so their tally must not either.
   Only fuel/calls — the rate-like dimensions — expire.
 - **PostgreSQL (ADR-0050): the DB clock judges the rollover.** `quota_usage` gains a
   `window_start timestamptz` (migration `0004_quota_window.sql`); the expiry predicate is folded
@@ -63,7 +61,7 @@ threaded through `InvokeError::Quota` into the response:
 - **The problem `detail` names the dimension** (`fuel` / `calls` / `storage`) and, when
   windowed, the rollover ("window resets in ~Ns"). A storage 429 says stored bytes don't
   expire and deleting objects/blobs is the remedy. `restact_code` stays `quota` (frozen).
-- **Startup echoes the resolved posture** (`quota: fuel=… calls=… storage_bytes=… window=…`)
+- **Startup echoes the resolved posture** (`quota: fuel=… calls=… storage_bytes=… objects=… window=…`)
   and **warns on an unusable `RESTACT_QUOTA_WINDOW_SECS`** (units like `1h`, negatives,
   absurd magnitudes) instead of silently reverting to the lifetime lockout the operator set
   the var to escape. One shared env reader (`window_secs_from_env`, bounded at 100 years so
@@ -74,7 +72,7 @@ threaded through `InvokeError::Quota` into the response:
 
 - A long-running host can finally run with quotas on without tenants bricking themselves;
   `RESTACT_QUOTA_*` + a window is now the recommended posture (docs/configuration.md).
-- The caps stay global (one budget for every subject) and keyed on `Principal::label()` — i.e.
+- The fuel and call caps stay global (one budget for every subject) and keyed on `Principal::label()` — i.e.
   effectively per-user, with all anonymous traffic sharing one bucket. Per-principal cap
   overrides remain out of scope (a follow-up if a real deployment needs tiering).
 - Coverage: unit (`windowed_quota_recovers_after_the_window`), black-box

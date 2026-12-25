@@ -318,6 +318,9 @@ pub(crate) mod origin_guard_tests;
 pub(crate) mod ownership_tests;
 #[cfg(test)]
 pub(crate) mod reserved_at_tests;
+/// ADR-0047: writes running while an admin reset wipes the store.
+#[cfg(test)]
+pub(crate) mod reset_in_flight_write_tests;
 #[cfg(test)]
 pub(crate) mod transport_guard_tests;
 // restact#622: a JSON request body with a repeated member name is refused 400.
@@ -373,6 +376,9 @@ pub(crate) mod json_ceiling_tests;
 /// The parsed size of an /mcp body is charged to the request's body budget.
 #[cfg(test)]
 pub(crate) mod json_parse_charge_tests;
+/// The owner every spawned test process goes through, shared with the integration tests.
+#[cfg(test)]
+pub(crate) mod kill_on_drop;
 #[cfg(test)]
 pub(crate) mod large_source_warning_tests;
 /// One leading '/' in a route or object path is read as the name without it.

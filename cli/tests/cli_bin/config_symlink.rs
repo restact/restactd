@@ -2,6 +2,7 @@
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use crate::grant_support::Dir;
+use crate::kill_on_drop::SpawnOwned as _;
 use restact::config::{
     load_config, save_config, save_credentials, stage_config, ConfigFile, ContextEntry, Credentials, LoadedConfig,
 };
@@ -24,7 +25,7 @@ fn restact(d: &Dir, config: &Path, stdin: &str, args: &[&str]) -> Output {
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
-        .spawn()
+        .spawn_owned()
         .unwrap();
     // A command that reads no token may exit before the write.
     let _ = child.stdin.take().unwrap().write_all(stdin.as_bytes());

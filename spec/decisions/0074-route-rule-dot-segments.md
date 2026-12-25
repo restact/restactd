@@ -18,7 +18,7 @@ characters, so `ws/../secrets` matches the path grammar and only the segment con
 it.
 
 The **route rule** carried only its character-class grammar. But a route's path portion —
-everything before the final `:` — resolves under the same `/v1/` base when a client issues the
+everything before the final `:` — resolves under the same `/act/` base when a client issues the
 invocation, so the same reasoning applies: the asymmetry let a conformant server advertise a
 traversal-shaped route (`ws/..:view`) that no consumer can safely fetch.
 
@@ -33,7 +33,7 @@ normative text.
 
 **Deliberately minimal:** the path rule's other structural constraints — no empty segments
 (`//`), no leading `/`, the 1024-character length cap — are not folded in. Those shapes are not
-traversal vectors (they still resolve inside the data plane; they cannot climb out of the `/v1/`
+traversal vectors (they still resolve inside the data plane; they cannot climb out of the `/act/`
 base). Folding them in would outlaw route shapes no security argument demands outlawing, and each
 remains addable later if an argument appears.
 

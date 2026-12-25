@@ -49,7 +49,7 @@ creating write that carries `$policy`, and the `?meta=policy` and `?meta=policy&
 
 Otherwise (no anchor above X, or inheritance off) it belongs to X's own owner, and a creating write at an
 ungoverned path to its creator. ADR-0064's own-owner rule for a top-level anchor is unchanged, so the seizure it
-closed stays closed. The marker on X's own record no longer enters the decision.
+closed stays closed. The marker on X's own record does not enter the decision.
 
 The change is exact. The admitted set differs from before only where a marked anchor sits above X, X's current record
 is marked and the two owners differ: it goes from the empty set to the outer anchor's owner. Equal owners give the
@@ -96,8 +96,8 @@ variable, wire format or store change; with `RESTACT_POLICY_INHERITANCE` off not
 ## Consequences
 
 - A marked anchor owned by another principal under an outer anchor stops being frozen: the outer owner sets, clears,
-  un-marks and reads back its policy. Its own owner can no longer do so while the outer anchor stands.
-- The host test that pinned both owners being required for a nested anchor changes meaning; it now pins the rule above.
+  un-marks and reads back its policy. Its own owner cannot do so while the outer anchor stands.
+- A host test pins the rule above.
 - The Objects draft gets the editorial clarification "including a descendant that is itself a governing anchor" in
   the restact/restact change that carries restactd#2183's text. The host does not wait for it.
 - Documentation: the `$policy` bullet in `docs/http-api.md` and the two plugin cheat-sheets say who manages a
@@ -108,14 +108,13 @@ variable, wire format or store change; with `RESTACT_POLICY_INHERITANCE` off not
 HTTP data plane: `PUT` and `PATCH` with `$policy`, `"$policy": null`, and `?meta=policy` with or without `raw=1`. The
 `restact mcp` bridge's policy and object-write tools proxy HTTP and see the new answers unchanged. The MCP facet has no
 policy tool. The verb tier is unaffected. Seeding (ADR-0193) writes as anonymous through the same `object_put`, so a seed that sets only
-`$policy` on a tenant's marked anchor under a seeded anchor now applies.
+`$policy` on a tenant's marked anchor under a seeded anchor applies.
 
 ## Residual risk
 
-- **Case 2.** Bob creates and marks `ws/bob` under alice's unmarked `ws`, and alice later marks `ws`. Before this
-  decision bob's anchor was frozen, which kept alice out. Now alice can rewrite it and so read bob's subtree. This
-  extends ADR-0062's prefix-squatting residual to marked anchors: alice already governs bob's policy-less objects
-  there and manages bob's unmarked self-policies. Chris Byrd accepted it on 2026-12-15. The bounds are ADR-0062's:
+- **Case 2.** Bob creates and marks `ws/bob` under alice's unmarked `ws`, and alice later marks `ws`. Alice can rewrite
+  bob's anchor and so read his subtree. This extends ADR-0062's prefix-squatting residual to marked anchors: alice
+  already governs bob's policy-less objects there and manages bob's unmarked self-policies. The bounds are ADR-0062's:
   the feature is off by default, operators seed and own top-level prefixes, and `?meta=policy`'s `source` makes
   governance auditable. Added here: the ancestor guard forces the parent-first order, so bob chose to build under
   alice's object; ADR-0158's replay floor records the authorization change for subscribers; `?meta=provenance` shows

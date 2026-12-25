@@ -9,8 +9,6 @@ summary: >-
 ---
 # ADR-0084 — `identity.invoker()`: the host-asserted frame originator, under a deploy-time grant (feature `identity-invoker`)
 
-Amended by [ADR-0173](0173-pairwise-caller-identity.md): `invoker()` returns the pairwise form of the originator over the frame's verb owner unless the operator discloses (`identity-real`).
-
 ## Context
 
 Inside a `runs_as=owner` frame ([ADR-0044](0044-runs-as-owner.md)) a verb sees its owner as
@@ -19,12 +17,12 @@ it (a per-subject quota debit, an approver record) has only forgeable options: a
 (caller-controlled, which ADR-0044's threat model calls "trivially forgeable") or an
 offer/consume handshake of coordinated writes plus a replay cursor per use site. ADR-0044 named
 "a future ambient `identity.invoker()` (host-asserted, unforgeable)" as the right vehicle and
-excluded it "to keep the surface minimal". The workaround cost now exceeds the surface cost: two
+excluded it "to keep the surface minimal". The workaround cost exceeds the surface cost: two
 downstream consumers were forced into forgeable or contrived workarounds, and the workaround is
 itself surface, invented once per consumer instead of once in the host.
 
-An **ambient** `invoker()` (like the rest of `identity`) contradicts the draft's §Caller Identity
-as it stood: "A server MUST NOT expose, through this interface, any identity other than the
+An **ambient** `invoker()` (like the rest of `identity`) contradicts this sentence of the draft's
+§Caller Identity: "A server MUST NOT expose, through this interface, any identity other than the
 request's runs-as-caller principal". The interface's ambience rationale (it reveals no authority the
 frame does not already embody) does not transfer to a method whose purpose is to reveal a third
 party. The deploy-time grant shape below does not rely on ambience.
@@ -34,7 +32,8 @@ party. The deploy-time grant shape below does not rely on ambience.
 One additive method on the existing `identity` interface (`wit/identity.wit`, package
 `rest-act:plugin@0.1.0`), `invoker: func() -> option<string>`, reachable **only under a deploy-time
 grant on the verb that reads it**, and advertised as the discovery feature
-**`identity-invoker`**. The shipped WIT in `wit/identity.wit` is the normative text; draft
+**`identity-invoker`**. Unless the operator discloses (`identity-real`), it returns the pairwise form of
+the originator over the frame's verb owner ([ADR-0173](0173-pairwise-caller-identity.md)). The shipped WIT in `wit/identity.wit` is the normative text; draft
 §Caller Identity carries the MUST-level contract (optional feature; not ambient; granted at deploy
 time; descriptor-visible; none where not granted).
 
@@ -86,14 +85,13 @@ time; descriptor-visible; none where not granted).
 
 ### Additivity and versioning
 
-The `rest-act:plugin@0.1.0` package is frozen; the idiom is a new method on an existing interface
+The idiom for the `rest-act:plugin@0.1.0` package ([ADR-0116](0116-wit-freeze-scope.md)) is a new method on an existing interface
 plus a feature token and no world/package version change (as `identity.groups()` in
 [ADR-0027](0027-caller-identity-capability.md), and the object interface's growth in ADR-0033/0061/
 0071/0080). Already-compiled components keep linking; a component importing `invoker` fails to link
 on an older host, which is why authors probe discovery for `identity-invoker` first. The **token**
 says the server implements the method; the **grant** says this verb may read a value through it.
-The js-runner exposes `caller.invoker()`; the py-runner may lag, per the
-`get-bytes`/`set-at-if`/`query`/`path` precedent.
+The js-runner and the py-runner expose `caller.invoker()`.
 
 ### The exposure, argued on its own terms
 
@@ -110,7 +108,7 @@ The js-runner exposes `caller.invoker()`; the py-runner may lag, per the
 
 ## Alternatives considered
 
-- **Ambient exposure.** Rejected: it contradicts the draft's MUST NOT as it stood, its ambience
+- **Ambient exposure.** Rejected: it contradicts that MUST NOT, its ambience
   rationale does not transfer, it silently changes every deployed `runs_as=owner` verb, and the
   disclosure is invisible to callers. Its saving (one fewer flag and descriptor field) is small and
   is exactly what buys caller-inspectable disclosure.
@@ -128,7 +126,7 @@ The js-runner exposes `caller.invoker()`; the py-runner may lag, per the
 
 - `wit/identity.wit` gains one method; discovery gains `identity-invoker`; the descriptor gains an
   `invoker` boolean beside `runsAs`; the deploy surface gains `?invoker=1`; the js-runner gains a
-  binding; the frozen `world.wit` is untouched.
+  binding; `world.wit` is untouched.
 - No change to execute-policy evaluation, billing (ADR-0044 rule 4: cost never switches), function
   purity, or the `runs_as` mechanics. The consumer workarounds (offer/consume handshakes, a
   client-supplied approver field) become deletable.

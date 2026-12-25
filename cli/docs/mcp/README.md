@@ -206,8 +206,9 @@ credential. The bridge exchanges the grant for a token the first time a call nee
 shortly before the token expires. Each token lasts up to 15 minutes and cannot outlive the grant.
 Concurrent calls share one exchange, and the token stays in
 memory. `RESTACT_MCP_BEARER` or `RESTACT_TOKEN` set beside a grant context exits 2, so a leftover
-variable cannot replace the grant. Once the grant has expired or been revoked, every tool call is a
-tool error that names `restact grant create AGENT`, and the bridge stays up. On macOS, where the grant
+variable cannot replace the grant. A stored token under the same context name exits 2 too. Once the
+grant has expired or been revoked, every tool call is a tool error that names
+`restact grant create AGENT`, and the bridge stays up. On macOS, where the grant
 secret is in the login Keychain, a locked or unavailable Keychain is a tool error on a tool call and an
 internal error on `tools/list` and `resources/*`; the bridge stays up there too. Under
 `RESTACT_MCP_LISTEN` the context supplies the URL only and a stderr line says the grant is not

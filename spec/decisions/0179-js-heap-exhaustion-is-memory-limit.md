@@ -12,10 +12,7 @@ summary: >-
 **Status.** Accepted 2026-11-17, a coordinator design for restactd#1239, within the maintainers' standing approval
 of the scope of that issue. Reversing ADR-0171 D4 is the move D4 itself names. **Amends:** ADR-0024 (the runner's error mapping) and ADR-0171 (D4, the
 "Mapping capped exhaustion" alternative, D9's "at the maximum" bullet, and the last Residual-risk bullet).
-**Feature token:** none. **Amended 2026-12-09** (D3, D4, D5, D6, D8 and D9) by Chris Byrd's ruling of 2026-12-08 on restactd#2035,
-the re-vendor onto rquickjs 0.15, which takes upstream's uncatchable out of memory error and adds a stop after the first
-refusal; D5 and D9 again the same day by his ruling that a script-built `InternalError` ends the call as `script-error` wherever it
-is raised. **Amended 2026-12-25** (D9, the typed-array element read), approved by Christopher Byrd, 2026-12-25. **Driven by:** the draft's Resource Limits section giving a verb that exceeds its memory
+**Feature token:** none. **Driven by:** the draft's Resource Limits section giving a verb that exceeds its memory
 limit `507`, while a JavaScript verb that exhausted its heap got `422` `script-error`. **No `wit/`, x-restact schema,
 registry, draft or discovery change.**
 
@@ -92,8 +89,7 @@ not an option: the script writes it.
   `finally`, and inside every builtin that catches an error and goes on (the Promise constructor, `Promise.try` and the combinators, the
   thenable job, the async-from-sync iterator, a typed-array define, an iterator close, `using` and disposable-stack disposal,
   `import()` and an `Error.prepareStackTrace` hook; ADR-0182 patch 0104). No builtin turns an
-  uncatchable error into a value, a rejection or a `false`, so no engine path hands the script a value after one. Approved by Chris
-  Byrd, 2026-12-09, that a script-built `InternalError` ends the call as `script-error` wherever it is raised; only a heap refusal
+  uncatchable error into a value, a rejection or a `false`, so no engine path hands the script a value after one. A script-built `InternalError` ends the call as `script-error` wherever it is raised; only a heap refusal
   turns a returned value into `507`. The runner's own codes come from its trip, overflow and refusal flags, so a value shaped like an
   `InternalError` (a plain object, an `Error` with its prototype, `Reflect.construct(Error, [], InternalError)`, a Proxy around one, a
   subclass of `Error`, a primitive) stays an ordinary catchable error at every one of those sites.

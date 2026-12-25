@@ -10,27 +10,22 @@ summary: >-
 ---
 # ADR-0127 — Removing an object property (restactd #197)
 
-Amended by [ADR-0161](0161-http-shaped-verbs-in-the-reference-host.md): an HTTP verb's removals are buffered and discarded with its other writes.
-
 Accepted 2026-10-29 (proposed 2026-10-23). Driven by restactd #197, a migration need from
 a downstream embedder. Implemented. Amends [ADR-0023](0023-object-data-capability.md) and
 [ADR-0033](0033-object-capability-shape-and-set-at.md) (the `object` interface gains two functions,
 and a data-plane `PUT` member may be `null`) and [ADR-0046](0046-atomic-invocation-consistency.md)
 (the atomic write set carries removals).
 
-Amended 2026-12-22 (restactd#2327, approved by Chris Byrd, 2026-12-22): the names of the removals a call
-holds for one object are bounded (D1 step 7; D5, Size).
-
 This ADR asks for standard changes, each needing the maintainer's approval: two functions added to
 `wit/object.wit` (additive under [ADR-0116](0116-wit-freeze-scope.md) D2), two feature tokens in the
 restact-specs registry and the `featureToken` enum of `openapi/x-restact-extension.schema.json`, and
-draft text listed under "Draft and registry changes". The restact-specs PR (#31) is still a draft.
+draft text listed under "Draft and registry changes".
 
 ## Context
 
-Neither plane can delete a property. A verb's `set`/`set-at` and a data-plane `PUT` can only write a
-string, and a `PUT` member that is not a string is refused with `400`. A stale key can be tolerated
-or read around, never removed. An embedder has two live cases (#197):
+Without a removal operation, neither plane can delete a property: a verb's `set`/`set-at` and a data-plane
+`PUT` only write values. A stale key can be tolerated or read around, never removed. An embedder has two live cases
+(#197):
 
 1. Older connector records carry a legacy `secretRef` key holding the string `"null"`, which
    the embedder's strict write validator refuses. A migration cannot strip it.
@@ -84,11 +79,11 @@ A call runs these steps in order. Steps 1, 2, 3, 5 and 6 are the checks `set` an
    ([ADR-0087](0087-secrets-backend-and-mediated-mount.md) R1). Verbs stay policy-blind
    ([ADR-0062](0062-prefix-inherited-object-policy.md) R2), so no verb removes `$policy`.
    A foreign `remove-at` also refuses a `shared`-scoped property, as a foreign `set-at` does.
-   The credential's own bounds ([ADR-0092](0092-path-scoped-sub-tokens.md),
-   [ADR-0109](0109-delegated-tokens.md)) are checked here too, with that bound's own refusal. It is
-   decided from the call and the credential alone, so it is the same whether or not an object is
-   stored at the path. No bounded credential can invoke a verb today, so the host has no verb-tier
-   bounds check yet; this fixes where one goes.
+   No credential bound needs a check here. A path-scoped sub-token invokes no verb
+   ([ADR-0092](0092-path-scoped-sub-tokens.md) D4), and a read-only delegation grant admits only
+   functions ([ADR-0109](0109-delegated-tokens.md) D5), whose removals step 2 refuses. A delegated token with a write grant removes what its subject may. The call's
+   `Restact-Write-Scope` ([ADR-0187](0187-caller-set-write-scope.md)) is checked here, from the target's
+   path alone, so its refusal is the same whether or not an object is stored at the path.
 4. For an instance-scoped or undeclared name, an object is stored at the target in the invocation's
    view (committed state plus this invocation's buffered writes), else `not-found`. The target is the
    instance: `this` for `remove`, `path` for `remove-at`, never the definition object. A bound
@@ -111,10 +106,10 @@ A call runs these steps in order. Steps 1, 2, 3, 5 and 6 are the checks `set` an
    `object-too-large` here, after every check above, and records nothing.
 
 Authority is decided before `final` and before the property's presence, so neither answer depends
-on what is stored for a caller who lacks authority. The credential's bounds are decided before
-existence, like every refusal that does not depend on stored state
-([ADR-0023](0023-object-data-capability.md) A4, ADR-0109 D5, and the draft's non-reader rule), so a
-bounded caller cannot use a removal to learn whether an object outside its bounds exists.
+on what is stored for a caller who lacks authority. The write scope is decided before existence, like
+every refusal that does not depend on stored state ([ADR-0023](0023-object-data-capability.md) A4 and
+the draft's non-reader rule), so a scoped call cannot use a removal to learn whether an object outside
+its scope exists.
 
 The WIT doc comments land without the "ADR-0127, " prefix shown above, since `wit/` carries no
 ADR ids.
@@ -133,8 +128,8 @@ token.
 ### D2. The data plane: `null` in a `PUT` removes
 
 On a server advertising `put-null-removes`, a member whose value is JSON `null` in a
-`PUT /v1/<obj>` body removes that property, the meaning a JSON merge patch gives `null`
-(RFC 7396). The other members keep today's rule: a string sets the property, anything else is `400`.
+`PUT /act/<obj>` body removes that property, the meaning a JSON merge patch gives `null`
+(RFC 7396). Any other member value sets the property ([ADR-0136](0136-typed-property-values.md)).
 
 - **Authority.** The credential's bounds are decided first, from the request and the credential
   alone, as for any `PUT`. A `null` member is then authorized exactly as a write of that member: the
@@ -147,7 +142,7 @@ On a server advertising `put-null-removes`, a member whose value is JSON `null` 
   refused member refuses the whole `PUT` with nothing written.
 - **A missing property.** A `null` for a property that is not set changes nothing for that property.
   The `PUT` around it is still a write: it needs write authority, and once admitted it is recorded
-  as `PUT {}` and a same-value `PUT` are today. That is the restactd #612 rule: a write needs write
+  as `PUT {}` and a same-value `PUT` are. That is the restactd #612 rule: a write needs write
   authority even with no effective change, and a refused write records no provenance, publishes no
   change event and fires no lifecycle hook.
 - **A missing object.** A `PUT` whose members are all `null` on a path with no object creates an
@@ -155,16 +150,16 @@ On a server advertising `put-null-removes`, a member whose value is JSON `null` 
   `{}`). The creation rules, the governed-creation gate
   ([ADR-0085](0085-governed-creation-gate.md)) and the non-reader rule apply as for `PUT {}`. A
   `"$policy": null` member does not count as the creating write carrying its own `$policy`.
-- **`$owner`.** `"$owner": null` is refused with `400` `invalid-input`, as it is today. Ownership is
+- **`$owner`.** `"$owner": null` is refused with `400` `invalid-input`. Ownership is
   fixed ([ADR-0111](0111-ownership-is-fixed-admin-reown.md)).
 - **Other `$` names.** A `null` for any `$` name other than `$policy` is refused with `400`, as any
-  value for those names is today.
+  value for those names is.
 - **Secrets mount.** On a mount path, `value` and `version` keep their rules: `"value": null` is
   `400`, and `version` is never caller-written ([ADR-0087](0087-secrets-backend-and-mediated-mount.md)).
   A `null` member may not accompany `value`, as no non-string member may.
 - **Accessor verbs.** A `PUT`, `PATCH` or `POST` dispatched to an accessor verb
   ([ADR-0031](0031-object-policy-inheritance-accessors.md) §3,
-  [ADR-0037](0037-set-list-accessors.md)) passes its body to the verb as today, `null` members
+  [ADR-0037](0037-set-list-accessors.md)) passes its body to the verb unchanged, `null` members
   included. This rule governs only the host's own `PUT` merge, used when no `update` accessor
   resolves.
 
@@ -183,7 +178,7 @@ The reference host advertises both unconditionally, with no environment variable
 malicious verb removes only what its caller could set, never `$owner` or `$policy`, and a `function`
 cannot remove at all. A malicious request removes only within its own write authority, and the
 `$policy` case is gated as a rewrite (D4). An `inherit` property that falls back after a removal
-shows its ancestor's value only to a caller who may read that ancestor, as today.
+shows its ancestor's value only to a caller who may read that ancestor.
 
 A host without `object-remove` refuses a component that imports `remove` or `remove-at` at upload,
 with `403` `disallowed-import`. That is the draft's §WIT contract rule for an unsupported import,
@@ -195,7 +190,7 @@ Draft §Conformance and Feature Discovery has a host that cannot meet a declared
 to deploy or invoke the verb, and it SHOULD answer `501` `unsupported-feature`. That rule is unchanged here; the reference host
 does not read `requiresFeatures` today. Clients and the SDK gate on the token.
 
-A host without `put-null-removes` answers a `null` member with `400`, as today. The draft should
+A host without `put-null-removes` answers a `null` member with `400`. The draft should
 also forbid storing a `null` member as a value on any server, since coercing `null` to a string is
 how a key like `secretRef: "null"` comes to exist.
 
@@ -256,7 +251,7 @@ A deliberate widening stays possible with an explicit `$policy` rewrite.
 A removal joins the invocation's write set like a `set` of the same name.
 
 - **Bound `remove`** is buffered as a tombstone for the name: the overlay drops the value, and the
-  commit removes the name from the freshly read object. Today's commit merge only copies buffered
+  commit removes the name from the freshly read object. The commit merge copies buffered
   values in (`persist_object_data`), so it needs the tombstone to remove anything. A `set` after a
   `remove` of the same name replaces the tombstone, and a `remove` after a `set` replaces the value;
   the last call wins.
@@ -266,6 +261,8 @@ A removal joins the invocation's write set like a `set` of the same name.
   a warning, and the other names commit. A foreign `remove-at` commits synchronously at the call,
   under the same lock `set-at` takes (and the cross-node lock of
   [ADR-0072](0072-cross-process-write-coordination.md) on PostgreSQL), and survives a later trap.
+- **HTTP verbs.** An HTTP verb's removals are buffered and discarded with its other writes
+  ([ADR-0161](0161-http-shaped-verbs-in-the-reference-host.md)).
 - **`atomic-invocation`.** `remove` and `remove-at` are allowed (unlike `set-at-if`). A foreign
   removal is buffered in the per-path foreign buffer and counts toward its 32-path cap. The whole
   write set commits on return or is discarded on a trap, and a removal refused at commit discards
@@ -313,7 +310,7 @@ An effective removal is a change.
 - It never deletes the object, even when it removes the last data member. `$owner` and provenance
   remain, so a `GET` still answers `200` with whatever members the caller may read. `DELETE` is the
   way to delete an object.
-- An object left with no member a caller may read is listed only to its owner. The `GET /v1`
+- An object left with no member a caller may read is listed only to its owner. The `GET /act`
   listing, `query` pages and `shape` children already apply that rule to an object with no readable
   property (`query_objects_capped` and `shape` in `host/src/wasm_exec/data.rs`), so a removal that
   empties an object drops it from every other caller's listing.
@@ -365,13 +362,13 @@ tokens (a standard change), then `python3 openapi/scripts/validate.py`.
 - **No data-plane form; removal only through a verb.** Rejected: one #197 case is a plain data
   migration, and forcing a verb deploy to delete a key adds a deploy right and a code path to a
   one-line change.
-- **A separate `DELETE /v1/<obj>/<property>` route.** Rejected: it adds a URL form the protocol does
+- **A separate `DELETE /act/<obj>/<property>` route.** Rejected: it adds a URL form the protocol does
   not have, collides with the path tree (a property name would read as a child object), and gives no
   way to remove and set in one write. `null` in a merge is the established JSON meaning.
 - **Removing an absent property is an error.** Rejected: every migration would need a read first,
   and a retried removal would fail after the first one succeeded.
 - **A `PUT` whose removals all hit absent properties records nothing.** Rejected for the data plane:
-  `PUT {}` and a same-value `PUT` are recorded today, and a `PUT` that sometimes stamps and
+  `PUT {}` and a same-value `PUT` are recorded, and a `PUT` that sometimes stamps and
   sometimes does not, depending on stored state, is harder to reason about. The verb tier differs
   because its commit is already per name and already drops names.
 - **Include `remove-at-if` now.** Rejected for now (D1): no consumer, and it inherits `set-at-if`'s
@@ -397,7 +394,7 @@ tokens (a standard change), then `python3 openapi/scripts/validate.py`.
 
 ## Channel reach
 
-- **HTTP API:** D2 on `PUT /v1/<obj>`, and D1 through any deployed verb.
+- **HTTP API:** D2 on `PUT /act/<obj>`, and D1 through any deployed verb.
 - **restact-mcp bridge:** `put_object` passes `value` through unchanged (`cli/src/mcp/tools.rs:1170`),
   so `null` reaches the host; its description (`:1086`, "String-valued properties") gains the rule,
   and `cli/src/mcp/guide/authoring-js.md` and `authoring-core.md` list the new methods.

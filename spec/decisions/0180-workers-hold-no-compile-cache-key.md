@@ -39,7 +39,7 @@ the cache root, nor the compile-child hand-off (`WireCompile`). The server alone
 - **Shape.** A bad sha, or an `fp` that differs from the server's, is answered `ok:false` (`internal`), and the server logs one line
   naming both fingerprints. `ok:false` is for protocol faults only. The cap of 256 queries per exchange applies; the 257th
   ends the exchange as a violation.
-- **Time left.** *Amended 2026-12-23, accepted by Christopher Byrd (restactd#1716):* `left_ms` is an unsigned integer of
+- **Time left.** `left_ms` is an unsigned integer of
   milliseconds; the largest value means the tree has no deadline. A missing or malformed value is a protocol fault, as a bad
   sha is. The server waits and compiles by the earlier of this and its own deadline (ADR-0164 D4), so the value can only
   shorten the wait.
@@ -53,7 +53,7 @@ the cache root, nor the compile-child hand-off (`WireCompile`). The server alone
 - **Outcomes (R3).** A compile that produces no component answers `ok:true` with `{outcome: "failed", class, detail, retry_after}` and
   no entry; a blob the store no longer has answers `{outcome: "missing"}`. The worker maps each to the `InvokeError` the in-process
   path gives, so the status, code and `Retry-After` match across backends. `detail` is written by the server and names no principal.
-  - **`charge` (Christopher Byrd, 2026-11-18).** A failed answer adds `charge: true` when the refusal is for the compiled form's
+  - **`charge`.** A failed answer adds `charge: true` when the refusal is for the compiled form's
     charge (ADR-0168), not a compile limit. The class alone cannot tell them apart, and the worker maps a charge refusal to the
     in-process `trap` and a limit refusal to `internal`. The member mirrors `LazyFailure.charge`; a further flag of this kind is
     added to `LazyFailure` in both modes, not to the wire alone.
@@ -68,7 +68,8 @@ opens an entry under it, so a forged K_b entry feeds only the process that forge
 **D4. Frames on stdin and stdout.** The server writes one `Request` frame and keeps stdin open. The worker reads one `Request` frame in
 place of reading stdin to the end, with a size bound both sides compute; a larger frame exits the worker non-zero before
 confinement. It sends queries only after the Landlock domain and the seccomp filter apply, one outstanding at a time, and ends with
-one `Reply` frame. Any other frame type, a wrong id, EOF or an oversize header exits the worker, and the request answers `internal` (EOF waits for the worker to exit and answers a timeout at the deadline).
+one `Reply` frame, besides the `commit`, `forfeit` and `mark` frames ([below](#the-commit-frame-adr-0185)). Any other frame
+type, a wrong id, EOF or an oversize header exits the worker, and the request answers `internal` (EOF waits for the worker to exit and answers a timeout at the deadline).
 The server serves the exchange on the request's thread with a deadline of the spawn time plus the worker timeout; a complete reply
 read before the deadline counts. Descriptors 0 and 1 stay the pipes, so a worker still holds only the three standard descriptors.
 Stdout carries only frames: a stray write fails the request at its first byte instead of corrupting a JSON reply.
@@ -93,7 +94,7 @@ two, with no setting, so a JavaScript or Python request makes the server do no p
 
 The cache root and any granted path may not overlap (one lies beneath the other): a root beneath a grant, or a grant (the store, a TLS or password file) inside the root, is `SecretUnderGrant`, and boot refuses in `required` and `best-effort` (R5), naming the
 variable. The check is skipped under `RESTACT_WORKER_CONFINEMENT=off`. The default root sits outside the data directory, so only a `RESTACT_COMPILE_CACHE_DIR` that holds or lies inside a grant is
-affected. No rule carries execute, so no program file can be run by path. Landlock does not path-check a memfd, so `memfd_create` with `execveat(AT_EMPTY_PATH)`, or `execve` of `/proc/self/fd/N`, would run code under the domain alone. The seccomp filter refuses exec, new processes and ptrace (ADR-0177 D6, amended 2026-12-24, restactd#1720), so a confined worker
+affected. No rule carries execute, so no program file can be run by path. Landlock does not path-check a memfd, so `memfd_create` with `execveat(AT_EMPTY_PATH)`, or `execve` of `/proc/self/fd/N`, would run code under the domain alone. The seccomp filter refuses exec, new processes and ptrace (ADR-0177 D6), so a confined worker
 runs no second program.
 
 `/proc/self` stays granted in release builds so the shipped plan is the tested plan; only the debug-build probe reads it after the apply. The residual is `/proc/self/net`, documented in `docs/project/limits.md`.
@@ -127,7 +128,7 @@ so the server always holds K.
 ## Consequences
 
 - An escaped worker holds no key that opens or seals the on-disk cache and cannot write the cache directory, in `required` and in
-  `best-effort` on a Landlock kernel. It can forge frames, which ends its own exchange (a forged `forfeit` only raises its own call's charge; see the 2026-12-08 amendment), and ask the server to compile any blob it can
+  `best-effort` on a Landlock kernel. It can forge frames, which ends its own exchange (a forged `forfeit` only raises its own call's charge; see [the `forfeit` frame](#the-forfeit-frame)), and ask the server to compile any blob it can
   write into the store. That compile is correct for exactly those bytes, keyed by their digest, and charged to the request's
   principal, so it is a deploy of those bytes into the cache. The store rewrite ADR-0177 records as residual dominates it.
 - Every worker load copies an entry over a pipe, about 17 MB for a compiled runner. Without the memo that is two HMAC-SHA256 passes in
@@ -167,16 +168,16 @@ client, the `restact mcp` bridge, the SDK and the plugins see no change. The one
   worker's loaded-component census is read from the entry it was sent.
 - `host/src/frames.rs`, `host/cwasm/src/lib.rs`, `host/src/process_exec.rs`, `host/src/confine.rs`.
 
-## Amendment 2026-11-24 (ADR-0185)
+## The `commit` frame (ADR-0185)
 
-[ADR-0185](0185-commit-grant-before-a-worker-batch.md) adds one worker-to-parent frame type, `commit` (byte 4, empty payload), sent by host code before an atomic batch write. The parent answers it with a one-byte `answer`. D4's "any other frame type exits the worker" and the forged-frame consequences above read with that type accepted; every other type still ends the worker, and a forged `commit` can move the kill deadline at most 10 s past the original.
+[ADR-0185](0185-commit-grant-before-a-worker-batch.md) adds one worker-to-parent frame type, `commit` (byte 4, empty payload), sent by host code before an atomic batch write. The parent answers it with a one-byte `answer`. A forged `commit` can move the kill deadline at most 10 s past the original.
 
-## Amendment 2026-12-08 (killed-worker charge)
+## The `forfeit` frame
 
-One more worker-to-parent frame type, `forfeit` (byte 5, a payload of exactly eight bytes: a big-endian `u64` of fuel). A worker sends one for each trapped frame with a non-zero forfeit in the request's own call tree, carrying the forfeit that frame was charged (ADR-0022 item 12); a lifecycle hook's tree is billed to its registrant and sends none. The parent tallies the figures as the frames-reader thread reads them, saturating, and answers nothing. A reply's own `consumed_fuel` already includes the forfeits, so the tally is read only when the parent kills the worker: the call is then charged the root verb's fuel limit plus the tally of the figures read before the kill, and the worker's figure can only raise the bill. A `forfeit` payload of any other length ends the exchange like any malformed frame, so D4's "any other frame type exits the worker" and the forged-frame consequences read with this type accepted too: a forged forfeit can raise its own call's charge, never another's.
+One more worker-to-parent frame type, `forfeit` (byte 5, a payload of exactly eight bytes: a big-endian `u64` of fuel). A worker sends one for each trapped frame with a non-zero forfeit in the request's own call tree, carrying the forfeit that frame was charged (ADR-0022 item 12); a lifecycle hook's tree is billed to its registrant and sends none. The parent tallies the figures as the frames-reader thread reads them, saturating, and answers nothing. A reply's own `consumed_fuel` already includes the forfeits, so the tally is read only when the parent kills the worker: the call is then charged the root verb's fuel limit plus the tally of the figures read before the kill, and the worker's figure can only raise the bill. A `forfeit` payload of any other length ends the exchange like any malformed frame. A forged forfeit can raise its own call's charge, never another's.
 
 No count is kept, since a legal tree may trap many frames, and the sum saturates. What bounds a flood is time: the reader tallies while the exchange runs, which the deadline bounds, and keeps tallying for 250 ms after `serve_exchange` returns, while the kill lands. Nothing waits for it, so the charge holds the figures read before the kill. A 64 KiB pipe holds about 5,000 13-byte frames, which the reader clears in milliseconds, so 250 ms covers what a killed worker wrote last. Then the reader stops, even if a process that escaped the worker still holds the pipe, so a flood costs the parent parse time for the exchange plus that window and no core past it.
 
-## Amendment 2026-12-24 (marks of a lost worker)
+## Marks of a lost worker
 
 A worker names each object in a one-way `mark` frame before it stores a `pending` mark on it; the parent keeps at most `MAX_PENDING_MARKS` of them and sends no answer.

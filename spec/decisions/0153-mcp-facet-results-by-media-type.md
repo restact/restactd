@@ -9,17 +9,16 @@ summary: >-
 ---
 # ADR-0153 — /mcp facet results follow the declared media type
 
-Amended by [ADR-0161](0161-http-shaped-verbs-in-the-reference-host.md): an HTTP verb's facet result carries `_meta["restact/http-response"]`.
-
-**Status.** Proposed 2026-11-05; accepted 2026-12-24 with the amendment below. **Origin.** restactd#1142, from the
+**Status.** Proposed 2026-11-05; accepted 2026-12-24. **Origin.** restactd#1142, from the
 review of #1098. **Feature token:** none. The "Parity" paragraph of `draft-byrd-restact-mcp-00` carries the normative text.
 
 ## Context
 
 The Parity paragraph of the MCP facet draft (`draft-byrd-restact-mcp-00`) returns JSON content as structured content "and all other content as
-text", and says a server "MUST NOT rewrite a verb's output". The facet used to decide by parsing the body
-and decoded every body with `from_utf8_lossy`. A binary body (a `$blob` object, image output) lost its
-invalid bytes to U+FFFD, and a `text/plain` body of `42` became `structuredContent: 42` on 2026-07-28.
+text", and says a server "MUST NOT rewrite a verb's output". Deciding by parsing the body
+and decoding every body with `from_utf8_lossy` would rewrite it: a binary body (a `$blob` object, image output)
+loses its invalid bytes to U+FFFD, and a `text/plain` body of `42` becomes `structuredContent: 42` under the
+2026-07-28 revision.
 
 A plain wasm verb with no `produces` declaration is served as `application/octet-stream`. That type is the host's
 fallback and not the verb's word, so the facet has to tell it from a declared one: otherwise a text result becomes a blob.
@@ -45,8 +44,24 @@ A script verb with no `produces` declares `application/json` by default (ADR-019
    (restactd#1028). A native verb that returns JSON on both backends declares `produces`.
 3. **Resource URI.** A blob resource's `uri` is the URL of the equivalent HTTP request,
    `http://<Host><path>`, with the path percent-encoded (controls, space, `"#%<>?`, backtick, `{}` and
-   non-ASCII; `/` and `:` kept).
+   non-ASCII; `/` and `:` kept). Behind a proxy that terminates TLS or renames the host, a client that follows that
+   uri reaches a name or scheme it cannot use, so `RESTACT_PUBLIC_ORIGIN` names the origin instead: set, the uri
+   is that value, then the same percent-encoded path; unset, the `http://<Host>` form stays.
+   - The value is a scheme and an authority only: `http` or `https`, and equal to its own canonical origin, so
+     upper case, a default port, userinfo, a path, a query, a fragment, a trailing `/`, port `0`, a port above
+     65535, a non-canonical IPv6 literal, the literal `null`, an internal space, a `*` and an empty label are
+     refused. A host name may end in one dot, and surrounding whitespace is refused, not trimmed. This is
+     restact-js's `publicOrigin` rule, so a host and its JavaScript front agree. A malformed value refuses boot
+     (exit 1) naming the variable.
+   - It comes from configuration only. `Forwarded` and `X-Forwarded-*` stay ignored, so no request field steers
+     a uri.
+   - It is a label. It is not checked against `RESTACT_ALLOWED_HOSTS`, adds no name to it, and is not
+     same-origin for the cross-origin check, so a browser page on it still needs `RESTACT_CORS_ALLOW_ORIGIN`.
+   - The parent resolves it at boot; the facet runs in the parent, so a worker never reads it and both executor
+     backends write the same uri.
 4. Failure bodies are unchanged: a JSON object is a structured tool error, anything else is text.
+5. An HTTP verb's facet result carries `_meta["restact/http-response"]`
+   ([ADR-0161](0161-http-shaped-verbs-in-the-reference-host.md)).
 
 ## Consequences
 
@@ -55,28 +70,7 @@ A script verb with no `produces` declares `application/json` by default (ADR-019
 - The `restact mcp` bridge applies this rule over HTTP (restactd#1171, `cli/docs/mcp/DESIGN.md` D31). HTTP carries no
   declared-type marker, so it treats an absent type and `application/octet-stream` alike: neither is JSON.
 
-## Amendment 2026-12-15: the origin of a resource uri (restactd#1863, approved by Nathan Byrd)
-
-Item 3's `http://<Host>` is wrong behind a proxy that terminates TLS or renames the host: a client that follows the
-uri reaches a name or scheme it cannot use. `RESTACT_PUBLIC_ORIGIN` names the origin instead. Set, the uri is that
-value, then the same percent-encoded path; unset, the form in item 3 stays and a host that never sets it is unchanged.
-
-- The value is a scheme and an authority only: `http` or `https`, and equal to its own canonical origin, so upper case,
-  a default port, userinfo, a path, a query, a fragment, a trailing `/`, port `0`, a port above 65535, a non-canonical
-  IPv6 literal, the literal `null`, an internal space, a `*` and an empty label are refused. A host name may end in one
-  dot, and surrounding whitespace is refused, not trimmed. This is restact-js's `publicOrigin` rule, so a host and its
-  JavaScript front agree. A malformed value refuses boot (exit 1) naming the variable.
-- It comes from configuration only. `Forwarded` and `X-Forwarded-*` stay ignored, so no request field steers a uri.
-- It is a label. It is not checked against `RESTACT_ALLOWED_HOSTS`, adds no name to it, and is not same-origin for the
-  cross-origin check, so a browser page on it still needs `RESTACT_CORS_ALLOW_ORIGIN`.
-- The parent resolves it at boot; the facet runs in the parent, so a worker never reads it and both executor backends
-  write the same uri.
-
-## Amendment 2026-12-24: a body with no declared type is not JSON (restactd#2472)
-
-Ruled by Nathan Byrd on 2026-12-24 (restact/restact#375, option A). Decision 2 used to classify an undeclared body by its
-content, so a result that parsed as JSON became structured content. The title, summary, context, decisions 1 and 2 and the
-consequences are rewritten above.
+## Why an undeclared body is not JSON (restactd#2472, restact/restact#375)
 
 **Why.** A check that an embedding application registers (restactd#2373, `USAGE-CONSTRAINTS.md` in restact/restact) judges
 the result before it is delivered. It reads an undeclared body as written. An uploader who writes a banned word with JSON

@@ -8673,8 +8673,9 @@ impl WasmtimeExecutor {
     /// mint a second mutex for the same key and break write serialization).
     pub fn reset(&self) -> std::result::Result<(), InvokeError> {
         // No reconcile may read the store between the registry clear and the wipe: it would
-        // re-add the verbs the wipe is about to remove. (`refresh_held` takes no reconcile lock
-        // and can, on PostgreSQL only; the next resync heals it.)
+        // re-add the verbs the wipe is about to remove. (`refresh_held` takes no reconcile lock; every
+        // caller holds a wasm permit or a reset gate share, both held by the reset here, except the
+        // seeder, which runs at boot or inside the reset's own reseed.)
         let (reconcile, floor) = self.ctx.registry.begin_reconcile();
         // Reads that judge stored objects are refused until registry and store match again (ADR-0047).
         let rebuild = self.ctx.registry.rebuild(&reconcile);

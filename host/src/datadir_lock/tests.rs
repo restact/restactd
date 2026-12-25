@@ -2,6 +2,7 @@
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::ok_expect)]
 
 use super::{acquire_offline, acquire_server, FlockProbe, LockProbe, ServerLock};
+use crate::tests::kill_on_drop::SpawnOwned as _;
 use std::fs::File;
 use std::io;
 use std::os::unix::fs::MetadataExt;
@@ -130,15 +131,14 @@ fn a_dropped_lock_frees_the_directory_while_a_child_holds_a_copy() {
         panic!("the server takes the lock");
     };
     // A stdio descriptor survives exec, so the child keeps its copy for the whole test.
-    let mut child = std::process::Command::new("sleep")
+    let child = std::process::Command::new("sleep")
         .arg("60")
         .stdin(std::process::Stdio::from(first.file.try_clone().unwrap()))
-        .spawn()
+        .spawn_owned()
         .expect("spawn sleep");
     drop(first);
     let free = acquire_offline(d.path(), "restore", &FlockProbe).is_ok();
-    let _ = child.kill();
-    let _ = child.wait();
+    drop(child);
     assert!(free, "the dropped lock left the directory held by the child's copy");
 }
 

@@ -884,6 +884,7 @@ pub(crate) async fn serve(
         checkpoint_dir,
         checkpoint_seq: AtomicU64::new(0),
         admin_lock: crate::app_state::AdminLock::default(),
+        reset_gate: Default::default(),
         openapi_base,
         // M5: bound concurrent SSE subscriptions (default 256; 0 → unbounded).
         sse_limiter: Arc::new(tokio::sync::Semaphore::new(match env_u64("RESTACT_MAX_SSE_STREAMS", 256) as usize {
@@ -1297,7 +1298,7 @@ fn install_compile_ceiling(
     wexec: &mut WasmtimeExecutor,
     child_exe: Option<std::path::PathBuf>,
 ) -> Result<Arc<std::sync::atomic::AtomicBool>, BootError> {
-    use crate::compile_child::{probe, ChildConfig, CompileMode, ProbeMode};
+    use crate::compile_child::{probe, CompileMode, ProbeMode};
     const TARGET: &str = telemetry::facade::TARGET_BOOT;
     let limits = match wasm_exec::CompileLimits::parse(|k| std::env::var(k).ok()) {
         Ok(l) => l,
@@ -1316,7 +1317,14 @@ fn install_compile_ceiling(
                 return Err(BootError::refused(text));
             }
         },
-        None => ChildConfig::current_exe(),
+        None => match boot::running_exe() {
+            Ok(p) => p,
+            Err(e) => {
+                let text = format!("cannot find this binary to run the compile child: {e}");
+                tracing::error!(target: TARGET, "fatal: {text}");
+                return Err(BootError::refused(text));
+            }
+        },
     };
     let (loose, tight) = boot::bend_probes(probe(&exe, ProbeMode::Loose), probe(&exe, ProbeMode::Tight));
     let report = loose.clone().ok();

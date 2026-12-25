@@ -8,9 +8,11 @@ summary: >-
 ---
 # ADR-0191 — The discovery ownership marker (restact#222)
 
-Amended by [ADR-0196](0196-lent-authority-runs-only-owner-written-code.md): each code write also records whether its credential had full authority.
+Each code write also records whether its credential had full authority
+([ADR-0196](0196-lent-authority-runs-only-owner-written-code.md)).
 
-Amended by [ADR-0215](0215-saving-code-over-an-inherited-verb.md): a code write that creates a definition over an inherited verb sets its code, declaration and property writers to the caller (D7).
+A code write that creates a definition over an inherited verb sets its code, declaration and property writers to the
+caller (D7; [ADR-0215](0215-saving-code-over-an-inherited-verb.md)).
 
 **Status.** Accepted 2026-12-01, approved by Christopher Byrd (maintainer), including the Standard text (a paragraph in the
 core draft's "Discovery" section, a Security Considerations bullet, a feature-token registry row and the x-restact
@@ -115,7 +117,7 @@ a delegated write, every store and a restart, a record with the fields stripped,
 whose record names a writer. Conformance cell `OPT/VERB-OWNED-04` and the `ownw` leg of `scripts/auth-test.sh` cover it
 black-box.
 
-### D7 — Only the owner's own code and declarations read true (approved by Christopher Byrd, 2026-12-02)
+### D7 — Only the owner's own code and declarations read true
 
 **Residual it closes.** Under D1 alone the bit said "the caller owns this definition", yet a write-grantee (a principal the
 owner gave `write`) can replace the code, or the declarations that govern an invocation, of a verb the owner owns. The
@@ -128,7 +130,7 @@ on Mem, Fs and PostgreSQL (the record is one `jsonb` value there, so no column o
 - `code_written_by`: refreshed by every code write, whether or not the bytes change: a deployment, `PUT :verb/code`, a
   rollback (the principal that requests it, whoever deployed the version it restores). `deployed_by` cannot serve, since
   it changes only when the effective hash triple does; it keeps its history role.
-- `declarations_written_by`: refreshed by every deployment through `POST /v1/modules`, description and schemas included.
+- `declarations_written_by`: refreshed by every deployment through `POST /act/modules`, description and schemas included.
   A code-only write, a policy write, a props write and a reown leave it.
 - `props_written_by`: refreshed by every `PUT :verb/props`, whether or not it changes anything.
 - The creating deployment sets all three to its principal; a code or policy write that finds no record sets none. A

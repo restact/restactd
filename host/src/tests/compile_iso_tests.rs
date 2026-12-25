@@ -34,6 +34,7 @@ use crate::executors::Executor;
 use crate::process_exec::ProcessExecutor;
 use crate::store::FsStore;
 use crate::tests::compile_deploy_tests::{call, park, read_lines, script, wat_unique, Reply, PARK_LOOKS};
+use crate::tests::kill_on_drop::SpawnOwned as _;
 use crate::tests::tree_deadline_tests::chain_component;
 use crate::wasm_exec::{DeployOptions, Limits, VerbKind, WasmtimeExecutor};
 
@@ -606,16 +607,6 @@ fn a_slot_file_held_from_outside_blocks_the_parents_compile_and_a_compile_holds_
     assert_eq!(h.spawned(), 2);
 }
 
-/// Kills and reaps its child on drop, so a failed assertion never leaves it running.
-struct Reaped(std::process::Child);
-
-impl Drop for Reaped {
-    fn drop(&mut self) {
-        self.0.kill().ok();
-        self.0.wait().ok();
-    }
-}
-
 fn a_slot_probe_leaves_the_slot_free_while_a_forked_child_holds_its_descriptor() {
     // A child that inherited the probe's descriptor (another test forking at that moment) must not keep the probe's lock.
     let dir = tempfile::tempdir().unwrap();
@@ -623,9 +614,11 @@ fn a_slot_probe_leaves_the_slot_free_while_a_forked_child_holds_its_descriptor()
     File::create(&slot).unwrap();
     let probe = File::open(&slot).unwrap();
     // The child's stdin is a duplicate of the probe's open file description, so it holds the descriptor like a fork would.
-    let _child = Reaped(
-        std::process::Command::new("sleep").arg("30").stdin(probe.try_clone().unwrap()).spawn().expect("spawn sleep"),
-    );
+    let _child = std::process::Command::new("sleep")
+        .arg("30")
+        .stdin(probe.try_clone().unwrap())
+        .spawn_owned()
+        .expect("spawn sleep");
 
     assert!(!probe_locked(&probe, &slot), "the slot is free when probed");
     drop(probe);
@@ -794,14 +787,13 @@ fn sixty_four_simultaneous_claims_get_sixty_four_distinct_numbers() {
     let tmp = tempfile::tempdir().unwrap();
     let d = tmp.path().join("claims");
     std::fs::create_dir(&d).unwrap();
-    // `timeout` bounds each claim, so a child left behind by a panic, or a claim spinning on a vanished directory, ends.
     let children: Vec<_> = (0..64)
         .map(|_| {
             std::process::Command::new("env")
                 .args(["-i".to_string(), format!("d={}", d.display()), "PATH=/usr/bin:/bin".to_string()])
-                .args(["timeout", "60", "/bin/sh", "-c", &format!("n=1; {CLAIM}; echo $n")])
+                .args(["/bin/sh", "-c", &format!("n=1; {CLAIM}; echo $n")])
                 .stdout(std::process::Stdio::piped())
-                .spawn()
+                .spawn_owned()
                 .unwrap()
         })
         .collect();
@@ -832,7 +824,7 @@ pub(crate) fn exit_of(script: &Path, within: Duration, started: impl FnOnce()) -
         .arg(script)
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
-        .spawn()
+        .spawn_owned()
         .expect("spawn the stub");
     started();
     let end = Instant::now() + within;

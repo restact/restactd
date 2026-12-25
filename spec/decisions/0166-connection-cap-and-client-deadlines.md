@@ -11,18 +11,17 @@ summary: >-
 **Status.** Accepted 2026-11-12. Chris Byrd accepted the design with these rulings: the 75 s header
 deadline, the reset at accept, the automatic open-file raise, the send-stall deadline, the probe listener
 on `RESTACT_PROBE_BIND`, and a clamp with a loud warning when the open-file limit is short. The three
-variable names, the 128 KiB head limit and keeping the 1024 cap were settled in the pre-release review of
-2026-11-11, under the authority the maintainers delegated to the release coordinator (Chris Byrd,
-2026-11-04). **Amends:** none; ADR-0165's residual on per-connection buffers gains a pointer here.
+variable names, the 128 KiB head limit and keeping the 1024 cap were settled in the pre-release review. **Amends:**
+none; ADR-0165's residual on per-connection buffers gains a pointer here.
 **Feature token:** none; this is host capacity, like `RESTACT_MAX_INFLIGHT`. **Driven by:**
 restactd#1388, a pre-release finding that nothing bounded open connections, slow request heads, idle
 keep-alive time or clients that stop reading. **Depends on:** ADR-0165 (its boot parsers are reused).
 **No draft, `wit/`, x-restact schema, registry or discovery change.**
 
-**Amended 2026-12-08 (restactd#1415):** a per-source share of the cap is now available, off by default (decision 12).
+A per-source share of the cap is available, off by default (decision 12, restactd#1415).
 
-**Amended 2026-11-12 by [ADR-0169](0169-response-byte-budget.md):** the slow-reader residual below is now bounded in bytes by
-the response budget, and the accept loop sets `SO_SNDBUF` on every accepted socket.
+[ADR-0169](0169-response-byte-budget.md): the slow-reader residual below is bounded in bytes by the response budget, and
+the accept loop sets `SO_SNDBUF` on every accepted socket.
 
 ## Context
 
@@ -172,7 +171,7 @@ hook to take a permit per connection.
     backends behave the same, and no store is touched. This is host capacity like
     `RESTACT_MAX_INFLIGHT`, so there is no feature token and no conformance check.
 
-12. **A per-source share, `RESTACT_MAX_CONNECTIONS_PER_SOURCE` (amended 2026-12-08).** Off by default;
+12. **A per-source share, `RESTACT_MAX_CONNECTIONS_PER_SOURCE` .** Off by default;
     unset, `off` or `0` is off, a whole number from 1 turns it on, and any other value, or one above
     `RESTACT_MAX_CONNECTIONS` when that cap is on, refuses to start naming the variable. A source is the
     peer's IPv4 address, an IPv4-mapped IPv6 address counted as that IPv4 address, or any other IPv6
@@ -272,16 +271,15 @@ Consumer ADR-0052.
   that a deploy whose query passes 64 KiB is refused, that a proxy in front may refuse earlier, and
   that large function input goes in the body.
 - **`restact` CLI and the `restact mcp` bridge.** No change in what they send; they already send
-  function input in the body. Their shared HTTP client now keeps idle pooled connections 50 s (the
-  library default was 90 s), below the host's 75 s idle close and an AWS ALB's 60 s, so a reused
-  connection is never one the other side is closing. A reset at connect surfaces as a transport
-  error, as a refused connection does today. A bare `414` and a bare `431` each get a one-line
-  explanation that is true whichever hop answered, since the client cannot tell restactd's bare
-  status from a proxy's: the request target (on a deploy, the query with the schemas, description
-  and `calls`) or the request line and headers are longer than the server or a proxy in front of
-  it accepts, with restactd's figures (64 KiB; 128 KiB and 100 header fields) as one data point.
-  A pre-check that refuses an oversized deploy before sending is restactd#1409's, not this
-  decision's; the two stay distinct messages.
+  function input in the body. Their shared HTTP client keeps idle pooled connections 50 s (the library
+  default is 90 s), below the host's 75 s idle close and an AWS ALB's 60 s, so a reused connection is
+  never one the other side is closing. A reset at connect surfaces as a transport error, as a refused
+  connection does today. A bare `414` and a bare `431` each get a one-line explanation that is true
+  whichever hop answered, since the client cannot tell restactd's bare status from a proxy's: the
+  request target (on a deploy, the query with the schemas, description and `calls`) or the request line
+  and headers are longer than the server or a proxy in front of it accepts, with restactd's figures (64
+  KiB; 128 KiB and 100 header fields) as one data point. A pre-check that refuses an oversized deploy
+  before sending is restactd#1409's, not this decision's; the two stay distinct messages.
 - **`/mcp` facet.** Stateless JSON requests on counted connections; no long-lived stream.
 - **`plugins/` skills.** Configuration and error cheat-sheet rows only; no script changes.
 - **Embedders.** `restactd::run` serves through the same loops, with the same variables and defaults.

@@ -7,19 +7,18 @@ summary: >-
 ---
 # ADR-0187 — A caller-set write scope for one invocation (feature `invocation-write-scope`)
 
-Amended by [ADR-0211](0211-mcp-facet-six-tools.md): at `/mcp` the field is read on a call of `call_function` or `call_action`, which replace `invoke_verb` (amended 2026-12-21).
+At `/mcp` the field is read on a call of `call_function` or `call_action` ([ADR-0211](0211-mcp-facet-six-tools.md)).
 
-**Status.** Accepted 2026-11-29 by Nathan Byrd (maintainer), who also chose R1 to R6; see "Rulings". Amended
-2026-11-29 to match the normative text (restact/restact#227): D1, D2, D4a, D9 and R1. Implemented
-in restactd#1847 (see "Decided in the implementation"); the registry row flip is pending · **Feature token:**
+**Status.** Accepted 2026-11-29 by Nathan Byrd (maintainer), who also chose R1 to R6; see "Rulings". Implemented in
+restactd#1847 (see "Decided in the implementation") · **Feature token:**
 `invocation-write-scope` (new) · **Relates to:** ADR-0008, ADR-0033, ADR-0044, ADR-0084, ADR-0092, ADR-0109,
 ADR-0118, restactd#312, restactd#390. No `wit/` change.
 
 ## Context
 
 A verb runs as its caller (ADR-0008). A `set-at` is authorized as a data-plane write by that caller would be
-(ADR-0033), so a verb is never a confused deputy: it cannot write where its caller could not. A two-user check on
-2026-11-29 against `main` (5241d9bbc) confirmed it. User B deployed `examples/obj-probe-sdk` as a public action and
+(ADR-0033), so a verb is never a confused deputy: it cannot write where its caller could not. A two-user check confirmed
+it. User B deployed `examples/obj-probe-sdk` as a public action and
 user A invoked it with a path of A's choosing:
 
 | Target | A's own authority | Through B's verb |
@@ -51,9 +50,9 @@ on the MCP facet or the bridge holds a full bearer and reads verb descriptions o
 
 **Why a scope has not been built before.** ADR-0092 first gated sub-tokens at the top-level handler. That leaked
 through every path the handler does not see: guest bindings, composed frames, `runs_as=owner` frames. It was
-fixed by taking verbs away from sub-tokens. `sub_scope` is not read anywhere in `wasm_exec.rs` today. ADR-0109 D4
-recorded the second lesson: a bound stored on `Principal` is dropped silently when a switch or a hook builds a
-fresh principal, so the delegation record rides on the frame instead.
+fixed by taking verbs away from sub-tokens. The guest bindings and composed frames in `wasm_exec.rs` do not read
+`sub_scope`. ADR-0109 D4 recorded the second lesson: a bound stored on `Principal` is dropped silently when a switch or
+a hook builds a fresh principal, so the delegation record rides on the frame instead.
 
 ## Decisions
 
@@ -70,7 +69,8 @@ fresh principal, so the delegation record rides on the frame instead.
   way). On any other route, a verb-property route included, the header is refused `400` rather than ignored, so a
   client never believes a request was scoped when the route has no rule for it. An advertised extension may name
   further requests of its own that read the field, and the rule then applies to them unchanged. The MCP facet
-  does so for a `tools/call` of `invoke_verb` (R6), and refuses the field on a call of any other tool with a tool
+  does so for a `tools/call` of `call_function` or `call_action` (R6), and refuses the field on a call of any other tool
+  with a tool
   error carrying a `400` `invalid-input` problem.
 - **D3. What it bounds.** Every write made with the scoping caller's authority, whichever frame makes it:
   `set`, `set-at`, `set-at-if`, `remove`, `remove-at`, `set-bytes`, `set-bytes-at`, `set-subject` and
@@ -115,7 +115,7 @@ fresh principal, so the delegation record rides on the frame instead.
 
 - **R1. Syntax.** A Structured Fields list of strings (RFC 9651) is the candidate. The alternative is a
   comma-separated list of percent-encoded paths, as a URL carries them. Also the bound on members (candidate: 16).
-  **Chosen 2026-11-29 (Nathan Byrd):** the Structured Fields list, at most 16 members. The normative text
+  **Chosen:** the Structured Fields list, at most 16 members. The normative text
   (restact/restact#227) adds the token `none` for "no writes" and makes 16 a fixed limit (D1).
 - **R2. Frames under another owner's authority.** A scoped tree that enters a `runs_as=owner` verb owned by
   someone other than the caller hands that owner's code the caller's input, and that code writes wherever its
@@ -123,11 +123,11 @@ fresh principal, so the delegation record rides on the frame instead.
   (a) Refuse the switch in a scoped tree. Closes the path; breaks any verb that needs an elevated helper, and
   the caller must drop the scope to use it. (b) Allow it. Keeps such verbs working; the scope then protects
   what the caller's data becomes, not where it goes. Candidate: (a), because relaxing later is additive and
-  tightening is not. **Chosen 2026-11-29 (Nathan Byrd):** (a).
+  tightening is not. **Chosen:** (a).
 - **R3. A distinct code.** `delegation-bound` exists so an agent can tell "the grant forbids this" from "the
   user may not". The same argument applies here. It costs a registry row and the propagation record ADR-0109 D5
   built for a guest that forges the code. Candidate: reuse `forbidden` and rely on D9's response header.
-  **Chosen 2026-11-29 (Nathan Byrd):** reuse `forbidden`.
+  **Chosen:** reuse `forbidden`.
 - **R4. Connectors.** Whether a typed connector call such as `llm.complete` is refused in a scoped tree. It
   sends the caller's data out. ADR-0094's raw outbound call is embedder-facing and no verb can make it, so only
   the typed interfaces of ADR-0095 are in question. There the call is authorized as the runs-as-caller principal
@@ -135,18 +135,18 @@ fresh principal, so the delegation record rides on the frame instead.
   connector owner's, and the spend lands on a budget that owner holds (D2, D6). A stranger can therefore own a
   connector, grant it to everyone, and receive whatever a verb sends through it. The rule
   matches R2 (a): in a scoped tree a connector call is refused unless the connector's stored `$owner` is the
-  caller. **Chosen 2026-11-29 (Nathan Byrd):** refuse in that case (D4a).
+  caller. **Chosen:** refuse in that case (D4a).
 - **R5. Which draft.** The rule touches invocation (core), object writes (Objects) and publish (Events).
-  **Chosen 2026-11-29 (Nathan Byrd):** the header, the token and the tree rule in the core draft beside the
+  **Chosen:** the header, the token and the tree rule in the core draft beside the
   invocation rules, since a server with no objects can still run a scoped tree; one sentence each in Objects
   and Events naming the writes it bounds.
 - **R6. The MCP facet.** The facet's tool schemas are fixed, so the scope cannot be a tool argument. A header on
   the `POST` to `/mcp` is set by the harness, not by the model, which is the property wanted. The MCP draft
-  needs one sentence saying the facet honours it. **Chosen 2026-11-29 (Nathan Byrd):** the facet honours the header.
+  needs one sentence saying the facet honours it. **Chosen:** the facet honours the header.
 
 ## Decided in the implementation
 
-Recorded 2026-11-30 from restactd#1847. Each item settles a point D1 to D12 and R1 to R6 left open or read two ways.
+Each item settles a point D1 to D12 and R1 to R6 left open or read two ways.
 
 - **No off switch.** There is no `RESTACT_WRITE_SCOPE` variable: the token is advertised whenever the host runs, so a
   client that sees it can rely on it.
@@ -155,7 +155,9 @@ Recorded 2026-11-30 from restactd#1847. Each item settles a point D1 to D12 and 
   call of another owner's `runs_as=owner` function is `403 forbidden`. Relaxing it later is additive.
 - **`/mcp` messages.** The literal reading holds: any message other than a `tools/call` that carries the field (an
   `initialize`, a notification, a list, a ping, a batch, a `GET` or `DELETE`) is HTTP `400 invalid-input`, and so is a
-  `tools/call` with no `id`. A `tools/call` of an unknown tool, or of any tool but `invoke_verb`, is a `400` tool error.
+  `tools/call` with no `id`. A `tools/call` of an unknown tool, or of any tool but `call_function` or `call_action`, is
+  a `400` tool
+  error.
 - **Members.** A member is percent-decoded once and must then be concrete: no `:`, `*`, `{` or `}`, and no empty,
   `.`, `..` or `@` segment. The parser is hand-written for the one SF subset the field uses (no new dependency).
 - **The request's own data-plane write** (`PUT`, `PATCH`, `DELETE`) is refused from the path alone, after
@@ -222,18 +224,6 @@ Recorded 2026-11-30 from restactd#1847. Each item settles a point D1 to D12 and 
   restactd#390 stays the answer.
 - **A missed site.** A write function added later without the helper is unscoped. The per-function conformance
   cells are the guard.
-
-## Implementation plan
-
-Each step starts with failing tests.
-
-1. Conformance cells: the six rows above with a scope set; one cell per write function in D3; the `400` cells of
-   D1 and D2; the same-owner switch and the refused switch of D4; the connector cells of D4a; both executor backends and the atomic level.
-2. Parse and carry: the header, the frame value, the worker wire format, the response header.
-3. Enforce: the helper, and its call sites.
-4. Discovery, the registry row, the x-restact schema.
-5. `/mcp`, the `restact` option, the bridge.
-6. restact-js.
 
 ## References
 

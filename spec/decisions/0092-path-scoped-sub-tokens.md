@@ -2,7 +2,7 @@
 status: accepted
 amends: [41]
 summary: >-
-  POST /v1/tokens/sub mints an attenuation-only HS256 credential (aud restact-subtoken) confined to one path prefix, read-only and short-lived (default 300 s, max 900 s). Its authority is a single operation: a direct GET/HEAD of a stored representation within the prefix. It carries only the minter's subject, never its scopes, roles or groups. Advertised as path-scoped-tokens.
+  POST /act/tokens/sub mints an attenuation-only HS256 credential (aud restact-subtoken) confined to one path prefix, read-only and short-lived (default 300 s, max 900 s). Its authority is a single operation: a direct GET/HEAD of a stored representation within the prefix. It carries only the minter's subject, never its scopes, roles or groups. Advertised as path-scoped-tokens.
 ---
 # ADR-0092 — Path-scoped sub-tokens (feature `path-scoped-tokens`)
 
@@ -55,7 +55,7 @@ pub struct SubScope {
 An ordinary principal has `sub_scope: None` and behaves exactly as today — a purely additive
 field, invisible to every existing path.
 
-**D2 — a mint endpoint, `POST /v1/tokens/sub`.** Available only when the feature token
+**D2 — a mint endpoint, `POST /act/tokens/sub`.** Available only when the feature token
 `path-scoped-tokens` is advertised. Request body:
 
 ```json
@@ -138,7 +138,7 @@ never turn a `deny` into an `allow`. This is a v1 narrowing and reversible: a la
 add scope-checked verb reads once policy evaluation can thread the object-path scope through
 every call site a verb invocation reaches (`query`, `get-at`, composed calls).
 
-**D5 — a sub-token cannot mint a sub-token.** `POST /v1/tokens/sub` presented with a sub-token
+**D5 — a sub-token cannot mint a sub-token.** `POST /act/tokens/sub` presented with a sub-token
 is refused `403` (minting is a non-read action, so D4.2 already denies it; the endpoint states
 it explicitly to foreclose any confusion). This prevents scope-laundering and depth attacks.
 

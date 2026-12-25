@@ -9,8 +9,8 @@ summary: >-
 ---
 # ADR-0213 — CORS lists come from the header field registry (restactd#2236)
 
-**Status.** Accepted 2026-12-21. Chris Byrd ruled on 2026-12-21 that CORS exposes `Allow`, to match the
-specification, and that a preflight with an unrecognized `Host` gets `403` (D6). **Amends:** ADR-0041 (the method and
+**Status.** Accepted 2026-12-21. CORS exposes `Allow`, to match the specification, and a preflight with an unrecognized
+`Host` gets `403` (D6). **Amends:** ADR-0041 (the method and
 header lists), ADR-0117 D5 (the stack order, and which preflights the CORS layer answers), ADR-0170 D6 (the preflight
 branch of the slot step) and ADR-0194 D7 (`Allow`). **Feature token:** none. **Driven by:** restactd#2236. No `wit/`,
 x-restact schema, draft or registry change.
@@ -38,8 +38,8 @@ network error.
 - **D3. `Allow` is exposed.** It is a registry row that every host binds. Discovery already tells any caller the same
   methods.
 - **D4. The CORS layer is outside the deadline and slot layers,** and still inside the unread-body and write-scope echo
-  layers. A preflight the layer answers never reaches the slot step, so the step no longer special-cases `OPTIONS`, and the `408`
-  no longer copies the fields onto itself.
+  layers. A preflight the layer answers never reaches the slot step, so the step does not special-case `OPTIONS`, and
+  the `408` does not copy the fields onto itself.
 - **D5. Only a preflight is answered by CORS.** tower-http treats every `OPTIONS` as one, which left discovery's
   `Allow` answer unreachable with CORS on. An `OPTIONS` without `Origin` and `Access-Control-Request-Method` crosses the
   layer under a marker and reaches the router unchanged.
@@ -62,8 +62,8 @@ network error.
   `Host` and origin checks and a header write. The connection cap and the header read deadline of ADR-0166 still bound
   it.
 - Under a configured origin list, a `GET` or `HEAD` with `Origin: null` has the sub-token in its `Authorization` field
-  verified by the CORS layer (ADR-0092 D6), one HMAC that now runs before the slot step. The step already verifies
-  tokens there to classify the caller (ADR-0170 D6). Its preflight verifies nothing.
+  verified by the CORS layer (ADR-0092 D6), one HMAC that runs before the slot step. The step already verifies tokens
+  there to classify the caller (ADR-0170 D6). Its preflight verifies nothing.
 - An `Origin: null` request is admitted by its credential, not by its origin, so "every response to an admitted origin"
   does not reach one whose sub-token has expired: under a configured list it gets a `401` without
   `Access-Control-Allow-Origin`. This decision does not change that.
