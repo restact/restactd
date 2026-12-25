@@ -417,8 +417,8 @@ pub(crate) fn data_plane_op(
             // decision can't race a concurrent write (TOCTOU). The 403 does not name
             // the owner (SEC-4). Anonymous-open is transparent; ownership bites under
             // auth. A coupled object-binding mode (ADR-0030) additionally cascades to
-            // the verbs bound exactly here plus their shared state, fail-closed if any
-            // is foreign-owned; `implicit` deletes only data.
+            // the verbs anchored here and clears the shared state stored there, fail-closed
+            // if any verb is foreign-owned; `implicit` deletes only data.
             //
             // ADR-0087 D4/R5: on a mount path, DELETE purges the backend FIRST,
             // then removes the reference — `secret_mount_delete` owns that

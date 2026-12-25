@@ -951,9 +951,11 @@ jobs:
         # reg_snapshot_: the schedule loop and unrelated requests run while a registration create waits on its owner's advisory lock.
         # lent_reach_: the owner pins a record and a registration carry through the PostgreSQL store (ADR-0197).
         # elevated_delete_tests: the refused cascade and its authority on each store, two nodes too (ADR-0217).
+        # delete_order_tests: the steps of an object delete and its locks on each store, two nodes too (ADR-0030).
+        # leftover_state_: the shared state a delete clears, on each store (ADR-0030).
         # pg_worker_start_: a worker that cannot reach its database answers a store fault, a refused URL nothing.
         # property_addup_tests, property_overlap_tests: how property declarations of one name apply together, on PostgreSQL too (JS verbs).
-        run: RESTACT_REQUIRE_JS=1 cargo test -p restactd --features postgres --lib -- prov_ idactor_ schedule_delete ancestry_guard_tests verb_unlinkable hook_gate_carried reg_snapshot_ lent_reach_ elevated_delete_tests pg_worker_start_ property_addup_tests property_overlap_tests
+        run: RESTACT_REQUIRE_JS=1 cargo test -p restactd --features postgres --lib -- prov_ idactor_ schedule_delete ancestry_guard_tests verb_unlinkable hook_gate_carried reg_snapshot_ lent_reach_ elevated_delete_tests delete_order_tests leftover_state_ pg_worker_start_ property_addup_tests property_overlap_tests
       # Two host instances against the service-container Postgres prove the cross-node
       # guarantees (shared state, no lost update, idempotency replay, async-op
       # visibility, SSE, cluster-wide quota, and control-plane deploy/remove

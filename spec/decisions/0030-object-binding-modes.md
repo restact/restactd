@@ -177,8 +177,14 @@ is `503`, like a fault reading the owner. Rollback keeps its exemption from the 
 requirement ([ADR-0089](0089-verb-deployment-history.md)) and gets no write check either: it can only
 rebind code already recorded in the route's history.
 
+## Amendment (2026-12-24): state whose verb is already gone
+
+Accepted by Christopher Byrd, 2026-12-24.
+
+The delete also clears `@shared` state stored at the object's own path, or at a pattern anchored at it, when its verb is already gone. State stays where a native verb at that path declares a `shared` property.
+
 ## Amendment (2026-12-24): symmetric teardown
 
 Accepted by Christopher Byrd, 2026-12-24.
 
-A DELETE of a path that holds no object, in a coupled mode, removes the verbs still anchored there when the caller may manage every one of them; otherwise it answers 404.
+A DELETE of a path that holds no object, in a coupled mode, removes the verbs still anchored there when the caller may manage every one of them; otherwise it answers 404. That DELETE also clears the `@shared` state a delete of the object would clear.

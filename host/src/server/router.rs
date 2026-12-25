@@ -1,5 +1,6 @@
 //! The route table: router assembly, the fixed-route Allow lists and the readiness probe.
 
+use crate::server::dispatch;
 use crate::*;
 
 /// The probe listener's router (ADR-0166): `/healthz` and `/readyz` only, the same handlers and
@@ -196,7 +197,7 @@ pub(crate) fn build_router_assembled(
         // action) and `/act/<obj>:<verb>/<property>` (the code/policy/meta
         // management plane: GET/PUT/DELETE). One dispatcher, by method + shape.
         .route(
-            "/act/{*path}",
+            dispatch::ACT_ROUTE,
             get(handle_act)
                 .head(handle_act)
                 .post(handle_act)
@@ -272,31 +273,35 @@ pub(crate) fn build_router_assembled(
                 .fallback(registrations::collection_not_allowed),
         )
         .route(
-            "/act/schedules/{id}",
-            get(registrations::schedule_item)
-                .delete(registrations::schedule_item)
-                .options(registrations::options_item)
-                .fallback(registrations::item_not_allowed),
-        )
-        .route(
             "/act/subscriptions",
             post(registrations::create_subscription)
                 .get(registrations::list_subscriptions)
                 .options(registrations::options_collection)
                 .fallback(registrations::collection_not_allowed),
-        )
-        .route(
-            "/act/subscriptions/{id}",
-            get(registrations::subscription_item)
-                .delete(registrations::subscription_item)
-                .options(registrations::options_item)
-                .fallback(registrations::item_not_allowed),
         );
+    router = dispatch::with_item_route(
+        router,
+        &state,
+        "/act/schedules/{id}",
+        get(registrations::schedule_item)
+            .delete(registrations::schedule_item)
+            .options(registrations::options_item)
+            .fallback(registrations::item_not_allowed),
+    );
+    router = dispatch::with_item_route(
+        router,
+        &state,
+        "/act/subscriptions/{id}",
+        get(registrations::subscription_item)
+            .delete(registrations::subscription_item)
+            .options(registrations::options_item)
+            .fallback(registrations::item_not_allowed),
+    );
     // ADR-0109 D12: the grants API and the exchange are reserved paths. Static
     // routes beside the `/act/{*path}` wildcard, like `/act/tokens/sub`, so an
     // object can never be created where they will live. Dark (every method,
     // `404`) until delegation is advertised.
-    router = router.merge(if grants_live { grants::live_routes() } else { grants::dark_routes() });
+    router = router.merge(if grants_live { grants::live_routes(&state) } else { grants::dark_routes(&state) });
     // Every unrouted path, whatever the method, is the same 404 (ADR-0194 D2).
     router = router.fallback(not_found);
     // axum's body-limit rejection is a bare text 413; answer it as the problem document every

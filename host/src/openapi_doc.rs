@@ -810,12 +810,38 @@ mod tests {
         assert_eq!(v["b"].as_f64(), Some(17.0));
     }
 
+    /// Only a standard `!!` tag sets a type, and an integer outside 64 bits that fits in 128 is refused, not rounded.
+    #[test]
+    fn yaml_tags_and_integers_outside_64_bits() {
+        let v = yaml_value("a: !str 5\nb: !!str 5\nc: !int \"5\"\nd: 0X10\ne: 18446744073709551615\n");
+        assert_eq!(v, serde_json::json!({"a": 5, "b": "5", "c": "5", "d": 16, "e": u64::MAX}));
+
+        // From 2^128 a decimal is still rounded, and a hexadecimal stays text.
+        let v = yaml_value(&format!("a: 340282366920938463463374607431768211456\nb: 0x1{}\n", "0".repeat(32)));
+        assert!(v["a"].is_f64(), "{v}");
+        assert!(v["b"].is_string(), "{v}");
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("big.yaml");
+        let refused = [
+            "18446744073709551616",
+            "340282366920938463463374607431768211455",
+            "-9223372036854775809",
+            "0xFFFFFFFFFFFFFFFFFF",
+        ];
+        for big in refused {
+            std::fs::write(&path, format!("maximum: {big}\n")).unwrap();
+            let err = load_openapi_base(path.to_str().unwrap()).expect_err(big);
+            assert!(format!("{err:#}").contains("out of range"), "{big}: {err:#}");
+        }
+    }
+
     // ---- serde-saphyr effective parse limits ------------------------------------
     // These pin the limits THIS crate gets from `serde_saphyr::Options::default()` (its default `Budget`), so a
     // dependency bump that loosens any default fails here instead of silently widening what an
     // operator-supplied or remote YAML document may cost. A bump that loosens a limit must also set it back
     // explicitly. Pinned values (the parser's default `Budget`): max_depth 64, max_nodes 250_000, max_total_scalar_bytes 64 MiB,
-    // alias/anchor ratio 10x once there are >= 100 aliases, max_events 1_000_000.
+    // alias/anchor ratio 10x once there are >= 100 aliases.
     mod yaml_limits {
         use super::*;
 
