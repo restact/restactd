@@ -123,7 +123,7 @@ all_hasnt() { case "$ALL" in *"$2"*) bad "$1: output contains '$2'" ;; *) ok "$1
 err_has() { case "$ERR" in *"$2"*) ok "$1" ;; *) bad "$1: stderr lacks '$2'; got: $(printf '%s' "$ERR" | head -c 300)" ;; esac; }
 file_has()   { grep -qF -- "$3" "$2" 2>/dev/null && ok "$1" || bad "$1: $2 lacks '$3'"; }
 file_hasnt() { if grep -qF -- "$3" "$2" 2>/dev/null; then bad "$1: $2 contains '$3'"; else ok "$1"; fi; }
-mode_is() { local m; m="$(stat -c %a "$2" 2>/dev/null)"; [ "$m" = "$3" ] && ok "$1 (mode $m)" || bad "$1: $2 is mode '$m', wanted $3"; }
+mode_is() { local m; m="$(file_mode "$2" 2>/dev/null)"; [ "$m" = "$3" ] && ok "$1 (mode $m)" || bad "$1: $2 is mode '$m', wanted $3"; }
 eq() { [ "$2" = "$3" ] && ok "$1" || bad "$1: wanted '$2', got '$3'"; }
 
 [ "${RESTACT_CLI_TEST_ONLY:-}" = build-variants ] && [ -n "${RESTACT_CLI_TEST_NO_BUILD:-}" ] && { echo "cli-test: RESTACT_CLI_TEST_ONLY=build-variants contradicts RESTACT_CLI_TEST_NO_BUILD"; exit 2; }

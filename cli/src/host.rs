@@ -959,13 +959,13 @@ impl HostClient {
     }
 }
 
-/// Per-request header options: `if_match` -> `If-Match`,
+/// Per-request header options: `if_match` -> `If-Match`, `if_none_match` -> `If-None-Match`,
 /// `idempotency_key` -> `Idempotency-Key`. Sent on every request a `HostCall` issues
 /// except discovery (a conditional or idempotent discovery GET means nothing).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct RequestOptions {
     pub if_match: Option<String>,
-    /// `If-None-Match: *` (create-only), only ever on `POST /act/modules` (ADR-0108 D10).
+    /// `If-None-Match: *` (create-only), on `POST /act/modules` (ADR-0108 D10) or an object `PUT`.
     pub if_none_match: Option<String>,
     pub idempotency_key: Option<String>,
 }
@@ -996,11 +996,16 @@ impl RequestOptions {
     /// `Err(message)` naming the unadvertised feature when an option needs one the host's
     /// `features` lack; an option is never silently dropped. `if_match_tokens` are the tokens
     /// of which ANY one makes `If-Match` honoured on the route being written (the
-    /// data plane's and the verb plane's differ, ADR-0108 D12). `If-None-Match` exists only
-    /// on `POST /act/modules` and needs `verb-conditional-requests`. `Idempotency-Key` carries
-    /// no feature token: the host's discovery advertises none for it, and a host that ignores
-    /// the header simply does not dedupe.
-    pub fn check_advertised(&self, features: &[String], if_match_tokens: &[&str]) -> Result<(), String> {
+    /// data plane's and the verb plane's differ, ADR-0108 D12). `create_only_token` covers
+    /// `If-None-Match`: `conditional-requests` on an object `PUT`,
+    /// `verb-conditional-requests` on `POST /act/modules`. `Idempotency-Key` is not
+    /// gated: a host that ignores the header simply does not dedupe.
+    pub fn check_advertised(
+        &self,
+        features: &[String],
+        if_match_tokens: &[&str],
+        create_only_token: &str,
+    ) -> Result<(), String> {
         let has = |token: &str| features.iter().any(|f| f == token);
         if self.if_match.is_some() && !if_match_tokens.iter().any(|t| has(t)) {
             let needs = if_match_tokens.iter().map(|t| format!("`{t}`")).collect::<Vec<_>>().join(" or ");
@@ -1009,11 +1014,11 @@ impl RequestOptions {
                  advertise; the write was not sent"
             ));
         }
-        if self.if_none_match.is_some() && !has(VERB_CONDITIONAL_REQUESTS) {
+        if self.if_none_match.is_some() && !has(create_only_token) {
             return Err(format!(
-                "'if_none_match' needs the host's `{VERB_CONDITIONAL_REQUESTS}` feature, which \
+                "'if_none_match' needs the host's `{create_only_token}` feature, which \
                  this host does not advertise; the write was not sent (without it the host \
-                 ignores the header and would replace an existing verb)"
+                 ignores the header and would replace what is there)"
             ));
         }
         Ok(())
@@ -2050,21 +2055,30 @@ mod tests {
         let verb_plane = vec!["verb-conditional-requests".to_string()];
         let if_match = RequestOptions { if_match: Some("\"v1\"".into()), ..Default::default() };
 
-        let err = if_match.check_advertised(&[], &[CONDITIONAL_REQUESTS]).unwrap_err();
+        let err = if_match.check_advertised(&[], &[CONDITIONAL_REQUESTS], VERB_CONDITIONAL_REQUESTS).unwrap_err();
         assert!(err.contains("conditional-requests"), "{err}");
-        assert!(if_match.check_advertised(&data_plane, &[CONDITIONAL_REQUESTS]).is_ok());
+        assert!(if_match.check_advertised(&data_plane, &[CONDITIONAL_REQUESTS], VERB_CONDITIONAL_REQUESTS).is_ok());
 
-        let err = if_match.check_advertised(&data_plane, &[VERB_CONDITIONAL_REQUESTS]).unwrap_err();
+        let err = if_match
+            .check_advertised(&data_plane, &[VERB_CONDITIONAL_REQUESTS], VERB_CONDITIONAL_REQUESTS)
+            .unwrap_err();
         assert!(err.contains("verb-conditional-requests"), "{err}");
-        assert!(if_match.check_advertised(&verb_plane, &[VERB_CONDITIONAL_REQUESTS]).is_ok());
+        assert!(if_match
+            .check_advertised(&verb_plane, &[VERB_CONDITIONAL_REQUESTS], VERB_CONDITIONAL_REQUESTS)
+            .is_ok());
 
         let create_only = RequestOptions { if_none_match: Some("*".into()), ..Default::default() };
-        assert!(create_only.check_advertised(&data_plane, &[CONDITIONAL_REQUESTS]).is_err());
-        assert!(create_only.check_advertised(&verb_plane, &[CONDITIONAL_REQUESTS]).is_ok());
+        assert!(create_only.check_advertised(&data_plane, &[CONDITIONAL_REQUESTS], VERB_CONDITIONAL_REQUESTS).is_err());
+        assert!(create_only.check_advertised(&verb_plane, &[CONDITIONAL_REQUESTS], VERB_CONDITIONAL_REQUESTS).is_ok());
+        // An object write names the data plane's token, which the verb plane's does not stand for.
+        assert!(create_only.check_advertised(&data_plane, &[CONDITIONAL_REQUESTS], CONDITIONAL_REQUESTS).is_ok());
+        assert!(create_only.check_advertised(&verb_plane, &[CONDITIONAL_REQUESTS], CONDITIONAL_REQUESTS).is_err());
 
-        assert!(RequestOptions::default().check_advertised(&[], &[CONDITIONAL_REQUESTS]).is_ok());
+        assert!(RequestOptions::default()
+            .check_advertised(&[], &[CONDITIONAL_REQUESTS], VERB_CONDITIONAL_REQUESTS)
+            .is_ok());
         let idem = RequestOptions { idempotency_key: Some("k".into()), ..Default::default() };
-        assert!(idem.check_advertised(&[], &[CONDITIONAL_REQUESTS]).is_ok());
+        assert!(idem.check_advertised(&[], &[CONDITIONAL_REQUESTS], VERB_CONDITIONAL_REQUESTS).is_ok());
     }
 
     #[tokio::test]
