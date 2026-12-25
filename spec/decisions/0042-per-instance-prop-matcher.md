@@ -19,7 +19,7 @@ The canonical matcher vocabulary (`public`/`owner`/`sub:`/`role:`/`group:`/`scop
 ADR-0007/ADR-0032) resolves every matcher against the *principal* and a single static *owner*. No
 matcher could name a subject **per concrete object**, so "this letter is readable only by its
 addressee" was inexpressible as a declared ACL and had to be gated in an accessor verb, leaving a
-residual where a `readMask` projection on the `GET /v1` LISTING could surface raw values to other
+residual where a `readMask` projection on the `GET /act` LISTING could surface raw values to other
 authenticated users.
 
 ## Decision
@@ -76,7 +76,7 @@ Advertised as feature **`prop-matchers`**; the x-restact `subjectMatcher` patter
 
 ## Consequences
 
-- **The documented listing leak closes for free.** `GET /v1` (and its `readMask` projection,
+- **The documented listing leak closes for free.** `GET /act` (and its `readMask` projection,
   ADR-0038) filters values through `object_get` → `read_object`, which now applies the per-instance
   gate — a projection can no longer surface a value the bare GET would withhold.
 - The capability path (C1) keeps parity: `buffered_prop_read`/`write_check` apply the same

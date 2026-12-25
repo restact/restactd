@@ -2,7 +2,7 @@
 status: accepted
 amends: [17, 32, 60, 89]
 summary: >-
-  A verb created through `POST /v1/modules` is born owner-only, `exec` is strict and sets `execute` only, and an owner re-upload keeps the policy. `readers:<path>` is an optional verb-policy matcher. Verb management gains per-facet ETags, `If-Match` on writes and create-only `If-None-Match: *`; a partial `PUT …/policy` keeps omitted actions. Four feature tokens.
+  A verb created through `POST /act/modules` is born owner-only, `exec` is strict and sets `execute` only, and an owner re-upload keeps the policy. `readers:<path>` is an optional verb-policy matcher. Verb management gains per-facet ETags, `If-Match` on writes and create-only `If-None-Match: *`; a partial `PUT …/policy` keeps omitted actions. Four feature tokens.
 ---
 # ADR-0108 — Verbs are born private; the `readers:<path>` matcher; conditional requests on verb management
 
@@ -11,10 +11,10 @@ D11's section spans PostgreSQL nodes; the decision is recorded in [ADR-0155](015
 ## Context
 
 - **A verb born from `Policy::default_for(uploader)` is public.** That policy is `read: public`, `execute: public`, `write: owner`. With it as the born policy, the only narrowing is `exec=owner`, which sets `execute` to `owner` and leaves `read` public, and any other `exec` value, `exec=Owner` or `exec=private` included, is silently treated as public. `exec` is not in the draft's list of reference-profile parameters at all (§Verb declaration). A born-public verb is readable and runnable by every principal before anyone has chosen its audience.
-- **An owner re-upload must not reset the policy.** If an owner's `POST /v1/modules` rebuilt the policy as `default_for(owner)` plus `exec` while a non-owner replacement preserved it, the three replacement paths would disagree: `PUT …/code` and `POST …/rollback` keep the policy, and the owner's upload would reset it.
+- **An owner re-upload must not reset the policy.** If an owner's `POST /act/modules` rebuilt the policy as `default_for(owner)` plus `exec` while a non-owner replacement preserved it, the three replacement paths would disagree: `PUT …/code` and `POST …/rollback` keep the policy, and the owner's upload would reset it.
 - **A reset is an exposure window.** A client that re-uploads with new options (kind, limits, grants) would have to write the policy back afterwards, and between the two requests the verb would run under the default. Born-private alone would turn that into a lock-out window, which is still a window.
 - **A private verb needs an audience, and the audience usually already exists.** Clients share a fresh verb with the people who can see its workspace. Without a matcher that names "whoever may read this object", every client copies the workspace's readers into each verb's policy and has to rewrite every copy on each share and unshare. A missed rewrite after an unshare leaves the removed principal able to run the verb.
-- **Verb management needs more than one precondition.** Without D8–D10, only `PUT …/code` honours `If-Match`. `GET …/code` emits a strong `ETag` (the quoted sha256 of the source, or of the component for a wasm verb), and `PUT …/code` and `POST …/rollback` return the new one. `DELETE …/code`, `PUT …/policy`, `PUT …/props` and `POST …/rollback` ignore `If-Match`, `GET …/policy` and `GET …/props` carry no `ETag`, and `POST /v1/modules` ignores `If-None-Match`.
+- **Verb management needs more than one precondition.** Without D8–D10, only `PUT …/code` honours `If-Match`. `GET …/code` emits a strong `ETag` (the quoted sha256 of the source, or of the component for a wasm verb), and `PUT …/code` and `POST …/rollback` return the new one. `DELETE …/code`, `PUT …/policy`, `PUT …/props` and `POST …/rollback` ignore `If-Match`, `GET …/policy` and `GET …/props` carry no `ETag`, and `POST /act/modules` ignores `If-None-Match`.
 - **A client cannot close the check-then-create race.** "Create a verb only if it does not exist" is `GET` then `POST`; a concurrent creator between the two becomes a replacement the client never meant to make. A client needs validators and preconditions behind one optional, discovery-advertised feature token.
 - **Two further gaps.** Without D13, discovery advertises no token for the endpoint that creates a verb, so a create flow cannot tell whether to offer creation. And if an omitted action on `PUT …/policy` takes its default (D14 decides it does not), a narrowing partial update fails open.
 
@@ -27,7 +27,7 @@ a partial `PUT …/policy` means.
 
 ### D1 — A verb created through the deployment profile is born owner-only
 
-A verb created through `POST /v1/modules` is born with every stored action owner-only:
+A verb created through `POST /act/modules` is born with every stored action owner-only:
 `read: [owner]`, `execute: [owner]`, `write: [owner]`. `manage` is owner-only as always
 (ADR-0060 D3). The owner is the deployer. Discovery lists the verb only to a
 caller its policy admits for `read` or `execute`, and to its owner
@@ -50,7 +50,7 @@ The reference host gains a second constructor beside `Policy::default_for` (`Pol
 - ADR-0060 D2's refusal is unchanged: a non-owner replacement that carries `exec` is
   `400 invalid-input`, whatever its value.
 
-### D3 — An owner replacement through `POST /v1/modules` keeps the policy
+### D3 — An owner replacement through `POST /act/modules` keeps the policy
 
 When the deployer is the owner and the exact key already holds a registration, the replacement
 keeps the registration's existing policy (`read`, `execute`, `write`, and the owner; the `owner` member does not reassign, ADR-0111). `exec`, when given,
@@ -73,7 +73,7 @@ verb's `read` and `execute` rules ([ADR-0215](0215-saving-code-over-an-inherited
 
 ### D4 — Scope: the upload path only
 
-Only the fresh-verb branch of `POST /v1/modules` changes. `Policy::default_for` keeps its public profile, and every other site that uses it is unchanged:
+Only the fresh-verb branch of `POST /act/modules` changes. `Policy::default_for` keeps its public profile, and every other site that uses it is unchanged:
 - the bootstrap verbs (`demo:run`/`demo:other`, the JavaScript and Python examples, the `docs:renderHTML` renderer);
 - `configure_host()`'s `RESTACT_DEMO_NATIVE` native verbs;
 - an embedder's native verbs, registered through `HostBuilder::register_native_verb` with a policy the embedder passes;
@@ -110,7 +110,7 @@ copy that audience into the verb's policy, and to keep the copy in step every ti
 shared or unshared. `readers:<path>` names the audience instead of copying it:
 
 - **What it admits.** Any principal that may `read` the object at `<path>`. That is the
-  object-level `read` decision a data-plane `GET /v1/<path>` by the same principal and the same
+  object-level `read` decision a data-plane `GET /act/<path>` by the same principal and the same
   credential would reach: the object's own `$policy`, or its governing anchor (ADR-0062), or the
   default, with a path-scoped sub-token's confinement applied (ADR-0092). This is the decision under the
   baseline object policy (`$policy`, governing anchor, default); an accessor verb's `execute`
@@ -206,9 +206,9 @@ server responds `412` with `restact_code: precondition-failed` and changes nothi
 is against the facet at the request's own path, which is the same effective definition a `GET` at
 that path would serve.
 
-### D10 — `If-None-Match: *` makes `POST /v1/modules` create-only
+### D10 — `If-None-Match: *` makes `POST /act/modules` create-only
 
-With `If-None-Match: *`, `POST /v1/modules` creates the verb or does nothing:
+With `If-None-Match: *`, `POST /act/modules` creates the verb or does nothing:
 
 - **When it refuses.** If the request would otherwise be a **replacement**, the server responds
   `412 precondition-failed` and changes nothing. A request is a replacement when a definition
@@ -219,7 +219,7 @@ With `If-None-Match: *`, `POST /v1/modules` creates the verb or does nothing:
   accepts other spellings of a pattern MUST canonicalize them identically for both comparisons. The
   draft's own grammar has no empty segments and one wildcard spelling, `{id}`. The **reference
   host** refuses non-canonical spellings at the edge: an empty path segment (`a//b/{x}:v`) is
-  `400 invalid-input` on `POST /v1/modules` and every `:verb/<prop>` route, for every caller, so
+  `400 invalid-input` on `POST /act/modules` and every `:verb/<prop>` route, for every caller, so
   there is one canonical spelling per key. Only a differently named wildcard still arrives
   (`a/b/{x}:v` and `a/b/{id}:v`): the host treats any `{name}` segment as the one wildcard, and
   canonicalizes it identically for create-only and for replacement.
@@ -231,7 +231,7 @@ With `If-None-Match: *`, `POST /v1/modules` creates the verb or does nothing:
   racing a create-only one is the pre-existing ADR-0060 D1 window unless the server serializes every
   deploy to the key, which the reference host does (D11).
 - **Nothing else is accepted.** Under the token, `If-None-Match: *` is the only precondition
-  `POST /v1/modules` accepts. Any other `If-None-Match` value, or any `If-Match`, is
+  `POST /act/modules` accepts. Any other `If-None-Match` value, or any `If-Match`, is
   `400 invalid-input`, never silently ignored: a client expecting a conditional replacement must not silently
   replace. RFC 9110 §13.1.1 would have a server evaluate `If-Match`
   and answer `412` where there is no current representation; a `400` "not supported at this
@@ -256,7 +256,7 @@ With `If-None-Match: *`, `POST /v1/modules` creates the verb or does nothing:
   succeeds. The reference host does, within one host process: one critical section keyed by the
   canonical (path pattern, verb name) of the request's own route (an instance path of a wildcard
   verb is its own key, because that is the key a write lands on), so it exists before any registration does, covers the check and the write for every
-  facet, and covers **every** `POST /v1/modules` to the key: the replacement gate, the
+  facet, and covers **every** `POST /act/modules` to the key: the replacement gate, the
   create-only check and the deploy (`verb_section` in `management.rs`). On a coordinator that spans nodes (the PostgreSQL one) the
   section is cluster-wide. It takes a `verb:`-namespaced advisory lock on the same canonical key,
   in the same `with_locks` call as any anchor object lock, and re-reads the route from the store
@@ -327,13 +327,13 @@ Its contract is D8–D11.
 
 The reference host advertises `verb-reference-deployment` in `service.features`, unconditionally.
 A server that advertises it accepts verb creation and replacement through the reference deployment
-profile: `POST /v1/modules` with the query parameters of draft §Verb declaration and the code as
+profile: `POST /act/modules` with the query parameters of draft §Verb declaration and the code as
 the body.
 
 - **Why.** Discovery advertised every verb-management capability except the one that creates a
   verb. `code-management` covers `PUT …/code` and the verb-property plane, and the draft lets a
   server offer a manifest form instead of the reference profile. A client building a create flow
-   could not tell whether `POST /v1/modules` was
+   could not tell whether `POST /act/modules` was
   there.
 - **It states existence, not permission.** The token authorizes nobody. Authentication,
   authorization and the object-binding gate apply as before.
@@ -342,7 +342,7 @@ the body.
   (`404`/`405`/`501`) to its user plainly, never as a transient failure to retry.
 - **Why this name.** It follows the verb plane's `verb-` prefix, like `verb-private-default` and
   `verb-conditional-requests`. "Reference deployment" is the draft's own term for this profile
-  ("the reference deployment profile (`POST /v1/modules`)"), and it says that the token is about
+  ("the reference deployment profile (`POST /act/modules`)"), and it says that the token is about
   that one profile, not any deployment interface a server may offer. `verb-create` was considered
   and not chosen: the same endpoint also replaces, and a manifest form also creates.
 - **Independent of the other three tokens.** A server can offer the profile without born-private,
@@ -425,7 +425,7 @@ back to the simple profile.
   something the client asks for.
 - **D12: widen `conditional-requests` to the verb plane.** Rejected in D12: it redefines a
   permanent token.
-- **D13: no token; clients just try `POST /v1/modules`.** It is what a client must still do on an
+- **D13: no token; clients just try `POST /act/modules`.** It is what a client must still do on an
   older server, but a create flow then cannot decide whether to offer creation at all until a user
   has already tried and failed.
 - **D14: the standard keeps "omitted takes the default" and the host changes.** It fails open on
@@ -462,7 +462,7 @@ back to the simple profile.
   - `readers:` in object `$policy` and in per-property ACLs loads as deny-all: the shared matcher parser stays ignorant of `readers:`, and a verb-policy-only parser (used by the verb-policy write path and the persisted-policy load, so a durable host keeps the audience across a restart) is the only one that produces the evaluable matcher. `parse_admin_matchers` treats it as unsupported, so `RESTACT_ADMIN_RESET=readers:x` stays off with its warning.
 - **Cost.** The reference host needs a per-key critical section over every deploy (D11), two new validators, `ETag` on four more responses, four more advertised tokens, and conformance checks on both executor backends gated on each token.
 - **Not decided here.**
-  - `If-Match` on `POST /v1/modules` as a conditional replacement (refused under D10; use
+  - `If-Match` on `POST /act/modules` as a conditional replacement (refused under D10; use
     `PUT …/code`).
   - A validator for `meta`.
 - **Relation to other records.**

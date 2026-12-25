@@ -26,7 +26,7 @@ callers only.
 
 ## Context
 
-Every `/v1` handler takes its body as an axum `Bytes` extractor, so the whole body is buffered before
+Every `/act` handler takes its body as an axum `Bytes` extractor, so the whole body is buffered before
 the handler runs and before any authentication. The router-wide ceiling is 12,582,912 bytes (12 MiB,
 `MAX_MODULE_BYTES` plus 2 MiB). Custom routes authenticate first and then read up to the same ceiling;
 `/mcp` reads at most 4 MiB.

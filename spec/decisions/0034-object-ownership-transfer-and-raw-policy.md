@@ -1,7 +1,7 @@
 ---
 status: accepted
 summary: >-
-  `GET /v1/<obj>?meta=policy&raw=1` returns the stored `$policy` (only explicitly set dimensions) instead of
+  `GET /act/<obj>?meta=policy&raw=1` returns the stored `$policy` (only explicitly set dimensions) instead of
   the effective, defaults-filled view, under the same owner-only gate. Ownership is fixed (ADR-0111).
 ---
 # ADR-0034 — Raw `$policy` read (`?meta=policy&raw=1`)
@@ -11,7 +11,7 @@ See also [ADR-0200](0200-nested-anchor-policy-managed-by-anchor-above.md): a gov
 ## Context
 
 [ADR-0031] gave objects a baseline authorization policy (`$policy`, a client-writable reserved field
-only the object's owner sets) and an owner-only read-back (`GET /v1/<obj>?meta=policy`,
+only the object's owner sets) and an owner-only read-back (`GET /act/<obj>?meta=policy`,
 feature `object-policy-read`) returning the **effective** policy plus `$owner`. That view cannot
 distinguish a dimension left unset (defaulted) from one an owner explicitly set to its default value:
 an owner could not tell "I never set `write`" from "I set `write:[owner]` on purpose."
@@ -22,7 +22,7 @@ an owner could not tell "I never set `write`" from "I set `write:[owner]` on pur
 other `$owner` value is `403`, and only the operator's `POST /admin/reown` reassigns ownership
 ([ADR-0111](0111-ownership-is-fixed-admin-reown.md)).
 
-**2. A raw policy view: `GET /v1/<obj>?meta=policy&raw=1`** returns the **stored** `$policy` — only
+**2. A raw policy view: `GET /act/<obj>?meta=policy&raw=1`** returns the **stored** `$policy` — only
 the dimensions explicitly set, unset ones empty — instead of the effective (defaults-filled) policy.
 The gate (only the principal that may set `$policy` may read it, ADR-0031; under inheritance the
 nearest marked anchor's owner, `anonymous` for an ownerless object) is identical for both views; `raw`

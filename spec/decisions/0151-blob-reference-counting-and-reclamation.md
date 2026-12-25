@@ -1,5 +1,5 @@
 ---
-status: proposed
+status: accepted
 amends: [48, 50, 53, 100, 125]
 summary: >-
   Binary object values are deleted when nothing references them. Each store keeps an exact reference
@@ -12,7 +12,7 @@ summary: >-
 Reclaim and overwrite credit the owner's stored bytes, and the per-owner table is named `object_counts`
 ([ADR-0152](0152-residency-storage-quota.md)).
 
-Proposed 2026-11-05, from the design for restactd#722. Amends ADR-0053 (the blob store is no longer write-once),
+Accepted, from the design for restactd#722. Amends ADR-0053 (the blob store is no longer write-once),
 ADR-0125 (D2: what
 makes a snapshot reference-closed), ADR-0050 (schema, the first database triggers, mixed-version safety),
 ADR-0048 (the checkpoint now holds reclaim) and ADR-0100 (two metric rows). Replaces restactd#1000's B2

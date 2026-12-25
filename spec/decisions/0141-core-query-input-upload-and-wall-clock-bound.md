@@ -29,7 +29,7 @@ The core draft applies parts 1, 3 and 4 (restact/restact#64). Part 2 is not adop
 ADR-0015 made conformance a small mandatory core plus advertised optional features. Three things
 have moved since. Every server we know of reads a function's input from `?input=`, because a
 browser cannot send a `GET` with a body, yet the core treated that form as optional. Verb upload
-through `POST /v1/modules` is how every client deploys, and restactd advertises `code-management`
+through `POST /act/modules` is how every client deploys, and restactd advertises `code-management`
 and `verb-reference-deployment` unconditionally, yet both were optional. And the core required a
 compute limit that only a fuel-metering engine can meet exactly: a Node host (restact/restact#39, restactd#818)
 can bound a request by wall clock, adding interpreter steps once its runner counts them, but has

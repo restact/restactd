@@ -1,5 +1,5 @@
 ---
-status: proposed
+status: accepted
 amends: [115]
 summary: >-
   An extension may narrow the core freely and relax it only at the eight extension points (E1, E2, E4 to
@@ -9,8 +9,8 @@ summary: >-
 ---
 # ADR-0142 — The extension rule: narrow freely, relax only at the core's extension points (amends ADR-0115 Decision 4)
 
-**Status.** Proposed 2026-11-03. **Origin.** restact/restact#40, decision D1 of the spec split. The spec
-text is the core draft's "Extension specifications" section on the split branch (restact/restact#64).
+**Status.** Accepted. **Origin.** restact/restact#40, decision D1 of the spec split. The spec
+text is the core draft's "Extension specifications" section (restact/restact#64).
 **Feature token:** none.
 
 **What this ADR amends**

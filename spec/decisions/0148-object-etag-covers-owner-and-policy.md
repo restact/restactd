@@ -118,8 +118,8 @@ Four facts shape the design:
   its own `If-Match` and spin to `busy`.
 - **D7 — `?meta=policy` carries no tag.** The effective view can change without the object's tag
   changing (an anchor's policy, the defaults), so the object's tag is not a validator for that
-  response. A manager closes the race in three requests: `GET /v1/<obj>` and keep its `ETag`; then
-  `GET /v1/<obj>?meta=policy` (or `&raw=1`); then `PUT` the new `$policy` (or `"$policy": null`)
+  response. A manager closes the race in three requests: `GET /act/<obj>` and keep its `ETag`; then
+  `GET /act/<obj>?meta=policy` (or `&raw=1`); then `PUT` the new `$policy` (or `"$policy": null`)
   with `If-Match: <ETag>`, and on `412` start again. The order matters: a tag read after the policy
   could describe a later policy than the one edited.
 - **D8 — No feature token.** Nothing new is requested or returned; the meaning of an existing

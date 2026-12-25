@@ -190,7 +190,7 @@ A location inside a value is a JSON Pointer (RFC 6901). This ADR names only that
 
 ### D4. Typed `filter=` and typed keyset order
 
-**Equality.** One rule covers both `GET /v1?filter=key=value` and the verb `query` predicate, since
+**Equality.** One rule covers both `GET /act?filter=key=value` and the verb `query` predicate, since
 they share `query_objects`. The literal stays a string. A caller-readable value matches in two
 cases:
 

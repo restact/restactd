@@ -124,7 +124,7 @@ picks the class the log names: `agent:x` under a reserved `agent:` logs `reserve
 
 **D2 — Refuse, never rewrite.** A subject that breaks a rule is refused before any store access. The
 host does not rewrite or prefix it. The refusal is handled exactly as a credential that failed to
-verify on the same surface, so it reveals nothing a forged token would not. On `/v1`, `/mcp` and the
+verify on the same surface, so it reveals nothing a forged token would not. On `/act`, `/mcp` and the
 exchange that is a `401`, never a downgrade to anonymous (ADR-0026's fail-closed rule for OIDC). As in
 ADR-0109 D8, the body is byte-identical to the invalid-credential `401` the same path already answers:
 
@@ -138,7 +138,7 @@ against success). Under the colon default every colon subject is refused alike, 
 works for a prefix without `:`, or under `RESTACT_EXTERNAL_SUBJECT_ALLOW=colon`. Knowing that a prefix
 is reserved grants nothing.
 
-Every caller of `authenticate_request_inner` gets the refusal: each `/v1` route; the remote `/mcp`
+Every caller of `authenticate_request_inner` gets the refusal: each `/act` route; the remote `/mcp`
 facet, as an HTTP `401` with `WWW-Authenticate` and `restact_code` `unauthorized`
 ([ADR-0212](0212-mcp-facet-failed-credential-is-http-401.md)); and the exchange's
 `actor_token` (`grants.rs` `classify_bearer`), as the constant `401 invalid_grant`, counted toward the
@@ -146,7 +146,7 @@ exchange failure limit like any bad proof.
 
 Custom routes answer the same way (restact#419): a request to a route
 registered with `register_route` that presents a credential which fails verification, a refused
-subject included, gets the `401` Problem Details body `/v1` gives, before the handler runs. A
+subject included, gets the `401` Problem Details body `/act` gives, before the handler runs. A
 request with no credential runs the handler as anonymous. A delegated-audience bearer keeps its
 answer (`403` where delegation is live, `401` where it is not). This amends ADR-0094 A1.
 
@@ -321,7 +321,7 @@ with `token(sub)`), moved into a shared `pub(crate)` test-support module. `Cfg` 
 | `rxs_hs256_keeps_only_the_control_rule` | prefix `agent:` | HS256 `al\u200Bice`, `agent\uFF1Ax` and `alice smith` served; `al\u0000ice` refused |
 | `rxs_prefix_match_is_exact_and_case_sensitive` | prefix `agent:`, allow `colon` | OIDC `Agent:ws`, `agent`, `xagent:ws` served; `agent:` refused |
 | `rxs_refusal_bodies_are_byte_identical` | prefix `agent:` | OIDC prefix, colon and whitespace refusals equal each other and the OIDC damaged-signature `401`; header refusals equal `the credential is not accepted`; no body contains `reserved`, `prefix`, `colon`, `whitespace`, `agent` or the subject |
-| `rxs_refused_write_creates_nothing` | prefix `agent:` | `PUT /v1/x` as OIDC `agent:ws:slug` is `401`; a later HS256 `GET /v1/x` is `404` |
+| `rxs_refused_write_creates_nothing` | prefix `agent:` | `PUT /act/x` as OIDC `agent:ws:slug` is `401`; a later HS256 `GET /act/x` is `404` |
 | `rxs_external_rules_hold_outside_the_router_task_local` | prefix `agent:` | authenticate with no delegation task-local: OIDC `agent:ws:slug` refused |
 | `rxs_delegation_off_client_subject` | delegation off | OIDC `client:x` refused (colon default); HS256 `client:x` served; with allow `colon`, OIDC `client:x` served |
 | `rxs_builtin_reservations_unchanged` | allow `colon,whitespace` | `anonymous` refused on every path; HS256 `client:x` refused with delegation live |
@@ -342,10 +342,10 @@ Parser tests in `auth.rs`:
 `scripts/auth-test.sh`, new phase "Reserved external subjects (ADR-0121)" after the trusted-header
 phase, host started with `RESTACT_JWT_SECRET`, `RESTACT_TRUSTED_IDENTITY_HEADER=X-Forwarded-User` and
 `RESTACT_RESERVED_SUBJECT_PREFIXES=agent:`. Its log has one boot line naming `agent:` and both
-character rules. `PUT /v1/rxs/x` with `X-Forwarded-User` set to `agent:ws:slug`, `repo:o/r:x` or
-`alice smith` is `401`; `PUT /v1/rxs/alice` as `alice` succeeds. `PUT /v1/rxs/agent` with bearer
+character rules. `PUT /act/rxs/x` with `X-Forwarded-User` set to `agent:ws:slug`, `repo:o/r:x` or
+`alice smith` is `401`; `PUT /act/rxs/alice` as `alice` succeeds. `PUT /act/rxs/agent` with bearer
 `$(mint agent:ws:slug)` succeeds and its `?meta=provenance` shows `agent:ws:slug`. Restarted with
-`RESTACT_EXTERNAL_SUBJECT_ALLOW=colon`, `PUT /v1/rxs/repo` as `repo:o/r:x` succeeds and
+`RESTACT_EXTERNAL_SUBJECT_ALLOW=colon`, `PUT /act/rxs/repo` as `repo:o/r:x` succeeds and
 `agent:ws:slug` is still `401`. The first block runs again under `RESTACT_ISOLATION=process`.
 `RESTACT_RESERVED_SUBJECT_PREFIXES='agent :'` and `RESTACT_EXTERNAL_SUBJECT_ALLOW=colons` each stop
 the host at boot with a `fatal:` line naming the entry.
@@ -398,7 +398,7 @@ unchanged: `sp276_*`, `scripts/conformance-test.sh` on both backends, `scripts/s
 
 ## Channel reach
 
-- **HTTP API:** every `/v1` route (data plane, management, invocation, sub-tokens, grants, the
+- **HTTP API:** every `/act` route (data plane, management, invocation, sub-tokens, grants, the
   exchange) answers `401`. A custom route answers `401` too (D2).
   A handler that reads identity from `RouteContext.headers` itself is outside the check: no public API hands a handler the
   host-resolved principal (`RouteContext.principal` is `pub(crate)`, read only by `mediated_call`), so

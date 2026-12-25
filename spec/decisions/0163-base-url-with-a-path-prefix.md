@@ -15,7 +15,7 @@ changed in its descriptions only.
 
 ## Context
 
-The drafts wrote every path from the root of the origin: `/v1/...`, `/operations/...`,
+The drafts wrote every path from the root of the origin: `/act/...`, `/operations/...`,
 `/.well-known/restact`. A server mounted under a path, such as an implementation behind a reverse proxy at
 `https://h.example/restact/`, would have to break that, and a client written against the root would
 request the wrong URL against it. restactd owns its origin and mounts at the root, so for it the prefix is
@@ -27,7 +27,7 @@ all have to work against a server that has a prefix.
 - **D1 — A request URL is the base URL followed by the path, joined as text.** The base is the scheme, the
   authority and the prefix. The prefix is empty or one or more `/`-led segments (`segment-nz` of RFC 3986
   section 3.3, never `.` or `..`), so it never ends in `/`. Resolving a path as an RFC 3986 reference against a base
-  such as `https://h.example/restact` drops the prefix (`/v1/x` replaces `/restact`), so a client never
+  such as `https://h.example/restact` drops the prefix (`/act/x` replaces `/restact`), so a client never
   resolves a path it writes itself; it appends. A trailing `/` on a configured base is trimmed before the
   join.
 - **D2 — Discovery is at `<base>/.well-known/restact`.** A client is given the base URL. It does not derive
@@ -65,7 +65,7 @@ would touch are the references it writes and its route table:
 
 - `Location` on the accepted async invocation (`invoke.rs`), the management-write `Location`
   (`management.rs`) and the registration `Location` (`registrations.rs`), which write `/operations/{id}`
-  and `/v1/...` from the root.
+  and `/act/...` from the root.
 - The route table assembled in `build_router_with` and `build_router_rooted` (`lib.rs`), which mounts every
   fixed route at the root.
 - `service.openapi`, written as `/openapi.json` in `service_config_json` (`discovery.rs`) and again as

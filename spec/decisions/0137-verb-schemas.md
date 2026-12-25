@@ -2,7 +2,7 @@
 status: accepted
 amends: [54, 102]
 summary: >-
-  POST /v1/modules takes optional input_schema and output_schema: JSON Schema 2020-12, at most 8 KiB
+  POST /act/modules takes optional input_schema and output_schema: JSON Schema 2020-12, at most 8 KiB
   each, self-contained (no $id or anchors, only in-document pointer $refs). Descriptors carry them
   unredacted as inputSchema and outputSchema with the description's lifecycle. They are advisory,
   and type /openapi.json bodies and restact mcp tools. Feature verb-schemas.
@@ -47,7 +47,7 @@ later.
   The second reason does not hold for the forge loop. The other two are costs this ADR accepts and
   bounds.
 - **What already exists.**
-  - The deploy profile (`POST /v1/modules`) already carries declarations as query parameters, and
+  - The deploy profile (`POST /act/modules`) already carries declarations as query parameters, and
     `description` is decoded strictly from the raw query (`strict_decode_description`).
   - The descriptor builder (`discovery.rs`, `verb_descriptor_json_inner`) feeds discovery,
     `:meta`, `/openapi.json` and the facet's `list_verbs` from one place.
@@ -56,7 +56,7 @@ later.
 
 ## Decisions
 
-### D1 — Transport: two query parameters on `POST /v1/modules`
+### D1 — Transport: two query parameters on `POST /act/modules`
 
 **The parameters.** `input_schema` and `output_schema`. Each value is the schema's JSON text,
 percent-encoded.
@@ -169,7 +169,7 @@ A schema's `default`, `examples` and `enum` are published documentation. A data-
 
 ### D5 — Lifecycle: the description's (ADR-0102 D3)
 
-- **Every `POST /v1/modules` re-declares both.** Omitting one clears it.
+- **Every `POST /act/modules` re-declares both.** Omitting one clears it.
 - **A write-grantee may set them.** They lend no authority.
 - **Code-only paths preserve the registered schemas.** These are `PUT …:verb/code`, rollback (the
   current schemas, not historical ones; the history ring does not record them) and `$policy`/props

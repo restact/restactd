@@ -48,7 +48,7 @@ needs a namespace guests can hear but never speak in.
    blob it lacks. There is also an offline path, `restactd checkpoint` on a stopped host under the
    data-directory lock, whose snapshot is consistent rather than a crash-stop image, and `restactd restore`
    ([ADR-0125](0125-data-directory-lock-checkpoint-restore.md) D2 and D3).
-3. **`POST /admin/checkpoint`** (top-level, beside `/admin/reset`; operator surface, not `/v1`):
+3. **`POST /admin/checkpoint`** (top-level, beside `/admin/reset`; operator surface, not `/act`):
    gated by **`RESTACT_ADMIN_CHECKPOINT`** with the same fail-closed matcher parsing as reset
    (shared: `policy::parse_admin_matchers`), 404 (OPTIONS included) when unconfigured, M3
    anonymous-mutation rule, 403 on a non-matching principal. 200 returns

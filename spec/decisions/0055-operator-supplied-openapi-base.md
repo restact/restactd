@@ -9,7 +9,7 @@ summary: >-
 
 ADR-0054 gave `/openapi.json` a generated OpenAPI 3.1 document of the server's live surface, but that
 document's `paths` are, by construction, ONLY deployed-verb routes — the SAME registry iteration
-discovery uses. The bare-object **data plane** (`GET`/`PUT`/`DELETE /v1/<obj>`, ADR-0023) has no
+discovery uses. The bare-object **data plane** (`GET`/`PUT`/`DELETE /act/<obj>`, ADR-0023) has no
 per-object schema anywhere: it is real REST, but the host has no registered notion of what properties
 an object "should" have, so there is nothing for a generator to iterate.
 

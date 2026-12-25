@@ -1,7 +1,7 @@
 ---
 status: accepted
 summary: >-
-  `POST /v1/modules` takes an optional `description` (strict UTF-8, at most 1024 bytes, refused not truncated). It is carried unredacted in the verb descriptor (discovery, `:meta`, `/openapi.json`, the `/mcp` facet), re-declared on each POST, preserved by code-only paths, with no feature token and no schema change.
+  `POST /act/modules` takes an optional `description` (strict UTF-8, at most 1024 bytes, refused not truncated). It is carried unredacted in the verb descriptor (discovery, `:meta`, `/openapi.json`, the `/mcp` facet), re-declared on each POST, preserved by code-only paths, with no feature token and no schema change.
 ---
 # ADR-0102 — Verb description: declared at deploy, carried in discovery
 
@@ -17,7 +17,7 @@ summary: >-
 
 ## Decision
 
-### D1 — `POST /v1/modules` accepts an optional `description`
+### D1 — `POST /act/modules` accepts an optional `description`
 
 **The parameter.** A new optional query parameter, `description`.
 - Its value is the percent-decoded string, which is UTF-8. The host decodes it strictly from the raw query string and refuses invalid UTF-8 with `400 invalid-input`; it never passes through the lossy query extractor. This holds for `description` only: the other string fields of `UploadParams` (`verb`, `produces`, `lang`, …) go through the extractor's lossy fallback, which replaces invalid bytes with U+FFFD. So `description` is deliberately not an `UploadParams` field (`strict_decode_description` in `management.rs`).
@@ -40,7 +40,7 @@ When not declared, the key is **absent**, never `""` and never `null`.
 
 ### D3 — Lifecycle
 
-**Replacement through `POST /v1/modules` re-declares it.** That profile restates every declaration on each upload, as it does for `produces`. A replacement that omits `description` leaves the verb with none.
+**Replacement through `POST /act/modules` re-declares it.** That profile restates every declaration on each upload, as it does for `produces`. A replacement that omits `description` leaves the verb with none.
 
 **A write-grantee may declare or change it.** A write-grantee's replacement ([ADR-0060](0060-verb-redeploy-write-acl.md) D2) may set it. Unlike `exec`, `runs_as` and `invoker` (owner-only checks), a description lends no authority. It documents code the grantee is already authorized to replace.
 
@@ -67,7 +67,7 @@ The schema gets **no `maxLength`**. The 1024-byte bound is this host's deploy-ti
 
 One new paragraph goes in `spec/draft-byrd-restact-protocol-00.md` §"Verb declaration (deployment profile)" {#deployment}. It is inserted **after** the paragraph that ends "…so a verb's deployment is portable rather than reference-only." and **before** the paragraph that begins "**Replacement.**". The profile paragraph's own list and its MUSTs are unchanged: the description is outside "every declaration above".
 
-> **Description (OPTIONAL).** A deployment MAY also declare a **description**: prose, for people and for models, stating what the verb does and what input it expects. It is documentation, not a declaration of behavior: it has no effect on invocation, authorization, or any other property, and a server does not interpret it. A server that accepts one MUST reflect it verbatim in the verb's discovery entry and `meta` ({{discovery}}, {{verb-properties}}), MAY bound its length, and MUST refuse a description over that bound rather than truncate it. A replacement of the verb's code alone (`PUT …:verb/code`, or a rollback, {{verb-history}}) preserves the description; a deployment through a profile that declares the verb's properties re-declares it. The reference profile carries it as the `description` query parameter of `POST /v1/modules`. A description is disclosed wherever discovery is, including to unauthenticated callers, and it is authored by whoever deployed the verb: a client that presents it to a model SHOULD attribute it to the verb's deployer and treat it as untrusted input, like any other deployer-authored data.
+> **Description (OPTIONAL).** A deployment MAY also declare a **description**: prose, for people and for models, stating what the verb does and what input it expects. It is documentation, not a declaration of behavior: it has no effect on invocation, authorization, or any other property, and a server does not interpret it. A server that accepts one MUST reflect it verbatim in the verb's discovery entry and `meta` ({{discovery}}, {{verb-properties}}), MAY bound its length, and MUST refuse a description over that bound rather than truncate it. A replacement of the verb's code alone (`PUT …:verb/code`, or a rollback, {{verb-history}}) preserves the description; a deployment through a profile that declares the verb's properties re-declares it. The reference profile carries it as the `description` query parameter of `POST /act/modules`. A description is disclosed wherever discovery is, including to unauthenticated callers, and it is authored by whoever deployed the verb: a client that presents it to a model SHOULD attribute it to the verb's deployer and treat it as untrusted input, like any other deployer-authored data.
 
 ### D6 — Not provided
 
@@ -106,7 +106,7 @@ provides them, size-bounded, under the `verb-schemas` feature.
 
 ## Route length (restactd#862)
 
-A route longer than `RESTACT_MAX_ROUTE_BYTES` (default 1024) bytes, counting the longer of the decoded UTF-8 request route and its stored form (every `{name}` segment rendered `{id}`), is `400 invalid-input`, detail `route exceeds N bytes (got M)`, never truncated: every discovery surface repeats the route, so an unbounded one inflates them all. It is checked where a route can be created: `POST /v1/modules` (fresh or replacement) and `PUT :verb/code` / `PUT :verb/policy`, which shadow-create a registration at the request's concrete route when it resolves through a `{id}` wildcard or an inherited verb (ancestor walk). The variable is parsed once at boot; an empty, zero or non-integer value is a fatal refusal. Stored verbs at boot, reads, `DELETE :code`, `PUT :props`, rollback and reown are not checked, so a verb stored before the bound still loads and can be removed.
+A route longer than `RESTACT_MAX_ROUTE_BYTES` (default 1024) bytes, counting the longer of the decoded UTF-8 request route and its stored form (every `{name}` segment rendered `{id}`), is `400 invalid-input`, detail `route exceeds N bytes (got M)`, never truncated: every discovery surface repeats the route, so an unbounded one inflates them all. It is checked where a route can be created: `POST /act/modules` (fresh or replacement) and `PUT :verb/code` / `PUT :verb/policy`, which shadow-create a registration at the request's concrete route when it resolves through a `{id}` wildcard or an inherited verb (ancestor walk). The variable is parsed once at boot; an empty, zero or non-integer value is a fatal refusal. Stored verbs at boot, reads, `DELETE :code`, `PUT :props`, rollback and reown are not checked, so a verb stored before the bound still loads and can be removed.
 
 ## U+0000 (restactd#863, ADR-0140)
 

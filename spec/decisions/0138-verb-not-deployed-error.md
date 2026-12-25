@@ -66,7 +66,7 @@ the execute check, as they were before this change, so a target at the depth lim
 absent answers `verb-not-deployed`. Neither order reveals anything the other hides. Every row not
 marked new is today's behaviour.
 
-#### D2.1 Direct invocation (`GET /v1/<path>:<fn>`, `HEAD`, `POST /v1/<path>:<action>`)
+#### D2.1 Direct invocation (`GET /act/<path>:<fn>`, `HEAD`, `POST /act/<path>:<action>`)
 
 | # | Request or state | Answer |
 |---|---|---|
@@ -109,7 +109,7 @@ guards its descendants. C5 applies only when none holds one.
 | A2 | A candidate accessor resolves | an ordinary invocation, H5 to H10 |
 | A3 | The accessor resolved at the dispatch pre-check and was undeployed before the call | `404 not-found`; the bare-path handler rewrites `verb-not-deployed` |
 | A4 | Dispatch skipped (sub-token, secrets-mount path, dispatch off) | the data plane |
-| A5 | Explicit accessor route (`GET /v1/pet/dog:get`) | a direct invocation: `verb-not-deployed` when no `get` resolves |
+| A5 | Explicit accessor route (`GET /act/pet/dog:get`) | a direct invocation: `verb-not-deployed` when no `get` resolves |
 | A6 | An accessor composing child accessors | C1 to C10 per child |
 | N1 | A native verb at the key the route resolves to | runs like an upload; an upload at the same key shadows it (ADR-0052) |
 | N2 | No native and no upload resolve | `verb-not-deployed` |
@@ -169,8 +169,8 @@ defence in depth.
 ### D4. No existence oracle
 
 - **Objects.** Resolution reads no object data or ACL (B3, P3), so H4 is the same for a readable
-  object, an unreadable one or nothing: bob's `POST /v1/alice-private/x:nosuch` and
-  `POST /v1/never-stored/x:nosuch` get the same status, code and detail.
+  object, an unreadable one or nothing: bob's `POST /act/alice-private/x:nosuch` and
+  `POST /act/never-stored/x:nosuch` get the same status, code and detail.
 - **Verbs.** The code reveals only "a definition resolves for this route", which anyone can compute
   from reference discovery and the resolution rules. A server that withholds verbs is bound by P4.
 - **Order.** H1 and H2 come first and do not depend on resolution; a path-scoped sub-token cannot

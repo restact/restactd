@@ -51,7 +51,7 @@ write validation in `object_put` (per-property write ACL with the declaring owne
 the object-level `$policy.write` for undeclared properties, first-writer-owns, per-object size caps,
 atomic read-modify-write under the target's lock) is in **`ExecCtx::write_object_props`**,
 shared by the data plane (`WasmtimeExecutor::object_put` delegates) and `set-at`. So a `set-at`
-write is gated **exactly as a data-plane `PUT /v1/<path>` by the same caller** — the cross-object
+write is gated **exactly as a data-plane `PUT /act/<path>` by the same caller** — the cross-object
 write-policy intersection. A verb is never a confused deputy: it can only write what its
 runs-as-caller principal could write directly. `set-at` additionally rejects the reserved `@`/`$`
 namespaces (a verb may not set another object's `$policy`/`$owner` or forge `@shared` state) and
@@ -72,10 +72,10 @@ later traps; this is acceptable (each write was independently authorized for the
 
 **3. `shape`/`shape-at` are read-only and ACL-filtered**, reusing the same read core (`object_get`'s
 logic was likewise extracted to `ExecCtx::read_object`, so the data plane and the capability share one
-read path). `properties` are exactly the names a `get`/`GET /v1/<obj>` would expose (object-level
+read path). `properties` are exactly the names a `get`/`GET /act/<obj>` would expose (object-level
 `$policy.read` gate + per-property read ACL + value inheritance). `children` are the direct child
 object paths (one segment deeper) that have stored data and pass the caller's read gate (mirroring
-`GET /v1`). `verbs` are the verb names invokable on the concrete path — resolved up the path ancestry
+`GET /act`). `verbs` are the verb names invokable on the concrete path — resolved up the path ancestry
 and `{id}` patterns (`Registry::visible_resolvable_verbs`), so an entity instance sees the verbs bound to its
 `{id}` definition. A name is listed only when the verb that resolves for it is visible to the frame's
 principal, by discovery's rule ([ADR-0139](0139-policy-filtered-verb-listing.md) D4).

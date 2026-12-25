@@ -21,9 +21,9 @@ profile" deferral of the subscription section.
 Without the gate, on a host with auth on, `RESTACT_POLICY_INHERITANCE=1` and
 strict object binding:
 
-1. Alice owns `alice/secret`. Bob has no read on it: his `GET /v1/alice/secret` and his SSE subscribe
+1. Alice owns `alice/secret`. Bob has no read on it: his `GET /act/alice/secret` and his SSE subscribe
    to that topic both return `404`, the existence-hiding refusal.
-2. Bob sends `POST /v1/subscriptions {"topic":"alice/secret","target":"bob/x:react"}` and would get back
+2. Bob sends `POST /act/subscriptions {"topic":"alice/secret","target":"bob/x:react"}` and would get back
    **`201`**.
 3. Bob's target action would then fire on Alice's writes. It would receive the host-built payload `{event, topic,
    data, seq, subscription}`. For a lifecycle auto-publish, `data` is `{"event":"onChange","object":
@@ -51,7 +51,7 @@ gate exists to prevent exactly this.
 
 ### What the host already has (reused here, not reinvented)
 
-- `Executor::object_directly_readable(path, principal)` asks whether a `GET /v1/<path>` by this
+- `Executor::object_directly_readable(path, principal)` asks whether a `GET /act/<path>` by this
   principal would return `200` rather than `404`, meaning the object exists and its effective object
   read policy admits the principal. The effective policy is the object's own `$policy`, else the
   nearest marked anchor's, else the default. This function is already the per-delivery gate for
@@ -247,7 +247,7 @@ in D5's metrics budget, which this change does not need.
 A stored subscription whose registrant cannot read its topic is **not**
 deleted, migrated, disabled or swept at boot. The delivery gate applies to every subscription the
 host holds, so it does not deliver. Its first skip logs a `warn` line naming it. Its owner still sees it
-in `GET /v1/subscriptions` and can delete it, and listing it discloses nothing beyond the topic string
+in `GET /act/subscriptions` and can delete it, and listing it discloses nothing beyond the topic string
 the owner typed. A boot-time sweep was considered and rejected (alternative H).
 
 ### D5 — Policy changes, inheritance, deletion and re-creation
@@ -329,7 +329,7 @@ Each case needs alice and bob tokens and a JS source tier and skips cleanly with
   existence just as well, but a `400` says the request is malformed. For a well-formed request on a
   topic the caller cannot read, that is false, and it invites retries. A verb route's existence is
   public (discovery, `OPTIONS`); a topic's is ACL-protected. `404 not-found` is byte-for-byte the
-  refusal the same requester gets from `GET` and SSE. A client only posts to `/v1/subscriptions` when
+  refusal the same requester gets from `GET` and SSE. A client only posts to `/act/subscriptions` when
   `verb-subscriptions` is advertised, so a `404` from it means a refused topic, not a missing endpoint.
 - **E. Keep subscribe-before-create.** Admit a registration when the topic is directly readable OR
   its governing context (anchor or default, ignoring the object's own state) admits the registrant,

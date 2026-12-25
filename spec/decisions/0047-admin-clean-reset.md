@@ -31,7 +31,7 @@ process (its auth config, its warm caches, its uptime).
 ## Decision
 
 Add an **opt-in** operator endpoint, **`POST /admin/reset`** (top-level, beside `/healthz` — host
-operator surface, not a `/v1` protocol resource), whose contract is **equivalence to "stop the
+operator surface, not a `/act` protocol resource), whose contract is **equivalence to "stop the
 process, delete the durable state, start the process"** — without restarting:
 
 - **Wiped**: the store in full (`Store::wipe_all`: blobs, deployments, object state + index,

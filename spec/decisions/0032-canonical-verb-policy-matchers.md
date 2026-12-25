@@ -29,7 +29,7 @@ write}` change from a single `Visibility` to a `Vec<Subject>`: each action is a 
 matchers, and `Policy::allows(action, principal)` grants iff **some** matcher in the list admits the
 principal (default-deny; an empty list admits no one). This is exactly the model `PropAcl` and
 `ObjectPolicy` already use, so the engine (`Subject::matches`) is shared and the three policy surfaces
-speak one vocabulary. `public`/`owner` remain the common case. A verb born through `POST /v1/modules` is owner-only for
+speak one vocabulary. `public`/`owner` remain the common case. A verb born through `POST /act/modules` is owner-only for
 `read`, `execute` and `write` (`Policy::owner_only`, ADR-0108); `Policy::default_for` keeps the
 public-read/execute, owner-write profile for other sites.
 

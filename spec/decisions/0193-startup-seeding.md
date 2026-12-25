@@ -36,7 +36,7 @@ directory, a missing directory or a missing manifest refuses boot. `RESTACT_EXAM
 
 ### D2 — The manifest
 Each directory holds `restact-seed.json`: `{"restact_seed": 1, "entries": [...]}`, strict JSON, unknown fields refused, at most
-1 MiB and 4096 entries. A verb entry carries the `POST /v1/modules` parameters by their HTTP names (`verb`, `kind`, `exec`,
+1 MiB and 4096 entries. A verb entry carries the `POST /act/modules` parameters by their HTTP names (`verb`, `kind`, `exec`,
 `calls`, `compose`, `object`, `event`, `llm`, `produces`, `fuel`, `mem_mb`, `wall_ms`, `description`) and a `module` path whose
 extension sets the media type and the cap (`MAX_MODULE_BYTES` for wasm, `MAX_SOURCE_BYTES` for scripts). Two defaults differ from
 HTTP: the policy is `default_for("anonymous")` with `exec` replacing `execute`, and every grant defaults to `deny`.

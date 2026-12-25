@@ -27,8 +27,8 @@ moves to its own proposed ADR.
 
 **The hijack (#292).** Under `strict`, the binding gate (`management::object_binding_gate_decide`)
 tests the owner of a route's deepest concrete ancestor only when that ancestor exists. Measured:
-alice `PUT /v1/ws/1` (204); bob `PUT /v1/ws` (204), so bob owns the ancestor; bob deploys `ws:get`
-with `exec=public` (201); alice's `GET /v1/ws/1` returns bob's output. Accessor dispatch
+alice `PUT /act/ws/1` (204); bob `PUT /act/ws` (204), so bob owns the ancestor; bob deploys `ws:get`
+with `exec=public` (201); alice's `GET /act/ws/1` returns bob's output. Accessor dispatch
 (`server/dispatch.rs`, `accessor_for_method`; ADR-0031/0037) walks the ancestry and invokes the
 resolved verb as the caller, so alice's own PUT/PATCH/DELETE on `ws/1` runs bob's code with alice's
 authority.
@@ -359,7 +359,7 @@ The defender is the owner of an existing object, plus every visitor who acts on 
   Its companion rule: **definitions never outlive their anchor's ownership.** A definition's
   anchor is `registry::concrete_ancestor(route)`, the function the coupled deploy gate already uses
   (`management.rs:350`).
-  - **Deleting the anchor (amends ADR-0030).** A coupled `DELETE /v1/X` also removes every
+  - **Deleting the anchor (amends ADR-0030).** A coupled `DELETE /act/X` also removes every
     definition anchored at X, store-listed, under ADR-0030's fail-closed precheck (step 1c,
     restact#373, implemented). The cascade is the plain rule, not gated on a token.
   - **Creating above a definition.** The probe counts foreign definitions (D3).
@@ -611,7 +611,7 @@ would then promise a refusal the host never makes.
 
 **Q5. Migration.** Refusing at boot when a claimed ancestor exists, or re-owning it automatically,
 would be retroactive and destructive. An operator admin route
-(`GET /v1/admin/ancestry-audit`, operator-only, delegated tokens refused) would avoid a restart,
+(`GET /act/admin/ancestry-audit`, operator-only, delegated tokens refused) would avoid a restart,
 at the cost of a new HTTP surface, a new auth path, OpenAPI entries and tests. A background audit
 after the listener binds would add a second run mode, a full-store scan on a serving node and
 duplicate runs across PostgreSQL replicas, and its test would have to scrape logs on a live host.
@@ -770,7 +770,7 @@ Details pass through) and the `plugins/` skills all see the same 409 and detail.
   inheritance off the window stays, and gives a creator nothing beyond H2, because creating X earlier, which D1 always
   allows, reaches the same state. D1's invariant names H7b, with H8, as its exceptions.
 - **H8, the Fs crash window.** On Fs an object's state file is written before its index entry, so a crash or a killed
-  isolation worker between the two leaves a committed object unindexed; the probe and `GET /v1` miss it until that
+  isolation worker between the two leaves a committed object unindexed; the probe and `GET /act` miss it until that
   path's next write. The lock-free fast path of a repeat write has a similar window: a DELETE between its `stored_owner`
   read and its state write. A damaged `objects.log` is not part of H8: it is an error. Tracked as restact#731.
 

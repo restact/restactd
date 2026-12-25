@@ -79,7 +79,7 @@ facet.** Every `POST /mcp` is authenticated, before its message is read
 (trusted headers → OIDC/JWKS → HS256 bearer, `host/src/auth.rs`), resolving to the same
 `Principal` — the facet confers **no capability beyond the presented bearer**, and an
 unauthenticated caller resolves to the anonymous principal exactly as it would on
-`GET /v1/...`. Consequences, stated explicitly:
+`GET /act/...`. Consequences, stated explicitly:
 
 - On an anonymous-open host, the facet is anonymous-open too — the same posture, one more
   door. Operators gate the facet with the same perimeter they gate the HTTP plane with.
@@ -125,9 +125,9 @@ where a counterpart exists. The six tools are `call_function`, `call_action`, `g
   without a second protocol. This is the facet's replacement for the bridge's dynamic
   catalog: discovery stays the single source of truth; it is *served through* a stable
   tool rather than *compiled into* per-route tools.
-- **`list_objects`** — the collection listing (`GET /v1`), prefix/page parameters as the
+- **`list_objects`** — the collection listing (`GET /act`), prefix/page parameters as the
   bridge's tool of the same name.
-- **`get_object`** — one object's stored representation (`GET /v1/<path>`).
+- **`get_object`** — one object's stored representation (`GET /act/<path>`).
 
 All six are thin translations onto the host's **existing internal dispatch** — the same
 code paths, the same policy evaluation, the same quota metering as the equivalent HTTP

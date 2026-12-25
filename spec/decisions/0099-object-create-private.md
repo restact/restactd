@@ -165,7 +165,7 @@ critical section, against the freshly reloaded attrs — the same place
 1. **The path holds no stored data.** The notion is `write_object_props_pre`'s `was_created =
    fresh.is_empty()`
    which the host's own comment calls *"the same notion of
-   existence the object listing (`GET /v1`) uses"* — **not** `check_creation_gate`'s
+   existence the object listing (`GET /act`) uses"* — **not** `check_creation_gate`'s
    `$owner`-present test. The difference is a hole: the buffered bound
    `object.set` writes an object's data **without** stamping `$owner` (the commit
    path passes `stamp_owner: false`), so an object first written that way holds content and no `$owner`. An

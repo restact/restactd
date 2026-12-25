@@ -48,7 +48,7 @@ callers could plausibly want "perform one outbound request with a secret spliced
 1. An **uploaded verb**. Raw outbound HTTP from the guest is exactly the capability `world.wit`
    refuses ("intentionally NO wasi:sockets"); ADR-0051 was rejected for brokering it generically.
    Verbs get *typed* interfaces ([ADR-0095]), never this surface.
-2. **Any HTTP client**, via a new host route. That would mint a new route family beside `/v1` for a
+2. **Any HTTP client**, via a new host route. That would mint a new route family beside `/act` for a
    single consumer's topology, and make the host's outbound reach a public affordance gated only
    by policy — one policy mistake from an open relay.
 3. **The embedder's own code** — a native route or native verb registered through the [ADR-0052]
@@ -190,7 +190,7 @@ Normative obligations on the surface, independent of its exact Rust shape:
    owner by appending one header. A request with no credential resolves
    anonymous and so yields `egress-denied`, structurally rather than by a separate check. A request
    that presents a credential which fails verification never reaches the handler: it is answered
-   `401` with the `/v1` body. An **anonymous** principal is refused unconditionally
+   `401` with the `/act` body. An **anonymous** principal is refused unconditionally
    (`egress-denied`, rule `anonymous`) — a credentialed outbound call on behalf of nobody is
    unattributable. A path-scoped sub-token ([ADR-0092]) is refused centrally, the [ADR-0093] D3
    precedent: its v1 authority is one read operation and nothing this surface does is that.
@@ -482,7 +482,7 @@ value stays unusable until its owner rewrites it.
 
 ## What is NOT asked
 
-- **No HTTP route.** The host mints no `/v1/…:egress` or similar. An embedder that wants its
+- **No HTTP route.** The host mints no `/act/…:egress` or similar. An embedder that wants its
   clients to reach a mediated call registers its own route and inherits every bound above.
 - **No verb-tier access** — not uploaded verbs (no WIT), not native verbs (D2.2). Verbs get typed
   interfaces ([ADR-0095]).
@@ -514,7 +514,7 @@ value stays unusable until its owner rewrites it.
   is trusted anyway") — rejected: the embedder's *binary* is trusted, but every string it formats
   is one log line from a model-visible context, and the D7 invariant is only provable when the
   host never hands the bytes over. Splice-and-send keeps the proof local to one module.
-- **A generic host HTTP route (`POST /v1/egress`)** — rejected: a public relay affordance gated
+- **A generic host HTTP route (`POST /act/egress`)** — rejected: a public relay affordance gated
   only by policy, a new route family for one topology, and a surface a second implementation
   would not recognize.
 - **A `use` policy action** — rejected (D3): a migration for a distinction no consumer draws.

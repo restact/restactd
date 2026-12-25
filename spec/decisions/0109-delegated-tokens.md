@@ -89,8 +89,8 @@ Rules:
 
 ### D2 — The grants API
 
-Routes live under `/v1/tokens/` (which `POST /v1/tokens/sub` already claims): `POST` and `GET
-/v1/tokens/grants`, `GET`/`PATCH`/`DELETE /v1/tokens/grants/{id}`. The wire uses snake_case, like the sibling
+Routes live under `/act/tokens/` (which `POST /act/tokens/sub` already claims): `POST` and `GET
+/act/tokens/grants`, `GET`/`PATCH`/`DELETE /act/tokens/grants/{id}`. The wire uses snake_case, like the sibling
 sub-token endpoint. The draft specifies the request and response shapes. The decisions:
 
 - `POST` takes `actor` (a subject) or `client` (D8), then `read_only?`, `ttl_seconds?` (clamped to
@@ -112,7 +112,7 @@ A user interface's "active permissions" view is `GET` plus `DELETE`; an Ask-mode
 
 ### D3 — The exchange (RFC 8693)
 
-`POST /v1/tokens/exchange`, `application/x-www-form-urlencoded`, as RFC 8693 §2.1 defines it. The draft
+`POST /act/tokens/exchange`, `application/x-www-form-urlencoded`, as RFC 8693 §2.1 defines it. The draft
 specifies the parameters (`grant_type`, `subject_token` = the grant id, `subject_token_type`, `actor_token`
 and its type) and the `urn:restact:` token-type URIs. `actor_token` is **the actor's proof**: for a principal
 actor its own ordinary bearer; for a client actor the grant secret (D8).
@@ -334,7 +334,7 @@ schedule, an anonymous `GET` of a public function, or a hook.
 
 A delegated principal is refused `403` `delegation-bound` for every method of the grants API (D2), the exchange
 (as the caller or as the `actor_token`, D3), client-actor redemption (D8), and sub-token minting
-(`POST /v1/tokens/sub`). Delegation draft §Path-scoped sub-tokens' rule 2 gains the converse: a sub-token is refused `403`
+(`POST /act/tokens/sub`). Delegation draft §Path-scoped sub-tokens' rule 2 gains the converse: a sub-token is refused `403`
 on the grants API and as the exchange's `actor_token`. A sub-token or delegated token in the exchange's
 `Authorization` header is the D3 step 1 `400`, which comes first.
 
@@ -404,11 +404,11 @@ For an actor that is a program on the user's machine with no principal of its ow
 flow follows RFC 8252 loopback sign-in with RFC 7636 PKCE (the Delegation draft, §Client actors, specifies it):
 
 1. The program starts a loopback listener and opens a sign-in page with a `code_challenge`.
-2. That page, in the user's own session, calls `POST /v1/tokens/grants` with a `client` member
+2. That page, in the user's own session, calls `POST /act/tokens/grants` with a `client` member
    (`label`, `code_challenge`, `code_challenge_method: "S256"`).
 3. The host assigns the actor id `client:<random>` and returns the grant plus a one-time `code` (at most 120 s).
 4. The page relays the code to the listener.
-5. The program calls the unauthenticated `POST /v1/tokens/grants/redeem` with `{code, code_verifier}`.
+5. The program calls the unauthenticated `POST /act/tokens/grants/redeem` with `{code, code_verifier}`.
 6. The host checks the S256 verifier and returns `{grant_id, grant_secret, actor}`, exactly once.
 
 Decisions:
@@ -464,7 +464,7 @@ Decisions:
 
 ### D10 — The provenance facet (`object-provenance`)
 
-`GET /v1/<obj>?meta=provenance` returns `created` and `updated` members, each `{subject, actor?, at}`; the Delegation
+`GET /act/<obj>?meta=provenance` returns `created` and `updated` members, each `{subject, actor?, at}`; the Delegation
 draft (§The provenance facet) specifies the shape.
 
 - It covers every committed mutation of the object, not only delegated ones: data-plane and capability writes,
@@ -526,8 +526,8 @@ tasks; a consumer's own defaults are its choices under that ceiling.
 
 **When it is advertised.** The reference host advertises `delegated-tokens` only when it can sign
 (`RESTACT_JWT_SECRET` set, the same live-state rule as `path-scoped-tokens`) and the operator has not switched
-delegation off. **Until then nothing is served**: the grants API (including `/v1/tokens/grants/redeem`) and
-`/v1/tokens/exchange` answer `404`, and authentication refuses every delegated token with `401`, so no grant
+delegation off. **Until then nothing is served**: the grants API (including `/act/tokens/grants/redeem`) and
+`/act/tokens/exchange` answer `404`, and authentication refuses every delegated token with `401`, so no grant
 or client secret can be minted before its enforcement exists.
 
 **The off switch fails closed.** `RESTACT_DELEGATION` is trimmed and compared without case: unset or `on` means
@@ -544,9 +544,9 @@ switches (`env_bool`), except that an unrecognized value is refused rather than 
   not live, even one another node created after it booted. Mixed settings fail closed.
 
 **Reserved paths.** The object paths `tokens/grants` (and everything beneath it) and `tokens/exchange` under
-`/v1/` are reserved on every server, whether or not it advertises delegation, as `/v1/tokens/sub` is: an object
+`/act/` are reserved on every server, whether or not it advertises delegation, as `/act/tokens/sub` is: an object
 created there while the feature was off would otherwise be shadowed when it turned on. The routes are static,
-beside the `/v1/{*path}` wildcard.
+beside the `/act/{*path}` wildcard.
 
 ### D13 — Secret values stay the user's to type
 
@@ -642,7 +642,7 @@ a workspace. Unlike ADR-0084's case, the decisive consumer is a refusal, and a r
 - **The grant id in reader-visible traces** (a provenance `grant` member, history `deployedGrant`): it would
   link every object the agent touched to the user whose grant it is (D10).
 - **`actor()` behind ADR-0084's deploy grant**: it fails open for its main consumer (D11).
-- **`/v1/grants` at the top level**: it would shadow an application's `grants` object; `/v1/tokens/` is claimed.
+- **`/act/grants` at the top level**: it would shadow an application's `grants` object; `/act/tokens/` is claimed.
 - **Errors in RFC 6749's shape and statuses**: this protocol has one error contract; the `error` member keeps
   OAuth libraries working.
 - **A host "no self-grant" rule** (refusing a delegated policy write naming the actor's own principal). It is

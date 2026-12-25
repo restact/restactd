@@ -23,14 +23,14 @@ just never auto-fired.
 The gap was the HTTP trigger: `:get`/`:update`/`:create`/`:delete` map cleanly onto the standard
 methods, but `:set` ("set a property") and `:list` ("list the members") have no *new* method to claim —
 REST:ACT addresses objects by path, and a property is a member of an object's representation, not a
-separate path, so there is no `/v1/<obj>/<prop>` single-property route to hang `:set` on.
+separate path, so there is no `/act/<obj>/<prop>` single-property route to hang `:set` on.
 
 ## Decision
 
 Dispatch `:set` and `:list` by giving each a **preference-ordered slot on an existing method**, so the
 first accessor actually deployed handles the request:
 
-| HTTP on `/v1/<obj>` | accessor preference order | kind |
+| HTTP on `/act/<obj>` | accessor preference order | kind |
 |---|---|---|
 | `GET` | `:get` (own representation) → `:list` (collection members) | function |
 | `PUT` | `:update` (full replace) | action |
@@ -38,7 +38,7 @@ first accessor actually deployed handles the request:
 | `POST` | `:create` | action |
 | `DELETE` | `:delete` | action |
 
-- **`:list` is the collection-enumeration GET handler.** On `GET /v1/<obj>` the host prefers `:get`
+- **`:list` is the collection-enumeration GET handler.** On `GET /act/<obj>` the host prefers `:get`
   (the object's own representation); if no `:get` resolves but `:list` does, it dispatches `:list` — the
   object is treated as a collection and the verb returns its members. An owner picks the role of a
   GET-able object by *which* accessor they deploy. (The `?meta=…` channel still takes precedence over
@@ -62,7 +62,7 @@ first accessor actually deployed handles the request:
   preference list.
 - The `:get`→`:list` and `:set`→`:update` fall-throughs are **back-compatible**: an object that deploys
   only the ADR-0031 accessors behaves exactly as before. The new names activate only when deployed.
-- Mapping `:set` to `PATCH` (partial update) rather than inventing `/v1/<obj>/<prop>` keeps object
+- Mapping `:set` to `PATCH` (partial update) rather than inventing `/act/<obj>/<prop>` keeps object
   addressing intact (a path segment is always a child object, never a property) and matches the draft's
   `PATCH` = "partially updates" semantics; the verb decides whether it sets one member or several.
 
@@ -79,9 +79,9 @@ first accessor actually deployed handles the request:
   for a `PATCH`. This matches the
   "first deployed candidate handles it" intent; an owner who wants the entity-level handler to win
   should deploy the same accessor name there.
-- **`:list` is a verb-computed member enumeration, distinct from the `GET /v1` object listing**
+- **`:list` is a verb-computed member enumeration, distinct from the `GET /act` object listing**
   ([ADR-0028]): the latter is the host's ACL-filtered, paginated object index; a `:list` accessor is an
-  owner's function returning whatever shape it computes (it does not honor the `GET /v1` query
+  owner's function returning whatever shape it computes (it does not honor the `GET /act` query
   grammar, ADR-0038/ADR-0053). And because `GET` prefers `:get`, **deploying a `:get` on a path that already has a
   `:list` silently flips that path's GET from member-enumeration to own-representation, with no
   client-visible signal** — an authoring sharp edge worth knowing (deploy `:get` *xor* `:list` per path).
@@ -91,7 +91,7 @@ first accessor actually deployed handles the request:
   DOES fire `onChange`; only a request that makes no object write fires nothing.
 - The broader Collections query conventions and the JSON:API alternative representation
   (`application/vnd.api+json`) are out of scope; this ADR is the accessor-completion slice only.
-- **Alternative considered, rejected:** a dedicated `/v1/<obj>/<property>` single-property route for
+- **Alternative considered, rejected:** a dedicated `/act/<obj>/<property>` single-property route for
   `:set` — rejected because it collides with object addressing (a path segment already names a child
   object), and `PATCH` already expresses "set named members" without new grammar. Also rejected: making
   `:list` a *separate* GET trigger keyed on a query param — the deploy-time choice (`:get` vs `:list`) is
