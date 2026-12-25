@@ -6,6 +6,7 @@ use super::{ExecCtx, InvokeError};
 use crate::auth::Principal;
 use crate::telemetry::facade::TARGET_ANCESTRY;
 use serde_json::Value;
+use std::cell::Cell;
 
 /// What a write that lost its anchor or a parent to another write answers. It names no object.
 pub(super) const MOVED_DETAIL: &str = "the policy that governs this object changed while the write was in progress";
@@ -97,6 +98,18 @@ impl GovernorHold<'_> {
 /// A locked body's result.
 type Held = Result<(), InvokeError>;
 
+/// Set by a locked body whose refusal is made after the locks are released. Only
+/// [`ExecCtx::with_hidden_answer`] makes one.
+pub(super) struct MetHidden(Cell<bool>);
+
+impl MetHidden {
+    /// What the body returns in that refusal's place. It is never answered: the flag it sets replaces it.
+    pub(super) fn refuse(&self) -> InvokeError {
+        self.0.set(true);
+        InvokeError::NotFound
+    }
+}
+
 /// One acquisition around a body: the keys it takes exclusively, then shared.
 type Lock<'a> = dyn FnMut(&[&str], &[&str], &mut dyn FnMut() -> Held) -> Held + 'a;
 
@@ -141,6 +154,22 @@ impl ExecCtx {
             &mut |exclusive, shared, locked| self.coordinator.with_locks_shared(exclusive, shared, locked),
             body,
         )
+    }
+
+    /// [`Self::with_governed_locks`] on `path`. Where `body` called [`MetHidden::refuse`], `answer` makes the
+    /// refusal once the locked call has returned.
+    pub(super) fn with_hidden_answer(
+        &self,
+        path: &str,
+        answer: &dyn Fn() -> InvokeError,
+        body: &mut dyn FnMut(&mut GovernorHold<'_>, &MetHidden) -> Held,
+    ) -> Held {
+        let met = MetHidden(Cell::new(false));
+        let held = self.with_governed_locks(&[path], &mut |hold| body(hold, &met));
+        if met.0.get() {
+            return Err(answer());
+        }
+        held
     }
 
     /// Whether a write that takes an object's `$policy` from `before` to `after` puts it newly under

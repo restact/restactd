@@ -65,7 +65,7 @@ mod creation;
 mod data;
 mod deploy;
 mod governor_hold;
-use creation::{BlobCharge, Creation, SizedRow, ADMISSION};
+use creation::{BlobCharge, Creation, SizedRow, ADMISSION, AUTHORITY};
 pub(crate) use deploy::{begin_validation_ledger, effective_event_grant, effective_llm_grant, take_validation_spend};
 pub use deploy::{PreparedDeploy, PreparedReplace};
 use governor_hold::{with_governor_hold, GovernorHold, MOVED_DETAIL};
@@ -4252,7 +4252,8 @@ impl HostState {
             verdict: Some(&mut d.ancestry_checked),
             ..Creation::new(path, &self.principal, CreateOrigin::VerbFrame, "verb set-bytes")
         };
-        ctx.blob_write_gate(&d.stored_instance, None, &own, gate).map_err(object_write_error_to_ie)?;
+        ctx.blob_write_gate(&d.stored_instance, None, gate, |c| ctx.hidden_answer(c, &own()))
+            .map_err(object_write_error_to_ie)?;
         // Sized with the `$owner` a create stamps (restact#295). The storage check is advisory: the store's
         // commit check is the authoritative one.
         let mut candidate = d.instance_attrs.clone();
@@ -4347,7 +4348,8 @@ impl HostState {
             verdict: Some(&mut buf.ancestry_checked),
             ..Creation::new(path, &self.principal, CreateOrigin::VerbFrame, "verb set-bytes-at")
         };
-        let checked = ctx.blob_write_gate(&buf.stored, None, &own, gate).and_then(|_| {
+        let gated = ctx.blob_write_gate(&buf.stored, None, gate, |c| ctx.hidden_answer(c, &own()));
+        let checked = gated.and_then(|_| {
             let mut write = Creation {
                 held: true,
                 creates: buf.pending_create,
@@ -4446,70 +4448,65 @@ impl HostState {
             Some(b) => b,
             None => return Err(ie("internal", "foreign write buffer missing".into())),
         };
-        if buf.stored.is_empty() {
-            refuse_new_object_depth(&path).map_err(invoke_error_to_ie)?;
-        }
         let mut incoming = crate::store::Attrs::new();
         incoming.insert(name.clone(), value.clone());
-        // Governed-tree creation admission (ADR-0062 rule 5, extended by ADR-0085)
-        // + object-level write gate on the EFFECTIVE policy (own/inherited/
-        // default). A verb never writes `$policy`, so `policy_write_authorized=
-        // false` and `incoming.contains_key("$policy")` is always false — under
-        // the ADR-0085 gate an ungoverned foreign create by a verb always
-        // refuses. Re-checked authoritatively under the object lock at commit;
-        // this is the early buffer-time rejection.
-        let effective = ctx.effective_object_policy(&path, &buf.stored);
-        let checked = ctx
-            .check_creation_gate(&path, &buf.stored, &self.principal, incoming.contains_key("$policy"))
-            .and_then(|()| effective.require_resolved())
-            .map_err(|e| ctx.hidden_gate_refusal(&path, &buf.stored, &self.principal, false, e))
-            .and_then(|()| {
-                ctx.mount_own_grant_gate(&path, &buf.stored, &effective, &self.principal)
-                    .and_then(|()| {
-                        data::check_object_write(
-                            &ctx.registry,
-                            &path,
-                            &self.principal,
-                            &buf.stored,
-                            &incoming,
-                            &effective,
-                            data::WriteFlags { policy_write_authorized: false, pending_create: buf.pending_create },
-                        )
-                    })
-                    // The same shaping the direct write applies: a non-reader is
-                    // answered as the same write is at an empty path.
-                    .map_err(|e| {
-                        let hidden = Creation {
-                            incoming: &incoming,
-                            held: true,
-                            pending: pending_creates,
-                            no_subject: check_only,
-                            verdict: Some(&mut buf.ancestry_checked),
-                            ..Creation::new(&path, &self.principal, CreateOrigin::VerbFrame, "verb set-at")
-                        };
-                        let own = data::own_writes(&buf.attrs, &buf.wrote);
-                        ctx.hide_unreadable(&effective, &buf.attrs, &own, hidden, e)
-                    })
-            })
-            // ADR-0087: a buffered foreign `set-at` never CREATES a
-            // secrets-mount object; refused here, at the call (the commit-time
-            // recheck is the race backstop), so the guest sees the error rather
-            // than silently losing the invocation's write set. After the
-            // authorization gates, so a caller refused those is answered by them.
-            .and_then(|()| {
-                if ctx.is_secret_mount_path(&path) && !buf.attrs.contains_key("$owner") {
-                    Err(InvokeError::Forbidden(format!(
-                        "'{path}' is on the secrets mount and is born only through the 'seal' verb or a data-plane write"
-                    )))
-                } else {
-                    Ok(())
-                }
-            })
-            // ADR-0094 amendment item 6 / restact#327: refused HERE, at the call,
-            // AFTER the authorization gates (no existence oracle for the prefix),
-            // so the guest sees `connector-birth-ungoverned` instead of losing
-            // the write silently; the commit-time recheck is the race backstop.
-            .and_then(|()| ctx.connector_birth_check(&path, buf.stored.is_empty()))
+        // A verb never writes `$policy`, so an ungoverned create by a verb always refuses (ADR-0085). Refused at
+        // the call, so the guest sees the error; re-checked under the object lock at commit.
+        let authorized = if buf.stored.is_empty() {
+            let mut creation = Creation {
+                incoming: Some(&incoming),
+                held: true,
+                ..Creation::new(&path, &self.principal, CreateOrigin::VerbFrame, "verb set-at")
+            };
+            ctx.admit(AUTHORITY, &mut creation).map(drop)
+        } else {
+            let effective = ctx.effective_object_policy(&path, &buf.stored);
+            ctx.check_creation_gate(&path, &buf.stored, &self.principal, incoming.contains_key("$policy"))
+                .and_then(|()| effective.require_resolved())
+                .map_err(|e| ctx.hidden_gate_refusal(&path, &buf.stored, &self.principal, false, e))
+                .and_then(|()| {
+                    ctx.mount_own_grant_gate(&path, &buf.stored, &effective, &self.principal)
+                        .and_then(|()| {
+                            data::check_object_write(
+                                &ctx.registry,
+                                &path,
+                                &self.principal,
+                                &buf.stored,
+                                &incoming,
+                                &effective,
+                                data::WriteFlags { policy_write_authorized: false, pending_create: buf.pending_create },
+                            )
+                        })
+                        // The same shaping the direct write applies: a non-reader is
+                        // answered as the same write is at an empty path.
+                        .map_err(|e| {
+                            ctx.hide_unreadable(&effective, &buf.attrs, &self.principal, e, || {
+                                let hidden = Creation {
+                                    incoming: Some(&incoming),
+                                    held: true,
+                                    pending: pending_creates,
+                                    no_subject: check_only,
+                                    verdict: Some(&mut buf.ancestry_checked),
+                                    ..Creation::new(&path, &self.principal, CreateOrigin::VerbFrame, "verb set-at")
+                                };
+                                ctx.hidden_answer(hidden, &data::own_writes(&buf.attrs, &buf.wrote))
+                            })
+                        })
+                })
+                // ADR-0087: a buffered foreign `set-at` never CREATES a secrets-mount object, an
+                // ownerless one included. After the authorization gates, so a caller refused those
+                // is answered by them.
+                .and_then(|()| {
+                    if ctx.is_secret_mount_path(&path) && !buf.attrs.contains_key("$owner") {
+                        Err(InvokeError::Forbidden(format!(
+                            "'{path}' is on the secrets mount and is born only through the 'seal' verb or a data-plane write"
+                        )))
+                    } else {
+                        Ok(())
+                    }
+                })
+        };
+        let checked = authorized
             .and_then(|()| match ctx.overlay_final_violation(&path, &name, &buf.attrs) {
                 Some(m) => Err(InvokeError::PropertyFinal(m)),
                 None => Ok(()),
@@ -4533,7 +4530,6 @@ impl HostState {
                 };
                 ctx.admit(ADMISSION, &mut write).map(drop)
             });
-        drop(effective);
         if let Err(e) = checked {
             return Err(self.write_error(e));
         }
