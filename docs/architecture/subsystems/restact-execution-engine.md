@@ -102,4 +102,5 @@ object read plainly runs no frame, so the data plane (`data_plane_op`) judges th
 bound per page (`PageChecks`). Nothing else is judged at the
 HTTP, MCP or operation edge, so every way out of a frame must pass the judge. A covered frame also cuts the tree's
 record of host-minted codes back when it ends (`CoveredRecord`), so nothing its code chose stays attested. `TreeDeadline` tracks
-the earliest wall of the running frames, which bounds hook time.
+the earliest wall of the running frames, which bounds preparation and hook time; the hooks on a frame's result may also
+run the site's extra time past that frame's own wall, never past a wall around it or the request's deadline.

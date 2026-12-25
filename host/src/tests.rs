@@ -443,6 +443,8 @@ pub(crate) mod site_checks_result_tests;
 #[cfg(test)]
 pub(crate) mod site_checks_support;
 #[cfg(test)]
+pub(crate) mod site_checks_time_tests;
+#[cfg(test)]
 pub(crate) mod source_validate_budget_tests;
 /// restactd#183: the per-owner storage residency quota at the data plane and the embedding API.
 #[cfg(test)]

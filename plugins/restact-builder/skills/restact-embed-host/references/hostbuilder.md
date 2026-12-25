@@ -70,6 +70,7 @@ Rules on what leaves an address. Full text and an example: `docs/building-applic
 ```rust
   .register_site_check(scope: site_checks::Scope, revision, hook: impl Into<Hook>) -> Self
   .register_site_prepare(route, revision, prepare: Fn(&mut PrepareCall) -> impl IntoPreparation) -> Self
+  .site_check_time_ms(ms: u32) -> Self
 ```
 
 - `Scope::route("club/rules:pick")` / `Scope::under("club")` / `Scope::under("/")`: concrete, written without `/act`, matched
@@ -83,6 +84,7 @@ Rules on what leaves an address. Full text and an example: `docs/building-applic
   input and set `max_bytes`; `None` refuses. Over `:get`, a plain read of stored data is refused and a listing withholds the values.
 - Refusal = `422` `result-refused`; hook failure = `500`; late = `504` (a stored read's checks have 2,000 ms; so does one listing page, which then ends early with a `nextPageToken`); oversize prepared input = `413`.
 - Hooks block the call's thread, cannot be interrupted, must not call the server, are charged to no quota.
+- `site_check_time_ms`: extra ms for checks, 0 (default) to 30,000, more refuses to start. Added to the 2,000 ms of a stored read and of a listing page (once per page); a call's checks may run that long past the verb's wall, never past a calling verb's wall or the request deadline. Guests and `prepare` get none. A waiting call keeps its wasm permit and slot longer, a listing its blocking-read permit.
 - Refuses to start under `RESTACT_ISOLATION=process`.
 
 ## Native verbs

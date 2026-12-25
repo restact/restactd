@@ -54,6 +54,8 @@ enum Cell {
         worker_registers: bool,
     },
     Judged,
+    /// A served read whose check outlasts the 2,000 ms a read has without the site's extra time.
+    SlowRead,
     /// A stored object is judged on the read, over each store.
     JudgedObject {
         store: Backing,
@@ -72,12 +74,26 @@ enum Backing {
 }
 
 /// Each cell's name, the list its host registers, and what it asserts.
-const CELLS: [(&str, &str, Cell); 24] = [
+const CELLS: [(&str, &str, Cell); 30] = [
     ("the_server_hands_its_checks_to_the_engine", "refusing", Cell::Judged),
     ("a_valid_registration_boots", "valid", Cell::Boots { env: &[] }),
     ("events_off_needs_no_events_skip", "no_events_skip", Cell::Boots { env: EVENTS_OFF }),
     ("http_verbs_off_needs_no_responses_skip", "no_responses_skip", Cell::Boots { env: HTTP_OFF }),
     ("a_held_port_stops_a_valid_host", "valid", Cell::HeldPortStopsAValidHost),
+    ("a_check_time_of_zero_boots", "time_zero", Cell::Boots { env: &[] }),
+    ("a_check_time_of_30000_boots", "time_max", Cell::Boots { env: &[] }),
+    ("a_check_time_without_registrations_boots", "time_alone", Cell::Boots { env: &[] }),
+    (
+        "a_check_time_over_30000_refuses_boot",
+        "time_over",
+        Cell::Refuses { isolated: false, says: &["site_check_time_ms", "0 to 30000"] },
+    ),
+    (
+        "a_check_time_over_30000_refuses_boot_without_registrations",
+        "time_over_alone",
+        Cell::Refuses { isolated: false, says: &["site_check_time_ms", "0 to 30000"] },
+    ),
+    ("a_stored_read_has_the_sites_extra_time", "slow_objects", Cell::SlowRead),
     ("a_pattern_scope_refuses_boot", "pattern", Cell::Refuses { isolated: false, says: &["zq-entry/{id}"] }),
     (
         "a_scope_with_a_newline_refuses_boot_in_one_line",
@@ -131,6 +147,14 @@ fn reject(_: &SiteResult<'_>) -> bool {
     false
 }
 
+/// Longer than a stored read's own time.
+const SLOW: Duration = Duration::from_millis(3_000);
+
+fn slow_accept(_: &SiteResult<'_>) -> bool {
+    std::thread::sleep(SLOW);
+    true
+}
+
 fn refuse(_: &mut PrepareCall<'_>) -> Option<Preparation> {
     None
 }
@@ -144,6 +168,11 @@ fn check(b: HostBuilder, scope: Scope, revision: &str, but: Option<Skip>) -> Hos
 fn register(b: HostBuilder, case: &str) -> HostBuilder {
     match case {
         "none" => b,
+        "time_zero" => check(b.site_check_time_ms(0), Scope::under("/"), "v1", None),
+        "time_max" => check(b.site_check_time_ms(30_000), Scope::under("/"), "v1", None),
+        "time_alone" => b.site_check_time_ms(5_000),
+        "time_over" => check(b.site_check_time_ms(30_001), Scope::under("/"), "v1", None),
+        "time_over_alone" => b.site_check_time_ms(30_001),
         "valid" => check(check(b, Scope::under("/"), "v1", None), Scope::route("club:pick"), "v2", None)
             .register_site_prepare("club:pick", "v3", refuse),
         "refusing" => b.register_site_check(
@@ -155,6 +184,11 @@ fn register(b: HostBuilder, case: &str) -> HostBuilder {
             Scope::under("zq-obj"),
             "v1",
             Hook::new(reject).skip([Skip::Listings, Skip::Responses, Skip::Actions, Skip::Events]),
+        ),
+        "slow_objects" => b.site_check_time_ms(5_000).register_site_check(
+            Scope::under("zq-obj"),
+            "v1",
+            Hook::new(slow_accept).skip([Skip::Listings, Skip::Responses, Skip::Actions, Skip::Events]),
         ),
         "listings" => b.register_site_check(
             Scope::under("zq-obj"),
@@ -428,8 +462,8 @@ fn probe(case: &str, cell: &Cell) {
             assert!(!text.contains("REST:ACT host on http://") && !text.contains("in use"), "never binds: {text}");
             let fatal: Vec<&str> = text.lines().filter(|l| l.contains("fatal")).collect();
             assert_eq!(fatal.len(), 1, "one refusal line: {text}");
-            if case == "pattern" {
-                assert!(!dir.join("data/store").exists(), "a bad scope is refused before the store opens");
+            if case == "pattern" || case.starts_with("time_over") {
+                assert!(!dir.join("data/store").exists(), "this list is refused before the store opens");
             }
             for word in says.iter() {
                 assert!(fatal[0].to_lowercase().contains(word), "the line says {word:?}: {}", fatal[0]);
@@ -450,6 +484,16 @@ fn probe(case: &str, cell: &Cell) {
                     assert_eq!(v["detail"], "the site's rules refused this result", "{body}");
                 }
             }
+        }
+        // Only a server that passes the extra time on answers a check this slow.
+        Cell::SlowRead => {
+            let (_host, port) = serving(dir, case, false, &[]);
+            let status = put(port, "/act/zq-obj/slow");
+            assert_eq!(status, 201, "PUT answered {status}");
+            let start = Instant::now();
+            let (status, body) = get(port, "/act/zq-obj/slow");
+            assert_eq!(status, 200, "{body}");
+            assert!(start.elapsed() >= SLOW, "the check ran");
         }
         Cell::JudgedObject { store } => judged_object(dir, case, *store),
         Cell::JudgedListing { store } => judged_listing(dir, case, *store),

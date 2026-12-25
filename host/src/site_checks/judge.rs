@@ -19,7 +19,7 @@ use crate::Principal;
 
 const ERROR_MEDIA_TYPE: &str = "text/plain; charset=utf-8";
 const MAX_JSON_DEPTH: usize = 64;
-/// How long the checks of one stored read, or of one listing page, have within what the request has left.
+/// How long the checks of one stored read, or of one listing page, have before the site's extra time.
 const STORED_TIME: Duration = Duration::from_millis(2_000);
 /// The codes of a verb's own that a prepared route keeps.
 const KEPT_CODES: [&str; 4] = ["invalid-input", "forbidden", "not-found", "conflict"];
@@ -29,8 +29,8 @@ pub(crate) fn refused() -> InvokeError {
 }
 
 /// When hooks on stored values that start now must be done.
-fn stored_deadline(request: Option<Instant>) -> Instant {
-    let end = Instant::now() + STORED_TIME;
+fn stored_deadline(request: Option<Instant>, extra: Duration) -> Instant {
+    let end = Instant::now() + STORED_TIME + extra;
     request.map_or(end, |request| request.min(end))
 }
 
@@ -168,7 +168,7 @@ impl Judge<'_> {
         if self.covering.hooks(SiteKind::Object, skip).next().is_none() {
             return Ok(());
         }
-        let deadline = stored_deadline(crate::wasm_exec::request_deadline());
+        let deadline = stored_deadline(crate::wasm_exec::request_deadline(), self.covering.extra());
         let media_type = crate::invoke::served_media_type(Some(media_type));
         self.body(SiteKind::Object, skip, bytes, media_type, deadline, Vec::new())
     }
@@ -332,7 +332,8 @@ impl<'a> PageChecks<'a> {
             return RowVerdict::Withhold;
         };
         let first = self.end.is_none();
-        let deadline = *self.end.get_or_insert_with(|| stored_deadline(self.request));
+        let extra = judge.covering.extra();
+        let deadline = *self.end.get_or_insert_with(|| stored_deadline(self.request, extra));
         // The bytes a plain read of these members sends.
         let Ok(bytes) = serde_json::to_vec(members) else {
             tracing::debug!(target: crate::telemetry::facade::TARGET_INVOKE, "a listed row cannot be serialized");

@@ -446,6 +446,12 @@ object. When it runs out, the page ends early with a `nextPageToken`, and the ne
 judged object of a page can be withheld as late. Nothing can interrupt a hook, so bound its work. A hook must not
 call this server. Its time is charged to no quota, and it holds the call's or the read's slot while it runs.
 
+`HostBuilder::site_check_time_ms` gives checks that need more time an extra 0 (the default) to 30,000 ms; a larger value
+stops the host at startup. A stored read then has 2,000 ms plus the extra, and so does a listing page, once for the page.
+The checks of a call may run that long past the verb's wall limit, but never past the wall of a verb that called it or the
+end of the request. The verb's own code and a preparation get no more time. A call waiting on a check keeps its wasm
+permit and its slot that much longer. A listing also holds its blocking-read permit while its checks run.
+
 A hook returns `bool`, or `Result<bool, E>` when it can fail; a preparation returns `Option<Preparation>`, or a `Result` of one.
 An error or a panic is logged, and the caller gets a fixed `500`. A refusal is logged only at `debug` (add
 `restact.invoke=debug` to `RESTACT_LOG`), with the rule's scope and revision. A malformed or oversized answer, or a target

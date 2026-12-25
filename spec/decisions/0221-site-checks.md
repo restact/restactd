@@ -123,10 +123,13 @@ is what was judged. And when a preparation replaced the input of any frame of a 
 falls back to an untargeted refresh.
 
 **D10. Threads, time and panics.** Hooks run on the invocation's blocking thread, holding its wasm permit and principal
-slot, with no host lock held. A stored read holds the same two. A listing holds a read permit. A stored read gives its
-hooks 2,000 ms, a listing page 2,000 ms in all, and never more than the request has left. Hooks burn no fuel. In a call, their time counts against the frame's wall limit, the tree's deadline and
+slot, with no host lock held. A stored read holds the same two. A listing holds a read permit.
+`HostBuilder::site_check_time_ms` gives judging more time: an integer from 0 to 30,000, 0 by default. A larger value
+refuses to start. Without registrations it has no effect. A stored read gives its hooks 2,000 ms plus that time, a listing
+page the same in all, and never more than the request has left. Hooks burn no fuel. In a call, their time counts against the frame's wall limit, the tree's deadline and
 the wall of every frame that called it, so a hook's time ends with the earliest of them: preparation starts the clock, the guest is armed with what is left, and the clock is read before and
-after each hook. The epoch interrupts guest code only, so a hook that blocks is not cut short; its late result is dropped.
+after each hook. In a call, a check or a predicate may run that much past the frame's wall limit, but never past the
+request deadline or the wall of a frame around it. The guest and `prepare` get nothing more. The epoch interrupts guest code only, so a hook that blocks is not cut short; its late result is dropped.
 Each hook runs under `catch_unwind`. A panic is a hook failure, and no shared state is held that it could poison.
 
 **D11. Caching.** Every answer to a call of a covered verb, or to a request for a covered object, has
@@ -162,7 +165,7 @@ the revision and its bounds are required now so that change adds no new argument
   else changes.
 - A site can promise something about an address and keep the promise when the code there is edited, inherited or replaced.
 - A slow hook uses a wasm permit and a principal slot, or a listing's read permit, and the verb's own wall limit, or the
-  2,000 ms of a stored read or a listing page, bounds the wait for it. A verb with a low
+  2,000 ms of a stored read or a listing page, each plus `site_check_time_ms`, bounds the wait for it. A verb with a low
   `wall_ms` can make its own address answer `504`.
 - Hook time is not charged to anyone's quota.
 - A covered verb can pass on fewer host refusals than before: only those its judged result carries.
