@@ -965,6 +965,7 @@ impl RestactMcpServer {
                     version.as_ref(),
                     &request_origin(&self.state, &headers),
                     ct,
+                    deadline,
                 )
                 .await),
             _ => Err(unknown()),
@@ -1272,6 +1273,7 @@ impl RestactMcpServer {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn get_object(
         &self,
         args: JsonObject,
@@ -1280,6 +1282,7 @@ impl RestactMcpServer {
         version: Option<&ProtocolVersion>,
         origin: &str,
         ct: &tokio_util::sync::CancellationToken,
+        deadline: Option<std::time::Instant>,
     ) -> CallToolResult {
         let Some(path) = args.get("path").and_then(Value::as_str).map(crate::wasm_exec::without_leading_slash) else {
             return CallToolResult::structured_error(problem_value(
@@ -1306,18 +1309,20 @@ impl RestactMcpServer {
         };
         let resp = crate::invoke::run_with_permit(permit, move || {
             let _slot = slot;
-            crate::delegation::with_request_actor(actor, || {
-                data_plane_op(
-                    &st,
-                    &p,
-                    &Method::GET,
-                    &pr,
-                    Bytes::new(),
-                    crate::Preconditions::default(),
-                    None,
-                    delegated,
-                    crate::ancestry_guard::CreateOrigin::REQUEST,
-                )
+            crate::wasm_exec::with_request_deadline(deadline, || {
+                crate::delegation::with_request_actor(actor, || {
+                    data_plane_op(
+                        &st,
+                        &p,
+                        &Method::GET,
+                        &pr,
+                        Bytes::new(),
+                        crate::Preconditions::default(),
+                        None,
+                        delegated,
+                        crate::ancestry_guard::CreateOrigin::REQUEST,
+                    )
+                })
             })
         })
         .await

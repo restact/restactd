@@ -83,7 +83,8 @@ Other new limits and refusals are marked **Breaking** below.
 ### Added
 
 - Site checks: an application that embeds restactd can register rules on `HostBuilder` (`register_site_check`,
-  `register_site_prepare`) that judge function results and raised errors at an address, whoever wrote the code there. A refusal is
+  `register_site_prepare`) that judge function results, raised errors and plainly read stored
+  objects at an address, whoever wrote the code there. A refusal is
   `422` `result-refused`. Other kinds of result are not checked yet and must be skipped by name, and a host with registrations refuses to start under
   `RESTACT_ISOLATION=process`. See [Site checks](docs/building-applications.md#site-checks).
 - Feature `delete-refuse-cascade`: `DELETE /act/<obj>?_cascade=refuse` is refused `409` `object-binding` while it would remove any verb, lists them in `restact_blocking_verbs` and removes nothing. On a verb property (`…:verb/code`, `policy`, `meta`, `props`, `history`, `rollback`) the parameter is refused `400` `invalid-input` whatever its value and nothing changes, so `DELETE …:verb/code?_cascade=refuse` leaves the verb in place. Conformance checks `OPT/DELETE-REFUSE-CASCADE` and `AUTHZ/CASCADE-REFUSE-PARITY` cover it.
