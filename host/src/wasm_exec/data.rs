@@ -2294,12 +2294,14 @@ impl ExecCtx {
     }
 
     /// The reference walk the differential test holds [`ExecCtx::inherit_pass`] against: one property at a time,
-    /// each candidate holder judged by a gate walk of its own.
+    /// each candidate holder judged by a gate walk of its own. `table` holds every instance declaration in force,
+    /// all at one depth; the walk asks every list in it itself, so it shares no rule with what it checks.
     #[cfg(test)]
     fn inherited_holder_value_over(
         &self,
         object_path: &str,
-        decl: &PropertyDef,
+        table: &[&PropertyDef],
+        name: &str,
         principal: &Principal,
         held: Held<'_>,
     ) -> std::result::Result<Option<(String, serde_json::Value)>, InvokeError> {
@@ -2323,28 +2325,31 @@ impl ExecCtx {
                     &*stored
                 }
             };
-            if crate::secrets::is_mount_value_member(self.secrets_mount_pattern.as_deref(), ancestor, &decl.name) {
+            if crate::secrets::is_mount_value_member(self.secrets_mount_pattern.as_deref(), ancestor, name) {
                 continue;
             }
-            let Some(v) = attrs.get(&decl.name) else { continue };
+            let Some(v) = attrs.get(name) else { continue };
             if !self.object_read_allowed_checked(ancestor, attrs, principal)? {
                 continue;
             }
             let h_owner = acl_owner_of(attrs, buf.is_some_and(|b| b.pending_create).then(|| principal.label()));
+            let declared = |n: &str| table.iter().filter(|d| d.name == n).collect::<Vec<_>>();
+            // An undeclared member is public.
+            let member = |n: &str| declared(n).iter().all(|d| d.acl.allows_read_ctx(principal, &h_owner, Some(attrs)));
             let mut ctx: crate::store::Attrs = BTreeMap::new();
-            for s in &decl.acl.read {
+            for s in declared(name).iter().flat_map(|d| &d.acl.read) {
                 if let Subject::Prop(x) = s {
                     if let Some(xv) = attrs.get(x) {
-                        if self.member_read_permitted(ancestor, attrs, &h_owner, x, principal) {
+                        if member(x) {
                             ctx.insert(x.clone(), xv.clone());
                         }
                     }
                 }
             }
-            if !decl.acl.allows_read_ctx(principal, &h_owner, Some(&ctx)) {
+            if !declared(name).iter().all(|d| d.acl.allows_read_ctx(principal, &h_owner, Some(&ctx))) {
                 continue;
             }
-            if !self.member_read_permitted(ancestor, attrs, &h_owner, &decl.name, principal) {
+            if !member(name) {
                 continue;
             }
             return Ok(Some((ancestor.clone(), v.clone())));
