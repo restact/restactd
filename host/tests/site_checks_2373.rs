@@ -1,0 +1,325 @@
+//! An embedder's site checks at process level (ADR-0221 D2): an invalid list stops the real host with one line
+//! before it binds, a worker that holds registrations runs no guest code, and without them neither backend changes.
+//!
+//! The target has its own `main` (`harness = false`), see `support/native_driver.rs`.
+//!
+//! Run with `cargo test -p restactd --test site_checks_2373`.
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
+use std::io::{Read as _, Write as _};
+use std::net::{TcpListener, TcpStream};
+use std::path::Path;
+use std::process::{Command, ExitStatus, Stdio};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use restactd::site_checks::{Hook, Preparation, PrepareCall, Scope, SiteResult, Skip};
+use restactd::{HostBuilder, NativeCtx, NativeVerbSpec, Policy, VerbKind};
+
+#[path = "support/bound_port.rs"]
+mod bound_port;
+#[path = "common/kill_on_drop.rs"]
+mod kill_on_drop;
+#[path = "support/native_driver.rs"]
+mod native_driver;
+#[path = "common/private_tempdir.rs"]
+mod private_tempdir;
+
+use kill_on_drop::{KillOnDrop, SpawnOwned};
+
+const CHILD: &str = "SITE_CHECKS_CHILD";
+/// Which list the host child registers. Not on the worker's environment allowlist.
+const CASE: &str = "SITE_CHECKS_CASE";
+/// Where the native writes its marker. The one variable on the worker's allowlist that this embedder leaves
+/// unread otherwise, so the directory reaches a worker too.
+const MARK_DIR: &str = "RESTACT_DEMO_NATIVE";
+/// In the marker directory: the worker registers a check. The host child never reads it.
+const IN_WORKER: &str = "register-in-worker";
+
+const EVENTS_OFF: &[(&str, &str)] = &[("RESTACT_DISABLE_EVENTS", "1")];
+const HTTP_OFF: &[(&str, &str)] = &[("RESTACT_VERB_HTTP_HANDLERS", "off")];
+
+enum Cell {
+    Boots {
+        env: &'static [(&'static str, &'static str)],
+    },
+    /// The refusal line must hold every one of `says`, compared without case.
+    Refuses {
+        isolated: bool,
+        says: &'static [&'static str],
+    },
+    HeldPortStopsAValidHost,
+    Call {
+        isolated: bool,
+        worker_registers: bool,
+    },
+    Judged,
+}
+
+/// Each cell's name, the list its host registers, and what it asserts.
+const CELLS: [(&str, &str, Cell); 18] = [
+    ("the_server_hands_its_checks_to_the_engine", "refusing", Cell::Judged),
+    ("a_valid_registration_boots", "valid", Cell::Boots { env: &[] }),
+    ("events_off_needs_no_events_skip", "no_events_skip", Cell::Boots { env: EVENTS_OFF }),
+    ("http_verbs_off_needs_no_responses_skip", "no_responses_skip", Cell::Boots { env: HTTP_OFF }),
+    ("a_held_port_stops_a_valid_host", "valid", Cell::HeldPortStopsAValidHost),
+    ("a_pattern_scope_refuses_boot", "pattern", Cell::Refuses { isolated: false, says: &["zq-entry/{id}"] }),
+    (
+        "a_scope_with_a_newline_refuses_boot_in_one_line",
+        "newline",
+        Cell::Refuses { isolated: false, says: &["zq-entry"] },
+    ),
+    ("a_bad_revision_refuses_boot", "revision", Cell::Refuses { isolated: false, says: &["zq-entry"] }),
+    ("a_second_preparation_refuses_boot", "twice", Cell::Refuses { isolated: false, says: &["zq-entry"] }),
+    ("a_preparation_on_get_refuses_boot", "on_get", Cell::Refuses { isolated: false, says: &["zq-entry:get"] }),
+    ("too_many_registrations_refuse_boot", "too_many", Cell::Refuses { isolated: false, says: &["256"] }),
+    (
+        "an_unskipped_events_kind_refuses_boot",
+        "no_events_skip",
+        Cell::Refuses { isolated: false, says: &["zq-entry", "events"] },
+    ),
+    (
+        "an_unskipped_responses_kind_refuses_boot",
+        "no_responses_skip",
+        Cell::Refuses { isolated: false, says: &["zq-entry", "responses"] },
+    ),
+    (
+        "process_isolation_with_a_check_refuses_boot",
+        "valid_check",
+        Cell::Refuses { isolated: true, says: &["isolation"] },
+    ),
+    (
+        "process_isolation_with_a_preparation_refuses_boot",
+        "valid_prepare",
+        Cell::Refuses { isolated: true, says: &["isolation"] },
+    ),
+    ("a_worker_with_registrations_runs_no_verb", "none", Cell::Call { isolated: true, worker_registers: true }),
+    (
+        "no_registration_leaves_the_in_process_backend_alone",
+        "none",
+        Cell::Call { isolated: false, worker_registers: false },
+    ),
+    ("no_registration_leaves_process_isolation_alone", "none", Cell::Call { isolated: true, worker_registers: false }),
+];
+
+fn accept(_: &SiteResult<'_>) -> bool {
+    true
+}
+
+fn reject(_: &SiteResult<'_>) -> bool {
+    false
+}
+
+fn refuse(_: &mut PrepareCall<'_>) -> Option<Preparation> {
+    None
+}
+
+/// A check naming every kind it may leave out, except `but`.
+fn check(b: HostBuilder, scope: Scope, revision: &str, but: Option<Skip>) -> HostBuilder {
+    let all = [Skip::Objects, Skip::Listings, Skip::Responses, Skip::Actions, Skip::Events];
+    b.register_site_check(scope, revision, Hook::new(accept).skip(all.into_iter().filter(|k| Some(*k) != but)))
+}
+
+fn register(b: HostBuilder, case: &str) -> HostBuilder {
+    match case {
+        "none" => b,
+        "valid" => check(check(b, Scope::under("/"), "v1", None), Scope::route("club:pick"), "v2", None)
+            .register_site_prepare("club:pick", "v3", refuse),
+        "refusing" => b.register_site_check(
+            Scope::route("sc:read"),
+            "v1",
+            Hook::new(reject).skip([Skip::Objects, Skip::Listings, Skip::Responses, Skip::Actions, Skip::Events]),
+        ),
+        "valid_check" => check(b, Scope::route("zq-entry:pick"), "v1", None),
+        "valid_prepare" => b.register_site_prepare("zq-entry:pick", "v1", refuse),
+        "pattern" => check(b, Scope::under("zq-entry/{id}"), "v1", None),
+        "newline" => check(b, Scope::under("zq-entry\nfatal: forged"), "v1", None),
+        "revision" => check(b, Scope::under("zq-entry"), "two words", None),
+        "twice" => b.register_site_prepare("zq-entry:pick", "v1", refuse).register_site_prepare(
+            "/zq-entry/:pick",
+            "v2",
+            refuse,
+        ),
+        "on_get" => b.register_site_prepare("zq-entry:get", "v1", refuse),
+        "too_many" => (0..257).fold(b, |b, i| check(b, Scope::under("zq-entry"), &format!("v{i}"), None)),
+        "no_events_skip" => check(b, Scope::under("zq-entry"), "v1", Some(Skip::Events)),
+        "no_responses_skip" => check(b, Scope::under("zq-entry"), "v1", Some(Skip::Responses)),
+        other => panic!("unknown case {other}"),
+    }
+}
+
+/// Whether this process is an isolation worker: only a worker carries the re-exec marker.
+fn worker_note() -> String {
+    format!("worker={}", std::env::var_os("RESTACT_WORKER").is_some())
+}
+
+fn builder() -> HostBuilder {
+    let b = HostBuilder::new().compile_child_exe(env!("CARGO_BIN_EXE_restactd")).register_native_verb(
+        "sc:mark",
+        NativeVerbSpec::new(VerbKind::Action, Policy::default_for("anonymous")),
+        Arc::new(|_ctx: &mut NativeCtx| {
+            if let Some(dir) = std::env::var_os(MARK_DIR) {
+                std::fs::write(Path::new(&dir).join("ran"), b"ran").expect("write the marker");
+            }
+            Ok(worker_note().into_bytes())
+        }),
+    );
+    let b = b.register_native_verb(
+        "sc:read",
+        NativeVerbSpec::new(VerbKind::Function, Policy::default_for("anonymous")),
+        Arc::new(|_ctx: &mut NativeCtx| Ok(b"read".to_vec())),
+    );
+    if std::env::var_os("RESTACT_WORKER").is_none() {
+        return register(b, std::env::var(CASE).as_deref().unwrap_or("none"));
+    }
+    match std::env::var_os(MARK_DIR) {
+        Some(dir) if Path::new(&dir).join(IN_WORKER).exists() => {
+            std::fs::write(Path::new(&dir).join("registered"), b"").expect("write the registration note");
+            // An address the call does not reach: the refusal is for the whole worker.
+            check(b, Scope::route("elsewhere:pick"), "v1", None)
+        }
+        _ => b,
+    }
+}
+
+/// Status and body of one GET: a function is what a check judges here.
+fn get(port: u16, path: &str) -> (u16, String) {
+    let mut s = TcpStream::connect(("127.0.0.1", port)).expect("connect");
+    s.set_read_timeout(Some(Duration::from_secs(60))).unwrap();
+    write!(s, "GET {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n").unwrap();
+    let mut raw = String::new();
+    let _ = s.read_to_string(&mut raw);
+    let status = raw.split_whitespace().nth(1).and_then(|c| c.parse().ok()).unwrap_or(0);
+    let body = raw.split_once("\r\n\r\n").map(|(_, b)| b.to_string()).unwrap_or_default();
+    (status, body)
+}
+
+fn main() -> std::process::ExitCode {
+    let names: Vec<&'static str> = CELLS.iter().map(|c| c.0).collect();
+    native_driver::drive("site_checks_2373", CHILD, &names, builder, &|name| {
+        let (_, case, cell) = CELLS.iter().find(|c| c.0 == name).unwrap();
+        probe(case, cell)
+    })
+}
+
+/// The host child: this binary with a cleared environment, on `bind`, keeping its data under `dir`.
+fn command(dir: &Path, case: &str, bind: &str, isolated: bool, env: &[(&str, &str)]) -> Command {
+    let mut cmd = Command::new(std::env::current_exe().unwrap());
+    cmd.env_clear()
+        .env("PATH", std::env::var("PATH").unwrap_or_default())
+        .env("TMPDIR", std::env::var("TMPDIR").unwrap_or_else(|_| "/tmp".into()))
+        .env(CHILD, "1")
+        .env(CASE, case)
+        .env(MARK_DIR, dir)
+        .env("RESTACT_BIND", bind)
+        .env("RESTACT_DATA_DIR", dir.join("data"))
+        .env("RESTACT_COMPILE_CACHE_DIR", dir.join("cc"))
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    for (k, v) in env {
+        cmd.env(k, v);
+    }
+    if isolated {
+        // Off, so the worker may write the marker outside its data directory.
+        cmd.env("RESTACT_ISOLATION", "process").env("RESTACT_WORKER_CONFINEMENT", "off");
+    }
+    cmd
+}
+
+/// Start the host and wait for it to serve.
+fn serving(dir: &Path, case: &str, isolated: bool, env: &[(&str, &str)]) -> (KillOnDrop, u16) {
+    let mut child = command(dir, case, "127.0.0.1:0", isolated, env).spawn_owned().expect("spawn the host");
+    let (out, _t1) = bound_port::spawn_reader(child.stdout.take().unwrap());
+    let (err, _t2) = bound_port::spawn_reader(child.stderr.take().unwrap());
+    let port = bound_port::wait_for_bound_port(&mut child, &out, &err, Duration::from_secs(90));
+    (child, port)
+}
+
+/// Run a host that must not stay up: its exit status and everything it printed. It is given a port this
+/// process holds, so a host that got as far as binding says so instead of its own refusal.
+fn exits(dir: &Path, case: &str, isolated: bool, env: &[(&str, &str)]) -> (ExitStatus, String) {
+    let held = TcpListener::bind("127.0.0.1:0").expect("hold a port");
+    let bind = held.local_addr().unwrap().to_string();
+    let mut child = command(dir, case, &bind, isolated, env).spawn_owned().expect("spawn the host");
+    let (out, t1) = bound_port::spawn_reader(child.stdout.take().unwrap());
+    let (err, t2) = bound_port::spawn_reader(child.stderr.take().unwrap());
+    let deadline = Instant::now() + Duration::from_secs(90);
+    let status = loop {
+        if let Some(status) = child.try_wait().expect("try_wait") {
+            break status;
+        }
+        assert!(Instant::now() < deadline, "the host neither served nor exited");
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    t1.join().unwrap();
+    t2.join().unwrap();
+    let text = |b: &std::sync::Mutex<Vec<u8>>| String::from_utf8_lossy(&b.lock().unwrap()).into_owned();
+    (status, format!("{}{}", text(&out), text(&err)))
+}
+
+fn probe(case: &str, cell: &Cell) {
+    let dir = private_tempdir::private_tempdir();
+    let dir = dir.path();
+    match cell {
+        Cell::Boots { env } => {
+            serving(dir, case, false, env);
+        }
+        Cell::HeldPortStopsAValidHost => {
+            let (status, text) = exits(dir, case, false, &[]);
+            assert!(!status.success(), "{text}");
+            assert!(text.contains("in use"), "the control: a host that reaches the bind fails on it: {text}");
+        }
+        Cell::Refuses { isolated, says } => {
+            // The events and responses cells run with their surface on, which is the default.
+            let (status, text) = exits(dir, case, *isolated, &[]);
+            assert_eq!(status.code(), Some(1), "{text}");
+            assert!(!text.contains("REST:ACT host on http://") && !text.contains("in use"), "never binds: {text}");
+            let fatal: Vec<&str> = text.lines().filter(|l| l.contains("fatal")).collect();
+            assert_eq!(fatal.len(), 1, "one refusal line: {text}");
+            if case == "pattern" {
+                assert!(!dir.join("data/store").exists(), "a bad scope is refused before the store opens");
+            }
+            for word in says.iter() {
+                assert!(fatal[0].to_lowercase().contains(word), "the line says {word:?}: {}", fatal[0]);
+            }
+        }
+        // Only a served call shows that the server's engine holds the registry it built.
+        Cell::Judged => {
+            for (case, want) in [("none", 200), (case, 422)] {
+                // One server per data directory.
+                let dir = dir.join(case);
+                std::fs::create_dir(&dir).unwrap();
+                let (_host, port) = serving(&dir, case, false, &[]);
+                let (status, body) = get(port, "/act/sc:read");
+                assert_eq!(status, want, "{case}: {body}");
+                if want == 422 {
+                    let v: serde_json::Value = serde_json::from_str(&body).expect("a problem body");
+                    assert_eq!(v["restact_code"], "result-refused", "{body}");
+                    assert_eq!(v["detail"], "the site's rules refused this result", "{body}");
+                }
+            }
+        }
+        Cell::Call { isolated, worker_registers } => {
+            if *worker_registers {
+                std::fs::write(dir.join(IN_WORKER), b"").unwrap();
+            }
+            let (_host, port) = serving(dir, case, *isolated, &[]);
+            // Twice: the refusal is for every call, not only the first.
+            for _ in 0..2 {
+                let (status, _, body) = native_driver::post(port, "/act/sc:mark");
+                if *worker_registers {
+                    assert_eq!(status, 500, "{body}");
+                    let v: serde_json::Value = serde_json::from_str(&body).expect("a problem body");
+                    assert_eq!(v["restact_code"], "internal", "{body}");
+                    assert!(dir.join("registered").exists(), "the worker did register");
+                    assert!(!dir.join("ran").exists(), "no guest code ran");
+                } else {
+                    assert_eq!(status, 200, "{body}");
+                    assert!(body.contains(&format!("worker={isolated}")), "{body}");
+                    assert!(dir.join("ran").exists(), "the control: this setup does write the marker");
+                }
+            }
+        }
+    }
+}

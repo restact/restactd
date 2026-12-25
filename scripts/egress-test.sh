@@ -430,8 +430,9 @@ JSON
     curl -s -o /dev/null -X PUT "http://$B/act/ws/1/vp" -H "$JA" -H "Authorization: Bearer $ALICE" -d '{"k":"v"}'
     for v in birth:'obj.setAt("ws/1/connectors/evil","k","v")' mount:'obj.setAt("ws/1/secrets/key","value","planted")' \
              policy:'obj.setAt("ws/1/secrets/vp-born","$policy","{\"read\":[\"public\"],\"write\":[\"owner\"],\"delete\":[\"owner\"]}")'; do
-      curl -gs -o /dev/null -X POST "http://$B/act/modules?verb=ws/1/vp:${v%%:*}&kind=action&lang=text/javascript&wall_ms=30000" \
-        -H 'Content-Type: text/javascript' -H "Authorization: Bearer $ALICE" --data-binary "function invoke(i){ ${v#*:}; return 'ok'; }"
+      code=$(curl -gs -o /dev/null -w '%{http_code}' -X POST "http://$B/act/modules?verb=ws/1/vp:${v%%:*}&kind=action&lang=text/javascript&wall_ms=30000" \
+        -H 'Content-Type: text/javascript' -H "Authorization: Bearer $ALICE" --data-binary "function invoke(i){ ${v#*:}; return 'ok'; }")
+      chk "$LABEL: setup: deploy ws/1/vp:${v%%:*}" "$code" "201"
     done
     resp=$(curl -gs -w ' HTTP:%{http_code}' -X POST "http://$B/act/ws/1/vp:birth" -H "Authorization: Bearer $ALICE")
     has "$LABEL: a verb's create under the connector prefix is refused born-governed" "$resp" "connector-birth-ungoverned"
@@ -487,8 +488,9 @@ JSON
     put ws/8/vp "$ALICE" '{"k":"v"}' >/dev/null
     for v in set:'obj.setAt("ws/9/secrets/s1","tag","by-verb")' setgone:'obj.setAt("ws/9/secrets/s2","tag","by-verb")' \
              cas:'obj.setAtIf("ws/9/secrets/s1","tag","new","by-verb")' drop:'obj.removeAt("ws/9/secrets/s1","tag")'; do
-      curl -gs -o /dev/null -X POST "http://$B/act/modules?verb=ws/8/vp:${v%%:*}&kind=action&exec=public&lang=text/javascript&wall_ms=30000" \
-        -H 'Content-Type: text/javascript' -H "Authorization: Bearer $ALICE" --data-binary "function invoke(i){ ${v#*:}; return 'ok'; }"
+      code=$(curl -gs -o /dev/null -w '%{http_code}' -X POST "http://$B/act/modules?verb=ws/8/vp:${v%%:*}&kind=action&exec=public&lang=text/javascript&wall_ms=30000" \
+        -H 'Content-Type: text/javascript' -H "Authorization: Bearer $ALICE" --data-binary "function invoke(i){ ${v#*:}; return 'ok'; }")
+      chk "$LABEL: setup: deploy ws/8/vp:${v%%:*}" "$code" "201"
     done
     run() { curl -gs -w ' HTTP:%{http_code}' -X POST "http://$B/act/ws/8/vp:$1" -H "Authorization: Bearer $2"; }
     member() { curl -s "http://$B/act/$ref" -H "Authorization: Bearer $ALICE"; }
@@ -654,6 +656,30 @@ JSON
       has   "$LABEL: ... and the host's log names it and its place" "$(cat "$HOST_LOG")" "members=pathPrefixes($from)"
       has   "$LABEL: control: the owner still calls" "$(bare "$ALICE")" '"status":200'
     done
+
+    # A secret reference's list counts only when the reference itself stores it.
+    put ws/12/secrets "$ALICE" '{"k":"v"}' >/dev/null
+    deploy "ws/12/secrets/{id}:mark" "1"
+    code=$(curl -gs -o /dev/null -w '%{http_code}' -X PUT "http://$B/act/ws/12/secrets/{id}:mark/props" -H "$JA" -H "Authorization: Bearer $ALICE" \
+      -d '{"dataProperties":[{"name":"connectors","inherit":true,"default":"[\"ws/12/connectors/api\"]","acl":{"read":["public"],"write":["owner"]}}]}')
+    chk "$LABEL: a verb declares a default connectors list" "$code" "204"
+    has "$LABEL: a reference with no list is sealed" "$(seal ws/12/secrets/key "$ALICE" "$MARKER")" "HTTP:200"
+    has "$LABEL: its connector is created" "$(put ws/12/connectors/api "$ALICE" "${conn//ws\/1\//ws/12/}")" "HTTP:201"
+    keyed() { curl -s -w ' HTTP:%{http_code}' -X POST "http://$B/demo/egress?connector=ws%2F12%2Fconnectors%2Fapi&target=%2Fv1%2Fthings" -H "Authorization: Bearer $ALICE"; }
+    put lists12 "$ALICE" '{"k":"v"}' >/dev/null
+    deploy "lists12:see" "return 'list=' + String(obj.getAt('ws/12/secrets/key', 'connectors') ?? 'none')"
+    listed() { curl -s -X POST "http://$B/act/lists12:see" -H "Authorization: Bearer $ALICE"; }
+    for from in default ancestor; do
+      if [ "$from" = ancestor ]; then put ws/12/secrets "$ALICE" '{"connectors":"[\"ws/12/connectors/api\"]"}' >/dev/null; fi
+      : > "$ORIGIN_LOG"
+      has   "$LABEL: a list from the $from does not count" "$(keyed)" '"restact_code":"secret-not-bound"'
+      chk   "$LABEL: ... before the origin hears of it" "$(wc -c < "$ORIGIN_LOG" | tr -d ' ')" "0"
+      has   "$LABEL: ... and a verb's getAt finds none" "$(listed)" "list=none"
+      hasnt "$LABEL: ... and a GET of the reference shows none" "$(curl -s "http://$B/act/ws/12/secrets/key" -H "Authorization: Bearer $ALICE")" "connectors"
+    done
+    put ws/12/secrets/key "$ALICE" '{"connectors":"[\"ws/12/connectors/api\"]"}' >/dev/null
+    has "$LABEL: control: the same list stored on the reference counts" "$(keyed)" '"status":200'
+    has "$LABEL: control: ... and a verb's getAt finds it" "$(listed)" "ws/12/connectors/api"
   elif [ "${RESTACT_REQUIRE_JS:-0}" = 1 ]; then
     bad "$LABEL: $JS_RUNNER is missing but the JavaScript tier is required"
   else

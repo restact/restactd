@@ -72,20 +72,20 @@ fn an_omitted_flag_keeps_the_stored_grant_only_where_the_record_holds_one() {
 #[tokio::test]
 async fn event_is_withheld_without_the_flag_and_the_answer_names_it() {
     let state = fresh_state();
-    let (s, body) = deploy(&state, "verb=ea2252/a:pub", &importing(EVENT)).await;
+    let (s, body) = deploy(&state, "verb=ea2252/a:pub&kind=action", &importing(EVENT)).await;
     assert_eq!(s, StatusCode::CREATED, "{body}");
     assert!(!lists(&body, "imports", "rest-act:plugin/event"), "imports lists what the verb holds: {body}");
     assert!(lists(&body, "warnings", "event is withheld"), "the withheld capability is named: {body}");
     assert!(lists(&body, "warnings", "event=allow"), "the warning names the flag: {body}");
     assert!(!granted_event(&state, "ea2252/a:pub"));
 
-    let (s, body) = deploy(&state, "verb=ea2252/b:pub&event=allow", &importing(EVENT)).await;
+    let (s, body) = deploy(&state, "verb=ea2252/b:pub&kind=action&event=allow", &importing(EVENT)).await;
     assert_eq!(s, StatusCode::CREATED, "{body}");
     assert!(lists(&body, "imports", "rest-act:plugin/event"), "{body}");
     assert!(!lists(&body, "warnings", "withheld"), "{body}");
     assert!(granted_event(&state, "ea2252/b:pub"));
 
-    let (s, body) = deploy(&state, "verb=ea2252/c:pub&event=deny", &importing(EVENT)).await;
+    let (s, body) = deploy(&state, "verb=ea2252/c:pub&kind=action&event=deny", &importing(EVENT)).await;
     assert_eq!(s, StatusCode::CREATED, "{body}");
     assert!(!lists(&body, "warnings", "withheld"), "a stated deny is not a withhold for want of a flag: {body}");
 }
@@ -94,7 +94,7 @@ async fn event_is_withheld_without_the_flag_and_the_answer_names_it() {
 async fn discovery_lists_what_the_verb_imports_less_what_its_record_withholds() {
     let state = fresh_state();
     for (route, flag) in [("ea2252/d:off", ""), ("ea2252/d:on", "&event=allow")] {
-        let (s, body) = deploy(&state, &format!("verb={route}&exec=public{flag}"), &importing(EVENT)).await;
+        let (s, body) = deploy(&state, &format!("verb={route}&kind=action&exec=public{flag}"), &importing(EVENT)).await;
         assert_eq!(s, StatusCode::CREATED, "{body}");
     }
     let interfaces = |route: &str| {
@@ -108,24 +108,24 @@ async fn discovery_lists_what_the_verb_imports_less_what_its_record_withholds() 
 #[tokio::test]
 async fn a_replacement_that_omits_a_flag_keeps_the_stored_grant() {
     let state = fresh_state();
-    let (s, body) = deploy(&state, "verb=ea2252/e:pub&event=allow", &importing(EVENT)).await;
+    let (s, body) = deploy(&state, "verb=ea2252/e:pub&kind=action&event=allow", &importing(EVENT)).await;
     assert_eq!(s, StatusCode::CREATED, "{body}");
-    let (s, body) = deploy(&state, "verb=ea2252/e:pub&description=again", &importing(EVENT)).await;
+    let (s, body) = deploy(&state, "verb=ea2252/e:pub&kind=action&description=again", &importing(EVENT)).await;
     assert_eq!(s, StatusCode::CREATED, "{body}");
     assert!(granted_event(&state, "ea2252/e:pub"), "the grant is not dropped silently");
     assert!(lists(&body, "imports", "rest-act:plugin/event") && !lists(&body, "warnings", "withheld"), "{body}");
-    let (s, _) = deploy(&state, "verb=ea2252/e:pub&event=deny", &importing(EVENT)).await;
+    let (s, _) = deploy(&state, "verb=ea2252/e:pub&kind=action&event=deny", &importing(EVENT)).await;
     assert_eq!(s, StatusCode::CREATED);
     assert!(!granted_event(&state, "ea2252/e:pub"), "a stated flag changes it");
-    let (s, body) = deploy(&state, "verb=ea2252/e:pub", &importing(EVENT)).await;
+    let (s, body) = deploy(&state, "verb=ea2252/e:pub&kind=action", &importing(EVENT)).await;
     assert_eq!(s, StatusCode::CREATED);
     assert!(!granted_event(&state, "ea2252/e:pub"), "and the withhold is kept the same way");
     assert!(lists(&body, "warnings", "event is withheld"), "{body}");
 
     // A stated compose=deny is kept too, though an omitted compose flag grants on a first deploy.
-    let (s, _) = deploy(&state, "verb=ea2252/f:run&compose=deny", &importing(COMPOSE)).await;
+    let (s, _) = deploy(&state, "verb=ea2252/f:run&kind=action&compose=deny", &importing(COMPOSE)).await;
     assert_eq!(s, StatusCode::CREATED);
-    let (s, _) = deploy(&state, "verb=ea2252/f:run", &importing(COMPOSE)).await;
+    let (s, _) = deploy(&state, "verb=ea2252/f:run&kind=action", &importing(COMPOSE)).await;
     assert_eq!(s, StatusCode::CREATED);
     assert!(!state.exec.verb_info("ea2252/f:run").expect("registered").granted_compose);
 }
@@ -133,14 +133,14 @@ async fn a_replacement_that_omits_a_flag_keeps_the_stored_grant() {
 #[tokio::test]
 async fn a_flag_never_adds_an_import_and_a_newly_declared_capability_needs_its_flag() {
     let state = fresh_state();
-    let (s, body) = deploy(&state, "verb=ea2252/g:pub&event=allow", &verb_component("")).await;
+    let (s, body) = deploy(&state, "verb=ea2252/g:pub&kind=action&event=allow", &verb_component("")).await;
     assert_eq!(s, StatusCode::CREATED, "allow for an undeclared capability is accepted: {body}");
     assert!(!lists(&body, "imports", "rest-act:plugin/event"), "and grants nothing: {body}");
 
     // No deployment of this verb declared `event`, so the record holds nothing for it.
-    let (s, _) = deploy(&state, "verb=ea2252/h:pub", &verb_component("")).await;
+    let (s, _) = deploy(&state, "verb=ea2252/h:pub&kind=action", &verb_component("")).await;
     assert_eq!(s, StatusCode::CREATED);
-    let (s, body) = deploy(&state, "verb=ea2252/h:pub", &importing(EVENT)).await;
+    let (s, body) = deploy(&state, "verb=ea2252/h:pub&kind=action", &importing(EVENT)).await;
     assert_eq!(s, StatusCode::CREATED);
     assert!(!granted_event(&state, "ea2252/h:pub"), "a replacement that first declares event omitted the flag");
     assert!(lists(&body, "warnings", "event is withheld"), "{body}");
@@ -149,17 +149,18 @@ async fn a_flag_never_adds_an_import_and_a_newly_declared_capability_needs_its_f
 #[tokio::test]
 async fn deny_is_accepted_for_every_flag_and_allow_is_refused_for_an_unimplemented_capability() {
     let state = fresh_state();
-    let all_denied = "verb=ea2252/i:x&compose=deny&object=deny&event=deny&llm=deny&webhook=deny";
+    let all_denied = "verb=ea2252/i:x&kind=action&compose=deny&object=deny&event=deny&llm=deny&webhook=deny";
     let (s, body) = deploy(&state, all_denied, &verb_component("")).await;
     assert_eq!(s, StatusCode::CREATED, "one request that denies everything works on every server: {body}");
     for flag in ["webhook", "llm"] {
-        let (s, body) = deploy(&state, &format!("verb=ea2252/j:{flag}&{flag}=allow"), &verb_component("")).await;
+        let (s, body) =
+            deploy(&state, &format!("verb=ea2252/j:{flag}&kind=action&{flag}=allow"), &verb_component("")).await;
         assert_eq!(s, StatusCode::BAD_REQUEST, "{flag}: {body}");
         assert_eq!(body["restact_code"], "invalid-input", "{flag}: {body}");
         assert!(body["detail"].as_str().is_some_and(|d| d.contains(&format!("{flag}=allow"))), "{flag}: {body}");
         assert!(state.exec.verb_info(&format!("ea2252/j:{flag}")).is_none(), "{flag}: nothing is deployed");
     }
-    let (s, body) = deploy(&state, "verb=ea2252/k:x&webhook=yes", &verb_component("")).await;
+    let (s, body) = deploy(&state, "verb=ea2252/k:x&kind=action&webhook=yes", &verb_component("")).await;
     assert_eq!(s, StatusCode::BAD_REQUEST, "{body}");
 }
 

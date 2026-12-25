@@ -89,7 +89,7 @@ async fn input_schema_is_sent_compact_in_the_modules_query() {
     let s = w.file("in.json", PRETTY_IN);
     let src = w.file("v.js", "function invoke() {}");
     let h = host(true).await;
-    let out = run(&w, &h.url, &["deploy", "--verb", "e2e:v", "--input-schema", &s, &src]);
+    let out = run(&w, &h.url, &["deploy", "--verb", "e2e:v", "--kind", "action", "--input-schema", &s, &src]);
     assert!(out.status.success(), "{}", exit_and_err(&out).1);
     let up = uploads(&h);
     assert_eq!(up.len(), 1, "{up:?}");
@@ -106,9 +106,13 @@ async fn output_schema_alone_and_both_together() {
     let o = w.file("out.json", PRETTY_OUT);
     let src = w.file("v.js", "function invoke() {}");
     let h = host(true).await;
-    let out = run(&w, &h.url, &["deploy", "--verb", "e2e:v", "--output-schema", &o, &src]);
+    let out = run(&w, &h.url, &["deploy", "--verb", "e2e:v", "--kind", "action", "--output-schema", &o, &src]);
     assert!(out.status.success(), "{}", exit_and_err(&out).1);
-    let out = run(&w, &h.url, &["deploy", "--verb", "e2e:w", "--input-schema", &i, "--output-schema", &o, &src]);
+    let out = run(
+        &w,
+        &h.url,
+        &["deploy", "--verb", "e2e:w", "--kind", "action", "--input-schema", &i, "--output-schema", &o, &src],
+    );
     assert!(out.status.success(), "{}", exit_and_err(&out).1);
     let up = uploads(&h);
     assert_eq!(up.len(), 2, "{up:?}");
@@ -124,7 +128,7 @@ async fn a_host_without_verb_schemas_is_refused_exit_3_and_nothing_is_uploaded()
     let s = w.file("in.json", PRETTY_IN);
     let src = w.file("v.js", "function invoke() {}");
     let h = host(false).await;
-    let out = run(&w, &h.url, &["deploy", "--verb", "e2e:v", "--input-schema", &s, &src]);
+    let out = run(&w, &h.url, &["deploy", "--verb", "e2e:v", "--kind", "action", "--input-schema", &s, &src]);
     let (code, err) = exit_and_err(&out);
     assert_eq!(code, Some(3), "{err}");
     assert!(err.contains("verb-schemas"), "stderr must name the token: {err}");
@@ -137,7 +141,7 @@ async fn a_non_json_schema_file_is_a_usage_error_naming_it() {
     let s = w.file("bad.json", "this is not json");
     let src = w.file("v.js", "function invoke() {}");
     let h = host(true).await;
-    let out = run(&w, &h.url, &["deploy", "--verb", "e2e:v", "--output-schema", &s, &src]);
+    let out = run(&w, &h.url, &["deploy", "--verb", "e2e:v", "--kind", "action", "--output-schema", &s, &src]);
     let (code, err) = exit_and_err(&out);
     assert_eq!(code, Some(2), "{err}");
     assert!(err.contains("bad.json"), "stderr must name the file: {err}");
@@ -166,7 +170,11 @@ async fn a_schema_file_over_max_bytes_is_refused_like_the_source() {
     let s = w.file("big.json", &format!("{{\"description\": \"{}\"}}", "x".repeat(40)));
     let src = w.file("v.js", "function f() {}");
     let h = host(true).await;
-    let out = run(&w, &h.url, &["--max-bytes", "20", "deploy", "--verb", "e2e:v", "--input-schema", &s, &src]);
+    let out = run(
+        &w,
+        &h.url,
+        &["--max-bytes", "20", "deploy", "--verb", "e2e:v", "--kind", "action", "--input-schema", &s, &src],
+    );
     let (code, err) = exit_and_err(&out);
     assert_eq!(code, Some(2), "{err}");
     assert!(err.contains("--max-bytes"), "{err}");
@@ -180,13 +188,13 @@ async fn wasm_with_a_schema_is_gated_and_sent_like_source() {
     let s = w.file("in.json", PRETTY_IN);
     let src = w.file("v.wasm", "\0asm");
     let h = host(false).await;
-    let out = run(&w, &h.url, &["deploy", "--verb", "e2e:v", "--input-schema", &s, &src]);
+    let out = run(&w, &h.url, &["deploy", "--verb", "e2e:v", "--kind", "action", "--input-schema", &s, &src]);
     let (code, err) = exit_and_err(&out);
     assert_eq!(code, Some(3), "{err}");
     assert!(err.contains("verb-schemas"), "{err}");
     assert!(uploads(&h).is_empty(), "nothing may be sent");
     let h = host(true).await;
-    let out = run(&w, &h.url, &["deploy", "--verb", "e2e:v", "--input-schema", &s, &src]);
+    let out = run(&w, &h.url, &["deploy", "--verb", "e2e:v", "--kind", "action", "--input-schema", &s, &src]);
     assert!(out.status.success(), "{}", exit_and_err(&out).1);
     let up = uploads(&h);
     assert_eq!(up.len(), 1, "{up:?}");
@@ -199,7 +207,11 @@ async fn description_and_input_schema_travel_together() {
     let s = w.file("in.json", PRETTY_IN);
     let src = w.file("v.js", "function invoke() {}");
     let h = host(true).await;
-    let out = run(&w, &h.url, &["deploy", "--verb", "e2e:v", "--description", "hello", "--input-schema", &s, &src]);
+    let out = run(
+        &w,
+        &h.url,
+        &["deploy", "--verb", "e2e:v", "--kind", "action", "--description", "hello", "--input-schema", &s, &src],
+    );
     assert!(out.status.success(), "{}", exit_and_err(&out).1);
     let up = uploads(&h);
     assert_eq!(up.len(), 1, "{up:?}");
