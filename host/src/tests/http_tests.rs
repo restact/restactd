@@ -12079,6 +12079,8 @@ async fn fixed_routes_options_cases() {
             ("/act/modules", &["POST", "OPTIONS"]),
             ("/operations", &["GET", "HEAD", "OPTIONS"]),
             ("/operations/some-id", &["GET", "HEAD", "DELETE", "OPTIONS"]),
+            ("/act/schedules/some-id", &["GET", "HEAD", "DELETE", "OPTIONS"]),
+            ("/act/subscriptions/some-id", &["GET", "HEAD", "DELETE", "OPTIONS"]),
             ("/act/tokens/sub", &["POST", "OPTIONS"]),
             ("/act/tokens/grants", &["POST", "GET", "HEAD", "OPTIONS"]),
             ("/act/tokens/grants/some-id", &["GET", "HEAD", "PATCH", "DELETE", "OPTIONS"]),

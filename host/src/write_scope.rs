@@ -289,7 +289,8 @@ pub(crate) struct EchoSlot(Arc<OnceLock<HeaderValue>>);
 
 /// Which kind of route a request matched, as far as the field is concerned.
 enum Route {
-    /// `/act/{*path}`, a verb alias at an item route included: the dispatcher decides from the decoded path whether the route reads the field.
+    /// `/act/{*path}`, a verb alias at an item route included: the dispatcher decides from the decoded path whether
+    /// the route reads the field.
     Act,
     /// `/mcp`: the facet reads the field on a tool call.
     Facet,

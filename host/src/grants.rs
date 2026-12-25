@@ -69,8 +69,7 @@ static WRITE_RATE: LazyLock<crate::sub_tokens::MintRateLimiter> =
 /// The live grants routes (D2). Mounted when delegation is live, and by [`test_router`].
 pub(crate) fn live_routes(state: &Arc<AppState>) -> axum::Router<Arc<AppState>> {
     use axum::routing::{get, post};
-    // The fallback 405, the framework's 413 and the refusal of an unreadable id are `no-store`
-    // too (D2: every response).
+    // The fallback 405 and the refusal of an unreadable id are `no-store` too (D2).
     let no_store = axum::middleware::map_response(|r: Response| async move { ns(r) });
     let router = axum::Router::new()
         .route(
