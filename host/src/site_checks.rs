@@ -146,6 +146,8 @@ pub enum SiteKind {
     Object,
     /// What an HTTP verb answers: body, status and header fields.
     Response,
+    /// An event, as a stream is about to send it to one subscriber. Its route is the topic's path.
+    Event,
 }
 
 /// One result, as the server is about to pass it on.
@@ -200,6 +202,11 @@ impl<'a> SiteResult<'a> {
     /// An error's code and message, else `None`.
     pub fn message(&self) -> Option<&str> {
         self.message
+    }
+
+    /// An event's name, else `None`.
+    pub fn name(&self) -> Option<&str> {
+        None
     }
 
     /// An HTTP verb's status, else `None`.

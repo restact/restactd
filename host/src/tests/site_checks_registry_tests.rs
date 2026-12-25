@@ -235,20 +235,17 @@ fn too_many_registrations_are_refused() {
 #[test]
 fn each_reachable_kind_must_be_skipped() {
     let scopes = [
-        ("under /", Scope::under("/"), true),
-        ("under a path", Scope::under("club"), true),
-        ("route", Scope::route("club:pick"), false),
-        ("get route", Scope::route("club:get"), false),
+        ("under /", Scope::under("/")),
+        ("under a path", Scope::under("club")),
+        ("route", Scope::route("club:pick")),
+        ("get route", Scope::route("club:get")),
     ];
-    for (what, scope, subtree) in scopes {
+    for (what, scope) in scopes {
         for http_verbs in [false, true] {
             for events in [false, true] {
                 let served = Served { http_verbs, events, process_isolation: false };
-                // `responses` is judged, so no list has to name it.
-                let mut required = vec![(Skip::Actions, "actions")];
-                if subtree && events {
-                    required.push((Skip::Events, "events"));
-                }
+                // `responses` and `events` are judged, so no list has to name them.
+                let required = [(Skip::Actions, "actions")];
                 let naming = |skips: Vec<Skip>| {
                     HostBuilder::new().register_site_check(scope.clone(), "r1", Hook::new(accept).skip(skips))
                 };
