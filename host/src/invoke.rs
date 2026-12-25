@@ -1010,6 +1010,7 @@ fn http_verb_response(
     route: &str,
 ) -> Response {
     let body = Bytes::from(body);
+    let sent_as = chosen.clone().unwrap_or_else(|| "application/octet-stream".to_string());
     let mut resp = produced_response_with_read_set(state, Vec::new(), chosen, read_set);
     *resp.status_mut() = StatusCode::from_u16(status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
     resp.extensions_mut().insert(HttpVerbResponse);
@@ -1030,12 +1031,9 @@ fn http_verb_response(
     }
     // Hardening has already run on the produced response: a disposition it forced wins over the verb's,
     // rebuilt as an attachment that keeps the verb's file name.
-    let forced = resp.headers().contains_key(axum::http::header::CONTENT_DISPOSITION);
-    let disposition = match (forced, verb_disposition) {
-        (true, Some(v)) => Some(format!("attachment{}", v.find(';').map_or("", |i| &v[i..]))),
-        (true, None) => Some("attachment".to_string()),
-        (false, Some(v)) => Some(v.to_string()),
-        (false, None) => None,
+    let disposition = match verb_disposition {
+        Some(v) => Some(crate::http_util::sent_disposition(&sent_as, v)),
+        None => resp.headers().contains_key(axum::http::header::CONTENT_DISPOSITION).then(|| "attachment".to_string()),
     };
     if let Some(hv) = disposition.as_deref().and_then(|d| HeaderValue::from_str(d).ok()) {
         resp.headers_mut().insert(axum::http::header::CONTENT_DISPOSITION, hv);
@@ -1353,6 +1351,9 @@ pub(crate) async fn invoke_http_action(
                 // The delivery runs as the anonymous sender (D19): no actor, no sub-token scope and no
                 // idempotency entry; the replay guard is its only record.
                 entry = entry.with_account(run.account.clone()).with_verified();
+                if state.site_checks.is_some() {
+                    entry = entry.with_sender(principal.clone());
+                }
                 principal = Principal::anonymous();
                 (idem, delegation) = (None, None);
                 webhook = Some(run);

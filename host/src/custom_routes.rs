@@ -427,11 +427,12 @@ pub(crate) fn custom_route_handler(spec: RouteSpec) -> axum::routing::MethodRout
             if let Some(resp) = delegation::deny_surface(&deleg, parts.uri.path()) {
                 return resp;
             }
-            // Bound the body read; an oversized body is a clean 413, not a silently
-            // empty request fed to the handler (B3).
+            // Bound the body read: a body that cannot be read whole is refused, not fed to the
+            // handler as an empty request.
             let bytes = match axum::body::to_bytes(body, MAX_REQUEST_BODY_BYTES).await {
                 Ok(b) => b,
-                Err(_) => return body_too_large_problem(),
+                Err(e) if http_util::over_body_limit(&e) => return body_too_large_problem(),
+                Err(_) => return http_util::unreadable_body_problem(),
             };
             let headers: Vec<(String, String)> = parts
                 .headers

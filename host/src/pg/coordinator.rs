@@ -287,6 +287,11 @@ impl Coordinator for PgCoordinator {
         self.locks.lock_for(key)
     }
 
+    fn snapshot_locks_exclude_writers(&self) -> bool {
+        // `with_locks` takes advisory locks, never these mutexes.
+        false
+    }
+
     fn stripe_of(&self, key: &str) -> usize {
         self.locks.stripe_index(key)
     }
@@ -575,6 +580,14 @@ mod tests {
             std::thread::sleep(Duration::from_millis(10));
         }
         true
+    }
+
+    #[test]
+    fn a_snapshot_lock_does_not_keep_a_writer_out() {
+        let Some([a, _b]) = nodes("a_snapshot_lock_does_not_keep_a_writer_out") else { return };
+        assert!(!a.coordinator.snapshot_locks_exclude_writers());
+        let k = key("snapshot-writer");
+        assert!(crate::coordinator::tests::a_writer_enters_past_a_snapshot_lock(&*a.coordinator, &k));
     }
 
     #[test]

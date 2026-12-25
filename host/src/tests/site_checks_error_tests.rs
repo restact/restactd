@@ -609,8 +609,8 @@ async fn a_composed_http_status_is_judged() {
     for refused in [false, true] {
         let log = Log::default();
         let decide = if refused { refuse } else { accept };
-        let site = host(under("club", &log, decide));
-        let child = "function handle(i){ response.setStatus(404); return {body: 'kumquat'}; }";
+        let site = host(under_responses("club", &log, decide));
+        let child = "function handle(i){ response.setStatus(404); return {body: '\"kumquat\"'}; }";
         js(&site, "club:http", "kind=function&http=true&redirects=none", child).await;
         let parent = r#"function invoke(i){ try { compose("club:http"); return "accepted"; }
             catch (e) { return String(e.message).split("\u{1}")[2]; } }"#;
@@ -618,11 +618,11 @@ async fn a_composed_http_status_is_judged() {
         let r = get(&site, "zz:parent").await;
         assert_eq!(r.status, StatusCode::OK, "{}", r.text);
         let s = log.only();
-        assert_eq!((s.kind, s.route.as_str()), (SiteKind::Error, "club:http"));
+        assert_eq!((s.kind, s.route.as_str(), s.status), (SiteKind::Response, "club:http", Some(404)));
         if refused {
             assert!(r.text.contains("result-refused"), "{}", r.text);
         } else {
-            assert!(r.text.contains(s.code.as_deref().expect("code")), "{}", r.text);
+            assert!(r.text.contains("not-found"), "{}", r.text);
         }
     }
 }

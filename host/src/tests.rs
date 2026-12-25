@@ -135,6 +135,9 @@ pub(crate) mod typed_values_tests;
 /// A request answered without reading its body leaves the connection honest (RFC 9112 9.6).
 #[cfg(test)]
 pub(crate) mod unread_body_keepalive_tests;
+/// A request body that cannot be read is refused with a problem document on every route that takes one.
+#[cfg(test)]
+pub(crate) mod unreadable_body_tests;
 /// An upload states its `kind`, and a refused `PUT` on a bare verb address says how to create a verb.
 #[cfg(test)]
 pub(crate) mod upload_kind_tests;
@@ -444,6 +447,9 @@ pub(crate) mod site_checks_read_tests;
 /// ADR-0221: site-check registration, coverage and order.
 #[cfg(test)]
 pub(crate) mod site_checks_registry_tests;
+/// Site checks on what an HTTP verb answers.
+#[cfg(test)]
+pub(crate) mod site_checks_response_tests;
 #[cfg(test)]
 pub(crate) mod site_checks_result_tests;
 #[cfg(test)]

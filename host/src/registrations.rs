@@ -999,7 +999,7 @@ pub(crate) async fn item_not_allowed() -> Response {
 pub(crate) async fn create_schedule(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
-    body: axum::body::Bytes,
+    crate::http_util::RequestBody(body): crate::http_util::RequestBody,
 ) -> Response {
     create_registration(state, "schedule", headers, body).await
 }
@@ -1017,7 +1017,7 @@ pub(crate) async fn schedule_item(
 pub(crate) async fn create_subscription(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
-    body: axum::body::Bytes,
+    crate::http_util::RequestBody(body): crate::http_util::RequestBody,
 ) -> Response {
     create_registration(state, "subscription", headers, body).await
 }
@@ -1982,8 +1982,12 @@ mod r3_i1_tests {
     }
 
     async fn call_create_schedule(state: &Arc<AppState>, body: &'static [u8]) -> (StatusCode, String) {
-        let resp =
-            create_schedule(State(Arc::clone(state)), HeaderMap::new(), axum::body::Bytes::from_static(body)).await;
+        let resp = create_schedule(
+            State(Arc::clone(state)),
+            HeaderMap::new(),
+            crate::http_util::RequestBody(axum::body::Bytes::from_static(body)),
+        )
+        .await;
         response_parts(resp).await
     }
 
@@ -2007,7 +2011,10 @@ mod r3_i1_tests {
 
     async fn create_answer(state: &Arc<AppState>) -> (StatusCode, Option<String>, String) {
         let body = axum::body::Bytes::from_static(br#"{"target":"thing:poke","intervalSeconds":60}"#);
-        retry_after_of(create_schedule(State(Arc::clone(state)), HeaderMap::new(), body).await).await
+        retry_after_of(
+            create_schedule(State(Arc::clone(state)), HeaderMap::new(), crate::http_util::RequestBody(body)).await,
+        )
+        .await
     }
 
     async fn delete_answer(state: &Arc<AppState>, id: &str) -> (StatusCode, Option<String>, String) {

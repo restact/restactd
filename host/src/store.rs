@@ -8,12 +8,17 @@
 
 use crate::object_log::{self, Change};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::ffi::OsStr;
 use std::fs;
 use std::io;
+use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
+use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use rustix::fs::{AtFlags, FileType, Mode, OFlags};
+use rustix::io::Errno;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
@@ -6588,7 +6593,8 @@ impl Store for FsStore {
             }
             Ok(Some(shared))
         };
-        copy_snapshot_guarded(self.root_dir(), self.replay_log.as_deref(), dest, true, before, |p| {
+        let root = open_store_root(self.root_dir())?;
+        copy_snapshot_guarded(root, self.root_dir(), self.replay_log.as_deref(), dest, true, before, |p| {
             if p.file_name().is_some_and(|n| n == "state") {
                 test_pause("RESTACT_TEST_CHECKPOINT_PAUSE_DIR");
                 #[cfg(test)]
@@ -6783,59 +6789,70 @@ fn ensure_regular_tree(path: &Path) -> io::Result<()> {
     Ok(())
 }
 
-/// Open one regular file to copy. It is opened without following a link and without blocking
-/// (`O_NOFOLLOW|O_NONBLOCK`) and the descriptor is `fstat`ed, so a file swapped for a symlink or a
-/// FIFO after the tree was checked is refused rather than followed or waited on.
-fn open_to_copy(src: &Path) -> io::Result<fs::File> {
-    use std::os::unix::fs::OpenOptionsExt;
-    let flags = (rustix::fs::OFlags::NOFOLLOW | rustix::fs::OFlags::NONBLOCK).bits() as i32;
-    let from = match fs::OpenOptions::new().read(true).custom_flags(flags).open(src) {
-        Ok(f) => f,
-        // ELOOP: the path is a symlink now.
-        Err(e) if e.raw_os_error() == Some(rustix::io::Errno::LOOP.raw_os_error()) => return Err(not_regular(src)),
-        Err(e) => return Err(e),
-    };
+/// Open `name` in the directory `parent` without following a link; `src` is its path for an error. A link that took its
+/// place after the tree was checked is refused.
+fn open_in(parent: BorrowedFd<'_>, name: &Path, src: &Path, flags: OFlags) -> io::Result<OwnedFd> {
+    let flags = flags | OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+    match rustix::fs::openat(parent, name, flags, Mode::empty()) {
+        // A link is `ELOOP`, or `ENOTDIR` where a directory is asked for.
+        Err(Errno::LOOP | Errno::NOTDIR) => Err(not_regular(src)),
+        opened => Ok(opened?),
+    }
+}
+
+/// Open one regular file to copy. It is opened without blocking and the descriptor is `fstat`ed, so a file swapped for
+/// a FIFO after the tree was checked is refused rather than waited on.
+fn open_to_copy(parent: BorrowedFd<'_>, name: &Path, src: &Path) -> io::Result<fs::File> {
+    let from = fs::File::from(open_in(parent, name, src, OFlags::NONBLOCK)?);
     if !from.metadata()?.is_file() {
         return Err(not_regular(src));
     }
     Ok(from)
 }
 
-/// Copy a file or a directory. With `rows_may_go` (`state/` of a live store, where a request can delete a row at any
+/// Copy one file or directory. With `rows_may_go` (`state/` of a live store, where a request can delete a row at any
 /// time) a file that is gone when it is opened is left out, as one deleted before the copy is; elsewhere it fails the
 /// copy. A write's temp file is never copied: it is renamed or removed at any moment, and holds nothing committed. A
 /// copy gets the process's default file mode (`0o666 & !umask`), never the source's bits.
-fn copy_tree(src: &Path, dst: &Path, rows_may_go: bool) -> io::Result<()> {
-    let meta = match fs::symlink_metadata(src) {
-        Ok(m) => m,
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
-        Err(e) => return Err(e),
+///
+/// The entry is `name` in the directory `parent`, and `src` is its path. Every entry is opened from its directory's
+/// descriptor, so a directory swapped for a link during the copy is never read through.
+fn copy_entry(parent: BorrowedFd<'_>, name: &Path, src: &Path, dst: &Path, rows_may_go: bool) -> io::Result<()> {
+    let kind = match rustix::fs::statat(parent, name, AtFlags::SYMLINK_NOFOLLOW) {
+        Ok(st) => FileType::from_raw_mode(st.st_mode),
+        Err(Errno::NOENT) => return Ok(()),
+        Err(e) => return Err(e.into()),
     };
-    if meta.is_file() {
-        #[cfg(test)]
-        copy_hook::run(src);
-        let mut from = match open_to_copy(src) {
-            Err(e) if rows_may_go && e.kind() == io::ErrorKind::NotFound => return Ok(()),
-            opened => opened?,
-        };
-        let mut to = fs::OpenOptions::new().write(true).create_new(true).open(dst)?;
-        io::copy(&mut from, &mut to)?;
-    } else if meta.is_dir() {
-        fs::create_dir_all(dst)?;
-        for e in fs::read_dir(src)? {
-            let e = e?;
-            if e.file_name().to_str().and_then(parse_temp_file_name).is_some() {
-                continue;
-            }
-            copy_tree(&e.path(), &dst.join(e.file_name()), rows_may_go)?;
+    #[cfg(test)]
+    copy_hook::run(src);
+    match kind {
+        FileType::RegularFile => {
+            let mut from = match open_to_copy(parent, name, src) {
+                Err(e) if rows_may_go && e.kind() == io::ErrorKind::NotFound => return Ok(()),
+                opened => opened?,
+            };
+            let mut to = fs::OpenOptions::new().write(true).create_new(true).open(dst)?;
+            io::copy(&mut from, &mut to)?;
         }
-    } else {
-        return Err(not_regular(src));
+        FileType::Directory => {
+            let dir = open_in(parent, name, src, OFlags::DIRECTORY)?;
+            fs::create_dir_all(dst)?;
+            for e in rustix::fs::Dir::read_from(&dir)? {
+                let e = e?;
+                let name = OsStr::from_bytes(e.file_name().to_bytes());
+                if name == "." || name == ".." || name.to_str().and_then(parse_temp_file_name).is_some() {
+                    continue;
+                }
+                copy_entry(dir.as_fd(), Path::new(name), &src.join(name), &dst.join(name), rows_may_go)?;
+            }
+        }
+        _ => return Err(not_regular(src)),
     }
     Ok(())
 }
 
-/// A per-thread hook between the check of a file and its open in a snapshot copy, so a test can remove the file there.
+/// A per-thread hook between the check of an entry and its open in a snapshot copy, so a test can remove or swap it
+/// there.
 #[cfg(test)]
 pub(crate) mod copy_hook {
     use std::cell::RefCell;
@@ -6925,6 +6942,20 @@ pub(crate) fn copy_snapshot(store_root: &Path, replay_log: Option<&Path>, dest: 
     copy_snapshot_with(store_root, replay_log, dest, |_| {})
 }
 
+/// [`copy_snapshot`] of the snapshot at `from` instead of a data directory. A snapshot's `store/` is never a link, so one
+/// swapped in after the caller looked is refused.
+pub(crate) fn copy_of_snapshot(from: &Path, dest: &Path) -> io::Result<()> {
+    let store = from.join(STORE_SUBDIR);
+    let root = open_in(rustix::fs::CWD, &store, &store, OFlags::DIRECTORY)?;
+    copy_snapshot_guarded(root, &store, Some(&from.join(WEBHOOK_REPLAY_LOG)), dest, false, |_| Ok(None), |_| {})
+}
+
+/// Open a data directory's `store/`, which may be a link to a directory.
+fn open_store_root(path: &Path) -> io::Result<OwnedFd> {
+    let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC;
+    Ok(rustix::fs::open(path, flags, Mode::empty())?)
+}
+
 /// [`copy_snapshot`] calling `after` with each store artifact path once it is copied. The log is copied
 /// right after `state/`: a delivery that commits during the copy may be missing from the snapshot, and
 /// its identity is copied after its effect, which narrows replay after a restore to a delivery whose
@@ -6935,12 +6966,14 @@ pub(crate) fn copy_snapshot_with(
     dest: &Path,
     after: impl FnMut(&Path),
 ) -> io::Result<()> {
-    copy_snapshot_guarded(store_root, replay_log, dest, false, |_| Ok(None), after)
+    let root = open_store_root(store_root)?;
+    copy_snapshot_guarded(root, store_root, replay_log, dest, false, |_| Ok(None), after)
 }
 
 /// [`copy_snapshot_with`] holding what `before` returns for an artifact while that artifact is copied. `live` says
-/// that requests change the store meanwhile.
+/// that requests change the store meanwhile. `root` is `store_root` opened, and every artifact is read from it.
 fn copy_snapshot_guarded(
+    root: OwnedFd,
     store_root: &Path,
     replay_log: Option<&Path>,
     dest: &Path,
@@ -6961,11 +6994,11 @@ fn copy_snapshot_guarded(
                 .file_name()
                 .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "store artifact path has no file name"))?;
             let guard = before(src)?;
-            copy_tree(src, &store_dest.join(name), live && name == "state")?;
+            copy_entry(root.as_fd(), Path::new(name), src, &store_dest.join(name), live && name == "state")?;
             drop(guard);
             after(src);
             if let (Some(log), true) = (replay_log, name == "state") {
-                copy_tree(log, &dest.join(WEBHOOK_REPLAY_LOG), false)?;
+                copy_entry(rustix::fs::CWD, log, log, &dest.join(WEBHOOK_REPLAY_LOG), false)?;
             }
         }
         Ok(())
