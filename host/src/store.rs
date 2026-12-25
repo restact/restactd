@@ -43,10 +43,7 @@ pub const UNMATCHABLE_OWNER: &str = "\u{0}non-string-owner";
 pub fn value_text(v: &serde_json::Value) -> String {
     match v {
         serde_json::Value::String(s) => s.clone(),
-        other => crate::canonical_json::canonical_json(other)
-            .ok()
-            .and_then(|b| String::from_utf8(b).ok())
-            .unwrap_or_default(),
+        other => crate::canonical_json::canonical_json(other),
     }
 }
 
@@ -55,7 +52,7 @@ pub fn value_text(v: &serde_json::Value) -> String {
 pub fn value_size(v: &serde_json::Value) -> usize {
     match v {
         serde_json::Value::String(s) => s.len(),
-        other => crate::canonical_json::canonical_json(other).map(|b| b.len()).unwrap_or(usize::MAX),
+        other => crate::canonical_json::canonical_json_len(other),
     }
 }
 
@@ -858,7 +855,7 @@ pub(crate) struct PredMatcher<'a> {
     key: &'a str,
     literal: &'a str,
     /// Canonical form of the literal read as JSON, `None` when it is not valid JSON.
-    want: Option<Vec<u8>>,
+    want: Option<String>,
 }
 
 impl<'a> PredMatcher<'a> {
@@ -866,7 +863,7 @@ impl<'a> PredMatcher<'a> {
         let want = serde_json::from_str::<serde_json::Value>(literal)
             .ok()
             .and_then(|p| crate::canonical_json::normalize_value(p).ok())
-            .and_then(|p| crate::canonical_json::canonical_json(&p).ok());
+            .map(|p| crate::canonical_json::canonical_json(&p));
         Self { key, literal, want }
     }
 
@@ -875,10 +872,7 @@ impl<'a> PredMatcher<'a> {
         match attrs.get(self.key) {
             None | Some(Value::Null) => false,
             Some(Value::String(s)) => s == self.literal,
-            Some(v) => self
-                .want
-                .as_deref()
-                .is_some_and(|w| crate::canonical_json::canonical_json(v).is_ok_and(|have| have == w)),
+            Some(v) => self.want.as_deref().is_some_and(|w| crate::canonical_json::canonical_json(v) == w),
         }
     }
 }
@@ -1048,9 +1042,7 @@ pub(crate) fn order_key(v: Option<&serde_json::Value>) -> (u8, String) {
 }
 
 fn canon_text(v: Option<&serde_json::Value>) -> String {
-    v.and_then(|v| crate::canonical_json::canonical_json(v).ok())
-        .and_then(|b| String::from_utf8(b).ok())
-        .unwrap_or_default()
+    v.map(crate::canonical_json::canonical_json).unwrap_or_default()
 }
 
 /// Total order over `(rank, text, path)` keys per D4: within a rank strings compare bytewise,
@@ -1226,14 +1218,12 @@ fn cursor_in_scope(prefix: &str, cursor: Option<&Cursor>) -> bool {
 /// case analysis on where `e` first differs from `prefix`). Since a cursor's `path`
 /// always names a real, previously-matched row (or is rejected by `cursor_in_scope`
 /// above and routed elsewhere), ranging between `prefix` and `cursor.path` can only
-/// ever visit entries that also match `prefix`.
+/// ever visit entries that also match `prefix`. A cursor past the prefix's block, which no
+/// page token holds, is cut to the block's end.
 ///
 /// **Caller contract:** only call this when [`cursor_in_scope`] holds, and — for a
 /// DESCENDING query — only when a cursor is present. Descending with NO cursor (the
-/// first page) is deliberately NOT specially handled here: finding "the last N"
-/// requires knowing where the prefix's block ends, which this fast path does not
-/// compute; that case must route to [`query_full_prefix_scan`] instead (unchanged
-/// cost from before this ADR — not a regression, just not a covered case).
+/// first page) is not handled here; it must route to [`query_full_prefix_scan`].
 ///
 /// `get_attrs` is injected so this core does not depend on either backend's storage
 /// concretely (a locked in-memory map for `MemStore`, a file read for `FsStore`).
@@ -1251,8 +1241,8 @@ fn query_path_ordered_resume(
 
     if q.descending {
         // Only reached with a cursor present (the caller contract above). Every
-        // entry in `[prefix, cursor.path)` is guaranteed (by the contiguity proof
-        // above) to start with `prefix`, so no `starts_with` re-check is needed —
+        // entry in `[prefix, cur_path)`, cut to the block's end, is guaranteed (by the
+        // contiguity proof above) to start with `prefix`, so no `starts_with` re-check is needed —
         // ranging + reversing already yields exactly the surviving prefix, in the
         // correct descending order.
         let cur_path = match q.cursor.as_ref() {
@@ -1262,7 +1252,8 @@ fn query_path_ordered_resume(
             // panic if that contract is ever violated by a future caller.
             None => return query_full_prefix_scan(index, q, get_attrs),
         };
-        let cur_path = cur_path.as_str();
+        let end = prefix_upper_bound(prefix);
+        let cur_path = end.as_deref().map_or(cur_path.as_str(), |e| e.min(cur_path.as_str()));
         let pred = q.predicate.as_ref().map(|(k, v)| PredMatcher::new(k, v));
         for path in index.range::<str, _>((Bound::Included(prefix), Bound::Excluded(cur_path))).rev() {
             deadline_check(q.deadline)?;
@@ -3363,8 +3354,7 @@ pub struct MemStore {
     /// no usable order on its own; `query`'s path-ordered resume needs a sorted
     /// range to scan, exactly like `FsStore`'s `objects.log` index. Maintained
     /// alongside every `attrs` insert/remove; `list_objects` deliberately keeps
-    /// reading `attrs` directly and stays documented UNORDERED — this index is
-    /// consulted only by `query`.
+    /// reading `attrs` directly and stays documented UNORDERED.
     index: Mutex<BTreeSet<String>>,
     /// The page-token key (ADR-0071 A4); `wipe_all` leaves it, as every store does.
     page_token_key: std::sync::OnceLock<[u8; 32]>,
@@ -3378,12 +3368,28 @@ pub struct MemStore {
     /// (timing is flaky; a call count is exact and portable).
     #[cfg(test)]
     read_calls: std::sync::atomic::AtomicUsize,
+    /// Index entries copied for `query` and `page_keys` (test-only).
+    #[cfg(test)]
+    index_copied: std::sync::atomic::AtomicUsize,
     /// The reclaim race hooks (test-only).
     #[cfg(test)]
     blob_gc_hooks: BlobGcHooks,
 }
 
 impl MemStore {
+    /// The indexed paths under `prefix`, copied so that the index lock is not held while attrs are read:
+    /// a delete takes the attrs lock before this one.
+    fn index_under(&self, prefix: &str) -> BTreeSet<String> {
+        let index = self.index.lock_safe();
+        let under: BTreeSet<String> = index
+            .range::<str, _>((std::ops::Bound::Included(prefix), std::ops::Bound::Unbounded))
+            .take_while(|p| p.starts_with(prefix))
+            .cloned()
+            .collect();
+        #[cfg(test)]
+        self.index_copied.fetch_add(under.len(), std::sync::atomic::Ordering::Relaxed);
+        under
+    }
     /// The whole batch (writes, and deletions as `None` rows) is checked, then applied, under the rows lock:
     /// no row of a refused batch lands, and a deletion moves the counts and blob references as a write of an
     /// owner-less, blob-less row would.
@@ -3818,11 +3824,11 @@ impl Store for MemStore {
     /// still visits every candidate in the prefix (the documented O(collection)
     /// case; see `Store::query`'s doc comment).
     fn query(&self, q: &Query) -> io::Result<(Vec<QueryRow>, Option<Cursor>)> {
-        let index = self.index.lock_safe().clone();
+        let index = self.index_under(&q.prefix);
         query_over_index(&index, q, |p| self.get_attrs(p))
     }
     fn page_keys(&self, q: &Query) -> io::Result<(Vec<PageKey>, Option<Cursor>)> {
-        let index = self.index.lock_safe().clone();
+        let index = self.index_under(&q.prefix);
         keys_over_index(&index, q, |p| self.get_attrs(p))
     }
     fn load_rows(
@@ -7542,6 +7548,50 @@ mod tests {
             pending_code: None,
             superseded_secrets: Vec::new(),
             prefixes: None,
+        }
+    }
+
+    /// A query copies only its prefix's part of the path index, and answers as the durable store does for
+    /// every order, direction and cursor, one that lies outside the prefix included.
+    #[test]
+    fn memstore_query_copies_only_the_prefix_range() {
+        let mem = MemStore::new();
+        let dir = tempfile::tempdir().unwrap();
+        let fs = FsStore::open(dir.path()).unwrap();
+        for s in [&mem as &dyn Store, &fs] {
+            seed_feed(s);
+            for p in ["feed", "feed-x/1", "feed0", "feee/1", "zz/1"] {
+                s.put_attrs(p, &BTreeMap::from([("ts".to_string(), serde_json::json!("2026-01-04"))])).unwrap();
+            }
+        }
+        let copied = || mem.index_copied.load(std::sync::atomic::Ordering::Relaxed);
+        let cursors = [None, Some("a"), Some("feed/alice/2"), Some("feed0"), Some("zz/1")];
+        for (prefix, under) in [("feed/", 4), ("feed/alice/", 3), ("nothing/", 0), ("", 10)] {
+            for order_by in [None, Some("ts".to_string())] {
+                for descending in [false, true] {
+                    for cursor in cursors {
+                        for limit in [0, 2] {
+                            let q = Query {
+                                prefix: prefix.to_string(),
+                                order_by: order_by.clone(),
+                                descending,
+                                limit,
+                                cursor: cursor.map(|c| Cursor::new(c.to_string(), c.to_string())),
+                                ..Default::default()
+                            };
+                            let what = format!("{prefix:?} {order_by:?} desc={descending} {cursor:?} limit={limit}");
+                            let before = copied();
+                            let rows = qpaths(&mem.query(&q).unwrap().0);
+                            assert_eq!(copied() - before, under, "query {what}");
+                            let keys = mem.page_keys(&q).unwrap().0;
+                            assert_eq!(copied() - before, 2 * under, "page_keys {what}");
+                            assert_eq!(rows, qpaths(&fs.query(&q).unwrap().0), "{what}");
+                            assert_eq!(rows, keys.into_iter().map(|k| k.path).collect::<Vec<_>>(), "{what}");
+                            assert!(rows.iter().all(|p| p.starts_with(prefix)), "{what}: {rows:?}");
+                        }
+                    }
+                }
+            }
         }
     }
 

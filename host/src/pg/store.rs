@@ -291,8 +291,7 @@ fn build_select(q: &Query, keys_of: Option<usize>) -> BuiltQuery {
         let parsed = serde_json::from_str::<serde_json::Value>(v)
             .ok()
             .and_then(|p| crate::canonical_json::normalize_value(p).ok())
-            .and_then(|p| crate::canonical_json::canonical_json(&p).ok())
-            .and_then(|b| String::from_utf8(b).ok());
+            .map(|p| crate::canonical_json::canonical_json(&p));
         match parsed {
             Some(pj) => {
                 let pp = ph(&mut binds, BindValue::Text(pj));
