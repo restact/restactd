@@ -129,6 +129,7 @@ pub(crate) struct Opened {
     pub(crate) mode: u32,
     pub(crate) owner_is_self: bool,
     pub(crate) id: FileId,
+    pub(crate) file: std::fs::File,
 }
 
 /// What `config.toml`'s handle showed, for [`check_config_file`].
@@ -182,12 +183,12 @@ pub(crate) fn open_checked(path: &Path, what: &str, strict: bool) -> Result<Opti
     #[cfg(not(unix))]
     let (mode, owner_is_self) = (0o600, true);
     let mut bytes = Vec::new();
-    file.take(MAX_FILE_BYTES + 1).read_to_end(&mut bytes).map_err(|e| anyhow!("{}: {e}", path.display()))?;
+    (&file).take(MAX_FILE_BYTES + 1).read_to_end(&mut bytes).map_err(|e| anyhow!("{}: {e}", path.display()))?;
     if bytes.len() as u64 > MAX_FILE_BYTES {
         bail!("{}: the {what} is larger than 1 MiB", path.display());
     }
     let text = String::from_utf8(bytes).map_err(|_| anyhow!("{}: the {what} is not valid UTF-8", path.display()))?;
-    Ok(Some(Opened { text, mode, owner_is_self, id: FileId::of(&meta) }))
+    Ok(Some(Opened { text, mode, owner_is_self, id: FileId::of(&meta), file }))
 }
 
 /// Read `config.toml` (a symlink is followed, as dotfile managers make them); a missing file is
@@ -226,12 +227,14 @@ impl FileId {
 pub struct LoadedConfig {
     config: ConfigFile,
     read: Option<FileId>,
+    /// Kept open so that the file system cannot give its inode to another file before the save.
+    _held: Option<std::fs::File>,
 }
 
 impl LoadedConfig {
     /// A config that was read from no file: it is never written through a link to an existing one.
     pub fn unread(config: ConfigFile) -> LoadedConfig {
-        LoadedConfig { config, read: None }
+        LoadedConfig { config, read: None, _held: None }
     }
 }
 
@@ -254,6 +257,7 @@ pub fn load_config(path: &Path) -> Result<LoadedConfig> {
         Some(o) => Ok(LoadedConfig {
             config: ConfigFile::parse(&o.text).with_context(|| path.display().to_string())?,
             read: Some(o.id),
+            _held: Some(o.file),
         }),
         None => Ok(LoadedConfig::unread(ConfigFile::default())),
     }
@@ -432,12 +436,11 @@ impl StagedConfig {
         let Some(l) = &self.link else {
             return write_atomic(&self.path, &self.bytes);
         };
-        // Again: the file may have been replaced since staging.
+        let refused = |e: std::io::Error| refused_link(&self.path, &l.target.path, &e.to_string());
+        l.file.sync_all().map_err(refused)?;
+        // Again, right before the rename: the file may have been replaced since staging.
         l.target.check(&self.path, l.read)?;
-        l.file
-            .sync_all()
-            .and_then(|()| l.target.rename_over(&l.tmp))
-            .map_err(|e| refused_link(&self.path, &l.target.path, &e.to_string()))?;
+        l.target.rename_over(&l.tmp).map_err(refused)?;
         renamed(&self.path, &l.target.path, l.target.sync())
     }
 }
@@ -513,7 +516,11 @@ impl LinkTarget {
             }
         }
         if read != Some(FileId::of(&meta)) {
-            return Err(refused("it is not the file this command read (run the command again)"));
+            return Err(anyhow!(
+                "{} is a symlink to {}, which was not written: it is not the file this command read; run the command again",
+                link.display(),
+                self.path.display()
+            ));
         }
         Ok(())
     }

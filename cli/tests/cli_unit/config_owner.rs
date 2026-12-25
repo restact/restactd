@@ -1,4 +1,4 @@
-//! restact#588 (T6 review round 3, decision 1): a config owned by the current user or by uid 0
+//! restact#588: a config owned by the current user or by uid 0
 //! is trusted, as ssh treats its config. A file owned by uid 0 cannot be staged without root, so
 //! the rule is checked at the unit level.
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]

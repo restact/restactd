@@ -282,7 +282,7 @@ fn other_file(t: &Tree) -> (PathBuf, &'static str) {
 
 fn assert_not_the_file_read<T>(r: anyhow::Result<T>) {
     let e = r.err().expect("saved over a file that was not read").to_string();
-    assert!(e.contains("dotfiles"), "{e}");
+    assert!(e.contains("not the file this command read") && !e.contains("dotfiles"), "{e}");
 }
 
 #[test]

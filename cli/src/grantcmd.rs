@@ -651,8 +651,9 @@ fn rm(cli: &Cli, env: &Env, a: &RmArgs) -> Result<(), CliError> {
         }
         save_config(&cx.cfg_path, &cfg).map_err(|e| {
             CliError::usage(format!(
-                "grant {} was revoked and its secret deleted, but config.toml could not be updated: {e:#}",
-                sanitize_line(&id)
+                "grant {} was revoked and its secret deleted, but saving config.toml failed: {e:#}; if context {} is still listed, remove it with restact context rm",
+                sanitize_line(&id),
+                sanitize_line(ctx)
             ))
         })?;
         forgot = Some(ctx.clone());
