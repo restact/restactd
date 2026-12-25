@@ -613,20 +613,29 @@ async fn code_put_if_match_same_kind() {
     c.done();
 }
 
-/// With its source lost, a script verb's `GET code` serves the runner, so that is the tag a guarded write names.
+/// With its source lost, a script verb has no code tag: no `If-Match` admits a write, and an unguarded upload
+/// replaces it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn code_put_if_match_over_a_lost_source_follows_the_served_tag() {
+async fn code_writes_over_a_lost_source_match_no_tag() {
     if !runner_built() {
         return;
     }
     let mut c = Check::default();
     for backend in Backend::ALL {
         let n = backend.name();
-        for up in [script("new"), component(1)] {
+        let cases =
+            [("PUT", script("new")), ("PUT", component(1)), ("rollback", script("new")), ("DELETE", script("new"))];
+        for (op, up) in cases {
+            let label = format!("[{n}] {op} {}", up.media);
             let dir = tempfile::tempdir().unwrap();
             let fx = Fx::on(backend, dir.path());
             fx.deploy(&script("old")).await;
+            fx.must_put(&script("mid")).await;
             let source_tag = fx.code_tag().await;
+            let row = || fx.st.store.deployment(&crate::registry::canonical_route(VERB)).expect("store read");
+            let runner_tag = format!("\"{}\"", row().expect("stored").sha256);
+            assert_ne!(runner_tag, source_tag, "{label}: setup");
+            let previous = fx.history(VERB).await["history"][0].clone();
             let sha = source_tag.trim_matches('"');
             let blobs = crate::store::fs_store_root(dir.path()).join("blobs");
             let lost: Vec<_> = std::fs::read_dir(&blobs)
@@ -634,29 +643,55 @@ async fn code_put_if_match_over_a_lost_source_follows_the_served_tag() {
                 .map(|e| e.unwrap().path())
                 .filter(|p| p.file_name().is_some_and(|f| f.to_string_lossy().starts_with(sha)))
                 .collect();
-            assert!(!lost.is_empty(), "[{n}] control: the source is where the test removes it");
+            assert!(!lost.is_empty(), "{label}: control: the source is where the test removes it");
             for p in lost {
                 std::fs::remove_file(p).unwrap();
             }
-            let served = fx.code_tag().await;
-            assert_ne!(served, source_tag, "[{n}] control: GET no longer serves the source");
-
-            let r = fx.put(&up, Some(&source_tag)).await;
-            c.that(r.status == StatusCode::PRECONDITION_FAILED, || {
-                format!(
-                    "[{n}] {} with the lost source's tag: want 412, got {} {}",
-                    up.media,
-                    r.status,
-                    short(&r.text())
-                )
+            let r = fx.get(&format!("/act/{VERB}/code")).await;
+            let tagged = r.headers.contains_key(header::ETAG);
+            c.that(r.status == StatusCode::NOT_FOUND && r.detail() == "no source stored" && !tagged, || {
+                format!("{label}: GET code: {}, ETag {tagged}", r.status)
             });
-            let r = fx.put(&up, Some(&served)).await;
+
+            let stored = serde_json::to_value(row()).unwrap();
+            let history = fx.history(VERB).await;
+            for (which, tag) in [("the lost source's tag", &source_tag), ("the runner's tag", &runner_tag)] {
+                let r = match op {
+                    "PUT" => fx.put(&up, Some(tag)).await,
+                    "rollback" => {
+                        let mut target = serde_json::Map::new();
+                        for k in ["sha256", "sourceSha256", "sourceMediaType"] {
+                            if let Some(v) = previous.get(k) {
+                                target.insert(k.to_string(), v.clone());
+                            }
+                        }
+                        let h = [("content-type", "application/json"), ("if-match", tag.as_str())];
+                        let body = Value::Object(target).to_string();
+                        fx.call("POST", &format!("/act/{VERB}/rollback"), Some(&fx.who), &h, body.as_bytes()).await
+                    }
+                    _ => {
+                        let h = [("if-match", tag.as_str())];
+                        fx.call("DELETE", &format!("/act/{VERB}/code"), Some(&fx.who), &h, b"").await
+                    }
+                };
+                c.that(r.status == StatusCode::PRECONDITION_FAILED, || {
+                    format!("{label} with {which}: want 412, got {} {}", r.status, short(&r.text()))
+                });
+                let now = serde_json::to_value(row()).unwrap();
+                c.that(now == stored, || format!("{label} with {which}: the record changed"));
+                if now != stored {
+                    break;
+                }
+                c.that(fx.history(VERB).await == history, || format!("{label} with {which}: history changed"));
+            }
+
+            let r = fx.put(&up, None).await;
             c.that(r.status == StatusCode::NO_CONTENT, || {
-                format!("[{n}] {} with the served tag: want 204, got {} {}", up.media, r.status, short(&r.text()))
+                format!("{label}: unguarded PUT: want 204, got {} {}", r.status, short(&r.text()))
             });
             let ran = fx.run().await;
             c.that(ran == (StatusCode::OK, up.answers.to_string()), || {
-                format!("[{n}] {}: the new code does not run: {ran:?}", up.media)
+                format!("{label}: the new code does not run: {ran:?}")
             });
         }
     }

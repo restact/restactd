@@ -838,7 +838,7 @@ async fn if_match_takes_the_served_tag_when_the_override_changes_language() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn if_match_over_an_inherited_source_that_cannot_be_read_follows_the_get() {
+async fn if_match_over_an_inherited_lost_source_admits_no_tag() {
     let fault = FaultStore::new(Arc::new(crate::store::MemStore::new()));
     let store: Arc<dyn Store> = fault.clone();
     let Some((w, _exec)) = world_on(store, ObjectBinding::Implicit, |_| {}) else { return };
@@ -860,10 +860,23 @@ async fn if_match_over_an_inherited_source_that_cannot_be_read_follows_the_get()
     no_record(&w, &route, "after a read fault");
     fault.heal();
     fault.hide_blob(&source);
-    let served = header_of(&get_code(&w, &bt, &route).await.headers, header::ETAG);
-    assert_ne!(served, source_tag, "control: GET no longer serves the source");
-    status(&put(source_tag).await, StatusCode::PRECONDITION_FAILED, "the lost source's tag");
-    created(&put(served).await, "the served tag");
+    // With the source lost there is no code tag to match, the source's own and the runner's included.
+    let got = get_code(&w, &bt, &route).await;
+    assert_eq!(got.status, StatusCode::NOT_FOUND, "GET code with the source lost");
+    assert_eq!(got.json["detail"], "no source stored", "{}", got.status);
+    assert!(!got.headers.contains_key(header::ETAG), "a lost source has no tag");
+    let row = record(&w, &def).expect("parent");
+    let runner_tag = format!("\"{}\"", row.sha256);
+    let before = record_json(&w, &def);
+    for (tag, what) in [(source_tag, "the lost source's tag"), (runner_tag, "the runner's tag")] {
+        status(&put(tag).await, StatusCode::PRECONDITION_FAILED, what);
+        no_record(&w, &route, what);
+    }
+    assert_eq!(record_json(&w, &def), before, "the definition is unchanged");
+    created(&send_req(&w, "PUT", &uri, Some(&bt), Some(JS), &[], label("b").into_bytes()).await, "no If-Match");
+    let ran = w.req("POST", &format!("/act/{route}"), Some(&bt), None).await;
+    status(&ran, StatusCode::OK, "the new code");
+    assert_eq!(ran.text.trim_matches('"'), "b");
 }
 
 #[tokio::test(flavor = "multi_thread")]

@@ -6,12 +6,17 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
-use axum::http::StatusCode;
+use axum::body::Body;
+use axum::http::{header, HeaderMap, Request, StatusCode};
+use serde_json::Value;
+use tower::ServiceExt;
 
 use crate::coordinator::{Coordinator, InProcessCoordinator};
 use crate::store::{sha256_hex, BlobPin, BlobRead, FsStore, MemStore, Store};
 use crate::tests::blob_read_tests::CountingStore;
-use crate::tests::multi_node_mem_tests::{comp, node, pair_on, send_full, stored_row, Node};
+use crate::tests::fault_store_tests::FaultStore;
+use crate::tests::grants_tests::token;
+use crate::tests::multi_node_mem_tests::{comp, node, pair_on, row_json, send_full, stored_row, Node};
 use crate::wasm_exec::WasmtimeExecutor;
 
 #[derive(Clone, Copy, Debug)]
@@ -579,5 +584,323 @@ fn blob_repair_value_guard_cases() {
         the_same_value_over_a_sound_copy_leaves_the_file_alone,
         a_caller_who_may_not_write_the_object_repairs_nothing,
         bytes_of_another_name_replace_nothing,
+    );
+}
+
+// A script verb whose stored source is lost: its code read, and what still refuses on it.
+
+const NO_SOURCE: &str = "no source stored";
+
+/// The stored source is removed, or left with other bytes.
+const LOSSES: [Option<Shape>; 2] = [None, Some(Shape::SameLength)];
+
+/// The registration under test, and a concrete address it serves.
+#[derive(Clone, Copy)]
+struct At {
+    registered: &'static str,
+    read: &'static str,
+}
+
+const EXACT: At = At { registered: "ls1:go", read: "ls1:go" };
+const BELOW: At = At { registered: "ls2/{id}:view", read: "ls2/42:view" };
+
+fn encoded(route: &str) -> String {
+    route.replace('{', "%7B").replace('}', "%7D")
+}
+
+/// alice's verb on a fresh store, sound until [`lose`].
+struct Script {
+    dir: tempfile::TempDir,
+    store: Arc<dyn Store>,
+    node: Node,
+    source_sha: String,
+    runner_sha: String,
+}
+
+fn script_verb(tier: Tier, runner: &Option<String>, at: At) -> Script {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let store = store_at(dir.path());
+    let node = lone_node(&store);
+    tier.register(&node, runner);
+    let (s, body) = Write::Post.send(&node, "alice", &encoded(at.registered), tier);
+    assert_eq!(s, StatusCode::CREATED, "setup deploy: {body}");
+    let row = stored_row(&node, at.registered).expect("stored");
+    let source_sha = row.source_sha256.expect("setup: a script verb");
+    assert_eq!(source_sha, sha256_hex(&tier.code()), "setup: the upload is the stored source");
+    assert_ne!(row.sha256, source_sha, "setup: the runner is another blob");
+    Script { dir, store, node, source_sha, runner_sha: row.sha256 }
+}
+
+fn lose(dir: &Path, store: &Arc<dyn Store>, sha: &str, loss: Option<Shape>) {
+    match loss {
+        Some(shape) => damage(dir, store, sha, shape),
+        None => {
+            std::fs::remove_file(blob_file(dir, sha)).expect("remove the blob");
+            let read = store.get_blob_bounded(sha, 1 << 30);
+            assert!(!matches!(read, Ok(BlobRead::Found(_))), "setup: the blob is still readable");
+        }
+    }
+}
+
+fn get_code(n: &Node, route: &str, extra: &[(&str, &str)]) -> (StatusCode, HeaderMap, String) {
+    send_full(&n.st, "alice", "GET", &format!("/act/{route}/code"), None, extra, Vec::new())
+}
+
+/// A problem member, or empty; the body itself may be stored bytes and is never printed.
+fn member(body: &str, name: &str) -> String {
+    serde_json::from_str::<Value>(body).ok().and_then(|v| v[name].as_str().map(str::to_string)).unwrap_or_default()
+}
+
+fn field(h: &HeaderMap, name: header::HeaderName) -> String {
+    h.get(name).and_then(|v| v.to_str().ok()).unwrap_or("").to_string()
+}
+
+/// What differs between `reply` and the lost-source answer, given the component's lost-code answer.
+fn not_the_lost_source_answer(
+    reply: &(StatusCode, HeaderMap, String),
+    component: &(StatusCode, String),
+) -> Vec<String> {
+    let (status, headers, body) = reply;
+    let mut wrong = Vec::new();
+    if *status != StatusCode::NOT_FOUND || *status != component.0 {
+        wrong.push(format!("status {status} ({})", field(headers, header::CONTENT_TYPE)));
+    }
+    for name in ["type", "restact_code", "title"] {
+        if member(body, name) != member(&component.1, name) {
+            wrong.push(format!("{name} {:?}", member(body, name)));
+        }
+    }
+    if member(body, "detail") != NO_SOURCE {
+        wrong.push(format!("detail {:?}", member(body, "detail")));
+    }
+    if headers.contains_key(header::ETAG) {
+        wrong.push("an ETag".to_string());
+    }
+    wrong
+}
+
+/// A component's answer once its stored code is lost.
+fn lost_component_answer(loss: Option<Shape>) -> (StatusCode, String) {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let store = store_at(dir.path());
+    let n = lone_node(&store);
+    let (s, body) = Write::Post.send(&n, "alice", "ls3:go", Tier::Wasm);
+    assert_eq!(s, StatusCode::CREATED, "setup deploy: {body}");
+    lose(dir.path(), &store, &sha256_hex(&Tier::Wasm.code()), loss);
+    let (s, _, body) = get_code(&n, "ls3:go", &[]);
+    assert_eq!((s, member(&body, "detail").as_str()), (StatusCode::NOT_FOUND, "no code stored"), "component");
+    (s, body)
+}
+
+fn lost_source_reads(at: At) {
+    let mut failed = Vec::new();
+    for tier in [Tier::Js, Tier::Py] {
+        let Some(runner) = tier.runner() else { continue };
+        for loss in LOSSES {
+            let component = lost_component_answer(loss);
+            let v = script_verb(tier, &runner, at);
+            let (s, h, body) = get_code(&v.node, at.read, &[]);
+            assert!(s == StatusCode::OK && body.as_bytes() == tier.code(), "control: the sound source, got {s}");
+            assert_eq!(field(&h, header::ETAG), format!("\"{}\"", v.source_sha), "control");
+            lose(v.dir.path(), &v.store, &v.source_sha, loss);
+            let absent = get_code(&v.node, "ls9:none", &[]).2;
+
+            let runner_tag = format!("\"{}\"", v.runner_sha);
+            for (field_name, value) in [
+                (None, ""),
+                (Some("accept"), "*/*"),
+                (Some("accept"), "text/javascript"),
+                (Some("accept"), tier.media()),
+                (Some("if-none-match"), runner_tag.as_str()),
+            ] {
+                let extra: Vec<(&str, &str)> = field_name.map(|f| (f, value)).into_iter().collect();
+                let reply = get_code(&v.node, at.read, &extra);
+                let mut wrong = not_the_lost_source_answer(&reply, &component);
+                if member(&reply.2, "detail") == member(&absent, "detail") {
+                    wrong.push("the detail of a verb that does not exist".to_string());
+                }
+                if !wrong.is_empty() {
+                    failed.push(format!("{tier:?} {loss:?} {extra:?}: {}", wrong.join(", ")));
+                }
+            }
+        }
+    }
+    assert!(failed.is_empty(), "{} failed:\n{}", failed.len(), failed.join("\n"));
+}
+
+fn a_lost_script_source_reads_as_no_source_stored() {
+    lost_source_reads(EXACT);
+}
+
+fn an_inherited_lost_source_reads_as_no_source_stored() {
+    lost_source_reads(BELOW);
+}
+
+#[test]
+fn lost_source_read_cases() {
+    crate::tests::test_support::run_cases!(
+        a_lost_script_source_reads_as_no_source_stored,
+        an_inherited_lost_source_reads_as_no_source_stored,
+    );
+}
+
+fn the_runner_is_still_served_when_asked_for() {
+    let Some(runner) = Tier::Js.runner() else { return };
+    for loss in LOSSES {
+        let v = script_verb(Tier::Js, &runner, EXACT);
+        lose(v.dir.path(), &v.store, &v.source_sha, loss);
+        let (s, h, body) = get_code(&v.node, EXACT.read, &[("accept", "application/wasm")]);
+        assert_eq!(s, StatusCode::OK, "{loss:?}");
+        assert_eq!(field(&h, header::CONTENT_TYPE), "application/wasm", "{loss:?}");
+        assert_eq!(field(&h, header::ETAG), format!("\"{}\"", v.runner_sha), "{loss:?}");
+        let want = std::fs::read(blob_file(v.dir.path(), &v.runner_sha)).expect("the runner blob");
+        assert!(body == String::from_utf8_lossy(&want), "{loss:?}: not the runner");
+    }
+}
+
+fn a_sound_script_and_a_sound_component_read_as_before() {
+    let Some(runner) = Tier::Js.runner() else { return };
+    let v = script_verb(Tier::Js, &runner, EXACT);
+    let (s, h, body) = get_code(&v.node, EXACT.read, &[]);
+    assert!(s == StatusCode::OK && body.as_bytes() == Tier::Js.code(), "not the source, got {s}");
+    assert_eq!(field(&h, header::ETAG), format!("\"{}\"", v.source_sha));
+    let varies =
+        h.get_all(header::VARY).iter().any(|v| v.to_str().is_ok_and(|v| v.to_ascii_lowercase().contains("accept")));
+    assert!(varies, "no Vary: Accept");
+
+    let (s, body) = Write::Post.send(&v.node, "alice", "ls3:go", Tier::Wasm);
+    assert_eq!(s, StatusCode::CREATED, "setup deploy: {body}");
+    let (s, h, _) = get_code(&v.node, "ls3:go", &[]);
+    assert_eq!(s, StatusCode::OK);
+    assert_eq!(field(&h, header::CONTENT_TYPE), "application/wasm");
+    assert_eq!(field(&h, header::ETAG), format!("\"{}\"", sha256_hex(&Tier::Wasm.code())));
+}
+
+/// A fault a retry can clear is not a loss.
+fn a_source_read_fault_stays_retryable() {
+    let Some(runner) = Tier::Js.runner() else { return };
+    let fault = FaultStore::new(Arc::new(MemStore::new()));
+    let store: Arc<dyn Store> = fault.clone();
+    let n = lone_node(&store);
+    Tier::Js.register(&n, &runner);
+    let (s, body) = Write::Post.send(&n, "alice", EXACT.registered, Tier::Js);
+    assert_eq!(s, StatusCode::CREATED, "setup deploy: {body}");
+    fault.fail_get_blob(&sha256_hex(&Tier::Js.code()));
+    let (s, h, _) = get_code(&n, EXACT.read, &[]);
+    assert!(fault.injected() > 0, "the fault fired");
+    assert_eq!(s, StatusCode::SERVICE_UNAVAILABLE);
+    assert!(h.contains_key(header::RETRY_AFTER), "no Retry-After");
+}
+
+fn the_owners_upload_of_the_same_source_repairs_the_read() {
+    for tier in [Tier::Js, Tier::Py] {
+        let Some(runner) = tier.runner() else { continue };
+        for loss in LOSSES {
+            let v = script_verb(tier, &runner, EXACT);
+            lose(v.dir.path(), &v.store, &v.source_sha, loss);
+            let (s, body) = Write::PutCode.send(&v.node, "alice", EXACT.registered, tier);
+            assert_eq!(s, StatusCode::NO_CONTENT, "{tier:?} {loss:?}: {body}");
+            let (s, _, body) = get_code(&v.node, EXACT.read, &[]);
+            assert_eq!(s, StatusCode::OK, "{tier:?} {loss:?}");
+            assert!(body.into_bytes() == tier.code(), "{tier:?} {loss:?}: not the source");
+        }
+    }
+}
+
+/// One request's answer without its per-request fields; `who` `None` is anonymous.
+fn answer(n: &Node, who: Option<&str>, uri: &str, extra: &[(&str, &str)]) -> (StatusCode, Vec<String>, String) {
+    let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().expect("runtime");
+    rt.block_on(async {
+        let mut req = Request::builder().method("GET").uri(uri);
+        if let Some(w) = who {
+            req = req.header(header::AUTHORIZATION, format!("Bearer {}", token(w)));
+        }
+        for (k, v) in extra {
+            req = req.header(*k, *v);
+        }
+        let router = crate::grants::test_router(&n.st);
+        let resp = router.oneshot(req.body(Body::empty()).expect("request")).await.expect("response");
+        let status = resp.status();
+        let mut fields: Vec<String> = resp
+            .headers()
+            .iter()
+            .filter(|(k, _)| !matches!(k.as_str(), "date" | "x-request-id" | "request-id" | "traceparent"))
+            .map(|(k, v)| format!("{k}: {v:?}"))
+            .collect();
+        fields.sort();
+        let body = axum::body::to_bytes(resp.into_body(), usize::MAX).await.expect("body");
+        (status, fields, String::from_utf8_lossy(&body).into_owned())
+    })
+}
+
+/// The loss is told only to a caller who may read the code.
+fn a_caller_who_may_not_read_the_code_learns_nothing_new() {
+    let Some(runner) = Tier::Js.runner() else { return };
+    let v = script_verb(Tier::Js, &runner, EXACT);
+    let policy = br#"{"read":["owner"]}"#.to_vec();
+    let uri = format!("/act/{}/code", EXACT.read);
+    let policy_uri = format!("/act/{}/policy", EXACT.read);
+    let (s, _, body) = send_full(&v.node.st, "alice", "PUT", &policy_uri, Some("application/json"), &[], policy);
+    assert!(s.is_success(), "setup policy: {s} {body}");
+    assert_eq!(answer(&v.node, Some("alice"), &uri, &[]).0, StatusCode::OK, "control: the owner reads");
+
+    let runner_tag = format!("\"{}\"", v.runner_sha);
+    let fields: [&[(&str, &str)]; 3] = [&[], &[("accept", "application/wasm")], &[("if-none-match", &runner_tag)]];
+    let ask = || -> Vec<_> {
+        [Some("bob"), None].iter().flat_map(|who| fields.map(|f| answer(&v.node, *who, &uri, f))).collect()
+    };
+    let sound = ask();
+    assert!(sound.iter().all(|a| a.0.is_client_error()), "control: not refused");
+    for loss in LOSSES {
+        // The second pass damages the file the first removed.
+        if loss.is_some() {
+            std::fs::write(blob_file(v.dir.path(), &v.source_sha), Tier::Js.code()).expect("restore");
+        }
+        lose(v.dir.path(), &v.store, &v.source_sha, loss);
+        for (i, (now, before)) in ask().iter().zip(&sound).enumerate() {
+            assert!(now == before, "{loss:?} request {i}: {} then {}", before.0, now.0);
+        }
+    }
+}
+
+/// The verb still exists, so a create-only request is refused as before and stores nothing.
+fn if_none_match_star_still_refuses() {
+    let Some(runner) = Tier::Js.runner() else { return };
+    for loss in LOSSES {
+        let v = script_verb(Tier::Js, &runner, EXACT);
+        let ask = || -> Vec<_> {
+            [
+                ("POST", "/act/modules?verb=ls1:go&kind=action&wall_ms=30000&lang=text/javascript".to_string()),
+                ("PUT", "/act/ls1:go/code".to_string()),
+            ]
+            .into_iter()
+            .map(|(method, uri)| {
+                let other = b"function invoke(i){ return 'other'; }".to_vec();
+                let star = [("if-none-match", "*")];
+                let (s, _, b) = send_full(&v.node.st, "alice", method, &uri, Some(Tier::Js.media()), &star, other);
+                (s, member(&b, "restact_code"), member(&b, "detail"))
+            })
+            .collect()
+        };
+        let sound = ask();
+        assert!(sound.iter().all(|a| a.0.is_client_error()), "control: {sound:?}");
+        lose(v.dir.path(), &v.store, &v.source_sha, loss);
+        let row = row_json(&v.node, EXACT.registered);
+        assert_eq!(ask(), sound, "{loss:?}");
+        assert_eq!(row_json(&v.node, EXACT.registered), row, "{loss:?}: something was stored");
+        let read = v.store.get_blob_bounded(&v.source_sha, 1 << 30);
+        assert!(!matches!(read, Ok(BlobRead::Found(_))), "{loss:?}: the source was rewritten");
+    }
+}
+
+#[test]
+fn lost_source_guard_cases() {
+    crate::tests::test_support::run_cases!(
+        the_runner_is_still_served_when_asked_for,
+        a_sound_script_and_a_sound_component_read_as_before,
+        a_source_read_fault_stays_retryable,
+        the_owners_upload_of_the_same_source_repairs_the_read,
+        a_caller_who_may_not_read_the_code_learns_nothing_new,
+        if_none_match_star_still_refuses,
     );
 }
