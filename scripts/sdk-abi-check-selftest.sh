@@ -16,7 +16,7 @@ tree() { n=$((n+1)); D="$tmp/t$n"; G="$D/sdk/rust/abi-golden"; mkdir -p "$D/scri
   example a-sdk restact-sdk; example b wit-bindgen-rt; example js-runner wit-bindgen-rt; example other serde
   touch "$G/a-sdk.wit" "$G/b.wit"; }
 run() { OUT="$(PATH="$bin" "$bin/bash" "$D/scripts/sdk-abi-check.sh" --goldens 2>&1)"; RC=$?; }
-want_ok() { [ "$RC" -eq 0 ] && ok "$1: accepted" || bad "$1: wanted exit 0; rc=$RC out: $OUT"; }
+want_ok() { if [ "$RC" -eq 0 ]; then ok "$1: accepted"; else bad "$1: wanted exit 0; rc=$RC out: $OUT"; fi; }
 want_fail() { # label needle
   if [ "$RC" -eq 1 ] && grep -qF -- "$2" <<<"$OUT"; then ok "$1: refused, names $2"
   else bad "$1: wanted exit 1 naming '$2'; rc=$RC out: $OUT"; fi; }

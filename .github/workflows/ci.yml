@@ -254,6 +254,8 @@ jobs:
         run: make check-cli-buildinfo
       - name: restact-sdk vendored WIT matches canonical wit/ (ADR-0036)
         run: make check-sdk-wit
+      - name: every guest example has an ABI golden (+ self-test)
+        run: make check-abi-goldens
       - name: host/wit is a byte-identical copy of wit/ (restact#485)
         run: make check-host-wit check-host-wit-selftest
       - name: wit/ declarations are unchanged (comments excepted)
