@@ -777,7 +777,7 @@ fn a_malformed_sha_reads_nothing_and_compiles_nothing() {
     let reads = AtomicUsize::new(0);
     let blob = |_: &str| {
         reads.fetch_add(1, Ordering::SeqCst);
-        Some(wat_unique(30))
+        Ok(Some(wat_unique(30)))
     };
     for m in &bad {
         let a = s.answer(m, AskClass::First, "alice", soon(), &blob);
