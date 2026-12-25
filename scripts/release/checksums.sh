@@ -12,7 +12,9 @@
 #   restactd-runners-v<V>.tar.gz            (packed once, by package.sh --product restactd-runners)
 #   restactd-docs-v<V>.tar.gz               the built docs site, and its .sha256 beside it
 #   restactd-docs-v<V>.tar.gz.sha256        (the release workflow's docs job, docs-tarball.sh)
-# --x86-only expects the x86_64 linux archives and the runners only, not the docs files (the docs job is skipped there): the private repository's dry run,
+#   <P>-v<V>.cdx.json                       the SBOM of each archive product above and of js-runner, py-runner and
+#                                           wasm-runner (the sbom job, sbom.sh)
+# --x86-only expects the x86_64 linux archives and the runners only, not the docs files or the SBOMs (those jobs are skipped there): the private repository's dry run,
 # where the aarch64 and macOS legs are skipped. A checksums.txt from an earlier run is replaced.
 # Failure: exit 1, `checksums: <reason>` on stderr, no checksums.txt written. Usage: exit 2.
 set -u
@@ -35,7 +37,9 @@ case "$VERSION" in *[![:print:]]*) die "the version is not a version" ;; esac
 
 WANT="$(
   printf 'restactd-runners-v%s.tar.gz\n' "$VERSION"
-  if [ "$DOCS" = 1 ]; then printf 'restactd-docs-v%s.tar.gz\nrestactd-docs-v%s.tar.gz.sha256\n' "$VERSION" "$VERSION"; fi
+  if [ "$DOCS" = 1 ]; then printf 'restactd-docs-v%s.tar.gz\nrestactd-docs-v%s.tar.gz.sha256\n' "$VERSION" "$VERSION"
+    for p in restactd restactd-full restact restact-conformance js-runner py-runner wasm-runner; do printf '%s-v%s.cdx.json\n' "$p" "$VERSION"; done
+  fi
   for t in $TARGETS; do
     for p in restactd restactd-full restact restact-conformance; do printf '%s-v%s-%s.tar.gz\n' "$p" "$VERSION" "$t"; done
   done

@@ -173,14 +173,16 @@ impl NativeCtx {
     }
     /// [`Self::get_at`] with the stored JSON type.
     pub fn get_value_at(&mut self, path: &str, name: &str) -> Result<Option<serde_json::Value>, InvocationError> {
-        self.inner.get_at_value(path.to_string(), name.to_string()).map_err(crate::wasm_exec::invoke_error_to_ie)
+        self.inner
+            .get_at_value(super::strip_leading_slash(path.to_string()), name.to_string())
+            .map_err(crate::wasm_exec::invoke_error_to_ie)
     }
     /// [`Self::set_at`] of any JSON value but `null`; the number rule applies (`invalid-input`).
     pub fn set_value_at(&mut self, path: &str, name: &str, value: &serde_json::Value) -> Result<(), InvocationError> {
         self.effects_open()?;
         let v =
             crate::canonical_json::normalize_value(value.clone()).map_err(|e| ie("invalid-input", e.to_string()))?;
-        self.probed(|s| s.set_at_value(path.to_string(), name.to_string(), v, false))
+        self.probed(|s| s.set_at_value(super::strip_leading_slash(path.to_string()), name.to_string(), v, false))
     }
 
     /// Remove a property of the bound object `this` (`object.remove`).
@@ -305,7 +307,7 @@ impl NativeCtx {
         self.effects_open()?;
         self.inner.subject_consent()?;
         let (v, check_only) = self.inner.subject_write();
-        self.probed(|s| s.set_at_value(path.to_string(), name.to_string(), v, check_only))
+        self.probed(|s| s.set_at_value(super::strip_leading_slash(path.to_string()), name.to_string(), v, check_only))
     }
 
     // ---- the real identity (ADR-0173 D9) -----------------------------------------
@@ -396,7 +398,7 @@ impl NativeCtx {
             .ctx
             .query_objects(
                 crate::page_token::TokenPlane::Query,
-                prefix,
+                super::without_leading_slash(prefix),
                 order_by,
                 descending,
                 predicate,

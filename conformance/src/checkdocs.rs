@@ -549,6 +549,7 @@ pub static CHECK_DOCS: &[CheckDoc] = rows! {
     "OPT/IDEM-IN-FLIGHT" Core "HTTP Method Semantics";
     "OPT/IDEM-ASYNC" Core "HTTP Method Semantics";
     "OPT/DEPLOY-UNKNOWN-PARAM" Core "The reference upload";
+    "OPT/DEPLOY-KIND-REQUIRED" Core "The reference upload";
     "OPT/JS-COMPOSE-DENY" Core "Composition";
     "OPT/LEADSLASH-MCP" Mcp "Model Context Protocol Facet";
     "OPT/LEADSLASH-TOPIC" Events "Publishing events";
