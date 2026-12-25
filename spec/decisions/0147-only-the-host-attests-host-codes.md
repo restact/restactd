@@ -9,6 +9,9 @@ summary: >-
 ---
 # ADR-0147 — Only the host attests host codes
 
+Amended by [ADR-0221](0221-site-checks.md): while a site check or preparation is registered, `result-refused` is a code only the server attests, and
+a covered frame's host refusals leave the tree's record when it ends.
+
 Amended by [ADR-0161](0161-http-shaped-verbs-in-the-reference-host.md): `invalid-verb-response` and `signature-invalid` join the codes a guest cannot raise. The script runners mint `invalid-verb-response` for a `handle` return that breaks ADR-0161 D16 and honour it as one of their own codes.
 
 Amended by [ADR-0214](0214-failure-detail-for-code-writers.md) on 2026-12-22: `trap` and `script-error` are host codes,

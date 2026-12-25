@@ -1448,6 +1448,160 @@ fn guards(store: &dyn Fn() -> Arc<dyn Store>) {
     shape_and_listings_are_never_too_large(store);
 }
 
+// ---- a secret reference's own lists ----
+
+const LISTS: [&str; 2] = ["connectors", "verifiers"];
+
+/// Declares both lists and `label`, each inherited and with a declared default.
+fn list_props() -> Vec<PropertyDef> {
+    ["connectors", "verifiers", "label"].map(|n| prop(n, Subject::Public, Some(Value::from("default")))).to_vec()
+}
+
+/// What every read surface shows bob of the member `name` of `leaf`.
+fn surfaces(r: &Rig, leaf: &str, name: &'static str) -> Vec<(&'static str, Option<Value>)> {
+    use crate::executors::ObjectRepr;
+    use crate::page_token::TokenPlane;
+    let ctx = &r.exec.ctx;
+    let ObjectRepr::Json(repr, _) = ctx.object_get_repr(leaf, &bob()) else { panic!("the object is readable") };
+    let prefix = format!("{}/", r.root);
+    let (rows, _) =
+        ctx.query_objects(TokenPlane::Listing, &prefix, Some(name), false, None, 10, None, &bob()).expect("listing");
+    let row = rows.into_iter().find(|row| row.path == leaf).expect("listed");
+    let bound = |declared: &[PropertyDef]| bound_frame(r, leaf, declared).get_value(name.into()).expect("get");
+    vec![
+        ("GET", repr.get(name).cloned()),
+        ("host read", r.read(leaf, &bob()).expect("read").expect("readable").get(name).cloned()),
+        ("listing", row.readable.get(name).cloned()),
+        ("get-at", r.get_at(leaf, name, Held::NOTHING).expect("get-at")),
+        ("bound get, declared by its verb", bound(&r.props)),
+        ("bound get, declared by another verb", bound(&[])),
+    ]
+}
+
+/// A secret reference shows the lists it stores and no other; anything else inherits and defaults as before.
+fn a_reference_shows_only_the_lists_it_stores(store: &dyn Fn() -> Arc<dyn Store>) {
+    for held in [None, Some("held")] {
+        for mount in [true, false] {
+            let r = rig_with(store(), list_props(), mount);
+            let above: Vec<_> =
+                held.iter().flat_map(|v| ["connectors", "verifiers", "label"].map(|n| (n, *v))).collect();
+            r.put(&r.at(1), &above);
+            let leaf = r.at(2);
+            r.put(&leaf, &[("note", "n")]);
+            let elsewhere = Some(Value::from(held.unwrap_or("default")));
+            for name in ["connectors", "verifiers", "label"] {
+                let want = if mount && LISTS.contains(&name) { None } else { elsewhere.clone() };
+                for (surface, got) in surfaces(&r, &leaf, name) {
+                    assert_eq!(got, want, "{surface} of {name}, under the mount {mount}, above {held:?}");
+                }
+            }
+            let shape = r.exec.ctx.object_shape_checked(&leaf, &bob()).expect("shape");
+            let shown = shape.properties.iter().filter(|p| LISTS.contains(&p.as_str())).count();
+            assert_eq!(shown, if mount { 0 } else { 2 }, "shape, under the mount {mount}: {:?}", shape.properties);
+
+            // The collection returns only what a mask names, so its count and its filter are checked by themselves.
+            let mask = BTreeSet::from(["connectors", "verifiers", "label"].map(String::from));
+            let listed = |filter: Option<(&str, &str)>| {
+                let prefix = format!("{}/", r.root);
+                let page = r.exec.ctx.list_page(&prefix, filter, &mask, 10, None, &bob(), None);
+                page.expect("listing").0.into_iter().find(|row| row.path == leaf)
+            };
+            let row = listed(None).expect("listed");
+            let members = r.read(&leaf, &bob()).expect("read").expect("readable").len();
+            assert_eq!(row.members, members, "the count, under the mount {mount}, above {held:?}");
+            for name in ["connectors", "verifiers", "label"] {
+                let want = if mount && LISTS.contains(&name) { None } else { elsewhere.clone() };
+                assert_eq!(row.values.get(name), want.as_ref(), "masked {name}, under the mount {mount}");
+                let found = listed(Some((name, held.unwrap_or("default")))).is_some();
+                assert_eq!(found, want.is_some(), "filter on {name}, under the mount {mount}, above {held:?}");
+            }
+
+            // The stored value shows, an empty list included.
+            r.put(&leaf, &[("connectors", "[]"), ("verifiers", "own")]);
+            for (name, want) in [("connectors", "[]"), ("verifiers", "own")] {
+                for (surface, got) in surfaces(&r, &leaf, name) {
+                    assert_eq!(got, Some(Value::from(want)), "{surface} of a stored {name}, under the mount {mount}");
+                }
+            }
+        }
+    }
+}
+
+/// The lists cost a reference neither an ancestor read nor the bound on inherited values.
+fn a_references_lists_are_not_looked_for_elsewhere(store: &dyn Fn() -> Arc<dyn Store>) {
+    let _bound = LimitOverride::set(SMALL_BOUND);
+    let r = rig_with(store(), list_props()[..2].to_vec(), true);
+    let big = part(SMALL_BOUND + 1);
+    r.put(&r.at(1), &[("connectors", &big), ("verifiers", &big)]);
+    let leaf = r.at(2);
+    r.put(&leaf, &[("$policy", &policy_json(false, "public")), ("note", "n")]);
+    let from = r.fs.get_attrs_log().len();
+    let got = r.read(&leaf, &bob()).expect("nothing inherited is counted").expect("readable");
+    assert!(LISTS.iter().all(|n| !got.contains_key(*n)), "no list: {:?}", got.keys());
+    assert_eq!(r.reads_of(from, &r.at(1)), 0, "the ancestor is not read for them");
+}
+
+/// A list declared `shared` is verb state, not the reference's: no read of the reference returns it.
+fn a_shared_list_is_not_read_through_a_reference(store: &dyn Fn() -> Arc<dyn Store>) {
+    for mount in [true, false] {
+        let props =
+            list_props().into_iter().map(|p| PropertyDef { scope: PropScope::Shared, inherit: false, ..p }).collect();
+        let r = rig_with(store(), props, mount);
+        let leaf = r.at(2);
+        r.put(&leaf, &[("note", "n")]);
+        let rule = r.exec.ctx.registry.resolve_property(&leaf, "connectors").expect("declared");
+        let def_path = rule.shared_path().expect("shared").to_string();
+        let state = ["connectors", "verifiers", "label"].map(|n| (n.to_string(), Value::from("shared")));
+        r.fs.put_attrs(&format!("@shared/{def_path}"), &BTreeMap::from(state)).expect("shared state");
+        for name in ["connectors", "verifiers", "label"] {
+            let want = (!mount || !LISTS.contains(&name)).then(|| Value::from("shared"));
+            let at = r.get_at(&leaf, name, Held::NOTHING).expect("get-at");
+            assert_eq!(at, want, "get-at of {name}, under the mount {mount}");
+            let bound = bound_frame(&r, &leaf, &[]).get_value(name.into()).expect("get");
+            assert_eq!(bound, want, "another verb's bound get of {name}, under the mount {mount}");
+            // A verb on the declaration's own path pattern loads the same shared map.
+            let sibling = declaring_verb(&[PropertyDef {
+                scope: PropScope::Shared,
+                inherit: false,
+                ..prop("count", Subject::Public, None)
+            }]);
+            let data = super::super::try_load_object_snapshot(&r.exec.ctx, &leaf, &def_path, &sibling, &bob());
+            let mut st = super::super::store_read_fault_tests::frame(&r.exec, "bob");
+            st.data = Some(data.expect("a bound load"));
+            let got = st.get_value(name.into()).expect("get");
+            assert_eq!(got, want, "a sibling verb's bound get of {name}, under the mount {mount}");
+        }
+    }
+}
+
+fn reference_list_cells(store: &dyn Fn() -> Arc<dyn Store>) {
+    a_shared_list_is_not_read_through_a_reference(store);
+    a_reference_shows_only_the_lists_it_stores(store);
+    a_references_lists_are_not_looked_for_elsewhere(store);
+}
+
+#[test]
+fn a_reference_shows_only_the_lists_it_stores_mem() {
+    a_reference_shows_only_the_lists_it_stores(&mem);
+}
+
+#[test]
+fn a_shared_list_is_not_read_through_a_reference_mem() {
+    a_shared_list_is_not_read_through_a_reference(&mem);
+}
+
+#[test]
+fn a_references_lists_are_not_looked_for_elsewhere_mem() {
+    a_references_lists_are_not_looked_for_elsewhere(&mem);
+}
+
+#[test]
+fn a_references_lists_over_the_filesystem_store() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let fs: Arc<dyn Store> = Arc::new(crate::store::FsStore::open(dir.path()).expect("FsStore"));
+    reference_list_cells(&move || fs.clone());
+}
+
 // ---- differential against the per-property walk ----
 
 struct Rng(u64);
@@ -1788,6 +1942,13 @@ mod pg {
         let _shared = shared();
         let Some(store) = pg_stores() else { return };
         lent_frames::guards(&store);
+    }
+
+    #[test]
+    fn pg_sf_a_references_own_lists() {
+        let _shared = shared();
+        let Some(store) = pg_stores() else { return };
+        reference_list_cells(&store);
     }
 
     #[test]

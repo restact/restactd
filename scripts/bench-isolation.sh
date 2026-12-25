@@ -85,7 +85,7 @@ else BIN="$ROOT/target/debug/restactd"; fi
 PG_BIN="${BENCH_PG_BIN:-}"
 STORE="${BENCH_STORE:-}"
 SEED_ONLY="${BENCH_SEED_ONLY:-}"
-PG_IMAGE='postgres:16@sha256:1beaa3084eee2676f20a9cd9928f0bf2c5bf674f8e49f81017912183d377c61c'
+PG_IMAGE='postgres:16@sha256:8c56a5f8982cf54400049fdfa1887ac6c3894f9a3c2e1c96646a69a7b9751084'
 
 [ -x "$BIN" ] || { echo "no host binary at $BIN (cargo build --release -p restactd, or set BENCH_BIN)"; exit 2; }
 [ -f "$WASM" ] || { echo "no component at $WASM (cd examples/word-count-sdk && cargo build --release --target wasm32-wasip2, or set BENCH_WASM)"; exit 2; }

@@ -899,6 +899,18 @@ impl Registry {
         (creates && r.shadows_deny_native(&q, verb)).then_some(NativeConflict::Shadow)
     }
 
+    /// Whether a native verb of any name at exactly `def_path` declares a `shared` property. One trie walk per
+    /// verb name.
+    pub(crate) fn native_shares_at(&self, def_path: &str) -> bool {
+        let path = parse_pattern(def_path);
+        let r = self.inner.read_safe();
+        let shares = |stamp| {
+            r.by_stamp.get(&stamp).is_some_and(|e| e.dv.data_properties.iter().any(|p| p.scope == PropScope::Shared))
+        };
+        let found = r.roots.values().filter_map(|root| root.at(&path)?.slots[1]).any(shares);
+        found
+    }
+
     /// Pin the server-provided `seal` (`dv`) on the mount `pattern` and return the definitions it takes paths
     /// from, sorted by route.
     pub(crate) fn pin_seal(&self, pattern: &str, dv: DeployedVerb) -> Vec<Shadowed> {
@@ -1281,6 +1293,12 @@ impl Registry {
         self.remove_exact_gone(object_path, verb).0
     }
 
+    /// Drop a native, as a host started without it would: no running host does this.
+    #[cfg(test)]
+    pub(crate) fn remove_native(&self, object_path: &str, verb: &str) -> bool {
+        self.inner.write_safe().take(&parse_pattern(object_path), verb, true).is_some()
+    }
+
     /// [`remove_exact`](Self::remove_exact), also returning the shas no route references any more.
     pub fn remove_exact_gone(&self, object_path: &str, verb: &str) -> (bool, Vec<String>) {
         let path = parse_pattern(object_path);
@@ -1423,6 +1441,11 @@ fn parse_pattern(path: &str) -> Vec<Seg> {
         .into_iter()
         .map(|s| if s.starts_with('{') && s.ends_with('}') { Seg::Wild } else { Seg::Lit(s.to_string()) })
         .collect()
+}
+
+/// Whether `path`, read as a definition path, has a wildcard segment.
+pub(crate) fn has_wild_segment(path: &str) -> bool {
+    parse_pattern(path).contains(&Seg::Wild)
 }
 
 /// Could the definition `route` (`pattern:verb`) resolve for some ancestor prefix of the concrete

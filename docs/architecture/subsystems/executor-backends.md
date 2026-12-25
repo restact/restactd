@@ -59,7 +59,9 @@ execution. Two implementations exist, and **every observable behavior must hold 
   refuses to run if it cannot. The parent removes any inherited `RESTACT_WORKER_DUMPABLE` and sets it
   on a worker only when its own `RESTACT_PARENT_DUMPABLE` is true. Embedder
   registration (`HostBuilder`: native verbs, custom routes) runs identically in parent and worker,
-  so native verbs resolve the same everywhere. The parent republishes a worker's captured events when it reaps
+  so native verbs resolve the same everywhere. Site checks (ADR-0221) are the exception: a parent with
+  registrations refuses to start under process isolation, and a worker with registrations answers every request `500`
+  before any guest code. The parent republishes a worker's captured events when it reaps
   it, and drops those on a topic deleted since just before the spawn (the bus's `deletion_mark`; on PostgreSQL also
   the log's answer). The deletion is decided again at the append, under the rings' lock in-process and under the
   log's ledger lock in the append's transaction on PostgreSQL, because the worker's events carry no seq and cannot be
@@ -94,6 +96,8 @@ execution. Two implementations exist, and **every observable behavior must hold 
   **A worker that cannot read the store answers instead of exiting.** When its restore cannot list the deployments, or the root route's code cannot be read (a fenced record, or, in a worker, the check at invoke that replaces fencing at restore; see `restact-execution-engine`), or it cannot open the store or build its executor (a page-token key it cannot read, a format stamp it refuses), `run_worker` replies with a typed error carrying `WireResponse.store_fault` (`ReadError` or `Missing` for that code, `ReadError` also for a worker that could not start on the store, `ListError` for a restore that could not list, which has a detail of its own). The field is internal wire only: only the worker host sets it, never a guest or error text, and a fenced hook or composed child cannot set it. The parent maps it to the same `Busy` or `Unavailable` the in-process executor returns, with its own fixed detail, so both backends answer the same 503 and the raw store error stays on the worker's stderr. A typed reply also releases an `Idempotency-Key` claim and the webhook replay guard, so a retry is accepted. A broken spawn still ends without a reply, and its outcome is unknown: a request the worker cannot use, or a store location that is missing or that the database URL rules refuse. So does a worker that cannot take the cross-process write locks, a missing or invalid `stripe.key` included: it refuses to start.
 
   **A busy host's retry time crosses as a typed value**, `WireResponse.busy_retry_after`: the worker sets it only from its own `InvokeError::Busy`, and the parent rebuilds that error, so the `503` carries `Retry-After` on both backends. A verb that returns `unavailable` itself cannot set it.
+
+  **A refused write of a declared property crosses as a flag** (ADR-0020), `WireResponse.property_refused`: the worker sets it when the root verb itself was refused. The parent only uses it to decide that an ordinary keyed call stores the refusal; the answer comes from the reply's code either way.
 
   **A failed verb crosses as a typed value** (ADR-0214), `WireResponse.failure`: bounded fields that the parent cuts and checks again (`Failure::from_wire`), dropped when its kind does not match the reply's code, after a timeout and on a refused reply. For a trap or a script error the parent writes `detail` from its own table (`worker_detail`), whatever the worker wrote, and a failed exchange answers a fixed sentence while the cause goes to the log. The parent decides from its own registry who may see the text, but it cannot tell a worker that named another verb with that verb's true hash, claimed it was not on lent authority, or gave a false owner for it; a worker that has escaped the guest already writes the call's output.
 
@@ -246,7 +250,8 @@ returns the same children in the same order.
 
 **Paged reads.** A listing or query takes sort keys from `Store::page_keys` and records from `Store::load_rows`,
 which stops after the record that passes its byte limit and fails once the call's deadline has passed.
-`Store::query` returns whole rows and serves the host's own scans.
+The walk below a governing anchor loads the same way. `Store::query` returns whole rows and serves the replay
+floor's scan.
 
 **Storage residency cap (ADR-0152).** `RESTACT_QUOTA_STORAGE_BYTES` caps the bytes each owner holds, kept
 beside the object count: `{owner:{n,bytes}}` in the Fs `object-counts.json` (an old-format or missing

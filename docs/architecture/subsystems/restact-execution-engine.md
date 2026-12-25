@@ -15,6 +15,10 @@ sources:
   - path: host/src/wasm_exec/component_charge.rs
   - path: host/src/wasm_exec/pre_cache.rs
   - path: host/src/registry.rs
+  - path: host/src/site_checks.rs
+  - path: host/src/site_checks/registry.rs
+  - path: host/src/site_checks/judge.rs
+  - path: host/src/site_checks/prepare.rs
   - path: wit/world.wit
   - path: wit/types.wit
   - path: wit/host.wit
@@ -78,4 +82,18 @@ Each frame's `identity` answers are derived from the frame's verb owner and runs
 ADR-0173): pairwise by default, real only when the operator discloses; `invoker()` follows the same rule. `actor()` reads the fixed string `delegated` unless the operator discloses, and needs no key.
 Native verbs read the same values through `NativeCtx`, over the native verb's own owner, through the same helpers on `HostState`; a keyless read fails the frame with `internal`. The real identity is available only through its `real_*` accessors. Each frame also carries an `owner_chain` bit, set by the host when every frame from the root runs as its verb's owner and passed down on composition; `set-subject` and `set-subject-at`, in every tier and in `NativeCtx`, consult it in `HostState::subject_consent` before storing a real subject.
 
+**A refused write of a declared property ends its frame** (ADR-0020, ADR-0024). `HostState.property_refusal` latches the
+first refusal by a declared property's `acl` or `final`, and `open_after_refusal` then refuses the frame's later writes,
+`compose` and `publish` (`llm.complete` writes nothing and still runs). When the guest returns, the frame drops the writes, events and hooks it still holds and answers
+with the latched refusal; a trap, timeout or limit wins over it. Native verbs follow the same rule in `invoke_native`.
+Site checks judge that refusal like any error the verb raised (ADR-0221).
+
 **The invocation write scope** (ADR-0187, `host/src/write_scope.rs`) is one host-computed value per call tree: `run_tree` builds a `TreeWriteScope` (the request's parsed field and the root principal's real subject) from the thread-local hand-off the request path sets around `Executor::invoke`, and it rides every frame beside `invoker` and `actor`, passed unchanged down composition and never a field of `Principal`, so no verb can widen, replace or drop it. A lifecycle hook, a schedule or subscription firing and a worker's own hooks enter `run_tree` with `None`: the registrant's authority is not bounded by someone else's request. Every write a frame makes goes through `HostState::scope_refusal` (the `set`, `set-at`, `set-at-if`, `remove`, `remove-at`, `delete`, `delete-at`, `set-bytes*`, `remove-bytes*` and `set-subject*` imports, `NativeCtx`'s wrappers of them, and `event.publish`) into `data::write_scope_refusal`, beside `write_stateless_refusal`: it is pure, decides from the target's path alone (a `shared`-scoped member's target is the definition object it is declared on, resolved from the registry), and runs before anything stored at the target is read, so an existing, an absent and an unreadable object answer alike. `publish` asks it before the event is charged, buffered or retained. The commit re-asks it for every written key (`recheck_write_scope` in `persist_object_data_tracked`, before any lock) as a backstop for a missed site. The request's own data-plane write is decided in the dispatcher by the same predicate, `WriteScope::contains`. The scope crosses to an isolation worker in `WireRequest.write_scope` (see `executor-backends`) and an asynchronous operation captures it at start, so both enforce it as the request did.
+
+**Site checks judge a frame's result (ADR-0221).** An embedder's rules are frozen at boot into `site_checks::registry::SiteRegistry`
+(`None` with no registration, and nothing else runs). `invoke_core_resolved` looks up the covering rules by the called route,
+never the definition, runs preparations after the component load and before fuel is reserved, and judges the function's answer or
+raised error once, after the frame ends and before its writes commit; `invoke_native` does the same for a native. Nothing is
+judged at the HTTP, MCP or operation edge, so every way out of a frame must pass the judge. A covered frame also cuts the tree's
+record of host-minted codes back when it ends (`CoveredRecord`), so nothing its code chose stays attested. `TreeDeadline` tracks
+the earliest wall of the running frames, which bounds hook time.

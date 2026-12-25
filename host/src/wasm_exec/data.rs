@@ -980,17 +980,29 @@ impl std::fmt::Display for AnchorWalkError {
 }
 
 impl ExecCtx {
-    /// Remove the shared state stored against definition path `def_path`. The
-    /// definitions are already gone when this runs, so a failure cannot be retried
+    /// Remove the shared state stored against definition path `def_path`, unless a native verb there still
+    /// declares some. The uploaded definitions are already gone when this runs, so a failure cannot be retried
     /// through the cascade: it is logged once (the route is the deployer's own
     /// choice, so it is quoted with `{:?}`) rather than failing a delete that has
     /// otherwise succeeded.
-    pub(crate) fn prune_shared(&self, def_path: &str) {
+    fn prune_shared(&self, def_path: &str) {
+        if self.registry.native_shares_at(def_path) {
+            return;
+        }
         if let Err(e) = self.store.delete_attrs(&format!("@shared/{def_path}")) {
             tracing::error!(
                 target: crate::telemetry::facade::TARGET_GUEST_WASM,
                 "object-delete cascade: store refused to remove shared state of {def_path:?}: {e}"
             );
+        }
+    }
+
+    /// After the delete of `object_path` landed: remove the shared state an earlier definition left at that path, so a
+    /// later one there does not start from it. Only a coupled mode does, since its delete leaves no uploaded definition
+    /// at a literal path. A path with a wildcard segment is a pattern's, whose definition anchors elsewhere.
+    pub(crate) fn prune_leftover_shared(&self, mode: CascadeMode, object_path: &str) {
+        if mode.cascades() && !crate::registry::has_wild_segment(object_path) {
+            self.prune_shared(object_path);
         }
     }
 
@@ -1280,7 +1292,7 @@ impl ExecCtx {
                 op_start.elapsed().as_secs_f64(),
             );
             if result.is_ok() {
-                self.prune_shared(object_path);
+                self.prune_leftover_shared(mode, object_path);
             }
             result
         })?;
@@ -3946,7 +3958,10 @@ impl ExecCtx {
                     // gated by its own per-property ACLs. restact#284 F2: a read
                     // THROUGH an object path also needs that object's own read
                     // grant — the ACLs only narrow, so they cannot be a way around a
-                    // read-denied object.
+                    // read-denied object. A secret reference shows no list but its own (ADR-0094 D4.1).
+                    if crate::secrets::is_mount_list_member(self.secrets_mount_pattern.as_deref(), path, name) {
+                        return Ok(None);
+                    }
                     if !rule.admits_read(principal, &owner, attrs) {
                         return Ok(None);
                     }
@@ -4004,6 +4019,39 @@ impl ExecCtx {
                 attrs.get(name).cloned()
             }
         })
+    }
+
+    /// The one read a site preparation makes (ADR-0221 D6): with `caller`'s own permissions, of the value the object
+    /// at `path` itself stores, and only where `owner` owns it. The store is read, not a tree's held writes, and the
+    /// path joins no read set. Every refusal is the same `result-refused`, so none says which condition failed.
+    pub(crate) fn site_read(
+        &self,
+        path: &str,
+        member: &str,
+        owner: &str,
+        caller: &Principal,
+    ) -> std::result::Result<serde_json::Value, InvokeError> {
+        let refused = crate::site_checks::judge::refused;
+        if !is_addressable_object_path(path) || is_reserved_property(member) {
+            return Err(refused());
+        }
+        // Nothing at or below a secrets mount, whatever the member is named.
+        if let Some(mount) = self.secrets_mount_pattern.as_deref() {
+            let ends = path.match_indices('/').map(|(at, _)| at).chain([path.len()]);
+            if ends.into_iter().any(|end| crate::secrets::mount_matches(mount, &path[..end])) {
+                return Err(refused());
+            }
+        }
+        // Owner, object policy and member access are all decided on this one record.
+        let attrs = self.store.get_attrs(path).map_err(|e| store_fault(path, "read", &e))?;
+        let stored = stored_owner(&attrs);
+        if stored.as_deref() != Some(owner) || !self.object_read_allowed_checked(path, &attrs, caller)? {
+            return Err(refused());
+        }
+        if !self.member_read_permitted(path, &attrs, owner, member, caller) {
+            return Err(refused());
+        }
+        attrs.get(member).cloned().ok_or_else(refused)
     }
 
     /// The holder-gated inherited value for a bound `get` of `name` when the frame
@@ -4071,6 +4119,12 @@ impl ExecCtx {
                 // F1: `owner` in an instance-scope ACL is the bound object's `$owner`; a
                 // shared rule names its verb owners instead.
                 let owner = acl_owner_of(instance_attrs, pending_create.then(|| principal.label()));
+                // A secret reference shows no list but its own (ADR-0094 D4.1), whatever `def_path` is.
+                if rule.is_shared()
+                    && crate::secrets::is_mount_list_member(self.secrets_mount_pattern.as_deref(), object_path, name)
+                {
+                    return Ok(None);
+                }
                 if let Some(home) = rule.shared_path().filter(|home| *home != def_path) {
                     // Shared state declared by ANOTHER verb: ACL-gated, read from that
                     // verb's own `@shared` key (the invoking verb's buffer never holds
@@ -4098,6 +4152,10 @@ impl ExecCtx {
                     return Ok(None);
                 }
                 if rule.inherits() && !instance_attrs.contains_key(name) {
+                    let pattern = self.secrets_mount_pattern.as_deref();
+                    if crate::secrets::is_mount_list_member(pattern, object_path, name) {
+                        return Ok(None);
+                    }
                     let held = inherited.get(name).cloned();
                     if let Some((holder, v)) = held {
                         observe_read(&holder);

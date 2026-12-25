@@ -20,6 +20,8 @@ use crate::InvocationError;
 
 /// Public read; bob (and the owner) may write.
 const OPEN: &str = r#"{"read":["public"],"write":["owner","sub:bob"],"delete":["owner","sub:bob"]}"#;
+/// `OPEN` without bob's delete.
+const SHUT: &str = r#"{"read":["public"],"write":["owner","sub:bob"],"delete":["owner"]}"#;
 const OWNER_WRITES: &str = r#"{"read":["public"],"write":["owner"],"delete":["owner"]}"#;
 const OWNER_ONLY: &str = r#"{"read":["owner"],"write":["owner"],"delete":["owner"]}"#;
 
@@ -52,6 +54,8 @@ fn declared() -> Vec<PropertyDef> {
 struct Seen {
     lines: Arc<Mutex<Vec<String>>>,
     runs: Arc<AtomicUsize>,
+    /// For `shut`, which changes the store under the running call tree.
+    store: Option<Arc<dyn Store>>,
 }
 
 fn line<T>(r: Result<T, InvocationError>) -> String {
@@ -87,6 +91,13 @@ fn interpreter(seen: Seen) -> NativeHandler {
                 },
                 "sleep" => {
                     std::thread::sleep(std::time::Duration::from_millis(a(1).parse().unwrap()));
+                    "ok".into()
+                }
+                "shut" => {
+                    let store = seen.store.as_ref().unwrap();
+                    let mut m = store.get_attrs(a(1)).unwrap();
+                    m.insert("$policy".into(), SHUT.into());
+                    store.put_attrs(a(1), &m).unwrap();
                     "ok".into()
                 }
                 "raise" => {
@@ -135,7 +146,7 @@ impl Fx {
         exec.set_atomic_invocation(atomic);
         let tag: String = uniq("rp").chars().filter(char::is_ascii_alphanumeric).collect::<String>().to_lowercase();
         let root = format!("rp{tag}");
-        let seen = Seen::default();
+        let seen = Seen { store: Some(store.clone()), ..Seen::default() };
         let spec = |props: Vec<PropertyDef>, wall_ms: u64| {
             let mut s = NativeVerbSpec::new(VerbKind::Action, crate::policy::Policy::default_for("alice"));
             s.granted_data = true;
@@ -543,6 +554,47 @@ async fn rp_a_keyed_call_stores_its_own_refusal_only() {
     }
 }
 
+/// A limit reached after a caught refusal is the answer, though a script reports it as an error of its own.
+async fn rp_a_heap_limit_after_the_refusal_decides() {
+    let Some(runner) = have_runner() else { return };
+    for b in backends() {
+        let fx = Fx::new(b.store.clone(), false, Some(&runner)).await;
+        let home = fx.p("home");
+        fx.seed(&home, json!({"once":"v"}), OPEN);
+        let src = r#"function invoke(i){ try{ obj.set("once","z"); }catch(e){} var a=[]; for(;;){ a.push("x".repeat(1048576) + a.length); } }"#;
+        deploy_js(&fx, "heap", "&fuel=10000000000", src).await;
+        let r = fx.run_as("bob", &home, "heap", &[], "").await;
+        assert!(r.is(507, "memory-limit"), "[{}] {} {}", b.name, r.status, r.body);
+    }
+}
+
+/// A hook's refusal is not the caller's answer: a keyed call that then fails for another reason is not stored.
+async fn rp_a_hooks_refusal_is_not_stored_for_the_caller() {
+    let Some(runner) = have_runner() else { return };
+    for b in backends() {
+        let fx = Fx::new(b.store.clone(), false, Some(&runner)).await;
+        let (home, side) = (fx.p("home"), fx.p("side"));
+        fx.seed(&home, json!({}), OPEN);
+        fx.seed(&side, json!({}), OPEN);
+        let src = r#"function invoke(i){ try{ obj.set("once","q"); }catch(e){} return "ran"; }"#;
+        deploy_js(&fx, "onChange", "", src).await;
+        // The child's commit fires the refused hook; the parent's delete, shut by then, is refused when it commits.
+        let src = format!(
+            r#"function invoke(i){{ obj.delete(); return compose("{side}:kid", "set once z\nshut {home}"); }}"#
+        );
+        deploy_js(&fx, "drop", "&calls=*:kid", &src).await;
+        let key = format!("\"{}\"", uniq("key"));
+        let headers = [("Idempotency-Key", key.as_str())];
+        let first = fx.run_as("bob", &home, "drop", &headers, "").await;
+        assert!(first.is(403, "forbidden"), "[{}] {} {}", b.name, first.status, first.body);
+        let runs = fx.seen.runs.load(Ordering::SeqCst);
+        // Open again, so the retry reaches the child.
+        fx.seed(&home, json!({}), OPEN);
+        fx.run_as("bob", &home, "drop", &headers, "").await;
+        assert!(fx.seen.runs.load(Ordering::SeqCst) > runs, "[{}] the retry did not run the verb", b.name);
+    }
+}
+
 fn built(rel: &str) -> std::path::PathBuf {
     std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(rel)
 }
@@ -815,5 +867,7 @@ cases! {
     refused_property_write_http_events => rp_an_http_verbs_buffered_events_are_not_sent,
     refused_property_write_component => rp_a_component_verbs_refusal_ends_its_frame,
     refused_property_write_trap_decides => rp_a_trap_after_the_refusal_decides,
+    refused_property_write_heap_limit_decides => rp_a_heap_limit_after_the_refusal_decides,
+    refused_property_write_hook_not_stored => rp_a_hooks_refusal_is_not_stored_for_the_caller,
     refused_property_write_no_binary_write => rp_no_binary_write_takes_effect_after_the_refusal,
 }

@@ -66,7 +66,8 @@ jobs:
           python-version: '3.15.2'
       # The pin list is read from parsed YAML, which needs PyYAML.
       - name: install the Python gate dependencies (hashed)
-        run: python -m pip install --quiet --require-hashes -r scripts/ci/requirements.txt
+        run: |
+          python -m pip install --quiet --require-hashes --only-binary :all: -r scripts/ci/requirements.txt
       - name: check every pinned image digest is still served
         run: bash scripts/ci/check-image-pins-resolve.sh
 

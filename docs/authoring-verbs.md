@@ -316,6 +316,10 @@ A write to another object that already committed stays. At the default `conditio
 `set-at-if`, `set-bytes-at` and `delete-at` commit when they are called, so one made before the refusal is not
 undone. Under `atomic-invocation`, and in an HTTP verb, those writes are held and dropped too.
 
+One case is found only when the call commits: another verb set the same `final` property after this verb wrote it, for
+example one that this verb composed. The write is then discarded and the call answers as it would without it
+([Store failures at commit](http-api.md#store-failures-at-commit)).
+
 Other refusals stay the verb's to handle: the object's own policy, a reserved name, the caller's write scope, a size
 limit, a failed compare-and-swap, and the `not-found` that a caller gets for an object it may not read. To avoid the
 refusal, read a `final` property before you write it.

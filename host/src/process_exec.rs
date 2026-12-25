@@ -515,6 +515,15 @@ pub struct WireResponse {
 impl WireResponse {
     /// The reply of a worker that ran nothing over a store fault; the parent answers in its own words.
     pub(crate) fn store_fault(kind: StoreFaultKind) -> Self {
+        WireResponse { store_fault: Some(kind), ..Self::ran_nothing() }
+    }
+
+    /// The reply of a worker that ran nothing and answers the call with this error.
+    pub(crate) fn refused(status: u16, code: String, detail: String) -> Self {
+        WireResponse { status: Some(status), code: Some(code), detail: Some(detail), ..Self::ran_nothing() }
+    }
+
+    fn ran_nothing() -> Self {
         WireResponse {
             ok: false,
             output_b64: None,
@@ -532,7 +541,7 @@ impl WireResponse {
             superseded: false,
             unknown_outcome: false,
             property_refused: false,
-            store_fault: Some(kind),
+            store_fault: None,
             busy_retry_after: None,
             failure: None,
         }

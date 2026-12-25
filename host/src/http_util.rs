@@ -1263,6 +1263,7 @@ fn f() { ie("kept-f") }
             InvokeError::MethodMismatch(VerbKind::Function),
             InvokeError::Unauthorized,
             InvokeError::Forbidden("f".into()),
+            InvokeError::PropertyForbidden("f".into()),
             InvokeError::PropertyFinal("p".into()),
             InvokeError::PreconditionFailed("p".into()),
             InvokeError::Quota(hit()),

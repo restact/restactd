@@ -248,8 +248,9 @@ else bad "helper invocation: wanted both -E and -P before check_actions_pinned.p
 
 # scripts/ci/requirements.txt is a hashed lock: every requirement pinned == with --hash=sha256:, and the
 # transitive dependencies of pyyaml and jsonschema present, so `pip install --require-hashes` accepts it.
-lock_check() { # file -> prints problems, exit 1 when any
-  python3 -I - "$1" <<'PYEOF'
+lock_check() { # file [needed name...; the full lock's by default] -> prints problems, exit 1 when any
+  [ $# -gt 1 ] || set -- "$1" pyyaml jsonschema attrs referencing rpds-py jsonschema-specifications
+  python3 -I - "$@" <<'PYEOF'
 import re, sys
 text = open(sys.argv[1], encoding="utf-8").read()
 # fold backslash continuations, drop comments and blanks
@@ -272,7 +273,7 @@ for l in logical:
         problems.append(f"not pinned == with --hash=sha256:<64 hex>: {l[:80]}")
         continue
     reqs[m.group(1).lower().replace("_", "-")] = m.group(2)
-for need in ("pyyaml", "jsonschema", "attrs", "referencing", "rpds-py", "jsonschema-specifications"):
+for need in sys.argv[2:]:
     if need not in reqs:
         problems.append(f"missing requirement: {need}")
 print("\n".join(problems))
@@ -296,6 +297,9 @@ lock_case fail "a hash that is not 64 hex"                  "attrs==25.4.0"     
 lock_check "$root/scripts/ci/requirements.txt" > "$tmp/reallock.out" 2>&1; RC=$?
 if [ "$RC" -eq 0 ]; then ok "scripts/ci/requirements.txt is a hashed lock with its transitive dependencies"
 else bad "scripts/ci/requirements.txt is not a complete hashed lock: $(head -3 "$tmp/reallock.out" | tr '\n' '|')"; fi
+lock_check "$root/scripts/ci/requirements-plugins.txt" pyyaml > "$tmp/pluginslock.out" 2>&1; RC=$?
+if [ "$RC" -eq 0 ]; then ok "scripts/ci/requirements-plugins.txt is a hashed lock with PyYAML"
+else bad "scripts/ci/requirements-plugins.txt is not a hashed lock: $(head -3 "$tmp/pluginslock.out" | tr '\n' '|')"; fi
 
 # The real tree.
 run "$root"
