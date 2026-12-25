@@ -72,6 +72,7 @@ Other new limits and refusals are marked **Breaking** below.
 - **Breaking:** a WebAssembly component that replaces a script verb with no declared `produces` answers `application/octet-stream`, not `application/json`. Declare `produces` to keep a type. A verb record stored by v0.1.0-rc.1 holds `application/json` as a declared type until the verb is redeployed.
 - **Breaking:** a stored verb record whose `kind` is neither `function` nor `action`, which only a store edited outside the server can hold, is refused like any other malformed record instead of being read as an action. The error names the `restact.guest.wasm` log line that identifies the record. For embedders, `VerbKind::parse` replaces `VerbKind::from_str` and `From<&str>`.
 - **Breaking:** the embedder method `RouteExecutor::object_get` returns `Result<Option<Attrs>, InvocationError>` instead of `Option<Attrs>`, so a store fault is an `Err` (`unavailable`) and no longer reads as an absent object.
+- **Breaking:** an `llm` connector whose `budget` is not a valid object path is refused `422` `egress-connector-invalid` before the budget is read or anything is sent. A trailing `/` is still accepted.
 
 ### Added
 
@@ -182,6 +183,7 @@ Other new limits and refusals are marked **Breaking** below.
 - The host drops a guest log line already over `RESTACT_GUEST_LOG_MAX_BYTES` before escaping it.
 - With `RESTACT_POLICY_INHERITANCE` on, the owner of the nearest governing anchor sets, clears and reads back the `$policy` of an object beneath it even when that object is itself a governing anchor owned by someone else.
 - Conformance checks that `query`, `shape` and `shape-at` read committed state while `get` and `get-at` see the call's own writes, and documentation of that read rule. Behaviour is unchanged.
+- `restact call`, `put` and `rm` with `--json` report the write scope: `writeScope` is the scope the server echoed, or `null`, and an echo that is missing or differs from the scope sent is a `write-scope-unconfirmed` entry in `warnings`, beside the line on stderr.
 
 ### Fixed
 
