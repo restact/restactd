@@ -162,6 +162,26 @@ impl SiteRegistry {
         (!rules.is_empty()).then_some(Covering { rules })
     }
 
+    /// Whether a listing under `prefix` can hold a value that a rule covers: an `under` scope or a `:get` route on
+    /// the way to the prefix or below it, whatever a check skips.
+    pub(crate) fn reaches_listing(&self, prefix: &str) -> bool {
+        fn here(node: &Node) -> bool {
+            !node.under.is_empty() || node.routes.contains_key("get")
+        }
+        fn below(node: &Node) -> bool {
+            here(node) || node.below.values().any(below)
+        }
+        let mut node = &self.root;
+        for segment in split_segments(prefix) {
+            if here(node) {
+                return true;
+            }
+            let Some(next) = node.below.get(segment) else { return false };
+            node = next;
+        }
+        below(node)
+    }
+
     /// Whether a shared cache must not keep a response for the object `path`: an `under` scope reaches it, or a
     /// route on one of `accessors`, the verb names its method would use.
     pub(crate) fn marks_private(&self, path: &str, accessors: &[&str]) -> bool {
@@ -201,16 +221,11 @@ fn index(list: &[Registration]) -> Result<Node, String> {
             node.under.push(i);
             continue;
         };
-        let get = verb == "get";
         let at = node.routes.entry(verb).or_default();
-        if matches!(rule.hook, Registered::Prepare(_)) {
-            // It would have to refuse plain object reads, which the data plane cannot do yet.
-            if get {
-                return Err(refusal(i, rule, "a preparation cannot cover :get yet"));
-            }
-            if at.iter().any(|&j| list.get(j).is_some_and(|r| matches!(r.hook, Registered::Prepare(_)))) {
-                return Err(refusal(i, rule, "a second preparation for this route"));
-            }
+        if matches!(rule.hook, Registered::Prepare(_))
+            && at.iter().any(|&j| list.get(j).is_some_and(|r| matches!(r.hook, Registered::Prepare(_))))
+        {
+            return Err(refusal(i, rule, "a second preparation for this route"));
         }
         at.push(i);
     }
@@ -288,14 +303,10 @@ fn segments(path: &str) -> Result<Vec<String>, &'static str> {
 /// The kinds `rule` can reach, this server serves and no hook can see yet, that the check does not skip.
 fn unskipped(rule: &Registration, served: Served) -> String {
     let Registered::Check(hook) = &rule.hook else { return String::new() };
-    let subtree = rule.scope.subtree;
-    // A `:get` rule also covers the values of its objects in a listing.
-    let reads = subtree || rule.scope.at.ends_with(":get");
     [
         (Skip::Actions, "actions", true),
         (Skip::Responses, "responses", served.http_verbs),
-        (Skip::Listings, "listings", reads),
-        (Skip::Events, "events", subtree && served.events),
+        (Skip::Events, "events", rule.scope.subtree && served.events),
     ]
     .into_iter()
     .filter(|(kind, _, reached)| *reached && !hook.skips.contains(kind))

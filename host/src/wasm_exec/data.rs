@@ -11,6 +11,7 @@ use super::*;
 mod inherit_pass;
 use crate::ancestry_guard::CreateOrigin;
 use crate::policy::{Decision, Subject};
+use crate::site_checks::judge::PageChecks;
 use crate::store::AttrsExt;
 use crate::telemetry::facade::TARGET_MGMT;
 use inherit_pass::{Ask, Keep, Pass, Projection};
@@ -1618,6 +1619,7 @@ impl ExecCtx {
             max_ancestor_reads,
             deadline,
             Projection::All,
+            None,
         )?;
         Ok((rows.into_iter().map(|r| r.object).collect(), next))
     }
@@ -1636,6 +1638,12 @@ impl ExecCtx {
         principal: &Principal,
         deadline: Option<std::time::Instant>,
     ) -> Result<(Vec<crate::store::ListedObject>, Option<String>), PageTokenError> {
+        // A page that neither filters on nor returns a value shows nothing the site's checks judge (ADR-0221).
+        let checks = self
+            .site_checks
+            .as_deref()
+            .filter(|_| filter.is_some() || !mask.is_empty())
+            .map(|registry| PageChecks::new(registry, principal, deadline));
         let (rows, next) = self.query_page(
             TokenPlane::Listing,
             prefix,
@@ -1650,6 +1658,7 @@ impl ExecCtx {
             MAX_QUERY_ANCESTOR_READS,
             deadline,
             Projection::Only { returned: mask, filter: filter.map(|(key, _)| key) },
+            checks,
         )?;
         let listed = rows
             .into_iter()
@@ -1658,7 +1667,8 @@ impl ExecCtx {
         Ok((listed, next))
     }
 
-    /// The page loop. `project` is what each row keeps of its members; only an unordered scan narrows it.
+    /// The page loop. `project` is what each row keeps of its members; only an unordered scan narrows it, and
+    /// only there do the site's `checks` judge a row.
     #[allow(clippy::too_many_arguments)]
     fn query_page(
         &self,
@@ -1675,6 +1685,7 @@ impl ExecCtx {
         max_ancestor_reads: usize,
         deadline: Option<std::time::Instant>,
         project: Projection<'_>,
+        mut checks: Option<PageChecks<'_>>,
     ) -> Result<(Vec<PageRow>, Option<String>), PageTokenError> {
         // Every caller's prefix follows the listing grammar, checked before any store read so a refusal is no
         // timing probe of what lives under a path the caller cannot name (ADR-0028 L2, ADR-0071). It runs for both
@@ -1818,6 +1829,12 @@ impl ExecCtx {
                         reason = "ancestor_reads";
                         break 'fetch;
                     }
+                    // Spent only once a row was judged, so every page gets past one.
+                    if checks.as_ref().is_some_and(PageChecks::spent) {
+                        capped = true;
+                        reason = "hook_time";
+                        break 'fetch;
+                    }
                     scanned += 1;
                     last_seen = Some(key.clone());
                     let Some(row) = rows.next_if(|r| r.path == key.path) else { continue };
@@ -1830,11 +1847,21 @@ impl ExecCtx {
                     }
                     let has_col = order_by.is_some_and(|col| row.attrs.contains_key(col));
                     let owner_is_caller = row.attrs.str_of("$owner") == Some(principal.label());
+                    let route = checks.as_ref().map(|_| format!("{}:get", row.path));
+                    let judge = checks.as_ref().zip(route.as_deref()).and_then(|(c, route)| c.row(route));
+                    // A judged row is read whole, within the bound of a plain read. One past it is never shown.
+                    let whole = judge.as_ref().map(|_| {
+                        let attrs = Cow::Borrowed(&row.attrs);
+                        self.read_members(&row.path, attrs, principal, Keep::Bounded, Projection::All)
+                    });
+                    let oversized = matches!(whole, Some(Err(InvokeError::Refused { .. })));
+                    let read = match whole {
+                        Some(read) if !oversized => read,
+                        _ => self.read_members(&row.path, Cow::Owned(row.attrs), principal, Keep::Unbounded, project),
+                    };
                     // A row whose walk faulted is omitted (the fault is logged); the page is a
                     // best-effort listing, unlike a single-object read.
-                    let Ok(Members::Readable(mut readable, holders, members, _)) =
-                        self.read_members(&row.path, Cow::Owned(row.attrs), principal, Keep::Unbounded, project)
-                    else {
+                    let Ok(Members::Readable(mut readable, holders, members, _)) = read else {
                         continue;
                     };
                     // Owner-empty rule: an object with no readable property is listed only
@@ -1844,6 +1871,19 @@ impl ExecCtx {
                     }
                     if pred.as_ref().is_some_and(|p| !p.matches(&readable)) {
                         continue;
+                    }
+                    if let Some(judge) = &judge {
+                        // With a mask alone a full page needs no verdict. With a filter a refused row must
+                        // cause no token, so the one past the page is judged too.
+                        if pred.is_none() && limit > 0 && out.len() == limit {
+                            more = true;
+                            break 'fetch;
+                        }
+                        let shown = !oversized && checks.as_mut().is_some_and(|c| c.accepts(judge, &readable));
+                        if !shown && pred.is_some() {
+                            continue;
+                        }
+                        readable.retain(|name, _| shown && project.lists(name));
                     }
                     // ADR-0083 half 1: each row surviving ACL + predicate filtering is an
                     // object this call actually read (covers the `verb-object-query`

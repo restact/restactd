@@ -379,7 +379,8 @@ impl HostBuilder {
     ///
     /// The hook runs on the call's own thread and may block, but its time counts against the call's limit and nothing
     /// interrupts it. Do not call this server from a hook. A stored read gives its checks 2,000 ms in all, within what the
-    /// request has left.
+    /// request has left. A listing with a filter or a mask judges the members of each covered object, with 2,000 ms of hook
+    /// time for one page.
     pub fn register_site_check(
         mut self,
         scope: site_checks::Scope,
@@ -394,7 +395,8 @@ impl HostBuilder {
     /// predicate the preparation returns. One preparation per route.
     ///
     /// The target must be an uploaded function, not an HTTP verb, that runs as its caller and answers `application/json`;
-    /// any other call there is refused before it runs. `None` refuses the call. If the hook replaces the input, tell callers
+    /// any other call there is refused before it runs. Over `:get`, a plain read of stored data is refused too, and a
+    /// listing withholds its values. `None` refuses the call. If the hook replaces the input, tell callers
     /// that theirs is ignored.
     pub fn register_site_prepare<F, P>(
         mut self,
