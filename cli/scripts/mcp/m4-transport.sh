@@ -1179,13 +1179,14 @@ structured_deploy() {
 run_structured_round() {
   say "structuredContent follows the negotiated revision: any JSON value on 2026-07-28, an object only before it"
   local REV LIST WORD
-  for REV in 2026-07-28 2025-11-25; do
+  for REV in 2026-07-28 2025-06-18; do
     start_host || { bad "start_host failed to start"; return 0; }
     if [ "$REV" = 2026-07-28 ]; then
       mcp26_start RESTACT_MCP_HOST_URL="$BASE"
       LIST='[1,2]' WORD='"hi"'
     else
       mcp_start RESTACT_MCP_HOST_URL="$BASE"
+      printf '%s' "$BODY" | jq -e --arg v "$REV" '.result.protocolVersion == $v' >/dev/null 2>&1 || bad "setup: the session did not negotiate $REV ($BODY)"
       LIST=absent WORD=absent
     fi
     structured_deploy list 'function invoke(input) { return [1, 2]; }'

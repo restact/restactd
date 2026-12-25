@@ -1908,6 +1908,8 @@ that is not an object (string, array, empty, or not JSON) is a tool
 error (`isError`) saying the declared outputSchema expects an object, with the body text (UTF-8) or its byte count and Content-Type kept for
 debugging, because the schema has an object root and strict clients reject any other result, on 2026-07-28 too. An object body passes through unvalidated.
 An OpenAPI-derived `outputSchema` does not trigger the check: the reference host's generated spec gives every operation a permissive object schema, so text/HTML/binary verbs would all fail.
+Known limit: such a tool advertises an object schema even when its verb returns another JSON value, so a client that
+validates results against `outputSchema` can refuse that result.
 `deploy_verb` takes `null` for `input_schema`/`output_schema` to declare none (nothing is sent for
 that half and the descriptor's is not carried over). A root `$schema` is stripped from a wrapped
 input schema (2020-12 allows it only at a resource root).
