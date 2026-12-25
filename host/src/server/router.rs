@@ -1,5 +1,6 @@
 //! The route table: router assembly, the fixed-route Allow lists and the readiness probe.
 
+use crate::server::dispatch;
 use crate::*;
 
 /// The probe listener's router (ADR-0166): `/healthz` and `/readyz` only, the same handlers and
