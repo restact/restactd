@@ -3,6 +3,7 @@
 //! Black-box: the real binary on stdio against a stub that redirects everything to an https URL.
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
+use crate::kill_on_drop::SpawnOwned as _;
 use std::io::{BufRead, BufReader, Write};
 use std::net::TcpListener;
 use std::process::{Command, Stdio};
@@ -35,7 +36,7 @@ fn an_http_target_that_redirects_to_https_names_the_redirect_and_the_url() {
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
-        .spawn()
+        .spawn_owned()
         .expect("spawn restact mcp");
     let mut stdin = child.stdin.take().unwrap();
     let stdout = BufReader::new(child.stdout.take().unwrap());

@@ -284,6 +284,20 @@ const REGISTERED_CODES: &[&str] = &[
     "signature-invalid",
 ];
 
+/// The registered code spelled exactly `code`.
+fn registered_code(code: &str) -> Option<&'static str> {
+    REGISTERED_CODES.iter().find(|c| **c == code).copied()
+}
+
+/// Registered codes a custom route may not answer with: the first two name an outcome that is never a response's code,
+/// and the third promises a `Retry-After` and a first request that is still running.
+const NOT_FOR_ROUTES: &[&str] = &["application-error", "cancelled", "request-in-flight"];
+
+/// The registered code spelled exactly `code`, if a custom route's error may carry it.
+pub(crate) fn route_code(code: &str) -> Option<&'static str> {
+    registered_code(code).filter(|c| !NOT_FOR_ROUTES.contains(c))
+}
+
 /// Host-side failure codes that are not registered: a registration records them as `internal`.
 const HOST_SIDE_CODES: &[&str] = &["route-error"];
 
@@ -298,7 +312,7 @@ pub(crate) fn registration_error_code(e: InvokeError) -> &'static str {
         return "trap";
     }
     let (_, code, _detail) = invoke_error_parts(e);
-    if let Some(c) = REGISTERED_CODES.iter().find(|c| **c == code) {
+    if let Some(c) = registered_code(&code) {
         c
     } else if HOST_SIDE_CODES.contains(&code.as_str()) {
         "internal"

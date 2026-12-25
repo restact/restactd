@@ -8,11 +8,8 @@ summary: >-
 ---
 # ADR-0184 — The filesystem store's atomic batch rolls back on a write error
 
-Amended by [ADR-0218](0218-object-index-append-only-log.md) (2026-12-22): D3's commit point is one record appended to `objects.log`; D5 also covers an append in doubt, which makes the batch torn even when every row was put back.
-
-**Status.** Accepted 2026-11-24. A maintainer approved the scope (Chris, 2026-11-24: this ADR, with ADR-0185 for the
-commit grant) · **Date:** 2026-11-24 ·
-**Amends:** ADR-0046 (the Scope bullet on the Fs write order and the 2026-11-05 amendment's Fs clause), ADR-0050 (the
+**Status.** Accepted 2026-11-24. · **Date:** 2026-11-24 ·
+**Amends:** ADR-0046 (the Scope bullet on the Fs write order and its Fs clause), ADR-0050 (the
 `put_attrs_batch` contract), ADR-0161 (D9 and D21) · **Feature token:** none · **Driven by:** restactd#1793 ·
 **Relates to:** ADR-0013, ADR-0151, ADR-0173, #229. No `wit/`, x-restact schema or registry change.
 
@@ -20,7 +17,7 @@ commit grant) · **Date:** 2026-11-24 ·
 ADR-0046 promises that at `atomic-invocation` no refusal, trap or limit failure produces a partial commit, and
 ADR-0161 D9 makes every HTTP verb frame atomic at every level. On PostgreSQL the write set is one transaction. On the
 filesystem store `persist_atomic` called `put_attrs_batch`, which wrote one key at a time, so a write error on the
-third key left the first two in place while the call answered `503`. ADR-0046's 2026-11-05 amendment recorded that
+third key left the first two in place while the call answered `503`. ADR-0046 recorded that
 ("can leave earlier keys written"), and ADR-0161 D21 therefore marked every store fault at a commit as an unknown
 outcome. A disk-full or permission fault is not a crash, though: the host is alive and can put the rows back.
 
@@ -33,7 +30,8 @@ outcome. A disk-full or permission fault is not a crash, though: the host is ali
   rename and unlink only (restore each shadow over its row, unlink each row the batch created), so it needs no new
   space. Owner counts are restored from the values read before the batch, with a recount as the fallback. A key named
   twice in one batch is written once, with its final row; count and reference deltas still come from the whole sequence.
-- **D3. The commit point is the index write.** `objects.json` is written once per batch, after every row is in place.
+- **D3. The commit point is the index write.** One record is appended to `objects.log`
+  ([ADR-0218](0218-object-index-append-only-log.md)) once per batch, after every row is in place.
   A fault before it (a counts read or write, a blob check, a reference add) is raised before any row is written and is
   rolled back like a write error. A fault after it (a count or reference write that cannot complete) is logged and the
   call succeeds: the rows landed, and a `503` over landed rows would invite a retry that re-applies them. The shadows
@@ -42,7 +40,8 @@ outcome. A disk-full or permission fault is not a crash, though: the host is ali
   outcome unknown, gives the batch's blob references back, and so lets ADR-0161 D21 release an idempotency or webhook
   claim as it does for any known failure. Typed refusals raised before a write (a vanished blob, an index fault, a quota
   refusal) keep their own answers.
-- **D5. A failed undo is torn.** If a shadow cannot be put back, the batch is torn: the outcome stays unknown, the blob
+- **D5. A failed undo is torn.** An append to `objects.log` in doubt makes the batch torn too, even when every row
+  was put back (ADR-0218 D8). If a shadow cannot be put back, the batch is torn: the outcome stays unknown, the blob
   references are kept (a row that did land may name the blob), and the host logs at error level one line naming each
   surviving shadow file, with escaped paths. The line says to recover the old row from the shadow before the host is
   restarted, because the boot sweep removes temp files in `state/`. A shadow whose row was never written is only
@@ -69,7 +68,7 @@ outcome. A disk-full or permission fault is not a crash, though: the host is ali
 ## Consequences
 - At `atomic-invocation`, and for every HTTP verb frame, a `503` from the filesystem store now means nothing was
   written, unless the undo itself failed.
-- A multi-key commit costs a hard link per existing key and one index write for the whole batch.
+- A multi-key commit costs a hard link per existing key and one appended index record for the whole batch.
 - A rolled-back write releases the claim of a webhook delivery or `Idempotency-Key`, so the sender's retry runs the verb.
 - A filesystem that refuses hard links fails the first multi-key atomic commit on a host that somehow booted; boot's
   page-token key link makes that not occur in practice.

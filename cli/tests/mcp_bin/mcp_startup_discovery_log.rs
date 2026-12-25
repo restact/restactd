@@ -1,6 +1,7 @@
 //! What the bridge says on stderr when its startup discovery fails.
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
+use crate::kill_on_drop::SpawnOwned as _;
 use restact::testing::{bounded, json_reply, mock_router, MockHost, Reply};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
@@ -25,7 +26,7 @@ async fn stderr_of(url: String, timeout_secs: &'static str, bearer: Option<&'sta
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::piped())
-            .spawn()
+            .spawn_owned()
             .unwrap();
         let deadline = Instant::now() + Duration::from_secs(10);
         while child.try_wait().unwrap().is_none() && Instant::now() < deadline {

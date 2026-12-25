@@ -263,25 +263,23 @@ pub(crate) fn complete_for(
     let requested_model = req.model.clone();
     let mut out = DispatchOut::default();
     let outcome = dispatch(ctx, &cfg, principal, billed_principal, account, verb, &req, deadline, scope, &mut out);
-    let DispatchOut { plane, provider, reserved } = out;
+    let DispatchOut { plane, provider, reserved, meter_tier } = out;
     // D9: audit + meter EVERY exit — mirroring `egress::dispatch`'s own I6
     // discipline (every gate audits/meters through the same two calls, even a
     // refusal before any `Prepared` exists).
-    audit(
-        &req.connector,
-        principal,
-        billed_principal,
-        requested_model.as_deref(),
-        reserved.as_ref().map(|(b, s)| (b.as_str(), *s)),
-        &outcome,
-    );
     meter(ctx, account, &outcome);
+    let sent = audit_result(&outcome);
     crate::telemetry::facade::record_llm_call(provider, crate::telemetry::facade::egress_outcome(&outcome));
     let mut result = outcome.and_then(|resp| parse_anthropic_response(resp, requested_model.as_deref()));
+    let mut metered = AuditMeter { tier: meter_tier, ..Default::default() };
+    if let Ok(CompletionResponse { usage, .. }) = &result {
+        metered.tokens =
+            usage.has_usage_block.then_some((usage.input_tokens, usage.output_tokens, usage.cache_read_tokens));
+    }
     // ADR-0095 amendment §8: reconcile the reservation `dispatch`
     // opened, if any — see the module doc's budget-plane note for why this
     // runs exactly once, here, after the parse.
-    if let Some(plane) = plane {
+    let settled = plane.map(|plane| {
         let outcome_for_row = match &mut result {
             Ok(resp) => {
                 let (ro, estimated_usd_micros) = reconcile_outcome(&plane, &resp.usage);
@@ -293,6 +291,20 @@ pub(crate) fn complete_for(
             // the estimate, conservative, never zero (D6 point 3).
             Err(_) => budget::ReconcileOutcome::Failed,
         };
+        metered.cost = audited_cost(&plane, &outcome_for_row);
+        (plane, outcome_for_row)
+    });
+    // Written before the ledger update, whose store writes may wait: a process killed there still leaves the line.
+    audit(
+        &req.connector,
+        principal,
+        billed_principal,
+        requested_model.as_deref(),
+        reserved.as_ref().map(|(b, s)| (b.as_str(), *s)),
+        sent,
+        &metered,
+    );
+    if let Some((plane, outcome_for_row)) = settled {
         // Best-effort: a reconcile failure (unavailable on its own CAS) must
         // never mask the call's own real result — an unreconciled
         // reservation is exactly what §8 step 4's fold exists to recover.
@@ -384,6 +396,16 @@ fn reconcile_outcome(plane: &BudgetPlane, usage: &Usage) -> (budget::ReconcileOu
     }
 }
 
+/// The cost the audit line reports, with whether it is an estimate: the figure sent to the ledger, whose own write may
+/// still fail. `None` at tier 0, which tracks no cost.
+fn audited_cost(plane: &BudgetPlane, outcome: &budget::ReconcileOutcome) -> Option<(u128, bool)> {
+    match outcome {
+        _ if plane.meter_tier == 0 => None,
+        budget::ReconcileOutcome::Tier2 { usd_micros, .. } => Some((*usd_micros, false)),
+        _ => Some((plane.estimate_usd_micros, true)),
+    }
+}
+
 /// Map a `budget.rs` refusal to this module's error shape (D8): a
 /// plain string-VALUE match onto the SAME `&'static str` constants
 /// `budget.rs` itself builds `InvokeError::Refused{code, ..}` from —
@@ -459,6 +481,8 @@ struct DispatchOut {
     /// The budget root and reservation seq, set the moment the reserve succeeds, so the audit
     /// line names them on every later exit, pre-send releases included.
     reserved: Option<(String, u128)>,
+    /// The connector record's metering tier, set with `provider`.
+    meter_tier: Option<u8>,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -548,6 +572,7 @@ fn dispatch(
     let parsed = validate_llm_record(&req.connector, &record)?;
     // The metering label: set only once the record names a registered provider.
     out.provider = Some(parsed.provider);
+    out.meter_tier = Some(parsed.meter_tier);
     // D3 caps, each refused BEFORE the send.
     if req.messages.len() > MAX_MESSAGES {
         return Err(EgressError::new(
@@ -812,6 +837,25 @@ fn meter(ctx: &ExecCtx, account: &CostAccount, outcome: &Result<MediatedResponse
     ctx.quotas().debit_egress_account(account, m.bytes_in.saturating_add(m.bytes_out), m.wall_ms);
 }
 
+/// How the provider call ended, for the audit line: `ok` or the refusal's code, and the provider's status.
+fn audit_result(outcome: &Result<MediatedResponse, LlmError>) -> (&'static str, Option<u16>) {
+    match outcome {
+        Ok(r) => ("ok", Some(r.status)),
+        Err(e) => (e.code, None),
+    }
+}
+
+/// The metering half of the audit line; each part is `None`, printed `-`, when the call never learned it.
+#[derive(Default)]
+struct AuditMeter {
+    /// The connector's metering tier, known once its record validated as an `llm` connector.
+    tier: Option<u8>,
+    /// Input, output and cache-read tokens as the provider reported them.
+    tokens: Option<(u64, u64, u64)>,
+    /// The cost sent to the ledger in USD micros, and whether it is an estimate.
+    cost: Option<(u128, bool)>,
+}
+
 /// D9's audit record, on the host's standard logging surface (stderr) — never
 /// the prompt, never the completion. A distinct line prefix (`llm-audit:`)
 /// from the untyped connector's `egress-audit:` (both greppable
@@ -822,12 +866,13 @@ fn audit(
     billed: &Principal,
     requested_model: Option<&str>,
     reservation: Option<(&str, u128)>,
-    outcome: &Result<MediatedResponse, LlmError>,
+    sent: (&'static str, Option<u16>),
+    metered: &AuditMeter,
 ) {
     tracing::info!(
         target: crate::telemetry::facade::TARGET_GUEST_AUDIT_LLM,
         "{}",
-        audit_line(connector, principal, billed, requested_model, reservation, outcome)
+        audit_line(connector, principal, billed, requested_model, reservation, sent, metered)
     );
 }
 
@@ -846,24 +891,33 @@ fn audit_line(
     billed: &Principal,
     requested_model: Option<&str>,
     reservation: Option<(&str, u128)>,
-    outcome: &Result<MediatedResponse, LlmError>,
+    sent: (&'static str, Option<u16>),
+    metered: &AuditMeter,
 ) -> String {
-    let (result, status) = match outcome {
-        Ok(r) => ("ok".to_string(), r.status.to_string()),
-        Err(e) => (e.code.to_string(), "-".to_string()),
-    };
+    fn or_dash(v: Option<impl std::fmt::Display>) -> String {
+        v.map_or_else(|| "-".to_string(), |v| v.to_string())
+    }
+    let (result, status) = (sent.0, or_dash(sent.1));
     // Each field a caller, a guest or a record owner chooses goes through `escape_field`, which
     // escapes space, tab and backslash as well as controls, so none can open a forged token
     // ahead of a later field.
     format!(
         "llm-audit: connector={} principal={} invoker={} provider={ANTHROPIC_MESSAGES_V1} model={} \
-         budget={} seq={} outcome={result} status={status} ts={}",
+         budget={} seq={} outcome={result} status={status} kind={} meter_tier={} input_tokens={} \
+         output_tokens={} cache_read_tokens={} usd_micros={} estimate={} ts={}",
         egress::escape_field(connector),
         egress::escape_field(principal.label()),
         egress::escape_field(billed.label()),
         requested_model.map(egress::escape_field).unwrap_or(std::borrow::Cow::Borrowed("-")),
         reservation.map(|(b, _)| egress::escape_field(b)).unwrap_or(std::borrow::Cow::Borrowed("-")),
-        reservation.map_or_else(|| "-".to_string(), |(_, n)| n.to_string()),
+        or_dash(reservation.map(|(_, n)| n)),
+        or_dash(metered.tier.map(|_| "llm")),
+        or_dash(metered.tier),
+        or_dash(metered.tokens.map(|t| t.0)),
+        or_dash(metered.tokens.map(|t| t.1)),
+        or_dash(metered.tokens.map(|t| t.2)),
+        or_dash(metered.cost.map(|c| c.0)),
+        or_dash(metered.cost.map(|c| c.1)),
         crate::store::now_unix(),
     )
 }
@@ -1907,7 +1961,15 @@ mod tests {
                 truncated: false,
                 metering: Default::default(),
             });
-            let line = audit_line(CONN, &alice(), &alice(), Some("claude-3-5-sonnet"), Some(("ws/1/budget", 7)), &ok);
+            let line = audit_line(
+                CONN,
+                &alice(),
+                &alice(),
+                Some("claude-3-5-sonnet"),
+                Some(("ws/1/budget", 7)),
+                audit_result(&ok),
+                &AuditMeter::default(),
+            );
             assert!(line.starts_with("llm-audit: "), "{line}");
             assert!(line.contains(&format!("connector={CONN}")), "{line}");
             assert!(line.contains("principal=alice"), "{line}");
@@ -1921,7 +1983,7 @@ mod tests {
             // renders as `-` (the same "nothing to name" spelling the egress
             // audit line uses for its own absent fields).
             let err = Err(EgressError::new(LLM_UPSTREAM_ERROR, "detail never logged".to_string()));
-            let line = audit_line(CONN, &alice(), &alice(), None, None, &err);
+            let line = audit_line(CONN, &alice(), &alice(), None, None, audit_result(&err), &AuditMeter::default());
             assert!(line.contains("outcome=llm-upstream-error"), "{line}");
             assert!(line.contains("model=- budget=- seq=- outcome="), "{line}");
             assert!(!line.contains("detail never logged"), "{line}");
@@ -1976,7 +2038,8 @@ mod tests {
                 masked,
                 format!(
                     "llm-audit: connector={CONN} principal=alice invoker=alice provider=anthropic-messages/v1 \
-                     model=claude-3-5-sonnet budget={BUDGET} seq=1 outcome=ok status=200 ts=<TS>"
+                     model=claude-3-5-sonnet budget={BUDGET} seq=1 outcome=ok status=200 kind=llm meter_tier=0 \
+                     input_tokens=1 output_tokens=1 cache_read_tokens=0 usd_micros=- estimate=- ts=<TS>"
                 ),
                 "the llm-audit: line must survive the default RESTACT_LOG filter and the real \
                  stderr formatter byte-for-byte (ts masked); got: {line:?}"
@@ -2002,7 +2065,15 @@ mod tests {
                 truncated: false,
                 metering: Default::default(),
             });
-            let line = audit_line(CONN, &alice(), &alice(), Some("claude-3-5-sonnet"), Some(("ws/1/budget", 7)), &ok);
+            let line = audit_line(
+                CONN,
+                &alice(),
+                &alice(),
+                Some("claude-3-5-sonnet"),
+                Some(("ws/1/budget", 7)),
+                audit_result(&ok),
+                &AuditMeter::default(),
+            );
             assert!(
                 !line.contains(CREDENTIAL),
                 "the audit line must never carry the credential, even when the outcome's own body \
@@ -2010,7 +2081,15 @@ mod tests {
             );
 
             let err = Err(EgressError::new(LLM_UPSTREAM_ERROR, format!("provider said: {CREDENTIAL}")));
-            let line = audit_line(CONN, &alice(), &alice(), Some("claude-3-5-sonnet"), None, &err);
+            let line = audit_line(
+                CONN,
+                &alice(),
+                &alice(),
+                Some("claude-3-5-sonnet"),
+                None,
+                audit_result(&err),
+                &AuditMeter::default(),
+            );
             assert!(
                 !line.contains(CREDENTIAL),
                 "the audit line must never carry the credential from an error's own detail either: \
@@ -2889,6 +2968,9 @@ mod tests {
         (out, lines[0].to_string())
     }
 
+    /// The figures of an audit line for a call the provider reported nothing on and nothing was billed for.
+    const NO_FIGURES: &str = "input_tokens=- output_tokens=- cache_read_tokens=- usd_micros=- estimate=-";
+
     /// The whitespace-separated `key=value` tokens of an audit line, in order.
     fn audit_fields(line: &str) -> Vec<&str> {
         line.split(' ').skip(1).collect()
@@ -2984,6 +3066,7 @@ mod tests {
             assert!(line.contains(&format!(" budget={BUDGET} ")), "{line}");
             assert!(line.contains(" seq=1 "), "{line}");
             assert!(line.contains(&format!(" outcome={} ", err.code)), "{line}");
+            assert!(line.contains(&format!(" status=- kind=llm meter_tier=0 {NO_FIGURES} ts=")), "{line}");
         }
         crate::tests::test_support::run_cases!(
             a_nan_temperature_is_refused_before_serialization,
@@ -3031,7 +3114,7 @@ mod tests {
                 truncated: false,
                 metering: Default::default(),
             });
-            audit_line(CONN, &alice(), &alice(), None, Some((root, 1)), &ok)
+            audit_line(CONN, &alice(), &alice(), None, Some((root, 1)), audit_result(&ok), &AuditMeter::default())
         }
         /// A record with such a budget root is refused, but the line keeps its own escape: a newline
         /// in the root must not split or forge a record.
@@ -3093,6 +3176,7 @@ mod tests {
             request.model = Some(FORGING_MODEL.to_string());
             let (result, line) = capture_audit_line(|| complete(exec.ctx(), &alice(), &alice(), TEST_VERB, request));
             assert_eq!(result.expect_err("the model is not allowed").code, LLM_MODEL_NOT_ALLOWED);
+            assert!(line.contains(&format!(" status=- kind=llm meter_tier=0 {NO_FIGURES} ts=")), "{line}");
             for key in ["budget=", "seq=", "outcome=", "status="] {
                 assert_eq!(token_count(&line, key), 1, "one {key} token: {line}");
             }
@@ -3123,6 +3207,7 @@ mod tests {
             let odd = Principal { subject: Some("al seq=9 outcome=ok".into()), ..Default::default() };
             let (result, line) = capture_audit_line(|| complete(exec.ctx(), &odd, &odd, TEST_VERB, req(one_message())));
             assert!(result.is_err(), "the subject holds no use-grant on the owner-only connector");
+            assert!(line.contains(&format!(" status=- kind=- meter_tier=- {NO_FIGURES} ts=")), "{line}");
             for key in ["principal=", "seq=", "outcome="] {
                 assert_eq!(token_count(&line, key), 1, "one {key} token: {line}");
             }
@@ -3356,7 +3441,10 @@ mod tests {
                 r#"{"content":[{"type":"text","text":"hi"}],"model":"claude-3-5-sonnet","stop_reason":"end_turn","usage":{"input_tokens":1,"output_tokens":1}}"#,
             ));
             let exec = executor_with(listener.port(), &[("meterTier", "1"), ("estimateUsdMicrosPerCall", "777")]);
-            let resp = complete(exec.ctx(), &alice(), &alice(), TEST_VERB, req(one_message())).expect("completes");
+            let (result, line) =
+                capture_audit_line(|| complete(exec.ctx(), &alice(), &alice(), TEST_VERB, req(one_message())));
+            let resp = result.expect("completes");
+            assert!(line.contains(" kind=llm meter_tier=1 input_tokens=1 output_tokens=1 cache_read_tokens=0 usd_micros=777 estimate=true ts="), "{line}");
             assert_eq!(resp.usage.meter_tier, 1);
             assert_eq!(resp.usage.estimated_usd_micros, Some(777));
             let row = budget_row(&exec, 1);
@@ -3384,7 +3472,10 @@ mod tests {
                     ),
                 ],
             );
-            let resp = complete(exec.ctx(), &alice(), &alice(), TEST_VERB, req(one_message())).expect("completes");
+            let (result, line) =
+                capture_audit_line(|| complete(exec.ctx(), &alice(), &alice(), TEST_VERB, req(one_message())));
+            let resp = result.expect("completes");
+            assert!(line.contains(" meter_tier=2 input_tokens=100 output_tokens=40 cache_read_tokens=10 usd_micros=910 estimate=false ts="), "{line}");
             let expected = budget::tier2_usd_micros(100, 40, 10, 3_000_000, 15_000_000, 1_000_000);
             assert_eq!(resp.usage.meter_tier, 2);
             assert_eq!(resp.usage.estimated_usd_micros, Some(expected as u64));
@@ -3444,7 +3535,15 @@ mod tests {
                     ),
                 ],
             );
-            let resp = complete(exec.ctx(), &alice(), &alice(), TEST_VERB, req(one_message())).expect("completes");
+            let (result, line) =
+                capture_audit_line(|| complete(exec.ctx(), &alice(), &alice(), TEST_VERB, req(one_message())));
+            let resp = result.expect("completes");
+            assert!(
+                line.contains(
+                    " meter_tier=2 input_tokens=- output_tokens=- cache_read_tokens=- usd_micros=555 estimate=true ts="
+                ),
+                "{line}"
+            );
             assert_eq!(resp.usage.meter_tier, 2);
             assert_eq!(resp.usage.estimated_usd_micros, Some(555));
             let row = budget_row(&exec, 1);
@@ -3457,7 +3556,15 @@ mod tests {
         fn d6_a_post_send_failure_still_reconciles_at_the_estimate() {
             let listener = Listener::start(status_reply(500, "Internal Server Error", "{}"));
             let exec = executor_with(listener.port(), &[("meterTier", "1"), ("estimateUsdMicrosPerCall", "321")]);
-            let err = complete(exec.ctx(), &alice(), &alice(), TEST_VERB, req(one_message())).expect_err("5xx refuses");
+            let (result, line) =
+                capture_audit_line(|| complete(exec.ctx(), &alice(), &alice(), TEST_VERB, req(one_message())));
+            let err = result.expect_err("5xx refuses");
+            assert!(
+                line.contains(
+                    " meter_tier=1 input_tokens=- output_tokens=- cache_read_tokens=- usd_micros=321 estimate=true ts="
+                ),
+                "{line}"
+            );
             assert_eq!(err.code, LLM_UPSTREAM_ERROR);
             let row = budget_row(&exec, 1);
             assert_eq!(row.str_of("usdMicros"), Some("321"));

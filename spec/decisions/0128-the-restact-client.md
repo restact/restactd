@@ -9,21 +9,19 @@ summary: >-
 ---
 # ADR-0128 — The restact client (restact#486)
 
-Amended by [ADR-0192](0192-restact-grant-contexts.md): D3 gains a third credential source, a grant context whose token the server mints at the exchange. On such a context `RESTACT_TOKEN` is refused, a token stored beside a grant file is refused, and the grant secret is never printed and goes only to its own origin.
-
 Proposed 2026-10-27; accepted 2026-10-27. From the client design of 2026-10-20 and the bridge-plaintext ruling of
 2026-10-27 (restact#640). Driven by restact#486, restact#376 and restact#589. Amends
-[ADR-0122](0122-mcp-bridge-rename.md): the bridge it renamed is now the `restact mcp` subcommand, and the
-`restact-mcp` package and binary are gone. [ADR-0124](0124-restactd-command-line.md) is the server's side of
+[ADR-0122](0122-mcp-bridge-rename.md): the bridge it renamed is the `restact mcp` subcommand, and there is no
+`restact-mcp` package or binary. [ADR-0124](0124-restactd-command-line.md) is the server's side of
 the command line; this record is the client's. No feature token, no discovery change, and nothing here is
 reachable over HTTP: the client only consumes what a server already advertises.
 
 ## Context
 
-Using a REST:ACT server meant `curl` and a set of shell scripts. `curl` expands `{id}` unless told not to
+Using a REST:ACT server with `curl` and shell scripts has traps. `curl` expands `{id}` unless told not to
 (`-g`), puts a bearer on the process list when it is passed with `-H`, follows redirects when asked and
-prints terminal control characters from a hostile body without comment. The scripts hid some of that but
-only for a few verbs, and they were not a tool a user could install.
+prints terminal control characters from a hostile body without comment. Scripts can hide some of that, for a
+few verbs, and are not a tool a user can install.
 
 Separately, the MCP bridge (`mcp/`, package `restact-mcp` since ADR-0122) already held a protocol-generic
 HTTP client: discovery, invocation, deploy, route building, problem parsing. A command line needed the same
@@ -47,7 +45,7 @@ The package is `restact`, at `cli/`, and a workspace member. It holds:
   Its tokio, rmcp and axum stack starts only inside that subcommand. A build without the feature exits 2 from
   `restact mcp`, naming the feature.
 
-The `restact-mcp` package and binary are deleted. What named the bridge, not the binary, stays: the
+There is no `restact-mcp` package or binary. What names the bridge, not a binary, uses that name: the
 `RESTACT_MCP_*` variables, the MCP `serverInfo` name `restact-mcp` and the `restact-mcp:` resource scheme
 (ADR-0122). `restact mcp` takes `--url` and `--context` like any command. When `RESTACT_MCP_HOST_URL` and
 `RESTACT_MCP_HOSTS` are both unset, the bridge's host and bearer come from the selected context. Setting
@@ -76,6 +74,9 @@ both read and on any `RESTACT_MCP_*` name the host reads, except the exact name 
 - A token comes from `RESTACT_TOKEN`, then from the selected context's stored token. There is no
   `--token VALUE` flag, because argv is visible to every local user. `context add --token-stdin` reads
   one line from stdin.
+- A grant context ([ADR-0192](0192-restact-grant-contexts.md)) is a third source: the server mints its token at
+  the exchange. On such a context `RESTACT_TOKEN` is refused, a token stored beside a grant file is refused, and the
+  grant secret is never printed and goes only to its own origin.
 - A token reaches only its own origin. A stored token is sent only to its own context's URL; with
   `--url` or `RESTACT_URL` only `RESTACT_TOKEN` is used. Redirects are never followed (a 3xx is reported with
   its `Location`, exit 1), so a bearer cannot reach a second origin through a redirect.
@@ -109,7 +110,7 @@ Minting a token is a server-side task (`restactd token mint`); the client does n
 | 5 | Transport: connect, TLS, timeout, a response over `--max-bytes`, an unreadable response. A request body over the cap is a usage error, exit 2. |
 | 130 | Interrupted. |
 
-The helper scripts used 0, 1 and 2. The client keeps those meanings and splits 1 so a script can tell
+Codes 0, 1 and 2 have their usual meanings, and 1 is split so a script can tell
 "the server said no" from "the server cannot do this" from "I could not reach it". The server's problem
 document is printed on stderr, or in the `--json` error object.
 
@@ -138,10 +139,9 @@ percent-encoded once.
   publish and version for a library nobody outside the project has asked for. Rejected.
 - **One package from the start**, growing the CLI inside `mcp/`. No extraction work, but the CLI would sit
   beside about 23 thousand lines of bridge code and the directory name would stop matching the package. It
-  was the fallback if two packages proved too many moving parts. Two packages were built first and merged
-  into one at absorption.
+  was the fallback if two packages proved too many moving parts.
 - **Keep the CLI as shell scripts.** The traps (`-g`, argv tokens, terminal output) are the reason for a
-  binary. Rejected; the scripts are deleted.
+  binary. Rejected.
 - **JSON for the config.** Zero new crates, but TOML reads and edits better by hand and matches the Rust
   tooling users already run. Rejected; TOML costs one direct dependency (`toml`, behind the `cli` feature)
   and five transitive crates, none in `restactd`.
@@ -172,8 +172,8 @@ percent-encoded once.
 
 - Users get one command that works against any compliant server, and the quickstart no longer needs
   `curl -g`.
-- The bridge has one name in every place a user sees it, and one fewer binary to ship. Plugin hosts that ran
-  `restact-mcp` run `restact mcp`; the bootstrap script fetches a `restact` release asset.
+- The bridge has one name in every place a user sees it, and one fewer binary to ship. Plugin hosts run
+  `restact mcp`; the bootstrap script fetches a `restact` release asset.
 - The `restact` library is an internal API. It is not promised to third parties.
 - The `mcp` feature drags rmcp, axum and tokio's multi-thread runtime into a default build of the CLI.
   `--no-default-features --features cli` builds the binary without them; it still links tokio, with a
@@ -194,19 +194,16 @@ percent-encoded once.
   - `restact mcp` is a command in the table, with the context rules of D1.
   - The config-file trust check (D3) is not in the design.
   - Every other §3.1 row agrees with `--help`, `--lib` included.
-  - The retired plugin scripts did two things the CLI does not: `discover.sh` printed `consistency`,
-    `accessorDispatch`, `lifecycleHooks`, each verb's binding and a feature count, and sorted the features
-    one per line, and `deploy-verb.sh`
-    took `--lang` and accepted `.mjs`. `deploy` takes `.wasm`, `.js` and `.py` only; any other extension is
+  - `discover` does not print `consistency`, `accessorDispatch`, `lifecycleHooks`, each verb's binding or a
+    feature count, and `deploy` takes no `--lang`: it takes `.wasm`, `.js` and `.py` only; any other extension is
     exit 2.
 
 ## Channel reach
 
 - **HTTP API:** unchanged. The client is a consumer; it adds no endpoint and no discovery field.
-- **Bridge:** `restact mcp` replaces `restact-mcp`. Tool names, tool behavior and the MCP protocol surface
-  are unchanged; the host and bearer defaults can now come from a context.
+- **Bridge:** `restact mcp`. Its host and bearer defaults can come from a context.
 - **plugins/ skills:** the client plugin's skills teach `restact` for deploy, call, discover and data
-  access, and the helper scripts are removed. The `.mcp.json` entry runs the `restact` bootstrap with the
+  access, with no helper scripts. The `.mcp.json` entry runs the `restact` bootstrap with the
   `mcp` argument.
 - **Docs:** [`docs/cli.md`](../../docs/cli.md) is the reference; the quickstart and README use `restact`
   and keep `curl` where the raw protocol is the point.

@@ -37,9 +37,9 @@
 //! declared-production module at print-bearing code the walker never
 //! visits under `host/src` in path order, or vice versa smuggle a
 //! `#[cfg(test)]` file's on-disk name past the by-name conventions this
-//! file no longer relies on). None of these has ever been seen in this
-//! crate; they are named here, per the review m-3 item 5, so a future
-//! author who reaches for one knows the pin will not catch it.
+//! file no longer relies on). In this crate `#[path]` appears only inside
+//! test modules, and none of the others is used; they are named here so a
+//! future author who reaches for one knows the pin will not catch it.
 //!
 //! Two spellings are LOUD false REDs, not silent slips, and so are safe
 //! (n-9): `#[cfg(all(test))] mod …` (the attribute-equality check in

@@ -241,9 +241,9 @@ Rules that make a reconcile safe:
   operator reset holds the lock across the registry clear and the store wipe, so no reconcile
   interleaves between them, and the clear records no tombstones. *Amended 2026-11-07 (restact#1177,
   approved by Nathan):* a management write inside its cluster-locked section refreshes its own held
-  key with a local write that takes no reconcile mutex (ADR-0108 D11, amended), so "no reconcile
-  interleaves" has one PostgreSQL exception: such a write can land between the reset's registry clear
-  and its store wipe. The next resync heals that window.
+  key with a local write that takes no reconcile mutex (ADR-0108 D11, amended). The reset waits
+  for every such write on its node before it clears the registry, so none lands between the clear and
+  the store wipe.
 - A verb that is in the store is never dropped: each drop candidate is re-checked against the
   store with an indexed single-row read. Native defaults are never candidates.
 - A record that stays unindexable is logged once, not at every tick.

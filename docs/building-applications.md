@@ -267,7 +267,7 @@ builder = builder.register_route(
 
 The handler is a synchronous `Fn(RouteContext) -> Result<RouteResponse, RouteError>` run on the
 blocking pool (so it may `block_on` outbound I/O without starving the reactor); an `Err(RouteError)`
-maps to an `application/problem+json` response with the status you chose and the code `route-error`, so `?` works for failures. A body over the host's size limit never reaches the handler: it is answered `413` `payload-too-large`.
+maps to an `application/problem+json` response with the status you chose and the code `route-error`, so `?` works for failures. To send a code a client can act on, name a [registered one](reference/errors.md): `RouteError::new(404, "no such account").with_code("not-found")`. Use the status that code normally has. A name that is not registered is sent as `route-error`, and so are `application-error`, `cancelled` and `request-in-flight`, which only the host can state. The server logs a warning that names the route and the replaced code. A body over the host's size limit never reaches the handler: it is answered `413` `payload-too-large`.
 [`RouteContext`](../host/src/custom_routes.rs) gives it the method, path, raw query, headers (lowercased;
 `rc.header("user-agent")`), body bytes, the host-verified caller (`rc.caller()`), and a
 `RouteExecutor` (`rc.exec`), a narrowed
@@ -334,7 +334,7 @@ fn club_evening(call: &mut PrepareCall<'_>) -> Result<Option<Preparation>, ReadR
 }
 
 fn main() -> std::process::ExitCode {
-    let skipped = [Skip::Actions, Skip::Responses, Skip::Listings, Skip::Events];
+    let skipped = [Skip::Actions, Skip::Responses, Skip::Events];
     let builder = HostBuilder::new()
         .register_site_check(Scope::under("club"), "banned-words-v1", Hook::new(no_banned_words).skip(skipped))
         .register_site_prepare("club/rules:plan", "club-evening-v1", club_evening);
@@ -345,36 +345,43 @@ fn main() -> std::process::ExitCode {
 }
 ```
 
-The check reads every function result, error and plainly read object under `club`. The preparation reads the club's games with
+The check reads every function result, error, plainly read object and listed value under `club`. The preparation reads the club's games with
 the caller's own permissions, gives them to `club/rules:plan` as its input and accepts only an answer that picks from them. What a caller sends as input is
 ignored, so tell the people who call the function.
 
 ### What is checked, and what you must skip
 
-A check sees three kinds of result: the answers of functions, the errors a verb raises or passes on, and stored objects. A
+A check sees four kinds of result: the answers of functions, the errors a verb raises or passes on, stored objects, and the
+values a listing shows. A
 write refused by a declared property's `acl` or `final` ends the call, so the check sees that error even when the verb caught
 it. Answers and errors are checked for a direct call, a composed call, an MCP tool call and an asynchronous operation. A stored
 object, JSON or binary, is checked on a plain read (`GET`, `HEAD` or the MCP `get_object` tool) under the route `<path>:get`.
-A refused read is never answered `304` or `412`. It does not yet see the other kinds. The host refuses to start unless the check
-names each of them that its scope can reach:
+A refused read is never answered `304` or `412`.
+
+`GET /act` with a `filter` or a `readMask`, and the MCP `list_objects` tool with either, judge each covered object's members,
+as a plain read would send them, under the route `<path>:get`. An object that is refused, that a check fails on, or that is
+too large for a read is listed without values, or left out of a filtered page. A listing with neither is not judged. A binary
+object is judged by its listed members, not its bytes.
+
+A check does not yet see the other kinds. The host refuses to start unless the check names each of them that its scope can
+reach:
 
 | Scope | Name in `Hook::skip` |
 |---|---|
 | Any | `Skip::Actions`, and `Skip::Responses` when HTTP verbs are on |
-| `Scope::under`, or a `Scope::route` ending in `:get` | also `Skip::Listings` |
 | `Scope::under`, when eventing is on | also `Skip::Events` |
 
 A skipped kind is unchecked. Anyone who can deploy at, below or above the scope chooses the kind of verb, since a definition
 above also answers at the addresses below it. They can deploy an action or an HTTP verb and return anything. A skip stays in
-force when a later version can check that kind, so go through your skips after each upgrade. Listings and events are not
-checked, so they can carry an object that a plain read would refuse. `Skip::Errors` and `Skip::Objects` also leave errors and
-stored objects out, if you choose to. Metadata, discovery, verb source and your own custom routes are outside site checks. The
+force when a later version can check that kind, so go through your skips after each upgrade. Events are not checked, so they
+can carry an object that a plain read would refuse. `Skip::Errors`, `Skip::Objects` and `Skip::Listings` also leave errors,
+stored objects and listed values out, if you choose to. Metadata, discovery, verb source and your own custom routes are outside site checks. The
 same code called at an address outside the scope is not checked, and a verb outside the scope can read an object under it and
 return the content. Use `Scope::under("/")` for a rule that must hold everywhere.
 
 The host does not yet run checks in worker processes: with any registration it refuses to start under
 `RESTACT_ISOLATION=process`. It also refuses to start on a scope that is not one concrete address (a pattern, a percent
-escape, an empty segment), a second preparation on one route, a preparation on `:get`, or more than 256 registrations.
+escape, an empty segment), a second preparation on one route, or more than 256 registrations.
 
 The second argument of both methods is the revision, 1 to 128 visible ASCII characters. It names this version of the rule and
 appears in the log. Change it whenever the rule or its settings change.
@@ -415,6 +422,9 @@ A preparation covers only an uploaded function that is not an HTTP verb, runs as
 route is refused before it runs. No other parameter is allowed because callers receive the type and the predicate never
 sees it.
 
+A preparation may cover `:get`. Storage runs no predicate, so a plain read of stored data there is `422` `result-refused`,
+and a listing withholds the object's values.
+
 `PrepareCall::read` reads one member of one stored object, once, with the caller's own permissions, and only if the
 subject you name owns the object. It never returns an inherited, default or shared value, or anything on the secrets
 mount, and its path has no leading slash. A read that fails refuses the call whatever the hook does next, and the error
@@ -429,8 +439,18 @@ from the original caller's data, also when that verb runs as its owner, so its a
 
 Hooks are ordinary blocking functions on the call's own thread. Their time counts against the call: it ends at the earliest wall
 of the verb and of the verbs that called it (`deadline()`), and a verdict given later is dropped. The checks of a stored read
-have 2,000 ms in all, and never more than the request has left. Nothing can interrupt a hook, so bound its work. A hook must not
-call this server. Its time is charged to no quota, and it holds the call's or the read's execution slot while it runs.
+have 2,000 ms in all, and never more than the request has left.
+
+One listing page also has 2,000 ms of check time in all, within what the request has left, counted from its first judged
+object. When it runs out, the page ends early with a `nextPageToken`, and the next object starts the next page. Only the first
+judged object of a page can be withheld as late. Nothing can interrupt a hook, so bound its work. A hook must not
+call this server. Its time is charged to no quota, and it holds the call's or the read's slot while it runs.
+
+`HostBuilder::site_check_time_ms` gives checks that need more time an extra 0 (the default) to 30,000 ms; a larger value
+stops the host at startup. A stored read then has 2,000 ms plus the extra, and so does a listing page, once for the page.
+The checks of a call may run that long past the verb's wall limit, but never past the wall of a verb that called it or the
+end of the request. The verb's own code and a preparation get no more time. A call waiting on a check keeps its wasm
+permit and its slot that much longer. A listing also holds its blocking-read permit while its checks run.
 
 A hook returns `bool`, or `Result<bool, E>` when it can fail; a preparation returns `Option<Preparation>`, or a `Result` of one.
 An error or a panic is logged, and the caller gets a fixed `500`. A refusal is logged only at `debug` (add
@@ -448,8 +468,9 @@ that a preparation cannot cover, is not logged.
 | `413` `payload-too-large` | The prepared input is over the request body limit |
 
 Every answer to a call of a covered verb, or to a request for a covered object, has `Cache-Control: private, no-cache` unless
-it is already `private` or `no-store`, skipped kinds included. Verb properties such as `:pick/meta`, the listing `GET /act` and
-a refusal sent before the request is dispatched are not marked. A binary value is `private, no-cache` wherever a rule covers
+it is already `private` or `no-store`, skipped kinds included. So does a `GET /act` with a `filter` or a `readMask` under a
+prefix that a rule reaches. Verb properties such as `:pick/meta`, a listing without either and a refusal sent before the
+request is dispatched are not marked. A binary value is `private, no-cache` wherever a rule covers
 `<path>:get`, also when every check there skips objects. A response carries no `Restact-Read-Set`
 after a preparation replaced the input. While any rule is registered, only the host can raise `result-refused`: a verb that
 raises it gets `invalid-input`. A parent verb can catch a refusal and decide for itself. A stored operation result or an

@@ -5,8 +5,6 @@ summary: >-
 ---
 # ADR-0095 — Typed connectors: `rest-act:plugin/egress` re-dispositioned as a framework, `rest-act:plugin/llm` as its first interface, and the budget spend plane (feature `llm-connector`)
 
-Amended by [ADR-0180](0180-workers-hold-no-compile-cache-key.md) (2026-11-18): D7's worker channel is a framed exchange with no query kind for a call, not one request and one reply.
-
 - Builds on: [ADR-0094](0094-mediated-outbound-call.md) (the connector record, the SSRF/affinity/bounds rules, and the host-side credential splice are defined there and reused here unchanged)
 - Env flags: none new. The `llm` interface needs a mediated credential, so it is in service only on a host where `RESTACT_EGRESS_ALLOW` and the [ADR-0087] mount are both configured, but it is advertised on its own terms (D8), never as a consequence of another token.
 - Feature token: `llm-connector` (Specification Required registry addition)
@@ -92,10 +90,9 @@ enum description for `outbound` still reads "allow-listed outbound HTTP only"; a
 "mediated, typed, allow-listed outbound through connector objects only" (the value's name stays, per
 the registry's permanence rule) is part of the pending schema change.
 
-**Amendment (Chris, 2026-11-10): D1 is the chosen shape.** Typed interfaces per kind of outside thing,
-`webhook.post` first, are the way a verb reaches an outside service. The general `outbound` interface
-that the open ADR-0104 proposal describes is not the chosen shape. The rule that verbs have no raw HTTP
-holds at release; the `webhook` interface is implemented after the release, behind its own feature token.
+**D1 is the chosen shape.** Typed interfaces per kind of outside thing, `webhook.post` first, are the way a
+verb reaches an outside service. A general `outbound` interface is not the chosen shape. Verbs have no raw HTTP. The
+`webhook` interface is not implemented; it takes its own feature token.
 
 ### D2 — The connector record, extended
 
@@ -455,16 +452,16 @@ plus the creation or update of one `<b>/ledger/<seq>` row. A `412` re-reads and 
    It is bounded by construction: the fold horizon caps how late a correction can arrive, so the
    drift is at most one rollover's worth between two adjacent periods' reported figures.
 8. The **billed principal is the real caller** (D6.5): under `runs_as=owner` ([ADR-0044] rule 4) the
-   connector `read` is evaluated for the switched frame, but `principal` on the row and the
-   sub-ceiling consulted are the real caller's, exactly as quota already works. Because the
+   connector `read` is evaluated for the switched frame, but the billed principal is the real caller,
+   exactly as quota already works. The per-caller keys in the budget object (`principal` on a row, the
+   sub-ceiling consulted) are the subject the budget's owner reads, pairwise by default
+   ([ADR-0174](0174-llm-budget-keys-follow-the-owners-subject.md)). Because the
    use-grant is evaluated for the switched frame, an elevated verb that imports `llm` spends the
    *owner's* connector on behalf of **every principal its own `execute` list admits**: that list,
    not the connector's `read` list, is the effective spend policy for calls through it (amendment item 4). An
    embedder deploys such verbs with an `execute` narrowed to exactly the principals it means to hand
    the credential to, and re-reads the list before adding an `llm` import to an existing elevated
    verb. Host behavior is the [ADR-0044] idiom working as designed.
-
-   *Amended by ADR-0174: the per-caller keys in the budget object are the subject the budget's owner reads, not the real caller's label.*
 
 #### Rollover (amendment item 3)
 
@@ -510,7 +507,7 @@ restated from the verb tier's side: **an isolation worker never resolves a secre
 default in-process executor the verb's frame already runs in the server process, and the host
 performs the typed call there. Under `RESTACT_ISOLATION=process` ([ADR-0019]) the frame runs in a
 worker, and the host **refuses** `llm.complete` in that worker with a named, structured error,
-`typed-call-unavailable-under-isolation` (503-class; `invocation-error`, never a trap), before any
+`typed-call-unavailable-under-isolation` (501; `invocation-error`, never a trap), before any
 policy read, budget reserve or I/O. The worker never opens a secrets backend, never reads the
 allowlist, and never holds a spliced value; [ADR-0087] D3's fatal boot interlocks stay in
 `serve()`, server process only.
@@ -544,7 +541,7 @@ its descriptor (see D1 for the pending schema description change).
 `budget-exhausted` (429; transient, back off; never retried by the host; names whether the root or
 the subject ceiling bound), `llm-model-not-allowed` (403), `llm-provider-unsupported` (422),
 `llm-request-too-large` (413), `llm-calls-exceeded` (429, the per-tree cap),
-`typed-call-unavailable-under-isolation` (503), `llm-upstream-error` (502, bounded scrubbed
+`typed-call-unavailable-under-isolation` (501), `llm-upstream-error` (502, bounded scrubbed
 excerpt), `forbidden-side-effect` (403, the existing code). Every refusal is a structured
 `invocation-error`, never a trap.
 
@@ -553,31 +550,31 @@ tier, token counts, the reconciled usd figure and its estimate flag. Never the p
 completion: the audit plane records that a call happened and what it cost, not what was said; the
 ledger row is the durable accounting record and likewise carries no content.
 
-**Amendment (Chris, 2026-11-03): script verbs on a host without `llm-connector`.**
+**Script verbs on a host without `llm-connector`.**
 A source-language verb deployed by `POST /v1/modules` while the host does not offer `llm-connector` is
 not granted `llm`. This is the script counterpart of the upload gate, since the shared runner gives no
 per-verb import signal. Its descriptor therefore lists no `llm` and reports `networkAccess: "none"`, and
 its `llm.complete` is refused `forbidden` (not granted) rather than `unsupported-feature`. A
-connector configured later grants `llm` only to a verb deployed again with `POST /v1/modules` (without
-`llm=deny`), never silently; code and policy writes keep the stored grant. A wasm verb deployed with `llm`
-keeps reporting it after a restart without the connector, and so does a script verb deployed while the
-connector was present; both are refused at call time.
+connector configured later grants `llm` only to a verb deployed again with `POST /v1/modules` and
+`llm=allow`, never silently; code and policy writes keep the stored grant. `llm=allow` on a host without
+`llm-connector` is refused `400` and nothing is deployed
+([ADR-0205](0205-event-llm-webhook-need-an-explicit-allow.md)). A wasm verb deployed with `llm` keeps
+reporting it after a restart without the connector, and so does a script verb deployed while the connector
+was present; both are refused at call time.
 
-**Amendment (2026-11-09, [ADR-0150](0150-host-error-codes-registered-or-mapped.md)): the budget plane's faults.**
+**The budget plane's faults** ([ADR-0150](0150-host-error-codes-registered-or-mapped.md)).
 A budget-plane fault answers `internal` (500), or `unavailable` (503) when the store failed or the ledger is
-contended, in place of `budget-internal-error`. An `llm.complete` that runs after egress was switched off answers
-`501 unsupported-feature`, in place of `mediated-egress-unavailable`. `typed-call-unavailable-under-isolation`
-answers `501`.
+contended. An `llm.complete` that runs after egress was switched off answers `501 unsupported-feature`.
 
-**Amendment (2026-12-04): a record holds the declared grants.**
+**A record holds the declared grants.**
 A deployment record stores what the deployment declared, and the effective grant is that AND the code's imports (and, for `llm`, a kind other than `function`), so a code-only write or a rollback can raise an effective grant up to the declaration, including a wasm verb's `llm`, and a verify-gated verb whose new code adds an `llm` import is refused `400`.
 
-**Amendment (2026-12-20): `completion` reports dropped content.**
-The `completion` record gains `dropped-content: bool` after `text` (restact/restact#298, Connectors
+**`completion` reports dropped content.**
+The `completion` record has `dropped-content: bool` after `text` (restact/restact#298, Connectors
 draft §Model Completion). The host sets it when it left content of the provider's response out of
 `text`: a non-text block, a text block whose text is not a string, or a `content` member that is not a
-list. It is not a refusal; `stop-reason` normalization and metering are unchanged and no feature token
-is added. A breaking WIT edit before the freeze: compiled verbs that import `llm` are rebuilt. D3's
+list. It is not a refusal; it does not affect `stop-reason` normalization or metering, and it has no feature
+token. D3's
 runner bindings carry `droppedContent` (JavaScript) and `dropped_content` (Python).
 
 ## What is NOT asked

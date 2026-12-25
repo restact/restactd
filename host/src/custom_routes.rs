@@ -309,6 +309,9 @@ impl RouteResponse {
     }
 }
 
+/// The code of a custom route's error that names none the host can send.
+const ROUTE_ERROR_CODE: &str = "route-error";
+
 /// A handler error → an RFC 9457 problem response (ADR-0052 Phase 2). Lets a handler use
 /// `?` for failures (a bad signature, a missing resource) and get a uniform
 /// `application/problem+json` body instead of hand-building each error response.
@@ -318,12 +321,42 @@ pub struct RouteError {
     pub status: u16,
     /// The human-readable problem detail.
     pub detail: String,
+    /// The `restact_code` to answer with. `None`, or a name the host does not send for a
+    /// route (see [`RouteError::with_code`]), answers `route-error`.
+    pub restact_code: Option<String>,
 }
 
 impl RouteError {
-    /// A refusal with `status` and `detail`.
+    /// A refusal with `status` and `detail`, and the code `route-error`.
     pub fn new(status: u16, detail: impl Into<String>) -> Self {
-        Self { status, detail: detail.into() }
+        Self { status, detail: detail.into(), restact_code: None }
+    }
+
+    /// Answer with a registered `restact_code`, such as `not-found`, that a client can act on (builder style). The
+    /// status stays the one given to [`RouteError::new`]; use the one the code normally has. A name that is not
+    /// registered answers `route-error`, and so do `application-error`, `cancelled` and `request-in-flight`, which only
+    /// the host can state; the log then has a warning that names the route.
+    pub fn with_code(mut self, restact_code: impl Into<String>) -> Self {
+        self.restact_code = Some(restact_code.into());
+        self
+    }
+
+    /// The code the host sends for the route registered as `route`. A name no registry holds tells a client nothing it
+    /// can act on, so it is not sent; the log says so, since the mistake is the embedder's to fix.
+    fn code(&self, route: &str) -> &'static str {
+        let named = self.restact_code.as_deref().unwrap_or(ROUTE_ERROR_CODE);
+        if let Some(code) = http_util::route_code(named) {
+            return code;
+        }
+        if named != ROUTE_ERROR_CODE {
+            let (route, named) = (crate::failure::log_safe(route), crate::failure::log_safe(named));
+            tracing::warn!(
+                target: telemetry::facade::TARGET_INVOKE,
+                "warning: custom route {route} named a code the host does not send for a route, replaced by \
+                 {ROUTE_ERROR_CODE}: {named}"
+            );
+        }
+        ROUTE_ERROR_CODE
     }
 }
 
@@ -344,16 +377,16 @@ pub(crate) struct RouteSpec {
 /// Build an axum [`MethodRouter`] that adapts a [`RouteHandler`] (ADR-0052 Phase 2): it
 /// reads the request into a [`RouteContext`], runs the (synchronous, possibly blocking)
 /// handler on the blocking pool, and maps its [`RouteResponse`] back to an HTTP response.
-pub(crate) fn custom_route_handler(
-    method: Method,
-    handler: RouteHandler,
-) -> axum::routing::MethodRouter<Arc<AppState>> {
+pub(crate) fn custom_route_handler(spec: RouteSpec) -> axum::routing::MethodRouter<Arc<AppState>> {
     use axum::routing::{on, MethodFilter};
+    let RouteSpec { method, path, handler } = spec;
+    // The path as registered, so a log line that names the route holds nothing of the request.
+    let route: Arc<str> = format!("{method} {path}").into();
     // `register_route` only admits methods `MethodFilter` can express; the `GET` fallback
     // is therefore unreachable for registered routes (defensive, not a downgrade path).
     let filter = MethodFilter::try_from(method).unwrap_or(MethodFilter::GET);
     on(filter, move |State(state): State<Arc<AppState>>, req: axum::extract::Request| {
-        let handler = handler.clone();
+        let (handler, route) = (handler.clone(), route.clone());
         async move {
             let (parts, body) = req.into_parts();
             // A sub-token has no authority on any custom route (refused below,
@@ -441,7 +474,8 @@ pub(crate) fn custom_route_handler(
                 Ok(Ok(resp)) => resp,
                 Ok(Err(e)) => {
                     let status = StatusCode::from_u16(e.status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
-                    return crate::http_util::problem(status, "route-error", e.detail, "");
+                    let code = e.code(&route);
+                    return crate::http_util::problem(status, code, e.detail, "");
                 }
                 Err(_) => RouteResponse::status(500, "route handler panicked"),
             };

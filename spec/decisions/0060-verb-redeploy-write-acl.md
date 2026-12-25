@@ -8,30 +8,26 @@ summary: >-
 ---
 # ADR-0060 — Verb replacement honors the verb's `write` ACL; policy and deletion are `manage`
 
-Amended by [ADR-0196](0196-lent-authority-runs-only-owner-written-code.md): a write grantee's replacement does not run under lent authority until the owner writes the code.
-
-Amended by [ADR-0155](0155-verb-management-writes-serialized-across-postgres-nodes.md): across PostgreSQL nodes the replacement race grants privilege, so management writes are serialized cluster-wide (the "no new locking" consequence no longer holds there).
-
 ## Context
 
-On an auth-configured host, `POST /v1/modules` once performed no authorization check against an
-existing registration: user bob could redeploy user alice's verb (policy `read/execute/write:
+Without an authorization check in `POST /v1/modules` against an existing registration, on an
+auth-configured host user bob could redeploy user alice's verb (policy `read/execute/write:
 owner`), replace its code, and become its owner with his own default policy, after which every
-management write was his by right. That is a full verb hijack, and subsequent callers run the
+management write would be his by right. That is a full verb hijack, and subsequent callers run the
 attacker's code with their own authority (run-as-caller).
 
 The rest of the management plane already treats a verb's facets as ACL-protected data (ADR-0006,
 ADR-0007, ADR-0017): `PUT :verb/code`, `DELETE :verb/code`, `PUT :verb/policy` and `PUT
 :verb/props` are gated on the verb's policy. `POST /v1/modules` on an existing route is the same
-operation as `PUT :verb/code` through a different interface, and it was the only one with no
-gate. Two adjacent weaknesses came from the same audit:
+operation as `PUT :verb/code` through a different interface, so it needs the same gate. Two
+adjacent weaknesses:
 
-1. `PUT :verb/policy` honored `write`, so a `write`-grantee could rewrite `write` to exclude the
-   owner or take over the policy. This also diverged from
+1. If `PUT :verb/policy` honored `write`, a `write`-grantee could rewrite `write` to exclude the
+   owner or take over the policy. This would also diverge from
    [`spec/registries/verb-property-names.md`](https://github.com/restact/restact/blob/main/registries/verb-property-names.md), which lists
    the `policy` property's governing actions as `read`, `manage`, and from the draft's
    §Authorization, which defines `manage` as "changing policy/ownership".
-2. `DELETE :verb/code` honored `write`, so a `write`-grantee could delete the verb and re-`POST`
+2. If `DELETE :verb/code` honored `write`, a `write`-grantee could delete the verb and re-`POST`
    it as a fresh route, becoming the owner (delete-then-recreate seizure).
 
 The design principle: **verb code is ACL-protected data.** Replacing an existing verb must satisfy
@@ -55,16 +51,9 @@ is `401 unauthorized` for an anonymous caller and `403 forbidden` otherwise; no 
   `notes:homeView` exists creates a new, more specific registration; the ancestor's verb is
   untouched. Gating new keys on the ancestor's `write` is rejected (below); ADR-0079 reaffirms
   that.
-- **Native defaults count as registrations.** If the exact key holds only a native default
-  (ADR-0052), the upload (which shadows it for every caller) must satisfy the **native
-  registration's** `write` policy. Stock natives are registered with
-  `Policy::default_for("anonymous")`, so on an anonymous-open host shadowing stays free, while on
-  an auth host stock natives are unshadowable. An embedder that wants shadowable natives registers
-  them with an open `write`. This narrows ADR-0052's shadowing on auth hosts only, because a
-  shadowed route would run attacker code with each victim's authority.
-  Superseded for native keys 2026-12-08 (ADR-0052 sub-decision 2, amended): a write at a native's
-  exact key is refused whatever its `write` policy, so this path now applies to uploaded
-  registrations only; a native is overridden at a more specific route, and only when registered
+- **Native keys are closed.** A write at a native's exact key is refused whatever its `write`
+  policy (ADR-0052 sub-decision 2), because a shadowed route would run attacker code with each
+  victim's authority. A native is overridden at a more specific route, and only when registered
   with `Shadow::Allow`.
 
 ### D2 — Authorized non-owner replacement preserves the registration's authorization facets
@@ -73,7 +62,11 @@ When the caller satisfies `write` but is **not** the owner:
 
 - The existing policy (`read`, `execute`, `write`) and the owner are **preserved verbatim**: a
   redeploy grant is a code grant, never an ownership transfer or a policy reset. Code-contract
-  fields (kind, limits, `calls`, capability grants, `produces`, `lang`) come from the new upload.
+  fields (kind, limits, `calls`, `produces`, `lang`) come from the new upload, and so does each capability grant
+  whose flag the upload states; an omitted flag keeps the stored grant
+  ([ADR-0205](0205-event-llm-webhook-need-an-explicit-allow.md)).
+  The grantee's code does not run under lent authority until the owner writes the code
+  ([ADR-0196](0196-lent-authority-runs-only-owner-written-code.md)).
   A non-owner replacement may also set `description` (ADR-0102), and the owner-only set includes
   the `invoker` facet (ADR-0084).
 - The `exec` upload parameter is **refused** with `400 invalid-input`; policy changes go through
@@ -86,10 +79,10 @@ When the caller satisfies `write` but is **not** the owner:
 
 When the caller **is** the owner (which includes every anonymous caller replacing an
 anonymous-owned verb on a no-auth host), `runs_as` is honored and the registration's policy is
-**kept**: an `exec` parameter overrides only `execute` (changed by ADR-0108 D3, feature
+**kept**: an `exec` parameter overrides only `execute` (ADR-0108 D3, feature
 `verb-private-default`, advertised unconditionally, so an owner re-upload never silently reopens
 or resets a verb's policy). Ownership is fixed and cannot be reassigned through the policy body
-(changed by ADR-0111).
+(ADR-0111).
 
 ### D3 — `PUT :verb/policy` and `DELETE :verb/code` are `manage`: owner-only
 
@@ -140,11 +133,12 @@ verb profile has no stored `manage` field).
   not restate it. Conformance runs single-principal, so the replacement rule has no conformance
   item until the runner gains a two-credential mode. Black-box coverage is the "Redeploy honors
   the write ACL" section of `scripts/auth-test.sh`.
-- Check and insert are not under one registry lock; two racing authorized redeploys keep
-  last-writer-wins. No privilege is gained by the race, so no new locking.
+- Two racing authorized redeploys keep last-writer-wins. Across PostgreSQL nodes that race could
+  grant privilege, so management writes are serialized cluster-wide
+  ([ADR-0155](0155-verb-management-writes-serialized-across-postgres-nodes.md)).
 - No-auth hosts are bit-identical (anonymous matches `owner`). On auth hosts, bootstrapped
-  anonymous-owned verbs and stock natives become user-immutable until an operator or embedder opens
-  their policies (fail-closed; operators manage bootstrap content by restart or admin-reset).
+  anonymous-owned verbs become user-immutable until an operator opens their policies, and stock
+  native keys refuse every write (fail-closed; operators manage bootstrap content by restart or admin-reset).
 - A `write`-grantee can still rewrite declared-property ACLs via `PUT :verb/props`.
 - Fresh-key shadowing of an inherited verb under implicit binding is dispositioned by ADR-0079,
   not by a fresh-key branch here.

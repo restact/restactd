@@ -442,6 +442,25 @@ async fn http_server_span_is_router_wide_for_an_operation_item_route() {
     );
 }
 
+/// An id that starts with `:` names a verb, so the span carries the dispatcher's route; any other id keeps the item's.
+async fn http_server_span_names_the_dispatcher_for_a_verb_alias_at_an_item_route() {
+    let (layer, _guard) = install_capture();
+    let st = js_state();
+    for (path, route) in [
+        ("/act/schedules/:spanalias", "/act/{*path}"),
+        ("/act/schedules/%3Aspanalias", "/act/{*path}"),
+        ("/act/schedules/spanalias", "/act/schedules/{id}"),
+    ] {
+        let before = layer.spans_named("http.server").len();
+        let (s, b) = get(&st, path).await;
+        assert_eq!(s, StatusCode::NOT_FOUND, "{path}: {b}");
+        let servers = layer.spans_named("http.server");
+        assert_eq!(servers.len(), before + 1, "one span for {path}");
+        let got = servers[before].fields.get("http.route").map(String::as_str);
+        assert_eq!(got, Some(route), "{path}");
+    }
+}
+
 #[test]
 fn http_server_span_omits_slash_router_cases() {
     crate::tests::test_support::run_isolated_async_cases!(
@@ -451,6 +470,7 @@ fn http_server_span_omits_slash_router_cases() {
         adr0194_embedder_get_slash_records_http_route,
         http_server_span_is_router_wide_for_the_object_collection_route,
         http_server_span_is_router_wide_for_an_operation_item_route,
+        http_server_span_names_the_dispatcher_for_a_verb_alias_at_an_item_route,
     );
 }
 
