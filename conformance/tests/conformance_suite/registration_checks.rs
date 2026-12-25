@@ -1,6 +1,6 @@
 //! Registration checks (events draft, "Registration resources" and "Schedules"): a subscription's strict
 //! create body and immutable item (`REG/SUBSCRIPTION-STRICT`), and a schedule firing's input
-//! (`REG/SCHEDULE-DUE-AT`). Each stub breaks one rule.
+//! (`REG/SCHEDULE-DUE-AT`), and the removal of a schedule after a failed check. Each stub breaks one rule.
 
 use crate::stub::{self, run_conformance, serve, Reply, Req};
 use serde_json::{json, Value};
@@ -348,4 +348,200 @@ fn schedule_due_at_skips_without_what_it_needs() {
         assert_eq!(r.tag(ID), "SKIP", "without {without}: {}", r.dump());
         assert_eq!(schedule.lock().unwrap().created, 0, "without {without}");
     }
+}
+
+// ---- A failed check leaves no schedule ---------------------------------------------------------
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Leaves {
+    WrongOutcome,
+    WrongItem,
+    PutAccepted,
+    BadBodyAccepted,
+    /// A registration the registrant may not make is accepted, before the grant.
+    AcceptsUnreadable,
+    /// The same, after the grant is withdrawn.
+    AcceptsAfterRevoke,
+    WrongFiringPrincipal,
+}
+
+#[derive(Default)]
+struct Registry {
+    created: Vec<String>,
+    live: Vec<String>,
+    /// bob is a reader now, and has been one.
+    granted: (bool, bool),
+}
+
+impl Registry {
+    fn create(&mut self) -> Reply {
+        let id = format!("s{}", self.created.len() + 1);
+        self.created.push(id.clone());
+        self.live.push(id.clone());
+        Reply::json(201, json!({"id": id}))
+    }
+}
+
+/// The delegation routes and the probe verb `AUTHZ/DELEG-ACTOR` drives.
+fn delegation(req: &Req) -> Option<Reply> {
+    let auth = req.header("authorization").unwrap_or_default();
+    Some(match (req.method.as_str(), req.path()) {
+        ("POST", "/act/tokens/grants") => {
+            Reply::json(201, json!({"id": "g1"})).with_header("cache-control", "no-store")
+        }
+        ("POST", "/act/tokens/exchange") => Reply::json(200, json!({"access_token": "dt-tok"})),
+        ("DELETE", "/act/tokens/grants/g1") => Reply::empty(204),
+        ("POST", p) if p.ends_with(":run") => {
+            let (s, a) = match auth {
+                "Bearer alice-tok" => (Some("alice"), None),
+                "Bearer bob-tok" => (Some("bob"), None),
+                "Bearer dt-tok" => (Some("alice"), Some("bob")),
+                _ => (None, None),
+            };
+            Reply::json(200, json!({"s": s, "a": a}))
+        }
+        // The firing names no actor, though the schedule was made under delegation.
+        ("GET", p) if p.starts_with("/act/dgac") => {
+            Reply::json(200, json!({"seen": json!({"s": "alice", "a": null}).to_string()}))
+        }
+        _ => return None,
+    })
+}
+
+fn leaving_server(fault: Leaves) -> (stub::Stub, Arc<Mutex<Registry>>) {
+    let registry: Arc<Mutex<Registry>> = Arc::default();
+    let state = registry.clone();
+    let mut features =
+        vec!["source-languages", "data-plane", "object-data-access", "schedules", "registration-outcomes"];
+    if fault == Leaves::WrongFiringPrincipal {
+        features.extend(["delegated-tokens", "identity-actor", "identity-real"]);
+    }
+    let doc = discovery(&features, "");
+    let srv = serve(move |req: &Req| {
+        if req.path() == "/.well-known/restact" {
+            return Reply::json(200, doc.clone());
+        }
+        if fault == Leaves::WrongFiringPrincipal {
+            if let Some(reply) = delegation(req) {
+                return reply;
+            }
+        }
+        let mut reg = state.lock().unwrap();
+        let item = req.path().strip_prefix("/act/schedules/");
+        match (req.method.as_str(), req.path()) {
+            ("POST", "/act/modules") => Reply::json(201, json!({})),
+            ("PUT", "/act/conf:rdr/policy") => Reply::empty(204),
+            ("POST", "/act/schedules") => {
+                let body: Value = serde_json::from_slice(&req.body).unwrap_or_default();
+                let well_formed = body
+                    .as_object()
+                    .is_some_and(|o| o.len() == 2 && body["target"].is_string() && body["intervalSeconds"].is_u64());
+                let target = body["target"].as_str().unwrap_or_default();
+                if fault == Leaves::BadBodyAccepted && body.get("bogus").is_some() {
+                    return reg.create();
+                }
+                if !well_formed || target == "no:such" || target.ends_with(":ro") {
+                    return problem(400, "invalid-input");
+                }
+                if fault == Leaves::WrongFiringPrincipal && body["intervalSeconds"] == 1 {
+                    let detail = "intervalSeconds=1 is below the server floor 2";
+                    return Reply::json(400, json!({"restact_code": "invalid-input", "detail": detail}));
+                }
+                let (now, ever) = reg.granted;
+                let refused = target == "conf:rdr"
+                    && match fault {
+                        Leaves::AcceptsUnreadable => false,
+                        Leaves::AcceptsAfterRevoke => !ever,
+                        _ => !now,
+                    };
+                if refused {
+                    return problem(403, "forbidden");
+                }
+                reg.create()
+            }
+            ("GET", _) if item.is_some() => match (fault, item) {
+                (Leaves::WrongItem, _) => problem(500, "internal"),
+                (_, Some(id)) if reg.live.iter().any(|l| l == id) => {
+                    Reply::json(200, json!({"id": id, "lastOutcome": "ok"}))
+                }
+                _ => problem(404, "not-found"),
+            },
+            ("PUT" | "PATCH", _) if item.is_some() => match fault {
+                Leaves::PutAccepted => Reply::json(200, json!({})),
+                _ => problem(405, "method-not-allowed").with_header("allow", "GET, HEAD, DELETE, OPTIONS"),
+            },
+            ("DELETE", _) if item.is_some() => {
+                reg.live.retain(|id| Some(id.as_str()) != item);
+                Reply::empty(204)
+            }
+            ("PUT", p) => {
+                if p == "/act/confrdr/ws" {
+                    let now = String::from_utf8_lossy(&req.body).contains("sub:bob");
+                    reg.granted = (now, reg.granted.1 || now);
+                }
+                Reply::empty(201)
+            }
+            _ => problem(404, "not-found"),
+        }
+    });
+    (srv, registry)
+}
+
+/// `id` fails on `fault`, saying `needle`, and every schedule the server made for it is gone.
+#[track_caller]
+fn assert_nothing_left(fault: Leaves, id: &str, needle: &str) {
+    let (srv, registry) = leaving_server(fault);
+    let dir = tempfile::tempdir().unwrap();
+    let demo = stub::dummy_fixture(dir.path(), "demo.wasm");
+    let r = run_conformance(
+        &srv.base,
+        &[
+            ("RESTACT_FIX_DEMO", demo.as_str()),
+            ("RESTACT_CONFORMANCE_NO_SETUP", "1"),
+            ("RESTACT_CONFORMANCE_ONLY", id),
+            ("RESTACT_CONFORMANCE_TOKEN", "alice-tok"),
+            ("RESTACT_TOKEN_ALICE", "alice-tok"),
+            ("RESTACT_TOKEN_BOB", "bob-tok"),
+        ],
+    );
+    assert_eq!(r.tag(id), "FAIL", "{fault:?}: {}", r.dump());
+    assert!(r.detail(id).contains(needle), "{fault:?}: detail lacks {needle:?}: {}", r.dump());
+    let reg = registry.lock().unwrap();
+    assert!(!reg.created.is_empty(), "{fault:?}: the server made no schedule: {}", r.dump());
+    assert!(reg.live.is_empty(), "{fault:?}: left registered {:?} of {:?}", reg.live, reg.created);
+}
+
+#[test]
+fn a_wrong_outcome_leaves_no_schedule() {
+    assert_nothing_left(Leaves::WrongOutcome, "REG/OUTCOMES", "lastOutcome error");
+}
+
+#[test]
+fn a_wrong_item_leaves_no_schedule() {
+    assert_nothing_left(Leaves::WrongItem, "REG/SCHEDULE-CRUD", "status 500");
+}
+
+#[test]
+fn an_accepted_item_put_leaves_no_schedule() {
+    assert_nothing_left(Leaves::PutAccepted, "REG/SCHEDULE-STRICT", "wanted 405");
+}
+
+#[test]
+fn a_bad_body_that_is_accepted_leaves_no_schedule() {
+    assert_nothing_left(Leaves::BadBodyAccepted, "REG/SCHEDULE-STRICT", "wanted 400");
+}
+
+#[test]
+fn an_unreadable_registration_that_is_accepted_leaves_no_schedule() {
+    assert_nothing_left(Leaves::AcceptsUnreadable, "AUTHZ/READERS-REGISTRATION", "wanted 403");
+}
+
+#[test]
+fn a_registration_accepted_after_the_revoke_leaves_no_schedule() {
+    assert_nothing_left(Leaves::AcceptsAfterRevoke, "AUTHZ/READERS-REGISTRATION", "wanted 403");
+}
+
+#[test]
+fn a_firing_with_the_wrong_principal_leaves_no_schedule() {
+    assert_nothing_left(Leaves::WrongFiringPrincipal, "AUTHZ/DELEG-ACTOR", "under delegation");
 }
