@@ -151,7 +151,7 @@ curl -X PUT -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json
   http://localhost:8080/act/ws/1/secrets/key
 ```
 
-The secret reaches `seal` on stdin, so it is in no argument list. Make the discovery check before you send any real secret: a mistyped path can reach someone else's verb. `seal` answers `200` with `{"version":"1"}` and the `PUT` answers `204`. Only a `connectors` list stored on the reference itself counts: the host never takes one from an ancestor object or a declared default, and a read of the reference shows none that it does not store. A reference that stores no list lets no connector use the secret. Reading the secret back returns metadata only:
+The secret reaches `seal` on stdin, so it is in no argument list. Make the discovery check before you send any real secret: on a host without a secrets mount, `seal` can be someone else's verb. `seal` answers `200` with `{"version":"1"}` and the `PUT` answers `204`. Only a `connectors` list stored on the reference itself counts: the host never takes one from an ancestor object or a declared default, and a read of the reference shows none that it does not store. A reference that stores no list lets no connector use the secret. Reading the secret back returns metadata only:
 
 ```sh
 curl -H "Authorization: Bearer $TOKEN" http://localhost:8080/act/ws/1/secrets/key

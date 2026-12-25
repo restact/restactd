@@ -20,11 +20,15 @@ use zeroize::Zeroizing;
 
 /// An invocation tree's in-flight binary bytes for one owner at one path (ADR-0152 D3): `net` is
 /// `through - credit`, `staged` is whether the tree already accounts the path's committed blob
-/// (staging it with the charge credited, or having committed it itself), so the base is 0.
+/// (staging it with the charge credited, or having committed it itself), so the base is 0. Else `row` is what
+/// the tree knows the stored row costs, when it has written or staged there. `above` is what the trees that
+/// fired this one have staged and not stored.
 #[derive(Clone, Copy, Default)]
 pub(crate) struct Inflight {
     pub(crate) net: i128,
     pub(crate) staged: bool,
+    pub(crate) row: Option<u64>,
+    pub(crate) above: i128,
 }
 
 /// The tree's [`Inflight`] for an owner label; a request outside any tree has none.
@@ -1051,6 +1055,7 @@ impl ExecCtx {
             entered,
         )?;
         mark_object(object_path, false);
+        mark_blob(self, object_path, RowCharge::default(), None);
         // The onDelete bus event was already recorded inside the lock (restact#983). The lock is
         // released BEFORE firing the onDelete hook (a hook that writes via `object.set` re-acquires
         // the lock; a non-reentrant std mutex). Then fire it under registrant authority
@@ -1169,7 +1174,8 @@ impl ExecCtx {
     }
 
     /// Every definition the cascade removes must be one the caller may remove directly, which is `manage`
-    /// (ADR-0060 D3). The refusal names a verb only when the caller's discovery would list it.
+    /// (ADR-0060 D3). The refusal names a verb only when the caller's discovery would list it, and never one
+    /// under a reserved name (ADR-0087).
     fn cascade_verb_authority(
         &self,
         object_path: &str,
@@ -1192,7 +1198,14 @@ impl ExecCtx {
         unmanaged.sort_by(|a, b| a.route.cmp(&b.route));
         let advertised = self.advertised.lock_safe().clone();
         let named = unmanaged.iter().find(|r| {
-            crate::discovery::listed_to(&r.requires, &r.policy(), advertised.as_deref(), principal, &readers_resolver)
+            !self.registry.is_reserved(crate::wasm_exec::split_route(&r.route).1)
+                && crate::discovery::listed_to(
+                    &r.requires,
+                    &r.policy(),
+                    advertised.as_deref(),
+                    principal,
+                    &readers_resolver,
+                )
         });
         let verb = match named {
             Some(r) => format!("a verb ('{}')", r.route),
@@ -3282,11 +3295,11 @@ impl ExecCtx {
         let Some(owner) = blob_row_owner(current, principal) else { return Ok(()) };
         let inf = inflight(&owner);
         // A path whose committed blob the tree already accounts (credited, or written by the tree) has base 0 (ADR-0152 D3).
-        let base = if inf.staged { 0 } else { crate::store::row_charge(current) };
-        self.storage_over_cap(path, &owner, base, len, inf.net)
+        let base = if inf.staged { 0 } else { inf.row.unwrap_or_else(|| crate::store::row_charge(current)) };
+        self.storage_over_cap(path, &owner, base, len, inf)
     }
 
-    /// `held(o) + inflight + len - replaced > cap` is a `quota` refusal; free without a cap. `inflight` is the
+    /// `held(o) + net + len - replaced + above > cap` is a `quota` refusal; free without a cap. `net` is the
     /// tree's `through - credit` (negative while it replaces committed bytes).
     fn storage_over_cap(
         &self,
@@ -3294,18 +3307,18 @@ impl ExecCtx {
         owner: &str,
         replaced: u64,
         len: u64,
-        inflight: i128,
+        inflight: Inflight,
     ) -> std::result::Result<(), InvokeError> {
         let Some(cap) = self.store.storage_cap() else { return Ok(()) };
         // A call whose rise is not positive is never refused (ADR-0152 D2/D3): an owner over the cap can
-        // always delete, shrink or rewrite at the same size. Superseded bytes are in `inflight`, so a
+        // always delete, shrink or rewrite at the same size. Superseded bytes are in `net`, so a
         // second rewrite of a staged path is a rise.
-        let rise = inflight + i128::from(len) - i128::from(replaced);
+        let rise = inflight.net + i128::from(len) - i128::from(replaced);
         if rise <= 0 {
             return Ok(());
         }
         let held = self.store.owner_stored_bytes(owner).map_err(|e| store_fault(path, "read", &e))?;
-        if i128::from(held) + rise > i128::from(cap) {
+        if i128::from(held) + rise + inflight.above > i128::from(cap) {
             return Err(InvokeError::Quota(crate::quota::QuotaHit::storage()));
         }
         Ok(())
@@ -3351,6 +3364,7 @@ impl ExecCtx {
         let caller = principal.label().to_string();
         let sha = crate::store::sha256_hex(&bytes);
         let mut created = false;
+        let mut row = RowCharge::default();
         let actor = crate::delegation::request_actor();
         let pin = crate::store::BlobPin::new_tree();
         let answer = || {
@@ -3396,6 +3410,7 @@ impl ExecCtx {
             // lifecycle reaction runs after the lock), stamped into the map written below.
             crate::provenance::stamp(&mut after, principal.subject.as_deref(), actor.as_deref(), created);
             self.store.put_attrs(path, &after).map_err(|e| store_fault(path, "write", &e))?;
+            row = row_cost(&after);
             // Recorded inside the lock so a racing delete's boundary cannot precede it (ADR-0156 D2).
             publish_write_event(self, path, created, principal.subject.as_deref());
             Ok(())
@@ -3409,6 +3424,7 @@ impl ExecCtx {
         }
         written?;
         mark_object(path, true);
+        mark_blob(self, path, row, None);
         // After the lock and pin are released, as for a JSON write (ADR-0157): a hook may re-enter
         // the object's lock.
         fire_write_hook(self, path, created, principal);
@@ -3481,6 +3497,9 @@ impl ExecCtx {
             }
             Ok(())
         })?;
+        if removed {
+            mark_blob(self, path, RowCharge::default(), None);
+        }
         // After the lock is released: a hook may re-enter the object's lock (ADR-0157).
         if remove_bytes_announces(removed) {
             fire_write_hook(self, path, false, principal);

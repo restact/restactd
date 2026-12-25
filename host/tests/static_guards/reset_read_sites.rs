@@ -75,7 +75,7 @@ const REVIEWED: &[Reviewed] = &[
     },
     Reviewed {
         file: "wasm_exec.rs",
-        function: "persist_object_data_tracked",
+        function: "persist_object_data_checked",
         calls: &["effective_object_policy", "resolve_property"],
         why: VERB,
     },
