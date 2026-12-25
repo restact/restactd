@@ -606,39 +606,65 @@ fn properties_take(
 
 /// The most pages one listing is followed for: far past any store a server is tested on, even in small pages.
 const LISTING_PAGE_CAP: usize = 20_000;
+/// The waits one listing is given when the server throttles it, and the longest of them in seconds.
+const LISTING_WAITS: u32 = 10;
+const LISTING_WAIT_CAP: u64 = 5;
 
-/// The entries of the object listing at `uri`, read page by page until `enough` accepts one or the listing ends.
-/// An absence is read to the end, so a listing that does not end is an error.
+/// Reads the object listing at `uri`, handing each page's entries and `nextPageToken` to `visit` until it
+/// answers `true` or the listing ends. An absence is read to the end, so a listing that stops advancing is an error.
 fn read_listing(
     c: &Client,
     uri: &str,
     headers: &[(&str, &str)],
-    enough: impl Fn(&serde_json::Value) -> bool,
-) -> Result<Vec<serde_json::Value>, String> {
+    mut visit: impl FnMut(&[serde_json::Value], Option<&str>) -> Result<bool, String>,
+) -> Result<(), String> {
     let join = if uri.contains('?') { '&' } else { '?' };
     let mut next = uri.to_string();
-    let mut entries = Vec::new();
-    let mut last = serde_json::Value::Null;
-    let mut repeats = 0;
+    let mut seen = HashSet::new();
+    let mut stale = 0;
+    let mut waits = 0;
     for _ in 0..LISTING_PAGE_CAP {
-        let got = c.send("GET", &next, headers, None)?;
+        // A server SHOULD rate limit the listing, so a throttled page is asked for again.
+        let got = loop {
+            let got = c.send("GET", &next, headers, None)?;
+            let after = got.header_values("retry-after").first().map(|v| v.trim().parse::<u64>().unwrap_or(1));
+            if !(got.status == 429 || (got.status == 503 && after.is_some())) {
+                break got;
+            }
+            if waits == LISTING_WAITS {
+                return Err(format!(
+                    "{UNAVAILABLE}GET {uri}: the server throttled the listing past {LISTING_WAITS} waits"
+                ));
+            }
+            waits += 1;
+            std::thread::sleep(Duration::from_secs(after.unwrap_or(1).min(LISTING_WAIT_CAP)));
+        };
         status(&got, 200).map_err(|e| format!("GET {uri}: {e}"))?;
         let page: serde_json::Value = serde_json::from_str(&got.body).map_err(|e| format!("GET {uri}: {e}"))?;
         let rows = page["objects"].as_array().ok_or_else(|| format!("GET {uri}: `objects` must be an array"))?;
-        let done = rows.iter().any(&enough);
-        entries.extend_from_slice(rows);
-        let Some(token) = page["nextPageToken"].as_str().filter(|t| !done && !t.is_empty()) else {
-            return Ok(entries);
+        let token = match &page["nextPageToken"] {
+            serde_json::Value::Null => None,
+            serde_json::Value::String(t) => Some(t.as_str()).filter(|t| !t.is_empty()),
+            _ => return Err(format!("GET {uri}: `nextPageToken` must be a string, null or absent")),
+        };
+        let done = visit(rows, token)?;
+        let Some(token) = token.filter(|_| !done) else {
+            return Ok(());
         };
         next = format!("{uri}{join}pageToken={}", form_enc(token));
-        // A server-side cursor may keep one token while its pages move on, and empty pages may look alike.
-        repeats = if !rows.is_empty() && page == last { repeats + 1 } else { 0 };
-        if repeats == 2 {
-            return Err(format!("GET {uri}: the same page and nextPageToken came three times in a row"));
+        // Judged by the paths, since a token may differ on every answer. An empty page says nothing either way.
+        let mut fresh = false;
+        for row in rows {
+            fresh |= seen.insert(row["path"].to_string());
         }
-        last = page;
+        if !rows.is_empty() {
+            stale = if fresh { 0 } else { stale + 1 };
+        }
+        if stale == 3 {
+            return Err(format!("GET {uri}: three pages in a row brought no object not listed before"));
+        }
     }
-    Err(format!("GET {uri}: the listing did not end within {LISTING_PAGE_CAP} pages"))
+    Err(format!("{UNAVAILABLE}GET {uri}: the listing did not end within {LISTING_PAGE_CAP} pages"))
 }
 
 /// The entry for `path` in the listing at `uri`, or `None` when no page holds it.
@@ -648,14 +674,41 @@ fn listed_object(
     headers: &[(&str, &str)],
     path: &str,
 ) -> Result<Option<serde_json::Value>, String> {
-    let entries = read_listing(c, uri, headers, |o| o["path"] == path)?;
-    Ok(entries.into_iter().find(|o| o["path"] == path))
+    let mut found = None;
+    read_listing(c, uri, headers, |rows, _| {
+        found = rows.iter().find(|o| o["path"] == path).cloned();
+        Ok(found.is_some())
+    })?;
+    Ok(found)
+}
+
+/// As `listed_object`, for a `reader` who may not read `path`: a page token holding it as text reveals it too.
+fn hidden_object(
+    c: &Client,
+    uri: &str,
+    headers: &[(&str, &str)],
+    reader: &str,
+    path: &str,
+) -> Result<Option<serde_json::Value>, String> {
+    let mut found = None;
+    read_listing(c, uri, headers, |rows, token| {
+        if token.is_some_and(|t| t.contains(path)) {
+            return Err(format!("a nextPageToken given to {reader} holds the hidden path {path} as plain text"));
+        }
+        found = rows.iter().find(|o| o["path"] == path).cloned();
+        Ok(found.is_some())
+    })?;
+    Ok(found)
 }
 
 /// The paths of every entry of the listing at `uri`.
 fn listed_paths(c: &Client, uri: &str) -> Result<Vec<String>, String> {
-    let entries = read_listing(c, uri, &[], |_| false)?;
-    Ok(entries.iter().map(|o| o["path"].as_str().unwrap_or_default().to_string()).collect())
+    let mut paths = Vec::new();
+    read_listing(c, uri, &[], |rows, _| {
+        paths.extend(rows.iter().map(|o| o["path"].as_str().unwrap_or_default().to_string()));
+        Ok(false)
+    })?;
+    Ok(paths)
 }
 
 /// Removes a check's fixtures whether it passed or failed; the outcome stands whatever these answer.
@@ -2288,11 +2341,13 @@ fn reserved_segments(c: &Client, data_plane: bool) -> Result<Option<Note>, Strin
 
 /// Registers `target` at the shortest interval the server accepts, so a check can observe a firing;
 /// returns the interval and the `201`.
-fn shortest_schedule(c: &Client, target: &str) -> Result<(u64, Resp), String> {
+fn shortest_schedule(c: &Client, reap: &Reap, target: &str) -> Result<(u64, Resp), String> {
     let json = [("content-type", "application/json")];
     for secs in [1u64, 10] {
         let body = format!(r#"{{"target":"{target}","intervalSeconds":{secs}}}"#);
         let r = c.send("POST", "/act/schedules", &json, Some(body.as_bytes()))?;
+        // Whatever the status: an answer that names an id may have made a schedule.
+        reap.add_own_registration("schedules", &r);
         if r.status == 201 {
             return Ok((secs, r));
         }
@@ -2396,19 +2451,15 @@ fn schedule_due_at(c: &Client, outcomes: bool) -> Result<(), String> {
             obj.set("firing-" + f.dueAt + "-" + f.firedAt, String(i)); return "ok"; }"#,
         ),
     )?)?;
-    let checked = (|| -> Result<(), String> {
-        let (interval, reg) = shortest_schedule(c, &target)?;
+    let checked = reaped(c, |reap| {
+        let (interval, reg) = shortest_schedule(c, reap, &target)?;
         let reg = json_of(&reg);
         let id = reg["id"].as_str().ok_or("registration must return an id")?;
         let item = format!("/act/schedules/{id}");
-        let watched = (|| -> Result<(), String> {
-            let created = reg["createdAt"].as_u64().ok_or("the 201 must carry an integer createdAt")?;
-            let schedule = Watched { id, target: &target, object: &object, item: &item, created, interval };
-            schedule.first_due_at(c, outcomes)
-        })();
-        remove_fixtures(c, &[], &[&item]);
-        watched
-    })();
+        let created = reg["createdAt"].as_u64().ok_or("the 201 must carry an integer createdAt")?;
+        let schedule = Watched { id, target: &target, object: &object, item: &item, created, interval };
+        schedule.first_due_at(c, outcomes)
+    });
     remove_fixtures(c, &[], &[&format!("/act/{target}/code"), &object]);
     checked
 }
@@ -3073,7 +3124,7 @@ fn checks(r: &mut Runner, disc: &Resp) {
         status(&first, 200)?;
         let v: serde_json::Value = serde_json::from_str(&first.body).map_err(|e| e.to_string())?;
         if let Some(tok) = v["nextPageToken"].as_str() {
-            let second = c.send("GET", &format!("/act?pageSize=1&pageToken={tok}"), &[], None)?;
+            let second = c.send("GET", &format!("/act?pageSize=1&pageToken={}", form_enc(tok)), &[], None)?;
             status(&second, 200)?;
         }
         let built = c.send("GET", "/act?pageToken=conf-tok/1", &[], None)?;
@@ -3096,7 +3147,11 @@ fn checks(r: &mut Runner, disc: &Resp) {
         stored(&c.send("PUT", "/act/confq/1", &h, Some(br#"{"group":"g","name":"one"}"#))?)?;
         stored(&c.send("PUT", "/act/confq/2", &h, Some(br#"{"group":"g","name":"two"}"#))?)?;
         stored(&c.send("PUT", "/act/confq/3", &h, Some(br#"{"group":"h","name":"three"}"#))?)?;
-        let rows = read_listing(c, "/act?filter=group=g&readMask=name", &[], |_| false)?;
+        let mut rows = Vec::new();
+        read_listing(c, "/act?filter=group=g&readMask=name", &[], |page, _| {
+            rows.extend(page.iter().filter(|o| o["path"] == "confq/1" || o["path"] == "confq/3").cloned());
+            Ok(false)
+        })?;
         // confq/3 (group=h) must be absent; confq/1 and confq/2 present with a
         // projected `values.name`.
         if rows.iter().any(|o| o["path"] == "confq/3") {
@@ -3282,6 +3337,7 @@ fn checks(r: &mut Runner, disc: &Resp) {
         status(&first, 200)?;
         let v: serde_json::Value = serde_json::from_str(&first.body).map_err(|e| e.to_string())?;
         if let Some(tok) = v["nextPageToken"].as_str() {
+            let tok = form_enc(tok);
             let same = c.send("GET", &format!("/act?prefix=confpfx/a/&pageSize=1&pageToken={tok}"), &[], None)?;
             status(&same, 200)?;
             contains(&same.body, "confpfx/a/2")?;
@@ -6607,8 +6663,7 @@ fn checks(r: &mut Runner, disc: &Resp) {
                 Some(js),
             )?)?;
             reaped(c, |reap| {
-                let (_, reg) = shortest_schedule(c, "confoutc:run")?;
-                reap.add_own_registration("schedules", &reg);
+                let (_, reg) = shortest_schedule(c, reap, "confoutc:run")?;
                 let v: serde_json::Value = serde_json::from_str(&reg.body).map_err(|e| format!("JSON: {e}"))?;
                 if v.get("lastOutcome").is_some() || v.get("lastError").is_some() {
                     return Err("nothing is recorded before the first firing".into());
@@ -10579,7 +10634,7 @@ fn earlier_version(c: &Client, headers: &[(&str, &str)], route: &str) -> Result<
 }
 
 /// Why a rollback of `route_q` cannot be asked of this server, or `None` when it can. `history` says whether
-/// `verb-history` is advertised.
+/// `verb-history` is advertised, which makes serving the history a MUST (objects draft).
 fn rollback_missing(
     c: &Client,
     headers: &[(&str, &str)],
@@ -10589,7 +10644,8 @@ fn rollback_missing(
     if !history {
         return Ok(Some("verb-history is not advertised".into()));
     }
-    match properties_take(c, headers, route_q, &ROLLBACK_PROPERTIES) {
+    verb_history(c, headers, route_q)?;
+    match properties_take(c, headers, route_q, &[("rollback", &["POST"])]) {
         Ok(()) => Ok(None),
         Err(e) => e.strip_prefix(UNAVAILABLE).map(|why| Some(why.to_string())).ok_or(e),
     }
@@ -11653,15 +11709,12 @@ fn authz_checks(r: &mut Runner, alice: &str, bob: &str, has_py: bool, has_js: bo
     // under its owner's authority) is the OWNER's to replace or roll back, for every
     // caller, whatever `$policy` grants. The rule itself is not gated on any delegation
     // token. An ordinary verb under the same grant is the control.
-    // The case drives `PUT :verb/code` (code-management) and rollback (verb-history)
-    // as well as the hook itself, so it needs all three tokens (ADR-0109 conformance row).
+    // The case drives `PUT :verb/code` (code-management) as well as the hook itself; the rollback legs run only
+    // where `verb-history` and the `rollback` property are there.
     // Under a coupled binding mode the object gate refuses bob's PUT :verb/code and redeploy on either verb before the
     // hook rule is reached. Rollback is exempt from that gate, so bob's hook rollback (403) against his control
-    // rollback (204) is what tells the owner-only rule from the gate.
-    if r.features.contains("lifecycle-hooks")
-        && r.features.contains("verb-history")
-        && r.features.contains("code-management")
-    {
+    // rollback (204) is what tells the owner-only rule from the gate, and the check is skipped without it.
+    if r.features.contains("lifecycle-hooks") && r.features.contains("code-management") {
         r.run("AUTHZ/HOOK-CODE-OWNER-ONLY", Level::Optional("lifecycle-hooks"), |c| {
             let demo = fixture("RESTACT_FIX_DEMO")?;
             let wc = fixture("RESTACT_FIX_WC")?;
@@ -11678,7 +11731,12 @@ fn authz_checks(r: &mut Runner, alice: &str, bob: &str, has_py: bool, has_js: bo
             )?)?;
             deploy_replaced(&c.send("POST", "/act/modules?verb=conf:hkctl&kind=action", &wasm_a, Some(&demo))?)?;
             let a_only = [("authorization", ah.as_str())];
-            let no_rollback = rollback_missing(c, &a_only, "confhk/%7Bid%7D:onChange", true)?;
+            let no_rollback = rollback_missing(c, &a_only, "confhk/%7Bid%7D:onChange", history)?;
+            if let Some(why) = no_rollback.as_ref().filter(|_| client::coupled()) {
+                return Err(format!(
+                    "{UNAVAILABLE}only a rollback tells the owner-only rule from the object gate here: {why}"
+                ));
+            }
             for u in ["/act/confhk/%7Bid%7D:onChange/policy", "/act/conf:hkctl/policy"] {
                 let grant = format!("{{\"write\":[\"owner\",\"sub:{}\"]}}", "bob");
                 stored(&c.send("PUT", u, &json_a, Some(grant.as_bytes()))?)?;
@@ -11751,7 +11809,7 @@ fn authz_checks(r: &mut Runner, alice: &str, bob: &str, has_py: bool, has_js: bo
             Ok(no_rollback.map(|why| Note(format!("rollback legs not run: {why}"))))
         });
     } else {
-        r.skip("AUTHZ/HOOK-CODE-OWNER-ONLY", "needs lifecycle-hooks, verb-history and code-management");
+        r.skip("AUTHZ/HOOK-CODE-OWNER-ONLY", "needs lifecycle-hooks and code-management");
     }
     // Draft §Lifecycle hooks (the read gate): a hook whose registrant may not read the mutated
     // object MUST NOT run, on create, change and delete alike. bob registers the three hooks under
@@ -12660,7 +12718,7 @@ fn authz_checks(r: &mut Runner, alice: &str, bob: &str, has_py: bool, has_js: bo
         // alice (can read `sec`) sees it; bob (cannot) must not.
         let (a, b) = ([("authorization", ah.as_str())], [("authorization", bh.as_str())]);
         listed_object(c, "/act", &a, "confvault/1")?.ok_or("alice's listing must hold confvault/1")?;
-        if listed_object(c, "/act", &b, "confvault/1")?.is_some() {
+        if hidden_object(c, "/act", &b, "bob", "confvault/1")?.is_some() {
             return Err("bob's listing must omit the alice-only object confvault/1".to_string());
         }
         Ok(())
@@ -12692,7 +12750,7 @@ fn authz_checks(r: &mut Runner, alice: &str, bob: &str, has_py: bool, has_js: bo
         let (a, b) = ([("authorization", ah.as_str())], [("authorization", bh.as_str())]);
         let uri = "/act?prefix=confpvault/";
         listed_object(c, uri, &a, "confpvault/1")?.ok_or("alice's prefixed listing must hold confpvault/1")?;
-        if listed_object(c, uri, &b, "confpvault/1")?.is_some() {
+        if hidden_object(c, uri, &b, "bob", "confpvault/1")?.is_some() {
             return Err("bob's prefixed listing must omit the alice-only object confpvault/1".to_string());
         }
         Ok(())
@@ -14970,12 +15028,19 @@ fn floor_from_detail(body: &str) -> Option<u64> {
 /// [`MIN_SCHEDULE_INTERVAL_SECS`], else 10 s when the server does not state a floor. A host with
 /// the default floor therefore sees the 10 s schedules and 16 s quiet windows it always did.
 /// If the probe is accepted (a floor of 1 s or less) its schedule is deleted again, and that
-/// delete must return 204.
-fn schedule_interval_secs(c: &Client, hdrs: &[(&str, &str)], target: &str) -> Result<u64, String> {
+/// delete must return 204. `owner` is the subject's own credential, which removes a probe the check could not.
+fn schedule_interval_secs(
+    c: &Client,
+    reap: &Reap,
+    owner: &str,
+    hdrs: &[(&str, &str)],
+    target: &str,
+) -> Result<u64, String> {
     let body = format!(r#"{{"target":"{target}","intervalSeconds":1}}"#);
     let Ok(r) = c.anonymous().send("POST", "/act/schedules", hdrs, Some(body.as_bytes())) else {
         return Ok(DEFAULT_SCHEDULE_INTERVAL_SECS);
     };
+    reap.add_registration(owner, "schedules", &r);
     if r.status == 201 {
         let id = json_of(&r)["id"].as_str().ok_or("the 1 s probe schedule had no id")?.to_string();
         let d = c.anonymous().send("DELETE", &format!("/act/schedules/{id}"), hdrs, None)?;
@@ -16027,15 +16092,15 @@ fn deleg_more_checks(r: &mut Runner, ah: &str, bh: &str, latency_secs: u64, has_
                 status(&deploy_kind(c, ah, &onev, "action", "&exec=public", COUNT_SRC)?, 201)?;
                 let (g, dt, _v) = grant_and_exchange(c, &reap, ah, "bob", bh, r#","read_only":false"#)?;
                 let hj = [("authorization", dt.as_str()), ("content-type", "application/json")];
-                let interval = schedule_interval_secs(c, &hj, &tick)?;
+                let interval = schedule_interval_secs(c, &reap, ah, &hj, &tick)?;
                 let quiet = quiet_window_secs(interval);
                 let sched = any(c).send("POST", "/act/schedules", &hj, Some(format!(r#"{{"target":"{tick}","intervalSeconds":{interval}}}"#).as_bytes()))?;
-                status(&sched, 201)?;
                 reap.add_registration(ah, "schedules", &sched);
+                status(&sched, 201)?;
                 let body = format!(r#"{{"topic":"dgrg/topic","target":"{onev}"}}"#);
                 let sub = any(c).send("POST", "/act/subscriptions", &hj, Some(body.as_bytes()))?;
-                status(&sub, 201)?;
                 reap.add_registration(ah, "subscriptions", &sub);
+                status(&sub, 201)?;
                 let bump = |c: &Client, v: &str| put_obj_as(c, ah, "dgrg/topic", &format!(r#"{{"x":"{v}"}}"#));
                 // Live: both fire. These windows are upper bounds that break early; process-isolation
                 // firing latency was measured at 11-27 s under load.
@@ -16102,7 +16167,7 @@ fn deleg_more_checks(r: &mut Runner, ah: &str, bh: &str, latency_secs: u64, has_
                 let (g, dt, _v) = grant_and_exchange(c, &reap, ah, "bob", bh, r#","read_only":false"#)?;
                 status(&deploy_kind(c, &dt, &act, "action", "&runs_as=owner&exec=public", COUNT_SRC)?, 201)?;
                 let hb = [("authorization", bh), ("content-type", "application/json")];
-                let interval = schedule_interval_secs(c, &hb, &act)?;
+                let interval = schedule_interval_secs(c, &reap, bh, &hb, &act)?;
                 let quiet = quiet_window_secs(interval);
                 let sched = any(c).send(
                     "POST",
@@ -16110,8 +16175,8 @@ fn deleg_more_checks(r: &mut Runner, ah: &str, bh: &str, latency_secs: u64, has_
                     &hb,
                     Some(format!(r#"{{"target":"{act}","intervalSeconds":{interval}}}"#).as_bytes()),
                 )?;
-                status(&sched, 201)?;
                 reap.add_registration(bh, "schedules", &sched);
+                status(&sched, 201)?;
                 // Upper bound that breaks early; process-isolation firing latency was measured at 11-27 s under load.
                 if !wait_n(c, ah, &counter, 1, 45)? {
                     return Err("bob's schedule did not fire while the grant was live".into());
@@ -16819,7 +16884,7 @@ fn deleg_actor_checks(r: &mut Runner, ah: &str, bh: &str, has_js: bool) {
                 let src = r#"function invoke(i){ obj.set("seen", JSON.stringify({s: caller.subject() || null, a: caller.actor() || null})); return "ok"; }"#;
                 status(&deploy_kind(c, ah, &format!("{tick}:tick"), "action", "&exec=public", src.as_bytes())?, 201)?;
                 let hj = [("authorization", dt.as_str()), ("content-type", "application/json")];
-                let interval = schedule_interval_secs(c, &hj, &format!("{tick}:tick"))?;
+                let interval = schedule_interval_secs(c, &reap, ah, &hj, &format!("{tick}:tick"))?;
                 let sched = any(c).send("POST", "/act/schedules", &hj, Some(format!(r#"{{"target":"{tick}:tick","intervalSeconds":{interval}}}"#).as_bytes()))?;
                 reap.add_registration(ah, "schedules", &sched);
                 status(&sched, 201)?;
