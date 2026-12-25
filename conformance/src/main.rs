@@ -4858,55 +4858,38 @@ fn checks(r: &mut Runner, disc: &Resp) {
             }
         });
     }
-    // Only a server that advertises the read tier without the write tier can show this: a script's write
-    // is denied. The upload refusal of a component importing `set` is not checked: it needs a fixture
-    // whose only out-of-tier import is `set`, and none ships.
-    const NO_COMPONENT_FIXTURE: &str =
-        "the upload refusal for a component needs a fixture whose only out-of-tier import is `set`; none ships";
+    // Only a server that advertises the read tier without the write tier can show this: a script's write is denied,
+    // and a component importing the write functions is refused at upload.
     if !r.features.contains("object-data-read") || r.features.contains("object-data-access") {
         r.skip(
             "OBJ/READ-TIER-WRITE-REFUSED",
             "needs a server that advertises object-data-read without object-data-access",
         );
-    } else if !disc.body.contains("text/javascript") {
-        r.skip(
-            "OBJ/READ-TIER-WRITE-REFUSED",
-            &format!("needs a JavaScript source tier to attempt a write; {NO_COMPONENT_FIXTURE}"),
-        );
     } else {
-        r.run("OBJ/READ-TIER-WRITE-REFUSED", Optional("object-data-read"), |c| {
-            // The script uploads, and its write is denied at invoke before any other check.
-            let hs = [("content-type", "text/javascript")];
-            let dep = c.send(
-                "POST",
-                "/act/modules?verb=conf-rtierw:go&kind=action&lang=text/javascript&wall_ms=30000",
-                &hs,
-                Some(br#"function invoke(i){ obj.set("k","v"); return "ok"; }"#),
-            )?;
-            status(&dep, 201)?;
-            let inv = c.send("POST", "/act/conf-rtierw:go", &[], Some(b"x"))?;
-            status(&inv, 403).and_then(|_| contains(&inv.body, "forbidden"))?;
-            let mut unchecked = vec![NO_COMPONENT_FIXTURE.to_string()];
-            // A script that catches the refusal sees `forbidden`, and the stored value stays. A server that
-            // cannot write its store refuses the seed, and the probe then has no object to run against.
-            let j = &[("content-type", "application/json")];
-            let seeded = [200, 201, 204].contains(&c.send("PUT", "/act/conf-rtierw2/1", j, Some(br#"{"k":"seed"}"#))?.status);
-            let src = br#"function hostCode(e){ var m=String((e&&e.message)||""); return m.indexOf("\u0001restact-host-error\u0001")===0 ? m.split("\u0001")[2] : null; } function invoke(i){ try { obj.set("k","v"); return "wrote"; } catch(e) { return "caught:" + hostCode(e); } }"#;
-            if seeded {
-                dp_deploy(c, "conf-rtierw2/%7Bid%7D:probe", src)?;
-                let got = c.send("POST", "/act/conf-rtierw2/1:probe", &[], None)?;
-                status(&got, 200).and_then(|_| contains(&got.body, "caught:forbidden"))?;
-                let after = c.send("GET", "/act/conf-rtierw2/1", &[], None)?;
-                status(&after, 200)?;
-                let v: serde_json::Value = serde_json::from_str(&after.body).map_err(|e| e.to_string())?;
-                if v["k"] != "seed" {
-                    return Err(format!("a refused write changed the stored value: {}", after.body));
+        let script = disc.body.contains("text/javascript");
+        let probe = read_tier_probe(&r.features, &disc.body);
+        match &probe {
+            Err(why) if !script => r.skip(
+                "OBJ/READ-TIER-WRITE-REFUSED",
+                &format!("needs a JavaScript source tier to attempt a write, and no component can be sent: {why}"),
+            ),
+            _ => r.run("OBJ/READ-TIER-WRITE-REFUSED", Optional("object-data-read"), |c| {
+                let mut unchecked = Vec::new();
+                if !script {
+                    unchecked.push("the script write, which needs a JavaScript source tier".to_string());
+                } else if !read_tier_script_write(c)? {
+                    unchecked.push(
+                        "the caught-error and unchanged-value probe, because the server refused its seed write"
+                            .to_string(),
+                    );
                 }
-            } else {
-                unchecked.push("the caught-error and unchanged-value probe, because the server refused its seed write".to_string());
-            }
-            Ok(Note(format!("not checked: {}", unchecked.join("; "))))
-        });
+                match &probe {
+                    Ok(component) => read_tier_upload_refused(c, component)?,
+                    Err(why) => unchecked.push(format!("the component upload refusal: {why}")),
+                }
+                Ok((!unchecked.is_empty()).then(|| Note(format!("not checked: {}", unchecked.join("; ")))))
+            }),
+        }
     }
 
     // `query` reads committed state while `get` sees the invocation's buffered write (draft §What a read
@@ -10412,6 +10395,76 @@ fn draft_rule_checks(r: &mut Runner) {
             r.run("OPT/IDEM-ASYNC", Optional("idempotency-key"), idempotency_async_check);
         }
     }
+}
+
+const Q_READ_TIER_UPLOAD: &str = "MUST refuse at upload, with `403` (`disallowed-import`), a component that imports a \
+function outside the read tier, naming each such function the component imports";
+
+/// A script's write is denied at invoke. `false` when the server refused the seed, so the probe that catches the
+/// refusal had no object to run against.
+fn read_tier_script_write(c: &Client) -> Result<bool, String> {
+    // The write is denied before any other check.
+    let hs = [("content-type", "text/javascript")];
+    let dep = c.send(
+        "POST",
+        "/act/modules?verb=conf-rtierw:go&kind=action&lang=text/javascript&wall_ms=30000",
+        &hs,
+        Some(br#"function invoke(i){ obj.set("k","v"); return "ok"; }"#),
+    )?;
+    status(&dep, 201)?;
+    let inv = c.send("POST", "/act/conf-rtierw:go", &[], Some(b"x"))?;
+    status(&inv, 403).and_then(|_| contains(&inv.body, "forbidden"))?;
+    // A script that catches the refusal sees `forbidden`, and the stored value stays.
+    let j = &[("content-type", "application/json")];
+    let seed = c.send("PUT", "/act/conf-rtierw2/1", j, Some(br#"{"k":"seed"}"#))?;
+    if ![200, 201, 204].contains(&seed.status) {
+        return Ok(false);
+    }
+    let src = br#"function hostCode(e){ var m=String((e&&e.message)||""); return m.indexOf("\u0001restact-host-error\u0001")===0 ? m.split("\u0001")[2] : null; } function invoke(i){ try { obj.set("k","v"); return "wrote"; } catch(e) { return "caught:" + hostCode(e); } }"#;
+    dp_deploy(c, "conf-rtierw2/%7Bid%7D:probe", src)?;
+    let got = c.send("POST", "/act/conf-rtierw2/1:probe", &[], None)?;
+    status(&got, 200).and_then(|_| contains(&got.body, "caught:forbidden"))?;
+    let after = c.send("GET", "/act/conf-rtierw2/1", &[], None)?;
+    status(&after, 200)?;
+    let v: serde_json::Value = serde_json::from_str(&after.body).map_err(|e| e.to_string())?;
+    if v["k"] != "seed" {
+        return Err(format!("a refused write changed the stored value: {}", after.body));
+    }
+    Ok(true)
+}
+
+/// The component whose `set` and `set-at` imports a read-tier server refuses, or why it is not sent.
+fn read_tier_probe(features: &HashSet<String>, discovery: &str) -> Result<Vec<u8>, String> {
+    if !features.contains("caller-identity") {
+        return Err("caller-identity is not advertised, and the probe also imports `identity`".into());
+    }
+    let v: serde_json::Value = serde_json::from_str(discovery).unwrap_or_default();
+    let languages = v["service"]["acceptedSourceLanguages"].as_array();
+    if !languages.is_some_and(|a| a.iter().any(|l| l == "application/wasm")) {
+        return Err("service.acceptedSourceLanguages does not list application/wasm".into());
+    }
+    fixture("RESTACT_FIX_OBJPROBE").map_err(|e| e.trim_start_matches(UNAVAILABLE).to_string())
+}
+
+fn read_tier_upload_refused(c: &Client, component: &[u8]) -> Result<(), String> {
+    let ct = [("content-type", "application/wasm")];
+    let r = c.send("POST", "/act/modules?verb=conf-rtierc:v&kind=action", &ct, Some(component))?;
+    if r.status != 403 || problem_code(&r) != "disallowed-import" {
+        return Err(format!(
+            "the component upload answered {}, wanted 403 disallowed-import: \"{Q_READ_TIER_UPLOAD}\"; body={}",
+            r.status,
+            truncate(&r.body)
+        ));
+    }
+    for name in ["set", "set-at"] {
+        if detail_names(&r, name).is_err() {
+            return Err(format!(
+                "the refusal's detail does not name `{name}`: \"{Q_READ_TIER_UPLOAD}\"; detail={}",
+                truncate(&problem_detail(&r))
+            ));
+        }
+    }
+    Ok(())
 }
 
 // The draft sentences the strict grantee checks rest on, quoted in their failure notes.
