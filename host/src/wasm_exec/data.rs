@@ -79,7 +79,7 @@ fn origin_site(origin: CreateOrigin) -> &'static str {
 /// to that becoming true by accident in some future edit).
 fn audit_outcome(e: &InvokeError) -> &'static str {
     match e {
-        InvokeError::Forbidden(_) | InvokeError::Unauthorized => "denied",
+        InvokeError::Forbidden(_) | InvokeError::PropertyForbidden(_) | InvokeError::Unauthorized => "denied",
         InvokeError::NotFound => "not-found",
         // The cascade of a delete reports a store that refused as a `503` of this variant.
         InvokeError::Refused { code, .. } if crate::http_util::restact_status_for(code).is_server_error() => {
@@ -4300,7 +4300,7 @@ impl ExecCtx {
         // Past the depth limit the empty path answers before any gate, so every gate's refusal
         // is re-asked, except a store fault told to the row's recorded owner.
         let reask = match &decided {
-            Err(Deny::Forbidden(_)) => true,
+            Err(Deny::Forbidden(_) | Deny::PropertyForbidden(_)) => true,
             Err(Deny::Refused { code, .. }) => {
                 past_new_object_depth(object_path)
                     && (code == "not-found" || (code == "unavailable" && !is_recorded_owner(instance_attrs, principal)))
@@ -5447,10 +5447,11 @@ impl ExecCtx {
     ) -> InvokeError {
         let reshaped = match &refused {
             InvokeError::Unavailable(_) if is_recorded_owner(current, principal) => false,
-            InvokeError::Forbidden(_) if removal => true,
-            InvokeError::NotFound | InvokeError::Forbidden(_) | InvokeError::Unavailable(_) => {
-                !removal && past_new_object_depth(object_path)
-            }
+            InvokeError::Forbidden(_) | InvokeError::PropertyForbidden(_) if removal => true,
+            InvokeError::NotFound
+            | InvokeError::Forbidden(_)
+            | InvokeError::PropertyForbidden(_)
+            | InvokeError::Unavailable(_) => !removal && past_new_object_depth(object_path),
             _ => false,
         };
         // The policy is resolved only for a refusal that could change, so no other write reads more.
@@ -5478,7 +5479,7 @@ impl ExecCtx {
         err: InvokeError,
     ) -> InvokeError {
         let hidden = !current.is_empty() && !effective.allows_read(write.principal);
-        if matches!(err, InvokeError::Forbidden(_)) && hidden {
+        if matches!(err, InvokeError::Forbidden(_) | InvokeError::PropertyForbidden(_)) && hidden {
             self.hidden_answer(write, own)
         } else {
             err
@@ -6782,7 +6783,7 @@ pub(crate) fn check_object_write(
                 // F1: `owner` is the object's `$owner` (the writer, on a creating write).
                 let acl_owner = acl_owner_of(current, (pending_create || current.is_empty()).then_some(caller));
                 if !p.acl.allows_write_ctx(principal, &acl_owner, Some(current)) {
-                    return Err(InvokeError::Forbidden(format!("may not write property '{name}'")));
+                    return Err(InvokeError::PropertyForbidden(format!("may not write property '{name}'")));
                 }
                 if p.final_ && current.contains_key(name) {
                     return Err(InvokeError::PropertyFinal(format!(
@@ -13818,7 +13819,7 @@ mod tests {
             let instance = exec.ctx.store.get_attrs("doc/1").expect("attrs");
             let shared = BTreeMap::new();
             let r = exec.ctx.buffered_prop_write_check("doc/1", &instance, &shared, "doc/1", &bob(), "pub", false);
-            assert!(matches!(r, Err(Deny::Forbidden(_))));
+            assert!(matches!(r, Err(Deny::PropertyForbidden(_))));
         }
         crate::tests::test_support::run_cases!(
             s375_commit_backstop_drops_a_write_to_an_ownerless_object_a_new_anchor_governs,
@@ -13860,7 +13861,10 @@ mod tests {
             let r = exec.ctx.buffered_prop_write_check("doc/1", &instance, &shared, "doc/1", &alice(), "pub", false);
             assert!(matches!(r, Ok(false)), "the object's owner (alice) passes `owner`");
             let r = exec.ctx.buffered_prop_write_check("doc/1", &instance, &shared, "doc/1", &carol(), "pub", false);
-            assert!(matches!(r, Err(Deny::Forbidden(_))), "the declaring owner (carol) is not the object's owner");
+            assert!(
+                matches!(r, Err(Deny::PropertyForbidden(_))),
+                "the declaring owner (carol) is not the object's owner"
+            );
             let mut inc = BTreeMap::new();
             inc.insert("pub".to_string(), serde_json::Value::from("x".to_string()));
             assert!(
@@ -13868,7 +13872,7 @@ mod tests {
                 "data plane: the object's owner passes `owner`"
             );
             assert!(
-                matches!(exec.object_put("doc/1", &carol(), inc, None), Err(InvokeError::Forbidden(_))),
+                matches!(exec.object_put("doc/1", &carol(), inc, None), Err(InvokeError::PropertyForbidden(_))),
                 "data plane: the declaring owner is not the object's owner"
             );
         }
@@ -14855,13 +14859,13 @@ mod tests {
                 d.pending_create,
             );
             assert!(
-                matches!(r, Err(Deny::Forbidden(_))),
+                matches!(r, Err(Deny::PropertyForbidden(_))),
                 "editor=bob lives on h2, not on h2/c: the call-time check must refuse"
             );
             let mut inc = BTreeMap::new();
             inc.insert("doc".to_string(), serde_json::Value::from("v".to_string()));
             let r = exec.object_put("h2/c", &bob(), inc, None);
-            assert!(matches!(r, Err(InvokeError::Forbidden(_))), "control: the data plane refuses: {r:?}");
+            assert!(matches!(r, Err(InvokeError::PropertyForbidden(_))), "control: the data plane refuses: {r:?}");
         }
         /// #407 on the `set-at-if` compare path: the compare observes the
         /// holder-gated value, so a guess of `sec` succeeds or fails on its truth.

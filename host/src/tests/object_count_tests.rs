@@ -1124,6 +1124,20 @@ async fn h5c_a_composed_creation_counts_the_pending_creations_of_the_frames_abov
                 stored: &[("a", "alice"), ("x", "alice")],
             },
             Case {
+                what: "a creation of a child that a declared property's refusal ended is not pending",
+                cap: 2,
+                by: "alice",
+                root: "a:run",
+                // The child holds its creation across a composed call and catches the refusal.
+                ops: serde_json::json!([
+                    ["set"],
+                    ["try", "$t/b:run", [["set"], ["call", "$t/c:run", []], ["at", "$t/b", "locked"]]],
+                    ["call", "$t/d:run", [["at", "$t/x"]]]
+                ]),
+                saw: serde_json::json!(["ok", "failed", ["ok"]]),
+                stored: &[("a", "alice"), ("x", "alice")],
+            },
+            Case {
                 what: "a creation the caller took back is not pending",
                 cap: 1,
                 by: "alice",
@@ -1178,6 +1192,11 @@ async fn h5c_a_composed_creation_counts_the_pending_creations_of_the_frames_abov
                     let r = deploy_js(&st, &who(&t, "alice"), &query, OPS).await;
                     assert_eq!(r.status, StatusCode::CREATED, "[{n}] deploy {verb}: {}", r.text);
                 }
+                let props =
+                    r#"{"dataProperties":[{"name":"locked","acl":{"read":["public"],"write":["sub:nobody"]}}]}"#;
+                let uri = format!("/act/{t}/%7Bid%7D:run/props");
+                let r = req(&st, "PUT", &uri, Some(&who(&t, "alice")), Some("application/json"), props).await;
+                assert_eq!(r.status, StatusCode::NO_CONTENT, "[{n}] declare: {}", r.text);
                 let ops = case.ops.to_string().replace("$t", &t);
                 let uri = format!("/act/{t}/{}", case.root);
                 let r = req(&st, "POST", &uri, Some(&who(&t, case.by)), Some("text/plain"), &ops).await;

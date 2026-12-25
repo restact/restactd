@@ -46,7 +46,7 @@ pub(crate) fn shown(e: &InvokeError) -> Option<(&str, Cow<'_, str>)> {
         E::ScriptLimit { limit, detail } => (limit.code(), detail.into()),
         E::VerbFailed(failure) => (failure.code(), failure.detail().into()),
         E::Refused { code, detail } => (code, detail.into()),
-        E::Forbidden(m) => ("forbidden", m.into()),
+        E::Forbidden(m) | E::PropertyForbidden(m) => ("forbidden", m.into()),
         E::PropertyFinal(m) => ("property-final", m.into()),
         E::PreconditionFailed(m) => ("precondition-failed", m.into()),
         E::Quota(hit) => ("quota", hit.detail().into()),

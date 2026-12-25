@@ -240,6 +240,57 @@ pub fn checks(r: &mut Runner, disc: &Resp) {
     let has = |lang: &str| accepted.iter().any(|a| a == lang);
     javascript(r, has(JS));
     python(r, has(PY));
+    // Literal ids at the `r.run` sites: the check table test finds them there.
+    if abort_ready(r, "OPT/DATAPROP-ABORT-JS", has(JS)) {
+        r.run("OPT/DATAPROP-ABORT-JS", Level::Optional("data-properties"), |c| {
+            final_caught(c, JS, "gcjs-abort", JS_ABORT)
+        });
+    }
+    if abort_ready(r, "OPT/DATAPROP-ABORT-PY", has(PY)) {
+        r.run("OPT/DATAPROP-ABORT-PY", Level::Optional("data-properties"), |c| {
+            final_caught(c, PY, "gcpy-abort", PY_ABORT)
+        });
+    }
+}
+
+fn abort_ready(r: &mut Runner, id: &'static str, has_lang: bool) -> bool {
+    ready(r, id, has_lang, Some("data-properties")) && gate(r, id, "object-data-access")
+}
+
+const JS_ABORT: &str = r#"function invoke(i){
+  if (i === "read") return obj.get("other") === "x" ? "stored" : "absent";
+  if (i === "seed") { if (obj.get("once") !== "v") obj.set("once", "v"); return "seeded"; }
+  obj.set("other", "x");
+  try { obj.set("once", "w"); } catch (e) {}
+  return "caught";
+}"#;
+
+const PY_ABORT: &str = r#"def invoke(i):
+    if i == "read":
+        return "stored" if obj.get("other") == "x" else "absent"
+    if i == "seed":
+        if obj.get("once") != "v":
+            obj.set("once", "v")
+        return "seeded"
+    obj.set("other", "x")
+    try:
+        obj.set("once", "w")
+    except Exception:
+        pass
+    return "caught"
+"#;
+
+/// A refused `final` write aborts the invocation even when the script catches it (the objects draft,
+/// "Declared Data Properties").
+fn final_caught(c: &Client, lang: &str, name: &str, src: &str) -> Result<(), String> {
+    let decl = format!("{name}/%7Bid%7D:go");
+    let route = format!("{name}/1:go");
+    deploy(c, lang, &decl, src, "")?;
+    dp_props(c, &decl, r#"[{"name":"once","final":true}]"#)?;
+    answers(&invoke(c, &route, "seed")?, b"seeded", "seeding the final property")?;
+    vnd_problem(&invoke(c, &route, "catch")?, 409, "property-final")
+        .map_err(|e| format!("a caught refusal of a final write: {e}"))?;
+    answers(&invoke(c, &route, "read")?, b"absent", "the refused invocation's other write")
 }
 
 // ---- JavaScript -------------------------------------------------------------------------------------------

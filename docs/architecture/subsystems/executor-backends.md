@@ -97,6 +97,8 @@ execution. Two implementations exist, and **every observable behavior must hold 
 
   **A busy host's retry time crosses as a typed value**, `WireResponse.busy_retry_after`: the worker sets it only from its own `InvokeError::Busy`, and the parent rebuilds that error, so the `503` carries `Retry-After` on both backends. A verb that returns `unavailable` itself cannot set it.
 
+  **A refused write of a declared property crosses as a flag** (ADR-0020), `WireResponse.property_refused`: the worker sets it when the root verb itself was refused. The parent only uses it to decide that an ordinary keyed call stores the refusal; the answer comes from the reply's code either way.
+
   **A failed verb crosses as a typed value** (ADR-0214), `WireResponse.failure`: bounded fields that the parent cuts and checks again (`Failure::from_wire`), dropped when its kind does not match the reply's code, after a timeout and on a refused reply. For a trap or a script error the parent writes `detail` from its own table (`worker_detail`), whatever the worker wrote, and a failed exchange answers a fixed sentence while the cause goes to the log. The parent decides from its own registry who may see the text, but it cannot tell a worker that named another verb with that verb's true hash, claimed it was not on lent authority, or gave a false owner for it; a worker that has escaped the guest already writes the call's output.
 
   **A worker's environment** is built by `worker_command` with `env_clear`, then filled from three places: the
