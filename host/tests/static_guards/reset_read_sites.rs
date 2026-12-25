@@ -26,6 +26,7 @@ const JUDGING: &[&str] = &[
     "declarations_named_under",
     "effective_object_policy",
     "effective_object_policy_checked",
+    "effective_properties",
     "nearest_marked_anchor",
     "object_read_allowed_checked",
     "object_read_gate",
@@ -34,6 +35,7 @@ const JUDGING: &[&str] = &[
     "replay_floor",
     "replay_floor_marked",
     "resolve_property",
+    "rules_if_shared_at",
     "walk_governing_ancestors",
 ];
 
@@ -59,7 +61,12 @@ const REVIEWED: &[Reviewed] = &[
     Reviewed { file: "wasm_exec.rs", function: "bound_below_mount_refusal", calls: &["resolve_property"], why: VERB },
     Reviewed { file: "wasm_exec.rs", function: "get_at_bound", calls: &["resolve_property"], why: VERB },
     Reviewed { file: "wasm_exec.rs", function: "bound_member_closed", calls: &["resolve_property"], why: VERB },
-    Reviewed { file: "wasm_exec.rs", function: "try_load_frame_snapshot", calls: &["resolve_property"], why: VERB },
+    Reviewed {
+        file: "wasm_exec.rs",
+        function: "try_load_frame_snapshot",
+        calls: &["effective_properties", "rules_if_shared_at"],
+        why: VERB,
+    },
     Reviewed { file: "wasm_exec.rs", function: "buffer_foreign_set", calls: &["effective_object_policy"], why: VERB },
     Reviewed {
         file: "wasm_exec.rs",
@@ -191,13 +198,14 @@ const REVIEWED: &[Reviewed] = &[
         why: RESOLVER,
     },
     Reviewed { file: "wasm_exec/data.rs", function: "member_read_permitted", calls: &["resolve_property"], why: VIEW },
+    Reviewed { file: "wasm_exec/data.rs", function: "read_members", calls: &["effective_properties"], why: VIEW },
     Reviewed {
         file: "wasm_exec/data/inherit_pass.rs",
         function: "inherit_pass",
         calls: &["object_read_gate"],
         why: VIEW,
     },
-    Reviewed { file: "registry.rs", function: "effective_properties", calls: &["resolve_property"], why: VIEW },
+    Reviewed { file: "registry.rs", function: "rules_if_shared_at", calls: &["effective_properties"], why: RESOLVER },
     Reviewed {
         file: "wasm_exec/data.rs",
         function: "query_page",
