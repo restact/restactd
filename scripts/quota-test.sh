@@ -58,7 +58,7 @@ case "$body4" in *'"restact_code":"quota"'*) ok "over-quota body carries restact
 code "data-plane PUT over quota -> 429" 429 -X PUT -H 'content-type: application/json' -d '{"a":"b"}' "$B/act/qobj/1"
 # MOD-D1: a wasm DEPLOY is metered too — an over-quota tenant can't keep deploying
 # verbs (denial-of-wallet / disk exhaustion), just like data-plane writes.
-code "wasm deploy over quota -> 429" 429 -X POST --data-binary @"$DEMO" "$B/act/modules?verb=qd:op&$WALL"
+code "wasm deploy over quota -> 429" 429 -X POST --data-binary @"$DEMO" "$B/act/modules?verb=qd:op&kind=action&$WALL"
 
 # Route and method are judged before the quota on both backends: an over-quota caller still gets the 404 or
 # 405, and the 429 only for a call that would have run.
@@ -841,7 +841,7 @@ verbs_matrix() { # verbs_matrix <label> [KEY=VAL env...]
   local p="$1"; shift
   local A="Authorization: Bearer $(mint alice)" Bo="Authorization: Bearer $(mint bob)" JSJ='Content-Type: text/javascript'
   local SRC1='function invoke(i){ return "one"; }' SRC2='function invoke(i){ return "two"; }'
-  local M='kind=action&exec=public&lang=text/javascript'
+  local M='exec=public&lang=text/javascript'
   VQ_DATA="$(mktemp -d "${TMPDIR:-/tmp}/restact-quota-verbs.XXXXXX")"
   kill "$HOST" 2>/dev/null; wait "$HOST" 2>/dev/null
   env RESTACT_DATA_DIR="$VQ_DATA" RESTACT_JS_RUNNER_WASM="$JS_RUNNER" RESTACT_JWT_SECRET="$SECRET" RESTACT_OBJECT_BINDING=implicit RESTACT_QUOTA_VERBS=2 "$@" ./target/debug/restactd >"$LOG" 2>&1 &
@@ -850,34 +850,34 @@ verbs_matrix() { # verbs_matrix <label> [KEY=VAL env...]
   curl -sf "$B/healthz" >/dev/null 2>&1 || { bad "[$p] host failed to start (see $LOG)"; rm -rf "$VQ_DATA"; return 1; }
   grep -q 'per-request worker process' "$LOG" && [ "${1:-}" = "RESTACT_ISOLATION=process" ] && ok "[$p] worker isolation enabled"
 
-  code "[$p] alice deploys vq:a1 (script)" 201 -X POST -H "$A" -H "$JSJ" --data-binary "$SRC1" "$B/act/modules?verb=vq:a1&$M&$WALL"
+  code "[$p] alice deploys vq:a1 (script)" 201 -X POST -H "$A" -H "$JSJ" --data-binary "$SRC1" "$B/act/modules?verb=vq:a1&kind=action&$M&$WALL"
   code "[$p] alice deploys vq:a2 (wasm)" 201 -X POST -H "$A" -H 'Content-Type: application/wasm' --data-binary "@$DEMO" "$B/act/modules?verb=vq:a2&kind=action&exec=public"
-  vq_refused "[$p] alice's third create (script)" -X POST -H "$A" -H "$JSJ" --data-binary "$SRC1" "$B/act/modules?verb=vq:a3&$M&$WALL"
+  vq_refused "[$p] alice's third create (script)" -X POST -H "$A" -H "$JSJ" --data-binary "$SRC1" "$B/act/modules?verb=vq:a3&kind=action&$M&$WALL"
   code "[$p] the refused create stored nothing" 404 -H "$A" "$B/act/vq:a3/code"
   vq_refused "[$p] alice's third create (wasm)" -X POST -H "$A" -H 'Content-Type: application/wasm' --data-binary "@$DEMO" "$B/act/modules?verb=vq:a4&kind=action&exec=public"
   code "[$p] ... nor the wasm one" 404 -H "$A" "$B/act/vq:a4/code"
-  vq_refused "[$p] a create-only deploy at the cap" -X POST -H "$A" -H "$JSJ" -H 'If-None-Match: *' --data-binary "$SRC1" "$B/act/modules?verb=vq:a5&$M&$WALL"
+  vq_refused "[$p] a create-only deploy at the cap" -X POST -H "$A" -H "$JSJ" -H 'If-None-Match: *' --data-binary "$SRC1" "$B/act/modules?verb=vq:a5&kind=action&$M&$WALL"
 
-  code "[$p] a redeploy of an existing route at the cap -> 201" 201 -X POST -H "$A" -H "$JSJ" --data-binary "$SRC2" "$B/act/modules?verb=vq:a1&$M&$WALL"
+  code "[$p] a redeploy of an existing route at the cap -> 201" 201 -X POST -H "$A" -H "$JSJ" --data-binary "$SRC2" "$B/act/modules?verb=vq:a1&kind=action&$M&$WALL"
   code "[$p] PUT :verb/code replace at the cap -> 204" 204 -X PUT -H "$A" -H "$JSJ" --data-binary "$SRC1" "$B/act/vq:a1/code"
   local pol; pol="$(curl -gs -H "$A" "$B/act/vq:a1/policy")"
   code "[$p] a policy write at the cap -> 204" 204 -X PUT -H "$A" -H 'Content-Type: application/json' -d "$pol" "$B/act/vq:a1/policy"
   code "[$p] control: the replaced verb answers" 200 -X POST -H "$A" --data-binary x "$B/act/vq:a1"
 
-  code "[$p] bob has his own count: first create -> 201" 201 -X POST -H "$Bo" -H "$JSJ" --data-binary "$SRC1" "$B/act/modules?verb=vq:b1&$M&$WALL"
-  code "[$p] bob's second create -> 201" 201 -X POST -H "$Bo" -H "$JSJ" --data-binary "$SRC1" "$B/act/modules?verb=vq:b2&$M&$WALL"
-  vq_refused "[$p] bob's third create" -X POST -H "$Bo" -H "$JSJ" --data-binary "$SRC1" "$B/act/modules?verb=vq:b3&$M&$WALL"
+  code "[$p] bob has his own count: first create -> 201" 201 -X POST -H "$Bo" -H "$JSJ" --data-binary "$SRC1" "$B/act/modules?verb=vq:b1&kind=action&$M&$WALL"
+  code "[$p] bob's second create -> 201" 201 -X POST -H "$Bo" -H "$JSJ" --data-binary "$SRC1" "$B/act/modules?verb=vq:b2&kind=action&$M&$WALL"
+  vq_refused "[$p] bob's third create" -X POST -H "$Bo" -H "$JSJ" --data-binary "$SRC1" "$B/act/modules?verb=vq:b3&kind=action&$M&$WALL"
 
   code "[$p] alice deletes vq:a1" 204 -X DELETE -H "$A" "$B/act/vq:a1/code"
-  code "[$p] a create after the delete -> 201" 201 -X POST -H "$A" -H "$JSJ" --data-binary "$SRC1" "$B/act/modules?verb=vq:a3&$M&$WALL"
-  vq_refused "[$p] and back at the cap" -X POST -H "$A" -H "$JSJ" --data-binary "$SRC1" "$B/act/modules?verb=vq:a6&$M&$WALL"
+  code "[$p] a create after the delete -> 201" 201 -X POST -H "$A" -H "$JSJ" --data-binary "$SRC1" "$B/act/modules?verb=vq:a3&kind=action&$M&$WALL"
+  vq_refused "[$p] and back at the cap" -X POST -H "$A" -H "$JSJ" --data-binary "$SRC1" "$B/act/modules?verb=vq:a6&kind=action&$M&$WALL"
 
   # The count is rebuilt from the stored records: still at the cap after a restart.
   kill "$HOST" 2>/dev/null; wait "$HOST" 2>/dev/null
   env RESTACT_DATA_DIR="$VQ_DATA" RESTACT_JS_RUNNER_WASM="$JS_RUNNER" RESTACT_JWT_SECRET="$SECRET" RESTACT_OBJECT_BINDING=implicit RESTACT_QUOTA_VERBS=2 "$@" ./target/debug/restactd >"$LOG" 2>&1 &
   HOST=$!
   for _ in $(seq 1 3000); do curl -sf "$B/healthz" >/dev/null 2>&1 && break; sleep 0.1; done
-  vq_refused "[$p] after a restart alice is still at the cap" -X POST -H "$A" -H "$JSJ" --data-binary "$SRC1" "$B/act/modules?verb=vq:a7&$M&$WALL"
+  vq_refused "[$p] after a restart alice is still at the cap" -X POST -H "$A" -H "$JSJ" --data-binary "$SRC1" "$B/act/modules?verb=vq:a7&kind=action&$M&$WALL"
   kill "$HOST" 2>/dev/null; wait "$HOST" 2>/dev/null
   HOST=
   rm -rf "$VQ_DATA"

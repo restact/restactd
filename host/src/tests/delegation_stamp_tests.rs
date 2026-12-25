@@ -206,7 +206,7 @@ impl W {
         Resp { status, headers, text, json }
     }
 
-    /// `POST /act/modules?verb=<route>&<extra>` with source `s`. Every verb here gets a
+    /// `POST /act/modules?verb=<route>&kind=action&<extra>` with source `s`. Every verb here gets a
     /// generous explicit `wall_ms` (restact#342): none of these tests asserts timing, and
     /// the 2 s default budget also covers runner boot and store fsyncs,
     /// which a loaded CI runner can stretch into a spurious 504.

@@ -3,6 +3,7 @@
   "entries": [
     {
       "verb": "demo:run",
+      "kind": "action",
       "module": "demo/target/wasm32-wasip1/release/demo.wasm",
       "calls": [
         "demo:other"
@@ -15,6 +16,7 @@
     },
     {
       "verb": "demo:other",
+      "kind": "action",
       "module": "demo/target/wasm32-wasip1/release/demo.wasm",
       "compose": "allow",
       "object": "allow",
@@ -43,6 +45,7 @@
     },
     {
       "verb": "counters/{id}:increment",
+      "kind": "action",
       "module": "playground/examples/counter.js",
       "compose": "deny",
       "object": "allow",
@@ -71,6 +74,7 @@
     },
     {
       "verb": "counters-py/{id}:increment",
+      "kind": "action",
       "module": "playground/examples/counter.py",
       "compose": "deny",
       "object": "allow",

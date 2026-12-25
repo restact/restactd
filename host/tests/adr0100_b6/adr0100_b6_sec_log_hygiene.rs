@@ -63,7 +63,7 @@
 //! | `wasm_exec.rs:440` hook max depth | `object_path` | caller (the written object) | `PUT /act/things/x%0Afatal%20c7sforged` |
 //! | `wasm_exec.rs:452` hook over quota | `object_path`, `owner` | caller; `owner` = the registrant's principal label (a trusted-identity-header value, spaces included) | same, owner `owner c7s` |
 //! | `wasm_exec.rs:489` hook not fired | `route` (= `object_path:hook`) | caller | same |
-//! | `lifecycle.rs:299`/`:307`/`:314` (F-1) | `rec.route` | deployer (`POST /act/modules?verb=c7s%0Afatal%20c7sforged:go` answers 201) | restart over a faulted record |
+//! | `lifecycle.rs:299`/`:307`/`:314` (F-1) | `rec.route` | deployer (`POST /act/modules?verb=c7s%0Afatal%20c7sforged:go&kind=action` answers 201) | restart over a faulted record |
 //!
 //! NEEDS FIX, not driven (source-scan pin
 //! `sec_p1_undriven_sites_route_their_value_through_escape_field`):

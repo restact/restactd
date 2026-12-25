@@ -1791,7 +1791,7 @@ async fn deleg_readonly_deployment_is_a_change() {
         let n = b.name;
         let st = st_of(&b.store);
         let (alice, bob) = (uniq("alice"), uniq("bob"));
-        let uri = format!("/act/modules?verb={}:v", uniq("dep"));
+        let uri = format!("/act/modules?verb={}:v&kind=action", uniq("dep"));
         let r = call(&st, "POST", &uri, Some(&token(&alice)), Some(json!({}))).await;
         assert_ne!(code(&r), "delegation-bound", "[{n}] control, ordinary bearer: {}", r.text);
         let (_g, dt) = deleg(&st, &token(&alice), &bob, ro()).await;
