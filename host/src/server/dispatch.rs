@@ -307,6 +307,30 @@ pub(crate) fn act_shape(decoded: &str) -> ActShape {
     }
 }
 
+/// What a canonical path (`a:x`, not `a/:x`) is refused with for its spelling alone, in the core draft's order: the
+/// arguments of [`problem`]. `/act` and the `/mcp` call tools both ask it first. Nothing after the last `:` is judged,
+/// and no detail repeats the path.
+pub(crate) fn path_refusal(path: &str) -> Option<(StatusCode, &'static str, String, &str)> {
+    let (obj, has_verb) = path.rsplit_once(':').map_or((path, false), |(o, _)| (o, true));
+    let invalid = |detail: String| Some((StatusCode::BAD_REQUEST, "invalid-input", detail, ""));
+    let dotted = |p: &str| p.split('/').any(|seg| seg == "." || seg == "..");
+    // The second reading finds the `..` of `a/..:x:y`, which the first sees as the segment `..:x`.
+    if dotted(obj) || path.split_once(':').is_some_and(|(first, _)| dotted(first)) {
+        return invalid("object path has a '.' or '..' segment".into());
+    }
+    if obj.len() > MAX_OBJECT_PATH_BYTES {
+        return invalid(path_cap_detail());
+    }
+    if has_verb && obj.split('/').any(|seg| seg.starts_with('@')) {
+        return invalid("object path uses the reserved '@' namespace".into());
+    }
+    if obj.contains(':') {
+        let detail = "nested verb-property addressing is not yet supported".into();
+        return Some((StatusCode::NOT_IMPLEMENTED, "unsupported-feature", detail, path));
+    }
+    None
+}
+
 /// The bound `?meta=access` puts on `write`, `delete` and `manage` (ADR-0201): may this request's credential and
 /// write scope change `path` at all. It asks the write paths' own predicates; `PUT` stands for any change.
 fn access_bound_admits_change(
@@ -340,23 +364,9 @@ async fn handle_act_inner(
 ) -> Response {
     // `/a/:x` is the route `/a:x`: rewritten first, so every later check and log sees one spelling.
     let path = crate::registry::join_verb_alias(&path).into_owned();
-    // An object path with a `.` or `..` segment is not addressable: refused before any other
-    // outcome (the 404 of an unknown verb, PATCH's 405, OPTIONS' 204). The detail does not echo
-    // the path. A `:verb` request is judged on the object part only.
-    let obj_part = path.rsplit_once(':').map_or(path.as_str(), |(o, _)| o);
-    if obj_part.split('/').any(|seg| seg == "." || seg == "..") {
-        return problem(StatusCode::BAD_REQUEST, "invalid-input", "object path has a '.' or '..' segment".into(), "");
-    }
-    if obj_part.len() > MAX_OBJECT_PATH_BYTES {
-        return problem(StatusCode::BAD_REQUEST, "invalid-input", path_cap_detail(), "");
-    }
-    if path.contains(':') && obj_part.split('/').any(|seg| seg.starts_with('@')) {
-        return problem(
-            StatusCode::BAD_REQUEST,
-            "invalid-input",
-            "object path uses the reserved '@' namespace".into(),
-            "",
-        );
+    // Before any other outcome: the 404 of an unknown verb, PATCH's 405, OPTIONS' 204.
+    if let Some((status, code, detail, verb)) = path_refusal(&path) {
+        return problem(status, code, detail, verb);
     }
     let (obj, rest) = match (act_shape(&path), path.rsplit_once(':')) {
         (ActShape::Invoke | ActShape::Property, Some(x)) => x,
@@ -762,14 +772,6 @@ async fn handle_act_inner(
             return resp;
         }
     };
-    if obj.contains(':') {
-        return problem(
-            StatusCode::NOT_IMPLEMENTED,
-            "unsupported-feature",
-            "nested verb-property addressing is not yet supported".into(),
-            &path,
-        );
-    }
     let (verb, property) = match rest.split_once('/') {
         Some((v, p)) => (v, Some(p.to_string())),
         None => (rest, None),

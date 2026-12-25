@@ -159,8 +159,8 @@ one predicate. The facet's `deny_surface` call is therefore removed rather than 
   facet it is decided once the route resolves and still before policy. **This amends ADR-0109 D5 for the facet**, and
   D10 d amends the Delegation draft's sentence to match; without that the two drafts would contradict each other.
   Resolution reads the registry and no policy, so a private action of another principal answers `delegation-bound`,
-  never `forbidden`. A route that resolves to no verb answers `404` (`verb-not-deployed`, or `not-found` for a
-  route that cannot be addressed) before the grant is looked at, as it does for every facet caller
+  never `forbidden`. A route that resolves to no verb answers `404` `verb-not-deployed`, and one that cannot be
+  addressed answers `404`, `400` or `501` as ADR-0138 D7 gives them, before the grant is looked at, as it does for every facet caller
   (`mcp_facet.rs:735-744`), while the same token's HTTP `POST` to that route answers `delegation-bound`. The
   difference tells the caller nothing new: `OPTIONS` answers without a credential and confirms a route by name
   (ADR-0139 D8, point 4), and a `GET` of an action route over HTTP answers `405`, so the kind is public too.
