@@ -264,6 +264,7 @@ run_against() {
     rm -f "$out"
   else
     conf
+    [ -z "${CONF_TWICE:-}" ] || echo "NOTE ($label): no second run against the same host; it needs a script runner and no RESTACT_CONFORMANCE_ONLY"
   fi
   # The core profile (restact#811): the same host, only the checks whose defining document is the
   # core. Every result line is labelled `core §...`, none names an extension check, and the run

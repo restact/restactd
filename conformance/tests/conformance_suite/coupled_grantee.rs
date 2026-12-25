@@ -19,6 +19,7 @@ const Q_ROLLBACK_WRITES: &str = "A rollback is a write by the principal that req
 const Q_DEPLOY_SETS: &str = "A deployment through any interface sets the code and every declaration it makes";
 const Q_MANAGE_POLICY: &str = "`write`, `execute` and `manage` (changing policy)";
 const Q_MANAGE_DELETE: &str = "`manage` (`DELETE`)";
+const Q_ROLLBACK_RESTORES: &str = "A rollback restores a verb's code";
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 enum Fault {
@@ -34,11 +35,20 @@ enum Fault {
     DeleteAccepted,
     /// Answers `403` and stores the policy all the same.
     RefusedPolicyStored,
+    /// Answers the rollback `204` and leaves the code as it was.
+    RollbackRestoresNothing,
+    /// The verb property is not exposed, or `code` takes no `PUT`.
+    NoRollback,
+    NoHistory,
+    NoCodePut,
+    /// `GET …/code` sends no entity tag.
+    NoCodeTag,
 }
 
 struct Verb {
     policy: Map<String, Value>,
     code: Vec<u8>,
+    /// Superseded versions, oldest first.
     history: Vec<Vec<u8>>,
     code_by: String,
 }
@@ -59,6 +69,7 @@ fn problem(status: u16, code: &str) -> Reply {
     }
 }
 
+/// The SHA-256 stand-in that `history` reports and `rollback` matches.
 fn tag_of(code: &[u8]) -> String {
     let h = code.iter().fold(0xcbf2_9ce4_8422_2325_u64, |h, b| (h ^ u64::from(*b)).wrapping_mul(0x100_0000_01b3));
     format!("{h:016x}").repeat(4)
@@ -124,13 +135,11 @@ impl State {
                 let mut policy = Map::new();
                 policy.insert("owner".into(), json!(who));
                 let code = req.body.clone();
-                let history = vec![code.clone()];
-                self.verbs.insert(route, Verb { policy, code, history, code_by: who.to_string() });
+                self.verbs.insert(route, Verb { policy, code, history: Vec::new(), code_by: who.to_string() });
                 Reply::json(201, json!({}))
             }
             Some(v) => {
-                v.code = req.body.clone();
-                v.history.push(v.code.clone());
+                v.history.push(std::mem::replace(&mut v.code, req.body.clone()));
                 if fault != Fault::MarkerStaysFalse {
                     v.code_by = who.to_string();
                 }
@@ -148,7 +157,25 @@ impl State {
         let Some(v) = self.verbs.get_mut(route) else { return problem(404, "not-found") };
         let owner = v.policy.get("owner").and_then(Value::as_str) == Some(who);
         let writer = owner || names(v.policy.get("write"), who);
+        let missing = matches!((fault, prop), (Fault::NoRollback, "rollback") | (Fault::NoHistory, "history"));
+        if missing {
+            return problem(404, "not-found");
+        }
         match (req.method.as_str(), prop) {
+            ("OPTIONS", _) => {
+                let allow = match prop {
+                    "policy" => "GET, HEAD, PUT, PATCH, OPTIONS",
+                    "code" if fault == Fault::NoCodePut => "GET, HEAD, DELETE, OPTIONS",
+                    "code" => "GET, HEAD, PUT, DELETE, OPTIONS",
+                    "history" => "GET, HEAD, OPTIONS",
+                    _ => "POST, OPTIONS",
+                };
+                Reply::empty(204).with_header("allow", allow)
+            }
+            ("GET", "history") if writer => {
+                let entries: Vec<Value> = v.history.iter().rev().map(|c| json!({"sha256": tag_of(c)})).collect();
+                Reply::json(200, json!({"sha256": tag_of(&v.code), "history": entries}))
+            }
             ("GET", "policy") => Reply::json(200, Value::Object(v.policy.clone())),
             ("PUT", "policy") => {
                 let stores = owner || matches!(fault, Fault::PolicyWriteAccepted | Fault::RefusedPolicyStored);
@@ -163,11 +190,16 @@ impl State {
                     problem(403, "forbidden")
                 }
             }
-            ("GET", "code") => Reply { content_type: "application/wasm", ..Reply::empty(200) }
-                .with_header("etag", &format!("\"{}\"", tag_of(&v.code))),
-            ("PUT", "code") if owns_anchor && writer => {
-                v.code = req.body.clone();
-                v.history.push(v.code.clone());
+            ("GET", "code") => {
+                let reply = Reply { content_type: "application/wasm", ..Reply::empty(200) };
+                if fault == Fault::NoCodeTag {
+                    return reply;
+                }
+                // Strong and opaque: nothing says an entity tag is the content's hash.
+                reply.with_header("etag", &format!("\"rev-{}\"", v.history.len()))
+            }
+            ("PUT", "code") if owns_anchor && writer && fault != Fault::NoCodePut => {
+                v.history.push(std::mem::replace(&mut v.code, req.body.clone()));
                 if fault != Fault::MarkerStaysFalse {
                     v.code_by = who.to_string();
                 }
@@ -181,7 +213,9 @@ impl State {
                 let Some(code) = v.history.iter().find(|c| body["sha256"] == tag_of(c).as_str()).cloned() else {
                     return problem(404, "not-found");
                 };
-                v.history.push(std::mem::replace(&mut v.code, code));
+                if fault != Fault::RollbackRestoresNothing {
+                    v.history.push(std::mem::replace(&mut v.code, code));
+                }
                 if fault != Fault::MarkerStaysTrue {
                     v.code_by = who.to_string();
                 }
@@ -224,7 +258,7 @@ impl State {
         if (req.method.as_str(), path.as_str()) == ("POST", "modules") {
             return self.deploy(req, who, fault);
         }
-        for prop in ["policy", "code", "rollback"] {
+        for prop in ["policy", "code", "history", "rollback"] {
             if let Some(route) = path.strip_suffix(&format!("/{prop}")).filter(|r| r.contains(':')) {
                 return self.property(req, who, route, prop, fault);
             }
@@ -384,9 +418,64 @@ fn a_grantee_policy_write_that_is_accepted_fails() {
 #[test]
 fn a_grantee_delete_that_is_accepted_fails() {
     assert_caught(MANAGE, Fault::DeleteAccepted, Q_MANAGE_DELETE, ("bob", "DELETE", "/code", 204));
+    // The quoted words are the registry's, not the draft's.
+    let (srv, _) = server(FEATURES, Fault::DeleteAccepted);
+    let rep = run(&srv, MANAGE);
+    assert!(rep.detail(MANAGE).contains("registry"), "the note must name its source: {}", rep.dump());
 }
 
 #[test]
 fn a_refused_policy_write_that_is_stored_fails() {
     assert_caught(MANAGE, Fault::RefusedPolicyStored, Q_MANAGE_POLICY, ("bob", "PUT", "/policy", 403));
+}
+
+#[test]
+fn the_rollback_target_does_not_come_from_the_code_tag() {
+    for fault in [Fault::None, Fault::NoCodeTag] {
+        let (srv, state) = server(FEATURES, fault);
+        let rep = run(&srv, &ALL.join(","));
+        for id in ALL {
+            assert_eq!(rep.tag(id), "PASS", "{fault:?}: {id}: {}", rep.dump());
+        }
+        assert!(happened(&state, "alice", "GET", "/history", 200), "{fault:?}: the history was never read");
+        assert!(happened(&state, "bob", "POST", "/rollback", 204), "{fault:?}: no rollback by the grantee");
+    }
+}
+
+#[test]
+fn a_server_without_a_property_the_rollback_needs_skips_or_drops_the_control() {
+    // The fault, the property the notes must name, and the request that found it missing.
+    for (fault, property, status) in
+        [(Fault::NoRollback, "rollback", 404), (Fault::NoHistory, "history", 404), (Fault::NoCodePut, "code", 204)]
+    {
+        let (srv, state) = server(FEATURES, fault);
+        let rep = run(&srv, &ALL.join(","));
+        for id in [GRANTEE, OWNED] {
+            assert_eq!(rep.tag(id), "SKIP", "{fault:?}: {id}: {}", rep.dump());
+            assert!(rep.detail(id).contains(property), "{fault:?}: {id}: must name {property}: {}", rep.dump());
+        }
+        assert_eq!(rep.tag(MANAGE), "PASS", "{fault:?}: {}", rep.dump());
+        let note = rep.detail(MANAGE);
+        assert!(note.contains("control") && note.contains(property), "{fault:?}: {}", rep.dump());
+        let asked = happened(&state, "alice", "OPTIONS", &format!("/{property}"), status);
+        assert!(asked, "{fault:?}: the property's OPTIONS was never asked");
+        assert!(!happened(&state, "bob", "POST", "/rollback", 204), "{fault:?}: no rollback was possible");
+        assert!(happened(&state, "bob", "DELETE", "/code", 403), "{fault:?}: the grantee's delete was never tried");
+    }
+}
+
+#[test]
+fn a_rollback_that_restores_nothing_fails() {
+    for id in ALL {
+        let (srv, state) = server(FEATURES, Fault::RollbackRestoresNothing);
+        let rep = run(&srv, id);
+        assert_eq!(rep.tag(id), "FAIL", "{id}: {}", rep.dump());
+        let detail = rep.detail(id);
+        assert!(
+            detail.contains("rollback") && detail.contains(Q_ROLLBACK_RESTORES),
+            "{id}: the note must name the rollback and quote '{Q_ROLLBACK_RESTORES}': {}",
+            rep.dump()
+        );
+        assert!(happened(&state, "bob", "POST", "/rollback", 204), "{id}: the faulty rollback was never made");
+    }
 }
