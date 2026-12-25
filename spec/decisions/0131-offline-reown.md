@@ -132,10 +132,6 @@ pub(crate) fn run(env: &Env<'_>, req: &ReownRequest, progress: &mut Progress,
 `admin_reown.rs` keeps what only HTTP has: the gates, authentication, the operator match, the
 blocking task with its span, the panic catch and the `tracing` call that writes the audit line.
 
-The extraction lands first, as a change with no observable effect: `admin_reown_tests.rs`,
-`adr0111_reown_log_lines.rs`, `object-binding-test.sh` and the conformance suite pass unchanged on
-both executor backends. The command does not land before the extraction.
-
 ### D3. The filesystem store
 
 The checks run in this order, and each runs before anything after it:
@@ -167,9 +163,8 @@ the change to ADR-0125 D1, which has every offline command hold the lock.
 
 ### D4. PostgreSQL: one more node
 
-Recommended, and decided here unless the maintainer rules otherwise: the command runs beside live servers
-with no flag. It connects as a process-isolation worker does (`pg::connect_worker`: no migrations,
-separate query and lock pools), and to the cluster it is one more node.
+The command runs beside live servers with no flag. It connects as a process-isolation worker does
+(`pg::connect_worker`: no migrations, separate query and lock pools), and to the cluster it is one more node.
 
 - Each object step takes the advisory locks every node's object writes take
   (`PgCoordinator::with_locks`), so a live data-plane write and the move serialize per object, and

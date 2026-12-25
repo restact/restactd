@@ -127,13 +127,11 @@ host's script tiers; advertising it would need an x-restact schema member, a sta
 ### D7 — A JavaScript verb can return the bytes it read
 
 `value_to_bytes` (js-runner `lib.rs:548`) JSON-encodes every non-string, so `return b.data` gives
-`{"0":137,...}`. A returned `Uint8Array` or `ArrayBuffer` passes through as raw bytes, as Python's
-`bytes` already does (py-runner `lib.rs:497`), completing ADR-0053's read-time transform.
-Separable; it can ship under its own issue. The runner reads the bytes with `unsafe`
-(`as_bytes`), which is sound here: no JS runs between taking the slice and copying it, and
-rquickjs 0.14 returns `None` for a detached buffer or an out-of-bounds view, which the
-runner reports as a `script-error` rather than an empty or `{}` body; runner unit tests pin both
-cases.
+`{"0":137,...}`. A returned `Uint8Array` or `ArrayBuffer` passes through as raw bytes, as Python's `bytes`
+already does (py-runner `lib.rs:497`), completing ADR-0053's read-time transform. The runner reads the bytes
+with `unsafe` (`as_bytes`), which is sound here: no JS runs between taking the slice and copying it, and
+rquickjs 0.14 returns `None` for a detached buffer or an out-of-bounds view, which the runner reports as a
+`script-error` rather than an empty or `{}` body; runner unit tests pin both cases.
 
 ## Alternatives considered
 

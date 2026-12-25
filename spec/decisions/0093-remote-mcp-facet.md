@@ -115,10 +115,9 @@ where a counterpart exists. The six tools are `call_function`, `call_action`, `g
 
 - **`call_function`** and **`call_action`** — invoke a verb by its **concrete** route (`route`, `input`):
   function → GET, action → POST. Kind resolution is template-aware exactly as the bridge's
-  `Catalog::kind_for_route`: the caller supplies the concrete instantiation
-  (`ws/w1:rowCreate`), never a template spelling, and the facet resolves it against the
-  discovery document's advertised routes — an unknown route refuses without touching the
-  data plane. Each tool refuses the other kind (ADR-0211 D3).
+  `restact::route::resolve_route_kind`: the caller supplies the concrete instantiation (`ws/w1:rowCreate`),
+  never a template spelling, and the facet resolves it against the discovery document's advertised routes — an
+  unknown route refuses without touching the data plane. Each tool refuses the other kind (ADR-0211 D3).
 - **`get_operation`** — reads an operation by name, `operations/<id>` (ADR-0211 D4).
 - **`list_verbs`** — the discovery document's verb inventory (route templates, kinds,
   descriptions) as data, so an MCP-only client can learn what the call tools can address

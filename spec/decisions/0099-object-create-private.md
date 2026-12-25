@@ -141,20 +141,18 @@ anchor it writes under), so `effective.allows_write(principal)` is trivially tru
 execute-admitted caller drive a verb to plant **any** policy on **any** new object under the
 owner's tree. Hence the strict form, with neither fallback.
 
-**The gate is principal-based, not frame-kind-based.** It does not ask whether the frame is
-switched. In a `runs_as=caller` frame the principal is the real caller, and the gate admits
-exactly the callers who could already `PUT` the same record with their own bearer — the anchor's
-owner — so no authority is created there either; a caller who does not own the anchor is refused,
-which is precisely the product failure the elevated frame exists to route around. The function is
-*useful* in a `runs_as=owner` frame and *harmless* outside one; a frame-kind test would add a
-concept the object interface does not otherwise have (ADR-0080 deliberately made `path`
-frame-kind-blind) for no authority gain. Conjunct (e) is met as stated: in a switched frame the
-real caller's identity, roles, groups and claims never enter the decision — the acceptance case
-(alice owns what bob triggered) is exactly this. The absolute is scoped to **identity**: the
-`path` and `subject` arguments are input, caller-influenced or not, and they do decide the
-*outcome* — which target is tested, which grant is named — but they confer no authority the
-frame's principal lacks; every test they select is evaluated against that principal and the
-anchor's stored policy alone.
+**The gate is principal-based, not frame-kind-based.** It does not ask whether the frame is switched. In a
+`runs_as=caller` frame the principal is the real caller, and the gate admits exactly the callers who could
+already `PUT` the same record with their own bearer — the anchor's owner — so no authority is created there
+either; a caller who does not own the anchor is refused, which is precisely the product failure the elevated
+frame exists to route around. The function is *useful* in a `runs_as=owner` frame and *harmless* outside one;
+a frame-kind test would add a concept the object interface does not otherwise have (ADR-0080 deliberately made
+`path` frame-kind-blind) for no authority gain. Conjunct (e) is met as stated: in a switched frame the real
+caller's identity, roles, groups and claims never enter the decision: alice owns what bob triggered. The
+absolute is scoped to **identity**: the `path` and `subject` arguments are input, caller-influenced or not,
+and they do decide the *outcome* — which target is tested, which grant is named — but they confer no authority
+the frame's principal lacks; every test they select is evaluated against that principal and the anchor's
+stored policy alone.
 
 ### D3 — Existence: two tests, decided under the target's write lock (conjunct (a), tightened)
 
@@ -181,8 +179,7 @@ critical section, against the freshly reloaded attrs — the same place
    empty; `ws/A/notes/n1…n99` holding other editors' content) is an ordinary state in this store,
    and planting the record there would re-policy every child one segment up — the same hole as
    test 1, one level higher. Refused `forbidden`, `'<path>' has descendants`. After the refusal,
-   `nearest_marked_anchor("ws/A/notes/n1")` still resolves to the outer anchor — the acceptance
-   test pins that, not merely the 403.
+   `nearest_marked_anchor("ws/A/notes/n1")` still resolves to the outer anchor.
 
 **Never a rewrite.** There is no path by which the function touches an existing `$policy`;
 the marked-self rewrite rule (ADR-0064, in `may_set_policy`) is never consulted.
@@ -301,8 +298,7 @@ read; this ADR claims no more.
   `set-at-if`'s is.
 - **Runs in the worker under `RESTACT_ISOLATION=process`, like `set-at`.** It is a store write,
   not a credentialed egress; `ExecCtx` is constructed identically in parent and worker
-  (ADR-0085 D1), so no `typed-call-unavailable-under-isolation` refusal applies. The acceptance suite
-  pins this.
+  (ADR-0085 D1), so no `typed-call-unavailable-under-isolation` refusal applies.
 
 ### D7 — Discovery: the token is advertised when, and only when, a call can succeed
 

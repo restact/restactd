@@ -308,8 +308,8 @@ No deployed verb's source has to change. The observable changes:
 
 ### D8. Stored script verbs, and no stringifying shim
 
-- A stored script verb stays bound to the runner it was deployed with (restactd#517), so a release that
-  carries D1 requires a redeploy of every stored script verb.
+- A stored script verb stays bound to the runner it was deployed with (restactd#517), so one whose
+  runner was built before D1 answers `500` until it is redeployed.
 - Typed storage ships only with the D1 carrier. A data plane that stores typed values behind a shim
   that stringifies them at the WIT breaks verbs: a stored `5` reads as `"5"`, a `set-at-if` with
   `expected "5"` never matches, so a retry loop spins to its limit, and a read-modify-write turns the

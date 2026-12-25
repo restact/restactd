@@ -88,7 +88,7 @@ the line on single ASCII spaces and read each field at its first occurrence. `pa
 **Scope.** `RESTACT_ACCESS_LOG` covers every emitting site: the bare-object data plane, the
 `?meta=…` facet read, the accessor-dispatch exit, the `GET /act` listing, the SSE subscribe arm (a
 synthetic `method=GET-SSE`), registration create and delete, the sub-token mint (at `/tokens/sub`,
-without the `/act` prefix), the grant and token routes (`/act/tokens/grants`, `/tokens/exchange`,
+without the `/act` prefix), the grant and token routes (`/act/tokens/grants`, `/act/tokens/exchange`,
 grant redeem) and the MCP facet (synthetic method `MCP`). The authoritative list is the operator
 row in [`docs/configuration.md`](../../docs/configuration.md). `RESTACT_ACCESS_LOG_INVOCATIONS` (default off, inert unless
 `RESTACT_ACCESS_LOG` is on) extends the same line to verb invocations, one line per invocation, with

@@ -198,7 +198,7 @@ Discovery, `/openapi.json` and the facet run in the parent process on both backe
 `ProcessExecutor::descriptors`, `verb_policy` and `readers_can_read` delegate to the parent's
 registry and store (`process_exec.rs`). `shape` runs where the verb runs and reads the same registry
 and store as its `properties` and `children`. `readers:` decisions go through the store abstraction,
-which Mem, Fs and PostgreSQL already answer alike. Every test cell below runs on both backends.
+which Mem, Fs and PostgreSQL already answer alike.
 
 ## Standard text
 
@@ -279,7 +279,6 @@ For restact/restact#47, against the draft on `main`:
   `policy` reads would answer `404 not-found`. `OPTIONS` would be left alone, since it is not an
   invocation. Every refusal cell whose caller cannot see the verb flips, including
   `born_private_fresh_upload_is_owner_only` and `AUTHZ/BORN-PRIVATE`. Lost for D8's five reasons.
-  It stays available if P4 is kept: it then adds the delta, and D8's tests flip.
 
 ## Consequences
 
@@ -292,22 +291,22 @@ For restact/restact#47, against the draft on `main`:
 - Each request evaluates one policy per verb, plus a store read per distinct `readers:` path. On
   PostgreSQL that adds latency in proportion to those paths.
 - `verb-not-deployed` keeps meaning "nothing is deployed there".
-- The bridge fetches `/openapi.json` anonymously, by design, so its cached document never holds one
-  caller's view. It loses generated operations for private verbs, but declared schemas reach tools
-  from authenticated discovery first (ADR-0137 D8).
+- The bridge's shared copy of `/openapi.json` is fetched anonymously, so it never holds one caller's view.
+  With a bearer the bridge also fetches the document as that caller and does not cache it. It loses generated
+  operations for private verbs, but declared schemas reach tools from authenticated discovery first (ADR-0137
+  D8).
 
 ## Channel reach
 
 - **HTTP API**: filtered listing, `Vary`/`private`, `401` on a bad credential.
 - **Host `/mcp` facet**: `list_verbs` filtered; `tools/list` unchanged.
 - **`restact mcp` bridge**: `tools/list` is built from discovery fetched with the request's bearer,
-  so the catalog becomes per caller. `refresh_catalog` writes one shared `catalog` and `list_tools`
-  reads it back, so under per-request bearer passthrough two concurrent callers could each be served
-  the other's catalog. The bridge builds each response from the catalog fetched with that request's
-  credential and keys any shared snapshot by a credential fingerprint. `call_tool` stays safe: the
-  host authorizes each call with the caller's bearer, and a route's kind is the same for everyone.
-- **`plugins/` skills**: the cheat-sheets change. `verify-discovery.sh` checks structure
-  anonymously and needs no change.
+  so the catalog is per caller. The bridge builds each response from the catalog fetched with that
+  request's credential and stores none, so two concurrent callers under per-request bearer passthrough
+  never get each other's tools. `call_tool` stays safe: the host authorizes each call with the
+  caller's bearer, and a route's kind is the same for everyone.
+- **`plugins/` skills**: the cheat-sheets describe the filtered listing. `verify-discovery.sh` checks
+  structure anonymously and needs no change.
 
 ## Residual risk
 

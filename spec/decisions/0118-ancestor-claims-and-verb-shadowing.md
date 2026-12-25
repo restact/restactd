@@ -163,16 +163,14 @@ The defender is the owner of an existing object, plus every visitor who acts on 
   - **Sites.** It applies at every creating site: the six `check_creation_gate` sites listed in
     ADR-0085 D3 (`write_object_props_pre`, `object_put_blob`, the buffered bound `object.set`
     commit, `persist_atomic`, `buffer_foreign_set`, `secret_mount_put`).
-  - **What counts as creating.** A creating write is one where the object had no stored state
-    before this write. Each creating site computes that value once, under the object lock, as
-    `fresh.is_empty()`. That is the local it already uses to stamp `$owner` and provenance
-    (`data.rs:1279`/`:1375`, `:1462`; `wasm_exec.rs:879`, `:1160`), and the site passes that same
-    local to the creation-admission function as `creates`. The guard never derives creation for
-    itself, whether from `$owner` absence or any other test. `secret_mount_put` is the one site
-    whose own local is "`$owner` absent" (`data.rs:585`). It passes `fresh.is_empty()`, and its
-    `$owner` stamping of a legacy ownerless slot (`:669`, against ADR-0111 D1) stays the
-    separately filed issue. Test: A-engineer-3's cell, an update to an existing ownerless object
-    that has a foreign descendant succeeds, at each of the five sites.
+  - **What counts as creating.** A creating write is one where the object had no stored state before this
+    write. Each creating site computes that value once, under the object lock, as `fresh.is_empty()`. That is
+    the local it already uses to stamp `$owner` and provenance (`data.rs:1279`/`:1375`, `:1462`;
+    `wasm_exec.rs:879`, `:1160`), and the site passes that same local to the creation-admission function as
+    `creates`. The guard never derives creation for itself, whether from `$owner` absence or any other test.
+    The mount's `seal` passes its own test: sealing a slot that has no owner is a rotation and adds no
+    `$owner` (ADR-0111 D1). Test: A-engineer-3's cell, an update to an existing ownerless object that has a
+    foreign descendant succeeds, at each of the five sites.
   - **One admission function.** Every creating site calls one engine creation-admission function
     with an explicit origin (D1). A later parent-authority rule (H2) plugs into the same function.
   - **Placement.** The function runs after the site's complete write authorization, immediately
@@ -249,18 +247,17 @@ The defender is the owner of an existing object, plus every visitor who acts on 
       with the range in `Index Cond` and the index name `object_attrs_path_pattern`. A primary-key
       walk is also an "Index Scan", so a test that checks only the node type would pass it.
     - Any latency assertion pins `synchronize_seqscans = off`.
-  - **The bound.** The walk visits at most K rows, and registry definitions count toward K. The
-    step-1b-i bench sets K's value on Mem, Fs and PG, starting at 10,000, and this ADR records the
-    result. K becomes an env var only on evidence. At the bound the write is refused exactly as a
-    found claim is: 409, `ancestor-claim` and the one detail text (D4). Nothing the caller can see
-    distinguishes the two outcomes; the operator log names the cause. The write span carries the
-    visited count. CI asserts only deterministic quantities on each backend: the plan shape, and
-    rows visited ≤ K on a seeded prefix of K+1 of the writer's own rows. It asserts no latency.
-    The two `#[ignore]` benches (`probe_bench_ten_thousand_own_rows`, `pg_a_ancestry_bench_*`) time
-    one probe over a prefix of exactly K = 10,000 own rows, so the walk runs to the bound. Measured
-    2026-10-26: Mem 97 ms, Fs 342 ms, PostgreSQL 41 ms. K stays 10,000 and is not an env var.
-    The bound's form is not mixed with a distinct refusal for some bounds (Q7), so the covering
-    index on `((attrs->>'$owner'), object_path text_pattern_ops)` is not needed.
+  - **The bound.** The walk visits at most K rows, and registry definitions count toward K. K is 10,000, set
+    from the benches below on Mem, Fs and PG, and becomes an env var only on evidence. At the bound the write
+    is refused exactly as a found claim is: 409, `ancestor-claim` and the one detail text (D4). Nothing the
+    caller can see distinguishes the two outcomes; the operator log names the cause. The write span carries
+    the visited count. CI asserts only deterministic quantities on each backend: the plan shape, and rows
+    visited ≤ K on a seeded prefix of K+1 of the writer's own rows. It asserts no latency. The two `#[ignore]`
+    benches (`probe_bench_ten_thousand_own_rows`, `pg_a_ancestry_bench_*`) time one probe over a prefix of
+    exactly K = 10,000 own rows, so the walk runs to the bound. Measured 2026-10-26: Mem 97 ms, Fs 342 ms,
+    PostgreSQL 41 ms. K stays 10,000 and is not an env var. The bound's form is not mixed with a distinct
+    refusal for some bounds (Q7), so the covering index on `((attrs->>'$owner'), object_path
+    text_pattern_ops)` is not needed.
   - **Cost.** Creating a leaf, the common case, costs one empty seek. Otherwise the walk visits P's
     own descendants of X in path order until the first foreign row or definition, or until K. A
     principal with K or more own descendants under an absent X needs the operator to create X
@@ -693,11 +690,12 @@ Details pass through) and the `plugins/` skills all see the same 409 and detail.
   children and to prefer server-unique ids for children.
 - H6's sentence goes in `plugins/restact-client/skills/restact-auth-tokens/SKILL.md` and
   `plugins/README.md`.
-- restact-mcp: the `host_features` flag (D5), `kind_for_route` in D8 order, the operator signal kept
-  out of its forwarded header set (D1), and an error hint for `ancestor-claim` if the bridge maps
-  codes to hints. One assertion in `cli/scripts/mcp/m7-data-blobs.sh`: `put_object` above a foreign
-  object returns a tool result with `isError: true`, never a JSON-RPC error, and both its first
-  text line and `structuredContent.detail` contain "not retryable".
+- restact-mcp: the `host_features` flag (D5), route kinds resolved in D8 order
+  (`restact::route::resolve_route_kind`), the operator signal kept out of its forwarded header set (D1), and
+  an error hint for `ancestor-claim` if the bridge maps codes to hints. One assertion in
+  `cli/scripts/mcp/m7-data-blobs.sh`: `put_object` above a foreign object returns a tool result with `isError:
+  true`, never a JSON-RPC error, and both its first text line and `structuredContent.detail` contain "not
+  retryable".
 
 ## Residual risk
 
@@ -713,16 +711,15 @@ Details pass through) and the `plugins/` skills all see the same 409 and detail.
   action and a follow-up ADR. Until then, use ADR-0062 anchors with `governed-creation`, ids that
   cannot be predicted, and container objects created before their children.
 
-  The parent-authority issue on restact/restactd is filed before this ADR is accepted (#389), with one type label, an `area:*` label and the Program field. It records
-  the triggers (embedder flows that hit it; the first deployment that needs a non-owner to create
-  beneath another principal's object without the operator; the first reported squat); the `create`
-  policy action and its two consent sources, a `create` grant on the existing ancestor from its
-  owner and a `create` grant on the absent X from the owner of the objects below, which is the only
-  delegation the invariant permits (a governed-creation `write` grant counts as neither); the cases
-  to evaluate (workspace-name squatting, an owner-and-agent tree); the creation-admission
-  function (D2) as the point where it plugs in; and, as design inputs, the nearest-ancestor
-  admission (Q1(f)) with Security's conditions, DX's designated-owner creation and a link to a
-  future parent-required hierarchy-mode ADR. Orphan definitions stay in this ADR.
+  The parent-authority issue (#389) records the triggers (embedder flows that hit it; the first deployment
+  that needs a non-owner to create beneath another principal's object without the operator; the first reported
+  squat); the `create` policy action and its two consent sources, a `create` grant on the existing ancestor
+  from its owner and a `create` grant on the absent X from the owner of the objects below, which is the only
+  delegation the invariant permits (a governed-creation `write` grant counts as neither); the cases to
+  evaluate (workspace-name squatting, an owner-and-agent tree); the creation-admission function (D2) as the
+  point where it plugs in; and, as design inputs, the nearest-ancestor admission (Q1(f)) with Security's
+  conditions, DX's designated-owner creation and a link to a future parent-required hierarchy-mode ADR. Orphan
+  definitions stay in this ADR.
 - **H3, denial by planting.** A foreign object planted under a predictable path blocks creation of
   its ancestor. Planting needs no authentication: action invocation stays open to anonymous callers
   under M3, and a run-as-caller verb's creating write stamps the anonymous owner, so any public

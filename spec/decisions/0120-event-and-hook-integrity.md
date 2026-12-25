@@ -39,14 +39,13 @@ or line feed. A verb can kill every SSE stream on a topic, and on each of its an
 streams, by publishing `"a\nb"`, and the replay ring hands the same event back on reconnect. That
 is restact#408.
 
-**Hooks.** `fire_hook` resolves `onCreate`/`onChange`/`onDelete` up the ancestry with
-`resolve_def` and runs the hook as `registrant_principal(owner)`, with the payload
-`{event, object, subject, actor?}`. It never asks whether that owner may read the object. A hook
-defined on an ancestor therefore learns the path, the event, the time and the writer of every
-write to a descendant, including one whose own `$policy` shuts the hook's owner out. That is the
-same metadata class ADR-0110 closed for subscriptions, reached through a different mechanism
-(restact#307). ADR-0118 (proposed) names lifecycle hooks as one of the consumers that make ancestor
-squatting worth doing.
+**Hooks.** `fire_hook` resolves `onCreate`/`onChange`/`onDelete` up the ancestry with `resolve_def` and runs
+the hook as `registrant_principal(owner)`, with the payload `{event, object, subject, actor?}`. It never asks
+whether that owner may read the object. A hook defined on an ancestor therefore learns the path, the event,
+the time and the writer of every write to a descendant, including one whose own `$policy` shuts the hook's
+owner out. That is the same metadata class ADR-0110 closed for subscriptions, reached through a different
+mechanism (restact#307). ADR-0118 names lifecycle hooks as one of the consumers that make ancestor squatting
+worth doing.
 
 **Deny attenuation.** ADR-0110 D2 added a rule to the draft's §Verb subscriptions: on a server that
 accepts `deny` rules, a `deny` keyed on a role, group, scope or claim must match the attenuated
