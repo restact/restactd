@@ -1,6 +1,7 @@
 //! The `restact grant` commands and grant contexts, through the binary against a mock host.
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
+use crate::config_lock::{hold, start};
 use crate::grant_support::*;
 use restact::grant::GrantRecord;
 use std::io::Write as _;
@@ -619,16 +620,21 @@ async fn context_show_and_rm_lifecycle_and_failure_modes() {
         let id = h.id();
         let d = Dir::new("ctxrmlate");
         both(&d, &h);
-        std::fs::write(d.0.join("config.lock"), "").unwrap();
-        let guard = ReadOnly::new(&d.0);
-        let o = restact(&d, &[], None, &["context", "rm", "agent"]);
-        drop(guard);
-        assert_ne!(o.code, 0, "ctxrmlate: {}", o.all());
+        let grant_lock = d.grants().join("agent.lock");
+        let held = hold(&grant_lock);
+        let mut cmd = start(&d, &d.config(), "", &["context", "rm", "agent"]);
+        cmd.waits_for(&grant_lock);
+        // A non-empty directory in the config's place refuses the save, after the record is gone.
+        std::fs::remove_file(d.config()).unwrap();
+        std::fs::create_dir_all(d.config().join("x")).unwrap();
+        drop(held);
+        let (code, said) = cmd.finish();
+        assert_ne!(code, 0, "ctxrmlate: the save did not fail");
         assert!(!d.grant_file("agent").exists(), "the record was deleted before the failure");
         assert!(
-            o.err.contains("stays live") && o.err.contains(&format!("restact grant rm -- {id}")),
+            said.contains("stays live") && said.contains(&format!("restact grant rm -- {id}")),
             "ctxrmlate: {}",
-            o.err
+            said.replace(SECRET0, "[redacted]").replace(USER_TOKEN, "[redacted]")
         );
     }
 }
@@ -653,18 +659,30 @@ async fn grant_rm_set_ls_and_damaged_record() {
     }
 
     // 2. grant rm keeps local state when revoke fails.
-    {
+    for (status, exit) in [(500u16, 1), (403, 4)] {
         let h = grant_host(900).await;
         let id = h.id();
-        h.with(|s| s.delete_status = 500);
-        let d = Dir::new("grmfail");
+        h.with(|s| s.delete_status = status);
+        let d = Dir::new(&format!("grmfail-{status}"));
         both(&d, &h);
         let before = std::fs::read_to_string(d.grant_file("agent")).unwrap();
         let o = restact(&d, &[], None, &["--context", "main", "grant", "rm", "agent", "--yes"]);
-        assert_eq!(o.code, 1, "grmfail: {}", o.all());
+        assert_eq!(o.code, exit, "grmfail {status}: {}", o.all());
         assert!(o.err.contains(id.as_str()), "the failure names the grant id: {}", o.err);
         assert_eq!(std::fs::read_to_string(d.grant_file("agent")).unwrap(), before, "grmfail record kept");
         assert!(std::fs::read_to_string(d.config()).unwrap().contains("[contexts.agent]"), "grmfail config kept");
+    }
+
+    // A grant the host no longer knows is forgotten locally.
+    {
+        let h = grant_host(900).await;
+        h.with(|s| s.delete_status = 404);
+        let d = Dir::new("grmgone");
+        both(&d, &h);
+        let o = restact(&d, &[], None, &["--context", "main", "grant", "rm", "agent", "--yes"]);
+        assert_eq!(o.code, 0, "grmgone: {}", o.all());
+        assert!(!d.grant_file("agent").exists(), "grmgone file gone");
+        assert!(!std::fs::read_to_string(d.config()).unwrap().contains("[contexts.agent]"), "grmgone config gone");
     }
 
     // 3. grant rm without --yes off a terminal revokes nothing.

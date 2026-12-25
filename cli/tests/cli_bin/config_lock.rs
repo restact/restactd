@@ -22,7 +22,7 @@ const GIVEN: &str = "test-bearer-597";
 const DEADLINE: Duration = Duration::from_secs(45);
 
 /// A started command, killed if a failing test leaves it running.
-struct Running {
+pub(crate) struct Running {
     child: Child,
     status: Option<i32>,
 }
@@ -48,7 +48,7 @@ fn command(program: &str, d: &Dir, config: &Path) -> Command {
     c
 }
 
-fn start(d: &Dir, config: &Path, stdin: &str, args: &[&str]) -> Running {
+pub(crate) fn start(d: &Dir, config: &Path, stdin: &str, args: &[&str]) -> Running {
     let mut child = command(env!("CARGO_BIN_EXE_restact"), d, config).args(args).spawn().unwrap();
     // A command that reads nothing may exit before the write.
     let _ = child.stdin.take().unwrap().write_all(stdin.as_bytes());
@@ -69,7 +69,7 @@ impl Running {
     }
 
     /// The exit code and everything the command printed, unredacted.
-    fn finish(&mut self) -> (i32, String) {
+    pub(crate) fn finish(&mut self) -> (i32, String) {
         until("the command to finish", || self.exited());
         let mut said = String::new();
         self.child.stdout.take().unwrap().read_to_string(&mut said).unwrap();
@@ -99,7 +99,7 @@ impl Running {
     }
 
     /// Returns once the command is waiting for the lock `file`, and fails if it finishes instead.
-    fn waits_for(&mut self, file: &Path) {
+    pub(crate) fn waits_for(&mut self, file: &Path) {
         until("the command to reach the lock", || {
             assert!(!self.exited(), "the command finished while {} was held", name_of(file));
             self.has_open(file)
@@ -120,7 +120,7 @@ fn until(what: &str, mut done: impl FnMut() -> bool) {
 }
 
 /// The lock on `path`, held until the returned file is dropped.
-fn hold(path: &Path) -> File {
+pub(crate) fn hold(path: &Path) -> File {
     std::fs::create_dir_all(path.parent().unwrap()).unwrap();
     let f = File::options().read(true).write(true).create(true).truncate(false).open(path).unwrap();
     f.lock().unwrap();
