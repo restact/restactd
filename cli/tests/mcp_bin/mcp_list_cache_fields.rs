@@ -1,5 +1,5 @@
-//! SEP-2549 pins: every list/read result restact-mcp returns to a `2026-07-28` peer carries a
-//! numeric `ttlMs` and a `cacheScope`. rmcp models both as optional (older protocol
+//! SEP-2549 pins: every tools and resources list/read result restact-mcp returns to a `2026-07-28` peer
+//! carries `ttlMs` 0 and `cacheScope` `private`, so a shared cache never holds one bearer's data. rmcp models both as optional (older protocol
 //! versions lack them) and `with_all_items`/`ReadResourceResult::new` leave them unset, so
 //! a strict `2026-07-28` client (Claude Code 2.1.294) rejected `tools/list` and
 //! `resources/list` outright. Black-box: spawn the real binary on stdio against a stub host.
@@ -56,8 +56,8 @@ fn stub_host() -> String {
     url
 }
 
-/// Spawns restact-mcp on stdio; `exchange` is a list of `(id, request)` pairs sent in order
-/// after the handshake closure runs. Returns the responses keyed by request id.
+/// Spawns restact-mcp on stdio, sends `handshake` and then `requests`, each after the previous one's answer.
+/// Returns the answers to `requests`, in order.
 fn session(handshake: Vec<Value>, requests: Vec<Value>) -> Vec<Value> {
     let host = stub_host();
     let mut child = Command::new(env!("CARGO_BIN_EXE_restact"))
@@ -131,12 +131,9 @@ fn req_2026(id: u64, method: &str, mut params: Value) -> Value {
 
 fn assert_cache_fields(method: &str, resp: &Value) {
     let result = resp.get("result").unwrap_or_else(|| panic!("{method}: no result in {resp}"));
-    assert!(result["ttlMs"].is_u64(), "{method}: ttlMs must be a number, got {:?}", result.get("ttlMs"));
-    assert!(
-        matches!(result["cacheScope"].as_str(), Some("public" | "private")),
-        "{method}: cacheScope must be public|private, got {:?}",
-        result.get("cacheScope")
-    );
+    assert_eq!(result["ttlMs"], 0, "{method}: {resp}");
+    assert_eq!(result["cacheScope"], "private", "{method}: {resp}");
+    assert_eq!(result["resultType"], "complete", "{method}: {resp}");
 }
 
 #[test]
@@ -173,4 +170,8 @@ fn a_2025_06_18_peer_still_negotiates_and_lists() {
     );
     assert!(out[0]["result"]["tools"].as_array().is_some_and(|t| !t.is_empty()));
     assert!(out[1]["result"]["resources"].is_array());
+    // `resultType` is a `2026-07-28` member: an older peer's result does not carry it.
+    for resp in &out {
+        assert!(resp["result"].get("resultType").is_none(), "{resp}");
+    }
 }

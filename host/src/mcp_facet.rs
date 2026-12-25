@@ -1495,8 +1495,8 @@ mod tests {
         let (status, body) = tools_list_2026(&on).await;
         assert_eq!(status, StatusCode::OK, "{body}");
         assert_eq!(body["result"]["tools"].as_array().map(Vec::len), Some(6), "{body}");
-        assert!(body["result"]["ttlMs"].is_u64(), "ttlMs must be a number: {body}");
-        assert!(matches!(body["result"]["cacheScope"].as_str(), Some("public" | "private")), "cacheScope: {body}");
+        assert_eq!(body["result"]["ttlMs"], 0, "{body}");
+        assert_eq!(body["result"]["cacheScope"], "private", "{body}");
 
         for id in [1, 2] {
             let (status, body) = mcp_call(&on, None, tools_list_body(id)).await;
