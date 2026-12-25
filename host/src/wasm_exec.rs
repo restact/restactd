@@ -6066,11 +6066,27 @@ fn raised_by_verb(r: &std::result::Result<Vec<u8>, InvokeError>, is_script: bool
     }
 }
 
-/// When a frame's checks must be done: the first of the walls now running (its own and every ancestor's), the
-/// tree's and the worker's.
+/// The first of the walls now running (the frame's own and every ancestor's), the tree's and the worker's: when a
+/// preparation must be done, and the checks of a frame that gets no extra time.
 fn frame_ends(tree: &TreeDeadline) -> std::time::Instant {
     let walls = [tree.frames_end(), tree.get(), WORKER_DEADLINE.get().copied()];
     walls.into_iter().flatten().min().unwrap_or_else(std::time::Instant::now)
+}
+
+/// When the checks of a frame's result must be done: `extra` past the frame's own wall, never past a wall around it,
+/// the request's deadline or the worker's (ADR-0221 D10).
+fn judging_ends(
+    tree: &TreeDeadline,
+    wall: Option<&FrameWall<'_>>,
+    root: bool,
+    extra: std::time::Duration,
+) -> std::time::Instant {
+    let Some(wall) = wall.filter(|_| !extra.is_zero()) else { return frame_ends(tree) };
+    // A root's wall is the tree's deadline, so only an enclosing tree's binds it.
+    let around = if root { tree.cap } else { tree.get() };
+    let own = wall.own.and_then(|own| own.checked_add(extra));
+    let ends = [own, wall.outer, around, request_deadline(), WORKER_DEADLINE.get().copied()];
+    ends.into_iter().flatten().min().unwrap_or_else(std::time::Instant::now)
 }
 
 /// The type a function's answer is served as: a native root's own choice, else the declared one.
@@ -7460,7 +7476,7 @@ fn invoke_core_resolved(
                     return (Err(InvokeError::Timeout), store, None);
                 };
                 // Covered or not: a frame's wall bounds the checks of every call below it.
-                let _wall = ctx.site_checks.as_ref().map(|_| tree_deadline.enter_frame(dv.limits.wall_clock_ms));
+                let wall = ctx.site_checks.as_ref().map(|_| tree_deadline.enter_frame(dv.limits.wall_clock_ms));
                 let (r, mut store, trap_ran) =
                     instantiate_and_call(&ctx.engine, &pre, state, deadline, ctx.tick_ms, grant, input);
                 let mut raised = judge.is_some() && raised_by_verb(&r, script.is_some(), delegation_refusal);
@@ -7477,6 +7493,11 @@ fn invoke_core_resolved(
                         raised = true;
                     }
                 }
+                // A prepared frame's wall counts from its preparation.
+                let ends = |j: &Judge<'_>| {
+                    let wall = prepared_wall.as_ref().or(wall.as_ref());
+                    judging_ends(tree_deadline, wall, is_root, j.covering.extra())
+                };
                 // The one judging point, before the commit and with no lock held (ADR-0221 D5).
                 if let Some(j) = &judge {
                     if dv.source_sha256.is_some() {
@@ -7491,10 +7512,9 @@ fn invoke_core_resolved(
                         // An action's answer and an HTTP response are not judged.
                         Ok(bytes) if dv.kind == VerbKind::Function && dv.http.is_none() => {
                             let media_type = answered_type(request.as_ref(), &dv);
-                            j.function(&bytes, media_type.as_deref(), frame_ends(tree_deadline), prepared)
-                                .map(|()| bytes)
+                            j.function(&bytes, media_type.as_deref(), ends(j), prepared).map(|()| bytes)
                         }
-                        Err(e) if raised => Err(j.raised(e, forged, frame_ends(tree_deadline))),
+                        Err(e) if raised => Err(j.raised(e, forged, ends(j))),
                         other => other,
                     };
                 }
@@ -7513,7 +7533,7 @@ fn invoke_core_resolved(
                         ) {
                             // What the commit refuses is an error like any other.
                             r = Err(match &judge {
-                                Some(j) => j.raised(e, None, frame_ends(tree_deadline)),
+                                Some(j) => j.raised(e, None, ends(j)),
                                 None => e,
                             });
                         }
@@ -7911,9 +7931,11 @@ fn invoke_native(
     judge: Option<&Judge<'_>>,
 ) -> std::result::Result<Vec<u8>, InvokeError> {
     let (object_path, _verb) = split_route(route);
+    let is_root;
     // Cycle + depth — identical to the wasm path.
     {
         let stack = call_stack.lock_safe();
+        is_root = stack.is_empty();
         if stack.iter().any(|v| v == route) {
             return Err(InvokeError::Composition(format!("cycle detected: '{route}' is already on the call stack")));
         }
@@ -7998,7 +8020,8 @@ fn invoke_native(
     // A store fault at commit stays a typed `Unavailable` (503) rather than a guest-error code, and so does
     // the host's refusal of ADR-0209.
     let mut store_fault: Option<InvokeError> = None;
-    let _wall = ctx.site_checks.as_ref().map(|_| tree_deadline.enter_frame(dv.limits.wall_clock_ms));
+    let wall = ctx.site_checks.as_ref().map(|_| tree_deadline.enter_frame(dv.limits.wall_clock_ms));
+    let ends = |j: &Judge<'_>| judging_ends(tree_deadline, wall.as_ref(), is_root, j.covering.extra());
     // Set when a check was shown a refused commit, which then goes out as shown.
     let mut judged_commit = false;
     let result = crate::delegation::with_request_actor(actor.clone(), || {
@@ -8019,7 +8042,7 @@ fn invoke_native(
         if let Some(refusal) = nctx.property_refusal() {
             mark_request_refusal(nctx.request());
             store_fault = Some(match judge {
-                Some(j) => j.raised(refusal.answer(), None, frame_ends(tree_deadline)),
+                Some(j) => j.raised(refusal.answer(), None, ends(j)),
                 None => refusal.answer(),
             });
             return Err(refusal.guest());
@@ -8069,7 +8092,7 @@ fn invoke_native(
                     // A refused commit is judged here, where it happens, and not again below.
                     if let (Some(j), Err(g)) = (seen, &result) {
                         judged_commit = true;
-                        if let Err(instead) = j.error(&g.code, &g.message, frame_ends(tree_deadline)) {
+                        if let Err(instead) = j.error(&g.code, &g.message, ends(j)) {
                             store_fault = Some(instead);
                         }
                     }
@@ -8101,9 +8124,9 @@ fn invoke_native(
         Ok(bytes) if dv.kind == VerbKind::Function => {
             let media_type = answered_type(checked_request.as_ref(), dv);
             // No preparation covers a native: such a call was refused before it ran.
-            j.function(&bytes, media_type.as_deref(), frame_ends(tree_deadline), Default::default()).map(|()| bytes)
+            j.function(&bytes, media_type.as_deref(), ends(j), Default::default()).map(|()| bytes)
         }
-        Err(e) => Err(j.raised(e, None, frame_ends(tree_deadline))),
+        Err(e) => Err(j.raised(e, None, ends(j))),
         ok => ok,
     }
 }
@@ -8602,8 +8625,9 @@ impl WasmtimeExecutor {
     /// mint a second mutex for the same key and break write serialization).
     pub fn reset(&self) -> std::result::Result<(), InvokeError> {
         // No reconcile may read the store between the registry clear and the wipe: it would
-        // re-add the verbs the wipe is about to remove. (`refresh_held` takes no reconcile lock
-        // and can, on PostgreSQL only; the next resync heals it.)
+        // re-add the verbs the wipe is about to remove. (`refresh_held` takes no reconcile lock; every
+        // caller holds a wasm permit or a reset gate share, both held by the reset here, except the
+        // seeder, which runs at boot or inside the reset's own reseed.)
         let (reconcile, floor) = self.ctx.registry.begin_reconcile();
         // Reads that judge stored objects are refused until registry and store match again (ADR-0047).
         let rebuild = self.ctx.registry.rebuild(&reconcile);

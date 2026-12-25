@@ -6,15 +6,15 @@ summary: >-
 ---
 # ADR-0052 — Native (host-implemented) verbs + the host embedding API (the extension SDK)
 
-Amended by [ADR-0221](0221-site-checks.md): `HostBuilder` also registers site checks and preparations, and while any is registered a native verb
+See also [ADR-0221](0221-site-checks.md): `HostBuilder` also registers site checks and preparations, and while any is registered a native verb
 cannot raise `result-refused` on its own word.
 
-Amended by [ADR-0196](0196-lent-authority-runs-only-owner-written-code.md): a native verb is exempt from the lent-authority writer check; an upload that shadows one is not.
+See also [ADR-0196](0196-lent-authority-runs-only-owner-written-code.md): a native verb is exempt from the lent-authority writer check; an upload that shadows one is not.
 
 
 ## Context
 
-Every verb today is an **untrusted upload** — a wasip2 component, or interpreted JavaScript/Python
+Every uploaded verb is an **untrusted upload** — a wasip2 component, or interpreted JavaScript/Python
 source run by a shared runner (ADR-0024/0025). That is the right default for the day-one threat model
 (ADR-0003). What it does not provide is a way for the **embedding platform** to expose *its own*
 functionality as verbs.
@@ -64,8 +64,8 @@ execute-check / run-as-caller / quota / budget envelope, burning no fuel.
 It participates in *everything* a verb does, through the **same** machinery:
 
 - **Resolution** — registered in `registry.rs` at a `(path-pattern, verb)` key with a `Binding`
-  (Entity `{id}` / Collection / Unbound), resolved by the same ancestor walk, with precedence key
-  `(leftmost-literal order, is_uploaded)`; carries a `Policy`
+  (Entity `{id}` / Collection / Unbound), resolved by the same ancestor walk in leftmost-literal
+  order, with the native first at one exact pattern (sub-decision 2); carries a `Policy`
   (execute/read/write), an `$owner` (the platform), `produces`/consumes, and declared properties.
 - **Invocation** — `invoke_core` branches on the implementation: native → call the host fn; else the
   wasm/source path. The **execute-policy check, run-as-caller principal, quota debit, and shared
@@ -91,12 +91,12 @@ lifecycle (ADR-0023) and never hold a `Store` lock across a `compose`.
 The library boundary and `HostBuilder` are "Phase 3" and the custom-route hook "Phase 2" in the code's citations.
 
 The `host` crate is both a library (`restactd`) and the thin `restactd` binary
-(`main.rs` calls `restactd::run_default()`). An external crate depends on `restactd`, builds a `HostBuilder` and calls `restactd::run(builder)`. A shared `configure_host()` is consumed by BOTH the parent and the process-isolation worker (`run_worker`, the same binary), so native verbs resolve identically in every process. The curated public surface re-exports `HostBuilder`, `RouteContext`/`RouteResponse`/`RouteHandler`, `NativeCtx`, `NativeVerbSpec`, `VerbKind`, `Policy` and `Principal`, and is a churnable `0.x`. (Amended 2026-11-05, #845: `Executor` and `ExecutorReaders` are crate-private; `Executor` is outside the embedding surface. The fallible `RouteExecutor` methods (`object_put`, `object_put_blob`, `object_get_blob`, `invoke`) return the public `InvocationError`, carrying the code and detail the HTTP plane answers with; `object_put` and `object_put_blob` refuse a non-addressable path `invalid-input`, as the data plane does. `cli::*` and `telemetry::{enter_worker_root, WorkerRootGuard}` are `#[doc(hidden)]`: they are `pub` only for the binary and the worker. Amended 2026-11-10, #1287: `RouteExecutor` writes and `invoke` bill the call and fuel quotas to the principal the embedder passes, under the data plane's rules and with no new exemption (amended by ADR-0152: stored blob bytes are charged by the store to the row's `$owner`, not to that principal), while the in-flight slot stays with the requester (ADR-0144 D1); `RouteContext::caller()` returns the host-verified caller to pass.) `HostBuilder` has four registration methods, all additive and chainable:
+(`main.rs` calls `restactd::run_default()`). An external crate depends on `restactd`, builds a `HostBuilder` and calls `restactd::run(builder)`. A shared `configure_host()` is consumed by BOTH the parent and the process-isolation worker (`run_worker`, the same binary), so native verbs resolve identically in every process. The curated public surface re-exports `HostBuilder`, `RouteContext`/`RouteResponse`/`RouteHandler`, `NativeCtx`, `NativeVerbSpec`, `VerbKind`, `Policy` and `Principal`, and is a churnable `0.x`. `Executor` and `ExecutorReaders` are crate-private (#845); `Executor` is outside the embedding surface. The fallible `RouteExecutor` methods (`object_put`, `object_put_blob`, `object_get_blob`, `invoke`) return the public `InvocationError`, carrying the code and detail the HTTP plane answers with; `object_put` and `object_put_blob` refuse a non-addressable path `invalid-input`, as the data plane does. `cli::*` and `telemetry::{enter_worker_root, WorkerRootGuard}` are `#[doc(hidden)]`: they are `pub` only for the binary and the worker. `RouteExecutor` writes and `invoke` bill the call and fuel quotas to the principal the embedder passes, under the data plane's rules and with no new exemption (stored blob bytes are charged by the store to the row's `$owner`, not to that principal, ADR-0152), while the in-flight slot stays with the requester (ADR-0144 D1); `RouteContext::caller()` returns the host-verified caller to pass (#1287). `HostBuilder` has four registration methods, all additive and chainable:
 
 - `register_native_verb(spec)` generalizes `bootstrap.rs`; the only new part is that the implementation is a host fn rather than a built artifact.
-- `register_route(method, path, handler)` (Phase 2) mounts non-`/v1` surfaces (WebFinger, ActivityPub actor/inbox) beside the API. The handler is a synchronous `Fn(RouteContext) -> RouteResponse` run on the blocking pool, with a `RouteExecutor` handle plus the request method/path/query/headers/body. Routes are mounted only in the parent's router, a `RouteContext::caller()` accessor returns the host-verified caller (anonymous with no credential), and a `(path, method)` collision panics at build time. Auth resolution is the handler's own concern once the host has authenticated the request (amended 2026-10-21, restact#419 and restact#199: a request that presents a credential which fails verification is answered `401` before the handler runs, a request with none runs as anonymous, and a route at or under `/v1` makes the host refuse to start), with one further exception: `custom_route_handler` resolves the principal once for `RouteContext::mediated_call` and never from `RouteContext.headers` ([ADR-0094](0094-mediated-outbound-call.md) A1).
+- `register_route(method, path, handler)` (Phase 2) mounts non-`/v1` surfaces (WebFinger, ActivityPub actor/inbox) beside the API. The handler is a synchronous `Fn(RouteContext) -> RouteResponse` run on the blocking pool, with a `RouteExecutor` handle plus the request method/path/query/headers/body. Routes are mounted only in the parent's router, a `RouteContext::caller()` accessor returns the host-verified caller (anonymous with no credential), and a `(path, method)` collision panics at build time. Auth resolution is the handler's own concern once the host has authenticated the request (restact#419, restact#199: a request that presents a credential which fails verification is answered `401` before the handler runs, a request with none runs as anonymous, and a route at or under `/v1` makes the host refuse to start), with one further exception: `custom_route_handler` resolves the principal once for `RouteContext::mediated_call` and never from `RouteContext.headers` ([ADR-0094](0094-mediated-outbound-call.md) A1).
 - The reference host serves no website, so an embedder's `/` and every other non-`/v1` path are free custom-route territory ([ADR-0194](0194-no-builtin-site.md)).
-- `reserve_subject_prefix(prefix)` reserves a subject namespace for the embedder's own HS256 principals: an OIDC or trusted-header subject starting with it, or containing `:`, is refused `401` ([ADR-0121](0121-reserved-external-subjects.md); amended 2026-10-22).
+- `reserve_subject_prefix(prefix)` reserves a subject namespace for the embedder's own HS256 principals: an OIDC or trusted-header subject starting with it, or containing `:`, is refused `401` ([ADR-0121](0121-reserved-external-subjects.md)).
 
 The stock `restactd` binary is the default no-extensions consumer (plus `RESTACT_DEMO_NATIVE`). An embedding application is its **own crate**, extracted out-of-tree.
 
@@ -110,21 +110,20 @@ The stock `restactd` binary is the default no-extensions consumer (plus `RESTACT
    native verbs (`feed:candidates`) stay per-user scoped by construction, exactly as the data plane
    does. That choice — and its consequences — is the platform's responsibility.
 2. **Native verbs are *defaults* that an upload may shadow only where the embedder allows it.** A native
-   verb registers as a lower-precedence default at its `(pattern, verb)` key; resolution tries an
-   uploaded verb at the same pattern first and the native as fallback. This is the crux of "users shape
-   their experience": the platform ships a native `users/{id}/timeline:list` default, and a user's
-   uploaded `timeline:list` at a more specific route replaces it for their own object — while the
+   verb registers at its `(pattern, verb)` key. This is the crux of "users shape
+   their experience": the platform ships a native `users/{id}/timeline:list` default with `Shadow::Allow`,
+   and a user's uploaded `timeline:list` at a more specific route replaces it for their own object — while the
    platform's *protocol-compliance* surface (the actor doc/outbox other servers fetch) stays native and
    is simply *not* exposed as an overridable accessor.
 
-   **Amended 2026-12-08 (Chris's ruling on #1972; parity with restact-js ADR 0040 sections 9 and 10).**
-   Shadowing is refused by default, in two forms, with a per-verb opt-in:
+   Shadowing is refused by default, in two forms, with a per-verb opt-in (restactd#1972; parity with
+   restact-js ADR 0040 sections 9 and 10):
    - *A write at the native's own key* (same pattern and name) is refused `403` `forbidden` with the
      fixed detail "the verb at this route is provided by the server and cannot be written", whatever the
      native's `write` policy or opt-in. It covers `POST /v1/modules`, `PUT :verb/code`,
      `DELETE :verb/code`, `PUT :verb/policy`, `PUT :verb/props` and `POST :verb/rollback`, and reads only
-     the route and the registry. This removes ADR-0060 D1's path where a replacement at a native key
-     passed the native's `write` policy. At its exact key the native is the definition (parity with
+     the route and the registry. So ADR-0060 D1's path, a replacement at a native key passing the
+     native's `write` policy, does not exist. At its exact key the native is the definition (parity with
      restact-js ADR 0040 section 3): a stored record there that predates the registration is dormant. It
      is never resolved, listed in discovery or `/openapi.json`, or served (`:verb/history`, `code`,
      `meta`, `policy` and `props` answer as the native), and no verb-management write reaches it, the
@@ -158,9 +157,8 @@ The stock `restactd` binary is the default no-extensions consumer (plus `RESTACT
      a native route is `403`), the quota and every store read. The verb-property refusals run in
      `handle_v1` right after authentication, before the per-principal slot, the plan hop and the wasm
      permit, so they spend no quota and read no store, and ahead of the multi-node refresh. A sub-token and a
-     read-only delegated token keep their own refusals, which are decided first. `POST /v1/modules` keeps
-     its unknown-parameter `400` ahead of the native `403`; only the `PUT :verb/code` path lost that
-     precedence.
+     read-only delegated token keep their own refusals, which are decided first. `POST /v1/modules` answers
+     its unknown-parameter `400` ahead of the native `403`; `PUT :verb/code` answers the `403` first.
    - Neither detail names a native route. The demo's `ctr/{id}:bump` is registered with `Allow`, since
      the demo relies on overriding it; every other native registered by the host itself keeps `Deny`.
    - No discovery token is added: restact-js advertises none for this rule, and a host that registers no
@@ -208,44 +206,38 @@ exists (`bootstrap.rs` seeds verbs at startup) rather than inventing a new one.
 
 Extensions are **compiled into the embedding binary**, not configured at runtime. `RESTACT_DEMO_NATIVE=1` registers demo surfaces on the stock binary: the native verbs `sys:objects`, `sys:query`, `notes/{id}:get`, `ctr/{id}:bump` and the `late/{id}` pair (`:act`, `:mark`) the wall tests drive, the custom route `GET /.well-known/demo-webfinger`, and the credentialed custom route `POST /demo/egress` ([ADR-0094](0094-mediated-outbound-call.md)).
 
-## Amendment (2026-12-08, restactd#1407): a native frame is judged at its wall
+## A native frame is judged at its wall (restactd#1407)
 
 Native verbs are bounded by the call's wall like guests, and the wall is computed the same way: a frame arms the lesser of its own `limits.wall_clock_ms` and what the call tree has left, cut to the isolation worker's deadline, through one helper both paths call. A frame that would start after the tree's or worker's deadline never runs.
 
 - The calls that reach the store, the bus, another verb or outside work (`set_at`, `set_value_at`, `set_subject_at`, `remove_at`, `publish`, `compose`, and `block_on`) are refused with the code `timeout` after the wall and take no effect; a future `block_on` is already running at the wall is cut there. The handler sees a value, never a trap, so a handler that swallows the refusal still ends as a timeout. The bound `set`, `set_value`, `set_subject` and `remove` still return `Ok` after the wall: they only write the frame's buffer, which the verdict drops.
-- The verdict is taken after the handler returns and before the commit: a success past the wall, or an error after a refusal, is `Timeout` (`504`), and the frame's buffered writes are dropped. (Amended 2026-12-09, restactd#1973: an error past the wall with no refusal is a timeout too; see the amendment of 2026-12-09 on limits a native verb is exempt from.) A composed native child is judged by the same rule, so a late child's buffer is dropped too.
+- The verdict is taken after the handler returns and before the commit: any result past the wall, a success or an error, and an error after a refusal, is `Timeout` (`504`), and the frame's buffered writes are dropped. A composed native child is judged by the same rule, so a late child's buffer is dropped too.
 - Native code cannot be stopped, so the `504` goes out when the handler returns, not at the limit (the draft makes the send time a SHOULD and asks the server to document the bound). A handler that never returns is cut by `RESTACT_REQUEST_TIMEOUT_MS`, and under process isolation by the worker kill at `RESTACT_WORKER_TIMEOUT_MS`. Until then the handler holds its blocking thread and in-flight permits.
 - Effects that completed inside the wall (a conditional foreign `set-at`, a child's commit, a published event) survive the `504`, on both tiers. I/O a handler does outside `NativeCtx` (not through `block_on`) is not covered.
-- An embedder native slower than its `NativeVerbSpec.limits.wall_clock_ms` (2 s by default) now answers `504`; raise the limit if it needs longer.
+- An embedder native slower than its `NativeVerbSpec.limits.wall_clock_ms` (2 s by default) answers `504`; raise the limit if it needs longer.
 
-This brings natives under the rule the original decision already stated ("bounded by wall-time"); no feature token and no change to `wit/`.
+This is the decision's rule ("bounded by wall-time"); no feature token and no change to `wit/`.
 
-## Amendment (2026-12-09, restactd#1973): a native verb does not attest quota or timeout
+## A native verb does not attest quota or timeout (restactd#1973)
 
-Accepted by Christopher Byrd, 2026-12-09.
+A native verb's refusals are the host's word (ADR-0147), so a native that returns `quota` or `timeout` would be answered `429` with `Retry-After` or `504`, though the quota ledger and the request deadline are not machinery it runs. So:
 
-A native verb's refusals are the host's word (ADR-0147), so a native that returned `quota` or `timeout` was answered `429` with `Retry-After` or `504`, though the quota ledger and the request deadline are not machinery it runs.
-
-- **Rule.** A native verb that returns `quota` or `timeout` gets `422` `invalid-input` naming the code, with no `Retry-After` and no other host header, unless the host's own quota or deadline machinery raised that code in the same request tree. A refusal that reached the native through its own composed call, or through the commit of its writes, was raised by the host and keeps its status. A native's wall-clock expiry is the host's, as before. *(Amended 2026-12-21, restactd#2230: `request-in-flight` is treated the same way. Only the claim store knows that another run holds a key. So is `object-binding`, which only a delete's shared body raises ([ADR-0208](0208-verb-side-object-delete.md) D11).)*
+- **Rule.** A native verb that returns `quota` or `timeout` gets `422` `invalid-input` naming the code, with no `Retry-After` and no other host header, unless the host's own quota or deadline machinery raised that code in the same request tree. A refusal that reached the native through its own composed call, or through the commit of its writes, was raised by the host and keeps its status. A native's wall-clock expiry is the host's, as before. `request-in-flight` is treated the same way (restactd#2230): only the claim store knows that another run holds a key. So is `object-binding`, which only a delete's shared body raises ([ADR-0208](0208-verb-side-object-delete.md) D11).
 - **Every other code stays the host's word.** A native may return any other code, reserved or its own, and it keeps its status and detail.
 - **Isolation.** The worker runs the same gate at its root, so an isolated native's forged `quota` is refused in the worker, and the parent reads the status from the code table as for any reply.
-- **Spec.** restact/restact#261 proposes the same rule as a SHOULD NOT in the draft; this amendment follows it and does not wait for it. (The limits and discovery followed once the proposal merged; see the next amendment.)
+- **Spec.** The draft states this as a SHOULD NOT (restact/restact#261).
 
-## Amendment (2026-12-09, restactd#1973): limits a native verb is exempt from, and a late native error
-
-Accepted by Christopher Byrd, 2026-12-09: the protocol text (restact/restact#280), and on restactd#1973 the choice to align the host with its rule on late results rather than record the difference.
+## Limits a native verb is exempt from, and a late native error (restactd#1973)
 
 Follows the "Server-provided verbs" paragraph of [Resource Limits](https://github.com/restact/restact/blob/main/draft-byrd-restact-protocol-00.md#resource-limits-limits) in the protocol draft (restact/restact#280) and the matching sentence on `defaultCapabilities` in its Discovery section.
 
 - **Exempt limits.** A native verb is server code, not code deployed to the server, so the memory and compute limits do not govern it. Its descriptor omits `maxComputeUnits` and `maxMemoryBytes` and keeps `maxDurationSeconds`, the wall it is held to, on every surface that renders a descriptor: the discovery document, `:verb/meta` and `/openapi.json`. `defaultCapabilities` describes deployed verbs and keeps all three. The descriptor still says `sourceMediaType: application/x-native`; the draft defines no member that marks a verb as server-provided.
-- **A late error is a timeout.** The verdict of the 2026-12-08 amendment covers any result: a native handler that returns past its wall, with or without a refusal, answers `504` `timeout` and its buffered writes are dropped, since the draft has the server discard any later result. This supersedes the late-error clause of the verdict bullet in the 2026-12-08 amendment ("a native frame is judged at its wall"). The same error inside the wall keeps its code. *(Amended 2026-12-22, restactd#2117: a guest frame follows the same rule; see the amendment of that date.)* The attested-code gate still runs after this verdict, so a late forged `quota` is a `504` too.
+- **A late error is a timeout.** The wall verdict above covers any result: a native handler that returns past its wall, with or without a refusal, answers `504` `timeout` and its buffered writes are dropped, since the draft has the server discard any later result. The same error inside the wall keeps its code. A guest frame follows the same rule (below). The attested-code gate still runs after this verdict, so a late forged `quota` is a `504` too.
 - No feature token and no change to `wit/`. A client that reads `maxComputeUnits` or `maxMemoryBytes` from a descriptor already treats them as optional members.
 
-## Amendment (2026-12-22, restactd#2117): a guest's late error is a timeout
-
-Accepted by Christopher Byrd, 2026-12-22.
+## A guest's late error is a timeout (restactd#2117)
 
 - **Rule.** An error a guest frame returns past its wall answers `504` `timeout` and its buffered writes are dropped, on both backends, as a late success already did. That covers a compiled verb's error, an uncaught script exception and a host refusal the guest passes on. The draft has the server discard any later result, and the rule is the same for compiled and script verbs.
 - **Limits and traps keep their codes.** Running out of fuel or memory, and a trap, are the host's findings about the frame, not a result it returned late. A `memory-limit` or `cpu-budget` that a script runner reports is such a limit too, unless a call of that frame was already refused for the wall. So a script that passes on a composed child's `memory-limit` late keeps the `507`, where a compiled verb that does the same answers `504`.
 - **Inside the wall nothing changes.** A caller that catches a composed child's `timeout` before its own wall handles it as any other child error.
-- This replaces the sentence of the 2026-12-09 amendment that kept a guest frame's late error code. No feature token and no change to `wit/`.
+- No feature token and no change to `wit/`.

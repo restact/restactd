@@ -5,15 +5,9 @@ summary: >-
   Feature targeted-invalidation: a ui+json invocation returns a host-observed, requester-filtered
   Restact-Read-Set header (32 paths / 2 KiB, else a Restact-Read-Set-Coarse ancestor), and SSE
   subscribers may opt in with ?scope=subtree to receive descendants' lifecycle events, read-gated
-  per object, without an id line. Gaps: PostgreSQL drops subtree onDelete; no read set under process isolation.
+  per object, without an id line. No read set, and no token, under process isolation.
 ---
 # ADR-0083 — Targeted live-view invalidation (feature `targeted-invalidation`)
-
-Amended by [ADR-0221](0221-site-checks.md): a response carries no `Restact-Read-Set` once a site preparation replaced the input of a frame of the
-request.
-
-Amended by [ADR-0157](0157-binary-writes-fire-hooks-and-events.md): binary writes reach subtree subscribers. Amended by [ADR-0158](0158-sse-replay-authorization-floor.md): a subtree delivery decided after an authorization change that followed the event's publish is suppressed (Chris, 2026-11-18).
-Amended by [ADR-0159](0159-ondelete-carries-its-pre-delete-read-set.md): an `onDelete` carries its pre-delete read set for the subtree gate, and the ring no longer keeps its attributes.
 
 ## Context
 
@@ -32,12 +26,9 @@ gaps prevent it over the existing SSE bus ([ADR-0039](0039-lifecycle-hooks-and-e
    relation column reads a second table. Even with a target it cannot map "X changed" to "these
    blocks are stale".
 
-Spec versus host behavior diverge here. The draft makes auto-publish a **MAY**, scoped to data-plane
-mutation, and fixes only the three event *names* (`onCreate`, `onChange`, `onDelete`) — **no payload
-shape is specified**. The `{event, object, subject}` payload is real host behavior that no client
-may rely on until it is normative. The fix is not a new event vocabulary: it is making the
+The fix is not a new event vocabulary: it is making the
 already-targeted lifecycle events reachable from the one subscription a page holds, plus telling
-the client what each view read. The normative wire contract now lives in the Events draft (§"The read set
+the client what each view read. The normative wire contract lives in the Events draft (§"The read set
 of an invocation" and §Delivering events to clients (SSE)); this record keeps the decisions and the why.
 
 ## Decision
@@ -52,7 +43,9 @@ On any invocation whose response is `application/vnd.restact.ui+json`
 object paths the invocation **actually read** through the object capability (every accessor:
 `get`, `get-at`, `get-bytes`(`-at`), `shape`(`-at`), and the `query` fast path of
 [ADR-0071](0071-verb-object-query.md)). Mechanism: `observe_read` calls in `wasm_exec/data.rs` feed
-the request context; `read_set_headers` in `invoke.rs` builds the headers.
+the request context; `read_set_headers` in `invoke.rs` builds the headers. A response carries no read set
+once a site preparation replaced the input of a frame of the request
+([ADR-0221](0221-site-checks.md)).
 
 - **Host-observed, not verb-declared.** A verb-declared set is forgeable-by-omission (one lazy
   declaration under-invalidates forever) and would need every view verb migrated. Observation is
@@ -90,7 +83,8 @@ the request context; `read_set_headers` in `invoke.rs` builds the headers.
 No new event name. Under the token:
 
 - **Auto-publish is REQUIRED** on every committed object write and delete, through the data plane
-  or a verb's object capability (the draft's MAY sentence would let a host skip verb writes).
+  or a verb's object capability (the draft's MAY sentence would let a host skip verb writes). Binary
+  writes are included ([ADR-0157](0157-binary-writes-fire-hooks-and-events.md)).
 - **The payload MUST be a JSON object carrying at least `object`** — the written path, the target
   identifier the feature turns on. `subject` stays a MAY (no new principal disclosure is mandated).
   The payload is unchanged on this host.
@@ -114,7 +108,8 @@ No new event name. Under the token:
   per-object grants under it, so the host applies the read gate **per delivered object, against the
   subscribing principal**, checked against the *written* path and never the anchor; a suppressed
   event renders no frame. A coarsened stand-in would be a new channel leaking write timing and rate
-  for unreadable objects.
+  for unreadable objects. A delivery decided after an authorization change that followed the event's
+  publish is suppressed too ([ADR-0158](0158-sse-replay-authorization-floor.md)).
 - **The `onDelete` read-gate pin: the gate evaluates the PRE-DELETE policy state** (the gate a `GET` just before the
   delete would have faced): the object's own `$policy` if it carried one, else the nearest marked
   governing anchor ([ADR-0062](0062-prefix-inherited-object-policy.md)) as of that instant, else the
@@ -130,12 +125,10 @@ deepest first), forwarding the RAW event to any ancestor with a subtree subscrib
 hash miss per ancestor while nothing has opted in and has no silent-loss mode. The alternative, the
 lossy bounded global `tap` of ADR-0045, was rejected: a lagging receiver silently misses events with
 no gap signal, the exact staleness this feature removes. `EventBus` stays principal-agnostic; the
-per-connection read gate runs in `sse_subscribe` (`sse.rs`) at render time:
-`object_directly_readable` for `onCreate`/`onChange` and `object_readable_from_snapshot` for
-`onDelete`. The pre-delete snapshot is captured by `object_delete` inside the delete's own per-key
-lock and rides the internal `Event` as `delete_pre_attrs: Option<Arc<BTreeMap<..>>>`, which is
-`#[serde(skip)]`: in memory only, never on the wire, the durable log or any ring. Frames render via
-`event_to_sse_no_id`. An opted-in connection funnels a subtree's volume through one bounded
+per-connection read gate, `event_read_gate`, runs at render time. For `onDelete` it checks the
+pre-delete read set the event carries ([ADR-0159](0159-ondelete-carries-its-pre-delete-read-set.md)),
+which `object_delete` resolves inside the delete's own per-key lock. The set is never on the wire or in
+a ring. Frames render via `event_to_sse_no_id`. An opted-in connection funnels a subtree's volume through one bounded
 channel, so it hits `gap` more often than an exact-topic subscriber.
 
 ## Alternatives considered
@@ -174,16 +167,10 @@ does not consume them.
 
 ## Residual risk
 
-- **PostgreSQL drops every subtree `onDelete`.** `Event.delete_pre_attrs` is `#[serde(skip)]` and
-  the PostgreSQL LISTEN loop rebuilds events from rows, so the pre-delete snapshot is lost and the
-  gate fails closed: a subtree subscriber on PostgreSQL never receives a descendant's `onDelete`
-  (ADR-0110 Residual 1; restact#219). The "admit yesterday's reader" guarantee holds on the
-  in-memory and filesystem backends only, a store-parity gap.
 - **No read set under `RESTACT_ISOLATION=process`.** A verb's object reads happen in the worker
-  subprocess and never reach the parent's request context, so the read-set headers are always
-  empty there while the token is still advertised. The draft's "omit when observation is
-  incomplete" clause technically covers it, but it breaks backend parity. Process-isolated hosts
-  get no targeted invalidation until the collector rides the worker IPC.
+  subprocess and never reach the parent's request context, so the host withholds the token and the
+  headers there. Process-isolated hosts get no targeted invalidation until the collector rides the
+  worker IPC.
 - Subtree deliveries are not replayable; a `runs_as` view whose visible output derives from
   objects the caller cannot read goes stale until the poll heartbeat or reconnect.
 
@@ -198,12 +185,11 @@ does not consume them.
 - Events draft §Publishing events, §Delivering events to clients (SSE) and
   §"The read set of an invocation".
 
-## Amendment (2026-11-05, restact/restact#64): where the read-set requirement lives
+## Where the read-set requirement lives (restact/restact#64)
 
-The spec split moved the read-set requirements to the events draft, whose "The read set of an
+The read-set requirements are in the events draft, whose "The read set of an
 invocation" defines `Restact-Read-Set` and `Restact-Read-Set-Coarse` for a server that advertises
 `targeted-invalidation`. The core draft's "Extension specifications" section keeps the two names
 reserved and says a server MUST NOT emit either unless it advertises that token, which binds even a
-server that implements the feature without advertising it. The reference host emitted the headers with
-eventing off, when it withholds the token; restactd#1100 gates the emission on the same predicate as
-the advertisement.
+server that implements the feature without advertising it. The reference host gates the emission on the
+same predicate as the advertisement (restactd#1100).

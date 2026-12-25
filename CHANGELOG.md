@@ -88,9 +88,11 @@ Other new limits and refusals are marked **Breaking** below.
 ### Added
 
 - Site checks: an application that embeds restactd can register rules on `HostBuilder` (`register_site_check`,
-  `register_site_prepare`) that judge function results, raised errors and plainly read stored
-  objects at an address, whoever wrote the code there. A refusal is
-  `422` `result-refused`. Other kinds of result are not checked yet and must be skipped by name, and a host with registrations refuses to start under
+  `register_site_prepare`) that judge function results, raised errors, plainly read stored
+  objects and listed values at an address, whoever wrote the code there. A refusal is
+  `422` `result-refused`. A listing page has 2,000 ms of check time and then ends early with a
+  `nextPageToken`. `HostBuilder::site_check_time_ms` gives checks up to 30,000 ms more; a call or read waiting on
+  one keeps its wasm permit and slot that much longer. Other kinds of result are not checked yet and must be skipped by name, and a host with registrations refuses to start under
   `RESTACT_ISOLATION=process`. See [Site checks](docs/building-applications.md#site-checks).
 - Feature `delete-refuse-cascade`: `DELETE /act/<obj>?_cascade=refuse` is refused `409` `object-binding` while it would remove any verb, lists them in `restact_blocking_verbs` and removes nothing. On a verb property (`…:verb/code`, `policy`, `meta`, `props`, `history`, `rollback`) the parameter is refused `400` `invalid-input` whatever its value and nothing changes, so `DELETE …:verb/code?_cascade=refuse` leaves the verb in place. Conformance checks `OPT/DELETE-REFUSE-CASCADE` and `AUTHZ/CASCADE-REFUSE-PARITY` cover it.
 - Conformance checks for rules that had none: a deploy with an unknown parameter is refused (`OPT/DEPLOY-UNKNOWN-PARAM`); a property write at `%7Bid%7D` changes the wildcard definition, and an object named `{id}` resolves through it (`OPT/WILDCARD-PROP-01`, `CORE/WILDCARD-NAME-01`); a hook chain ends (`OPT/HOOK-CHAIN-BOUND`); a keyed `respond-async` repeat does not run again (`OPT/IDEM-ASYNC`); and an object `DELETE` removes no verb the caller could not delete (`AUTHZ/CASCADE-PARITY`). `OPT/PROPDEF-01` also requires a non-`inherit` property with a default to read as absent. The runner waits and tries again when a grant creation or change is throttled.
@@ -249,6 +251,7 @@ Other new limits and refusals are marked **Breaking** below.
 - On the filesystem store, a delete made while the file of per-owner counts was missing or damaged no longer credits the owner twice. The object and storage caps let that owner store too much until the next start.
 - A live checkpoint of the filesystem store no longer fails when an object is deleted, or a write finishes, just as its file is about to be copied. The copy leaves out the deleted object and the temporary files of writes.
 - On PostgreSQL, `POST /admin/reset` no longer fails, or makes a write fail, with a database deadlock when the write stores or deletes an object, a deployment or a blob at the same moment. The reset waits for the write.
+- `POST /admin/reset` waits for a running property write, verb removal or ownership move on its node before it wipes anything. Until the reset returns, such a write answers `503` with `Retry-After: 1`.
 - A request refused because the server cannot read its list of deployed verbs, after a failed reset or in an isolation worker, now has the `detail` "the list of deployed verbs could not be read; retry". It used to name a verb's stored code, which was not at fault. The status, `restact_code` and `Retry-After` are unchanged.
 - Under `RESTACT_ISOLATION=process`, the `onDelete` of an object a verb deleted reaches those who could read it just before the delete, also when the same call deleted the policy anchor above it. A stream on the object used to get a `gap`, and subtree streams and verb subscriptions got nothing.
 - Under strict object binding, a `DELETE` of an object removes the object and its verbs' `shared` values first, and then its verbs. When the store fails to remove the object, the answer is `503` and no verb is removed. When it fails to remove a verb, the answer is `503`, the object is already gone and the `onDelete` hook still runs.

@@ -40,7 +40,7 @@ pre-reserved pools with guard regions) + bounded guest stack + deny-by-default c
 **Timer precision (closed, restact#306).** The draft SHOULD reduce timer precision, and the host
 does: every verb `WasiCtx` is built by one helper (`wasm_exec/clocks.rs`, used at the `invoke_core`
 site, so both executor backends get it) that installs wall and monotonic clocks floored to **1 ms**
-with no jitter, and whose `resolution()` reports 1 ms. A verb can no longer read a nanosecond
+with no jitter, and whose `resolution()` reports 1 ms. A verb cannot read a nanosecond
 timer, which removes the cheap Spectre-style timing source. Granularity is a fixed constant, not an
 env knob. Trusted native verbs keep the default clocks (the deploy-time validation probe uses the coarse ones);
 `wasi:clocks/` stays on the import allow-list.
@@ -50,7 +50,7 @@ The chain is verified per tier. JS: `Date.now` reads `gettimeofday` and `perform
 time shim applies only to `wasm32-unknown-unknown`, not this target), so they inherit the coarse
 clocks. Python: monty reads the clock through chrono's `Utc::now`, which is std's `SystemTime` and
 so `wasi:clocks/wall-clock`; `time.monotonic` and `time.perf_counter` read the same 1 ms wall clock,
-and `time.process_time` is always zero (ADR-0025, amendment of 2026-12-15). Accepted residual: with
+and `time.process_time` is always zero (ADR-0025). Accepted residual: with
 no jitter, a verb that spins to a tick edge and counts iterations can still recover sub-millisecond
 timing; the 1 ms floor raises the cost of that attack, it does not remove it. Randomness is still
 not withheld.

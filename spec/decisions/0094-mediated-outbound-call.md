@@ -6,10 +6,6 @@ summary: >-
 ---
 # ADR-0094 — The mediated outbound call: the host-side splice-and-send consumer of `resolve()` (feature `mediated-egress`)
 
-Amended by [ADR-0180](0180-workers-hold-no-compile-cache-key.md) (2026-11-18): D2.2's worker channel is a framed exchange, not one request and one reply.
-
-Amended by [ADR-0161](0161-http-shaped-verbs-in-the-reference-host.md): webhook verification is a second caller of `resolve`, and `SecretValue` moves to `secrets.rs`.
-
 - Env flags: `RESTACT_EGRESS_ALLOW` (the operator destination allowlist; unset by default — unset
   means the feature does not exist); `RESTACT_EGRESS_CONNECTOR_PREFIX` (required when ALLOW is
   set: where connector objects are born, D1/D8); `RESTACT_EGRESS_ALLOW_LOOPBACK` (an
@@ -20,8 +16,9 @@ Amended by [ADR-0161](0161-http-shaped-verbs-in-the-reference-host.md): webhook 
   per-principal quota caps `RESTACT_QUOTA_EGRESS_{CALLS,BYTES,WALL_MS}` (D6). Defaults and
   semantics: `docs/configuration.md` and `CLAUDE.md`.
 - Feature token: `mediated-egress` (Specification Required registry addition)
-- Amends [ADR-0087]: its "no value-returning path" clause gains its only consumer, one that still
-  returns no value.
+- Amends [ADR-0087]: its "no value-returning path" clause gains a consumer, one that still
+  returns no value. Webhook verification, at a delivery and at the deploy-time check, also calls `resolve()`
+  ([ADR-0161](0161-http-shaped-verbs-in-the-reference-host.md)), and `SecretValue` lives in `secrets.rs`.
 - Anchors: the labels **A1–A6** (refinements to D2.1, D4.4, D1 rule 3, D6, scope and D1
   respectively; code cites A*N* as "amendment item N"), **OQ5** (the connector prefix) and the scrub-hardening labels in D7.1 are cited
   from `host/src/egress.rs`; they are stable names, not a history.
@@ -31,7 +28,6 @@ Amended by [ADR-0161](0161-http-shaped-verbs-in-the-reference-host.md): webhook 
 [ADR-0087] shipped secrets as **references without values**: a secret's reference object is
 governed, rotatable, listable and auditable, but the host deliberately built **no value-returning
 path anywhere**; the seam for the first real consumer is host-side resolution at the point of use.
-`SecretsBackend::resolve()` had no caller before this ADR.
 
 An embedder's agent plane — a process outside the host, driving it as an ordinary API caller —
 must let an agent principal call an external HTTP API (a SaaS endpoint, a model gateway) **with a
@@ -194,7 +190,7 @@ Normative obligations on the surface, independent of its exact Rust shape:
    owner by appending one header. A request with no credential resolves
    anonymous and so yields `egress-denied`, structurally rather than by a separate check. A request
    that presents a credential which fails verification never reaches the handler: it is answered
-   `401` with the `/v1` body (amended 2026-10-21, restact#419). An **anonymous** principal is refused unconditionally
+   `401` with the `/v1` body. An **anonymous** principal is refused unconditionally
    (`egress-denied`, rule `anonymous`) — a credentialed outbound call on behalf of nobody is
    unattributable. A path-scoped sub-token ([ADR-0092]) is refused centrally, the [ADR-0093] D3
    precedent: its v1 authority is one read operation and nothing this surface does is that.
@@ -204,11 +200,11 @@ Normative obligations on the surface, independent of its exact Rust shape:
    ([ADR-0095] D7 states the same rule from the verb tier's side): the value must never exist in a
    process that `process_exec` re-execs per invocation with stdout as its response channel. The
    surface is therefore **not** offered on `NativeCtx` in v1 (a native verb runs in workers too,
-   ADR-0052). The worker↔parent channel is a request frame on stdin, the worker's artifact queries and the parent's answers, and a reply frame on stdout (`process_exec.rs`, `frames.rs`); stdin stays open for that exchange (amended by [ADR-0180](0180-workers-hold-no-compile-cache-key.md)). It has no query kind for a call, so there is no mid-invocation path by which a worker could ask the parent to perform the call on its behalf.
+   ADR-0052). The worker↔parent channel is a request frame on stdin, the worker's artifact queries and the parent's answers, and a reply frame on stdout (`process_exec.rs`, `frames.rs`); stdin stays open for that exchange ([ADR-0180](0180-workers-hold-no-compile-cache-key.md)). It has no query kind for a call, so there is no mid-invocation path by which a worker could ask the parent to perform the call on its behalf.
    Offering the surface to native verbs, and typed calls under process isolation, share one
    prerequisite: a bidirectional worker↔parent channel over which the **parent** performs the call
    and returns the bounded, scrubbed response (restact#196). Until it exists, the answer under
-   process isolation is refusal (`egress-unavailable-in-worker`), not a weaker locus.
+   process isolation is refusal, not a weaker locus.
 3. **Uploaded verbs cannot reach it**, by construction: there is no WIT method, and the
    `ALLOWED_IMPORT_PREFIXES` allowlist (`wasm_exec/types.rs`) is unchanged.
 4. **Synchronous, one request, one response.** No streaming, no connection reuse the caller can
@@ -272,8 +268,7 @@ Splicing is governed by six rules, each refusing with its name:
    creating their own connector at another allowlisted destination). The host takes `connectors` only
    from the value the reference itself stores. An inherited value or a declared default never supplies
    it, whoever wrote the declaration, and no read of the reference shows one: a reference that stores
-   no `connectors` lists nothing, and the call is refused `secret-not-bound`. *(Last three sentences added
-   2026-12-24, accepted by Christopher Byrd.)*
+   no `connectors` lists nothing, and the call is refused `secret-not-bound`.
 2. **Mount-resident only (`secret-not-mount`).** `<path>` MUST match the configured
    `RESTACT_SECRETS_MOUNT` pattern ([ADR-0087] D3). A placeholder naming an ordinary object is refused
    — an ordinary object's members are already readable through the data plane, and the splice path
@@ -306,8 +301,7 @@ Splicing is governed by six rules, each refusing with its name:
 6. **Every declared placeholder resolves, or nothing sends (`secret-unresolvable`).** Below.
 
 A placeholder that survives rules 1–5 is resolved through `SecretsBackend::resolve()` on the
-key derived from the reference's concrete path ([ADR-0087] R7) — **the only caller of that
-method** — into a zeroize-on-drop buffer that lives exactly as long as the request is being
+key derived from the reference's concrete path ([ADR-0087] R7) into a zeroize-on-drop buffer that lives exactly as long as the request is being
 serialized onto the connection. An unresolvable reference (backend unreachable, key absent —
 a reference whose backend entry vanished) refuses the whole call (`secret-unresolvable`, 503-class);
 there is **never** a partial send with an empty credential.
@@ -354,7 +348,7 @@ there is **never** a partial send with an empty credential.
 ### D6 — Bounds and metering
 
 - **Request**: `maxRequestBytes` (clamped to `RESTACT_EGRESS_MAX_REQUEST_BYTES`), methods
-  restricted to the six in D2 (`egress-method-refused`), header count and total header bytes
+  restricted to the six in D2 (`invalid-input`), header count and total header bytes
   capped by host constants (`RESTACT_EGRESS_MAX_REQUEST_HEADERS`,
   `RESTACT_EGRESS_MAX_REQUEST_HEADER_BYTES`; over either → `egress-bounds-exceeded`, before a
   socket exists), no `Transfer-Encoding`/`Connection`/`Host`/`Content-Length` from the caller
@@ -481,12 +475,10 @@ distinct caller fallback:
 | `egress-upstream-error` | 502 | connect/TLS/timeout failure (upstream `4xx`/`5xx` are **responses**, not errors) |
 | `unavailable` | 503 | `RESTACT_EGRESS_MAX_INFLIGHT` exhausted |
 
-**Amendment (2026-11-09, [ADR-0150](0150-host-error-codes-registered-or-mapped.md)): the table's retired names.**
-`egress-busy` answers `503 unavailable`. `egress-method-refused` answers `422 invalid-input` and
-`connector-typed-not-http` answers `422 connector-kind-mismatch`. `mediated-egress-unavailable` answers
-`501 unsupported-feature` on the `llm` path and `404 not-found` for an embedder route that gets `None`.
-`egress-unavailable-in-worker` is removed (an unreachable path); `secret-not-utf8` is `422`, because the stored
-value stays unusable until its owner rewrites it. The other rows keep their names and statuses.
+With mediated egress unavailable, the `llm` path answers `501 unsupported-feature` and an embedder route
+that gets `None` answers `404 not-found`
+([ADR-0150](0150-host-error-codes-registered-or-mapped.md)). `secret-not-utf8` is `422` because the stored
+value stays unusable until its owner rewrites it.
 
 ## What is NOT asked
 
@@ -537,7 +529,9 @@ value stays unusable until its owner rewrites it. The other rows keep their name
 
 - A new `host/src/egress.rs` holds the surface; the registry row, the `featureToken` enum entry
   in `openapi/x-restact-extension.schema.json` and its vendored `plugins/` copies, and the
-  discovery push accompany it. `SecretsBackend::resolve()` has exactly one caller.
+  discovery push accompany it. `SecretsBackend::resolve()` has three callers: this
+  call, the webhook key cache and the deploy-time check of a `verify` declaration
+  ([ADR-0161](0161-http-shaped-verbs-in-the-reference-host.md)). None returns a value.
 - The D7 adversarial fixture is the acceptance gate; the D5 matrix (each blocked range, a
   partly-private name, a rebinding name, `3xx` refusal, hostname mismatch), the D4 six-rule
   matrix (both halves of the two-sided binding), the D1/D3 governance matrix (including an

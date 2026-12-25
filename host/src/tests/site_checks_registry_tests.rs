@@ -211,11 +211,12 @@ fn a_second_preparation_on_one_route_is_refused() {
 }
 
 #[test]
-fn a_preparation_on_get_is_refused() {
+fn a_preparation_on_get_is_accepted() {
     for route in ["zq:get", "zq/a/:get", ":get"] {
-        refused(&prepare(HostBuilder::new(), route, "r1"), stock(), route);
+        let one = prepare(HostBuilder::new(), route, "r1");
+        assert!(matches!(build(&one, stock()), Ok(Some(_))), "{route}");
+        refused(&prepare(one, route, "r2"), stock(), route);
     }
-    assert!(matches!(build(&prepare(HostBuilder::new(), "zq:getter", "r1"), stock()), Ok(Some(_))));
 }
 
 #[test]
@@ -234,21 +235,18 @@ fn too_many_registrations_are_refused() {
 #[test]
 fn each_reachable_kind_must_be_skipped() {
     let scopes = [
-        ("under /", Scope::under("/"), true, false),
-        ("under a path", Scope::under("club"), true, false),
-        ("route", Scope::route("club:pick"), false, false),
-        ("get route", Scope::route("club:get"), false, true),
+        ("under /", Scope::under("/"), true),
+        ("under a path", Scope::under("club"), true),
+        ("route", Scope::route("club:pick"), false),
+        ("get route", Scope::route("club:get"), false),
     ];
-    for (what, scope, subtree, get) in scopes {
+    for (what, scope, subtree) in scopes {
         for http_verbs in [false, true] {
             for events in [false, true] {
                 let served = Served { http_verbs, events, process_isolation: false };
                 let mut required = vec![(Skip::Actions, "actions")];
                 if http_verbs {
                     required.push((Skip::Responses, "responses"));
-                }
-                if subtree || get {
-                    required.push((Skip::Listings, "listings"));
                 }
                 if subtree && events {
                     required.push((Skip::Events, "events"));

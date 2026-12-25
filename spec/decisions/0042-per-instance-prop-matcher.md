@@ -7,8 +7,9 @@ summary: >-
 
 Interaction with [ADR-0112](0112-property-acl-only-narrows.md): a property ACL only narrows the object grant, so `prop:` admission is additionally subject to the effective `$policy.read`/`write`.
 
-*Note (2026-10-19, ADR-0112 Amendment A1/A3, restact#407):* for a value inherited from an
-ancestor, the object a `prop:<name>` reads is the ancestor holding the value, and in the
+For a value inherited from an
+ancestor ([ADR-0112](0112-property-acl-only-narrows.md), restact#407), the object a `prop:<name>`
+reads is the ancestor holding the value, and in the
 declaration in effect at the inheriting object it matches only when the caller may read `<name>`
 on that ancestor directly. An inherited value is never a `prop:` source.
 
@@ -18,7 +19,7 @@ The canonical matcher vocabulary (`public`/`owner`/`sub:`/`role:`/`group:`/`scop
 ADR-0007/ADR-0032) resolves every matcher against the *principal* and a single static *owner*. No
 matcher could name a subject **per concrete object**, so "this letter is readable only by its
 addressee" was inexpressible as a declared ACL and had to be gated in an accessor verb, leaving a
-residual where a `read_mask` projection on the `GET /v1` LISTING could surface raw values to other
+residual where a `readMask` projection on the `GET /v1` LISTING could surface raw values to other
 authenticated users.
 
 ## Decision
@@ -60,9 +61,8 @@ own `for` addressee (plus the owner, by the OR-list).
 
 Always the **concrete bound/target object's instance attrs** — including for the ACL of a
 `shared`-scoped property (whose *value* lives on the definition object) and for the foreign-shared
-branch of the capability's buffered read. One consequence: `object.get-at` now loads the target's
-attrs *before* the property-ACL gate (previously the shared-scope branch skipped that read); an
-attrs read error fails closed to `None` either way.
+branch of the capability's buffered read. One consequence: `object.get-at` loads the target's
+attrs *before* the property-ACL gate; an attrs read error fails closed to `None`.
 
 ### Mechanics
 
@@ -76,7 +76,7 @@ Advertised as feature **`prop-matchers`**; the x-restact `subjectMatcher` patter
 
 ## Consequences
 
-- **The documented listing leak closes for free.** `GET /v1` (and its `read_mask` projection,
+- **The documented listing leak closes for free.** `GET /v1` (and its `readMask` projection,
   ADR-0038) filters values through `object_get` → `read_object`, which now applies the per-instance
   gate — a projection can no longer surface a value the bare GET would withhold.
 - The capability path (C1) keeps parity: `buffered_prop_read`/`write_check` apply the same
