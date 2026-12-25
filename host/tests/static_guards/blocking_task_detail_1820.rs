@@ -164,13 +164,11 @@ fn err_binders(line: &str) -> Vec<(String, usize)> {
     out
 }
 
-/// Whether `rest`, the text after a binder's name, makes it a pattern: a match arm, a guard, an `if let` or one
-/// side of an or-pattern. Anything else builds an `Err` from the name, which is a use.
+/// Whether `rest`, the text after a binder's name, makes it a pattern: a match arm, a guard, an `if let` or the
+/// left side of an or-pattern. Anything else builds an `Err` from the name, which is a use.
 fn in_pattern(rest: &str) -> bool {
     let rest = rest.trim_start_matches([')', ' ']);
-    rest.starts_with("if ")
-        || rest.starts_with('=') && !rest.starts_with("==")
-        || rest.starts_with('|') && !rest.starts_with("||")
+    rest.starts_with("if ") || rest.starts_with('=') && !rest.starts_with("==") || rest.starts_with("| Err(")
 }
 
 /// The name a closure right after the await binds: `.map_err(|X|`, `.unwrap_or_else(|X|` or `.or_else(|X|`.
@@ -339,14 +337,33 @@ fn leaks(lines: &[String], code: &[String], k: usize, x: &str) -> bool {
     };
     formatted
         || has_word(line, x, ".to_string()")
-        || (has_word(line, x, ")") || has_word(line, x, ","))
-            && (CARRIERS.iter().any(|c| line.contains(c)) || in_carrier_call(code, k))
+        || handed_on(&code[k], x) && (CARRIERS.iter().any(|c| line.contains(c)) || in_carrier_call(code, k))
+}
+
+/// Whether `line` uses `x` for more than a yes or no question (`x.is_panic()`).
+fn handed_on(line: &str, x: &str) -> bool {
+    line.match_indices(x).any(|(at, _)| {
+        let rest = &line[at + x.len()..];
+        !line[..at].chars().next_back().is_some_and(is_ident)
+            && !rest.starts_with(is_ident)
+            && !rest.starts_with(".is_")
+            && !rest.starts_with('|')
+    })
 }
 
 /// Every `file:line` that turns a failed blocking task into response text.
 fn offending_sites(file: &str, text: &str) -> Vec<String> {
     let (lines, code) = production_views(text);
-    let (seen, seen_code) = without_logs(&lines, &code);
+    let (mut seen, mut seen_code) = without_logs(&lines, &code);
+    // A pattern that binds a name is not a use of it.
+    for (i, line) in code.iter().enumerate() {
+        for (name, col) in err_binders(line) {
+            if in_pattern(&line[col + name.len()..]) {
+                blank(&mut seen[i], col, col + name.len());
+                blank(&mut seen_code[i], col, col + name.len());
+            }
+        }
+    }
     let mut hits = Vec::new();
     let add = |hits: &mut Vec<String>, k: usize| {
         let site = format!("{file}:{}: {}", k + 1, lines[k].trim());
@@ -369,23 +386,17 @@ fn offending_sites(file: &str, text: &str) -> Vec<String> {
     for (i, line) in code.iter().enumerate() {
         // An arm's name lives a few lines; a closure's ends where its call closes.
         let mut binders: Vec<(String, usize)> = Vec::new();
-        let arms = if after_hop(&code, i, 12, false) { err_binders(line) } else { Vec::new() };
-        binders.extend(arms.iter().map(|(x, _)| (x.clone(), 8)));
+        if after_hop(&code, i, 12, false) {
+            binders.extend(err_binders(line).into_iter().map(|(x, _)| (x, 8)));
+        }
         if after_hop(&code, i, chain_reach(&code, i), true) {
             if let Some(x) = closure_binder(line) {
                 binders.push((x, closure_span(&code, i)));
             }
         }
         for (x, span) in binders {
-            // A pattern that binds the name is not a use of it.
-            let mut uses = seen.clone();
-            for (name, col) in &arms {
-                if *name == x && in_pattern(&line[col + name.len()..]) {
-                    blank(&mut uses[i], *col, col + name.len());
-                }
-            }
             for k in i..lines.len().min(i + span) {
-                if leaks(&uses, &seen_code, k, &x) {
+                if leaks(&seen, &seen_code, k, &x) {
                     add(&mut hits, k);
                 }
             }
@@ -713,6 +724,17 @@ fn the_binding_is_not_a_use() {
                 .to_string(),
             1,
             "an Err built from a name bound elsewhere",
+        ),
+        (one_line(r#"Err(join) => problem(S, "internal", text(join.into_panic()), ""),"#), 1, "its panic is handed on"),
+        (one_line(r#"Err(join) => problem(S, "internal", text(&[join]), ""),"#), 1, "in an array"),
+        (one_line(r#"Err(join) => problem(S, "internal", Fail { join }, ""),"#), 1, "in a struct"),
+        (one_line("Err(join) => {\n            problem(S, text(join.into_panic()))\n        }"), 1, "on the next line"),
+        (one_line(r#"Err(join) => problem(S, wrap(Err(join))) | flags,"#), 1, "an Err built before a bitwise or"),
+        (one_line("Err(join) if join.is_cancelled() => problem(S, FIXED),"), 0, "a guard only asks about it"),
+        (
+            one_line("Err(join) if join.is_cancelled() => problem(S, FIXED),\n        Err(join) => problem(S, FIXED),"),
+            0,
+            "the next arm binds the name again",
         ),
     ]);
 }
