@@ -134,7 +134,7 @@ async fn a_scripts_code_read_varies_on_accept() {
     crate::bootstrap::bootstrap_js_runner(&state, &runner);
     let req = Request::builder()
         .method("POST")
-        .uri("/act/modules?verb=va/s:js&lang=text/javascript&wall_ms=30000")
+        .uri("/act/modules?verb=va/s:js&kind=action&lang=text/javascript&wall_ms=30000")
         .header(header::HOST, "localhost")
         .header(header::CONTENT_TYPE, "text/javascript")
         .body(Body::from("function invoke(i){ return 1; }"))

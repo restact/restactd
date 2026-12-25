@@ -148,7 +148,8 @@ async fn send(
 async fn deploy(n: &Node, route: &str, tok: &str, create_only: bool, bytes: Vec<u8>) -> (StatusCode, String) {
     let inm: &[(&str, &str)] = if create_only { &[("if-none-match", "*")] } else { &[] };
     let (s, _, b) =
-        send(n, "POST", &format!("/act/modules?verb={route}"), tok, Some("application/wasm"), inm, bytes).await;
+        send(n, "POST", &format!("/act/modules?verb={route}&kind=action"), tok, Some("application/wasm"), inm, bytes)
+            .await;
     (s, b)
 }
 

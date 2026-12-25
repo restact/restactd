@@ -54,7 +54,7 @@ docker run --rm -p 127.0.0.1:8080:8080 -v restact-auth-data:/data \
   "ghcr.io/restact/restactd@${DIGEST:?Set DIGEST including the sha256 prefix}"
 ```
 
-`gh attestation verify oci://ghcr.io/restact/restactd:$VERSION --repo restact/restactd --deny-self-hosted-runners` checks an image's build provenance.
+`gh attestation verify oci://ghcr.io/restact/restactd:$VERSION --repo restact/restactd --deny-self-hosted-runners` checks an image's build provenance. For a release later than v0.1.0-rc.1, add `--predicate-type https://cyclonedx.org/bom` to check its SBOM, which lists the Rust crates and the Debian packages in the image.
 
 ## Run it
 

@@ -1869,7 +1869,11 @@ mod tests {
             .unwrap();
         host.with_bearer(None)
             .with_options(RequestOptions { if_none_match: Some("*".into()), ..Default::default() })
-            .post_module_params(&[("verb".into(), "demo:x".into())], "text/javascript", "return 1;")
+            .post_module_params(
+                &[("verb".into(), "demo:x".into()), ("kind".into(), "action".into())],
+                "text/javascript",
+                "return 1;",
+            )
             .await
             .unwrap();
         host.with_bearer(None)
@@ -1909,7 +1913,14 @@ mod tests {
         call().delete_code("d:act").await.unwrap();
         call().verb_put("d:act", "policy", &v).await.unwrap();
         call().verb_post("d:act", "rollback", &v).await.unwrap();
-        call().post_module_params(&[("verb".into(), "d:x".into())], "text/javascript", "1").await.unwrap();
+        call()
+            .post_module_params(
+                &[("verb".into(), "d:x".into()), ("kind".into(), "action".into())],
+                "text/javascript",
+                "1",
+            )
+            .await
+            .unwrap();
         call().registry_request(reqwest::Method::POST, "/act/schedules", Some(&v)).await.unwrap();
         for r in mock.requests() {
             assert_eq!(r.header("restact-write-scope"), Some("\"a/b\""), "{} {}", r.method, r.path);

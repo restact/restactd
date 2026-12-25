@@ -95,7 +95,7 @@ async fn deploy_with(tag: &str, extra: &[&str]) -> (Output, Vec<(String, String)
     let w = Work::new(tag);
     let src = w.file("v.js", b"function invoke(i) { return {}; }");
     let h = host().await;
-    let mut args = vec!["deploy", "--verb", "e2e:v"];
+    let mut args = vec!["deploy", "--verb", "e2e:v", "--kind", "action"];
     args.extend_from_slice(extra);
     args.push(&src);
     let out = run(&w, &h.url, &args);

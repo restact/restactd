@@ -108,7 +108,7 @@ code "GET /admin/reset is 404 when unconfigured (route not revealed)" 404 "$B/ad
 code "PUT /admin/reset is 404 when unconfigured (route not revealed)" 404 -X PUT "$B/admin/reset"
 
 # Persistence leg (ADR-0016, ADR-0071, ADR-0148): upload verb + page-token + keyed ETags, then restart.
-code "uploaded persist:echo" 201 -X POST --data-binary @"$DEMO" "$B/act/modules?verb=persist:echo&$WALL"
+code "uploaded persist:echo" 201 -X POST --data-binary @"$DEMO" "$B/act/modules?verb=persist:echo&kind=action&$WALL"
 got=$(curl -gs -X POST --data-binary 'echo durable' "$B/act/persist:echo")
 [ "$got" = "durable" ] && ok "invoke before restart -> '$got'" || bad "invoke before restart -> '$got'"
 for o in pg/1 pg/2; do
@@ -176,7 +176,7 @@ registry_restart_cell() {
   start_host_same "$@" || { DATA="$OUTER_DATA"; OUTER_DATA=; return 1; }
   local spec c
   for spec in "reg:a&description=first" "reg:a&description=second" "reg/{id}:b&description=wild" "reg/7:b&description=lit" "reg:c&description=third"; do
-    c=$(curl -gs -o /dev/null -w '%{http_code}' -X POST --data-binary @"$DEMO" "$B/act/modules?verb=$spec&$WALL")
+    c=$(curl -gs -o /dev/null -w '%{http_code}' -X POST --data-binary @"$DEMO" "$B/act/modules?verb=$spec&kind=action&$WALL")
     [ "$c" = "201" ] && ok "[$label] deployed $spec (201)" || bad "[$label] deploy $spec -> HTTP $c"
   done
   reg_state() {
