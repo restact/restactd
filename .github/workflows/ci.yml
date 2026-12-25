@@ -862,6 +862,8 @@ jobs:
           (cd examples/obj-probe && cargo component build --release)
           (cd examples/word-count && cargo component build --release)
       - name: grants tests against PostgreSQL (--features postgres)
+        # A passing step takes 4 to 7 minutes; a test that hangs ends here, not at the job's limit.
+        timeout-minutes: 15
         env:
           RESTACT_REQUIRE_DEMO: "1"
           RESTACT_DATABASE_URL: postgres://postgres:restact@127.0.0.1:5432/restact
