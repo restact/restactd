@@ -11843,6 +11843,52 @@ fn authz_checks(
         stored(&c.send("PUT", "/act/cnar/2", &hb_json, Some(br#"{"pub":"bobs"}"#))?)?;
         status(&c.send("PUT", "/act/cnar/2", &hb_json, Some(br#"{"tight":"no"}"#))?, 403)
     });
+    // Two declarations of one name match `cadd<uid>/1`; the more specific one lists more subjects. Every list must
+    // admit the caller (Objects, Declared Data Properties). Both verbs are alice's, so one pair of principals
+    // suffices.
+    r.run("OPT/DATAPROP-ADDUP-01", Level::Optional("data-properties"), |c| {
+        let demo = fixture("RESTACT_FIX_DEMO")?;
+        let h_wasm = [("authorization", ah.as_str()), ("content-type", "application/wasm")];
+        let h_json = [("authorization", ah.as_str()), ("content-type", "application/json")];
+        let hb_json = [("authorization", bh.as_str()), ("content-type", "application/json")];
+        let ns = format!("cadd{}", run_uid());
+        stored(&c.send("PUT", &format!("/act/{ns}"), &h_json, Some(br#"{"seed":"0"}"#))?)?;
+        let object = br#"{"w":"v1","$policy":{"read":["public"],"write":["owner","sub:bob"],"delete":["owner"]}}"#;
+        stored(&c.send("PUT", &format!("/act/{ns}/1"), &h_json, Some(object))?)?;
+        let rules = |read: &str, write: &str| {
+            format!(
+                r#"{{"dataProperties":[{{"name":"r","acl":{{"read":{read},"write":["public"]}}}},{{"name":"w","acl":{{"read":["public"],"write":{write}}}}}]}}"#
+            )
+        };
+        let narrow = rules(r#"["sub:alice"]"#, r#"["sub:alice"]"#);
+        let open = rules(r#"["public"]"#, r#"["public"]"#);
+        let wide = format!("{ns}/%7Bid%7D:op");
+        for (route, decls) in [(wide.clone(), narrow), (format!("{ns}/1:op"), open)] {
+            status(&c.send("POST", &format!("/act/modules?verb={route}&kind=action"), &h_wasm, Some(&demo))?, 201)?;
+            if route == wide {
+                props_exposed_as(c, &ah, &route, &["PUT"])?;
+            }
+            let saved = c.send("PUT", &format!("/act/{route}/props"), &h_json, Some(decls.as_bytes()))?;
+            if saved.status == 409 {
+                return Err(format!("{UNAVAILABLE}the server does not accept a second declaration of a name here"));
+            }
+            status(&saved, 204)?;
+        }
+        let path = format!("/act/{ns}/1");
+        stored(&c.send("PUT", &path, &h_json, Some(br#"{"r":"listed"}"#))?)?;
+        let mine = c.send("GET", &path, &[("authorization", ah.as_str())], None)?;
+        status(&mine, 200).and_then(|_| contains(&mine.body, "listed"))?;
+        let theirs = c.send("GET", &path, &[("authorization", bh.as_str())], None)?;
+        status(&theirs, 200)?;
+        if theirs.body.contains("listed") {
+            return Err("a caller one matching read list leaves out read the property".to_string());
+        }
+        status(&c.send("PUT", &path, &hb_json, Some(br#"{"w":"bobs"}"#))?, 403)?;
+        let got = c.send("GET", &path, &[("authorization", ah.as_str())], None)?;
+        status(&got, 200).and_then(|_| contains(&got.body, "\"w\":\"v1\""))?;
+        // Control: the caller may write the object, so the refusal above is the property rule's.
+        stored(&c.send("PUT", &path, &hb_json, Some(br#"{"free":"bobs"}"#))?)
+    });
     // The verb plane: bob invokes alice's public-execute verb bound to
     // `cnarv/1` (bound `set`) and his own verb (`set-at`); both are refused.
     r.run("OPT/DATAPROP-NARROW-03", Level::Optional("source-languages"), |c| {

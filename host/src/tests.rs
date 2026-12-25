@@ -95,9 +95,15 @@ pub(crate) mod probe_deadline_tests;
 /// The parent's answer to a worker's `artifact` query (ADR-0180 D2).
 #[cfg(test)]
 pub(crate) mod process_artifact_tests;
+/// Declarations of one property that match at one level apply together.
+#[cfg(test)]
+pub(crate) mod property_addup_tests;
 /// Data-property declarations of two verbs whose patterns overlap.
 #[cfg(test)]
 pub(crate) mod property_overlap_tests;
+/// The work and time declaration resolution takes beside many other verbs.
+#[cfg(test)]
+pub(crate) mod property_resolution_cost_tests;
 /// Requests are refused while a reset clears and wipes.
 #[cfg(test)]
 mod reset_readiness_tests;
