@@ -12,6 +12,7 @@
 
 use std::time::Duration;
 
+use crate::cmdargs::check_sent_url;
 use crate::discovery::{DiscoveryDoc, VerbKind};
 use crate::problem::{loggable_location, sent_location, Problem, SYNTHESIZED_DETAIL_LIMIT};
 use serde_json::{json, Value};
@@ -756,6 +757,7 @@ impl HostClient {
     /// confirm a route, and a refused one would turn a probe into an authentication test).
     pub async fn route_probe(&self, route: &str) -> anyhow::Result<RouteProbe> {
         let url = self.verb_url(route, None)?;
+        check_sent_url(&url)?;
         let response =
             self.client.request(reqwest::Method::OPTIONS, &url).send().await.map_err(|err| self.classify(err))?;
         let allow = response
@@ -781,6 +783,7 @@ impl HostClient {
     /// happens to be valid JSON is still text).
     async fn verb_get_code(&self, route: &str, max_bytes: usize, ctx: &CallCtx<'_>) -> anyhow::Result<CodeReply> {
         let url = self.verb_url(route, Some("code"))?;
+        check_sent_url(&url)?;
         let mut request = self.client.get(&url);
         if let Some(token) = ctx.bearer {
             request = request.bearer_auth(token);
@@ -883,13 +886,14 @@ impl HostClient {
         if let Some(scope) = ctx.write_scope {
             request = request.header(WRITE_SCOPE_HEADER, scope);
         }
+        // Built first, so the URL checked is the one that is sent, query parameters included.
+        let built = request.build().map_err(|err| self.classify(err))?;
+        check_sent_url(built.url().as_str())?;
         if self.default_write_scope.is_some() {
-            let built = request.build().map_err(|err| self.classify(err))?;
             self.check_scope_class(built.method(), ctx)?;
-            request = reqwest::RequestBuilder::from_parts(self.client.clone(), built);
         }
 
-        let mut response = request.send().await.map_err(|err| self.classify(err))?;
+        let mut response = self.client.execute(built).await.map_err(|err| self.classify(err))?;
         let status = response.status();
         let sent_type = response.headers().get(reqwest::header::CONTENT_TYPE);
         let content_type = sent_type.and_then(|v| v.to_str().ok()).map(str::to_string);
@@ -1233,9 +1237,7 @@ impl HostCall<'_> {
         let Ok(url) = self.host.module_url(params) else {
             return Ok(());
         };
-        let full = url.as_str();
-        let target = &full[url.origin().ascii_serialization().len().min(full.len())..];
-        crate::cmdargs::check_request_url(&full[..full.len() - target.len()], target)
+        check_sent_url(url.as_str())
     }
 
     pub async fn post_module_params(
@@ -1373,6 +1375,7 @@ impl HostCall<'_> {
     pub async fn get_blob_bounded(&self, path: &str, max_bytes: usize) -> anyhow::Result<BlobFetch> {
         crate::route::check_blob_path(path, crate::route::DEFAULT_FACET_HINT)?;
         let url = format!("{}/act/{path}", self.host.base_url);
+        check_sent_url(&url)?;
         let mut request = self.host.client.get(&url);
         if let Some(token) = self.bearer {
             request = request.bearer_auth(token);

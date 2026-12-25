@@ -708,6 +708,35 @@ async fn native_shadow_a_sub_token_or_a_read_only_grant_keeps_its_own_refusal() 
     assert_eq!(r.json["restact_code"], "delegation-bound", "the grant's own refusal, not the native's: {}", r.text);
 }
 
+/// `_cascade` on a native's property: a write keeps the native's refusal, a read is `400` like any verb's (ADR-0219).
+async fn native_shadow_cascade_on_a_natives_property_changes_only_the_reads() {
+    let rg = rig();
+    let alice = token("alice");
+    let e = enc(DENY);
+    let json = Some("application/json");
+    for (m, prop, ctype, body) in [
+        ("PUT", "code", Some("application/wasm"), "junk"),
+        ("DELETE", "code", None, ""),
+        ("PUT", "policy", json, r#"{"execute":["public"]}"#),
+        ("PUT", "props", json, r#"{"dataProperties":[]}"#),
+        ("POST", "rollback", json, r#"{"sha256":"x"}"#),
+    ] {
+        let path = format!("/act/{e}/{prop}?_cascade=refuse");
+        let r = call(&rg.st, m, &path, Some(&alice), ctype, body.into()).await;
+        assert_forbidden(&r, NATIVE_KEY, &format!("{m} {path}"));
+    }
+    for at in [e.as_str(), "feed/1:tally"] {
+        for prop in ["meta", "policy", "props"] {
+            let path = format!("/act/{at}/{prop}");
+            let r = call(&rg.st, "GET", &path, Some(&alice), None, Vec::new()).await;
+            assert_eq!(r.status, StatusCode::OK, "control GET {path}: {}", r.text);
+            let r = call(&rg.st, "GET", &format!("{path}?_cascade=refuse"), Some(&alice), None, Vec::new()).await;
+            assert_eq!(r.status, StatusCode::BAD_REQUEST, "GET {path}: {}", r.text);
+            assert_eq!(r.json["errors"][0]["source"]["parameter"], "_cascade", "GET {path}: {}", r.text);
+        }
+    }
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn native_shadow_deny_opt_in_and_specificity_cases() {
     crate::tests::test_support::run_async_cases!(
@@ -733,5 +762,6 @@ async fn native_shadow_stored_dormant_reset_and_precedence_cases() {
         native_shadow_the_property_plane_refusal_takes_no_slot_or_permit,
         native_shadow_the_refusal_precedes_the_body_checks,
         native_shadow_a_sub_token_or_a_read_only_grant_keeps_its_own_refusal,
+        native_shadow_cascade_on_a_natives_property_changes_only_the_reads,
     );
 }

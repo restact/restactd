@@ -26,3 +26,4 @@ mod boot_refusal_binary_844;
 mod custom_route_embedding;
 mod embedder_data_dir_lock_508;
 mod route_executor_invocation_error_845;
+mod secrets_seal_name_2330;

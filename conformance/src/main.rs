@@ -9876,6 +9876,7 @@ fn cascade_parity(c: &Client, o: &str, demo: &[u8], ah: &str, bh: &str) -> Resul
 }
 
 /// `?_cascade=refuse` on an object's DELETE: refused while it would remove a verb, and any other value is `400`.
+/// On the DELETE of a verb's code any value is `400`.
 fn refuse_cascade_check(r: &mut Runner, binding_mode: &str) {
     const ID: &str = "OPT/DELETE-REFUSE-CASCADE";
     const TOK: &str = "delete-refuse-cascade";
@@ -9916,6 +9917,14 @@ fn refuse_cascade(c: &Client, o: &str, wc: &[u8], mode: &str) -> Result<(), Stri
     contains(&bad.body, "invalid-input")?;
     contains(&bad.body, "_cascade")?;
     stands("after the refused value")?;
+    // On a verb property the parameter is refused whatever its value: ignored, this would remove the verb.
+    for value in ["refuse", "true"] {
+        let r = c.send("DELETE", &format!("{exact}/code?_cascade={value}"), &[], None)?;
+        status(&r, 400).map_err(|e| format!("DELETE of a verb's code with _cascade={value}: {e}"))?;
+        contains(&r.body, "invalid-input")?;
+        contains(&r.body, "_cascade")?;
+        stands("after the refused DELETE of the code")?;
+    }
     let del = c.send("DELETE", &guarded, &[], None)?;
     if mode == "implicit" {
         status(&del, 204).map_err(|e| format!("implicit binding removes no verb: {e}"))?;
@@ -14659,26 +14668,44 @@ fn secrets_seal_checks(r: &mut Runner, ah: &str, bh: &str, has_js: bool) {
 
     r.run("OPT/SECRETS-SEAL-OFF-MOUNT", opt, |c| {
         let p = format!("{}/o", httpv_fresh_key("sealoff"));
-        status(&seal(c, ah, &p, &value, &[])?, 404).map_err(|e| format!("seal off the mount: {e}"))?;
+        let both = [("idempotency-key", "\"sealoff\""), ("prefer", "respond-async")];
+        for extra in [&[][..], &both[..]] {
+            let res = seal(c, ah, &p, &value, extra)?;
+            status(&res, 404).map_err(|e| format!("seal off the mount {extra:?}: {e}"))?;
+            if problem_code(&res) != "not-found" {
+                return Err(format!("seal off the mount {extra:?} is not `not-found`: {}", truncate(&res.body)));
+            }
+        }
         status(&c.send("GET", &format!("/act/{p}"), &[("authorization", ah)], None)?, 404)
             .map_err(|e| format!("seal off the mount stored something: {e}"))
     });
 
     if has_js {
         r.run("OPT/SECRETS-SEAL-DEPLOY", opt, |c| {
-            let at = format!("{path}-{}", httpv_fresh_key("dep"));
-            let drop_verb = |verb: &str| {
-                let _ = c.send("DELETE", &format!("/act/{at}:{verb}/code"), &[("authorization", ah)], None);
+            // The name is reserved at every path, so one path is on the mount and one is off it.
+            let paths = [format!("{path}-{}", httpv_fresh_key("dep")), format!("{}/o", httpv_fresh_key("sealdep"))];
+            let drop_at = |suffix: &str| {
+                for at in &paths {
+                    let _ = c.send("DELETE", &format!("/act/{at}{suffix}"), &[("authorization", ah)], None);
+                }
             };
-            let seal_dep = deploy_kind(c, ah, &format!("{at}:seal"), "action", "&exec=public", PLAIN_SRC_RO)?;
-            if (200..300).contains(&seal_dep.status) {
-                drop_verb("seal");
-            }
-            client_error(&seal_dep, "a deployment at the mount path's `seal`")?;
-            // Control: another verb name deploys at the same path, so the refusal is about the server's route.
-            let other = deploy_kind(c, ah, &format!("{at}:rotate"), "action", "&exec=public", PLAIN_SRC_RO)?;
-            drop_verb("rotate");
-            status(&other, 201).map_err(|e| format!("control: an ordinary verb on a mount path: {e}"))
+            let check = || {
+                for at in &paths {
+                    // A strict-binding server deploys only on an object that exists.
+                    put_obj_as(c, ah, at, r#"{"label":"x"}"#)?;
+                    let refused = deploy_kind(c, ah, &format!("{at}:seal"), "action", "&exec=public", PLAIN_SRC_RO)?;
+                    client_error(&refused, &format!("a deployment of {at}:seal"))?;
+                    // Control: another verb name deploys at the same path.
+                    let other = deploy_kind(c, ah, &format!("{at}:rotate"), "action", "&exec=public", PLAIN_SRC_RO)?;
+                    status(&other, 201).map_err(|e| format!("control: {at}:rotate: {e}"))?;
+                }
+                Ok(())
+            };
+            let result = check();
+            drop_at(":seal/code");
+            drop_at(":rotate/code");
+            drop_at("");
+            result
         });
     } else {
         r.skip("OPT/SECRETS-SEAL-DEPLOY", "needs a JavaScript source tier to author the probe verb");

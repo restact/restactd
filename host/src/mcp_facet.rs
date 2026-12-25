@@ -1013,6 +1013,20 @@ impl RestactMcpServer {
                 crate::wasm_exec::path_cap_detail(),
                 "",
             )));
+        } else if is_mount_seal(&self.state, object_path, verb) {
+            return Ok(CallToolResult::structured_error(problem_value(
+                StatusCode::FORBIDDEN,
+                "forbidden",
+                "seal on the secrets mount is not called at the MCP facet".into(),
+                &route,
+            )));
+        } else if crate::registry::is_reserved_name(self.state.secrets_mount.is_some(), verb) {
+            return Ok(CallToolResult::structured_error(problem_value(
+                StatusCode::NOT_FOUND,
+                "not-found",
+                "not found".into(),
+                &route,
+            )));
         } else {
             match self.state.exec.resolve_kind(&route) {
                 Some(kind) => kind,
@@ -1033,14 +1047,6 @@ impl RestactMcpServer {
             }
         };
 
-        if is_mount_seal(&self.state, object_path, verb) {
-            return Ok(CallToolResult::structured_error(problem_value(
-                StatusCode::FORBIDDEN,
-                "forbidden",
-                "seal on the secrets mount is not called at the MCP facet".into(),
-                &route,
-            )));
-        }
         // Before policy and delegation: the kind is no secret, `OPTIONS` gives it to anyone. Past this
         // point the tool's kind is what runs, and the executor refuses a verb redeployed as the other one.
         if kind != tool_kind {
