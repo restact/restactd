@@ -2403,7 +2403,8 @@ pub trait Store: Send + Sync {
     /// find, or the blob is gone.
     fn release_blob_pins(&self, scope: &str, tree: Option<&str>) -> io::Result<Reclaimed>;
     /// Remove the temp files a dead worker process `pid` left half-written, in the blob directory and the
-    /// store root, which no release or reclaim visits. Called once the worker is gone. Only the filesystem
+    /// store root, which no release or reclaim visits, and from time to time those any dead writer left beside
+    /// the rows and the blob counts. Called once the worker is gone. Only the filesystem
     /// store writes through temp files.
     /// No trait default: every store and wrapper decides.
     fn discard_writer_temp(&self, pid: u32) -> io::Result<()>;
@@ -3975,6 +3976,8 @@ pub struct FsStore {
     /// order: this flock, then `index`.
     counts_path: PathBuf,
     index_lock_path: PathBuf,
+    /// When [`FsStore::sweep_locked_dirs`] last ran.
+    last_locked_sweep: Mutex<Option<std::time::Instant>>,
     /// The per-owner creation cap, fixed at open (`None`: no cap).
     object_cap: Option<u64>,
     /// The per-owner stored-bytes cap, fixed at open (`None`: no cap).
@@ -4035,6 +4038,9 @@ pub struct FsStore {
     /// Test instrumentation: calls to `write_counts`, so a redundant write is observed by count.
     #[cfg(test)]
     counts_writes: std::sync::atomic::AtomicUsize,
+    /// Test fault flag: when set, `write_counts` fails and the counts file keeps its old image.
+    #[cfg(test)]
+    fail_counts_write: std::sync::atomic::AtomicBool,
     /// Test fault flag: when set, the state-file write of `put_row` fails before anything lands, so a
     /// test can reach "counts moved, state file did not".
     #[cfg(test)]
@@ -4512,6 +4518,7 @@ impl FsStore {
             index: Mutex::new(IndexView::default()),
             counts_path,
             index_lock_path,
+            last_locked_sweep: Default::default(),
             object_cap,
             storage_cap,
             blob_refs_dir,
@@ -4540,6 +4547,8 @@ impl FsStore {
             fail_index_whole: std::sync::atomic::AtomicBool::new(false),
             #[cfg(test)]
             counts_writes: std::sync::atomic::AtomicUsize::new(0),
+            #[cfg(test)]
+            fail_counts_write: std::sync::atomic::AtomicBool::new(false),
             #[cfg(test)]
             fail_state_write: std::sync::atomic::AtomicBool::new(false),
             #[cfg(test)]
@@ -4637,6 +4646,12 @@ impl FsStore {
     pub(crate) fn index_bytes(&self) -> (u64, u64) {
         use std::sync::atomic::Ordering::Relaxed;
         (self.index_bytes.0.load(Relaxed), self.index_bytes.1.load(Relaxed))
+    }
+
+    /// Make the write of the counts file fail (or work again).
+    #[cfg(test)]
+    pub(crate) fn set_fail_counts_write(&self, on: bool) {
+        self.fail_counts_write.store(on, std::sync::atomic::Ordering::Relaxed);
     }
 
     /// Make the state-file write of `put_row` fail (or work again).
@@ -4960,6 +4975,45 @@ impl FsStore {
         fs::OpenOptions::new().create(true).truncate(false).write(true).open(&self.index_lock_path)
     }
 
+    /// Remove the temp files killed writers left in `state/` and `blob-refs/`, at most once per
+    /// [`LOCKED_SWEEP_EVERY`], because `state/` holds a file per object. Every write there holds the index lock,
+    /// so under the exclusive lock no temp file belongs to a live writer, whatever its pid. A busy lock leaves
+    /// them to the next killed worker. A batch's shadow stays: it can be the only copy of a row (ADR-0184).
+    fn sweep_locked_dirs(&self) -> io::Result<()> {
+        {
+            let mut last = self.last_locked_sweep.lock_safe();
+            if last.is_some_and(|at| at.elapsed() < LOCKED_SWEEP_EVERY) {
+                return Ok(());
+            }
+            *last = Some(std::time::Instant::now());
+        }
+        // Found without the lock, so a large directory holds up no writer.
+        let mut found = leftover_temps(&self.state_dir)?;
+        found.extend(leftover_temps(&self.blob_refs_dir)?);
+        if found.is_empty() {
+            return Ok(());
+        }
+        let lock = self.open_index_lock()?;
+        match lock.try_lock() {
+            Ok(()) => {}
+            Err(fs::TryLockError::WouldBlock) => {
+                *self.last_locked_sweep.lock_safe() = None;
+                return Ok(());
+            }
+            Err(fs::TryLockError::Error(e)) => return Err(e),
+        }
+        for path in &found {
+            remove_leftover_temp(path);
+        }
+        Ok(())
+    }
+
+    /// Let the next [`Store::discard_writer_temp`] sweep again.
+    #[cfg(test)]
+    pub(crate) fn forget_locked_sweep(&self) {
+        *self.last_locked_sweep.lock_safe() = None;
+    }
+
     /// Take the index lock shared: it excludes every writer that holds it exclusively, but not another
     /// shared holder. The lock-free write paths hold it across their check and their write, so a
     /// writer that moves a count or a reference can never have its row overwritten from a stale read.
@@ -5035,10 +5089,25 @@ impl FsStore {
     fn write_counts(&self, counts: &BTreeMap<String, (u64, u64)>) -> io::Result<()> {
         #[cfg(test)]
         self.counts_writes.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        #[cfg(test)]
+        if self.fail_counts_write.load(std::sync::atomic::Ordering::Relaxed) {
+            return Err(io::Error::other("injected counts write failure"));
+        }
         let image: BTreeMap<&String, OwnerTally> =
             counts.iter().map(|(o, (n, bytes))| (o, OwnerTally { n: *n, bytes: *bytes })).collect();
         let data = serde_json::to_vec(&image).map_err(io::Error::other)?;
         write_atomic(&self.counts_path, &data)
+    }
+
+    /// [`Self::write_counts`] after the rows have landed: an error would report a write that is in place, and the
+    /// count left too high is repaired by the boot rebuild.
+    fn write_landed_counts(&self, counts: &BTreeMap<String, (u64, u64)>) {
+        if let Err(e) = self.write_counts(counts) {
+            tracing::warn!(
+                target: crate::telemetry::facade::TARGET_STORE,
+                "warning: the owner counts could not be written after a committed write: {e}"
+            );
+        }
     }
 
     /// Visit every readable row under `state/`, once. An unreadable file is warned about and skipped;
@@ -5049,8 +5118,8 @@ impl FsStore {
         for entry in fs::read_dir(&self.state_dir)? {
             let path = entry?.path();
             if path.extension().and_then(|e| e.to_str()) != Some("json") {
-                // A writer killed inside `write_atomic` leaves its temp file. Only the boot walk may delete
-                // it: a running host's own writers have temp files here too.
+                // Boot only: this deletes a batch's shadows with the temp files of killed writers, and a shadow
+                // can be the only copy of a row (ADR-0184).
                 if sweep_temp && path.extension().and_then(|e| e.to_str()) == Some("tmp") {
                     remove_leftover_temp(&path);
                 }
@@ -5176,11 +5245,8 @@ impl FsStore {
         // fsynced: a torn file after a crash is discarded with the rest.
         let path = self.meta_path(sha256);
         // The temp file stays a sibling of its target: Landlock below ABI 2 refuses a cross-directory rename (#1512).
-        let tmp = path.with_extension(format!(
-            "{}.{}.tmp",
-            std::process::id(),
-            TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
-        ));
+        let seq = TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let tmp = path.with_file_name(temp_file_name(&format!("{sha256}.json"), std::process::id(), seq));
         let staged =
             fs::write(&tmp, serde_json::to_vec(meta).map_err(io::Error::other)?).and_then(|()| fs::rename(&tmp, &path));
         if staged.is_err() {
@@ -5430,7 +5496,7 @@ impl FsStore {
         if let Some(mut counts) = before.filter(|_| !falls.is_empty()) {
             apply_owner_deltas(&mut counts, &rises);
             apply_owner_deltas(&mut counts, &falls);
-            self.write_counts(&counts)?;
+            self.write_landed_counts(&counts);
         }
         drop(_guard);
         self.maybe_fold();
@@ -5542,12 +5608,7 @@ impl FsStore {
         if let Some(mut counts) = before.filter(|_| !falls.is_empty()) {
             apply_owner_deltas(&mut counts, &rises);
             apply_owner_deltas(&mut counts, &falls);
-            if let Err(e) = self.write_counts(&counts) {
-                tracing::warn!(
-                    target: crate::telemetry::facade::TARGET_STORE,
-                    "warning: the owner counts could not be written after a committed batch: {e}"
-                );
-            }
+            self.write_landed_counts(&counts);
         }
         drop(_guard);
         self.maybe_fold();
@@ -5817,7 +5878,7 @@ impl Store for FsStore {
         // writing, it loses its rename and reports an error: no file is corrupted.
         let in_blobs = remove_writer_temp(&self.blobs_dir, pid, |stem| stem.ends_with(".wasm"));
         let in_root = remove_writer_temp(self.root_dir(), pid, |_| true);
-        in_blobs.and(in_root)
+        in_blobs.and(in_root).and(self.sweep_locked_dirs())
     }
     fn release_blob_pins(&self, scope: &str, tree: Option<&str>) -> io::Result<Reclaimed> {
         let held: BTreeSet<String> = match tree {
@@ -6214,6 +6275,18 @@ impl Store for FsStore {
         let _guard = self.index_lock()?;
         self.index_for_write()?; // a damaged index refuses before anything is removed
         let old = self.stored_row_key(object_path);
+        // Read while the row is there: a rebuild after the unlink would leave it out, and the credit below would
+        // then be given twice. Without the counts the credit is skipped, so a full disk never blocks a delete.
+        let counts = old.owner.as_ref().and_then(|_| {
+            self.counts_locked()
+                .inspect_err(|e| {
+                    tracing::warn!(
+                        target: crate::telemetry::facade::TARGET_STORE,
+                        "warning: the owner counts could not be read for a delete: {e}"
+                    )
+                })
+                .ok()
+        });
         // Remove the per-object state file (a missing file is a no-op — the path
         // may have been indexed without data, or already deleted).
         match fs::remove_file(self.state_path(object_path)) {
@@ -6224,10 +6297,9 @@ impl Store for FsStore {
         // Drop the blob's reference, then credit the row's owner, after the file is gone: a crash in
         // between leaves each count too high, never too low.
         self.drop_refs_locked(&blob_deltas([(old.blob.as_deref(), None)]));
-        if old.owner.is_some() {
-            let mut counts = self.counts_locked()?;
+        if let Some(mut counts) = counts {
             apply_owner_deltas(&mut counts, &owner_charge_deltas([(old.charged(), None)]));
-            self.write_counts(&counts)?;
+            self.write_landed_counts(&counts);
         }
         // The state filename is a hash of the path, so without this record the path would stay listed.
         let unlisted = self.index_record(Change::del(&[object_path]));
@@ -6472,7 +6544,7 @@ impl Store for FsStore {
             }
             Ok(Some(shared))
         };
-        copy_snapshot_guarded(self.root_dir(), self.replay_log.as_deref(), dest, before, |p| {
+        copy_snapshot_guarded(self.root_dir(), self.replay_log.as_deref(), dest, true, before, |p| {
             if p.file_name().is_some_and(|n| n == "state") {
                 test_pause("RESTACT_TEST_CHECKPOINT_PAUSE_DIR");
                 #[cfg(test)]
@@ -6667,14 +6739,13 @@ fn ensure_regular_tree(path: &Path) -> io::Result<()> {
     Ok(())
 }
 
-/// Copy one regular file. The source is opened without following a link and without blocking
+/// Open one regular file to copy. It is opened without following a link and without blocking
 /// (`O_NOFOLLOW|O_NONBLOCK`) and the descriptor is `fstat`ed, so a file swapped for a symlink or a
-/// FIFO after the tree was checked is refused rather than followed or waited on. The copy gets the
-/// process's default file mode (`0o666 & !umask`), never the source's bits.
-fn copy_file(src: &Path, dst: &Path) -> io::Result<()> {
+/// FIFO after the tree was checked is refused rather than followed or waited on.
+fn open_to_copy(src: &Path) -> io::Result<fs::File> {
     use std::os::unix::fs::OpenOptionsExt;
     let flags = (rustix::fs::OFlags::NOFOLLOW | rustix::fs::OFlags::NONBLOCK).bits() as i32;
-    let mut from = match fs::OpenOptions::new().read(true).custom_flags(flags).open(src) {
+    let from = match fs::OpenOptions::new().read(true).custom_flags(flags).open(src) {
         Ok(f) => f,
         // ELOOP: the path is a symlink now.
         Err(e) if e.raw_os_error() == Some(rustix::io::Errno::LOOP.raw_os_error()) => return Err(not_regular(src)),
@@ -6683,29 +6754,66 @@ fn copy_file(src: &Path, dst: &Path) -> io::Result<()> {
     if !from.metadata()?.is_file() {
         return Err(not_regular(src));
     }
-    let mut to = fs::OpenOptions::new().write(true).create_new(true).open(dst)?;
-    io::copy(&mut from, &mut to)?;
-    Ok(())
+    Ok(from)
 }
 
-fn copy_tree(src: &Path, dst: &Path) -> io::Result<()> {
+/// Copy a file or a directory. With `rows_may_go` (`state/` of a live store, where a request can delete a row at any
+/// time) a file that is gone when it is opened is left out, as one deleted before the copy is; elsewhere it fails the
+/// copy. A write's temp file is never copied: it is renamed or removed at any moment, and holds nothing committed. A
+/// copy gets the process's default file mode (`0o666 & !umask`), never the source's bits.
+fn copy_tree(src: &Path, dst: &Path, rows_may_go: bool) -> io::Result<()> {
     let meta = match fs::symlink_metadata(src) {
         Ok(m) => m,
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
         Err(e) => return Err(e),
     };
     if meta.is_file() {
-        copy_file(src, dst)?;
+        #[cfg(test)]
+        copy_hook::run(src);
+        let mut from = match open_to_copy(src) {
+            Err(e) if rows_may_go && e.kind() == io::ErrorKind::NotFound => return Ok(()),
+            opened => opened?,
+        };
+        let mut to = fs::OpenOptions::new().write(true).create_new(true).open(dst)?;
+        io::copy(&mut from, &mut to)?;
     } else if meta.is_dir() {
         fs::create_dir_all(dst)?;
         for e in fs::read_dir(src)? {
             let e = e?;
-            copy_tree(&e.path(), &dst.join(e.file_name()))?;
+            if e.file_name().to_str().and_then(parse_temp_file_name).is_some() {
+                continue;
+            }
+            copy_tree(&e.path(), &dst.join(e.file_name()), rows_may_go)?;
         }
     } else {
         return Err(not_regular(src));
     }
     Ok(())
+}
+
+/// A per-thread hook between the check of a file and its open in a snapshot copy, so a test can remove the file there.
+#[cfg(test)]
+pub(crate) mod copy_hook {
+    use std::cell::RefCell;
+    use std::path::Path;
+
+    type Hook = Box<dyn Fn(&Path)>;
+
+    thread_local! {
+        static HOOK: RefCell<Option<Hook>> = const { RefCell::new(None) };
+    }
+
+    pub(crate) fn set(hook: Option<Hook>) {
+        HOOK.with(|h| *h.borrow_mut() = hook);
+    }
+
+    pub(super) fn run(src: &Path) {
+        HOOK.with(|h| {
+            if let Some(hook) = h.borrow().as_ref() {
+                hook(src);
+            }
+        });
+    }
 }
 
 /// Flush everything written under `dir` to disk: one `syncfs` on the filesystem that holds it.
@@ -6783,14 +6891,16 @@ pub(crate) fn copy_snapshot_with(
     dest: &Path,
     after: impl FnMut(&Path),
 ) -> io::Result<()> {
-    copy_snapshot_guarded(store_root, replay_log, dest, |_| Ok(None), after)
+    copy_snapshot_guarded(store_root, replay_log, dest, false, |_| Ok(None), after)
 }
 
-/// [`copy_snapshot_with`] holding what `before` returns for an artifact while that artifact is copied.
+/// [`copy_snapshot_with`] holding what `before` returns for an artifact while that artifact is copied. `live` says
+/// that requests change the store meanwhile.
 fn copy_snapshot_guarded(
     store_root: &Path,
     replay_log: Option<&Path>,
     dest: &Path,
+    live: bool,
     before: impl Fn(&Path) -> io::Result<Option<fs::File>>,
     mut after: impl FnMut(&Path),
 ) -> io::Result<()> {
@@ -6807,11 +6917,11 @@ fn copy_snapshot_guarded(
                 .file_name()
                 .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "store artifact path has no file name"))?;
             let guard = before(src)?;
-            copy_tree(src, &store_dest.join(name))?;
+            copy_tree(src, &store_dest.join(name), live && name == "state")?;
             drop(guard);
             after(src);
             if let (Some(log), true) = (replay_log, name == "state") {
-                copy_tree(log, &dest.join(WEBHOOK_REPLAY_LOG))?;
+                copy_tree(log, &dest.join(WEBHOOK_REPLAY_LOG), false)?;
             }
         }
         Ok(())
@@ -7012,11 +7122,18 @@ pub(crate) fn temp_file_name(stem: &str, pid: u32, seq: u64) -> String {
     format!("{stem}.{pid}.{seq}.tmp")
 }
 
+/// Ends the stem of a batch's shadow, which no sweep of a running store may remove.
+pub(crate) const SHADOW_STEM: &str = ".shadow";
+
+/// How long after one sweep of `state/` and `blob-refs/` the next killed worker starts another.
+const LOCKED_SWEEP_EVERY: std::time::Duration = std::time::Duration::from_secs(600);
+
 /// A hard link to `target` under a temp-shaped sibling name: the old row, kept while a batch replaces it.
 /// `None` when `target` does not exist.
 fn link_shadow(target: &Path) -> io::Result<Option<PathBuf>> {
     let stem = target.file_name().and_then(|s| s.to_str()).unwrap_or("restact-state");
-    let name = temp_file_name(stem, std::process::id(), TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed));
+    let seq = TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let name = temp_file_name(&format!("{stem}{SHADOW_STEM}"), std::process::id(), seq);
     let shadow = match target.parent() {
         Some(dir) => dir.join(name),
         None => PathBuf::from(name),
@@ -7092,6 +7209,25 @@ fn remove_leftover_temp(path: &Path) -> bool {
             false
         }
     }
+}
+
+/// The regular files in `dir` under a temp name that is not a shadow's. A missing `dir` holds none.
+fn leftover_temps(dir: &Path) -> io::Result<Vec<PathBuf>> {
+    let entries = match fs::read_dir(dir) {
+        Ok(e) => e,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => return Err(e),
+    };
+    let mut found = Vec::new();
+    for entry in entries {
+        let entry = entry?;
+        let name = entry.file_name();
+        let Some((stem, _)) = name.to_str().and_then(parse_temp_file_name) else { continue };
+        if !stem.ends_with(SHADOW_STEM) && entry.file_type().is_ok_and(|t| t.is_file()) {
+            found.push(entry.path());
+        }
+    }
+    Ok(found)
 }
 
 /// Remove the regular files in `dir` that a writer of process `pid` staged: the pid field must match whole
@@ -11582,6 +11718,95 @@ mod ownerbytes_tests {
             ownerbytes_s10_a_failed_state_write_restores_the_tallies,
             ownerbytes_s14_a_restart_keeps_the_tally_under_a_new_cap,
         );
+    }
+
+    /// A counts file that cannot be written after the row landed is a warning: the write is in place, and
+    /// the count stays too high until a recount. Before the row lands it still refuses.
+    #[test]
+    fn ownerbytes_s10_a_failed_counts_write_cases() {
+        fn a_landed_overwrite_succeeds() {
+            let tmp = tempfile::tempdir().unwrap();
+            let s = fs_with_rows(tmp.path());
+            s.set_fail_counts_write(true);
+            sc::put(&s, "ob10f", "ob10f/a1", "b4", "alice", 20).expect("the row is stored, so the write succeeded");
+            s.set_fail_counts_write(false);
+            assert_eq!(
+                s.get_attrs("ob10f/a1").unwrap(),
+                sc::brow("ob10f", "b4", Some("alice"), 20.into()),
+                "the new row is stored"
+            );
+            assert_eq!(s.owner_stored_bytes("alice").unwrap(), 60, "the count stays high, never low");
+            s.recount_owner_objects().unwrap();
+            assert_eq!(s.owner_stored_bytes("alice").unwrap(), 20, "and a recount repairs it");
+        }
+        fn a_landed_delete_succeeds_and_unlists_the_path() {
+            let tmp = tempfile::tempdir().unwrap();
+            let s = fs_with_rows(tmp.path());
+            s.set_fail_counts_write(true);
+            let r = s.delete_attrs("ob10f/a1");
+            s.set_fail_counts_write(false);
+            assert!(!s.list_objects().unwrap().iter().any(|p| p == "ob10f/a1"), "the deleted path is not listed");
+            r.expect("the row is gone, so the delete succeeded");
+            assert!(s.get_attrs("ob10f/a1").unwrap().is_empty(), "the row is gone");
+            assert_eq!(s.owner_object_count("alice").unwrap(), 2, "the count stays high, never low");
+            s.recount_owner_objects().unwrap();
+            assert_eq!(s.owner_object_count("alice").unwrap(), 1, "and a recount repairs it");
+        }
+        fn a_delete_without_readable_counts_succeeds() {
+            let tmp = tempfile::tempdir().unwrap();
+            let s = fs_with_rows(tmp.path());
+            std::fs::remove_file(tmp.path().join(OBJECT_COUNTS_FILE)).unwrap();
+            s.set_fail_counts_write(true);
+            let r = s.delete_attrs("ob10f/a1");
+            s.set_fail_counts_write(false);
+            r.expect("the counts can be neither read nor rebuilt, and the delete still goes on");
+            assert!(s.get_attrs("ob10f/a1").unwrap().is_empty(), "the row is gone");
+            assert_eq!(s.owner_object_count("alice").unwrap(), 1, "the next rebuild counts what is left");
+        }
+        fn a_creation_that_cannot_be_counted_is_refused() {
+            let tmp = tempfile::tempdir().unwrap();
+            let s = fs_with_rows(tmp.path());
+            s.set_fail_counts_write(true);
+            sc::put(&s, "ob10f", "ob10f/a2", "b5", "alice", 40).expect_err("nothing landed, so the write fails");
+            s.set_fail_counts_write(false);
+            assert!(s.get_attrs("ob10f/a2").unwrap().is_empty(), "nothing was stored");
+            assert_eq!(s.owner_object_count("alice").unwrap(), 2, "and nothing was charged");
+        }
+        crate::tests::test_support::run_cases!(
+            a_landed_overwrite_succeeds,
+            a_landed_delete_succeeds_and_unlists_the_path,
+            a_delete_without_readable_counts_succeeds,
+            a_creation_that_cannot_be_counted_is_refused,
+        );
+    }
+
+    /// The rebuild of a lost counts file must not already leave out the row whose fall is applied to it.
+    #[test]
+    fn ownerbytes_s10_a_lost_counts_file_credits_a_write_once() {
+        for damage in ["missing", "torn"] {
+            for write in ["delete", "overwrite"] {
+                let tmp = tempfile::tempdir().unwrap();
+                let s = fs_with_rows(tmp.path());
+                let counts = tmp.path().join(OBJECT_COUNTS_FILE);
+                match damage {
+                    "missing" => std::fs::remove_file(&counts).unwrap(),
+                    _ => std::fs::write(&counts, b"{").unwrap(),
+                }
+                let want = match write {
+                    "delete" => {
+                        s.delete_attrs("ob10f/plain").unwrap();
+                        (1, 60)
+                    }
+                    _ => {
+                        sc::put(&s, "ob10f", "ob10f/a1", "b4", "alice", 20).unwrap();
+                        (2, 20)
+                    }
+                };
+                let got = (s.owner_object_count("alice").unwrap(), s.owner_stored_bytes("alice").unwrap());
+                assert_eq!(got, want, "{damage} counts file, {write}: alice's objects and bytes");
+                assert_eq!(s.owner_object_count("bob").unwrap(), 1, "{damage}, {write}: bob is untouched");
+            }
+        }
     }
 }
 
