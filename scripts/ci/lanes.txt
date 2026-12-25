@@ -37,7 +37,6 @@ A|transport|./scripts/transport-test.sh
 A|lifecycle|./scripts/lifecycle-test.sh
 A|native|./scripts/native-test.sh
 A|sdk-http-world|./scripts/sdk-http-world-test.sh
-A|body-budget|./scripts/body-budget-test.sh
 C|parent-dumpable|./scripts/parent-dumpable-test.sh
 
 # --- lane B: spinners and host boots ------------------------------------------------------------
@@ -46,7 +45,6 @@ B|compile-ceiling-inproc|RESTACT_COMPILE_CEILING_BACKENDS=inproc ./scripts/compi
 B|compile-ceiling-process|RESTACT_COMPILE_CEILING_BACKENDS=process ./scripts/compile-ceiling-test.sh
 B|read-limit|./scripts/read-limit-test.sh
 B|response-budget|./scripts/response-budget-test.sh
-B|conformance-inproc|RESTACT_REQUIRE_JS=1 RESTACT_REQUIRE_PY=1 RESTACT_CONFORMANCE_LEGS=inproc,webhook,strict ./scripts/conformance-test.sh
 B|verb-contract|RESTACT_REQUIRE_JS=1 RESTACT_REQUIRE_PY=1 ./scripts/verb-contract-test.sh
 B|isolation|./scripts/isolation-test.sh
 B|worker-env|./scripts/worker-env-test.sh
@@ -58,10 +56,12 @@ B|oidc|./scripts/oidc-test.sh
 B|webhook|RESTACT_REQUIRE_JS=1 ./scripts/webhook-test.sh
 
 # --- lane C: the restact CLI, the mcp bridge, Python, and host-boot suites for balance -----------
+C|conformance-inproc|RESTACT_REQUIRE_JS=1 RESTACT_REQUIRE_PY=1 RESTACT_CONFORMANCE_LEGS=inproc,webhook,strict ./scripts/conformance-test.sh
 C|cli-test|RESTACT_REQUIRE_JS=1 RESTACT_REQUIRE_PY=1 RESTACT_REQUIRE_DEMO=1 RESTACT_CLI_TEST_NO_BUILD=1 ./scripts/cli-test.sh
 C|cas|RESTACT_REQUIRE_JS=1 RESTACT_REQUIRE_PY=1 ./scripts/cas-test.sh
 C|object-delete|RESTACT_REQUIRE_JS=1 ./scripts/object-delete-test.sh
 C|py-parity|./scripts/py-parity-test.sh
+C|body-budget|./scripts/body-budget-test.sh
 C|binary|./scripts/binary-test.sh
 C|auth|./scripts/auth-test.sh
 C|quota|./scripts/quota-test.sh
