@@ -6,7 +6,7 @@
 
 use crate::client::{CliError, Opts};
 use crate::commands::{
-    ask, header_ok, need_terminal, print_json, read_discovery, unsupported, unsupported_on_absent, Ctx,
+    ask, header_ok, is_lost_code, need_terminal, print_json, read_discovery, unsupported, unsupported_on_absent, Ctx,
 };
 use crate::out;
 use clap::{Args, Subcommand};
@@ -203,15 +203,22 @@ pub async fn rollback(cx: &Ctx<'_>, a: &RollbackArgs) -> Result<(), CliError> {
     }
     check_to_form(&a.to)?;
     gate(cx, "verb-history").await?;
-    // The code tag is read first, so any change after it makes the rollback a 412.
-    let code = cx
-        .client
-        .get(&format!("{base}/code"))
-        .await
-        .map_err(|e| unsupported_on_absent(e, "the verb is not there, or the server names its code differently"))?;
-    let etag = code.etag.filter(|t| !t.is_empty()).ok_or_else(|| {
-        unsupported("the server sent no ETag for the verb's code (it should advertise verb-conditional-requests), and rollback needs the code ETag for its race check")
-    })?;
+    // The code tag is read first, so any change after it makes the rollback a 412. Lost code has no tag, and a
+    // rollback is one of its repairs.
+    let etag = match cx.client.get(&format!("{base}/code")).await {
+        Ok(code) => code.etag.filter(|t| !t.is_empty()).ok_or_else(|| {
+            unsupported("the server sent no ETag for the verb's code (it should advertise verb-conditional-requests), and rollback needs the code ETag for its race check")
+        })?,
+        Err(e) if is_lost_code(&e) => {
+            eprintln!(
+                "warning: the stored code is lost on the server, so there is no version to compare: restact cannot detect a change made by someone else during this rollback"
+            );
+            "*".to_string()
+        }
+        Err(e) => {
+            return Err(unsupported_on_absent(e, "the verb is not there, or the server names its code differently"))
+        }
+    };
     header_ok("ETag", &etag).map_err(|_| CliError::transport("the server sent an ETag restact cannot send back"))?;
     let (h, _) = read_history(cx, &base).await?;
     let entry = h.resolve(&a.to).map_err(|e| {
