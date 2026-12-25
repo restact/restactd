@@ -254,6 +254,12 @@ parameter changes no answer decided before this refusal: a caller refused for la
 precondition, gets the same answer with it. Check that discovery advertises the token before sending it: a server
 without the feature may not refuse a parameter it does not know, and would then delete the verbs.
 
+The parameter belongs to the object. On a [verb property](#verb-properties), such as
+`DELETE /act/<obj>:<verb>/code?_cascade=refuse`, it is `400` `invalid-input` naming `_cascade`, with any value and
+any method but `OPTIONS`, and nothing changes: ignored there, it would remove a verb for a client that asked for the
+opposite. The `401` or `403` that the credential alone decides, and the `403` for a write to a server-provided verb,
+come first.
+
 Boundaries:
 
 - **The first writer owns the object.** The default policy lets anyone read it and only the owner
