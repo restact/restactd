@@ -1779,8 +1779,8 @@ fn publish_delete_boundary(
 /// React to a successful object DELETE (ADR-0035/0039): fire the object's guest `onDelete` hook under
 /// registrant authority (the bus event was already published by [`publish_delete_boundary`], before the
 /// store delete). Fired AFTER the data (and, in a coupled mode, the exactly-bound verbs) are removed, so a
-/// hook bound to the deleted path was itself cascade-removed and won't fire, while an ancestor/`{id}` hook
-/// still resolves and runs.
+/// hook bound to the deleted path was itself cascade-removed and won't fire (unless its removal failed), while an
+/// ancestor/`{id}` hook still resolves and runs.
 fn on_object_delete(
     ctx: &ExecCtx,
     object_path: &str,
@@ -2265,9 +2265,9 @@ fn persist_object_data_checked(
     // A reload, `put_attrs` or lock failure is logged (stderr; worker-stdout is sacred;
     // conditional on `RESTACT_LOG`, which can silence the `TARGET_WASM` line) and returned
     // as `Unavailable`, so the call never reports success for a write that is not known to be in place.
-    let merge = |key: &str, written: &HashSet<String>, src: &crate::store::Attrs| -> Option<InvokeError> {
+    let merge = |key: &str, lock: &str, written: &HashSet<String>, src: &crate::store::Attrs| -> Option<InvokeError> {
         let mut failure: Option<InvokeError> = None;
-        let locked = commit_locked(ctx, &[key], &[], &mut || {
+        let locked = commit_locked(ctx, &[lock], &[], &mut || {
             let mut fresh = match ctx.store.get_attrs(key) {
                 Ok(m) => m,
                 Err(e) => {
@@ -2701,7 +2701,7 @@ fn persist_object_data_checked(
     // A refused creation discards the whole invocation, shared scope included.
     if claim.is_none() && !d.wrote_shared.is_empty() {
         let key = format!("@shared/{}", d.def_path);
-        claim = merge(&key, &d.wrote_shared, &d.shared_attrs);
+        claim = merge(&key, &crate::registry::shared_lock_key(&d.def_path), &d.wrote_shared, &d.shared_attrs);
     }
     // Lifecycle hook (ADR-0035/0039) for the `object.set` write path, fired after the lock is
     // released; its bus event was already recorded under the lock (ADR-0156).
@@ -2832,6 +2832,7 @@ fn persist_atomic(ctx: &ExecCtx, d: &ObjData, principal: &Principal) -> std::res
         object_path: Option<&'a str>,
     }
     let shared_key = format!("@shared/{}", d.def_path);
+    let shared_lock = crate::registry::shared_lock_key(&d.def_path);
     let mut pending: Vec<Pending> = Vec::new();
     if !d.wrote_instance.is_empty() {
         pending.push(Pending {
@@ -2865,10 +2866,21 @@ fn persist_atomic(ctx: &ExecCtx, d: &ObjData, principal: &Principal) -> std::res
         return Ok(());
     }
     pending.sort_by(|a, b| a.key.cmp(&b.key));
-    let mut keys: Vec<&str> = pending.iter().map(|p| p.key.as_str()).chain(doomed.iter().copied()).collect();
+    let delete_mode = ctx.verb_delete_mode();
+    // The shared state left at a deleted path goes in the same step: each key with the lock it is written under.
+    let leftovers: Vec<(String, String)> = doomed
+        .iter()
+        .filter_map(|p| Some((ctx.leftover_shared_key(delete_mode, p)?, crate::registry::shared_lock_key(p))))
+        .collect();
+    // A shared row is locked by its anchor's one key, not by its storage key.
+    let mut keys: Vec<&str> = pending
+        .iter()
+        .map(|p| if p.object_path.is_some() { p.key.as_str() } else { shared_lock.as_str() })
+        .chain(doomed.iter().copied())
+        .chain(leftovers.iter().map(|(_, lock)| lock.as_str()))
+        .collect();
     keys.sort_unstable();
     keys.dedup();
-    let delete_mode = ctx.verb_delete_mode();
     // Set once a delete's own step fails, so its refusal reaches the caller: a refused put is discarded silently.
     let delete_failed = std::cell::Cell::new(false);
     let mut checked: Vec<(&str, data::DeleteChecked)> = Vec::with_capacity(doomed.len());
@@ -3136,15 +3148,12 @@ fn persist_atomic(ctx: &ExecCtx, d: &ObjData, principal: &Principal) -> std::res
         // (restact#983). A batch that then fails leaves them behind: the boundary also sends a live `onDelete` to
         // the object's readers (limited by its read set; a tombstone fails closed), and both withhold earlier history.
         for (path, c) in &checked {
-            let prepared = ctx
-                .delete_prepare_locked(path, principal, c, &mut |_| Ok(()))
-                .and_then(|()| ctx.delete_cascade_locked(delete_mode, c));
-            if let Err(e) = prepared {
+            // No cascade here: a verb's delete is refused while a verb is anchored at the object (ADR-0199 D6).
+            if let Err(e) = ctx.delete_prepare_locked(path, principal, c, &mut |_| Ok(())) {
                 delete_failed.set(true);
                 return Err(e);
             }
         }
-        let deletes: Vec<String> = checked.iter().map(|(p, _)| (*p).to_string()).collect();
         // Phase B — commit the WHOLE write set as one unit (ADR-0050, ADR-0184): the store
         // puts every row back on any error the call returns, and a cross-node reader never
         // sees a torn subset. Only PostgreSQL (one transaction) is also atomic across a crash.
@@ -3155,6 +3164,15 @@ fn persist_atomic(ctx: &ExecCtx, d: &ObjData, principal: &Principal) -> std::res
             .filter(|(_, s)| s.effective)
             .map(|(p, s)| (p.key.clone(), s.merged.clone()))
             .collect();
+        // Shared state goes before the objects. State this frame wrote along with a delete stays, as where the write
+        // follows the delete.
+        let mut deletes: Vec<String> = leftovers
+            .iter()
+            .map(|(key, _)| key)
+            .filter(|k| !batch.iter().any(|(written, _)| written == *k))
+            .cloned()
+            .collect();
+        deletes.extend(checked.iter().map(|(p, _)| (*p).to_string()));
         // ADR-0100 D4: `restact.store.op` (`op="put"`) around the buffered
         // `object.set`/`set-at` commit — the atomic-invocation write path
         // (ADR-0046), distinct from `write_object_props_held`'s single-object write
@@ -3228,12 +3246,6 @@ fn persist_atomic(ctx: &ExecCtx, d: &ObjData, principal: &Principal) -> std::res
         for (path, _) in &checked {
             mark_object(path, false);
             mark_blob(ctx, path, RowCharge::default(), None);
-        }
-        // The batch landed. State this frame wrote with it stays, as it does where the write follows the delete.
-        for (path, _) in &checked {
-            if !batch.iter().any(|(k, _)| k.strip_prefix("@shared/") == Some(*path)) {
-                ctx.prune_leftover_shared(delete_mode, path);
-            }
         }
         // The events are recorded under the sorted locks, with the set (ADR-0156).
         for (p, s) in pending.iter().zip(&staged) {
@@ -7766,8 +7778,8 @@ fn try_load_frame_snapshot(
     let needs_shared = shared_rules.iter().flatten().any(|r| r.shared_path() == Some(def_path));
     let shared_key = format!("@shared/{def_path}");
     let mut keys = vec![instance_key.clone()];
-    if needs_shared && shared_key != instance_key {
-        keys.push(shared_key.clone());
+    if needs_shared {
+        keys.push(crate::registry::shared_lock_key(def_path));
     }
     // Each lock stripe once, in the stripe order `with_locks` takes (not key-string order):
     // the stripe mutexes are non-reentrant and two keys can share one, and a different order

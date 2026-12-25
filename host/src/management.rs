@@ -2352,13 +2352,13 @@ fn property_op_inner(
     if !mutates {
         return property_op_locked(state, route, prop, method, principal, deleg, headers, body, None);
     }
-    // A definition never outlives the object it is anchored at. Under a coupled
-    // object-binding mode the write takes that object's lock first (the one a DELETE of
-    // the object holds while it removes the definitions anchored there), then the verb
-    // key: the same order as a deploy, so the two cannot deadlock. The verb is resolved
-    // inside both, so a write that loses to the DELETE finds the verb gone and is
-    // answered as for an absent one. (On a multi-node host a peer's deletion of the exact key
-    // during the wait is a 503 instead, see `run` below.)
+    // Under a coupled object-binding mode the write first takes the lock of the object
+    // the verb is anchored at (the one a DELETE of that object holds while it removes
+    // the definitions anchored there), then the verb key: the same order as a deploy,
+    // so the two cannot deadlock. The verb is resolved inside both, so a write that loses
+    // to the DELETE finds the verb gone and is answered as for an absent one. (On a
+    // multi-node host a peer's deletion of the exact key during the wait is a 503
+    // instead, see `run` below.)
     let anchor = crate::registry::concrete_ancestor(route).filter(|_| state.object_binding.is_coupled());
     // Multi-node: the exact key, when stored, is the most specific definition (nothing else is
     // consulted); otherwise every definition that could resolve is re-read from the store. The

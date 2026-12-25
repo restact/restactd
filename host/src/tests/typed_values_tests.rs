@@ -10,7 +10,7 @@
 //! non-finite number (`Number::from_f64` returns `None` and `from_str("1e999")` errors), so there
 //! is no value to hand the function.
 
-use crate::canonical_json::{canonical_json, normalize_value};
+use crate::canonical_json::{canonical_json, canonical_json_len, normalize_value};
 use crate::page_token::{PageTokenKey, QueryIdentity, TokenPlane};
 use crate::store::{object_policy_from_attrs, Cursor, FsStore, MemStore, Query, Store};
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
@@ -21,7 +21,9 @@ use std::collections::BTreeMap;
 type Attrs = BTreeMap<String, Value>;
 
 fn cj(v: &Value) -> String {
-    String::from_utf8(canonical_json(v).expect("canonicalizes")).expect("utf-8")
+    let text = canonical_json(v);
+    assert_eq!(canonical_json_len(v), text.len(), "the counted length of {text}");
+    text
 }
 
 fn f(bits: u64) -> Value {

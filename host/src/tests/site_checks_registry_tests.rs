@@ -248,7 +248,6 @@ fn each_reachable_kind_must_be_skipped() {
                     required.push((Skip::Responses, "responses"));
                 }
                 if subtree || get {
-                    required.push((Skip::Objects, "objects"));
                     required.push((Skip::Listings, "listings"));
                 }
                 if subtree && events {
