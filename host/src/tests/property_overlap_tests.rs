@@ -129,7 +129,7 @@ impl W {
     }
 
     async fn deploy(&self, who: &str, route: &str) {
-        let uri = format!("/act/modules?verb={route}");
+        let uri = format!("/act/modules?verb={route}&kind=action");
         let wasm = crate::tests::link_at_deploy_tests::verb_component("");
         let r = self.req(who, "POST", &uri, "application/wasm", wasm).await;
         assert_eq!(r.status, StatusCode::CREATED, "[{}] setup deploy {route}: {}", self.ctx, r.text);
