@@ -7,6 +7,7 @@ sources:
   - path: host/src/wasm_exec.rs
   - path: host/src/wasm_exec/types.rs
   - path: host/src/wasm_exec/creation.rs
+  - path: host/src/wasm_exec/governor_hold.rs
   - path: host/src/wasm_exec/props.rs
   - path: host/src/policy.rs
   - path: host/src/store.rs
@@ -44,8 +45,9 @@ property's ACL registry-wide against the object's `$owner` — identical to the 
 `read_object_checked` / `write_object_props_as`. The write-authorization core is factored once:
 `check_object_write` / `check_object_size` (data.rs), shared verbatim by the data plane, the
 buffered capability checks, and the ADR-0046 atomic commit (`persist_atomic` in wasm_exec.rs).
-The rules of a write that creates an object are one ordered list (`wasm_exec/creation.rs`): the write calls ask their
-admission rules from it, and the answer for an object the caller may not read walks the whole list over an empty path.
+The rules of a write that creates an object are one ordered list (`wasm_exec/creation.rs`): where nothing is
+stored, the write calls ask it for both the caller's authority and the admission rules (the bound object's buffered
+write and the checks repeated at commit call the same rules one by one), and the answer for an object the caller may not read walks the whole list over an empty path.
 `HostState::get_at_bound` answers a `get-at` of the bound object's own path (a literal comparison, as `set-at` makes) from the invocation's buffer for the names it wrote or removed, through the bound `get`'s read gate, and from a fresh store read for every other name (ADR-0080 amendment).
 
 `delete` and `delete-at` are not property helpers: both run the data plane's `ExecCtx::object_delete_as` (its `delete_authority` decides `$policy.delete` and the governing anchor). `delete-at` runs it at the call; a bound `delete` is checked against the snapshot at the call and run at commit, before the frame's other bound writes, and it closes only the deleted path, so the verb's `shared` members stay writable. Where a frame's writes commit together (the `atomic-invocation` level, and every HTTP frame) both buffer instead (`ObjData.deleted`, `ForeignBuf.deleted`, counted against `MAX_FOREIGN_PATHS`): `persist_atomic` re-runs the delete's checks under the sorted lock set (`delete_checks_locked`, with the other deleted paths as `departing`, so an anchor can go with the objects below it), then records each `onDelete` boundary and tombstone (`delete_prepare_locked`), and commits the deletions with the puts in one `Store::put_delete_batch`; the hooks fire after the locks are released.
@@ -55,6 +57,7 @@ An inherited value follows the call's own writes: a write to another object drop
 The values an object inherits are resolved by one pass over its ancestors (`ExecCtx::inherit_pass` in `host/src/wasm_exec/data/inherit_pass.rs`), which applies the holder checks and counts only what the caller may read toward the bound on one read's answer (ADR-0112). It also reports the nearest value or default it passed over because the caller may not read it, which only the host's own reads of a connector or a budget use. A bound verb is not refused for it: past the bound its snapshot seeds none and each `get` resolves its own value, and a frame keeps at most the bound of them (`keep_inherited`). A frame on lent authority (ADR-0196) seeds and keeps none: each `get` resolves the value again. For a path under the secrets mount the pass leaves out `connectors` and `verifiers` (`is_mount_list_member` in `host/src/secrets.rs`), and the bound `get` takes no default for them, so a read of the reference shows the lists the host itself uses (ADR-0094 D4.1). A `shared` member of either name is verb state, not the reference's: no read of the reference returns it, and the host never uses it.
 A change to authorization belongs in that shared core, never in one caller of it.
 The write core also judges every incoming `$policy` by the data plane's rule before it reads the store, and stores it canonical (`canonical_policy_text` in `host/src/write_rules.rs`, ADR-0031).
+A locked write body can mark its refusal (`MetHidden`), and `ExecCtx::with_hidden_answer` (`wasm_exec/governor_hold.rs`) then makes it once the locks are released.
 One rule is deliberately applied at every call site instead, through one helper: the invocation write scope (ADR-0187). It is not authorization of the caller, it is a deny-only bound the caller sets on one request, and it must also cover writes the shared core never sees (`event.publish`, the `runs_as` switch, a typed connector call). `write_scope_refusal`, beside `write_stateless_refusal` in `data.rs`, is the single predicate for a write by path: every write import and `publish` ask it. The `runs_as` switch in `invoke_core` and the connector call ask `TreeWriteScope::admits_owner` instead, since they decide on the owner of the verb or connector, not a path. The commit re-asks `write_scope_refusal` for each written object as a backstop. A new write function added without the call is unscoped, so the per-function cells in `scripts/verb-contract-test.sh` are its guard.
 Property values are typed JSON (ADR-0136): every writer (data plane, verb `set`/`set-at`/`set-at-if`, native `set_value`, lifecycle) passes `canonical_json::normalize_value` in `host/src/canonical_json.rs`, the single admission point for the I-JSON number rule and the `MAX_VALUE_DEPTH` bound (64 levels, a constant, not an environment variable); typed values grant no authority.
 

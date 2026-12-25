@@ -29108,8 +29108,13 @@ async fn ancestor_accessor_still_serves_cases() {
             .await,
             StatusCode::NO_CONTENT
         );
+        // Planted in the store: a request cannot create an object below a slot, but one can already be there.
+        let child: crate::store::Attrs =
+            [("$owner".to_string(), serde_json::json!("alice")), ("n".to_string(), serde_json::json!("1"))]
+                .into_iter()
+                .collect();
+        store.put_attrs(&format!("{MOUNT_PATH}/x"), &child).unwrap();
         let child = format!("/act/{MOUNT_PATH}/x");
-        assert_eq!(put_json_as(&st, &child, &alice, br#"{"n":"1"}"#).await, StatusCode::CREATED);
         let (s, out) = get_as(&st, &child, &alice).await;
         assert_eq!(s, StatusCode::OK, "{out}");
         assert!(
