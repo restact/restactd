@@ -4,6 +4,7 @@
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use crate::grant_support::*;
+use crate::ports::free_port;
 use serde_json::{json, Value};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpStream;
@@ -14,6 +15,7 @@ use std::time::{Duration, Instant};
 
 const ENDED: &str = "the grant for context agent has ended; run \u{60}restact grant create agent\u{60} again";
 const FIXTURE: &str = include_str!("../fixtures/discovery-real.json");
+const STORED: &str = "stored-context-token";
 
 /// A host with delegation on and the ordinary data-plane features, so tools and resources exist.
 async fn bridge_host(expires_in: u64) -> GrantHost {
@@ -444,10 +446,6 @@ async fn a_second_401_is_final_and_there_is_no_third_exchange() {
 
 // ---- listening and multi-host modes use no grant --------------------------------------------------------------------
 
-fn free_port() -> u16 {
-    std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port()
-}
-
 fn http_post(port: u16, token: &str, sid: Option<&str>, body: &Value) -> (String, String) {
     let mut s = TcpStream::connect(("127.0.0.1", port)).unwrap();
     s.set_read_timeout(Some(Duration::from_secs(20))).unwrap();
@@ -517,6 +515,44 @@ async fn a_listening_bridge_takes_the_url_only_and_never_exchanges() {
         );
     }
     assert!(std::fs::read_to_string(d.grant_file("agent")).unwrap().contains(SECRET0), "the secret must be untouched");
+}
+
+/// Gives context `agent` a stored token beside its grant.
+fn store_token(d: &Dir) {
+    use std::os::unix::fs::PermissionsExt;
+    let p = d.0.join("credentials.toml");
+    std::fs::write(&p, format!("[contexts.agent]\ntoken = \"{STORED}\"\n")).unwrap();
+    std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o600)).unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_context_with_a_grant_and_a_stored_token_is_refused_and_sends_nothing() {
+    let h = bridge_host(900).await;
+    let d = setup(&h);
+    store_token(&d);
+    let listen = format!("127.0.0.1:{}", free_port());
+    for env in [&[][..], &[("RESTACT_MCP_LISTEN", listen.as_str())][..]] {
+        let mut b = spawn(&d, &["--context", "agent"], env);
+        let deadline = Instant::now() + Duration::from_secs(20);
+        let status = loop {
+            if let Some(s) = b.child.try_wait().unwrap() {
+                break s;
+            }
+            assert!(Instant::now() < deadline, "{env:?}: the bridge started; stderr: {}", b.stderr());
+            std::thread::sleep(Duration::from_millis(50));
+        };
+        assert_eq!(status.code(), Some(2), "{env:?}: {}", b.stderr());
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !b.stderr().contains("restact context rm agent") {
+            assert!(Instant::now() < deadline, "{env:?}: {}", b.stderr());
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let err = b.stderr();
+        assert!(err.contains("context agent has a grant and a stored token"), "{env:?}: {err}");
+        assert!(!err.contains(STORED), "{env:?}: the message shows the token");
+        no_secret(&err, "stderr");
+    }
+    assert!(h.requests().is_empty(), "a refused bridge sent a request: {:?}", h.requests());
 }
 
 #[tokio::test(flavor = "multi_thread")]

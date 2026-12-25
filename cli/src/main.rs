@@ -428,14 +428,8 @@ fn connect(cli: &Cli, env: &Env) -> Result<Client, CliError> {
         (Some(p), Some(_), None) => load_credentials(&credentials_path(p))?,
         _ => Credentials::default(),
     };
-    if let Some(c) = &grant_context {
-        if creds.token(c).is_some() {
-            return Err(CliError::usage(format!(
-                "context {} has a grant and a stored token, and the token would let an agent bypass the grant; remove the token from the credentials file, or run `restact context rm {}`",
-                sanitize_line(c),
-                sanitize_line(c)
-            )));
-        }
+    if let (Some(c), Some(p)) = (&grant_context, &cfg_path) {
+        grantcmd::refuse_stored_token(p, c)?;
     }
     let token = if grant_context.is_some() { None } else { resolve_token(&target, env_token, &creds) };
     if target.is_default && env_token.is_some() {
