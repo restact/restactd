@@ -61,6 +61,8 @@ fn seed(path: &Path) {
 fn names(dir: &Path) -> Vec<String> {
     let mut v: Vec<String> =
         std::fs::read_dir(dir).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).collect();
+    // The lock file stays by design; every other name still counts.
+    v.retain(|n| n != "config.lock");
     v.sort();
     v
 }
@@ -151,7 +153,9 @@ fn the_temp_file_is_made_in_the_targets_directory() {
     }
     seed(&t.real);
     symlink(&t.real, &t.link).unwrap();
-    // Nothing can be created beside the link, so the save works only from the target's directory.
+    // Nothing can be created beside the link once the lock file exists, so the save works only from
+    // the target's directory.
+    std::fs::write(t.cfg.join("config.lock"), "").unwrap();
     let _ro = ReadOnly::new(&t.cfg);
     let o = restact(&t.d, &t.link, "", &["context", "add", "new", "--url", URL]);
     assert!(o.status.success(), "{}", said(&o));

@@ -288,6 +288,24 @@ fn a_config_lock_that_stays_held_is_a_usage_error_that_changes_nothing() {
     assert_eq!(changed(&before, &files(&d.0)), Vec::<String>::new());
 }
 
+#[test]
+fn a_read_only_config_directory_without_a_lock_file_refuses_every_change() {
+    let d = both_credentials("read-only-dir");
+    if is_root(&d) {
+        eprintln!("skipped: root ignores directory permissions");
+        return;
+    }
+    let before = files(&d.0);
+    let _ro = ReadOnly::new(&d.0);
+    for args in [&["context", "use", "y"][..], &["context", "add", "z", "--url", NEW], &["context", "rm", "x"]] {
+        let (code, said) = start(&d, &d.config(), "", args).finish();
+        assert_eq!(code, 2, "{args:?}: {}", redact(&said));
+        assert!(said.contains("config.lock"), "{args:?}: {}", redact(&said));
+        assert_eq!(changed(&before, &files(&d.0)), Vec::<String>::new(), "{args:?}");
+        assert!(!config_lock(&d).exists(), "{args:?}");
+    }
+}
+
 fn a_held_grant_lock_stops_without_a_change(tag: &str, args: &[&str]) {
     let d = both_credentials(tag);
     let before = files(&d.0);
@@ -531,6 +549,31 @@ async fn grant_rm_leaves_a_context_that_holds_a_grant_again() {
     cmd.succeeds();
     assert!(config(&d.config()).contexts.contains_key("agent"), "the context of the newer grant was removed");
     assert!(d.grant_file("agent").exists());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn grant_rm_removes_only_the_record_of_the_grant_it_revoked() {
+    let h = grant_host(900).await;
+    let d = Dir::new("grant-rm-newer");
+    user_and_agent(&d, &h);
+    let newer = record_toml_for(&h.url(), SECRET0, "g-test-2");
+    let config_before = std::fs::read(d.config()).unwrap();
+    let (replaced, replacement) = mpsc::channel();
+    let (record, text) = (d.grant_file("agent"), newer.clone());
+    h.with(|s| {
+        s.delete_hook = Some(Box::new(move || {
+            private(&record, &text);
+            replaced.send(()).unwrap();
+        }));
+    });
+    let said = start(&d, &d.config(), "", &GRANT_RM).succeeds();
+    replacement.try_recv().expect("the record was not replaced during the revoke");
+    assert_eq!(h.to("DELETE", &format!("/act/tokens/grants/{GRANT_ID}")).len(), 1);
+    let kept = std::fs::read(d.grant_file("agent")).ok();
+    assert!(kept.as_deref() == Some(newer.as_bytes()), "the newer record was removed or changed");
+    assert!(std::fs::read(d.config()).unwrap() == config_before, "the context entry changed");
+    assert!(said.contains(&format!("revoked grant {GRANT_ID}")), "{}", redact(&said));
+    assert!(!said.contains("removed context"), "{}", redact(&said));
 }
 
 // ---- a grant refresh and a context change ---------------------------------------------------------

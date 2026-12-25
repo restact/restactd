@@ -80,6 +80,8 @@ pub struct St {
     pub redeem_hook: Option<Box<dyn Fn() + Send>>,
     /// Runs before an exchange is answered; the reply waits for it.
     pub exchange_hook: Option<Box<dyn Fn() + Send>>,
+    /// Runs when a revoke arrives, before it is answered.
+    pub delete_hook: Option<Box<dyn Fn() + Send>>,
     /// The id the host hands out, [`GRANT_ID`] to start with.
     pub grant_id: String,
     /// A different `grant_id` for the redeem reply only.
@@ -165,6 +167,7 @@ pub async fn grant_host(expires_in: u64) -> GrantHost {
         exchanges: 0,
         create_omit: None,
         redeem_hook: None,
+        delete_hook: None,
         exchange_hook: None,
         grant_id: GRANT_ID.to_string(),
         redeem_grant_id: None,
@@ -238,6 +241,9 @@ fn handle(st: &Arc<Mutex<St>>, req: &CapturedRequest) -> Reply {
         ("DELETE", p) if p == format!("/act/tokens/grants/{}", s.grant_id) => {
             if auth.as_deref() != Some(&format!("Bearer {USER_TOKEN}")) {
                 s.protocol_errors.push("revoke without the user's bearer".into());
+            }
+            if let Some(hook) = &s.delete_hook {
+                hook();
             }
             if s.delete_status == 204 {
                 s.revoked = true;

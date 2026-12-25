@@ -619,6 +619,7 @@ async fn context_show_and_rm_lifecycle_and_failure_modes() {
         let id = h.id();
         let d = Dir::new("ctxrmlate");
         both(&d, &h);
+        std::fs::write(d.0.join("config.lock"), "").unwrap();
         let guard = ReadOnly::new(&d.0);
         let o = restact(&d, &[], None, &["context", "rm", "agent"]);
         drop(guard);
