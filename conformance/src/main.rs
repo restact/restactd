@@ -10539,7 +10539,7 @@ fn strict_rollback_verb(c: &Client, ah: &str, prefix: &str) -> Result<(String, s
 }
 
 /// The code write that strict binding leaves to a grantee who does not own the object.
-fn grantee_rollback(c: &Client, ah: &str, bh: &str, route: &str, target: &serde_json::Value) -> Result<(), String> {
+fn grantee_rollback(c: &Client, bh: &str, route: &str, target: &serde_json::Value) -> Result<(), String> {
     let bj = [("authorization", bh), ("content-type", "application/json")];
     let r = c.send("POST", &format!("/act/{route}/rollback"), &bj, Some(target.to_string().as_bytes()))?;
     if !(200..300).contains(&r.status) {
@@ -10549,6 +10549,11 @@ fn grantee_rollback(c: &Client, ah: &str, bh: &str, route: &str, target: &serde_
             truncate(&r.body)
         ));
     }
+    Ok(())
+}
+
+/// An accepted rollback put the chosen version in place.
+fn rollback_restored(c: &Client, ah: &str, route: &str, target: &serde_json::Value) -> Result<(), String> {
     let now = verb_history(c, ah, route)?;
     if now["sha256"] != target["sha256"] {
         return Err(format!(
@@ -10565,8 +10570,8 @@ fn strict_redeploy_grantee(c: &Client, ah: &str, bh: &str) -> Result<(), String>
     let a_only = [("authorization", ah)];
     let before = c.send("GET", &policy, &a_only, None)?;
     status(&before, 200)?;
-    grantee_rollback(c, ah, bh, &route, &target)?;
-    // A code grant is not an ownership transfer.
+    grantee_rollback(c, bh, &route, &target)?;
+    // A code grant is not an ownership transfer. Compared first: an owner who lost the verb cannot read its history.
     let after = c.send("GET", &policy, &a_only, None)?;
     let kept = json_of(&after);
     if after.status != 200 || kept != json_of(&before) || kept["owner"] != "alice" {
@@ -10577,7 +10582,7 @@ fn strict_redeploy_grantee(c: &Client, ah: &str, bh: &str) -> Result<(), String>
             truncate(&after.body)
         ));
     }
-    Ok(())
+    rollback_restored(c, ah, &route, &target)
 }
 
 fn strict_owned_by_caller(c: &Client, ah: &str, bh: &str) -> Result<(), String> {
@@ -10589,7 +10594,8 @@ fn strict_owned_by_caller(c: &Client, ah: &str, bh: &str) -> Result<(), String> 
         }
     };
     marker(true, "before anyone else writes", Q_DEPLOY_SETS)?;
-    grantee_rollback(c, ah, bh, &route, &target)?;
+    grantee_rollback(c, bh, &route, &target)?;
+    rollback_restored(c, ah, &route, &target)?;
     marker(false, "after a write-grantee's rollback", Q_ROLLBACK_WRITES)?;
     let demo = fixture("RESTACT_FIX_DEMO")?;
     let aw = [("authorization", ah), ("content-type", "application/wasm")];
@@ -10619,7 +10625,8 @@ fn strict_redeploy_manage(c: &Client, ah: &str, bh: &str, history: bool) -> Resu
     };
     open_write(c, ah, &route)?;
     if let Some(target) = &target {
-        grantee_rollback(c, ah, bh, &route, target)?;
+        grantee_rollback(c, bh, &route, target)?;
+        rollback_restored(c, ah, &route, target)?;
     }
     let bj = [("authorization", bh), ("content-type", "application/json")];
     let a_only = [("authorization", ah)];

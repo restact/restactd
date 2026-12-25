@@ -181,7 +181,7 @@ impl State {
             }
             // Spaced JSON: the checks may not lean on how a server writes it.
             ("GET", "policy") => {
-                Reply { body: serde_json::to_string_pretty(&v.policy).unwrap().into(), ..Reply::json(200, json!({})) }
+                Reply { body: serde_json::to_string_pretty(&v.policy).unwrap(), ..Reply::json(200, json!({})) }
             }
             ("PUT", "policy") => {
                 let stores = owner || matches!(fault, Fault::PolicyWriteAccepted | Fault::RefusedPolicyStored);

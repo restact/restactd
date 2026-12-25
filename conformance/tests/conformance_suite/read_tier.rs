@@ -120,7 +120,12 @@ fn run(setup: Setup) -> Ran {
 
 #[track_caller]
 fn assert_uploaded(ran: &Ran) {
-    assert_eq!(ran.components, [ran.fixture.clone()], "the probe component was not uploaded: {}", ran.report.dump());
+    assert_eq!(
+        ran.components,
+        std::slice::from_ref(&ran.fixture),
+        "the probe component was not uploaded: {}",
+        ran.report.dump()
+    );
 }
 
 #[track_caller]
