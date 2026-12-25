@@ -74,6 +74,7 @@ restact grant rm agent --yes
 - `set` accepts a grant id as well as a context name. It also renews the grant's roles and scopes to yours as they are now.
 - `create` needs a host that advertises both `delegated-tokens` and `delegated-client-actors` (exit 3 otherwise). If anything fails after the host made the grant, `create` revokes it, and if that revoke fails too it prints the grant id and `restact grant rm -- ID` on stderr. A create reply whose grant id cannot go in a route exits 5 with nothing revoked, so that grant lives until it expires.
 - Every `grant` command uses your own credential, so on a grant context it exits 2 before sending anything.
+- While you are the actor of a live grant you have exchanged, `grant create` and `grant set` are refused with `403` `delegation-bound`, and print the id and expiry of each grant that binds you, at most 16.
 - `restact mcp` runs on a grant context and exchanges for its own token. See [`restact mcp`](#restact-mcp).
 
 ### Deploy
@@ -176,6 +177,12 @@ restact --context prod ls verbs
 
 Contexts live in `config.toml`, at `$RESTACT_CONFIG` if that is set, else `$XDG_CONFIG_HOME/restact/config.toml`, else `~/.config/restact/config.toml` (on macOS too). The tokens live in `credentials.toml` in the same directory, created with mode 0600. The directory is created 0700. There is no config file inside a project directory, so a cloned repository cannot point the CLI at another server.
 
+`config.toml` may be a symlink, as dotfile managers make it. A command that saves it keeps the link and writes the file at its end. The save is refused (exit 2) when that file is missing, is not a regular file, belongs to another user, is no longer the file the command read or sits in a directory you cannot write; edit the file in your dotfiles instead. `credentials.toml` is never written through a link.
+
+A command that changes `config.toml` or `credentials.toml` holds a lock on `config.lock`, beside `config.toml` (beside the link, for a symlink). It exits 2 when it cannot create or open that file, or when the lock stays held for 15 seconds. A command that uses a stored token exits 2 when its context changes while the command is starting; run it again.
+
+`context add` with a URL whose scheme, host or port differs from the context's removes the token or grant stored for that name; with `--token-stdin`, the new token is stored in its place. A new context does not take over a token or grant left under its name. If the new token cannot be stored, the context has the new URL and no token: the command exits 2 and says to run it again with `--token-stdin`.
+
 The config is TOML:
 
 ```toml
@@ -251,7 +258,7 @@ The client reads these. The server's own `RESTACT_*` variables are in [Configura
 
 - **Choose a server.** The bridge uses the [CLI's server selection](#choosing-the-server), including `--url` and `--context`. With no server selected, stdio uses `http://127.0.0.1:8080` anonymously. Setting `RESTACT_MCP_HOST_URL` or `RESTACT_MCP_HOSTS` bypasses context and CLI credentials.
 - **Use a token.** On stdio with a server selected through the CLI, `RESTACT_MCP_BEARER` takes precedence over `RESTACT_TOKEN`, then the context's stored token. For multiple hosts, set `RESTACT_MCP_BEARER_<NAME>` per host. With two or more hosts, using a global token for any host without its own requires `RESTACT_MCP_SHARED_BEARER=1`.
-- **Use a grant.** A grant context rejects `RESTACT_MCP_BEARER` and `RESTACT_TOKEN` with exit 2. Over stdio the bridge exchanges the grant on demand and renews the token before expiry. The token lasts up to 15 minutes and cannot outlive the grant. Concurrent calls share one exchange. When the grant ends the bridge stays up and each tool call reports how to run `restact grant create AGENT`.
+- **Use a grant.** A grant context rejects `RESTACT_MCP_BEARER`, `RESTACT_TOKEN` and a stored token under its name with exit 2. Over stdio the bridge exchanges the grant on demand and renews the token before expiry. The token lasts up to 15 minutes and cannot outlive the grant. Concurrent calls share one exchange. When the grant ends the bridge stays up and each tool call reports how to run `restact grant create AGENT`.
 - **Share a listener.** Choose a server explicitly. A context supplies only the URL, and the bridge reports an unused grant on stderr. It ignores `RESTACT_TOKEN`. A client's bearer wins for a request to one host. Listings across multiple hosts use each host's configured credentials. Even on loopback, other local users can reach the listener. A file root (`RESTACT_MCP_FILE_ROOT`) or any fallback bearer, including a per-host token, requires `RESTACT_MCP_ALLOW_SHARED_LISTENER=1`. Listening off loopback separately requires `RESTACT_MCP_ALLOW_NONLOOPBACK=1` or `true`.
 
 A bad target URL, listen address, number, switch or local OpenAPI file exits 2 with nothing on stdout and a message that never repeats a credential. The bridge does not check `RESTACT_MCP_FILE_ROOT` at startup.

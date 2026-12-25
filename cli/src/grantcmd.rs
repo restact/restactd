@@ -9,15 +9,16 @@ use crate::out;
 use crate::{Cli, Env};
 use clap::{Args, Subcommand};
 use restact::config::{
-    check_config_file, check_plaintext, credentials_path, load_config_with_mode, load_credentials, origin_of,
-    parse_server_url, resolve_target, resolve_token, save_config, save_credentials, ConfigFile, ContextEntry,
-    Credentials, FileMeta, Target,
+    check_config_file, check_plaintext, credentials_path, load_config, load_config_with_mode, load_credentials,
+    load_token, lock_config, origin_of, parse_server_url, resolve_target, save_config, save_credentials, stage_config,
+    ConfigFile, ContextEntry, FileMeta, Target,
 };
 use restact::grant::{
-    create_and_redeem, platform_store, remove, revoke, revoke_reporting, secret_location_warning, valid_grant_id,
-    CreateOpts, FileStore, GrantRecord, GrantStore as _, PlatformStore, Revoked, SecretStore as _, LOCK_WAIT_SECS,
+    bound_by_lines, create_and_redeem, platform_store, revoke, revoke_reporting, secret_location_warning,
+    valid_grant_id, CreateOpts, FileStore, GrantRecord, GrantStore as _, PlatformStore, Revoked, SecretStore as _,
+    LOCK_WAIT_SECS,
 };
-use restact::output::{json_text, sanitize_line};
+use restact::output::{json_text, sanitize_line, utc};
 use serde_json::{json, Map, Value};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -110,22 +111,6 @@ pub fn parse_ttl(s: &str) -> Result<u64, String> {
         return Err("a grant must last longer than zero seconds".into());
     }
     Ok(secs)
-}
-
-/// `YYYY-MM-DD HH:MM:SS UTC` for a Unix time.
-pub fn utc(secs: u64) -> String {
-    let days = i64::try_from(secs / 86_400).unwrap_or(0);
-    let rem = secs % 86_400;
-    let z = days + 719_468;
-    let era = z.div_euclid(146_097);
-    let doe = z.rem_euclid(146_097);
-    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let d = doy - (153 * mp + 2) / 5 + 1;
-    let m = if mp < 10 { mp + 3 } else { mp - 9 };
-    let y = yoe + era * 400 + i64::from(m <= 2);
-    format!("{y:04}-{m:02}-{d:02} {:02}:{:02}:{:02} UTC", rem / 3600, rem % 3600 / 60, rem % 60)
 }
 
 /// Whether `context` holds a grant: a `grants/<context>.toml` exists, whatever it is. A file that
@@ -353,11 +338,7 @@ impl UserCtx {
             if let Some(t) = env_token {
                 crate::context::check_token(t, "RESTACT_TOKEN")?;
             }
-            let creds = match (env_token, &self.target.context) {
-                (None, Some(_)) => load_credentials(&credentials_path(&self.cfg_path))?,
-                _ => Credentials::default(),
-            };
-            match resolve_token(&self.target, env_token, &creds) {
+            match load_token(Some(&self.cfg_path), &self.target, env_token)? {
                 Some((t, _)) => {
                     crate::context::check_token(&t, "the stored token")?;
                     t
@@ -445,12 +426,8 @@ fn create(cli: &Cli, env: &Env, a: &CreateArgs) -> Result<(), CliError> {
             sanitize_line(name)
         )));
     }
-    let exists = cx.cfg.contexts.contains_key(name) || is_grant_context(cx.store.files(), name)?;
-    if exists && !a.force {
-        return Err(CliError::usage(format!(
-            "context {} already exists; pass --force to replace it (a grant it holds stays live until it ends or you run `restact grant rm`)",
-            sanitize_line(name)
-        )));
+    if !a.force && (cx.cfg.contexts.contains_key(name) || is_grant_context(cx.store.files(), name)?) {
+        return Err(taken(name));
     }
     let bearer = cx.bearer(env, a.token_stdin)?;
     let own_tokens = !a.token_stdin && load_credentials(&credentials_path(&cx.cfg_path)).is_ok_and(|c| c.has_tokens());
@@ -460,16 +437,13 @@ fn create(cli: &Cli, env: &Env, a: &CreateArgs) -> Result<(), CliError> {
     let rec = rt.block_on(create_and_redeem(cx.url(), &bearer, &opts, cx.target.allow_plaintext))?;
 
     // A failure from here on must not leave a grant nobody holds, or a half-written context.
-    let old = match save_new_context(&cx, name, &rec) {
+    let old = match save_new_context(&cx, name, &rec, a.force) {
         Ok(old) => old,
         Err(e) => {
             rt.block_on(revoke_reporting(cx.url(), &bearer, &rec.grant_id, cx.target.allow_plaintext));
             return Err(e);
         }
     };
-    if exists {
-        drop_stored_token(&cx.cfg_path, name);
-    }
     if let Some(o) = &old {
         // The replaced grant's secret goes with the context; the grant itself stays live until `grant rm <id>`.
         if o.grant_id != rec.grant_id {
@@ -506,16 +480,28 @@ fn create(cli: &Cli, env: &Env, a: &CreateArgs) -> Result<(), CliError> {
     Ok(())
 }
 
-/// The grant file, then the context entry, under the grant's lock. The grant it replaces is read
-/// under the same lock, so a failure puts back what is there now, not a copy from before the
+fn taken(name: &str) -> CliError {
+    CliError::usage(format!(
+        "context {} already exists; pass --force to replace it (a grant it holds stays live until it ends or you run `restact grant rm`)",
+        sanitize_line(name)
+    ))
+}
+
+/// The grant file, then the context entry, under the config lock and the grant's lock. The grant it
+/// replaces is read under them, so a failure puts back what is there now, not a copy from before the
 /// network calls, and that grant is returned.
-fn save_new_context(cx: &UserCtx, name: &str, rec: &GrantRecord) -> Result<Option<GrantRecord>, CliError> {
+fn save_new_context(cx: &UserCtx, name: &str, rec: &GrantRecord, force: bool) -> Result<Option<GrantRecord>, CliError> {
+    let _config = lock_config(&cx.cfg_path)?;
+    // Checked again: the first check was made before the network calls.
+    if !force && (load_config(&cx.cfg_path)?.contexts.contains_key(name) || is_grant_context(cx.store.files(), name)?) {
+        return Err(taken(name));
+    }
     let lock = cx.store.lock(name, Duration::from_secs(LOCK_WAIT_SECS))?;
     let old = cx.store.files().load(name).ok().flatten();
     let mut reached_secret_store = false;
     let written = (|| -> Result<(), CliError> {
         cx.store.save_noting(name, rec, &mut reached_secret_store)?;
-        let mut cfg = restact::config::load_config(&cx.cfg_path)?;
+        let mut cfg = load_config(&cx.cfg_path)?;
         cfg.contexts.insert(
             name.to_string(),
             ContextEntry { url: cx.stored_url.clone(), allow_plaintext: cx.target.allow_plaintext },
@@ -540,6 +526,7 @@ fn save_new_context(cx: &UserCtx, name: &str, rec: &GrantRecord) -> Result<Optio
         }
         return Err(e);
     }
+    drop_stored_token(&cx.cfg_path, name);
     Ok(old)
 }
 
@@ -650,15 +637,9 @@ fn rm(cli: &Cli, env: &Env, a: &RmArgs) -> Result<(), CliError> {
     }
     let bearer = cx.bearer(env, false)?;
     let rt = crate::runtime()?;
-    let allow = cx.target.allow_plaintext;
-    let outcome = match &holder {
-        Some((ctx, _)) => rt.block_on(remove(&cx.store, ctx, &bearer, allow)),
-        None => rt.block_on(revoke(cx.url(), &bearer, &id, allow)),
-    };
-    let revoked = outcome.map_err(|e| {
-        if matches!(e, restact::grant::GrantError::RevokedKept(_)) {
-            return CliError::from(e);
-        }
+    // The URL and id found before the prompt, never a record loaded again after it.
+    let url = holder.as_ref().map_or(cx.url(), |(_, r)| r.url.as_str());
+    let revoked = rt.block_on(revoke(url, &bearer, &id, cx.target.allow_plaintext)).map_err(|e| {
         let until = holder.as_ref().map(|(_, r)| format!(" (it expires {})", utc(r.expires_at))).unwrap_or_default();
         let kept = holder
             .as_ref()
@@ -670,18 +651,7 @@ fn rm(cli: &Cli, env: &Env, a: &RmArgs) -> Result<(), CliError> {
     })?;
     let mut forgot = None;
     if let Some((ctx, _)) = &holder {
-        let mut cfg = restact::config::load_config(&cx.cfg_path)?;
-        cfg.contexts.remove(ctx);
-        if cfg.current_context.as_deref() == Some(ctx.as_str()) {
-            cfg.current_context = None;
-        }
-        save_config(&cx.cfg_path, &cfg).map_err(|e| {
-            CliError::usage(format!(
-                "grant {} was revoked and its secret deleted, but config.toml could not be updated: {e:#}",
-                sanitize_line(&id)
-            ))
-        })?;
-        forgot = Some(ctx.clone());
+        forgot = forget_revoked(&cx, ctx, &id)?.then(|| ctx.clone());
     }
     let gone = revoked == Revoked::AlreadyGone;
     if cli.json {
@@ -699,6 +669,49 @@ fn rm(cli: &Cli, env: &Env, a: &RmArgs) -> Result<(), CliError> {
         out(&s);
     }
     Ok(())
+}
+
+/// Drops what is stored for the revoked grant `id`: the token, the record and then the context entry.
+/// `false`, with nothing changed, when the context no longer holds that grant.
+fn forget_revoked(cx: &UserCtx, ctx: &str, id: &str) -> Result<bool, CliError> {
+    let (mut token_gone, mut record_gone) = (false, false);
+    let forgot = (|| -> Result<bool, CliError> {
+        let _config = lock_config(&cx.cfg_path)?;
+        let lock = cx.store.lock(ctx, Duration::from_secs(LOCK_WAIT_SECS))?;
+        if cx.store.files().load(ctx)?.is_none_or(|r| r.grant_id != id) {
+            return Ok(false);
+        }
+        let mut cfg = load_config(&cx.cfg_path)?;
+        let listed = cfg.contexts.remove(ctx).is_some();
+        let current = cfg.current_context.as_deref() == Some(ctx);
+        if current {
+            cfg.current_context = None;
+        }
+        // A config that never names the context need not be writable.
+        let staged = if listed || current { Some(stage_config(&cx.cfg_path, &cfg)?) } else { None };
+        let cred_path = credentials_path(&cx.cfg_path);
+        let mut creds = load_credentials(&cred_path)?;
+        if creds.token(ctx).is_some() {
+            creds.remove(ctx);
+            save_credentials(&cred_path, &creds)?;
+            token_gone = true;
+        }
+        cx.store.delete_locked(ctx, &lock)?;
+        record_gone = true;
+        if let Some(s) = staged {
+            s.commit()?;
+        }
+        Ok(true)
+    })();
+    forgot.map_err(|e| {
+        let (id, ctx, why) = (sanitize_line(id), sanitize_line(ctx), e.message);
+        CliError::usage(if record_gone {
+            format!("grant {id} was revoked and its secret deleted, but saving config.toml failed: {why}; if context {ctx} is still listed, remove it with restact context rm")
+        } else {
+            let token = if token_gone { "; its stored token was already removed" } else { "" };
+            format!("grant {id} was revoked on the host, but the local copy for context {ctx} was kept: {why}{token}; run this command again")
+        })
+    })
 }
 
 // ---- set ---------------------------------------------------------------------------------------------------------------
@@ -735,22 +748,30 @@ fn set(cli: &Cli, env: &Env, a: &SetArgs) -> Result<(), CliError> {
             body: Some(Value::Object(body).to_string().into_bytes()),
             ..Opts::default()
         },
-    ))?;
+    ));
+    let reply = reply.map_err(|mut e| {
+        if let Some(problem) = &e.problem {
+            e.message.push_str(&bound_by_lines(problem));
+        }
+        e
+    })?;
     let v: Value =
         serde_json::from_slice(&reply.body).map_err(|_| CliError::transport("the grant reply was not understood"))?;
     let ctx_name = holder.as_ref().map(|(c, _)| c.clone());
-    let view = GrantView::from_wire(&v, ctx_name.clone())
+    let mut view = GrantView::from_wire(&v, ctx_name.clone())
         .ok_or_else(|| CliError::transport("the grant reply was not understood"))?;
     if let Some(ctx) = &ctx_name {
         // The secret rotates under this lock, so the copy is changed inside it.
         // The record file alone: a Keychain secret is neither read nor rewritten.
         let _lock = cx.store.lock(ctx, Duration::from_secs(LOCK_WAIT_SECS))?;
         let files = cx.store.files();
-        if let Some(mut rec) = files.load(ctx)? {
+        if let Some(mut rec) = files.load(ctx)?.filter(|r| r.grant_id == id) {
             rec.read_only = view.read_only;
             rec.expires_at = view.expires_at;
             rec.label = view.label.clone();
             files.save(ctx, &rec)?;
+        } else {
+            view.context = None;
         }
     }
     if cli.json {

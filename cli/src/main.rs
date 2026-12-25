@@ -16,9 +16,8 @@ mod ops;
 use clap::{Parser, Subcommand};
 use client::{CliError, Client};
 use restact::config::{
-    check_config_file, check_plaintext, config_path, credentials_path, load_config_with_mode, load_credentials,
-    parse_server_url, resolve_target, resolve_token, ConfigFile, Credentials, FileMeta, Target, TargetInputs,
-    TokenSource,
+    check_config_file, check_plaintext, config_path, load_config_with_mode, load_token, parse_server_url,
+    resolve_target, ConfigFile, FileMeta, Target, TargetInputs, TokenSource,
 };
 use restact::exit;
 use restact::grant::{platform_store, refuse_env_token, GrantSession, GrantStore as _};
@@ -423,15 +422,13 @@ fn connect(cli: &Cli, env: &Env) -> Result<Client, CliError> {
     if let Some(t) = env_token {
         context::check_token(t, "RESTACT_TOKEN")?;
     }
-    // The credentials file is read, and its permissions enforced, only when a stored token could be used.
-    let creds = match (&cfg_path, &target.context, env_token) {
-        (Some(p), Some(_), None) => load_credentials(&credentials_path(p))?,
-        _ => Credentials::default(),
-    };
     if let (Some(c), Some(p)) = (&grant_context, &cfg_path) {
         grantcmd::refuse_stored_token(p, c)?;
     }
-    let token = if grant_context.is_some() { None } else { resolve_token(&target, env_token, &creds) };
+    let token = match &grant_context {
+        Some(_) => None,
+        None => load_token(cfg_path.as_deref(), &target, env_token)?,
+    };
     if target.is_default && env_token.is_some() {
         eprintln!("restact: {}", restact::config::held_back_hint("RESTACT_TOKEN"));
     }
