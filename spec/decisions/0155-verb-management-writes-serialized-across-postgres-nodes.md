@@ -5,8 +5,8 @@ summary: >-
   On PostgreSQL every verb management write takes a cluster-wide advisory lock on its canonical
   (pattern, verb) key, in the same call as the coupled object anchor, and re-reads that key's
   committed deployment row before its gates run. Create-only and If-Match then hold across nodes. A
-  stored verb this node cannot load refuses the write with 503, except a repair of lost code by its
-  owner or an operator. No token, migration, WIT, schema or draft change.
+  stored verb this node cannot load refuses the write with 503. No token, migration, WIT, schema or
+  draft change.
 ---
 # ADR-0155 — Verb management writes are serialized across PostgreSQL nodes
 
