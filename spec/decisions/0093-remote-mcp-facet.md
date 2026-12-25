@@ -9,7 +9,7 @@ summary: >-
 
 ## Context
 
-A REST:ACT server today speaks exactly one machine protocol: its own HTTP plane. An agent
+Without this facet a REST:ACT server speaks exactly one machine protocol: its own HTTP plane. An agent
 that wants to drive one has two options, both mediated:
 
 1. **The restact-mcp stdio bridge** (`mcp/`) — a *client-side* MCP server: a local child
@@ -44,7 +44,7 @@ Two pieces of evidence shape the tool-surface decision (D4):
   choice and collapsed task success, while the small generic set carried the baseline. A large,
   generated, per-route tool surface *dominates* model attention and is a reliability liability.
 - **The generic-tool surface is proven.** The restact-mcp bridge's small built-in set —
-  `invoke_verb` (route + input, template-aware), `list_objects`, `get_object` (`mcp/src/tools.rs`)
+  `invoke_verb` (route + input, template-aware), `list_objects`, `get_object` (`cli/src/mcp/tools.rs`)
   — carried a full agent baseline before any dynamic tool was callable.
 
 ## Decision
@@ -109,7 +109,7 @@ unauthenticated caller resolves to the anonymous principal exactly as it would o
 `tools/list` returns a **fixed, small set**, identical for every caller and every
 connection (the 2026-07-28 prohibition on per-connection tool lists makes anything else
 non-conformant; the evaluation evidence above makes anything else unwise). v1 set,
-mirroring the restact-mcp bridge's proven built-ins (`mcp/src/tools.rs`) by name
+mirroring the restact-mcp bridge's proven built-ins (`cli/src/mcp/tools.rs`) by name
 where a counterpart exists. The six tools are `call_function`, `call_action`, `get_operation`, `list_verbs`,
 `list_objects` and `get_object` ([ADR-0211](0211-mcp-facet-six-tools.md)):
 

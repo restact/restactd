@@ -98,9 +98,8 @@ without taking the flock when it has nothing.
 
 **Pin expiry.** A pin outlives its holder only if the process died. Fs drops every pin at boot (no worker
 can exist then). On PostgreSQL the leader's prune tick deletes pins older than `RESTACT_PG_RETENTION_SECS`
-(default 3600, an existing knob whose configuration row now says so) and reclaims the blobs they kept. A
-live invocation older than that loses its pin; if its blob is then reclaimed, its commit is refused by Rule
-C and answers `503`.
+(default 3600) and reclaims the blobs they kept. A live invocation older than that loses its pin; if its blob is
+then reclaimed, its commit is refused by Rule C and answers `503`.
 
 ### D4. Reads re-resolve, then answer 503
 
@@ -168,9 +167,8 @@ no blob and no charge) holds the flock **shared** across its check and its write
 lock, a hint read just before a writer moved a reference could make the fast path overwrite a row the locked
 writer had just changed: the stale-hint race that failed tests R2 and R3 about every second run on a loaded
 machine. A shared hold lets other fast writers run together and excludes only a writer that is mid-move. The
-cost is that a plain JSON write now waits behind an exclusive holder; binary writes and deletes of binary
-objects serialise on the flock as owner-changing writes already did. Striped per-blob locks are a later
-optimisation.
+cost is that a plain JSON write waits behind an exclusive holder; binary writes and deletes of binary objects
+serialise on the flock as owner-changing writes already did. Striped per-blob locks are a later optimisation.
 
 Order inside `put_row`: owner-count increments, the new blob's count, the state file, the index, the old
 blob's count and its reclaim, then owner-count decrements. A crash leaves each counter high, never low, and
@@ -225,7 +223,7 @@ summary.
 - Disk is freed after overwrites, deletes, discarded writes and checkpoints. The owner's storage quota counts the
   bytes held, so freeing them credits it ([ADR-0152](0152-residency-storage-quota.md)).
 - New `503`s, all rare: a commit for reclaimed bytes (retry), and a read that loses three races.
-  `RESTACT_PG_RETENTION_SECS` now also bounds a pin's age.
+  `RESTACT_PG_RETENTION_SECS` also bounds a pin's age.
 - A plain JSON write on Fs can wait for an exclusive flock holder.
 - New state: `blob-refs/` and `blob-pins/` (Fs, derived, safe to delete while stopped), `locks/blob-reclaim.hold`
   (transient), and the PostgreSQL tables `blob_refs` and `blob_pins`.
@@ -254,13 +252,13 @@ change. The `/mcp` facet is invoke-only and unaffected.
   (drift) is deleted with no lock and its bytes are never reclaimed. Fs removes the pin-index entry
   after the meta write or the reclaim, so a kill leaves an entry the parent's scope release still visits.
 - A worker killed inside `write_atomic` leaves a temp file that no row, pin or reference names. The parent
-  removes the ones in `blobs/` and the store root (`objects.json`, `object-counts.json`) by the worker's pid
-  after a reap that follows a kill, a signal death or a failed exit. At boot, where no writer runs, the Fs
-  store removes every leftover in `blobs/`, in the root (the names `write_atomic` gives) and in `state/`; an
-  unremovable one is a warning. After such a reap the parent also clears `state/` and `blob-refs/` of temp files, at
-  most once in 10 minutes and only under the exclusive index flock, where no writer has one; a leftover it misses
-  waits for the next killed worker or the restart, and a batch's shadow (ADR-0184) always waits for the restart.
-  They are not counted as reclaimed blobs.
+  removes the ones in `blobs/` and the store root (`objects.log`, `object-counts.json`) by the worker's pid after
+  a reap that follows a kill, a signal death or a failed exit. At boot, where no writer runs, the Fs store removes
+  every leftover in `blobs/`, in the root (the names `write_atomic` gives) and in `state/`; an unremovable one is
+  a warning. After such a reap the parent also clears `state/` and `blob-refs/` of temp files, at most once in 10
+  minutes and only under the exclusive index flock, where no writer has one; a leftover it misses waits for the
+  next killed worker or the restart, and a batch's shadow (ADR-0184) always waits for the restart. They are not
+  counted as reclaimed blobs.
 - Two overlapping holds would share one file; the admin lock prevents it.
 
 ## References

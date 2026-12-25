@@ -55,8 +55,8 @@ fatal: RESTACT_OBJECT_BINDING=auto-create was removed; use strict (create the ob
 
 `restactd audit ancestry` (ADR-0118 D11, ADR-0124) makes the same check in `audit_guard_env` and refuses the
 same way. Any other unrecognized value keeps ADR-0113 D2: `strict` on an authenticated host, `implicit`
-otherwise, with a warning that now lists `implicit|strict`. Only the server reads the variable and a worker is
-handed the resolved mode, so the two executor backends cannot disagree.
+otherwise, with a warning that lists `implicit|strict`. Only the server reads the variable and a worker is handed the
+resolved mode, so the two executor backends cannot disagree.
 
 Why refuse: without authentication the fallback is `implicit`, which quietly uncouples a host whose operator
 asked for coupling; with it, `strict` is safe but one-step deploys fail `409` with nothing at boot saying why.

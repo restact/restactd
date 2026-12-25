@@ -32,8 +32,8 @@ cannot do it: a host cannot know that the caller means to treat this verb as som
 A call is gated when all four hold:
 
 1. **It is an action.** A function cannot write, publish or call `llm` (ADR-0095), a scope does nothing for it, and
-   a scoped call of another owner's `runs_as=owner` function is refused anyway. The bridge never gates a function
-   and never sends it the header.
+   a scoped call of another owner's `runs_as=owner` function is refused anyway. This gate never refuses a function and never sends it the header;
+   `RESTACT_MCP_WRITE_SCOPE` ([ADR-0203](0203-bridge-applies-write-scope-to-every-call.md)) scopes every call, functions included.
 2. **It carries a bearer**, the environment's or the HTTP caller's. An anonymous call borrows no authority: whatever it does
    through a stranger's verb, the stranger can do directly. Gating it would only break the unauthenticated local setup.
 3. **The verb is not provably the caller's** (D3).

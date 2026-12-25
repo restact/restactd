@@ -584,7 +584,7 @@ is wiring a connector to it. Keys are always typed by the user; the agent may cr
   evaluated for the subject. The rollback exemption is unchanged, one reason `actor()` is structural only for
   verbs the subject cannot roll back (D11).
 - **Verb subscriptions** (ADR-0110). The registrant of a subscription made under delegation is the subject,
-  attenuated as today; both read gates apply as today; a dead grant, or a read-only one whose target is an
+  attenuated; both read gates apply; a dead grant, or a read-only one whose target is an
   action, skips the delivery (D6 b).
 - **`identity.invoker()`** (ADR-0084) is unchanged. Under delegation the frame originator is the delegated
   principal, so a granted verb reads the subject.
@@ -721,7 +721,7 @@ enforcement site is attacked by mutation (a check that is deleted must fail a ca
 12. **The ceiling is the user, and the user is the subject.** The agent's delegated work is charged to the
     user's quota and runs with every grant the user holds through a role or a group (D1 snapshot).
 13. **Read-only blocks changes only.** In Ask mode, opening a view can still spend or send wherever a view can.
-    In the standard today a function can do neither (D5), so the exposure is embedder code a read reaches,
+    In the standard a function can do neither (D5), so the exposure is embedder code a read reaches,
     chiefly native verbs; a later feature giving a function an outbound path is not blocked by read-only.
 14. **A runaway delegated agent is stopped only by the user's and the workspace's budgets.** The budget plane
     bills the subject (Interactions): what an agent spends for a user counts against that user's sub-ceiling and

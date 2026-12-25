@@ -62,7 +62,7 @@ change this host's accepted surface.
   probe component per pinned-off core proposal; `wasm_threads_tests.rs` for threads) and a black-box spike-smoke check (an embedded base64 GC probe and an `externref` probe → 400
   `invalid-component`).
 - The guest toolchains this project supports (Rust `wasm32-wasip2`, the QuickJS and monty runner
-  components) emit none of the pinned-off features; nothing deployable today is affected.
+  components) emit none of the pinned-off features; so no deployable component they produce is affected.
 - SDK/verb authors who someday *want* a pinned-off feature (e.g. a Rust guest compiled with
   wasm-gc) will get the 400 up front; the unlock is a deliberate ADR, which is the point.
 - The pin lists proposals *newly enabled since the surface was last reviewed*; long-stable defaults

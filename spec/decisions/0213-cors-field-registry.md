@@ -62,8 +62,8 @@ network error.
   `Host` and origin checks and a header write. The connection cap and the header read deadline of ADR-0166 still bound
   it.
 - Under a configured origin list, a `GET` or `HEAD` with `Origin: null` has the sub-token in its `Authorization` field
-  verified by the CORS layer (ADR-0092 D6), one HMAC that now runs before the slot step. The step already verifies
-  tokens there to classify the caller (ADR-0170 D6). Its preflight verifies nothing.
+  verified by the CORS layer (ADR-0092 D6), one HMAC that runs before the slot step. The step already verifies tokens
+  there to classify the caller (ADR-0170 D6). Its preflight verifies nothing.
 - An `Origin: null` request is admitted by its credential, not by its origin, so "every response to an admitted origin"
   does not reach one whose sub-token has expired: under a configured list it gets a `401` without
   `Access-Control-Allow-Origin`. This decision does not change that.

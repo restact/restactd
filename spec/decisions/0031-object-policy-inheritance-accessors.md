@@ -9,7 +9,7 @@ summary: >-
 ---
 # ADR-0031 — Object-level policy, property value inheritance, and accessor-verb dispatch
 
-Amended by [ADR-0200](0200-nested-anchor-policy-managed-by-anchor-above.md): a governed object's `$policy` is managed by the nearest marked anchor above it alone.
+See also [ADR-0200](0200-nested-anchor-policy-managed-by-anchor-above.md): a governed object's `$policy` is managed by the nearest marked anchor above it alone.
 
 ## Context
 
@@ -73,7 +73,8 @@ only the principal that may set `$policy`: the owner, or under inheritance the n
 owner. Anyone else (and a non-existent object), and an anonymous caller once authentication is
 configured, gets `404`, with no existence or authorization oracle; a `role:`/`scope:`/`sub:` `write`
 grantee does not qualify. **Do not "harmonize" this with the verb `:policy` GET**: that is a **read** gate
-returning `401`/`403` (a verb's existence is already public via discovery), whereas this object channel is
+returning `401`/`403` (a verb's existence can be confirmed by name, since invoking it is refused and never answered
+as absent, ADR-0139), whereas this object channel is
 an owner-only gate returning `404` so a policy read leaks no existence or authority signal. A **query** channel is used (not
 `obj:policy`, which the dispatcher would parse as invoking a verb named `policy`); the representation
 GET is byte-unchanged. An unknown `?meta=` facet is a `400`.
@@ -91,7 +92,8 @@ unreadable ancestor reads as absent (ADR-0112).
 Inheritance is applied identically on both read paths: a walk evaluates the member ACL at the ancestor
 holding the value ([ADR-0112](0112-property-acl-only-narrows.md)). The REST data plane fills inherited
 values in `object_get` (no guest lock held). The verb path collects them in `invoke_core`, during the brief
-snapshot phase before the guest runs, into a map separate from the object's attributes, and the bound
+snapshot phase before the guest runs, into a map separate from the object's attributes
+(a member that only another verb declares is resolved at the frame's first `get` of it), and the bound
 `get` falls back to the gated default, so `object.get`/`get-at` return the same values without making the
 pure `prop_read` decision logic store-aware. This preserves ADR-0023's deadlock-safety rule.
 
@@ -212,8 +214,3 @@ has no conformance check.
   tokens; no guest-facing capability change.
 - **`x-restact` schema** carries `dataProperty.inherit`, the `object-policy`/`property-inheritance`
   feature tokens and `serviceConfig.accessorDispatch`.
-
-## Residual
-
-Cross-verb-ancestor-declared inheritance in the verb path is not supported: the verb path keys
-inheritance off the resolved verb's own declarations (the `ObjData.props` model).

@@ -158,8 +158,7 @@ its charge ends at the response head.
   - **Boot** logs both values (`response budget: N bytes` or `off`, and the send-buffer line of D6). It warns when either is off, and when the budget is on while `RESTACT_MAX_INFLIGHT=0`
     or `RESTACT_REQUEST_TIMEOUT_MS=0` leaves an unsafe wait unbounded.
   - The isolation worker never reads them.
-  - The live window has no switch of its own. Its worst case is far below today's channels. It holds up to W while
-    events flow, whoever reads, where today's channels hold nothing once every reader has caught up.
+  - The live window has no switch of its own. It holds up to W while events flow, whoever reads.
 - **D9 — Both executors, every store.**
   - The layer, the SSE path and the live window run in the parent.
   - A verb's output crosses the worker pipe and is charged there as in process. A worker's events are published
@@ -253,9 +252,8 @@ A node holds at most:
   until a waiter's deadline frees a slot, as they already do behind slow request bodies. ADR-0166's probe listener
   stays exempt.
 - A function verb whose output is refused does its work again on retry.
-- A live SSE subscriber that falls further behind than the live window gets a `gap`. Today it could lag up to 256
-  events of its own channel. A node-wide event flood can therefore cause gaps on any topic, as it already evicts
-  the replay rings such a subscriber would resume from.
+- A live SSE subscriber that falls further behind than the live window gets a `gap`. A node-wide event flood can
+  therefore cause gaps on any topic, as it already evicts the replay rings such a subscriber would resume from.
 - An `onDelete`'s read set stays in memory until the live window lets it go, not until the last subscriber reads
   it.
 - A client far from a directly exposed node downloads large bodies more slowly. Behind a nearby proxy nothing
@@ -305,8 +303,6 @@ A node holds at most:
   unless it marks itself as charged.
 
 ## A lag gap carries no count
-
-
 
 **The leak.** A count, in a live stream's `gap`, of the events the bus let go of for its receiver
 (`RecvError::Lagged(n)`, or the rows the PostgreSQL log trimmed before this node read them) includes events the

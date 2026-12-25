@@ -188,8 +188,9 @@ must stay unnamed does not publish to topics others read. Consequences repeats t
 It is part of the event's data, so it goes wherever the data goes, with no new field on any
 transport:
 
-- **SSE frames.** Every frame's `data` is the stamped object. The `gap` frame changes from
-  `data: <n>` to `data: {"$publisher":{"kind":"host"},"missed":<n>}`.
+- **SSE frames.** Every frame's `data` is the stamped object. The `gap` frame's data is
+  `{"$publisher":{"kind":"host"}}`; it carries no count, since a count could include events the
+  subscriber may not see ([ADR-0169](0169-response-byte-budget.md)).
 - **Subscription delivery.** The host-built input `{event, topic, data, seq, subscription}` keeps
   its shape; `data` is the stamped event text. No top-level `publisher` member is added, since it
   would repeat what `data` holds.
@@ -255,9 +256,10 @@ before the depth and quota checks, it evaluates whether the hook's registrant ma
   the two is resolved by whichever state the gate reads (the ADR-0083 tolerance).
 - **`onDelete`:** the registrant's principal is admitted against the read set captured under the
   delete's lock and carried with the delete ([ADR-0159](0159-ondelete-carries-its-pre-delete-read-set.md)
-  D4). That is the authorization a `GET` an instant earlier would have been gated on. The gate reads no
-  store and walks no anchor after unlock. A policy changed earlier in the same request is already in
-  the set, because the set is built from the last committed state.
+  D4). That is the authorization a `GET` an instant earlier would have been gated on. A set that admits
+  no one, such as the empty set that replaces one over the size cap, refuses the hook. The gate reads no
+  store and walks no anchor after unlock. A policy changed earlier in the same request is already in the
+  set, because the set is built from the last committed state.
 
 A refused hook is **skipped**:
 
@@ -382,8 +384,8 @@ updated to describe the new contract, and this ADR records the departure.
   or example in this repository does either, and the Rust SDK cheat-sheet's example already passes
   an object. Three host tests publish `onChange` from a JavaScript guest
   (`host/tests/adr0100_c9_table.rs`, and `adr0100_c9_review1.rs` twice); brief 2 renames them.
-- **Breaking for SSE clients that parse `gap` data as a number.** It becomes an object with
-  `missed`. A client that listens for the name and does not parse the count is unaffected.
+- **Breaking for SSE clients that parse `gap` data as a number.** It is an object. A client that listens
+  for the name and does not parse the data is unaffected.
 - **Breaking for hook authors** whose hooks fire on objects they cannot read. Those hooks stop
   firing. The draft already told hook authors that firing is best-effort.
 - **Cost.** One JSON parse of each verb-published payload (bounded by the verb's memory limit). One

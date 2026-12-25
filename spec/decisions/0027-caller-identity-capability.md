@@ -7,7 +7,7 @@ summary: >-
 ---
 # ADR-0027 — Caller-identity capability (the ambient `identity` interface)
 
-Amended by [ADR-0173](0173-pairwise-caller-identity.md): Sub-decision 1 is superseded for the identifier and claims: a verb reads a pairwise subject by default, `claim()` is withheld except operator-listed names, and the interface stays ambient; roles, scopes and groups keep this record's reasoning.
+See also [ADR-0173](0173-pairwise-caller-identity.md): Sub-decision 1 is superseded for the identifier and claims: a verb reads a pairwise subject by default, `claim()` is withheld except operator-listed names, and the interface stays ambient; roles, scopes and groups keep this record's reasoning.
 
 ## Context
 

@@ -1,8 +1,8 @@
 ---
 status: accepted
 summary: >-
-  Deploying a verb at a fresh key is authorized by the coupled object-binding gate (strict or
-  auto-create: object ownership, resolved through the concrete ancestor of a wildcard route), not
+  Deploying a verb at a fresh key is authorized by the coupled object-binding gate (`strict`: object
+  ownership and write, resolved through the concrete ancestor of a wildcard route), not
   by ADR-0060's exact-key write ACL, which stays exact-key-only. Strict is the default on
   authenticated hosts (ADR-0113); implicit hosts keep the documented gap.
 ---
@@ -31,7 +31,7 @@ The host already has one correct answer to "who may define a verb on this object
 "Defining/mutating a verb requires object-write authority, on EVERY path (coupled modes) …
 otherwise anyone could add a verb to anyone's object." `object_binding_gate` (`management.rs`)
 runs on the upload path *before* the component is compiled and on every verb-mutating property
-write, as an ownership check against the object, independent of whether a registration exists. Two exemptions: an operator's root-scope `DELETE :verb/code` (removal introduces no code) skips the gate, and a rollback does not enforce ancestor ownership.
+write, as an ownership and write check against the object, independent of whether a registration exists. Two exemptions: an operator's root-scope `DELETE :verb/code` (removal introduces no code) skips the gate, and a rollback does not enforce ancestor ownership.
 ADR-0060 D1 stays exact-key-only and gains no fresh-key branch.
 
 A `PUT :verb/code` over an inherited verb also creates at a fresh key, and is authorized as a creation
@@ -44,10 +44,8 @@ be `implicit`. `strict` is the default on a host with authentication configured
 `implicit` there boots with a `warning:`. `implicit` remains the default on a host with no
 authentication, where anonymous may write anyway.
 
-`strict` is preferred over `auto-create` for any application that creates its own object graph:
-the two are identical where the object **exists** (owner or `403`) and differ only where it is
-absent — `auto-create` mints it caller-owned, so an unclaimed path is still squattable, whereas
-`strict` refuses `409`.
+`strict` refuses `409` where the object is absent, so an unclaimed path cannot be taken by deploying a verb
+there.
 
 ### D2 — A wildcard route is gated on its concrete ancestor
 
@@ -90,8 +88,8 @@ The residuals `strict` does *not* remove:
 
 1. **`strict` requires the object graph to exist before its verbs.** Deploying on an absent object
    is `409`. An application that seeds its roots and creates objects before deploying per-object
-   verbs is unaffected; one that treats verb deploy as the materializing step must use
-   `auto-create` and accept its weaker absent-object half.
+   verbs is unaffected; one that treats verb deploy as the materializing step must create the
+   object first ([ADR-0189](0189-remove-auto-create-binding.md)).
 2. **Collection roots are land-grabbable, and owning one is powerful.** The data plane is
    first-writer-owns, so on a fresh authenticated host any caller can `PUT /v1/ws` and own the root
    every workspace hangs under, then define wildcard verbs (`ws/{id}:anything`) that resolve on
@@ -99,9 +97,10 @@ The residuals `strict` does *not* remove:
    created by the operator/seed before users can reach the host (a deployment-order obligation;
    see "Who may define a verb where" in [`docs/configuration.md`](../../docs/configuration.md)).
    Tracked as restact#292 (strict binding does not protect an ancestor nobody has created yet).
-3. **The gate is `$owner`-only; it does not read the object's `$policy`.** Granting another
-   principal `write` on an object — including through a governed anchor's inherited policy
-   ([ADR-0062](0062-prefix-inherited-object-policy.md)) — does **not** let them define verbs on it.
+3. **The gate needs ownership, not only `write`.** Granting another principal `write` on an object — including
+   through a governed anchor's inherited policy ([ADR-0062](0062-prefix-inherited-object-policy.md)) — does
+   **not** let them define verbs on it. The owner must also be allowed to write the object, as a data-plane write
+   would decide it, so an owner whom the effective `$policy` (an anchor's included) does not admit is refused.
    That is the fail-closed direction, and deliberate.
 4. **Entity-owner shadowing remains open in every binding mode.** An entity's owner may deploy a
    more-specific fresh key that shadows an inherited engine verb on their own object
@@ -120,5 +119,5 @@ transparent; only `strict`'s existence requirement is visible.
 
 Tests are the source of truth: `host/src/tests/http_tests.rs` (`implicit_binding_does_not_gate_a_fresh_key_on_a_foreign_object`
 pins the `implicit` gap as present, so closing it silently would force ADR-0030 to be rewritten;
-`strict_binding_*`, `auto_create_binding_*`, `coupled_binding_ownership_is_transparent_when_anonymous_open`)
+`strict_binding_*`,  `coupled_binding_ownership_is_transparent_when_anonymous_open`)
 and the `fresh_key_gate` section of `scripts/object-binding-test.sh` on both executor backends.

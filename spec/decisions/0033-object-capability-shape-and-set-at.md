@@ -76,8 +76,9 @@ read path). `properties` are exactly the names a `get`/`GET /v1/<obj>` would exp
 `$policy.read` gate + per-property read ACL + value inheritance). `children` are the direct child
 object paths (one segment deeper) that have stored data and pass the caller's read gate (mirroring
 `GET /v1`). `verbs` are the verb names invokable on the concrete path — resolved up the path ancestry
-and `{id}` patterns (`Registry::resolvable_verbs`), so an entity instance sees the verbs bound to its
-`{id}` definition — listed regardless of execute policy, matching the public discovery document.
+and `{id}` patterns (`Registry::visible_resolvable_verbs`), so an entity instance sees the verbs bound to its
+`{id}` definition. A name is listed only when the verb that resolves for it is visible to the frame's
+principal, by discovery's rule ([ADR-0139](0139-policy-filtered-verb-listing.md) D4).
 `shape` reflects **committed** state: a property written earlier in the same invocation via `set` is
 not visible until commit (use `get` for an in-flight read of `this`).
 

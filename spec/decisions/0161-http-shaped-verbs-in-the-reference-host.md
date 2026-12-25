@@ -99,11 +99,8 @@ Several of the draft's rules meet the engine as it stands:
   - A token's bridge suite and guide section land with the token, and the draft's recommended
     sentences for it were agreed before its switch defaulted on, so the host never switches on what
     the standard has not agreed to.
-  - **Staging removed.** The switches were first built default off behind a readiness constant per
-    token and a release-build refusal of an unfinished token. Both tokens are now complete, so the
-    constants and that refusal are deleted, and the one static check that remains fails when a Cargo
-    profile used for release artifacts sets `debug-assertions`, which would ship the host's
-    environment-driven test seams.
+  - **One static check** fails when a Cargo profile used for release artifacts sets `debug-assertions`, which would
+    ship the host's environment-driven test seams.
 - **D3 — The off switch is complete.**
   - With `verb-http-handler` off, a stored HTTP verb answers `501 unsupported-feature` naming the
     token, before it runs, through every entry: the `:verb` route, composition, a hook, a
@@ -476,7 +473,10 @@ Several of the draft's rules meet the engine as it stands:
     lower it) is step 1's limit. It bounds the content a MAC covers and the verb's input, not
     memory: the handler receives the body already buffered under the router-wide 12 MiB limit, which
     is bounded as on every `/v1` route (one `RESTACT_MAX_INFLIGHT` permit per request, the byte budget
-    of ADR-0165, and the body deadline, which cuts a slow body with `408` and returns the permit).
+    of ADR-0165, and the body deadline, which cuts a slow body with `408` and returns the permit). Under
+    authentication a delivery holds the anonymous shares of the slots and of the byte budget until its response
+    head, also once its signature verifies, so a full share answers it `429 quota`
+    ([ADR-0170](0170-anonymous-shares-of-request-capacity.md)).
 - **D18 — The entry gate.** `invoke_core` refuses a verify-gated record, with `403 forbidden` and
   the draft's detail, in every frame except the root of an `invoke_http` call whose entry carries
   the verified mark. Only the parent sets the mark, after step 8; the worker receives it in
@@ -561,10 +561,11 @@ Several of the draft's rules meet the engine as it stands:
     - **An unknown outcome is accepted**, and the audit line records `outcome=unknown`. That covers
       a worker killed at the deadline with no decodable response, killed by a signal, exiting with
       unreadable or over-limit stdout, lost to a wait error, or a store fault at its commit. Such a worker may have committed
-      before it died, and on Fs a kill can leave a partial commit. A fault that landed nothing is included on purpose:
-      the host doesn't classify store errors further and fails closed. A batch the filesystem store rolled back whole
-      ([ADR-0184](0184-filesystem-batch-rolls-back-on-error.md)) is a known failure, so it is not in this list and the
-      claim is released; a failed rollback is, and stays unknown.
+      before it died, and on Fs a kill can leave a partial commit, but only when the disk stalls past the commit
+      grace of [ADR-0185](0185-commit-grant-before-a-worker-batch.md). A fault that landed nothing is included on
+      purpose: the host doesn't classify store errors further and fails closed. A batch the filesystem store rolled
+      back whole ([ADR-0184](0184-filesystem-batch-rolls-back-on-error.md)) is a known failure, so it is not in
+      this list and the claim is released; a failed rollback is, and stays unknown.
     - An `Idempotency-Key` claim follows the same rules, on every store and under both backends.
   - **Retention.** Under a timestamped scheme, an identity is kept until the signed timestamp plus
     360 seconds: the draft's 300, plus a 60-second margin for clock skew. Under `github` it is kept
@@ -917,15 +918,15 @@ Several of the draft's rules meet the engine as it stands:
   a suspended VM or a store call beyond its timeout, can commit after another node has run the same
   identity. A follow-up issue joins the accept to the commit's transaction, fenced on the holder
   token, so a lost claim aborts the commit.
-- **Isolation.** Process isolation is not a privilege boundary: a worker runs as the server's user
-  on the same store, so a sandbox escape can read the server user's 0600 files (and, on PostgreSQL, the
-  database URL), commit any writes, and still be answered 500. The parent and every worker are
-  non-dumpable under process isolation, so an escape reads neither the parent's environment nor its
-  memory (ADR-0178). Verifying in the parent gives both backends one behaviour
-  and keeps the key out of the worker, but contains no escape (ADR-0119's threat bound). A follow-up
-  narrows what a worker holds: no `RESTACT_SECRETS_TOKEN_FILE` (the mount pattern comes in
-  `WireRequest`), a review of the compile-cache key it hands the
-  worker, and uid, landlock or seccomp separation weighed.
+- **Isolation.** Process isolation is not a privilege boundary: a worker runs as the server's user on the same
+  store, so a sandbox escape can commit any writes (and, on PostgreSQL, use the database URL) and still be answered 500.
+  Worker confinement ([ADR-0177](0177-worker-confinement-under-process-isolation.md)) keeps the server user's other
+  files out of its reach, unless an operator sets `RESTACT_WORKER_CONFINEMENT` to `off`, or to `best-effort` on a
+  kernel without Landlock. A worker holds no compile-cache key
+  ([ADR-0180](0180-workers-hold-no-compile-cache-key.md)) and no `RESTACT_SECRETS_TOKEN_FILE`. The parent and every
+  worker are non-dumpable under process isolation, so an escape reads neither the parent's environment nor its
+  memory (ADR-0178). Verifying in the parent gives both backends one behaviour and keeps the webhook key out of the
+  worker, but contains no escape (ADR-0119's threat bound).
 - **Reactions.** An owner's own hook, schedule or subscription on what a receiver writes or
   publishes lets senders spend the owner's quota at the sender's rate, up to the webhook account's
   calls times the hooks each delivery fires (D20). A subscription also drops deliveries inside its min-gap, after the sender has had

@@ -106,17 +106,14 @@ that was running when the boundary was recorded.
 
 - **D6 — Live delivery stops at the floor.** Two filters, both drop-only:
   - *PostgreSQL snapshot head.* `EventTransport::replay` also returns the newest committed seq in the same
-    statement's snapshot (`GREATEST(max(seq), trimmed_to)`). Seq order is commit order (ADR-0050,
-    restact#669), so every row at or below that head was visible to the replay, which delivered, cut or
-    counted it. The SSE stream drops live events, exact and subtree, whose non-zero seq is at or below the
-    head; a subtree stream, which replays nothing, takes the same head at subscribe, since every row at or
-    below it predates the stream. A
-    `Lagged` count received before the stream has passed the head can include pre-head rows; no lag gap
-    carries a count now (ADR-0169 "A lag gap carries no count"), so that case no longer exists. This also
-    removes PostgreSQL replay/live duplicates.
-    A seq-0 catch-up `gap` carries the log's `trimmed_to` and is dropped when that is at or below the head
-    read before the receiver existed (the earlier head an `onDelete` is measured against), since every row it
-    reports lost was then already delivered, cut or counted.
+    statement's snapshot (`GREATEST(max(seq), trimmed_to)`). Seq order is commit order (ADR-0050, restact#669), so
+    every row at or below that head was visible to the replay, which delivered, cut or counted it. The SSE stream
+    drops live events, exact and subtree, whose non-zero seq is at or below the head; a subtree stream, which
+    replays nothing, takes the same head at subscribe, since every row at or below it predates the stream. No lag
+    gap carries a count ([ADR-0169](0169-response-byte-budget.md)), so none can include pre-head rows. The filter
+    also removes PostgreSQL replay/live duplicates. A seq-0 catch-up `gap` carries the log's `trimmed_to` and is
+    dropped when that is at or below the head read before the receiver existed (the earlier head an `onDelete` is
+    measured against), since every row it reports lost was then already delivered, cut or counted.
   - *Deletion floor at delivery, every store.* SSE exact, SSE subtree and the subscription loop drop an
     event whose non-zero seq is below `deletion_floor(topic)`. In-process this covers what the snapshot
     head cannot: an out-of-order fan-out, and a subscription-loop backlog that spans a delete, a re-create
@@ -152,22 +149,20 @@ that was running when the boundary was recorded.
   the cause) and `deleted-incarnation` (precise, longer). The log line keeps its text, "delivery skipped
   by the read gate", so an operator's existing search still finds every skip; the reason tells them apart.
 
-- **D8 — The isolation republish drops overlapped topics.** Before a worker spawns, the parent reads the
-  bus's `deletion_mark()` (its current head: in-process the seq counter, on PostgreSQL the highest seq
-  fanned out locally, floored at the listener's start head). At republish, a captured event, lifecycle or
-  verb, whose topic `deleted_since(mark)` is dropped, with one `warn` line giving the count. A topic is
-  deleted since the mark when its `deleted_at` is past the mark or, failing closed, when its history may
-  have been lost after the mark (its ring floor, or for an absent topic the bus's drop watermark, is past
-  the mark). On PostgreSQL the parent also asks the database (`EventTransport::deleted_since(topics,
-  mark)`, one batched query per invocation that captured events): a committed onDelete after the mark, a
-  prune mark after it, or `marks_floor` past it (everything, fail closed). The drop is conservative: an
-  event the worker published after another principal's mid-run delete is dropped too. A worker's own delete
-  does not count against it: an object the verb deleted and re-created keeps its `onCreate`
+- **D8 — The isolation republish drops overlapped topics.** Before a worker spawns, the parent reads the bus's
+  `deletion_mark()` (its current head: in-process the seq counter, on PostgreSQL the highest seq fanned out locally,
+  floored at the listener's start head). At republish, a captured event, lifecycle or verb, whose topic
+  `deleted_since(mark)` is dropped, with one `warn` line giving the count. A topic is deleted since the mark when its
+  `deleted_at` is past the mark or, failing closed, when its history may have been lost after the mark (its ring floor,
+  or for an absent topic the bus's drop watermark, is past the mark). On PostgreSQL the parent also asks the database
+  (`EventTransport::deleted_since(topics, mark)`, one batched query per invocation that captured events): a committed
+  onDelete after the mark, a prune mark after it, or `marks_floor` past it (everything, fail closed). The drop is
+  conservative: an event the worker published after a delete that another call made mid-run is dropped too, whoever made
+  it. The run's own delete does not count against it: an object the verb deleted and re-created keeps its `onCreate`
   ([ADR-0208](0208-verb-side-object-delete.md)). Hooks the worker fired are unaffected; they ran inside the worker. On
-  PostgreSQL
-  the append itself is the deciding check: one transaction takes the event log's ledger lock, repeats the
-  `deleted_since` read against committed state and only then appends, so a delete that commits in the window
-  after the batched query cannot land an earlier incarnation's event behind its boundary.
+  PostgreSQL the append itself is the deciding check: one transaction takes the event log's ledger lock, repeats the
+  `deleted_since` read against committed state and only then appends, so a delete that commits in the window after the
+  batched query cannot land an earlier incarnation's event behind its boundary.
 
 - **D9 — No standard change.** The Events draft says a `gap` "MAY carry a `missed` member giving the number
   of events the subscriber did not receive"; excluding events the subscriber was never to receive stays
@@ -225,12 +220,10 @@ exact, so the in-process executor delivers a post-delete event that process isol
 - **On Fs a failed boundary write does not let the onDelete go live** (persist first, fan out on success), so no
   subscriber sees an onDelete for an object the refused delete kept.
 - **On Fs, publishing inside the write lock moves the durable log's whole-log rewrite under the stripe lock.** With `RESTACT_DURABLE_EVENTS`, each write event's persist rewrites the log (up to `RESTACT_EVENT_RING_MAX_BYTES`) while the object's stripe lock is held, so same-object writers queue behind it. The same cost as the PostgreSQL note below.
-- **The kill switch now writes.** With `RESTACT_DISABLE_EVENTS` set and history persisted, each delete
-  writes one boundary event. `docs/configuration.md` changes from "publishes nothing".
-- **On PostgreSQL every write holds its per-object advisory lock across the `event_log` append.** Writes
-  already waited for the append after the lock; same-object writers now queue behind it. ADR-0143 accepted
-  the same cost for deletes.
-- **Process isolation drops a worker's events on a topic another principal deleted mid-run** (D8). Events are
+- **The kill switch writes.** With `RESTACT_DISABLE_EVENTS` set and history persisted, each delete writes one boundary event.
+- **On PostgreSQL every write holds its per-object advisory lock across the `event_log` append.** Same-object writers
+  queue behind it. ADR-0143 accepted the same cost for deletes.
+- **Process isolation drops a worker's events on a topic that another call deleted mid-run** (D8). Events are
   best-effort (ADR-0050); the hooks the worker fired are unaffected.
 - **Costs.** Each delivered event per stream or subscription costs one rings-mutex lookup; each PostgreSQL
   cursored subscribe one indexed subquery plus a `max(seq)` on the primary key; each isolated invocation

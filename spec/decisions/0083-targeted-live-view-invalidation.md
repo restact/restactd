@@ -26,12 +26,9 @@ gaps prevent it over the existing SSE bus ([ADR-0039](0039-lifecycle-hooks-and-e
    relation column reads a second table. Even with a target it cannot map "X changed" to "these
    blocks are stale".
 
-Spec versus host behavior diverge here. The draft makes auto-publish a **MAY**, scoped to data-plane
-mutation, and fixes only the three event *names* (`onCreate`, `onChange`, `onDelete`) — **no payload
-shape is specified**. The `{event, object, subject}` payload is real host behavior that no client
-may rely on until it is normative. The fix is not a new event vocabulary: it is making the
+The fix is not a new event vocabulary: it is making the
 already-targeted lifecycle events reachable from the one subscription a page holds, plus telling
-the client what each view read. The normative wire contract now lives in the Events draft (§"The read set
+the client what each view read. The normative wire contract lives in the Events draft (§"The read set
 of an invocation" and §Delivering events to clients (SSE)); this record keeps the decisions and the why.
 
 ## Decision

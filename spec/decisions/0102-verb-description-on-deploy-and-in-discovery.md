@@ -36,7 +36,7 @@ summary: >-
 
 When not declared, the key is **absent**, never `""` and never `null`.
 
-**Why it is not redacted.** The redacted form exists to hide data-property `default`/`acl`. A description is the deployer's public documentation of a route that discovery already discloses.
+**Why it is not redacted.** The redacted form exists to hide data-property `default`/`acl`. A description is the deployer's documentation of a route, shown to every caller who may see the verb ([ADR-0139](0139-policy-filtered-verb-listing.md)).
 
 ### D3 — Lifecycle
 
@@ -88,7 +88,7 @@ provides them, size-bounded, under the `verb-schemas` feature.
   - `produces`, validated only as an HTTP header value, which `describe()` prints as "Produces: …".
 
   A description widens that channel from header-grade ASCII to 1 KiB of UTF-8 prose, and puts it in the first position of the tool description, the most persuasive one.
-- **Cross-deployer reach.** Discovery lists every verb on the host, and the bridge turns every discovered verb into a tool with no route filter. So a principal who can deploy any verb can put 1 KiB of prose into the tool palette of another principal's agent. D5's SHOULD places the defense on the client, which is ADR-0093's posture: prompt-injection defense is the client's obligation. A bridge-side route scope, exposing only routes under configured prefixes, would close the cross-deployer half and is not provided.
+- **Cross-deployer reach.** Discovery lists a verb to every caller its policy admits, and the bridge turns every listed verb into a tool with no route filter. So a principal who can deploy a verb and open it to everyone can put 1 KiB of prose into the tool palette of another principal's agent. D5's SHOULD places the defense on the client, which is ADR-0093's posture: prompt-injection defense is the client's obligation. A bridge-side route scope, exposing only routes under configured prefixes, would close the cross-deployer half and is not provided.
 - **Public by construction.** The description is disclosed wherever discovery is, and the draft says so, so a deployer has no expectation of privacy.
 - **Bounded cost.** Each verb adds at most 1 KiB to discovery, `/openapi.json` and `list_verbs`.
 

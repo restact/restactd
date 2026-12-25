@@ -37,9 +37,9 @@ operation that never settled.
   store and both executor backends answer alike. Because the body check is the JSON parser's, it
   also refuses what is beyond store parity: a secrets-mount `value` and a `$policy` matcher holding
   U+0000 are `400`.
-- **D3 — URL paths.** A path containing `%00` is `400` on all methods, reads and deletes included
- , before authentication. Only the path is checked, never the query string: verb input
-  travels in `?input=` and is not covered.
+- **D3 — URL paths.** A path containing `%00` is `400` on all methods, reads and deletes included, before
+  authentication. Only the path is checked, never the query string: verb input travels in `?input=` and is
+  not covered.
 - **D4 — Not refused.** Verb input and output, blob bytes, script source, async and idempotency
   results (bytea), and event `data` (stored as JSON text with the escape intact, so no
   `wit/` change).

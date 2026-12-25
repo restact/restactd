@@ -279,7 +279,7 @@ headers and a body, so its result is not the body alone.
 - `null` declares none: it is not carried over.
 - For a host without the token, the call is refused and nothing is sent.
 
-**The `invoke_verb` tools are unchanged.** Both keep `input: {"type":"object"}`. The host facet's
+**The `call_function` and `call_action` tools** keep `input: {"type":"object"}`. The host facet's
 `list_verbs` carries the members without any code change.
 
 ### D9 — Gating, off-switch, absent host
@@ -319,7 +319,7 @@ headers and a body, so its result is not the body alone.
   with the ref count.
 - **`RESTACT_MCP_OPENAPI` beating the descriptor.** A static file cannot know a later verb.
 - **Wrapping a non-object output.** That changes the result shape clients already read.
-- **Loosening `invoke_verb`'s `input` to any JSON.** It risks clients whose schema subset requires a
+- **Loosening those tools' `input` to any JSON.** It risks clients whose schema subset requires a
   `type`.
 
 ## Consequences

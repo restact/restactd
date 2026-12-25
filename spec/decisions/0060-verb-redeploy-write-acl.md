@@ -62,7 +62,9 @@ When the caller satisfies `write` but is **not** the owner:
 
 - The existing policy (`read`, `execute`, `write`) and the owner are **preserved verbatim**: a
   redeploy grant is a code grant, never an ownership transfer or a policy reset. Code-contract
-  fields (kind, limits, `calls`, capability grants, `produces`, `lang`) come from the new upload.
+  fields (kind, limits, `calls`, `produces`, `lang`) come from the new upload, and so does each capability grant
+  whose flag the upload states; an omitted flag keeps the stored grant
+  ([ADR-0205](0205-event-llm-webhook-need-an-explicit-allow.md)).
   The grantee's code does not run under lent authority until the owner writes the code
   ([ADR-0196](0196-lent-authority-runs-only-owner-written-code.md)).
   A non-owner replacement may also set `description` (ADR-0102), and the owner-only set includes

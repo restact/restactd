@@ -271,16 +271,15 @@ Consumer ADR-0052.
   that a deploy whose query passes 64 KiB is refused, that a proxy in front may refuse earlier, and
   that large function input goes in the body.
 - **`restact` CLI and the `restact mcp` bridge.** No change in what they send; they already send
-  function input in the body. Their shared HTTP client now keeps idle pooled connections 50 s (the
-  library default was 90 s), below the host's 75 s idle close and an AWS ALB's 60 s, so a reused
-  connection is never one the other side is closing. A reset at connect surfaces as a transport
-  error, as a refused connection does today. A bare `414` and a bare `431` each get a one-line
-  explanation that is true whichever hop answered, since the client cannot tell restactd's bare
-  status from a proxy's: the request target (on a deploy, the query with the schemas, description
-  and `calls`) or the request line and headers are longer than the server or a proxy in front of
-  it accepts, with restactd's figures (64 KiB; 128 KiB and 100 header fields) as one data point.
-  A pre-check that refuses an oversized deploy before sending is restactd#1409's, not this
-  decision's; the two stay distinct messages.
+  function input in the body. Their shared HTTP client keeps idle pooled connections 50 s (the library
+  default is 90 s), below the host's 75 s idle close and an AWS ALB's 60 s, so a reused connection is
+  never one the other side is closing. A reset at connect surfaces as a transport error, as a refused
+  connection does today. A bare `414` and a bare `431` each get a one-line explanation that is true
+  whichever hop answered, since the client cannot tell restactd's bare status from a proxy's: the
+  request target (on a deploy, the query with the schemas, description and `calls`) or the request line
+  and headers are longer than the server or a proxy in front of it accepts, with restactd's figures (64
+  KiB; 128 KiB and 100 header fields) as one data point. A pre-check that refuses an oversized deploy
+  before sending is restactd#1409's, not this decision's; the two stay distinct messages.
 - **`/mcp` facet.** Stateless JSON requests on counted connections; no long-lived stream.
 - **`plugins/` skills.** Configuration and error cheat-sheet rows only; no script changes.
 - **Embedders.** `restactd::run` serves through the same loops, with the same variables and defaults.

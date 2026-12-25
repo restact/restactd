@@ -9,8 +9,7 @@ summary: >-
 ---
 # ADR-0144 - Per-principal in-flight wasm cap (restactd#1026)
 
-Accepted 2026-11-04 by Chris Byrd. Amends ADR-0123 (validation now takes a slot). No feature token.
-**No `wit/` change.**
+Accepted 2026-11-04 by Chris Byrd. Amends ADR-0123 (validation takes a slot). No feature token. **No `wit/` change.**
 
 ## Context
 

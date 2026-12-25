@@ -20,8 +20,7 @@ no file or socket access either way, so no client, verb or plugin sees a differe
 Under `RESTACT_ISOLATION=process` each request runs in a worker, a re-execution of the server binary that runs the verb tree
 (ADR-0019). The threat model is an untrusted upload: a verb, a script or a crafted input to a runner that finds a Wasmtime,
 Cranelift or runner escape and runs native code as the worker. ADR-0119 bounded what such a worker can plant in the compile cache,
-and ADR-0161 conceded that it opens the store and commits its own writes. Until this ADR a worker had everything else the
-server's user had:
+and ADR-0161 conceded that it opens the store and commits its own writes. An unconfined worker has everything else the server's user has:
 
 - the parent's `/proc/<ppid>/environ` and its secrets (the HS256 key, a database URL, OTEL headers, any cloud credential),
   and its siblings' environment and descriptors;
@@ -163,8 +162,8 @@ which also closes the start-up window ADR-0178 D2 leaves open.
   compromised server with `CAP_SETUID` could become root. It would also need group modes on the data directory and a redesign of
   the owner checks in the store and the cache. It adds only kernels without Landlock and macOS over this decision. Not planned.
 - **seccomp alone.** A syscall denylist cuts the kernel surface but cannot say which files or ports a worker may use, and it does
-  not stop the `/proc` routes. It is the socket filter here, beside Landlock, which also refuses exec, new processes and ptrace now that workers spawn no
-  compile child. A wider denylist (the mount family) is not part of this decision.
+  not stop the `/proc` routes. It is the socket filter here, beside Landlock, which also refuses exec, new processes and ptrace since
+  workers spawn no compile child. A wider denylist (the mount family) is not part of this decision.
 - **Only the non-dumpable parent (ADR-0178).** It breaks operator tooling and covers about two of the routes above. It stays as the
   second layer.
 - **A default of `best-effort`.** An operator who set isolation for its boundary would run unconfined on a kernel without

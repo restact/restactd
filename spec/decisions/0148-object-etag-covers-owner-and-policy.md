@@ -21,7 +21,7 @@ restactd#252. **Feature token:** none (D8). **No
   is the readable view plus one bit (D9).
 - [ADR-0061](0061-atomic-conditional-writes-and-cas.md), the ETag rule: the tag covers the representation plus
   `$owner` and `$policy`, and a binary
-  value's tag is no longer its content hash.
+  value's tag is not its content hash.
 - [ADR-0053](0053-data-plane-enablers-query-negotiation-binary.md) §3: a binary value is served
   with an opaque tag, not a content-hash tag.
 - [ADR-0071](0071-verb-object-query.md) A4: the store's page-token key also seeds the object-tag
@@ -97,15 +97,14 @@ Four facts shape the design:
   most a spurious `412`; different stored values never share a tag. An identical rewrite leaves the
   tag unchanged.
 - **D5 — Binary values are covered.** A `$policy` write on a binary object (avatars, attachments)
-  races the same way. The binary basis is D1's, so the binary tag is no longer the content hash.
-  It also covers `$blob-type`, so the same bytes stored under another content type get another tag
-  (RFC 9110 §8.8.1 names a Content-Type change as a reason for a strong validator to change, since
-  caches holding the old type should be invalidated); that member costs nothing. Because the basis also holds the
-  readable members, a
-  member write on a binary object changes its tag too, closing a lost update that a content-hash
-  tag would have (and that a budget `state` holding `$blob` would otherwise hit). No in-repo client derives a tag from
-  bytes. A secrets-mount slot keeps the JSON basis and
-  keeps refusing `If-Match` (ADR-0061).
+  races the same way. The binary basis is D1's, so the binary tag is not the content hash. It also
+  covers `$blob-type`, so the same bytes stored under another content type get another tag (RFC 9110
+  §8.8.1 names a Content-Type change as a reason for a strong validator to change, since caches
+  holding the old type should be invalidated); that member costs nothing. Because the basis also
+  holds the readable members, a member write on a binary object changes its tag too, closing a lost
+  update that a content-hash tag would have (and that a budget `state` holding `$blob` would
+  otherwise hit). No in-repo client derives a tag from bytes. A secrets-mount slot keeps the JSON
+  basis and keeps refusing `If-Match` (ADR-0061).
 - **D6 — One computation, one snapshot.** `ExecCtx` computes every object tag. `current_etag(path,
   principal, stored)` stays the single entry point (`None` when nothing is stored or the caller may
   not read; the binary basis when `$blob` is stored off the secrets mount; else the readable map).

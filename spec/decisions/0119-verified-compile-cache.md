@@ -166,7 +166,7 @@ is in this crate:
 - No new crate. The `close_fds` crate was rejected: it carries about 50 `unsafe` uses, has had no release since 2021-06-05,
   and would add a dependency to audit that is larger than the few lines it replaces. `libc` is the one new normal
   dependency of `restact-cwasm`.
-- The crate now holds two `#[allow(unsafe_code)]` sites, each with a `SAFETY:` comment: `Component::deserialize` in
+- The crate holds two `#[allow(unsafe_code)]` sites, each with a `SAFETY:` comment: `Component::deserialize` in
   `lib.rs` and one `sys` function in `inherited_fds.rs`. The `close_range` syscall and `fcntl(F_GETFD/F_SETFD)` are
   integer-only, so they share that one site.
 - `scripts/check-unsafe.sh` counts exactly two allows and two `unsafe` tokens in the crate's source (everything but its

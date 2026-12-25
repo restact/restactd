@@ -7,9 +7,9 @@ summary: >-
 ---
 # ADR-0030 — Server-configurable object-binding modes
 
-Amended by [ADR-0189](0189-remove-auto-create-binding.md): the modes are `implicit` and `strict`, and "coupled" means `strict`.
+See also [ADR-0189](0189-remove-auto-create-binding.md): the modes are `implicit` and `strict`, and "coupled" means `strict`.
 
-Amended by [ADR-0217](0217-an-object-delete-does-not-remove-an-elevated-verb.md): the `DELETE` cascade is refused `409` `object-binding` while it would remove a verb that runs as its owner or has the invoker grant, and it needs the authority of a direct verb delete.
+See also [ADR-0217](0217-an-object-delete-does-not-remove-an-elevated-verb.md): the `DELETE` cascade is refused `409` `object-binding` while it would remove a verb that runs as its owner or has the invoker grant, and it needs the authority of a direct verb delete.
 
 ## Context
 
@@ -75,8 +75,8 @@ Design points:
   cascade** below makes any divergence unable to escalate.
 - **A caller who may not read the object.** The `403` is given only to a caller who may read the object.
   A caller who may not is answered as for an absent object: `409` `object-binding`
-  ([ADR-0023](0023-object-data-capability.md), A6; restact#583). Existence is still tested against the
-  registry.
+  ([ADR-0023](0023-object-data-capability.md), A6; restact#583). Existence is decided by the object's own
+  record (`object_owner`).
 - **Wildcards / the concrete ancestor.** The gate tests the **deepest concrete (literal) ancestor**
   of the binding path (`registry::concrete_ancestor`), stopping at the first `{id}`: `zzz:yyy`→`zzz`,
   `counters/{id}:inc`→`counters`, `a/{x}/b/{y}:v`→`a`. Two no-concrete-ancestor cases are distinct
@@ -85,7 +85,8 @@ Design points:
   coupled mode it is **refused** (`409`) — otherwise it would resolve and execute on other principals'
   objects. The gate checks object-path emptiness first; `None` from `concrete_ancestor` on a
   non-empty path means a leading wildcard → refuse.
-- **Re-deploys are not re-gated.** The object already exists from the first deploy.
+- **Re-deploys are gated like first deploys.** Every upload asks the gate again: a caller who no longer owns
+  the object, or may no longer write it, is refused, and an object deleted since makes it `409`.
 - **Invocation is never gated.** The mode governs *deploy* and *delete* only. A deployed entity verb
   is still invoked on instances that don't yet hold data (`POST /v1/counters/5:increment`); the
   verb's writes bring the instance into existence.

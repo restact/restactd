@@ -3,8 +3,9 @@ status: accepted
 amends: [62]
 summary: >-
   With policy inheritance on, any write of $policy on an object whose currently stored $policy
-  carries inherit:true (a governing anchor) is a manage act requiring its owner, or the owner of
-  a marked anchor above it (ADR-0200), not mere membership in its write list. The gate keys on the current record, not the incoming one.
+  carries inherit:true (a governing anchor) is a manage act requiring its owner, or, when a
+  marked anchor sits above it, the nearest such anchor's owner alone (ADR-0200), not mere membership in its write
+  list. The gate keys on the current record, not the incoming one.
 ---
 # ADR-0064 — Manage-gated anchor `$policy` rewrite: closing the anchor-seizure hole
 
@@ -41,8 +42,9 @@ governance authority") from governed *descendants* to the anchor record **itself
 object's own CURRENTLY STORED `$policy` carries `inherit:true` (`object_policy_marked_inherit`),
 any `PUT` that writes `$policy` on that SAME object (rewrite, re-mark, un-mark, or `{}` clear) is a
 **manage** act (the `Action::Manage`/`Subject::Owner` spirit of ADR-0060/ADR-0062) requiring the
-caller to match the object's own `$owner`, or, when a marked anchor sits above it, that anchor's
-owner ([ADR-0200](0200-nested-anchor-policy-managed-by-anchor-above.md)).
+caller to match the object's own `$owner`. When a marked anchor sits above it, the caller must match that
+anchor's owner instead, and the object's own owner is not asked
+([ADR-0200](0200-nested-anchor-policy-managed-by-anchor-above.md)).
 
 - **The anchor rules are gated on the feature flag.** With the flag off `inherit` is not a live
   concept, and the object's own owner sets `$policy` (ADR-0111).

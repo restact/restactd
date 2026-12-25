@@ -9,9 +9,9 @@ summary: >-
 ---
 # ADR-0025 — Python scripting tier: a second embed-and-interpret runner (monty)
 
-Amended by [ADR-0161](0161-http-shaped-verbs-in-the-reference-host.md): the runner frame gains mode `0x03`, which runs an HTTP verb's `handle` and applies its return as the response.
+See also [ADR-0161](0161-http-shaped-verbs-in-the-reference-host.md): the runner frame gains mode `0x03`, which runs an HTTP verb's `handle` and applies its return as the response.
 
-Amended by [ADR-0193](0193-startup-seeding.md) (D1): the example Python verbs are seed content from `examples/playground/examples/` ([ADR-0194](0194-no-builtin-site.md)), applied through `RESTACT_SEED_DIRS`; the host builds none of them.
+See also [ADR-0193](0193-startup-seeding.md) (D1): the example Python verbs are seed content from `examples/playground/examples/` ([ADR-0194](0194-no-builtin-site.md)), applied through `RESTACT_SEED_DIRS`; the host builds none of them.
 
 
 ## Context
@@ -155,7 +155,8 @@ accepted, with the mitigations in that sub-decision.
   `examples/py-runner/target/wasm32-wasip2/release/py_runner.wasm`) and optional **`RESTACT_PY_RUNNER_SHA`**
   (sha256 pin; mismatch → refuse to register, Python tier stays off), mirroring the JS runner's
   configuration. Absent runner → the host starts **without** the Python tier (discovery omits it;
-  `text/x-python` uploads return `415`), exactly as for JS.
+  `text/x-python` uploads return `415`), exactly as for JS. A host that pins `RESTACT_PY_RUNNER_SHA` must re-pin
+  when the runner changes; the build script prints the new hash.
 - Host: a `bootstrap_py_runner`, one `register_script_runtime("text/x-python", …)` call, and the
   hard-coded `"text/javascript"` strings lifted to per-language constants. No change to `deploy_source`,
   framing, the data/compose plumbing, or the wasmtime linker.

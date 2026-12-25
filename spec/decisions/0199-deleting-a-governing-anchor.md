@@ -69,12 +69,11 @@ On a host with `RESTACT_POLICY_INHERITANCE` on, for an object whose stored `$pol
 
 ## Effect on ADR-0158 D4
 
-A deleted marked anchor does not hand a stored descendant to the default policy, since the delete is refused
-while one exists. The tombstone stays. It covers what D2 cannot see: events published on a path below the anchor
-that held no stored object at the deletion, and an object created or re-created there afterwards, which then
-resolves to the default while the log still holds what was published under the anchor. ADR-0158's sentence that
-moving a floor "takes owner authority over its `$policy`, or delete authority over a marked anchor" now reads
-"owner authority over its `$policy`": D1 makes the two the same.
+A deleted marked anchor does not hand a stored descendant to the default policy, since the delete is refused while
+one exists. The tombstone stays. It covers what D2 cannot see: events published on a path below the anchor that held
+no stored object at the deletion, and an object created or re-created there afterwards, which then resolves to the
+default while the log still holds what was published under the anchor. Moving a floor takes owner authority over its
+`$policy` (ADR-0158); D1 makes delete authority over a marked anchor the same.
 
 ## Effect on ADR-0201 D1
 
@@ -87,8 +86,8 @@ facet: `delete: true` can still meet it.
 
 ## Consequences
 
-- A client that deletes a workspace root by deleting the anchor first now gets `409`. It deletes bottom-up, or
-  un-marks the anchor first.
+- A client that deletes a workspace root by deleting the anchor first gets `409`. It deletes bottom-up, or un-marks the
+  anchor first.
 - An anchor with more than 10,000 stored descendants, none governed, cannot be deleted while marked. Its owner
   un-marks it and deletes it.
 - A creation below the anchor and the delete of the anchor run one after the other, and the walk sees every object

@@ -5,9 +5,9 @@ summary: >-
 ---
 # ADR-0053 — Data-plane enablers: ordered query primitive, representation negotiation, binary object values, striped per-key locks
 
-Amended by [ADR-0151](0151-blob-reference-counting-and-reclamation.md): binary values are now reference counted and deleted when nothing references them, so the blob store is no longer write-once.
-Amended by [ADR-0157](0157-binary-writes-fire-hooks-and-events.md): a binary write fires onCreate or onChange and publishes the lifecycle event.
-Amended by [ADR-0160](0160-verb-tier-binary-write.md): a compiled verb writes a binary value with set-bytes and set-bytes-at (feature object-binary-write), the verb-tier write this ADR left out of scope.
+See also [ADR-0151](0151-blob-reference-counting-and-reclamation.md): binary values are reference counted and deleted when nothing references them, so the blob store is not write-once.
+See also [ADR-0157](0157-binary-writes-fire-hooks-and-events.md): a binary write fires onCreate or onChange and publishes the lifecycle event.
+See also [ADR-0160](0160-verb-tier-binary-write.md): a compiled verb writes a binary value with set-bytes and set-bytes-at (feature object-binary-write), the verb-tier write this ADR left out of scope.
 
 ## Context
 
@@ -98,4 +98,5 @@ without a new storage subsystem and without touching the frozen WIT.
 - Behavior is identical on `MemStore`/`FsStore`/`PgStore` and under `RESTACT_ISOLATION=process` (the data plane runs in the parent, so isolation delegates to the in-process executor). The request context does not cross to an isolation worker, so `Accept` negotiation by a native verb is in-process.
 - New env: `RESTACT_MAX_BLOB_BYTES` (blob cap). New discovery features: `binary-values` and `object-binary`; both are in the x-restact `featureToken` enum.
 - The per-key lock structure is the fixed striped array, never cleared ([ADR-0047](0047-admin-clean-reset.md) relies on this).
-- Coverage: `scripts/binary-test.sh` and `scripts/native-test.sh` (both backends), plus unit tests for `Store::query` across backends, the striped-lock deadlock safety and `query_objects` ACL scoping.- **Out of scope:** `order_by` and richer filters on the `GET /v1` HTTP surface (#226), a request-context WIT capability for uploaded accessors (#231), and streaming large media.
+- Coverage: `scripts/binary-test.sh` and `scripts/native-test.sh` (both backends), plus unit tests for `Store::query` across backends, the striped-lock deadlock safety and `query_objects` ACL scoping.
+- **Out of scope:** `order_by` and richer filters on the `GET /v1` HTTP surface (#226), a request-context WIT capability for uploaded accessors (#231), and streaming large media.

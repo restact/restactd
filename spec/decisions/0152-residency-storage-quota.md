@@ -219,10 +219,10 @@ The check only refuses, so the capability never exceeds the caller's authority.
 
 ## Consequences
 
-- Overwrites and deletes free storage quota; restarts and extra nodes no longer reset or multiply
-  it; binary writes under process isolation work with a cap set.
+- Overwrites and deletes free storage quota; restarts and extra nodes do not reset or multiply it; binary
+  writes under process isolation work with a cap set.
 - A writer can be refused because the object's owner is full.
-- A malformed `RESTACT_QUOTA_STORAGE_BYTES` now refuses boot.
+- A malformed `RESTACT_QUOTA_STORAGE_BYTES` refuses boot.
 - A binary write that changes an owner's bytes leaves the PostgreSQL fast path and locks that
   owner's counts row (a hot row for a busy owner); on the filesystem it rewrites the counts file.
 - `Store` gains `storage_cap` and `owner_stored_bytes`, no defaults; the executor's storage-meter
@@ -232,14 +232,12 @@ The check only refuses, so the capability never exceeds the caller's authority.
 ## Channel reach
 
 - **HTTP API.** A binary `PUT`, and an action whose verb calls `set-bytes` or `set-bytes-at`, can
-  answer `429 quota` by the owner's holdings; an overwrite no longer trips it; binary writes under
-  process isolation no longer answer `503`. No route, header, status, code or discovery member
-  changes.
+  answer `429 quota` by the owner's holdings; an overwrite does not trip it; binary writes under process
+  isolation work. No route, header, status, code or discovery member changes.
 - **`restact mcp` bridge.** No change: it forwards problem responses as tool errors. The host's
   `/mcp` facet runs through the same executor.
-- **`plugins/`.** The config cheat-sheet's storage row (no longer per node), the `429` row of
-  `error-codes.md`, and the quota note in `objects.md`; then `make plugins-sync` and
-  `make plugins-check`.
+- **`plugins/`.** The config cheat-sheet's storage row, the `429` row of `error-codes.md`, and the quota
+  note in `objects.md`; then `make plugins-sync` and `make plugins-check`.
 - **Downstream.** Embedder docs that describe the variable as a meter need a wording update.
 
 ## Residual risk

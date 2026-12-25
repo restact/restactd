@@ -92,7 +92,7 @@ and presentation (a new view, or a new field in a view) purely by `POST /v1/modu
 
 ### Representation negotiation
 
-`Accept`-based negotiation of the response `Content-Type` is today exposed only to **native** verbs
+`Accept`-based negotiation of the response `Content-Type` is exposed only to **native** verbs
 ([ADR-0053](0053-data-plane-enablers-query-negotiation-binary.md), `host/src/request.rs`); an uploaded
 verb is locked to its deploy-time `produces`. A presentation verb therefore commits to
 `application/vnd.restact.ui+json` at deploy. Serving both a UI document and, say, `text/html` from one

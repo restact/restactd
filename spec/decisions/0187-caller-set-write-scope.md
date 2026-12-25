@@ -50,9 +50,9 @@ on the MCP facet or the bridge holds a full bearer and reads verb descriptions o
 
 **Why a scope has not been built before.** ADR-0092 first gated sub-tokens at the top-level handler. That leaked
 through every path the handler does not see: guest bindings, composed frames, `runs_as=owner` frames. It was
-fixed by taking verbs away from sub-tokens. `sub_scope` is not read anywhere in `wasm_exec.rs` today. ADR-0109 D4
-recorded the second lesson: a bound stored on `Principal` is dropped silently when a switch or a hook builds a
-fresh principal, so the delegation record rides on the frame instead.
+fixed by taking verbs away from sub-tokens. The guest bindings and composed frames in `wasm_exec.rs` do not read
+`sub_scope`. ADR-0109 D4 recorded the second lesson: a bound stored on `Principal` is dropped silently when a switch or
+a hook builds a fresh principal, so the delegation record rides on the frame instead.
 
 ## Decisions
 

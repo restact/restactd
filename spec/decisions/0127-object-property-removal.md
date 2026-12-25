@@ -79,11 +79,12 @@ A call runs these steps in order. Steps 1, 2, 3, 5 and 6 are the checks `set` an
    ([ADR-0087](0087-secrets-backend-and-mediated-mount.md) R1). Verbs stay policy-blind
    ([ADR-0062](0062-prefix-inherited-object-policy.md) R2), so no verb removes `$policy`.
    A foreign `remove-at` also refuses a `shared`-scoped property, as a foreign `set-at` does.
-   The credential's own bounds ([ADR-0092](0092-path-scoped-sub-tokens.md),
-   [ADR-0109](0109-delegated-tokens.md)) are checked here too, with that bound's own refusal. It is
-   decided from the call and the credential alone, so it is the same whether or not an object is
-   stored at the path. No bounded credential can invoke a verb today, so the host has no verb-tier
-   bounds check yet; this fixes where one goes.
+   No credential bound needs a check here. A path-scoped sub-token invokes no verb
+   ([ADR-0092](0092-path-scoped-sub-tokens.md) D4), and a read-only delegation grant admits only
+   functions, which step 2 refuses ([ADR-0109](0109-delegated-tokens.md) D5); both are refused at the
+   edge. A delegated token with a write grant removes what its subject may. The call's
+   `Restact-Write-Scope` ([ADR-0187](0187-caller-set-write-scope.md)) is checked here, from the target's
+   path alone, so its refusal is the same whether or not an object is stored at the path.
 4. For an instance-scoped or undeclared name, an object is stored at the target in the invocation's
    view (committed state plus this invocation's buffered writes), else `not-found`. The target is the
    instance: `this` for `remove`, `path` for `remove-at`, never the definition object. A bound
@@ -106,10 +107,10 @@ A call runs these steps in order. Steps 1, 2, 3, 5 and 6 are the checks `set` an
    `object-too-large` here, after every check above, and records nothing.
 
 Authority is decided before `final` and before the property's presence, so neither answer depends
-on what is stored for a caller who lacks authority. The credential's bounds are decided before
-existence, like every refusal that does not depend on stored state
-([ADR-0023](0023-object-data-capability.md) A4, ADR-0109 D5, and the draft's non-reader rule), so a
-bounded caller cannot use a removal to learn whether an object outside its bounds exists.
+on what is stored for a caller who lacks authority. The write scope is decided before existence, like
+every refusal that does not depend on stored state ([ADR-0023](0023-object-data-capability.md) A4 and
+the draft's non-reader rule), so a scoped call cannot use a removal to learn whether an object outside
+its scope exists.
 
 The WIT doc comments land without the "ADR-0127, " prefix shown above, since `wit/` carries no
 ADR ids.

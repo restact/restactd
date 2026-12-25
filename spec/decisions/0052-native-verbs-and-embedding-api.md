@@ -6,10 +6,10 @@ summary: >-
 ---
 # ADR-0052 — Native (host-implemented) verbs + the host embedding API (the extension SDK)
 
-Amended by [ADR-0221](0221-site-checks.md): `HostBuilder` also registers site checks and preparations, and while any is registered a native verb
+See also [ADR-0221](0221-site-checks.md): `HostBuilder` also registers site checks and preparations, and while any is registered a native verb
 cannot raise `result-refused` on its own word.
 
-Amended by [ADR-0196](0196-lent-authority-runs-only-owner-written-code.md): a native verb is exempt from the lent-authority writer check; an upload that shadows one is not.
+See also [ADR-0196](0196-lent-authority-runs-only-owner-written-code.md): a native verb is exempt from the lent-authority writer check; an upload that shadows one is not.
 
 
 ## Context
@@ -64,8 +64,8 @@ execute-check / run-as-caller / quota / budget envelope, burning no fuel.
 It participates in *everything* a verb does, through the **same** machinery:
 
 - **Resolution** — registered in `registry.rs` at a `(path-pattern, verb)` key with a `Binding`
-  (Entity `{id}` / Collection / Unbound), resolved by the same ancestor walk, with precedence key
-  `(leftmost-literal order, is_uploaded)`; carries a `Policy`
+  (Entity `{id}` / Collection / Unbound), resolved by the same ancestor walk in leftmost-literal
+  order, with the native first at one exact pattern (sub-decision 2); carries a `Policy`
   (execute/read/write), an `$owner` (the platform), `produces`/consumes, and declared properties.
 - **Invocation** — `invoke_core` branches on the implementation: native → call the host fn; else the
   wasm/source path. The **execute-policy check, run-as-caller principal, quota debit, and shared

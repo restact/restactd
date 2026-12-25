@@ -298,7 +298,7 @@ subject) is one outcome with one message, so the response says nothing about whi
   comes first: without the `object` grant the page is empty whatever cursor is passed.
 - **Native verbs:** `NativeCtx::query` returns the refusal as `InvocationError { code:
   "invalid-input" }`.
-- Order in the core: the reserved-column check (an empty page, as today), then the effective
+- Order in the core: the reserved-column check (an empty page), then the effective
   ordering, then opening the token, then the scan.
 - A sealing failure (the random source failed) is a host error, `500` on either plane, never a raw
   position.

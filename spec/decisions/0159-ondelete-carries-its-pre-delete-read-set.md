@@ -13,7 +13,7 @@ Proposed 2026-11-10; accepted 2026-11-10 by Chris Byrd. Driven by restactd#219.
 Resolves ADR-0110 residual 1 and removes the exact-topic carve-out in its residual 3. Amends:
 
 - ADR-0050: `event_log` gains a column and `restact_event_append` a parameter (migration 0016);
-- ADR-0083: what an `onDelete` carries for the subtree read gate, and the ring no longer keeps it;
+- ADR-0083: what an `onDelete` carries for the subtree read gate, and the ring does not keep it;
 - ADR-0110: `onDelete` deliveries work on PostgreSQL, and alternative M's premise is restated (D6);
 - ADR-0120: D8's `onDelete` hook gate admits the registrant against the carried set, not a live walk of the anchors after unlock (D4).
 
@@ -148,11 +148,11 @@ Subtree SSE, verb subscriptions, the exact-topic stream and the `onDelete` hook 
 ### D6. A skip still takes the subscription claim
 
 With the set carried, every node reaches the same `onDelete` verdict from the same set and the same
-subject-only registrant. The claim no longer guards finality for these skips; it keeps the skip logged
-once cluster-wide and the cursor monotonic. A skip happens only for a registrant who could
-not read the object, and its claim rides the event's batched claim statement (restact#691). ADR-0110
-alternative M's premise reads "every node reaches the same verdict from the same shared state and the
-same carried read set".
+subject-only registrant. The claim does not guard finality for these skips; it keeps the skip logged once
+cluster-wide and the cursor monotonic. A skip happens only for a registrant who could not read the
+object, and its claim rides the event's batched claim statement (restact#691). ADR-0110 alternative M's
+premise reads "every node reaches the same verdict from the same shared state and the same carried read
+set".
 
 ### D7. Optional-feature contract
 
@@ -268,8 +268,6 @@ the same deliveries. The bridge needs no edit.
    catches a new matcher kind; the table test catches a changed one only if it covers the case.
 
 ## Questions
-
-Chris Byrd decided Q1-Q6 on 2026-11-10 (Q4 after the others).
 
 - **Q1 (spec).** The Events draft says a topic's own `onDelete` on an exact-topic stream is decided on
   pre-delete authorization like every other `onDelete` delivery. Decided: restact/restact#112 carries it.

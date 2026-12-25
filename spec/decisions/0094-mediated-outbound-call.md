@@ -17,7 +17,7 @@ summary: >-
   semantics: `docs/configuration.md` and `CLAUDE.md`.
 - Feature token: `mediated-egress` (Specification Required registry addition)
 - Amends [ADR-0087]: its "no value-returning path" clause gains a consumer, one that still
-  returns no value. Webhook verification also calls `resolve()`
+  returns no value. Webhook verification, at a delivery and at the deploy-time check, also calls `resolve()`
   ([ADR-0161](0161-http-shaped-verbs-in-the-reference-host.md)), and `SecretValue` lives in `secrets.rs`.
 - Anchors: the labels **A1–A6** (refinements to D2.1, D4.4, D1 rule 3, D6, scope and D1
   respectively; code cites A*N* as "amendment item N"), **OQ5** (the connector prefix) and the scrub-hardening labels in D7.1 are cited
@@ -28,7 +28,7 @@ summary: >-
 [ADR-0087] shipped secrets as **references without values**: a secret's reference object is
 governed, rotatable, listable and auditable, but the host deliberately built **no value-returning
 path anywhere**; the seam for the first real consumer is host-side resolution at the point of use.
-`SecretsBackend::resolve()` had no caller before this ADR.
+
 
 An embedder's agent plane — a process outside the host, driving it as an ordinary API caller —
 must let an agent principal call an external HTTP API (a SaaS endpoint, a model gateway) **with a
@@ -302,8 +302,7 @@ Splicing is governed by six rules, each refusing with its name:
 6. **Every declared placeholder resolves, or nothing sends (`secret-unresolvable`).** Below.
 
 A placeholder that survives rules 1–5 is resolved through `SecretsBackend::resolve()` on the
-key derived from the reference's concrete path ([ADR-0087] R7) — **the only caller of that
-method** — into a zeroize-on-drop buffer that lives exactly as long as the request is being
+key derived from the reference's concrete path ([ADR-0087] R7)  into a zeroize-on-drop buffer that lives exactly as long as the request is being
 serialized onto the connection. An unresolvable reference (backend unreachable, key absent —
 a reference whose backend entry vanished) refuses the whole call (`secret-unresolvable`, 503-class);
 there is **never** a partial send with an empty credential.
@@ -531,7 +530,9 @@ value stays unusable until its owner rewrites it.
 
 - A new `host/src/egress.rs` holds the surface; the registry row, the `featureToken` enum entry
   in `openapi/x-restact-extension.schema.json` and its vendored `plugins/` copies, and the
-  discovery push accompany it. `SecretsBackend::resolve()` has exactly one caller.
+  discovery push accompany it. `SecretsBackend::resolve()` has three callers: this
+  call, the webhook key cache and the deploy-time check of a `verify` declaration
+  ([ADR-0161](0161-http-shaped-verbs-in-the-reference-host.md)). None returns a value.
 - The D7 adversarial fixture is the acceptance gate; the D5 matrix (each blocked range, a
   partly-private name, a rebinding name, `3xx` refusal, hostname mismatch), the D4 six-rule
   matrix (both halves of the two-sided binding), the D1/D3 governance matrix (including an

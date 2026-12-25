@@ -8,7 +8,7 @@ summary: >-
 ---
 # ADR-0028 — Object collection listing (`GET /v1`)
 
-Amended by [ADR-0218](0218-object-index-append-only-log.md) : the `FsStore` index is the append-only log `objects.log`, and a damaged index is an error, never an empty one.
+See also [ADR-0218](0218-object-index-append-only-log.md): the `FsStore` index is the append-only log `objects.log`, and a damaged index is an error, never an empty one.
 
 ## Context
 
@@ -106,21 +106,20 @@ in `/` (L2); the standard changes are L11.
 
 ### Context
 
-Without the parameter, `GET /v1` could not be narrowed to a subtree, so a client walked the whole listing or
-sought into it. A downstream embedder sought: it sent `pageToken=<the prefix without its trailing slash>`
-and kept the entries that start with the prefix. A sealed token (restact#291) makes each of those seeks
-answer `400 invalid-input`; the draft forbids building one (§Collections).
+Without the parameter, `GET /v1` cannot be narrowed to a subtree, so a client has to walk the whole listing.
+Seeking into it with a hand-built `pageToken` is not possible: a sealed token (restact#291) answers
+`400 invalid-input`, and the draft forbids building one (§Collections).
 
 The shared core already took a prefix. `ExecCtx::query_objects` has a `prefix` argument, `object.query`
 passes the verb's, and the sealed token's AAD binds it (ADR-0071, A3). On the HTTP side the parameter is a
 validator and a feature token.
 
-Both MCP `list_objects` tools had only a client-side filter: they dropped non-matching entries from the page
-the host returned, so a caller got sparse or empty pages and still walked the whole store
+A client-side filter in the MCP `list_objects` tools would drop non-matching entries from the page
+the host returned, so a caller would get sparse or empty pages and still walk the whole store
 (`cli/docs/mcp/SPEC-GAPS.md` (j)).
 
-The cost showed on PostgreSQL. `PgStore::query` matched the prefix with `object_path LIKE $1` and ordered by
-`object_path` in the database collation. restact#378 records that `LIKE $1` loses the
+The cost is real on PostgreSQL. Matching the prefix with `object_path LIKE $1`, ordered by
+`object_path` in the database collation, is expensive: restact#378 records that `LIKE $1` loses the
 `object_attrs_path_pattern` index under generic plans, which sqlx's cached statements reach after five
 executions, and that in `en_US` and ICU databases even custom plans walk the primary key: about 200k rows
 read. Without the parameter only a deployer whose verb holds the `object` grant could choose the prefix. The

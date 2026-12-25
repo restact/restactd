@@ -11,8 +11,8 @@ summary: >-
 
 **Status.** Accepted 2026-11-11 by Christopher Byrd, together with the design questions as recommended. On the
 unenforced ceiling, a host which cannot enforce it refuses to boot, unless the operator sets
-`RESTACT_COMPILE_ALLOW_UNENFORCED`. The override covers only "not enforced" and "could not commit", never a
-fingerprint mismatch or a probe with no answer (D2). **Feature token:** none. **Driven by:** restactd#1386.
+`RESTACT_COMPILE_ALLOW_UNENFORCED`. The override covers only "not enforced" and "could not commit", never a fingerprint
+mismatch, a probe with no answer or a broken probe (D2). **Feature token:** none. **Driven by:** restactd#1386.
 **Depends on:** ADR-0119 (its one compile function and verified deserialize).
 
 **Amends** three earlier decisions:
@@ -92,7 +92,7 @@ The child's engine comes from the same configuration as the host's, with two set
 artifact: on-demand allocation, and serial compilation unless the header asks for parallel. The two engines have the
 same fingerprint. A test pins that, and the boot probe (D2) checks it on every start.
 
-The parent no longer parses uploaded component bytes, the count included. It only deserializes sealed artifacts, through
+The parent does not parse uploaded component bytes, the count included. It only deserializes sealed artifacts, through
 the same verified path as a cache hit.
 
 **D2 — How the ceiling is enforced.**
@@ -111,7 +111,7 @@ On Linux the child sets these on itself, in this order:
 6. `RLIMIT_STACK` at most 8 MiB, a backstop for the main thread, whose stack is not counted. The compile runs on another
    thread, whose stack is.
 7. Not dumpable. This prevents core dumps and same-user ptrace. It comes last, because once a process is not dumpable
-   its `/proc/self` files belong to root, and the OOM score can no longer be written.
+   its `/proc/self` files belong to root, and the OOM score cannot be written.
 
 After it reads the request header and opens its own memory map, and before it reads the module, the child applies
 a Landlock domain that grants no path, in both executor modes
@@ -334,8 +334,6 @@ Worst-case compile memory per slot is the ceiling, plus the artifact cap of comp
 counted, plus two artifact copies in the parent during the hand-off. At the defaults that is 1,216 MiB with one slot,
 plus the host's baseline.
 
-
-
 **D6 — Errors and the log.** The new details are fixed text that names the variable and its value. A validation error
 keeps the engine's reason, as before. No other Wasmtime text, signal number or stderr reaches a response.
 
@@ -355,9 +353,9 @@ the failed check, and an error-level line says what that costs.
 **D7 — Earlier decisions.**
 
 - **ADR-0082's compiled-unit cap stays as an early refusal** that names its numbers, but it is not a memory bound. Its
-  figures cover only the shapes measured. The ceiling here is the bound. The count now runs in the child, so it applies
-  only to bytes that compile. A component already in the compile cache is not counted again, even after the limit is
-  lowered. The count guards compiles, and a cache hit compiles nothing.
+  figures cover only the shapes measured. The ceiling here is the bound. The count runs in the child, so it applies only
+  to bytes that compile. A component already in the compile cache is not counted again, even after the limit is lowered.
+  The count guards compiles, and a cache hit compiles nothing.
 - **ADR-0119 changes in four places.**
   - D4's per-entry cap is 64 MiB.
   - The fingerprint includes the dense-image setting.

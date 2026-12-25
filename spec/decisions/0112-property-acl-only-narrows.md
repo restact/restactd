@@ -40,12 +40,13 @@ internally inconsistent: §Object data said a declared member "additionally" fol
 - **D4 — `shared` scope.** A `shared` member belongs to its declaration, not to an object: writes are
   gated by the ACL and `final` only; a read through an object path additionally needs that object's
   `read`.
-- **D5 — `owner`.** `owner` in a property ACL is the OBJECT's `$owner` (an ownerless existing
-  object is owned by `anonymous`, ADR-0111; on a creating write, the writer), never the declaring
-  verb's owner. No owner exception to a denied read. For an inherited value, "the object" is the
-  ancestor holding the value (A1); the declared default stays gated against the inheriting object
-  (A2). For a `shared` member (D4), the code resolves `owner` to the declaring verb's owner
-  (`object_get_at_in`, `buffered_prop_read`); whether D5 states that as the rule is open.
+- **D5 — `owner`.** For an instance member, `owner` in a property ACL is the OBJECT's `$owner` (an ownerless
+  existing object is owned by `anonymous`, ADR-0111; on a creating write, the writer), never the declaring
+  verb's owner. No owner exception to a denied read. For an inherited value, "the object" is the ancestor
+  holding the value (A1); the declared default stays gated against the inheriting object (A2). A `shared`
+  member (D4) belongs to its declaration, so there `owner` is the owner of the verb that declares it. When
+  several `shared` declarations apply, each list names its own verb's owner
+  ([ADR-0220](0220-property-rules-of-two-owners-add-up.md) D6).
 - **D6 — Inherited values.** A value inherited from an ancestor needs the caller's read on the
   ancestor that holds it (that ancestor's own or governing `$policy.read`); an unreadable ancestor
   reads as absent and the next one, then the declared `default`, applies. This holds on the data
@@ -207,10 +208,10 @@ The three conditions of A1 and the rules A2 and A3 are unchanged.
   of them for repeated gets: a value that does not fit is returned and resolved again by the next
   `get`, so repeated gets may then see a concurrent write. A frame that runs with lent authority keeps no
   inherited value: each get resolves it again, so what it returns does not depend on the size of a value its
-  caller may not read. - The bound is per read, not per call tree. With the largest stored objects, one call tree 8
-  frames
-  deep can hold about 696 MiB (calculated, not measured), against 472 MiB with one allowance shared by
-  the tree. It is not shared, because a child's answer would then depend on what its caller inherited.
+  caller may not read.
+- The bound is per read, not per call tree. With the largest stored objects, one call tree 8 frames deep can
+  hold about 696 MiB (calculated, not measured), against 472 MiB with one allowance shared by the tree. It is
+  not shared, because a child's answer would then depend on what its caller inherited.
 
 **Consequences.** A read that would return more than the bound fails. Smaller values on the
 ancestors, or a value set on the object itself, bring the object back; a write without a tag

@@ -81,12 +81,10 @@ warnings. The bridge's owner-and-`llm` warning fires only when the deploy grants
 
 ## Consequences
 
-- This is a breaking change with no feature token. A deploy that relied on the old default for `event` or `llm`
-  now stores a verb whose publish or completion is refused `403`, and its deploy answer says so. The tests,
-  scripts, examples and guides in this repository that relied on it now send the flag.
+- This is a breaking change with no feature token. A deploy that omits `event` or `llm` stores a verb whose publish or
+  completion is refused `403`, and its deploy answer says so.
 - Every script action deployed without an `event` flag carries the `event is withheld` warning, since a script
   declares everything its runner imports. That is the point: the deployer is told.
-- `restact deploy` no longer warns that a redeploy would reset a withheld capability, because it does not.
 - A seed manifest already states every grant (an absent member is `deny`), so seeding is unchanged.
 - A downstream embedder that deploys verbs which publish events adds `event=allow` when it takes this version.
 

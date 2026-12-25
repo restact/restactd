@@ -118,8 +118,8 @@ resuming the script.
   not been measured. The runner's hash changes, and a stored
   verb runs on the runner recorded at its deploy (ADR-0172 D5), so existing verbs get it when redeployed.
 - The depth a verb can count on went down: plain recursion from about 1,200 frames (which ended in the host's trap)
-  to about 680, `[1].map` recursion from about 340 to about 200. A verb that recursed 1,000 deep before now ends
-  with `507`. Ordinary scripts are unaffected.
+  to about 680, `[1].map` recursion from about 340 to about 200. A verb that recurses 1,000 deep ends with `507`.
+  Ordinary scripts are unaffected.
 - A Wasmtime or compiler change that makes frames larger can erode the margin in D5; the pinned cells catch it.
 - Upstream quickjs-ng tests that assert a catchable overflow stay overridden for as long as the patch lives.
 

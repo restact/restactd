@@ -77,12 +77,12 @@ verb has to travel with the call.
   - *Tests* read the declared maximum from the built artifact, run the worst measured inputs under a 128 MiB
     store limit (2560 pages / 1.25), and pin the outcome at the maximum. Re-measure when the heap, the frame
     handling or QuickJS changes.
-- **D10 — restactd refuses a grow past a guest's own declared maximum at its limiter, before charging the
-  per-store tally.** Without it the limiter approved the grow, the engine refused it, the guest's allocator
-  aborted and the call answered `500` `trap`. Now the refusal is `OutOfMemory` (`507` `memory-limit`), as for a
-  grow past `mem_mb` (the draft's Resource Limits section), and the refused pages no longer count against
-  the tally. It applies to every guest that declares a maximum, not only the JS runner. A JavaScript verb whose
-  `mem_mb` exceeds 160 MiB reaches the runner's maximum before its own limit.
+- **D10 — restactd refuses a grow past a guest's own declared maximum at its limiter, before charging the per-store
+  tally.** Without it the limiter approves the grow, the engine refuses it, the guest's allocator aborts and the
+  call answers `500` `trap`. With it the refusal is `OutOfMemory` (`507` `memory-limit`), as for a grow past
+  `mem_mb` (the draft's Resource Limits section), and the refused pages do not count against the tally. It applies
+  to every guest that declares a maximum, not only the JS runner. A JavaScript verb whose `mem_mb` exceeds 160 MiB
+  reaches the runner's maximum before its own limit.
 
 - **D11 — A runner instance serves one call, and refuses a second.** `invoke` sets a per-instance flag on its
   first call; a later call returns `internal` with "a runner instance serves one call" before it reads its

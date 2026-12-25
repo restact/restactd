@@ -74,8 +74,9 @@ with `PUT {}`, so the silence would protect nothing.
   - An overwrite fires `onChange` even when the bytes are identical, since ADR-0039 fires on every
     successful write without comparing values. So do a JSON `PUT` onto a binary object and a binary
     `PUT` onto a JSON object.
-  - There is no separate removal of a binary value. The `$blob*` names are reserved, so a `null` member
-    or a verb's `remove` naming them is refused (ADR-0127) and fires nothing.
+  - A `null` member or a verb's `remove` that names a reserved `$blob*` member is refused (ADR-0127) and fires
+    nothing. A verb's `remove-bytes` or `remove-bytes-at` that removes a binary value publishes `onChange` and
+    fires its hook ([ADR-0208](0208-verb-side-object-delete.md) D9).
   - A binary write refused before it commits fires nothing. That covers `415`, `413`, `403`, `quota`,
     the governed-creation gate and a failed precondition.
 - **D6 — No feature token; the existing switches apply.** This is what the advertised

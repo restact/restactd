@@ -158,7 +158,7 @@ default in force without a word.
   before a 401, 404 or 405. A large upload can be refused part-way.
 - More than 21 concurrent maximum-size bodies per node need a larger budget; queued async operations
   hold budget; the budget cannot be set below 12 MiB.
-- A malformed limit variable now stops the host at boot with a line that names it.
+- A malformed limit variable stops the host at boot with a line that names it.
 
 ## Channel reach
 

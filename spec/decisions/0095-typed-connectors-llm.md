@@ -91,7 +91,7 @@ enum description for `outbound` still reads "allow-listed outbound HTTP only"; a
 the registry's permanence rule) is part of the pending schema change.
 
 **D1 is the chosen shape.** Typed interfaces per kind of outside thing, `webhook.post` first, are the way a
-verb reaches an outside service. A general `outbound` interface is rejected. Verbs have no raw HTTP. The
+verb reaches an outside service. A general `outbound` interface is not the chosen shape. Verbs have no raw HTTP. The
 `webhook` interface is not implemented; it takes its own feature token.
 
 ### D2 — The connector record, extended
@@ -455,7 +455,7 @@ plus the creation or update of one `<b>/ledger/<seq>` row. A `412` re-reads and 
    connector `read` is evaluated for the switched frame, but the billed principal is the real caller,
    exactly as quota already works. The per-caller keys in the budget object (`principal` on a row, the
    sub-ceiling consulted) are the subject the budget's owner reads, pairwise by default
-   ([ADR-0174](0174-llm-budget-keys-follow-the-subject-the-budget-owner-reads.md)). Because the
+   ([ADR-0174](0174-llm-budget-keys-follow-the-owners-subject.md)). Because the
    use-grant is evaluated for the switched frame, an elevated verb that imports `llm` spends the
    *owner's* connector on behalf of **every principal its own `execute` list admits**: that list,
    not the connector's `read` list, is the effective spend policy for calls through it (amendment item 4). An
@@ -555,10 +555,12 @@ A source-language verb deployed by `POST /v1/modules` while the host does not of
 not granted `llm`. This is the script counterpart of the upload gate, since the shared runner gives no
 per-verb import signal. Its descriptor therefore lists no `llm` and reports `networkAccess: "none"`, and
 its `llm.complete` is refused `forbidden` (not granted) rather than `unsupported-feature`. A
-connector configured later grants `llm` only to a verb deployed again with `POST /v1/modules` (without
-`llm=deny`), never silently; code and policy writes keep the stored grant. A wasm verb deployed with `llm`
-keeps reporting it after a restart without the connector, and so does a script verb deployed while the
-connector was present; both are refused at call time.
+connector configured later grants `llm` only to a verb deployed again with `POST /v1/modules` and
+`llm=allow`, never silently; code and policy writes keep the stored grant. `llm=allow` on a host without
+`llm-connector` is refused `400` and nothing is deployed
+([ADR-0205](0205-event-llm-webhook-need-an-explicit-allow.md)). A wasm verb deployed with `llm` keeps
+reporting it after a restart without the connector, and so does a script verb deployed while the connector
+was present; both are refused at call time.
 
 **The budget plane's faults** ([ADR-0150](0150-host-error-codes-registered-or-mapped.md)).
 A budget-plane fault answers `internal` (500), or `unavailable` (503) when the store failed or the ledger is

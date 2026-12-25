@@ -73,7 +73,7 @@ For an object at `path` with own attrs `A`, the **effective** policy is:
    policy governs only its own object and is skipped (the marker means "this policy governs my
    subtree"). Stopping at the nearest stored policy regardless of marker is rejected: it would make
    every pre-existing stored policy start governing descendants the moment the feature is enabled.
-3. **Else the global default** — today's behavior, byte-identical, and the only outcome when the
+3. **Else the global default**, the only outcome when the
    feature is off.
 
 Resolving `owner` against the anchor is load-bearing: a block first-written by editor bob
@@ -165,7 +165,7 @@ serializes byte-identically to the pre-ADR shape.
   The listing/query row filter is the real cost; a per-request anchor memo is a viable optimization.
 - Ancestor reads are lock-free snapshots (no store lock across the walk), preserving the
   deadlock-safety rule. A concurrently changing anchor is a benign point-in-time TOCTOU, the same
-  kind as today's single-object policy read.
+  kind as the single-object policy read.
 - No WIT change, no js-runner change, no store migration, no wire-format change.
 
 ## Implementation

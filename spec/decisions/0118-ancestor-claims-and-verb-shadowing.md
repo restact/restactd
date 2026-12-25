@@ -9,8 +9,7 @@ summary: >-
 ---
 # ADR-0118 — Ancestor claims and verb shadowing (restact#292, restact#213)
 
-Proposed 2026-10-17; accepted 2026-10-21, restact#373 shipping first. Revised 2026-10-17 to apply the expert board's
-adopted amendments and the rulings of the same day, C1 to C9.
+Proposed 2026-10-17; accepted 2026-10-21, restact#373 shipping first.
 
 Driven by restact#292 (strict binding does not protect an ancestor nobody has created yet),
 restact#213 (may an entity owner shadow an inherited verb?) and a downstream report of the same
@@ -202,8 +201,8 @@ The defender is the owner of an existing object, plus every visitor who acts on 
   it with the bounded statement below, whose results map one to one: no row is `None`, an
   `is_foreign` row is `Foreign`, and the `n = $4` row is `BoundReached`. The override also returns
   the foreign row's path and owner for the log line. Fs reads the write path's fresh index, and an
-  unreadable or corrupt `objects.json` is an error, never an empty index; the remaining gap is residual H8. K is a host constant
-  (10,000), validated by the bench, and the visited count goes on the write span.
+  unreadable or corrupt `objects.log` is an error, never an empty index; the remaining gap is residual H8. K is a host
+  constant (10,000), validated by the bench, and the visited count goes on the write span.
   - **Errors.** A probe error refuses the write as a store error (503, as restact#205 renders store
     errors). It is never read as "no foreign descendant".
   - **What it reads.** The store, never a worker's per-invocation snapshot. `@`-prefixed internal
@@ -632,98 +631,13 @@ allow a distinct refusal, but it needs a covering index on PostgreSQL. Mixing th
 allowed. The bound's refusal is therefore the same as a claim's (D3, D4), and the timing difference
 that remains is H4b.
 
-## Proposed draft and registry text
+## Standard text
 
-This text is approved (C3 to C5). The restact-specs PR carries it; the x-restact
-`featureToken` enum already lists the token. Phase-2 text is held out (D10).
-
-**§Object Binding**, a new paragraph after "Under a coupled mode, because the object owns its verbs…":
-
-> **Ancestor creation.** Under a coupled mode, or on a server that advertises
-> `object-policy-inheritance`, an object's ancestors carry authority over it: definitions bound on
-> an ancestor resolve for it ({{resolution}}), lifecycle hooks bound there observe its writes
-> ({{events}}), and a governing anchor governs its policy ({{object-policy-inheritance}}). Such a
-> server, when it has authentication configured, MUST refuse a write that would create an object
-> while any object stored below the new object's path is owned by a principal other than the
-> principal the write would record as the new object's owner, with `409` (`ancestor-claim`). An
-> object with no recorded owner is owned by no principal, and so is foreign to every writer, as is
-> an object owned by the anonymous identity. The refusal MUST NOT identify the object below or its
-> owner, and SHOULD state that resubmitting the request unchanged will not succeed. A server
-> evaluates this rule after every other check that would refuse the write (authentication, the
-> creation rule of a governing anchor, and write authorization); a write refused for another
-> reason receives that refusal. A server MAY bound the work it spends on this check. A creating
-> write whose check reaches the bound is refused as if such an object existed, and the refusal's
-> status, code and detail MUST NOT reveal which of the two occurred. The rule applies to every
-> interface that can create an object, including a verb's object writes and the object an
-> `auto-create` deployment would create; a deployment whose object creation the rule refuses MUST
-> itself be refused. For a write a verb performs, a server reports the refusal to the verb as that
-> write's error with this code where it can decide it at the write; a refusal it can decide only
-> when the invocation's writes commit discards them as {{consistency-txn}} specifies. A server MAY
-> exempt the operator subjects named in its configuration, under the restrictions of
-> {{admin-reown}} (never a role, group, scope, claim, `public` or `owner` matcher, never the
-> anonymous identity, a path-scoped sub-token or a delegated request), for requests whose write the
-> server performs itself rather than through a verb (including an accessor) or hook, and MUST NOT
-> extend that exemption to a write performed by a verb or hook. The rule governs creation only: it
-> does not remove, re-own or refuse objects or verbs that already exist, and does not restrict
-> creating an object below an existing one. A server with authentication configured that enforces
-> it advertises the `ancestor-creation-guard` feature token, and MUST do so whenever its advertised
-> object-binding mode is `auto-create` or `strict`, or it advertises `object-policy-inheritance`.
-
-**§Object Binding**, the deletion paragraph (draft:544-551) keeps its exclusion of inherited verbs
-and adds: "A coupled `DELETE` also removes every definition whose binding path's deepest concrete
-ancestor is the deleted object, under the same fail-closed precheck."
-
-**§Prefix-inherited object policy**, after "Two rules protect the tree…", a cross-reference:
-"Creating an object is also subject to the ancestor-creation rule ({{object-binding}})."
-
-**§Ownership** (draft:1319-1320) becomes: "Deleting a resource lets anyone create a new one at its
-path, subject to the ancestor-creation rule ({{object-binding}}), which inherits nothing of the old
-one's ownership or code." The current text is false once a pattern definition outlives its anchor.
-
-**§Verb Resolution**, replacing "comparing the candidate patterns segment by segment, a literal
-segment is more specific than a wildcard, so the candidate with the most literal segments wins
-(`counters/2` overrides `counters/{id}`)":
-
-> comparing the candidate patterns segment by segment from the left: at the first segment where
-> one candidate has a literal and the other a wildcard, the candidate with the literal is more
-> specific (`counters/2` overrides `counters/{id}`, and `ws/1/{id}/{id}` overrides
-> `ws/{id}/pages/{id}`). Two distinct patterns of one length that match the same path always differ
-> in this way at some segment, so the order is total. This holds for the two segment kinds defined
-> here, a literal and a single-segment wildcard; a new kind of wildcard would need the rule
-> revisited.
-
-The same change corrects restact-specs `concepts.md:91`.
-
-**§Errors**, a new row, worded to hold at the bound too:
-
-> | `ancestor-claim` | 409 | the object was not created because objects stored below its path might be owned by another principal ({{object-binding}}) |
-
-If the reference host ever emits `restact_grpc_code` (draft:2245-2247), `ancestor-claim` maps to
-`FAILED_PRECONDITION`.
-
-**§Security Considerations**, the bullet "Binding under authentication" ends instead with: "Coupled
-modes tie each binding to ownership of the bound object, and the ancestor-creation rule
-({{object-binding}}) prevents a principal from creating an ancestor above objects it does not own.
-Creating an object below an existing one still accepts that ancestor's owner as an authority over
-it." Then a new bullet:
-
-> * **Substituted definitions.** Verbs run as the caller, so invoking a verb on another principal's
->   object runs code chosen by whoever may bind verbs there (the object's owner under a coupled
->   mode, any deployer under `implicit`) with the caller's authority, including a definition that
->   shadows an inherited one. A caller that cannot trust an object's owner invokes through a
->   read-only delegated grant ({{delegated-tokens}}). It admits only function invocations, so a
->   substituted definition it reaches can return false output but cannot change state or spend from
->   a typed connector. Where `delegated-tokens` is not advertised, this specification gives such a
->   caller no mitigation.
-
-**registries/feature-tokens.md**, one new row, mirrored in the x-restact `featureToken` enum (this
-repo, and also a schema change):
-
-> | `ancestor-creation-guard` | A write that would create an object above objects owned by another principal, or whose check for them reaches the server's bound, is refused `409` (`ancestor-claim`); the operator may be exempt for direct requests only. REQUIRED on a server with authentication configured whose advertised object-binding mode is `auto-create` or `strict`, or that advertises `object-policy-inheritance`. | provisional | draft §Object Binding; ADR-0118 |
-
-The `object-binding` and `object-policy-inheritance` rows each gain the companion sentence, scoped
-like the REQUIRED clause: "A server with authentication configured that advertises it MUST also
-advertise `ancestor-creation-guard`; without that companion the server predates the guard."
+The ancestor rule is the paragraph "Ancestor creation" of the Objects draft's "Object Binding" section, with the
+`ancestor-claim` row in that draft's error table and the `ancestor-creation-guard` row in the feature-token registry.
+The segment-by-segment order is in the core draft's "Verb Resolution and Inheritance" section. `auto-create` is not a
+binding mode ([ADR-0189](0189-remove-auto-create-binding.md)). restactd emits no `restact_grpc_code`; if it does,
+`ancestor-claim` maps to `FAILED_PRECONDITION`.
 
 ## Consequences
 
@@ -834,9 +748,9 @@ Details pass through) and the `plugins/` skills all see the same 409 and detail.
 - **H5, the confused deputy through shadows (D9).** Phase 1 leaves it open. A shadow action can
   spend a visitor's model budget; a read-only delegated grant prevents it, and is the visitor's
   mitigation (D9). The client definition pin (S5) is a follow-up issue (#390); it names the
-  restact-mcp dynamic tools and the facet's `invoke_verb` as first consumers, and the draft's
-  defining-object header on `:verb/code` as the read-side precedent. Sealing, if its own ADR is
-  accepted, would let class owners close it per verb.
+  restact-mcp dynamic tools and the facet's `call_function` and `call_action` as first consumers, and the draft's
+  defining-object header on `:verb/code` as the read-side precedent. Sealing, if its own ADR is accepted, would let
+  class owners close it per verb.
 - **H5b, service-root verbs.** Any authenticated principal may deploy an unbound root verb
   (ADR-0031 §4 reserves only root accessors, hooks and properties). It runs by name on any
   object with no nearer definition. It has no anchor, so D1 does not cover it; unchanged here.
@@ -858,7 +772,7 @@ Details pass through) and the `plugins/` skills all see the same 409 and detail.
 - **H8, the Fs crash window.** On Fs an object's state file is written before its index entry, so a crash or a killed
   isolation worker between the two leaves a committed object unindexed; the probe and `GET /v1` miss it until that
   path's next write. The lock-free fast path of a repeat write has a similar window: a DELETE between its `stored_owner`
-  read and its state write. A damaged `objects.json` is not part of H8: it is an error. Tracked as restact#731.
+  read and its state write. A damaged `objects.log` is not part of H8: it is an error. Tracked as restact#731.
 
 ## Downstream
 
@@ -932,8 +846,7 @@ that touches storage runs Mem, Fs and PostgreSQL.
 Phase 2 (sealing) belongs to D10's own ADR.
 
 **Follow-up issues:** the embedder-side issue (filed downstream before the phase-1 PR merges), the parent-authority issue (#389, before acceptance; H2), the client definition pin (#390;
-S5, H5). `secret_mount_put` no longer stamps `$owner` on a legacy ownerless slot (#275). The
-`object-binding` advertisement is #388.
+S5, H5). `secret_mount_put` stamps no `$owner` on an ownerless slot (#275). The `object-binding` advertisement is #388.
 
 ## Definitions come from the store (restact#549, restact#592)
 

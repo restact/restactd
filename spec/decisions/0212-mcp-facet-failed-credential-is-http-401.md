@@ -111,10 +111,10 @@ tool call goes to, and one of several hosts refusing it says nothing about the `
 
 ## Consequences
 
-- An MCP client that renews on an HTTP `401` now can. A client that looked for the `401` in a tool result must read
-  the HTTP status instead.
-- A client that sends a token the host cannot verify can no longer connect. That includes any bearer token sent to a
-  host with no authentication configured, which `/act` refuses in the same way.
+- An MCP client that renews on an HTTP `401` can. A client that looked for the `401` in a tool result must read the
+  HTTP status instead.
+- A client that sends a token the host cannot verify cannot connect. That includes any bearer token sent to a host
+  with no authentication configured, which `/act` refuses in the same way.
 - `initialize`, `tools/list` and notifications cost a verification, and a grant read for a delegated token, and can
   answer `503`. The authentication metric and the number of `restact.auth` spans rise accordingly.
 - A bad credential costs the host less: its body is neither buffered nor parsed.

@@ -6,7 +6,7 @@ summary: >-
 ---
 # ADR-0034 — Raw `$policy` read (`?meta=policy&raw=1`)
 
-Amended by [ADR-0200](0200-nested-anchor-policy-managed-by-anchor-above.md): a governed object's `$policy` is managed by the nearest marked anchor above it alone.
+See also [ADR-0200](0200-nested-anchor-policy-managed-by-anchor-above.md): a governed object's `$policy` is managed by the nearest marked anchor above it alone.
 
 ## Context
 
@@ -26,8 +26,9 @@ other `$owner` value is `403`, and only the operator's `POST /admin/reown` reass
 the dimensions explicitly set, unset ones empty — instead of the effective (defaults-filled) policy.
 The gate (only the principal that may set `$policy` may read it, ADR-0031; under inheritance the
 nearest marked anchor's owner, `anonymous` for an ownerless object) is identical for both views; `raw`
-only changes the rendering. An absent or unparseable `$policy` yields an all-empty record (everything
-defaulted).
+only changes the rendering. An absent `$policy` yields an all-empty record (everything
+defaulted). One that does not parse is not rendered: the object is deny-all and both views answer `503`
+([ADR-0062](0062-prefix-inherited-object-policy.md)).
 
 ## Rationale
 

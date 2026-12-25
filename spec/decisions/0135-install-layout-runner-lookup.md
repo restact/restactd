@@ -153,6 +153,7 @@ change. Conformance gates on discovery and is unaffected.
 ## References
 
 - Design: `release.md` sections 5.1 to 5.5 and decisions 4 and 5 of 16 (2026-10-20).
-- [ADR-0024](0024-javascript-tier.md), [ADR-0025](0025-python-tier.md), [ADR-0132](0132-example-content-opt-in.md).
+- [ADR-0024](0024-js-scripting-embed-interpret.md), [ADR-0025](0025-python-scripting-tier-monty.md),
+  [ADR-0132](0132-example-content-opt-in.md).
 - `host/src/install_layout.rs`, `host/src/runner_pin.rs`, `host/src/bootstrap.rs` (`bootstrap_tier`),
   `host/build.rs`; tests `host/tests/install_layout_boot.rs`, `host/tests/build_runner_pins_t3.rs`.

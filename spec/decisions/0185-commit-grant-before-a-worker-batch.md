@@ -41,7 +41,7 @@ The caller controls when the verb returns and which paths it names, so the tear 
 - Each isolated atomic commit costs one pipe round trip.
 - A compromised worker gains at most 10 s of life per exchange, and only by sending a frame the host itself sends. It can forge a `commit` frame, which ends its own exchange if refused.
 - The worker's channel is always open, so the notice and the reply share one locked writer.
-- ADR-0180 D4: a `commit` frame is now an accepted worker-to-parent type beyond the query and the reply; any other type still exits the worker.
+- ADR-0180 D4: a `commit` frame is an accepted worker-to-parent type beyond the query and the reply; any other type still exits the worker.
 
 ## Channel reach
 

@@ -133,7 +133,7 @@ host import, so no runner code changes.
   sets. It names `Authorization`, the OIDC header when configured to another name, and each
   configured trusted identity, roles, scopes and groups header (`state.trusted_headers`).
 - **The anonymous discovery document** carries `Cache-Control: no-cache` too, as it holds per-caller
-  markers ([ADR-0191](0191-caller-relative-verb-ownership.md)).
+  markers ([ADR-0191](0191-discovery-ownership-marker.md)).
 - **`Cache-Control: private, no-cache`** goes on a response computed for a non-anonymous principal.
   That is the function-response rule (draft §Invocation, `invoke.rs` MOD-S1). A cache in front of an
   identity proxy never sees the header the proxy adds, so `Vary` alone cannot key it. The anonymous
@@ -149,8 +149,8 @@ filter; sub-tokens are refused before it, and a delegated token gets the subject
 ([ADR-0188](0188-mcp-facet-admits-delegated-tokens.md) D4). `tools/list` stays fixed and
 identical for every caller (ADR-0093 D4). The tool description becomes: "Lists the verbs you may read
 or invoke: each one's route, kind (function/action) and descriptor, as GET /.well-known/restact
-returns them to you, as data." `invoke_verb` keeps unfiltered kind resolution, so a hidden verb gets
-the HTTP plane's `401`/`403` (D8).
+returns them to you, as data." `call_function` and `call_action` keep unfiltered kind resolution, so a
+hidden verb gets the HTTP plane's `401`/`403` (D8).
 
 ### D7 — The operator base (`RESTACT_OPENAPI_SPEC`)
 
@@ -337,7 +337,8 @@ Checks:
 4. **Base merge.** A base documenting alice's private verb gives anonymous the same path item as a
    host without the verb, and gives alice the live `x-restact-verb`.
 5. **Facet.** `list_verbs` as bob omits alice's verb; as alice it includes it. `tools/list` is
-   identical for both. `invoke_verb` as bob gets the HTTP `403`.
+   identical for both. `call_function` or `call_action`, by the verb's kind, as bob gets the HTTP
+   `403`.
 6. **Edges.** Alice's public verb with an edge to her private one shows bob the edge and its kind.
 7. **Shape** (Wasm `obj-probe`, JS, Python). Run by bob it lists only what bob sees; run by alice it
    lists all; a `runs_as=owner` frame lists the owner's view.

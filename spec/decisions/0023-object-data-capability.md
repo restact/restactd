@@ -23,20 +23,22 @@ capability is exposed through WIT.
 ## Decision
 
 Add a gated WIT interface **`rest-act:plugin/object`** and worlds that combine it with the frozen ones
-(`plugin-object` = `plugin` + `object`; `plugin-object-compose` = `plugin-compose` + `object`). The
-original surface:
+(`plugin-object` = `plugin` + `object`; `plugin-object-compose` = `plugin-compose` + `object`). `wit/object.wit` is the current
+surface; its core is:
 
 ```wit
 interface object {
   use types.{invocation-error};
-  get: func(name: string) -> option<string>;             // read `this`'s property
-  set: func(name: string, value: string) -> result<_, invocation-error>;  // write `this`'s property
-  get-at: func(path: string, name: string) -> option<string>;  // read another object's property (ACL-gated)
+  get: func(name: string) -> option<property-value>;                           // read `this`'s property
+  set: func(name: string, value: property-value) -> result<_, invocation-error>;    // write `this`'s property
+  get-at: func(path: string, name: string) -> option<property-value>;    // read another object's property (ACL-gated)
 }
 ```
 
 Later additive growth: `set-at`/`shape`/`shape-at` ([ADR-0033](0033-object-capability-shape-and-set-at.md)),
-`set-at-if` (ADR-0061), `query` (ADR-0071), `path` (ADR-0080), `get-bytes`/`get-bytes-at` (ADR-0053).
+`set-at-if` (ADR-0061), `query` (ADR-0071), `path` (ADR-0080), `get-bytes`/`get-bytes-at` (ADR-0053),
+`remove`/`remove-at` (ADR-0127), `set-bytes`/`set-bytes-at` (ADR-0160), `set-subject`/`set-subject-at`
+(ADR-0181), `delete`/`delete-at` and `remove-bytes`/`remove-bytes-at` (ADR-0208).
 
 - **Reads/writes the bound object `this`, and reads other objects (`get-at`).** Same
   scope/`final`/ACL semantics as ADR-0020, evaluated against the **runs-as-caller** principal: a
@@ -55,7 +57,7 @@ Later additive growth: `set-at`/`shape`/`shape-at` ([ADR-0033](0033-object-capab
 
 ### Sub-decisions
 
-1. **Packaging: same package, and `0.1.0` is frozen** ([ADR-0116](0116-wit-freeze-scope.md) scopes the freeze: it starts at outside adoption; before then each change needs the maintainer's approval, and after it the package only grows and `world.wit` is not edited). `world.wit` (`rest-act:plugin@0.1.0`) is
+1. **Packaging: same package, additive.** ([ADR-0116](0116-wit-freeze-scope.md) scopes the `0.1.0` freeze: it starts at outside adoption; before then each change needs the maintainer's approval, and after it the package only grows and `world.wit` is not edited). `world.wit` (`rest-act:plugin@0.1.0`) is
    unchanged; `object` and the new worlds live in `wit/object.wit` **within the same package**. A
    sibling package (`rest-act:object@0.1.0`) validated under `wasm-tools`, but `cargo-component` 0.21
    would not resolve the local cross-package dependency for target-world merging. Bumping `plugin` to
@@ -170,8 +172,6 @@ ownership-gate answer of [ADR-0030](0030-object-binding-modes.md) under `strict`
   the caller's own writes would create, never over the stored object. A verb definition or
   verb-property write under `strict`: `409` `object-binding`, with the absent object's detail. At the
   verb tier the same refusals are an `invocation-error` with code `not-found` or `forbidden`.
-  `object-binding`, with the absent object's detail. At the verb tier the same refusals are an
-  `invocation-error` with code `not-found` or `forbidden`.
 - **A3: where the absent answer is a success.** A write the creation rules admit would succeed at a
   free path, which the server cannot mimic. It refuses with `404` `not-found` and never creates the
   object. The caller learns that the path is taken, and nothing else.
@@ -186,7 +186,7 @@ ownership-gate answer of [ADR-0030](0030-object-binding-modes.md) under `strict`
 - **A5: every consistency level.** A buffered write (a bound `set`, and any write under
   `atomic-invocation`, ADR-0046) gets the answer its call returns, from the same authorization check
   as an unbuffered one, creation admission included.
-- **A6: `strict` binding (amends ADR-0030).** The gate tests existence against the registry, so an
+- **A6: `strict` binding (amends ADR-0030).** The gate decides existence from the object's own record, so an
   object the caller may not read still exists for it: no verb is bound to it for that caller. Only the
   answer changes. In `management.rs`'s gate, a non-owner who may not read the object
   (`Executor::object_directly_readable_checked`, which both backends answer in-process) gets the absent
@@ -215,9 +215,10 @@ every store (Mem, Fs, PostgreSQL) answer alike. **Channel reach.** HTTP API: the
 and `DELETE` statuses, and the deploy and verb-property statuses under a coupled mode. restact-mcp
 bridge: it relays the host's status, no change. Plugins: the `restact-data-plane` objects
 cheat-sheet and the deploy guidance state the split, and `docs/configuration.md`'s object-binding
-cheat-sheet and the deploy guidance state the split, and `docs/configuration.md`'s object-binding
 table has the non-reader case. No feature token.
 
-**Residual.** A caller that may create at a path learns whether it is taken (A3). Under a coupled
-mode discovery lists every verb route, so an object with a verb bound to it is known to exist. The
+**Residual.** A caller that may create at a path learns whether it is taken (A3). Under
+`strict` an object with a verb bound to it can be known to exist: discovery lists the verb to every caller its
+policy admits ([ADR-0139](0139-policy-filtered-verb-listing.md)), and invoking an unlisted verb by name is
+refused, not answered as absent. The
 authorization decision's cost varies with the governing policy.

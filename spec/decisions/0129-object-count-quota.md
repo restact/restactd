@@ -122,13 +122,13 @@ workers serialize on it. The rules:
 - `put_attrs` reads the row's current state file to learn the old owner. That is one extra read per
   write. The writer holds the object's stripe lock, so the row can't change in between.
 - A write that changes a count takes the lock, reads the counts, checks the cap, writes the counts,
-  writes the state file and updates `objects.json`, in that order. A failed state write credits the
-  count back before the lock is released. A write that changes no count takes the lock only when it
-  must update `objects.json`.
+  writes the state file and appends to `objects.log`, in that order. A failed state write credits
+  the count back before the lock is released. A write that changes no count takes the lock only
+  when it must append to `objects.log`.
 - A delete removes the state file, then takes the lock and credits the owner.
 - The lock is innermost: taken after the stripe locks, and nothing else is taken while it is held.
-- Every read-modify-write of `objects.json` happens under this lock, which closes the
-  cross-process interleave described in restact#230. Its rebuild and crash-gap items stay open.
+- Every write of `objects.log` happens under this lock, which closes the cross-process interleave
+  described in restact#230. Its rebuild and crash-gap items stay open.
 
 A crash, or a worker killed between the two steps, leaves an overcount and never an undercount. The
 parent repairs it at every boot. While it holds the data-directory lock

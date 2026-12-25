@@ -13,7 +13,7 @@ summary: >-
 - Cargo feature: `openbao` (the `postgres` precedent — the default build gains zero
   dependencies)
 - Extended by [ADR-0094](0094-mediated-outbound-call.md): its host-side splice-and-send call is
-  `resolve()`'s caller there and returns no value. Webhook verification also calls `resolve()`, behind a
+  `resolve()`'s caller there and returns no value. Webhook verification, at a delivery and at the deploy-time check, also calls `resolve()`, behind a
   30-second key cache ([ADR-0161](0161-http-shaped-verbs-in-the-reference-host.md)). The "no value-returning
   path" clause below stands verbatim.
 
@@ -47,8 +47,8 @@ collection listing, lifecycle events, Problem Details, and one new feature token
 
 **The scope fact: no guest ever holds a value.** `wit/world.wit` has no sockets and no
 filesystem by design. There is **no value-returning path anywhere**: values are consumed only
-host-side at the point of use, through `resolve()` (the sole consumer is the ADR-0094 mediated
-outbound call).
+host-side at the point of use, through `resolve()` (the ADR-0094 mediated outbound call, and webhook
+verification at a delivery and at the deploy-time check, ADR-0161).
 
 ## Decision
 
@@ -462,7 +462,8 @@ Conformance covers it as `OPT/SECRETS-BIRTH-POLICY`, gated on `secrets-managemen
 
 The Connectors draft carries the normative text (restact/restact#294).
 
-The mediated write core behind `seal` is the same function under the same lock as a data-plane write. A `PUT` of
+The mediated write core behind `seal` (`secret_seal`, `wasm_exec/data.rs`) takes the same per-object write lock
+as a data-plane write and applies the same creation, `$policy` and write gates. A `PUT` of
 `value` on a mount path answers `400`, and a rotation is conditional on `ifVersion`, not `If-Match`. A reference that
 carries `verifiers` or `connectors` beside a value takes two requests, a `PUT` and a `seal`, in either order.
 

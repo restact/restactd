@@ -373,9 +373,9 @@ committed write that changes such a property is an authorization change under D1
   `prop:` write stores `pending` also drops concurrent isolated runs' events on that object until it ends. That
   needs write authority over a property that already decides who reads the object.
 - **A caller who controls a request** that names `$replay-floor` gets `400`. Moving an object's floor
-  takes owner authority over its `$policy`, a marked anchor's deletion included (ADR-0199), and that already
-  govern that object's replay. A floor only reaches the object and the subtree that inherits from it,
-  so no one can cut replay outside what they govern.
+  takes owner authority over its `$policy`, a marked anchor's deletion included (ADR-0199), and that authority
+  already governs that object's replay. A floor only reaches the object and the subtree that inherits from it, so no
+  one can cut replay outside what they govern.
 - **Tombstone growth.** Each tombstone costs creating a marked anchor, which counts against the object
   quota, and deleting it. D4's sweep keeps one only while an event under its path that it withholds is
   retained. With events off nothing this boot publishes keeps a tombstone, so it goes at the next sweep unless
@@ -455,8 +455,12 @@ committed write that changes such a property is an authorization change under D1
 1. Changes at the identity provider (roles, groups, claims) and operator changes are outside what the
    host can mark. The operator changes are `RESTACT_POLICY_INHERITANCE`, the trusted-header mapping
    and the auth configuration.
-2. A write's own lifecycle event is recorded inside its object's critical section (ADR-0156 D2). Residual 7 is the
-   window that remains.
+2. A write's own lifecycle event is recorded inside its object's critical section (ADR-0156 D2), so a change to that
+   object cannot fall between the write and its event. A change to a governing ancestor can, because an ordinary
+   write does not take the anchor's lock (ADR-0209 D1): the event of a descendant's write that was stored before the
+   change can be accepted after the change read its mark. It then has a seq above the mark and is replayable, and
+   deliverable, to readers the change admits. The window is the rest of that write's critical section. Residual 7 is
+   the window of the change itself.
 3. A restore of an older checkpoint can bring back older marks while a durable log remains. A restore
    is a maintainer action the host does not mark.
 4. A mark that withholds everything silences live delivery as well as replay. A worker's `pending` mark withholds

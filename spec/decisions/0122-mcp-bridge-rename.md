@@ -11,7 +11,7 @@ Accepted 2026-10-20. Driven by restact#376.
 ## Context
 
 One name covers the bridge everywhere a user sees it. The client CLI is named `restact`, and
-[ADR-0128](0128-restact-client.md) makes the bridge its `restact mcp` subcommand.
+[ADR-0128](0128-the-restact-client.md) makes the bridge its `restact mcp` subcommand.
 
 ## Decision
 

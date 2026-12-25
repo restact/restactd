@@ -101,7 +101,7 @@ answers the `GET`'s status with no body).
   tool reads full declarations.
 - Both executors answer from the parent's registry, and every member comes from record fields that the Mem,
   filesystem and PostgreSQL stores already keep: no store or worker change, no migration.
-- `HEAD` costs nothing new: it already ran; `Allow` now says so.
+- `Allow` names `HEAD`.
 
 ## Channel reach (consumer ADR-0052)
 

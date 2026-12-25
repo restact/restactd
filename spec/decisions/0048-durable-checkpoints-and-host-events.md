@@ -5,8 +5,8 @@ summary: >-
 ---
 # ADR-0048 — Durable checkpoints + host lifecycle events (`POST /admin/checkpoint`, `@host/…`, feature `admin-checkpoint`)
 
-Amended by [ADR-0151](0151-blob-reference-counting-and-reclamation.md): a live Fs checkpoint holds blob reclaim while it copies.
-Amended by [ADR-0218](0218-object-index-append-only-log.md): the object index is the append log `objects.log`.
+See also [ADR-0151](0151-blob-reference-counting-and-reclamation.md): a live Fs checkpoint holds blob reclaim while it copies.
+See also [ADR-0218](0218-object-index-append-only-log.md): the object index is the append log `objects.log`.
 
 ## Context
 

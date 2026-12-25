@@ -27,7 +27,7 @@ exporter would be built: every `OTEL_EXPORTER_OTLP_*HEADERS`, `*CERTIFICATE`, `*
 ## Context
 
 [ADR-0022](0022-review-hardening-decisions.md) deferred "structured logging/metrics". `/readyz`
-shipped; structured logging and metrics did not. Without this record's work the host has:
+is separate. The gaps this record closes:
 
 - no `tracing`/`log` crate: `eprintln!` was the only diagnostic channel; no request id, no
   `traceparent` handling, no metrics (so ADR-0015's "budgets are reported, not gated" reported into a
@@ -732,8 +732,8 @@ the source of truth for the per-decision pins.
 
 ## References
 
-- [ADR-0022](0022-review-hardening-decisions.md): the deferral this record closes (amended).
-  [ADR-0028](0028-object-collection-listing.md): the access log (amended).
+- [ADR-0022](0022-review-hardening-decisions.md): the deferral this record closes.
+  [ADR-0028](0028-object-collection-listing.md): the access log.
   [ADR-0015](0015-conformance-minimal-core.md): report-don't-gate. [ADR-0019](0019-process-isolation-backend.md):
   the worker D9 bounds. [ADR-0030](0030-object-binding-modes.md): binding modes (D5). [ADR-0044](0044-runs-as-owner.md)
   and [ADR-0084](0084-identity-invoker.md): the switched frame and `invoker` (D6).

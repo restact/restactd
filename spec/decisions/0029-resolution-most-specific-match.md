@@ -4,7 +4,7 @@ summary: >-
   Within one ancestry level the most-specific matching verb definition wins: a literal beats a `{id}`
   wildcard at the first segment, from the left, where the patterns differ (`counters/2:increment`
   shadows `counters/{id}:increment`; ADR-0118). Depth still dominates; the rank orders only
-  same-depth candidates, and an uploaded verb outranks a native one at the same pattern (ADR-0052).
+  same-depth candidates. At one pattern a native verb is the definition, an upload dormant (ADR-0052).
 ---
 # ADR-0029 — Verb resolution within a level: most-specific match (literal beats wildcard)
 
@@ -42,8 +42,9 @@ more specific than a `{id}` wildcard.** Among the equal-length patterns that mat
 path at one level, the patterns are compared segment by segment from the left; at the first segment
 where one has a literal and the other a wildcard, the literal wins (`counters/2` overrides
 `counters/{id}`, and `ws/1/{id}/{id}` overrides `ws/{id}/pages/{id}`; [ADR-0118](0118-ancestor-claims-and-verb-shadowing.md)). Resolution does not
-depend on definition or storage order. At equal specificity an uploaded verb outranks a native
-(host-implemented) one: the rank is `(leftmost-literal order, is_uploaded)` ([ADR-0052](0052-native-verbs-and-embedding-api.md)).
+depend on definition or storage order. At the same pattern a native (host-implemented) verb is the
+definition: a write at its exact key is refused, and an upload stored there before the native was registered is
+dormant ([ADR-0052](0052-native-verbs-and-embedding-api.md)).
 
 - **The cross-level rule is unchanged.** The ancestor walk still prefers the **deepest** matching
   level first (a longer, more deeply nested path beats a shorter one), *then* applies the

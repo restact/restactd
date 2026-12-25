@@ -8,17 +8,17 @@ summary: >-
 ---
 # ADR-0024 — JavaScript scripting tier: embed-and-interpret, not compile
 
-Amended by [ADR-0202](0202-js-runner-web-platform-subset.md): the runner provides a pure-computation subset of the web platform as lazy native globals.
+See also [ADR-0202](0202-js-runner-web-platform-subset.md): the runner provides a pure-computation subset of the web platform as lazy native globals.
 
-Amended by [ADR-0161](0161-http-shaped-verbs-in-the-reference-host.md): the runner frame gains mode `0x03`, which runs an HTTP verb's `handle` and applies its return as the response.
+See also [ADR-0161](0161-http-shaped-verbs-in-the-reference-host.md): the runner frame gains mode `0x03`, which runs an HTTP verb's `handle` and applies its return as the response.
 
-Amended by [ADR-0167](0167-js-runner-tick-cap-from-the-embedder.md): an embedder without wasm fuel can lower the tick cap in sub-decision 4 through one WASI environment value.
+See also [ADR-0167](0167-js-runner-tick-cap-from-the-embedder.md): an embedder without wasm fuel can lower the tick cap in sub-decision 4 through one WASI environment value.
 
-Amended by [ADR-0171](0171-js-runner-per-call-heap-cap.md): the runner frame gains an options flag (bit `0x80` of the mode byte) that adds a per-call heap cap, which can only lower the 24 MiB heap.
+See also [ADR-0171](0171-js-runner-per-call-heap-cap.md): the runner frame gains an options flag (bit `0x80` of the mode byte) that adds a per-call heap cap, which can only lower the 24 MiB heap.
 
-Amended by [ADR-0179](0179-js-heap-exhaustion-is-memory-limit.md): a script that exhausts the heap answers `memory-limit` (`507`) instead of `script-error`.
+See also [ADR-0179](0179-js-heap-exhaustion-is-memory-limit.md): a script that exhausts the heap answers `memory-limit` (`507`) instead of `script-error`.
 
-Amended by [ADR-0193](0193-startup-seeding.md) (D1): the example JavaScript verbs are seed content from `examples/playground/examples/` ([ADR-0194](0194-no-builtin-site.md)), applied through `RESTACT_SEED_DIRS`; the host builds none of them.
+See also [ADR-0193](0193-startup-seeding.md) (D1): the example JavaScript verbs are seed content from `examples/playground/examples/` ([ADR-0194](0194-no-builtin-site.md)), applied through `RESTACT_SEED_DIRS`; the host builds none of them.
 
 ## Context
 

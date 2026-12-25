@@ -6,11 +6,11 @@ summary: >-
 ---
 # ADR-0046 — The `atomic-invocation` consistency level (opt-in)
 
-Amended by [ADR-0208](0208-verb-side-object-delete.md): the atomic write set holds a verb's delete as well as its puts; a discarded set that held a delete answers `409 conflict` (nothing commits, the object remains, no `onDelete`), while a put-only discarded set stays silent.
+See also [ADR-0208](0208-verb-side-object-delete.md): the atomic write set holds a verb's delete as well as its puts; a discarded set that held a delete answers `409 conflict` (nothing commits, the object remains, no `onDelete`), while a put-only discarded set stays silent.
 
-Amended by [ADR-0161](0161-http-shaped-verbs-in-the-reference-host.md): an HTTP verb's frame is always atomic, whatever the consistency level.
+See also [ADR-0161](0161-http-shaped-verbs-in-the-reference-host.md): an HTTP verb's frame is always atomic, whatever the consistency level.
 
-Amended by [ADR-0184](0184-filesystem-batch-rolls-back-on-error.md): the filesystem store's batch rolls back on a write error.
+See also [ADR-0184](0184-filesystem-batch-rolls-back-on-error.md): the filesystem store's batch rolls back on a write error.
 
 ## Context
 

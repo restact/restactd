@@ -19,8 +19,6 @@ ADR-0143, ADR-0147, ADR-0151, ADR-0152, ADR-0159, ADR-0161, ADR-0162, ADR-0187.
 
 `wit/` gains four functions in `interface object`. This is additive under ADR-0116. The x-restact `featureToken` enum gains `object-delete`.
 
-
-
 ## Context
 
 A verb could set, remove and write binary values through the `object` capability (ADR-0023, ADR-0127, #227). It could
@@ -88,8 +86,8 @@ ADR-0199 D6 anticipated this: "A verb-side delete must call the same body."
     the object. `delete-at` of the bound object is `delete()`.
   - At `atomic-invocation`, and in every HTTP frame (ADR-0161 D9), both join the write set and commit all-or-nothing
     with it. The store batch (ADR-0184) gains delete operations on Mem, Fs and PostgreSQL. `onDelete` boundaries and
-    tombstones are recorded before the batch; hooks fire after it (ruled 2026-12-20: the delete joins the write set; the alternative, refusal with
-    `unsupported-consistency` in atomic frames, was not taken).
+    tombstones are recorded before the batch; hooks fire after it (the alternative, refusal with
+    `unsupported-consistency` in atomic frames, was rejected).
   - A discarded atomic write set that held a delete answers `409 conflict` (nothing commits, the object remains, no
     `onDelete` fires), where a put-only discarded set keeps ADR-0046's silent discard.
 - **D6. Reads after a delete.**
@@ -123,7 +121,7 @@ ADR-0199 D6 anticipated this: "A verb-side delete must call the same body."
     unconditionally. The Events draft's auto-publish rule, which names `delete`/`delete-at` for a
     `targeted-invalidation` server, adds nothing here. This host withholds `targeted-invalidation` under process
     isolation and still publishes.
-  - An effective `remove-bytes` publishes `onChange` and fires its hook, as ADR-0157 does for a binary write (ruled 2026-12-20; one switch, `remove_bytes_announces`).
+  - An effective `remove-bytes` publishes `onChange` and fires its hook, as ADR-0157 does for a binary write (one switch, `remove_bytes_announces`).
   - A refused delete, a trapped invocation, a cancelled pending create and a no-op removal fire and publish nothing.
 - **D10. Both backends.**
   - The executor carries the resolved binding mode, defaulting to `strict` so a missing setting can only refuse more.

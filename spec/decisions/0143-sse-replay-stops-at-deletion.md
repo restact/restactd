@@ -65,8 +65,8 @@ HTTP API direct. The `restact mcp` bridge forwards the 503 as a tool error with 
 ## Residual risk
 
 Live delivery, subscriptions and the isolation republish stop at the deletion floor too
-([ADR-0156](0156-deletion-floor-beyond-replay.md) D6 to D8, which records what remains). A reader revoked and
-then re-granted can see the earlier incarnation (restact/restact#78).
+([ADR-0156](0156-deletion-floor-beyond-replay.md) D6 to D8, which records what remains). Replay also stops at
+an authorization change; [ADR-0158](0158-sse-replay-authorization-floor.md) lists what remains there.
 
 ## References
 
