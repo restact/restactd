@@ -495,11 +495,10 @@ enum Also {
 }
 
 pub(crate) struct Capped {
-    pub(crate) b: Backend,
     pub(crate) store: Arc<dyn Store>,
     _dir: Option<tempfile::TempDir>,
-    #[cfg(feature = "postgres")]
-    _pg: Option<std::sync::RwLockReadGuard<'static, ()>>,
+    /// Holds the shared-database lock for both nodes. Taking it a second time deadlocks once a writer waits.
+    pub(crate) b: Backend,
 }
 
 /// One store per backend with these per-owner caps; `b` is its plain backend, for cleanup.
@@ -515,8 +514,6 @@ pub(crate) fn capped_with(objects: Option<u64>, storage: Option<u64>) -> Vec<Cap
     let (plain, mut spare) = backends_with_spare(1);
     for b in plain {
         let dir = (b.name == "fs").then(|| tempfile::tempdir().expect("tempdir"));
-        #[cfg(feature = "postgres")]
-        let mut pg = None;
         let store: Arc<dyn Store> = match b.name {
             "mem" => Arc::new(MemStore::with_caps(objects, storage)),
             "fs" => {
@@ -526,7 +523,6 @@ pub(crate) fn capped_with(objects: Option<u64>, storage: Option<u64>) -> Vec<Cap
             #[cfg(feature = "postgres")]
             _ => {
                 let url = std::env::var("RESTACT_DATABASE_URL").expect("the postgres leg has a URL");
-                pg = Some(crate::tests::grants_tests::PG_SHARED.read().unwrap_or_else(|e| e.into_inner()));
                 let budget = spare.take().expect("the reserved units");
                 let backend = crate::pg::test_support::backend_in(budget, &url).expect("connect");
                 Arc::new(crate::pg::PgStore::from_backend_with_caps(backend, objects, storage))
@@ -534,13 +530,7 @@ pub(crate) fn capped_with(objects: Option<u64>, storage: Option<u64>) -> Vec<Cap
             #[cfg(not(feature = "postgres"))]
             other => panic!("unknown backend {other}"),
         };
-        out.push(Capped {
-            b,
-            store,
-            _dir: dir,
-            #[cfg(feature = "postgres")]
-            _pg: pg,
-        });
+        out.push(Capped { store, _dir: dir, b });
     }
     out
 }

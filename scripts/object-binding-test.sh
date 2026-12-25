@@ -139,6 +139,9 @@ refuse_cascade_checks() {
   code "[$m] DELETE of the verb's code with _cascade=refuse -> 400" 400 -X DELETE "$u:do/code?_cascade=refuse"
   body "[$m] ... naming the parameter" '"parameter":"_cascade"' -X DELETE "$u:do/code?%5Fcascade=refuse"
   code "[$m] PUT policy with _cascade=refuse -> 400" 400 -X PUT -H "$JA" -d '{"execute":["owner"]}' "$u:do/policy?_cascade=refuse"
+  code "[$m] DELETE of the verb's code with an unknown parameter -> 400" 400 -X DELETE "$u:do/code?zz=1"
+  body "[$m] ... naming it" '"parameter":"zz"' -X DELETE "$u:do/code?zz=1"
+  code "[$m] GET meta with an unknown parameter -> 400" 400 "$u:do/meta?zz=1"
   code "[$m] the verb stays after them" 200 "$u:do/code"
   if [ "$m" = strict ]; then
     code  "[$m] DELETE refusing the cascade -> 409" 409 -X DELETE "$u?_cascade=refuse"
