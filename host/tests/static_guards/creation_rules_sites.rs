@@ -7,7 +7,7 @@ use crate::rust_source::blank_source;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
-const CHECKS: [&str; 10] = [
+const CHECKS: [&str; 21] = [
     "check_object_size",
     "check_object_size_with",
     "check_object_size_stamped",
@@ -18,10 +18,21 @@ const CHECKS: [&str; 10] = [
     "storage_over_cap",
     "no_subject_refusal",
     "NO_SUBJECT_REFUSAL",
+    "refuse_new_object_depth",
+    "past_new_object_depth",
+    "check_creation_gate",
+    "creation_gate_anchor",
+    "creation_gate_at_call",
+    "require_resolved",
+    "authorize_policy_write",
+    "check_object_write",
+    "connector_birth_refusal",
+    "connector_birth_check",
+    "birth_policy_refusal",
 ];
 
 /// (file under host/src, check, calls).
-const PINNED: [(&str, &str, usize); 12] = [
+const PINNED: [(&str, &str, usize); 30] = [
     // A startup seed is sized when it is planned, before there is an executor.
     ("seed.rs", "check_object_size_stamped", 1),
     // Commit rechecks, under the locks, of writes already admitted at the call; and the shared scope, which
@@ -31,14 +42,43 @@ const PINNED: [(&str, &str, usize); 12] = [
     ("wasm_exec.rs", "check_object_size", 4),
     ("wasm_exec.rs", "check_object_size_with", 1),
     ("wasm_exec.rs", "no_subject_refusal", 1),
+    ("wasm_exec.rs", "past_new_object_depth", 2),
+    ("wasm_exec.rs", "creation_gate_anchor", 2),
+    ("wasm_exec.rs", "connector_birth_refusal", 2),
+    // The same rechecks, a held `set-at` of a stored row, and a held removal, which creates nothing.
+    ("wasm_exec.rs", "check_creation_gate", 2),
+    ("wasm_exec.rs", "require_resolved", 4),
+    ("wasm_exec.rs", "check_object_write", 3),
     // `admit_creation`, the commit recheck of count then guard.
     ("wasm_exec/ancestry.rs", "check_object_count", 1),
     ("wasm_exec/ancestry.rs", "guard_creation", 1),
-    // Seal checks the stored size again after its backend write; the other two are wrappers.
+    // Seal checks the stored size again after its backend write; the other three are calls inside wrappers.
     ("wasm_exec/data.rs", "check_object_size", 1),
     ("wasm_exec/data.rs", "check_object_size_stamped", 1),
     ("wasm_exec/data.rs", "check_object_size_with", 1),
     ("wasm_exec/data.rs", "storage_over_cap", 1),
+    // Seal asks the depth of a new slot before its refusal of reserved paths, an order the list does not have.
+    ("wasm_exec/data.rs", "refuse_new_object_depth", 1),
+    // The bound `set` asks the mount rule before the gate, an order the list does not have; and the refusal of a
+    // hidden row asks whether the path is past the depth.
+    ("wasm_exec/data.rs", "past_new_object_depth", 3),
+    ("wasm_exec/data.rs", "creation_gate_at_call", 2),
+    ("wasm_exec/data.rs", "connector_birth_check", 1),
+    // A permission query, which writes nothing, and the wrapper of the bound `set`.
+    ("wasm_exec/data.rs", "check_creation_gate", 2),
+    // The gates of a stored row (JSON write, seal, binary write), and the wrapper `check_creation_gate`.
+    ("wasm_exec/data.rs", "creation_gate_anchor", 4),
+    // Those three stored-row gates, plus a delete, a binary removal, the bound policy and a permission query.
+    ("wasm_exec/data.rs", "require_resolved", 7),
+    // Stored rows: seal and the JSON write.
+    ("wasm_exec/data.rs", "authorize_policy_write", 2),
+    ("wasm_exec/data.rs", "check_object_write", 2),
+    // A stored row with no owner on the secrets mount.
+    ("wasm_exec/data.rs", "birth_policy_refusal", 1),
+    // Removing a stored row's '$policy', and the wrapper `connector_birth_check`.
+    ("wasm_exec/data.rs", "connector_birth_refusal", 2),
+    // The wrapper `refuse_new_object_depth`.
+    ("wasm_exec/types.rs", "past_new_object_depth", 1),
 ];
 
 const LIST: &str = "wasm_exec/creation.rs";
