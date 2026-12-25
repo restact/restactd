@@ -790,6 +790,18 @@ pub(crate) fn mount_matches(pattern: &str, path: &str) -> bool {
     pat.len() == seg.len() && pat.iter().zip(seg.iter()).all(|(p, s)| is_wild_segment(p) || p == s)
 }
 
+/// What every write below a secrets mount path is told. It names neither the path nor the pattern.
+pub(crate) const BELOW_MOUNT_REFUSAL: &str = "an object cannot be written below a secrets mount path; \
+     a secret's name has no '/', and its value is sent to the 'seal' verb";
+
+/// Is `path` below a slot: does a proper prefix of it match the mount? Nothing is written there (restactd#2531).
+pub(crate) fn below_mount(pattern: &str, path: &str) -> bool {
+    let slot = pattern.split('/').filter(|s| !s.is_empty()).count();
+    let segments: Vec<&str> = path.split('/').filter(|s| !s.is_empty()).collect();
+    // A mount of no segments has nothing below it: its empty prefix would match every path.
+    slot > 0 && segments.len() > slot && mount_matches(pattern, &segments[..slot].join("/"))
+}
+
 pub(crate) fn is_wild_segment(seg: &str) -> bool {
     seg.len() > 2 && seg.starts_with('{') && seg.ends_with('}')
 }
@@ -832,6 +844,11 @@ pub(crate) fn warn_shadowed_seal(shadowed: &[crate::registry::Shadowed]) {
 /// refusal and `DELETE`), so those sites cannot drift apart. Always `false` with no mount configured.
 pub(crate) fn is_mount_path(state: &crate::app_state::AppState, object_path: &str) -> bool {
     state.secrets_mount.as_deref().is_some_and(|pattern| mount_matches(pattern, object_path))
+}
+
+/// [`below_mount`] under the configured mount, as the HTTP layer asks it.
+pub(crate) fn is_below_mount_path(state: &crate::app_state::AppState, object_path: &str) -> bool {
+    state.secrets_mount.as_deref().is_some_and(|pattern| below_mount(pattern, object_path))
 }
 
 /// Is `name` the `value` member of an object under the configured mount? A slot's value
@@ -1212,6 +1229,31 @@ mod tests {
         assert_eq!(secrets_mount_pattern(Some("file:/tmp/x.json"), None), None, "url only (partial)");
         assert_eq!(secrets_mount_pattern(None, Some(m)), None, "mount only (partial)");
         assert_eq!(secrets_mount_pattern(Some("file:/tmp/x.json"), Some(m)), Some(m.to_string()), "both set");
+    }
+
+    #[test]
+    fn below_mount_is_a_proper_prefix_match() {
+        let two = "ws/{ws}/secrets/{group}/{name}";
+        for (pattern, path, want) in [
+            ("ws/{ws}/secrets/{name}", "ws/w1/secrets/one", false),
+            ("ws/{ws}/secrets/{name}", "ws/w1/secrets", false),
+            ("ws/{ws}/secrets/{name}", "ws/w1", false),
+            ("ws/{ws}/secrets/{name}", "ws", false),
+            ("ws/{ws}/secrets/{name}", "", false),
+            ("ws/{ws}/secrets/{name}", "ws/w1/secrets/one/deep", true),
+            ("ws/{ws}/secrets/{name}", "ws/w1/secrets/one/deep/er", true),
+            ("ws/{ws}/secrets/{name}", "ws/w1/Secrets/one/deep", false),
+            ("ws/{ws}/secrets/{name}", "WS/w1/secrets/one/deep", false),
+            ("ws/{ws}/secrets/{name}", "ws/w1/secret/one/deep", false),
+            (two, "ws/w1/secrets/one", false),
+            (two, "ws/w1/secrets/one/deep", false),
+            (two, "ws/w1/secrets/one/deep/er", true),
+            ("{name}", "top", false),
+            ("{name}", "a/b", true),
+            ("/", "a/b", false),
+        ] {
+            assert_eq!(below_mount(pattern, path), want, "{pattern} {path}");
+        }
     }
 
     #[test]

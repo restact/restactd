@@ -200,6 +200,7 @@ R1. **The `value` member is never persisted** — in any store, any log, any eve
     value path, and the refusal lives in the shared write core so in-process and
     `RESTACT_ISOLATION=process` behave identically; a **non-JSON (blob) PUT** on a mount path is
     refused — a blob is content-addressed stored bytes, i.e. a persisted value.
+    **Every write of an object below a mount path** is refused too (2026-12-24 amendment).
     **`version` is mediation-owned**, the second reserved member on mount paths: a
     PUT naming `version`, and any verb-tier write naming it, is refused — otherwise any
     write-granted principal could PUT `{"version":"99"}`, desyncing the reference from the
@@ -471,3 +472,13 @@ Choices the ruling and the draft leave to the server:
 No change to `wit/` or to the x-restact schema. Reach: the HTTP API; `restact call` works unchanged, with the value from
 standard input; `restact mcp` hides and refuses `seal`; the plugin skills change in text only. Conformance: `OPT/SECRETS-SEAL*` and
 `OPT/SECRETS-PUT-VALUE`, gated on `secrets-management`; `OPT/SECRETS-BIRTH-POLICY` creates its references through `seal` as well.
+
+## Amendment (2026-12-24, restactd#2531): nothing is written below a mount path
+
+A write that would create or change an object below a mount path is refused `invalid-input`, whichever member it
+names and whether the data plane or a verb sends it. The data plane answers `400`; a verb that does not handle the
+error answers `422`, as for any `invalid-input`. Before, `ws/w1/secrets/one/deep` was an ordinary
+object, so a secret sent there was stored readable with a success answer. The refusal is decided from the path and
+the configured pattern, before accessor dispatch and before any store read, so it says nothing about what is
+stored. Objects already there can be read and deleted, and a mount configured over them still boots. A path that
+does not reach a slot, such as a misspelt one, stays an ordinary object.
