@@ -1614,9 +1614,9 @@ POST are atomic (a verb another caller made in between is a 412, not a replaceme
 answered 404/405/501 is reported as a refusal that says the host does not offer the reference deployment
 profile (`verb-reference-deployment`, ADR-0108 D13) and not to retry.
 
-**Accessor read-boundary warning.** `deploy_verb` and `set_verb_policy` pass on a `Restact-Warning`
-header from the host. Each known `accessor-read-boundary` member becomes a model-visible text block
-beginning `Warning:`, and its code is appended to the structured `warnings` array beside any D12 text. The
+**Host warnings.** `deploy_verb`, `set_verb_policy` and `set_verb_props` pass on a `Restact-Warning`
+header from the host. Each known member (`accessor-read-boundary`, `property-overlap`) becomes a model-visible
+text block beginning `Warning:`, and its code is appended to the structured `warnings` array beside any D12 text. The
 header is advisory and never changes the result's success. The parser keeps only members it knows, from
 fixed vocabularies, and rebuilds the text itself, so nothing the host wrote reaches the model.
 
@@ -1690,7 +1690,7 @@ bridge-side, so one rule holds on every path-shaped argument.
 
 | Tool | Host call | Gate |
 |---|---|---|
-| `get_verb {object, verb, source?}` | `GET :meta`, `GET :policy`, `GET :props` (only with `data-properties`, or `verb-conditional-requests` for the validator), with `source: true` `GET :code` | read |
+| `get_verb {object, verb, source?}` | `GET :meta`, `GET :policy`, `GET :props` (only with `data-properties`), with `source: true` `GET :code` | read |
 | `verb_history {object, verb}` | `GET :history` (newest first, unreordered) | read |
 | `rollback_verb {object, verb, sha256, sourceSha256?, sourceMediaType?}` | `POST :rollback` | `ALLOW_DEPLOY` |
 | `set_verb_policy {object, verb, policy}` | `PUT :policy` | `ALLOW_VERB_ADMIN` |
@@ -1701,7 +1701,7 @@ bridge-side, so one rule holds on every path-shaped argument.
   string) and bounded by `RESTACT_MCP_MAX_SOURCE_BYTES` (positive integer, default 262144, inclusive,
   counts bytes). Over the bound is a tool error naming the knob, never a truncation, and the read is
   abandoned at the bound so a huge source is not held whole. A non-UTF-8 body is a tool error.
-- **`get_verb` returns `props`** (the data properties with `default`/`acl`, which `:meta` never carries) from `GET :props`, read only when the host advertises `data-properties` (or `verb-conditional-requests`, which needs the validator); otherwise the feature is absent and nothing is said. Unlike policy, where only 401/403 is soft, any non-2xx on props becomes `propsUnreadable` ("HTTP n", or "no status"), so a verb stays readable when its properties are not. A `meta` member already named `policy` or `props` wins; the facet read then lands under `policyFacet`/`propsFacet`.
+- **`get_verb` returns `props`** (the data properties with `default`/`acl`, which `:meta` never carries) from `GET :props`, read only when the host advertises `data-properties`; otherwise the feature is absent and nothing is said. Unlike policy, where only 401/403 is soft, any non-2xx on props becomes `propsUnreadable` ("HTTP n", or "no status"), so a verb stays readable when its properties are not. A `meta` member already named `policy` or `props` wins; the facet read then lands under `policyFacet`/`propsFacet`. The other members the bridge adds (`reachable`, `policyUnreadable`, `propsUnreadable`, `source`, `etags`) replace a `meta` member of the same name.
 - **`get_verb` also returns the policy** (`:meta` carries none). On 401/403 the answer keeps the
   meta (and source) and says the policy was "not readable"; any other policy failure is a tool
   error.
@@ -1939,7 +1939,7 @@ A successful verb or object body is returned byte-exact by its Content-Type, the
 tool, `call_function`, `call_action`, `get_object` (`_meta.etag` kept) and `resources/read` (`tools::body_result`,
 `resources::body_to_read_result`). Let the essence be the media type before `;`, lowercased.
 
-- JSON (`application/json`, `*+json`) that parses with no repeated member name at any depth (ADR-0153 D1):
+- JSON (`application/json`, `text/json`, `*+json`) that parses with no repeated member name at any depth (ADR-0153 D1):
   one text block holding the body exactly as received plus `structuredContent` (the parsed value) for an
   object. A repeated name, or unparseable UTF-8, falls to text, so the text and `structuredContent` never
   disagree.
@@ -1947,10 +1947,10 @@ tool, `call_function`, `call_action`, `get_object` (`_meta.etag` kept) and `reso
   `structuredContent`.
 - Everything else, and non-UTF-8 text: base64 of the exact bytes as an `image` block (`image/*`), an `audio`
   block (`audio/*`), or an embedded `resource` blob carrying the Content-Type verbatim and the request's URL.
-- An absent or `application/octet-stream` type is classified by content (JSON, then UTF-8 text, then a blob
-  typed `application/octet-stream`); see SPEC-GAPS (l).
-- `resources/read` returns JSON and text as text contents carrying the declared Content-Type verbatim
-  (`application/json` for JSON whose type was absent or octet-stream), and anything else as blob contents.
+- An absent or `application/octet-stream` type is never JSON, even when the body parses: UTF-8 is text, and anything
+  else a blob typed `application/octet-stream`; see SPEC-GAPS (l).
+- `resources/read` returns JSON and text as text contents carrying the declared Content-Type verbatim (none for an
+  absent or octet-stream type), and anything else as blob contents.
 
 No `{"$raw":...}` wrapper appears in a success result. Problem bodies, and the admin, registration and forge
 tools that read the host's own JSON endpoints, keep their shapes. A `2xx` from one of those endpoints

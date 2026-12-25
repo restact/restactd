@@ -221,7 +221,7 @@ async fn every_covered_response_is_private() {
                 .register_native_verb("q:fine", produces(VerbKind::Function, "application/json"), answers("{}")),
         )
     };
-    let site = build(under("p", &log, refuse_word));
+    let site = build(check_objects(under("p", &log, refuse_word), Scope::under("o"), &log, refuse_word));
     let plain = build(HostBuilder::new());
     if js_runner().is_some() {
         let src = "function handle(i){ response.setHeader('Cache-Control', 'no-store'); return {body: 'x'}; }";
@@ -230,11 +230,13 @@ async fn every_covered_response_is_private() {
     for s in [&site, &plain] {
         let r = req(s, "PUT", "/act/p/obj", &[], Some(json!({"n": 1}))).await;
         assert!(r.status.is_success(), "{}", r.text);
+        let r = req(s, "PUT", "/act/o/obj", &[], Some(json!({ "n": WORD }))).await;
+        assert!(r.status.is_success(), "{}", r.text);
     }
     let tag = field(&get(&site, "p:fine").await, header::ETAG).expect("tag").to_string();
     let tag = tag.as_str();
     type Read<'a> = (&'a str, &'a str, &'a [(&'a str, &'a str)], u16);
-    let cells: [Read<'_>; 7] = [
+    let cells: [Read<'_>; 9] = [
         ("GET", "p:fine", &[], 200),
         ("GET", "p:fine", &[("if-none-match", tag)], 304),
         ("GET", "p:nothing", &[], 404),
@@ -242,6 +244,8 @@ async fn every_covered_response_is_private() {
         ("GET", "p:bad", &[], 422),
         ("POST", "p:act", &[], 200),
         ("GET", "p/obj", &[], 200),
+        ("GET", "o/obj", &[], 422),
+        ("HEAD", "o/obj", &[], 422),
     ];
     let mut shared = Vec::new();
     for (method, route, fields, status) in cells {

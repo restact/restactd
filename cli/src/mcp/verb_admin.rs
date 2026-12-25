@@ -90,6 +90,20 @@ fn success(text: String, structured: Value) -> CallToolResult {
     result
 }
 
+/// `success`, with each host warning as its own text block and its code in `warnings`, which is absent without any.
+fn success_with_warnings(
+    text: String,
+    mut structured: Value,
+    warnings: &[restact::warning::Warning],
+) -> CallToolResult {
+    if !warnings.is_empty() {
+        structured["warnings"] = json!(warnings.iter().map(restact::warning::Warning::code).collect::<Vec<_>>());
+    }
+    let mut result = success(text, structured);
+    result.content.extend(warnings.iter().map(|w| ContentBlock::text(format!("Warning: {}", w.text()))));
+    result
+}
+
 /// Validate `object` + `verb` and resolve them to the route discovery names. An alias
 /// spelling resolves to the discovery route; a route that is neither listed nor deployed is
 /// `invalid_params` (discovery, then an unauthenticated `OPTIONS`, are the only requests made).
@@ -121,7 +135,7 @@ async fn resolve_route_conditional(
         Err(timed_out) => return Ok(Err(timed_out)),
     };
     let conditional = doc.service.has_feature(restact::host::VERB_CONDITIONAL_REQUESTS);
-    let props = conditional || doc.service.has_feature(DATA_PROPERTIES);
+    let props = doc.service.has_feature(DATA_PROPERTIES);
     resolve_in(host, bearer, &doc, &route).await.map(|found| found.map(|r| (r, conditional, props)))
 }
 
@@ -298,18 +312,7 @@ pub(crate) async fn call(
                          keeps its current value).",
                         set.join(", ")
                     );
-                    let mut structured = json!({"route": route, "set": set});
-                    if !warnings.is_empty() {
-                        structured["warnings"] = json!(warnings
-                            .iter()
-                            .map(|_| restact::warning::AccessorReadBoundary::CODE)
-                            .collect::<Vec<_>>());
-                    }
-                    let mut result = success(text, structured);
-                    result
-                        .content
-                        .extend(warnings.iter().map(|w| ContentBlock::text(format!("Warning: {}", w.text()))));
-                    Ok(result)
+                    Ok(success_with_warnings(text, json!({"route": route, "set": set}), &warnings))
                 }
                 Ok(Invocation::Problem(problem)) => Ok(problem_result(problem)),
                 Err(err) => tools::host_failure(err),
@@ -336,9 +339,11 @@ pub(crate) async fn call(
                 return Ok(result);
             }
             match reply {
-                Ok(Invocation::Ok { .. }) => {
-                    Ok(success(format!("Replaced the data properties of '{route}'."), json!({"route": route})))
-                }
+                Ok(Invocation::Ok { warnings, .. }) => Ok(success_with_warnings(
+                    format!("Replaced the data properties of '{route}'."),
+                    json!({"route": route}),
+                    &warnings,
+                )),
                 Ok(Invocation::Problem(problem)) => Ok(problem_result(problem)),
                 Err(err) => tools::host_failure(err),
             }
@@ -517,7 +522,7 @@ async fn get_verb(
 
     // `meta` carries no data-property default/acl and no other tool reads them, so the body
     // is returned here; the same GET supplies the `if_match` validator.
-    // Read only where the host offers data properties (or the validator is wanted); else the feature is absent.
+    // Read only where the host offers data properties; else the feature is absent.
     if read_props {
         let reply = call.verb_get(route, "props").await;
         if let Some(result) = tools::not_json_error("GET", &format!("/act/{route}/props"), false, &reply) {

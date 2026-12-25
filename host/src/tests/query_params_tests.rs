@@ -5,7 +5,7 @@
 
 use crate::http_verb::HttpDecl;
 use crate::query_params::{
-    admit, builtin_refusal, request_only_refusal, ParsedQuery, QueryRefusal, PRE_DISPATCH_NAMES,
+    admit, builtin_refusal, property_refusal, request_only_refusal, ParsedQuery, QueryRefusal, PRE_DISPATCH_NAMES,
 };
 use crate::wasm_exec::{InvokeError, VerbKind};
 use crate::Preconditions;
@@ -227,6 +227,37 @@ fn a_built_in_refusal_bounds_and_escapes_the_name() {
     assert!(e.detail.len() < 200, "{}", e.detail.len());
     let e = builtin(&[], "a%0Ab=1").expect("refused");
     assert!(e.detail.contains("a\\nb") && !e.detail.contains('\n'), "{:?}", e.detail);
+}
+
+#[test]
+fn a_verb_property_refuses_every_name_and_reports_one() {
+    let named = |raw: &str| property_refusal(&ParsedQuery::parse(raw)).map(|r| r.parameter);
+    for none in ["", "&&"] {
+        assert_eq!(named(none), None, "{none:?}");
+    }
+    for (raw, want) in [
+        ("zz=1", "zz"),
+        ("input=1", "input"),
+        ("=1", ""),
+        ("zz=1&aa=1", "zz"),
+        ("zz=1&_x=1&access_token=t", "_x"),
+        ("access_token=t&_cascade=refuse", "access_token"),
+        ("zz=1&%5Fcascade=refuse", "_cascade"),
+    ] {
+        assert_eq!(named(raw).as_deref(), Some(want), "{raw}");
+    }
+    let detail = |raw: &str| property_refusal(&ParsedQuery::parse(raw)).expect("refused").detail;
+    assert!(detail("zz=1").contains("a verb property takes no parameters"), "{}", detail("zz=1"));
+    assert!(detail("_cascade=x").contains("only the DELETE of an object takes it"), "{}", detail("_cascade=x"));
+}
+
+#[test]
+fn an_escaped_refusal_escapes_the_name_alone() {
+    let r = property_refusal(&ParsedQuery::parse("bad%01=1")).expect("refused");
+    assert_eq!(r.parameter, "bad\u{1}");
+    let detail = r.detail.clone();
+    let e = r.escaped();
+    assert_eq!((e.parameter.as_str(), e.detail), ("bad\\u{1}", detail));
 }
 
 #[test]

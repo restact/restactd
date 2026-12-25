@@ -5,7 +5,7 @@
 
 use crate::grant_support::*;
 use restact::grant::{
-    keychain_error, remove, secret_location_warning, FileStore, GrantRecord, GrantSession, GrantStore, KeychainStore,
+    keychain_error, secret_location_warning, FileStore, GrantRecord, GrantSession, GrantStore, KeychainStore,
     MemoryVault, Secret, SecretStore, StoreKind,
 };
 use restact::testing::bounded;
@@ -177,63 +177,40 @@ async fn keychain_missing_secret_and_ended_records() {
     assert!(e.exit_code() == 4 && h.requests().is_empty());
 }
 
-#[tokio::test]
-async fn keychain_remove_revoke_and_delete_errors() {
-    // Happy path: revokes, deletes vault & file, never reads secret from vault.
-    let h = grant_host(900).await;
+#[test]
+fn keychain_delete_and_delete_errors() {
+    // Delete clears vault and file, and never reads the secret from the vault.
     let d = Dir::new("kc-rm");
     let v = MemoryVault::new();
     let s = store(&d, &v);
-    s.save(CTX, &rec(&h.url(), Some(SECRET0))).unwrap();
-    bounded(remove(&s, CTX, USER_TOKEN, false)).await.unwrap();
-    assert_eq!(h.to("DELETE", &format!("/act/tokens/grants/{GRANT_ID}")).len(), 1);
+    s.save(CTX, &rec("http://127.0.0.1:1", Some(SECRET0))).unwrap();
+    s.delete(CTX).unwrap();
     assert!(v.peek(GRANT_ID).is_none() && !d.grant_file(CTX).exists());
-    assert!(v.ops().into_iter().all(|o| !o.starts_with("get ")), "remove never reads secret");
+    assert!(v.ops().into_iter().all(|o| !o.starts_with("get ")), "delete never reads the secret");
 
-    // Host refuses revoke (500) -> keeps vault secret and file.
-    let h = grant_host(900).await;
-    h.with(|st| st.delete_status = 500);
-    let d = Dir::new("kc-rm-keep");
-    let v = MemoryVault::new();
-    let s = store(&d, &v);
-    s.save(CTX, &rec(&h.url(), Some(SECRET0))).unwrap();
-    bounded(remove(&s, CTX, USER_TOKEN, false)).await.unwrap_err();
-    assert!(v.peek(GRANT_ID).as_deref() == Some(SECRET0) && d.grant_file(CTX).exists());
-
-    // Missing keychain item still allows remove.
-    let h = grant_host(900).await;
+    // A record with no vault item still deletes.
     let d = Dir::new("kc-rm-damaged");
     let v = MemoryVault::new();
-    FileStore::new(&d.config()).save(CTX, &rec(&h.url(), None)).unwrap();
-    bounded(remove(&store(&d, &v), CTX, USER_TOKEN, false)).await.unwrap();
+    FileStore::new(&d.config()).save(CTX, &rec("http://127.0.0.1:1", None)).unwrap();
+    store(&d, &v).delete(CTX).unwrap();
     assert!(!d.grant_file(CTX).exists());
 
-    // Direct delete vault failure -> exit 2 naming Keychain, keeps file.
+    // A failed vault delete keeps the file, names the Keychain and the security command, and shows no secret.
     let d = Dir::new("kc-rm-err");
     let v = MemoryVault::new();
     let s = store(&d, &v);
     s.save(CTX, &rec("http://127.0.0.1:1", Some(SECRET0))).unwrap();
     v.fail_delete(true);
     let e = s.delete(CTX).unwrap_err();
-    assert!(e.exit_code() == 2 && e.to_string().contains("Keychain") && d.grant_file(CTX).exists());
-
-    // Vault delete fails after revoke -> says revoked & names security delete-generic-password command.
-    let h = grant_host(900).await;
-    let d = Dir::new("kc-rm-revoked");
-    let v = MemoryVault::new();
-    let s = store(&d, &v);
-    s.save(CTX, &rec(&h.url(), Some(SECRET0))).unwrap();
-    v.fail_delete(true);
-    let e = bounded(remove(&s, CTX, USER_TOKEN, false)).await.unwrap_err();
     let t = e.to_string();
+    assert!(!t.contains(SECRET0), "the error shows the grant secret");
     assert!(
         e.exit_code() == 2
-            && t.contains("was revoked")
-            && t.contains(&format!("security delete-generic-password -s restact -a {GRANT_ID}"))
-            && !t.contains(SECRET0),
+            && t.contains("Keychain")
+            && t.contains(&format!("security delete-generic-password -s restact -a {GRANT_ID}")),
         "{t}"
     );
-    assert_eq!(h.to("DELETE", &format!("/act/tokens/grants/{GRANT_ID}")).len(), 1);
+    assert!(d.grant_file(CTX).exists());
 }
 
 #[test]

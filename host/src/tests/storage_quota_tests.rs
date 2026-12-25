@@ -71,8 +71,10 @@ pub(crate) fn backends(cap: u64) -> Vec<Be> {
         },
     ];
     #[cfg(feature = "postgres")]
+    // The lock comes before the connection units, as in `grants_tests::backends`: the other order can deadlock.
+    let guard = crate::tests::grants_tests::PG_SHARED.read().unwrap_or_else(|e| e.into_inner());
+    #[cfg(feature = "postgres")]
     if let Some(store) = pg_store(Some(cap)) {
-        let guard = crate::tests::grants_tests::PG_SHARED.read().unwrap_or_else(|e| e.into_inner());
         v.push(Be { name: "postgres", store, _dir: None, _pg: Some(guard) });
     }
     // RESTACT_SQ_ONLY=postgres (or mem, fs) runs one backend, to see a single leg on its own.

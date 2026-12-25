@@ -4,7 +4,7 @@
 //! boot indexes stored modules without compiling them), so the call under test is the first use of a cold sha.
 //! The executor runs in `CompileMode::Child` with a stub child script that records each spawn (`COUNT`), the
 //! request it was sent (`in.<n>`) and its pid (`PIDS`), then acts as the test files say:
-//! - `gate.<n>` present: park until `go.<n>` appears;
+//! - `gate.<n>` present: park until `go.<n>` appears, or until `park` gives up;
 //! - `mode` or `mode.<n>` (the latter wins): `real` (default; the real child), `busy` (exit 3), `xcpu` (SIGXCPU),
 //!   `abrt` (SIGABRT, the memory class), `refused` (a refusal frame) or `crash` (garbage on stdout, a failed hand-off).
 //!
@@ -28,7 +28,8 @@ use crate::compile_cache::sched::{LazyNegativeCache, Scheduler, MAX_WAITING_FIRS
 use crate::compile_child::{ChildConfig, Class, CompileMode};
 use crate::store::MemStore;
 use crate::tests::compile_deploy_tests::{
-    call, deploy_at, gone, pids, read_lines, script, until, wat_unique, Reply, CHILD_WAIT, REQUEST_DEADLINE, SLOW_CPU,
+    call, deploy_at, gone, park, pids, read_lines, script, until, wat_unique, Reply, CHILD_WAIT, PARK_LOOKS,
+    REQUEST_DEADLINE, SLOW_CPU,
 };
 use crate::tests::grants_tests::uniq;
 use crate::tests::tree_deadline_tests::chain_component;
@@ -58,7 +59,7 @@ n=$(( $(wc -l < $d/COUNT 2>/dev/null || echo 0) + 1 ))
 echo s >> $d/COUNT
 cat > $d/in.$n
 echo $$ >> $d/PIDS
-if [ -e $d/gate.$n ]; then while [ ! -e $d/go.$n ]; do sleep 0.02; done; fi
+{park}
 m=real
 [ -e $d/mode ] && m=$(cat $d/mode)
 [ -e $d/mode.$n ] && m=$(cat $d/mode.$n)
@@ -71,7 +72,8 @@ case $m in
   *) exec {r} < $d/in.$n;;
 esac
 "#,
-            r = real.display()
+            r = real.display(),
+            park = park(PARK_LOOKS)
         ),
     );
     exe

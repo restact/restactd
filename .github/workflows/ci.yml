@@ -259,6 +259,8 @@ jobs:
         run: make check-cli-buildinfo
       - name: restact-sdk vendored WIT matches canonical wit/ (ADR-0036)
         run: make check-sdk-wit
+      - name: every guest example has an ABI golden (+ self-test)
+        run: make check-abi-goldens
       - name: host/wit is a byte-identical copy of wit/ (restact#485)
         run: make check-host-wit check-host-wit-selftest
       - name: wit/ declarations are unchanged (comments excepted)
@@ -821,8 +823,10 @@ jobs:
             . -> target
             examples/js-runner -> target
             examples/obj-probe -> target
+            examples/word-count -> target
             examples/http-probe-gated -> target
             examples/demo -> target
+            examples/obj-remove-probe -> target
       - name: non-incremental cargo (nightly)
         if: github.event_name == 'schedule'
         run: echo CARGO_INCREMENTAL=0 >> "$GITHUB_ENV"
@@ -849,11 +853,22 @@ jobs:
         uses: taiki-e/install-action@8ec25d6ca4de8cb6c8261af8377a9b9bab4fa112 # v2.91.5
         with:
           tool: cargo-component@0.21.1
-      # The HTTP-frame cells of `pg::events::tests::pg_` in the next step install the http-probe-gated verb.
+      # The HTTP-frame cells of `pg::events::tests::pg_` in the grants step below install the http-probe-gated verb.
       - name: Build http-probe-gated (for the HTTP-frame event tests)
         run: cd examples/http-probe-gated && cargo component build --release
+      # The grants step needs all four and `binary_reaction_tests` obj-probe; both set RESTACT_REQUIRE_DEMO, so a
+      # missing artifact fails instead of skipping. postgres-test.sh's compile-ceiling phase deploys the demo too.
+      - name: Build demo, obj-probe, obj-remove-probe and word-count (for the PostgreSQL tests)
+        run: |
+          (cd examples/demo && cargo component build --release)
+          (cd examples/obj-probe && cargo component build --release)
+          (cd examples/obj-remove-probe && cargo component build --release)
+          (cd examples/word-count && cargo component build --release)
       - name: grants tests against PostgreSQL (--features postgres)
+        # A test that hangs ends here, not at the job's limit.
+        timeout-minutes: 20
         env:
+          RESTACT_REQUIRE_DEMO: "1"
           RESTACT_DATABASE_URL: postgres://postgres:restact@127.0.0.1:5432/restact
           RESTACT_PG_ALLOW_PLAINTEXT: "1"
           RESTACT_TEST_REQUIRE_PG: "1"
@@ -890,11 +905,13 @@ jobs:
         # `anchor_create_race` races a creation against an anchor's delete and `creation_parent_lock` against the creation of a missing parent, across two nodes too; `pg::coordinator::tests` is the shared advisory lock.
         # `wasm_exec::data::tests` runs the order-by placement cells on PostgreSQL too (each makes its own scratch database), static-column guard included.
         # `pg::reset_lock_tests` is the operator reset's table order against the store's writers; each test makes its own scratch database.
-        # `path_depth_tests` runs the new-object depth limit's native-verb and data-plane cells on PostgreSQL too (the obj-probe cells need a component built later in this job).
+        # `pg::identity_key_tests` is the identity key and mode records, each test on its own scratch database. Run beside the `pg_fr_` cells it also covers the tests' connection budget (restactd#1644).
+        # `path_depth_tests` runs the new-object depth limit's native-verb and data-plane cells on PostgreSQL too.
         # `page_store_tests`, `page_key_tests`, `page_limit_tests`, `page_end_tests` and `long_key_tests` run the paging cells (ADR-0071) on PostgreSQL too.
-        # `hidden_size_cap_tests` runs the hidden object's size-cap cells on PostgreSQL too (the obj-probe cells skip here, as above).
+        # `hidden_size_cap_tests` runs the hidden object's size-cap cells on PostgreSQL too.
+        # `a_failed_reset_cannot_succeeds` and `d7_embedder_custom_reset` run a reset that succeeds, each on a database of its own.
         # `below_slot` runs the refusal of writes below a secrets mount path on PostgreSQL too (restactd#2531).
-        run: cargo test -p restactd --features postgres --lib -- grants pg_a_ pg_an_ control_pg_ pg_lp_ pg_oc_ pg_ob_ storage_quota_tests pg_sf_ http_tests::hook_ link_at_deploy object_count_tests pg::events::tests::pg_ gap_669 nul_863_ nul_937_ pg::shared::tests::pg_ put_create wasm_exec::data::tests pg_vcr_ the_store_lists_routes pg::blob_gc_tests pg::reset_lock_tests pg::webhook_replay_tests pg::test_support::tests process_exec::tests::pg_ claim_race_tests store_children_ shape_cost_ pg_reg_cap_ pg_seal_ pg_rt_ pg_fr_ anchor_create_race creation_parent_lock path_depth_tests pg::coordinator::tests page_store_tests page_key_tests page_limit_tests page_end_tests long_key_tests hidden_size_cap_tests below_slot
+        run: cargo test -p restactd --features postgres --lib -- grants pg_a_ pg_an_ control_pg_ pg_lp_ pg_oc_ pg_ob_ storage_quota_tests pg_sf_ http_tests::hook_ link_at_deploy object_count_tests pg::events::tests::pg_ gap_669 nul_863_ nul_937_ pg::shared::tests::pg_ put_create wasm_exec::data::tests pg_vcr_ the_store_lists_routes pg::blob_gc_tests pg::reset_lock_tests pg::identity_key_tests pg::webhook_replay_tests pg::test_support::tests process_exec::tests::pg_ claim_race_tests store_children_ shape_cost_ pg_reg_cap_ pg_seal_ pg_rt_ pg_fr_ anchor_create_race creation_parent_lock path_depth_tests pg::coordinator::tests page_store_tests page_key_tests page_limit_tests page_end_tests long_key_tests hidden_size_cap_tests below_slot a_failed_reset_cannot_succeeds d7_embedder_custom_reset
       # The webhook durable-store rule on PostgreSQL: a host with the URL and the webhook switch on boots.
       - name: Webhook verification boots on PostgreSQL
         env:
@@ -902,17 +919,17 @@ jobs:
           RESTACT_PG_ALLOW_PLAINTEXT: "1"
           RESTACT_TEST_REQUIRE_PG: "1"
         run: cargo test -p restactd --features postgres --test boot_config -- webhook_durable_store_boot
+      # A site check refuses a stored read on the PostgreSQL store too; the variables keep the cell from skipping.
+      - name: Site check on a stored read on PostgreSQL
+        env:
+          RESTACT_DATABASE_URL: postgres://postgres:restact@127.0.0.1:5432/restact
+          RESTACT_PG_ALLOW_PLAINTEXT: "1"
+          RESTACT_TEST_REQUIRE_PG: "1"
+        run: cargo test -p restactd --features postgres --test site_checks_2373 -- a_stored_read_is_judged_on_postgresql
       # The two-node test deploys the JS counter/whoami verbs, so the JS runner TCB
       # must be built first (cargo-component, installed above).
       - name: Build JS runner (TCB)
         run: bash scripts/build-js-runner.sh
-      # `binary_reaction_tests` needs the obj-probe verb and the JS runner; both are built in this job
-      # and required, so a missing artifact fails the step instead of skipping every test.
-      - name: Build obj-probe (for the binary reaction tests)
-        run: cd examples/obj-probe && cargo component build --release
-      # postgres-test.sh's compile-ceiling phase deploys the demo in its isolation compile row.
-      - name: Build demo (for the compile-ceiling isolation row)
-        run: cd examples/demo && cargo component build --release
       - name: binary reaction tests against PostgreSQL (JS and obj-probe required)
         env:
           RESTACT_DATABASE_URL: postgres://postgres:restact@127.0.0.1:5432/restact
@@ -934,7 +951,8 @@ jobs:
         # lent_reach_: the owner pins a record and a registration carry through the PostgreSQL store (ADR-0197).
         # elevated_delete_tests: the refused cascade and its authority on each store, two nodes too (ADR-0217).
         # pg_worker_start_: a worker that cannot reach its database answers a store fault, a refused URL nothing.
-        run: RESTACT_REQUIRE_JS=1 cargo test -p restactd --features postgres --lib -- prov_ idactor_ schedule_delete ancestry_guard_tests verb_unlinkable hook_gate_carried reg_snapshot_ lent_reach_ elevated_delete_tests pg_worker_start_
+        # property_addup_tests, property_overlap_tests: how property declarations of one name apply together, on PostgreSQL too (JS verbs).
+        run: RESTACT_REQUIRE_JS=1 cargo test -p restactd --features postgres --lib -- prov_ idactor_ schedule_delete ancestry_guard_tests verb_unlinkable hook_gate_carried reg_snapshot_ lent_reach_ elevated_delete_tests pg_worker_start_ property_addup_tests property_overlap_tests
       # Two host instances against the service-container Postgres prove the cross-node
       # guarantees (shared state, no lost update, idempotency replay, async-op
       # visibility, SSE, cluster-wide quota, and control-plane deploy/remove

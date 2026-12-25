@@ -103,9 +103,8 @@ the one place a call without verb admin sets `execute`; a redeploy never does. S
 On a server with a secrets mount (feature `secrets-management`), the mount's
 [`seal` verb](../../../docs/http-api.md#the-secrets-mounts-seal-verb) is no tool, and `call_function` and `call_action`
 refuse a `seal` route before sending anything when the mount's listed entry matches it or no listed verb does: a secret
-value must not pass through a model. When discovery lists no mount entry (a host without authentication, a delegated or
-path-scoped credential), the bridge cannot see the mount, so a listed template that covers it passes. A person sets one outside the model's context, with `restact call <path>:seal -` (the input on
-stdin). `put_object` can write a reference's `verifiers` and `connectors`, never its value. This keeps an agent from
+value must not pass through a model. A host with the mount lists no other verb of that name, so every `seal` call is
+refused there. A person sets one outside the model's context, with `restact call <path>:seal -` (the input on stdin). `put_object` can write a reference's `verifiers` and `connectors`, never its value. This keeps an agent from
 sending a secret by habit; it is not a boundary against a caller with its own HTTP access.
 
 **Built-in tools.** These are always present unless a setting or a missing server feature says
@@ -117,7 +116,7 @@ otherwise:
 | `list_objects`, `get_object` | List and read object data (`GET /act`, `GET /act/<path>`). `get_object` returns the `ETag` in `_meta.etag`; it also covers the object's `$owner` and `$policy`. | |
 | `put_object`, `delete_object` | Write and delete object data. Both take `if_match` and `idempotency_key`; the server honours `idempotency_key` only when an accessor verb serves the write. `put_object` also takes `if_none_match: "*"` to create only. Under strict object binding the server refuses to delete an object while it has a verb that runs as its owner or has the invoker grant; `restact_blocking_verbs` lists them, and `delete_verb` removes one. The object's other verbs are deleted with it, except with deploys off (see [Tools and limits](#tools-and-limits)). | `RESTACT_MCP_ALLOW_DATA_WRITES` (on by default) |
 | `deploy_verb`, `delete_verb` | Create or redeploy a verb from source in a language the server accepts (JavaScript by default), and delete one. `requires` (an array of feature tokens) declares the features the verb needs: an unadvertised token answers `501`, `[]` clears the list, and an options redeploy that omits it carries the verb's current list over. A deploy whose request target would pass 65,534 bytes (the host address counts) is refused before it is sent, as a tool error that names the largest field, usually `input_schema` or `output_schema`. | `RESTACT_MCP_ALLOW_DEPLOY` (on by default) |
-| `get_verb`, `verb_history` | A verb's `meta` members (`route`, `verb`, `owner`, `grants`, `limits`, `sourceMediaType`, `boundVia`, `paused`), its policy and its declared data properties as `props` (`propsUnreadable` names the HTTP status when they cannot be read) and, with `source: true`, its source; its deploy history. | |
+| `get_verb`, `verb_history` | A verb's `meta` members (`route`, `verb`, `owner`, `grants`, `limits`, `sourceMediaType`, `boundVia`, `paused`), its policy and its declared data properties as `props` (read only with `data-properties`; `propsUnreadable` names the HTTP status when they cannot be read) and, with `source: true`, its source; its deploy history. | |
 | `rollback_verb` | Rolls a verb back to an earlier version. | `RESTACT_MCP_ALLOW_DEPLOY` |
 | `set_verb_policy`, `set_verb_props` | Change a verb's policy or properties. | `RESTACT_MCP_ALLOW_VERB_ADMIN` (off by default) |
 | `get_policy` | An object's policy; its response has no ETag. To edit a policy without a race: `get_object` and keep `_meta.etag`, `get_policy`, then `put_object` the new `$policy` with `if_match` set to that tag, and on a `412` start again (ADR-0148). Always listed; the bridge refuses it, sending nothing, when the server does not advertise `object-policy-read`. | |
@@ -127,6 +126,8 @@ otherwise:
 | `create_schedule`, `create_subscription`, `delete_registration` | Run a verb on a schedule or on an event, and remove either. | `RESTACT_MCP_ALLOW_REGISTRATIONS` (off by default), and `schedules` or `verb-subscriptions` |
 | `list_registrations`, `get_operation` | List schedules and subscriptions; read an async operation. | `schedules` or `verb-subscriptions`; `get_operation` needs `async-operations` |
 | `host_features` | The features the server advertises. | |
+
+In a `get_verb` answer, a `meta` member already named `policy` or `props` is kept, and the bridge's read lands under `policyFacet` or `propsFacet`. The `props` read is made only when the server advertises `data-properties`. The other members the bridge adds (`reachable`, `policyUnreadable`, `propsUnreadable`, `source`, `etags`) replace a `meta` member of the same name.
 
 After a successful deploy, rollback or delete, the bridge sends `notifications/tools/list_changed`
 so the new tool appears in the agent's list. Some clients read the tool list once at connect and
