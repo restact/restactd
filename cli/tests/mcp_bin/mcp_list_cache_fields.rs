@@ -1,8 +1,6 @@
 //! SEP-2549 pins: every tools and resources list/read result restact-mcp returns to a `2026-07-28` peer
-//! carries `ttlMs` 0 and `cacheScope` `private`, so a shared cache never holds one bearer's data. rmcp models both as optional (older protocol
-//! versions lack them) and `with_all_items`/`ReadResourceResult::new` leave them unset, so
-//! a strict `2026-07-28` client (Claude Code 2.1.294) rejected `tools/list` and
-//! `resources/list` outright. Black-box: spawn the real binary on stdio against a stub host.
+//! carries `ttlMs` 0 and `cacheScope` `private`, so a shared cache never holds one bearer's data, and an older
+//! peer's result carries neither. Black-box: spawn the real binary on stdio against a stub host.
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
@@ -137,7 +135,7 @@ fn assert_cache_fields(method: &str, resp: &Value) {
 }
 
 #[test]
-fn a_2026_07_28_peer_gets_ttl_and_scope_on_every_list_and_read() {
+fn a_2026_07_28_peer_gets_ttl_and_scope_on_tools_and_resources() {
     let out = session(
         vec![],
         vec![
@@ -170,8 +168,10 @@ fn a_2025_06_18_peer_still_negotiates_and_lists() {
     );
     assert!(out[0]["result"]["tools"].as_array().is_some_and(|t| !t.is_empty()));
     assert!(out[1]["result"]["resources"].is_array());
-    // `resultType` is a `2026-07-28` member: an older peer's result does not carry it.
+    // These are `2026-07-28` members: an older peer's result carries none of them.
     for resp in &out {
-        assert!(resp["result"].get("resultType").is_none(), "{resp}");
+        for member in ["ttlMs", "cacheScope", "resultType"] {
+            assert!(resp["result"].get(member).is_none(), "{member}: {resp}");
+        }
     }
 }

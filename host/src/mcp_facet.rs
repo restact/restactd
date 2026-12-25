@@ -815,9 +815,8 @@ impl ServerHandler for RestactMcpServer {
     ) -> Result<ListToolsResult, McpError> {
         // D4: no pagination and no per-caller/per-connection variation — the catalog is fixed
         // and identical for everyone who gets past the credential check.
-        // SEP-2549: `ttlMs` + `cacheScope` are REQUIRED on a `2026-07-28` list result
-        // (rmcp keeps them `Option`, unset by default, so a strict peer rejects the
-        // result). The catalog is identical for everyone, but stay conservative: never cache.
+        // SEP-2549: a `2026-07-28` list result carries `ttlMs` and `cacheScope`; rmcp strips them for an
+        // older peer. The catalog is identical for everyone, but stay conservative: never cache.
         Ok(ListToolsResult::with_all_items(tool_catalog()).with_ttl_ms(0).with_cache_scope(CacheScope::Private))
     }
 
@@ -1501,6 +1500,9 @@ mod tests {
         for id in [1, 2] {
             let (status, body) = mcp_call(&on, None, tools_list_body(id)).await;
             assert_eq!(status, StatusCode::OK);
+            for member in ["ttlMs", "cacheScope", "resultType"] {
+                assert!(body["result"].get(member).is_none(), "an older peer's result carries {member}: {body}");
+            }
             let names: Vec<&str> =
                 body["result"]["tools"].as_array().unwrap().iter().map(|t| t["name"].as_str().unwrap()).collect();
             assert_eq!(
