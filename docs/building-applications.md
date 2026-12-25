@@ -351,7 +351,8 @@ ignored, so tell the people who call the function.
 
 ### What is checked, and what you must skip
 
-A check sees two kinds of result: the answers of functions, and the errors a verb raises or passes on. That holds for a direct
+A check sees two kinds of result: the answers of functions, and the errors a verb raises or passes on. A write refused by a
+declared property's `acl` or `final` ends the call, so the check sees that error even when the verb caught it. That holds for a direct
 call, a composed call, an MCP tool call and an asynchronous operation. It does not yet see the other kinds. The host refuses to
 start unless the check names each of them that its scope can reach:
 
