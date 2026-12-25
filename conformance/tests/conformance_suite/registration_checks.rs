@@ -194,9 +194,9 @@ enum Due {
     FirstDueLate,
     /// The same, on a server that records no outcomes.
     FirstMissingUnrecorded,
-    DueAfterFired,
-    DueBeforeFirst,
-    DueAsText,
+    LaterThanFired,
+    BeforeFirst,
+    AsText,
     FiredAsFraction,
     OtherEvent,
     OtherSchedule,
@@ -226,9 +226,9 @@ fn firings(fault: Due, target: &str, interval: u64) -> Vec<(u32, String, Value)>
     let mut one = input(first, first + 2);
     let second = input(first + 2 + interval, first + 2 + interval);
     match fault {
-        Due::DueAfterFired => one["firedAt"] = json!(first - 1),
-        Due::DueBeforeFirst => one["dueAt"] = json!(first - 1),
-        Due::DueAsText => one["dueAt"] = json!(first.to_string()),
+        Due::LaterThanFired => one["firedAt"] = json!(first - 1),
+        Due::BeforeFirst => one["dueAt"] = json!(first - 1),
+        Due::AsText => one["dueAt"] = json!(first.to_string()),
         Due::FiredAsFraction => one["firedAt"] = json!((first + 2) as f64),
         Due::OtherEvent => one["event"] = json!("tick"),
         Due::OtherSchedule => one["schedule"] = json!("sched2"),
@@ -318,9 +318,9 @@ fn schedule_due_at_matrix() {
         (Due::FirstFails, "SKIP", "failed or was skipped"),
         (Due::FirstDueLate, "FAIL", "no firing served"),
         (Due::FirstMissingUnrecorded, "SKIP", "cannot be told"),
-        (Due::DueAfterFired, "FAIL", "later than firedAt"),
-        (Due::DueBeforeFirst, "FAIL", "is before createdAt + intervalSeconds"),
-        (Due::DueAsText, "FAIL", "dueAt must be an integer"),
+        (Due::LaterThanFired, "FAIL", "later than firedAt"),
+        (Due::BeforeFirst, "FAIL", "is before createdAt + intervalSeconds"),
+        (Due::AsText, "FAIL", "dueAt must be an integer"),
         (Due::FiredAsFraction, "FAIL", "firedAt must be an integer"),
         (Due::OtherEvent, "FAIL", "must be the string schedule"),
         (Due::OtherSchedule, "FAIL", "is not the schedule's id"),
