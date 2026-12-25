@@ -2579,6 +2579,10 @@ impl ExecCtx {
         // rules, which ask whether the write carries its own `$policy`, see `incoming` alone.
         // Refusals independent of stored state come first, so they answer alike
         // for an existing unreadable object and an absent path.
+        // The host's own rows hold no caller content, so only another write meets the mount.
+        if !host_row {
+            self.below_mount_refusal(object_path)?;
+        }
         write_stateless_refusal(&self.registry, object_path, &with_removals(incoming, removals, false))?;
         let mut fresh = self.store.get_attrs(object_path).map_err(|e| store_fault(object_path, "read", &e))?;
         let was_created = fresh.is_empty();
@@ -3330,7 +3334,7 @@ impl ExecCtx {
     ) -> std::result::Result<bool, InvokeError> {
         let ct = self.check_blob_input(path, content_type, bytes.len())?;
         // The reserved delegation paths refuse every write route, whether or not the object exists.
-        write_stateless_refusal(&self.registry, path, &BTreeMap::new())?;
+        self.write_path_refusal(path, &BTreeMap::new())?;
         let caller = principal.label().to_string();
         let sha = crate::store::sha256_hex(&bytes);
         let mut created = false;
@@ -3442,7 +3446,7 @@ impl ExecCtx {
         if !is_addressable_object_path(path) {
             return Err(InvokeError::Forbidden("object path is empty or uses the reserved '@' namespace".into()));
         }
-        write_stateless_refusal(&self.registry, path, &BTreeMap::new())?;
+        self.write_path_refusal(path, &BTreeMap::new())?;
         let actor = crate::delegation::request_actor();
         let mut removed = false;
         self.coordinator.with_locks(&[path], &mut || {
@@ -4107,11 +4111,9 @@ impl ExecCtx {
             return Err(refused());
         }
         // Nothing at or below a secrets mount, whatever the member is named.
-        if let Some(mount) = self.secrets_mount_pattern.as_deref() {
-            let ends = path.match_indices('/').map(|(at, _)| at).chain([path.len()]);
-            if ends.into_iter().any(|end| crate::secrets::mount_matches(mount, &path[..end])) {
-                return Err(refused());
-            }
+        use crate::secrets::{below_mount, mount_matches};
+        if self.secrets_mount_pattern.as_deref().is_some_and(|m| mount_matches(m, path) || below_mount(m, path)) {
+            return Err(refused());
         }
         // Owner, object policy and member access are all decided on this one record.
         let attrs = self.store.get_attrs(path).map_err(|e| store_fault(path, "read", &e))?;
@@ -6698,6 +6700,26 @@ type DeletePreStep<'a> = dyn FnMut(&crate::store::Attrs) -> std::result::Result<
 
 /// The refusal an anonymous `set-subject` meets once every check has passed (ADR-0173 D7).
 pub(crate) const NO_SUBJECT_REFUSAL: &str = "the anonymous caller has no subject to write";
+
+impl ExecCtx {
+    /// Nothing is written below a secrets mount path (restactd#2531), decided from the path and pattern alone.
+    pub(super) fn below_mount_refusal(&self, path: &str) -> std::result::Result<(), InvokeError> {
+        if self.secrets_mount_pattern.as_deref().is_some_and(|m| crate::secrets::below_mount(m, path)) {
+            return Err(InvokeError::BadRequest(crate::secrets::BELOW_MOUNT_REFUSAL.into()));
+        }
+        Ok(())
+    }
+
+    /// Every write's refusals that read nothing stored: below the mount, then [`write_stateless_refusal`].
+    pub(super) fn write_path_refusal(
+        &self,
+        path: &str,
+        incoming: &crate::store::Attrs,
+    ) -> std::result::Result<(), InvokeError> {
+        self.below_mount_refusal(path)?;
+        write_stateless_refusal(&self.registry, path, incoming)
+    }
+}
 
 /// The write refusals that never depend on what is stored at the path: a reserved path, a
 /// reserved-namespace name, a shared-scoped member. They are answered `403` whether or not the

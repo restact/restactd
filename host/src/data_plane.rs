@@ -204,6 +204,13 @@ pub(crate) fn data_plane_op(
             }
         }
         Method::PUT => {
+            // Nothing is written below a mount path (restactd#2531): the path alone decides, ahead of every check on
+            // the body. Only the query refusal answers first.
+            if crate::secrets::is_below_mount_path(state, object_path) {
+                let query = pre.refused_parameter.as_ref().and_then(|_| pre.refusal());
+                let below = || InvokeError::BadRequest(crate::secrets::BELOW_MOUNT_REFUSAL.into());
+                return write_error_to_problem(object_path, query.unwrap_or_else(below));
+            }
             // ADR-0087: a slot on the mount must be nameable in a connector's `secretRefs`;
             // any other path is refused before a body is read, anything is created or a
             // backend is asked. The check reads the path alone, so it answers alike whether or
@@ -522,13 +529,15 @@ pub(crate) fn meta_op(
         "access" => match state.exec.object_access(object_path, principal) {
             Err(_) => store_fault_problem(object_path),
             Ok(Some(a)) => {
+                // Below a mount path nothing is written; a delete still is.
+                let may_write = may_change && !crate::secrets::is_below_mount_path(state, object_path);
                 let mut resp = json_response(
                     StatusCode::OK,
                     serde_json::json!({
                         "read": a.read,
-                        "write": a.write && may_change,
+                        "write": a.write && may_write,
                         "delete": a.delete && may_change,
-                        "manage": a.manage && may_change,
+                        "manage": a.manage && may_write,
                     }),
                 );
                 // The answer depends on the credential, its grant and the scope, none of which an
@@ -590,6 +599,7 @@ pub(crate) fn data_plane_methods(state: &Arc<AppState>, object_path: &str) -> Ve
     let resolves = |verb: &str| {
         state.accessor_dispatch
             && !crate::secrets::is_mount_path(state, object_path)
+            && !crate::secrets::is_below_mount_path(state, object_path)
             && state.exec.resolve_kind(&format!("{object_path}:{verb}")).is_some()
     };
     let mut methods: Vec<&'static str> = vec!["GET", "HEAD"];
