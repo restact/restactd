@@ -165,7 +165,6 @@ fn assert_stored(store: &Arc<dyn Store>, sha: &str, want: &[u8], label: &str) {
 fn assert_runs(store: &Arc<dyn Store>, tier: Tier, runner: &Option<String>, route: &str, label: &str) {
     let fresh = lone_node(store);
     tier.register(&fresh, runner);
-    fresh.exec.reload_all();
     let (s, _, body) = send_full(&fresh.st, "alice", "POST", &format!("/act/{route}"), None, &[], Vec::new());
     assert_eq!(s, StatusCode::OK, "{label}: the verb does not run after the repair: {body}");
 }
@@ -201,7 +200,6 @@ fn damaged(tier: Tier, runner: &Option<String>, via: Via, route: &str, shape: Sh
         Via::Restarted => {
             let n = lone_node(&store);
             tier.register(&n, runner);
-            n.exec.reload_all();
             n
         }
     };
@@ -352,6 +350,38 @@ fn registering_a_runner_replaces_its_damaged_bytes() {
     }
 }
 
+/// A start loads the verbs, then registers the runners: a script verb whose runner's stored copy was lost runs
+/// after one start, with no other reload.
+fn one_start_brings_back_the_verbs_of_a_lost_runner() {
+    for tier in [Tier::Js, Tier::Py] {
+        let Some(runner) = tier.runner() else { continue };
+        for shape in [None, Some(Shape::Short)] {
+            let label = format!("{tier:?} runner {shape:?}");
+            let dir = tempfile::tempdir().expect("tempdir");
+            let store = store_at(dir.path());
+            let route = "rs1/main:run";
+            {
+                let a = lone_node(&store);
+                tier.register(&a, &runner);
+                let (s, body) = Write::Post.send(&a, "alice", route, tier);
+                assert_eq!(s, StatusCode::CREATED, "{label}: setup deploy: {body}");
+                let sha = stored_row(&a, route).expect("stored").sha256;
+                match shape {
+                    Some(shape) => damage(dir.path(), &store, &sha, shape),
+                    None => std::fs::remove_file(blob_file(dir.path(), &sha)).expect("remove the runner"),
+                }
+            }
+            let n = lone_node(&store);
+            let call = || send_full(&n.st, "alice", "POST", &format!("/act/{route}"), None, &[], Vec::new());
+            let (s, _, body) = call();
+            assert_eq!(s, StatusCode::SERVICE_UNAVAILABLE, "{label}: control, before the runner registers: {body}");
+            tier.register(&n, &runner);
+            let (s, _, body) = call();
+            assert_eq!(s, StatusCode::OK, "{label}: the verb does not run after one start: {body}");
+        }
+    }
+}
+
 fn registering_a_sound_runner_leaves_its_file_alone() {
     use std::os::unix::fs::MetadataExt;
     let dir = tempfile::tempdir().expect("tempdir");
@@ -380,6 +410,7 @@ fn blob_repair_guard_cases() {
 fn blob_repair_runner_cases() {
     crate::tests::test_support::run_cases!(
         registering_a_runner_replaces_its_damaged_bytes,
+        one_start_brings_back_the_verbs_of_a_lost_runner,
         registering_a_sound_runner_leaves_its_file_alone,
     );
 }

@@ -2400,8 +2400,8 @@ pub trait Store: Send + Sync {
     /// checked: [`repair_code_blob`](Self::repair_code_blob) replaces damaged ones.
     fn put_blob(&self, sha256: &str, bytes: &[u8]) -> io::Result<()>;
     /// Replace the bytes stored under `sha256` where a read would refuse them; sound or absent bytes are left
-    /// alone. Only for a code write naming the code its verb's stored record already names. The default
-    /// replaces nothing, for a store whose bytes cannot be damaged (memory).
+    /// alone. Only for a code write naming the code its verb's stored record already names, or a runner being
+    /// registered. The default replaces nothing, for a store whose bytes cannot be damaged (memory).
     fn repair_code_blob(&self, _sha256: &str, _bytes: &[u8]) -> io::Result<()> {
         Ok(())
     }

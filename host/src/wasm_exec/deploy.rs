@@ -1428,13 +1428,27 @@ impl WasmtimeExecutor {
             }
         };
         // `put_blob` writes once, and no redeploy repairs the shared runner, so damaged bytes are replaced here.
-        self.store.repair_code_blob(&sha256, wasm).map_err(|e| DeployError::store(&e))?;
+        // The tier runs from the bytes in hand, so a check that fails is reported and does not withdraw it.
+        if let Err(e) = self.store.repair_code_blob(&sha256, wasm) {
+            tracing::warn!(
+                target: crate::telemetry::facade::TARGET_WASM,
+                "warning: could not check or replace the stored copy of the {media_type} runner {sha256}: {e}"
+            );
+        }
         // A language holds one runner: the one it held before stops being pinned and is dropped with a ghost.
         self.ctx.unpin_runners(media_type, Some(&sha256));
         self.ctx
             .script_runners
             .lock_safe()
             .insert(media_type.to_string(), ScriptRuntime { sha256: sha256.clone(), imports });
+        // A start loads the verbs before the runners register, so verbs fenced over this runner are read again.
+        // One that still cannot load keeps its fence, already reported when it was fenced.
+        for route in self.ctx.registry.uploaded_routes() {
+            let (object_path, verb) = split_route(&route);
+            if self.ctx.registry.is_fenced_at(object_path, verb, &sha256) {
+                let _ = self.refresh_route(&route);
+            }
+        }
         Ok(sha256)
     }
 }
