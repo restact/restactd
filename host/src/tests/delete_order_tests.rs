@@ -21,6 +21,7 @@ use crate::tests::fault_store_tests::{FaultStore, Park};
 use crate::tests::grants_tests::{token, uniq, Resp, SECRET};
 use crate::wasm_exec::{StoreRole, WasmtimeExecutor};
 
+#[path = "delete_order_shared_step_tests.rs"]
 mod shared_step;
 
 struct Backend {
