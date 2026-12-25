@@ -406,9 +406,9 @@ subject and claims; for a schedule, a subscription or a lifecycle hook it is the
 ### Preparations
 
 A preparation covers only an uploaded function that is not an HTTP verb, runs as its caller and answers
-`application/json` (a script that declares no type does), alone or with an unquoted `charset=utf-8`. Any other parameter
-is refused too, since callers receive the type and the predicate never sees it. Any other call at its route is refused
-before it runs.
+`application/json` (a script that declares no type does), alone or with an unquoted `charset=utf-8`. Any other call at its
+route is refused before it runs. No other parameter is allowed because callers receive the type and the predicate never
+sees it.
 
 `PrepareCall::read` reads one member of one stored object, once, with the caller's own permissions, and only if the
 subject you name owns the object. It never returns an inherited, default or shared value, or anything on the secrets

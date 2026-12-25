@@ -148,9 +148,10 @@ fn an_undrawn_character_is_refused_and_its_neighbours_are_not() {
         0xE01EF, 0xE1000, 0x180B, 0x180F, 0xFE00, 0xFE0F,
     ];
     let at = |c: u32| one(Scope::under(format!("zq{}x", char::from_u32(c).expect("a character"))));
-    for c in undrawn {
+    // White space and a format character are named the same way.
+    for c in undrawn.into_iter().chain([0x00A0, 0x3000, 0x200B]) {
         let e = refused(&at(c), stock(), &format!("U+{c:04X}"));
-        assert!(e.contains("invisible"), "U+{c:04X}: {e}");
+        assert!(e.contains("invisible") && e.contains(&format!("zq\\u{{{c:x}}}x")), "U+{c:04X}: {e}");
     }
     for c in allowed {
         assert!(matches!(build(&at(c), stock()), Ok(Some(_))), "U+{c:04X}");
