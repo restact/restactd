@@ -208,6 +208,7 @@ Other new limits and refusals are marked **Breaking** below.
 - `If-Match` on `PUT …:verb/code` is compared with the tag `GET …:verb/code` serves, whatever language is uploaded. A write that changed the language used to get `412` with the current tag.
 - The conformance runner skips, with a reason that names what is missing, instead of failing where a server does not offer what a check needs: a `PUT` on a verb's `props`, or `runs-as-owner` or `composition` beside the check's own feature. Without `composition` its setup leaves `calls=` out. `OPT/WSCOPE-400-ADDRESSABLE` also covers percent-encoded members, and the delegated-schedule checks remove what they registered.
 - With `RESTACT_POLICY_INHERITANCE` on and authentication configured, creating a private parent and another principal's object below it at the same time no longer stores both: a creation holds its missing parents, and can be refused `409` `conflict` when a parent changed during the write.
+- Some refused writes no longer search under the object's lock.
 - A script verb that runs out of CPU or memory answers `cpu-budget` or `memory-limit` even after a refused response setter, and telemetry counts it as fuel or memory, not as the verb's own error.
 - A script verb that writes the host-error tag with `script-error` itself is answered `422` `invalid-input`.
 - A script verb that throws the host-error tag without the `U+0001` that ends the code is answered `422` `script-error`. The text after the tag used to be read as the code.
