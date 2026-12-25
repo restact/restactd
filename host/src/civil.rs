@@ -23,7 +23,8 @@ pub(crate) fn days_from_date(y: i64, m: i64, d: i64) -> i64 {
     let yoe = y.rem_euclid(400); // [0, 399]
     let mp = (m + 9) % 12; // [0, 11], from March
     let doy = (153 * mp + 2) / 5 + d - 1; // [0, 365]
-    era * 146_097 + yoe * 365 + yoe / 4 - yoe / 100 + doy - 719_468
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy; // [0, 146096]
+    era * 146_097 + doe - 719_468
 }
 
 #[cfg(test)]
