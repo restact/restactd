@@ -110,7 +110,14 @@ pub fn body_to_read_result(uri: &str, bytes: &[u8], content_type: Option<&str>) 
     let contents = match classify_body(bytes, content_type) {
         Body::Json { text, mime, .. } => ResourceContents::text(text, uri).with_mime_type(mime),
         Body::Text { text, mime: Some(mime) } => ResourceContents::text(text, uri).with_mime_type(mime),
-        Body::Text { text, mime: None } => ResourceContents::text(text, uri),
+        Body::Text { text, mime: None } => {
+            let mut contents = ResourceContents::text(text, uri);
+            // rmcp fills in `text/plain`; the body declared no type, so none is claimed for it.
+            if let ResourceContents::TextResourceContents { mime_type, .. } = &mut contents {
+                *mime_type = None;
+            }
+            contents
+        }
         Body::Binary { mime, .. } => {
             ResourceContents::blob(restact::cmdargs::base64_encode(bytes), uri).with_mime_type(mime)
         }
@@ -280,12 +287,12 @@ mod tests {
             }
             other => panic!("expected text contents, got {other:?}"),
         }
-        // Undeclared UTF-8 is text too and never claims application/json.
+        // Undeclared UTF-8 is text too and claims no type.
         let result = body_to_read_result("http://h/act/d/x", b"plain", None);
         match &result.contents[0] {
             ResourceContents::TextResourceContents { mime_type, text, .. } => {
                 assert_eq!(text, "plain");
-                assert_ne!(mime_type.as_deref(), Some("application/json"));
+                assert_eq!(mime_type.as_deref(), None);
             }
             other => panic!("expected text contents, got {other:?}"),
         }
