@@ -2199,6 +2199,11 @@ for mode in "" "RESTACT_ISOLATION=process"; do
       [ "$c" = "$2" ] && ok "[$lbl] P: $1: script get-bytes-at ($c)" || bad "[$lbl] P: $1: script get-bytes-at HTTP $c (want $2)"
     fi
   }
+  # A worker that cannot run answers 500 too, so the read must be seen to work on the healthy row first.
+  if [ -n "$p999_js" ]; then
+    got=$(curl -s -m $REQ_MAX -X POST -H "Authorization: Bearer $ALICE" --data-binary 'media/p999' "$A/act/tools:p999")
+    [ "$got" = "image/png:13" ] && ok "[$lbl] P: control: script get-bytes-at reads the value" || bad "[$lbl] P: control: script get-bytes-at: ${got:0:300} (want image/png:13)"
+  fi
   n=$(pg_sql "UPDATE blobs SET bytes = 'x'::bytea WHERE sha256 = '$p999_sha'")
   case "$n" in "UPDATE 1") ok "[$lbl] P: the blob row's bytes replaced" ;; *) bad "[$lbl] P: could not damage the blob row: $n" ;; esac
   p999_read "corrupt row (bytes do not hash to the key)" 500
