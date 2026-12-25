@@ -55,12 +55,12 @@ impl Coordinator for SpanningCoord {
     }
 }
 
-struct Node {
-    st: Arc<AppState>,
-    exec: Arc<WasmtimeExecutor>,
+pub(crate) struct Node {
+    pub(crate) st: Arc<AppState>,
+    pub(crate) exec: Arc<WasmtimeExecutor>,
 }
 
-fn node(store: &Arc<dyn Store>, coord: &Arc<dyn Coordinator>) -> Node {
+pub(crate) fn node(store: &Arc<dyn Store>, coord: &Arc<dyn Coordinator>) -> Node {
     let exec = Arc::new(
         WasmtimeExecutor::with_backends(
             store.clone(),
@@ -82,13 +82,13 @@ fn node(store: &Arc<dyn Store>, coord: &Arc<dyn Coordinator>) -> Node {
     Node { st: Arc::new(st), exec }
 }
 
-fn pair() -> (Node, Node) {
+pub(crate) fn pair() -> (Node, Node) {
     let store: Arc<dyn Store> = Arc::new(MemStore::new());
     pair_on(store.clone(), store)
 }
 
 /// As [`pair`], with node B reading through `b`, a view of node A's store.
-fn pair_on(a: Arc<dyn Store>, b: Arc<dyn Store>) -> (Node, Node) {
+pub(crate) fn pair_on(a: Arc<dyn Store>, b: Arc<dyn Store>) -> (Node, Node) {
     let coord: Arc<dyn Coordinator> =
         Arc::new(SpanningCoord(InProcessCoordinator::new(a.clone()).expect("coordinator")));
     (node(&a, &coord), node(&b, &coord))
@@ -719,7 +719,7 @@ fn overlapping_declaration_lock_cases() {
 }
 
 /// Store a root-scope definition (an operator-only deploy over HTTP) as a copy of an ordinary one.
-fn store_root_scope(a: &Node, route: &str, write: Vec<String>) {
+pub(crate) fn store_root_scope(a: &Node, route: &str, write: Vec<String>) {
     let seed = format!("seed{}:go", a.st.store.deployments().expect("store read").len());
     deploy(a, &seed);
     let mut rec = a.st.store.deployment(&seed).expect("store read").expect("seed stored");
@@ -1172,7 +1172,7 @@ use serde_json::{json, Value};
 
 use crate::tests::fault_store_tests::FaultStore;
 
-fn send_full(
+pub(crate) fn send_full(
     st: &Arc<AppState>,
     who: &str,
     method: &str,
@@ -1202,11 +1202,11 @@ fn send_full(
 }
 
 /// A valid component, distinct per `i`.
-fn comp(i: usize) -> Vec<u8> {
+pub(crate) fn comp(i: usize) -> Vec<u8> {
     verb_component(&format!(r#"(core module (func (export "f{i}")))"#))
 }
 
-fn post_module_full(
+pub(crate) fn post_module_full(
     n: &Node,
     who: &str,
     route: &str,
@@ -1219,12 +1219,12 @@ fn post_module_full(
     send_full(&n.st, who, "POST", &format!("/act/modules?verb={route}{q}"), Some("application/wasm"), hdrs, c.to_vec())
 }
 
-fn post_module(n: &Node, who: &str, route: &str, query: &str, create_only: bool, c: &[u8]) -> Reply {
+pub(crate) fn post_module(n: &Node, who: &str, route: &str, query: &str, create_only: bool, c: &[u8]) -> Reply {
     let (s, _, b) = post_module_full(n, who, route, query, create_only, c);
     (s, b)
 }
 
-fn put_facet(
+pub(crate) fn put_facet(
     n: &Node,
     who: &str,
     route: &str,
@@ -1238,7 +1238,7 @@ fn put_facet(
     send_full(&n.st, who, "PUT", &uri, Some(ctype), &hdrs, body.to_vec())
 }
 
-fn put_policy_as(n: &Node, who: &str, route: &str, body: Value) -> (StatusCode, HeaderMap, String) {
+pub(crate) fn put_policy_as(n: &Node, who: &str, route: &str, body: Value) -> (StatusCode, HeaderMap, String) {
     put_facet(n, who, route, "policy", "application/json", None, body.to_string().as_bytes())
 }
 
@@ -1250,11 +1250,11 @@ fn etag_of(h: &HeaderMap) -> String {
     h.get(header::ETAG).and_then(|v| v.to_str().ok()).unwrap_or("").to_string()
 }
 
-fn stored_row(n: &Node, route: &str) -> Option<crate::store::DeploymentRecord> {
+pub(crate) fn stored_row(n: &Node, route: &str) -> Option<crate::store::DeploymentRecord> {
     n.st.store.deployment(&crate::registry::canonical_route(route)).expect("store read")
 }
 
-fn row_json(n: &Node, route: &str) -> Value {
+pub(crate) fn row_json(n: &Node, route: &str) -> Value {
     serde_json::to_value(stored_row(n, route)).expect("record json")
 }
 
@@ -1265,7 +1265,8 @@ fn alice_deploys_b_learns(a: &Node, b: &Node, route: &str, query: &str) {
     b.exec.reload_route(route);
 }
 
-const PROPS_BODY: &str = r#"{"dataProperties":[{"name":"note","acl":{"read":["public"],"write":["owner"]}}]}"#;
+pub(crate) const PROPS_BODY: &str =
+    r#"{"dataProperties":[{"name":"note","acl":{"read":["public"],"write":["owner"]}}]}"#;
 
 /// Create-only on a stale peer: the owner gets 412, a non-writer 403 (authorization comes first),
 /// and neither touches the stored row.
@@ -1558,7 +1559,7 @@ fn single_node_verb_write_adds_no_store_read() {
 }
 
 /// Rewrite `route`'s stored row so it cannot load on any node: its code is a retired core module.
-fn make_unloadable(n: &Node, route: &str) {
+pub(crate) fn make_unloadable(n: &Node, route: &str) {
     let core = b"\0asm\x01\0\0\0".to_vec();
     let sha = crate::store::sha256_hex(&core);
     n.st.store.put_blob(&sha, &core).expect("put blob");

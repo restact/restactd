@@ -238,6 +238,8 @@ pub(crate) mod mcp_failed_credential_tests;
 pub(crate) mod mcp_six_tools_tests;
 #[cfg(test)]
 pub(crate) mod multi_node_mem_tests;
+#[cfg(test)]
+pub(crate) mod multi_node_repair_tests;
 /// A native verb's descriptor advertises its wall and no memory or compute limit.
 #[cfg(test)]
 pub(crate) mod native_limits_discovery_tests;
@@ -556,6 +558,8 @@ pub(crate) mod blob_bounded_tests;
 /// restact#571: the index load reads each distinct blob at most once.
 #[cfg(test)]
 pub(crate) mod blob_read_tests;
+#[cfg(test)]
+pub(crate) mod blob_repair_tests;
 /// restact#227: uploaded verbs write binary object values (`set-bytes` / `set-bytes-at`).
 #[cfg(test)]
 pub(crate) mod blob_write_tests;
