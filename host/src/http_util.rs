@@ -72,11 +72,19 @@ impl<S: Send + Sync> FromRequest<S> for RequestBody {
         match Bytes::from_request(req, state).await {
             Ok(body) => Ok(RequestBody(body)),
             Err(rejection) if rejection.status() == StatusCode::PAYLOAD_TOO_LARGE => Err(rejection.into_response()),
-            Err(_) => {
-                Err(problem(StatusCode::BAD_REQUEST, "invalid-input", "the request body could not be read".into(), ""))
-            }
+            Err(_) => Err(unreadable_body_problem()),
         }
     }
+}
+
+/// The answer to a request body that breaks off or is badly framed.
+pub(crate) fn unreadable_body_problem() -> Response {
+    problem(StatusCode::BAD_REQUEST, "invalid-input", "the request body could not be read".into(), "")
+}
+
+/// Whether `axum::body::to_bytes` failed because the body is over its limit, and not because the read failed.
+pub(crate) fn over_body_limit(e: &axum::Error) -> bool {
+    std::error::Error::source(e).is_some_and(|s| s.is::<http_body_util::LengthLimitError>())
 }
 
 pub(crate) fn options_response(methods: &[&str]) -> Response {

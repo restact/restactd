@@ -1,6 +1,6 @@
 //! A request body that breaks off or is badly framed is refused with the problem document every other
 //! bad input gets. Raw sockets, since no HTTP client library sends such a body.
-use super::unread_body_keepalive_tests::{read_response, serve};
+use super::unread_body_keepalive_tests::{announces_close, read_response, serve};
 use std::sync::Arc;
 use tokio::io::AsyncWriteExt;
 use tokio::net::TcpStream;
@@ -45,7 +45,25 @@ async fn a_badly_framed_chunked_body_is_a_problem_document_on_every_route() {
         let mut s = TcpStream::connect(addr).await.unwrap();
         let req = format!("{method} {path} HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\n\r\nzz\r\n{{}}\r\n0\r\n\r\n");
         s.write_all(req.as_bytes()).await.unwrap();
-        assert_problem(&format!("{method} {path}"), &read_response(&mut s).await);
+        let resp = read_response(&mut s).await;
+        assert_problem(&format!("{method} {path}"), &resp);
+        assert!(announces_close(&resp), "{method} {path}: the rest of the body was never read: {resp}");
+    }
+    stop.notify_one();
+}
+
+/// The two token routes read the body themselves and add their own `error` member and detail.
+#[tokio::test]
+async fn the_token_routes_answer_a_badly_framed_body_with_the_same_status_and_code() {
+    let (addr, stop) = serve(app()).await;
+    for path in ["/act/tokens/exchange", "/act/tokens/grants/redeem"] {
+        let mut s = TcpStream::connect(addr).await.unwrap();
+        let req = format!("POST {path} HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/x-www-form-urlencoded\r\nTransfer-Encoding: chunked\r\n\r\nzz\r\na=b\r\n0\r\n\r\n");
+        s.write_all(req.as_bytes()).await.unwrap();
+        let resp = read_response(&mut s).await;
+        assert!(resp.starts_with("HTTP/1.1 400"), "{path}: {resp}");
+        assert!(resp.to_ascii_lowercase().contains("content-type: application/problem+json"), "{path}: {resp}");
+        assert!(resp.contains(r#""restact_code":"invalid-input""#), "{path}: {resp}");
     }
     stop.notify_one();
 }
@@ -66,6 +84,43 @@ async fn a_body_that_breaks_off_is_a_problem_document_and_stores_nothing() {
     let after = read_response(&mut s).await;
     assert!(after.starts_with("HTTP/1.1 404"), "{after}");
     stop.notify_one();
+}
+
+/// An embedder's route reads its body through the host: only a body over the bound is a size refusal, and the handler
+/// runs for neither.
+#[tokio::test]
+async fn an_embedder_route_answers_an_unreadable_body_as_bad_input() {
+    let ran = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let ran2 = ran.clone();
+    let mut builder = crate::HostBuilder::new().register_route(
+        "POST",
+        "/probe/sink",
+        Arc::new(move |_: crate::RouteContext| {
+            ran2.store(true, std::sync::atomic::Ordering::SeqCst);
+            Ok(crate::RouteResponse::status(200, "ran"))
+        }),
+    );
+    let exec = crate::wasm_exec::WasmtimeExecutor::new(Arc::new(crate::store::MemStore::new())).expect("exec");
+    let st = crate::tests::http_tests::mk_state(Arc::new(exec), None, Default::default());
+    let (addr, stop) = serve(crate::build_router(st, builder.take_routes())).await;
+
+    let mut s = TcpStream::connect(addr).await.unwrap();
+    s.write_all(
+        b"POST /probe/sink HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chunked\r\n\r\nzz\r\nab\r\n0\r\n\r\n",
+    )
+    .await
+    .unwrap();
+    let framed = read_response(&mut s).await;
+
+    let mut s = TcpStream::connect(addr).await.unwrap();
+    s.write_all(b"POST /probe/sink HTTP/1.1\r\nHost: localhost\r\nContent-Length: 100\r\n\r\nab").await.unwrap();
+    s.shutdown().await.unwrap();
+    let cut = read_response(&mut s).await;
+    stop.notify_one();
+
+    assert_problem("badly framed", &framed);
+    assert_problem("broken off", &cut);
+    assert!(!ran.load(std::sync::atomic::Ordering::SeqCst), "the handler ran on a body that was not read");
 }
 
 /// The size refusal is a different failure of the same read, and keeps its own status and code.

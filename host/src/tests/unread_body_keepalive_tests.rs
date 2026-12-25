@@ -90,7 +90,7 @@ async fn answer_then_reuse(method: &str, path: &str, body: &[u8]) -> (String, Op
     (first, second)
 }
 
-fn announces_close(resp: &str) -> bool {
+pub(super) fn announces_close(resp: &str) -> bool {
     resp.split("\r\n\r\n")
         .next()
         .unwrap_or("")
