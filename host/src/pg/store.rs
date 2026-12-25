@@ -398,17 +398,20 @@ pub(crate) const ROW_CHARGE_SQL: &str = "CASE WHEN jsonb_typeof(attrs->'$owner')
 /// Deletes one row and credits its owner. Both changes are CTEs because PostgreSQL locks a prepared statement's
 /// top-level table before those of its CTEs, and the row's table comes first in the reset's `TRUNCATE`.
 /// `ON CONFLICT` also reaches a counts row committed while the delete waited, which an `UPDATE` misses.
+/// `held` reads the tally from the locked row, since a plain read sees it as it was before the wait. The
+/// `INSERT` names `held` in its `WHERE` so that the read comes before the change.
 pub(super) fn delete_attrs_sql() -> String {
     format!(
         "WITH gone AS (DELETE FROM object_attrs WHERE object_path = $1 \
          RETURNING (CASE WHEN jsonb_typeof(attrs->'$owner') = 'string' THEN attrs->>'$owner' END) AS owner, \
                    ({ROW_CHARGE_SQL}) AS charge), \
+         held AS (SELECT n, bytes FROM object_counts WHERE owner = (SELECT owner FROM gone) FOR UPDATE), \
          credit AS (INSERT INTO object_counts AS c (owner, n, bytes) \
-                    SELECT owner, 0, 0 FROM gone WHERE owner IS NOT NULL \
+                    SELECT owner, 0, 0 FROM gone WHERE owner IS NOT NULL AND (SELECT count(*) FROM held) >= 0 \
                     ON CONFLICT (owner) DO UPDATE SET n = GREATEST(c.n - 1, 0), \
                            bytes = GREATEST(c.bytes - (SELECT charge FROM gone), 0) \
-                    RETURNING (SELECT o.n FROM object_counts o WHERE o.owner = c.owner) AS n, \
-                              (SELECT o.bytes FROM object_counts o WHERE o.owner = c.owner) AS bytes, \
+                    RETURNING (SELECT n FROM held) AS n, \
+                              (SELECT bytes FROM held) AS bytes, \
                               (SELECT charge FROM gone) AS charge) \
          SELECT n, bytes, charge FROM credit"
     )
@@ -656,12 +659,12 @@ impl PgStore {
                     }
                 } else {
                     // The clamp at zero keeps a drifted tally from going negative; it is logged
-                    // because it means the tally had already drifted (a recount repairs it).
+                    // because it means the tally had already drifted (a recount repairs it). `held` is the
+                    // locked row: a plain read would see the tally from before a wait for another node.
                     let before: Option<(i64, i64)> = sqlx::query_as(
-                        "UPDATE object_counts c SET n = GREATEST(c.n + $2, 0), bytes = GREATEST(c.bytes + $3, 0) \
-                         WHERE c.owner = $1 \
-                         RETURNING (SELECT o.n FROM object_counts o WHERE o.owner = c.owner), \
-                                   (SELECT o.bytes FROM object_counts o WHERE o.owner = c.owner)",
+                        "WITH held AS (SELECT n, bytes FROM object_counts WHERE owner = $1 FOR UPDATE) \
+                         UPDATE object_counts c SET n = GREATEST(c.n + $2, 0), bytes = GREATEST(c.bytes + $3, 0) \
+                         FROM held WHERE c.owner = $1 RETURNING held.n, held.bytes",
                     )
                     .bind(owner)
                     .bind(*dn)

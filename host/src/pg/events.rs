@@ -543,6 +543,13 @@ impl EventTransport for PgEventTransport {
             // One statement, so the newest rows, the count of the topic's rows after the cursor, its
             // prune mark and the marks floor all come from one snapshot. The newest rows first, so the
             // read stops at the count cap whatever the log holds.
+            // The reset's TRUNCATE takes the log before the marks, and the statement alone would lock the marks
+            // first, so both are locked in that order before it.
+            let mut tx = pool.begin().await.map_err(to_io)?;
+            sqlx::query("LOCK TABLE event_log, event_prune_marks IN ACCESS SHARE MODE")
+                .execute(&mut *tx)
+                .await
+                .map_err(to_io)?;
             type Row = (Option<i64>, Option<String>, Option<String>, Option<String>, i64, Option<i64>, Option<i64>, i64, i64, i64);
             let rows: Vec<Row> = sqlx::query_as(
                 "SELECT e.seq, e.topic, e.name, e.data, \
@@ -562,9 +569,10 @@ impl EventTransport for PgEventTransport {
             .bind(&t)
             .bind(after_i)
             .bind(limit)
-            .fetch_all(&pool)
+            .fetch_all(&mut *tx)
             .await
             .map_err(to_io)?;
+            tx.commit().await.map_err(to_io)?;
             // The topic's last deletion (a retained onDelete row, or the one its prune mark kept) floors the count
             // (ADR-0156): the earlier incarnation's events are not the re-creator's gap.
             let (total, mark, floor, del_floor, head) = rows
