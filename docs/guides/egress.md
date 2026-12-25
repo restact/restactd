@@ -151,7 +151,7 @@ curl -X PUT -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json
   http://localhost:8080/act/ws/1/secrets/key
 ```
 
-The secret reaches `seal` on stdin, so it is in no argument list. Make the discovery check before you send any real secret: a mistyped path can reach someone else's verb. `seal` answers `200` with `{"version":"1"}` and the `PUT` answers `204`. Only a `connectors` list stored on the reference itself counts: the host never takes one from an ancestor object or a declared default, and a read of the reference shows none that it does not store. A reference that stores no list lets no connector use the secret. Reading the secret back returns metadata only:
+The secret reaches `seal` on stdin, so it is in no argument list. Make the discovery check before you send any real secret: on a host without a secrets mount, `seal` can be someone else's verb. `seal` answers `200` with `{"version":"1"}` and the `PUT` answers `204`. Only a `connectors` list stored on the reference itself counts: the host never takes one from an ancestor object or a declared default, and a read of the reference shows none that it does not store. A reference that stores no list lets no connector use the secret. Reading the secret back returns metadata only:
 
 ```sh
 curl -H "Authorization: Bearer $TOKEN" http://localhost:8080/act/ws/1/secrets/key
@@ -268,7 +268,7 @@ Replacing the identity key (`restactd identity-key create --replace`), changing 
 
 A verb owned by someone else that spends through your connector, and can read the budget's `state`, can see which entry its call changed and so match your id for its caller with its own. Keep `read` on the budget's `state` to yourself if that matters.
 
-The real caller is in the host's log. The `llm-audit:` line carries `principal=` (the verb's runs-as principal) and `invoker=` (the caller the call is billed to), then the connector's provider, model, budget and ledger sequence number.
+The real caller is in the host's log. The `llm-audit:` line carries `principal=` (the verb's runs-as principal) and `invoker=` (the caller the call is billed to), then the connector's provider, model, budget and ledger sequence number. After the outcome and status it gives the connector's kind and metering tier, the input, output and cache-read token counts the provider reported, and the cost in USD micros with `estimate=true` when that cost is the connector's estimate rather than a figure computed from the tokens. The cost is the figure sent to the ledger. If that write fails, the ledger later settles the call at the estimate. The cost at tier 0, and the token counts when the provider reports no usage, print as `-`.
 
 ## Limits and quotas
 

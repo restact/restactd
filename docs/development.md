@@ -227,10 +227,11 @@ curl localhost:8080/healthz          # -> ok
 
 Before you open a pull request, run `make ci` and the suites that cover your change. A draft pull
 request runs only the light CI jobs: the static guards, the plugin lint, the supply-chain scans and the
-final `suites` check (which passes at once when the classifier skipped the heavy jobs).
+final `suites` check. A draft that changes more than the docs skip-list (below) also runs the compile
+gate (`make check-unsafe` and the workspace clippy), and `suites` fails if that gate fails.
 The docs-site build ([`docs-site.yml`](../.github/workflows/docs-site.yml)) also runs when the
-change touches its inputs. A pull request that is ready for review also runs the heavy jobs. A compile
-gate (`make check-unsafe` and the workspace clippy) runs first, and `lint-test` (the full clippy and the
+change touches its inputs. A pull request that is ready for review also runs the heavy jobs. The compile
+gate runs first, and `lint-test` (the full clippy and the
 unit tests) runs beside it. When the gate passes, restactd's own tests (`suites-host`), the black-box
 suites (`suites-lanes`) and the gated otel, PostgreSQL and wasm-runner jobs start together; nothing waits
 on `lint-test`. The required check, "spike-smoke + conformance (JS + Python required)", is the final
@@ -307,8 +308,8 @@ second time.
   that mentions it. A module gated on `feature = "openbao"` must be in the script's table too, or the job fails and
   names it. Binaries in `scripts/ci/thread-pins.sh` keep their thread pin.
 
-Every other test already runs without the features in `host-tests.sh`, and `clippy --features otel
---all-targets` compiles every target under it. `make ci-otel` runs the same script, and
+Every other test already runs without the features in `host-tests.sh`, and `make clippy-features`
+compiles every target with them on. `make ci-otel` runs the same script, and
 `make otel-tests-test` (a static gate) self-tests the binary selection.
 
 ### Suite lanes

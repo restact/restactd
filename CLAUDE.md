@@ -28,7 +28,7 @@ runs-as-caller** via the *ambient* `identity` capability (ADR-0027: `subject`/`s
 reads is **pairwise** by default (ADR-0173: a keyed HMAC over the verb owner and the caller, never the real
 subject; `claim()` withheld; `RESTACT_IDENTITY_DISCLOSE_REAL` restores the real one), and `set-subject`/`set-subject-at`
 under the `object` capability store the real subject for `prop:` matchers. A caller can bound every write of one call tree with the `Restact-Write-Scope` request field (deny-only, ADR-0187; `docs/http-api.md`). A verb deployed with `http=true` can also **shape its own HTTP
-response** (status, a few header fields, `Location`, content type) and read declared request header fields and query parameters (`request.query`/`query-all`, feature `verb-http-query`, ADR-0207; every verb call and object-path request refuses an undeclared query name `400`, ADR-0216), through
+response** (status, a few header fields, `Location`, content type) and read declared request header fields and query parameters (`request.query`/`query-all`, feature `verb-http-query`, ADR-0207; every verb call and object-path request refuses an undeclared query name `400`, and a verb property refuses any, ADR-0216), through
 the gated `request`/`response` interfaces (feature `verb-http-handler`, ADR-0161; `docs/authoring-verbs.md`). Every verb is a wasip2
 component; a JavaScript tier (ADR-0024) is *interpreted* server-side by a shared embedded-QuickJS
 runner component, and a Python tier (ADR-0025) likewise by a shared embedded-**monty** runner (both
@@ -42,7 +42,7 @@ one.
   workspace `rust-version` in `Cargo.toml` is its major.minor (the code is promised only on that
   version and newer). `make check-toolchain-pin` (CI's `static` job) fails on any disagreement.
   **Bumping Rust = edit all four together** (the fourth is the `rust:` tag and digest of the Dockerfile's builder and runners stages), fix whatever the new clippy reports, and re-run
-  `make clippy clippy-otel clippy-guests` plus the postgres and openbao clippy legs. CI installs the pin through
+  `make clippy clippy-features clippy-guests`. CI installs the pin through
   `.github/actions/rust-toolchain` (reads `rust-toolchain.toml`); never reintroduce
   `dtolnay/rust-toolchain@stable` — Rust 1.99.0 deprecated `AtomicU64::fetch_update` and turned
   every unpinned `-D warnings` clippy run red the day it shipped (2026-10-01).
@@ -303,8 +303,8 @@ features and runs against any compliant server.
   never `grep -r` from the root, which crawls `target/`, `examples/*/target/` and `.superpowers/`;
   read big docs (this file, the draft, `docs/configuration.md`) by heading. Each agent file
   carries the full block.
-- **Draft PRs, ready when green.** Open PRs with `gh pr create --draft`; a draft runs only the
-  light CI jobs (CI runs on GitHub-hosted runners). Iterate on the local tiers, then `gh pr ready` starts the
+- **Draft PRs, ready when green.** Open PRs with `gh pr create --draft`; a draft runs the
+  light CI jobs and, for a code change, the 3-minute compile gate (CI runs on GitHub-hosted runners). Iterate on the local tiers, then `gh pr ready` starts the
   authoritative run. Merge on that run's checks, not the draft's, and never re-run an old run to
   pick up CI changes (`verify-green` §Merge check; Chris, 2026-10-19).
 - **Outside contributors' PRs are never built on a maintainer workstation** (Chris, 2026-11-04,

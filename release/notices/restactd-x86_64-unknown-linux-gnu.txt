@@ -14,7 +14,6 @@ anstyle MIT OR Apache-2.0
 anyhow MIT OR Apache-2.0
 ar_archive_writer Apache-2.0 WITH LLVM-exception
 arbitrary MIT OR Apache-2.0
-arraydeque MIT OR Apache-2.0
 arrayvec MIT OR Apache-2.0
 async-trait MIT OR Apache-2.0
 atomic-waker Apache-2.0 OR MIT
@@ -395,7 +394,6 @@ Used by:
   allocator-api2
   anyhow
   arbitrary
-  arraydeque
   arrayvec
   async-trait
   atomic-waker

@@ -332,7 +332,7 @@ Check that the token is signed with the host's `RESTACT_JWT_SECRET` (the same va
 
 ### `409 object-binding` when deleting an object
 
-Under strict binding a `DELETE` of an object removes the verbs anchored at it, but not one that runs as its owner or has the invoker grant. The problem lists those verbs in `restact_blocking_verbs`, at most 16. Delete each with `DELETE /act/<verb>/code` (use `curl -g` for a route with `{id}`), then delete the object. The list may be incomplete when it holds 16, so repeat until the object goes.
+Under strict binding a `DELETE` of an object removes the verbs anchored at it, but not one that runs as its owner or has the invoker grant. The problem lists those verbs in `restact_blocking_verbs`, at most 16. Delete each with `DELETE /act/<verb>/code` (use `curl -g` for a route with `{id}`), then delete the object. With no object at the path, create it again first. If that create is refused, clear the reason: for `ancestor-claim` the owners of what lies below remove it, under governed creation send a `$policy`, and for `quota` delete another object of yours. The list may be incomplete when it holds 16, so repeat until the object goes.
 
 ### `409 object-binding` when deploying a verb
 
@@ -428,7 +428,9 @@ A call, a schedule or subscription create, or a `:verb` request answers `503` `u
 {"detail":"the list of deployed verbs could not be read; retry","restact_code":"unavailable",…}
 ```
 
-`POST /admin/reset` failed to wipe the store, and the host then could not list what the wipe left. It cannot say which property declarations still apply, so it refuses every request that reads or writes object data or a deployment, `/mcp` and event subscriptions included, with this `503` and `Retry-After: 1`. `/healthz`, `/readyz`, discovery, `/openapi.json` and `POST /admin/reset` stay open. Run the reset again once the store is healthy: a reset that wipes lifts the refusal at once. On PostgreSQL the next reconcile tick lifts it too, if the list reads. On the filesystem store a restart does.
+`POST /admin/reset` failed to wipe the store, and the host then could not list what the wipe left. It cannot say which property declarations still apply, so it refuses every request that reads or writes object data or a deployment, `/mcp` and event subscriptions included, with this `503` and `Retry-After: 1`. `/healthz`, `/readyz`, discovery, `/openapi.json` and `POST /admin/reset` stay open. Run the reset again once the store is healthy: a reset that wipes lifts the refusal at once. On PostgreSQL the next reconcile tick lifts it too, if the list reads. On the filesystem store a restart does. A clear or a wipe that stopped unexpectedly leaves the same refusal.
+
+From the moment a reset clears the host until the store is wiped, the same requests answer `503` with `Retry-After: 1` and the detail "the host is being reset; retry", and so does a listing, a `?meta` read or an event subscription still running then. An ownership move other than a dry run, or a property write or a verb removal that would store something, answers the same from the time the reset has drained the running invocations until it returns. Send the request again.
 
 ### `503` on a call, or a lifecycle hook that did not run, after many verbs were deployed
 

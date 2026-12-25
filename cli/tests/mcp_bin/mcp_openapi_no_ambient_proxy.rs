@@ -5,6 +5,7 @@
 //! the bridge fetches it at startup.
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
+use crate::kill_on_drop::SpawnOwned as _;
 use restact::testing::{bounded, json_reply, mock_router, MockHost};
 use serde_json::json;
 use std::process::{Command, Stdio};
@@ -49,7 +50,7 @@ async fn run_bridge(with_proxy: bool) -> (MockHost, MockHost) {
     if with_proxy {
         cmd.env("HTTP_PROXY", &proxy.url);
     }
-    let mut child = cmd.spawn().expect("spawn restact-mcp");
+    let mut child = cmd.spawn_owned().expect("spawn restact-mcp");
     // Wait until the document fetch lands somewhere: on the target (direct) or the proxy.
     let deadline = Instant::now() + Duration::from_secs(10);
     while Instant::now() < deadline && openapi_hits(&target) + openapi_hits(&proxy) == 0 {

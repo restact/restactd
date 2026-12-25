@@ -70,19 +70,21 @@ Rules on what leaves an address. Full text and an example: `docs/building-applic
 ```rust
   .register_site_check(scope: site_checks::Scope, revision, hook: impl Into<Hook>) -> Self
   .register_site_prepare(route, revision, prepare: Fn(&mut PrepareCall) -> impl IntoPreparation) -> Self
+  .site_check_time_ms(ms: u32) -> Self
 ```
 
 - `Scope::route("club/rules:pick")` / `Scope::under("club")` / `Scope::under("/")`: concrete, written without `/act`, matched
   on the called address (deeper addresses included, whose text the caller chooses).
-- A check judges function results, raised errors and stored objects on a plain read (`GET`, `HEAD`, MCP `get_object`; JSON and
+- A check judges function results, HTTP verb answers of any status (before the verb's writes are saved; `status()` and `headers()` too), raised errors and stored objects on a plain read (`GET`, `HEAD`, MCP `get_object`; JSON and
   binary; route `<path>:get`) and the values of a listing with a `filter` or `readMask` (same route; a refused object shows no
   values, or is left out of a filtered page; a binary object is judged by its members), as `fn(&SiteResult) -> bool` or `Result<bool, E>`. Every other kind the scope can reach must be
-  named in `Hook::skip` (`Actions`, `Responses`, `Events`) and is then unchecked. `Skip::Objects`, `Skip::Errors` and `Skip::Listings`
+  named in `Hook::skip` (`Actions`, `Events`) and is then unchecked. `Skip::Responses`, `Skip::Objects`, `Skip::Errors` and `Skip::Listings`
   are optional.
 - `prepare` takes an uploaded, caller-running function that is not an HTTP verb and answers `application/json`, alone or with an unquoted `charset=utf-8`; it may `read` one member once, replace the
   input and set `max_bytes`; `None` refuses. Over `:get`, a plain read of stored data is refused and a listing withholds the values.
 - Refusal = `422` `result-refused`; hook failure = `500`; late = `504` (a stored read's checks have 2,000 ms; so does one listing page, which then ends early with a `nextPageToken`); oversize prepared input = `413`.
 - Hooks block the call's thread, cannot be interrupted, must not call the server, are charged to no quota.
+- `site_check_time_ms`: extra ms for checks, 0 (default) to 30,000, more refuses to start. Added to the 2,000 ms of a stored read and of a listing page (once per page); a call's checks may run that long past the verb's wall, never past a calling verb's wall or the request deadline. The save after an accepted HTTP answer may use it; guests, `prepare` and the lifecycle hooks that save fires get none. A waiting call keeps its wasm permit and slot longer, a listing its blocking-read permit.
 - Refuses to start under `RESTACT_ISOLATION=process`.
 
 ## Native verbs
@@ -149,6 +151,7 @@ rc.caller() -> &Principal           // the host-verified caller (anonymous with 
 RouteResponse::ok(content_type, body) / ::json(body) / ::status(code, msg)
              .with_header(name, value)                          // builder style
 RouteError::new(status: u16, detail: impl Into<String>)         // -> application/problem+json, restact_code `route-error`
+          .with_code(code)                                       // a registered restact_code instead, e.g. "not-found"; an unregistered name, `application-error`, `cancelled` or `request-in-flight` is sent as `route-error`, with a warning in the log
 ```
 
 `RouteExecutor` (`rc.exec`) exposes `object_get` / `object_put` / `object_get_blob` /

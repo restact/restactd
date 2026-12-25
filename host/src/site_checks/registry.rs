@@ -3,6 +3,7 @@
 
 use std::collections::HashMap;
 use std::sync::Arc;
+use std::time::Duration;
 
 use super::{CheckFn, PrepareFn, Registered, Registration, Scope, SiteKind, Skip};
 use crate::registry::{join_verb_alias, split_segments};
@@ -12,11 +13,11 @@ use crate::wasm_exec::{
 
 const MAX_REGISTRATIONS: usize = 256;
 const MAX_REVISION_BYTES: usize = 128;
+const MAX_CHECK_TIME_MS: u32 = 30_000;
 
 /// What this server serves, which decides the kinds a check has to name in `skip`.
 #[derive(Clone, Copy)]
 pub(crate) struct Served {
-    pub(crate) http_verbs: bool,
     pub(crate) events: bool,
     pub(crate) process_isolation: bool,
 }
@@ -34,6 +35,8 @@ struct Node {
 pub(crate) struct SiteRegistry {
     rules: Vec<Registration>,
     root: Node,
+    /// What `HostBuilder::site_check_time_ms` gives the checks.
+    extra: Duration,
 }
 
 /// What one covering rule does with a result.
@@ -47,9 +50,15 @@ pub(super) enum Stage<'a> {
 pub(crate) struct Covering<'a> {
     /// With their place in the list, for the log.
     rules: Vec<(usize, &'a Registration)>,
+    extra: Duration,
 }
 
 impl<'a> Covering<'a> {
+    /// The extra time the site gives these rules.
+    pub(crate) fn extra(&self) -> Duration {
+        self.extra
+    }
+
     /// What judges a result of `kind`, in order. `skip` names the way this result leaves, and leaves out the checks
     /// that skip it; a function's answer has none. A predicate judges that answer alone.
     pub(super) fn hooks<'s>(
@@ -107,13 +116,25 @@ impl Registration {
 }
 
 impl SiteRegistry {
-    /// Everything about the list that does not depend on what the server serves.
-    pub(crate) fn validate(list: &[Registration]) -> Result<(), String> {
+    /// Everything about the list and the check time that does not depend on what the server serves.
+    pub(crate) fn validate(list: &[Registration], time_ms: u32) -> Result<(), String> {
+        check_time(time_ms)?;
         index(list).map(drop)
     }
 
-    /// The frozen registry, `None` for an empty list; `Err` is the one line the host refuses to start with.
+    /// [`Self::build_timed`] with no extra time.
+    #[cfg(test)]
     pub(crate) fn build(list: &[Registration], served: Served) -> Result<Option<Arc<Self>>, String> {
+        Self::build_timed(list, served, 0)
+    }
+
+    /// The frozen registry, `None` for an empty list; `Err` is the one line the host refuses to start with.
+    pub(crate) fn build_timed(
+        list: &[Registration],
+        served: Served,
+        time_ms: u32,
+    ) -> Result<Option<Arc<Self>>, String> {
+        let extra = check_time(time_ms)?;
         let root = index(list)?;
         if list.is_empty() {
             return Ok(None);
@@ -130,7 +151,7 @@ impl SiteRegistry {
                 return Err(refusal(i, rule, &why));
             }
         }
-        Ok(Some(Arc::new(Self { rules: list.to_vec(), root })))
+        Ok(Some(Arc::new(Self { rules: list.to_vec(), root, extra })))
     }
 
     /// The rules covering a call of `route`, `None` when there are none. `bare_read` is a `GET` of the object that an
@@ -159,7 +180,7 @@ impl SiteRegistry {
             routes.sort_unstable();
             rules.extend(routes.iter().chain(&node.under).filter_map(|&i| self.rules.get(i).map(|r| (i, r))));
         }
-        (!rules.is_empty()).then_some(Covering { rules })
+        (!rules.is_empty()).then_some(Covering { rules, extra: self.extra })
     }
 
     /// Whether a listing under `prefix` can hold a value that a rule covers: an `under` scope or a `:get` route on
@@ -195,6 +216,14 @@ impl SiteRegistry {
             node = next;
         }
     }
+}
+
+/// The extra time of `time_ms`; a value out of range refuses the start, with or without registrations.
+fn check_time(time_ms: u32) -> Result<Duration, String> {
+    if time_ms > MAX_CHECK_TIME_MS {
+        return Err(format!("site_check_time_ms takes 0 to {MAX_CHECK_TIME_MS} milliseconds, got {time_ms}"));
+    }
+    Ok(Duration::from_millis(time_ms.into()))
 }
 
 /// Validate each entry and file it under the address it names.
@@ -303,16 +332,12 @@ fn segments(path: &str) -> Result<Vec<String>, &'static str> {
 /// The kinds `rule` can reach, this server serves and no hook can see yet, that the check does not skip.
 fn unskipped(rule: &Registration, served: Served) -> String {
     let Registered::Check(hook) = &rule.hook else { return String::new() };
-    [
-        (Skip::Actions, "actions", true),
-        (Skip::Responses, "responses", served.http_verbs),
-        (Skip::Events, "events", rule.scope.subtree && served.events),
-    ]
-    .into_iter()
-    .filter(|(kind, _, reached)| *reached && !hook.skips.contains(kind))
-    .map(|(_, name, _)| name)
-    .collect::<Vec<_>>()
-    .join(", ")
+    [(Skip::Actions, "actions", true), (Skip::Events, "events", rule.scope.subtree && served.events)]
+        .into_iter()
+        .filter(|(kind, _, reached)| *reached && !hook.skips.contains(kind))
+        .map(|(_, name, _)| name)
+        .collect::<Vec<_>>()
+        .join(", ")
 }
 
 /// One line naming the entry, whatever it holds.

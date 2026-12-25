@@ -7,6 +7,7 @@
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
+use crate::kill_on_drop::SpawnOwned as _;
 use std::io::{BufRead, BufReader};
 use std::process::{Command, Stdio};
 use std::sync::mpsc;
@@ -41,7 +42,7 @@ fn run_with(listen: &str, ack: Option<&str>) -> Run {
     if let Some(value) = ack {
         cmd.env(ACK, value);
     }
-    let mut child = cmd.spawn().expect("spawn restact mcp");
+    let mut child = cmd.spawn_owned().expect("spawn restact mcp");
     let stderr = child.stderr.take().expect("stderr piped");
     let (tx, rx) = mpsc::channel::<String>();
     std::thread::spawn(move || {

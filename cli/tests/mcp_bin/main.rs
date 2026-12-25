@@ -4,6 +4,8 @@
 
 #[path = "../grant_support/mod.rs"]
 mod grant_support;
+#[path = "../../../host/tests/common/kill_on_drop.rs"]
+mod kill_on_drop;
 
 mod mcp_bearer_per_host;
 mod mcp_debug_log_leak;
@@ -19,4 +21,5 @@ mod mcp_target_token;
 mod mcp_unlisted_args;
 mod mcp_verb_tools;
 mod mcp_write_scope;
+mod ports;
 mod public_text_425;

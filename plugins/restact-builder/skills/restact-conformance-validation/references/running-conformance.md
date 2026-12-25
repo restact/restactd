@@ -57,7 +57,7 @@ RESTACT_BASE_URL=https://staging.example.com scripts/run-conformance.sh
 | `RESTACT_CONFORMANCE_NORMALIZED_PATHS` | *(unset)* | Set to `1` for a server whose platform normalizes dot segments first: `CORE/ADDR-03`/`-04` probe the deployed `conf:wc` (SKIP without it) and accept a dotted path that answers as the clean path does, or `400 invalid-input`; `CORE/ADDR-05` (a remaining dot name, literal or percent-encoded) still needs `400 invalid-input`. |
 | `RESTACT_FIX_NET` | *(unset)* | Path to the capability-denial (`net`) fixture component. |
 | `RESTACT_FIX_HTTP` | *(unset)* | Path to the HTTP-verb probe component (`http_probe.wasm`); the `HTTPV-*` checks need it. `RESTACT_FIX_HTTP_QUERY` (`http_probe_query.wasm`) is the query probe the `OPT/HTTPV-QUERY-READ`, `-STAR` and `-FRAMES` checks need; they skip without it. |
-| `RESTACT_FIX_OBJPROBE` | *(unset)* | Path to the write-scope probe (`obj_probe_wscope_sdk.wasm`, base object ops only); every `OPT/WSCOPE-*` check that drives a Wasm verb needs it, except `OPT/WSCOPE-PUBLISH` and the two set-bytes checks. |
+| `RESTACT_FIX_OBJPROBE` | *(unset)* | Path to the write-scope probe (`obj_probe_wscope_sdk.wasm`, base object ops only); every `OPT/WSCOPE-*` check that drives a Wasm verb needs it, except `OPT/WSCOPE-PUBLISH` and the two set-bytes checks. Also the component leg of `OBJ/READ-TIER-WRITE-REFUSED` (server with `object-data-read`, no `object-data-access`; needs `caller-identity` and `application/wasm` uploads): `403` `disallowed-import` naming `set` and `set-at`. |
 | `RESTACT_FIX_OBJPROBE_EVENT` | *(unset)* | Path to the probe that imports `event` (`obj_probe_sdk.wasm`); only `OPT/WSCOPE-PUBLISH` reads it, and SKIPs naming the variable without it. |
 | `RESTACT_FIX_BYTES` | *(unset)* | Path to the binary-value writer (`bytes_sdk.wasm`); the `OPT/WSCOPE-*` checks that write bytes need it. |
 
@@ -71,9 +71,16 @@ The delegated-schedule checks (`AUTHZ/DELEG-REGISTRATION`, `AUTHZ/DELEG-ELEVATED
 - **Runner deploys fixtures (default).** The suite deploys the `conf:*` verbs it needs via the
   management plane, using `RESTACT_CONFORMANCE_TOKEN` (or anonymously on an open host). The runner's
   principal must be allowed to deploy.
+- **Repeat runs.** A server can be tested again without a reset. A run leaves objects and verbs behind (a
+  check that needs a new one puts an id for the run in its name) and deletes, as far as the server allows,
+  the schedules and subscriptions its registration checks create and the grants of `AUTHZ/DELEG-GRANT-NOT-YOURS` and
+  `-PREFIXES-REFUSED`. A deploy that replaces a verb may answer `200` or `201`; one to a new route answers
+  `201`.
 - **Strict binding.** Against a server reporting `objectBinding` `strict`, the runner
   creates the object a verb's route hangs from (create-only, as the deploying principal) before each deploy;
-  the checks that assert the binding refusals are exempt and a few non-owner-deploy checks SKIP.
+  the checks that assert the binding refusals are exempt. `AUTHZ/REDEPLOY-GRANTEE`, `-MANAGE-403` and
+  `OPT/VERB-OWNED-04` run with bob's write made as a rollback: they need the alice and bob bearers,
+  `code-management` and `object-policy`, and the first and last also `verb-history`.
 - **Pre-deployed fixtures.** Deploy the `conf:*` verbs yourself and set
   `RESTACT_CONFORMANCE_NO_SETUP=1`. The suite then only invokes them.
 
@@ -124,7 +131,10 @@ stderr do not change; an unknown format exits 2 like an unknown profile.
   fails in every case.
 - **Single rules:** an unknown deploy parameter is refused and deploys nothing (`OPT/DEPLOY-UNKNOWN-PARAM`; a
   missing `errors` entry is a WARN); an upload without `kind` is refused and deploys nothing
-  (`OPT/DEPLOY-KIND-REQUIRED`); on the verb-property plane `%7Bid%7D` names the wildcard
+  (`OPT/DEPLOY-KIND-REQUIRED`); a verb property refuses and names a query parameter nobody defined, on the `GET` of
+  each property the server serves and, with the reference upload and where `OPTIONS` lists them, on the `PUT` of a
+  verb's policy, which must not change, and the `DELETE` of its code
+  (`CORE/VPROP-QUERY`; a missing `errors` entry is a WARN); on the verb-property plane `%7Bid%7D` names the wildcard
   (`OPT/WILDCARD-PROP-01`) and elsewhere an object named `{id}` is an ordinary object
   (`CORE/WILDCARD-NAME-01`); a hook→write→hook chain ends (`OPT/HOOK-CHAIN-BOUND`: its count stays still for 10 s; one still firing
   after 30 s fails above 256 firings and skips at or below, and reads refused `429` skip it); under strict
@@ -133,8 +143,8 @@ stderr do not change; an unknown format exits 2 like an unknown profile.
   `OPTIONS` on a verb's `policy` or `code` answers `404`, or shows no `PUT` on `policy` or no `DELETE` on `code`;
   `AUTHZ/CASCADE-PARITY` also when it shows no `GET` on `policy`.
 - **Refusing the cascade** (feature `delete-refuse-cascade`): `?_cascade=refuse` on an object `DELETE` is refused
-  while a verb would go with the object, and another value is `400` (`OPT/DELETE-REFUSE-CASCADE`); it changes no
-  answer to a caller already refused (`AUTHZ/CASCADE-REFUSE-PARITY`, with the two-subject tokens).
+  while a verb would go with the object, another value is `400`, and on the `DELETE` of a verb's code any value is
+  `400` and the verb stays (`OPT/DELETE-REFUSE-CASCADE`); it changes no answer to a caller already refused (`AUTHZ/CASCADE-REFUSE-PARITY`, with the two-subject tokens).
 - **Repeats of a running request** (`OPT/IDEM-IN-FLIGHT`, `OPT/WEBHOOK-IN-FLIGHT`): a repeat under the key
   of a request still running does not execute; it waits, or is refused `409` `request-in-flight` with
   `Retry-After`. A second delivery of a signed webhook still running is refused that way at once, so a

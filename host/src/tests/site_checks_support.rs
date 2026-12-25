@@ -244,8 +244,8 @@ pub(super) fn host_tuned(
     set: impl FnOnce(&mut WasmtimeExecutor),
     set_state: impl FnOnce(&mut AppState),
 ) -> Site {
-    let served = Served { http_verbs: true, events: true, process_isolation: false };
-    let registry = SiteRegistry::build(&b.site_checks, served).expect("a valid list");
+    let served = Served { events: true, process_isolation: false };
+    let registry = SiteRegistry::build_timed(&b.site_checks, served, b.site_check_time_ms).expect("a valid list");
     let mut exec = WasmtimeExecutor::new(store.clone()).expect("executor");
     b.apply(&exec);
     exec.set_site_checks(registry.clone());

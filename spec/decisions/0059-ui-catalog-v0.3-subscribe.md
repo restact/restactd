@@ -32,7 +32,7 @@ Three facts shape the contract:
    discovery advertises `event-subscriptions` (ignored entirely when absent); each entry validated
    against the registry-wide path rule **before any stream is opened** (invalid entries dropped
    individually; non-array treated as absent); strictly an invalidation signal — the client
-   subscribes to `GET /v1/<path>` with `Accept: text/event-stream` and re-invokes the current view
+   subscribes to `GET /act/<path>` with `Accept: text/event-stream` and re-invokes the current view
    on any data-plane lifecycle event or `gap`, and MUST NOT interpret or render event names or
    payloads beyond treating those names as the invalidation set; clients MAY cap honored entries
    but MUST honor at least the first valid one; page-scoped (each rendered document's own

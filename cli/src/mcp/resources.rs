@@ -108,11 +108,16 @@ pub fn object_to_resource(host_base: &str, entry: &ObjectSummary) -> Resource {
 pub fn body_to_read_result(uri: &str, bytes: &[u8], content_type: Option<&str>) -> ReadResourceResult {
     use crate::mcp::tools::{classify_body, Body};
     let contents = match classify_body(bytes, content_type) {
-        Body::Json { text, mime, .. } => {
-            ResourceContents::text(text, uri).with_mime_type(mime.unwrap_or("application/json"))
-        }
+        Body::Json { text, mime, .. } => ResourceContents::text(text, uri).with_mime_type(mime),
         Body::Text { text, mime: Some(mime) } => ResourceContents::text(text, uri).with_mime_type(mime),
-        Body::Text { text, mime: None } => ResourceContents::text(text, uri),
+        Body::Text { text, mime: None } => {
+            let mut contents = ResourceContents::text(text, uri);
+            // rmcp fills in `text/plain`; the body declared no type, so none is claimed for it.
+            if let ResourceContents::TextResourceContents { mime_type, .. } = &mut contents {
+                *mime_type = None;
+            }
+            contents
+        }
         Body::Binary { mime, .. } => {
             ResourceContents::blob(restact::cmdargs::base64_encode(bytes), uri).with_mime_type(mime)
         }
@@ -237,7 +242,7 @@ mod tests {
     }
 
     #[test]
-    fn body_to_read_result_json_keeps_a_declared_json_type_and_names_undeclared_json() {
+    fn body_to_read_result_json_keeps_a_declared_json_type_and_names_no_undeclared_one() {
         let mime_of = |ct: Option<&str>| match &body_to_read_result("u", br#"{"a":1}"#, ct).contents[0] {
             ResourceContents::TextResourceContents { mime_type, .. } => mime_type.clone(),
             other => panic!("expected text contents, got {other:?}"),
@@ -247,8 +252,8 @@ mod tests {
             Some("application/geo+json; charset=utf-8")
         );
         assert_eq!(mime_of(Some("application/json")).as_deref(), Some("application/json"));
-        assert_eq!(mime_of(None).as_deref(), Some("application/json"));
-        assert_eq!(mime_of(Some("application/octet-stream")).as_deref(), Some("application/json"));
+        assert_eq!(mime_of(None), None);
+        assert_eq!(mime_of(Some("application/octet-stream")), None);
     }
 
     #[test]
@@ -282,12 +287,12 @@ mod tests {
             }
             other => panic!("expected text contents, got {other:?}"),
         }
-        // Undeclared UTF-8 is text too and never claims application/json.
+        // Undeclared UTF-8 is text too and claims no type.
         let result = body_to_read_result("http://h/act/d/x", b"plain", None);
         match &result.contents[0] {
             ResourceContents::TextResourceContents { mime_type, text, .. } => {
                 assert_eq!(text, "plain");
-                assert_ne!(mime_type.as_deref(), Some("application/json"));
+                assert_eq!(mime_type.as_deref(), None);
             }
             other => panic!("expected text contents, got {other:?}"),
         }
@@ -330,13 +335,13 @@ mod tests {
     }
 
     #[test]
-    fn body_to_read_result_undeclared_json_is_application_json() {
+    fn body_to_read_result_undeclared_json_is_text_with_no_mime() {
         for ct in [None, Some("application/octet-stream")] {
             let result = body_to_read_result("http://h/act/d/x", br#"{"a": 1}"#, ct);
             match &result.contents[0] {
                 ResourceContents::TextResourceContents { text, mime_type, .. } => {
                     assert_eq!(text, r#"{"a": 1}"#);
-                    assert_eq!(mime_type.as_deref(), Some("application/json"), "{ct:?}");
+                    assert_eq!(mime_type.as_deref(), None, "{ct:?}");
                 }
                 other => panic!("expected text contents, got {other:?}"),
             }

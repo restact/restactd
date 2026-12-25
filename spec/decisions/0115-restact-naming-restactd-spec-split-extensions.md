@@ -2,7 +2,7 @@
 status: accepted
 amends: [114]
 summary: >-
-  The protocol is REST:ACT, the reference server restactd; protocol identifiers keep their names. The specification documents live in the private repo restact/restact (wit/ and the x-restact schema stay here). A REST:ACT extension is a separate, token-gated specification that cannot change core; presentation verbs are the first.
+  The protocol is REST:ACT, the reference server restactd; protocol identifiers keep their names. The specification documents live in the repo restact/restact (wit/ and the x-restact schema stay here). A REST:ACT extension is a separate, token-gated specification that cannot change core; presentation verbs are the first.
 ---
 # ADR-0115 — REST:ACT naming, restactd, the spec repo split, and the extension-specification model
 
@@ -10,10 +10,8 @@ Decided 2026-10-15 and 2026-10-16.
 
 ## Context
 
-The protocol, its reference server and its specification documents shared one repository and a
-loose set of names (`REST/ACT`, `restact-host`, `restact/restact`). The specification needs its own
-review cadence and its own home, and the server needs a name that says it is one implementation of
-the protocol rather than the protocol itself.
+The specification needs its own review cadence and its own home, apart from the reference server, and the
+server needs a name that says it is one implementation of the protocol rather than the protocol itself.
 
 ## Decision
 
@@ -26,7 +24,7 @@ the protocol rather than the protocol itself.
    (`draft-byrd-restact-protocol-00`) are protocol- or product-level names that implementations
    and clients depend on.
 3. **Spec repo split.** The specification documents (the core draft, the concepts document, the
-   presentation verbs draft, the registries and the render script) live in the private repo
+   presentation verbs draft, the registries and the render script) live in the repo
    `restact/restact`. The presentation verbs document is the Internet-Draft
    `draft-byrd-restact-presentation-00.md` ("REST:ACT Presentation Verbs"), with a one-line
    `presentation-verbs.md` stub so existing links resolve. `wit/` and
@@ -46,11 +44,11 @@ the protocol rather than the protocol itself.
    separate name. The extension's own IANA section requests its registrations: the media type
    `application/vnd.restact.ui+json`, the "REST:ACT UI Catalog Node Types" registry
    (Specification Required, additive-only) and the `presentation-verbs` feature token. The core
-   no longer registers them; the core's cross-reference for the Feature Tokens registry is its
+   does not register them; the core's cross-reference for the Feature Tokens registry is its
    IANA section. This amends [ADR-0114](0114-presentation-verbs-normative.md) Decision 4. The
    section "Extension specifications" (`#extensions`) of the core draft in `restact/restact`
    defines the model.
-5. **Visibility.** Both repos stay private for now; going public is #357.
+5. **Visibility.** Both repos are public.
 6. **Guard.** The retired names are checked by `make check-old-name` (`scripts/rebrand/`). This ADR
    names them on purpose and is on that check's exclude list.
 

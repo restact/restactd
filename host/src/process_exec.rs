@@ -590,11 +590,11 @@ fn wasm_deadline_margin_ms(timeout_ms: u64) -> u64 {
 
 /// A worker killed within its commit grace of a grant: the batch may be torn on a filesystem store (ADR-0185), so the
 /// operator hears of it. Silent when no grant was given or the kill came well after it.
-fn log_commit_overrun(kill_at: &crate::frames::ExchangeDeadline) {
+fn log_commit_overrun(worker_pid: u32, kill_at: &crate::frames::ExchangeDeadline) {
     if kill_at.commit_in_flight(Instant::now()) {
         tracing::error!(
             target: crate::telemetry::facade::TARGET_WORKER,
-            "worker-commit-overrun: a worker was killed past its commit grace; its write set may be partly written and the outcome is unknown"
+            "worker-commit-overrun: a worker was killed past its commit grace; its write set may be partly written and the outcome is unknown; worker={worker_pid}"
         );
     }
 }
@@ -793,8 +793,8 @@ pub(crate) const WORKER_REQUEST_CAP: usize = (crate::MAX_REQUEST_BODY_BYTES / 3 
 /// invalidation. Dropping without having fired fires it then.
 ///
 /// The same point releases the worker's blob pins (#722): bytes it wrote through and never committed are
-/// reclaimed on every exit, including a kill that left no report. It also removes the worker's blob temp
-/// files, by its pid, once the worker is gone.
+/// reclaimed on every exit, including a kill that left no report. It also removes the temp files the
+/// worker left, once it is gone.
 ///
 /// Firing also calls [`Store::fold_if_due`](crate::store::Store::fold_if_due), which may block.
 struct ReapGuard<'a> {
@@ -1018,7 +1018,7 @@ impl ProcessExecutor {
         Ok(Self {
             inner,
             data_dir,
-            exe: std::env::current_exe()?,
+            exe: crate::boot::running_exe()?,
             _instance: instance,
             worker_timeout_ms,
             stdout_limit,
@@ -1672,7 +1672,7 @@ impl ProcessExecutor {
                             let _ = child.kill();
                             let _ = child.wait();
                             if eof {
-                                log_commit_overrun(&kill_at);
+                                log_commit_overrun(worker_pid, &kill_at);
                             }
                             break;
                         }
@@ -1692,7 +1692,7 @@ impl ProcessExecutor {
                 self.replace_named_marks(&kill_at);
                 crate::request::mark_unknown_outcome();
                 if matches!(e, ExchangeError::Deadline) {
-                    log_commit_overrun(&kill_at);
+                    log_commit_overrun(worker_pid, &kill_at);
                 }
                 return match e {
                     // The forfeits read before the kill ride in the fuel slot; `charged_fuel` adds them to the limit.
@@ -2482,7 +2482,8 @@ impl Executor for ProcessExecutor {
         incoming: crate::store::Attrs,
         pre: Option<crate::Preconditions>,
     ) -> Result<bool, InvokeError> {
-        self.inner.object_put(object_path, principal, incoming, pre)
+        // The trait methods, so an isolating host makes the same entry check as the in-process one.
+        Executor::object_put(&self.inner, object_path, principal, incoming, pre)
     }
     fn object_put_origin(
         &self,
@@ -2493,7 +2494,7 @@ impl Executor for ProcessExecutor {
         pre: Option<crate::Preconditions>,
         origin: crate::ancestry_guard::CreateOrigin,
     ) -> Result<bool, InvokeError> {
-        self.inner.object_put_origin(object_path, principal, incoming, removals, pre, origin)
+        Executor::object_put_origin(&self.inner, object_path, principal, incoming, removals, pre, origin)
     }
     // ADR-0087: the mediated secrets mount is parent-side state (the backend
     // handle lives only on the parent's WasmtimeExecutor, exactly like the
@@ -2553,7 +2554,7 @@ impl Executor for ProcessExecutor {
         pre: Option<crate::Preconditions>,
         origin: crate::ancestry_guard::CreateOrigin,
     ) -> std::result::Result<bool, InvokeError> {
-        self.inner.object_put_blob_origin(object_path, principal, content_type, bytes, pre, origin)
+        Executor::object_put_blob_origin(&self.inner, object_path, principal, content_type, bytes, pre, origin)
     }
     fn object_get_blob_checked(
         &self,
@@ -2598,9 +2599,19 @@ impl Executor for ProcessExecutor {
     fn object_governance_fault(&self, object_path: &str) -> bool {
         self.inner.object_governance_fault(object_path)
     }
+    #[cfg(test)]
     fn replay_floor(&self, topic: &str) -> std::result::Result<u64, InvokeError> {
         // A stored-state read over committed shared-store state, not verb execution.
         self.inner.replay_floor(topic)
+    }
+    fn judged_topic_read(
+        &self,
+        topic: &str,
+        reader: Option<&Principal>,
+        dated: bool,
+        first: &mut dyn FnMut(),
+    ) -> std::result::Result<crate::executors::TopicRead, InvokeError> {
+        self.inner.judged_topic_read(topic, reader, dated, first)
     }
     fn readers_can_read(&self, object_path: &str, principal: &Principal) -> crate::policy::Decision {
         self.inner.readers_can_read(object_path, principal)
@@ -2645,7 +2656,7 @@ impl Executor for ProcessExecutor {
         cascade: bool,
         pre: Option<&crate::Preconditions>,
     ) -> Result<(), InvokeError> {
-        self.inner.object_delete(object_path, principal, crate::wasm_exec::CascadeMode::of_coupled(cascade), pre)
+        Executor::object_delete(&self.inner, object_path, principal, cascade, pre)
     }
     fn verb_creation_gate(&self, route: &str, owner: &str) -> Result<(), crate::quota::VerbCapRefusal> {
         self.inner.verb_creation_gate(route, owner)
@@ -8354,6 +8365,25 @@ mod tests {
             assert!(r.is_err(), "{what}: control: the run has no usable reply: {r:?}");
             assert_eq!(pending, [false, false, true], "{what}: named, its tombstone, and one it never named");
         }
+    }
+
+    /// The overrun line names the killed worker, so an operator can match it to that worker's other lines.
+    #[test]
+    fn the_commit_overrun_line_names_the_worker() {
+        use tracing_subscriber::layer::SubscriberExt as _;
+        let logs = crate::telemetry::test_capture::CaptureLayer::new();
+        let _guard = tracing::subscriber::set_default(tracing_subscriber::registry().with(logs.clone()));
+        tracing::callsite::rebuild_interest_cache();
+        let grace = Duration::from_secs(5);
+        let kill_at = crate::frames::ExchangeDeadline::with_commit_grace(Instant::now() + grace, grace, grace * 2);
+        log_commit_overrun(4242, &kill_at);
+        assert!(kill_at.grant_commit(Instant::now()));
+        log_commit_overrun(4243, &kill_at);
+        let events = logs.events();
+        let lines: Vec<&String> = events.iter().filter_map(|e| e.fields.get("message")).collect();
+        assert_eq!(lines.len(), 1, "no line without a grant: {lines:?}");
+        assert!(lines[0].starts_with("worker-commit-overrun: "), "{lines:?}");
+        assert!(lines[0].ends_with("; worker=4243"), "{lines:?}");
     }
 
     /// A failing store costs a lost worker's clean-up one fault, not one for each name, and a warning counts the

@@ -72,7 +72,9 @@ pub enum Claim {
 /// impl is the PostgreSQL backend (ADR-0050).
 ///
 /// `with_locks` acquires MULTIPLE keys in **sorted order** (deadlock-free, the
-/// `persist_atomic` pattern); any implementation must honor that ordering.
+/// `persist_atomic` pattern); any implementation must honor that ordering. A shared-state lock key
+/// (`registry::shared_lock_key`) is one more key of that one call, or of `lock_set_for`: it is never taken by a
+/// nested call or while another lock is held (ADR-0209).
 pub trait Coordinator: Send + Sync {
     /// The single-key lock (a stripe) guarding `key`'s snapshot read. In-process this is
     /// an `Arc<Mutex<()>>`; the PostgreSQL impl returns a (per-node) one too
@@ -696,6 +698,7 @@ pub(crate) fn wants_cross_process_locks(isolation: Option<&str>, worker: Option<
 mod tests {
     use super::*;
     use crate::store::MemStore;
+    use crate::tests::kill_on_drop::{KillOnDrop, SpawnOwned as _};
     use std::path::{Path, PathBuf};
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::time::{Duration, Instant};
@@ -1011,7 +1014,7 @@ mod tests {
     // ── Cross-process write coordination ────────────────────────────────────
     //
     // `RESTACT_ISOLATION=process` runs every invocation in a separate OS process
-    // (`process_exec.rs` spawns `current_exe()` with `RESTACT_WORKER=1`), while ALL
+    // (`process_exec.rs` re-executes this binary with `RESTACT_WORKER=1`), while ALL
     // object-write atomicity goes through this module. `InProcessCoordinator`'s
     // stripes are process-local by construction, so under isolation the mutual
     // exclusion the host advertises (`atomic-conditional`, `object-cas`) does not
@@ -1039,46 +1042,16 @@ mod tests {
     /// *coordinator* code — so unlike `process_exec.rs`'s `set_exe` seam (which
     /// redirects at the real `restactd` binary because the code under test is
     /// the PARENT half), the second process here has to be this binary.
-    fn spawn_child(role: &str, dir: &Path, n: usize) -> ChildGuard {
-        ChildGuard(
-            crate::tests::test_support::host_command(std::env::current_exe().unwrap())
-                .args(["--exact", "coordinator::tests::child_process_entrypoint", "--nocapture", "--test-threads=1"])
-                .env(CHILD_ROLE, role)
-                .env(CHILD_DIR, dir)
-                .env(CHILD_N, n.to_string())
-                .stdout(std::process::Stdio::null())
-                .stderr(std::process::Stdio::null())
-                .spawn()
-                .unwrap(),
-        )
-    }
-
-    /// Kills and reaps the child on drop. Without this, an assertion that fires
-    /// BEFORE a test's explicit `kill()` leaks the process — and the `hold` role
-    /// loops forever by design, so one red run leaves a core spinning until someone
-    /// notices (four such orphans were found during this change's red phase). Both
-    /// calls are best-effort: a child the test already waited on is gone, so
-    /// `kill`/`wait` on a reaped pid legitimately error and are ignored.
-    struct ChildGuard(std::process::Child);
-
-    impl std::ops::Deref for ChildGuard {
-        type Target = std::process::Child;
-        fn deref(&self) -> &Self::Target {
-            &self.0
-        }
-    }
-
-    impl std::ops::DerefMut for ChildGuard {
-        fn deref_mut(&mut self) -> &mut Self::Target {
-            &mut self.0
-        }
-    }
-
-    impl Drop for ChildGuard {
-        fn drop(&mut self) {
-            let _ = self.0.kill();
-            let _ = self.0.wait();
-        }
+    fn spawn_child(role: &str, dir: &Path, n: usize) -> KillOnDrop {
+        crate::tests::test_support::host_command(std::env::current_exe().unwrap())
+            .args(["--exact", "coordinator::tests::child_process_entrypoint", "--nocapture", "--test-threads=1"])
+            .env(CHILD_ROLE, role)
+            .env(CHILD_DIR, dir)
+            .env(CHILD_N, n.to_string())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn_owned()
+            .unwrap()
     }
 
     fn read_counter(p: &Path) -> u64 {

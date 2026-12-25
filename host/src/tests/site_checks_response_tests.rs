@@ -16,7 +16,7 @@ use crate::site_checks::{Hook, Scope, SiteKind, SiteResult, Skip};
 use crate::tests::failure_detail_tests::js_runner;
 use crate::tests::grants_tests::{token, Resp};
 use crate::tests::site_checks_support::*;
-use crate::tests::webhook_verify_tests::{deliver, gated, github, send, Gated, Opts, Rig, KEY, R, WHO};
+use crate::tests::webhook_verify_tests::{deliver, gated, github, plain, send, Gated, Opts, Rig, KEY, R, WHO};
 use crate::{HostBuilder, RouteContext, RouteResponse};
 
 const MARKER: &str = "kumquat";
@@ -65,14 +65,6 @@ fn handle(status: u16, fields: &[(&str, &str)], body: &str) -> String {
 async fn http(site: &Site, route: &str, kind: &str, extra: &str, src: &str) {
     let redirects = if extra.contains("redirects=") { "" } else { "&redirects=none" };
     js(site, route, &format!("kind={kind}&http=true{redirects}{extra}"), src).await;
-}
-
-async fn call(site: &Site, kind: &str, route: &str) -> Resp {
-    if kind == "function" {
-        get(site, route).await
-    } else {
-        post(site, route).await
-    }
 }
 
 /// An answer as it went out, `date` left out.
@@ -485,12 +477,16 @@ const WRITER: &str = r#"function handle(i){ obj.set("k", "v"); obj.setAt("shelf/
     obj.setAt("shelf/z", "k", "v"); response.setHeader("content-language", "en"); return {body: "\"done\""}; }"#;
 
 async fn writer(b: HostBuilder, extra: &str) -> Site {
+    writer_of(b, extra, WRITER).await
+}
+
+async fn writer_of(b: HostBuilder, extra: &str, src: &str) -> Site {
     let site = host(b);
     for path in WRITTEN {
         let r = req(&site, "PUT", &format!("/act/{path}"), &[], Some(json!({"k": "0"}))).await;
         assert!(r.status.is_success(), "seed {path}: {}", r.text);
     }
-    http(&site, "club/b:h", "action", extra, WRITER).await;
+    http(&site, "club/b:h", "action", extra, src).await;
     site
 }
 
@@ -524,6 +520,21 @@ async fn a_refused_answer_writes_nothing() {
     refused_answer(&post(&site, "club/b:h").await, "done");
     assert_written(&site, "0").await;
     assert_eq!(log.count(), 1);
+}
+
+#[tokio::test]
+async fn an_accepted_status_of_400_or_more_is_sent_and_nothing_is_written() {
+    if js_runner().is_none() {
+        return;
+    }
+    let log = Log::default();
+    let src = WRITER.replace("return {body", "return {status: 409, body");
+    let site = writer_of(under_responses("club", &log, accept), "", &src).await;
+    let r = post(&site, "club/b:h").await;
+    assert_eq!((r.status, r.text.as_str()), (StatusCode::CONFLICT, r#""done""#));
+    assert_eq!(field(&r, "content-language"), Some("en"));
+    assert_written(&site, "0").await;
+    assert_eq!(log.only().status, Some(409));
 }
 
 /// A check that answers with `verdict`, after its deadline when `late`.
@@ -856,6 +867,25 @@ async fn a_refused_delivery_is_free_to_be_sent_again() {
     assert_ne!(verb["sub"], "bob");
 }
 
+/// Below a delivery the check sees the sender on the child's answer too, while the child runs as anonymous.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_verb_composed_below_a_delivery_is_judged_for_the_sender_and_runs_as_anonymous() {
+    let log = Log::default();
+    let hook = answering(&log, false, Ok(true));
+    let parent = r#"function handle(i){ return {status: 200, body: compose("kid:who")}; }"#;
+    let Some((rig, g)) = webhook(hook, parent, "&calls=kid:who").await else { return };
+    let child =
+        r#"function invoke(i){ return JSON.stringify({anon: caller.isAnonymous(), sub: caller.subject() || null}); }"#;
+    plain(&rig.st, "alice", "kid:who", "function", child, "").await;
+    let r = by_bob(&rig, &g).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+    let said: Value = serde_json::from_str(&r.text).expect("the child's answer");
+    assert_eq!(said, json!({"anon": true, "sub": null}));
+    let bob = Some("bob".to_string());
+    assert_eq!(kinds_and_callers(&log), [(SiteKind::Function, bob.clone()), (SiteKind::Response, bob)]);
+    assert_eq!(log.all()[0].route, "kid:who");
+}
+
 // ---- an Idempotency-Key ------------------------------------------------------------------------------
 
 #[tokio::test]
@@ -966,7 +996,7 @@ fn a_plain_action_is_still_a_skipped_kind() {
         REV,
         Hook::new(|_: &SiteResult<'_>| true).skip(skips),
     );
-    let served = Served { http_verbs: true, events: true, process_isolation: false };
+    let served = Served { events: true, process_isolation: false };
     let Err(e) = SiteRegistry::build(&b.site_checks, served) else { panic!("a check must name actions in skip") };
     assert!(e.contains("actions"), "{e}");
 }

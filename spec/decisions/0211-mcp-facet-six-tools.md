@@ -9,8 +9,8 @@ summary: >-
 # ADR-0211 — The MCP facet's six tools (restactd#2232, restactd#2233)
 
 **Status.** Accepted 2026-12-21. The tool set is the text of the MCP facet draft (`draft-byrd-restact-mcp-00`,
-"Model Context Protocol Facet"). Christopher Byrd (maintainer) ruled on 2026-12-21 that `get_operation` takes
-`name` = `operations/<id>`, merged into the draft as restact/restact#347. · **Date:** 2026-12-21 ·
+"Model Context Protocol Facet"). `get_operation` takes `name` = `operations/<id>` (restact/restact#347). · **Date:**
+2026-12-21 ·
 **Amends:** ADR-0093 (D4: the fixed list is six tools, not four), ADR-0188 (D3: the read-only refusal is made by
 `call_action`, after the wrong-kind answer), ADR-0187 (the facet reads the write scope on `call_function` and
 `call_action`), ADR-0190 (D8: the bridge's `invoke_verb` is `call_function` and `call_action`) · **Feature token:** none; `mcp-facet` and `mcp-delegated-tokens` are unchanged · **Driven by:**
@@ -53,11 +53,11 @@ asynchronous execution on its own, or if the facet starts to pass the field on. 
 "still running" result that the draft describes. `get_operation` reads an operation the caller started over HTTP.
 
 **D6. The seal guard.** The facet neither lists nor calls `seal` at the mediated secrets mount, so a secret never
-travels as a tool argument. The guard is keyed on the configured mount and the verb name: `list_verbs` omits such
-entries, and either call tool refuses a resolved `<path>:seal` on the mount with a `403` `forbidden` tool error,
-before the wrong-kind answer and before the verb runs. It covers the mount's own depth only
-(`ws/{ws}/secrets/{name}:seal`). Without a mount, for a path below a mount object and for `seal` elsewhere, the call is
-an ordinary invocation. HTTP discovery is unchanged.
+travels as a tool argument. The guard is keyed on the configured mount and the verb name, and it is decided before the
+route is resolved: `list_verbs` omits such entries, and either call tool refuses `<path>:seal` on the mount
+(`ws/{ws}/secrets/{name}:seal`) with a `403` `forbidden` tool error, before the wrong-kind answer. While a mount is
+configured, `seal` on any other path is a `404` `not-found` tool error, as over HTTP (ADR-0087 D4). Without a mount
+the call is an ordinary invocation. HTTP discovery is unchanged.
 
 **D7. Write scope and read-only grants.** `Restact-Write-Scope` is read on `call_function` and `call_action`; on any
 other tool, `get_operation` included, it is a `400` `invalid-input` tool error. Under a read-only grant,
@@ -93,8 +93,8 @@ line are unchanged.
 
 - The annotations are hints. A client can ignore them, and the host's policy, grants and write scope are what bound
   a call.
-- The bridge does not hide or refuse `seal` at a host's secrets mount, because it cannot know the mount. That is
-  left to the change that adds the verb (restactd#2224).
+- A client that puts a secret in a tool argument has already shown it to a model. The `403` and the `404` keep it from the
+  host's verbs and stores, not from the model.
 
 ## References
 

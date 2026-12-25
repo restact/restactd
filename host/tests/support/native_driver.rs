@@ -17,7 +17,7 @@ use restactd::HostBuilder;
 use crate::{bound_port, private_tempdir};
 
 /// The markers under which a binary is a re-exec of a host besides its own driver child: every child a host starts
-/// from `current_exe()` (isolation worker, confinement boot probe, compile child). Together with the driver's
+/// from its own binary (isolation worker, confinement boot probe, compile child). Together with the driver's
 /// child marker it must cover every marker `restactd::run` dispatches.
 const HOST_MARKERS: [&str; 3] = ["RESTACT_WORKER", "RESTACT_CONFINE_PROBE_CHILD", "RESTACT_COMPILE_CHILD"];
 

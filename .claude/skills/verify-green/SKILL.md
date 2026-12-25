@@ -16,7 +16,7 @@ contains (`make help` lists the targets; CLAUDE.md §"Build / run / test" descri
 | Static guards | `make ci-static` (toolchain pin, old-name, bin-name, sdk-wit, bindings, openapi-validate, js-test, classify self-test, workflow lint (actionlint + zizmor), check-c4 (the C4 model against the source tree), adr-check; compiles no crate) | `static` (runs on every PR, docs-only included) | yes |
 | Unit + lint | `make clippy` + `cargo test -p <pkg> [filter]` | part of `lint-test` (workspace minus restactd) | yes |
 | restactd's whole suite | `make host-tests` (builds both runners + examples; JS/PY/DEMO/SDK required; ~10 min) | the `suites-host` job (`host-tests.sh`) | yes |
-| Full gate | `make ci` (`ci-static`, `check-unsafe`, clippy + clippy-otel/-postgres/-openbao + clippy-guests, workspace tests minus restactd, `host-tests`, runner tests, `cargo deny`, `secrets-scan`, plugins-check) | `static` + `lint-test` + the `suites-host` job + `supply-chain` + `plugins-static` | yes |
+| Full gate | `make ci` (`ci-static`, `check-unsafe`, clippy + clippy-features + clippy-guests, workspace tests minus restactd, `host-tests`, runner tests, `cargo deny`, `secrets-scan`, plugins-check) | `static` + `lint-test` + the `suites-host` job + `supply-chain` + `plugins-static` | yes |
 | One black-box suite | `make <suite>` (`smoke`, `conformance`, `auth-test`, `egress-test`, …) | one step of `suites-lanes` | see the port caveat below |
 | All black-box suites | `make suites` (`host-tests.sh`, then `scripts/ci/lanes.sh` over `scripts/ci/lanes.txt`: warmup builds + spike-smoke, then lanes A/B/C; serial by default, `RESTACT_LANES=3` runs the three lanes in parallel) | `suites-host` + `suites-lanes` | see the port caveat below |
 | One lane entry, or the plan | `RESTACT_LANES_ONLY=<label> scripts/ci/lanes.sh` runs just that entry (labels are in `scripts/ci/lanes.txt`); `RESTACT_LANES_DRY_RUN=1 scripts/ci/lanes.sh` prints the plan and runs nothing | one entry of the `suites-lanes` lanes step | see the port caveat below |
@@ -26,14 +26,15 @@ contains (`make help` lists the targets; CLAUDE.md §"Build / run / test" descri
 
 Run the **smallest tier that covers the change** while iterating, then the tiers CI will run on the
 PR. PRs open as drafts (`gh pr create --draft`), and a draft runs only the light jobs (`classify`,
-`static`, `plugins-static`, `supply-chain`, and the final `suites` check, which passes at once there), so the local tiers carry the iteration. The heavy jobs
-(`gate`, `lint-test`, `suites-host`, `suites-lanes`, `postgres`, `otel`, `wasm-runner`; the final `suites` check follows them) start at `gh pr ready` unless every
+`static`, `plugins-static`, `supply-chain`, and the final `suites` check) and, unless every changed path is on the docs skip-list, the compile
+gate `gate` (about 3 minutes; a red one also fails `suites`), so the local tiers carry the iteration. The heavy jobs
+(`lint-test`, `suites-host`, `suites-lanes`, `postgres`, `otel`, `wasm-runner`; the final `suites` check follows them) start at `gh pr ready` unless every
 changed path is on `classify-changes.sh`'s docs skip-list; a ready PR whose base is not `main` (a stacked PR) runs everything; on a ready PR into `main`, `otel`, `postgres`, `wasm-runner`,
 and the `suites-lanes` job's `plugins-e2e` and `mcp` entries run only when the changed paths need them
 (`scripts/ci/classify-jobs.sh`), and manual runs run everything. A push to main runs everything unless every path changed since the last successful main run is on the docs skip-list (a docs-only push is light; no successful run to diff against means heavy). A host change
 that alters observable behaviour needs its black-box suite on **both backends** (the suites run
 in-process and `RESTACT_ISOLATION=process` themselves) and, if storage is touched,
-`make postgres-test`. Rust bumps also need the postgres and openbao clippy legs and `make clippy-guests`.
+`make postgres-test`. Rust bumps also need `make clippy-features` and `make clippy-guests`.
 
 ## Merge check
 

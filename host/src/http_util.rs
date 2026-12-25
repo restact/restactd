@@ -8,8 +8,10 @@
 
 use axum::{
     body::Body,
+    extract::{path::ErrorKind, rejection::PathRejection, FromRequestParts, Path},
     http::{
         header::{ALLOW, CONTENT_TYPE, ETAG},
+        request::Parts,
         HeaderValue, StatusCode, Uri,
     },
     response::Response,
@@ -30,6 +32,33 @@ pub(crate) fn not_found_response(req_path: &str) -> Response {
 /// Axum-handler form of [`not_found_response`], mountable as a fallback.
 pub(crate) async fn not_found(uri: Uri) -> Response {
     not_found_response(uri.path())
+}
+
+/// The `400` for a path the extractor cannot read, in place of its plain-text rejection. `what` names the part.
+pub(crate) fn unreadable_path_problem(what: &str, rejection: &PathRejection) -> Response {
+    let why = match rejection {
+        PathRejection::FailedToDeserializePathParams(e)
+            if matches!(e.kind(), ErrorKind::InvalidUtf8InPathParam { .. }) =>
+        {
+            "is not valid UTF-8"
+        }
+        _ => "could not be read",
+    };
+    problem(StatusCode::BAD_REQUEST, "invalid-input", format!("{what} {why}"), "")
+}
+
+/// The `{id}` of an item route. A bare `Path<String>` would answer an unreadable one in plain text.
+pub(crate) struct ItemId(pub(crate) String);
+
+impl<S: Send + Sync> FromRequestParts<S> for ItemId {
+    type Rejection = Response;
+
+    async fn from_request_parts(parts: &mut Parts, state: &S) -> Result<Self, Response> {
+        match Path::<String>::from_request_parts(parts, state).await {
+            Ok(Path(id)) => Ok(ItemId(id)),
+            Err(rejection) => Err(unreadable_path_problem("the id in the path", &rejection)),
+        }
+    }
 }
 
 pub(crate) fn options_response(methods: &[&str]) -> Response {
@@ -255,6 +284,20 @@ const REGISTERED_CODES: &[&str] = &[
     "signature-invalid",
 ];
 
+/// The registered code spelled exactly `code`.
+fn registered_code(code: &str) -> Option<&'static str> {
+    REGISTERED_CODES.iter().find(|c| **c == code).copied()
+}
+
+/// Registered codes a custom route may not answer with: the first two name an outcome that is never a response's code,
+/// and the third promises a `Retry-After` and a first request that is still running.
+const NOT_FOR_ROUTES: &[&str] = &["application-error", "cancelled", "request-in-flight"];
+
+/// The registered code spelled exactly `code`, if a custom route's error may carry it.
+pub(crate) fn route_code(code: &str) -> Option<&'static str> {
+    registered_code(code).filter(|c| !NOT_FOR_ROUTES.contains(c))
+}
+
 /// Host-side failure codes that are not registered: a registration records them as `internal`.
 const HOST_SIDE_CODES: &[&str] = &["route-error"];
 
@@ -269,7 +312,7 @@ pub(crate) fn registration_error_code(e: InvokeError) -> &'static str {
         return "trap";
     }
     let (_, code, _detail) = invoke_error_parts(e);
-    if let Some(c) = REGISTERED_CODES.iter().find(|c| **c == code) {
+    if let Some(c) = registered_code(&code) {
         c
     } else if HOST_SIDE_CODES.contains(&code.as_str()) {
         "internal"
@@ -698,14 +741,26 @@ pub(crate) fn harden_verb_output_headers(headers: &mut axum::http::HeaderMap, co
     use axum::http::HeaderValue;
     headers.insert("x-content-type-options", HeaderValue::from_static("nosniff"));
     headers.insert("content-security-policy", HeaderValue::from_static(STRICT_CSP));
-    let base = media_base(content_type);
-    if !is_single_media_type(content_type)
-        || !content_type.is_ascii()
-        || HeaderValue::from_str(content_type).is_err()
-        || (base != "text/html" && is_script_capable_media_type(&base))
-    {
+    if forces_attachment(content_type) {
         headers.insert(axum::http::header::CONTENT_DISPOSITION, HeaderValue::from_static("attachment"));
     }
+}
+
+fn forces_attachment(content_type: &str) -> bool {
+    let base = media_base(content_type);
+    !is_single_media_type(content_type)
+        || !content_type.is_ascii()
+        || axum::http::HeaderValue::from_str(content_type).is_err()
+        || (base != "text/html" && is_script_capable_media_type(&base))
+}
+
+/// The `Content-Disposition` that goes out for a verb's `asked` with a body of `content_type`: a forced attachment
+/// keeps the file name. The sender and the site checks both ask this (ADR-0221 D5).
+pub(crate) fn sent_disposition(content_type: &str, asked: &str) -> String {
+    if !forces_attachment(content_type) {
+        return asked.to_string();
+    }
+    format!("attachment{}", asked.find(';').map_or("", |i| &asked[i..]))
 }
 
 /// Is `ct` exactly one RFC 9110 `type "/" subtype` media type (each half a non-empty run of

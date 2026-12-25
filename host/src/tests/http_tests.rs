@@ -159,6 +159,7 @@ pub(crate) fn mk_state_bound(
         checkpoint_dir: std::env::temp_dir().join("restact-test-snapshots"),
         checkpoint_seq: AtomicU64::new(0),
         admin_lock: crate::app_state::AdminLock::default(),
+        reset_gate: Default::default(),
         // Operator OpenAPI base (ADR-0055): off by default; tests that need a
         // merged document override via `with_openapi_base` before any router/
         // request holds a second `Arc` reference.
@@ -576,6 +577,7 @@ fn fresh_state_no_hooks() -> Arc<AppState> {
         checkpoint_dir: std::env::temp_dir().join("restact-test-snapshots"),
         checkpoint_seq: AtomicU64::new(0),
         admin_lock: crate::app_state::AdminLock::default(),
+        reset_gate: Default::default(),
         openapi_base: None,
         sub_token_mint_rate: crate::sub_tokens::MintRateLimiter::new(),
         sub_tokens_enabled: true,
@@ -11565,6 +11567,7 @@ fn oidc_state() -> Arc<AppState> {
         checkpoint_dir: std::env::temp_dir().join("restact-test-snapshots"),
         checkpoint_seq: AtomicU64::new(0),
         admin_lock: crate::app_state::AdminLock::default(),
+        reset_gate: Default::default(),
         openapi_base: None,
         sub_token_mint_rate: crate::sub_tokens::MintRateLimiter::new(),
         sub_tokens_enabled: true,
@@ -12079,6 +12082,8 @@ async fn fixed_routes_options_cases() {
             ("/act/modules", &["POST", "OPTIONS"]),
             ("/operations", &["GET", "HEAD", "OPTIONS"]),
             ("/operations/some-id", &["GET", "HEAD", "DELETE", "OPTIONS"]),
+            ("/act/schedules/some-id", &["GET", "HEAD", "DELETE", "OPTIONS"]),
+            ("/act/subscriptions/some-id", &["GET", "HEAD", "DELETE", "OPTIONS"]),
             ("/act/tokens/sub", &["POST", "OPTIONS"]),
             ("/act/tokens/grants", &["POST", "GET", "HEAD", "OPTIONS"]),
             ("/act/tokens/grants/some-id", &["GET", "HEAD", "PATCH", "DELETE", "OPTIONS"]),
@@ -29108,8 +29113,13 @@ async fn ancestor_accessor_still_serves_cases() {
             .await,
             StatusCode::NO_CONTENT
         );
+        // Planted in the store: a request cannot create an object below a slot, but one can already be there.
+        let child: crate::store::Attrs =
+            [("$owner".to_string(), serde_json::json!("alice")), ("n".to_string(), serde_json::json!("1"))]
+                .into_iter()
+                .collect();
+        store.put_attrs(&format!("{MOUNT_PATH}/x"), &child).unwrap();
         let child = format!("/act/{MOUNT_PATH}/x");
-        assert_eq!(put_json_as(&st, &child, &alice, br#"{"n":"1"}"#).await, StatusCode::CREATED);
         let (s, out) = get_as(&st, &child, &alice).await;
         assert_eq!(s, StatusCode::OK, "{out}");
         assert!(

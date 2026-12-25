@@ -159,6 +159,8 @@ pub struct SiteResult<'a> {
     strings: Option<&'a [&'a str]>,
     code: Option<&'a str>,
     message: Option<&'a str>,
+    status: Option<u16>,
+    headers: Option<&'a [(String, String)]>,
     route: &'a str,
     caller: &'a Principal,
     deadline: Instant,
@@ -189,6 +191,9 @@ impl<'a> SiteResult<'a> {
     /// and XML character references not decoded. `None` when the body is not UTF-8 or declares another charset: decide what
     /// to do with such a result.
     ///
+    /// A response then adds its header values in order, and the decoded name of an encoded `filename*`. With no body it
+    /// holds those alone.
+    ///
     /// JSON text is listed depth first, each name before its value, with members in name order.
     pub fn strings(&self) -> Option<&[&str]> {
         self.strings
@@ -211,12 +216,13 @@ impl<'a> SiteResult<'a> {
 
     /// An HTTP verb's status, else `None`.
     pub fn status(&self) -> Option<u16> {
-        None
+        self.status
     }
 
-    /// The header fields an HTTP verb set, names in lower case, in the order set, else `None`.
+    /// The header fields an HTTP verb set, names in lower case, in the order set, with the values that are sent, else
+    /// `None`. `Content-Type` is only in [`media_type`](Self::media_type).
     pub fn headers(&self) -> Option<&[(String, String)]> {
-        None
+        self.headers
     }
 
     /// The address that was called, without a leading slash.

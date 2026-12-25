@@ -12,10 +12,7 @@ summary: >-
 **Status.** Accepted 2026-11-17, a coordinator design for restactd#1239, within the maintainers' standing approval
 of the scope of that issue. Reversing ADR-0171 D4 is the move D4 itself names. **Amends:** ADR-0024 (the runner's error mapping) and ADR-0171 (D4, the
 "Mapping capped exhaustion" alternative, D9's "at the maximum" bullet, and the last Residual-risk bullet).
-**Feature token:** none. **Amended 2026-12-09** (D3, D4, D5, D6, D8 and D9) by Chris Byrd's ruling of 2026-12-08 on restactd#2035,
-the re-vendor onto rquickjs 0.15, which takes upstream's uncatchable out of memory error and adds a stop after the first
-refusal; D5 and D9 again the same day by his ruling that a script-built `InternalError` ends the call as `script-error` wherever it
-is raised. **Driven by:** the draft's Resource Limits section giving a verb that exceeds its memory
+**Feature token:** none. **Driven by:** the draft's Resource Limits section giving a verb that exceeds its memory
 limit `507`, while a JavaScript verb that exhausted its heap got `422` `script-error`. **No `wit/`, x-restact schema,
 registry, draft or discovery change.**
 
@@ -92,8 +89,7 @@ not an option: the script writes it.
   `finally`, and inside every builtin that catches an error and goes on (the Promise constructor, `Promise.try` and the combinators, the
   thenable job, the async-from-sync iterator, a typed-array define, an iterator close, `using` and disposable-stack disposal,
   `import()` and an `Error.prepareStackTrace` hook; ADR-0182 patch 0104). No builtin turns an
-  uncatchable error into a value, a rejection or a `false`, so no engine path hands the script a value after one. Approved by Chris
-  Byrd, 2026-12-09, that a script-built `InternalError` ends the call as `script-error` wherever it is raised; only a heap refusal
+  uncatchable error into a value, a rejection or a `false`, so no engine path hands the script a value after one. A script-built `InternalError` ends the call as `script-error` wherever it is raised; only a heap refusal
   turns a returned value into `507`. The runner's own codes come from its trip, overflow and refusal flags, so a value shaped like an
   `InternalError` (a plain object, an `Error` with its prototype, `Reflect.construct(Error, [], InternalError)`, a Proxy around one, a
   subclass of `Error`, a primitive) stays an ordinary catchable error at every one of those sites.
@@ -119,8 +115,9 @@ not an option: the script writes it.
   allocation, the straight-line bytecode up to the next of those points can still run, but it can make no call, run no
   loop and enter no handler, and the answer is `507`. The opcode-level sites are `js_function_set_properties` (the
   length and name of a new function), `js_closure` (its prototype), `js_op_define_class` (the length of a class
-  constructor), `build_for_in_iterator` (the keys of a for-in enumerator), `js_dynamic_import` (the job enqueue of
-  `import()`) and `reset_weak_ref`, which drops the `FinalizationRegistry` cleanup job when `js_enqueue_job` fails,
+  constructor), `build_for_in_iterator` (the keys of a for-in enumerator), `OP_get_array_el` and `OP_get_array_el2` (the
+  BigInt that reading a typed-array element makes, in whose place the script then holds the engine's exception marker),
+  `js_dynamic_import` (the job enqueue of `import()`) and `reset_weak_ref`, which drops the `FinalizationRegistry` cleanup job when `js_enqueue_job` fails,
   on purpose, since freeing a registered target (`tg[i] = null`) must not throw. The atom hash and the shape hash grow
   before the atom or shape exists, and `delete_property` fails when its compaction is refused (reached by `delete` and
   by `set_array_length` truncating a non-fast array), and so does `JS_ToObject` when the define of a String wrapper's

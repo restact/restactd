@@ -12,11 +12,11 @@ use super::config::GrantTarget;
 use super::ContextDefault;
 use crate::client::CliError;
 use crate::context::check_token;
-use crate::grantcmd::is_grant_context;
+use crate::grantcmd::{is_grant_context, refuse_stored_token};
 use crate::Env;
 use restact::config::{
-    check_config_file, check_plaintext, credentials_path, load_config_with_mode, load_credentials, parse_server_url,
-    resolve_target, resolve_token, ConfigFile, Credentials, FileMeta, Target, TokenSource,
+    check_config_file, check_plaintext, load_config_with_mode, load_token, parse_server_url, resolve_target,
+    ConfigFile, FileMeta, Target, TokenSource,
 };
 use restact::grant::{refuse_env_token, FileStore};
 use restact::output::sanitize;
@@ -45,7 +45,7 @@ pub fn resolve_default(env: &Env, verbose: bool) -> Result<Option<ContextDefault
         (Some(c), Some(p)) if is_grant_context(&FileStore::new(p), c)? => Some(c.clone()),
         _ => None,
     };
-    if let Some(c) = &grant_context {
+    if let (Some(c), Some(p)) = (&grant_context, &cfg_path) {
         if env.mcp_bearer.as_deref().is_some_and(|v| !v.is_empty()) {
             return Err(CliError::usage(format!(
                 "RESTACT_MCP_BEARER is set, but context {} is a grant context and must act with its grant only; unset RESTACT_MCP_BEARER",
@@ -53,6 +53,7 @@ pub fn resolve_default(env: &Env, verbose: bool) -> Result<Option<ContextDefault
             )));
         }
         refuse_env_token(c, env.token.as_deref()).map_err(|e| CliError::usage(e.to_string()))?;
+        refuse_stored_token(p, c)?;
         if listening {
             // Each HTTP client brings its own bearer, so the grant has no role; the URL is still used.
             eprintln!(
@@ -101,11 +102,7 @@ pub fn resolve_default(env: &Env, verbose: bool) -> Result<Option<ContextDefault
         if target.is_default && env_token.is_some() {
             held_back = Some("RESTACT_TOKEN");
         }
-        let creds = match (&cfg_path, &target.context, env_token) {
-            (Some(p), Some(_), None) => load_credentials(&credentials_path(p))?,
-            _ => Credentials::default(),
-        };
-        if let Some((t, s)) = resolve_token(&target, env_token, &creds) {
+        if let Some((t, s)) = load_token(cfg_path.as_deref(), &target, env_token)? {
             // The URL came from the config and a token is about to be sent to it, whatever the
             // token's source (the rule `connect()` follows).
             if let (Some(_), Some(p)) = (&target.context, &cfg_path) {

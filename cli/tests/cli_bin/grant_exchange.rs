@@ -1,11 +1,11 @@
 //! Grant exchange: encoding, replies, subject check, the 900 s cap, save-before-use, the single
-//! retry, the lock across two refreshers, the plaintext rule, create/redeem and remove.
+//! retry, the lock across two refreshers, the plaintext rule, create/redeem and revoke.
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use crate::grant_support::*;
 use restact::grant::{
-    create_and_redeem, refuse_env_token, remove, revoke, CreateOpts, FileStore, GrantError, GrantRecord, GrantSession,
-    Lock, Pending, Revoked, Secret, SecretStore, StoreKind, TOKEN_CAP_SECS,
+    create_and_redeem, refuse_env_token, revoke, CreateOpts, FileStore, GrantError, GrantRecord, GrantSession, Lock,
+    Pending, Revoked, Secret, SecretStore, StoreKind, TOKEN_CAP_SECS,
 };
 use restact::testing::bounded;
 use serde_json::json;
@@ -477,29 +477,14 @@ async fn create_and_redeem_pkce_options_unsupported_rollback_and_plaintext() {
 }
 
 #[tokio::test]
-async fn revoke_and_remove_status_mapping() {
+async fn revoke_status_mapping() {
     let h = grant_host(900).await;
     assert_eq!(bounded(revoke(&h.url(), USER_TOKEN, GRANT_ID, false)).await.unwrap(), Revoked::Deleted);
     h.with(|s| s.delete_status = 404);
     assert_eq!(bounded(revoke(&h.url(), USER_TOKEN, GRANT_ID, false)).await.unwrap(), Revoked::AlreadyGone);
-    h.with(|s| s.delete_status = 403);
-    assert_eq!(bounded(revoke(&h.url(), USER_TOKEN, GRANT_ID, false)).await.unwrap_err().exit_code(), 4);
-
-    for (status, ok) in [(204u16, true), (404, true), (500, false), (403, false)] {
-        let h = grant_host(900).await;
+    for (status, exit) in [(403u16, 4), (500, 1)] {
         h.with(|s| s.delete_status = status);
-        let d = Dir::new(&format!("rm-{status}"));
-        let store = FileStore::new(&d.config());
-        store.save("agent", &rec(&h.url())).unwrap();
-        let r = bounded(remove(&store, "agent", USER_TOKEN, false)).await;
-        assert_eq!(
-            (
-                r.is_ok(),
-                store.load("agent").unwrap().is_some(),
-                h.to("DELETE", &format!("/act/tokens/grants/{GRANT_ID}")).len()
-            ),
-            (ok, !ok, 1),
-            "{status}"
-        );
+        let e = bounded(revoke(&h.url(), USER_TOKEN, GRANT_ID, false)).await.unwrap_err();
+        assert_eq!(e.exit_code(), exit, "{status}");
     }
 }

@@ -1,11 +1,10 @@
-//! SEP-2549 pins: every list/read result restact-mcp returns to a `2026-07-28` peer carries a
-//! numeric `ttlMs` and a `cacheScope`. rmcp models both as optional (older protocol
-//! versions lack them) and `with_all_items`/`ReadResourceResult::new` leave them unset, so
-//! a strict `2026-07-28` client (Claude Code 2.1.294) rejected `tools/list` and
-//! `resources/list` outright. Black-box: spawn the real binary on stdio against a stub host.
+//! SEP-2549 pins: every tools and resources list/read result restact-mcp returns to a `2026-07-28` peer
+//! carries `ttlMs` 0 and `cacheScope` `private`, so a shared cache never holds one bearer's data, and an older
+//! peer's result carries neither. Black-box: spawn the real binary on stdio against a stub host.
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
+use crate::kill_on_drop::SpawnOwned as _;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpListener;
 use std::process::{Command, Stdio};
@@ -55,8 +54,8 @@ fn stub_host() -> String {
     url
 }
 
-/// Spawns restact-mcp on stdio; `exchange` is a list of `(id, request)` pairs sent in order
-/// after the handshake closure runs. Returns the responses keyed by request id.
+/// Spawns restact-mcp on stdio, sends `handshake` and then `requests`, each after the previous one's answer.
+/// Returns the answers to `requests`, in order.
 fn session(handshake: Vec<Value>, requests: Vec<Value>) -> Vec<Value> {
     let host = stub_host();
     let mut child = Command::new(env!("CARGO_BIN_EXE_restact"))
@@ -67,7 +66,7 @@ fn session(handshake: Vec<Value>, requests: Vec<Value>) -> Vec<Value> {
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
-        .spawn()
+        .spawn_owned()
         .expect("spawn restact-mcp");
     let mut stdin = child.stdin.take().unwrap();
     let stdout = BufReader::new(child.stdout.take().unwrap());
@@ -130,16 +129,13 @@ fn req_2026(id: u64, method: &str, mut params: Value) -> Value {
 
 fn assert_cache_fields(method: &str, resp: &Value) {
     let result = resp.get("result").unwrap_or_else(|| panic!("{method}: no result in {resp}"));
-    assert!(result["ttlMs"].is_u64(), "{method}: ttlMs must be a number, got {:?}", result.get("ttlMs"));
-    assert!(
-        matches!(result["cacheScope"].as_str(), Some("public" | "private")),
-        "{method}: cacheScope must be public|private, got {:?}",
-        result.get("cacheScope")
-    );
+    assert_eq!(result["ttlMs"], 0, "{method}: {resp}");
+    assert_eq!(result["cacheScope"], "private", "{method}: {resp}");
+    assert_eq!(result["resultType"], "complete", "{method}: {resp}");
 }
 
 #[test]
-fn a_2026_07_28_peer_gets_ttl_and_scope_on_every_list_and_read() {
+fn a_2026_07_28_peer_gets_ttl_and_scope_on_tools_and_resources() {
     let out = session(
         vec![],
         vec![
@@ -172,4 +168,10 @@ fn a_2025_06_18_peer_still_negotiates_and_lists() {
     );
     assert!(out[0]["result"]["tools"].as_array().is_some_and(|t| !t.is_empty()));
     assert!(out[1]["result"]["resources"].is_array());
+    // These are `2026-07-28` members: an older peer's result carries none of them.
+    for resp in &out {
+        for member in ["ttlMs", "cacheScope", "resultType"] {
+            assert!(resp["result"].get(member).is_none(), "{member}: {resp}");
+        }
+    }
 }

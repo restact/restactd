@@ -5,6 +5,7 @@
 //! Drives the real binary against a request-capturing mock host.
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
+use crate::kill_on_drop::SpawnOwned as _;
 use restact::testing::{json_reply, mock_router, MockHost};
 use serde_json::{json, Value};
 use std::io::Write;
@@ -47,7 +48,7 @@ fn call(url: &str, args: &[&str], stdin: &[u8]) -> Output {
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
-        .spawn()
+        .spawn_owned()
         .unwrap();
     let mut sink = child.stdin.take().unwrap();
     let _ = sink.write_all(stdin);
