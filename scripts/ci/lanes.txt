@@ -23,6 +23,7 @@ warmup|settle|cargo build -p restactd
 
 # --- lane A: timing-sensitive, CPU-light --------------------------------------------------------
 A|conformance-iso|RESTACT_REQUIRE_JS=1 RESTACT_REQUIRE_PY=1 RESTACT_CONFORMANCE_LEGS=iso,objbind,httpoff,identreal ./scripts/conformance-test.sh
+A|object-delete|RESTACT_REQUIRE_JS=1 ./scripts/object-delete-test.sh
 A|http-verbs|./scripts/http-verbs-test.sh
 A|accessor|RESTACT_REQUIRE_JS=1 ./scripts/accessor-test.sh
 A|body-deadline|./scripts/body-deadline-test.sh
@@ -37,6 +38,7 @@ A|transport|./scripts/transport-test.sh
 A|lifecycle|./scripts/lifecycle-test.sh
 A|native|./scripts/native-test.sh
 A|sdk-http-world|./scripts/sdk-http-world-test.sh
+A|body-budget|./scripts/body-budget-test.sh
 C|parent-dumpable|./scripts/parent-dumpable-test.sh
 
 # --- lane B: spinners and host boots ------------------------------------------------------------
@@ -59,9 +61,7 @@ B|webhook|RESTACT_REQUIRE_JS=1 ./scripts/webhook-test.sh
 C|conformance-inproc|RESTACT_REQUIRE_JS=1 RESTACT_REQUIRE_PY=1 RESTACT_CONFORMANCE_LEGS=inproc,webhook,strict ./scripts/conformance-test.sh
 C|cli-test|RESTACT_REQUIRE_JS=1 RESTACT_REQUIRE_PY=1 RESTACT_REQUIRE_DEMO=1 RESTACT_CLI_TEST_NO_BUILD=1 ./scripts/cli-test.sh
 C|cas|RESTACT_REQUIRE_JS=1 RESTACT_REQUIRE_PY=1 ./scripts/cas-test.sh
-C|object-delete|RESTACT_REQUIRE_JS=1 ./scripts/object-delete-test.sh
 C|py-parity|./scripts/py-parity-test.sh
-C|body-budget|./scripts/body-budget-test.sh
 C|binary|./scripts/binary-test.sh
 C|auth|./scripts/auth-test.sh
 C|quota|./scripts/quota-test.sh
