@@ -3,8 +3,8 @@ status: accepted
 amends: [52, 83, 147, 175, 214]
 summary: >-
   An embedding application registers checks on HostBuilder. Every function result, raised error, plainly read
-  stored object, listed value, HTTP response and event that leaves a covered address is judged once (an event once
-  per stream that sends it), before a commit, a parent or the edge sees it. A refusal is 422 result-refused, a code only the server attests while a registration exists. Other
+  stored object, listed value and HTTP response that leaves a covered address is judged once, before a commit, a parent
+  or the edge sees it. A refusal is 422 result-refused, a code only the server attests while a registration exists. Other
   result kinds must be skipped by name.
 ---
 # ADR-0221 — Site-owned checks on what leaves an address (restactd#2373)
