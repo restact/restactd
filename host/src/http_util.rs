@@ -767,14 +767,26 @@ pub(crate) fn harden_verb_output_headers(headers: &mut axum::http::HeaderMap, co
     use axum::http::HeaderValue;
     headers.insert("x-content-type-options", HeaderValue::from_static("nosniff"));
     headers.insert("content-security-policy", HeaderValue::from_static(STRICT_CSP));
-    let base = media_base(content_type);
-    if !is_single_media_type(content_type)
-        || !content_type.is_ascii()
-        || HeaderValue::from_str(content_type).is_err()
-        || (base != "text/html" && is_script_capable_media_type(&base))
-    {
+    if forces_attachment(content_type) {
         headers.insert(axum::http::header::CONTENT_DISPOSITION, HeaderValue::from_static("attachment"));
     }
+}
+
+fn forces_attachment(content_type: &str) -> bool {
+    let base = media_base(content_type);
+    !is_single_media_type(content_type)
+        || !content_type.is_ascii()
+        || axum::http::HeaderValue::from_str(content_type).is_err()
+        || (base != "text/html" && is_script_capable_media_type(&base))
+}
+
+/// The `Content-Disposition` that goes out for a verb's `asked` with a body of `content_type`: a forced attachment
+/// keeps the file name. The sender and the site checks both ask this (ADR-0221 D5).
+pub(crate) fn sent_disposition(content_type: &str, asked: &str) -> String {
+    if !forces_attachment(content_type) {
+        return asked.to_string();
+    }
+    format!("attachment{}", asked.find(';').map_or("", |i| &asked[i..]))
 }
 
 /// Is `ct` exactly one RFC 9110 `type "/" subtype` media type (each half a non-empty run of

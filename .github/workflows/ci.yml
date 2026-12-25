@@ -263,6 +263,8 @@ jobs:
         run: make check-abi-goldens
       - name: host/wit is a byte-identical copy of wit/ (restact#485)
         run: make check-host-wit check-host-wit-selftest
+      - name: host/src/civil.rs and cli/src/civil.rs are the same file
+        run: make check-civil-copy check-civil-copy-selftest
       - name: wit/ declarations are unchanged (comments excepted)
         run: make check-wit-contract
       # Sibling of the check above, for the OTHER hand-maintained derivative of wit/:
@@ -687,6 +689,8 @@ jobs:
           RESTACT_LANES: ${{ inputs.lanes || vars.RESTACT_CI_LANES || '1' }}
           RESTACT_REQUIRE_JS: '1'
           RESTACT_REQUIRE_PY: '1'
+          # The nightly also repeats the conformance suite on the process-isolation host (scripts/conformance-test.sh).
+          RESTACT_CONFORMANCE_REPEAT_ISO: ${{ github.event_name == 'schedule' && '1' || '' }}
           RESTACT_GATE_MCP: ${{ needs.classify.outputs.mcp }}
           RESTACT_GATE_PLUGINS_E2E: ${{ needs.classify.outputs.plugins_e2e }}
         run: bash scripts/ci/lanes.sh

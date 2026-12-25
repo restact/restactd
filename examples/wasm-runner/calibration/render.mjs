@@ -27,6 +27,15 @@ const table = (head, align, rows) => [row(head), `|${align.map((a) => (a === 'r'
 const P = R.published;
 const byName = (items) => Object.fromEntries(items.map((p) => [p.name ?? p.verb, p]));
 
+// Node's peaks against native, from the lowest difference to the highest; each end can be lower, higher or level.
+function nodeLine({ lowest: lo, highest: hi }) {
+  if (!lo.mib && !hi.mib) return 'On Node it is level with native.';
+  const side = (x, detail) => `${mibN(Math.abs(x.mib))} ${x.mib < 0 ? 'lower' : 'higher'} (${x.name}${detail})`;
+  const from = lo.mib ? side(lo, '') : 'level with native';
+  const to = hi.mib ? `to ${side(hi, `: ${mibN(hi.node_mib)} against ${mibN(hi.native_mib)}`)} than native` : 'than native to level with it';
+  return `On Node it runs from ${from} ${to}; the cause is not established.`;
+}
+
 const regions = {
   versions() {
     const v = R.versions, m = R.workerd.meta;
@@ -52,7 +61,7 @@ const regions = {
     const sha = (o) => `compiler \`${o.compiler}\`, runner \`${o.runner}\``;
     const out = [`The release build of the pair (\`pair_sha256\`), the one a host pins:\n\n\`\`\`text\n${R.pair_sha256.compiler}  wasm_compiler.wasm\n${R.pair_sha256.runner}  wasm_runner.wasm\n\`\`\``];
     if (R.pair_check?.one_pair) out.push('Every figure was measured on that pair.');
-    else out.push(`The runs measured more than one build (\`pair_check\`): ${R.pair_check.pairs.join('; ')}. The local build is ${sha(R.local_build_sha256)}; the native and Node runs (\`measured_pair_sha256_ab\`) are ${sha(R.measured_pair_sha256_ab)}. Each embeds its checkout path, so builds of the same source differ in bytes.`);
+    else out.push(`The runs measured more than one build (\`pair_check\`): ${R.pair_check.pairs.join('; ')}. The local build is ${sha(R.local_build_sha256)}; the native and Node runs ${R.measured_pair_sha256_ab ? `(\`measured_pair_sha256_ab\`) are ${sha(R.measured_pair_sha256_ab)}` : 'measured no single pair'}. Each embeds its checkout path, so builds of the same source differ in bytes.`);
     return out.join('\n\n');
   },
   agreement() {
@@ -60,9 +69,9 @@ const regions = {
     const l = [
       `- Peaks agree to the 64 KiB page across runs${f.peak_disagreements_between_runs ? `, bar ${f.peak_disagreements_between_runs} Node point${f.peak_disagreements_between_runs > 1 ? 's' : ''} (\`agreement\`)` : ''}.`,
       `- On workerd the peak equals the native figure at ${R.workerd.validate_vs_native_pages.equal} of ${R.workerd.validate_vs_native_pages.compared - R.workerd.validate_vs_native_pages.unmatched} points both ran (\`workerd.validate_vs_native_pages\`).`,
-      `- On Node it runs from ${f.node_vs_native_peak_mib.lowest.mib < 0 ? `${mibN(-f.node_vs_native_peak_mib.lowest.mib)} lower (${f.node_vs_native_peak_mib.lowest.name})` : 'level with native'} to ${mibN(f.node_vs_native_peak_mib.highest.mib)} higher (${f.node_vs_native_peak_mib.highest.name}: ${mibN(f.node_vs_native_peak_mib.highest.node_mib)} against ${mibN(f.node_vs_native_peak_mib.highest.native_mib)}) than native; the cause is not established.`,
+      `- ${nodeLine(f.node_vs_native_peak_mib)}`,
     ];
-    for (const x of u) l.push(`- Unresolved after the third run: \`${x.point}\`, \`${x.path}\` (${ms(x.run1)}, ${ms(x.run2)}, ${ms(x.run3)}).`);
+    for (const x of u) l.push(`- Unresolved${x.run3 == null ? ', with no third run' : ' after the third run'}: ${x.point ? `\`${x.point}\`, ` : ''}\`${x.path}\` (${[x.run1, x.run2, x.run3].filter((v) => v != null).map(ms).join(', ')}).`);
     return l.join('\n');
   },
   validate() {

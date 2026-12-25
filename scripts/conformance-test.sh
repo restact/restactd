@@ -311,18 +311,20 @@ export RESTACT_SCHEDULE_MIN_INTERVAL_SECS="${RESTACT_SCHEDULE_MIN_INTERVAL_SECS:
 # restact#282: the suite deploys onto absent objects, so it pins the pre-ruling-125 mode explicitly (the boot warning in its log is expected).
 # RESTACT_CONFORMANCE_LEGS (comma list of inproc|iso|objbind|strict|webhook|httpoff|identreal, default all) picks the legs so scripts/ci/lanes.sh
 # can run them in different lanes (restact#872). Each leg is self-contained (own tokens, data dir, host).
-# Backend 1: in-process (default in-memory store), HS256 auth enabled.
+# Backend 1: in-process (default in-memory store), HS256 auth enabled. The suite runs twice on this host.
 if leg inproc; then
-run_against "in-process executor" \
+CONF_TWICE=1 run_against "in-process executor" \
   env $MCP_ON RESTACT_OBJECT_BINDING=implicit ${JWT_SECRET_VAL:+RESTACT_JWT_SECRET=$JWT_SECRET_VAL} RESTACT_ADMIN_REOWN=sub:conf-operator RESTACT_ADMIN_RESET=sub:conf-operator ./target/debug/restactd
 core_minimal "in-process executor" \
   env RESTACT_OBJECT_BINDING=implicit RESTACT_JWT_SECRET="$JWT_SECRET_VAL" RESTACT_ADMIN_REOWN=sub:conf-operator RESTACT_ADMIN_RESET=sub:conf-operator ./target/debug/restactd
 fi
 
-# Backend 2: per-request worker process isolation (needs a durable data dir).
+# Backend 2: per-request worker process isolation (needs a durable data dir). A second run here takes 4 to 6 minutes on a
+# CI runner, so only the nightly asks for it (RESTACT_CONFORMANCE_REPEAT_ISO=1).
 if leg iso; then
+ISO_TWICE=""; [ "${RESTACT_CONFORMANCE_REPEAT_ISO:-}" != 1 ] || ISO_TWICE=1
 DATA="$(mktemp -d "${TMPDIR:-/tmp}/restact-conf-iso.XXXXXX")"
-CONF_TWICE=1 run_against "process-isolation worker" \
+CONF_TWICE="$ISO_TWICE" run_against "process-isolation worker" \
   env $MCP_ON RESTACT_OBJECT_BINDING=implicit RESTACT_POLICY_INHERITANCE=1 RESTACT_ISOLATION=process RESTACT_DATA_DIR="$DATA" ${JWT_SECRET_VAL:+RESTACT_JWT_SECRET=$JWT_SECRET_VAL} \
   RESTACT_ADMIN_REOWN=sub:conf-operator RESTACT_ADMIN_RESET=sub:conf-operator ./target/debug/restactd
 rm -rf "$DATA"

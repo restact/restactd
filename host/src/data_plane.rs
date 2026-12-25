@@ -114,7 +114,7 @@ pub(crate) fn data_plane_op(
             // The site's checks on this read (ADR-0221). A host with none tests one `Option` here.
             let checked = state.site_checks.as_deref().map(|checks| (checks, format!("{object_path}:get")));
             let judge = checked.as_ref().and_then(|(checks, route)| {
-                Some(Judge { covering: checks.covering(route, false)?, route, caller: principal })
+                Some(Judge { covering: checks.covering(route, false)?, route, caller: principal, sender: None })
             });
             // Each value is judged before its tag is compared, so a refused read is never a 304 or a 412.
             match state.exec.object_get_repr(object_path, principal) {
