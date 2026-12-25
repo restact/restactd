@@ -5,8 +5,8 @@ auth-test.sh 359 5
 binary-test.sh 483 13
 body-budget-test.sh 170 3
 body-deadline-test.sh 45 1
-cas-test.sh 952 11
-check-verb-types-test.sh 113 0
+cas-test.sh 1019 11
+check-verb-types-test.sh 127 0
 checkpoint-test.sh 152 4
 cli-test.sh 1375 1
 compile-ceiling-test.sh 456 1
@@ -29,7 +29,7 @@ postgres-test.sh 787 8
 py-parity-test.sh 317 2
 query-test.sh 311 5
 quota-deploy-test.sh 63 0
-quota-test.sh 364 14
+quota-test.sh 384 14
 read-limit-test.sh 71 0
 replay-floor-test.sh 338 6
 response-budget-test.sh 95 2
@@ -38,7 +38,7 @@ sdk-http-world-test.sh 6 0
 seed-test.sh 99 2
 source-validate-test.sh 82 7
 transport-test.sh 106 3
-verb-contract-test.sh 830 12
+verb-contract-test.sh 862 13
 webhook-test.sh 222 1
 worker-env-test.sh 19 1
 spike-smoke.sh 847 0

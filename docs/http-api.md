@@ -50,11 +50,11 @@ with no leading `/`. Given one that begins with `/`, the host reads it as the sa
 it decides authorization, compares or stores it. It removes one only (`//ws/1` is refused) and never
 writes it back: a policy sent with `readers:/reports/q3` reads back as `readers:reports/q3`, and a
 `Restact-Write-Scope` echo carries no leading `/`. This holds for a path a verb passes to the `object`
-interface or composes, the `route`, `path` and `prefix` arguments of the `/mcp` tools, an event topic in
-`publish` and in a subscription, the path of a `readers:<path>` matcher, a member of `Restact-Write-Scope` and
-the `prefix` of the object listing and of a verb's `query`. A lone `/` is the empty listing prefix, and is
-refused as a `readers:` path and as a write-scope member. A path in a request URL is not such a name:
-`/act//ws/1` is still refused.
+interface or composes, a native verb's paths included, the `route`, `path` and `prefix` arguments of the `/mcp`
+tools, an event topic in `publish` and in a subscription, the path of a `readers:<path>` matcher, a member of
+`Restact-Write-Scope` and the `prefix` of the object listing and of a verb's `query`. A lone `/` is the empty
+listing prefix, and is refused as a `readers:` path and as a write-scope member. A path in a request URL is not
+such a name: `/act//ws/1` is still refused.
 
 ## Verb taxonomy
 
@@ -65,6 +65,8 @@ refused as a `readers:` path and as a write-scope member. A path in a request UR
 | **Composition** | chains freely | chains only when declared |
 
 The host enforces the method: a `POST` to a function, or a `GET` to an action, returns **`405`**.
+A `PUT` on a verb's own address is refused and stores nothing. Create a verb with `POST /act/modules`, and edit
+the code of one with `PUT` on its `/code`.
 
 ## Invocation plane
 
@@ -252,6 +254,12 @@ parameter changes no answer decided before this refusal: a caller refused for la
 precondition, gets the same answer with it. Check that discovery advertises the token before sending it: a server
 without the feature may not refuse a parameter it does not know, and would then delete the verbs.
 
+The parameter belongs to the object. On a [verb property](#verb-properties), such as
+`DELETE /act/<obj>:<verb>/code?_cascade=refuse`, it is `400` `invalid-input` naming `_cascade`, with any value and
+any method but `OPTIONS`, and nothing changes: ignored there, it would remove a verb for a client that asked for the
+opposite. The `401` or `403` that the credential alone decides, and the `403` for a write to a server-provided verb,
+come first.
+
 Boundaries:
 
 - **The first writer owns the object.** The default policy lets anyone read it and only the owner
@@ -289,7 +297,7 @@ Boundaries:
     gives (a `503` when the store or the governing policy cannot be read). A client ignores members it does not know.
     `write`, `delete` and `manage` are also `false` for an anonymous caller once authentication is configured, for a
     read-only delegated grant, and for a request whose `Restact-Write-Scope` does not hold the object's path (the
-    response carries the field back as on any `/act` request). A path-scoped sub-token is refused `403`, as for every
+    response carries the field back as on any `/act` request). `write` and `manage` are `false` below a secrets-mount slot. A path-scoped sub-token is refused `403`, as for every
     `?meta=` facet. The answer is advisory: it covers the object-level policy only, so a request can still be refused
     by a declared property's `acl` or `final`, a precondition, a quota, the `strict`-mode delete cascade, the
     ancestor-creation guard, a secrets-mount or connector-prefix rule, or an accessor verb serving that method, and it
@@ -438,6 +446,10 @@ curl localhost:8080/act/users/alice/avatar            # -> the PNG bytes (image/
 A host with a secrets mount (`RESTACT_SECRETS_MOUNT`, feature `secrets-management`) keeps one value per reference in a
 separate backend. That value is written only by `seal`, a verb the server provides at the mount's own depth. No
 request reads it back.
+
+Nothing can be written below a slot: a write to a path such as `ws/1/secrets/key/deep` is refused `invalid-input`. The
+data plane answers `400`; a verb that does not handle the error answers `422`. What is there can be read and deleted,
+and a slot's own other members are written with `PUT`.
 
 **Take the route from discovery before you send a secret.** `seal` is the server's only at the mount's own depth. At any
 other path it is an ordinary verb name that anyone allowed to deploy there may own, so a mistyped path can hand the
@@ -648,7 +660,7 @@ others read thereby discloses its deployed route to them. See [Configuration →
 ### Deploy a verb
 
 ```text
-POST /act/modules?verb=<route-id>[&kind=function|action][&calls=<a,b,...>][&produces=<media-type>][&description=<text>][&input_schema=<json>][&output_schema=<json>][&exec=public|owner][&object=allow|deny][&compose=allow|deny][&event=allow|deny][&llm=allow|deny][&webhook=allow|deny][&http=true][&request_headers=<name,...>][&request_query=<name,...|*>][&http_produces=<media-type,...>][&redirects=none|same-origin|listed-origins][&lang=…][&fuel=<n>][&mem_mb=<n>][&wall_ms=<n>][&runs_as=owner][&invoker=1][&requires=<feature,...>]
+POST /act/modules?verb=<route-id>&kind=function|action[&calls=<a,b,...>][&produces=<media-type>][&description=<text>][&input_schema=<json>][&output_schema=<json>][&exec=public|owner][&object=allow|deny][&compose=allow|deny][&event=allow|deny][&llm=allow|deny][&webhook=allow|deny][&http=true][&request_headers=<name,...>][&request_query=<name,...|*>][&http_produces=<media-type,...>][&redirects=none|same-origin|listed-origins][&lang=…][&fuel=<n>][&mem_mb=<n>][&wall_ms=<n>][&runs_as=owner][&invoker=1][&requires=<feature,...>]
 [If-None-Match: *]                     (create-only; feature verb-conditional-requests)
 Content-Type: application/wasm        (or another advertised source language)
 <component or module bytes>
@@ -659,8 +671,8 @@ deployed. Names are case-sensitive (`Kind` is unknown) and are matched after per
 caller that is not authenticated on a host that requires it gets `401` first. `PUT :verb/code` takes no
 query parameters, so any there is refused the same way.
 
-`kind` is `function` or `action`, in lower case. Any other value, an empty one included, is refused
-`400 invalid-input` naming `kind`, and nothing is deployed. Without the parameter the verb is an action.
+`kind` is required: `function` or `action`, in lower case. An upload without it, or with any other value, an
+empty one included, is refused `400 invalid-input` naming `kind`, and nothing is deployed.
 
 A route that a native verb (one the embedding program registered in Rust) provides is not writable.
 `POST /act/modules`, `PUT …/code`, `DELETE …/code`, `PUT …/policy`, `PUT …/props` and `POST …/rollback` at the native's own route answer `403`
@@ -861,9 +873,9 @@ the only precondition this endpoint accepts: any other `If-None-Match` value, or
 it accepts `POST /act/modules` as described here. A host without the token may still accept it, so a client may try; if the host refuses it as unsupported (`404`, `405` or `501`), it does not accept verb deployment this way; do not retry.
 
 ```sh
-curl -X POST --data-binary @verb.wasm 'localhost:8080/act/modules?verb=docs:summarize&calls=docs:wordCount&exec=public'
+curl -X POST --data-binary @verb.wasm 'localhost:8080/act/modules?verb=docs:summarize&kind=action&calls=docs:wordCount&exec=public'
 # create-only: 412 if docs:summarize already exists
-curl -X POST -H 'If-None-Match: *' --data-binary @verb.wasm 'localhost:8080/act/modules?verb=docs:summarize'
+curl -X POST -H 'If-None-Match: *' --data-binary @verb.wasm 'localhost:8080/act/modules?verb=docs:summarize&kind=action'
 ```
 
 **Source languages.** The `?lang=` query parameter declares a *source* language; the
@@ -1420,6 +1432,11 @@ the key is removed, once it is older than both `RESTACT_PG_RETENTION_SECS` and t
 runs normally. With `Prefer: respond-async` the first request's `202` (its `Location` and body) is the stored
 result: a repeat replays it and starts no second operation, even if that operation failed, so use a new key to retry
 a failed operation. Anonymous callers share one identity, so their valid key is ignored and the action just runs.
+A synchronous run that ended in an error normally releases the key, so a repeat runs the action again. The exception is a
+write refused by a declared property's `acl` or `final`, which
+[ends the call](authoring-verbs.md#a-refused-write-of-a-declared-property-ends-the-call): that `403` or `409` is the stored
+result and a repeat replays it, unless an embedder's [site check](building-applications.md#what-is-checked-and-what-you-must-skip)
+refused it, which releases the key. A verb deployed with `http=true` stores only an answer below `400`.
 A request whose client timed out or disconnected keeps its key claimed until its verb ends: a retry
 meanwhile answers `409` `request-in-flight`, then replays the result. Under `RESTACT_ISOLATION=process`, a worker lost without a reply (killed, or no readable output) may have committed, so its key keeps answering `409` `conflict` with the detail "lost before it answered" until the entry ages out and the action is not run again: read back the state the call would have changed, and send a new key only if the write is missing. A store fault at the commit of an atomic invocation does the same, in process or isolated, because the host can't tell what was written. A host without PostgreSQL bounds the keys it holds: a
 new key answers `503` `unavailable` while the whole server's table of in-flight keys is full, and `429`

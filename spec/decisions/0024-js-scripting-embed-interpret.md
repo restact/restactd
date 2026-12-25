@@ -77,7 +77,8 @@ script** — never compiling user source on the host.
   is an empty body. So a JS verb has the same behaviors as a hand-written wasm verb and is gated by
   the **same** per-verb `allowed_calls` + declared-property ACLs + capability grants + verb policy.
   A host capability error is thrown as a catchable JS exception; an uncaught one surfaces as a
-  structured invocation error.
+  structured invocation error. A write refused under a declared property's `acl` or `final` ends the
+  invocation even when the script catches it ([ADR-0020](0020-declared-data-properties.md)).
 - **Discovery.** A non-`application/wasm` language is advertised by the `source-languages` feature
   token plus an `acceptedSourceLanguages` array in the discovery document (e.g.
   `["application/wasm", "text/javascript"]`). The feature is advertised only when a runtime is

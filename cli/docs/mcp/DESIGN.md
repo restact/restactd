@@ -116,7 +116,9 @@ unknown route, 429 metered-out, …) becomes an MCP **tool** error: `CallToolRes
 `isError: true` and the problem document carried verbatim as structured content. The bridge itself
 stays healthy — an agent's forged verb tripping a metering limit, or a caller lacking a capability,
 is exactly the kind of refusal the protocol is supposed to produce, and MCP already has a channel
-for "the tool failed" that doesn't tear down the session. A genuine transport failure (the host
+for "the tool failed" that doesn't tear down the session. A request whose URL is over 65,534 bytes (the
+server address counts) is never sent, and a tool answers it with the tool error `request too long`, since
+the caller can shorten it; a resource request keeps a protocol error with the same message. A genuine transport failure (the host
 unreachable, a malformed response) is different in kind — that becomes an MCP internal
 error, because it isn't the host telling the agent no, it's the bridge failing to ask.
 
@@ -1192,8 +1194,8 @@ unambiguously spec-first instruction recipe.
 |---|---|
 | `list_objects` (built-in tool) | `GET /act` (ACL-filtered listing; `prefix`/`pageSize`/`pageToken`) |
 | `get_object` (built-in tool) | `GET /act/<path>` |
-| `put_object` (built-in tool) | `PUT /act/<path>` (upsert-merge) |
-| `delete_object` (built-in tool) | `DELETE /act/<path>` |
+| `put_object` (built-in tool) | `PUT /act/<path>` (upsert-merge; optional `If-Match`, `If-None-Match: *`, `Idempotency-Key`) |
+| `delete_object` (built-in tool) | `DELETE /act/<path>` (optional `If-Match`, `Idempotency-Key`) |
 
 ### D13 — four tools, not one generic "data" tool
 
@@ -1507,15 +1509,19 @@ route, or an options redeploy) refuses `If-Match` (400 under the token, ignored 
 learns after its discovery fetch whether the route exists and refuses `if_match` on a create or an options
 redeploy; a conditional replacement is a source-only redeploy. `deploy_verb` also takes `if_none_match: "*"`
 (create-only, `verb-conditional-requests`): it always goes through `POST /act/modules`, even for a route
-discovery lists, so the host's 412 is the authority; combining it with `if_match` is refused. The schema
+discovery lists, so the host's 412 is the authority; combining it with `if_match` is refused. `put_object`
+takes `if_none_match: "*"` too, under `conditional-requests` (the token that covers create-only on the data
+plane), with the same refusal beside `if_match`; `delete_object` does not take it. The schema
 lists a parameter only when some host advertises its token, and the call is checked against the chosen host.
 The value to send is `get_verb`'s `etags.code`/`etags.policy`/`etags.props` (only returned when the token is advertised; a facet whose read carried no ETag is absent). The option is never accepted and then sent unenforced (`SPEC-GAPS.md` (k), shipped). `idempotency_key`
-(sent as `Idempotency-Key`) on `call_action` only; `filter`/`read_mask` on
+(sent as `Idempotency-Key`) is on `call_action`, `put_object` and `delete_object`; the host honours it for an
+object write only when an accessor action (`:update` for a `PUT`, `:delete` for a `DELETE`) serves it and the
+caller is authenticated, and ignores it on a plain write. The verb management tools do not take it. `filter`/`read_mask` are on
 `list_objects`. Each is checked against a FRESH discovery fetch, made only when the option is given:
 `filter`/`read_mask` need `object-query`. An option whose
 feature the host does not advertise is a **tool error naming the feature and the request is not
 sent** — a conditional write that silently became unconditional would be worse than no option.
-`Idempotency-Key` has no discovery token in the host, so it is never refused. Options ride every
+The argument is not gated on a feature token: a host that ignores the key simply does not deduplicate. Options ride every
 request a call issues except discovery, so a task that makes several requests per call (D23's
 redeploy) applies them to each. A discovered verb's own tool takes no `idempotency_key`: its
 arguments ARE the verb's input body, and a reserved key would collide with a verb's field; use
@@ -1560,7 +1566,10 @@ both. The bridge maps `object_data` to the host's `object`.
 **Two paths, told apart by discovery.**
 1. New route: `POST /act/modules` with exactly the given parameters; `created: true`. Nothing is
    read first.
-2. Existing route, no declaration named: a bare `PUT :code`; `created: false`; policy and
+2. Existing route, no declaration named: a bare `PUT :code`; `created: false`, or `true` when the host answers
+   `201` (the route was only inherited, so the call defined the caller's own verb over it). The call advice then
+   follows the `kind` in the host's answer, and no `llm` warning applies: such a definition runs as its caller
+   and holds no `llm`. A `204` leaves policy and
    declarations untouched. `language` defaults to the verb's own `sourceMediaType` from discovery
    (`text/javascript` only when none is recorded); a create defaults to `text/javascript`. The
    schema carries no `language` default, so an explicit choice is detectable.

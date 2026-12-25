@@ -76,7 +76,7 @@ Rules on what leaves an address. Full text and an example: `docs/building-applic
   on the called address (deeper addresses included, whose text the caller chooses).
 - A check judges function results and raised errors (`fn(&SiteResult) -> bool` or `Result<bool, E>`). Every other kind the scope
   can reach must be named in `Hook::skip` (`Actions`, `Responses`, `Objects`, `Listings`, `Events`) and is then unchecked.
-- `prepare` takes an uploaded, caller-running function that is not an HTTP verb and answers `application/json`; it may `read` one member once, replace the
+- `prepare` takes an uploaded, caller-running function that is not an HTTP verb and answers `application/json`, alone or with an unquoted `charset=utf-8`; it may `read` one member once, replace the
   input and set `max_bytes`; `None` refuses.
 - Refusal = `422` `result-refused`; hook failure = `500`; late = `504`; oversize prepared input = `413`.
 - Hooks block the call's thread, cannot be interrupted, must not call the server, are charged to no quota.

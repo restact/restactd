@@ -9660,6 +9660,51 @@ fn unknown_deploy_parameter(c: &Client, route: &str) -> Result<Should, String> {
     Ok(Should((!named).then(|| format!("no `errors` entry whose source.parameter is '{NAME}' (a SHOULD)"))))
 }
 
+/// Core "The reference upload": `kind` has no default, so an upload without it deploys nothing, for a new verb and
+/// over a deployed one.
+fn deploy_kind_required_check(c: &Client) -> Result<(), String> {
+    let ns = format!("confkind{}", run_uid());
+    let outcome = deploy_kind_required(c, &ns);
+    // `new` is held only by a server that wrongly accepted the deploy.
+    remove_fixtures(c, &[], &[&format!("/act/{ns}:new/code"), &format!("/act/{ns}:old/code")]);
+    outcome
+}
+
+fn deploy_kind_required(c: &Client, ns: &str) -> Result<(), String> {
+    let wc = fixture("RESTACT_FIX_WC")?;
+    let ct = [("content-type", "application/wasm")];
+    let without_kind = |route: &str| -> Result<(), String> {
+        let r = c.send("POST", &format!("/act/modules?verb={route}"), &ct, Some(&wc))?;
+        vnd_problem(&r, 400, "invalid-input")?;
+        let detail = json_of(&r)["detail"].as_str().unwrap_or("").to_string();
+        match ["kind", "function", "action"].iter().find(|w| !detail.contains(**w)) {
+            Some(w) => {
+                Err(format!("the refusal's detail must name kind and both its values; it lacks '{w}': {detail}"))
+            }
+            None => Ok(()),
+        }
+    };
+
+    let new = format!("{ns}:new");
+    without_kind(&new).map_err(|e| format!("a new verb uploaded without kind: {e}"))?;
+    status(&c.send("GET", &qin(&format!("/act/{new}"), "a"), &[], None)?, 404)
+        .map_err(|e| format!("a refused upload without kind still deployed the verb: {e}"))?;
+
+    let old = format!("{ns}:old");
+    let deployed = c.send("POST", &format!("/act/modules?verb={old}&kind=function"), &ct, Some(&wc))?;
+    deploy_replaced(&deployed)?;
+    let call = qin(&format!("/act/{old}"), "one two");
+    let before = c.send("GET", &call, &[], None)?;
+    status(&before, 200)?;
+    without_kind(&old).map_err(|e| format!("a replacement uploaded without kind: {e}"))?;
+    let after = c.send("GET", &call, &[], None)?;
+    status(&after, 200).map_err(|e| format!("a refused replacement must leave the old verb running: {e}"))?;
+    if after.body != before.body {
+        return Err("a refused replacement changed what the old verb answers".into());
+    }
+    Ok(())
+}
+
 /// Core "Grammar": on the verb-property plane `%7Bid%7D` names a definition pattern's wildcard. Only a write tells
 /// the two readings apart, since an object named `{id}` resolves through the wildcard under either.
 fn wildcard_property_write_check(c: &Client) -> Result<(), String> {
@@ -10101,6 +10146,7 @@ fn cascade_parity(c: &Client, o: &str, demo: &[u8], ah: &str, bh: &str) -> Resul
 }
 
 /// `?_cascade=refuse` on an object's DELETE: refused while it would remove a verb, and any other value is `400`.
+/// On the DELETE of a verb's code any value is `400`.
 fn refuse_cascade_check(r: &mut Runner, binding_mode: &str) {
     const ID: &str = "OPT/DELETE-REFUSE-CASCADE";
     const TOK: &str = "delete-refuse-cascade";
@@ -10141,6 +10187,14 @@ fn refuse_cascade(c: &Client, o: &str, wc: &[u8], mode: &str) -> Result<(), Stri
     contains(&bad.body, "invalid-input")?;
     contains(&bad.body, "_cascade")?;
     stands("after the refused value")?;
+    // On a verb property the parameter is refused whatever its value: ignored, this would remove the verb.
+    for value in ["refuse", "true"] {
+        let r = c.send("DELETE", &format!("{exact}/code?_cascade={value}"), &[], None)?;
+        status(&r, 400).map_err(|e| format!("DELETE of a verb's code with _cascade={value}: {e}"))?;
+        contains(&r.body, "invalid-input")?;
+        contains(&r.body, "_cascade")?;
+        stands("after the refused DELETE of the code")?;
+    }
     let del = c.send("DELETE", &guarded, &[], None)?;
     if mode == "implicit" {
         status(&del, 204).map_err(|e| format!("implicit binding removes no verb: {e}"))?;
@@ -10230,6 +10284,7 @@ fn cascade_refuse_parity(c: &Client, o: &str, demo: &[u8], ah: &str, bh: &str) -
 fn draft_rule_checks(r: &mut Runner) {
     use Level::{Must, Optional};
     r.run("OPT/DEPLOY-UNKNOWN-PARAM", Optional("verb-reference-deployment"), unknown_deploy_parameter_check);
+    r.run("OPT/DEPLOY-KIND-REQUIRED", Optional("verb-reference-deployment"), deploy_kind_required_check);
     if gate(r, "OPT/WILDCARD-PROP-01", "code-management")
         && gate(r, "OPT/WILDCARD-PROP-01", "verb-reference-deployment")
     {

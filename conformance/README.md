@@ -95,7 +95,8 @@ applies only to the table.
   direct `200` that differs from the operation's result, since the draft fixes no common form. A second run
   fails in every case.
 - **Single rules:** an unknown deploy parameter is refused and deploys nothing (`OPT/DEPLOY-UNKNOWN-PARAM`; a
-  missing `errors` entry is a warning); on the verb-property plane `%7Bid%7D` names the wildcard
+  missing `errors` entry is a warning); an upload without `kind` is refused and deploys nothing, for a new verb and
+  over a deployed one (`OPT/DEPLOY-KIND-REQUIRED`); on the verb-property plane `%7Bid%7D` names the wildcard
   (`OPT/WILDCARD-PROP-01`) and elsewhere an object named `{id}` is an ordinary object
   (`CORE/WILDCARD-NAME-01`); a hook→write→hook chain ends (`OPT/HOOK-CHAIN-BOUND`: its count stays still for 10 s; one still firing
   after 30 s fails above 256 firings and skips at or below, and reads refused `429` skip it); under strict
@@ -104,8 +105,8 @@ applies only to the table.
   `OPTIONS` on a verb's `policy` or `code` answers `404`, or shows no `PUT` on `policy` or no `DELETE` on `code`;
   `AUTHZ/CASCADE-PARITY` also when it shows no `GET` on `policy`.
 - **Refusing the cascade** (feature `delete-refuse-cascade`): `?_cascade=refuse` on an object `DELETE` is refused
-  while a verb would go with the object, and another value is `400` (`OPT/DELETE-REFUSE-CASCADE`); it changes no
-  answer to a caller already refused (`AUTHZ/CASCADE-REFUSE-PARITY`, with the two-subject tokens).
+  while a verb would go with the object, another value is `400`, and on the `DELETE` of a verb's code any value is
+  `400` and the verb stays (`OPT/DELETE-REFUSE-CASCADE`); it changes no answer to a caller already refused (`AUTHZ/CASCADE-REFUSE-PARITY`, with the two-subject tokens).
 - **Repeats of a running request** (`OPT/IDEM-IN-FLIGHT`, `OPT/WEBHOOK-IN-FLIGHT`): a repeat under the key
   of a request still running does not execute; it waits, or is refused `409` `request-in-flight` with
   `Retry-After`. A second delivery of a signed webhook still running is refused that way at once, so a

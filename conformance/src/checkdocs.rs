@@ -392,6 +392,8 @@ pub static CHECK_DOCS: &[CheckDoc] = rows! {
     "OPT/DATAPROP-01" Objects "Declared Data Properties";
     "OPT/DATAPROP-02" Objects "Declared Data Properties";
     "OPT/DATAPROP-03" Objects "Declared Data Properties";
+    "OPT/DATAPROP-ABORT-JS" Objects "Declared Data Properties";
+    "OPT/DATAPROP-ABORT-PY" Objects "Declared Data Properties";
     "OPT/DATAPROP-NARROW-01" Objects "Declared Data Properties";
     "OPT/DATAPROP-NARROW-02" Objects "Declared Data Properties";
     "OPT/DATAPROP-NARROW-03" Objects "Declared Data Properties";
@@ -547,6 +549,7 @@ pub static CHECK_DOCS: &[CheckDoc] = rows! {
     "OPT/IDEM-IN-FLIGHT" Core "HTTP Method Semantics";
     "OPT/IDEM-ASYNC" Core "HTTP Method Semantics";
     "OPT/DEPLOY-UNKNOWN-PARAM" Core "The reference upload";
+    "OPT/DEPLOY-KIND-REQUIRED" Core "The reference upload";
     "OPT/JS-COMPOSE-DENY" Core "Composition";
     "OPT/LEADSLASH-MCP" Mcp "Model Context Protocol Facet";
     "OPT/LEADSLASH-TOPIC" Events "Publishing events";

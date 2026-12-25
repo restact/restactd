@@ -97,6 +97,8 @@ execution. Two implementations exist, and **every observable behavior must hold 
 
   **A busy host's retry time crosses as a typed value**, `WireResponse.busy_retry_after`: the worker sets it only from its own `InvokeError::Busy`, and the parent rebuilds that error, so the `503` carries `Retry-After` on both backends. A verb that returns `unavailable` itself cannot set it.
 
+  **A refused write of a declared property crosses as a flag** (ADR-0020), `WireResponse.property_refused`: the worker sets it when the root verb itself was refused. The parent only uses it to decide that an ordinary keyed call stores the refusal; the answer comes from the reply's code either way.
+
   **A failed verb crosses as a typed value** (ADR-0214), `WireResponse.failure`: bounded fields that the parent cuts and checks again (`Failure::from_wire`), dropped when its kind does not match the reply's code, after a timeout and on a refused reply. For a trap or a script error the parent writes `detail` from its own table (`worker_detail`), whatever the worker wrote, and a failed exchange answers a fixed sentence while the cause goes to the log. The parent decides from its own registry who may see the text, but it cannot tell a worker that named another verb with that verb's true hash, claimed it was not on lent authority, or gave a false owner for it; a worker that has escaped the guest already writes the call's output.
 
   **A worker's environment** is built by `worker_command` with `env_clear`, then filled from three places: the
@@ -258,10 +260,11 @@ Under process isolation the parent resolves the value once and passes it to ever
 without it refuses to start. A verb's in-flight bytes are tracked per tree on the tree's `CallStack`
 inside the worker, so the check at the call refuses with guest code `quota` before the commit. A Wasm frame and a
 native frame settle that ledger through one function, `settle_blobs`, after their commit was attempted or skipped.
-Under an object cap the `CallStack` also holds, for each frame waiting on a composed call, the paths it creates and
-their owner, so a frame below counts them (`CallStack::pending_creations`). When a composed frame ends, the
-host reads back the paths it created or deleted, since a commit can drop a write and still succeed; a root frame, and a
-host without a cap, read nothing.
+Under an object cap the `CallStack` also holds a ledger of pending creations: for each frame waiting on a composed
+call or on a write that can fire a hook, the paths it leaves a set at and their owner, so what runs below counts
+them (`CallStack::pending_creations`). A lifecycle hook's tree shares the ledger of the tree that fired it, on the
+same thread. Each object write and delete marks its path there before its hook runs, so the check reads no record,
+and a host without a cap records nothing.
 
 ## The webhook replay guard (ADR-0161 D21)
 

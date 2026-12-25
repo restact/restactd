@@ -618,7 +618,7 @@ async fn http_server_and_auth_spans_are_router_wide_for_a_management_deploy_requ
     let st = js_auth_state();
     let alice = mint(r#"{"sub":"alice","exp":9999999999}"#);
 
-    deploy_js_as(&st, "verb=spans:mgmtdeploy", &alice, "function invoke(i){ return i; }").await;
+    deploy_js_as(&st, "verb=spans:mgmtdeploy&kind=action", &alice, "function invoke(i){ return i; }").await;
 
     let servers = layer.spans_named("http.server");
     assert_eq!(
@@ -910,7 +910,7 @@ async fn auth_span_records_hs256_mechanism_when_a_bearer_is_presented() {
     // `http_server_and_auth_spans_are_router_wide_for_a_management_deploy_
     // request` pin), an in-window `deploy_js_as` would add a second
     // restact.auth span here.
-    deploy_js_as(&st, "verb=spans:auth1", &alice, "function invoke(i){ return i; }").await;
+    deploy_js_as(&st, "verb=spans:auth1&kind=action", &alice, "function invoke(i){ return i; }").await;
     let (layer, _guard) = install_capture();
 
     let (s, b) = post_as(&st, "/act/spans:auth1", &alice, "hi").await;
@@ -1055,7 +1055,7 @@ async fn invoke_outcome_is_verb_error_on_a_thrown_guest_exception() {
     require_js_runner!();
     let (layer, _guard) = install_capture();
     let st = js_state();
-    deploy_js(&st, "verb=spans:boom", r#"function invoke(i){ throw new Error("boom"); }"#).await;
+    deploy_js(&st, "verb=spans:boom&kind=action", r#"function invoke(i){ throw new Error("boom"); }"#).await;
 
     let (s, b) = post(&st, "/act/spans:boom", "x").await;
     assert!(s.is_client_error() || s.is_server_error(), "{s} {b}");
@@ -1077,7 +1077,7 @@ async fn invoke_outcome_is_policy_denied_for_an_owner_only_verb_invoked_by_a_non
     let st = js_auth_state();
     let alice = mint(r#"{"sub":"alice","exp":9999999999}"#);
     let bob = mint(r#"{"sub":"bob","exp":9999999999}"#);
-    deploy_js_as(&st, "verb=spans:ownerOnly&exec=owner", &alice, "function invoke(i){ return i; }").await;
+    deploy_js_as(&st, "verb=spans:ownerOnly&kind=action&exec=owner", &alice, "function invoke(i){ return i; }").await;
 
     let (s, b) = post_as(&st, "/act/spans:ownerOnly", &bob, "x").await;
     assert_eq!(s, StatusCode::FORBIDDEN, "{b}");
@@ -1096,7 +1096,7 @@ async fn invoke_outcome_is_fuel_exhausted_on_a_busy_loop() {
     require_js_runner!();
     let (layer, _guard) = install_capture();
     let st = js_state();
-    deploy_js(&st, "verb=spans:loop", "function invoke(i){ while(true){} }").await;
+    deploy_js(&st, "verb=spans:loop&kind=action", "function invoke(i){ while(true){} }").await;
 
     let (s, b) = post(&st, "/act/spans:loop", "x").await;
     assert_eq!(s, StatusCode::TOO_MANY_REQUESTS, "{b}");
@@ -1115,10 +1115,10 @@ async fn invoke_depth_is_0_at_the_root_and_1_for_a_composed_sub_invocation() {
     require_js_runner!();
     let (layer, _guard) = install_capture();
     let st = js_state();
-    deploy_js(&st, "verb=spans:inner", r#"function invoke(i){ return "inner:" + i; }"#).await;
+    deploy_js(&st, "verb=spans:inner&kind=action", r#"function invoke(i){ return "inner:" + i; }"#).await;
     deploy_js(
         &st,
-        "verb=spans:outer&calls=spans:inner",
+        "verb=spans:outer&kind=action&calls=spans:inner",
         r#"function invoke(i){ return "outer:" + compose("spans:inner", i); }"#,
     )
     .await;
@@ -1633,8 +1633,7 @@ fn no_restact_dotted_literal_exists_outside_the_facade_file() {
                 }
                 continue;
             }
-            let next_is_inline_mod =
-                lines.get(lineno + 1).is_some_and(|n| n.starts_with("mod ") && n.trim_end().ends_with('{'));
+            let next_is_inline_mod = lines.get(lineno + 1).is_some_and(|n| super::test_support::opens_inline_mod(n));
             if *line == "#[cfg(test)]" && next_is_inline_mod {
                 in_test_mod = true;
                 continue;
@@ -1818,8 +1817,7 @@ fn structural_pin_detects_a_restact_literal_after_a_commented_mod_close() {
             }
             continue;
         }
-        let next_is_inline_mod =
-            lines.get(lineno + 1).is_some_and(|n| n.starts_with("mod ") && n.trim_end().ends_with('{'));
+        let next_is_inline_mod = lines.get(lineno + 1).is_some_and(|n| super::test_support::opens_inline_mod(n));
         if *line == "#[cfg(test)]" && next_is_inline_mod {
             in_test_mod = true;
             continue;
@@ -1923,7 +1921,7 @@ async fn battery_bearer_token_never_leaks_into_any_captured_field() {
     let (layer, _guard) = install_capture();
     let st = js_auth_state();
     let alice = mint(r#"{"sub":"alice","exp":9999999999}"#);
-    deploy_js_as(&st, "verb=spans:battery1", &alice, "function invoke(i){ return i; }").await;
+    deploy_js_as(&st, "verb=spans:battery1&kind=action", &alice, "function invoke(i){ return i; }").await;
     let (s, _) = post_as(&st, "/act/spans:battery1", &alice, "x").await;
     assert_eq!(s, StatusCode::OK);
 
@@ -1940,8 +1938,12 @@ async fn battery_request_body_and_verb_result_never_leak() {
     require_js_runner!();
     let (layer, _guard) = install_capture();
     let st = js_state();
-    deploy_js(&st, "verb=spans:battery2", r#"function invoke(i){ return "RESULT-SENTINEL-UNRELATED-TO-INPUT-7788"; }"#)
-        .await;
+    deploy_js(
+        &st,
+        "verb=spans:battery2&kind=action",
+        r#"function invoke(i){ return "RESULT-SENTINEL-UNRELATED-TO-INPUT-7788"; }"#,
+    )
+    .await;
     let (s, b) = post(&st, "/act/spans:battery2", "BODY-SENTINEL-REQUEST-INPUT-3344").await;
     assert_eq!(s, StatusCode::OK, "{b}");
     assert!(b.contains("RESULT-SENTINEL"), "the caller's own response still carries it: {b}");
@@ -1961,7 +1963,7 @@ async fn battery_guest_error_message_never_leaks() {
     let st = js_state();
     deploy_js(
         &st,
-        "verb=spans:battery3",
+        "verb=spans:battery3&kind=action",
         r#"function invoke(i){ throw new Error("GUEST-ERROR-MESSAGE-SENTINEL-5566"); }"#,
     )
     .await;
@@ -1994,8 +1996,12 @@ async fn battery_guest_log_line_never_leaks() {
     require_js_runner!();
     let (layer, _guard) = install_capture();
     let st = js_state();
-    deploy_js(&st, "verb=spans:battery4", r#"function invoke(i){ log("GUEST-LOG-LINE-SENTINEL-2233"); return "ok"; }"#)
-        .await;
+    deploy_js(
+        &st,
+        "verb=spans:battery4&kind=action",
+        r#"function invoke(i){ log("GUEST-LOG-LINE-SENTINEL-2233"); return "ok"; }"#,
+    )
+    .await;
     let (s, b) = post(&st, "/act/spans:battery4", "x").await;
     assert_eq!(s, StatusCode::OK, "{b}");
 

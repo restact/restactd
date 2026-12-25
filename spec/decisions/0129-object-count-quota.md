@@ -189,6 +189,8 @@ limit, the count, the ancestry probe, then the store write.
   At commit, a count refusal is handled like an ancestor-claim refusal there: the invocation's
   writes are discarded and the caller receives `429 quota`, in atomic and non-atomic mode alike.
   The commit returns an error today only for an ancestor claim; this is the second case.
+  A lifecycle hook fired inside an invocation is checked against the same pending creations, for
+  the owner it runs as, and what it stores or deletes counts for the calls that follow.
 - **Hidden objects.** A write to a stored object the caller may not read gets the answer the same
   write would get at an empty path. The count is part of that answer: `429` at the cap, the
   existing `404` below it. Otherwise `429` against `404` at the cap would tell a caller whether an
