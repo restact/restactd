@@ -172,10 +172,9 @@ impl GrantError {
             GrantError::Refused { status, .. } => exit::for_http_status(*status),
             GrantError::Unsupported { .. } => exit::UNSUPPORTED,
             GrantError::Transport(_) => exit::TRANSPORT,
-            GrantError::Plaintext(_)
-            | GrantError::Store(_)
-            | GrantError::LockTimeout { .. }
-            | GrantError::Usage(_) => exit::USAGE,
+            GrantError::Plaintext(_) | GrantError::Store(_) | GrantError::LockTimeout { .. } | GrantError::Usage(_) => {
+                exit::USAGE
+            }
         }
     }
 }
