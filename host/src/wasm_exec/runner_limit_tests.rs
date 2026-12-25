@@ -1,8 +1,10 @@
 //! A limit a script runner mints itself (`cpu-budget`, `memory-limit`) stays a limit: a refused setter does
 //! not rewrite it (ADR-0161 D9) and telemetry counts it as fuel or memory. Nothing is classified by the code
-//! string alone, so a compiled verb's or a script's own "cpu-budget" stays its own error.
+//! string alone, so a compiled verb's or a script's own "cpu-budget" stays its own error. A runner's `internal`
+//! is the host's fault; a compiled verb's is a forgery.
 //!
-//! Needs the built runner (`scripts/build-js-runner.sh`); `RESTACT_REQUIRE_JS=1` makes a missing one fail.
+//! All but the `internal` test need the built runner (`scripts/build-js-runner.sh`); `RESTACT_REQUIRE_JS=1` makes a
+//! missing one fail.
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use super::*;
@@ -45,12 +47,16 @@ fn who() -> Principal {
 }
 
 fn rig(be: Be) -> Option<(Arc<dyn Executor>, tempfile::TempDir)> {
-    let runner = runner_bytes()?;
+    Some(rig_on(be, &runner_bytes()?))
+}
+
+/// The rig with `runner` registered as the JavaScript runner.
+fn rig_on(be: Be, runner: &[u8]) -> (Arc<dyn Executor>, tempfile::TempDir) {
     let dir = tempfile::tempdir().expect("tempdir");
     let store: Arc<dyn Store> = Arc::new(FsStore::open(crate::store::fs_store_root(dir.path())).expect("store"));
     store.page_token_key(&[7u8; 32]).expect("page-token key");
     let inner = WasmtimeExecutor::new(store).expect("executor");
-    inner.register_script_runtime("text/javascript", &runner).expect("register the runner");
+    inner.register_script_runtime("text/javascript", runner).expect("register the runner");
     let exec: Arc<dyn Executor> = match be {
         Be::InProc => Arc::new(inner),
         Be::Proc => {
@@ -66,7 +72,7 @@ fn rig(be: Be) -> Option<(Arc<dyn Executor>, tempfile::TempDir)> {
     exec.set_advertised_features(Arc::new(std::collections::BTreeSet::from([
         crate::http_verb::TOKEN_HANDLERS.to_string()
     ])));
-    Some((exec, dir))
+    (exec, dir)
 }
 
 fn opts(kind: VerbKind, http: bool, calls: &[&str]) -> DeployOptions {
@@ -343,6 +349,60 @@ fn a_runner_cpu_budget_keeps_its_code_after_a_refused_setter() {
 fn a_runner_cpu_budget_is_counted_as_fuel_exhausted() {
     let Some(r) = tripped_frame(&format!("function handle(i){{ {SPIN} }}")) else { return };
     assert_cpu_budget(r, "with no refused setter");
+}
+
+// ---- a runner's internal ------------------------------------------------------------------------------
+
+/// A component that accepts a runner's validate frame and answers any other input with the error `internal`, so it
+/// serves as a script runner and as a compiled verb.
+fn answering_internal() -> Vec<u8> {
+    let validate = frame::FRAME_VALIDATE;
+    wat::parse_str(format!(
+        r#"(component
+  (core module $m
+    (memory (export "memory") 1)
+    (data (i32.const 64) "internal")
+    (data (i32.const 80) "the runner's words")
+    (func (export "realloc") (param i32 i32 i32 i32) (result i32) i32.const 4096)
+    (func (export "invoke") (param $in i32) (param $len i32) (result i32)
+      ;; Byte 2 of a runner's input is the frame's mode.
+      (if (i32.eq (i32.load8_u offset=2 (local.get $in)) (i32.const {validate}))
+        (then (return (i32.const 0))))
+      (i32.store (i32.const 32) (i32.const 1))
+      (i32.store (i32.const 36) (i32.const 64))
+      (i32.store (i32.const 40) (i32.const 8))
+      (i32.store (i32.const 44) (i32.const 80))
+      (i32.store (i32.const 48) (i32.const 18))
+      (i32.const 32)))
+  (core instance $i (instantiate $m))
+  (type $err0 (record (field "code" string) (field "message" string)))
+  (export $err "invocation-error" (type $err0))
+  (type $f (func (param "input" (list u8)) (result (result (list u8) (error $err)))))
+  (func (export "invoke") (type $f)
+    (canon lift (core func $i "invoke") (memory (core memory $i "memory")) (realloc (core func $i "realloc")))))"#
+    ))
+    .expect("fixture is valid WAT")
+}
+
+// Catches: not attesting a script frame's `internal`, or attesting a compiled frame's.
+#[test]
+fn a_runners_internal_is_the_hosts_fault_and_a_compiled_verbs_is_a_forgery() {
+    let component = answering_internal();
+    for be in BACKENDS {
+        let (exec, _dir) = rig_on(be, &component);
+        deploy_js(&exec, "rli:script", VerbKind::Action, false, &[], "function invoke(i){}");
+        let r = run(&exec, "rli:script", false);
+        assert_eq!(r.code(), (500, "internal"), "[{be:?}] {:?}", r.served);
+        assert_eq!(r.served.as_ref().unwrap_err().2, "the runner's words", "[{be:?}]");
+
+        let mut o = opts(VerbKind::Action, false, &[]);
+        o.source_media_type = "application/wasm".to_string();
+        exec.deploy("rli:compiled", &component, o).expect("deploy the component");
+        let r = run(&exec, "rli:compiled", false);
+        assert_eq!(r.code(), (422, "invalid-input"), "[{be:?}] {:?}", r.served);
+        let detail = &r.served.as_ref().unwrap_err().2;
+        assert!(detail.contains("the verb raised 'internal'"), "[{be:?}] the gate names the code: {detail}");
+    }
 }
 
 // ---- what is not a runner's limit ----------------------------------------------------------------------
