@@ -396,6 +396,25 @@ pub(crate) const ROW_CHARGE_SQL: &str = "CASE WHEN jsonb_typeof(attrs->'$owner')
       AND (attrs->>'$blob-size') ~ '^[0-9]{1,18}$' \
      THEN (attrs->>'$blob-size')::bigint ELSE 0 END";
 
+/// Deletes one row and credits its owner. Both changes are CTEs because PostgreSQL locks a prepared statement's
+/// top-level table before those of its CTEs, and the row's table comes first in the reset's `TRUNCATE`.
+/// `ON CONFLICT` also reaches a counts row committed while the delete waited, which an `UPDATE` misses.
+pub(super) fn delete_attrs_sql() -> String {
+    format!(
+        "WITH gone AS (DELETE FROM object_attrs WHERE object_path = $1 \
+         RETURNING (CASE WHEN jsonb_typeof(attrs->'$owner') = 'string' THEN attrs->>'$owner' END) AS owner, \
+                   ({ROW_CHARGE_SQL}) AS charge), \
+         credit AS (INSERT INTO object_counts AS c (owner, n, bytes) \
+                    SELECT owner, 0, 0 FROM gone WHERE owner IS NOT NULL \
+                    ON CONFLICT (owner) DO UPDATE SET n = GREATEST(c.n - 1, 0), \
+                           bytes = GREATEST(c.bytes - (SELECT charge FROM gone), 0) \
+                    RETURNING (SELECT o.n FROM object_counts o WHERE o.owner = c.owner) AS n, \
+                              (SELECT o.bytes FROM object_counts o WHERE o.owner = c.owner) AS bytes, \
+                              (SELECT charge FROM gone) AS charge) \
+         SELECT n, bytes, charge FROM credit"
+    )
+}
+
 /// A `host_keys.key` value as 32 bytes (the table's CHECK already guarantees the length).
 fn host_key_32(v: &[u8]) -> io::Result<zeroize::Zeroizing<[u8; 32]>> {
     let mut out = zeroize::Zeroizing::new([0u8; 32]);
@@ -1358,22 +1377,13 @@ impl Store for PgStore {
         let pool = self.backend.pool();
         let key = object_path.to_string();
         self.backend.block(async move {
-            // One statement. `ON CONFLICT` also reaches a counts row committed while the delete waited for the
-            // object row, which an `UPDATE` misses; the "before" values are then absent.
-            let before: Option<(Option<i64>, Option<i64>, i64)> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
-                "WITH gone AS (DELETE FROM object_attrs WHERE object_path = $1 \
-                 RETURNING (CASE WHEN jsonb_typeof(attrs->'$owner') = 'string' THEN attrs->>'$owner' END) AS owner, \
-                           ({ROW_CHARGE_SQL}) AS charge) \
-                 INSERT INTO object_counts AS c (owner, n, bytes) SELECT owner, 0, 0 FROM gone WHERE owner IS NOT NULL \
-                 ON CONFLICT (owner) DO UPDATE \
-                 SET n = GREATEST(c.n - 1, 0), bytes = GREATEST(c.bytes - (SELECT charge FROM gone), 0) \
-                 RETURNING (SELECT o.n FROM object_counts o WHERE o.owner = c.owner), \
-                           (SELECT o.bytes FROM object_counts o WHERE o.owner = c.owner), (SELECT charge FROM gone)"
-            )))
-            .bind(&key)
-            .fetch_optional(&pool)
-            .await
-            .map_err(to_io)?;
+            // The "before" values are absent for a counts row this statement stored or could not see at its start.
+            let before: Option<(Option<i64>, Option<i64>, i64)> =
+                sqlx::query_as(sqlx::AssertSqlSafe(delete_attrs_sql()))
+                    .bind(&key)
+                    .fetch_optional(&pool)
+                    .await
+                    .map_err(to_io)?;
             if before.is_some_and(|(n, b, c)| n.is_some_and(|n| n < 1) || b.is_some_and(|b| b < c)) {
                 warn_count_drift();
             }
@@ -2239,8 +2249,10 @@ impl Store for PgStore {
                 .await
                 .map_err(to_io)?;
             let reset_at = top.max(trimmed_to).max(floor);
+            // TRUNCATE locks the tables in the order listed, so the order is the writers' own: a row before its
+            // counts, and `blob_refs` after both row tables (whose triggers write it) but before the pins and bytes.
             sqlx::query(
-                "TRUNCATE blobs, blob_refs, blob_pins, deployments, object_attrs, object_counts, registrations, grants, \
+                "TRUNCATE object_attrs, object_counts, deployments, blob_refs, blob_pins, blobs, registrations, grants, \
                  idempotency, operations, quota_usage, event_log, event_prune_marks, subscription_cursors",
             )
             .execute(&mut *tx)

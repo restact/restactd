@@ -717,6 +717,48 @@ run_deploy_auth_round() {
   section_done run_deploy_auth_round
 }
 
+# restactd#2510: a code save over an inherited verb the listing omits is a create.
+run_override_round() {
+  say "M9 — deploy_verb over an inherited verb that discovery leaves out"
+  # The verb requires a feature the restarted host no longer advertises: unlisted, still readable.
+  local store
+  store=$(mktemp -d "${TMPDIR:-/tmp}/m9-override.XXXXXX")
+  start_host "$HOSTENV" RESTACT_DATA_DIR="$store" || { bad "start_host failed to start"; return 0; }
+  RC=$(curl -gs -o /dev/null -w '%{http_code}' -X POST -H 'content-type: text/javascript' \
+    --data-binary 'function invoke(i){ return 1; }' \
+    "$BASE/act/modules?verb=demo:held&kind=action&lang=text/javascript&requires=schedules")
+  [ "$RC" = 201 ] || bad "setup: deploy of demo:held failed (RC=$RC)"
+  stop_host
+  start_host "$HOSTENV" RESTACT_DATA_DIR="$store" RESTACT_DISABLE_SCHEDULES=1 || { bad "start_host failed to start"; return 0; }
+  if curl -gs "$BASE/.well-known/restact" | jq -e '[.verbs[].route] | index("demo:held") == null' >/dev/null 2>&1 \
+     && [ "$(curl -gs -o /dev/null -w '%{http_code}' "$BASE/act/demo/x:held/code")" = 200 ]; then
+    mcp_start RESTACT_MCP_HOST_URL="$BASE"
+    call deploy_verb '{"object":"demo/x","verb":"held","kind":"function","source":"function invoke(i){ return 2; }"}'
+    if printf '%s' "$BODY" | jq -e '
+        .result.isError != true and .result.structuredContent.created == true
+        and ([.result.content[].text] | join(" ") | (test("call_action") and (test("call_function") | not)))
+      ' >/dev/null 2>&1; then
+      ok "a code save answered 201 is reported as created, advised by the inherited kind"
+    else
+      bad "expected created:true and call_action advice: $BODY"
+    fi
+    if printf '%s' "$BODY" | jq -e '
+        [.result.structuredContent.warnings[]? | select(startswith("event is withheld"))] | length == 1
+      ' >/dev/null 2>&1; then
+      ok "the new definition's withheld capability is warned once"
+    else
+      bad "expected one withheld-event warning: $BODY"
+    fi
+    mcp_stop
+  else
+    bad "setup: demo:held should be unlisted and demo/x:held/code readable"
+    bad "setup failed: withheld warning not checked"
+  fi
+  stop_host
+  rm -rf "$store"
+  section_done run_override_round
+}
+
 # call <tool> <arguments-json>: a tools/call whose arguments are built by jq (no quoting accidents).
 call() { mcp_req tools/call "$(jq -nc --arg n "$1" --argjson a "$2" '{name:$n,arguments:$a}')"; }
 # .result is a real object (a JSON-RPC error has none) and is not a tool error.
@@ -1117,6 +1159,7 @@ run_verb_admin_round
 run_literal_route_round
 run_verb_admin_gates_round
 run_source_bound_round
+run_override_round
 
 # === M9: Registrations ===
 # M9 task 5 — create_schedule / create_subscription / list_registrations / delete_registration /
@@ -1472,6 +1515,6 @@ run_elevated_delete_round
 run_deploys_off_delete_round
 
 force_stop_host
-MCP_SECTIONS="run_default_round run_flags_round run_ifmatch_scope_round run_options_round run_timeout_round run_deploy_round run_noconnector_round run_withhold_round run_etag_round run_deploy_auth_round run_verb_admin_round run_literal_route_round run_verb_admin_gates_round run_source_bound_round run_schedule_round run_subscription_round run_operation_round m9r_run_gating_round run_elevated_delete_round run_deploys_off_delete_round"
-MCP_EXPECT_ROWS=178
+MCP_SECTIONS="run_default_round run_flags_round run_ifmatch_scope_round run_options_round run_timeout_round run_deploy_round run_noconnector_round run_withhold_round run_etag_round run_deploy_auth_round run_verb_admin_round run_literal_route_round run_verb_admin_gates_round run_source_bound_round run_override_round run_schedule_round run_subscription_round run_operation_round m9r_run_gating_round run_elevated_delete_round run_deploys_off_delete_round"
+MCP_EXPECT_ROWS=180
 summary
