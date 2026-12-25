@@ -74,7 +74,7 @@ restact grant rm agent --yes
 - `set` accepts a grant id as well as a context name. It also renews the grant's roles and scopes to yours as they are now.
 - `create` needs a host that advertises both `delegated-tokens` and `delegated-client-actors` (exit 3 otherwise). If anything fails after the host made the grant, `create` revokes it, and if that revoke fails too it prints the grant id and `restact grant rm -- ID` on stderr. A create reply whose grant id cannot go in a route exits 5 with nothing revoked, so that grant lives until it expires.
 - Every `grant` command uses your own credential, so on a grant context it exits 2 before sending anything.
-- A server refuses the grants API with `403` `delegation-bound` to a principal that is bound as the actor of a grant. `grant` then prints the id and expiry of each grant that binds you, at most 16.
+- While you are the actor of a live grant you have exchanged, `grant create` and `grant set` are refused with `403` `delegation-bound`, and print the id and expiry of each grant that binds you, at most 16.
 - `restact mcp` runs on a grant context and exchanges for its own token. See [`restact mcp`](#restact-mcp).
 
 ### Deploy
