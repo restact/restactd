@@ -5,8 +5,8 @@ summary: >-
   On PostgreSQL every verb management write takes a cluster-wide advisory lock on its canonical
   (pattern, verb) key, in the same call as the coupled object anchor, and re-reads that key's
   committed deployment row before its gates run. Create-only and If-Match then hold across nodes. A
-  stored verb this node cannot load refuses the write with 503. No token, migration, WIT, schema or
-  draft change.
+  stored verb this node cannot load refuses the write with 503, except a repair of lost code by its
+  owner or an operator. No token, migration, WIT, schema or draft change.
 ---
 # ADR-0155 — Verb management writes are serialized across PostgreSQL nodes
 
@@ -54,10 +54,16 @@ there. ADR-0060's D1 to D3 are unchanged.
   fallback definition was not re-read under the lock, so the write answers `503` and stores nothing.
 - **D4 — Reads fail closed.** A store or blob read error, a lock that cannot be taken within
   `RESTACT_PG_OP_TIMEOUT_MS`, or a stored row this node cannot load makes the write answer
-  `503 unavailable` and write nothing. The unloadable case says an operator must repair it, since a retry
+  `503 unavailable` and write nothing. One write is let through: when the row's code is missing or damaged,
+  the verb's owner may replace the code, roll it back or delete the verb, and an operator may delete a
+  root-scope verb. The caller is judged from the stored row; the node then fences it (ADR-0016) and every
+  other gate still runs. A redeploy does not repair the shared runner of a script verb: a node checks the
+  stored copy of its own runner when it starts, and stores it again if that copy is missing or damaged.
+  The unloadable case says an operator must repair it, since a retry
   cannot clear it. A failed read or lock carries `Retry-After: 1`; the
   unloadable case does not. Convergence is unchanged: the deployment LISTEN handler
-  and `reload_all` keep the local entry for a row they cannot load and log a skip warning (ADR-0050).
+  keeps the local entry for a row it cannot load and logs a skip warning (ADR-0050), and `reload_all`
+  fences a row whose code it cannot read (ADR-0016).
   Only a management write refuses on it, so it is never judged on a stale loadable entry whose stored
   row is unloadable. Reads and invocation stay eventually consistent.
 - **D5 — Coverage.** `POST /act/modules` (plain and create-only), `PUT …/code|policy|props`,

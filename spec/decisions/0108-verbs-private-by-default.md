@@ -261,7 +261,7 @@ With `If-None-Match: *`, `POST /act/modules` creates the verb or does nothing:
   section is cluster-wide. It takes a `verb:`-namespaced advisory lock on the same canonical key,
   in the same `with_locks` call as any anchor object lock, and re-reads the route from the store
   before the gate, the precondition and the write, so every node decides on committed state and a
-  failed re-read, or a stored verb this node cannot load, refuses the write (`503`). Create-only is therefore atomic across nodes, as the
+  failed re-read, or a stored verb this node cannot load, refuses the write (`503`), except an owner's or operator's repair of lost code (ADR-0155 D4). Create-only is therefore atomic across nodes, as the
   draft requires. The in-process and filesystem backends are unchanged (one process, no extra lock
   or read). The token stays advertised.
 
