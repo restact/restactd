@@ -1442,12 +1442,13 @@ impl WasmtimeExecutor {
             .lock_safe()
             .insert(media_type.to_string(), ScriptRuntime { sha256: sha256.clone(), imports });
         // A start loads the verbs before the runners register, so verbs fenced over this runner are read again.
-        // One that still cannot load keeps its fence, already reported when it was fenced.
-        for route in self.ctx.registry.uploaded_routes() {
-            let (object_path, verb) = split_route(&route);
-            if self.ctx.registry.is_fenced_at(object_path, verb, &sha256) {
-                let _ = self.refresh_route(&route);
-            }
+        // One pass reads the runner once, however many verbs run on it.
+        let fenced_here = |route: &String| {
+            let (object_path, verb) = split_route(route);
+            self.ctx.registry.is_fenced_at(object_path, verb, &sha256)
+        };
+        if self.ctx.registry.uploaded_routes().iter().any(fenced_here) {
+            self.reload_all();
         }
         Ok(sha256)
     }
