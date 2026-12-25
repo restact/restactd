@@ -5929,6 +5929,7 @@ fn checks(r: &mut Runner, disc: &Resp) {
         if got != want {
             return Err(format!("discovery must reflect both schemas unchanged, got {got:?}"));
         }
+        let mut not_run = None;
         if code_mgmt {
             let m = c.send("GET", "/act/confschema:v/meta", &[], None)?;
             status(&m, 200)?;
@@ -5943,12 +5944,12 @@ fn checks(r: &mut Runner, disc: &Resp) {
                 return Err(format!("a code-only replacement must preserve both schemas, got {got:?}"));
             }
             // Rollback restores code only (draft: a rollback preserves the declaration).
-            if history {
-                if let Some(demo) = fixture_opt("RESTACT_FIX_DEMO") {
-                    let first = c.send("GET", "/act/confschema:v/code", &[], None)?.etag.ok_or("no ETag on GET code")?;
+            if let Some(demo) = fixture_opt("RESTACT_FIX_DEMO") {
+                not_run = rollback_missing(c, &[], "confschema:v", history)?;
+                if not_run.is_none() {
                     ok2xx(&c.send("PUT", "/act/confschema:v/code", &ct, Some(&demo))?, "PUT :code (demo)")?;
+                    let body = earlier_version(c, &[], "confschema:v")?.to_string();
                     let head = c.send("GET", "/act/confschema:v/code", &[], None)?.etag.ok_or("no ETag on GET code")?;
-                    let body = format!("{{\"sha256\":\"{}\"}}", first.trim_matches('"'));
                     let hr = [("content-type", "application/json"), ("if-match", head.as_str())];
                     ok2xx(&c.send("POST", "/act/confschema:v/rollback", &hr, Some(body.as_bytes()))?, "rollback")?;
                     let got = schema_decl(c, "confschema:v")?;
@@ -6031,7 +6032,7 @@ fn checks(r: &mut Runner, disc: &Resp) {
         if got != (None, None) {
             return Err(format!("a deployment declaring none must clear both (absent, not null), got {got:?}"));
         }
-        Ok(())
+        Ok(not_run.map(|why| Note(format!("rollback leg not run: {why}"))))
     });
 
     // The MUST refusals: a declaration that is not a JSON Schema object/boolean document, that
@@ -10513,8 +10514,8 @@ fn strict_verb(c: &Client, ah: &str, prefix: &str, needs: &[(&str, &[&str])]) ->
     Ok(route)
 }
 
-fn verb_history(c: &Client, ah: &str, route: &str) -> Result<serde_json::Value, String> {
-    let got = c.send("GET", &format!("/act/{route}/history"), &[("authorization", ah)], None)?;
+fn verb_history(c: &Client, headers: &[(&str, &str)], route: &str) -> Result<serde_json::Value, String> {
+    let got = c.send("GET", &format!("/act/{route}/history"), headers, None)?;
     status(&got, 200).map_err(|e| format!("GET history: {e}"))?;
     Ok(json_of(&got))
 }
@@ -10524,7 +10525,13 @@ fn second_version(c: &Client, ah: &str, route: &str) -> Result<serde_json::Value
     let aw = [("authorization", ah), ("content-type", "application/wasm")];
     let code = format!("/act/{route}/code");
     stored(&c.send("PUT", &code, &aw, Some(&fixture("RESTACT_FIX_WC")?))?)?;
-    let entry = verb_history(c, ah, route)?["history"][0].clone();
+    earlier_version(c, &[("authorization", ah)], route)
+}
+
+/// The rollback request that names the version before the current one. The history is where its hashes come from:
+/// an entity tag need not be one.
+fn earlier_version(c: &Client, headers: &[(&str, &str)], route: &str) -> Result<serde_json::Value, String> {
+    let entry = verb_history(c, headers, route)?["history"][0].clone();
     if !entry["sha256"].is_string() {
         return Err("GET history after a code write lists no earlier `sha256`".into());
     }
@@ -10534,6 +10541,23 @@ fn second_version(c: &Client, ah: &str, route: &str) -> Result<serde_json::Value
         target["sourceMediaType"] = entry["sourceMediaType"].clone();
     }
     Ok(target)
+}
+
+/// Why a rollback of `route_q` cannot be asked of this server, or `None` when it can. `history` says whether
+/// `verb-history` is advertised.
+fn rollback_missing(
+    c: &Client,
+    headers: &[(&str, &str)],
+    route_q: &str,
+    history: bool,
+) -> Result<Option<String>, String> {
+    if !history {
+        return Ok(Some("verb-history is not advertised".into()));
+    }
+    match properties_take(c, headers, route_q, &ROLLBACK_PROPERTIES) {
+        Ok(()) => Ok(None),
+        Err(e) => e.strip_prefix(UNAVAILABLE).map(|why| Some(why.to_string())).ok_or(e),
+    }
 }
 
 /// Gives bob the verb's `write`.
@@ -10572,7 +10596,7 @@ fn grantee_rollback(c: &Client, bh: &str, route: &str, target: &serde_json::Valu
 
 /// An accepted rollback put the chosen version in place.
 fn rollback_restored(c: &Client, ah: &str, route: &str, target: &serde_json::Value) -> Result<(), String> {
-    let now = verb_history(c, ah, route)?;
+    let now = verb_history(c, &[("authorization", ah)], route)?;
     if now["sha256"] != target["sha256"] {
         return Err(format!(
             "an accepted rollback left the current version at {}, not the chosen {}: \"{Q_ROLLBACK_RESTORES}\"",
@@ -11559,6 +11583,7 @@ fn authz_checks(r: &mut Runner, alice: &str, bob: &str, has_py: bool, has_js: bo
         }
         Ok(None)
     });
+    let history = r.features.contains("verb-history");
     r.run("AUTHZ/COND-VERB-CODE", vcond, |c| {
         let demo = fixture("RESTACT_FIX_DEMO")?;
         let wc = fixture("RESTACT_FIX_WC")?;
@@ -11566,25 +11591,28 @@ fn authz_checks(r: &mut Runner, alice: &str, bob: &str, has_py: bool, has_js: bo
         deploy_replaced(&c.send("POST", "/act/modules?verb=conf:cvc&kind=action", &h, Some(&demo))?)?;
         let a = [("authorization", ah.as_str())];
         let first = c.send("GET", "/act/conf:cvc/code", &a, None)?.etag.ok_or("no ETag on GET code")?;
-        let first_sha = first.trim_matches('"').to_string();
+        let no_rollback = rollback_missing(c, &a, "conf:cvc", history)?;
         status(&c.send("PUT", "/act/conf:cvc/code", &h, Some(&wc))?, 204)?;
-        let head = c.send("GET", "/act/conf:cvc/code", &a, None)?.etag.ok_or("no ETag on GET code")?;
-        // Rollback is compared against the CURRENT head, not the target.
-        let body = format!("{{\"sha256\":\"{first_sha}\"}}");
-        let send_rb = |tag: &str| -> Result<Resp, String> {
-            let hr = [("authorization", ah.as_str()), ("content-type", "application/json"), ("if-match", tag)];
-            c.send("POST", "/act/conf:cvc/rollback", &hr, Some(body.as_bytes()))
-        };
-        status(&send_rb("\"stale\"")?, 412)?;
-        status(&send_rb(&first)?, 412)?; // the target's tag is not the head's
-        status(&send_rb(&head)?, 204)?;
+        if no_rollback.is_none() {
+            let head = c.send("GET", "/act/conf:cvc/code", &a, None)?.etag.ok_or("no ETag on GET code")?;
+            // Rollback is compared against the CURRENT head, not the target.
+            let body = earlier_version(c, &a, "conf:cvc")?.to_string();
+            let send_rb = |tag: &str| -> Result<Resp, String> {
+                let hr = [("authorization", ah.as_str()), ("content-type", "application/json"), ("if-match", tag)];
+                c.send("POST", "/act/conf:cvc/rollback", &hr, Some(body.as_bytes()))
+            };
+            status(&send_rb("\"stale\"")?, 412)?;
+            status(&send_rb(&first)?, 412)?; // the target's tag is not the head's
+            status(&send_rb(&head)?, 204)?;
+        }
         // DELETE: stale refuses and keeps the verb; fresh deletes.
         let cur = c.send("GET", "/act/conf:cvc/code", &a, None)?.etag.ok_or("no ETag")?;
         let del_stale = [("authorization", ah.as_str()), ("if-match", "\"stale\"")];
         status(&c.send("DELETE", "/act/conf:cvc/code", &del_stale, None)?, 412)?;
         status(&c.send("GET", "/act/conf:cvc/code", &a, None)?, 200)?;
         let del = [("authorization", ah.as_str()), ("if-match", cur.as_str())];
-        status(&c.send("DELETE", "/act/conf:cvc/code", &del, None)?, 204)
+        status(&c.send("DELETE", "/act/conf:cvc/code", &del, None)?, 204)?;
+        Ok(no_rollback.map(|why| Note(format!("rollback leg not run: {why}"))))
     });
     // ADR-0109 D6 c: the code of a lifecycle hook (a reserved `on…` verb, which runs
     // under its owner's authority) is the OWNER's to replace or roll back, for every
@@ -11614,10 +11642,8 @@ fn authz_checks(r: &mut Runner, alice: &str, bob: &str, has_py: bool, has_js: bo
                 Some(&demo),
             )?)?;
             deploy_replaced(&c.send("POST", "/act/modules?verb=conf:hkctl&kind=action", &wasm_a, Some(&demo))?)?;
-            // The first history entry's hash (the rollback target) is the code ETag.
             let a_only = [("authorization", ah.as_str())];
-            let tag = c.send("GET", "/act/conf:hkctl/code", &a_only, None)?.etag.ok_or("no ETag on GET code")?;
-            let body = format!("{{\"sha256\":\"{}\"}}", tag.trim_matches('"'));
+            let no_rollback = rollback_missing(c, &a_only, "confhk/%7Bid%7D:onChange", true)?;
             for u in ["/act/confhk/%7Bid%7D:onChange/policy", "/act/conf:hkctl/policy"] {
                 let grant = format!("{{\"write\":[\"owner\",\"sub:{}\"]}}", "bob");
                 stored(&c.send("PUT", u, &json_a, Some(grant.as_bytes()))?)?;
@@ -11625,13 +11651,24 @@ fn authz_checks(r: &mut Runner, alice: &str, bob: &str, has_py: bool, has_js: bo
             for u in ["/act/confhk/%7Bid%7D:onChange", "/act/conf:hkctl"] {
                 status(&c.send("PUT", &format!("{u}/code"), &wasm_a, Some(&wc))?, 204)?;
             }
+            // The rollback request for each verb, or none where the server takes no rollback.
+            let target = |route: &str| -> Result<Option<String>, String> {
+                if no_rollback.is_some() {
+                    return Ok(None);
+                }
+                Ok(Some(earlier_version(c, &a_only, route)?.to_string()))
+            };
+            let hook_target = target("confhk/%7Bid%7D:onChange")?;
+            let control_target = target("conf:hkctl")?;
             // The hook: bob's PUT :verb/code, rollback and redeploy are all 403.
             let hk_etag = c
                 .send("GET", "/act/confhk/%7Bid%7D:onChange/code", &a_only, None)?
                 .etag
                 .ok_or("no ETag on GET hook code")?;
             status(&c.send("PUT", "/act/confhk/%7Bid%7D:onChange/code", &wasm_b, Some(&demo))?, 403)?;
-            status(&c.send("POST", "/act/confhk/%7Bid%7D:onChange/rollback", &rb_b, Some(body.as_bytes()))?, 403)?;
+            if let Some(body) = &hook_target {
+                status(&c.send("POST", "/act/confhk/%7Bid%7D:onChange/rollback", &rb_b, Some(body.as_bytes()))?, 403)?;
+            }
             status(
                 &c.send(
                     "POST",
@@ -11650,10 +11687,17 @@ fn authz_checks(r: &mut Runner, alice: &str, bob: &str, has_py: bool, has_js: bo
                 return Err(format!("a refused attempt changed the hook's code ({hk_etag} -> {hk_after})"));
             }
             // The hook: the owner may roll back and replace.
-            status(&c.send("POST", "/act/confhk/%7Bid%7D:onChange/rollback", &json_a, Some(body.as_bytes()))?, 204)?;
+            if let Some(body) = &hook_target {
+                status(
+                    &c.send("POST", "/act/confhk/%7Bid%7D:onChange/rollback", &json_a, Some(body.as_bytes()))?,
+                    204,
+                )?;
+            }
             status(&c.send("PUT", "/act/confhk/%7Bid%7D:onChange/code", &wasm_a, Some(&wc))?, 204)?;
             // Control: the same grant on a plain verb still reaches its code.
-            status(&c.send("POST", "/act/conf:hkctl/rollback", &rb_b, Some(body.as_bytes()))?, 204)?;
+            if let Some(body) = &control_target {
+                status(&c.send("POST", "/act/conf:hkctl/rollback", &rb_b, Some(body.as_bytes()))?, 204)?;
+            }
             if client::coupled() {
                 // The object gate, not the verb's grant, refuses a non-owner's replacement.
                 let ctl_etag =
@@ -11666,10 +11710,10 @@ fn authz_checks(r: &mut Runner, alice: &str, bob: &str, has_py: bool, has_js: bo
                         "a refused replacement changed the control's code ({ctl_etag} -> {ctl_after})"
                     ));
                 }
-                Ok(())
             } else {
-                status(&c.send("PUT", "/act/conf:hkctl/code", &wasm_b, Some(&wc))?, 204)
+                status(&c.send("PUT", "/act/conf:hkctl/code", &wasm_b, Some(&wc))?, 204)?;
             }
+            Ok(no_rollback.map(|why| Note(format!("rollback legs not run: {why}"))))
         });
     } else {
         r.skip("AUTHZ/HOOK-CODE-OWNER-ONLY", "needs lifecycle-hooks, verb-history and code-management");
