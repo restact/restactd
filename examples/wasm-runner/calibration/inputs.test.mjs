@@ -430,7 +430,7 @@ test('every parent of the real wasm-runner stage, followed through the chain, is
 
 test('the Makefile lists both gates in STATIC_GATES and ci.yml runs both in the static job', () => {
   const mk = readFileSync(join(root, 'Makefile'), 'utf8');
-  const gates = mk.split('\n').filter((l) => /^STATIC_GATES\s*\+?:?=/.test(l)).join(' ').split(/\s+/);
+  const gates = mk.replaceAll('\\\n', ' ').split('\n').filter((l) => /^STATIC_GATES\s*\+?:?=/.test(l)).join(' ').split(/\s+/);
   for (const g of ['check-calibration-inputs', 'check-calibration-inputs-selftest']) {
     assert.ok(gates.includes(g), `STATIC_GATES has ${g}`);
     assert.match(mk, new RegExp(`^${g}:`, 'm'));
