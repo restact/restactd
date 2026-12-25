@@ -16,7 +16,11 @@ const WAIT: Duration = Duration::from_secs(5);
 async fn host() -> (SocketAddr, Arc<Notify>) {
     let exec = crate::wasm_exec::WasmtimeExecutor::new(Arc::new(crate::store::MemStore::new())).expect("exec");
     let st = crate::tests::http_tests::mk_state(Arc::new(exec), None, Default::default());
-    let app = crate::build_router(st, Vec::new()).layer(axum::middleware::from_fn(crate::unread_body::layer));
+    serve(crate::build_router(st, Vec::new()).layer(axum::middleware::from_fn(crate::unread_body::layer))).await
+}
+
+/// `app` behind the owned accept loop, and the handle that stops it.
+pub(super) async fn serve(app: axum::Router) -> (SocketAddr, Arc<Notify>) {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let stop = Arc::new(Notify::new());
@@ -37,7 +41,7 @@ async fn host() -> (SocketAddr, Arc<Notify>) {
 }
 
 /// Reads until one complete response (head plus its Content-Length body) has arrived; returns it.
-async fn read_response(s: &mut TcpStream) -> String {
+pub(super) async fn read_response(s: &mut TcpStream) -> String {
     let mut seen = Vec::new();
     let mut buf = [0u8; 4096];
     loop {
@@ -86,7 +90,7 @@ async fn answer_then_reuse(method: &str, path: &str, body: &[u8]) -> (String, Op
     (first, second)
 }
 
-fn announces_close(resp: &str) -> bool {
+pub(super) fn announces_close(resp: &str) -> bool {
     resp.split("\r\n\r\n")
         .next()
         .unwrap_or("")

@@ -7,14 +7,14 @@
 //! (`produced_response`, which resolves a verb's `produces`) stays in `main.rs`.
 
 use axum::{
-    body::Body,
-    extract::{path::ErrorKind, rejection::PathRejection, FromRequestParts, Path},
+    body::{Body, Bytes},
+    extract::{path::ErrorKind, rejection::PathRejection, FromRequest, FromRequestParts, Path, Request},
     http::{
         header::{ALLOW, CONTENT_TYPE, ETAG},
         request::Parts,
         HeaderValue, StatusCode, Uri,
     },
-    response::Response,
+    response::{IntoResponse, Response},
 };
 
 use crate::wasm_exec::InvokeError;
@@ -59,6 +59,32 @@ impl<S: Send + Sync> FromRequestParts<S> for ItemId {
             Err(rejection) => Err(unreadable_path_problem("the id in the path", &rejection)),
         }
     }
+}
+
+/// The whole request body. A bare `Bytes` would answer one that breaks off or is badly framed in plain text. The size
+/// refusal passes through, for `body_limit_problem_middleware` to answer.
+pub(crate) struct RequestBody(pub(crate) Bytes);
+
+impl<S: Send + Sync> FromRequest<S> for RequestBody {
+    type Rejection = Response;
+
+    async fn from_request(req: Request, state: &S) -> Result<Self, Response> {
+        match Bytes::from_request(req, state).await {
+            Ok(body) => Ok(RequestBody(body)),
+            Err(rejection) if rejection.status() == StatusCode::PAYLOAD_TOO_LARGE => Err(rejection.into_response()),
+            Err(_) => Err(unreadable_body_problem()),
+        }
+    }
+}
+
+/// The answer to a request body that breaks off or is badly framed.
+pub(crate) fn unreadable_body_problem() -> Response {
+    problem(StatusCode::BAD_REQUEST, "invalid-input", "the request body could not be read".into(), "")
+}
+
+/// Whether `axum::body::to_bytes` failed because the body is over its limit, and not because the read failed.
+pub(crate) fn over_body_limit(e: &axum::Error) -> bool {
+    std::error::Error::source(e).is_some_and(|s| s.is::<http_body_util::LengthLimitError>())
 }
 
 pub(crate) fn options_response(methods: &[&str]) -> Response {
@@ -741,14 +767,26 @@ pub(crate) fn harden_verb_output_headers(headers: &mut axum::http::HeaderMap, co
     use axum::http::HeaderValue;
     headers.insert("x-content-type-options", HeaderValue::from_static("nosniff"));
     headers.insert("content-security-policy", HeaderValue::from_static(STRICT_CSP));
-    let base = media_base(content_type);
-    if !is_single_media_type(content_type)
-        || !content_type.is_ascii()
-        || HeaderValue::from_str(content_type).is_err()
-        || (base != "text/html" && is_script_capable_media_type(&base))
-    {
+    if forces_attachment(content_type) {
         headers.insert(axum::http::header::CONTENT_DISPOSITION, HeaderValue::from_static("attachment"));
     }
+}
+
+fn forces_attachment(content_type: &str) -> bool {
+    let base = media_base(content_type);
+    !is_single_media_type(content_type)
+        || !content_type.is_ascii()
+        || axum::http::HeaderValue::from_str(content_type).is_err()
+        || (base != "text/html" && is_script_capable_media_type(&base))
+}
+
+/// The `Content-Disposition` that goes out for a verb's `asked` with a body of `content_type`: a forced attachment
+/// keeps the file name. The sender and the site checks both ask this (ADR-0221 D5).
+pub(crate) fn sent_disposition(content_type: &str, asked: &str) -> String {
+    if !forces_attachment(content_type) {
+        return asked.to_string();
+    }
+    format!("attachment{}", asked.find(';').map_or("", |i| &asked[i..]))
 }
 
 /// Is `ct` exactly one RFC 9110 `type "/" subtype` media type (each half a non-empty run of
