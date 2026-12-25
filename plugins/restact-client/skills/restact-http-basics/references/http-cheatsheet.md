@@ -71,7 +71,7 @@ A verb deployed with `http=true` answers with a status, header fields and conten
   credential on every `POST /mcp`: a bad or expired one is an HTTP `401`, not a tool result. Send
   `Mcp-Session-Id` and `MCP-Protocol-Version` at most once each: a repeat is a `400`. An argument a built-in tool's
   schema does not list is refused and nothing runs: a `400` `invalid-input` tool error at `/mcp`, JSON-RPC `-32602` from the
-  bridge. `idempotency_key` is an argument of the bridge's `call_action` only. A tool that takes no arguments ignores
+  bridge. `idempotency_key` is an argument of the bridge's `call_action`, `put_object` and `delete_object` only. A tool that takes no arguments ignores
   `random_string`.
 - **Signed webhooks** (feature `webhook-verification`). A verb deployed with `verify` takes only deliveries the host verified: bad signature `403 signature-invalid`; the same delivery again `200` with `Restact-Webhook-Replay: 1`; a duplicate while the first runs `409` `request-in-flight` (`Retry-After: 1`); an unconfirmable key, binding or owner read `503` + `Retry-After: 1`; a full replay guard `503` with no `Retry-After` (the detail names the variable to raise); a spent webhook account `429`. See `restact-publish-verbs/references/verifiers.md`.
 - **Discovery/OpenAPI.** The descriptor has `httpVerb` (`requestHeaders`, `requestQuery`, `produces`, `redirects`); `/openapi.json`
