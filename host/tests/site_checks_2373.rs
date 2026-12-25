@@ -58,6 +58,10 @@ enum Cell {
     JudgedObject {
         store: Backing,
     },
+    /// The values of a listed object are judged, over each store.
+    JudgedListing {
+        store: Backing,
+    },
 }
 
 #[derive(Clone, Copy)]
@@ -68,7 +72,7 @@ enum Backing {
 }
 
 /// Each cell's name, the list its host registers, and what it asserts.
-const CELLS: [(&str, &str, Cell); 21] = [
+const CELLS: [(&str, &str, Cell); 24] = [
     ("the_server_hands_its_checks_to_the_engine", "refusing", Cell::Judged),
     ("a_valid_registration_boots", "valid", Cell::Boots { env: &[] }),
     ("events_off_needs_no_events_skip", "no_events_skip", Cell::Boots { env: EVENTS_OFF }),
@@ -82,7 +86,7 @@ const CELLS: [(&str, &str, Cell); 21] = [
     ),
     ("a_bad_revision_refuses_boot", "revision", Cell::Refuses { isolated: false, says: &["zq-entry"] }),
     ("a_second_preparation_refuses_boot", "twice", Cell::Refuses { isolated: false, says: &["zq-entry"] }),
-    ("a_preparation_on_get_refuses_boot", "on_get", Cell::Refuses { isolated: false, says: &["zq-entry:get"] }),
+    ("a_preparation_on_get_boots", "on_get", Cell::Boots { env: &[] }),
     ("too_many_registrations_refuse_boot", "too_many", Cell::Refuses { isolated: false, says: &["256"] }),
     (
         "an_unskipped_events_kind_refuses_boot",
@@ -114,6 +118,9 @@ const CELLS: [(&str, &str, Cell); 21] = [
     ("a_stored_read_is_judged_in_memory", "objects", Cell::JudgedObject { store: Backing::Memory }),
     ("a_stored_read_is_judged_on_the_file_store", "objects", Cell::JudgedObject { store: Backing::File }),
     ("a_stored_read_is_judged_on_postgresql", "objects", Cell::JudgedObject { store: Backing::Postgres }),
+    ("a_listing_is_judged_in_memory", "listings", Cell::JudgedListing { store: Backing::Memory }),
+    ("a_listing_is_judged_on_the_file_store", "listings", Cell::JudgedListing { store: Backing::File }),
+    ("a_listing_is_judged_on_postgresql", "listings", Cell::JudgedListing { store: Backing::Postgres }),
 ];
 
 fn accept(_: &SiteResult<'_>) -> bool {
@@ -148,6 +155,11 @@ fn register(b: HostBuilder, case: &str) -> HostBuilder {
             Scope::under("zq-obj"),
             "v1",
             Hook::new(reject).skip([Skip::Listings, Skip::Responses, Skip::Actions, Skip::Events]),
+        ),
+        "listings" => b.register_site_check(
+            Scope::under("zq-obj"),
+            "v1",
+            Hook::new(reject).skip([Skip::Objects, Skip::Responses, Skip::Actions, Skip::Events]),
         ),
         "valid_check" => check(b, Scope::route("zq-entry:pick"), "v1", None),
         "valid_prepare" => b.register_site_prepare("zq-entry:pick", "v1", refuse),
@@ -230,8 +242,8 @@ fn put(port: u16, path: &str) -> u16 {
     raw.split_whitespace().nth(1).and_then(|c| c.parse().ok()).unwrap_or(0)
 }
 
-/// An unchecked host gives the object; the checked one refuses the same read.
-fn judged_object(dir: &Path, case: &str, store: Backing) {
+/// Run `cell` with the environment that selects `store`, or say why it cannot.
+fn on_store(store: Backing, cell: impl FnOnce(&[(&str, &str)])) {
     let url = std::env::var("RESTACT_DATABASE_URL").unwrap_or_default();
     if matches!(store, Backing::Postgres) && (!cfg!(feature = "postgres") || url.is_empty()) {
         assert!(std::env::var_os("RESTACT_TEST_REQUIRE_PG").is_none(), "needs --features postgres and a database");
@@ -249,6 +261,11 @@ fn judged_object(dir: &Path, case: &str, store: Backing) {
             ("RESTACT_IDENTITY_DISCLOSE_REAL", "1"),
         ],
     };
+    cell(env);
+}
+
+/// An unchecked host gives the object; the checked one refuses the same read.
+fn judged_object(dir: &Path, case: &str, env: &[(&str, &str)]) {
     for (case, want) in [("none", 200), (case, 422)] {
         let dir = dir.join(case);
         std::fs::create_dir(&dir).unwrap();
@@ -264,6 +281,31 @@ fn judged_object(dir: &Path, case: &str, store: Backing) {
             let v: serde_json::Value = serde_json::from_str(&body).expect("a problem body");
             assert_eq!(v["restact_code"], "result-refused", "{body}");
         }
+    }
+}
+
+/// An unchecked host lists the object's values; the checked one names the object without them and matches no
+/// filter on them.
+fn judged_listing(dir: &Path, case: &str, env: &[(&str, &str)]) {
+    for (case, shown) in [("none", true), (case, false)] {
+        let dir = dir.join(case);
+        std::fs::create_dir(&dir).unwrap();
+        let (_host, port) = serving(&dir, case, false, env);
+        // A database outlives the run.
+        let prefix = format!("zq-obj/{case}-{}-listed/", std::process::id());
+        let status = put(port, &format!("/act/{prefix}a"));
+        assert!(status == 201 || status == 204, "{case}: PUT answered {status}");
+        let listed = |query: &str| {
+            let (status, body) = get(port, &format!("/act?prefix={prefix}&{query}"));
+            assert_eq!(status, 200, "{case} {query}: {body}");
+            let v: serde_json::Value = serde_json::from_str(&body).expect("a listing");
+            v["objects"].as_array().expect("objects").clone()
+        };
+        let masked = listed("readMask=name");
+        assert_eq!(masked.len(), 1, "{case}: {masked:?}");
+        let want = if shown { serde_json::json!({"name": "kumquat"}) } else { serde_json::json!({}) };
+        assert_eq!(masked[0]["values"], want, "{case}");
+        assert_eq!(listed("filter=name%3Dkumquat").len(), usize::from(shown), "{case}");
     }
 }
 
@@ -373,7 +415,8 @@ fn probe(case: &str, cell: &Cell) {
                 }
             }
         }
-        Cell::JudgedObject { store } => judged_object(dir, case, *store),
+        Cell::JudgedObject { store } => on_store(*store, |env| judged_object(dir, case, env)),
+        Cell::JudgedListing { store } => on_store(*store, |env| judged_listing(dir, case, env)),
         Cell::Call { isolated, worker_registers } => {
             if *worker_registers {
                 std::fs::write(dir.join(IN_WORKER), b"").unwrap();

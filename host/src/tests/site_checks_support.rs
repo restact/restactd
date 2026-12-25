@@ -26,6 +26,8 @@ use crate::{HostBuilder, InvocationError, Principal};
 pub(super) const UNSERVED: [Skip; 5] = [Skip::Objects, Skip::Listings, Skip::Responses, Skip::Actions, Skip::Events];
 /// For a check that is to judge stored objects: every other kind no hook can see yet.
 pub(super) const JUDGES_OBJECTS: [Skip; 4] = [Skip::Listings, Skip::Responses, Skip::Actions, Skip::Events];
+/// For a check that is to judge stored objects, listed ones included.
+pub(super) const JUDGES_STORED: [Skip; 3] = [Skip::Responses, Skip::Actions, Skip::Events];
 pub(super) const REFUSED: &str = "the site's rules refused this result";
 pub(super) const CHECK_FAILED: &str = "the server could not check this result";
 pub(super) const TIMED_OUT: &str = "wall-clock deadline exceeded";
@@ -111,6 +113,18 @@ impl Log {
         let log = self.clone();
         Hook::new(move |r: &SiteResult<'_>| accept(&log.record(r))).skip(JUDGES_OBJECTS)
     }
+}
+
+/// [`check_objects`] that also judges the rows of a listing.
+pub(super) fn check_stored(
+    b: HostBuilder,
+    scope: Scope,
+    log: &Log,
+    accept: impl Fn(&Seen) -> bool + Send + Sync + 'static,
+) -> HostBuilder {
+    let log = log.clone();
+    let hook = Hook::new(move |r: &SiteResult<'_>| accept(&log.record(r))).skip(JUDGES_STORED);
+    b.register_site_check(scope, REV, hook)
 }
 
 pub(super) fn check_objects(

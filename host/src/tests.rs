@@ -409,6 +409,8 @@ pub(crate) mod site_checks_error_tests;
 pub(crate) mod site_checks_guard_tests;
 #[cfg(test)]
 pub(crate) mod site_checks_http_tests;
+/// Site checks on the values a listing returns or filters on, and preparations on `:get` (ADR-0221).
+pub(crate) mod site_checks_listing_tests;
 /// Site checks on plain reads of stored objects.
 #[cfg(test)]
 pub(crate) mod site_checks_object_tests;
