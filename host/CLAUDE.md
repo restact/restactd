@@ -113,7 +113,7 @@ A commit makes cargo rebuild the restactd package, because `build.rs` embeds the
   `wasm_exec/{lifecycle,deploy,manage,data,native}.rs` with the `Executor` trait impl in
   `wasm_exec/executor_impl.rs`, and the pure helpers in `wasm_exec/{types,frame,props}.rs`. The values an object inherits
   come from one pass over its ancestors, `wasm_exec/data/inherit_pass.rs`. The locks a write takes in two passes, on its governing anchor and, for a creation, on its missing parents (folded past 4 segments), are
-  `wasm_exec/governor_hold.rs` (ADR-0209). The rules of a write that creates an object, in their one order, are `wasm_exec/creation.rs`. The compiled-unit count and
+  `wasm_exec/governor_hold.rs` (ADR-0209). The rules of a write that creates an object, in their one order, are `wasm_exec/creation.rs`. A locked write body can mark its refusal (`MetHidden`), which `with_hidden_answer` then makes once the locks are released. The compiled-unit count and
   instance cap are `wasm_exec/component_count.rs`, which also builds into the wasm-runner (`std` + `wasmparser` only).
   **Native (host-implemented) verbs (ADR-0052)** are a `DeployedVerb` kind that `invoke_core`
   dispatches to a host fn (`invoke_native`) via `wasm_exec/native.rs`'s `NativeCtx` — the trusted

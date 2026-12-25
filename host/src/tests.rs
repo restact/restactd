@@ -389,6 +389,7 @@ pub(crate) mod path_cap_tests;
 /// restactd#2334: creating an object deeper than 32 segments is refused, on every channel.
 #[cfg(test)]
 pub(crate) mod path_depth_tests;
+mod refused_write_lock_tests;
 #[cfg(test)]
 pub(crate) mod route_query_prefix_tests;
 // restact#1017: a data-plane PUT that creates answers 201, a replace 204.
