@@ -334,7 +334,7 @@ fn club_evening(call: &mut PrepareCall<'_>) -> Result<Option<Preparation>, ReadR
 }
 
 fn main() -> std::process::ExitCode {
-    let skipped = [Skip::Actions, Skip::Responses, Skip::Events];
+    let skipped = [Skip::Actions, Skip::Events];
     let builder = HostBuilder::new()
         .register_site_check(Scope::under("club"), "banned-words-v1", Hook::new(no_banned_words).skip(skipped))
         .register_site_prepare("club/rules:plan", "club-evening-v1", club_evening);
@@ -345,18 +345,24 @@ fn main() -> std::process::ExitCode {
 }
 ```
 
-The check reads every function result, error, plainly read object and listed value under `club`. The preparation reads the club's games with
+The check reads every function result, HTTP verb answer, error, plainly read object and listed value under `club`. The preparation reads the club's games with
 the caller's own permissions, gives them to `club/rules:plan` as its input and accepts only an answer that picks from them. What a caller sends as input is
 ignored, so tell the people who call the function.
 
 ### What is checked, and what you must skip
 
-A check sees four kinds of result: the answers of functions, the errors a verb raises or passes on, stored objects, and the
-values a listing shows. A
+A check sees five kinds of result: the answers of functions, the answers of HTTP verbs (deployed with `http=true`, functions and
+actions alike), the errors a verb raises or passes on, stored objects, and the values a listing shows. A
 write refused by a declared property's `acl` or `final` ends the call, so the check sees that error even when the verb caught
 it. Answers and errors are checked for a direct call, a composed call, an MCP tool call and an asynchronous operation. A stored
 object, JSON or binary, is checked on a plain read (`GET`, `HEAD` or the MCP `get_object` tool) under the route `<path>:get`.
 A refused read is never answered `304` or `412`.
+
+An HTTP verb's answer is checked whatever its status, before anything the verb wrote is saved. When the check refuses it, nothing is
+written, no event goes out, none of the verb's header fields are sent, and an `Idempotency-Key` or a webhook delivery can
+be sent again. An accepted status of 400 or more is sent, and the verb's writes are dropped as they are without a check. When a
+verb composes an HTTP verb that answers 400 or more, that answer is checked once as a response. The calling verb then gets an error, which is
+checked at its own address if it passes the error on.
 
 `GET /act` with a `filter` or a `readMask`, and the MCP `list_objects` tool with either, judge each covered object's members,
 as a plain read would send them, under the route `<path>:get`. An object that is refused, that a check fails on, or that is
@@ -368,13 +374,13 @@ reach:
 
 | Scope | Name in `Hook::skip` |
 |---|---|
-| Any | `Skip::Actions`, and `Skip::Responses` when HTTP verbs are on |
+| Any | `Skip::Actions` |
 | `Scope::under`, when eventing is on | also `Skip::Events` |
 
 A skipped kind is unchecked. Anyone who can deploy at, below or above the scope chooses the kind of verb, since a definition
-above also answers at the addresses below it. They can deploy an action or an HTTP verb and return anything. A skip stays in
+above also answers at the addresses below it. They can deploy an action and return anything. A skip stays in
 force when a later version can check that kind, so go through your skips after each upgrade. Events are not checked, so they
-can carry an object that a plain read would refuse. `Skip::Errors`, `Skip::Objects` and `Skip::Listings` also leave errors,
+can carry an object that a plain read would refuse. `Skip::Responses`, `Skip::Errors`, `Skip::Objects` and `Skip::Listings` also leave HTTP answers, errors,
 stored objects and listed values out, if you choose to. Metadata, discovery, verb source and your own custom routes are outside site checks. The
 same code called at an address outside the scope is not checked, and a verb outside the scope can read an object under it and
 return the content. Use `Scope::under("/")` for a rule that must hold everywhere.
@@ -403,7 +409,13 @@ The part of the address below the scope is the caller's to choose, and a functio
 text: the decoded strings and member names of JSON, or any other text as written. HTML and XML character references are not
 decoded. `strings()` is `None` for a body that is not UTF-8 or declares another charset, so decide what to do
 with such a result. An error also has `code()` and `message()`. `caller()` is the caller who started the request, with the real
-subject and claims; for a schedule, a subscription or a lifecycle hook it is the registrant.
+subject and claims; for a schedule, a subscription or a lifecycle hook it is the registrant. For a verified webhook delivery it is
+the principal whose credential came with the request, although the verb itself runs as anonymous and a preparation sees the anonymous caller.
+
+An HTTP verb's answer also has `status()` and `headers()`: the fields the verb set, names in lower case, in the order set, with the
+values that are sent. `Content-Type` is only in `media_type()`. Fields the host adds by itself are not listed. `strings()` holds
+the body's text, then each header value, then the decoded name of an encoded `filename*`. An answer without a body has no
+`value()`, and its `strings()` are the header values alone.
 
 - The declared type decides what is JSON. A JavaScript or Python verb that declares no `produces` is `application/json`, so one
   that returns plain text is refused `422` at a covered address until it declares `text/plain`. A component that declares none
@@ -411,7 +423,7 @@ subject and claims; for a schedule, a subscription or a lifecycle hook it is the
   client gets the same text as written. An escaped word can pass a search, so refuse that media type if you search for words.
 - JSON is parsed strictly, with at most 64 nesting levels, 1,048,576 values and 65,536 non-empty objects, and no repeated member
   name. An answer or stored object that does not parse, an empty one included, is refused without running a check, and so is a
-  stored object nested past 64 levels. The 12 MiB cap applies to a function's answer, not to a stored object.
+  stored object nested past 64 levels. The 12 MiB cap applies to the answer of a function or an HTTP verb, not to a stored object.
 - `strings()` of JSON lists strings and member names, members in name order, not in the order written.
 - A check sees the parameters of `produces` in `media_type()`, and callers see them in `Content-Type`.
 
@@ -449,7 +461,10 @@ call this server. Its time is charged to no quota, and it holds the call's or th
 `HostBuilder::site_check_time_ms` gives checks that need more time an extra 0 (the default) to 30,000 ms; a larger value
 stops the host at startup. A stored read then has 2,000 ms plus the extra, and so does a listing page, once for the page.
 The checks of a call may run that long past the verb's wall limit, but never past the wall of a verb that called it or the
-end of the request. The verb's own code and a preparation get no more time. A call waiting on a check keeps its wasm
+end of the request. The verb's own code and a preparation get no more time. What an HTTP
+verb wrote is saved after its answer is accepted, and that save may use the extra time too. A
+[lifecycle hook](guides/lifecycle-hooks.md) that it fires gets none of it: when the wall limit of the outermost verb of the
+call has passed, the hook does not run, and the host logs `[hook <object>:<hook>] not fired` with the reason. A call waiting on a check keeps its wasm
 permit and its slot that much longer. A listing also holds its blocking-read permit while its checks run.
 
 A hook returns `bool`, or `Result<bool, E>` when it can fail; a preparation returns `Option<Preparation>`, or a `Result` of one.
@@ -462,7 +477,7 @@ that a preparation cannot cover, is not logged.
 | Response | When |
 |---|---|
 | `422` `result-refused` | A check or predicate refused, the answer was malformed or over `max_bytes`, or the call was refused before it ran |
-| `500` `internal` | A hook failed, or a covered function's answer is over 12 MiB |
+| `500` `internal` | A hook failed, or the answer of a covered function or HTTP verb is over 12 MiB |
 | `503` `unavailable` | The store failed during the preparation's read |
 | `504` `timeout` | The call's or the read's time passed, also after an accept |
 | `413` `payload-too-large` | The prepared input is over the request body limit |
@@ -488,8 +503,7 @@ On a route with a preparation, an error keeps its code only if it is `invalid-in
 | Error text on a prepared route | Every message replaced | A few fixed host texts kept |
 | Leading slash in the read's path | `422` | Stripped |
 | Malformed read arguments | `422` | `500` |
-| Actions and HTTP answers | Not checked yet | Checked |
-| A preparation on `:get` | Refused at startup | Allowed |
+| Plain actions | Not checked yet | Checked |
 | Revision | Required | None |
 
 ## The enablers

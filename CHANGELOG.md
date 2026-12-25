@@ -88,7 +88,7 @@ Other new limits and refusals are marked **Breaking** below.
 ### Added
 
 - Site checks: an application that embeds restactd can register rules on `HostBuilder` (`register_site_check`,
-  `register_site_prepare`) that judge function results, raised errors, plainly read stored
+  `register_site_prepare`) that judge function results, answers of HTTP verbs, raised errors, plainly read stored
   objects and listed values at an address, whoever wrote the code there. A refusal is
   `422` `result-refused`. A listing page has 2,000 ms of check time and then ends early with a
   `nextPageToken`. `HostBuilder::site_check_time_ms` gives checks up to 30,000 ms more; a call or read waiting on
