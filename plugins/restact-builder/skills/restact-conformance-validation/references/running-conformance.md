@@ -57,7 +57,7 @@ RESTACT_BASE_URL=https://staging.example.com scripts/run-conformance.sh
 | `RESTACT_CONFORMANCE_NORMALIZED_PATHS` | *(unset)* | Set to `1` for a server whose platform normalizes dot segments first: `CORE/ADDR-03`/`-04` probe the deployed `conf:wc` (SKIP without it) and accept a dotted path that answers as the clean path does, or `400 invalid-input`; `CORE/ADDR-05` (a remaining dot name, literal or percent-encoded) still needs `400 invalid-input`. |
 | `RESTACT_FIX_NET` | *(unset)* | Path to the capability-denial (`net`) fixture component. |
 | `RESTACT_FIX_HTTP` | *(unset)* | Path to the HTTP-verb probe component (`http_probe.wasm`); the `HTTPV-*` checks need it. `RESTACT_FIX_HTTP_QUERY` (`http_probe_query.wasm`) is the query probe the `OPT/HTTPV-QUERY-READ`, `-STAR` and `-FRAMES` checks need; they skip without it. |
-| `RESTACT_FIX_OBJPROBE` | *(unset)* | Path to the write-scope probe (`obj_probe_wscope_sdk.wasm`, base object ops only); every `OPT/WSCOPE-*` check that drives a Wasm verb needs it, except `OPT/WSCOPE-PUBLISH` and the two set-bytes checks. |
+| `RESTACT_FIX_OBJPROBE` | *(unset)* | Path to the write-scope probe (`obj_probe_wscope_sdk.wasm`, base object ops only); every `OPT/WSCOPE-*` check that drives a Wasm verb needs it, except `OPT/WSCOPE-PUBLISH` and the two set-bytes checks. Also the component leg of `OBJ/READ-TIER-WRITE-REFUSED` (server with `object-data-read`, no `object-data-access`; needs `caller-identity` and `application/wasm` uploads): `403` `disallowed-import` naming `set` and `set-at`. |
 | `RESTACT_FIX_OBJPROBE_EVENT` | *(unset)* | Path to the probe that imports `event` (`obj_probe_sdk.wasm`); only `OPT/WSCOPE-PUBLISH` reads it, and SKIPs naming the variable without it. |
 | `RESTACT_FIX_BYTES` | *(unset)* | Path to the binary-value writer (`bytes_sdk.wasm`); the `OPT/WSCOPE-*` checks that write bytes need it. |
 
@@ -71,9 +71,16 @@ The delegated-schedule checks (`AUTHZ/DELEG-REGISTRATION`, `AUTHZ/DELEG-ELEVATED
 - **Runner deploys fixtures (default).** The suite deploys the `conf:*` verbs it needs via the
   management plane, using `RESTACT_CONFORMANCE_TOKEN` (or anonymously on an open host). The runner's
   principal must be allowed to deploy.
+- **Repeat runs.** A server can be tested again without a reset. A run leaves objects and verbs behind (a
+  check that needs a new one puts an id for the run in its name) and deletes, as far as the server allows,
+  the subscriptions its subscription checks create and the grants of `AUTHZ/DELEG-GRANT-NOT-YOURS` and
+  `-PREFIXES-REFUSED`. A deploy that replaces a verb may answer `200` or `201`; one to a new route answers
+  `201`.
 - **Strict binding.** Against a server reporting `objectBinding` `strict`, the runner
   creates the object a verb's route hangs from (create-only, as the deploying principal) before each deploy;
-  the checks that assert the binding refusals are exempt and a few non-owner-deploy checks SKIP.
+  the checks that assert the binding refusals are exempt. `AUTHZ/REDEPLOY-GRANTEE`, `-MANAGE-403` and
+  `OPT/VERB-OWNED-04` run with bob's write made as a rollback: they need the alice and bob bearers,
+  `code-management` and `object-policy`, and the first and last also `verb-history`.
 - **Pre-deployed fixtures.** Deploy the `conf:*` verbs yourself and set
   `RESTACT_CONFORMANCE_NO_SETUP=1`. The suite then only invokes them.
 
