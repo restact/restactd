@@ -3361,15 +3361,11 @@ fn checks(r: &mut Runner, disc: &Resp) {
             status(&got, 400)?;
             contains(&got.body, "invalid-input")?;
         }
-        // One leading '/' is not part of the prefix (core "API root"): the same listing, and '/' alone is the
-        // empty prefix.
+        // One leading '/' is not part of the prefix (core "API root"): the same listing.
         let objects = |uri: &str| listed_entries(c, uri, &[]).map(serde_json::Value::from);
         let (plain, slashed) = (objects("/act?prefix=confpfx/a/")?, objects("/act?prefix=/confpfx/a/")?);
         if plain != slashed || slashed.to_string().contains("\"/confpfx") {
             return Err(format!("prefix=/confpfx/a/ must list what prefix=confpfx/a/ lists: {slashed}"));
-        }
-        if objects("/act?prefix=/")? != objects("/act?prefix=")? {
-            return Err("prefix=/ must be the empty prefix".into());
         }
         // Token sub-checks only when the host paginated. Its pages may come in any order, short or empty.
         let (mut first, mut token) = (BTreeSet::<String>::new(), None);
@@ -3401,6 +3397,17 @@ fn checks(r: &mut Runner, disc: &Resp) {
             let none = c.send("GET", &format!("/act?pageSize=1&pageToken={tok}"), &[], None)?;
             status(&none, 400)?;
             contains(&none.body, "invalid-input")?;
+        } else if !first.iter().eq(["confpfx/a/1", "confpfx/a/2"]) {
+            return Err(format!("a page that leaves out objects must carry a `nextPageToken`: {first:?}"));
+        }
+        // '/' alone is the empty prefix. Other clients may write meanwhile, so only this check's objects count.
+        for all in ["/act?prefix=/", "/act?prefix="] {
+            let listed = listed_paths(c, all)?;
+            for p in ["confpfx/a/1", "confpfx/a/2", "confpfx/ab/1", "confpfx/b/1"] {
+                if !listed.iter().any(|l| l == p) {
+                    return Err(format!("GET {all} is the empty prefix and must list {p}"));
+                }
+            }
         }
         Ok(())
     });

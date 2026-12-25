@@ -59,7 +59,7 @@ enum Fault {
     EmptyForever,
     /// 600 empty pages before the first object, and 600 more before the second.
     LongEmptyRuns,
-    /// One entry a page, tokens bound to their prefix, as the next four.
+    /// One entry a page, tokens bound to their prefix, as every `Bound…` case.
     Bound,
     /// An empty page comes first.
     BoundEmptyFirst,
@@ -68,12 +68,28 @@ enum Fault {
     BoundUneven,
     /// A prefix with a leading '/' lists one object more, on its last page.
     BoundSlashedExtra,
+    /// Another client stores an object after `prefix=/` was read and before `prefix=` is.
+    BoundOtherWriter,
+    /// The empty prefix lists nothing.
+    BoundEmptyRoot,
+    /// A `pageSize` cuts the listing after one entry and no token says so.
+    BoundCut,
 }
 
 impl Fault {
     fn bound(self) -> bool {
-        use Fault::{Bound, BoundDescending, BoundEmptyFirst, BoundSlashedExtra, BoundUneven};
-        matches!(self, Bound | BoundEmptyFirst | BoundDescending | BoundUneven | BoundSlashedExtra)
+        use Fault::*;
+        matches!(
+            self,
+            Bound
+                | BoundEmptyFirst
+                | BoundDescending
+                | BoundUneven
+                | BoundSlashedExtra
+                | BoundOtherWriter
+                | BoundEmptyRoot
+                | BoundCut
+        )
     }
 }
 
@@ -185,6 +201,12 @@ impl State {
         if fault == Fault::BoundSlashedExtra && slashed && !prefix.is_empty() {
             entries.push(json!({"path": format!("{prefix}3"), "properties": 1}));
         }
+        if fault == Fault::BoundOtherWriter && prefix.is_empty() && !slashed {
+            entries.push(json!({"path": "zzz/other", "properties": 1}));
+        }
+        if fault == Fault::BoundEmptyRoot && prefix.is_empty() {
+            entries.clear();
+        }
         let endless = fault == Fault::Endless || (fault == Fault::EndlessForBob && who == "bob");
         let one = |at: usize| entries.iter().skip(at).take(1).cloned().collect::<Vec<_>>();
         let number = |t: &str| -> Option<usize> { t.strip_prefix('p').unwrap_or(t).split('~').next()?.parse().ok() };
@@ -221,6 +243,7 @@ impl State {
             }
             Fault::BoundEmptyFirst if token.is_none() => (Vec::new(), Some(json!(format!("b0:{prefix}")))),
             Fault::BoundUneven if slashed && token.is_none() => (entries, None),
+            Fault::BoundCut if req.query("pageSize").is_some() => (one(0), None),
             f if f.bound() => (one(at), more.then(|| json!(format!("b{}:{prefix}", at + 1)))),
             Fault::Cycle => {
                 let at = usize::from(token.as_deref() == Some("c1"));
@@ -491,6 +514,33 @@ fn an_object_more_under_the_slashed_prefix_on_a_later_page_fails() {
     assert_eq!(rep.tag(ID), "FAIL", "{}", rep.dump());
     assert!(rep.detail(ID).contains("/confpfx/a/"), "{}", rep.dump());
     assert!(was_served(&state, "alice", "confpfx/a/3"), "the extra object was never served");
+}
+
+#[test]
+fn an_object_another_client_stores_between_two_listings_passes() {
+    const ID: &str = "OPT/OBJLIST-PREFIX-01";
+    let (srv, state) = server(Fault::BoundOtherWriter);
+    let rep = run(&srv, ID);
+    assert_eq!(rep.tag(ID), "PASS", "{}", rep.dump());
+    assert!(was_served(&state, "alice", "zzz/other"), "the other client's object was never served");
+}
+
+#[test]
+fn an_empty_prefix_that_lists_nothing_fails() {
+    const ID: &str = "OPT/OBJLIST-PREFIX-01";
+    let (srv, _) = server(Fault::BoundEmptyRoot);
+    let rep = run(&srv, ID);
+    assert_eq!(rep.tag(ID), "FAIL", "{}", rep.dump());
+    assert!(rep.detail(ID).contains("empty prefix"), "{}", rep.dump());
+}
+
+#[test]
+fn a_page_cut_short_without_a_token_fails() {
+    const ID: &str = "OPT/OBJLIST-PREFIX-01";
+    let (srv, _) = server(Fault::BoundCut);
+    let rep = run(&srv, ID);
+    assert_eq!(rep.tag(ID), "FAIL", "{}", rep.dump());
+    assert!(rep.detail(ID).contains("nextPageToken"), "{}", rep.dump());
 }
 
 #[test]
