@@ -888,8 +888,11 @@ impl WasmtimeExecutor {
         apply_stamp(&mut rec, prior_rec.as_ref(), writer.as_deref(), &stamp_ctx);
         if let Some(wasm) = wasm {
             self.store.put_blob(&sha256, wasm).map_err(|e| DeployError::store(&e))?;
-            // `put_blob` writes once, so the record's own code uploaded again must replace damaged bytes.
-            if prior_rec.as_ref().is_some_and(|p| p.source_sha256.is_none() && p.sha256 == sha256) {
+            // `put_blob` writes once, so the record's own code uploaded again must replace damaged bytes. A
+            // write that authors no code passes the stored bytes back and has nothing to repair.
+            if !matches!(stamp_ctx.authored, crate::store::Authored::Nothing)
+                && prior_rec.as_ref().is_some_and(|p| p.source_sha256.is_none() && p.sha256 == sha256)
+            {
                 self.store.repair_code_blob(&sha256, wasm).map_err(|e| DeployError::store(&e))?;
             }
         }
@@ -1233,7 +1236,9 @@ impl WasmtimeExecutor {
             .unwrap_or_default()
             .union(declared_caps(&runtime.imports));
         // `put_blob` writes once, so the record's own source uploaded again must replace damaged bytes.
-        if prior_rec.as_ref().is_some_and(|p| p.source_sha256.as_deref() == Some(source_sha.as_str())) {
+        if !matches!(stamp_ctx.authored, crate::store::Authored::Nothing)
+            && prior_rec.as_ref().is_some_and(|p| p.source_sha256.as_deref() == Some(source_sha.as_str()))
+        {
             self.store.repair_code_blob(&source_sha, source).map_err(|e| DeployError::store(&e))?;
         }
         let prior_props: Vec<PropertyDefRecord> = prior_rec

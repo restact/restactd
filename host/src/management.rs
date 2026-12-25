@@ -998,9 +998,9 @@ fn with_verb_key<R>(route: &str, f: impl FnOnce() -> R) -> R {
 /// [`with_verb_key`]; inside, on a multi-node coordinator, it re-reads the route from the shared
 /// store (`refresh`'s executor, `refresh_held_repairing` under its predicate, no reconcile mutex,
 /// restact#1177) so `f` decides on the latest commit (restact#204). `held` are extra keys the caller needs
-/// locked in the same call
-/// (the coupled anchor, and `props:<segment count>` for a `PUT :props`, on every backend; never nested). Anything that may wait on the reconcile mutex (the
-/// definition refresh) must run BEFORE this call. Any failure to lock or re-read is
+/// locked in the same call (the coupled anchor, and `props:<segment count>` for a `PUT :props`, on every
+/// backend; never nested). Anything that may wait on the reconcile mutex (the definition refresh) must run
+/// BEFORE this call. Any failure to lock or re-read is
 /// a 503, nothing written: `InvokeError::Busy` when a retry can clear it, else `InvokeError::Unavailable`.
 /// Mem/Fs with no `held` key: no extra lock, no extra read, exactly the per-process section.
 pub(crate) fn verb_section<R>(
