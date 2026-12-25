@@ -37,7 +37,7 @@ authorization: no right → `401`/`403`, never `412`.
 
 A store or lock fault on a `:verb` request or a deploy is `503` `unavailable` with `Retry-After: 1`, reads of
 `…/code` and `…/history` included; a write refused because a store file is damaged has no `Retry-After` (an
-operator restores it), except that one refused because a `readers:` rule could not be checked carries it. Missing or damaged code is not a store fault: a component's read is `404`, a rollback to it or
+operator restores it), except that one refused because a `readers:` rule could not be checked carries it. Missing or damaged code is not a store fault: a read is `404` ("no code stored" for a component, "no source stored" for a source verb), a rollback to it or
 a component's policy write `409`, and a component's props write or a source verb's policy write a `503` with no `Retry-After`
 (redeploy it, with the same code or new code; only the owner can when a PostgreSQL node cannot load the verb).
 

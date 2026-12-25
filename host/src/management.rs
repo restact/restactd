@@ -1156,14 +1156,28 @@ fn props_json(props: &[store::PropertyDefRecord]) -> serde_json::Value {
     serde_json::json!({ "dataProperties": props })
 }
 
-/// The code validator `GET …/code` returns by default (source hash for a
-/// source-language verb, else the component's).
+/// Whether `route` resolves to a source-language verb.
+fn is_script_verb(state: &Arc<AppState>, route: &str) -> bool {
+    state.exec.verb_info(route).is_some_and(|i| i.source_media_type != "application/wasm")
+}
+
+/// What `GET …/code` returns by default: bytes, hash and media type of the source for a source-language verb, else
+/// of the component. A lost source is `None`: the runner that would run it is not the verb's code.
+fn default_code(state: &Arc<AppState>, route: &str) -> std::io::Result<Option<(Vec<u8>, String, String)>> {
+    if is_script_verb(state, route) {
+        return state.exec.try_verb_source(route);
+    }
+    component_code(state, route)
+}
+
+/// The component `route` runs, the shared runner for a source-language verb.
+fn component_code(state: &Arc<AppState>, route: &str) -> std::io::Result<Option<(Vec<u8>, String, String)>> {
+    Ok(state.exec.try_verb_code(route)?.map(|(b, sha)| (b, sha, "application/wasm".to_string())))
+}
+
+/// The code validator `GET …/code` returns by default.
 fn current_code_etag(state: &Arc<AppState>, route: &str) -> std::io::Result<Option<String>> {
-    let sha = match state.exec.try_verb_source(route)? {
-        Some((_, sha, _)) => Some(sha),
-        None => state.exec.try_verb_code(route)?.map(|(_, sha)| sha),
-    };
-    Ok(sha.map(|sha| format!("\"{sha}\"")))
+    Ok(default_code(state, route)?.map(|(_, sha, _)| format!("\"{sha}\"")))
 }
 
 /// ADR-0109 D6 c: the delegation a management write is made under -- the grant,
@@ -3022,25 +3036,24 @@ fn property_op_locked(
             // `Accept: application/wasm` returns the executable (the shared
             // runner). A wasm verb only has the wasm representation.
             let wants_wasm = header_str(headers, ACCEPT).unwrap_or("*/*").contains("application/wasm");
-            let source = if wants_wasm { Ok(None) } else { state.exec.try_verb_source(route) };
-            let found = source.and_then(|s| match s {
-                Some(s) => Ok(Some(s)),
-                None => Ok(state.exec.try_verb_code(route)?.map(|(b, s)| (b, s, "application/wasm".to_string()))),
-            });
-            let (bytes, sha, ctype) = match found {
-                Ok(Some(found)) => found,
-                Ok(None) => return problem(StatusCode::NOT_FOUND, "not-found", "no code stored".into(), route),
-                Err(e) => return read_fault_problem(crate::wasm_exec::STORE_FAULT_DETAIL, &e, route),
-            };
-            let etag = format!("\"{sha}\"");
             // A script verb has two representations and `Accept` picks one, so every answer varies on it.
-            let negotiated = state.exec.verb_info(route).is_some_and(|i| i.source_media_type != "application/wasm");
+            let negotiated = is_script_verb(state, route);
             let varying = |mut r: Response| {
                 if negotiated {
                     r.headers_mut().append(axum::http::header::VARY, HeaderValue::from_static("Accept"));
                 }
                 r
             };
+            let found = if wants_wasm { component_code(state, route) } else { default_code(state, route) };
+            let (bytes, sha, ctype) = match found {
+                Ok(Some(found)) => found,
+                Ok(None) => {
+                    let what = if negotiated && !wants_wasm { "no source stored" } else { "no code stored" };
+                    return varying(problem(StatusCode::NOT_FOUND, "not-found", what.into(), route));
+                }
+                Err(e) => return read_fault_problem(crate::wasm_exec::STORE_FAULT_DETAIL, &e, route),
+            };
+            let etag = format!("\"{sha}\"");
             // Conditional GET (F-2): If-None-Match → 304.
             if let Some(inm) = header_str(headers, IF_NONE_MATCH) {
                 if inm == "*" || inm.split(',').any(|t| t.trim() == etag) {

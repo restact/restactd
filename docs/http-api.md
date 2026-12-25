@@ -1001,8 +1001,8 @@ that cannot take its lock, is `503` `unavailable` with `Retry-After: 1`. That co
 could not be read. A write refused because one of the store's files is damaged (an operator restores it from a
 backup) is a `503` with no `Retry-After`, except that one refused because a `readers:` rule could not be
 checked carries it; a damaged PostgreSQL record is answered like a failed read, with it. Stored code that is missing or damaged is not a store fault.
-`GET …:verb/code` then answers `404` for a component, and for a source verb returns the runner component in place
-of the lost source. A rollback to such code is `409` `conflict`. So is a policy write on a component whose current
+`GET …:verb/code` then answers `404` `not-found`, "no code stored" for a component and "no source stored" for a
+source verb, whose `Accept: application/wasm` still returns the runner component. A rollback to such code is `409` `conflict`. So is a policy write on a component whose current
 code is lost; a props write on a component, and a policy write on a source verb, are a `503` with no `Retry-After`.
 
 † **Conditional management (feature `verb-conditional-requests`).** `code`, `policy` and
