@@ -9,7 +9,7 @@ use tower::ServiceExt;
 
 const ORIGIN: &str = "http://localhost:8090";
 
-/// `registries/cors-header-fields.md` at restact/restact commit bff40dbe7: (field, binding token; `None` is every).
+/// `registries/cors-header-fields.md` at restact/restact commit 0f32a2454: (field, binding token; `None` is every).
 const REQUEST_ROWS: &[(&str, Option<&str>)] = &[
     ("authorization", None),
     ("content-type", None),
@@ -20,6 +20,8 @@ const REQUEST_ROWS: &[(&str, Option<&str>)] = &[
     ("restact-write-scope", Some("invocation-write-scope")),
     ("last-event-id", Some("event-subscriptions")),
     ("mcp-protocol-version", Some("mcp-facet")),
+    ("mcp-method", Some("mcp-facet")),
+    ("mcp-name", Some("mcp-facet")),
 ];
 const RESPONSE_ROWS: &[(&str, Option<&str>)] = &[
     ("etag", None),
@@ -37,8 +39,6 @@ const RESPONSE_ROWS: &[(&str, Option<&str>)] = &[
 /// Exposed on every host beyond the registry's binding: the host's own field, and `Content-Disposition`, which it
 /// sends on script-capable blobs and verb output whatever it advertises.
 const EXTRA_RESPONSE: &[&str] = &["restact-warning", "content-disposition"];
-/// Allowed beyond the registry's rows: MCP revision `2026-07-28` requires both on a request to `/mcp`.
-const EXTRA_REQUEST: &[(&str, Option<&str>)] = &[("mcp-method", Some("mcp-facet")), ("mcp-name", Some("mcp-facet"))];
 const TOKENS: &[&str] = &[
     "invocation-write-scope",
     "event-subscriptions",
@@ -102,9 +102,7 @@ fn want_expose(f: &BTreeSet<String>) -> BTreeSet<String> {
 }
 
 fn want_allow(f: &BTreeSet<String>) -> BTreeSet<String> {
-    let mut w = bound(REQUEST_ROWS, f);
-    w.extend(bound(EXTRA_REQUEST, f));
-    w
+    bound(REQUEST_ROWS, f)
 }
 
 async fn assert_lists(f: &BTreeSet<String>) {
