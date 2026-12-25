@@ -946,12 +946,10 @@ fn five_reload_askers(
         })
         .collect();
     let end = Instant::now() + Duration::from_secs(10);
-    while r.sched.queued_keys().len() < 3 {
-        assert!(Instant::now() < end, "the reloads never queued: {:?}", r.sched.queued_keys());
+    while r.sched.reload_waiters(sha) < 5 {
+        assert!(Instant::now() < end, "only {} asks wait for the reload", r.sched.reload_waiters(sha));
         std::thread::sleep(Duration::from_millis(10));
     }
-    // The second ask of a principal shares its queue place, so only time shows it waiting.
-    std::thread::sleep(Duration::from_millis(500));
     let waiting = reads.load(Ordering::SeqCst);
     drop(lease);
     (asks.into_iter().map(|a| a.join().unwrap()).collect(), waiting)
@@ -1015,6 +1013,40 @@ fn reload_askers_share_a_failed_read_that_is_not_kept() {
         let e = entry(s.answer(&sha, AskClass::Reload, "p", soon(), &healed));
         assert_eq!(r.opens(s.boot_key(), &bytes, &e), Ok(()), "[{what}] the next ask reads the component again");
     }
+}
+
+/// A read that panics ends only the ask that made it: the slot and the turn go to the next waiter.
+fn a_read_that_panics_leaves_the_reload_to_the_other_askers() {
+    let r = rig(1);
+    let bytes = wat_unique(51);
+    let sha = hex_of(&bytes);
+    let s = Arc::new(r.server());
+    let reads = Arc::new(AtomicUsize::new(0));
+    let blob: Blob = {
+        let (n, b) = (reads.clone(), bytes.clone());
+        Arc::new(move |_: &str| {
+            assert!(n.fetch_add(1, Ordering::SeqCst) > 0, "injected: the first read panics");
+            Ok(Some(b.clone()))
+        })
+    };
+    let rt = tokio::runtime::Builder::new_current_thread().enable_time().build().unwrap();
+    let lease = rt.block_on(r.sched.acquire_lazy(None)).expect("the free slot");
+    let asks = ["p", "q", "r"].map(|who| {
+        let (s, sha, blob) = (s.clone(), sha.clone(), blob.clone());
+        std::thread::spawn(move || s.answer(&sha, AskClass::Reload, who, soon(), &*blob))
+    });
+    let end = Instant::now() + Duration::from_secs(10);
+    while r.sched.reload_waiters(&sha) < 3 {
+        assert!(Instant::now() < end, "only {} asks wait for the reload", r.sched.reload_waiters(&sha));
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    drop(lease);
+    let ended = asks.map(|a| a.join());
+    assert_eq!(ended.iter().filter(|a| a.is_err()).count(), 1, "the ask whose read panicked");
+    for a in ended.into_iter().flatten() {
+        assert_eq!(r.opens(s.boot_key(), &bytes, &entry(a)), Ok(()));
+    }
+    assert_eq!((reads.load(Ordering::SeqCst), r.spawned()), (2, 1), "the next waiter read and compiled for both");
 }
 
 fn two_reload_askers_share_one_compile_through_the_ring() {
@@ -1099,5 +1131,6 @@ fn artifact_accessor_herd_and_vanishing_entry() {
         two_reload_askers_share_one_compile_through_the_ring,
         reload_askers_share_one_read_of_the_component,
         reload_askers_share_a_failed_read_that_is_not_kept,
+        a_read_that_panics_leaves_the_reload_to_the_other_askers,
     );
 }

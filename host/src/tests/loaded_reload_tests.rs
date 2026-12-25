@@ -820,13 +820,12 @@ async fn w9_two_keys_missing_the_same_evicted_sha_share_one_compile() {
 
 /// Five callers of four keys wait on one evicted verb while the slot is held. Returns their replies once it is free,
 /// with the component reads the store saw while they waited and in all.
-async fn five_waiters(h: &Cold, fs: &FaultStore, route: &str) -> (Vec<Reply>, usize, usize) {
+async fn five_waiters(h: &Cold, fs: &FaultStore, route: &str, bytes: &[u8]) -> (Vec<Reply>, usize, usize) {
     let before = fs.blob_reads();
     let slot = h.sched.acquire("sub:holder", None).await.expect("the one slot");
     let calls: Vec<_> = ["alice", "alice", "bob", "carol", "vera"].map(|who| h.start_call(who, route, LONG)).into();
-    until("four keys queue for the reload", Duration::from_secs(10), || h.sched.queued_keys().len() == 4).await;
-    // The second call of alice shares her queue place, so only time shows it waiting.
-    nap(500).await;
+    let sha = sha256_hex(bytes);
+    until("the five callers wait for the reload", Duration::from_secs(10), || h.sched.reload_waiters(&sha) == 5).await;
     let waiting = fs.blob_reads() - before;
     drop(slot);
     let mut replies = Vec::new();
@@ -839,8 +838,8 @@ async fn five_waiters(h: &Cold, fs: &FaultStore, route: &str) -> (Vec<Reply>, us
 /// The waiter that runs the compile reads the component, once it has the slot; the others read nothing.
 async fn w10_waiters_on_one_reload_share_one_read_of_the_component() {
     let fs = FaultStore::new(Arc::new(MemStore::new()));
-    let Shared { h, r, n0, .. } = shared_fixture_over(fs.clone(), 1001, 1).await;
-    let (replies, waiting, reads) = five_waiters(&h, &fs, &r[0]).await;
+    let Shared { h, r, b, n0 } = shared_fixture_over(fs.clone(), 1001, 1).await;
+    let (replies, waiting, reads) = five_waiters(&h, &fs, &r[0], &b[0]).await;
     for x in &replies {
         assert!(ok(x), "{} {}", x.status, x.text);
     }
@@ -852,10 +851,11 @@ async fn w10_waiters_on_one_reload_share_one_read_of_the_component() {
 /// A failed read is every waiter's answer, the one a lone caller gets, and is forgotten once given.
 async fn w10_a_failed_shared_read_fails_every_waiter_and_is_not_kept() {
     type Arm = fn(&FaultStore, &str);
-    let faults: [(&str, Arm); 3] = [
+    let faults: [(&str, Arm); 4] = [
         ("unreadable", |fs, sha| fs.fail_get_blob(sha)),
         ("corrupt", |fs, sha| fs.corrupt_get_blob(sha)),
         ("missing", |fs, sha| fs.hide_blob(sha)),
+        ("other bytes", |fs, sha| fs.replace_blob(sha, wat_unique(1099))),
     ];
     for (i, (what, arm)) in faults.into_iter().enumerate() {
         let fs = FaultStore::new(Arc::new(MemStore::new()));
@@ -863,7 +863,7 @@ async fn w10_a_failed_shared_read_fails_every_waiter_and_is_not_kept() {
         arm(&fs, &sha256_hex(&b[0]));
         let lone = h.call_as("alice", &r[0], LONG).await;
         assert!(lone.status.is_server_error(), "[{what}] {} {}", lone.status, lone.text);
-        let (replies, waiting, reads) = five_waiters(&h, &fs, &r[0]).await;
+        let (replies, waiting, reads) = five_waiters(&h, &fs, &r[0], &b[0]).await;
         for x in &replies {
             assert_eq!((x.status, &x.text), (lone.status, &lone.text), "[{what}] the answer a lone caller gets");
         }

@@ -318,6 +318,8 @@ impl LazyCompiler {
         let started = Instant::now();
         match block_on(self.sched.join_reload(&probe.hex, key, deadline)) {
             Some(Joined::Run(lease, run)) => {
+                // The lease drops first when a read panics: it wakes nobody itself, and the end of the run does.
+                let (run, lease) = (run, lease);
                 // A run that ended while this caller classified or queued has built it.
                 if cached() {
                     drop(lease);
