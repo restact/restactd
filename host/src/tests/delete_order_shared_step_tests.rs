@@ -552,8 +552,6 @@ async fn a_caller_without_rights_is_refused_before_any_definition_is_listed() {
 }
 
 const CRASH_DIR: &str = "RESTACT_TEST_DELETE_CRASH_DIR";
-/// The child's exit code when its delete ran to its end.
-const NOT_INTERRUPTED: i32 = 3;
 
 /// The body of [`a_crash_inside_the_step_never_leaves_a_value_without_its_object`]'s child process.
 #[tokio::test(flavor = "multi_thread")]
@@ -567,7 +565,6 @@ async fn crash_child() {
     let fixture = json!({"root": fx.root, "alice": fx.who.alice});
     std::fs::write(dir.join("fixture.json"), fixture.to_string()).expect("write the fixture");
     fx.delete(&path).await;
-    std::process::exit(NOT_INTERRUPTED);
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -586,7 +583,7 @@ async fn a_crash_inside_the_step_never_leaves_a_value_without_its_object() {
         let exited = child.try_wait().expect("child state");
         if exited.is_some() || std::time::Instant::now() > give_up {
             let _ = child.kill();
-            let finished = exited.and_then(|s| s.code()) == Some(NOT_INTERRUPTED);
+            let finished = exited.is_some_and(|s| s.success());
             panic!("the delete never stopped inside a batch (it ran to its end: {finished}): {exited:?}");
         }
         tokio::time::sleep(Duration::from_millis(20)).await;
