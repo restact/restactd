@@ -9,12 +9,6 @@ summary: >-
 ---
 # ADR-0062 — Prefix-inherited object policy: tree-governed authorization
 
-Amended by [ADR-0200](0200-nested-anchor-policy-managed-by-anchor-above.md): a descendant that is itself a governing anchor is managed by the anchor above it, like any other descendant.
-
-Amended by [ADR-0158](0158-sse-replay-authorization-floor.md): deleting a marked anchor records a replay tombstone, and is refused `503` when it cannot.
-
-Amended by [ADR-0199](0199-deleting-a-governing-anchor.md): deleting a marked anchor needs the authority a `$policy` write needs, and is refused `409` `governing-anchor` while a stored descendant takes its policy from it.
-
 - Feature token: `object-policy-inheritance`
 - Env flag: `RESTACT_POLICY_INHERITANCE=1` (off by default)
 
@@ -63,7 +57,7 @@ the single-object surfaces; listing and query omit the row instead. `POST /admin
 `$owner` and does not touch `$policy`, so it cannot repair the record. The operator repairs the
 `$policy` value in place in the store (the object's state file under the filesystem data directory,
 or the PostgreSQL row). Deleting the state file is not enough on the filesystem backend, which may
-leave the `objects.json` index entry.
+leave the `objects.log` index entry.
 
 ### Resolution (the single point every object-plane gate funnels through)
 
@@ -104,12 +98,19 @@ confers ownership; ownership is fixed (ADR-0111). Extended by ADR-0085 (governed
 
 ### Manage-tightening (Q3)
 
-On a descendant under a governing anchor, writing the descendant's own `$policy` (including the `{}`
+On a descendant under a governing anchor, a nested anchor included
+([ADR-0200](0200-nested-anchor-policy-managed-by-anchor-above.md)), writing the descendant's own `$policy` (including the `{}`
 opt-out) is a **manage** act (the `Action::Manage` spirit of ADR-0060): it requires the **anchor's
 owner**, not mere `write` access. Otherwise any editor the anchor's `write` admits could write
-`$policy:{}` on a child and make it world-readable. **Ungoverned** objects keep ADR-0031's
-write-gated `$policy` unchanged, so an ungoverned object is exactly today's object. The anchor's
-OWN `$policy` is also manage-gated — changed by ADR-0064.
+`$policy:{}` on a child and make it world-readable. An **ungoverned** object's `$policy` is its own
+owner's (ADR-0031, ADR-0111). An anchor's OWN `$policy` is manage-gated too (ADR-0064).
+
+### Deleting a marked anchor
+
+Deleting a marked anchor needs the authority a `$policy` write needs, and is refused `409`
+`governing-anchor` while a stored descendant takes its policy from it
+([ADR-0199](0199-deleting-a-governing-anchor.md)). It records a replay tombstone, and is refused `503`
+when it cannot ([ADR-0158](0158-sse-replay-authorization-floor.md)).
 
 ### R2 — verbs stay policy-blind
 

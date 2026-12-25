@@ -52,7 +52,7 @@ The host defines only these three. They fire on ANY object write: a data-plane `
 
 ### 2. Event subscriptions (`event-subscriptions`)
 
-A gated capability interface **`event`** (`publish(topic, name, data)`) lets a verb emit a named event on a topic, where a topic is an object path ([ADR-0014](0014-events-triggers-scheduling.md)). The host appends it to a bounded per-topic ring buffer and fans it out to live subscribers. Publishing is gated like `compose`/`object` (a `CapSet` bit, granted by default to source-language verbs, attenuable) and charged to the publisher's quota. Independently of any hook, the host auto-publishes `{event, object, subject}` on every object write (data plane or capability) while events are enabled; a hook firing publishes nothing itself.
+A gated capability interface **`event`** (`publish(topic, name, data)`) lets a verb emit a named event on a topic, where a topic is an object path ([ADR-0014](0014-events-triggers-scheduling.md)). The host appends it to a bounded per-topic ring buffer and fans it out to live subscribers. Publishing is gated like `compose`/`object` (a `CapSet` bit, held only when the deploy sends `event=allow`, [ADR-0205](0205-event-llm-webhook-need-an-explicit-allow.md); attenuable) and charged to the publisher's quota. Independently of any hook, the host auto-publishes `{event, object, subject}` on every object write (data plane or capability) while events are enabled; a hook firing publishes nothing itself.
 
 **Client push is SSE on the topic path.** A `GET /v1/<topic>` with `Accept: text/event-stream` returns a `text/event-stream` instead of the JSON representation. Subscribing requires **read access to the topic object**, so you cannot tail an object you cannot see. The stream replays the ring buffer (honoring `Last-Event-ID`), then live-tails with periodic keep-alives, and is exempt from the outer request timeout. Events are in-memory by default; `RESTACT_DISABLE_EVENTS` turns eventing off. `RESTACT_DURABLE_EVENTS=1` persists a bounded global log so SSE replay survives a restart (on PostgreSQL the log is always durable, [ADR-0050](0050-postgres-active-active-backend.md)). `?scope=subtree` is [ADR-0083](0083-targeted-live-view-invalidation.md).
 
@@ -66,6 +66,6 @@ A gated capability interface **`event`** (`publish(topic, name, data)`) lets a v
 
 ## Consequences
 
-- Advertised in discovery (`lifecycle-hooks`, `event-subscriptions`), enumerated in `featureToken` (`openapi/x-restact-extension.schema.json`), suppressible so a host can prove the optional-feature contract, and gated in the conformance suite (`OPT/HOOK-*`, `OPT/EVENT-SSE`). The reserved `events` umbrella token is superseded by the two granular tokens and no longer advertised.
+- Advertised in discovery (`lifecycle-hooks`, `event-subscriptions`), enumerated in `featureToken` (`openapi/x-restact-extension.schema.json`), suppressible so a host can prove the optional-feature contract, and gated in the conformance suite (`OPT/HOOK-*`, `OPT/EVENT-SSE`). The reserved `events` umbrella token is superseded by the two granular tokens and is not advertised.
 - The draft's authorization section and `concepts.md` carry the hook case (registrant authority, cost to registrant).
 - Interaction-style hooks beyond the three are out of scope.

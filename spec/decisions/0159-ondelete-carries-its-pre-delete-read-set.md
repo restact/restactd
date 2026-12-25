@@ -9,7 +9,7 @@ summary: >-
 ---
 # ADR-0159 — An `onDelete` carries its pre-delete read set on every transport (restactd#219)
 
-Proposed 2026-11-10; accepted 2026-11-10 by Chris Byrd. Driven by restactd#219, which Chris Byrd moved to pre-release on 2026-11-10.
+Proposed 2026-11-10; accepted 2026-11-10 by Chris Byrd. Driven by restactd#219.
 Resolves ADR-0110 residual 1 and removes the exact-topic carve-out in its residual 3. Amends:
 
 - ADR-0050: `event_log` gains a column and `restact_event_append` a parameter (migration 0016);
@@ -20,31 +20,29 @@ Resolves ADR-0110 residual 1 and removes the exact-topic carve-out in its residu
 ADR-0120 D8's hook gate keeps its rule; its mechanism moves to the carried set (D4).
 
 It composes with ADR-0143 and with [ADR-0158](0158-sse-replay-authorization-floor.md) (D4 tombstones,
-D7 late deliveries), and leaves ADR-0156 (restactd#1020, in flight) untouched. **No feature token, and
+D7 late deliveries), and leaves ADR-0156 (restactd#1020) untouched. **No feature token, and
 no `wit/`, x-restact schema, registry or discovery change.** The draft needs no normative change; one
-clarification is flagged for a maintainer (Q1).
+clarification is in restact/restact#112 (Q1).
 
 ## Context
 
 The Events draft decides an `onDelete` delivery on the authorization the object had "as a GET an
-instant earlier", and a server that cannot establish it must not deliver. The host captures the
-object's attributes under the delete lock (`delete_pre_attrs`, `#[serde(skip)]`) and every gate
-re-resolves the policy from them. Three problems follow.
+instant earlier", and a server that cannot establish it must not deliver. Carrying the deleted object's
+attributes on the event and having every gate re-resolve the policy from them has three problems.
 
-1. **PostgreSQL delivers no `onDelete` to a gated consumer.** Every node, the origin included,
+1. **PostgreSQL would deliver no `onDelete` to a gated consumer.** Every node, the origin included,
    rebuilds events from `event_log` rows, which hold no snapshot. Verb subscriptions and subtree SSE
-   fail closed with `no-pre-delete-snapshot`. The exact-topic stream admits a snapshot-less `onDelete`
-   by a carve-out (restact#308), so on PostgreSQL a reader revoked after open still receives its
-   topic's deletion.
-2. **The gate walks the anchor live.** For an object that inherits its policy (ADR-0062), the gate
-   resolves the governing anchor from the store at delivery, not at deletion. If the anchor is
+   would fail closed with `no-pre-delete-snapshot`, and an exact-topic stream that admitted a snapshot-less
+   `onDelete` (restact#308) would give a reader revoked after open its topic's deletion.
+2. **The gate would walk the anchor live.** For an object that inherits its policy (ADR-0062), the gate
+   would resolve the governing anchor from the store at delivery, not at deletion. If the anchor is
    deleted or widened in between, the walk reaches a wider policy, up to the `read=[public]` default,
-   and the `onDelete` reaches a principal who could not read the object an instant before it went.
+   and the `onDelete` would reach a principal who could not read the object an instant before it went.
    Subscription and subtree deliveries run on other tasks after the lock is released, so the window is
    real on Mem and Fs too.
-3. **Retention.** The snapshot is every attribute of the deleted object: content, owner, policy and
-   any secret-mount metadata. Rings keep it in memory until eviction, which ADR-0083 said they would
-   not. Carrying it across PostgreSQL as it stands would write deleted content into the shared log.
+3. **Retention.** A snapshot is every attribute of the deleted object: content, owner, policy and
+   any secret-mount metadata. Rings would keep it in memory until eviction, which ADR-0083 excludes, and
+   carrying it across PostgreSQL would write deleted content into the shared log.
 
 ## Decisions
 
@@ -120,9 +118,9 @@ one. The byte and row bounds delete rows sooner on a busy log.
   `no-pre-delete-snapshot`, a set that admits the principal gives `Ok`, anything else `not-readable`.
   It reads no store and walks no anchor. That one gate serves subtree SSE (ADR-0083), verb
   subscriptions (ADR-0110), and the exact-topic stream's live delivery and replay re-gate (restact#308).
-- **The exact-topic carve-out goes.** `sse_admits` stops admitting `no-pre-delete-snapshot`, so a
+- **No exact-topic carve-out.** `sse_admits` does not admit `no-pre-delete-snapshot`, so a
   topic's own `onDelete` passes the same gate as any other delivery, on every store. A real `onDelete`
-  always carries a set, so this changes nothing on Mem and Fs. On PostgreSQL it ends the delivery to a
+  always carries a set, so this withholds nothing from a reader. On PostgreSQL it keeps the event from a
   subscriber who lost read before the deletion.
 - **Hooks.** `fire_hook`'s `onDelete` registrant check admits the registrant's subject-only principal
   against the carried set, on the set captured under the delete lock. It reads no store and walks no
@@ -130,15 +128,9 @@ one. The byte and row bounds delete rows sooner on a busy log.
   either way. ADR-0120 D8's rule, the pre-delete authorization of the registrant, is unchanged.
   `object_delete_locked` returns that set, not the attributes. A set over the event cap withholds the
   event (D1) but the hook still decides on the full set.
-- **`Executor::object_readable_from_snapshot` is removed** from the trait and its three
-  implementations, since nothing calls it.
+- **There is no `Executor::object_readable_from_snapshot`**, since nothing would call it.
 
-| Consumer | Mem / Fs today | PostgreSQL today | After |
-|---|---|---|---|
-| Subtree SSE | snapshot, live anchor walk | always suppressed | carried set |
-| Verb subscription | snapshot, live anchor walk | always skipped | carried set |
-| Exact-topic SSE, live | snapshot, live anchor walk | admitted ungated (carve-out) | carried set |
-| `onDelete` hook | snapshot, anchor walk after unlock | snapshot, anchor walk after unlock | carried set |
+Subtree SSE, verb subscriptions, the exact-topic stream and the `onDelete` hook all decide on the carried set.
 
 ### D5. Composition with ADR-0143 and ADR-0158
 
@@ -150,15 +142,14 @@ one. The byte and row bounds delete rows sooner on a busy log.
 - **Fields.** The late mark and the set are separate never-serialized `Event` fields, and
   `deliver_since` sets both.
 - **ADR-0143.** Unchanged. Replay holds no `onDelete`, so it never needs the set, and the replay
-  filter's re-gate now fails closed for any `onDelete` that reaches it.
+  filter's re-gate fails closed for any `onDelete` that reaches it.
 - **ADR-0156** changes where replay starts and the republish predicate, not the `onDelete` branch.
 
 ### D6. A skip still takes the subscription claim
 
 With the set carried, every node reaches the same `onDelete` verdict from the same set and the same
 subject-only registrant. The claim no longer guards finality for these skips; it keeps the skip logged
-once cluster-wide and the cursor monotonic. Its cost was the reason to drop it: with no set on
-PostgreSQL every `onDelete` skipped on every node. Now a skip happens only for a registrant who could
+once cluster-wide and the cursor monotonic. A skip happens only for a registrant who could
 not read the object, and its claim rides the event's batched claim statement (restact#691). ADR-0110
 alternative M's premise reads "every node reaches the same verdict from the same shared state and the
 same carried read set".
@@ -202,7 +193,7 @@ modes.
 - **Authority.** A principal is admitted exactly when the effective read policy at the delete admitted
   it (D1's parity rule), which is what a `GET` an instant earlier answered `200` for. No capability
   widens, and no invariant in `CLAUDE.md` or `host/CLAUDE.md` is weakened. The live anchor walk this
-  removes was the one place a wider, later policy could decide.
+  replaces is the one place a wider, later policy could decide.
 
 ## Alternatives considered
 
@@ -239,33 +230,29 @@ modes.
 ## Consequences
 
 - **PostgreSQL delivers `onDelete`** to verb subscriptions, subtree streams and the topic's own
-  stream, each gated on pre-delete authority. `scripts/postgres-test.sh` phase H2's pinned skip flips
-  to a delivery, and phase H5 needs another way to drive the claim path.
-- **Mem and Fs** stop keeping deleted objects' attributes in the rings, and the `onDelete` gate stops
-  reading the store. An inherited object's `onDelete` is decided by its anchor's policy at the delete,
-  not at delivery: the one observable change on these stores, and the fix for problem 2.
-- **Migration 0016** (verify the number at implementation: 0013 and 0015 are claimed on other
-  branches) adds the column, the check, the partial index, and drops and recreates
+  stream, each gated on pre-delete authority.
+- **Mem and Fs** keep no deleted object's attributes in the rings, and the `onDelete` gate reads nothing
+  from the store. An inherited object's `onDelete` is decided by its anchor's policy at the delete,
+  not at delivery (problem 2).
+- **Migration 0016** adds the column, the check, the partial index, and drops and recreates
   `restact_event_append` with the new parameter and the same `SET search_path FROM CURRENT`. There is
   no 8-argument overload: nothing is deployed, so there is nothing to stay compatible with, and an
   older binary against a migrated database cannot publish.
 - **Code.** `policy.rs` (the type, admission, encoding), `wasm_exec/data.rs`, `wasm_exec.rs`,
   `events.rs`, `registrations.rs`, `sse.rs`, `pg/events.rs`, `pg/mod.rs`, the executor trait and its
   implementations, and their tests.
-- **Docs.** `docs/http-api.md` (the "on PostgreSQL every `onDelete` delivery is skipped" sentence),
-  `docs/configuration.md` (`RESTACT_EVENT_RING_MAX_BYTES` no longer counts a snapshot;
+- **Docs.** `docs/http-api.md`,
+  `docs/configuration.md` (`RESTACT_EVENT_RING_MAX_BYTES` counts no snapshot;
   `RESTACT_PG_EVENT_LOG_MAX_BYTES` counts the set; `RESTACT_PG_RETENTION_SECS` and
-  `RESTACT_PG_PRUNE_INTERVAL_SECS` describe the clear), the schedules-events plugin cheat-sheet,
-  and "Amended by" notes on ADR-0050, 0083, 0110 and 0120.
+  `RESTACT_PG_PRUNE_INTERVAL_SECS` describe the clear), the schedules-events plugin cheat-sheet.
 - **Conformance.** New checks for the topic's own and the subtree `onDelete` gates;
-  `AUTHZ/SUBDELIVER-DELETE`'s comment about PostgreSQL goes.
+  `AUTHZ/SUBDELIVER-DELETE` holds on PostgreSQL too.
 
 ## Channel reach
 
 Host-side and channel-neutral (ADR-0052). The gate runs in the server, so the HTTP API's SSE and
 subscription surfaces, the `restact mcp` bridge's registration tools and the `plugins/` skills all see
-the same deliveries without change. Only the plugin cheat-sheet's PostgreSQL caveat changes, and the
-bridge needs no edit.
+the same deliveries. The bridge needs no edit.
 
 ## Residual risk
 

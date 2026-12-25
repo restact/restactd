@@ -8,8 +8,9 @@ summary: >-
 ---
 # ADR-0206 — The `meta` body is the discovery entry plus named members; `HEAD` on verb properties (restactd#2229)
 
-**Status.** Accepted 2026-12-19 (Nathan Byrd: the ruling approved moving a data property's `default` and `acl` out of `meta`, leaving them only at `…/props`, with `restact mcp`'s `get_verb` adding the `props` body, and amending ADR-0139 and the M16 test accordingly). The standard text was ruled by a maintainer on restact/restact#301
-(2026-12-17) and merged as restact/restact#326 (2026-12-18). · **Date:** 2026-12-19 · **Amends:** ADR-0109
+**Status.** Accepted 2026-12-19 (scope: moving a data property's `default` and `acl` out of `meta`, leaving them only at
+`…/props`, with `restact mcp`'s `get_verb` adding the `props` body, and amending ADR-0139 and the M16 test accordingly).
+The standard text is restact/restact#301 and #326. · **Date:** 2026-12-19 · **Amends:** ADR-0109
 (D6 c: where `boundVia` sits), ADR-0111 (D4: where `paused` sits), ADR-0139 (`meta` no longer serves a fuller
 descriptor than discovery) · **Feature token:** none; this brings an existing surface to a MUST of the core ·
 **Driven by:** restactd#2229, restact/restact#301, restact/restact#326 · **Relates to:** ADR-0191 (the ownership

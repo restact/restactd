@@ -8,10 +8,10 @@ summary: >-
 ---
 # ADR-0212 — A credential that fails verification at `/mcp` is an HTTP `401` (restactd#2254)
 
-**Status.** Accepted 2026-12-22. The two rules come from the ruling on restact/restact#306 (Nathan Byrd, maintainer,
-2026-12-17, with an addendum of 2026-12-18) and are the text of the MCP facet draft (`draft-byrd-restact-mcp-00`,
-"Requests" and "Parity"). Christopher Byrd (maintainer) approved the amendments to ADR-0093, ADR-0188 and ADR-0100
-listed here on 2026-12-22. · **Date:** 2026-12-22 · **Amends:** ADR-0093 (D3: every `POST /mcp` is authenticated before its message
+**Status.** Accepted 2026-12-22. The two rules are restact/restact#306 and the text of the MCP facet draft
+(`draft-byrd-restact-mcp-00`,
+"Requests" and "Parity"). · **Date:** 2026-12-22 · **Amends:** ADR-0093 (D3: every `POST /mcp` is authenticated before
+its message
 is read; D6 item 3: a refusal of the `/mcp` request itself is an HTTP response, not a tool error), ADR-0188 (D1: the
 mount no longer carries recognition; D2: authentication is per request, not per tool call; D8: `restact.auth` is a
 child of `http.server`; D11 item 3: a revoked grant is an HTTP `401` only), ADR-0100 (D4: the same change to the

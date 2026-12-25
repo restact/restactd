@@ -9,8 +9,6 @@ summary: >-
 ---
 # ADR-0135 — Install layout and script-runner lookup (restact#485, restact#516)
 
-Amended by [ADR-0193](0193-startup-seeding.md) (D1): seeding has no layout defaults; with `RESTACT_SEED_DIRS` unset the host seeds nothing in every layout.
-
 Accepted 2026-10-29. The release design rulings of 2026-10-20 (decisions 4 and 5: runner
 hashes baked into release binaries, and no seeding from the working directory in an installed
 binary) are made concrete here. Amends ADR-0024 and ADR-0025 (where the runner file is found, and
@@ -20,11 +18,11 @@ No feature token: discovery already omits a language whose runner is not registe
 
 ## Context
 
-Until now the host looked for both runners at fixed paths relative to its working directory, which
-exist only in a source checkout. A downloaded binary started with both script tiers off. The pin that
-guards the runner (`RESTACT_{JS,PY}_RUNNER_SHA`, the untrusted-code TCB) failed open: a mismatch
-stopped registering the file, but every node re-affirms the runner hash of each stored script verb, so
-the tier stayed on for new deploys with the older runner and the "tier disabled" warning was false.
+A host that looks for both runners at fixed paths relative to its working directory finds them only in a
+source checkout, so a downloaded binary starts with both script tiers off. And a pin that guards the
+runner (`RESTACT_{JS,PY}_RUNNER_SHA`, the untrusted-code TCB) by only refusing to register the file fails
+open: every node re-affirms the runner hash of each stored script verb, so the tier stays on for new
+deploys with the older runner.
 
 ## Decisions
 
@@ -56,10 +54,8 @@ For each tier, `RESTACT_{JS,PY}_RUNNER_WASM` decides:
 | any other value | that path only, no fallback | that path only, no fallback |
 
 An installed binary never consults the working directory for a runner, even when the share directory
-lacks one. The demo, site and docs seeding steps follow the same rule: in an installed layout each
-runs only when its own variable (`RESTACT_DEMO_WASM`, `RESTACT_SITE_DIR`, `RESTACT_DOCS_DIR` with
-`RESTACT_RENDER_WASM`) is set, so an installed binary seeds nothing from its working directory. A
-checkout is unchanged.
+lacks one. Seeding has no layout default: with `RESTACT_SEED_DIRS` unset the host seeds nothing in either
+layout ([ADR-0193](0193-startup-seeding.md) D1).
 
 ### D3. The effective pin
 
@@ -106,8 +102,8 @@ whose runner was not registered from a file at this boot. The line is derived fr
 state after the withdrawal step: `off (<reason>)` is printed only when the language is really gone, and
 `stored runner kept (<reason>)` when a runner re-affirmed from a stored verb still serves it. The reason
 is the variable set to `off`, the unreadable or missing path, a pin mismatch with its source, or a
-registration failure. This amends release.md 5.1, which printed `off` for any unregistered tier and so
-misreported the stored-runner case. The two `registered … runtime` lines are gone.
+registration failure. Printing `off` for any unregistered tier would
+misreport the stored-runner case.
 
 ### D6. The baked hash is one channel
 
@@ -126,8 +122,8 @@ test pins that equality. Source builds, `cargo install` and the dev image carry 
   tree working, and lets any directory the process starts in supply the TCB. Rejected.
 - **An `any` escape for the baked pin.** One more way to run an unreviewed runner. An operator pins their
   own runner instead.
-- **A stored runner stands in for a withdrawn one.** Today's behaviour, and the reason the pin was
-  meaningless. Rejected for any explicit value or pin.
+- **A stored runner stands in for a withdrawn one.** It makes the pin meaningless. Rejected for any explicit value or
+  pin.
 
 ## Consequences
 

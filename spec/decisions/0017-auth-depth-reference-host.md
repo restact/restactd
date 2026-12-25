@@ -31,9 +31,9 @@ header are additive behind the same `authenticate()` seam
 **Authorization.** Evaluation is **default-deny**: an action is granted only if one of the verb
 policy's matchers admits the principal. Verb policy is `{ owner, read, execute, write }` with each
 action an OR-list of the full canonical matcher vocabulary
-([ADR-0032](0032-canonical-verb-policy-matchers.md), superseding this ADR's original
-`public`/`owner` subset). An uploaded verb is **born owner-only**
-([ADR-0108](0108-verbs-private-by-default.md), superseding this ADR's original public default);
+([ADR-0032](0032-canonical-verb-policy-matchers.md)).
+An uploaded verb is **born owner-only**
+([ADR-0108](0108-verbs-private-by-default.md));
 the upload `exec` parameter widens `execute`, and an unknown value is a `400`.
 
 **Runs-as-caller** ([ADR-0008](0008-execution-identity-runs-as-caller.md)). The caller's principal

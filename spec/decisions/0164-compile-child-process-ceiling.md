@@ -10,43 +10,26 @@ summary: >-
 # ADR-0164 — Compiles run in a child process under a memory and CPU ceiling
 
 **Status.** Accepted 2026-11-11 by Christopher Byrd, together with the design questions as recommended. On the
-unenforced ceiling he ruled that a host which cannot enforce it refuses to boot, unless the operator sets
+unenforced ceiling, a host which cannot enforce it refuses to boot, unless the operator sets
 `RESTACT_COMPILE_ALLOW_UNENFORCED`. The override covers only "not enforced" and "could not commit", never a
 fingerprint mismatch or a probe with no answer (D2). **Feature token:** none. **Driven by:** restactd#1386.
 **Depends on:** ADR-0119 (its one compile function and verified deserialize).
 
-**Amended (2026-12-08, restactd#1405):** a reset whose quiesce times out, or is skipped because the wasm in-flight cap is `0` or above 4294967295, no longer goes on. It answers `503 unavailable` having changed nothing (ADR-0047's amendment of that date), which closes Residual risk 11.
-
-**Amended (2026-12-09, restactd#2130):** the probe proves each allocation by the growth of the child's `VmData` while it is held, and reads a success that grew less than three quarters of what was asked, a second thread that never started, or a `VmData` that could not be read as a *broken probe*: its evidence cannot be trusted, whether the build's probe allocation was optimized away or the platform refused a thread (for example `EAGAIN`), so neither verdict on the ceiling stands. The refusal names the cause. The host refuses to boot on a broken probe, and `RESTACT_COMPILE_ALLOW_UNENFORCED` never covers it (D2): that override waives a ceiling the probe proved unenforced or could not commit under, and a broken probe proves nothing, so booting on it would waive a check that never ran.
-
-**Amended 2026-12-23, accepted by Christopher Byrd (restactd#1716).** D4's wait rule differs for a first use and a reload: each waits for at least half of the time it has left, at most 64 first uses wait, a waiting first use holds no component bytes, and an isolation worker states its time left.
-
 **Amends** three earlier decisions:
 
-- ADR-0082's 2026-11-11 amendment, whose compiled-unit cap was taken to bound compile memory and does not;
+- ADR-0082's compiled-unit cap, which does not bound compile memory;
 - ADR-0119, in four places: D4's per-entry cap, the cache fingerprint's inputs, D5 (a failed cache check recompiles
   in the host process), and the warning it gives for process isolation with the cache off;
 - ADR-0047, the operator reset: it takes a compile slot after its quiesce and before its wipe, answers `503` having
   changed nothing when no slot comes in time, and is exempt from the request timeout, as ADR-0125 D5 makes the
   checkpoint.
 
-**Amended 2026-11-15, approved by Nathan Byrd (D4).** Under `RESTACT_ISOLATION=process` an unusable cache root (not
-writable, or without a working `flock`) refuses boot with a message naming the directory and the fix, because the
-host's slot directory lives there (*amended by [ADR-0180](0180-workers-hold-no-compile-cache-key.md): the marker directory is deleted*). This supersedes ADR-0172's "cache read-only ... compiles on each
-request" for isolation hosts; a host without isolation keeps that behavior.
-
-**Amended by [ADR-0177](0177-worker-confinement-under-process-isolation.md) (2026-11-17):** after it reads the request header and opens its own memory map, and before it reads the module, the compile child applies a Landlock domain that grants no path, in both executor modes (D8 there). It exits 8 when a required domain fails to apply and 9 when its memory map is unreadable.
-
-**Amended by [ADR-0180](0180-workers-hold-no-compile-cache-key.md) (2026-11-18):** under process isolation only the server compiles, so D4's per-instance `slots/<id>` serves no worker and D5's `WireCompile` hand-off to a worker is removed. The per-instance `refused/<id>` directory and the file markers are deleted; the lazy negative cache is in memory only.
-
 **No draft, `wit/`, x-restact schema, registry or discovery change.** Every response uses an
 existing code, and the ceiling is the host's resource policy, not something a client or a verb can ask for.
 
-**Amended by [ADR-0168](0168-loaded-component-cache-byte-bound.md) (2026-11-17):** a reload that must compile, of a component the loaded-component cache let go, takes a deploy-class turn as one shared ring item, not the lazy priority class or single-flight leadership; a compile charged above twice the artifact cap is refused with the reason `charge`; and a worker takes its loaded-component bound from the request.
-
 ## Context
 
-An uploaded component is compiled by Cranelift inside the host process. ADR-0082's amendment put a count in front of
+An uploaded component is compiled by Cranelift inside the host process. ADR-0082 puts a count in front of
 the compile (functions, types and trampolines, weighted) on the theory that compile memory follows that count.
 Measuring hostile shapes against it showed that it does not. Uploads the count accepts at its default compile at up to
 4.85 GiB (a 2.46 MB upload). A 2 KB upload of 100 memories, each with a byte near each end, reaches 3.2 GiB, because
@@ -129,6 +112,11 @@ On Linux the child sets these on itself, in this order:
    thread, whose stack is.
 7. Not dumpable. This prevents core dumps and same-user ptrace. It comes last, because once a process is not dumpable
    its `/proc/self` files belong to root, and the OOM score can no longer be written.
+
+After it reads the request header and opens its own memory map, and before it reads the module, the child applies
+a Landlock domain that grants no path, in both executor modes
+([ADR-0177](0177-worker-confinement-under-process-isolation.md)
+D8). It exits 8 when a required domain fails to apply and 9 when its memory map is unreadable.
 
 If the memory, CPU or core limit cannot be set, or the child cannot make itself not dumpable, it exits without reading
 the bytes. A watchdog thread exits the child at the wall backstop. A panic hook exits it with its own code, so a panic is
@@ -214,7 +202,7 @@ A rollback is planned against the verb's history, and the plan is checked again 
 - **Boot does not compile stored modules**, so a stored module cannot take down a restart.
 - **A stored module refused at first use** answers `500 internal` (`503` for the CPU limit), because the caller did not
   send its bytes.
-- **The first-use compile no longer holds the global compiled-component lock.** Concurrent first uses of one module
+- **The first-use compile does not hold the global compiled-component lock.** Concurrent first uses of one module
   wait for a single compile. A waiter whose leader timed out compiles for itself, within its own deadline.
 - **Native verbs** compile nothing.
 
@@ -234,7 +222,10 @@ A rollback is planned against the verb's history, and the plan is checked again 
 - **An isolation worker states its time left.** Its question to the parent carries the time its call tree has left, and the parent waits by the smaller of that and its own deadline. The value can only shorten a wait.
 - **No bytes while waiting.** A first use does not hold the component's bytes while it waits for a slot.
 
-  *Amended 2026-12-23, accepted by Christopher Byrd (restactd#1716).* A first use or a reload waits at most one wall backstop, and with no deadline for the CPU limit. A worker's stated time left also bounds the compile that follows the wait. A first use that shares another caller's compile waits by its own rule, fixed when it arrives, while that compile is queued, and until its deadline once it runs. It does not count toward the 64.
+  A first use or a reload waits at most one wall backstop, and with no deadline for the CPU limit. A worker's stated
+  time left also bounds the compile that follows the wait. A first use that shares another caller's compile waits by its
+  own rule, fixed when it arrives, while that compile is queued, and until its deadline once it runs. It does not count
+  toward the 64.
 
   A first use that shares a compile holds none of the component's bytes while it waits, because only the caller that leads the compile reads them. What bounds the callers that wait this way is the wasm execution permit each one's call holds: at most `RESTACT_MAX_WASM_INFLIGHT` on the host (256 by default), and, within that, one authenticated principal's requests at most `RESTACT_MAX_WASM_INFLIGHT_PER_PRINCIPAL` (64) and all anonymous requests together, under authentication, at most `RESTACT_MAX_WASM_INFLIGHT_ANONYMOUS` (128). Schedule and subscription firings are exempt from the per-principal cap; at most four run at once. With the host-wide cap at `0` there is no host-wide bound.
 - **No permit while waiting.** Deploys and verb-property writes resolve their compile before they take a wasm execution
@@ -274,20 +265,24 @@ A rollback is planned against the verb's history, and the plan is checked again 
   `503 unavailable` having changed nothing, and the operator runs it again. Every compile in the reseed, runner
   registration included, uses that one slot. The reset keeps every wasm execution permit
   through the wipe and the reseed, so no deploy can take a built-in's name in between; a reset whose quiesce cannot
-  drain them refuses before the wipe (ADR-0047, amendment 2026-12-08). Like the checkpoint (ADR-0125 D5), the reset
+  drain them refuses before the wipe (ADR-0047). Like the checkpoint (ADR-0125 D5), the reset
   is exempt from the request timeout, so its answer reaches the operator. The off switch, authentication and the admin
   lock answer before any wait, and the reset is bounded by its quiesce, one backstop and its reseed. The cost: when
   another compile holds the slot as the reset starts, invocations wait up to one backstop longer than before.
 - **Process isolation.** Under `RESTACT_ISOLATION=process`, the pool is a set of lock files in the compile-cache
-  directory, under a directory for this run of the host. The host and its workers already share that directory on
-  every store. Two hosts on one cache root keep separate pools, and a host's start removes only the directories of
-  hosts that have exited. A killed holder frees its slot. A worker that misses the cache takes a slot, checks the cache
-  again, and only then compiles.
+  directory, under a directory for this run of the host. Two hosts on one cache root keep separate pools, and a host's
+  start removes only the directories of
+  hosts that have exited. A killed holder frees its slot. Only the server compiles
+  ([ADR-0180](0180-workers-hold-no-compile-cache-key.md)): a
+  worker takes no slot, and the server's scheduler serves a worker's `artifact` query as one of the request's loads.
+  The lazy negative cache is in memory only.
 - **The cache is required under isolation.** With process isolation and the compile cache off, the host refuses to
   start. That setup recompiles every component on every request, and the pool would make those compiles wait on each
   other across the host.
-  An unusable cache root (unwritable, or without working `flock`) also refuses boot under isolation, since the host's
-  pool files live in it (amendment, approved by Nathan Byrd, 2026-11-15).
+  An unusable cache root (unwritable, or without working `flock`) also refuses boot under isolation, with a message
+  naming the directory and the fix, since the host's pool files live in
+  it. This supersedes ADR-0172's "cache read-only ... compiles on each request" for isolation hosts; a host without
+  isolation keeps that behavior.
 
 Refusals are remembered by the component's SHA-256, the engine fingerprint and the limits, in separate stores for
 deploys and for first uses, so one kind cannot push out the other:
@@ -297,11 +292,16 @@ deploys and for first uses, so one kind cannot push out the other:
 - A CPU refusal at deploy is never kept, because load can cause it.
 - At first use, a CPU refusal is kept for 60 seconds, and only after two in a row.
 
-*Amended by [ADR-0180](0180-workers-hold-no-compile-cache-key.md):* a worker never compiles, so it takes no slot and writes no `slots/<id>` entry; the `refused/<id>` directory and its markers are deleted and the lazy negative cache is in memory only; the server's own scheduler serves a worker's `artifact` query as one of the request's loads.
+A reload that must compile, of a component the loaded-component cache let go, takes a deploy-class turn as one shared
+ring item, not the lazy priority class or single-flight leadership; a compile charged above twice the artifact cap is
+refused with the reason `charge`; and a worker takes its loaded-component bound from the request
+([ADR-0168](0168-loaded-component-cache-byte-bound.md)).
 
 **D5 — Configuration.** Four variables. Each is read once at boot, and a malformed or out-of-range value refuses the
-start. Isolation workers receive the three limits resolved in the hand-off; only the host reads the override, because
-only the host runs the probe.
+start. Isolation workers receive no compile limits and no `WireCompile`
+([ADR-0180](0180-workers-hold-no-compile-cache-key.md)):
+the limits stay with the server and the child it spawns. Only the host reads the override, because only the host runs
+the probe.
 
 | Variable | Default | Range |
 |---|---|---|
@@ -334,7 +334,7 @@ Worst-case compile memory per slot is the ceiling, plus the artifact cap of comp
 counted, plus two artifact copies in the parent during the hand-off. At the defaults that is 1,216 MiB with one slot,
 plus the host's baseline.
 
-*Amended by [ADR-0180](0180-workers-hold-no-compile-cache-key.md):* workers receive no compile limits and no `WireCompile`; the limits stay with the server and the child it spawns.
+
 
 **D6 — Errors and the log.** The new details are fixed text that names the variable and its value. A validation error
 keeps the engine's reason, as before. No other Wasmtime text, signal number or stderr reaches a response.
@@ -352,7 +352,7 @@ It never logs the caller's subject. The boot line names the limits, the child's 
 score applied. When the host starts on the override, the boot line says the memory ceiling is not enforced and names
 the failed check, and an error-level line says what that costs.
 
-**D7 — Amendments.**
+**D7 — Earlier decisions.**
 
 - **ADR-0082's compiled-unit cap stays as an early refusal** that names its numbers, but it is not a memory bound. Its
   figures cover only the shapes measured. The ceiling here is the bound. The count now runs in the child, so it applies
@@ -423,7 +423,7 @@ the failed check, and an error-level line says what that costs.
   in the timeout less the quiesce, which leaves nothing under a short timeout, and a reset whose reseed compiles cold
   could still meet `504`. Lost to the exemption the checkpoint already has.
 
-- *Amended 2026-12-23, accepted by Christopher Byrd (restactd#1716).* The options considered for the first-use and reload wait, besides the rule taken:
+- The options considered for the first-use and reload wait, besides the rule taken:
   - **A constant floor of 5 s.** It does not follow the timeouts an operator sets, and a deadline of 5 s or less is spent waiting and ends `504`.
   - **A smaller reserve**, a fixed expected compile time in place of the CPU limit. The number is as arbitrary as the floor, and with that much time or less left the wait is nothing again, so composed calls, hooks and lowered timeouts stay as they were.
   - **Measured compile times.** A restarted host has no history. An uploader decides how long its components take, so one principal could move an average for everyone, and a time stored per component needs a new stored field and is wrong after an engine upgrade or on another machine.
@@ -459,15 +459,15 @@ the failed check, and an error-level line says what that costs.
   while it waits is not charged against its quota.
 - A client that closes its connection mid-compile ends that compile; a retry compiles again.
 - An operator reset that cannot get a slot for its reseed answers `503` and changes nothing; the operator runs it
-  again. The reset is no longer cut by the request timeout: it answers when it finishes, after at most its quiesce,
+  again. The reset is not cut by the request timeout: it answers when it finishes, after at most its quiesce,
   one backstop and its reseed.
-- A verb-property write that races a change to the verb's registration answers `503` and is retried, where it used to
-  compile under the locks.
+- A verb-property write that races a change to the verb's registration answers `503` and is retried, rather than
+  compiling under the locks.
 - A deploy refused at the wasm permit after its compile ran is charged against its quota. Before, the permit came first.
 - Lowering the function-count limit does not refuse a component that is already in the compile cache.
 - A component whose data is spread sparsely over more than 1 MiB of a memory initializes by copying at each
   instantiation, instead of from a shared image.
-- Cache entries made before this change no longer match the fingerprint, and are recompiled.
+- Cache entries made under another fingerprint are recompiled.
 - A host on macOS has no compile memory bound and says so at boot. A Linux host whose probe finds the ceiling not
   enforced, or not attainable, refuses to start unless its operator sets `RESTACT_COMPILE_ALLOW_UNENFORCED`; it then
   has no compile memory bound, and every boot log says so.
@@ -518,16 +518,15 @@ the failed check, and an error-level line says what that costs.
    host itself if the child's OOM score could not be set.
 10. **A Wasmtime upgrade that raises a runner's cost past the ceiling** withdraws that runner at boot. The black-box
     suite registers both runners at the defaults, so this shows on the upgrade's pull request.
-11. **Closed (2026-12-08).** A reset whose quiesce timed out used to leave the wasm permits free during its reseed, so
-    a deploy of an already cached component, which needs no slot, could take a built-in's name before the reseed
-    registered it. Such a reset now refuses with `503` and changes nothing (ADR-0047, amendment 2026-12-08), at the
-    cost of letting a long invocation delay a reset.
+11. A reset whose quiesce times out refuses with `503` and changes nothing (ADR-0047), so a deploy of an already
+    cached component, which needs no slot, cannot take a built-in's name before the reseed registers it. The cost is
+    that a long invocation can delay a reset.
 
-12. *Amended 2026-12-23, accepted by Christopher Byrd (restactd#1716).* A first use that ends in `503` can hold a wasm execution permit, and under isolation a worker, for
+12. A first use that ends in `503` can hold a wasm execution permit, and under isolation a worker, for
     half of the time it had left, or longer where that time is more than twice the CPU limit.
     One that shares a compile can hold them longer still: it waits to its deadline while the compile runs, and answers `503` if that
     compile ends with nothing to share, no slot is free and its own limit has passed.
-13. *Amended 2026-12-23, accepted by Christopher Byrd (restactd#1716).* First uses are served in arrival order, so one principal's burst goes ahead of other principals'
+13. First uses are served in arrival order, so one principal's burst goes ahead of other principals'
     first uses.
 
 ## References
@@ -537,7 +536,7 @@ the failed check, and an error-level line says what that costs.
 - Follow-ups: restactd#1396 (confine the child), #1397 (a cgroup where one is delegated), #1398 (a compile-seconds
   quota), #1399 (the count's weights), #1400 (isolation workers exec the running binary).
 - ADR-0047 (operator clean reset); ADR-0125 D5 (the checkpoint's exemption from the request timeout).
-- ADR-0082 and its 2026-11-11 amendment; ADR-0119 (verified compile cache); ADR-0147 (attested codes).
+- ADR-0082; ADR-0119 (verified compile cache); ADR-0147 (attested codes).
 - ADR-0165 (request-body budget), ADR-0166 (connection cap and client deadlines), ADR-0170 (anonymous shares).
 - `host/src/compile_cache.rs`, `host/cwasm/src/lib.rs`, `host/src/wasm_exec/lifecycle.rs`, `host/src/process_exec.rs`,
   `host/src/lib.rs`.

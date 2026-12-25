@@ -6,11 +6,11 @@ summary: >-
 ---
 # ADR-0046 — The `atomic-invocation` consistency level (opt-in)
 
-Amended by [ADR-0208](0208-verb-side-object-delete.md) (2026-12-20): the atomic write set holds a verb's delete as well as its puts; a discarded set that held a delete answers `409 conflict` (nothing commits, the object remains, no `onDelete`), while a put-only discarded set stays silent.
+Amended by [ADR-0208](0208-verb-side-object-delete.md): the atomic write set holds a verb's delete as well as its puts; a discarded set that held a delete answers `409 conflict` (nothing commits, the object remains, no `onDelete`), while a put-only discarded set stays silent.
 
 Amended by [ADR-0161](0161-http-shaped-verbs-in-the-reference-host.md): an HTTP verb's frame is always atomic, whatever the consistency level.
 
-Amended by [ADR-0184](0184-filesystem-batch-rolls-back-on-error.md) (2026-11-24): the filesystem store's batch rolls back on a write error, so a fault short of a crash no longer leaves earlier keys written; the Fs-write-order and 2026-11-05 amendment text below describes the older behaviour.
+Amended by [ADR-0184](0184-filesystem-batch-rolls-back-on-error.md): the filesystem store's batch rolls back on a write error.
 
 ## Context
 
@@ -29,13 +29,13 @@ commit identically.
 
 ### Buffering extends to foreign writes
 
-In atomic mode a foreign `set-at` no longer commits mid-invocation: `ObjData` gains per-path
+In atomic mode a foreign `set-at` does not commit mid-invocation: `ObjData` gains per-path
 `ForeignBuf`s (snapshot loaded on first touch under a brief lock; capped at 32 distinct foreign
 paths per invocation, bounding the commit's lock set). The write-authorization core —
 **`check_object_write`**, factored out of `write_object_props` so both paths run literally the same
 gates — is applied at `set-at` time against the buffered view (a refusal still surfaces to the
 guest immediately), and `get-at` on a buffered path reads through the buffer: **read-your-writes
-now extends to foreign paths**.
+extends to foreign paths**.
 
 ### One commit point (`persist_atomic`)
 
@@ -47,9 +47,9 @@ the whole set** (logged): all-or-nothing where the conditional path drops per ke
 per-key write is applied; per-path semantics are preserved (a foreign commit stamps `$owner`
 first-writer-owns like the data-plane PUT it replaces; the bound buffered `set` does not stamp). Lifecycle reactions fire per changed object after all locks are released (a hook may
 re-enter `lock_for`). A trap still discards everything — `persist_object_data` only runs on
-success, which the buffering now makes complete.
+success, which the buffering makes complete.
 
-### `set-at-if` at this level (the set-at-if amendment)
+### `set-at-if` at this level
 
 The level and the `object-cas` feature ([ADR-0061](0061-atomic-conditional-writes-and-cas.md)) are mutually exclusive until a write-intent journal admits CAS into the atomic write set. A synchronous CAS commits against committed state, so under buffering it would durably commit a *reference* mid-frame while its buffered *referent* waits for frame end, and a mere trap would manufacture a durable dangling reference.
 
@@ -62,7 +62,7 @@ The draft's §consistency-txn and the `set-at-if` doc comment in `wit/object.wit
 
 ### Scope and stance (recorded limits)
 
-- **Observable guarantees only** (ADR-0013's framing): durability is implementation-defined. On the Fs store a process crash mid-apply can still leave a subset of the per-key files written (no journal; tracked as #229). MemStore is trivially atomic under the held locks, and on PostgreSQL the write set commits in one transaction (`put_attrs_batch`, [ADR-0050](0050-postgres-active-active-backend.md)). The level guarantees that no *refusal, trap, or limit failure* produces a partial commit.
+- **Observable guarantees only** (ADR-0013's framing): durability is implementation-defined. On FsStore the batch is all or none on any error it returns ([ADR-0184](0184-filesystem-batch-rolls-back-on-error.md)): shadows, stop at the first error, undo, one index append as the commit point ([ADR-0218](0218-object-index-append-only-log.md)). Only a process crash mid-batch, or a failed undo, can still leave earlier keys written (no journal; #229). MemStore is trivially atomic under the held locks, and on PostgreSQL the write set commits in one transaction (`put_attrs_batch`, [ADR-0050](0050-postgres-active-active-backend.md)). The level guarantees that no *refusal, trap, or limit failure* produces a partial commit.
 - **Fs write order.** `persist_atomic` applies the batch in the ascending lock order, so a prefix-parent holder lands before its children. A crash inside the batch can leave a reference without its referent. Applying creates before updates and descending path order within each class would restore referent-before-reference for prefix-parentage and update-references-create, and is only a partial fix (references live in opaque app data). The complete fix is the journal.
 - **Per-invocation, not per-tree** (`transactional` stays deferred): each composed frame commits at its own success, as ADR-0013 defines the level.
 - **All-or-nothing on commit-time races is deliberately harsher** than conditional's per-key drop: a racing writer that makes any part of the set inadmissible (e.g. wins a `final` write) discards the whole invocation's writes, keeping the trade indivisible.
@@ -75,7 +75,6 @@ The draft's §consistency-txn and the `set-at-if` doc comment in `wit/object.wit
 - `conditional` deployments are untouched: the default keeps every existing path byte-identical.
 - The factored `check_object_write`/`check_object_size` make the data plane, the buffered capability checks and the atomic commit the same decision core (the C1 posture).
 - Coverage: `scripts/cas-test.sh` (default and atomic adverts, the discard/commit matrix, the `set-at-if` refusal and `object-cas` withdrawal, on both backends) and conformance `CONS/ATOMIC-DISCARD`, keyed on the ADVERTISED level (a service property, not a feature token).
-- Amendment (2026-11-05, restact#947, #1109): a store failure at commit (a reload, a batch write or a write lock that cannot be taken) fails the call with `503` `unavailable`. At this level a reload or lock failure stores nothing; the batch is one transaction on PostgreSQL only, and on FsStore a batch that fails part-way can leave earlier keys written. Composed frames commit per frame. Under `conditional`, the same failures of the bound-instance, shared-scope or lock step answer the same `503`; the bound object commits (with its hook, event and stamp) before the shared scope, so a shared-scope failure can answer `503` after the bound write landed, and each foreign `set-at` has already written through. Policy drops at commit (`final`, `$policy`, size caps) stay silent per-key drops under `conditional`.
-- Amendment (2026-11-24, restactd#1793, [ADR-0184](0184-filesystem-batch-rolls-back-on-error.md)): on FsStore the batch is all or none on any error it returns (shadows, stop at the first error, undo, one index write as the commit point), so a `503` from a rolled-back batch is a known failure that stored nothing. Only a crash mid-batch, or a failed undo, can still leave earlier keys written (#229).
+- A store failure at commit (a reload, a batch write or a write lock that cannot be taken) fails the call with `503` `unavailable` (restact#947, #1109). At this level a reload or lock failure stores nothing, and a `503` from a rolled-back batch is a known failure that stored nothing. Composed frames commit per frame. Under `conditional`, the same failures of the bound-instance, shared-scope or lock step answer the same `503`; the bound object commits (with its hook, event and stamp) before the shared scope, so a shared-scope failure can answer `503` after the bound write landed, and each foreign `set-at` has already written through. Policy drops at commit (`final`, `$policy`, size caps) stay silent per-key drops under `conditional`.
 
 [ADR-0013]: 0013-consistency-and-transactions.md

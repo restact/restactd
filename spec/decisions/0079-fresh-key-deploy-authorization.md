@@ -8,8 +8,6 @@ summary: >-
 ---
 # ADR-0079 — Fresh-key verb deploy is authorized by the object-binding gate, not by ADR-0060
 
-Amended by [ADR-0215](0215-saving-code-over-an-inherited-verb.md): a `PUT :verb/code` over an inherited verb also creates at a fresh key, and is authorized as a creation plus `read` on the inherited code.
-
 ## Context
 
 [ADR-0060](0060-verb-redeploy-write-acl.md) closed verb *replacement*: a `POST /v1/modules` at an
@@ -36,10 +34,13 @@ runs on the upload path *before* the component is compiled and on every verb-mut
 write, as an ownership check against the object, independent of whether a registration exists. Two exemptions: an operator's root-scope `DELETE :verb/code` (removal introduces no code) skips the gate, and a rollback does not enforce ancestor ownership.
 ADR-0060 D1 stays exact-key-only and gains no fresh-key branch.
 
+A `PUT :verb/code` over an inherited verb also creates at a fresh key, and is authorized as a creation
+plus `read` on the inherited code ([ADR-0215](0215-saving-code-over-an-inherited-verb.md)).
+
 `implicit` is an *uncoupled* plane by definition (the gate's first line is `if
 !binding.is_coupled() { return Proceed }`) and cannot gate on object ownership without ceasing to
-be `implicit`. **Changed by ADR-0113:** `strict` is now the default on a host with authentication
-configured, so the gate applies to authenticated hosts without operator action; an explicit
+be `implicit`. `strict` is the default on a host with authentication configured
+([ADR-0113](0113-authenticated-host-defaults-to-strict-binding.md)), so the gate applies to authenticated hosts without operator action; an explicit
 `implicit` there boots with a `warning:`. `implicit` remains the default on a host with no
 authentication, where anonymous may write anyway.
 

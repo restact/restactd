@@ -9,10 +9,11 @@ summary: >-
 ---
 # ADR-0151 - Blob reference counting and reclamation (restactd#722)
 
-Amended by [ADR-0152](0152-residency-storage-quota.md): reclaim and overwrite credit the owner's stored bytes; the table keeps the name `object_counts`.
+Reclaim and overwrite credit the owner's stored bytes, and the per-owner table is named `object_counts`
+([ADR-0152](0152-residency-storage-quota.md)).
 
-Proposed 2026-11-05, from the design for restactd#722; Chris Byrd decided its open questions OQ-2 and OQ-3 on
-restactd#722 the same day. Amends ADR-0053 (the blob store is no longer write-once), ADR-0125 (D2: what
+Proposed 2026-11-05, from the design for restactd#722. Amends ADR-0053 (the blob store is no longer write-once),
+ADR-0125 (D2: what
 makes a snapshot reference-closed), ADR-0050 (schema, the first database triggers, mixed-version safety),
 ADR-0048 (the checkpoint now holds reclaim) and ADR-0100 (two metric rows). Replaces restactd#1000's B2
 "one deleter"; its B1, B3 and B5 stand. **No feature token and no `wit/`, x-restact extension schema or discovery change** (PostgreSQL does gain a database migration, 0014).
@@ -129,7 +130,7 @@ reclaim of the same bytes. `TRUNCATE` fires no row trigger, so `wipe_all` lists 
 1. `pg_advisory_xact_lock(PATH_LOCK_CLASS, hashtext(path))`, class `0x0722`, the two-int form, taken in
    hash order for every key of a write;
 2. the `object_attrs` rows;
-3. the owner counts (`object_counts`, to be `owner_holdings` in #183);
+3. the owner counts (`object_counts`);
 4. the `blob_refs` rows, in sha order. The trigger and the pre-lock take them in one
    `INSERT ... ON CONFLICT DO UPDATE ... ORDER BY sha` statement, because a lock-existing step followed by
    an insert inverts the order against a concurrent insert of a lower sha;
@@ -221,9 +222,8 @@ summary.
 
 ## Consequences
 
-- Disk is freed after overwrites, deletes, discarded writes and checkpoints. Quota is **not** credited
-  ("no credit on replace", ADR-0057): that belongs to restactd#183, which builds on D5's lock order and D6's
-  rules and a possible per-owner tally.
+- Disk is freed after overwrites, deletes, discarded writes and checkpoints. The owner's storage quota counts the
+  bytes held, so freeing them credits it ([ADR-0152](0152-residency-storage-quota.md)).
 - New `503`s, all rare: a commit for reclaimed bytes (retry), and a read that loses three races.
   `RESTACT_PG_RETENTION_SECS` now also bounds a pin's age.
 - A plain JSON write on Fs can wait for an exclusive flock holder.
@@ -261,7 +261,7 @@ change. The `/mcp` facet is invoke-only and unaffected.
   most once in 10 minutes and only under the exclusive index flock, where no writer has one; a leftover it misses
   waits for the next killed worker or the restart, and a batch's shadow (ADR-0184) always waits for the restart.
   They are not counted as reclaimed blobs.
-- Two overlapping holds would share one file; the admin lock prevents it today.
+- Two overlapping holds would share one file; the admin lock prevents it.
 
 ## References
 

@@ -29,7 +29,7 @@ write}` change from a single `Visibility` to a `Vec<Subject>`: each action is a 
 matchers, and `Policy::allows(action, principal)` grants iff **some** matcher in the list admits the
 principal (default-deny; an empty list admits no one). This is exactly the model `PropAcl` and
 `ObjectPolicy` already use, so the engine (`Subject::matches`) is shared and the three policy surfaces
-now speak one vocabulary. `public`/`owner` remain the common case. A verb born through `POST /v1/modules` is owner-only for
+speak one vocabulary. `public`/`owner` remain the common case. A verb born through `POST /v1/modules` is owner-only for
 `read`, `execute` and `write` (`Policy::owner_only`, ADR-0108); `Policy::default_for` keeps the
 public-read/execute, owner-write profile for other sites.
 
@@ -40,12 +40,12 @@ trusted-forwarded-identity path (symmetry with `RESTACT_TRUSTED_ROLES_HEADER`/`_
 `Subject::Group(g)` matches against it. The `groups` value is propagated to the process-isolation
 worker in `WireRequest`, so matchers behave identically on both executor backends.
 
-**3. Backward-compatible wire + storage format.** The persisted `DeploymentRecord.{read,execute,
-write}` change from `String` to `Vec<String>`, but a custom `de_string_or_vec` deserializer loads a
-pre-existing single-string record (`"public"`) as a one-element list — **no migration step**. The
+**3. Wire + storage format.** The persisted `DeploymentRecord.{read,execute,
+write}` are `Vec<String>`, and a custom `de_string_or_vec` deserializer loads a single-string record
+(`"public"`) as a one-element list, so there is **no migration step**. The
 management plane (`PUT …/policy`) accepts either a bare matcher string or an array of matcher strings
 per action; `GET …/policy` renders a single matcher as a string and a multi-matcher list as an array.
-So the simple case looks exactly as before on the wire. Parsing stays **fail-closed**: an unrecognized
+So a single matcher is a bare string on the wire. Parsing stays **fail-closed**: an unrecognized
 matcher (`"Owner"`, `claim:` without `=`, an unknown prefix) or an empty list is a `400`
 (`Subject::try_parse`), never a silent deny-all or open-up. On the lenient persisted-record load path,
 an unknown token parses to `Subject::Never` (denies), never to public.
@@ -63,21 +63,21 @@ OpenAPI extension gains `group:` (it already governed the per-property ACL / `$p
   IdP's claims instead).
 - A dedicated `groups` field (vs `claim:groups=…`) is the correct shape for a multi-valued claim and
   matches how `roles`/`scopes` are already handled.
-- The string-or-array shim keeps every existing deployment manifest, management client, and test
-  working unchanged while enabling the richer form — the same "simple stays simple" posture as the
+- The string-or-array shim lets a deployment manifest or management client that uses a single matcher
+  work unchanged beside the richer form — the same "simple stays simple" posture as the
   rest of the profile.
 
 ## Consequences
 
-- `host/src/policy.rs`: `Visibility` is removed (its public/owner semantics are now `Subject::Public`/
-  `Subject::Owner`); `Policy` holds `Vec<Subject>`; `Subject` gains `Group` + `try_parse` (strict).
+- `host/src/policy.rs`: `Policy` holds `Vec<Subject>` (public and owner are `Subject::Public`/
+  `Subject::Owner`); `Subject` has `Group` + `try_parse` (strict).
   `host/src/auth.rs`: `Principal.groups` + `TrustedHeaders.groups_header`. `host/src/store.rs`:
   `DeploymentRecord` policy fields are `Vec<String>` with `de_string_or_vec`. `management.rs`,
   `wasm_exec/{deploy,lifecycle}.rs`, `process_exec.rs` and `lib.rs` carry the list form.
 - A persisted *empty* action list loads as deny-all (fail-closed, recoverable by the owner via
   `PUT …/policy` since `write` keeps its own list) rather than re-defaulting open; documented in
   `docs/configuration.md`.
-- A verb owner who re-policies `execute` to a role/group list **no longer implicitly retains execute**
+- A verb owner who re-policies `execute` to a role/group list **does not implicitly retain execute**
   unless they also match it — `execute:[role:editor]` denies the owner-without-the-role. `write`
   still defaults to `[owner]`, so the owner can always re-policy. This is intended (the policy author
   chose role-based execute) and documented in `docs/http-api.md`.

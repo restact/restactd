@@ -8,11 +8,7 @@ summary: >-
 ---
 # ADR-0022 — Structural hardening invariants
 
-**Amended by [ADR-0168](0168-loaded-component-cache-byte-bound.md) (2026-11-17):** item 8's content-hash cache is byte-bounded: an entry can be evicted and is then reloaded, from the disk cache or, when it must compile, in a deploy-class turn.
-
-**Amended (2026-12-05):** item 12 records how a trapped frame is charged on the tenant quota, and item 10's one-budget bound holds only while the frames return.
-
-**Amended (2026-12-08):** item 12's forfeit also reaches a killed isolation worker's charge: the worker reports each forfeit to the parent as a frame ([ADR-0180](0180-workers-hold-no-compile-cache-key.md), amendment 2026-12-08).
+**Amended by [ADR-0168](0168-loaded-component-cache-byte-bound.md):** item 8's content-hash cache is byte-bounded: an entry can be evicted and is then reloaded, from the disk cache or, when it must compile, in a deploy-class turn.
 
 ## Context
 
@@ -23,10 +19,9 @@ together rather than as one ADR each.
 
 ## Decisions
 
-1. **Guest-supplied ABI lengths (SEC-C1) — retired.** The core-module `restact` byte ABI clamped
-   guest `(ptr, len)` reads before host allocation. That path no longer exists
-   ([ADR-0024](0024-js-scripting-embed-interpret.md)): every verb is a wasip2 component, which has
-   no guest-supplied host-buffer length. The label survives as an anchor only.
+1. **Guest-supplied ABI lengths (SEC-C1).** Every verb is a wasip2 component
+   ([ADR-0024](0024-js-scripting-embed-interpret.md)), so there is no guest-supplied host-buffer
+   length to clamp. The label survives as an anchor only.
 
 2. **Policy parsing fails closed (SEC-H3).** An unrecognized matcher must never widen access. On a
    write (`PUT …/policy`, deploy) an unknown matcher is rejected `400` (`Subject::try_parse` /
@@ -55,14 +50,8 @@ together rather than as one ADR each.
    The body is intentionally not part of the key: the same key on the same route replays, per the
    idempotency contract.
 
-7. **`repo_doc` serves a documentation allowlist only (SEC-H4).** The in-repo doc server is an axum
-   fallback that serves only doc/markup/example-source extensions; lockfiles and build scripts
-   (`.lock`, `.sh`, `.py`) and anything else return 404 even inside a safelisted directory. It was
-   mounted only when the built-in site was on ([ADR-0106](0106-builtin-site-off-by-default.md)); the
-   site and `repo_doc` are gone ([ADR-0194](0194-no-builtin-site.md)).
-   The safelisted directories are `docs`, `openapi`, `examples`, `conformance` and `wit`; `spec`
-   was dropped before the first public release, since the site links nothing there. A request
-   must resolve inside the safelisted directory it names, and that directory strictly inside the root.
+7. **No repository files are served (SEC-H4).** The host has no built-in site and no in-repo
+   documentation server ([ADR-0194](0194-no-builtin-site.md)).
 
 8. **Lazy verb compilation (PERF-C2).** The registry indexes a deployment without compiling it:
    `imports` is persisted on the `DeploymentRecord`, and the runnable artifact is compiled on first
@@ -106,8 +95,7 @@ together rather than as one ADR each.
     time: a frame that ran a call-free stretch before trapping is charged R fuel for each nanosecond it ran,
     even if a body dense in operators the compiler removes counted more.
 
-    Under process isolation the worker also sends each forfeit to the parent as it happens (ADR-0180, amendment
-    2026-12-08), so a worker the parent kills before its reply is charged its root fuel limit plus the forfeits
+    Under process isolation the worker also sends each forfeit to the parent as it happens (ADR-0180), so a worker the parent kills before its reply is charged its root fuel limit plus the forfeits
     it reported; a normal reply carries the sum in its own measure and is not charged twice.
 
     The shared invocation pool still takes the stale refund, so a caller receives a child's trap as an
@@ -117,7 +105,7 @@ together rather than as one ADR each.
     error of its own, or that a host call ended, was measured at a call that saved the counter, and is
     charged what it burned.
 
-    Measured on odyssey (2026-12-05), peak over three runs: empty countdown 9.2, i32.add chain 36.6,
+    Measured on odyssey, peak over three runs: empty countdown 9.2, i32.add chain 36.6,
     local.get/local.set shuffles 33.1, i32.load/i32.store 27.8 fuel/ns. R is 120 fuel/ns, 3.3 times the peak,
     and the test alarms if any shape exceeds R/2 = 60. R times the 2 s default wall is 240G, past the 100G
     per-verb fuel ceiling, so in practice a wall stop is charged its whole grant and the cap mainly bounds
@@ -136,4 +124,4 @@ together rather than as one ADR each.
   = deny on production code (tests excepted via `clippy.toml`), so the panic-/unsafe-free property is
   checked, not just maintained. Two reviewed `unsafe` sites exist, both in the small `restact-cwasm` crate (`host/cwasm`):
   `Component::deserialize`, reached only after an HMAC check, and the startup step that marks inherited descriptors
-  close-on-exec ([ADR-0119](0119-verified-compile-cache.md) D7 and its 2026-11-18 amendment); `scripts/check-unsafe.sh` fails on any other.
+  close-on-exec ([ADR-0119](0119-verified-compile-cache.md) D7); `scripts/check-unsafe.sh` fails on any other.

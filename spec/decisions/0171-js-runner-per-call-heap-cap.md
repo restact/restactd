@@ -10,13 +10,6 @@ summary: >-
 # ADR-0171 — A per-call heap cap in the JS runner's frame
 
 **Status.** Accepted 2026-11-12, a coordinator design under Chris Byrd's standing approval of the scope of #1428.
-D9 and D10 were added on 2026-11-17, with the sentences in D6, Alternatives considered, Consequences, Channel
-reach and Residual risk that depend on them, approved by Christopher Byrd on restactd#1238, 2026-11-17. D4 was amended by ADR-0179 on 2026-11-17, within the
-maintainers' standing approval of restactd#1239: exhaustion is `memory-limit`, and the sentences below that
-depended on it moved with it. D11 and the changes it carries (the premise, Context, D2, D8's second half, the
-alternatives and the residual risk) were added on 2026-12-08 by Chris Byrd's ruling on restactd#1998. On 2026-12-09, by his
-ruling of 2026-12-08 on restactd#2035, the residual-risk bullet on a caught exhaustion moved with ADR-0179 D4, D5 and D9: a call that
-met a refused allocation is `memory-limit` whatever the script did next.
 **Amends:** ADR-0024 (the runner frame). **Feature token:** none (D7). **Driven by:** an embedder with no memory
 limiter, such as a jco host, which cannot honour a deploy's memory limit below the runner's fixed 24 MiB heap. **No `wit/`, x-restact schema, registry, draft or discovery change.**
 
@@ -53,8 +46,8 @@ verb has to travel with the call.
   because it would leave the counting allocator no room for even a trivial script. An embedder must refuse a deploy limit below 1 MiB.
 - **D4 — Exhaustion answers `memory-limit` (`507`), at the cap and at 24 MiB alike.** The message is
   `script heap limit exceeded` when the runner's cap refuses (`memory limit exceeded` when the store limit binds
-  first), and the code never depends on whether a cap was sent. Amended by ADR-0179, which
-  records the counting allocator that makes the refusal observable and the precedence with `cpu-budget`.
+  first), and the code never depends on whether a cap was sent. ADR-0179 records the counting allocator that makes the
+  refusal observable and the precedence with `cpu-budget`.
 - **D5 — Validate mode (`0x02`) accepts the flag** and applies the cap to its compile, so an embedder can
   validate under the call's cap. A source too large to compile in the cap is a `syntax-error` naming "out of
   memory".
@@ -65,9 +58,9 @@ verb has to travel with the call.
   verb's `maxMemoryBytes`.
 - **D7 — Not a WIT or standard change.** The frame is private to the runner. The Python runner is out of scope.
 - **D8 — The parsed frame borrows the payload,** so a call holds no second copy of a large input (inputs up to
-  10 MiB fit the default 32 MiB store limit, 11 MiB do not). The minted-code clear that D8 once added to
-  `invoke` is withdrawn: an instance serves one call (D11), so the set it would clear is never carried to a
-  second one (ADR-0147).
+  10 MiB fit the default 32 MiB store limit, 11 MiB do not). `invoke` does not clear minted codes: an instance serves
+  one call (D11), so the set is never carried to a second one
+  (ADR-0147).
 - **D9 — The runner declares a linear-memory maximum of 2560 pages (160 MiB).** `examples/js-runner/build.rs`
   passes `--max-memory` to the linker for wasm32 builds, and it survives the component linker: the built
   core module prints `(memory 19 2560)`. An embedder with no store limiter, such as a jco host, then gets an

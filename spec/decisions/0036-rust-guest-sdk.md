@@ -21,34 +21,35 @@ the host imports through fully-qualified `bindings::rest_act::plugin::…` paths
 verbatim in every crate and is the first thing a newcomer trips over.
 
 A reusable **`restact-sdk`** wrapper crate (a `Verb` trait, `log`/`compose` helpers, an `export_verb!`
-macro) lets a verb crate avoid the raw `bindings` module. It was blocked on a `wit-bindgen` snag: the reusable cross-crate export path (`pub_export_macro`) is what
-lets one crate generate the bindings and downstream crates emit the single component `invoke` export,
-but on the pinned `wit-bindgen` 0.44 it fails to compile.
+macro) lets a verb crate avoid the raw `bindings` module.
 
 ## Decision
 
 Ship **`sdk/rust/`** (`restact-sdk`), a thin, faithful wrapper crate.
 
-**1. Generate the bindings once, with `pub_export_macro`, inside a `bindings` module.** The crate
-calls `wit_bindgen::generate!({ … pub_export_macro: true, export_macro_name: "__export_verb_impl",
-default_bindings_module: "restact_sdk::bindings" })`. Downstream verb crates depend on `restact-sdk`,
-never on `wit-bindgen` directly.
+**1. Generate the bindings once, in the SDK's `build.rs`.** `sdk/rust/build.rs` calls
+`wit_bindgen_rust::RustWasm::generate_to_out_dir` for the world the enabled Cargo feature selects, with
+`pub_export_macro`, and copies the result to `OUT_DIR/bindings.rs`. `wit-bindgen-rust` is a build
+dependency and `wit-bindgen` 0.64 (`default-features = false`) supplies only the runtime (restact#233).
+Downstream verb crates depend on `restact-sdk`, never on `wit-bindgen` directly.
 
-**2. The blocker, and the fix.** With `pub_export_macro: true`, wit-bindgen 0.44 emits, for a world
-that exports a freestanding function, both `#[macro_export] macro_rules! __export_world_<world>_cabi`
-(which `#[macro_export]` plants at the **crate root**) *and* a sibling `pub use
-__export_world_<world>_cabi;`. When `generate!` runs at the crate root those two bind the same name in
-the same scope → `error[E0255]: defined multiple times`. The fix is to run `generate!` **inside a
-`pub mod bindings`**: `#[macro_export]` still plants the macro at the crate root, but the `pub use`
-now lands at `bindings::__export_world_<world>_cabi` — a different path, no collision. (This is exactly
-why `cargo-component`, which always generates into a `bindings` module, never hit it.) No `wit-bindgen`
-version bump is needed; the crate stays on the repo-pinned 0.44.
+**2. The bindings are included inside `pub mod bindings`.** The generated code emits
+`#[macro_export] macro_rules! __export_world_<world>_cabi` (which `#[macro_export]` plants at the
+**crate root**) and a sibling `pub use` of it. Included at the crate root those two bind the same name in
+one scope (`error[E0255]`), so the `include!` inside the module is load-bearing. `restact_sdk::bindings`
+is also the path `export_verb!` and the `object`/`caller` wrappers name. `rust-version` is 1.88, set by
+the wasm-tools 0.262 build dependencies. `make sdk-abi-check` (goldens in `sdk/rust/abi-golden/`) pins
+the imports and exports of the generated components. The goldens leave out `wasi:clocks`: std and the
+wasip1 adapter import the clocks and the functions change with the toolchain, so no golden records
+them, even for a verb that reads a clock itself. The cargo-component examples depend on
+`wit-bindgen-rt` 0.44, the last release of that crate: cargo-component 0.21.1 emits
+`wit_bindgen_rt::` calls, and wit-bindgen 0.64 keeps its runtime at `wit_bindgen::rt`.
 
 **3. World selection is by Cargo feature, so the capability manifest stays exact.** A verb's world IS
 its deny-by-default capability manifest ([ADR-0009]), so the SDK must never silently widen it. One
-feature-gated `generate!` arm per world: *(none)* → `plugin`; `compose` → `plugin-compose`; `object`
+world per feature set: *(none)* → `plugin`; `compose` → `plugin-compose`; `object`
 → `plugin-object`; `compose,object` → `plugin-object-compose`; and `event` (which implies `object`) →
-`plugin-object-event` / `plugin-object-compose-event`. Exactly one arm compiles, each emitting the
+`plugin-object-event` / `plugin-object-compose-event`. Exactly one world is generated, each with the
 same `invoke` export. `log` is always available (ambient); `compose` only under the `compose` feature.
 
 **4. The surface.** A `Verb` trait (`fn invoke(Payload) -> Result<Payload, Error>`), `log` +
@@ -56,7 +57,7 @@ same `invoke` export. `log` is always available (ambient); `compose` only under 
 constructor trait (`invalid_input`/`not_found`/`new`), and `export_verb!(MyVerb)` — which wires a
 `Verb` impl to the generated `Guest` export macro, emitting the single component `invoke` shim. The
 gated `object` capability has an ergonomic `restact_sdk::object` module under the `object` feature
-(get, set, get_at, set_at, set_at_if, shape, get_bytes, query, path), and the ambient `identity`
+(property reads, writes and removal, binary values, `shape`, `query`, `path` and object delete), and the ambient `identity`
 capability is `restact_sdk::caller`.
 
 **5. Toolchain-free build.** Because the SDK carries the wit-bindgen export, a verb crate builds with
@@ -75,9 +76,7 @@ so drift is a copy mistake, not an evolution.
 
 ## Rationale
 
-- The module-wrapping fix is minimal, local, and keeps the repo on its single pinned `wit-bindgen`/
-  `wit-bindgen-rt` 0.44 (consistency with `examples/*`, the JS/Python runners, and the host's expected
-  ABI) rather than chasing a version where the upstream emit is changed.
+- Generating in `build.rs` and including inside a module needs no change to the upstream emit.
 - Feature-per-world preserves the auditable, deny-by-default manifest that is the whole point of having
   separate worlds — an SDK that always imported `compose` would over-grant every leaf verb.
 - Dropping the `cargo-component` requirement lowers the authoring barrier further: a verb is a
@@ -87,7 +86,7 @@ so drift is a copy mistake, not an evolution.
 
 - New crate `sdk/rust/` (excluded from the host workspace, like `examples/`; its `Cargo.lock` is
   committed — force-added past the repo-wide `Cargo.lock` `.gitignore`, as the example locks already
-  are — so the load-bearing `wit-bindgen 0.44.0` pin is frozen). Two worked examples —
+  are — so the `wit-bindgen` pins are locked). Two worked examples —
   `examples/word-count-sdk` (the `plugin`-world function, the SDK counterpart to `examples/word-count`)
   and `examples/summarize-sdk` (a `compose`-feature action that composes a callee) — build via
   `scripts/build-examples.sh` (a dedicated `cargo build --target wasm32-wasip2` pass; their artifacts
@@ -102,28 +101,9 @@ so drift is a copy mistake, not an evolution.
 - `sdk/README.md` documents the SDK path as shipped; the frozen WIT world and the host are unchanged.
 - Not offered: a published-crate release (example deps are `path = "…/sdk/rust"`) and non-Rust SDKs.
   The JS/Python tiers ([ADR-0024]/[ADR-0025]) remain the no-toolchain authoring path.
-- **Alternative considered, rejected:** bumping `wit-bindgen` to a release where the cross-crate emit
-  differs — rejected because the module-wrapping fix works on the pinned 0.44, avoiding version drift
-  across the repo for no functional gain. Also rejected: a macro that runs `generate!` *in the consumer
-  crate* (inline WIT) — it would force every verb crate to depend on `wit-bindgen` and re-emit the
-  bindings, defeating the "depend only on the SDK" goal.
-
-## Amendment (2026-10-27, restact#233): bindings generated in `build.rs`
-
-The bindings are generated by `sdk/rust/build.rs`, which calls `wit_bindgen_rust::RustWasm::generate_to_out_dir`
-for the world the enabled Cargo feature selects and copies the result to `OUT_DIR/bindings.rs`. `src/lib.rs`
-`include!`s that file inside `pub mod bindings`. `wit-bindgen-rust` is a build dependency and `wit-bindgen` 0.64
-(`default-features = false`) supplies only the runtime. The 0.44 pin and the `generate!` arms in `lib.rs` are
-gone. The generated code still emits `#[macro_export] macro_rules! __export_world_<world>_cabi` and a sibling
-`pub use` of it, which collide (E0255) if included at the crate root, so the `include!` inside `pub mod bindings`
-is load-bearing, as the `generate!` wrapper was. `restact_sdk::bindings` is also the path `export_verb!` and the
-`object`/`caller` wrappers name. `rust-version` is 1.88, set by the wasm-tools 0.262 build dependencies. The generated components import and export exactly what they did on 0.44
-(`make sdk-abi-check`, goldens in `sdk/rust/abi-golden/`). The goldens leave out `wasi:clocks`: std and the
-wasip1 adapter import the clocks and the functions change with the toolchain, so no golden records them, even for a
-verb that reads a clock itself.
-
-The cargo-component examples still depend on `wit-bindgen-rt` 0.44, the last release of that crate: cargo-component
-0.21.1 emits `wit_bindgen_rt::` calls, and wit-bindgen 0.64 keeps its runtime at `wit_bindgen::rt`.
+- **Alternative considered, rejected:** a macro that runs `generate!` *in the consumer crate* (inline WIT).
+  It would force every verb crate to depend on `wit-bindgen` and re-emit the bindings, defeating the
+  "depend only on the SDK" goal.
 
 [ADR-0009]: 0009-layered-capability-interfaces.md
 [ADR-0022]: 0022-review-hardening-decisions.md

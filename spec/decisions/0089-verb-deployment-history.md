@@ -102,7 +102,7 @@ PG peer nodes serving old code), is **quota-metered like any deploy**, and is re
 `property_op`'s `is_verb_mutation` list so the [ADR-0030]/[ADR-0079] object-binding gate applies
 — an unregistered verb-mutating (prop, method) pair silently skips that gate.
 
-**Rollback exemption (amendment).** Rollback is exempt from the object-binding gate's ancestor-ownership requirement, in every
+**Rollback exemption.** Rollback is exempt from the object-binding gate's ancestor-ownership requirement, in every
 coupled mode (`auto-create` and `strict`; `implicit` was never coupled). Without the exemption a
 write-granted non-owner could read history yet never act on it, leaving no human remediation path
 for a verb deployed onto an object the human does not own. The gate exists to stop a caller

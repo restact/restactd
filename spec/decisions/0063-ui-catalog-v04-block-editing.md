@@ -8,10 +8,9 @@ summary: >-
 # ADR-0063 — UI catalog v0.4: block editing (edit/compose/move/remove facets, runs, block nodes)
 
 Normative rules live in [`../registries/ui-catalog-nodes.md`](https://github.com/restact/restact/blob/main/registries/ui-catalog-nodes.md)
-(facet contracts, node entries); this record keeps the design choices and their rationale. Later
-amendments: carrier sets widened by ADR-0069 and ADR-0073; the rejected "client-side markdown
-rendering" alternative is reversed for *display only* by ADR-0103 (editing capture and shorthand
-serialization stay as decided here).
+(facet contracts, node entries); this record keeps the design choices and their rationale. ADR-0069
+and ADR-0073 widen the carrier sets. ADR-0103 renders markdown on the client for *display only*
+(editing capture and shorthand serialization stay as decided here).
 
 ## Context
 

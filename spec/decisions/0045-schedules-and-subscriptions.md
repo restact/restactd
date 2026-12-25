@@ -50,12 +50,12 @@ precedent). One persisted record type (`RegistrationRecord`, `registrations.json
   denial-of-wallet floor. A subscription topic must be an addressable object path (or an `@host/…`
   topic, [ADR-0048](0048-durable-checkpoints-and-host-events.md)).
 - Per-tenant caps: `RESTACT_MAX_SCHEDULES` / `RESTACT_MAX_SUBSCRIPTIONS` (default 32) → `429`.
-- Per-principal write cap (2026-11-19): at most `RESTACT_MAX_REGISTRATION_WRITES_PER_PRINCIPAL` (default 4; `0`/`off`
+- Per-principal write cap: at most `RESTACT_MAX_REGISTRATION_WRITES_PER_PRINCIPAL` (default 4; `0`/`off`
   disables; junk refuses boot) creates and deletes in flight per authenticated principal on a node; over it `429`
   `quota` with `Retry-After: 1`, nothing done. Firings take no slot.
 - M3: registration is a mutation — anonymous is refused `401` once any auth is configured.
-  (2026-11-04: on an auth-configured host an anonymous caller also owns no registrations: the
-  list is empty and an item `GET` is `404`, neither reading the registry.)
+  On an auth-configured host an anonymous caller also owns no registrations (the
+  list is empty and an item `GET` is `404`, neither reading the registry).
 - **Topic read gate** ([ADR-0110](0110-verb-subscriptions-read-gate.md), feature
   `verb-subscriptions-read-gate`): registration refuses a topic the requester cannot read with
   `404 not-found` (`403 forbidden` when only the subject-only registrant is refused).
@@ -77,8 +77,8 @@ from invoking it directly.
   `last_fired + interval <= now` → fire once and set `last_fired = now` — persisted per firing, so
   a restart resumes the cadence with **at most one catch-up firing, never a burst** of missed
   intervals. The first firing is one interval after registration (registering is not itself an
-  invocation). Firings run in a bounded pool that is fair across owners (see the amendment
-  below).
+  invocation). Firings run in a bounded pool that is fair across owners (see the pool
+  section below).
 - **Subscriptions:** the event bus gains a **global tap** (a broadcast over every non-captured
   publish; worker-captured events reach it on parent republish, so isolation works for free). The
   delivery loop matches **exact topic** (+ the optional event-name filter; no ancestor-prefix
@@ -115,9 +115,9 @@ bounded amplification, owner-billed, kill-switchable; the registrant quota is th
 - Coverage: `scripts/schedule-test.sh` (black-box, both backends) and conformance
   `REG/SCHEDULE-CRUD` + `REG/SUBSCRIPTION-FIRES` gated on the tokens.
 
-## Amendment (2026-11-04): firings run in a bounded per-owner-fair pool
+## Firings run in a bounded per-owner-fair pool
 
-**Accepted 2026-11-05.** A serial sweep lets one owner's target that runs to its wall limit delay
+A serial sweep lets one owner's target that runs to its wall limit delay
 every other owner's firings and stall the subscription loop, so the event tap lags. The rule:
 
 - The loops reserve room, then claim synchronously (the schedule `last_fired` advance, and for a
@@ -139,7 +139,7 @@ every other owner's firings and stall the subscription loop, so the event tap la
   due, and a skipped subscription event records no min gap and takes no claim, so a peer with room
   can still take it.
 - A firing that is queued but has not started is lost on a crash or restart, as a firing in
-  progress is today.
+  progress is.
 - A firing re-checks that its registration still exists when it runs, so one deleted while queued
   does not run.
 

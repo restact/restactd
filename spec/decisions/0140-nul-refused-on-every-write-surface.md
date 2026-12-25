@@ -9,10 +9,8 @@ summary: >-
 ---
 # ADR-0140 — U+0000 is refused on every write surface (restactd#863)
 
-Proposed 2026-11-03; accepted 2026-11-03. Driven by restactd#863 (raised in the #808 design).
-Ruling: Nathan, 2026-11-03 — refuse on every write surface, every store, `400 invalid-input`,
-before any side effect; stored data keeps loading; no escaping. He approved the rulings in
-Decisions (D3-D5) the same day. Amends ADR-0136 (D2) and ADR-0102 (D1). No feature token.
+Proposed 2026-11-03; accepted 2026-11-03. Driven by restactd#863 (raised in the #808 design). Amends ADR-0136 (D2) and
+ADR-0102 (D1). No feature token.
 **No `wit/` change.**
 
 ## Context
@@ -40,20 +38,20 @@ operation that never settled.
   also refuses what is beyond store parity: a secrets-mount `value` and a `$policy` matcher holding
   U+0000 are `400`.
 - **D3 — URL paths.** A path containing `%00` is `400` on all methods, reads and deletes included
-  (ruling Q1), before authentication. Only the path is checked, never the query string: verb input
+ , before authentication. Only the path is checked, never the query string: verb input
   travels in `?input=` and is not covered.
 - **D4 — Not refused.** Verb input and output, blob bytes, script source, async and idempotency
-  results (bytea), and event `data` (stored as JSON text with the escape intact; ruling Q2, so no
+  results (bytea), and event `data` (stored as JSON text with the escape intact, so no
   `wit/` change).
 - **D5 — Async operation errors.** U+0000 in a recorded error's code or detail is replaced with
-  U+FFFD (ruling Q3): the caller already holds a `202`, so nothing can be refused. Grant create and
-  renew refuse a credential snapshot holding U+0000 with `400` (ruling Q6).
+  U+FFFD: the caller already holds a `202`, so nothing can be refused. Grant create and
+  renew refuse a credential snapshot holding U+0000 with `400`.
 - **D6 — Stored data.** No boot or read check; a field a write carries over is not re-validated.
   Objects or verbs a pre-ADR file-store host stored at a U+0000 path become unaddressable.
   A property it stored under a U+0000 name stays readable but cannot be removed on its own (the
   removal is a write naming it); deleting the whole object is the clean-up.
 - **D7 — No token, no standard change.** A restriction, not a capability; an off-switch would
-  restore the divergence. No draft or spec sentence (ruling Q4). Precedent: ADR-0136 D6, #808,
+  restore the divergence. No draft or spec sentence. Precedent: ADR-0136 D6, #808,
   ADR-0102's bound.
   No conformance check: a server that accepts U+0000 is still conformant, and with no feature token
   a check could not be discovery-gated. The host's own tests carry the rule.
@@ -66,7 +64,7 @@ bad body answer alike.
 
 ## Alternatives considered
 
-Escaping (ruled out; breaks read-back and canonical equality); store-layer refusal (too late,
+Escaping (breaks read-back and canonical equality); store-layer refusal (too late,
 after side effects, and silently dropped on the buffered path); PG error mapping (inverts the
 divergence); refusing `%00` in the query (refuses verb input); refusing all C0 controls (refuses
 real data).
@@ -87,7 +85,7 @@ host `/mcp` facet is invoke-only, tool arguments unaffected; plugins: cheat-shee
 
 A future write surface that bypasses the choke points; legacy file-store data at U+0000 paths.
 
-## Read-side note (2026-11-05, restactd#937; Chris)
+## Reads (restactd#937)
 
 A read parameter holding U+0000 matches nothing; an order-by key holding it orders as absent. On
 PostgreSQL this is done before the bind: a predicate with a NUL answers an empty
@@ -98,8 +96,7 @@ not found, so the exchange is `401 invalid_grant` as on Mem and Fs.
 
 Exceptions: `GET /v1?prefix=` and URL paths are refused `400` on every store (`?prefix=` by object_list's own check, paths by D3), before any
 store is reached. A verb-tier prefix (`obj.query`, native `query`) holding U+0000 is refused the same way:
-the invocation fails with `invalid-input` before the store (amendment of 2026-12-15 to
-[ADR-0071](0071-verb-object-query.md); the prefix used to reach the store and answer an empty page).
+the invocation fails with `invalid-input` before the store ([ADR-0071](0071-verb-object-query.md)).
 
 ## References
 

@@ -9,15 +9,11 @@ summary: >-
 ---
 # ADR-0129 — Per-principal object-count quota (restact#391)
 
-Amended by [ADR-0152](0152-residency-storage-quota.md): the per-owner tally gains a bytes dimension.
-
-Amended by [ADR-0189](0189-remove-auto-create-binding.md): a deploy never creates an object, so the "auto-create at deploy" creation site and D4's deploy case no longer apply.
-
 Accepted 2026-10-27. Driven by restact#391. The scope: an
 object count, one environment variable, checked when an object is created, shipped before the
 open-source release; the byte ledger (restact#183) comes after the release. The design decisions:
 the count follows `$owner`, in `runs_as=owner` frames too (D1), and the cap is off by default
-(D6). Not implemented.
+(D6). The per-owner tally also has a bytes dimension ([ADR-0152](0152-residency-storage-quota.md)).
 
 Amends [ADR-0044](0044-runs-as-owner.md) §4 ("billing does not switch"): fuel and calls stay the
 real caller's, but an object created in a `runs_as=owner` frame counts against the verb's owner
@@ -44,7 +40,7 @@ Objects are created at these sites, each of which already calls `ExecCtx::admit_
 object's write lock after its authorization gates:
 
 - the shared write core: a data-plane `PUT`, the verb tier's `set-at`, `set-at-if` and bound `set`,
-  native verbs (which call the same `set_at`), and auto-create at deploy;
+  and native verbs (which call the same `set_at`). A deploy never creates an object (ADR-0189);
 - the binary-value write and the secrets-mount value write;
 - a verb invocation's commit, per key or as one atomic batch, which runs admission again as the
   race backstop for the check made at the call.
@@ -63,7 +59,6 @@ charged to the `$owner` it stamps, which is the principal of the frame that crea
 | a delegated token | its subject (the user), not the actor |
 | a `runs_as=owner` frame | the verb's owner |
 | a lifecycle hook, a schedule or a subscription | the registrant |
-| auto-create at deploy | the deployer |
 | an anonymous caller | the one shared `anonymous` principal |
 
 The charge can't be aimed at someone else. Ownership is fixed ([ADR-0111](0111-ownership-is-fixed-admin-reown.md)):
@@ -86,7 +81,7 @@ it. That bounds anonymous growth across the host, H3's anonymous planting includ
 creator can use up the count for all the others. A host that needs anonymous creation at scale
 requires authentication, or creates through a runs-as-owner verb.
 
-**No operator exemption.** No quota exempts the operator today, and the ancestor-claim operator
+**No operator exemption.** No quota exempts the operator, and the ancestor-claim operator
 signal (ADR-0118) does not extend to the count. Bulk seeding raises the cap or turns it off. An
 operator's reown, over HTTP or `restactd reown`, is never refused by the count (D2): it moves
 objects, it doesn't create them.
@@ -198,8 +193,6 @@ limit, the count, the ancestry probe, then the store write.
 - **Secrets mount.** The count is checked before the backend value is written. A refusal at the
   store write takes the same path as a failed reference write (restact#592), so no backend value is
   left without its reference.
-- **Deploy with auto-create.** The deploy is refused `429 quota` and stores nothing. A deploy that
-  fails after creating its object discards it, which credits the count.
 
 ### D5. The refusal
 
@@ -292,7 +285,7 @@ on a host without one, object creation stays unbounded (R8).
   different count. Rejected.
 - **Keep counts only while a cap is set.** Turning the cap on would then need a rebuild, and the
   stores would behave differently by configuration. Rejected.
-- **Wait for the byte ledger (restact#183).** Ruled out by the 2026-10-27 scope.
+- **Wait for the byte ledger (restact#183).** Ruled out by this ADR's scope.
 
 ## Consequences
 
@@ -315,8 +308,7 @@ on a host without one, object creation stays unbounded (R8).
 ## Channel reach
 
 - **HTTP API.** A creating write can answer `429 quota`: a data-plane `PUT` (binary and
-  secrets-mount values included), an action whose verb creates, and a deploy that auto-creates its
-  object. No route, header or discovery member changes.
+  secrets-mount values included), and an action whose verb creates. No route, header or discovery member changes.
 - **restact-mcp bridge.** No change. It passes a problem response through as a tool error with its
   status and code (`mcp/src/problem.rs`). The host's own `/mcp` facet goes through the same
   executor and answers the same way.
@@ -373,9 +365,9 @@ an objects leg on both backends, including a restart on the same data directory.
 Each step is reviewed before the next. The secrets-mount ordering in D4 lands with or after
 restact#592.
 
-## Implementation notes (2026-10-27)
+## Details of the counting
 
-The code settled four points the decisions left open.
+Four points the decisions leave open.
 
 - The count is judged before the ancestor probe, so a refused creation costs no ancestry reads.
 - A lifecycle hook's write at the registrant's cap gets the guest `quota` code, while the write that

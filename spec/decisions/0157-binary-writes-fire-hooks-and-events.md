@@ -9,42 +9,35 @@ summary: >-
 ---
 # ADR-0157 — Binary writes fire hooks and events (restactd#1099)
 
-Accepted 2026-11-10 by Chris Byrd, from the design for restactd#1099. He chose the behaviour on 2026-11-10
-(restact/restact#55, option (a): no exception for binary values). Amends ADR-0039 (which writes fire
+Accepted 2026-11-10 by Chris Byrd, from the design for restactd#1099. The behaviour is option (a) of
+restact/restact#55: no exception for binary values. Amends ADR-0039 (which writes fire
 hooks and events), ADR-0053 (what a binary write does besides storing bytes) and ADR-0083 (subtree
-deliveries include binary writes). The draft text is restact/restact#109 and #110, which need a
-maintainer's approval like any change to the standard. The ADR that records `set-bytes` itself is
-restactd#1279; this one covers only the reaction to a binary write. **No feature token and no `wit/`,
+deliveries include binary writes). The draft text is restact/restact#109 and #110.
+ADR-0160 records `set-bytes` itself; this one covers only the reaction to a binary write. **No feature token and no
+`wit/`,
 x-restact schema or discovery change.**
 
 ## Context
 
-ADR-0039 says the lifecycle hooks and the auto-published lifecycle event fire on any object write. The
-host makes an exception it never decided on. `object_put_blob_pending` (`host/src/wasm_exec/data.rs`)
-commits the blob reference and provenance and returns `created` without calling `on_object_write`; its
-comment says "no lifecycle event". The verb tier copies that silence: `persist_object_data`
-(`host/src/wasm_exec.rs`) computes `blob_only` and records no change for a commit that wrote only the
-`$blob*` reference, and `persist_atomic`'s phase C skips such an object with a comment pointing at this
-issue.
-
-So a binary write is invisible to hooks, to SSE subscribers on the object, to subtree subscribers
-(ADR-0083's live-view invalidation), and to verb subscriptions. A page that shows an avatar never learns
-it changed. A binary re-creation publishes no `onCreate`, so ADR-0143's incarnation boundary is missing
-from the topic (restactd#1020 lists this case). And the same principal who cannot trigger a hook with
-bytes can trigger it with `PUT {}`, so the silence protects nothing.
+ADR-0039 says the lifecycle hooks and the auto-published lifecycle event fire on any object write. An
+exception for binary values would make a binary write invisible to hooks, to SSE subscribers on the object, to
+subtree subscribers (ADR-0083's live-view invalidation), and to verb subscriptions. A page that shows an avatar
+would never learn it changed. A binary re-creation would publish no `onCreate`, so ADR-0143's incarnation boundary
+would be missing from the topic. And the same principal who could not trigger a hook with bytes could trigger it
+with `PUT {}`, so the silence would protect nothing.
 
 ## Decisions
 
 - **D1 — A binary write is an object write.** Every committed binary write runs the reaction a JSON
-  write runs, through the same function, `on_object_write`. It publishes the lifecycle event on the
-  object's topic, which feeds exact-topic SSE, subtree SSE and verb subscriptions, and then fires the
-  hook. The event is `onCreate` when the object had no stored data before the write and `onChange`
+  write runs. `publish_write_event` records the lifecycle event on the object's topic inside the object's critical
+  section (ADR-0156 D2), which feeds exact-topic SSE, subtree SSE and verb subscriptions, and `fire_write_hook`
+  fires the hook after the lock is released. The event is `onCreate` when the object had no stored data before the
+  write and `onChange`
   otherwise, using the `created` decision already made under the object's lock. The surfaces are:
   - the data-plane binary `PUT` and the embedding API's `object_put_blob_origin`, both through
-    `object_put_blob_pending`, which calls `on_object_write` after the lock is released, at the same
-    point `write_object_props_as` calls it for JSON;
+    `object_put_blob_pending`, at the same points as the JSON write;
   - a verb's bound `set-bytes`, which is staged and committed by `persist_object_data` or
-    `persist_atomic`; the `blob_only` suppression in both is removed;
+    `persist_atomic`; neither suppresses a commit that wrote only the `$blob*` reference;
   - a verb's `set-bytes-at`: committed at once through `object_put_blob_pending` under `conditional`
     (so D1's first bullet covers it), or buffered and committed by `persist_atomic` under
     `atomic-invocation`.
@@ -77,8 +70,7 @@ bytes can trigger it with `PUT {}`, so the silence protects nothing.
   creation does.
 - **D5 — Delete and overwrite.**
   - A `DELETE` of a binary object is an ordinary `DELETE`: `publish_delete_boundary` records `onDelete`
-    inside the critical section (ADR-0143 D2) and the hook fires after the lock is released. This is
-    already the behaviour; a test now pins it.
+    inside the critical section (ADR-0143 D2) and the hook fires after the lock is released. A test pins it.
   - An overwrite fires `onChange` even when the bytes are identical, since ADR-0039 fires on every
     successful write without comparing values. So do a JSON `PUT` onto a binary object and a binary
     `PUT` onto a JSON object.
@@ -86,12 +78,11 @@ bytes can trigger it with `PUT {}`, so the silence protects nothing.
     or a verb's `remove` naming them is refused (ADR-0127) and fires nothing.
   - A binary write refused before it commits fires nothing. That covers `415`, `413`, `403`, `quota`,
     the governed-creation gate and a failed precondition.
-- **D6 — No feature token; the existing switches apply.** The host now does what its advertised
+- **D6 — No feature token; the existing switches apply.** This is what the advertised
   `lifecycle-hooks`, `event-subscriptions`, `verb-subscriptions`, `targeted-invalidation`,
-  `binary-values` and `object-binary-write` tokens already promise. `RESTACT_LIFECYCLE_HOOKS=off` stops
+  `binary-values` and `object-binary-write` tokens promise. `RESTACT_LIFECYCLE_HOOKS=off` stops
   the hooks and `RESTACT_DISABLE_EVENTS` stops the events, for binary writes as for any other. There is
-  no switch that restores the old silence: no deployment depends on it, and keeping one would preserve
-  a nonconformance with ADR-0039.
+  no switch that silences binary writes alone: it would be a nonconformance with ADR-0039.
 - **D7 — Both backends and every store.** The reaction runs above the `Store` trait, so Mem, Fs and
   PostgreSQL behave alike. Under `RESTACT_ISOLATION=process`, the data-plane binary `PUT` runs in the
   parent (`ProcessExecutor` delegates `object_put_blob` to its inner executor), so its event and hook
@@ -108,7 +99,7 @@ bytes can trigger it with `PUT {}`, so the silence protects nothing.
   extra.
 - **A verb author** cannot forge the event, because the lifecycle names are reserved to the host
   (ADR-0120 D1). A hook that writes bytes to the object it watches recurses only to `MAX_HOOK_DEPTH`;
-  a binary write now counts in that chain as a JSON write does. Under `conditional`, a verb that calls
+  a binary write counts in that chain as a JSON write does. Under `conditional`, a verb that calls
   `set-bytes-at` in a loop emits one event per call, exactly like `set-at`, bounded by its fuel and, in
   a worker, by `lifecycle_limit`.
 - **A subscriber** learns that the object changed and who wrote it, which is what a JSON write already
@@ -128,11 +119,11 @@ bytes can trigger it with `PUT {}`, so the silence protects nothing.
 - **One event per `set-bytes` call.** Rejected: `set` coalesces per commit, and per-call events would
   let one commit emit many.
 - **A feature token for the new behaviour.** Rejected: the host without it would not conform to
-  ADR-0039, so there is nothing to opt into, and no deployment needs the old behaviour.
+  ADR-0039, so there is nothing to opt into, and no deployment needs the silence.
 
 ## Consequences
 
-- A binary write now costs an event append (on PostgreSQL, one `event_log` row) and, where a hook is
+- A binary write costs an event append (on PostgreSQL, one `event_log` row) and, where a hook is
   deployed, one hook run.
 - A binary re-creation publishes `onCreate`, so ADR-0143's incarnation boundary holds for binary
   objects.
@@ -140,26 +131,20 @@ bytes can trigger it with `PUT {}`, so the silence protects nothing.
   binary cases on both backends; cargo unit tests cover both commits at both consistency levels; the
   conformance suite gains `OPT/HOOK-BINARY` and `OPT/EVENT-BINARY`.
 - Docs: the lifecycle-hooks and object-data guides, the events section of `docs/http-api.md`, and the
-  data-plane and schedules-events cheat-sheets say that binary writes fire hooks and events. The two
-  code comments that say otherwise are rewritten.
+  data-plane and schedules-events cheat-sheets say that binary writes fire hooks and events.
 
 ## Channel reach
 
-HTTP API: SSE subscribers, subtree subscribers and verb subscriptions now see binary writes. The
-`restact mcp` bridge needs no code change; its `put_blob` tool now fires hooks and events as a binary
+HTTP API: SSE subscribers, subtree subscribers and verb subscriptions see binary writes. The
+`restact mcp` bridge needs no code change; its `put_blob` tool fires hooks and events as a binary
 `PUT` does. `restact events tail` prints the events like any other. The `plugins/` cheat-sheets for the
 data plane and for events are updated with the docs.
 
 ## Residual risk
 
-- `on_object_write` publishes after the object's lock is released, so a binary write racing a delete
-  of the same object can be published after that delete's `onDelete`. restactd#1020 owns this for
-  every write; binary writes get its fix because they share the function.
 - On PostgreSQL a failed event append drops the event (ADR-0050's best-effort rule), as it does for
   JSON writes.
 - A hook that wants the type has to read the object, which costs the registrant's fuel.
-- Under process isolation with `RESTACT_QUOTA_STORAGE_BYTES` set, a verb's `set-bytes` is still
-  refused (restactd#227, part (b)); this ADR does not change that.
 
 ## References
 

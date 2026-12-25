@@ -80,7 +80,7 @@ resuming the script.
   stacks. Flipping it needs a limit under 80 KiB, which would break ordinary recursion.
   The source parser behaves the same way at deploy: a 100,000-level nesting reaches the host's trap during
   validation, which the host answers `422` `invalid-source`, the same as the engine's own `syntax-error`.
-  *(Amended 2026-12-22, restactd#2250, approved by Chris Byrd, 2026-12-22.)* When the runner's own limit fires while parsing, its code is `memory-limit`
+  When the runner's own limit fires while parsing, its code is `memory-limit`
   with D3's fixed detail, as in a run; the host's answer stays `422` `invalid-source`.
 - **D7 — Two upstream tests are restated, not skipped.** quickjs-ng's `api-test` (`async_call_stack_overflow`)
   and `tests/bug904.js` assert a catchable overflow. `examples/js-runner/quickjs/tests/upstream-overrides/` holds
@@ -95,12 +95,10 @@ resuming the script.
   budget changed again between runs as the runner source changed (`ta_set_same_type` +2.17% then -0.47%; `ta_copywithin`
   +2.28%, `ab_resize` +2.36%, `map_has_short_keys` +4.06%). The controls stay within 0.001%. Separating the two (the series without patch 0033 against the full series, same runner source), every excepted
   row has identical fuel with and without 0033: the patch alone moves none of them, and the moved figures come from
-  the runner source's layout. They are named
-  exceptions with the measured figures, the precedent of `ab_resize`. For the unpatched engine the script appends a
-  stub for `JS_HasStackOverflowed` that returns false. Christopher Byrd approved three limit changes on 2026-11-24, recorded in ADR-0182's Approval section:
-  `map_has_short_keys/2047` and `/2049` from 3.4 to 4.1, `ab_resize/2047` and `/2049` from 2.2 to 2.4, and
-  `ta_copywithin/2047` and `/2049`, new at 2.3. The differential gates each row on the median over eight heap offsets
-  (ADR-0182): `ab_resize`, `ta_copywithin` and `map_has_short_keys` are within the default budget under it and carry no limit.
+  the runner source's layout.  For the unpatched engine the script appends a
+  stub for `JS_HasStackOverflowed` that returns false. The differential gates each row on the median over eight heap
+  offsets (ADR-0182): `ab_resize`,
+  `ta_copywithin` and `map_has_short_keys` are within the default budget under it and carry no limit.
 
 ## Alternatives considered
 

@@ -5,8 +5,6 @@ summary: >-
 ---
 # ADR-0056 — Presentation verbs: server-authored, untrusted-safe UI via a host-owned component catalog (`application/vnd.restact.ui+json`)
 
-Amended 2026-12-09 for restact/restact#279: the view rule compares `produces` by type and subtype and needs `kind=function` ([amendment](#amendment-2026-12-09-restactrestact279-the-view-rule-compares-by-type-and-subtype-and-only-a-function-is-a-view)).
-
 ## Context
 
 REST:ACT makes an application's **functionality** mutable by an untrusted client or agent: upload a
@@ -78,13 +76,14 @@ interfaces. The host adds, additively:
 
 - a **`presentation-verbs`** token in `service.features` (discovery), announcing that the deployment
   endorses the UI-document + catalog contract; and
-- a **`role: "view"`** field on a verb descriptor whose `produces == "application/vnd.restact.ui+json"`
+- a **`role: "view"`** field on a `kind=function` verb descriptor whose `produces` is the UI type
+  ([compared by type and subtype](#what-counts-as-the-ui-type))
   and whose name is not a reserved accessor/lifecycle name (`host/src/discovery.rs`,
   `verb_descriptor_json_inner`). The x-restact schema admits `role: "view"` on the application-verb
   branch.
 
 A client discovers views by reading the discovery document: any verb with `role == "view"` (or,
-equivalently, `produces == application/vnd.restact.ui+json`) whose route has no `{id}` template is a
+failing that, any function whose `produces` is the UI type) whose route has no `{id}` template is a
 top-level view; a templated one (`library/book/{id}:detailView`) is a per-object representation. The
 client therefore has **no hard-coded knowledge of the application** — it builds its navigation and
 render targets from discovery, so deploying a new view verb makes a new view appear with **no client
@@ -108,9 +107,9 @@ object uses **two verb names** (`:detailView` and `:renderHTML`), or a bare-obje
 - **Multi-client reach is bounded by catalog awareness.** A REST:ACT-native, catalog-aware client renders any view. A *fixed* third-party client (a stock Mastodon app) has no extension point, cannot be structurally reshaped, and is out of scope; views target catalog-aware clients.
 - **Out of scope here:** a gated `request` WIT interface so an *uploaded* view can negotiate representation (#231). Targeted live view invalidation is [ADR-0083](0083-targeted-live-view-invalidation.md).
 
-## Amendment (2026-12-09, restact/restact#279): the view rule compares by type and subtype, and only a function is a view
+## What counts as the UI type
 
-The Presentation draft now states the rule this ADR left to an exact string match. `produces` (and, on a host with HTTP
+`produces` (and, on a host with HTTP
 verbs, each `http_produces` entry) is the UI type when its type and subtype are `application/vnd.restact.ui+json`,
 compared case-insensitively and ignoring parameters (RFC 9110, Section 8.3.1). Discovery tags `role: "view"` only on a
 `kind=function` verb whose name is not reserved and whose `produces` is the UI type so compared. A deploy, through

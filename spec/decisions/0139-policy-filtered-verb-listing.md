@@ -9,8 +9,6 @@ summary: >-
 ---
 # ADR-0139 — Discovery lists only the verbs a caller may read or invoke (restactd#834)
 
-Amended by [ADR-0206](0206-verb-meta-body-and-head.md): `meta` is no longer a fuller descriptor than discovery's: its `verb` equals the entry's, and a data property's `default` and `acl` are read at `…:verb/props` (amended 2026-12-19).
-
 **Status.** Proposed 2026-11-02; accepted 2026-11-03, with the reversal of ADR-0138 P4 (D8), the Standard text with its two registry rows, and the WIT comment. **Origin.** restactd#834; the spec side is restact/restact#47.
 ADR-0108 made verbs private by default and left listing open ("Filtering discovery by policy is not
 decided here"). **Feature token:** none (D9).
@@ -23,7 +21,7 @@ decided here"). **Feature token:** none (D9).
 - [ADR-0093](0093-remote-mcp-facet.md) D4: `list_verbs` returns the caller's inventory; `tools/list`
   stays identical for every caller.
 - [ADR-0102](0102-verb-description-on-deploy-and-in-discovery.md), [ADR-0137](0137-verb-schemas.md):
-  a description and schemas reach every caller who may see the verb, no longer every caller.
+  a description and schemas reach every caller who may see the verb, not every caller.
 - [ADR-0108](0108-verbs-private-by-default.md) D1, D7 and Consequences: discovery is filtered.
   [ADR-0033](0033-object-capability-shape-and-set-at.md): `shape`'s `verbs` are filtered too (D4).
 - [ADR-0138](0138-verb-not-deployed-error.md) P4, D4 and Residual risk: an unlisted verb is refused,
@@ -43,8 +41,10 @@ its copies (ADR-0116). The x-restact schema is unchanged.
 - **What a caller learns.** For every verb: route, kind, binding, capabilities, call graph,
   `runsAs`, `invoker`, `produces`, description, schemas and data-property names. Since ADR-0108 most
   verbs on an authenticated host are owner-only, yet all are listed to anonymous callers. Elsewhere
-  `…/meta` (then the full descriptor, now the entry's plus named members, ADR-0206) is gated by `read`, invocation by `execute`, policy writes by owner.
-- **A route can be confirmed by name today.** `OPTIONS` takes no principal (a CORS preflight carries
+  `…/meta` (its `verb` equals the discovery entry, plus named members; a data property's `default` and
+  `acl` are read at `…:verb/props`, [ADR-0206](0206-verb-meta-body-and-head.md)) is gated by `read`, invocation by
+  `execute`, policy writes by owner.
+- **A route can be confirmed by name.** `OPTIONS` takes no principal (a CORS preflight carries
   no credential). An invocation is refused `401`/`403` rather than answered `404 verb-not-deployed`.
   A `meta` read is refused rather than `404`. The deploy-time function-purity check names a deployed
   action callee, and a call-graph edge's `kind` is resolved against the registry. None of these
@@ -109,8 +109,8 @@ The redacted descriptor, unchanged.
   the listed verb's own declaration, and they tell a run-as-caller caller where its authority goes.
   Dropping them would misstate the verb, and masking a hidden function as an action would mislabel
   it. `OPTIONS` already confirms a named callee's kind.
-- **`dataProperties`** stay as today (names, `default` and `acl` redacted): the verb's contract.
-- **Definition paths.** Under `strict` or `auto-create`, a listed verb's literal route shows that its
+- **`dataProperties`** carry names only (`default` and `acl` redacted): the verb's contract.
+- **Definition paths.** Under `strict`, a listed verb's literal route shows that its
   anchor exists. There the deployer owns the anchor, and making the verb visible is its choice.
 
 ### D4 — The verb tier's `shape`
@@ -132,7 +132,8 @@ host import, so no runner code changes.
 - **`Vary`** goes on every `200`, `304` and `401` from both endpoints, appended to any a CORS layer
   sets. It names `Authorization`, the OIDC header when configured to another name, and each
   configured trusted identity, roles, scopes and groups header (`state.trusted_headers`).
-- (ADR-0191 amends this for discovery: the anonymous document carries `Cache-Control: no-cache` too, as it holds per-caller markers.)
+- **The anonymous discovery document** carries `Cache-Control: no-cache` too, as it holds per-caller
+  markers ([ADR-0191](0191-caller-relative-verb-ownership.md)).
 - **`Cache-Control: private, no-cache`** goes on a response computed for a non-anonymous principal.
   That is the function-response rule (draft §Invocation, `invoke.rs` MOD-S1). A cache in front of an
   identity proxy never sees the header the proxy adds, so `Vary` alone cannot key it. The anonymous
@@ -144,7 +145,7 @@ host import, so no runner code changes.
 ### D6 — The `/mcp` facet
 
 `list_verbs` takes the principal `call_tool_impl` has already authenticated and uses the same
-filter; sub-tokens are refused before it, as today, and a delegated token gets the subject's view, as in discovery
+filter; sub-tokens are refused before it, and a delegated token gets the subject's view, as in discovery
 ([ADR-0188](0188-mcp-facet-admits-delegated-tokens.md) D4). `tools/list` stays fixed and
 identical for every caller (ADR-0093 D4). The tool description becomes: "Lists the verbs you may read
 or invoke: each one's route, kind (function/action) and descriptor, as GET /.well-known/restact
@@ -285,7 +286,7 @@ For restact/restact#47, against the draft on `main`:
 - On an authenticated host, anonymous discovery shrinks to the public verbs. A client sends its
   credential to see its own verbs; `restact` and the bridge already send it. The built-in site
   fetches discovery without one and shows the anonymous view.
-- A wrong or expired credential now fails discovery with `401`, where it used to get the anonymous
+- A wrong or expired credential now fails discovery with `401` rather than getting the anonymous
   view: `restact discover`, the bridge's `tools/list` (#460 decides how the bridge reports it) and
   the plugin scripts.
 - Each request evaluates one policy per verb, plus a store read per distinct `readers:` path. On

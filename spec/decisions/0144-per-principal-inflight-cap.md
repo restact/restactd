@@ -9,10 +9,6 @@ summary: >-
 ---
 # ADR-0144 - Per-principal in-flight wasm cap (restactd#1026)
 
-Amended by [ADR-0161](0161-http-shaped-verbs-in-the-reference-host.md): a verified delivery takes its in-flight slot under the owner's webhook account.
-
-Amended 2026-11-17: the slot also covers data-plane object reads and the `/mcp` facet's `get_object`; see "Amendment: object reads" below.
-
 Accepted 2026-11-04 by Chris Byrd. Amends ADR-0123 (validation now takes a slot). No feature token.
 **No `wit/` change.**
 
@@ -27,7 +23,8 @@ make every other caller wait or get 503.
 
 1. **Key.** The requesting principal's label, the key the tenant quota uses. A `runs_as=owner` verb is
    keyed on the requester, not the owner (authority switches, cost does not). A delegated token
-   shares its subject's bucket. A lifecycle hook runs inside the writing request's slot.
+   shares its subject's bucket. A lifecycle hook runs inside the writing request's slot. A verified webhook delivery
+   takes its slot under the owner's webhook account ([ADR-0161](0161-http-shaped-verbs-in-the-reference-host.md)).
 2. **Authenticated principals:** `RESTACT_MAX_WASM_INFLIGHT_PER_PRINCIPAL`, default
    max(1, global/4), which is 64 at the default global cap of 256. When the global cap is `0`
    (unbounded) the default is computed from 256.
@@ -42,8 +39,10 @@ make every other caller wait or get 503.
 5. **At the cap** the request is refused at once, without waiting: `429`, `restact_code` `quota`,
    `Retry-After: 1`. The slot is taken before the global permit and held until the wasm finishes, so
    a dropped HTTP future does not free it. Sites: invocation (including the idempotent path, after
-   the replay check), asynchronous start (before the operation exists), data-plane PUT and DELETE,
-   source validation, module upload, and the `RouteExecutor` methods that run guest code (`invoke`,
+   the replay check), asynchronous start (before the operation exists), data-plane PUT and DELETE, data-plane `GET`
+   and `HEAD` of
+   one object and the facet's `get_object` (below), source validation, module upload, and the `RouteExecutor` methods
+   that run guest code (`invoke`,
    `object_put`, `object_put_blob`; the request's own principal is billed, never the identity the
    route runs as). The embedder seam waits up to 5 s for the global permit, as source validation
    does, and then answers `unavailable` (503); the slot refusal is `quota` (429).
@@ -74,15 +73,15 @@ LLM calls, slow storage), and needs a rate knob plus changes to the executor and
   grants from k subjects gets k times the cap.
 - An open host is unprotected by design.
 
-## Amendment: object reads (2026-11-17)
+## Object reads
 
 A data-plane `GET` or `HEAD` of one object and the facet's `get_object` hold a global wasm permit while
-the store read runs, but took no slot, so a flood of slow anonymous reads (large values on PostgreSQL,
+the store read runs. Without a slot, a flood of slow anonymous reads (large values on PostgreSQL,
 deep ancestor walks) could hold every `RESTACT_MAX_WASM_INFLIGHT` permit and make invocations wait out
-their deadline with `504`. They now take the same slot as `PUT` and `DELETE`, keyed by the billed
+their deadline with `504`. So they take the same slot as `PUT` and `DELETE`, keyed by the billed
 principal: an anonymous caller on an authenticated host is held to the anonymous share, an authenticated
 principal to its cap, and a read over either is `429` `quota` with `Retry-After: 1` (a structured tool
 error on the facet). The slot moves into the blocking closure, so a client that disconnects keeps it
 until the read ends. Reads stay under the wasm permit rather than moving to a separate read limiter:
-one limiter, one cap, one rule for every data-plane method. The facet's read also moves off the runtime
-thread onto the blocking pool, as the data plane's already was.
+one limiter, one cap, one rule for every data-plane method. The facet's read runs on the blocking pool,
+like the data plane's.

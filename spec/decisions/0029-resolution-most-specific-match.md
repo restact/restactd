@@ -3,7 +3,7 @@ status: accepted
 summary: >-
   Within one ancestry level the most-specific matching verb definition wins: a literal beats a `{id}`
   wildcard at the first segment, from the left, where the patterns differ (`counters/2:increment`
-  shadows `counters/{id}:increment`; amended by ADR-0118). Depth still dominates; the rank orders only
+  shadows `counters/{id}:increment`; ADR-0118). Depth still dominates; the rank orders only
   same-depth candidates, and an uploaded verb outranks a native one at the same pattern (ADR-0052).
 ---
 # ADR-0029 — Verb resolution within a level: most-specific match (literal beats wildcard)
@@ -31,8 +31,8 @@ Both patterns have length 2 and both match `counters/2` at the **same** depth, s
 does not separate them. Storage order differs per process (the registry is rebuilt from
 `Store::deployments()`), and under the process-isolation backend
 ([ADR-0019](0019-process-isolation-backend.md)) every request is a fresh worker that reloads it — so
-without a tiebreak, resolution was non-deterministic across requests. Two verbs declaring the same
-data property name on different patterns of one object had the identical latent non-determinism in
+without a tiebreak, resolution would be non-deterministic across requests. Two verbs declaring the same
+data property name on different patterns of one object would have the same non-determinism in
 the property-declaration walk ([ADR-0023](0023-object-data-capability.md)'s `resolve_property`).
 
 ## Decision
@@ -48,15 +48,15 @@ depend on definition or storage order. At equal specificity an uploaded verb out
 - **The cross-level rule is unchanged.** The ancestor walk still prefers the **deepest** matching
   level first (a longer, more deeply nested path beats a shorter one), *then* applies the
   within-level tiebreak. A deeper wildcard still beats a shallower literal — depth
-  dominates, exactly as before; the tiebreak only orders candidates that tie on depth.
+  dominates; the tiebreak only orders candidates that tie on depth.
 - **No genuine ties.** Two *distinct* equal-length patterns that match the same concrete path differ
   somewhere in whether a segment is a literal or a wildcard (literals they share are pinned by the
   path), so the leftmost such segment decides. `insert` already dedups identical
   `(pattern, verb)` definitions, so the most-specific match at a level is unique.
-- **Applied uniformly.** The tiebreak is centralized in one `most_specific` helper used by verb
-  resolution (`resolve`/`resolve_def`/`info`) **and** the data-property declaration walk
-  (`resolve_property`), so the bare-object data plane and `object.get-at` pick the same
-  most-specific declaration deterministically.
+- **Applied uniformly.** Verb resolution (`resolve`/`resolve_def`/`info`) applies the tiebreak in one
+  ranking, identically on both backends. The data-property declaration walk (`resolve_property`) does
+  not pick one: matching declarations at one level add up
+  ([ADR-0220](0220-property-rules-of-two-owners-add-up.md)).
 - **Defense in depth.** `Store::deployments()` (both `MemStore` and `FsStore`) returns records
   **sorted by route**, so the rebuilt registry is reproducible across restarts and isolation workers.
   Correctness does not rely on it; it removes the underlying non-determinism so no future
@@ -68,7 +68,7 @@ depend on definition or storage order. At equal specificity an uploaded verb out
   shadows the collection-wide wildcard (`counters/{id}:increment`) on both executor backends and
   across process boundaries — the behavior an author expects from "define a more specific verb."
 - **Specified.** The draft's §Verb Resolution and Inheritance states the within-level specificity
-  rule; `spec/concepts.md` carries a one-line note. The MUST-NOT-depend-on-order clause makes the rule
+  rule. The MUST-NOT-depend-on-order clause makes the rule
   testable in the black-box conformance suite.
 - **Relation to [ADR-0020](0020-declared-data-properties.md) `property_conflict`.** That check
   rejects two verbs on the *same* pattern declaring the same property (a genuine ambiguity). Two verbs on *different*

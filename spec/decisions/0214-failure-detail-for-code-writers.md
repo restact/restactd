@@ -8,13 +8,13 @@ summary: >-
 ---
 # ADR-0214 — A failed verb's runtime text goes only to a caller who may replace its code (restactd#2235)
 
-Amended by [ADR-0221](0221-site-checks.md): a failure that a site check refuses goes out as `422` `result-refused` and keeps `restact_failure` for a
-caller who may replace the code; on a prepared route the code and detail are replaced too.
+A failure that a site check refuses goes out as `422` `result-refused` and keeps `restact_failure` for a
+caller who may replace the code; on a prepared route the code and detail are replaced too
+([ADR-0221](0221-site-checks.md)).
 
-**Status.** Accepted 2026-12-22. Chris Byrd ruled on 2026-12-22 that `restact_failure` is withheld for an
-owner-only verb, on lent authority and for replaced code (D6, D7), and that this ADR amends the decisions
-below. · **Amends:** ADR-0100 (D3: the stderr filter drops `rmcp`'s `trace` lines; accepted by Christopher Byrd,
-2026-12-22), ADR-0146 (D3: a script runtime error is recorded as `script-error`), ADR-0147 (`trap` and
+**Status.** Accepted 2026-12-22. `restact_failure` is withheld for an owner-only verb, on lent authority and for
+replaced code (D6, D7). · **Amends:** ADR-0100 (D3: the stderr filter drops `rmcp`'s `trace` lines), ADR-0146 (D3: a
+script runtime error is recorded as `script-error`), ADR-0147 (`trap` and
 `script-error` are attested by how the frame ended), ADR-0150 (D3: `script-error` is a server code, not the
 verb's own), ADR-0161 (D6: the trap message that names the missing declaration is in `restact_failure.message`) ·
 **Feature token:** none; this brings an existing surface to a MUST of the core · **Driven by:** restactd#2235,

@@ -53,7 +53,7 @@ value and rebind its `owner` rule.
 **D8. Preconditions.** `If-Match` is compared with the code a `GET` of the address returns, which for an override is the inherited code.
 `If-None-Match` is `400`: create-only is `POST /act/modules`.
 
-**D9. A policy write creates nothing.** `PUT …/policy` where no definition is stored at the exact route answers `404` and stores nothing, as `PUT …/props` does there. The detail says to define the verb at that path first. Only saving code or a deployment creates a definition, so a policy write can no longer copy the owner's authority to another path.
+**D9. A policy write creates nothing.** `PUT …/policy` where no definition is stored at the exact route answers `404` and stores nothing, as `PUT …/props` does there. The detail says to define the verb at that path first. Only saving code or a deployment creates a definition, so a policy write cannot copy the owner's authority to another path.
 
 ## Alternatives considered
 

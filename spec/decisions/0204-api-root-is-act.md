@@ -8,10 +8,14 @@ summary: >-
 ---
 # ADR-0204 — The API root is `/act` (restactd#2251)
 
-**Status.** Accepted 2026-12-17. Ruled by the maintainers in restact/restact#296, 2026-12-17 · **Date:** 2026-12-17 ·
+**Status.** Accepted 2026-12-17 · **Date:** 2026-12-17 ·
 **Amends:** ADR-0052 (its rule that `register_route` mounts routes beside the API root now reads "beside `/act`") ·
 **Feature token:** none · **Driven by:** restactd#2251 ·
-**Relates to:** restact/restact#296 (the ruling), restact/restact#320 (the spec text), restact/restact-js#717 (the JavaScript host). The four doc comments in `wit/object.wit` that cite the root, and their copies in `host/wit/` and `sdk/rust/wit/`, changed; comment text only, no declaration, approved under ADR-0116 by Nathan Byrd on 2026-12-17. Three `description` strings in `openapi/x-restact-extension.schema.json` that cite the root changed the same way (text only, no structural change), with the same approval.
+**Relates to:** restact/restact#296 (the ruling), restact/restact#320 (the spec text), restact/restact-js#717 (the
+JavaScript host). The four doc comments in `wit/object.wit` that cite the root, and their copies in `host/wit/` and
+`sdk/rust/wit/`, changed; comment text only, no declaration, approved under ADR-0116. Three `description` strings in
+`openapi/x-restact-extension.schema.json` that cite the root changed the same way (text only, no structural change),
+with the same approval.
 
 ## Context
 

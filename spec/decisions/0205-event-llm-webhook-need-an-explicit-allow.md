@@ -9,7 +9,7 @@ summary: >-
 ---
 # ADR-0205 — `event`, `llm` and `webhook` need an explicit `allow` (restactd#2252)
 
-**Status.** Accepted 2026-12-18; the rule was ruled by a maintainer on restact/restact#295, 2026-12-17 ·
+**Status.** Accepted 2026-12-18; the rule is restact/restact#295 ·
 **Date:** 2026-12-18 · **Amends:** ADR-0023, ADR-0024, ADR-0025, ADR-0039, ADR-0095 (what an omitted grant flag
 means) · **Feature token:** none; this changes existing behavior · **Driven by:** restactd#2252, restact/restact#295 ·
 **Relates to:** ADR-0161 (the verify-gated `llm` rule becomes the general one), ADR-0193 (seed manifests already

@@ -8,8 +8,7 @@ summary: >-
 ---
 # ADR-0220 — Property rules of two owners add up (restactd#2477)
 
-**Status.** Accepted. Accepted by: Christopher Byrd, 2026-12-24. D6, "What is in force now" and the summary change:
-approved by Christopher Byrd, 2026-12-25. · **Date:** 2026-12-24 ·
+**Status.** Accepted. Accepted by: Christopher Byrd, 2026-12-24. · **Date:** 2026-12-24 ·
 **Amends:** ADR-0029 (most specific match), ADR-0108 and ADR-0155 (the `props` lock), ADR-0118 (D8, D9, D10) · **Feature token:** none ·
 **Driven by:** restactd#2477 · **Relates to:** ADR-0020, ADR-0023, ADR-0042, ADR-0089, ADR-0112, ADR-0206. No `wit/`,
 x-restact schema or registry change. The Objects draft changes in its own pull request.

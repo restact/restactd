@@ -9,21 +9,8 @@ summary: >-
 ---
 # ADR-0118 — Ancestor claims and verb shadowing (restact#292, restact#213)
 
-Amended by [ADR-0189](0189-remove-auto-create-binding.md): the `auto-create` mode is removed, so "coupled" means `strict` and a deploy is never a creating write (D1, D2, D4 to D6). Also amended by [ADR-0193](0193-startup-seeding.md) (D7): the audit's `host-bootstrap` seeds are the `RESTACT_SEED_DIRS` plan, and the audit reads them with the server's variable.
-
-Amended 2026-12-22 (restactd#2329): with policy inheritance on, a creation holds its missing parents while it stores (D3),
-which closes H7 and narrows H7b. Chris Byrd approved the fix and the 4-segment fold on 2026-12-22. The mechanism is
-[ADR-0209](0209-a-write-below-a-governing-anchor-holds-the-anchor.md) D1 and D2.
-
-Amended by [ADR-0215](0215-saving-code-over-an-inherited-verb.md): saving code over an inherited verb creates the shadow, owned by the caller (D9).
-
-Amended by [ADR-0220](0220-property-rules-of-two-owners-add-up.md): declared properties add up instead of the most specific one winning (D8, D9, D10).
-
 Proposed 2026-10-17; accepted 2026-10-21, restact#373 shipping first. Revised 2026-10-17 to apply the expert board's
 adopted amendments and the rulings of the same day, C1 to C9.
-
-**Implementation (2026-10-26).** Steps 1a (restact#370), 1b-i (the probe), 1b-ii (the guard, restact#292
-and #371) and 1c (restact#373) are implemented. Steps 1d and restact#213 are not.
 
 Driven by restact#292 (strict binding does not protect an ancestor nobody has created yet),
 restact#213 (may an entity owner shadow an inherited verb?) and a downstream report of the same
@@ -33,7 +20,7 @@ prefix-squatting residual, ADR-0031 §4 "Not covered", ADR-0030 (coupled `DELETE
 (the reown selection, D6) and ADR-0029.
 
 Feature token: `ancestor-creation-guard` (provisional name), advertised exactly when the guard is
-on (D5). Command: `restactd audit ancestry` (D11, amended by ADR-0124). The operator exemption reuses
+on (D5). Command: `restactd audit ancestry` (D11, ADR-0124). The operator exemption reuses
 `RESTACT_ADMIN_REOWN` (D1). Sealing (D10, token `verb-sealing`) is not accepted by this ADR and
 moves to its own proposed ADR.
 
@@ -108,11 +95,11 @@ The defender is the owner of an existing object, plus every visitor who acts on 
     (`parse_reown_matchers`). If the variable is unset, nothing is exempt. The exemption never
     comes from a role, group, scope, claim, `public` or `owner` matcher.
   - **What "direct" means.** A direct request is the request's own write, performed by the server
-    at a data-plane write or at a deploy/auto-create entry. No verb frame is ever direct: not wasm,
+    at a data-plane write or at a deploy entry. No verb frame is ever direct: not wasm,
     script, native verb, embedder route or hook. An operator write that accessor dispatch turns
     into a verb call is therefore not exempt.
   - **The predicate.** `operator_exempt = reown_sub_match && sub_scope.is_none() &&
-    delegation.is_none()`. It is computed once, at the data-plane write and deploy/auto-create edges.
+    delegation.is_none()`. It is computed once, at the data-plane write and deploy edges.
   - **The request signal.** The reference host also requires an explicit request signal on the
     operator's request: the header `X-Restact-Operator-Exempt: ancestor-claim`, together with a
     `RESTACT_ADMIN_REOWN` subject. A delegated or sub-scoped token, the bridge, and any verb,
@@ -158,8 +145,8 @@ The defender is the owner of an existing object, plus every visitor who acts on 
   no longer grants (D6). Creating an object under an existing ancestor accepts that ancestor's
   owner as a class owner, the class/instance model of ADR-0029 and ADR-0079.
 
-- **D2 — Scope.** The guard applies when the resolved binding mode is coupled (`auto-create` or
-  `strict`) or when policy inheritance (`object-policy-inheritance`) is on, because only then does
+- **D2 — Scope.** The guard applies when the resolved binding mode is coupled (`strict`) or when policy inheritance
+  (`object-policy-inheritance`) is on, because only then does
   owning an ancestor carry authority over descendants. Under `implicit` with inheritance off, anyone
   may already deploy anywhere, so the guard would close nothing.
   - **The switch.** The server computes `ancestry_guard = auth_configured && (binding coupled ||
@@ -176,8 +163,7 @@ The defender is the owner of an existing object, plus every visitor who acts on 
       each return 409, at both consistency levels.
   - **Sites.** It applies at every creating site: the six `check_creation_gate` sites listed in
     ADR-0085 D3 (`write_object_props_pre`, `object_put_blob`, the buffered bound `object.set`
-    commit, `persist_atomic`, `buffer_foreign_set`, `secret_mount_put`) and the `auto-create`
-    binding gate.
+    commit, `persist_atomic`, `buffer_foreign_set`, `secret_mount_put`).
   - **What counts as creating.** A creating write is one where the object had no stored state
     before this write. Each creating site computes that value once, under the object lock, as
     `fresh.is_empty()`. That is the local it already uses to stamp `$owner` and provenance
@@ -188,10 +174,6 @@ The defender is the owner of an existing object, plus every visitor who acts on 
     `$owner` stamping of a legacy ownerless slot (`:669`, against ADR-0111 D1) stays the
     separately filed issue. Test: A-engineer-3's cell, an update to an existing ownerless object
     that has a foreign descendant succeeds, at each of the five sites.
-  - **Auto-create.** Checked before the deploy, and a materialization failure after the deploy
-    rolls the deploy back and returns that error. This replaces the warn-only path at
-    `management.rs:1026`, which would let a verb exist above foreign objects without its object,
-    and closes restact#371 in the same change.
   - **One admission function.** Every creating site calls one engine creation-admission function
     with an explicit origin (D1). A later parent-authority rule (H2) plugs into the same function.
   - **Placement.** The function runs after the site's complete write authorization, immediately
@@ -232,7 +214,7 @@ The defender is the owner of an existing object, plus every visitor who acts on 
     binding included.
   - **Definitions, coupled modes only.** Under a coupled mode, the probe also counts as foreign
     every non-native definition anchored at X or below X whose owner (`dv.policy.owner`) is not P.
-    It lists them from the store beside the store probe (see the 2026-10-27 amendment) and
+    It lists them from the store beside the store probe (see "Definitions come from the store") and
     excludes `is_native` entries. It runs only while the guard is active, and it counts toward K.
     Test cells: a foreign orphan below X refuses creation; under `implicit` plus inheritance, a foreign pattern does not refuse it.
   - **One anchor function.** Every consumer of "anchor" uses `registry::concrete_ancestor`
@@ -321,7 +303,7 @@ The defender is the owner of an existing object, plus every visitor who acts on 
     itself be refused with `ancestor-claim`.
   - `restact_status` (`host/src/http_util.rs:111-211`) gains `"ancestor-claim" => 409`, with a
     unit test, so the data plane, a verb's propagated error, an isolation worker and the
-    auto-create deploy all render the same status and code. Tested on both backends.
+    deploy all render the same status and code. Tested on both backends.
   - **Operator log.** One stable target, prefix `ancestor-claim:`, every field escaped per ADR-0100
     ruling 9. The lines go to the operator log only, never to a response, a guest-visible error or
     a span attribute.
@@ -337,7 +319,7 @@ The defender is the owner of an existing object, plus every visitor who acts on 
   field that switches the guard on (D2). It is never keyed on the `object-binding` token, and it is
   not advertised where the guard is skipped, which includes a host with no authentication. The
   draft makes it REQUIRED, on a server with authentication configured, whenever the advertised
-  object-binding mode is `auto-create` or `strict` or the server advertises
+  object-binding mode is `strict` or the server advertises
   `object-policy-inheritance` (the ADR-0110 `verb-subscriptions-read-gate` precedent).
   - **The `object-binding` advertisement.** The reference host advertises `object-binding`
     unconditionally (`discovery.rs:96`), while its registry row (`feature-tokens.md:57`) says a
@@ -348,7 +330,7 @@ The defender is the owner of an existing object, plus every visitor who acts on 
     `ancestor-creation-guard` can check each ancestor's creator through `?meta=provenance` where
     `object-provenance` is advertised. This is advice, not a requirement. restact-mcp's
     `host_features` result and its startup log flag a host that lacks the token while its
-    `service.objectBinding` is `auto-create` or `strict`, or while it advertises
+    `service.objectBinding` is `strict`, or while it advertises
     `object-policy-inheritance`. The flag is never keyed on the `object-binding` token. There is no
     501 path, because a client never asks for the guard.
   - **Conformance.** A two-principal check gated on the token and on `RESTACT_TOKEN_ALICE`/`BOB`,
@@ -383,7 +365,6 @@ The defender is the owner of an existing object, plus every visitor who acts on 
     restact#373, implemented). The cascade is the plain rule, not gated on a token.
   - **Creating above a definition.** The probe counts foreign definitions (D3).
   - **The exemption.** It does not cover an orphan definition (D1).
-  - **Auto-create.** A failed materialization rolls the deploy back (D2).
   - **Reowning the anchor (amends ADR-0111).** A reown without `subtree` also selects stored
     deployments anchored at `path` (`registry::concrete_ancestor(route) == path`).
   - **Orphans from before the upgrade** are residual H1b.
@@ -414,7 +395,7 @@ The defender is the owner of an existing object, plus every visitor who acts on 
   Under a coupled mode, a pattern's leading literals are the path of its concrete ancestor, so
   **at any level the definition bound to the deeper owner's object wins**. A shallower owner can
   still reach deeper levels with wildcards, and depth still dominates across levels. That much is
-  the class model. What a shallower owner can no longer do is outrank a deeper owner's definition
+  the class model. A shallower owner cannot outrank a deeper owner's definition
   at the same level by adding literals after a wildcard. Applies to verb, accessor, hook and
   declared-property resolution (`registry.rs` lines 229, 244, 271, 310, 460).
 
@@ -448,7 +429,8 @@ The defender is the owner of an existing object, plus every visitor who acts on 
 
 - **D9 — The shadowing rule (answers #213).** An object's owner may shadow an inherited
   definition on their own object without the ancestor definition's authority. This does not cover a
-  declared property. Customization is
+  declared property, whose rules add up (ADR-0220). Saving code over an inherited verb creates the shadow,
+  owned by the caller ([ADR-0215](0215-saving-code-over-an-inherited-verb.md)). Customization is
   the class/instance model, and ADR-0060 already rejected the alternative. The ADR records the
   hazard honestly: a visitor who invokes a verb on someone else's object runs code chosen by that
   object's owner, with the visitor's authority. A shadow makes that substitution invisible. ADR-0079
@@ -511,7 +493,7 @@ The defender is the owner of an existing object, plus every visitor who acts on 
 
 - **D11 — Forward-only, with an audit.** No existing object, verb or owner is refused, removed or
   re-owned at upgrade. A read-only audit lists what the upgrade would leave in place.
-  - **How it runs** (amended by ADR-0124 D1). `restactd audit ancestry` audits
+  - **How it runs** (ADR-0124 D1). `restactd audit ancestry` audits
     the store and exits, with no listener and no serve-and-audit mode, and prints `ancestry-audit:`
     lines. It never creates or stamps a store.
   - **Exit codes.** 0, no findings; 3, findings; 1, the audit could not complete, including a data
@@ -533,7 +515,20 @@ The defender is the owner of an existing object, plus every visitor who acts on 
        deploy-order, route-order and D8 winners. Natives are included.
     3. Orphan definitions: every definition whose anchor object is absent or owned by someone other
        than the definition's owner.
-  - **Counting rules** (restact#392). An operator-exempt ancestor is listed as `exempt` and left out of the claim count and the exit code, since an operator-owned ancestor is by design no squat. The class compares the ancestor's stamp with every foreign descendant's: `after` when later than all, `before` when earlier than all, else `unknown` (a mix, the same second, a missing stamp). A pair is listed when the replaced rule (literal count, ties left to registry order) does not fix the D8 winner; the route-order winner is the later route in the sorted manifest. Claims and orphans are in scope only when the audit's own environment turns the guard on (D2: authentication configured, and a coupled binding mode or `RESTACT_POLICY_INHERITANCE`, computed with the server's own parsing); orphans only under a coupled mode (D3); with the guard off one `ancestry-audit:` note says so and neither is listed or counted. Precedence changes are always listed and counted. State that this host's startup bootstrap writes (the backing objects, `docs/<stem>` with exactly `{document, title}`, and the bootstrap verbs whose stored record equals what the bootstrap deploy writes: route, file hash, kind, limits, allowed calls, policy, grants, produces, runs-as and paused flags, with no declared data property; read from the same environment the server reads) is listed as class `host-bootstrap` and not counted; the match is exact, so an extra anonymous object, an edited doc, a verb bootstrap did not deploy or deployed differently, a different hash or an unreadable file is counted. The audit mints and checks no page token and creates nothing. The boot line is a stderr `warning:` event printed after serving starts, once the count finishes.
+  - **Counting rules** (restact#392). An operator-exempt ancestor is listed as `exempt` and left out of the claim
+    count and the exit code, since an operator-owned ancestor is by design no squat. The class compares the ancestor's
+    stamp with every foreign descendant's: `after` when later than all, `before` when earlier than all, else `unknown`
+    (a mix, the same second, a missing stamp). A pair is listed when the replaced rule (literal count, ties left to
+    registry order) does not fix the D8 winner; the route-order winner is the later route in the sorted manifest.
+    Claims and orphans are in scope only when the audit's own environment turns the guard on (D2: authentication
+    configured, and a coupled binding mode or `RESTACT_POLICY_INHERITANCE`, computed with the server's own parsing);
+    orphans only under a coupled mode (D3); with the guard off one `ancestry-audit:` note says so and neither is
+    listed or counted. Precedence changes are always listed and counted. State that this host's startup seeding writes
+    (the `RESTACT_SEED_DIRS` plan, byte for byte, read with the server's variable, ADR-0193) is listed as class
+    `host-bootstrap` and not counted; the match is exact, so an extra anonymous object, an edited doc, a verb
+    bootstrap did not deploy or deployed differently, a different hash or an unreadable file is counted. The audit
+    mints and checks no page token and creates nothing. The boot line is a stderr `warning:` event printed after
+    serving starts, once the count finishes.
   - **Line format.** A finding names the ancestor and its owner, its class, the descendant count,
     the number of other owners, what it hosts (bound verbs, hooks, declarations or an anchor) and
     the remediation call. The run ends with
@@ -940,21 +935,19 @@ Phase 2 (sealing) belongs to D10's own ADR.
 S5, H5). `secret_mount_put` no longer stamps `$owner` on a legacy ownerless slot (#275). The
 `object-binding` advertisement is #388.
 
-## Amendment (2026-10-27, restact#549, restact#592): definitions come from the store
+## Definitions come from the store (restact#549, restact#592)
 
 The D6 cascade and the D3 probe list definitions from the store (`Store::deployments_where`,
 `Store::deployments_anchored_under`, refined by `registry::anchored_at`) and hook registrants from
 `Store::lifecycle_hook_owners`, so a definition another node deployed counts before this node has
 loaded it. A store read error refuses the operation.
 
-## Amendment (2026-12-22, restactd#2329): a creation holds its missing parents
+## A creation holds its missing parents (restactd#2329)
 
-Chris Byrd approved the fix and the 4-segment fold on 2026-12-22. D3 had taken no lock on a parent path, on the ground
-that P creating `X` and Q creating `X/d` at once gave the same result as P creating `X` a moment earlier. That is not so
-when `X` is created with a `$policy` marked `inherit: true` that does not admit Q. With P first, Q gets `404`. With Q
-first, P gets `409` `ancestor-claim`. In the race, both were stored, P's policy governed `X/d`, and Q could no longer
-read or update it. D1, D3, H7 and H7b above state the rule as amended. ADR-0209 has the mechanism, the costs and the
-alternatives.
+A creation takes locks on its missing parents because of this race. P creates `X` with a `$policy` marked
+`inherit: true` that does not admit Q, and Q creates `X/d`. With P first, Q gets `404`. With Q first, P gets `409`
+`ancestor-claim`. Without the lock, both could be stored, P's policy would govern `X/d`, and Q could not read or update
+it. D1, D3, H7 and H7b above state the rule. ADR-0209 has the mechanism, the costs and the alternatives.
 
 ## References
 

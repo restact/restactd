@@ -123,10 +123,11 @@ runtime toggle because the per-verb `object` grant already gates the capability.
 
   A page crosses as `{ objects: [{ path, properties: {...}, orderValue }], cursor: {orderValue,
   path} | null }`, with `cursor` explicitly `null` at exhaustion so a page round-trips through
-  `JSON.stringify`. The cursor is opaque and sealed (see the amendment below): a verb threads back
+  `JSON.stringify`. The cursor is opaque and sealed ([below](#sealed-continuation-tokens-restact291)): a verb threads back
   the object it was handed, and one the host did not issue fails the invocation with `invalid-input`.
 - **Rust guest SDK** `restact_sdk::object::query(...)` plus `QueryPage`/`QueryObject`/`QueryCursor`.
-- **Python (monty) runner**: no `query` bridge (as with `get_bytes` and `set_at_if`).
+- **Python (monty) runner** `obj.query(prefix=..., order_by=..., descending=..., predicate=..., limit=...,
+  cursor=...)`, returning a page with `.objects` and `.cursor`.
 
 ### Usage guidance (non-normative)
 
@@ -173,31 +174,30 @@ performance capability.
 
 ## Channel reach
 
-Uploaded verbs in the JS tier and the Rust SDK; native verbs and the HTTP plane already had the
-primitive. Not the Python tier.
+Uploaded verbs in both script tiers and the Rust SDK, native verbs and the HTTP plane.
 
 ## Residual risk
 
 For rows, none beyond ACL parity with `get-at`: the binding reads only what the caller could
-already read. For the continuation cursor, see the amendment's residual risk.
+already read. For the continuation cursor, see the residual risk of sealed tokens.
 
-## Amendment (2026-10-19, restact#291): sealed continuation tokens
+## Sealed continuation tokens (restact#291)
 
 ### Context
 
 The query core (`ExecCtx::query_objects_capped`) emits a continuation position in two cases. After
 a full page it is the last row returned. When the per-request candidate-scan cap
 (`MAX_QUERY_SCAN`, 10 000) stops the scan, it is the last row *examined*, recorded before the ACL
-check, so it can be a row the caller cannot read. Both planes handed that position back verbatim:
-`object.query` as `query-cursor { order-value, path }`, `GET /v1` as a bare-path `nextPageToken`
-(restact#380). Paging a prefix full of unreadable objects disclosed one denied path, and its order
-value, per 10 000 rows scanned. The cursor also accepted any position a caller made up, which the
+check, so it can be a row the caller cannot read. Handed back verbatim (`query-cursor { order-value,
+path }` for `object.query`, a bare-path `nextPageToken` for `GET /v1`, restact#380), that position would
+disclose, when paging a prefix full of unreadable objects, one denied path and its order value per
+10 000 rows scanned, and would accept any position a caller made up, which the
 draft already forbids clients to rely on (§Collections: a client MUST NOT construct or mutate a
 `pageToken`).
 
-Ruling: seal both with authenticated encryption under a key the host generates at first boot and
-keeps in the shared store; refuse a token the server did not issue with `invalid-input`; keep
-`query-cursor` as declared, so the only `wit/` change is its doc comment; no draft change.
+Both are sealed with authenticated encryption under a key the host generates at first boot and
+keeps in the shared store; a token the server did not issue is refused with `invalid-input`;
+`query-cursor` keeps its declaration, so the only `wit/` change is its doc comment; no draft change.
 
 ### Decisions
 
@@ -210,13 +210,13 @@ executor, where the stores need it, and leaves the crate-root re-export. The ACL
 **A2. Primitive and format.** ChaCha20-Poly1305 (RFC 8439) from `ring` 0.17, taken as a direct
 dependency; `ring` is already compiled into every host build through `ureq` and `rustls`, so the
 dependency tree does not grow. A token is base64url without padding (URL-safe as issued) of
-`version 0x01 ‖ nonce(12) ‖ ciphertext ‖ tag(16)`, with a fresh random 96-bit nonce per token. The
-plaintext is `u32be(len(order_value)) ‖ order_value ‖ u32be(len(path)) ‖ path`, zero-padded to a
-multiple of 64 bytes. Under path order (effective `order_by` none) the order value is the path, so
+`version ‖ nonce(12) ‖ ciphertext ‖ tag(16)`, with a fresh random 96-bit nonce per token. New tokens
+carry version `0x02`, whose plaintext is `rank(1) ‖ u32be(len(order_value)) ‖ order_value ‖
+u32be(len(path)) ‖ path` (the one-byte type rank, 1 to 5, is ADR-0136 D4's), zero-padded to a multiple
+of 64 bytes. Tokens of pages that end at a cap carry version `0x03` (B3). Version `0x01`, the same
+plaintext without the rank, still opens (rank 1, a string order value). Under path order (effective `order_by` none) the order value is the path, so
 that field is left empty and opening restores it from the path; a non-empty one there is refused.
 The stored 32 bytes are the AEAD key, with no derivation step.
-
-Superseded in part by ADR-0136 D4: new tokens carry version `0x02`, whose plaintext prepends a one-byte type rank (1 to 5) before `u32be(len(order_value))`; the layout above is the `0x01` format, which still opens (rank 1, a string order value). Tokens of pages that end at a cap carry version `0x03` (amendment of 2026-12-23, B3).
 
 **A3. What a token is bound to.** The AEAD's associated data is
 `"restact-page-token" ‖ version ‖ plane ‖ lp(prefix) ‖ opt(order_by) ‖ u8(descending) ‖
@@ -239,7 +239,7 @@ u32be length prefix and `opt` is `0x00` for none or `0x01` then the `lp` value.
   may not read. The first row of the order can be any row, so the prefix is examined in path order and
   past the scan or ancestor-read bound the call fails `unsupported-feature` (`501`) rather than ending
   a page whose cursor would point into an order not yet seen. PostgreSQL places rows the same way,
-  reading the prefix in path order in batches and keeping only the page's window, at most 64 MiB of it (amendment of 2026-12-23, B4).
+  reading the prefix in path order in batches and keeping only the page's window, at most 64 MiB of it (B4).
 - The predicate is the listing's `filter=` or the query's `predicate`.
 - `subject` is the `Principal.subject` the query runs as (anonymous: none). Under `runs_as=owner`
   (ADR-0044) that is the owner, so such a verb's cursor works only when threaded back into a frame
@@ -356,7 +356,7 @@ would only re-open the disclosure.
   order) seals to 124 characters, and each further 64 bytes adds about 86. No new size bound: the
   URI limit and guest memory already bound what arrives, and opening is linear.
 - Embedding API: `Executor::query_objects`, `WasmtimeExecutor::query_objects` and
-  `NativeCtx::query` take and return `String` tokens and can return a refusal; `Cursor` is no longer
+  `NativeCtx::query` take and return `String` tokens and can return a refusal; `Cursor` is not
   exported.
 - `http_tests::object_listing_paginates` stops pinning `nextPageToken == "a/2"` (that pinned the
   disclosure); the demo `sys:query` takes and returns a `cursor` string and `postgres-test.sh`
@@ -372,7 +372,7 @@ HTTP API: `GET /v1` (token format, `400`) and verb invocations (`422 invalid-inp
 facet: inherited through `list_objects_op`. restact-mcp bridge: forwards the token opaquely,
 unchanged. Plugins: the data-plane cheat-sheet says the token is server-issued and refused when
 built; `restact-embed-host`'s `hostbuilder.md` documents the new signatures. JS tier and Rust SDK:
-unchanged round trip. Python tier: no query bridge.
+unchanged round trip. Python tier: unchanged round trip.
 
 ### Residual risk
 
@@ -397,7 +397,7 @@ unchanged round trip. Python tier: no query bridge.
 - Sessions of one subject share tokens regardless of scopes; rows are filtered for the session that
   presents the token.
 
-## Amendment (2026-11-17, restactd#1600): the invocation's wall clock
+## The invocation's wall clock (restactd#1600)
 
 A verb's `object.query` checks the invocation's wall-clock deadline before each store batch, the first
 included, and before each row's permission check. The query carries the deadline into the store, and the
@@ -407,11 +407,11 @@ cannot catch the error.
 
 - The accepted overrun is one record read plus one row's ancestor walk (memoised, bounded by path depth) on
   every backend. On PostgreSQL the read is one statement, for a page's keys or for a few records.
-- `GET /act` and the `/mcp` listing pass the request's deadline (amendment of 2026-12-23, B5). The native
+- `GET /act` and the `/mcp` listing pass the request's deadline (B5). The native
   `query` capability passes none.
 - No knob, feature token, `wit/` or spec change.
 
-## Amendment (2026-12-15, restactd#2202): a refused prefix fails the invocation
+## A refused prefix fails the invocation (restactd#2202)
 
 A verb's `object.query` fails the invocation with `invalid-input` (`422` at the root) on every prefix
 `GET /v1` refuses: a non-empty prefix that does not end in `/`, or one no object path can begin with (a
@@ -423,14 +423,12 @@ the prefix. The native `query` capability refuses the same way.
   an empty page whatever the prefix, so a verb without the grant learns nothing from `query`, not even
   whether a prefix is valid.
 - An isolation worker reports the same `invalid-input` as the in-process executor.
-- No knob or feature token. The only `wit/` change is the doc comment of `query` (comment only, approved by
-  Chris Byrd on 2026-12-15); the spec text for the prefix rule changes in restact/restact.
+- No knob or feature token. The only `wit/` change is the doc comment of `query` (comment only); the spec
+  text for the prefix rule is in restact/restact.
 - [ADR-0028](0028-object-collection-listing.md) and [ADR-0140](0140-nul-refused-on-every-write-surface.md)
-  carry matching amendments.
+  state the same rule.
 
-## Amendment (2026-12-23, restactd#2360): pages bounded by bytes
-
-Accepted by Christopher Byrd, 2026-12-23.
+## Pages bounded by bytes (restactd#2360)
 
 A page of `object.query`, of the native `query` capability and of the object listing is bounded by bytes as well
 as by rows, and the host holds a few records at a time while it builds one. Where a page ends
@@ -448,7 +446,7 @@ Page by the token, never by a short page. A row larger than the limit is returne
 
 A row weighs the estimated in-memory size of what the page holds for it: the properties the caller may read
 (inherited values and used defaults included), its path, and its order value when that is a string. The estimate
-is the one the parsed-size limit uses (ADR-0136, amendment of 2026-12-23), so Mem, Fs and PostgreSQL end a page
+is ADR-0136's parsed-size limit estimate, so Mem, Fs and PostgreSQL end a page
 at the same row. A row the caller may not read, and a property withheld from the caller, weigh nothing.
 
 **B2. How a page is built.** The store first returns the keys of the next rows (type rank, sort key, path), then

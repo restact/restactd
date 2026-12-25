@@ -9,8 +9,6 @@ summary: >-
 ---
 # ADR-0085 — Governed creation: every new object is under a governing anchor or self-anchoring (`RESTACT_GOVERNED_CREATION`)
 
-Amended by [ADR-0193](0193-startup-seeding.md) (D4): the startup seeder writes as the anonymous principal through the creation gate and the object-binding gate, as any write does.
-
 ## Context
 
 [ADR-0062](0062-prefix-inherited-object-policy.md)'s creation gate (rule 5,
@@ -104,11 +102,8 @@ creation — checkpoint restore, `POST /admin/reset` state restore, coordinator 
 deployment records, `@shared/<def>` keys. None routes through the gate, and none may grow a call
 to it (restoring a backup must never re-litigate creation).
 
-The host's **own startup bootstrap** also routes through site 1 (`bootstrap_demo`'s
-`ensure_backing_object`, `bootstrap_docs` seeding). Both are best-effort, so on a gated host they
-join the existing "artifact absent" degrade path unless the seeded paths have a governing anchor.
-A deployment that wants the demo/docs bootstrap to keep seeding under the gate must give `docs/`
-(or `RESTACT_DOCS_DIR`) and `demo:run`'s concrete ancestor an anchor.
+The startup seeder writes as the anonymous principal through the creation gate and the object-binding
+gate, as any write does ([ADR-0193](0193-startup-seeding.md) D4).
 
 ### D4 — Discovery token: `governed-creation`
 

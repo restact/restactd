@@ -9,36 +9,18 @@ summary: >-
 # ADR-0173 — Pairwise caller identity by default (restactd#1495)
 
 **Status.** Proposed 2026-11-15; accepted 2026-11-16 (approved by Nathan Byrd with the plan, including D3's key id). **Amends:** ADR-0027 (Sub-decision 1 is superseded in its disclosure stance;
-the interface stays ambient), ADR-0084 (the value form of `invoker()`), ADR-0109 D11 (the value form of `actor()`, the fixed string `delegated`,
-and its native-verb parity sentence, which D9 now restores), ADR-0052 §2 (the `NativeCtx` identity accessors), ADR-0125 D3 (one more store artifact, one more entry a data directory may hold).
+the interface stays ambient), ADR-0084 (the value form of `invoker()`), ADR-0109 D11 (the value form of `actor()`, the
+fixed string `delegated`), ADR-0052 §2 (the `NativeCtx` identity accessors), ADR-0125 D3 (one more store artifact, one
+more entry a data directory may hold).
 **Feature tokens:** `identity-subject-kind` (always advertised with `caller-identity`), `identity-real` (advertised
 only when the operator discloses), `object-set-subject` (always advertised). **Driven by:** restactd#1495, which
 implements restact/restact#150 (merged as restact/restact#152) and restact/restact#155 (merged as
 restact/restact#156). **Relates to:** [restact#151](https://github.com/restact/restact/issues/151), decided by
 [restact#162](https://github.com/restact/restact/pull/162) (hook input and event payloads carry real subjects, D11), restact/restact-js#100 (the JavaScript host re-pins the runner that bridges `subject-kind`).
 
-**Amended** on 2026-11-18: native verbs read pairwise values by default and the real identity only through
-`real_*` accessors, so a native verb's output no longer carries the real subject to a verb that composes it (D9
-replaced; Alternatives, Consequences, Channel reach and Residual risk follow). Ruled by Christopher Byrd,
-2026-11-17. This also amends ADR-0052 §2.
-
-**Amended** on 2026-11-17: `actor()` reads the fixed string `delegated` when the host does not disclose, never a pairwise form,
-and needs no key (so it no longer traps); the Delegation draft's value-form rule is the source (approved by Christopher Byrd,
-2026-11-17). D4's table and its trappable sentence, the Context list and D8 say so below. D10's engine messages read `may not …`
-(the wording of the refusal scrub merged beside this change), not `the caller may not …`.
-
-**Amended** on 2026-11-17: the store records the identity mode (`pairwise` or `real`) beside the key id, a boot over data
-whose recorded mode differs from `RESTACT_IDENTITY_DISCLOSE_REAL` refuses, and `restactd identity-key mode <pairwise|real>`
-switches it offline (approved by Christopher Byrd, 2026-11-17). D3 and the last residual-risk bullet say so below.
-
-**Amendments, approved by Nathan Byrd on 2026-11-16:** D3 (`--replace` and the reset), D7, D11 and Consequences were
-edited in place after the whole-branch reviews.
-
-**Amendment, approved by Chris Byrd on 2026-12-24:** D7.
-
-**Standard changes, approved by Nathan Byrd on 2026-11-15:** additive `wit/` (a `subject-form` enum and a
+**Standard changes:** additive `wit/` (a `subject-form` enum and a
 `subject-kind` function on `identity`, `set-subject` and `set-subject-at` on `object`) and three `featureToken` enum
-values in the x-restact schema. The draft text is already merged in restact/restact at a0822e8. The edits to the doc
+values in the x-restact schema. The draft text is in restact/restact. The edits to the doc
 comments of existing `identity` declarations (`subject`, `claim`, `invoker`, `actor`) and to the interface's header
 comment are not declaration changes, but they still need a maintainer's approval (ADR-0116).
 
@@ -62,7 +44,7 @@ The merged draft (§"Caller Identity" of draft-byrd-restact-protocol-00) now req
 - `invoker()` returns the pairwise form too, and `actor()` returns the fixed string `delegated`;
 - `subject-kind()` tells the verb which form it has; `identity-real` advertises the disclosing setting;
 - a server that advertises `prop-matchers` and gives pairwise subjects and the `object` capability offers
-  `set-subject`/`set-subject-at`, because a verb can no longer name its caller for a `prop:` matcher by writing
+  `set-subject`/`set-subject-at`, because a verb cannot name its caller for a `prop:` matcher by writing
   `subject()`.
 
 ## Decisions
@@ -300,7 +282,7 @@ set-subject-at: func(path: string, name: string) -> result<_, invocation-error>;
   every check passes. Where the caller may not read the object at the path, the answer is the one an empty path gives.
   No hook fires and no event is published.
 - **The functions return nothing of the subject, but the property then holds the real subject for every reader of it,
-  the verb included.** On this host that is new: before this change a verb had no sanctioned way to read a real subject
+  the verb included.** On this host it has no other sanctioned way to read a real subject
   (`$owner` reads as none through `get`/`get-at`, `host/src/wasm_exec/props.rs:57`; a reserved ordering column answers
   an empty page, `host/src/wasm_exec/data.rs:1339`; `shape` lists names only; provenance is HTTP-only). Now any action
   verb granted `object`, whose caller may write a property the verb can read back, learns that caller's real subject
@@ -369,8 +351,8 @@ and `restactd reown` cannot give a verb to it, so that namespace is shared only 
 deployed while a host ran without authentication. Changing a native verb's owner in code changes the identifiers it
 reads, as a reown does.
 
-This restores ADR-0109 D11's sentence "native verbs see what guest verbs see", which this ADR first amended, and
-ADR-0052 §2's single implementation of the identity capability. A native verb that composes an uploaded verb gives
+This keeps ADR-0109 D11's sentence "native verbs see what guest verbs see", and ADR-0052 §2's single implementation of
+the identity capability. A native verb that composes an uploaded verb gives
 that verb's frame its own pairwise values, as before.
 
 ### D10. No guest-visible detail names a principal
@@ -444,7 +426,7 @@ HTTP-only refusals outside the engine (`host/src/invoke.rs:966`, `host/src/manag
   answer by construction.
 - **Withholding lists for roles, scopes and groups now.** The draft makes them a MAY and the issue's tests do not need
   them; deferred to a follow-up issue so this change stays one decision.
-- **Native verbs read the real identity** (D9 until 2026-11-18). Server code needs no protection from itself, but
+- **Native verbs read the real identity.** Server code needs no protection from itself, but
   what a native verb returns is read by every verb that may compose it, so the real subject reached uploaded code
   through `sys:objects`.
 - **Pairwise over the composing verb's owner.** A composer would learn nothing from a native verb's output, but the
@@ -477,7 +459,7 @@ HTTP-only refusals outside the engine (`host/src/invoke.rs:966`, `host/src/manag
   for restact/restact-js to re-pin. A host that keeps an older stored runner advertises the new tokens while its
   scripts have no `caller.subjectKind` or `obj.setSubject`; the tier docs say so.
 - The Rust SDK gains `caller::subject_kind`, `object::set_subject` and `object::set_subject_at` (a minor version).
-- Engine refusal details no longer name the caller (D10); data-plane answers built by the shared write core change with
+- Engine refusal details do not name the caller (D10); data-plane answers built by the shared write core change with
   them.
 - A principal admitted for verb `write` can replace a verb's code. The owner stays, so the new code reads the owner's
   pairwise identifiers (the draft scopes identifiers to the verb's owner, not its author).

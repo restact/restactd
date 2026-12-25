@@ -9,10 +9,7 @@ summary: >-
 ---
 # ADR-0137 — Verb input and output schemas (restactd#808)
 
-Amended by [ADR-0161](0161-http-shaped-verbs-in-the-reference-host.md): an HTTP verb's bridge tool result is always the envelope `{status, location?, body?}`, which is also the tool's `outputSchema`.
-
-**Status.** Accepted 2026-11-02 (the maintainer approved the design the same day). Implemented on restactd#808. D8 was amended on 2026-11-10 by
-Chris Byrd for HTTP verbs (ADR-0161 Channel reach).
+**Status.** Accepted 2026-11-02 (the maintainer approved the design the same day). Implemented on restactd#808.
 
 **Origin.** Driven by restactd#808. The spec side is restact/restact#38. It closes the request-schema
 half of #239. Deriving schemas from a TypeScript signature is #819, which fills the same two members
@@ -37,7 +34,7 @@ later.
 
 ## Context
 
-- **A tool that takes a string.** An agent-written verb today becomes an MCP tool whose input is
+- **A tool that takes a string.** Without schemas an agent-written verb becomes an MCP tool whose input is
   `{"type":"object","additionalProperties":true}`. The bridge can type a tool only from an OpenAPI
   document, and the reference host's own `/openapi.json` is permissive (ADR-0054).
 - **The OpenAPI path misses new verbs.** The bridge caches a resolved OpenAPI document for its
@@ -69,7 +66,7 @@ percent-encoded.
   take the key.
 - Invalid UTF-8 is refused, never replaced with U+FFFD.
 - An empty value means absent.
-- A repeated parameter is refused (amended 2026-12-09, below).
+- A repeated parameter is refused (below).
 
 **The bound.** 8192 bytes per schema after decoding (`MAX_VERB_SCHEMA_BYTES`, a constant). Even with
 every byte percent-encoded, both schemas plus a description stay under hyper's 65,534-byte request
@@ -115,7 +112,8 @@ the type the meta-schema gives it. Examples:
 This is the draft's SHOULD.
 
 **What the check leaves alone.**
-- Unknown keywords pass. They are not walked as schemas, but the identifier rule scans their values (see the 2026-12-09 amendment, D2). `format` is not asserted, and `pattern` is not compiled.
+- Unknown keywords pass. They are not walked as schemas, but the identifier rule scans their values (see the
+  identifier rule below). `format` is not asserted, and `pattern` is not compiled.
 - `const`, `default`, `enum` and `examples` are data. They are not walked as schemas.
 
 **Why this profile.**
@@ -133,7 +131,7 @@ The bridge exposes every deployer's verbs to every agent, so that is a cross-dep
 
 The reference host refuses a cycle made only of `$ref` edges, whatever sibling keywords the
 schemas carry (root `{"$ref":"#"}`, `$defs` A to B to A), with "`$ref` cycle never reaches a
-schema". The draft allows this (maintainer Nathan approved 2026-11-02, added to restact#49): "A
+schema". The draft allows this (restact#49): "A
 server MAY also refuse a schema containing a cycle of `$ref` references that never applies another
 keyword to a different instance location (JSON Schema Core §9.4.1), which a consumer cannot
 evaluate." Cycles through applicators stay accepted (`{"properties":{"next":{"$ref":"#"}}}`,
@@ -211,7 +209,7 @@ The exact text is in the design D6.2.
 
 ### D7 — `/openapi.json`
 
-For a verb with no schemas, the output is byte-identical to today's. Otherwise:
+For a verb with no schemas, the output is unchanged. Otherwise:
 
 **Components.** Each declared schema is emitted ONCE under `components.schemas`, named
 `<16 hex of sha256("<method> <path key>")>.input` or `.output` (matching `^[A-Za-z0-9._-]{1,64}$`;
@@ -243,7 +241,7 @@ length itself is bounded separately (#862).
 
 **Precedence, decided per half.**
 1. The descriptor's schema.
-2. Otherwise today's OpenAPI chain: env, then advertised, then probe.
+2. Otherwise the OpenAPI chain: env, then advertised, then probe.
 3. Otherwise permissive.
 
 When the descriptor declares a half, the OpenAPI half is never consulted for it.
@@ -259,10 +257,10 @@ When the descriptor declares a half, the OpenAPI half is never consulted for it.
 **Output.**
 - An object-rooted `outputSchema` becomes the MCP `outputSchema`. `structuredContent` stays the body.
 - Any other `outputSchema` produces none.
-- (Nathan, 2026-11-02) The bridge returns `isError` when a tool with the verb's declared object
+- The bridge returns `isError` when a tool with the verb's declared object
   `outputSchema` gets a non-object body. OpenAPI-derived schemas are exempt.
 
-**Output of an HTTP verb (amended 2026-11-10).** A verb declared with `http=true` answers a status,
+**Output of an HTTP verb.** A verb declared with `http=true` answers a status,
 headers and a body, so its result is not the body alone.
 - The tool's `outputSchema` is always `{status: integer, location?: string, body?: S}` with `status`
   required, where `S` is the verb's declared output schema of any root type, or any value when it
@@ -278,7 +276,7 @@ headers and a body, so its result is not the body alone.
 **`deploy_verb`.** It gains `input_schema` and `output_schema`.
 - They count as option arguments.
 - They are carried over from the descriptor on an options redeploy.
-- (Nathan, 2026-11-02) `null` declares none: it is not carried over.
+- `null` declares none: it is not carried over.
 - For a host without the token, the call is refused and nothing is sent.
 
 **The `invoke_verb` tools are unchanged.** Both keep `input: {"type":"object"}`. The host facet's
@@ -287,8 +285,9 @@ headers and a body, so its result is not the body alone.
 ### D9 — Gating, off-switch, absent host
 
 - **The token.** `verb-schemas` is unconditional, like `typed-values` and `verb-history`.
-- **No off-switch.** With no schemas declared, every document is byte-identical to today.
-- **A host without the token refuses the parameters as unrecognized** (the draft's rule; the 2026-12-09 amendment, D1). So the clients gate before sending:
+- **No off-switch.** With no schemas declared, every document is unchanged.
+- **A host without the token refuses the parameters as unrecognized** (the draft's rule; the decoding rules below). So
+  the clients gate before sending:
   `restact deploy` exits 3, and the bridge refuses.
 - **No `501` case.** There is no capability to answer `501` for.
 - **Conformance.** `OPT/VERB-SCHEMAS-01` covers the round trip, the code-only preservation and the
@@ -382,8 +381,7 @@ headers and a body, so its result is not the body alone.
    only about 2–3 KiB of compact schema.
 5. **Schemas can lie, or drift from the code** (D3, D5's rollback).
 6. **Some positions are not inspected for reference-shaped strings:** `const`, `enum`, `default`,
-   `examples` and unknown keywords. Unknown keywords are inspected for identifiers only (amended
-   2026-12-09).
+   `examples` and unknown keywords. Unknown keywords are inspected for identifiers only.
 7. **The shape check is not the full meta-schema.** `format` is not asserted and `pattern` is not
    compiled.
 8. **The `x-restact-verb` copy in `/openapi.json` keeps unrelocated refs** inside an extension
@@ -403,24 +401,23 @@ headers and a body, so its result is not the body alone.
 - JSON Schema draft 2020-12 Core and Validation; RFC 6901; RFC 7493; MCP `Tool.inputSchema`/
   `outputSchema`.
 
-## Amendment (2026-12-09, restactd#2112, restact/restact#265): decoding, identifiers and `$ref` spelling
+## Decoding, identifiers and `$ref` spelling (restactd#2112, restact/restact#265)
 
-The draft paragraph merged in restact/restact#282 tightens what a host refuses. Approved by Chris Byrd
-2026-12-09. `wit/` is unchanged.
+The draft paragraph (restact/restact#282) sets what a host refuses here. `wit/` is unchanged.
 
 ### D1 — A repeated schema parameter, and strict decoding of every parameter
 
 - `input_schema` or `output_schema` given more than once is `400 invalid-input` naming it. Names are
   compared after decoding, so `input%5Fschema` repeats `input_schema`, and an empty value counts as a
-  repeat. This replaces "the first one wins".
+  repeat.
 - Every reference-profile deploy parameter refuses a value that is not UTF-8 with `400 invalid-input`
   naming it. The typed extractor decodes lossily, so `upload_module` checks every known parameter
   strictly from the raw query first, and an extractor refusal (a number that is not one, no `verb`)
   is answered as the same Problem Details after authentication, not as the extractor's plain text.
-  Before this, `kind=%FF` deployed an action and `lang=%FF` answered `415`.
+  A lossy decode alone would deploy an action for `kind=%FF` and answer `415` for `lang=%FF`.
 - An unrecognized deploy parameter is refused `400 invalid-input` naming it, and it is named before a
-  value problem such as a number that does not parse. This is the draft's rule, and restactd has
-  always advertised `verb-schemas`; a host built without the HTTP-handler or webhook switches refuses
+  value problem such as a number that does not parse. This is the draft's rule, and restactd
+  advertises `verb-schemas`; a host built without the HTTP-handler or webhook switches refuses
   their parameters the same way.
 - `serde_json` is built with `float_roundtrip` (restactd#2113). A schema number is parsed to the
   binary64 its text names, so reflection is value-equal; without it a 17-digit number could come back
@@ -434,7 +431,7 @@ The draft paragraph merged in restact/restact#282 tightens what a host refuses. 
   arrays, an object with a member named `$id`, `$anchor` or `$dynamicAnchor`. Inside such a value names
   and keywords are not told apart, so `{"x-k":{"properties":{"$id":{}}}}` is refused too. A property
   named `$id` under `properties` stays a name, and so does a member name of `dependentRequired`
-  (amended 2026-12-14, restact/restact#284; its values are still scanned and must be arrays of unique
+  (restact/restact#284; its values are still scanned and must be arrays of unique
   strings); data keywords are never read. The refusal names the pointer of the member.
 - **Earlier-draft keywords.** `definitions`, `dependencies`, `additionalItems`, `id`,
   `$recursiveAnchor` and `$recursiveRef` in a schema position are refused, each message naming the

@@ -96,10 +96,7 @@ under the old rule would make the extensions non-conforming.
 - Whether a server that implements delegated tokens or targeted invalidation leaves out the token cannot be seen from
   outside by asking discovery. A black-box suite can still probe each rule's effect: send a bearer credential with the
   reserved `aud`, and look for the two read-set header fields. Review of the text checks each use of an extension point.
-- restactd falls short of three of these rules today, tracked in restact/restactd#963: its OIDC path accepts a
-  bearer whose `aud` holds `restact-delegated` on a host that does not advertise `delegated-tokens`, and the
-  read-set headers and the hook names do not yet meet the reservations. The rest of what the extensions require is
-  behavior it already has.
+- restactd meets these rules (restact/restactd#963).
 
 ## Channel reach
 

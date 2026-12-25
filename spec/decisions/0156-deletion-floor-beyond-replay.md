@@ -8,12 +8,6 @@ summary: >-
 ---
 # ADR-0156 — The deletion floor beyond replay (restactd#1020)
 
-Amended by [ADR-0208](0208-verb-side-object-delete.md) (2026-12-20): under process isolation the worker's own post-delete `onCreate` is kept, which refines D8.
-
-Amended by [ADR-0169](0169-response-byte-budget.md): no gap carries `missed`, the replay gap included (accepted 2026-11-18 by Chris Byrd), so D5's gap count and D6's `Lagged` count are not sent on any backend.
-
-**Implementation.** D1 to D5 ship in the first PR for restactd#1020; D6 to D8 (live-delivery drops, the isolation republish check, the `pre-delete` skip reason) ship in the second.
-
 **Status.** Accepted 2026-11-09 by Nathan Byrd (proposed the same day), who approved the decisions and
 the trade-offs below, and the D7 skip-reason name `pre-delete`.
 Amends [ADR-0143](0143-sse-replay-stops-at-deletion.md) (D3: the in-process bus can fail; D1: replay
@@ -50,8 +44,8 @@ them, still reach a subscriber of a re-created object:
    while the delete proceeds, and a restart replays the earlier history. ADR-0143 D3 said the
    in-process bus cannot fail; once durable, it can.
 
-**Threat model.** Mallory re-creates a path Alice just deleted: any path with an open create policy, an
-auto-create binding or a predictable id. Through the paths above she learns Alice's last events (payloads,
+**Threat model.** Mallory re-creates a path Alice just deleted: any path with an open create policy or a
+predictable id. Through the paths above she learns Alice's last events (payloads,
 the `subject` in lifecycle payloads, timing) or counts of them, and she can time her PUT against Alice's
 write or delete (path 4). A verb author gains nothing new: a verb may already publish to any addressable
 topic. The leak is Alice's history reaching Mallory's stream. Every decision below only removes a
@@ -72,12 +66,9 @@ that was running when the boundary was recorded.
   D2 did for onDelete). onCreate and onChange are published after the store write succeeded and before
   the object lock is released; the hook still fires after release. This covers the data-plane write and
   `set-at`, the secrets mount PUT, the verb commit, and the `atomic-invocation` commit (published once the
-  whole set has committed, still under the sorted locks; a binary-only commit still publishes nothing).
-  The deploy auto-create publishes its onCreate after the deploy commits and before its locks are
-  released, never earlier: a failed deploy discards the created object without an onDelete, so an
-  earlier record would be a phantom onCreate. The `Executor` trait gains a seam for that publish
-  (`object_publish_created`, beside the hook-only `object_fire_created`), which the process executor
-  forwards. These publishes stay best-effort: a failed write event does not refuse the write.
+  whole set has committed, still under the sorted locks). A binary-only commit publishes as a JSON one does
+  ([ADR-0157](0157-binary-writes-fire-hooks-and-events.md)).
+  These publishes stay best-effort: a failed write event does not refuse the write.
 
 - **D3 — The boundary is recorded under the kill switch when history persists** (amends the
   `RESTACT_DISABLE_EVENTS` contract of ADR-0039 and ADR-0045, and `docs/configuration.md`). A delete records
@@ -94,11 +85,11 @@ that was running when the boundary was recorded.
   the persist failed (an encode or store failure; worker capture mode still defers to the parent). The
   DELETE is refused `503 unavailable` and the object is kept. Every other publish stays best-effort
   (ADR-0050). On the filesystem backend the boundary is persisted first and fanned out (ring, live receivers, tap)
-  only on success, so a refused delete's onDelete never goes live; this is stricter than the trade-off
-  first recorded here. The boundary stays in the log's in-memory list, so the next successful append
+  only on success, so a refused delete's onDelete never goes live. The boundary stays in the log's in-memory list, so
+  the next successful append
   persists it.
 
-- **D5 — Replay and the gap count stop at the floor** (refines ADR-0143 D1; amends ADR-0050's restact#669
+- **D5 — Replay and the gap decision stop at the floor** (refines ADR-0143 D1; amends ADR-0050's restact#669
   count). In-process, the ring replay also drops any event with a non-zero seq below the floor, because
   ADR-0143's cut is by position and a seq allocated before the boundary can be fanned out after it. A
   resume's `missed` counts only events evicted after the topic's last deletion: evictions at or below
@@ -109,8 +100,9 @@ that was running when the boundary was recorded.
   and adds a partial index on `event_log (topic_key, seq) WHERE name = 'onDelete'`. The trim in
   `restact_event_append`, as `0016_event_log_pre_delete_read.sql` defines it, folds a trimmed onDelete
   into the mark: the mark's count restarts at the rows of that batch after it, and `del_seq` rises. When the
-  replay holds a boundary, no `gap` frame is sent, as before. A PostgreSQL replay read that fails keeps
-  today's count-less `gap`.
+  replay holds a boundary, no `gap` frame is sent, as before. A PostgreSQL replay read that fails sends
+  a count-less `gap`. No gap frame carries `missed` on any backend ([ADR-0169](0169-response-byte-budget.md)),
+  so the counts above decide only whether a gap is sent.
 
 - **D6 — Live delivery stops at the floor.** Two filters, both drop-only:
   - *PostgreSQL snapshot head.* `EventTransport::replay` also returns the newest committed seq in the same
@@ -121,7 +113,7 @@ that was running when the boundary was recorded.
     below it predates the stream. A
     `Lagged` count received before the stream has passed the head can include pre-head rows; no lag gap
     carries a count now (ADR-0169 "A lag gap carries no count"), so that case no longer exists. This also
-    removes today's PostgreSQL replay/live duplicates.
+    removes PostgreSQL replay/live duplicates.
     A seq-0 catch-up `gap` carries the log's `trimmed_to` and is dropped when that is at or below the head
     read before the receiver existed (the earlier head an `onDelete` is measured against), since every row it
     reports lost was then already delivered, cut or counted.
@@ -169,8 +161,10 @@ that was running when the boundary was recorded.
   the mark). On PostgreSQL the parent also asks the database (`EventTransport::deleted_since(topics,
   mark)`, one batched query per invocation that captured events): a committed onDelete after the mark, a
   prune mark after it, or `marks_floor` past it (everything, fail closed). The drop is conservative: an
-  event the worker published after the mid-run delete is dropped too, including its own onCreate when it
-  re-created the path. Hooks the worker fired are unaffected; they ran inside the worker. On PostgreSQL
+  event the worker published after another principal's mid-run delete is dropped too. A worker's own delete
+  does not count against it: an object the verb deleted and re-created keeps its `onCreate`
+  ([ADR-0208](0208-verb-side-object-delete.md)). Hooks the worker fired are unaffected; they ran inside the worker. On
+  PostgreSQL
   the append itself is the deciding check: one transaction takes the event log's ledger lock, repeats the
   `deleted_since` read against committed state and only then appends, so a delete that commits in the window
   after the batched query cannot land an earlier incarnation's event behind its boundary.
@@ -228,19 +222,20 @@ exact, so the in-process executor delivers a post-delete event that process isol
 - **Two new `503 unavailable` cases for DELETE**: a filesystem host with `RESTACT_DURABLE_EVENTS` whose data
   directory cannot be written, and a PostgreSQL host with events disabled whose `event_log` cannot record
   the boundary (usually the delete would have failed anyway: same database).
-- **On Fs a failed boundary write does not let the onDelete go live** (persist first, fan out on success), so no subscriber sees an onDelete for an object the refused delete kept. This tightens the earlier accepted trade-off.
+- **On Fs a failed boundary write does not let the onDelete go live** (persist first, fan out on success), so no
+  subscriber sees an onDelete for an object the refused delete kept.
 - **On Fs, publishing inside the write lock moves the durable log's whole-log rewrite under the stripe lock.** With `RESTACT_DURABLE_EVENTS`, each write event's persist rewrites the log (up to `RESTACT_EVENT_RING_MAX_BYTES`) while the object's stripe lock is held, so same-object writers queue behind it. The same cost as the PostgreSQL note below.
 - **The kill switch now writes.** With `RESTACT_DISABLE_EVENTS` set and history persisted, each delete
   writes one boundary event. `docs/configuration.md` changes from "publishes nothing".
 - **On PostgreSQL every write holds its per-object advisory lock across the `event_log` append.** Writes
   already waited for the append after the lock; same-object writers now queue behind it. ADR-0143 accepted
   the same cost for deletes.
-- **Process isolation drops a worker's own post-delete onCreate** (D8). Events are best-effort
-  (ADR-0050); the hooks the worker fired are unaffected. Accepted by the maintainer.
+- **Process isolation drops a worker's events on a topic another principal deleted mid-run** (D8). Events are
+  best-effort (ADR-0050); the hooks the worker fired are unaffected.
 - **Costs.** Each delivered event per stream or subscription costs one rings-mutex lookup; each PostgreSQL
   cursored subscribe one indexed subquery plus a `max(seq)` on the primary key; each isolated invocation
   that captured events on PostgreSQL one query (a subprocess spawn already dominates).
-- **Clients see fewer frames and smaller counts.** No client change is needed.
+- **Clients see fewer frames.** No client change is needed.
 - Docs: `docs/http-api.md` (the replay, live and `gap` rule; the DELETE 503 cases), `docs/configuration.md`
   (`RESTACT_DISABLE_EVENTS`, `RESTACT_DURABLE_EVENTS`, the ring-size `gap` wording),
   `docs/architecture/subsystems/executor-backends.md` (the republish rule) and the two cheat-sheets below.
@@ -256,7 +251,7 @@ then `make plugins-sync` and the lock re-blessed. **Subscriptions** (the verb ch
 
 ## Residual risk
 
-1. A topic dropped from memory under the global ring budget forgets `deleted_at`. Its gap count then falls
+1. A topic dropped from memory under the global ring budget forgets `deleted_at`. Its gap decision then falls
    back to the bus-wide drop watermark, a seq distance shared by every topic, not a count of this topic's
    events. The same holds on PostgreSQL once a mark folds into `marks_floor`.
 2. PostgreSQL bus-signalled gaps (node catch-up) carry a bus-wide distance and still reach a stream when the
