@@ -4960,8 +4960,8 @@ impl FsStore {
 
     /// Remove the temp files killed writers left in `state/` and `blob-refs/`, at most once per
     /// [`LOCKED_SWEEP_EVERY`], because `state/` holds a file per object. Every write there holds the index lock,
-    /// so under the exclusive lock no temp file belongs to a live writer, whatever its pid. A batch's shadow
-    /// stays: it can be the only copy of a row (ADR-0184), and boot removes it.
+    /// so under the exclusive lock no temp file belongs to a live writer, whatever its pid. A busy lock leaves
+    /// them to the next killed worker. A batch's shadow stays: it can be the only copy of a row (ADR-0184).
     fn sweep_locked_dirs(&self) -> io::Result<()> {
         {
             let mut last = self.last_locked_sweep.lock_safe();
@@ -4976,7 +4976,15 @@ impl FsStore {
         if found.is_empty() {
             return Ok(());
         }
-        let _guard = self.index_lock()?;
+        let lock = self.open_index_lock()?;
+        match lock.try_lock() {
+            Ok(()) => {}
+            Err(fs::TryLockError::WouldBlock) => {
+                *self.last_locked_sweep.lock_safe() = None;
+                return Ok(());
+            }
+            Err(fs::TryLockError::Error(e)) => return Err(e),
+        }
         for path in &found {
             remove_leftover_temp(path);
         }
@@ -5078,8 +5086,8 @@ impl FsStore {
         for entry in fs::read_dir(&self.state_dir)? {
             let path = entry?.path();
             if path.extension().and_then(|e| e.to_str()) != Some("json") {
-                // A writer killed inside `write_atomic` leaves its temp file. Only the boot walk may delete
-                // it: a running host's own writers have temp files here too.
+                // Boot only: this deletes a batch's shadows with the temp files of killed writers, and a shadow
+                // can be the only copy of a row (ADR-0184).
                 if sweep_temp && path.extension().and_then(|e| e.to_str()) == Some("tmp") {
                     remove_leftover_temp(&path);
                 }
@@ -5205,11 +5213,8 @@ impl FsStore {
         // fsynced: a torn file after a crash is discarded with the rest.
         let path = self.meta_path(sha256);
         // The temp file stays a sibling of its target: Landlock below ABI 2 refuses a cross-directory rename (#1512).
-        let tmp = path.with_extension(format!(
-            "{}.{}.tmp",
-            std::process::id(),
-            TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
-        ));
+        let seq = TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let tmp = path.with_file_name(temp_file_name(&format!("{sha256}.json"), std::process::id(), seq));
         let staged =
             fs::write(&tmp, serde_json::to_vec(meta).map_err(io::Error::other)?).and_then(|()| fs::rename(&tmp, &path));
         if staged.is_err() {

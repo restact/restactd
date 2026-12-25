@@ -1204,24 +1204,47 @@ fn fs_discard_writer_temp_sweeps_the_rows_and_blob_counts() {
 }
 
 /// A temp file in `state/` may belong to a running writer, which holds the index lock, shared at least: the
-/// sweep waits for it.
-fn fs_the_sweep_beside_the_rows_waits_for_a_running_writer() {
+/// sweep leaves it then, without waiting, and the next reap looks again.
+fn fs_the_sweep_beside_the_rows_leaves_a_running_writers_temp_file() {
     let dir = tempfile::tempdir().unwrap();
     let (s, _, _) = store_with_a_row(dir.path(), "tmp9fs");
     let live = temp_of(&dir.path().join("state"), "row.json", 4242, 0);
     std::fs::write(&live, b"{\"in-flight").unwrap();
     let lock = std::fs::File::open(dir.path().join("locks").join("object-index.lock")).unwrap();
     lock.lock_shared().unwrap();
+    s.discard_writer_temp(7001).unwrap();
+    assert!(live.exists(), "the sweep deleted a running writer's temp file");
+    lock.unlock().unwrap();
+    s.discard_writer_temp(7002).unwrap();
+    assert!(!live.exists(), "with the lock free the next reap removes it");
+}
+
+/// The sweep rests on this: every write into `state/` and `blob-refs/` waits for the index lock.
+fn fs_every_write_beside_the_rows_waits_for_the_index_lock() {
+    let dir = tempfile::tempdir().unwrap();
+    let s = FsStore::open(dir.path()).unwrap();
+    // Rewrites that move no count and no index entry: the paths that take the lock shared.
+    let (one, two, new) = (sc::p("tmp11fs", "one"), sc::p("tmp11fs", "two"), sc::blob("tmp11fs", "new"));
+    for path in [&one, &two] {
+        s.put_attrs(path, &sc::plain()).unwrap();
+    }
+    let (row, pin, batch) = (sc::plain(), sc::pin("tmp11fs", "t1"), [(two.clone(), sc::plain())]);
+    let lock = std::fs::File::open(dir.path().join("locks").join("object-index.lock")).unwrap();
+    lock.lock().unwrap();
     std::thread::scope(|t| {
-        let reap = t.spawn(|| s.discard_writer_temp(7001));
+        let writers = [
+            ("a row", t.spawn(|| s.put_attrs(&one, &row))),
+            ("a batch", t.spawn(|| s.put_attrs_batch(&batch))),
+            ("a blob's count", t.spawn(|| s.put_data_blob(&new.sha, &new.bytes, &pin))),
+        ];
         std::thread::sleep(Duration::from_millis(300));
-        let (kept, waiting) = (live.exists(), !reap.is_finished());
+        let early: Vec<_> = writers.iter().filter(|(_, w)| w.is_finished()).map(|(n, _)| *n).collect();
         lock.unlock().unwrap();
-        reap.join().unwrap().unwrap();
-        assert!(kept, "the sweep deleted a running writer's temp file");
-        assert!(waiting, "the sweep must wait for the writer's lock");
+        for (_, w) in writers {
+            w.join().unwrap().unwrap();
+        }
+        assert!(early.is_empty(), "written without the index lock: {early:?}");
     });
-    assert!(!live.exists(), "with the lock free the leftover goes");
 }
 
 /// `state/` holds a file per object, so a run of killed workers pays for one scan of it, not one each.
@@ -1266,8 +1289,8 @@ fn fs_an_unremovable_temp_file_does_not_stop_the_boot_passes() {
     assert!(s2.blob_unbounded(&orphan.sha).unwrap().is_none(), "the blob pass must still reclaim");
 }
 
-/// The runtime recounts run while the host's own writers have temp files in `state/`: they must not delete
-/// one. Only the boot rebuild sweeps.
+/// The runtime recounts delete no temp-shaped file in `state/`: it may be a batch's shadow, the only copy of a
+/// row, and a recount runs right after a batch that could not be put back.
 fn fs_the_runtime_recounts_leave_a_live_state_temp_file() {
     use sc::*;
     let dir = tempfile::tempdir().unwrap();
@@ -1314,7 +1337,8 @@ fn fs_killed_release_and_temp_file_cleanup_cases() {
         fs_the_boot_rebuild_deletes_leftover_root_temp_files,
         fs_discard_writer_temp_removes_only_that_pids_root_temp_files,
         fs_discard_writer_temp_sweeps_the_rows_and_blob_counts,
-        fs_the_sweep_beside_the_rows_waits_for_a_running_writer,
+        fs_the_sweep_beside_the_rows_leaves_a_running_writers_temp_file,
+        fs_every_write_beside_the_rows_waits_for_the_index_lock,
         fs_the_sweep_beside_the_rows_runs_once_in_its_window,
         fs_an_unremovable_temp_file_does_not_stop_the_boot_passes,
         fs_the_runtime_recounts_leave_a_live_state_temp_file,

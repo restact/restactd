@@ -228,10 +228,11 @@ that could have cut a write short (a kill, a signal death or a failed exit).
   both derived, written under the index flock and rebuilt at boot. A release writes the meta or reclaims
   before it removes the index entry, so a kill leaves an entry the parent's scope release still visits.
   A worker killed inside a write leaves a `.tmp` file in `blobs/`, the store root (the object index and
-  the owner tallies) or `state/`. The parent removes a dead worker's temp files in `blobs/` and the root by
-  the pid in their name. It also clears `state/` and `blob-refs/` of temp files, at most once in 10 minutes because
+  the owner tallies), `state/` or `blob-refs/`. The parent removes a dead worker's temp files in `blobs/` and the root by
+  the pid in their name. It then clears `state/` and `blob-refs/` of temp files, at most once in 10 minutes because
   `state/` holds a file per object: every write there holds the index flock, so under the exclusive flock
-  each one is a leftover, whatever its pid. A batch's shadow (`….json.shadow.<pid>.<n>.tmp`) stays until boot,
+  each one is a leftover, whatever its pid. No timer runs it: a file it misses, because the flock was busy or the
+  10 minutes were not over, waits for the next killed worker or the restart. A batch's shadow (`….json.shadow.<pid>.<n>.tmp`) stays until boot,
   because it can be the only copy of a row (ADR-0184). The boot pass removes the leftovers in `blobs/`, the root
   and `state/`. A temp file that cannot be removed is a warning,
   never a boot failure. A live checkpoint creates `store/locks/blob-reclaim.hold`, which every reclaim
