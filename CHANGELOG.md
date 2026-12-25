@@ -94,7 +94,7 @@ Other new limits and refusals are marked **Breaking** below. Two entries with th
 ### Added
 
 - Site checks: an application that embeds restactd can register rules on `HostBuilder` (`register_site_check`,
-  `register_site_prepare`) that judge function results, raised errors, plainly read stored
+  `register_site_prepare`) that judge function results, answers of HTTP verbs, raised errors, plainly read stored
   objects and listed values at an address, whoever wrote the code there. A refusal is
   `422` `result-refused`. A listing page has 2,000 ms of check time and then ends early with a
   `nextPageToken`. `HostBuilder::site_check_time_ms` gives checks up to 30,000 ms more; a call or read waiting on
@@ -260,11 +260,14 @@ Other new limits and refusals are marked **Breaking** below. Two entries with th
 - Under `RESTACT_ISOLATION=process`, a verb that deletes many objects with large read policies no longer ends in a `500` after the deletes happened because its events made the worker's reply too large. The reply limit now has room for `RESTACT_EVENT_TOTAL_MAX_BYTES` of those events, and past the limit the worker leaves out event content before any deletion. Only a run whose deletions alone do not fit still fails.
 - On the filesystem store, a write or a delete that is in place is no longer answered as a failure when only the file of per-owner counts could not be written. The host logs a warning, and the counts stay too high until the next start.
 - On the filesystem store, a delete made while the file of per-owner counts was missing or damaged no longer credits the owner twice. The object and storage caps let that owner store too much until the next start.
+- An `llm` connector whose `pricing` holds an extremely large price no longer has its cost at `meterTier` 2 wrap around to a small one. The cost is capped instead.
 - `POST /admin/checkpoint` on PostgreSQL answers that checkpoints are not supported there and names the database's own backup
   tools, instead of `the snapshot could not be written`. A failed copy keeps that fixed text.
 - A live checkpoint of the filesystem store no longer fails when an object is deleted, or a write finishes, just as its file is about to be copied. The copy leaves out the deleted object and the temporary files of writes.
 - A checkpoint or restore of the filesystem store no longer follows a symlink that takes a directory's place while the copy runs. It refuses the link and removes the partial copy, or finishes from the directory it had already opened.
 - On PostgreSQL, `POST /admin/reset` no longer fails, or makes a write fail, with a database deadlock when the write stores or deletes an object, a deployment or a blob at the same moment. The reset waits for the write.
+- On PostgreSQL, `POST /admin/reset` and an event stream that subscribes or resumes at the same moment no longer deadlock. The database used to end one of them, which failed the reset, gave a resuming stream a `gap` or started a new one without its replay.
+- On PostgreSQL, the log warning that an owner's object count has drifted is judged on the count a delete changes. A delete that waited for another node used to judge the count from before the wait, so it could warn about a correct count or miss a wrong one. A batch that raises one of the count and the stored bytes and lowers the other now warns too, when the lowered one was already too low.
 - `POST /admin/reset` waits for a running property write, verb removal or ownership move on its node before it wipes anything. Until the reset returns, such a write answers `503` with `Retry-After: 1`.
 - A request refused because the server cannot read its list of deployed verbs, after a failed reset or in an isolation worker, now has the `detail` "the list of deployed verbs could not be read; retry". It used to name a verb's stored code, which was not at fault. The status, `restact_code` and `Retry-After` are unchanged.
 - Under `RESTACT_ISOLATION=process`, the `onDelete` of an object a verb deleted reaches those who could read it just before the delete, also when the same call deleted the policy anchor above it. A stream on the object used to get a `gap`, and subtree streams and verb subscriptions got nothing.

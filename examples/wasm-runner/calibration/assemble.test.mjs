@@ -3,7 +3,7 @@
 // and data the declared 1024 MiB maximum changes (points stopped at it) must read true.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { readFileSync, writeFileSync } from 'node:fs';
+import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { spawnSync } from 'node:child_process';
 import { join } from 'node:path';
 import { build, writeBulkRun, GIT_ENV, REGIONS, PAIR, BULK_ITEMS, BULK_LEGS, BULK_MEDIAN_MS, BULK_FUEL, BULK_RUN_OFFSETS } from './synthetic.mjs';
@@ -101,6 +101,208 @@ test('a third run settles a point with no name by its position, not by the first
   assert.equal(R[0].run3, 105);
   assert.equal(R[0].final, 100);
   assert.equal(R[0].agrees, true);
+});
+
+// Assembles again after the runs of `item` are changed: `set` maps a run to a function that edits its data. run3 starts as a copy of
+// run2's file, and a run set to null has no file for the item.
+function assembleWith(item, set, args = ['--rerun', 'run3']) {
+  const { cal } = build();
+  const at = (run) => join(cal, 'runs', run, `${item}.json`);
+  mkdirSync(join(cal, 'runs', 'run3'), { recursive: true });
+  const base = readFileSync(at('run2'), 'utf8');
+  for (const run of ['run1', 'run2', 'run3']) {
+    if (set[run] === null) continue;
+    const doc = JSON.parse(run === 'run3' ? base : readFileSync(at(run), 'utf8'));
+    doc.data = set[run]?.(doc.data) ?? doc.data;
+    writeFileSync(at(run), JSON.stringify(doc));
+  }
+  const r = spawnSync('node', [join(cal, 'assemble.mjs'), ...args], { cwd: cal, env: GIT_ENV, encoding: 'utf8' });
+  assert.equal(r.status, 0, r.stderr);
+  return { cal, results: JSON.parse(readFileSync(resultsPath(cal), 'utf8')) };
+}
+const rerunOf = (results, path) => results.reruns.points.filter((p) => p.path === path);
+
+// item, the point's path, how to reach the object that holds its timing, and the timing's key.
+const SETTLED = [
+  ['a plain list of named points', 'validate_code_heavy', '2/time_ms', (d) => d[2], 'time_ms'],
+  ['an object that holds a list', 'translation_cost', 'points/0/with_pool_parity/time_ms', (d) => d.points[0].with_pool_parity, 'time_ms'],
+  ['an object that holds no list', 'baselines', 'validate_trivial/time_ms', (d) => d.validate_trivial, 'time_ms'],
+  ['a list of unnamed points', 'hash_cost', '2/skip_arm_ms', (d) => d[2], 'skip_arm_ms'],
+];
+for (const [what, item, path, reach, key] of SETTLED) {
+  test(`a third run writes the settled value into both runs: ${what}`, () => {
+    const put = (v) => (d) => { reach(d)[key] = v; };
+    const { results } = assembleWith(item, { run1: put(2000), run2: put(1000), run3: put(1050) });
+    const [r, ...more] = rerunOf(results, `${item}/${path}`);
+    assert.equal(more.length, 0);
+    assert.deepEqual([r.run1, r.run2, r.run3, r.final, r.agrees], [2000, 1000, 1050, 1000, true]);
+    for (const run of ['first', 'second']) assert.equal(reach(results.items[item][run])[key], 1000, run);
+  });
+}
+
+test('a named point is found by its name when the third run holds only that point', () => {
+  const put = (v) => (d) => { d[2].time_ms = v; };
+  const { results } = assembleWith('validate_code_heavy', { run1: put(2000), run2: put(1000), run3: (d) => [{ ...d[2], time_ms: 1050 }] });
+  assert.equal(rerunOf(results, 'validate_code_heavy/2/time_ms')[0].run3, 1050);
+  assert.equal(results.items.validate_code_heavy.first[2].time_ms, 1000);
+});
+
+test('an unnamed point is not settled by a third run that lists fewer points', () => {
+  const put = (v) => (d) => { d[2].skip_arm_ms = v; };
+  const { results } = assembleWith('hash_cost', { run1: put(2000), run2: put(1000), run3: (d) => d.slice(2).map((p) => ({ ...p, skip_arm_ms: 1050 })) });
+  const [r] = rerunOf(results, 'hash_cost/2/skip_arm_ms');
+  assert.deepEqual([r.run3, r.note], [null, 'not re-run']);
+  assert.deepEqual(['first', 'second'].map((run) => results.items.hash_cost[run][2].skip_arm_ms), [2000, 1000]);
+});
+
+for (const [what, item, path, reach, key] of SETTLED) {
+  test(`a third run without the item leaves both values and says so: ${what}`, () => {
+    const put = (v) => (d) => { reach(d)[key] = v; };
+    const { results } = assembleWith(item, { run1: put(2000), run2: put(1000), run3: null });
+    const [r] = rerunOf(results, `${item}/${path}`);
+    assert.deepEqual([r.run3, r.note], [null, 'not re-run']);
+    assert.deepEqual(['first', 'second'].map((run) => reach(results.items[item][run])[key]), [2000, 1000]);
+  });
+}
+
+test('a timing the third run did not measure is published and listed as unresolved, not as settled', () => {
+  const put = (v) => (d) => { d[2].time_ms = v; };
+  const { results } = assembleWith('validate_code_heavy', { run1: put(2000), run2: put(1000), run3: (d) => d.slice(0, 2) });
+  const name = results.items.validate_code_heavy.first[2].name;
+  assert.deepEqual(results.published.validate_code_heavy.find((r) => r.name === name).native, { value: 1000, from: 'second', agrees: false });
+  assert.deepEqual(results.facts.unresolved_timings, [{ point: name, path: 'validate_code_heavy/2/time_ms', run1: 2000, run2: 1000, run3: null }]);
+  assert.equal(results.reruns.unresolved, 1);
+});
+
+test('a third run that agrees with neither leaves the published value unresolved', () => {
+  const put = (v) => (d) => { d[2].time_ms = v; };
+  const { results } = assembleWith('adversarial_shapes', { run1: put(1000), run2: put(2000), run3: put(4000) });
+  const name = results.items.adversarial_shapes.first[2].name;
+  assert.deepEqual(results.published.adversarial_time_ms[name], { value: 1000, from: 'third (closest pair)', agrees: false });
+  assert.ok(results.published_unresolved.includes(`adversarial_time_ms/${name}`));
+});
+
+test('a published flag comes from the figure itself, not from a nested timing of the same point', () => {
+  const put = (own, child) => (d) => { const p = d.find((x) => x.name === 'nested_br_table_one depth 10000'); p.time_ms = own; p.native = { ...p.native, time_ms: child }; };
+  const flag = (r) => r.published.adversarial_time_ms['nested_br_table_one depth 10000'];
+  const settledOwn = assembleWith('adversarial_shapes', { run1: put(2000, 1000), run2: put(1000, 2000), run3: put(1050, 4000) }).results;
+  assert.deepEqual(flag(settledOwn), { value: 1000, from: 'third (closest pair)', agrees: true });
+  const onlyChild = assembleWith('adversarial_shapes', { run1: put(1000, 1000), run2: put(1000, 2000), run3: put(1000, 4000) }).results;
+  assert.deepEqual(flag(onlyChild), { value: 1000, from: 'first', agrees: true });
+});
+
+for (const [item, key, leg] of [['d13_run', 'time_ms', 'native'], ['node-d13', 'warm_ms', 'node']]) {
+  test(`an unresolved D13 time is published as unresolved: ${item}`, () => {
+    const put = (v) => (d) => { d[0][key] = v; };
+    const { results } = assembleWith(item, { run1: put(1000), run2: put(1300), run3: put(1700) });
+    assert.deepEqual(results.published.d13_time_ms[leg], { value: 1000, from: 'third (closest pair)', agrees: false });
+    assert.ok(results.published_unresolved.includes(`d13_time_ms/${leg}`));
+  });
+}
+
+for (const [item, leg] of [['hash_cost', 'native'], ['node-hash', 'node']]) {
+  test(`an unresolved hash time leaves its cost per MiB unresolved: ${item}`, () => {
+    const put = (v) => (d) => { Object.assign(d[3], { artifact_mib: 16, hash_ms: v, hash_ms_per_mib: v / 16 }); };
+    const { results } = assembleWith(item, { run1: put(110), run2: put(130), run3: put(160) });
+    assert.deepEqual(results.published.hash_ms_per_mib[leg][16], { value: 110 / 16, from: 'third (closest pair)', agrees: false });
+    const { results: none } = assembleWith(item, { run1: put(64), run2: put(90), run3: null });
+    assert.deepEqual(none.published.hash_ms_per_mib[leg][16], { value: 4, from: 'first', agrees: false }, 'not re-run');
+  });
+}
+
+for (const [item, leg] of [['inner_fuel_per_second', 'native'], ['node-fuel', 'node']]) {
+  test(`the fuel rate follows a settled time: ${item}`, () => {
+    const put = (large) => (d) => { d[0].runs = [{ fuel: 2e8, time_ms: 2000 }, { fuel: 12e8, time_ms: large }].map((r, i) => ({ ...d[0].runs[i], ...r })); d[0].fuel_per_second_slope = 1e9 / ((large - 2000) / 1000); d[0].fuel_per_second_large_run = 12e8 / (large / 1000); };
+    const { results } = assembleWith(item, { run1: put(20000), run2: put(12000), run3: put(12100) });
+    for (const run of ['first', 'second']) {
+      const row = results.items[item][run][0];
+      assert.deepEqual([row.runs[1].time_ms, row.fuel_per_second_slope, row.fuel_per_second_large_run], [12000, 1e8, 1e8], run);
+    }
+    assert.equal(results.published.fuel_per_second[leg][0].value, 1e8);
+  });
+}
+
+for (const [item, leg] of [['hash_cost', 'native'], ['node-hash', 'node']]) {
+  test(`the hash cost per MiB follows a settled hash time: ${item}`, () => {
+    // At 16 MiB the per-MiB figures differ by less than the 2 ms a point needs to be re-run, and the hash times do not.
+    const put = (v) => (d) => { Object.assign(d[3], { artifact_mib: 16, hash_ms: v, hash_ms_per_mib: v / 16 }); };
+    const { results } = assembleWith(item, { run1: put(44), run2: put(68), run3: put(67) });
+    assert.ok(!results.reruns.points.some((p) => p.path.endsWith('hash_ms_per_mib')));
+    for (const run of ['first', 'second']) assert.equal(results.items[item][run][3].hash_ms_per_mib, 67 / 16, run);
+    assert.equal(results.published.hash_ms_per_mib[leg][16].value, 67 / 16);
+  });
+}
+
+test('an empty third run lists every disagreeing timing', () => {
+  const put = (v) => (d) => { for (const p of d) p.time_ms = v; };
+  const { results } = assembleWith('adversarial_shapes', { run1: put(1000), run2: put(2000), run3: null });
+  assert.equal(results.agreement.adversarial_shapes.worst_timing_cases.length, 8);
+  assert.equal(results.reruns.points.filter((p) => p.note === 'not re-run').length, results.items.adversarial_shapes.first.length);
+});
+
+// Renders the `agreement` region with `change` applied to results.json's facts.
+function agreementRegion(change) {
+  const { cal } = build({ workerd: true });
+  const r = JSON.parse(readFileSync(resultsPath(cal), 'utf8'));
+  change(r.facts);
+  writeFileSync(resultsPath(cal), JSON.stringify(r));
+  const page = join(cal, 'page.md');
+  writeFileSync(page, '<!-- calibration:begin agreement -->\n<!-- calibration:end agreement -->\n');
+  const out = spawnSync('node', [join(cal, 'render.mjs'), page], { cwd: cal, encoding: 'utf8' });
+  assert.equal(out.status, 0, out.stderr);
+  return readFileSync(page, 'utf8').split('\n');
+}
+const LOW = { name: 'low' }, HIGH = { name: 'high', node_mib: 75.1, native_mib: 75 };
+for (const [lo, hi, want] of [
+  [-1, 0.1, 'On Node it runs from 1 MiB lower (low) to 0.1 MiB higher (high: 75.1 MiB against 75 MiB) than native; the cause is not established.'],
+  [0, 0.1, 'On Node it runs from level with native to 0.1 MiB higher (high: 75.1 MiB against 75 MiB) than native; the cause is not established.'],
+  [0.5, 2, 'On Node it runs from 0.5 MiB higher (low) to 2 MiB higher (high: 75.1 MiB against 75 MiB) than native; the cause is not established.'],
+  [-1, 0, 'On Node it runs from 1 MiB lower (low) than native to level with it; the cause is not established.'],
+  [-3, -1, 'On Node it runs from 3 MiB lower (low) to 1 MiB lower (high: 75.1 MiB against 75 MiB) than native; the cause is not established.'],
+  [0, 0, 'On Node it is level with native.'],
+]) {
+  test(`the Node line reads true for a difference from ${lo} to ${hi} MiB`, () => {
+    const lines = agreementRegion((f) => { f.node_vs_native_peak_mib = { lowest: { ...LOW, mib: lo }, highest: { ...HIGH, mib: hi }, compared: 2 }; });
+    assert.equal(lines.find((l) => l.startsWith('- On Node')), `- ${want}`);
+  });
+}
+
+test('an unresolved timing of an unnamed point is listed by its path alone', () => {
+  const lines = agreementRegion((f) => { f.unresolved_timings = [{ path: 'node-hash/2/skip_arm_ms', run1: 100, run2: 200, run3: 400 }, { point: 'p', path: 'a/0/time_ms', run1: 1, run2: 20, run3: 40 }, { point: 'q', path: 'a/1/time_ms', run1: 1, run2: 20, run3: null }]; });
+  assert.deepEqual(lines.filter((l) => l.startsWith('- Unresolved')), [
+    '- Unresolved after the third run: `node-hash/2/skip_arm_ms` (100 ms, 200 ms, 400 ms).',
+    '- Unresolved after the third run: `p`, `a/0/time_ms` (1 ms, 20 ms, 40 ms).',
+    '- Unresolved, with no third run: `q`, `a/1/time_ms` (1 ms, 20 ms).',
+  ]);
+});
+
+const OTHER = { compiler: 'c'.repeat(64), runner: 'd'.repeat(64) };
+test('assemble records the pair its runs measured, not the one results.json held', () => {
+  const { cal } = build();
+  const held = JSON.parse(readFileSync(resultsPath(cal), 'utf8'));
+  writeFileSync(resultsPath(cal), JSON.stringify({ ...held, measured_pair_sha256_ab: OTHER }));
+  const r = spawnSync('node', [join(cal, 'assemble.mjs')], { cwd: cal, env: GIT_ENV, encoding: 'utf8' });
+  assert.equal(r.status, 0, r.stderr);
+  assert.deepEqual(JSON.parse(readFileSync(resultsPath(cal), 'utf8')).measured_pair_sha256_ab, PAIR);
+});
+
+test('runs of two pairs, let through, record no single measured pair, and the page says so', () => {
+  const { cal } = build();
+  const f = join(cal, 'runs', 'run2', 'node-d13.json');
+  const doc = JSON.parse(readFileSync(f, 'utf8'));
+  writeFileSync(f, JSON.stringify({ ...doc, pair: OTHER, meta: { ...doc.meta, sha256: OTHER } }));
+  const held = JSON.parse(readFileSync(resultsPath(cal), 'utf8'));
+  writeFileSync(resultsPath(cal), JSON.stringify({ ...held, pair_sha256: PAIR, local_build_sha256: PAIR, measured_pair_sha256_ab: OTHER }));
+  const r = spawnSync('node', [join(cal, 'assemble.mjs'), '--allow-mixed-pairs'], { cwd: cal, env: GIT_ENV, encoding: 'utf8' });
+  assert.equal(r.status, 0, r.stderr);
+  const now = JSON.parse(readFileSync(resultsPath(cal), 'utf8'));
+  assert.equal(now.pair_check.one_pair, false);
+  assert.equal(now.measured_pair_sha256_ab, undefined);
+  const page = join(cal, 'page.md');
+  writeFileSync(page, '<!-- calibration:begin builds -->\n<!-- calibration:end builds -->\n');
+  const out = spawnSync('node', [join(cal, 'render.mjs'), page], { cwd: cal, encoding: 'utf8' });
+  assert.equal(out.status, 0, out.stderr);
+  assert.match(readFileSync(page, 'utf8'), /The runs measured more than one build .*run2 on cccccccc.*the native and Node runs measured no single pair/);
 });
 
 // Bulk operations (ADR-0162 H6): one Wasm bulk op runs to completion with no fuel check, so each leg records what one op costs in time.
