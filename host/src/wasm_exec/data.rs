@@ -1707,7 +1707,7 @@ impl ExecCtx {
         // ADR-0087 D4: while a mount is configured, `value` never orders a page (a slot's
         // pre-mount value would rank its row).
         let mount_value = order_by == Some("value") && self.secrets_mount_pattern.is_some();
-        // A row is judged by the declaration that covers its own path, so a denying declaration elsewhere
+        // A row is judged by the declarations that cover its own path, so a denying declaration elsewhere
         // hides nothing from an uncovered row: `text("")` is reported per row, where the filter hid the column.
         if let Some(col) = order_by {
             let admitted = !mount_value && decls.iter().all(|d| d.statically_admits_member_read(principal));
