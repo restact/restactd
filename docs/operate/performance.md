@@ -163,7 +163,17 @@ cargo install oha --locked
 RESTACT_TEST_PORT=9420 BENCH_OUT=bench.tsv ./scripts/bench-invoke.sh 20000 8 3
 ```
 
-The arguments are the request count, the concurrency and the number of runs. The script builds the release host and the Rust verb, starts its own host on `RESTACT_TEST_PORT`, runs the three sections (latency, cold start, memory) in process and under process isolation, writes every sample with the one-minute load average to `BENCH_OUT`, and prints the medians. A tier whose runner component is missing is skipped. Run it on an idle machine; the load column in the raw file tells you when it was not.
+The arguments are the request count, the concurrency and the number of runs. The script builds the release host and the Rust verb, starts its own host on `RESTACT_TEST_PORT`, runs the latency, cold-start and memory sections in process and under process isolation and the [mixed workload](#mixed-workload-with-sign-in) in process, writes every sample with the one-minute load average to `BENCH_OUT`, and prints the medians. A tier whose runner component is missing is skipped. Run it on an idle machine; the load column in the raw file tells you when it was not.
+
+### Mixed workload with sign-in
+
+`BENCH_ONLY=work` runs this section alone. It starts a filesystem host with HS256 authentication and stores 1,000 private objects of about 1 KB for each of four users. All four users then read, write and list their own objects at the same time: 80% `GET`, 15% `PUT` and 5% listings of 50 objects, over 80 connections.
+
+```sh
+RESTACT_TEST_PORT=9420 BENCH_ONLY=work BENCH_WORKDIR=target/bench-work ./scripts/bench-invoke.sh
+```
+
+The load is sent at fixed total rates, 400, 1,600 and 6,400 requests a second by default (`BENCH_WORK_RATES`), for 30 seconds each (`BENCH_WORK_SECS`). For reads, writes and listings separately, the results give the p50 and p99 latency, the rate reached and how many requests succeeded. Latency counts from the moment a request was due to be sent, so a host that cannot keep up shows long latencies and a rate below the one offered. Every kind sends a fixed number of requests, so when the host falls behind on one kind the others finish first and the mix no longer holds; `sending_s`, the seconds each kind took to send, then exceeds the planned time and the script prints a note. `BENCH_WORKDIR` puts the data directory on a real disk; without it the data may be on tmpfs, which hides the cost of writes. The script deletes the `data` directory inside `BENCH_WORKDIR` each time it starts a fresh host.
 
 ### Isolation start-up against deployment and object counts
 

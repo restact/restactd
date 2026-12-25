@@ -263,6 +263,8 @@ jobs:
         run: make check-abi-goldens
       - name: host/wit is a byte-identical copy of wit/ (restact#485)
         run: make check-host-wit check-host-wit-selftest
+      - name: host/src/civil.rs and cli/src/civil.rs are the same file
+        run: make check-civil-copy check-civil-copy-selftest
       - name: wit/ declarations are unchanged (comments excepted)
         run: make check-wit-contract
       # Sibling of the check above, for the OTHER hand-maintained derivative of wit/:
