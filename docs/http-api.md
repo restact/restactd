@@ -441,8 +441,9 @@ A host with a secrets mount (`RESTACT_SECRETS_MOUNT`, feature `secrets-managemen
 separate backend. That value is written only by `seal`, a verb the server provides at the mount's own depth. No
 request reads it back.
 
-Nothing can be written below a slot: a write to a path such as `ws/1/secrets/key/deep` is refused `400`
-`invalid-input`, what is there can be read and deleted, and a slot's own other members are written with `PUT`.
+Nothing can be written below a slot: a write to a path such as `ws/1/secrets/key/deep` is refused `invalid-input`. The
+data plane answers `400`; a verb that does not handle the error answers `422`. What is there can be read and deleted,
+and a slot's own other members are written with `PUT`.
 
 **Take the route from discovery before you send a secret.** `seal` is the server's only at the mount's own depth. At any
 other path it is an ordinary verb name that anyone allowed to deploy there may own, so a mistyped path can hand the
