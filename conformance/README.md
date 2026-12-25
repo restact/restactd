@@ -98,8 +98,8 @@ applies only to the table.
   missing `errors` entry is a warning); an upload without `kind` is refused and deploys nothing, for a new verb and
   over a deployed one (`OPT/DEPLOY-KIND-REQUIRED`); a verb property refuses and names a query parameter nobody defined
   (`CORE/VPROP-QUERY`: a `GET` of each property whose `OPTIONS` lists it and that answers `200`, and, with
-  `code-management` and `verb-reference-deployment`, the `DELETE` of a verb's code, after which the verb must still
-  run; a missing `errors` entry is a warning); on the verb-property plane `%7Bid%7D` names the wildcard
+  `code-management` and `verb-reference-deployment`, the `PUT` of a verb's policy, which must stay as it was, and the
+  `DELETE` of its code, after which the verb must still run; a missing `errors` entry is a warning); on the verb-property plane `%7Bid%7D` names the wildcard
   (`OPT/WILDCARD-PROP-01`) and elsewhere an object named `{id}` is an ordinary object
   (`CORE/WILDCARD-NAME-01`); a hook→write→hook chain ends (`OPT/HOOK-CHAIN-BOUND`: its count stays still for 10 s; one still firing
   after 30 s fails above 256 firings and skips at or below, and reads refused `429` skip it); under strict

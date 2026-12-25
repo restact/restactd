@@ -334,21 +334,25 @@ enum PropQuery {
     ComparesRawNames,
     IgnoresOnDelete,
     DeletesThenRefuses,
+    IgnoresOnPolicyPut,
+    WritesPolicyThenRefuses,
     DetailSilent,
     EchoesTheValue,
     WrongStatus,
     WrongCode,
     /// Only `meta` is exposed.
     OnlyMeta,
-    /// No property serves `GET`, and the code takes no `DELETE`.
+    /// No property serves `GET` or takes a write.
     NoReads,
 }
 
 fn property_query_server(mode: PropQuery, features: &'static [&'static str], log: Log) -> stub::Stub {
     let verbs: Mutex<BTreeSet<String>> = Mutex::new(BTreeSet::from(["conf:wc".to_string()]));
+    let policy = Mutex::new("default".to_string());
     serve(move |req: &Req| {
         note(&log, req);
         let mut verbs = verbs.lock().unwrap();
+        let mut policy = policy.lock().unwrap();
         if req.path() == "/.well-known/restact" {
             let listed = verbs.iter().map(|r| entry(r, "function")).collect();
             return Reply::json(200, features_doc(features, listed));
@@ -370,8 +374,9 @@ fn property_query_server(mode: PropQuery, features: &'static [&'static str], log
         }
         if req.method == "OPTIONS" {
             let allow = match (mode, property) {
-                (PropQuery::NoReads, _) => "PUT, OPTIONS",
+                (PropQuery::NoReads, _) => "OPTIONS",
                 (_, "code") => "GET, HEAD, PUT, DELETE, OPTIONS",
+                (_, "policy") => "GET, HEAD, PUT, OPTIONS",
                 _ => "GET, HEAD, OPTIONS",
             };
             return Reply::empty(204).with_header("allow", allow);
@@ -381,11 +386,15 @@ fn property_query_server(mode: PropQuery, features: &'static [&'static str], log
             PropQuery::IgnoresAllButMeta => property != "meta",
             PropQuery::ComparesRawNames => sent.is_some_and(|(n, _)| n.contains('%')),
             PropQuery::IgnoresOnDelete => req.method == "DELETE",
+            PropQuery::IgnoresOnPolicyPut => req.method == "PUT",
             _ => false,
         };
         if let Some((name, value)) = sent.filter(|_| !ignored) {
             if mode == PropQuery::DeletesThenRefuses && req.method == "DELETE" {
                 verbs.remove(route);
+            }
+            if mode == PropQuery::WritesPolicyThenRefuses && req.method == "PUT" {
+                *policy = String::from_utf8_lossy(&req.body).into_owned();
             }
             let name = stub::percent_decode(name);
             let detail = match mode {
@@ -405,7 +414,11 @@ fn property_query_server(mode: PropQuery, features: &'static [&'static str], log
             verbs.remove(route);
             return Reply::empty(204);
         }
-        Reply::json(200, json!({"route": route}))
+        if req.method == "PUT" {
+            *policy = String::from_utf8_lossy(&req.body).into_owned();
+            return Reply::empty(204);
+        }
+        Reply::json(200, json!({"route": route, "policy": *policy}))
     })
 }
 
@@ -416,21 +429,25 @@ fn property_query_stubs_differ_only_in_the_fault() {
         ("GET", "/act/conf:wc/meta?zz=1", &[], ""),
         ("GET", "/act/conf:wc/code?zz=1", &[], ""),
         ("GET", "/act/conf:wc/code?%7Az=1", &[], ""),
+        ("PUT", "/act/conf:wc/policy?zz=1", &[], "{}"),
+        ("GET", "/act/conf:wc/policy", &[], ""),
         ("DELETE", "/act/conf:wc/code?zz=1", &[], ""),
         ("GET", "/act/conf:wc", &[], ""),
     ];
     for (mode, want) in [
         (PropQuery::Compliant, vec![]),
-        (PropQuery::NoErrorsEntry, vec![1, 2, 3, 4]),
-        (PropQuery::IgnoresAllButMeta, vec![2, 3, 4, 5]),
+        (PropQuery::NoErrorsEntry, vec![1, 2, 3, 4, 6]),
+        (PropQuery::IgnoresAllButMeta, vec![2, 3, 4, 5, 6, 7]),
         (PropQuery::ComparesRawNames, vec![3]),
-        (PropQuery::IgnoresOnDelete, vec![4, 5]),
-        (PropQuery::DeletesThenRefuses, vec![5]),
-        (PropQuery::DetailSilent, vec![1, 2, 3, 4]),
-        (PropQuery::EchoesTheValue, vec![1, 2, 3, 4]),
-        (PropQuery::WrongStatus, vec![1, 2, 3, 4]),
-        (PropQuery::WrongCode, vec![1, 2, 3, 4]),
-        (PropQuery::OnlyMeta, vec![2, 3, 4]),
+        (PropQuery::IgnoresOnDelete, vec![6, 7]),
+        (PropQuery::DeletesThenRefuses, vec![7]),
+        (PropQuery::IgnoresOnPolicyPut, vec![4, 5]),
+        (PropQuery::WritesPolicyThenRefuses, vec![5]),
+        (PropQuery::DetailSilent, vec![1, 2, 3, 4, 6]),
+        (PropQuery::EchoesTheValue, vec![1, 2, 3, 4, 6]),
+        (PropQuery::WrongStatus, vec![1, 2, 3, 4, 6]),
+        (PropQuery::WrongCode, vec![1, 2, 3, 4, 6]),
+        (PropQuery::OnlyMeta, vec![2, 3, 4, 5, 6]),
         // `differing` compares statuses and bodies; an `Allow` alone does not show.
         (PropQuery::NoReads, vec![]),
     ] {
@@ -453,6 +470,8 @@ fn a_property_that_refuses_and_names_an_unknown_parameter_passes() {
     }
     assert!(!logged(&log, "GET", "/props"), "the check read a property the server does not expose");
     assert!(logged(&log, "DELETE", ":v/code?"), "the DELETE was not asked: {:?}", log.lock().unwrap());
+    assert!(logged(&log, "PUT", ":v/policy?"), "the PUT was not asked: {:?}", log.lock().unwrap());
+    assert!(!logged(&log, "PUT", "conf:wc/"), "a shared verb's property was written");
     let lines = log.lock().unwrap();
     assert!(lines.iter().any(|l| l.starts_with("DELETE ") && l.ends_with(":v/code")), "the fixture stays: {lines:?}");
     assert!(!lines.iter().any(|l| l.starts_with("DELETE ") && l.contains("conf:wc")), "a shared verb: {lines:?}");
@@ -465,6 +484,8 @@ fn a_property_that_mishandles_an_unknown_parameter_fails() {
         (PropQuery::ComparesRawNames, &["%5Fx", "%7Az"]),
         (PropQuery::IgnoresOnDelete, &["DELETE"]),
         (PropQuery::DeletesThenRefuses, &["DELETE"]),
+        (PropQuery::IgnoresOnPolicyPut, &["PUT", "policy?zz="]),
+        (PropQuery::WritesPolicyThenRefuses, &["changed the policy"]),
         (PropQuery::DetailSilent, &["detail"]),
         (PropQuery::EchoesTheValue, &["echoes"]),
         (PropQuery::WrongStatus, &["422"]),
