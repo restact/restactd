@@ -247,6 +247,14 @@ impl Runner {
         }
         self.records.push(Record::new(id, Outcome::Skip(reason.to_string())));
     }
+
+    /// Puts `note` on the PASS line of `id`, when that is the check just run.
+    fn note_pass(&mut self, id: &str, note: &str) {
+        let last = self.records.last_mut().filter(|rec| rec.id == id && matches!(rec.outcome, Outcome::Pass));
+        if let Some(rec) = last {
+            rec.note = Some(note.to_string());
+        }
+    }
 }
 
 fn forced_features() -> Vec<String> {
@@ -6742,15 +6750,9 @@ fn checks(r: &mut Runner, disc: &Resp) {
     object_access_checks(r, alice.clone(), bob.clone());
     code_override_checks(r, alice.clone(), bob.clone());
     match (alice, bob) {
-        (Some(a), Some(b)) => authz_checks(
-            r,
-            &a,
-            &b,
-            has_py,
-            disc.body.contains("text/javascript"),
-            revocation_latency_secs(disc),
-            &binding_mode,
-        ),
+        (Some(a), Some(b)) => {
+            authz_checks(r, &a, &b, has_py, disc.body.contains("text/javascript"), revocation_latency_secs(disc))
+        }
         _ => {
             for id in [
                 "AUTHZ/OWNER-01",
@@ -10412,17 +10414,128 @@ fn draft_rule_checks(r: &mut Runner) {
     }
 }
 
+// The draft sentences the strict grantee checks rest on, quoted in their failure notes.
+const Q_ROLLBACK_EXEMPT: &str = "the server MUST exempt rollback from the ancestor-ownership requirement";
+const Q_ROLLBACK_KEEPS: &str = "A rollback MUST NOT change the verb's owner or policy";
+const Q_ROLLBACK_WRITES: &str = "A rollback is a write by the principal that requests it";
+const Q_DEPLOY_SETS: &str = "A deployment through any interface sets the code and every declaration it makes";
+const Q_MANAGE_POLICY: &str = "`write`, `execute` and `manage` (changing policy)";
+const Q_MANAGE_DELETE: &str = "`manage` (`DELETE`)";
+
+/// A new verb of alice's, on an object whose `$policy` lets bob read and write it, with bob given the verb's `write`.
+/// With `history`, a second code version is in place and the rollback request back to the first is returned.
+fn strict_grantee_verb(c: &Client, ah: &str, prefix: &str, history: bool) -> Result<(String, Option<String>), String> {
+    let object = format!("{prefix}-{}", run_uid());
+    let route = format!("{object}:v");
+    let aj = [("authorization", ah), ("content-type", "application/json")];
+    let aw = [("authorization", ah), ("content-type", "application/wasm")];
+    let a_only = [("authorization", ah)];
+    let shared = br#"{"$policy":{"read":["owner","sub:bob"],"write":["owner","sub:bob"]}}"#;
+    stored(&c.send("PUT", &format!("/act/{object}"), &aj, Some(shared))?)?;
+    let demo = fixture("RESTACT_FIX_DEMO")?;
+    status(&c.send("POST", &format!("/act/modules?verb={route}&kind=action"), &aw, Some(&demo))?, 201)?;
+    let mut target = None;
+    if history {
+        let code = format!("/act/{route}/code");
+        let first = c.send("GET", &code, &a_only, None)?.etag.ok_or("no ETag on GET code")?;
+        stored(&c.send("PUT", &code, &aw, Some(&fixture("RESTACT_FIX_WC")?))?)?;
+        target = Some(format!("{{\"sha256\":\"{}\"}}", first.trim_matches('"')));
+    }
+    let policy = format!("/act/{route}/policy");
+    let cur = c.send("GET", &policy, &a_only, None)?;
+    status(&cur, 200)?;
+    let mut doc: serde_json::Value = serde_json::from_str(&cur.body).map_err(|e| e.to_string())?;
+    doc["write"] = serde_json::json!(["owner", "sub:bob"]);
+    policy_written(&c.send("PUT", &policy, &aj, Some(doc.to_string().as_bytes()))?)?;
+    Ok((route, target))
+}
+
+/// The code write that strict binding leaves to a grantee who does not own the object.
+fn grantee_rollback(c: &Client, bh: &str, route: &str, target: &str) -> Result<(), String> {
+    let bj = [("authorization", bh), ("content-type", "application/json")];
+    let r = c.send("POST", &format!("/act/{route}/rollback"), &bj, Some(target.as_bytes()))?;
+    if (200..300).contains(&r.status) {
+        Ok(())
+    } else {
+        Err(format!(
+            "a write-grantee's rollback answered {}: \"{Q_ROLLBACK_EXEMPT}\"; body={}",
+            r.status,
+            truncate(&r.body)
+        ))
+    }
+}
+
+fn strict_redeploy_grantee(c: &Client, ah: &str, bh: &str) -> Result<(), String> {
+    let (route, target) = strict_grantee_verb(c, ah, "confrd2s", true)?;
+    let policy = format!("/act/{route}/policy");
+    let a_only = [("authorization", ah)];
+    let before = c.send("GET", &policy, &a_only, None)?;
+    status(&before, 200)?;
+    grantee_rollback(c, bh, &route, &target.ok_or("no rollback target")?)?;
+    // A code grant is not an ownership transfer.
+    let after = c.send("GET", &policy, &a_only, None)?;
+    if after.status != 200 || after.body != before.body || !after.body.contains("\"owner\":\"alice\"") {
+        return Err(format!(
+            "\"{Q_ROLLBACK_KEEPS}\": before={} after={} {}",
+            truncate(&before.body),
+            after.status,
+            truncate(&after.body)
+        ));
+    }
+    Ok(())
+}
+
+fn strict_owned_by_caller(c: &Client, ah: &str, bh: &str) -> Result<(), String> {
+    let (route, target) = strict_grantee_verb(c, ah, "confo4s", true)?;
+    let marker = |want: bool, when: &str, sentence: &str| -> Result<(), String> {
+        match owned_bit(c, ah, &route)? {
+            Some(got) if got == want => Ok(()),
+            got => Err(format!("ownedByCaller {got:?}, wanted {want} {when}: \"{sentence}\"")),
+        }
+    };
+    marker(true, "before anyone else writes", Q_DEPLOY_SETS)?;
+    grantee_rollback(c, bh, &route, &target.ok_or("no rollback target")?)?;
+    marker(false, "after a write-grantee's rollback", Q_ROLLBACK_WRITES)?;
+    let demo = fixture("RESTACT_FIX_DEMO")?;
+    let aw = [("authorization", ah), ("content-type", "application/wasm")];
+    let back = c.send("POST", &format!("/act/modules?verb={route}&kind=action"), &aw, Some(&demo))?;
+    deploy_replaced(&back).map_err(|e| format!("the owner's redeployment: \"{Q_DEPLOY_SETS}\"; {e}"))?;
+    marker(true, "after the owner deployed again", Q_DEPLOY_SETS)
+}
+
+fn strict_redeploy_manage(c: &Client, ah: &str, bh: &str, history: bool) -> Result<(), String> {
+    let (route, target) = strict_grantee_verb(c, ah, "confrd3s", history)?;
+    // The control: bob's `write` is live, so the refusals below are not a missing grant.
+    if let Some(target) = &target {
+        grantee_rollback(c, bh, &route, target)?;
+    }
+    let bj = [("authorization", bh), ("content-type", "application/json")];
+    let a_only = [("authorization", ah)];
+    let b_only = [("authorization", bh)];
+    let policy = format!("/act/{route}/policy");
+    let before = c.send("GET", &policy, &a_only, None)?;
+    status(&before, 200)?;
+    status(&c.send("PUT", &policy, &bj, Some(br#"{"write":["sub:bob"],"execute":"public"}"#))?, 403)
+        .map_err(|e| format!("a write-grantee's policy write: \"{Q_MANAGE_POLICY}\"; {e}"))?;
+    status(&c.send("DELETE", &format!("/act/{route}/code"), &b_only, None)?, 403)
+        .map_err(|e| format!("a write-grantee's delete: \"{Q_MANAGE_DELETE}\"; {e}"))?;
+    let after = c.send("GET", &policy, &a_only, None)?;
+    if after.body != before.body {
+        return Err(format!(
+            "a refused policy write changed the policy: \"{Q_MANAGE_POLICY}\"; before={} after={}",
+            truncate(&before.body),
+            truncate(&after.body)
+        ));
+    }
+    let still = c.send("POST", &format!("/act/{route}"), &a_only, Some(b"echo alive"))?;
+    status(&still, 200)
+        .and_then(|_| contains(&still.body, "alive"))
+        .map_err(|e| format!("the owner's verb after the refused delete: \"{Q_MANAGE_DELETE}\"; {e}"))
+}
+
 /// Authorization checks against an owner-only verb (`conf:secret`, owned by
 /// alice, `execute=owner`). Draft §Authorization, §Execution identity.
-fn authz_checks(
-    r: &mut Runner,
-    alice: &str,
-    bob: &str,
-    has_py: bool,
-    has_js: bool,
-    latency_secs: u64,
-    binding_mode: &str,
-) {
+fn authz_checks(r: &mut Runner, alice: &str, bob: &str, has_py: bool, has_js: bool, latency_secs: u64) {
     use Level::Must;
     let ah = format!("Bearer {alice}");
     let bh = format!("Bearer {bob}");
@@ -10453,7 +10566,7 @@ fn authz_checks(
     // §Verb declaration, "Replacement"): a stranger is refused, a write-grantee may replace the code
     // without changing the owner or the policy, and neither `policy` nor deleting the verb is
     // reachable through `write` (both are `manage`). Under a coupled binding mode the object's own
-    // ownership gates a non-owner first, so the grantee cases are written for `implicit`.
+    // ownership gates a non-owner's redeployment first, so there the grantee cases use a rollback instead.
     r.run("AUTHZ/REDEPLOY-NONGRANTEE-403", Must, |c| {
         let demo = fixture("RESTACT_FIX_DEMO")?;
         let aw = [("authorization", ah.as_str()), ("content-type", "application/wasm")];
@@ -10470,8 +10583,19 @@ fn authz_checks(
         let run = c.send("POST", "/act/confrd1:v", &[("authorization", ah.as_str())], Some(b"echo mine"))?;
         status(&run, 200).and_then(|_| contains(&run.body, "mine"))
     });
-    if binding_mode == "implicit" && r.features.contains("code-management") {
-        r.run("AUTHZ/REDEPLOY-GRANTEE", Must, |c| {
+    if r.features.contains("code-management") {
+        let strict = client::coupled();
+        let history = r.features.contains("verb-history");
+        // The strict forms share the object through its `$policy`; a missing token skips and is named.
+        let level = |needs: &[&'static str]| match needs.iter().find(|t| strict && !r.features.contains(**t)) {
+            Some(&token) => Level::Optional(token),
+            None => Must,
+        };
+        let (rolls_back, shares) = (level(&["object-policy", "verb-history"]), level(&["object-policy"]));
+        r.run("AUTHZ/REDEPLOY-GRANTEE", rolls_back, |c| {
+            if strict {
+                return strict_redeploy_grantee(c, &ah, &bh);
+            }
             let demo = fixture("RESTACT_FIX_DEMO")?;
             let aw = [("authorization", ah.as_str()), ("content-type", "application/wasm")];
             let bw = [("authorization", bh.as_str()), ("content-type", "application/wasm")];
@@ -10506,8 +10630,14 @@ fn authz_checks(
             }
             contains(&after.body, "\"owner\":\"alice\"")
         });
-        if gate(r, "OPT/VERB-OWNED-04", "verb-owned-by-caller") {
+        if gate(r, "OPT/VERB-OWNED-04", "verb-owned-by-caller")
+            && (!strict
+                || (gate(r, "OPT/VERB-OWNED-04", "object-policy") && gate(r, "OPT/VERB-OWNED-04", "verb-history")))
+        {
             r.run_cond("OPT/VERB-OWNED-04", |c| {
+                if strict {
+                    return strict_owned_by_caller(c, &ah, &bh).map(|()| None);
+                }
                 let demo = fixture("RESTACT_FIX_DEMO")?;
                 let aw = [("authorization", ah.as_str()), ("content-type", "application/wasm")];
                 let bw = [("authorization", bh.as_str()), ("content-type", "application/wasm")];
@@ -10537,7 +10667,10 @@ fn authz_checks(
                 Ok(None)
             });
         }
-        r.run("AUTHZ/REDEPLOY-MANAGE-403", Must, |c| {
+        r.run("AUTHZ/REDEPLOY-MANAGE-403", shares, |c| {
+            if strict {
+                return strict_redeploy_manage(c, &ah, &bh, history);
+            }
             let demo = fixture("RESTACT_FIX_DEMO")?;
             let aw = [("authorization", ah.as_str()), ("content-type", "application/wasm")];
             let aj = [("authorization", ah.as_str()), ("content-type", "application/json")];
@@ -10568,12 +10701,18 @@ fn authz_checks(
             let still = c.send("POST", "/act/confrd3:v", &a_only, Some(b"echo alive"))?;
             status(&still, 200).and_then(|_| contains(&still.body, "alive"))
         });
+        if strict && !history {
+            r.note_pass(
+                "AUTHZ/REDEPLOY-MANAGE-403",
+                "control not run: without verb-history nothing shows the grantee's `write` is live",
+            );
+        }
     } else {
         for id in ["AUTHZ/REDEPLOY-GRANTEE", "AUTHZ/REDEPLOY-MANAGE-403"] {
-            r.skip(id, "written for objectBinding implicit with code-management advertised; a coupled mode gates a non-owner on the object first");
+            r.absent(id, "code-management");
         }
         if gate(r, "OPT/VERB-OWNED-04", "verb-owned-by-caller") {
-            r.skip("OPT/VERB-OWNED-04", "written for objectBinding implicit with code-management advertised; a coupled mode gates a non-owner on the object first");
+            r.absent("OPT/VERB-OWNED-04", "code-management");
         }
     }
     // Core "Verbs at Root Scope": with authentication configured, only an operator may define, replace or
