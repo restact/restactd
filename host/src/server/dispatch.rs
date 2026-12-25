@@ -224,6 +224,40 @@ fn keep_from_shared_caches(resp: &mut Response) {
     }
 }
 
+/// The noun of an item route (`/act/<noun>/{id}`) whose id starts with `:`. `/a/:x` is the route `/a:x`, so such a
+/// request names a verb of the noun, not an item.
+pub(crate) fn verb_alias_noun(req: &axum::extract::Request) -> Option<&str> {
+    let matched = req.extensions().get::<axum::extract::MatchedPath>()?;
+    let noun = matched.as_str().strip_prefix("/act/")?.strip_suffix("/{id}")?;
+    let id = req.uri().path().strip_prefix("/act/")?.strip_prefix(noun)?.strip_prefix('/')?;
+    (id.starts_with(':') || id.get(..3).is_some_and(|c| c.eq_ignore_ascii_case("%3a"))).then_some(noun)
+}
+
+/// Item routes match before `/act/{*path}`, so a verb alias at one is handed to the dispatcher here.
+pub(crate) async fn verb_alias_at_item_route(
+    state: State<Arc<AppState>>,
+    req: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> Response {
+    use axum::extract::{FromRequestParts as _, OriginalUri, RawQuery};
+    let Some(noun) = verb_alias_noun(&req).map(str::to_string) else { return next.run(req).await };
+    let (mut parts, body) = req.into_parts();
+    let path = Path::<String>::from_request_parts(&mut parts, &()).await.map(|Path(id)| Path(format!("{noun}/{id}")));
+    let dispatch = move |method: Method,
+                         state: State<Arc<AppState>>,
+                         params: Query<HashMap<String, String>>,
+                         raw_query: RawQuery,
+                         uri: OriginalUri,
+                         headers: HeaderMap,
+                         deadline: Option<axum::Extension<crate::compile_cache::sched::RequestDeadline>>,
+                         write_scope: Option<axum::Extension<crate::write_scope::RequestWriteScope>>,
+                         body: Bytes| {
+        handle_act(method, state, path, params, raw_query, uri, headers, deadline, write_scope, body)
+    };
+    // The extractors run as they do on the catch-all route, so a refusal of the query or the body is the same.
+    axum::handler::Handler::call(dispatch, axum::extract::Request::from_parts(parts, body), state.0).await
+}
+
 /// How `/act/{*path}` reads a decoded tail; the one classification `handle_act` (the write-scope check) and
 /// [`handle_act_inner`] (its branch) both follow.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

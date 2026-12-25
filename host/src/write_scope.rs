@@ -300,6 +300,7 @@ enum Route {
 fn classify(req: &axum::extract::Request) -> Route {
     match req.extensions().get::<axum::extract::MatchedPath>().map(|m| m.as_str()) {
         Some("/act/{*path}") => Route::Act,
+        _ if crate::server::dispatch::verb_alias_noun(req).is_some() => Route::Act,
         Some(p) if p == "/mcp" || p.starts_with("/mcp/") => Route::Facet,
         _ => Route::Other,
     }
