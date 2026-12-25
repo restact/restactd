@@ -4277,7 +4277,7 @@ impl HostState {
                 let _held = lock.lock_safe();
                 match ctx.store.get_attrs(path) {
                     Ok(m) => m,
-                    Err(e) => return Err(ie("internal", format!("object load failed: {e}"))),
+                    Err(e) => return Err(invoke_error_to_ie(store_fault(path, "read", &e))),
                 }
             };
             d.foreign.insert(
