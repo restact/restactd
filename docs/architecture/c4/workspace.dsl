@@ -331,7 +331,7 @@ workspace "restactd" "Architecture of the restactd reference server." {
         r_lib_wasm_exec = restactd.host.lib -> restactd.host.wasm_exec "uses" "" "Minor"
         r_lib_worker = restactd.host.lib -> restactd.host.worker "uses" "" "Minor"
         r_llm_auth = restactd.host.llm -> restactd.host.auth "uses" "" "Minor"
-        r_llm_budget = restactd.host.llm -> restactd.host.budget "uses" "" "Minor"
+        r_llm_budget = restactd.host.llm -> restactd.host.budget "uses"
         r_llm_egress = restactd.host.llm -> restactd.host.egress "uses"
         r_llm_http_verb = restactd.host.llm -> restactd.host.http_verb "uses" "" "Minor"
         r_llm_wasm_exec = restactd.host.llm -> restactd.host.wasm_exec "uses" "" "Minor"
@@ -831,6 +831,7 @@ workspace "restactd" "Architecture of the restactd reference server." {
             include restactd.host.compile_cache
             include restactd.host.compile_child
             include restactd.host.datadir_lock
+            include restactd.host.llm
             include restactd.host.store
             include restactd.host.wasm_exec
             exclude r_admin_reown_wasm_exec
@@ -843,11 +844,13 @@ workspace "restactd" "Architecture of the restactd reference server." {
             exclude r_checkpoint_store
             exclude r_cli_wasm_exec
             exclude r_compile_cache_wasm_exec
+            exclude r_llm_wasm_exec
             exclude r_store_wasm_exec
             exclude r_wasm_exec_compile_child
             autoLayout tb
         }
         component restactd.host "HostSupport2" {
+            include restactd.host.budget
             include restactd.host.delegation
             include restactd.host.demo
             include restactd.host.egress
@@ -862,6 +865,8 @@ workspace "restactd" "Architecture of the restactd reference server." {
             include restactd.host.main
             include restactd.host.store
             include restactd.host.wasm_exec
+            exclude r_budget_egress
+            exclude r_budget_store
             exclude r_egress_store
             exclude r_egress_wasm_exec
             exclude r_failure_wasm_exec

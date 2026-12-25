@@ -9874,92 +9874,60 @@ const LLM_JS_MOUNT: &str = "ws/{ws}/secrets/{name}";
 const LLM_JS_CREDENTIAL: &str = "sk-ant-http-test-credential-0123456789";
 const LLM_JS_BUDGET: &str = "ws/1/budget";
 
-/// A tiny loopback HTTP stub mirroring `llm.rs`'s own `Listener` test fixture
-/// (duplicated, not shared — sibling private test modules, no common exposed
-/// seam, and it is a handful of lines).
+/// A loopback provider on `localhost` that records every request until it is dropped, so a second
+/// outbound call from a refused frame would show.
 struct LlmStub {
-    addr: std::net::SocketAddr,
+    server: crate::tests::test_support::LoopbackServer,
     seen: Arc<std::sync::Mutex<Vec<String>>>,
-    handle: Option<std::thread::JoinHandle<()>>,
-    stop: Arc<std::sync::atomic::AtomicBool>,
 }
 impl LlmStub {
-    /// Loops accepting connections instead of
-    /// serving exactly one and exiting. A stub that stopped after the first request
-    /// could never show a SECOND outbound call from a refused frame even if it
-    /// had actually reached the network, so `stub.requests().len() ==
-    /// 1`/`.is_empty()` assertions elsewhere in this file would prove less than
-    /// they claim (a passing "zero/one extra request" check would be
-    /// indistinguishable from "the stub stopped listening", not just from
-    /// "the refusal fired"). So the stub keeps accepting until [`Drop`]
-    /// signals `stop` and sends one more connection to unblock the final
-    /// `accept()`, so a real second request — if the refusal under test were
-    /// ever bypassed — WOULD be recorded.
     fn start(reply: Vec<u8>) -> Self {
         use std::io::{Read, Write};
-        use std::net::ToSocketAddrs as _;
-        let bind_to = "localhost:0".to_socket_addrs().expect("resolve").next().expect("addr");
-        let listener = std::net::TcpListener::bind(bind_to).expect("bind loopback");
-        let addr = listener.local_addr().expect("addr");
         let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
-        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let (seen_w, stop_w) = (seen.clone(), stop.clone());
-        let handle = std::thread::spawn(move || loop {
-            let Ok((mut sock, _)) = listener.accept() else {
-                break;
-            };
-            if stop_w.load(std::sync::atomic::Ordering::SeqCst) {
-                break;
-            }
-            let mut received: Vec<u8> = Vec::new();
-            let mut buf = vec![0u8; 64 * 1024];
-            loop {
-                let text = String::from_utf8_lossy(&received);
-                let want = text.find("\r\n\r\n").map(|header_end| {
-                    let body_start = header_end + 4;
-                    let len: usize = text
-                        .lines()
-                        .find_map(|l| l.strip_prefix("Content-Length:").or(l.strip_prefix("content-length:")))
-                        .and_then(|v| v.trim().parse().ok())
-                        .unwrap_or(0);
-                    body_start + len
-                });
-                if let Some(want) = want {
-                    if received.len() >= want {
-                        break;
+        let seen_w = seen.clone();
+        let server = crate::tests::test_support::LoopbackServer::start("localhost:0", move |incoming| {
+            while let Some(mut sock) = incoming.next() {
+                let mut received: Vec<u8> = Vec::new();
+                let mut buf = vec![0u8; 64 * 1024];
+                loop {
+                    let text = String::from_utf8_lossy(&received);
+                    let want = text.find("\r\n\r\n").map(|header_end| {
+                        let body_start = header_end + 4;
+                        let len: usize = text
+                            .lines()
+                            .find_map(|l| l.strip_prefix("Content-Length:").or(l.strip_prefix("content-length:")))
+                            .and_then(|v| v.trim().parse().ok())
+                            .unwrap_or(0);
+                        body_start + len
+                    });
+                    if let Some(want) = want {
+                        if received.len() >= want {
+                            break;
+                        }
+                    }
+                    match sock.read(&mut buf) {
+                        Ok(0) => break,
+                        Ok(n) => received.extend_from_slice(&buf[..n]),
+                        Err(_) => break,
                     }
                 }
-                match sock.read(&mut buf) {
-                    Ok(0) => break,
-                    Ok(n) => received.extend_from_slice(&buf[..n]),
-                    Err(_) => break,
+                if !received.is_empty() {
+                    seen_w
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .push(String::from_utf8_lossy(&received).to_string());
+                    let _ = sock.write_all(&reply);
+                    let _ = sock.flush();
                 }
             }
-            if !received.is_empty() {
-                seen_w.lock().unwrap_or_else(|e| e.into_inner()).push(String::from_utf8_lossy(&received).to_string());
-                let _ = sock.write_all(&reply);
-                let _ = sock.flush();
-            }
         });
-        Self { addr, seen, handle: Some(handle), stop }
+        Self { server, seen }
     }
     fn port(&self) -> u16 {
-        self.addr.port()
+        self.server.port
     }
     fn requests(&self) -> Vec<String> {
         self.seen.lock().unwrap_or_else(|e| e.into_inner()).clone()
-    }
-}
-impl Drop for LlmStub {
-    fn drop(&mut self) {
-        self.stop.store(true, std::sync::atomic::Ordering::SeqCst);
-        // Unblock the accept loop's final blocking `accept()` — a connection
-        // with nothing sent is dropped by the loop's `stop` check before it
-        // ever tries to read, so it is never recorded as a request.
-        let _ = std::net::TcpStream::connect(self.addr);
-        if let Some(h) = self.handle.take() {
-            let _ = h.join();
-        }
     }
 }
 

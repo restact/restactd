@@ -484,6 +484,17 @@ fn locate_and_extract(source: &str, fragment: &str, facade: &HashMap<String, Str
     LocatedCall { level, target_value, fields, args }
 }
 
+/// Whether `line` opens an inline module at column 0, whatever its visibility. The unit tests' twin is
+/// `opens_inline_mod` in `host/src/tests/test_support.rs`.
+pub fn opens_inline_mod(line: &str) -> bool {
+    let decl = match line.strip_prefix("pub") {
+        Some(rest) if rest.starts_with('(') => rest.split_once(')').map_or("", |(_, d)| d).trim_start(),
+        Some(rest) => rest.trim_start(),
+        None => line,
+    };
+    decl.starts_with("mod ") && line.trim_end().ends_with('{')
+}
+
 /// Strip a column-0 `#[cfg(test)]` + `mod … {` block's body from `source` —
 /// the SAME recognition rule the c1/c34 pin files' own
 /// `count_production_eprintln` uses (an inline `mod` on the line right after
@@ -504,7 +515,7 @@ pub fn strip_test_module(source: &str) -> String {
             }
             continue;
         }
-        let next_is_inline_mod = lines.get(i + 1).is_some_and(|n| n.starts_with("mod ") && n.trim_end().ends_with('{'));
+        let next_is_inline_mod = lines.get(i + 1).is_some_and(|n| opens_inline_mod(n));
         if *line == "#[cfg(test)]" && next_is_inline_mod {
             in_test_mod = true;
             continue;
@@ -775,6 +786,17 @@ mod tests {
         let mut m = HashMap::new();
         m.insert("TARGET_SYNTH".to_string(), "restact.synth".to_string());
         m
+    }
+
+    /// A test module with a visibility qualifier is stripped like a plain one; a production module is kept.
+    #[test]
+    fn strip_test_module_accepts_a_visibility_qualifier() {
+        for vis in ["", "pub ", "pub(crate) ", "pub(super) ", "pub(in crate::a) "] {
+            let source = format!("fn a() {{}}\n#[cfg(test)]\n{vis}mod tests {{\n    fn t() {{}}\n}}\nfn b() {{}}\n");
+            assert_eq!(strip_test_module(&source), "fn a() {}\nfn b() {}\n", "{vis:?}");
+        }
+        let kept = "pub(crate) mod live {\n    fn p() {}\n}\n#[cfg(test)]\npub(crate) mod tests;\nfn b() {}\n";
+        assert_eq!(strip_test_module(kept), kept);
     }
 
     /// The bug this regression-tests: a raw string literal opened with
