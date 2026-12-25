@@ -1067,7 +1067,17 @@ Two verbs can declare the same data property for the same objects, for example o
 
 The detail lists the refused names of the request together, up to 4096 bytes, and then counts the rest. It names the other verb only if you may read that verb. A name whose stored declaration you send unchanged is not checked again.
 
-Other overlaps are accepted with `Restact-Warning: property-overlap`: two `instance` rules of one owner, and a rule of the higher owner over an older one. The more specific pattern's rule then applies alone, as it does for verbs, so a wider rule saved later does not tighten the property where the older rule matches. Declare a rule on the pattern of the objects that carry the property, and treat a missing property in a verb as the restrictive case, since a read list can hide it.
+Other overlaps are accepted with `Restact-Warning: property-overlap`: two `instance` rules of one owner, and a rule of the higher owner over an older one.
+
+The rules for a name on patterns of the same number of segments apply together to the objects they match:
+
+- reading needs every `acl.read` list to admit the caller, and writing or removing needs every `acl.write` list;
+- one `final` rule makes the property write-once;
+- one `instance` rule makes the value the object's own, and `owner` then means the object's owner in every list, those of the `shared` rules included;
+- `default`, `inherit` and `type` come from the most specific rule of that scope (from the left, a literal segment before a `{…}`; on one pattern, a native verb before an uploaded one);
+- when every rule is `shared`, `owner` in each list means the owner of the verb that carries it, and the value is stored for the most specific pattern.
+
+A rule on a pattern with more segments does not add up with these: it replaces them for the objects it matches. So declare a rule on the pattern of the objects that carry the property, and treat a missing property in a verb as the restrictive case, since a read list can hide it.
 
 To see which names overlap, read `GET …:verb/history`, which needs `write` on the verb. Its `propertyOverlaps` member, left out when empty, is an array of `{"name", "kind", "route"}`. `route` is the other verb, sent only if you may read it; verbs you may not read share one entry per name and kind. `kind` is `same-level`; `instance-over-shared` when your rule is `shared` and the other is `instance`; or `deeper` when the other pattern has more segments and replaces your rule for the objects it matches. The array holds at most 256 entries, ordered by name, kind and route. When some were left out, the body also has `"propertyOverlapsTruncated": true`.
 
