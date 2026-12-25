@@ -92,6 +92,6 @@ Accepted by Chris Byrd. The threads proposal (shared memories, atomics) is pinne
 
 Accepted by Chris Byrd. GC reference types (`externref`) are refused at deploy as `invalid-component`. Instantiating a component that uses them sets up a GC store, which takes a second memory slot from the pool and makes the collector's paths reachable by an upload. No component toolchain needs them: the canonical ABI never lowers a WIT type to a reference type. The `gc*` Cargo features stay compiled in: removing them would amend ADR-0119 D1 and gain nothing. The engine fingerprint changes with the setting, so cached compiled entries recompile once.
 
-## Amendment (2026-12-24, restactd#2440): the component model's map type is pinned off
+## The component model's map type is pinned off
 
 Accepted by Chris Byrd. Wasmtime 52 turns the component model's `map<K, V>` type on by default. It is pinned off, so an upload that uses one is refused `invalid-component` (400), as before. No interface in `wit/` uses a map. Turning it on needs its own decision.
