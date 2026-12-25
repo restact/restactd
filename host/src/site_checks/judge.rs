@@ -188,6 +188,7 @@ impl Judge<'_> {
         in_time(deadline)?;
         // A reader could parse what the strict parser does not, so it is refused unseen.
         if json && value.is_none() {
+            tracing::debug!(target: crate::telemetry::facade::TARGET_INVOKE, "a value no check can parse is refused");
             return Err(refused());
         }
         let text = if utf8 { std::str::from_utf8(bytes).ok() } else { None };
@@ -280,6 +281,15 @@ impl Judge<'_> {
     }
 }
 
+/// What a listing page does with a judged row.
+pub(crate) enum RowVerdict {
+    Show,
+    /// Listed without its values, or left out of a filtered page.
+    Withhold,
+    /// The page's hook time ran out on it: the next page starts with it.
+    EndPage,
+}
+
 /// The checks on the rows of one listing page that filters on or returns values.
 pub(crate) struct PageChecks<'a> {
     registry: &'a SiteRegistry,
@@ -310,21 +320,36 @@ impl<'a> PageChecks<'a> {
         (covering.prepares() || judged).then_some(Judge { covering, route, caller: self.caller })
     }
 
-    /// Whether the row may show `members`, all that the caller reads on it.
-    pub(crate) fn accepts(&mut self, judge: &Judge<'_>, members: &Attrs) -> bool {
+    /// Puts `members`, all that the caller reads on the row, to the checks; `None` is a row past the size bound of
+    /// a read.
+    pub(crate) fn judge_row(&mut self, judge: &Judge<'_>, members: Option<&Attrs>, page_full: bool) -> RowVerdict {
         if judge.covering.prepares() {
-            return false;
+            tracing::debug!(target: crate::telemetry::facade::TARGET_INVOKE, "a preparation withholds a listed row");
+            return RowVerdict::Withhold;
         }
+        let Some(members) = members else {
+            tracing::debug!(target: crate::telemetry::facade::TARGET_INVOKE, "a listed row is too large to judge");
+            return RowVerdict::Withhold;
+        };
+        let first = self.end.is_none();
         let deadline = *self.end.get_or_insert_with(|| stored_deadline(self.request));
         // The bytes a plain read of these members sends.
-        let Ok(bytes) = serde_json::to_vec(members) else { return false };
+        let Ok(bytes) = serde_json::to_vec(members) else {
+            tracing::debug!(target: crate::telemetry::facade::TARGET_INVOKE, "a listed row cannot be serialized");
+            return RowVerdict::Withhold;
+        };
         let skip = Some(Skip::Listings);
-        let said = judge.body(SiteKind::Object, skip, &bytes, "application/json", deadline, Vec::new());
-        // A refusal and a failure are logged by the judge; a late row is logged nowhere else.
-        if matches!(said, Err(InvokeError::Timeout)) {
-            tracing::warn!(target: crate::telemetry::facade::TARGET_INVOKE, "a site check was late for a listed row");
+        match judge.body(SiteKind::Object, skip, &bytes, "application/json", deadline, Vec::new()) {
+            Ok(()) => RowVerdict::Show,
+            // Only the row a page must get past is withheld as late, so that no other is lost to its time.
+            Err(InvokeError::Timeout) if !first || page_full => RowVerdict::EndPage,
+            Err(InvokeError::Timeout) => {
+                tracing::warn!(target: crate::telemetry::facade::TARGET_INVOKE, "a site check was late for a listed row");
+                RowVerdict::Withhold
+            }
+            // The judge logged its refusal or its failure.
+            Err(_) => RowVerdict::Withhold,
         }
-        said.is_ok()
     }
 }
 

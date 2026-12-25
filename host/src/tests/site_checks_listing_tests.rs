@@ -17,6 +17,7 @@ use tracing_subscriber::layer::SubscriberExt;
 use crate::compile_cache::sched::RequestDeadline;
 use crate::policy::Subject;
 use crate::site_checks::{Hook, Preparation, PrepareCall, Scope, SiteKind, SiteResult, Skip};
+use crate::store::{MemStore, Store};
 use crate::telemetry::test_capture::CaptureLayer;
 use crate::tests::failure_detail_tests::js_runner;
 use crate::tests::grants_tests::{token, Resp};
@@ -175,6 +176,69 @@ async fn the_hook_never_sees_a_member_the_caller_may_not_read() {
     assert!(log.last().holds(MARKER));
 }
 
+/// `pets/fido` inherits `diary` from `pets`; anyone may read both.
+fn with_inherited(b: HostBuilder, value: &str) -> Site {
+    let diary = PropertyDef {
+        name: "diary".into(),
+        scope: PropScope::Instance,
+        final_: false,
+        ty: None,
+        default: None,
+        inherit: true,
+        acl: PropAcl { read: vec![Subject::Public], write: vec![Subject::Owner] },
+    };
+    let mut decl = spec(VerbKind::Function);
+    decl.data_properties = vec![diary];
+    let store = Arc::new(MemStore::new());
+    let site = host_on(b.register_native_verb("pets:decl", decl, answers("{}")), store.clone());
+    // Seeded, since no write of the server's takes a value this large.
+    for (path, members) in [("pets", json!({"diary": value})), ("pets/fido", json!({"name": "fido"}))] {
+        let mut attrs: crate::store::Attrs = serde_json::from_value(members).expect("members");
+        attrs.insert("$owner".into(), json!("alice"));
+        attrs.insert("$policy".into(), json!(json!({"read": ["public"], "write": ["owner"]}).to_string()));
+        store.put_attrs(path, &attrs).expect("seed");
+    }
+    site
+}
+
+/// The entries of `r` for `pets/fido`.
+fn fido(r: &Resp) -> Vec<(String, Value)> {
+    rows(r).into_iter().filter(|(path, _)| path == "pets/fido").collect()
+}
+
+#[tokio::test]
+async fn a_judged_row_with_an_inherited_member_shows_the_hook_what_a_plain_read_sends() {
+    let plain = with_inherited(HostBuilder::new(), "walnut");
+    let whole = stock(&plain.st, "GET", "/act/pets/fido", Some(&token("bob")), &[], None).await;
+    assert_eq!(whole.json, json!({"name": "fido", "diary": "walnut"}), "the control");
+
+    let log = Log::default();
+    let b = check_stored(HostBuilder::new(), Scope::under("pets/fido"), &log, accept);
+    let site = with_inherited(b, "walnut");
+    assert_eq!(fido(&list(&site, "readMask=name").await), [row("pets/fido", json!({"name": "fido"}))]);
+    assert_eq!(log.only().bytes, whole.text.as_bytes());
+}
+
+/// Past the bound of a plain read on inherited values.
+#[tokio::test]
+async fn a_row_too_large_for_a_plain_read_is_withheld_without_a_hook() {
+    let large = "x".repeat(33 << 20);
+    let plain = with_inherited(HostBuilder::new(), &large);
+    let whole = stock(&plain.st, "GET", "/act/pets/fido", Some(&token("bob")), &[], None).await;
+    assert_eq!(whole.json["restact_code"], "memory-limit", "the control");
+    let named = [row("pets/fido", json!({"name": "fido"}))];
+    for query in ["readMask=name", "filter=name=fido&readMask=name"] {
+        assert_eq!(fido(&list(&plain, query).await), named, "{query}: the control");
+    }
+
+    let log = Log::default();
+    let b = check_stored(HostBuilder::new(), Scope::under("pets/fido"), &log, accept);
+    let site = with_inherited(b, &large);
+    assert_eq!(fido(&list(&site, "readMask=name").await), [row("pets/fido", json!({}))]);
+    assert_eq!(fido(&list(&site, "filter=name=fido&readMask=name").await), []);
+    assert_eq!(log.count(), 0);
+}
+
 #[tokio::test]
 async fn a_refused_row_is_named_without_values() {
     let plain = world(HostBuilder::new());
@@ -315,7 +379,7 @@ async fn a_hook_budget_ends_the_page_with_a_token() {
 async fn a_row_the_page_had_no_time_for_is_on_the_next_page() {
     let names = PATHS.map(|p| row(p, Value::Null)).to_vec();
     for (query, want) in [("readMask=name", all_names()), ("filter=colour=red", names)] {
-        assert_eq!(pages(&world(HostBuilder::new()), query).await, [want.clone()], "{query}: the control");
+        assert_eq!(pages(&world(HostBuilder::new()), query).await, std::slice::from_ref(&want), "{query}: the control");
         let (log, late) = (Log::default(), AtomicUsize::new(0));
         let b = check_stored(HostBuilder::new(), Scope::under("pets"), &log, move |s| {
             if s.route == "pets/bel:get" && late.fetch_add(1, Ordering::SeqCst) == 0 {
@@ -362,6 +426,20 @@ async fn the_row_past_a_full_page_is_judged_only_for_a_filter_and_a_refused_one_
     let r = list(&site, "pageSize=1&filter=colour=red").await;
     assert_eq!(rows(&r), [row("pets/ada", Value::Null)]);
     assert!(r.json.get("nextPageToken").is_none(), "the refused row shows as a token: {}", r.text);
+}
+
+/// A full page has no row to get past, so a late one past it is judged again.
+#[tokio::test]
+async fn a_late_row_past_a_full_page_is_on_the_next_page() {
+    let (log, late) = (Log::default(), AtomicUsize::new(0));
+    let b = check_stored(HostBuilder::new(), Scope::under("pets/bel"), &log, move |s| {
+        if late.fetch_add(1, Ordering::SeqCst) == 0 {
+            outwait(s.deadline);
+        }
+        true
+    });
+    let got = pages(&world(b), "pageSize=1&filter=colour=red").await.concat();
+    assert_eq!(got, PATHS.map(|p| row(p, Value::Null)));
 }
 
 #[tokio::test]
