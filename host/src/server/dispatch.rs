@@ -327,6 +327,9 @@ async fn handle_act_inner(
                 headers.get("traceparent").and_then(|v| v.to_str().ok()),
                 !principal.is_anonymous(),
             );
+            // Below a secrets mount path the path alone refuses a write, so no other reading of the body answers
+            // first (restactd#2531).
+            let below_mount = crate::secrets::is_below_mount_path(&state, &path);
             // A JSON body that repeats a member name is refused after authentication
             // (an anonymous mutation is a 401 first, body unparsed) and before any
             // authority or lookup decision.
@@ -334,7 +337,8 @@ async fn handle_act_inner(
                 if let Some(resp) = deny_anonymous_mutation(&state, &principal, &method) {
                     return resp;
                 }
-                if let Some(resp) = data_plane::refuse_repeated_member(&headers, &body, &path) {
+                if let Some(resp) = data_plane::refuse_repeated_member(&headers, &body, &path).filter(|_| !below_mount)
+                {
                     return resp;
                 }
             }
@@ -505,7 +509,12 @@ async fn handle_act_inner(
             // guest holds a slot's value and the visible surface is the native one,
             // so an accessor deployed at the slot pattern or at an ancestor is not
             // consulted and the data plane serves the request.
-            if state.accessor_dispatch && principal.sub_scope.is_none() && !crate::secrets::is_mount_path(&state, &path)
+            // Nor may an accessor receive a body sent below a slot.
+            let unwritable = below_mount && matches!(method, Method::PUT | Method::PATCH | Method::POST);
+            if state.accessor_dispatch
+                && principal.sub_scope.is_none()
+                && !crate::secrets::is_mount_path(&state, &path)
+                && !unwritable
             {
                 if let Some((kind, candidates)) = accessor_for_method(&method) {
                     // Try each candidate accessor in preference order; the first one
@@ -659,7 +668,7 @@ async fn handle_act_inner(
             // A repeated Content-Type is read first-wins by `HeaderMap::get`, so a filter
             // keyed on the last or joined value would see a different type than the host
             // acts on (#660). Refuse it here, after the same auth/M3/accessor steps.
-            if method == Method::PUT && headers.get_all(CONTENT_TYPE).iter().count() > 1 {
+            if method == Method::PUT && !below_mount && headers.get_all(CONTENT_TYPE).iter().count() > 1 {
                 let resp = problem(
                     StatusCode::UNSUPPORTED_MEDIA_TYPE,
                     "invalid-input",
