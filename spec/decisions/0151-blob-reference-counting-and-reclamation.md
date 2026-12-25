@@ -257,7 +257,9 @@ change. The `/mcp` facet is invoke-only and unaffected.
   removes the ones in `blobs/` and the store root (`objects.json`, `object-counts.json`) by the worker's pid
   after a reap that follows a kill, a signal death or a failed exit. At boot, where no writer runs, the Fs
   store removes every leftover in `blobs/`, in the root (the names `write_atomic` gives) and in `state/`; an
-  unremovable one is a warning. A leftover in `state/` therefore waits for the next restart (restactd#1665).
+  unremovable one is a warning. After such a reap the parent also clears `state/` and `blob-refs/` of temp files, at
+  most once in 10 minutes and only under the exclusive index flock, where no writer has one; a leftover it misses
+  waits for the next killed worker or the restart, and a batch's shadow (ADR-0184) always waits for the restart.
   They are not counted as reclaimed blobs.
 - Two overlapping holds would share one file; the admin lock prevents it today.
 
