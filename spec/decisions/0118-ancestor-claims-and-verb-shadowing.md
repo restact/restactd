@@ -747,7 +747,7 @@ Details pass through) and the `plugins/` skills all see the same 409 and detail.
   listing's ACL post-filter (`data.rs:845`, `:976-987`) and is tracked beside restact#291.
 - **H5, the confused deputy through shadows (D9).** Phase 1 leaves it open. A shadow action can
   spend a visitor's model budget; a read-only delegated grant prevents it, and is the visitor's
-  mitigation (D9). The client definition pin (S5) is a follow-up issue (#390); it names the
+  mitigation (D9). A host that does not advertise `delegated-tokens` gives the visitor no such credential. The client definition pin (S5) is a follow-up issue (#390); it names the
   restact-mcp dynamic tools and the facet's `call_function` and `call_action` as first consumers, and the draft's
   defining-object header on `:verb/code` as the read-side precedent. Sealing, if its own ADR is accepted, would let
   class owners close it per verb.

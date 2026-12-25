@@ -561,8 +561,9 @@ Several of the draft's rules meet the engine as it stands:
     - **An unknown outcome is accepted**, and the audit line records `outcome=unknown`. That covers
       a worker killed at the deadline with no decodable response, killed by a signal, exiting with
       unreadable or over-limit stdout, lost to a wait error, or a store fault at its commit. Such a worker may have committed
-      before it died, and on Fs a kill can leave a partial commit, but only when the disk stalls past the commit
-      grace of [ADR-0185](0185-commit-grant-before-a-worker-batch.md). A fault that landed nothing is included on
+      before it died, and on Fs a kill can leave a partial commit: the host's own deadline kill only
+      when a write outlasts the commit grant's cap ([ADR-0185](0185-commit-grant-before-a-worker-batch.md)), a kill
+      or crash the host did not choose (the OOM killer, an operator, a worker fault) at any point of the batch. A fault that landed nothing is included on
       purpose: the host doesn't classify store errors further and fails closed. A batch the filesystem store rolled
       back whole ([ADR-0184](0184-filesystem-batch-rolls-back-on-error.md)) is a known failure, so it is not in
       this list and the claim is released; a failed rollback is, and stays unknown.
@@ -919,9 +920,9 @@ Several of the draft's rules meet the engine as it stands:
   identity. A follow-up issue joins the accept to the commit's transaction, fenced on the holder
   token, so a lost claim aborts the commit.
 - **Isolation.** Process isolation is not a privilege boundary: a worker runs as the server's user on the same
-  store, so a sandbox escape can commit any writes (and, on PostgreSQL, use the database URL) and still be answered 500.
-  Worker confinement ([ADR-0177](0177-worker-confinement-under-process-isolation.md)) keeps the server user's other
-  files out of its reach, unless an operator sets `RESTACT_WORKER_CONFINEMENT` to `off`, or to `best-effort` on a
+  store, so a sandbox escape can read everything in the store, commit any writes (and, on PostgreSQL, use the database
+  URL) and still be answered 500. Worker confinement ([ADR-0177](0177-worker-confinement-under-process-isolation.md))
+  keeps the server user's files outside the store out of its reach, unless an operator sets `RESTACT_WORKER_CONFINEMENT` to `off`, or to `best-effort` on a
   kernel without Landlock. A worker holds no compile-cache key
   ([ADR-0180](0180-workers-hold-no-compile-cache-key.md)) and no `RESTACT_SECRETS_TOKEN_FILE`. The parent and every
   worker are non-dumpable under process isolation, so an escape reads neither the parent's environment nor its

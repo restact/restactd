@@ -81,7 +81,7 @@ warnings. The bridge's owner-and-`llm` warning fires only when the deploy grants
 
 ## Consequences
 
-- This is a breaking change with no feature token. A deploy that omits `event` or `llm` stores a verb whose publish or
+- This is a breaking change with no feature token. Where no grant is stored (D3), a deploy that omits `event` or `llm` stores a verb whose publish or
   completion is refused `403`, and its deploy answer says so.
 - Every script action deployed without an `event` flag carries the `event is withheld` warning, since a script
   declares everything its runner imports. That is the point: the deployer is told.

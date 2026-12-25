@@ -81,8 +81,7 @@ A call runs these steps in order. Steps 1, 2, 3, 5 and 6 are the checks `set` an
    A foreign `remove-at` also refuses a `shared`-scoped property, as a foreign `set-at` does.
    No credential bound needs a check here. A path-scoped sub-token invokes no verb
    ([ADR-0092](0092-path-scoped-sub-tokens.md) D4), and a read-only delegation grant admits only
-   functions, which step 2 refuses ([ADR-0109](0109-delegated-tokens.md) D5); both are refused at the
-   edge. A delegated token with a write grant removes what its subject may. The call's
+   functions ([ADR-0109](0109-delegated-tokens.md) D5), whose removals step 2 refuses. A delegated token with a write grant removes what its subject may. The call's
    `Restact-Write-Scope` ([ADR-0187](0187-caller-set-write-scope.md)) is checked here, from the target's
    path alone, so its refusal is the same whether or not an object is stored at the path.
 4. For an instance-scoped or undeclared name, an object is stored at the target in the invocation's

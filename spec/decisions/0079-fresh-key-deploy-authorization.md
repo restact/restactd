@@ -119,5 +119,5 @@ transparent; only `strict`'s existence requirement is visible.
 
 Tests are the source of truth: `host/src/tests/http_tests.rs` (`implicit_binding_does_not_gate_a_fresh_key_on_a_foreign_object`
 pins the `implicit` gap as present, so closing it silently would force ADR-0030 to be rewritten;
-`strict_binding_*`,  `coupled_binding_ownership_is_transparent_when_anonymous_open`)
+`strict_binding_*`, `coupled_binding_ownership_is_transparent_when_anonymous_open`)
 and the `fresh_key_gate` section of `scripts/object-binding-test.sh` on both executor backends.

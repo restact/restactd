@@ -29,7 +29,6 @@ summary: >-
 governed, rotatable, listable and auditable, but the host deliberately built **no value-returning
 path anywhere**; the seam for the first real consumer is host-side resolution at the point of use.
 
-
 An embedder's agent plane — a process outside the host, driving it as an ordinary API caller —
 must let an agent principal call an external HTTP API (a SaaS endpoint, a model gateway) **with a
 credential the workspace owner holds**. Releasing the secret value to the agent plane would
@@ -302,7 +301,7 @@ Splicing is governed by six rules, each refusing with its name:
 6. **Every declared placeholder resolves, or nothing sends (`secret-unresolvable`).** Below.
 
 A placeholder that survives rules 1–5 is resolved through `SecretsBackend::resolve()` on the
-key derived from the reference's concrete path ([ADR-0087] R7)  into a zeroize-on-drop buffer that lives exactly as long as the request is being
+key derived from the reference's concrete path ([ADR-0087] R7) into a zeroize-on-drop buffer that lives exactly as long as the request is being
 serialized onto the connection. An unresolvable reference (backend unreachable, key absent —
 a reference whose backend entry vanished) refuses the whole call (`secret-unresolvable`, 503-class);
 there is **never** a partial send with an empty credential.
