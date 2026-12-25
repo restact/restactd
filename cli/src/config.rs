@@ -376,12 +376,17 @@ pub(crate) fn ensure_dir(dir: &Path) -> Result<()> {
 /// half-written file and the final mode is set before any content lands.
 pub(crate) fn write_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
     let (tmp, f) = write_temp(path, bytes)?;
+    commit_temp(path, &tmp, &f)
+}
+
+/// Gives a written temp file its name, durably.
+fn commit_temp(path: &Path, tmp: &Path, f: &std::fs::File) -> Result<()> {
     let result = (|| -> std::io::Result<()> {
         f.sync_all()?;
-        std::fs::rename(&tmp, path)?;
+        std::fs::rename(tmp, path)?;
         sync_dir(path)
     })();
-    finish_temp(path, &tmp, result)
+    finish_temp(path, tmp, result)
 }
 
 /// A file renamed into place whose data and directory entry may not be on disk yet.
@@ -457,12 +462,29 @@ pub fn may_write_through(target_uid: u32, effective_uid: u32) -> bool {
     target_uid == effective_uid
 }
 
-/// A config ready to be saved. A linked one is already written beside its target, so a command
-/// that changes other state first changes nothing when the link cannot be written through.
+/// A config ready to be saved, already written to a temp file, so a command that changes other
+/// state first changes nothing when the config cannot be written.
 pub struct StagedConfig {
     path: PathBuf,
-    bytes: Vec<u8>,
-    link: Option<Linked>,
+    temp: Staged,
+}
+
+enum Staged {
+    Linked(Linked),
+    Beside(Temp),
+}
+
+/// The temp file beside a regular `config.toml`; dropping it removes the file.
+struct Temp {
+    tmp: PathBuf,
+    file: std::fs::File,
+}
+
+impl Drop for Temp {
+    fn drop(&mut self) {
+        // Already renamed away after a commit.
+        let _ = std::fs::remove_file(&self.tmp);
+    }
 }
 
 /// The temp file beside a link's target; dropping it removes the file.
@@ -476,14 +498,20 @@ struct Linked {
 pub fn stage_config(path: &Path, cfg: &LoadedConfig) -> Result<StagedConfig> {
     let bytes = cfg.to_toml().into_bytes();
     let is_link = std::fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_symlink());
-    let link = if is_link { Some(Linked::stage(path, &bytes, cfg.read)?) } else { None };
-    Ok(StagedConfig { path: path.to_path_buf(), bytes, link })
+    let temp = if is_link {
+        Staged::Linked(Linked::stage(path, &bytes, cfg.read)?)
+    } else {
+        let (tmp, file) = write_temp(path, &bytes)?;
+        Staged::Beside(Temp { tmp, file })
+    };
+    Ok(StagedConfig { path: path.to_path_buf(), temp })
 }
 
 impl StagedConfig {
     pub fn commit(self) -> Result<()> {
-        let Some(l) = &self.link else {
-            return write_atomic(&self.path, &self.bytes);
+        let l = match &self.temp {
+            Staged::Linked(l) => l,
+            Staged::Beside(t) => return commit_temp(&self.path, &t.tmp, &t.file),
         };
         let refused = |e: std::io::Error| refused_link(&self.path, &l.target.path, &e.to_string());
         l.file.sync_all().map_err(refused)?;
@@ -722,6 +750,28 @@ pub fn check_context_unchanged(config: &Path, context: &str, url: &str) -> Resul
         Some(u) if Some(&u) == parsed(url).as_ref() => Ok(()),
         _ => bail!("context {context:?} changed while this command started; run it again"),
     }
+}
+
+/// [`resolve_token`] with the credentials file read for it, only when a stored token could be used,
+/// and that token refused once its context has changed.
+pub fn load_token(
+    config: Option<&Path>,
+    target: &Target,
+    env_token: Option<&str>,
+) -> Result<Option<(String, TokenSource)>> {
+    let stored = match (config, &target.context, env_token) {
+        (Some(p), Some(c), None) => Some((p, c)),
+        _ => None,
+    };
+    let creds = match stored {
+        Some((p, _)) => load_credentials(&credentials_path(p))?,
+        None => Credentials::default(),
+    };
+    let found = resolve_token(target, env_token, &creds);
+    if let (Some((_, TokenSource::Stored)), Some((p, c))) = (&found, stored) {
+        check_context_unchanged(p, c, &target.url)?;
+    }
+    Ok(found)
 }
 
 /// Where a bearer token came from.

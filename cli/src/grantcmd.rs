@@ -9,12 +9,12 @@ use crate::out;
 use crate::{Cli, Env};
 use clap::{Args, Subcommand};
 use restact::config::{
-    check_config_file, check_context_unchanged, check_plaintext, credentials_path, load_config, load_config_with_mode,
-    load_credentials, lock_config, origin_of, parse_server_url, resolve_target, resolve_token, save_config,
-    save_credentials, ConfigFile, ContextEntry, Credentials, FileMeta, Target, TokenSource,
+    check_config_file, check_plaintext, credentials_path, load_config, load_config_with_mode, load_credentials,
+    load_token, lock_config, origin_of, parse_server_url, resolve_target, save_config, save_credentials, stage_config,
+    ConfigFile, ContextEntry, FileMeta, Target,
 };
 use restact::grant::{
-    bound_by_lines, create_and_redeem, platform_store, remove, revoke, revoke_reporting, secret_location_warning,
+    bound_by_lines, create_and_redeem, platform_store, revoke, revoke_reporting, secret_location_warning,
     valid_grant_id, CreateOpts, FileStore, GrantRecord, GrantStore as _, PlatformStore, Revoked, SecretStore as _,
     LOCK_WAIT_SECS,
 };
@@ -327,15 +327,8 @@ impl UserCtx {
             if let Some(t) = env_token {
                 crate::context::check_token(t, "RESTACT_TOKEN")?;
             }
-            let creds = match (env_token, &self.target.context) {
-                (None, Some(_)) => load_credentials(&credentials_path(&self.cfg_path))?,
-                _ => Credentials::default(),
-            };
-            match resolve_token(&self.target, env_token, &creds) {
-                Some((t, source)) => {
-                    if let (TokenSource::Stored, Some(c)) = (source, &self.target.context) {
-                        check_context_unchanged(&self.cfg_path, c, self.url())?;
-                    }
+            match load_token(Some(&self.cfg_path), &self.target, env_token)? {
+                Some((t, _)) => {
                     crate::context::check_token(&t, "the stored token")?;
                     t
                 }
@@ -633,15 +626,9 @@ fn rm(cli: &Cli, env: &Env, a: &RmArgs) -> Result<(), CliError> {
     }
     let bearer = cx.bearer(env, false)?;
     let rt = crate::runtime()?;
-    let allow = cx.target.allow_plaintext;
-    let outcome = match &holder {
-        Some((ctx, _)) => rt.block_on(remove(&cx.store, ctx, &bearer, allow)),
-        None => rt.block_on(revoke(cx.url(), &bearer, &id, allow)),
-    };
-    let revoked = outcome.map_err(|e| {
-        if matches!(e, restact::grant::GrantError::RevokedKept(_)) {
-            return CliError::from(e);
-        }
+    // The URL and id found before the prompt, never a record loaded again after it.
+    let url = holder.as_ref().map_or(cx.url(), |(_, r)| r.url.as_str());
+    let revoked = rt.block_on(revoke(url, &bearer, &id, cx.target.allow_plaintext)).map_err(|e| {
         let until = holder.as_ref().map(|(_, r)| format!(" (it expires {})", utc(r.expires_at))).unwrap_or_default();
         let kept = holder
             .as_ref()
@@ -653,15 +640,7 @@ fn rm(cli: &Cli, env: &Env, a: &RmArgs) -> Result<(), CliError> {
     })?;
     let mut forgot = None;
     if let Some((ctx, _)) = &holder {
-        let dropped = forget_context(&cx, ctx).map_err(|e| {
-            CliError::usage(format!(
-                "grant {} was revoked and its secret deleted, but saving config.toml failed: {}; if context {} is still listed, remove it with restact context rm",
-                sanitize_line(&id),
-                e.message,
-                sanitize_line(ctx)
-            ))
-        })?;
-        forgot = dropped.then(|| ctx.clone());
+        forgot = forget_revoked(&cx, ctx, &id)?.then(|| ctx.clone());
     }
     let gone = revoked == Revoked::AlreadyGone;
     if cli.json {
@@ -681,19 +660,41 @@ fn rm(cli: &Cli, env: &Env, a: &RmArgs) -> Result<(), CliError> {
     Ok(())
 }
 
-/// Drops the config entry of a revoked grant's context, unless the context holds a grant again.
-fn forget_context(cx: &UserCtx, ctx: &str) -> Result<bool, CliError> {
-    let _lock = lock_config(&cx.cfg_path)?;
-    if is_grant_context(cx.store.files(), ctx)? {
-        return Ok(false);
-    }
-    let mut cfg = load_config(&cx.cfg_path)?;
-    cfg.contexts.remove(ctx);
-    if cfg.current_context.as_deref() == Some(ctx) {
-        cfg.current_context = None;
-    }
-    save_config(&cx.cfg_path, &cfg)?;
-    Ok(true)
+/// Drops what is stored for the revoked grant `id`: the token, the record and then the context entry.
+/// `false`, with nothing changed, when the context no longer holds that grant.
+fn forget_revoked(cx: &UserCtx, ctx: &str, id: &str) -> Result<bool, CliError> {
+    let mut record_gone = false;
+    let forgot = (|| -> Result<bool, CliError> {
+        let _config = lock_config(&cx.cfg_path)?;
+        let lock = cx.store.lock(ctx, Duration::from_secs(LOCK_WAIT_SECS))?;
+        if cx.store.files().load(ctx)?.is_none_or(|r| r.grant_id != id) {
+            return Ok(false);
+        }
+        let mut cfg = load_config(&cx.cfg_path)?;
+        cfg.contexts.remove(ctx);
+        if cfg.current_context.as_deref() == Some(ctx) {
+            cfg.current_context = None;
+        }
+        let staged = stage_config(&cx.cfg_path, &cfg)?;
+        let cred_path = credentials_path(&cx.cfg_path);
+        let mut creds = load_credentials(&cred_path)?;
+        if creds.token(ctx).is_some() {
+            creds.remove(ctx);
+            save_credentials(&cred_path, &creds)?;
+        }
+        cx.store.delete_locked(ctx, &lock)?;
+        record_gone = true;
+        staged.commit()?;
+        Ok(true)
+    })();
+    forgot.map_err(|e| {
+        let (id, ctx, why) = (sanitize_line(id), sanitize_line(ctx), e.message);
+        CliError::usage(if record_gone {
+            format!("grant {id} was revoked and its secret deleted, but saving config.toml failed: {why}; if context {ctx} is still listed, remove it with restact context rm")
+        } else {
+            format!("grant {id} was revoked on the host, but the local copy for context {ctx} was kept: {why}; run this command again")
+        })
+    })
 }
 
 // ---- set ---------------------------------------------------------------------------------------------------------------
@@ -747,7 +748,7 @@ fn set(cli: &Cli, env: &Env, a: &SetArgs) -> Result<(), CliError> {
         // The record file alone: a Keychain secret is neither read nor rewritten.
         let _lock = cx.store.lock(ctx, Duration::from_secs(LOCK_WAIT_SECS))?;
         let files = cx.store.files();
-        if let Some(mut rec) = files.load(ctx)? {
+        if let Some(mut rec) = files.load(ctx)?.filter(|r| r.grant_id == id) {
             rec.read_only = view.read_only;
             rec.expires_at = view.expires_at;
             rec.label = view.label.clone();
