@@ -29,6 +29,7 @@ Rules (rules only, no exact timeouts, so a re-tune does not touch this file):
   * every workflow that runs cargo sets CARGO_NET_RETRY to 10 at workflow level and nothing lowers it; every curl in a
     run block (workflows and composite actions) retries (--retry N>0, --retry-all-errors, --retry-delay) and writes
     with -o/-O; nothing overrides apt's Acquire::Retries (the hosted image sets it);
+  * a postgres step with a required database runs every `pg::` lib test, because without the URL they skip and pass;
   * every job has a timeout, and every needs entry names a job.
 """
 import copy, pathlib, re, sys
@@ -389,6 +390,11 @@ def check(wf):
         if "classify" in needs_of(job(n)):
             errs.append(f"{n}: reads nothing from classify, so it must not wait on it")
 
+    if not any({"RESTACT_DATABASE_URL", "RESTACT_TEST_REQUIRE_PG"} <= set(st.get("env") or {})
+               and re.search(r"cargo test [^\n]*--features postgres --lib -- (?:\S+ )*pg::(?:\s|$)", str(st.get("run", "")))
+               for st in steps_of(job("postgres"))):
+        errs.append("postgres: a step with RESTACT_DATABASE_URL and RESTACT_TEST_REQUIRE_PG must run the lib tests with the filter pg::")
+
     # A main run that starts must finish: it is the integration run, and main alone saves the caches. Newer main
     # pushes still wait in the group, where the newest pending run replaces older pending ones.
     conc = wf.get("concurrency") or {}
@@ -433,6 +439,7 @@ def strip_var(w, jobname, var):
 
 def lanes_step(w): return step_by(w, "suites-lanes", "scripts/ci/lanes.sh")
 def host_step(w): return step_by(w, "suites-host", "scripts/ci/host-tests.sh")
+def db_step(w): return next(s for s in steps_of(w["jobs"]["postgres"]) if " pg:: " in str(s.get("run", "")) and s.get("env"))
 def cache_of(w, n): return cache_steps(w["jobs"][n])[0]
 def inc_step(w, n): return next(s for s in steps_of(w["jobs"][n]) if "CARGO_INCREMENTAL" in str(s.get("run", "")))
 
@@ -464,6 +471,11 @@ def mutations():
     def m_otel_nogate(w): w["jobs"]["otel"]["needs"] = ["classify"]
     def m_otel_always(w): w["jobs"]["otel"]["if"] = "${{ always() || needs.gate.result == 'success' }}"
     def m_pg_if(w): w["jobs"]["postgres"]["if"] = "${{ !cancelled() }}"
+    def m_pg_filter(w):
+        st = db_step(w)
+        st["run"] = st["run"].replace(" pg:: ", " pg::webhook_replay_tests ")
+    def m_pg_no_url(w): db_step(w)["env"].pop("RESTACT_DATABASE_URL")
+    def m_pg_no_require(w): db_step(w)["env"].pop("RESTACT_TEST_REQUIRE_PG")
     def m_no_build(w): drop_step(w, "suites-lanes", "build-py-runner")
     def m_build_coe(w): step_by(w, "suites-host", "build-js-runner")["continue-on-error"] = True
     def m_build_if(w): step_by(w, "suites-lanes", "build-examples")["if"] = "${{ false }}"
