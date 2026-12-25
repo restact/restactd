@@ -79,11 +79,10 @@ fn spec_read_result(uri: &str, doc: &LoadedDoc) -> ReadResourceResult {
     ReadResourceResult::new(vec![contents])
 }
 
-/// SEP-2549: protocol `2026-07-28` makes `ttlMs` and `cacheScope` REQUIRED on every list and
-/// read result (rmcp models both as `Option` only to also carry older versions; the fields
-/// skip serialization when unset, and older peers ignore them when set). Strict clients
-/// (Claude Code) reject a result without them. Never cacheable: the tool list depends on the
-/// caller's bearer and the host's live discovery, so `0` / `private`.
+/// SEP-2549: protocol `2026-07-28` requires `ttlMs` and `cacheScope` on every list and read result. rmcp
+/// fills missing ones for such a peer and strips them for an older one; the bridge sets them itself so that
+/// never caching is its own choice: the tool list depends on the caller's bearer and the host's live
+/// discovery, so `0` / `private`.
 const CACHE_TTL_MS: u64 = 0;
 const CACHE_SCOPE: rmcp::model::CacheScope = rmcp::model::CacheScope::Private;
 

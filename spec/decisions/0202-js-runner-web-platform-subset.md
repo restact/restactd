@@ -28,7 +28,7 @@ about 10M fuel (ADR-0182 D3). Verb-visible globals are pinned exactly in `PINNED
 
 ## Decisions
 
-Rulings (Chris Byrd, 2026-12-15):
+Rulings:
 
 1. No feature token and no off switch (D8).
 2. URL host names are IDNA ASCII-only: a non-ASCII host throws `TypeError`, an `xn--` host works (D11).
@@ -36,14 +36,14 @@ Rulings (Chris Byrd, 2026-12-15):
    and the extra `console` methods stay out, with the reason in the guide (D1).
 4. `structuredClone` refuses `SharedArrayBuffer` and a non-empty `transfer`.
 5. A `URL` input (a constructor argument, a base, a setter value) is at most 16 KiB of UTF-8 (16,384 bytes, a lone surrogate
-   counting three), one limit that is refused with `TypeError` past it (Chris Byrd, 2026-12-16; 16 KiB is the floor). The
+   counting three), one limit that is refused with `TypeError` past it (16 KiB is the floor). The
    dearest parse a search of 1,746 inputs at the limit found costs 7.1M fuel between two clock reads, a user name of C0
    controls, tab-and-newlines and dots (2.9M under the 10M ceiling); a user name with a password costs 6.8M and no other place more than 5.1M. The search puts
    18 character classes in 13 places of a URL (the path, query and fragment of a special and of a non-special URL, the user
    name, the user name with a password, below the host, the base, the base with the input, a hierarchical path) in a grid of
    shares, 800 seeded random mixes and every ordering of the ten dearest; `make js-url-search` runs it.
 6. A special-scheme `URL` host over 255 characters (percent-escapes decoded), or any `xn--` label in it over 63, is refused with
-   the same `TypeError` before the `url` crate parses it (Chris Byrd, 2026-12-16; D11).
+   the same `TypeError` before the `url` crate parses it (D11).
 
 **D1 — The subset and the leave-out rule.** Added: `TextEncoder`, `TextDecoder` (UTF-8 only), `URL`, `URLSearchParams`,
 `structuredClone` (no transfer), `crypto.getRandomValues` and `crypto.randomUUID` (no `subtle`), `self`,

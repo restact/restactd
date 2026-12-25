@@ -303,6 +303,57 @@ async fn a_route_that_does_not_resolve_is_404_from_either_call_tool() {
     }
 }
 
+/// A route whose path the HTTP edge refuses before it looks a verb up gets the same problem from either call tool,
+/// and the refusal of a path segment does not repeat the route.
+#[tokio::test]
+async fn a_route_the_http_edge_refuses_by_its_path_gets_the_same_problem_from_either_call_tool() {
+    let h = host(false, false);
+    let long = format!("{}:fun", "p".repeat(crate::wasm_exec::MAX_OBJECT_PATH_BYTES + 1));
+    let (bad, nested) = ((400, "invalid-input"), (501, "unsupported-feature"));
+    for (route, (status, code)) in [
+        ("zq7mark/@x:fun", bad),
+        ("@zq7mark/x:fun", bad),
+        ("@zq7mark/:fun", bad),
+        ("zq7mark/./x:fun", bad),
+        ("zq7mark/../x:fun", bad),
+        ("zq7mark/..:fun", bad),
+        ("zq7mark/../x", bad),
+        (long.as_str(), bad),
+        ("zq7mark:fun:fun", nested),
+        ("zq7mark:fun/x:fun", nested),
+        // `k:fun` and `k:act` are deployed: the ancestor walk would reach them from here.
+        ("k/zq7mark:b:fun", nested),
+        ("k/zq7mark:b:act", nested),
+        // The segment rule comes before the second verb's.
+        ("zq7mark/@x:fun:fun", bad),
+        ("zq7mark/..:fun:fun", bad),
+        ("zq7mark/.:fun:fun", bad),
+        ("zq7mark/b:fun:fun", nested),
+    ] {
+        for (name, method) in [("call_function", "GET"), ("call_action", "POST")] {
+            let (s, _, http) = request(&h.st, method, &format!("/act/{route}"), None, &[], None).await;
+            assert_eq!((s.as_u16(), http["restact_code"].as_str()), (status, Some(code)), "{method} {route}: {http}");
+            let v = tool(&h.st, None, name, json!({"route": route})).await;
+            let p = problem(&v, status, code, &format!("{name} {route}"));
+            for member in ["title", "detail", "restact_verb"] {
+                assert_eq!(p[member], http[member], "{name} {route}: {member}");
+            }
+            assert!(!v.to_string().contains("zq7mark"), "{name} {route}: the refusal repeats the route: {v}");
+        }
+    }
+    assert_eq!((total(&h.runs.function), total(&h.runs.action)), (0, 0), "a refused route ran a verb");
+    // Control: one verb below the object is served by both.
+    for (route, name, method) in [("k/b:fun", "call_function", "GET"), ("k/b:act", "call_action", "POST")] {
+        let (s, _, http) = request(&h.st, method, &format!("/act/{route}"), None, &[], None).await;
+        assert_eq!((s, http["ran"].as_bool()), (StatusCode::OK, Some(true)), "{method} {route}: {http}");
+        let v = tool(&h.st, None, name, json!({"route": route})).await;
+        assert_eq!(ok(&v, route)["ran"], true, "{name} {route}");
+    }
+    // Control: dots inside a name are an ordinary route.
+    let v = tool(&h.st, None, "call_function", json!({"route": "a/..b/c.d:fun"})).await;
+    problem(&v, 404, "verb-not-deployed", "dotted name");
+}
+
 #[tokio::test]
 async fn call_function_takes_a_write_scope() {
     let h = host(false, false);

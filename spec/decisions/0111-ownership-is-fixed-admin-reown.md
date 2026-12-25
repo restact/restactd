@@ -230,7 +230,7 @@ Each of these is `400` `invalid-input`, and nothing changes:
   draft reserves it for client actors. The draft requires the refusal on a server advertising
   `delegated-client-actors`;
 - `path` missing, empty, or not a data-plane object path. Not a data-plane object path means: a
-  leading `/`, a `/v1/` prefix, a `:` (a verb segment), an `@` reserved topic, `..` or an empty
+  leading `/`, a `/act/` prefix, a `:` (a verb segment), an `@` reserved topic, `..` or an empty
   segment, or anything at or under `tokens/grants`/`tokens/exchange`;
 - `subtree` or `dryRun` present but not a boolean.
 
@@ -250,7 +250,7 @@ open to a real owner.
   counted (D5).
 
 **Per verb**, one deployment-record write inside ADR-0108 D11's per-verb critical section (the
-`verb_key_locks` key that `POST /v1/modules` and every verb-management write take; under a coupled
+`verb_key_locks` key that `POST /act/modules` and every verb-management write take; under a coupled
 object binding it also takes the anchor object's lock, on every backend, so a reown serializes with
 a cascade `DELETE` of the anchor; amended 2026-11-07, below):
 
@@ -279,7 +279,8 @@ watchers have nothing to repaint, and firing hooks would run code on an operator
 **Order and atomicity.** Verbs, then objects, each in sorted order, so responses and tests are
 deterministic. Each item is atomic and **the call as a whole is not**. A store error part-way
 returns `500` with the counts already done. A retry finishes the move, because the `from` filter
-makes the call idempotent: an item already moved is no longer selected.
+makes the call idempotent: an item already moved is no longer selected. A move and an operator reset on the same
+node never overlap ([ADR-0047](0047-admin-clean-reset.md)).
 
 **`dryRun: true`** runs the same validation and selection, writes nothing, and returns the same
 shape.
@@ -319,7 +320,7 @@ it carries no `actor`.
 - **Visibility.** While paused, `GET …:verb/meta` carries `"paused": true` at the top level, beside
   ADR-0109's `boundVia` (ADR-0206). It is a meta-only member, absent when false and not in discovery.
 - **Resuming.** `paused` is cleared, in the same record write, by an **owner code act**:
-  `PUT …:verb/code`, `POST …:verb/rollback`, or a re-registration through `POST /v1/modules`. For a
+  `PUT …:verb/code`, `POST …:verb/rollback`, or a re-registration through `POST /act/modules`. For a
   hook, all three are already owner-only for every caller (ADR-0109 D6 c). Redeploying
   the unchanged source is enough.
 - **What does not resume it.** A `policy` write (even an unchanged re-save), a `props` write, and

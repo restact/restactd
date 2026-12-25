@@ -126,6 +126,17 @@ pub fn is_grant_context(store: &FileStore, context: &str) -> Result<bool, CliErr
     }
 }
 
+/// Refuses a grant context that also has a stored token: the token would let an agent bypass the grant.
+pub fn refuse_stored_token(cfg_path: &Path, context: &str) -> Result<(), CliError> {
+    if load_credentials(&credentials_path(cfg_path))?.token(context).is_none() {
+        return Ok(());
+    }
+    let name = sanitize_line(context);
+    Err(CliError::usage(format!(
+        "context {name} has a grant and a stored token, and the token would let an agent bypass the grant; remove the token from the credentials file, or run `restact context rm {name}`"
+    )))
+}
+
 /// The grant a context holds, or `None` for an ordinary context.
 pub fn local_record(cfg_path: &Path, context: &str) -> Result<Option<GrantRecord>, CliError> {
     let store = FileStore::new(cfg_path);

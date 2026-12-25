@@ -53,6 +53,11 @@ fn not_configured() -> Response {
     crate::http_util::not_found_response(ROUTE)
 }
 
+/// What a write answers while a reset holds the reset gate or waits for it.
+pub(crate) fn reset_refusal(route: &str) -> Response {
+    crate::http_util::invoke_error_to_problem(route, crate::registry::Unready::Rebuilding.into())
+}
+
 pub(crate) async fn admin_reset(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
     // Gate first (404 when off — deny-by-default, nothing to probe), then
     // authenticate, then the M3 anonymous-mutation rule, then the matcher.
@@ -116,11 +121,9 @@ pub(crate) async fn admin_reset(State(state): State<Arc<AppState>>, headers: Hea
                 "the wasm in-flight cap (RESTACT_MAX_WASM_INFLIGHT) is above 4294967295, more than the reset can hold to quiesce running invocations; the reset changed nothing",
             ));
         };
-        let _permits = match tokio::time::timeout(
-            std::time::Duration::from_secs(QUIESCE_TIMEOUT_SECS),
-            st.wasm_limiter.clone().acquire_many_owned(budget),
-        )
-        .await
+        // One limit covers the permits and the reset gate together.
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(QUIESCE_TIMEOUT_SECS);
+        let _permits = match tokio::time::timeout_at(deadline, st.wasm_limiter.clone().acquire_many_owned(budget)).await
         {
             Ok(Ok(p)) => p,
             _ => {
@@ -128,6 +131,10 @@ pub(crate) async fn admin_reset(State(state): State<Arc<AppState>>, headers: Hea
                     "running invocations did not finish in time; the reset changed nothing; run it again",
                 ))
             }
+        };
+        // Property writes, verb removals and ownership moves hold no permit: each shares the reset gate (ADR-0047).
+        let Ok(_hold) = tokio::time::timeout_at(deadline, st.reset_gate.hold()).await else {
+            return Err(unavailable("running writes did not finish in time; the reset changed nothing; run it again"));
         };
         // ADR-0164 D4: a priority lease on the compile scheduler, taken after the quiesce and before the
         // first wipe, so a refusal changes nothing. It waits for a running compile, at most one backstop;

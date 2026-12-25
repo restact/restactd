@@ -9,17 +9,9 @@ summary: >-
 ---
 # ADR-0125 — The data-directory lock, checkpoint and restore (restact#508, restact#522, restact#551)
 
-Amended by [ADR-0151](0151-blob-reference-counting-and-reclamation.md): D2's reference closure now rests on the reclaim hold a live Fs checkpoint keeps, not on blobs being write-once.
-Amended 2026-11-17 (worker confinement, restactd#1512 and #1579): D1's workers no longer inherit the lock descriptor; they die with the server.
-Ruling (Christopher Byrd, 2026-11-18): this D1 amendment is approved as written. The lock drops a moment before the parent-death signal lands on Linux, and off Linux a worker lives to its wall-clock budget; both are accepted residuals.
-Amended by [ADR-0173](0173-pairwise-caller-identity.md): D3 step 2's list of entries a data directory without a store may hold gains `identity.key`; a checkpoint carries `store/identity.key-id` and `store/identity.mode` but not the key, and a restore leaves the live key in place.
-Amended 2026-11-17 (#1512): the store's artifacts are under `<data-dir>/store/`, so a snapshot, the restore staging directory and `pre-restore-<ts>/` mirror the data directory (D3), and `verify_store_root` takes the store root.
-Amended by [ADR-0161](0161-http-shaped-verbs-in-the-reference-host.md): the filesystem replay guard's file is a store artifact that checkpoints and restores carry.
-Amended by [ADR-0218](0218-object-index-append-only-log.md) (2026-12-22): `objects.log` replaces `objects.json` in D2's copy order and D3's artifact list. A live checkpoint copies it under the shared index lock, the verifier reads it with the log's own reader, and a snapshot of the `restact-fsstore/2` format is refused too.
-
 Proposed 2026-10-21, from the command-line design of 2026-10-20. Accepted 2026-10-27.
-The lock (restact#508), the commands (restact#522) and D5's admin-operation lock (restact#551) are
-built. [ADR-0124](0124-restactd-command-line.md) holds the rest of the command line. Amends ADR-0048
+The lock is restact#508, the commands restact#522 and D5's admin-operation lock restact#551.
+[ADR-0124](0124-restactd-command-line.md) holds the rest of the command line. Amends ADR-0048
 (the live copy order, the offline path, how the endpoint's copy runs, and how a snapshot is named while it
 is written; D2, D5) and ADR-0047 (a reset is refused while a checkpoint runs; D5). No feature token and
 no discovery change: the commands run on the server's machine, and the two admin endpoints change only
@@ -60,7 +52,7 @@ stripe files.
   remove it and a restore does not replace it.
 - A serving restactd holds the lock for its whole life. It takes it in `open_backends` before
   `FsStore::open`, so the lock is held before the first write. Each offline command (`checkpoint`
-  on its offline path, `restore`, and later an offline `reown`) holds it while it works.
+  on its offline path, `restore`, and `reown`, [ADR-0131](0131-offline-reown.md)) holds it while it works.
 - The process-isolation worker, an in-memory host, a PostgreSQL host (ADR-0050's advisory locks
   cover its nodes) and `restactd audit ancestry` (ADR-0124 D1) take no lock.
 - Under `RESTACT_ISOLATION=process`, a non-directory standing in `locks` (the create fails with
@@ -79,7 +71,7 @@ stripe files.
 - The holder writes one JSON line into the file:
   `{"holder":H,"pid":N,"since":<unix>,"build":"<version line>"}`. A server writes `starting` when
   it locks, `server` only once it is listening, and `stopping` from the start of shutdown. An
-  offline command writes its own name (`checkpoint`, `restore`, later `reown`). Each write
+  offline command writes its own name (`checkpoint`, `restore`, `reown`). Each write
   truncates and rewrites the text through the locked descriptor, never by renaming a new file into
   place, since a rename would move the path to an inode the lock is not on.
 - The `flock` alone decides whether the directory is free. A process that finds it busy reads the
@@ -182,10 +174,14 @@ blob has, code or data), and every blob that a deployment record or a stored `$b
 names is present.
 
 The live copy order (amends ADR-0048 D2): `FsStore::checkpoint` copies the index files first
-(`deployments.json`, `objects.json`, `registrations.json`, `grants.json`, `format.json`), then
-`state/`, then `blobs/`. Blobs are write-once outside `POST /admin/reset`, and every writer stores
-a blob before the record that names it, so each blob a copied record names is on disk before the
-blob copy starts. With D5 keeping resets out (built), every live snapshot is reference-closed, and the
+(`deployments.json`, `objects.log`, `registrations.json`, `grants.json`, `identity.key-id`,
+`identity.mode`, `format.json`), then `state/`, then the webhook replay log, then `blobs/`.
+`objects.log` is copied under the shared index lock, and the verifier reads it with the log's own reader
+([ADR-0218](0218-object-index-append-only-log.md)). The snapshot carries no `identity.key`, and a restore
+leaves the live key in place ([ADR-0173](0173-pairwise-caller-identity.md)). Every writer stores a blob
+before the record that names it, and a live checkpoint holds blob reclaim
+([ADR-0151](0151-blob-reference-counting-and-reclamation.md) D7), so each blob a copied record names is on
+disk when the blob copy starts. With D5 keeping resets out, every live snapshot is reference-closed, and the
 verifier checks it. ADR-0048's crash-stop semantics are otherwise unchanged.
 
 A snapshot gets its name only when it is whole (amends ADR-0048 D3). Every copy, live or offline,
@@ -205,7 +201,7 @@ After the store decision (D2):
 1. `--from` must be a directory that is neither the data directory nor inside its `store/`
    (exit 2), and a snapshot of a filesystem store (`store/format.json` naming the current format)
    rather than an in-memory dump (`memstore.json` without it is exit 1). A snapshot of the
-   `restact-fsstore/1` format is refused (exit 1), and so is one whose `store/` is a symlink.
+   `restact-fsstore/1` or `restact-fsstore/2` format is refused (exit 1), and so is one whose `store/` is a symlink.
 2. A missing data directory is created, so a restore onto a fresh volume works. An existing one
    must hold a store (`store/format.json`) or a restore marker (step 4); otherwise it may hold only
    `lost+found`, `locks/`, `snapshots/`, `identity.key`, a `store/` that holds nothing but `locks/`
@@ -254,7 +250,7 @@ nothing is deleted until all the originals are back.
 `store/page-token.key` moves aside with the artifacts, so the restored host makes a fresh key: a snapshot
 never carries one (ADR-0071 A4), and page tokens issued before the restore stop working. The
 artifact list is one constant shared by `checkpoint`, `wipe_all` and `restore`, so the three cannot
-drift: `store/blobs/`, `store/state/`, `store/deployments.json`, `store/objects.json`,
+drift: `store/blobs/`, `store/state/`, `store/deployments.json`, `store/objects.log`,
 `store/registrations.json`, `store/grants.json`, `store/identity.key-id`, `store/identity.mode`, `store/format.json` and the
 root's `webhook-replay.log`, with `store/page-token.key` added for the move-aside only. The identity key
 (`identity.key`, beside `store/`) is not an artifact: a snapshot never carries it and a restore leaves the live key in
@@ -320,7 +316,7 @@ A reset is the one writer that deletes blobs, so a checkpoint and a reset never 
   command whose `--timeout` passes, leaves a complete, announced snapshot behind.
 - `POST /admin/checkpoint` is exempt from the outer `RESTACT_REQUEST_TIMEOUT_MS` deadline, scoped to
   that method and path as the SSE subscribe exemption is, so the caller gets the real result rather
-  than a 408 while the copy runs on. The request-body deadline (restact#215) still applies. One
+  than a 504 while the copy runs on. The request-body deadline (restact#215) still applies. One
   checkpoint runs at a time, so at most one request waits past the deadline.
 - Once shutdown starts, the interval loop starts no new tick, and a graceful shutdown waits for a
   running checkpoint task. There is no cap on that wait: the copy is blocking work, and the process
@@ -351,7 +347,7 @@ A reset is the one writer that deletes blobs, so a checkpoint and a reset never 
 - Cancelling the copy when its caller goes away, or keeping `/admin/checkpoint` under the request
   deadline. Lost: a cancelled copy leaves an unstamped snapshot, no `checkpoint-finished` event and
   a released lock mid-copy, and a deadline shorter than the copy turns every large checkpoint into
-  a 408.
+  a 504.
 - Answering `202` with an async operation the caller polls (`GET /operations/{id}`, ADR-0049). It
   keeps the request short and needs no deadline exemption. Lost: it changes the `admin-checkpoint`
   response contract that the registry entry points at, a standard change, and adds polling to the
@@ -420,7 +416,3 @@ restact#508, restact#522, restact#551, restact#509, restact#392, restact#477, re
 restact#555, restact#223, restact#215. ADR-0024, ADR-0045, ADR-0047, ADR-0048, ADR-0049, ADR-0050,
 ADR-0052, ADR-0071, ADR-0072, ADR-0092, ADR-0109, ADR-0117, ADR-0124. `docs/operate/storage.md`,
 `docs/operate/docker.md`.
-
-## Amendment (2026-11-10, restact/restact#74, restactd#1149): a server-ended deadline is 504
-
-The core draft answers a request the server ends at its own deadline with `504` `timeout`, and `408` only for a request whose content was still arriving. Read this record's `408` for a deadline as `504`.
