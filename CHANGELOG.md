@@ -253,6 +253,7 @@ Other new limits and refusals are marked **Breaking** below.
 - Under `RESTACT_ISOLATION=process`, a verb that deletes many objects with large read policies no longer ends in a `500` after the deletes happened because its events made the worker's reply too large. The reply limit now has room for `RESTACT_EVENT_TOTAL_MAX_BYTES` of those events, and past the limit the worker leaves out event content before any deletion. Only a run whose deletions alone do not fit still fails.
 - On the filesystem store, a write or a delete that is in place is no longer answered as a failure when only the file of per-owner counts could not be written. The host logs a warning, and the counts stay too high until the next start.
 - On the filesystem store, a delete made while the file of per-owner counts was missing or damaged no longer credits the owner twice. The object and storage caps let that owner store too much until the next start.
+- An `llm` connector whose `pricing` holds an extremely large price no longer has its cost at `meterTier` 2 wrap around to a small one. The cost stops at the largest value.
 - `POST /admin/checkpoint` on PostgreSQL answers that checkpoints are not supported there and names the database's own backup
   tools, instead of `the snapshot could not be written`. A failed copy keeps that fixed text.
 - A live checkpoint of the filesystem store no longer fails when an object is deleted, or a write finishes, just as its file is about to be copied. The copy leaves out the deleted object and the temporary files of writes.
