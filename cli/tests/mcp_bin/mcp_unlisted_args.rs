@@ -381,7 +381,11 @@ async fn the_more_specific_refusals_still_answer() {
     let h = host(&["data-plane", "secrets-management"]).await;
     let mut b = Bridge::start_vars(&[("RESTACT_MCP_HOST_URL", &h.url), ("RESTACT_MCP_ALLOW_DATA_WRITES", "false")]);
     for (tool, args, wanted) in [
-        ("call_function", json!({"route": "demo:fn", "idempotency_key": "k"}), "only call_action takes it"),
+        (
+            "call_function",
+            json!({"route": "demo:fn", "idempotency_key": "k"}),
+            "call_function does not take it; call_action does",
+        ),
         ("call_action", json!({"route": "demo:act", "input": CANARY}), "'input' must be a JSON object"),
         ("call_function", json!({"route": "demo:fn", "query": {"a": "1"}}), "does not declare the query parameter"),
         ("get_object", json!({"path": "a/b", "if_match": "\"v1\""}), "'get_object'"),

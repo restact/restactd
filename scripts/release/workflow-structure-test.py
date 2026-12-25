@@ -761,9 +761,12 @@ def check_scripts_and_make():
     rs_ = makefile_recipe('release-static')
     if 'package-check' not in rs_:
         out.append('S05-STATIC release-static must exclude scripts/release/package-check*.sh (they need the warm CARGO_HOME of the heavy lint-test job)')
-    sg = re.search(r'(?m)^STATIC_GATES\s*:=(.*)$', open(os.path.join(ROOT, 'Makefile')).read())
+    mk = open(os.path.join(ROOT, 'Makefile')).read().replace('\\\n', ' ')
+    gates = set(' '.join(re.findall(r'(?m)^STATIC_GATES\s*[:+]?=(.*)$', mk)).split())
+    if 'release-static' not in gates:
+        out.append('S05-STATIC release-static is not in the STATIC_GATES list read from the Makefile')
     for g in ('package-test', 'release-runners-test', 'crate-metadata-test'):
-        if sg and re.search(r'(?<![\w-])' + g + r'(?![\w-])', sg.group(1)):
+        if g in gates:
             out.append(f'S05-STATIC {g} is in STATIC_GATES but release-static already runs its test script (it would run twice)')
     ci = open(os.path.join(ROOT, '.github/workflows/ci.yml')).read()
     for g in ('package-test', 'release-runners-test', 'crate-metadata-test'):

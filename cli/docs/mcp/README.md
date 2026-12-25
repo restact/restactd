@@ -113,7 +113,7 @@ otherwise:
 |---|---|---|
 | `call_function`, `call_action` | Call any verb by its route, including one deployed after the client listed its tools: `call_function` a function (read-only), `call_action` an action (takes `idempotency_key`). Both take `query` for a verb that declares parameters. A route of the other kind is refused, naming the other tool. | |
 | `list_objects`, `get_object` | List and read object data (`GET /act`, `GET /act/<path>`). `get_object` returns the `ETag` in `_meta.etag`; it also covers the object's `$owner` and `$policy`. | |
-| `put_object`, `delete_object` | Write and delete object data. Both take `if_match`. Under strict object binding the server refuses to delete an object while it has a verb that runs as its owner or has the invoker grant; `restact_blocking_verbs` lists them, and `delete_verb` removes one. The object's other verbs are deleted with it, except with deploys off (see [Tools and limits](#tools-and-limits)). | `RESTACT_MCP_ALLOW_DATA_WRITES` (on by default) |
+| `put_object`, `delete_object` | Write and delete object data. Both take `if_match` and `idempotency_key`; the server honours `idempotency_key` only when an accessor verb serves the write. `put_object` also takes `if_none_match: "*"` to create only. Under strict object binding the server refuses to delete an object while it has a verb that runs as its owner or has the invoker grant; `restact_blocking_verbs` lists them, and `delete_verb` removes one. The object's other verbs are deleted with it, except with deploys off (see [Tools and limits](#tools-and-limits)). | `RESTACT_MCP_ALLOW_DATA_WRITES` (on by default) |
 | `deploy_verb`, `delete_verb` | Create or redeploy a verb from source in a language the server accepts (JavaScript by default), and delete one. `requires` (an array of feature tokens) declares the features the verb needs: an unadvertised token answers `501`, `[]` clears the list, and an options redeploy that omits it carries the verb's current list over. A deploy whose request target would pass 65,534 bytes (the host address counts) is refused before it is sent, as a tool error that names the largest field, usually `input_schema` or `output_schema`. | `RESTACT_MCP_ALLOW_DEPLOY` (on by default) |
 | `get_verb`, `verb_history` | A verb's `meta` members (`route`, `verb`, `owner`, `grants`, `limits`, `sourceMediaType`, `boundVia`, `paused`), its policy and its declared data properties as `props` (`propsUnreadable` names the HTTP status when they cannot be read) and, with `source: true`, its source; its deploy history. | |
 | `rollback_verb` | Rolls a verb back to an earlier version. | `RESTACT_MCP_ALLOW_DEPLOY` |
@@ -392,11 +392,11 @@ The bridge writes its log and warnings to stderr, each line starting with `resta
   `host_features`: tools that need a server feature are listed only when the server advertises it.
 - **A call fails with `unexpected argument`.** A built-in tool refuses an argument its input schema
   does not list and sends the server nothing. The message names the argument. `idempotency_key` is an
-  argument of `call_action` only, and `host` exists only with `RESTACT_MCP_HOSTS`. A tool that takes
+  argument of `call_action`, `put_object` and `delete_object` only, and `host` exists only with `RESTACT_MCP_HOSTS`. A tool that takes
   no arguments ignores one named `random_string`, a filler parameter that a client may show a model.
-- **`if_match` is refused.** The server does not advertise `conditional-requests` (object data) or
-  `verb-conditional-requests` (verbs), so the bridge refuses the option rather than send a write
-  that would not be checked.
+- **`if_match` or `if_none_match` is refused.** The server does not advertise `conditional-requests`
+  (object data) or `verb-conditional-requests` (verbs), so the bridge refuses the option rather than
+  send a write that would not be checked.
 - **A deploy fails with `422`.** The server rejected the source. The error points at
   `restact-mcp:guide/authoring`; the agent should read it and deploy again.
 - **A call fails with "a delegation refused this call; the host's detail says which one".**
