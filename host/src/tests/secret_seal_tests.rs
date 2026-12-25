@@ -781,3 +781,69 @@ async fn a_seal_reaches_no_accessor_at_the_slot() {
     assert!(ran.lock().unwrap().is_empty(), "{:?}", ran.lock().unwrap());
     assert_eq!(r.backend.len(), 2);
 }
+
+// ---- shared state of a bound verb on the mount ----------------------------------------------------
+
+/// `put` and `drop` write the verb's own shared member; `note` writes an instance member of the bound object.
+fn shared_member_rig(atomic: bool) -> Rig {
+    use crate::policy::{PropAcl, PropScope, PropertyDef};
+    rig_with(Opts { atomic, ..Default::default() }, |e| {
+        type Body = fn(&mut crate::wasm_exec::NativeCtx) -> Result<(), crate::InvocationError>;
+        let verbs: [(&str, Body); 3] =
+            [("put", |c| c.set("cnt", "1")), ("drop", |c| c.remove("cnt")), ("note", |c| c.set("note", "x"))];
+        for (verb, body) in verbs {
+            let mut spec = NativeVerbSpec::new(VerbKind::Action, public_policy("alice"));
+            spec.granted_data = true;
+            spec.data_properties = vec![PropertyDef {
+                name: "cnt".into(),
+                scope: PropScope::Shared,
+                final_: false,
+                ty: None,
+                default: None,
+                inherit: false,
+                acl: PropAcl { read: vec![Subject::Public], write: vec![Subject::Public] },
+            }];
+            e.register_native_verb(
+                &format!("ws/secrets/{{id}}:{verb}"),
+                spec,
+                Arc::new(move |c: &mut crate::wasm_exec::NativeCtx| {
+                    body(c)?;
+                    Ok(format!("cnt={:?}", c.get("cnt")?).into_bytes())
+                }),
+            );
+        }
+    })
+}
+
+/// Shared state is stored outside the mount object, so the mount's mediated-write rule does not reach it: a
+/// free slot answers as an owned one, and none is created.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_shared_member_is_set_and_removed_alike_at_a_free_and_an_owned_slot() {
+    const FREE: &str = "ws/secrets/free";
+    for atomic in [false, true] {
+        let r = shared_member_rig(atomic);
+        sealed(&r, seal_value(SLOT), "1", "setup: the owned slot").await;
+        let owned = attrs(&r, SLOT);
+        let shared = || attrs(&r, "@shared/ws/secrets/{id}").get("cnt").cloned();
+        let call = |slot: &str, verb: &str| Req::new("POST", &format!("/act/{slot}:{verb}")).by("alice").json("{}");
+
+        let mut answers = Vec::new();
+        for (case, slot) in [("free", FREE), ("owned", SLOT)] {
+            let set = send(&r, call(slot, "put")).await;
+            assert_eq!(set.status, StatusCode::OK, "atomic={atomic} {case}: set: {}", set.text);
+            assert_eq!(shared(), Some(json!("1")), "atomic={atomic} {case}: the value is stored");
+            let removed = send(&r, call(slot, "drop")).await;
+            assert_eq!(removed.status, StatusCode::OK, "atomic={atomic} {case}: remove: {}", removed.text);
+            assert_eq!(shared(), None, "atomic={atomic} {case}: the value is removed");
+            answers.push([(set.status, set.text), (removed.status, removed.text)]);
+        }
+        assert_eq!(answers[0], answers[1], "atomic={atomic}: the free slot answers as the owned one");
+        assert!(attrs(&r, FREE).is_empty(), "atomic={atomic}: no slot was created");
+        assert_eq!(attrs(&r, SLOT), owned, "atomic={atomic}: the owned slot is unchanged");
+
+        let refused = send(&r, call(FREE, "note")).await;
+        assert_eq!(refused.status, StatusCode::FORBIDDEN, "atomic={atomic}: control: {}", refused.text);
+        assert!(refused.text.contains("is born only through"), "atomic={atomic}: control: {}", refused.text);
+        assert!(attrs(&r, FREE).is_empty(), "atomic={atomic}: the control created nothing");
+    }
+}
