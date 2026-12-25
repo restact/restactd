@@ -1,6 +1,6 @@
 //! The /act dispatcher: object listing, verb invocation, precondition refusals and accessor mapping.
 
-use crate::query_params::{builtin_refusal, request_only_refusal, ParsedQuery, QueryRefusal};
+use crate::query_params::{builtin_refusal, cascade_refusal, request_only_refusal, ParsedQuery, QueryRefusal};
 use crate::*;
 
 /// The query names `GET /act` takes.
@@ -800,12 +800,8 @@ async fn handle_act_inner(
     // The 405 sites below (a wrong-method invocation, a method the property does
     // not support) all get the OPTIONS method set as `Allow`.
     let allow_prop = property.clone();
-    // The query is decoded once, and only an invocation reads it.
-    let query = Arc::new(if property.is_none() {
-        ParsedQuery::parse(raw_query.as_deref().unwrap_or(""))
-    } else {
-        ParsedQuery::default()
-    });
+    // The query is decoded once. A property route reads it for `_cascade` alone.
+    let query = Arc::new(ParsedQuery::parse(raw_query.as_deref().unwrap_or("")));
     let resp = match property {
         Some(prop) => {
             // M3: a `:verb` management mutation (PUT/DELETE on code/policy/props) is
@@ -814,6 +810,10 @@ async fn handle_act_inner(
             // gated, so a public action may still be invoked anonymously.
             if let Some(resp) = deny_anonymous_mutation(&state, &principal, &method) {
                 return resp;
+            }
+            // Ignored, it would let a DELETE of the code remove a verb for a client that asked to keep it (ADR-0219).
+            if let Some(r) = cascade_refusal(&query) {
+                return http_util::query_param_problem(&route, &r);
             }
             // `PUT :verb/code` takes no query parameter, so any is unknown.
             if prop == "code" && method == Method::PUT {
