@@ -218,7 +218,7 @@ fn component_types(types: usize, per: usize) -> String {
 fn hostile_shapes() -> Vec<Shape> {
     let full = full();
     let (n, m) = if full { (65_537usize, 63usize) } else { (4_097, 8) };
-    let big_types = if full { 381 } else { 33 };
+    let big_types = if full { 378 } else { 33 };
     let modules = if full { 999 } else { 101 };
     let long_names = if full { 4_000 } else { 65 };
     let mut v = Vec::new();
@@ -264,11 +264,11 @@ fn hostile_shapes() -> Vec<Shape> {
         core_module_component(&format!("{} (func)", types(big_types, 1000, 1000))),
     ));
     if full {
-        // As many of those types as the 10 MiB upload cap allows; the 381-type cell above is its twin.
+        // As many of those types as the 10 MiB upload cap allows; the 378-type cell above is its twin.
         v.push(refusal(
             "types1000x1000-2000",
             core_module_component(&format!("{} (func)", types(2_000, 1000, 1000))),
-            "types1000x1000-381",
+            "types1000x1000-378",
         ));
     }
 
