@@ -26,4 +26,6 @@ mod worker_confinement_1512;
 #[cfg(target_os = "linux")]
 mod worker_confinement_b2b_1512;
 #[cfg(target_os = "linux")]
+mod worker_exe_replaced_524;
+#[cfg(target_os = "linux")]
 mod worker_phase_timing_1798;
