@@ -50,6 +50,7 @@ const PROBE: &str = r#"function invoke(i) {
     return out(obj.query(q).objects.map((r) => ({ path: r.path, order: r.orderValue, props: r.properties })));
   }
   if (a.op === "set") obj.set(a.n, a.v);
+  if (a.op === "setGet") { obj.set(a.n, a.v); return out(obj.get(a.n)); }
   if (a.op === "setAt") obj.setAt(a.p, a.n, a.v);
   if (a.op === "setAtIf") obj.setAtIf(a.p, a.n, a.v, a.x);
   if (a.op === "remove") obj.remove(a.n);
@@ -121,8 +122,12 @@ struct Fx {
 type Register = Box<dyn Fn(&WasmtimeExecutor, &str)>;
 
 fn fixtures_with(atomic: bool, register: &Register) -> Vec<Fx> {
+    fixtures_on(backends(), atomic, register)
+}
+
+fn fixtures_on(backends: Vec<Backend>, atomic: bool, register: &Register) -> Vec<Fx> {
     let Some(runner) = runner() else { return Vec::new() };
-    backends()
+    backends
         .into_iter()
         .map(|be| {
             let ns: String = uniq("au").chars().filter(char::is_ascii_alphanumeric).collect();
@@ -1146,31 +1151,46 @@ async fn redeploying_a_declaring_verb_keeps_the_rules_added_up() {
 async fn two_shared_declarations_keep_each_lists_owner() {
     use crate::policy::{PropAcl, PropScope, PropertyDef, Subject};
     let mut bad = Vec::new();
-    let (x, y) = (name("x"), name("y"));
-    let names = (x.clone(), y.clone());
+    let (x, y, z, w) = (name("x"), name("y"), name("z"), name("w"));
+    let names = (x.clone(), y.clone(), z.clone(), w.clone());
     let register: Register = Box::new(move |exec, ns| {
         // Each owner is admitted to `x` by name in the other's list only.
         for (route, owner, other) in [("{id}:na", HI, LO), ("sub:nb", LO, HI)] {
             let mut spec = NativeVerbSpec::new(VerbKind::Function, crate::policy::Policy::default_for(owner));
             let of_x = vec![Subject::Owner, Subject::Sub(other.to_string())];
-            spec.data_properties = [(&names.0, of_x), (&names.1, vec![Subject::Owner])]
-                .into_iter()
-                .map(|(n, list)| PropertyDef {
-                    name: n.clone(),
-                    scope: PropScope::Shared,
-                    final_: false,
-                    ty: None,
-                    default: None,
-                    inherit: false,
-                    acl: PropAcl { read: list.clone(), write: list },
-                })
-                .collect();
+            let open = vec![Subject::Public];
+            spec.data_properties = [
+                (&names.0, of_x, false),
+                (&names.1, vec![Subject::Owner], false),
+                (&names.2, open.clone(), route == "sub:nb"),
+                (&names.3, open, route == "{id}:na"),
+            ]
+            .into_iter()
+            .map(|(n, list, final_)| PropertyDef {
+                name: n.clone(),
+                scope: PropScope::Shared,
+                final_,
+                ty: None,
+                default: None,
+                inherit: false,
+                acl: PropAcl { read: list.clone(), write: list },
+            })
+            .collect();
             exec.register_native_verb(&format!("{ns}/{route}"), spec, Arc::new(|_| Ok(Vec::new())));
         }
     });
     for fx in fixtures_with(false, &register) {
         fx.tree().await;
         fx.probes().await;
+        // Write-once in one of the two only, the more specific or the wider; `sub:probe` declares neither.
+        for n in [&z, &w] {
+            fx.seed(&format!("@shared/{}", fx.path("sub")), &[(n.clone(), "v1")]);
+            let r = fx.probe(&token(BOTH), "sub:probe", json!({"op": "set", "n": n, "v": "v2"})).await;
+            let got = fx.stored(&format!("@shared/{}", fx.path("sub")), n);
+            if r.status != StatusCode::CONFLICT || got != Some(json!("v1")) {
+                bad.push(format!("[{}] set of write-once {n}: {} {}, stored {got:?}", fx.ctx, r.status, r.text));
+            }
+        }
         // A verb of another definition, bound to `sub`: its `get` reads the shared value from the store.
         fx.deploy(HI, &fx.path("{id}:outside")).await;
         let (key, wide_key) = (format!("@shared/{}", fx.path("sub")), format!("@shared/{}", fx.path("{id}")));
@@ -1524,6 +1544,378 @@ async fn a_shared_rule_alone_keeps_its_verbs_owner() {
             assert_eq!(fx.stored(&key, &n), Some(json!(want)), "[{}] set by {c}", fx.ctx);
         }
     }
+}
+
+// ---- a verb of the pattern that does not declare the name -------------------------------------------------
+
+/// The shared names of the table: `v` with a read and a write list, `f` write-once.
+const V: &str = "v";
+const F: &str = "f";
+
+fn pattern_decls() -> Vec<Value> {
+    vec![shared(V, &ADMIT_WIDE, &ADMIT_SPEC), with(shared(F, &PUBLIC, &PUBLIC), "final", json!(true))]
+}
+
+/// The tree, `ns/{id}:a` declaring both names and `ns/{id}:b` declaring nothing.
+async fn same_pattern(fx: &Fx) {
+    fx.tree().await;
+    let a = fx.path("{id}:a");
+    fx.deploy(HI, &a).await;
+    fx.deploy(HI, &fx.path("{id}:b")).await;
+    fx.declare(HI, &a, pattern_decls()).await;
+}
+
+fn shared_key(fx: &Fx) -> String {
+    format!("@shared/{}", fx.path("{id}"))
+}
+
+impl Fx {
+    /// The pattern's shared state holds `v`, and `f` when given; neither object stores either.
+    fn reset(&self, f: Option<&str>) {
+        let mut attrs = crate::store::Attrs::new();
+        attrs.insert(V.to_string(), json!("v1"));
+        if let Some(f) = f {
+            attrs.insert(F.to_string(), json!(f));
+        }
+        self.st.store.put_attrs(&shared_key(self), &attrs).expect("seed shared");
+        for leaf in ["sub", "other"] {
+            let mut o = self.st.store.get_attrs(&self.path(leaf)).expect("store read");
+            o.remove(V);
+            o.remove(F);
+            self.st.store.put_attrs(&self.path(leaf), &o).expect("seed object");
+        }
+    }
+
+    /// The shared `v` and `f`, and every copy of either on an object.
+    fn state(&self) -> Value {
+        let key = shared_key(self);
+        let mut on_objects = Vec::new();
+        for leaf in ["sub", "other"] {
+            for n in [V, F] {
+                if let Some(v) = self.stored(&self.path(leaf), n) {
+                    on_objects.push(format!("{leaf}.{n}={v}"));
+                }
+            }
+        }
+        json!({"v": self.stored(&key, V), "f": self.stored(&key, F), "objects": on_objects})
+    }
+}
+
+/// One cell: who does what, what the declaring verb answers, and what is then stored.
+struct Cell {
+    who: &'static str,
+    op: Value,
+    /// `f` before the call.
+    f: Option<&'static str>,
+    status: u16,
+    /// The probe's `v`, on a `200`.
+    value: Value,
+    after_v: Option<&'static str>,
+    after_f: Option<&'static str>,
+}
+
+/// A call that stores nothing and answers `status`.
+fn refused(who: &'static str, op: Value, status: u16) -> Cell {
+    Cell { who, op, f: Some("v1"), status, value: Value::Null, after_v: Some("v1"), after_f: Some("v1") }
+}
+
+fn read_cell(who: &'static str, value: Value) -> Cell {
+    Cell { value, ..refused(who, json!({"op": "get", "n": V}), 200) }
+}
+
+fn stores(who: &'static str, op: Value, after_v: Option<&'static str>) -> Cell {
+    Cell { value: json!("ok"), after_v, ..refused(who, op, 200) }
+}
+
+fn cells(fx: &Fx, atomic: bool) -> Vec<Cell> {
+    let (sub, other) = (fx.path("sub"), fx.path("other"));
+    let set = |n: &str| json!({"op": "set", "n": n, "v": "v2"});
+    let remove = |n: &str| json!({"op": "remove", "n": n});
+    let set_at = |p: &str, n: &str| json!({"op": "setAt", "p": p, "n": n, "v": "v2"});
+    let swap = |p: &str, n: &str, x: &str| json!({"op": "setAtIf", "p": p, "n": n, "v": "v2", "x": x});
+    let mut all = vec![
+        read_cell(BOTH, json!("v1")),
+        read_cell(WIDE, json!("v1")),
+        read_cell(SPEC, Value::Null),
+        read_cell(NONE, Value::Null),
+        refused(WIDE, set(V), 403),
+        refused(NONE, set(V), 403),
+        refused(WIDE, remove(V), 403),
+        refused(NONE, remove(V), 403),
+        refused(BOTH, set(F), 409),
+        refused(BOTH, set_at(&sub, F), 409),
+        // Shared state is never written by path, on any other object.
+        refused(BOTH, set_at(&other, F), 403),
+        refused(BOTH, remove(F), 409),
+        Cell { f: None, after_f: Some("v2"), ..stores(BOTH, set(F), Some("v1")) },
+        Cell { f: None, after_f: None, ..refused(BOTH, json!({"op": "setSet", "n": F}), 409) },
+        Cell { f: None, after_f: None, ..refused(BOTH, json!({"op": "setRemove", "n": F}), 409) },
+        stores(BOTH, set(V), Some("v2")),
+        stores(SPEC, set(V), Some("v2")),
+        Cell { value: json!("v2"), ..stores(BOTH, json!({"op": "setGet", "n": V, "v": "v2"}), Some("v2")) },
+        stores(BOTH, set_at(&sub, V), Some("v2")),
+        refused(BOTH, set_at(&other, V), 403),
+        stores(BOTH, remove(V), None),
+    ];
+    if !atomic {
+        all.extend([
+            // A compare-and-swap writes by path, so it swaps no shared value, on the bound object either.
+            refused(BOTH, swap(&sub, V, "v1"), 403),
+            refused(BOTH, swap(&sub, V, "zz"), 403),
+            refused(BOTH, swap(&sub, F, "v1"), 403),
+            refused(BOTH, swap(&other, V, "v1"), 403),
+        ]);
+    }
+    all
+}
+
+/// Each cell through the declaring verb, which must meet it, and through another verb of the pattern,
+/// which must answer and store the same.
+async fn a_verb_of_the_pattern_that_declares_nothing_uses_the_shared_state() {
+    let mut bad = Vec::new();
+    for atomic in [false, true] {
+        for fx in fixtures(atomic) {
+            same_pattern(&fx).await;
+            for c in cells(&fx, atomic) {
+                let mut answers = Vec::new();
+                for verb in ["sub:a", "sub:b"] {
+                    fx.reset(c.f);
+                    let r = fx.probe(&token(c.who), verb, c.op.clone()).await;
+                    // An error names the verb that was called.
+                    let text = r.text.replace(&format!("\":{}\"", &verb[4..]), "\":VERB\"");
+                    let value = if r.status == StatusCode::OK { r.json["v"].clone() } else { Value::Null };
+                    answers.push((r.status.as_u16(), value, fx.state(), text));
+                }
+                let want_state = json!({"v": c.after_v, "f": c.after_f, "objects": []});
+                let (a, b) = (&answers[0], &answers[1]);
+                let at = format!("[{}] {} {}", fx.ctx, c.who, c.op);
+                if (a.0, &a.1, &a.2) != (c.status, &c.value, &want_state) {
+                    bad.push(format!("{at}: declaring verb {} {} {}, {}", a.0, a.1, a.2, a.3));
+                }
+                if a != b {
+                    bad.push(format!(
+                        "{at}: other verb {} {} {} {}; declaring verb {} {} {}",
+                        b.0, b.1, b.2, b.3, a.0, a.1, a.2
+                    ));
+                }
+            }
+        }
+    }
+    no_mismatches(bad);
+}
+
+/// The cells whose answer the declaring verb does not fix: compared, not stated.
+async fn the_other_surfaces_answer_as_for_the_declaring_verb() {
+    let mut bad = Vec::new();
+    for atomic in [false, true] {
+        for fx in fixtures(atomic) {
+            same_pattern(&fx).await;
+            fx.deploy(HI, &fx.path("other:probe")).await;
+            let (sub, other) = (fx.path("sub"), fx.path("other"));
+            let ops = [
+                json!({"op": "getAt", "p": sub, "n": V}),
+                json!({"op": "getAt", "p": other, "n": V}),
+                json!({"op": "removeAt", "p": other, "n": V}),
+                json!({"op": "removeAt", "p": other, "n": F}),
+                json!({"op": "shape"}),
+            ];
+            for who in [BOTH, SPEC] {
+                for op in &ops {
+                    let mut answers = Vec::new();
+                    for verb in ["sub:a", "sub:b"] {
+                        fx.reset(Some("v1"));
+                        let r = fx.probe(&token(who), verb, op.clone()).await;
+                        let value = if r.status == StatusCode::OK { r.json["v"].clone() } else { Value::Null };
+                        answers.push((r.status.as_u16(), value, fx.state()));
+                    }
+                    if answers[0] != answers[1] {
+                        bad.push(format!(
+                            "[{}] {who} {op}: other verb {:?}; declaring verb {:?}",
+                            fx.ctx, answers[1], answers[0]
+                        ));
+                    }
+                }
+            }
+            // The bound `get` and `get-at` from elsewhere agree.
+            fx.reset(Some("v1"));
+            let op = json!({"op": "getAt", "p": sub, "n": V});
+            let at = fx.peek(&token(BOTH), "other:probe", op).await;
+            let got = fx.probe(&token(BOTH), "sub:b", json!({"op": "get", "n": V})).await;
+            if got.json["v"] != at {
+                bad.push(format!("[{}] get {}, get-at from elsewhere {at}", fx.ctx, got.text));
+            }
+        }
+    }
+    no_mismatches(bad);
+}
+
+/// The same operations as the probe script, from a native handler.
+fn native_probe(ctx: &mut NativeCtx) -> Result<Vec<u8>, crate::wasm_exec::InvocationError> {
+    let a: Value = serde_json::from_slice(ctx.input()).expect("probe input");
+    let s = |k: &str| a[k].as_str().unwrap_or_default().to_string();
+    let (n, p, value) = (s("n"), s("p"), a["v"].clone());
+    let out = match s("op").as_str() {
+        "get" => ctx.get_value(&n)?.unwrap_or(Value::Null),
+        "setGet" => {
+            ctx.set_value(&n, &value)?;
+            ctx.get_value(&n)?.unwrap_or(Value::Null)
+        }
+        op => {
+            match op {
+                "set" => ctx.set_value(&n, &value)?,
+                "setAt" => ctx.set_value_at(&p, &n, &value)?,
+                "remove" => ctx.remove(&n)?,
+                "setSet" => {
+                    ctx.set(&n, "a")?;
+                    ctx.set(&n, "b")?;
+                }
+                "setRemove" => {
+                    ctx.set(&n, "a")?;
+                    ctx.remove(&n)?;
+                }
+                other => panic!("unknown native op {other}"),
+            }
+            json!("ok")
+        }
+    };
+    Ok(json!({"v": out}).to_string().into_bytes())
+}
+
+async fn a_native_verb_of_the_pattern_uses_the_shared_state() {
+    let mut bad = Vec::new();
+    let register: Register = Box::new(|exec, ns| {
+        let mut spec = NativeVerbSpec::new(VerbKind::Action, crate::policy::Policy::default_for(HI));
+        spec.granted_data = true;
+        exec.register_native_verb(&format!("{ns}/{{id}}:natb"), spec, Arc::new(native_probe));
+    });
+    for atomic in [false, true] {
+        for fx in fixtures_with(atomic, &register) {
+            same_pattern(&fx).await;
+            // Native verbs have no `set-at-if`.
+            for c in cells(&fx, true) {
+                fx.reset(c.f);
+                let r = fx.probe(&token(c.who), "sub:natb", c.op.clone()).await;
+                let value = if r.status == StatusCode::OK { r.json["v"].clone() } else { Value::Null };
+                let got = (r.status.as_u16(), value, fx.state());
+                let want = (c.status, c.value, json!({"v": c.after_v, "f": c.after_f, "objects": []}));
+                if got != want {
+                    bad.push(format!("[{}] {} {}: {got:?}, want {want:?}; {}", fx.ctx, c.who, c.op, r.text));
+                }
+            }
+        }
+    }
+    no_mismatches(bad);
+}
+
+/// `ns/{id}:onChange`, declaring nothing. It marks that it ran on `other` first, a write that stays when a
+/// later one is refused, then does what the object's `poke` says.
+const HOOK: &str = r#"function invoke(i) {
+  const e = JSON.parse(i);
+  const poke = obj.get("poke");
+  if (!poke || obj.getAt(e.object.replace(/sub$/, "other"), "ran") === poke) return "idle";
+  obj.setAt(e.object.replace(/sub$/, "other"), "ran", poke);
+  if (poke === "get") obj.set("seen", String(obj.get("v")));
+  if (poke === "set") obj.set("v", "v2");
+  if (poke === "final") obj.set("f", "v2");
+  if (poke === "remove") obj.remove("f");
+  return "ok";
+}"#;
+
+async fn a_hook_of_the_pattern_uses_the_shared_state() {
+    let mut bad = Vec::new();
+    for atomic in [false, true] {
+        for fx in fixtures(atomic) {
+            same_pattern(&fx).await;
+            let hook = fx.path("{id}:onChange");
+            let uri = format!(
+                "/act/modules?verb={hook}&kind=action&exec=public&object=allow&lang=text/javascript&wall_ms=30000"
+            );
+            let r = fx.req(&token(HI), "POST", &uri, "text/javascript", HOOK.to_string()).await;
+            assert_eq!(r.status, StatusCode::CREATED, "[{}] setup deploy {hook}: {}", fx.ctx, r.text);
+            // The hook runs as its registrant, whom `v`'s lists must admit.
+            let decls = vec![shared(V, &PUBLIC, &PUBLIC), with(shared(F, &PUBLIC, &PUBLIC), "final", json!(true))];
+            fx.declare(HI, &fx.path("{id}:a"), decls).await;
+            let (sub, other) = (fx.path("sub"), fx.path("other"));
+            for (poke, f, after_v, after_f) in [
+                ("get", Some("v1"), "v1", Some("v1")),
+                ("set", Some("v1"), "v2", Some("v1")),
+                ("final", Some("v1"), "v1", Some("v1")),
+                ("final", None, "v1", Some("v2")),
+                ("remove", Some("v1"), "v1", Some("v1")),
+            ] {
+                fx.reset(f);
+                fx.seed(&other, &[("ran".to_string(), "not yet")]);
+                let r = fx.put_json(OWN, &format!("/act/{sub}"), json!({"poke": poke})).await;
+                assert!(r.status.is_success(), "[{}] poke {poke}: {}", fx.ctx, r.text);
+                let ran = fx.stored(&other, "ran");
+                assert_eq!(ran, Some(json!(poke)), "[{}] the hook did not run for {poke}", fx.ctx);
+                let want = json!({"v": after_v, "f": after_f, "objects": []});
+                if fx.state() != want {
+                    bad.push(format!("[{}] hook {poke} with f={f:?}: {}, want {want}", fx.ctx, fx.state()));
+                }
+                if poke == "get" && fx.stored(&sub, "seen") != Some(json!("v1")) {
+                    bad.push(format!("[{}] hook get saw {:?}", fx.ctx, fx.stored(&sub, "seen")));
+                }
+            }
+        }
+    }
+    no_mismatches(bad);
+}
+
+/// A verb with no shared rule in effect reads no `@shared/` record: with no shared declaration on the
+/// pattern, and with one that an instance rule at the same level beats.
+async fn a_verb_with_no_shared_rule_in_effect_reads_no_shared_record() {
+    use crate::tests::fault_store_tests::FaultStore;
+    let mut bad = Vec::new();
+    let cases = [("no shared declaration", false), ("an instance rule beats it", true)];
+    for (atomic, (case, beaten)) in [false, true].into_iter().flat_map(|a| cases.map(|c| (a, c))) {
+        let mut logs = Vec::new();
+        let mut wrapped = backends();
+        for be in &mut wrapped {
+            let log = FaultStore::new(be.store.clone());
+            be.store = log.clone();
+            logs.push(log);
+        }
+        let nothing: Register = Box::new(|_, _| {});
+        for (fx, log) in fixtures_on(wrapped, atomic, &nothing).iter().zip(logs) {
+            fx.tree().await;
+            fx.deploy(HI, &fx.path("{id}:b")).await;
+            let n = name("n");
+            let own = vec![rule(&n, &PUBLIC, &PUBLIC)];
+            if beaten {
+                // The shared rule is the wider pattern's, the instance rule `sub`'s own.
+                fx.pair(Arr::HigherSpec, vec![shared(&n, &PUBLIC, &PUBLIC)], own).await;
+            } else {
+                let a = fx.path("{id}:a");
+                fx.deploy(HI, &a).await;
+                fx.declare(HI, &a, own).await;
+            }
+            fx.seed(&fx.path("sub"), &[(n.clone(), "v1")]);
+            let before = log.get_attrs_log().len();
+            for op in ["get", "set"] {
+                let r = fx.probe(&token(BOTH), "sub:b", json!({"op": op, "n": n, "v": "v2"})).await;
+                assert_eq!(r.status, StatusCode::OK, "[{}] {case} {op}: {}", fx.ctx, r.text);
+            }
+            let read = log.get_attrs_log().split_off(before);
+            assert!(read.contains(&fx.path("sub")), "[{}] {case}: the counting store saw no read", fx.ctx);
+            let extra: Vec<_> = read.iter().filter(|p| p.starts_with("@shared/")).collect();
+            if !extra.is_empty() {
+                bad.push(format!("[{}] {case}: read {extra:?}", fx.ctx));
+            }
+        }
+    }
+    no_mismatches(bad);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn added_up_same_pattern_cases() {
+    crate::tests::test_support::run_async_cases!(
+        a_verb_of_the_pattern_that_declares_nothing_uses_the_shared_state,
+        the_other_surfaces_answer_as_for_the_declaring_verb,
+        a_native_verb_of_the_pattern_uses_the_shared_state,
+        a_hook_of_the_pattern_uses_the_shared_state,
+        a_verb_with_no_shared_rule_in_effect_reads_no_shared_record,
+    );
 }
 
 #[tokio::test(flavor = "multi_thread")]

@@ -170,6 +170,39 @@ suite_addup() {
   body "[$m] final on one declaration: bound set stores nothing" '"g":"v1"' -H "$both" "$B/act/au/sub"
   curl -gs -o /dev/null -X POST -H "$both" --data-binary 'set s v2' "$B/act/au/sub:spec"
   body "[$m] instance over shared: a write goes to the instance" '"s":"v2"' -H "$both" "$B/act/au/sub"
+  suite_addup_pattern "$m"
+}
+# suite_addup_pattern <label>: `au/{id}:plain` declares nothing and uses the shared state `au/{id}:decl`
+# declares for the same pattern.
+suite_addup_pattern() {
+  local m="$1" v P hi spec both d='au/sub:decl' p='au/sub:plain'
+  hi="$(au_bearer au-hi)"; spec="$(au_bearer c-spec)"; both="$(au_bearer c-both)"
+  for v in decl plain; do
+    code "[$m] deploy au/{id}:$v" 201 -X POST -H "$hi" --data-binary @"$OP" "$B/act/modules?verb=au/{id}:$v&kind=action&exec=public&$WALL"
+  done
+  local pub='{"read":["public"],"write":["public"]}' one='{"read":["sub:c-both"],"write":["sub:c-both"]}'
+  P="{\"dataProperties\":[{\"name\":\"h\",\"scope\":\"shared\",\"acl\":$pub},{\"name\":\"k\",\"scope\":\"shared\",\"final\":true,\"acl\":$pub},{\"name\":\"l\",\"scope\":\"shared\",\"final\":true,\"acl\":$pub},{\"name\":\"q\",\"scope\":\"shared\",\"acl\":$one}]}"
+  code "[$m] the shared declarations" 204 -X PUT -H "$hi" -H "$JA" -d "$P" "$B/act/au/{id}:decl/props"
+  for v in h k q; do
+    code "[$m] the declaring verb sets $v" 200 -X POST -H "$both" --data-binary "set $v v1" "$B/act/$d"
+  done
+
+  body "[$m] shared, undeclared: get" 'v1' -X POST -H "$both" --data-binary 'get h' "$B/act/$p"
+  body "[$m] shared, undeclared: get-at from elsewhere agrees" 'v1' -X POST -H "$both" --data-binary 'getat au/sub h' "$B/act/au/elsewhere:plain"
+  body "[$m] shared, undeclared: get by an admitted reader" 'v1' -X POST -H "$both" --data-binary 'get q' "$B/act/$p"
+  for v in "$d" "$p"; do
+    body "[$m] $v: get by an excluded reader" '<none>' -X POST -H "$spec" --data-binary 'get q' "$B/act/$v"
+    code "[$m] $v: set by an excluded writer" 403 -X POST -H "$spec" --data-binary 'set q v2' "$B/act/$v"
+    code "[$m] $v: set of a set final value" 409 -X POST -H "$both" --data-binary 'set k v2' "$B/act/$v"
+  done
+  body "[$m] the refused sets of q stored nothing" 'v1' -X POST -H "$both" --data-binary 'get q' "$B/act/$d"
+  body "[$m] the refused sets of k stored nothing" 'v1' -X POST -H "$both" --data-binary 'get k' "$B/act/$d"
+  code "[$m] shared, undeclared: first set of a final value" 200 -X POST -H "$both" --data-binary 'set l v1' "$B/act/$p"
+  code "[$m] ... then it is write-once" 409 -X POST -H "$both" --data-binary 'set l v2' "$B/act/$p"
+  body "[$m] ... and holds the first value" 'v1' -X POST -H "$both" --data-binary 'get l' "$B/act/$d"
+  body "[$m] shared, undeclared: a get later in the call sees the set" $'ok\nv3' -X POST -H "$both" --data-binary $'multi\nset h v3\nget h' "$B/act/$p"
+  body "[$m] ... which every object of the pattern reads" 'v3' -X POST -H "$both" --data-binary 'get h' "$B/act/au/two:decl"
+  nbody "[$m] ... and the object does not store" '"h":"v3"' -H "$both" "$B/act/au/sub"
 }
 # Exact membership in an obj-probe `props=[a,b] children=[..] verbs=[..]` line (a substring
 # match would confuse `sec` with `secret`). Both refuse a response with no `props=[` at all,
