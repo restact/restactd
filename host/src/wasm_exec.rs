@@ -2112,16 +2112,22 @@ impl ObjData {
         Held { foreign: &self.foreign, deleted_bound: self.deleted.then_some(self.object_path.as_str()) }
     }
 
-    /// The paths this frame creates and has not stored: the bound object and the foreign ones it leaves with a set.
-    fn pending_created(&self) -> std::collections::BTreeSet<String> {
-        let bound = (self.pending_create && leaves_set(&self.wrote_instance, &self.instance_attrs))
-            .then(|| self.object_path.clone());
+    /// The paths this frame leaves a set at, the bound object and the foreign ones, each with whether it was
+    /// there when the frame loaded it.
+    fn left_set(&self) -> BTreeMap<String, bool> {
+        let bound = leaves_set(&self.wrote_instance, &self.instance_attrs)
+            .then(|| (self.object_path.clone(), !self.pending_create));
         let foreign = self
             .foreign
             .iter()
-            .filter(|(_, b)| b.pending_create && !b.deleted && leaves_set(&b.wrote, &b.attrs))
-            .map(|(p, _)| p.clone());
+            .filter(|(_, b)| !b.deleted && leaves_set(&b.wrote, &b.attrs))
+            .map(|(p, b)| (p.clone(), !b.pending_create));
         bound.into_iter().chain(foreign).collect()
+    }
+
+    /// The paths this frame creates and has not stored.
+    fn pending_created(&self) -> std::collections::BTreeSet<String> {
+        self.left_set().into_iter().filter(|(_, existed)| !existed).map(|(p, _)| p).collect()
     }
 }
 
@@ -2690,6 +2696,7 @@ fn persist_object_data_tracked(
                         );
                         claim = Some(commit_fault("write", &e));
                     } else {
+                        mark_object(&d.object_path, true);
                         if took_blob {
                             blob_removed.borrow_mut().push(d.object_path.clone());
                         }
@@ -3236,6 +3243,15 @@ fn persist_atomic(
                 crate::request::mark_unknown_outcome();
             }
             return Err(commit_fault("write", &e));
+        }
+        // The whole set is marked before the first hook runs, which must see all of it stored.
+        for (p, s) in pending.iter().zip(&staged) {
+            if let (Some(op), true) = (p.object_path, s.effective) {
+                mark_object(op, true);
+            }
+        }
+        for (path, _) in &checked {
+            mark_object(path, false);
         }
         // The batch landed. State this frame wrote with it stays, as it does where the write follows the delete.
         for (path, _) in &checked {
@@ -3911,6 +3927,7 @@ impl HostState {
                 let mut write = Creation {
                     held: true,
                     creates: d.pending_create,
+                    recreates: self.call_stack.recreates(&d.object_path),
                     counted: leaves_set(&d.wrote_instance, &d.instance_attrs),
                     pending,
                     sized: Some(SizedRow {
@@ -4069,10 +4086,10 @@ impl HostState {
         // (cross-object write-policy intersection; ADR-0033) — a verb is never a
         // confused deputy.
         let pending = self.call_stack.pending_creations(&self.ctx, &self.principal, self.data.as_ref(), &path);
+        let _held = self.call_stack.hold_pending(&self.ctx, &self.principal, self.data.as_ref());
         self.ctx
             .object_set_at_mode(&path, &name, value, &self.principal, pending, check_only)
             .map_err(|e| self.write_error(e))?;
-        self.call_stack.creation_stored(&self.ctx, &path);
         self.forget_inherited();
         Ok(())
     }
@@ -4140,11 +4157,11 @@ impl HostState {
             return Err(write_after_delete_refusal());
         }
         let pending = self.call_stack.pending_creations(&self.ctx, &self.principal, self.data.as_ref(), &path);
+        let _held = self.call_stack.hold_pending(&self.ctx, &self.principal, self.data.as_ref());
         let row = self
             .ctx
             .object_set_at_if(&path, &name, value.clone(), expected, &self.principal, pending)
             .map_err(|e| self.write_error(e))?;
-        self.call_stack.creation_stored(&self.ctx, &path);
         // A swap of the bound object is stored now (`value` is already in stored form), so the loaded copy
         // takes it; an earlier buffered write of the name must not be shown or committed over it.
         match self.data.as_mut().filter(|d| d.object_path == path) {
@@ -4223,6 +4240,7 @@ impl HostState {
             // synchronously, exactly as the data plane's binary PUT by that caller does.
             let cs = &self.call_stack;
             let pending = cs.pending_creations(&ctx, &self.principal, self.data.as_ref(), &target);
+            let _held = cs.hold_pending(&ctx, &self.principal, self.data.as_ref());
             ctx.object_put_blob_pending(
                 &target,
                 &self.principal,
@@ -4235,7 +4253,6 @@ impl HostState {
             )
             .map_err(object_write_error_to_ie)?;
             cs.superseded_by_conditional(&target);
-            cs.creation_stored(&ctx, &target);
         }
         Ok(())
     }
@@ -4282,6 +4299,7 @@ impl HostState {
         let mut write = Creation {
             held: true,
             creates: d.pending_create,
+            recreates: cs.recreates(path),
             counted: leaves_set(&d.wrote_instance, &d.instance_attrs),
             pending,
             sized: Some(SizedRow { base: &candidate, extra: None, stamps_owner: false }),
@@ -4370,6 +4388,7 @@ impl HostState {
             let mut write = Creation {
                 held: true,
                 creates: buf.pending_create,
+                recreates: cs.recreates(path),
                 counted: leaves_set(&buf.wrote, &buf.attrs),
                 pending: pending_creates,
                 sized: Some(SizedRow { base: &candidate, extra: None, stamps_owner: false }),
@@ -4430,6 +4449,7 @@ impl HostState {
             None => return Err(ie("forbidden", "object-data state unavailable".into())),
         };
         let pending_creates = self.call_stack.pending_creations(&ctx, &self.principal, Some(d), &path);
+        let recreates = self.call_stack.recreates(&path);
         if !d.foreign.contains_key(&path) {
             if d.foreign.len() >= MAX_FOREIGN_PATHS {
                 return Err(ie(
@@ -4531,6 +4551,7 @@ impl HostState {
                 let mut write = Creation {
                     held: true,
                     creates: buf.pending_create,
+                    recreates,
                     counted: leaves_set(&buf.wrote, &buf.attrs),
                     pending: pending_creates,
                     sized: Some(SizedRow {
@@ -4864,9 +4885,9 @@ impl HostState {
             self.buffer_foreign_delete(&path)?;
         } else {
             let mode = self.ctx.verb_delete_mode();
+            let _held = self.call_stack.hold_pending(&self.ctx, &self.principal, self.data.as_ref());
             self.ctx.object_delete_as(&path, &self.principal, mode, None).map_err(object_write_error_to_ie)?;
             self.call_stack.committed_blob_removed(&path);
-            self.call_stack.creation_deleted(&self.ctx, &path);
         }
         if let Some(d) = self.data.as_mut() {
             d.closed_paths.insert(path);
@@ -4919,6 +4940,7 @@ impl HostState {
         if self.atomic() {
             return self.buffer_foreign_blob_removal(&target);
         }
+        let _held = self.call_stack.hold_pending(&self.ctx, &self.principal, self.data.as_ref());
         let removed = self.ctx.object_remove_blob(&target, &self.principal).map_err(object_write_error_to_ie)?;
         if removed {
             // A blob this tree landed at a frame's commit stays pinned once it is gone (ADR-0152 D3).
@@ -5283,6 +5305,7 @@ impl rest_act::plugin::object::Host for HostState {
             if self.atomic() {
                 self.buffer_foreign_remove(path, name)?;
             } else {
+                let _held = self.call_stack.hold_pending(&self.ctx, &self.principal, self.data.as_ref());
                 self.ctx.object_remove_at(&path, &name, &self.principal).map_err(|e| self.write_error(e))?;
             }
             // The removal may have exposed a farther holder's value, or the default.
@@ -8948,9 +8971,15 @@ fn run_tree(
     let _deadline_scope = DeadlineScope::enter(&tree_deadline);
     let delegation_refusal: DelegationRefusal = Arc::new(Mutex::new(TreeRefusals::new(ctx.site_checks.is_some())));
     let _tree_scope = TreeScope::enter(&delegation_refusal);
+    // A hook counts against the ledger of the tree that fired it; the rest of its stack is its own.
+    let fired_by = (origin == TreeOrigin::Hook).then(|| CURRENT_LEDGER.with(|c| c.borrow().clone())).flatten();
     let call_stack = Arc::new(
-        CallStack::new().billed_to(entry.and_then(|e| e.account().cloned())).reporting_forfeits(report_forfeits),
+        CallStack::new()
+            .sharing(fired_by)
+            .billed_to(entry.and_then(|e| e.account().cloned()))
+            .reporting_forfeits(report_forfeits),
     );
+    let _ledger_scope = ctx.store.object_cap().map(|_| LedgerScope::enter(&call_stack.pending));
     // Every blob this tree wrote through and did not commit is reclaimed when the tree ends, however it ends.
     let _pins = PinRelease { store: ctx.store.clone(), stack: call_stack.clone() };
     // The request root has no calling frame — `None` caller kind, full capability
@@ -9003,7 +9032,7 @@ fn run_tree(
 
 /// What every frame of one invocation tree shares besides its fuel: the verb ids on the call stack
 /// (cycle and depth checks) and the tree's blob pin (#722). Composed children share their root's tree;
-/// a lifecycle hook is its own tree.
+/// a lifecycle hook is its own tree, sharing only the object-count ledger with the tree that fired it.
 pub(crate) struct CallStack {
     frames: Mutex<Vec<String>>,
     /// The pin every `set-bytes` of the tree takes.
@@ -9013,8 +9042,8 @@ pub(crate) struct CallStack {
     pinned: std::sync::atomic::AtomicBool,
     /// The tree's in-flight binary bytes, for the advisory storage check (ADR-0152 D3).
     inflight: Mutex<InflightBytes>,
-    /// The creations the tree's calling frames hold, for the advisory object-count check (ADR-0129 D4).
-    pending: Mutex<PendingCreations>,
+    /// The advisory object-count ledger (ADR-0129 D4), shared with the hook trees this tree's writes fire.
+    pending: CountLedger,
     /// Who pays the tree's fuel, calls, egress and guest log (ADR-0161 D20); `None` is the root caller.
     account: Option<CostAccount>,
     /// The fuel the tree's trapped frames left unmeasured: refunded to the shared pool, charged to the quota.
@@ -9037,21 +9066,52 @@ struct InflightBytes {
     committed: HashMap<String, (String, u64)>,
 }
 
-/// Kept only under an object cap. `above` has one entry for each frame waiting on a composed call: the owner its
-/// creations are charged to and the paths it creates. `stored` is the paths the tree stored: they exist, so a
-/// frame that was to create one takes no slot for it.
+/// Kept only under an object cap. `above` has one entry for each frame waiting on a composed call or on a write
+/// that can fire a hook: the owner it writes as and [`ObjData::left_set`]. `now` is whether the last store write
+/// at a path left an object there, which decides over what a frame loaded.
 #[derive(Default)]
 struct PendingCreations {
-    above: Vec<(String, std::collections::BTreeSet<String>)>,
-    stored: HashSet<String>,
+    above: Vec<(String, BTreeMap<String, bool>)>,
+    now: HashMap<String, bool>,
 }
 
-/// Takes a calling frame's entry off [`PendingCreations::above`] when its composed call ends, however it ends.
-struct HeldPending(Arc<CallStack>);
+type CountLedger = Arc<Mutex<PendingCreations>>;
+
+thread_local! {
+    /// The running tree's ledger: a hook runs on this thread, so no write core has to carry it there.
+    static CURRENT_LEDGER: std::cell::RefCell<Option<CountLedger>> = const { std::cell::RefCell::new(None) };
+}
+
+struct LedgerScope(Option<CountLedger>);
+
+impl LedgerScope {
+    fn enter(ledger: &CountLedger) -> Self {
+        LedgerScope(CURRENT_LEDGER.with(|c| c.replace(Some(ledger.clone()))))
+    }
+}
+
+impl Drop for LedgerScope {
+    fn drop(&mut self) {
+        CURRENT_LEDGER.with(|c| *c.borrow_mut() = self.0.take());
+    }
+}
+
+/// Record a store write at `path`. Called before the write's hook runs, so what the hook does there is later
+/// and wins. Nothing is recorded outside a tree under an object cap.
+fn mark_object(path: &str, exists: bool) {
+    CURRENT_LEDGER.with(|c| {
+        if let Some(ledger) = c.borrow().as_ref() {
+            ledger.lock_safe().now.insert(path.to_string(), exists);
+        }
+    });
+}
+
+/// Takes a frame's entry off [`PendingCreations::above`] when its call ends, however it ends.
+struct HeldPending(CountLedger);
 
 impl Drop for HeldPending {
     fn drop(&mut self) {
-        self.0.pending.lock_safe().above.pop();
+        self.0.lock_safe().above.pop();
     }
 }
 
@@ -9069,8 +9129,7 @@ fn landed_blobs(ctx: &ExecCtx, holds: &HashMap<String, (String, u64, String)>) -
         .collect()
 }
 
-/// Settle a frame in its tree's ledgers (in-flight blobs, ADR-0152 D3; pending creations, ADR-0129 D4), after its
-/// commit was attempted or skipped.
+/// Settle a frame in its tree's in-flight blob ledger (ADR-0152 D3), after its commit was attempted or skipped.
 /// A frame that did not commit landed nothing, but what a failed commit had already removed still counts.
 fn settle_blobs(
     ctx: &ExecCtx,
@@ -9091,7 +9150,6 @@ fn settle_blobs(
         }
     }
     call_stack.end_frame(&d.blob_holds, &landed);
-    call_stack.settle_creations(ctx, d);
 }
 
 impl CallStack {
@@ -9101,7 +9159,7 @@ impl CallStack {
             pin: crate::store::BlobPin::new_tree(),
             pinned: std::sync::atomic::AtomicBool::new(false),
             inflight: Mutex::new(InflightBytes::default()),
-            pending: Mutex::new(PendingCreations::default()),
+            pending: CountLedger::default(),
             account: None,
             forfeited: std::sync::atomic::AtomicU64::new(0),
             report_forfeits: false,
@@ -9118,6 +9176,13 @@ impl CallStack {
 
     fn reporting_forfeits(mut self, on: bool) -> Self {
         self.report_forfeits = on;
+        self
+    }
+
+    fn sharing(mut self, ledger: Option<CountLedger>) -> Self {
+        if let Some(ledger) = ledger {
+            self.pending = ledger;
+        }
         self
     }
 
@@ -9138,59 +9203,29 @@ impl CallStack {
         if ctx.store.object_cap().is_none() {
             return 0;
         }
-        let mut paths = d.map(ObjData::pending_created).unwrap_or_default();
+        let own = d.map(ObjData::left_set).unwrap_or_default();
         let l = self.pending.lock_safe();
-        for (_, held) in l.above.iter().filter(|(owner, _)| owner == principal.label()) {
-            paths.extend(held.iter().cloned());
-        }
-        paths.iter().filter(|p| p.as_str() != path && !l.stored.contains(*p)).count() as u64
+        let above = l.above.iter().filter(|(owner, _)| owner == principal.label()).flat_map(|(_, held)| held);
+        let pending: HashSet<&str> = own
+            .iter()
+            .chain(above)
+            .filter(|(p, existed)| p.as_str() != path && !l.now.get(p.as_str()).copied().unwrap_or(**existed))
+            .map(|(p, _)| p.as_str())
+            .collect();
+        pending.len() as u64
     }
 
-    /// Count the calling frame's pending creations in the frames below until the guard is dropped.
-    fn hold_pending(
-        self: &Arc<Self>,
-        ctx: &ExecCtx,
-        principal: &Principal,
-        d: Option<&ObjData>,
-    ) -> Option<HeldPending> {
+    /// Whether the last store write at `path` was a delete, so a write there creates the object again.
+    fn recreates(&self, path: &str) -> bool {
+        self.pending.lock_safe().now.get(path) == Some(&false)
+    }
+
+    /// Count the frame's pending creations in what it calls or fires until the guard is dropped.
+    fn hold_pending(&self, ctx: &ExecCtx, principal: &Principal, d: Option<&ObjData>) -> Option<HeldPending> {
         ctx.store.object_cap()?;
-        let paths = d.map(ObjData::pending_created).filter(|p| !p.is_empty())?;
+        let paths = d.map(ObjData::left_set).filter(|p| !p.is_empty())?;
         self.pending.lock_safe().above.push((principal.label().to_string(), paths));
-        Some(HeldPending(self.clone()))
-    }
-
-    /// `path` was written at the call: a frame that was to create it takes no slot for it.
-    fn creation_stored(&self, ctx: &ExecCtx, path: &str) {
-        if ctx.store.object_cap().is_some() {
-            self.pending.lock_safe().stored.insert(path.to_string());
-        }
-    }
-
-    /// `path` was deleted at the call: a calling frame's commit creates it again.
-    fn creation_deleted(&self, ctx: &ExecCtx, path: &str) {
-        if ctx.store.object_cap().is_some() {
-            self.pending.lock_safe().stored.remove(path);
-        }
-    }
-
-    /// Record what a composed frame left at the paths it created or deleted, for the frames above it. Read back
-    /// because a commit can drop a write and still return Ok, and one that fails may have deleted first. A root
-    /// frame has nobody above, so it reads nothing.
-    fn settle_creations(&self, ctx: &ExecCtx, d: &ObjData) {
-        if ctx.store.object_cap().is_none() || self.lock_safe().len() < 2 {
-            return;
-        }
-        let mut paths = d.pending_created();
-        paths.extend(d.closed_paths.iter().cloned());
-        for path in paths {
-            let Ok(row) = ctx.store.get_attrs(&path) else { continue };
-            let mut l = self.pending.lock_safe();
-            if row.is_empty() {
-                l.stored.remove(&path);
-            } else {
-                l.stored.insert(path);
-            }
-        }
+        Some(HeldPending(self.pending.clone()))
     }
 
     /// `through(o) - credit(o)`, and whether the tree already accounts `path`'s committed blob (staged

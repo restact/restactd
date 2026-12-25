@@ -1048,6 +1048,7 @@ impl ExecCtx {
             &mut |_| Ok(()),
             entered,
         )?;
+        mark_object(object_path, false);
         // The onDelete bus event was already recorded inside the lock (restact#983). The lock is
         // released BEFORE firing the onDelete hook (a hook that writes via `object.set` re-acquires
         // the lock; a non-reentrant std mutex). Then fire it under registrant authority
@@ -3022,6 +3023,7 @@ impl ExecCtx {
         // deployed (the common case, incl. host-initiated seeding). The triggering
         // subject rides in the payload for information only.
         if row.is_some() {
+            mark_object(object_path, true);
             fire_write_hook(self, object_path, was_created, principal);
         }
         Ok((was_created, row))
@@ -3392,6 +3394,7 @@ impl ExecCtx {
             );
         }
         written?;
+        mark_object(path, true);
         // After the lock and pin are released, as for a JSON write (ADR-0157): a hook may re-enter
         // the object's lock.
         fire_write_hook(self, path, created, principal);
