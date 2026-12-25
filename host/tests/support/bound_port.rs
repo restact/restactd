@@ -204,6 +204,8 @@ pub fn spawn_reader(mut stream: impl Read + Send + 'static) -> (Arc<Mutex<Vec<u8
 
 pub struct BoundHost {
     child: KillOnDrop,
+    /// Held so the directory lives as long as the host; `Drop` reaps the child before any field is dropped.
+    data: tempfile::TempDir,
     /// The literal `RESTACT_BIND` value this host was started with —
     /// carried for assertion messages, not parsed.
     pub bind_literal: String,
@@ -268,6 +270,7 @@ impl BoundHost {
         let port = boot_line.rsplit(':').next().and_then(|tail| tail.parse::<u16>().ok());
         Self {
             child,
+            data,
             bind_literal: bind_literal.to_string(),
             boot_line,
             port,
@@ -276,6 +279,11 @@ impl BoundHost {
             stdout_reader: Some(stdout_reader),
             stderr_reader: Some(stderr_reader),
         }
+    }
+
+    /// The host's own data directory, unused when `extra_env` set `RESTACT_DATA_DIR`.
+    pub fn data_dir(&self) -> &std::path::Path {
+        self.data.path()
     }
 
     pub fn stdout_text(&self) -> String {

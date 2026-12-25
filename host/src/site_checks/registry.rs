@@ -50,13 +50,15 @@ pub(crate) struct Covering<'a> {
 }
 
 impl<'a> Covering<'a> {
-    /// What judges a result of `kind`, in order. A predicate judges a function's answer alone.
+    /// What judges a result of `kind`, in order. `skip` names the way this result leaves, and leaves out the checks
+    /// that skip it; a function's answer has none. A predicate judges that answer alone.
     pub(super) fn hooks<'s>(
         &'s self,
         kind: SiteKind,
+        skip: Option<Skip>,
     ) -> impl Iterator<Item = (usize, &'a Registration, Stage<'a>)> + 's {
         self.rules.iter().filter_map(move |&(i, rule)| match &rule.hook {
-            Registered::Check(hook) if kind != SiteKind::Error || !hook.skips.contains(&Skip::Errors) => {
+            Registered::Check(hook) if skip.is_none_or(|s| !hook.skips.contains(&s)) => {
                 Some((i, rule, Stage::Check(&hook.check)))
             }
             Registered::Prepare(_) if kind == SiteKind::Function => Some((i, rule, Stage::Predicate)),
@@ -202,7 +204,7 @@ fn index(list: &[Registration]) -> Result<Node, String> {
         let get = verb == "get";
         let at = node.routes.entry(verb).or_default();
         if matches!(rule.hook, Registered::Prepare(_)) {
-            // It would have to refuse plain object reads, which no hook judges yet.
+            // It would have to refuse plain object reads, which the data plane cannot do yet.
             if get {
                 return Err(refusal(i, rule, "a preparation cannot cover :get yet"));
             }
@@ -287,12 +289,11 @@ fn segments(path: &str) -> Result<Vec<String>, &'static str> {
 fn unskipped(rule: &Registration, served: Served) -> String {
     let Registered::Check(hook) = &rule.hook else { return String::new() };
     let subtree = rule.scope.subtree;
-    // A `:get` rule covers every plain read of the objects and their values in a listing.
+    // A `:get` rule also covers the values of its objects in a listing.
     let reads = subtree || rule.scope.at.ends_with(":get");
     [
         (Skip::Actions, "actions", true),
         (Skip::Responses, "responses", served.http_verbs),
-        (Skip::Objects, "objects", reads),
         (Skip::Listings, "listings", reads),
         (Skip::Events, "events", subtree && served.events),
     ]

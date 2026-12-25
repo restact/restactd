@@ -8,8 +8,10 @@
 
 use axum::{
     body::Body,
+    extract::{path::ErrorKind, rejection::PathRejection, FromRequestParts, Path},
     http::{
         header::{ALLOW, CONTENT_TYPE, ETAG},
+        request::Parts,
         HeaderValue, StatusCode, Uri,
     },
     response::Response,
@@ -30,6 +32,33 @@ pub(crate) fn not_found_response(req_path: &str) -> Response {
 /// Axum-handler form of [`not_found_response`], mountable as a fallback.
 pub(crate) async fn not_found(uri: Uri) -> Response {
     not_found_response(uri.path())
+}
+
+/// The `400` for a path the extractor cannot read, in place of its plain-text rejection. `what` names the part.
+pub(crate) fn unreadable_path_problem(what: &str, rejection: &PathRejection) -> Response {
+    let why = match rejection {
+        PathRejection::FailedToDeserializePathParams(e)
+            if matches!(e.kind(), ErrorKind::InvalidUtf8InPathParam { .. }) =>
+        {
+            "is not valid UTF-8"
+        }
+        _ => "could not be read",
+    };
+    problem(StatusCode::BAD_REQUEST, "invalid-input", format!("{what} {why}"), "")
+}
+
+/// The `{id}` of an item route. A bare `Path<String>` would answer an unreadable one in plain text.
+pub(crate) struct ItemId(pub(crate) String);
+
+impl<S: Send + Sync> FromRequestParts<S> for ItemId {
+    type Rejection = Response;
+
+    async fn from_request_parts(parts: &mut Parts, state: &S) -> Result<Self, Response> {
+        match Path::<String>::from_request_parts(parts, state).await {
+            Ok(Path(id)) => Ok(ItemId(id)),
+            Err(rejection) => Err(unreadable_path_problem("the id in the path", &rejection)),
+        }
+    }
 }
 
 pub(crate) fn options_response(methods: &[&str]) -> Response {
@@ -619,7 +648,12 @@ pub(crate) fn validation_internal_problem(verb: &str, detail: &str) -> Response 
 }
 
 pub(crate) fn json_response(status: StatusCode, value: serde_json::Value) -> Response {
-    let mut resp = Response::new(Body::from(serde_json::to_vec(&value).unwrap_or_default()));
+    json_bytes_response(status, serde_json::to_vec(&value).unwrap_or_default())
+}
+
+/// [`json_response`] for a body already serialized.
+pub(crate) fn json_bytes_response(status: StatusCode, body: Vec<u8>) -> Response {
+    let mut resp = Response::new(Body::from(body));
     *resp.status_mut() = status;
     resp.headers_mut().insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
     resp

@@ -3,8 +3,8 @@
 //! globals in both modes.
 //!
 //! Cells the runner alone decides are `examples/js-runner`'s `http_mode_tests`. These run a real
-//! verb over HTTP on each storage backend with the handler switch on. The process-isolation leg
-//! belongs to the black-box suite, which owns the worker binary.
+//! verb over HTTP on each storage backend with the handler switch on. Their process-isolation leg
+//! belongs to the black-box suite. The store-site cells at the end run plain actions, isolation included.
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use std::sync::Arc;
@@ -876,5 +876,209 @@ async fn a_repeat_of_a_running_keyed_http_verb_is_request_in_flight() {
         assert_eq!(repeat.status, StatusCode::CONFLICT, "[{}] {}", b.name, repeat.text);
         assert!(repeat.text.contains(r#""restact_code":"request-in-flight""#), "[{}] {}", b.name, repeat.text);
         assert_eq!(repeat.header("retry-after"), Some("1"), "[{}] {}", b.name, repeat.text);
+    }
+}
+
+/// (name, setup, site). N is the size: small in the control, past the script heap in the refused run.
+const STORE_SITES: [(&str, &str, &str); 4] = [
+    ("fill", "", "Array.prototype.fill.call({ length: N }, 'v')"),
+    ("concat", "var a = new Array(N).fill(1);", "a.concat(a, a)"),
+    ("splice", "var a = new Array(N).fill(1);", "a.splice(0, N)"),
+    ("JSON.parse", "var t = '[' + '0,0,0,'.repeat(N) + '0]'; t.charCodeAt(0);", "JSON.parse(t)"),
+];
+
+/// Reads kept one after another, with no call and no loop between them.
+const READS: usize = 4000;
+
+/// A verb that writes and logs just before `site`, then makes the host call `next`. Its writes go to a second object, `LEDGER`:
+/// without atomic invocation `obj.setAt` commits at the call, so such a write shows even when the verb fails later.
+fn store_site_src((_, setup, site, next): &Site, n: usize) -> String {
+    format!(
+        "const N = {n}; function invoke(i) {{ {setup} obj.setAt('LEDGER', 'before', '1'); log('at-the-site'); \
+         try {{ {site}; {next}; }} catch (e) {{ obj.setAt('LEDGER', 'caught', '1'); }} \
+         finally {{ obj.setAt('LEDGER', 'closed', '1'); }} return 'ok'; }}"
+    )
+}
+
+/// (name, setup, site, the host call after it).
+type Site = (&'static str, String, String, String);
+
+struct SiteHost {
+    name: String,
+    st: Arc<AppState>,
+    atomic: bool,
+    /// Whether the test sees the verb's log lines; an isolation worker writes its own.
+    logs_seen: bool,
+    /// Keeps the store's directory alive.
+    _keep: Box<dyn std::any::Any>,
+}
+
+/// The hosts the store-site cells run on: every storage backend in-process, and process isolation over the filesystem store.
+fn store_site_hosts(js: &str, atomic: bool) -> Vec<SiteHost> {
+    let mut hosts = Vec::new();
+    for b in backends() {
+        hosts.push(SiteHost {
+            name: format!("{} atomic={atomic}", b.name),
+            st: open_at(b.store.clone(), js, atomic),
+            atomic,
+            logs_seen: true,
+            _keep: Box::new(b),
+        });
+    }
+    let host = crate::tests::delegation_stamp_tests::host_binary().expect("restactd binary");
+    let dir = tempfile::tempdir().expect("tempdir");
+    let store: Arc<dyn Store> =
+        Arc::new(crate::store::FsStore::open(crate::store::fs_store_root(dir.path())).expect("FsStore"));
+    let mut inner = crate::wasm_exec::WasmtimeExecutor::new(store.clone()).expect("executor");
+    inner.set_atomic_invocation(atomic);
+    let data = Some(dir.path().to_str().expect("utf8").to_string());
+    let mut pe = crate::process_exec::ProcessExecutor::new(inner, data).expect("process executor");
+    pe.set_confinement(None);
+    pe.with_test_compile_child();
+    pe.set_exe(host);
+    let secret = Some(crate::tests::grants_tests::SECRET.to_vec());
+    let st = crate::tests::http_tests::mk_state(Arc::new(pe), secret, Default::default());
+    crate::bootstrap::bootstrap_js_runner(&st, js);
+    let mut st = Arc::try_unwrap(st).unwrap_or_else(|_| panic!("state already shared"));
+    st.store = store;
+    hosts.push(SiteHost {
+        name: format!("isolation atomic={atomic}"),
+        st: Arc::new(st),
+        atomic,
+        logs_seen: false,
+        _keep: Box::new(dir),
+    });
+    hosts
+}
+
+#[derive(Debug, PartialEq)]
+enum Fate {
+    Completed,
+    RefusedBefore,
+    /// Refused after the last statement before the site.
+    RefusedAtSite,
+}
+
+/// Runs the verb once and checks what every run must show: a completed one did all its host calls and saw no marker, and a
+/// refused one answers 507 `memory-limit` with no effect of `next`, no catch clause, no finally clause and, when atomic, no write.
+async fn run_site(h: &SiteHost, layer: &crate::telemetry::test_capture::CaptureLayer, site: &Site, n: usize) -> Fate {
+    let (at, tok) = (format!("[{}] {}, N = {n}", h.name, site.0), token("alice"));
+    let ledger = uniq("t1884l").replace('-', "");
+    let src = store_site_src(site, n).replace("LEDGER", &ledger);
+    let route = deploy(&h.st, &tok, "action", "&fuel=100000000000", &src, "t1884").await;
+    let logged = |what: &str| layer.events().iter().filter(|e| e.fields.values().any(|v| v.contains(what))).count();
+    let (at_site, reached) = (logged("at-the-site"), logged("reached-the-log"));
+    let o = post(&h.st, &tok, &route, &[]).await;
+    let (at_site, reached) = (logged("at-the-site") > at_site, logged("reached-the-log") > reached);
+    let mut stored = String::new();
+    for path in [ledger.as_str(), route.split(':').next().unwrap()] {
+        let r = get(&h.st, &tok, path, &[]).await;
+        match r.status {
+            StatusCode::OK => stored.push_str(&r.text),
+            s => assert_eq!(s, StatusCode::NOT_FOUND, "{at}: {path}: {}", r.text),
+        }
+    }
+    if o.status == StatusCode::OK {
+        assert!(stored.contains("before") && stored.contains("closed"), "{at}: {stored}");
+        assert!(!stored.contains("caught") && !stored.contains("unknown"), "{at}: {stored}");
+        let logs = site.3.starts_with("log(");
+        assert!(if logs { reached || !h.logs_seen } else { stored.contains("after") }, "{at}: no host call: {stored}");
+        return Fate::Completed;
+    }
+    assert_eq!(o.status, StatusCode::INSUFFICIENT_STORAGE, "{at}: {}", o.text);
+    assert!(o.text.contains("memory-limit"), "{at}: {}", o.text);
+    for k in ["after", "caught", "closed", "unknown"] {
+        assert!(!stored.contains(k), "{at}: {k} was stored after the refusal: {stored}");
+    }
+    assert!(!reached, "{at}: the log call was reached after the refusal");
+    assert!(!h.atomic || stored.is_empty(), "{at}: an atomic invocation committed: {stored}");
+    assert!(h.atomic || !at_site || stored.contains("before"), "{at}: the write before the site was lost: {stored}");
+    // Only an atomic run under isolation shows neither the write nor the log line; its caller reuses a size known from the others.
+    let blind = h.atomic && !h.logs_seen;
+    if at_site || stored.contains("before") || blind {
+        Fate::RefusedAtSite
+    } else {
+        Fate::RefusedBefore
+    }
+}
+
+fn capture_guest_log() -> (crate::telemetry::test_capture::CaptureLayer, tracing::subscriber::DefaultGuard) {
+    use tracing_subscriber::layer::SubscriberExt;
+    crate::telemetry::test_capture::keep_callsite_registry_in_many_mode();
+    let layer = crate::telemetry::test_capture::CaptureLayer::new();
+    let guard = tracing::subscriber::set_default(tracing_subscriber::registry().with(layer.clone()));
+    tracing::callsite::rebuild_interest_cache();
+    (layer, guard)
+}
+
+/// A refused allocation in a builtin that stores many values ends the call: 507, and nothing after it has an effect.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_refused_allocation_in_a_store_site_is_507_and_commits_nothing() {
+    let Some(js) = runner() else { return };
+    let (layer, _g) = capture_guest_log();
+    for h in [false, true].into_iter().flat_map(|atomic| store_site_hosts(&js, atomic)) {
+        for (name, setup, site) in STORE_SITES {
+            let next = "obj.setAt('LEDGER', 'after', typeof r)".to_string();
+            let site = (name, setup.to_string(), format!("var r = {site}"), next);
+            assert_eq!(run_site(&h, &layer, &site, 8).await, Fate::Completed, "[{}] {name}", h.name);
+            assert_eq!(run_site(&h, &layer, &site, 1_000_000).await, Fate::RefusedAtSite, "[{}] {name}", h.name);
+        }
+    }
+}
+
+/// Bisects the filler to a size refused at the site with 32 KiB more room as well: the site's own values are what did not
+/// fit, not the host call after them.
+async fn filler_refused_at_site(
+    h: &SiteHost,
+    layer: &crate::telemetry::test_capture::CaptureLayer,
+    site: &Site,
+) -> usize {
+    let (mut lo, mut hi) = (8usize, 1usize << 26);
+    while hi - lo > 1024 {
+        let n = lo + (hi - lo) / 2;
+        match run_site(h, layer, site, n).await {
+            Fate::Completed => lo = n,
+            Fate::RefusedBefore => hi = n,
+            Fate::RefusedAtSite => match run_site(h, layer, site, n - ROOM).await {
+                Fate::RefusedAtSite => return n,
+                _ => lo = n,
+            },
+        }
+    }
+    panic!("[{}] {}: no filler was refused at the site ({lo}..{hi})", h.name, site.0);
+}
+
+const ROOM: usize = 32 * 1024;
+
+/// Sites whose own values are small meet the refusal only in a nearly full heap. A read of a BigInt typed array does not check
+/// for it (ADR-0179 D9), so its `next` tries to hand the value to the host: no write, log line or handler has an effect.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_refused_small_allocation_is_507_and_no_later_host_call_has_an_effect() {
+    let Some(js) = runner() else { return };
+    let (layer, _g) = capture_guest_log();
+    let reads: String = (0..READS).map(|i| format!("k[{i}]=b[0];")).collect();
+    let kind = format!("typeof k[{}]", READS - 1);
+    let big = format!("var b = new BigUint64Array([2n ** 63n]), k = new Array({READS}).fill(0), f = 'x'.repeat(N);");
+    let set =
+        "var s = ['0x' + 'f'.repeat(240000)], a = new BigInt64Array(1); s[0].charCodeAt(0); var f = 'x'.repeat(N);";
+    let sites: [Site; 4] = [
+        ("typed-array set", set.into(), "a.set(s)".into(), "obj.setAt('LEDGER', 'after', '1')".into()),
+        ("BigInt read, obj.setAt", big.clone(), reads.clone(), format!("obj.setAt('LEDGER', 'after', {kind})")),
+        ("BigInt read, obj.set", big.clone(), reads.clone(), format!("obj.set('after', {kind})")),
+        ("BigInt read, log", big, reads, format!("log('reached-the-log ' + {kind})")),
+    ];
+    let mut fillers = Vec::new();
+    for h in [false, true].into_iter().flat_map(|atomic| store_site_hosts(&js, atomic)) {
+        for (i, site) in sites.iter().enumerate() {
+            let at = format!("[{}] {}", h.name, site.0);
+            assert_eq!(run_site(&h, &layer, site, 8).await, Fate::Completed, "{at}");
+            if fillers.len() == i {
+                fillers.push(filler_refused_at_site(&h, &layer, site).await);
+            }
+            for n in [fillers[i], fillers[i] - ROOM] {
+                assert_eq!(run_site(&h, &layer, site, n).await, Fate::RefusedAtSite, "{at}, filler {n}");
+            }
+            eprintln!("{at}: refused at the site with filler {}", fillers[i]);
+        }
     }
 }

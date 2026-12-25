@@ -378,7 +378,8 @@ impl HostBuilder {
     /// `Hook::skip` does not name, and under `RESTACT_ISOLATION=process`.
     ///
     /// The hook runs on the call's own thread and may block, but its time counts against the call's limit and nothing
-    /// interrupts it. Do not call this server from a hook.
+    /// interrupts it. Do not call this server from a hook. A stored read gives its checks 2,000 ms in all, within what the
+    /// request has left.
     pub fn register_site_check(
         mut self,
         scope: site_checks::Scope,

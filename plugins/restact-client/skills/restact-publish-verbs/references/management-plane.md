@@ -8,6 +8,9 @@ curl -is -X OPTIONS "$BASE/act/docs:summarize"        # 204 + Allow: GET, HEAD, 
 curl -is -X OPTIONS "$BASE/act/docs:summarize/code"   # the Allow set for a property
 ```
 
+No property takes a query parameter: any is `400` `invalid-input`, named in `errors[0].source.parameter`, and
+nothing changes.
+
 ## `…/code` — the verb's code
 
 | Op | Request | Result |
@@ -118,10 +121,13 @@ A name can be declared by another verb too, on a pattern that matches the same o
 The `PUT` is `409` `conflict`, storing nothing, when the other rule's owner owns the higher object on the path both
 patterns share, when neither owner owns one there (the later save loses), when your rule is `shared`, or when both
 verbs sit on the same pattern. The detail lists the names:
-rename them, or ask the other owner. Otherwise it is `204` with `Restact-Warning: property-overlap`, and the more
-specific pattern's rule applies alone. `GET …/history` (needs `write`) lists the overlaps in `propertyOverlaps`
+rename them, or ask the other owner. Otherwise it is `204` with `Restact-Warning: property-overlap`, and both rules
+apply: every read or write list must admit the caller, one `final` is enough, one `instance` rule makes the value the
+object's own, and `default`, `inherit` and `type` come from the more specific rule of that scope. A pattern with more
+segments replaces them instead. `GET …/history` (needs `write`) lists the overlaps in `propertyOverlaps`
 (`name`, `kind`: `same-level`, `instance-over-shared` or `deeper`, and `route` if you may read that verb; at most 256, with
-`propertyOverlapsTruncated: true` when cut).
+`propertyOverlapsTruncated: true` when cut). `restact put` prints the warning as a `warning:` line, and the bridge's
+`set_verb_props` returns it in `warnings`.
 
 ## Idempotent redeploys
 
@@ -129,7 +135,7 @@ specific pattern's rule applies alone. `GET …/history` (needs `write`) lists t
 seed scripts. With `verb-private-default` the re-run keeps the policy you set
 (`exec` overrides `execute` only); add `If-None-Match: *` (feature
 `verb-conditional-requests`) when a re-run must never overwrite an existing verb. To tear down: `DELETE …/code`. Under `strict` object binding,
-deleting the *object* (`DELETE /act/<obj>`) cascades to every verb anchored at it, but is `409` `object-binding` while one runs as its owner or has the invoker grant: delete that verb's code first. `?_cascade=refuse` (feature `delete-refuse-cascade`) refuses it while any verb would go. Send it on the object only: on a `:verb/<property>` route it is `400` and nothing changes.
+deleting the *object* (`DELETE /act/<obj>`) cascades to every verb anchored at it, but is `409` `object-binding` while one runs as its owner or has the invoker grant: delete that verb's code first. `?_cascade=refuse` (feature `delete-refuse-cascade`) refuses it while any verb would go. Send it on the object only: a `:verb/<property>` route refuses it like any parameter.
 
 **Lifecycle hooks.** `PUT …/code`, `POST …/rollback` and a `POST /act/modules` redeploy on a
 lifecycle hook (`onCreate`, `onChange`, `onDelete`) are owner-only for every caller: a non-owner
