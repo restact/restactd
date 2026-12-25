@@ -18,7 +18,6 @@ const MAX_CHECK_TIME_MS: u32 = 30_000;
 /// What this server serves, which decides the kinds a check has to name in `skip`.
 #[derive(Clone, Copy)]
 pub(crate) struct Served {
-    pub(crate) http_verbs: bool,
     pub(crate) events: bool,
     pub(crate) process_isolation: bool,
 }
@@ -333,16 +332,12 @@ fn segments(path: &str) -> Result<Vec<String>, &'static str> {
 /// The kinds `rule` can reach, this server serves and no hook can see yet, that the check does not skip.
 fn unskipped(rule: &Registration, served: Served) -> String {
     let Registered::Check(hook) = &rule.hook else { return String::new() };
-    [
-        (Skip::Actions, "actions", true),
-        (Skip::Responses, "responses", served.http_verbs),
-        (Skip::Events, "events", rule.scope.subtree && served.events),
-    ]
-    .into_iter()
-    .filter(|(kind, _, reached)| *reached && !hook.skips.contains(kind))
-    .map(|(_, name, _)| name)
-    .collect::<Vec<_>>()
-    .join(", ")
+    [(Skip::Actions, "actions", true), (Skip::Events, "events", rule.scope.subtree && served.events)]
+        .into_iter()
+        .filter(|(kind, _, reached)| *reached && !hook.skips.contains(kind))
+        .map(|(_, name, _)| name)
+        .collect::<Vec<_>>()
+        .join(", ")
 }
 
 /// One line naming the entry, whatever it holds.

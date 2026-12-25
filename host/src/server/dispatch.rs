@@ -147,7 +147,7 @@ pub(crate) async fn handle_act(
     headers: HeaderMap,
     deadline: Option<axum::Extension<crate::compile_cache::sched::RequestDeadline>>,
     write_scope: Option<axum::Extension<crate::write_scope::RequestWriteScope>>,
-    body: Bytes,
+    http_util::RequestBody(body): http_util::RequestBody,
 ) -> Response {
     use tracing::Instrument as _;
     // A path the extractor cannot read (not valid UTF-8 once decoded) is the client's mistake: a problem
@@ -279,7 +279,7 @@ async fn verb_alias_or_item(
                          headers: HeaderMap,
                          deadline: Option<axum::Extension<crate::compile_cache::sched::RequestDeadline>>,
                          write_scope: Option<axum::Extension<crate::write_scope::RequestWriteScope>>,
-                         body: Bytes| {
+                         body: http_util::RequestBody| {
         let path = id.map(|Path(id)| Path(format!("{noun}/{id}")));
         handle_act(method, state, path, params, raw_query, uri, headers, deadline, write_scope, body)
     };

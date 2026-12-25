@@ -54,7 +54,7 @@ public. Finding F5 of the #975 review.
   knows and prints the body entry.
   The body entry is allowed here despite the first alternative below: the deploy answer is the author's own
   response. `restact deploy` and the `restact mcp` deploy tool print the header members they know and drop
-  the rest, and they know only `accessor-read-boundary`, so a header-only `accessor-name` would reach neither;
+  the rest, and they do not know `accessor-name`, so a header-only `accessor-name` would reach neither;
   the body entry reaches both (the issue asked for both). `PUT …/policy` stays header-only.
 
 ## Alternatives considered

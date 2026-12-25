@@ -539,6 +539,13 @@ impl EventTransport for PgEventTransport {
         let after_i = after as i64;
         let limit = max_events as i64;
         let r: io::Result<(Vec<Event>, bool, u64)> = self.backend.block(async move {
+            // The reset's TRUNCATE takes the log before the marks, and the read below alone would lock the marks
+            // first, so both are locked in that order before it.
+            let mut tx = pool.begin().await.map_err(to_io)?;
+            sqlx::query("LOCK TABLE event_log, event_prune_marks IN ACCESS SHARE MODE")
+                .execute(&mut *tx)
+                .await
+                .map_err(to_io)?;
             // OFFSET 0 keeps the planner from inlining the onDelete lookup at each use of d.f.
             // One statement, so the newest rows, the count of the topic's rows after the cursor, its
             // prune mark and the marks floor all come from one snapshot. The newest rows first, so the
@@ -562,9 +569,10 @@ impl EventTransport for PgEventTransport {
             .bind(&t)
             .bind(after_i)
             .bind(limit)
-            .fetch_all(&pool)
+            .fetch_all(&mut *tx)
             .await
             .map_err(to_io)?;
+            tx.commit().await.map_err(to_io)?;
             // The topic's last deletion (a retained onDelete row, or the one its prune mark kept) floors the count
             // (ADR-0156): the earlier incarnation's events are not the re-creator's gap.
             let (total, mark, floor, del_floor, head) = rows
@@ -2336,6 +2344,83 @@ mod tests {
             // A hang guard only: `deadlock_timeout` (20ms) turns a deadlock into a reset error or a "claim
             // failed" line above. Generous because CI runs the `pg_` tests in parallel.
             assert!(started.elapsed() < Duration::from_secs(240), "took {:?}\n{}", started.elapsed(), blockers.lock().unwrap());
+        })
+        .await;
+    }
+
+    /// Every statement that reads the log and the marks takes `event_log` first, the order of the reset's TRUNCATE,
+    /// so a reader and a reset cannot each hold the table the other waits for. Each call is stopped at `event_log`
+    /// and must not hold the marks there: on a new pool, and once every connection has prepared the statement,
+    /// under both plan modes, since PostgreSQL takes a cached plan's locks in an order of its own.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn pg_readers_of_the_log_and_the_marks_lock_the_log_first() {
+        type Call = fn(&PgEventTransport);
+        let calls: [(&str, Call); 5] = [
+            ("replay", |t| {
+                let _ = t.replay("pgev/order", 1, 16, 1024);
+            }),
+            ("deleted_after", |t| {
+                let _ = t.deleted_after("pgev/order", 1);
+            }),
+            ("deleted_since", |t| {
+                let _ = t.deleted_since(&["pgev/order".to_string()], 1);
+            }),
+            ("publish_unless_deleted_since", |t| {
+                let _ = t.publish_unless_deleted_since("pgev/order", "onChange", "{}", i64::MAX as u64);
+            }),
+            ("publish", |t| {
+                let _ = t.publish("pgev/order", "onChange", "{}", None);
+            }),
+        ];
+        scratch_nodes(2, |url| async move {
+            let mut locker = conn(&url).await;
+            let mut wrong = Vec::new();
+            for mode in ["force_custom_plan", "force_generic_plan"] {
+                sqlx::query(sqlx::AssertSqlSafe(format!(
+                    "DO $$ BEGIN EXECUTE format('ALTER DATABASE %I SET plan_cache_mode = {mode}', current_database()); END $$"
+                )))
+                .execute(&mut locker)
+                .await
+                .expect("plan mode");
+                let pg = node(&url, big_bounds());
+                for (name, call) in calls {
+                    for prepared in [false, true] {
+                        if prepared {
+                            // More calls than the pool has connections, so each of them holds the statement.
+                            (0..24).for_each(|_| call(&pg.event_transport));
+                        }
+                        sqlx::query("BEGIN").execute(&mut locker).await.expect("begin");
+                        sqlx::query("LOCK TABLE event_log IN ACCESS EXCLUSIVE MODE").execute(&mut locker).await.expect("lock");
+                        let t = pg.event_transport.clone();
+                        let reader = std::thread::spawn(move || call(&t));
+                        let deadline = std::time::Instant::now() + Duration::from_secs(20);
+                        let holds_marks: bool = loop {
+                            let waiting: Option<bool> = sqlx::query_scalar(
+                                "SELECT EXISTS (SELECT 1 FROM pg_locks m WHERE m.pid = w.pid AND m.granted \
+                                                AND m.relation = 'event_prune_marks'::regclass) \
+                                 FROM pg_locks w WHERE NOT w.granted AND w.relation = 'event_log'::regclass LIMIT 1",
+                            )
+                            .fetch_optional(&mut locker)
+                            .await
+                            .expect("locks");
+                            if let Some(holds) = waiting {
+                                break holds;
+                            }
+                            assert!(
+                                std::time::Instant::now() < deadline && !reader.is_finished(),
+                                "{name} ({mode}, prepared: {prepared}) never waited for event_log"
+                            );
+                            tokio::time::sleep(Duration::from_millis(10)).await;
+                        };
+                        sqlx::query("ROLLBACK").execute(&mut locker).await.expect("rollback");
+                        reader.join().expect("the reader");
+                        if holds_marks {
+                            wrong.push(format!("{name} ({mode}, prepared: {prepared})"));
+                        }
+                    }
+                }
+            }
+            assert!(wrong.is_empty(), "these lock event_prune_marks before event_log: {wrong:#?}");
         })
         .await;
     }
