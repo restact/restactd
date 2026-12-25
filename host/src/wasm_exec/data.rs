@@ -987,31 +987,57 @@ impl std::fmt::Display for AnchorWalkError {
     }
 }
 
+/// Keys per page when a delete lists the shared state below its object.
+const SHARED_KEY_PAGE: usize = 256;
+
 impl ExecCtx {
-    /// The key of the shared state stored against definition path `def_path`, unless a native verb there still
-    /// declares some.
-    fn removable_shared_key(&self, def_path: &str) -> Option<String> {
-        (!self.registry.native_shares_at(def_path)).then(|| format!("@shared/{def_path}"))
-    }
-
-    /// The key of the shared state an earlier definition left at `object_path` itself, so a later one there does not
-    /// start from it. Only a coupled mode removes it, since its delete leaves no uploaded definition at a literal path.
-    /// A path with a wildcard segment is a pattern's, whose definition anchors elsewhere.
-    pub(crate) fn leftover_shared_key(&self, mode: CascadeMode, object_path: &str) -> Option<String> {
+    /// The `@shared` keys a delete of `object_path` clears (ADR-0030): those listed at the path and at the patterns
+    /// anchored there, and those of the definitions `checked` names, which an index may miss; never a native's. The
+    /// caller holds the one lock they share (ADR-0209). Empty where the mode leaves verbs.
+    pub(crate) fn cleared_shared_keys(
+        &self,
+        mode: CascadeMode,
+        object_path: &str,
+        checked: &DeleteChecked,
+    ) -> std::result::Result<Vec<String>, InvokeError> {
+        // A path with a wildcard segment is a pattern's, whose definitions anchor elsewhere.
         if !mode.cascades() || crate::registry::has_wild_segment(object_path) {
-            return None;
+            return Ok(Vec::new());
         }
-        self.removable_shared_key(object_path)
-    }
-
-    /// The keys of the shared state that goes with the verbs at `routes`.
-    fn route_shared_keys<'r>(&self, routes: impl Iterator<Item = &'r str>) -> Vec<String> {
-        let mut keys: Vec<String> = routes
-            .filter_map(|r| self.removable_shared_key(split_route(&crate::registry::canonical_route(r)).0))
+        let lock = crate::registry::shared_lock_key(object_path);
+        // The prefix below also lists a literal segment such as `{a}b`, which anchors elsewhere.
+        let clears = |key: &str| {
+            key.strip_prefix("@shared/").is_some_and(|def| {
+                crate::registry::shared_lock_key(def) == lock && !self.registry.native_shares_at(def)
+            })
+        };
+        let mut keys: BTreeSet<String> = checked
+            .routes
+            .iter()
+            .map(|r| format!("@shared/{}", split_route(&crate::registry::canonical_route(r)).0))
+            .chain([format!("@shared/{object_path}")])
+            .filter(|k| clears(k))
             .collect();
-        keys.sort_unstable();
-        keys.dedup();
-        keys
+        let prefix = format!("@shared/{object_path}/{{");
+        let deadline = lazy_deadline();
+        let fault = |e: std::io::Error| match e.kind() {
+            std::io::ErrorKind::TimedOut => InvokeError::Timeout,
+            _ => store_fault(object_path, "read", &e),
+        };
+        // A running isolation worker may have stored a key this process's cached index lacks.
+        self.store.note_foreign_write();
+        let mut q = crate::store::Query { prefix, limit: SHARED_KEY_PAGE, deadline, ..Default::default() };
+        loop {
+            if deadline.is_some_and(|d| std::time::Instant::now() >= d) {
+                return Err(InvokeError::Timeout);
+            }
+            let (page, next) = self.store.page_keys(&q).map_err(fault)?;
+            keys.extend(page.into_iter().map(|k| k.path).filter(|k| clears(k)));
+            if next.is_none() {
+                return Ok(keys.into_iter().collect());
+            }
+            q.cursor = next;
+        }
     }
 
     /// A delete as both the data plane's `DELETE` and a verb's `delete`/`delete-at` run it: the addressability
@@ -1317,16 +1343,17 @@ impl ExecCtx {
         // (SEC-4); not-found is distinct from forbidden so the HTTP layer maps 404 vs 403.
         // A shared-member write locks its anchor's one shared key, so the object and that key cover every value the
         // delete removes, in one call and from the path alone (ADR-0209: no lock is taken while holding one). The
-        // definitions are listed under the locks, after the caller's authority. A mode that leaves verbs alone removes
-        // no shared state, so it takes the object's lock only.
+        // definitions and the state are listed under the locks, after the caller's authority. A mode that leaves verbs
+        // alone removes no shared state, so it takes the object's lock only.
         let shared_lock = mode.cascades().then(|| crate::registry::shared_lock_key(object_path));
         let keys: Vec<&str> = std::iter::once(object_path).chain(shared_lock.as_deref()).collect();
         self.coordinator.with_locks(&keys, &mut || {
             entered.set(true);
             let checked =
                 self.delete_checks_locked(object_path, principal, mode, pre, pre_check, &Default::default())?;
-            let mut shared = self.route_shared_keys(checked.routes.iter().map(String::as_str));
-            // With no object, only the verbs and their shared state go: nothing is published or purged for it.
+            // Listed before anything is published or removed, so a failed listing changes nothing.
+            let mut shared = self.cleared_shared_keys(mode, object_path, &checked)?;
+            // With no object, only the verbs and the shared state go: nothing is published or purged for it.
             if !checked.holds_object() {
                 if !shared.is_empty() {
                     self.store.put_delete_batch(&[], &shared).map_err(|e| store_fault(object_path, "write", &e))?;
@@ -1334,7 +1361,6 @@ impl ExecCtx {
                 return self.delete_cascade_locked(mode, &checked);
             }
             self.delete_prepare_locked(object_path, principal, &checked, pre_step)?;
-            shared.extend(self.leftover_shared_key(mode, object_path));
             // ADR-0100 D4: `restact.store.op` (`op="delete"`) around the
             // actual store delete (which fires in every mode).
             let op_span = crate::telemetry::facade::store_op_span(self.store.backend_tag(), "delete");
@@ -6796,7 +6822,7 @@ impl CascadeMode {
     }
 
     /// Whether the anchored-definition set is read at all.
-    fn cascades(self) -> bool {
+    pub(super) fn cascades(self) -> bool {
         self != CascadeMode::None
     }
 }

@@ -242,10 +242,10 @@ read and write via the `object` interface.
 
 Under strict object binding (`service.objectBinding`), `DELETE` also removes every verb anchored at the object: those bound to it and the `{id}` patterns beneath it. For each of them it needs what `DELETE /act/<verb>/code` needs, that is `manage` on the verb, ownership of the object and write access to it. Otherwise the whole delete is refused `403`, or `404` for a caller who may not read the object, and the refusal names a verb only if the caller's discovery shows it. While the delete would remove a verb that runs as its owner (`runs_as=owner`) or has the invoker grant, it is refused `409` `object-binding` and removes nothing. `restact_blocking_verbs` lists those verbs, sorted, at most 16; an array of 16 may be incomplete. Delete each with `DELETE /act/<verb>/code`, then the object. Other verbs, lifecycle hooks and verify-gated verbs included, go with the object. No parameter or switch lets the `DELETE` remove an elevated verb.
 
-The object and its verbs' `shared` values are removed first, in one step, and then its verbs. If the store fails on the way the answer is `503`: either no object or verb
+The object and the `shared` values at its path and at the `{id}` patterns beneath it are removed first, in one step, and then its verbs. Those values go also where the verb that stored them is already removed; a native verb keeps its own. If the store fails on the way the answer is `503`: either no object or verb
 was removed, or the object is gone and any verb not yet removed is still deployed. Repeat the `DELETE` to remove those.
 When it is a verb that could not be removed, the `onDelete` hook still runs, once. At a path that holds no object the
-`DELETE` removes the verbs still bound there and needs only `manage` on each; without it on every one of them the
+`DELETE` removes the verbs still bound there, clears the same values, and needs only `manage` on each; without it on every one of them the
 answer is `404`. The `409` above applies there too: create the object again, delete each listed verb, then delete the
 object.
 
