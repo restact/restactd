@@ -604,7 +604,9 @@ async fn cell(w: &World, chan: Chan, broken: &[Rule], wrong: Wrong, catch: bool,
         _ => broken[0],
     };
     let want = expected(first, chan, &absent, &w.root);
-    let shape = match (chan.guest(), catch || (wrong.foreign && chan.guest())) {
+    // A declared-`acl` refusal ends the call, so a verb that catches it still answers the problem body.
+    let goes_on = first != Rule::WriteCheck && (catch || (wrong.foreign && chan.guest()));
+    let shape = match (chan.guest(), goes_on) {
         (_, false) => Shape::Problem,
         (false, true) => Shape::Handled,
         (true, true) => Shape::Line,
