@@ -23,11 +23,11 @@
   },
   "dependencies": {
     "@astrojs/markdown-remark": "^7.4.0",
-    "@astrojs/starlight": "0.43.3",
+    "@astrojs/starlight": "0.43.4",
     "@fontsource-variable/jetbrains-mono": "^5.3.1",
     "@fontsource-variable/public-sans": "^5.3.1",
     "@fontsource-variable/space-grotesk": "^5.3.1",
-    "astro": "7.5.2",
+    "astro": "7.5.3",
     "hast-util-from-html": "2.1.0",
     "hast-util-to-html": "9.0.7",
     "playwright": "1.66.1",
