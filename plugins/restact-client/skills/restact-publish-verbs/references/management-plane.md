@@ -118,8 +118,10 @@ A name can be declared by another verb too, on a pattern that matches the same o
 The `PUT` is `409` `conflict`, storing nothing, when the other rule's owner owns the higher object on the path both
 patterns share, when neither owner owns one there (the later save loses), when your rule is `shared`, or when both
 verbs sit on the same pattern. The detail lists the names:
-rename them, or ask the other owner. Otherwise it is `204` with `Restact-Warning: property-overlap`, and the more
-specific pattern's rule applies alone. `GET …/history` (needs `write`) lists the overlaps in `propertyOverlaps`
+rename them, or ask the other owner. Otherwise it is `204` with `Restact-Warning: property-overlap`, and both rules
+apply: every read or write list must admit the caller, one `final` is enough, one `instance` rule makes the value the
+object's own, and `default`, `inherit` and `type` come from the more specific rule of that scope. A pattern with more
+segments replaces them instead. `GET …/history` (needs `write`) lists the overlaps in `propertyOverlaps`
 (`name`, `kind`: `same-level`, `instance-over-shared` or `deeper`, and `route` if you may read that verb; at most 256, with
 `propertyOverlapsTruncated: true` when cut).
 

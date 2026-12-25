@@ -134,8 +134,9 @@ A commit makes cargo rebuild the restactd package, because `build.rs` embeds the
   route is refused unless the native opted in (`Shadow::Allow`; `Registry::native_conflict`, checked in `handle_act` before any store read).
   `pin_seal` holds the server's `seal` at the mount's exact depth: it outranks every trie entry there, survives a registry clear, and leaves a shadowed upload stored but dormant.
   `Node::best` resolves a verb: a literal child before a wildcard at each segment, the leftmost-literal rule, and at one path `slots` = `[uploaded, native]` with the native first, so a record stored at a native's exact key is dormant until the native is not registered.
-  `resolve_property` walks the ancestry to find a property's declaration + owner + def-path (for the
-  data plane and `object.get-at`); it ranks with `most_specific` (`(rank, is_native)`), and verb resolution does not use it.
+  `resolve_property` / `effective_properties` return a `PropertyRule` (`registry/property_rule.rs`): every declaration at
+  the nearest level that declares the name, combined (ADR-0220). Its lists are private, so a caller asks the rule
+  (`admits_read`, `admits_write`, `is_final`) and never one declaration; verb resolution does not use it.
 - **`store.rs`** — `Store` trait (a `DeploymentRecord` carries `component`, set by the host at every code write and never a deploy parameter: an isolation worker indexes such a record without reading its blob and checks the code at invoke, #1816): `MemStore` (ephemeral) and durable `FsStore` (content-addressed,
   reference-counted and pinned `blobs/` — ADR-0151 —, `deployments.json`, per-object attribute `state/`, and an `objects.log` path index
   backing `list_objects`/`GET /act` since the `state/<sha256(path)>.json` filenames don't preserve the
