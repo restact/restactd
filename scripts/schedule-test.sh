@@ -78,7 +78,8 @@ pg_fresh_db() {
   [ "$base" != "$PG_ADMIN_URL" ] && q="?${PG_ADMIN_URL#*\?}"
   [ -n "$PG_DB" ] && pg_sql "DROP DATABASE IF EXISTS $PG_DB WITH (FORCE)" >/dev/null
   PG_N=$((PG_N+1)); PG_DB="sched$$_$PG_N"
-  pg_sql "CREATE DATABASE $PG_DB" >/dev/null || return 1
+  # A database this run did not create is not its own to drop at exit.
+  local out; out="$(pg_sql "CREATE DATABASE $PG_DB")" || { echo "CREATE DATABASE $PG_DB: $out"; PG_DB=; return 1; }
   PG_URL="${base%/*}/$PG_DB$q"
 }
 
