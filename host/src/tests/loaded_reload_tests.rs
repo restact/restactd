@@ -30,6 +30,7 @@ use crate::compile_child::{ChildConfig, CompileMode};
 use crate::store::{sha256_hex, MemStore, Store};
 use crate::tests::compile_deploy_tests::{call, deploy_at, read_lines, until, wat_unique, Reply};
 use crate::tests::compile_lazy_tests::stub_exe;
+use crate::tests::fault_store_tests::FaultStore;
 use crate::tests::grants_tests::{token, uniq, SECRET};
 use crate::tests::tree_deadline_tests::chain_component;
 use crate::tests::wasi_wall_tests::wait_opts;
@@ -754,9 +755,13 @@ struct Shared {
 }
 
 async fn shared_fixture(seed_base: usize, count: usize) -> Shared {
+    shared_fixture_over(Arc::new(MemStore::new()), seed_base, count).await
+}
+
+/// [`shared_fixture`] over a store the cell watches or breaks.
+async fn shared_fixture_over(store: Arc<dyn Store>, seed_base: usize, count: usize) -> Shared {
     let b: Vec<Vec<u8>> = (0..=count).map(|i| wat_unique(seed_base + i)).collect();
     let r: Vec<String> = (0..=count).map(|i| route(&format!("w{i}"))).collect();
-    let store: Arc<dyn Store> = Arc::new(MemStore::new());
     let all: Vec<(&str, &[u8], Option<&str>)> =
         r.iter().zip(&b).map(|(r, b)| (r.as_str(), b.as_slice(), None)).collect();
     seed(&store, None, &all);
@@ -810,6 +815,95 @@ async fn w9_two_keys_missing_the_same_evicted_sha_share_one_compile() {
         probe::load_stats(&h.exec).reload_compiles,
         loads.reload_compiles + 1,
         "the stats count one reload compile"
+    );
+}
+
+/// Five callers of four keys wait on one evicted verb while the slot is held. Returns their replies once it is free,
+/// with the component reads the store saw while they waited and in all.
+async fn five_waiters(h: &Cold, fs: &FaultStore, route: &str) -> (Vec<Reply>, usize, usize) {
+    let before = fs.blob_reads();
+    let slot = h.sched.acquire("sub:holder", None).await.expect("the one slot");
+    let calls: Vec<_> = ["alice", "alice", "bob", "carol", "vera"].map(|who| h.start_call(who, route, LONG)).into();
+    until("four keys queue for the reload", Duration::from_secs(10), || h.sched.queued_keys().len() == 4).await;
+    // The second call of alice shares her queue place, so only time shows it waiting.
+    nap(500).await;
+    let waiting = fs.blob_reads() - before;
+    drop(slot);
+    let mut replies = Vec::new();
+    for c in calls {
+        replies.push(reply_of(c, "a waiter").await);
+    }
+    (replies, waiting, fs.blob_reads() - before)
+}
+
+/// The waiter that runs the compile reads the component, once it has the slot; the others read nothing.
+async fn w10_waiters_on_one_reload_share_one_read_of_the_component() {
+    let fs = FaultStore::new(Arc::new(MemStore::new()));
+    let Shared { h, r, n0, .. } = shared_fixture_over(fs.clone(), 1001, 1).await;
+    let (replies, waiting, reads) = five_waiters(&h, &fs, &r[0]).await;
+    for x in &replies {
+        assert!(ok(x), "{} {}", x.status, x.text);
+    }
+    assert_eq!(waiting, 0, "no waiter reads the component before its turn");
+    assert_eq!(reads, 1, "one read for the five waiters");
+    assert_eq!(h.spawned(), n0 + 1, "and one compile");
+}
+
+/// A failed read is every waiter's answer, the one a lone caller gets, and is forgotten once given.
+async fn w10_a_failed_shared_read_fails_every_waiter_and_is_not_kept() {
+    type Arm = fn(&FaultStore, &str);
+    let faults: [(&str, Arm); 3] = [
+        ("unreadable", |fs, sha| fs.fail_get_blob(sha)),
+        ("corrupt", |fs, sha| fs.corrupt_get_blob(sha)),
+        ("missing", |fs, sha| fs.hide_blob(sha)),
+    ];
+    for (i, (what, arm)) in faults.into_iter().enumerate() {
+        let fs = FaultStore::new(Arc::new(MemStore::new()));
+        let Shared { h, r, b, n0 } = shared_fixture_over(fs.clone(), 1011 + 10 * i, 1).await;
+        arm(&fs, &sha256_hex(&b[0]));
+        let lone = h.call_as("alice", &r[0], LONG).await;
+        assert!(lone.status.is_server_error(), "[{what}] {} {}", lone.status, lone.text);
+        let (replies, waiting, reads) = five_waiters(&h, &fs, &r[0]).await;
+        for x in &replies {
+            assert_eq!((x.status, &x.text), (lone.status, &lone.text), "[{what}] the answer a lone caller gets");
+        }
+        assert_eq!((waiting, reads), (0, 1), "[{what}] one failed read for the five waiters");
+        assert_eq!(h.spawned(), n0, "[{what}] nothing was compiled");
+        fs.heal();
+        let healed = h.call_as("bob", &r[0], LONG).await;
+        assert!(ok(&healed), "[{what}] the next call reads again: {} {}", healed.status, healed.text);
+        assert_eq!(h.spawned(), n0 + 1, "[{what}]");
+    }
+}
+
+/// A verified open of the disk entry is a reload's whole cost: the stored component is not read.
+async fn w10_a_reload_from_disk_reads_no_component() {
+    let (a1, a2) = (wat_unique(1041), wat_unique(1042));
+    let (ra1, ra2) = (route("a1"), route("a2"));
+    let home = tempfile::tempdir().unwrap();
+    let cfg = cache_cfg(home.path());
+    let fs = FaultStore::new(Arc::new(MemStore::new()));
+    let store: Arc<dyn Store> = fs.clone();
+    seed(&store, Some(&cfg), &[(&ra1, &a1, None), (&ra2, &a2, None)]);
+    let h = cold(store, Some(cfg), bound_for_one(&a1), None);
+    for r in [&ra1, &ra2] {
+        let reply = h.call_as("alice", r, LONG).await;
+        assert!(ok(&reply), "setup: first use of {r}: {} {}", reply.status, reply.text);
+    }
+    assert!(probe::is_ghost(&h.exec, &sha256_hex(&a1)), "setup: the first verb was evicted");
+    let before = fs.blob_reads();
+    let reply = h.call_as("alice", &ra1, LONG).await;
+    assert!(ok(&reply), "{} {}", reply.status, reply.text);
+    assert_eq!(fs.blob_reads() - before, 0, "the entry answered without the stored component");
+    assert_eq!(h.spawned(), 0, "and nothing was compiled");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn w10_a_reload_reads_its_component_once_cases() {
+    crate::tests::test_support::run_async_cases!(
+        w10_waiters_on_one_reload_share_one_read_of_the_component,
+        w10_a_failed_shared_read_fails_every_waiter_and_is_not_kept,
+        w10_a_reload_from_disk_reads_no_component,
     );
 }
 

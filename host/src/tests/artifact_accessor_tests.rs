@@ -11,6 +11,7 @@
 #![allow(clippy::disallowed_methods)] // test code compiles fixtures directly (ADR-0119 D1 pins production code)
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
+use std::io;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Barrier, Mutex};
@@ -116,14 +117,16 @@ fn soon() -> Option<Instant> {
     Some(Instant::now() + Duration::from_secs(60))
 }
 
+type Blob = Arc<dyn Fn(&str) -> io::Result<Option<Vec<u8>>> + Send + Sync>;
+
 /// Serves `bytes` for any sha and counts the reads.
-fn blob_of(bytes: &[u8]) -> (impl Fn(&str) -> Option<Vec<u8>> + Send + Sync, Arc<AtomicUsize>) {
+fn blob_of(bytes: &[u8]) -> (impl Fn(&str) -> io::Result<Option<Vec<u8>>> + Send + Sync, Arc<AtomicUsize>) {
     let n = Arc::new(AtomicUsize::new(0));
     let (b, c) = (bytes.to_vec(), n.clone());
     (
         move |_: &str| {
             c.fetch_add(1, Ordering::SeqCst);
-            Some(b.clone())
+            Ok(Some(b.clone()))
         },
         n,
     )
@@ -200,7 +203,7 @@ fn a_missing_blob_is_missing_not_failed_and_compiles_nothing() {
     let r = rig(1);
     let bytes = wat_unique(3);
     let s = r.server();
-    let a = s.answer(&hex_of(&bytes), AskClass::First, "alice", soon(), &|_| None);
+    let a = s.answer(&hex_of(&bytes), AskClass::First, "alice", soon(), &|_| Ok(None));
     assert!(matches!(a, Answer::Missing), "{a:?}");
     assert_eq!(r.spawned(), 0);
     assert!(!r.entry_path(&bytes).exists());
@@ -531,7 +534,7 @@ fn ask<'s, 'e>(
     sha: &'e str,
     who: &'static str,
     secs: u64,
-    blob: &'e (dyn Fn(&str) -> Option<Vec<u8>> + Sync),
+    blob: &'e (dyn Fn(&str) -> io::Result<Option<Vec<u8>>> + Sync),
 ) -> std::thread::ScopedJoinHandle<'s, (Answer, Duration)> {
     t.spawn(move || {
         let start = Instant::now();
@@ -868,7 +871,7 @@ fn an_entry_that_keeps_vanishing_answers_busy_not_forever() {
                 let b = bytes.clone();
                 move |_: &str| {
                     loads2.fetch_add(1, Ordering::SeqCst);
-                    Some(b.clone())
+                    Ok(Some(b.clone()))
                 }
             };
             let _ = tx.send(s.answer(&sha, AskClass::First, "alice", None, &blob));
@@ -895,7 +898,7 @@ fn a_reload_herd_shares_one_compile_and_none_is_busy() {
     let s = Arc::new(r.server());
     let blob = {
         let b = bytes.clone();
-        Arc::new(move |_: &str| Some(b.clone()))
+        Arc::new(move |_: &str| Ok(Some(b.clone())))
     };
     let handles: Vec<_> = (0..6)
         .map(|i| {
@@ -924,6 +927,96 @@ fn a_reload_herd_shares_one_compile_and_none_is_busy() {
     assert_eq!(r.opens(s.boot_key(), &bytes, &entries[0]), Ok(()));
 }
 
+/// Five reload askers of three principals wait on one sha while the slot is held. Their answers once it is free, with
+/// the component reads made while they waited.
+fn five_reload_askers(
+    r: &Rig,
+    s: &Arc<ArtifactServer>,
+    sha: &str,
+    blob: &Blob,
+    reads: &AtomicUsize,
+) -> (Vec<Answer>, usize) {
+    let rt = tokio::runtime::Builder::new_current_thread().enable_time().build().unwrap();
+    let lease = rt.block_on(r.sched.acquire_lazy(None)).expect("the free slot");
+    let asks: Vec<_> = ["p", "p", "q", "q", "r"]
+        .into_iter()
+        .map(|who| {
+            let (s, sha, blob) = (s.clone(), sha.to_string(), blob.clone());
+            std::thread::spawn(move || s.answer(&sha, AskClass::Reload, who, soon(), &*blob))
+        })
+        .collect();
+    let end = Instant::now() + Duration::from_secs(10);
+    while r.sched.queued_keys().len() < 3 {
+        assert!(Instant::now() < end, "the reloads never queued: {:?}", r.sched.queued_keys());
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    // The second ask of a principal shares its queue place, so only time shows it waiting.
+    std::thread::sleep(Duration::from_millis(500));
+    let waiting = reads.load(Ordering::SeqCst);
+    drop(lease);
+    (asks.into_iter().map(|a| a.join().unwrap()).collect(), waiting)
+}
+
+fn reload_askers_share_one_read_of_the_component() {
+    let r = rig(1);
+    let bytes = wat_unique(43);
+    let s = Arc::new(r.server());
+    let (blob, reads) = blob_of(&bytes);
+    let (answers, waiting) = five_reload_askers(&r, &s, &hex_of(&bytes), &(Arc::new(blob) as Blob), &reads);
+    for a in answers {
+        assert_eq!(r.opens(s.boot_key(), &bytes, &entry(a)), Ok(()));
+    }
+    assert_eq!(waiting, 0, "no asker reads the component before its turn");
+    assert_eq!(reads.load(Ordering::SeqCst), 1, "one read for the five askers");
+    assert_eq!(r.spawned(), 1, "and one compile");
+}
+
+/// A component that cannot be read is every asker's answer after one read, and the next ask reads again.
+fn reload_askers_share_a_failed_read_that_is_not_kept() {
+    let sha_other = hex_of(&wat_unique(45));
+    type Read = Box<dyn Fn() -> io::Result<Option<Vec<u8>>> + Send + Sync>;
+    let too_big = move || {
+        let class = crate::store::BlobClass::Component;
+        Err(crate::store::blob_oversize_error(&sha_other, class, class.ceiling() + 1))
+    };
+    let faults: [(&str, Read); 4] = [
+        ("gone", Box::new(|| Ok(None))),
+        ("other bytes", Box::new(|| Ok(Some(wat_unique(44))))),
+        ("unreadable", Box::new(|| Err(io::Error::other("injected")))),
+        ("over the cap", Box::new(too_big)),
+    ];
+    for (i, (what, read)) in faults.into_iter().enumerate() {
+        let r = rig(1);
+        let bytes = wat_unique(46 + i);
+        let sha = hex_of(&bytes);
+        let s = Arc::new(r.server());
+        let reads = Arc::new(AtomicUsize::new(0));
+        let blob: Blob = {
+            let n = reads.clone();
+            Arc::new(move |_: &str| {
+                n.fetch_add(1, Ordering::SeqCst);
+                read()
+            })
+        };
+        let (answers, waiting) = five_reload_askers(&r, &s, &sha, &blob, &reads);
+        for a in &answers {
+            match a {
+                Answer::Failed(f) if what == "over the cap" => {
+                    assert_eq!((f.class, f.charge), (Class::Refused, false), "[{what}]");
+                    assert_eq!(f.detail, "the stored component is larger than this host accepts", "[{what}]");
+                }
+                Answer::Missing if what != "over the cap" => {}
+                other => panic!("[{what}] {other:?}"),
+            }
+        }
+        assert_eq!((waiting, reads.load(Ordering::SeqCst)), (0, 1), "[{what}] one failed read for the five askers");
+        assert_eq!(r.spawned(), 0, "[{what}] nothing was compiled");
+        let (healed, _) = blob_of(&bytes);
+        let e = entry(s.answer(&sha, AskClass::Reload, "p", soon(), &healed));
+        assert_eq!(r.opens(s.boot_key(), &bytes, &e), Ok(()), "[{what}] the next ask reads the component again");
+    }
+}
+
 fn two_reload_askers_share_one_compile_through_the_ring() {
     let r = rig(1);
     let bytes = wat_unique(41);
@@ -933,7 +1026,7 @@ fn two_reload_askers_share_one_compile_through_the_ring() {
     let s = Arc::new(r.server());
     let blob = {
         let b = bytes.clone();
-        Arc::new(move |_: &str| Some(b.clone()))
+        Arc::new(move |_: &str| Ok(Some(b.clone())))
     };
     let ask = |who: &'static str| {
         let (s, sha, blob) = (s.clone(), sha.clone(), blob.clone());
@@ -1004,5 +1097,7 @@ fn artifact_accessor_herd_and_vanishing_entry() {
         an_entry_that_keeps_vanishing_answers_busy_not_forever,
         a_reload_herd_shares_one_compile_and_none_is_busy,
         two_reload_askers_share_one_compile_through_the_ring,
+        reload_askers_share_one_read_of_the_component,
+        reload_askers_share_a_failed_read_that_is_not_kept,
     );
 }
