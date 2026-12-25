@@ -1169,7 +1169,8 @@ impl ExecCtx {
     }
 
     /// Every definition the cascade removes must be one the caller may remove directly, which is `manage`
-    /// (ADR-0060 D3). The refusal names a verb only when the caller's discovery would list it.
+    /// (ADR-0060 D3). The refusal names a verb only when the caller's discovery would list it, and never one
+    /// under a reserved name (ADR-0087).
     fn cascade_verb_authority(
         &self,
         object_path: &str,
@@ -1192,7 +1193,14 @@ impl ExecCtx {
         unmanaged.sort_by(|a, b| a.route.cmp(&b.route));
         let advertised = self.advertised.lock_safe().clone();
         let named = unmanaged.iter().find(|r| {
-            crate::discovery::listed_to(&r.requires, &r.policy(), advertised.as_deref(), principal, &readers_resolver)
+            !self.registry.is_reserved(crate::wasm_exec::split_route(&r.route).1)
+                && crate::discovery::listed_to(
+                    &r.requires,
+                    &r.policy(),
+                    advertised.as_deref(),
+                    principal,
+                    &readers_resolver,
+                )
         });
         let verb = match named {
             Some(r) => format!("a verb ('{}')", r.route),
