@@ -76,7 +76,7 @@ pub struct DeployArgs {
     /// The verb's route, ROUTE:NAME (for example docs:summarize or items/{id}:get)
     #[arg(long, value_name = "ROUTE:NAME")]
     pub verb: String,
-    /// function (safe, cacheable) or action; the server's default applies when absent
+    /// function (safe, cacheable) or action; required, except with --update
     #[arg(long, value_enum)]
     pub kind: Option<KindArg>,
     /// Verbs this one composes (repeat, or comma-separated)
@@ -446,6 +446,11 @@ pub async fn deploy(cx: &Ctx<'_>, a: &DeployArgs) -> Result<(), CliError> {
     if a.update && has_options {
         return Err(CliError::usage(
             "--update replaces only the code (PUT .../code); the other deploy options cannot be sent with it",
+        ));
+    }
+    if !a.update && a.kind.is_none() {
+        return Err(CliError::usage(
+            "--kind is required: function or action (not with --update, which keeps the kind)",
         ));
     }
     // Read and parse before any network call; sent compact.
@@ -1338,14 +1343,11 @@ fn cleared_flags(verb: &Value, defaults: Option<&Value>, a: &DeployArgs) -> Vec<
     };
     let (fuel, mem, wall) =
         (limit("maxComputeUnits", false), limit("maxMemoryBytes", false), limit("maxDurationSeconds", true));
-    // The host's default kind is action, so a stored function is lost without `--kind function`.
-    let kind = verb.get("kind").and_then(Value::as_str) == Some("function");
     // Grants are not listed: a redeploy that omits a grant flag keeps the stored grant.
     // A webhook verify gate keeps the whole stored http declaration across a redeploy that gives no
     // --http; one that does replaces it and keeps only the gate.
     let gated = !a.http && http.is_some_and(|h| h.get("verify").is_some());
-    let checks: [(bool, bool, &'static str); 16] = [
-        (kind, a.kind.is_some(), "--kind"),
+    let checks: [(bool, bool, &'static str); 15] = [
         (non_empty("callGraph"), !a.calls.is_empty(), "--calls"),
         (non_empty("requiresFeatures"), a.requires.is_some(), "--requires"),
         (non_empty("produces") && !default_produces, a.produces.is_some(), "--produces"),

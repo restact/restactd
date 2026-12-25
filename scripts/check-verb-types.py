@@ -329,30 +329,45 @@ def js_installed(src):
 
 
 def py_arms(src):
-    """(fn_arms, method_arms, plain_arms, problems) from the `dispatch` match, like the runner's own pin."""
-    d = re.search(r"\bfn\s+dispatch\s*\(", src)
+    """(names, problems) of the `dispatch` match, or None without one. A name is as in sdk/bindings.json:
+    `log` for an arm guarded by `bare`, `obj.get` for one guarded by `on(OBJ_INSTANCE)`."""
+    f = re.search(r"\bfn\s+dispatch\s*\((.*?)^\}", src, flags=re.M | re.S)
+    body = f.group(1) if f else ""
+    d = re.search(r"^( *)(?:\S.*)?\bmatch\s+function_name\s*\{\n(.*?)^\1\}", body, flags=re.M | re.S)
     if not d:
         return None
-    body = src[d.end():]
-    end = re.search(r"^\}", body, flags=re.M)
-    body = body[:end.start()] if end else body
-    fn_arms, method_arms, plain, problems = set(), set(), set(), []
-    for line in body.splitlines():
+    # one level inside the match is an arm; a deeper line is an arm's body
+    arm = d.group(1) + "    "
+    names, problems = set(), []
+    count = len(re.findall(r"\bmatch\s+function_name\b", body))
+    if count > 1:
+        problems.append(f"dispatch matches function_name {count} times; the gate reads one match")
+    for name in sorted(set(re.findall(rf"^{arm}([a-z]\w*)\b[^\n]*=>", d.group(2), flags=re.M))):
+        if re.search(rf"\bmatch\s+{name}\b", d.group(2)):
+            problems.append(f"dispatch matches {name}, the function name, inside an arm; give each name its own arm")
+    for line in d.group(2).splitlines():
         l = line.strip()
-        if not (l.startswith('"') or l.startswith("|")):
+        if not line.startswith((arm + '"', arm + "|")):
+            if re.match(r"[\"|].*\bif\s+(?:bare\b|on\()", l):
+                problems.append(f"dispatch arm is not at the arm indent: {l}")
             continue
         if "=>" not in l:
             problems.append(f"dispatch arm pattern is split across lines, keep it on one line: {l}")
             continue
-        pat = l.split("=>", 1)[0]
-        names = set(re.findall(r"\"(\w+)\"", pat))
-        if re.search(r"\bif\s+method_call\b", pat):
-            method_arms |= names
-        elif re.search(r"\bif\s+!\s*method_call\b", pat):
-            fn_arms |= names
+        pat, _, guard = l.split("=>", 1)[0].strip().partition(" if ")
+        fns = re.findall(r"\"([^\"]*)\"", pat)
+        problems += [f"dispatch arm {n} is not a plain name" for n in fns if not re.fullmatch(r"\w+", n)]
+        on = re.fullmatch(r"on\((\w+)_INSTANCE\)", guard)
+        if guard == "bare":
+            names.update(fns)
+        elif on:
+            names.update(f"{on.group(1).lower()}.{n}" for n in fns)
+        elif not guard:
+            problems.append(f"dispatch arm for {', '.join(fns)} has no receiver guard, so it answers a bare call "
+                            "and a method call on any object")
         else:
-            plain |= names
-    return fn_arms, method_arms, plain, problems
+            problems.append(f"dispatch arm for {', '.join(fns)} has a guard the gate cannot read: {guard}")
+    return names, problems
 
 
 def py_installed(src):
@@ -675,7 +690,7 @@ def run(root):
     fail = fails.append
     try:
         table = json.loads(read(os.path.join(root, "sdk", "bindings.json")))
-        if table.get("version") != 1 or isinstance(table.get("version"), bool):
+        if type(table.get("version")) is not int or table["version"] != 1:
             raise ValueError(f"sdk/bindings.json version is {table.get('version')!r}, this gate reads version 1")
         funcs = table["functions"]
         extras = table.get("extras", {})
@@ -804,24 +819,19 @@ def run(root):
         if r is None:
             print("check-verb-types: cannot run: examples/py-runner/src/lib.rs: EXTERNALS or dispatch not found", file=sys.stderr)
             return 2
-        ext, (fn_arms, method_arms, plain, arm_probs), spaces = r
+        ext, (arms, arm_probs), spaces = r
         for pr in arm_probs:
             fail(f"py-runner: {pr}")
         funcs_py = {n for n in want["py"] if "." not in n}
-        meth_py = {n.split(".")[1] for n in want["py"] if "." in n}
         spaces_py = {n.split(".")[0] for n in want["py"] if "." in n}
         for n in sorted(funcs_py - ext):
             fail(f"py-runner EXTERNALS lacks {n}")
         for n in sorted(ext - funcs_py):
             fail(f"py-runner EXTERNALS has {n}, which sdk/bindings.json does not list")
-        for n in sorted(meth_py - method_arms - plain):
-            fail(f"py-runner dispatch has no method arm for {n}")
-        for n in sorted((method_arms | plain) - meth_py - funcs_py):
-            fail(f"py-runner dispatch has an arm {n}, which sdk/bindings.json does not list")
-        for n in sorted(fn_arms - funcs_py):
-            fail(f"py-runner dispatch has a function arm {n}, which sdk/bindings.json does not list")
-        for n in sorted(funcs_py - fn_arms - plain):
-            fail(f"py-runner dispatch has no function arm for {n}")
+        for n in sorted(set(want["py"]) - arms):
+            fail(f"py-runner dispatch has no arm for {n}")
+        for n in sorted(arms - set(want["py"])):
+            fail(f"py-runner dispatch has an arm for {n}, which sdk/bindings.json does not list")
         for n in sorted(spaces_py - spaces):
             fail(f"py-runner does not bind the {n} global")
         for n in sorted(spaces - spaces_py):
