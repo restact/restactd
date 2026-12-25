@@ -64,7 +64,7 @@ fn run(work: &Work, url: &str, args: &[&str]) -> Output {
 
 fn deploy(work: &Work, url: &str, extra: &[&str]) -> Output {
     let src = work.file("v.js", b"function invoke(i) { return 1; }");
-    let mut args = vec!["deploy", "--verb", "demo:get"];
+    let mut args = vec!["deploy", "--verb", "demo:get", "--kind", "action"];
     args.extend_from_slice(extra);
     args.push(&src);
     run(work, url, &args)

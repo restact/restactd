@@ -1370,7 +1370,7 @@ m5_run_suite() {
 
   # 12. deploy_verb with an invalid verb NAME -> tool error carrying the host's OWN 400.
   # Empirical finding (curled directly against the reference host before this assert was
-  # pinned): POST /act/modules?verb=demo:Bad-Name rejects a non-camelCase verb name at DEPLOY
+  # pinned): POST /act/modules?verb=demo:Bad-Name&kind=action rejects a non-camelCase verb name at DEPLOY
   # time with 400, restact_code "invalid-input" (detail: "verb name 'Bad-Name' is not a valid
   # identifier (camelCase: [a-z][a-zA-Z0-9]*)") — a distinct problem/status from the
   # broken-source 422 above, so this is its own assert rather than folded into #11.

@@ -128,46 +128,67 @@ async fn write_rules_char_deploy_refusals() {
     let long_desc = "d".repeat(1025);
 
     let cases: Vec<(Row, String)> = vec![
-        (row("route without a verb part (root scope)", 403, "forbidden", "root scope"), "verb=nocolon".into()),
-        (row("route with an empty segment", 400, "invalid-input", ""), "verb=a//b:v".into()),
-        (row("route with a dot segment", 400, "invalid-input", ""), "verb=a/./b:v".into()),
-        (row("route over RESTACT_MAX_ROUTE_BYTES", 400, "invalid-input", "64"), format!("verb={long_route}")),
-        (row("object part over 1024 bytes", 400, "invalid-input", "1024"), format!("verb={long_object}")),
+        (
+            row("route without a verb part (root scope)", 403, "forbidden", "root scope"),
+            "verb=nocolon&kind=action".into(),
+        ),
+        (row("route with an empty segment", 400, "invalid-input", ""), "verb=a//b:v&kind=action".into()),
+        (row("route with a dot segment", 400, "invalid-input", ""), "verb=a/./b:v&kind=action".into()),
+        (
+            row("route over RESTACT_MAX_ROUTE_BYTES", 400, "invalid-input", "64"),
+            format!("verb={long_route}&kind=action"),
+        ),
+        (row("object part over 1024 bytes", 400, "invalid-input", "1024"), format!("verb={long_object}&kind=action")),
         (
             row("calls over 256 entries", 400, "invalid-input", "calls exceeds 256 entries"),
-            format!("verb=ok:v&calls={}", calls_param(&many_calls)),
+            format!("verb=ok:v&kind=action&calls={}", calls_param(&many_calls)),
         ),
         (
             row("calls entry over the cap", 400, "invalid-input", "calls entry exceeds 64 bytes"),
-            format!("verb=ok:v&calls={}", long_entry),
+            format!("verb=ok:v&kind=action&calls={}", long_entry),
         ),
         (
             row("produces invalid header value", 400, "invalid-input", "not a valid media type"),
-            "verb=ok:v&produces=text%2Fplain%3Bx%3D%01".into(),
+            "verb=ok:v&kind=action&produces=text%2Fplain%3Bx%3D%01".into(),
         ),
         (
             row("produces a list", 400, "invalid-input", "exactly one"),
-            format!("verb=ok:v&produces={}", enc("text/html,image/svg+xml")),
+            format!("verb=ok:v&kind=action&produces={}", enc("text/html,image/svg+xml")),
         ),
         (
             row("produces non-ASCII", 400, "invalid-input", "exactly one"),
-            format!("verb=ok:v&produces={}", enc("text/é")),
+            format!("verb=ok:v&kind=action&produces={}", enc("text/é")),
         ),
         (
             row("produces over 256 bytes", 400, "invalid-input", "produces exceeds 256 bytes"),
-            format!("verb=ok:v&produces={}", enc(&long_produces)),
+            format!("verb=ok:v&kind=action&produces={}", enc(&long_produces)),
         ),
-        (row("mem_mb overflow", 400, "invalid-input", "overflow"), "verb=ok:v&mem_mb=20000000000000000".into()),
-        (row("description over its bound", 400, "invalid-input", "1024"), format!("verb=ok:v&description={long_desc}")),
+        (
+            row("mem_mb overflow", 400, "invalid-input", "overflow"),
+            "verb=ok:v&kind=action&mem_mb=20000000000000000".into(),
+        ),
+        (
+            row("description over its bound", 400, "invalid-input", "1024"),
+            format!("verb=ok:v&kind=action&description={long_desc}"),
+        ),
         (
             row("compose grant not allow/deny", 400, "invalid-input", "compose must be"),
-            "verb=ok:v&compose=maybe".into(),
+            "verb=ok:v&kind=action&compose=maybe".into(),
         ),
-        (row("object grant not allow/deny", 400, "invalid-input", "object must be"), "verb=ok:v&object=yes".into()),
-        (row("event grant not allow/deny", 400, "invalid-input", "event must be"), "verb=ok:v&event=1".into()),
-        (row("llm grant not allow/deny", 400, "invalid-input", "llm must be"), "verb=ok:v&llm=on".into()),
-        (row("exec neither public nor owner", 400, "invalid-input", "exec must be"), "verb=ok:v&exec=everyone".into()),
-        (row("unknown parameter", 400, "invalid-input", "bogus"), "verb=ok:v&bogus=1".into()),
+        (
+            row("object grant not allow/deny", 400, "invalid-input", "object must be"),
+            "verb=ok:v&kind=action&object=yes".into(),
+        ),
+        (
+            row("event grant not allow/deny", 400, "invalid-input", "event must be"),
+            "verb=ok:v&kind=action&event=1".into(),
+        ),
+        (row("llm grant not allow/deny", 400, "invalid-input", "llm must be"), "verb=ok:v&kind=action&llm=on".into()),
+        (
+            row("exec neither public nor owner", 400, "invalid-input", "exec must be"),
+            "verb=ok:v&kind=action&exec=everyone".into(),
+        ),
+        (row("unknown parameter", 400, "invalid-input", "bogus"), "verb=ok:v&kind=action&bogus=1".into()),
     ];
     let mut misses = Vec::new();
     for b in backends() {
@@ -179,7 +200,7 @@ async fn write_rules_char_deploy_refusals() {
             let got = upload(target, q, WASM, component()).await;
             check(b.name, r, &got, &mut misses);
         }
-        let (s, body) = upload(&st, "verb=ok:v", WASM, component()).await;
+        let (s, body) = upload(&st, "verb=ok:v&kind=action", WASM, component()).await;
         assert_eq!(
             s,
             StatusCode::CREATED,
@@ -194,8 +215,13 @@ async fn write_rules_char_deploy_refusals() {
 async fn write_rules_char_deploy_clamps_the_limits() {
     for b in backends() {
         let st = state(b.store.clone(), Cfg::INHERIT, None);
-        let (s, body) =
-            upload(&st, "verb=clamp:v&fuel=999999999999999&mem_mb=999999&wall_ms=999999999", WASM, component()).await;
+        let (s, body) = upload(
+            &st,
+            "verb=clamp:v&kind=action&fuel=999999999999999&mem_mb=999999&wall_ms=999999999",
+            WASM,
+            component(),
+        )
+        .await;
         assert_eq!(s, StatusCode::CREATED, "[{}] {body}", b.name);
         let info = st.exec.verb_info("clamp:v").expect("deployed");
         assert_eq!(info.limits.fuel, 100_000_000_000, "[{}] fuel clamped", b.name);
@@ -215,7 +241,7 @@ async fn write_rules_char_deploy_size_caps() {
     let r = runner();
     for b in backends() {
         let st = state(b.store.clone(), Cfg::INHERIT, r.as_ref().and_then(|p| p.to_str()));
-        let (s, body) = upload(&st, "verb=big:v", WASM, vec![0u8; 10 * 1024 * 1024 + 1]).await;
+        let (s, body) = upload(&st, "verb=big:v&kind=action", WASM, vec![0u8; 10 * 1024 * 1024 + 1]).await;
         assert_eq!(
             (s, code_of(&body).as_str()),
             (StatusCode::PAYLOAD_TOO_LARGE, "payload-too-large"),
@@ -233,7 +259,8 @@ async fn write_rules_char_deploy_size_caps() {
             continue;
         }
         let script = "x".repeat(256 * 1024 + 1);
-        let (s, body) = upload(&st, "verb=bigjs:v&lang=text/javascript", "text/javascript", script.into_bytes()).await;
+        let (s, body) =
+            upload(&st, "verb=bigjs:v&kind=action&lang=text/javascript", "text/javascript", script.into_bytes()).await;
         assert_eq!(
             (s, code_of(&body).as_str()),
             (StatusCode::UNPROCESSABLE_ENTITY, "invalid-source"),
@@ -243,14 +270,19 @@ async fn write_rules_char_deploy_size_caps() {
         assert!(body.contains("limit for text/javascript is 262144"), "[{}] {body}", b.name);
         assert!(st.exec.verb_info("bigjs:v").is_none(), "[{}] nothing registered", b.name);
         let at = format!("function invoke(i){{ return 1; }} //{}", "x".repeat(256 * 1024 - 100));
-        let (s, body) =
-            upload(&st, "verb=okjs:v&lang=text/javascript&wall_ms=30000", "text/javascript", at.into_bytes()).await;
+        let (s, body) = upload(
+            &st,
+            "verb=okjs:v&kind=action&lang=text/javascript&wall_ms=30000",
+            "text/javascript",
+            at.into_bytes(),
+        )
+        .await;
         assert_eq!(s, StatusCode::CREATED, "[{}] control just under the cap: {body}", b.name);
     }
 }
 
 /// A kind that is neither `function` nor `action` is refused: nothing is stored at a new route, and a verb
-/// already there keeps its record. An omitted kind is an action.
+/// already there keeps its record.
 async fn write_rules_char_unknown_kind_is_refused() {
     for b in backends() {
         let st = state(b.store.clone(), Cfg::INHERIT, None);
@@ -274,7 +306,7 @@ async fn write_rules_char_unknown_kind_is_refused() {
         assert_eq!(s, StatusCode::BAD_REQUEST, "[{}] a redeploy: {body}", b.name);
         assert_eq!(stored(&format!("{held}:v")), before, "[{}] the refused redeploy changed the record", b.name);
 
-        let (s, body) = upload(&st, &format!("verb={plain}:v"), WASM, component()).await;
+        let (s, body) = upload(&st, &format!("verb={plain}:v&kind=action"), WASM, component()).await;
         assert_eq!(s, StatusCode::CREATED, "[{}] {body}", b.name);
         assert_eq!(st.exec.verb_info(&format!("{plain}:v")).expect("deployed").kind.as_str(), "action", "[{}]", b.name);
     }
@@ -284,7 +316,7 @@ async fn write_rules_char_unknown_kind_is_refused() {
 async fn write_rules_char_deploy_accepted_values_are_recorded() {
     for b in backends() {
         let st = state(b.store.clone(), Cfg::INHERIT, None);
-        let (s, body) = upload(&st, "verb=rec:v&produces=text/html&calls=a%2F%2Fx:p,/b/:q&description=hello&compose=deny&object=deny&event=deny", WASM, component()).await;
+        let (s, body) = upload(&st, "verb=rec:v&kind=action&produces=text/html&calls=a%2F%2Fx:p,/b/:q&description=hello&compose=deny&object=deny&event=deny", WASM, component()).await;
         assert_eq!(s, StatusCode::CREATED, "[{}] {body}", b.name);
         let info = st.exec.verb_info("rec:v").expect("deployed");
         assert_eq!(info.produces.as_deref(), Some("text/html"), "[{}]", b.name);
@@ -535,30 +567,40 @@ async fn write_rules_char_deploy_exact_and_precedence() {
     let long_produces = enc(&format!("text/{}", "p".repeat(260)));
     let big = vec![0u8; 10 * 1024 * 1024 + 1];
     let cases: Vec<DeployCase> = vec![
-        ("empty segment", "verb=a//b:v".into(), component(), (400, "invalid-input", canonical.into(), ":v")),
-        ("'@' segment", "verb=a/@b:v".into(), component(), (400, "invalid-input", canonical.into(), ":v")),
-        ("'..' segment", "verb=a/../b:v".into(), component(), (400, "invalid-input", canonical.into(), ":v")),
+        (
+            "empty segment",
+            "verb=a//b:v&kind=action".into(),
+            component(),
+            (400, "invalid-input", canonical.into(), ":v"),
+        ),
+        ("'@' segment", "verb=a/@b:v&kind=action".into(), component(), (400, "invalid-input", canonical.into(), ":v")),
+        (
+            "'..' segment",
+            "verb=a/../b:v&kind=action".into(),
+            component(),
+            (400, "invalid-input", canonical.into(), ":v"),
+        ),
         (
             "canonical before the route bound",
-            format!("verb=a//{long_route}"),
+            format!("verb=a//{long_route}&kind=action"),
             component(),
             (400, "invalid-input", canonical.into(), ":v"),
         ),
         (
             "route bound",
-            format!("verb={long_route}"),
+            format!("verb={long_route}&kind=action"),
             component(),
             (400, "invalid-input", "route exceeds 64 bytes (got 72)".into(), ":v"),
         ),
         (
             "route bound before calls",
-            format!("verb={long_route}&calls=https://h/x:y"),
+            format!("verb={long_route}&kind=action&calls=https://h/x:y"),
             component(),
             (400, "invalid-input", "route exceeds 64 bytes (got 72)".into(), ":v"),
         ),
         (
             "a URI-scheme calls entry",
-            "verb=ok:v&calls=https://h/x:y".into(),
+            "verb=ok:v&kind=action&calls=https://h/x:y".into(),
             component(),
             (
                 400,
@@ -569,7 +611,7 @@ async fn write_rules_char_deploy_exact_and_precedence() {
         ),
         (
             "the URI scheme before the entry count",
-            format!("verb=ok:v&calls={many},https://h/x:y"),
+            format!("verb=ok:v&kind=action&calls={many},https://h/x:y"),
             component(),
             (
                 400,
@@ -580,73 +622,77 @@ async fn write_rules_char_deploy_exact_and_precedence() {
         ),
         (
             "an entry over the bound before the count",
-            format!("verb=ok:v&calls={many},{long_entry}"),
+            format!("verb=ok:v&kind=action&calls={many},{long_entry}"),
             component(),
             (400, "invalid-input", "calls entry exceeds 64 bytes (got 72)".into(), ":v"),
         ),
         (
             "the entry count",
-            format!("verb=ok:v&calls={many}"),
+            format!("verb=ok:v&kind=action&calls={many}"),
             component(),
             (400, "invalid-input", "calls exceeds 256 entries (got 257)".into(), ":v"),
         ),
         (
             "calls before produces",
-            format!("verb=ok:v&calls={many}&produces={long_produces}"),
+            format!("verb=ok:v&kind=action&calls={many}&produces={long_produces}"),
             component(),
             (400, "invalid-input", "calls exceeds 256 entries (got 257)".into(), ":v"),
         ),
         (
             "produces length before the module cap",
-            format!("verb=ok:v&produces={long_produces}"),
+            format!("verb=ok:v&kind=action&produces={long_produces}"),
             big.clone(),
             (400, "invalid-input", "produces exceeds 256 bytes (got 265)".into(), ":v"),
         ),
         (
             "the module cap before mem_mb",
-            "verb=ok:v&mem_mb=20000000000000000".into(),
+            "verb=ok:v&kind=action&mem_mb=20000000000000000".into(),
             big.clone(),
             (413, "payload-too-large", "module is 10485761 bytes; limit is 10485760".into(), ":v"),
         ),
         (
             "mem_mb before exec",
-            "verb=ok:v&mem_mb=20000000000000000&exec=everyone".into(),
+            "verb=ok:v&kind=action&mem_mb=20000000000000000&exec=everyone".into(),
             component(),
             (400, "invalid-input", "mem_mb=20000000000000000 overflows the byte count".into(), ":v"),
         ),
         (
             "exec before the grants",
-            "verb=ok:v&exec=everyone&compose=maybe".into(),
+            "verb=ok:v&kind=action&exec=everyone&compose=maybe".into(),
             component(),
             (400, "invalid-input", "exec must be 'public' or 'owner' (got 'everyone')".into(), ":v"),
         ),
         (
             "compose before object",
-            "verb=ok:v&object=yes&compose=maybe".into(),
+            "verb=ok:v&kind=action&object=yes&compose=maybe".into(),
             component(),
             (400, "invalid-input", "compose must be 'allow' or 'deny' (got 'maybe')".into(), ":v"),
         ),
         (
             "event before llm",
-            "verb=ok:v&llm=on&event=1".into(),
+            "verb=ok:v&kind=action&llm=on&event=1".into(),
             component(),
             (400, "invalid-input", "event must be 'allow' or 'deny' (got '1')".into(), ":v"),
         ),
         (
             "the grants before the produces media type",
-            format!("verb=ok:v&llm=on&produces={}", enc("a,b")),
+            format!("verb=ok:v&kind=action&llm=on&produces={}", enc("a,b")),
             component(),
             (400, "invalid-input", "llm must be 'allow' or 'deny' (got 'on')".into(), ":v"),
         ),
         (
             "produces not a header value",
-            "verb=ok:v&produces=text%2Fplain%3Bx%3D%01".into(),
+            "verb=ok:v&kind=action&produces=text%2Fplain%3Bx%3D%01".into(),
             component(),
             (400, "invalid-input", "produces is not a valid media type".into(), ":v"),
         ),
         (
             "the produces media type before the description",
-            format!("verb=ok:v&produces={}&description={}", enc("text/html,image/svg+xml"), "d".repeat(1025)),
+            format!(
+                "verb=ok:v&kind=action&produces={}&description={}",
+                enc("text/html,image/svg+xml"),
+                "d".repeat(1025)
+            ),
             component(),
             (
                 400,
@@ -658,7 +704,7 @@ async fn write_rules_char_deploy_exact_and_precedence() {
         ),
         (
             "the description bound",
-            format!("verb=ok:v&description={}", "d".repeat(1025)),
+            format!("verb=ok:v&kind=action&description={}", "d".repeat(1025)),
             component(),
             (400, "invalid-input", "description exceeds 1024 bytes (got 1025)".into(), ":v"),
         ),
@@ -673,7 +719,7 @@ async fn write_rules_char_deploy_exact_and_precedence() {
         }
         // The object part is capped whatever the route bound, and that refusal names no route.
         let wide = with_max_route_bytes(state(b.store.clone(), Cfg::INHERIT, None), 4096);
-        let got = upload(&wide, &format!("verb={}:v", "o".repeat(1025)), WASM, component()).await;
+        let got = upload(&wide, &format!("verb={}:v&kind=action", "o".repeat(1025)), WASM, component()).await;
         check_exact(
             b.name,
             "object part over 1024 bytes",

@@ -65,7 +65,7 @@ async fn libs_precede_the_source_each_followed_by_a_newline_in_order() {
     let b = w.file("b.js", b"var B = 2;\n"); // already ends in one: another is still added
     let src = w.file("v.js", b"function invoke(i) { return A + B; }");
     let h = host().await;
-    let out = run(&w, &h.url, &["deploy", "--verb", "e2e:v", "--lib", &a, "--lib", &b, &src]);
+    let out = run(&w, &h.url, &["deploy", "--verb", "e2e:v", "--kind", "action", "--lib", &a, "--lib", &b, &src]);
     assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
     let up = uploads(&h);
     assert_eq!(up.len(), 1, "one upload expected: {up:?}");
@@ -97,7 +97,8 @@ async fn a_missing_lib_exits_2_naming_it_and_sends_nothing() {
     let w = Work::new("missing");
     let src = w.file("v.js", b"function invoke() {}");
     let h = host().await;
-    let out = run(&w, &h.url, &["deploy", "--verb", "e2e:v", "--lib", "/nonexistent/_lib.js", &src]);
+    let out =
+        run(&w, &h.url, &["deploy", "--verb", "e2e:v", "--kind", "action", "--lib", "/nonexistent/_lib.js", &src]);
     assert_eq!(out.status.code(), Some(2), "{}", String::from_utf8_lossy(&out.stderr));
     let err = String::from_utf8_lossy(&out.stderr);
     assert!(err.contains("/nonexistent/_lib.js"), "stderr must name the lib: {err}");
@@ -110,7 +111,7 @@ async fn lib_with_a_wasm_file_exits_2_and_sends_nothing() {
     let a = w.file("a.js", b"var A = 1;");
     let wasm = w.file("v.wasm", b"\0asm\x01\0\0\0");
     let h = host().await;
-    let out = run(&w, &h.url, &["deploy", "--verb", "e2e:v", "--lib", &a, &wasm]);
+    let out = run(&w, &h.url, &["deploy", "--verb", "e2e:v", "--kind", "action", "--lib", &a, &wasm]);
     assert_eq!(out.status.code(), Some(2), "{}", String::from_utf8_lossy(&out.stderr));
     let err = String::from_utf8_lossy(&out.stderr);
     assert!(err.contains("script tiers only"), "{err}");
@@ -123,7 +124,8 @@ async fn libs_and_source_together_over_max_bytes_exit_2_and_send_nothing() {
     let a = w.file("a.js", b"var A = 1234567;"); // 16 bytes
     let src = w.file("v.js", b"function f() {}"); // 15 bytes: each file fits 20, the pair does not
     let h = host().await;
-    let out = run(&w, &h.url, &["--max-bytes", "20", "deploy", "--verb", "e2e:v", "--lib", &a, &src]);
+    let out =
+        run(&w, &h.url, &["--max-bytes", "20", "deploy", "--verb", "e2e:v", "--kind", "action", "--lib", &a, &src]);
     assert_eq!(out.status.code(), Some(2), "{}", String::from_utf8_lossy(&out.stderr));
     let err = String::from_utf8_lossy(&out.stderr);
     assert!(err.contains("--max-bytes"), "{err}");
@@ -137,7 +139,8 @@ async fn a_combined_body_of_exactly_max_bytes_is_sent() {
     let a = w.file("a.js", &vec![b'a'; 3000]);
     let src = w.file("v.js", &vec![b'b'; 2999]); // 3000 + 1 + 2999 = 6000
     let h = host().await;
-    let out = run(&w, &h.url, &["--max-bytes", "6000", "deploy", "--verb", "e2e:v", "--lib", &a, &src]);
+    let out =
+        run(&w, &h.url, &["--max-bytes", "6000", "deploy", "--verb", "e2e:v", "--kind", "action", "--lib", &a, &src]);
     assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
     let up = uploads(&h);
     assert_eq!(up.len(), 1, "{up:?}");
@@ -149,7 +152,7 @@ async fn a_source_over_max_bytes_with_no_lib_is_named_not_blamed_on_libraries() 
     let w = Work::new("src-over");
     let big = w.file("big.js", &[b'x'; 25]);
     let h = host().await;
-    let out = run(&w, &h.url, &["--max-bytes", "20", "deploy", "--verb", "e2e:v", &big]);
+    let out = run(&w, &h.url, &["--max-bytes", "20", "deploy", "--verb", "e2e:v", "--kind", "action", &big]);
     assert_eq!(out.status.code(), Some(2));
     let err = String::from_utf8_lossy(&out.stderr);
     assert!(err.contains("big.js"), "{err}");
@@ -164,7 +167,8 @@ async fn a_first_lib_over_max_bytes_is_named() {
     let big = w.file("big.js", &[b'x'; 25]);
     let src = w.file("l15.js", &[b'y'; 15]);
     let h = host().await;
-    let out = run(&w, &h.url, &["--max-bytes", "20", "deploy", "--verb", "e2e:v", "--lib", &big, &src]);
+    let out =
+        run(&w, &h.url, &["--max-bytes", "20", "deploy", "--verb", "e2e:v", "--kind", "action", "--lib", &big, &src]);
     assert_eq!(out.status.code(), Some(2));
     let err = String::from_utf8_lossy(&out.stderr);
     assert!(err.contains("big.js"), "{err}");
@@ -179,7 +183,8 @@ async fn the_newline_after_the_last_lib_counts_toward_max_bytes() {
     let a = w.file("a.js", &vec![b'a'; 6000]); // fits the cap alone; with its newline it does not
     let src = w.file("v.js", b"");
     let h = host().await;
-    let out = run(&w, &h.url, &["--max-bytes", "6000", "deploy", "--verb", "e2e:v", "--lib", &a, &src]);
+    let out =
+        run(&w, &h.url, &["--max-bytes", "6000", "deploy", "--verb", "e2e:v", "--kind", "action", "--lib", &a, &src]);
     assert_eq!(out.status.code(), Some(2), "{}", String::from_utf8_lossy(&out.stderr));
     assert!(String::from_utf8_lossy(&out.stderr).contains("--max-bytes"));
     assert!(uploads(&h).is_empty(), "nothing may be deployed");
@@ -192,7 +197,11 @@ async fn the_remaining_budget_shrinks_with_each_lib_read() {
     let b = w.file("b15.js", &[b'b'; 15]); // 10 + 1 + 15 is over 20
     let s = w.file("s1.js", b"s");
     let h = host().await;
-    let out = run(&w, &h.url, &["--max-bytes", "20", "deploy", "--verb", "e2e:v", "--lib", &a, "--lib", &b, &s]);
+    let out = run(
+        &w,
+        &h.url,
+        &["--max-bytes", "20", "deploy", "--verb", "e2e:v", "--kind", "action", "--lib", &a, "--lib", &b, &s],
+    );
     assert_eq!(out.status.code(), Some(2));
     let err = String::from_utf8_lossy(&out.stderr);
     assert!(err.contains("b15.js"), "{err}");
