@@ -68,6 +68,8 @@ t "$F" host/src/server.rs                                              # mod dec
 t "false false true false" host/src/cli/token.rs                       # restactd token mint: plugins-e2e mints its tokens with it
 t "false true true true" host/src/provenance.rs                      # code under the prov_ tests; also read by the bridge/plugins (review I2)
 t "false true false false" scripts/postgres-test.sh scripts/replay-floor-test.sh
+# The postgres job runs these scripts and deploys these two verbs.
+for p in scripts/query-test.sh scripts/lent-authority-test.sh scripts/compile-ceiling-test.sh examples/obj-probe/src/lib.rs examples/demo/src/lib.rs; do t "false true false false" "$p"; done
 # both: host/src/process_exec.rs and host/src/telemetry/facade.rs carry both feature texts.
 t "true true false false" host/src/process_exec.rs
 t "true true false false" host/src/telemetry/facade.rs

@@ -22,8 +22,9 @@
 #            adr0100_c9_table.rs parses).
 #   postgres HEAD content `feature = "postgres"` (events.rs, quota.rs, registrations.rs, lib.rs,
 #            executors.rs, ...), host/src/pg/** (incl. migrations), store.rs,
-#            host/src/grants*, host/src/delegation*, provenance.rs, postgres-test.sh, replay-floor-test.sh,
-#            and examples/js-runner/** (the job builds and deploys it).
+#            host/src/grants*, host/src/delegation*, provenance.rs, the scripts the job runs (postgres-test.sh,
+#            replay-floor-test.sh, query-test.sh, lent-authority-test.sh, compile-ceiling-test.sh) and the verbs it builds
+#            and deploys (examples/{js-runner,obj-probe,demo}/**).
 #   plugins_e2e  plugins/**, .claude-plugin/**, cli/** (the client and its `restact mcp` bridge), scripts/plugins-e2e.sh,
 #            examples/js-runner/** (plugins/restact-client/mcp/** is under plugins/**).
 #   otel also: host/tests/support/{otlp_stub,c7a_host,c8_support,c9_d5,c9_host}.rs (only otel tests use them).
@@ -63,7 +64,8 @@ while IFS= read -r p || [ -n "$p" ]; do
       core
       case "$p" in Makefile|rust-toolchain.toml|wit/*|.github/workflows/ci.yml) wasm=true ;; esac
       continue ;;
-    examples/wasm-runner/*|examples/demo/*|examples/word-count/*|examples/netizen/*|examples/http-probe/*|scripts/build-wasm-runner.sh|scripts/build-examples.sh|host/src/wasm_exec/lifecycle.rs|host/src/wasm_exec/component_count.rs|host/src/wasi_limits.rs) wasm=true ;;
+    examples/demo/*) wasm=true; postgres=true ;;
+    examples/wasm-runner/*|examples/word-count/*|examples/netizen/*|examples/http-probe/*|scripts/build-wasm-runner.sh|scripts/build-examples.sh|host/src/wasm_exec/lifecycle.rs|host/src/wasm_exec/component_count.rs|host/src/wasi_limits.rs) wasm=true ;;
     host/src/telemetry*|host/tests/adr0100_*|spec/decisions/0100-*) otel=true ;;
     host/src/secrets*|host/tests/support/openbao_stub.rs) otel=true ;;
     host/tests/support/otlp_stub.rs|host/tests/support/c7a_host.rs|host/tests/support/c8_support.rs|host/tests/support/c9_d5.rs|host/tests/support/c9_host.rs) otel=true ;;
@@ -71,7 +73,7 @@ while IFS= read -r p || [ -n "$p" ]; do
     host/src/provenance.rs) plugins=true; mcp=true; postgres=true ;;
     host/src/cli/token.rs) plugins=true ;;
     host/src/shared_state.rs) postgres=true ;;
-    host/src/pg/*|host/src/store.rs|host/src/grants*|host/src/delegation*|scripts/postgres-test.sh|scripts/replay-floor-test.sh) postgres=true ;;
+    host/src/pg/*|host/src/store.rs|host/src/grants*|host/src/delegation*|scripts/postgres-test.sh|scripts/replay-floor-test.sh|scripts/query-test.sh|scripts/lent-authority-test.sh|scripts/compile-ceiling-test.sh|examples/obj-probe/*) postgres=true ;;
     host/src/server/*|host/src/custom_routes.rs|host/src/demo.rs|host/src/edge_auth.rs|host/src/sse.rs) postgres=true ;;
     examples/js-runner/*) postgres=true; plugins=true; mcp=true ;;
     plugins/*|.claude-plugin/*|scripts/plugins-e2e.sh) plugins=true ;;
