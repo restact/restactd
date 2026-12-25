@@ -178,7 +178,7 @@ Other new limits and refusals are marked **Breaking** below.
 
 ### Fixed
 
-- The host's record of the refusals it raised during one call keeps only the codes a verb may not raise. A native verb that passed on the errors of an uploaded verb could add an entry for each new code that verb made up, outside its memory limit, for as long as the call ran ([#2536](https://github.com/restact/restactd/issues/2536)).
+- The host's record of the refusals it raised during one call keeps only the codes a verb may not raise. A native verb that passed on the errors of an uploaded verb could add an entry for each new code that verb made up, outside its memory limit, for as long as the call ran.
 - A mediated call through a connector that stores a member the host needs and the caller may not read is refused `422` `egress-connector-invalid`, and an `llm` call whose budget stores one that the budget's owner may not read is refused `422` `budget-unconfigured` before anything is reserved. The answer does not name the member; the host's log does.
 - The same refusal now covers a value the connector or the budget does not store itself. When the nearest inherited value, or the declared default, is one the reader may not read, the call is refused instead of going on with a farther value, the default or none. An ordinary `GET` is unchanged.
 - **Breaking:** a secret reference's `connectors` and `verifiers` lists come only from the reference itself. An inherited value or a declared default no longer supplies one, for the host's check or for any read of the reference, so what a `GET` shows is what the host uses. A reference that stores no list lets no connector and no webhook route use the secret; write the list on each reference that relied on a shared one.
