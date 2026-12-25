@@ -42,9 +42,11 @@ if [ "${SDK_ABI_RUNNERS:-0}" != 1 ]; then
   cc_examples=$(grep -vxE '(js|py)-runner' <<<"$cc_examples" || true)
 fi
 
+[ -n "$sdk_examples" ] || { echo "sdk-abi-check: found no SDK example under examples/" >&2; exit 1; }
+[ -n "$cc_examples" ] || { echo "sdk-abi-check: found no cargo-component example under examples/" >&2; exit 1; }
+
 if [ "$goldens_only" = 1 ]; then
   bad=0
-  [ -n "$sdk_examples$cc_examples" ] || { echo "sdk-abi-check: found no example under examples/" >&2; exit 1; }
   for ex in $sdk_examples $cc_examples; do
     [ -f "$golden/$ex.wit" ] || {
       echo "FAIL $ex: no golden at $golden/$ex.wit; run scripts/sdk-abi-check.sh --update" >&2

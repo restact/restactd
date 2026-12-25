@@ -15,7 +15,7 @@ tree() { n=$((n+1)); D="$tmp/t$n"; G="$D/sdk/rust/abi-golden"; mkdir -p "$D/scri
   cp "$here/sdk-abi-check.sh" "$D/scripts/"
   example a-sdk restact-sdk; example b wit-bindgen-rt; example js-runner wit-bindgen-rt; example other serde
   touch "$G/a-sdk.wit" "$G/b.wit"; }
-run() { OUT="$(PATH="$bin" "$bin/bash" "$D/scripts/sdk-abi-check.sh" --goldens 2>&1)"; RC=$?; }
+run() { OUT="$(SDK_ABI_RUNNERS=0 PATH="$bin" "$bin/bash" "$D/scripts/sdk-abi-check.sh" --goldens 2>&1)"; RC=$?; }
 want_ok() { if [ "$RC" -eq 0 ]; then ok "$1: accepted"; else bad "$1: wanted exit 0; rc=$RC out: $OUT"; fi; }
 want_fail() { # label needle
   if [ "$RC" -eq 1 ] && grep -qF -- "$2" <<<"$OUT"; then ok "$1: refused, names $2"
@@ -24,8 +24,9 @@ want_fail() { # label needle
 tree; run; want_ok "one golden per example"
 tree; rm "$G/a-sdk.wit"; run; want_fail "SDK example without a golden" "a-sdk: no golden"
 tree; rm "$G/b.wit"; run; want_fail "cargo-component example without a golden" "b: no golden"
-tree; touch "$G/gone.wit"; run; want_fail "golden with no example" "gone.wit: no example"
+tree; touch "$G/a.wit"; run; want_fail "golden with no example, its name part of another's" "a.wit: no example"
 tree; touch "$G/js-runner.wit"; run; want_ok "a runner's optional golden"
 tree; mkdir -p "$D/examples/left-sdk/target"; run; want_ok "a leftover build directory is no example"
-tree; rm -r "$D/examples"; mkdir "$D/examples"; run; want_fail "no example found" "found no example"
+tree; rm -r "$D/examples/a-sdk"; run; want_fail "no SDK example found" "found no SDK example"
+tree; rm -r "$D/examples/b" "$D/examples/js-runner"; run; want_fail "no cargo-component example found" "found no cargo-component example"
 exit "$fail"
