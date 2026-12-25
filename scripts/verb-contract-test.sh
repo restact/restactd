@@ -1468,6 +1468,49 @@ seal_off_mount_cells() { # <label> [KEY=VAL...]
   [ "$(cat "$sec")" = '{}' ] && ok "[$p] nothing off the mount reached the secrets backend" || bad "[$p] the secrets backend changed"
 }
 
+# ---- nothing is written below a secrets mount path ----------------------------------------------------
+BELOW_TEXT="an object cannot be written below a secrets mount path; a secret's name has no '/', and its value is sent to the 'seal' verb"
+want_below() {
+  want_400 "$1"
+  case "$BODY" in *"$BELOW_TEXT"*) ok "$1: the refusal says why" ;; *) bad "$1: not the refusal: $BODY" ;; esac
+}
+below_slot_cells() { # <label> [KEY=VAL...]
+  local p="$1"; shift
+  local sec="$RUN_DIR/below-$p.json" deep="sm/1/secrets/s/deep" k="sk-test-below-$p"
+  local mount=(RESTACT_SECRETS_URL="file:$sec" RESTACT_SECRETS_MOUNT='sm/{sm}/secrets/{name}')
+  printf '{}' >"$sec"; chmod 600 "$sec"
+  # Stored before the mount is configured, so the second boot is one over data already below a slot.
+  start_ws "$@" || return 1
+  put_obj "$AH" "$deep" '{"note":"already-here","$policy":{"read":["public"],"write":["owner"],"delete":["owner"]}}'
+  boot_same "${WS_ENV[@]}" "${mount[@]}" RESTACT_LOG=trace RESTACT_ACCESS_LOG=1 "$@" || return 1
+  get_has "[$p] an object already below a slot is read" "$AH" "$deep" "already-here"
+
+  req -H "$AH" -X PUT -H "$JA" -d "{\"value\":\"$k-1\"}" "$B/act/$deep"; want_below "[$p] PUT of value below a slot"
+  req -H "$AH" -X PUT -H "$JA" -d "{\"token\":\"$k-2\"}" "$B/act/sm/1/secrets/s/new"; want_below "[$p] PUT of another member at an absent path"
+  req -H "$AH" -X PUT -H 'Content-Type: application/octet-stream' -d "$k-3" "$B/act/$deep"; want_below "[$p] binary PUT below a slot"
+  req -H "$AH" -X PUT -H "$JA" -d "{\"token\":\"$k-4\"}" "$B/act/sm/1/secrets/s%2Fenc"; want_below "[$p] an encoded slash in the name"
+  if [ "$HAVE_JS" = 1 ]; then
+    dep js "$AH" "below$p/{id}:at" action "function invoke(i){ obj.setAt('sm/1/secrets/s/verb', 'token', '$k-5'); return 'wrote'; }"
+    act "$AH" "below$p/1:at" x; want_below "[$p] a verb's set-at below a slot"
+    dep js "$AH" "sm/1/secrets/s/{id}:own" action "function invoke(i){ obj.set('token', '$k-6'); return 'wrote'; }"
+    act "$AH" "$deep:own" x; want_below "[$p] a verb's bound set below a slot"
+    get_lacks "[$p] neither verb changed the object" "$AH" "$deep" '"token"'
+  else
+    echo "  (skip) [$p] the verb cells need $JS_RUNNER"
+  fi
+  req -H "$AH" -X PUT -H "$JA" -d '{"label":"x"}' "$B/act/sm/1/secrets/s"; want_2xx "[$p] control: a slot's own members are written"
+
+  put_obj "$AH" "sm/1/plain/below" "{\"note\":\"data-control-$p\"}"
+  curl -gs -o /dev/null -H "$AH" "$B/act/sm/1/log-control-$p"
+  in_files "log-control-$p" "$LOG" && ok "[$p] control: the search finds a request in the log" || bad "[$p] control: the log does not show a request"
+  in_files "data-control-$p" "$DATA" && ok "[$p] control: the search finds a stored value" || bad "[$p] control: the data directory search found nothing"
+  in_files "$k-" "$LOG" && bad "[$p] a refused value is in the host log" || ok "[$p] no refused value is in the host log"
+  in_files "$k-" "$DATA" && bad "[$p] a refused value is in the data directory" || ok "[$p] no refused value is in the data directory"
+
+  code "[$p] an object already below a slot is deleted" 204 -X DELETE -H "$AH" "$B/act/$deep"
+  code "[$p] ...and is gone" 404 -H "$AH" "$B/act/$deep"
+}
+
 # ---- PUT <verb>/code --------------------------------------------------------------------------------
 # leb N: N as an unsigned LEB128, written as printf escapes.
 leb() {
@@ -1587,6 +1630,9 @@ ws_connector_cells inproc
 say "The seal verb over HTTP"
 secret_seal_cells inproc
 secret_seal_cells isolation RESTACT_ISOLATION=process
+
+below_slot_cells inproc
+below_slot_cells isolation RESTACT_ISOLATION=process
 
 say "Composed seal is refused"
 seal_cells inproc
