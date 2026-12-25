@@ -95,7 +95,9 @@ facet: `delete: true` can still meet it.
   un-marks it and deletes it.
 - A creation below the anchor and the delete of the anchor run one after the other, and the walk sees every object
   stored before it (ADR-0209).
-- The descendant walk costs one paged prefix read per 500 rows on the delete of a marked anchor only.
+- On the delete of a marked anchor only, the descendant walk costs one paged listing of keys per 500 rows, plus the
+  reads that load their records about 4 MiB at a time. (Sentence amended 2026-12-24, restactd#2410, accepted by
+  Christopher Byrd.)
 
 ## Compatibility
 

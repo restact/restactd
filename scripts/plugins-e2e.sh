@@ -166,7 +166,7 @@ case "$out" in
 esac
 
 say "action verb with object state (counter template)"
-if RESTACT_TOKEN="$TOKEN" deploy e2e:count "$TPL/counter.js" --wall-ms 30000 >/dev/null; then
+if RESTACT_TOKEN="$TOKEN" deploy e2e:count "$TPL/counter.js" --kind action --wall-ms 30000 >/dev/null; then
   ok "deployed e2e:count (action)"
 else
   bad "deploy of e2e:count failed"
@@ -399,7 +399,7 @@ fi
 
 say "negative paths (the command must explain, not just fail)"
 cp "$TPL/hello.js" "$DATA_DIR/hello.rb"   # restact deploy takes the language from the extension: .wasm, .js, .py
-if out="$(RESTACT_TOKEN="$TOKEN" deploy e2e:nope "$DATA_DIR/hello.rb" 2>&1)"; then
+if out="$(RESTACT_TOKEN="$TOKEN" deploy e2e:nope "$DATA_DIR/hello.rb" --kind action 2>&1)"; then
   bad "deploy with an unsupported language unexpectedly succeeded"
 else
   case "$out" in
@@ -412,7 +412,7 @@ else
     *) bad "e2e:nope/code answered $nope after a refused deploy (expected 404/405)" ;;
   esac
 fi
-if out="$(RESTACT_TOKEN="$TOKEN" deploy no-such-obj:hello "$TPL/hello.js" 2>&1)"; then
+if out="$(RESTACT_TOKEN="$TOKEN" deploy no-such-obj:hello "$TPL/hello.js" --kind action 2>&1)"; then
   bad "deploy onto a missing object under strict binding unexpectedly succeeded"
 else
   case "$out" in
@@ -420,7 +420,7 @@ else
     *) bad "409 not surfaced: $out" ;;
   esac
 fi
-if out="$(deploy e2e:anon "$TPL/hello.js" 2>&1)"; then
+if out="$(deploy e2e:anon "$TPL/hello.js" --kind action 2>&1)"; then
   bad "anonymous deploy on an authed host unexpectedly succeeded"
 else
   case "$out" in
@@ -429,7 +429,7 @@ else
   esac
 fi
 printf 'function invoke( {' >"$DATA_DIR/broken.js"
-if out="$(RESTACT_TOKEN="$TOKEN" deploy e2e:broken "$DATA_DIR/broken.js" 2>&1)"; then
+if out="$(RESTACT_TOKEN="$TOKEN" deploy e2e:broken "$DATA_DIR/broken.js" --kind action 2>&1)"; then
   bad "syntactically-broken JS unexpectedly deployed"
 else
   case "$out" in

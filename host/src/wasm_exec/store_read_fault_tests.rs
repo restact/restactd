@@ -689,9 +689,7 @@ fn shape_at_listing_store_fault_fails_the_invocation_503_not_an_empty_children_l
 }
 
 /// A foreign write loads the target's record first; a read error there is a 503 and the store's
-/// error text never reaches the caller. A PIN, green today: the `object load failed: {e}` 500 in
-/// `wasm_exec.rs` (set-at / set-at-if snapshot loads) is shadowed by an earlier checked read on this
-/// path, so no cell reaches it; it stays a latent raw-error leak if that earlier read ever moves.
+/// error text never reaches the caller.
 fn foreign_write_store_fault_is_503_and_never_quotes_the_store_error() {
     let (store, exec) = setup();
     seed(&exec, "fw/doc", "alice", &[("title", "hello")]);
@@ -720,6 +718,42 @@ fn foreign_write_store_fault_is_503_and_never_quotes_the_store_error() {
     }
     store.heal();
     assert_eq!(std::str::from_utf8(&go(&exec).expect("healed")).unwrap(), "written");
+}
+
+/// The buffered level loads the target into the frame's buffer at the call. A read error there is
+/// `unavailable` for every foreign write, its text goes to the server log only, and nothing is buffered.
+fn buffered_foreign_write_store_fault_is_unavailable_and_logged() {
+    type Op = fn(&mut HostState) -> wasmtime::Result<std::result::Result<(), InvocationError>>;
+    let ops: [(&str, Op); 4] = [
+        ("set-bytes-at", |st| st.set_bytes_at("fw/doc".into(), "image/png".into(), vec![1, 2, 3])),
+        ("set-at", |st| Ok(st.set_at_value("fw/doc".into(), "title".into(), "changed".into(), false))),
+        ("remove-at", |st| st.remove_at("fw/doc".into(), "title".into())),
+        ("remove-bytes-at", |st| st.remove_bytes_at("fw/doc".into())),
+    ];
+    for (name, op) in ops {
+        let store = FaultStore::new(Arc::new(MemStore::new()));
+        let mut exec = WasmtimeExecutor::new(store.clone()).expect("build executor");
+        exec.set_atomic_invocation(true);
+        let exec = Arc::new(exec);
+        seed(&exec, "fw/doc", "alice", &[("title", "hello")]);
+        let mut st = frame(&exec, "alice");
+        st.data = Some(super::write_scope_site_tests::bound("fw/own", "fw/own", &[("$owner", "alice")], false));
+        store.fail_get_attrs("fw/doc");
+        let before = store.injected();
+        let mut got = None;
+        let events = captured_events(|| got = Some(op(&mut st)));
+        assert!(store.injected() > before, "{name}: the injected get_attrs fault never fired");
+        let e = got.expect("ran").expect("a refusal, not a trap").expect_err("the target cannot be read");
+        assert_eq!(e.code, "unavailable", "{name}: {}", e.message);
+        assert!(!e.message.contains("injected"), "{name}: the store error text reached the verb: {}", e.message);
+        assert!(
+            events.iter().any(|(_, m)| m.contains("object store read failed for 'fw/doc'") && m.contains("injected")),
+            "{name}: the server log names the object and the store error: {events:?}"
+        );
+        assert!(st.data.as_ref().expect("data").foreign.is_empty(), "{name}: nothing was buffered");
+        store.heal();
+        op(&mut st).expect("no trap").unwrap_or_else(|e| panic!("{name}: healed: {} {}", e.code, e.message));
+    }
 }
 
 // =====================================================================================
@@ -1072,6 +1106,7 @@ fn resolve_budget_and_foreign_property_faults() {
         bound_get_of_a_foreign_shared_property_store_fault_fails_the_invocation_503,
         shape_at_listing_store_fault_fails_the_invocation_503_not_an_empty_children_list,
         foreign_write_store_fault_is_503_and_never_quotes_the_store_error,
+        buffered_foreign_write_store_fault_is_unavailable_and_logged,
     );
 }
 
