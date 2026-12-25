@@ -8,6 +8,9 @@ curl -is -X OPTIONS "$BASE/act/docs:summarize"        # 204 + Allow: GET, HEAD, 
 curl -is -X OPTIONS "$BASE/act/docs:summarize/code"   # the Allow set for a property
 ```
 
+No property takes a query parameter: any is `400` `invalid-input`, named in `errors[0].source.parameter`, and
+nothing changes.
+
 ## `…/code` — the verb's code
 
 | Op | Request | Result |
@@ -132,7 +135,7 @@ segments replaces them instead. `GET …/history` (needs `write`) lists the over
 seed scripts. With `verb-private-default` the re-run keeps the policy you set
 (`exec` overrides `execute` only); add `If-None-Match: *` (feature
 `verb-conditional-requests`) when a re-run must never overwrite an existing verb. To tear down: `DELETE …/code`. Under `strict` object binding,
-deleting the *object* (`DELETE /act/<obj>`) cascades to every verb anchored at it, but is `409` `object-binding` while one runs as its owner or has the invoker grant: delete that verb's code first. `?_cascade=refuse` (feature `delete-refuse-cascade`) refuses it while any verb would go. Send it on the object only: on a `:verb/<property>` route it is `400` and nothing changes.
+deleting the *object* (`DELETE /act/<obj>`) cascades to every verb anchored at it, but is `409` `object-binding` while one runs as its owner or has the invoker grant: delete that verb's code first. `?_cascade=refuse` (feature `delete-refuse-cascade`) refuses it while any verb would go. Send it on the object only: a `:verb/<property>` route refuses it like any parameter.
 
 **Lifecycle hooks.** `PUT …/code`, `POST …/rollback` and a `POST /act/modules` redeploy on a
 lifecycle hook (`onCreate`, `onChange`, `onDelete`) are owner-only for every caller: a non-owner

@@ -125,13 +125,10 @@ const WEBHOOK_PARAMS: [&str; 2] = ["verify", "verify_secret"];
 
 /// A `400 invalid-input` naming the first (alphabetically) of `keys` outside `known`; keys are
 /// matched case-sensitively. The name is echoed escaped and clipped, only to a caller that has already authenticated.
-pub(crate) fn unknown_param_problem(keys: &[&str], known: &[&str], verb: &str) -> Response {
+fn unknown_param_problem(keys: &[&str], known: &[&str], verb: &str) -> Response {
     let name = keys.iter().filter(|k| !known.contains(k)).min().copied().unwrap_or("");
     let esc: String = name.chars().flat_map(char::escape_default).take(64).collect();
-    // An empty `known` is an upload that takes no parameters at all, so no switch is to blame.
-    let needs = if known.is_empty() {
-        None
-    } else if HTTP_PARAMS.contains(&name) {
+    let needs = if HTTP_PARAMS.contains(&name) {
         Some(crate::http_verb::TOKEN_HANDLERS)
     } else if QUERY_PARAMS.contains(&name) {
         Some(crate::http_verb::TOKEN_QUERY)
@@ -144,8 +141,6 @@ pub(crate) fn unknown_param_problem(keys: &[&str], known: &[&str], verb: &str) -
         format!(
             "unknown deploy parameter '{esc}': it needs the feature '{token}', which this server does not advertise"
         )
-    } else if known.is_empty() {
-        format!("unknown parameter '{esc}'; this upload takes no parameters")
     } else {
         format!("unknown deploy parameter '{esc}'; the parameters are {}", known.join(", "))
     };

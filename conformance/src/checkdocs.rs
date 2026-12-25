@@ -300,6 +300,7 @@ pub static CHECK_DOCS: &[CheckDoc] = rows! {
     "CORE/RESERVED-DELEG-AUD-01" Core "Extension specifications";
     "CORE/RESERVED-READSET-01" Core "Extension specifications";
     "CORE/VPROP-HEAD" Core "Verb properties (the program itself)";
+    "CORE/VPROP-QUERY" Core "Verb properties (the program itself)";
     "DISC/IDENTITY-CONSISTENCY" Core "Caller Identity";
     "DISC/REFERENCE-DEPLOYMENT" Core "Verb declaration (deployment profile)";
     "DISC/VERB-SUB-READ-GATE" Events "Verb subscriptions";

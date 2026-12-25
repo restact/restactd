@@ -171,6 +171,8 @@ fn boot_prints_the_version_line_before_the_banner_process_isolation() {
 fn bare_restactd_still_serves() {
     let host = bound_port::BoundHost::start("127.0.0.1:0", &[]);
     assert!(host.port.is_some(), "bare restactd bound a port: {}", host.boot_line);
+    let lock = host.data_dir().join("locks/data-dir.lock");
+    assert!(lock.exists(), "a running host's data directory is still there: {}", lock.display());
 }
 
 #[test]

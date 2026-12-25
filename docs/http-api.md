@@ -112,7 +112,8 @@ caller who may not run the verb gets the `403`, `404`, `405` or `429` it would g
 nothing of what the verb declares. The refusal also comes before a keyed replay, an async `202` and a signed
 delivery's replay claim, so a re-sent request with an added parameter is `400`, not the stored answer. For the same reason a request with a
 query gets the `503` of a `readers:` rule that cannot be checked, not the stored answer or a `202`. An object path
-has its own list: see [Query parameters on an object path](#query-parameters-on-an-object-path).
+has its own list: see [Query parameters on an object path](#query-parameters-on-an-object-path). A verb's
+properties (`…:verb/code` and the others) [take none](#query-parameters-on-a-verb-property).
 
 #### Query parameters on an object path
 
@@ -254,11 +255,9 @@ parameter changes no answer decided before this refusal: a caller refused for la
 precondition, gets the same answer with it. Check that discovery advertises the token before sending it: a server
 without the feature may not refuse a parameter it does not know, and would then delete the verbs.
 
-The parameter belongs to the object. On a [verb property](#verb-properties), such as
-`DELETE /act/<obj>:<verb>/code?_cascade=refuse`, it is `400` `invalid-input` naming `_cascade`, with any value and
-any method but `OPTIONS`, and nothing changes: ignored there, it would remove a verb for a client that asked for the
-opposite. The `401` or `403` that the credential alone decides, and the `403` for a write to a server-provided verb,
-come first.
+The parameter belongs to the object. On a verb property, such as `DELETE /act/<obj>:<verb>/code?_cascade=refuse`, it is
+`400` `invalid-input` with any value, as [every parameter is there](#query-parameters-on-a-verb-property), and nothing
+changes: ignored, it would remove a verb for a client that asked for the opposite.
 
 Boundaries:
 
@@ -386,7 +385,8 @@ curl localhost:8080/act/users/alice/avatar            # -> the PNG bytes (image/
   The response is **privately cacheable**: `Cache-Control: private, max-age=3600` +
   `Vary: Authorization` (blob reads are ACL-gated per principal, so only a browser cache may hold
   them, keyed on the bearer token; the `ETag` makes staleness harmless and the `304`
-  refreshes both headers).
+  refreshes both headers). Where a [site check](building-applications.md#site-checks) rule covers the read, it is
+  `Cache-Control: private, no-cache` instead.
   Internally the bytes live in the dedup'd blob store and the object keeps a tiny
   `$blob`/`$blob-type`/`$blob-size` reference, so the per-object caps count the reference, not the
   media. A binary write that would take the object's properties and the reference together over a cap is refused
@@ -1036,6 +1036,19 @@ curl -X PUT -H 'If-Match: "<tag>"' -H 'Content-Type: application/json' \
      --data-binary '{"read":"public"}' localhost:8080/act/docs:summarize/policy   # -> 204, or 412 if changed
 ```
 
+#### Query parameters on a verb property
+
+No property takes a query parameter. A request that carries one is refused `400` `invalid-input`, with the name in
+`detail` and in `errors[0].source.parameter`, and nothing changes. This holds for every property and every method but
+`OPTIONS`, which does not read the query. Names are compared after decoding, an empty name (`?=x`) is a name too, and a
+refusal never repeats the value. Of several names it reports `access_token` or one that starts with `_` first, else the
+first sent.
+
+The request alone decides it, so the answer is the same whether or not the verb exists or the caller may read it. An
+unknown property name, or a method the property lacks, is `400` with a parameter and `404` or `405` without one. These
+answers come first: the `401` or `403` that the credential alone decides, the `403` for a write to a server-provided
+verb, the `501` for a nested verb path, and the `400` for a body that repeats a member name or holds U+0000.
+
 #### Overlapping declarations
 
 Two verbs can declare the same data property for the same objects, for example one on `notes/{id}` and one on `notes/7`. Their patterns overlap when they have the same number of segments and at each position the segments are equal or one is a `{…}`. A `PUT …/props` is refused `409` `conflict`, and changes nothing, when it declares
@@ -1176,7 +1189,7 @@ the presentation verbs in [the REST:ACT specification](https://github.com/restac
 ## Cross-cutting semantics
 
 An embedding application may register [site checks](building-applications.md#site-checks) on addresses. An answer from a covered
-verb or object is `private` or stricter in `Cache-Control` (verb properties and the listing `GET /act` are not marked), a function result or raised error it refuses is `422` `result-refused`, and
+verb or object is `private` or stricter in `Cache-Control` (verb properties and the listing `GET /act` are not marked), a function result, raised error or plainly read stored object it refuses is `422` `result-refused`, and
 a response carries no `Restact-Read-Set` where the application replaced a function's input. Discovery does not advertise them.
 
 A route that resolves to no verb definition answers `404` with `restact_code` `verb-not-deployed` and
@@ -1279,7 +1292,7 @@ Errors use `application/problem+json` with REST:ACT extension members (`restact_
 | `413` | request content over a size cap (`payload-too-large`, for a module and for any request body, including one the HTTP layer rejects) or an object over its per-object cap (`object-too-large`) |
 | `414` | the request target (path and query) is over 64 KiB; the response has no body. A proxy in front can also answer it, at a lower limit |
 | `415` | unsupported source language |
-| `422` | source upload failed the compile-only syntax check (`invalid-source`), or a script raised an error at invoke that it did not catch (`script-error`; see [a failed verb's runtime message](reference/errors.md#a-failed-verbs-runtime-message)), or a verb returned a host-reserved code it may not raise (anything but `invalid-input`, `forbidden`, `not-found` and `conflict`), answered `invalid-input` with the attempted code in the detail, or an embedding application's [site check](building-applications.md#site-checks) refused the result (`result-refused`) |
+| `422` | source upload failed the compile-only syntax check (`invalid-source`), or a script raised an error at invoke that it did not catch (`script-error`; see [a failed verb's runtime message](reference/errors.md#a-failed-verbs-runtime-message)), or a verb returned a host-reserved code it may not raise (anything but `invalid-input`, `forbidden`, `not-found` and `conflict`), answered `invalid-input` with the attempted code in the detail, or an embedding application's [site check](building-applications.md#site-checks) refused the result or a stored object (`result-refused`) |
 | `429` | quota / rate / fuel budget exhausted, a deploy or code write that would create a verb past the owner's verb cap or a schedule or subscription past the per-tenant registration cap (`quota`, no `Retry-After`; delete one), or the caller already has its maximum number of verbs executing or object reads (data-plane `GET`/`HEAD`, the facet's `get_object`) running, or of in-flight `Idempotency-Key` requests, or its share of the keyed calls and `respond-async` starts a node is starting (`Retry-After: 1`, after a wait of a second; nothing was claimed), or of schedule and subscription creates and deletes (`Retry-After: 1`), or, under authentication, an unauthenticated caller's share of the request slots or of the body budget is full (`Retry-After: 1`; nothing was done) |
 | `431` | the request line plus headers are over 128 KiB, or there are more than 100 header fields; the response has no body and the connection closes. A proxy in front can also answer it, at a lower limit |
 | `500` | the guest trapped (`trap`; `detail` is a fixed sentence, see [a failed verb's runtime message](reference/errors.md#a-failed-verbs-runtime-message)), a binary value's `$blob` reference is dangling or corrupt (`internal`), the script runner failed, including while validating an upload with an error that does not describe the source (`internal`; only a syntax error, or the parse exhausting its limits, is `422 invalid-source`), a host fault that is not the store, such as a failed task (`internal`), a stored verb no longer links against this host (`verb-unlinkable`), a stored component's first use could not be compiled within this host's compile limits (`internal`; a repeat answers the same for ten minutes), or an HTTP verb's response broke a rule (`invalid-verb-response`: a refused status, header field, `Location` or content type, or a `handle` return of the wrong shape; the detail names the rule, never the verb's value) |
@@ -1313,7 +1326,7 @@ A URL path containing `%00` (a decoded U+0000) is `400 invalid-input` on every r
 deletes included, before authentication; the query string is not checked, because verb input travels there.
 The upload parameters of `POST /act/modules` (`verb`, `description`, `calls`, the schemas) may not contain `%00` either.
 
-A URL path that is not valid UTF-8 once decoded (`/act/a%FF`) is `400 invalid-input` with a problem body on every `/act` route, and a deploy whose `verb` is not valid UTF-8 is refused the same way and deploys nothing.
+A URL path that is not valid UTF-8 once decoded (`/act/a%FF`) is `400 invalid-input` with a problem body. That holds for an object path and for the id of an operation, schedule, subscription or grant. A deploy whose `verb` is not valid UTF-8 is refused the same way and deploys nothing.
 
 A JSON request body the host parses must not repeat a member name in any object, at any depth. Such a
 body is refused `400 invalid-input`, naming the member, after authentication and before any authorization

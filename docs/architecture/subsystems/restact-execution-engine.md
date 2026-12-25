@@ -96,7 +96,8 @@ Site checks judge that refusal like any error the verb raised (ADR-0221).
 **Site checks judge a frame's result (ADR-0221).** An embedder's rules are frozen at boot into `site_checks::registry::SiteRegistry`
 (`None` with no registration, and nothing else runs). `invoke_core_resolved` looks up the covering rules by the called route,
 never the definition, runs preparations after the component load and before fuel is reserved, and judges the function's answer or
-raised error once, after the frame ends and before its writes commit; `invoke_native` does the same for a native. Nothing is
-judged at the HTTP, MCP or operation edge, so every way out of a frame must pass the judge. A covered frame also cuts the tree's
+raised error once, after the frame ends and before its writes commit; `invoke_native` does the same for a native. A stored
+object read plainly runs no frame, so the data plane (`data_plane_op`) judges the bytes it sends. Nothing else is judged at the
+HTTP, MCP or operation edge, so every way out of a frame must pass the judge. A covered frame also cuts the tree's
 record of host-minted codes back when it ends (`CoveredRecord`), so nothing its code chose stays attested. `TreeDeadline` tracks
 the earliest wall of the running frames, which bounds hook time.

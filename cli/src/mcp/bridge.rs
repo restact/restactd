@@ -9095,6 +9095,23 @@ mod http_verb_result_tests {
         assert!(texts(&r).join("\n").contains("hello"), "{:?}", texts(&r));
     }
 
+    /// A body with no declared type is never read as JSON, so it cannot meet a declared object either.
+    async fn an_undeclared_json_body_is_text_in_the_envelope() {
+        for headers in ["", "content-type: application/octet-stream\r\n"] {
+            let h = host("function", "none", &PRODUCES, None, reply(200, headers, br#"{"n":3}"#)).await;
+            let r = call_tool(&h, "demo:go").await;
+            assert_ne!(r.is_error, Some(true), "{headers:?}: {:?}", texts(&r));
+            assert_eq!(sc(&r), json!({"status": 200, "body": r#"{"n":3}"#}), "{headers:?}");
+
+            let declared = Some(json!({"type": "object", "properties": {"n": {"type": "integer"}}}));
+            let h = host("function", "none", &PRODUCES, declared, reply(200, headers, br#"{"n":3}"#)).await;
+            let r = call_tool(&h, "demo:go").await;
+            assert_eq!(r.is_error, Some(true), "{headers:?}: {:?}", texts(&r));
+            assert_eq!(sc(&r), json!({"status": 200}), "{headers:?}");
+            assert!(texts(&r).join("\n").contains(r#"{"n":3}"#), "the body text is kept: {:?}", texts(&r));
+        }
+    }
+
     async fn a_binary_body_stays_in_its_content_block_with_no_body_member() {
         let png: &[u8] = &[0x89, b'P', b'N', b'G', 0, 1, 2, 3, 0xff];
         let h = host("function", "none", &["image/png"], None, reply(200, "content-type: image/png\r\n", png)).await;
@@ -9319,6 +9336,7 @@ mod http_verb_result_tests {
         a_204_and_a_bodiless_202_are_a_status_only_success().await;
         the_status_is_the_one_received_never_a_member_of_the_body().await;
         a_text_body_is_the_body_member_and_follows_the_lead_in_the_text().await;
+        an_undeclared_json_body_is_text_in_the_envelope().await;
         a_binary_body_stays_in_its_content_block_with_no_body_member().await;
         an_array_body_is_the_body_member_when_no_object_output_is_declared().await;
         a_non_object_body_against_a_declared_object_keeps_the_envelope_in_the_error().await;

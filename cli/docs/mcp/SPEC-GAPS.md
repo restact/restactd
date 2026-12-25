@@ -300,8 +300,9 @@ verb that declares `application/octet-stream`.
 **Recommended change:** an undeclared body carries a marker (a response header, or no `Content-Type`), so a client can
 tell "the verb did not say" from "the verb said opaque bytes".
 
-**Interim workaround:** the bridge classifies both by content: JSON, then UTF-8 text, then a base64 blob typed
-`application/octet-stream`. It is lossless either way: the text block is the exact body, and a blob carries the exact bytes.
+**Interim workaround:** the bridge treats both alike: neither is JSON, a UTF-8 body is text, and anything else is a base64
+blob typed `application/octet-stream`. It is lossless either way. What is left of the gap: UTF-8 text from a verb that declares
+`application/octet-stream` is text here and a blob at the host's `/mcp`.
 
 ## (m) No way for a caller to learn which verbs are its own — PENDING (the restactd host side, restact/restact#222; the draft merged in restact/restact#241)
 
