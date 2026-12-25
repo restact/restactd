@@ -824,7 +824,7 @@ async fn undeclared_schemas_are_absent_cases() {
         }
         let st = js_auth_state().expect("js runner artifact present");
         let alice = mint(r#"{"sub":"alice","exp":9999999999}"#);
-        let q = format!("{}&kind=action&lang=text/javascript", vs_query("vs:js"));
+        let q = format!("{}&lang=text/javascript", vs_query("vs:js"));
         let (s, b) = upload_src_as(&st, &q, &alice, "text/javascript", r#"function invoke(i){ return "v1"; }"#).await;
         assert_eq!(s, StatusCode::CREATED, "{b}");
         let v = vs_meta_verb(&st, "vs:js", Some(&alice)).await;

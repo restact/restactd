@@ -841,7 +841,7 @@ verbs_matrix() { # verbs_matrix <label> [KEY=VAL env...]
   local p="$1"; shift
   local A="Authorization: Bearer $(mint alice)" Bo="Authorization: Bearer $(mint bob)" JSJ='Content-Type: text/javascript'
   local SRC1='function invoke(i){ return "one"; }' SRC2='function invoke(i){ return "two"; }'
-  local M='kind=action&exec=public&lang=text/javascript'
+  local M='exec=public&lang=text/javascript'
   VQ_DATA="$(mktemp -d "${TMPDIR:-/tmp}/restact-quota-verbs.XXXXXX")"
   kill "$HOST" 2>/dev/null; wait "$HOST" 2>/dev/null
   env RESTACT_DATA_DIR="$VQ_DATA" RESTACT_JS_RUNNER_WASM="$JS_RUNNER" RESTACT_JWT_SECRET="$SECRET" RESTACT_OBJECT_BINDING=implicit RESTACT_QUOTA_VERBS=2 "$@" ./target/debug/restactd >"$LOG" 2>&1 &

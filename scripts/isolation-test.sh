@@ -222,7 +222,8 @@ min5() { local m="" v; for _ in 1 2 3 4 5; do v=$(call_ms); { [ -z "$m" ] || [ "
 call_ms >/dev/null  # one call before the baseline
 BASE="$(min5)"
 for i in $(seq 1 60); do
-  curl -gs -o /dev/null -X POST -H 'Content-Type: text/javascript' --data-binary "function invoke(i){ return \"v$i\"; }" "$B/act/modules?verb=many:v$i&kind=action&lang=text/javascript&$WALL"
+  c=$(curl -gs -o /dev/null -w '%{http_code}' -X POST -H 'Content-Type: text/javascript' --data-binary "function invoke(i){ return \"v$i\"; }" "$B/act/modules?verb=many:v$i&kind=action&lang=text/javascript&$WALL")
+  [ "$c" = 201 ] || bad "setup: deploy of many:v$i answered $c, want 201"
 done
 code "the 60th extra script verb is deployed" 200 -X POST --data-binary 'x' "$B/act/many:v60"
 MANY="$(min5)"
