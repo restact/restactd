@@ -1688,7 +1688,7 @@ bridge-side, so one rule holds on every path-shaped argument.
 
 | Tool | Host call | Gate |
 |---|---|---|
-| `get_verb {object, verb, source?}` | `GET :meta`, `GET :policy`, `GET :props` (only with `data-properties`, or `verb-conditional-requests` for the validator), with `source: true` `GET :code` | read |
+| `get_verb {object, verb, source?}` | `GET :meta`, `GET :policy`, `GET :props` (only with `data-properties`), with `source: true` `GET :code` | read |
 | `verb_history {object, verb}` | `GET :history` (newest first, unreordered) | read |
 | `rollback_verb {object, verb, sha256, sourceSha256?, sourceMediaType?}` | `POST :rollback` | `ALLOW_DEPLOY` |
 | `set_verb_policy {object, verb, policy}` | `PUT :policy` | `ALLOW_VERB_ADMIN` |
@@ -1699,7 +1699,7 @@ bridge-side, so one rule holds on every path-shaped argument.
   string) and bounded by `RESTACT_MCP_MAX_SOURCE_BYTES` (positive integer, default 262144, inclusive,
   counts bytes). Over the bound is a tool error naming the knob, never a truncation, and the read is
   abandoned at the bound so a huge source is not held whole. A non-UTF-8 body is a tool error.
-- **`get_verb` returns `props`** (the data properties with `default`/`acl`, which `:meta` never carries) from `GET :props`, read only when the host advertises `data-properties` (or `verb-conditional-requests`, which needs the validator); otherwise the feature is absent and nothing is said. Unlike policy, where only 401/403 is soft, any non-2xx on props becomes `propsUnreadable` ("HTTP n", or "no status"), so a verb stays readable when its properties are not. A `meta` member already named `policy` or `props` wins; the facet read then lands under `policyFacet`/`propsFacet`.
+- **`get_verb` returns `props`** (the data properties with `default`/`acl`, which `:meta` never carries) from `GET :props`, read only when the host advertises `data-properties`; otherwise the feature is absent and nothing is said. Unlike policy, where only 401/403 is soft, any non-2xx on props becomes `propsUnreadable` ("HTTP n", or "no status"), so a verb stays readable when its properties are not. A `meta` member already named `policy` or `props` wins; the facet read then lands under `policyFacet`/`propsFacet`. The other members the bridge adds (`reachable`, `policyUnreadable`, `propsUnreadable`, `source`, `etags`) replace a `meta` member of the same name.
 - **`get_verb` also returns the policy** (`:meta` carries none). On 401/403 the answer keeps the
   meta (and source) and says the policy was "not readable"; any other policy failure is a tool
   error.

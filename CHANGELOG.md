@@ -241,6 +241,7 @@ Other new limits and refusals are marked **Breaking** below.
 - With `RESTACT_QUOTA_STORAGE_BYTES` set, bytes that a call tree wrote stay charged until the call ends after a native verb deletes their object or removes the binary value, as they do after a Wasm or script verb. Before, the tree could write that many bytes again, past the cap.
 - A compile-cache write is no longer skipped because a child process that was just starting still held a copy of the released lock. A compile slot is freed at once for the same reason.
 - `restact mcp` reports a successful answer that is not JSON from the object listing, a verb management call, a registration or a deploy as an error, in tools and in `resources/list`, and says when a write may have been applied.
+- `restact mcp`'s `get_verb` reads a verb's `props` only when the server advertises `data-properties`.
 - `restact mcp` resolves a relative `Location` against the URL of the request that returned it, so its `get_object` hint names the right object under a path prefix.
 - `restact` and `restact mcp` name the target of a redirect they refuse without its userinfo, query or fragment. They used to print the `Location` as sent, signed query strings and passwords included.
 - `restact context` and `restact grant` write through a symlinked `config.toml` and keep the link. A save used to replace the link with a regular file and leave its target unchanged.

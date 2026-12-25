@@ -11015,8 +11015,9 @@ mod non_json_reply_tests {
 
     const DISCOVERY: &str = "/.well-known/restact";
     const BINARY: &[u8] = b"\xff\xfe\x00BINARY-MARKER";
-    const FEATURES: [&str; 10] = [
+    const FEATURES: [&str; 11] = [
         "binary-values",
+        "data-properties",
         "verb-private-default",
         "verb-conditional-requests",
         "conditional-requests",

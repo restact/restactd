@@ -121,7 +121,7 @@ async fn resolve_route_conditional(
         Err(timed_out) => return Ok(Err(timed_out)),
     };
     let conditional = doc.service.has_feature(restact::host::VERB_CONDITIONAL_REQUESTS);
-    let props = conditional || doc.service.has_feature(DATA_PROPERTIES);
+    let props = doc.service.has_feature(DATA_PROPERTIES);
     resolve_in(host, bearer, &doc, &route).await.map(|r| Ok((r, conditional, props)))
 }
 
@@ -517,7 +517,7 @@ async fn get_verb(
 
     // `meta` carries no data-property default/acl and no other tool reads them, so the body
     // is returned here; the same GET supplies the `if_match` validator.
-    // Read only where the host offers data properties (or the validator is wanted); else the feature is absent.
+    // Read only where the host offers data properties; else the feature is absent.
     if read_props {
         let reply = call.verb_get(route, "props").await;
         if let Some(result) = tools::not_json_error("GET", &format!("/act/{route}/props"), false, &reply) {
