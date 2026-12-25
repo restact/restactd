@@ -44,7 +44,9 @@ curl -gsS -X POST --data-binary 'input' -H "Idempotency-Key: pay-42" \
 - A replay with the same key returns the **original** result — safe against
   network flakes and duplicated agents. A synchronous run that ended in an error
   normally keeps no result, so a repeat after a `500`, `503` or `504` runs the
-  action again.
+  action again. A write refused by a declared property's `acl` or `final`
+  (`403` `forbidden`, `409` `property-final`) is the exception: that refusal
+  replays, so use a new key after you fixed the cause.
 - A repeat while the first request is still running → `409` `request-in-flight`
   with `Retry-After: 1` (repeat with the same key, no sooner than that); once it has
   finished, a repeat replays its result whatever the body. A request whose
