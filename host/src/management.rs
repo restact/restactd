@@ -1044,10 +1044,11 @@ pub(crate) fn verb_section<R>(
 }
 
 /// A strong comparison of an `If-Match` value against the current validator
-/// (RFC 9110 §13.1.1): `*` matches an existing representation, a comma list
-/// matches when any member is byte-equal, a weak tag never matches.
-fn if_match_admits(im: &str, current: &str) -> bool {
-    im.trim() == "*" || im.split(',').any(|t| t.trim() == current)
+/// (RFC 9110 §13.1.1): `*` matches, because every caller has already found the verb, a comma list
+/// matches when any member is byte-equal, a weak tag never matches. `None` is a verb whose code is
+/// lost: it has no validator, so only `*` admits a write.
+fn if_match_admits(im: &str, current: Option<&str>) -> bool {
+    im.trim() == "*" || current.is_some_and(|c| im.split(',').any(|t| t.trim() == c))
 }
 
 /// An `If-Match` that is present but not visible ASCII can never match a tag, so
@@ -1158,7 +1159,9 @@ fn props_json(props: &[store::PropertyDefRecord]) -> serde_json::Value {
 
 /// Whether `route` resolves to a source-language verb.
 fn is_script_verb(state: &Arc<AppState>, route: &str) -> bool {
-    state.exec.verb_info(route).is_some_and(|i| i.source_media_type != "application/wasm")
+    state.exec.verb_info(route).is_some_and(|i| {
+        !["application/wasm", crate::wasm_exec::NATIVE_SOURCE_MEDIA_TYPE].contains(&i.source_media_type.as_str())
+    })
 }
 
 /// What `GET …/code` returns by default: bytes, hash and media type of the source for a source-language verb, else
@@ -2581,7 +2584,7 @@ fn save_override(
         Err(()) => return bad_if_match(route),
         Ok(None) => {}
         Ok(Some(im)) => match current_code_etag(state, route) {
-            Ok(cur) if if_match_admits(im, cur.as_deref().unwrap_or_default()) => {}
+            Ok(cur) if if_match_admits(im, cur.as_deref()) => {}
             Ok(_) => return precondition_failed(route),
             Err(e) => return read_fault_problem(crate::wasm_exec::STORE_FAULT_DETAIL, &e, route),
         },
@@ -3106,10 +3109,10 @@ fn property_op_locked(
                 Err(()) => return bad_if_match(route),
             } {
                 let cur = match current_code_etag(state, route) {
-                    Ok(cur) => cur.unwrap_or_default(),
+                    Ok(cur) => cur,
                     Err(e) => return read_fault_problem(crate::wasm_exec::STORE_FAULT_DETAIL, &e, route),
                 };
-                if !if_match_admits(im, &cur) {
+                if !if_match_admits(im, cur.as_deref()) {
                     return problem(
                         // MOD-E1: pair the 412 with `precondition-failed` (consistent
                         // with the data plane), not `conflict` — which maps to 409 and
@@ -3170,7 +3173,7 @@ fn property_op_locked(
             } {
                 let current = stored_etag.map_or_else(|| current_code_etag(state, route), |tag| Ok(Some(tag)));
                 match current {
-                    Ok(current) if current.as_deref().is_some_and(|c| if_match_admits(im, c)) => {}
+                    Ok(current) if if_match_admits(im, current.as_deref()) => {}
                     Ok(_) => return precondition_failed(route),
                     Err(e) => return read_fault_problem(crate::wasm_exec::STORE_FAULT_DETAIL, &e, route),
                 }
@@ -3217,7 +3220,7 @@ fn property_op_locked(
                 Ok(v) => v,
                 Err(()) => return bad_if_match(route),
             } {
-                if !if_match_admits(im, &json_facet_etag(&policy_json(&policy))) {
+                if !if_match_admits(im, Some(&json_facet_etag(&policy_json(&policy)))) {
                     return precondition_failed(route);
                 }
             }
@@ -3288,7 +3291,7 @@ fn property_op_locked(
                 Err(()) => return bad_if_match(route),
             } {
                 let cur = state.exec.verb_props(route).map(|p| json_facet_etag(&props_json(&p)));
-                if !cur.is_some_and(|c| if_match_admits(im, &c)) {
+                if !cur.is_some_and(|c| if_match_admits(im, Some(&c))) {
                     return precondition_failed(route);
                 }
             }
@@ -3382,7 +3385,7 @@ fn property_op_locked(
                 Err(()) => return bad_if_match(route),
             } {
                 match current_code_etag(state, route) {
-                    Ok(current) if current.as_deref().is_some_and(|c| if_match_admits(im, c)) => {}
+                    Ok(current) if if_match_admits(im, current.as_deref()) => {}
                     Ok(_) => return precondition_failed(route),
                     Err(e) => return read_fault_problem(crate::wasm_exec::STORE_FAULT_DETAIL, &e, route),
                 }

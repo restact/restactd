@@ -30,7 +30,7 @@ invalidates the code tag, or the reverse). `If-Match` is honoured on
 (compared with the current code tag — use the `ETag` of the default, source
 representation of `GET …/code`, not of an `Accept: application/wasm` read);
 a stale tag → `412 precondition-failed`,
-nothing changes. Without the feature only `PUT …/code` honours `If-Match` and
+nothing changes; `*` matches every verb that exists, lost code included. Without the feature only `PUT …/code` honours `If-Match` and
 the others ignore it, so never rely on it there. The tag names the stored code,
 so a guarded `PUT …/code` may upload another language. Preconditions are checked after
 authorization: no right → `401`/`403`, never `412`.
