@@ -299,6 +299,31 @@ object, the default) or `shared` (one value on the definition ancestor). A decla
 set `final` to make a property write-once and restrict reads and writes with an ACL. When another verb declares the
 same name for the same objects, the save can be refused ([Overlapping declarations](http-api.md#overlapping-declarations)).
 
+### A refused write of a declared property ends the call
+
+A write or removal that a declared property's `acl` (`forbidden`) or `final` (`property-final`) refuses ends
+the verb's call, on every tier and also when the verb catches the error:
+
+- The verb still receives the error and may finish, but the call answers with that refusal, whatever the
+  verb returns or throws. The first such refusal is the answer.
+- Every later write, `compose` and `publish` of the call is refused with the same error.
+- The writes the call still held are dropped, with their events and lifecycle hooks.
+- A trap, a timeout or a resource limit after the refusal still decides the answer.
+- Only the verb whose write was refused ends. A verb that composed it receives the refusal as an ordinary error,
+  may catch it and keeps its own writes.
+
+A write to another object that already committed stays. At the default `conditional` level `set-at`, `remove-at`,
+`set-at-if`, `set-bytes-at` and `delete-at` commit when they are called, so one made before the refusal is not
+undone. Under `atomic-invocation`, and in an HTTP verb, those writes are held and dropped too.
+
+One case is found only when the call commits: another verb set the same `final` property after this verb wrote it, for
+example one that this verb composed. The write is then discarded and the call answers as it would without it
+([Store failures at commit](http-api.md#store-failures-at-commit)).
+
+Other refusals stay the verb's to handle: the object's own policy, a reserved name, the caller's write scope, a size
+limit, a failed compare-and-swap, and the `not-found` that a caller gets for an object it may not read. To avoid the
+refusal, read a `final` property before you write it.
+
 The [`render-html`](../examples/render-html) example is the reference consumer: it reads
 `this.document` (Markdown) and returns HTML.
 
@@ -480,9 +505,10 @@ where to read them.
 
 ### Distinguishing host errors (both scripting tiers)
 
-A host-capability error, such as a write-ACL denial, a `final` property or a failed
-compare-and-swap, is thrown as an ordinary catchable exception (`Error` in JS, `RuntimeError` in
-Python). It has no `.code` property. The structured code travels inside the message, delimited by
+A host-capability error, such as a denied write or a failed compare-and-swap, is thrown as an ordinary
+catchable exception (`Error` in JS, `RuntimeError` in Python). Catching one does not always save the call:
+[a write refused by a declared property's `acl` or `final`](#a-refused-write-of-a-declared-property-ends-the-call)
+ends it anyway. The exception has no `.code` property. The structured code travels inside the message, delimited by
 SOH (`U+0001`), written `\u0001` below:
 
 ```text

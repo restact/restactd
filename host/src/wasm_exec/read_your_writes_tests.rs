@@ -478,13 +478,12 @@ fn a_set_the_swapped_matcher_member_admits_succeeds_at_the_call() {
         r.seed("t/o", json!({"value": "v1", "editor": "bob"}));
         r.put("t/o:run", &[json!({"name": "value", "acl": {"write": ["prop:editor"]}})]);
         let swap = json!({"op": "set-at-if", "name": "editor", "value": "alice", "expected": "bob"});
-        let out = r.run("t/o:run", &[set("early"), swap, set("v2"), get()]).map_err(|e| format!("{e:?}"));
-        // The first `set` is the control: the matcher refuses alice while `editor` is bob.
-        let ok = matches!(&out, Ok(s) if s.starts_with("ERR:forbidden:") && s.matches("ERR:").count() == 1
-            && s.ends_with(";get=v2;"));
-        if !ok {
-            f.0.push(format!("{at}: got {out:?}"));
+        // The control: the matcher refuses alice while `editor` is bob, which ends that call.
+        let early = r.run("t/o:run", &[set("early")]);
+        if early.is_ok() {
+            f.0.push(format!("{at}: the control was admitted: {early:?}"));
         }
+        f.out(&at, r.run("t/o:run", &[swap, set("v2"), get()]), "get=v2;");
         f.eq(&at, "stored editor", r.stored("t/o", "editor"), json!("alice"));
         f.eq(&at, "stored value", r.stored("t/o", "value"), json!("v2"));
     }
@@ -547,8 +546,9 @@ fn the_storage_cap_holds_on_an_object_the_swap_created() {
 #[test]
 fn a_swap_on_an_object_another_principal_created_keeps_its_owner() {
     let mut f = Fails::default();
-    for (leg, level) in matrix(&[COND]) {
-        let at = format!("{leg:?}");
+    // The refused `q` ends its call, so the bytes write is read in a call without it.
+    for ((leg, level), with_q) in matrix(&[COND]).into_iter().flat_map(|c| [(c, false), (c, true)]) {
+        let at = format!("{leg:?} with_q={with_q}");
         let r = Rig::build(leg, level, None, Some(1000), true);
         // Bob's holdings leave little of his cap; alice holds nothing.
         // Only binary values count toward the storage cap.
@@ -569,26 +569,29 @@ fn a_swap_on_an_object_another_principal_created_keeps_its_owner() {
         r.put_with("t/o:run", &decls, json!({"allowed_calls": ["t/o:kid"], "action_calls": ["t/o:kid"]}));
         r.put_with("t/o:kid", &decls, json!({"owner": "bob", "execute": ["public"], "runs_as_owner": true}));
         let create = serde_json::to_string(&json!([{"op": "set", "name": "made", "value": "b"}])).unwrap();
-        let ops = [
+        let mut ops = vec![
             get(),
             json!({"op": "compose", "route": "t/o:kid", "input": create}),
             swap_new(),
             json!({"op": "body", "value": "|"}),
-            json!({"op": "set", "name": "q", "value": "w"}),
-            mark(),
-            bytes_own("a", 500),
-            mark(),
         ];
-        let out = r.run("t/o:run", &ops);
-        let parts: Vec<String> = match &out {
-            Ok(s) => s.split_terminator('|').map(str::to_string).collect(),
-            Err(e) => vec![format!("{e:?}")],
-        };
-        f.eq(&at, "load and swap", parts.first().cloned().unwrap_or_default(), "get=<none>;".to_string());
-        let q = parts.get(1).is_some_and(|p| p.starts_with("ERR:forbidden:"));
-        let bytes = parts.get(2).is_some_and(|p| p.starts_with("ERR:quota:"));
-        if !(q && bytes) {
-            f.0.push(format!("{at}: owner-only set and bob-charged write, got {out:?}"));
+        if with_q {
+            ops.push(json!({"op": "set", "name": "q", "value": "w"}));
+            let out = r.run("t/o:run", &ops).map_err(|e| format!("{e:?}"));
+            if !matches!(&out, Err(e) if e.contains("may not write property 'q'")) {
+                f.0.push(format!("{at}: owner-only set, got {out:?}"));
+            }
+        } else {
+            ops.extend([bytes_own("a", 500), mark()]);
+            let out = r.run("t/o:run", &ops);
+            let parts: Vec<String> = match &out {
+                Ok(s) => s.split_terminator('|').map(str::to_string).collect(),
+                Err(e) => vec![format!("{e:?}")],
+            };
+            f.eq(&at, "load and swap", parts.first().cloned().unwrap_or_default(), "get=<none>;".to_string());
+            if !parts.get(1).is_some_and(|p| p.starts_with("ERR:quota:")) {
+                f.0.push(format!("{at}: bob-charged write, got {out:?}"));
+            }
         }
         f.eq(&at, "stored owner", r.stored("t/o", "$owner"), json!("bob"));
         f.eq(&at, "stored q", r.stored("t/o", "q"), Value::Null);
