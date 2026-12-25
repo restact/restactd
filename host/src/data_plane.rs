@@ -6,8 +6,9 @@
 //! quota. Reserved `@`-namespace paths and `$`-prefixed system fields are refused.
 
 use super::*;
-use crate::http_util::{is_json_media_type, is_single_media_type};
+use crate::http_util::{is_json_media_type, is_single_media_type, json_bytes_response};
 use crate::preconditions::ReadPrecondition;
+use crate::site_checks::judge::Judge;
 use crate::write_rules::{check_members, check_object_path, Members};
 
 /// A data-plane PUT whose body is JSON (not the binary blob path) and repeats a member name
@@ -110,6 +111,12 @@ pub(crate) fn data_plane_op(
         Method::GET => {
             // One `get_attrs` → binary | JSON | absent: a single read branches on `$blob`.
             use crate::executors::ObjectRepr;
+            // The site's checks on this read (ADR-0221). A host with none tests one `Option` here.
+            let checked = state.site_checks.as_deref().map(|checks| (checks, format!("{object_path}:get")));
+            let judge = checked.as_ref().and_then(|(checks, route)| {
+                Some(Judge { covering: checks.covering(route, false)?, route, caller: principal })
+            });
+            // Each value is judged before its tag is compared, so a refused read is never a 304 or a 412.
             match state.exec.object_get_repr(object_path, principal) {
                 ObjectRepr::Binary { content_type: ct, bytes, etag } => {
                     // Blob reads are ACL-gated per principal, so only a PRIVATE
@@ -119,8 +126,15 @@ pub(crate) fn data_plane_op(
                     // `Vary: Authorization` keys that private cache on the bearer
                     // token, so a shared browser can't serve one principal's blob
                     // to the next login within max-age.
-                    let cache = HeaderValue::from_static("private, max-age=3600");
+                    // A covered value is revalidated, so its next use is judged again.
+                    let cache = HeaderValue::from_static(match judge {
+                        Some(_) => "private, no-cache",
+                        None => "private, max-age=3600",
+                    });
                     let vary = HeaderValue::from_static("authorization");
+                    if let Some(Err(e)) = judge.as_ref().map(|j| j.stored_read(&bytes, &ct)) {
+                        return invoke_error_to_problem(object_path, e);
+                    }
                     match pre.evaluate_read(Some(&etag)) {
                         Ok(()) => {}
                         Err(ReadPrecondition::Invalid(m)) => {
@@ -164,6 +178,19 @@ pub(crate) fn data_plane_op(
                     resp
                 }
                 ObjectRepr::Json(attrs, etag) => {
+                    let map: serde_json::Map<String, serde_json::Value> = attrs.into_iter().collect();
+                    let members = serde_json::Value::Object(map);
+                    // Serialized once, so the judged bytes are the sent bytes.
+                    let judged = match &judge {
+                        None => Err(members),
+                        Some(judge) => {
+                            let bytes = serde_json::to_vec(&members).unwrap_or_default();
+                            if let Err(e) = judge.stored_read(&bytes, "application/json") {
+                                return invoke_error_to_problem(object_path, e);
+                            }
+                            Ok(bytes)
+                        }
+                    };
                     // Conditional GET (ADR-0013 `conditional`): the ADR-0148 tag; an
                     // `If-None-Match` hit is a 304 (cache revalidation).
                     match pre.evaluate_read(Some(&etag)) {
@@ -181,8 +208,10 @@ pub(crate) fn data_plane_op(
                             return r;
                         }
                     }
-                    let map: serde_json::Map<String, serde_json::Value> = attrs.into_iter().collect();
-                    let mut resp = json_response(StatusCode::OK, serde_json::Value::Object(map));
+                    let mut resp = match judged {
+                        Ok(bytes) => json_bytes_response(StatusCode::OK, bytes),
+                        Err(members) => json_response(StatusCode::OK, members),
+                    };
                     if let Ok(hv) = HeaderValue::from_str(&etag) {
                         resp.headers_mut().insert(axum::http::header::ETAG, hv);
                     }
