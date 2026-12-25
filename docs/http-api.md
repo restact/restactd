@@ -112,7 +112,8 @@ caller who may not run the verb gets the `403`, `404`, `405` or `429` it would g
 nothing of what the verb declares. The refusal also comes before a keyed replay, an async `202` and a signed
 delivery's replay claim, so a re-sent request with an added parameter is `400`, not the stored answer. For the same reason a request with a
 query gets the `503` of a `readers:` rule that cannot be checked, not the stored answer or a `202`. An object path
-has its own list: see [Query parameters on an object path](#query-parameters-on-an-object-path).
+has its own list: see [Query parameters on an object path](#query-parameters-on-an-object-path). A verb's
+properties (`…:verb/code` and the others) [take none](#query-parameters-on-a-verb-property).
 
 #### Query parameters on an object path
 
@@ -254,11 +255,9 @@ parameter changes no answer decided before this refusal: a caller refused for la
 precondition, gets the same answer with it. Check that discovery advertises the token before sending it: a server
 without the feature may not refuse a parameter it does not know, and would then delete the verbs.
 
-The parameter belongs to the object. On a [verb property](#verb-properties), such as
-`DELETE /act/<obj>:<verb>/code?_cascade=refuse`, it is `400` `invalid-input` naming `_cascade`, with any value and
-any method but `OPTIONS`, and nothing changes: ignored there, it would remove a verb for a client that asked for the
-opposite. The `401` or `403` that the credential alone decides, and the `403` for a write to a server-provided verb,
-come first.
+The parameter belongs to the object. On a verb property, such as `DELETE /act/<obj>:<verb>/code?_cascade=refuse`, it is
+`400` `invalid-input` with any value, as [every parameter is there](#query-parameters-on-a-verb-property), and nothing
+changes: ignored, it would remove a verb for a client that asked for the opposite.
 
 Boundaries:
 
@@ -1032,6 +1031,19 @@ curl -i localhost:8080/act/docs:summarize/policy               # -> 200, ETag: "
 curl -X PUT -H 'If-Match: "<tag>"' -H 'Content-Type: application/json' \
      --data-binary '{"read":"public"}' localhost:8080/act/docs:summarize/policy   # -> 204, or 412 if changed
 ```
+
+#### Query parameters on a verb property
+
+No property takes a query parameter. A request that carries one is refused `400` `invalid-input`, with the name in
+`detail` and in `errors[0].source.parameter`, and nothing changes. This holds for every property and every method but
+`OPTIONS`, which does not read the query. Names are compared after decoding, an empty name (`?=x`) is a name too, and a
+refusal never repeats the value. Of several names it reports `access_token` or one that starts with `_` first, else the
+first sent.
+
+The request alone decides it, so the answer is the same whether or not the verb exists or the caller may read it. An
+unknown property name, or a method the property lacks, is `400` with a parameter and `404` or `405` without one. These
+answers come first: the `401` or `403` that the credential alone decides, the `403` for a write to a server-provided
+verb, the `501` for a nested verb path, and the `400` for a body that repeats a member name or holds U+0000.
 
 #### Overlapping declarations
 

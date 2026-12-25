@@ -96,7 +96,7 @@ A verb deployed with `http=true` answers with a status, header fields and conten
 Rules that bite:
 - A query name the request does not take is `400`. Plain `GET`/`PUT`/`DELETE` take none; `?meta=policy` takes `raw` too;
   a stream takes `scope` and `after`; the listing takes `prefix`, `pageSize`, `pageToken`, `filter`, `readMask`/`read_mask`;
-  an accessor takes `input` (function only) and its `request_query` names (`*` drops the rest). Never `access_token` or `_` names, except `_cascade=refuse` on `DELETE` of an object (check the feature token first); on `…:verb/code` and the other verb properties it is `400`.
+  an accessor takes `input` (function only) and its `request_query` names (`*` drops the rest). Never `access_token` or `_` names, except `_cascade=refuse` on `DELETE` of an object (check the feature token first). `…:verb/code` and the other verb properties take no parameter at all: any is `400` and nothing changes.
 - The first writer becomes `$owner`. By default anyone can read and only
   the owner can write or delete. Undeclared properties follow the effective
   object policy. Set `$policy.read` to keep data private.
