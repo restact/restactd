@@ -517,6 +517,7 @@ workspace "restactd" "Architecture of the restactd reference server." {
         cli.core.grantcmd -> cli.core.config "uses"
         cli.core.grantcmd -> cli.core.grant "uses"
         cli.core.grantcmd -> cli.core.output "uses"
+        cli.core.host -> cli.core.cmdargs "uses"
         cli.core.host -> cli.core.discovery "uses"
         cli.core.host -> cli.core.problem "uses"
         cli.core.http_verb -> cli.core.discovery "uses"
