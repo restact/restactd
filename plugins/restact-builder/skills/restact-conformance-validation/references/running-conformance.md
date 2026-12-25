@@ -132,7 +132,8 @@ stderr do not change; an unknown format exits 2 like an unknown profile.
 - **Single rules:** an unknown deploy parameter is refused and deploys nothing (`OPT/DEPLOY-UNKNOWN-PARAM`; a
   missing `errors` entry is a WARN); an upload without `kind` is refused and deploys nothing
   (`OPT/DEPLOY-KIND-REQUIRED`); a verb property refuses and names a query parameter nobody defined, on the `GET` of
-  each property the server serves and, with the reference upload, on the `DELETE` of a verb's code
+  each property the server serves and, with the reference upload and where `OPTIONS` lists them, on the `PUT` of a
+  verb's policy, which must not change, and the `DELETE` of its code
   (`CORE/VPROP-QUERY`; a missing `errors` entry is a WARN); on the verb-property plane `%7Bid%7D` names the wildcard
   (`OPT/WILDCARD-PROP-01`) and elsewhere an object named `{id}` is an ordinary object
   (`CORE/WILDCARD-NAME-01`); a hook→write→hook chain ends (`OPT/HOOK-CHAIN-BOUND`: its count stays still for 10 s; one still firing

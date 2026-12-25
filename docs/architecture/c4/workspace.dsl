@@ -253,6 +253,7 @@ workspace "restactd" "Architecture of the restactd reference server." {
         r_data_plane_http_util = restactd.host.data_plane -> restactd.host.http_util "uses" "" "Minor"
         r_data_plane_lib = restactd.host.data_plane -> restactd.host.lib "uses" "" "Minor"
         r_data_plane_preconditions = restactd.host.data_plane -> restactd.host.preconditions "uses" "" "Minor"
+        r_data_plane_site_checks = restactd.host.data_plane -> restactd.host.site_checks "uses" "" "Minor"
         r_data_plane_write_rules = restactd.host.data_plane -> restactd.host.write_rules "uses" "" "Minor"
         r_datadir_lock_coordinator = restactd.host.datadir_lock -> restactd.host.coordinator "uses" "" "Minor"
         r_delegation_http_util = restactd.host.delegation -> restactd.host.http_util "uses" "" "Minor"

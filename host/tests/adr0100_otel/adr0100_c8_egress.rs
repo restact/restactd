@@ -23,72 +23,13 @@
 
 #![cfg(feature = "otel")]
 use crate::c8_support;
+use crate::localhost_upstream::LocalhostUpstream;
 use crate::otlp_stub;
 
 use crate::private_tempdir;
 
-use std::io::{Read, Write};
-use std::net::{TcpListener, ToSocketAddrs as _};
-use std::sync::{Arc, Mutex};
-
 use c8_support::{base_env, bearer, collect, deploy_js_llm, dump, send, spans_in, start_js_host, Tp};
 use otlp_stub::{span_name, OtlpStub};
-
-/// A loopback upstream bound to the FIRST address `localhost` resolves to
-/// (the host's egress resolves the connector's `localhost` destination the
-/// same way — `http_tests.rs`'s `LlmStub` precedent). Records every request's
-/// raw head+body and answers `reply` to each, until dropped.
-struct Upstream {
-    port: u16,
-    seen: Arc<Mutex<Vec<String>>>,
-}
-
-impl Upstream {
-    fn start(reply: String) -> Self {
-        let addr = "localhost:0".to_socket_addrs().expect("resolve localhost").next().expect("an address");
-        let listener = TcpListener::bind(addr).expect("bind the upstream stub");
-        let port = listener.local_addr().expect("addr").port();
-        let seen = Arc::new(Mutex::new(Vec::new()));
-        let seen2 = seen.clone();
-        std::thread::spawn(move || {
-            for conn in listener.incoming() {
-                let Ok(mut sock) = conn else { continue };
-                let mut data = Vec::new();
-                let mut buf = [0u8; 16384];
-                loop {
-                    let text = String::from_utf8_lossy(&data).to_string();
-                    if let Some(end) = text.find("\r\n\r\n") {
-                        let len: usize = text[..end]
-                            .lines()
-                            .find_map(|l| {
-                                let (k, v) = l.split_once(':')?;
-                                k.trim().eq_ignore_ascii_case("content-length").then(|| v.trim().parse().ok())?
-                            })
-                            .unwrap_or(0);
-                        if data.len() >= end + 4 + len {
-                            break;
-                        }
-                    }
-                    match sock.read(&mut buf) {
-                        Ok(0) | Err(_) => break,
-                        Ok(n) => data.extend_from_slice(&buf[..n]),
-                    }
-                }
-                if data.is_empty() {
-                    continue;
-                }
-                seen2.lock().unwrap().push(String::from_utf8_lossy(&data).into_owned());
-                let _ = sock.write_all(reply.as_bytes());
-                let _ = sock.flush();
-            }
-        });
-        Self { port, seen }
-    }
-
-    fn requests(&self) -> Vec<String> {
-        self.seen.lock().unwrap().clone()
-    }
-}
 
 fn http_reply(content_type: &str, body: &str) -> String {
     format!(
@@ -128,8 +69,8 @@ fn owner_only() -> serde_json::Value {
 fn c8_pin7_egress_and_llm_requests_carry_no_trace_context() {
     const EGRESS_CANARY: &str = "c8-egress-splice-canary-0f3a";
     const LLM_KEY: &str = "sk-ant-c8-pin7-credential-0123456789";
-    let egress_up = Upstream::start(http_reply("text/plain", "ok"));
-    let llm_up = Upstream::start(http_reply(
+    let egress_up = LocalhostUpstream::start(http_reply("text/plain", "ok"));
+    let llm_up = LocalhostUpstream::start(http_reply(
         "application/json",
         r#"{"content":[{"type":"text","text":"hello c8"}],"model":"claude-3-5-sonnet","stop_reason":"end_turn","usage":{"input_tokens":5,"output_tokens":3}}"#,
     ));

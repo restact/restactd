@@ -9669,7 +9669,8 @@ fn unknown_deploy_parameter(c: &Client, route: &str) -> Result<Should, String> {
 
 /// Core "Verb properties (the program itself)": a parameter that nobody defined for a property is refused and named,
 /// and changes nothing. Asked of each property that serves `GET` and, where the server `deploys` by the reference
-/// upload, of the `DELETE` of a verb's code. The `errors` entry naming the parameter is a SHOULD.
+/// upload, of the `PUT` of a verb's policy and the `DELETE` of its code. The `errors` entry naming the parameter is a
+/// SHOULD.
 fn property_query_check(c: &Client, deploys: bool) -> Result<Should, String> {
     let mut asked = false;
     let mut unnamed = None;
@@ -9679,18 +9680,20 @@ fn property_query_check(c: &Client, deploys: bool) -> Result<Should, String> {
             continue;
         }
         asked = true;
-        unnamed = property_refuses_query(c, "GET", &path)?.or(unnamed);
+        unnamed = property_refuses_query(c, "GET", &path, None)?.or(unnamed);
     }
-    if deploys && property_offers(c, "conf:wc", "code", "DELETE")? {
+    let puts = deploys && property_offers(c, "conf:wc", "policy", "PUT")?;
+    let deletes = deploys && property_offers(c, "conf:wc", "code", "DELETE")?;
+    if puts || deletes {
         let route = format!("confvprop{}:v", run_uid());
-        let outcome = property_query_delete(c, &route);
+        let outcome = property_query_writes(c, &route, puts, deletes);
         remove_fixtures(c, &[], &[&format!("/act/{route}/code")]);
         asked = true;
         unnamed = outcome?.or(unnamed);
     }
     if !asked {
         return Err(format!(
-            "{UNAVAILABLE}no verb property answered a GET for conf:wc, and none can be asked to DELETE"
+            "{UNAVAILABLE}no verb property answered a GET for conf:wc, and none can be asked to PUT or DELETE"
         ));
     }
     Ok(Should(unnamed))
@@ -9706,23 +9709,38 @@ fn property_offers(c: &Client, route: &str, property: &str, method: &str) -> Res
     }
 }
 
-fn property_query_delete(c: &Client, route: &str) -> Result<Option<String>, String> {
+fn property_query_writes(c: &Client, route: &str, puts: bool, deletes: bool) -> Result<Option<String>, String> {
     let wc = fixture("RESTACT_FIX_WC")?;
     let path = format!("/act/modules?verb={route}&kind=function");
     deploy_replaced(&c.send("POST", &path, &[("content-type", "application/wasm")], Some(&wc))?)?;
-    let unnamed = property_refuses_query(c, "DELETE", &format!("/act/{route}/code"))?;
-    status(&c.send("GET", &qin(&format!("/act/{route}"), "a"), &[], None)?, 200)
-        .map_err(|e| format!("a refused DELETE of a verb's code removed the verb: {e}"))?;
+    let mut unnamed = None;
+    if puts {
+        let path = format!("/act/{route}/policy");
+        // A server may take the PUT and not serve the policy to a GET, so there is then nothing to compare.
+        let policy = || c.send("GET", &path, &[], None).map(|r| (r.status == 200).then(|| json_of(&r)));
+        let before = policy()?;
+        let sent = br#"{"execute":["owner","role:confvprop"]}"#;
+        unnamed = property_refuses_query(c, "PUT", &path, Some(sent))?;
+        if before.is_some() && policy()? != before {
+            return Err("a refused PUT of a verb's policy changed the policy".into());
+        }
+    }
+    if deletes {
+        unnamed = property_refuses_query(c, "DELETE", &format!("/act/{route}/code"), None)?.or(unnamed);
+        status(&c.send("GET", &qin(&format!("/act/{route}"), "a"), &[], None)?, 200)
+            .map_err(|e| format!("a refused DELETE of a verb's code removed the verb: {e}"))?;
+    }
     Ok(unnamed)
 }
 
 /// Sends `method` to a property with each kind of unknown name. `Some` is a refusal with no `errors` entry for it.
-fn property_refuses_query(c: &Client, method: &str, path: &str) -> Result<Option<String>, String> {
+fn property_refuses_query(c: &Client, method: &str, path: &str, body: Option<&[u8]>) -> Result<Option<String>, String> {
     const VALUE: &str = "conf-secret-value";
+    let headers: &[(&str, &str)] = if body.is_some() { &[("content-type", "application/json")] } else { &[] };
     let mut unnamed = None;
     for (sent, name) in [("zz", "zz"), ("%7Az", "zz"), ("access_token", "access_token"), ("_x", "_x"), ("%5Fx", "_x")] {
         let what = format!("{method} {path}?{sent}=");
-        let r = c.send(method, &format!("{path}?{sent}={VALUE}"), &[], None)?;
+        let r = c.send(method, &format!("{path}?{sent}={VALUE}"), headers, body)?;
         vnd_problem(&r, 400, "invalid-input").map_err(|e| format!("{what}: {e}"))?;
         detail_names(&r, name).map_err(|e| format!("{what}: {e}"))?;
         if r.body.contains(VALUE) {
