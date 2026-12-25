@@ -53,6 +53,28 @@ enum Fault {
     PathInBobToken,
     /// Tokens hold bytes a URL must encode, and are bound to their prefix.
     OpaqueTokens,
+    /// One later page is answered `503` with no `Retry-After`.
+    UnavailableBare,
+    /// Every page is empty, under a token never used before.
+    EmptyForever,
+    /// 600 empty pages before the first object, and 600 more before the second.
+    LongEmptyRuns,
+    /// One entry a page, tokens bound to their prefix, as the next four.
+    Bound,
+    /// An empty page comes first.
+    BoundEmptyFirst,
+    BoundDescending,
+    /// A prefix with a leading '/' gets its first page whole.
+    BoundUneven,
+    /// A prefix with a leading '/' lists one object more, on its last page.
+    BoundSlashedExtra,
+}
+
+impl Fault {
+    fn bound(self) -> bool {
+        use Fault::{Bound, BoundDescending, BoundEmptyFirst, BoundSlashedExtra, BoundUneven};
+        matches!(self, Bound | BoundEmptyFirst | BoundDescending | BoundUneven | BoundSlashedExtra)
+    }
 }
 
 const OPAQUE: &str = "t+&%#/=:";
@@ -101,8 +123,14 @@ impl State {
         if token.is_some() {
             self.followed += 1;
         }
-        if self.followed > RUNAWAY {
+        // The long runs are followed once for every listing the check reads.
+        let runaway = if fault == Fault::LongEmptyRuns { 4 * RUNAWAY } else { RUNAWAY };
+        if self.followed > runaway {
             return problem(500, "internal");
+        }
+        if fault == Fault::UnavailableBare && self.followed == 1 && self.throttled == 0 {
+            self.throttled += 1;
+            return problem(503, "unavailable");
         }
         let throttle = match fault {
             Fault::AlwaysThrottles => Some((429, "0")),
@@ -123,14 +151,15 @@ impl State {
             Some(None) => return problem(400, "invalid-input"),
             other => other.flatten(),
         };
-        let prefix = req.query("prefix").unwrap_or_default();
-        let prefix = prefix.strip_prefix('/').unwrap_or(&prefix);
+        let raw = req.query("prefix").unwrap_or_default();
+        let slashed = raw.starts_with('/');
+        let prefix = raw.strip_prefix('/').unwrap_or(&raw);
         let bad_segment = |s: &str| s.is_empty() || s.starts_with('@');
         if !prefix.is_empty() && (!prefix.ends_with('/') || prefix.split_terminator('/').any(bad_segment)) {
             return problem(400, "invalid-input");
         }
         let leaks_to_all = matches!(fault, Fault::Leaks | Fault::LeaksBehindNumber);
-        let entries: Vec<Value> = self
+        let mut entries: Vec<Value> = self
             .objects
             .iter()
             .filter(|(path, _)| path.starts_with(prefix))
@@ -150,6 +179,12 @@ impl State {
                 entry
             })
             .collect();
+        if fault == Fault::BoundDescending {
+            entries.reverse();
+        }
+        if fault == Fault::BoundSlashedExtra && slashed && !prefix.is_empty() {
+            entries.push(json!({"path": format!("{prefix}3"), "properties": 1}));
+        }
         let endless = fault == Fault::Endless || (fault == Fault::EndlessForBob && who == "bob");
         let one = |at: usize| entries.iter().skip(at).take(1).cloned().collect::<Vec<_>>();
         let number = |t: &str| -> Option<usize> { t.strip_prefix('p').unwrap_or(t).split('~').next()?.parse().ok() };
@@ -160,6 +195,11 @@ impl State {
                 self.opaque_followed += 1;
                 at
             }
+            Some(t) if fault.bound() => {
+                let held = t.strip_prefix('b').and_then(|r| r.split_once(':')).filter(|(_, p)| *p == prefix);
+                let Some(at) = held.and_then(|(n, _)| n.parse().ok()) else { return problem(400, "invalid-input") };
+                at
+            }
             t => t.as_deref().and_then(number).unwrap_or(0),
         };
         let more = at + 1 < entries.len();
@@ -167,6 +207,21 @@ impl State {
             Fault::Unpaged => (entries, None),
             _ if endless => (one(0), Some(json!("again"))),
             Fault::EndlessNewTokens => (one(0), Some(json!(format!("again-{}", self.followed)))),
+            Fault::EmptyForever => (Vec::new(), Some(json!(format!("void-{}", self.followed)))),
+            Fault::LongEmptyRuns => {
+                // `v<object>.<empty pages served before it>`
+                let step = token.as_deref().and_then(|t| t.strip_prefix('v')?.split_once('.'));
+                let (at, k): (usize, u32) =
+                    step.and_then(|(a, k)| Some((a.parse().ok()?, k.parse().ok()?))).unwrap_or((0, 0));
+                if at < 2 && k < 600 {
+                    (Vec::new(), Some(json!(format!("v{at}.{}", k + 1))))
+                } else {
+                    (one(at), (at + 1 < entries.len()).then(|| json!(format!("v{}.0", at + 1))))
+                }
+            }
+            Fault::BoundEmptyFirst if token.is_none() => (Vec::new(), Some(json!(format!("b0:{prefix}")))),
+            Fault::BoundUneven if slashed && token.is_none() => (entries, None),
+            f if f.bound() => (one(at), more.then(|| json!(format!("b{}:{prefix}", at + 1)))),
             Fault::Cycle => {
                 let at = usize::from(token.as_deref() == Some("c1"));
                 let next = ["c1", "c0"][at];
@@ -385,6 +440,57 @@ fn a_listing_that_brings_nothing_new_fails_after_a_few_pages() {
 fn empty_pages_before_the_objects_pass() {
     let state = assert_all_pass(Fault::EmptyPagesFirst);
     assert!(was_served(&state, "alice", "conf-list/1"), "the object behind the empty pages was never read");
+}
+
+#[test]
+fn a_listing_of_empty_pages_is_given_up_early() {
+    for id in [LIST, ACL] {
+        let (srv, state) = server(Fault::EmptyForever);
+        let rep = run(&srv, id);
+        assert_eq!(rep.tag(id), "SKIP", "{id}: {}", rep.dump());
+        assert!(rep.detail(id).contains("page"), "{id}: {}", rep.dump());
+        let followed = state.lock().unwrap().followed;
+        assert!((900..=1001).contains(&followed), "{id}: followed {followed} tokens");
+    }
+}
+
+#[test]
+fn a_page_with_an_entry_starts_the_empty_run_again() {
+    let (srv, state) = server(Fault::LongEmptyRuns);
+    let rep = run(&srv, LIST);
+    assert_eq!(rep.tag(LIST), "PASS", "{}", rep.dump());
+    assert!(state.lock().unwrap().followed > 1000, "fewer empty pages than the cap were followed");
+}
+
+#[test]
+fn an_unavailable_page_without_retry_after_fails() {
+    let (srv, state) = server(Fault::UnavailableBare);
+    let rep = run(&srv, LIST);
+    assert_eq!(rep.tag(LIST), "FAIL", "{}", rep.dump());
+    assert!(rep.detail(LIST).contains("503"), "{}", rep.dump());
+    assert_eq!(state.lock().unwrap().throttled, 1, "no page was refused");
+}
+
+/// The prefix check assumes neither a page size nor an order.
+#[test]
+fn the_prefix_check_passes_on_short_empty_first_descending_and_uneven_pages() {
+    const ID: &str = "OPT/OBJLIST-PREFIX-01";
+    for fault in [Fault::Bound, Fault::BoundEmptyFirst, Fault::BoundDescending, Fault::BoundUneven] {
+        let (srv, state) = server(fault);
+        let rep = run(&srv, ID);
+        assert_eq!(rep.tag(ID), "PASS", "{fault:?}: {}", rep.dump());
+        assert!(was_served(&state, "alice", "confpfx/a/2"), "{fault:?}: the second object was never read");
+    }
+}
+
+#[test]
+fn an_object_more_under_the_slashed_prefix_on_a_later_page_fails() {
+    const ID: &str = "OPT/OBJLIST-PREFIX-01";
+    let (srv, state) = server(Fault::BoundSlashedExtra);
+    let rep = run(&srv, ID);
+    assert_eq!(rep.tag(ID), "FAIL", "{}", rep.dump());
+    assert!(rep.detail(ID).contains("/confpfx/a/"), "{}", rep.dump());
+    assert!(was_served(&state, "alice", "confpfx/a/3"), "the extra object was never served");
 }
 
 #[test]

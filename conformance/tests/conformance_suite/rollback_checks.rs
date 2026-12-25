@@ -26,17 +26,36 @@ enum Setup {
     StrictNoHistory,
     /// `NoRollback` under `strict` object binding.
     StrictNoRollback,
+    /// The verbs' `code` takes no `PUT`.
+    NoCodePut,
+    /// The same for `policy`.
+    NoPolicyPut,
+    /// No `verb-conditional-requests`, no entity tag and no history.
+    Bare,
+    /// No `verb-conditional-requests` and no entity tag; history is served.
+    Untagged,
+    /// `Untagged` under `strict` object binding.
+    StrictUntagged,
 }
 
 impl Setup {
     fn strict(self) -> bool {
-        matches!(self, Setup::StrictNoHistory | Setup::StrictNoRollback)
+        matches!(self, Setup::StrictNoHistory | Setup::StrictNoRollback | Setup::StrictUntagged)
+    }
+
+    /// Whether the server advertises `verb-conditional-requests` and sends entity tags.
+    fn tagged(self) -> bool {
+        !matches!(self, Setup::Bare | Setup::Untagged | Setup::StrictUntagged)
+    }
+
+    fn keeps_no_history(self) -> bool {
+        matches!(self, Setup::NoHistory | Setup::StrictNoHistory | Setup::Bare)
     }
 
     fn lacks(self, prop: &str) -> bool {
         match self {
-            Setup::Full => false,
-            Setup::NoHistory | Setup::StrictNoHistory => matches!(prop, "history" | "rollback"),
+            Setup::Full | Setup::NoCodePut | Setup::NoPolicyPut | Setup::Untagged | Setup::StrictUntagged => false,
+            Setup::NoHistory | Setup::StrictNoHistory | Setup::Bare => matches!(prop, "history" | "rollback"),
             Setup::NoRollback | Setup::StrictNoRollback => prop == "rollback",
             Setup::HistoryNotServed => prop == "history",
         }
@@ -52,6 +71,12 @@ enum Fault {
     RollbackMatchesTarget,
     NonOwnerReplacesHook,
     NonOwnerRollsHookBack,
+    /// Answers `403` to a write on a hook and stores the code all the same.
+    RefusedWriteChangesHook,
+    /// The same for the plain verb.
+    RefusedWriteChangesControl,
+    /// `GET` history is a `200` with no `history` array.
+    HistoryWithoutArray,
 }
 
 #[derive(Clone)]
@@ -117,7 +142,23 @@ impl State {
         })
     }
 
-    fn deploy(&mut self, req: &Req, who: &str, fault: Fault) -> Reply {
+    /// A replacement by `PUT` code or redeploy. Under `strict` binding only the owner gets past the object gate.
+    fn write_code(&mut self, req: &Req, who: &str, route: &str, on: (Setup, Fault)) -> bool {
+        let (setup, fault) = on;
+        let owned = self.verbs.get(route).is_some_and(|v| v.owner == who);
+        let allowed = self.may_write(route, who, fault) && (owned || !setup.strict());
+        let stored_anyway = match fault {
+            Fault::RefusedWriteChangesHook => is_hook(route),
+            Fault::RefusedWriteChangesControl => !is_hook(route),
+            _ => false,
+        };
+        if allowed || stored_anyway {
+            self.replace(route, req.body.clone());
+        }
+        allowed
+    }
+
+    fn deploy(&mut self, req: &Req, who: &str, on: (Setup, Fault)) -> Reply {
         let route = req.query("verb").unwrap_or_default();
         let declared = |key: &str| req.query(key).filter(|s| !s.is_empty()).map(|s| serde_json::from_str(&s));
         let (input, output) = (declared("input_schema"), declared("output_schema"));
@@ -126,10 +167,9 @@ impl State {
         }
         let (input, output) = (input.and_then(Result::ok), output.and_then(Result::ok));
         if self.verbs.contains_key(&route) {
-            if !self.may_write(&route, who, fault) {
+            if !self.write_code(req, who, &route, on) {
                 return problem(403, "forbidden");
             }
-            self.replace(&route, req.body.clone());
             if let Some(v) = self.verbs.get_mut(&route) {
                 (v.input, v.output) = (input, output);
             }
@@ -141,7 +181,8 @@ impl State {
         Reply::json(201, json!({}))
     }
 
-    fn rollback(&mut self, req: &Req, who: &str, route: &str, fault: Fault) -> Reply {
+    fn rollback(&mut self, req: &Req, who: &str, route: &str, on: (Setup, Fault)) -> Reply {
+        let (setup, fault) = on;
         let writes = self.may_write(route, who, fault)
             || (fault == Fault::NonOwnerRollsHookBack
                 && self.verbs.get(route).is_some_and(|v| v.writers.iter().any(|w| w == who)));
@@ -155,7 +196,8 @@ impl State {
             (Fault::RollbackMatchesTarget, Some(t)) => &t.tag,
             _ => &v.current.tag,
         };
-        let stale = req.header("if-match").is_some_and(|m| m != against);
+        // A server that sends no tag has none for `If-Match` to match.
+        let stale = req.header("if-match").is_some_and(|m| !setup.tagged() || m != against);
         if stale && fault != Fault::RollbackIgnoresIfMatch {
             return problem(412, "precondition-failed");
         }
@@ -174,30 +216,40 @@ impl State {
         if setup.lacks(prop) || !self.verbs.contains_key(route) {
             return problem(404, "not-found");
         }
+        let allow = match prop {
+            "policy" if setup == Setup::NoPolicyPut => "GET, HEAD, OPTIONS",
+            "policy" => "GET, HEAD, PUT, PATCH, OPTIONS",
+            "code" if setup == Setup::NoCodePut => "GET, HEAD, DELETE, OPTIONS",
+            "code" => "GET, HEAD, PUT, DELETE, OPTIONS",
+            "history" => "GET, HEAD, OPTIONS",
+            _ => "POST, OPTIONS",
+        };
         if req.method == "OPTIONS" {
-            let allow = match prop {
-                "policy" => "GET, HEAD, PUT, PATCH, OPTIONS",
-                "code" => "GET, HEAD, PUT, DELETE, OPTIONS",
-                "history" => "GET, HEAD, OPTIONS",
-                _ => "POST, OPTIONS",
-            };
             return Reply::empty(204).with_header("allow", allow);
         }
+        if req.method == "PUT" && !allow.contains("PUT") {
+            return problem(405, "method-not-allowed").with_header("allow", allow);
+        }
         if (req.method.as_str(), prop) == ("POST", "rollback") {
-            return self.rollback(req, who, route, fault);
+            return self.rollback(req, who, route, on);
         }
         if (req.method.as_str(), prop) == ("PUT", "code") {
-            if !self.may_write(route, who, fault) {
+            if !self.write_code(req, who, route, on) {
                 return problem(403, "forbidden");
             }
-            self.replace(route, req.body.clone());
             return Reply::empty(204);
         }
         let Some(v) = self.verbs.get_mut(route) else { return problem(404, "not-found") };
         match (req.method.as_str(), prop) {
             ("GET", "code") => {
-                Reply { content_type: "application/wasm", ..Reply::empty(200) }.with_header("etag", &v.current.tag)
+                let got = Reply { content_type: "application/wasm", ..Reply::empty(200) };
+                if setup.tagged() {
+                    got.with_header("etag", &v.current.tag)
+                } else {
+                    got
+                }
             }
+            ("GET", "history") if fault == Fault::HistoryWithoutArray => Reply::json(200, json!({})),
             ("GET", "history") => {
                 let entries: Vec<Value> = v.history.iter().rev().map(|h| json!({"sha256": sha_of(&h.code)})).collect();
                 Reply::json(200, json!({"sha256": sha_of(&v.current.code), "history": entries}))
@@ -229,8 +281,11 @@ impl State {
     fn discovery(&self, setup: Setup) -> Reply {
         let mut features =
             vec!["code-management", "lifecycle-hooks", "verb-conditional-requests", "verb-schemas", "verb-history"];
-        if matches!(setup, Setup::NoHistory | Setup::StrictNoHistory) {
+        if setup.keeps_no_history() {
             features.retain(|f| *f != "verb-history");
+        }
+        if !setup.tagged() {
+            features.retain(|f| *f != "verb-conditional-requests");
         }
         let verbs: Vec<Value> = self
             .verbs
@@ -265,7 +320,7 @@ impl State {
             return problem(404, "not-found");
         };
         if (req.method.as_str(), path.as_str()) == ("POST", "modules") {
-            return self.deploy(req, who, fault);
+            return self.deploy(req, who, (setup, fault));
         }
         // The object a deploy is anchored to under `strict` binding.
         if req.method == "PUT" && !path.contains(':') {
@@ -448,6 +503,82 @@ fn a_strict_server_without_rollback_skips_the_hook_check() {
         let rep = run(&srv, HOOK);
         assert_eq!(rep.tag(HOOK), "SKIP", "{setup:?}: {}", rep.dump());
         assert!(rep.detail(HOOK).contains(named), "{setup:?}: {}", rep.dump());
+    }
+}
+
+/// Such a server lets no one replace a verb's code or policy in place, so there is nothing to refuse.
+#[test]
+fn a_server_whose_verbs_take_no_put_skips_the_hook_check() {
+    for (setup, prop) in [(Setup::NoCodePut, "code"), (Setup::NoPolicyPut, "policy")] {
+        let (srv, state) = server(setup, Fault::None);
+        let rep = run(&srv, HOOK);
+        assert_eq!(rep.tag(HOOK), "SKIP", "{setup:?}: {}", rep.dump());
+        let detail = rep.detail(HOOK);
+        assert!(detail.contains("PUT") && detail.contains(prop), "{setup:?}: {}", rep.dump());
+        assert_logged(&state, &format!("alice OPTIONS {HOOK_PATH}/{prop} -> 204"));
+    }
+}
+
+#[test]
+fn without_tags_or_history_the_hook_refusals_are_still_judged() {
+    let (srv, state) = server(Setup::Bare, Fault::None);
+    let rep = run(&srv, HOOK);
+    assert_eq!(rep.tag(HOOK), "PASS", "{}", rep.dump());
+    assert!(rep.detail(HOOK).contains("compar"), "the note must say the comparison was left out: {}", rep.dump());
+    assert_logged(&state, &format!("bob PUT {HOOK_PATH}/code -> 403"));
+    assert_logged(&state, "bob POST /act/modules -> 403");
+}
+
+#[test]
+fn a_non_owner_who_replaces_a_hooks_code_fails_without_tags_or_history() {
+    let hit = format!("bob PUT {HOOK_PATH}/code -> 204");
+    assert_caught(Setup::Bare, Fault::NonOwnerReplacesHook, HOOK, "wanted 403", &hit);
+}
+
+#[test]
+fn without_entity_tags_the_history_serves_instead() {
+    let (srv, state) = server(Setup::Untagged, Fault::None);
+    let rep = run(&srv, &[HOOK, SCHEMAS].join(","));
+    for id in [HOOK, SCHEMAS] {
+        assert_eq!(rep.tag(id), "PASS", "{id}: {}", rep.dump());
+    }
+    assert_logged(&state, &format!("bob PUT {HOOK_PATH}/code -> 403"));
+    assert_logged(&state, "alice POST /act/confschema:v/rollback -> 204");
+}
+
+#[test]
+fn a_coupled_server_without_entity_tags_passes_the_hook_check() {
+    let (srv, state) = server(Setup::StrictUntagged, Fault::None);
+    let rep = run(&srv, HOOK);
+    assert_eq!(rep.tag(HOOK), "PASS", "{}", rep.dump());
+    assert_logged(&state, "bob PUT /act/conf:hkctl/code -> 403");
+}
+
+/// With tags and with a history only, the code is compared and not only the status.
+#[test]
+fn a_refused_write_that_changes_a_hooks_code_fails() {
+    let hit = format!("bob PUT {HOOK_PATH}/code -> 403");
+    for setup in [Setup::Full, Setup::Untagged] {
+        assert_caught(setup, Fault::RefusedWriteChangesHook, HOOK, "changed", &hit);
+    }
+}
+
+#[test]
+fn a_refused_write_that_changes_the_controls_code_fails() {
+    let hit = "bob PUT /act/conf:hkctl/code -> 403";
+    assert_caught(Setup::StrictUntagged, Fault::RefusedWriteChangesControl, HOOK, "changed the control", hit);
+}
+
+#[test]
+fn a_history_without_a_history_array_fails() {
+    for setup in [Setup::Full, Setup::NoRollback] {
+        let (srv, state) = server(setup, Fault::HistoryWithoutArray);
+        let rep = run(&srv, &[COND, HOOK, SCHEMAS].join(","));
+        for id in [COND, HOOK, SCHEMAS] {
+            assert_eq!(rep.tag(id), "FAIL", "{setup:?}: {id}: {}", rep.dump());
+            assert!(rep.detail(id).contains("history"), "{setup:?}: {id}: {}", rep.dump());
+        }
+        assert_logged(&state, "alice GET /act/conf:cvc/history -> 200");
     }
 }
 
