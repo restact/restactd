@@ -642,7 +642,7 @@ impl<'js> IntoJs<'js> for JsQueryPage {
 /// cacheReadTokens, estimatedUsdMicros, meterTier } }` — the D3 illustrative
 /// js-runner binding's exact shape. `estimatedUsdMicros` is `null`, not
 /// `undefined`, when the connector's meter tier reports none
-/// (tier 0, or a connector with no `pricing`) — same "structural fact, not an
+/// (tier 0, or a figure that does not fit 64 bits) — same "structural fact, not an
 /// absent property" reasoning as `page.cursor` and `obj.path()` above.
 struct JsCompletion(llm::Completion);
 
