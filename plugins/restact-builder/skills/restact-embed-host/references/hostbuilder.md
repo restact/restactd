@@ -146,7 +146,7 @@ rc.caller() -> &Principal           // the host-verified caller (anonymous with 
 RouteResponse::ok(content_type, body) / ::json(body) / ::status(code, msg)
              .with_header(name, value)                          // builder style
 RouteError::new(status: u16, detail: impl Into<String>)         // -> application/problem+json, restact_code `route-error`
-          .with_code(code)                                       // a registered restact_code instead, e.g. "not-found"; any other name is sent as `route-error`
+          .with_code(code)                                       // a registered restact_code instead, e.g. "not-found"; an unregistered name, `application-error`, `cancelled` or `request-in-flight` is sent as `route-error`
 ```
 
 `RouteExecutor` (`rc.exec`) exposes `object_get` / `object_put` / `object_get_blob` /

@@ -318,7 +318,8 @@ pub struct RouteError {
     pub status: u16,
     /// The human-readable problem detail.
     pub detail: String,
-    /// The `restact_code` to answer with. `None`, or a name that is not a registered code, answers `route-error`.
+    /// The `restact_code` to answer with. `None`, or a name the host does not send for a
+    /// route (see [`RouteError::with_code`]), answers `route-error`.
     pub restact_code: Option<String>,
 }
 
@@ -329,7 +330,9 @@ impl RouteError {
     }
 
     /// Answer with a registered `restact_code`, such as `not-found`, that a client can act on (builder style). The
-    /// status stays the one given to [`RouteError::new`].
+    /// status stays the one given to [`RouteError::new`]; use the one the code normally has. A name that is not
+    /// registered answers `route-error`, and so do `application-error`, `cancelled` and `request-in-flight`, which only
+    /// the host can state.
     pub fn with_code(mut self, restact_code: impl Into<String>) -> Self {
         self.restact_code = Some(restact_code.into());
         self
@@ -337,7 +340,7 @@ impl RouteError {
 
     /// The code the host sends. A name no registry holds tells a client nothing it can act on, so it is not sent.
     fn code(&self) -> &'static str {
-        self.restact_code.as_deref().and_then(http_util::registered_code).unwrap_or("route-error")
+        self.restact_code.as_deref().and_then(http_util::route_code).unwrap_or("route-error")
     }
 }
 

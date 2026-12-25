@@ -79,7 +79,7 @@ Other new limits and refusals are marked **Breaking** below.
 
 ### Added
 
-- For an embedder, a custom route's `RouteError` can carry a registered `restact_code`: `RouteError::new(404, "no such account").with_code("not-found")`. Without one, or with a name that is not registered, the answer still has `route-error`.
+- For an embedder, a custom route's `RouteError` can carry a registered `restact_code`: `RouteError::new(404, "no such account").with_code("not-found")`. Without one, with a name that is not registered, or with `application-error`, `cancelled` or `request-in-flight`, the answer still has `route-error`.
 - Site checks: an application that embeds restactd can register rules on `HostBuilder` (`register_site_check`,
   `register_site_prepare`) that judge function results and raised errors at an address, whoever wrote the code there. A refusal is
   `422` `result-refused`. Other kinds of result are not checked yet and must be skipped by name, and a host with registrations refuses to start under

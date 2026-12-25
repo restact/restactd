@@ -29,6 +29,8 @@ fn builder() -> HostBuilder {
         Arc::new(|_ctx: RouteContext| Err(RouteError::new(404, "no such account").with_code("not-found")));
     let unregistered: RouteHandler =
         Arc::new(|_ctx: RouteContext| Err(RouteError::new(409, "taken").with_code("account-taken")));
+    let reserved: RouteHandler =
+        Arc::new(|_ctx: RouteContext| Err(RouteError::new(409, "busy").with_code("request-in-flight")));
     // Forwards the client's `?prefix=` to the listing plane and maps a refusal to 400, as an embedder would.
     let list: RouteHandler = Arc::new(|ctx: RouteContext| {
         let prefix = ctx.query.split('&').find_map(|kv| kv.strip_prefix("prefix=")).unwrap_or("").to_string();
@@ -47,6 +49,7 @@ fn builder() -> HostBuilder {
         .register_route("GET", "/embed/fail", fail)
         .register_route("GET", "/embed/coded", coded)
         .register_route("GET", "/embed/unregistered", unregistered)
+        .register_route("GET", "/embed/reserved", reserved)
 }
 
 /// The child half: not a test unless `ROUTE_EMBED_CHILD=1`.
@@ -115,6 +118,7 @@ fn registered_routes_serve_a_response_with_header_and_an_rfc9457_error() {
     let (ms, _, _) = get(port, "/embed/missing");
     let coded = get(port, "/embed/coded");
     let unregistered = get(port, "/embed/unregistered");
+    let reserved = get(port, "/embed/reserved");
     let (ls, _, lbody) = get(port, "/embed/list?prefix=");
     let (bs, bhead, bbody) = get(port, "/embed/list?prefix=zq7marker");
     let (ds, dhead, dbody) = get(port, "/embed/list?prefix=zq7marker/../x/");
@@ -137,6 +141,7 @@ fn registered_routes_serve_a_response_with_header_and_an_rfc9457_error() {
     for (what, (st, head, body), status, code, detail) in [
         ("a registered code is sent", &coded, 404, "not-found", "no such account"),
         ("an unregistered name is route-error", &unregistered, 409, "route-error", "taken"),
+        ("a code only the host can state is route-error", &reserved, 409, "route-error", "busy"),
     ] {
         assert_eq!(*st, status, "{what}, with the handler's status: {head}\n{body}");
         assert!(body.contains(&format!(r#""restact_code":"{code}""#)), "{what}: {body}");
