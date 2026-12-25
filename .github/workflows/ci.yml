@@ -397,8 +397,8 @@ jobs:
         run: make clippy-guests
       # The workspace clippy above compiles no feature code, and the otel and postgres jobs run only when a change
       # touches their paths, so every ready PR lints the feature code here. One run with all three features, not one
-      # each: a release is built with none of them or all of them (scripts/release/build-binaries.sh). A warning that
-      # only a build with some of them gives is not seen.
+      # each: a release is built with none of them or all of them (scripts/release/build-binaries.sh). A warning or
+      # compile error that only a build with some of them gives is not seen.
       - name: clippy (--features openbao,otel,postgres, warnings are errors)
         run: cargo clippy -p restactd --features openbao,otel,postgres --all-targets -- -D warnings
       # The examples cover only the plugin + plugin-compose worlds; compile the SDK

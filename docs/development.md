@@ -309,7 +309,7 @@ second time.
   names it. Binaries in `scripts/ci/thread-pins.sh` keep their thread pin.
 
 Every other test already runs without the features in `host-tests.sh`, and `make clippy-features`
-compiles every target under it. `make ci-otel` runs the same script, and
+compiles every target with them on. `make ci-otel` runs the same script, and
 `make otel-tests-test` (a static gate) self-tests the binary selection.
 
 ### Suite lanes
