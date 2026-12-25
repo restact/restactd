@@ -5,9 +5,44 @@
 use serde_json::{json, Value};
 
 const ACCESSOR_READ_BOUNDARY: &str = "accessor-read-boundary";
+const PROPERTY_OVERLAP: &str = "property-overlap";
 // A bound on what one header can make the client examine.
 const MAX_HEADER_BYTES: usize = 4096;
 const MAX_WARNINGS: usize = 8;
+
+/// A member this client knows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Warning {
+    AccessorReadBoundary(AccessorReadBoundary),
+    /// A property declaration was accepted while another verb's declaration of the same name overlaps it.
+    PropertyOverlap,
+}
+
+impl Warning {
+    pub fn code(&self) -> &'static str {
+        match self {
+            Warning::AccessorReadBoundary(_) => ACCESSOR_READ_BOUNDARY,
+            Warning::PropertyOverlap => PROPERTY_OVERLAP,
+        }
+    }
+
+    pub fn json(&self) -> Value {
+        match self {
+            Warning::AccessorReadBoundary(w) => w.json(),
+            Warning::PropertyOverlap => json!({"code": PROPERTY_OVERLAP}),
+        }
+    }
+
+    /// One line of text built only from the parsed tokens.
+    pub fn text(&self) -> String {
+        match self {
+            Warning::AccessorReadBoundary(w) => w.text(),
+            Warning::PropertyOverlap => "another verb declares a data property of the same name for some of the same \
+                 objects, and both rules can apply there. The verb's history lists them in `propertyOverlaps`."
+                .to_string(),
+        }
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AccessorVerb {
@@ -30,8 +65,6 @@ pub struct AccessorReadBoundary {
 }
 
 impl AccessorReadBoundary {
-    pub const CODE: &'static str = ACCESSOR_READ_BOUNDARY;
-
     pub fn verb_name(&self) -> &'static str {
         match self.verb {
             AccessorVerb::Get => "get",
@@ -46,12 +79,11 @@ impl AccessorReadBoundary {
         }
     }
 
-    pub fn json(&self) -> Value {
-        json!({"code": Self::CODE, "verb": self.verb_name(), "target": self.target_name()})
+    fn json(&self) -> Value {
+        json!({"code": ACCESSOR_READ_BOUNDARY, "verb": self.verb_name(), "target": self.target_name()})
     }
 
-    /// One line of text built only from the parsed tokens.
-    pub fn text(&self) -> String {
+    fn text(&self) -> String {
         let scope = match self.target {
             AccessorTarget::Object => "the object it is deployed on",
             AccessorTarget::Instance => "objects created under it without their own policy",
@@ -67,7 +99,7 @@ impl AccessorReadBoundary {
 
 /// The known warnings in the header values, in order, without duplicates. A value that does not
 /// parse as a list (an unterminated quote, an oversized header) yields none.
-pub fn parse_restact_warnings<'a>(values: impl IntoIterator<Item = &'a str>) -> Vec<AccessorReadBoundary> {
+pub fn parse_restact_warnings<'a>(values: impl IntoIterator<Item = &'a str>) -> Vec<Warning> {
     let joined = values.into_iter().collect::<Vec<_>>().join(",");
     let mut found = Vec::new();
     if joined.len() > MAX_HEADER_BYTES {
@@ -109,10 +141,12 @@ fn split_unquoted(s: &str, delim: char) -> Option<Vec<&str>> {
     Some(out)
 }
 
-fn parse_member(member: &str) -> Option<AccessorReadBoundary> {
+fn parse_member(member: &str) -> Option<Warning> {
     let mut parts = split_unquoted(member, ';')?.into_iter();
-    if parts.next()?.trim() != ACCESSOR_READ_BOUNDARY {
-        return None;
+    match parts.next()?.trim() {
+        ACCESSOR_READ_BOUNDARY => {}
+        PROPERTY_OVERLAP => return Some(Warning::PropertyOverlap),
+        _ => return None,
     }
     let (mut verb, mut target) = (None, None);
     for param in parts {
@@ -128,14 +162,14 @@ fn parse_member(member: &str) -> Option<AccessorReadBoundary> {
             _ => {}
         }
     }
-    Some(AccessorReadBoundary { verb: verb?, target: target? })
+    Some(Warning::AccessorReadBoundary(AccessorReadBoundary { verb: verb?, target: target? }))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    fn one(v: &str) -> Vec<AccessorReadBoundary> {
+    fn one(v: &str) -> Vec<Warning> {
         parse_restact_warnings([v])
     }
 

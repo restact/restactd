@@ -1614,9 +1614,9 @@ POST are atomic (a verb another caller made in between is a 412, not a replaceme
 answered 404/405/501 is reported as a refusal that says the host does not offer the reference deployment
 profile (`verb-reference-deployment`, ADR-0108 D13) and not to retry.
 
-**Accessor read-boundary warning.** `deploy_verb` and `set_verb_policy` pass on a `Restact-Warning`
-header from the host. Each known `accessor-read-boundary` member becomes a model-visible text block
-beginning `Warning:`, and its code is appended to the structured `warnings` array beside any D12 text. The
+**Host warnings.** `deploy_verb`, `set_verb_policy` and `set_verb_props` pass on a `Restact-Warning`
+header from the host. Each known member (`accessor-read-boundary`, `property-overlap`) becomes a model-visible
+text block beginning `Warning:`, and its code is appended to the structured `warnings` array beside any D12 text. The
 header is advisory and never changes the result's success. The parser keeps only members it knows, from
 fixed vocabularies, and rebuilds the text itself, so nothing the host wrote reaches the model.
 

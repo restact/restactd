@@ -330,7 +330,7 @@ pub enum Invocation {
         /// A caller can pass it back as `if_match` (ADR-0108 D8).
         etag: Option<String>,
         /// The `Restact-Warning` members this client knows.
-        warnings: Vec<crate::warning::AccessorReadBoundary>,
+        warnings: Vec<crate::warning::Warning>,
         /// The response body exactly as received; `body` is `null` for a non-JSON, non-UTF-8 body.
         bytes: Vec<u8>,
         /// The response's `Content-Type` header, verbatim, when the host sent one.
