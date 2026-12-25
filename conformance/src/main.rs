@@ -3456,6 +3456,9 @@ fn checks(r: &mut Runner, disc: &Resp) {
         Ok(None)
     });
 
+    let vprop_deploys = r.features.contains("code-management") && r.features.contains("verb-reference-deployment");
+    r.run("CORE/VPROP-QUERY", Must, |c| property_query_check(c, vprop_deploys));
+
     // `?input=` is a core rule (#1092): every server accepts a function's input from `?input=` and
     // advertises `query-input`, so these two are `Must`, not feature-gated.
     r.run("CORE/QINPUT-01", Must, |c| {
@@ -9388,6 +9391,75 @@ fn unknown_deploy_parameter(c: &Client, route: &str) -> Result<Should, String> {
     status(&probe, 404).map_err(|e| format!("a refused deployment still deployed the verb: {e}"))?;
     let named = problem["errors"].as_array().is_some_and(|a| a.iter().any(|e| e["source"]["parameter"] == NAME));
     Ok(Should((!named).then(|| format!("no `errors` entry whose source.parameter is '{NAME}' (a SHOULD)"))))
+}
+
+/// Core "Verb properties (the program itself)": a parameter that nobody defined for a property is refused and named,
+/// and changes nothing. Asked of each property that serves `GET` and, where the server `deploys` by the reference
+/// upload, of the `DELETE` of a verb's code. The `errors` entry naming the parameter is a SHOULD.
+fn property_query_check(c: &Client, deploys: bool) -> Result<Should, String> {
+    let mut asked = false;
+    let mut unnamed = None;
+    for property in ["code", "policy", "meta", "props", "history"] {
+        let path = format!("/act/conf:wc/{property}");
+        if !property_offers(c, "conf:wc", property, "GET")? || c.send("GET", &path, &[], None)?.status != 200 {
+            continue;
+        }
+        asked = true;
+        unnamed = property_refuses_query(c, "GET", &path)?.or(unnamed);
+    }
+    if deploys && property_offers(c, "conf:wc", "code", "DELETE")? {
+        let route = format!("confvprop{}:v", run_uid());
+        let outcome = property_query_delete(c, &route);
+        remove_fixtures(c, &[], &[&format!("/act/{route}/code")]);
+        asked = true;
+        unnamed = outcome?.or(unnamed);
+    }
+    if !asked {
+        return Err(format!(
+            "{UNAVAILABLE}no verb property answered a GET for conf:wc, and none can be asked to DELETE"
+        ));
+    }
+    Ok(Should(unnamed))
+}
+
+/// Whether `OPTIONS` on a deployed verb's property names `method`. A refusal other than `404` is an error.
+fn property_offers(c: &Client, route: &str, property: &str, method: &str) -> Result<bool, String> {
+    let got = c.send("OPTIONS", &format!("/act/{route}/{property}"), &[], None)?;
+    match property_answer(&got, property, &[method]) {
+        Ok(()) => Ok(true),
+        Err(e) if Runner::unavailable(&e).is_some() => Ok(false),
+        Err(e) => Err(e),
+    }
+}
+
+fn property_query_delete(c: &Client, route: &str) -> Result<Option<String>, String> {
+    let wc = fixture("RESTACT_FIX_WC")?;
+    let path = format!("/act/modules?verb={route}&kind=function");
+    deploy_replaced(&c.send("POST", &path, &[("content-type", "application/wasm")], Some(&wc))?)?;
+    let unnamed = property_refuses_query(c, "DELETE", &format!("/act/{route}/code"))?;
+    status(&c.send("GET", &qin(&format!("/act/{route}"), "a"), &[], None)?, 200)
+        .map_err(|e| format!("a refused DELETE of a verb's code removed the verb: {e}"))?;
+    Ok(unnamed)
+}
+
+/// Sends `method` to a property with each kind of unknown name. `Some` is a refusal with no `errors` entry for it.
+fn property_refuses_query(c: &Client, method: &str, path: &str) -> Result<Option<String>, String> {
+    const VALUE: &str = "conf-secret-value";
+    let mut unnamed = None;
+    for (sent, name) in [("zz", "zz"), ("%7Az", "zz"), ("access_token", "access_token"), ("_x", "_x"), ("%5Fx", "_x")] {
+        let what = format!("{method} {path}?{sent}=");
+        let r = c.send(method, &format!("{path}?{sent}={VALUE}"), &[], None)?;
+        vnd_problem(&r, 400, "invalid-input").map_err(|e| format!("{what}: {e}"))?;
+        detail_names(&r, name).map_err(|e| format!("{what}: {e}"))?;
+        if r.body.contains(VALUE) {
+            return Err(format!("{what}: the refusal echoes the value: {}", truncate(&r.body)));
+        }
+        let errors = json_of(&r)["errors"].clone();
+        if !errors.as_array().is_some_and(|a| a.iter().any(|e| e["source"]["parameter"] == name)) {
+            unnamed = Some(format!("{what}: no `errors` entry whose source.parameter is '{name}' (a SHOULD)"));
+        }
+    }
+    Ok(unnamed)
 }
 
 /// Core "The reference upload": `kind` has no default, so an upload without it deploys nothing, for a new verb and
