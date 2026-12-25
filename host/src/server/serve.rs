@@ -1069,8 +1069,8 @@ pub(crate) async fn serve(
                 // EVERY route including the SSE-subscribe shape that is exempt from the
                 // timeout below (`handle_act` still buffers its body, so a trickled body
                 // would otherwise hold a global concurrency permit indefinitely).
-                // A cut body is flagged so the response is the 408 `timeout` problem, not axum's
-                // 400 text/plain extractor rejection.
+                // A cut body is flagged so the response is the 408 `timeout` problem, not the 400 of an
+                // unreadable body.
                 let body_cut = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
                 let req = req.map({
                     let body_cut = body_cut.clone();
