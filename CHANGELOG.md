@@ -76,9 +76,10 @@ Other new limits and refusals are marked **Breaking** below.
 ### Added
 
 - Site checks: an application that embeds restactd can register rules on `HostBuilder` (`register_site_check`,
-  `register_site_prepare`) that judge function results, raised errors and plainly read stored
-  objects at an address, whoever wrote the code there. A refusal is
-  `422` `result-refused`. Other kinds of result are not checked yet and must be skipped by name, and a host with registrations refuses to start under
+  `register_site_prepare`) that judge function results, raised errors, plainly read stored
+  objects and listed values at an address, whoever wrote the code there. A refusal is
+  `422` `result-refused`. A listing page has 2,000 ms of check time and then ends early with a
+  `nextPageToken`. Other kinds of result are not checked yet and must be skipped by name, and a host with registrations refuses to start under
   `RESTACT_ISOLATION=process`. See [Site checks](docs/building-applications.md#site-checks).
 - Feature `delete-refuse-cascade`: `DELETE /act/<obj>?_cascade=refuse` is refused `409` `object-binding` while it would remove any verb, lists them in `restact_blocking_verbs` and removes nothing. Conformance checks `OPT/DELETE-REFUSE-CASCADE` and `AUTHZ/CASCADE-REFUSE-PARITY` cover it.
 - Conformance checks for rules that had none: a deploy with an unknown parameter is refused (`OPT/DEPLOY-UNKNOWN-PARAM`); a property write at `%7Bid%7D` changes the wildcard definition, and an object named `{id}` resolves through it (`OPT/WILDCARD-PROP-01`, `CORE/WILDCARD-NAME-01`); a hook chain ends (`OPT/HOOK-CHAIN-BOUND`); a keyed `respond-async` repeat does not run again (`OPT/IDEM-ASYNC`); and an object `DELETE` removes no verb the caller could not delete (`AUTHZ/CASCADE-PARITY`). `OPT/PROPDEF-01` also requires a non-`inherit` property with a default to read as absent. The runner waits and tries again when a grant creation or change is throttled.

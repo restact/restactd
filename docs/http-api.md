@@ -537,7 +537,8 @@ means the first page. `pageSize` may change between pages.
 A page may hold fewer objects than `pageSize`, or none, and still carry a `nextPageToken`. Go on until
 a response has no `nextPageToken`; a short page does not mean the listing has ended. A page ends at
 `pageSize`, when the values it returns reach 64 MiB, or when the server has examined 10,000 objects or
-made about 20,000 ancestor reads for it. A listing still running past the request's deadline
+made about 20,000 ancestor reads for it, and when the 2,000 ms a page has for
+[site checks](building-applications.md#site-checks) run out. A listing still running past the request's deadline
 (`RESTACT_REQUEST_TIMEOUT_MS`) answers `504` `timeout` and returns no partial page.
 
 `prefix` (feature `object-listing-prefix`) keeps only the objects whose path starts with the given
@@ -1154,7 +1155,7 @@ the presentation verbs in [the REST:ACT specification](https://github.com/restac
 ## Cross-cutting semantics
 
 An embedding application may register [site checks](building-applications.md#site-checks) on addresses. An answer from a covered
-verb or object is `private` or stricter in `Cache-Control` (verb properties and the listing `GET /act` are not marked), a function result, raised error or plainly read stored object it refuses is `422` `result-refused`, and
+verb or object, or from `GET /act` with a `filter` or `readMask` under a prefix a rule reaches, is `private` or stricter in `Cache-Control` (verb properties are not marked), a function result, raised error or plainly read stored object it refuses is `422` `result-refused`, a listed object it refuses shows no values, and
 a response carries no `Restact-Read-Set` where the application replaced a function's input. Discovery does not advertise them.
 
 A route that resolves to no verb definition answers `404` with `restact_code` `verb-not-deployed` and

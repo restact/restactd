@@ -75,12 +75,13 @@ Rules on what leaves an address. Full text and an example: `docs/building-applic
 - `Scope::route("club/rules:pick")` / `Scope::under("club")` / `Scope::under("/")`: concrete, written without `/act`, matched
   on the called address (deeper addresses included, whose text the caller chooses).
 - A check judges function results, raised errors and stored objects on a plain read (`GET`, `HEAD`, MCP `get_object`; JSON and
-  binary; route `<path>:get`), as `fn(&SiteResult) -> bool` or `Result<bool, E>`. Every other kind the scope can reach must be
-  named in `Hook::skip` (`Actions`, `Responses`, `Listings`, `Events`) and is then unchecked. `Skip::Objects` and `Skip::Errors`
+  binary; route `<path>:get`) and the values of a listing with a `filter` or `readMask` (same route; a refused object shows no
+  values, or is left out of a filtered page; a binary object is judged by its members), as `fn(&SiteResult) -> bool` or `Result<bool, E>`. Every other kind the scope can reach must be
+  named in `Hook::skip` (`Actions`, `Responses`, `Events`) and is then unchecked. `Skip::Objects`, `Skip::Errors` and `Skip::Listings`
   are optional.
 - `prepare` takes an uploaded, caller-running function that is not an HTTP verb and answers `application/json`, alone or with an unquoted `charset=utf-8`; it may `read` one member once, replace the
-  input and set `max_bytes`; `None` refuses.
-- Refusal = `422` `result-refused`; hook failure = `500`; late = `504` (a stored read's checks have 2,000 ms); oversize prepared input = `413`.
+  input and set `max_bytes`; `None` refuses. Over `:get`, a plain read of stored data is refused and a listing withholds the values.
+- Refusal = `422` `result-refused`; hook failure = `500`; late = `504` (a stored read's checks have 2,000 ms; so does one listing page, which then ends early with a `nextPageToken`); oversize prepared input = `413`.
 - Hooks block the call's thread, cannot be interrupted, must not call the server, are charged to no quota.
 - Refuses to start under `RESTACT_ISOLATION=process`.
 
