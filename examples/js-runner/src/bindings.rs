@@ -918,13 +918,14 @@ pub mod rest_act {
                         .finish()
                 }
             }
-            /// Token accounting for one completion. `estimated-usd-micros` is a VENDOR ESTIMATE from the connector's
-            /// `pricing` member — the host never knows true billing — and is `none` at
-            /// meter tier 0/1 or when the connector carries no `pricing`. `meter-tier`
+            /// Token accounting for one completion. `estimated-usd-micros` is an ESTIMATE from the connector's own
+            /// record — the host never knows true billing. It is `none` at meter tier 0,
+            /// and at any tier when the figure does not fit a `u64`. `meter-tier`
             /// names which rung of the metering ladder produced the usd figure: `0`
             /// (host-observed bounds only, never a usd figure), `1` (the connector's own
             /// `estimateUsdMicrosPerCall` reservation), or `2` (the counterparty's own
-            /// reported usage reconciled against `pricing`).
+            /// reported usage reconciled against `pricing`, or `estimateUsdMicrosPerCall`
+            /// when the response reports no usage).
             #[repr(C)]
             #[derive(Clone, Copy)]
             pub struct Usage {
