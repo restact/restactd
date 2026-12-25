@@ -1,8 +1,10 @@
 //! A limit a script runner mints itself (`cpu-budget`, `memory-limit`) stays a limit: a refused setter does
 //! not rewrite it (ADR-0161 D9) and telemetry counts it as fuel or memory. Nothing is classified by the code
-//! string alone, so a compiled verb's or a script's own "cpu-budget" stays its own error.
+//! string alone, so a compiled verb's or a script's own "cpu-budget" stays its own error. A runner's `internal`
+//! is the host's fault; a compiled verb's is a forgery.
 //!
-//! Needs the built runner (`scripts/build-js-runner.sh`); `RESTACT_REQUIRE_JS=1` makes a missing one fail.
+//! All but the `internal` test need the built runner (`scripts/build-js-runner.sh`); `RESTACT_REQUIRE_JS=1` makes a
+//! missing one fail.
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use super::*;
@@ -398,6 +400,8 @@ fn a_runners_internal_is_the_hosts_fault_and_a_compiled_verbs_is_a_forgery() {
         exec.deploy("rli:compiled", &component, o).expect("deploy the component");
         let r = run(&exec, "rli:compiled", false);
         assert_eq!(r.code(), (422, "invalid-input"), "[{be:?}] {:?}", r.served);
+        let detail = &r.served.as_ref().unwrap_err().2;
+        assert!(detail.contains("the verb raised 'internal'"), "[{be:?}] the gate names the code: {detail}");
     }
 }
 
