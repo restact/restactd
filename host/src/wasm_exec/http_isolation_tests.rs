@@ -21,6 +21,8 @@ use crate::http_verb::frame_tests::entry;
 use crate::http_verb::webhook::account::CostAccount;
 use crate::http_verb::{HttpDecl, Redirects};
 use crate::store::{Attrs, FsStore, Store};
+use crate::tests::compile_deploy_tests::{wait_for_file, PARK_LOOKS};
+use crate::tests::compile_iso_tests::exit_of;
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -51,7 +53,10 @@ pub(super) fn worker_script(dir: &Path, level: &str, hold: Option<&Hold>, pg_url
     use std::os::unix::fs::PermissionsExt;
     let host = crate::tests::delegation_stamp_tests::host_binary().expect("restactd binary");
     let wait = hold
-        .map(|h| format!(": > '{}'\nwhile [ ! -e '{}' ]; do sleep 0.05; done\n", h.started.display(), h.go.display()))
+        .map(|h| {
+            let (go, at) = (format!("'{}'", h.go.display()), format!("'{}'", dir.display()));
+            format!(": > '{}'\n{}\n", h.started.display(), wait_for_file(&go, &at, PARK_LOOKS))
+        })
         .unwrap_or_default();
     let script = dir.join("worker.sh");
     // A PostgreSQL worker reaches the store through the database the parent uses; the lib tests scrub it.
@@ -91,6 +96,18 @@ impl Hold {
     fn release(&self) {
         std::fs::write(&self.go, b"").unwrap();
     }
+}
+
+#[test]
+fn a_held_worker_ends_by_itself_when_its_directory_is_gone() {
+    let dir = tempfile::tempdir().unwrap();
+    let hold = Hold::new(dir.path());
+    let script = worker_script(dir.path(), "conditional", Some(&hold), None);
+    let code = exit_of(&script, std::time::Duration::from_secs(10), || {
+        hold.wait_started();
+        std::fs::remove_dir_all(dir.path()).unwrap();
+    });
+    assert_eq!(code, Some(90), "a held worker outlived its test");
 }
 
 /// What a cell changes about the rig's executor and store.

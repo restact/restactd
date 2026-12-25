@@ -26,7 +26,7 @@ use tower::ServiceExt;
 use crate::app_state::AppState;
 use crate::store::Store;
 use crate::tests::fault_store_tests::FaultStore;
-use crate::tests::grants_tests::{backends, token, uniq};
+use crate::tests::grants_tests::{backends, backends_own_db, token, uniq};
 use crate::wasm_exec::{StoreRole, WasmtimeExecutor};
 
 const PROBE_REL: &str = "../examples/obj-probe/target/wasm32-wasip1/release/obj_probe.wasm";
@@ -1209,7 +1209,8 @@ async fn a_node_that_cannot_say_what_it_holds_refuses_every_reader_and_writer() 
 /// the refusal lifts without waiting for a reconcile (a filesystem store has none).
 async fn a_reset_that_succeeds_lifts_the_refusal() {
     let Some(b) = bytes() else { return };
-    for backend in backends() {
+    // The wipe takes every row of the database, so it must not be the one other tests share.
+    for backend in backends_own_db().await {
         let w = World::seed(backend.store.clone(), &b).await;
         let (exec, st) = w.fresh(StoreRole::Server);
         let label = backend.name;

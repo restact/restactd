@@ -1899,10 +1899,10 @@ pub(crate) fn json_success_result(body: Value) -> CallToolResult {
 
 /// How a successful host body is presented, by media type (ADR-0153 over HTTP). Over HTTP an
 /// undeclared verb body arrives as `application/octet-stream`, indistinguishable from a declared
-/// one, so both are classified by content (SPEC-GAPS (l)).
+/// one, so both are treated alike: neither is JSON (SPEC-GAPS (l)).
 pub(crate) enum Body<'a> {
-    /// Parsed JSON; `text` is the body exactly as received, `mime` the Content-Type verbatim (`None` when undeclared).
-    Json { text: &'a str, value: Value, mime: Option<&'a str> },
+    /// Parsed JSON; `text` is the body exactly as received, `mime` the Content-Type verbatim.
+    Json { text: &'a str, value: Value, mime: &'a str },
     /// UTF-8 text; `mime` is the response's Content-Type verbatim, `None` when undeclared.
     Text { text: &'a str, mime: Option<&'a str> },
     /// Everything else: `essence` is the lowercased media type (`None` when undeclared), `mime`
@@ -1915,7 +1915,8 @@ pub(crate) fn classify_body<'a>(bytes: &'a [u8], content_type: Option<&'a str>) 
     let essence = declared
         .map(|c| c.split(';').next().unwrap_or("").trim().to_ascii_lowercase())
         .filter(|e| !e.is_empty() && e != "application/octet-stream");
-    let is_json = essence.as_deref().is_none_or(|e| e == "application/json" || e.ends_with("+json"));
+    let is_json =
+        essence.as_deref().is_some_and(|e| matches!(e, "application/json" | "text/json") || e.ends_with("+json"));
     let textual = essence.as_deref().is_none_or(|e| {
         e.starts_with("text/")
             || is_json
@@ -1926,7 +1927,7 @@ pub(crate) fn classify_body<'a>(bytes: &'a [u8], content_type: Option<&'a str>) 
     let mime = declared.filter(|_| essence.is_some());
     if textual {
         if let Ok(text) = std::str::from_utf8(bytes) {
-            if is_json {
+            if let Some(mime) = mime.filter(|_| is_json) {
                 if let Ok(value) = crate::mcp::strict_json::from_slice(bytes) {
                     return Body::Json { text, value, mime };
                 }
@@ -4063,7 +4064,7 @@ mod tests {
         );
 
         // JSON object, non-object JSON, duplicate keys, unparseable JSON.
-        for ct in ["application/json", "application/problem+json; charset=utf-8"] {
+        for ct in ["application/json", "Text/JSON; x=1", "application/problem+json; charset=utf-8"] {
             let r = body_result(b"{ \"a\" : 1 }", Some(ct), URI);
             assert_eq!((only_text(&r), &r.structured_content), ("{ \"a\" : 1 }", &Some(json!({"a": 1}))), "{ct}");
         }
@@ -4079,10 +4080,10 @@ mod tests {
             }
         }
 
-        // Undeclared content-type classification & never wraps in $raw.
+        // An undeclared type is never JSON, and nothing wraps in $raw.
         for ct in [None, Some("application/octet-stream"), Some("Application/Octet-Stream; x=1"), Some("")] {
-            let rj = body_result(br#"{"a":1}"#, ct, URI);
-            assert_eq!((only_text(&rj), &rj.structured_content), (r#"{"a":1}"#, &Some(json!({"a": 1}))));
+            let rj = body_result(br#"{"a":"\u0062ad"}"#, ct, URI);
+            assert_eq!((only_text(&rj), &rj.structured_content), (r#"{"a":"\u0062ad"}"#, &None), "{ct:?}");
             let rt = body_result(b"hello", ct, URI);
             assert_eq!((only_text(&rt), &rt.structured_content), ("hello", &None));
             assert_blob(&body_result(PNG, ct, URI), PNG, "application/octet-stream");
@@ -4102,7 +4103,12 @@ mod tests {
         assert_eq!((rp.is_error, rp.content[1].as_text().unwrap().text.as_str()), (Some(true), "plain"));
         let rb = object_output_result(PNG, Some("image/png"), "demo:x");
         assert_eq!(rb.content[1].as_text().unwrap().text, format!("{} bytes of image/png", PNG.len()));
-        let rraw = object_output_result(br#"{"$raw": "x"}"#, None, "demo:x");
+        for ct in [None, Some("application/octet-stream")] {
+            let r = object_output_result(br#"{"a":1}"#, ct, "demo:x");
+            assert_eq!((r.is_error, &r.structured_content), (Some(true), &None), "{ct:?}");
+            assert_eq!(r.content[1].as_text().unwrap().text, r#"{"a":1}"#, "{ct:?}");
+        }
+        let rraw = object_output_result(br#"{"$raw": "x"}"#, Some("application/json"), "demo:x");
         assert_ne!(rraw.is_error, Some(true));
         assert_eq!(rraw.structured_content, Some(json!({"$raw": "x"})));
         let rok = object_output_result(b"{ \"a\": 1 }", Some("application/json"), "demo:x");

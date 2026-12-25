@@ -15,7 +15,7 @@ of the scope of that issue. Reversing ADR-0171 D4 is the move D4 itself names. *
 **Feature token:** none. **Amended 2026-12-09** (D3, D4, D5, D6, D8 and D9) by Chris Byrd's ruling of 2026-12-08 on restactd#2035,
 the re-vendor onto rquickjs 0.15, which takes upstream's uncatchable out of memory error and adds a stop after the first
 refusal; D5 and D9 again the same day by his ruling that a script-built `InternalError` ends the call as `script-error` wherever it
-is raised. **Driven by:** the draft's Resource Limits section giving a verb that exceeds its memory
+is raised. **Amended 2026-12-25** (D9, the typed-array element read), approved by Christopher Byrd, 2026-12-25. **Driven by:** the draft's Resource Limits section giving a verb that exceeds its memory
 limit `507`, while a JavaScript verb that exhausted its heap got `422` `script-error`. **No `wit/`, x-restact schema,
 registry, draft or discovery change.**
 
@@ -119,8 +119,9 @@ not an option: the script writes it.
   allocation, the straight-line bytecode up to the next of those points can still run, but it can make no call, run no
   loop and enter no handler, and the answer is `507`. The opcode-level sites are `js_function_set_properties` (the
   length and name of a new function), `js_closure` (its prototype), `js_op_define_class` (the length of a class
-  constructor), `build_for_in_iterator` (the keys of a for-in enumerator), `js_dynamic_import` (the job enqueue of
-  `import()`) and `reset_weak_ref`, which drops the `FinalizationRegistry` cleanup job when `js_enqueue_job` fails,
+  constructor), `build_for_in_iterator` (the keys of a for-in enumerator), `OP_get_array_el` and `OP_get_array_el2` (the
+  BigInt that reading a typed-array element makes, in whose place the script then holds the engine's exception marker),
+  `js_dynamic_import` (the job enqueue of `import()`) and `reset_weak_ref`, which drops the `FinalizationRegistry` cleanup job when `js_enqueue_job` fails,
   on purpose, since freeing a registered target (`tg[i] = null`) must not throw. The atom hash and the shape hash grow
   before the atom or shape exists, and `delete_property` fails when its compaction is refused (reached by `delete` and
   by `set_array_length` truncating a non-fast array), and so does `JS_ToObject` when the define of a String wrapper's
