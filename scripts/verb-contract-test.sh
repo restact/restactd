@@ -1470,8 +1470,10 @@ seal_off_mount_cells() { # <label> [KEY=VAL...]
 
 # ---- nothing is written below a secrets mount path ----------------------------------------------------
 BELOW_TEXT="an object cannot be written below a secrets mount path; a secret's name has no '/', and its value is sent to the 'seal' verb"
-want_below() {
-  want_400 "$1"
+want_below() { # <label> [status]: 400 from the data plane; a verb that does not handle the refusal answers 422
+  if [ "${2:-400}" = 400 ]; then want_400 "$1"; else
+    case "$ST:$BODY" in "$2":*'"restact_code":"invalid-input"'*) ok "$1 -> $2 invalid-input" ;; *) bad "$1: wanted $2 invalid-input, got $ST $BODY" ;; esac
+  fi
   case "$BODY" in *"$BELOW_TEXT"*) ok "$1: the refusal says why" ;; *) bad "$1: not the refusal: $BODY" ;; esac
 }
 below_slot_cells() { # <label> [KEY=VAL...]
@@ -1489,11 +1491,12 @@ below_slot_cells() { # <label> [KEY=VAL...]
   req -H "$AH" -X PUT -H "$JA" -d "{\"token\":\"$k-2\"}" "$B/act/sm/1/secrets/s/new"; want_below "[$p] PUT of another member at an absent path"
   req -H "$AH" -X PUT -H 'Content-Type: application/octet-stream' -d "$k-3" "$B/act/$deep"; want_below "[$p] binary PUT below a slot"
   req -H "$AH" -X PUT -H "$JA" -d "{\"token\":\"$k-4\"}" "$B/act/sm/1/secrets/s%2Fenc"; want_below "[$p] an encoded slash in the name"
+  # The values go in as call input: a verb's source is stored, so one written into it would always be found.
   if [ "$HAVE_JS" = 1 ]; then
-    dep js "$AH" "below$p/{id}:at" action "function invoke(i){ obj.setAt('sm/1/secrets/s/verb', 'token', '$k-5'); return 'wrote'; }"
-    act "$AH" "below$p/1:at" x; want_below "[$p] a verb's set-at below a slot"
-    dep js "$AH" "sm/1/secrets/s/{id}:own" action "function invoke(i){ obj.set('token', '$k-6'); return 'wrote'; }"
-    act "$AH" "$deep:own" x; want_below "[$p] a verb's bound set below a slot"
+    dep js "$AH" "below$p/{id}:at" action "function invoke(i){ obj.setAt('sm/1/secrets/s/verb', 'token', i); return 'wrote'; }"
+    act "$AH" "below$p/1:at" "$k-5"; want_below "[$p] a verb's set-at below a slot" 422
+    dep js "$AH" "sm/1/secrets/s/{id}:own" action "function invoke(i){ obj.set('token', i); return 'wrote'; }"
+    act "$AH" "$deep:own" "$k-6"; want_below "[$p] a verb's bound set below a slot" 422
     get_lacks "[$p] neither verb changed the object" "$AH" "$deep" '"token"'
   else
     echo "  (skip) [$p] the verb cells need $JS_RUNNER"
@@ -1504,8 +1507,10 @@ below_slot_cells() { # <label> [KEY=VAL...]
   curl -gs -o /dev/null -H "$AH" "$B/act/sm/1/log-control-$p"
   in_files "log-control-$p" "$LOG" && ok "[$p] control: the search finds a request in the log" || bad "[$p] control: the log does not show a request"
   in_files "data-control-$p" "$DATA" && ok "[$p] control: the search finds a stored value" || bad "[$p] control: the data directory search found nothing"
-  in_files "$k-" "$LOG" && bad "[$p] a refused value is in the host log" || ok "[$p] no refused value is in the host log"
-  in_files "$k-" "$DATA" && bad "[$p] a refused value is in the data directory" || ok "[$p] no refused value is in the data directory"
+  for i in 1 2 3 4 5 6; do
+    in_files "$k-$i" "$LOG" && bad "[$p] refused value $i is in the host log" || ok "[$p] refused value $i is not in the host log"
+    in_files "$k-$i" "$DATA" && bad "[$p] refused value $i is in the data directory" || ok "[$p] refused value $i is not in the data directory"
+  done
 
   code "[$p] an object already below a slot is deleted" 204 -X DELETE -H "$AH" "$B/act/$deep"
   code "[$p] ...and is gone" 404 -H "$AH" "$B/act/$deep"

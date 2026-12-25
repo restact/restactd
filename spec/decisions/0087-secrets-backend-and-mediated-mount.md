@@ -488,8 +488,9 @@ standard input; `restact mcp` hides and refuses `seal`; the plugin skills change
 
 ## Amendment (2026-12-24, restactd#2531): nothing is written below a mount path
 
-A write that would create or change an object below a mount path is refused `400` `invalid-input`, whichever
-member it names and whether the data plane or a verb sends it. Before, `ws/w1/secrets/one/deep` was an ordinary
+A write that would create or change an object below a mount path is refused `invalid-input`, whichever member it
+names and whether the data plane or a verb sends it. The data plane answers `400`; a verb that does not handle the
+error answers `422`, as for any `invalid-input`. Before, `ws/w1/secrets/one/deep` was an ordinary
 object, so a secret sent there was stored readable with a success answer. The refusal is decided from the path and
 the configured pattern, before accessor dispatch and before any store read, so it says nothing about what is
 stored. Objects already there can be read and deleted, and a mount configured over them still boots. A path that

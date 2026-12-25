@@ -190,12 +190,12 @@ workspace "restactd" "Architecture of the restactd reference server." {
         mcp.bridge -> cli.core.host "Makes its HTTP calls through" "Rust crate"
 
         r_admin_app_state = restactd.host.admin -> restactd.host.app_state "uses" "" "Minor"
+        r_admin_edge_auth = restactd.host.admin -> restactd.host.edge_auth "uses" "" "Minor"
         r_admin_http_util = restactd.host.admin -> restactd.host.http_util "uses" "" "Minor"
-        r_admin_lib = restactd.host.admin -> restactd.host.lib "uses" "" "Minor"
         r_admin_reown_app_state = restactd.host.admin_reown -> restactd.host.app_state "uses" "" "Minor"
+        r_admin_reown_edge_auth = restactd.host.admin_reown -> restactd.host.edge_auth "uses" "" "Minor"
         r_admin_reown_executors = restactd.host.admin_reown -> restactd.host.executors "uses" "" "Minor"
         r_admin_reown_http_util = restactd.host.admin_reown -> restactd.host.http_util "uses" "" "Minor"
-        r_admin_reown_lib = restactd.host.admin_reown -> restactd.host.lib "uses" "" "Minor"
         r_admin_reown_reown = restactd.host.admin_reown -> restactd.host.reown "uses" "" "Minor"
         r_admin_reown_wasm_exec = restactd.host.admin_reown -> restactd.host.wasm_exec "uses" "" "Minor"
         r_ancestry_audit_ancestry_guard = restactd.host.ancestry_audit -> restactd.host.ancestry_guard "uses" "" "Minor"
@@ -215,9 +215,9 @@ workspace "restactd" "Architecture of the restactd reference server." {
         r_app_state_shared_state = restactd.host.app_state -> restactd.host.shared_state "uses" "" "Minor"
         r_body_budget_lib = restactd.host.body_budget -> restactd.host.lib "uses" "" "Minor"
         r_boot_lib = restactd.host.boot -> restactd.host.lib "uses" "" "Minor"
+        r_bootstrap_app_state = restactd.host.bootstrap -> restactd.host.app_state "uses" "" "Minor"
         r_bootstrap_auth = restactd.host.bootstrap -> restactd.host.auth "uses" "" "Minor"
         r_bootstrap_install_layout = restactd.host.bootstrap -> restactd.host.install_layout "uses" "" "Minor"
-        r_bootstrap_lib = restactd.host.bootstrap -> restactd.host.lib "uses" "" "Minor"
         r_bootstrap_store = restactd.host.bootstrap -> restactd.host.store "uses" "" "Minor"
         r_bootstrap_wasm_exec = restactd.host.bootstrap -> restactd.host.wasm_exec "uses" "" "Minor"
         r_budget_auth = restactd.host.budget -> restactd.host.auth "uses" "" "Minor"
@@ -225,8 +225,8 @@ workspace "restactd" "Architecture of the restactd reference server." {
         r_budget_store = restactd.host.budget -> restactd.host.store "uses" "" "Minor"
         r_budget_wasm_exec = restactd.host.budget -> restactd.host.wasm_exec "uses"
         r_checkpoint_app_state = restactd.host.checkpoint -> restactd.host.app_state "uses" "" "Minor"
+        r_checkpoint_edge_auth = restactd.host.checkpoint -> restactd.host.edge_auth "uses" "" "Minor"
         r_checkpoint_http_util = restactd.host.checkpoint -> restactd.host.http_util "uses" "" "Minor"
-        r_checkpoint_lib = restactd.host.checkpoint -> restactd.host.lib "uses" "" "Minor"
         r_checkpoint_store = restactd.host.checkpoint -> restactd.host.store "uses" "" "Minor"
         r_claim_limiter_app_state = restactd.host.claim_limiter -> restactd.host.app_state "uses" "" "Minor"
         r_claim_limiter_auth = restactd.host.claim_limiter -> restactd.host.auth "uses" "" "Minor"
@@ -331,7 +331,7 @@ workspace "restactd" "Architecture of the restactd reference server." {
         r_lib_wasm_exec = restactd.host.lib -> restactd.host.wasm_exec "uses" "" "Minor"
         r_lib_worker = restactd.host.lib -> restactd.host.worker "uses" "" "Minor"
         r_llm_auth = restactd.host.llm -> restactd.host.auth "uses" "" "Minor"
-        r_llm_budget = restactd.host.llm -> restactd.host.budget "uses" "" "Minor"
+        r_llm_budget = restactd.host.llm -> restactd.host.budget "uses"
         r_llm_egress = restactd.host.llm -> restactd.host.egress "uses"
         r_llm_http_verb = restactd.host.llm -> restactd.host.http_verb "uses" "" "Minor"
         r_llm_wasm_exec = restactd.host.llm -> restactd.host.wasm_exec "uses" "" "Minor"
@@ -423,8 +423,8 @@ workspace "restactd" "Architecture of the restactd reference server." {
         r_secrets_openbao_secrets = restactd.host.secrets_openbao -> restactd.host.secrets "uses" "" "Minor"
         r_secrets_policy = restactd.host.secrets -> restactd.host.policy "uses" "" "Minor"
         r_secrets_store = restactd.host.secrets -> restactd.host.store "uses" "" "Minor"
+        r_seed_app_state = restactd.host.seed -> restactd.host.app_state "uses" "" "Minor"
         r_seed_auth = restactd.host.seed -> restactd.host.auth "uses" "" "Minor"
-        r_seed_lib = restactd.host.seed -> restactd.host.lib "uses" "" "Minor"
         r_seed_management = restactd.host.seed -> restactd.host.management "uses" "" "Minor"
         r_seed_policy = restactd.host.seed -> restactd.host.policy "uses" "" "Minor"
         r_seed_store = restactd.host.seed -> restactd.host.store "uses" "" "Minor"
@@ -831,6 +831,7 @@ workspace "restactd" "Architecture of the restactd reference server." {
             include restactd.host.compile_cache
             include restactd.host.compile_child
             include restactd.host.datadir_lock
+            include restactd.host.llm
             include restactd.host.store
             include restactd.host.wasm_exec
             exclude r_admin_reown_wasm_exec
@@ -843,11 +844,13 @@ workspace "restactd" "Architecture of the restactd reference server." {
             exclude r_checkpoint_store
             exclude r_cli_wasm_exec
             exclude r_compile_cache_wasm_exec
+            exclude r_llm_wasm_exec
             exclude r_store_wasm_exec
             exclude r_wasm_exec_compile_child
             autoLayout tb
         }
         component restactd.host "HostSupport2" {
+            include restactd.host.budget
             include restactd.host.delegation
             include restactd.host.demo
             include restactd.host.egress
@@ -862,6 +865,8 @@ workspace "restactd" "Architecture of the restactd reference server." {
             include restactd.host.main
             include restactd.host.store
             include restactd.host.wasm_exec
+            exclude r_budget_egress
+            exclude r_budget_store
             exclude r_egress_store
             exclude r_egress_wasm_exec
             exclude r_failure_wasm_exec

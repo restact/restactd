@@ -126,7 +126,12 @@ fn required_from_wire(required: Option<&str>) -> Result<Option<VerbKind>, Invoke
 pub(crate) fn run_with_request_marks<R>(f: impl FnOnce() -> R) -> (R, RequestMarks) {
     let ctx = Arc::new(request::RequestContext::new("", Vec::new()));
     let r = request::with_request(ctx.clone(), f);
-    (r, RequestMarks { unknown_outcome: ctx.unknown_outcome(), store_fault: ctx.store_fault() })
+    let marks = RequestMarks {
+        unknown_outcome: ctx.unknown_outcome(),
+        store_fault: ctx.store_fault(),
+        property_refused: ctx.property_refused(),
+    };
+    (r, marks)
 }
 
 /// [`run_with_request_marks`] reduced to the unknown-outcome flag, for the tests that pin only it.
@@ -141,6 +146,7 @@ pub(crate) struct RequestMarks {
     pub unknown_outcome: bool,
     /// The root route whose stored code the fence check refused, with the fault.
     pub store_fault: Option<(String, crate::registry::CodeFault)>,
+    pub property_refused: bool,
 }
 
 /// The store fault a reply names, from typed, host-set state only: a restore that could not list the deployments,
@@ -600,6 +606,7 @@ pub(crate) fn run_worker(builder: &HostBuilder) -> anyhow::Result<()> {
         drop(invoke_phase);
         WasmtimeExecutor::emit_code_check_reads();
         let unknown_outcome = marks.unknown_outcome;
+        let property_refused = marks.property_refused;
         let store_fault = reply_store_fault(restore_fault, marks.store_fault, &req.root, result.is_err());
         let events = bus.drain_captured();
         let pending_marks = bus.take_pending();
@@ -632,6 +639,7 @@ pub(crate) fn run_worker(builder: &HostBuilder) -> anyhow::Result<()> {
                 http,
                 superseded: false,
                 unknown_outcome,
+                property_refused: false,
                 store_fault: None,
                 busy_retry_after: None,
                 failure: None,
@@ -664,6 +672,7 @@ pub(crate) fn run_worker(builder: &HostBuilder) -> anyhow::Result<()> {
                     http: None,
                     superseded,
                     unknown_outcome,
+                    property_refused,
                     store_fault,
                     busy_retry_after,
                     failure,

@@ -101,6 +101,7 @@ object::set_at("docs/intro", "n", PropertyValue::Text("1".into())) -> Result<(),
 // PropertyValue = Text(String) | Json(String): a JSON string vs any other JSON value as text (typed-values); feature `json` adds TryFrom<serde_json::Value> both ways
 object::remove("views")            -> Result<(), Error>       // remove a property of this; authorized as `set`; unset = Ok; `property-final` if set final; `object-too-large` past 1,024 distinct names (1 MiB) held for one object
 object::remove_at("docs/intro", "n") -> Result<(), Error>     // remove from another object, subject to the object policy and property ACL; `not-found` if no object at the path
+// a write refused by a DECLARED property's `acl` (`forbidden`) or `final` (`property-final`) ends the call with that refusal even if you handle the Err: held writes are dropped, later writes/compose/publish are refused; a composing verb may handle the callee's error
 // get/get_at/get_bytes* see this call's own writes; shape*/query read committed state only
 object::shape()                    -> ObjectShape             // { properties, children, verbs }; examines at most the first 10,000 children in path order (readable or not), use query to see all; past the wall-clock limit the invocation ends with `timeout`
 object::shape_at("docs/intro")     -> ObjectShape
