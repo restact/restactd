@@ -40,4 +40,5 @@ fn a_port_is_handed_out_once_and_never_by_a_port_0_bind() {
     let distinct: std::collections::HashSet<_> = ports.iter().collect();
     assert_eq!(distinct.len(), ports.len(), "a port was handed out twice: {ports:?}");
     assert!(ports.iter().all(|p| *p < 32768), "a port 0 bind can take one of {ports:?}");
+    assert!(TcpListener::bind(("127.0.0.1", slot())).is_err(), "another test process can take this slot");
 }
