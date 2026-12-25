@@ -18,7 +18,7 @@
 //! `RESTACT_FIX_BYTES` / `RESTACT_FIX_COUNTER`; unset, each falls back to `<exe dir>/../share/restact-conformance/fixtures/` (`demo.wasm`,
 //! `word_count.wasm`, `netizen.wasm`, `http_probe.wasm`, `http_probe_query.wasm`, `obj_probe_wscope_sdk.wasm`, `obj_probe_sdk.wasm`, `bytes_sdk.wasm`, `counter.js`).
 
-use std::collections::HashSet;
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::time::Duration;
 
 mod checkdocs;
@@ -606,25 +606,72 @@ fn properties_take(
 
 /// The most pages one listing is followed for: far past any store a server is tested on, even in small pages.
 const LISTING_PAGE_CAP: usize = 20_000;
+/// The most empty pages in a row: a filtered page may be empty, but not this many on the way to an entry.
+const LISTING_EMPTY_CAP: u32 = 1000;
 /// The waits one listing is given when the server throttles it, and the longest of them in seconds.
 const LISTING_WAITS: u32 = 10;
 const LISTING_WAIT_CAP: u64 = 5;
 
-/// Reads the object listing at `uri`, handing each page's entries and `nextPageToken` to `visit` until it
-/// answers `true` or the listing ends. An absence is read to the end, so a listing that stops advancing is an error.
-fn read_listing(
+/// Follows a listing's pages from `first`, handing each one's entries and `nextPageToken` to `visit` until it
+/// answers `true` or the listing ends. `fetch` gets the page a token names and `what` names the listing. An
+/// absence is read to the end, so a listing that stops advancing is an error.
+fn read_pages(
+    what: &str,
+    first: Option<&str>,
+    mut fetch: impl FnMut(Option<&str>) -> Result<serde_json::Value, String>,
+    mut visit: impl FnMut(&[serde_json::Value], Option<&str>) -> Result<bool, String>,
+) -> Result<(), String> {
+    let mut next = first.map(String::from);
+    let mut seen = HashSet::new();
+    let mut stale = 0;
+    let mut empty = 0;
+    for _ in 0..LISTING_PAGE_CAP {
+        let page = fetch(next.as_deref())?;
+        let rows = page["objects"].as_array().ok_or_else(|| format!("{what}: `objects` must be an array"))?;
+        let token = match &page["nextPageToken"] {
+            serde_json::Value::Null => None,
+            serde_json::Value::String(t) => Some(t.as_str()).filter(|t| !t.is_empty()),
+            _ => return Err(format!("{what}: `nextPageToken` must be a string, null or absent")),
+        };
+        let done = visit(rows, token)?;
+        let Some(token) = token.filter(|_| !done) else {
+            return Ok(());
+        };
+        next = Some(token.to_string());
+        // Judged by the paths, since a token may differ on every answer. An empty page says nothing either way.
+        let mut fresh = false;
+        for row in rows {
+            fresh |= seen.insert(row["path"].to_string());
+        }
+        if rows.is_empty() {
+            empty += 1;
+        } else {
+            empty = 0;
+            stale = if fresh { 0 } else { stale + 1 };
+        }
+        if empty == LISTING_EMPTY_CAP {
+            return Err(format!("{UNAVAILABLE}{what}: {LISTING_EMPTY_CAP} empty pages in a row did not end it"));
+        }
+        if stale == 3 {
+            return Err(format!("{what}: three pages in a row brought no object not listed before"));
+        }
+    }
+    Err(format!("{UNAVAILABLE}{what}: the listing did not end within {LISTING_PAGE_CAP} pages"))
+}
+
+/// `read_pages` over the object listing at `uri`, from the page `first` names.
+fn read_listing_from(
     c: &Client,
     uri: &str,
     headers: &[(&str, &str)],
-    mut visit: impl FnMut(&[serde_json::Value], Option<&str>) -> Result<bool, String>,
+    first: Option<&str>,
+    visit: impl FnMut(&[serde_json::Value], Option<&str>) -> Result<bool, String>,
 ) -> Result<(), String> {
     let join = if uri.contains('?') { '&' } else { '?' };
-    let mut next = uri.to_string();
-    let mut seen = HashSet::new();
-    let mut stale = 0;
     let mut waits = 0;
-    for _ in 0..LISTING_PAGE_CAP {
-        // A server SHOULD rate limit the listing, so a throttled page is asked for again.
+    let fetch = |token: Option<&str>| -> Result<serde_json::Value, String> {
+        let next = token.map_or_else(|| uri.to_string(), |t| format!("{uri}{join}pageToken={}", form_enc(t)));
+        // A server may rate limit the listing, so a throttled page is asked for again.
         let got = loop {
             let got = c.send("GET", &next, headers, None)?;
             let after = got.header_values("retry-after").first().map(|v| v.trim().parse::<u64>().unwrap_or(1));
@@ -640,31 +687,19 @@ fn read_listing(
             std::thread::sleep(Duration::from_secs(after.unwrap_or(1).min(LISTING_WAIT_CAP)));
         };
         status(&got, 200).map_err(|e| format!("GET {uri}: {e}"))?;
-        let page: serde_json::Value = serde_json::from_str(&got.body).map_err(|e| format!("GET {uri}: {e}"))?;
-        let rows = page["objects"].as_array().ok_or_else(|| format!("GET {uri}: `objects` must be an array"))?;
-        let token = match &page["nextPageToken"] {
-            serde_json::Value::Null => None,
-            serde_json::Value::String(t) => Some(t.as_str()).filter(|t| !t.is_empty()),
-            _ => return Err(format!("GET {uri}: `nextPageToken` must be a string, null or absent")),
-        };
-        let done = visit(rows, token)?;
-        let Some(token) = token.filter(|_| !done) else {
-            return Ok(());
-        };
-        next = format!("{uri}{join}pageToken={}", form_enc(token));
-        // Judged by the paths, since a token may differ on every answer. An empty page says nothing either way.
-        let mut fresh = false;
-        for row in rows {
-            fresh |= seen.insert(row["path"].to_string());
-        }
-        if !rows.is_empty() {
-            stale = if fresh { 0 } else { stale + 1 };
-        }
-        if stale == 3 {
-            return Err(format!("GET {uri}: three pages in a row brought no object not listed before"));
-        }
-    }
-    Err(format!("{UNAVAILABLE}GET {uri}: the listing did not end within {LISTING_PAGE_CAP} pages"))
+        serde_json::from_str(&got.body).map_err(|e| format!("GET {uri}: {e}"))
+    };
+    read_pages(&format!("GET {uri}"), first, fetch, visit)
+}
+
+/// The object listing at `uri` from its first page.
+fn read_listing(
+    c: &Client,
+    uri: &str,
+    headers: &[(&str, &str)],
+    visit: impl FnMut(&[serde_json::Value], Option<&str>) -> Result<bool, String>,
+) -> Result<(), String> {
+    read_listing_from(c, uri, headers, None, visit)
 }
 
 /// The entry for `path` in the listing at `uri`, or `None` when no page holds it.
@@ -709,6 +744,17 @@ fn listed_paths(c: &Client, uri: &str) -> Result<Vec<String>, String> {
         Ok(false)
     })?;
     Ok(paths)
+}
+
+/// Every entry of the listing at `uri`, one per path and in path order, so two listings compare whatever their
+/// order and paging.
+fn listed_entries(c: &Client, uri: &str, headers: &[(&str, &str)]) -> Result<Vec<serde_json::Value>, String> {
+    let mut entries = BTreeMap::new();
+    read_listing(c, uri, headers, |rows, _| {
+        entries.extend(rows.iter().map(|o| (o["path"].to_string(), o.clone())));
+        Ok(false)
+    })?;
+    Ok(entries.into_values().collect())
 }
 
 /// Removes a check's fixtures whether it passed or failed; the outcome stands whatever these answer.
@@ -1348,16 +1394,15 @@ fn event_integrity_checks(r: &mut Runner, has_js: bool) {
         let e = evt_setup(c, "confsubp")?;
         let hj = [("content-type", "application/json")];
         evt_deploy(c, "confsubp:rec", br#"function invoke(i){ obj.set("input", i); return "ok"; }"#)?;
-        let reg = c.send(
-            "POST",
-            "/act/subscriptions",
-            &hj,
-            Some(format!(r#"{{"topic":"{}","target":"confsubp:rec"}}"#, e.topic).as_bytes()),
-        )?;
-        status(&reg, 201)?;
-        let sub_id =
-            serde_json::from_str::<serde_json::Value>(&reg.body).ok().and_then(|v| v["id"].as_str().map(String::from));
-        let out = (|| -> Result<(), String> {
+        reaped(c, |reap| {
+            let reg = c.send(
+                "POST",
+                "/act/subscriptions",
+                &hj,
+                Some(format!(r#"{{"topic":"{}","target":"confsubp:rec"}}"#, e.topic).as_bytes()),
+            )?;
+            reap.add_own_registration("subscriptions", &reg);
+            status(&reg, 201)?;
             // The target's recorded input, once it holds `needle`. `again` republishes about
             // once a second, since a server may space deliveries.
             let wait_for =
@@ -1407,11 +1452,7 @@ fn event_integrity_checks(r: &mut Runner, has_js: bool) {
                 ));
             }
             Ok(())
-        })();
-        if let Some(id) = sub_id {
-            let _ = c.send("DELETE", &format!("/act/subscriptions/{id}"), &[], None);
-        }
-        out
+        })
     }
     if gate(r, "REG/SUBSCRIPTION-PUBLISHER", "event-subscriptions")
         && js_gate(r, has_js, "REG/SUBSCRIPTION-PUBLISHER", "verb-subscriptions")
@@ -1504,21 +1545,22 @@ fn leading_slash_checks(r: &mut Runner, has_js: bool) {
             // A subscription stores and returns the topic without the '/'.
             let hj = [("content-type", "application/json")];
             evt_deploy(c, "conflst:rec", br#"function invoke(i){ return "ok"; }"#)?;
-            let sub = |topic: &str| {
-                let body = serde_json::json!({"topic": topic, "target": "conflst:rec"}).to_string();
-                c.send("POST", "/act/subscriptions", &hj, Some(body.as_bytes()))
-            };
-            status(&sub(&format!("/{slashed}"))?, 400)?;
-            let reg = sub(&slashed)?;
-            status(&reg, 201)?;
-            let v: serde_json::Value = serde_json::from_str(&reg.body).map_err(|e| e.to_string())?;
-            if let Some(id) = v["id"].as_str() {
-                let _ = c.send("DELETE", &format!("/act/subscriptions/{id}"), &[], None);
-            }
-            if v["topic"] != serde_json::json!(e.topic) {
-                return Err(format!("a subscription's topic has no leading '/': {}", truncate(&reg.body)));
-            }
-            Ok(())
+            reaped(c, |reap| {
+                let sub = |topic: &str| -> Result<Resp, String> {
+                    let body = serde_json::json!({"topic": topic, "target": "conflst:rec"}).to_string();
+                    let r = c.send("POST", "/act/subscriptions", &hj, Some(body.as_bytes()))?;
+                    reap.add_own_registration("subscriptions", &r);
+                    Ok(r)
+                };
+                status(&sub(&format!("/{slashed}"))?, 400)?;
+                let reg = sub(&slashed)?;
+                status(&reg, 201)?;
+                let v: serde_json::Value = serde_json::from_str(&reg.body).map_err(|e| e.to_string())?;
+                if v["topic"] != serde_json::json!(e.topic) {
+                    return Err(format!("a subscription's topic has no leading '/': {}", truncate(&reg.body)));
+                }
+                Ok(())
+            })
         });
     }
     if gate(r, "OPT/LEADSLASH-MCP", "mcp-facet") && gate(r, "OPT/LEADSLASH-MCP", "data-plane") {
@@ -2394,44 +2436,46 @@ fn subscription_strict(c: &Client) -> Result<(), String> {
         ("no topic", serde_json::json!({"target": TARGET})),
         ("a body that is not an object", serde_json::json!([TARGET, TOPIC])),
     ];
-    let before = mine()?;
-    let mut refused = Ok(());
-    for (case, body) in &bad {
-        let r = c.send("POST", "/act/subscriptions", &json, Some(body.to_string().as_bytes()))?;
-        refused = vnd_problem(&r, 400, "invalid-input").map_err(|e| format!("a create with {case}: {e}"));
-        if refused.is_err() {
-            break;
+    reaped(c, |reap| {
+        let before = mine()?;
+        // The list shows only what kept the target or the topic, so each answer's `id` is recorded too.
+        let refused = bad.iter().try_for_each(|(case, body)| -> Result<(), String> {
+            let r = c.send("POST", "/act/subscriptions", &json, Some(body.to_string().as_bytes()))?;
+            reap.add_own_registration("subscriptions", &r);
+            vnd_problem(&r, 400, "invalid-input").map_err(|e| format!("a create with {case}: {e}"))
+        });
+        let created: Vec<String> = mine()?.into_iter().filter(|id| !before.contains(id)).collect();
+        for id in &created {
+            remove_fixtures(c, &[], &[&format!("/act/subscriptions/{id}")]);
         }
-    }
-    let created: Vec<String> = mine()?.into_iter().filter(|id| !before.contains(id)).collect();
-    for id in &created {
-        remove_fixtures(c, &[], &[&format!("/act/subscriptions/{id}")]);
-    }
-    refused?;
-    if !created.is_empty() {
-        return Err(format!("{} subscription(s) were still created by the refused bodies", created.len()));
-    }
+        refused?;
+        if !created.is_empty() {
+            return Err(format!("{} subscription(s) were still created by the refused bodies", created.len()));
+        }
 
-    let good = serde_json::json!({"target": TARGET, "topic": TOPIC});
-    let reg = c.send("POST", "/act/subscriptions", &json, Some(good.to_string().as_bytes()))?;
-    status(&reg, 201)?;
-    let item = format!("/act/subscriptions/{}", json_of(&reg)["id"].as_str().ok_or("registration must return an id")?);
-    let immutable = (|| -> Result<(), String> {
-        for m in ["PUT", "PATCH"] {
-            let r = c.send(m, &item, &json, Some(br#"{"event":"onChange"}"#))?;
-            vnd_problem(&r, 405, "method-not-allowed").map_err(|e| format!("{m} on a subscription item: {e}"))?;
-            if !allow_names_get_delete_only(r.allow.as_deref()) {
-                let allow = r.allow;
-                return Err(format!(
-                    "{m} on a subscription item must answer an Allow naming GET and DELETE: {allow:?}"
-                ));
+        let good = serde_json::json!({"target": TARGET, "topic": TOPIC});
+        let reg = c.send("POST", "/act/subscriptions", &json, Some(good.to_string().as_bytes()))?;
+        reap.add_own_registration("subscriptions", &reg);
+        status(&reg, 201)?;
+        let item =
+            format!("/act/subscriptions/{}", json_of(&reg)["id"].as_str().ok_or("registration must return an id")?);
+        let immutable = (|| -> Result<(), String> {
+            for m in ["PUT", "PATCH"] {
+                let r = c.send(m, &item, &json, Some(br#"{"event":"onChange"}"#))?;
+                vnd_problem(&r, 405, "method-not-allowed").map_err(|e| format!("{m} on a subscription item: {e}"))?;
+                if !allow_names_get_delete_only(r.allow.as_deref()) {
+                    let allow = r.allow;
+                    return Err(format!(
+                        "{m} on a subscription item must answer an Allow naming GET and DELETE: {allow:?}"
+                    ));
+                }
             }
-        }
-        Ok(())
-    })();
-    let deleted = c.send("DELETE", &item, &[], None)?;
-    immutable?;
-    status(&deleted, 204)
+            Ok(())
+        })();
+        let deleted = c.send("DELETE", &item, &[], None)?;
+        immutable?;
+        status(&deleted, 204)
+    })
 }
 
 /// `REG/SCHEDULE-DUE-AT` (events draft §Schedules): each firing's input names the schedule and target, with
@@ -3319,12 +3363,7 @@ fn checks(r: &mut Runner, disc: &Resp) {
         }
         // One leading '/' is not part of the prefix (core "API root"): the same listing, and '/' alone is the
         // empty prefix.
-        let objects = |uri: &str| -> Result<serde_json::Value, String> {
-            let got = c.send("GET", uri, &[], None)?;
-            status(&got, 200)?;
-            let v: serde_json::Value = serde_json::from_str(&got.body).map_err(|e| e.to_string())?;
-            Ok(v["objects"].clone())
-        };
+        let objects = |uri: &str| listed_entries(c, uri, &[]).map(serde_json::Value::from);
         let (plain, slashed) = (objects("/act?prefix=confpfx/a/")?, objects("/act?prefix=/confpfx/a/")?);
         if plain != slashed || slashed.to_string().contains("\"/confpfx") {
             return Err(format!("prefix=/confpfx/a/ must list what prefix=confpfx/a/ lists: {slashed}"));
@@ -3332,19 +3371,30 @@ fn checks(r: &mut Runner, disc: &Resp) {
         if objects("/act?prefix=/")? != objects("/act?prefix=")? {
             return Err("prefix=/ must be the empty prefix".into());
         }
-        // Token sub-checks only when the host paginated.
-        let first = c.send("GET", "/act?prefix=confpfx/a/&pageSize=1", &[], None)?;
-        status(&first, 200)?;
-        let v: serde_json::Value = serde_json::from_str(&first.body).map_err(|e| e.to_string())?;
-        if let Some(tok) = v["nextPageToken"].as_str() {
-            let tok = form_enc(tok);
-            let same = c.send("GET", &format!("/act?prefix=confpfx/a/&pageSize=1&pageToken={tok}"), &[], None)?;
-            status(&same, 200)?;
-            contains(&same.body, "confpfx/a/2")?;
+        // Token sub-checks only when the host paginated. Its pages may come in any order, short or empty.
+        let (mut first, mut token) = (BTreeSet::<String>::new(), None);
+        read_listing(c, "/act?prefix=confpfx/a/&pageSize=1", &[], |rows, next| {
+            first.extend(rows.iter().map(|o| o["path"].as_str().unwrap_or_default().to_string()));
+            token = next.map(String::from);
+            Ok(true)
+        })?;
+        if let Some(token) = token {
             // The token is bound to the prefix without its leading '/'.
-            let slashed = c.send("GET", &format!("/act?prefix=/confpfx/a/&pageSize=1&pageToken={tok}"), &[], None)?;
-            status(&slashed, 200)?;
-            contains(&slashed.body, "confpfx/a/2")?;
+            for prefix in ["confpfx/a/", "/confpfx/a/"] {
+                let mut paths = first.clone();
+                let uri = format!("/act?prefix={prefix}&pageSize=1");
+                read_listing_from(c, &uri, &[], Some(&token), |rows, _| {
+                    paths.extend(rows.iter().map(|o| o["path"].as_str().unwrap_or_default().to_string()));
+                    Ok(false)
+                })?;
+                if !paths.iter().eq(["confpfx/a/1", "confpfx/a/2"]) {
+                    return Err(format!(
+                        "the first page and the pages from its token with prefix={prefix} must hold exactly the two \
+                         confpfx/a/* paths: {paths:?}"
+                    ));
+                }
+            }
+            let tok = form_enc(&token);
             let other = c.send("GET", &format!("/act?prefix=confpfx/&pageSize=1&pageToken={tok}"), &[], None)?;
             status(&other, 400)?;
             contains(&other.body, "invalid-input")?;
@@ -6029,8 +6079,10 @@ fn checks(r: &mut Runner, disc: &Resp) {
                 if not_run.is_none() {
                     ok2xx(&c.send("PUT", "/act/confschema:v/code", &ct, Some(&demo))?, "PUT :code (demo)")?;
                     let body = earlier_version(c, &[], "confschema:v")?.to_string();
-                    let head = c.send("GET", "/act/confschema:v/code", &[], None)?.etag.ok_or("no ETag on GET code")?;
-                    let hr = [("content-type", "application/json"), ("if-match", head.as_str())];
+                    // Only `verb-conditional-requests` promises a tag, and this leg does not judge it.
+                    let head = c.send("GET", "/act/confschema:v/code", &[], None)?.etag;
+                    let mut hr = vec![("content-type", "application/json")];
+                    hr.extend(head.as_deref().map(|tag| ("if-match", tag)));
                     ok2xx(&c.send("POST", "/act/confschema:v/rollback", &hr, Some(body.as_bytes()))?, "rollback")?;
                     let got = schema_decl(c, "confschema:v")?;
                     if got != want {
@@ -10644,7 +10696,9 @@ fn rollback_missing(
     if !history {
         return Ok(Some("verb-history is not advertised".into()));
     }
-    verb_history(c, headers, route_q)?;
+    if !verb_history(c, headers, route_q)?["history"].is_array() {
+        return Err("GET history answered without a `history` array".into());
+    }
     match properties_take(c, headers, route_q, &[("rollback", &["POST"])]) {
         Ok(()) => Ok(None),
         Err(e) => e.strip_prefix(UNAVAILABLE).map(|why| Some(why.to_string())).ok_or(e),
@@ -11714,6 +11768,7 @@ fn authz_checks(r: &mut Runner, alice: &str, bob: &str, has_py: bool, has_js: bo
     // Under a coupled binding mode the object gate refuses bob's PUT :verb/code and redeploy on either verb before the
     // hook rule is reached. Rollback is exempt from that gate, so bob's hook rollback (403) against his control
     // rollback (204) is what tells the owner-only rule from the gate, and the check is skipped without it.
+    let conditional = r.features.contains("verb-conditional-requests");
     if r.features.contains("lifecycle-hooks") && r.features.contains("code-management") {
         r.run("AUTHZ/HOOK-CODE-OWNER-ONLY", Level::Optional("lifecycle-hooks"), |c| {
             let demo = fixture("RESTACT_FIX_DEMO")?;
@@ -11731,6 +11786,9 @@ fn authz_checks(r: &mut Runner, alice: &str, bob: &str, has_py: bool, has_js: bo
             )?)?;
             deploy_replaced(&c.send("POST", "/act/modules?verb=conf:hkctl&kind=action", &wasm_a, Some(&demo))?)?;
             let a_only = [("authorization", ah.as_str())];
+            // `code-management` does not say that a verb's properties take these writes.
+            let writes: [(&str, &[&str]); 2] = [("policy", &["PUT"]), ("code", &["PUT"])];
+            properties_take(c, &a_only, "confhk/%7Bid%7D:onChange", &writes)?;
             let no_rollback = rollback_missing(c, &a_only, "confhk/%7Bid%7D:onChange", history)?;
             if let Some(why) = no_rollback.as_ref().filter(|_| client::coupled()) {
                 return Err(format!(
@@ -11753,11 +11811,21 @@ fn authz_checks(r: &mut Runner, alice: &str, bob: &str, has_py: bool, has_js: bo
             };
             let hook_target = target("confhk/%7Bid%7D:onChange")?;
             let control_target = target("conf:hkctl")?;
+            // What names a verb's current code: the tag where conditional requests promise one, else the
+            // history, else nothing.
+            let code_now = |route: &str, which: &str| -> Result<Option<String>, String> {
+                if conditional {
+                    let got = c.send("GET", &format!("/act/{route}/code"), &a_only, None)?;
+                    return got.etag.map(Some).ok_or_else(|| format!("no ETag on GET {which} code"));
+                }
+                if !history {
+                    return Ok(None);
+                }
+                let sha = verb_history(c, &a_only, route)?["sha256"].as_str().map(String::from);
+                sha.map(Some).ok_or_else(|| "GET history names no current `sha256`".into())
+            };
             // The hook: bob's PUT :verb/code, rollback and redeploy are all 403.
-            let hk_etag = c
-                .send("GET", "/act/confhk/%7Bid%7D:onChange/code", &a_only, None)?
-                .etag
-                .ok_or("no ETag on GET hook code")?;
+            let hk_before = code_now("confhk/%7Bid%7D:onChange", "hook")?;
             status(&c.send("PUT", "/act/confhk/%7Bid%7D:onChange/code", &wasm_b, Some(&demo))?, 403)?;
             if let Some(body) = &hook_target {
                 status(&c.send("POST", "/act/confhk/%7Bid%7D:onChange/rollback", &rb_b, Some(body.as_bytes()))?, 403)?;
@@ -11771,13 +11839,10 @@ fn authz_checks(r: &mut Runner, alice: &str, bob: &str, has_py: bool, has_js: bo
                 )?,
                 403,
             )?;
-            // The refusals changed nothing: the hook's code validator is unchanged.
-            let hk_after = c
-                .send("GET", "/act/confhk/%7Bid%7D:onChange/code", &a_only, None)?
-                .etag
-                .ok_or("no ETag on GET hook code")?;
-            if hk_after != hk_etag {
-                return Err(format!("a refused attempt changed the hook's code ({hk_etag} -> {hk_after})"));
+            // The refusals changed nothing.
+            let hk_after = code_now("confhk/%7Bid%7D:onChange", "hook")?;
+            if let Some((was, now)) = hk_before.zip(hk_after).filter(|(was, now)| was != now) {
+                return Err(format!("a refused attempt changed the hook's code ({was} -> {now})"));
             }
             // The hook: the owner may roll back and replace.
             if let Some(body) = &hook_target {
@@ -11793,20 +11858,22 @@ fn authz_checks(r: &mut Runner, alice: &str, bob: &str, has_py: bool, has_js: bo
             }
             if client::coupled() {
                 // The object gate, not the verb's grant, refuses a non-owner's replacement.
-                let ctl_etag =
-                    c.send("GET", "/act/conf:hkctl/code", &a_only, None)?.etag.ok_or("no ETag on GET control code")?;
+                let ctl_before = code_now("conf:hkctl", "control")?;
                 status(&c.send("PUT", "/act/conf:hkctl/code", &wasm_b, Some(&wc))?, 403)?;
-                let ctl_after =
-                    c.send("GET", "/act/conf:hkctl/code", &a_only, None)?.etag.ok_or("no ETag on GET control code")?;
-                if ctl_after != ctl_etag {
-                    return Err(format!(
-                        "a refused replacement changed the control's code ({ctl_etag} -> {ctl_after})"
-                    ));
+                let ctl_after = code_now("conf:hkctl", "control")?;
+                if let Some((was, now)) = ctl_before.zip(ctl_after).filter(|(was, now)| was != now) {
+                    return Err(format!("a refused replacement changed the control's code ({was} -> {now})"));
                 }
             } else {
                 status(&c.send("PUT", "/act/conf:hkctl/code", &wasm_b, Some(&wc))?, 204)?;
             }
-            Ok(no_rollback.map(|why| Note(format!("rollback legs not run: {why}"))))
+            let rollback = no_rollback.map(|why| format!("rollback legs not run: {why}"));
+            let mut notes: Vec<String> = rollback.into_iter().collect();
+            if !conditional && !history {
+                let why = "neither verb-conditional-requests nor verb-history is advertised";
+                notes.push(format!("code not compared after a refusal: {why}"));
+            }
+            Ok((!notes.is_empty()).then(|| Note(notes.join("; "))))
         });
     } else {
         r.skip("AUTHZ/HOOK-CODE-OWNER-ONLY", "needs lifecycle-hooks and code-management");
@@ -15882,21 +15949,18 @@ fn deleg_more_checks(r: &mut Runner, ah: &str, bh: &str, latency_secs: u64, has_
                     let body = format!(r#"{{"sha256":"{sha}"}}"#);
                     is_delegation_bound(&any(c).send("POST", "/act/dgro:act/rollback", &hj, Some(body.as_bytes()))?)?;
                 }
+                // A server that accepts one of these leaves it behind, so alice removes it.
                 if has_sched {
-                    is_delegation_bound(&any(c).send(
-                        "POST",
-                        "/act/schedules",
-                        &hj,
-                        Some(br#"{"target":"dgro:act","intervalSeconds":3600}"#),
-                    )?)?;
+                    let body = br#"{"target":"dgro:act","intervalSeconds":3600}"#;
+                    let made = any(c).send("POST", "/act/schedules", &hj, Some(body))?;
+                    reap.add_registration(ah, "schedules", &made);
+                    is_delegation_bound(&made)?;
                 }
                 if has_subs {
-                    is_delegation_bound(&any(c).send(
-                        "POST",
-                        "/act/subscriptions",
-                        &hj,
-                        Some(br#"{"topic":"dgro/o","target":"dgro:act"}"#),
-                    )?)?;
+                    let body = br#"{"topic":"dgro/o","target":"dgro:act"}"#;
+                    let made = any(c).send("POST", "/act/subscriptions", &hj, Some(body))?;
+                    reap.add_registration(ah, "subscriptions", &made);
+                    is_delegation_bound(&made)?;
                 }
                 // Nothing above changed anything; and after PATCH read_only:false the same token's PUT works.
                 grants_status(
@@ -16538,37 +16602,48 @@ fn deleg_mcp_checks(r: &mut Runner, ah: &str, bh: &str, latency_secs: u64, has_j
                 }
                 let prefix = obj.split('/').next().unwrap_or("");
                 let list = |args: &serde_json::Value| mcp_tool_result(&mcp_tool_call(c, &dt, "list_objects", args.clone())?);
-                let mut args = serde_json::json!({"prefix": format!("{prefix}/")});
-                let v = list(&args)?;
+                let args = serde_json::json!({"prefix": format!("{prefix}/")});
+                // Read to the end, one entry per path: a page may be short or empty while a token remains.
+                let mut entries = BTreeMap::<String, serde_json::Value>::new();
                 if has_listing {
-                    // A page may be empty while a token remains, so the object can be on a later one.
-                    const MAX_PAGES: usize = 200;
-                    let (mut page, mut found) = (v.clone(), false);
-                    for _ in 0..MAX_PAGES {
-                        let sc = &page["structuredContent"];
-                        let rows = sc["objects"].as_array().filter(|_| !mcp_is_error(&page));
-                        let rows = rows.ok_or_else(|| format!("list_objects must list {obj}: {page}"))?;
-                        let below = |o: &serde_json::Value| o["path"].as_str().is_some_and(|p| p.starts_with(&format!("{prefix}/")));
+                    let page = |token: Option<&str>| -> Result<serde_json::Value, String> {
+                        let mut args = args.clone();
+                        if let Some(token) = token {
+                            args["pageToken"] = token.into();
+                        }
+                        let v = list(&args)?;
+                        if mcp_is_error(&v) {
+                            return Err(format!("list_objects must list {obj}: {v}"));
+                        }
+                        Ok(v["structuredContent"].clone())
+                    };
+                    let below = |o: &serde_json::Value| {
+                        o["path"].as_str().is_some_and(|p| p.starts_with(&format!("{prefix}/")))
+                    };
+                    read_pages("list_objects", None, page, |rows, _| {
                         if let Some(o) = rows.iter().find(|o| !below(o)) {
                             return Err(format!("list_objects must list only what is below {prefix}/, not {o}"));
                         }
-                        found = rows.iter().any(|o| o["path"] == obj.as_str());
-                        let Some(next) = sc["nextPageToken"].as_str().filter(|t| !found && !t.is_empty()) else { break };
-                        args["pageToken"] = next.into();
-                        page = list(&args)?;
-                    }
-                    if !found {
-                        return Err(format!("list_objects must list {obj}; the last page read is {page}"));
+                        entries.extend(rows.iter().map(|o| (o["path"].to_string(), o.clone())));
+                        Ok(false)
+                    })?;
+                    if !entries.values().any(|o| o["path"] == obj.as_str()) {
+                        return Err(format!("list_objects must list {obj}; it listed {} entries", entries.len()));
                     }
                 } else {
-                    mcp_no_listing(&v)?;
+                    mcp_no_listing(&list(&args)?)?;
                 }
                 // The tool takes a prefix wherever there is a listing; the HTTP listing needs its own token for one.
                 if has_listing && has_listing_prefix {
-                    let listed = any(c).send("GET", &format!("/act?prefix={prefix}/"), &h, None)?;
-                    status(&listed, 200)?;
-                    if v["structuredContent"]["objects"] != json_of(&listed)["objects"] {
-                        return Err(format!("list_objects must list what GET /act?prefix= lists ({obj}); facet {v}, http {}", truncate(&listed.body)));
+                    let listed = listed_entries(&any(c), &format!("/act?prefix={prefix}/"), &h)?;
+                    if !entries.values().eq(&listed) {
+                        let facet = serde_json::Value::from(entries.into_values().collect::<Vec<_>>());
+                        let listed = serde_json::Value::from(listed);
+                        return Err(format!(
+                            "list_objects must list what GET /act?prefix= lists ({obj}); facet {}, http {}",
+                            truncate(&facet.to_string()),
+                            truncate(&listed.to_string())
+                        ));
                     }
                 }
                 let disc = any(c).send("GET", "/.well-known/restact", &h, None)?;
