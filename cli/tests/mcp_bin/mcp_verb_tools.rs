@@ -13,7 +13,7 @@ use restact::testing::{json_reply, mock_router, problem_reply, CapturedRequest, 
 use serde_json::{json, Value};
 
 pub(crate) struct Bridge {
-    child: KillOnDrop,
+    _child: KillOnDrop,
     stdin: std::process::ChildStdin,
     rx: Receiver<Value>,
     next: u64,
@@ -57,7 +57,7 @@ impl Bridge {
                 }
             }
         });
-        let mut b = Bridge { child, stdin, rx, next: 0, instructions: String::new(), notified: Vec::new() };
+        let mut b = Bridge { _child: child, stdin, rx, next: 0, instructions: String::new(), notified: Vec::new() };
         let init = b.rpc(
             "initialize",
             json!({"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "t", "version": "0"}}),

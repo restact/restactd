@@ -214,7 +214,7 @@ fn plain_verbs() -> Value {
 // ---------------------------------------------------------------- the bridge, on stdio
 
 struct Session {
-    child: KillOnDrop,
+    _child: KillOnDrop,
     stdin: std::process::ChildStdin,
     rx: Receiver<Value>,
     next: u64,
@@ -246,7 +246,7 @@ impl Session {
                 }
             }
         });
-        let mut s = Session { child, stdin, rx, next: 0 };
+        let mut s = Session { _child: child, stdin, rx, next: 0 };
         s.rpc(
             "initialize",
             json!({"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "scope", "version": "0"}}),
@@ -604,7 +604,7 @@ fn free_port() -> u16 {
 }
 
 struct Listening {
-    child: KillOnDrop,
+    _child: KillOnDrop,
     port: u16,
     sid: String,
     next: u64,
@@ -645,7 +645,7 @@ impl Listening {
             .stderr(Stdio::null())
             .spawn_owned()
             .unwrap();
-        let mut l = Listening { child, port, sid: String::new(), next: 1 };
+        let mut l = Listening { _child: child, port, sid: String::new(), next: 1 };
         let init = json!({"jsonrpc":"2.0","id":0,"method":"initialize","params":{
             "protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"scope","version":"0"}}});
         let deadline = Instant::now() + Duration::from_secs(20);
