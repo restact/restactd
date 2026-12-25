@@ -25,6 +25,7 @@
 #            grants*, delegation* (all delegation_*_tests; the prov_/idactor_ filters live in
 #            delegation_provenance_tests.rs and delegation_actor_tests.rs, their backends() helper
 #            in grants_tests.rs), provenance.rs (code under the prov_ tests), postgres-test.sh, replay-floor-test.sh,
+#            schedule-test.sh,
 #            and examples/js-runner/** (the job builds and deploys it).
 #   plugins_e2e  plugins/**, .claude-plugin/**, cli/** (the client and its `restact mcp` bridge), scripts/plugins-e2e.sh,
 #            examples/js-runner/** (plugins/restact-client/mcp/** is under plugins/**).
@@ -74,7 +75,7 @@ while IFS= read -r p || [ -n "$p" ]; do
     host/src/provenance.rs) plugins=true; mcp=true; postgres=true ;;
     host/src/cli/token.rs) plugins=true ;;
     host/src/shared_state.rs) postgres=true ;;
-    host/src/pg/*|host/src/store.rs|host/src/grants*|host/src/delegation*|host/src/tests/grants*|host/src/tests/delegation*|scripts/postgres-test.sh|scripts/replay-floor-test.sh) postgres=true ;;
+    host/src/pg/*|host/src/store.rs|host/src/grants*|host/src/delegation*|host/src/tests/grants*|host/src/tests/delegation*|scripts/postgres-test.sh|scripts/replay-floor-test.sh|scripts/schedule-test.sh) postgres=true ;;
     host/src/server/*|host/src/custom_routes.rs|host/src/demo.rs|host/src/edge_auth.rs|host/src/sse.rs) postgres=true ;;
     examples/http-probe-gated/*) postgres=true ;;                  # the pg HTTP-frame cells install it
     examples/js-runner/*) postgres=true; plugins=true; mcp=true ;;

@@ -31,6 +31,9 @@
 #       the store (a restart does not bring one back) and the target's counter
 #       stops moving. Probabilistic by nature; on a main without the fix it is
 #       red on nearly every run at N=12.
+#
+# RESTACT_DATABASE_URL set (an admin URL on a PostgreSQL server): the whole suite against the PostgreSQL backend,
+# with a `--features postgres` host and a fresh database wherever the filesystem run takes a fresh data directory.
 set -u
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
@@ -42,6 +45,7 @@ B=localhost:$RESTACT_TEST_PORT
 WALL=wall_ms=30000   # incidental: lift the 2 s default verb wall so CPU contention cannot 504 a deploy-and-call (restact#342)
 JA='Content-Type: application/json'
 PASS=0; FAIL=0; HOST=; DATA=; run_dir_init schedule; LOG="$RUN_DIR/host.log"
+PG_ADMIN_URL="${RESTACT_DATABASE_URL:-}"; PG_DB=; PG_N=0
 JS_RUNNER=examples/js-runner/target/wasm32-wasip2/release/js_runner.wasm
 
 say() { printf '\033[1;34m==>\033[0m %s\n' "$*"; }
@@ -52,21 +56,51 @@ body() { local d="$1" w="$2"; shift 2; local g; g="$(curl -gs "$@")"; case "$g" 
 nbody(){ local d="$1" w="$2"; shift 2; local g; g="$(curl -gs "$@")"; case "$g" in *"$w"*) bad "$d — must NOT contain *$w*, got '$g'";; *) ok "$d";; esac; }
 
 stop_host() { [ -n "$HOST" ] && { kill "$HOST" 2>/dev/null; wait "$HOST" 2>/dev/null; }; HOST=; }
-cleanup()   { local rc=$?; stop_host; [ -n "$DATA" ] && rm -rf "$DATA"; run_dir_finish "$rc"; }
+cleanup()   {
+  local rc=$?; stop_host
+  [ -n "$PG_DB" ] && pg_sql "DROP DATABASE IF EXISTS $PG_DB WITH (FORCE)" >/dev/null
+  [ -n "$DATA" ] && rm -rf "$DATA"
+  run_dir_finish "$rc"
+}
 trap cleanup EXIT
 
-# start_host [extra KEY=VAL env...] — fresh data dir.
+# The postgres:16 image's psql on the host network is the fallback for a runner with no psql on PATH.
+pg_sql() { # one SQL statement against the admin database
+  if command -v psql >/dev/null 2>&1; then
+    psql "$PG_ADMIN_URL" -tAc "$1" 2>&1
+  else
+    docker run --rm --network host postgres:16@sha256:8c56a5f8982cf54400049fdfa1887ac6c3894f9a3c2e1c96646a69a7b9751084 psql "$PG_ADMIN_URL" -tAc "$1" 2>&1
+  fi
+}
+# pg_fresh_db: drop the previous start's database, create an empty one, and set PG_URL to it.
+pg_fresh_db() {
+  local base="${PG_ADMIN_URL%%\?*}" q=''
+  [ "$base" != "$PG_ADMIN_URL" ] && q="?${PG_ADMIN_URL#*\?}"
+  [ -n "$PG_DB" ] && pg_sql "DROP DATABASE IF EXISTS $PG_DB WITH (FORCE)" >/dev/null
+  PG_N=$((PG_N+1)); PG_DB="sched$$_$PG_N"
+  pg_sql "CREATE DATABASE $PG_DB" >/dev/null || return 1
+  PG_URL="${base%/*}/$PG_DB$q"
+}
+
+# start_host [extra KEY=VAL env...] — a fresh data dir, or a fresh database.
 start_host() {
   stop_host
+  if [ -n "$PG_ADMIN_URL" ]; then
+    pg_fresh_db || { bad "could not create a database"; return 1; }
+    start_host_same "$@"; return
+  fi
   [ -n "$DATA" ] && rm -rf "$DATA"
   DATA="$(mktemp -d "${TMPDIR:-/tmp}/restact-schedule.XXXXXX")"
   start_host_same "$@"
 }
-# start_host_same [env...] — restart over the CURRENT data dir (persistence).
+# start_host_same [env...] — restart over the CURRENT data dir or database (persistence).
 start_host_same() {
   stop_host
+  local store=(RESTACT_DATA_DIR="$DATA")
+  # The throwaway server offers no TLS, so the host needs the loopback opt-out.
+  [ -n "$PG_ADMIN_URL" ] && store=(RESTACT_DATABASE_URL="$PG_URL" RESTACT_PG_ALLOW_PLAINTEXT=1)
   # ADR-0113: an authenticated host defaults to strict; this script's fixtures deploy onto absent objects, so pin implicit (measured: 409 on every deploy otherwise)
-  env RESTACT_OBJECT_BINDING=implicit RESTACT_DATA_DIR="$DATA" RESTACT_SCHEDULE_MIN_INTERVAL_SECS=1 "$@" \
+  env RESTACT_OBJECT_BINDING=implicit "${store[@]}" RESTACT_SCHEDULE_MIN_INTERVAL_SECS=1 "$@" \
       ./target/debug/restactd >"$LOG" 2>&1 &
   HOST=$!
   for _ in $(seq 1 3000); do curl -sf "$B/healthz" >/dev/null 2>&1 && return 0; sleep 0.1; done
@@ -89,8 +123,16 @@ count() { curl -gs "$B/act/npc" | sed -n 's/.*"count":"\([0-9]*\)".*/\1/p'; }
 count_or_zero() { local c; c="$(count)"; echo "${c:-0}"; }
 
 say "Build host"
-cargo build -p restactd >/dev/null 2>&1 || { echo "host build failed"; exit 2; }
-[ -f "$JS_RUNNER" ] || { echo "skip: JS runner not built (scripts/build-js-runner.sh)"; exit 0; }
+FEATURES=()
+if [ -n "$PG_ADMIN_URL" ]; then
+  command -v psql >/dev/null 2>&1 || command -v docker >/dev/null 2>&1 || { echo "RESTACT_DATABASE_URL is set but neither psql nor docker is available"; exit 2; }
+  FEATURES=(--features postgres)
+fi
+cargo build -p restactd ${FEATURES[@]+"${FEATURES[@]}"} >/dev/null 2>&1 || { echo "host build failed"; exit 2; }
+if [ ! -f "$JS_RUNNER" ]; then
+  [ "${RESTACT_REQUIRE_JS:-}" = 1 ] && { echo "RESTACT_REQUIRE_JS=1 but the JS runner is not built (scripts/build-js-runner.sh)"; exit 2; }
+  echo "skip: JS runner not built (scripts/build-js-runner.sh)"; exit 0
+fi
 
 # ---------------------------------------------------------------------------
 say "Schedules: registration validation + live firing (in-process backend)"
