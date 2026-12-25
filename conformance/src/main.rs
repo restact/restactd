@@ -604,6 +604,60 @@ fn properties_take(
     Ok(())
 }
 
+/// The most pages one listing is followed for: far past any store a server is tested on, even in small pages.
+const LISTING_PAGE_CAP: usize = 20_000;
+
+/// The entries of the object listing at `uri`, read page by page until `enough` accepts one or the listing ends.
+/// An absence is read to the end, so a listing that does not end is an error.
+fn read_listing(
+    c: &Client,
+    uri: &str,
+    headers: &[(&str, &str)],
+    enough: impl Fn(&serde_json::Value) -> bool,
+) -> Result<Vec<serde_json::Value>, String> {
+    let join = if uri.contains('?') { '&' } else { '?' };
+    let mut next = uri.to_string();
+    let mut entries = Vec::new();
+    let mut last = serde_json::Value::Null;
+    let mut repeats = 0;
+    for _ in 0..LISTING_PAGE_CAP {
+        let got = c.send("GET", &next, headers, None)?;
+        status(&got, 200).map_err(|e| format!("GET {uri}: {e}"))?;
+        let page: serde_json::Value = serde_json::from_str(&got.body).map_err(|e| format!("GET {uri}: {e}"))?;
+        let rows = page["objects"].as_array().ok_or_else(|| format!("GET {uri}: `objects` must be an array"))?;
+        let done = rows.iter().any(&enough);
+        entries.extend_from_slice(rows);
+        let Some(token) = page["nextPageToken"].as_str().filter(|t| !done && !t.is_empty()) else {
+            return Ok(entries);
+        };
+        next = format!("{uri}{join}pageToken={}", form_enc(token));
+        // A server-side cursor may keep one token while its pages move on, and empty pages may look alike.
+        repeats = if !rows.is_empty() && page == last { repeats + 1 } else { 0 };
+        if repeats == 2 {
+            return Err(format!("GET {uri}: the same page and nextPageToken came three times in a row"));
+        }
+        last = page;
+    }
+    Err(format!("GET {uri}: the listing did not end within {LISTING_PAGE_CAP} pages"))
+}
+
+/// The entry for `path` in the listing at `uri`, or `None` when no page holds it.
+fn listed_object(
+    c: &Client,
+    uri: &str,
+    headers: &[(&str, &str)],
+    path: &str,
+) -> Result<Option<serde_json::Value>, String> {
+    let entries = read_listing(c, uri, headers, |o| o["path"] == path)?;
+    Ok(entries.into_iter().find(|o| o["path"] == path))
+}
+
+/// The paths of every entry of the listing at `uri`.
+fn listed_paths(c: &Client, uri: &str) -> Result<Vec<String>, String> {
+    let entries = read_listing(c, uri, &[], |_| false)?;
+    Ok(entries.iter().map(|o| o["path"].as_str().unwrap_or_default().to_string()).collect())
+}
+
 /// Removes a check's fixtures whether it passed or failed; the outcome stands whatever these answer.
 fn remove_fixtures(c: &Client, headers: &[(&str, &str)], paths: &[&str]) {
     for path in paths {
@@ -2998,20 +3052,11 @@ fn checks(r: &mut Runner, disc: &Resp) {
     r.run("OPT/OBJLIST-01", Optional("object-listing"), |c| {
         let put = c.send("PUT", "/act/conf-list/1", &[("content-type", "application/json")], Some(br#"{"k":"v"}"#))?;
         stored(&put)?;
-        let got = c.send("GET", "/act", &[], None)?;
-        status(&got, 200)?;
-        // Parse the body and assert the entry carries a numeric property count
-        // (>= 1) — stronger than a bare substring match (review T-F4).
-        let v: serde_json::Value = serde_json::from_str(&got.body).map_err(|e| e.to_string())?;
-        let entry = v["objects"]
-            .as_array()
-            .ok_or("`objects` must be an array")?
-            .iter()
-            .find(|o| o["path"] == "conf-list/1")
-            .ok_or_else(|| format!("conf-list/1 missing from listing: {}", got.body))?;
+        // The entry carries a property count.
+        let entry = listed_object(c, "/act", &[], "conf-list/1")?.ok_or("conf-list/1 missing from the listing")?;
         match entry["properties"].as_u64() {
             Some(n) if n >= 1 => Ok(()),
-            _ => Err(format!("conf-list/1 `properties` must be an integer >= 1: {}", got.body)),
+            _ => Err(format!("conf-list/1 `properties` must be an integer >= 1: {entry}")),
         }
     });
     // restact#291: a `nextPageToken` is opaque and server-issued. An issued token is
@@ -3051,21 +3096,15 @@ fn checks(r: &mut Runner, disc: &Resp) {
         stored(&c.send("PUT", "/act/confq/1", &h, Some(br#"{"group":"g","name":"one"}"#))?)?;
         stored(&c.send("PUT", "/act/confq/2", &h, Some(br#"{"group":"g","name":"two"}"#))?)?;
         stored(&c.send("PUT", "/act/confq/3", &h, Some(br#"{"group":"h","name":"three"}"#))?)?;
-        let got = c.send("GET", "/act?filter=group=g&readMask=name", &[], None)?;
-        status(&got, 200)?;
-        let v: serde_json::Value = serde_json::from_str(&got.body).map_err(|e| e.to_string())?;
-        let arr = v["objects"].as_array().ok_or("`objects` must be an array")?;
+        let rows = read_listing(c, "/act?filter=group=g&readMask=name", &[], |_| false)?;
         // confq/3 (group=h) must be absent; confq/1 and confq/2 present with a
         // projected `values.name`.
-        if arr.iter().any(|o| o["path"] == "confq/3") {
-            return Err(format!("filter group=g must exclude confq/3: {}", got.body));
+        if rows.iter().any(|o| o["path"] == "confq/3") {
+            return Err("filter group=g must exclude confq/3, which is listed".into());
         }
-        let one = arr
-            .iter()
-            .find(|o| o["path"] == "confq/1")
-            .ok_or_else(|| format!("confq/1 missing from filtered listing: {}", got.body))?;
+        let one = rows.iter().find(|o| o["path"] == "confq/1").ok_or("confq/1 missing from the filtered listing")?;
         if one["values"]["name"] != "one" {
-            return Err(format!("readMask must project confq/1 name=one: {}", got.body));
+            return Err(format!("readMask must project confq/1 name=one: {one}"));
         }
         // A malformed filter (no `=`) is a client error, not an empty result.
         status(&c.send("GET", "/act?filter=oops", &[], None)?, 400)
@@ -3080,15 +3119,11 @@ fn checks(r: &mut Runner, disc: &Resp) {
             "readMask=name&read_mask=name",
             "readMask=name%2Cgroup&read_mask=name,group",
         ] {
-            let got = c.send("GET", &format!("/act?filter=group=confm&{query}"), &[], None)?;
-            status(&got, 200)?;
-            let v: serde_json::Value = serde_json::from_str(&got.body).map_err(|e| e.to_string())?;
-            let one = v["objects"]
-                .as_array()
-                .and_then(|a| a.iter().find(|o| o["path"] == "confm/1"))
-                .ok_or_else(|| format!("{query}: confm/1 missing from the listing: {}", got.body))?;
+            let uri = format!("/act?filter=group=confm&{query}");
+            let one = listed_object(c, &uri, &[], "confm/1")?
+                .ok_or_else(|| format!("{query}: confm/1 missing from the listing"))?;
             if one["values"]["name"] != "one" {
-                return Err(format!("{query} must project name=one: {}", got.body));
+                return Err(format!("{query} must project name=one: {one}"));
             }
         }
         for query in [
@@ -3216,22 +3251,8 @@ fn checks(r: &mut Runner, disc: &Resp) {
         for p in ["confpfx/a/1", "confpfx/a/2", "confpfx/ab/1", "confpfx/b/1"] {
             stored(&c.send("PUT", &format!("/act/{p}"), &h, Some(br#"{"k":"v"}"#))?)?;
         }
-        // Collect every page under the prefix: pagination is optional, so follow the
-        // token with the same prefix until it ends.
-        let mut paths: Vec<String> = Vec::new();
-        let mut uri = "/act?prefix=confpfx/a/".to_string();
-        for _ in 0..10 {
-            let got = c.send("GET", &uri, &[], None)?;
-            status(&got, 200)?;
-            let v: serde_json::Value = serde_json::from_str(&got.body).map_err(|e| e.to_string())?;
-            for o in v["objects"].as_array().ok_or("`objects` must be an array")? {
-                paths.push(o["path"].as_str().unwrap_or_default().to_string());
-            }
-            match v["nextPageToken"].as_str() {
-                Some(t) => uri = format!("/act?prefix=confpfx/a/&pageToken={t}"),
-                None => break,
-            }
-        }
+        // Every page under the prefix: pagination is optional.
+        let mut paths = listed_paths(c, "/act?prefix=confpfx/a/")?;
         paths.sort();
         if paths != ["confpfx/a/1", "confpfx/a/2"] {
             return Err(format!("prefix=confpfx/a/ must list exactly the two confpfx/a/* paths: {paths:?}"));
@@ -3446,18 +3467,21 @@ fn checks(r: &mut Runner, disc: &Resp) {
             stored(&c.send("PUT", "/act/conftypedf/s", j, Some(br#"{"n":"5"}"#))?)?;
             stored(&c.send("PUT", "/act/conftypedf/n", j, Some(br#"{"n":5}"#))?)?;
             stored(&c.send("PUT", "/act/conftypedf/x", j, Some(br#"{"n":"abc"}"#))?)?;
-            let five = c.send("GET", "/act?prefix=conftypedf/&filter=n=5", &[], None)?;
-            status(&five, 200)?;
-            contains(&five.body, "conftypedf/s")?;
-            contains(&five.body, "conftypedf/n")?;
-            if five.body.contains("conftypedf/x") {
-                return Err(format!("n=5 must not match \"abc\": {}", five.body));
+            let five = listed_paths(c, "/act?prefix=conftypedf/&filter=n=5")?;
+            for want in ["conftypedf/s", "conftypedf/n"] {
+                if !five.iter().any(|p| p == want) {
+                    return Err(format!("n=5 must match {want}"));
+                }
             }
-            let abc = c.send("GET", "/act?prefix=conftypedf/&filter=n=abc", &[], None)?;
-            status(&abc, 200)?;
-            contains(&abc.body, "conftypedf/x")?;
-            if abc.body.contains("conftypedf/s") || abc.body.contains("conftypedf/n\"") {
-                return Err(format!("n=abc matches only the string: {}", abc.body));
+            if five.iter().any(|p| p == "conftypedf/x") {
+                return Err("n=5 must not match \"abc\": conftypedf/x is listed".into());
+            }
+            let abc = listed_paths(c, "/act?prefix=conftypedf/&filter=n=abc")?;
+            if !abc.iter().any(|p| p == "conftypedf/x") {
+                return Err("n=abc must match conftypedf/x".into());
+            }
+            if let Some(p) = abc.iter().find(|p| *p == "conftypedf/s" || *p == "conftypedf/n") {
+                return Err(format!("n=abc matches only the string, not {p}"));
             }
             Ok(())
         });
@@ -12610,11 +12634,9 @@ fn authz_checks(r: &mut Runner, alice: &str, bob: &str, has_py: bool, has_js: bo
         )?;
         stored(&c.send("PUT", "/act/confvault/1", &h_json, Some(br#"{"sec":"s"}"#))?)?;
         // alice (can read `sec`) sees it; bob (cannot) must not.
-        let la = c.send("GET", "/act", &[("authorization", ah.as_str())], None)?;
-        status(&la, 200).and_then(|_| contains(&la.body, "confvault/1"))?;
-        let lb = c.send("GET", "/act", &[("authorization", bh.as_str())], None)?;
-        status(&lb, 200)?;
-        if lb.body.contains("confvault/1") {
+        let (a, b) = ([("authorization", ah.as_str())], [("authorization", bh.as_str())]);
+        listed_object(c, "/act", &a, "confvault/1")?.ok_or("alice's listing must hold confvault/1")?;
+        if listed_object(c, "/act", &b, "confvault/1")?.is_some() {
             return Err("bob's listing must omit the alice-only object confvault/1".to_string());
         }
         Ok(())
@@ -12643,11 +12665,10 @@ fn authz_checks(r: &mut Runner, alice: &str, bob: &str, has_py: bool, has_js: bo
             204,
         )?;
         stored(&c.send("PUT", "/act/confpvault/1", &h_json, Some(br#"{"sec":"s"}"#))?)?;
-        let la = c.send("GET", "/act?prefix=confpvault/", &[("authorization", ah.as_str())], None)?;
-        status(&la, 200).and_then(|_| contains(&la.body, "confpvault/1"))?;
-        let lb = c.send("GET", "/act?prefix=confpvault/", &[("authorization", bh.as_str())], None)?;
-        status(&lb, 200)?;
-        if lb.body.contains("confpvault/1") {
+        let (a, b) = ([("authorization", ah.as_str())], [("authorization", bh.as_str())]);
+        let uri = "/act?prefix=confpvault/";
+        listed_object(c, uri, &a, "confpvault/1")?.ok_or("alice's prefixed listing must hold confpvault/1")?;
+        if listed_object(c, uri, &b, "confpvault/1")?.is_some() {
             return Err("bob's prefixed listing must omit the alice-only object confpvault/1".to_string());
         }
         Ok(())
