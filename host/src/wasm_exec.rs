@@ -7746,9 +7746,10 @@ mod worker_deadline_tests {
 }
 
 /// Load the per-invocation object-data snapshot for a verb granted `object`
-/// (ADR-0023): a brief-locked, consistent read of the bound instance + (if the verb
-/// declares a `shared` property) the `@shared/<def>` attrs, with value inheritance
-/// applied. No lock is held across the guest run / a nested compose (deadlock-safe).
+/// (ADR-0023): a brief-locked, consistent read of the bound instance + (if a `shared` rule
+/// in effect there lives on this definition's path, whichever verb declares it) the
+/// `@shared/<def>` attrs, with value inheritance applied. No lock is held across the
+/// guest run / a nested compose (deadlock-safe).
 /// Shared by the wasm path (`HostState`) and native verbs (`NativeCtx`) so both
 /// observe identical data.
 ///
@@ -7765,9 +7766,10 @@ fn try_load_frame_snapshot(
     lent: bool,
 ) -> std::result::Result<ObjData, InvokeError> {
     let instance_key = object_path.to_string();
-    // Only touch the `@shared/<def>` key when this verb actually declares a shared
-    // property — otherwise the second read + parse is pure waste (review M-perf2).
-    let needs_shared = dv.data_properties.iter().any(|p| p.scope == PropScope::Shared);
+    // The `@shared/<def>` key is read only when a rule in effect stores its value there: the buffered
+    // `get`, `set` and `remove` route by the rule, not by what this verb declares (ADR-0220).
+    let shared_rules = ctx.registry.rules_if_shared_at(&instance_key, def_path);
+    let needs_shared = shared_rules.iter().flatten().any(|r| r.shared_path() == Some(def_path));
     let shared_key = format!("@shared/{def_path}");
     let mut keys = vec![instance_key.clone()];
     if needs_shared && shared_key != instance_key {
@@ -7802,7 +7804,7 @@ fn try_load_frame_snapshot(
         .filter(|p| !(lent || pending_create || p.scope == PropScope::Shared || instance_attrs.contains_key(&p.name)))
         .peekable();
     let rules = match unstored.peek() {
-        Some(_) => ctx.registry.effective_properties(&instance_key),
+        Some(_) => shared_rules.unwrap_or_else(|| ctx.registry.effective_properties(&instance_key)),
         None => Vec::new(),
     };
     let mut wanted = Vec::new();

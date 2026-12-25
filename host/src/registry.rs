@@ -911,6 +911,15 @@ impl Registry {
         found
     }
 
+    /// The rules in effect on `object_path` when a definition at exactly `def_path` declares a `shared` property,
+    /// else `None`. The common `None` costs one path comparison per entry and builds no rule.
+    pub(crate) fn rules_if_shared_at(&self, object_path: &str, def_path: &str) -> Option<Vec<PropertyRule>> {
+        let home = parse_pattern(def_path);
+        let shares = |e: &Entry| e.path == home && e.dv.data_properties.iter().any(|p| p.scope == PropScope::Shared);
+        let declared = self.inner.read_safe().iter_all().any(shares);
+        declared.then(|| self.effective_properties(object_path))
+    }
+
     /// Pin the server-provided `seal` (`dv`) on the mount `pattern` and return the definitions it takes paths
     /// from, sorted by route.
     pub(crate) fn pin_seal(&self, pattern: &str, dv: DeployedVerb) -> Vec<Shadowed> {
