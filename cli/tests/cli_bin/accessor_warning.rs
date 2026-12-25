@@ -196,3 +196,20 @@ async fn hostile_header_values_are_never_echoed() {
         }
     }
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_props_put_prints_the_overlap_warning_and_json_carries_it() {
+    let w = Work::new("props");
+    let body = w.file("props.json", br#"{"dataProperties":[{"name":"note"}]}"#);
+    let host = host(Some("property-overlap".into())).await;
+    let warned = run(&w, &host.url, &["put", "demo:get/props", &body]);
+    ok(&warned);
+    let lines = warning_lines(&warned);
+    assert_eq!(lines.len(), 1, "stderr: {}", String::from_utf8_lossy(&warned.stderr));
+    assert!(lines[0].contains("propertyOverlaps"), "names where the overlaps are listed: {}", lines[0]);
+    assert!(warned.stdout.is_empty(), "{}", String::from_utf8_lossy(&warned.stdout));
+
+    let json = run(&w, &host.url, &["put", "demo:get/props", "--json", &body]);
+    ok(&json);
+    assert_eq!(json_out(&json)["warnings"], json!([{"code": "property-overlap"}]));
+}

@@ -180,6 +180,16 @@ mod tests {
     }
 
     #[test]
+    fn both_known_members_parse_from_one_header_in_order() {
+        let w = one("property-overlap;later=1, accessor-read-boundary;verb=get;target=object, property-overlap");
+        let codes: Vec<_> = w.iter().map(|w| w.json()["code"].clone()).collect();
+        assert_eq!(codes, ["property-overlap", "accessor-read-boundary"]);
+        for v in ["property-overlaps", "\"property-overlap\"", "x=property-overlap", "Property-Overlap"] {
+            assert!(one(v).is_empty(), "{v}");
+        }
+    }
+
+    #[test]
     fn repeated_header_lines_and_duplicates_collapse() {
         let a = "accessor-read-boundary;verb=get;target=object";
         assert_eq!(parse_restact_warnings([a, a]).len(), 1);
