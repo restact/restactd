@@ -1348,7 +1348,7 @@ pub(crate) fn request_deadline() -> Option<std::time::Instant> {
 /// compile ends at the root's; a hook or schedule firing has only its tree's.
 fn lazy_deadline() -> Option<std::time::Instant> {
     let request = REQUEST_DEADLINE.with(std::cell::Cell::get);
-    let tree = CURRENT_DEADLINE.with(|c| c.borrow().as_ref().and_then(|d| d.at.get().copied().unwrap_or(d.cap)));
+    let tree = CURRENT_DEADLINE.with(|c| c.borrow().as_ref().and_then(|d| d.work_end()));
     // The process's own deadline also bounds the work, so it is cut as a deadline and not killed with the process; in a worker it bounds the artifact ask.
     let tree = match (tree, WORKER_DEADLINE.get().copied()) {
         (Some(a), Some(b)) => Some(a.min(b)),
@@ -7415,7 +7415,8 @@ fn invoke_core_resolved(
         let bare_read =
             is_root && (entry.is_some_and(|e| e.is_bare_read()) || request.as_ref().is_some_and(|r| r.bare_read));
         let covering = checks.covering(route, bare_read)?;
-        Some(Judge { covering, route: route.trim_start_matches('/'), caller: invoker })
+        let route = route.trim_start_matches('/');
+        Some(Judge { covering, route, caller: invoker, sender: call_stack.sender.as_deref() })
     });
     // A preparation covers only a definition it can hold to its answer (ADR-0221 D6), decided on the one that runs.
     let prepares = judge.as_ref().is_some_and(|j| j.covering.prepares());
@@ -7638,25 +7639,19 @@ fn invoke_core_resolved(
                 let wall = ctx.site_checks.as_ref().map(|_| tree_deadline.enter_frame(dv.limits.wall_clock_ms));
                 let (r, mut store, trap_ran) =
                     instantiate_and_call(&ctx.engine, &pre, state, deadline, ctx.tick_ms, grant, input);
-                let mut raised = judge.is_some() && raised_by_verb(&r, script.is_some(), delegation_refusal);
+                let raised = judge.is_some() && raised_by_verb(&r, script.is_some(), delegation_refusal);
                 let mut forged = None;
                 let state = store.data_mut();
                 let mut r = frame_outcome(r, &mut state.failed_children, script);
                 if let Err(InvokeError::VerbFailed(failure)) = &mut r {
                     failure.place(&state.route_pattern, &code_sha, &state.owner, lent);
                 }
-                // A composed or registered HTTP verb answering 400 or more is a failure, not a body (ADR-0161 D15).
-                if r.is_ok() {
-                    if let Some(e) = store.data().http.as_ref().and_then(|h| h.failed_outcome()) {
-                        r = Err(e);
-                        raised = true;
-                    }
-                }
                 // A prepared frame's wall counts from its preparation.
                 let ends = |j: &Judge<'_>| {
                     let wall = prepared_wall.as_ref().or(wall.as_ref());
                     judging_ends(tree_deadline, wall, is_root, j.covering.extra())
                 };
+                let mut response_checked = false;
                 // The one judging point, before the commit and with no lock held (ADR-0221 D5).
                 if let Some(j) = &judge {
                     if dv.source_sha256.is_some() {
@@ -7667,21 +7662,41 @@ fn invoke_core_resolved(
                     if let Err(InvokeError::Guest { code, message }) = &r {
                         forged = delegation_refusal.lock_safe().forged(code, message);
                     }
-                    r = match gate_guest_codes(r, delegation_refusal) {
-                        // An action's answer and an HTTP response are not judged.
-                        Ok(bytes) if dv.kind == VerbKind::Function && dv.http.is_none() => {
+                    let answering = store.data().http.as_ref().filter(|h| h.is_http());
+                    r = match (gate_guest_codes(r, delegation_refusal), answering) {
+                        // Whatever the verb's kind and the status, an HTTP verb answers a response.
+                        (Ok(bytes), Some(h)) => {
+                            let media_type = h.content_type().map(str::to_string).or_else(|| dv.effective_produces());
+                            let answer = h.shown_answer(media_type.as_deref());
+                            j.response(&bytes, media_type.as_deref(), &answer, ends(j)).map(|checked| {
+                                response_checked = checked;
+                                bytes
+                            })
+                        }
+                        // A plain action's answer is not judged.
+                        (Ok(bytes), None) if dv.kind == VerbKind::Function => {
                             let media_type = answered_type(request.as_ref(), &dv);
                             j.function(&bytes, media_type.as_deref(), ends(j), prepared).map(|()| bytes)
                         }
-                        Err(e) if raised => Err(j.raised(e, forged, ends(j))),
-                        other => other,
+                        (Err(e), _) if raised => Err(j.raised(e, forged, ends(j))),
+                        (other, _) => other,
                     };
+                }
+                // A composed or registered HTTP verb answering 400 or more is a failure to its caller, not a
+                // body (ADR-0161 D15). It is judged above, as the response it is.
+                if r.is_ok() {
+                    if let Some(e) = store.data().http.as_ref().and_then(|h| h.failed_outcome()) {
+                        r = Err(e);
+                    }
                 }
                 // A status of 400 or more is an error return for the commit; the body is still served (ADR-0161 D9).
                 let discarded = store.data().http.as_ref().is_some_and(|h| h.discards_commit());
                 // Persist buffered object-data writes only on success. The lifecycle
                 // reaction (ADR-0039) inside fires under registrant authority.
                 if r.is_ok() && !discarded {
+                    // A response is judged before its commit, so one accepted in the extra time commits in it too.
+                    let _commit_time =
+                        judge.as_ref().filter(|_| response_checked).map(|j| tree_deadline.extend_commit(ends(j)));
                     if let Some(d) = store.data().data.as_ref() {
                         if let Err(e) = persist_object_data_checked(
                             ctx,
@@ -7763,6 +7778,8 @@ struct TreeDeadline {
     /// The earliest wall of the frames now running, in this tree and around it. Only site checks read it, so it
     /// shortens no verb's run; only a host with registrations keeps it (ADR-0221 D10).
     frames_end: Mutex<Option<std::time::Instant>>,
+    /// Set while a checked response commits: the commit's own work may run to it, nothing it starts (ADR-0221 D10).
+    commit_end: Mutex<Option<std::time::Instant>>,
 }
 
 /// Drops one frame's wall from its tree, however the frame is left.
@@ -7781,7 +7798,30 @@ impl Drop for FrameWall<'_> {
 
 impl TreeDeadline {
     fn new(wall: std::time::Duration) -> Self {
-        Self { wall, cap: None, at: std::sync::OnceLock::new(), frames_end: Mutex::new(None) }
+        Self {
+            wall,
+            cap: None,
+            at: std::sync::OnceLock::new(),
+            frames_end: Mutex::new(None),
+            commit_end: Mutex::new(None),
+        }
+    }
+
+    /// What a tree started inside this one ends by: this deadline, without any extra of a commit.
+    fn handed_down(&self) -> Option<std::time::Instant> {
+        self.at.get().copied().unwrap_or(self.cap)
+    }
+
+    /// What this tree's own store work ends by.
+    fn work_end(&self) -> Option<std::time::Instant> {
+        let commit = *self.commit_end.lock_safe();
+        self.handed_down().map(|at| commit.map_or(at, |commit| commit.max(at)))
+    }
+
+    /// Lets the commit of a checked response run to `end`, until the guard drops.
+    fn extend_commit(&self, end: std::time::Instant) -> CommitTime<'_> {
+        *self.commit_end.lock_safe() = Some(end);
+        CommitTime(self)
     }
 
     fn frames_end(&self) -> Option<std::time::Instant> {
@@ -7815,6 +7855,14 @@ impl TreeDeadline {
             Some(at) => at.is_some_and(|at| now >= at),
             None => self.cap.is_some_and(|cap| now >= cap),
         }
+    }
+}
+
+struct CommitTime<'a>(&'a TreeDeadline);
+
+impl Drop for CommitTime<'_> {
+    fn drop(&mut self) {
+        *self.0.commit_end.lock_safe() = None;
     }
 }
 
@@ -7977,7 +8025,12 @@ fn try_load_frame_snapshot(
     // the stripe mutexes are non-reentrant and two keys can share one, and a different order
     // could deadlock against a concurrent writer holding the other stripe.
     let key_refs: Vec<&str> = keys.iter().map(String::as_str).collect();
-    let locks = ctx.coordinator.lock_set_for(&key_refs);
+    // None where they would keep no writer out: each record is one atomic read.
+    let locks = if ctx.coordinator.snapshot_locks_exclude_writers() {
+        ctx.coordinator.lock_set_for(&key_refs)
+    } else {
+        Vec::new()
+    };
     let guards: Vec<_> = locks.iter().map(|l| l.lock_safe()).collect();
     let instance_attrs = ctx.store.get_attrs(&instance_key).map_err(|e| store_fault(&instance_key, "read", &e))?;
     // C1: the stored attrs only; inherited values are kept apart in `inherited`.
@@ -9156,7 +9209,7 @@ fn run_tree(
     let _event_scope = crate::events::InvocationEventScope::enter();
     // D3 (ADR-0095): minted ONCE per tree, at zero — see `HostState::llm_calls`.
     let llm_calls = Arc::new(AtomicU32::new(0));
-    let cap = CURRENT_DEADLINE.with(|c| c.borrow().as_ref().and_then(|d| d.at.get().copied().unwrap_or(d.cap)));
+    let cap = CURRENT_DEADLINE.with(|c| c.borrow().as_ref().and_then(|d| d.handed_down()));
     // A tree inside a frame (a lifecycle hook) keeps that frame's end for its checks.
     let frames_end = ctx
         .site_checks
@@ -9176,6 +9229,7 @@ fn run_tree(
         CallStack::new()
             .sharing(fired_by)
             .billed_to(entry.and_then(|e| e.account().cloned()))
+            .sent_by(entry.and_then(|e| e.sender().cloned()))
             .reporting_forfeits(report_forfeits),
     );
     let capped = ctx.store.object_cap().is_some() || ctx.store.storage_cap().is_some();
@@ -9248,6 +9302,8 @@ pub(crate) struct CallStack {
     fired_by: Option<Arc<CallStack>>,
     /// Who pays the tree's fuel, calls, egress and guest log (ADR-0161 D20); `None` is the root caller.
     account: Option<CostAccount>,
+    /// Who sent the webhook delivery the tree runs for. Only checks see it: the tree runs as anonymous (ADR-0221 D5).
+    sender: Option<Arc<Principal>>,
     /// The fuel the tree's trapped frames left unmeasured: refunded to the shared pool, charged to the quota.
     forfeited: std::sync::atomic::AtomicU64,
     /// Whether each forfeit is also sent to the isolation parent, which charges them if it kills the worker
@@ -9444,6 +9500,7 @@ impl CallStack {
             pending: CountLedger::default(),
             fired_by: None,
             account: None,
+            sender: None,
             forfeited: std::sync::atomic::AtomicU64::new(0),
             report_forfeits: false,
         }
@@ -9473,6 +9530,11 @@ impl CallStack {
 
     fn billed_to(mut self, account: Option<CostAccount>) -> Self {
         self.account = account;
+        self
+    }
+
+    fn sent_by(mut self, sender: Option<Arc<Principal>>) -> Self {
+        self.sender = sender;
         self
     }
 
@@ -10960,5 +11022,21 @@ mod tree_deadline_unit_tests {
         assert!(first.is_none(), "an overflowing wall has no deadline");
         assert!(d.get().is_none(), "and stays that way on a later get()");
         assert!(!d.passed(), "no deadline never passes");
+    }
+
+    #[test]
+    fn a_commit_gets_the_extra_time_and_a_tree_started_inside_it_does_not() {
+        let d = TreeDeadline::new(Duration::from_secs(5));
+        let at = d.get().expect("a deadline");
+        assert_eq!((d.work_end(), d.handed_down()), (Some(at), Some(at)));
+        let later = at + Duration::from_secs(2);
+        {
+            let _commit = d.extend_commit(later);
+            assert_eq!(d.work_end(), Some(later), "the commit may run the extra time");
+            assert_eq!(d.handed_down(), Some(at), "a hook's tree may not");
+        }
+        assert_eq!(d.work_end(), Some(at), "the extra ends with the commit");
+        let _commit = d.extend_commit(at - Duration::from_secs(1));
+        assert_eq!(d.work_end(), Some(at), "a commit is never cut short");
     }
 }

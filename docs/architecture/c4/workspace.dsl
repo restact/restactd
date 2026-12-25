@@ -445,6 +445,7 @@ workspace "restactd" "Architecture of the restactd reference server." {
         r_shared_state_sync = restactd.host.shared_state -> restactd.host.sync "uses" "" "Minor"
         r_shared_state_webhook_replay = restactd.host.shared_state -> restactd.host.webhook_replay "uses"
         r_site_checks_auth = restactd.host.site_checks -> restactd.host.auth "uses" "" "Minor"
+        r_site_checks_http_verb = restactd.host.site_checks -> restactd.host.http_verb "uses" "" "Minor"
         r_site_checks_registry = restactd.host.site_checks -> restactd.host.registry "uses" "" "Minor"
         r_site_checks_store = restactd.host.site_checks -> restactd.host.store "uses" "" "Minor"
         r_site_checks_wasm_exec = restactd.host.site_checks -> restactd.host.wasm_exec "uses"
@@ -760,6 +761,7 @@ workspace "restactd" "Architecture of the restactd reference server." {
             exclude r_secrets_policy
             exclude r_secrets_store
             exclude r_site_checks_auth
+            exclude r_site_checks_http_verb
             exclude r_site_checks_store
             exclude r_store_wasm_exec
             exclude r_telemetry_auth

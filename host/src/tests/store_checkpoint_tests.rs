@@ -11,8 +11,8 @@ use std::sync::mpsc;
 use std::time::Duration;
 
 use crate::store::{
-    checkpoint_plan, copy_hook, copy_snapshot, copy_snapshot_with, sha256_hex, verify_snapshot, verify_store_root,
-    DeploymentRecord, FsStore, Store,
+    checkpoint_plan, copy_hook, copy_of_snapshot, copy_snapshot, copy_snapshot_with, sha256_hex, verify_snapshot,
+    verify_store_root, DeploymentRecord, FsStore, Store,
 };
 
 fn deployment(route: &str, sha: &str) -> DeploymentRecord {
@@ -307,6 +307,96 @@ fn a_state_file_deleted_during_the_copy_is_left_out() {
             let e = r.expect_err("the missing file fails the copy");
             assert_eq!(e.kind(), std::io::ErrorKind::NotFound, "{}: {e}", rel.display());
             assert!(!snap.exists(), "{}: the partial snapshot is removed", rel.display());
+        }
+    }
+}
+
+/// A directory swapped for a link while the copy runs is never read through: swapped before it is opened, the copy is
+/// refused; swapped once its files are being copied, they still come from the directory that was opened.
+#[test]
+fn a_directory_swapped_for_a_link_during_the_copy_is_not_followed() {
+    for sub in ["state", "blobs", "blobs/nested"] {
+        for opened in [false, true] {
+            let root = tempfile::tempdir().unwrap();
+            let _store = populated(root.path());
+            let dir = root.path().join(sub);
+            if sub == "blobs/nested" {
+                fs::create_dir(&dir).unwrap();
+                fs::write(dir.join("file"), b"kept").unwrap();
+            }
+            let want = tree(&dir);
+            // The same names with other bytes, so a followed link shows as planted content.
+            let planted = tempfile::tempdir().unwrap();
+            for e in fs::read_dir(&dir).unwrap() {
+                fs::write(planted.path().join(e.unwrap().file_name()), b"planted").unwrap();
+            }
+            let (moved, link_to) = (root.path().join("moved-aside"), planted.path().to_path_buf());
+            let aside = moved.clone();
+            copy_hook::set(Some(Box::new(move |p| {
+                let here = if opened { p.parent() == Some(&dir) } else { p == dir };
+                if here && !aside.exists() {
+                    fs::rename(&dir, &aside).unwrap();
+                    std::os::unix::fs::symlink(&link_to, &dir).unwrap();
+                }
+            })));
+            let snap_root = tempfile::tempdir().unwrap();
+            let snap = snap_root.path().join("snap");
+            let r = copy_snapshot(root.path(), None, &snap);
+            copy_hook::set(None);
+            assert!(moved.is_dir(), "{sub}/ (opened: {opened}): control, the directory was swapped");
+            if opened {
+                r.unwrap_or_else(|e| panic!("{sub}/: the opened directory is copied: {e}"));
+                assert_eq!(tree(&snap.join("store").join(sub)), want, "{sub}/: only the opened directory's files");
+            } else {
+                let e = r.expect_err("a link in place of the directory is refused");
+                assert_eq!(e.kind(), std::io::ErrorKind::InvalidInput, "{sub}/: {e}");
+                assert!(e.to_string().contains(sub) && e.to_string().contains("symlink"), "{sub}/: {e}");
+                assert!(!snap.exists(), "{sub}/: the partial snapshot is removed");
+            }
+        }
+    }
+}
+
+/// The same for `store/` itself: every artifact comes from the directory opened at the start, and a snapshot whose
+/// `store/` is a link by then is refused.
+#[test]
+fn a_store_directory_swapped_for_a_link_during_the_copy_is_not_followed() {
+    for of_snapshot in [false, true] {
+        let from = tempfile::tempdir().unwrap();
+        let store = from.path().join("store");
+        drop(populated(&store));
+        let want: Vec<_> = ["state", "blobs"].map(|n| tree(&store.join(n))).into();
+        let planted = tempfile::tempdir().unwrap();
+        for p in checkpoint_plan(planted.path()) {
+            fs::write(p, b"planted").unwrap();
+        }
+        let copy = |snap: &Path| match of_snapshot {
+            true => copy_of_snapshot(from.path(), snap),
+            false => copy_snapshot(&store, None, snap),
+        };
+        let (dir, aside, link_to) = (store.clone(), from.path().join("moved-aside"), planted.path().to_path_buf());
+        let moved = aside.clone();
+        copy_hook::set(Some(Box::new(move |_| {
+            if !aside.exists() {
+                fs::rename(&dir, &aside).unwrap();
+                std::os::unix::fs::symlink(&link_to, &dir).unwrap();
+            }
+        })));
+        let snap_root = tempfile::tempdir().unwrap();
+        let snap = snap_root.path().join("snap");
+        let r = copy(&snap);
+        copy_hook::set(None);
+        assert!(moved.is_dir(), "snapshot: {of_snapshot}: control, the directory was swapped");
+        r.unwrap_or_else(|e| panic!("snapshot: {of_snapshot}: the opened directory is copied: {e}"));
+        let got: Vec<_> = ["state", "blobs"].map(|n| tree(&snap.join("store").join(n))).into();
+        assert_eq!(got, want, "snapshot: {of_snapshot}: only the opened directory's files");
+        verify_snapshot(&snap).expect("the copy verifies");
+
+        if of_snapshot {
+            let again = snap_root.path().join("again");
+            let e = copy(&again).expect_err("a link in place of store/ is refused");
+            assert_eq!(e.kind(), std::io::ErrorKind::InvalidInput, "{e}");
+            assert!(!again.exists(), "nothing is copied");
         }
     }
 }
