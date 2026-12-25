@@ -883,6 +883,7 @@ pub(crate) async fn serve(
         checkpoint_dir,
         checkpoint_seq: AtomicU64::new(0),
         admin_lock: crate::app_state::AdminLock::default(),
+        reset_gate: Default::default(),
         openapi_base,
         // M5: bound concurrent SSE subscriptions (default 256; 0 → unbounded).
         sse_limiter: Arc::new(tokio::sync::Semaphore::new(match env_u64("RESTACT_MAX_SSE_STREAMS", 256) as usize {

@@ -1663,12 +1663,16 @@ and the `admin-reset` discovery feature token is omitted. With auth configured, 
 POST /admin/reset              # → 200 {"reset":true}; 409 `conflict` while a checkpoint or another reset runs; 503 `unavailable` (`Retry-After: 1`) when the reset cannot quiesce or the host is busy compiling, and the reset changed nothing
 ```
 
-The reset first drains running invocations by holding the whole `RESTACT_MAX_WASM_INFLIGHT` budget. If they do not finish
+The reset first drains running invocations by holding the whole `RESTACT_MAX_WASM_INFLIGHT` budget. Within the same 10 s it
+waits for a running property write, a verb removal and an ownership move (`POST /admin/reown`). If they do not finish
 within 10 s, or the cap is `0` (unbounded) or above `4294967295` (more than it can hold), it releases everything, wipes nothing and answers
 `503` with a detail that says the reset changed nothing; a timeout can be run again, and the unbounded cap needs
-`RESTACT_MAX_WASM_INFLIGHT` between 1 and `4294967295` first.
+`RESTACT_MAX_WASM_INFLIGHT` between 1 and `4294967295` first. Once the running invocations have
+drained, and until the reset returns, an ownership move other than a dry run, and a property write or a verb removal
+that would store something, answer `503` `unavailable` with `Retry-After: 1`. A schedule, a subscription or a
+delegation grant whose creation overlaps the reset can remain afterwards, as if it had been created just after it.
 
-It takes the compile scheduler's priority lease after the drain and before it wipes
+The reset takes the compile scheduler's priority lease after the drain and before it wipes
 anything. It waits for a running compile at most one compile backstop (`2 x` the CPU limit `+ 1` s); past that it
 releases everything, wipes nothing and answers `503` "the host is busy compiling; the reset changed nothing; run it
 again". Once it holds the lease it keeps it through the reseed. The reset is exempt from `RESTACT_REQUEST_TIMEOUT_MS`,
@@ -1683,10 +1687,10 @@ Only delegated and path-scoped tokens are refused.
 Only a `sub:<id>` entry of the list makes a caller a root-scope operator (the one who may deploy a verb at the service root or on a leading-wildcard route, [Configuration](configuration.md)). A `role:`, `group:`, `scope:`, `claim:` or `public` entry admits `POST /admin/reset` and nothing at root scope.
 
 **On PostgreSQL the reset is not atomic across the cluster.** It clears the local registry, then wipes
-the shared store, while the other nodes keep serving and writing. A management write on ANY node
-(including the resetting one, through the held refresh) can land between the two steps, and the next
-resync heals the registry. The reset waits for running invocations, not for management writes. Treat it
-as a stopped-cluster operation: stop the other nodes, make sure no management write is in flight, reset on one, then restart them.
+the shared store, while the other nodes keep serving and writing. A management write on another node
+can land between the two steps, and the next resync heals the registry. The reset waits for work on its
+own node only. Treat it as a stopped-cluster operation: stop the other nodes, make sure no management
+write is in flight, reset on one, then restart them.
 
 From the moment a reset clears the host until the store is wiped, every request except the probes, discovery,
 `/openapi.json` and this route answers `503` `unavailable` with `Retry-After: 1` and the detail "the host is being

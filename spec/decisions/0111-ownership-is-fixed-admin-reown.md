@@ -279,7 +279,8 @@ watchers have nothing to repaint, and firing hooks would run code on an operator
 **Order and atomicity.** Verbs, then objects, each in sorted order, so responses and tests are
 deterministic. Each item is atomic and **the call as a whole is not**. A store error part-way
 returns `500` with the counts already done. A retry finishes the move, because the `from` filter
-makes the call idempotent: an item already moved is no longer selected.
+makes the call idempotent: an item already moved is no longer selected. A move and an operator reset on the same
+node never overlap ([ADR-0047](0047-admin-clean-reset.md)).
 
 **`dryRun: true`** runs the same validation and selection, writes nothing, and returns the same
 shape.

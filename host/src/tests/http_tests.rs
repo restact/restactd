@@ -159,6 +159,7 @@ pub(crate) fn mk_state_bound(
         checkpoint_dir: std::env::temp_dir().join("restact-test-snapshots"),
         checkpoint_seq: AtomicU64::new(0),
         admin_lock: crate::app_state::AdminLock::default(),
+        reset_gate: Default::default(),
         // Operator OpenAPI base (ADR-0055): off by default; tests that need a
         // merged document override via `with_openapi_base` before any router/
         // request holds a second `Arc` reference.
@@ -576,6 +577,7 @@ fn fresh_state_no_hooks() -> Arc<AppState> {
         checkpoint_dir: std::env::temp_dir().join("restact-test-snapshots"),
         checkpoint_seq: AtomicU64::new(0),
         admin_lock: crate::app_state::AdminLock::default(),
+        reset_gate: Default::default(),
         openapi_base: None,
         sub_token_mint_rate: crate::sub_tokens::MintRateLimiter::new(),
         sub_tokens_enabled: true,
@@ -11565,6 +11567,7 @@ fn oidc_state() -> Arc<AppState> {
         checkpoint_dir: std::env::temp_dir().join("restact-test-snapshots"),
         checkpoint_seq: AtomicU64::new(0),
         admin_lock: crate::app_state::AdminLock::default(),
+        reset_gate: Default::default(),
         openapi_base: None,
         sub_token_mint_rate: crate::sub_tokens::MintRateLimiter::new(),
         sub_tokens_enabled: true,

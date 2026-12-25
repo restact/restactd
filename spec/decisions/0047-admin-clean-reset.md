@@ -61,7 +61,10 @@ process, delete the durable state, start the process"** — without restarting:
 - **In-flight work**: a quiesce first holds the whole `RESTACT_MAX_WASM_INFLIGHT` permit budget
   (bounded, ~10 s) so running wasm drains before the wipe, then the registry clears; until
   it matches the store again every request but the exempt ones gets `503 unavailable` with `Retry-After: 1`;
-  a reset that cannot quiesce refuses (amendment below). Live SSE streams end when their topic senders drop;
+  a reset that cannot quiesce refuses (amendment below). The reset also waits, within its quiesce limit, for a
+  running property write, verb removal or ownership move on its node, which hold no in-flight permit. A schedule, a
+  subscription or a delegation grant whose creation overlaps the reset can remain afterwards, as if it had been created
+  just after it. Live SSE streams end when their topic senders drop;
   `EventSource` clients auto-reconnect with `Last-Event-ID` and replay only post-reset events.
 - **Beside a checkpoint** ([ADR-0125](0125-data-directory-lock-checkpoint-restore.md) D5,
   proposed). A reset and every checkpoint share one admin-operation lock. A reset that finds a
