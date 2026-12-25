@@ -931,6 +931,8 @@ methods. The conventional (RECOMMENDED, not required) names are below.
 
 `PUT …/code` can create a definition at the request's concrete route ([Overriding an inherited verb](#overriding-an-inherited-verb)). It and `PUT …/policy` refuse a route over `RESTACT_MAX_ROUTE_BYTES` (default 1024 bytes, counting the longer of the decoded route and its stored `{id}` form) with `400 invalid-input`; reads, `DELETE`, `PUT …/props` and rollback of a stored route are not checked against that bound, but no route's object part can exceed the 1024-byte object-path cap.
 
+A call loads its verb's stored `shared` values when it starts only if one of the declarations in effect then is `shared`. If a `props` write changes a name from `instance` to `shared` while the call runs, the call loads the stored `shared` values the first time it reads, writes or removes that name, and from then on the name reads its stored `shared` value, not "no value". A `shared` value the call wrote or removed before that point stays as the call left it. The next call starts with the declarations in effect at its own start.
+
 | Property | `GET` | `PUT` | `DELETE` | Notes |
 |---|---|---|---|---|
 | `…/code` | read effective code (`Accept` negotiates source vs. wasm, and a script verb's answer lists `Accept` in `Vary`); `ETag` = sha256 of the source (or the component) | upload/replace (`Content-Type` = language); where the verb is only inherited, create your own definition ([below](#overriding-an-inherited-verb)) | remove | wrong type → `415`; oversized → `413`; a `GET` carries `X-Content-Type-Options: nosniff` and the strict Content-Security-Policy that verb output gets |

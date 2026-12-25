@@ -3844,6 +3844,9 @@ impl HostState {
         if !self.effective.data {
             return Ok(None);
         }
+        if let Some(d) = self.data.as_mut() {
+            self.ctx.hydrate_own_shared(d, &name)?;
+        }
         // restact#451: resolve an inherited member the frame keeps no answer for, and remember it (a miss
         // included) so repeated gets agree and do not re-walk. One that does not fit is resolved again each time.
         // A frame on lent authority remembers none (ADR-0112).
@@ -3896,6 +3899,9 @@ impl HostState {
         self.bound_below_mount_refusal(&name)?;
         if self.bound_member_closed(&name) {
             return Err(write_after_delete_refusal());
+        }
+        if let Some(d) = self.data.as_mut() {
+            self.ctx.hydrate_own_shared(d, &name).map_err(invoke_error_to_ie)?;
         }
         // Decide first (immutable view of the buffer + the shared enforcement core),
         // then route the write into the buffer (mutable) — the borrows don't overlap.
@@ -5171,6 +5177,9 @@ impl rest_act::plugin::object::Host for HostState {
         self.bound_below_mount_refusal(&name)?;
         if self.bound_member_closed(&name) {
             return Err(removal_after_delete_refusal());
+        }
+        if let Some(d) = self.data.as_mut() {
+            self.ctx.hydrate_own_shared(d, &name).map_err(invoke_error_to_ie)?;
         }
         let decision = {
             let d = match self.data.as_ref() {

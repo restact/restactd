@@ -4183,6 +4183,33 @@ impl ExecCtx {
             .transpose()
     }
 
+    /// Fill the frame's view of this verb's own `shared` record for `name` when the frame never
+    /// loaded it. A frame loads `@shared/<def>` at its start only if the declarations it started
+    /// with include a `shared` one; a `props` write can declare `name` `shared` while the call runs.
+    /// Before the frame reads, writes or removes such a name it takes the stored values it does not
+    /// hold or write, so the stored value reads as it would at the start of the call (ADR-0023).
+    /// A name the frame wrote or removed stays as the frame left it.
+    pub(crate) fn hydrate_own_shared(&self, d: &mut ObjData, name: &str) -> std::result::Result<(), InvokeError> {
+        if d.shared_attrs.contains_key(name) || d.wrote_shared.contains(name) {
+            return Ok(());
+        }
+        let own = matches!(
+            self.registry.resolve_property(&d.object_path, name),
+            Some((p, _, p_def)) if p.scope == PropScope::Shared && p_def == d.def_path
+        );
+        if !own {
+            return Ok(());
+        }
+        let key = format!("@shared/{}", d.def_path);
+        let stored = self.store.get_attrs(&key).map_err(|e| store_fault_def_key(&key, "read", &e))?;
+        for (k, v) in stored {
+            if !d.wrote_shared.contains(&k) {
+                d.shared_attrs.entry(k).or_insert(v);
+            }
+        }
+        Ok(())
+    }
+
     /// Read decision for the `object` capability's bound `get` on `this`, evaluated
     /// against the in-invocation buffer (`instance_attrs`/`shared_attrs`) so reads
     /// see this invocation's own writes (read-your-writes). Mirrors the data plane's
@@ -13875,6 +13902,55 @@ mod tests {
             i1_commit_rechecks_declared_member_after_policy_narrowing,
             i1_commit_lands_declared_member_for_the_creator,
         );
+    }
+
+    /// A frame that started with `name` as an instance property loaded no `@shared/<def>` record. A
+    /// `props` write then declares `name` `shared` mid-call. The frame must read the stored shared
+    /// value, not "no value" (the issue's bug). A name the frame removed stays removed, and the
+    /// frame's own write is not overwritten by the stored value.
+    #[test]
+    fn a_shared_declaration_made_mid_call_reads_its_stored_value() {
+        let store: Arc<dyn VerbStore> = Arc::new(MemStore::new());
+        let exec = WasmtimeExecutor::new(store).expect("executor");
+        let instance = || verb_owned_by("alice", acl_pdef("pub", PropScope::Instance, Subject::Public, Subject::Public));
+        exec.ctx.registry.insert("doc/1", "edit", instance());
+        let mut sh = BTreeMap::new();
+        sh.insert("pub".to_string(), serde_json::Value::from("counter=7".to_string()));
+        sh.insert("other".to_string(), serde_json::Value::from("kept".to_string()));
+        exec.ctx.store.put_attrs("@shared/doc/1", &sh).expect("seed shared");
+        // The frame starts with an instance declaration, so it loads no shared record.
+        let dv = instance();
+        let mut d = super::load_object_snapshot(&exec.ctx, "doc/1", "doc/1", &dv, &alice());
+        assert!(d.shared_attrs.is_empty(), "no shared record is loaded at the start");
+        // A `props` write declares `pub` shared while the call runs.
+        exec.ctx.registry.insert(
+            "doc/1",
+            "edit",
+            verb_owned_by("alice", acl_pdef("pub", PropScope::Shared, Subject::Public, Subject::Public)),
+        );
+        exec.ctx.hydrate_own_shared(&mut d, "pub").expect("hydrate");
+        let read = |d: &ObjData| {
+            exec.ctx.buffered_prop_read_checked(
+                &d.object_path,
+                &d.instance_attrs,
+                &d.shared_attrs,
+                &d.inherited,
+                &d.def_path,
+                &alice(),
+                "pub",
+                d.pending_create,
+            )
+        };
+        assert_eq!(
+            read(&d).expect("read").as_ref().and_then(|v| v.as_str()),
+            Some("counter=7"),
+            "the stored shared value reads mid-call"
+        );
+        // A name the frame removed stays removed, even though the store still holds it.
+        d.shared_attrs.remove("pub");
+        d.wrote_shared.insert("pub".to_string());
+        exec.ctx.hydrate_own_shared(&mut d, "pub").expect("hydrate after remove");
+        assert_eq!(read(&d).expect("read after remove"), None, "a removed name does not come back");
     }
 
     #[test]
