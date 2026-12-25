@@ -398,7 +398,7 @@ subject and claims; for a schedule, a subscription or a lifecycle hook it is the
 - The declared type decides what is JSON. A JavaScript or Python verb that declares no `produces` is `application/json`, so one
   that returns plain text is refused `422` at a covered address until it declares `text/plain`. A component that declares none
   is shown as `application/octet-stream` text, and its `value()` is `None`. JSON escapes in it are not decoded, and an MCP
-  client may still receive it as parsed JSON, so refuse that media type if you search for words.
+  client gets the same text as written. An escaped word can pass a search, so refuse that media type if you search for words.
 - JSON is parsed strictly, with at most 64 nesting levels, 1,048,576 values and 65,536 non-empty objects, and no repeated member
   name. An answer that does not parse, an empty one included, is refused without running a check.
 - `strings()` of JSON lists strings and member names, members in name order, not in the order written.
