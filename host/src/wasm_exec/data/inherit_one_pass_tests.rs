@@ -1617,11 +1617,7 @@ fn a_list_two_verbs_declare_is_shown_only_when_stored(store: &dyn Fn() -> Arc<dy
                 r.fs.put_attrs(&format!("@shared/{}", r.root), &BTreeMap::from(state)).expect("shared state");
                 let rule = r.exec.ctx.registry.resolve_property(&leaf, "connectors").expect("declared");
                 let all_shared = matches!(scopes, BothShared);
-                assert_eq!(rule.shared_path().is_some(), all_shared, "{cell}");
-                if let Some(home) = rule.shared_path() {
-                    let state = LISTS.map(|n| (n.to_string(), Value::from("state")));
-                    r.fs.put_attrs(&format!("@shared/{home}"), &BTreeMap::from(state)).expect("shared state");
-                }
+                assert_eq!(rule.shared_path(), all_shared.then_some(r.root.as_str()), "{cell}");
 
                 // `default` is the most specific instance declaration's.
                 let default = if matches!(scopes, FirstShared) { "wider" } else { "first" };

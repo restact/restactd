@@ -297,6 +297,18 @@ mod tests {
     }
 
     #[test]
+    fn a_tie_on_one_pattern_goes_to_a_native_before_a_smaller_verb_name() {
+        let upload = def(PropScope::Instance, "upload", &["public"]);
+        let native = def(PropScope::Instance, "native", &["public"]);
+        let path = [lit("a")];
+        let up = || at(&upload, &path, "aa", "o");
+        let nat = || Candidate { is_native: true, ..at(&native, &path, "bb", "o") };
+        for r in [rule(vec![up(), nat()]), rule(vec![nat(), up()])] {
+            assert_eq!(r.default_value(), Some(&serde_json::json!("native")));
+        }
+    }
+
+    #[test]
     fn one_record_declaring_a_name_twice_applies_both_and_the_first_is_chosen() {
         let first = def(PropScope::Instance, "first", &["public"]);
         let second = def(PropScope::Instance, "second", &["sub:alice"]);

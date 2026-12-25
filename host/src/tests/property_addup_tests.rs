@@ -1421,7 +1421,7 @@ async fn added_up_commit_cases() {
 // ---- guards -----------------------------------------------------------------------------------------------
 
 /// Guard.
-async fn one_declaration_alone_behaves_as_before() {
+async fn one_declaration_applies_alone() {
     let mut bad = Vec::new();
     for fx in fixtures(false) {
         fx.tree().await;
@@ -1529,7 +1529,7 @@ async fn a_shared_rule_alone_keeps_its_verbs_owner() {
 #[tokio::test(flavor = "multi_thread")]
 async fn added_up_guard_cases() {
     crate::tests::test_support::run_async_cases!(
-        one_declaration_alone_behaves_as_before,
+        one_declaration_applies_alone,
         declarations_at_other_depths_do_not_add_up,
         inherit_and_default_come_from_the_most_specific_declaration,
         a_shared_rule_alone_keeps_its_verbs_owner,
