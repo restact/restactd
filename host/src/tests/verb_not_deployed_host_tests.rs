@@ -392,14 +392,14 @@ async fn vnd_the_mcp_facet_answers_like_http() {
     assert_eq!(http.code(), "verb-not-deployed", "the HTTP twin: {}", http.text);
     assert_eq!(m["result"]["structuredContent"]["restact_code"], "verb-not-deployed", "same code as HTTP: {m}");
 
-    // A dot segment is 400 invalid-input, as over HTTP (#750), not an absent route.
-    for route in ["a/../x:v", "a/./x:v", "../x:v"] {
+    // A dot or `@` segment is 400 invalid-input, as over HTTP (#750), not an absent route.
+    for route in ["a/../x:v", "a/./x:v", "../x:v", "a/@b:v"] {
         let m = mcp_invoke(&st, route).await;
         assert_eq!(m["result"]["structuredContent"]["status"], 400, "{route}: {m}");
         assert_eq!(m["result"]["structuredContent"]["restact_code"], "invalid-input", "{route}: {m}");
     }
-    // An unaddressable object part is not-found (H3), never the new code. Control: passes today.
-    let m = mcp_invoke(&st, "a/@b:v").await;
+    // Any other unaddressable object part is not-found (H3), never the new code.
+    let m = mcp_invoke(&st, "a//b:v").await;
     assert_eq!(m["result"]["structuredContent"]["restact_code"], "not-found", "{m}");
 }
 
