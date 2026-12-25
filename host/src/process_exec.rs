@@ -1018,7 +1018,7 @@ impl ProcessExecutor {
         Ok(Self {
             inner,
             data_dir,
-            exe: std::env::current_exe()?,
+            exe: crate::boot::running_exe()?,
             _instance: instance,
             worker_timeout_ms,
             stdout_limit,

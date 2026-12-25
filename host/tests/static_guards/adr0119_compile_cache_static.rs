@@ -391,6 +391,11 @@ const LOCK_EXEMPT: &[Exempt] = &[
         reason: "its one spawn clears the whole environment and sets a private RESTACT_COMPILE_CACHE_DIR, so it shares nothing with other hosts",
         proof: "cmd.env_clear()",
     },
+    Exempt {
+        file: "worker_isolation/worker_exe_replaced_524.rs",
+        reason: "its one spawn clears the whole environment and sets a private RESTACT_COMPILE_CACHE_DIR, so it shares nothing with other hosts",
+        proof: ".env_clear()",
+    },
 ];
 
 /// What the guard reads from one test source: its code (comments blanked, literals kept) and the counts it compares.
