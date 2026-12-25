@@ -10,7 +10,7 @@ summary: >-
 
 ## Context
 
-[ADR-0060](0060-verb-redeploy-write-acl.md) closed verb *replacement*: a `POST /v1/modules` at an
+[ADR-0060](0060-verb-redeploy-write-acl.md) closed verb *replacement*: a `POST /act/modules` at an
 **already-registered exact key** must satisfy that registration's `write` ACL. Its D1 leaves fresh
 keys unchanged ("no registration at the exact key → first deployer becomes owner"), recording the
 residual that an implicit-binding multi-user host can have a more-specific fresh key shadow an
@@ -91,7 +91,7 @@ The residuals `strict` does *not* remove:
    verbs is unaffected; one that treats verb deploy as the materializing step must create the
    object first ([ADR-0189](0189-remove-auto-create-binding.md)).
 2. **Collection roots are land-grabbable, and owning one is powerful.** The data plane is
-   first-writer-owns, so on a fresh authenticated host any caller can `PUT /v1/ws` and own the root
+   first-writer-owns, so on a fresh authenticated host any caller can `PUT /act/ws` and own the root
    every workspace hangs under, then define wildcard verbs (`ws/{id}:anything`) that resolve on
    **every** principal's entity — the class/instance model working as designed. Roots must be
    created by the operator/seed before users can reach the host (a deployment-order obligation;
@@ -111,7 +111,7 @@ The residuals `strict` does *not* remove:
    ([ADR-0044](0044-runs-as-owner.md)) and treat verb output as untrusted at the client. Whether an
    entity owner *should* be able to shadow a collection owner's verb is a separate design question
    and is not decided here.
-5. `DELETE /v1/<obj>` cascades to verbs bound exactly to that path (ADR-0030) and is fail-closed
+5. `DELETE /act/<obj>` cascades to verbs bound exactly to that path (ADR-0030) and is fail-closed
    if any of them is foreign-owned.
 
 Anonymous-open hosts see no change: every caller is `anonymous`, so the ownership half is

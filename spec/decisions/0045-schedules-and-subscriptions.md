@@ -1,7 +1,7 @@
 ---
 status: accepted
 summary: >-
-  Schedules (interval-only) and topic subscriptions are owner-scoped registered resources (/v1/schedules, /v1/subscriptions) that fire a deployed action through the Executor under the registrant's subject-only authority and quota. Subscription topics are read-gated against the registrant (ADR-0110). Features schedules and verb-subscriptions.
+  Schedules (interval-only) and topic subscriptions are owner-scoped registered resources (/act/schedules, /act/subscriptions) that fire a deployed action through the Executor under the registrant's subject-only authority and quota. Subscription topics are read-gated against the registrant (ADR-0110). Features schedules and verb-subscriptions.
 ---
 # ADR-0045 — Schedules and topic subscriptions as registered resources
 
@@ -27,11 +27,11 @@ resource* half, so ambient autonomous activity needs no external process. Recurr
 Owner-scoped top-level collections, following the async-operations precedent (NOT object-scoped —
 a registration binds to a *verb route*; object-scoping adds router complexity for nothing):
 
-- `POST /v1/schedules` `{"target":"npc:tick","intervalSeconds":60}` → `201` + id
-- `POST /v1/subscriptions` `{"topic":"rooms/tavern","target":"rooms/tavern:onSay","event":"say"?}`
+- `POST /act/schedules` `{"target":"npc:tick","intervalSeconds":60}` → `201` + id
+- `POST /act/subscriptions` `{"topic":"rooms/tavern","target":"rooms/tavern:onSay","event":"say"?}`
   (the optional `event` filters by event name; absent → every event on the topic)
-- `GET /v1/schedules` / `GET /v1/subscriptions` — the **caller's own** registrations only
-- `GET`/`DELETE /v1/{schedules,subscriptions}/{id}` — owner-scoped; anyone else (and a missing id)
+- `GET /act/schedules` / `GET /act/subscriptions` — the **caller's own** registrations only
+- `GET`/`DELETE /act/{schedules,subscriptions}/{id}` — owner-scoped; anyone else (and a missing id)
   gets `404` (absent-indistinguishable). Ids are counter + 128-bit-random (the operation-id rule).
 
 Static routes, so they shadow objects literally named `schedules`/`subscriptions` (the `modules`

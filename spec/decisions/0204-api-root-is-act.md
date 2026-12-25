@@ -61,12 +61,10 @@ release tags.
 ## Consequences
 
 - `/v1/...` is an unrouted `404` and is free for an embedder to mount with `register_route`. ADR-0052's rule that
-  `register_route` mounts non-API routes "beside `/v1`", and the host's refusal to start with a route at or under the root,
+  `register_route` mounts non-API routes beside the root, and the host's refusal to start with a route at or under the root,
   apply to `/act`.
 - Every client, script, fixture, plugin cheat-sheet and doc that names the root moves with this change; the `restact`
   client, the `restact mcp` bridge and the conformance runner build the new paths.
-- Existing decision records keep their text; they name `/v1` as it was when they were written, and this record is
-  the key to read them.
 - The change is in step with restact/restact#320 (the draft and its examples) and restact/restact-js#717.
 
 ## Channel reach

@@ -71,7 +71,7 @@ already-compiled components keep linking, because the new function is opt-in by 
 Three properties the ADR is explicit about:
 
 - **Concrete, never the pattern.** A verb deployed at `ws/{id}/pages/{id}:render` and invoked as
-  `GET /v1/ws/w1/pages/p3:render` reads `ws/w1/pages/p3`. This is the whole point; a binding that
+  `GET /act/ws/w1/pages/p3:render` reads `ws/w1/pages/p3`. This is the whole point; a binding that
   returned the definition pattern would answer a question nobody asked.
 - **A pure read granting no authority.** The caller named this exact path in the request URL to
   reach the verb at all, so returning it discloses nothing the caller did not already supply. It is
@@ -103,7 +103,7 @@ fall out.
 | `RESTACT_ISOLATION=process` | **Identical.** | The worker is handed the same concrete route and runs the same `invoke_core`. The value is derived from the route, and the route crosses the process boundary intact. |
 | `?runs_as=owner` ([ADR-0044](0044-runs-as-owner.md)) | **Unchanged by it.** | setuid rewrites the *principal*, not the object. Two different callers invoking the same object read the same path. |
 | **Composition** ([ADR-0043](0043-compose-call-patterns.md)) | **Per FRAME — the callee's own object, not the root frame's.** | Each frame carries its own `HostState` built from its own route. A composed-into verb must be able to address itself no matter who called it; inheriting the caller's path would make a verb's identity depend on its invoker. |
-| **Accessor dispatch** ([ADR-0031](0031-object-policy-inheritance-accessors.md)/[ADR-0037](0037-set-list-accessors.md)) | **Concrete.** `GET /v1/acc/x1` → `acc/x1`. | Dispatch builds the concrete route `acc/x1:get`. A caller-supplied input cannot cover this case: nobody constructs that invocation, so an accessor verb has no other way to learn its own object. |
+| **Accessor dispatch** ([ADR-0031](0031-object-policy-inheritance-accessors.md)/[ADR-0037](0037-set-list-accessors.md)) | **Concrete.** `GET /act/acc/x1` → `acc/x1`. | Dispatch builds the concrete route `acc/x1:get`. A caller-supplied input cannot cover this case: nobody constructs that invocation, so an accessor verb has no other way to learn its own object. |
 | **Lifecycle hook** ([ADR-0035](0035-lifecycle-hooks-on-crud.md)/[ADR-0039](0039-lifecycle-hooks-and-events.md)) | **The MUTATED object**, not the hook's registration pattern. | `fire_hook` builds `<mutated object>:<hook>`. A hook's "me" is the object whose write triggered it — the only answer that lets an `onChange` hook publish to, or write back to, the thing that changed. |
 | **Schedule / subscription firing** ([ADR-0045](0045-schedules-and-subscriptions.md)) | Concrete, by the same mechanism. | Registrations invoke a stored concrete route through the same `Executor::invoke`. Not separately pinned: there is no distinct code path to diverge. |
 
@@ -179,14 +179,6 @@ switch off that the `object` grant does not already gate per verb.
   copies of an object's own identity into the object, and it leaves data-plane-created objects
   permanently degraded. The fix is one accessor over a string the host already holds; the cost/benefit
   is not close.
-
-## Testing
-
-Tests are the source of truth: six HTTP tests in `host/src/tests/http_tests.rs` (`self_path_*`, each with
-a positive control where the result is `none`) and `scripts/cas-test.sh` (`make
-cas-test`, part of `make suites`) on both executor backends. There is no conformance case:
-exercising the binding requires deploying a verb, and the conformance suite cannot assume a
-scripting tier.
 
 ## get-at of the bound path layers this call's writes over a fresh read (restactd#1273)
 

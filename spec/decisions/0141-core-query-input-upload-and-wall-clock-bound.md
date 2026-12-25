@@ -29,7 +29,7 @@ The core draft applies parts 1, 3 and 4 (restact/restact#64). Part 2 is not adop
 ADR-0015 made conformance a small mandatory core plus advertised optional features. Three things
 have moved since. Every server we know of reads a function's input from `?input=`, because a
 browser cannot send a `GET` with a body, yet the core treated that form as optional. Verb upload
-through `POST /v1/modules` is how every client deploys, and restactd advertises `code-management`
+through `POST /act/modules` is how every client deploys, and restactd advertises `code-management`
 and `verb-reference-deployment` unconditionally, yet both were optional. And the core required a
 compute limit that only a fuel-metering engine can meet exactly: a Node host (restact/restact#39, restactd#818)
 can bound a request by wall clock, adding interpreter steps once its runner counts them, but has
@@ -37,7 +37,7 @@ no fuel.
 
 The core grammar also allowed recursion past `/obj:verb/<property>` (`/a:b:c/code`), which no
 implementation serves. restactd answers a second `:verb` segment with `501 unsupported-feature`
-(`handle_v1_inner`; `http_tests::unknown_routes_and_nested_addressing`) and a further `/name` after
+(`handle_act_inner`; `http_tests::unknown_routes_and_nested_addressing`) and a further `/name` after
 a verb property with `404 not-found` for every method, from `property_op`'s catch-all arm, once the
 path checks (`400`), `deny_anonymous_mutation` (`401`) and `deny_change` (`403`) have let it through.
 

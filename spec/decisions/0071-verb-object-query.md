@@ -3,7 +3,7 @@ status: accepted
 summary: >-
   Verbs get object.query (feature verb-object-query): an ACL-filtered, cursor-paginated page of
   objects under a prefix with order-by, one equality predicate and a host-clamped per-call limit
-  (1000), the primitive GET /v1 uses. Pure read, committed state only. Its cursor and the GET /v1
+  (1000), the primitive GET /act uses. Pure read, committed state only. Its cursor and the GET /act
   pageToken are AEAD-sealed under a store-held key, bound to query and subject (restact#291).
   Wall-clock bounded.
 ---
@@ -37,12 +37,12 @@ layers the security model over it: candidates are addressability-checked and dro
 principal cannot read them, the predicate is applied to the **readable** map (so a denied property
 is no information-leak oracle), the batch is over-fetched so ACL drops never silently truncate a
 page, and a candidate-scan cap bounds the work with a continuation cursor. It is reachable from the
-HTTP plane (`GET /v1`, `object_list.rs`) and from native verbs
+HTTP plane (`GET /act`, `object_list.rs`) and from native verbs
 ([ADR-0052](0052-native-verbs-and-embedding-api.md)'s `NativeCtx::query`). What is missing is only
 the **uploaded**-verb reach: the ask is exposure, not construction.
 
 One naming hazard is load-bearing. The token `object-query` already exists: the HTTP plane's
-`filter=`/`read_mask=` grammar on `GET /v1`
+`filter=`/`read_mask=` grammar on `GET /act`
 ([ADR-0038](0038-object-collection-query.md)), advertised unconditionally. It cannot be reused for
 the verb tier, since a client gating on it would see it on hosts with no verb binding.
 
@@ -189,7 +189,7 @@ The query core (`ExecCtx::query_objects_capped`) emits a continuation position i
 a full page it is the last row returned. When the per-request candidate-scan cap
 (`MAX_QUERY_SCAN`, 10 000) stops the scan, it is the last row *examined*, recorded before the ACL
 check, so it can be a row the caller cannot read. Handed back verbatim (`query-cursor { order-value,
-path }` for `object.query`, a bare-path `nextPageToken` for `GET /v1`, restact#380), that position would
+path }` for `object.query`, a bare-path `nextPageToken` for `GET /act`, restact#380), that position would
 disclose, when paging a prefix full of unreadable objects, one denied path and its order value per
 10 000 rows scanned, and would accept any position a caller made up, which the
 draft already forbids clients to rely on (§Collections: a client MUST NOT construct or mutate a
@@ -202,7 +202,7 @@ keeps in the shared store; a token the server did not issue is refused with `inv
 ### Decisions
 
 **A1. One sealing layer, in the executor core.** Every consumer of the shared query takes and
-returns sealed tokens only: `GET /v1` and the host MCP facet's `list_objects` (both through
+returns sealed tokens only: `GET /act` and the host MCP facet's `list_objects` (both through
 `list_objects_op`), `object.query`, `NativeCtx::query`, and the embedding API's
 `Executor::query_objects`. The raw `(order_value, path)` position (`store::Cursor`) stays below the
 executor, where the stores need it, and leaves the crate-root re-export. The ACL loop is untouched.
@@ -223,7 +223,7 @@ The stored 32 bytes are the AEAD key, with no derivation step.
 opt(lp(key) ‖ lp(value)) ‖ opt(subject) ‖ [0x01 when the ordering places rows per caller]`, where `lp` is a
 u32be length prefix and `opt` is `0x00` for none or `0x01` then the `lp` value.
 
-- `plane` is `0x01` for the listing (`GET /v1`, the MCP facet, `Executor::query_objects`) and
+- `plane` is `0x01` for the listing (`GET /act`, the MCP facet, `Executor::query_objects`) and
   `0x02` for the verb query (`object.query`, `NativeCtx::query`).
 - `order_by` is the *effective* ordering. A column orders a page by its stored values only if the row
   filter could show it to this caller on every declaration of that name: instance scope and a read ACL
@@ -285,7 +285,7 @@ discovery field or OpenAPI document can reach it, and it is never logged.
 authentication: tampered, truncated, sealed under another key, or bound to another query, plane or
 subject) is one outcome with one message, so the response says nothing about which check failed.
 
-- **Data plane** (`GET /v1`, the MCP facet): `400` problem `invalid-input`, the status the draft
+- **Data plane** (`GET /act`, the MCP facet): `400` problem `invalid-input`, the status the draft
   gives a stale token. An empty `pageToken` still means the first page (AIP-158). A malformed
   `filter` is checked first and stays `400 invalid-filter`.
 - **Verb plane:** `object.query` has no error variant and its declaration stays as is, so a refused
@@ -343,7 +343,7 @@ would only re-open the disclosure.
 
 - Clients that already treated the token as opaque are unaffected: restact-mcp, the JS and Rust SDK
   round trips, the plugins. A client that built a `pageToken` now gets `400`. A downstream
-  embedder does: it seeks `GET /v1` by setting `pageToken` to a path prefix, because the listing has
+  embedder does: it seeks `GET /act` by setting `pageToken` to a path prefix, because the listing has
   no `prefix` parameter. It pins restactd by revision, so nothing breaks before it bumps; the
   replacement is undecided and tracked downstream.
 - A refused verb cursor is a trap the verb cannot catch (a composing parent can). A verb that keeps
@@ -361,14 +361,14 @@ would only re-open the disclosure.
 - `http_tests::object_listing_paginates` stops pinning `nextPageToken == "a/2"` (that pinned the
   disclosure); the demo `sys:query` takes and returns a `cursor` string and `postgres-test.sh`
   follows.
-- Out of scope: `GET /v1/tokens/grants` pages only the caller's own grants, so its cursor has no
+- Out of scope: `GET /act/tokens/grants` pages only the caller's own grants, so its cursor has no
   ACL boundary to hide.
 - Both executor backends and all three stores share one sealing path; the stores differ only in
   where the 32 bytes live.
 
 ### Channel reach
 
-HTTP API: `GET /v1` (token format, `400`) and verb invocations (`422 invalid-input`). Host MCP
+HTTP API: `GET /act` (token format, `400`) and verb invocations (`422 invalid-input`). Host MCP
 facet: inherited through `list_objects_op`. restact-mcp bridge: forwards the token opaquely,
 unchanged. Plugins: the data-plane cheat-sheet says the token is server-issued and refused when
 built; `restact-embed-host`'s `hostbuilder.md` documents the new signatures. JS tier and Rust SDK:
@@ -414,7 +414,7 @@ cannot catch the error.
 ## A refused prefix fails the invocation (restactd#2202)
 
 A verb's `object.query` fails the invocation with `invalid-input` (`422` at the root) on every prefix
-`GET /v1` refuses: a non-empty prefix that does not end in `/`, or one no object path can begin with (a
+`GET /act` refuses: a non-empty prefix that does not end in `/`, or one no object path can begin with (a
 leading `/`, `//`, `.` or `..`, a segment that starts with `@`, U+0000). It replaces the empty page with no
 cursor. The check runs before anything is read, and the error text is the listing's own and never contains
 the prefix. The native `query` capability refuses the same way.

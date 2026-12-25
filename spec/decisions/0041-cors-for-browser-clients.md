@@ -19,7 +19,7 @@ That posture breaks the moment a browser client is served from a **different ori
 Two deployment shapes matter:
 
 1. **Local reverse-proxy** — the SPA and the REST:ACT API are reverse-proxied under one origin
-   (`/` → static client, `/v1` → host). Same-origin; no CORS needed. Simple to run locally.
+   (`/` → static client, `/act` → host). Same-origin; no CORS needed. Simple to run locally.
 2. **Direct cross-origin** — the SPA is hosted on its own origin (a static-site host, a different
    port) and talks to the REST:ACT host directly. The browser's same-origin policy then **blocks the
    verb calls** unless the host returns CORS headers (and answers the preflight `OPTIONS`).

@@ -225,18 +225,6 @@ Each item settles a point D1 to D12 and R1 to R6 left open or read two ways.
 - **A missed site.** A write function added later without the helper is unscoped. The per-function conformance
   cells are the guard.
 
-## Implementation plan
-
-Each step starts with failing tests.
-
-1. Conformance cells: the six rows above with a scope set; one cell per write function in D3; the `400` cells of
-   D1 and D2; the same-owner switch and the refused switch of D4; the connector cells of D4a; both executor backends and the atomic level.
-2. Parse and carry: the header, the frame value, the worker wire format, the response header.
-3. Enforce: the helper, and its call sites.
-4. Discovery, the registry row, the x-restact schema.
-5. `/mcp`, the `restact` option, the bridge.
-6. restact-js.
-
 ## References
 
 `host/src/wasm_exec.rs` (`HostState`'s `principal`, `invoker`, `actor`; `set_at_value`; `publish`; the switch in

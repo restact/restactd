@@ -39,7 +39,7 @@ The reference host serves a generated OpenAPI 3.1 document at `/openapi.json`. L
 credential, and it is computed for the caller: it lists only the verbs the caller's discovery lists
 ([ADR-0139](0139-policy-filtered-verb-listing.md)). It is
 `{ openapi: "3.1.0", info: { title, version, x-restact: <serviceConfig> },
-paths: { … } }` with one `/v1/<route>` entry per listed verb — the SAME descriptor iteration
+paths: { … } }` with one `/act/<route>` entry per listed verb — the SAME descriptor iteration
 discovery uses — mapping a `function` to `get` and an `action` to `post`. Each operation carries an
 `operationId`, a summary, `x-restact-verb` = the redacted per-verb descriptor, and request/response body
 schemas. A verb that declares `input_schema`/`output_schema`

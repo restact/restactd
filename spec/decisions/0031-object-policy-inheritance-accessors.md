@@ -16,7 +16,7 @@ See also [ADR-0200](0200-nested-anchor-policy-managed-by-anchor-above.md): a gov
 CRUD on the bare-object data plane ([ADR-0023](0023-object-data-capability.md)) had three gaps that
 kept REST access and verb-mediated access on different rails:
 
-1. **No object-level read gate.** `PUT`/`DELETE /v1/<obj>` enforced ownership (`$owner`,
+1. **No object-level read gate.** `PUT`/`DELETE /act/<obj>` enforced ownership (`$owner`,
    first-writer-owns) plus per-property write ACLs, but `GET` had no object-level gate: every
    public-read property was world-readable and there was no way to make an *object* private.
 2. **No value inheritance.** `registry.resolve_property` inherits a property's *declaration*
@@ -54,7 +54,7 @@ that does not parse at all is deny-all, even with inheritance off (ADR-0062, res
 `ObjectPolicy::default()` is `read=[public]`, `write=[owner]`, `delete=[owner]`, with `owner`
 resolving against `$owner`, so the gate is transparent until an owner sets a restrictive `$policy`.
 
-- **read** gates `GET` (and the `GET /v1` listing, which is built on the same read); a denial reads as
+- **read** gates `GET` (and the `GET /act` listing, which is built on the same read); a denial reads as
   `404` (absent-indistinguishable — no existence oracle).
 - **write** governs *undeclared* properties. A **declared** property needs the
   object's own write grant **and** its ACL: the declared ACL can only **narrow**, never widen or
@@ -66,7 +66,7 @@ The read gate is a **hard outer gate** (object must allow *and* the per-property
 making an object private hides every property. Reads default-expose (so you need a gate to hide),
 writes default-restrict.
 
-**Reading it back — feature `object-policy-read`.** `GET /v1/<obj>?meta=policy` returns the
+**Reading it back — feature `object-policy-read`.** `GET /act/<obj>?meta=policy` returns the
 **effective** policy as `{ owner, read, write, delete }` wire tokens (defaults filled for any
 dimension `$policy` left unset); `&raw=1` returns the stored policy instead (ADR-0034). The read answers
 only the principal that may set `$policy`: the owner, or under inheritance the nearest marked anchor's
@@ -102,11 +102,11 @@ host's estimate). Past that the read answers `507` `memory-limit`
 ([ADR-0112](0112-property-acl-only-narrows.md), restactd#2360).
 
 **Existence is "has its own stored data"; inheritance only *enriches* an existing object.** An object
-exists on the data plane iff it has its own stored attributes (the same notion as `GET /v1`).
+exists on the data plane iff it has its own stored attributes (the same notion as `GET /act`).
 Inheritance fills unset declared properties on objects that already exist; it must **never** make a
 never-created path readable because some ancestor declares an `inherit` property with a `default`.
 `ExecCtx::read_object` enforces this with an early `attrs.is_empty() → None` guard *before* the
-inheritance merge, so `GET /v1/<phantom>` is `404` (and an SSE subscribe on it too). The same gate
+inheritance merge, so `GET /act/<phantom>` is `404` (and an SSE subscribe on it too). The same gate
 applies to the `object` capability for FOREIGN paths: `get-at` resolves an inherited value only when
 the target has its own stored data, and `shape`/`shape-at` derive from `read_object`. The bound `this`
 follows the same rule on every tier (Wasm, JS, Python, accessor dispatch, native): a verb's `object.get`
@@ -176,7 +176,7 @@ root and capture every bare data-plane request, running as the caller.
   reaches this gate as its canonical form (`{id}/:get` is `{id}:get`, `403` to a non-operator). A leading `:verb`
   or one after an empty segment is never joined, so `/:get`, `//:get` and `a//:x` stay refused.
 - **Operator clean-up.** The operator may `DELETE :code` of any root-scope verb on an auth-on host
-  (find one with `GET /v1/:onCreate/meta` or discovery). The core draft's "Verbs at Root Scope" section permits
+  (find one with `GET /act/:onCreate/meta` or discovery). The core draft's "Verbs at Root Scope" section permits
   this (a MAY, restact#197): a server may let an operator subject remove a verb at root scope without that verb's
   `write` authority, because removal introduces no code.
 - **Root `:props`.** `PUT :verb/props` at root scope is operator-only (`403` otherwise): a declared

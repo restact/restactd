@@ -41,7 +41,7 @@ host a multi-host bridge serves, on both transports. It is read once, not per ca
 
 One table in the bridge assigns every built-in tool to a class, and a test fails when a tool has none, so a new one must
 be classified. A discovered verb's tool is Send. The resource handlers use the same classes: a resource read of an
-object or invocation path is Send; a `:verb/<property>` read and `resources/list` (`GET /v1`) are Plain. The client
+object or invocation path is Send; a `:verb/<property>` read and `resources/list` (`GET /act`) are Plain. The client
 core refuses any request that is neither scoped nor marked a plain read.
 
 A resource uri is model-chosen text. One whose path holds a dot segment, a backslash or a control character is refused
@@ -65,7 +65,7 @@ onto an invocation route unscoped.
 
 Exempt by design, because they are reads the bridge makes for itself or handle a credential and write no object: its
 discovery reads, its `OPTIONS` route probe, its OpenAPI fetches, and the grant-token exchange
-(`POST /v1/tokens/exchange`, which the host takes no scope on).
+(`POST /act/tokens/exchange`, which the host takes no scope on).
 
 ### D3. A host without the feature is refused
 

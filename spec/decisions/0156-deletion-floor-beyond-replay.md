@@ -253,18 +253,6 @@ then `make plugins-sync` and the lock re-blessed. **Subscriptions** (the verb ch
 4. Delivery-time read gates evaluate the current object, so a reader revoked and then re-granted can still
    see the earlier incarnation (restact/restact#78).
 
-## Testing
-
-Cargo tests come first in every step. The ordering probe for D2 deletes the object while a write event is
-in flight and asserts onChange is recorded before onDelete, at each publish site, and that a failed deploy
-publishes no onCreate. D3/D4 run over a store that fails `put_attrs` on `@events/log`. D5/D6 cover a resume
-across an evicted deletion, a binary re-create, a PostgreSQL snapshot head, a straggler below the floor and
-the D7 skip. D8 tests the republish helper without a worker. Black-box cells in `scripts/lifecycle-test.sh`
-(both backends; the kill-switch restart sequence and a small `RESTACT_EVENT_RING_MAX_BYTES`), in
-`scripts/postgres-test.sh` (the disabled-events node, a small `RESTACT_PG_EVENT_LOG_CAP`) and in the process
-leg (a verb that publishes, then waits on a control object while the script deletes and re-creates its
-object). The PostgreSQL unit tests run against a live database.
-
 ## References
 
 restactd#1020, #983, #1099; restact/restact#78; ADR-0039, ADR-0045, ADR-0050, ADR-0052, ADR-0096,

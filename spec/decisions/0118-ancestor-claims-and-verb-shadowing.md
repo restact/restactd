@@ -27,8 +27,8 @@ moves to its own proposed ADR.
 
 **The hijack (#292).** Under `strict`, the binding gate (`management::object_binding_gate_decide`)
 tests the owner of a route's deepest concrete ancestor only when that ancestor exists. Measured:
-alice `PUT /v1/ws/1` (204); bob `PUT /v1/ws` (204), so bob owns the ancestor; bob deploys `ws:get`
-with `exec=public` (201); alice's `GET /v1/ws/1` returns bob's output. Accessor dispatch
+alice `PUT /act/ws/1` (204); bob `PUT /act/ws` (204), so bob owns the ancestor; bob deploys `ws:get`
+with `exec=public` (201); alice's `GET /act/ws/1` returns bob's output. Accessor dispatch
 (`server/dispatch.rs`, `accessor_for_method`; ADR-0031/0037) walks the ancestry and invokes the
 resolved verb as the caller, so alice's own PUT/PATCH/DELETE on `ws/1` runs bob's code with alice's
 authority.
@@ -163,16 +163,14 @@ The defender is the owner of an existing object, plus every visitor who acts on 
   - **Sites.** It applies at every creating site: the six `check_creation_gate` sites listed in
     ADR-0085 D3 (`write_object_props_pre`, `object_put_blob`, the buffered bound `object.set`
     commit, `persist_atomic`, `buffer_foreign_set`, `secret_mount_put`).
-  - **What counts as creating.** A creating write is one where the object had no stored state
-    before this write. Each creating site computes that value once, under the object lock, as
-    `fresh.is_empty()`. That is the local it already uses to stamp `$owner` and provenance
-    (`data.rs:1279`/`:1375`, `:1462`; `wasm_exec.rs:879`, `:1160`), and the site passes that same
-    local to the creation-admission function as `creates`. The guard never derives creation for
-    itself, whether from `$owner` absence or any other test. `secret_mount_put` is the one site
-    whose own local is "`$owner` absent" (`data.rs:585`). It passes `fresh.is_empty()`, and its
-    `$owner` stamping of a legacy ownerless slot (`:669`, against ADR-0111 D1) stays the
-    separately filed issue. Test: A-engineer-3's cell, an update to an existing ownerless object
-    that has a foreign descendant succeeds, at each of the five sites.
+  - **What counts as creating.** A creating write is one where the object had no stored state before this
+    write. Each creating site computes that value once, under the object lock, as `fresh.is_empty()`. That is
+    the local it already uses to stamp `$owner` and provenance (`data.rs:1279`/`:1375`, `:1462`;
+    `wasm_exec.rs:879`, `:1160`), and the site passes that same local to the creation-admission function as
+    `creates`. The guard never derives creation for itself, whether from `$owner` absence or any other test.
+    The mount's `seal` passes its own test: sealing a slot that has no owner is a rotation and adds no
+    `$owner` (ADR-0111 D1). Test: A-engineer-3's cell, an update to an existing ownerless object that has a
+    foreign descendant succeeds, at each of the five sites.
   - **One admission function.** Every creating site calls one engine creation-admission function
     with an explicit origin (D1). A later parent-authority rule (H2) plugs into the same function.
   - **Placement.** The function runs after the site's complete write authorization, immediately
@@ -249,18 +247,17 @@ The defender is the owner of an existing object, plus every visitor who acts on 
       with the range in `Index Cond` and the index name `object_attrs_path_pattern`. A primary-key
       walk is also an "Index Scan", so a test that checks only the node type would pass it.
     - Any latency assertion pins `synchronize_seqscans = off`.
-  - **The bound.** The walk visits at most K rows, and registry definitions count toward K. The
-    step-1b-i bench sets K's value on Mem, Fs and PG, starting at 10,000, and this ADR records the
-    result. K becomes an env var only on evidence. At the bound the write is refused exactly as a
-    found claim is: 409, `ancestor-claim` and the one detail text (D4). Nothing the caller can see
-    distinguishes the two outcomes; the operator log names the cause. The write span carries the
-    visited count. CI asserts only deterministic quantities on each backend: the plan shape, and
-    rows visited ≤ K on a seeded prefix of K+1 of the writer's own rows. It asserts no latency.
-    The two `#[ignore]` benches (`probe_bench_ten_thousand_own_rows`, `pg_a_ancestry_bench_*`) time
-    one probe over a prefix of exactly K = 10,000 own rows, so the walk runs to the bound. Measured
-    2026-10-26: Mem 97 ms, Fs 342 ms, PostgreSQL 41 ms. K stays 10,000 and is not an env var.
-    The bound's form is not mixed with a distinct refusal for some bounds (Q7), so the covering
-    index on `((attrs->>'$owner'), object_path text_pattern_ops)` is not needed.
+  - **The bound.** The walk visits at most K rows, and registry definitions count toward K. K is 10,000, set
+    from the benches below on Mem, Fs and PG, and becomes an env var only on evidence. At the bound the write
+    is refused exactly as a found claim is: 409, `ancestor-claim` and the one detail text (D4). Nothing the
+    caller can see distinguishes the two outcomes; the operator log names the cause. The write span carries
+    the visited count. CI asserts only deterministic quantities on each backend: the plan shape, and rows
+    visited ≤ K on a seeded prefix of K+1 of the writer's own rows. It asserts no latency. The two `#[ignore]`
+    benches (`probe_bench_ten_thousand_own_rows`, `pg_a_ancestry_bench_*`) time one probe over a prefix of
+    exactly K = 10,000 own rows, so the walk runs to the bound. Measured 2026-10-26: Mem 97 ms, Fs 342 ms,
+    PostgreSQL 41 ms. K stays 10,000 and is not an env var. The bound's form is not mixed with a distinct
+    refusal for some bounds (Q7), so the covering index on `((attrs->>'$owner'), object_path
+    text_pattern_ops)` is not needed.
   - **Cost.** Creating a leaf, the common case, costs one empty seek. Otherwise the walk visits P's
     own descendants of X in path order until the first foreign row or definition, or until K. A
     principal with K or more own descendants under an absent X needs the operator to create X
@@ -334,7 +331,7 @@ The defender is the owner of an existing object, plus every visitor who acts on 
     501 path, because a client never asks for the guard.
   - **Conformance.** A two-principal check gated on the token and on `RESTACT_TOKEN_ALICE`/`BOB`,
     which the runner already reads for `authz_checks`, plus the exemption's MUST NOT side with
-    `RESTACT_TOKEN_OPERATOR` (D1). After step 0, the process-isolation leg of
+    `RESTACT_TOKEN_OPERATOR` (D1). The process-isolation leg of
     `scripts/conformance-test.sh` sets `RESTACT_POLICY_INHERITANCE=1` and adds
     `ancestor-creation-guard` to `RESTACT_CONFORMANCE_REQUIRE_FEATURES`, so the check cannot
     silently skip. The in-process leg keeps the baseline posture. There is no third conformance
@@ -359,9 +356,8 @@ The defender is the owner of an existing object, plus every visitor who acts on 
   Its companion rule: **definitions never outlive their anchor's ownership.** A definition's
   anchor is `registry::concrete_ancestor(route)`, the function the coupled deploy gate already uses
   (`management.rs:350`).
-  - **Deleting the anchor (amends ADR-0030).** A coupled `DELETE /v1/X` also removes every
-    definition anchored at X, store-listed, under ADR-0030's fail-closed precheck (step 1c,
-    restact#373, implemented). The cascade is the plain rule, not gated on a token.
+  - **Deleting the anchor (amends ADR-0030).** A coupled `DELETE /act/X` also removes every
+    definition anchored at X, store-listed, under ADR-0030's fail-closed precheck (restact#373). The cascade is the plain rule, not gated on a token.
   - **Creating above a definition.** The probe counts foreign definitions (D3).
   - **The exemption.** It does not cover an orphan definition (D1).
   - **Reowning the anchor (amends ADR-0111).** A reown without `subtree` also selects stored
@@ -411,20 +407,13 @@ The defender is the owner of an existing object, plus every visitor who acts on 
   - **Overlaps stay legal.** Refusing an overlapping pattern at deploy was rejected: stored pairs
     still need an order, and under coupled modes a lower anchor's owner would gain a veto over a
     higher one's deploys.
-  - **Sequencing.** Step 1a (restact#370) is D8 itself, so operators meet one precedence change
-    and one audit. Its tests cover both deploy orders × {in-process, isolation, after restart},
-    with the same, left-to-right winner in all six cells.
-  - **Conformance.** Step 1a adds CORE/RES-05: a crossed pair deployed in both orders, and after a
-    redeploy, resolves to the same winner, the left-to-right one.
-  - **Parity cell.** For a crossed same-level pair deployed in both orders, the in-process host, a
-    rebuilt node (`reload_all`), a `RESTACT_ISOLATION=process` worker, discovery's `kind` and the
-    facet's `resolve_kind` all name the same verb. It lands with step 1a. The "after restart"
-    cells also run on PostgreSQL, which orders `deployments` under the database collation, and a
-    hook is part of the cell, because data-plane hooks resolve in the parent.
-  - **Corrections in the same change.** ADR-0029's "No genuine ties" paragraph, the
-    `registry.rs:585-592` and `:597-600` comments, and restact-specs `concepts.md:91`. Natives
-    registered through `HostBuilder` are included in the audit. restact-mcp's `kind_for_route` adopts
-    the D8 order.
+  - **Conformance.** CORE/RES-05 deploys crossed pairs in both orders and requires the same,
+    left-to-right winner, also after a redeploy of either side.
+  - **Parity.** For a crossed same-level pair deployed in both orders, the in-process host, a rebuilt
+    node (`reload_all`), a `RESTACT_ISOLATION=process` worker, discovery's `kind` and the facet's
+    `resolve_kind` all name the same verb, on PostgreSQL too, which orders `deployments` under the
+    database collation, and for a hook, because data-plane hooks resolve in the parent.
+  - **Audit.** Natives registered through `HostBuilder` are included (D11).
 
 - **D9 — The shadowing rule (answers #213).** An object's owner may shadow an inherited
   definition on their own object without the ancestor definition's authority. This does not cover a
@@ -611,7 +600,7 @@ would then promise a refusal the host never makes.
 
 **Q5. Migration.** Refusing at boot when a claimed ancestor exists, or re-owning it automatically,
 would be retroactive and destructive. An operator admin route
-(`GET /v1/admin/ancestry-audit`, operator-only, delegated tokens refused) would avoid a restart,
+(`GET /act/admin/ancestry-audit`, operator-only, delegated tokens refused) would avoid a restart,
 at the cost of a new HTTP surface, a new auth path, OpenAPI entries and tests. A background audit
 after the listener binds would add a second run mode, a full-store scan on a serving node and
 duplicate runs across PostgreSQL replicas, and its test would have to scrape logs on a live host.
@@ -701,11 +690,12 @@ Details pass through) and the `plugins/` skills all see the same 409 and detail.
   children and to prefer server-unique ids for children.
 - H6's sentence goes in `plugins/restact-client/skills/restact-auth-tokens/SKILL.md` and
   `plugins/README.md`.
-- restact-mcp: the `host_features` flag (D5), `kind_for_route` in D8 order, the operator signal kept
-  out of its forwarded header set (D1), and an error hint for `ancestor-claim` if the bridge maps
-  codes to hints. One assertion in `cli/scripts/mcp/m7-data-blobs.sh`: `put_object` above a foreign
-  object returns a tool result with `isError: true`, never a JSON-RPC error, and both its first
-  text line and `structuredContent.detail` contain "not retryable".
+- restact-mcp: the `host_features` flag (D5), route kinds resolved in D8 order
+  (`restact::route::resolve_route_kind`), the operator signal kept out of its forwarded header set (D1), and
+  an error hint for `ancestor-claim` if the bridge maps codes to hints. One assertion in
+  `cli/scripts/mcp/m7-data-blobs.sh`: `put_object` above a foreign object returns a tool result with `isError:
+  true`, never a JSON-RPC error, and both its first text line and `structuredContent.detail` contain "not
+  retryable".
 
 ## Residual risk
 
@@ -721,16 +711,15 @@ Details pass through) and the `plugins/` skills all see the same 409 and detail.
   action and a follow-up ADR. Until then, use ADR-0062 anchors with `governed-creation`, ids that
   cannot be predicted, and container objects created before their children.
 
-  The parent-authority issue on restact/restactd is filed before this ADR is accepted (#389), with one type label, an `area:*` label and the Program field. It records
-  the triggers (embedder flows that hit it; the first deployment that needs a non-owner to create
-  beneath another principal's object without the operator; the first reported squat); the `create`
-  policy action and its two consent sources, a `create` grant on the existing ancestor from its
-  owner and a `create` grant on the absent X from the owner of the objects below, which is the only
-  delegation the invariant permits (a governed-creation `write` grant counts as neither); the cases
-  to evaluate (workspace-name squatting, an owner-and-agent tree); the creation-admission
-  function (D2) as the point where it plugs in; and, as design inputs, the nearest-ancestor
-  admission (Q1(f)) with Security's conditions, DX's designated-owner creation and a link to a
-  future parent-required hierarchy-mode ADR. Orphan definitions stay in this ADR.
+  The parent-authority issue (#389) records the triggers (embedder flows that hit it; the first deployment
+  that needs a non-owner to create beneath another principal's object without the operator; the first reported
+  squat); the `create` policy action and its two consent sources, a `create` grant on the existing ancestor
+  from its owner and a `create` grant on the absent X from the owner of the objects below, which is the only
+  delegation the invariant permits (a governed-creation `write` grant counts as neither); the cases to
+  evaluate (workspace-name squatting, an owner-and-agent tree); the creation-admission function (D2) as the
+  point where it plugs in; and, as design inputs, the nearest-ancestor admission (Q1(f)) with Security's
+  conditions, DX's designated-owner creation and a link to a future parent-required hierarchy-mode ADR. Orphan
+  definitions stay in this ADR.
 - **H3, denial by planting.** A foreign object planted under a predictable path blocks creation of
   its ancestor. Planting needs no authentication: action invocation stays open to anonymous callers
   under M3, and a run-as-caller verb's creating write stamps the anonymous owner, so any public
@@ -770,7 +759,7 @@ Details pass through) and the `plugins/` skills all see the same 409 and detail.
   inheritance off the window stays, and gives a creator nothing beyond H2, because creating X earlier, which D1 always
   allows, reaches the same state. D1's invariant names H7b, with H8, as its exceptions.
 - **H8, the Fs crash window.** On Fs an object's state file is written before its index entry, so a crash or a killed
-  isolation worker between the two leaves a committed object unindexed; the probe and `GET /v1` miss it until that
+  isolation worker between the two leaves a committed object unindexed; the probe and `GET /act` miss it until that
   path's next write. The lock-free fast path of a repeat write has a similar window: a DELETE between its `stored_owner`
   read and its state write. A damaged `objects.log` is not part of H8: it is an error. Tracked as restact#731.
 
@@ -810,43 +799,6 @@ This ADR has no authority over an embedder. To adopt a host with the guard, an e
 - restact-mcp: an optional hint only.
 - This repo: `scripts/object-binding-test.sh` encodes a write under an absent anchor as the
   canonical refusal cell.
-
-## Implementation plan (dispatchable briefs; each starts with a failing-tests step)
-
-Each step is its own brief: test-engineer writes the failing tests first, an implementer makes them
-pass, and code-reviewer reviews the diff. Each step runs both executor backends, and every step
-that touches storage runs Mem, Fs and PostgreSQL.
-
-0. **Measure** (test-engineer, host-engineer). A log-only guard prototype run over the guard-active
-   suites, the coupled/inheritance `http_tests`, an embedder's agent end-to-end leg and
-   `scripts/smoke-m15-agents.sh` finds which fixtures create ancestors after their children and
-   decides the conformance leg (D5).
-1. **Step 1a, D8** (registry; restact#370). Tests: both deploy orders on both backends, after a
-   restart and on PG, with the left-to-right winner; CORE/RES-05; a hook parity cell.
-2. **Step 1b-i, the probe** (`store.rs`, `pg/`). `probe_foreign_descendant` with the Mem and Fs
-   overrides and the PG override, and the bench that sets K. No behaviour change.
-3. **Step 1b-ii, the guard** (`wasm_exec/data.rs`, `wasm_exec.rs`, `management.rs`, `server/dispatch.rs`,
-   `discovery.rs`, `openapi_doc.rs`, `http_util.rs`, `process_exec.rs`). The switch, the admission
-   function, the guard at every site, the call-time pre-check and the 409, the token and its
-   conformance check, the exemption and its request signal (after restact#285), the auto-create
-   rollback (closes restact#371), the definition walk, the orphan rule, the boot posture line and
-   the operator-log lines. Tests: unit tests per creating site; `object-binding-test.sh` on both
-   backends (accessors, hooks, declarations on a claimed ancestor, ownerless descendants, `%`/`_`
-   names, D1 to D4 cells); `cas-test.sh` anchor-squat cells; a
-   discovery token test; the conformance check; and `m7-data-blobs.sh`'s assertion.
-4. **Step 1c, the anchored definitions** (D6): the coupled-`DELETE` cascade
-   (store-listed definitions anchored at X) and the plain reown's selection of deployments anchored
-   at its path. Tests: the F2 sequence. Closes restact#373.
-5. **Step 1d, the audit** (D11): the `restactd audit ancestry` command (ADR-0124), exit codes, the
-   three items, the serving boot line. Tests: exit 3 on a seeded claim, exit 0 on a clean store.
-6. **Docs and the standard** (docs-keeper). The configuration, runbook, `host/CLAUDE.md` text and
-   the Channel reach edits. The restact-specs PR and the schema enum carry the approved text, with
-   or after step 1b-ii.
-
-Phase 2 (sealing) belongs to D10's own ADR.
-
-**Follow-up issues:** the embedder-side issue (filed downstream before the phase-1 PR merges), the parent-authority issue (#389, before acceptance; H2), the client definition pin (#390;
-S5, H5). `secret_mount_put` stamps no `$owner` on an ownerless slot (#275). The `object-binding` advertisement is #388.
 
 ## Definitions come from the store (restact#549, restact#592)
 

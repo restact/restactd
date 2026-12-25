@@ -94,7 +94,7 @@ page (a cursor carrying one is never sealed by this host, so on the listing and 
 keyed lookup (grant, token-exchange `subject_token`, blob, deployment, attrs, registration) answers
 not found, so the exchange is `401 invalid_grant` as on Mem and Fs.
 
-Exceptions: `GET /v1?prefix=` and URL paths are refused `400` on every store (`?prefix=` by object_list's own check, paths by D3), before any
+Exceptions: `GET /act?prefix=` and URL paths are refused `400` on every store (`?prefix=` by object_list's own check, paths by D3), before any
 store is reached. A verb-tier prefix (`obj.query`, native `query`) holding U+0000 is refused the same way:
 the invocation fails with `invalid-input` before the store ([ADR-0071](0071-verb-object-query.md)).
 

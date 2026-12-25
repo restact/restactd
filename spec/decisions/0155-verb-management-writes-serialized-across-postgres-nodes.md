@@ -60,7 +60,7 @@ there. ADR-0060's D1 to D3 are unchanged.
   and `reload_all` keep the local entry for a row they cannot load and log a skip warning (ADR-0050).
   Only a management write refuses on it, so it is never judged on a stale loadable entry whose stored
   row is unloadable. Reads and invocation stay eventually consistent.
-- **D5 — Coverage.** `POST /v1/modules` (plain and create-only), `PUT …/code|policy|props`,
+- **D5 — Coverage.** `POST /act/modules` (plain and create-only), `PUT …/code|policy|props`,
   `DELETE …/code`, `POST …/rollback`, and each verb moved by reown. Reown takes the coupled anchor lock
   (`lock_anchors`) around each verb, as a deploy does, both online (`/admin/reown`) and offline
   (`restactd reown`).

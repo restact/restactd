@@ -31,7 +31,7 @@ verdicts on the host's budget, not on the source.
    max alone never refuses boot. It is never uploader-set: scaling it from the verb's own `wall_ms`
    would let the uploader size the bound on unmetered work.
 3. **Validation holds a permit** from `RESTACT_MAX_WASM_INFLIGHT` like an invocation, on `POST
-   /v1/modules`, `PUT :verb/code`, `PUT :verb/policy` (a source verb is re-validated) and rollback,
+   /act/modules`, `PUT :verb/code`, `PUT :verb/policy` (a source verb is re-validated) and rollback,
    and runs off the async reactor. The permit is taken before the per-verb lock (a bounded wait for
    the management writes, then 503 + Retry-After). Validation also takes a per-principal slot, refused at
    once with 429 before the permit wait (ADR-0144).
