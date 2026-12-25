@@ -65,6 +65,7 @@ pub(crate) struct FaultStore {
     /// Every `probe_foreign_descendant` call.
     probes: AtomicUsize,
     probe_delay: Mutex<Option<std::time::Duration>>,
+    park_probe: Mutex<Option<Arc<Park>>>,
     timeout_query: std::sync::atomic::AtomicBool,
     empty_query: std::sync::atomic::AtomicBool,
     fail_create_registration: std::sync::atomic::AtomicBool,
@@ -143,6 +144,7 @@ impl FaultStore {
             count_reads: AtomicUsize::new(0),
             probes: AtomicUsize::new(0),
             probe_delay: Mutex::new(None),
+            park_probe: Mutex::new(None),
             timeout_query: std::sync::atomic::AtomicBool::new(false),
             empty_query: std::sync::atomic::AtomicBool::new(false),
             fail_create_registration: std::sync::atomic::AtomicBool::new(false),
@@ -329,6 +331,13 @@ impl FaultStore {
     /// Arm: every `probe_foreign_descendant` waits `by` before it reads.
     pub(crate) fn delay_probe(&self, by: std::time::Duration) {
         *self.probe_delay.lock().unwrap() = Some(by);
+    }
+    /// Arm: the NEXT `probe_foreign_descendant` parks before it reads, until the returned handle is released
+    /// (30 s backstop).
+    pub(crate) fn park_next_probe(&self) -> Arc<Park> {
+        let p = Arc::new(Park { state: Mutex::new((false, false)), cv: std::sync::Condvar::new() });
+        *self.park_probe.lock().unwrap() = Some(p.clone());
+        p
     }
     /// Arm: `put_deployment` now returns `Err`.
     pub(crate) fn fail_put_deployment(&self) {
@@ -799,6 +808,13 @@ impl Store for FaultStore {
         bound: usize,
     ) -> std::io::Result<crate::store::Probe> {
         self.probes.fetch_add(1, Ordering::SeqCst);
+        let parked = self.park_probe.lock().unwrap().take();
+        if let Some(k) = parked {
+            let mut g = k.state.lock().unwrap();
+            g.0 = true;
+            k.cv.notify_all();
+            let _ = k.cv.wait_timeout_while(g, std::time::Duration::from_secs(30), |s| !s.1).unwrap();
+        }
         let delay = *self.probe_delay.lock().unwrap();
         if let Some(by) = delay {
             std::thread::sleep(by);

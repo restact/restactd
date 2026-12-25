@@ -1,5 +1,5 @@
-//! The rules a write that creates an object is judged by, in one order. The write sites take their admission rules
-//! from here, and the answer for an object the caller may not read walks every rule over an empty path.
+//! The rules a write that creates an object is judged by, in one order. A write site asks them over a path with
+//! nothing stored, and the answer for an object the caller may not read walks every rule over an empty path.
 
 use super::data::{check_object_write, FreePre, InflightOf, WriteFlags, NO_SUBJECT_REFUSAL};
 use super::*;
@@ -25,8 +25,9 @@ pub(super) enum CreationRule {
     Subject,
 }
 
-/// May this caller create here at all? Only the hidden answer walks this list: every write site decides the same
-/// rules itself, so a rule added here belongs at each of them.
+/// May this caller create here at all? A write of a path with nothing stored asks this list, and so does the answer
+/// for an object its caller may not read. The bound `set` and the commit rechecks decide the same rules themselves,
+/// so a rule added here belongs there too.
 pub(super) const AUTHORITY: &[CreationRule] = &[
     CreationRule::Depth,
     CreationRule::Gate,
@@ -67,6 +68,9 @@ pub(super) struct BlobCharge<'a> {
     pub(super) inflight: InflightOf<'a>,
 }
 
+/// What a creation's locks are decided from: the governing anchor, and the missing parents (ADR-0209).
+pub(super) type Governors = (Option<String>, Vec<String>);
+
 /// Asks the governor hold: `Ok(false)` stores nothing and runs the write body again (ADR-0209).
 pub(super) type HoldFn<'h> = dyn FnMut() -> std::result::Result<bool, InvokeError> + 'h;
 
@@ -76,14 +80,19 @@ pub(super) struct Creation<'a, 'h> {
     pub(super) principal: &'a Principal,
     pub(super) origin: CreateOrigin,
     pub(super) site: &'a str,
-    /// The members the write carries, as `AUTHORITY` judges them.
-    pub(super) incoming: &'a crate::store::Attrs,
+    /// The members the write carries, as `AUTHORITY` judges them; `None` for a binary write, which carries none
+    /// (its hidden answer passes an empty map, judged the same).
+    pub(super) incoming: Option<&'a crate::store::Attrs>,
     /// The names in `incoming` that the write removes.
     pub(super) removals: &'a BTreeSet<String>,
     /// The request's precondition.
     pub(super) pre: FreePre<'a>,
     /// A write the invocation holds until commit.
     pub(super) held: bool,
+    /// A host-managed row, which the depth limit does not bind; never set for a hidden answer.
+    pub(super) host_row: bool,
+    /// Set by `Gate`, for the site's governor hold.
+    pub(super) governors: Governors,
     /// False for a write of a stored object, which takes no place in the owner's count and claims no path.
     pub(super) creates: bool,
     /// The answer for an object the caller may not read: nothing is admitted, so no exemption is logged.
@@ -109,10 +118,12 @@ impl<'a> Creation<'a, '_> {
             principal,
             origin,
             site,
-            incoming: NO_ATTRS,
+            incoming: None,
             removals: NO_REMOVALS,
             pre: None,
             held: false,
+            host_row: false,
+            governors: (None, Vec::new()),
             creates: false,
             hidden: false,
             sized: None,
@@ -144,28 +155,39 @@ impl ExecCtx {
         let mut policy_write_authorized = false;
         for rule in rules {
             match rule {
-                CreationRule::Depth => refuse_new_object_depth(c.path)?,
+                CreationRule::Depth => {
+                    if !c.host_row {
+                        refuse_new_object_depth(c.path)?;
+                    }
+                }
+                // ADR-0062 rule 5 and ADR-0085: decided before first-writer-owns assigns `$owner`.
                 CreationRule::Gate => {
-                    let has_policy = c.incoming.contains_key("$policy");
-                    self.check_creation_gate(c.path, NO_ATTRS, c.principal, has_policy)?;
+                    let has_policy = c.incoming.is_some_and(|m| m.contains_key("$policy"));
+                    c.governors = self.creation_gate_anchor(c.path, NO_ATTRS, c.principal, has_policy)?;
                 }
                 CreationRule::Resolved => {
-                    effective.insert(self.effective_object_policy(c.path, NO_ATTRS)).require_resolved()?;
+                    if c.incoming.is_some() {
+                        effective.insert(self.effective_object_policy(c.path, NO_ATTRS)).require_resolved()?;
+                    }
                 }
                 CreationRule::PolicyAuthority => {
-                    if c.incoming.contains_key("$policy") {
+                    if c.incoming.is_some_and(|m| m.contains_key("$policy")) {
                         policy_write_authorized = self.authorize_policy_write(c.path, NO_ATTRS, c.principal)?;
                     }
                 }
-                CreationRule::WriteCheck => check_object_write(
-                    &self.registry,
-                    c.path,
-                    c.principal,
-                    NO_ATTRS,
-                    c.incoming,
-                    effective.get_or_insert_with(|| self.effective_object_policy(c.path, NO_ATTRS)),
-                    WriteFlags { policy_write_authorized, pending_create: false },
-                )?,
+                CreationRule::WriteCheck => {
+                    if let Some(incoming) = c.incoming {
+                        check_object_write(
+                            &self.registry,
+                            c.path,
+                            c.principal,
+                            NO_ATTRS,
+                            incoming,
+                            effective.get_or_insert_with(|| self.effective_object_policy(c.path, NO_ATTRS)),
+                            WriteFlags { policy_write_authorized, pending_create: false },
+                        )?;
+                    }
+                }
                 CreationRule::HeldMount => {
                     if c.held && self.is_secret_mount_path(c.path) {
                         return Err(InvokeError::Forbidden(format!(
@@ -179,19 +201,23 @@ impl ExecCtx {
                         check(NO_ATTRS)?;
                     }
                 }
+                // ADR-0094 item 6: born governed under the connector prefix, which a binary write never is. After
+                // the authority rules, so a caller refused those learns nothing about the prefix.
                 CreationRule::Connector => {
                     if let Some(e) = crate::egress::connector_birth_refusal(
                         self.egress_connector_prefix.as_deref(),
                         c.path,
                         true,
-                        c.incoming.str_of("$policy"),
+                        c.incoming.and_then(|m| m.str_of("$policy")),
                     ) {
                         return Err(InvokeError::Refused { code: e.code.to_string(), detail: e.detail });
                     }
                 }
+                // ADR-0087 R1: a secret reference is born owner-only.
                 CreationRule::MountBirth => {
                     if self.is_secret_mount_path(c.path) {
-                        if let Some(detail) = crate::secrets::birth_policy_refusal(c.incoming.str_of("$policy")) {
+                        let own_policy = c.incoming.and_then(|m| m.str_of("$policy"));
+                        if let Some(detail) = crate::secrets::birth_policy_refusal(own_policy) {
                             return Err(InvokeError::BadRequest(detail));
                         }
                     }
@@ -260,7 +286,9 @@ impl ExecCtx {
     pub(super) fn hidden_answer(&self, c: Creation<'_, '_>, own: &crate::store::Attrs) -> InvokeError {
         // The size of what this write alone would create, never of what is stored.
         let mut created = own.clone();
-        created.extend(c.incoming.clone());
+        if let Some(incoming) = c.incoming {
+            created.extend(incoming.clone());
+        }
         // A mount birth stamps `$policy` whether or not the write removes it.
         created.retain(|k, _| k == "$policy" || !c.removals.contains(k));
         let sized = SizedRow { base: &created, extra: None, stamps_owner: true };
