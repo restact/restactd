@@ -713,9 +713,9 @@ fn page_token_ie(e: crate::PageTokenError) -> InvocationError {
     match e {
         crate::PageTokenError::Refused | crate::PageTokenError::PrefixRefused(_) => ie("invalid-input", e.to_string()),
         // Native queries carry no deadline, so this is unreachable; treated as unavailable.
-        crate::PageTokenError::StoreUnavailable | crate::PageTokenError::DeadlinePassed => {
-            ie("unavailable", e.to_string())
-        }
+        crate::PageTokenError::StoreUnavailable
+        | crate::PageTokenError::DeadlinePassed
+        | crate::PageTokenError::Unready(_) => ie("unavailable", e.to_string()),
         crate::PageTokenError::ScanBound => ie("unsupported-feature", e.to_string()),
         crate::PageTokenError::SealFailed => ie("internal", e.to_string()),
     }

@@ -254,6 +254,12 @@ parameter changes no answer decided before this refusal: a caller refused for la
 precondition, gets the same answer with it. Check that discovery advertises the token before sending it: a server
 without the feature may not refuse a parameter it does not know, and would then delete the verbs.
 
+The parameter belongs to the object. On a [verb property](#verb-properties), such as
+`DELETE /act/<obj>:<verb>/code?_cascade=refuse`, it is `400` `invalid-input` naming `_cascade`, with any value and
+any method but `OPTIONS`, and nothing changes: ignored there, it would remove a verb for a client that asked for the
+opposite. The `401` or `403` that the credential alone decides, and the `403` for a write to a server-provided verb,
+come first.
+
 Boundaries:
 
 - **The first writer owns the object.** The default policy lets anyone read it and only the owner
@@ -291,7 +297,7 @@ Boundaries:
     gives (a `503` when the store or the governing policy cannot be read). A client ignores members it does not know.
     `write`, `delete` and `manage` are also `false` for an anonymous caller once authentication is configured, for a
     read-only delegated grant, and for a request whose `Restact-Write-Scope` does not hold the object's path (the
-    response carries the field back as on any `/act` request). A path-scoped sub-token is refused `403`, as for every
+    response carries the field back as on any `/act` request). `write` and `manage` are `false` below a secrets-mount slot. A path-scoped sub-token is refused `403`, as for every
     `?meta=` facet. The answer is advisory: it covers the object-level policy only, so a request can still be refused
     by a declared property's `acl` or `final`, a precondition, a quota, the `strict`-mode delete cascade, the
     ancestor-creation guard, a secrets-mount or connector-prefix rule, or an accessor verb serving that method, and it
@@ -440,6 +446,10 @@ curl localhost:8080/act/users/alice/avatar            # -> the PNG bytes (image/
 A host with a secrets mount (`RESTACT_SECRETS_MOUNT`, feature `secrets-management`) keeps one value per reference in a
 separate backend. That value is written only by `seal`, a verb the server provides at the mount's own depth. No
 request reads it back.
+
+Nothing can be written below a slot: a write to a path such as `ws/1/secrets/key/deep` is refused `invalid-input`. The
+data plane answers `400`; a verb that does not handle the error answers `422`. What is there can be read and deleted,
+and a slot's own other members are written with `PUT`.
 
 **Take the route from discovery before you send a secret.** `seal` is the server's only at the mount's own depth. At any
 other path it is an ordinary verb name that anyone allowed to deploy there may own, so a mistyped path can hand the
@@ -1640,9 +1650,14 @@ the shared store, while the other nodes keep serving and writing. A management w
 resync heals the registry. The reset waits for running invocations, not for management writes. Treat it
 as a stopped-cluster operation: stop the other nodes, make sure no management write is in flight, reset on one, then restart them.
 
+From the moment a reset clears the host until the store is wiped, every request except the probes, discovery,
+`/openapi.json` and this route answers `503` `unavailable` with `Retry-After: 1` and the detail "the host is being
+reset; retry". So does a listing, a `?meta` read or an event subscription that is still running then.
+
 When the wipe fails, the host rebuilds its registry from what the store still holds, so property declarations keep
-applying. If it cannot list the store either, it answers every request except the probes, discovery, `/openapi.json`
-and this route with `503` `unavailable` and `Retry-After: 1` until a reset wipes or a reconcile reads the store.
+applying. If it cannot list the store either, or the clear or the wipe stops unexpectedly, it answers every request
+except the probes, discovery, `/openapi.json` and this route with `503` `unavailable` and `Retry-After: 1` until a reset
+wipes or a reconcile reads the store.
 
 ### Operator ownership recovery (`POST /admin/reown`)
 

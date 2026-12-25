@@ -428,7 +428,9 @@ A call, a schedule or subscription create, or a `:verb` request answers `503` `u
 {"detail":"the list of deployed verbs could not be read; retry","restact_code":"unavailable",…}
 ```
 
-`POST /admin/reset` failed to wipe the store, and the host then could not list what the wipe left. It cannot say which property declarations still apply, so it refuses every request that reads or writes object data or a deployment, `/mcp` and event subscriptions included, with this `503` and `Retry-After: 1`. `/healthz`, `/readyz`, discovery, `/openapi.json` and `POST /admin/reset` stay open. Run the reset again once the store is healthy: a reset that wipes lifts the refusal at once. On PostgreSQL the next reconcile tick lifts it too, if the list reads. On the filesystem store a restart does.
+`POST /admin/reset` failed to wipe the store, and the host then could not list what the wipe left. It cannot say which property declarations still apply, so it refuses every request that reads or writes object data or a deployment, `/mcp` and event subscriptions included, with this `503` and `Retry-After: 1`. `/healthz`, `/readyz`, discovery, `/openapi.json` and `POST /admin/reset` stay open. Run the reset again once the store is healthy: a reset that wipes lifts the refusal at once. On PostgreSQL the next reconcile tick lifts it too, if the list reads. On the filesystem store a restart does. A clear or a wipe that stopped unexpectedly leaves the same refusal.
+
+From the moment a reset clears the host until the store is wiped, the same requests answer `503` with `Retry-After: 1` and the detail "the host is being reset; retry", and so does a listing, a `?meta` read or an event subscription still running then. Send the request again.
 
 ### `503` on a call, or a lifecycle hook that did not run, after many verbs were deployed
 

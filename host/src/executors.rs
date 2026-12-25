@@ -212,9 +212,9 @@ pub(crate) trait Executor: Send + Sync {
         entry: crate::http_verb::frame::HttpEntry,
     ) -> Result<crate::http_verb::frame::HttpOutcome, InvokeError>;
 
-    /// The refusal every request gets while this executor cannot say what the store holds, so it serves nothing
-    /// (ADR-0016): an isolation worker whose restore could not list the deployments, or a node whose failed reset
-    /// could not list what the wipe left.
+    /// The refusal every request gets while this executor cannot say what the store holds, so it serves nothing:
+    /// from a reset's clear until its wipe ends (ADR-0047), on an isolation worker whose restore could not list the
+    /// deployments, or on a node whose failed reset could not list what the wipe left (ADR-0016).
     fn restore_refusal(&self) -> Option<InvokeError> {
         None
     }
@@ -655,7 +655,20 @@ pub(crate) trait Executor: Send + Sync {
     /// before the latest change to the authority governing reads of the object, and are never replayed. `Err`
     /// is a store fault or a governance walk that failed closed, which the caller answers `503`. A pure
     /// stored-state read, so `ProcessExecutor` answers it in-process like `object_directly_readable`.
+    /// Tests only: a request reads it through [`Self::judged_topic_read`].
+    #[cfg(test)]
     fn replay_floor(&self, topic: &str) -> std::result::Result<u64, InvokeError>;
+
+    /// Runs `first`, the read check of `reader` and then the replay floor (ADR-0158 D7) as one judged pass.
+    /// `Err` is a pass a reset's clear or wipe overlapped, and nothing it read or `first` took may be used. `reader` is `None`
+    /// for a host topic; a frame with no seq is not `dated`.
+    fn judged_topic_read(
+        &self,
+        topic: &str,
+        reader: Option<&Principal>,
+        dated: bool,
+        first: &mut dyn FnMut(),
+    ) -> std::result::Result<TopicRead, InvokeError>;
 
     /// restact#205: did a denial of `object_path` come from the object store failing
     /// (its own record unreadable, or the governing-policy walk could not complete)
@@ -830,6 +843,12 @@ pub(crate) trait Executor: Send + Sync {
         pre: &crate::Preconditions,
         cascade: bool,
     ) -> Result<(), InvokeError>;
+}
+
+/// What one [`Executor::judged_topic_read`] pass found. The floor is `Ok(0)` where it was not read.
+pub(crate) struct TopicRead {
+    pub(crate) readable: std::result::Result<bool, InvokeError>,
+    pub(crate) floor: std::result::Result<u64, InvokeError>,
 }
 
 /// ADR-0108 D7: the `readers:<path>` resolver over any [`Executor`]. Delegates
