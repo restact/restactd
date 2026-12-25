@@ -151,8 +151,8 @@ pub(crate) type Spare = Option<crate::pg::test_support::Budget>;
 pub(crate) type Spare = Option<()>;
 
 /// As [`backends`], but the PostgreSQL backend is a database of its own, dropped with it: for a test that
-/// deploys a root-scope verb, which would answer for every object of the shared database, or that compares
-/// listings of the whole store.
+/// deploys a root-scope verb, which would answer for every object of the shared database, that reads listings
+/// of the whole store, or that drops every blob pin of the process.
 pub(crate) async fn backends_own_db() -> Vec<Backend> {
     #[cfg_attr(not(feature = "postgres"), allow(unused_mut))]
     let mut v = local_backends();
