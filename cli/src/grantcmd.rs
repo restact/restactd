@@ -14,10 +14,11 @@ use restact::config::{
     Credentials, FileMeta, Target,
 };
 use restact::grant::{
-    create_and_redeem, platform_store, remove, revoke, revoke_reporting, secret_location_warning, valid_grant_id,
-    CreateOpts, FileStore, GrantRecord, GrantStore as _, PlatformStore, Revoked, SecretStore as _, LOCK_WAIT_SECS,
+    bound_by_lines, create_and_redeem, platform_store, remove, revoke, revoke_reporting, secret_location_warning,
+    valid_grant_id, CreateOpts, FileStore, GrantRecord, GrantStore as _, PlatformStore, Revoked, SecretStore as _,
+    LOCK_WAIT_SECS,
 };
-use restact::output::{json_text, sanitize_line};
+use restact::output::{json_text, sanitize_line, utc};
 use serde_json::{json, Map, Value};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -110,22 +111,6 @@ pub fn parse_ttl(s: &str) -> Result<u64, String> {
         return Err("a grant must last longer than zero seconds".into());
     }
     Ok(secs)
-}
-
-/// `YYYY-MM-DD HH:MM:SS UTC` for a Unix time.
-pub fn utc(secs: u64) -> String {
-    let days = i64::try_from(secs / 86_400).unwrap_or(0);
-    let rem = secs % 86_400;
-    let z = days + 719_468;
-    let era = z.div_euclid(146_097);
-    let doe = z.rem_euclid(146_097);
-    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let d = doy - (153 * mp + 2) / 5 + 1;
-    let m = if mp < 10 { mp + 3 } else { mp - 9 };
-    let y = yoe + era * 400 + i64::from(m <= 2);
-    format!("{y:04}-{m:02}-{d:02} {:02}:{:02}:{:02} UTC", rem / 3600, rem % 3600 / 60, rem % 60)
 }
 
 /// Whether `context` holds a grant: a `grants/<context>.toml` exists, whatever it is. A file that
@@ -724,7 +709,13 @@ fn set(cli: &Cli, env: &Env, a: &SetArgs) -> Result<(), CliError> {
             body: Some(Value::Object(body).to_string().into_bytes()),
             ..Opts::default()
         },
-    ))?;
+    ));
+    let reply = reply.map_err(|mut e| {
+        if let Some(problem) = &e.problem {
+            e.message.push_str(&bound_by_lines(problem));
+        }
+        e
+    })?;
     let v: Value =
         serde_json::from_slice(&reply.body).map_err(|_| CliError::transport("the grant reply was not understood"))?;
     let ctx_name = holder.as_ref().map(|(c, _)| c.clone());

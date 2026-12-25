@@ -144,7 +144,8 @@ pub enum GrantError {
     Server {
         status: u16,
     },
-    /// The host's own error code, when it sent a short one; never its free text, which could echo a secret.
+    /// The host's own error code, when it sent a short one, then any [`bound_by_lines`]; never its free
+    /// text, which could echo a secret.
     Refused {
         status: u16,
         detail: String,
@@ -1320,12 +1321,45 @@ fn error_code(body: &[u8]) -> Option<String> {
         .map(str::to_string)
 }
 
-/// The error for a non-2xx answer. Only the host's code is repeated, never its free text.
+/// The most `restact_bound_by` entries shown, the host's own cap.
+const BOUND_BY_MAX: usize = 16;
+/// Far longer than any host's grant id, so an entry cannot flood the terminal.
+const BOUND_ID_MAX: usize = 128;
+
+/// One line for each well-formed `restact_bound_by` entry of a `delegation-bound` refusal, or
+/// nothing. Only an id of route shape and a whole number are taken from the server.
+pub fn bound_by_lines(problem: &Value) -> String {
+    if ["error", "restact_code"].iter().all(|k| problem.get(k).and_then(Value::as_str) != Some("delegation-bound")) {
+        return String::new();
+    }
+    let Some(entries) = problem.get("restact_bound_by").and_then(Value::as_array) else {
+        return String::new();
+    };
+    entries
+        .iter()
+        .filter_map(|e| {
+            let id = e.get("id").and_then(Value::as_str)?;
+            let expires = e.get("expires_at").and_then(Value::as_u64)?;
+            (id.len() <= BOUND_ID_MAX && valid_grant_id(id))
+                .then(|| format!("\n  bound by grant {id}, which expires {}", crate::output::utc(expires)))
+        })
+        .take(BOUND_BY_MAX)
+        .collect()
+}
+
+/// The error for a non-2xx answer. Only the host's code and the grants that bind the caller are
+/// repeated, never its free text.
 fn answer_error(a: &Answer) -> GrantError {
     match a.status {
         429 => GrantError::RateLimited { retry_after_secs: a.retry_after },
         501 => GrantError::Refused { status: 501, detail: String::new() },
         500..=599 => GrantError::Server { status: a.status },
-        s => GrantError::Refused { status: s, detail: error_code(&a.body).unwrap_or_default() },
+        s => {
+            let mut detail = error_code(&a.body).unwrap_or_default();
+            if let Ok(problem) = serde_json::from_slice::<Value>(&a.body) {
+                detail.push_str(&bound_by_lines(&problem));
+            }
+            GrantError::Refused { status: s, detail }
+        }
     }
 }

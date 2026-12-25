@@ -2,14 +2,14 @@
 //! server.
 
 use crate::client::CliError;
-use crate::grantcmd::{is_grant_context, local_record, utc, GrantView};
+use crate::grantcmd::{is_grant_context, local_record, GrantView};
 use crate::Env;
 use restact::config::{
     credentials_path, load_config, load_credentials, origin_of, parse_server_url, save_config, save_credentials,
     ConfigFile, ContextEntry, Credentials,
 };
 use restact::grant::{platform_store, GrantStore as _, SecretStore as _};
-use restact::output::{json_text, sanitize, sanitize_line};
+use restact::output::{json_text, sanitize, sanitize_line, utc};
 use serde_json::{json, Value};
 use std::io::{BufRead as _, Read as _};
 use std::path::PathBuf;
