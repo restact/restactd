@@ -14,6 +14,8 @@
 //! own bearer (`RESTACT_MCP_LISTEN`) refuses to start with no host chosen.
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
+#[cfg(feature = "mcp")]
+use crate::kill_on_drop::SpawnOwned as _;
 use std::io::{Read, Write};
 use std::net::TcpListener;
 use std::process::{Command, Stdio};
@@ -246,7 +248,7 @@ fn run_bridge(envs: &[(&str, &str)]) -> (Vec<String>, String) {
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
-        .spawn()
+        .spawn_owned()
         .unwrap();
     let mut stdin = child.stdin.take().unwrap();
     let stdout = child.stdout.take().unwrap();
@@ -382,7 +384,7 @@ fn run_listening_once(
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
-        .spawn()
+        .spawn_owned()
         .unwrap();
     let deadline = std::time::Instant::now() + Duration::from_secs(4);
     let mut code = None;

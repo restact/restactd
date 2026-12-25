@@ -25,7 +25,7 @@ schema, registry or discovery change.** `quota` and `unavailable` are registered
 Two limits bound a node's request work. `RESTACT_MAX_INFLIGHT` (256 by default) is a pool of permits taken by the
 outermost layer in `server/serve.rs`, before anything looks at the request. A request waits for one in arrival order,
 with no deadline on the wait, and holds it until its response head. ADR-0165's `RESTACT_MAX_INFLIGHT_BODY_BYTES`
-(256 MiB by default) is charged per frame by the innermost router layer. Every `/v1` handler takes its body as an axum
+(256 MiB by default) is charged per frame by the innermost router layer. Every `/act` handler takes its body as an axum
 `Bytes` extractor and authenticates after the read, so both limits are spent before anyone knows who the caller is.
 
 One pool each means an anonymous client can stall a node in two ways. It can trickle about 22 maximum-size bodies

@@ -165,7 +165,7 @@ The parent classifies each outcome from the exit status and from whether it sent
 
 **D3 — Where it applies.** It applies to every compile of component bytes:
 
-- deploy (`POST /v1/modules`);
+- deploy (`POST /act/modules`);
 - the three verb-property writes that validate code: a code replace (`PUT :verb/code`), a rollback, and a policy
   write on a Wasm verb, which re-validates the stored code;
 - runner registration at boot, and the built-in example and docs verbs, at boot and when an operator reset runs the

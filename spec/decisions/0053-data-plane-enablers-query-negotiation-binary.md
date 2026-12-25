@@ -1,7 +1,7 @@
 ---
 status: accepted
 summary: >-
-  The Store gains an ordered, prefix-scoped query primitive (backing GET /v1, the native query and the uploaded-verb query); a per-request Accept/Content-Type negotiation context for native verbs; binary object values stored as content-addressed blobs behind a $blob reference; and a fixed 4096-stripe per-key lock array. Features binary-values and object-binary.
+  The Store gains an ordered, prefix-scoped query primitive (backing GET /act, the native query and the uploaded-verb query); a per-request Accept/Content-Type negotiation context for native verbs; binary object values stored as content-addressed blobs behind a $blob reference; and a fixed 4096-stripe per-key lock array. Features binary-values and object-binary.
 ---
 # ADR-0053 — Data-plane enablers: ordered query primitive, representation negotiation, binary object values, striped per-key locks
 
@@ -17,7 +17,7 @@ composable, run-as-caller verbs. Building a real platform on it (the motivating 
 customizable ActivityPub/Mastodon server whose users shape their own feed/search/views) also needs
 three *data-plane* capabilities the host lacked:
 
-1. **An ordered, prefix-scoped query.** `GET /v1` was a full scan of every object + a per-object ACL
+1. **An ordered, prefix-scoped query.** `GET /act` was a full scan of every object + a per-object ACL
    read + a single `key=value` equality filter — `O(all objects)` per request, with no ordering. A
    timeline / collection (the headline native verb `feed:candidates`) is meaningless without
    `order_by` over a bounded prefix.
@@ -46,8 +46,8 @@ push down to the DB). A shared `finish_query` / `page_from_sorted` guarantees by
 Above the store, `Executor::query_objects(prefix, order_by, descending, predicate, limit, cursor,
 principal)` applies the **same per-property read-ACL gate** `object_get` uses (factored as
 `read_object_from_attrs` so candidate rows are filtered with no second read), with an **over-fetch
-loop** so an ACL drop after the store's `LIMIT` never silently truncates a page (the `GET /v1`
-no-silent-token guarantee is preserved). `GET /v1` is built on `query_objects`; on PostgreSQL the listing is an indexed query. The primitive also backs the native `query` capability ([ADR-0052](0052-native-verbs-and-embedding-api.md)).
+loop** so an ACL drop after the store's `LIMIT` never silently truncates a page (the `GET /act`
+no-silent-token guarantee is preserved). `GET /act` is built on `query_objects`; on PostgreSQL the listing is an indexed query. The primitive also backs the native `query` capability ([ADR-0052](0052-native-verbs-and-embedding-api.md)).
 
 The per-key locks (`InProcessCoordinator.locks`) are a **fixed striped lock
 array** (4096 stripes); `with_locks` / `persist_atomic` acquire by sorted, deduped **stripe index** so
@@ -99,4 +99,4 @@ without a new storage subsystem and without touching the frozen WIT.
 - New env: `RESTACT_MAX_BLOB_BYTES` (blob cap). New discovery features: `binary-values` and `object-binary`; both are in the x-restact `featureToken` enum.
 - The per-key lock structure is the fixed striped array, never cleared ([ADR-0047](0047-admin-clean-reset.md) relies on this).
 - Coverage: `scripts/binary-test.sh` and `scripts/native-test.sh` (both backends), plus unit tests for `Store::query` across backends, the striped-lock deadlock safety and `query_objects` ACL scoping.
-- **Out of scope:** `order_by` and richer filters on the `GET /v1` HTTP surface (#226), a request-context WIT capability for uploaded accessors (#231), and streaming large media.
+- **Out of scope:** `order_by` and richer filters on the `GET /act` HTTP surface (#226), a request-context WIT capability for uploaded accessors (#231), and streaming large media.

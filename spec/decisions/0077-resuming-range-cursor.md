@@ -12,7 +12,7 @@ summary: >-
 ## Context
 
 `Store::query` ([ADR-0053](0053-data-plane-enablers-query-negotiation-binary.md)) is the ordered,
-prefix-scoped, keyset-paginated primitive behind `GET /v1`, the native `query` capability
+prefix-scoped, keyset-paginated primitive behind `GET /act`, the native `query` capability
 (ADR-0052), and — since [ADR-0071](0071-verb-object-query.md) — the verb-tier `object.query`
 binding. Its contract promises identical rows and ordering on every backend. It did not promise,
 and did not deliver, identical *cost*: PostgreSQL pushes the keyset predicate into SQL and resumes

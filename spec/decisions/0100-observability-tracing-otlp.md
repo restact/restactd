@@ -464,7 +464,7 @@ Tail sampling is a collector concern.
 parent-vs-link for the requests it serves, and attachment happens once, there. Four call sites serve
 disjoint populations: `custom_route_handler` (embedder routes; the same resolution is the principal
 `RouteContext::mediated_call` spends, and a credential that fails verification is refused `401` before
-any graft decision, so it neither parents nor links), `list_objects_handler` (`GET /v1`), `handle_v1_inner` (the data plane),
+any graft decision, so it neither parents nor links), `list_objects_handler` (`GET /act`), `handle_act_inner` (the data plane),
 and the verb-invocation/management arm. Management routes, sub-token minting, MCP and every other
 authenticating site never call the graft decision; an inbound `traceparent` there is inert.
 
@@ -476,7 +476,7 @@ never an invisible forgery. Adopted context is **never echoed**. A malformed `tr
 entirely (neither parent nor link, never an error).
 
 A custom route refuses a credential that fails verification with
-the `/v1` `401` before the graft decision, so a failed credential neither parents nor links.
+the `/act` `401` before the graft decision, so a failed credential neither parents nor links.
 
 **Graft at export (C.8, R2).** `tracing-opentelemetry` 0.34 starts the OTel span at first enter, so
 `set_parent` always returns `AlreadyStarted` by the time an auth decision exists. The mechanism is
@@ -548,7 +548,7 @@ re-emit with explicit timestamps.** Supported by the API; deferred on cost and w
 line, and every call site passes the once-decoded matched route parameter (or a literal), never
 `req.uri()`, so the line carries no query string. The concrete object path **stays**: it is the line's
 purpose, and the one place a concrete path is admitted, because it is a log line and not a telemetry
-attribute. Sites: the data plane (including the `?meta=` facet read and accessor dispatch), the `GET /v1`
+attribute. Sites: the data plane (including the `?meta=` facet read and accessor dispatch), the `GET /act`
 listing, SSE subscribe (synthetic method `GET-SSE`), registration create/delete, sub-token mint and
 delegated-grant create/update/redeem/token-exchange (ADR-0109), and an MCP `tools/call` (synthetic method
 `MCP`, status fixed `200`), with the site list kept in `docs/configuration.md`.

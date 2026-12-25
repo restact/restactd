@@ -33,6 +33,7 @@ use crate::executors::Executor;
 use crate::process_exec::ProcessExecutor;
 use crate::store::{sha256_hex, FsStore, Store};
 use crate::tests::grants_tests::{backends, state_on, uniq};
+use crate::tests::kill_on_drop::{KillOnDrop, SpawnOwned as _};
 use crate::wasm_exec::{Limits, WasmtimeExecutor};
 use crate::AppState;
 
@@ -339,16 +340,9 @@ fn each_unlinkable_verb_is_logged_once_at_boot_or_on_its_first_failed_link_never
 
 /// A running `restactd` over a data directory, stderr captured to a file. Killed on drop.
 struct Host {
-    child: std::process::Child,
+    child: KillOnDrop,
     port: u16,
     errlog: std::path::PathBuf,
-}
-
-impl Drop for Host {
-    fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
-    }
 }
 
 impl Host {
@@ -377,7 +371,7 @@ impl Host {
         if let Some(sec) = secret {
             cmd.env("RESTACT_JWT_SECRET", sec);
         }
-        let child = cmd.spawn().expect("spawn restactd");
+        let child = cmd.spawn_owned().expect("spawn restactd");
         let mut host = Host { child, port: 0, errlog };
         // The host binds port 0 itself and prints the real address once it is serving, so no
         // reserved-then-released port is ever dialled.

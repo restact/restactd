@@ -2,7 +2,7 @@
 status: accepted
 amends: [52]
 summary: >-
-  Replacing a registered verb (POST /v1/modules at an existing exact key) requires the existing
+  Replacing a registered verb (POST /act/modules at an existing exact key) requires the existing
   registration's write ACL; a non-owner replacement preserves owner and policy and may not set
   exec or runs_as=owner. PUT :verb/policy and DELETE :verb/code are manage (owner-only).
 ---
@@ -10,7 +10,7 @@ summary: >-
 
 ## Context
 
-Without an authorization check in `POST /v1/modules` against an existing registration, on an
+Without an authorization check in `POST /act/modules` against an existing registration, on an
 auth-configured host user bob could redeploy user alice's verb (policy `read/execute/write:
 owner`), replace its code, and become its owner with his own default policy, after which every
 management write would be his by right. That is a full verb hijack, and subsequent callers run the
@@ -18,7 +18,7 @@ attacker's code with their own authority (run-as-caller).
 
 The rest of the management plane already treats a verb's facets as ACL-protected data (ADR-0006,
 ADR-0007, ADR-0017): `PUT :verb/code`, `DELETE :verb/code`, `PUT :verb/policy` and `PUT
-:verb/props` are gated on the verb's policy. `POST /v1/modules` on an existing route is the same
+:verb/props` are gated on the verb's policy. `POST /act/modules` on an existing route is the same
 operation as `PUT :verb/code` through a different interface, so it needs the same gate. Two
 adjacent weaknesses:
 
@@ -39,7 +39,7 @@ grant into ownership, policy control, or the owner's execution authority.
 
 ### D1 — Redeploy of an already-registered route requires the verb's `write` ACL
 
-`POST /v1/modules` where the submitted route has an existing registration at the **exact**
+`POST /act/modules` where the submitted route has an existing registration at the **exact**
 `(object-path-pattern, verb)` key is a **replacement** and must satisfy that registration's
 `write` policy (`Policy::allows(Action::Write, caller)`), exactly as `PUT :verb/code` does. Denial
 is `401 unauthorized` for an anonymous caller and `403 forbidden` otherwise; no new `restact_code`.
@@ -101,8 +101,8 @@ verb profile has no stored `manage` field).
 
 | Operation | Governing action |
 |---|---|
-| `POST /v1/modules`, fresh exact key | none (creation; deployer becomes owner) |
-| `POST /v1/modules`, existing exact key (uploaded; a native's key is refused, ADR-0052) | existing verb's `write` (+ D2 constraints for non-owner) |
+| `POST /act/modules`, fresh exact key | none (creation; deployer becomes owner) |
+| `POST /act/modules`, existing exact key (uploaded; a native's key is refused, ADR-0052) | existing verb's `write` (+ D2 constraints for non-owner) |
 | `PUT :verb/code` | resolved verb's `write` (+ runs-as-owner is owner-only) |
 | `PUT :verb/props` | resolved verb's `write` |
 | `DELETE :verb/code`, `PUT :verb/policy` | `manage` (owner) |
@@ -112,7 +112,7 @@ verb profile has no stored `manage` field).
 
 - **Blanket owner-only redeploy.** Kills the granted-redeploy feature and diverges from the
   property plane, where `write` already governs code replacement.
-- **Management-plane role gate** (only `role:deployer` may `POST /v1/modules`). Protects the
+- **Management-plane role gate** (only `role:deployer` may `POST /act/modules`). Protects the
   plane, not the verb: two holders of the role can still hijack each other.
 - **`409 Conflict` on any existing route.** Relocates the check while breaking every idempotent
   deploy script that re-POSTs; two interfaces to one operation must share one gate.
@@ -145,7 +145,7 @@ verb profile has no stored `manage` field).
 
 ## Channel reach
 
-HTTP management plane only (`POST /v1/modules`, `:verb/*`); the MCP bridge and plugin scripts are
+HTTP management plane only (`POST /act/modules`, `:verb/*`); the MCP bridge and plugin scripts are
 ordinary HTTP callers and inherit the gates. Startup bootstrap, native registration and runner
 registration are trusted, non-HTTP paths and are unchanged.
 

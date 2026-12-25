@@ -216,7 +216,7 @@ Where a verb makes the write it refuses it, because no stored tag decides the ou
 `412` there could not mean "nothing changed".
 
 - **Writes.** A `PUT`, `PATCH`, `POST` or `DELETE` that an accessor verb serves (ADR-0031,
-  ADR-0037), and a verb-route action `POST /v1/<obj>:<action>`, that carries any `If-Match` or
+  ADR-0037), and a verb-route action `POST /act/<obj>:<action>`, that carries any `If-Match` or
   `If-None-Match` is `400 invalid-input`, well-formed or not. The check reads only the headers
   and the resolved route, so no store is touched and both executors agree. It sits after the
   authentication, sub-token, delegation and M3 gates and before the verb is invoked, so the verb

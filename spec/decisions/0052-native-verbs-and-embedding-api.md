@@ -94,8 +94,8 @@ The `host` crate is both a library (`restactd`) and the thin `restactd` binary
 (`main.rs` calls `restactd::run_default()`). An external crate depends on `restactd`, builds a `HostBuilder` and calls `restactd::run(builder)`. A shared `configure_host()` is consumed by BOTH the parent and the process-isolation worker (`run_worker`, the same binary), so native verbs resolve identically in every process. The curated public surface re-exports `HostBuilder`, `RouteContext`/`RouteResponse`/`RouteHandler`, `NativeCtx`, `NativeVerbSpec`, `VerbKind`, `Policy` and `Principal`, and is a churnable `0.x`. `Executor` and `ExecutorReaders` are crate-private (#845); `Executor` is outside the embedding surface. The fallible `RouteExecutor` methods (`object_put`, `object_put_blob`, `object_get_blob`, `invoke`) return the public `InvocationError`, carrying the code and detail the HTTP plane answers with; `object_put` and `object_put_blob` refuse a non-addressable path `invalid-input`, as the data plane does. `cli::*` and `telemetry::{enter_worker_root, WorkerRootGuard}` are `#[doc(hidden)]`: they are `pub` only for the binary and the worker. `RouteExecutor` writes and `invoke` bill the call and fuel quotas to the principal the embedder passes, under the data plane's rules and with no new exemption (stored blob bytes are charged by the store to the row's `$owner`, not to that principal, ADR-0152), while the in-flight slot stays with the requester (ADR-0144 D1); `RouteContext::caller()` returns the host-verified caller to pass (#1287). `HostBuilder` has four registration methods, all additive and chainable:
 
 - `register_native_verb(spec)` generalizes `bootstrap.rs`; the only new part is that the implementation is a host fn rather than a built artifact.
-- `register_route(method, path, handler)` (Phase 2) mounts non-`/v1` surfaces (WebFinger, ActivityPub actor/inbox) beside the API. The handler is a synchronous `Fn(RouteContext) -> RouteResponse` run on the blocking pool, with a `RouteExecutor` handle plus the request method/path/query/headers/body. Routes are mounted only in the parent's router, a `RouteContext::caller()` accessor returns the host-verified caller (anonymous with no credential), and a `(path, method)` collision panics at build time. Auth resolution is the handler's own concern once the host has authenticated the request (restact#419, restact#199: a request that presents a credential which fails verification is answered `401` before the handler runs, a request with none runs as anonymous, and a route at or under `/v1` makes the host refuse to start), with one further exception: `custom_route_handler` resolves the principal once for `RouteContext::mediated_call` and never from `RouteContext.headers` ([ADR-0094](0094-mediated-outbound-call.md) A1).
-- The reference host serves no website, so an embedder's `/` and every other non-`/v1` path are free custom-route territory ([ADR-0194](0194-no-builtin-site.md)).
+- `register_route(method, path, handler)` (Phase 2) mounts non-`/act` surfaces (WebFinger, ActivityPub actor/inbox) beside the API. The handler is a synchronous `Fn(RouteContext) -> RouteResponse` run on the blocking pool, with a `RouteExecutor` handle plus the request method/path/query/headers/body. Routes are mounted only in the parent's router, a `RouteContext::caller()` accessor returns the host-verified caller (anonymous with no credential), and a `(path, method)` collision panics at build time. Auth resolution is the handler's own concern once the host has authenticated the request (restact#419, restact#199: a request that presents a credential which fails verification is answered `401` before the handler runs, a request with none runs as anonymous, and a route at or under `/act` makes the host refuse to start), with one further exception: `custom_route_handler` resolves the principal once for `RouteContext::mediated_call` and never from `RouteContext.headers` ([ADR-0094](0094-mediated-outbound-call.md) A1).
+- The reference host serves no website, so an embedder's `/` and every other non-`/act` path are free custom-route territory ([ADR-0194](0194-no-builtin-site.md)).
 - `reserve_subject_prefix(prefix)` reserves a subject namespace for the embedder's own HS256 principals: an OIDC or trusted-header subject starting with it, or containing `:`, is refused `401` ([ADR-0121](0121-reserved-external-subjects.md)).
 
 The stock `restactd` binary is the default no-extensions consumer (plus `RESTACT_DEMO_NATIVE`). An embedding application is its **own crate**, extracted out-of-tree.
@@ -120,7 +120,7 @@ The stock `restactd` binary is the default no-extensions consumer (plus `RESTACT
    restact-js ADR 0040 sections 9 and 10):
    - *A write at the native's own key* (same pattern and name) is refused `403` `forbidden` with the
      fixed detail "the verb at this route is provided by the server and cannot be written", whatever the
-     native's `write` policy or opt-in. It covers `POST /v1/modules`, `PUT :verb/code`,
+     native's `write` policy or opt-in. It covers `POST /act/modules`, `PUT :verb/code`,
      `DELETE :verb/code`, `PUT :verb/policy`, `PUT :verb/props` and `POST :verb/rollback`, and reads only
      the route and the registry. So ADR-0060 D1's path, a replacement at a native key passing the
      native's `write` policy, does not exist. At its exact key the native is the definition (parity with
@@ -141,7 +141,7 @@ The stock `restactd` binary is the default no-extensions consumer (plus `RESTACT
    - *A more specific definition* (same verb name, agreeing with the native segment by segment, each pair
      equal or either `{id}`, and either deeper than the native or of the same depth with the literal
      where the native has `{id}` at the first differing segment) is refused `403` `forbidden`, "a
-     server-provided verb covers this route", through `POST /v1/modules`, `PUT :verb/code`,
+     server-provided verb covers this route", through `POST /act/modules`, `PUT :verb/code`,
      `POST :verb/rollback` and a `PUT :verb/policy` at a route with no definition of its own (it creates one,
      ADR-0108 D11; a registry-only check, so a multi-node host whose registry lags a peer's upload refuses
      it, failing closed), unless the
@@ -155,9 +155,9 @@ The stock `restactd` binary is the default no-extensions consumer (plus `RESTACT
      authenticated host), the route checks (spelling, length, and the root-scope gate for a root-scope code
      write), then this refusal, before the media type, the body (so a malformed or duplicate-member body at
      a native route is `403`), the quota and every store read. The verb-property refusals run in
-     `handle_v1` right after authentication, before the per-principal slot, the plan hop and the wasm
+     `handle_act_inner` right after authentication, before the per-principal slot, the plan hop and the wasm
      permit, so they spend no quota and read no store, and ahead of the multi-node refresh. A sub-token and a
-     read-only delegated token keep their own refusals, which are decided first. `POST /v1/modules` answers
+     read-only delegated token keep their own refusals, which are decided first. `POST /act/modules` answers
      its unknown-parameter `400` ahead of the native `403`; `PUT :verb/code` answers the `403` first.
    - Neither detail names a native route. The demo's `ctr/{id}:bump` is registered with `Allow`, since
      the demo relies on overriding it; every other native registered by the host itself keeps `Deny`.

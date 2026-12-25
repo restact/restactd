@@ -1057,7 +1057,11 @@ impl Store for FaultStore {
         if self.fail_checkpoint.load(Ordering::SeqCst) {
             self.injected.fetch_add(1, Ordering::SeqCst);
             self.trip();
-            return Err(io::Error::other("injected checkpoint failure under /secret/data-dir"));
+            // `Unsupported` is the kind a backend without checkpoints answers; this store has them, so it stays hidden.
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "injected checkpoint failure under /secret/data-dir",
+            ));
         }
         self.inner.checkpoint(dest)
     }

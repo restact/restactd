@@ -259,18 +259,6 @@ The check only refuses, so the capability never exceeds the caller's authority.
 - **R7, legacy ownerless rows** are not charged.
 - **R8, double payment.** One owner pays twice for identical bytes at two paths, by design.
 
-## Testing
-
-Store tests on all three stores: the charge table (Rust and SQL), create, overwrite, delete,
-dedup, the cap and its exact boundary, a shrinking write over the cap, whole-batch refusal, reown,
-the race at the cap (two Fs handles, two PostgreSQL connections), the Fs rebuild from a missing,
-tampered or old-format file, migration 0018's seed with an older node's insert, the fast path, and
-ADR-0151's lock-order harness with size-changing writes. Host tests on both executor backends for
-each D3 and D4 case (including composition crediting a base once and a discarded frame), the
-configuration values, and the worker hand-over. `scripts/binary-test.sh`, `scripts/quota-test.sh`
-(both backends, restart on one data directory) and `scripts/postgres-test.sh` (trip on one node,
-refused on the other, freed by a delete there).
-
 ## References
 
 - restactd#183 (this ADR), #227 (set-bytes; its (a) and (b)), #722 and PR #1180 (ADR-0151), #391

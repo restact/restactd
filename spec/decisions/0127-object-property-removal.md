@@ -128,7 +128,7 @@ token.
 ### D2. The data plane: `null` in a `PUT` removes
 
 On a server advertising `put-null-removes`, a member whose value is JSON `null` in a
-`PUT /v1/<obj>` body removes that property, the meaning a JSON merge patch gives `null`
+`PUT /act/<obj>` body removes that property, the meaning a JSON merge patch gives `null`
 (RFC 7396). Any other member value sets the property ([ADR-0136](0136-typed-property-values.md)).
 
 - **Authority.** The credential's bounds are decided first, from the request and the credential
@@ -310,7 +310,7 @@ An effective removal is a change.
 - It never deletes the object, even when it removes the last data member. `$owner` and provenance
   remain, so a `GET` still answers `200` with whatever members the caller may read. `DELETE` is the
   way to delete an object.
-- An object left with no member a caller may read is listed only to its owner. The `GET /v1`
+- An object left with no member a caller may read is listed only to its owner. The `GET /act`
   listing, `query` pages and `shape` children already apply that rule to an object with no readable
   property (`query_objects_capped` and `shape` in `host/src/wasm_exec/data.rs`), so a removal that
   empties an object drops it from every other caller's listing.
@@ -362,7 +362,7 @@ tokens (a standard change), then `python3 openapi/scripts/validate.py`.
 - **No data-plane form; removal only through a verb.** Rejected: one #197 case is a plain data
   migration, and forcing a verb deploy to delete a key adds a deploy right and a code path to a
   one-line change.
-- **A separate `DELETE /v1/<obj>/<property>` route.** Rejected: it adds a URL form the protocol does
+- **A separate `DELETE /act/<obj>/<property>` route.** Rejected: it adds a URL form the protocol does
   not have, collides with the path tree (a property name would read as a child object), and gives no
   way to remove and set in one write. `null` in a merge is the established JSON meaning.
 - **Removing an absent property is an error.** Rejected: every migration would need a read first,
@@ -394,7 +394,7 @@ tokens (a standard change), then `python3 openapi/scripts/validate.py`.
 
 ## Channel reach
 
-- **HTTP API:** D2 on `PUT /v1/<obj>`, and D1 through any deployed verb.
+- **HTTP API:** D2 on `PUT /act/<obj>`, and D1 through any deployed verb.
 - **restact-mcp bridge:** `put_object` passes `value` through unchanged (`cli/src/mcp/tools.rs:1170`),
   so `null` reaches the host; its description (`:1086`, "String-valued properties") gains the rule,
   and `cli/src/mcp/guide/authoring-js.md` and `authoring-core.md` list the new methods.

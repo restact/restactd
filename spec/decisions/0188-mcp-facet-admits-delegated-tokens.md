@@ -32,7 +32,7 @@ Line references are to origin/main at 4a0212a49. Paths with no directory are und
 ### The facet refuses every delegated token
 
 ADR-0093 mounts a stateless MCP endpoint at `/mcp` with four fixed tools: `invoke_verb`, `list_verbs`,
-`list_objects` and `get_object`. Each `tools/call` authenticates on its own through the identity chain `/v1` uses.
+`list_objects` and `get_object`. Each `tools/call` authenticates on its own through the identity chain `/act` uses.
 `call_tool_core` (`mcp_facet.rs:624-698`) then refuses two kinds of credential for every tool, before any dispatch:
 
 1. A delegated principal, `403` `delegation-bound`, whatever the grant (`deny_surface` at `mcp_facet.rs:653-655`).
@@ -82,7 +82,7 @@ remote agent arrives, so today an agent there can only hold its user's full auth
    `data_plane_op`, which reads it only to refuse a secret-value `PUT` (`data_plane.rs:361-364`, D13).
 5. **Native verbs** get the request's header fields through `collect_request_headers(&headers, &deleg)`, which
    withholds `Authorization` under delegation (`server/dispatch.rs:776-785`).
-6. **Reads ignore the delegation.** Discovery (`discovery.rs:18-55`) and `GET /v1` (`server/dispatch.rs:27-89`)
+6. **Reads ignore the delegation.** Discovery (`discovery.rs:18-55`) and `GET /act` (`server/dispatch.rs:27-89`)
    take the principal only. A v1 grant carries no prefixes (`delegated-prefixes` is reserved and never
    advertised), so a grant reads what its subject reads.
 
@@ -106,7 +106,7 @@ So the delegation record reaches the frame through every facet tool by the path 
 that would be lost is the read-only refusal of an action, because HTTP makes it in a handler the facet does not run.
 Lifting the central refusal without adding it would let a read-only grant run actions. One more gap is in what is
 recorded: `restact.mcp.call_tool` declares only `enduser.id` (`telemetry/facade.rs:921-923`), so the actor, grant
-id and caller kind that `record_auth_success` (`telemetry/facade.rs:515-565`) records for `/v1` would be dropped for
+id and caller kind that `record_auth_success` (`telemetry/facade.rs:515-565`) records for `/act` would be dropped for
 a facet call.
 
 ## Decisions
@@ -121,7 +121,7 @@ a facet call.
   come from one predicate, as ADR-0109 D12 arranges for the grants routes, so they cannot disagree.
 - **No new variable (ruling 2).** The operator's switches are the existing ones: `RESTACT_MCP` (no facet) and
   `RESTACT_DELEGATION=off` (no delegation anywhere, and every grant revoked). A switch that refused delegated
-  tokens at the facet alone would narrow nothing a token holder can do, since the same token keeps working on `/v1`
+  tokens at the facet alone would narrow nothing a token holder can do, since the same token keeps working on `/act`
   and through the bridge. 
 
 What a delegated token and a sub-token get at `/mcp`:
@@ -151,7 +151,7 @@ one predicate. The facet's `deny_surface` call is therefore removed rather than 
 
 - After the route resolves and before any invocation, when the kind is an action (an HTTP action included), the
   facet calls `delegation::deny_change(&deleg, &Method::POST, &route)` and returns the refusal through
-  `response_to_tool_result`. The tool error then carries the problem that `POST /v1/<route>` gets with the same
+  `response_to_tool_result`. The tool error then carries the problem that `POST /act/<route>` gets with the same
   token. A function proceeds as `GET` would.
 - **After resolution, because the tool carries no method.** The MCP draft's "Tools" invokes a function as `GET` and
   an action as `POST` would, so the equivalent request exists only once the route has resolved. ADR-0109 D5 and the
@@ -159,8 +159,8 @@ one predicate. The facet's `deny_surface` call is therefore removed rather than 
   facet it is decided once the route resolves and still before policy. **This amends ADR-0109 D5 for the facet**, and
   D10 d amends the Delegation draft's sentence to match; without that the two drafts would contradict each other.
   Resolution reads the registry and no policy, so a private action of another principal answers `delegation-bound`,
-  never `forbidden`. A route that resolves to no verb answers `404` (`verb-not-deployed`, or `not-found` for a
-  route that cannot be addressed) before the grant is looked at, as it does for every facet caller
+  never `forbidden`. A route that resolves to no verb answers `404` `verb-not-deployed`, and one that cannot be
+  addressed answers `404`, `400` or `501` as ADR-0138 D7 gives them, before the grant is looked at, as it does for every facet caller
   (`mcp_facet.rs:735-744`), while the same token's HTTP `POST` to that route answers `delegation-bound`. The
   difference tells the caller nothing new: `OPTIONS` answers without a credential and confirms a route by name
   (ADR-0139 D8, point 4), and a `GET` of an action route over HTTP answers `405`, so the kind is public too.
@@ -183,7 +183,7 @@ read-only grant cannot run still listed. Discovery ignores the delegation, so th
 already fetch. Filtering the list by grant would make the facet the only surface that does so, and the agent learns
 of the bound from the first refused call, whose error says the delegation refused it (ruling 3).
 
-### D5 — `list_objects` shows what `GET /v1` shows the same token
+### D5 — `list_objects` shows what `GET /act` shows the same token
 
 The facet already calls `list_objects_op` with the same principal as the HTTP listing. A v1 grant has no prefixes,
 so its read reach is the subject's. When an amendment advertises `delegated-prefixes`, it narrows `list_objects_op`
@@ -213,15 +213,15 @@ check does not matter.
 - **Auth gets its own span.** `call_tool_core` authenticates through `authenticate_in_span`
   (`edge_auth.rs:95-104`), inside the recognition scope, as discovery does. A facet call then has one
   `restact.auth` span, a child of `restact.mcp.call_tool`, recording `enduser.id`, `restact.auth.mechanism`,
-  `restact.caller.kind = delegated`, `restact.auth.actor` and `restact.auth.grant_id`, as a `/v1` request does.
+  `restact.caller.kind = delegated`, `restact.auth.actor` and `restact.auth.grant_id`, as a `/act` request does.
 - **The log records follow with no new code.** The appender copies `enduser.id`, the actor and the grant id from
   `restact.auth` onto the request root `http.server` (`telemetry.rs:3591-3631`, `find_request_root` at
   `:3443-3451`), and a tool call runs under that root: rmcp 3.9.0 instruments the handler task with the current span
   (`service.rs:1606-1630`), and `spans_tests.rs`'s `mcp_call_tool_span_is_a_child_of_http_server_only` pins
   `http.server` as the parent of `restact.mcp.call_tool`. So the facet's access record (`mcp_facet.rs:678`) and
   every other log record in the call's trace carry those three attributes in their OTLP export
-  (`telemetry.rs:3687-3724`), as a `/v1` record does. The access line's text (`server/access_log.rs:53-60`) names
-  no actor, for `/v1` as well, and does not change.
+  (`telemetry.rs:3687-3724`), as a `/act` record does. The access line's text (`server/access_log.rs:53-60`) names
+  no actor, for `/act` as well, and does not change.
 - **The span-local `enduser.id` path is removed.** Once auth has its own span nothing records onto
   `restact.mcp.call_tool`, so three pieces become dead code and go: the span's `enduser.id` field
   (`telemetry/facade.rs:914-923`; the span keeps its name and carries no field), the appender's arm that reads it
@@ -276,7 +276,7 @@ anchor `{#mcp-delegated}`.
 > each call as it does on an HTTP request. Each tool's outcome is that of the equivalent HTTP request the "Tools"
 > paragraph defines, made with the same token, the delegation's bounds included: for `invoke_verb` the `GET` or
 > `POST` that the kind of the resolved route selects, for `list_verbs` the caller's discovery document, for
-> `list_objects` the `GET /v1` listing, and for `get_object` a `GET` of the path served from storage, which runs
+> `list_objects` the `GET /act` listing, and for `get_object` a `GET` of the path served from storage, which runs
 > no verb. A route that resolves to no verb is refused as it is for any caller. Under a read-only grant a server
 > MUST refuse an action with a tool error carrying the `403` (`delegation-bound`) problem the `POST` would
 > receive, decided once the route resolves and before any policy is consulted, and it invokes a function as `GET`
@@ -360,7 +360,7 @@ no new work.
 1. **`AUTHZ/DELEG-MCP-READONLY`** (`mcp-delegated-tokens`; needs a JS tier, as `AUTHZ/DELEG-READONLY` does). With a
    read-only delegated token at `/mcp`: `get_object` of an object with no `:get` accessor returns what `GET` of its
    path returns with the same token (with no accessor that `GET` is served from storage, the "Tools" paragraph's
-   equivalent); `list_objects` lists what `GET /v1?prefix=` lists; `list_verbs` holds the routes discovery holds for
+   equivalent); `list_objects` lists what `GET /act?prefix=` lists; `list_verbs` holds the routes discovery holds for
    that token; `invoke_verb` of a function returns what `GET` returns. `invoke_verb` of an action is a tool error
    whose structured content is the problem the same token's `POST` receives, `403` `delegation-bound`, and the
    object the action would write is unchanged. An action the subject may not execute also answers
@@ -410,7 +410,7 @@ The new ids are registered in `conformance/src/checkdocs.rs` and `conformance/sr
   there. The Delegation draft gets the two clauses of D10 d.
 - **Declaring the auth fields on `restact.mcp.call_tool`**, keeping its direct `authenticate_request` call. It
   records the same values and is the one option that leaves ADR-0100 D4 as written, but on a span that queries and
-  alerts written for `/v1` do not read. It also keeps the
+  alerts written for `/act` do not read. It also keeps the
   facet the one authenticating site exempt from the structural pin and from `record_auth_success`'s span assertion,
   and keeps the span-local `enduser.id` path that D8 removes.
 
@@ -426,7 +426,7 @@ The new ids are registered in `conformance/src/checkdocs.rs` and `conformance/sr
 - ADR-0109 D5's "before existence" no longer holds at the facet: a read-only delegated `invoke_verb` of an undeployed
   route answers `404`, where the same token's HTTP `POST` answers `delegation-bound`. Both drafts say so (D10 b and
   d). A route's existence and kind were already public (D3).
-- The facet's telemetry takes the `/v1` shape (D8): `restact.mcp.call_tool` loses its `enduser.id` field and gains a
+- The facet's telemetry takes the `/act` shape (D8): `restact.mcp.call_tool` loses its `enduser.id` field and gains a
   `restact.auth` child. A query that read `enduser.id` off `restact.mcp.call_tool` reads it off `restact.auth` or
   the log records instead.
 - The read-only rule for an invocation is checked in two places in the reference host, the HTTP verb arm and the
@@ -461,7 +461,7 @@ The new ids are registered in `conformance/src/checkdocs.rs` and `conformance/sr
   Conformance cell 1 pins the facet's outcome against the HTTP one for each kind.
 - **Reads are the subject's.** A read-only grant is no confidentiality bound. That is ADR-0109's v1 decision, and
   `delegated-prefixes` is the named place to narrow it.
-- **Telemetry carries the grant id** for a facet call, as it does for `/v1`. Telemetry is operator data; the grant id
+- **Telemetry carries the grant id** for a facet call, as it does for `/act`. Telemetry is operator data; the grant id
   still never appears in `meta`, provenance or any response.
 
 ## Rulings
@@ -506,7 +506,7 @@ would save B5 but keep the approved text off the drafts while the host work runs
   - telemetry in `host/tests/adr0100_c8_mcp_enduser.rs` (an `otel` test): a delegated facet call's trace has one
     `restact.auth` span, a child of `restact.mcp.call_tool`, carrying `enduser.id`, `restact.caller.kind =
     delegated`, `restact.auth.actor` and `restact.auth.grant_id`; with `RESTACT_ACCESS_LOG=1` the facet's access
-    record carries `enduser.id`, `restact.auth.actor` and `restact.auth.grant_id`, as the same token's `/v1` access
+    record carries `enduser.id`, `restact.auth.actor` and `restact.auth.grant_id`, as the same token's `/act` access
     record does; the existing subject and anonymous cases stay as they are, and the module doc is rewritten (D8);
   - in `host/src/tests/spans_tests.rs`: `mcp_call_tool_span_is_a_child_of_http_server_only` keeps its parent
     assertion and replaces its "no `restact.auth` span on the MCP path" assertion (`:3348-3353`) with "exactly one,
