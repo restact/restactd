@@ -117,10 +117,13 @@ fn soon() -> Option<Instant> {
     Some(Instant::now() + Duration::from_secs(60))
 }
 
-type Blob = Arc<dyn Fn(&str) -> io::Result<Option<Vec<u8>>> + Send + Sync>;
+/// What a read of the stored component answers.
+type BlobRead = io::Result<Option<Vec<u8>>>;
+
+type Blob = Arc<dyn Fn(&str) -> BlobRead + Send + Sync>;
 
 /// Serves `bytes` for any sha and counts the reads.
-fn blob_of(bytes: &[u8]) -> (impl Fn(&str) -> io::Result<Option<Vec<u8>>> + Send + Sync, Arc<AtomicUsize>) {
+fn blob_of(bytes: &[u8]) -> (impl Fn(&str) -> BlobRead + Send + Sync, Arc<AtomicUsize>) {
     let n = Arc::new(AtomicUsize::new(0));
     let (b, c) = (bytes.to_vec(), n.clone());
     (
@@ -534,7 +537,7 @@ fn ask<'s, 'e>(
     sha: &'e str,
     who: &'static str,
     secs: u64,
-    blob: &'e (dyn Fn(&str) -> io::Result<Option<Vec<u8>>> + Sync),
+    blob: &'e (dyn Fn(&str) -> BlobRead + Sync),
 ) -> std::thread::ScopedJoinHandle<'s, (Answer, Duration)> {
     t.spawn(move || {
         let start = Instant::now();
@@ -972,7 +975,7 @@ fn reload_askers_share_one_read_of_the_component() {
 /// A component that cannot be read is every asker's answer after one read, and the next ask reads again.
 fn reload_askers_share_a_failed_read_that_is_not_kept() {
     let sha_other = hex_of(&wat_unique(45));
-    type Read = Box<dyn Fn() -> io::Result<Option<Vec<u8>>> + Send + Sync>;
+    type Read = Box<dyn Fn() -> BlobRead + Send + Sync>;
     let too_big = move || {
         let class = crate::store::BlobClass::Component;
         Err(crate::store::blob_oversize_error(&sha_other, class, class.ceiling() + 1))
