@@ -94,4 +94,4 @@ Accepted by Chris Byrd. GC reference types (`externref`) are refused at deploy a
 
 ## The component model's map type is pinned off
 
-Accepted by Chris Byrd. Wasmtime 52 turns the component model's `map<K, V>` type on by default. It is pinned off, so an upload that uses one is refused `invalid-component` (400), as before. No interface in `wit/` uses a map. Turning it on needs its own decision.
+Wasmtime 52 turns the component model's `map<K, V>` type on by default. It is pinned off, so an upload that uses one is refused `invalid-component` (400), as before. No interface in `wit/` uses a map. Turning it on needs its own decision.
