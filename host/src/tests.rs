@@ -302,6 +302,9 @@ pub(crate) mod object_delete_tests;
 // A cascading object DELETE over an elevated verb, and the authority the cascade needs (ADR-0217).
 #[cfg(test)]
 pub(crate) mod elevated_delete_tests;
+// The order of the steps of an object delete under strict binding.
+#[cfg(test)]
+pub(crate) mod delete_order_tests;
 // ADR-0127 phase B: object.remove / object.remove-at at the verb tier.
 #[cfg(test)]
 pub(crate) mod object_remove_tests;

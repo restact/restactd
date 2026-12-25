@@ -90,11 +90,44 @@ fn norm_number(n: &Number) -> Result<Number, CanonicalError> {
     }
 }
 
-/// The RFC 8785 canonical form of `v` as UTF-8 bytes.
-pub(crate) fn canonical_json(v: &Value) -> Result<Vec<u8>, CanonicalError> {
+/// Where the canonical writer puts its text: a buffer, or a count of the bytes.
+trait Sink {
+    fn push_str(&mut self, s: &str);
+    fn push(&mut self, c: char);
+}
+
+impl Sink for String {
+    fn push_str(&mut self, s: &str) {
+        String::push_str(self, s);
+    }
+    fn push(&mut self, c: char) {
+        String::push(self, c);
+    }
+}
+
+struct ByteCount(usize);
+
+impl Sink for ByteCount {
+    fn push_str(&mut self, s: &str) {
+        self.0 += s.len();
+    }
+    fn push(&mut self, c: char) {
+        self.0 += c.len_utf8();
+    }
+}
+
+/// The RFC 8785 canonical form of `v`.
+pub(crate) fn canonical_json(v: &Value) -> String {
     let mut out = String::new();
-    write_value(v, &mut out)?;
-    Ok(out.into_bytes())
+    write_value(v, &mut out);
+    out
+}
+
+/// The length in bytes of [`canonical_json`], without building it.
+pub(crate) fn canonical_json_len(v: &Value) -> usize {
+    let mut out = ByteCount(0);
+    write_value(v, &mut out);
+    out.0
 }
 
 /// [`canonical_json`] of an attribute map, without cloning it into a `Value` first.
@@ -104,7 +137,7 @@ pub(crate) fn canonical_json_map(m: &std::collections::BTreeMap<String, Value>) 
     out.into_bytes()
 }
 
-fn write_map(mut entries: Vec<(&str, &Value)>, out: &mut String) {
+fn write_map(mut entries: Vec<(&str, &Value)>, out: &mut impl Sink) {
     entries.sort_by(|a, b| a.0.encode_utf16().cmp(b.0.encode_utf16()));
     out.push('{');
     for (i, (k, x)) in entries.into_iter().enumerate() {
@@ -113,17 +146,16 @@ fn write_map(mut entries: Vec<(&str, &Value)>, out: &mut String) {
         }
         write_string(k, out);
         out.push(':');
-        // Infallible by construction: `write_value` only errors for NaN/inf, which a `Value` cannot hold.
-        let _ = write_value(x, out);
+        write_value(x, out);
     }
     out.push('}');
 }
 
-fn write_value(v: &Value, out: &mut String) -> Result<(), CanonicalError> {
+fn write_value(v: &Value, out: &mut impl Sink) {
     match v {
         Value::Null => out.push_str("null"),
         Value::Bool(b) => out.push_str(if *b { "true" } else { "false" }),
-        Value::Number(n) => write_number(n, out)?,
+        Value::Number(n) => write_number(n, out),
         Value::String(s) => write_string(s, out),
         Value::Array(a) => {
             out.push('[');
@@ -131,16 +163,15 @@ fn write_value(v: &Value, out: &mut String) -> Result<(), CanonicalError> {
                 if i > 0 {
                     out.push(',');
                 }
-                write_value(x, out)?;
+                write_value(x, out);
             }
             out.push(']');
         }
         Value::Object(o) => write_map(o.iter().map(|(k, v)| (k.as_str(), v)).collect(), out),
     }
-    Ok(())
 }
 
-fn write_string(s: &str, out: &mut String) {
+fn write_string(s: &str, out: &mut impl Sink) {
     out.push('"');
     for c in s.chars() {
         match c {
@@ -158,17 +189,12 @@ fn write_string(s: &str, out: &mut String) {
     out.push('"');
 }
 
-fn write_number(n: &Number, out: &mut String) -> Result<(), CanonicalError> {
-    // Total over every integer (digits as is): `normalize_value` is the one place a value is
-    // refused, so a size or ETag computation can never fall back to a sentinel.
-    if n.is_i64() || n.is_u64() {
-        out.push_str(&n.to_string());
-        return Ok(());
+/// Total: `normalize_value` is the one place a value is refused. An integer keeps its digits as they are.
+fn write_number(n: &Number, out: &mut impl Sink) {
+    match n.as_f64() {
+        Some(f) if n.is_f64() && f.is_finite() => out.push_str(&es6_f64(f)),
+        _ => out.push_str(&n.to_string()),
     }
-    let f = n.as_f64().filter(|f| f.is_finite());
-    let Some(f) = f else { return err("non-finite number") };
-    out.push_str(&es6_f64(f));
-    Ok(())
 }
 
 /// ECMAScript `Number::toString` for a finite double (RFC 8785 section 3.2.2.3). `ryu` yields the

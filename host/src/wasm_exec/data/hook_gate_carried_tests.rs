@@ -159,7 +159,8 @@ impl Rig {
                 &mut |_| Ok(()),
                 &mut |_| Ok(()),
             )
-            .expect("alice may delete");
+            .expect("alice may delete")
+            .expect("an object was deleted");
         between();
         on_object_delete(self.exec.ctx(), child, Some("alice"), handed);
         let ev = rx.try_recv().expect("the onDelete event was published");
@@ -255,7 +256,8 @@ fn object_delete_locked_hands_back_the_read_set_and_not_the_object() {
                 &mut |_| Ok(()),
                 &mut |_| Ok(()),
             )
-            .expect("alice may delete");
+            .expect("alice may delete")
+            .expect("an object was deleted");
         let want = crate::policy::PreDeleteRead::from_atoms(vec![
             crate::policy::ReadAtom::Sub("alice".into()),
             crate::policy::ReadAtom::Sub("bob".into()),
