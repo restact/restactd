@@ -2340,6 +2340,83 @@ mod tests {
         .await;
     }
 
+    /// Every statement that reads the log and the marks takes `event_log` first, the order of the reset's TRUNCATE,
+    /// so a reader and a reset cannot each hold the table the other waits for. Each call is stopped at `event_log`
+    /// and must not hold the marks there: as the connection's first use of the statement, and once it is prepared,
+    /// under both plan modes, since PostgreSQL takes a cached plan's locks in an order of its own.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn pg_readers_of_the_log_and_the_marks_lock_the_log_first() {
+        type Call = fn(&PgEventTransport);
+        let calls: [(&str, Call); 5] = [
+            ("replay", |t| {
+                let _ = t.replay("pgev/order", 1, 16, 1024);
+            }),
+            ("deleted_after", |t| {
+                let _ = t.deleted_after("pgev/order", 1);
+            }),
+            ("deleted_since", |t| {
+                let _ = t.deleted_since(&["pgev/order".to_string()], 1);
+            }),
+            ("publish_unless_deleted_since", |t| {
+                let _ = t.publish_unless_deleted_since("pgev/order", "onChange", "{}", i64::MAX as u64);
+            }),
+            ("publish", |t| {
+                let _ = t.publish("pgev/order", "onChange", "{}", None);
+            }),
+        ];
+        scratch_nodes(2, |url| async move {
+            let mut locker = conn(&url).await;
+            let mut wrong = Vec::new();
+            for mode in ["force_custom_plan", "force_generic_plan"] {
+                sqlx::query(sqlx::AssertSqlSafe(format!(
+                    "DO $$ BEGIN EXECUTE format('ALTER DATABASE %I SET plan_cache_mode = {mode}', current_database()); END $$"
+                )))
+                .execute(&mut locker)
+                .await
+                .expect("plan mode");
+                let pg = node(&url, big_bounds());
+                for (name, call) in calls {
+                    for prepared in [false, true] {
+                        if prepared {
+                            // More calls than the pool has connections, so each of them holds the statement.
+                            (0..24).for_each(|_| call(&pg.event_transport));
+                        }
+                        sqlx::query("BEGIN").execute(&mut locker).await.expect("begin");
+                        sqlx::query("LOCK TABLE event_log IN ACCESS EXCLUSIVE MODE").execute(&mut locker).await.expect("lock");
+                        let t = pg.event_transport.clone();
+                        let reader = std::thread::spawn(move || call(&t));
+                        let deadline = std::time::Instant::now() + Duration::from_secs(20);
+                        let holds_marks: bool = loop {
+                            let waiting: Option<bool> = sqlx::query_scalar(
+                                "SELECT EXISTS (SELECT 1 FROM pg_locks m WHERE m.pid = w.pid AND m.granted \
+                                                AND m.relation = 'event_prune_marks'::regclass) \
+                                 FROM pg_locks w WHERE NOT w.granted AND w.relation = 'event_log'::regclass LIMIT 1",
+                            )
+                            .fetch_optional(&mut locker)
+                            .await
+                            .expect("locks");
+                            if let Some(holds) = waiting {
+                                break holds;
+                            }
+                            assert!(
+                                std::time::Instant::now() < deadline && !reader.is_finished(),
+                                "{name} ({mode}, prepared: {prepared}) never waited for event_log"
+                            );
+                            tokio::time::sleep(Duration::from_millis(10)).await;
+                        };
+                        sqlx::query("ROLLBACK").execute(&mut locker).await.expect("rollback");
+                        reader.join().expect("the reader");
+                        if holds_marks {
+                            wrong.push(format!("{name} ({mode}, prepared: {prepared})"));
+                        }
+                    }
+                }
+            }
+            assert!(wrong.is_empty(), "these lock event_prune_marks before event_log: {wrong:#?}");
+        })
+        .await;
+    }
+
     /// After a reset with nothing published since, a new subscription starts at the ledger's `trimmed_to`
     /// (above every pre-reset seq), not at 0, so a pre-reset event still held by a lagging node loses.
     /// Kills: a head taken from `max(event_log.seq)` alone (0 on an emptied log).

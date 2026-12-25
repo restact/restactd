@@ -526,7 +526,7 @@ impl PgStore {
             .collect::<io::Result<_>>()?;
         let pool = self.backend.pool();
         let deletes: Vec<String> = deletes.to_vec();
-        self.backend.block(async move {
+        let drifted = self.backend.block(async move {
             // A repeat write by the owner the row already has moves no count: one statement, no
             // transaction. The WHERE is judged on the locked row, so a racing owner change makes
             // it match nothing and the write falls through to the full path below.
@@ -545,9 +545,10 @@ impl PgStore {
                 .await
                 .map_err(map_blob_write_err)?;
                 if updated.rows_affected() == 1 {
-                    return Ok(());
+                    return Ok(false);
                 }
             }
+            let mut drifted = false;
             let mut tx = pool.begin().await.map_err(to_io)?;
             let keys: Vec<String> = rows.iter().map(|(k, _, _, _)| k.clone()).chain(deletes.iter().cloned()).collect();
             // A path with no row yet has nothing to lock, so a racing creator could slip in between the
@@ -668,9 +669,7 @@ impl PgStore {
                     .fetch_optional(&mut *tx)
                     .await
                     .map_err(to_io)?;
-                    if before.is_some_and(|(n, b)| n + *dn < 0 || b.saturating_add(db) < 0) {
-                        warn_count_drift();
-                    }
+                    drifted |= before.is_some_and(|(n, b)| n + *dn < 0 || b.saturating_add(db) < 0);
                 }
             }
             // The blob rows go last (rows, then owner counts, then blobs) and in sha order, in one
@@ -709,8 +708,12 @@ impl PgStore {
                     .map_err(to_io)?;
             }
             tx.commit().await.map_err(to_io)?;
-            Ok(())
-        })
+            Ok(drifted)
+        })?;
+        if drifted {
+            warn_count_drift();
+        }
+        Ok(())
     }
 }
 
@@ -1382,7 +1385,7 @@ impl Store for PgStore {
     fn delete_attrs(&self, object_path: &str) -> io::Result<()> {
         let pool = self.backend.pool();
         let key = object_path.to_string();
-        self.backend.block(async move {
+        let drifted = self.backend.block(async move {
             // The "before" values are absent for a counts row this statement stored or could not see at its start.
             let before: Option<(Option<i64>, Option<i64>, i64)> =
                 sqlx::query_as(sqlx::AssertSqlSafe(delete_attrs_sql()))
@@ -1390,11 +1393,12 @@ impl Store for PgStore {
                     .fetch_optional(&pool)
                     .await
                     .map_err(to_io)?;
-            if before.is_some_and(|(n, b, c)| n.is_some_and(|n| n < 1) || b.is_some_and(|b| b < c)) {
-                warn_count_drift();
-            }
-            Ok(())
-        })
+            Ok(before.is_some_and(|(n, b, c)| n.is_some_and(|n| n < 1) || b.is_some_and(|b| b < c)))
+        })?;
+        if drifted {
+            warn_count_drift();
+        }
+        Ok(())
     }
 
     fn object_cap(&self) -> Option<u64> {
@@ -3754,6 +3758,100 @@ mod tests {
             assert_eq!(s.owner_object_count(owner).unwrap(), 0, "no row is left: count of {owner}");
         }
         crate::tests::blob_gc_tests::sc::finish(&*s, &tag, &[path]);
+    }
+
+    /// The drift warning is judged on the tally the removal changed, not on the one it saw before it waited for
+    /// another node's transaction: silent when the tally counts the row, logged when it does not.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn pg_oc_the_drift_warning_judges_the_tally_a_removal_waited_for() {
+        use tracing_subscriber::layer::SubscriberExt as _;
+        struct Case {
+            name: &'static str,
+            /// The other node moves the object to bob while the removal waits; otherwise it is bob's from the start.
+            moved: bool,
+            /// Bob's count when the removal starts, and as the other node commits it.
+            count: (i64, i64),
+            batch: bool,
+            warns: bool,
+        }
+        let case = |name, moved, count, batch, warns| Case { name, moved, count, batch, warns };
+        let cases = [
+            case("moved, counted", true, (0, 1), false, false),
+            case("moved, not counted", true, (1, 0), false, true),
+            case("lowered to zero", false, (1, 0), false, true),
+            case("raised from zero", false, (0, 1), false, false),
+            case("batch, moved, counted", true, (0, 1), true, false),
+            case("batch, lowered to zero", false, (1, 0), true, true),
+            case("batch, raised from zero", false, (0, 1), true, false),
+        ];
+        let Some(url) = oc_url("pg_oc_the_drift_warning_judges_the_tally_a_removal_waited_for") else { return };
+        // A database of its own, so only this test's removal can be the backend seen waiting below.
+        let mut units = crate::pg::test_support::reserve(crate::pg::test_support::POOLS_WEIGHT + 3);
+        let drop_unit = units.split(1);
+        let _units = crate::pg::test_support::scope(units);
+        let (url, _drop) = crate::pg::test_support::scratch_database(&url, "pgoc", drop_unit).await;
+        let s = oc_store(&url, None);
+        let mut other = crate::pg::test_support::raw_connect(&url).await.expect("connect");
+        let row = |o: &str| crate::store::Attrs::from([("$owner".to_string(), o.into())]);
+        const SET_COUNT: &str = "INSERT INTO object_counts (owner, n, bytes) VALUES ($1, $2, 0) \
+             ON CONFLICT (owner) DO UPDATE SET n = EXCLUDED.n";
+        let mut wrong = Vec::new();
+        for (i, c) in cases.iter().enumerate() {
+            let (alice, bob, path) = (format!("alice{i}"), format!("bob{i}"), format!("drift{i}/a"));
+            s.put_attrs(&path, &row(if c.moved { &alice } else { &bob })).unwrap();
+            sqlx::query(SET_COUNT).bind(&bob).bind(c.count.0).execute(&mut other).await.unwrap();
+
+            sqlx::query("BEGIN").execute(&mut other).await.unwrap();
+            if c.moved {
+                sqlx::query("UPDATE object_attrs SET attrs = $2 WHERE object_path = $1")
+                    .bind(&path)
+                    .bind(serde_json::to_value(row(&bob)).unwrap())
+                    .execute(&mut other)
+                    .await
+                    .unwrap();
+            }
+            sqlx::query(SET_COUNT).bind(&bob).bind(c.count.1).execute(&mut other).await.unwrap();
+
+            let layer = crate::telemetry::test_capture::CaptureLayer::new();
+            let (remover, target, batch, seen) = (s.clone(), path.clone(), c.batch, layer.clone());
+            let removal = std::thread::spawn(move || {
+                let _g = tracing::subscriber::set_default(tracing_subscriber::registry().with(seen));
+                if batch {
+                    remover.put_delete_batch(&[], &[target])
+                } else {
+                    remover.delete_attrs(&target)
+                }
+            });
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+            loop {
+                let blocked: i64 = sqlx::query_scalar(
+                    "SELECT count(*) FROM pg_locks WHERE NOT granted AND locktype = 'transactionid' \
+                     AND pg_backend_pid() = ANY (pg_blocking_pids(pid))",
+                )
+                .fetch_one(&mut other)
+                .await
+                .unwrap();
+                if blocked > 0 {
+                    break;
+                }
+                assert!(
+                    std::time::Instant::now() < deadline && !removal.is_finished(),
+                    "{}: the removal never waited",
+                    c.name
+                );
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+            sqlx::query("COMMIT").execute(&mut other).await.unwrap();
+            removal.join().expect("the removal thread").expect("the removal");
+
+            assert!(s.get_attrs(&path).unwrap().is_empty(), "{}: the row is gone", c.name);
+            assert_eq!(s.owner_object_count(&bob).unwrap(), 0, "{}: the stored count", c.name);
+            let warned = layer.all_text().contains("the tally has drifted");
+            if warned != c.warns {
+                wrong.push(format!("{}: warned {warned}", c.name));
+            }
+        }
+        assert!(wrong.is_empty(), "{wrong:?}");
     }
 
     /// The server's lock table is shared by every node, so a delete must not fill it with one lock for each
