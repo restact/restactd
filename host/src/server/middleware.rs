@@ -195,9 +195,8 @@ enum CorsList {
 
 /// The REST:ACT CORS Header Fields registry (restact/restact, `registries/cors-header-fields.md`), the one source
 /// of both lists (ADR-0213): (field, list, the feature token the row binds under; `None` binds every host).
-/// The registry lets a server add fields: `restact-warning` is this host's own, and MCP requires `mcp-method` and
-/// `mcp-name` from revision `2026-07-28` on. `content-disposition` binds every host, not its registry token:
-/// script-capable blobs and verb output carry it without that feature.
+/// The registry lets a server add fields: `restact-warning` is this host's own. `content-disposition` binds every
+/// host, not its registry token: script-capable blobs and verb output carry it without that feature.
 const CORS_FIELDS: &[(&str, CorsList, Option<&str>)] = &[
     ("authorization", CorsList::Allow, None),
     ("content-type", CorsList::Allow, None),

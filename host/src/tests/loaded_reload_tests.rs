@@ -506,7 +506,7 @@ async fn w8_an_anonymous_deploy_on_an_open_host_charges_the_anonymous_key() {
     let (status, text) = req(
         &st,
         "POST",
-        &format!("/act/modules?verb={}&wall_ms=30000", route("anon")),
+        &format!("/act/modules?verb={}&kind=action&wall_ms=30000", route("anon")),
         None,
         "application/wasm",
         bytes.clone(),
@@ -544,7 +544,7 @@ async fn w8_a_deploy_by_a_named_caller_over_http_charges_that_caller() {
     let (status, text) = req(
         &st,
         "POST",
-        &format!("/act/modules?verb={}&wall_ms=30000", route("named")),
+        &format!("/act/modules?verb={}&kind=action&wall_ms=30000", route("named")),
         Some("alice"),
         "application/wasm",
         bytes.clone(),

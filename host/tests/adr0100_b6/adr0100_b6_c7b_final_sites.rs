@@ -116,7 +116,7 @@
 //!
 //! **F-1 -- a deployer can put a raw newline in a route, and FOUR
 //! lifecycle lines echo the route unescaped.** Live: `POST
-//! /act/modules?verb=c7b%0Afatal%20x:go` answers `201`. `:230`/`:283`/`:288`/`:292`
+//! /act/modules?verb=c7b%0Afatal%20x:go&kind=action` answers `201`. `:230`/`:283`/`:288`/`:292`
 //! print `'{route}'` verbatim, so in TEXT mode a blob fault (or a registry
 //! reload, `:230`) on that verb prints a second, deployer-authored line
 //! (`fatal x:go'`). The guest target keeps it off any exporter and JSON mode

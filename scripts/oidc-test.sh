@@ -170,7 +170,7 @@ AH=(-H "Authorization: Bearer $VALID")
 BOBH=(-H "Authorization: Bearer $VALID_BOB")
 
 say "Valid OIDC token establishes the principal (subject/roles/scopes)"
-code "upload who:me (alice, public exec)" 201 "${AH[@]}" -X POST --data-binary @"$IDENT" "$B/act/modules?verb=who:me&exec=public&$WALL"
+code "upload who:me (alice, public exec)" 201 "${AH[@]}" -X POST --data-binary @"$IDENT" "$B/act/modules?verb=who:me&kind=action&exec=public&$WALL"
 A1="$(call "${AH[@]}" -X POST --data-binary 'whoami' "$B/act/who:me")"; A2="$(call "${AH[@]}" -X POST --data-binary 'whoami' "$B/act/who:me")"
 B1="$(call "${BOBH[@]}" -X POST --data-binary 'whoami' "$B/act/who:me")"
 is_pw "alice sees a pairwise subject" "$A1"
@@ -184,7 +184,7 @@ body "alice's claims are withheld by default" "<none>" "${AH[@]}" -X POST --data
 body "anonymous sees 'anonymous'" "anonymous" -X POST --data-binary 'whoami' "$B/act/who:me"
 
 say "MOO ownership: the verified subject owns its uploads"
-code "upload secret:op owner=alice"   201 "${AH[@]}"   -X POST --data-binary @"$DEMO" "$B/act/modules?verb=secret:op&exec=owner&$WALL"
+code "upload secret:op owner=alice"   201 "${AH[@]}"   -X POST --data-binary @"$DEMO" "$B/act/modules?verb=secret:op&kind=action&exec=owner&$WALL"
 code "alice (owner) -> 200"           200 "${AH[@]}"   -X POST --data-binary 'echo hi' "$B/act/secret:op"
 code "bob (verified, not owner) -> 403" 403 "${BOBH[@]}" -X POST --data-binary 'echo hi' "$B/act/secret:op"
 code "anonymous (no token) -> 401"    401 -X POST --data-binary 'echo hi' "$B/act/secret:op"

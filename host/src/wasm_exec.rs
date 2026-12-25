@@ -4259,7 +4259,7 @@ impl HostState {
                 let _held = lock.lock_safe();
                 match ctx.store.get_attrs(path) {
                     Ok(m) => m,
-                    Err(e) => return Err(ie("internal", format!("object load failed: {e}"))),
+                    Err(e) => return Err(invoke_error_to_ie(store_fault(path, "read", &e))),
                 }
             };
             d.foreign.insert(
@@ -5846,7 +5846,8 @@ fn clip_detail(detail: &str) -> &str {
 
 /// The codes the host itself minted anywhere in one request tree, each with the details it gave,
 /// so a verb that propagates a refusal can be told from one that forges the code. Every error the
-/// host hands a guest is recorded (`ie`, the frame records below); a guest-returned error is never.
+/// host hands a guest under a code a verb may not raise is recorded (`ie`, the frame records below); a guest-returned
+/// error is never.
 #[derive(Default)]
 struct TreeRefusals {
     minted: std::collections::HashMap<String, Vec<String>>,
@@ -5861,6 +5862,11 @@ impl TreeRefusals {
     }
 
     fn record(&mut self, code: &str, detail: &str) {
+        // Only a code a verb may not raise is ever looked up. A native verb can pass on any code its child made up, so
+        // keeping the others would let the record grow with every call.
+        if !self.reserves(code) {
+            return;
+        }
         let detail = clip_detail(detail);
         let details = self.minted.entry(code.to_string()).or_default();
         if details.len() < MAX_DETAILS_PER_CODE && !details.iter().any(|d| d == detail) {
@@ -10411,6 +10417,34 @@ mod frame_boundary_tests {
         let want: Vec<String> = (0..MAX_DETAILS_PER_CODE).map(|i| format!("answered {i}")).collect();
         assert_eq!(t.minted["ancestor-claim"], want);
         assert_eq!(t.mark(), MAX_DETAILS_PER_CODE);
+    }
+
+    /// A native verb that passes on its child's errors brings codes the child made up: none is kept, however many
+    /// come, and a refusal of the host's own is still found after them.
+    #[test]
+    fn made_up_codes_never_grow_the_record() {
+        for checked in [false, true] {
+            let mut t = TreeRefusals::new(checked);
+            t.record("quota", "before");
+            for i in 0..1000 {
+                t.record(&format!("made-up-{i}"), "d");
+            }
+            // The runner codes `raised_by_verb` asks about are reserved, so they are kept too.
+            for code in ["ancestor-claim", "cpu-budget", "memory-limit", "internal"] {
+                t.record(code, "after");
+                assert_eq!(t.attested_detail(code, "").as_deref(), Some("after"), "{code}");
+                assert!(t.holds(code, "after"), "{code}");
+            }
+            let mut kept: Vec<&str> = t.minted.keys().map(String::as_str).collect();
+            kept.sort_unstable();
+            assert_eq!(
+                kept,
+                ["ancestor-claim", "cpu-budget", "internal", "memory-limit", "quota"],
+                "checked={checked}"
+            );
+            assert_eq!(t.mark(), if checked { 5 } else { 0 });
+            assert_eq!(t.attested_detail("quota", "").as_deref(), Some("before"));
+        }
     }
 
     /// A detail that quotes a guest's text is cut once, so the guest and the record hold the same words and a

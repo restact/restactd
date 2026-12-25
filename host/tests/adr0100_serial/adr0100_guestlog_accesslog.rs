@@ -1505,7 +1505,7 @@ fn adr0100_fix_t_b4b_jwt_subject_with_embedded_status_stays_one_token_r8() {
 // never the object path — review Question 3, `201` measured live) must not
 // let the marker's `route=` field forge the very abuse signal D6's marker
 // exists to carry. Review B4(b), reproduced live at d26982d:
-//   deploy ?verb=inj n=0 reason=none window=99999s/{id}:noisy -> 201
+//   deploy ?verb=inj&kind=action n=0 reason=none window=99999s/{id}:noisy -> 201
 //   POST /act/inj%20n=0%20reason=none%20window=99999s/x:noisy  -> 200
 //   -> telemetry: guest log dropped route=inj n=0 reason=none \
 //        window=99999s/{id}:noisy n=1 reason=size window=60s
