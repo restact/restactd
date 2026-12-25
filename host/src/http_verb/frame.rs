@@ -61,6 +61,8 @@ pub(crate) struct HttpEntry {
     verified: bool,
     /// The path and query of the request URL, which a route entry's relative `Location` resolves against.
     target: String,
+    /// Who sent a verified delivery. Only site checks see it; the delivery runs as anonymous (ADR-0221 D5).
+    sender: Option<std::sync::Arc<crate::Principal>>,
 }
 
 impl HttpEntry {
@@ -75,6 +77,7 @@ impl HttpEntry {
             query: Vec::new(),
             verified: false,
             target: String::new(),
+            sender: None,
         }
     }
 
@@ -206,6 +209,7 @@ impl HttpEntry {
             query: if self.raw_query.is_some() { Vec::new() } else { self.query.clone() },
             verified: self.verified,
             target: self.target.clone(),
+            sender: self.sender.clone(),
         }
     }
 
@@ -230,6 +234,17 @@ impl HttpEntry {
     /// Whether the parent verified this delivery.
     pub(crate) fn verified(&self) -> bool {
         self.verified
+    }
+
+    /// Record who sent a verified delivery, for site checks alone.
+    pub(crate) fn with_sender(mut self, sender: crate::Principal) -> Self {
+        self.sender = Some(std::sync::Arc::new(sender));
+        self
+    }
+
+    /// The sender of a verified delivery, if the edge recorded one.
+    pub(crate) fn sender(&self) -> Option<&std::sync::Arc<crate::Principal>> {
+        self.sender.as_ref()
     }
 
     /// Bill `account` instead of the caller's own label.
@@ -265,6 +280,12 @@ pub(crate) struct HttpOutcome {
     pub headers: Vec<(String, String)>,
     pub content_type: Option<String>,
     pub body: Vec<u8>,
+}
+
+/// The status and header fields of one answer, as a site check is shown them.
+pub(crate) struct HttpAnswer {
+    pub status: u16,
+    pub headers: Vec<(String, String)>,
 }
 
 /// What a deployed HTTP verb's record fixes for its responses: kind, accessor, redirect grant,
@@ -487,6 +508,27 @@ impl HttpFrame {
             _ => "invalid-input",
         };
         Some(InvokeError::Guest { code: code.to_string(), message: format!("the verb answered {status}") })
+    }
+
+    /// The content type the verb set, if it set one.
+    pub(crate) fn content_type(&self) -> Option<&str> {
+        self.content_type.as_deref()
+    }
+
+    /// What a site check is shown of an answer of type `media_type`: the status, and the header fields as they go
+    /// out (ADR-0221 D5). A composed frame's fields are not sent, so they are shown as set.
+    pub(crate) fn shown_answer(&self, media_type: Option<&str>) -> HttpAnswer {
+        let headers = if self.root {
+            let sent_as = media_type.unwrap_or("application/octet-stream");
+            let shown = |name: &str, value: &str| match name {
+                "content-disposition" => crate::http_util::sent_disposition(sent_as, value),
+                _ => value.to_string(),
+            };
+            self.sent_headers.iter().map(|(n, v)| (n.clone(), shown(n, v))).collect()
+        } else {
+            self.response_headers.clone()
+        };
+        HttpAnswer { status: self.status.unwrap_or(200), headers }
     }
 
     pub(crate) fn set_marks(&mut self, marks: FrameMarks) {

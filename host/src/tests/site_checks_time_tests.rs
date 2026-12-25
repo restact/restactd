@@ -370,6 +370,36 @@ fn a_lifecycle_hook_verbs_check_gains_only_the_time_its_writer_has_left() {
     assert!(seen.deadline <= start + writers, "no later than the writer's wall");
 }
 
+/// An HTTP action is judged before its commit, so the commit runs the extra time too.
+#[tokio::test]
+async fn an_http_action_accepted_past_its_wall_still_commits() {
+    if js_runner().is_none() {
+        return;
+    }
+    for extra_ms in [0, EXTRA_MS] {
+        let log = Log::default();
+        let b = under_responses("club", &log, |_| {
+            std::thread::sleep(PAST_WALL);
+            true
+        });
+        let site = host(b.site_check_time_ms(extra_ms));
+        let deploy = format!("kind=action&http=true&redirects=none&wall_ms={WALL_MS}");
+        // Creating the bound object makes the commit walk its ancestry, which a passed deadline refuses.
+        let src = r#"function handle(i){ obj.set("k", "v"); return {body: "\"ok\""}; }"#;
+        js(&site, "club/x:run", &deploy, src).await;
+        let r = post(&site, "club/x:run").await;
+        let stored = get(&site, "club/x").await;
+        if extra_ms == 0 {
+            assert_late(&r);
+            assert_eq!(stored.status, StatusCode::NOT_FOUND, "{}", stored.text);
+        } else {
+            assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+            assert_eq!(stored.json["k"], "v", "{}", stored.text);
+        }
+        assert_eq!(log.count(), 1, "extra_ms={extra_ms}");
+    }
+}
+
 #[tokio::test]
 async fn the_request_deadline_ends_the_extra_time_of_a_call() {
     let within = Duration::from_millis(2_500);
