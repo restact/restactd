@@ -149,7 +149,9 @@ pays one extra round trip and rotates the secret each run, which the host's fail
   macOS, so the kernel drops it when a process dies and a crash never wedges the grant). The client waits up to
   10 seconds, then exits 2 naming the lock file. It re-reads the secret inside the lock and never keeps it in
   memory across a release. Removing a grant takes the same lock, and the lock file is never unlinked, so a
-  refresh in flight cannot recreate a removed record.
+  refresh in flight cannot recreate a removed record. A command that changes `config.toml` or
+  `credentials.toml` holds a second lock, `config.lock` beside `config.toml`, and takes it before a grant lock,
+  never after.
 - **Save before use.** Under the lock, the file store writes a temporary file and renames it over the old one;
   the Keychain store updates the item. After the lock is released, the file store syncs the file and the
   directory, and only then is the token used. A sync can take seconds on a busy disk, so keeping it outside the

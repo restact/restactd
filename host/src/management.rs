@@ -1196,7 +1196,7 @@ pub(crate) async fn upload_module(
     raw_query: RawQuery,
     deadline: Option<axum::Extension<crate::compile_cache::sched::RequestDeadline>>,
     headers: HeaderMap,
-    body: Bytes,
+    http_util::RequestBody(body): http_util::RequestBody,
 ) -> Response {
     use tracing::Instrument as _;
     let auth_span = crate::telemetry::facade::auth_span();
