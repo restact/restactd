@@ -626,12 +626,17 @@ impl PgStore {
                     if cap_i.is_some_and(|c| *dn > c) {
                         return Err(crate::store::object_quota_error(owner));
                     }
-                    let applied: Option<i64> = sqlx::query_scalar(
-                        "INSERT INTO object_counts AS c (owner, n, bytes) \
-                         SELECT $1, GREATEST($2, 0), GREATEST($3, 0) WHERE $5::bigint IS NULL OR $3 <= $5 \
+                    // One dimension may fall while the other rises, so `held` gives the locked tally for the
+                    // drift warning, as below; the INSERT names it so that it is read before the change.
+                    let applied: Option<(Option<i64>, Option<i64>)> = sqlx::query_as(
+                        "WITH held AS (SELECT n, bytes FROM object_counts WHERE owner = $1 FOR UPDATE) \
+                         INSERT INTO object_counts AS c (owner, n, bytes) \
+                         SELECT $1, GREATEST($2, 0), GREATEST($3, 0) \
+                         WHERE ($5::bigint IS NULL OR $3 <= $5) AND (SELECT count(*) FROM held) >= 0 \
                          ON CONFLICT (owner) DO UPDATE SET n = GREATEST(c.n + $2, 0), bytes = GREATEST(c.bytes + $3, 0) \
                          WHERE ($4::bigint IS NULL OR $2 <= 0 OR c.n + $2 <= $4) \
-                           AND ($5::bigint IS NULL OR $3 <= 0 OR c.bytes + $3 <= $5) RETURNING c.n",
+                           AND ($5::bigint IS NULL OR $3 <= 0 OR c.bytes + $3 <= $5) \
+                         RETURNING (SELECT n FROM held), (SELECT bytes FROM held)",
                     )
                     .bind(owner)
                     .bind(*dn)
@@ -641,7 +646,9 @@ impl PgStore {
                     .fetch_optional(&mut *tx)
                     .await
                     .map_err(to_io)?;
-                    if applied.is_none() {
+                    if let Some((n, b)) = applied {
+                        drifted |= n.is_some_and(|n| n + *dn < 0) || b.is_some_and(|b| b.saturating_add(db) < 0);
+                    } else {
                         // Exact when the conflict branch refused (it holds the row lock); when the INSERT's
                         // own filter refused, bytes alone exceed the cap and this read only names the dimension.
                         let cur: Option<(i64, i64)> =
@@ -3772,12 +3779,18 @@ mod tests {
             name: &'static str,
             /// The other node moves the object to bob while the removal waits; otherwise it is bob's from the start.
             moved: bool,
-            /// Bob's count and bytes when the removal starts, and as the other node commits them. The object charges 10.
+            /// Bob's count and bytes when the removal starts, and as the other node commits them.
             tally: [(i64, i64); 2],
             batch: bool,
             warns: bool,
+            /// The bytes of each object the removal deletes, and of each one the same batch writes for bob.
+            deletes: &'static [i64],
+            writes: &'static [i64],
         }
-        let case = |name, moved, tally, batch, warns| Case { name, moved, tally, batch, warns };
+        let case =
+            |name, moved, tally, batch, warns| Case { name, moved, tally, batch, warns, deletes: &[10], writes: &[] };
+        let swap =
+            |name, deletes, writes, tally, warns| Case { deletes, writes, ..case(name, false, tally, true, warns) };
         const NONE: (i64, i64) = (0, 0);
         const COUNTED: (i64, i64) = (1, 10);
         const FEW_BYTES: (i64, i64) = (1, 9);
@@ -3793,6 +3806,10 @@ mod tests {
             case("batch, raised from zero", false, [NONE, COUNTED], true, false),
             case("batch, bytes lowered", false, [COUNTED, FEW_BYTES], true, true),
             case("batch, bytes raised", false, [FEW_BYTES, COUNTED], true, false),
+            swap("more bytes, count lowered", &[10, 10], &[50], [(2, 20), (0, 20)], true),
+            swap("more bytes, count raised", &[10, 10], &[50], [(0, 20), (2, 20)], false),
+            swap("more objects, bytes lowered", &[50], &[10, 10], [(1, 50), (1, 0)], true),
+            swap("more objects, bytes raised", &[50], &[10, 10], [(1, 0), (1, 50)], false),
         ];
         let Some(url) = oc_url("pg_oc_the_drift_warning_judges_the_tally_a_removal_waited_for") else { return };
         // A database of its own, so only this test's removal can be the backend seen waiting below.
@@ -3807,16 +3824,22 @@ mod tests {
              ON CONFLICT (owner) DO UPDATE SET n = EXCLUDED.n, bytes = EXCLUDED.bytes";
         let mut wrong = Vec::new();
         for (i, c) in cases.iter().enumerate() {
-            let (alice, bob, path) = (format!("alice{i}"), format!("bob{i}"), format!("drift{i}/a"));
-            ob::put(&*s, &tag, &path, "b", if c.moved { &alice } else { &bob }, 10).unwrap();
+            let (alice, bob) = (format!("alice{i}"), format!("bob{i}"));
+            let paths: Vec<String> = (0..c.deletes.len()).map(|k| format!("drift{i}/{k}")).collect();
+            for (path, bytes) in paths.iter().zip(c.deletes) {
+                ob::put(&*s, &tag, path, "b", if c.moved { &alice } else { &bob }, *bytes as u64).unwrap();
+            }
+            let row = |bytes: i64| ob::brow(&tag, "b", Some(&bob), bytes.into());
+            let writes: Vec<_> =
+                c.writes.iter().enumerate().map(|(k, bytes)| (format!("drift{i}/new{k}"), row(*bytes))).collect();
             let [before, after] = c.tally;
             sqlx::query(SET_TALLY).bind(&bob).bind(before.0).bind(before.1).execute(&mut other).await.unwrap();
 
             sqlx::query("BEGIN").execute(&mut other).await.unwrap();
             if c.moved {
                 sqlx::query("UPDATE object_attrs SET attrs = $2 WHERE object_path = $1")
-                    .bind(&path)
-                    .bind(serde_json::to_value(ob::brow(&tag, "b", Some(&bob), 10.into())).unwrap())
+                    .bind(&paths[0])
+                    .bind(serde_json::to_value(row(c.deletes[0])).unwrap())
                     .execute(&mut other)
                     .await
                     .unwrap();
@@ -3824,13 +3847,13 @@ mod tests {
             sqlx::query(SET_TALLY).bind(&bob).bind(after.0).bind(after.1).execute(&mut other).await.unwrap();
 
             let layer = crate::telemetry::test_capture::CaptureLayer::new();
-            let (remover, target, batch, seen) = (s.clone(), path.clone(), c.batch, layer.clone());
+            let (remover, targets, batch, seen) = (s.clone(), paths.clone(), c.batch, layer.clone());
             let removal = std::thread::spawn(move || {
                 let _g = tracing::subscriber::set_default(tracing_subscriber::registry().with(seen));
                 if batch {
-                    remover.put_delete_batch(&[], &[target])
+                    remover.put_delete_batch(&writes, &targets)
                 } else {
-                    remover.delete_attrs(&target)
+                    remover.delete_attrs(&targets[0])
                 }
             });
             let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
@@ -3855,9 +3878,11 @@ mod tests {
             sqlx::query("COMMIT").execute(&mut other).await.unwrap();
             removal.join().expect("the removal thread").expect("the removal");
 
-            assert!(s.get_attrs(&path).unwrap().is_empty(), "{}: the row is gone", c.name);
-            assert_eq!(s.owner_object_count(&bob).unwrap(), 0, "{}: the stored count", c.name);
-            ob::assert_bytes(&*s, &bob, 0, c.name);
+            assert!(paths.iter().all(|p| s.get_attrs(p).unwrap().is_empty()), "{}: the rows are gone", c.name);
+            let left = |tally: i64, added: i64, removed: i64| (tally + added - removed).max(0) as u64;
+            let count = left(after.0, c.writes.len() as i64, c.deletes.len() as i64);
+            assert_eq!(s.owner_object_count(&bob).unwrap(), count, "{}: the stored count", c.name);
+            ob::assert_bytes(&*s, &bob, left(after.1, c.writes.iter().sum(), c.deletes.iter().sum()), c.name);
             let warned = layer.all_text().contains("the tally has drifted");
             if warned != c.warns {
                 wrong.push(format!("{}: warned {warned}", c.name));
