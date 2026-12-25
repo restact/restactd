@@ -197,6 +197,24 @@ delete_matrix() {
   if [ "$binding" = strict ]; then
     shared_verb
     eq "[$p] strict: the verb went with the object, and so did its shared state" "<none>" "$(probe "$A" "$p/shd" "get cnt")"
+    pattern_verb() { # pattern_verb: deploy $p/shp/{id}:wrun and declare its shared cnt
+      code "[$p] deploy $p/shp/{id}:wrun" 201 "${AH[@]}" -X POST -H 'Content-Type: application/wasm' --data-binary @"$RM_PROBE" \
+        "$B/act/modules?verb=$p/shp/%7Bid%7D:wrun&kind=action&exec=public&object=allow&$WALL"
+      code "[$p] $p/shp/{id}:wrun declares the shared cnt" 204 "${AH[@]}" -X PUT -H "$JA" \
+        -d '{"dataProperties":[{"name":"cnt","scope":"shared","acl":{"read":["public"],"write":["public"]}}]}' "$B/act/$p/shp/%7Bid%7D:wrun/props"
+    }
+    put "$A" "$p/shp" '{"a":"1",'"$OPEN"'}' >/dev/null
+    pattern_verb
+    put "$A" "$p/shp/1" '{"a":"1",'"$OPEN"'}' >/dev/null
+    eq "[$p] strict: the pattern's verb stores its shared cnt" "ok" "$(probe "$A" "$p/shp/1" "set cnt 5")"
+    code "[$p] strict: that verb is removed" 204 "${AH[@]}" -X DELETE "$B/act/$p/shp/%7Bid%7D:wrun/code"
+    pattern_verb
+    eq "[$p] strict: control: removing the verb alone keeps the state" "5" "$(probe "$A" "$p/shp/1" "get cnt")"
+    code "[$p] strict: the verb is removed again" 204 "${AH[@]}" -X DELETE "$B/act/$p/shp/%7Bid%7D:wrun/code"
+    eq "[$p] strict: a verb deletes $p/shp" "ok" "$(probe "$A" "$p/home" "delat $p/shp")"
+    code "[$p] $p/shp is created again" 201 "${AH[@]}" -X PUT -H "$JA" -d '{"a":"1",'"$OPEN"'}' "$B/act/$p/shp"
+    pattern_verb
+    eq "[$p] strict: the delete cleared the state a removed verb left at the pattern" "<none>" "$(probe "$A" "$p/shp/1" "get cnt")"
   else
     eq "[$p] implicit: the verb stayed, and so did its shared state" "5" "$(probe "$A" "$p/shd" "get cnt")"
     eq "[$p] implicit: a verb deletes $p/shd" "ok" "$(probe "$A" "$p/home" "delat $p/shd")"
