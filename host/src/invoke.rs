@@ -2155,7 +2155,7 @@ fn decode_replay(stored: Vec<u8>) -> Option<(Option<String>, Vec<u8>)> {
 }
 
 /// Response marker: no media type was declared, so `application/octet-stream` is the host's fallback and
-/// not the verb's word. The `/mcp` facet classifies such a body by content.
+/// not the verb's word. The `/mcp` facet never reads such a body as JSON.
 #[derive(Clone, Copy)]
 pub(crate) struct UndeclaredMediaType;
 

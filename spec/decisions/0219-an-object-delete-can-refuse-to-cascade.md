@@ -107,7 +107,7 @@ any encoding, is now `400` `invalid-input` there, for every method but `OPTIONS`
   a native verb's property is refused like any other.
 - **Paths that name no property.** A nested verb path keeps its `501`, which is decided before the query. An unknown property
   name is `400` with the parameter, since its `404` comes only after the verb is looked up.
-- **Other names.** These routes still ignore every other query name, except `PUT …/code`, which takes none.
+- **Other names.** Refused in the same place since restactd#2576 (amendment to ADR-0216).
 
 ## References
 
