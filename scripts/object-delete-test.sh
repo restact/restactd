@@ -13,6 +13,7 @@
 # Sections per leg: discovery; delete-at and bound delete (success, 404, 403); trap-after-delete per
 # consistency level; write-after-delete conflict; strict binding refusal and pattern-record delete; the
 # shared state of a bound verb per binding mode; governing anchor; one onDelete event and one onDelete hook run; remove-bytes (content type flips, no-op ETag).
+# Repeated-delete legs: under strict binding, a DELETE at a path with no object removes the verb left there.
 # Blob-ledger legs (ADR-0152 D3, under a 100-byte RESTACT_QUOTA_STORAGE_BYTES, with RESTACT_DEMO_NATIVE=1): a blob the
 # invocation tree committed stays charged to it after a wasm or a native child removes it, and after a child whose
 # delete committed and whose shared write then failed.
@@ -196,6 +197,24 @@ delete_matrix() {
   if [ "$binding" = strict ]; then
     shared_verb
     eq "[$p] strict: the verb went with the object, and so did its shared state" "<none>" "$(probe "$A" "$p/shd" "get cnt")"
+    pattern_verb() { # pattern_verb: deploy $p/shp/{id}:wrun and declare its shared cnt
+      code "[$p] deploy $p/shp/{id}:wrun" 201 "${AH[@]}" -X POST -H 'Content-Type: application/wasm' --data-binary @"$RM_PROBE" \
+        "$B/act/modules?verb=$p/shp/%7Bid%7D:wrun&kind=action&exec=public&object=allow&$WALL"
+      code "[$p] $p/shp/{id}:wrun declares the shared cnt" 204 "${AH[@]}" -X PUT -H "$JA" \
+        -d '{"dataProperties":[{"name":"cnt","scope":"shared","acl":{"read":["public"],"write":["public"]}}]}' "$B/act/$p/shp/%7Bid%7D:wrun/props"
+    }
+    put "$A" "$p/shp" '{"a":"1",'"$OPEN"'}' >/dev/null
+    pattern_verb
+    put "$A" "$p/shp/1" '{"a":"1",'"$OPEN"'}' >/dev/null
+    eq "[$p] strict: the pattern's verb stores its shared cnt" "ok" "$(probe "$A" "$p/shp/1" "set cnt 5")"
+    code "[$p] strict: that verb is removed" 204 "${AH[@]}" -X DELETE "$B/act/$p/shp/%7Bid%7D:wrun/code"
+    pattern_verb
+    eq "[$p] strict: control: removing the verb alone keeps the state" "5" "$(probe "$A" "$p/shp/1" "get cnt")"
+    code "[$p] strict: the verb is removed again" 204 "${AH[@]}" -X DELETE "$B/act/$p/shp/%7Bid%7D:wrun/code"
+    eq "[$p] strict: a verb deletes $p/shp" "ok" "$(probe "$A" "$p/home" "delat $p/shp")"
+    code "[$p] $p/shp is created again" 201 "${AH[@]}" -X PUT -H "$JA" -d '{"a":"1",'"$OPEN"'}' "$B/act/$p/shp"
+    pattern_verb
+    eq "[$p] strict: the delete cleared the state a removed verb left at the pattern" "<none>" "$(probe "$A" "$p/shp/1" "get cnt")"
   else
     eq "[$p] implicit: the verb stayed, and so did its shared state" "5" "$(probe "$A" "$p/shd" "get cnt")"
     eq "[$p] implicit: a verb deletes $p/shd" "ok" "$(probe "$A" "$p/home" "delat $p/shd")"
@@ -342,6 +361,30 @@ kill_switch_verb_checks() {
   stop_host
 }
 
+# repeated_delete_checks LABEL ENV...: under strict binding a DELETE of a path with no object removes the verbs left
+# there, for a caller who may manage them. An implicit-binding host over the same data leaves the object's verb behind.
+repeated_delete_checks() {
+  local p="$1" A M; shift
+  A="$(mint alice)"; M="$(mint mallory)"
+  local AH=(-H "Authorization: Bearer $A") MH=(-H "Authorization: Bearer $M")
+  local BASE=(RESTACT_CONSISTENCY=conditional)
+  say "[$p] a repeated DELETE at a path with no object"
+  start_host "${BASE[@]}" RESTACT_OBJECT_BINDING=strict "$@" || return 1
+  code "[$p] seed rdel" 201 "${AH[@]}" -X PUT -H "$JA" -d '{"x":"1",'"$OPEN"'}' "$B/act/rdel"
+  code "[$p] deploy rdel:wrun" 201 "${AH[@]}" -X POST -H 'Content-Type: application/wasm' --data-binary @"$RM_PROBE" \
+    "$B/act/modules?verb=rdel:wrun&kind=action&exec=public&object=allow&$WALL"
+  restart_keep "${BASE[@]}" RESTACT_OBJECT_BINDING=implicit "$@" || return 1
+  code "[$p] an implicit-binding delete removes the object" 204 "${AH[@]}" -X DELETE "$B/act/rdel"
+  code "[$p] ...and leaves its verb" 200 "${AH[@]}" "$B/act/rdel:wrun/code"
+  restart_keep "${BASE[@]}" RESTACT_OBJECT_BINDING=strict "$@" || return 1
+  code "[$p] a caller who does not manage the verb gets not-found" 404 "${MH[@]}" -X DELETE "$B/act/rdel"
+  code "[$p] ...and the verb stands" 200 "${AH[@]}" "$B/act/rdel:wrun/code"
+  code "[$p] the manager's DELETE succeeds" 204 "${AH[@]}" -X DELETE "$B/act/rdel"
+  code "[$p] ...and the verb is gone" 404 "${AH[@]}" "$B/act/rdel:wrun/code"
+  code "[$p] a further DELETE is not-found" 404 "${AH[@]}" -X DELETE "$B/act/rdel"
+  stop_host
+}
+
 # ledger_probe TOKEN OBJECT: as probe, with the script on stdin (a script may be larger than one argument).
 ledger_probe() { curl -gs -X POST -H "Authorization: Bearer $1" -H 'Content-Type: text/plain' --data-binary @- "$B/act/$2:wrun"; }
 
@@ -426,6 +469,8 @@ run_leg "iso-strict"       conditional        strict   RESTACT_ISOLATION=process
 run_leg "iso-atomic"       atomic-invocation  implicit RESTACT_ISOLATION=process
 kill_switch_verb_checks "kill-inproc"
 kill_switch_verb_checks "kill-iso" RESTACT_ISOLATION=process
+repeated_delete_checks "repeat-inproc"
+repeated_delete_checks "repeat-iso" RESTACT_ISOLATION=process
 ledger_checks "ledger-inproc"        conditional
 ledger_checks "ledger-inproc-atomic" atomic-invocation
 ledger_checks "ledger-iso"           conditional       RESTACT_ISOLATION=process

@@ -59,6 +59,11 @@ pub(crate) struct Backend {
 }
 
 impl Backend {
+    /// The store's directory, for the filesystem backend.
+    pub(crate) fn dir(&self) -> Option<&std::path::Path> {
+        self._dir.as_ref().map(tempfile::TempDir::path)
+    }
+
     /// Removes every object whose path starts with `tag` when dropped, on a PostgreSQL backend: that
     /// database outlives the test and later suites list it, while the other stores die with it.
     pub(crate) fn scratch(&self, tag: &str) -> Scratch {

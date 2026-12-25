@@ -256,6 +256,7 @@ impl Rig {
         inner.set_egress_config(egress.clone());
         let quotas = inner.ctx().quotas().clone();
         inner.set_secrets_mount_pattern(Some(MOUNT.to_string()));
+        inner.pin_secret_seal(MOUNT);
         inner.set_secrets_backend(wrapped.clone());
         let checks = o.checks.and_then(|b| {
             let served =
@@ -2237,4 +2238,66 @@ async fn repeated_readers_entries_read_holds_anonymous_cases() {
         a_delivery_holds_its_read_permit_across_the_pre_signature_reads_and_not_the_run,
         a_full_anonymous_share_refuses_a_delivery_429_before_its_pre_signature_reads,
     );
+}
+
+// ---- a stored verb of the reserved name ----------------------------------------------------------------
+
+/// Moves the stored record of `from` to `to`, as a definition stored before the name was reserved.
+fn move_record(rig: &Rig, from: &str, to: &str) {
+    let mut rec = rig.st.store.deployment(from).expect("read").expect("record");
+    rec.route = to.to_string();
+    rig.st.store.put_deployment(&rec).expect("write");
+    rig.st.store.delete_deployment(from).expect("delete");
+    rig.st.exec.reload_all();
+}
+
+/// While a mount is set the name is reserved (ADR-0087): a stored HTTP verb or webhook receiver called `seal`
+/// is `404` before any signature check.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_stored_seal_that_is_a_webhook_receiver_is_404_before_any_signature_check() {
+    for be in BOTH {
+        let Some(rig) = Rig::open(Opts::new(be)) else { return };
+        let ns = uniq("t2330");
+        let (recv, seal_route) = (format!("{ns}:recv"), format!("{ns}:seal"));
+        let entries = format!("[{},{}]", entry(&recv, "alice"), entry(&seal_route, "alice"));
+        let reference = put_ref(&rig.st, "alice", KEY, Some(&entries)).await;
+        deploy_gated(&rig.st, "alice", &recv, &reference, "github", RUN, "&runs_as=owner").await;
+        let first = br#"{"d":1}"#;
+        let res = deliver(&rig.st, &recv, first, &github(KEY, first)).await;
+        assert_eq!(res.status, StatusCode::OK, "[{be:?}] control: the receiver runs: {}", res.text);
+        move_record(&rig, &recv, &seal_route);
+
+        let before = (rig.resolves(), rig.held("alice"));
+        let body = br#"{"d":2}"#;
+        for (what, headers) in [
+            ("signed", github(KEY, body)),
+            ("redelivered", github(KEY, body)),
+            ("signed with another key", github("another-key-of-enough-length-0123456789", body)),
+            ("unsigned", Vec::new()),
+        ] {
+            let res = deliver(&rig.st, &seal_route, body, &headers).await;
+            assert_eq!(res.status, StatusCode::NOT_FOUND, "[{be:?}] {what}: {}", res.text);
+            assert_eq!(res.code(), "not-found", "[{be:?}] {what}: {}", res.text);
+        }
+        assert_eq!((rig.resolves(), rig.held("alice")), before, "[{be:?}] no key was read and no delivery held");
+        assert_eq!(count(&rig.st, "alice", &ns).await, 1, "[{be:?}] only the control ran");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_stored_seal_that_is_an_http_verb_is_404() {
+    for be in BOTH {
+        let Some(rig) = Rig::open(Opts::new(be)) else { return };
+        let ns = uniq("t2330");
+        let (recv, seal_route) = (format!("{ns}:recv"), format!("{ns}:seal"));
+        plain(&rig.st, "alice", &recv, "action", RUN, "&http=true").await;
+        move_record(&rig, &recv, &seal_route);
+        for method in ["POST", "GET", "OPTIONS"] {
+            let uri = path_of(&seal_route);
+            let res = send(&rig.st, method, &uri, Some(&token("alice")), "application/json", b"{}".to_vec(), &[]).await;
+            assert_eq!(res.status, StatusCode::NOT_FOUND, "[{be:?}] {method}: {}", res.text);
+            assert_eq!(res.code(), "not-found", "[{be:?}] {method}: {}", res.text);
+        }
+        assert_eq!(count(&rig.st, "alice", &ns).await, 0, "[{be:?}] it did not run");
+    }
 }

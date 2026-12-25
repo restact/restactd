@@ -1,6 +1,6 @@
 //! The /act dispatcher: object listing, verb invocation, precondition refusals and accessor mapping.
 
-use crate::query_params::{builtin_refusal, request_only_refusal, ParsedQuery, QueryRefusal};
+use crate::query_params::{builtin_refusal, property_refusal, request_only_refusal, ParsedQuery, QueryRefusal};
 use crate::*;
 
 /// The query names `GET /act` takes.
@@ -154,18 +154,7 @@ pub(crate) async fn handle_act(
     // body, not the extractor's plain-text rejection, for every method alike.
     let path = match path {
         Ok(p) => p,
-        Err(rejection) => {
-            use axum::extract::{path::ErrorKind, rejection::PathRejection};
-            let detail = match &rejection {
-                PathRejection::FailedToDeserializePathParams(e)
-                    if matches!(e.kind(), ErrorKind::InvalidUtf8InPathParam { .. }) =>
-                {
-                    "object path is not valid UTF-8"
-                }
-                _ => "object path could not be read",
-            };
-            return problem(StatusCode::BAD_REQUEST, "invalid-input", detail.into(), "");
-        }
+        Err(rejection) => return http_util::unreadable_path_problem("object path", &rejection),
     };
     // ADR-0187: a verb-property route has no rule for the field, so it is refused; the other two shapes read it, and
     // from here on their response echoes it (a 401, 403 or 404 included).
@@ -239,6 +228,62 @@ fn keep_from_shared_caches(resp: &mut Response) {
     if !directives.any(|d| matches!(d.trim().to_ascii_lowercase().as_str(), "no-store" | "private")) {
         resp.headers_mut().insert(CACHE_CONTROL, HeaderValue::from_static("private, no-cache"));
     }
+}
+
+/// The dispatcher's own route.
+pub(crate) const ACT_ROUTE: &str = "/act/{*path}";
+
+/// The noun of an item route (`/act/<noun>/{id}`) whose id starts with `:`. `/a/:x` is the route `/a:x`, so such a
+/// request names a verb of the noun, not an item.
+fn verb_alias_noun(req: &axum::extract::Request) -> Option<&str> {
+    let matched = req.extensions().get::<axum::extract::MatchedPath>()?;
+    let noun = matched.as_str().strip_prefix("/act/")?.strip_suffix("/{id}")?;
+    let id = req.uri().path().strip_prefix("/act/")?.strip_prefix(noun)?.strip_prefix('/')?;
+    (id.starts_with(':') || id.get(..3).is_some_and(|c| c.eq_ignore_ascii_case("%3a"))).then_some(noun)
+}
+
+/// The route that answers `req`: the one axum matched, or the dispatcher's for a verb alias at an item route.
+pub(crate) fn answering_route(req: &axum::extract::Request) -> Option<&str> {
+    if verb_alias_noun(req).is_some() {
+        return Some(ACT_ROUTE);
+    }
+    req.extensions().get::<axum::extract::MatchedPath>().map(|m| m.as_str())
+}
+
+/// Add the item route `path` (`/act/<noun>/{id}`), which matches before the dispatcher's, and hand the dispatcher
+/// every verb alias that reaches it. The hand-over wraps `items` from outside: inside it, axum would put the item
+/// route's `Allow` on a verb's answer.
+pub(crate) fn with_item_route(
+    router: axum::Router<Arc<AppState>>,
+    state: &Arc<AppState>,
+    path: &str,
+    items: axum::routing::MethodRouter<Arc<AppState>>,
+) -> axum::Router<Arc<AppState>> {
+    let alias = axum::middleware::from_fn_with_state(state.clone(), verb_alias_or_item);
+    router.route_service(path, tower::Layer::layer(&alias, items.with_state(state.clone())))
+}
+
+async fn verb_alias_or_item(
+    State(state): State<Arc<AppState>>,
+    req: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> Response {
+    use axum::extract::{OriginalUri, RawQuery};
+    let Some(noun) = verb_alias_noun(&req).map(str::to_string) else { return next.run(req).await };
+    let dispatch = move |method: Method,
+                         state: State<Arc<AppState>>,
+                         id: Result<Path<String>, axum::extract::rejection::PathRejection>,
+                         params: Query<HashMap<String, String>>,
+                         raw_query: RawQuery,
+                         uri: OriginalUri,
+                         headers: HeaderMap,
+                         deadline: Option<axum::Extension<crate::compile_cache::sched::RequestDeadline>>,
+                         write_scope: Option<axum::Extension<crate::write_scope::RequestWriteScope>>,
+                         body: Bytes| {
+        let path = id.map(|Path(id)| Path(format!("{noun}/{id}")));
+        handle_act(method, state, path, params, raw_query, uri, headers, deadline, write_scope, body)
+    };
+    axum::handler::Handler::call(dispatch, req, state).await
 }
 
 /// How `/act/{*path}` reads a decoded tail; the one classification `handle_act` (the write-scope check) and
@@ -333,6 +378,9 @@ async fn handle_act_inner(
                 headers.get("traceparent").and_then(|v| v.to_str().ok()),
                 !principal.is_anonymous(),
             );
+            // Below a secrets mount path the path alone refuses a write, so no other reading of the body answers
+            // first (restactd#2531).
+            let below_mount = crate::secrets::is_below_mount_path(&state, &path);
             // A JSON body that repeats a member name is refused after authentication
             // (an anonymous mutation is a 401 first, body unparsed) and before any
             // authority or lookup decision.
@@ -340,7 +388,8 @@ async fn handle_act_inner(
                 if let Some(resp) = deny_anonymous_mutation(&state, &principal, &method) {
                     return resp;
                 }
-                if let Some(resp) = data_plane::refuse_repeated_member(&headers, &body, &path) {
+                if let Some(resp) = data_plane::refuse_repeated_member(&headers, &body, &path).filter(|_| !below_mount)
+                {
                     return resp;
                 }
             }
@@ -511,7 +560,12 @@ async fn handle_act_inner(
             // guest holds a slot's value and the visible surface is the native one,
             // so an accessor deployed at the slot pattern or at an ancestor is not
             // consulted and the data plane serves the request.
-            if state.accessor_dispatch && principal.sub_scope.is_none() && !crate::secrets::is_mount_path(&state, &path)
+            // Nor may an accessor receive a body sent below a slot.
+            let unwritable = below_mount && matches!(method, Method::PUT | Method::PATCH | Method::POST);
+            if state.accessor_dispatch
+                && principal.sub_scope.is_none()
+                && !crate::secrets::is_mount_path(&state, &path)
+                && !unwritable
             {
                 if let Some((kind, candidates)) = accessor_for_method(&method) {
                     // Try each candidate accessor in preference order; the first one
@@ -665,7 +719,7 @@ async fn handle_act_inner(
             // A repeated Content-Type is read first-wins by `HeaderMap::get`, so a filter
             // keyed on the last or joined value would see a different type than the host
             // acts on (#660). Refuse it here, after the same auth/M3/accessor steps.
-            if method == Method::PUT && headers.get_all(CONTENT_TYPE).iter().count() > 1 {
+            if method == Method::PUT && !below_mount && headers.get_all(CONTENT_TYPE).iter().count() > 1 {
                 let resp = problem(
                     StatusCode::UNSUPPORTED_MEDIA_TYPE,
                     "invalid-input",
@@ -802,16 +856,19 @@ async fn handle_act_inner(
     if let Some(resp) = delegation::deny_change(&deleg, &method, &route) {
         return resp;
     }
+    // The name is reserved and this is not the mount: no input is read and nothing is stored, only the
+    // access log's line is written (ADR-0087).
+    if property.is_none() && registry::is_reserved_name(state.secrets_mount.is_some(), verb) {
+        let resp = problem(StatusCode::NOT_FOUND, "not-found", "not found".into(), &route);
+        log_invocation_access(method.as_str(), &route, principal.label(), resp.status());
+        return resp;
+    }
 
     // The 405 sites below (a wrong-method invocation, a method the property does
     // not support) all get the OPTIONS method set as `Allow`.
     let allow_prop = property.clone();
-    // The query is decoded once, and only an invocation reads it.
-    let query = Arc::new(if property.is_none() {
-        ParsedQuery::parse(raw_query.as_deref().unwrap_or(""))
-    } else {
-        ParsedQuery::default()
-    });
+    // The query is decoded once. A property route reads it only to refuse it.
+    let query = Arc::new(ParsedQuery::parse(raw_query.as_deref().unwrap_or("")));
     let resp = match property {
         Some(prop) => {
             // M3: a `:verb` management mutation (PUT/DELETE on code/policy/props) is
@@ -821,11 +878,11 @@ async fn handle_act_inner(
             if let Some(resp) = deny_anonymous_mutation(&state, &principal, &method) {
                 return resp;
             }
-            // `PUT :verb/code` takes no query parameter, so any is unknown.
-            if prop == "code" && method == Method::PUT {
-                if let Some(name) = params.keys().min() {
-                    return management::unknown_param_problem(&[name.as_str()], &[], &route);
-                }
+            // No property defines a parameter. Ignored, `_cascade` would let a DELETE of the code remove a verb for a
+            // client that asked to keep it (ADR-0219).
+            if let Some(r) = property_refusal(&query) {
+                let r = if prop == "code" && method == Method::PUT { r.escaped() } else { r };
+                return http_util::query_param_problem(&route, &r);
             }
             // The management plane can do CPU-bound wasm work (compile-only source
             // validation on PUT :code) and synchronous FsStore I/O; run it off the

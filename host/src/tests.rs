@@ -95,9 +95,18 @@ pub(crate) mod probe_deadline_tests;
 /// The parent's answer to a worker's `artifact` query (ADR-0180 D2).
 #[cfg(test)]
 pub(crate) mod process_artifact_tests;
+/// Declarations of one property that match at one level apply together.
+#[cfg(test)]
+pub(crate) mod property_addup_tests;
 /// Data-property declarations of two verbs whose patterns overlap.
 #[cfg(test)]
 pub(crate) mod property_overlap_tests;
+/// The work and time declaration resolution takes beside many other verbs.
+#[cfg(test)]
+pub(crate) mod property_resolution_cost_tests;
+/// Requests are refused while a reset clears and wipes.
+#[cfg(test)]
+mod reset_readiness_tests;
 #[cfg(test)]
 pub(crate) mod response_budget_http_tests;
 #[cfg(test)]
@@ -293,6 +302,9 @@ pub(crate) mod object_delete_tests;
 // A cascading object DELETE over an elevated verb, and the authority the cascade needs (ADR-0217).
 #[cfg(test)]
 pub(crate) mod elevated_delete_tests;
+// The order of the steps of an object delete under strict binding.
+#[cfg(test)]
+pub(crate) mod delete_order_tests;
 // ADR-0127 phase B: object.remove / object.remove-at at the verb tier.
 #[cfg(test)]
 pub(crate) mod object_remove_tests;
@@ -316,6 +328,9 @@ pub(crate) mod anchor_delete_tests;
 // restactd#2262: a creation below a marked anchor and the anchor's delete take turns.
 #[cfg(test)]
 pub(crate) mod anchor_create_race_tests;
+/// restactd#2531: nothing is written below a secrets mount path.
+#[cfg(test)]
+pub(crate) mod below_slot_tests;
 // restactd#2329: a creation holds its missing parents against their creation.
 #[cfg(test)]
 pub(crate) mod creation_parent_lock_tests;
@@ -325,6 +340,8 @@ pub(crate) mod ijson_tests;
 pub(crate) mod secret_seal_authz_tests;
 #[cfg(test)]
 pub(crate) mod secret_seal_registry_tests;
+#[cfg(test)]
+pub(crate) mod secret_seal_reserved_tests;
 #[cfg(test)]
 pub(crate) mod secret_seal_tests;
 #[cfg(test)]
@@ -428,6 +445,8 @@ pub(crate) mod site_checks_response_tests;
 pub(crate) mod site_checks_result_tests;
 #[cfg(test)]
 pub(crate) mod site_checks_support;
+#[cfg(test)]
+pub(crate) mod site_checks_time_tests;
 #[cfg(test)]
 pub(crate) mod source_validate_budget_tests;
 /// restactd#183: the per-owner storage residency quota at the data plane and the embedding API.
@@ -672,6 +691,9 @@ pub(crate) mod seed_apply_tests;
 /// `Allow` on a verb path names the methods the path serves.
 #[cfg(test)]
 mod allow_head_tests;
+/// The `@shared` state a delete clears at its object's path and at the patterns anchored there.
+#[cfg(test)]
+pub(crate) mod leftover_state_tests;
 /// A policy write refused for its stored code answers as a deploy does, not as a store fault.
 #[cfg(test)]
 mod policy_write_graph_tests;

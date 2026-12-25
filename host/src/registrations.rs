@@ -19,14 +19,14 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 
-use axum::extract::{Path, State};
+use axum::extract::State;
 use axum::http::{header, HeaderMap, Method, StatusCode};
 use axum::response::{IntoResponse, Response};
 
 use crate::app_state::AppState;
 use crate::auth::Principal;
 use crate::coordinator::Claim;
-use crate::http_util::problem;
+use crate::http_util::{problem, ItemId};
 use crate::invoke::{random_op_suffix, run_wasm_blocking};
 use crate::store::{now_unix, RegistrationRecord, Store};
 use tracing::instrument::WithSubscriber as _;
@@ -705,7 +705,7 @@ async fn create_registration(
             Ok(false) => {
                 return Err(problem(StatusCode::NOT_FOUND, "not-found", format!("no readable topic at '{t}'"), noun))
             }
-            Err(_) => return Err(crate::data_plane::store_fault_problem(noun)),
+            Err(e) => return Err(crate::data_plane::read_fault_problem(noun, e)),
         }
         // Stage 2, against the attenuated REGISTRANT (subject only): the
         // authority every delivery will be checked with. Runs only for a
@@ -721,7 +721,7 @@ async fn create_registration(
                 ),
                 noun,
             )),
-            Err(_) => Err(crate::data_plane::store_fault_problem(noun)),
+            Err(e) => Err(crate::data_plane::read_fault_problem(noun, e)),
         }
     })
     .await;
@@ -1009,7 +1009,7 @@ pub(crate) async fn list_schedules(State(state): State<Arc<AppState>>, headers: 
 pub(crate) async fn schedule_item(
     method: Method,
     State(state): State<Arc<AppState>>,
-    Path(id): Path<String>,
+    ItemId(id): ItemId,
     headers: HeaderMap,
 ) -> Response {
     registration_item(state, "schedule", method, headers, id).await
@@ -1027,7 +1027,7 @@ pub(crate) async fn list_subscriptions(State(state): State<Arc<AppState>>, heade
 pub(crate) async fn subscription_item(
     method: Method,
     State(state): State<Arc<AppState>>,
-    Path(id): Path<String>,
+    ItemId(id): ItemId,
     headers: HeaderMap,
 ) -> Response {
     registration_item(state, "subscription", method, headers, id).await
@@ -1607,14 +1607,16 @@ pub(crate) fn event_read_gate(
             return if set.admits(principal) { Ok(()) } else { Err("not-readable") };
         }
     }
-    if !exec.object_directly_readable(&ev.topic, principal) {
+    // ADR-0158 D7: every event with a seq is held to the topic's floor, per subscriber, which fails closed. It
+    // is read after the read check so a change in between cannot widen the check and miss the floor, and both
+    // are one judged pass, so a reset's clear or wipe that overlaps them refuses.
+    let Ok(read) = exec.judged_topic_read(&ev.topic, Some(principal), ev.seq > 0, &mut || {}) else {
+        return Err("not-readable");
+    };
+    if !matches!(read.readable, Ok(true)) {
         return Err("not-readable");
     }
-    // ADR-0158 D7: every event with a seq is held to the topic's floor, per subscriber, which fails closed. It
-    // is read after the read check so a change in between cannot widen the check and miss the floor.
-    if ev.seq > 0
-        && crate::replay_floor::withheld_by_floor(exec.replay_floor(&ev.topic).map(Some).map_err(drop), ev.seq)
-    {
+    if ev.seq > 0 && crate::replay_floor::withheld_by_floor(read.floor.map(Some).map_err(drop), ev.seq) {
         return Err(BELOW_FLOOR);
     }
     Ok(())
@@ -1987,7 +1989,7 @@ mod r3_i1_tests {
 
     async fn call_delete_schedule(state: &Arc<AppState>, id: &str) -> (StatusCode, String) {
         let resp =
-            schedule_item(Method::DELETE, State(Arc::clone(state)), Path(id.to_string()), HeaderMap::new()).await;
+            schedule_item(Method::DELETE, State(Arc::clone(state)), ItemId(id.to_string()), HeaderMap::new()).await;
         response_parts(resp).await
     }
 
@@ -2009,7 +2011,7 @@ mod r3_i1_tests {
     }
 
     async fn delete_answer(state: &Arc<AppState>, id: &str) -> (StatusCode, Option<String>, String) {
-        let id = Path(id.to_string());
+        let id = ItemId(id.to_string());
         retry_after_of(schedule_item(Method::DELETE, State(Arc::clone(state)), id, HeaderMap::new()).await).await
     }
 

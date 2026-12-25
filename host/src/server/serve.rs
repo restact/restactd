@@ -45,7 +45,7 @@ pub(crate) async fn serve(
         return Err(BootError::refused(e));
     }
     // A site rule that would cover nothing is a fail-open (ADR-0221 D2). What this server serves is judged below.
-    if let Err(e) = site_checks::registry::SiteRegistry::validate(&builder.site_checks) {
+    if let Err(e) = site_checks::registry::SiteRegistry::validate(&builder.site_checks, builder.site_check_time_ms) {
         tracing::error!(target: telemetry::facade::TARGET_BOOT, "fatal: {e}");
         return Err(BootError::refused(e));
     }
@@ -458,6 +458,14 @@ pub(crate) async fn serve(
         })?;
     wexec.set_request_deadline_ms(request_timeout_ms);
     crate::secrets::warn_shadowed_seal(&wexec.pin_configured_secret_seal());
+    // An embedder's own verb of the reserved name would never run, so the start is refused.
+    if let Some(route) = wexec.registry().reserved_natives().first() {
+        let line = format!(
+            "fatal: the native verb {route} uses the name seal, which is reserved while RESTACT_SECRETS_MOUNT is set"
+        );
+        tracing::error!(target: telemetry::facade::TARGET_BOOT, "{line}");
+        return Err(BootError::refused(line));
+    }
     // ADR-0118 D11: the registry the boot line counts, taken here, before the executor moves.
     let precedence_registry = wexec.registry().clone();
     // The event bus (ADR-0039) is owned by the executor; grab a handle before
@@ -518,10 +526,12 @@ pub(crate) async fn serve(
     let process_isolation = isolate;
     let served =
         site_checks::registry::Served { http_verbs: http_verbs.is_some(), events: events_enabled(), process_isolation };
-    let site_checks = site_checks::registry::SiteRegistry::build(&builder.site_checks, served).map_err(|e| {
-        tracing::error!(target: telemetry::facade::TARGET_BOOT, "fatal: {e}");
-        BootError::refused(e)
-    })?;
+    let site_checks =
+        site_checks::registry::SiteRegistry::build_timed(&builder.site_checks, served, builder.site_check_time_ms)
+            .map_err(|e| {
+                tracing::error!(target: telemetry::facade::TARGET_BOOT, "fatal: {e}");
+                BootError::refused(e)
+            })?;
     wexec.set_site_checks(site_checks.clone());
     // A junk value refuses boot in either executor mode; the mode only acts under process isolation.
     let confinement_mode = match std::env::var(confine::VARIABLE) {

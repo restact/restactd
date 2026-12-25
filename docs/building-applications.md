@@ -267,7 +267,7 @@ builder = builder.register_route(
 
 The handler is a synchronous `Fn(RouteContext) -> Result<RouteResponse, RouteError>` run on the
 blocking pool (so it may `block_on` outbound I/O without starving the reactor); an `Err(RouteError)`
-maps to an `application/problem+json` response with the status you chose and the code `route-error`, so `?` works for failures. A body over the host's size limit never reaches the handler: it is answered `413` `payload-too-large`.
+maps to an `application/problem+json` response with the status you chose and the code `route-error`, so `?` works for failures. To send a code a client can act on, name a [registered one](reference/errors.md): `RouteError::new(404, "no such account").with_code("not-found")`. Use the status that code normally has. A name that is not registered is sent as `route-error`, and so are `application-error`, `cancelled` and `request-in-flight`, which only the host can state. The server logs a warning that names the route and the replaced code. A body over the host's size limit never reaches the handler: it is answered `413` `payload-too-large`.
 [`RouteContext`](../host/src/custom_routes.rs) gives it the method, path, raw query, headers (lowercased;
 `rc.header("user-agent")`), body bytes, the host-verified caller (`rc.caller()`), and a
 `RouteExecutor` (`rc.exec`), a narrowed
@@ -408,7 +408,7 @@ subject and claims; for a schedule, a subscription or a lifecycle hook it is the
 - The declared type decides what is JSON. A JavaScript or Python verb that declares no `produces` is `application/json`, so one
   that returns plain text is refused `422` at a covered address until it declares `text/plain`. A component that declares none
   is shown as `application/octet-stream` text, and its `value()` is `None`. JSON escapes in it are not decoded, and an MCP
-  client may still receive it as parsed JSON, so refuse that media type if you search for words.
+  client gets the same text as written. An escaped word can pass a search, so refuse that media type if you search for words.
 - JSON is parsed strictly, with at most 64 nesting levels, 1,048,576 values and 65,536 non-empty objects, and no repeated member
   name. An answer or stored object that does not parse, an empty one included, is refused without running a check, and so is a
   stored object nested past 64 levels. The 12 MiB cap applies to a function's answer, not to a stored object.
@@ -445,6 +445,12 @@ One listing page also has 2,000 ms of check time in all, within what the request
 object. When it runs out, the page ends early with a `nextPageToken`, and the next object starts the next page. Only the first
 judged object of a page can be withheld as late. Nothing can interrupt a hook, so bound its work. A hook must not
 call this server. Its time is charged to no quota, and it holds the call's or the read's slot while it runs.
+
+`HostBuilder::site_check_time_ms` gives checks that need more time an extra 0 (the default) to 30,000 ms; a larger value
+stops the host at startup. A stored read then has 2,000 ms plus the extra, and so does a listing page, once for the page.
+The checks of a call may run that long past the verb's wall limit, but never past the wall of a verb that called it or the
+end of the request. The verb's own code and a preparation get no more time. A call waiting on a check keeps its wasm
+permit and its slot that much longer. A listing also holds its blocking-read permit while its checks run.
 
 A hook returns `bool`, or `Result<bool, E>` when it can fail; a preparation returns `Option<Preparation>`, or a `Result` of one.
 An error or a panic is logged, and the caller gets a fixed `500`. A refusal is logged only at `debug` (add

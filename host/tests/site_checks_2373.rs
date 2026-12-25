@@ -11,7 +11,7 @@ use std::net::{TcpListener, TcpStream};
 use std::path::Path;
 use std::process::{Command, ExitStatus, Stdio};
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use restactd::site_checks::{Hook, Preparation, PrepareCall, Scope, SiteResult, Skip};
 use restactd::{HostBuilder, NativeCtx, NativeVerbSpec, Policy, VerbKind};
@@ -54,6 +54,8 @@ enum Cell {
         worker_registers: bool,
     },
     Judged,
+    /// A served read whose check outlasts the 2,000 ms a read has without the site's extra time.
+    SlowRead,
     /// A stored object is judged on the read, over each store.
     JudgedObject {
         store: Backing,
@@ -72,12 +74,26 @@ enum Backing {
 }
 
 /// Each cell's name, the list its host registers, and what it asserts.
-const CELLS: [(&str, &str, Cell); 24] = [
+const CELLS: [(&str, &str, Cell); 30] = [
     ("the_server_hands_its_checks_to_the_engine", "refusing", Cell::Judged),
     ("a_valid_registration_boots", "valid", Cell::Boots { env: &[] }),
     ("events_off_needs_no_events_skip", "no_events_skip", Cell::Boots { env: EVENTS_OFF }),
     ("http_verbs_off_needs_no_responses_skip", "no_responses_skip", Cell::Boots { env: HTTP_OFF }),
     ("a_held_port_stops_a_valid_host", "valid", Cell::HeldPortStopsAValidHost),
+    ("a_check_time_of_zero_boots", "time_zero", Cell::Boots { env: &[] }),
+    ("a_check_time_of_30000_boots", "time_max", Cell::Boots { env: &[] }),
+    ("a_check_time_without_registrations_boots", "time_alone", Cell::Boots { env: &[] }),
+    (
+        "a_check_time_over_30000_refuses_boot",
+        "time_over",
+        Cell::Refuses { isolated: false, says: &["site_check_time_ms", "0 to 30000"] },
+    ),
+    (
+        "a_check_time_over_30000_refuses_boot_without_registrations",
+        "time_over_alone",
+        Cell::Refuses { isolated: false, says: &["site_check_time_ms", "0 to 30000"] },
+    ),
+    ("a_stored_read_has_the_sites_extra_time", "slow_objects", Cell::SlowRead),
     ("a_pattern_scope_refuses_boot", "pattern", Cell::Refuses { isolated: false, says: &["zq-entry/{id}"] }),
     (
         "a_scope_with_a_newline_refuses_boot_in_one_line",
@@ -127,6 +143,14 @@ fn reject(_: &SiteResult<'_>) -> bool {
     false
 }
 
+/// Longer than a stored read's own time.
+const SLOW: Duration = Duration::from_millis(3_000);
+
+fn slow_accept(_: &SiteResult<'_>) -> bool {
+    std::thread::sleep(SLOW);
+    true
+}
+
 fn refuse(_: &mut PrepareCall<'_>) -> Option<Preparation> {
     None
 }
@@ -140,6 +164,11 @@ fn check(b: HostBuilder, scope: Scope, revision: &str, but: Option<Skip>) -> Hos
 fn register(b: HostBuilder, case: &str) -> HostBuilder {
     match case {
         "none" => b,
+        "time_zero" => check(b.site_check_time_ms(0), Scope::under("/"), "v1", None),
+        "time_max" => check(b.site_check_time_ms(30_000), Scope::under("/"), "v1", None),
+        "time_alone" => b.site_check_time_ms(5_000),
+        "time_over" => check(b.site_check_time_ms(30_001), Scope::under("/"), "v1", None),
+        "time_over_alone" => b.site_check_time_ms(30_001),
         "valid" => check(check(b, Scope::under("/"), "v1", None), Scope::route("club:pick"), "v2", None)
             .register_site_prepare("club:pick", "v3", refuse),
         "refusing" => b.register_site_check(
@@ -151,6 +180,11 @@ fn register(b: HostBuilder, case: &str) -> HostBuilder {
             Scope::under("zq-obj"),
             "v1",
             Hook::new(reject).skip([Skip::Listings, Skip::Responses, Skip::Actions, Skip::Events]),
+        ),
+        "slow_objects" => b.site_check_time_ms(5_000).register_site_check(
+            Scope::under("zq-obj"),
+            "v1",
+            Hook::new(slow_accept).skip([Skip::Listings, Skip::Responses, Skip::Actions, Skip::Events]),
         ),
         "listings" => b.register_site_check(
             Scope::under("zq-obj"),
@@ -238,38 +272,74 @@ fn put(port: u16, path: &str) -> u16 {
     raw.split_whitespace().nth(1).and_then(|c| c.parse().ok()).unwrap_or(0)
 }
 
-/// Run `cell` with the environment that selects `store`, or say why it cannot.
-fn on_store(store: Backing, cell: impl FnOnce(&[(&str, &str)])) {
+/// A database of its own on the server of `base`, dropped with this value.
+struct ScratchDb {
+    base: String,
+    name: String,
+    url: String,
+}
+
+impl ScratchDb {
+    fn create(base: &str, case: &str) -> Self {
+        let nanos = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_nanos());
+        let name = format!("site_checks_{case}_{}_{nanos}", std::process::id());
+        let authority = base.find("://").expect("a database URL") + 3;
+        let slash = authority + base[authority..].find('/').expect("the URL names a database");
+        let query = base[slash..].find('?').map_or("", |i| &base[slash + i..]);
+        let db = Self { base: base.into(), url: format!("{}/{name}{query}", &base[..slash]), name };
+        let out = db.psql(&format!("CREATE DATABASE {}", db.name));
+        assert!(out.status.success(), "create a database: {}", String::from_utf8_lossy(&out.stderr));
+        db
+    }
+
+    fn psql(&self, sql: &str) -> std::process::Output {
+        Command::new("psql").args(["-X", "-q", "-c", sql, &self.base]).output().expect("psql on PATH")
+    }
+}
+
+impl Drop for ScratchDb {
+    fn drop(&mut self) {
+        let _ = self.psql(&format!("DROP DATABASE IF EXISTS {} WITH (FORCE)", self.name));
+    }
+}
+
+/// A host on one store. The host stops before its database is dropped.
+struct StoreHost {
+    _host: KillOnDrop,
+    port: u16,
+    _db: Option<ScratchDb>,
+}
+
+/// Start `case` on `store`, or say why this run cannot.
+fn serving_on(store: Backing, dir: &Path, case: &str) -> Option<StoreHost> {
     let url = std::env::var("RESTACT_DATABASE_URL").unwrap_or_default();
     if matches!(store, Backing::Postgres) && (!cfg!(feature = "postgres") || url.is_empty()) {
         assert!(std::env::var_os("RESTACT_TEST_REQUIRE_PG").is_none(), "needs --features postgres and a database");
         eprintln!("SKIP: no PostgreSQL (--features postgres and RESTACT_DATABASE_URL)");
-        return;
+        return None;
     }
-    let env: &[(&str, &str)] = match store {
+    // One database per host: another test's holds a different identity key or mode, which refuses the boot.
+    let db = matches!(store, Backing::Postgres).then(|| ScratchDb::create(&url, case));
+    let env: Vec<(&str, &str)> = match (store, &db) {
         // An empty value reads as unset.
-        Backing::Memory => &[("RESTACT_DATA_DIR", "")],
-        Backing::File => &[],
-        Backing::Postgres => &[
-            ("RESTACT_DATABASE_URL", &url),
-            ("RESTACT_PG_ALLOW_PLAINTEXT", "1"),
-            // Two hosts share the database and not the identity key.
-            ("RESTACT_IDENTITY_DISCLOSE_REAL", "1"),
-        ],
+        (Backing::Memory, _) => vec![("RESTACT_DATA_DIR", "")],
+        (_, Some(db)) => vec![("RESTACT_DATABASE_URL", &db.url), ("RESTACT_PG_ALLOW_PLAINTEXT", "1")],
+        (_, None) => vec![],
     };
-    cell(env);
+    let (host, port) = serving(dir, case, false, &env);
+    Some(StoreHost { _host: host, port, _db: db })
 }
 
 /// An unchecked host gives the object; the checked one refuses the same read.
-fn judged_object(dir: &Path, case: &str, env: &[(&str, &str)]) {
+fn judged_object(dir: &Path, case: &str, store: Backing) {
     for (case, want) in [("none", 200), (case, 422)] {
         let dir = dir.join(case);
         std::fs::create_dir(&dir).unwrap();
-        let (_host, port) = serving(&dir, case, false, env);
-        // A database outlives the run.
-        let path = format!("/act/zq-obj/{case}-{}", std::process::id());
+        let Some(host) = serving_on(store, &dir, case) else { return };
+        let port = host.port;
+        let path = format!("/act/zq-obj/{case}");
         let status = put(port, &path);
-        assert!(status == 201 || status == 204, "{case}: PUT answered {status}");
+        assert_eq!(status, 201, "{case}: PUT answered {status}");
         let (status, body) = get(port, &path);
         assert_eq!(status, want, "{case}: {body}");
         assert_eq!(body.contains("kumquat"), want == 200, "{case}: {body}");
@@ -282,15 +352,15 @@ fn judged_object(dir: &Path, case: &str, env: &[(&str, &str)]) {
 
 /// An unchecked host lists the object's values; the checked one names the object without them and matches no
 /// filter on them.
-fn judged_listing(dir: &Path, case: &str, env: &[(&str, &str)]) {
+fn judged_listing(dir: &Path, case: &str, store: Backing) {
     for (case, shown) in [("none", true), (case, false)] {
         let dir = dir.join(case);
         std::fs::create_dir(&dir).unwrap();
-        let (_host, port) = serving(&dir, case, false, env);
-        // A database outlives the run.
-        let prefix = format!("zq-obj/{case}-{}-listed/", std::process::id());
+        let Some(host) = serving_on(store, &dir, case) else { return };
+        let port = host.port;
+        let prefix = format!("zq-obj/{case}-listed/");
         let status = put(port, &format!("/act/{prefix}a"));
-        assert!(status == 201 || status == 204, "{case}: PUT answered {status}");
+        assert_eq!(status, 201, "{case}: PUT answered {status}");
         let listed = |query: &str| {
             let (status, body) = get(port, &format!("/act?prefix={prefix}&{query}"));
             assert_eq!(status, 200, "{case} {query}: {body}");
@@ -388,8 +458,8 @@ fn probe(case: &str, cell: &Cell) {
             assert!(!text.contains("REST:ACT host on http://") && !text.contains("in use"), "never binds: {text}");
             let fatal: Vec<&str> = text.lines().filter(|l| l.contains("fatal")).collect();
             assert_eq!(fatal.len(), 1, "one refusal line: {text}");
-            if case == "pattern" {
-                assert!(!dir.join("data/store").exists(), "a bad scope is refused before the store opens");
+            if case == "pattern" || case.starts_with("time_over") {
+                assert!(!dir.join("data/store").exists(), "this list is refused before the store opens");
             }
             for word in says.iter() {
                 assert!(fatal[0].to_lowercase().contains(word), "the line says {word:?}: {}", fatal[0]);
@@ -411,8 +481,18 @@ fn probe(case: &str, cell: &Cell) {
                 }
             }
         }
-        Cell::JudgedObject { store } => on_store(*store, |env| judged_object(dir, case, env)),
-        Cell::JudgedListing { store } => on_store(*store, |env| judged_listing(dir, case, env)),
+        // Only a server that passes the extra time on answers a check this slow.
+        Cell::SlowRead => {
+            let (_host, port) = serving(dir, case, false, &[]);
+            let status = put(port, "/act/zq-obj/slow");
+            assert_eq!(status, 201, "PUT answered {status}");
+            let start = Instant::now();
+            let (status, body) = get(port, "/act/zq-obj/slow");
+            assert_eq!(status, 200, "{body}");
+            assert!(start.elapsed() >= SLOW, "the check ran");
+        }
+        Cell::JudgedObject { store } => judged_object(dir, case, *store),
+        Cell::JudgedListing { store } => judged_listing(dir, case, *store),
         Cell::Call { isolated, worker_registers } => {
             if *worker_registers {
                 std::fs::write(dir.join(IN_WORKER), b"").unwrap();
