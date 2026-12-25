@@ -216,7 +216,7 @@ struct MintRequest {
 pub(crate) async fn mint_sub_token(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
-    body: axum::body::Bytes,
+    crate::http_util::RequestBody(body): crate::http_util::RequestBody,
 ) -> Response {
     // Authenticated only — an anonymous caller is refused 401, UNCONDITIONALLY
     // (D2: minting buys an anonymous caller nothing an anonymous read couldn't

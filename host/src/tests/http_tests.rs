@@ -32296,3 +32296,28 @@ async fn management_write_retry_after_cases() {
         a_binding_gate_read_fault_says_retry,
     );
 }
+
+#[test]
+fn of_the_admin_requests_only_a_posted_checkpoint_or_reset_is_exempt_from_the_request_timeout() {
+    use crate::server::serve::admin_exempt_from_request_timeout as exempt;
+    use axum::http::Method;
+    const EXEMPT: [&str; 2] = ["/admin/checkpoint", "/admin/reset"];
+    for path in EXEMPT {
+        assert!(exempt(&Method::POST, path), "POST {path} must outlast the request timeout");
+        for method in [Method::GET, Method::HEAD, Method::PUT, Method::PATCH, Method::DELETE, Method::OPTIONS] {
+            assert!(!exempt(&method, path), "{method} {path} must stay under the request timeout");
+        }
+    }
+    for path in [
+        "/admin/reown",
+        "/admin/",
+        "/admin/checkpoint/",
+        "/admin/checkpoint/x",
+        "/admin/resets",
+        "/act/admin/checkpoint",
+        "/act/modules",
+        "/mcp",
+    ] {
+        assert!(!exempt(&Method::POST, path), "POST {path} must stay under the request timeout");
+    }
+}
