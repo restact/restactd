@@ -82,7 +82,7 @@ pub(crate) fn node(store: &Arc<dyn Store>, coord: &Arc<dyn Coordinator>) -> Node
     Node { st: Arc::new(st), exec }
 }
 
-pub(crate) fn pair() -> (Node, Node) {
+fn pair() -> (Node, Node) {
     let store: Arc<dyn Store> = Arc::new(MemStore::new());
     pair_on(store.clone(), store)
 }
@@ -1181,10 +1181,23 @@ pub(crate) fn send_full(
     extra: &[(&str, &str)],
     body: Vec<u8>,
 ) -> (StatusCode, HeaderMap, String) {
+    send_bearer(st, &token(who), method, uri, ctype, extra, body)
+}
+
+/// As [`send_full`], with the bearer itself.
+pub(crate) fn send_bearer(
+    st: &Arc<AppState>,
+    bearer: &str,
+    method: &str,
+    uri: &str,
+    ctype: Option<&str>,
+    extra: &[(&str, &str)],
+    body: Vec<u8>,
+) -> (StatusCode, HeaderMap, String) {
     let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().expect("runtime");
     rt.block_on(async {
         let mut req =
-            Request::builder().method(method).uri(uri).header(header::AUTHORIZATION, format!("Bearer {}", token(who)));
+            Request::builder().method(method).uri(uri).header(header::AUTHORIZATION, format!("Bearer {bearer}"));
         if let Some(c) = ctype {
             req = req.header(header::CONTENT_TYPE, c);
         }
@@ -1206,7 +1219,7 @@ pub(crate) fn comp(i: usize) -> Vec<u8> {
     verb_component(&format!(r#"(core module (func (export "f{i}")))"#))
 }
 
-pub(crate) fn post_module_full(
+fn post_module_full(
     n: &Node,
     who: &str,
     route: &str,
@@ -1224,7 +1237,7 @@ pub(crate) fn post_module(n: &Node, who: &str, route: &str, query: &str, create_
     (s, b)
 }
 
-pub(crate) fn put_facet(
+fn put_facet(
     n: &Node,
     who: &str,
     route: &str,

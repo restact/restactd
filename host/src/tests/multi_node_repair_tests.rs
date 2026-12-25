@@ -12,11 +12,13 @@ use crate::compile_cache::sched::Scheduler;
 use crate::compile_child::{ChildConfig, CompileMode};
 use crate::coordinator::{Coordinator, InProcessCoordinator};
 use crate::process_exec::ProcessExecutor;
-use crate::store::{sha256_hex, MemStore, Store};
+use crate::store::{sha256_hex, FsStore, MemStore, Store};
+use crate::tests::failure_authority_tests::delegated;
 use crate::tests::fault_store_tests::FaultStore;
+use crate::tests::grants_tests::token;
 use crate::tests::multi_node_mem_tests::{
-    comp, make_unloadable, node, pair_on, post_module, put_policy_as, row_json, send_full, store_root_scope,
-    stored_row, Node, SpanningCoord, PROPS_BODY,
+    comp, make_unloadable, node, pair_on, post_module, put_policy_as, row_json, send_bearer, send_full,
+    store_root_scope, stored_row, Node, SpanningCoord, PROPS_BODY,
 };
 use crate::wasm_exec::{StoreRole, WasmtimeExecutor};
 
@@ -63,8 +65,13 @@ struct Answer {
 }
 
 /// One management request as `who`; `back` is the version a rollback names.
-#[allow(clippy::type_complexity)]
 fn run(st: &Arc<AppState>, who: &str, op: Op, route: &str, back: &str) -> Answer {
+    run_bearer(st, &token(who), op, route, back, &[])
+}
+
+/// As [`run`], with the bearer itself and further request headers.
+#[allow(clippy::type_complexity)]
+fn run_bearer(st: &Arc<AppState>, bearer: &str, op: Op, route: &str, back: &str, more: &[(&str, &str)]) -> Answer {
     let facet = |f: &str| format!("/act/{route}/{f}");
     let deploy = format!("/act/modules?verb={route}&kind=action");
     let (method, uri, ctype, extra, body): (&str, String, Option<&str>, &[(&str, &str)], Vec<u8>) = match op {
@@ -82,7 +89,8 @@ fn run(st: &Arc<AppState>, who: &str, op: Op, route: &str, back: &str) -> Answer
         Op::Policy => ("PUT", facet("policy"), Some("application/json"), &[], br#"{"execute":"public"}"#.to_vec()),
         Op::Props => ("PUT", facet("props"), Some("application/json"), &[], PROPS_BODY.as_bytes().to_vec()),
     };
-    let (status, h, body) = send_full(st, who, method, &uri, ctype, extra, body);
+    let extra = [extra, more].concat();
+    let (status, h, body) = send_bearer(st, bearer, method, &uri, ctype, &extra, body);
     let retry_after = h.get(header::RETRY_AFTER).and_then(|v| v.to_str().ok()).map(str::to_string);
     Answer { status, retry_after, body }
 }
@@ -150,8 +158,13 @@ const REFUSED: (StatusCode, Option<&str>) = (StatusCode::SERVICE_UNAVAILABLE, No
 
 /// The owner's repair through `st` (node B): the answer, the stored row and, for a deploy, the code B runs.
 fn assert_owner_repairs(st: &Arc<AppState>, a: &Node, op: Op, route: &str, back: &str, label: &str) {
+    assert_repairs(st, &token("alice"), a, op, route, back, label);
+}
+
+/// As [`assert_owner_repairs`], with the credential that repairs.
+fn assert_repairs(st: &Arc<AppState>, bearer: &str, a: &Node, op: Op, route: &str, back: &str, label: &str) {
     let want = if matches!(op, Op::Post) { StatusCode::CREATED } else { StatusCode::NO_CONTENT };
-    let r = run(st, "alice", op, route, back);
+    let r = run_bearer(st, bearer, op, route, back, &[]);
     assert_eq!(r.status, want, "{label}: {}", r.body);
     let sha = stored_row(a, route).map(|r| r.sha256);
     match op {
@@ -311,6 +324,166 @@ fn mn_repair_stored_record_cases() {
         a_process_isolation_node_lets_only_the_owner_redeploy_lost_code,
         an_operator_deletes_another_owners_root_verb_with_lost_code,
     );
+}
+
+// ---- delegated credentials -----------------------------------------------------------------------
+
+/// A token by which bob acts for `owner`.
+fn delegated_for(n: &Node, owner: &str, read_only: bool) -> String {
+    let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().expect("runtime");
+    rt.block_on(delegated(&n.st, owner, read_only))
+}
+
+const REPAIRS: [Op; 4] = [Op::Post, Op::PutCode, Op::Rollback, Op::Delete];
+
+fn the_owners_write_delegate_repairs_lost_code_like_the_owner() {
+    for loss in LOSSES {
+        for op in REPAIRS {
+            let (fs, a, b) = faulty_pair();
+            let route = "rd1:go";
+            let back = lost_verb(&fs, &a, &b, route, loss, false);
+            let bearer = delegated_for(&a, "alice", false);
+            let label = format!("delegate {op:?} {loss:?}");
+            let before = fs.injected();
+            assert_repairs(&b.st, &bearer, &a, op, route, &back, &label);
+            assert!(fs.injected() > before, "{label}: B never read the lost code");
+        }
+    }
+}
+
+fn the_owners_read_only_delegate_is_refused() {
+    for loss in LOSSES {
+        let (fs, a, b) = faulty_pair();
+        let route = "rd2:go";
+        let back = lost_verb(&fs, &a, &b, route, loss, false);
+        let bearer = delegated_for(&a, "alice", true);
+        for op in REPAIRS {
+            let (row, entry) = (row_json(&a, route), held(&b, route));
+            let r = run_bearer(&b.st, &bearer, op, route, &back, &[]);
+            let label = format!("read-only delegate {op:?} {loss:?}");
+            assert_eq!(r.status, StatusCode::FORBIDDEN, "{label}: {}", r.body);
+            assert!(r.body.contains("delegation-bound"), "{label}: {}", r.body);
+            assert_eq!(row_json(&a, route), row, "{label}: the row changed");
+            assert_eq!(held(&b, route), entry, "{label}: B's registry changed");
+        }
+    }
+}
+
+fn an_operators_delegate_gets_no_root_delete_of_lost_code() {
+    for loss in LOSSES {
+        let (fs, a, b) = faulty_pair();
+        let b = with_operator(b);
+        store_root_scope(&a, ":go", vec!["owner".into()]);
+        lose(&fs, loss, &stored_row(&a, ":go").expect("stored").sha256);
+        let bearer = delegated_for(&a, "ops", false);
+        let (row, before) = (row_json(&a, ":go"), fs.injected());
+        let r = run_bearer(&b.st, &bearer, Op::Delete, ":go", "", &[]);
+        assert!(fs.injected() > before, "{loss:?}: B never read the lost code: {} {}", r.status, r.body);
+        assert_eq!((r.status, r.retry_after), (StatusCode::SERVICE_UNAVAILABLE, None), "{loss:?}: {}", r.body);
+        assert_eq!(row_json(&a, ":go"), row, "{loss:?}: the row changed");
+        let control = run(&b.st, "ops", Op::Delete, ":go", "");
+        assert_eq!(control.status, StatusCode::NO_CONTENT, "{loss:?} operator control: {}", control.body);
+    }
+}
+
+#[test]
+fn mn_repair_delegated_cases() {
+    crate::tests::test_support::run_cases!(
+        the_owners_write_delegate_repairs_lost_code_like_the_owner,
+        the_owners_read_only_delegate_is_refused,
+        an_operators_delegate_gets_no_root_delete_of_lost_code,
+    );
+}
+
+// ---- an owner no caller can be --------------------------------------------------------------------
+
+/// A record owned by `anonymous` belongs to no signed-in caller.
+fn an_anonymous_owned_record_keeps_the_503_for_a_signed_in_caller() {
+    for loss in LOSSES {
+        let (fs, a, b) = faulty_pair();
+        let route = "ra1:go";
+        let back = lost_verb(&fs, &a, &b, route, loss, false);
+        let mut rec = stored_row(&a, route).expect("stored");
+        rec.owner = "anonymous".to_string();
+        a.st.store.put_deployment(&rec).expect("store write");
+        for who in ["bob", "alice"] {
+            for op in ALL_OPS {
+                assert_refused(&fs, &a, &b, who, op, route, &back, REFUSED, &format!("{who} {op:?} {loss:?}"));
+            }
+        }
+    }
+}
+
+#[test]
+fn mn_repair_anonymous_owner() {
+    an_anonymous_owned_record_keeps_the_503_for_a_signed_in_caller();
+}
+
+// ---- a repair a later gate refuses -----------------------------------------------------------------
+
+fn a_repair_refused_by_a_later_gate_changes_no_row_and_the_next_one_succeeds() {
+    for loss in LOSSES {
+        for op in REPAIRS {
+            let (fs, a, b) = faulty_pair();
+            let route = "rl1:go";
+            let back = lost_verb(&fs, &a, &b, route, loss, false);
+            let label = format!("{op:?} {loss:?} stale tag");
+            // A deploy takes no If-Match at all; the others compare it with the stored code's tag.
+            let want = if matches!(op, Op::Post) { StatusCode::BAD_REQUEST } else { StatusCode::PRECONDITION_FAILED };
+            let (row, before) = (row_json(&a, route), fs.injected());
+            let r = run_bearer(&b.st, &token("alice"), op, route, &back, &[("if-match", "\"stale\"")]);
+            assert!(fs.injected() > before, "{label}: B never read the lost code");
+            assert_eq!(r.status, want, "{label}: {}", r.body);
+            assert_eq!(row_json(&a, route), row, "{label}: the refused write changed the row");
+            assert_owner_repairs(&b.st, &a, op, route, &back, &label);
+        }
+    }
+}
+
+#[test]
+fn mn_repair_refused_by_a_later_gate() {
+    a_repair_refused_by_a_later_gate_changes_no_row_and_the_next_one_succeeds();
+}
+
+// ---- a lost runner --------------------------------------------------------------------------------
+
+/// The record's runner blob is gone and the peer holds another build: the owner's redeploy moves the
+/// verb onto it.
+fn a_script_verb_with_a_lost_runner_is_redeployed_on_a_peer_with_a_runner() {
+    let Some(path) = crate::tests::failure_detail_tests::js_runner() else { return };
+    let dir = tempfile::tempdir().expect("tempdir");
+    let store: Arc<dyn Store> = Arc::new(FsStore::open(dir.path()).expect("store"));
+    let (a, b) = pair_on(store.clone(), store);
+    let old = std::fs::read(&path).expect("read the runner");
+    // A trailing custom section: a second build of the runner, with its own hash.
+    let mut new = old.clone();
+    new.extend_from_slice(&[0x00, 0x02, 0x01, b'x']);
+    let old_sha = a.exec.register_script_runtime("text/javascript", &old).expect("A's runner");
+    let route = "rr1:go";
+    let uri = format!("/act/modules?verb={route}&kind=action&wall_ms=30000&lang=text/javascript");
+    let source = b"function invoke(i){ return 'ran'; }".to_vec();
+    let deploy =
+        |n: &Node, who: &str| send_full(&n.st, who, "POST", &uri, Some("text/javascript"), &[], source.clone());
+    let (s, _, body) = deploy(&a, "alice");
+    assert_eq!(s, StatusCode::CREATED, "setup: {body}");
+    std::fs::remove_file(dir.path().join("blobs").join(format!("{old_sha}.wasm"))).expect("lose the runner");
+    let new_sha = b.exec.register_script_runtime("text/javascript", &new).expect("B's runner");
+    assert_ne!(old_sha, new_sha, "setup: two runners");
+
+    let row = row_json(&a, route);
+    let (s, _, body) = deploy(&b, "bob");
+    assert_eq!(s, StatusCode::SERVICE_UNAVAILABLE, "bob: {body}");
+    assert_eq!(row_json(&a, route), row, "bob changed the row");
+    let (s, _, body) = deploy(&b, "alice");
+    assert_eq!(s, StatusCode::CREATED, "the owner's redeploy: {body}");
+    assert_eq!(stored_row(&a, route).map(|r| r.sha256), Some(new_sha));
+    let (s, _, body) = send_full(&b.st, "alice", "POST", &format!("/act/{route}"), None, &[], Vec::new());
+    assert_eq!(s, StatusCode::OK, "the verb does not run on B: {body}");
+}
+
+#[test]
+fn mn_repair_lost_runner() {
+    a_script_verb_with_a_lost_runner_is_redeployed_on_a_peer_with_a_runner();
 }
 
 // ---- a node that already runs on a fence ---------------------------------------------------------

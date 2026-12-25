@@ -9,8 +9,10 @@ use std::time::{Duration, SystemTime};
 use axum::http::StatusCode;
 
 use crate::coordinator::{Coordinator, InProcessCoordinator};
-use crate::store::{sha256_hex, BlobRead, FsStore, Store};
+use crate::store::{sha256_hex, BlobRead, FsStore, MemStore, Store};
+use crate::tests::blob_read_tests::CountingStore;
 use crate::tests::multi_node_mem_tests::{comp, node, pair_on, send_full, stored_row, Node};
+use crate::wasm_exec::WasmtimeExecutor;
 
 #[derive(Clone, Copy, Debug)]
 enum Tier {
@@ -106,10 +108,46 @@ fn blob_file(dir: &Path, sha: &str) -> PathBuf {
     dir.join("blobs").join(format!("{sha}.wasm"))
 }
 
-/// Overwrite the stored bytes in place; the store must then refuse them.
-fn damage(dir: &Path, store: &Arc<dyn Store>, sha: &str) {
-    std::fs::write(blob_file(dir, sha), b"damaged").expect("damage the blob");
-    assert!(store.get_blob_bounded(sha, 1 << 30).is_err(), "setup: the store still accepts the damaged bytes");
+/// How the stored file is damaged: other bytes in place, more bytes than the code, or a link to another file.
+#[derive(Clone, Copy, Debug)]
+enum Shape {
+    Short,
+    Longer,
+    Link,
+}
+
+const SHAPES: [Shape; 3] = [Shape::Short, Shape::Longer, Shape::Link];
+
+const LINK_TARGET: &[u8] = b"not a blob";
+
+/// Damage the stored file; the store must then refuse it.
+fn damage(dir: &Path, store: &Arc<dyn Store>, sha: &str, shape: Shape) {
+    let path = blob_file(dir, sha);
+    match shape {
+        Shape::Short => std::fs::write(&path, b"damaged").expect("damage the blob"),
+        Shape::Longer => {
+            let mut bytes = std::fs::read(&path).expect("read the blob");
+            bytes.extend_from_slice(b"trailing");
+            std::fs::write(&path, bytes).expect("damage the blob");
+        }
+        Shape::Link => {
+            let target = dir.join("link-target");
+            std::fs::write(&target, LINK_TARGET).expect("write the link's target");
+            std::fs::remove_file(&path).expect("remove the blob");
+            std::os::unix::fs::symlink(&target, &path).expect("plant the link");
+        }
+    }
+    assert!(store.get_blob_bounded(sha, 1 << 30).is_err(), "setup: the store still accepts the damaged {shape:?} file");
+}
+
+/// The repair replaced a planted link with a file and wrote nothing through it.
+#[track_caller]
+fn assert_replaced(dir: &Path, sha: &str, shape: Shape, label: &str) {
+    let meta = std::fs::symlink_metadata(blob_file(dir, sha)).expect("stat the blob");
+    assert!(meta.is_file(), "{label}: the blob name is not a regular file");
+    if matches!(shape, Shape::Link) {
+        assert_eq!(std::fs::read(dir.join("link-target")).expect("target"), LINK_TARGET, "{label}: target written");
+    }
 }
 
 #[track_caller]
@@ -140,7 +178,7 @@ struct Damaged {
     sha: String,
 }
 
-fn damaged(tier: Tier, runner: &Option<String>, via: Via, route: &str) -> Damaged {
+fn damaged(tier: Tier, runner: &Option<String>, via: Via, route: &str, shape: Shape) -> Damaged {
     let dir = tempfile::tempdir().expect("tempdir");
     let store = store_at(dir.path());
     let (a, peer) = match via {
@@ -156,7 +194,7 @@ fn damaged(tier: Tier, runner: &Option<String>, via: Via, route: &str) -> Damage
     let row = stored_row(&a, route).expect("stored");
     let sha = row.source_sha256.unwrap_or(row.sha256);
     assert_eq!(sha, sha256_hex(&tier.code()), "setup: the upload is what is stored");
-    damage(dir.path(), &store, &sha);
+    damage(dir.path(), &store, &sha, shape);
     let node = match via {
         Via::Running => a,
         Via::Peer => peer.expect("peer"),
@@ -176,13 +214,14 @@ fn damaged(tier: Tier, runner: &Option<String>, via: Via, route: &str) -> Damage
 fn same_bytes_repair(tier: Tier, write: Write) {
     let Some(runner) = tier.runner() else { return };
     let mut failed = Vec::new();
-    for via in [Via::Running, Via::Restarted, Via::Peer] {
+    for (via, shape) in [Via::Running, Via::Restarted, Via::Peer].into_iter().flat_map(|v| SHAPES.map(|s| (v, s))) {
         let route = "br1:go";
-        let label = format!("{tier:?} {write:?} {via:?}");
+        let label = format!("{tier:?} {write:?} {via:?} {shape:?}");
         let cell = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            let d = damaged(tier, &runner, via, route);
+            let d = damaged(tier, &runner, via, route, shape);
             let (s, body) = write.send(&d.node, "alice", route, tier);
             assert_eq!(s, write.status(), "{label}: {body}");
+            assert_replaced(d.dir.path(), &d.sha, shape, &label);
             assert_stored(&d.store, &d.sha, &tier.code(), &label);
             assert_runs(&d.store, tier, &runner, route, &label);
         }));
@@ -249,7 +288,7 @@ fn a_caller_who_may_not_write_repairs_nothing() {
     for via in [Via::Running, Via::Restarted, Via::Peer] {
         for write in [Write::Post, Write::PutCode] {
             let route = "br3:go";
-            let d = damaged(Tier::Wasm, &None, via, route);
+            let d = damaged(Tier::Wasm, &None, via, route, Shape::Short);
             // A node that cannot read the row's code and never loaded it answers 503 before the write gate.
             let want = match via {
                 Via::Peer => StatusCode::SERVICE_UNAVAILABLE,
@@ -263,13 +302,69 @@ fn a_caller_who_may_not_write_repairs_nothing() {
                 assert_eq!(bytes, b"damaged", "{label} {attempt}: a refused caller changed the stored bytes");
                 assert_eq!(stored_row(&d.node, route).expect("stored").owner, "alice", "{label} {attempt}");
             }
-            // The same request by the owner is accepted; on the peer it needs a node that loaded the verb.
-            if !matches!(via, Via::Peer) {
-                let (s, body) = write.send(&d.node, "alice", route, Tier::Wasm);
-                assert_eq!(s, write.status(), "{label} owner control: {body}");
-            }
+            // The same request by the owner is accepted.
+            let (s, body) = write.send(&d.node, "alice", route, Tier::Wasm);
+            assert_eq!(s, write.status(), "{label} owner control: {body}");
         }
     }
+}
+
+/// A policy write authors no code, so it reads the stored code once, to rebuild the verb, and no more.
+fn a_policy_write_over_sound_code_reads_it_once() {
+    for tier in [Tier::Wasm, Tier::Js] {
+        let Some(runner) = tier.runner() else { continue };
+        let counting = CountingStore::new(Arc::new(MemStore::new()));
+        let store: Arc<dyn Store> = counting.clone();
+        let n = lone_node(&store);
+        tier.register(&n, &runner);
+        let route = "br4:go";
+        assert_eq!(Write::Post.send(&n, "alice", route, tier).0, StatusCode::CREATED);
+        counting.reset();
+        let uri = format!("/act/{route}/policy");
+        let body = br#"{"execute":"public"}"#.to_vec();
+        let (s, _, body) = send_full(&n.st, "alice", "PUT", &uri, Some("application/json"), &[], body);
+        assert_eq!(s, StatusCode::NO_CONTENT, "{tier:?}: {body}");
+        assert_eq!(counting.reads_of(&sha256_hex(&tier.code())), 1, "{tier:?}: reads of the stored code");
+    }
+}
+
+/// A small component the host accepts as a runner, so no built runner is needed.
+fn fixture_runner() -> Vec<u8> {
+    comp(7)
+}
+
+fn register_fixture(store: &Arc<dyn Store>) {
+    let exec = WasmtimeExecutor::new(store.clone()).expect("executor");
+    exec.register_script_runtime("text/javascript", &fixture_runner()).expect("the fixture registers");
+}
+
+/// No redeploy rewrites the shared runner, so registering it again replaces its damaged bytes.
+fn registering_a_runner_replaces_its_damaged_bytes() {
+    for shape in SHAPES {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = store_at(dir.path());
+        register_fixture(&store);
+        let sha = sha256_hex(&fixture_runner());
+        damage(dir.path(), &store, &sha, shape);
+        register_fixture(&store);
+        assert_stored(&store, &sha, &fixture_runner(), &format!("runner {shape:?}"));
+        assert_replaced(dir.path(), &sha, shape, &format!("runner {shape:?}"));
+    }
+}
+
+fn registering_a_sound_runner_leaves_its_file_alone() {
+    use std::os::unix::fs::MetadataExt;
+    let dir = tempfile::tempdir().expect("tempdir");
+    let store = store_at(dir.path());
+    register_fixture(&store);
+    let path = blob_file(dir.path(), &sha256_hex(&fixture_runner()));
+    let old = SystemTime::UNIX_EPOCH + Duration::from_secs(1_000_000);
+    std::fs::File::options().write(true).open(&path).expect("open").set_modified(old).expect("set mtime");
+    let ino = std::fs::metadata(&path).expect("stat").ino();
+    register_fixture(&store);
+    let now = std::fs::metadata(&path).expect("stat");
+    assert_eq!(now.ino(), ino, "the sound runner file was replaced");
+    assert_eq!(now.modified().expect("mtime"), old, "the sound runner file was rewritten");
 }
 
 #[test]
@@ -277,5 +372,14 @@ fn blob_repair_guard_cases() {
     crate::tests::test_support::run_cases!(
         the_same_bytes_over_sound_code_leave_the_file_alone,
         a_caller_who_may_not_write_repairs_nothing,
+        a_policy_write_over_sound_code_reads_it_once,
+    );
+}
+
+#[test]
+fn blob_repair_runner_cases() {
+    crate::tests::test_support::run_cases!(
+        registering_a_runner_replaces_its_damaged_bytes,
+        registering_a_sound_runner_leaves_its_file_alone,
     );
 }
