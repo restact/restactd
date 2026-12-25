@@ -1427,6 +1427,8 @@ impl WasmtimeExecutor {
                 imports
             }
         };
+        // `put_blob` writes once, and no redeploy repairs the shared runner, so damaged bytes are replaced here.
+        self.store.repair_code_blob(&sha256, wasm).map_err(|e| DeployError::store(&e))?;
         // A language holds one runner: the one it held before stops being pinned and is dropped with a ghost.
         self.ctx.unpin_runners(media_type, Some(&sha256));
         self.ctx
