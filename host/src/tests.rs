@@ -402,6 +402,9 @@ pub(crate) mod site_checks_error_tests;
 pub(crate) mod site_checks_guard_tests;
 #[cfg(test)]
 pub(crate) mod site_checks_http_tests;
+/// Site checks on plain reads of stored objects.
+#[cfg(test)]
+pub(crate) mod site_checks_object_tests;
 #[cfg(test)]
 pub(crate) mod site_checks_prepare_tests;
 #[cfg(test)]

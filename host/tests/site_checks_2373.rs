@@ -54,10 +54,21 @@ enum Cell {
         worker_registers: bool,
     },
     Judged,
+    /// A stored object is judged on the read, over each store.
+    JudgedObject {
+        store: Backing,
+    },
+}
+
+#[derive(Clone, Copy)]
+enum Backing {
+    Memory,
+    File,
+    Postgres,
 }
 
 /// Each cell's name, the list its host registers, and what it asserts.
-const CELLS: [(&str, &str, Cell); 18] = [
+const CELLS: [(&str, &str, Cell); 21] = [
     ("the_server_hands_its_checks_to_the_engine", "refusing", Cell::Judged),
     ("a_valid_registration_boots", "valid", Cell::Boots { env: &[] }),
     ("events_off_needs_no_events_skip", "no_events_skip", Cell::Boots { env: EVENTS_OFF }),
@@ -100,6 +111,9 @@ const CELLS: [(&str, &str, Cell); 18] = [
         Cell::Call { isolated: false, worker_registers: false },
     ),
     ("no_registration_leaves_process_isolation_alone", "none", Cell::Call { isolated: true, worker_registers: false }),
+    ("a_stored_read_is_judged_in_memory", "objects", Cell::JudgedObject { store: Backing::Memory }),
+    ("a_stored_read_is_judged_on_the_file_store", "objects", Cell::JudgedObject { store: Backing::File }),
+    ("a_stored_read_is_judged_on_postgresql", "objects", Cell::JudgedObject { store: Backing::Postgres }),
 ];
 
 fn accept(_: &SiteResult<'_>) -> bool {
@@ -129,6 +143,11 @@ fn register(b: HostBuilder, case: &str) -> HostBuilder {
             Scope::route("sc:read"),
             "v1",
             Hook::new(reject).skip([Skip::Objects, Skip::Listings, Skip::Responses, Skip::Actions, Skip::Events]),
+        ),
+        "objects" => b.register_site_check(
+            Scope::under("zq-obj"),
+            "v1",
+            Hook::new(reject).skip([Skip::Listings, Skip::Responses, Skip::Actions, Skip::Events]),
         ),
         "valid_check" => check(b, Scope::route("zq-entry:pick"), "v1", None),
         "valid_prepare" => b.register_site_prepare("zq-entry:pick", "v1", refuse),
@@ -192,6 +211,60 @@ fn get(port: u16, path: &str) -> (u16, String) {
     let status = raw.split_whitespace().nth(1).and_then(|c| c.parse().ok()).unwrap_or(0);
     let body = raw.split_once("\r\n\r\n").map(|(_, b)| b.to_string()).unwrap_or_default();
     (status, body)
+}
+
+/// Status of an anonymous PUT of one small object.
+fn put(port: u16, path: &str) -> u16 {
+    let mut s = TcpStream::connect(("127.0.0.1", port)).expect("connect");
+    s.set_read_timeout(Some(Duration::from_secs(60))).unwrap();
+    let body = r#"{"name":"kumquat"}"#;
+    write!(
+        s,
+        "PUT {path} HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\
+         Connection: close\r\n\r\n{body}",
+        body.len()
+    )
+    .unwrap();
+    let mut raw = String::new();
+    let _ = s.read_to_string(&mut raw);
+    raw.split_whitespace().nth(1).and_then(|c| c.parse().ok()).unwrap_or(0)
+}
+
+/// An unchecked host gives the object; the checked one refuses the same read.
+fn judged_object(dir: &Path, case: &str, store: Backing) {
+    let url = std::env::var("RESTACT_DATABASE_URL").unwrap_or_default();
+    if matches!(store, Backing::Postgres) && (!cfg!(feature = "postgres") || url.is_empty()) {
+        assert!(std::env::var_os("RESTACT_TEST_REQUIRE_PG").is_none(), "needs --features postgres and a database");
+        eprintln!("SKIP: no PostgreSQL (--features postgres and RESTACT_DATABASE_URL)");
+        return;
+    }
+    let env: &[(&str, &str)] = match store {
+        // An empty value reads as unset.
+        Backing::Memory => &[("RESTACT_DATA_DIR", "")],
+        Backing::File => &[],
+        Backing::Postgres => &[
+            ("RESTACT_DATABASE_URL", &url),
+            ("RESTACT_PG_ALLOW_PLAINTEXT", "1"),
+            // Two hosts share the database and not the identity key.
+            ("RESTACT_IDENTITY_DISCLOSE_REAL", "1"),
+        ],
+    };
+    for (case, want) in [("none", 200), (case, 422)] {
+        let dir = dir.join(case);
+        std::fs::create_dir(&dir).unwrap();
+        let (_host, port) = serving(&dir, case, false, env);
+        // A database outlives the run.
+        let path = format!("/act/zq-obj/{case}-{}", std::process::id());
+        let status = put(port, &path);
+        assert!(status == 201 || status == 204, "{case}: PUT answered {status}");
+        let (status, body) = get(port, &path);
+        assert_eq!(status, want, "{case}: {body}");
+        assert_eq!(body.contains("kumquat"), want == 200, "{case}: {body}");
+        if want == 422 {
+            let v: serde_json::Value = serde_json::from_str(&body).expect("a problem body");
+            assert_eq!(v["restact_code"], "result-refused", "{body}");
+        }
+    }
 }
 
 fn main() -> std::process::ExitCode {
@@ -300,6 +373,7 @@ fn probe(case: &str, cell: &Cell) {
                 }
             }
         }
+        Cell::JudgedObject { store } => judged_object(dir, case, *store),
         Cell::Call { isolated, worker_registers } => {
             if *worker_registers {
                 std::fs::write(dir.join(IN_WORKER), b"").unwrap();
