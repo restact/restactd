@@ -59,7 +59,9 @@ execution. Two implementations exist, and **every observable behavior must hold 
   refuses to run if it cannot. The parent removes any inherited `RESTACT_WORKER_DUMPABLE` and sets it
   on a worker only when its own `RESTACT_PARENT_DUMPABLE` is true. Embedder
   registration (`HostBuilder`: native verbs, custom routes) runs identically in parent and worker,
-  so native verbs resolve the same everywhere. The parent republishes a worker's captured events when it reaps
+  so native verbs resolve the same everywhere. Site checks (ADR-0221) are the exception: a parent with
+  registrations refuses to start under process isolation, and a worker with registrations answers every request `500`
+  before any guest code. The parent republishes a worker's captured events when it reaps
   it, and drops those on a topic deleted since just before the spawn (the bus's `deletion_mark`; on PostgreSQL also
   the log's answer). The deletion is decided again at the append, under the rings' lock in-process and under the
   log's ledger lock in the append's transaction on PostgreSQL, because the worker's events carry no seq and cannot be
@@ -114,7 +116,7 @@ execution. Two implementations exist, and **every observable behavior must hold 
   to every worker in `WireRequest.confinement` as `Undecided`, `Skip` or `Apply(plan)`. `ProcessExecutor::new` starts at
   `Undecided`, which a worker refuses, so an embedder that never decides gets no unconfined worker. Boot builds the plan from
   the configuration (`boot::plan_worker_confinement`): the store directory `<data-dir>/store` or, on PostgreSQL, the URL's port
-  plus the files the connection names (its unix socket, TLS files and password file); the system library paths, read-only; the loader's library cache; `/proc/self` read-only; `/dev/urandom`. No rule carries execute, so no program file can be run by path; a memfd can run code (Landlock does not path-check it), but under the same domain, filter and `no_new_privs`, so with no added reach. The plan names neither the host binary nor the compile-cache root. A secret path (the secrets files,
+  plus the files the connection names (its unix socket, TLS files and password file); the system library paths, read-only; the loader's library cache; `/proc/self` read-only; `/dev/urandom`. No rule carries execute, so no program file can be run by path. Landlock does not path-check a memfd, so the seccomp filter refuses `execve` and `execveat`, along with `ptrace` and every new process. Threads start: `clone` passes with `CLONE_THREAD`, and `clone3`, whose flags a filter cannot read, answers `ENOSYS` so that glibc falls back to `clone`. The plan names neither the host binary nor the compile-cache root. A secret path (the secrets files,
   the compile-cache root with its key file, `identity.key` and `identity.key-id` at the data-directory root) overlapping any of those grants (one lies beneath the other) refuses
   boot, unless confinement is `off`. The plan is resolved once, at boot, and travels in `WireRequest.confinement` beside `WireRequest.parent_pid`. A probe child then applies the real plan, and `RESTACT_WORKER_CONFINEMENT` decides from its result: `required`
   refuses, `best-effort` drops the socket filter and then the whole plan with a warning, `off` skips all of it. The boot
@@ -123,11 +125,11 @@ execution. Two implementations exist, and **every observable behavior must hold 
   A worker runs this sequence while it is still single-threaded: `PR_SET_PDEATHSIG`, `oom_score_adj` 1000 (written
   first, since a non-dumpable process cannot write its own), non-dumpable, reading the one request frame (size-bounded, so an oversize header exits it before confinement), a strict check that its
   parent is the pid the request names (`spawner_alive`, which with the parent-death signal keeps a worker from outliving the server), a refusal if more than one thread exists, the Landlock domain, then the seccomp
-  `socket()` filter on every thread. The
+  filter (sockets, exec, `ptrace` and new processes) on every thread. The
   data-directory lock is close-on-exec, like every descriptor the server opens, and startup marks every inherited
   descriptor from 3 up close-on-exec too (`host/cwasm/src/inherited_fds.rs`, ADR-0119 D7), so a worker holds only 0 to 2. The filter refuses every socket for a
   filesystem or in-memory worker; a PostgreSQL worker keeps unix, TCP and UDP sockets. `socketpair` is limited to
-  `AF_UNIX`, and `io_uring` is refused for all. Refusals return `EACCES`. A syscall from a foreign architecture is
+  `AF_UNIX`, and `io_uring` is refused for all. Refusals return `EACCES`, except that `clone3` returns `ENOSYS`. A syscall from a foreign architecture is
   killed by the filter's architecture check, which no code in the worker reaches. The worker's code spawns no child: the server's compile child gets its own domain from the same decision (see [compile-cache](compile-cache.md)).
 
   **A worker's components** come from the parent, never from the cache or a compile (ADR-0180, `frames.rs`,
@@ -243,6 +245,11 @@ Every `Store` wrapper must forward the five methods; the trait has no defaults f
 order, for a verb's `shape`. Mem and Fs skip-scan their sorted path index; PostgreSQL uses the partial index
 `object_attrs_parent_path` (migration 0021) over keys of at most 1,024 bytes. Store-parity tests pin that every store
 returns the same children in the same order.
+
+**Paged reads.** A listing or query takes sort keys from `Store::page_keys` and records from `Store::load_rows`,
+which stops after the record that passes its byte limit and fails once the call's deadline has passed.
+The walk below a governing anchor loads the same way. `Store::query` returns whole rows and serves the replay
+floor's scan.
 
 **Storage residency cap (ADR-0152).** `RESTACT_QUOTA_STORAGE_BYTES` caps the bytes each owner holds, kept
 beside the object count: `{owner:{n,bytes}}` in the Fs `object-counts.json` (an old-format or missing

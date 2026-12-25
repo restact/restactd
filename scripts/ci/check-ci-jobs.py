@@ -205,7 +205,7 @@ def retry_rules(wf, composite=False):
 
 def makefile_rules(text):
     gates = set()
-    for m in re.finditer(r"^STATIC_GATES\s*[:+]?=(.*)$", text, re.M):
+    for m in re.finditer(r"^STATIC_GATES\s*[:+]?=(.*)$", text.replace("\\\n", " "), re.M):
         gates |= set(m.group(1).split())
     return [f"Makefile: STATIC_GATES must list {g}" for g in RETRY_GATES if g not in gates]
 
@@ -587,6 +587,7 @@ def selftest():
             report(f"{name[2:]} is refused (ci.yml)", False, "no finding")
     gates = " ".join(RETRY_GATES)
     report("Makefile rule accepts the full list", not makefile_rules(f"STATIC_GATES := a b\nSTATIC_GATES += {gates}\n"))
+    report("Makefile rule reads a list with one gate per line", not makefile_rules("STATIC_GATES := \\\n  " + " \\\n  ".join(RETRY_GATES) + "\n"))
     report("Makefile rule refuses a missing gate", bool(makefile_rules("STATIC_GATES := a cpu-probe-test\n")))
     report("Makefile rule is not satisfied by a longer name", bool(makefile_rules(f"STATIC_GATES := {gates.replace('cpu-probe-test', 'cpu-probe-test-x')}\n")))
     return fail | tree_selftest()
