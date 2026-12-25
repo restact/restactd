@@ -430,8 +430,9 @@ JSON
     curl -s -o /dev/null -X PUT "http://$B/act/ws/1/vp" -H "$JA" -H "Authorization: Bearer $ALICE" -d '{"k":"v"}'
     for v in birth:'obj.setAt("ws/1/connectors/evil","k","v")' mount:'obj.setAt("ws/1/secrets/key","value","planted")' \
              policy:'obj.setAt("ws/1/secrets/vp-born","$policy","{\"read\":[\"public\"],\"write\":[\"owner\"],\"delete\":[\"owner\"]}")'; do
-      curl -gs -o /dev/null -X POST "http://$B/act/modules?verb=ws/1/vp:${v%%:*}&kind=action&lang=text/javascript&wall_ms=30000" \
-        -H 'Content-Type: text/javascript' -H "Authorization: Bearer $ALICE" --data-binary "function invoke(i){ ${v#*:}; return 'ok'; }"
+      code=$(curl -gs -o /dev/null -w '%{http_code}' -X POST "http://$B/act/modules?verb=ws/1/vp:${v%%:*}&kind=action&lang=text/javascript&wall_ms=30000" \
+        -H 'Content-Type: text/javascript' -H "Authorization: Bearer $ALICE" --data-binary "function invoke(i){ ${v#*:}; return 'ok'; }")
+      chk "$LABEL: setup: deploy ws/1/vp:${v%%:*}" "$code" "201"
     done
     resp=$(curl -gs -w ' HTTP:%{http_code}' -X POST "http://$B/act/ws/1/vp:birth" -H "Authorization: Bearer $ALICE")
     has "$LABEL: a verb's create under the connector prefix is refused born-governed" "$resp" "connector-birth-ungoverned"
@@ -487,8 +488,9 @@ JSON
     put ws/8/vp "$ALICE" '{"k":"v"}' >/dev/null
     for v in set:'obj.setAt("ws/9/secrets/s1","tag","by-verb")' setgone:'obj.setAt("ws/9/secrets/s2","tag","by-verb")' \
              cas:'obj.setAtIf("ws/9/secrets/s1","tag","new","by-verb")' drop:'obj.removeAt("ws/9/secrets/s1","tag")'; do
-      curl -gs -o /dev/null -X POST "http://$B/act/modules?verb=ws/8/vp:${v%%:*}&kind=action&exec=public&lang=text/javascript&wall_ms=30000" \
-        -H 'Content-Type: text/javascript' -H "Authorization: Bearer $ALICE" --data-binary "function invoke(i){ ${v#*:}; return 'ok'; }"
+      code=$(curl -gs -o /dev/null -w '%{http_code}' -X POST "http://$B/act/modules?verb=ws/8/vp:${v%%:*}&kind=action&exec=public&lang=text/javascript&wall_ms=30000" \
+        -H 'Content-Type: text/javascript' -H "Authorization: Bearer $ALICE" --data-binary "function invoke(i){ ${v#*:}; return 'ok'; }")
+      chk "$LABEL: setup: deploy ws/8/vp:${v%%:*}" "$code" "201"
     done
     run() { curl -gs -w ' HTTP:%{http_code}' -X POST "http://$B/act/ws/8/vp:$1" -H "Authorization: Bearer $2"; }
     member() { curl -s "http://$B/act/$ref" -H "Authorization: Bearer $ALICE"; }

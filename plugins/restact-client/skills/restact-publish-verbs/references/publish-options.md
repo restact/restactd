@@ -1,7 +1,7 @@
 # Publish options — `POST /act/modules` query parameters
 
 ```
-POST /act/modules?verb=<route>[&…]
+POST /act/modules?verb=<route>&kind=function|action[&…]
 Content-Type: application/wasm | text/javascript | text/x-python
 <component bytes / script source>                → 201 Created
 ```
@@ -11,7 +11,7 @@ An unrecognised parameter is refused `400 invalid-input` and nothing is deployed
 | Param | Values | Effect |
 |---|---|---|
 | `verb` | route id, e.g. `docs:wordCount`, `rooms/{id}:look` (**required**; percent-encode `{`/`}` as `%7B`/`%7D`; default at most 1024 bytes after decoding (`RESTACT_MAX_ROUTE_BYTES`; also applies to `PUT :verb/code` and `PUT :verb/policy`), else `400 invalid-input`) | where the verb binds: entity pattern / collection / unbound |
-| `kind` | `function` \| `action` (default `action`; any other value, empty included, is `400 invalid-input`) | taxonomy: function = GET, pure, cacheable; action = POST, side-effecting. The host ENFORCES purity: a function's `object.set`/`event.publish` → `403 forbidden-side-effect` |
+| `kind` | `function` \| `action` (**required**; missing, empty or any other value is `400 invalid-input`) | taxonomy: function = GET, pure, cacheable; action = POST, side-effecting. The host ENFORCES purity: a function's `object.set`/`event.publish` → `403 forbidden-side-effect` |
 | `calls` | comma-separated verb list, e.g. `docs:wordCount,util:fmt` | the declared call graph for composition; at most 256 entries, each within `RESTACT_MAX_ROUTE_BYTES` (1024 by default), else `400 invalid-input`; an entry that begins with a URI scheme and `://` (`https://…`) is `400 invalid-input` too, since an entry names a route on this host — an undeclared edge is `403` at runtime. Wildcards `*:<verbName>` need feature `compose-patterns` (actions only) |
 | `produces` | media type (default `application/json` for a script verb, `application/octet-stream` for a wasm component; a verb that returns text sets `produces=text/plain`; a code replacement or rollback keeps a declared type, and a default follows the new code) | the invocation response `Content-Type`; exactly one ASCII media type of at most 256 bytes, else `400 invalid-input` (a comma list, non-ASCII or longer value is refused). Every response gets nosniff + a strict CSP, and script-capable non-HTML types (SVG, XML) download as attachments, but the verb must still escape HTML itself |
 | `description` | UTF-8 prose, ≤ 1024 bytes (ADR-0102) | documentation, not a declaration of behavior — reflected verbatim (never redacted) in `:meta`, discovery, `/openapi.json` and the `/mcp` facet's `list_verbs`. Absent/empty = none declared; over the bound is `400 invalid-input` (never truncated). Decoded STRICTLY (never lossily) — invalid UTF-8 in the value is refused, not silently replaced. Standard form-encoding applies to the value: a literal `+` decodes to a space, so encode a literal `+` in the text as `%2B`. The KEY is percent-decoded before it is matched, but lossily: a key that is not valid UTF-8 becomes U+FFFD, matches no parameter, and is refused `400`. A replacement through this endpoint re-declares it (an omitted value clears it); `PUT :verb/code` and rollback preserve the currently-registered one |
