@@ -71,7 +71,7 @@ fetch**.
   authority**: no cookies, no `localStorage`, no access to the embedder. It has *only* whatever
   credential the embedder chooses to hand it (D3).
 
-**D3 — credential handoff is `postMessage`-only, ready-gated, and carries exactly one thing.**
+**D3 — credential handoff is `postMessage`-only, ready-gated, and carries exactly two members.**
 The frame receives data-fetch authority **only** via a `postMessage` from the embedder, under
 this normative contract:
 
@@ -81,7 +81,7 @@ this normative contract:
   (`event.source === frame.contentWindow`) — the origin string is `"null"` for an opaque frame,
   so **source identity, not origin string, is the guard**.
 - The embedder then posts **exactly** the ephemeral, path-scoped, read-only credential
-  [ADR-0092] mints — and **nothing else**. It MUST NOT post the embedder's primary bearer, any
+  [ADR-0092] mints and `baseUrl` ([below](#the-v021-handoff-carries-the-base-url)) — and **nothing else**. It MUST NOT post the embedder's primary bearer, any
   shell state, `localStorage` contents, or DOM references.
 - The frame fetches its scoped data cross-origin (`Origin: null`) using that credential.
   Everything the credential can reach is, by construction (the sub-token's attenuation), ⊆ what
@@ -178,9 +178,9 @@ The open direction is a payload-delivery mechanism that carries **its own** resp
   viz (D3/WebGL run in the browser); a server-rendered chart is `chartView`'s territory. A
   different problem.
 
-## Amendment (2026-11-11): the v0.21 handoff carries the base URL
+## The v0.21 handoff carries the base URL
 
-D3's credential handoff now posts two members, not one: the sub-token and `baseUrl`, the
+D3's credential handoff posts two members: the sub-token and `baseUrl`, the
 server's base URL as an absolute URL with no trailing `/` (for example `https://shop.example/restact`, or
 `https://shop.example` for a server with the empty prefix). The embedder posts the base URL it is itself
 configured with for that server, never one taken from the view document, the payload or the frame. It is not

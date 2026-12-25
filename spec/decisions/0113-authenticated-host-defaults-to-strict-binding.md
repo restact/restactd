@@ -4,11 +4,9 @@ amends: [30, 79]
 summary: >-
   A host with any authentication configured (HS256 secret, OIDC verifier or trusted identity header) defaults
   RESTACT_OBJECT_BINDING to strict; an unauthenticated host keeps implicit. An explicit implicit is honored with a
-  boot warning. Strict still does not protect an unclaimed ancestor (D7).
+  boot warning. Strict alone does not protect an unclaimed ancestor; the ancestor-claim guard does (D7).
 ---
 # ADR-0113 — An authenticated host defaults to `strict` object binding
-
-Amended by [ADR-0189](0189-remove-auto-create-binding.md): an explicit `auto-create` refuses to boot, so D2 honors `implicit` and `strict` only.
 
 Driven by restact#282. Changes ADR-0030's default (`implicit`) to be posture-dependent and moves ADR-0079's
 `strict` adoption from downstream configuration to the upstream default. No feature token: discovery's
@@ -28,8 +26,9 @@ observe their requests. Downstream deployments already ran `strict`; the referen
   draft's own phrase (§Authorization). `AppState::auth_configured()`, the `RESTACT_ADMIN_REOWN` parse
   and the binding resolver all call it; it is callable at boot before any `AppState` exists.
 - **D2 — Resolution.** `policy::resolve_object_binding(raw, auth_configured)` returns the mode and why:
-  unset/empty -> `strict` when authenticated, else `implicit`; an explicit `implicit`, `auto-create` or
-  `strict` is honored; an unrecognized value -> `strict` when authenticated (a typo is not an
+  unset/empty -> `strict` when authenticated, else `implicit`; an explicit `implicit` or `strict` is honored;
+  `auto-create` refuses to boot ([ADR-0189](0189-remove-auto-create-binding.md)); an unrecognized value -> `strict`
+  when authenticated (a typo is not an
   explicit choice), else `implicit`. Boot lines key on the reason, never on re-parsing the string.
 - **D3 — Warning.** An explicit `implicit` on an authenticated host boots with one `warning:` on
   stderr (the `TARGET_BOOT` channel) naming the hazard and this ADR. Warning only: no acknowledgement
@@ -46,14 +45,13 @@ observe their requests. Downstream deployments already ran `strict`; the referen
 - **D6 — Conformance and scripts.** No black-box conformance check: a runner cannot tell an operator's
   choice from a default. The rule is pinned by `policy.rs` unit tests, the `adr0113_object_binding_default`
   boot tests and the default-auth cells in `scripts/object-binding-test.sh`.
-  `scripts/conformance-test.sh` pins `RESTACT_OBJECT_BINDING=implicit` on both legs (its fixtures deploy
-  onto absent objects), and other scripts pin it only where their measured failure is the strict default.
-- **D7 — What this does not close.** `strict` tests ownership of the route's deepest concrete ancestor
-  only if that ancestor EXISTS. With no anchor and governed creation off, any principal may create an
-  absent object — including one above existing objects owned by someone else — and then own it.
-  Measured: alice owns `ws/1`; bob `PUT /v1/ws`, deploys `ws:get` (201) and, with `exec=public`,
-  alice's `GET ws/1` is answered by bob's verb. Pre-create every collection root before users reach
-  the host. Closing it (refusing creation above another principal's descendants) is restact#292.
+  `scripts/conformance-test.sh` pins `RESTACT_OBJECT_BINDING=implicit` on its main legs (their fixtures
+  deploy onto absent objects) and has further legs under `strict`; other scripts pin `implicit` only where
+  their measured failure is the strict default.
+- **D7 — What `strict` does not close.** `strict` tests ownership of the route's deepest concrete ancestor
+  only if that ancestor EXISTS. Refusing to create an object above another principal's objects is the
+  ancestor-claim guard's work ([ADR-0118](0118-ancestor-claims-and-verb-shadowing.md)), on by default on an
+  authenticated host. It is off only where ADR-0118 D7 says.
 
 ## Alternatives considered
 
@@ -64,7 +62,7 @@ observe their requests. Downstream deployments already ran `strict`; the referen
 
 ## Consequences
 
-- The reference host's own conformance run pins `implicit` until the suite is binding-aware.
+- The main legs of the reference host's own conformance run pin `implicit`.
 - `{id}:verb` routes cannot be deployed on a default authenticated host.
 - Seeds must create each collection root before deploying verbs under it.
 
@@ -74,7 +72,7 @@ Host-side; identical for every channel that deploys through the HTTP API.
 
 ## Residual risk
 
-An explicit `implicit` (warned); D7 (unclaimed ancestors).
+An explicit `implicit` (warned).
 
 ## References
 

@@ -10,11 +10,12 @@ summary: >-
 # ADR-0170 — Anonymous shares of the request-body budget and the in-flight cap (restactd#1387)
 
 **Status.** Accepted 2026-11-12 by Chris Byrd. The scope (anonymous shares, no per-principal share) follows the maintainers'
-pre-release rule of 2026-11-12: fix the flaw with the smallest change that closes it. The slot share was added on the
+pre-release rule: fix the flaw with the smallest change that closes it. The slot share was added on the
 design's review, because the same anonymous callers could hold every `RESTACT_MAX_INFLIGHT` permit. **Amends:** ADR-0165
 (its alternative "A per-principal or anonymous share", and its first residual bullet) and ADR-0161 (D17's body-cap note:
-a delivery holds the anonymous shares). **Amended** 2026-11-17 (restactd#1539), accepted by Chris Byrd the same day: D3's chain
-wait, the fixed 256-waiter limit and two residual bullets. **Feature token:** none; this is host capacity, like `RESTACT_MAX_INFLIGHT`.
+a delivery holds the anonymous shares). The chain's key wait holds no blocking thread and has a fixed 256-waiter limit
+(restactd#1539, [below](#the-chains-key-wait-holds-no-blocking-thread)). **Feature token:** none; this is host capacity,
+like `RESTACT_MAX_INFLIGHT`.
 **Driven by:** a pre-release finding that a caller with no credential can fill ADR-0165's budget, or hold every request
 slot, and so stall every authenticated request on the node. **Depends on:** ADR-0165. **No draft, `wit/`, x-restact
 schema, registry or discovery change.** `quota` and `unavailable` are registered codes with these meanings.
@@ -69,7 +70,8 @@ anonymous.
      fetches the JWKS and never waits on a fetch. A miss (an unknown or stale `kid`) starts one detached refresh, one
      at a time, with the source's 60 s throttle bounding the fetches; the request that missed stays anonymous and the
      next one finds the key. The identity chain waits on an in-flight fetch only for a `kid` it does not hold (cold,
-     rotated or bogus), for up to the fetch (8 s), on the async side (see the 2026-11-17 amendment); a held key, stale included, is served at once. When no
+     rotated or bogus), for up to the fetch (8 s), on the async side (see [the chain's key
+     wait](#the-chains-key-wait-holds-no-blocking-thread)); a held key, stale included, is served at once. When no
      fetch is running and the window is open, the chain's own lookup still fetches;
    - when the router recognises delegation, a delegated HS256 token whose signature, expiry and audience verify and
      whose subject is not `anonymous`, **without reading the grant store**, with `act.sub` kept as the actor;
@@ -198,7 +200,7 @@ anonymous.
 - With authentication configured, anonymous callers can hold at most half the node's request slots and half of the
   body budget by default, and authenticated callers keep at least the other half of each whatever anonymous traffic
   does.
-- Anonymous requests, webhook deliveries among them, get `429` while a share is full, where they used to wait or get
+- Anonymous requests, webhook deliveries among them, get `429` while a share is full, rather than waiting or getting
   `503`. A legitimate anonymous load above half the permits needs the slot share raised or `off`. A request with a
   bad credential can get that `429` instead of its `401`.
 - Every request with a credential is verified twice, once by the classifier and once by the handler: microseconds for
@@ -207,7 +209,7 @@ anonymous.
   timeout.
 - The slot step's `429` is produced outside the CORS layer and the `http.server` span: a cross-origin browser sees a
   network error, and no server span records it.
-- The health probes take no permit while the slot share is active, so liveness no longer waits behind slow verbs,
+- The health probes take no permit while the slot share is active, so liveness does not wait behind slow verbs,
   and a `/readyz` flood runs one store ping at a time.
 - Two variables, two boot refusals, two `429` causes and one access-log line to document.
 
@@ -228,12 +230,15 @@ and error-code docs and the `plugins/` cheat-sheets carry the variables, the `42
 - An anonymous flood still refuses anonymous requests on the node, legitimate webhook deliveries included. A sender
   that does not retry, or stops retrying before the flood ends, loses those deliveries: GitHub does not redeliver a failed
   delivery automatically, and Slack retries a failed Events API delivery up to three times, the last after a
-  five-minute wait (both providers' documentation, checked 2026-11-12).
+  five-minute wait (both providers' documentation).
 - **IdP outage or slow fetch past the TTL.** The classifier classes every OIDC caller anonymous until a fetch
   succeeds, while the chain keeps authenticating them with the held key. They compete for the anonymous shares and can
   get `429`. Every TTL rollover does the same for one fetch's latency.
-- **Chain waits.** See the 2026-11-17 amendment: a chain request for a `kid` it does not hold holds its permit,
-  anonymous slot and body charge, and no blocking thread, until the fetch ends or its client leaves.
+- **Chain waits.** See [the chain's key wait](#the-chains-key-wait-holds-no-blocking-thread): a chain request for a
+  `kid` it does not hold holds its permit,
+  anonymous slot and body charge, and no blocking thread, until the fetch ends (8 s at most) or its client leaves. While
+  256 wait, further such requests
+  get `503` for the rest of that fetch; with the defaults the share's `429` comes first.
 - A delegated token whose grant was revoked is classed authenticated for at most its remaining life (900 s at most),
   so its holder can skip the shares for that long; the handler still refuses it `401`.
 - A cross-origin browser's anonymous request refused by the slot share sees a network error rather than a `429`
@@ -244,11 +249,9 @@ and error-code docs and the `plugins/` cheat-sheets carry the variables, the `42
 - With the access log off, nothing in restactd names an authenticated holder, as for every other request.
 - A connection flood past ADR-0166's cap denies everyone; the shares do not change that. On an open host nothing here applies.
 
-## Amendment (2026-11-17, restactd#1539): the chain's key wait holds no blocking thread
+## The chain's key wait holds no blocking thread
 
-Accepted 2026-11-17 by Chris Byrd, including the fixed 256-waiter limit.
-
-D3's chain sentence now reads: the identity chain waits on an in-flight fetch only for a `kid` it does not hold (cold,
+The identity chain waits on an in-flight fetch only for a `kid` it does not hold (cold,
 rotated or bogus), and it waits on the async side, holding no blocking thread. The wait ends when the fetch ends, at
 the fetch's own 8 s timeout, or when the request is gone (its client disconnects or the request deadline passes),
 whichever is first. The fetch runs detached on the blocking pool and fills the cache whether or not anyone still waits.
@@ -256,19 +259,15 @@ At most 256 requests wait on one fetch; a request past that gets `503` `unavaila
 reaches the HS256 rows. A held key, stale included, is served at once. The classifier's detached refresh takes a
 blocking thread only to fetch, never to wait.
 
-A blocking task cannot be cancelled, so the old wait outlived its request: the slot share returned the slot on a
-disconnect while the thread kept waiting, and a client that sent unknown-`kid` tokens during a fetch and hung up could
+A blocking task cannot be cancelled, so a wait on the blocking pool would outlive its request: the slot share would
+return the slot on a disconnect while the thread kept waiting, and a client that sent unknown-`kid` tokens during a
+fetch and hung up could
 hold every blocking thread, queueing the data plane, verb execution, grant reads and `/readyz` behind them. The wait
-ends at the fetch's own timeout, not at a second constant, so the two cannot drift; the 10 s ceiling is gone. 256 is
+ends at the fetch's own timeout, not at a second constant, so the two cannot drift. 256 is
 fixed: a request whose `kid` the host lacks is classed anonymous, so with the defaults the slot share answers `429`
 first, and the cap binds only where an operator lifted the share or the permit cap. `503` rather than `429` because the
 host cannot decide the token yet, as with ADR-0165's full budget, which anonymous traffic also meets once the shares are
 off.
-
-Residual risk, replacing the "Chain waits" bullet: a chain request for a `kid` the host does not hold, arriving during
-a fetch, holds its permit, anonymous slot and body charge until the fetch ends (8 s at most) or its client leaves, and
-no blocking thread. While 256 wait, further such requests get `503` for the rest of that fetch; with the defaults the
-share's `429` comes first. The "`RESTACT_MAX_INFLIGHT=0`" bullet is removed: waiters no longer occupy the blocking pool.
 
 ## References
 

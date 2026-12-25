@@ -199,7 +199,7 @@ its dropped request is capacity an attacker can pile up by connecting and discon
   starts and verified webhook deliveries. The `restact` CLI prints them as it prints any problem.
 - **`restact mcp` bridge:** keyed calls it forwards meet the same answers, which reach its agent as tool errors.
 - **The host's `/mcp` facet** invokes without a key and never starts an asynchronous operation, so it meets no
-  claim. Its behaviour is unchanged, except that it no longer stalls behind a parked worker.
+  claim. Its behaviour is unchanged, except that it does not stall behind a parked worker.
 - **`plugins/`:** the cheat-sheets for error codes and host configuration carry the two answers.
 - **Registry change:** the snapshot is host-internal and visible on no channel.
 

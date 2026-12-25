@@ -12,8 +12,7 @@ summary: >-
 
 **Status.** Proposed 2026-11-03; accepted 2026-11-05. **Origin.** restact/restact#45 (the spec
 decisions of the split, restact/restact#40) and restact/restact#39 (the npm second implementation).
-The core draft applies parts 1, 3 and 4 (restact/restact#64). Part 2 is not adopted (Chris,
-2026-11-05, ruling D13(b) on restact/restact#81, with Nathan's agreement).
+The core draft applies parts 1, 3 and 4 (restact/restact#64). Part 2 is not adopted.
 
 **What this ADR amends**
 
@@ -64,7 +63,9 @@ The mandatory core of ADR-0015 changes in four ways.
 4. **Compute metering is a SHOULD (applied).** Every server MUST enforce a
    wall-clock limit and a memory limit. A compute limit SHOULD be enforced, in a deterministic unit
    (fuel, instructions or interpreter steps). One request tree shares one deadline and, where
-   compute is metered, one compute budget; it ends with `408` or `429`.
+   compute is metered, one compute budget; it ends with `504` or `429`. A deadline the server enforced carries
+   no `Retry-After`, because it recurs on retry; `408` is only for a request whose content was still arriving,
+   and it and the `429` keep their advisory `Retry-After: 1` (restact/restact#74, restactd#1149).
 
 `data-plane` and `composition` stay optional. restact/restact#45 suggests promoting them as well; that needs its
 own ruling.
@@ -87,9 +88,8 @@ own ruling.
 
 - restactd keeps metering fuel and advertising every token it advertises today, `code-management`
   and `verb-reference-deployment` included. Parts 1 and 3 need no code change.
-- Part 4 needs one. restactd gives each composed frame its own wall-clock deadline today
-  (`wasm_exec.rs`, the MIN-2 note), while fuel is already one budget per tree. One deadline per
-  tree is restactd#244.
+- Part 4 needs one wall-clock deadline per request tree (`wasm_exec.rs`, restactd#244); fuel is likewise one
+  budget per tree.
 - `maxComputeUnits` is in the server's unit and absent on a host with no compute limit; `cpu-budget`
   names any deterministic unit.
 - The conformance runner's `--profile core` (restactd#811) reads the Core tokens table, which does
@@ -97,9 +97,3 @@ own ruling.
   runaway verb stopped by the wall-clock limit, so that a host without fuel passes (restactd#811).
 - A client that checks for `query-input` keeps working, because every server advertises it. A
   client that deploys checks for `code-management` and `verb-reference-deployment` first.
-
-## Amendment (2026-11-10, restact/restact#74, restactd#1149): a server-ended deadline is 504
-
-The core draft answers a request the server ends at its own deadline with `504` `timeout`, and `408` only for a request whose content was still arriving. Read this record's `408` for the wall-clock bound as `504`.
-
-Retry-After on `504` (Chris Byrd, 2026-11-10): none. A deadline the server enforced recurs on retry. The body-cut `408` and the `429` keep their advisory `Retry-After: 1`.
