@@ -332,7 +332,7 @@ Check that the token is signed with the host's `RESTACT_JWT_SECRET` (the same va
 
 ### `409 object-binding` when deleting an object
 
-Under strict binding a `DELETE` of an object removes the verbs anchored at it, but not one that runs as its owner or has the invoker grant. The problem lists those verbs in `restact_blocking_verbs`, at most 16. Delete each with `DELETE /act/<verb>/code` (use `curl -g` for a route with `{id}`), then delete the object. The list may be incomplete when it holds 16, so repeat until the object goes.
+Under strict binding a `DELETE` of an object removes the verbs anchored at it, but not one that runs as its owner or has the invoker grant. The problem lists those verbs in `restact_blocking_verbs`, at most 16. Delete each with `DELETE /act/<verb>/code` (use `curl -g` for a route with `{id}`), then delete the object. With no object at the path, create it again first. If that create is refused, clear the reason: for `ancestor-claim` the owners of what lies below remove it, under governed creation send a `$policy`, and for `quota` delete another object of yours. The list may be incomplete when it holds 16, so repeat until the object goes.
 
 ### `409 object-binding` when deploying a verb
 

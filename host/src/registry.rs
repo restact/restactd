@@ -1493,11 +1493,23 @@ pub fn concrete_ancestor(route: &str) -> Option<String> {
     }
 }
 
+/// The lock every write of the state at `@shared/<def_path>` takes: one for all the definitions anchored at one
+/// object, so whoever removes them there needs one lock, not one each (ADR-0209). A definition with no anchor keeps
+/// its own. Storage keys are not affected.
+pub(crate) fn shared_lock_key(def_path: &str) -> String {
+    // A dummy verb keeps a `:` inside the path from being read as the route's.
+    let route = canonical_route(&format!("{def_path}:_"));
+    match concrete_ancestor(&route) {
+        Some(anchor) => format!("@shared/{anchor}"),
+        None => format!("@shared/{}", crate::wasm_exec::split_route(&route).0),
+    }
+}
+
 /// The records among `recs` ANCHORED at `object_path`: those whose concrete ancestor (the leading
 /// run of literal segments, see [`concrete_ancestor`]) is exactly that path. They are the uploaded
 /// verbs bound to the path itself and every `{id}` pattern beneath it, never a definition anchored
-/// at a different object under it (`x/lit:v` for `x`). Drives the coupled object-DELETE cascade: a
-/// definition never outlives its anchor. Unbound and leading-wildcard definitions have no anchor.
+/// at a different object under it (`x/lit:v` for `x`). Drives the coupled object-DELETE cascade.
+/// Unbound and leading-wildcard definitions have no anchor.
 pub(crate) fn anchored_at(
     recs: Vec<crate::store::DeploymentRecord>,
     object_path: &str,
@@ -1898,6 +1910,21 @@ mod tests {
         ] {
             assert_eq!(concrete_ancestor(route).as_deref(), want, "concrete_ancestor({route:?})");
         }
+    }
+
+    #[test]
+    fn one_shared_lock_serves_every_definition_anchored_at_an_object() {
+        for def in ["o", "o/{id}", "o/{x}", "o/{id}/a/{x}"] {
+            assert_eq!(shared_lock_key(def), "@shared/o", "{def}");
+        }
+        assert_eq!(shared_lock_key("o/lit"), "@shared/o/lit");
+        assert_eq!(shared_lock_key("o/lit/{id}"), "@shared/o/lit");
+        assert_eq!(shared_lock_key("a:b/{id}"), "@shared/a:b");
+        // With no object to anchor at, the definition's own, spelled one way for every taker.
+        assert_eq!(shared_lock_key("{x}"), "@shared/{id}");
+        assert_eq!(shared_lock_key("{x}/a"), "@shared/{id}/a");
+        assert_eq!(shared_lock_key("{id}/a"), "@shared/{id}/a");
+        assert_eq!(shared_lock_key(""), "@shared/");
     }
 
     fn dv(kind: VerbKind) -> DeployedVerb {
