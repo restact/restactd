@@ -256,6 +256,7 @@ Other new limits and refusals are marked **Breaking** below.
 - `POST /admin/checkpoint` on PostgreSQL answers that checkpoints are not supported there and names the database's own backup
   tools, instead of `the snapshot could not be written`. A failed copy keeps that fixed text.
 - A live checkpoint of the filesystem store no longer fails when an object is deleted, or a write finishes, just as its file is about to be copied. The copy leaves out the deleted object and the temporary files of writes.
+- A checkpoint or restore of the filesystem store no longer follows a symlink that takes a directory's place while the copy runs. It refuses the link and removes the partial copy, or finishes from the directory it had already opened.
 - On PostgreSQL, `POST /admin/reset` no longer fails, or makes a write fail, with a database deadlock when the write stores or deletes an object, a deployment or a blob at the same moment. The reset waits for the write.
 - `POST /admin/reset` waits for a running property write, verb removal or ownership move on its node before it wipes anything. Until the reset returns, such a write answers `503` with `Retry-After: 1`.
 - A request refused because the server cannot read its list of deployed verbs, after a failed reset or in an isolation worker, now has the `detail` "the list of deployed verbs could not be read; retry". It used to name a verb's stored code, which was not at fault. The status, `restact_code` and `Retry-After` are unchanged.
@@ -303,6 +304,8 @@ Other new limits and refusals are marked **Breaking** below.
 - When discovery fails at startup, `restact mcp` logs why (a redirect, an HTTP status or an invalid document) and says `unreachable` only for a connection failure or a timeout. A discovery redirect's `Location` is shown without userinfo, query or fragment, in the log and in every error.
 - `/act/schedules/:x`, `/act/subscriptions/:x` and `/act/tokens/grants/:x` name the same verb as `/act/schedules:x`, `/act/subscriptions:x` and `/act/tokens/grants:x`, as the two spellings do on any other object. The `:x` used to be read as the id of a schedule, a subscription or a grant.
 - An id in the path of `/operations/{id}`, `/act/schedules/{id}`, `/act/subscriptions/{id}` or `/act/tokens/grants/{id}` that is not valid UTF-8 is refused `400` `invalid-input` with a problem body, as an object path already was. It used to answer in plain text.
+- A request body that breaks off or has invalid chunked framing is refused `400` `invalid-input` with a problem body on every `/act` route that takes a body, on `/admin/reown`, on `/mcp` and on an embedding application's own routes. Most `/act` routes and `/admin/reown` used to answer in plain text, and `/mcp` and an application's own routes answered `413` `payload-too-large`.
+- The `413` of a body over the size limit on the grants routes carries `Cache-Control: no-store`.
 
 ### Compatibility
 
