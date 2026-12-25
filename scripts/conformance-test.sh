@@ -209,6 +209,9 @@ start_host() {
 }
 stop_host() { kill "$HOST" 2>/dev/null; wait "$HOST" 2>/dev/null; HOST=; }
 
+# The ids that passed in a run's colourless output, sorted.
+passed_ids() { sed -nE 's/^ +PASS ([^ ]+).*/\1/p' "$1" | sort; }
+
 run_against() {
   local label="$1"; shift
   say "Backend: $label"
@@ -242,6 +245,21 @@ run_against() {
       http_verbs_on || skipped="$(printf '%s' "$skipped" | grep -v "feature 'verb-http-handler' not advertised")"
       [ -z "$skipped" ] || { echo "FAIL ($label): every OPT/PYG-* check must run with the Python runner present:"; echo "$skipped"; RC=1; }
       grep -qE '^ +PASS OPT/PYG-' "$out" || { echo "FAIL ($label): no OPT/PYG-* check passed with the Python runner present"; RC=1; }
+    fi
+    # A second run against the same host must pass everything the first did: a check that trips over the state the
+    # first run left behind fails or skips here.
+    if [ -n "${CONF_TWICE:-}" ]; then
+      local again first lost
+      say "Backend: $label (second run, same host)"
+      again="$(mktemp "${TMPDIR:-/tmp}/restact-conf-again.XXXXXX")"
+      conf >"$again" 2>&1 || echo "FAIL ($label): the second run against the same host failed"
+      sed -i.bak 's/\x1b\[[0-9;]*m//g' "$again"; rm -f "$again.bak"
+      grep -E '^ +FAIL |^[0-9]+ passed' "$again"
+      first="$(passed_ids "$out")"
+      [ -n "$first" ] || { echo "FAIL ($label): the first run passed no check, so the second proves nothing"; RC=1; }
+      lost="$(comm -23 <(printf '%s\n' "$first") <(passed_ids "$again"))"
+      [ -z "$lost" ] || { echo "FAIL ($label): passed in the first run but not in the second:"; echo "$lost"; RC=1; }
+      rm -f "$again"
     fi
     rm -f "$out"
   else
@@ -303,7 +321,7 @@ fi
 # Backend 2: per-request worker process isolation (needs a durable data dir).
 if leg iso; then
 DATA="$(mktemp -d "${TMPDIR:-/tmp}/restact-conf-iso.XXXXXX")"
-run_against "process-isolation worker" \
+CONF_TWICE=1 run_against "process-isolation worker" \
   env $MCP_ON RESTACT_OBJECT_BINDING=implicit RESTACT_POLICY_INHERITANCE=1 RESTACT_ISOLATION=process RESTACT_DATA_DIR="$DATA" ${JWT_SECRET_VAL:+RESTACT_JWT_SECRET=$JWT_SECRET_VAL} \
   RESTACT_ADMIN_REOWN=sub:conf-operator RESTACT_ADMIN_RESET=sub:conf-operator ./target/debug/restactd
 rm -rf "$DATA"
@@ -333,10 +351,10 @@ fi
 # A strict-binding host with the normal fixture setup. The checks that deploy a verb must first create the object its
 # route hangs from, or a strict host refuses the deploy before the check measures anything; the coupled-binding leg above
 # skips that setup, so only this leg catches it. Each run must pass with no failure: the core profile, the HTTP-verb
-# checks, the object read tier and the two security checks that run a coupled variant (hook code owner-only, delegated
-# rollback restamp). A check that skips by design under a coupled mode is not a failure. The in-process
+# checks, the object read tier and the checks that run a coupled variant (hook code owner-only, delegated rollback
+# restamp, the three grantee checks). A check that skips by design under a coupled mode is not a failure. The in-process
 # run also holds RESTACT_CONSISTENCY=atomic-invocation, so CONS/ATOMIC-DISCARD runs under a strict host, where its
-# probe's object already exists.
+# probe's object already exists. It runs a second time on that host, where the first run's writes are still stored.
 strict_leg() {
   local label="$1" iso="$2" atomic="$3" out data run
   say "Strict binding, full setup ($label)"
@@ -345,13 +363,14 @@ strict_leg() {
     env $MCP_ON RESTACT_OBJECT_BINDING=strict RESTACT_JWT_SECRET="$JWT_SECRET_VAL" RESTACT_ADMIN_REOWN=sub:conf-operator \
     RESTACT_ADMIN_RESET=sub:conf-operator RESTACT_DATA_DIR="$data" ${iso:+RESTACT_ISOLATION=process} \
     ${atomic:+RESTACT_CONSISTENCY=atomic-invocation} ./target/debug/restactd
-  for run in core http-verbs read-tier coupled-authz object-delete; do
+  for run in core ${atomic:+atomic-again} http-verbs read-tier coupled-authz object-delete; do
     out="$(mktemp "${TMPDIR:-/tmp}/restact-conf-strictout.XXXXXX")"
     case "$run" in
       core) conf --profile core >"$out" 2>&1 || echo "FAIL ($label strict $run): the run failed" ;;
+      atomic-again) RESTACT_CONFORMANCE_ONLY=CONS/ATOMIC-DISCARD conf >"$out" 2>&1 || echo "FAIL ($label strict $run): the run failed" ;;
       http-verbs) RESTACT_CONFORMANCE_ONLY=OPT/HTTPV conf >"$out" 2>&1 || echo "FAIL ($label strict $run): the run failed" ;;
       read-tier) RESTACT_CONFORMANCE_ONLY='OBJ/READ-TIER-GET' conf >"$out" 2>&1 || echo "FAIL ($label strict $run): the run failed" ;;
-      coupled-authz) RESTACT_CONFORMANCE_ONLY='AUTHZ/HOOK-CODE-OWNER-ONLY,AUTHZ/DELEG-ROLLBACK-RESTAMP' conf >"$out" 2>&1 || echo "FAIL ($label strict $run): the run failed" ;;
+      coupled-authz) RESTACT_CONFORMANCE_ONLY='AUTHZ/HOOK-CODE-OWNER-ONLY,AUTHZ/DELEG-ROLLBACK-RESTAMP,AUTHZ/REDEPLOY-GRANTEE,AUTHZ/REDEPLOY-MANAGE-403,OPT/VERB-OWNED-04' conf >"$out" 2>&1 || echo "FAIL ($label strict $run): the run failed" ;;
       # A strict host advertises object-delete, so its OPT/OBJDELETE-* checks must PASS, not skip.
       object-delete) RESTACT_CONFORMANCE_ONLY='OPT/OBJDELETE,OPT/OBJREMOVEBYTES' conf >"$out" 2>&1 || echo "FAIL ($label strict $run): the run failed" ;;
     esac
@@ -361,6 +380,7 @@ strict_leg() {
     echo "  strict $label $run: $(grep -E '^[0-9]+ passed' "$out")"
     case "$run" in
       core) [ -z "$atomic" ] || grep -qE '^ +PASS CONS/ATOMIC-DISCARD ' "$out" || { echo "FAIL ($label strict $run): CONS/ATOMIC-DISCARD must PASS"; RC=1; } ;;
+      atomic-again) grep -qE '^ +PASS CONS/ATOMIC-DISCARD ' "$out" || { echo "FAIL ($label strict $run): CONS/ATOMIC-DISCARD must PASS again"; RC=1; } ;;
       http-verbs) grep -qE '^ +PASS OPT/HTTPV-' "$out" || { echo "FAIL ($label strict $run): no OPT/HTTPV-* check passed (all skipped proves nothing)"; RC=1; } ;;
       read-tier) grep -qE '^ +PASS OBJ/READ-TIER-GET ' "$out" || { echo "FAIL ($label strict $run): OBJ/READ-TIER-GET must PASS"; RC=1; } ;;
       object-delete)
@@ -368,7 +388,7 @@ strict_leg() {
           grep -qE "^ +PASS $id " "$out" || { echo "FAIL ($label strict $run): $id must PASS (object-delete and object-binary-write are advertised)"; RC=1; }
         done ;;
       coupled-authz)
-        for id in AUTHZ/HOOK-CODE-OWNER-ONLY AUTHZ/DELEG-ROLLBACK-RESTAMP; do
+        for id in AUTHZ/HOOK-CODE-OWNER-ONLY AUTHZ/DELEG-ROLLBACK-RESTAMP AUTHZ/REDEPLOY-GRANTEE AUTHZ/REDEPLOY-MANAGE-403 OPT/VERB-OWNED-04; do
           grep -qE "^ +PASS $id " "$out" || { echo "FAIL ($label strict $run): $id must PASS (a SKIP means its coupled variant did not run)"; RC=1; }
         done ;;
     esac

@@ -17328,6 +17328,74 @@ mod tests {
         assert_eq!(orphans, Vec::<String>::new(), "skip/fail ids with no run site");
     }
 
+    /// The checks that leave state on the server, so a second run must name other objects.
+    const LASTING_STATE_IDS: [&str; 22] = [
+        "OPT/DATAPROP-01",
+        "OPT/DATAPROP-02",
+        "OPT/PROPDEF-01",
+        "AUTHZ/CREATE-ONLY",
+        "AUTHZ/COND-VERB-FACETS",
+        "OPT/DATAPROP-NARROW-03",
+        "OPT/ADMIN-REOWN-02",
+        "AUTHZ/SUBDELIVER-REVOKE",
+        "AUTHZ/DELEG-TRACES",
+        "OPT/PUTNULL-FINAL",
+        "CONS/ATOMIC-DISCARD",
+        "AUTHZ/ANCESTOR-CLAIM",
+        "REC/IDEM-01",
+        "OPT/PROPDEF-03",
+        "OPT/HOOK-ONCREATE",
+        "OPT/HOOK-NO-FAIL-TRIGGER",
+        "REG/SUBSCRIPTION-FIRES",
+        "OPT/HTTPV-COMMIT",
+        "AUTHZ/SUBDELIVER-DELETE",
+        "AUTHZ/DELEG-ELEVATED-DOOR",
+        "AUTHZ/DELEG-REGISTRATION",
+        "AUTHZ/DELEG-ELEVATED-DOOR-SCHEDULE",
+    ];
+
+    /// The ids among `ids` whose run block (the `|c| {` closure) does not call `run_uid()`.
+    fn without_run_uid(src: &str, ids: &[&str]) -> Vec<String> {
+        let block = |id: &str| -> Option<String> {
+            for call in ["r.run(", "r.run_cond("] {
+                for (at, _) in src.match_indices(call) {
+                    let rest = &src[at + call.len()..];
+                    let Some(after) = rest.trim_start().strip_prefix('"').and_then(|l| l.strip_prefix(id)) else {
+                        continue;
+                    };
+                    let Some(after) = after.strip_prefix('"') else { continue };
+                    let body: Vec<char> = after[after.find("|c| {")?..].chars().collect();
+                    let open = body.iter().position(|c| *c == '{')?;
+                    let close = matching_brace(&body, open)?;
+                    return Some(body[open..=close].iter().collect());
+                }
+            }
+            None
+        };
+        ids.iter()
+            .filter(|id| {
+                let body = block(id).unwrap_or_else(|| panic!("no `|c| {{` run block found for {id}"));
+                !body.contains("run_uid()")
+            })
+            .map(|id| id.to_string())
+            .collect()
+    }
+
+    #[test]
+    fn checks_with_lasting_state_name_their_objects_per_run() {
+        // Guard selftest: the second block's call must not count for the first, whose id is a prefix of it.
+        let two = r#"r.run("T/A", Must, |c| { put("fixed/}"); Ok(()) });
+            r.run(
+                "T/A-2", Must, |c| { let u = run_uid(); put(&u) });"#;
+        assert_eq!(without_run_uid(two, &["T/A", "T/A-2"]), vec!["T/A".to_string()]);
+
+        assert_eq!(
+            without_run_uid(&runner_source(), &LASTING_STATE_IDS),
+            Vec::<String>::new(),
+            "these checks leave state behind: name their objects with run_uid()"
+        );
+    }
+
     fn runner_source() -> String {
         let src = include_str!("main.rs").replace("\r\n", "\n");
         match src.split_once("#[cfg(test)]\nmod tests") {
