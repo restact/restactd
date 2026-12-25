@@ -301,6 +301,7 @@ pub static CHECK_DOCS: &[CheckDoc] = rows! {
     "CORE/RESERVED-DELEG-AUD-01" Core "Extension specifications";
     "CORE/RESERVED-READSET-01" Core "Extension specifications";
     "CORE/VPROP-HEAD" Core "Verb properties (the program itself)";
+    "CORE/VPROP-QUERY" Core "Verb properties (the program itself)";
     "DISC/IDENTITY-CONSISTENCY" Core "Caller Identity";
     "DISC/REFERENCE-DEPLOYMENT" Core "Verb declaration (deployment profile)";
     "DISC/VERB-SUB-READ-GATE" Events "Verb subscriptions";
@@ -394,6 +395,7 @@ pub static CHECK_DOCS: &[CheckDoc] = rows! {
     "OPT/DATAPROP-03" Objects "Declared Data Properties";
     "OPT/DATAPROP-ABORT-JS" Objects "Declared Data Properties";
     "OPT/DATAPROP-ABORT-PY" Objects "Declared Data Properties";
+    "OPT/DATAPROP-ADDUP-01" Objects "Declared Data Properties";
     "OPT/DATAPROP-NARROW-01" Objects "Declared Data Properties";
     "OPT/DATAPROP-NARROW-02" Objects "Declared Data Properties";
     "OPT/DATAPROP-NARROW-03" Objects "Declared Data Properties";
