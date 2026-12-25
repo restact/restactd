@@ -43,13 +43,14 @@ blocking functions. A check returns `bool`, or `Result<bool, E>` when it can fai
 `Option<Preparation>`, or a `Result` of one. `None` refuses the call.
 
 **D2. Startup.** The host validates the whole list before it binds and then freezes it. It refuses to start on: a scope
-the server's own route parser would not take as one concrete address (a pattern, a percent escape, a control or invisible
-character, `\`, `?`, `#`, a `:` in the path, a segment that is empty, `.`, `..`, starts with `@` or starts or ends with a
-space, a path over 1024 bytes); a route whose verb name is not `[a-z][a-zA-Z0-9]*`; a revision that is empty, over 128 bytes or not
-visible ASCII; two preparations on one route; a preparation on `:get`, which would have to refuse plain object reads that
-are not judged yet; more than 256 registrations; a kind the scope can reach, this host serves and no hook can see yet,
-unless the check names it in `skip`; and any registration under `RESTACT_ISOLATION=process`. An empty list is the same as
-none.
+the server's own route parser would not take as one concrete address (a pattern, a percent escape, a control character,
+an invisible character (a format character, white space other than U+0020, or any other default-ignorable code point
+except a variation selector), `\`, `?`, `#`, a `:` in the path, a segment that is empty, `.`, `..`, starts with `@` or
+starts or ends with a space, a path over 1024 bytes); a route whose verb name is not `[a-z][a-zA-Z0-9]*`; a revision
+that is empty, over 128 bytes or not visible ASCII; two preparations on one route; a preparation on `:get`, which would
+have to refuse plain object reads that are not judged yet; more than 256 registrations; a kind the scope can reach, this
+host serves and no hook can see yet, unless the check names it in `skip`; and any registration under
+`RESTACT_ISOLATION=process`. An empty list is the same as none.
 
 | Scope | Must name in `skip` in step 1 |
 |---|---|
@@ -88,15 +89,17 @@ The declared type decides what is JSON (restact/restact#375). A result with no d
 client, until https://github.com/restact/restactd/issues/2472.
 
 `strings` of a JSON result lists strings and member names depth first, each name before its value, members in name order.
-A preparation's predicate sees the parsed value only; parameters of the declared `produces` reach the caller in
-`Content-Type` and a check in the media type.
+A check sees the parameters of the declared `produces` in the media type. A preparation's predicate sees the parsed value
+only, so D6 limits them.
 
 **D6. Preparation.** It runs after authorization, the composition rules and the component load, and before fuel is
-reserved. A covered target must be an uploaded function that runs as its caller and answers `application/json`, and
-not an HTTP verb; otherwise the call is refused and no hook runs. A preparation may read one member of one object with the original caller's
-permissions. The expected owner, the object's read policy and the member's access are decided on one stored record. No
-inherited, default or shared value and nothing on the secrets mount is returned. A failed read decides the outcome whatever
-the hook does next. The predicate judges a function's answer, not an error.
+reserved. A covered target must be an uploaded function that runs as its caller and answers `application/json`, and not
+an HTTP verb; otherwise the call is refused and no hook runs. The type may carry one parameter, an unquoted
+`charset=utf-8` (restact/restact#390): callers receive the type, so any other could hold text the predicate never sees.
+A preparation may read one member of one object with the original caller's permissions. The expected owner, the object's
+read policy and the member's access are decided on one stored record. No inherited, default or shared value and nothing
+on the secrets mount is returned. A failed read decides the outcome whatever the hook does next. The predicate judges a
+function's answer, not an error.
 
 On such a route an accepted error keeps its code if it is `invalid-input`, `forbidden`, `not-found` or `conflict`, or a code
 only the server attests that the host did raise in this tree, `script-error` apart. Any other becomes `422 invalid-input`. The message becomes
