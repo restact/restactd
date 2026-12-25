@@ -628,7 +628,11 @@ fn vs_out() -> serde_json::Value {
 /// Query suffix declaring both schemas, every byte percent-encoded (so `+`, `&`
 /// and multi-byte text survive the query string).
 fn vs_query(route: &str) -> String {
-    format!("verb={route}&input_schema={}&output_schema={}", pct_encode_bytes(VS_IN), pct_encode_bytes(VS_OUT))
+    format!(
+        "verb={route}&kind=action&input_schema={}&output_schema={}",
+        pct_encode_bytes(VS_IN),
+        pct_encode_bytes(VS_OUT)
+    )
 }
 
 async fn vs_disc_verb(st: &Arc<AppState>, route: &str) -> serde_json::Value {
@@ -688,7 +692,7 @@ async fn healthz_ok_cases() {
     async fn discovery_lists_deployed_verb_descriptor() {
         let demo = require!(read_artifact(DEMO), "demo.wasm");
         let st = fresh_state();
-        deploy_demo(&st, "verb=disc:run&calls=disc:other", &demo).await;
+        deploy_demo(&st, "verb=disc:run&kind=action&calls=disc:other", &demo).await;
         let (_, body) = get(&st, "/.well-known/restact").await;
         let v: serde_json::Value = serde_json::from_str(&body).unwrap();
         let verbs = v["verbs"].as_array().unwrap();
@@ -733,8 +737,8 @@ async fn undeclared_schemas_are_absent_cases() {
     async fn undeclared_schemas_are_absent_not_null_or_empty() {
         let st = fresh_state();
         let c = component_with_no_imports();
-        deploy_demo(&st, "verb=vs:none", &c).await;
-        deploy_demo(&st, "verb=vs:empty&input_schema=&output_schema=", &c).await;
+        deploy_demo(&st, "verb=vs:none&kind=action", &c).await;
+        deploy_demo(&st, "verb=vs:empty&kind=action&input_schema=&output_schema=", &c).await;
         for route in ["vs:none", "vs:empty"] {
             for (what, v) in
                 [("discovery", vs_disc_verb(&st, route).await), ("meta", vs_meta_verb(&st, route, None).await)]
@@ -764,7 +768,7 @@ async fn undeclared_schemas_are_absent_cases() {
         // Declared, then POST-replaced without them: cleared.
         deploy_demo_as(&st, &vs_query("vs:lc"), &alice, &comp_a).await;
         assert_eq!(both(&vs_meta_verb(&st, "vs:lc", Some(&alice)).await), set);
-        deploy_demo_as(&st, "verb=vs:lc", &alice, &comp_a).await;
+        deploy_demo_as(&st, "verb=vs:lc&kind=action", &alice, &comp_a).await;
         assert_eq!(both(&vs_meta_verb(&st, "vs:lc", Some(&alice)).await), (None, None), "POST re-declares");
 
         // PUT :code preserves.
@@ -774,7 +778,8 @@ async fn undeclared_schemas_are_absent_cases() {
 
         // Rollback keeps the CURRENT schemas (redeploy with different ones first).
         let in2 = r#"{"type":"integer"}"#;
-        deploy_demo_as(&st, &format!("verb=vs:lc&input_schema={}", pct_encode_bytes(in2)), &alice, &comp_a).await;
+        deploy_demo_as(&st, &format!("verb=vs:lc&kind=action&input_schema={}", pct_encode_bytes(in2)), &alice, &comp_a)
+            .await;
         let (s, body) =
             rollback_as(&st, "/act/vs:lc/rollback", &alice, &crate::store::sha256_hex(&comp_b), None, None).await;
         assert_eq!(s, StatusCode::NO_CONTENT, "{body}");
@@ -798,7 +803,7 @@ async fn undeclared_schemas_are_absent_cases() {
         assert_eq!(both(&vs_meta_verb(&st, "vs:lc", Some(&alice)).await), set, "props rewrite");
         let (s, body) = upload_as(
             &st,
-            &format!("verb=vs:lc&output_schema={}", pct_encode_bytes(r#"{"type":"boolean"}"#)),
+            &format!("verb=vs:lc&kind=action&output_schema={}", pct_encode_bytes(r#"{"type":"boolean"}"#)),
             &bob,
             &comp_a,
         )
@@ -819,7 +824,7 @@ async fn undeclared_schemas_are_absent_cases() {
         }
         let st = js_auth_state().expect("js runner artifact present");
         let alice = mint(r#"{"sub":"alice","exp":9999999999}"#);
-        let q = format!("{}&kind=action&lang=text/javascript", vs_query("vs:js"));
+        let q = format!("{}&lang=text/javascript", vs_query("vs:js"));
         let (s, b) = upload_src_as(&st, &q, &alice, "text/javascript", r#"function invoke(i){ return "v1"; }"#).await;
         assert_eq!(s, StatusCode::CREATED, "{b}");
         let v = vs_meta_verb(&st, "vs:js", Some(&alice)).await;
@@ -856,7 +861,7 @@ async fn undeclared_schemas_are_absent_cases() {
             ("vs:oututf8", "output_schema=%FF".to_string(), "output_schema"),
         ];
         for (route, q, param) in cases {
-            let (s, body) = upload(&st, &format!("verb={route}&{q}"), Some("application/wasm"), &c).await;
+            let (s, body) = upload(&st, &format!("verb={route}&kind=action&{q}"), Some("application/wasm"), &c).await;
             assert_eq!(s, StatusCode::BAD_REQUEST, "{route}: {body}");
             assert!(body.contains("invalid-input"), "{route}: {body}");
             let pj: serde_json::Value = serde_json::from_str(&body).expect("problem JSON");
@@ -872,7 +877,7 @@ async fn undeclared_schemas_are_absent_cases() {
         assert_eq!(ok.len(), 8192);
         let (s, body) = upload(
             &st,
-            &format!("verb=vs:atbound&input_schema={}", pct_encode_bytes(&ok)),
+            &format!("verb=vs:atbound&kind=action&input_schema={}", pct_encode_bytes(&ok)),
             Some("application/wasm"),
             &c,
         )
@@ -904,7 +909,7 @@ async fn a_repeated_schema_parameter_cases() {
             ("vs:rep5", format!("input_schema=&input_schema={s1}"), "input_schema"),
         ];
         for (route, q, param) in cases {
-            let (s, body) = upload(&st, &format!("verb={route}&{q}"), Some("application/wasm"), &c).await;
+            let (s, body) = upload(&st, &format!("verb={route}&kind=action&{q}"), Some("application/wasm"), &c).await;
             assert_eq!(s, StatusCode::BAD_REQUEST, "{route}: {body}");
             assert!(body.contains("invalid-input"), "{route}: {body}");
             assert!(body.contains(param), "{route} must name {param}: {body}");
@@ -912,9 +917,13 @@ async fn a_repeated_schema_parameter_cases() {
             assert!(!disc.contains(route), "{route} refused deploy must not reach discovery: {disc}");
         }
         // One of each is the ordinary declaration.
-        let (s, body) =
-            upload(&st, &format!("verb=vs:once&input_schema={s1}&output_schema={s2}"), Some("application/wasm"), &c)
-                .await;
+        let (s, body) = upload(
+            &st,
+            &format!("verb=vs:once&kind=action&input_schema={s1}&output_schema={s2}"),
+            Some("application/wasm"),
+            &c,
+        )
+        .await;
         assert_eq!(s, StatusCode::CREATED, "{body}");
     }
     /// restact#265: every reference-profile parameter refuses invalid UTF-8 as a 400
@@ -932,7 +941,7 @@ async fn a_repeated_schema_parameter_cases() {
         let mut failures = Vec::new();
         for p in params {
             let q = match p {
-                "verb" => "verb=%FF".to_string(),
+                "verb" => "verb=%FF&kind=action".to_string(),
                 "kind" => "verb=vs:u8&kind=%FF".to_string(),
                 _ => format!("verb=vs:u8&kind=function&{p}=%FF"),
             };
@@ -968,7 +977,7 @@ async fn a_repeated_schema_parameter_cases() {
             let route = format!("vs:rule{i}");
             let (s, body) = upload(
                 &st,
-                &format!("verb={route}&input_schema={}", pct_encode_bytes(v)),
+                &format!("verb={route}&kind=action&input_schema={}", pct_encode_bytes(v)),
                 Some("application/wasm"),
                 &c,
             )
@@ -981,7 +990,7 @@ async fn a_repeated_schema_parameter_cases() {
         let accepted = r##"{"default":{"$id":"urn:x"},"properties":{"$id":{"type":"string"},"id":{"type":"string"}},"required":["id"],"$defs":{"a/b":{}},"items":{"$ref":"#/$defs/a%7E1b"}}"##;
         let (s, body) = upload(
             &st,
-            &format!("verb=vs:ruleok&input_schema={}", pct_encode_bytes(accepted)),
+            &format!("verb=vs:ruleok&kind=action&input_schema={}", pct_encode_bytes(accepted)),
             Some("application/wasm"),
             &c,
         )
@@ -996,14 +1005,14 @@ async fn a_repeated_schema_parameter_cases() {
         let st = fresh_state();
         let c = component_with_no_imports();
         let cases = [
-            ("verb=vs:bad1&fuel=abc", "fuel"),
-            ("verb=vs:bad2&mem_mb=-1", "mem_mb"),
-            ("verb=vs:bad3&wall_ms=1.5", "wall_ms"),
+            ("verb=vs:bad1&kind=action&fuel=abc", "fuel"),
+            ("verb=vs:bad2&kind=action&mem_mb=-1", "mem_mb"),
+            ("verb=vs:bad3&kind=action&wall_ms=1.5", "wall_ms"),
             ("kind=function", "verb"),
-            ("verb=vs:bad4&verb=vs:bad5", "verb"),
+            ("verb=vs:bad4&kind=action&verb=vs:bad5", "verb"),
             // The unrecognized parameter is reported before a number that does not parse.
             ("bogus=1&fuel=abc", "bogus"),
-            ("fuel=abc&verb=vs:bad6&bogus=1", "bogus"),
+            ("fuel=abc&verb=vs:bad6&kind=action&bogus=1", "bogus"),
         ];
         for (q, named) in cases {
             let (s, body) = upload(&st, q, Some("application/wasm"), &c).await;
@@ -1080,7 +1089,7 @@ async fn schemas_survive_a_durable_cases() {
     async fn deployed_description_reaches_discovery_meta_and_openapi() {
         let component = component_with_no_imports();
         let st = fresh_state();
-        deploy_demo(&st, "verb=desc:withtext&description=Counts%20the%20words.", &component).await;
+        deploy_demo(&st, "verb=desc:withtext&kind=action&description=Counts%20the%20words.", &component).await;
 
         let (_, disc) = get(&st, "/.well-known/restact").await;
         let dv: serde_json::Value = serde_json::from_str(&disc).unwrap();
@@ -1111,7 +1120,7 @@ async fn schemas_survive_a_durable_cases() {
     async fn undeclared_description_is_absent_not_null_or_empty() {
         let component = component_with_no_imports();
         let st = fresh_state();
-        deploy_demo(&st, "verb=desc:notext", &component).await;
+        deploy_demo(&st, "verb=desc:notext&kind=action", &component).await;
 
         let (_, disc) = get(&st, "/.well-known/restact").await;
         let dv: serde_json::Value = serde_json::from_str(&disc).unwrap();
@@ -1144,14 +1153,20 @@ async fn schemas_survive_a_durable_cases() {
 
         let at_bound = format!("{}:v", "é".repeat(511)); // 1022 + 2 bytes, 513 chars
         assert_eq!(at_bound.len(), 1024);
-        let (s, body) =
-            upload(&st, &format!("verb={}", pct_encode_bytes(&at_bound)), Some("application/wasm"), &component).await;
+        let (s, body) = upload(
+            &st,
+            &format!("verb={}&kind=action", pct_encode_bytes(&at_bound)),
+            Some("application/wasm"),
+            &component,
+        )
+        .await;
         assert_eq!(s, StatusCode::CREATED, "{body}");
 
         let over = format!("{}a:v", "é".repeat(511)); // 1025 bytes, 514 chars
         assert_eq!(over.len(), 1025);
         let (s, body) =
-            upload(&st, &format!("verb={}", pct_encode_bytes(&over)), Some("application/wasm"), &component).await;
+            upload(&st, &format!("verb={}&kind=action", pct_encode_bytes(&over)), Some("application/wasm"), &component)
+                .await;
         assert_eq!(s, StatusCode::BAD_REQUEST, "{body}");
         assert!(body.contains("invalid-input"), "{body}");
         assert!(body.contains("route exceeds 1024 bytes (got 1025)"), "{body}");
@@ -1195,10 +1210,10 @@ async fn route_bound_honours_configured_cases() {
         let component = component_with_no_imports();
         let st = with_max_route_bytes(fresh_state(), 16);
         let at = format!("{}:v", "a".repeat(14)); // 16 bytes
-        let (s, body) = upload(&st, &format!("verb={at}"), Some("application/wasm"), &component).await;
+        let (s, body) = upload(&st, &format!("verb={at}&kind=action"), Some("application/wasm"), &component).await;
         assert_eq!(s, StatusCode::CREATED, "{body}");
         let over = format!("{}:v", "a".repeat(15)); // 17 bytes
-        let (s, body) = upload(&st, &format!("verb={over}"), Some("application/wasm"), &component).await;
+        let (s, body) = upload(&st, &format!("verb={over}&kind=action"), Some("application/wasm"), &component).await;
         assert_eq!(s, StatusCode::BAD_REQUEST, "{body}");
         assert!(body.contains("route exceeds 16 bytes (got 17)"), "{body}");
     }
@@ -1234,7 +1249,7 @@ async fn route_bound_honours_configured_cases() {
     async fn route_bound_counts_the_canonical_form() {
         let component = component_with_no_imports();
         // request "a/{}/{}:v" = 9 bytes, canonical "a/{id}/{id}:v" = 13 bytes
-        let enc = "verb=a/%7B%7D/%7B%7D:v";
+        let enc = "verb=a/%7B%7D/%7B%7D:v&kind=action";
         let st = with_max_route_bytes(fresh_state(), 12);
         let (s, body) = upload(&st, enc, Some("application/wasm"), &component).await;
         assert_eq!(s, StatusCode::BAD_REQUEST, "{body}");
@@ -1379,9 +1394,13 @@ async fn calls_entry_bound_cases() {
         };
         let at = pad(256);
         assert_eq!(at.len(), 256);
-        let (s, body) =
-            upload(&st, &format!("verb=ok:v&produces={}", pct_encode_bytes(&at)), Some("application/wasm"), &component)
-                .await;
+        let (s, body) = upload(
+            &st,
+            &format!("verb=ok:v&kind=action&produces={}", pct_encode_bytes(&at)),
+            Some("application/wasm"),
+            &component,
+        )
+        .await;
         assert_eq!(s, StatusCode::CREATED, "at bound: {body}");
         let (_, disc) = get(&st, "/.well-known/restact").await;
         assert!(disc.contains("ok:v"), "the at-bound deploy must reach discovery");
@@ -1389,7 +1408,7 @@ async fn calls_entry_bound_cases() {
         let over = pad(257);
         let (s, body) = upload(
             &st,
-            &format!("verb=bad:v&produces={}", pct_encode_bytes(&over)),
+            &format!("verb=bad:v&kind=action&produces={}", pct_encode_bytes(&over)),
             Some("application/wasm"),
             &component,
         )
@@ -1464,7 +1483,7 @@ async fn description_bound_is_1024_cases() {
 
         let exactly_1024 = "é".repeat(512); // 512 * 2 bytes = 1024 bytes, 512 chars
         assert_eq!(exactly_1024.len(), 1024);
-        let query = format!("verb=desc:atbound&description={}", pct_encode_bytes(&exactly_1024));
+        let query = format!("verb=desc:atbound&kind=action&description={}", pct_encode_bytes(&exactly_1024));
         let (s, body) = upload(&st, &query, Some("application/wasm"), &component).await;
         assert_eq!(s, StatusCode::CREATED, "{body}");
 
@@ -1473,7 +1492,7 @@ async fn description_bound_is_1024_cases() {
         let over_bound = format!("{exactly_1024}a");
         assert_eq!(over_bound.len(), 1025);
         assert_eq!(over_bound.chars().count(), 513);
-        let query = format!("verb=desc:overbound&description={}", pct_encode_bytes(&over_bound));
+        let query = format!("verb=desc:overbound&kind=action&description={}", pct_encode_bytes(&over_bound));
         let (s, body) = upload(&st, &query, Some("application/wasm"), &component).await;
         assert_eq!(s, StatusCode::BAD_REQUEST, "{body}");
         assert!(body.contains("description exceeds 1024 bytes (got 1025)"), "{body}");
@@ -1483,7 +1502,8 @@ async fn description_bound_is_1024_cases() {
 
         // S1: non-UTF-8 bytes (an invalid UTF-8 sequence, unrecoverable under ANY
         // decoding) are refused, never silently replaced with U+FFFD.
-        let (s, body) = upload(&st, "verb=desc:badutf8&description=%FF%FE", Some("application/wasm"), &component).await;
+        let (s, body) =
+            upload(&st, "verb=desc:badutf8&kind=action&description=%FF%FE", Some("application/wasm"), &component).await;
         assert_eq!(s, StatusCode::BAD_REQUEST, "{body}");
         assert!(body.contains("invalid-input"), "{body}");
         assert!(body.contains("not valid UTF-8"), "must name the actual defect, not a generic 400: {body}");
@@ -1492,10 +1512,10 @@ async fn description_bound_is_1024_cases() {
 
         // S1: form semantics — `+` decodes to a space (applied BEFORE
         // percent-decoding), and `%2B` decodes to a literal `+`.
-        deploy_demo(&st, "verb=desc:plus&description=a+b", &component).await;
+        deploy_demo(&st, "verb=desc:plus&kind=action&description=a+b", &component).await;
         let (_, meta) = get(&st, "/act/desc:plus/meta").await;
         assert_eq!(serde_json::from_str::<serde_json::Value>(&meta).unwrap()["verb"]["description"], "a b", "{meta}");
-        deploy_demo(&st, "verb=desc:pctplus&description=a%2Bb", &component).await;
+        deploy_demo(&st, "verb=desc:pctplus&kind=action&description=a%2Bb", &component).await;
         let (_, meta) = get(&st, "/act/desc:pctplus/meta").await;
         assert_eq!(serde_json::from_str::<serde_json::Value>(&meta).unwrap()["verb"]["description"], "a+b", "{meta}");
     }
@@ -1505,7 +1525,7 @@ async fn description_bound_is_1024_cases() {
     async fn empty_description_value_means_absent() {
         let component = component_with_no_imports();
         let st = fresh_state();
-        deploy_demo(&st, "verb=desc:empty&description=", &component).await;
+        deploy_demo(&st, "verb=desc:empty&kind=action&description=", &component).await;
         let (_, meta) = get(&st, "/act/desc:empty/meta").await;
         let mv: serde_json::Value = serde_json::from_str(&meta).unwrap();
         assert!(mv["verb"].get("description").is_none(), "{meta}");
@@ -1518,7 +1538,7 @@ async fn description_bound_is_1024_cases() {
         let demo = require!(read_artifact(DEMO), "demo.wasm");
         let wc = require!(read_artifact(WC), "word_count.wasm");
         let st = fresh_state();
-        deploy_demo(&st, "verb=api:run", &demo).await; // action
+        deploy_demo(&st, "verb=api:run&kind=action", &demo).await; // action
         deploy_demo(&st, "verb=api:wc&kind=function", &wc).await; // function
 
         // Discovery advertises the location + token.
@@ -1682,7 +1702,7 @@ async fn openapi_document_disambiguates_multi_cases() {
     async fn demo_action_count_echo_and_limits() {
         let demo = require!(read_artifact(DEMO), "demo.wasm");
         let st = fresh_state();
-        deploy_demo(&st, "verb=demo:run&calls=demo:other", &demo).await;
+        deploy_demo(&st, "verb=demo:run&kind=action&calls=demo:other", &demo).await;
 
         let (s, b) = post(&st, "/act/demo:run", b"count w x y z").await;
         assert_eq!(s, StatusCode::OK);
@@ -1781,7 +1801,7 @@ async fn function_get_with_input_cases() {
     async fn method_taxonomy_405s() {
         let demo = require!(read_artifact(DEMO), "demo.wasm");
         let st = fresh_state();
-        deploy_demo(&st, "verb=t:action", &demo).await; // default action
+        deploy_demo(&st, "verb=t:action&kind=action", &demo).await;
         deploy_demo(&st, "verb=t:fn&kind=function", &demo).await;
 
         // POST a function → 405; GET an action → 405.
@@ -1821,7 +1841,7 @@ async fn bound_verb_ancestor_cases() {
         // {id} pattern, ancestor (defined on `docs`), and unbound (root) verbs.
         deploy_demo(&st, "verb=docs/{id}:wc&kind=function", &demo).await;
         deploy_demo(&st, "verb=docs:ping&kind=function", &demo).await;
-        deploy_demo(&st, "verb=:bulkPing", &demo).await;
+        deploy_demo(&st, "verb=:bulkPing&kind=action", &demo).await;
 
         let req =
             Request::builder().method("GET").uri("/act/docs/42:wc").body(Body::from(&b"echo bound-ok"[..])).unwrap();
@@ -1850,13 +1870,13 @@ async fn bound_verb_ancestor_cases() {
     async fn upload_rejects_non_component_and_disallowed_imports() {
         let st = fresh_state();
         // Not a component at all → 400 invalid-component.
-        let (s, body) = upload(&st, "verb=bad:mod", Some("application/wasm"), b"not wasm").await;
+        let (s, body) = upload(&st, "verb=bad:mod&kind=action", Some("application/wasm"), b"not wasm").await;
         assert_eq!(s, StatusCode::BAD_REQUEST);
         assert!(body.contains("invalid-component"), "{body}");
 
         // A component importing wasi:sockets is rejected with 403 disallowed-import.
         if let Some(net) = read_artifact(NET) {
-            let (s, body) = upload(&st, "verb=evil:net", Some("application/wasm"), &net).await;
+            let (s, body) = upload(&st, "verb=evil:net&kind=action", Some("application/wasm"), &net).await;
             assert_eq!(s, StatusCode::FORBIDDEN, "{body}");
             assert!(body.contains("disallowed-import"));
         } else {
@@ -1871,14 +1891,19 @@ async fn bound_verb_ancestor_cases() {
         let long = "z".repeat(crate::wasm_exec::MAX_OBJECT_PATH_BYTES + 1);
         // `{}` is stored as `{id}`: 1024 bytes as sent, 1026 as stored.
         let edge = format!("{}/%7B%7D", "z".repeat(1021));
-        for q in [format!("verb={long}:v"), format!("verb={long}/%7Bid%7D:v"), format!("verb={edge}:v")] {
+        for q in [
+            format!("verb={long}:v&kind=action"),
+            format!("verb={long}/%7Bid%7D:v&kind=action"),
+            format!("verb={edge}:v&kind=action"),
+        ] {
             let (s, body) = upload(&st, &q, Some("application/wasm"), &component).await;
             assert_eq!(s, StatusCode::BAD_REQUEST, "{body}");
             assert!(body.contains("1024") && body.contains("invalid-input"), "{body}");
             assert!(body.len() < 600, "the route is not echoed: {} bytes", body.len());
         }
         let at_cap = "z".repeat(crate::wasm_exec::MAX_OBJECT_PATH_BYTES);
-        let (s, body) = upload(&st, &format!("verb={at_cap}:v"), Some("application/wasm"), &component).await;
+        let (s, body) =
+            upload(&st, &format!("verb={at_cap}:v&kind=action"), Some("application/wasm"), &component).await;
         assert_eq!(s, StatusCode::CREATED, "control at the cap: {body}");
     }
     crate::tests::test_support::run_async_cases!(
@@ -1971,7 +1996,8 @@ async fn deploy_refuses_function_importing_cases() {
         // A single ASCII media type whose parameter holds a control character is not a header value
         // → 400 invalid-input, from the header-value check rather than the single-type one.
         let (s, body) =
-            upload(&st, "verb=bad:prod&produces=text%2Fplain%3Bx%3D%01", Some("application/wasm"), &demo).await;
+            upload(&st, "verb=bad:prod&kind=action&produces=text%2Fplain%3Bx%3D%01", Some("application/wasm"), &demo)
+                .await;
         assert_eq!(s, StatusCode::BAD_REQUEST);
         assert!(body.contains("invalid-input"), "{body}");
         assert!(body.contains("produces is not a valid media type"), "{body}");
@@ -1982,7 +2008,8 @@ async fn deploy_refuses_function_importing_cases() {
         let st = fresh_state();
         for q in ["image%2Fsvg%2Bxml%2C", "text%2Fhtml%2Cimage%2Fsvg%2Bxml%2C", "image%2Fsvg%2Bxml%3Bx%3D%C3%A9", "svg"]
         {
-            let (s, body) = upload(&st, &format!("verb=bad:one&produces={q}"), Some("application/wasm"), &demo).await;
+            let (s, body) =
+                upload(&st, &format!("verb=bad:one&kind=action&produces={q}"), Some("application/wasm"), &demo).await;
             assert_eq!(s, StatusCode::BAD_REQUEST, "produces={q}: {body}");
             assert!(body.contains("invalid-input"), "produces={q}: {body}");
             assert!(body.contains("exactly one ASCII media type"), "produces={q} gets the specific message: {body}");
@@ -2469,7 +2496,7 @@ async fn data_plane_refuses_cases() {
         assert_eq!(s, StatusCode::OK);
         assert!(String::from_utf8_lossy(&b).contains('5'));
 
-        deploy_demo(&st, "verb=docs:summarize&calls=docs:wordCount", &sum).await;
+        deploy_demo(&st, "verb=docs:summarize&kind=action&calls=docs:wordCount", &sum).await;
         let (s, b) = post(&st, "/act/docs:summarize", b"the quick brown fox jumps").await;
         assert_eq!(s, StatusCode::OK);
         assert!(b.contains("summary (5 words)"), "{b}");
@@ -2487,8 +2514,8 @@ async fn composition_errors_surface_frozen_cases() {
     async fn composition_errors_surface_frozen_codes() {
         let demo = require!(read_artifact(DEMO), "demo.wasm");
         let st = fresh_state();
-        deploy_demo(&st, "verb=demo:run&calls=demo:other", &demo).await;
-        deploy_demo(&st, "verb=demo:other", &demo).await;
+        deploy_demo(&st, "verb=demo:run&kind=action&calls=demo:other", &demo).await;
+        deploy_demo(&st, "verb=demo:other&kind=action", &demo).await;
 
         // 1-level compose works.
         let (s, b) = post(&st, "/act/demo:run", b"call demo:other echo hi").await;
@@ -2501,7 +2528,7 @@ async fn composition_errors_surface_frozen_cases() {
         assert!(b.contains("not-declared"), "{b}");
 
         // A self-cycle → 508 composition-cycle.
-        deploy_demo(&st, "verb=loopy:a&calls=loopy:a", &demo).await;
+        deploy_demo(&st, "verb=loopy:a&kind=action&calls=loopy:a", &demo).await;
         let (s, b) = post(&st, "/act/loopy:a", b"call loopy:a echo hi").await;
         assert_eq!(s, StatusCode::LOOP_DETECTED);
         assert!(b.contains("composition-cycle"), "{b}");
@@ -2512,7 +2539,7 @@ async fn composition_errors_surface_frozen_cases() {
         assert!(b.contains("cpu-budget"), "{b}");
 
         // Compose attenuation: compose=deny withholds the capability → 403 forbidden.
-        deploy_demo(&st, "verb=noco:run&calls=demo:other&compose=deny", &demo).await;
+        deploy_demo(&st, "verb=noco:run&kind=action&calls=demo:other&compose=deny", &demo).await;
         let (s, b) = post(&st, "/act/noco:run", b"call demo:other echo hi").await;
         assert_eq!(s, StatusCode::FORBIDDEN);
         assert!(b.contains("forbidden"), "{b}");
@@ -2524,8 +2551,8 @@ async fn composition_errors_surface_frozen_cases() {
         let demo = require!(read_artifact(DEMO), "demo.wasm");
         let st = auth_state();
         let alice = mint(r#"{"sub":"alice","exp":9999999999}"#);
-        deploy_demo_as(&st, "verb=demo:run", &alice, &demo).await;
-        deploy_demo_as(&st, "verb=demo:other", &alice, &demo).await;
+        deploy_demo_as(&st, "verb=demo:run&kind=action", &alice, &demo).await;
+        deploy_demo_as(&st, "verb=demo:other&kind=action", &alice, &demo).await;
 
         let post_key = |uri: &'static str, key: &'static str, body: &'static [u8]| {
             let (st, tok) = (st.clone(), alice.clone());
@@ -2554,7 +2581,7 @@ async fn composition_errors_surface_frozen_cases() {
     async fn idempotency_key_ignored_for_anonymous() {
         let demo = require!(read_artifact(DEMO), "demo.wasm");
         let st = fresh_state(); // no auth → open; anonymous may invoke
-        deploy_demo(&st, "verb=demo:run", &demo).await;
+        deploy_demo(&st, "verb=demo:run&kind=action", &demo).await;
         let post_key = |key: &'static str, body: &'static [u8]| {
             let st = st.clone();
             async move {
@@ -2582,9 +2609,9 @@ async fn composition_errors_surface_frozen_cases() {
         let alice = mint(r#"{"sub":"alice","exp":9999999999}"#);
 
         // Deploy: anonymous → 401; alice → 201.
-        let (s, _) = upload(&st, "verb=pub:run", Some("application/wasm"), &demo).await;
+        let (s, _) = upload(&st, "verb=pub:run&kind=action", Some("application/wasm"), &demo).await;
         assert_eq!(s, StatusCode::UNAUTHORIZED, "anonymous deploy must be blocked");
-        deploy_demo_as(&st, "verb=pub:run&exec=public", &alice, &demo).await;
+        deploy_demo_as(&st, "verb=pub:run&kind=action&exec=public", &alice, &demo).await;
 
         // `:verb` management write (policy) by anonymous → 401.
         assert_eq!(
@@ -2627,7 +2654,7 @@ async fn redeploy_existing_route_requires_cases() {
         let st = auth_state();
         let alice = mint(r#"{"sub":"alice","exp":9999999999}"#);
         let bob = mint(r#"{"sub":"bob","exp":9999999999}"#);
-        deploy_demo_as(&st, "verb=acl:hij", &alice, &demo).await;
+        deploy_demo_as(&st, "verb=acl:hij&kind=action", &alice, &demo).await;
 
         let code_before = {
             let (s, h, _) = send(
@@ -2645,7 +2672,7 @@ async fn redeploy_existing_route_requires_cases() {
         };
 
         // bob has no write grant on alice's verb -> 403 forbidden.
-        let (s, body) = upload_as(&st, "verb=acl:hij", &bob, &demo).await;
+        let (s, body) = upload_as(&st, "verb=acl:hij&kind=action", &bob, &demo).await;
         assert_eq!(s, StatusCode::FORBIDDEN, "{body}");
         assert!(body.contains("\"restact_code\":\"forbidden\""), "body: {body}");
 
@@ -2674,10 +2701,10 @@ async fn redeploy_existing_route_requires_cases() {
         let st = auth_state();
         let alice = mint(r#"{"sub":"alice","exp":9999999999}"#);
         let bob = mint(r#"{"sub":"bob","exp":9999999999}"#);
-        deploy_demo_as(&st, "verb=own:red", &alice, &demo).await;
+        deploy_demo_as(&st, "verb=own:red&kind=action", &alice, &demo).await;
 
         // alice re-deploys her own route with `exec=owner` -> 201, new sha reported.
-        let (s, body) = upload_as(&st, "verb=own:red&exec=owner", &alice, &demo).await;
+        let (s, body) = upload_as(&st, "verb=own:red&kind=action&exec=owner", &alice, &demo).await;
         assert_eq!(s, StatusCode::CREATED, "{body}");
         let v: serde_json::Value = serde_json::from_str(&body).unwrap();
         assert!(v.get("sha256").is_some(), "{body}");
@@ -2696,13 +2723,13 @@ async fn redeploy_existing_route_requires_cases() {
         let st = auth_state();
         let alice = mint(r#"{"sub":"alice","exp":9999999999}"#);
         let bob = mint(r#"{"sub":"bob","exp":9999999999}"#);
-        deploy_demo_as(&st, "verb=grant:red", &alice, &demo).await;
+        deploy_demo_as(&st, "verb=grant:red&kind=action", &alice, &demo).await;
         assert_eq!(
             put_json_as(&st, "/act/grant:red/policy", &alice, br#"{"write":["owner","sub:bob"]}"#).await,
             StatusCode::NO_CONTENT
         );
 
-        let (s, body) = upload_as(&st, "verb=grant:red", &bob, &demo).await;
+        let (s, body) = upload_as(&st, "verb=grant:red&kind=action", &bob, &demo).await;
         assert_eq!(s, StatusCode::CREATED, "{body}");
 
         // Policy is preserved verbatim: owner is still alice, write still lists both.
@@ -2723,17 +2750,17 @@ async fn redeploy_existing_route_requires_cases() {
         let st = auth_state();
         let alice = mint(r#"{"sub":"alice","exp":9999999999}"#);
         let bob = mint(r#"{"sub":"bob","exp":9999999999}"#);
-        deploy_demo_as(&st, "verb=grant:shape", &alice, &demo).await;
+        deploy_demo_as(&st, "verb=grant:shape&kind=action", &alice, &demo).await;
         assert_eq!(
             put_json_as(&st, "/act/grant:shape/policy", &alice, br#"{"write":["owner","sub:bob"]}"#).await,
             StatusCode::NO_CONTENT
         );
 
-        let (s, body) = upload_as(&st, "verb=grant:shape&exec=owner", &bob, &demo).await;
+        let (s, body) = upload_as(&st, "verb=grant:shape&kind=action&exec=owner", &bob, &demo).await;
         assert_eq!(s, StatusCode::BAD_REQUEST, "{body}");
         assert!(body.contains("\"restact_code\":\"invalid-input\""), "{body}");
 
-        let (s, body) = upload_as(&st, "verb=grant:shape&runs_as=owner", &bob, &demo).await;
+        let (s, body) = upload_as(&st, "verb=grant:shape&kind=action&runs_as=owner", &bob, &demo).await;
         assert_eq!(s, StatusCode::FORBIDDEN, "{body}");
         assert!(body.contains("\"restact_code\":\"forbidden\""), "{body}");
     }
@@ -2782,10 +2809,10 @@ async fn description_lifecycle_post_code_cases() {
         let bob = mint(r#"{"sub":"bob","exp":9999999999}"#);
 
         // Declare, then POST-replace WITHOUT the parameter: cleared.
-        deploy_demo_as(&st, "verb=desc:lc&description=first", &alice, &comp_a).await;
+        deploy_demo_as(&st, "verb=desc:lc&kind=action&description=first", &alice, &comp_a).await;
         let (_, meta) = get_as(&st, "/act/desc:lc/meta", &alice).await;
         assert_eq!(serde_json::from_str::<serde_json::Value>(&meta).unwrap()["verb"]["description"], "first", "{meta}");
-        deploy_demo_as(&st, "verb=desc:lc", &alice, &comp_a).await;
+        deploy_demo_as(&st, "verb=desc:lc&kind=action", &alice, &comp_a).await;
         let (_, meta) = get_as(&st, "/act/desc:lc/meta", &alice).await;
         assert!(
             serde_json::from_str::<serde_json::Value>(&meta).unwrap()["verb"].get("description").is_none(),
@@ -2794,7 +2821,7 @@ async fn description_lifecycle_post_code_cases() {
 
         // Re-declare, then PUT :verb/code (no query params at all) swapping in
         // comp B's DIFFERENT bytes: description preserved.
-        deploy_demo_as(&st, "verb=desc:lc&description=second", &alice, &comp_a).await;
+        deploy_demo_as(&st, "verb=desc:lc&kind=action&description=second", &alice, &comp_a).await;
         assert_eq!(put_code_as(&st, "/act/desc:lc/code", &alice, &comp_b).await, StatusCode::NO_CONTENT);
         let (_, meta) = get_as(&st, "/act/desc:lc/meta", &alice).await;
         assert_eq!(
@@ -2810,7 +2837,7 @@ async fn description_lifecycle_post_code_cases() {
         // fn-level doc comment for why comp A's own hash 409s here instead): the
         // description stays the CURRENT one ("third"), not the one live when comp
         // B was itself live ("second").
-        deploy_demo_as(&st, "verb=desc:lc&description=third", &alice, &comp_a).await;
+        deploy_demo_as(&st, "verb=desc:lc&kind=action&description=third", &alice, &comp_a).await;
         let (s, body) = rollback_as(&st, "/act/desc:lc/rollback", &alice, &comp_b_sha, None, None).await;
         assert_eq!(s, StatusCode::NO_CONTENT, "{body}");
         let (_, meta) = get_as(&st, "/act/desc:lc/meta", &alice).await;
@@ -2836,7 +2863,7 @@ async fn description_lifecycle_post_code_cases() {
             "third",
             "a policy-only PUT (wasm-backed) must preserve the description: {meta}"
         );
-        let (s, body) = upload_as(&st, "verb=desc:lc&description=bob%27s%20words", &bob, &comp_a).await;
+        let (s, body) = upload_as(&st, "verb=desc:lc&kind=action&description=bob%27s%20words", &bob, &comp_a).await;
         assert_eq!(s, StatusCode::CREATED, "{body}");
         let (_, meta) = get_as(&st, "/act/desc:lc/meta", &alice).await;
         assert_eq!(
@@ -2971,19 +2998,19 @@ async fn description_lifecycle_post_code_cases() {
         let st = auth_state();
         let alice = mint(r#"{"sub":"alice","exp":9999999999}"#);
         let bob = mint(r#"{"sub":"bob","exp":9999999999}"#);
-        deploy_demo_as(&st, "verb=rao:op&runs_as=owner", &alice, &demo).await;
+        deploy_demo_as(&st, "verb=rao:op&kind=action&runs_as=owner", &alice, &demo).await;
         assert_eq!(
             put_json_as(&st, "/act/rao:op/policy", &alice, br#"{"write":["owner","sub:bob"]}"#).await,
             StatusCode::NO_CONTENT
         );
 
         // bob (write-grantee) may not replace it via either interface.
-        let (s, body) = upload_as(&st, "verb=rao:op", &bob, &demo).await;
+        let (s, body) = upload_as(&st, "verb=rao:op&kind=action", &bob, &demo).await;
         assert_eq!(s, StatusCode::FORBIDDEN, "{body}");
         assert_eq!(put_code_as(&st, "/act/rao:op/code", &bob, &demo).await, StatusCode::FORBIDDEN);
 
         // alice (owner) may replace it via either interface.
-        let (s, body) = upload_as(&st, "verb=rao:op&runs_as=owner", &alice, &demo).await;
+        let (s, body) = upload_as(&st, "verb=rao:op&kind=action&runs_as=owner", &alice, &demo).await;
         assert_eq!(s, StatusCode::CREATED, "{body}");
         assert_eq!(put_code_as(&st, "/act/rao:op/code", &alice, &demo).await, StatusCode::NO_CONTENT);
     }
@@ -2995,7 +3022,7 @@ async fn description_lifecycle_post_code_cases() {
         let st = auth_state();
         let alice = mint(r#"{"sub":"alice","exp":9999999999}"#);
         let bob = mint(r#"{"sub":"bob","exp":9999999999}"#);
-        deploy_demo_as(&st, "verb=mng:pol", &alice, &demo).await;
+        deploy_demo_as(&st, "verb=mng:pol&kind=action", &alice, &demo).await;
         assert_eq!(
             put_json_as(&st, "/act/mng:pol/policy", &alice, br#"{"write":["owner","sub:bob"]}"#).await,
             StatusCode::NO_CONTENT
@@ -3099,7 +3126,7 @@ async fn code_delete_is_manage_cases() {
         let st = auth_state();
         let alice = mint(r#"{"sub":"alice","exp":9999999999}"#);
         let bob = mint(r#"{"sub":"bob","exp":9999999999}"#);
-        deploy_demo_as(&st, "verb=mng:del", &alice, &demo).await;
+        deploy_demo_as(&st, "verb=mng:del&kind=action", &alice, &demo).await;
         assert_eq!(
             put_json_as(&st, "/act/mng:del/policy", &alice, br#"{"write":["owner","sub:bob"]}"#).await,
             StatusCode::NO_CONTENT
@@ -3115,8 +3142,8 @@ async fn code_delete_is_manage_cases() {
     async fn anonymous_open_redeploy_unchanged() {
         let demo = require!(read_artifact(DEMO), "demo.wasm");
         let st = fresh_state(); // no auth configured -> anonymous-open
-        deploy_demo(&st, "verb=anon:red", &demo).await;
-        let (s, body) = upload(&st, "verb=anon:red&exec=owner", Some("application/wasm"), &demo).await;
+        deploy_demo(&st, "verb=anon:red&kind=action", &demo).await;
+        let (s, body) = upload(&st, "verb=anon:red&kind=action&exec=owner", Some("application/wasm"), &demo).await;
         assert_eq!(s, StatusCode::CREATED, "{body}");
         let (_, pol) = get(&st, "/act/anon:red/policy").await;
         assert!(pol.contains("\"owner\":\"anonymous\""), "{pol}");
@@ -3164,7 +3191,7 @@ async fn code_delete_is_manage_cases() {
         let st = mk_state(Arc::new(exec), Some(TEST_SECRET.to_vec()), Default::default());
         let alice = mint(r#"{"sub":"alice","exp":9999999999}"#);
         for verb in ["sys:objects", "pub:native"] {
-            let (s, body) = upload_as(&st, &format!("verb={verb}"), &alice, &demo).await;
+            let (s, body) = upload_as(&st, &format!("verb={verb}&kind=action"), &alice, &demo).await;
             assert_eq!(s, StatusCode::FORBIDDEN, "{verb}: {body}");
             assert!(body.contains(key_detail), "{verb}: {body}");
             assert_eq!(delete_as(&st, &format!("/act/{verb}/code"), &alice).await, StatusCode::FORBIDDEN, "{verb}");
@@ -3174,7 +3201,8 @@ async fn code_delete_is_manage_cases() {
         let exec2 = WasmtimeExecutor::new(Arc::new(MemStore::new())).expect("build executor");
         register(&exec2);
         let st2 = mk_state(Arc::new(exec2), None, Default::default());
-        let (s, body) = upload(&st2, "verb=pub:native&wall_ms=30000", Some("application/wasm"), &demo).await;
+        let (s, body) =
+            upload(&st2, "verb=pub:native&kind=action&wall_ms=30000", Some("application/wasm"), &demo).await;
         assert_eq!(s, StatusCode::FORBIDDEN, "{body}");
         assert!(body.contains(key_detail), "{body}");
         assert_eq!(delete(&st2, "/act/pub:native/code").await, StatusCode::FORBIDDEN);
@@ -3195,7 +3223,7 @@ async fn code_delete_is_manage_cases() {
         let wc = require!(read_artifact(WC), "word_count.wasm");
         let st = auth_state();
         let alice = mint(r#"{"sub":"alice","exp":9999999999}"#);
-        deploy_demo_as(&st, "verb=hist:a", &alice, &demo).await;
+        deploy_demo_as(&st, "verb=hist:a&kind=action", &alice, &demo).await;
         let demo_sha = crate::store::sha256_hex(&demo);
         assert_eq!(put_code_as(&st, "/act/hist:a/code", &alice, &wc).await, StatusCode::NO_CONTENT);
         let wc_sha = crate::store::sha256_hex(&wc);
@@ -3249,7 +3277,7 @@ async fn discovery_advertises_verb_history_cases() {
         let st = auth_state();
         let alice = mint(r#"{"sub":"alice","exp":9999999999}"#);
         let bob = mint(r#"{"sub":"bob","exp":9999999999}"#);
-        deploy_demo_as(&st, "verb=hist:acl&exec=public", &alice, &demo).await;
+        deploy_demo_as(&st, "verb=hist:acl&kind=action&exec=public", &alice, &demo).await;
 
         // Anonymous: unauthenticated -> 401 (auth is configured on this host).
         let (s, _) = get(&st, "/act/hist:acl/history").await;
@@ -3277,7 +3305,7 @@ async fn discovery_advertises_verb_history_cases() {
         let st = auth_state();
         let alice = mint(r#"{"sub":"alice","exp":9999999999}"#);
         // Defined on the PATTERN, never on a concrete instance.
-        deploy_demo_as(&st, "verb=widgets/{id}:poke", &alice, &demo).await;
+        deploy_demo_as(&st, "verb=widgets/{id}:poke&kind=action", &alice, &demo).await;
         let demo_sha = crate::store::sha256_hex(&demo);
         assert_eq!(
             put_code_as(&st, "/act/widgets/{id}:poke/code", &alice, &wc).await,
@@ -3309,7 +3337,7 @@ async fn discovery_advertises_verb_history_cases() {
         let demo = require!(read_artifact(DEMO), "demo.wasm");
         let st = auth_state();
         let alice = mint(r#"{"sub":"alice","exp":9999999999}"#);
-        deploy_demo_as(&st, "verb=hist:pol", &alice, &demo).await;
+        deploy_demo_as(&st, "verb=hist:pol&kind=action", &alice, &demo).await;
         let (_, before) = get_as(&st, "/act/hist:pol/history", &alice).await;
         let before: serde_json::Value = serde_json::from_str(&before).unwrap();
 
@@ -3524,7 +3552,7 @@ async fn rollback_object_binding_ownership_cases() {
         let demo = require!(read_artifact(DEMO), "demo.wasm");
         let st = auth_state();
         let alice = mint(r#"{"sub":"alice","exp":9999999999}"#);
-        deploy_demo_as(&st, "verb=rb:stale", &alice, &demo).await;
+        deploy_demo_as(&st, "verb=rb:stale&kind=action", &alice, &demo).await;
 
         // A sha256 that has never appeared in this route's history at all.
         let (s, b) = rollback_as(&st, "/act/rb:stale/rollback", &alice, &"0".repeat(64), None, None).await;
@@ -3560,7 +3588,7 @@ async fn rollback_target_naming_cases() {
         let st = mk_state(Arc::new(exec), Some(TEST_SECRET.to_vec()), Default::default());
         let alice = mint(r#"{"sub":"alice","exp":9999999999}"#);
 
-        deploy_demo_as(&st, "verb=rb:purged", &alice, &demo).await; // v1
+        deploy_demo_as(&st, "verb=rb:purged&kind=action", &alice, &demo).await; // v1
         let demo_sha = crate::store::sha256_hex(&demo);
         assert_eq!(put_code_as(&st, "/act/rb:purged/code", &alice, &wc).await, StatusCode::NO_CONTENT); // v2, pushes v1
 
@@ -3694,7 +3722,7 @@ async fn rollback_target_naming_cases() {
         let demo = require!(read_artifact(DEMO), "demo.wasm");
         let st = auth_state();
         let alice = mint(r#"{"sub":"alice","exp":9999999999}"#);
-        deploy_demo_as(&st, "verb=rb:fwd", &alice, &wc).await;
+        deploy_demo_as(&st, "verb=rb:fwd&kind=action", &alice, &wc).await;
         let wc_sha = crate::store::sha256_hex(&wc);
         assert_eq!(put_code_as(&st, "/act/rb:fwd/code", &alice, &demo).await, StatusCode::NO_CONTENT);
         let demo_sha = crate::store::sha256_hex(&demo);
@@ -3906,7 +3934,7 @@ async fn rollback_runs_as_owner_cases() {
         let st = auth_state();
         let alice = mint(r#"{"sub":"alice","exp":9999999999}"#);
         let bob = mint(r#"{"sub":"bob","exp":9999999999}"#);
-        deploy_demo_as(&st, "verb=rb:rao&runs_as=owner", &alice, &demo).await;
+        deploy_demo_as(&st, "verb=rb:rao&kind=action&runs_as=owner", &alice, &demo).await;
         assert_eq!(
             put_json_as(&st, "/act/rb:rao/policy", &alice, br#"{"write":["owner","sub:bob"]}"#).await,
             StatusCode::NO_CONTENT
@@ -4092,7 +4120,7 @@ async fn rollback_invoker_grant_verb_cases() {
         let st = auth_state();
         let alice = mint(r#"{"sub":"alice","exp":9999999999}"#);
         let bob = mint(r#"{"sub":"bob","exp":9999999999}"#);
-        deploy_demo_as(&st, "verb=rb:inv&invoker=1", &alice, &demo).await;
+        deploy_demo_as(&st, "verb=rb:inv&kind=action&invoker=1", &alice, &demo).await;
         assert_eq!(
             put_json_as(&st, "/act/rb:inv/policy", &alice, br#"{"write":["owner","sub:bob"]}"#).await,
             StatusCode::NO_CONTENT
@@ -4115,7 +4143,7 @@ async fn rollback_invoker_grant_verb_cases() {
         let st = auth_state();
         let alice = mint(r#"{"sub":"alice","exp":9999999999}"#);
         let bob = mint(r#"{"sub":"bob","exp":9999999999}"#);
-        deploy_demo_as(&st, "verb=rb:grant", &alice, &demo).await;
+        deploy_demo_as(&st, "verb=rb:grant&kind=action", &alice, &demo).await;
         assert_eq!(
             put_json_as(&st, "/act/rb:grant/policy", &alice, br#"{"write":["owner","sub:bob"]}"#).await,
             StatusCode::NO_CONTENT
@@ -4137,7 +4165,7 @@ async fn rollback_invoker_grant_verb_cases() {
         let wc = require!(read_artifact(WC), "word_count.wasm");
         let st = auth_state();
         let alice = mint(r#"{"sub":"alice","exp":9999999999}"#);
-        deploy_demo_as(&st, "verb=rb:anon", &alice, &demo).await;
+        deploy_demo_as(&st, "verb=rb:anon&kind=action", &alice, &demo).await;
         assert_eq!(put_code_as(&st, "/act/rb:anon/code", &alice, &wc).await, StatusCode::NO_CONTENT);
         let demo_sha = crate::store::sha256_hex(&demo);
 
@@ -4159,7 +4187,7 @@ async fn rollback_invoker_grant_verb_cases() {
         let st = mk_state(Arc::new(exec), Some(TEST_SECRET.to_vec()), Default::default());
         let alice = mint(r#"{"sub":"alice","exp":9999999999}"#);
 
-        deploy_demo_as(&st, "verb=rb:quota", &alice, &demo).await; // 1st: usage 50M
+        deploy_demo_as(&st, "verb=rb:quota&kind=action", &alice, &demo).await; // 1st: usage 50M
         let demo_sha = crate::store::sha256_hex(&demo);
         assert_eq!(put_code_as(&st, "/act/rb:quota/code", &alice, &wc).await, StatusCode::NO_CONTENT); // 2nd: 100M
 
@@ -5276,7 +5304,7 @@ async fn non_opted_in_subscriber_cases() {
         let st = auth_state();
         let alice = mint(r#"{"sub":"alice","exp":9999999999}"#);
         let bob = mint(r#"{"sub":"bob","exp":9999999999}"#);
-        deploy_demo_as(&st, "verb=demo:run", &alice, &demo).await;
+        deploy_demo_as(&st, "verb=demo:run&kind=action", &alice, &demo).await;
 
         let req = Request::builder()
             .method("POST")
@@ -5311,7 +5339,7 @@ async fn async_operation_lifecycle_cases() {
     async fn async_operation_lifecycle_and_cancel() {
         let demo = require!(read_artifact(DEMO), "demo.wasm");
         let st = fresh_state();
-        deploy_demo(&st, "verb=demo:run", &demo).await;
+        deploy_demo(&st, "verb=demo:run&kind=action", &demo).await;
 
         // Prefer: respond-async → 202 + Location.
         let req = Request::builder()
@@ -8046,7 +8074,7 @@ async fn inherited_code_read_names_cases() {
         let st = fresh_state();
         let req = Request::builder()
             .method("POST")
-            .uri("/act/modules?verb=loc:run&wall_ms=30000")
+            .uri("/act/modules?verb=loc:run&kind=action&wall_ms=30000")
             .header(header::CONTENT_TYPE, "application/wasm")
             .body(Body::from(demo.clone()))
             .unwrap();
@@ -8076,7 +8104,7 @@ async fn deploy_rejects_invalid_verb_cases() {
         let demo = require!(read_artifact(DEMO), "demo.wasm");
         let st = fresh_state();
         for bad in ["Run", "my-verb", "1st", "a_b"] {
-            let (s, b) = upload(&st, &format!("verb=obj:{bad}"), Some("application/wasm"), &demo).await;
+            let (s, b) = upload(&st, &format!("verb=obj:{bad}&kind=action"), Some("application/wasm"), &demo).await;
             assert_eq!(s, StatusCode::BAD_REQUEST, "name '{bad}' must be rejected: {b}");
         }
         // A valid camelCase application name still deploys, and so do the reserved
@@ -8140,7 +8168,7 @@ async fn deploy_rejects_invalid_verb_cases() {
         let st = fresh_state();
         let (s, b) = upload(
             &st,
-            "verb=greedy:run&fuel=999999999999999&mem_mb=999999&wall_ms=999999999",
+            "verb=greedy:run&kind=action&fuel=999999999999999&mem_mb=999999&wall_ms=999999999",
             Some("application/wasm"),
             &demo,
         )
@@ -8154,7 +8182,8 @@ async fn deploy_rejects_invalid_verb_cases() {
 
         // A `mem_mb` that overflows usize × 1 MiB is rejected, not wrapped (M1.2).
         let overflow = 20_000_000_000_000_000u64; // ×1 MiB overflows usize on 64-bit
-        let (s, b) = upload(&st, &format!("verb=ovf:run&mem_mb={overflow}"), Some("application/wasm"), &demo).await;
+        let (s, b) =
+            upload(&st, &format!("verb=ovf:run&kind=action&mem_mb={overflow}"), Some("application/wasm"), &demo).await;
         assert_eq!(s, StatusCode::BAD_REQUEST, "{b}");
         assert!(b.contains("overflow"), "{b}");
     }
@@ -8988,7 +9017,7 @@ async fn discovery_advertises_lifecycle_hook_cases() {
     async fn bare_verb_rejects_non_get_post_methods() {
         let demo = require!(read_artifact(DEMO), "demo.wasm");
         let st = fresh_state();
-        deploy_demo(&st, "verb=br:run", &demo).await;
+        deploy_demo(&st, "verb=br:run&kind=action", &demo).await;
         // A bare verb path (no /property) supports GET (function) / POST (action);
         // PUT and DELETE on it → 405.
         let (s, body) = send_method(&st, "PUT", "/act/br:run").await;
@@ -9227,7 +9256,7 @@ async fn put_code_preconditions_cases() {
         // export whether or not the feature pin held (restact#625), a vacuous pass.
         let (s, body) = upload(
             &st,
-            "verb=pinprobe:x",
+            "verb=pinprobe:x&kind=action",
             Some("application/wasm"),
             &crate::tests::link_at_deploy_tests::verb_component(""),
         )
@@ -9239,7 +9268,7 @@ async fn put_code_preconditions_cases() {
         // reference types.
         let (s, body) = upload(
             &st,
-            "verb=pinprobe:funcref",
+            "verb=pinprobe:funcref&kind=action",
             Some("application/wasm"),
             &crate::tests::link_at_deploy_tests::verb_component(
                 "(core module (type $t (func)) (table $a 1 funcref) (func $f) \
@@ -9254,7 +9283,7 @@ async fn put_code_preconditions_cases() {
         assert_eq!(s, StatusCode::CREATED, "control: funcref reference-types code (call_indirect, ref.func, table.get/set, ref.null func) must deploy: {body}");
         for (proposal, reason, extra) in probes {
             let bytes = crate::tests::link_at_deploy_tests::verb_component(extra);
-            let (s, body) = upload(&st, "verb=pinprobe:y", Some("application/wasm"), &bytes).await;
+            let (s, body) = upload(&st, "verb=pinprobe:y&kind=action", Some("application/wasm"), &bytes).await;
             assert_eq!(
                 s,
                 StatusCode::BAD_REQUEST,
@@ -9357,7 +9386,7 @@ async fn granted_memory_above_pool_cases() {
         // fuel=2G: zeroing the 200 MiB buffer costs ~200M fuel by itself now that
         // bulk-memory fuel is size-proportional (wasmtime 46) — this test probes
         // the MEMORY grant, so give it fuel headroom well inside the 100G ceiling.
-        deploy_demo(&st, "verb=mem:grow&mem_mb=256&fuel=2000000000", &demo).await;
+        deploy_demo(&st, "verb=mem:grow&kind=action&mem_mb=256&fuel=2000000000", &demo).await;
 
         // 200 MiB: inside the 256 MiB grant, above the former 128 MiB slot.
         let (s, body) = post(&st, "/act/mem:grow", b"grow 200").await;
@@ -9370,7 +9399,7 @@ async fn granted_memory_above_pool_cases() {
     async fn granted_memory_grow_really_allocates_it_costs_the_fuel_of_zeroing() {
         let demo = require!(read_artifact(DEMO), "demo.wasm");
         let st = fresh_state();
-        deploy_demo(&st, "verb=mem:cost&mem_mb=256&fuel=50000000", &demo).await;
+        deploy_demo(&st, "verb=mem:cost&kind=action&mem_mb=256&fuel=50000000", &demo).await;
 
         let (s, body) = post(&st, "/act/mem:cost", b"grow 200").await;
         assert_eq!(s, StatusCode::TOO_MANY_REQUESTS, "zeroing 200 MiB must exhaust 50M fuel: {body}");
@@ -9379,7 +9408,7 @@ async fn granted_memory_above_pool_cases() {
     async fn async_operation_surfaces_verb_error() {
         let demo = require!(read_artifact(DEMO), "demo.wasm");
         let st = fresh_state();
-        deploy_demo(&st, "verb=ae:run", &demo).await;
+        deploy_demo(&st, "verb=ae:run&kind=action", &demo).await;
 
         // An async action whose verb fails records the mapped problem as the
         // operation's `error` field (the Ok(Err(e)) background branch).
@@ -9489,12 +9518,12 @@ fn env_u64_falls_back_cases() {
         // An unset key → the default; we don't mutate the env (other tests race).
         assert_eq!(crate::env_u64("RESTACT_DEFINITELY_UNSET_KEY_XYZ", 4242), 4242);
     }
-    fn parse_kind_takes_two_values_and_defaults_to_action() {
+    fn parse_kind_takes_two_values_and_has_no_default() {
         use crate::wasm_exec::VerbKind;
         let kind = |s: Option<&str>| crate::parse_kind(s, "docs:v").ok();
         assert_eq!(kind(Some("function")), Some(VerbKind::Function));
         assert_eq!(kind(Some("action")), Some(VerbKind::Action));
-        assert_eq!(kind(None), Some(VerbKind::Action));
+        assert_eq!(kind(None), None);
         assert_eq!(kind(Some("bogus")), None);
     }
     fn operation_json_renders_done_result_and_error() {
@@ -9522,7 +9551,7 @@ fn env_u64_falls_back_cases() {
     }
     crate::tests::test_support::run_cases!(
         env_u64_falls_back_to_default,
-        parse_kind_takes_two_values_and_defaults_to_action,
+        parse_kind_takes_two_values_and_has_no_default,
         operation_json_renders_done_result_and_error,
     );
 }
@@ -11426,7 +11455,7 @@ async fn py_tier_discovery_invoke_cases() {
         let st = auth_state();
         let req = Request::builder()
             .method("POST")
-            .uri("/act/modules?verb=x:y")
+            .uri("/act/modules?verb=x:y&kind=action")
             .header(header::AUTHORIZATION, "Bearer not.a.jwt")
             .body(Body::from(&b"x"[..]))
             .unwrap();
@@ -11449,7 +11478,7 @@ async fn py_tier_discovery_invoke_cases() {
         // Alice uploads an owner-execute verb (she becomes the owner).
         let req = Request::builder()
             .method("POST")
-            .uri("/act/modules?verb=secret:op&exec=owner")
+            .uri("/act/modules?verb=secret:op&kind=action&exec=owner")
             .header(header::AUTHORIZATION, format!("Bearer {alice}"))
             .header(header::CONTENT_TYPE, "application/wasm")
             .body(Body::from(demo.clone()))
@@ -11494,7 +11523,7 @@ async fn py_tier_discovery_invoke_cases() {
         // Deploy (default public execute) so both anonymous and alice may invoke.
         let req = Request::builder()
             .method("POST")
-            .uri("/act/modules?verb=who:me&exec=public")
+            .uri("/act/modules?verb=who:me&kind=action&exec=public")
             .header(header::AUTHORIZATION, format!("Bearer {alice}"))
             .header(header::CONTENT_TYPE, "application/wasm")
             .body(Body::from(ident.clone()))
@@ -11648,7 +11677,7 @@ async fn trusted_header_establishes_principal_cases() {
         // Alice — forwarded by the proxy — uploads an owner-execute verb (she owns it).
         let req = Request::builder()
             .method("POST")
-            .uri("/act/modules?verb=fwd:op&exec=owner")
+            .uri("/act/modules?verb=fwd:op&kind=action&exec=owner")
             .header("X-Forwarded-User", "alice")
             .header(header::CONTENT_TYPE, "application/wasm")
             .body(Body::from(demo.clone()))
@@ -11692,7 +11721,7 @@ async fn trusted_header_establishes_principal_cases() {
         // Alice (forwarded header) uploads + owns an owner-execute verb.
         let req = Request::builder()
             .method("POST")
-            .uri("/act/modules?verb=pref:op&exec=owner")
+            .uri("/act/modules?verb=pref:op&kind=action&exec=owner")
             .header("X-Forwarded-User", "alice")
             .header(header::CONTENT_TYPE, "application/wasm")
             .body(Body::from(demo.clone()))
@@ -11740,7 +11769,7 @@ async fn trusted_header_establishes_principal_cases() {
         // Alice uploads (and owns) a public verb.
         let req = Request::builder()
             .method("POST")
-            .uri("/act/modules?verb=rich:op")
+            .uri("/act/modules?verb=rich:op&kind=action")
             .header(header::AUTHORIZATION, format!("Bearer {alice}"))
             .header(header::CONTENT_TYPE, "application/wasm")
             .body(Body::from(demo.clone()))
@@ -11801,7 +11830,7 @@ async fn trusted_header_establishes_principal_cases() {
         // The OIDC subject becomes the owner on upload (default public execute).
         let req = Request::builder()
             .method("POST")
-            .uri("/act/modules?verb=oidc:me")
+            .uri("/act/modules?verb=oidc:me&kind=action")
             .header(header::AUTHORIZATION, format!("Bearer {tok}"))
             .header(header::CONTENT_TYPE, "application/wasm")
             .body(Body::from(ident.clone()))
@@ -11846,7 +11875,7 @@ async fn oidc_es256_token_authenticates_cases() {
 
         let req = Request::builder()
             .method("POST")
-            .uri("/act/modules?verb=ec:op&exec=owner")
+            .uri("/act/modules?verb=ec:op&kind=action&exec=owner")
             .header(header::AUTHORIZATION, format!("Bearer {tok}"))
             .header(header::CONTENT_TYPE, "application/wasm")
             .body(Body::from(demo.clone()))
@@ -11867,7 +11896,7 @@ async fn oidc_es256_token_authenticates_cases() {
 
         let req = Request::builder()
             .method("POST")
-            .uri("/act/modules?verb=svc:op&exec=owner")
+            .uri("/act/modules?verb=svc:op&kind=action&exec=owner")
             .header(header::AUTHORIZATION, format!("Bearer {svc}"))
             .header(header::CONTENT_TYPE, "application/wasm")
             .body(Body::from(demo.clone()))
@@ -11880,7 +11909,7 @@ async fn oidc_es256_token_authenticates_cases() {
         // A garbage bearer → OIDC fails, HS256 fails → 401 (not anonymous).
         let req = Request::builder()
             .method("POST")
-            .uri("/act/modules?verb=x:y")
+            .uri("/act/modules?verb=x:y&kind=action")
             .header(header::AUTHORIZATION, "Bearer not.a.jwt")
             .body(Body::from(&b"x"[..]))
             .unwrap();
@@ -12228,7 +12257,7 @@ async fn fixed_routes_options_cases() {
         let demo = require!(read_artifact(DEMO), "demo.wasm");
         let st = fresh_state();
         deploy_demo(&st, "verb=opt:fn&kind=function", &demo).await;
-        deploy_demo(&st, "verb=opt:act", &demo).await;
+        deploy_demo(&st, "verb=opt:act&kind=action", &demo).await;
 
         let (s, h, _) =
             send(&st, Request::builder().method("OPTIONS").uri("/act/opt:fn").body(Body::empty()).unwrap()).await;
@@ -13300,13 +13329,13 @@ async fn py_caller_identity_cases() {
         // The deploy gate fires BEFORE the component is compiled, so a missing object
         // is a 409 even with dummy bytes — no built artifact required.
         let st = fresh_state_bound(crate::policy::ObjectBinding::Strict);
-        let (s, body) = upload(&st, "verb=zzz:yyy", Some("application/wasm"), b"not a component").await;
+        let (s, body) = upload(&st, "verb=zzz:yyy&kind=action", Some("application/wasm"), b"not a component").await;
         assert_eq!(s, StatusCode::CONFLICT, "strict should refuse a verb on a missing object: {body}");
         assert!(body.contains("object-binding"), "restact_code should be object-binding: {body}");
 
         // An unbound (service-root) verb has no concrete object to require → exempt:
         // it proceeds to compile and fails as an invalid component, NOT a 409.
-        let (s, body) = upload(&st, "verb=:bulk", Some("application/wasm"), b"not a component").await;
+        let (s, body) = upload(&st, "verb=:bulk&kind=action", Some("application/wasm"), b"not a component").await;
         assert_eq!(s, StatusCode::BAD_REQUEST, "unbound verb is exempt from the gate: {body}");
     }
     async fn object_binding_strict_allows_after_object_created() {
@@ -13764,7 +13793,7 @@ fn reset_state_with_permits(permits: usize) -> Arc<AppState> {
 /// A stored object and a deployed verb: what a refused reset must leave in place.
 async fn seed_reset_survivors(st: &Arc<AppState>) {
     assert!(send(st, put_json("/act/things/1", br#"{"name":"keep"}"#)).await.0.is_success());
-    deploy_demo(st, "verb=vs:keep", &component_with_no_imports()).await;
+    deploy_demo(st, "verb=vs:keep&kind=action", &component_with_no_imports()).await;
 }
 
 async fn assert_reset_survivors(st: &Arc<AppState>, what: &str) {
@@ -14191,7 +14220,7 @@ async fn operations_listing_is_owner_cases() {
         let st = auth_state();
         let alice = mint(r#"{"sub":"alice","exp":9999999999}"#);
         let bob = mint(r#"{"sub":"bob","exp":9999999999}"#);
-        deploy_demo_as(&st, "verb=demo:run", &alice, &demo).await;
+        deploy_demo_as(&st, "verb=demo:run&kind=action", &alice, &demo).await;
 
         let (_, disc) = get(&st, "/.well-known/restact").await;
         assert!(disc.contains("operations-listing"), "always-on token advertised: {disc}");
@@ -14249,7 +14278,7 @@ async fn operations_listing_is_owner_cases() {
         let demo = require!(read_artifact(DEMO), "demo.wasm");
         let st = auth_state();
         let alice = mint(r#"{"sub":"alice","exp":9999999999}"#);
-        deploy_demo_as(&st, "verb=demo:run&exec=public", &alice, &demo).await;
+        deploy_demo_as(&st, "verb=demo:run&kind=action&exec=public", &alice, &demo).await;
 
         let (s0, _, b0) = demo_run(&st, None, false).await;
         assert_eq!(s0, StatusCode::OK, "plain anonymous sync call: {b0}");
@@ -14296,7 +14325,7 @@ async fn operations_listing_is_owner_cases() {
         let demo = require!(read_artifact(DEMO), "demo.wasm");
         let st = auth_state();
         let alice = mint(r#"{"sub":"alice","exp":9999999999}"#);
-        deploy_demo_as(&st, "verb=demo:run&exec=public", &alice, &demo).await;
+        deploy_demo_as(&st, "verb=demo:run&kind=action&exec=public", &alice, &demo).await;
 
         let (s, _, b) = demo_run(&st, Some(&alice), true).await;
         assert_eq!(s, StatusCode::ACCEPTED, "alice's async start: {b}");
@@ -14383,7 +14412,7 @@ async fn authenticated_async_flow_cases() {
         let st = auth_state();
         let alice = mint(r#"{"sub":"alice","exp":9999999999}"#);
         let bob = mint(r#"{"sub":"bob","exp":9999999999}"#);
-        deploy_demo_as(&st, "verb=demo:run&exec=public", &alice, &demo).await;
+        deploy_demo_as(&st, "verb=demo:run&kind=action&exec=public", &alice, &demo).await;
 
         let (s, h, b) = demo_run(&st, Some(&alice), true).await;
         assert_eq!(s, StatusCode::ACCEPTED, "{b}");
@@ -14406,7 +14435,7 @@ async fn authenticated_async_flow_cases() {
         // #980 rule 5: an auth-less host is intentionally open; anonymous async keeps working.
         let demo = require!(read_artifact(DEMO), "demo.wasm");
         let st = fresh_state();
-        deploy_demo(&st, "verb=demo:run", &demo).await;
+        deploy_demo(&st, "verb=demo:run&kind=action", &demo).await;
         let (s, h, b) = demo_run(&st, None, true).await;
         assert_eq!(s, StatusCode::ACCEPTED, "{b}");
         let loc = h.get(header::LOCATION).expect("Location").to_str().unwrap().to_string();
@@ -16770,7 +16799,7 @@ async fn array_aud_ordinary_bearer_cases() {
         let demo = require!(read_artifact(DEMO), "demo.wasm");
         let st = auth_state();
         let (alice, bob) = alice_bob();
-        deploy_demo_as(&st, "verb=bp:fresh", &alice, &demo).await;
+        deploy_demo_as(&st, "verb=bp:fresh&kind=action", &alice, &demo).await;
 
         let pol = policy_json_as(&st, "bp:fresh", &alice).await;
         assert_eq!(pol["owner"], "alice", "{pol}");
@@ -16823,7 +16852,7 @@ async fn exec_public_opts_cases() {
         let demo = require!(read_artifact(DEMO), "demo.wasm");
         let st = auth_state();
         let (alice, bob) = alice_bob();
-        deploy_demo_as(&st, "verb=bp:pub&exec=public", &alice, &demo).await;
+        deploy_demo_as(&st, "verb=bp:pub&kind=action&exec=public", &alice, &demo).await;
 
         let pol = policy_json_as(&st, "bp:pub", &alice).await;
         assert_eq!(list(&pol, "execute"), ["public"], "{pol}");
@@ -16840,7 +16869,7 @@ async fn exec_public_opts_cases() {
         let comp = component_with_no_imports();
         let st = auth_state();
         let (alice, _) = alice_bob();
-        deploy_demo_as(&st, "verb=bp:own&exec=owner", &alice, &comp).await;
+        deploy_demo_as(&st, "verb=bp:own&kind=action&exec=owner", &alice, &comp).await;
         let pol = policy_json_as(&st, "bp:own", &alice).await;
         assert_eq!(list(&pol, "execute"), ["owner"], "{pol}");
     }
@@ -16852,7 +16881,7 @@ async fn exec_public_opts_cases() {
         let (alice, _) = alice_bob();
         for (i, q) in ["exec=bogus", "exec=", "exec=Public", "exec=PUBLIC", "exec=sub:bob"].iter().enumerate() {
             let verb = format!("bp:strict{i}");
-            let (s, h, body) = upload_hdr_as(&st, &format!("verb={verb}&{q}"), &alice, &[], &comp).await;
+            let (s, h, body) = upload_hdr_as(&st, &format!("verb={verb}&kind=action&{q}"), &alice, &[], &comp).await;
             let _ = h;
             assert_eq!(s, StatusCode::BAD_REQUEST, "{q}: {body}");
             assert!(body.contains("\"restact_code\":\"invalid-input\""), "{q}: {body}");
@@ -16867,7 +16896,7 @@ async fn exec_public_opts_cases() {
         let demo = require!(read_artifact(DEMO), "demo.wasm");
         let st = auth_state();
         let (alice, bob) = alice_bob();
-        deploy_demo_as(&st, "verb=bp:keep", &alice, &demo).await;
+        deploy_demo_as(&st, "verb=bp:keep&kind=action", &alice, &demo).await;
         assert_eq!(
             put_json_as(
                 &st,
@@ -16881,7 +16910,7 @@ async fn exec_public_opts_cases() {
         let before = policy_json_as(&st, "bp:keep", &alice).await;
         assert_eq!(list(&before, "execute"), ["owner", "sub:bob"], "{before}");
 
-        let (s, b) = upload_as(&st, "verb=bp:keep&description=again", &alice, &demo).await;
+        let (s, b) = upload_as(&st, "verb=bp:keep&kind=action&description=again", &alice, &demo).await;
         assert_eq!(s, StatusCode::CREATED, "{b}");
 
         let after = policy_json_as(&st, "bp:keep", &alice).await;
@@ -16921,7 +16950,7 @@ async fn owner_replacement_exec_sets_cases() {
         let comp = component_with_no_imports();
         let st = auth_state();
         let (alice, _) = alice_bob();
-        deploy_demo_as(&st, "verb=bp:exo", &alice, &comp).await;
+        deploy_demo_as(&st, "verb=bp:exo&kind=action", &alice, &comp).await;
         assert_eq!(
             put_json_as(
                 &st,
@@ -16932,14 +16961,14 @@ async fn owner_replacement_exec_sets_cases() {
             .await,
             StatusCode::NO_CONTENT
         );
-        let (s, b) = upload_as(&st, "verb=bp:exo&exec=owner", &alice, &comp).await;
+        let (s, b) = upload_as(&st, "verb=bp:exo&kind=action&exec=owner", &alice, &comp).await;
         assert_eq!(s, StatusCode::CREATED, "{b}");
         let pol = policy_json_as(&st, "bp:exo", &alice).await;
         assert_eq!(list(&pol, "execute"), ["owner"], "{pol}");
         assert_eq!(list(&pol, "read"), ["public"], "read untouched: {pol}");
         assert_eq!(list(&pol, "write"), ["owner", "sub:bob"], "write untouched: {pol}");
 
-        let (s, b) = upload_as(&st, "verb=bp:exo&exec=public", &alice, &comp).await;
+        let (s, b) = upload_as(&st, "verb=bp:exo&kind=action&exec=public", &alice, &comp).await;
         assert_eq!(s, StatusCode::CREATED, "{b}");
         let pol = policy_json_as(&st, "bp:exo", &alice).await;
         assert_eq!(list(&pol, "execute"), ["public"], "{pol}");
@@ -16953,7 +16982,7 @@ async fn owner_replacement_exec_sets_cases() {
         let demo = require!(read_artifact(DEMO), "demo.wasm");
         let st = auth_state();
         let (alice, bob) = alice_bob();
-        deploy_demo_as(&st, "verb=bp:win", &alice, &demo).await;
+        deploy_demo_as(&st, "verb=bp:win&kind=action", &alice, &demo).await;
 
         let prober = {
             let st = st.clone();
@@ -16970,7 +16999,7 @@ async fn owner_replacement_exec_sets_cases() {
             })
         };
         for i in 0..5 {
-            let (s, b) = upload_as(&st, &format!("verb=bp:win&description=d{i}"), &alice, &demo).await;
+            let (s, b) = upload_as(&st, &format!("verb=bp:win&kind=action&description=d{i}"), &alice, &demo).await;
             assert_eq!(s, StatusCode::CREATED, "{b}");
             tokio::task::yield_now().await;
         }
@@ -17006,9 +17035,9 @@ async fn owner_replacement_exec_sets_cases() {
         );
         let st = mk_state(Arc::new(exec), Some(TEST_SECRET.to_vec()), Default::default());
         let (alice, _) = alice_bob();
-        let (s, b) = upload_as(&st, "verb=kn/{id}:native", &alice, &comp).await;
+        let (s, b) = upload_as(&st, "verb=kn/{id}:native&kind=action", &alice, &comp).await;
         assert_eq!(s, StatusCode::FORBIDDEN, "the native's own key is refused, even for its owner: {b}");
-        let (s, b) = upload_as(&st, "verb=kn/7:native", &alice, &comp).await;
+        let (s, b) = upload_as(&st, "verb=kn/7:native&kind=action", &alice, &comp).await;
         assert_eq!(s, StatusCode::CREATED, "{b}");
         let pol = policy_json_as(&st, "kn/7:native", &alice).await;
         for a in ["read", "execute", "write"] {
@@ -17085,7 +17114,7 @@ async fn py_upload_without_exec_cases() {
         let comp = component_with_no_imports();
         let st = auth_state();
         let (alice, bob) = alice_bob();
-        deploy_demo_as(&st, "verb=bp:grant", &alice, &comp).await;
+        deploy_demo_as(&st, "verb=bp:grant&kind=action", &alice, &comp).await;
         assert_eq!(
             put_json_as(&st, "/act/bp:grant/policy", &alice, br#"{"write":["owner","sub:bob"]}"#).await,
             StatusCode::NO_CONTENT
@@ -17093,12 +17122,12 @@ async fn py_upload_without_exec_cases() {
         let before = policy_json_as(&st, "bp:grant", &alice).await;
         assert_eq!(list(&before, "execute"), ["owner"], "born private: {before}");
 
-        for q in ["verb=bp:grant&exec=owner", "verb=bp:grant&exec=public"] {
+        for q in ["verb=bp:grant&kind=action&exec=owner", "verb=bp:grant&kind=action&exec=public"] {
             let (s, b) = upload_as(&st, q, &bob, &comp).await;
             assert_eq!(s, StatusCode::BAD_REQUEST, "{q}: {b}");
             assert!(b.contains("\"restact_code\":\"invalid-input\""), "{q}: {b}");
         }
-        let (s, b) = upload_as(&st, "verb=bp:grant", &bob, &comp).await;
+        let (s, b) = upload_as(&st, "verb=bp:grant&kind=action", &bob, &comp).await;
         assert_eq!(s, StatusCode::CREATED, "{b}");
         assert_eq!(policy_json_as(&st, "bp:grant", &alice).await, before);
     }
@@ -17107,17 +17136,17 @@ async fn py_upload_without_exec_cases() {
     async fn anonymous_open_host_born_policy_is_unobservable() {
         let demo = require!(read_artifact(DEMO), "demo.wasm");
         let st = fresh_state();
-        deploy_demo(&st, "verb=bp:anon", &demo).await;
+        deploy_demo(&st, "verb=bp:anon&kind=action", &demo).await;
         let (s, b) = post(&st, "/act/bp:anon", b"echo hi").await;
         assert_eq!(s, StatusCode::OK, "{b}");
         let (s, b) = get(&st, "/act/bp:anon/meta").await;
         assert_eq!(s, StatusCode::OK, "{b}");
         // An owner re-upload on the anonymous host still works and still invokes.
-        deploy_demo(&st, "verb=bp:anon&description=x", &demo).await;
+        deploy_demo(&st, "verb=bp:anon&kind=action&description=x", &demo).await;
         let (s, _) = post(&st, "/act/bp:anon", b"echo hi").await;
         assert_eq!(s, StatusCode::OK);
         // D2 is observable even here: the lenient exec value is now refused.
-        let (s, b) = upload(&st, "verb=bp:anon2&exec=bogus", Some("application/wasm"), &demo).await;
+        let (s, b) = upload(&st, "verb=bp:anon2&kind=action&exec=bogus", Some("application/wasm"), &demo).await;
         assert_eq!(s, StatusCode::BAD_REQUEST, "{b}");
     }
     crate::tests::test_support::run_async_cases!(
@@ -17183,7 +17212,7 @@ async fn other_registration_sites_keep_cases() {
         let comp_b = desc_component_b();
         let st = auth_state();
         let (alice, _) = alice_bob();
-        let (s, _, b) = upload_hdr_as(&st, "verb=co:one", &alice, &[("if-none-match", "*")], &comp_a).await;
+        let (s, _, b) = upload_hdr_as(&st, "verb=co:one&kind=action", &alice, &[("if-none-match", "*")], &comp_a).await;
         assert_eq!(s, StatusCode::CREATED, "{b}");
 
         let snapshot = |st: &Arc<AppState>| {
@@ -17205,7 +17234,7 @@ async fn other_registration_sites_keep_cases() {
 
         let (s, _, b) = upload_hdr_as(
             &st,
-            "verb=co:one&exec=public&description=changed",
+            "verb=co:one&kind=action&exec=public&description=changed",
             &alice,
             &[("if-none-match", "*")],
             &comp_b,
@@ -17238,16 +17267,16 @@ async fn other_registration_sites_keep_cases() {
         let st = mk_state(Arc::new(exec), Some(TEST_SECRET.to_vec()), Default::default());
         let (alice, _) = alice_bob();
         let inm = [("if-none-match", "*")];
-        let (s, _, b) = upload_hdr_as(&st, "verb=cs/{id}:go", &alice, &inm, &comp).await;
+        let (s, _, b) = upload_hdr_as(&st, "verb=cs/{id}:go&kind=action", &alice, &inm, &comp).await;
         assert_eq!(s, StatusCode::CREATED, "{b}");
         // A differently NAMED wildcard still reaches the registry and matches.
-        let (s, _, b) = upload_hdr_as(&st, "verb=cs/{other}:go", &alice, &inm, &comp).await;
+        let (s, _, b) = upload_hdr_as(&st, "verb=cs/{other}:go&kind=action", &alice, &inm, &comp).await;
         assert_eq!(s, StatusCode::PRECONDITION_FAILED, "{b}");
         // restact#279: the empty-segment spelling is refused at the edge,
         // so no second spelling of the key can exist; no spelling remains to match on.
-        let (s, _, b) = upload_hdr_as(&st, "verb=cs//{x}:go", &alice, &inm, &comp).await;
+        let (s, _, b) = upload_hdr_as(&st, "verb=cs//{x}:go&kind=action", &alice, &inm, &comp).await;
         assert_eq!(s, StatusCode::BAD_REQUEST, "{b}");
-        let (s, _, b) = upload_hdr_as(&st, "verb=cn:native", &alice, &inm, &comp).await;
+        let (s, _, b) = upload_hdr_as(&st, "verb=cn:native&kind=action", &alice, &inm, &comp).await;
         assert_eq!(s, StatusCode::FORBIDDEN, "a native's key is refused before the precondition: {b}");
         assert!(b.contains("the verb at this route is provided by the server and cannot be written"), "{b}");
     }
@@ -17303,9 +17332,28 @@ async fn create_only_unauthorized_caller_cases() {
         let comp = component_with_no_imports();
         let st = auth_state();
         let (alice, bob) = alice_bob();
-        deploy_demo_as(&st, "verb=co:authz", &alice, &comp).await;
-        let (s, _, b) = upload_hdr_as(&st, "verb=co:authz", &bob, &[("if-none-match", "*")], &comp).await;
+        deploy_demo_as(&st, "verb=co:authz&kind=action", &alice, &comp).await;
+        let (s, _, b) = upload_hdr_as(&st, "verb=co:authz&kind=action", &bob, &[("if-none-match", "*")], &comp).await;
         assert_eq!(s, StatusCode::FORBIDDEN, "{b}");
+        for (k, v) in [("if-match", "*"), ("if-match", "\"abc\""), ("if-none-match", "\"abc\"")] {
+            let (s, _, b) = upload_hdr_as(&st, "verb=co:authz&kind=action", &bob, &[(k, v)], &comp).await;
+            assert_eq!(s, StatusCode::FORBIDDEN, "{k}: {v}: authority comes before the unsupported precondition: {b}");
+        }
+    }
+    /// D11: a create-only upload of an existing verb is 412 before the server checks the
+    /// call graph the upload declares, which the same upload without the header fails.
+    async fn create_only_refusal_precedes_the_declared_call_graph() {
+        let comp = component_with_no_imports();
+        let st = auth_state();
+        let (alice, _) = alice_bob();
+        deploy_demo_as(&st, "verb=co:act&kind=action", &alice, &comp).await;
+        deploy_demo_as(&st, "verb=co:fun&kind=function", &alice, &comp).await;
+        let q = "verb=co:fun&kind=function&calls=co:act";
+        let (s, _, b) = upload_hdr_as(&st, q, &alice, &[], &comp).await;
+        assert_eq!(s, StatusCode::BAD_REQUEST, "{b}");
+        assert!(b.contains("invalid-call-graph"), "{b}");
+        let (s, _, b) = upload_hdr_as(&st, q, &alice, &[("if-none-match", "*")], &comp).await;
+        assert_eq!(s, StatusCode::PRECONDITION_FAILED, "{b}");
     }
     /// D10 — atomic: of N concurrent create-only requests for one key, exactly one
     /// is 201 and the rest are 412.
@@ -17318,9 +17366,9 @@ async fn create_only_unauthorized_caller_cases() {
             let st = st.clone();
             let alice = alice.clone();
             let comp = comp.clone();
-            set.spawn(
-                async move { upload_hdr_as(&st, "verb=co:race", &alice, &[("if-none-match", "*")], &comp).await.0 },
-            );
+            set.spawn(async move {
+                upload_hdr_as(&st, "verb=co:race&kind=action", &alice, &[("if-none-match", "*")], &comp).await.0
+            });
         }
         let mut created = 0;
         let mut refused = 0;
@@ -17341,22 +17389,24 @@ async fn create_only_unauthorized_caller_cases() {
         let comp = component_with_no_imports();
         let st = auth_state();
         let (alice, _) = alice_bob();
-        deploy_demo_as(&st, "verb=pc:exists", &alice, &comp).await;
+        deploy_demo_as(&st, "verb=pc:exists&kind=action", &alice, &comp).await;
         let before = policy_json_as(&st, "pc:exists", &alice).await;
         let cases: [(&str, &str); 4] =
             [("if-none-match", "\"abc\""), ("if-none-match", "abc"), ("if-match", "\"abc\""), ("if-match", "*")];
         for (i, (k, v)) in cases.iter().enumerate() {
-            let (s, _, b) = upload_hdr_as(&st, &format!("verb=pc:fresh{i}"), &alice, &[(*k, *v)], &comp).await;
+            let (s, _, b) =
+                upload_hdr_as(&st, &format!("verb=pc:fresh{i}&kind=action"), &alice, &[(*k, *v)], &comp).await;
             assert_eq!(s, StatusCode::BAD_REQUEST, "{k}: {v} on fresh: {b}");
             assert!(b.contains("\"restact_code\":\"invalid-input\""), "{k}: {v}: {b}");
             let (s, _) = get_as(&st, &format!("/act/pc:fresh{i}/policy"), &alice).await;
             assert_ne!(s, StatusCode::OK, "{k}: {v}: a refused upload registers nothing");
 
-            let (s, _, b) = upload_hdr_as(&st, "verb=pc:exists&exec=public", &alice, &[(*k, *v)], &comp).await;
+            let (s, _, b) =
+                upload_hdr_as(&st, "verb=pc:exists&kind=action&exec=public", &alice, &[(*k, *v)], &comp).await;
             assert_eq!(s, StatusCode::BAD_REQUEST, "{k}: {v} on existing: {b}");
             assert_eq!(policy_json_as(&st, "pc:exists", &alice).await, before, "{k}: {v}");
         }
-        let (s, _, b) = upload_hdr_as(&st, "verb=pc:exists", &alice, &[], &comp).await;
+        let (s, _, b) = upload_hdr_as(&st, "verb=pc:exists&kind=action", &alice, &[], &comp).await;
         assert_eq!(s, StatusCode::CREATED, "a plain replacement is unchanged: {b}");
     }
     /// D12 — discovery advertises `verb-conditional-requests`, on anonymous-open
@@ -17375,6 +17425,7 @@ async fn create_only_unauthorized_caller_cases() {
     }
     crate::tests::test_support::run_async_cases!(
         create_only_unauthorized_caller_gets_403_not_412,
+        create_only_refusal_precedes_the_declared_call_graph,
         create_only_is_atomic_among_concurrent_creators,
         other_preconditions_on_post_modules_are_400,
         discovery_advertises_verb_conditional_requests,
@@ -17391,7 +17442,7 @@ async fn policy_and_props_validators_cases() {
         let comp_b = desc_component_b();
         let st = auth_state();
         let (alice, _) = alice_bob();
-        deploy_demo_as(&st, "verb=vc:facet", &alice, &comp_a).await;
+        deploy_demo_as(&st, "verb=vc:facet&kind=action", &alice, &comp_a).await;
 
         let p0 = facet_etag(&st, "vc:facet", "policy", &alice).await;
         let r0 = facet_etag(&st, "vc:facet", "props", &alice).await;
@@ -17437,7 +17488,7 @@ async fn policy_and_props_validators_cases() {
         let comp = component_with_no_imports();
         let st = auth_state();
         let (alice, _) = alice_bob();
-        deploy_demo_as(&st, "verb=vc:im", &alice, &comp).await;
+        deploy_demo_as(&st, "verb=vc:im&kind=action", &alice, &comp).await;
         for (facet, body_a, body_b, body_c) in [
             (
                 "policy",
@@ -17491,7 +17542,7 @@ async fn policy_and_props_validators_cases() {
         let comp = component_with_no_imports();
         let st = auth_state();
         let (alice, _) = alice_bob();
-        deploy_demo_as(&st, "verb=vc:keep&exec=public", &alice, &comp).await;
+        deploy_demo_as(&st, "verb=vc:keep&kind=action&exec=public", &alice, &comp).await;
         let (s, _, b) = vreq(&st, "PUT", "/act/vc:keep/policy", &alice, &[], br#"{"write":["owner","sub:bob"]}"#).await;
         assert_eq!(s, StatusCode::NO_CONTENT, "{b}");
         let before = policy_json_as(&st, "vc:keep", &alice).await;
@@ -17514,7 +17565,7 @@ async fn policy_and_props_validators_cases() {
         let st = auth_state();
         let (alice, _) = alice_bob();
         for v in ["vc:del1", "vc:del2", "vc:del3"] {
-            deploy_demo_as(&st, &format!("verb={v}"), &alice, &comp).await;
+            deploy_demo_as(&st, &format!("verb={v}&kind=action"), &alice, &comp).await;
         }
         // Stale: 412, still there, same tag.
         let e = facet_etag(&st, "vc:del1", "code", &alice).await;
@@ -17561,7 +17612,7 @@ async fn if_match_on_rollback_cases() {
             let alice = alice.clone();
             let (a, b) = (comp_a.clone(), comp_b.clone());
             async move {
-                deploy_demo_as(&st, &format!("verb={v}"), &alice, &a).await;
+                deploy_demo_as(&st, &format!("verb={v}&kind=action"), &alice, &a).await;
                 assert_eq!(put_code_as(&st, &format!("/act/{v}/code"), &alice, &b).await, StatusCode::NO_CONTENT);
             }
         };
@@ -17595,7 +17646,7 @@ async fn if_match_on_rollback_cases() {
         let comp = component_with_no_imports();
         let st = auth_state();
         let (alice, bob) = alice_bob();
-        deploy_demo_as(&st, "verb=vc:authz", &alice, &comp).await;
+        deploy_demo_as(&st, "verb=vc:authz&kind=action", &alice, &comp).await;
         let stale = [("if-match", "\"deadbeef\"")];
         for (m, uri, body) in [
             ("PUT", "/act/vc:authz/policy", &br#"{"execute":"public"}"#[..]),
@@ -17632,7 +17683,7 @@ async fn r1_lost_narrowings(grantee: bool, comp: Vec<u8>) -> (usize, usize) {
     let (mut both_ok, mut lost) = (0usize, 0usize);
     for i in 0..R1_ITERATIONS {
         let verb = format!("r1:{}{i}", if grantee { "g" } else { "o" });
-        deploy_demo_as(&st, &format!("verb={verb}&exec=public"), &alice, &comp).await;
+        deploy_demo_as(&st, &format!("verb={verb}&kind=action&exec=public"), &alice, &comp).await;
         if grantee {
             let (s, _, b) =
                 vreq(&st, "PUT", &format!("/act/{verb}/policy"), &alice, &[], br#"{"write":["owner","sub:bob"]}"#)
@@ -17642,7 +17693,9 @@ async fn r1_lost_narrowings(grantee: bool, comp: Vec<u8>) -> (usize, usize) {
         let uploader = if grantee { bob.clone() } else { alice.clone() };
         let up = {
             let (st, comp, verb) = (st.clone(), comp.clone(), verb.clone());
-            tokio::spawn(async move { upload_hdr_as(&st, &format!("verb={verb}"), &uploader, &[], &comp).await.0 })
+            tokio::spawn(async move {
+                upload_hdr_as(&st, &format!("verb={verb}&kind=action"), &uploader, &[], &comp).await.0
+            })
         };
         let put = {
             let (st, alice, verb) = (st.clone(), alice.clone(), verb.clone());
@@ -17675,7 +17728,7 @@ async fn concurrent_if_match_policy_cases() {
         let comp = component_with_no_imports();
         let st = auth_state();
         let (alice, _) = alice_bob();
-        deploy_demo_as(&st, "verb=vc:cas", &alice, &comp).await;
+        deploy_demo_as(&st, "verb=vc:cas&kind=action", &alice, &comp).await;
         let e = facet_etag(&st, "vc:cas", "policy", &alice).await;
         let mut set = tokio::task::JoinSet::new();
         for _ in 0..8 {
@@ -17759,10 +17812,10 @@ async fn instance_path_put_vs_post(upload_spelling: fn(usize) -> String) {
     let (alice, bob) = alice_bob();
     let mut pairs: std::collections::BTreeMap<(u16, u16), usize> = Default::default();
     for i in 0..R1_ITERATIONS {
-        deploy_demo_as(&st, &format!("verb=pi{i}/{{id}}:act&exec=public"), &alice, &comp_a).await;
+        deploy_demo_as(&st, &format!("verb=pi{i}/{{id}}:act&kind=action&exec=public"), &alice, &comp_a).await;
         let up = {
             let (st, demo, bob) = (st.clone(), demo.clone(), bob.clone());
-            let q = format!("verb={}", upload_spelling(i));
+            let q = format!("verb={}&kind=action", upload_spelling(i));
             tokio::spawn(async move { upload_hdr_as(&st, &q, &bob, &[], &demo).await.0 })
         };
         let put = {
@@ -17800,7 +17853,7 @@ async fn instance_path_code_put_cases() {
         let demo = require!(read_artifact(DEMO), "demo.wasm");
         let st = auth_state();
         let (_, bob) = alice_bob();
-        let (s, _, b) = upload_hdr_as(&st, "verb=pi0//7:act", &bob, &[], &demo).await;
+        let (s, _, b) = upload_hdr_as(&st, "verb=pi0//7:act&kind=action", &bob, &[], &demo).await;
         assert_eq!(s, StatusCode::BAD_REQUEST, "{b}");
     }
     crate::tests::test_support::run_async_cases!(
@@ -17817,7 +17870,7 @@ async fn undecodable_precondition_headers_cases() {
         let comp = component_with_no_imports();
         let st = auth_state();
         let (alice, _) = alice_bob();
-        deploy_demo_as(&st, "verb=vc:obs", &alice, &comp).await;
+        deploy_demo_as(&st, "verb=vc:obs&kind=action", &alice, &comp).await;
         let before_policy = policy_json_as(&st, "vc:obs", &alice).await;
         let before_code = facet_etag(&st, "vc:obs", "code", &alice).await;
         let bad: &[u8] = b"\"\xff\"";
@@ -17839,7 +17892,7 @@ async fn undecodable_precondition_headers_cases() {
             let (s, _, b) = vreq_raw(
                 &st,
                 "POST",
-                "/act/modules?verb=vc:obs&exec=public",
+                "/act/modules?verb=vc:obs&kind=action&exec=public",
                 &alice,
                 &[(name, bad)],
                 "application/wasm",
@@ -17858,7 +17911,7 @@ async fn undecodable_precondition_headers_cases() {
         let comp = component_with_no_imports();
         let st = auth_state();
         let (alice, bob) = alice_bob();
-        deploy_demo_as(&st, "verb=vc:obs403", &alice, &comp).await;
+        deploy_demo_as(&st, "verb=vc:obs403&kind=action", &alice, &comp).await;
         let before_policy = policy_json_as(&st, "vc:obs403", &alice).await;
         let before_code = facet_etag(&st, "vc:obs403", "code", &alice).await;
         let bad: &[u8] = b"\"\xff\"";
@@ -17881,7 +17934,7 @@ async fn undecodable_precondition_headers_cases() {
         let comp = component_with_no_imports();
         let st = auth_state();
         let (alice, _) = alice_bob();
-        deploy_demo_as(&st, "verb=vc:ct", &alice, &comp).await;
+        deploy_demo_as(&st, "verb=vc:ct&kind=action", &alice, &comp).await;
         for (facet, body) in [("policy", &br#"{"execute":"public"}"#[..]), ("props", &br#"{"dataProperties":[]}"#[..])]
         {
             let (s, h, b) = vreq(&st, "PUT", &format!("/act/vc:ct/{facet}"), &alice, &[], body).await;
@@ -17897,9 +17950,9 @@ async fn undecodable_precondition_headers_cases() {
         let comp = component_with_no_imports();
         let st = auth_state();
         let (alice, bob) = alice_bob();
-        deploy_demo_as(&st, "verb=vc:late400", &alice, &comp).await;
+        deploy_demo_as(&st, "verb=vc:late400&kind=action", &alice, &comp).await;
         for (k, v) in [("if-match", "\"x\""), ("if-none-match", "\"x\"")] {
-            let (s, _, b) = upload_hdr_as(&st, "verb=vc:late400", &bob, &[(k, v)], &comp).await;
+            let (s, _, b) = upload_hdr_as(&st, "verb=vc:late400&kind=action", &bob, &[(k, v)], &comp).await;
             assert_eq!(s, StatusCode::FORBIDDEN, "{k}: {b}");
         }
     }
@@ -18100,10 +18153,10 @@ async fn object_binding_gate_precedes_cases() {
             .body(Body::from(&br#"{"k":"v"}"#[..]))
             .unwrap();
         assert_eq!(send(&st, put_obj).await.0, StatusCode::CREATED);
-        deploy_demo_as(&st, "verb=sgate:v", &alice, &comp).await;
+        deploy_demo_as(&st, "verb=sgate:v&kind=action", &alice, &comp).await;
         let (s, _, b) = vreq(&st, "PUT", "/act/sgate:v/policy", &alice, &[], br#"{"write":"public"}"#).await;
         assert_eq!(s, StatusCode::NO_CONTENT, "{b}");
-        let (s, _, b) = upload_hdr_as(&st, "verb=sgate:v", &bob, &[("if-none-match", "*")], &comp).await;
+        let (s, _, b) = upload_hdr_as(&st, "verb=sgate:v&kind=action", &bob, &[("if-none-match", "*")], &comp).await;
         assert!(
             s == StatusCode::CONFLICT || s == StatusCode::FORBIDDEN,
             "the binding gate (409/403) decides before the 412: got {s}: {b}"
@@ -18115,10 +18168,10 @@ async fn object_binding_gate_precedes_cases() {
         let comp = component_with_no_imports();
         let st = auth_state();
         let (alice, _) = alice_bob();
-        deploy_demo_as(&st, "verb=ca/{id}:go", &alice, &comp).await;
-        let (s, _, b) = upload_hdr_as(&st, "verb=ca/7:go", &alice, &[("if-none-match", "*")], &comp).await;
+        deploy_demo_as(&st, "verb=ca/{id}:go&kind=action", &alice, &comp).await;
+        let (s, _, b) = upload_hdr_as(&st, "verb=ca/7:go&kind=action", &alice, &[("if-none-match", "*")], &comp).await;
         assert_eq!(s, StatusCode::CREATED, "{b}");
-        let (s, _, b) = upload_hdr_as(&st, "verb=ca/7:go", &alice, &[("if-none-match", "*")], &comp).await;
+        let (s, _, b) = upload_hdr_as(&st, "verb=ca/7:go&kind=action", &alice, &[("if-none-match", "*")], &comp).await;
         assert_eq!(s, StatusCode::PRECONDITION_FAILED, "{b}");
     }
     /// R1: bob has no read on alice's object, so his `GET` and SSE subscribe are
@@ -18813,7 +18866,7 @@ async fn gate_does_not_require_cases() {
 async fn readers_fixture(verb: &str) -> (Arc<AppState>, String, String) {
     let st = auth_state();
     let (alice, bob) = alice_bob();
-    deploy_demo_as(&st, &format!("verb={verb}"), &alice, &component_with_no_imports()).await;
+    deploy_demo_as(&st, &format!("verb={verb}&kind=action"), &alice, &component_with_no_imports()).await;
     (st, alice, bob)
 }
 
@@ -19076,7 +19129,7 @@ async fn readers_matcher_refused_cases() {
         rd_deploy_with_policy(
             &st,
             &demo,
-            "verb=rdd:run",
+            "verb=rdd:run&kind=action",
             "rdd:run",
             &alice,
             serde_json::json!({"read":["owner"],"execute":["owner","readers:rdd/ws"],"write":["owner"]}),
@@ -19113,7 +19166,7 @@ async fn readers_matcher_refused_cases() {
         rd_deploy_with_policy(
             &st,
             &demo,
-            "verb=rdo:run",
+            "verb=rdo:run&kind=action",
             "rdo:run",
             &bob,
             serde_json::json!({"read":["owner"],"execute":["readers:rdo/ws"],"write":["owner"]}),
@@ -19137,7 +19190,7 @@ async fn readers_matcher_refused_cases() {
         rd_deploy_with_policy(
             &st,
             &demo,
-            "verb=rdp:run",
+            "verb=rdp:run&kind=action",
             "rdp:run",
             &alice,
             serde_json::json!({"read":["owner"],"execute":["readers:rdp/ws"],"write":["owner"]}),
@@ -19170,7 +19223,7 @@ async fn readers_on_a_public_cases() {
         rd_deploy_with_policy(
             &st,
             &demo,
-            "verb=rdq:run",
+            "verb=rdq:run&kind=action",
             "rdq:run",
             &alice,
             serde_json::json!({"read":["owner"],"execute":["readers:rdq/ws"],"write":["owner"]}),
@@ -19195,7 +19248,7 @@ async fn readers_on_a_public_cases() {
             rd_deploy_with_policy(
                 &st,
                 &demo,
-                "verb=rds:run",
+                "verb=rds:run&kind=action",
                 "rds:run",
                 &alice,
                 serde_json::json!({"read":["owner"],"execute":["readers:rds/ws"],"write":["owner"]}),
@@ -19237,7 +19290,7 @@ async fn readers_on_a_public_cases() {
         rd_deploy_with_policy(
             &st,
             &demo,
-            "verb=rdf:run",
+            "verb=rdf:run&kind=action",
             "rdf:run",
             &alice,
             serde_json::json!({"read":["owner"],"execute":["readers:rdf/p1"],"write":["owner","readers:rdf/p1"]}),
@@ -19256,7 +19309,7 @@ async fn readers_on_a_public_cases() {
             StatusCode::SERVICE_UNAVAILABLE,
             "anonymous is not admitted"
         );
-        let (s, b) = upload_as(&st, "verb=rdf:run", &bob, &demo).await;
+        let (s, b) = upload_as(&st, "verb=rdf:run&kind=action", &bob, &demo).await;
         assert_eq!(s, StatusCode::SERVICE_UNAVAILABLE, "bob must not replace the verb's code: {b}");
     }
     crate::tests::test_support::run_async_cases!(
@@ -19436,7 +19489,7 @@ async fn readers_resolver_applies_sub_cases() {
         rd_deploy_with_policy(
             &st,
             &demo,
-            "verb=rdc:inner",
+            "verb=rdc:inner&kind=action",
             "rdc:inner",
             &alice,
             serde_json::json!({"read":["owner"],"execute":["readers:rdc/ws"],"write":["owner"]}),
@@ -19445,7 +19498,7 @@ async fn readers_resolver_applies_sub_cases() {
         rd_deploy_with_policy(
             &st,
             &demo,
-            "verb=rdc:outer&calls=rdc:inner",
+            "verb=rdc:outer&kind=action&calls=rdc:inner",
             "rdc:outer",
             &alice,
             serde_json::json!({"read":["owner"],"execute":["public"],"write":["owner"]}),
@@ -19476,7 +19529,7 @@ async fn readers_resolver_applies_sub_cases() {
         rd_deploy_with_policy(
             &st,
             &demo,
-            "verb=rdm:v",
+            "verb=rdm:v&kind=action",
             "rdm:v",
             &alice,
             serde_json::json!({"read":["owner","readers:rdm/ws"],"execute":["owner"],"write":["owner"]}),
@@ -19506,7 +19559,7 @@ async fn readers_resolver_applies_sub_cases() {
         rd_deploy_with_policy(
             &st,
             &demo,
-            "verb=rdw:v",
+            "verb=rdw:v&kind=action",
             "rdw:v",
             &alice,
             serde_json::json!({"read":["owner"],"execute":["owner"],"write":["owner","readers:rdw/ws"]}),
@@ -19516,7 +19569,7 @@ async fn readers_resolver_applies_sub_cases() {
             let st = st.clone();
             let demo = demo.clone();
             let who = who.clone();
-            async move { upload_as(&st, "verb=rdw:v", &who, &demo).await.0 }
+            async move { upload_as(&st, "verb=rdw:v&kind=action", &who, &demo).await.0 }
         };
         assert_eq!(replace(&carol).await, StatusCode::FORBIDDEN, "non-member");
         assert_eq!(replace(&bob).await, StatusCode::CREATED, "member passes the write gate");
@@ -19554,7 +19607,7 @@ async fn readers_in_write_policy_cases() {
         rd_deploy_with_policy(
             &st,
             &demo,
-            "verb=rdx:v",
+            "verb=rdx:v&kind=action",
             "rdx:v",
             &alice,
             serde_json::json!({"read":["owner"],"execute":["owner"],"write":["readers:rdx/gate"]}),
@@ -19689,7 +19742,7 @@ async fn readers_in_write_policy_cases() {
         rd_deploy_with_policy(
             &st,
             &demo,
-            "verb=rdn:run",
+            "verb=rdn:run&kind=action",
             "rdn:run",
             &alice,
             serde_json::json!({"read":["owner"],"execute":["readers:rdn/a"],"write":["owner"]}),
@@ -19723,7 +19776,7 @@ async fn readers_in_write_policy_cases() {
         rd_deploy_with_policy(
             &st,
             &demo,
-            "verb=rdi:run",
+            "verb=rdi:run&kind=action",
             "rdi:run",
             &alice,
             serde_json::json!({"read":["owner"],"execute":["readers:rdi/pages/p1"],"write":["owner"]}),
@@ -19743,7 +19796,7 @@ async fn readers_in_write_policy_cases() {
         rd_deploy_with_policy(
             &st,
             &demo,
-            "verb=rdi:pub",
+            "verb=rdi:pub&kind=action",
             "rdi:pub",
             &alice,
             serde_json::json!({"read":["owner"],"execute":["public"],"write":["owner"]}),
@@ -19752,7 +19805,7 @@ async fn readers_in_write_policy_cases() {
         rd_deploy_with_policy(
             &st,
             &demo,
-            "verb=rdi:viaverb",
+            "verb=rdi:viaverb&kind=action",
             "rdi:viaverb",
             &alice,
             serde_json::json!({"read":["owner"],"execute":["readers:rdi/missing"],"write":["owner"]}),
@@ -25313,7 +25366,7 @@ async fn if_match_star_cases() {
     async fn method_mismatch_405_on_an_action_verb_carries_allow() {
         let demo = require!(read_artifact(DEMO), "demo.wasm");
         let st = fresh_state();
-        deploy_demo(&st, "verb=al245:act", &demo).await; // default kind: action
+        deploy_demo(&st, "verb=al245:act&kind=action", &demo).await;
         assert_405_allow_matches_options(&st, "GET", "/act/al245:act").await;
         assert_405_allow_matches_options(&st, "DELETE", "/act/al245:act").await;
     }
@@ -31625,7 +31678,7 @@ async fn issue_206_one_readers_cases() {
         rd_deploy_with_policy(
             &st,
             &demo,
-            "verb=rdm:run",
+            "verb=rdm:run&kind=action",
             "rdm:run",
             &alice,
             serde_json::json!({
@@ -31679,7 +31732,7 @@ async fn issue_206_one_readers_cases() {
         rd_deploy_with_policy(
             &st,
             &demo,
-            "verb=rdm2:run",
+            "verb=rdm2:run&kind=action",
             "rdm2:run",
             &alice,
             serde_json::json!({"read": ["owner"], "execute": entries, "write": ["owner"]}),
@@ -31725,7 +31778,7 @@ async fn issue_206_one_readers_cases() {
         rd_deploy_with_policy(
             &st,
             &demo,
-            "verb=rdm3:run",
+            "verb=rdm3:run&kind=action",
             "rdm3:run",
             &alice,
             serde_json::json!({"read": ["owner"], "execute": ["readers:rdm3/ws"], "write": ["owner"]}),
@@ -31905,7 +31958,7 @@ fn assert_lasting(what: &str, status: StatusCode, (s, h, b): &(StatusCode, Heade
 async fn management_rollback_read_fault_cases() {
     async fn a_component_read_fault_is_retryable_and_lost_bytes_are_409() {
         let (fs, _exec, st, alice) = faulty_state(crate::policy::ObjectBinding::Implicit);
-        deploy_demo_as(&st, "verb=f:roll", &alice, &version(1)).await;
+        deploy_demo_as(&st, "verb=f:roll&kind=action", &alice, &version(1)).await;
         assert_eq!(put_code_as(&st, "/act/f:roll/code", &alice, &version(2)).await, StatusCode::NO_CONTENT);
         let v1 = crate::store::sha256_hex(&version(1));
         let body = serde_json::json!({ "sha256": v1 }).to_string();
@@ -31970,7 +32023,7 @@ async fn management_rollback_read_fault_cases() {
 async fn management_get_read_fault_cases() {
     async fn get_code_read_fault_is_503_not_404() {
         let (fs, _exec, st, alice) = faulty_state(crate::policy::ObjectBinding::Implicit);
-        deploy_demo_as(&st, "verb=f:fetch", &alice, &version(1)).await;
+        deploy_demo_as(&st, "verb=f:fetch&kind=action", &alice, &version(1)).await;
         let v1 = crate::store::sha256_hex(&version(1));
         let get = |m: &'static str| call(&st, m, "/act/f:fetch/code", &alice, &[], b"");
         assert_eq!(get("GET").await.0, StatusCode::OK, "healthy control");
@@ -32024,7 +32077,7 @@ async fn management_get_read_fault_cases() {
 
     async fn a_refused_reader_is_answered_before_any_blob_read() {
         let (fs, _exec, st, alice) = faulty_state(crate::policy::ObjectBinding::Implicit);
-        deploy_demo_as(&st, "verb=f:private", &alice, &version(1)).await;
+        deploy_demo_as(&st, "verb=f:private&kind=action", &alice, &version(1)).await;
         let (s, _, b) =
             call(&st, "PUT", "/act/f:private/policy", &alice, &[], br#"{"read":"owner","execute":"owner"}"#).await;
         assert_eq!(s, StatusCode::NO_CONTENT, "{b}");
@@ -32039,7 +32092,7 @@ async fn management_get_read_fault_cases() {
 
     async fn history_record_read_fault_is_503_not_404() {
         let (fs, _exec, st, alice) = faulty_state(crate::policy::ObjectBinding::Implicit);
-        deploy_demo_as(&st, "verb=f:hist", &alice, &version(1)).await;
+        deploy_demo_as(&st, "verb=f:hist&kind=action", &alice, &version(1)).await;
         let get = |m: &'static str| call(&st, m, "/act/f:hist/history", &alice, &[], b"");
         assert_eq!(get("GET").await.0, StatusCode::OK, "healthy control");
         fs.fail_deployment_read("f:hist");
@@ -32059,7 +32112,7 @@ async fn management_get_read_fault_cases() {
 
     async fn an_if_match_read_fault_is_503_not_412() {
         let (fs, exec, st, alice) = faulty_state(crate::policy::ObjectBinding::Implicit);
-        deploy_demo_as(&st, "verb=f:cas", &alice, &version(1)).await;
+        deploy_demo_as(&st, "verb=f:cas&kind=action", &alice, &version(1)).await;
         let v1 = crate::store::sha256_hex(&version(1));
         let tag = format!("\"{v1}\"");
         let im: [(&str, &str); 2] = [("if-match", tag.as_str()), ("content-type", "application/wasm")];
@@ -32093,7 +32146,7 @@ async fn management_get_read_fault_cases() {
         let pe = crate::process_exec::ProcessExecutor::new(inner, None).expect("process executor");
         let st = mk_state(Arc::new(pe), Some(TEST_SECRET.to_vec()), Default::default());
         let alice = mint(r#"{"sub":"alice","exp":9999999999}"#);
-        deploy_demo_as(&st, "verb=f:iso", &alice, &version(1)).await;
+        deploy_demo_as(&st, "verb=f:iso&kind=action", &alice, &version(1)).await;
         let get = |uri: &'static str| call(&st, "GET", uri, &alice, &[], b"");
         fs.fail_get_blob(&crate::store::sha256_hex(&version(1)));
         assert_retryable("code", &get("/act/f:iso/code").await);
@@ -32136,7 +32189,7 @@ async fn management_write_retry_after_cases() {
 
     async fn a_props_write_tells_a_read_fault_from_lost_code() {
         let (fs, _exec, st, alice) = faulty_state(crate::policy::ObjectBinding::Implicit);
-        deploy_demo_as(&st, "verb=f/o:props", &alice, &version(1)).await;
+        deploy_demo_as(&st, "verb=f/o:props&kind=action", &alice, &version(1)).await;
         let v1 = crate::store::sha256_hex(&version(1));
         let put = || call(&st, "PUT", "/act/f/o:props/props", &alice, &[], br#"{"dataProperties":[]}"#);
         let r = put().await;
@@ -32150,12 +32203,15 @@ async fn management_write_retry_after_cases() {
 
     async fn a_refused_store_write_says_retry() {
         let (fs, _exec, st, alice) = faulty_state(crate::policy::ObjectBinding::Implicit);
-        deploy_demo_as(&st, "verb=f:write", &alice, &version(1)).await;
+        deploy_demo_as(&st, "verb=f:write&kind=action", &alice, &version(1)).await;
         fs.fail_put_deployment();
         let put = call(&st, "PUT", "/act/f:write/policy", &alice, &[], br#"{"execute":"public"}"#).await;
         assert_retryable("policy write", &put);
         let wasm = [("content-type", "application/wasm")];
-        assert_retryable("upload", &call(&st, "POST", "/act/modules?verb=f:new", &alice, &wasm, &version(2)).await);
+        assert_retryable(
+            "upload",
+            &call(&st, "POST", "/act/modules?verb=f:new&kind=action", &alice, &wasm, &version(2)).await,
+        );
         assert_retryable("code replace", &call(&st, "PUT", "/act/f:write/code", &alice, &wasm, &version(2)).await);
     }
 
@@ -32163,12 +32219,13 @@ async fn management_write_retry_after_cases() {
         let (fs, _exec, st, alice) = faulty_state(crate::policy::ObjectBinding::Strict);
         let (s, _, b) = call(&st, "PUT", "/act/f/gate", &alice, &[("content-type", "application/json")], b"{}").await;
         assert!(s.is_success(), "{b}");
-        deploy_demo_as(&st, "verb=f/gate:v", &alice, &version(1)).await;
+        deploy_demo_as(&st, "verb=f/gate:v&kind=action", &alice, &version(1)).await;
         fs.fail_get_attrs("f/gate");
         let wasm = [("content-type", "application/wasm")];
-        for (what, method, uri) in
-            [("upload", "POST", "/act/modules?verb=f/gate:w"), ("code replace", "PUT", "/act/f/gate:v/code")]
-        {
+        for (what, method, uri) in [
+            ("upload", "POST", "/act/modules?verb=f/gate:w&kind=action"),
+            ("code replace", "PUT", "/act/f/gate:v/code"),
+        ] {
             let before = fs.injected();
             let r = call(&st, method, uri, &alice, &wasm, &version(2)).await;
             assert!(fs.injected() > before, "{what}: the object read never failed");
@@ -32177,9 +32234,9 @@ async fn management_write_retry_after_cases() {
     }
     async fn a_record_read_fault_on_a_write_says_retry() {
         let (fs, _exec, st, alice) = faulty_state(crate::policy::ObjectBinding::Implicit);
-        deploy_demo_as(&st, "verb=f/o:rec", &alice, &version(1)).await;
+        deploy_demo_as(&st, "verb=f/o:rec&kind=action", &alice, &version(1)).await;
         fs.fail_deployment_read("f/o:rec");
-        let upload = call(&st, "POST", "/act/modules?verb=f/o:rec", &alice, &[], &version(2)).await;
+        let upload = call(&st, "POST", "/act/modules?verb=f/o:rec&kind=action", &alice, &[], &version(2)).await;
         assert_retryable("upload", &upload);
         let ct = [("content-type", "application/wasm")];
         let replace = call(&st, "PUT", "/act/f/o:rec/code", &alice, &ct, &version(2)).await;
@@ -32196,7 +32253,7 @@ async fn management_write_retry_after_cases() {
         let mut st = Arc::try_unwrap(st).unwrap_or_else(|_| panic!("state already shared"));
         st.coordinator = Arc::new(crate::tests::dropped_write_tests::LockFailCoordinator(inner, mode.clone()));
         let st = Arc::new(st);
-        deploy_demo_as(&st, "verb=f/o:lock", &alice, &version(1)).await;
+        deploy_demo_as(&st, "verb=f/o:lock&kind=action", &alice, &version(1)).await;
         let put = || call(&st, "PUT", "/act/f/o:lock/props", &alice, &[], br#"{"dataProperties":[]}"#);
         assert!(put().await.0.is_success(), "healthy control");
         mode.store(1, std::sync::atomic::Ordering::SeqCst);
@@ -32214,7 +32271,7 @@ async fn management_write_retry_after_cases() {
         assert!(s.is_success(), "{b}");
         let ct = [("content-type", "application/wasm")];
         let (wasm_1, wasm_2) = (version(1), version(2));
-        let upload = |v| call(&st, "POST", "/act/modules?verb=f/up:v", &alice, &ct, v);
+        let upload = |v| call(&st, "POST", "/act/modules?verb=f/up:v&kind=action", &alice, &ct, v);
         assert_eq!(upload(&wasm_1).await.0, StatusCode::CREATED, "healthy control");
         mode.store(1, std::sync::atomic::Ordering::SeqCst);
         assert_retryable("upload lock", &upload(&wasm_2).await);
@@ -32232,7 +32289,7 @@ async fn management_write_retry_after_cases() {
 
     async fn a_props_write_over_code_that_cannot_be_indexed_says_no_retry() {
         let (fs, _exec, st, alice) = faulty_state(crate::policy::ObjectBinding::Implicit);
-        deploy_demo_as(&st, "verb=f/o:core", &alice, &version(1)).await;
+        deploy_demo_as(&st, "verb=f/o:core&kind=action", &alice, &version(1)).await;
         let put = || call(&st, "PUT", "/act/f/o:core/props", &alice, &[], br#"{"dataProperties":[]}"#);
         let r = put().await;
         assert!(r.0.is_success(), "healthy control: {}", r.2);
@@ -32256,7 +32313,7 @@ async fn management_write_retry_after_cases() {
         let st = mk_state(exec.clone(), Some(TEST_SECRET.to_vec()), Default::default());
         let alice = mint(r#"{"sub":"alice","exp":9999999999}"#);
         stub_runner(&exec);
-        deploy_demo_as(&st, "verb=f/o:dmg", &alice, &version(1)).await;
+        deploy_demo_as(&st, "verb=f/o:dmg&kind=action", &alice, &version(1)).await;
         assert_eq!(put_code_as(&st, "/act/f/o:dmg/code", &alice, &version(2)).await, StatusCode::NO_CONTENT);
         let back = serde_json::json!({ "sha256": crate::store::sha256_hex(&version(1)) }).to_string();
         let wasm: &[(&str, &str)] = &[("content-type", "application/wasm")];
@@ -32264,7 +32321,7 @@ async fn management_write_retry_after_cases() {
         let (v2, v3) = (version(2), version(3));
         type Write<'a> = (&'a str, &'a str, &'a str, &'a [(&'a str, &'a str)], &'a [u8]);
         let writes: [Write; 7] = [
-            ("upload", "POST", "/act/modules?verb=f:dmgnew", wasm, &v3),
+            ("upload", "POST", "/act/modules?verb=f:dmgnew&kind=action", wasm, &v3),
             ("source upload", "POST", "/act/modules?verb=f:dmgjs&kind=action&lang=text/javascript", js, b"// one"),
             ("code replace", "PUT", "/act/f/o:dmg/code", wasm, &v3),
             ("policy write", "PUT", "/act/f/o:dmg/policy", &[], br#"{"execute":"public"}"#),

@@ -58,7 +58,7 @@ async fn answer(status: u16, ct: &str, body: &str, deploy: bool) -> String {
     let args: Vec<String> = if deploy {
         let src = work.0.join("v.js");
         std::fs::write(&src, "function invoke() {}").unwrap();
-        ["deploy", "--verb", "e2e:v", src.to_str().unwrap()].map(String::from).to_vec()
+        ["deploy", "--verb", "e2e:v", "--kind", "action", src.to_str().unwrap()].map(String::from).to_vec()
     } else {
         ["get", "demo/thing"].map(String::from).to_vec()
     };

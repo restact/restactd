@@ -126,6 +126,9 @@ pub(crate) mod typed_values_tests;
 /// A request answered without reading its body leaves the connection honest (RFC 9112 9.6).
 #[cfg(test)]
 pub(crate) mod unread_body_keepalive_tests;
+/// An upload states its `kind`, and a refused `PUT` on a bare verb address says how to create a verb.
+#[cfg(test)]
+pub(crate) mod upload_kind_tests;
 #[cfg(test)]
 pub(crate) mod wasi_alloc_tests;
 #[cfg(test)]
