@@ -363,20 +363,29 @@ enum Leaves {
     /// The same, after the grant is withdrawn.
     AcceptsAfterRevoke,
     WrongFiringPrincipal,
+    /// A create at 1 s is answered `200` with an id.
+    CreateAnswered200,
+    /// The 1 s probe is accepted, and its delegated `DELETE` refused.
+    ProbeDeleteRefused,
 }
 
 #[derive(Default)]
 struct Registry {
     created: Vec<String>,
+    /// `(id, subject)`: an item is removable by its creator only.
+    owners: Vec<(String, &'static str)>,
+    /// Delegated `DELETE`s refused.
+    refused: u32,
     live: Vec<String>,
     /// bob is a reader now, and has been one.
     granted: (bool, bool),
 }
 
 impl Registry {
-    fn create(&mut self) -> Reply {
+    fn create(&mut self, who: &'static str) -> Reply {
         let id = format!("s{}", self.created.len() + 1);
         self.created.push(id.clone());
+        self.owners.push((id.clone(), who));
         self.live.push(id.clone());
         Reply::json(201, json!({"id": id}))
     }
@@ -413,7 +422,8 @@ fn leaving_server(fault: Leaves) -> (stub::Stub, Arc<Mutex<Registry>>) {
     let state = registry.clone();
     let mut features =
         vec!["source-languages", "data-plane", "object-data-access", "schedules", "registration-outcomes"];
-    if fault == Leaves::WrongFiringPrincipal {
+    let delegates = matches!(fault, Leaves::WrongFiringPrincipal | Leaves::ProbeDeleteRefused);
+    if delegates {
         features.extend(["delegated-tokens", "identity-actor", "identity-real"]);
     }
     let doc = discovery(&features, "");
@@ -421,13 +431,20 @@ fn leaving_server(fault: Leaves) -> (stub::Stub, Arc<Mutex<Registry>>) {
         if req.path() == "/.well-known/restact" {
             return Reply::json(200, doc.clone());
         }
-        if fault == Leaves::WrongFiringPrincipal {
+        if delegates {
             if let Some(reply) = delegation(req) {
                 return reply;
             }
         }
         let mut reg = state.lock().unwrap();
         let item = req.path().strip_prefix("/act/schedules/");
+        let auth = req.header("authorization").unwrap_or_default();
+        // A delegated token acts as its subject.
+        let who = match auth {
+            "Bearer alice-tok" | "Bearer dt-tok" => "alice",
+            "Bearer bob-tok" => "bob",
+            _ => "anonymous",
+        };
         match (req.method.as_str(), req.path()) {
             ("POST", "/act/modules") => Reply::json(201, json!({})),
             ("PUT", "/act/conf:rdr/policy") => Reply::empty(204),
@@ -438,7 +455,7 @@ fn leaving_server(fault: Leaves) -> (stub::Stub, Arc<Mutex<Registry>>) {
                     .is_some_and(|o| o.len() == 2 && body["target"].is_string() && body["intervalSeconds"].is_u64());
                 let target = body["target"].as_str().unwrap_or_default();
                 if fault == Leaves::BadBodyAccepted && body.get("bogus").is_some() {
-                    return reg.create();
+                    return reg.create(who);
                 }
                 if !well_formed || target == "no:such" || target.ends_with(":ro") {
                     return problem(400, "invalid-input");
@@ -457,7 +474,11 @@ fn leaving_server(fault: Leaves) -> (stub::Stub, Arc<Mutex<Registry>>) {
                 if refused {
                     return problem(403, "forbidden");
                 }
-                reg.create()
+                let mut made = reg.create(who);
+                if fault == Leaves::CreateAnswered200 && body["intervalSeconds"] == 1 {
+                    made.status = 200;
+                }
+                made
             }
             ("GET", _) if item.is_some() => match (fault, item) {
                 (Leaves::WrongItem, _) => problem(500, "internal"),
@@ -471,6 +492,13 @@ fn leaving_server(fault: Leaves) -> (stub::Stub, Arc<Mutex<Registry>>) {
                 _ => problem(405, "method-not-allowed").with_header("allow", "GET, HEAD, DELETE, OPTIONS"),
             },
             ("DELETE", _) if item.is_some() => {
+                if fault == Leaves::ProbeDeleteRefused && auth == "Bearer dt-tok" {
+                    reg.refused += 1;
+                    return problem(403, "forbidden");
+                }
+                if !reg.owners.iter().any(|(id, owner)| Some(id.as_str()) == item && *owner == who) {
+                    return problem(404, "not-found");
+                }
                 reg.live.retain(|id| Some(id.as_str()) != item);
                 Reply::empty(204)
             }
@@ -489,7 +517,7 @@ fn leaving_server(fault: Leaves) -> (stub::Stub, Arc<Mutex<Registry>>) {
 
 /// `id` fails on `fault`, saying `needle`, and every schedule the server made for it is gone.
 #[track_caller]
-fn assert_nothing_left(fault: Leaves, id: &str, needle: &str) {
+fn assert_nothing_left(fault: Leaves, id: &str, needle: &str) -> Arc<Mutex<Registry>> {
     let (srv, registry) = leaving_server(fault);
     let dir = tempfile::tempdir().unwrap();
     let demo = stub::dummy_fixture(dir.path(), "demo.wasm");
@@ -509,6 +537,8 @@ fn assert_nothing_left(fault: Leaves, id: &str, needle: &str) {
     let reg = registry.lock().unwrap();
     assert!(!reg.created.is_empty(), "{fault:?}: the server made no schedule: {}", r.dump());
     assert!(reg.live.is_empty(), "{fault:?}: left registered {:?} of {:?}", reg.live, reg.created);
+    drop(reg);
+    registry
 }
 
 #[test]
@@ -544,4 +574,15 @@ fn a_registration_accepted_after_the_revoke_leaves_no_schedule() {
 #[test]
 fn a_firing_with_the_wrong_principal_leaves_no_schedule() {
     assert_nothing_left(Leaves::WrongFiringPrincipal, "AUTHZ/DELEG-ACTOR", "under delegation");
+}
+
+#[test]
+fn a_shortest_create_answered_200_leaves_no_schedule() {
+    assert_nothing_left(Leaves::CreateAnswered200, "REG/OUTCOMES", "wanted 400");
+}
+
+#[test]
+fn a_probe_whose_delegated_delete_is_refused_leaves_no_schedule() {
+    let registry = assert_nothing_left(Leaves::ProbeDeleteRefused, "AUTHZ/DELEG-ACTOR", "wanted 204");
+    assert!(registry.lock().unwrap().refused >= 1, "the delegated DELETE was never refused");
 }

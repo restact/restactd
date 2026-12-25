@@ -33,12 +33,39 @@ enum Fault {
     EndlessForBob,
     /// `conf-list/1` is on no page.
     Omits,
+    /// One later page is answered `429` once, then served.
+    ThrottlesOnce,
+    /// The same with `503`.
+    UnavailableOnce,
+    /// Every listing request is answered `429`.
+    AlwaysThrottles,
+    /// Every page is the first, under a token never used before.
+    EndlessNewTokens,
+    /// Two pages that name each other; `conf-list/1` is on neither.
+    Cycle,
+    /// Three empty pages under new tokens before the first object.
+    EmptyPagesFirst,
+    /// bob's listing leaks, behind a `nextPageToken` that is a number.
+    LeaksBehindNumber,
+    /// The last page says `nextPageToken: null`.
+    NullToken,
+    /// bob's tokens spell the hidden paths.
+    PathInBobToken,
+    /// Tokens hold bytes a URL must encode, and are bound to their prefix.
+    OpaqueTokens,
 }
+
+const OPAQUE: &str = "t+&%#/=:";
+const HIDDEN_IN_TOKEN: &str = "~confvault/1~confpvault/1";
 
 struct State {
     objects: BTreeMap<String, Map<String, Value>>,
     /// Listing requests that carried a `pageToken`.
     followed: u32,
+    /// Listing requests answered with a throttle.
+    throttled: u32,
+    /// Listing requests whose `OPAQUE` token came back byte for byte.
+    opaque_followed: u32,
     /// `(subject, path)` of every entry served.
     served: Vec<(String, String)>,
 }
@@ -53,7 +80,7 @@ impl Default for State {
             ("confq/0", json!({"group": "g", "name": "zero"})),
         ];
         let objects = seeds.into_iter().map(|(p, v)| (p.to_string(), v.as_object().cloned().unwrap_or_default()));
-        State { objects: objects.collect(), followed: 0, served: Vec::new() }
+        State { objects: objects.collect(), followed: 0, throttled: 0, opaque_followed: 0, served: Vec::new() }
     }
 }
 
@@ -77,6 +104,16 @@ impl State {
         if self.followed > RUNAWAY {
             return problem(500, "internal");
         }
+        let throttle = match fault {
+            Fault::AlwaysThrottles => Some((429, "0")),
+            Fault::ThrottlesOnce if self.followed == 1 && self.throttled == 0 => Some((429, "1")),
+            Fault::UnavailableOnce if self.followed == 1 && self.throttled == 0 => Some((503, "1")),
+            _ => None,
+        };
+        if let Some((status, after)) = throttle {
+            self.throttled += 1;
+            return problem(status, "quota").with_header("retry-after", after);
+        }
         let mask = match (req.query("readMask"), req.query("read_mask")) {
             (Some(a), Some(b)) if a != b => return problem(400, "invalid-input"),
             (a, b) => a.or(b),
@@ -87,12 +124,18 @@ impl State {
             other => other.flatten(),
         };
         let prefix = req.query("prefix").unwrap_or_default();
+        let prefix = prefix.strip_prefix('/').unwrap_or(&prefix);
+        let bad_segment = |s: &str| s.is_empty() || s.starts_with('@');
+        if !prefix.is_empty() && (!prefix.ends_with('/') || prefix.split_terminator('/').any(bad_segment)) {
+            return problem(400, "invalid-input");
+        }
+        let leaks_to_all = matches!(fault, Fault::Leaks | Fault::LeaksBehindNumber);
         let entries: Vec<Value> = self
             .objects
             .iter()
-            .filter(|(path, _)| path.starts_with(&prefix))
-            .filter(|(path, _)| who == "alice" || fault == Fault::Leaks || !PRIVATE.contains(&path.as_str()))
-            .filter(|(path, _)| fault != Fault::Omits || *path != "conf-list/1")
+            .filter(|(path, _)| path.starts_with(prefix))
+            .filter(|(path, _)| who == "alice" || leaks_to_all || !PRIVATE.contains(&path.as_str()))
+            .filter(|(path, _)| !matches!(fault, Fault::Omits | Fault::Cycle) || *path != "conf-list/1")
             .filter(|(path, doc)| {
                 let leaks = fault == Fault::FilterLeaks && ["confq/3", "conftypedf/x"].contains(&path.as_str());
                 leaks || filter.is_none_or(|(k, want)| doc.get(k).is_some_and(|v| text(v) == want))
@@ -108,22 +151,52 @@ impl State {
             })
             .collect();
         let endless = fault == Fault::Endless || (fault == Fault::EndlessForBob && who == "bob");
-        let (page, next) = if fault == Fault::Unpaged {
-            (entries, None)
-        } else if endless {
-            (entries.into_iter().take(1).collect(), Some("again".to_string()))
-        } else {
-            let at: usize =
-                token.as_deref().and_then(|t| t.strip_prefix('p')).and_then(|n| n.parse().ok()).unwrap_or(0);
-            let next = (at + 1 < entries.len()).then(|| format!("p{}", at + 1));
-            (entries.into_iter().skip(at).take(1).collect::<Vec<_>>(), next)
+        let one = |at: usize| entries.iter().skip(at).take(1).cloned().collect::<Vec<_>>();
+        let number = |t: &str| -> Option<usize> { t.strip_prefix('p').unwrap_or(t).split('~').next()?.parse().ok() };
+        let at: usize = match &token {
+            Some(t) if fault == Fault::OpaqueTokens => {
+                let bound = t.strip_prefix(OPAQUE).and_then(|r| r.split_once(':')).filter(|(_, p)| *p == prefix);
+                let Some(at) = bound.and_then(|(n, _)| n.parse().ok()) else { return problem(400, "invalid-input") };
+                self.opaque_followed += 1;
+                at
+            }
+            t => t.as_deref().and_then(number).unwrap_or(0),
+        };
+        let more = at + 1 < entries.len();
+        let (page, next): (Vec<Value>, Option<Value>) = match fault {
+            Fault::Unpaged => (entries, None),
+            _ if endless => (one(0), Some(json!("again"))),
+            Fault::EndlessNewTokens => (one(0), Some(json!(format!("again-{}", self.followed)))),
+            Fault::Cycle => {
+                let at = usize::from(token.as_deref() == Some("c1"));
+                let next = ["c1", "c0"][at];
+                (one(at.min(entries.len().saturating_sub(1))), Some(json!(next)))
+            }
+            Fault::EmptyPagesFirst if matches!(token.as_deref(), None | Some("e1" | "e2")) => {
+                let next = match token.as_deref() {
+                    None => "e1",
+                    Some("e1") => "e2",
+                    _ => "p0",
+                };
+                (Vec::new(), Some(json!(next)))
+            }
+            Fault::LeaksBehindNumber if who == "bob" => (one(at), more.then(|| json!(at + 1))),
+            Fault::PathInBobToken if who == "bob" && token.is_none() => {
+                (Vec::new(), Some(json!(format!("p0{HIDDEN_IN_TOKEN}"))))
+            }
+            Fault::PathInBobToken if who == "bob" => {
+                (one(at), more.then(|| json!(format!("p{}{HIDDEN_IN_TOKEN}", at + 1))))
+            }
+            Fault::OpaqueTokens => (one(at), more.then(|| json!(format!("{OPAQUE}{}:{prefix}", at + 1)))),
+            Fault::NullToken => (one(at), Some(if more { json!(format!("p{}", at + 1)) } else { Value::Null })),
+            _ => (one(at), more.then(|| json!(format!("p{}", at + 1)))),
         };
         for e in &page {
             self.served.push((who.to_string(), text(&e["path"])));
         }
         let mut body = json!({ "objects": page });
         if let Some(n) = next {
-            body["nextPageToken"] = json!(n);
+            body["nextPageToken"] = n;
         }
         Reply::json(200, body)
     }
@@ -270,4 +343,84 @@ fn an_object_on_no_page_fails() {
     assert_eq!(rep.tag(LIST), "FAIL", "{}", rep.dump());
     assert!(rep.detail(LIST).contains("conf-list/1"), "{}", rep.dump());
     assert!(state.lock().unwrap().followed >= 1, "the listing was not read to its end");
+}
+
+#[test]
+fn a_throttled_later_page_is_asked_for_again() {
+    for fault in [Fault::ThrottlesOnce, Fault::UnavailableOnce] {
+        let (srv, state) = server(fault);
+        let rep = run(&srv, LIST);
+        assert_eq!(rep.tag(LIST), "PASS", "{fault:?}: {}", rep.dump());
+        assert_eq!(state.lock().unwrap().throttled, 1, "{fault:?}: no page was throttled");
+    }
+}
+
+#[test]
+fn a_listing_that_stays_throttled_skips() {
+    for id in [LIST, ACL] {
+        let (srv, state) = server(Fault::AlwaysThrottles);
+        let rep = run(&srv, id);
+        assert_eq!(rep.tag(id), "SKIP", "{id}: {}", rep.dump());
+        assert!(rep.detail(id).to_lowercase().contains("throttl"), "{id}: {}", rep.dump());
+        let throttled = state.lock().unwrap().throttled;
+        assert!((2..=11).contains(&throttled), "{id}: asked {throttled} times");
+    }
+}
+
+#[test]
+fn a_listing_that_brings_nothing_new_fails_after_a_few_pages() {
+    for fault in [Fault::EndlessNewTokens, Fault::Cycle] {
+        for id in [LIST, ACL, PREFIX_ACL] {
+            let (srv, state) = server(fault);
+            let rep = run(&srv, id);
+            assert_eq!(rep.tag(id), "FAIL", "{fault:?}: {id}: {}", rep.dump());
+            assert!(rep.detail(id).to_lowercase().contains("page"), "{fault:?}: {id}: {}", rep.dump());
+            let followed = state.lock().unwrap().followed;
+            assert!((2..20).contains(&followed), "{fault:?}: {id}: followed {followed} tokens");
+        }
+    }
+}
+
+#[test]
+fn empty_pages_before_the_objects_pass() {
+    let state = assert_all_pass(Fault::EmptyPagesFirst);
+    assert!(was_served(&state, "alice", "conf-list/1"), "the object behind the empty pages was never read");
+}
+
+#[test]
+fn a_null_next_page_token_ends_the_listing() {
+    assert_all_pass(Fault::NullToken);
+}
+
+#[test]
+fn a_next_page_token_that_is_not_a_string_fails() {
+    for id in [ACL, PREFIX_ACL] {
+        let (srv, _) = server(Fault::LeaksBehindNumber);
+        let rep = run(&srv, id);
+        assert_eq!(rep.tag(id), "FAIL", "{id}: {}", rep.dump());
+        assert!(rep.detail(id).contains("nextPageToken"), "{id}: {}", rep.dump());
+    }
+}
+
+#[test]
+fn a_hidden_path_spelled_in_a_page_token_fails() {
+    for (id, path) in [(ACL, "confvault/1"), (PREFIX_ACL, "confpvault/1")] {
+        let (srv, state) = server(Fault::PathInBobToken);
+        let rep = run(&srv, id);
+        assert_eq!(rep.tag(id), "FAIL", "{id}: {}", rep.dump());
+        let detail = rep.detail(id);
+        assert!(detail.contains("bob") && detail.contains(path), "{id}: {}", rep.dump());
+        assert!(!detail.contains(HIDDEN_IN_TOKEN), "{id}: the token is printed: {}", rep.dump());
+        assert!(!was_served(&state, "bob", path), "{id}: the path must be in the token only");
+    }
+}
+
+#[test]
+fn tokens_that_need_url_encoding_pass() {
+    for id in ["OPT/OBJLIST-TOKEN-01", "OPT/OBJLIST-PREFIX-01"] {
+        let (srv, state) = server(Fault::OpaqueTokens);
+        let rep = run(&srv, id);
+        assert_eq!(rep.tag(id), "PASS", "{id}: {}", rep.dump());
+        assert!(state.lock().unwrap().opaque_followed >= 1, "{id}: no opaque token came back");
+    }
 }

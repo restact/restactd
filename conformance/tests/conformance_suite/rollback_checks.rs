@@ -20,6 +20,27 @@ enum Setup {
     NoHistory,
     /// History is served; the verb has no `rollback` property.
     NoRollback,
+    /// `verb-history` is advertised and `rollback` served, but no history.
+    HistoryNotServed,
+    /// `NoHistory` under `strict` object binding.
+    StrictNoHistory,
+    /// `NoRollback` under `strict` object binding.
+    StrictNoRollback,
+}
+
+impl Setup {
+    fn strict(self) -> bool {
+        matches!(self, Setup::StrictNoHistory | Setup::StrictNoRollback)
+    }
+
+    fn lacks(self, prop: &str) -> bool {
+        match self {
+            Setup::Full => false,
+            Setup::NoHistory | Setup::StrictNoHistory => matches!(prop, "history" | "rollback"),
+            Setup::NoRollback | Setup::StrictNoRollback => prop == "rollback",
+            Setup::HistoryNotServed => prop == "history",
+        }
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -150,9 +171,7 @@ impl State {
 
     fn property(&mut self, req: &Req, who: &str, route: &str, prop: &str, on: (Setup, Fault)) -> Reply {
         let (setup, fault) = on;
-        let absent =
-            matches!((setup, prop), (Setup::NoHistory, "history" | "rollback") | (Setup::NoRollback, "rollback"));
-        if absent || !self.verbs.contains_key(route) {
+        if setup.lacks(prop) || !self.verbs.contains_key(route) {
             return problem(404, "not-found");
         }
         if req.method == "OPTIONS" {
@@ -210,7 +229,7 @@ impl State {
     fn discovery(&self, setup: Setup) -> Reply {
         let mut features =
             vec!["code-management", "lifecycle-hooks", "verb-conditional-requests", "verb-schemas", "verb-history"];
-        if setup == Setup::NoHistory {
+        if matches!(setup, Setup::NoHistory | Setup::StrictNoHistory) {
             features.retain(|f| *f != "verb-history");
         }
         let verbs: Vec<Value> = self
@@ -229,11 +248,13 @@ impl State {
                 json!({"route": route, "verb": verb})
             })
             .collect();
-        Reply::json(
-            200,
-            json!({"service": {"version": "0.1", "consistency": "conditional", "defaultCapabilities": {},
-                "features": features}, "verbs": verbs}),
-        )
+        let mut service = json!({"version": "0.1", "consistency": "conditional", "defaultCapabilities": {}});
+        if setup.strict() {
+            features.push("object-binding");
+            service["objectBinding"] = json!("strict");
+        }
+        service["features"] = json!(features);
+        Reply::json(200, json!({"service": service, "verbs": verbs}))
     }
 
     fn answer(&mut self, req: &Req, who: &str, setup: Setup, fault: Fault) -> Reply {
@@ -245,6 +266,10 @@ impl State {
         };
         if (req.method.as_str(), path.as_str()) == ("POST", "modules") {
             return self.deploy(req, who, fault);
+        }
+        // The object a deploy is anchored to under `strict` binding.
+        if req.method == "PUT" && !path.contains(':') {
+            return Reply::empty(201);
         }
         for prop in ["policy", "code", "history", "rollback", "meta"] {
             if let Some(route) = path.strip_suffix(&format!("/{prop}")).filter(|r| r.contains(':')) {
@@ -326,15 +351,19 @@ fn entity_tags_that_are_not_hashes_pass() {
 }
 
 #[test]
-fn without_verb_history_the_delete_is_still_judged() {
+fn without_verb_history_only_the_rollback_is_left_out() {
     let (srv, state) = server(Setup::NoHistory, Fault::None);
     let rep = run(&srv, &[COND, HOOK].join(","));
     assert_eq!(rep.tag(COND), "PASS", "{}", rep.dump());
     assert!(rep.detail(COND).contains("verb-history"), "the note must name the token: {}", rep.dump());
-    assert_eq!(rep.tag(HOOK), "SKIP", "{}", rep.dump());
-    assert!(rep.detail(HOOK).contains("verb-history"), "{}", rep.dump());
+    assert_eq!(rep.tag(HOOK), "PASS", "{}", rep.dump());
+    assert!(rep.detail(HOOK).contains("verb-history"), "the note must name what is missing: {}", rep.dump());
     assert_logged(&state, "alice DELETE /act/conf:cvc/code -> 412");
     assert_logged(&state, "alice DELETE /act/conf:cvc/code -> 204");
+    assert_logged(&state, &format!("bob PUT {HOOK_PATH}/code -> 403"));
+    assert_logged(&state, "bob POST /act/modules -> 403");
+    assert_logged(&state, &format!("alice PUT {HOOK_PATH}/code -> 204"));
+    assert_logged(&state, "bob PUT /act/conf:hkctl/code -> 204");
 }
 
 #[test]
@@ -346,6 +375,7 @@ fn without_a_rollback_property_only_the_rollback_is_left_out() {
         assert!(rep.detail(id).contains("rollback"), "{id}: the note must name rollback: {}", rep.dump());
     }
     assert_eq!(rep.tag(SCHEMAS), "PASS", "{}", rep.dump());
+    assert!(rep.detail(SCHEMAS).contains("rollback"), "the note must name rollback: {}", rep.dump());
     assert_logged(&state, "alice DELETE /act/conf:cvc/code -> 412");
     assert_logged(&state, "alice DELETE /act/conf:cvc/code -> 204");
     assert_logged(&state, &format!("bob PUT {HOOK_PATH}/code -> 403"));
@@ -387,6 +417,38 @@ fn a_non_owner_who_replaces_a_hooks_code_fails() {
 fn a_non_owner_who_replaces_a_hooks_code_fails_without_rollback() {
     let hit = format!("bob PUT {HOOK_PATH}/code -> 204");
     assert_caught(Setup::NoRollback, Fault::NonOwnerReplacesHook, HOOK, "wanted 403", &hit);
+}
+
+#[test]
+fn a_non_owner_who_replaces_a_hooks_code_fails_without_verb_history() {
+    let hit = format!("bob PUT {HOOK_PATH}/code -> 204");
+    assert_caught(Setup::NoHistory, Fault::NonOwnerReplacesHook, HOOK, "wanted 403", &hit);
+}
+
+#[test]
+fn advertised_history_that_is_not_served_fails() {
+    let (srv, state) = server(Setup::HistoryNotServed, Fault::None);
+    let rep = run(&srv, &[COND, HOOK, SCHEMAS].join(","));
+    for id in [COND, HOOK, SCHEMAS] {
+        assert_eq!(rep.tag(id), "FAIL", "{id}: {}", rep.dump());
+        assert!(rep.detail(id).contains("history"), "{id}: the note must name history: {}", rep.dump());
+    }
+    let log = state.lock().unwrap().log.clone();
+    for route in ["/act/conf:cvc", HOOK_PATH, "/act/confschema:v"] {
+        let refused = format!("{route}/history -> 404");
+        assert!(log.iter().any(|l| l.ends_with(&refused)), "never happened: {refused}\n{}", log.join("\n"));
+    }
+}
+
+/// Under `strict` binding only the rollback tells the hook rule from the object gate.
+#[test]
+fn a_strict_server_without_rollback_skips_the_hook_check() {
+    for (setup, named) in [(Setup::StrictNoHistory, "verb-history"), (Setup::StrictNoRollback, "rollback")] {
+        let (srv, _) = server(setup, Fault::None);
+        let rep = run(&srv, HOOK);
+        assert_eq!(rep.tag(HOOK), "SKIP", "{setup:?}: {}", rep.dump());
+        assert!(rep.detail(HOOK).contains(named), "{setup:?}: {}", rep.dump());
+    }
 }
 
 #[test]
