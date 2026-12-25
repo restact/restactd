@@ -422,6 +422,7 @@ impl FaultStore {
         self.fail_routes.store(false, Ordering::SeqCst);
         self.fail_deployments.store(false, Ordering::SeqCst);
         self.fail_wipe.store(false, Ordering::SeqCst);
+        self.fail_page_keys.store(false, Ordering::SeqCst);
         self.fail_deployment_reads.lock().unwrap().clear();
         self.fail_put_attrs.lock().unwrap().clear();
         self.fail_blob.lock().unwrap().clear();

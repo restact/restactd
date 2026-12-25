@@ -73,7 +73,7 @@ The delegated-schedule checks (`AUTHZ/DELEG-REGISTRATION`, `AUTHZ/DELEG-ELEVATED
   principal must be allowed to deploy.
 - **Repeat runs.** A server can be tested again without a reset. A run leaves objects and verbs behind (a
   check that needs a new one puts an id for the run in its name) and deletes, as far as the server allows,
-  the subscriptions its subscription checks create and the grants of `AUTHZ/DELEG-GRANT-NOT-YOURS` and
+  the schedules and subscriptions its registration checks create and the grants of `AUTHZ/DELEG-GRANT-NOT-YOURS` and
   `-PREFIXES-REFUSED`. A deploy that replaces a verb may answer `200` or `201`; one to a new route answers
   `201`.
 - **Strict binding.** Against a server reporting `objectBinding` `strict`, the runner

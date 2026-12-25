@@ -1013,7 +1013,7 @@ mod tests {
     // ── Cross-process write coordination ────────────────────────────────────
     //
     // `RESTACT_ISOLATION=process` runs every invocation in a separate OS process
-    // (`process_exec.rs` spawns `current_exe()` with `RESTACT_WORKER=1`), while ALL
+    // (`process_exec.rs` re-executes this binary with `RESTACT_WORKER=1`), while ALL
     // object-write atomicity goes through this module. `InProcessCoordinator`'s
     // stripes are process-local by construction, so under isolation the mutual
     // exclusion the host advertises (`atomic-conditional`, `object-cas`) does not
