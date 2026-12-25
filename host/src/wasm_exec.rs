@@ -7790,7 +7790,12 @@ fn try_load_frame_snapshot(
     // the stripe mutexes are non-reentrant and two keys can share one, and a different order
     // could deadlock against a concurrent writer holding the other stripe.
     let key_refs: Vec<&str> = keys.iter().map(String::as_str).collect();
-    let locks = ctx.coordinator.lock_set_for(&key_refs);
+    // None where they would keep no writer out: each record is one atomic read.
+    let locks = if ctx.coordinator.snapshot_locks_exclude_writers() {
+        ctx.coordinator.lock_set_for(&key_refs)
+    } else {
+        Vec::new()
+    };
     let guards: Vec<_> = locks.iter().map(|l| l.lock_safe()).collect();
     let instance_attrs = ctx.store.get_attrs(&instance_key).map_err(|e| store_fault(&instance_key, "read", &e))?;
     // C1: the stored attrs only; inherited values are kept apart in `inherited`.

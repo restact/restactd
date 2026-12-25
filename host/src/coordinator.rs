@@ -120,6 +120,14 @@ pub trait Coordinator: Send + Sync {
         false
     }
 
+    /// Whether a held [`lock_for`](Self::lock_for) mutex keeps out a [`with_locks`](Self::with_locks) body on the
+    /// same key. Where it does, a verb's snapshot holds its locks until it has read the ancestors, so it does not miss
+    /// at both a value a writer moves from an ancestor to the object. Where it does not, the locks would only make
+    /// other snapshots on the stripe wait, so the snapshot takes none. The default is the answer that is always safe.
+    fn snapshot_locks_exclude_writers(&self) -> bool {
+        true
+    }
+
     /// Hold exclusive write locks on `keys` (sorted internally) for the duration of
     /// `body`, which performs the reload→validate→persist. If `body` returns `Err`
     /// the locks are still released; whatever it persisted before erroring is the
@@ -604,6 +612,11 @@ impl Coordinator for FileLockCoordinator {
         self.inner.lock_for(key)
     }
 
+    fn snapshot_locks_exclude_writers(&self) -> bool {
+        // `with_locks` takes the stripe's file lock, never its mutex.
+        false
+    }
+
     fn stripe_of(&self, key: &str) -> usize {
         self.inner.stripe_of(key)
     }
@@ -695,7 +708,7 @@ pub(crate) fn wants_cross_process_locks(isolation: Option<&str>, worker: Option<
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::store::MemStore;
     use std::path::{Path, PathBuf};
@@ -713,6 +726,38 @@ mod tests {
             }
         }
         assert!(distinct.len() <= LOCK_STRIPES, "{} distinct locks for 10k keys", distinct.len());
+    }
+
+    /// Whether a writer enters `with_locks` on a key whose snapshot lock is held.
+    pub(crate) fn a_writer_enters_past_a_snapshot_lock(c: &dyn Coordinator, key: &str) -> bool {
+        let lock = c.lock_for(key);
+        let guard = lock.lock_safe();
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::scope(|s| {
+            let writer = s.spawn(move || {
+                c.with_locks(&[key], &mut || {
+                    let _ = tx.send(());
+                    Ok(())
+                })
+            });
+            let wait = if c.snapshot_locks_exclude_writers() { 300 } else { 10_000 };
+            let entered = rx.recv_timeout(Duration::from_millis(wait)).is_ok();
+            drop(guard);
+            writer.join().expect("writer").expect("with_locks");
+            entered
+        })
+    }
+
+    #[test]
+    fn a_coordinator_says_whether_its_snapshot_locks_exclude_writers() {
+        let dir = tempfile::tempdir().unwrap();
+        let flock = FileLockCoordinator::open_server(dir.path(), Arc::new(MemStore::new())).unwrap();
+        let in_process = InProcessCoordinator::new(Arc::new(MemStore::new())).unwrap();
+        let all: [(&str, &dyn Coordinator, bool); 2] = [("in-process", &in_process, true), ("flock", &flock, false)];
+        for (name, c, excludes) in all {
+            assert_eq!(c.snapshot_locks_exclude_writers(), excludes, "{name}");
+            assert_eq!(a_writer_enters_past_a_snapshot_lock(c, "snap/writer"), !excludes, "{name}");
+        }
     }
 
     // ---- #956: the stripe hash is keyed by a per-data-dir secret seed ----

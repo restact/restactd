@@ -174,7 +174,7 @@ fixed striped array (`coordinator.rs`) whose key-to-stripe hash is keyed (`store
 `RESTACT_ISOLATION=process`, else a random per-process seed); Postgres keeps a striped array of its own for its
 per-node snapshot-read locks (`pg/coordinator.rs`; its cross-node write locks are advisory
 locks; `Coordinator::spans_nodes` is true only there, and those advisory locks also serialize
-verb-management writes, `management::verb_section`, restact#204). Snapshot reads take their stripes once each, in ascending order, through `lock_set_for`.
+verb-management writes, `management::verb_section`, restact#204). A verb's snapshot takes its stripes once each, in ascending order, through `lock_set_for`, and holds them until it has read the ancestors for inherited values. It takes none where they exclude no writer (`Coordinator::snapshot_locks_exclude_writers`, true in-process, false on PostgreSQL and under the file locks).
 
 With policy inheritance on, a write that makes an object newly governed by a marked anchor also holds that anchor
 through `Coordinator::with_locks_shared`, in the same sorted acquisition as the object's key, taken on a second pass

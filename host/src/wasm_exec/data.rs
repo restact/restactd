@@ -10039,7 +10039,41 @@ mod tests {
             assert!(err.is_err(), "control: the ancestor fault fails the snapshot");
             probe("after-fault");
         }
+        /// The snapshot's locks cover its own reads and its ancestor reads, and are taken only where they keep a writer out.
+        fn snapshot_holds_its_locks_through_the_ancestor_walk_only_where_they_exclude_writers() {
+            use crate::coordinator::{Coordinator, FileLockCoordinator, InProcessCoordinator};
+            use std::sync::atomic::{AtomicUsize, Ordering};
+            let dir = tempfile::tempdir().expect("tempdir");
+            let backing: Arc<dyn VerbStore> = Arc::new(MemStore::new());
+            let coords: [(&str, Arc<dyn Coordinator>, bool); 2] = [
+                ("in-process", Arc::new(InProcessCoordinator::new(backing.clone()).expect("coordinator")), true),
+                ("flock", Arc::new(FileLockCoordinator::open_server(dir.path(), backing).expect("coordinator")), false),
+            ];
+            for (name, coord, held) in coords {
+                let fs = crate::tests::fault_store_tests::FaultStore::new(Arc::new(MemStore::new()));
+                let store: Arc<dyn VerbStore> = fs.clone();
+                let quotas = Arc::new(crate::quota::Quotas::from_env());
+                let exec =
+                    WasmtimeExecutor::with_backends(store, coord.clone(), quotas, StoreRole::Worker).expect("executor");
+                declare_inherit_props(&exec, "t/", 1);
+                let path = deep_path("t/", 1, "leaf");
+                seed_chain(&exec, &path);
+                // 1: free, 2: held.
+                let state = |seen: &Arc<AtomicUsize>| {
+                    let (seen, lock) = (seen.clone(), coord.lock_for(&path));
+                    Box::new(move || seen.store(1 + usize::from(lock.try_lock().is_err()), Ordering::SeqCst))
+                };
+                let (own, ancestor) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
+                fs.after_next_get_attrs(&path, state(&own));
+                super::try_load_object_snapshot(&exec.ctx, &path, &path, &snapshot_dv(1), &alice()).expect("snapshot");
+                fs.after_next_get_attrs("t", state(&ancestor));
+                super::try_load_object_snapshot(&exec.ctx, &path, &path, &snapshot_dv(1), &alice()).expect("snapshot");
+                assert_eq!(own.load(Ordering::SeqCst), 1 + usize::from(held), "{name}: the object's own read");
+                assert_eq!(ancestor.load(Ordering::SeqCst), 1 + usize::from(held), "{name}: the ancestor read");
+            }
+        }
         crate::tests::test_support::run_cases!(
+            snapshot_holds_its_locks_through_the_ancestor_walk_only_where_they_exclude_writers,
             snapshot_reads_each_ancestor_once_however_many_inherit_properties_are_unset,
             snapshot_sees_an_ancestor_narrowed_or_emptied_since_the_previous_snapshot,
             snapshot_leaves_no_ancestor_memo_open_on_return_or_fault,
