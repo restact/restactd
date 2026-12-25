@@ -916,7 +916,8 @@ async fn deleg_registrations_list_allowed_create_and_delete_are_changes() {
 /// (pinned: the sub-token refusal does not extend). Kills: a blanket
 /// `deny_unscoped`-style refusal copied onto the listing site.
 async fn deleg_the_object_listing_is_a_read() {
-    for b in backends() {
+    // The first page of the whole store must hold this test's own object.
+    for b in crate::tests::grants_tests::backends_own_db().await {
         let n = b.name;
         let st = st_of(&b.store);
         let (alice, bob) = (uniq("alice"), uniq("bob"));
@@ -1078,7 +1079,8 @@ fn structured(r: &Resp) -> &Value {
 /// D5, D6): `get_object`, `list_objects` and a function through `call_function` are admitted
 /// and answer what the HTTP read answers. Kills: a facet that still refuses the surface.
 async fn mcp_facet_read_only_token_reads_as_http_does() {
-    for b in backends() {
+    // Two listings of the whole store are compared, so no other test may write between them.
+    for b in crate::tests::grants_tests::backends_own_db().await {
         let n = b.name;
         let st = build(b.store.clone(), Cfg { mcp: true, ..Cfg::default() });
         let (alice, bob) = (uniq("alice"), uniq("bob"));

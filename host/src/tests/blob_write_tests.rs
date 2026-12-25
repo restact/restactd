@@ -41,7 +41,7 @@ use crate::store::{
 };
 use crate::telemetry::test_capture::CaptureLayer;
 use crate::tests::fault_store_tests::FaultStore;
-use crate::tests::grants_tests::{backends, token, uniq, SECRET};
+use crate::tests::grants_tests::{backends, backends_own_db, token, uniq, SECRET};
 use crate::wasm_exec::{InvokeError, VerbKind, WasmtimeExecutor};
 
 const PROBE_REL: &str = "../examples/obj-probe/target/wasm32-wasip1/release/obj_probe.wasm";
@@ -1856,7 +1856,8 @@ async fn gc_e6_a_read_that_keeps_losing_the_race_answers_503() {
 async fn gc_a_commit_refused_for_a_reclaimed_blob_answers_503() {
     let Some(wasm) = have_probe() else { return };
     for atomic in [false, true] {
-        for b in backends() {
+        // The reclaim drops every pin of this process, so on a shared database it would hit other tests' writes.
+        for b in backends_own_db().await {
             let n = format!("{} atomic={atomic}", b.name);
             let fx = Fx::new(&wasm, b.store.clone(), Opts { atomic, ..Opts::default() }).await;
             let t = uniq("g503");

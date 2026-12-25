@@ -466,7 +466,8 @@ pub(crate) enum ReconcileOutcome {
 
 /// D5's tier-2 arithmetic, integer-only: `⌈(in×inputPerMTok + out×outputPerMTok +
 /// cacheRead×cacheReadPerMTok) / 1_000_000⌉`. `*PerMTok` are usd-micros per
-/// million tokens (the connector's `pricing`).
+/// million tokens (the connector's `pricing`), any `u128` its owner wrote, so
+/// the arithmetic saturates.
 pub(crate) fn tier2_usd_micros(
     input_tokens: u64,
     output_tokens: u64,
@@ -475,10 +476,11 @@ pub(crate) fn tier2_usd_micros(
     output_per_mtok: u128,
     cache_read_per_mtok: u128,
 ) -> u128 {
-    let sum = u128::from(input_tokens) * input_per_mtok
-        + u128::from(output_tokens) * output_per_mtok
-        + u128::from(cache_read_tokens) * cache_read_per_mtok;
-    sum.div_ceil(1_000_000)
+    let cost = |tokens: u64, per_mtok: u128| u128::from(tokens).saturating_mul(per_mtok);
+    cost(input_tokens, input_per_mtok)
+        .saturating_add(cost(output_tokens, output_per_mtok))
+        .saturating_add(cost(cache_read_tokens, cache_read_per_mtok))
+        .div_ceil(1_000_000)
 }
 
 fn deadline(wall_budget: Duration) -> Instant {
@@ -1725,6 +1727,13 @@ mod tests {
             // Ceiling division: any remainder rounds UP.
             assert_eq!(tier2_usd_micros(1, 0, 0, 1, 0, 0), 1);
             assert_eq!(tier2_usd_micros(0, 0, 0, 0, 0, 0), 0);
+            // A price is any u128 the record's owner wrote: a wrapped product or sum would bill next to nothing.
+            let most = u128::MAX.div_ceil(1_000_000);
+            assert_eq!(tier2_usd_micros(2, 0, 0, 1 << 127, 0, 0), most);
+            assert_eq!(tier2_usd_micros(0, 2, 0, 0, 1 << 127, 0), most);
+            assert_eq!(tier2_usd_micros(0, 0, 2, 0, 0, 1 << 127), most);
+            assert_eq!(tier2_usd_micros(1, 1, 0, 1 << 127, 1 << 127, 0), most);
+            assert_eq!(tier2_usd_micros(0, 1, 1, 0, 1 << 127, 1 << 127), most);
         }
         fn reserve_then_reconcile_tier2_bills_real_usage_and_marks_warm() {
             let e = exec();
