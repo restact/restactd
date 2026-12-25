@@ -255,6 +255,11 @@ const REGISTERED_CODES: &[&str] = &[
     "signature-invalid",
 ];
 
+/// The registered code spelled exactly `code`.
+pub(crate) fn registered_code(code: &str) -> Option<&'static str> {
+    REGISTERED_CODES.iter().find(|c| **c == code).copied()
+}
+
 /// Host-side failure codes that are not registered: a registration records them as `internal`.
 const HOST_SIDE_CODES: &[&str] = &["route-error"];
 
@@ -269,7 +274,7 @@ pub(crate) fn registration_error_code(e: InvokeError) -> &'static str {
         return "trap";
     }
     let (_, code, _detail) = invoke_error_parts(e);
-    if let Some(c) = REGISTERED_CODES.iter().find(|c| **c == code) {
+    if let Some(c) = registered_code(&code) {
         c
     } else if HOST_SIDE_CODES.contains(&code.as_str()) {
         "internal"

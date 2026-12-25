@@ -318,12 +318,26 @@ pub struct RouteError {
     pub status: u16,
     /// The human-readable problem detail.
     pub detail: String,
+    /// The `restact_code` to answer with. `None`, or a name that is not a registered code, answers `route-error`.
+    pub restact_code: Option<String>,
 }
 
 impl RouteError {
-    /// A refusal with `status` and `detail`.
+    /// A refusal with `status` and `detail`, and the code `route-error`.
     pub fn new(status: u16, detail: impl Into<String>) -> Self {
-        Self { status, detail: detail.into() }
+        Self { status, detail: detail.into(), restact_code: None }
+    }
+
+    /// Answer with a registered `restact_code`, such as `not-found`, that a client can act on (builder style). The
+    /// status stays the one given to [`RouteError::new`].
+    pub fn with_code(mut self, restact_code: impl Into<String>) -> Self {
+        self.restact_code = Some(restact_code.into());
+        self
+    }
+
+    /// The code the host sends. A name no registry holds tells a client nothing it can act on, so it is not sent.
+    fn code(&self) -> &'static str {
+        self.restact_code.as_deref().and_then(http_util::registered_code).unwrap_or("route-error")
     }
 }
 
@@ -441,7 +455,8 @@ pub(crate) fn custom_route_handler(
                 Ok(Ok(resp)) => resp,
                 Ok(Err(e)) => {
                     let status = StatusCode::from_u16(e.status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
-                    return crate::http_util::problem(status, "route-error", e.detail, "");
+                    let code = e.code();
+                    return crate::http_util::problem(status, code, e.detail, "");
                 }
                 Err(_) => RouteResponse::status(500, "route handler panicked"),
             };
