@@ -16,7 +16,9 @@
 #                              classify failure runs everything heavy. A ready PR whose base is not `main` is heavy with every
 #                              gate on (retargeting starts no new run, so a skip would follow it to main; restactd#2045).
 #                              Docs-only PRs into main skip the heavy jobs.
-#                              It also emits per-job gates (scripts/ci/classify-jobs.sh, restact#439):
+#                              It also emits `compile`, which only `gate` reads: `heavy`, except on a draft, where the changed
+#                              paths decide it (a docs-only draft is false; no diff is true).
+#                              And per-job gates (scripts/ci/classify-jobs.sh, restact#439):
 #                              `otel`, `postgres`, `plugins_e2e`, `mcp`, `wasm_runner` and `quickjs_asan` (`plugins_e2e` and `mcp` gate suite entries, `quickjs_asan` a
 #                              step of lint-test, not jobs). On a ready PR into `main` each runs only when the change touches its trigger paths (the evidence is
 #                              in that script, with the accepted gaps the main-push run covers:
@@ -28,8 +30,9 @@
 #                              validator, the playground JS tests, adr-check, the classify self-test, `make check-calibration-inputs` (the wasm-runner calibration's recorded input fingerprint), `make check-lanes` (the suite-lane manifest), `make otel-tests-test` (the otel job's test selection), `make check-c4` (the C4 model against the source tree), `make check-deny-legs` (the deny recipe and the supply-chain job run the same legs), `make ci-result-test` (the verdict script of `suites`) and `make check-ci-jobs` (this graph). Builds no crate.
 #   plugins-static             always runs, waits on nothing: skill lint + vendored-copy drift (reads docs/) + the distilled-sources review gate (plugins/tools/check-sources-reviewed.sh).
 #   supply-chain               always runs, waits on nothing: cargo-deny over the workspace, the runner TCBs and the SDK + gitleaks.
-#   gate                       heavy: the compile gate, `make check-unsafe` and `cargo clippy --workspace --all-targets`, alone and
-#                              on lint-test's rust-cache entry (restore only). Every heavy job below waits on it.
+#   gate                       heavy, and drafts that change more than docs (gated: `compile`): the compile gate, `make check-unsafe` and
+#                              `cargo clippy --workspace --all-targets`, alone and on lint-test's rust-cache entry (restore only). Every
+#                              heavy job below waits on it.
 #   lint-test                  heavy, runs alongside gate: `make check-unsafe`, clippy (-D warnings, incl. --features openbao/otel/postgres),
 #                              the restact-sdk world builds, its docs build and its package check, `cargo test --workspace --exclude restactd`
 #                              (conformance, mcp), both runners' native tests, the wasm-runner pair's clippy (its tests run in the `wasm-runner` job) and, gated on `quickjs_asan`, the
@@ -47,8 +50,9 @@
 #                              three concurrent lanes; the job and step timeouts follow it (serial 130/120 min, 3 lanes 75/65).
 #                              Each suites job restores and, on main, saves its own rust-cache entry (the nightly does neither).
 #   suites                     the required check ("spike-smoke + conformance (JS + Python required)"): a verdict over classify,
-#                              gate, suites-host and suites-lanes (scripts/ci/ci-result.sh on toJSON(needs)). It passes when classify
-#                              said `heavy` is false or every part succeeded, so a part skipped behind a red gate fails it. It runs
+#                              gate, suites-host and suites-lanes (scripts/ci/ci-result.sh on toJSON(needs)). It passes when every part
+#                              succeeded, or was skipped and classify said `heavy` is false. A failed part always fails it, a draft's gate
+#                              included, and so does a part skipped behind a red gate in a heavy run. It runs
 #                              `!cancelled()`: in a cancelled run it ends cancelled, which blocks a merge without a false red check.
 #   postgres                   heavy, needs gate: the PostgreSQL backend (Docker service container) (gated: `postgres`).
 #   wasm-runner                heavy, needs gate: the wasm-runner pair's native tests and the harness against the built pair (gated: `wasm_runner`).
@@ -72,8 +76,8 @@ on:
   push:
     branches: [main]
   pull_request:
-    # ready_for_review: a draft PR runs only the light jobs; the heavy ones start when it is marked
-    # ready. Not `labeled`: label churn would cancel a running heavy run (cancel-in-progress).
+    # ready_for_review: a draft PR runs only the light jobs, and `gate` if it changes more than docs; the heavy
+    # ones start when it is marked ready. Not `labeled`: label churn would cancel a running heavy run (cancel-in-progress).
     types: [opened, synchronize, reopened, ready_for_review]
   # The clean nightly: no cache restore or save. 06:17 UTC is well after nightly.yml's 04:41, so the two never share runners.
   schedule:
@@ -126,6 +130,7 @@ jobs:
       actions: read   # last-green-main.sh lists this workflow's runs
     outputs:
       heavy: ${{ steps.c.outputs.heavy }}
+      compile: ${{ steps.c.outputs.compile }}
       otel: ${{ steps.c.outputs.otel }}
       wasm_runner: ${{ steps.c.outputs.wasm_runner }}
       postgres: ${{ steps.c.outputs.postgres }}
@@ -150,7 +155,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           GITHUB_REPOSITORY: ${{ github.repository }}
         # The decision (manual / scheduled / other-ref push / no usable last-green base / failed diff / ready PR whose base
-        # is not main => heavy; docs-only push to main or draft PR => nothing heavy) lives in the
+        # is not main => heavy; docs-only push to main or draft PR => nothing heavy; a code draft => the gate) lives in the
         # script, which scripts/ci/test-classify-changes.sh and test-classify-jobs.sh cover; a failure
         # here leaves the outputs unset and the heavy jobs treat anything but an explicit 'false' as heavy.
         # The draft flag is the PR's LIVE state (pr-draft.sh), never the payload's: a stale synchronize
@@ -254,6 +259,8 @@ jobs:
         run: make check-cli-buildinfo
       - name: restact-sdk vendored WIT matches canonical wit/ (ADR-0036)
         run: make check-sdk-wit
+      - name: every guest example has an ABI golden (+ self-test)
+        run: make check-abi-goldens
       - name: host/wit is a byte-identical copy of wit/ (restact#485)
         run: make check-host-wit check-host-wit-selftest
       - name: wit/ declarations are unchanged (comments excepted)
@@ -471,13 +478,13 @@ jobs:
 
   # The compile gate: the two steps of lint-test that fail most often (check-unsafe, workspace clippy), run
   # alone so a clippy or unsafe-call failure stops the heavy jobs behind it before they start. lint-test runs
-  # alongside and keeps its own copy of both. The rust-cache entry is lint-test's (same shared key, same
+  # alongside and keeps its own copy of both. A code draft runs this job alone, so a build break shows before ready. The rust-cache entry is lint-test's (same shared key, same
   # workspaces) and is restore-only: a job that saves a second entry would only crowd the repository's cache budget.
   gate:
     name: compile gate (check-unsafe + workspace clippy)
     runs-on: ubuntu-26.04
     needs: [classify]
-    if: ${{ !cancelled() && needs.classify.outputs.heavy != 'false' }}
+    if: ${{ !cancelled() && needs.classify.outputs.compile != 'false' }}
     timeout-minutes: 15  # about 3 min warm, 6 cold
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -710,7 +717,7 @@ jobs:
         run: scripts/ci/cpu-probe.sh end
 
   # The required check. It reads classify and the parts of a heavy run and passes only when they all succeeded, or
-  # when classify said the run needs none of them. GitHub counts a skipped job as passing, so a part skipped behind
+  # were skipped because classify said the run is not heavy. GitHub counts a skipped job as passing, so a part skipped behind
   # a red gate would let the check through. It runs on `!cancelled()`: in a cancelled run it ends cancelled, which
   # blocks a merge without a red failure from a dead run; in a live run the script fails a part that was cancelled
   # (a timeout). It builds nothing.
@@ -888,7 +895,8 @@ jobs:
         # `path_depth_tests` runs the new-object depth limit's native-verb and data-plane cells on PostgreSQL too (the obj-probe cells need a component built later in this job).
         # `page_store_tests`, `page_key_tests`, `page_limit_tests`, `page_end_tests` and `long_key_tests` run the paging cells (ADR-0071) on PostgreSQL too.
         # `hidden_size_cap_tests` runs the hidden object's size-cap cells on PostgreSQL too (the obj-probe cells skip here, as above).
-        run: cargo test -p restactd --features postgres --lib -- grants pg_a_ pg_an_ control_pg_ pg_lp_ pg_oc_ pg_ob_ storage_quota_tests pg_sf_ http_tests::hook_ link_at_deploy object_count_tests pg::events::tests::pg_ gap_669 nul_863_ nul_937_ pg::shared::tests::pg_ put_create wasm_exec::data::tests pg_vcr_ the_store_lists_routes pg::blob_gc_tests pg::reset_lock_tests pg::webhook_replay_tests pg::test_support::tests process_exec::tests::pg_ claim_race_tests store_children_ shape_cost_ pg_reg_cap_ pg_seal_ pg_rt_ pg_fr_ anchor_create_race creation_parent_lock path_depth_tests pg::coordinator::tests page_store_tests page_key_tests page_limit_tests page_end_tests long_key_tests hidden_size_cap_tests
+        # `below_slot` runs the refusal of writes below a secrets mount path on PostgreSQL too (restactd#2531).
+        run: cargo test -p restactd --features postgres --lib -- grants pg_a_ pg_an_ control_pg_ pg_lp_ pg_oc_ pg_ob_ storage_quota_tests pg_sf_ http_tests::hook_ link_at_deploy object_count_tests pg::events::tests::pg_ gap_669 nul_863_ nul_937_ pg::shared::tests::pg_ put_create wasm_exec::data::tests pg_vcr_ the_store_lists_routes pg::blob_gc_tests pg::reset_lock_tests pg::webhook_replay_tests pg::test_support::tests process_exec::tests::pg_ claim_race_tests store_children_ shape_cost_ pg_reg_cap_ pg_seal_ pg_rt_ pg_fr_ anchor_create_race creation_parent_lock path_depth_tests pg::coordinator::tests page_store_tests page_key_tests page_limit_tests page_end_tests long_key_tests hidden_size_cap_tests below_slot
       # The webhook durable-store rule on PostgreSQL: a host with the URL and the webhook switch on boots.
       - name: Webhook verification boots on PostgreSQL
         env:
