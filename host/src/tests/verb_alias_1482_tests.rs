@@ -101,6 +101,7 @@ async fn va1482_the_alias_reaches_the_verb_of_an_object_whose_items_have_their_o
                     if let Some(s) = scope {
                         b = b.header("restact-write-scope", s);
                     }
+                    let scope = scope.map(str::to_string);
                     let app = crate::build_router_assembled(st.clone(), Vec::new(), live);
                     let request = b.body(axum::body::Body::from(body.to_string())).expect("request");
                     async move {
@@ -109,6 +110,9 @@ async fn va1482_the_alias_reaches_the_verb_of_an_object_whose_items_have_their_o
                         let bytes = axum::body::to_bytes(body, usize::MAX).await.expect("body");
                         let allow = parts.headers.get("allow").cloned();
                         let cache = parts.headers.get("cache-control").cloned();
+                        if let (Some(s), true) = (&scope, parts.status.is_success()) {
+                            assert_eq!(parts.headers.get("restact-write-scope").expect("scope echoed"), s.as_str());
+                        }
                         let text = String::from_utf8_lossy(&bytes).to_string();
                         let code = serde_json::from_str::<Value>(&text)
                             .ok()
@@ -125,7 +129,11 @@ async fn va1482_the_alias_reaches_the_verb_of_an_object_whose_items_have_their_o
                 assert_eq!(r.0, StatusCode::BAD_REQUEST, "{}: {r:?}", what("an item id with a write scope"));
                 let canonical = send("GET", ":%FF".into(), Some("bob"), "").await;
                 let alias = send("GET", "/:%FF".into(), Some("bob"), "").await;
-                assert_eq!((alias.0, &alias.1), (canonical.0, &canonical.1), "{}", what("an unreadable name"));
+                assert_eq!((alias.0, &alias.4), (canonical.0, &canonical.4), "{}", what("an unreadable name"));
+                let canonical = send("GET", format!(":f{t}/code"), Some("alice"), "").await;
+                let alias = send("GET", format!("/:f{t}%2Fcode"), Some("alice"), "").await;
+                assert_eq!(canonical.0, StatusCode::OK, "{}: {canonical:?}", what("the code"));
+                assert_eq!((alias.0, &alias.4), (canonical.0, &canonical.4), "{}", what("the code"));
                 let r = send("GET", format!("/:f{t}?input=hi"), Some("bob"), "").await;
                 assert_eq!((r.0, r.4.as_str()), (StatusCode::OK, "ran:hi"), "{}", what("GET"));
                 let r = send("GET", format!("/%3Af{t}?input=hi"), Some("bob"), "").await;

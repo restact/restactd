@@ -269,7 +269,7 @@ Other new limits and refusals are marked **Breaking** below.
 - `restact mcp`'s `deploy_verb` reports `created: true` when saving code defines the caller's own verb over an inherited one, and names the call tool for the kind the server answers. It used to report an update.
 - The resource URIs of `restact mcp` are percent-encoded, so a listed object whose name holds a space, `%`, `?`, `#` or a non-ASCII character reads back.
 - When discovery fails at startup, `restact mcp` logs why (a redirect, an HTTP status or an invalid document) and says `unreachable` only for a connection failure or a timeout. A discovery redirect's `Location` is shown without userinfo, query or fragment, in the log and in every error.
-- `/act/schedules/:x`, `/act/subscriptions/:x` and `/act/tokens/grants/:x` name the same verb as `/act/schedules:x`, `/act/subscriptions:x` and `/act/tokens/grants:x`, for every method, as the two spellings do on any other object. The `:x` used to be read as the id of a schedule, a subscription or a grant.
+- `/act/schedules/:x`, `/act/subscriptions/:x` and `/act/tokens/grants/:x` name the same verb as `/act/schedules:x`, `/act/subscriptions:x` and `/act/tokens/grants:x`, as the two spellings do on any other object. The `:x` used to be read as the id of a schedule, a subscription or a grant.
 - An id in the path of `/operations/{id}`, `/act/schedules/{id}`, `/act/subscriptions/{id}` or `/act/tokens/grants/{id}` that is not valid UTF-8 is refused `400` `invalid-input` with a problem body, as an object path already was. It used to answer in plain text.
 
 ### Compatibility

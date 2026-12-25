@@ -224,27 +224,49 @@ fn keep_from_shared_caches(resp: &mut Response) {
     }
 }
 
+/// The dispatcher's own route.
+pub(crate) const ACT_ROUTE: &str = "/act/{*path}";
+
 /// The noun of an item route (`/act/<noun>/{id}`) whose id starts with `:`. `/a/:x` is the route `/a:x`, so such a
 /// request names a verb of the noun, not an item.
-pub(crate) fn verb_alias_noun(req: &axum::extract::Request) -> Option<&str> {
+fn verb_alias_noun(req: &axum::extract::Request) -> Option<&str> {
     let matched = req.extensions().get::<axum::extract::MatchedPath>()?;
     let noun = matched.as_str().strip_prefix("/act/")?.strip_suffix("/{id}")?;
     let id = req.uri().path().strip_prefix("/act/")?.strip_prefix(noun)?.strip_prefix('/')?;
     (id.starts_with(':') || id.get(..3).is_some_and(|c| c.eq_ignore_ascii_case("%3a"))).then_some(noun)
 }
 
-/// Item routes match before `/act/{*path}`, so a verb alias at one is handed to the dispatcher here.
-pub(crate) async fn verb_alias_at_item_route(
-    state: State<Arc<AppState>>,
+/// The route that answers `req`: the one axum matched, or the dispatcher's for a verb alias at an item route.
+pub(crate) fn answering_route(req: &axum::extract::Request) -> Option<&str> {
+    if verb_alias_noun(req).is_some() {
+        return Some(ACT_ROUTE);
+    }
+    req.extensions().get::<axum::extract::MatchedPath>().map(|m| m.as_str())
+}
+
+/// Add the item route `path` (`/act/<noun>/{id}`), which matches before the dispatcher's, and hand the dispatcher
+/// every verb alias that reaches it. The hand-over wraps `items` from outside: inside it, axum would put the item
+/// route's `Allow` on a verb's answer.
+pub(crate) fn with_item_route(
+    router: axum::Router<Arc<AppState>>,
+    state: &Arc<AppState>,
+    path: &str,
+    items: axum::routing::MethodRouter<Arc<AppState>>,
+) -> axum::Router<Arc<AppState>> {
+    let alias = axum::middleware::from_fn_with_state(state.clone(), verb_alias_or_item);
+    router.route_service(path, tower::Layer::layer(&alias, items.with_state(state.clone())))
+}
+
+async fn verb_alias_or_item(
+    State(state): State<Arc<AppState>>,
     req: axum::extract::Request,
     next: axum::middleware::Next,
 ) -> Response {
-    use axum::extract::{FromRequestParts as _, OriginalUri, RawQuery};
+    use axum::extract::{OriginalUri, RawQuery};
     let Some(noun) = verb_alias_noun(&req).map(str::to_string) else { return next.run(req).await };
-    let (mut parts, body) = req.into_parts();
-    let path = Path::<String>::from_request_parts(&mut parts, &()).await.map(|Path(id)| Path(format!("{noun}/{id}")));
     let dispatch = move |method: Method,
                          state: State<Arc<AppState>>,
+                         id: Result<Path<String>, axum::extract::rejection::PathRejection>,
                          params: Query<HashMap<String, String>>,
                          raw_query: RawQuery,
                          uri: OriginalUri,
@@ -252,10 +274,10 @@ pub(crate) async fn verb_alias_at_item_route(
                          deadline: Option<axum::Extension<crate::compile_cache::sched::RequestDeadline>>,
                          write_scope: Option<axum::Extension<crate::write_scope::RequestWriteScope>>,
                          body: Bytes| {
+        let path = id.map(|Path(id)| Path(format!("{noun}/{id}")));
         handle_act(method, state, path, params, raw_query, uri, headers, deadline, write_scope, body)
     };
-    // The extractors run as they do on the catch-all route, so a refusal of the query or the body is the same.
-    axum::handler::Handler::call(dispatch, axum::extract::Request::from_parts(parts, body), state.0).await
+    axum::handler::Handler::call(dispatch, req, state).await
 }
 
 /// How `/act/{*path}` reads a decoded tail; the one classification `handle_act` (the write-scope check) and
