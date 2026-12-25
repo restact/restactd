@@ -108,7 +108,7 @@ pub(super) struct Ask<'a> {
     pub(super) project: Projection<'a>,
     /// The object's attributes, when the read is also gated by its `$policy.read`.
     pub(super) gate: Option<&'a crate::store::Attrs>,
-    /// The object's attributes and the owner its declarations see, when a property no holder supplies takes its
+    /// The object's attributes and the owner its rules see, when a property no holder supplies takes its
     /// default.
     pub(super) defaults: Option<(&'a crate::store::Attrs, &'a str)>,
 }

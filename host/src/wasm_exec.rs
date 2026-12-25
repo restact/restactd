@@ -7563,8 +7563,8 @@ fn try_load_frame_snapshot(
         BTreeMap::new()
     };
     // Value inheritance (ADR-0031, ADR-0112 Amendment): for each property the verb
-    // declares that this concrete object lacks locally, and whose declaration in
-    // effect at the object is `inherit`, keep the nearest ancestor value the caller
+    // declares that this concrete object lacks locally, and whose rule at the object
+    // inherits, keep the nearest ancestor value the caller
     // could read on that ancestor; past the bound, none, and each `get` resolves its
     // own. Defaults are never seeded. Ancestor reads touch DIFFERENT keys; no lock is
     // held across the guest run.

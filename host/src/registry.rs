@@ -1034,8 +1034,9 @@ impl Registry {
         let r = self.inner.read_safe();
         let mut level = Level::new();
         for e in r.iter_all() {
-            if level.closed_to(e.path.len())
-                || !e.dv.data_properties.iter().any(|p| p.name == name)
+            // Most entries declare nothing of this name, so that is the first and cheapest rejection.
+            if !e.dv.data_properties.iter().any(|p| p.name == name)
+                || level.closed_to(e.path.len())
                 || !pattern_could_resolve(&e.path, &concrete)
             {
                 continue;

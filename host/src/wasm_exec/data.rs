@@ -2240,8 +2240,8 @@ impl ExecCtx {
 
     /// Would a direct read of the object at `path` (stored attrs `attrs`, ACL owner
     /// `acl_owner`) return the stored member `name` to `principal`? The one member
-    /// gate: the declaration resolved registry-wide, `shared` state never part of an
-    /// instance representation, the read ACL evaluated against the object's own
+    /// gate: the rule resolved registry-wide, `shared` state never part of an
+    /// instance representation, every read list evaluated against the object's own
     /// attrs. An undeclared name is public. Does not apply the object-level
     /// `$policy.read` gate; callers do that.
     pub(crate) fn member_read_permitted(
@@ -2400,7 +2400,7 @@ impl ExecCtx {
         // Value inheritance (ADR-0031, ADR-0112 Amendment): a declared `inherit`
         // property this object does NOT store takes the nearest ancestor value that
         // `principal` could read on that ancestor (gated at the holder), else the
-        // declared `default`, which is gated by this object's own declaration.
+        // declared `default`, which is gated by the rule in effect at this object.
         let rules = self.registry.effective_properties(object_path);
         let wanted: Vec<&PropertyRule> =
             rules.iter().filter(|r| r.inherits() && !attrs.contains_key(r.name())).collect();
@@ -2425,9 +2425,8 @@ impl ExecCtx {
             Pass::Denied { unresolvable } => return Ok(Members::Denied { unresolvable }),
             Pass::Admitted { members, hidden } => (members, hidden),
         };
-        // Per-property read filter. We resolve each name's declaration individually
-        // because a concrete object's stored keys may be declared by DIFFERENT
-        // verbs, each with its own owner for the `owner` matcher.
+        // Per-property read filter: each stored name is judged by its own rule, since a concrete
+        // object's keys may be declared by different verbs.
         let admits = |name: &str| {
             // A mount slot's value lives only in the backend: a `value` member stored
             // before the mount was configured is never returned.
@@ -4038,9 +4037,9 @@ impl ExecCtx {
     /// against the in-invocation buffer (`instance_attrs`/`shared_attrs`) so reads
     /// see this invocation's own writes (read-your-writes). Mirrors the data plane's
     /// `read_object` authorization exactly (C1): the whole-object `$policy.read` gate
-    /// uses the OBJECT's `$owner`, and each property's ACL is resolved REGISTRY-WIDE
-    /// (so a key another verb declared on this object is honored), against that
-    /// declaration's owner — never the single invoking verb's props/owner.
+    /// uses the OBJECT's `$owner`, and each property's rule is resolved REGISTRY-WIDE
+    /// (so a key another verb declared on this object is honored) — never from the single
+    /// invoking verb's props/owner.
     ///
     /// `Err` is a store fault reading a foreign verb's `@shared/<def>` record (`Unavailable`),
     /// never "no value".
@@ -4161,9 +4160,9 @@ impl ExecCtx {
     /// Write decision for the `object` capability's bound `set` on `this`, evaluated
     /// against the STORED snapshot (`instance_attrs` is the stored view here, not the
     /// overlaid buffer; `final` is checked separately against the overlay). Mirrors the data plane's `write_object_props`
-    /// authorization (C1): a DECLARED property follows its own write ACL resolved
-    /// REGISTRY-WIDE (the `owner` matcher resolves against the OBJECT's `$owner`, with
-    /// `shared` state keeping the declaring owner) plus `final`/scope; an UNDECLARED
+    /// authorization (C1): a DECLARED property follows every write list of its rule, resolved
+    /// REGISTRY-WIDE (the `owner` matcher resolves against the OBJECT's `$owner`, or for
+    /// `shared` state each list's verb owner) plus `final`/scope; an UNDECLARED
     /// property is gated by the object-level `$policy.write` (using the object's
     /// `$owner`) — only once the object is owned, so first-writer-owns still holds.
     /// Returns whether the property is `shared`-scoped so the caller routes the
@@ -6634,7 +6633,7 @@ pub(crate) fn write_scope_refusal(
 /// the caller owns merge, `$owner` stamping, size caps, and persistence.
 ///
 /// Gates, in order: the `$owner` ownership-is-fixed rule (ADR-0111 D1);
-/// then per name — a DECLARED property's shared-scope refusal + write ACL
+/// then per name — a DECLARED property's shared-scope refusal + every write list of its rule
 /// (registry-wide, the `owner` matcher against the OBJECT's `$owner`, with `current` as the `prop:`
 /// matcher context) + `final`; an UNDECLARED one's reserved-name refusal
 /// (`$policy` excepted) + the object-level `$policy.write` (only once owned —
