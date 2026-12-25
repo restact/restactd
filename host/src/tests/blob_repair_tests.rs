@@ -875,30 +875,42 @@ fn a_caller_who_may_not_read_the_code_learns_nothing_new() {
 /// The verb still exists, so a create-only request is refused as before and stores nothing.
 fn if_none_match_star_still_refuses() {
     let Some(runner) = Tier::Js.runner() else { return };
-    for loss in LOSSES {
+    for (tier, loss) in [Tier::Js, Tier::Wasm].into_iter().flat_map(|t| LOSSES.map(|l| (t, l))) {
         let v = script_verb(Tier::Js, &runner, EXACT);
+        let (verb, sha, lang, code) = match tier {
+            Tier::Wasm => ("ls3:go", sha256_hex(&Tier::Wasm.code()), "", Tier::Wasm.code()),
+            _ => (
+                EXACT.registered,
+                v.source_sha.clone(),
+                "&lang=text/javascript",
+                b"function invoke(i){ return 'other'; }".to_vec(),
+            ),
+        };
+        if matches!(tier, Tier::Wasm) {
+            let (s, body) = Write::Post.send(&v.node, "alice", verb, tier);
+            assert_eq!(s, StatusCode::CREATED, "setup deploy: {body}");
+        }
         let ask = || -> Vec<_> {
             [
-                ("POST", "/act/modules?verb=ls1:go&kind=action&wall_ms=30000&lang=text/javascript".to_string()),
-                ("PUT", "/act/ls1:go/code".to_string()),
+                ("POST", format!("/act/modules?verb={verb}&kind=action&wall_ms=30000{lang}")),
+                ("PUT", format!("/act/{verb}/code")),
             ]
             .into_iter()
             .map(|(method, uri)| {
-                let other = b"function invoke(i){ return 'other'; }".to_vec();
                 let star = [("if-none-match", "*")];
-                let (s, _, b) = send_full(&v.node.st, "alice", method, &uri, Some(Tier::Js.media()), &star, other);
+                let (s, _, b) = send_full(&v.node.st, "alice", method, &uri, Some(tier.media()), &star, code.clone());
                 (s, member(&b, "restact_code"), member(&b, "detail"))
             })
             .collect()
         };
         let sound = ask();
         assert!(sound.iter().all(|a| a.0.is_client_error()), "control: {sound:?}");
-        lose(v.dir.path(), &v.store, &v.source_sha, loss);
-        let row = row_json(&v.node, EXACT.registered);
-        assert_eq!(ask(), sound, "{loss:?}");
-        assert_eq!(row_json(&v.node, EXACT.registered), row, "{loss:?}: something was stored");
-        let read = v.store.get_blob_bounded(&v.source_sha, 1 << 30);
-        assert!(!matches!(read, Ok(BlobRead::Found(_))), "{loss:?}: the source was rewritten");
+        lose(v.dir.path(), &v.store, &sha, loss);
+        let row = row_json(&v.node, verb);
+        assert_eq!(ask(), sound, "{tier:?} {loss:?}");
+        assert_eq!(row_json(&v.node, verb), row, "{tier:?} {loss:?}: something was stored");
+        let read = v.store.get_blob_bounded(&sha, 1 << 30);
+        assert!(!matches!(read, Ok(BlobRead::Found(_))), "{tier:?} {loss:?}: the code was rewritten");
     }
 }
 
