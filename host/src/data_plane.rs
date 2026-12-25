@@ -6,8 +6,9 @@
 //! quota. Reserved `@`-namespace paths and `$`-prefixed system fields are refused.
 
 use super::*;
-use crate::http_util::{is_json_media_type, is_single_media_type};
+use crate::http_util::{is_json_media_type, is_single_media_type, json_bytes_response};
 use crate::preconditions::ReadPrecondition;
+use crate::site_checks::judge::Judge;
 use crate::write_rules::{check_members, check_object_path, Members};
 
 /// A data-plane PUT whose body is JSON (not the binary blob path) and repeats a member name
@@ -110,6 +111,12 @@ pub(crate) fn data_plane_op(
         Method::GET => {
             // One `get_attrs` → binary | JSON | absent: a single read branches on `$blob`.
             use crate::executors::ObjectRepr;
+            // The site's checks on this read (ADR-0221). A host with none tests one `Option` here.
+            let checked = state.site_checks.as_deref().map(|checks| (checks, format!("{object_path}:get")));
+            let judge = checked.as_ref().and_then(|(checks, route)| {
+                Some(Judge { covering: checks.covering(route, false)?, route, caller: principal })
+            });
+            // Each value is judged before its tag is compared, so a refused read is never a 304 or a 412.
             match state.exec.object_get_repr(object_path, principal) {
                 ObjectRepr::Binary { content_type: ct, bytes, etag } => {
                     // Blob reads are ACL-gated per principal, so only a PRIVATE
@@ -119,12 +126,20 @@ pub(crate) fn data_plane_op(
                     // `Vary: Authorization` keys that private cache on the bearer
                     // token, so a shared browser can't serve one principal's blob
                     // to the next login within max-age.
-                    let cache = HeaderValue::from_static("private, max-age=3600");
+                    // A covered value is revalidated, so its next use is judged again.
+                    let cache = HeaderValue::from_static(match judge {
+                        Some(_) => "private, no-cache",
+                        None => "private, max-age=3600",
+                    });
                     let vary = HeaderValue::from_static("authorization");
+                    if let Some(Err(e)) = judge.as_ref().map(|j| j.stored_read(&bytes, &ct)) {
+                        return invoke_error_to_problem(object_path, e);
+                    }
                     match pre.evaluate_read(Some(&etag)) {
                         Ok(()) => {}
                         Err(ReadPrecondition::Invalid(m)) => {
-                            return problem(StatusCode::BAD_REQUEST, "invalid-input", m, object_path)
+                            let e = pre.refusal().unwrap_or(InvokeError::BadRequest(m));
+                            return write_error_to_problem(object_path, e);
                         }
                         Err(ReadPrecondition::Failed) => return get_precondition_failed(object_path),
                         Err(ReadPrecondition::NotModified) => {
@@ -163,12 +178,26 @@ pub(crate) fn data_plane_op(
                     resp
                 }
                 ObjectRepr::Json(attrs, etag) => {
+                    let map: serde_json::Map<String, serde_json::Value> = attrs.into_iter().collect();
+                    let members = serde_json::Value::Object(map);
+                    // Serialized once, so the judged bytes are the sent bytes.
+                    let judged = match &judge {
+                        None => Err(members),
+                        Some(judge) => {
+                            let bytes = serde_json::to_vec(&members).unwrap_or_default();
+                            if let Err(e) = judge.stored_read(&bytes, "application/json") {
+                                return invoke_error_to_problem(object_path, e);
+                            }
+                            Ok(bytes)
+                        }
+                    };
                     // Conditional GET (ADR-0013 `conditional`): the ADR-0148 tag; an
                     // `If-None-Match` hit is a 304 (cache revalidation).
                     match pre.evaluate_read(Some(&etag)) {
                         Ok(()) => {}
                         Err(ReadPrecondition::Invalid(m)) => {
-                            return problem(StatusCode::BAD_REQUEST, "invalid-input", m, object_path)
+                            let e = pre.refusal().unwrap_or(InvokeError::BadRequest(m));
+                            return write_error_to_problem(object_path, e);
                         }
                         Err(ReadPrecondition::Failed) => return get_precondition_failed(object_path),
                         Err(ReadPrecondition::NotModified) => {
@@ -179,8 +208,10 @@ pub(crate) fn data_plane_op(
                             return r;
                         }
                     }
-                    let map: serde_json::Map<String, serde_json::Value> = attrs.into_iter().collect();
-                    let mut resp = json_response(StatusCode::OK, serde_json::Value::Object(map));
+                    let mut resp = match judged {
+                        Ok(bytes) => json_bytes_response(StatusCode::OK, bytes),
+                        Err(members) => json_response(StatusCode::OK, members),
+                    };
                     if let Ok(hv) = HeaderValue::from_str(&etag) {
                         resp.headers_mut().insert(axum::http::header::ETAG, hv);
                     }
@@ -196,11 +227,19 @@ pub(crate) fn data_plane_op(
                     object_path,
                 ),
                 // restact#205: a store fault fails closed with a 5xx, never a 404.
+                ObjectRepr::Refused(e) => invoke_error_to_problem(object_path, e),
                 ObjectRepr::Fault => store_fault_problem(object_path),
                 ObjectRepr::Integrity => blob_integrity_problem(object_path),
             }
         }
         Method::PUT => {
+            // Nothing is written below a mount path (restactd#2531): the path alone decides, ahead of every check on
+            // the body. Only the query refusal answers first.
+            if crate::secrets::is_below_mount_path(state, object_path) {
+                let query = pre.refused_parameter.as_ref().and_then(|_| pre.refusal());
+                let below = || InvokeError::BadRequest(crate::secrets::BELOW_MOUNT_REFUSAL.into());
+                return write_error_to_problem(object_path, query.unwrap_or_else(below));
+            }
             // ADR-0087: a slot on the mount must be nameable in a connector's `secretRefs`;
             // any other path is refused before a body is read, anything is created or a
             // backend is asked. The check reads the path alone, so it answers alike whether or
@@ -471,7 +510,7 @@ pub(crate) fn meta_op(
             object_path,
         ),
         "policy" => match state.exec.object_policy(object_path, principal, raw) {
-            Err(_) => store_fault_problem(object_path),
+            Err(e) => read_fault_problem(object_path, e),
             Ok(Some((owner, rec, source))) => {
                 let mut body = serde_json::json!({
                     "owner": owner,
@@ -504,7 +543,7 @@ pub(crate) fn meta_op(
         // ADR-0109 D10: read-gated by the object's own `read`; a denial answers
         // exactly as a `GET` of the object does (the same `404` `not-found`).
         "provenance" => match state.exec.object_provenance(object_path, principal) {
-            Err(_) => store_fault_problem(object_path),
+            Err(e) => read_fault_problem(object_path, e),
             Ok(Some(body)) => json_response(StatusCode::OK, body),
             Ok(None) if state.exec.object_governance_fault(object_path) => store_fault_problem(object_path),
             Ok(None) => problem(
@@ -517,15 +556,17 @@ pub(crate) fn meta_op(
         // The caller's own access (ADR-0201): a refusal is the `GET`'s, so it is no oracle; `may_change`
         // (the request's own bounds) only turns `write`, `delete` and `manage` false.
         "access" => match state.exec.object_access(object_path, principal) {
-            Err(_) => store_fault_problem(object_path),
+            Err(e) => read_fault_problem(object_path, e),
             Ok(Some(a)) => {
+                // Below a mount path nothing is written; a delete still is.
+                let may_write = may_change && !crate::secrets::is_below_mount_path(state, object_path);
                 let mut resp = json_response(
                     StatusCode::OK,
                     serde_json::json!({
                         "read": a.read,
-                        "write": a.write && may_change,
+                        "write": a.write && may_write,
                         "delete": a.delete && may_change,
-                        "manage": a.manage && may_change,
+                        "manage": a.manage && may_write,
                     }),
                 );
                 // The answer depends on the credential, its grant and the scope, none of which an
@@ -567,6 +608,14 @@ pub(crate) fn store_fault_problem(object_path: &str) -> Response {
     invoke_error_to_problem(object_path, InvokeError::Unavailable("the object store could not be read".to_string()))
 }
 
+/// The problem for a failed object read: a retryable refusal keeps its own detail and `Retry-After`.
+pub(crate) fn read_fault_problem(object_path: &str, e: InvokeError) -> Response {
+    match e {
+        InvokeError::Busy { .. } => invoke_error_to_problem(object_path, e),
+        _ => store_fault_problem(object_path),
+    }
+}
+
 /// `OPTIONS` for a bare object path: advertise the data-plane methods, plus any
 /// accessor-only methods that a deployed accessor makes valid (ADR-0031/ADR-0037).
 /// `GET`, `PUT`, `DELETE`, and `OPTIONS` always apply (stored data or accessor);
@@ -587,9 +636,10 @@ pub(crate) fn data_plane_methods(state: &Arc<AppState>, object_path: &str) -> Ve
     let resolves = |verb: &str| {
         state.accessor_dispatch
             && !crate::secrets::is_mount_path(state, object_path)
+            && !crate::secrets::is_below_mount_path(state, object_path)
             && state.exec.resolve_kind(&format!("{object_path}:{verb}")).is_some()
     };
-    let mut methods: Vec<&'static str> = vec!["GET"];
+    let mut methods: Vec<&'static str> = vec!["GET", "HEAD"];
     if resolves("create") {
         methods.push("POST");
     }

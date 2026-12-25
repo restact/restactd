@@ -2,6 +2,26 @@
 
 use crate::*;
 
+/// Where the parent's store is, as handed over to the worker.
+enum WorkerStore {
+    #[cfg(feature = "postgres")]
+    Postgres(String),
+    Fs(String),
+}
+
+/// A worker handed no usable store location is a broken spawn and gives no reply, so this is checked apart from
+/// opening the store, whose failures are answered unless the write locks cannot be set up.
+fn worker_store_location() -> anyhow::Result<WorkerStore> {
+    #[cfg(feature = "postgres")]
+    if let Some(url) = std::env::var("RESTACT_DATABASE_URL").ok().filter(|s| !s.is_empty()) {
+        pg::check_url(&url)?;
+        return Ok(WorkerStore::Postgres(url));
+    }
+    std::env::var("RESTACT_DATA_DIR")
+        .map(WorkerStore::Fs)
+        .map_err(|_| anyhow::anyhow!("worker requires RESTACT_DATA_DIR or RESTACT_DATABASE_URL"))
+}
+
 /// Build the executor a worker subprocess runs the verb tree on, over the SAME durable
 /// backend the parent uses (ADR-0019 / ADR-0050 Phase 8). When `RESTACT_DATABASE_URL`
 /// is set and this binary was built with the `postgres` feature, the worker shares the
@@ -19,6 +39,7 @@ use crate::*;
 /// worker cannot see `RESTACT_ISOLATION` (`process_exec.rs` removes it before spawning),
 /// which is why that predicate also keys on `RESTACT_WORKER`.
 fn build_worker_executor(
+    location: WorkerStore,
     hook_allowance: Option<Vec<quota::HookAllowance>>,
     object_cap: Option<u64>,
     storage_cap: Option<u64>,
@@ -26,13 +47,15 @@ fn build_worker_executor(
     identity: crate::identity::IdentityConfig,
     loaded_bound: u64,
 ) -> anyhow::Result<WasmtimeExecutor> {
-    let mut exec = open_worker_executor(hook_allowance, object_cap, storage_cap, wasi_limits, identity, loaded_bound)?;
+    let mut exec =
+        open_worker_executor(location, hook_allowance, object_cap, storage_cap, wasi_limits, identity, loaded_bound)?;
     // A worker holds no cache key and compiles nothing; without a channel its loads answer `internal` (ADR-0180 D5).
     exec.require_artifact_channel();
     Ok(exec)
 }
 
 fn open_worker_executor(
+    location: WorkerStore,
     hook_allowance: Option<Vec<quota::HookAllowance>>,
     object_cap: Option<u64>,
     storage_cap: Option<u64>,
@@ -42,27 +65,29 @@ fn open_worker_executor(
 ) -> anyhow::Result<WasmtimeExecutor> {
     tracing::debug!(target: crate::telemetry::facade::TARGET_BOOT, "loaded components: up to {loaded_bound} bytes per process");
     let store_open = phase_timing::worker("store_open");
-    #[cfg(feature = "postgres")]
-    if let Some(url) = std::env::var("RESTACT_DATABASE_URL").ok().filter(|s| !s.is_empty()) {
-        let pg::PgWorkerBackends { store, coordinator } = pg::connect_worker(&url, object_cap, storage_cap)?;
-        let quotas = Arc::new(Quotas::for_worker(hook_allowance));
-        // ADR-0071 A4: a worker only LOADS the server's page-token key; it never creates one.
-        let key = page_token::worker_key(store.as_ref())?;
-        drop(store_open);
-        return WasmtimeExecutor::with_backends_and_cache(
-            store,
-            coordinator,
-            quotas,
-            wasm_exec::StoreRole::IsolationWorker,
-            None,
-            key,
-            identity,
-            wasi_limits,
-            loaded_bound,
-        );
-    }
-    let dir = std::env::var("RESTACT_DATA_DIR")
-        .map_err(|_| anyhow::anyhow!("worker requires RESTACT_DATA_DIR or RESTACT_DATABASE_URL"))?;
+    #[cfg_attr(not(feature = "postgres"), allow(clippy::infallible_destructuring_match))]
+    let dir = match location {
+        #[cfg(feature = "postgres")]
+        WorkerStore::Postgres(url) => {
+            let pg::PgWorkerBackends { store, coordinator } = pg::connect_worker(&url, object_cap, storage_cap)?;
+            let quotas = Arc::new(Quotas::for_worker(hook_allowance));
+            // ADR-0071 A4: a worker only LOADS the server's page-token key; it never creates one.
+            let key = page_token::worker_key(store.as_ref())?;
+            drop(store_open);
+            return WasmtimeExecutor::with_backends_and_cache(
+                store,
+                coordinator,
+                quotas,
+                wasm_exec::StoreRole::IsolationWorker,
+                None,
+                key,
+                identity,
+                wasi_limits,
+                loaded_bound,
+            );
+        }
+        WorkerStore::Fs(dir) => dir,
+    };
     let store: Arc<dyn Store> = Arc::new(FsStore::open_for_worker(
         crate::store::fs_store_root(std::path::Path::new(&dir)),
         object_cap,
@@ -90,12 +115,23 @@ fn open_worker_executor(
     )
 }
 
+/// The kind the parent requires of the root verb. Text that is no kind refuses the request, so no verb runs unchecked.
+fn required_from_wire(required: Option<&str>) -> Result<Option<VerbKind>, InvokeError> {
+    let unread = || InvokeError::Internal("the request's required kind could not be read".to_string());
+    required.map(|k| VerbKind::parse(k).ok_or_else(unread)).transpose()
+}
+
 /// Runs the invocation inside a request context and reports whether it marked its outcome unknown, so the
 /// reply can tell the parent (ADR-0161 D21).
 pub(crate) fn run_with_request_marks<R>(f: impl FnOnce() -> R) -> (R, RequestMarks) {
     let ctx = Arc::new(request::RequestContext::new("", Vec::new()));
     let r = request::with_request(ctx.clone(), f);
-    (r, RequestMarks { unknown_outcome: ctx.unknown_outcome(), store_fault: ctx.store_fault() })
+    let marks = RequestMarks {
+        unknown_outcome: ctx.unknown_outcome(),
+        store_fault: ctx.store_fault(),
+        property_refused: ctx.property_refused(),
+    };
+    (r, marks)
 }
 
 /// [`run_with_request_marks`] reduced to the unknown-outcome flag, for the tests that pin only it.
@@ -110,6 +146,21 @@ pub(crate) struct RequestMarks {
     pub unknown_outcome: bool,
     /// The root route whose stored code the fence check refused, with the fault.
     pub store_fault: Option<(String, crate::registry::CodeFault)>,
+    pub property_refused: bool,
+}
+
+/// The store fault a reply names, from typed, host-set state only: a restore that could not list the deployments,
+/// else the fence check refusing the root frame's own route.
+fn reply_store_fault(
+    restore_fault: bool,
+    mark: Option<(String, crate::registry::CodeFault)>,
+    root: &str,
+    refused: bool,
+) -> Option<process_exec::StoreFaultKind> {
+    if restore_fault {
+        return Some(process_exec::StoreFaultKind::ListError);
+    }
+    mark.filter(|(route, _)| route == root && refused).map(|(_, f)| f.into())
 }
 
 /// The debug-only seam that makes a worker describe itself on stderr right after it applied (or skipped) its
@@ -221,6 +272,21 @@ fn print_test_probe() {
     );
     eprintln!("{P} seccomp={}", field("Seccomp:"));
     eprintln!("{P} fds={}", open_fds());
+    // Each attempt names something absent, so one the kernel lets through fails with ENOENT and this process goes on.
+    // The new process fails at its working directory, before an exec whose own refusal would look the same. The failed
+    // `exec` leaves SIGPIPE at its default, which only this debug probe does.
+    #[cfg(target_os = "linux")]
+    {
+        use std::{io::ErrorKind, os::unix::process::CommandExt, process::Command};
+        let class = |e: std::io::Error| match e.kind() {
+            ErrorKind::NotFound => "allowed".to_string(),
+            ErrorKind::PermissionDenied => "denied".to_string(),
+            other => format!("{other:?}"),
+        };
+        let started = Command::new("/bin/true").current_dir("/nonexistent").status();
+        eprintln!("{P} new_process={}", started.map_or_else(class, |_| "allowed".into()));
+        eprintln!("{P} exec={}", class(Command::new("/nonexistent/program").exec()));
+    }
     for path in paths.to_string_lossy().split(':').filter(|p| !p.is_empty()) {
         let target = if path == "PARENT_ENVIRON" {
             format!("/proc/{}/environ", crate::confine::parent_pid().unwrap_or(0))
@@ -230,6 +296,20 @@ fn print_test_probe() {
         let allowed = std::fs::File::open(&target).and_then(|mut f| std::io::Read::read(&mut f, &mut [0u8; 1])).is_ok();
         eprintln!("{P} read {path}: {}", if allowed { "allowed" } else { "denied" });
     }
+}
+
+/// The reply of a worker whose own builder registers site checks: `500 internal`, with nothing run.
+fn refuse_site_checks() -> anyhow::Result<()> {
+    let why = "this server has site checks, which do not run in a worker process";
+    tracing::error!(target: telemetry::facade::TARGET_WORKER, "{why}");
+    let (status, code, detail) = invoke_error_parts(InvokeError::Internal(why.to_string()));
+    let refusal = process_exec::WireResponse::refused(status.as_u16(), code, detail);
+    send_reply(&serde_json::to_vec(&refusal)?)
+}
+
+/// Writes the worker's one reply.
+fn send_reply(json: &[u8]) -> anyhow::Result<()> {
+    frames::write_reply(json).map_err(|e| anyhow::anyhow!("write worker reply: {e}"))
 }
 
 /// Worker process (ADR-0019): read one request frame from stdin, run it in this
@@ -255,6 +335,14 @@ pub(crate) fn run_worker(builder: &HostBuilder) -> anyhow::Result<()> {
         tracing::error!(target: telemetry::facade::TARGET_BOOT, "{m}");
         anyhow::Error::from(crate::BootError::refused(m))
     })?;
+
+    // The object-binding mode a verb's delete reads comes from the parent only, resolved: a worker never
+    // re-derives it from the authentication posture it cannot see.
+    let object_binding = policy::ObjectBinding::for_worker(std::env::var("RESTACT_OBJECT_BINDING").ok().as_deref())
+        .map_err(|m| {
+            tracing::error!(target: telemetry::facade::TARGET_BOOT, "{m}");
+            anyhow::Error::from(crate::BootError::refused(m))
+        })?;
 
     // The object cap comes from the parent only, like the guard's switch: it is always handed over
     // (`off` or a number), so a worker without a usable value is a broken spawn.
@@ -305,6 +393,11 @@ pub(crate) fn run_worker(builder: &HostBuilder) -> anyhow::Result<()> {
         let _confine = phase_timing::worker("confine");
         confine_worker(&req)?;
     }
+    // The request carries no list to compare with this build's, so nothing may run unchecked (ADR-0221 D12).
+    if !builder.site_checks.is_empty() {
+        return refuse_site_checks();
+    }
+    let store_location = worker_store_location()?;
     // Run all Wasmtime work on a plain OS thread, NOT a Tokio runtime thread:
     // wasmtime-wasi's sync shims `block_on` internally (e.g. a guest panic writing to
     // WASI stderr), which panics inside a tokio runtime. The builder is cloned in (the
@@ -339,15 +432,31 @@ pub(crate) fn run_worker(builder: &HostBuilder) -> anyhow::Result<()> {
             claims: req.identity_claims.clone(),
         };
         let executor_build = phase_timing::worker("executor_build");
-        let mut exec = build_worker_executor(
+        let built = build_worker_executor(
+            store_location,
             req.hook_allowance.clone(),
             object_cap,
             storage_cap,
             wasi_limits,
             identity,
             req.loaded_components_max_bytes,
-        )?;
+        );
         drop(executor_build);
+        let mut exec = match built {
+            Ok(exec) => exec,
+            // Without the cross-process write locks a worker refuses to start (ADR-0072 D-2); the refusal is logged.
+            Err(e) if e.is::<BootError>() => return Err(e),
+            // No guest code has run, so the parent is told to have the call retried and nothing is left unknown.
+            Err(e) => {
+                let why = failure::log_safe(&format!("{e:#}"));
+                tracing::error!(
+                    target: telemetry::facade::TARGET_WORKER,
+                    "the worker could not open the store or build its executor: {why}"
+                );
+                let refusal = process_exec::WireResponse::store_fault(process_exec::StoreFaultKind::ReadError);
+                return send_reply(&serde_json::to_vec(&refusal)?);
+            }
+        };
         // ADR-0180 D2, D5: components come from the parent, opened under the per-boot key. The channel opens here,
         // after the request is read and the confinement applied. A key without a cap, or a cap without a key, is a
         // broken request: refusing it here ends the worker without a reply, where skipping it would run the verb
@@ -369,19 +478,22 @@ pub(crate) fn run_worker(builder: &HostBuilder) -> anyhow::Result<()> {
                     boot_key,
                     Arc::new(move |sha: &str, fp: &restact_cwasm::Fingerprint| {
                         let hex: String = fp.as_bytes().iter().map(|b| format!("{b:02x}")).collect();
-                        frames::ask(frames::QueryKind::Artifact, &serde_json::json!({"sha": sha, "fp": hex}))
-                            .inspect_err(|_| {
-                                // A broken exchange has no usable position (ADR-0180 D4): end before the guest can see an
-                                // error and write; the parent sees the frame error and answers `internal`.
-                                eprintln!("restactd worker: the artifact channel failed; exiting");
-                                std::process::exit(1);
-                            })
+                        // The parent waits by the smaller of this and its own deadline (ADR-0164 D4).
+                        let left_ms = wasm_exec::lazy_time_left_ms();
+                        let body = serde_json::json!({"sha": sha, "fp": hex, "left_ms": left_ms});
+                        frames::ask(frames::QueryKind::Artifact, &body).inspect_err(|_| {
+                            // A broken exchange has no usable position (ADR-0180 D4): end before the guest can see an
+                            // error and write; the parent sees the frame error and answers `internal`.
+                            eprintln!("restactd worker: the artifact channel failed; exiting");
+                            std::process::exit(1);
+                        })
                     }),
                 );
             }
             _ => anyhow::bail!("the request's artifact channel is half open: it needs both a key and an answer cap"),
         }
         exec.set_ancestry_guard(ancestry_guard);
+        exec.set_object_binding(object_binding);
         // The worker holds neither the egress nor the secrets settings; the parent's resolved values are
         // the only source, so a verb's writes meet the same born-governed and mount rules as in process.
         exec.adopt_worker_hand_over(req.egress_connector_prefix.clone(), req.secrets_mount_pattern.clone());
@@ -399,6 +511,7 @@ pub(crate) fn run_worker(builder: &HostBuilder) -> anyhow::Result<()> {
         let bus = exec.event_bus();
         bus.start_capture();
         bus.set_parent_epoch(req.replay_epoch.clone());
+        bus.set_parent_persists_history(req.parent_persists_history);
         let principal = Principal {
             subject: req.principal,
             scopes: req.scopes,
@@ -414,7 +527,10 @@ pub(crate) fn run_worker(builder: &HostBuilder) -> anyhow::Result<()> {
             // is not a field of `Principal` and rides the root frame instead.
             sub_scope: None,
         };
-        let required = req.required.as_deref().map(VerbKind::from_str);
+        let (required, required_refusal) = match required_from_wire(req.required.as_deref()) {
+            Ok(r) => (r, None),
+            Err(e) => (None, Some(e)),
+        };
         let input = process_exec::unb64(&req.input_b64);
         // Meter without debiting: the worker's quota state is ephemeral, so it
         // reports consumed fuel and the parent debits the tenant (ADR-0019).
@@ -426,6 +542,7 @@ pub(crate) fn run_worker(builder: &HostBuilder) -> anyhow::Result<()> {
             Ok(s) => (s, None),
             Err(_) => (None, Some(InvokeError::Internal("the request's write scope could not be read".to_string()))),
         };
+        let scope_refusal = required_refusal.or(scope_refusal);
         let ((result, consumed_fuel, ran_produces, http, superseded, restore_fault), marks) =
             run_with_request_marks(|| {
                 delegation::with_invoke_actor(req.actor, || {
@@ -458,7 +575,9 @@ pub(crate) fn run_worker(builder: &HostBuilder) -> anyhow::Result<()> {
                                                 &h.method, &h.kind, &h.fields,
                                             ) {
                                                 Err(m) => (Err(InvokeError::Internal(m)), 0, None, None, false, false),
-                                                Ok(mut entry) => {
+                                                Ok(entry) => {
+                                                    let mut entry =
+                                                        entry.with_declared_query(&h.query).with_target(&h.target);
                                                     if let Some(a) = &h.cost_account {
                                                         entry = entry.with_account(a.clone());
                                                     }
@@ -487,12 +606,8 @@ pub(crate) fn run_worker(builder: &HostBuilder) -> anyhow::Result<()> {
         drop(invoke_phase);
         WasmtimeExecutor::emit_code_check_reads();
         let unknown_outcome = marks.unknown_outcome;
-        // Typed, host-set only: the restore check above, or the fence check refusing the root frame's own route.
-        let store_fault = if restore_fault {
-            Some(process_exec::StoreFaultKind::ReadError)
-        } else {
-            marks.store_fault.filter(|(route, _)| *route == req.root && result.is_err()).map(|(_, f)| f.into())
-        };
+        let property_refused = marks.property_refused;
+        let store_fault = reply_store_fault(restore_fault, marks.store_fault, &req.root, result.is_err());
         let events = bus.drain_captured();
         let pending_marks = bus.take_pending();
         let hook_usage = exec.take_hook_usage();
@@ -507,7 +622,7 @@ pub(crate) fn run_worker(builder: &HostBuilder) -> anyhow::Result<()> {
         // class`, `telemetry/facade.rs`) call, so the oracle actually pins
         // THIS call site rather than a copy of its logic.
         let outcome = telemetry::facade::wire_tag_for(&result);
-        let resp = match result {
+        let mut resp = match result {
             Ok(out) => process_exec::WireResponse {
                 ok: true,
                 output_b64: Some(process_exec::b64(&out)),
@@ -524,10 +639,19 @@ pub(crate) fn run_worker(builder: &HostBuilder) -> anyhow::Result<()> {
                 http,
                 superseded: false,
                 unknown_outcome,
+                property_refused: false,
                 store_fault: None,
+                busy_retry_after: None,
+                failure: None,
             },
             Err(e) => {
                 let unlinkable = exec.take_unlinkable_reports();
+                // ADR-0214: taken from the typed value, before the error is flattened to strings.
+                let failure = match &e {
+                    InvokeError::VerbFailed(f) => Some(f.to_wire()),
+                    _ => None,
+                };
+                let busy_retry_after = process_exec::busy_to_wire(&e);
                 let (status, code, detail) = invoke_error_parts(e);
                 // A guest picks both strings; the parent reads only a bounded reply.
                 let code = process_exec::truncate_to(code, process_exec::WORKER_CODE_MAX_BYTES);
@@ -548,7 +672,10 @@ pub(crate) fn run_worker(builder: &HostBuilder) -> anyhow::Result<()> {
                     http: None,
                     superseded,
                     unknown_outcome,
+                    property_refused,
                     store_fault,
+                    busy_retry_after,
+                    failure,
                 }
             }
         };
@@ -556,9 +683,7 @@ pub(crate) fn run_worker(builder: &HostBuilder) -> anyhow::Result<()> {
         // takes a noticeable part of the margin before the parent's kill; a kill that lands
         // after this point still finds the whole response in the pipe.
         let _reply = phase_timing::worker("reply");
-        let json = serde_json::to_vec(&resp)?;
-        frames::write_reply(&json).map_err(|e| anyhow::anyhow!("write worker reply: {e}"))?;
-        Ok(())
+        send_reply(&process_exec::fit_reply(&mut resp, process_exec::reply_limit())?)
     })
     .join()
     .map_err(|_| anyhow::anyhow!("worker execution thread panicked"))??;
@@ -572,8 +697,51 @@ pub(crate) fn run_worker(builder: &HostBuilder) -> anyhow::Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use super::run_in_request_context;
+    use super::{reply_store_fault, required_from_wire, run_in_request_context};
+    use crate::process_exec::StoreFaultKind;
+    use crate::registry::CodeFault;
+    use crate::wasm_exec::VerbKind;
     use crate::write_scope::from_wire;
+
+    /// An unlisted registry is reported as such, never as one verb's code, and the reverse.
+    #[test]
+    fn the_reply_tells_an_unlisted_registry_from_one_verbs_unread_code() {
+        let mark = |fault| Some(("a:run".to_string(), fault));
+        for (what, got, want) in [
+            ("unlisted", reply_store_fault(true, None, "a:run", true), Some(StoreFaultKind::ListError)),
+            (
+                "unlisted with a mark",
+                reply_store_fault(true, mark(CodeFault::Missing), "a:run", true),
+                Some(StoreFaultKind::ListError),
+            ),
+            (
+                "unread code",
+                reply_store_fault(false, mark(CodeFault::ReadError), "a:run", true),
+                Some(StoreFaultKind::ReadError),
+            ),
+            (
+                "missing code",
+                reply_store_fault(false, mark(CodeFault::Missing), "a:run", true),
+                Some(StoreFaultKind::Missing),
+            ),
+            ("another route", reply_store_fault(false, mark(CodeFault::ReadError), "b:run", true), None),
+            ("not refused", reply_store_fault(false, mark(CodeFault::ReadError), "a:run", false), None),
+            ("no fault", reply_store_fault(false, None, "a:run", true), None),
+        ] {
+            assert_eq!(got, want, "{what}");
+        }
+    }
+
+    /// The kind the parent requires is read by the one rule, so text that is no kind never becomes a check that passes.
+    #[test]
+    fn the_worker_reads_the_required_kind_and_refuses_one_it_cannot_read() {
+        assert_eq!(required_from_wire(None).expect("no kind is fine"), None);
+        assert_eq!(required_from_wire(Some("function")).expect("a kind"), Some(VerbKind::Function));
+        assert_eq!(required_from_wire(Some("action")).expect("a kind"), Some(VerbKind::Action));
+        for bad in ["", "Function", "actoin", "action "] {
+            assert!(required_from_wire(Some(bad)).is_err(), "{bad:?} must be refused");
+        }
+    }
 
     /// ADR-0187: the worker rebuilds the scope from the parent's text, and a text it cannot read is a refusal (the
     /// caller asked for a bound, so the worker never runs the verb unbounded).

@@ -10,6 +10,7 @@
 //! or the one `reply` frame (worker stdout is sacred).
 #![allow(dead_code)]
 
+use crate::kill_on_drop::SpawnOwned;
 use std::collections::HashMap;
 use std::io::{Read, Write};
 use std::path::Path;
@@ -97,7 +98,7 @@ fn compile_sealed(module: &[u8], key: &[u8; 32]) -> Vec<u8> {
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::inherit())
-        .spawn()
+        .spawn_owned()
         .expect("spawn the compile child");
     let mut stdin = child.stdin.take().expect("child stdin");
     let writer = std::thread::spawn(move || stdin.write_all(&req));
@@ -133,7 +134,7 @@ pub fn drive(mut cmd: Command, mut wire: serde_json::Value, components: &[&Path]
     wire["artifact_answer_cap"] = ANSWER_CAP.into();
 
     cmd.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
-    let child = Arc::new(Mutex::new(cmd.spawn().expect("spawn restactd as a worker")));
+    let child = Arc::new(Mutex::new(cmd.spawn_owned().expect("spawn restactd as a worker")));
     let (mut stdin, mut stdout, mut stderr) = {
         let mut c = child.lock().expect("child");
         (c.stdin.take().expect("stdin"), c.stdout.take().expect("stdout"), c.stderr.take().expect("stderr"))
@@ -145,12 +146,15 @@ pub fn drive(mut cmd: Command, mut wire: serde_json::Value, components: &[&Path]
     });
     let done = Arc::new(AtomicBool::new(false));
     let watchdog = {
-        let (child, done) = (child.clone(), done.clone());
+        // Weak, so a panic in this function drops the child, which kills the worker, at once.
+        let (child, done) = (Arc::downgrade(&child), done.clone());
         std::thread::spawn(move || {
             let deadline = Instant::now() + RUN_DEADLINE;
             while !done.load(Ordering::Relaxed) {
                 if Instant::now() > deadline {
-                    let _ = child.lock().expect("child").kill();
+                    if let Some(child) = child.upgrade() {
+                        let _ = child.lock().expect("child").kill();
+                    }
                     return;
                 }
                 std::thread::sleep(Duration::from_millis(100));

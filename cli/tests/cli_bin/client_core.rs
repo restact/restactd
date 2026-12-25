@@ -3,7 +3,7 @@
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use restact::discovery::{DiscoveryDoc, VerbKind};
-use restact::host::{HostClient, Invocation, RequestOptions, CONDITIONAL_REQUESTS};
+use restact::host::{HostClient, Invocation, RequestOptions, CONDITIONAL_REQUESTS, VERB_CONDITIONAL_REQUESTS};
 use restact::problem::Problem;
 use restact::route::{check_route, resolve_route_kind, route_matches_template, CatalogEntry, RouteKind};
 use restact::testing::{json_reply, mock_router, problem_reply, MockHost};
@@ -37,7 +37,14 @@ async fn discovery_host() -> MockHost {
 }
 
 fn entry(host: usize, route: &str, kind: VerbKind) -> CatalogEntry {
-    CatalogEntry { host, route: route.into(), kind, wrapped_input: false, declared_output_schema: false }
+    CatalogEntry {
+        host,
+        route: route.into(),
+        kind,
+        wrapped_input: false,
+        own_query: false,
+        declared_output_schema: false,
+    }
 }
 
 #[tokio::test]
@@ -130,9 +137,11 @@ async fn invoke_method_mapping_problems_and_unsafe_routes() {
 fn request_options_and_problem_rfc9457_parsing() {
     let options = RequestOptions { if_match: Some("\"v1\"".into()), ..RequestOptions::default() };
     assert!(!options.is_empty() && RequestOptions::default().is_empty());
-    let err = options.check_advertised(&[], &[CONDITIONAL_REQUESTS]).unwrap_err();
+    let err = options.check_advertised(&[], &[CONDITIONAL_REQUESTS], VERB_CONDITIONAL_REQUESTS).unwrap_err();
     assert!(err.contains("conditional-requests") && err.contains("the write was not sent"), "{err}");
-    options.check_advertised(&[CONDITIONAL_REQUESTS.into()], &[CONDITIONAL_REQUESTS]).unwrap();
+    options
+        .check_advertised(&[CONDITIONAL_REQUESTS.into()], &[CONDITIONAL_REQUESTS], VERB_CONDITIONAL_REQUESTS)
+        .unwrap();
 
     // Full RFC 9457 problem+json.
     let body = br#"{"type":"https://restact.dev/p/budget","title":"CPU budget exhausted","status":429,"detail":"out of fuel","restact_code":"cpu-budget","restact_verb":":summarize"}"#;

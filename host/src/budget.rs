@@ -2,10 +2,10 @@
 //! `totals` envelope.
 //!
 //! Two writers share one property, `totals`, on `<b>/state`: this module (the
-//! host, via [`ExecCtx::write_object_props_pre`]'s `If-Match`) and an embedder's
+//! host, via [`ExecCtx::write_host_row`]'s `If-Match`) and an embedder's
 //! own CAS'd writer (a data-plane `If-Match` `PUT`, or a verb-tier `set-at-if`,
-//! [`ExecCtx::object_set_at_if`]) — both funnel through
-//! `write_object_props_pre` and so serialize on the SAME per-object write lock
+//! [`ExecCtx::object_set_at_if`]) — both use the same write
+//! core and so serialize on the SAME per-object write lock
 //! (ADR-0061). Every function here reads the object fresh, mutates only the
 //! sub-members amendment §8 enumerates, carries every other sub-member (and every
 //! other key inside a `bySubject` entry) through verbatim, and retries on
@@ -208,6 +208,22 @@ fn log_budget_refusal(path: &str, what: &str, who: &[(&str, &str)]) {
     );
 }
 
+/// The members of `<b>/state` a reserve reads.
+const STATE_MEMBERS: [&str; 5] = ["totals", "periodSeconds", "ceilingCalls", "ceilingUsdMicros", "subCeilings"];
+/// The pre-envelope accrual members, refused at the top level.
+const FLAT_MEMBERS: [&str; 4] = ["periodStart", "spentUsdMicros", "calls", "bySubject"];
+
+/// Refuses a budget when a member the host needs has a value its owner may not read, wherever it is: only a member
+/// with no value is read as absent. The answer names neither member nor place (it reaches a guest); the log does.
+fn refuse_withheld(state_path: &str, withheld: &[crate::wasm_exec::Withheld]) -> Result<(), InvokeError> {
+    let needed = STATE_MEMBERS.iter().chain(&FLAT_MEMBERS);
+    let Some(members) = crate::wasm_exec::withheld_for_log(withheld, needed) else { return Ok(()) };
+    log_budget_refusal(state_path, "the budget's owner may not read members the host needs", &[("members", &members)]);
+    Err(unconfigured(format!(
+        "the budget at {state_path:?}: a member the host needs has a value its owner may not read"
+    )))
+}
+
 /// `<b>`'s per-principal sub-ceiling, from the top-level `subCeilings` property:
 /// `{"<principal>": {"ceilingUsdMicros": "<n>"}, …}`. `Ok(None)` when the map, the
 /// caller's entry, or its `ceilingUsdMicros` is absent (bounded by the root ceiling
@@ -359,6 +375,7 @@ pub(crate) fn resolve_budget(
     // `delete` each literally `["owner"]` (D6's write-authority rule).
     let policy_raw = exec
         .object_own_policy_raw(&state_path)
+        .map_err(read_fault)?
         .ok_or_else(|| ungoverned(format!("the budget at {state_path:?} carries no `$policy` of its own")))?;
     let policy: ObjectPolicyRecord = serde_json::from_str(&policy_raw)
         .map_err(|_| ungoverned(format!("the budget at {state_path:?} carries an unparseable `$policy`")))?;
@@ -371,14 +388,15 @@ pub(crate) fn resolve_budget(
     // Read `state` AS its own owner (the setuid idiom) to see `totals` and the
     // rest of the top-level configuration.
     let owner_principal = registrant_principal(&owner);
-    let attrs = exec
-        .read_object_checked(&state_path, &owner_principal)
+    let (attrs, withheld) = exec
+        .read_object_withheld(&state_path, &owner_principal)
         .map_err(read_fault)?
         .ok_or_else(|| unconfigured(format!("the budget at {state_path:?} is unreadable even as its own owner")))?;
+    refuse_withheld(&state_path, &withheld)?;
 
     // Amendment §8: a pre-migration flat spelling is refused, never silently
     // read as though it were the envelope.
-    for legacy in ["periodStart", "spentUsdMicros", "calls", "bySubject"] {
+    for legacy in FLAT_MEMBERS {
         if attrs.contains_key(legacy) {
             return Err(unconfigured(format!(
                 "the budget at {state_path:?} carries a top-level `{legacy}` — the pre-§8 flat \
@@ -491,10 +509,11 @@ pub(crate) fn reserve(
                 budget.state_path
             )));
         }
-        let (attrs, etag) = exec
-            .read_object_tagged_checked(&budget.state_path, &owner_principal)
+        let (attrs, etag, withheld) = exec
+            .read_object_tagged_withheld(&budget.state_path, &owner_principal)
             .map_err(read_fault)?
             .ok_or_else(|| unconfigured(format!("the budget at {:?} disappeared mid-call", budget.state_path)))?;
+        refuse_withheld(&budget.state_path, &withheld)?;
         let mut env = parse_totals(&attrs, &budget.state_path)?;
         // Validate every owner-written ceiling at every tier, before any write (#882).
         let period_seconds = attr_dec(&attrs, &budget.state_path, "periodSeconds")?;
@@ -579,7 +598,7 @@ pub(crate) fn reserve(
 
         let mut incoming = BTreeMap::new();
         incoming.insert("totals".to_string(), serde_json::Value::from(serialize_totals(&env)?));
-        match exec.write_object_props_pre(
+        match exec.write_host_row(
             &budget.state_path,
             &owner_principal,
             incoming,
@@ -598,7 +617,14 @@ pub(crate) fn reserve(
                             principal: req.principal,
                         });
                     }
-                    Err(_row_refused) => {
+                    Err(row_refused) => {
+                        // The code only: a refusal's detail can name a subject or a stored value.
+                        let code = crate::http_util::invoke_error_parts(row_refused).1;
+                        log_budget_refusal(
+                            &budget.state_path,
+                            "the ledger row's write was refused",
+                            &[("code", &code)],
+                        );
                         // The ledger's own governance excludes the owner — the
                         // budget's ledger is part of its governance (§8). Release
                         // the reservation before refusing, so a misgoverned
@@ -783,12 +809,8 @@ fn reconcile_totals(
 
         let mut incoming = BTreeMap::new();
         incoming.insert("totals".to_string(), serde_json::Value::from(serialize_totals(&env)?));
-        match exec.write_object_props_pre(
-            &budget.state_path,
-            owner_principal,
-            incoming,
-            Some(WritePrecondition::IfMatch(etag)),
-        ) {
+        match exec.write_host_row(&budget.state_path, owner_principal, incoming, Some(WritePrecondition::IfMatch(etag)))
+        {
             Ok(_) => return Ok(()),
             Err(InvokeError::PreconditionFailed(_)) => continue,
             Err(e) => return Err(e),
@@ -1020,7 +1042,7 @@ fn birth_row(
     incoming.insert("estimate".to_string(), serde_json::Value::from("true".to_string()));
     incoming.insert("cacheState".to_string(), serde_json::Value::from("unknown".to_string()));
     incoming.insert("reservedAt".to_string(), serde_json::Value::from(now_ms.to_string()));
-    exec.write_object_props_pre(&row_path, owner_principal, incoming, None).map(|_| ())
+    exec.write_host_row(&row_path, owner_principal, incoming, None).map(|_| ())
 }
 
 /// The compensating write when a reservation must be undone before it ever
@@ -1127,12 +1149,8 @@ fn release_reservation(
 
         let mut incoming = BTreeMap::new();
         incoming.insert("totals".to_string(), serde_json::Value::from(serialize_totals(&env)?));
-        match exec.write_object_props_pre(
-            &budget.state_path,
-            owner_principal,
-            incoming,
-            Some(WritePrecondition::IfMatch(etag)),
-        ) {
+        match exec.write_host_row(&budget.state_path, owner_principal, incoming, Some(WritePrecondition::IfMatch(etag)))
+        {
             Ok(_) => return Ok(()),
             Err(InvokeError::PreconditionFailed(_)) => continue,
             Err(e) => return Err(e),
@@ -1224,8 +1242,7 @@ fn release_row(
         incoming.insert("cacheState".to_string(), serde_json::Value::from("unknown".to_string()));
         incoming.insert("released".to_string(), serde_json::Value::from("true".to_string()));
         incoming.insert("releasedAt".to_string(), serde_json::Value::from(now_ms.to_string()));
-        match exec.write_object_props_pre(&row_path, owner_principal, incoming, Some(WritePrecondition::IfMatch(etag)))
-        {
+        match exec.write_host_row(&row_path, owner_principal, incoming, Some(WritePrecondition::IfMatch(etag))) {
             Ok(_) => return Ok(()),
             Err(InvokeError::PreconditionFailed(_)) => continue,
             Err(e) => return Err(e),
@@ -1265,8 +1282,7 @@ fn stamp_folded_rows(
         incoming.insert("estimate".to_string(), serde_json::Value::from("true".to_string()));
         incoming.insert("folded".to_string(), serde_json::Value::from("true".to_string()));
         incoming.insert("foldedAt".to_string(), serde_json::Value::from(now_ms.to_string()));
-        let _ =
-            exec.write_object_props_pre(&row_path, owner_principal, incoming, Some(WritePrecondition::IfMatch(etag)));
+        let _ = exec.write_host_row(&row_path, owner_principal, incoming, Some(WritePrecondition::IfMatch(etag)));
     }
 }
 
@@ -1316,8 +1332,7 @@ fn update_row(
         incoming.insert("estimate".to_string(), serde_json::Value::from(estimate_flag.to_string()));
         incoming.insert("cacheState".to_string(), serde_json::Value::from(cache_state.to_string()));
         incoming.insert("reconciledAt".to_string(), serde_json::Value::from(now_ms.to_string()));
-        match exec.write_object_props_pre(&row_path, owner_principal, incoming, Some(WritePrecondition::IfMatch(etag)))
-        {
+        match exec.write_host_row(&row_path, owner_principal, incoming, Some(WritePrecondition::IfMatch(etag))) {
             Ok(_) => return Ok(()),
             Err(InvokeError::PreconditionFailed(_)) => continue,
             Err(e) => return Err(e),
@@ -1950,7 +1965,8 @@ mod tests {
             let owner = e.ctx().object_owner("ws/b/ledger/1").unwrap().expect("the row has an $owner");
             assert_eq!(owner, "alice", "the row's $owner is state's own $owner (first-writer-owns)");
 
-            let policy_raw = e.ctx().object_own_policy_raw("ws/b/ledger/1").expect("the row has its own $policy");
+            let policy_raw =
+                e.ctx().object_own_policy_raw("ws/b/ledger/1").expect("readable").expect("the row has its own $policy");
             let policy: ObjectPolicyRecord = serde_json::from_str(&policy_raw).expect("the row's $policy parses");
             assert_eq!(
                 policy.read,
@@ -2664,7 +2680,8 @@ mod tests {
             let r = reserve(e.ctx(), &b, req("bob", 1, 250), WALL, 0, FOLD_AFTER).expect("admitted");
             // Delete the row to simulate a crash between the reserve CAS and the row
             // write — the accounting still lands, the ledger keeps a hole.
-            e.object_delete("ws/b/ledger/1", &owner_p("alice"), false, None).expect("delete the row");
+            e.object_delete("ws/b/ledger/1", &owner_p("alice"), crate::wasm_exec::CascadeMode::None, None)
+                .expect("delete the row");
             let _ = r;
             reserve(e.ctx(), &b, req("carol", 0, 0), WALL, FOLD_AFTER, FOLD_AFTER).expect("admitted, folds seq 1");
             let end = read_totals(&e, "ws/b", "alice");
@@ -2766,7 +2783,8 @@ mod tests {
             // always owns a row it just birthed), so the row is deleted outright
             // to stand in for "the row is gone" by ANY means — the totals side
             // must not care why.
-            e.object_delete("ws/b/ledger/1", &owner_p("alice"), false, None).expect("row deleted");
+            e.object_delete("ws/b/ledger/1", &owner_p("alice"), crate::wasm_exec::CascadeMode::None, None)
+                .expect("row deleted");
 
             // actual (200) != estimate (500) so a spurious second correction is
             // visible as a non-zero delta, not masked by a zero-magnitude one.
@@ -4166,6 +4184,256 @@ mod tests {
         crate::tests::test_support::run_cases!(
             fold_expireds_own_prune_call_bounds_a_reserve_only_workload_s1,
             budget_plane_sequence_property_holds_the_oracle_over_320_random_sequences,
+        );
+    }
+
+    // ---- a stored member the budget's owner may not read ----------------------
+
+    /// Every member of `<b>/state` the host reads, the pre-envelope ones it refuses included.
+    fn full_state() -> crate::store::Attrs {
+        BTreeMap::from([
+            ("totals".to_string(), json!(totals_str(&base_totals(0)))),
+            ("periodSeconds".to_string(), json!("3600")),
+            ("ceilingCalls".to_string(), json!("100")),
+            ("ceilingUsdMicros".to_string(), json!("100000")),
+            ("subCeilings".to_string(), json!(json!({"bob": {"ceilingUsdMicros": "100000"}}).to_string())),
+            ("note".to_string(), json!("n")),
+        ])
+    }
+
+    fn hide_from_owner(e: &WasmtimeExecutor, member: &str) {
+        let read = vec![crate::policy::Subject::Sub("carol".into())];
+        crate::tests::test_support::declare_members(e, "ws/{b}/state:edit", &[member], read);
+    }
+
+    /// The one refusal, whatever the member: `budget-unconfigured`, the member only in the log.
+    fn assert_withheld(member: &str, r: Result<(), InvokeError>, events: &[(String, String)]) -> String {
+        let e = r.expect_err(member);
+        assert_eq!(refused_code(&e), BUDGET_UNCONFIGURED, "{member}");
+        let detail = refused_detail(&e).to_string();
+        assert!(!detail.contains(member), "the answer names {member}: {detail}");
+        let line = events
+            .iter()
+            .find(|(t, _)| t == crate::telemetry::facade::TARGET_GUEST_AUDIT_LLM)
+            .unwrap_or_else(|| panic!("{member}: no log line: {events:?}"));
+        assert!(line.1.contains(&format!("members='{member}'")) && line.1.contains("ws/b/state"), "{}", line.1);
+        detail
+    }
+
+    #[test]
+    fn a_stored_budget_member_the_owner_may_not_read_cases() {
+        const MEMBERS: [&str; 5] = ["totals", "periodSeconds", "ceilingCalls", "ceilingUsdMicros", "subCeilings"];
+        fn resolve_refuses_each_member_without_naming_it() {
+            let mut details = std::collections::BTreeSet::new();
+            for member in MEMBERS.into_iter().chain(["periodStart", "spentUsdMicros", "calls", "bySubject"]) {
+                let e = exec();
+                let mut state = full_state();
+                state.entry(member.to_string()).or_insert(json!("0"));
+                seed_state(&e, "ws/b", "alice", state);
+                hide_from_owner(&e, member);
+                let (r, events) =
+                    crate::tests::test_support::logged(|| resolve_budget(e.ctx(), Some("ws/b"), "alice").map(|_| ()));
+                details.insert(assert_withheld(member, r, &events));
+            }
+            assert_eq!(details.len(), 1, "one answer for every member: {details:?}");
+        }
+        /// The declaration lands between the resolve and the reserve: the reserve reads the record again.
+        fn reserve_refuses_each_member_and_writes_nothing() {
+            for tier in [0, 1] {
+                for member in MEMBERS {
+                    let store: Arc<dyn crate::store::Store> = Arc::new(MemStore::new());
+                    let e = WasmtimeExecutor::new(store.clone()).expect("executor");
+                    let stored = || store.get_attrs("ws/b/state").expect("state");
+                    seed_state(&e, "ws/b", "alice", full_state());
+                    let b = resolve_budget(e.ctx(), Some("ws/b"), "alice").expect("resolves");
+                    hide_from_owner(&e, member);
+                    let before = stored();
+                    let (r, events) = crate::tests::test_support::logged(|| {
+                        reserve(e.ctx(), &b, req("bob", tier, 10), WALL, 1_000, FOLD_AFTER).map(|_| ())
+                    });
+                    assert_withheld(member, r, &events);
+                    assert_eq!(stored(), before, "{member}: a refused reserve writes nothing");
+                }
+            }
+        }
+        /// The wider pattern's list leaves the owner out, the other one does not: the member is withheld.
+        fn resolve_refuses_a_member_one_of_two_declarations_hides() {
+            let e = exec();
+            seed_state(&e, "ws/b", "alice", full_state());
+            hide_from_owner(&e, "ceilingCalls");
+            let public = vec![crate::policy::Subject::Public];
+            crate::tests::test_support::declare_members(&e, "ws/b/state:open", &["ceilingCalls"], public);
+            let (r, events) =
+                crate::tests::test_support::logged(|| resolve_budget(e.ctx(), Some("ws/b"), "alice").map(|_| ()));
+            assert_withheld("ceilingCalls", r, &events);
+        }
+        fn a_readable_record_and_an_unstored_member_are_as_before() {
+            // `note` is stored and not the host's; the ceilings are declared but not stored.
+            for (state, hidden) in [
+                (full_state(), "note"),
+                (BTreeMap::from([("totals".to_string(), json!(totals_str(&base_totals(0))))]), "ceilingCalls"),
+                (BTreeMap::from([("totals".to_string(), json!(totals_str(&base_totals(0))))]), "periodSeconds"),
+            ] {
+                let e = exec();
+                seed_state(&e, "ws/b", "alice", state);
+                hide_from_owner(&e, hidden);
+                let b = resolve_budget(e.ctx(), Some("ws/b"), "alice").expect(hidden);
+                reserve(e.ctx(), &b, req("bob", 1, 10), WALL, 1_000, FOLD_AFTER).expect(hidden);
+            }
+        }
+        /// A reservation made while the record was readable still settles.
+        fn an_open_reservation_reconciles_after_a_ceiling_became_unreadable() {
+            let e = exec();
+            seed_state(&e, "ws/b", "alice", full_state());
+            let b = resolve_budget(e.ctx(), Some("ws/b"), "alice").expect("resolves");
+            let r = reserve(e.ctx(), &b, req("bob", 1, 10), WALL, 1_000, FOLD_AFTER).expect("admitted");
+            hide_from_owner(&e, "ceilingUsdMicros");
+            reconcile(e.ctx(), &b, r, ReconcileOutcome::Tier1, WALL, 2_000, FOLD_AFTER).expect("settles");
+            assert_eq!(json_dec0(&read_totals(&e, "ws/b", "alice"), "spentUsdMicros"), 10);
+        }
+        crate::tests::test_support::run_cases!(
+            resolve_refuses_each_member_without_naming_it,
+            reserve_refuses_each_member_and_writes_nothing,
+            resolve_refuses_a_member_one_of_two_declarations_hides,
+            a_readable_record_and_an_unstored_member_are_as_before,
+            an_open_reservation_reconciles_after_a_ceiling_became_unreadable,
+        );
+    }
+
+    // ---- an inherited value or a default the budget's owner may not read -------
+
+    #[test]
+    fn a_budget_value_from_elsewhere_the_owner_may_not_read_cases() {
+        use crate::policy::Subject;
+        use crate::tests::fault_store_tests::FaultStore;
+        const OPEN: &str = r#"{"read":["public"],"write":["owner"],"delete":["owner"]}"#;
+        const CLOSED: &str = r#"{"read":["owner"],"write":["owner"],"delete":["owner"]}"#;
+        /// Below the estimate of the reservation, and far above it.
+        const LIMIT: &str = "5";
+        const WIDE: &str = "100000";
+
+        struct Placed {
+            what: &'static str,
+            /// `$policy` and `ceilingUsdMicros` of `ws/b`, which carol owns.
+            above: Option<(&'static str, &'static str)>,
+            read: Subject,
+            default: Option<&'static str>,
+            logged: &'static str,
+        }
+
+        /// Ceilings alice may not read on her own budget.
+        fn hidden() -> [Placed; 4] {
+            let inherited = "ceilingUsdMicros(inherited:ws/b)";
+            [
+                Placed {
+                    what: "default",
+                    above: None,
+                    read: Subject::Sub("carol".into()),
+                    default: Some(LIMIT),
+                    logged: "ceilingUsdMicros(default)",
+                },
+                Placed {
+                    what: "closed ancestor",
+                    above: Some((CLOSED, LIMIT)),
+                    read: Subject::Public,
+                    default: None,
+                    logged: inherited,
+                },
+                Placed {
+                    what: "read list",
+                    above: Some((OPEN, LIMIT)),
+                    read: Subject::Sub("carol".into()),
+                    default: None,
+                    logged: inherited,
+                },
+                Placed {
+                    what: "wider default",
+                    above: Some((CLOSED, LIMIT)),
+                    read: Subject::Public,
+                    default: Some(WIDE),
+                    logged: inherited,
+                },
+            ]
+        }
+
+        /// alice's budget with no ceiling of its own; [`declare`] adds the declaration.
+        fn budget_under(p: &Placed) -> (Arc<FaultStore>, WasmtimeExecutor) {
+            let store = FaultStore::new(Arc::new(MemStore::new()));
+            let e = WasmtimeExecutor::new(store.clone()).expect("executor");
+            let mut state = full_state();
+            state.remove("ceilingUsdMicros");
+            state.remove("subCeilings");
+            seed_state(&e, "ws/b", "alice", state);
+            if let Some((policy, value)) = p.above {
+                let attrs = [("$owner", "carol"), ("$policy", policy), ("ceilingUsdMicros", value)];
+                let attrs = attrs.map(|(k, v)| (k.to_string(), json!(v))).into();
+                crate::store::Store::put_attrs(&*store, "ws/b", &attrs).expect("seed");
+            }
+            (store, e)
+        }
+        fn declare(e: &WasmtimeExecutor, p: &Placed) {
+            let route = "ws/{b}/state:edit";
+            crate::tests::test_support::declare_inherited(e, route, &["ceilingUsdMicros"], p.read.clone(), p.default);
+        }
+        fn assert_refused(p: &Placed, r: Result<(), InvokeError>, events: &[(String, String)]) -> String {
+            let e = r.expect_err(p.what);
+            assert_eq!(refused_code(&e), BUDGET_UNCONFIGURED, "{}", p.what);
+            let logged = format!("members='{}'", p.logged);
+            let named = |(t, m): &(String, String)| {
+                t == crate::telemetry::facade::TARGET_GUEST_AUDIT_LLM && m.contains(&logged) && m.contains("ws/b/state")
+            };
+            assert!(events.iter().any(named), "{}: {events:?}", p.what);
+            refused_detail(&e).to_string()
+        }
+
+        fn it_refuses_the_resolve_with_the_answer_for_a_stored_member() {
+            let e = exec();
+            seed_state(&e, "ws/b", "alice", full_state());
+            hide_from_owner(&e, "periodSeconds");
+            let stored = resolve_budget(e.ctx(), Some("ws/b"), "alice").map(|_| ()).expect_err("stored and hidden");
+            for p in hidden() {
+                let (store, e) = budget_under(&p);
+                declare(&e, &p);
+                let from = store.get_attrs_log().len();
+                let (r, events) =
+                    crate::tests::test_support::logged(|| resolve_budget(e.ctx(), Some("ws/b"), "alice").map(|_| ()));
+                assert_eq!(assert_refused(&p, r, &events), refused_detail(&stored), "{}", p.what);
+                let reads = store.get_attrs_log()[from..].iter().filter(|x| *x == "ws/b").count();
+                assert_eq!(reads, 1, "{}: the ancestor is read once", p.what);
+            }
+        }
+        fn it_refuses_the_reserve_and_writes_nothing() {
+            for p in hidden() {
+                let (store, e) = budget_under(&p);
+                let stored = || crate::store::Store::get_attrs(&*store, "ws/b/state").expect("state");
+                let b = resolve_budget(e.ctx(), Some("ws/b"), "alice").expect("resolves");
+                declare(&e, &p);
+                let before = stored();
+                let (r, events) = crate::tests::test_support::logged(|| {
+                    reserve(e.ctx(), &b, req("bob", 1, 10), WALL, 1_000, FOLD_AFTER).map(|_| ())
+                });
+                assert_refused(&p, r, &events);
+                assert_eq!(stored(), before, "{}: a refused reserve writes nothing", p.what);
+            }
+        }
+        fn a_ceiling_the_owner_may_read_binds_as_before() {
+            for (what, above, default) in [
+                ("default", None, Some(LIMIT)),
+                ("ancestor", Some((OPEN, LIMIT)), None),
+                ("nearest", Some((OPEN, LIMIT)), Some(WIDE)),
+            ] {
+                let p = Placed { what, above, read: Subject::Public, default, logged: "" };
+                let (_, e) = budget_under(&p);
+                declare(&e, &p);
+                let b = resolve_budget(e.ctx(), Some("ws/b"), "alice").expect(what);
+                let r = reserve(e.ctx(), &b, req("bob", 1, 10), WALL, 1_000, FOLD_AFTER).map(|_| ());
+                assert_eq!(refused_code(&r.expect_err(what)), BUDGET_EXHAUSTED, "{what}");
+            }
+        }
+        crate::tests::test_support::run_cases!(
+            it_refuses_the_resolve_with_the_answer_for_a_stored_member,
+            it_refuses_the_reserve_and_writes_nothing,
+            a_ceiling_the_owner_may_read_binds_as_before,
         );
     }
 }

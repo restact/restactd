@@ -326,6 +326,23 @@ hot_setup_cases! {
     typedarray_to_locale_string_wide_results_in_a_loop => "var u = new Uint8Array(2000), r = String.fromCharCode(256).repeat(2000); Number.prototype.toLocaleString = function () { return r; };", "for (;;) { u.toLocaleString(); }";
 }
 
+// Atomics: each operation is constant work, so the loop around it must keep reading the clock, and none may block.
+hot_setup_cases! {
+    atomics_add_in_a_loop => "var a = new Int32Array(new SharedArrayBuffer(8));", "for (;;) { Atomics.add(a, 0, 1); }";
+    atomics_bigint_compare_exchange_in_a_loop => "var a = new BigInt64Array(new SharedArrayBuffer(8));", "for (;;) { Atomics.compareExchange(a, 0, 0n, 1n); }";
+    atomics_notify_in_a_loop => "var a = new Int32Array(new SharedArrayBuffer(8));", "for (;;) { Atomics.notify(a, 0); }";
+    atomics_pause_in_a_loop => "", "for (;;) { Atomics.pause(); }";
+}
+// Building the TypeError costs over the ceiling whatever threw it (`try_throw` in POLL-INVENTORY.md).
+fn atomics_wait_refused_in_a_loop() {
+    hot_checked(
+        "atomics_wait_refused_in_a_loop",
+        "var a = new Int32Array(new SharedArrayBuffer(8)); for (;;) { try { Atomics.wait(a, 0, 0); } catch (e) {} }",
+        MIN_FUEL_PER_TICK,
+        false,
+    );
+}
+
 fn deadline(name: &str, body: &str) {
     let Some(sh) = shared() else { return };
     let r = run(sh, &format!("function invoke(i){{ {WARMUP}log('hot'); {body} }}"), Some(DEADLINE_READS));
@@ -3279,5 +3296,16 @@ fn builtin_deadline_batch_10() {
         json_stringify_output_of_a_wide_string_keeps_every_character,
         json_stringify_output_of_keys_values_and_string_objects,
         json_stringify_output_with_indent_and_replacer_is_unchanged,
+    );
+}
+
+#[test]
+fn builtin_deadline_batch_atomics() {
+    batch!(
+        atomics_add_in_a_loop,
+        atomics_bigint_compare_exchange_in_a_loop,
+        atomics_notify_in_a_loop,
+        atomics_pause_in_a_loop,
+        atomics_wait_refused_in_a_loop,
     );
 }

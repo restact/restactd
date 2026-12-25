@@ -123,7 +123,7 @@ pub(crate) fn verb_meta_json(vi: &crate::registry::VerbInfo) -> serde_json::Valu
 /// `shape` call, reads the store at most once per distinct `readers:` path.
 pub(crate) struct RequestReaders<'a> {
     inner: &'a dyn crate::policy::ReadersResolver,
-    seen: std::cell::RefCell<std::collections::HashMap<String, bool>>,
+    seen: std::cell::RefCell<std::collections::HashMap<String, crate::policy::Decision>>,
 }
 
 impl<'a> RequestReaders<'a> {
@@ -133,7 +133,7 @@ impl<'a> RequestReaders<'a> {
 }
 
 impl crate::policy::ReadersResolver for RequestReaders<'_> {
-    fn principal_can_read(&self, path: &str, principal: &Principal) -> bool {
+    fn principal_can_read(&self, path: &str, principal: &Principal) -> crate::policy::Decision {
         if let Some(v) = self.seen.borrow().get(path) {
             return *v;
         }
@@ -154,9 +154,19 @@ pub(crate) fn visible_descriptors(state: &AppState, principal: &Principal) -> Ve
         .exec
         .descriptors()
         .into_iter()
-        .filter(|vi| vi.requires.iter().all(|t| advertised.as_ref().is_some_and(|a| a.contains(t.as_str()))))
-        .filter(|vi| vi.policy.visible_to(principal, &readers))
+        .filter(|vi| listed_to(&vi.requires, &vi.policy, advertised.as_deref(), principal, &readers))
         .collect()
+}
+
+/// Whether discovery lists a verb with these `requires` and this policy to `principal`.
+pub(crate) fn listed_to(
+    requires: &[String],
+    policy: &crate::policy::Policy,
+    advertised: Option<&std::collections::BTreeSet<String>>,
+    principal: &Principal,
+    readers: &dyn crate::policy::ReadersResolver,
+) -> bool {
+    requires.iter().all(|t| advertised.is_some_and(|a| a.contains(t.as_str()))) && policy.visible_to(principal, readers)
 }
 
 /// [`visible_descriptors`] plus the secrets mount's server-provided `seal`, for the callers its HTTP edge does not
@@ -403,6 +413,9 @@ pub(crate) fn service_config_json(state: &AppState) -> serde_json::Value {
         // `Restact-Write-Scope` request field (ADR-0187): a caller bounds every write its call tree makes as it.
         // Unconditional, with no off-switch.
         "invocation-write-scope",
+        // `DELETE /act/<obj>?_cascade=refuse` (ADR-0219): both binding modes and no off-switch, since the
+        // parameter can only refuse.
+        "delete-refuse-cascade",
     ];
     if !langs.is_empty() {
         features.push("source-languages");
@@ -531,6 +544,10 @@ pub(crate) fn service_config_json(state: &AppState) -> serde_json::Value {
     if crate::wasm_exec::consistency_from_env() != "atomic-invocation" {
         features.push("object-cas");
     }
+    // `object.delete` / `object.delete-at`: read from the executor's switch that also gates the upload refusal.
+    if state.exec.object_delete_supported() {
+        features.push("object-delete");
+    }
     // ADR-0087 D7: a secrets mount is in service. Pushed iff `RESTACT_SECRETS_URL`
     // + `RESTACT_SECRETS_MOUNT` are both configured AND the backend passed its
     // boot-time `ping()` (D3 makes those the same condition — a misconfigured or
@@ -608,6 +625,11 @@ pub(crate) fn service_config_json(state: &AppState) -> serde_json::Value {
     // every gate reads, so a stored HTTP verb is refused and hidden when it is off.
     if state.http_verbs.is_some() {
         features.push(crate::http_verb::TOKEN_HANDLERS);
+        // Declared query parameters ride the same switch: one field decides both (restactd#2206).
+        features.push(crate::http_verb::TOKEN_QUERY);
+        // Both are served by the same switch: the frame resolves a relative `Location` and answers `api-root`.
+        features.push(crate::http_verb::TOKEN_RELATIVE_LOCATION);
+        features.push(crate::http_verb::TOKEN_API_ROOT);
     }
     // Webhook verification (ADR-0161 D17): on exactly when the verifier is wired, the field the entry gate reads.
     if state.http_verbs.as_ref().is_some_and(|c| c.webhooks.is_some()) {
@@ -727,8 +749,7 @@ pub(crate) fn service_config_json(state: &AppState) -> serde_json::Value {
 // A server-provided (native) verb is exempt from the memory and compute limits, so its descriptor carries
 // the wall alone; `defaultCapabilities` describes deployed verbs and keeps all three.
 fn capabilities_json(world: &str, interfaces: &[String], limits: &Limits, native: bool) -> serde_json::Value {
-    let network_access =
-        if interfaces.iter().any(|i| i.starts_with("rest-act:plugin/llm")) { "outbound" } else { "none" };
+    let network_access = if crate::wasm_exec::declares_llm(interfaces) { "outbound" } else { "none" };
     let mut caps = serde_json::json!({
         "world": world,
         "interfaces": interfaces,
@@ -904,6 +925,7 @@ pub(crate) fn verb_descriptor_json(vi: &VerbInfo) -> serde_json::Value {
         }
         desc["httpVerb"] = serde_json::json!({
             "requestHeaders": h.request_headers,
+            "requestQuery": h.request_query.iter().map(String::as_str).chain(h.request_query_any.then_some("*")).collect::<Vec<_>>(),
             "produces": produces,
             "redirects": h.redirects.as_str(),
         });
@@ -935,10 +957,9 @@ pub(crate) fn verb_descriptor_json(vi: &VerbInfo) -> serde_json::Value {
             .data_properties
             .iter()
             .map(|p| {
-                let mut v =
-                    serde_json::to_value(store::PropertyDefRecord::from_def(p)).unwrap_or(serde_json::Value::Null);
+                let mut v = serde_json::to_value(store::PropertyDefRecord::without_default(p))
+                    .unwrap_or(serde_json::Value::Null);
                 if let Some(obj) = v.as_object_mut() {
-                    obj.remove("default");
                     obj.remove("acl");
                 }
                 v
@@ -1066,7 +1087,8 @@ mod tests {
                 default: None,
                 inherit: false,
                 acl: crate::policy::PropAcl::default_acl(),
-            }],
+            }
+            .into()],
             runs_as_owner: true,
             invoker_grant: true,
             description: Some("Every conditional member set at once.".to_string()),
@@ -1120,7 +1142,7 @@ mod tests {
         let state = fresh_state();
         let req = Request::builder()
             .method("POST")
-            .uri("/act/modules?verb=t9:probe&input_schema=%7B%22type%22%3A%22object%22%7D&output_schema=%7B%22type%22%3A%22string%22%7D")
+            .uri("/act/modules?verb=t9:probe&kind=action&input_schema=%7B%22type%22%3A%22object%22%7D&output_schema=%7B%22type%22%3A%22string%22%7D")
             .header(header::CONTENT_TYPE, "application/wasm")
             .body(Body::from(crate::tests::link_at_deploy_tests::verb_component("")))
             .unwrap();

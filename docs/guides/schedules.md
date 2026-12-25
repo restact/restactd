@@ -64,7 +64,7 @@ A schedule record also says how its last run went and when the next is due:
 {"id":"sch-0-AdKFRNknAN1IU5xghK6QBA","kind":"schedule","intervalSeconds":10,"lastFiredAt":1792341663,"nextFireAt":1792341673,"lastOutcome":"error","lastError":{"code":"trap","at":1792341663},"consecutiveFailures":3,"owner":"anonymous","target":"heartbeat:tick"}
 ```
 
-`lastOutcome` is `ok`, `error` or `skipped`. `consecutiveFailures` counts failed runs in a row and an `ok` resets it. `lastError.code` is a standard error code such as `trap` or `timeout`; if the action fails with a code of its own you see `application-error`, if the host failed you see `internal`, and the message is never kept. `lastError` stays after a later `ok`; only `lastOutcome` and `consecutiveFailures` change. `skipped` means the host did not run the action, because you were over quota (`quota`), the delegation behind the registration ended (`delegation-bound`), or the target's code, or the code of a verb it composes, was written under a delegation (`delegation-bound`; the paragraph on lent authority below says how to find that verb); it leaves the failure count alone. Subscriptions carry the same members, without `nextFireAt`. You cannot set any of them.
+`lastOutcome` is `ok`, `error` or `skipped`. `consecutiveFailures` counts failed runs in a row and an `ok` resets it. `lastError.code` is a standard error code such as `trap` or `timeout`; a script that does not catch an error gives `script-error`, if the action fails with a code of its own you see `application-error`, if the host failed you see `internal`, and the message is never kept. `lastError` stays after a later `ok`; only `lastOutcome` and `consecutiveFailures` change. `skipped` means the host did not run the action, because you were over quota (`quota`), the delegation behind the registration ended (`delegation-bound`), or the target's code, or the code of a verb it composes, was written under a delegation (`delegation-bound`; the paragraph on lent authority below says how to find that verb); it leaves the failure count alone. Subscriptions carry the same members, without `nextFireAt`. You cannot set any of them.
 
 Registration is validated up front:
 
@@ -74,6 +74,7 @@ Registration is validated up front:
 | a `target` that is not a deployed verb | `400`, `target 'nope:x' does not resolve to a deployed verb` |
 | a `target` that is a function | `400`; only actions can be scheduled |
 | any create while the host is busy with reads | `503` with `Retry-After: 1`; nothing was registered, so retry it |
+| any create whose store write fails | `503` with no `Retry-After`; the outcome is unknown, so list your registrations before repeating it (with PostgreSQL, wait a minute first: the list can lag by `RESTACT_PG_RESYNC_INTERVAL_SECS`) |
 
 ## 3. Register a subscription
 
@@ -98,7 +99,7 @@ curl -X PUT -H 'Content-Type: application/json' -d '{"color":"teal"}' http://loc
 curl http://localhost:8080/act/heartbeat
 ```
 
-The count goes up by one. The topic must exist and be readable by the person registering. Registering on a missing or unreadable object answers `404`, with the same answer in both cases. A host that is busy with reads can answer the create `503` with `Retry-After: 1`; nothing was registered, so retry it.
+The count goes up by one. The topic must exist and be readable by the person registering. Registering on a missing or unreadable object answers `404`, with the same answer in both cases. A host that is busy with reads can answer the create `503` with `Retry-After: 1`; nothing was registered, so retry it. A `503` with no `Retry-After` leaves the outcome unknown: list your subscriptions before repeating it, after the same wait with PostgreSQL.
 
 ## What the action receives
 

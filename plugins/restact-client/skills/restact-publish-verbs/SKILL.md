@@ -84,7 +84,7 @@ description: Publish, update, and manage verbs on a REST:ACT (restact) server. U
        --exec public      # a new verb is born owner-only; --exec public lets other callers run it
    restact deploy ./look.js --verb 'rooms/{id}:look' --kind function \
        --lib ./_lib.js
-   restact deploy ./sum.js --verb docs:summarize \
+   restact deploy ./sum.js --verb docs:summarize --kind action \
        --calls docs:wordCount
    restact deploy ./wc2.js --verb docs:wordCount --update   # replace code
    ```
@@ -97,16 +97,16 @@ description: Publish, update, and manage verbs on a REST:ACT (restact) server. U
    `--input-schema FILE`, `--output-schema FILE` (JSON Schema 2020-12, host feature
    `verb-schemas`), `--fuel`, `--mem-mb`, `--wall-ms`, `--runs-as owner|caller`,
    `--allow <cap>` (needed for `event`, `llm`, `webhook`), `--deny <cap>`, `--create-only`, and for an HTTP-shaped verb `--http`,
-   `--request-header`, `--http-produces`, `--redirects` (host feature `verb-http-handler`). `--update` replaces only the code and takes no other option except `--lib`. A deploy of an existing route without `--update` resets every option it leaves out (the policy, the data-property declarations and the capability grants are kept); `restact deploy` warns on stderr, naming the flags, before it does.
+   `--request-header`, `--request-query` (feature `verb-http-query`), `--http-produces`, `--redirects` (host feature `verb-http-handler`). `--update` replaces only the code and takes no other option except `--lib`; where the verb is only inherited, it creates your own definition and says `created`. A deploy of an existing route without `--update` resets every option it leaves out (the policy, the data-property declarations and the capability grants are kept); `restact deploy` warns on stderr, naming the flags, before it does.
 
    Raw form and every query param (`kind`, `calls`, `produces`, `lang`, `fuel`,
    `mem_mb`, `wall_ms`, `runs_as`, `exec`, `object/compose=deny`, `event/llm/webhook=allow`, and the
-   HTTP-verb `http`, `request_headers`, `http_produces`, `redirects`, `verify`, `verify_secret` (`references/verifiers.md`); `runs_as` is `owner|caller`, default `caller`):
+   HTTP-verb `http`, `request_headers`, `request_query`, `http_produces`, `redirects`, `verify`, `verify_secret` (`references/verifiers.md`); `runs_as` is `owner|caller`, default `caller`):
    `references/publish-options.md`.
 4. **Test immediately** — invoke it (`restact-http-basics` skill,
    `restact call`). A `422` at deploy names the
-   syntax error; a runtime exception surfaces as `script-error` with the
-   message in the problem `detail` (your debugging channel).
+   syntax error; a runtime exception surfaces as `script-error`, with its
+   message and position in `restact_failure` when you may replace the verb.
 5. **Set policy if needed** — a new verb is owner-only on hosts advertising
    `verb-private-default` (older hosts: public-read/public-execute/owner-write);
    `exec=public` at deploy opens execution, `PUT …/policy` sets anything else:
@@ -132,7 +132,8 @@ is `500 invalid-verb-response`. `PUT :verb/code` and rollback keep the declarati
 
 - `--kind function` = pure, GET-invoked, cacheable, composable freely — and
   **enforced**: a function that writes (`obj.set`) gets `403
-  forbidden-side-effect` at runtime. Default is `action` (POST, side effects).
+  forbidden-side-effect` at runtime. `--kind action` = POST, side effects.
+  State one on every upload; there is no default.
 - Composition edges must be declared at deploy (`--calls a,b`); an undeclared
   `compose()` call is `403` at runtime. A function may only declare calls to
   functions (`400 invalid-call-graph` otherwise). Each edge's kind is recorded when the

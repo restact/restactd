@@ -11,6 +11,8 @@ Rules (rules only, no exact timeouts, so a re-tune does not touch this file):
     jobs or on their key steps, no step-level if on them, no "|| true" after their commands;
   * nothing waits on lint-test; the heavy jobs wait on `gate` and run only when it succeeded; `gate` is the
     compile gate (check-unsafe, the workspace clippy line of lint-test) and never saves the rust cache;
+  * `gate` runs on classify's `compile`, which a code draft sets, so every job that needs it also tests
+    `heavy` itself, with no ||;
   * both suites jobs build the three required guests, require both runners on the step that runs the suites,
     use their own rust-cache key and save it, from main only; no job saves the cache from a pull request;
     suites-lanes keeps its classify gates, RESTACT_LANES and its log upload;
@@ -39,6 +41,9 @@ SUITES = ("suites-host", "suites-lanes")
 GUEST_BUILDS = ("scripts/build-js-runner.sh", "scripts/build-examples.sh", "scripts/build-py-runner.sh")
 UNGATED = ("static", "plugins-static", "supply-chain")
 BASE_REF_EXPR = "${{ github.event.pull_request.base.ref }}"
+COMPILE_EXPR = "${{ steps.c.outputs.compile }}"
+GATE_IF = "${{ !cancelled() && needs.classify.outputs.compile != 'false' }}"
+HEAVY_TEST = "needs.classify.outputs.heavy!='false'"
 VERDICT_RUN = 'scripts/ci/ci-result.sh "$NEEDS"'
 GATE_CLIPPY = "cargo clippy --workspace --all-targets -- -D warnings"
 # Any || on a key step could swallow its failure (|| true, || echo ok); they need none.
@@ -205,7 +210,7 @@ def retry_rules(wf, composite=False):
 
 def makefile_rules(text):
     gates = set()
-    for m in re.finditer(r"^STATIC_GATES\s*[:+]?=(.*)$", text, re.M):
+    for m in re.finditer(r"^STATIC_GATES\s*[:+]?=(.*)$", text.replace("\\\n", " "), re.M):
         gates |= set(m.group(1).split())
     return [f"Makefile: STATIC_GATES must list {g}" for g in RETRY_GATES if g not in gates]
 
@@ -290,11 +295,16 @@ def check(wf):
         if "github.event" in str(st.get("run", "")):
             errs.append("classify: the classify-event.sh step's run must not inline an event expression (pass it through env)")
 
+    if str((job("classify").get("outputs") or {}).get("compile", "")).strip() != COMPILE_EXPR:
+        errs.append(f"classify: outputs.compile must be exactly {COMPILE_EXPR}")
     g = job("gate")
     if "classify" not in needs_of(g):
         errs.append("gate: must need classify")
-    if "needs.classify.outputs.heavy != 'false'" not in str(g.get("if", "")):
-        errs.append("gate: if must contain needs.classify.outputs.heavy != 'false'")
+    if str(g.get("if", "")).strip() != GATE_IF:
+        errs.append(f"gate: if must be exactly {GATE_IF}")
+    for n, j in jobs.items():
+        if n != "suites" and "gate" in needs_of(j) and HEAVY_TEST not in (conjuncts(j.get("if", "")) or []):
+            errs.append(f"{n}: needs gate, so its if must be a conjunction naming {HEAVY_TEST} (no ||): the gate also runs on drafts")
     unsafe = steps_running(g, "make check-unsafe")
     if not unsafe:
         errs.append("gate: must run make check-unsafe")
@@ -534,6 +544,11 @@ def mutations():
         st = step_by(w, "classify", "classify-event.sh")
         st["run"] = st["run"].replace(' "$BASE_REF"', "")
     def m_typo(w): w["jobs"]["wasm-runner"]["needs"] = ["classify", "gat"]
+    def m_gate_heavy_only(w): w["jobs"]["gate"]["if"] = "${{ !cancelled() && needs.classify.outputs.heavy != 'false' }}"
+    def m_compile_output(w): w["jobs"]["classify"]["outputs"].pop("compile")
+    def m_heavy_dropped(w): w["jobs"]["otel"]["if"] = "${{ !cancelled() && needs.gate.result == 'success' }}"
+    def m_heavy_or(w): w["jobs"]["postgres"]["if"] = "${{ !cancelled() && needs.gate.result == 'success' && needs.classify.outputs.heavy != 'false' || needs.gate.result == 'success' }}"
+    def m_new_behind_gate(w): w["jobs"]["extra"] = {"runs-on": "ubuntu-26.04", "needs": ["gate"], "timeout-minutes": 5, "if": "${{ !cancelled() && needs.gate.result == 'success' }}", "steps": [{"run": "make x"}]}
     return sorted((k, v) for k, v in locals().items() if k.startswith("m_") and callable(v))
 
 
@@ -587,6 +602,7 @@ def selftest():
             report(f"{name[2:]} is refused (ci.yml)", False, "no finding")
     gates = " ".join(RETRY_GATES)
     report("Makefile rule accepts the full list", not makefile_rules(f"STATIC_GATES := a b\nSTATIC_GATES += {gates}\n"))
+    report("Makefile rule reads a list with one gate per line", not makefile_rules("STATIC_GATES := \\\n  " + " \\\n  ".join(RETRY_GATES) + "\n"))
     report("Makefile rule refuses a missing gate", bool(makefile_rules("STATIC_GATES := a cpu-probe-test\n")))
     report("Makefile rule is not satisfied by a longer name", bool(makefile_rules(f"STATIC_GATES := {gates.replace('cpu-probe-test', 'cpu-probe-test-x')}\n")))
     return fail | tree_selftest()

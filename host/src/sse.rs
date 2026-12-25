@@ -291,7 +291,7 @@ pub(crate) async fn sse_subscribe(
             Ok(false) => {
                 return problem(StatusCode::NOT_FOUND, "not-found", format!("no readable topic at '{topic}'"), topic)
             }
-            Err(_) => return data_plane::store_fault_problem(topic),
+            Err(e) => return data_plane::read_fault_problem(topic, e),
         }
     }
     // A stream has no entity-tag to compare, so a precondition is refused, after the
@@ -336,59 +336,55 @@ pub(crate) async fn sse_subscribe(
     // (default 1 h) so a stream is never truly unbounded (it was also exempt from the
     // request timeout). A client reconnects with `Last-Event-ID` to resume.
     let max = std::time::Duration::from_secs(env_u64("RESTACT_SSE_MAX_SECS", 3600));
-    // The snapshot reads the shared log's head (and its replay) on a cross-node transport, so it takes the
-    // permit onto the blocking pool and gets it back for the later reads (ADR-0175).
-    let (bus, t) = (state.event_bus.clone(), topic.to_string());
-    let (live, read_permit) =
-        match crate::invoke::run_blocking_read_keeping(read_permit, move || bus.subscribe_live(&t, after)).await {
-            Ok(r) => r,
-            Err(j) => {
-                return problem(
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    "internal",
-                    crate::http_util::task_failed!(telemetry::facade::TARGET_EVENTS, "subscribe", j).to_string(),
-                    topic,
-                )
-            }
-        };
-    let Ok(crate::events::LiveSubscription { replay, rx, gap, head: snapshot_head, pre_head }) = live else {
-        return head_unavailable_problem(topic);
-    };
-    // ADR-0158 D6: nothing published before the latest authorization change on this topic is replayed. The
-    // ADR-0156 deletion floor is already applied inside the bus snapshot, under its lock, so the replay
-    // starts after max(cursor, deletion floor, authorization floor) (ADR-0158 D8).
-    // The snapshot fixed the replay's event set, so the read check runs again after it and the floor is read
-    // after that (ADR-0158 D7): a change between the open check and the snapshot must not leave the subscriber
-    // a replay of what was published after he lost read. Both are store reads, so they take the permit onto
-    // the blocking pool; a `?scope=subtree` stream's own head read follows under the same permit.
-    let (exec, who, t, host_topic) =
-        (state.exec.clone(), principal.clone(), topic.to_string(), crate::wasm_exec::is_host_topic(topic));
+    // The snapshot reads the shared log's head (and its replay) on a cross-node transport, and the check and
+    // the floor read the store, so all of it runs on the blocking pool under the permit (ADR-0175); a
+    // `?scope=subtree` stream's own head read follows under the same one.
+    // ADR-0158 D6/D7: nothing published before the latest authorization change on this topic is replayed. The
+    // snapshot fixes the replay's event set, so the read check runs again after it and the floor after that. The
+    // ADR-0156 deletion floor is applied inside the snapshot (ADR-0158 D8). One judged pass covers all three.
+    let (exec, bus, who, t) = (state.exec.clone(), state.event_bus.clone(), principal.clone(), topic.to_string());
+    let host_topic = crate::wasm_exec::is_host_topic(topic);
+    // Which step a failed task was in, for its detail.
+    let subscribed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let taken = subscribed.clone();
     let (checked, read_permit) = match crate::invoke::run_blocking_read_keeping(read_permit, move || {
-        let readable = if host_topic { Ok(true) } else { exec.object_directly_readable_checked(&t, &who) };
-        let floor = exec.replay_floor(&t);
-        (readable, floor)
+        let mut live = None;
+        let reader = (!host_topic).then_some(&who);
+        let read = exec.judged_topic_read(&t, reader, true, &mut || {
+            live = Some(bus.subscribe_live(&t, after));
+            taken.store(true, std::sync::atomic::Ordering::Relaxed);
+        });
+        (read, live)
     })
     .await
     {
         Ok(r) => r,
         Err(j) => {
-            return problem(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "internal",
-                crate::http_util::task_failed!(telemetry::facade::TARGET_EVENTS, "subscribe floor", j).to_string(),
-                topic,
-            )
+            let detail = if subscribed.load(std::sync::atomic::Ordering::Relaxed) {
+                crate::http_util::task_failed!(telemetry::facade::TARGET_EVENTS, "subscribe floor", j).to_string()
+            } else {
+                crate::http_util::task_failed!(telemetry::facade::TARGET_EVENTS, "subscribe", j).to_string()
+            };
+            return problem(StatusCode::INTERNAL_SERVER_ERROR, "internal", detail, topic);
         }
     };
-    let (readable, floor) = checked;
-    match readable {
+    // A refused pass drops the live subscription and both permits unused.
+    let (read, live) = checked;
+    let read = match read {
+        Ok(r) => r,
+        Err(e) => return data_plane::read_fault_problem(topic, e),
+    };
+    let Some(Ok(crate::events::LiveSubscription { replay, rx, gap, head: snapshot_head, pre_head })) = live else {
+        return head_unavailable_problem(topic);
+    };
+    match read.readable {
         Ok(true) => {}
         Ok(false) => {
             return problem(StatusCode::NOT_FOUND, "not-found", format!("no readable topic at '{topic}'"), topic)
         }
-        Err(_) => return data_plane::store_fault_problem(topic),
+        Err(e) => return data_plane::read_fault_problem(topic, e),
     }
-    let floor = match floor {
+    let floor = match read.floor {
         Ok(f) => f,
         Err(_) => return data_plane::store_fault_problem(topic),
     };
@@ -616,7 +612,10 @@ impl EventGate {
     /// nothing about any object (a floor gap does need the read), and an
     /// `onDelete` is decided from the read set it carries (ADR-0159).
     fn needs_no_read(&self, ev: &crate::events::Event) -> bool {
-        self.host_topic || (ev.name == "gap" && ev.seq == 0 && !ev.floor_gap) || ev.name == "onDelete"
+        self.host_topic
+            || (ev.name == "gap" && ev.seq == 0 && !ev.floor_gap)
+            || ev.name == "onDelete"
+            || (ev.floor_gap && ev.pre_delete_read.is_some())
     }
 
     /// The verdict of an event that [`Self::needs_no_read`], on the calling thread.

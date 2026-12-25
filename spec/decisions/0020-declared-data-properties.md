@@ -49,7 +49,11 @@ property (`GET`/`PUT …:verb/props`, JSON), persisted on the verb's `Deployment
 with the verb (so they ride the same ancestor walk). At invocation the host loads both the concrete
 (`instance`) and the `@shared/<definition-path>` (`shared`) attribute maps; reads/writes route by
 the property's declared scope and enforce the ACL/`final` rules (`prop_read`/`prop_write_check`);
-a refused write aborts the invocation (nothing persists). A per-storage-key lock serializes writers
+a write refused under a declared `acl` or `final` ends the verb's invocation with that refusal, even
+when the verb catches the error, and its uncommitted writes are dropped. A verb that composed it
+receives the refusal as an ordinary error. A foreign write that had already committed stays
+([ADR-0033](0033-object-capability-shape-and-set-at.md),
+[ADR-0061](0061-atomic-conditional-writes-and-cas.md)). A per-storage-key lock serializes writers
 so a shared counter cannot lose updates. The process-isolation worker
 ([ADR-0019](0019-process-isolation-backend.md)) carries the full principal so
 `role:`/`scope:`/`claim:` ACLs behave identically across backends.

@@ -67,8 +67,10 @@ owner-only, `403` for others).
 | `object-data-read` | verbs reading object data (`get`, `get-at`; the other reads under their own tokens); restactd advertises it with `object-data-access` |
 | `object-listing` / `object-query` | `GET /act` collection / `?filter=`+`readMask=` |
 | `object-listing-prefix` | `GET /act?prefix=<path>/` narrows the listing |
-| `binary-values` / `object-binary` / `object-binary-write` | binary object values / verb `get-bytes` / verb `set-bytes` |
+| `binary-values` / `object-binary` / `object-binary-write` | binary object values / verb `get-bytes` / verb `set-bytes` and `remove-bytes` |
+| `object-delete` | verb `delete` / `delete-at` |
 | `object-binding` | the coupled verb↔object mode (`strict`) is in effect (see `objectBinding`) |
+| `delete-refuse-cascade` | `DELETE /act/<obj>?_cascade=refuse` removes no verb: `409` `object-binding` while one would go |
 | `ancestor-creation-guard` | creating an object (or a verb) above another principal's object or verb is refused `409` `ancestor-claim` |
 | `object-policy` (+`object-policy-read`) | `$policy` on objects (+ `?meta=policy` read-back) |
 | `property-inheritance` | per-property `inherit` up the object ancestry |
@@ -102,7 +104,10 @@ owner-only, `403` for others).
 | `idempotency-key` | the host honours `Idempotency-Key` on an action (always advertised; an anonymous caller's key is ignored) |
 | `verb-schemas` | a deploy may declare `input_schema`/`output_schema` (JSON Schema 2020-12, ≤ 8 KiB each, advisory, never enforced); they appear as `inputSchema`/`outputSchema` in the verb's discovery entry and `meta`, and type `/openapi.json` and `restact mcp` tools (for an HTTP verb the declared output types `body`, not the whole tool result). Send the parameters only when this token is present |
 | `verb-owned-by-caller` | every discovery entry carries a boolean `ownedByCaller` (always advertised; ADR-0191). Absent member or token: another principal's code |
+| `verb-http-query` | with `verb-http-handler`: `request_query` on deploy, `request.query`/`query-all`, and `httpVerb.requestQuery` (names, then `*`) on the descriptor. Send `request_query` only when the token is present. The refusal of an undeclared query name on a verb call is core and has no token |
 | `verb-http-handler` | `http=true` deploys (with `request_headers`, `http_produces`, `redirects`): the verb sets its own status, `Location`, header fields and content type. `service.httpVerbs.requestHeaders` lists the request-header ceiling. An HTTP verb's descriptor carries `httpVerb` (`requestHeaders`, `produces` with its own type first, `redirects`) and lists `rest-act:plugin/request` and `/response` in `interfaces`. Send the parameters only when the token is present |
+| `verb-relative-location` | An HTTP verb's `Location` may be a relative reference, which the host resolves against the request URL and sends as a path. Offered with `verb-http-handler` |
+| `request-api-root` | An HTTP verb reads the API root's path (`request.apiRoot()`, `/act` on restactd). Offered with `verb-http-handler` |
 | `webhook-verification` | `verify=<scheme>` and `verify_secret=<ref>` deploys: the host checks a webhook's signature and replay before the verb runs. `service.httpVerbs.webhookSchemes` lists the schemes (`github`, `stripe`, `slack`, `standard-webhooks`). Send the parameters only when the token is present; see `restact-publish-verbs/references/verifiers.md` |
 | `invocation-write-scope` | a request may send `Restact-Write-Scope` (a list of object path prefixes, or `none`) to bound every write its call tree makes as the caller; a write outside it is `403 forbidden`, and the host echoes the applied scope. Send the field only when the token is present; see `http-cheatsheet.md` |
 
@@ -115,5 +120,5 @@ a bug — calling it anyway typically yields `501`, `415`, or `404`.
 vendored x-restact extension schema (`references/x-restact-extension.schema.json`)
 — useful to confirm a server is well-formed before debugging your own requests.
 
-Per-resource discovery: `OPTIONS /act/<obj>:<verb>` answers `204` with an `Allow` header (the verb's
-method and `OPTIONS`); accepted source languages are in the discovery document; `OPTIONS /act/<obj>:<verb>/<prop>` lists the Allow set.
+Per-resource discovery: `OPTIONS /act/<obj>:<verb>` answers `204` with an `Allow` header (`GET, HEAD, OPTIONS`
+for a function, `POST, OPTIONS` for an action); accepted source languages are in the discovery document; `OPTIONS /act/<obj>:<verb>/<prop>` lists the Allow set.

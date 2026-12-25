@@ -8,7 +8,13 @@ use restact::problem::Problem;
 /// The `restact_code` of a 403 from a bound delegation grant (ADR-0109 D5).
 const DELEGATION_BOUND: &str = "delegation-bound";
 
+/// Ahead of a failed verb's own text, so it cannot read as the host's words.
+const FAILURE_LABEL: &str = "restact_failure, the verb's runtime text";
+
 pub(crate) trait ProblemExt {
+    /// `line`, followed by the failed verb's runtime text when the host sent it.
+    fn with_failure(&self, line: String) -> String;
+
     /// Turn this problem into a tool-level MCP error: `CallToolResult` with
     /// `is_error = true`, `structured_content` set to the raw Problem Details JSON, and
     /// a human-readable text line first in `content` — this is a tool-call failure the
@@ -18,6 +24,13 @@ pub(crate) trait ProblemExt {
 }
 
 impl ProblemExt for Problem {
+    fn with_failure(&self, line: String) -> String {
+        match self.failure_text() {
+            Some(failure) => format!("{line}\n  {FAILURE_LABEL}: {failure}"),
+            None => line,
+        }
+    }
+
     fn into_tool_error(self) -> CallToolResult {
         let bound = self.status == Some(403) && self.restact_code.as_deref() == Some(DELEGATION_BOUND);
         let line = if bound {
@@ -32,6 +45,8 @@ impl ProblemExt for Problem {
         } else {
             format!("REST:ACT problem: {}", self.summary())
         };
+
+        let line = self.with_failure(line);
 
         let mut result = CallToolResult::structured_error(self.raw);
         result.content.insert(0, ContentBlock::text(line));

@@ -234,7 +234,8 @@ async fn c1153_every_known_parameter_is_still_accepted_pin() {
     );
     for q in each.into_iter().chain([all]) {
         let route = format!("{}:probe", uniq("s1153"));
-        let r = deploy(&st, Some(&alice), &format!("verb={route}&{q}")).await;
+        let kind = if q.starts_with("kind=") { "" } else { "&kind=action" };
+        let r = deploy(&st, Some(&alice), &format!("verb={route}&{q}{kind}")).await;
         assert!(
             matches!(r.status, StatusCode::CREATED | StatusCode::OK),
             "a known parameter must deploy: ?{q} -> {}: {}",
@@ -259,7 +260,7 @@ async fn c1153_anonymous_gets_401_before_the_parameter_check_pin() {
 async fn c1153_anonymous_gets_401_before_an_unreadable_parameter_is_read_pin() {
     let st = auth_state(backends().remove(0).store.clone());
     let route = format!("{}:probe", uniq("s1153"));
-    let r = deploy(&st, None, &format!("verb={route}&frobnicate=1&fuel=x")).await;
+    let r = deploy(&st, None, &format!("verb={route}&kind=action&frobnicate=1&fuel=x")).await;
     assert_eq!(r.status, StatusCode::UNAUTHORIZED, "{}", r.text);
     assert!(!r.text.contains("frobnicate"), "the 401 does not echo the unknown name: {}", r.text);
 }

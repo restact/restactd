@@ -70,13 +70,13 @@ that string themselves (see the JavaScript section's `JSON.parse` idiom below).
 A verb's return value becomes the tool result:
 
 - A **string** return value passes through as the response body verbatim.
-- **Media type.** A JavaScript or Python verb deployed without `produces` declares `application/json`, so it
+- **Media type.** A JavaScript or Python verb deployed without `produces` defaults to `application/json`, so it
   should return JSON (an object, array or JSON text). A verb that returns text sets `produces=text/plain`.
 - An **object, array, number or boolean** return value is JSON-stringified.
 - **`null`/`undefined`** (or no return at all) produces an empty body.
-- An **uncaught error**'s message becomes the RFC 9457 problem `detail` your MCP tool
-  call sees as a tool error — treat a verb's thrown error text as caller-visible, never
-  a place to put secrets. A secret value on the secrets mount is not written by a tool: a
+- An **uncaught error** is a `422` `script-error` tool error with a fixed `detail`. The runtime's
+  message and source position are in `restact_failure`, sent only to a caller who may replace the
+  verb's code. Error text also reaches the host's log, so never put secrets in it. A secret value on the secrets mount is not written by a tool: a
   person sets it with `restact call <path>:seal -` (stdin) or over HTTP, outside your context.
 
 ## HTTP verbs: your own status, `Location` and header fields
@@ -101,6 +101,10 @@ anything). Without it a verb answers `200` with its output.
   (`request.header("accept-language")`, `null` when absent). A name outside the host's
   ceiling, or one it never lets a verb read (credentials and the like), fails the deploy
   `400` naming `request_headers`.
+- **`request_query`.** `handle` can read only the query parameters you list
+  (`request.query("limit")`; `request.query_all` for a repeated one). `"*"` accepts and drops the
+  rest. Needs the host's `verb-http-query` feature, and `http`; not allowed with `verify`. A caller sends them
+  in the `__query` argument of the verb's tool (or the `query` argument of `call_function`/`call_action`), never in the body.
 - **The tool result** is `{status, location?, body?}` in `structuredContent`; read what
   the verb returned at `structuredContent.body`. A status of `400` or more is a tool
   error with the same shape, opening "the verb answered NNN". A redirect is reported,

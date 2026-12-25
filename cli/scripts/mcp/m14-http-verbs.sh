@@ -100,6 +100,9 @@ run_envelope_round() {
   [ "$RC" = 201 ] || bad "seed hv:text (RC=$RC)"
   dep hv:plain function "" "function invoke(i){ return {shout: 'HI!'}; }"
   [ "$RC" = 201 ] || bad "seed hv:plain (RC=$RC)"
+  dep 'hvacc/%7Bid%7D:update' action "http=true&http_produces=text/plain" \
+    "function handle(i){ return {status: 200, headers: {'content-type': 'text/plain'}, body: 'ACCESSOR-BODY'}; }"
+  [ "$RC" = 201 ] || bad "seed the hvacc accessor (RC=$RC)"
 
   mcp_start RESTACT_MCP_HOST_URL="$BASE"
   mcp_req tools/list '{}'
@@ -182,6 +185,18 @@ run_envelope_round() {
   call call_action '{"route":"hv:see"}'
   is_ok && sc_is '{"status":303,"location":"/act/notes/1"}' \
     && ok "call_action renders the same envelope for an HTTP verb" || bad "call_action on an HTTP verb: $BODY"
+
+  # put_object served by an accessor that answers in plain text: a success that says so
+  call put_object '{"path":"hvacc/1","value":{"k":"v"}}'
+  if is_ok && sc_is '{"path":"hvacc/1"}' && printf '%s' "$BODY" | jq -e \
+      --arg first "Wrote object data to 'hvacc/1' (merged into any existing stored properties)." '
+      [.result.content[].text] as $t | ($t | length) == 2 and $t[0] == $first
+      and ($t[1] | contains("text/plain") and contains("accessor"))
+      and (tojson | contains("ACCESSOR-BODY") | not)' >/dev/null 2>&1; then
+    ok "put_object answered by a plain-text accessor: the usual success plus one note"
+  else
+    bad "put_object answered by a plain-text accessor carries no note: $BODY"
+  fi
 
   mcp_stop
   stop_host
@@ -552,13 +567,95 @@ sc_created_with_reachable() {
   printf '%s' "$BODY" | jq -e --arg r "$SIGNED_ONLY" '.result.structuredContent | .created == true and .reachable == $r' >/dev/null 2>&1
 }
 
+# ---- round 7: declared query parameters ----------------------------------------------------
+
+# qmeta <route>: the stored httpVerb of a verb the host holds.
+qmeta() { curl -gs "$BASE/act/$1/meta" | jq -S '.verb.httpVerb'; }
+
+run_query_round() {
+  say "M14 - declared query parameters: __query on the tool, query on call_action, request_query on deploy_verb (restactd#2206)"
+  start_host "${HOSTENV[@]}" || { bad "start_host failed to start"; return 0; }
+  local src='function handle(i){ return {status: 200, body: {a: request.query("a"), b: request.queryAll("b")}}; }'
+  dep hv:q action "http=true&request_query=a,b&http_produces=application/json" "$src"
+  [ "$RC" = 201 ] || bad "seed hv:q (RC=$RC)"
+  dep hv:noq action "http=true&http_produces=application/json" "function handle(i){ return {status: 200, body: {}}; }"
+  [ "$RC" = 201 ] || bad "seed hv:noq (RC=$RC)"
+  dep hv:qc action "http=true&request_query=c" "function handle(i){ return {status: 200}; }"
+  [ "$RC" = 201 ] || bad "seed hv:qc (RC=$RC)"
+  qmeta hv:qc | jq -e '.requestQuery == ["c"]' >/dev/null 2>&1 || bad "control: hv:qc does not hold requestQuery [c]: $(qmeta hv:qc | jq -c .)"
+
+  mcp_start RESTACT_MCP_HOST_URL="$BASE"
+  mcp_req tools/list '{}'
+  if printf '%s' "$BODY" | jq -e '.result.tools[] | select(.name=="hv__q") | .inputSchema.properties.__query
+      | (.type == "object") and (.additionalProperties == false) and ((.properties | keys) == ["a","b"])' >/dev/null 2>&1; then
+    ok "hv__q's input schema has a __query object naming exactly the declared names"
+  else
+    bad "hv__q has no __query: $(printf '%s' "$BODY" | jq -c '.result.tools[] | select(.name=="hv__q") | .inputSchema')"
+  fi
+  if printf '%s' "$BODY" | jq -e '.result.tools[] | select(.name=="hv__noq") | (.inputSchema.properties // {}) | has("__query") | not' >/dev/null 2>&1; then
+    ok "hv__noq declares no query names and has no __query"
+  else
+    bad "hv__noq has a __query: $(printf '%s' "$BODY" | jq -c '.result.tools[] | select(.name=="hv__noq") | .inputSchema')"
+  fi
+  if printf '%s' "$BODY" | jq -e '.result.tools[] | select(.name=="deploy_verb") | .inputSchema.properties.request_query | (.type == "array") and (.items.type == "string")' >/dev/null 2>&1; then
+    ok "deploy_verb offers request_query as a list of strings"
+  else
+    bad "deploy_verb has no request_query: $(printf '%s' "$BODY" | jq -c '.result.tools[] | select(.name=="deploy_verb") | .inputSchema.properties | keys')"
+  fi
+
+  call hv__q '{"__query":{"a":"1","b":["x","y"]}}'
+  if is_ok && sc_is '{"status":200,"body":{"a":"1","b":["x","y"]}}'; then
+    ok "hv__q: the declared names reach the verb through request.query and request.queryAll"
+  else
+    bad "hv__q with __query: $BODY"
+  fi
+  call hv__q '{"__query":{"zz":"1"}}'
+  { [ -n "$MCP_ERR" ] || is_err; } && ok "hv__q: an undeclared name is refused" || bad "an undeclared __query name was accepted: $BODY"
+  call hv__q '{"__query":{"access_token":"t"}}'
+  { [ -n "$MCP_ERR" ] || is_err; } && ok "hv__q: access_token is refused" || bad "access_token in __query was accepted: $BODY"
+
+  call call_action '{"route":"hv:q","query":{"a":"2"}}'
+  if is_ok && sc_is '{"status":200,"body":{"a":"2","b":[]}}'; then
+    ok "call_action takes the same names in query"
+  else
+    bad "call_action with query: $BODY"
+  fi
+  call call_action '{"route":"hv:q","query":{"zz":"1"}}'
+  { [ -n "$MCP_ERR" ] || is_err; } && ok "call_action: an undeclared name is refused" || bad "an undeclared call_action query name was accepted: $BODY"
+
+  call deploy_verb '{"object":"hv","verb":"qd","kind":"action","source":"function handle(i){ return {status: 200}; }","request_query":["c"]}'
+  { [ -n "$MCP_ERR" ] || is_err; } && ok "deploy_verb: request_query without http is refused" || bad "request_query without http was accepted: $BODY"
+  call deploy_verb '{"object":"hv","verb":"qd","kind":"action","source":"function handle(i){ return {status: 200}; }","http":true,"request_query":["c"]}'
+  if is_ok && qmeta hv:qd | jq -e '.requestQuery == ["c"]' >/dev/null 2>&1; then
+    ok "deploy_verb with http and request_query: the host's meta shows requestQuery"
+  else
+    bad "deploy_verb with request_query: $BODY / $(qmeta hv:qd | jq -c .)"
+  fi
+  call deploy_verb '{"object":"hv","verb":"qd","kind":"action","source":"function handle(i){ return {status: 200}; }","wall_ms":20000}'
+  if is_ok && qmeta hv:qd | jq -e '.requestQuery == ["c"]' >/dev/null 2>&1; then
+    ok "an options redeploy keeps requestQuery"
+  else
+    bad "the redeploy lost requestQuery: $BODY / $(qmeta hv:qd | jq -c .)"
+  fi
+  call deploy_verb '{"object":"hv","verb":"qc","kind":"action","source":"function handle(i){ return {status: 200}; }","request_query":[]}'
+  if is_ok && qmeta hv:qc | jq -e '(.requestQuery // []) == []' >/dev/null 2>&1; then
+    ok "an empty request_query clears the declaration"
+  else
+    bad "request_query [] did not clear it: $BODY / $(qmeta hv:qc | jq -c .)"
+  fi
+  mcp_stop
+  stop_host
+  section_done run_query_round
+}
+
 run_envelope_round
 run_error_round
 run_provenance_round
 run_ceiling_round
 run_deploy_round
 run_webhook_round
+run_query_round
 
-MCP_SECTIONS="run_envelope_round run_error_round run_provenance_round run_ceiling_round run_deploy_round run_webhook_round"
-MCP_EXPECT_ROWS=52
+MCP_SECTIONS="run_envelope_round run_error_round run_provenance_round run_ceiling_round run_deploy_round run_webhook_round run_query_round"
+MCP_EXPECT_ROWS=65
 summary

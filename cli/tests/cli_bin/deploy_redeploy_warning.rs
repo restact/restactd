@@ -89,10 +89,13 @@ enum Reply {
 }
 
 fn run(w: &Work, url: &str, extra: &[&str]) -> Output {
-    let src = w.file("v.js", b"function invoke(i) { return {}; }");
+    run_file(w, url, extra, &w.file("v.js", b"function invoke(i) { return {}; }"))
+}
+
+fn run_file(w: &Work, url: &str, extra: &[&str], src: &str) -> Output {
     let mut args = vec!["deploy", "--verb", "e2e:v"];
     args.extend_from_slice(extra);
-    args.push(&src);
+    args.push(src);
     Command::new(env!("CARGO_BIN_EXE_restact"))
         .args(args)
         .env_clear()
@@ -125,7 +128,7 @@ fn deployed(o: &Output) {
 async fn a_redeploy_that_leaves_options_out_warns_naming_each_flag_and_still_deploys() {
     let w = Work::new("warn");
     let h = host(Some(Reply::Json(descriptor()))).await;
-    let out = run(&w, &h.url, &[]);
+    let out = run(&w, &h.url, &["--kind", "action"]);
     assert_eq!(meta_reads(&h), 1, "the current descriptor must be read: {:?}", h.requests());
     deployed(&out);
     assert_eq!(deploy_posts(&h), 1);
@@ -140,7 +143,7 @@ async fn a_redeploy_that_leaves_options_out_warns_naming_each_flag_and_still_dep
 async fn a_warning_names_only_the_options_the_deploy_leaves_out() {
     let w = Work::new("partial");
     let h = host(Some(Reply::Json(descriptor()))).await;
-    let out = run(&w, &h.url, &["--calls", "e2e:w", "--requires", "verb-schemas"]);
+    let out = run(&w, &h.url, &["--kind", "action", "--calls", "e2e:w", "--requires", "verb-schemas"]);
     deployed(&out);
     let lines = warning_lines(&out);
     assert_eq!(lines.len(), 1, "stderr: {}", String::from_utf8_lossy(&out.stderr));
@@ -177,7 +180,7 @@ async fn a_deploy_that_passes_every_stored_option_prints_no_warning() {
 async fn a_new_route_404_prints_no_warning_and_deploys() {
     let w = Work::new("new");
     let h = host(None).await;
-    let out = run(&w, &h.url, &[]);
+    let out = run(&w, &h.url, &["--kind", "action"]);
     assert_eq!(meta_reads(&h), 1, "the read must have happened and answered 404");
     deployed(&out);
     assert!(warning_lines(&out).is_empty(), "stderr: {}", String::from_utf8_lossy(&out.stderr));
@@ -189,7 +192,7 @@ async fn a_failed_read_deploys_without_a_warning() {
     for status in [500u16, 403] {
         let w = Work::new(&format!("fail{status}"));
         let h = host(Some(Reply::Status(status))).await;
-        let out = run(&w, &h.url, &[]);
+        let out = run(&w, &h.url, &["--kind", "action"]);
         assert_eq!(meta_reads(&h), 1, "{status}: the read must have happened");
         deployed(&out);
         assert!(warning_lines(&out).is_empty(), "{status}: {}", String::from_utf8_lossy(&out.stderr));
@@ -204,7 +207,7 @@ async fn update_and_create_only_make_no_descriptor_read() {
     let upd = run(&w, &h.url, &["--update"]);
     assert!(upd.status.success(), "stderr: {}", String::from_utf8_lossy(&upd.stderr));
     assert!(h.requests().iter().any(|r| r.method == "PUT"), "the update PUT must have been sent");
-    let co = run(&w, &h.url, &["--create-only"]);
+    let co = run(&w, &h.url, &["--kind", "action", "--create-only"]);
     deployed(&co);
     assert_eq!(deploy_posts(&h), 1, "the create-only POST must have been sent");
     assert_eq!(meta_reads(&h), 0, "neither form reads the descriptor: {:?}", h.requests());
@@ -215,7 +218,7 @@ async fn update_and_create_only_make_no_descriptor_read() {
 async fn json_carries_the_warning_as_a_coded_object() {
     let w = Work::new("json");
     let h = host(Some(Reply::Json(descriptor()))).await;
-    let out = run(&w, &h.url, &["--json"]);
+    let out = run(&w, &h.url, &["--kind", "action", "--json"]);
     assert!(out.status.success(), "stderr: {}", String::from_utf8_lossy(&out.stderr));
     assert_eq!(meta_reads(&h), 1);
     let doc: Value = serde_json::from_slice(&out.stdout).unwrap();
@@ -224,17 +227,17 @@ async fn json_carries_the_warning_as_a_coded_object() {
     assert_eq!(list[0]["code"], "redeploy-clears-options", "{doc}");
     assert_eq!(list[0]["verb"], "e2e:v", "{doc}");
     let named: Vec<&str> = list[0]["options"].as_array().unwrap().iter().map(|v| v.as_str().unwrap()).collect();
-    for flag in ["--kind", "--calls", "--requires", "--description", "--fuel"] {
+    for flag in ["--calls", "--requires", "--description", "--fuel"] {
         assert!(named.contains(&flag), "options must name {flag}: {doc}");
     }
+    assert!(!named.contains(&"--kind"), "a deploy always states its kind: {doc}");
     assert!(list[0].as_object().unwrap().len() == 3, "only code, verb and options: {doc}");
-    let clean = run(&w, &host(None).await.url, &["--json"]);
+    let clean = run(&w, &host(None).await.url, &["--kind", "action", "--json"]);
     let doc: Value = serde_json::from_slice(&clean.stdout).unwrap();
     assert!(doc.get("warnings").is_none(), "no stored options, no member: {doc}");
 }
 
-/// The warning for a stored function descriptor with `stored` merged in; `--kind function` is always passed,
-/// so `--kind` itself never appears in the line.
+/// The warning for a stored function descriptor with `stored` merged in, deployed again as a function.
 fn warned_flags(stored: Value, extra: &[&str]) -> String {
     let mut args = vec!["--kind", "function"];
     args.extend_from_slice(extra);
@@ -270,6 +273,48 @@ fn runs_as_produces_and_a_schema_are_named_when_left_out() {
 }
 
 #[test]
+fn a_scripts_application_json_is_its_default_so_no_produces_is_named() {
+    for language in ["text/javascript", "text/x-python"] {
+        let line = warned_flags(json!({"sourceMediaType": language, "produces": "application/json"}), &[]);
+        assert_eq!(line, "", "{language}");
+        for declared in ["application/json; charset=utf-8", "Application/JSON", "application/problem+json", "text/html"]
+        {
+            let line = warned_flags(json!({"sourceMediaType": language, "produces": declared}), &[]);
+            assert!(line.contains("--produces"), "{language} {declared}: {line}");
+        }
+    }
+    let line = warned_flags(json!({"sourceMediaType": "application/wasm", "produces": "application/json"}), &[]);
+    assert!(line.contains("--produces"), "a component has no such default: {line}");
+    let http = json!({"produces": "application/json", "httpVerb": {"requestHeaders": [],
+        "produces": ["application/json", "text/csv"], "redirects": "none"}});
+    let line = warned_flags(http, &[]);
+    assert!(line.contains("--http-produces"), "an HTTP verb's further types are still named: {line}");
+    assert!(!line.contains("--produces"), "{line}");
+}
+
+/// The stored type is JSON either way; only the new code decides whether the answers keep it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_component_over_a_script_still_names_produces_and_a_script_does_not() {
+    let w = Work::new("component");
+    let desc = json!({"route": "e2e:v", "verb": {"name": "v", "kind": "function", "binding": "none",
+        "sourceMediaType": "text/javascript", "callGraph": [], "produces": "application/json"}});
+    let mut disco = discovery();
+    disco["service"]["acceptedSourceLanguages"] = json!(["application/wasm", "text/javascript", "text/x-python"]);
+    let h = host_with(Some(Reply::Json(desc)), disco).await;
+    let new_code = [("v.wasm", true), ("v.js", false), ("v.py", false)];
+    for (name, warned) in new_code {
+        let src = w.file(name, b"\0asm\x0d\0\x01\0");
+        let out = run_file(&w, &h.url, &["--kind", "function"], &src);
+        deployed(&out);
+        assert_eq!(warning_lines(&out).iter().any(|l| l.contains("--produces")), warned, "{name}: {out:?}");
+        let out = run_file(&w, &h.url, &["--kind", "function", "--json"], &src);
+        let doc: Value = serde_json::from_slice(&out.stdout).unwrap();
+        let options = doc["warnings"][0]["options"].as_array().cloned().unwrap_or_default();
+        assert_eq!(options.contains(&json!("--produces")), warned, "{name}: {doc}");
+    }
+}
+
+#[test]
 fn an_http_verb_names_its_http_flags() {
     let stored = json!({"produces": "text/html", "httpVerb": {"requestHeaders": ["X-A"],
         "produces": ["text/html", "text/csv"], "redirects": "same-origin"}});
@@ -281,6 +326,25 @@ fn an_http_verb_names_its_http_flags() {
         "produces": ["text/html"], "redirects": "none"}});
     let line = warned_flags(only_own, &[]);
     assert!(line.contains("--http") && !line.contains("--http-produces") && !line.contains("--redirects"), "{line}");
+}
+
+#[test]
+fn a_stored_request_query_is_named_unless_the_redeploy_passes_it() {
+    let stored = json!({"produces": "text/html", "httpVerb": {"requestHeaders": [],
+        "produces": ["text/html"], "redirects": "none", "requestQuery": ["page", "*"]}});
+    let mut disco = discovery();
+    let feats = disco["service"]["features"].as_array_mut().unwrap();
+    feats.push(json!("verb-http-handler"));
+    feats.push(json!("verb-http-query"));
+    let line = warned_flags_raw(stored.clone(), &["--kind", "function", "--http"], disco.clone());
+    assert!(line.contains("--request-query"), "a redeploy resets the declaration: {line}");
+    let line =
+        warned_flags_raw(stored.clone(), &["--kind", "function", "--http", "--request-query", "page"], disco.clone());
+    assert!(!line.contains("--request-query"), "{line}");
+    let only_own = json!({"produces": "text/html", "httpVerb": {"requestHeaders": [],
+        "produces": ["text/html"], "redirects": "none"}});
+    let line = warned_flags_raw(only_own, &["--kind", "function", "--http"], disco);
+    assert!(!line.contains("--request-query"), "nothing stored, nothing to name: {line}");
 }
 
 #[test]
@@ -298,13 +362,13 @@ fn limits_at_the_servers_defaults_are_not_named_and_changed_ones_are() {
 }
 
 #[test]
-fn a_stored_function_names_kind_unless_it_is_passed() {
-    let line = warned_flags_raw(json!({}), &[], discovery());
-    assert!(line.contains("--kind"), "the host's default is an action: {line}");
-    let line = warned_flags_raw(json!({}), &["--kind", "function"], discovery());
-    assert_eq!(line, "", "{line}");
-    let line = warned_flags_raw(json!({"kind": "action"}), &[], discovery());
-    assert_eq!(line, "", "an action is what a redeploy gives anyway: {line}");
+fn a_stated_change_of_kind_is_no_cleared_option() {
+    for (stored, sent) in
+        [("function", "function"), ("function", "action"), ("action", "function"), ("action", "action")]
+    {
+        let line = warned_flags_raw(json!({"kind": stored}), &["--kind", sent], discovery());
+        assert_eq!(line, "", "{stored} to {sent}: {line}");
+    }
 }
 
 #[test]
@@ -348,11 +412,11 @@ async fn a_descriptor_for_another_route_is_not_a_verb_this_deploy_replaces() {
         let mut d = descriptor();
         d["route"] = json!(route);
         let h = host(Some(Reply::Json(d))).await;
-        let out = run(&w, &h.url, &[]);
+        let out = run(&w, &h.url, &["--kind", "action"]);
         assert_eq!(meta_reads(&h), 1, "{route}");
         deployed(&out);
         assert!(warning_lines(&out).is_empty(), "{route}: {}", String::from_utf8_lossy(&out.stderr));
-        let out = run(&w, &h.url, &["--json"]);
+        let out = run(&w, &h.url, &["--kind", "action", "--json"]);
         let doc: Value = serde_json::from_slice(&out.stdout).unwrap();
         assert!(doc.get("warnings").is_none(), "{route}: {doc}");
     }
@@ -364,7 +428,7 @@ async fn a_wildcard_spelling_of_the_same_route_still_warns() {
     let mut d = descriptor();
     d["route"] = json!("//e2e:v");
     let h = host(Some(Reply::Json(d))).await;
-    let out = run(&w, &h.url, &[]);
+    let out = run(&w, &h.url, &["--kind", "action"]);
     assert_eq!(warning_lines(&out).len(), 1, "stderr: {}", String::from_utf8_lossy(&out.stderr));
 }
 
@@ -387,7 +451,7 @@ async fn the_json_warning_comes_ahead_of_the_hosts_own() {
         }
     })
     .await;
-    let out = run(&w, &h.url, &["--json"]);
+    let out = run(&w, &h.url, &["--kind", "action", "--json"]);
     assert!(out.status.success(), "stderr: {}", String::from_utf8_lossy(&out.stderr));
     let doc: Value = serde_json::from_slice(&out.stdout).unwrap();
     let list = doc["warnings"].as_array().unwrap();
@@ -400,14 +464,14 @@ async fn the_json_warning_comes_ahead_of_the_hosts_own() {
 async fn the_request_target_limit_is_inclusive_at_65534_bytes() {
     let h = host(None).await;
     let w = Work::new("boundary");
-    let out = run(&w, &h.url, &["--description", "d"]);
+    let out = run(&w, &h.url, &["--kind", "action", "--description", "d"]);
     deployed(&out);
     let probe = h.requests().iter().find(|r| r.method == "POST").unwrap().path.len();
     let origin = restact::cmdargs::wire_origin(&h.url).len();
     let fits = restact::cmdargs::MAX_REQUEST_TARGET - origin - probe + 1;
-    let ok = run(&w, &h.url, &["--description", &"d".repeat(fits)]);
+    let ok = run(&w, &h.url, &["--kind", "action", "--description", &"d".repeat(fits)]);
     deployed(&ok);
-    let over = run(&w, &h.url, &["--description", &"d".repeat(fits + 1)]);
+    let over = run(&w, &h.url, &["--kind", "action", "--description", &"d".repeat(fits + 1)]);
     assert_eq!(over.status.code(), Some(2), "stderr: {}", String::from_utf8_lossy(&over.stderr));
     assert_eq!(deploy_posts(&h), 2, "only the two that fit were sent");
 }
@@ -434,7 +498,7 @@ async fn a_deploy_refused_locally_prints_no_warning_and_reads_nothing() {
     let w = Work::new("toolong");
     let h = host(Some(Reply::Json(descriptor()))).await;
     let big = "d".repeat(70_000);
-    let out = run(&w, &h.url, &["--description", &big]);
+    let out = run(&w, &h.url, &["--kind", "action", "--description", &big]);
     assert_eq!(out.status.code(), Some(2), "stderr: {}", String::from_utf8_lossy(&out.stderr));
     assert!(warning_lines(&out).is_empty(), "stderr: {}", String::from_utf8_lossy(&out.stderr));
     assert_eq!(deploy_posts(&h), 0);

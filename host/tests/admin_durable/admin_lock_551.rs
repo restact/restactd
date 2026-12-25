@@ -21,11 +21,12 @@
 //!
 //! Run with `cargo test -p restactd --test admin_durable -- admin_lock_551::`.
 
+use crate::kill_on_drop::{KillOnDrop, SpawnOwned};
 use crate::private_tempdir;
 
 use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
+use std::process::{Command, Stdio};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -54,7 +55,7 @@ fn text(l: &Log) -> String {
 }
 
 struct Host {
-    child: Child,
+    child: KillOnDrop,
     base: String,
     stdout: Log,
     stderr: Log,
@@ -104,7 +105,7 @@ fn boot(data: &Path, ckpt: &Path, pause: &Path, backend: &[(&str, &str)]) -> Hos
     for (k, v) in backend {
         c.env(k, v);
     }
-    let mut child = c.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().expect("spawn");
+    let mut child = c.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn_owned().expect("spawn");
     let stdout = drain(child.stdout.take().unwrap());
     let stderr = drain(child.stderr.take().unwrap());
     let end = Instant::now() + Duration::from_secs(90);
@@ -303,15 +304,17 @@ fn wait_for_snapshot(ckpt: &Path) -> PathBuf {
     }
 }
 
-/// Poll `POST /admin/checkpoint` until it stops answering 409; returns that status.
+/// Poll `POST /admin/checkpoint` until it stops answering that a reset or checkpoint runs; returns that status.
 fn checkpoint_until_not_busy(base: &str) -> u16 {
     let end = Instant::now() + Duration::from_secs(30);
     loop {
         let (st, body) = send(base, "POST", "/admin/checkpoint", "application/json", b"{}");
-        if st != 409 {
+        // Every route but the reset's own answers 503 from the clear until the wipe ends (ADR-0047).
+        let wiping = st == 503 && body.contains("the host is being reset");
+        if st != 409 && !wiping {
             return st;
         }
-        assert!(body.contains("conflict"));
+        assert!(wiping || body.contains("conflict"));
         assert!(Instant::now() < end, "the admin lock never freed");
         std::thread::sleep(Duration::from_millis(50));
     }

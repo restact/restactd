@@ -60,6 +60,7 @@
 //! port that must refuse connections is `closed_port()`.
 #![allow(dead_code)]
 
+use crate::kill_on_drop::{KillOnDrop, SpawnOwned};
 use std::io::Read;
 use std::net::TcpListener;
 use std::process::{Child, Command, Stdio};
@@ -151,9 +152,7 @@ pub fn wait_for_bound_port(
             panic!("restactd exited ({st}) before printing its boot line; stdout:\n{text}\nstderr:\n{err}");
         }
         if Instant::now() > deadline {
-            // Kill and reap this child (by its own pid, never by name) before panicking, so a
-            // caller that has not yet wrapped it in a kill-on-drop guard leaves no orphan
-            // behind (restact#544).
+            // Kill and reap this child (by its own pid, never by name) before reading what it wrote.
             let _ = child.kill();
             let _ = child.wait();
             let err = String::from_utf8_lossy(&stderr_log.lock().expect("stderr mutex")).into_owned();
@@ -204,7 +203,9 @@ pub fn spawn_reader(mut stream: impl Read + Send + 'static) -> (Arc<Mutex<Vec<u8
 }
 
 pub struct BoundHost {
-    child: Child,
+    child: KillOnDrop,
+    /// Held so the directory lives as long as the host; `Drop` reaps the child before any field is dropped.
+    data: tempfile::TempDir,
     /// The literal `RESTACT_BIND` value this host was started with —
     /// carried for assertion messages, not parsed.
     pub bind_literal: String,
@@ -238,7 +239,7 @@ impl BoundHost {
         for (k, v) in extra_env {
             cmd.env(k, v);
         }
-        let mut child = cmd.spawn().expect("spawn restactd");
+        let mut child = cmd.spawn_owned().expect("spawn restactd");
         let (stdout, stdout_reader) = spawn_reader(child.stdout.take().expect("piped stdout"));
         let (stderr, stderr_reader) = spawn_reader(child.stderr.take().expect("piped stderr"));
 
@@ -269,6 +270,7 @@ impl BoundHost {
         let port = boot_line.rsplit(':').next().and_then(|tail| tail.parse::<u16>().ok());
         Self {
             child,
+            data,
             bind_literal: bind_literal.to_string(),
             boot_line,
             port,
@@ -277,6 +279,11 @@ impl BoundHost {
             stdout_reader: Some(stdout_reader),
             stderr_reader: Some(stderr_reader),
         }
+    }
+
+    /// The host's own data directory, unused when `extra_env` set `RESTACT_DATA_DIR`.
+    pub fn data_dir(&self) -> &std::path::Path {
+        self.data.path()
     }
 
     pub fn stdout_text(&self) -> String {

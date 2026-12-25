@@ -3,23 +3,24 @@
 //! `restactd` binary, as a server and as the one-shot checkpoint/restore commands.
 //!
 //! Everything but `locks/data-dir.lock`, the parent-only `webhook-replay.log` and the parent-only
-//! `identity.key` belongs under `store/`; the format stamp is `restact-fsstore/2`; a root-level
+//! `identity.key` belongs under `store/`; the format stamp is `restact-fsstore/3`; a root-level
 //! `format.json` is the old layout and is refused, not migrated. Needs the word-count Wasm example (`RESTACT_REQUIRE_DEMO=1` turns a
 //! missing one into a failure). Run: `cargo test -p restactd --test worker_isolation -- store_subdir_1512::`.
 
 use crate::drained;
+use crate::kill_on_drop::{KillOnDrop, SpawnOwned};
 use crate::private_tempdir;
 use crate::require_artifact;
 
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
+use std::process::{Command, Stdio};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 const SECRET: &str = "store-subdir-1512-secret-0123456789abcdef";
 const PROCESS: &[(&str, &str)] = &[("RESTACT_ISOLATION", "process")];
 const INPROC: &[(&str, &str)] = &[];
-const NEW_FORMAT: &str = "restact-fsstore/2";
+const NEW_FORMAT: &str = "restact-fsstore/3";
 
 // ---- fixtures ---------------------------------------------------------------------------------
 
@@ -101,7 +102,7 @@ fn text(log: &Log) -> String {
 }
 
 struct Host {
-    child: Child,
+    child: KillOnDrop,
     base: String,
     stderr: Log,
     token: Option<String>,
@@ -175,7 +176,7 @@ fn spawn(dir: &Path, env: &[(&str, &str)], token: Option<String>) -> Outcome {
     for (k, v) in env {
         cmd.env(k, v);
     }
-    let mut child = cmd.spawn().expect("spawn restactd");
+    let mut child = cmd.spawn_owned().expect("spawn restactd");
     let (stdout, mut out_reader) = drained::spawn_reader(child.stdout.take().unwrap());
     let (stderr, mut err_reader) = drained::spawn_reader(child.stderr.take().unwrap());
     let deadline = Instant::now() + Duration::from_secs(90);
@@ -297,7 +298,7 @@ fn assert_layout(d: &Path, isolated: bool) {
     assert_eq!(stamp["format"], NEW_FORMAT, "store/format.json names the new layout: {stamp}");
     for f in [
         "store/deployments.json",
-        "store/objects.json",
+        "store/objects.log",
         "store/grants.json",
         "store/registrations.json",
         "store/page-token.key",

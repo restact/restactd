@@ -192,7 +192,7 @@ fn a_recreate_during_a_mount_delete_keeps_the_new_slots_value() {
         move || e1.secret_mount_delete(PATH, &who("alice"), &crate::Preconditions::default(), false),
         move || {
             // The slot is removed and re-created by someone else while the first delete is in flight.
-            let _ = e2.object_delete(PATH, &who("alice"), false, None);
+            let _ = e2.object_delete(PATH, &who("alice"), crate::wasm_exec::CascadeMode::None, None);
             *recreate_out.lock().unwrap() = Some(put_value(&e2, &who("bob"), b"bobs-value"));
         },
     );

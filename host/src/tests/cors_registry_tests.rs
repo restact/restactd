@@ -9,7 +9,7 @@ use tower::ServiceExt;
 
 const ORIGIN: &str = "http://localhost:8090";
 
-/// `registries/cors-header-fields.md` at restact/restact commit 366b36c60: (field, binding token; `None` is every).
+/// `registries/cors-header-fields.md` at restact/restact commit 0f32a2454: (field, binding token; `None` is every).
 const REQUEST_ROWS: &[(&str, Option<&str>)] = &[
     ("authorization", None),
     ("content-type", None),
@@ -19,6 +19,9 @@ const REQUEST_ROWS: &[(&str, Option<&str>)] = &[
     ("prefer", None),
     ("restact-write-scope", Some("invocation-write-scope")),
     ("last-event-id", Some("event-subscriptions")),
+    ("mcp-protocol-version", Some("mcp-facet")),
+    ("mcp-method", Some("mcp-facet")),
+    ("mcp-name", Some("mcp-facet")),
 ];
 const RESPONSE_ROWS: &[(&str, Option<&str>)] = &[
     ("etag", None),
@@ -42,6 +45,7 @@ const TOKENS: &[&str] = &[
     "targeted-invalidation",
     "verb-http-handler",
     "webhook-verification",
+    "mcp-facet",
 ];
 
 /// A feature set that binds every row, for the layer's other tests.
@@ -97,9 +101,13 @@ fn want_expose(f: &BTreeSet<String>) -> BTreeSet<String> {
     w
 }
 
+fn want_allow(f: &BTreeSet<String>) -> BTreeSet<String> {
+    bound(REQUEST_ROWS, f)
+}
+
 async fn assert_lists(f: &BTreeSet<String>) {
     let (preflight, simple) = answers(ORIGIN, f).await;
-    assert_eq!(list(&preflight, header::ACCESS_CONTROL_ALLOW_HEADERS), bound(REQUEST_ROWS, f), "allow, features {f:?}");
+    assert_eq!(list(&preflight, header::ACCESS_CONTROL_ALLOW_HEADERS), want_allow(f), "allow, features {f:?}");
     assert_eq!(list(&simple, header::ACCESS_CONTROL_EXPOSE_HEADERS), want_expose(f), "expose, features {f:?}");
 }
 

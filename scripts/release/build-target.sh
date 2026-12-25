@@ -6,12 +6,13 @@
 #   build-target.sh --check TARGET VERSION  validate the arguments only, then exit 0
 #
 # TARGET must be this machine's own target: release binaries are built natively, never cross.
-# VERSION is the crate version (stamped in as RESTACT_RELEASE_VERSION, which the build requires to equal it), a
-# `<crate>-nightly.YYYYMMDD[.N]` label (stamped with the crate version; the tarballs carry the full label) or a
-# `*-dev` label (built without it, so the version token is `dev`).
+# VERSION is the crate version (stamped in as RESTACT_RELEASE_VERSION, which the build requires to equal it), a nightly
+# label of it (`<crate>-nightly.YYYYMMDD[.N]`, or `<crate>.nightly.YYYYMMDD[.N]` when the crate version is X.Y.Z-rc.N;
+# stamped with the crate version, the tarballs carry the full label) or a `*-dev` label (built without it, so the
+# version token is `dev`).
 # Inputs, from the environment:
 #   RUNNERS_DIR   js_runner.wasm py_runner.wasm SHA256SUMS            (default dist/runners)
-#   FIXTURES_DIR  demo.wasm word_count.wasm netizen.wasm http_probe.wasm obj_probe_wscope_sdk.wasm obj_probe_sdk.wasm bytes_sdk.wasm counter.js   (default dist/fixtures)
+#   FIXTURES_DIR  demo.wasm word_count.wasm netizen.wasm http_probe.wasm http_probe_query.wasm obj_probe_wscope_sdk.wasm obj_probe_sdk.wasm bytes_sdk.wasm counter.js   (default dist/fixtures)
 #   OUT           where the tarballs go; binaries are built into OUT/bin   (default dist)
 #   SKIP_SMOKE=1  skip the smoke;  RESTACT_TEST_PORT  the smoke's port (default 9351)
 # Steps: the binaries (Linux: build-linux.sh in the pinned manylinux_2_28 container, which also checks the glibc
@@ -42,19 +43,21 @@ esac
 [ "$T" = "$host" ] || die "target $T is not this host's ($host); release binaries are built natively, never cross"
 crate="$(awk '/^\[workspace.package\]/{p=1;next} /^\[/{p=0} p&&/^version *=/{gsub(/[" ]/,"",$0); sub(/version=/,"",$0); print; exit}' Cargo.toml)"
 relver=""
+# A nightly of an rc joins with a dot, so it sorts between rc.N and rc.N+1.
+case "$crate" in *-rc.*) join=. ;; *) join=- ;; esac
 case "$V" in
   *-dev) ;;
   "$crate") relver="$V" ;;
   # A nightly is the crate version it was built from, so the binaries print the crate version.
-  "$crate"-nightly.*) [[ "$V" =~ ^"$crate"-nightly\.[0-9]{8}(\.[1-9][0-9]*)?$ ]] || die "VERSION $V is not <crate>-nightly.YYYYMMDD[.N]"; relver="$crate" ;;
-  *) die "VERSION $V is neither the crate version ($crate) nor a *-dev label" ;;
+  "$crate$join"nightly.*) [[ "$V" =~ ^"$crate$join"nightly\.[0-9]{8}(\.[1-9][0-9]*)?$ ]] || die "VERSION $V is not $crate${join}nightly.YYYYMMDD[.N]"; relver="$crate" ;;
+  *) die "VERSION $V is not the crate version ($crate), $crate${join}nightly.YYYYMMDD[.N] or a *-dev label" ;;
 esac
 [ -z "$CHECK" ] || exit 0
 
 RUNNERS_DIR="${RUNNERS_DIR:-$ROOT/dist/runners}"
 FIXTURES_DIR="${FIXTURES_DIR:-$ROOT/dist/fixtures}"
 for f in js_runner.wasm py_runner.wasm SHA256SUMS; do [ -s "$RUNNERS_DIR/$f" ] || die "$RUNNERS_DIR/$f is missing"; done
-for f in demo.wasm word_count.wasm netizen.wasm http_probe.wasm obj_probe_wscope_sdk.wasm obj_probe_sdk.wasm bytes_sdk.wasm counter.js; do [ -s "$FIXTURES_DIR/$f" ] || die "$FIXTURES_DIR/$f is missing"; done
+for f in demo.wasm word_count.wasm netizen.wasm http_probe.wasm http_probe_query.wasm obj_probe_wscope_sdk.wasm obj_probe_sdk.wasm bytes_sdk.wasm counter.js; do [ -s "$FIXTURES_DIR/$f" ] || die "$FIXTURES_DIR/$f is missing"; done
 # The committed notices (make notices) are packed into every archive: fail before the build, not after it.
 for p in restactd restactd-full restact restact-conformance; do [ -s "release/notices/$p-$T.txt" ] || die "release/notices/$p-$T.txt is missing (run make notices; a target without notices cannot be packaged)"; done
 OUT="${OUT:-$ROOT/dist}"; mkdir -p "$OUT"; OUT="$(cd "$OUT" && pwd)"

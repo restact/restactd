@@ -28,13 +28,16 @@ use wasmtime::component::{Component, Linker};
 use wasmtime::{Config, Engine, InstanceAllocationStrategy, PoolingAllocationConfig, Store};
 use wasmtime_wasi::{ResourceTable, WasiCtx, WasiCtxBuilder, WasiCtxView, WasiView};
 
+use crate::ancestry_guard::CreateOrigin;
 use crate::auth::Principal;
 use crate::coordinator::Coordinator;
+use crate::failure::{ChildFailures, Failure, FailureKind, Language};
 use crate::http_verb::webhook::account::CostAccount;
-use crate::page_token::{PageTokenError, PageTokenKey, QueryIdentity, TokenPlane};
+use crate::page_token::{PageTokenError, PageTokenKey, Position, QueryIdentity, TokenPlane};
 use crate::policy::{render_subjects, Action, Policy, PropScope, PropertyDef};
 use crate::quota::Quotas;
-use crate::registry::{CodeFault, DeclaredGrants, DeployedVerb, Registry, VerbInfo};
+use crate::registry::{rule_named, CodeFault, DeclaredGrants, DeployedVerb, PropertyRule, Registry, VerbInfo};
+use crate::site_checks::judge::Judge;
 use crate::store::{now_unix, sha256_hex, DeploymentRecord, PropertyDefRecord, Store as VerbStore};
 use crate::sync::LockExt;
 
@@ -58,12 +61,16 @@ mod anchor_delete;
 mod clocks;
 // Charged-bytes rule for the loaded-component cache (ADR-0168).
 pub(crate) mod component_charge;
+mod creation;
 mod data;
 mod deploy;
 mod governor_hold;
-pub(crate) use deploy::{begin_validation_ledger, effective_llm_grant, take_validation_spend};
+use creation::{BlobCharge, Creation, SizedRow, ADMISSION, AUTHORITY};
+pub(crate) use deploy::{begin_validation_ledger, effective_event_grant, effective_llm_grant, take_validation_spend};
 pub use deploy::{PreparedDeploy, PreparedReplace};
 use governor_hold::{with_governor_hold, GovernorHold, MOVED_DETAIL};
+pub(crate) use manage::owner_only_reasons;
+pub use manage::{CodeTarget, InheritedDefinition, Overridden, OverrideWrite};
 mod executor_impl;
 // A wasm-runner pair input: unformatted until the pair's next calibration (#1743).
 #[rustfmt::skip]
@@ -72,7 +79,7 @@ mod lifecycle;
 pub(crate) use component_count::check_component_count;
 pub(crate) use lifecycle::parse_max_component_functions;
 pub use lifecycle::StoreRole;
-pub(crate) use lifecycle::{deploy_error_of, refresh_failure_detail};
+pub(crate) use lifecycle::{deploy_error_of, refresh_failure};
 pub(crate) use lifecycle::{engine_config, CompileLimits};
 mod manage;
 mod pre_cache;
@@ -93,15 +100,18 @@ pub use native::{NativeCtx, SubjectForm};
 pub use native::{NativeVerbSpec, Shadow};
 pub use types::*;
 // ADR-0095 amendment §8's budget plane (`budget.rs`) drives its two-writer
-// CAS discipline directly over `ExecCtx::write_object_props_pre` (it only ever holds
+// CAS discipline directly over `ExecCtx::write_host_row` (it only ever holds
 // an `&ExecCtx`, never a `WasmtimeExecutor` — see the narrow-accessors block above),
 // so it needs this precondition type; `data` is otherwise a private submodule.
 use data::store_fault;
 pub(crate) use data::store_fault_def_key;
 pub(crate) use data::BlobReadError;
+use data::BoundDecision;
+pub(crate) use data::CascadeMode;
 pub(crate) use data::Sealed;
 pub(crate) use data::MALFORMED_PRECONDITION;
 pub(crate) use data::{check_object_size_stamped, WritePrecondition};
+pub(crate) use data::{withheld_for_log, Withheld};
 
 /// A native (host-implemented) verb body (ADR-0052): a host Rust closure invoked
 /// with a [`NativeCtx`] (the trusted analogue of a wasm guest's capabilities), it
@@ -154,6 +164,8 @@ wasmtime::component::bindgen!({
         // A call started past the frame's wall ends the frame as a trap too, so a guest cannot catch the
         // refusal and go on.
         "rest-act:plugin/object.remove-at": trappable,
+        "rest-act:plugin/object.delete-at": trappable,
+        "rest-act:plugin/object.remove-bytes-at": trappable,
         "rest-act:plugin/event.publish": trappable,
         "rest-act:plugin/llm.complete": trappable,
         // A pairwise subject needs the identity key; a frame without one traps rather than
@@ -163,6 +175,9 @@ wasmtime::component::bindgen!({
         // A source-language verb deployed without `http=true` ends the invocation on any call of these.
         "rest-act:plugin/request.method": trappable,
         "rest-act:plugin/request.header": trappable,
+        "rest-act:plugin/request.api-root": trappable,
+        "rest-act:plugin/request.query": trappable,
+        "rest-act:plugin/request.query-all": trappable,
         "rest-act:plugin/response.set-status": trappable,
         "rest-act:plugin/response.set-header": trappable,
         "rest-act:plugin/response.set-content-type": trappable,
@@ -323,7 +338,8 @@ struct ScriptRuntime {
     imports: Vec<String>,
 }
 
-/// What a worker sends the parent for a component: its sha and this engine's fingerprint (ADR-0180).
+/// What a worker sends the parent for a component: its sha and this engine's fingerprint (ADR-0180). The closure
+/// adds the time left ([`lazy_time_left_ms`]), so it must run on the invoking thread.
 pub(crate) type ArtifactAsk = dyn Fn(&str, &restact_cwasm::Fingerprint) -> Result<crate::frames::DecodedAnswer, crate::frames::FrameError>
     + Send
     + Sync;
@@ -484,6 +500,15 @@ pub(crate) struct ExecCtx {
     /// explicitly (`RESTACT_ANCESTRY_GUARD`), never re-derived, because a worker has neither
     /// the signing secret nor the resolved binding mode. `Off` by default.
     ancestry_guard: crate::ancestry_guard::AncestryGuard,
+    /// The resolved object-binding mode a verb's delete reads (ADR-0030, ADR-0199 D6): under a coupled mode it refuses
+    /// to remove an object a stored verb is bound to. Handed to every isolation worker as resolved, never re-derived
+    /// from authentication. `Strict` until set, so an unset executor can only refuse more.
+    object_binding: crate::policy::ObjectBinding,
+    /// This host provides `object.delete`/`object.delete-at` (feature `object-delete`). The upload gate reads it, so a
+    /// host that lacks the feature refuses a component importing them.
+    object_delete_supported: bool,
+    /// The embedder's frozen site checks (ADR-0221); `None` when none are registered.
+    site_checks: Option<Arc<crate::site_checks::registry::SiteRegistry>>,
     /// The per-owner deployed-verb cap (`RESTACT_QUOTA_VERBS`); `None` is no cap. Enforced on the
     /// HTTP management plane only, in the parent process.
     verb_cap: Option<u64>,
@@ -508,7 +533,7 @@ pub(crate) struct ExecCtx {
     /// prefix, or `None` when the mediated-egress feature does not exist — which
     /// is every host that has not set `RESTACT_EGRESS_ALLOW`, and which makes
     /// the rule inert with no extra store read anywhere. Enforced INSIDE the
-    /// object write lock (`write_object_props_pre` / `object_put_blob`), after
+    /// object write lock (`write_object_props_held` / `object_put_blob`), after
     /// the write-authorization gate, so an unauthorized writer never learns
     /// whether the object existed, and the create/update classification is the
     /// one the write itself makes rather than a racy pre-read. Read from the
@@ -563,13 +588,15 @@ impl ExecCtx {
         &self.identity
     }
 
-    /// ADR-0094 D1 rule 1: the object's OWN stored `$policy` string, or `None`.
+    /// ADR-0094 D1 rule 1: the object's OWN stored `$policy` string, or `None`. `Err` is a store
+    /// fault, never "no policy".
     /// Mirrors [`crate::wasm_exec::WasmtimeExecutor::object_own_policy_raw`]
     /// exactly (that method now delegates here) — the same single
     /// implementation `egress::connector_policy`'s caller already fetches this
     /// way for the untyped connector path.
-    pub(crate) fn object_own_policy_raw(&self, object_path: &str) -> Option<String> {
-        self.store.get_attrs(object_path).ok().and_then(|attrs| attrs.str_of("$policy").map(String::from))
+    pub(crate) fn object_own_policy_raw(&self, object_path: &str) -> std::result::Result<Option<String>, InvokeError> {
+        let attrs = self.store.get_attrs(object_path).map_err(|e| store_fault(object_path, "read", &e))?;
+        Ok(attrs.str_of("$policy").map(String::from))
     }
 
     /// The object's owner (`$owner`), or `None` if unset / the object has no
@@ -588,11 +615,7 @@ impl ExecCtx {
     /// (restact#1082).
     pub(crate) fn object_owner(&self, object_path: &str) -> std::result::Result<Option<String>, InvokeError> {
         let attrs = self.store.get_attrs(object_path).map_err(|e| store_fault(object_path, "read", &e))?;
-        Ok(match attrs.get("$owner") {
-            Some(serde_json::Value::String(s)) => Some(s.clone()),
-            Some(_) => Some(crate::store::UNMATCHABLE_OWNER.to_string()),
-            None => None,
-        })
+        Ok(data::stored_owner(&attrs))
     }
 
     /// The per-tenant quota ledger (ADR-0057), shared with
@@ -608,6 +631,11 @@ impl ExecCtx {
     /// source `secrets_mount_pattern_from_env` populated at construction.
     pub(crate) fn secrets_mount_pattern(&self) -> Option<&str> {
         self.secrets_mount_pattern.as_deref()
+    }
+
+    /// The mode a verb's own delete runs in (ADR-0199 D6): see [`data::CascadeMode::for_verb_delete`].
+    pub(crate) fn verb_delete_mode(&self) -> CascadeMode {
+        CascadeMode::for_verb_delete(self.object_binding)
     }
 
     /// Is `object_path` under the configured secrets mount (ADR-0087 D3)? Always
@@ -636,7 +664,7 @@ impl ExecCtx {
     fn load_blob(&self, sha256: &str, class: crate::store::BlobClass) -> std::result::Result<Vec<u8>, InvokeError> {
         match crate::store::read_blob(&*self.store, sha256, class) {
             Ok(Some(b)) => Ok(b),
-            Ok(None) => Err(InvokeError::Trap(format!("blob {sha256} missing from store"))),
+            Ok(None) => Err(blob_missing(sha256)),
             Err(e) => Err(InvokeError::Trap(format!("blob read failed: {e}"))),
         }
     }
@@ -780,8 +808,10 @@ impl ExecCtx {
                 self.note_cache_use(sha);
                 return Ok(p);
             }
-            match self.lazy_flights.join(sha, deadline) {
+            // No give-up time: the parent holds the slot, and bounds the wait for it.
+            match self.lazy_flights.join(sha, deadline, None) {
                 Role::TimedOut => return Err(InvokeError::Timeout.into()),
+                Role::Busy => return Err(lazy_busy().into()),
                 Role::Follower(Some(Shared::Link(m))) => return Err(PreError::Link(anyhow::anyhow!(m))),
                 Role::Follower(Some(Shared::Failed(f))) => return Err(lazy_invoke_error(&f).into()),
                 Role::Follower(_) => continue,
@@ -1046,21 +1076,33 @@ impl ExecCtx {
         lazy: &crate::compile_cache::lazy::LazyCompiler,
         sha: &str,
     ) -> std::result::Result<VerbPre, PreError> {
-        use crate::compile_cache::lazy::{Role, Shared};
         let deadline = lazy_deadline();
+        self.share_lazy(lazy, sha, deadline, lazy.sched.give_up(deadline))
+    }
+
+    /// [`Self::pre_for_sha_lazy`] for a caller that already has its deadline and give-up time.
+    fn share_lazy(
+        &self,
+        lazy: &crate::compile_cache::lazy::LazyCompiler,
+        sha: &str,
+        deadline: Option<std::time::Instant>,
+        give_up: std::time::Instant,
+    ) -> std::result::Result<VerbPre, PreError> {
+        use crate::compile_cache::lazy::{Role, Shared};
         let key = current_load_key();
         loop {
             if let Ok(p) = self.cached_as(sha, &key) {
                 self.note_cache_use(sha);
                 return Ok(p);
             }
-            match self.lazy_flights.join(sha, deadline) {
+            match self.lazy_flights.join(sha, deadline, Some(give_up)) {
                 Role::TimedOut => return Err(InvokeError::Timeout.into()),
+                Role::Busy => return Err(lazy_busy().into()),
                 Role::Follower(Some(Shared::Link(m))) => return Err(PreError::Link(anyhow::anyhow!(m))),
                 Role::Follower(Some(Shared::Failed(f))) => return Err(lazy_invoke_error(&f).into()),
                 // Built: the leader cached it, so the next pass hits. Nothing shared: this caller takes the lead.
                 Role::Follower(_) => continue,
-                Role::Leader(lead) => return self.lead_lazy(lazy, lead, sha, deadline, &key),
+                Role::Leader(lead) => return self.lead_lazy(lazy, lead, sha, (deadline, give_up), &key),
             }
         }
     }
@@ -1070,7 +1112,7 @@ impl ExecCtx {
         lazy: &crate::compile_cache::lazy::LazyCompiler,
         lead: crate::compile_cache::lazy::Lead,
         sha: &str,
-        deadline: Option<std::time::Instant>,
+        (deadline, give_up): (Option<std::time::Instant>, std::time::Instant),
         key: &pre_cache::Key,
     ) -> std::result::Result<VerbPre, PreError> {
         use crate::compile_cache::lazy::Shared;
@@ -1114,7 +1156,7 @@ impl ExecCtx {
                     lead.finish(None);
                     // `None`: another waiter's run built it, so the cache answers.
                     self.reload_lazy(lazy, sha, &bytes, deadline, key)
-                        .unwrap_or_else(|| self.pre_for_sha_lazy(lazy, sha))
+                        .unwrap_or_else(|| self.share_lazy(lazy, sha, deadline, give_up))
                 }
                 Err(f) => {
                     lead.finish(Shared::of_failure(&f));
@@ -1122,9 +1164,15 @@ impl ExecCtx {
                 }
             };
         }
-        let (component, census, pending, opened, lease) = match lazy.compile(&bytes, deadline) {
+        let reread = || self.load_blob(sha, crate::store::BlobClass::Component);
+        let compiled = lazy.compile_first(bytes, deadline, give_up, Some(&lead), reread);
+        let (component, census, pending, opened, lease) = match compiled {
             Ok(x) => x,
-            Err(f) => {
+            Err(crate::compile_cache::lazy::Unbuilt::Gone(e)) => {
+                lead.finish(None);
+                return Err(e.unwrap_or_else(|| blob_missing(sha)).into());
+            }
+            Err(crate::compile_cache::lazy::Unbuilt::Failed(f)) => {
                 if f.charge {
                     if let Some(t) = charged {
                         self.compile_negative.lock_safe().record_with(
@@ -1312,6 +1360,22 @@ fn lazy_deadline() -> Option<std::time::Instant> {
     }
 }
 
+/// The answer for a verb whose stored code is not there.
+fn blob_missing(sha256: &str) -> InvokeError {
+    InvokeError::Trap(format!("blob {sha256} missing from store"))
+}
+
+/// What an isolation worker tells its parent it has left for a component; `u64::MAX` when nothing bounds it.
+pub(crate) fn lazy_time_left_ms() -> u64 {
+    let left = lazy_deadline().map(|d| d.saturating_duration_since(std::time::Instant::now()));
+    left.map_or(u64::MAX, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
+}
+
+/// A sharer whose give-up time passed behind a queued compile.
+fn lazy_busy() -> InvokeError {
+    lazy_invoke_error(&crate::compile_cache::lazy::LazyFailure::busy())
+}
+
 /// What a failed first-use compile answers (ADR-0164 D6).
 fn lazy_invoke_error(f: &crate::compile_cache::lazy::LazyFailure) -> InvokeError {
     use crate::compile_child::Class;
@@ -1408,6 +1472,16 @@ thread_local! {
 #[cfg(test)]
 pub(crate) fn hook_depth() -> u32 {
     HOOK_DEPTH.with(|d| d.get())
+}
+
+/// Note on the request that its root frame answered with a declared property's refusal. Only a root frame holds
+/// the request; a hook's root runs on the same one and is not the caller's answer.
+fn mark_request_refusal(request: Option<&crate::request::RequestContext>) {
+    if HOOK_DEPTH.with(|d| d.get()) == 0 {
+        if let Some(r) = request {
+            r.mark_property_refusal();
+        }
+    }
 }
 
 /// RAII guard that restores `HOOK_DEPTH` to its saved value on drop (MIN-3). The
@@ -1589,9 +1663,9 @@ pub(crate) fn fire_hook(
         // `[guest …]` log line's own message already gets (`escape_for_
         // audit`: closes the newline vector, leaves spaces alone since
         // nothing follows this field).
-        let e_str = e.to_string();
+        let e_str = e.log_line();
         // A refusal's text names no principal, so the line names the registrant.
-        let registrant_field = if matches!(e, InvokeError::Forbidden(_)) {
+        let registrant_field = if matches!(e, InvokeError::Forbidden(_) | InvokeError::PropertyForbidden(_)) {
             format!(" registrant='{}'", crate::egress::escape_field(&owner))
         } else {
             String::new()
@@ -1727,6 +1801,39 @@ fn with_actor(mut payload: serde_json::Value) -> serde_json::Value {
     payload
 }
 
+/// A frame's write that a declared property's `acl` or `final` refused. It ends the frame even when the verb
+/// catches it (restactd#2480); a composing parent gets it as an ordinary error.
+enum PropertyRefusal {
+    Forbidden(String),
+    Final(String),
+}
+
+impl PropertyRefusal {
+    fn of(e: &InvokeError) -> Option<Self> {
+        match e {
+            InvokeError::PropertyForbidden(m) => Some(Self::Forbidden(m.clone())),
+            InvokeError::PropertyFinal(m) => Some(Self::Final(m.clone())),
+            _ => None,
+        }
+    }
+
+    /// The error a call of the refused frame gets.
+    fn guest(&self) -> InvocationError {
+        match self {
+            Self::Forbidden(m) => ie("forbidden", m.clone()),
+            Self::Final(m) => ie("property-final", m.clone()),
+        }
+    }
+
+    /// The error the refused frame answers with.
+    fn answer(&self) -> InvokeError {
+        match self {
+            Self::Forbidden(m) => InvokeError::Forbidden(m.clone()),
+            Self::Final(m) => InvokeError::PropertyFinal(m.clone()),
+        }
+    }
+}
+
 /// Per-`Store` host state.
 struct HostState {
     /// restact#976: this frame's wall-clock limit, armed by `instantiate_and_call`. A WASI clock
@@ -1836,6 +1943,8 @@ struct HostState {
     own: CapSet,
     /// Sub-invocations this instance has started.
     fan_out: u32,
+    /// The failures of this frame's direct children, for a verb that passes one on unchanged.
+    failed_children: crate::failure::ChildFailures,
     /// Object-data working state (ADR-0023), present only when this verb is
     /// granted the `object` capability. The snapshot is loaded once before the
     /// guest runs; writes are buffered and merged back on success — no store
@@ -1854,6 +1963,8 @@ struct HostState {
     /// kind; `None` wherever no request-serving guest runs: a native verb's frame and the
     /// deploy-time validation frame.
     http: Option<crate::http_verb::frame::HttpFrame>,
+    /// The first such refusal; every later write, compose and publish of the frame answers with it.
+    property_refusal: Option<PropertyRefusal>,
 }
 
 /// Whether a frame commits its whole write set together (ADR-0046) rather than per key: the
@@ -1866,6 +1977,22 @@ fn frame_atomic(ctx: &ExecCtx, http: Option<&crate::http_verb::frame::HttpFrame>
 impl HostState {
     fn atomic(&self) -> bool {
         frame_atomic(&self.ctx, self.http.as_ref())
+    }
+
+    /// Refuse a call that would have an effect once a declared property has refused one.
+    fn open_after_refusal(&self) -> std::result::Result<(), InvocationError> {
+        match &self.property_refusal {
+            Some(refusal) => Err(refusal.guest()),
+            None => Ok(()),
+        }
+    }
+
+    /// The guest form of a refused write; the frame's first refusal by a declared property is remembered.
+    fn write_error(&mut self, e: InvokeError) -> InvocationError {
+        if let Some(refusal) = PropertyRefusal::of(&e) {
+            self.property_refusal.get_or_insert(refusal);
+        }
+        object_write_error_to_ie(e)
     }
 }
 
@@ -1882,7 +2009,8 @@ struct ObjData {
     /// reserved `$owner`/`$policy` keys too, so the buffered read decision applies
     /// the SAME whole-object `$policy` gate as the data plane.
     instance_attrs: crate::store::Attrs,
-    /// The instance attrs exactly as the snapshot loaded them, never overlaid. The
+    /// The instance attrs as stored: the snapshot plus this frame's own swaps (after one
+    /// that created the object, the row it committed), never a buffered write. The
     /// call-time write decision (`prop:` matchers, `$policy`, the birth rule) is made
     /// against this, as the commit and the data plane decide against stored state.
     stored_instance: crate::store::Attrs,
@@ -1896,7 +2024,8 @@ struct ObjData {
     blob_holds: HashMap<String, (String, u64, String)>,
     /// FOREIGN-path write buffers (ADR-0046, atomic-invocation mode only): a
     /// `set-at` to a non-bound path lands here — snapshot loaded on first touch,
-    /// overlaid with this invocation's writes (`get-at` reads through it) — and
+    /// overlaid with this invocation's writes (`get-at` and the inherited walk of
+    /// `get`/`get-at` read through it) — and
     /// commits with the rest of the write set at frame success. Empty (and the
     /// foreign `set-at` commits synchronously) under the default `conditional`
     /// level, keeping that path byte-identical.
@@ -1905,23 +2034,101 @@ struct ObjData {
     /// `$owner` is stamped only at commit, so until then the invocation's effective
     /// writer is the PENDING CREATOR and resolves as the object's ACL `owner` for
     /// every buffered check of this invocation (ADR-0112 D5), not just the first write.
+    /// A bound swap stores the object, which ends this.
     pending_create: bool,
-    /// The ancestor-creation guard's answer for the bound object's creation, decided at the
-    /// first creating `set` of this invocation and reused by every later one: `None` = not
+    /// The ancestor-creation guard's answer for a creation at the bound object's path, decided at the
+    /// first write of this invocation that asks and reused by every later one: `None` = not
     /// asked yet, `Some(None)` = admitted, `Some(Some(detail))` = refused with that detail.
     ancestry_checked: Option<Option<String>>,
     /// Holder-admitted inherited values for this frame's principal (ADR-0112
     /// Amendment A1/A3). Never persisted, never a `prop:` source, never counted for
     /// size, never `final`-present: only `get` reads it. Each entry is (holder path, value).
+    /// A write this frame makes to another object forgets them all (`forget_inherited`).
+    /// Together at most one read's bound, parsed (`keep_inherited`).
     inherited: BTreeMap<String, (String, serde_json::Value)>,
+    /// The parsed size of `inherited`.
+    inherited_bytes: usize,
     /// Inherited members already resolved lazily this invocation (a miss included).
     inherit_checked: HashSet<String>,
+    /// This frame deleted the bound object: its view is absent, and the commit runs the shared delete body in
+    /// place of merging writes (restactd#2234).
+    deleted: bool,
+    /// Every path this frame deleted, the bound one included. Closed to writes for the rest of the frame
+    /// (`write_after_delete_refusal`) and read as absent.
+    closed_paths: std::collections::BTreeSet<String>,
+}
+
+impl ObjData {
+    /// This frame's first swap on an object it loaded as absent. `row` is what the swap committed, whose
+    /// `$owner` may be another principal's; the writes still buffered lie over it.
+    fn adopt_created(&mut self, row: crate::store::Attrs) {
+        let mut view = row.clone();
+        for name in &self.wrote_instance {
+            match self.instance_attrs.get(name) {
+                Some(v) => view.insert(name.clone(), v.clone()),
+                None => view.remove(name),
+            };
+        }
+        self.instance_attrs = view;
+        self.stored_instance = row;
+        self.pending_create = false;
+    }
 }
 
 /// A written name still in the overlay (a binary value's reference keys count); a tombstone alone
 /// leaves nothing (ADR-0127 D5).
 fn leaves_set(wrote: &HashSet<String>, overlay: &crate::store::Attrs) -> bool {
     overlay.keys().any(|k| wrote.contains(k))
+}
+
+/// Whether a removal of `name` is held in `wrote` until the commit. The host holds the name outside the verb's
+/// memory limit, so one object's held removals stay within the limits of the object itself. A name too
+/// long for any object is not held: its removal can have no effect.
+fn hold_removal(
+    wrote: &HashSet<String>,
+    overlay: &crate::store::Attrs,
+    name: &str,
+) -> std::result::Result<bool, InvocationError> {
+    if name.len() > MAX_OBJECT_BYTES {
+        return Ok(false);
+    }
+    let removed = |n: &str| !overlay.contains_key(n);
+    if wrote.contains(name) && removed(name) {
+        return Ok(true);
+    }
+    let (names, bytes) =
+        wrote.iter().filter(|n| removed(n)).fold((1, name.len()), |(names, bytes), n| (names + 1, bytes + n.len()));
+    if names > MAX_OBJECT_KEYS || bytes > MAX_OBJECT_BYTES {
+        return Err(ie(
+            "object-too-large",
+            format!("an invocation may remove at most {MAX_OBJECT_KEYS} distinct properties of one object, with {MAX_OBJECT_BYTES} bytes of names"),
+        ));
+    }
+    Ok(true)
+}
+
+impl ObjData {
+    fn held(&self) -> Held<'_> {
+        Held { foreign: &self.foreign, deleted_bound: self.deleted.then_some(self.object_path.as_str()) }
+    }
+
+    /// The paths this frame leaves a set at, the bound object and the foreign ones, each with whether it was
+    /// there when the frame loaded it.
+    fn left_set(&self) -> BTreeMap<String, bool> {
+        let bound = leaves_set(&self.wrote_instance, &self.instance_attrs)
+            .then(|| (self.object_path.clone(), !self.pending_create));
+        let foreign = self
+            .foreign
+            .iter()
+            .filter(|(_, b)| !b.deleted && leaves_set(&b.wrote, &b.attrs))
+            .map(|(p, b)| (p.clone(), !b.pending_create));
+        bound.into_iter().chain(foreign).collect()
+    }
+
+    /// The paths this frame creates and has not stored.
+    fn pending_created(&self) -> std::collections::BTreeSet<String> {
+        self.left_set().into_iter().filter(|(_, existed)| !existed).map(|(p, _)| p).collect()
+    }
 }
 
 /// One foreign object's buffered state (ADR-0046).
@@ -1936,8 +2143,29 @@ struct ForeignBuf {
     /// The foreign object did not exist at snapshot time: the writer is its pending
     /// creator for the whole invocation (see `ObjData::pending_create`).
     pending_create: bool,
-    /// The ancestor-creation guard admitted this buffer's creation at an earlier call.
-    ancestry_admitted: bool,
+    /// The ancestor-creation guard's answer for this path, kept as `ObjData::ancestry_checked` is.
+    ancestry_checked: Option<Option<String>>,
+    /// This frame deleted the object: it commits as a deletion in the write set, or as nothing when the frame
+    /// was the object's pending creator.
+    deleted: bool,
+}
+
+/// A frame's foreign write buffers by path; empty below atomic-invocation.
+type ForeignBufs = BTreeMap<String, ForeignBuf>;
+
+/// What a frame's held writes change for the ancestor walk of an inherited value. A held foreign delete is
+/// an emptied buffer; the held delete of the bound object is named apart, since the store still has its record.
+#[derive(Clone, Copy)]
+struct Held<'a> {
+    foreign: &'a ForeignBufs,
+    deleted_bound: Option<&'a str>,
+}
+
+static NO_FOREIGN: ForeignBufs = ForeignBufs::new();
+
+impl Held<'static> {
+    /// Committed state only.
+    const NOTHING: Self = Held { foreign: &NO_FOREIGN, deleted_bound: None };
 }
 
 /// Max DISTINCT foreign paths one invocation may buffer writes to under
@@ -1962,14 +2190,14 @@ fn recheck_write_scope(
         return Ok(());
     }
     let check = |target: &str| data::write_scope_refusal(scope, principal, target);
-    if !d.wrote_instance.is_empty() {
+    if !d.wrote_instance.is_empty() || d.deleted {
         check(&d.object_path)?;
     }
     if !d.wrote_shared.is_empty() {
         check(&d.def_path)?;
     }
     for (path, buf) in &d.foreign {
-        if !buf.wrote.is_empty() {
+        if !buf.wrote.is_empty() || buf.deleted {
             check(path)?;
         }
     }
@@ -1980,11 +2208,15 @@ fn recheck_write_scope(
 /// comes from a verb's `remove` / `remove-at`, so one naming a `$`- or `@`-prefixed property is
 /// refused with the capability's own error and none of its buffered writes commit.
 fn refuse_reserved_tombstones(d: &ObjData) -> std::result::Result<(), InvokeError> {
-    let scopes = [(&d.wrote_instance, &d.instance_attrs), (&d.wrote_shared, &d.shared_attrs)]
+    // `remove-bytes` tombstones the binary reference as a unit; one member alone stays refused.
+    let scopes = [(&d.wrote_instance, &d.instance_attrs, true), (&d.wrote_shared, &d.shared_attrs, false)]
         .into_iter()
-        .chain(d.foreign.values().map(|b| (&b.wrote, &b.attrs)));
-    for (written, src) in scopes {
-        if let Some(n) = written.iter().find(|n| is_reserved_property(n) && !src.contains_key(*n)) {
+        .chain(d.foreign.values().map(|b| (&b.wrote, &b.attrs, true)));
+    for (written, src, blob_unit_ok) in scopes {
+        let whole_blob =
+            blob_unit_ok && data::BLOB_REF_KEYS.iter().all(|k| written.contains(*k) && !src.contains_key(*k));
+        let exempt = |n: &String| whole_blob && data::is_blob_ref_key(n);
+        if let Some(n) = written.iter().find(|n| is_reserved_property(n) && !src.contains_key(*n) && !exempt(n)) {
             return Err(InvokeError::Forbidden(format!("'{n}' is in a reserved namespace")));
         }
     }
@@ -2020,6 +2252,11 @@ fn persist_object_data_checked(
     // Atomic-invocation (ADR-0046): the whole write set commits together.
     if atomic {
         return persist_atomic(ctx, d, principal);
+    }
+    // A bound delete is decided first and alone: a refusal fails the invocation and commits none of the frame's
+    // writes, shared state included.
+    if d.deleted {
+        commit_bound_delete(ctx, d, principal)?;
     }
     let mut claim: Option<InvokeError> = None;
     // Merge one scope's written keys onto a FRESH reload, under a brief lock.
@@ -2117,10 +2354,21 @@ fn persist_object_data_checked(
                     if !d.wrote_instance.iter().any(|n| d.instance_attrs.contains_key(n) || fresh.contains_key(n)) {
                         return Ok(());
                     }
+                    // Refused at the call, so only an object deleted since the call gets here.
+                    if created && past_new_object_depth(&d.object_path) {
+                        let object_path_esc = crate::egress::escape_field(&d.object_path);
+                        tracing::warn!(
+                            target: crate::telemetry::facade::TARGET_GUEST_WASM,
+                            "warning: dropped bound object.set create of '{}' ({})",
+                            object_path_esc,
+                            new_object_depth_detail()
+                        );
+                        return Ok(());
+                    }
                     // ADR-0087 (fix round 1, F1): a buffered bound `set` never
                     // CREATES a secrets-mount object. A secret is born only through
                     // the 'seal' verb or a stamped, manage-gated write
-                    // (`write_object_props_pre`); this path carries no birth
+                    // (the data plane's); this path carries no birth
                     // `$policy` (it does stamp `$owner` on a create, but an owned,
                     // policy-less slot would still inherit the workspace grant), so
                     // a create here would be born with no secret-grade policy. Drop the write, best-effort like the other commit-time
@@ -2147,10 +2395,10 @@ fn persist_object_data_checked(
                     // restact#375: an EXISTING ownerless object (legacy data, no
                     // `$owner`) is held to the same anchor admission, as on the data
                     // plane; a no-op without a governing anchor.
-                    let mut anchor = None;
+                    let (mut anchor, mut missing) = (None, Vec::new());
                     if !fresh.contains_key("$owner") {
                         let gate = ctx.creation_gate_anchor(&d.object_path, &fresh, principal, false);
-                        if let Err(e) = gate.map(|a| anchor = a) {
+                        if let Err(e) = gate.map(|g| (anchor, missing) = g) {
                             // ADR-0100 D10: `d.object_path` is the CALLER's written
                             // path (directly, or via a guest-composed route)
                             // -- can carry a raw newline, and it appears
@@ -2211,7 +2459,7 @@ fn persist_object_data_checked(
                         }
                         // A verb writes no `$policy`, so every create is newly governed (ADR-0209).
                         if ctx.newly_governed(true, None, None)
-                            && !hold.admit(&d.object_path, anchor.as_deref(), principal)?
+                            && !hold.admit(&d.object_path, anchor.as_deref(), &missing, false, principal)?
                         {
                             return Ok(());
                         }
@@ -2246,7 +2494,7 @@ fn persist_object_data_checked(
                             if v.is_none() && !fresh.contains_key(name) {
                                 continue;
                             }
-                            let prop = ctx.registry.resolve_property(&d.object_path, name);
+                            let rule = ctx.registry.resolve_property(&d.object_path, name);
                             // MOD-A3: re-check `final` (write-once) UNDER THE LOCK. The
                             // buffered `object.set` checked `final` against the stale
                             // per-invocation snapshot; a concurrent writer may have set
@@ -2254,7 +2502,7 @@ fn persist_object_data_checked(
                             // on the fresh reload, it was set by the winner of the race —
                             // do NOT overwrite it (the data plane re-checks identically).
                             let final_already_set =
-                                fresh.contains_key(name) && prop.as_ref().map(|(p, _, _)| p.final_).unwrap_or(false);
+                                fresh.contains_key(name) && rule.as_ref().is_some_and(PropertyRule::is_final);
                             if final_already_set {
                                 // ADR-0100 D10: `name` (a
                                 // guest-chosen property name) and `d.object_path`
@@ -2275,8 +2523,8 @@ fn persist_object_data_checked(
                             // (possibly stale) snapshot — for UNDECLARED and DECLARED
                             // instance members alike, the same two checks the buffered and
                             // data-plane writes run: the object's CURRENT effective
-                            // `$policy.write` (once owned), then, for a declared member, its
-                            // ACL against the FRESH `$owner` (the pending creator when the
+                            // `$policy.write` (once owned), then, for a declared member, every
+                            // write list against the FRESH `$owner` (the pending creator when the
                             // object is still absent/empty). A concurrent create or
                             // narrowing makes the racing write drop rather than land.
                             // An unresolvable policy is a store fault, not a narrowing: failing
@@ -2287,11 +2535,14 @@ fn persist_object_data_checked(
                                 s.require_resolved()?;
                             }
                             let object_vetoed = fresh.contains_key("$owner")
-                                && stored.as_ref().is_some_and(|s| !s.allows_write(principal));
-                            let acl_vetoed = match &prop {
-                                Some((p, _, _)) if p.scope != PropScope::Shared => {
+                                && stored.as_ref().is_some_and(|s| {
+                                    !s.allows_write(principal)
+                                        || ctx.mount_own_grant_gate(&d.object_path, &fresh, s, principal).is_err()
+                                });
+                            let acl_vetoed = match &rule {
+                                Some(r) if !r.is_shared() => {
                                     let acl_owner = data::acl_owner_of(&fresh, created.then(|| principal.label()));
-                                    !p.acl.allows_write_ctx(principal, &acl_owner, Some(&fresh))
+                                    !r.admits_write(principal, &acl_owner, &fresh)
                                 }
                                 _ => false,
                             };
@@ -2306,7 +2557,7 @@ fn persist_object_data_checked(
                                 // `name` shadowed in place.
                                 let name = crate::egress::escape_field(name);
                                 let object_path_esc = crate::egress::escape_field(&d.object_path);
-                                if prop.is_none() {
+                                if rule.is_none() {
                                     tracing::warn!(
                                         target: crate::telemetry::facade::TARGET_GUEST_WASM,
                                         "warning: dropped a racing undeclared write to '{name}' on '{}' (object became write-protected mid-invocation)",
@@ -2331,6 +2582,10 @@ fn persist_object_data_checked(
                     if admitted.is_empty() {
                         return Ok(());
                     }
+                    let announce =
+                        data::change_announces(admitted.iter().all(|(n, v)| v.is_none() && data::is_blob_ref_key(n)));
+                    let took_blob =
+                        fresh.contains_key("$blob") && admitted.iter().any(|(n, v)| n == "$blob" && v.is_none());
                     let read_props = crate::replay_floor::ReadProps::of(&fresh);
                     for (n, v) in admitted {
                         match v {
@@ -2414,8 +2669,16 @@ fn persist_object_data_checked(
                         );
                         claim = Some(commit_fault("write", &e));
                     } else {
-                        publish_write_event(ctx, &d.object_path, created, principal.subject.as_deref());
-                        instance_change = Some(created);
+                        mark_object(&d.object_path, true);
+                        let hold = d.blob_holds.get(&d.object_path);
+                        let landed = hold.filter(|h| fresh.str_of("$blob") == Some(h.2.as_str()));
+                        if landed.is_some() || took_blob {
+                            mark_blob(ctx, &d.object_path, row_cost(&fresh), landed);
+                        }
+                        if announce {
+                            publish_write_event(ctx, &d.object_path, created, principal.subject.as_deref());
+                            instance_change = Some(created);
+                        }
                     }
                 }
                 Err(e) => {
@@ -2455,7 +2718,7 @@ fn commit_store_failure() -> InvokeError {
 }
 
 /// A commit-time store fault with its error in hand: the same fixed `503` message as the data
-/// plane's (`data::store_fault`), including the objects.json-damage wording. The commit logs its
+/// plane's (`data::store_fault`), including the objects.log-damage wording. The commit logs its
 /// own record, so this adds none.
 fn commit_fault(op: &str, e: &std::io::Error) -> InvokeError {
     data::store_fault_answer(op, e)
@@ -2483,13 +2746,16 @@ fn commit_locked(
         body()
     });
     match r {
-        Err(e) if !entered => {
-            // The coordinator's own error names its failure (a timeout, a refused connection); it carries no caller data.
-            tracing::warn!(target: crate::telemetry::facade::TARGET_WASM, "warning: object-data commit failed: the write locks could not be taken ({})", lock_error_text(&e));
-            Err(commit_store_failure())
-        }
+        Err(e) if !entered => Err(lock_failure(&e)),
         other => other,
     }
+}
+
+/// A commit whose write locks could not be taken: logged, and a store failure to the caller.
+fn lock_failure(e: &InvokeError) -> InvokeError {
+    // The coordinator's own error names its failure (a timeout, a refused connection); it carries no caller data.
+    tracing::warn!(target: crate::telemetry::facade::TARGET_WASM, "warning: object-data commit failed: the write locks could not be taken ({})", lock_error_text(e));
+    commit_store_failure()
 }
 
 /// [`commit_locked`] for a commit that may newly govern an object (ADR-0209).
@@ -2498,7 +2764,7 @@ fn commit_held(
     keys: &[&str],
     body: &mut dyn FnMut(&mut GovernorHold<'_>) -> std::result::Result<(), InvokeError>,
 ) -> std::result::Result<(), InvokeError> {
-    with_governor_hold(keys, &mut |shared, locked| commit_locked(ctx, keys, shared, locked), body)
+    with_governor_hold(keys, &mut |keys, shared, locked| commit_locked(ctx, keys, shared, locked), body)
 }
 
 /// The operator log line of a commit the object-count cap discarded.
@@ -2547,6 +2813,15 @@ fn atomic_over_caps(key: &str, e: &dyn std::fmt::Display) -> InvokeError {
 }
 
 fn persist_atomic(ctx: &ExecCtx, d: &ObjData, principal: &Principal) -> std::result::Result<(), InvokeError> {
+    /// One key's candidate row; `effective` is whether it is written, `announce` whether its change is published,
+    /// `blob_removed` whether the write took a stored binary value away.
+    struct Staged {
+        merged: crate::store::Attrs,
+        created: bool,
+        effective: bool,
+        announce: bool,
+        blob_removed: bool,
+    }
     struct Pending<'a> {
         key: String,
         written: &'a HashSet<String>,
@@ -2579,23 +2854,54 @@ fn persist_atomic(ctx: &ExecCtx, d: &ObjData, principal: &Principal) -> std::res
             pending.push(Pending { key: path.clone(), written: &buf.wrote, src: &buf.attrs, object_path: Some(path) });
         }
     }
-    if pending.is_empty() {
+    // The paths this frame deleted. One it was itself creating cancels with the create and has nothing to delete.
+    let mut doomed: Vec<&str> = Vec::new();
+    if d.deleted && !d.pending_create {
+        doomed.push(&d.object_path);
+    }
+    doomed.extend(d.foreign.iter().filter(|(_, b)| b.deleted && !b.pending_create).map(|(p, _)| p.as_str()));
+    doomed.sort_unstable();
+    if pending.is_empty() && doomed.is_empty() {
         return Ok(());
     }
     pending.sort_by(|a, b| a.key.cmp(&b.key));
-    let keys: Vec<&str> = pending.iter().map(|p| p.key.as_str()).collect();
+    let mut keys: Vec<&str> = pending.iter().map(|p| p.key.as_str()).chain(doomed.iter().copied()).collect();
+    keys.sort_unstable();
+    keys.dedup();
+    let delete_mode = ctx.verb_delete_mode();
+    // Set once a delete's own step fails, so its refusal reaches the caller: a refused put is discarded silently.
+    let delete_failed = std::cell::Cell::new(false);
+    let mut checked: Vec<(&str, data::DeleteChecked)> = Vec::with_capacity(doomed.len());
+    // What the commit deletes together: an anchor goes with the objects below it that go in the same set.
+    let departing: std::collections::BTreeSet<String> = doomed.iter().map(|p| (*p).to_string()).collect();
     // The whole write set commits under ALL its keys' write locks, held together in
     // sorted order (ADR-0050: per-process today, cross-node `pg_advisory_lock`s on the
     // PostgreSQL backend). `staged` is filled under the locks and read after for the
     // hooks.
-    let mut staged: Vec<(crate::store::Attrs, bool, bool)> = Vec::with_capacity(pending.len());
+    let mut staged: Vec<Staged> = Vec::with_capacity(pending.len());
     let committed = commit_held(ctx, &keys, &mut |hold| {
+        // A body that is run again starts from nothing (ADR-0209).
         staged.clear();
-        // Each object this set creates, with the anchor its creation gate resolved.
-        let mut born: Vec<(&str, Option<String>)> = Vec::new();
+        checked.clear();
+        delete_failed.set(false);
+        // Each object this set creates, with what its creation gate resolved.
+        let mut born: Vec<(&str, Option<String>, Vec<String>)> = Vec::new();
         // Phase A — reload + re-validate every key; build the merged candidates. ANY
         // failure returns Err → the locks release and NOTHING is written (Phase B has
-        // not run yet): the whole set is discarded (all-or-nothing).
+        // not run yet): the whole set is discarded (all-or-nothing). Every delete is
+        // re-judged first, by the body the data plane's DELETE runs, against the row stored now.
+        for path in &doomed {
+            match ctx.delete_checks_locked(path, principal, delete_mode, None, &mut |_| Ok(()), &departing) {
+                Ok(c) => checked.push((path, c)),
+                Err(e) => {
+                    delete_failed.set(true);
+                    return Err(match e {
+                        InvokeError::NotFound => commit_time_not_found(),
+                        other => other,
+                    });
+                }
+            }
+        }
         for p in &pending {
             let fresh = match ctx.store.get_attrs(&p.key) {
                 Ok(m) => m,
@@ -2622,9 +2928,14 @@ fn persist_atomic(ctx: &ExecCtx, d: &ObjData, principal: &Principal) -> std::res
             // is not stored, stamped or hooked, and no gate runs for it.
             let removed: Vec<&String> = p.written.iter().filter(|n| !p.src.contains_key(*n)).collect();
             if incoming.is_empty() && !removed.iter().any(|n| merged.contains_key(*n)) {
-                staged.push((merged, created, false));
+                staged.push(Staged { merged, created, effective: false, announce: false, blob_removed: false });
                 continue;
             }
+            let blob_removed = merged.contains_key("$blob") && removed.iter().any(|n| n.as_str() == "$blob");
+            let announce = data::change_announces(
+                incoming.is_empty()
+                    && removed.iter().filter(|n| merged.contains_key(n.as_str())).all(|n| data::is_blob_ref_key(n)),
+            );
             // Authority sees each removed name as a member being written.
             // The binary reference (#227) is not a property write: its authority is the
             // object-level write grant `check_object_write` applies to a member-less write.
@@ -2632,9 +2943,25 @@ fn persist_atomic(ctx: &ExecCtx, d: &ObjData, principal: &Principal) -> std::res
                 .iter()
                 .filter(|(k, _)| !data::is_blob_ref_key(k))
                 .map(|(k, v)| (k.clone(), v.clone()))
-                .chain(removed.iter().map(|n| ((*n).clone(), serde_json::Value::from(String::new()))))
+                .chain(
+                    removed
+                        .iter()
+                        .filter(|n| !data::is_blob_ref_key(n))
+                        .map(|n| ((*n).clone(), serde_json::Value::from(String::new()))),
+                )
                 .collect();
             if let Some(op) = p.object_path {
+                // Refused at the call, so only an object deleted since the call gets here.
+                if created && past_new_object_depth(op) {
+                    let key_esc = crate::egress::escape_field(&p.key);
+                    tracing::warn!(
+                        target: crate::telemetry::facade::TARGET_GUEST_WASM,
+                        "warning: atomic-invocation commit DISCARDED (creating '{}': {})",
+                        key_esc,
+                        new_object_depth_detail()
+                    );
+                    return Err(InvokeError::Trap("atomic-invocation write inadmissible".into()));
+                }
                 // ADR-0087 (fix round 1, F1): a buffered write never CREATES a
                 // secrets-mount object (bound `set` or foreign `set-at`): it can
                 // neither stamp the birth policy nor clear the manage gate, so the
@@ -2660,11 +2987,12 @@ fn persist_atomic(ctx: &ExecCtx, d: &ObjData, principal: &Principal) -> std::res
                 // merged in until after this check succeeds), so it is exactly the
                 // `current`/pre-write attrs `check_creation_gate` expects.
                 let effective = ctx.effective_object_policy(op, &merged);
-                let mut anchor = None;
-                if let Err(e) = data::write_stateless_refusal(&ctx.registry, op, &authz)
+                let (mut anchor, mut missing) = (None, Vec::new());
+                if let Err(e) = ctx
+                    .write_path_refusal(op, &authz)
                     .and_then(|()| {
                         ctx.creation_gate_anchor(op, &merged, principal, incoming.contains_key("$policy"))
-                            .map(|a| anchor = a)
+                            .map(|g| (anchor, missing) = g)
                     })
                     // An unresolvable policy is a store fault, answered before the grant rules in the
                     // JSON core's order and returned as such rather than as a discarded write.
@@ -2680,6 +3008,7 @@ fn persist_atomic(ctx: &ExecCtx, d: &ObjData, principal: &Principal) -> std::res
                             data::WriteFlags::default(),
                         )
                     })
+                    .and_then(|()| ctx.mount_own_grant_gate(op, &merged, &effective, principal))
                     // ADR-0094 amendment item 6 / restact#327: the connector birth
                     // rule, AFTER the authorization gates (an unauthorized writer
                     // never learns the prefix). A verb never carries `$policy`, so
@@ -2747,7 +3076,7 @@ fn persist_atomic(ctx: &ExecCtx, d: &ObjData, principal: &Principal) -> std::res
                 }
                 if created {
                     merged.entry("$owner".to_string()).or_insert_with(|| principal.label().to_string().into());
-                    born.push((op, anchor));
+                    born.push((op, anchor, missing));
                 }
                 if let Err(e) = data::check_object_size(&merged) {
                     return Err(atomic_over_caps(&p.key, &e));
@@ -2776,19 +3105,46 @@ fn persist_atomic(ctx: &ExecCtx, d: &ObjData, principal: &Principal) -> std::res
                     return Err(atomic_over_caps(&p.key, &e));
                 }
             }
-            staged.push((merged, created, true));
+            staged.push(Staged { merged, created, effective: true, announce, blob_removed });
         }
-        // Every anchor is asked for at once, so one second pass holds them all (ADR-0209). A verb
-        // writes no `$policy`, so every create is newly governed.
+        // An anchor that goes with the set must not leave a child this same set creates below it (ADR-0199 D2).
+        let created: std::collections::BTreeSet<String> = pending
+            .iter()
+            .zip(&staged)
+            .filter(|(_, s)| s.created && s.effective)
+            .filter_map(|(p, _)| p.object_path.map(str::to_string))
+            .collect();
+        for (path, _) in checked.iter().filter(|(_, c)| c.is_anchor()) {
+            if let Err(e) = ctx.refuse_delete_of_anchor_over_creates(path, principal, &created, &departing) {
+                delete_failed.set(true);
+                return Err(e);
+            }
+        }
+        // Every key is asked for at once, so one second pass holds them all (ADR-0209). A verb writes no
+        // `$policy`, so every create is newly governed and none is a marked birth. A pass that stops here has
+        // recorded no boundary or tombstone, removed no verb and stored nothing.
         let mut held = true;
-        for (op, anchor) in &born {
+        for (op, anchor, missing) in &born {
             if ctx.newly_governed(true, None, None) {
-                held &= hold.admit(op, anchor.as_deref(), principal)?;
+                held &= hold.admit(op, anchor.as_deref(), missing, false, principal)?;
             }
         }
         if !held {
             return Ok(());
         }
+        // Every put is admitted, so each delete's boundary is recorded and its tombstone written before the batch
+        // (restact#983). A batch that then fails leaves them behind: the boundary also sends a live `onDelete` to
+        // the object's readers (limited by its read set; a tombstone fails closed), and both withhold earlier history.
+        for (path, c) in &checked {
+            let prepared = ctx
+                .delete_prepare_locked(path, principal, c, &mut |_| Ok(()))
+                .and_then(|()| ctx.delete_cascade_locked(delete_mode, c));
+            if let Err(e) = prepared {
+                delete_failed.set(true);
+                return Err(e);
+            }
+        }
+        let deletes: Vec<String> = checked.iter().map(|(p, _)| (*p).to_string()).collect();
         // Phase B — commit the WHOLE write set as one unit (ADR-0050, ADR-0184): the store
         // puts every row back on any error the call returns, and a cross-node reader never
         // sees a torn subset. Only PostgreSQL (one transaction) is also atomic across a crash.
@@ -2796,31 +3152,36 @@ fn persist_atomic(ctx: &ExecCtx, d: &ObjData, principal: &Principal) -> std::res
         let batch: Vec<(String, crate::store::Attrs)> = pending
             .iter()
             .zip(&staged)
-            .filter(|(_, (_, _, effective))| *effective)
-            .map(|(p, (merged, _, _))| (p.key.clone(), merged.clone()))
+            .filter(|(_, s)| s.effective)
+            .map(|(p, s)| (p.key.clone(), s.merged.clone()))
             .collect();
         // ADR-0100 D4: `restact.store.op` (`op="put"`) around the buffered
         // `object.set`/`set-at` commit — the atomic-invocation write path
-        // (ADR-0046), distinct from `write_object_props_pre`'s single-object core
+        // (ADR-0046), distinct from `write_object_props_held`'s single-object write
         // (the data plane and `object.set-at-if`'s CAS retry loop). A no-op when
         // nothing was staged (`batch` empty): no span for a commit with no writes.
         // An isolation worker asks its parent first, so the kill deadline cannot land inside the write within the
         // cap (ADR-0185); a refusal or a dead channel discards the set, nothing written. A no-op elsewhere.
-        if !batch.is_empty() {
+        let writes_anything = !batch.is_empty() || !deletes.is_empty();
+        if writes_anything {
             if let Err(e) = crate::frames::request_commit() {
                 tracing::warn!(target: crate::telemetry::facade::TARGET_WASM, "warning: atomic-invocation commit DISCARDED (the parent gave no leave to write: {e})");
                 return Err(commit_fault("write", &std::io::Error::other(e.to_string())));
             }
         }
         let batch_start = std::time::Instant::now();
-        let _op_span_entered = if !batch.is_empty() {
+        let _op_span_entered = if writes_anything {
             let span = crate::telemetry::facade::store_op_span(ctx.store.backend_tag(), "put");
             Some(span.entered())
         } else {
             None
         };
-        let batch_result = ctx.store.put_attrs_batch(&batch);
-        if !batch.is_empty() {
+        let batch_result = if deletes.is_empty() {
+            ctx.store.put_attrs_batch(&batch)
+        } else {
+            ctx.store.put_delete_batch(&batch, &deletes)
+        };
+        if writes_anything {
             crate::telemetry::facade::record_store_op_duration(
                 ctx.store.backend_tag(),
                 "put",
@@ -2853,10 +3214,31 @@ fn persist_atomic(ctx: &ExecCtx, d: &ObjData, principal: &Principal) -> std::res
             }
             return Err(commit_fault("write", &e));
         }
+        // The whole set is marked before the first hook runs, which must see all of it stored.
+        for (p, s) in pending.iter().zip(&staged) {
+            if let (Some(op), true) = (p.object_path, s.effective) {
+                mark_object(op, true);
+                let hold = d.blob_holds.get(op);
+                let landed = hold.filter(|h| s.merged.str_of("$blob") == Some(h.2.as_str()));
+                if landed.is_some() || s.blob_removed {
+                    mark_blob(ctx, op, row_cost(&s.merged), landed);
+                }
+            }
+        }
+        for (path, _) in &checked {
+            mark_object(path, false);
+            mark_blob(ctx, path, RowCharge::default(), None);
+        }
+        // The batch landed. State this frame wrote with it stays, as it does where the write follows the delete.
+        for (path, _) in &checked {
+            if !batch.iter().any(|(k, _)| k.strip_prefix("@shared/") == Some(*path)) {
+                ctx.prune_leftover_shared(delete_mode, path);
+            }
+        }
         // The events are recorded under the sorted locks, with the set (ADR-0156).
-        for (p, (_, created, effective)) in pending.iter().zip(&staged) {
-            if let (Some(op), true) = (p.object_path, *effective) {
-                publish_write_event(ctx, op, *created, principal.subject.as_deref());
+        for (p, s) in pending.iter().zip(&staged) {
+            if let (Some(op), true) = (p.object_path, s.effective && s.announce) {
+                publish_write_event(ctx, op, s.created, principal.subject.as_deref());
             }
         }
         Ok(())
@@ -2864,59 +3246,42 @@ fn persist_atomic(ctx: &ExecCtx, d: &ObjData, principal: &Principal) -> std::res
     // Phase C — the hooks per changed object, locks released (a hook may write via
     // `object.set`/`set-at` and re-enter the lock). Only when the whole set persisted.
     if committed.is_ok() {
-        for (p, (_, created, effective)) in pending.iter().zip(&staged) {
-            if !*effective {
+        for (p, s) in pending.iter().zip(&staged) {
+            if !(s.effective && s.announce) {
                 continue;
             }
             if let Some(op) = p.object_path {
-                fire_write_hook(ctx, op, *created, principal);
+                fire_write_hook(ctx, op, s.created, principal);
             }
+        }
+        // The boundary is recorded; each deleted object's hook fires under registrant authority (ADR-0035/0039).
+        for (path, c) in &checked {
+            let _key = LoadKeyScope::enter(load_key_of(principal));
+            on_object_delete(ctx, path, principal.subject.as_deref(), c.read_set().clone());
         }
     }
     match committed {
-        // The ancestor claim, and the lost anchor of ADR-0209: no other refusal reaches here.
+        Err(e) if delete_failed.get() => Err(e),
+        // The ancestor claim and a lost anchor or parent (ADR-0209); a delete's own refusals are the arm above.
         Err(e @ InvokeError::Refused { .. }) => Err(e),
         Err(e @ InvokeError::Quota(_)) => Err(e),
         Err(e @ InvokeError::Unavailable(_)) => Err(e),
         Err(e @ InvokeError::Timeout) => Err(e),
-        _ => Ok(()),
+        Err(_) => discarded_set_outcome(!doomed.is_empty()),
+        Ok(()) => Ok(()),
     }
 }
 
-/// The ancestor-creation guard's answer for the bound object's creation, asked once per
-/// invocation and reused by every later creating write (`set`, `set-bytes`). Foreign creations
-/// already staged count against the owner too.
-fn bound_creation_admission(
-    ctx: &ExecCtx,
-    principal: &Principal,
-    d: &mut ObjData,
-    site: &str,
-) -> std::result::Result<(), InvocationError> {
-    let verdict = match &d.ancestry_checked {
-        Some(v) => v.clone(),
-        None => {
-            let staged =
-                d.foreign.values().filter(|b| b.pending_create && leaves_set(&b.wrote, &b.attrs)).count() as u64;
-            let v = match ctx.admit_creation_pending(
-                &d.object_path,
-                principal,
-                true,
-                crate::ancestry_guard::CreateOrigin::VerbFrame,
-                site,
-                staged,
-            ) {
-                Ok(()) => None,
-                Err(InvokeError::Refused { detail, .. }) => Some(detail),
-                Err(e) => return Err(invoke_error_to_ie(e)),
-            };
-            d.ancestry_checked = Some(v.clone());
-            v
-        }
-    };
-    match verdict {
-        Some(detail) => Err(ie(crate::ancestry_guard::CLAIM_CODE, detail)),
-        None => Ok(()),
+/// A discarded atomic set is silent, except one that held a delete, which answers 409 so the caller never takes a
+/// delete that did not happen for one that did (maintainer ruling 2026-12-20; ADR-0046, ADR-0199).
+fn discarded_set_outcome(held_delete: bool) -> std::result::Result<(), InvokeError> {
+    if held_delete {
+        return Err(InvokeError::Refused {
+            code: "conflict".into(),
+            detail: "the invocation's writes were discarded at commit, and its delete did not happen".into(),
+        });
     }
+    Ok(())
 }
 
 impl WasiView for HostState {
@@ -3071,6 +3436,7 @@ impl HostState {
     /// The grant and purity refusals every object write makes first, so `set`, `set-at` and the consent check
     /// answer alike.
     fn write_refusal(&self) -> std::result::Result<(), InvocationError> {
+        self.open_after_refusal()?;
         if !self.effective.data {
             return Err(ie("forbidden", not_granted(&self.verb, "object-data", "object", self.own.data)));
         }
@@ -3094,14 +3460,22 @@ impl HostState {
         self.scope_refusal(&self.bound_write_target(name))
     }
 
+    /// Nothing is written below a secrets mount path; a `shared` member writes no object, so it stays (restactd#2531).
+    fn bound_below_mount_refusal(&self, name: &str) -> std::result::Result<(), InvocationError> {
+        let Some(d) = self.data.as_ref() else { return Ok(()) };
+        let refused = self.ctx.below_mount_refusal(&d.object_path);
+        if refused.is_err() && self.ctx.registry.resolve_property(&d.object_path, name).is_some_and(|r| r.is_shared()) {
+            return Ok(());
+        }
+        refused.map_err(invoke_error_to_ie)
+    }
+
     /// The object a write of `name` on the bound object lands on: the definition object for a `shared`-scoped member
     /// (the registry says, no stored state is read), else the bound object. An unbound frame has none, which no scope holds.
     fn bound_write_target(&self, name: &str) -> String {
         let Some(d) = self.data.as_ref() else { return String::new() };
-        match self.ctx.registry.resolve_property(&d.object_path, name) {
-            Some((p, _, def)) if p.scope == PropScope::Shared => def,
-            _ => d.object_path.clone(),
-        }
+        let rule = self.ctx.registry.resolve_property(&d.object_path, name);
+        rule.as_ref().and_then(PropertyRule::shared_path).unwrap_or(&d.object_path).to_string()
     }
 
     /// ADR-0181: storing a real subject needs consent unless this frame is on an owner-rooted chain (the verb's
@@ -3227,6 +3601,9 @@ impl HostState {
     /// the capped form and gets the tagged `memory-limit` refusal for a value over the cap
     /// (ADR-0126 D2/D3); any other frame reads the whole value.
     fn read_blob(&self, path: &str) -> wasmtime::Result<Option<(String, Vec<u8>)>> {
+        if self.path_closed(path) {
+            return Ok(None);
+        }
         // Read-your-writes (#227): an object this invocation has staged a `set-bytes` for is read
         // through the staged view, under the same read gate. Every other path reads the store.
         let overlay = self.staged_blob_view(path);
@@ -3279,6 +3656,7 @@ impl HostState {
     }
 
     fn compose_invoke_inner(&mut self, verb: String, input: Vec<u8>) -> std::result::Result<Vec<u8>, InvocationError> {
+        self.open_after_refusal()?;
         // Capability attenuation (E-3): this verb may compose only if `compose`
         // is in its EFFECTIVE (attenuated) capability set — even if its code
         // imports compose and the edge is declared.
@@ -3363,6 +3741,7 @@ impl HostState {
         } else {
             VerbKind::Action
         };
+        let above = self.call_stack.hold_pending(&self.ctx, &self.principal, self.data.as_ref());
         let core_result = invoke_core(
             &self.ctx,
             &verb,
@@ -3392,6 +3771,7 @@ impl HostState {
                 },
             },
         );
+        drop(above);
         let outcome = crate::telemetry::facade::invoke_outcome(&core_result);
         if let Some(span) = &span {
             crate::telemetry::facade::record_invoke_outcome(span, outcome);
@@ -3408,6 +3788,11 @@ impl HostState {
         }
         match core_result {
             Ok(bytes) => Ok(bytes),
+            Err(InvokeError::VerbFailed(failure)) => {
+                let error = ie(failure.code(), failure.detail().to_string());
+                self.failed_children.keep(failure);
+                Err(error)
+            }
             Err(e) => Err(invoke_error_to_ie(e)),
         }
     }
@@ -3419,17 +3804,28 @@ impl HostState {
         if !self.effective.data {
             return Ok(None);
         }
-        // restact#451: resolve (and remember, a miss included) an inherited member the
-        // snapshot did not seed, so repeated gets agree and do not re-walk.
+        // restact#451: resolve an inherited member the frame keeps no answer for, and remember it (a miss
+        // included) so repeated gets agree and do not re-walk. One that does not fit is resolved again each time.
+        // A frame on lent authority remembers none (ADR-0112).
+        let mut unkept = BTreeMap::new();
         {
             let Some(d) = self.data.as_mut() else { return Ok(None) };
             if !d.instance_attrs.is_empty() && !d.inherited.contains_key(&name) && !d.inherit_checked.contains(&name) {
                 if let Some(found) =
-                    self.ctx.inherit_candidate(&d.object_path, &d.instance_attrs, &self.principal, &name)?
+                    self.ctx.inherit_candidate(&d.object_path, &d.instance_attrs, &self.principal, &name, d.held())?
                 {
-                    d.inherit_checked.insert(name.clone());
-                    if let Some(hv) = found {
-                        d.inherited.insert(name.clone(), (hv.0, hv.1));
+                    let unfit = match found {
+                        found if self.lent => found,
+                        found => {
+                            let unfit = found.and_then(|hv| d.keep_inherited(name.clone(), hv).err());
+                            if unfit.is_none() {
+                                d.inherit_checked.insert(name.clone());
+                            }
+                            unfit
+                        }
+                    };
+                    if let Some(hv) = unfit {
+                        unkept.insert(name.clone(), hv);
                     }
                 }
             }
@@ -3439,7 +3835,7 @@ impl HostState {
             &d.object_path,
             &d.instance_attrs,
             &d.shared_attrs,
-            &d.inherited,
+            if unkept.is_empty() { &d.inherited } else { &unkept },
             &d.def_path,
             &self.principal,
             &name,
@@ -3457,6 +3853,10 @@ impl HostState {
         self.write_refusal()?;
         refuse_unstorable(None, &name, &[&value])?;
         self.bound_scope_refusal(&name)?;
+        self.bound_below_mount_refusal(&name)?;
+        if self.bound_member_closed(&name) {
+            return Err(write_after_delete_refusal());
+        }
         // Decide first (immutable view of the buffer + the shared enforcement core),
         // then route the write into the buffer (mutable) — the borrows don't overlap.
         let decision = {
@@ -3464,7 +3864,7 @@ impl HostState {
                 Some(d) => d,
                 None => return Err(ie("forbidden", "object-data state unavailable".into())),
             };
-            self.ctx.buffered_prop_write_check(
+            self.ctx.buffered_set_check(
                 &d.object_path,
                 &d.stored_instance,
                 &d.shared_attrs,
@@ -3479,7 +3879,7 @@ impl HostState {
             None => return Err(ie("forbidden", "object-data state unavailable".into())),
         };
         match decision {
-            Ok(true) => {
+            Ok(BoundDecision::Shared) => {
                 // restact#450: the per-object size caps apply to the shared scope too.
                 if let Err(e) = data::check_object_size_with(&d.shared_attrs, Some((name.as_str(), &value))) {
                     return Err(invoke_error_to_ie(e));
@@ -3491,36 +3891,50 @@ impl HostState {
                 d.wrote_shared.insert(name);
                 Ok(())
             }
-            Ok(false) => {
+            Ok(BoundDecision::Object) => {
                 if let Some(m) = self.ctx.overlay_final_violation(&d.object_path, &name, &d.instance_attrs) {
-                    return Err(ie("property-final", m));
+                    return Err(self.write_error(InvokeError::PropertyFinal(m)));
                 }
-                // restact#262: the per-object size caps apply to a bound `set` at
-                // EVERY consistency level, at the call (same refusal as a foreign
-                // `set-at` and the data-plane PUT), so the guest sees the error.
-                // M1b (restact#295): a create also stamps `$owner` at commit, so the
-                // call-time check counts it (the commit's check would otherwise drop
-                // a write the guest saw succeed).
-                let stamp = d.pending_create.then(|| self.principal.label().to_string());
-                let sized =
-                    data::check_object_size_stamped(&d.instance_attrs, Some((name.as_str(), &value)), stamp.as_deref());
-                if let Err(e) = sized {
-                    return Err(invoke_error_to_ie(e));
-                }
-                // The ancestor-creation guard, asked once per invocation when this write would
-                // create the bound object; the answer is reused for every later `set`.
-                if d.pending_create {
-                    bound_creation_admission(&self.ctx, &self.principal, d, "verb set")?;
-                }
-                if check_only {
-                    return Err(no_subject_refusal());
-                }
+                // The admission rules apply at EVERY consistency level, at the call, so the guest sees the refusal
+                // (restact#262). A create is sized with the `$owner` the commit stamps (restact#295).
+                let pending = self.call_stack.pending_creations(&self.ctx, &self.principal, Some(d), &d.object_path);
+                let mut write = Creation {
+                    held: true,
+                    creates: d.pending_create,
+                    recreates: self.call_stack.recreates(&d.object_path),
+                    counted: leaves_set(&d.wrote_instance, &d.instance_attrs),
+                    pending,
+                    sized: Some(SizedRow {
+                        base: &d.instance_attrs,
+                        extra: Some((name.as_str(), &value)),
+                        stamps_owner: d.pending_create,
+                    }),
+                    no_subject: check_only,
+                    verdict: Some(&mut d.ancestry_checked),
+                    ..Creation::new(&d.object_path, &self.principal, CreateOrigin::VerbFrame, "verb set")
+                };
+                self.ctx.admit(ADMISSION, &mut write).map_err(invoke_error_to_ie)?;
                 d.instance_attrs.insert(name.clone(), value);
                 d.wrote_instance.insert(name);
                 Ok(())
             }
+            Ok(BoundDecision::Hidden) => {
+                // The size of what this frame would create, never of what is stored.
+                let staged = data::own_writes(&d.instance_attrs, &d.wrote_instance);
+                let pending = self.call_stack.pending_creations(&self.ctx, &self.principal, Some(d), &d.object_path);
+                let write = Creation {
+                    held: true,
+                    pending,
+                    sized: Some(SizedRow { base: &staged, extra: Some((name.as_str(), &value)), stamps_owner: true }),
+                    no_subject: check_only,
+                    verdict: Some(&mut d.ancestry_checked),
+                    ..Creation::new(&d.object_path, &self.principal, CreateOrigin::VerbFrame, "verb set")
+                };
+                Err(object_write_error_to_ie(self.ctx.hidden_admission(write)))
+            }
             Err(Deny::Forbidden(m)) => Err(ie("forbidden", m)),
-            Err(Deny::PropertyFinal(m)) => Err(ie("property-final", m)),
+            Err(Deny::PropertyForbidden(m)) => Err(self.write_error(InvokeError::PropertyForbidden(m))),
+            Err(Deny::PropertyFinal(m)) => Err(self.write_error(InvokeError::PropertyFinal(m))),
             Err(Deny::Refused { code, detail }) => Err(ie(&code, detail)),
         }
     }
@@ -3537,6 +3951,10 @@ impl HostState {
         if !self.effective.data {
             return Ok(None);
         }
+        // A path this frame deleted reads as absent, whatever the store holds.
+        if self.path_closed(&path) {
+            return Ok(None);
+        }
         // The bound object's own path: this call's writes over a fresh store read (ADR-0080 amendment). An
         // unaddressable path never matches, so it still reads the store's refusal.
         if self.data.as_ref().is_some_and(|d| !d.object_path.is_empty() && d.object_path == path)
@@ -3546,20 +3964,21 @@ impl HostState {
         }
         // Atomic-invocation mode (ADR-0046): a foreign path this invocation has
         // buffered writes to reads through the buffer (read-your-writes), with
-        // the same gates over the buffered view.
-        if self.atomic() {
-            if let Some(buf) = self.data.as_ref().and_then(|d| d.foreign.get(&path)) {
-                return self.ctx.object_get_at_in(&path, &name, &self.principal, &buf.attrs, buf.pending_create);
-            }
+        // the same gates over the buffered view, as does an ancestor of the path.
+        let held = self.data.as_ref().map_or(Held::NOTHING, ObjData::held);
+        if let Some(buf) = held.foreign.get(&path) {
+            let (attrs, pending) = (&buf.attrs, buf.pending_create);
+            return self.ctx.object_get_at_in(&path, &name, &self.principal, attrs, pending, held);
         }
-        self.ctx.object_get_at_checked(&path, &name, &self.principal)
+        self.ctx.object_get_at_checked(&path, &name, &self.principal, held)
     }
 
-    /// `get-at` of the bound path: names this call wrote or removed come from its buffer, the rest from a fresh
-    /// store read, so a `set-at-if` loop on `path()` sees committed values (ADR-0080 amendment). Until the store
-    /// holds an object this call created, `get`'s existence rule decides the unwritten instance names (restact#539),
-    /// so an inherited member reads as `get` does and a swap on it cannot match before the object is stored. A
-    /// `shared` name is the definition's state, not the object's, so it is always a fresh read.
+    /// `get-at` of the bound path: names this call has a buffered write or removal of come from the buffer, the
+    /// rest (a swapped one included) from a fresh store read, so a `set-at-if` loop on `path()` sees committed
+    /// values (ADR-0080 amendment). Until the store holds an object this call created, `get`'s existence rule
+    /// decides the unwritten instance names (restact#539), so an inherited member reads as `get` does and a swap
+    /// on it cannot match before the object is stored. A `shared` name is the definition's state, not the
+    /// object's, so it is always a fresh read.
     fn get_at_bound(
         &mut self,
         path: &str,
@@ -3569,15 +3988,22 @@ impl HostState {
         if d.wrote_instance.contains(&name) || d.wrote_shared.contains(&name) {
             return self.get_value(name);
         }
-        let shared =
-            matches!(self.ctx.registry.resolve_property(path, &name), Some((p, _, _)) if p.scope == PropScope::Shared);
+        let shared = self.ctx.registry.resolve_property(path, &name).is_some_and(|r| r.is_shared());
         if !shared
             && d.pending_create
             && self.ctx.store.get_attrs(path).map_err(|e| store_fault(path, "read", &e))?.is_empty()
         {
             return self.get_value(name);
         }
-        self.ctx.object_get_at_checked(path, &name, &self.principal)
+        self.ctx.object_get_at_checked(path, &name, &self.principal, d.held())
+    }
+
+    /// Drop everything resolved for inherited members: a write this frame made to another object may have
+    /// changed which holder supplies a value, or who may read it (a `prop:` matcher names another member).
+    fn forget_inherited(&mut self) {
+        if let Some(d) = self.data.as_mut() {
+            d.forget_inherited();
+        }
     }
 
     /// A host call that starts after the frame's wall takes no effect: it is refused before it touches the
@@ -3615,27 +4041,30 @@ impl HostState {
             return self.set_value(name, value, check_only);
         }
         self.scope_refusal(&path)?;
+        if self.path_closed(&path) {
+            return Err(write_after_delete_refusal());
+        }
         // Atomic-invocation mode (ADR-0046): buffer the foreign write — the whole
         // write set (bound + foreign) commits together at frame success, and a
         // trap discards everything. The write-check runs NOW against the buffered
         // snapshot (same `check_object_write` core as the synchronous path) so a
         // refusal still surfaces to the guest immediately.
         if self.atomic() {
-            return self.buffer_foreign_set(path, name, value, check_only);
+            self.buffer_foreign_set(path, name, value, check_only)?;
+            self.forget_inherited();
+            return Ok(());
         }
         // Default (`conditional`) level: the foreign write runs as the caller and
         // commits synchronously, gated exactly as a data-plane PUT by that caller
         // (cross-object write-policy intersection; ADR-0033) — a verb is never a
         // confused deputy.
-        // The bound object's buffered create is not in the owner's count yet; the call-time
-        // count check adds it.
-        let pending = self
-            .data
-            .as_ref()
-            .map_or(0, |d| u64::from(d.pending_create && leaves_set(&d.wrote_instance, &d.instance_attrs)));
+        let pending = self.call_stack.pending_creations(&self.ctx, &self.principal, self.data.as_ref(), &path);
+        let _held = self.call_stack.hold_pending(&self.ctx, &self.principal, self.data.as_ref());
         self.ctx
             .object_set_at_mode(&path, &name, value, &self.principal, pending, check_only)
-            .map_err(object_write_error_to_ie)
+            .map_err(|e| self.write_error(e))?;
+        self.forget_inherited();
+        Ok(())
     }
 
     fn set_at_if_value(
@@ -3645,6 +4074,7 @@ impl HostState {
         value: serde_json::Value,
         expected: Option<serde_json::Value>,
     ) -> std::result::Result<(), InvocationError> {
+        self.open_after_refusal()?;
         // Attenuation + deny-by-default, same as get/set/get-at/set-at.
         if !self.effective.data {
             return Err(ie("forbidden", not_granted(&self.verb, "object-data", "object", self.own.data)));
@@ -3696,7 +4126,31 @@ impl HostState {
         // rolled back if the invocation later traps. Gated exactly as `set-at`
         // (cross-object write-policy intersection).
         self.scope_refusal(&path)?;
-        self.ctx.object_set_at_if(&path, &name, value, expected, &self.principal).map_err(object_write_error_to_ie)
+        if self.path_closed(&path) {
+            return Err(write_after_delete_refusal());
+        }
+        let pending = self.call_stack.pending_creations(&self.ctx, &self.principal, self.data.as_ref(), &path);
+        let _held = self.call_stack.hold_pending(&self.ctx, &self.principal, self.data.as_ref());
+        let row = self
+            .ctx
+            .object_set_at_if(&path, &name, value.clone(), expected, &self.principal, pending)
+            .map_err(|e| self.write_error(e))?;
+        // A swap of the bound object is stored now (`value` is already in stored form), so the loaded copy
+        // takes it; an earlier buffered write of the name must not be shown or committed over it.
+        match self.data.as_mut().filter(|d| d.object_path == path) {
+            Some(d) => {
+                d.wrote_instance.remove(&name);
+                match row.filter(|_| d.pending_create) {
+                    Some(row) => d.adopt_created(row),
+                    None => {
+                        d.stored_instance.insert(name.clone(), value.clone());
+                        d.instance_attrs.insert(name, value);
+                    }
+                }
+            }
+            None => self.forget_inherited(),
+        }
+        Ok(())
     }
 }
 
@@ -3713,6 +4167,7 @@ impl HostState {
         content_type: String,
         data: Vec<u8>,
     ) -> std::result::Result<(), InvocationError> {
+        self.open_after_refusal()?;
         if !self.effective.data {
             return Err(ie("forbidden", not_granted(&self.verb, "object-data", "object", self.own.data)));
         }
@@ -3739,12 +4194,14 @@ impl HostState {
             _ => return Err(ie("forbidden", "object-data state unavailable".into())),
         };
         self.scope_refusal(&target)?;
+        if self.path_closed(&target) {
+            return Err(write_after_delete_refusal());
+        }
         let ctx = self.ctx.clone();
         let ct = ctx.check_blob_input(&target, &content_type, data.len()).map_err(invoke_error_to_ie)?;
         ExecCtx::check_verb_blob_type(&ct).map_err(invoke_error_to_ie)?;
         // The delegation paths are reserved on every server, as for `set-at`.
-        data::write_stateless_refusal(&ctx.registry, &target, &crate::store::Attrs::new())
-            .map_err(invoke_error_to_ie)?;
+        ctx.write_path_refusal(&target, &crate::store::Attrs::new()).map_err(invoke_error_to_ie)?;
         let sha = crate::store::sha256_hex(&data);
         if bound {
             self.stage_bound_blob(&target, ct, data, sha)?;
@@ -3752,13 +4209,11 @@ impl HostState {
             self.buffer_foreign_blob(&target, ct, data, sha)?;
         } else {
             // Default (`conditional`) level: the foreign write runs as the caller and commits
-            // synchronously, exactly as the data plane's binary PUT by that caller does. The bound
-            // object's buffered create is not in the owner's count yet; the count check adds it.
-            let pending = self
-                .data
-                .as_ref()
-                .map_or(0, |d| u64::from(d.pending_create && leaves_set(&d.wrote_instance, &d.instance_attrs)));
+            // synchronously, exactly as the data plane's binary PUT by that caller does.
             let cs = &self.call_stack;
+            let pending = cs.pending_creations(&ctx, &self.principal, self.data.as_ref(), &target);
+            let _held = cs.hold_pending(&ctx, &self.principal, self.data.as_ref());
+            let len = data.len() as u64;
             ctx.object_put_blob_pending(
                 &target,
                 &self.principal,
@@ -3767,10 +4222,10 @@ impl HostState {
                 None,
                 crate::ancestry_guard::CreateOrigin::VerbFrame,
                 pending,
-                &|o| cs.inflight_of(o, &target),
+                // The row is read under the lock, so its own charge is the base.
+                &|o| data::Inflight { row: None, ..cs.inflight_of(o, &target, len) },
             )
             .map_err(object_write_error_to_ie)?;
-            cs.superseded_by_conditional(&target);
         }
         Ok(())
     }
@@ -3789,34 +4244,43 @@ impl HostState {
             Some(d) => d,
             None => return Err(ie("forbidden", "object-data state unavailable".into())),
         };
-        let staged = d.foreign.values().filter(|b| b.pending_create && leaves_set(&b.wrote, &b.attrs)).count() as u64;
         let cs = &self.call_stack;
-        let inflight = |o: &str| cs.inflight_of(o, path);
-        ctx.blob_write_gate(
-            path,
-            &self.principal,
-            &d.stored_instance,
-            None,
-            true,
-            staged,
-            data.len() as u64,
-            &inflight,
-        )
-        .map_err(object_write_error_to_ie)?;
-        if d.pending_create {
-            bound_creation_admission(&ctx, &self.principal, d, "verb set-bytes")?;
-        }
-        // The per-object size caps on the candidate, with the `$owner` a create stamps (M1b).
+        let pending = cs.pending_creations(&ctx, &self.principal, Some(d), path);
+        let len = data.len() as u64;
+        let inflight = |o: &str| cs.inflight_of(o, path, len);
+        let own = || {
+            let mut own = data::own_writes(&d.instance_attrs, &d.wrote_instance);
+            data::insert_blob_ref(&mut own, &sha, &ct, data.len());
+            own
+        };
+        let gate = Creation {
+            held: true,
+            pending,
+            blob: Some(BlobCharge { current: &d.stored_instance, len, inflight: &inflight }),
+            verdict: Some(&mut d.ancestry_checked),
+            ..Creation::new(path, &self.principal, CreateOrigin::VerbFrame, "verb set-bytes")
+        };
+        ctx.blob_write_gate(&d.stored_instance, None, gate, |c| ctx.hidden_answer(c, &own()))
+            .map_err(object_write_error_to_ie)?;
+        // Sized with the `$owner` a create stamps (restact#295). The storage check is advisory: the store's
+        // commit check is the authoritative one.
         let mut candidate = d.instance_attrs.clone();
         data::insert_blob_ref(&mut candidate, &sha, &ct, data.len());
         if d.pending_create && !candidate.contains_key("$owner") {
             candidate.insert("$owner".to_string(), self.principal.label().into());
         }
-        data::check_object_size(&candidate).map_err(invoke_error_to_ie)?;
-        // The advisory storage check at the call, after the size checks (the store's commit check is the
-        // authoritative one).
-        ctx.check_blob_storage(path, &self.principal, &d.stored_instance, data.len() as u64, &inflight)
-            .map_err(invoke_error_to_ie)?;
+        let mut write = Creation {
+            held: true,
+            creates: d.pending_create,
+            recreates: cs.recreates(path),
+            counted: leaves_set(&d.wrote_instance, &d.instance_attrs),
+            pending,
+            sized: Some(SizedRow { base: &candidate, extra: None, stamps_owner: false }),
+            blob: Some(BlobCharge { current: &d.stored_instance, len, inflight: &inflight }),
+            verdict: Some(&mut d.ancestry_checked),
+            ..Creation::new(path, &self.principal, CreateOrigin::VerbFrame, "verb set-bytes")
+        };
+        ctx.admit(ADMISSION, &mut write).map_err(invoke_error_to_ie)?;
         cs.put_data_blob(&ctx.store, &sha, &data)
             .map_err(|e| invoke_error_to_ie(data::store_fault(path, "write", &e)))?;
         cs.stage_blob(&mut d.blob_holds, &self.principal, path, &d.stored_instance, data.len() as u64, &sha);
@@ -3840,12 +4304,7 @@ impl HostState {
             Some(d) => d,
             None => return Err(ie("forbidden", "object-data state unavailable".into())),
         };
-        let pending_creates = d
-            .foreign
-            .iter()
-            .filter(|(k, b)| k.as_str() != path && b.pending_create && leaves_set(&b.wrote, &b.attrs))
-            .count() as u64
-            + u64::from(d.pending_create && leaves_set(&d.wrote_instance, &d.instance_attrs));
+        let pending_creates = self.call_stack.pending_creations(&ctx, &self.principal, Some(d), path);
         if !d.foreign.contains_key(path) {
             if d.foreign.len() >= MAX_FOREIGN_PATHS {
                 return Err(ie(
@@ -3858,14 +4317,15 @@ impl HostState {
                 let _held = lock.lock_safe();
                 match ctx.store.get_attrs(path) {
                     Ok(m) => m,
-                    Err(e) => return Err(ie("internal", format!("object load failed: {e}"))),
+                    Err(e) => return Err(invoke_error_to_ie(store_fault(path, "read", &e))),
                 }
             };
             d.foreign.insert(
                 path.to_string(),
                 ForeignBuf {
                     pending_create: attrs.is_empty(),
-                    ancestry_admitted: false,
+                    ancestry_checked: None,
+                    deleted: false,
                     stored: attrs.clone(),
                     attrs,
                     wrote: HashSet::new(),
@@ -3877,46 +4337,41 @@ impl HostState {
             None => return Err(ie("internal", "foreign write buffer missing".into())),
         };
         let cs = &self.call_stack;
-        let inflight = |o: &str| cs.inflight_of(o, path);
-        let checked = ctx
-            .blob_write_gate(
-                path,
-                &self.principal,
-                &buf.stored,
-                None,
-                true,
-                pending_creates,
-                data.len() as u64,
-                &inflight,
-            )
-            // The ancestor-creation guard, at the call, after the authorization gates; a create
-            // the guard admitted once is not asked again for this buffer.
-            .and_then(|_| {
-                if buf.ancestry_admitted {
-                    return Ok(());
-                }
-                ctx.admit_creation_pending(
-                    path,
-                    &self.principal,
-                    buf.pending_create,
-                    crate::ancestry_guard::CreateOrigin::VerbFrame,
-                    "verb set-bytes-at",
-                    pending_creates,
-                )?;
-                buf.ancestry_admitted = true;
-                Ok(())
-            });
-        if let Err(e) = checked {
-            return Err(object_write_error_to_ie(e));
-        }
+        let len = data.len() as u64;
+        let inflight = |o: &str| cs.inflight_of(o, path, len);
+        let own = || {
+            let mut own = data::own_writes(&buf.attrs, &buf.wrote);
+            data::insert_blob_ref(&mut own, &sha, &ct, data.len());
+            own
+        };
         let mut candidate = buf.attrs.clone();
         data::insert_blob_ref(&mut candidate, &sha, &ct, data.len());
         if buf.pending_create && !candidate.contains_key("$owner") {
             candidate.insert("$owner".to_string(), self.principal.label().into());
         }
-        data::check_object_size(&candidate).map_err(invoke_error_to_ie)?;
-        ctx.check_blob_storage(path, &self.principal, &buf.stored, data.len() as u64, &inflight)
-            .map_err(invoke_error_to_ie)?;
+        let gate = Creation {
+            held: true,
+            pending: pending_creates,
+            blob: Some(BlobCharge { current: &buf.stored, len, inflight: &inflight }),
+            verdict: Some(&mut buf.ancestry_checked),
+            ..Creation::new(path, &self.principal, CreateOrigin::VerbFrame, "verb set-bytes-at")
+        };
+        let gated = ctx.blob_write_gate(&buf.stored, None, gate, |c| ctx.hidden_answer(c, &own()));
+        let checked = gated.and_then(|_| {
+            let mut write = Creation {
+                held: true,
+                creates: buf.pending_create,
+                recreates: cs.recreates(path),
+                counted: leaves_set(&buf.wrote, &buf.attrs),
+                pending: pending_creates,
+                sized: Some(SizedRow { base: &candidate, extra: None, stamps_owner: false }),
+                blob: Some(BlobCharge { current: &buf.stored, len, inflight: &inflight }),
+                verdict: Some(&mut buf.ancestry_checked),
+                ..Creation::new(path, &self.principal, CreateOrigin::VerbFrame, "verb set-bytes-at")
+            };
+            ctx.admit(ADMISSION, &mut write).map(drop)
+        });
+        checked.map_err(object_write_error_to_ie)?;
         cs.put_data_blob(&ctx.store, &sha, &data)
             .map_err(|e| invoke_error_to_ie(data::store_fault(path, "write", &e)))?;
         cs.stage_blob(&mut d.blob_holds, &self.principal, path, &buf.stored, data.len() as u64, &sha);
@@ -3958,7 +4413,7 @@ impl HostState {
         {
             let mut probe = BTreeMap::new();
             probe.insert(name.clone(), value.clone());
-            if let Err(e) = data::write_stateless_refusal(&ctx.registry, &path, &probe) {
+            if let Err(e) = ctx.write_path_refusal(&path, &probe) {
                 return Err(invoke_error_to_ie(e));
             }
         }
@@ -3966,14 +4421,8 @@ impl HostState {
             Some(d) => d,
             None => return Err(ie("forbidden", "object-data state unavailable".into())),
         };
-        // Creations this invocation has already staged under this principal: the owner's count
-        // has not seen them, so the call-time count check adds them.
-        let pending_creates = d
-            .foreign
-            .iter()
-            .filter(|(k, b)| k.as_str() != path && b.pending_create && leaves_set(&b.wrote, &b.attrs))
-            .count() as u64
-            + u64::from(d.pending_create && leaves_set(&d.wrote_instance, &d.instance_attrs));
+        let pending_creates = self.call_stack.pending_creations(&ctx, &self.principal, Some(d), &path);
+        let recreates = self.call_stack.recreates(&path);
         if !d.foreign.contains_key(&path) {
             if d.foreign.len() >= MAX_FOREIGN_PATHS {
                 return Err(ie(
@@ -3995,7 +4444,8 @@ impl HostState {
                 path.clone(),
                 ForeignBuf {
                     pending_create: attrs.is_empty(),
-                    ancestry_admitted: false,
+                    ancestry_checked: None,
+                    deleted: false,
                     stored: attrs.clone(),
                     attrs,
                     wrote: HashSet::new(),
@@ -4008,47 +4458,52 @@ impl HostState {
         };
         let mut incoming = crate::store::Attrs::new();
         incoming.insert(name.clone(), value.clone());
-        // Governed-tree creation admission (ADR-0062 rule 5, extended by ADR-0085)
-        // + object-level write gate on the EFFECTIVE policy (own/inherited/
-        // default). A verb never writes `$policy`, so `policy_write_authorized=
-        // false` and `incoming.contains_key("$policy")` is always false — under
-        // the ADR-0085 gate an ungoverned foreign create by a verb always
-        // refuses. Re-checked authoritatively under the object lock at commit;
-        // this is the early buffer-time rejection.
-        {
+        // A verb never writes `$policy`, so an ungoverned create by a verb always refuses (ADR-0085). Refused at
+        // the call, so the guest sees the error; re-checked under the object lock at commit.
+        let authorized = if buf.stored.is_empty() {
+            let mut creation = Creation {
+                incoming: Some(&incoming),
+                held: true,
+                ..Creation::new(&path, &self.principal, CreateOrigin::VerbFrame, "verb set-at")
+            };
+            ctx.admit(AUTHORITY, &mut creation).map(drop)
+        } else {
             let effective = ctx.effective_object_policy(&path, &buf.stored);
-            let checked = ctx
-                .check_creation_gate(&path, &buf.stored, &self.principal, incoming.contains_key("$policy"))
+            ctx.check_creation_gate(&path, &buf.stored, &self.principal, incoming.contains_key("$policy"))
                 .and_then(|()| effective.require_resolved())
+                .map_err(|e| ctx.hidden_gate_refusal(&path, &buf.stored, &self.principal, false, e))
                 .and_then(|()| {
-                    data::check_object_write(
-                        &ctx.registry,
-                        &path,
-                        &self.principal,
-                        &buf.stored,
-                        &incoming,
-                        &effective,
-                        data::WriteFlags { policy_write_authorized: false, pending_create: buf.pending_create },
-                    )
-                    // The same shaping the direct write applies: a non-reader is
-                    // answered as the same write is at a free path.
-                    .map_err(|e| {
-                        ctx.hide_unreadable_buffered(
-                            &path,
-                            &effective,
-                            &self.principal,
-                            &buf.attrs,
-                            &incoming,
-                            pending_creates,
-                            e,
-                        )
-                    })
+                    ctx.mount_own_grant_gate(&path, &buf.stored, &effective, &self.principal)
+                        .and_then(|()| {
+                            data::check_object_write(
+                                &ctx.registry,
+                                &path,
+                                &self.principal,
+                                &buf.stored,
+                                &incoming,
+                                &effective,
+                                data::WriteFlags { policy_write_authorized: false, pending_create: buf.pending_create },
+                            )
+                        })
+                        // The same shaping the direct write applies: a non-reader is
+                        // answered as the same write is at an empty path.
+                        .map_err(|e| {
+                            ctx.hide_unreadable(&effective, &buf.attrs, &self.principal, e, || {
+                                let hidden = Creation {
+                                    incoming: Some(&incoming),
+                                    held: true,
+                                    pending: pending_creates,
+                                    no_subject: check_only,
+                                    verdict: Some(&mut buf.ancestry_checked),
+                                    ..Creation::new(&path, &self.principal, CreateOrigin::VerbFrame, "verb set-at")
+                                };
+                                ctx.hidden_answer(hidden, &data::own_writes(&buf.attrs, &buf.wrote))
+                            })
+                        })
                 })
-                // ADR-0087 (fix round 2, I1): a buffered foreign `set-at` never CREATES a
-                // secrets-mount object; refused here, at the call (the commit-time
-                // recheck is the race backstop), so the guest sees the error rather
-                // than silently losing the invocation's write set. After the
-                // authorization gates, so a caller refused those is answered by them.
+                // ADR-0087: a buffered foreign `set-at` never CREATES a secrets-mount object, an
+                // ownerless one included. After the authorization gates, so a caller refused those
+                // is answered by them.
                 .and_then(|()| {
                     if ctx.is_secret_mount_path(&path) && !buf.attrs.contains_key("$owner") {
                         Err(InvokeError::Forbidden(format!(
@@ -4058,48 +4513,33 @@ impl HostState {
                         Ok(())
                     }
                 })
-                // ADR-0094 amendment item 6 / restact#327: refused HERE, at the call,
-                // AFTER the authorization gates (no existence oracle for the prefix),
-                // so the guest sees `connector-birth-ungoverned` instead of losing
-                // the write silently; the commit-time recheck is the race backstop.
-                .and_then(|()| ctx.connector_birth_check(&path, buf.stored.is_empty()))
-                // The ancestor-creation guard, at the call, after the authorization gates; a
-                // create the guard admitted once is not asked again for this buffer.
-                .and_then(|()| {
-                    if buf.ancestry_admitted {
-                        return Ok(());
-                    }
-                    ctx.admit_creation_pending(
-                        &path,
-                        &self.principal,
-                        buf.pending_create,
-                        crate::ancestry_guard::CreateOrigin::VerbFrame,
-                        "verb set-at",
-                        pending_creates,
-                    )?;
-                    buf.ancestry_admitted = true;
-                    Ok(())
-                });
-            let checked = checked.and_then(|()| match ctx.overlay_final_violation(&path, &name, &buf.attrs) {
+        };
+        let checked = authorized
+            .and_then(|()| match ctx.overlay_final_violation(&path, &name, &buf.attrs) {
                 Some(m) => Err(InvokeError::PropertyFinal(m)),
                 None => Ok(()),
+            })
+            // At the call, after the authorization gates; sized with the `$owner` a create stamps (restact#295).
+            .and_then(|()| {
+                let mut write = Creation {
+                    held: true,
+                    creates: buf.pending_create,
+                    recreates,
+                    counted: leaves_set(&buf.wrote, &buf.attrs),
+                    pending: pending_creates,
+                    sized: Some(SizedRow {
+                        base: &buf.attrs,
+                        extra: Some((name.as_str(), &value)),
+                        stamps_owner: buf.pending_create,
+                    }),
+                    no_subject: check_only,
+                    verdict: Some(&mut buf.ancestry_checked),
+                    ..Creation::new(&path, &self.principal, CreateOrigin::VerbFrame, "verb set-at")
+                };
+                ctx.admit(ADMISSION, &mut write).map(drop)
             });
-            if let Err(e) = checked {
-                return Err(object_write_error_to_ie(e));
-            }
-        }
-        // Size caps against the candidate post-merge view.
-        let mut candidate = buf.attrs.clone();
-        candidate.insert(name.clone(), value.clone());
-        // M1b: a create also stamps `$owner` at commit; count it now.
-        if buf.pending_create && !candidate.contains_key("$owner") {
-            candidate.insert("$owner".to_string(), self.principal.label().into());
-        }
-        if let Err(e) = data::check_object_size(&candidate) {
-            return Err(invoke_error_to_ie(e));
-        }
-        if check_only {
-            return Err(no_subject_refusal());
+        if let Err(e) = checked {
+            return Err(self.write_error(e));
         }
         buf.attrs.insert(name.clone(), value);
         buf.wrote.insert(name);
@@ -4125,7 +4565,7 @@ impl HostState {
         let ctx = self.ctx.clone();
         let mut incoming = crate::store::Attrs::new();
         incoming.insert(name.clone(), serde_json::Value::from(String::new()));
-        if let Err(e) = data::write_stateless_refusal(&ctx.registry, &path, &incoming) {
+        if let Err(e) = ctx.write_path_refusal(&path, &incoming) {
             return Err(invoke_error_to_ie(e));
         }
         let d = match self.data.as_mut() {
@@ -4151,7 +4591,8 @@ impl HostState {
                 path.clone(),
                 ForeignBuf {
                     pending_create: attrs.is_empty(),
-                    ancestry_admitted: false,
+                    ancestry_checked: None,
+                    deleted: false,
                     stored: attrs.clone(),
                     attrs,
                     wrote: HashSet::new(),
@@ -4177,40 +4618,392 @@ impl HostState {
                 .check_creation_gate(&path, &buf.stored, &self.principal, false)
                 .and_then(|()| effective.require_resolved())
                 .and_then(|()| {
-                    data::check_object_write(
-                        &ctx.registry,
-                        &path,
-                        &self.principal,
-                        &buf.stored,
-                        &incoming,
-                        &effective,
-                        data::WriteFlags { policy_write_authorized: false, pending_create: buf.pending_create },
-                    )
-                    .map_err(|e| {
-                        if matches!(e, InvokeError::Forbidden(_))
-                            && !buf.stored.is_empty()
-                            && !effective.allows_read(&self.principal)
-                        {
-                            InvokeError::NotFound
-                        } else {
-                            e
-                        }
+                    ctx.mount_own_grant_gate(&path, &buf.stored, &effective, &self.principal).and_then(|()| {
+                        data::check_object_write(
+                            &ctx.registry,
+                            &path,
+                            &self.principal,
+                            &buf.stored,
+                            &incoming,
+                            &effective,
+                            data::WriteFlags { policy_write_authorized: false, pending_create: buf.pending_create },
+                        )
                     })
-                });
+                })
+                .map_err(|e| ctx.hidden_gate_refusal(&path, &buf.stored, &self.principal, true, e));
             if let Err(e) = checked {
-                return Err(object_write_error_to_ie(e));
+                return Err(self.write_error(e));
             }
         }
         // D1 step 6: a `final` property that is set.
         if let Some(m) = ctx.overlay_final_violation(&path, &name, &buf.attrs) {
-            return Err(ie("property-final", m));
+            return Err(self.write_error(InvokeError::PropertyFinal(m)));
+        }
+        if !hold_removal(&buf.wrote, &buf.attrs, &name)? {
+            return Ok(());
         }
         buf.attrs.remove(&name);
         buf.wrote.insert(name);
         // A cancelled pending create is not counted, so its cached admission (the owner-count
         // decision) is re-run when it is created again (ADR-0127 D5).
         if buf.pending_create && !leaves_set(&buf.wrote, &buf.attrs) {
-            buf.ancestry_admitted = false;
+            buf.ancestry_checked = None;
+        }
+        Ok(())
+    }
+}
+
+// ---- delete and delete-at (feature `object-delete`, restactd#2234) -----------------------------------------
+//
+// Each refusal rule is one small function here, shared by every call site.
+
+/// A write to a path this frame deleted is a conflict, and the path stays closed for the rest of the frame. A
+/// bound delete closes the bound object's own members, decided by property scope (`bound_member_closed`): a
+/// `shared` member lives on the verb's definition object, which a literal route makes the bound object itself,
+/// so it stays readable and writable after the delete.
+fn write_after_delete_refusal() -> InvocationError {
+    ie("conflict", "the object was deleted earlier in this invocation".into())
+}
+
+/// A removal, delete or remove-bytes of a path this frame deleted finds nothing (the draft's removal rule).
+fn removal_after_delete_refusal() -> InvocationError {
+    ie("not-found", "object not found".into())
+}
+
+/// No verb deletes an object in a secrets mount, whose delete purges a backend value. Judged from the path alone,
+/// so an existing and a free mount path answer alike.
+fn mount_delete_refusal() -> InvocationError {
+    ie("forbidden", "an object in the secrets mount is not deleted by a verb".into())
+}
+
+/// A bound delete the commit refuses fails the invocation, and the frame's other bound writes are not committed.
+/// A target that is gone by then (deleted by another writer, or no longer readable) is a conflict, not a verb `not-found`.
+fn commit_time_not_found() -> InvokeError {
+    InvokeError::Refused {
+        code: "conflict".into(),
+        detail: "the object changed before the invocation committed its delete".into(),
+    }
+}
+
+/// The bound delete at commit (conditional level): the shared delete body under the object's lock, before any
+/// other write of the frame, so a refusal commits none of them. A create cancelled in this frame stores nothing,
+/// publishes nothing and fires nothing.
+fn commit_bound_delete(ctx: &ExecCtx, d: &ObjData, principal: &Principal) -> std::result::Result<(), InvokeError> {
+    if d.pending_create {
+        return Ok(());
+    }
+    let entered = std::cell::Cell::new(false);
+    match ctx.object_delete_as_tracked(&d.object_path, principal, ctx.verb_delete_mode(), None, &entered) {
+        Err(InvokeError::NotFound) => Err(commit_time_not_found()),
+        // A lock the coordinator could not take never ran the body: a store failure at commit, as for every other
+        // commit. An error from the body stays what it is.
+        Err(e) if !entered.get() => Err(lock_failure(&e)),
+        other => other,
+    }
+}
+
+impl HostState {
+    /// A write of `name` on the bound object is closed when the bound object's path is deleted and `name` is not a
+    /// `shared` member. Decided by the property's scope, not by the path it lands on: a `shared` member lives on the
+    /// definition object, which is the bound object itself for a literal route.
+    fn bound_member_closed(&self, name: &str) -> bool {
+        let Some(d) = self.data.as_ref() else { return false };
+        d.closed_paths.contains(&d.object_path)
+            && !self.ctx.registry.resolve_property(&d.object_path, name).is_some_and(|r| r.is_shared())
+    }
+
+    /// This frame deleted `path`, the bound object or another.
+    fn path_closed(&self, path: &str) -> bool {
+        self.data.as_ref().is_some_and(|d| d.closed_paths.contains(path))
+    }
+
+    /// The refusals every delete makes first, none of which reads stored state.
+    fn delete_prelude(&self) -> std::result::Result<(), InvocationError> {
+        self.write_refusal()?;
+        self.refuse_past_wall()
+    }
+
+    /// The refusals decided from the path alone: a reserved delegation path (the data plane answers it as absent and
+    /// every other verb write refuses it) and a path in a secrets mount.
+    fn delete_path_refusal(&self, path: &str) -> std::result::Result<(), InvocationError> {
+        data::write_stateless_refusal(&self.ctx.registry, path, &crate::store::Attrs::new())
+            .map_err(invoke_error_to_ie)?;
+        if self.ctx.is_secret_mount_path(path) {
+            return Err(mount_delete_refusal());
+        }
+        Ok(())
+    }
+
+    /// `delete`: the bound object is marked deleted in the frame's buffer and removed when the invocation
+    /// commits. The authority is decided now, against the snapshot, so the guest sees a refusal at the call; the
+    /// commit decides it again against the stored state.
+    fn delete_value(&mut self) -> std::result::Result<(), InvocationError> {
+        self.delete_prelude()?;
+        let Some(path) = self.data.as_ref().map(|d| d.object_path.clone()) else {
+            return Err(ie("forbidden", "object-data state unavailable".into()));
+        };
+        self.scope_refusal(&path)?;
+        self.delete_path_refusal(&path)?;
+        {
+            let Some(d) = self.data.as_ref() else {
+                return Err(ie("forbidden", "object-data state unavailable".into()));
+            };
+            if d.deleted {
+                return Err(removal_after_delete_refusal());
+            }
+            // Nothing stored and nothing pending: there is no object in this frame's view.
+            if d.stored_instance.is_empty() && !leaves_set(&d.wrote_instance, &d.instance_attrs) {
+                return Err(ie("not-found", "object not found".into()));
+            }
+            // The frame is the creator of a pending object, which has no stored policy to ask.
+            if !d.pending_create {
+                self.ctx
+                    .delete_refusal_at_call(
+                        &path,
+                        &d.stored_instance,
+                        &self.principal,
+                        self.ctx.verb_delete_mode(),
+                        &d.closed_paths,
+                        &d.pending_created(),
+                    )
+                    .map_err(object_write_error_to_ie)?;
+            }
+        }
+        if let Some(d) = self.data.as_mut() {
+            // A blob staged by `set-bytes` goes with the object: its hold is dropped, its bytes stay pinned for the tree.
+            self.call_stack.release_hold(&mut d.blob_holds, &path);
+            d.deleted = true;
+            d.closed_paths.insert(path);
+            d.instance_attrs.clear();
+            d.wrote_instance.clear();
+            d.forget_inherited();
+        }
+        Ok(())
+    }
+
+    /// Buffer a FOREIGN `delete-at` where the frame's writes commit together: the snapshot and 32-path cap of
+    /// [`Self::buffer_foreign_remove`] and the refusals the commit will run, decided now against the snapshot so
+    /// the guest sees one at the call. The path leaves with the write set, or not at all.
+    fn buffer_foreign_delete(&mut self, path: &str) -> std::result::Result<(), InvocationError> {
+        let ctx = self.ctx.clone();
+        let mode = ctx.verb_delete_mode();
+        let Some(d) = self.data.as_mut() else {
+            return Err(ie("forbidden", "object-data state unavailable".into()));
+        };
+        if !d.foreign.contains_key(path) {
+            if d.foreign.len() >= MAX_FOREIGN_PATHS {
+                return Err(ie(
+                    "object-too-large",
+                    format!("an invocation may write at most {MAX_FOREIGN_PATHS} distinct foreign objects"),
+                ));
+            }
+            let attrs = {
+                let lock = ctx.lock_for(path);
+                let _held = lock.lock_safe();
+                match ctx.store.get_attrs(path) {
+                    Ok(m) => m,
+                    Err(e) => return Err(invoke_error_to_ie(store_fault(path, "read", &e))),
+                }
+            };
+            d.foreign.insert(
+                path.to_string(),
+                ForeignBuf {
+                    pending_create: attrs.is_empty(),
+                    ancestry_checked: None,
+                    deleted: false,
+                    stored: attrs.clone(),
+                    attrs,
+                    wrote: HashSet::new(),
+                },
+            );
+        }
+        let created = d.pending_created();
+        let Some(buf) = d.foreign.get_mut(path) else {
+            return Err(ie("internal", "foreign write buffer missing".into()));
+        };
+        // Nothing stored and nothing pending: there is no object in this frame's view.
+        if buf.stored.is_empty() && !leaves_set(&buf.wrote, &buf.attrs) {
+            return Err(ie("not-found", "object not found".into()));
+        }
+        // The frame is the creator of a pending object, which has no stored policy to ask.
+        if !buf.pending_create {
+            ctx.delete_refusal_at_call(path, &buf.stored, &self.principal, mode, &d.closed_paths, &created)
+                .map_err(object_write_error_to_ie)?;
+        }
+        self.call_stack.release_hold(&mut d.blob_holds, path);
+        buf.deleted = true;
+        buf.attrs.clear();
+        buf.wrote.clear();
+        Ok(())
+    }
+
+    /// `delete-at`: another object is deleted at the call, as a foreign `set-at` commits at the call, by the shared
+    /// delete body under the object's lock (the hook fires after it); where the frame's writes commit together it
+    /// is buffered with them instead. The bound path is `delete`.
+    fn delete_at_value(&mut self, path: String) -> std::result::Result<(), InvocationError> {
+        self.delete_prelude()?;
+        refuse_unstorable(Some(&path), "", &[])?;
+        if !is_addressable_object_path(&path) {
+            return Err(ie("forbidden", "object path is empty or uses the reserved '@' namespace".into()));
+        }
+        if self.data.as_ref().is_some_and(|d| d.object_path == path) {
+            return self.delete_value();
+        }
+        self.scope_refusal(&path)?;
+        self.delete_path_refusal(&path)?;
+        if self.path_closed(&path) {
+            return Err(removal_after_delete_refusal());
+        }
+        if self.atomic() {
+            self.buffer_foreign_delete(&path)?;
+        } else {
+            let mode = self.ctx.verb_delete_mode();
+            let _held = self.call_stack.hold_pending(&self.ctx, &self.principal, self.data.as_ref());
+            self.ctx.object_delete_as(&path, &self.principal, mode, None).map_err(object_write_error_to_ie)?;
+        }
+        if let Some(d) = self.data.as_mut() {
+            d.closed_paths.insert(path);
+        }
+        // A deleted holder no longer gives the bound object its inherited values: resolve them afresh.
+        self.forget_inherited();
+        Ok(())
+    }
+}
+
+// ---- remove-bytes and remove-bytes-at (feature `object-binary-write`, restactd#2234) -------------------------
+
+impl HostState {
+    /// `remove-bytes` (`path` `None`) and `remove-bytes-at`: take the binary value off the bound object or off
+    /// `path`, authorized as the binary `PUT` by the runs-as-caller would be. The bound removal and an atomic
+    /// foreign one are buffered tombstones of the whole reference; at the default level a foreign one commits at
+    /// the call.
+    fn remove_bytes_value(&mut self, path: Option<String>) -> std::result::Result<(), InvocationError> {
+        self.write_refusal()?;
+        refuse_unstorable(path.as_deref(), "", &[])?;
+        self.refuse_past_wall()?;
+        if let Some(p) = path.as_deref() {
+            if !is_addressable_object_path(p) {
+                return Err(ie("forbidden", "object path is empty or uses the reserved '@' namespace".into()));
+            }
+        }
+        let bound_path = self.data.as_ref().map(|d| d.object_path.clone());
+        // A `remove-bytes-at` of the verb's own bound object is `remove-bytes`.
+        let (target, bound) = match (path, bound_path) {
+            (Some(p), b) => {
+                let bound = b.as_deref() == Some(p.as_str());
+                (p, bound)
+            }
+            (None, Some(b)) if !b.is_empty() => (b, true),
+            _ => return Err(ie("forbidden", "object-data state unavailable".into())),
+        };
+        self.scope_refusal(&target)?;
+        if self.path_closed(&target) {
+            return Err(removal_after_delete_refusal());
+        }
+        // The refusals `set-bytes` meets before any store access (a secrets-mount path, the reserved delegation
+        // paths), so an absent and a held path answer alike and a removal never probes them.
+        let ctx = self.ctx.clone();
+        ctx.check_blob_input(&target, "", 0).map_err(invoke_error_to_ie)?;
+        ctx.write_path_refusal(&target, &crate::store::Attrs::new()).map_err(invoke_error_to_ie)?;
+        if bound {
+            return self.remove_bound_bytes();
+        }
+        if self.atomic() {
+            return self.buffer_foreign_blob_removal(&target);
+        }
+        let _held = self.call_stack.hold_pending(&self.ctx, &self.principal, self.data.as_ref());
+        self.ctx.object_remove_blob(&target, &self.principal).map_err(object_write_error_to_ie)?;
+        Ok(())
+    }
+
+    /// The bound removal: the three reference members become tombstones in the overlay and commit with the frame's
+    /// other bound writes. A blob this frame staged is dropped from its hold; its bytes stay pinned for the tree.
+    fn remove_bound_bytes(&mut self) -> std::result::Result<(), InvocationError> {
+        let Some(path) = self.data.as_ref().map(|d| d.object_path.clone()) else {
+            return Err(ie("forbidden", "object-data state unavailable".into()));
+        };
+        let ctx = self.ctx.clone();
+        let Some(d) = self.data.as_mut() else {
+            return Err(ie("forbidden", "object-data state unavailable".into()));
+        };
+        let in_view = !d.stored_instance.is_empty() || leaves_set(&d.wrote_instance, &d.instance_attrs);
+        if !in_view {
+            return Err(object_write_error_to_ie(data::remove_bytes_absent_object()));
+        }
+        // The frame is the creator of a pending object, which has no stored policy to ask.
+        if !d.pending_create {
+            let cs = &self.call_stack;
+            let inflight = |o: &str| cs.inflight_of(o, &path, 0);
+            ctx.remove_blob_gate(&path, &self.principal, &d.stored_instance, &inflight)
+                .map_err(object_write_error_to_ie)?;
+        }
+        // Marked even when the snapshot shows no blob: the commit decides from the stored row, which a child or a
+        // concurrent writer may have given one since.
+        if d.instance_attrs.contains_key("$blob") {
+            self.call_stack.release_hold(&mut d.blob_holds, &path);
+        }
+        data::drop_blob_ref(&mut d.instance_attrs);
+        d.wrote_instance.extend(data::BLOB_REF_KEYS.iter().map(|k| (*k).to_string()));
+        // A cancelled pending create is not counted: re-run its admission on re-creation (ADR-0127 D5).
+        if d.pending_create && !leaves_set(&d.wrote_instance, &d.instance_attrs) {
+            d.ancestry_checked = None;
+        }
+        Ok(())
+    }
+
+    /// Buffer a FOREIGN `remove-bytes-at` under atomic-invocation: the snapshot and 32-path cap of
+    /// [`Self::buffer_foreign_remove`], the binary write's gate, and tombstones that commit with the write set.
+    fn buffer_foreign_blob_removal(&mut self, path: &str) -> std::result::Result<(), InvocationError> {
+        let ctx = self.ctx.clone();
+        let d = match self.data.as_mut() {
+            Some(d) => d,
+            None => return Err(ie("forbidden", "object-data state unavailable".into())),
+        };
+        if !d.foreign.contains_key(path) {
+            if d.foreign.len() >= MAX_FOREIGN_PATHS {
+                return Err(ie(
+                    "object-too-large",
+                    format!("an invocation may write at most {MAX_FOREIGN_PATHS} distinct foreign objects"),
+                ));
+            }
+            let attrs = {
+                let lock = ctx.lock_for(path);
+                let _held = lock.lock_safe();
+                match ctx.store.get_attrs(path) {
+                    Ok(m) => m,
+                    Err(e) => return Err(invoke_error_to_ie(store_fault(path, "read", &e))),
+                }
+            };
+            d.foreign.insert(
+                path.to_string(),
+                ForeignBuf {
+                    pending_create: attrs.is_empty(),
+                    ancestry_checked: None,
+                    deleted: false,
+                    stored: attrs.clone(),
+                    attrs,
+                    wrote: HashSet::new(),
+                },
+            );
+        }
+        let Some(buf) = d.foreign.get_mut(path) else {
+            return Err(ie("internal", "foreign write buffer missing".into()));
+        };
+        if buf.stored.is_empty() && !leaves_set(&buf.wrote, &buf.attrs) {
+            return Err(object_write_error_to_ie(data::remove_bytes_absent_object()));
+        }
+        if !buf.pending_create {
+            let cs = &self.call_stack;
+            let inflight = |o: &str| cs.inflight_of(o, path, 0);
+            ctx.remove_blob_gate(path, &self.principal, &buf.stored, &inflight).map_err(object_write_error_to_ie)?;
+        }
+        if buf.attrs.contains_key("$blob") {
+            self.call_stack.release_hold(&mut d.blob_holds, path);
+        }
+        data::drop_blob_ref(&mut buf.attrs);
+        buf.wrote.extend(data::BLOB_REF_KEYS.iter().map(|k| (*k).to_string()));
+        if buf.pending_create && !leaves_set(&buf.wrote, &buf.attrs) {
+            buf.ancestry_checked = None;
         }
         Ok(())
     }
@@ -4314,6 +5107,7 @@ impl rest_act::plugin::object::Host for HostState {
     }
 
     fn remove(&mut self, name: String) -> std::result::Result<(), InvocationError> {
+        self.open_after_refusal()?;
         // D1 step 1: the `object` grant.
         if !self.effective.data {
             return Err(ie("forbidden", not_granted(&self.verb, "object-data", "object", self.own.data)));
@@ -4329,6 +5123,10 @@ impl rest_act::plugin::object::Host for HostState {
         }
         // Before the stateful step 4 below, so a target outside the scope answers alike whether or not it exists.
         self.bound_scope_refusal(&name)?;
+        self.bound_below_mount_refusal(&name)?;
+        if self.bound_member_closed(&name) {
+            return Err(removal_after_delete_refusal());
+        }
         let decision = {
             let d = match self.data.as_ref() {
                 Some(d) => d,
@@ -4346,10 +5144,11 @@ impl rest_act::plugin::object::Host for HostState {
             }
             // D1 step 4: an instance-scoped (or undeclared) name needs an object stored in the
             // invocation's view; a `shared` name of this verb's own state needs none.
-            let own_shared = matches!(
-                self.ctx.registry.resolve_property(&d.object_path, &name),
-                Some((p, _, p_def)) if p.scope == PropScope::Shared && p_def == d.def_path
-            );
+            let own_shared = self
+                .ctx
+                .registry
+                .resolve_property(&d.object_path, &name)
+                .is_some_and(|r| r.shared_path() == Some(d.def_path.as_str()));
             let in_view = !d.stored_instance.is_empty() || leaves_set(&d.wrote_instance, &d.instance_attrs);
             if !own_shared && !in_view {
                 return Err(ie("not-found", "object not found".into()));
@@ -4360,7 +5159,7 @@ impl rest_act::plugin::object::Host for HostState {
             // authority decision itself, which is the same at both paths.
             let hidden_existing = !own_shared
                 && !d.pending_create
-                && d.stored_instance.contains_key("$owner")
+                && !d.stored_instance.is_empty()
                 && !self.ctx.effective_object_policy(&d.object_path, &d.stored_instance).allows_read(&self.principal);
             if hidden_existing {
                 self.ctx
@@ -4403,9 +5202,12 @@ impl rest_act::plugin::object::Host for HostState {
             Ok(false) => {
                 // D1 step 6: a `final` property that is set.
                 if let Some(m) = self.ctx.overlay_final_violation(&d.object_path, &name, &d.instance_attrs) {
-                    return Err(ie("property-final", m));
+                    return Err(self.write_error(InvokeError::PropertyFinal(m)));
                 }
                 // D1 step 7: buffered as a tombstone: written, and absent from the overlay.
+                if !hold_removal(&d.wrote_instance, &d.instance_attrs, &name)? {
+                    return Ok(());
+                }
                 d.instance_attrs.remove(&name);
                 d.wrote_instance.insert(name);
                 // A cancelled pending create is not counted: re-run its admission on re-creation (ADR-0127 D5).
@@ -4415,7 +5217,8 @@ impl rest_act::plugin::object::Host for HostState {
                 Ok(())
             }
             Err(Deny::Forbidden(m)) => Err(ie("forbidden", m)),
-            Err(Deny::PropertyFinal(m)) => Err(ie("property-final", m)),
+            Err(Deny::PropertyForbidden(m)) => Err(self.write_error(InvokeError::PropertyForbidden(m))),
+            Err(Deny::PropertyFinal(m)) => Err(self.write_error(InvokeError::PropertyFinal(m))),
             Err(Deny::Refused { code, detail }) => Err(ie(&code, detail)),
         }
     }
@@ -4450,6 +5253,7 @@ impl rest_act::plugin::object::Host for HostState {
         let path = strip_leading_slash(path);
         PROBE_TIMED_OUT.with(|c| c.set(false));
         trap_on_probe_timeout((|| -> std::result::Result<(), InvocationError> {
+            self.open_after_refusal()?;
             if !self.effective.data {
                 return Err(ie("forbidden", not_granted(&self.verb, "object-data", "object", self.own.data)));
             }
@@ -4464,16 +5268,17 @@ impl rest_act::plugin::object::Host for HostState {
                 return self.remove(name);
             }
             self.scope_refusal(&path)?;
+            if self.path_closed(&path) {
+                return Err(removal_after_delete_refusal());
+            }
             if self.atomic() {
-                return self.buffer_foreign_remove(path, name);
+                self.buffer_foreign_remove(path, name)?;
+            } else {
+                let _held = self.call_stack.hold_pending(&self.ctx, &self.principal, self.data.as_ref());
+                self.ctx.object_remove_at(&path, &name, &self.principal).map_err(|e| self.write_error(e))?;
             }
-            self.ctx.object_remove_at(&path, &name, &self.principal).map_err(object_write_error_to_ie)?;
-            // The removal may have exposed an ancestor's value to an `inherit` property of the
-            // bound object: forget what the snapshot seeded for the name, so the next `get` re-resolves.
-            if let Some(d) = self.data.as_mut() {
-                d.inherited.remove(&name);
-                d.inherit_checked.remove(&name);
-            }
+            // The removal may have exposed a farther holder's value, or the default.
+            self.forget_inherited();
             Ok(())
         })())
     }
@@ -4545,6 +5350,26 @@ impl rest_act::plugin::object::Host for HostState {
     ) -> wasmtime::Result<std::result::Result<(), InvocationError>> {
         let _probe = write_probe_scope(self.wall.deadline);
         trap_on_probe_timeout(self.set_bytes_value(Some(strip_leading_slash(path)), content_type, data))
+    }
+
+    fn delete(&mut self) -> std::result::Result<(), InvocationError> {
+        self.delete_value()
+    }
+
+    fn delete_at(&mut self, path: String) -> wasmtime::Result<std::result::Result<(), InvocationError>> {
+        let path = strip_leading_slash(path);
+        PROBE_TIMED_OUT.with(|c| c.set(false));
+        trap_on_probe_timeout(self.delete_at_value(path))
+    }
+
+    fn remove_bytes(&mut self) -> std::result::Result<(), InvocationError> {
+        self.remove_bytes_value(None)
+    }
+
+    fn remove_bytes_at(&mut self, path: String) -> wasmtime::Result<std::result::Result<(), InvocationError>> {
+        let path = strip_leading_slash(path);
+        PROBE_TIMED_OUT.with(|c| c.set(false));
+        trap_on_probe_timeout(self.remove_bytes_value(Some(path)))
     }
 
     fn query(
@@ -4656,13 +5481,14 @@ impl rest_act::plugin::event::Host for HostState {
         let topic = strip_leading_slash(topic);
         PROBE_TIMED_OUT.with(|c| c.set(false));
         trap_on_probe_timeout((|| -> std::result::Result<(), InvocationError> {
-            if !self.effective.event {
-                return Err(ie("forbidden", not_granted(&self.verb, "event-publish", "event", self.own.event)));
-            }
-            // Function purity (C2): publishing an event is an observable side effect, so
-            // a `function` (a `GET`) may not publish.
+            self.open_after_refusal()?;
+            // Function purity (C2): publishing an event is an observable side effect, so a `function` may not
+            // publish. Judged before the grant, which a function never holds.
             if self.kind == VerbKind::Function {
                 return Err(ie("forbidden-side-effect", format!("function '{}' may not publish events", self.verb)));
+            }
+            if !self.effective.event {
+                return Err(ie("forbidden", not_granted(&self.verb, "event-publish", "event", self.own.event)));
             }
             // Before the topic is validated and before the payload is charged, retained, buffered or delivered, as for
             // `set-at`: a refused event leaves no trace.
@@ -4813,6 +5639,18 @@ impl rest_act::plugin::request::Host for HostState {
         self.script_http_guard(crate::http_verb::frame::HttpCall::RequestHeader)?;
         Ok(self.http_frame().call_header(&name).map_err(|d| ie("invalid-input", d)))
     }
+    fn query(&mut self, name: String) -> wasmtime::Result<std::result::Result<Option<String>, InvocationError>> {
+        self.script_http_guard(crate::http_verb::frame::HttpCall::RequestQuery)?;
+        Ok(self.http_frame().call_query(&name).map_err(|d| ie("invalid-input", d)))
+    }
+    fn query_all(&mut self, name: String) -> wasmtime::Result<std::result::Result<Vec<String>, InvocationError>> {
+        self.script_http_guard(crate::http_verb::frame::HttpCall::RequestQueryAll)?;
+        Ok(self.http_frame().call_query_all(&name).map_err(|d| ie("invalid-input", d)))
+    }
+    fn api_root(&mut self) -> wasmtime::Result<String> {
+        self.script_http_guard(crate::http_verb::frame::HttpCall::ApiRoot)?;
+        Ok(self.http_frame().api_root().to_string())
+    }
 }
 
 impl HostState {
@@ -4895,7 +5733,7 @@ fn frame_rules(
     route_pattern: &str,
     h: &crate::http_verb::HttpDecl,
 ) -> crate::http_verb::frame::FrameRules {
-    record_frame_rules(dv.kind, route_pattern, dv.produces.as_ref(), h)
+    record_frame_rules(dv.kind, route_pattern, dv.effective_produces(), h)
 }
 
 /// The same rules from the fields a stored record carries, so the process parent judges a worker's
@@ -4903,7 +5741,7 @@ fn frame_rules(
 pub(crate) fn record_frame_rules(
     kind: VerbKind,
     route_pattern: &str,
-    produces: Option<&String>,
+    produces: Option<String>,
     h: &crate::http_verb::HttpDecl,
 ) -> crate::http_verb::frame::FrameRules {
     use crate::http_verb::response::RedirectGrant;
@@ -4918,8 +5756,9 @@ pub(crate) fn record_frame_rules(
             Redirects::ListedOrigins => RedirectGrant::ListedOrigins,
         },
         listed_origins: crate::request::current().map(|r| r.redirect_origins().to_vec()).unwrap_or_default(),
-        declared_types: produces.into_iter().chain(h.produces.iter()).cloned().collect(),
+        declared_types: produces.into_iter().chain(h.produces.iter().cloned()).collect(),
         request_headers: h.request_headers.clone(),
+        request_query: h.request_query.clone(),
     }
 }
 
@@ -5027,6 +5866,7 @@ impl HostState {
         ) {
             Ok(resp) => Ok(rest_act::plugin::llm::Completion {
                 text: resp.text,
+                dropped_content: resp.dropped_content,
                 stop_reason: resp.stop_reason,
                 model: resp.model,
                 usage: rest_act::plugin::llm::Usage {
@@ -5046,33 +5886,94 @@ impl HostState {
 type DelegationRefusal = Arc<Mutex<TreeRefusals>>;
 
 /// Codes whose status the host decides from machinery a native verb does not run: the quota
-/// ledger and the request deadline. A native that returns one is judged as a forgery unless that
-/// machinery raised it in the tree (ADR-0147, ADR-0052).
-const HOST_TRACKED_CODES: &[&str] = &["quota", "timeout"];
+/// ledger, the request deadline, the claim store, `object-binding`, which only a delete's shared body mints,
+/// and a verb's failure to run. A native that returns one is judged as a forgery unless that machinery
+/// raised it in the tree (ADR-0147, ADR-0052, ADR-0214).
+const HOST_TRACKED_CODES: &[&str] =
+    &["quota", "timeout", "object-binding", "request-in-flight", "trap", "script-error"];
 
 /// The most details kept per code, so a loop that is refused again and again stays bounded.
 const MAX_DETAILS_PER_CODE: usize = 8;
 
+/// The most of one detail the host hands a guest or keeps: what a worker's reply carries, so both backends answer
+/// alike. A detail can quote text the verb chose, and the record is outside the verb's memory limit.
+const MAX_DETAIL_BYTES: usize = crate::process_exec::WORKER_DETAIL_MAX_BYTES;
+
+/// `detail` cut to [`MAX_DETAIL_BYTES`] at a character boundary.
+fn clip_detail(detail: &str) -> &str {
+    &detail[..detail.floor_char_boundary(MAX_DETAIL_BYTES)]
+}
+
 /// The codes the host itself minted anywhere in one request tree, each with the details it gave,
 /// so a verb that propagates a refusal can be told from one that forges the code. Every error the
-/// host hands a guest is recorded (`ie`, the frame records below); a guest-returned error is never.
+/// host hands a guest under a code a verb may not raise is recorded (`ie`, the frame records below); a guest-returned
+/// error is never.
 #[derive(Default)]
 struct TreeRefusals {
     minted: std::collections::HashMap<String, Vec<String>>,
+    /// The code of each detail kept, in order, so a covered frame's can be taken back (ADR-0221 D9). Kept only while
+    /// a site check is registered, which also reserves `result-refused` (D8).
+    journal: Option<Vec<String>>,
 }
 
 impl TreeRefusals {
+    fn new(checked: bool) -> Self {
+        Self { journal: checked.then(Vec::new), ..Self::default() }
+    }
+
     fn record(&mut self, code: &str, detail: &str) {
+        // Only a code a verb may not raise is ever looked up. A native verb can pass on any code its child made up, so
+        // keeping the others would let the record grow with every call.
+        if !self.reserves(code) {
+            return;
+        }
+        let detail = clip_detail(detail);
         let details = self.minted.entry(code.to_string()).or_default();
         if details.len() < MAX_DETAILS_PER_CODE && !details.iter().any(|d| d == detail) {
             details.push(detail.to_string());
+            if let Some(journal) = &mut self.journal {
+                journal.push(code.to_string());
+            }
         }
+    }
+
+    fn mark(&self) -> usize {
+        self.journal.as_ref().map_or(0, Vec::len)
+    }
+
+    /// Takes back every detail kept since `mark`, which leaves room under the cap again.
+    fn rewind(&mut self, mark: usize) {
+        let Some(journal) = &mut self.journal else { return };
+        for code in journal.drain(mark.min(journal.len())..).rev() {
+            if let Some(details) = self.minted.get_mut(&code) {
+                details.pop();
+                if details.is_empty() {
+                    self.minted.remove(&code);
+                }
+            }
+        }
+    }
+
+    /// Whether a verb may return `code` only when the host minted it in this tree.
+    fn reserves(&self, code: &str) -> bool {
+        use crate::http_util::{guest_raisable, is_host_code};
+        (is_host_code(code) && !guest_raisable(code))
+            || (self.journal.is_some() && code == crate::site_checks::RESULT_REFUSED_CODE)
+    }
+
+    fn holds(&self, code: &str, detail: &str) -> bool {
+        self.minted.get(code).is_some_and(|details| details.iter().any(|d| d == clip_detail(detail)))
+    }
+
+    /// `code` as the table spells it, when only the server attests it and the host did not raise it here.
+    fn forged(&self, code: &str, message: &str) -> Option<&'static str> {
+        self.attested_detail(code, message).is_none().then(|| crate::site_checks::judge::server_code(code)).flatten()
     }
 
     /// The host's own words for `code`: the guest's message when it equals one the host gave,
     /// else the first the host gave. `None` when the host never minted the code in this tree.
     fn attested_detail(&self, code: &str, message: &str) -> Option<String> {
-        let details = self.minted.get(code)?;
+        let (details, message) = (self.minted.get(code)?, clip_detail(message));
         Some(details.iter().find(|d| *d == message).or(details.first())?.clone())
     }
 }
@@ -5099,6 +6000,67 @@ impl Drop for TreeScope {
     }
 }
 
+/// Cuts the record back to where a covered frame began, on every way out of it, so nothing the frame's code chose
+/// stays attested beside what the checks saw (ADR-0221 D9).
+struct CoveredRecord<'a> {
+    refusal: &'a DelegationRefusal,
+    mark: usize,
+}
+
+impl<'a> CoveredRecord<'a> {
+    fn mark(refusal: &'a DelegationRefusal) -> Self {
+        Self { mark: refusal.lock_safe().mark(), refusal }
+    }
+
+    /// Records what the frame returns, as judged and past the gate, so its caller can pass it on. The cut before it
+    /// makes room under the cap, unless the frame's callers had filled the record themselves.
+    fn finish(self, result: &std::result::Result<Vec<u8>, InvokeError>) {
+        let refusal = self.refusal;
+        drop(self);
+        let mut refusal = refusal.lock_safe();
+        match result {
+            Err(InvokeError::Guest { code, message }) if refusal.reserves(code) => refusal.record(code, message),
+            Err(InvokeError::ScriptLimit { limit, detail }) => refusal.record(limit.code(), detail),
+            _ => {}
+        }
+    }
+}
+
+impl Drop for CoveredRecord<'_> {
+    fn drop(&mut self) {
+        self.refusal.lock_safe().rewind(self.mark);
+    }
+}
+
+/// Whether the verb raised what its frame ended with, rather than the host ending it (ADR-0221 D5). Asked of the
+/// runtime's own result: a script runner reports its own ends as guest codes, unless one came from a sub-call.
+fn raised_by_verb(r: &std::result::Result<Vec<u8>, InvokeError>, is_script: bool, refusal: &DelegationRefusal) -> bool {
+    match r {
+        Err(InvokeError::Guest { code, message })
+            if is_script && matches!(code.as_str(), "cpu-budget" | "memory-limit" | "internal") =>
+        {
+            refusal.lock_safe().holds(code, message)
+        }
+        Err(InvokeError::Guest { .. }) => true,
+        Err(InvokeError::Refused { code, .. }) => code == "invalid-verb-response",
+        // A declared property's refusal of the verb's own write, its answer even when the verb caught it.
+        Err(InvokeError::Forbidden(_) | InvokeError::PropertyFinal(_)) => true,
+        _ => false,
+    }
+}
+
+/// When a frame's checks must be done: the first of the walls now running (its own and every ancestor's), the
+/// tree's and the worker's.
+fn frame_ends(tree: &TreeDeadline) -> std::time::Instant {
+    let walls = [tree.frames_end(), tree.get(), WORKER_DEADLINE.get().copied()];
+    walls.into_iter().flatten().min().unwrap_or_else(std::time::Instant::now)
+}
+
+/// The type a function's answer is served as: a native root's own choice, else the declared one.
+fn answered_type(request: Option<&Arc<crate::request::RequestContext>>, dv: &DeployedVerb) -> Option<String> {
+    request.and_then(|r| r.response_content_type()).or_else(|| dv.effective_produces())
+}
+
 /// Note that the host minted `code` for a guest in the current tree.
 fn record_minted(code: &str, detail: &str) {
     CURRENT_TREE.with(|c| {
@@ -5115,9 +6077,7 @@ fn gate_guest_codes(
     refusal: &DelegationRefusal,
 ) -> std::result::Result<Vec<u8>, InvokeError> {
     match result {
-        Err(InvokeError::Guest { code, message })
-            if crate::http_util::is_host_code(&code) && !crate::http_util::guest_raisable(&code) =>
-        {
+        Err(InvokeError::Guest { code, message }) if refusal.lock_safe().reserves(&code) => {
             let attested = refusal.lock_safe().attested_detail(&code, &message);
             Err(match attested {
                 Some(detail) => InvokeError::Guest { code, message: detail },
@@ -5132,15 +6092,27 @@ fn gate_guest_codes(
 }
 
 /// Record a runner-minted code from a script frame, so the gate keeps it instead of calling it a forgery.
+/// `script-error` is skipped: the host does not reserve it, so the gate never looks it up.
 fn record_runner_refusal(r: &std::result::Result<Vec<u8>, InvokeError>, refusal: &DelegationRefusal) {
     if let Err(InvokeError::Guest { code, message }) = r {
-        if frame::RUNNER_CODES.contains(&code.as_str()) {
+        if code != "script-error" && frame::RUNNER_CODES.contains(&code.as_str()) {
             refusal.lock_safe().record(code, message);
         }
+    } else if let Err(InvokeError::ScriptLimit { limit, detail }) = r {
+        refusal.lock_safe().record(limit.code(), detail);
     }
 }
 
-fn ie(code: &str, message: String) -> InvocationError {
+/// The limit a script frame's result names, if any. A compiled or native frame's code is its own, never a limit.
+fn script_limit(is_script: bool, r: &std::result::Result<Vec<u8>, InvokeError>) -> Option<ScriptLimit> {
+    match r {
+        Err(InvokeError::Guest { code, .. }) if is_script => ScriptLimit::of_code(code),
+        _ => None,
+    }
+}
+
+fn ie(code: &str, mut message: String) -> InvocationError {
+    message.truncate(clip_detail(&message).len());
     record_minted(code, &message);
     InvocationError { code: code.to_string(), message }
 }
@@ -5166,11 +6138,13 @@ pub(crate) fn invoke_error_to_ie(e: InvokeError) -> InvocationError {
         InvokeError::VerbNotDeployed => ie("verb-not-deployed", "sub-verb not deployed".into()),
         // A verb's own error is passed on as it came, never recorded as the host's.
         InvokeError::Guest { code, message } => InvocationError { code, message },
+        // Recorded by the frame that returned it, so passed on the same way.
+        InvokeError::ScriptLimit { limit, detail } => InvocationError { code: limit.code().into(), message: detail },
         // Composition edges carry their own kind (call graph), not an HTTP
         // method, so a method mismatch cannot arise on a sub-invocation.
         InvokeError::MethodMismatch(k) => ie("method-not-allowed", format!("verb is a {k:?}")),
         InvokeError::Unauthorized => ie("unauthorized", "caller not authenticated for sub-verb".into()),
-        InvokeError::Forbidden(m) => ie("forbidden", m),
+        InvokeError::Forbidden(m) | InvokeError::PropertyForbidden(m) => ie("forbidden", m),
         InvokeError::PropertyFinal(m) => ie("property-final", m),
         // A `set-at-if` CAS mismatch surfaces to the guest as `precondition-failed`
         // (ADR-0061) — the retry signal for its read-modify-write loop.
@@ -5183,7 +6157,13 @@ pub(crate) fn invoke_error_to_ie(e: InvokeError) -> InvocationError {
         // must be exhaustive.
         InvokeError::Remote { code, detail, .. } => ie(&code, detail),
         InvokeError::BadRequest(m) => ie("invalid-input", m),
-        InvokeError::Trap(m) => ie("trap", m),
+        InvokeError::BadParameter { detail, .. } => ie("invalid-input", detail),
+        InvokeError::Trap(m) => {
+            crate::failure::log_host_fault(&m);
+            ie("trap", crate::failure::host_fault_detail(&m).to_string())
+        }
+        // A failure keeps its code and its fixed sentence; what the runtime said never reaches a guest.
+        InvokeError::VerbFailed(failure) => ie(failure.code(), failure.detail().to_string()),
         // A store fault or unresolvable governing policy (restact#205) reaches a
         // guest through the synchronous `set-at` and `require_resolved` in
         // `buffer_foreign_set`; ADR-0087's mount backend outage is HTTP-only.
@@ -5193,6 +6173,8 @@ pub(crate) fn invoke_error_to_ie(e: InvokeError) -> InvocationError {
         // A host rule's own reserved code, honored verbatim (ADR-0094's
         // creating-write rule) — the same shape a guest's structured error takes.
         InvokeError::Refused { code, detail } => ie(&code, detail),
+        // Only the data plane mints it; the match is exhaustive.
+        InvokeError::BlockedByVerbs { detail, .. } => ie("object-binding", detail),
     }
 }
 
@@ -5290,7 +6272,7 @@ fn classify_trap_inner(oom: bool, mut err: wasmtime::Error) -> InvokeError {
         Err(back) => err = back,
     }
     if let Some(e) = err.downcast_ref::<HttpGlobalTrap>() {
-        return InvokeError::Trap(e.to_string());
+        return guest_trap(&e.to_string());
     }
     if let Some(e) = err.downcast_ref::<PageTokenError>() {
         return match e {
@@ -5306,6 +6288,7 @@ fn classify_trap_inner(oom: bool, mut err: wasmtime::Error) -> InvokeError {
             PageTokenError::PrefixRefused(why) => {
                 InvokeError::Refused { code: "invalid-input".into(), detail: (*why).into() }
             }
+            PageTokenError::Unready(why) => InvokeError::Busy { detail: (*why).into(), retry_after_secs: 1 },
             _ => InvokeError::Trap(e.to_string()),
         };
     }
@@ -5316,10 +6299,38 @@ fn classify_trap_inner(oom: bool, mut err: wasmtime::Error) -> InvokeError {
             // The wasm stack is bounded guest memory: unbounded recursion is the verb
             // exhausting its memory, answered `memory-limit` (507) like a heap overrun.
             wasmtime::Trap::StackOverflow => InvokeError::OutOfMemory,
-            _ => InvokeError::Trap(format!("{trap:?}")),
+            _ => guest_trap(&format!("{trap:?}")),
         };
     }
-    InvokeError::Trap(err.to_string())
+    guest_trap(&err.to_string())
+}
+
+/// The guest's run ended in a trap. `InvokeError::Trap` is left for the host's own faults.
+fn guest_trap(text: &str) -> InvokeError {
+    InvokeError::VerbFailed(Box::new(Failure::trap(text)))
+}
+
+/// What a frame ended in: a child's failure passed on unchanged stays that failure, a script runner's
+/// `script-error` becomes this frame's (ADR-0214), and a script frame's limit code becomes a limit.
+fn frame_outcome(
+    r: std::result::Result<Vec<u8>, InvokeError>,
+    children: &mut ChildFailures,
+    script: Option<Language>,
+) -> std::result::Result<Vec<u8>, InvokeError> {
+    let limit = script_limit(script.is_some(), &r);
+    match r {
+        Err(InvokeError::Guest { code, message }) => Err(match (children.passed_on(&code, &message), script) {
+            (Some(child), _) => InvokeError::VerbFailed(child),
+            (None, Some(language)) if code == FailureKind::ScriptError.code() => {
+                InvokeError::VerbFailed(Box::new(Failure::script_error(&message, language)))
+            }
+            _ => match limit {
+                Some(limit) => InvokeError::ScriptLimit { limit, detail: message },
+                None => InvokeError::Guest { code, message },
+            },
+        }),
+        other => other,
+    }
 }
 
 fn classify_trap(store: &Store<HostState>, err: wasmtime::Error) -> InvokeError {
@@ -5468,15 +6479,13 @@ fn trap_on_own_wall_refusal(
 }
 
 /// The verdict on a frame's result once its wall is known. Host calls can carry a frame past its wall
-/// without reaching a guest epoch check, so a success returned past the armed deadline is a timeout; an
-/// error keeps its own code, except a guest error after the frame was refused a call for starting past the
-/// wall, which is the guest reporting that refusal.
+/// without reaching a guest epoch check, so a success or a guest error returned past the armed deadline is a
+/// timeout; a host limit or a trap keeps its own code (ADR-0052).
 fn settle_at_wall(
     r: std::result::Result<Vec<u8>, InvokeError>,
     wall: &WallGuard,
 ) -> std::result::Result<Vec<u8>, InvokeError> {
-    let ended_by_wall = r.is_ok() || (wall.refused() && matches!(r, Err(InvokeError::Guest { .. })));
-    if wall.expired() && ended_by_wall {
+    if wall.expired() && matches!(r, Ok(_) | Err(InvokeError::Guest { .. })) {
         Err(InvokeError::Timeout)
     } else {
         r
@@ -5510,7 +6519,7 @@ fn instantiate_and_call(
     store.limiter(|s| s);
     store.set_epoch_deadline(deadline);
     if let Err(e) = store.set_fuel(fuel) {
-        return (Err(InvokeError::Trap(e.to_string())), store, None);
+        return (Err(InvokeError::Internal(format!("the fuel budget could not be set: {e}"))), store, None);
     }
     // Compiled code saves the fuel counter to the store only at calls, returns, `unreachable` and out-of-gas,
     // so after any `wasmtime::Trap` the reading is stale and every other error comes from a host call, which saved
@@ -5533,14 +6542,29 @@ fn instantiate_and_call(
         }
     })();
     let ran = started.elapsed().saturating_sub(clock.excluded());
-    let r = settle_at_wall(r, &store.data().wall);
+    // A script frame's limit is still a code here (`frame_outcome` types it afterwards), and it keeps that code
+    // past the wall unless a call was already refused for the wall.
+    let limited = script_limit(store.data().script_heap.is_some(), &r).is_some();
+    let r = if limited && !store.data().wall.refused() { r } else { settle_at_wall(r, &store.data().wall) };
+    // A declared property's refusal replaces a success or the verb's own error; a trap or a limit still wins.
+    let r = match (&store.data().property_refusal, r) {
+        (Some(refusal), Ok(_) | Err(InvokeError::Guest { .. })) if !limited => {
+            mark_request_refusal(store.data().request.as_deref());
+            Err(refusal.answer())
+        }
+        (_, r) => r,
+    };
     // A refused setter outlives the verb swallowing it; a trap or a limit still wins (D9).
     let r = match store.data_mut().http.as_mut() {
         Some(h) => {
             if let Ok(body) = &r {
                 h.assemble(body.len());
             }
-            h.settle(r)
+            if limited {
+                r
+            } else {
+                h.settle(r)
+            }
         }
         None => r,
     };
@@ -5550,8 +6574,8 @@ fn instantiate_and_call(
 /// A frame's wall-clock deadline as the WASI clock imports see it (restact#976). Fuel and epoch
 /// interruption only run while guest code does, so a `monotonic-clock` subscription a guest then
 /// blocks on (`pollable.block`, `poll`) is cut to this deadline plus one epoch tick of slack. It
-/// never produces an unbounded wait. `expired()` also decides the at-return verdict: a success returned
-/// past the deadline is a timeout.
+/// never produces an unbounded wait. `expired()` also decides the at-return verdict: a success or a guest
+/// error returned past the deadline is a timeout.
 #[derive(Default)]
 struct WallGuard {
     deadline: Option<std::time::Instant>,
@@ -5851,7 +6875,8 @@ struct CallEdge {
 
 /// The one resolution step (ADR-0138 D7): `NotFound` for an object part that is not addressable
 /// (a `.`/`..` or `@` segment; the empty root path stays valid), `VerbNotDeployed` when no
-/// definition resolves, else the definition, its definition path and its rendered route pattern.
+/// definition resolves (`NotFound` under a reserved name), else the definition, its definition path and its
+/// rendered route pattern.
 pub(crate) fn resolve_route_def(
     registry: &Registry,
     object_path: &str,
@@ -5860,7 +6885,14 @@ pub(crate) fn resolve_route_def(
     if !object_path.is_empty() && !is_addressable_object_path(object_path) {
         return Err(InvokeError::NotFound);
     }
-    registry.resolve_def_route(object_path, verb).ok_or(InvokeError::VerbNotDeployed)
+    registry.resolve_def_route(object_path, verb).ok_or_else(|| {
+        // Under a reserved name `not-found` is the answer, so it says nothing of what is stored.
+        if registry.is_reserved(verb) {
+            InvokeError::NotFound
+        } else {
+            InvokeError::VerbNotDeployed
+        }
+    })
 }
 
 /// `restact_code` grammar: a stable lower-kebab-case token (ASCII letters a-z, digits, single
@@ -6011,6 +7043,9 @@ fn invoke_core_resolved(
     }
     .with_rules(dv.http.as_ref().map(|h| frame_rules(&dv, &route_pattern, h)))
     .with_spelling(spelling_for(&dv));
+    if dv.http.is_some() {
+        http_frame = http_frame.with_route(&crate::http_verb::frame::route_target(route));
+    }
 
     // Function purity (C2, draft §HTTP Method Semantics: "a function MUST NOT
     // invoke an action"): a `function` caller may compose only other functions, so
@@ -6048,12 +7083,16 @@ fn invoke_core_resolved(
     // Authorization: execute is checked against the request's caller at EVERY
     // hop (runs-as-caller; ADR-0017). Anonymous denial → 401, otherwise 403.
     let readers_resolver = crate::request::RequestScopedReaders(ctx);
-    if !dv.policy.allows(Action::Execute, principal, &readers_resolver) {
-        return Err(if principal.is_anonymous() {
-            InvokeError::Unauthorized
-        } else {
-            InvokeError::Forbidden(format!("may not execute '{route}'"))
-        });
+    match dv.policy.allows(Action::Execute, principal, &readers_resolver) {
+        crate::policy::Decision::Admits => {}
+        crate::policy::Decision::Unknown => return Err(undecided_error()),
+        crate::policy::Decision::Refuses => {
+            return Err(if principal.is_anonymous() {
+                InvokeError::Unauthorized
+            } else {
+                InvokeError::Forbidden(format!("may not execute '{route}'"))
+            });
+        }
     }
 
     // A fenced record (ADR-0016): its code could not be read at restore, so nothing runs. After the
@@ -6179,13 +7218,27 @@ fn invoke_core_resolved(
     // nothing. Any other frame passes its caller's bit down (ADR-0196 D1).
     let lent = if switches { !principal.is_anonymous() } else { caller.lent };
 
+    // The site's checks for this call (ADR-0221), looked up once; a host with none does nothing more.
+    let judge = ctx.site_checks.as_deref().and_then(|checks| {
+        let bare_read =
+            is_root && (entry.is_some_and(|e| e.is_bare_read()) || request.as_ref().is_some_and(|r| r.bare_read));
+        let covering = checks.covering(route, bare_read)?;
+        Some(Judge { covering, route: route.trim_start_matches('/'), caller: invoker })
+    });
+    // A preparation covers only a definition it can hold to its answer (ADR-0221 D6), decided on the one that runs.
+    let prepares = judge.as_ref().is_some_and(|j| j.covering.prepares());
+    if prepares && !crate::site_checks::prepare::eligible(&dv) {
+        return Err(crate::site_checks::judge::refused());
+    }
+    let covered = judge.as_ref().map(|_| CoveredRecord::mark(delegation_refusal));
+
     // Native (host-implemented) verb (ADR-0052): dispatch to the registered host fn
     // instead of compiling/instantiating wasm. It shares the resolved `dv`, the
     // switched `principal`, the `effective` caps, the cycle/depth bounds, the
     // object-data snapshot, and the success-persist — but burns NO fuel (it is trusted
     // host code, bounded by wall-time + quota, not the fuel model; ADR-0052 sd-3).
     if let Some(native_fn) = dv.native.clone() {
-        return invoke_native(
+        let run = invoke_native(
             ctx,
             route,
             &dv,
@@ -6206,17 +7259,28 @@ fn invoke_core_resolved(
             effective,
             native_fn,
             request,
+            judge.as_ref(),
         );
+        if let Some(covered) = covered {
+            covered.finish(&run);
+        }
+        return run;
     }
 
     // Script-backed verb (ADR-0024): the executable is the shared interpreter
-    // component, so frame its stored source ahead of the request input — the
-    // 0.1.0 `invoke(payload)` then carries both. Done before the call-stack push
+    // component, so its stored source is framed ahead of the input below — the
+    // 0.1.0 `invoke(payload)` then carries both. Read before the call-stack push
     // so a missing-source blob is a clean early return.
-    let input = match &dv.source_sha256 {
-        None => input,
-        Some(src) => frame(run_mode(&dv), ctx.source_bytes(src)?.as_slice(), &input),
+    let (source, script) = match &dv.source_sha256 {
+        None => (None, None),
+        Some(src) => {
+            let source = ctx.source_bytes(src)?;
+            let language = Language::of(&dv.source_media_type, source.as_slice());
+            (Some(source), Some(language))
+        }
     };
+    // What a failure of this frame is stamped with: the code that ran.
+    let code_sha = dv.source_sha256.clone().unwrap_or_else(|| dv.sha256.clone());
 
     // Cycle + depth checks against the shared call stack.
     {
@@ -6245,18 +7309,38 @@ fn invoke_core_resolved(
 
     // Instantiate + run the verb component under the same Store-level
     // fuel/epoch/memory limits.
-    let run: std::result::Result<Vec<u8>, InvokeError> = match ctx.verb_pre(&route_pattern, &dv) {
-        Err(e) => {
-            // The host's own link refusal, kept for the tree (first wins), so a verb that
-            // passes it on is told from one that forges the code.
-            if let InvokeError::Refused { code, detail } = &e {
-                if code == "verb-unlinkable" {
-                    delegation_refusal.lock_safe().record("verb-unlinkable", detail);
+    let loaded = ctx.verb_pre(&route_pattern, &dv).inspect_err(|e| {
+        // The host's own link refusal, kept for the tree (first wins), so a verb that
+        // passes it on is told from one that forges the code.
+        if let InvokeError::Refused { code, detail } = e {
+            if code == "verb-unlinkable" {
+                delegation_refusal.lock_safe().record("verb-unlinkable", detail);
+            }
+        }
+    });
+    // A prepared frame's wall counts from its preparation, and the guest gets what is left (ADR-0221 D10).
+    let prepared_wall = (prepares && loaded.is_ok()).then(|| tree_deadline.enter_frame(dv.limits.wall_clock_ms));
+    // Before any fuel is reserved, with no lock held and outside the epoch-interrupted call.
+    let loaded = loaded.and_then(|pre| {
+        let (replaced, prepared) = match judge.as_ref().filter(|_| prepares) {
+            Some(j) => j.prepare(ctx, frame_ends(tree_deadline))?,
+            None => Default::default(),
+        };
+        Ok((pre, replaced, prepared))
+    });
+    let run: std::result::Result<Vec<u8>, InvokeError> = match loaded {
+        Err(e) => Err(e),
+        Ok((pre, replaced, prepared)) => {
+            if replaced.is_some() {
+                if let Some(request) = crate::request::current() {
+                    request.mark_prepared_input();
                 }
             }
-            Err(e)
-        }
-        Ok(pre) => {
+            let input = replaced.unwrap_or(input);
+            let input = match &source {
+                Some(source) => frame(run_mode(&dv), source.as_slice(), &input),
+                None => input,
+            };
             // Reserve this frame's fuel slice from the shared pool (C3): take
             // min(remaining, this verb's limit) OUT of the pool now, so a composed
             // child — and any concurrent sibling — sees the reduced budget. The
@@ -6288,7 +7372,7 @@ fn invoke_core_resolved(
             // snapshot, then release — no lock is held across the guest run
             // or a nested compose (deadlock-safe).
             let data = if effective.data {
-                match try_load_object_snapshot(ctx, object_path, &def_path, &dv, principal) {
+                match try_load_frame_snapshot(ctx, object_path, &def_path, &dv, principal, lent) {
                     Ok(d) => Some(d),
                     Err(e) => {
                         call_stack.lock_safe().pop();
@@ -6333,10 +7417,12 @@ fn invoke_core_resolved(
                 effective,
                 own,
                 fan_out: 0,
+                failed_children: Default::default(),
                 data,
                 request: request.clone(),
                 script_heap: frame::script_heap_for(dv.source_sha256.as_deref()),
                 http: Some(http_frame),
+                property_refusal: None,
             };
             // ADR-0109 D6 a / D9 / D10: every write this frame makes -- the guest's
             // synchronous `set-at`, the commit of its buffered writes, the hooks they
@@ -6346,19 +7432,54 @@ fn invoke_core_resolved(
             let (r, store, trap_ran) = crate::delegation::with_request_actor(frame_actor.clone(), || {
                 // The clamp is taken here, right before the epoch deadline is armed, after the
                 // component load and snapshot above, and a frame that is already late never starts.
-                let Some(deadline) = frame_deadline_ticks(ctx, tree_deadline, frame_ticks) else {
+                let ticks = match prepared_wall.as_ref().and_then(|wall| wall.own) {
+                    None => Some(frame_ticks),
+                    Some(end) => ticks_until(end, ctx.tick_ms).map(|left| left.min(frame_ticks)),
+                };
+                let Some(deadline) = ticks.and_then(|t| frame_deadline_ticks(ctx, tree_deadline, t)) else {
                     // Nothing ran: the store carries the whole grant back so it is refunded.
                     let mut store = Store::new(&ctx.engine, state);
                     let _ = store.set_fuel(grant);
                     return (Err(InvokeError::Timeout), store, None);
                 };
-                let (mut r, mut store, trap_ran) =
+                // Covered or not: a frame's wall bounds the checks of every call below it.
+                let _wall = ctx.site_checks.as_ref().map(|_| tree_deadline.enter_frame(dv.limits.wall_clock_ms));
+                let (r, mut store, trap_ran) =
                     instantiate_and_call(&ctx.engine, &pre, state, deadline, ctx.tick_ms, grant, input);
+                let mut raised = judge.is_some() && raised_by_verb(&r, script.is_some(), delegation_refusal);
+                let mut forged = None;
+                let state = store.data_mut();
+                let mut r = frame_outcome(r, &mut state.failed_children, script);
+                if let Err(InvokeError::VerbFailed(failure)) = &mut r {
+                    failure.place(&state.route_pattern, &code_sha, &state.owner, lent);
+                }
                 // A composed or registered HTTP verb answering 400 or more is a failure, not a body (ADR-0161 D15).
                 if r.is_ok() {
                     if let Some(e) = store.data().http.as_ref().and_then(|h| h.failed_outcome()) {
                         r = Err(e);
+                        raised = true;
                     }
+                }
+                // The one judging point, before the commit and with no lock held (ADR-0221 D5).
+                if let Some(j) = &judge {
+                    if dv.source_sha256.is_some() {
+                        record_runner_refusal(&r, delegation_refusal);
+                    }
+                    r = r.map_err(rewrite_not_deployed);
+                    // Read before the gate rewrites it: a prepared route names the code the verb forged.
+                    if let Err(InvokeError::Guest { code, message }) = &r {
+                        forged = delegation_refusal.lock_safe().forged(code, message);
+                    }
+                    r = match gate_guest_codes(r, delegation_refusal) {
+                        // An action's answer and an HTTP response are not judged.
+                        Ok(bytes) if dv.kind == VerbKind::Function && dv.http.is_none() => {
+                            let media_type = answered_type(request.as_ref(), &dv);
+                            j.function(&bytes, media_type.as_deref(), frame_ends(tree_deadline), prepared)
+                                .map(|()| bytes)
+                        }
+                        Err(e) if raised => Err(j.raised(e, forged, frame_ends(tree_deadline))),
+                        other => other,
+                    };
                 }
                 // A status of 400 or more is an error return for the commit; the body is still served (ADR-0161 D9).
                 let discarded = store.data().http.as_ref().is_some_and(|h| h.discards_commit());
@@ -6373,15 +7494,16 @@ fn invoke_core_resolved(
                             frame_atomic(ctx, store.data().http.as_ref()),
                             write_scope.as_deref(),
                         ) {
-                            r = Err(e);
+                            // What the commit refuses is an error like any other.
+                            r = Err(match &judge {
+                                Some(j) => j.raised(e, None, frame_ends(tree_deadline)),
+                                None => e,
+                            });
                         }
                     }
                 }
                 if let Some(d) = store.data().data.as_ref() {
-                    // A failed frame landed nothing, so there is nothing to read back.
-                    let landed =
-                        if r.is_ok() && !discarded { landed_blobs(ctx, &d.blob_holds) } else { HashSet::new() };
-                    call_stack.end_frame(&d.blob_holds, &landed);
+                    call_stack.end_frame(&d.blob_holds);
                 }
                 // An HTTP frame's events go out after its commit, and only a successful one (ADR-0161 D10).
                 if r.is_ok() && !discarded {
@@ -6419,6 +7541,9 @@ fn invoke_core_resolved(
     };
 
     call_stack.lock_safe().pop();
+    if let Some(covered) = covered {
+        covered.finish(&run);
+    }
     run
 }
 
@@ -6431,11 +7556,41 @@ struct TreeDeadline {
     cap: Option<std::time::Instant>,
     /// `None` once started means no deadline: the wall overflows an `Instant`.
     at: std::sync::OnceLock<Option<std::time::Instant>>,
+    /// The earliest wall of the frames now running, in this tree and around it. Only site checks read it, so it
+    /// shortens no verb's run; only a host with registrations keeps it (ADR-0221 D10).
+    frames_end: Mutex<Option<std::time::Instant>>,
+}
+
+/// Drops one frame's wall from its tree, however the frame is left.
+struct FrameWall<'a> {
+    tree: &'a TreeDeadline,
+    outer: Option<std::time::Instant>,
+    /// This frame's wall alone; `None` when it overflows an `Instant`.
+    own: Option<std::time::Instant>,
+}
+
+impl Drop for FrameWall<'_> {
+    fn drop(&mut self) {
+        *self.tree.frames_end.lock_safe() = self.outer;
+    }
 }
 
 impl TreeDeadline {
     fn new(wall: std::time::Duration) -> Self {
-        Self { wall, cap: None, at: std::sync::OnceLock::new() }
+        Self { wall, cap: None, at: std::sync::OnceLock::new(), frames_end: Mutex::new(None) }
+    }
+
+    fn frames_end(&self) -> Option<std::time::Instant> {
+        *self.frames_end.lock_safe()
+    }
+
+    /// Counts the wall of a frame starting now until the guard drops.
+    fn enter_frame(&self, wall_clock_ms: u64) -> FrameWall<'_> {
+        let own = std::time::Instant::now().checked_add(std::time::Duration::from_millis(wall_clock_ms));
+        let mut end = self.frames_end.lock_safe();
+        let outer = *end;
+        *end = [outer, own].into_iter().flatten().min();
+        FrameWall { tree: self, outer, own }
     }
 
     /// The deadline, starting the clock on first use (the root, before any child can run).
@@ -6520,6 +7675,12 @@ fn frame_deadline_ticks(ctx: &ExecCtx, tree_deadline: &TreeDeadline, frame_ticks
     Some(clamp_to_worker_deadline(frame_ticks.min(tree_ticks), ctx.tick_ms))
 }
 
+/// The ticks from now to `end`, `None` once it has passed.
+fn ticks_until(end: std::time::Instant, tick_ms: u64) -> Option<u64> {
+    let left = end.checked_duration_since(std::time::Instant::now()).filter(|d| !d.is_zero())?;
+    Some((left.as_millis() as u64).div_ceil(tick_ms.max(1)).max(1))
+}
+
 /// A frame's epoch deadline in ticks, cut down to the worker's overall deadline when there is one.
 fn clamp_to_worker_deadline(ticks: u64, tick_ms: u64) -> u64 {
     match WORKER_DEADLINE.get() {
@@ -6579,26 +7740,30 @@ mod worker_deadline_tests {
 }
 
 /// Load the per-invocation object-data snapshot for a verb granted `object`
-/// (ADR-0023): a brief-locked, consistent read of the bound instance + (if the verb
-/// declares a `shared` property) the `@shared/<def>` attrs, with value inheritance
-/// applied. No lock is held across the guest run / a nested compose (deadlock-safe).
+/// (ADR-0023): a brief-locked, consistent read of the bound instance + (if a `shared` rule
+/// in effect there lives on this definition's path, whichever verb declares it) the
+/// `@shared/<def>` attrs, with value inheritance applied. No lock is held across the
+/// guest run / a nested compose (deadlock-safe).
 /// Shared by the wasm path (`HostState`) and native verbs (`NativeCtx`) so both
 /// observe identical data.
 ///
 /// `Err` is a store fault on the bound record or the `@shared/<def>` record (`Unavailable`,
 /// 503): the invocation fails before the verb runs rather than seeing an empty object
-/// (restact#1011). A never-created object is `Ok` with empty attrs.
-fn try_load_object_snapshot(
+/// (restact#1011). A never-created object is `Ok` with empty attrs. A `lent` frame is seeded with no
+/// inherited value (ADR-0112).
+fn try_load_frame_snapshot(
     ctx: &ExecCtx,
     object_path: &str,
     def_path: &str,
     dv: &DeployedVerb,
     principal: &Principal,
+    lent: bool,
 ) -> std::result::Result<ObjData, InvokeError> {
     let instance_key = object_path.to_string();
-    // Only touch the `@shared/<def>` key when this verb actually declares a shared
-    // property — otherwise the second read + parse is pure waste (review M-perf2).
-    let needs_shared = dv.data_properties.iter().any(|p| p.scope == PropScope::Shared);
+    // The `@shared/<def>` key is read only when a rule in effect stores its value there: the buffered
+    // `get`, `set` and `remove` route by the rule, not by what this verb declares (ADR-0220).
+    let shared_rules = ctx.registry.rules_if_shared_at(&instance_key, def_path);
+    let needs_shared = shared_rules.iter().flatten().any(|r| r.shared_path() == Some(def_path));
     let shared_key = format!("@shared/{def_path}");
     let mut keys = vec![instance_key.clone()];
     if needs_shared && shared_key != instance_key {
@@ -6619,32 +7784,37 @@ fn try_load_object_snapshot(
         BTreeMap::new()
     };
     // Value inheritance (ADR-0031, ADR-0112 Amendment): for each property the verb
-    // declares that this concrete object lacks locally, and whose declaration in
-    // effect at the object is `inherit`, keep the nearest ancestor value the caller
-    // could read on that ancestor. Defaults are never seeded. Ancestor reads touch
-    // DIFFERENT keys; no lock is held across the guest run.
-    let mut inherited = BTreeMap::new();
+    // declares that this concrete object lacks locally, and whose rule at the object
+    // inherits, keep the nearest ancestor value the caller
+    // could read on that ancestor; past the bound, none, and each `get` resolves its
+    // own. Defaults are never seeded. Ancestor reads touch DIFFERENT keys; no lock is
+    // held across the guest run.
     let mut inherit_checked = HashSet::new();
-    // One memo for the loop, opened after the object's own read, so every memoised ancestor was read
-    // after it; within the loop a memo hit must be newer than the record it judges. Closes before return.
-    let _memo = data::AncestorMemoScope::open();
     // An absent object (no stored data) inherits nothing; `get_value` resolves lazily
     // once the verb's own write makes it exist (restact#539).
-    for p in &dv.data_properties {
-        if pending_create || p.scope == PropScope::Shared || instance_attrs.contains_key(&p.name) {
-            continue;
-        }
-        if let Some((resolved, _owner, _def)) = ctx.registry.resolve_property(&instance_key, &p.name) {
-            if resolved.inherit && resolved.scope != PropScope::Shared {
-                inherit_checked.insert(p.name.clone());
-                if let Some(hv) = ctx.inherited_holder_value(&instance_key, &resolved, principal)? {
-                    inherited.insert(p.name.clone(), (hv.0, hv.1));
-                }
+    let mut unstored = dv
+        .data_properties
+        .iter()
+        .filter(|p| !(lent || pending_create || p.scope == PropScope::Shared || instance_attrs.contains_key(&p.name)))
+        .peekable();
+    let rules = match unstored.peek() {
+        Some(_) => shared_rules.unwrap_or_else(|| ctx.registry.effective_properties(&instance_key)),
+        None => Vec::new(),
+    };
+    let mut wanted = Vec::new();
+    for p in unstored {
+        if let Some(rule) = rule_named(&rules, &p.name).filter(|r| r.inherits()) {
+            if inherit_checked.insert(p.name.clone()) {
+                wanted.push(rule);
             }
         }
     }
+    let seeded = ctx.seed_values(&instance_key, &wanted, principal)?;
     drop(guards);
-    Ok(ObjData {
+    if seeded.is_none() {
+        inherit_checked.clear();
+    }
+    let mut data = ObjData {
         object_path: instance_key,
         def_path: def_path.to_string(),
         stored_instance: instance_attrs.clone(),
@@ -6656,9 +7826,29 @@ fn try_load_object_snapshot(
         foreign: BTreeMap::new(),
         pending_create,
         ancestry_checked: None,
-        inherited,
+        inherited: BTreeMap::new(),
+        inherited_bytes: 0,
         inherit_checked,
-    })
+        deleted: false,
+        closed_paths: std::collections::BTreeSet::new(),
+    };
+    for (name, found) in seeded.into_iter().flatten() {
+        // Together within the bound, so each is kept.
+        let _ = data.keep_inherited(name, found);
+    }
+    Ok(data)
+}
+
+/// [`try_load_frame_snapshot`] of a frame that runs as its caller.
+#[cfg(test)]
+fn try_load_object_snapshot(
+    ctx: &ExecCtx,
+    object_path: &str,
+    def_path: &str,
+    dv: &DeployedVerb,
+    principal: &Principal,
+) -> std::result::Result<ObjData, InvokeError> {
+    try_load_frame_snapshot(ctx, object_path, def_path, dv, principal, false)
 }
 
 /// [`try_load_object_snapshot`] for test fixtures, which seed a store that cannot fault.
@@ -6701,6 +7891,7 @@ fn invoke_native(
     effective: CapSet,
     native_fn: NativeHandler,
     request: Option<Arc<crate::request::RequestContext>>,
+    judge: Option<&Judge<'_>>,
 ) -> std::result::Result<Vec<u8>, InvokeError> {
     let (object_path, _verb) = split_route(route);
     // Cycle + depth — identical to the wasm path.
@@ -6724,7 +7915,7 @@ fn invoke_native(
     }
     call_stack.lock_safe().push(route.to_string());
     let data = if effective.data {
-        match try_load_object_snapshot(ctx, object_path, def_path, dv, principal) {
+        match try_load_frame_snapshot(ctx, object_path, def_path, dv, principal, lent) {
             Ok(d) => Some(d),
             Err(e) => {
                 call_stack.lock_safe().pop();
@@ -6741,6 +7932,7 @@ fn invoke_native(
         call_stack.lock_safe().pop();
         return Err(InvokeError::Timeout);
     };
+    let checked_request = judge.and_then(|_| request.clone());
     let state = HostState {
         wall: WallGuard::default(),
         wasi: WasiCtxBuilder::new().build(),
@@ -6775,10 +7967,12 @@ fn invoke_native(
         effective,
         own: effective,
         fan_out: 0,
+        failed_children: Default::default(),
         data,
         request,
         script_heap: frame::script_heap_for(dv.source_sha256.as_deref()),
         http: None,
+        property_refusal: None,
     };
     let mut state = state;
     state.wall.arm(deadline, ctx.tick_ms);
@@ -6787,6 +7981,9 @@ fn invoke_native(
     // A store fault at commit stays a typed `Unavailable` (503) rather than a guest-error code, and so does
     // the host's refusal of ADR-0209.
     let mut store_fault: Option<InvokeError> = None;
+    let _wall = ctx.site_checks.as_ref().map(|_| tree_deadline.enter_frame(dv.limits.wall_clock_ms));
+    // Set when a check was shown a refused commit, which then goes out as shown.
+    let mut judged_commit = false;
     let result = crate::delegation::with_request_actor(actor.clone(), || {
         let mut result = native_fn(&mut nctx);
         // A keyless identity read fails the frame even if the handler swallowed the error, and its
@@ -6796,20 +7993,32 @@ fn invoke_native(
             return Err(ie("internal", KEYLESS_MESSAGE.into()));
         }
         // After the keyless check, any return past the wall, or after a refused call, is a timeout whatever it
-        // holds, and commits nothing (ADR-0052). A guest's error keeps its code (`settle_at_wall`).
+        // holds, and commits nothing (ADR-0052).
         if nctx.wall().refused() || nctx.wall().expired() {
             store_fault = Some(InvokeError::Timeout);
             return Err(ie("timeout", "wall-clock deadline exceeded".into()));
         }
-        // A native verb is host code: what it refuses with is the host's word, except the codes the
-        // quota and deadline machinery decides; those reach the record only when it raised them.
+        // A declared property's refusal is the answer whatever the handler returned, and nothing is committed.
+        if let Some(refusal) = nctx.property_refusal() {
+            mark_request_refusal(nctx.request());
+            store_fault = Some(match judge {
+                Some(j) => j.raised(refusal.answer(), None, frame_ends(tree_deadline)),
+                None => refusal.answer(),
+            });
+            return Err(refusal.guest());
+        }
+        // A native verb is host code: what it refuses with is the host's word, except the codes in
+        // `HOST_TRACKED_CODES`; those reach the record only when the host's own machinery raised them.
         if let Err(g) = &result {
-            if !HOST_TRACKED_CODES.contains(&g.code.as_str()) {
-                delegation_refusal.lock_safe().record(&g.code, &g.message);
+            let mut refusal = delegation_refusal.lock_safe();
+            // Nor `result-refused` while checks are registered: only their refusal attests it.
+            let own_refusal = refusal.journal.is_some() && g.code == crate::site_checks::RESULT_REFUSED_CODE;
+            if !own_refusal && !HOST_TRACKED_CODES.contains(&g.code.as_str()) {
+                refusal.record(&g.code, &g.message);
             }
         }
         // Persist buffered object-data writes only on success (same as the wasm path); the
-        // lifecycle reaction fires under registrant authority inside `persist_object_data`.
+        // lifecycle reaction fires under registrant authority inside `persist_object_data_checked`.
         if result.is_ok() {
             if let Some(d) = nctx.committed_data() {
                 // Every commit refusal reaches the caller, as the wasm path's does: the ancestor
@@ -6817,6 +8026,7 @@ fn invoke_native(
                 if let Err(e) =
                     persist_object_data_checked(ctx, d, principal, ctx.atomic_invocation, write_scope.as_deref())
                 {
+                    let seen = judge.filter(|_| crate::site_checks::judge::shown(&e).is_some());
                     result = Err(match e {
                         InvokeError::Refused { code, detail } if detail == MOVED_DETAIL => {
                             let g = ie(&code, detail.clone());
@@ -6825,7 +8035,7 @@ fn invoke_native(
                         }
                         InvokeError::Refused { code, detail } => ie(&code, detail),
                         InvokeError::Quota(h) => ie("quota", h.detail()),
-                        InvokeError::Forbidden(m) => ie("forbidden", m),
+                        InvokeError::Forbidden(m) | InvokeError::PropertyForbidden(m) => ie("forbidden", m),
                         InvokeError::Unavailable(m) => {
                             store_fault = Some(InvokeError::Unavailable(m.clone()));
                             ie("unavailable", m)
@@ -6834,13 +8044,27 @@ fn invoke_native(
                             store_fault = Some(InvokeError::Timeout);
                             ie("timeout", "the commit ran past its wall-clock deadline".into())
                         }
-                        other => ie("trap", other.to_string()),
+                        other => {
+                            crate::failure::log_host_fault(&other.to_string());
+                            ie("trap", crate::failure::HOST_FAULT_DETAIL.to_string())
+                        }
                     });
+                    // A refused commit is judged here, where it happens, and not again below.
+                    if let (Some(j), Err(g)) = (seen, &result) {
+                        judged_commit = true;
+                        if let Err(instead) = j.error(&g.code, &g.message, frame_ends(tree_deadline)) {
+                            store_fault = Some(instead);
+                        }
+                    }
                 }
             }
         }
         result
     });
+    // Every way the handler ended releases the frame's holds here.
+    if let Some(d) = nctx.committed_data() {
+        call_stack.end_frame(&d.blob_holds);
+    }
     call_stack.lock_safe().pop();
     // Map a native verb's `invocation-error` onto the host error the same way the wasm
     // guest's returned error is mapped (`instantiate_and_call`) — so a native verb is
@@ -6848,7 +8072,23 @@ fn invoke_native(
     if let Some(e) = store_fault {
         return Err(e);
     }
-    result.map_err(|g| guest_error(g.code, g.message))
+    let result = result.map_err(|g| guest_error(g.code, g.message));
+    let result = frame_outcome(result, nctx.failed_children(), None);
+    let Some(j) = judge else { return result };
+    // The host's own words, already judged: the gate below could answer with another detail of the same code.
+    if judged_commit {
+        return result;
+    }
+    match gate_guest_codes(result.map_err(rewrite_not_deployed), delegation_refusal) {
+        // A function commits nothing, so its answer is judged here.
+        Ok(bytes) if dv.kind == VerbKind::Function => {
+            let media_type = answered_type(checked_request.as_ref(), dv);
+            // No preparation covers a native: such a call was refused before it ran.
+            j.function(&bytes, media_type.as_deref(), frame_ends(tree_deadline), Default::default()).map(|()| bytes)
+        }
+        Err(e) => Err(j.raised(e, None, frame_ends(tree_deadline))),
+        ok => ok,
+    }
 }
 
 /// The in-process Wasmtime executor: owns the shared execution context (engine,
@@ -6856,9 +8096,6 @@ fn invoke_native(
 pub struct WasmtimeExecutor {
     ctx: ExecCtx,
     store: Arc<dyn VerbStore>,
-    /// Set when a worker's restore could not list the deployments: it indexed nothing, so it answers every
-    /// request with the store-fault refusal instead of running against an empty registry (ADR-0016).
-    restore_fault: std::sync::atomic::AtomicBool,
     /// See [`Self::set_request_deadline_ms`].
     request_deadline_ms: u64,
 }
@@ -6954,8 +8191,9 @@ impl WasmtimeExecutor {
     }
 
     /// Replace a worker's `pending` replay-floor mark on `object_path` with a real one (ADR-0158 D11).
-    pub fn replace_pending_replay_floor(&self, object_path: &str) {
-        self.ctx.replace_pending_replay_floor(object_path);
+    /// Returns false when a fault left the mark in place.
+    pub fn replace_pending_replay_floor(&self, object_path: &str) -> bool {
+        self.ctx.replace_pending_replay_floor(object_path)
     }
 
     /// Test-only seam (mirrors `set_secrets_mount_pattern`/
@@ -6999,6 +8237,22 @@ impl WasmtimeExecutor {
     /// Set the ancestor-creation guard (restact#292); `serve()` passes its once-computed value.
     pub fn set_ancestry_guard(&mut self, g: crate::ancestry_guard::AncestryGuard) {
         self.ctx.ancestry_guard = g;
+    }
+
+    /// Set the object-binding mode a verb delete reads (ADR-0030); `serve()` passes its once-resolved value.
+    pub fn set_object_binding(&mut self, binding: crate::policy::ObjectBinding) {
+        self.ctx.object_binding = binding;
+    }
+
+    /// A host without the feature, for the upload gate's tests.
+    #[cfg(test)]
+    pub(crate) fn set_object_delete_supported(&mut self, on: bool) {
+        self.ctx.object_delete_supported = on;
+    }
+
+    /// The mode this executor runs with (what a worker is handed).
+    pub(crate) fn object_binding(&self) -> crate::policy::ObjectBinding {
+        self.ctx.object_binding
     }
 
     /// The WASI and table caps this executor runs with (what a worker is handed).
@@ -7321,9 +8575,9 @@ impl WasmtimeExecutor {
     }
 
     /// See [`crate::executors::Executor::reset`] — the operator clean-reset
-    /// (ADR-0047). Order: registry first, so new invocations 404 immediately
-    /// while the rest of the wipe proceeds; then the execution caches, the
-    /// store, and the event rings. The loaded-component cache drops every unpinned entry and ghost
+    /// (ADR-0047). Order: registry, execution caches, store, then event rings. From the registry clear
+    /// until the rings are cleared every request but the exempt ones gets `503 unavailable` with
+    /// `Retry-After: 1`. The loaded-component cache drops every unpinned entry and ghost
     /// but keeps the pinned runners; two caches deliberately SURVIVE: `runner_imports` (keyed by
     /// content hash of immutable bytes, so it can never serve wrong code, and it keeps the runners warm)
     /// and `locks` (an in-flight
@@ -7333,7 +8587,9 @@ impl WasmtimeExecutor {
         // No reconcile may read the store between the registry clear and the wipe: it would
         // re-add the verbs the wipe is about to remove. (`refresh_held` takes no reconcile lock
         // and can, on PostgreSQL only; the next resync heals it.)
-        let (_reconcile, floor) = self.ctx.registry.begin_reconcile();
+        let (reconcile, floor) = self.ctx.registry.begin_reconcile();
+        // Reads that judge stored objects are refused until registry and store match again (ADR-0047).
+        let rebuild = self.ctx.registry.rebuild(&reconcile);
         self.ctx.registry.clear();
         let released = self.ctx.pre_cache.lock_safe().reset();
         drop(released);
@@ -7344,11 +8600,14 @@ impl WasmtimeExecutor {
             // The store may still hold records, and an empty registry applies none of their declarations
             // (ADR-0016): rebuild what is left while the reconcile guard is held.
             self.reindex_after_failed_wipe(floor);
+            rebuild.settle();
             return Err(InvokeError::Trap(format!("store wipe failed: {e}")));
         }
         // The store and the registry are both empty now, so they agree again.
-        self.restore_fault.store(false, std::sync::atomic::Ordering::SeqCst);
+        self.ctx.registry.set_list_unread(false);
+        // Before the refusal lifts, so no subscribe is admitted while the old rings are there.
         self.ctx.event_bus.reset();
+        rebuild.settle();
         Ok(())
     }
 
@@ -7437,7 +8696,7 @@ impl WasmtimeExecutor {
         let span = {
             let _policy_entered = policy_span.enter();
             let readers_resolver = crate::request::RequestScopedReaders(&self.ctx);
-            if dv.policy.allows(Action::Execute, principal, &readers_resolver) {
+            if dv.policy.allows(Action::Execute, principal, &readers_resolver).admits() {
                 may_execute = true;
                 crate::telemetry::facade::record_policy_allow(&policy_span);
             } else {
@@ -7491,13 +8750,13 @@ impl WasmtimeExecutor {
         // refusal never tells another caller what a verb declares (ADR-0161 D12). The raw map goes no further.
         let extracted;
         let entry = match (entry, dv.http.as_ref()) {
-            (Some(e), Some(decl)) if may_execute => match e.extracted(decl) {
+            (Some(e), Some(decl)) if may_execute => match e.extracted(decl, dv.kind) {
                 Ok(x) => {
                     extracted = x;
                     Some(&extracted)
                 }
                 Err(r) => {
-                    let result = Err(InvokeError::from(r));
+                    let result = Err(r);
                     record_outcome(&result);
                     return result;
                 }
@@ -7512,7 +8771,7 @@ impl WasmtimeExecutor {
         crate::tests::hook_definition_tests::after_kind_check();
         // The response's media type is the RAN definition's, never a later lookup's.
         if let Some(r) = crate::request::current() {
-            r.record_ran_produces(dv.produces.clone());
+            r.record_ran_produces(dv.effective_produces());
         }
         let (result, consumed) = run_tree(
             &self.ctx,
@@ -7547,8 +8806,8 @@ impl WasmtimeExecutor {
     /// tree and report consumption back to the parent, which owns the quota
     /// ledger (the worker's own quota state is fresh and meaningless). Resolution
     /// and the method/kind check still apply; on an early error consumption is 0.
-    /// `produces` is the declared `produces` of the definition that ran, or `None`
-    /// when it declares none or nothing ran; the worker sends it back to the parent.
+    /// `produces` is the effective `produces` of the definition that ran, or `None`
+    /// when it has none or nothing ran; the worker sends it back to the parent.
     pub fn invoke_metered(
         &self,
         route: &str,
@@ -7583,6 +8842,9 @@ impl WasmtimeExecutor {
             if ctx.unknown_outcome() {
                 o.mark_unknown_outcome();
             }
+            if ctx.property_refused() {
+                o.mark_property_refusal();
+            }
             if let Some((route, fault)) = ctx.store_fault() {
                 o.mark_store_fault(&route, fault);
             }
@@ -7591,6 +8853,7 @@ impl WasmtimeExecutor {
             status,
             headers,
             content_type: ctx.response_content_type(),
+            location: ctx.location_text(),
         });
         (result, fuel, produces, http)
     }
@@ -7636,7 +8899,7 @@ impl WasmtimeExecutor {
         // state (fresh in a process-isolation worker's own `ExecCtx`, per the
         // ADR's residual (d)).
         self.ctx.guest_log_limiter.flush_drops();
-        (result.0, result.1, dv.produces.clone())
+        (result.0, result.1, dv.effective_produces())
     }
 }
 
@@ -7670,16 +8933,29 @@ fn run_tree(
     // D3 (ADR-0095): minted ONCE per tree, at zero — see `HostState::llm_calls`.
     let llm_calls = Arc::new(AtomicU32::new(0));
     let cap = CURRENT_DEADLINE.with(|c| c.borrow().as_ref().and_then(|d| d.at.get().copied().unwrap_or(d.cap)));
+    // A tree inside a frame (a lifecycle hook) keeps that frame's end for its checks.
+    let frames_end = ctx
+        .site_checks
+        .as_ref()
+        .and_then(|_| CURRENT_DEADLINE.with(|c| c.borrow().as_ref().and_then(|d| d.frames_end())));
     let tree_deadline = Arc::new(TreeDeadline {
         cap,
+        frames_end: Mutex::new(frames_end),
         ..TreeDeadline::new(std::time::Duration::from_millis(resolved.0.limits.wall_clock_ms))
     });
     let _deadline_scope = DeadlineScope::enter(&tree_deadline);
-    let delegation_refusal: DelegationRefusal = Arc::new(Mutex::new(TreeRefusals::default()));
+    let delegation_refusal: DelegationRefusal = Arc::new(Mutex::new(TreeRefusals::new(ctx.site_checks.is_some())));
     let _tree_scope = TreeScope::enter(&delegation_refusal);
+    // A hook counts against the ledgers of the tree that fired it; the rest of its stack is its own.
+    let fired_by = (origin == TreeOrigin::Hook).then(|| CURRENT_LEDGER.with(|c| c.borrow().clone())).flatten();
     let call_stack = Arc::new(
-        CallStack::new().billed_to(entry.and_then(|e| e.account().cloned())).reporting_forfeits(report_forfeits),
+        CallStack::new()
+            .sharing(fired_by)
+            .billed_to(entry.and_then(|e| e.account().cloned()))
+            .reporting_forfeits(report_forfeits),
     );
+    let capped = ctx.store.object_cap().is_some() || ctx.store.storage_cap().is_some();
+    let _ledger_scope = capped.then(|| LedgerScope::enter(&call_stack));
     // Every blob this tree wrote through and did not commit is reclaimed when the tree ends, however it ends.
     let _pins = PinRelease { store: ctx.store.clone(), stack: call_stack.clone() };
     // The request root has no calling frame — `None` caller kind, full capability
@@ -7732,7 +9008,7 @@ fn run_tree(
 
 /// What every frame of one invocation tree shares besides its fuel: the verb ids on the call stack
 /// (cycle and depth checks) and the tree's blob pin (#722). Composed children share their root's tree;
-/// a lifecycle hook is its own tree.
+/// a lifecycle hook is its own tree, linked to the tree that fired it for the object-count and byte ledgers.
 pub(crate) struct CallStack {
     frames: Mutex<Vec<String>>,
     /// The pin every `set-bytes` of the tree takes.
@@ -7742,6 +9018,10 @@ pub(crate) struct CallStack {
     pinned: std::sync::atomic::AtomicBool,
     /// The tree's in-flight binary bytes, for the advisory storage check (ADR-0152 D3).
     inflight: Mutex<InflightBytes>,
+    /// The advisory object-count ledger (ADR-0129 D4), shared with the hook trees this tree's writes fire.
+    pending: CountLedger,
+    /// The tree whose write fired this one; only a hook tree has it.
+    fired_by: Option<Arc<CallStack>>,
     /// Who pays the tree's fuel, calls, egress and guest log (ADR-0161 D20); `None` is the root caller.
     account: Option<CostAccount>,
     /// The fuel the tree's trapped frames left unmeasured: refunded to the shared pool, charged to the quota.
@@ -7752,30 +9032,182 @@ pub(crate) struct CallStack {
 }
 
 /// Per tree, never touching the store. `through` is every byte the tree pinned that is not the committed
-/// blob of its path (staged, superseded or discarded: all stay pinned until the tree ends); `credit` is
-/// the pre-tree committed charge its live stagings replace; `paths` is the per-path hold (owner, that
-/// charge, frames staging it) so the charge is credited once however many frames compose over a path;
-/// `committed` is the blobs the tree itself landed, which `held` already counts.
+/// blob of its path (staged, superseded or discarded: all stay pinned until the tree ends); `credit` is the
+/// committed charge its live stagings replace, booked per path in `paths`; `committed` is the blobs the tree
+/// itself landed, which `held` already counts; `rows` is what the row at a path costs its owner, as first
+/// staged over or as the last write left it.
 #[derive(Default)]
 struct InflightBytes {
     through: HashMap<String, u64>,
     credit: HashMap<String, u64>,
-    paths: HashMap<String, (String, u64, u32)>,
+    paths: HashMap<String, StagedPath>,
     committed: HashMap<String, (String, u64)>,
+    rows: HashMap<String, RowCharge>,
 }
 
-/// The held paths whose write actually landed: the row read back after the commit names the frame's blob.
-/// Read back because a commit that drops its write silently (size caps, governed-tree admission, a
-/// secrets-mount create) still returns Ok.
-fn landed_blobs(ctx: &ExecCtx, holds: &HashMap<String, (String, u64, String)>) -> HashSet<String> {
-    if holds.is_empty() || ctx.store.storage_cap().is_none() {
-        return HashSet::new();
+/// A path the tree's frames stage: the owner and charge its credit is booked at, once however many frames
+/// compose over it, and each staging frame's length, innermost last (`None`: landed).
+struct StagedPath {
+    owner: String,
+    base: u64,
+    frames: Vec<Option<u64>>,
+}
+
+/// A row's owner and what its binary value costs that owner; the default once the value is gone.
+type RowCharge = (String, u64);
+
+fn row_cost(attrs: &crate::store::Attrs) -> RowCharge {
+    (attrs.str_of("$owner").unwrap_or_default().to_string(), crate::store::row_charge(attrs))
+}
+
+impl InflightBytes {
+    fn row_of(&self, path: &str, owner: &str) -> Option<u64> {
+        self.rows.get(path).map(|(o, charge)| if o == owner { *charge } else { 0 })
     }
-    holds
-        .iter()
-        .filter(|(path, (_, _, sha))| ctx.store.get_attrs(path).is_ok_and(|a| a.str_of("$blob") == Some(sha.as_str())))
-        .map(|(path, _)| path.clone())
-        .collect()
+
+    /// Book the path's credit at what `row` costs the booked owner.
+    fn recredit(&mut self, path: &str, row: Option<&RowCharge>) {
+        let Some(h) = self.paths.get_mut(path) else { return };
+        let base = row.filter(|(owner, _)| *owner == h.owner).map_or(0, |r| r.1);
+        let credit = self.credit.entry(h.owner.clone()).or_insert(0);
+        *credit = credit.saturating_sub(h.base).saturating_add(base);
+        h.base = base;
+    }
+
+    /// A store write left `row` at `path`; `writer` is whether this tree made it.
+    fn mark(&mut self, path: &str, row: &RowCharge, writer: bool) {
+        // A blob the tree had committed there stays pinned but is no longer the path's (ADR-0152 D3).
+        if let Some((o, old)) = self.committed.remove(path) {
+            *self.through.entry(o).or_insert(0) += old;
+        }
+        // The writing tree replaced the row itself, so it credits nothing; a tree above now replaces the new row.
+        self.recredit(path, (!writer).then_some(row));
+        self.rows.insert(path.to_string(), row.clone());
+    }
+
+    /// The innermost staging frame's blob is the one now stored at `path`.
+    fn land(&mut self, path: &str, owner: &str, len: u64) {
+        if let Some(t) = self.through.get_mut(owner) {
+            *t = t.saturating_sub(len);
+        }
+        if let Some(staged) = self.paths.get_mut(path).and_then(|h| h.frames.last_mut()) {
+            *staged = None;
+        }
+        self.committed.insert(path.to_string(), (owner.to_string(), len));
+    }
+
+    /// The innermost staging frame leaves `path`; the last one takes the credit with it.
+    fn unstage(&mut self, path: &str) {
+        let Some(h) = self.paths.get_mut(path) else { return };
+        h.frames.pop();
+        if h.frames.is_empty() {
+            self.recredit(path, None);
+            self.paths.remove(path);
+        }
+    }
+
+    /// Each path with a staged blob not yet stored, with its longest one.
+    fn unstored(&self) -> impl Iterator<Item = (&String, &StagedPath, u64)> {
+        self.paths.iter().filter_map(|(p, h)| Some((p, h, h.frames.iter().flatten().copied().max()?)))
+    }
+
+    /// What this tree's unstored blobs add for `owner`: each less what it replaces, which is the checked write at
+    /// `target`, else what a tree below stages there, else the row.
+    fn adds(&self, owner: &str, target: &str, len: u64, below: &HashMap<String, u64>) -> i128 {
+        self.unstored()
+            .filter(|(_, h, _)| h.owner == owner)
+            .map(|(p, _, staged)| {
+                let replaced = if p == target {
+                    len
+                } else {
+                    below.get(p).copied().or_else(|| self.row_of(p, owner)).unwrap_or(0)
+                };
+                i128::from(staged) - i128::from(replaced)
+            })
+            .sum()
+    }
+}
+
+/// Kept only under an object cap. `above` has one entry for each frame waiting on a composed call or on a write
+/// that can fire a hook: the owner it writes as and [`ObjData::left_set`]. `now` is whether the last store write
+/// at a path left an object there, which decides over what a frame loaded.
+#[derive(Default)]
+struct PendingCreations {
+    above: Vec<(String, BTreeMap<String, bool>)>,
+    now: HashMap<String, bool>,
+}
+
+type CountLedger = Arc<Mutex<PendingCreations>>;
+
+thread_local! {
+    /// The running tree under a cap: a hook runs on this thread, so no write core has to carry its ledgers there.
+    static CURRENT_LEDGER: std::cell::RefCell<Option<Arc<CallStack>>> = const { std::cell::RefCell::new(None) };
+}
+
+struct LedgerScope(Option<Arc<CallStack>>);
+
+impl LedgerScope {
+    fn enter(tree: &Arc<CallStack>) -> Self {
+        LedgerScope(CURRENT_LEDGER.with(|c| c.replace(Some(tree.clone()))))
+    }
+}
+
+impl Drop for LedgerScope {
+    fn drop(&mut self) {
+        CURRENT_LEDGER.with(|c| *c.borrow_mut() = self.0.take());
+    }
+}
+
+/// Record a store write at `path`. Called before the write's hook runs, so what the hook does there is later
+/// and wins. Nothing is recorded outside a tree under a cap.
+fn mark_object(path: &str, exists: bool) {
+    CURRENT_LEDGER.with(|c| {
+        if let Some(tree) = c.borrow().as_ref() {
+            tree.pending.lock_safe().now.insert(path.to_string(), exists);
+        }
+    });
+}
+
+/// Record what a store write left of the binary value at `path`, in the running tree and in each tree that fired it
+/// (ADR-0152 D3). Call it beside every write or removal of `$blob`, before the write's hook. `row` is what the row
+/// costs now; `landed` is the writing frame's hold when its blob is the one stored.
+///
+/// | write of `$blob` | `row` | `landed` |
+/// |---|---|---|
+/// | conditional `set-bytes-at` (`object_put_blob_pending`) | the new charge | none |
+/// | `delete`, `delete-at` (`object_delete_as_tracked`) | gone | none |
+/// | conditional `remove-bytes-at` (`object_remove_blob`) | gone | none |
+/// | bound commit (`persist_object_data_checked`) | the new charge, or 0 for a removal | the frame's blob |
+/// | atomic commit (`persist_atomic`), all before its first hook | as above; gone for a delete | the frame's blob |
+///
+/// Nothing is recorded outside a tree, or without a storage cap.
+fn mark_blob(ctx: &ExecCtx, path: &str, row: RowCharge, landed: Option<&(String, u64, String)>) {
+    if ctx.store.storage_cap().is_none() {
+        return;
+    }
+    CURRENT_LEDGER.with(|c| {
+        let running = c.borrow();
+        let mut tree = running.as_deref();
+        let mut writer = true;
+        while let Some(stack) = tree {
+            let mut l = stack.inflight.lock_safe();
+            l.mark(path, &row, writer);
+            if let Some((owner, len, _)) = landed.filter(|_| writer) {
+                l.land(path, owner, *len);
+            }
+            writer = false;
+            tree = stack.fired_by.as_deref();
+        }
+    });
+}
+
+/// Takes a frame's entry off [`PendingCreations::above`] when its call ends, however it ends.
+struct HeldPending(CountLedger);
+
+impl Drop for HeldPending {
+    fn drop(&mut self) {
+        self.0.lock_safe().above.pop();
+    }
 }
 
 impl CallStack {
@@ -7785,6 +9217,8 @@ impl CallStack {
             pin: crate::store::BlobPin::new_tree(),
             pinned: std::sync::atomic::AtomicBool::new(false),
             inflight: Mutex::new(InflightBytes::default()),
+            pending: CountLedger::default(),
+            fired_by: None,
             account: None,
             forfeited: std::sync::atomic::AtomicU64::new(0),
             report_forfeits: false,
@@ -7804,6 +9238,15 @@ impl CallStack {
         self
     }
 
+    /// A hook tree shares the object-count ledger of the tree that fired it and counts that tree's staged bytes.
+    fn sharing(mut self, fired_by: Option<Arc<CallStack>>) -> Self {
+        if let Some(fired_by) = fired_by {
+            self.pending = fired_by.pending.clone();
+            self.fired_by = Some(fired_by);
+        }
+        self
+    }
+
     fn billed_to(mut self, account: Option<CostAccount>) -> Self {
         self.account = account;
         self
@@ -7814,15 +9257,69 @@ impl CallStack {
         self.account.clone().unwrap_or_else(|| CostAccount::principal(invoker.label()))
     }
 
-    /// `through(o) - credit(o)`, and whether the tree already accounts `path`'s committed blob (staged
-    /// with its charge credited, or committed by the tree itself), so the check's base is 0.
-    fn inflight_of(&self, owner: &str, path: &str) -> data::Inflight {
+    /// How many objects other than `path` the invocation creates for `principal` and has not stored: those of the
+    /// frame holding `d` and of the frames above it. The owner's count has not seen them, so the call-time count
+    /// check adds them. The answer never depends on what is stored at `path`. Without a cap nothing is counted.
+    fn pending_creations(&self, ctx: &ExecCtx, principal: &Principal, d: Option<&ObjData>, path: &str) -> u64 {
+        if ctx.store.object_cap().is_none() {
+            return 0;
+        }
+        let own = d.map(ObjData::left_set).unwrap_or_default();
+        let l = self.pending.lock_safe();
+        let above = l.above.iter().filter(|(owner, _)| owner == principal.label()).flat_map(|(_, held)| held);
+        let pending: HashSet<&str> = own
+            .iter()
+            .chain(above)
+            .filter(|(p, existed)| p.as_str() != path && !l.now.get(p.as_str()).copied().unwrap_or(**existed))
+            .map(|(p, _)| p.as_str())
+            .collect();
+        pending.len() as u64
+    }
+
+    /// Whether the last store write at `path` was a delete, so a write there creates the object again.
+    fn recreates(&self, path: &str) -> bool {
+        self.pending.lock_safe().now.get(path) == Some(&false)
+    }
+
+    /// Count the frame's pending creations in what it calls or fires until the guard is dropped.
+    fn hold_pending(&self, ctx: &ExecCtx, principal: &Principal, d: Option<&ObjData>) -> Option<HeldPending> {
+        ctx.store.object_cap()?;
+        let paths = d.map(ObjData::left_set).filter(|p| !p.is_empty())?;
+        self.pending.lock_safe().above.push((principal.label().to_string(), paths));
+        Some(HeldPending(self.pending.clone()))
+    }
+
+    /// The tree's [`data::Inflight`] for a write of `len` bytes at `path` for `owner`.
+    fn inflight_of(&self, owner: &str, path: &str, len: u64) -> data::Inflight {
+        let above = self.above(owner, path, len);
         let l = self.inflight.lock_safe();
         let n = |m: &HashMap<String, u64>| i128::from(m.get(owner).copied().unwrap_or(0));
         data::Inflight {
             net: n(&l.through) - n(&l.credit),
             staged: l.paths.contains_key(path) || l.committed.contains_key(path),
+            row: l.row_of(path, owner),
+            above,
         }
+    }
+
+    /// The bytes the trees that fired this one have staged for `owner` and not stored, less what they replace and
+    /// never below zero (ADR-0152 D3). One ledger is locked at a time.
+    fn above(&self, owner: &str, path: &str, len: u64) -> i128 {
+        if self.fired_by.is_none() {
+            return 0;
+        }
+        // What the trees below the one being counted stage; the nearest of them wins.
+        let mut below = HashMap::new();
+        below.extend(self.inflight.lock_safe().unstored().map(|(p, _, staged)| (p.clone(), staged)));
+        let mut terms = Vec::new();
+        let mut tree = self.fired_by.as_deref();
+        while let Some(stack) = tree {
+            let l = stack.inflight.lock_safe();
+            terms.push(l.adds(owner, path, len, &below));
+            below.extend(l.unstored().map(|(p, _, staged)| (p.clone(), staged)));
+            tree = stack.fired_by.as_deref();
+        }
+        terms.iter().rev().fold(0i128, |above, term| (above + term).max(0))
     }
 
     /// Record a write-through of `len` bytes at `path` for the row's owner (none: a legacy ownerless row, uncounted).
@@ -7839,69 +9336,37 @@ impl CallStack {
         let new_to_frame = holds.insert(path.to_string(), (owner.clone(), len, sha.to_string())).is_none();
         let mut l = self.inflight.lock_safe();
         *l.through.entry(owner.clone()).or_insert(0) += len;
+        l.rows.entry(path.to_string()).or_insert_with(|| (owner.clone(), crate::store::row_charge(stored)));
         match l.paths.get_mut(path) {
-            Some(h) => h.2 += u32::from(new_to_frame),
+            Some(h) => {
+                if !new_to_frame {
+                    h.frames.pop();
+                }
+                h.frames.push(Some(len));
+            }
             None => {
                 // A blob this tree committed is in `held` and pinned: nothing of it is replaced.
-                let base = if l.committed.contains_key(path) { 0 } else { crate::store::row_charge(stored) };
+                let base = if l.committed.contains_key(path) { 0 } else { l.row_of(path, &owner).unwrap_or(0) };
                 *l.credit.entry(owner.clone()).or_insert(0) += base;
-                l.paths.insert(path.to_string(), (owner, base, 1));
+                l.paths.insert(path.to_string(), StagedPath { owner, base, frames: vec![Some(len)] });
             }
         }
     }
 
-    /// A conditional `set-bytes-at` replaced `path`'s blob. If the tree had committed that blob it stays
-    /// pinned but is no longer the path's committed one, so it goes back into `through`; the write's own
-    /// blob is not recorded (it is freed when replaced). The commit also took the pre-tree blob out of
-    /// `held`, so a frame still staging the path loses its credit for it (released once: the frame's
-    /// later landing and release find a zero base).
-    fn superseded_by_conditional(&self, path: &str) {
-        let mut l = self.inflight.lock_safe();
-        if let Some((o, old)) = l.committed.remove(path) {
-            *l.through.entry(o).or_insert(0) += old;
-        }
-        if let Some(h) = l.paths.get_mut(path) {
-            let (booked, base) = (h.0.clone(), std::mem::take(&mut h.1));
-            if let Some(c) = l.credit.get_mut(&booked) {
-                *c = c.saturating_sub(base);
-            }
+    /// A frame drops its own hold on `path` before it ends: the blob it staged there will not land. Its bytes stay in
+    /// `through` until the tree ends (ADR-0152 D3), as for a frame that does not land.
+    fn release_hold(&self, holds: &mut HashMap<String, (String, u64, String)>, path: &str) {
+        if holds.remove(path).is_some() {
+            self.inflight.lock_safe().unstage(path);
         }
     }
 
-    /// A frame ends and releases its holds. A path whose write landed leaves `through` (it is now the
-    /// path's committed blob) and puts back the blob it replaced if the tree had committed it; a write
-    /// that did not land stays in `through`.
-    fn end_frame(&self, holds: &HashMap<String, (String, u64, String)>, landed: &HashSet<String>) {
-        if holds.is_empty() {
-            return;
-        }
+    /// A frame ends and releases its holds, after its commit was attempted or skipped. What the commit stored was
+    /// marked there; the rest stays in `through`.
+    fn end_frame(&self, holds: &HashMap<String, (String, u64, String)>) {
         let mut l = self.inflight.lock_safe();
-        for (path, (owner, len, _)) in holds {
-            if landed.contains(path) {
-                if let Some(t) = l.through.get_mut(owner) {
-                    *t = t.saturating_sub(*len);
-                }
-                if let Some((o, old)) = l.committed.insert(path.clone(), (owner.clone(), *len)) {
-                    *l.through.entry(o).or_insert(0) += old;
-                }
-                // The pre-tree blob the landing replaced is gone from `held`: its credit ends.
-                // The credit is released from the owner it was booked to (a reown can change the row's).
-                if let Some(h) = l.paths.get_mut(path) {
-                    let (booked, base) = (h.0.clone(), std::mem::take(&mut h.1));
-                    if let Some(c) = l.credit.get_mut(&booked) {
-                        *c = c.saturating_sub(base);
-                    }
-                }
-            }
-            let Some(h) = l.paths.get_mut(path) else { continue };
-            h.2 = h.2.saturating_sub(1);
-            if h.2 == 0 {
-                let (booked, base) = (h.0.clone(), h.1);
-                l.paths.remove(path);
-                if let Some(c) = l.credit.get_mut(&booked) {
-                    *c = c.saturating_sub(base);
-                }
-            }
+        for path in holds.keys() {
+            l.unstage(path);
         }
     }
 
@@ -8278,10 +9743,12 @@ mod llm_call_site_tests {
             effective: CapSet { compose: false, data: false, event: false, llm: effective_llm },
             own: CapSet { compose: false, data: false, event: false, llm: effective_llm },
             fan_out: 0,
+            failed_children: Default::default(),
             data: None,
             request: None,
             script_heap: None,
             http: None,
+            property_refusal: None,
         }
     }
 
@@ -8548,6 +10015,7 @@ mod script_blob_read_tests {
             effective: CapSet { compose: false, data: object_grant, event: false, llm: false },
             own: CapSet { compose: false, data: object_grant, event: false, llm: false },
             fan_out: 0,
+            failed_children: Default::default(),
             data: bound.map(|p| ObjData {
                 object_path: p.to_string(),
                 def_path: p.to_string(),
@@ -8560,12 +10028,16 @@ mod script_blob_read_tests {
                 pending_create: false,
                 ancestry_checked: None,
                 inherited: BTreeMap::new(),
+                inherited_bytes: 0,
                 stored_instance: BTreeMap::new(),
                 inherit_checked: HashSet::new(),
+                deleted: false,
+                closed_paths: std::collections::BTreeSet::new(),
             }),
             request: None,
             script_heap,
             http: None,
+            property_refusal: None,
         }
     }
 
@@ -8889,6 +10361,8 @@ mod set_at_if_non_reader_tests;
 
 #[cfg(test)]
 mod native_attested_codes_tests;
+#[cfg(test)]
+mod object_delete_gate_tests;
 
 #[cfg(test)]
 mod native_wall_tests;
@@ -8901,6 +10375,9 @@ mod write_scope_tests;
 
 #[cfg(test)]
 mod write_scope_site_tests;
+
+#[cfg(test)]
+mod below_slot_site_tests;
 
 #[cfg(test)]
 mod component_charge_tests;
@@ -8925,6 +10402,9 @@ mod http_response_tests;
 
 #[cfg(test)]
 pub(crate) mod http_commit_tests;
+
+#[cfg(test)]
+mod read_your_writes_tests;
 
 #[cfg(test)]
 mod http_probe;
@@ -8956,6 +10436,12 @@ mod js_heap_cap_tests;
 
 #[cfg(test)]
 mod js_stack_overflow_tests;
+
+#[cfg(test)]
+mod runner_limit_tests;
+
+#[cfg(test)]
+mod late_guest_script_tests;
 
 #[cfg(test)]
 mod pre_cache_tests;
@@ -9066,13 +10552,92 @@ mod frame_boundary_tests {
         assert_eq!(t.attested_detail("timeout", "second words"), None);
     }
 
+    /// The record is outside a verb's memory limit, so covered frames refused again and again must not grow it.
+    #[test]
+    fn covered_frames_never_grow_the_record_past_its_cap() {
+        let tree: DelegationRefusal = Arc::new(Mutex::new(TreeRefusals::new(true)));
+        for i in 0..4 * MAX_DETAILS_PER_CODE {
+            let covered = CoveredRecord::mark(&tree);
+            tree.lock_safe().record("ancestor-claim", &format!("inside {i}"));
+            let refused = InvokeError::Guest { code: "ancestor-claim".into(), message: format!("answered {i}") };
+            covered.finish(&Err(refused));
+        }
+        let t = tree.lock_safe();
+        let want: Vec<String> = (0..MAX_DETAILS_PER_CODE).map(|i| format!("answered {i}")).collect();
+        assert_eq!(t.minted["ancestor-claim"], want);
+        assert_eq!(t.mark(), MAX_DETAILS_PER_CODE);
+    }
+
+    /// A native verb that passes on its child's errors brings codes the child made up: none is kept, however many
+    /// come, and a refusal of the host's own is still found after them.
+    #[test]
+    fn made_up_codes_never_grow_the_record() {
+        for checked in [false, true] {
+            let mut t = TreeRefusals::new(checked);
+            t.record("quota", "before");
+            for i in 0..1000 {
+                t.record(&format!("made-up-{i}"), "d");
+            }
+            // The runner codes `raised_by_verb` asks about are reserved, so they are kept too.
+            for code in ["ancestor-claim", "cpu-budget", "memory-limit", "internal"] {
+                t.record(code, "after");
+                assert_eq!(t.attested_detail(code, "").as_deref(), Some("after"), "{code}");
+                assert!(t.holds(code, "after"), "{code}");
+            }
+            let mut kept: Vec<&str> = t.minted.keys().map(String::as_str).collect();
+            kept.sort_unstable();
+            assert_eq!(
+                kept,
+                ["ancestor-claim", "cpu-budget", "internal", "memory-limit", "quota"],
+                "checked={checked}"
+            );
+            assert_eq!(t.mark(), if checked { 5 } else { 0 });
+            assert_eq!(t.attested_detail("quota", "").as_deref(), Some("before"));
+        }
+    }
+
+    /// A detail that quotes a guest's text is cut once, so the guest and the record hold the same words and a
+    /// propagated refusal still finds its own entry. The three-byte character puts the limit inside a character.
+    #[test]
+    fn a_long_detail_is_cut_alike_for_the_guest_and_the_record() {
+        let tree = Arc::new(Mutex::new(TreeRefusals::default()));
+        let scope = TreeScope::enter(&tree);
+        let first = ie("not-declared", "first".into());
+        let long = ie("not-declared", "\u{20ac}".repeat(MAX_DETAIL_BYTES));
+        let exact = ie("forbidden", "x".repeat(MAX_DETAIL_BYTES));
+        drop(scope);
+        assert_eq!(first.message, "first");
+        assert_eq!(exact.message.len(), MAX_DETAIL_BYTES);
+        assert_eq!(long.message.len(), MAX_DETAIL_BYTES - 1);
+        let mut t = tree.lock_safe();
+        assert_eq!(t.minted["not-declared"], ["first", long.message.as_str()]);
+        assert_eq!(t.attested_detail("not-declared", &long.message).as_deref(), Some(long.message.as_str()));
+
+        // The records that do not pass through `ie` (a runner's code, a native's error) are held to it too.
+        let raw = "r".repeat(3 * MAX_DETAIL_BYTES);
+        t.record("internal", "first");
+        t.record("internal", &raw);
+        assert_eq!(t.minted["internal"][1].len(), MAX_DETAIL_BYTES);
+        assert_eq!(t.attested_detail("internal", &raw).as_deref(), Some(&raw[..MAX_DETAIL_BYTES]));
+    }
+
     /// `a_script_frames_invalid_verb_response_is_attested_and_a_forgery_is_not`: A script frame's runner-minted `invalid-verb-response` is attested like `cpu-budget`; unrecorded,
     /// it is a forgery answered `invalid-input`. The compiled-frame half is the `source_sha256` guard at
     /// the call site, pinned by the Wasm leg of `scripts/verb-contract-test.sh`.
     #[test]
     fn attested_host_codes_tree_scopes_and_runner_refusals() {
         // Unminted host codes (including `internal`) become invalid-input naming the forged code.
-        for c in ["unauthorized", "quota", "cpu-budget", "timeout", "property-final", "egress-denied", "internal"] {
+        for c in [
+            "unauthorized",
+            "quota",
+            "cpu-budget",
+            "timeout",
+            "property-final",
+            "egress-denied",
+            "internal",
+            "trap",
+            "script-error",
+        ] {
             match gate(c, &[]) {
                 InvokeError::Guest { code, message } => {
                     assert_eq!(code, "invalid-input", "unminted {c}");
@@ -9089,7 +10654,7 @@ mod frame_boundary_tests {
             }
         }
         // Raisable and unreserved codes are the verb's own.
-        for c in ["invalid-input", "forbidden", "not-found", "conflict", "probe-failed", "script-error"] {
+        for c in ["invalid-input", "forbidden", "not-found", "conflict", "probe-failed"] {
             match gate(c, &[]) {
                 InvokeError::Guest { code, message } => assert_eq!((code.as_str(), message.as_str()), (c, "m")),
                 other => panic!("{other:?}"),
@@ -9116,16 +10681,26 @@ mod frame_boundary_tests {
         assert!(b.lock_safe().attested_detail("timeout", "").is_none());
 
         // Script runner-minted codes are attested when recorded, forged otherwise.
-        for code in ["cpu-budget", "invalid-verb-response"] {
-            let guest = || Err(InvokeError::Guest { code: code.to_string(), message: "m".into() });
+        let plain = |code: &str| InvokeError::Guest { code: code.to_string(), message: "m".into() };
+        let limit = |limit| InvokeError::ScriptLimit { limit, detail: "m".into() };
+        for (code, minted) in [
+            ("cpu-budget", limit(ScriptLimit::Cpu)),
+            ("memory-limit", limit(ScriptLimit::Memory)),
+            ("invalid-verb-response", plain("invalid-verb-response")),
+        ] {
+            let guest = || Err(plain(code));
             let refusal = Arc::new(Mutex::new(TreeRefusals::default()));
-            record_runner_refusal(&guest(), &refusal);
+            record_runner_refusal(&Err(minted), &refusal);
             let out = gate_guest_codes(guest(), &refusal);
             assert_eq!(code_of(&out.expect_err("err")), code, "{code}: runner-minted keeps code");
             let bare = Arc::new(Mutex::new(TreeRefusals::default()));
             let out = gate_guest_codes(guest(), &bare);
             assert_eq!(code_of(&out.expect_err("err")), "invalid-input", "{code}: unrecorded is forgery");
         }
+        // The host does not reserve `script-error`, so there is nothing to attest.
+        let refusal = Arc::new(Mutex::new(TreeRefusals::default()));
+        record_runner_refusal(&Err(InvokeError::Guest { code: "script-error".into(), message: "m".into() }), &refusal);
+        assert!(refusal.lock_safe().minted.is_empty(), "script-error is not recorded");
 
         // Forged suffixes never match reserved delegation codes.
         // Through the boundary a forged suffix is invalid-input, so the exact-match gate is moot.

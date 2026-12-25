@@ -15,6 +15,7 @@ Ruling (Christopher Byrd, 2026-11-18): this D1 amendment is approved as written.
 Amended by [ADR-0173](0173-pairwise-caller-identity.md): D3 step 2's list of entries a data directory without a store may hold gains `identity.key`; a checkpoint carries `store/identity.key-id` and `store/identity.mode` but not the key, and a restore leaves the live key in place.
 Amended 2026-11-17 (#1512): the store's artifacts are under `<data-dir>/store/`, so a snapshot, the restore staging directory and `pre-restore-<ts>/` mirror the data directory (D3), and `verify_store_root` takes the store root.
 Amended by [ADR-0161](0161-http-shaped-verbs-in-the-reference-host.md): the filesystem replay guard's file is a store artifact that checkpoints and restores carry.
+Amended by [ADR-0218](0218-object-index-append-only-log.md) (2026-12-22): `objects.log` replaces `objects.json` in D2's copy order and D3's artifact list. A live checkpoint copies it under the shared index lock, the verifier reads it with the log's own reader, and a snapshot of the `restact-fsstore/2` format is refused too.
 
 Proposed 2026-10-21, from the command-line design of 2026-10-20. Accepted 2026-10-27.
 The lock (restact#508), the commands (restact#522) and D5's admin-operation lock (restact#551) are

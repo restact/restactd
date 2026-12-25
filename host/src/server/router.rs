@@ -14,6 +14,7 @@ pub(crate) fn build_probe_router(state: Arc<AppState>, handler_timeout: std::tim
         .with_state(state)
         // ADR-0187: a probe takes no write scope, so the field is refused `400` here as on any other route.
         .layer(axum::middleware::from_fn(crate::write_scope::gate_layer))
+        .layer(axum::middleware::from_fn(bodyless_length_middleware))
         .layer(tower_http::timeout::TimeoutLayer::with_status_code(StatusCode::GATEWAY_TIMEOUT, handler_timeout))
         // ADR-0165 D11: outermost, as in `serve()`.
         .layer(axum::middleware::from_fn(crate::unread_body::layer))
@@ -99,9 +100,9 @@ async fn nul_path_guard(req: axum::extract::Request, next: axum::middleware::Nex
     next.run(req).await
 }
 
-/// While the executor cannot say what the store holds (its registry may be empty over stored declarations, ADR-0016),
-/// every route that reads or writes object data or deployments answers `503`, whatever door it comes through. The
-/// probes, discovery and the operator reset (the way out) stay open.
+/// While the executor cannot say what the store holds (a reset's clear and wipe, ADR-0047, or with a registry that may
+/// be empty over stored declarations, ADR-0016), every route that reads or writes object data or deployments answers
+/// `503`, whatever door it comes through. The probes, discovery and the operator reset (the way out) stay open.
 async fn restore_guard(
     State(state): State<Arc<AppState>>,
     req: axum::extract::Request,
@@ -354,6 +355,8 @@ pub(crate) fn build_router_assembled(
         // so the explicit MAX_MODULE_BYTES check is the effective gate and
         // legitimate multi-MiB modules upload + oversized ones get a clean 413.
         .layer(axum::extract::DefaultBodyLimit::max(MAX_REQUEST_BODY_BYTES))
+        // Router-wide, so no handler has to know which statuses take no length.
+        .layer(axum::middleware::from_fn(bodyless_length_middleware))
         // ADR-0187: outermost, so every response to a scoped request that reached a reading route echoes the scope.
         .layer(axum::middleware::from_fn(crate::write_scope::echo_layer))
         .with_state(state)

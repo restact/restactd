@@ -16,7 +16,7 @@ import yaml
 NIGHTLY_CRON = '23 6 * * 1'
 # The publish job's parsed YAML, frozen: the nightly work must not change it by a byte. A deliberate
 # change to publish updates this digest in the same change.
-PUBLISH_FROZEN_SHA256 = '26684f24aa319a27ccfa0274333d88eda19122cf2f23f027d4834a662726d71d'
+PUBLISH_FROZEN_SHA256 = '45954b39c22e52572e1954a14e869d4f6a18d7a519dc40e6441be37619b5209a'
 # Every job runs on this pinned hosted label; ROUTED is a visibility-routed runs-on expression, which the mutants put back.
 HOSTED_LABEL = 'ubuntu-26.04'
 REFUSAL_STEP = {'name': 'refuse a non-hosted runner unless the repository is private', 'if': "${{ runner.environment != 'github-hosted' }}", 'run': 'exit 1'}
@@ -129,8 +129,8 @@ def check_release(t, d):
         out.append('R01-TRIGGERS inputs.version must be required: false (a nightly ignores it)')
     jobs = d['jobs']
     want = {'preflight', 'verify', 'runners', 'build-linux-x86_64', 'build-hosted', 'image', 'publish', 'publish-nightly'}
-    if set(jobs) not in (want, want | {'docs'}):   # `docs` (restact#901) is required of the real file by R50, not of the fixtures
-        out.append(f'R03-JOBS jobs must be exactly {sorted(want)} (plus docs), got {sorted(jobs)}')
+    if set(jobs) - {'docs', 'sbom'} != want:   # `docs` and `sbom` are required of the real file by R50 and R51, not of the fixtures
+        out.append(f'R03-JOBS jobs must be exactly {sorted(want)} (plus docs and sbom), got {sorted(jobs)}')
         if not (want - {'publish-nightly'}) <= set(jobs):
             return out
     for n in jobs:
@@ -572,6 +572,73 @@ def check_release_docs(t, d):
 
 
 
+V_EXPR = '${{ needs.preflight.outputs.version }}'
+# SBOM -> the files it describes, as publish attests them.
+SBOM_SUBJECTS = {
+    **{p: f'assets/{p}-v{V_EXPR}-*.tar.gz' for p in ('restactd', 'restactd-full', 'restact', 'restact-conformance')},
+    'js-runner': 'runners/js_runner.wasm', 'py-runner': 'runners/py_runner.wasm',
+    'wasm-runner': 'runners/wasm-runner/wasm_compiler.wasm runners/wasm-runner/wasm_runner.wasm',
+}
+SBOM_IMAGES = ('slim', 'full')
+IMAGE_SBOM_ARGS = '--image "a-$flavour.tar" --crates "dist/tarballs/$product-v$VERSION.cdx.json" --out "image-sbom/image-$flavour.cdx.json"'
+
+
+def check_release_sbom(t, d):
+    """R51 (restactd#792): the sbom job writes the SBOMs, verify waits for them and publish attests each one. Run on the
+    REAL release.yml only; every rule is proven to bite by SBOM_MUTANTS."""
+    out = []
+    jobs = d['jobs']
+    if 'sbom' not in jobs:
+        return ['R51-SBOM-JOB the release must have an `sbom` job']
+    j = jobs['sbom']
+    ss = steps(j)
+    if j.get('needs') not in ('preflight', ['preflight']):
+        out.append(f'R51-SBOM-JOB sbom: must need preflight alone, got {j.get("needs")}')
+    if j.get('runs-on') != HOSTED_LABEL:
+        out.append(f'R51-SBOM-JOB sbom: runs-on must be the literal {HOSTED_LABEL}')
+    if norm(j.get('if', '')) != NOT_NIGHTLY_SHAPE:
+        out.append(f'R51-SBOM-IF sbom: if must be exactly [{NOT_NIGHTLY_SHAPE}] like docs, because checksums.sh --x86-only expects no SBOM')
+    tool = [s for s in ss if str(s.get('uses', '')).startswith('taiki-e/install-action@')]
+    if len(tool) != 1 or not re.fullmatch(r'cargo-cyclonedx@\d+\.\d+\.\d+', str((tool[0].get('with') or {}).get('tool', ''))):
+        out.append('R51-SBOM-TOOL sbom: install-action must install cargo-cyclonedx at an exact version')
+    i_gen = _find(j, lambda x: 'scripts/release/sbom.sh --version "v$VERSION" --out ' in x.get('run', ''))
+    i_up = _find(j, lambda x: (x.get('with') or {}).get('name') == 'build-sbom')
+    if i_gen is None or (ss[i_gen].get('env') or {}).get('VERSION') != V_EXPR:
+        out.append('R51-SBOM-GEN sbom: must run scripts/release/sbom.sh --version "v$VERSION" --out DIR with the preflight version')
+    elif i_up is None or i_up < i_gen:
+        out.append('R51-SBOM-UPLOAD sbom: must upload build-sbom after the script (verify downloads pattern build-*)')
+    v = jobs['verify'].get('needs')
+    if 'sbom' not in ([v] if isinstance(v, str) else list(v or [])):
+        out.append(f'R51-SBOM-VERIFY verify: needs must include sbom, got {v}')
+    img = jobs['image']
+    if 'sbom' not in (img.get('needs') or []):
+        out.append(f'R51-SBOM-IMAGE-JOB image: needs must include sbom, got {img.get("needs")}')
+    i_img = _find(img, lambda x: IMAGE_SBOM_ARGS in x.get('run', '') and 'slim:restactd full:restactd-full' in x['run'])
+    i_iup = _find(img, lambda x: (x.get('with') or {}).get('name') == 'image-sbom')
+    i_build = _find(img, lambda x: 'stage-images.sh' in x.get('run', ''))
+    if None in (i_img, i_iup, i_build) or not i_build < i_img < i_iup:
+        out.append('R51-SBOM-IMAGE-JOB image: must write both image SBOMs from the built archives with sbom.sh --image, then upload image-sbom')
+    files, images = {}, {}
+    for s in steps(jobs['publish']):
+        w = s.get('with') or {}
+        m = re.fullmatch(r'assets/(.+)-v' + re.escape(V_EXPR) + r'\.cdx\.json|image-sbom/image-(.+)\.cdx\.json', str(w.get('sbom-path', '')))
+        if not m:
+            continue
+        name = m.group(1) or m.group(2)
+        if not str(s.get('uses', '')).startswith('actions/attest@'):
+            out.append(f'R51-SBOM-ATTEST publish: {name} must be attested by actions/attest, got {s.get("uses")}')
+        elif 'subject-path' in w and 'if' not in s:
+            files[name] = ' '.join(str(w['subject-path']).split())
+        elif 'subject-digest' in w and s.get('if') == "${{ env.PUBLISH_APPROVED == 'true' }}" and w.get('push-to-registry') is True:
+            images[name] = (w.get('subject-name'), w['subject-digest'])
+    if files != SBOM_SUBJECTS:
+        out.append(f'R51-SBOM-ATTEST publish: the file SBOM attestations must be exactly {SBOM_SUBJECTS}, unconditional, got {files}')
+    want = {o: ('ghcr.io/restact/restactd', '${{ needs.image.outputs.%s }}' % o) for o in SBOM_IMAGES}
+    if images != want:
+        out.append(f'R51-SBOM-IMAGE publish: the image SBOM attestations must be exactly {want}, pushed and guarded by PUBLISH_APPROVED, got {images}')
+    return out
+
+
 def _exec_run(run, files, env, cwd_setup=None):
     """Run a step's `run:` block the way Actions does (`bash -e`) in a scratch directory holding `files`
     ({path: bytes|str}); returns the exit code. The block is the REAL one (or a mutant of it)."""
@@ -761,9 +828,12 @@ def check_scripts_and_make():
     rs_ = makefile_recipe('release-static')
     if 'package-check' not in rs_:
         out.append('S05-STATIC release-static must exclude scripts/release/package-check*.sh (they need the warm CARGO_HOME of the heavy lint-test job)')
-    sg = re.search(r'(?m)^STATIC_GATES\s*:=(.*)$', open(os.path.join(ROOT, 'Makefile')).read())
+    mk = open(os.path.join(ROOT, 'Makefile')).read().replace('\\\n', ' ')
+    gates = set(' '.join(re.findall(r'(?m)^STATIC_GATES\s*[:+]?=(.*)$', mk)).split())
+    if 'release-static' not in gates:
+        out.append('S05-STATIC release-static is not in the STATIC_GATES list read from the Makefile')
     for g in ('package-test', 'release-runners-test', 'crate-metadata-test'):
-        if sg and re.search(r'(?<![\w-])' + g + r'(?![\w-])', sg.group(1)):
+        if g in gates:
             out.append(f'S05-STATIC {g} is in STATIC_GATES but release-static already runs its test script (it would run twice)')
     ci = open(os.path.join(ROOT, '.github/workflows/ci.yml')).read()
     for g in ('package-test', 'release-runners-test', 'crate-metadata-test'):
@@ -1198,6 +1268,33 @@ def _verify_drop_sha(d):
             return
     return False
 
+
+_is_sbom_gen = lambda x: 'sbom.sh' in x.get('run', '')
+
+
+def _sbom_att(d, product):
+    return next(x for x in steps(d['jobs']['publish']) if str((x.get('with') or {}).get('sbom-path', '')).startswith((f'assets/{product}-v$', f'image-sbom/{product}.')))
+
+
+def _set(o, k, v):
+    o[k] = v
+
+
+SBOM_MUTANTS = [
+    ('no sbom job', lambda d: (d['jobs'].pop('sbom'), None)[1], 'R51-SBOM-JOB'),
+    ('the sbom job without its skip', lambda d: _set(d['jobs']['sbom'], 'if', 'true'), 'R51-SBOM-IF'),
+    ('cargo-cyclonedx at the newest version', lambda d: _set(next(x for x in steps(d['jobs']['sbom']) if 'install-action' in x.get('uses', ''))['with'], 'tool', 'cargo-cyclonedx'), 'R51-SBOM-TOOL'),
+    ('the SBOMs at another version', lambda d: _step_sub(d['jobs']['sbom'], _is_sbom_gen, 'v$VERSION', 'v0.0.0'), 'R51-SBOM-GEN'),
+    ('the artifact renamed so verify would miss it', lambda d: _set(next(x for x in steps(d['jobs']['sbom']) if 'upload-artifact' in x.get('uses', ''))['with'], 'name', 'sbom'), 'R51-SBOM-UPLOAD'),
+    ('verify not waiting for sbom', lambda d: d['jobs']['verify']['needs'].remove('sbom'), 'R51-SBOM-VERIFY'),
+    ('a runner SBOM not attested', lambda d: d['jobs']['publish']['steps'].remove(_sbom_att(d, 'py-runner')), 'R51-SBOM-ATTEST'),
+    ('the full SBOM attested for the slim archives', lambda d: _set(_sbom_att(d, 'restactd-full')['with'], 'subject-path', f'assets/restactd-v{V_EXPR}-*.tar.gz'), 'R51-SBOM-ATTEST'),
+    ('a file SBOM attestation given an if:', lambda d: _set(_sbom_att(d, 'restactd'), 'if', 'false'), 'R51-SBOM-ATTEST'),
+    ('image not waiting for sbom', lambda d: d['jobs']['image']['needs'].remove('sbom'), 'R51-SBOM-IMAGE-JOB'),
+    ('no image SBOM written', lambda d: _drop_step(d['jobs']['image'], _is_sbom_gen), 'R51-SBOM-IMAGE-JOB'),
+    ('the image SBOMs swapped', lambda d: _set(_sbom_att(d, 'image-slim')['with'], 'subject-digest', '${{ needs.image.outputs.full }}'), 'R51-SBOM-IMAGE'),
+    ('an image SBOM not pushed', lambda d: _set(_sbom_att(d, 'image-slim')['with'], 'push-to-registry', False), 'R51-SBOM-IMAGE'),
+]
 
 DOCS_MUTANTS = [
     ('docs setup-node with package-manager-cache true', lambda d: _docs_setup_node(d)['with'].__setitem__('package-manager-cache', True), 'R50-DOCS-NOCACHE'),
@@ -2351,6 +2448,15 @@ def main():
         clean = not [x for x in r50 if x.split()[0] == rule]
         row(bool(hit) and clean, f'docs: [{name}] is rejected as {rule}',
             ('the unmutated real file already violates ' + rule + '. ' if not clean else '') + 'reported: ' + (' | '.join(mv) or 'nothing'))
+    r51 = check_release_sbom(rt, rd)
+    row(not r51, 'the real release.yml satisfies every SBOM rule (R51, restactd#792)', '\n'.join(r51))
+    for name, mut, rule in SBOM_MUTANTS:
+        md = copy.deepcopy(rd)
+        if not apply_if_present(md, mut):
+            row(False, f'sbom mutant [{name}] applies', 'the mutation target is absent from the real file (the sbom job is not there yet)')
+            continue
+        mv = check_release_sbom(yaml.safe_dump(md), md)
+        row(rule in {x.split()[0] for x in mv} - {x.split()[0] for x in r51}, f'sbom: [{name}] is rejected as {rule}', 'reported: ' + (' | '.join(mv) or 'nothing'))
     nw = check_notices_wiring(rd)
     row(not nw, 'the real release.yml wires the third-party notices (verify flag, runners verify, build-leg graph check)', '\n'.join(nw))
     for name, mut, rule in NOTICES_MUTANTS:

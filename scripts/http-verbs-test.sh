@@ -18,7 +18,11 @@
 #   (3) Idempotency-Key claim fate for HTTP verbs (HS256 auth, clock-probe-sdk + http-probe):
 #       disconnect mid-run -> 409 then replay, error releases claim, keyed 201 replays status/header/body,
 #       other caller own run, keyed 4xx released, SIGKILLed worker keeps 409 (isolation), wall-limit stop
-#       near worker deadline releases key (isolation). Supports optional RESTACT_DATABASE_URL.
+#       near worker deadline releases key (isolation). Supports optional RESTACT_DATABASE_URL;
+#   (4) Object deletes from a JS and a Python HTTP verb under atomic-invocation (delete-at and remove-bytes-at commit
+#       with the frame; a status of 400 or more keeps the object).
+#   (5) Declared query parameters (restactd#2206): request.query/queryAll reads, the core refusal of an undeclared
+#       name on every verb call, '*', deploy refusals, ordering against execute/kind/quota/keys/async, handlers off.
 set -u
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
@@ -60,7 +64,7 @@ pg_sql() {
   if command -v psql >/dev/null 2>&1; then
     psql "$PG_ADMIN_URL" -tAc "$1" 2>&1
   else
-    docker run --rm --network host postgres:16@sha256:1beaa3084eee2676f20a9cd9928f0bf2c5bf674f8e49f81017912183d377c61c psql "$PG_ADMIN_URL" -tAc "$1" 2>&1
+    docker run --rm --network host postgres:16@sha256:8c56a5f8982cf54400049fdfa1887ac6c3894f9a3c2e1c96646a69a7b9751084 psql "$PG_ADMIN_URL" -tAc "$1" 2>&1
   fi
 }
 pg_fresh_db() {
@@ -284,6 +288,13 @@ handle_cells() { # handle_cells <label> <tier: js|py>
   hdep "[$p/$t] deploy the undefined-status handle" "h$t-undef:act" "$mt" "$lang" "$undef_src"
   r="$(curl -gs -w '\n%{http_code}' -X POST -d x "$B/act/h$t-undef:act")"
   expect "[$p/$t] a returned undefined/None status leaves the setter's 202" 202 '' '' "$r"
+  if [ "$t" = js ]; then
+    # Only the JavaScript runner mints a limit code of its own.
+    local oom_src='function handle(i){ try { response.setStatus(401); } catch (e) {} function r(n){ return r(n+1) + 1; } return r(0); }'
+    hdep "[$p/$t] deploy the handle that overflows its stack after a refused setter" "h$t-oom:act" "$mt" "$lang" "$oom_src"
+    r="$(curl -gs -w '\n%{http_code}' -X POST -d x "$B/act/h$t-oom:act")"
+    expect "[$p/$t] the runner's memory-limit outlives a refused setter" 507 'memory-limit' 'invalid-verb-response' "$r"
+  fi
 }
 
 open_matrix() { # open_matrix <label> <iso>
@@ -483,6 +494,427 @@ edge_matrix() { # edge_matrix <label> <iso> [KEY=VAL...]
   stop_host
 }
 
+# ---- (4) Object deletes from an HTTP verb's frame ---------------------------------------------------
+# Under atomic-invocation a delete-at and a remove-bytes-at commit with the frame, so a status of 400 or more keeps the object.
+delete_cells() { # delete_cells <label> <tier: js|py>
+  local p="$1" t="$2" mt src r
+  if [ "$t" = js ]; then
+    mt=text/javascript
+    src='function handle(i){ const [m, p, s] = String(i).split(" "); if (m === "del") obj.deleteAt(p); else obj.removeBytesAt(p); return {status: Number(s), body: "handled"}; }'
+  else
+    mt=text/x-python
+    src=$'def handle(i):\n    m, p, s = i.split(" ")\n    if m == "del":\n        obj.delete_at(p)\n    else:\n        obj.remove_bytes_at(p)\n    return {"status": int(s), "body": "handled"}\n'
+  fi
+  say "[$p] $t handle: delete-at and remove-bytes-at commit with the frame"
+  hdep "[$p/$t] deploy the deleting handle" "dl$t:act" "$mt" "$mt" "$src"
+  code "[$p/$t] seed dl/$t-a" 201 -X PUT -H "$JA" -d '{"a":"1"}' "$B/act/dl/$t-a"
+  code "[$p/$t] seed dl/$t-b" 201 -X PUT -H "$JA" -d '{"a":"1"}' "$B/act/dl/$t-b"
+  r="$(curl -gs -w '\n%{http_code}' -X POST --data-binary "del dl/$t-b 409" "$B/act/dl$t:act")"
+  expect "[$p/$t] a 409 handle keeps its status" 409 handled '' "$r"
+  code "[$p/$t] the 409 discarded the delete: the object stands" 200 "$B/act/dl/$t-b"
+  r="$(curl -gs -w '\n%{http_code}' -X POST --data-binary "del dl/$t-a 200" "$B/act/dl$t:act")"
+  expect "[$p/$t] a 200 handle answers 200" 200 handled '' "$r"
+  code "[$p/$t] the 200 committed the delete" 404 "$B/act/dl/$t-a"
+  code "[$p/$t] seed the binary dl/$t-c" 201 -X PUT -H 'Content-Type: application/octet-stream' --data-binary 'raw-bytes' "$B/act/dl/$t-c"
+  r="$(curl -gs -w '\n%{http_code}' -X POST --data-binary "rmb dl/$t-c 409" "$B/act/dl$t:act")"
+  expect "[$p/$t] a 409 remove-bytes handle keeps its status" 409 handled '' "$r"
+  [ "$(curl -gs "$B/act/dl/$t-c")" = raw-bytes ] && ok "[$p/$t] the 409 discarded the byte removal" || bad "[$p/$t] the bytes did not survive a 409"
+  r="$(curl -gs -w '\n%{http_code}' -X POST --data-binary "rmb dl/$t-c 200" "$B/act/dl$t:act")"
+  expect "[$p/$t] a 200 remove-bytes handle answers 200" 200 handled '' "$r"
+  r="$(curl -gs -w '\n%{http_code} %{content_type}' "$B/act/dl/$t-c")"
+  case "$r" in
+    *raw-bytes*) bad "[$p/$t] the 200 did not remove the bytes";;
+    *$'\n'"200 application/json"*) ok "[$p/$t] the 200 committed the byte removal: the object serves JSON again";;
+    *) bad "[$p/$t] after the 200 wanted 200 application/json, got '$r'";;
+  esac
+}
+delete_matrix() { # delete_matrix <label> <iso>
+  local p="$1" iso="$2"
+  start_host RESTACT_CONSISTENCY=atomic-invocation ${iso:+RESTACT_ISOLATION=process} || return 1
+  [ "$have_js" = 1 ] && delete_cells "$p" js
+  [ "$have_py" = 1 ] && delete_cells "$p" py
+  stop_host
+}
+
+# ---- (5) Declared query parameters (restactd#2206) ----------------------------------------------
+# The core rule: a verb call carries only declared names (plus input on a function); an HTTP verb declares them in
+# request_query and reads them with request.query / queryAll.
+qdep() { # qdep <verb> <kind> <extra deploy query> <js source>: an HTTP script verb, public
+  deploy_src "$1" "$2" "$3" "$4"
+}
+qndep() { # qndep <verb> <kind> <extra>: a non-HTTP JS verb (no http=true), public
+  curl -gs -w '\n%{http_code}' -X POST -H 'X-Remote-User: alice' -H 'Content-Type: text/javascript' --data-binary 'function invoke(i){ return "ran"; }' \
+    "$B/act/modules?verb=$1&kind=$2&lang=text/javascript&exec=public&wall_ms=30000$3"
+}
+has() { case "$3" in *"$2"*) ok "$1";; *) bad "$1: wanted *$2* in '$3'";; esac; }
+lacks() { case "$3" in *"$2"*) bad "$1: must not carry '$2': '$3'";; *) ok "$1";; esac; }
+
+query_matrix() { # query_matrix <label> [KEY=VAL...]
+  local p="$1"; shift
+  say "[$p] declared query parameters: reads, refusals, deploy"
+  fresh_data
+  start_host_idhdr "$@" || return 1
+  local r
+  local rd='function handle(i){ return {body: "t=" + request.query("tag") + ";all=" + JSON.stringify(request.queryAll("tag"))}; }'
+  r="$(qdep q:read action '&request_query=tag,n' "$rd")"; expect "[$p] deploy a verb declaring tag and n" 201 '' '' "$r"
+  r="$(call POST '/act/q:read?tag=a&tag=b' -d '{}')"; expect "[$p] a repeated declared parameter: query is the first, queryAll every value in order" 200 't=a;all=["a","b"]' '' "$r"
+  r="$(call POST '/act/q:read' -d '{}')"; expect "[$p] a declared parameter the request lacks is null and []" 200 't=null;all=[]' '' "$r"
+  r="$(call POST '/act/q:read?tag=a+b%20c' -d '{}')"; expect "[$p] + and %20 decode to spaces" 200 't=a b c' '' "$r"
+  r="$(call POST '/act/q:read?tag' -d '{}')"; expect "[$p] a bare declared name is the empty string" 200 't=;all=[""]' '' "$r"
+  r="$(call POST '/act/q:read?tag=a&&n=1&' -d '{}')"; expect "[$p] empty segments are skipped" 200 't=a' '' "$r"
+
+  r="$(call POST '/act/q:read?zz=1' -d '{}')"
+  expect "[$p] an undeclared parameter is 400" 400 "query parameter 'zz' is not declared in this verb's request_query" 't=' "$r"
+  has "[$p] ... naming the parameter as the problem's source" '"parameter":"zz"' "$r"
+  r="$(call POST '/act/q:read?tag=a&zz=1' -d '{}')"; expect "[$p] a declared name beside an undeclared one is still 400" 400 "'zz'" 't=a' "$r"
+  r="$(call POST '/act/q:read?tag=a&Tag=b' -d '{}')"; expect "[$p] names are case-sensitive: Tag is undeclared" 400 "'Tag'" '' "$r"
+  r="$(call POST '/act/q:read?_x=1' -d '{}')"; expect "[$p] a _ name is 400" 400 "reserved for the protocol" 't=' "$r"
+  r="$(call POST '/act/q:read?%5Fx=1' -d '{}')"; expect "[$p] an escaped _ name is the same refusal" 400 "reserved for the protocol" '' "$r"
+  r="$(call POST '/act/q:read?access_token=sekrit-value' -d '{}')"; expect "[$p] access_token is 400 and is never echoed" 400 'Authorization header' 'sekrit-value' "$r"
+  r="$(call POST '/act/q:read?input=x' -d '{}')"; expect "[$p] input on an action is 400" 400 "'input' is refused on an action" '' "$r"
+  r="$(call POST '/act/q:read?tag=%FF' -d '{}')"; expect "[$p] a declared value that is not UTF-8 is 400" 400 'not UTF-8' 't=' "$r"
+  r="$(call POST '/act/q:read?%FF=1' -d '{}')"; expect "[$p] a name that is not UTF-8 is undeclared" 400 'not declared' '' "$r"
+
+  # The verb must not run when the call is refused: a counter the verb bumps.
+  r="$(qdep qb:bump action '&request_query=tag' 'function handle(i){ var n = Number(obj.get("n") || "0") + 1; obj.set("n", String(n)); return {body: "n=" + n}; }')"
+  expect "[$p] deploy the counter" 201 '' '' "$r"
+  r="$(call POST '/act/qb:bump?tag=a' -d '{}')"; expect "[$p] control: a declared call runs the counter" 200 'n=1' '' "$r"
+  r="$(call POST '/act/qb:bump?zz=1' -d '{}')"; expect "[$p] an undeclared call is refused" 400 '' 'n=' "$r"
+  r="$(call POST '/act/qb:bump' -d '{}')"; expect "[$p] the refused call did not run: the next call is n=2" 200 'n=2' '' "$r"
+
+  # A function reads input from the query, never POST; the kind answer comes before the parameter one.
+  r="$(qdep q:fn function '&request_query=tag' 'function handle(i){ return {body: "f=" + request.query("tag") + ";i=" + i}; } function invoke(i){ return "x"; }')"
+  expect "[$p] deploy the function" 201 '' '' "$r"
+  r="$(call GET '/act/q:fn?tag=x&input=hi')"; expect "[$p] a function takes input beside a declared name" 200 'f=x' '' "$r"
+  r="$(call GET '/act/q:fn?input=hi&zz=1')"; expect "[$p] ... and an undeclared name is 400 on a function" 400 "'zz'" '' "$r"
+  r="$(call POST '/act/q:fn?zz=1' -d '{}')"; expect "[$p] a POST to a function is 405, not 400" 405 '' '' "$r"
+
+  # '*' accepts and drops; the verb still cannot read what it dropped.
+  r="$(qdep q:any action '&request_query=tag,*' 'function handle(i){ return {body: "t=" + request.query("tag")}; }')"; expect "[$p] deploy a verb declaring tag and *" 201 '' '' "$r"
+  r="$(call POST '/act/q:any?tag=a&zz=1&yy=%FF' -d '{}')"; expect "[$p] * drops undeclared names, whatever their bytes" 200 't=a' '' "$r"
+  r="$(call POST '/act/q:any?_x=1' -d '{}')"; expect "[$p] * does not admit a _ name" 400 'reserved for the protocol' '' "$r"
+  r="$(call POST '/act/q:any?input=1' -d '{}')"; expect "[$p] * does not admit input on an action" 400 "'input'" '' "$r"
+  r="$(call POST '/act/q:any?tag=%FF' -d '{}')"; expect "[$p] * does not excuse a declared non-UTF-8 value" 400 'not UTF-8' '' "$r"
+  r="$(qdep q:peek action '&request_query=*' 'function handle(i){ return {body: "saw=" + request.query("zz")}; }')"; expect "[$p] deploy a * verb that reads a dropped name" 201 '' '' "$r"
+  r="$(call POST '/act/q:peek?zz=1' -d '{}')"; expect "[$p] reading a name the verb did not declare is an error naming request_query" 422 'request_query' 'saw=' "$r"
+
+  # Frames other than the root see none.
+  r="$(qdep q:child function '&request_query=tag' 'function handle(i){ return {body: String(request.query("tag"))}; } function invoke(i){ return String(request.query("tag")); }')"; expect "[$p] deploy the child" 201 '' '' "$r"
+  r="$(qdep q:parent action '&request_query=tag&calls=q:child' 'function handle(i){ return {body: "p=" + request.query("tag") + ";c=" + compose("q:child", "")}; }')"; expect "[$p] deploy the parent" 201 '' '' "$r"
+  r="$(call POST '/act/q:parent?tag=x' -d '{}')"; expect "[$p] the root frame reads the value" 200 'p=x' '' "$r"
+  case "$r" in *';c=x'*) bad "[$p] the composed child saw the request's parameter: $r";; *';c=null'*) ok "[$p] the composed child reads none";; *) bad "[$p] unexpected parent answer: $r";; esac
+
+  # A bare path dispatched to an HTTP accessor reads its declared parameter.
+  r="$(qdep 'qacc/%7Bid%7D:update' action '&request_query=tag' 'function handle(i){ return {body: "acc=" + request.query("tag")}; }')"; expect "[$p] deploy the HTTP accessor" 201 '' '' "$r"
+  r="$(call PUT '/act/qacc/1?tag=v' -d '{"k":"v"}')"; expect "[$p] the accessor reads its declared parameter" 200 'acc=v' '' "$r"
+
+  # Accessor cells (ADR-0216): the accessor's own declaration decides what a bare path takes.
+  local g='function handle(i){ return {body: "g=" + request.query("tag") + ";all=" + JSON.stringify(request.queryAll("tag"))}; }'
+  r="$(qdep 'qg/%7Bid%7D:get' function '&request_query=tag' "$g function invoke(i){ return 'x'; }")"; expect "[$p] deploy an HTTP :get accessor" 201 '' '' "$r"
+  r="$(call GET '/act/qg/1?tag=a&tag=b')"; expect "[$p] :get reads every declared value" 200 'all=["a","b"]' '' "$r"
+  r="$(call GET '/act/qg/1?tag=a&zz=1')"; expect "[$p] :get refuses an undeclared name" 400 "'zz'" 'g=a' "$r"
+  r="$(call GET '/act/qg/1?tag=%FF')"; expect "[$p] :get refuses a declared value that is not UTF-8" 400 "'tag'" 'g=' "$r"
+  r="$(qdep 'ql2/%7Bid%7D:list' function '&request_query=pageSize,pageToken' 'function handle(i){ return {body: "s=" + request.query("pageSize") + ";t=" + request.query("pageToken")}; } function invoke(i){ return "x"; }')"; expect "[$p] deploy an HTTP :list accessor" 201 '' '' "$r"
+  r="$(call GET '/act/ql2/1?pageSize=5&pageToken=t')"; expect "[$p] :list reads the listing names it declares" 200 's=5;t=t' '' "$r"
+  r="$(qdep 'qs/%7Bid%7D:get' function '&request_query=*' 'function handle(i){ return {body: "saw=" + request.query("zz")}; } function invoke(i){ return "x"; }')"; expect "[$p] deploy a * :get accessor" 201 '' '' "$r"
+  r="$(call GET '/act/qs/1?zz=1&raw=1')"; expect "[$p] * drops names, and reading one is an error inside the verb" 422 'request_query' 'saw=' "$r"
+  r="$(call GET '/act/qs/1?_x=1')"; expect "[$p] * does not admit a _ name on a bare path" 400 'reserved for the protocol' '' "$r"
+  r="$(call GET '/act/qs/1?meta=policy')"; expect "[$p] meta is the facet, not the accessor" 404 '' 'saw=' "$r"
+  r="$(qdep 'qu2/%7Bid%7D:update' action '&request_query=*' 'function handle(i){ return {body: "wrote"}; }')"; expect "[$p] deploy a * :update accessor" 201 '' '' "$r"
+  r="$(call PUT '/act/qu2/1?zz=1' -d '{"k":"v"}')"; expect "[$p] * drops an unknown name on a write" 200 'wrote' '' "$r"
+  r="$(call PUT '/act/qu2/1?input=x' -d '{"k":"v"}')"; expect "[$p] * does not admit input on a write" 400 "'input'" 'wrote' "$r"
+
+  # Deployment.
+  r="$(qndep q:plain action '&request_query=tag')"; expect "[$p] request_query without http=true is 400" 400 'request_query' '' "$r"
+  r="$(qdep q:d1 action '&request_query=input' "$HANDLE")"; expect "[$p] declaring input is 400" 400 'cannot be declared' '' "$r"
+  r="$(qdep q:d2 action '&request_query=_x' "$HANDLE")"; expect "[$p] declaring a _ name is 400" 400 'cannot be declared' '' "$r"
+  r="$(qdep q:d3 action '&request_query=access_token' "$HANDLE")"; expect "[$p] declaring access_token is 400" 400 'cannot be declared' '' "$r"
+  r="$(qdep q:d4 action '&request_query=a,,b' "$HANDLE")"; expect "[$p] an empty entry is 400" 400 'unreserved characters' '' "$r"
+  r="$(qdep q:d5 action '&request_query=a%20b' "$HANDLE")"; expect "[$p] a name with a space is 400" 400 'unreserved characters' '' "$r"
+  r="$(qdep q:d6 action '&request_query=p1,p2,p3,p4,p5,p6,p7,p8,p9,p10,p11,p12,p13,p14,p15,p16,p17' "$HANDLE")"; expect "[$p] 17 names is 400" 400 'more than 16' '' "$r"
+  r="$(qdep q:d7 action '&request_query=p1,p2,p3,p4,p5,p6,p7,p8,p9,p10,p11,p12,p13,p14,p15,p16,*' "$HANDLE")"; expect "[$p] 16 names and the star deploy" 201 '' '' "$r"
+  r="$(qdep q:d8 action '&request_query=%20tag%20,tag,*,*' "$HANDLE")"; expect "[$p] trimmed duplicates deploy" 201 '' '' "$r"
+  r="$(qdep q:d9 action '&request_query=' "$HANDLE")"; expect "[$p] an empty value declares none" 201 '' '' "$r"
+  r="$(qdep 'qacc2/%7Bid%7D:update' action '&request_query=meta' "$HANDLE")"; expect "[$p] an accessor verb cannot declare a pre-dispatch name" 400 'accessor verb' '' "$r"
+  r="$(qdep 'qacc2/%7Bid%7D:update' action '&request_query=prefix' "$HANDLE")"; expect "[$p] ... but can declare a listing name" 201 '' '' "$r"
+  r="$(qdep q:h1 function '&produces=text/html&request_query=tag' 'function handle(i){ return {body: "x"}; } function invoke(i){ return "x"; }')"
+  expect "[$p] a text/html function without * deploys" 201 "request_query holds no '*'" '' "$r"
+  r="$(qdep q:h2 function '&produces=text/html&request_query=tag,*' 'function handle(i){ return {body: "x"}; } function invoke(i){ return "x"; }')"
+  expect "[$p] ... and with * it carries no advisory" 201 '' "request_query holds no" "$r"
+
+  # Discovery.
+  r="$(call GET /.well-known/restact | tr -d ' \n')"
+  has "[$p] discovery advertises verb-http-query" '"verb-http-query"' "$r"
+  has "[$p] q:read lists its names" '"requestQuery":["tag","n"]' "$r"
+  has "[$p] q:any lists the star last" '"requestQuery":["tag","*"]' "$r"
+  stop_host
+}
+
+query_order_matrix() { # query_order_matrix <label> <iso>: HS256, two principals
+  local p="$1" iso="$2" r a b A Bo i seen
+  say "[$p] declared query parameters: ordering against execute, kind, keys, async and quota"
+  fresh_data
+  start_host_edge ${iso:+RESTACT_ISOLATION=process} || return 1
+  A="$(mint alice)"; Bo="$(mint bob)"
+  odep() { curl -gs -w '\n%{http_code}' -X POST -H "Authorization: Bearer $A" -H 'Content-Type: text/javascript' --data-binary 'function invoke(i){ return "ran"; }' "$B/act/modules?verb=$1&kind=$2&lang=text/javascript&wall_ms=30000$3"; }
+  oc() { curl -gs -w '\n%{http_code}' -X "$2" -H "Authorization: Bearer $1" "${@:4}" "$B$3"; }
+  ohdep() { curl -gs -w '\n%{http_code}' -X POST -H "Authorization: Bearer $A" -H 'Content-Type: text/javascript' --data-binary "$4" "$B/act/modules?verb=$1&kind=$2&lang=text/javascript&http=true&wall_ms=30000$3"; }
+  r="$(odep pv:fn function '')"; expect "[$p] deploy alice's private function" 201 '' '' "$r"
+  r="$(oc "$A" GET /act/pv:fn)"; expect "[$p] control: alice runs it" 200 'ran' '' "$r"
+  a="$(oc "$Bo" GET /act/pv:fn)"; b="$(oc "$Bo" GET '/act/pv:fn?zz=1')"
+  case "$(status_of "$a")" in 400) bad "[$p] control: bob must be refused, got 400";; 2??) bad "[$p] control: bob must not run alice's verb: $a";; *) ok "[$p] control: bob is refused ($(status_of "$a"))";; esac
+  [ "$a" = "$b" ] && ok "[$p] a caller who may not execute gets the identical answer with an undeclared parameter" || bad "[$p] execute-denied answers differ: '$a' vs '$b'"
+  b="$(oc "$Bo" GET '/act/pv:fn?input=x&zz=1')"
+  [ "$a" = "$b" ] && ok "[$p] ... also with input beside it" || bad "[$p] execute-denied answer changed with input and an undeclared name: '$a' vs '$b'"
+  a="$(oc "$A" POST /act/pv:fn -d x)"; b="$(oc "$A" POST '/act/pv:fn?zz=1' -d x)"
+  expect "[$p] control: a POST to a function is 405" 405 '' '' "$a"
+  [ "$a" = "$b" ] && ok "[$p] ... and the same with an undeclared parameter, not 400" || bad "[$p] the 405 changed with the parameter: '$a' vs '$b'"
+
+  r="$(odep kq:act action '&exec=public')"; expect "[$p] deploy a public non-HTTP action" 201 '' '' "$r"
+  a="$(oc "$A" POST /act/kq:act -H 'Idempotency-Key: k1' -d x)"; expect "[$p] a keyed call runs" 200 'ran' '' "$a"
+  b="$(oc "$A" POST '/act/kq:act?zz=1' -H 'Idempotency-Key: k1' -d x)"; expect "[$p] the key's replay with an added parameter is 400, not the stored answer" 400 "'zz'" 'ran' "$b"
+  b="$(oc "$A" POST /act/kq:act -H 'Idempotency-Key: k1' -d x)"; expect "[$p] control: the same key without the parameter is the replay" 200 'ran' '' "$b"
+  a="$(oc "$A" POST /act/kq:act -H 'Prefer: respond-async' -d x)"; expect "[$p] control: respond-async starts an operation" 202 '' '' "$a"
+  # Names only: the control operation may finish between the two reads, which changes its entry but not the list of names.
+  opnames() { oc "$A" GET /operations | grep -oE '"name": *"operations/[^"]+"' | sort; }
+  seen="$(opnames)"; [ -n "$seen" ] && ok "[$p] ... which the operation list names" || bad "[$p] the control operation is not in the list"
+  b="$(oc "$A" POST '/act/kq:act?zz=1' -H 'Prefer: respond-async' -d x)"; expect "[$p] respond-async with an undeclared parameter is a synchronous 400" 400 "'zz'" '' "$b"
+  r="$(opnames)"; [ "$r" = "$seen" ] && ok "[$p] ... and created no operation" || bad "[$p] the refused async start changed the operation list: '$seen' vs '$r'"
+
+  # The same answers for an HTTP verb: private HTTP function and action, a public HTTP action, a bare-path accessor.
+  r="$(ohdep ph:fn function '' 'function handle(i){ return {body: "hf"}; } function invoke(i){ return "hf"; }')"; expect "[$p] deploy alice's private HTTP function" 201 '' '' "$r"
+  r="$(ohdep ph:act action '' 'function handle(i){ return {body: "ha"}; }')"; expect "[$p] deploy alice's private HTTP action" 201 '' '' "$r"
+  r="$(oc "$A" GET /act/ph:fn)"; expect "[$p] control: alice runs the HTTP function" 200 'hf' '' "$r"
+  a="$(oc "$Bo" GET /act/ph:fn)"; b="$(oc "$Bo" GET '/act/ph:fn?zz=1')"
+  case "$(status_of "$a")" in 400|2??) bad "[$p] control: bob must be refused by the HTTP function, got $a";; *) ok "[$p] control: bob is refused by the HTTP function ($(status_of "$a"))";; esac
+  [ "$a" = "$b" ] && ok "[$p] an HTTP function: execute-denied answer is the same with an undeclared parameter" || bad "[$p] HTTP function execute-denied answers differ: '$a' vs '$b'"
+  a="$(oc "$Bo" POST /act/ph:act -d x)"; b="$(oc "$Bo" POST '/act/ph:act?zz=1' -d x)"
+  case "$(status_of "$a")" in 400|2??) bad "[$p] control: bob must be refused by the HTTP action, got $a";; *) ok "[$p] control: bob is refused by the HTTP action ($(status_of "$a"))";; esac
+  [ "$a" = "$b" ] && ok "[$p] an HTTP action: execute-denied answer is the same with an undeclared parameter" || bad "[$p] HTTP action execute-denied answers differ: '$a' vs '$b'"
+
+  r="$(ohdep kq:hact action '&exec=public' 'function handle(i){ return {body: "kh"}; }')"; expect "[$p] deploy a public HTTP action" 201 '' '' "$r"
+  a="$(oc "$A" POST /act/kq:hact -H 'Idempotency-Key: h1' -d x)"; expect "[$p] a keyed HTTP call runs" 200 'kh' '' "$a"
+  b="$(oc "$A" POST '/act/kq:hact?zz=1' -H 'Idempotency-Key: h1' -d x)"; expect "[$p] the HTTP key's replay with an added parameter is 400, not the stored answer" 400 "'zz'" 'kh' "$b"
+  b="$(oc "$A" POST /act/kq:hact -H 'Idempotency-Key: h1' -d x)"; expect "[$p] control: the same HTTP key without the parameter is the replay" 200 'kh' '' "$b"
+
+  # A bare path dispatched to an HTTP accessor refuses an undeclared name, keyed or not (ADR-0216).
+  r="$(ohdep 'qacc/%7Bid%7D:update' action '&exec=public' 'function handle(i){ return {body: "acc"}; }')"; expect "[$p] deploy an HTTP accessor that declares nothing" 201 '' '' "$r"
+  r="$(oc "$A" PUT /act/qacc/1 -H 'Content-Type: application/json' -d '{"k":"v"}')"; expect "[$p] control: an accessor write with no parameter runs" 200 'acc' '' "$r"
+  r="$(oc "$A" PUT '/act/qacc/1?zz=1' -H 'Content-Type: application/json' -d '{"k":"v"}')"; expect "[$p] an unkeyed accessor write with an undeclared name is 400" 400 "'zz'" '' "$r"
+  r="$(oc "$A" PUT '/act/qacc/1?zz=1' -H 'Content-Type: application/json' -H 'Idempotency-Key: a1' -d '{"k":"v"}')"; expect "[$p] ... and the keyed one" 400 "'zz'" '' "$r"
+  r="$(oc "$A" PUT '/act/qacc/1?input=x' -H 'Content-Type: application/json' -d '{"k":"v"}')"; expect "[$p] an unkeyed accessor write with ?input=x is 400" 400 "'input'" '' "$r"
+  r="$(oc "$A" PUT '/act/qacc/1?input=x' -H 'Content-Type: application/json' -H 'Idempotency-Key: a2' -d '{"k":"v"}')"; expect "[$p] ... and the keyed one" 400 "'input'" '' "$r"
+
+  # A refused call claims no key, and a replay is not served to one that adds a parameter.
+  r="$(odep 'kc/%7Bid%7D:create' action '&exec=public')"; expect "[$p] deploy a plain :create accessor" 201 '' '' "$r"
+  r="$(ohdep 'kh/%7Bid%7D:create' action '&exec=public' 'function handle(i){ return {body: "made"}; }')"; expect "[$p] deploy an HTTP :create accessor" 201 '' '' "$r"
+  local obj out
+  for obj in kc:ran kh:made; do
+    out="${obj#*:}"; obj="${obj%:*}"
+    r="$(oc "$A" POST "/act/$obj/1?zz=1" -H "Idempotency-Key: c-$obj-0" -d x)"; expect "[$p] a refused keyed :create on $obj is 400" 400 "'zz'" "$out" "$r"
+    r="$(oc "$A" POST "/act/$obj/1" -H "Idempotency-Key: c-$obj-0" -d y)"; expect "[$p] ... and claimed nothing: the key is free for another body" 200 "$out" '' "$r"
+    r="$(oc "$A" POST "/act/$obj/1" -H "Idempotency-Key: c-$obj-1" -d x)"; expect "[$p] a keyed :create on $obj runs" 200 "$out" '' "$r"
+    r="$(oc "$A" POST "/act/$obj/1?zz=1" -H "Idempotency-Key: c-$obj-1" -d x)"; expect "[$p] its replay with an added parameter is 400, not the stored answer" 400 "'zz'" "$out" "$r"
+    r="$(oc "$A" POST "/act/$obj/1" -H "Idempotency-Key: c-$obj-1" -d x)"; expect "[$p] control: the replay without it is the stored answer" 200 "$out" '' "$r"
+  done
+
+  # A caller who may not execute learns nothing from a parameter.
+  r="$(odep 'kp/%7Bid%7D:get' function '')"; expect "[$p] deploy alice's private :get accessor" 201 '' '' "$r"
+  a="$(oc "$Bo" GET /act/kp/1)"; b="$(oc "$Bo" GET '/act/kp/1?zz=1')"
+  case "$(status_of "$a")" in 2??|400) bad "[$p] control: bob must be refused: $a";; *) ok "[$p] control: bob is refused the accessor ($(status_of "$a"))";; esac
+  [ "$a" = "$b" ] && ok "[$p] the execute refusal is the same with an undeclared parameter" || bad "[$p] accessor execute-refused answers differ: '$a' vs '$b'"
+  stop_host
+
+  fresh_data
+  start_host_edge ${iso:+RESTACT_ISOLATION=process} RESTACT_QUOTA_CALLS=6 || return 1
+  r="$(odep qq:act action '&exec=public')"; expect "[$p] deploy under a calls quota of 6" 201 '' '' "$r"
+  r="$(ohdep qq:hact action '&exec=public' 'function handle(i){ return {body: "qh"}; }')"; expect "[$p] ... and an HTTP action" 201 '' '' "$r"
+  r="$(odep 'qq/%7Bid%7D:get' function '&exec=public')"; expect "[$p] ... and a :get accessor" 201 '' '' "$r"
+  seen=0
+  for i in $(seq 1 14); do
+    r="$(oc "$A" POST /act/qq:act -d x)"
+    [ "$(status_of "$r")" = 429 ] && { seen=1; break; }
+  done
+  [ "$seen" = 1 ] && ok "[$p] control: the quota is exhausted (429 after $i calls)" || bad "[$p] control: the quota never tripped"
+  r="$(oc "$A" POST '/act/qq:act?zz=1' -d x)"; expect "[$p] an exhausted per-tenant quota is 429, not 400" 429 '' '' "$r"
+  r="$(oc "$A" POST '/act/qq:hact?zz=1' -d x)"; expect "[$p] ... for an HTTP action too" 429 '' '' "$r"
+  r="$(oc "$A" GET /act/qq/1)"; expect "[$p] ... the same for an accessor on a bare path with no parameter" 429 '' '' "$r"
+  r="$(oc "$A" GET '/act/qq/1?zz=1')"; expect "[$p] ... and for an accessor on a bare path" 429 '' '' "$r"
+  stop_host
+}
+
+query_held() { # query_held <label> [KEY=VAL...]: a deployed HTTP verb the host no longer serves
+  local p="$1" r; shift
+  say "[$p] declared query parameters: a held verb"
+  fresh_data
+  start_host_idhdr "$@" || return 1
+  r="$(qdep hv:act action '&request_query=tag' 'function handle(i){ return {body: "ran"}; }')"; expect "[$p] deploy an HTTP action declaring tag" 201 '' '' "$r"
+  r="$(call POST '/act/hv:act?tag=a' -d '{}')"; expect "[$p] control: it runs while handlers are on" 200 'ran' '' "$r"
+  start_host_idhdr RESTACT_VERB_HTTP_HANDLERS=0 "$@" || return 1
+  r="$(call POST /act/hv:act -d '{}')"; expect "[$p] held: 501 without a parameter" 501 'verb-http' 'ran' "$r"
+  r="$(call POST '/act/hv:act?zz=1' -d '{}')"; expect "[$p] held: 501 with an added parameter, not 400" 501 'verb-http' 'ran' "$r"
+  r="$(call POST '/act/hv:act?tag=a' -d '{}')"; expect "[$p] held: 501 with a declared parameter" 501 'verb-http' 'ran' "$r"
+  stop_host
+}
+
+query_py_matrix() { # query_py_matrix <label> <iso>
+  local p="$1" iso="$2" r
+  say "[$p] declared query parameters: Python reads"
+  start_host ${iso:+RESTACT_ISOLATION=process} || return 1
+  pydep() { curl -gs -w '\n%{http_code}' -X POST -H "$PY" --data-binary "$3" "$B/act/modules?verb=$1&kind=action&lang=text/x-python&http=true&exec=public&$WALL$2"; }
+  r="$(pydep qp:read '&request_query=tag' $'def handle(i):\n    return {\'body\': \'a=%s;all=%s\' % (request.query(\'tag\'), request.query_all(\'tag\'))}\n')"; expect "[$p] deploy the Python reader" 201 '' '' "$r"
+  r="$(curl -gs -w '\n%{http_code}' -X POST -d x "$B/act/qp:read?tag=a&tag=b")"; expect "[$p] query and query_all" 200 "a=a;all=['a', 'b']" '' "$r"
+  r="$(curl -gs -w '\n%{http_code}' -X POST -d x "$B/act/qp:read")"; expect "[$p] absent is None and []" 200 'a=None;all=[]' '' "$r"
+  r="$(curl -gs -w '\n%{http_code}' -X POST -d x "$B/act/qp:read?zz=1")"; expect "[$p] an undeclared parameter is 400" 400 "'zz'" 'a=' "$r"
+  r="$(pydep qp:peek '&request_query=tag' $'def handle(i):\n    return {\'body\': \'saw=%s\' % request.query(\'zz\')}\n')"; expect "[$p] deploy the undeclared reader" 201 '' '' "$r"
+  r="$(curl -gs -w '\n%{http_code}' -X POST -d x "$B/act/qp:peek?tag=1")"; expect "[$p] an undeclared read is an error naming request_query" 422 'request_query' 'saw=' "$r"
+  stop_host
+}
+
+query_off() { # query_off <label> [KEY=VAL...]: handlers off
+  local p="$1" r; shift
+  say "[$p] declared query parameters: handlers off"
+  start_host RESTACT_VERB_HTTP_HANDLERS=0 "$@" || return 1
+  r="$(qndep off:fn function '')"; expect "[$p] deploy a plain function" 201 '' '' "$r"
+  r="$(call GET '/act/off:fn?input=x')"; expect "[$p] control: input is read" 200 'ran' '' "$r"
+  r="$(call GET '/act/off:fn?zz=1')"; expect "[$p] the core refusal holds with handlers off" 400 "'zz'" 'ran' "$r"
+  has "[$p] ... naming a verb that declares no query parameters" 'declares no query parameters' "$r"
+  r="$(call GET '/act/off:fn?_x=1')"; expect "[$p] a _ name too" 400 'reserved for the protocol' '' "$r"
+  r="$(qndep off:two function '&request_query=tag')"; expect "[$p] request_query is an unknown parameter naming its token" 400 'verb-http-query' '' "$r"
+  r="$(call GET /.well-known/restact | tr -d ' \n')"; lacks "[$p] discovery does not advertise verb-http-query" '"verb-http-query"' "$r"
+  stop_host
+}
+
+# ---- (6) Relative Location and the API root (verb-relative-location, request-api-root) -----------------
+loc_header() { # loc_header <route> [curl args]: the Location header the verb's response carries, empty when none
+  curl -gs -D - -o /dev/null -X POST -H 'Content-Type: application/json' "$@" -d '{}' "$B/act/$1" | tr -d '\r' | sed -n 's/^[Ll]ocation: //p'
+}
+
+relative_location_matrix() { # relative_location_matrix <label> [KEY=VAL...]
+  local p="$1"; shift
+  say "[$p] relative Location (form 3) and request.apiRoot()"
+  start_host "$@" || return 1
+  local r h disc
+  disc="$(curl -gs "$B/.well-known/restact")"
+  case "$disc" in *'"verb-relative-location"'*) ok "[$p] discovery advertises verb-relative-location";; *) bad "[$p] discovery lacks verb-relative-location";; esac
+  case "$disc" in *'"request-api-root"'*) ok "[$p] discovery advertises request-api-root";; *) bad "[$p] discovery lacks request-api-root";; esac
+
+  local v want n=0
+  for row in 'orders/17|/act/orders/17' './orders:view|/act/orders:view' '../../x|/x' 'evil.example/x|/act/evil.example/x'; do
+    v="${row%%|*}"; want="${row#*|}"; n=$((n+1))
+    r="$(deploy_src "rl$n:make" action '&request_query=q' "function handle(i){ return {status: 201, headers: {Location: '$v'}, body: 'ok'}; }")"
+    expect "[$p] deploy the verb sending Location $v" 201 '' '' "$r"
+    h="$(loc_header "rl$n:make")"
+    [ "$h" = "$want" ] && ok "[$p] Location $v is sent resolved as $want" || bad "[$p] Location $v: wanted '$want', got '$h'"
+  done
+  r="$(curl -gs -D - -o /dev/null -X POST -H "$JA" -d '{}' "$B/act/rl1:make?q=1" | tr -d '\r' | sed -n 's/^[Ll]ocation: //p')"
+  [ "$r" = "/act/orders/17" ] && ok "[$p] the request's query does not leak into a path-relative value" || bad "[$p] query case: got '$r'"
+  r="$(deploy_src rlfrag:make action '&request_query=q' "function handle(i){ return {status: 201, headers: {Location: '#f'}}; }")"
+  expect "[$p] deploy the fragment-only verb" 201 '' '' "$r"
+  r="$(curl -gs -D - -o /dev/null -X POST -H "$JA" -d '{}' "$B/act/rlfrag:make?q=1" | tr -d '\r' | sed -n 's/^[Ll]ocation: //p')"
+  [ "$r" = "/act/rlfrag:make?q=1#f" ] && ok "[$p] a bare fragment keeps the request's query" || bad "[$p] fragment case: got '$r'"
+
+  # A request target may hold what a URL path or query admits but the text rules of form 1 refuse (an encoded
+  # slash in an object path, brackets, a bar or braces in the query): both backends send the same value and
+  # raise no worker-integrity breach.
+  r="$(deploy_src a/b/c:place action '' "function handle(i){ return {status: 201, headers: {Location: 'x'}, body: 'ok'}; }")"
+  expect "[$p] deploy the encoded-path verb" 201 '' '' "$r"
+  r="$(deploy_src a/b/f:place action '&request_query=q' "function handle(i){ return {status: 201, headers: {Location: '#f'}, body: 'ok'}; }")"
+  expect "[$p] deploy the fragment verb at a deep path" 201 '' '' "$r"
+  r="$(deploy_src a/b/q:place action '&request_query=q' "function handle(i){ return {status: 201, headers: {Location: '?z=1'}, body: 'ok'}; }")"
+  expect "[$p] deploy the query-only verb" 201 '' '' "$r"
+  for row in '/act/a%2Fb/c:place => /act/a%2Fb/x' '/act/a/b/f:place?q=[1] => /act/a/b/f:place?q=[1]#f' \
+             '/act/a/b/f:place?q=x|y => /act/a/b/f:place?q=x|y#f' '/act/a/b/f:place?q={1} => /act/a/b/f:place?q={1}#f' \
+             '/act/a/b/q:place?q=[1] => /act/a/b/q:place?z=1'; do
+    v="${row%% => *}"; want="${row#* => }"
+    r="$(curl -gs -D - -o /dev/null -w 'CODE=%{http_code}' -X POST -H "$JA" -d '{}' "$B$v" | tr -d '\r')"
+    case "$r" in *CODE=201) ok "[$p] POST $v answers 201";; *) bad "[$p] POST $v: wanted 201, got '$r'";; esac
+    h="$(printf '%s' "$r" | sed -n 's/^[Ll]ocation: //p')"
+    [ "$h" = "$want" ] && ok "[$p] POST $v sends $want" || bad "[$p] POST $v: wanted '$want', got '$h'"
+  done
+  # An accessor root has no request of its own to resolve against, so the base is its route, percent-encoded.
+  r="$(deploy_src 'q%3Fx/items:create' action '' "function handle(i){ return {status: 201, headers: {Location: 'n1'}, body: 'ok'}; }")"
+  expect "[$p] deploy the :create accessor under an object path holding a '?'" 201 '' '' "$r"
+  r="$(curl -gs -D - -o /dev/null -w 'CODE=%{http_code}' -X POST -H "$JA" -d '{}' "$B/act/q%3Fx/items" | tr -d '\r')"
+  case "$r" in *CODE=201) ok "[$p] POST /act/q%3Fx/items answers 201";; *) bad "[$p] POST /act/q%3Fx/items: wanted 201, got '$r'";; esac
+  h="$(printf '%s' "$r" | sed -n 's/^[Ll]ocation: //p')"
+  [ "$h" = "/act/q%3Fx/n1" ] && ok "[$p] the :create accessor sends /act/q%3Fx/n1" || bad "[$p] the :create accessor: wanted '/act/q%3Fx/n1', got '$h'"
+  [ "$(grep -c 'worker-integrity' "$LOG")" = 0 ] && ok "[$p] no worker-integrity breach was logged" || bad "[$p] a worker-integrity breach was logged"
+
+  # The refusals: a 500 invalid-verb-response and no Location on the wire.
+  n=0
+  for v in 'orders:view' '..//evil.example/' '../..//evil.example/' '.\\\\evil.example/' '%2F%2Fevil.example/' 'a%5Cb' 'a b'; do
+    n=$((n+1))
+    r="$(deploy_src "rr$n:make" action '' "function handle(i){ return {status: 201, headers: {Location: '$v'}}; }")"
+    expect "[$p] deploy the verb sending the hazard '$v'" 201 '' '' "$r"
+    r="$(call POST "/act/rr$n:make" -d '{}')"
+    expect "[$p] the hazard '$v' is refused" 500 'invalid-verb-response' 'evil.example/' "$r"
+    h="$(loc_header "rr$n:make")"
+    [ -z "$h" ] && ok "[$p] the hazard '$v' sent no Location" || bad "[$p] the hazard '$v' was sent as '$h'"
+    [ "$v" = 'orders:view' ] && case "$r" in *'./'*) ok "[$p] the colon refusal names the ./ form";; *) bad "[$p] the colon refusal must name ./: $r";; esac
+  done
+  r="$(deploy_src rl303:make action '&redirects=none' "function handle(i){ return {status: 303, headers: {Location: 'x'}}; }")"
+  expect "[$p] deploy a 303 with relative Location and no grant" 201 '' '' "$r"
+  r="$(call POST /act/rl303:make -d '{}')"
+  expect "[$p] a relative Location does not stand in for the redirect grant" 500 'invalid-verb-response' '' "$r"
+  r="$(deploy_src rl303s:make action '&redirects=same-origin' "function handle(i){ return {status: 303, headers: {Location: 'x'}}; }")"
+  expect "[$p] deploy the same-origin 303" 201 '' '' "$r"
+  h="$(loc_header rl303s:make)"
+  [ "$h" = "/act/x" ] && ok "[$p] a same-origin 303 sends the resolved value" || bad "[$p] 303: wanted /act/x, got '$h'"
+
+  # request.apiRoot(): /act in the root frame and in a composed child.
+  r="$(deploy_src ar:kid function '' 'function invoke(i){ return request.apiRoot(); }')"
+  expect "[$p] deploy the api-root child" 201 '' '' "$r"
+  r="$(deploy_src ar:root action '&calls=ar:kid' "function handle(i){ return {body: 'p=' + request.apiRoot() + ';c=' + compose('ar:kid', '')}; }")"
+  expect "[$p] deploy the api-root root" 201 '' '' "$r"
+  r="$(call POST /act/ar:root -d '{}')"
+  expect "[$p] the root frame reads /act" 200 'p=/act;c=' '' "$r"
+  case "$(body_of "$r")" in 'p=/act;c='*'/act'*) ok "[$p] the composed frame reads /act";; *) bad "[$p] the composed frame must read /act: $r";; esac
+  # deploy_src always sends http=true, and a repeated parameter keeps the first, so this deploy states its own query.
+  r="$(curl -gs -w '\n%{http_code}' -X POST -H 'X-Remote-User: alice' -H 'Content-Type: text/javascript' --data-binary 'function invoke(i){ request.apiRoot(); return "RAN_OK"; }' \
+    "$B/act/modules?verb=ar:plain&kind=action&lang=text/javascript&exec=public&wall_ms=30000")"
+  expect "[$p] deploy the verb without http=true" 201 '' '' "$r"
+  r="$(call POST /act/ar:plain -d '{}')"
+  expect "[$p] a verb without http=true cannot read the API root" 500 'trap' 'RAN_OK' "$r"
+  case "$r" in *apiRoot*) ok "[$p] the trap names request.apiRoot";; *) bad "[$p] the trap must name request.apiRoot: $r";; esac
+  stop_host
+}
+
+# ---- (7) HEAD and Content-Length on a bodyless status ----------------------------------------------
+# A 204 carries no Content-Length (RFC 9110 8.6); a 304 none but the 200's; HEAD of a 200 or a problem, the GET's.
+lengths() { # lengths <GET|HEAD> <path> [curl args]: "<status> <content-length values>" as sent
+  local m=(); [ "$1" = HEAD ] && m=(-I); local u="$B$2"; shift 2
+  curl -gs "${m[@]}" -D - -o /dev/null "$@" "$u" | tr -d '\r' | awk '/^HTTP/{s=$2} tolower($1)=="content-length:"{l=l" "$2} END{print s l}'
+}
+head_length_matrix() { # head_length_matrix <label> [KEY=VAL...]
+  local p="$1"; shift
+  say "[$p] HEAD and Content-Length"
+  start_host "$@" || return 1
+  local g h tag len m path
+  code "[$p] deploy the 204 function" 201 -X POST -H 'Content-Type: text/javascript' --data-binary "function handle(i){ return {status: 204}; }" "$B/act/modules?verb=hl:none&kind=function&lang=text/javascript&http=true&exec=public&$WALL"
+  code "[$p] deploy the 200 function" 201 -X POST -H 'Content-Type: text/javascript' --data-binary "function handle(i){ return {status: 200, body: 'hello'}; }" "$B/act/modules?verb=hl:some&kind=function&lang=text/javascript&http=true&exec=public&$WALL"
+  code "[$p] store an object" 201 -X PUT -H "$JA" -d '{"v":"1"}' "$B/act/hl/1"
+  for m in GET HEAD; do
+    g="$(lengths $m /act/hl:none)"
+    [ "$g" = 204 ] && ok "[$p] $m of a 204 sends no Content-Length" || bad "[$p] $m of a 204: wanted '204', got '$g'"
+  done
+  for path in /act/hl/1 /act/hl:some /act/hl/absent; do
+    g="$(lengths GET $path)"; h="$(lengths HEAD $path)"
+    len="${g#* }"
+    [ "$g" != "$len" ] && [ "$g" = "$h" ] && ok "[$p] HEAD $path names the GET's length ($h)" || bad "[$p] $path: GET '$g', HEAD '$h'"
+  done
+  for path in /act/hl/1 /act/hl:some; do
+    tag="$(curl -gs -o /dev/null -D - "$B$path" | tr -d '\r' | sed -n 's/^[Ee][Tt][Aa][Gg]: //p')"
+    [ -n "$tag" ] || { bad "[$p] $path sent no ETag"; continue; }
+    len="$(lengths GET $path)"; len="${len#* }"
+    for m in GET HEAD; do
+      g="$(lengths $m $path -H "If-None-Match: $tag")"
+      case "$g" in 304|"304 $len") ok "[$p] $m $path 304 names no other length ($g)";; *) bad "[$p] $m $path: wanted '304' or '304 $len', got '$g'";; esac
+    done
+  done
+  stop_host
+}
+
 # ---- Run all groups -----------------------------------------------------------------------------
 say "Boot refusal (parent-side, once) and the http-sdk switch-off refusals (both backends)"
 fresh_data
@@ -511,11 +943,22 @@ open_matrix inproc ""
 say "Open-host HTTP verbs matrix: process isolation"
 open_matrix process 1
 
+say "Object deletes from an HTTP verb: in-process"
+delete_matrix del-inproc ""
+say "Object deletes from an HTTP verb: process isolation"
+delete_matrix del-process 1
+
 if [ "$have_js" = 1 ]; then
   say "Request header access & ceiling: in-process"
   request_and_ceiling_matrix in-proc
   say "Request header access & ceiling: process isolation"
   request_and_ceiling_matrix iso RESTACT_ISOLATION=process
+  head_length_matrix head-inproc
+  head_length_matrix head-iso RESTACT_ISOLATION=process
+  say "Relative Location and API root: in-process"
+  relative_location_matrix in-proc
+  say "Relative Location and API root: process isolation"
+  relative_location_matrix iso RESTACT_ISOLATION=process
 fi
 
 if command -v openssl >/dev/null 2>&1; then
@@ -525,6 +968,27 @@ if command -v openssl >/dev/null 2>&1; then
   edge_matrix edge-iso 1
 else
   echo "  (skip) edge_matrix needs openssl to mint JWTs"
+fi
+
+if [ "$have_js" = 1 ]; then
+  say "Declared query parameters: in-process"
+  query_matrix q-inproc
+  say "Declared query parameters: process isolation"
+  query_matrix q-iso RESTACT_ISOLATION=process
+  query_off q-off-inproc
+  query_off q-off-iso RESTACT_ISOLATION=process
+  query_held q-held-inproc
+  query_held q-held-iso RESTACT_ISOLATION=process
+  if command -v openssl >/dev/null 2>&1; then
+    query_order_matrix q-order-inproc ""
+    query_order_matrix q-order-iso 1
+  else
+    echo "  (skip) query_order_matrix needs openssl to mint JWTs"
+  fi
+fi
+if [ "$have_py" = 1 ]; then
+  query_py_matrix q-py-inproc ""
+  query_py_matrix q-py-iso 1
 fi
 
 printf '\n\033[1;34m==>\033[0m Results: \033[32m%d passed\033[0m, \033[31m%d failed\033[0m\n' "$PASS" "$FAIL"

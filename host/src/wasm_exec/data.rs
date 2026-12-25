@@ -5,20 +5,30 @@
 //! ownership (`$owner`), and the per-object size caps. The shared scope/ACL
 //! decision logic lives in `super::props`; the I/O lifecycle is owned here.
 
+use super::creation::{Admitted, BlobCharge, Creation, SizedRow, ADMISSION, AUTHORITY};
+use super::governor_hold::MetHidden;
 use super::*;
+mod inherit_pass;
 use crate::ancestry_guard::CreateOrigin;
-use crate::policy::Subject;
+use crate::policy::{Decision, Subject};
 use crate::store::AttrsExt;
+use crate::telemetry::facade::TARGET_MGMT;
+use inherit_pass::{Ask, Keep, Pass, Projection};
+use std::borrow::Cow;
 use std::collections::BTreeSet;
 use zeroize::Zeroizing;
 
 /// An invocation tree's in-flight binary bytes for one owner at one path (ADR-0152 D3): `net` is
 /// `through - credit`, `staged` is whether the tree already accounts the path's committed blob
-/// (staging it with the charge credited, or having committed it itself), so the base is 0.
+/// (staging it with the charge credited, or having committed it itself), so the base is 0. Else `row` is what
+/// the tree knows the stored row costs, when it has written or staged there. `above` is what the trees that
+/// fired this one have staged and not stored.
 #[derive(Clone, Copy, Default)]
 pub(crate) struct Inflight {
     pub(crate) net: i128,
     pub(crate) staged: bool,
+    pub(crate) row: Option<u64>,
+    pub(crate) above: i128,
 }
 
 /// The tree's [`Inflight`] for an owner label; a request outside any tree has none.
@@ -64,15 +74,27 @@ fn origin_site(origin: CreateOrigin) -> &'static str {
 }
 
 /// ADR-0087 D8: a coarse, metadata-safe outcome label for an audit record —
-/// distinguishes an authorization denial from a backend-unreachable failure
-/// from a plain host fault, WITHOUT ever including the error's own detail
+/// tells apart an authorization denial, another refusal of the caller's
+/// request, a backend-unreachable failure and a plain host fault, WITHOUT ever including the error's own detail
 /// string (which is safe today — no `InvokeError` message this mediation
 /// produces ever carries the value — but this keeps the audit surface immune
 /// to that becoming true by accident in some future edit).
 fn audit_outcome(e: &InvokeError) -> &'static str {
     match e {
-        InvokeError::Forbidden(_) => "denied",
+        InvokeError::Forbidden(_) | InvokeError::PropertyForbidden(_) | InvokeError::Unauthorized => "denied",
         InvokeError::NotFound => "not-found",
+        // The cascade of a delete reports a store that refused as a `503` of this variant.
+        InvokeError::Refused { code, .. } if crate::http_util::restact_status_for(code).is_server_error() => {
+            "backend-error"
+        }
+        InvokeError::PreconditionFailed(_)
+        | InvokeError::BadRequest(_)
+        | InvokeError::BadParameter { .. }
+        | InvokeError::TooLarge(_)
+        | InvokeError::PropertyFinal(_)
+        | InvokeError::Quota(_)
+        | InvokeError::BlockedByVerbs { .. }
+        | InvokeError::Refused { .. } => "refused",
         InvokeError::Unavailable(m) if m.starts_with(crate::wasm_exec::EVENT_LOG_REFUSAL) => "event-log-error",
         InvokeError::Unavailable(_) => "backend-error",
         _ => "error",
@@ -88,8 +110,9 @@ impl WasmtimeExecutor {
     /// stored data, or its path is not client-addressable. `shared`-scoped
     /// declared properties live under a separate `@shared/<def>` key and are NOT
     /// part of a concrete object's representation, so they are excluded here.
+    #[cfg(test)]
     pub fn object_get(&self, object_path: &str, principal: &Principal) -> Option<crate::store::Attrs> {
-        // The public accessor has no error channel, so a store fault reads as absent here.
+        // A store fault reads as absent, which only a test may accept.
         self.ctx.read_object_checked(object_path, principal).ok().flatten()
     }
 
@@ -103,7 +126,7 @@ impl WasmtimeExecutor {
     }
 
     /// Ordered, prefix-scoped, ACL-filtered object query (the Collections query
-    /// conventions; backs `GET /act` and the native `query` capability). Delegates to
+    /// conventions; backs the native `query` capability). Delegates to
     /// the [`ExecCtx::query_objects`] core on the listing plane; the token is sealed
     /// (ADR-0071 amendment A1).
     #[allow(clippy::too_many_arguments)]
@@ -219,7 +242,7 @@ impl WasmtimeExecutor {
     }
 
     /// The `readers:<path>` resolver entry (ADR-0108 D7); see `ExecCtx::readers_can_read`.
-    pub fn readers_can_read(&self, path: &str, principal: &Principal) -> bool {
+    pub fn readers_can_read(&self, path: &str, principal: &Principal) -> Decision {
         self.ctx.readers_can_read(path, principal)
     }
 
@@ -277,10 +300,8 @@ impl WasmtimeExecutor {
         // at the HTTP layer (`data_plane_op`), NOT here — host-initiated seeding
         // (`seed.rs`) calls this method directly and must not consume a
         // tenant's quota.
-        // ADR-0100 D4: `restact.store.op` is minted inside the SHARED core
-        // `write_object_props_pre` (below), not here — that core also backs the
-        // verb-tier `object.set-at`/`object.set-at-if`, so wiring it there covers
-        // both callers with one site instead of two.
+        // ADR-0100 D4: `restact.store.op` is minted inside the shared core
+        // (`write_object_props_held`), which the verb tier's writes use too.
         self.ctx.write_object_props_as(
             object_path,
             principal,
@@ -296,7 +317,7 @@ impl WasmtimeExecutor {
     /// `object.set-at-if` (ADR-0061, feature `object-cas`) reached from OUTSIDE
     /// the `wasm_exec` module tree — a thin wrapper over
     /// [`ExecCtx::object_set_at_if`], the same relationship [`Self::object_put`]
-    /// has to `write_object_props_pre`. Added for ADR-0095 amendment §8's budget
+    /// has to `write_object_props_as`. Added for ADR-0095 amendment §8's budget
     /// plane (`budget.rs`): its concurrency tests drive the embedder's
     /// exact writer shape (a verb-tier `set-at-if` retry loop on the single
     /// `totals` property) to prove it serializes against the host's own
@@ -315,7 +336,7 @@ impl WasmtimeExecutor {
         expected: Option<serde_json::Value>,
         principal: &Principal,
     ) -> std::result::Result<(), InvokeError> {
-        self.ctx.object_set_at_if(path, name, value, expected, principal)
+        self.ctx.object_set_at_if(path, name, value, expected, principal, 0).map(|_| ())
     }
 
     /// ADR-0109 D10: see [`crate::executors::Executor::object_provenance`].
@@ -340,7 +361,7 @@ impl WasmtimeExecutor {
     /// when it has none — see the trait doc on
     /// [`crate::executors::Executor::object_own_policy_raw`] for why this is
     /// host-internal and deliberately does NOT resolve an inherited policy.
-    pub fn object_own_policy_raw(&self, object_path: &str) -> Option<String> {
+    pub fn object_own_policy_raw(&self, object_path: &str) -> std::result::Result<Option<String>, InvokeError> {
         self.ctx.object_own_policy_raw(object_path)
     }
 
@@ -365,8 +386,8 @@ impl WasmtimeExecutor {
         // verb's policy (`GET .../policy`: read or manage), not to one who merely holds `write`.
         let pol = self.verb_policy(route)?;
         let resolver: &dyn crate::policy::ReadersResolver = &self.ctx;
-        if !(pol.allows(crate::policy::Action::Read, caller, resolver)
-            || pol.allows(crate::policy::Action::Manage, caller, resolver))
+        if !(pol.allows(crate::policy::Action::Read, caller, resolver).admits()
+            || pol.allows(crate::policy::Action::Manage, caller, resolver).admits())
         {
             return None;
         }
@@ -463,92 +484,80 @@ impl WasmtimeExecutor {
         principal: &Principal,
         raw: bool,
     ) -> std::result::Result<Option<(String, crate::store::ObjectPolicyRecord, Option<String>)>, InvokeError> {
-        if !is_addressable_object_path(object_path) {
-            return Ok(None);
-        }
-        let attrs = self.ctx.store.get_attrs(object_path).map_err(|e| store_fault(object_path, "read", &e))?;
-        // A non-existent object (no stored attrs) is indistinguishable from a denied
-        // read: both `None` → 404.
-        if attrs.is_empty() {
-            return Ok(None);
-        }
-        // The object's OWN owner (the `owner` field of the read-back), independent
-        // of who governs it.
-        let owner = attrs.str_of("$owner").unwrap_or("anonymous").to_string();
-        // The gate is the same for the raw and the effective view.
-        let eff = self
-            .ctx
-            .effective_object_policy_checked(object_path, &attrs)
-            .map_err(|_| InvokeError::Unavailable("the governing policy could not be resolved".to_string()))?;
-        if matches!(eff.source, PolicySource::Unresolvable) {
-            return Ok(None); // handler: `object_governance_fault` -> 503
-        }
-        // ADR-0100 D4: `restact.policy` — the `$policy` read's manage-authority gate, mirroring
-        // `check_object_write`'s span for the same authority.
-        let policy_span = crate::telemetry::facade::policy_span();
-        let _policy_entered = policy_span.enter();
-        let manage_allowed = self.ctx.may_set_policy(object_path, &attrs, principal)?;
-        if manage_allowed {
-            crate::telemetry::facade::record_policy_allow(&policy_span);
-        } else {
-            crate::telemetry::facade::record_policy_deny(
-                &policy_span,
-                crate::telemetry::facade::PolicyDenyReason::Policy,
-            );
-        }
-        drop(_policy_entered);
-        if !manage_allowed {
-            return Ok(None);
-        }
-        let record = if raw {
-            // `raw=1` (ADR-0034): the STORED `$policy` verbatim — only the
-            // dimensions an owner explicitly set (plus the `inherit` marker if
-            // present); unset ones stay empty. Lets a manager distinguish a
-            // default-by-omission from an explicit default. Absent/unparseable
-            // `$policy` → an all-empty record (everything default).
-            attrs
-                .get("$policy")
-                .and_then(serde_json::Value::as_str)
-                .and_then(|s| serde_json::from_str::<crate::store::ObjectPolicyRecord>(s).ok())
-                .unwrap_or_default()
-        } else {
-            // The EFFECTIVE policy (defaults filled), rendered back to wire tokens;
-            // `from_policy` drops any `Subject::Never` so a corrupt stored token
-            // never surfaces as the non-round-trippable literal `"never"`.
-            crate::store::ObjectPolicyRecord::from_policy(&eff.policy)
-        };
-        // The additive `source` field (ADR-0062) reports governance: `"self"`,
-        // `"default"`, or the governing anchor's path. Emitted ONLY when the
-        // feature is enabled, so `?meta=policy` output is byte-identical when off.
-        let source = if self.ctx.policy_inheritance {
-            Some(match &eff.source {
-                PolicySource::SelfPolicy => "self".to_string(),
-                PolicySource::Default => "default".to_string(),
-                PolicySource::Inherited(p) => p.clone(),
-                PolicySource::Unresolvable => return Ok(None), // returned above
-            })
-        } else {
-            None
-        };
-        Ok(Some((owner, record, source)))
-    }
-
-    /// Remove the shared state stored against definition path `def_path`. The
-    /// definitions are already gone when this runs, so a failure cannot be retried
-    /// through the cascade: it is logged once (the route is the deployer's own
-    /// choice, so it is quoted with `{:?}`) rather than failing a delete that has
-    /// otherwise succeeded.
-    fn prune_shared(&self, def_path: &str) {
-        if let Err(e) = self.ctx.store.delete_attrs(&format!("@shared/{def_path}")) {
-            tracing::error!(
-                target: crate::telemetry::facade::TARGET_GUEST_WASM,
-                "object-delete cascade: store refused to remove shared state of {def_path:?}: {e}"
-            );
-        }
+        self.ctx.registry.judged(|| -> std::result::Result<_, InvokeError> {
+            if !is_addressable_object_path(object_path) {
+                return Ok(None);
+            }
+            let attrs = self.ctx.store.get_attrs(object_path).map_err(|e| store_fault(object_path, "read", &e))?;
+            // A non-existent object (no stored attrs) is indistinguishable from a denied
+            // read: both `None` → 404.
+            if attrs.is_empty() {
+                return Ok(None);
+            }
+            // The object's OWN owner (the `owner` field of the read-back), independent
+            // of who governs it.
+            let owner = attrs.str_of("$owner").unwrap_or("anonymous").to_string();
+            // The gate is the same for the raw and the effective view.
+            let eff = self
+                .ctx
+                .effective_object_policy_checked(object_path, &attrs)
+                .map_err(|_| InvokeError::Unavailable("the governing policy could not be resolved".to_string()))?;
+            if matches!(eff.source, PolicySource::Unresolvable) {
+                return Ok(None); // handler: `object_governance_fault` -> 503
+            }
+            // ADR-0100 D4: `restact.policy` — the `$policy` read's manage-authority gate, mirroring
+            // `check_object_write`'s span for the same authority.
+            let policy_span = crate::telemetry::facade::policy_span();
+            let _policy_entered = policy_span.enter();
+            let manage_allowed = self.ctx.may_set_policy(object_path, &attrs, principal)?;
+            if manage_allowed {
+                crate::telemetry::facade::record_policy_allow(&policy_span);
+            } else {
+                crate::telemetry::facade::record_policy_deny(
+                    &policy_span,
+                    crate::telemetry::facade::PolicyDenyReason::Policy,
+                );
+            }
+            drop(_policy_entered);
+            if !manage_allowed {
+                return Ok(None);
+            }
+            let record = if raw {
+                // `raw=1` (ADR-0034): the STORED `$policy` verbatim — only the
+                // dimensions an owner explicitly set (plus the `inherit` marker if
+                // present); unset ones stay empty. Lets a manager distinguish a
+                // default-by-omission from an explicit default. Absent/unparseable
+                // `$policy` → an all-empty record (everything default).
+                attrs
+                    .get("$policy")
+                    .and_then(serde_json::Value::as_str)
+                    .and_then(|s| serde_json::from_str::<crate::store::ObjectPolicyRecord>(s).ok())
+                    .unwrap_or_default()
+            } else {
+                // The EFFECTIVE policy (defaults filled), rendered back to wire tokens;
+                // `from_policy` drops any `Subject::Never` so a corrupt stored token
+                // never surfaces as the non-round-trippable literal `"never"`.
+                crate::store::ObjectPolicyRecord::from_policy(&eff.policy)
+            };
+            // The additive `source` field (ADR-0062) reports governance: `"self"`,
+            // `"default"`, or the governing anchor's path. Emitted ONLY when the
+            // feature is enabled, so `?meta=policy` output is byte-identical when off.
+            let source = if self.ctx.policy_inheritance {
+                Some(match &eff.source {
+                    PolicySource::SelfPolicy => "self".to_string(),
+                    PolicySource::Default => "default".to_string(),
+                    PolicySource::Inherited(p) => p.clone(),
+                    PolicySource::Unresolvable => return Ok(None), // returned above
+                })
+            } else {
+                None
+            };
+            Ok(Some((owner, record, source)))
+        })?
     }
 
     /// Delete a bare object's stored data (the noun; `DELETE /act/<obj>`). In a
-    /// COUPLED object-binding mode (`cascade = true`, ADR-0030) the object is the
+    /// COUPLED object-binding mode (`CascadeMode::Cascade`, ADR-0030) the object is the
     /// entity that owns its verbs, so also remove every uploaded definition ANCHORED
     /// at this concrete path (`Store::deployments_anchored_under`: the verbs bound to it
     /// and the `{id}` patterns beneath it, never a native default and never an
@@ -572,247 +581,10 @@ impl WasmtimeExecutor {
         &self,
         object_path: &str,
         principal: &Principal,
-        cascade: bool,
+        mode: CascadeMode,
         pre: Option<&crate::Preconditions>,
     ) -> std::result::Result<(), InvokeError> {
-        refuse_over_cap(object_path)?;
-        // Reserved internal keys are not client-addressable objects (a
-        // `DELETE /act/@shared/<def>` would forge component-private state, review C1).
-        if !is_addressable_object_path(object_path) {
-            return Err(InvokeError::Forbidden("object path is empty or uses the reserved '@' namespace".into()));
-        }
-        let pre_delete_read =
-            self.object_delete_locked(object_path, principal, cascade, pre, &mut |_| Ok(()), &mut |_| Ok(()))?;
-        // The onDelete bus event was already recorded inside the lock (restact#983). The lock is
-        // released BEFORE firing the onDelete hook (a hook that writes via `object.set` re-acquires
-        // the lock; a non-reentrant std mutex). Then fire it under registrant authority
-        // (ADR-0035/0039), best-effort.
-        let _key = crate::wasm_exec::LoadKeyScope::enter(crate::wasm_exec::load_key_of(principal));
-        on_object_delete(&self.ctx, object_path, principal.subject.as_deref(), pre_delete_read);
-        Ok(())
-    }
-
-    /// The locked body of [`object_delete`](Self::object_delete): existence, delete
-    /// authority, (coupled mode) verb authority, preconditions, `pre_check`, the `onDelete` boundary
-    /// (restact#983), `pre_step`, the cascade and the store delete all run
-    /// under one `with_locks`, and the pre-delete read set (the one the `onDelete` event carries) is
-    /// returned so the caller fires the `onDelete` hook AFTER the lock is released (the mutex is not
-    /// reentrant). Every refusal a client can cause (authority, preconditions, `pre_check`) runs BEFORE the
-    /// boundary is published, so a refused delete never emits an `onDelete`. `pre_check` is the caller's
-    /// extra refusal (the secrets mount's precondition rules). `pre_step` runs once the boundary is
-    /// recorded, before anything is removed; the secrets mount uses it to purge the backend inside the
-    /// same critical section as the reference removal.
-    fn object_delete_locked(
-        &self,
-        object_path: &str,
-        principal: &Principal,
-        cascade: bool,
-        pre: Option<&crate::Preconditions>,
-        pre_check: &mut DeletePreStep<'_>,
-        pre_step: &mut DeletePreStep<'_>,
-    ) -> std::result::Result<Arc<crate::policy::PreDeleteRead>, InvokeError> {
-        // The existence/policy gate + cascade + delete all run under the object's
-        // write lock (ADR-0050: per-process today, a cross-node `pg_advisory_lock` on
-        // the PostgreSQL backend), so the decision can't race a concurrent
-        // write/delete (TOCTOU / SEC-6). `$owner` is present iff the object exists;
-        // the default `$policy.delete` is owner-only (today's behavior), and an owner
-        // MAY open it (e.g. `delete:[role:admin]`). A denial does not name the owner
-        // (SEC-4); not-found is distinct from forbidden so the HTTP layer maps 404 vs 403.
-        // The read set captured inside the lock the instant the delete is known to proceed; the
-        // `onDelete` hook's registrant check decides on it after the lock is released (ADR-0159 D4).
-        let mut carried_read: Option<Arc<crate::policy::PreDeleteRead>> = None;
-        self.ctx.coordinator.with_locks(&[object_path], &mut || {
-            // restact#205: a store error is a fault (503), never an empty "absent".
-            let attrs = self.ctx.store.get_attrs(object_path).map_err(|_| {
-                InvokeError::Unavailable("the object store could not be read".to_string())
-            })?;
-            if attrs.is_empty() {
-                return Err(InvokeError::NotFound);
-            }
-            // Object-level delete gate on the EFFECTIVE policy: own `$policy.delete`,
-            // else a governing anchor's (ADR-0062 full governance — a workspace
-            // owner's `delete=[owner]` reaches editor-created descendants), else the
-            // owner-only default.
-            // ADR-0100 D4: `restact.policy` — the
-            // data-plane arm's object-level `$policy.delete` decision,
-            // mirroring `object_read_allowed_checked`'s span (previously only a
-            // denied READ minted one; a denied DELETE minted none).
-            let policy_span = crate::telemetry::facade::policy_span();
-            let _policy_entered = policy_span.enter();
-            let effective = self.ctx.effective_object_policy(object_path, &attrs);
-            effective.require_resolved()?;
-            let delete_allowed = effective.allows_delete(principal);
-            let can_read = effective.allows_read(principal);
-            let may_read = delete_allowed || can_read;
-            // The set an `onDelete` will carry, from the same policy value that decided this delete (ADR-0159).
-            let read_set = Arc::new(effective.pre_delete_read());
-            drop(effective);
-            if delete_allowed {
-                crate::telemetry::facade::record_policy_allow(&policy_span);
-            } else {
-                crate::telemetry::facade::record_policy_deny(&policy_span, crate::telemetry::facade::PolicyDenyReason::Policy);
-            }
-            drop(_policy_entered);
-            if !delete_allowed {
-                // A caller who may not READ the object gets the answer an absent
-                // object gets; a reader who may not delete gets an honest 403.
-                if !may_read {
-                    return Err(InvokeError::NotFound);
-                }
-                return Err(InvokeError::Forbidden(format!("may not delete object '{object_path}'")));
-            }
-            // ADR-0199: deleting a governing anchor changes the effective policy of what it governs,
-            // as a `$policy` write does, so it needs that authority beside the `delete` list, whether
-            // or not anything lies below (the answer must not say). Decided with the delete authority,
-            // before any stored state is compared.
-            let anchor = self.ctx.deletes_governing_anchor(&attrs);
-            if !self.ctx.anchor_delete_authority(object_path, &attrs, principal)? {
-                if !can_read {
-                    return Err(InvokeError::NotFound);
-                }
-                return Err(InvokeError::Forbidden(format!(
-                    "deleting governing anchor '{object_path}' requires the authority to write its '$policy'"
-                )));
-            }
-            // Conditional DELETE (ADR-0061, RFC 9110 13.2.1): the data-plane
-            // `If-Match` / `If-None-Match` run inside the lock, after the
-            // existence, delete-authority and (coupled mode) bound-verb authority
-            // gates, so a caller who may not delete gets `403` and an absent
-            // object `404`, never `400` or `412`.
-            let mut pending_pre = pre;
-            carried_read = Some(read_set.clone());
-            if cascade {
-                // The definitions come from the STORE (not this node's registry), so one
-                // another node deployed is removed, and its authority checked, before this
-                // node has loaded it.
-                let recs = crate::registry::anchored_at(
-                    self.ctx
-                        .store
-                        .deployments_anchored_under(object_path)
-                        .map_err(|e| store_fault(object_path, "read", &e))?,
-                    object_path,
-                );
-                let routes: Vec<String> = recs.iter().map(|r| r.route.clone()).collect();
-                // ADR-0100 D4: `restact.object.delete` is recorded ONLY when
-                // the deleted object actually binds a verb here (a coupled-mode
-                // cascade) — the same `routes` check that drives the cascade itself,
-                // so a plain object's delete (no bound verb) creates no such span
-                // (paired negative control, spans_tests.rs).
-                let _obj_delete_span = if !routes.is_empty() {
-                    Some(crate::telemetry::facade::object_delete_span())
-                } else {
-                    None
-                };
-                let _obj_delete_entered = _obj_delete_span.as_ref().map(|s| s.enter());
-                // Fail-closed precheck: every definition anchored at the object (bound
-                // to it, or a pattern beneath it) must be one the caller may remove
-                // directly, which is `manage` (ADR-0060 D3), not `write`.
-                let readers_resolver: &dyn crate::policy::ReadersResolver = &self.ctx;
-                for rec in &recs {
-                    let route = &rec.route;
-                    if !rec.policy().allows(crate::policy::Action::Manage, principal, readers_resolver) {
-                        // A caller who may not read the object is answered as for an
-                        // absent one; a reader gets the honest refusal.
-                        if !can_read {
-                            return Err(InvokeError::NotFound);
-                        }
-                        return Err(InvokeError::Forbidden(format!(
-                            "object '{object_path}' carries a verb ('{route}') you may not manage, so you may not remove it; \
-                             its owner must remove it before the object can be deleted"
-                        )));
-                    }
-                }
-                if let Some(pre) = pending_pre.take() {
-                    self.ctx.check_http_preconditions(object_path, principal, &attrs, pre)?;
-                }
-                pre_check(&attrs)?;
-                // ADR-0199: the last refusal, so only a caller every other check admits learns of it.
-                if anchor {
-                    self.ctx.refuse_delete_of_governing_anchor(object_path, principal)?;
-                }
-                // restact#983: the onDelete boundary is recorded before anything is removed, and after
-                // every refusal a client can cause.
-                publish_delete_boundary(&self.ctx, object_path, principal.subject.as_deref(), read_set.clone())?;
-                // Before the cascade and the purge, so a fault here refuses a delete that has removed nothing. A
-                // tombstone left by a later failure sits over a live anchor and only withholds more history.
-                self.ctx.write_tombstone(object_path, &attrs)?;
-                pre_step(&attrs)?;
-                // Authorized: the shared-state keys to prune are `@shared/<definition path>`
-                // of each removed definition (the object itself, and each pattern beneath it).
-                // I-1: the store write happens FIRST and its error
-                // propagates (503 `unavailable`, matching the deploy-management
-                // plane's own `DeployError::Io` handling) — the registry entry
-                // and the peer notify are only touched after the store accepts,
-                // same ordering `wasm_exec/manage.rs::remove` now uses, and for
-                // the same reason: a refused delete must never desync the
-                // in-memory cache from disk.
-                for route in &routes {
-                    let (op, v) = split_route(route);
-                    let store_route = crate::registry::canonical_route(route);
-                    self.ctx.store.delete_deployment(&store_route).map_err(|e| {
-                        // `route` is the DEPLOYER's own chosen route (not
-                        // guest-code output), same category as this file's
-                        // sibling `query_objects_capped` `store_error`
-                        // diagnostic just below — `{route:?}` (Debug)
-                        // quotes/escapes it. (That diagnostic logs only the
-                        // plane, never the attacker-chosen prefix.)
-                        tracing::error!(
-                            target: crate::telemetry::facade::TARGET_GUEST_WASM,
-                            "object-delete cascade: store refused to remove verb {route:?}: {e}"
-                        );
-                        InvokeError::Refused {
-                            code: "unavailable".into(),
-                            detail: "the durable store refused the write (see server log)"
-                                .into(),
-                        }
-                    })?;
-                    let (_, gone) = self.ctx.registry.remove_exact_gone(op, v);
-                    self.ctx.drop_unreferenced(gone);
-                    // Cascade the removal to peer nodes too (ADR-0050); no-op single-node.
-                    self.ctx.coordinator.notify_registry_change(&store_route);
-                    let def_path = split_route(&store_route).0.to_string();
-                    self.prune_shared(&def_path);
-                }
-                self.prune_shared(object_path);
-            }
-            if let Some(pre) = pending_pre {
-                self.ctx.check_http_preconditions(object_path, principal, &attrs, pre)?;
-            }
-            if !cascade {
-                // (the cascade branch above already ran it, after its own gates)
-                pre_check(&attrs)?;
-                // ADR-0199: the last refusal, so only a caller every other check admits learns of it.
-                if anchor {
-                    self.ctx.refuse_delete_of_governing_anchor(object_path, principal)?;
-                }
-                // restact#983: the onDelete boundary is recorded before anything is removed, and after
-                // every refusal a client can cause.
-                publish_delete_boundary(&self.ctx, object_path, principal.subject.as_deref(), read_set)?;
-                // Before the purge, for the same reason as in the cascade branch.
-                self.ctx.write_tombstone(object_path, &attrs)?;
-                pre_step(&attrs)?;
-            }
-            // ADR-0100 D4: `restact.store.op` (`op="delete"`) around the
-            // actual store delete (which fires regardless of `cascade`).
-            let op_span =
-                crate::telemetry::facade::store_op_span(self.ctx.store.backend_tag(), "delete");
-            let _op_entered = op_span.enter();
-            let op_start = std::time::Instant::now();
-            let result = self
-                .ctx
-                .store
-                .delete_attrs(object_path)
-                .map_err(|e| store_fault(object_path, "write", &e));
-            crate::telemetry::facade::record_store_op_duration(
-                self.ctx.store.backend_tag(),
-                "delete",
-                result.is_ok(),
-                op_start.elapsed().as_secs_f64(),
-            );
-            result
-        })?;
-        // Always `Some` once `with_locks` returned `Ok`; the fallback admits nobody, so a hook fails closed.
-        Ok(carried_read.unwrap_or_else(|| Arc::new(crate::policy::PreDeleteRead::deny_all())))
+        self.ctx.object_delete_as(object_path, principal, mode.for_request(pre), pre)
     }
 
     /// ADR-0087 D4: the secrets mount's `seal`, its create and rotate. `value` forwards to the configured backend
@@ -829,8 +601,9 @@ impl WasmtimeExecutor {
     /// decides on names, so `value` is not forwarded until the write is known to be authorized (R5). The comparison,
     /// the forward and the metadata write sit inside the lock that serializes every writer of this reference.
     ///
-    /// Every refusal, the object size cap included, is decided BEFORE the backend write. A caller who may not read an
-    /// existing slot is answered `NotFound`, as for an absent one; a reader who may not write it gets `Forbidden`.
+    /// Every refusal, the object size cap included, is decided BEFORE the backend write. A caller who may neither read an
+    /// existing slot nor write it by its own `$policy` is answered `NotFound`, as for an absent one; a reader who may not
+    /// write it gets `Forbidden`.
     /// `if_version` is compared after every authorization gate; see [`check_if_version`].
     pub(crate) fn secret_seal(
         &self,
@@ -853,7 +626,24 @@ impl WasmtimeExecutor {
         let mut was_created = false;
         let mut version = String::new();
         let mut restamp_done = false;
-        let result = self.ctx.coordinator.with_locks(&[object_path], &mut || {
+        // What the same write presents at an absent path: a creation always
+        // establishes its own `$policy` (the birth record), whether or not this write does,
+        // so the answer for a slot the caller may not read is decided by that same rule
+        // wherever an anchor does or does not govern the path.
+        let hide_probe = crate::store::Attrs::from([
+            ("version".to_string(), serde_json::Value::from(String::new())),
+            ("$policy".to_string(), serde_json::Value::from(crate::secrets::birth_policy_json())),
+        ]);
+        let free_check = |_: &crate::store::Attrs| check_if_version(if_version, None, true);
+        let free_pre: FreePre<'_> = Some(&free_check);
+        // What this write presents at a path with nothing stored.
+        let at_empty_path = || Creation {
+            incoming: Some(&hide_probe),
+            pre: free_pre,
+            ..Creation::new(object_path, principal, origin, "secret mount write")
+        };
+        let answer = || self.ctx.hidden_answer(at_empty_path(), &BTreeMap::new());
+        let result = self.ctx.with_hidden_answer(object_path, &answer, &mut |hold, met| {
             let mut fresh = self
                 .ctx
                 .store
@@ -862,7 +652,9 @@ impl WasmtimeExecutor {
             // ADR-0111 D1 / restact#275: a birth is an ABSENT object, not an absent
             // `$owner`. A legacy ownerless slot is a rotation and must not be claimed.
             was_created = fresh.is_empty();
-            let ownerless = !fresh.contains_key("$owner");
+            if was_created {
+                refuse_new_object_depth(object_path)?;
+            }
             restamp_done = false;
             // A slot with NO own `$policy` is stamped owner-only by this write
             // whether it is a birth or not: a slot created before value-less
@@ -871,12 +663,6 @@ impl WasmtimeExecutor {
             // closes it. The audit op stays `rotate` for such a write (it is
             // not a birth); an explicit own `$policy` is never clobbered.
             let stamp_policy = was_created || !fresh.contains_key("$policy");
-            let effective = self.ctx.effective_object_policy(object_path, &fresh);
-            // A stored slot the caller may not read is judged by the creation rule a write at an
-            // absent slot meets (the manage gate below), so both paths reach the same refusal
-            // and no state of the stored slot shows through.
-            let hidden = !fresh.is_empty() && !effective.allows_read(principal);
-            let gate_stamp = stamp_policy || hidden;
             // Rule 2 is the OWNER's act: only the slot's own `$owner` may stamp a
             // legacy policy-less slot. Otherwise the stamp would lock the real
             // owner out while a planter keeps the power to substitute the value.
@@ -892,90 +678,103 @@ impl WasmtimeExecutor {
             if stamp_policy {
                 probe.insert("$policy".to_string(), serde_json::Value::from(String::new()));
             }
-            // What the same write presents at an absent path: a creation always
-            // establishes its own `$policy` (the birth record), whether or not this write does,
-            // so the answer for a slot the caller may not read is decided by that same rule
-            // wherever an anchor does or does not govern the path.
-            let mut hide_probe = probe.clone();
-            hide_probe.insert("$policy".to_string(), serde_json::Value::from(crate::secrets::birth_policy_json()));
-            let free_check = |_: &crate::store::Attrs| check_if_version(if_version, None, true);
-            let free_pre: FreePre<'_> = Some(&free_check);
 
-            // Creation-admission (ADR-0062 rule 5 / ADR-0085), exactly as an
-            // ordinary PUT: a creation self-anchors (D6.1) because it
-            // is ABOUT to establish its own `$policy` below.
-            self.ctx
-                .check_creation_gate(object_path, &fresh, principal, ownerless)?;
-            // After the stateless refusals and the creation gate, in the JSON core's order: an
-            // unresolvable policy is a store fault, not a rule the caller can be told about earlier.
-            effective.require_resolved()?;
-
-            // D6.2/D6.3: the SAME manage-tightening gate an ordinary
-            // `$policy`-bearing PUT would clear — under a marked anchor this
-            // makes the creation a manage act reserved to the ANCHOR's owner.
-            // Evaluated BEFORE any backend I/O so a refused create never
-            // rotates the backend. Runs only when this write stamps `$policy` (a
-            // birth, or a legacy policy-less slot, rule 2); a later rotation never
-            // does. A caller who may not read an existing slot is answered as at
-            // an absent one, by these gates too.
-            // The hidden presentation alone asks the absent-path question (empty attrs); the stored
-            // slot's own owner counts only when this write stamps `$policy`.
-            let gate_attrs = if stamp_policy { fresh.clone() } else { crate::store::Attrs::new() };
-            let policy_write_authorized = if gate_stamp {
-                self.ctx
-                    .authorize_policy_write(object_path, &gate_attrs, principal)
-                    .map_err(|e| self.ctx.hide_unreadable(object_path, &effective, principal, &fresh, &hide_probe, free_pre, e))?
+            let (_, missing) = if was_created {
+                // Before any backend I/O, so a refused create never rotates the backend.
+                let mut creation = at_empty_path();
+                self.ctx.admit(AUTHORITY, &mut creation)?;
+                creation.governors
             } else {
-                false
+                let effective = self.ctx.effective_object_policy(object_path, &fresh);
+                // A stored slot the caller may neither read nor write by its own `$policy` is judged by the
+                // creation rule a write at an absent slot meets (the manage gate below), so both paths
+                // reach the same refusal and no state of the stored slot shows through.
+                let hidden = !effective.allows_read(principal);
+                let gate_stamp = stamp_policy || effective.judged_as_creation(&fresh, principal);
+
+                // Creation-admission (ADR-0062 rule 5 / ADR-0085), exactly as an ordinary PUT: an ownerless
+                // slot self-anchors (D6.1) because this write stamps its own `$policy`.
+                let gated = |e: InvokeError| self.ctx.hidden_gate_refusal(object_path, &fresh, principal, false, e);
+                let governors = self
+                    .ctx
+                    .creation_gate_anchor(object_path, &fresh, principal, !fresh.contains_key("$owner"))
+                    .map_err(gated)?;
+                // After the stateless refusals and the creation gate, in the JSON core's order: an
+                // unresolvable policy is a store fault, not a rule the caller can be told about earlier.
+                effective.require_resolved().map_err(gated)?;
+
+                // D6.2/D6.3: the SAME manage-tightening gate an ordinary
+                // `$policy`-bearing PUT would clear. Evaluated BEFORE any backend I/O.
+                // Runs only when this write stamps `$policy` (a legacy policy-less slot, rule 2);
+                // a later rotation never does. A caller who may neither read the slot
+                // nor write it by its own `$policy` is answered as at an absent one, by these gates too.
+                // The hidden presentation alone asks the absent-path question (empty attrs); the stored
+                // slot's own owner counts only when this write stamps `$policy`.
+                let gate_attrs = if stamp_policy { fresh.clone() } else { crate::store::Attrs::new() };
+                let policy_write_authorized = if gate_stamp {
+                    self.ctx.authorize_policy_write(object_path, &gate_attrs, principal).map_err(|e| {
+                        self.ctx.hide_unreadable(&effective, &fresh, principal, gated(e), || met.refuse())
+                    })?
+                } else {
+                    false
+                };
+
+                check_object_write(
+                    &self.ctx.registry,
+                    object_path,
+                    principal,
+                    &fresh,
+                    &probe,
+                    &effective,
+                    WriteFlags { policy_write_authorized, pending_create: false },
+                )
+                .map_err(|e| self.ctx.hide_unreadable(&effective, &fresh, principal, e, || met.refuse()))?;
+                drop(effective);
+
+                // Rule 2's owner check runs AFTER the ordinary write gate, so a caller
+                // who cannot even write the slot gets that gate's ordinary refusal and
+                // never text revealing the slot's unprotected state.
+                if restamp && fresh.str_of("$owner") != Some(caller.as_str()) {
+                    return Err(InvokeError::Forbidden(
+                        "only the owner of an unprotected secret slot may fill it; an ownerless legacy slot cannot be \
+filled: delete and recreate the slot as the anchor owner"
+                            .into(),
+                    ));
+                }
+
+                // After every authorization gate and before any backend I/O, so a refused write never rotates it.
+                check_if_version(if_version, fresh.str_of("version"), !hidden)?;
+                governors
             };
 
-            check_object_write(
-                &self.ctx.registry,
-                object_path,
-                principal,
-                &fresh,
-                &probe,
-                &effective,
-                WriteFlags { policy_write_authorized, pending_create: false },
-            )
-            .map_err(|e| self.ctx.hide_unreadable(object_path, &effective, principal, &fresh, &hide_probe, free_pre, e))?;
-            drop(effective);
-
-            // Rule 2's owner check runs AFTER the ordinary write gate, so a caller
-            // who cannot even write the slot gets that gate's ordinary refusal and
-            // never text revealing the slot's unprotected state.
-            if restamp && fresh.str_of("$owner") != Some(caller.as_str()) {
-                return Err(InvokeError::Forbidden(
-                    "only the owner of an unprotected secret slot may fill it; an ownerless legacy slot cannot be \
-filled: delete and recreate the slot as the anchor owner"
-                        .into(),
-                ));
+            // The admission rules run after every authorization gate and precondition and before any backend
+            // I/O, so a refused write leaves no backend value. The size rule judges the candidate map, the
+            // backend-derived members stood in for by their widest forms.
+            let mut candidate = fresh.clone();
+            candidate.insert("version".to_string(), serde_json::Value::from(u64::MAX.to_string()));
+            // The widest instant the fixed-width renderer emits (9999-12-31T23:59:59Z).
+            candidate.insert("$create_time".to_string(), serde_json::Value::from(crate::secrets::rfc3339_utc(253_402_300_799)));
+            candidate.insert("$update_time".to_string(), serde_json::Value::from(crate::secrets::rfc3339_utc(253_402_300_799)));
+            if stamp_policy {
+                candidate.insert("$policy".to_string(), serde_json::Value::from(crate::secrets::birth_policy_json()));
             }
-
-            // After every authorization gate and before any backend I/O, so a refused write never rotates it.
-            check_if_version(if_version, fresh.str_of("version"), !hidden)?;
-
-            // The size cap is checked on the candidate map BEFORE the backend
-            // write, so a creation refused for size leaves no backend value. The
-            // backend-derived members are stood in for by their widest forms.
-            {
-                let mut candidate = fresh.clone();
-                candidate.insert("version".to_string(), serde_json::Value::from(u64::MAX.to_string()));
-                // The widest instant the fixed-width renderer emits (9999-12-31T23:59:59Z).
-                candidate.insert("$create_time".to_string(), serde_json::Value::from(crate::secrets::rfc3339_utc(253_402_300_799)));
-                candidate.insert("$update_time".to_string(), serde_json::Value::from(crate::secrets::rfc3339_utc(253_402_300_799)));
-                if stamp_policy {
-                    candidate.insert("$policy".to_string(), serde_json::Value::from(crate::secrets::birth_policy_json()));
-                }
-                if was_created {
-                    candidate.entry("$owner".to_string()).or_insert_with(|| caller.clone().into());
-                }
-                check_object_size(&candidate)?;
+            if was_created {
+                candidate.entry("$owner".to_string()).or_insert_with(|| caller.clone().into());
             }
-
-            // The ancestor-creation guard: after every authorization gate, precondition and size check,
-            // before any backend I/O, so a refused create leaves no backend value.
-            self.ctx.admit_creation(object_path, principal, was_created, origin, "secret mount write")?;
+            // A birth holds its missing parents before any backend I/O (ADR-0209). It stores its own
+            // `$policy`, unmarked, so it has no anchor.
+            let mut hold_rule = || {
+                if was_created { hold.admit(object_path, None, &missing, false, principal) } else { Ok(true) }
+            };
+            let mut write = Creation {
+                creates: was_created,
+                sized: Some(SizedRow { base: &candidate, extra: None, stamps_owner: false }),
+                hold: Some(&mut hold_rule),
+                ..Creation::new(object_path, principal, origin, "secret mount write")
+            };
+            if let Admitted::RunAgain = self.ctx.admit(ADMISSION, &mut write)? {
+                return Ok(());
+            }
             // A verb the server provides starts no host call after its wall-clock limit.
             if crate::wasm_exec::request_deadline().is_some_and(|d| std::time::Instant::now() >= d) {
                 return Err(InvokeError::Timeout);
@@ -1066,7 +865,7 @@ filled: delete and recreate the slot as the anchor owner"
         }
         result?;
         // The lock is released BEFORE firing hooks — the same ordering
-        // `write_object_props_pre` uses, for the same reentrancy reason.
+        // `write_object_props_row` uses, for the same reentrancy reason.
         fire_write_hook(&self.ctx, object_path, was_created, principal);
         Ok(Sealed { created: was_created, version })
     }
@@ -1099,10 +898,10 @@ filled: delete and recreate the slot as the anchor owner"
             .secrets_backend
             .clone()
             .ok_or_else(|| InvokeError::Trap("secrets mount is not configured on this host".into()))?;
-        let result = self.object_delete_locked(
+        let result = self.ctx.object_delete_locked(
             object_path,
             principal,
-            cascade,
+            CascadeMode::of_coupled(cascade).for_request(Some(pre)),
             None,
             &mut |_attrs| {
                 if *pre != crate::Preconditions::default() {
@@ -1162,13 +961,16 @@ pub(crate) struct ObjShape {
 /// ADR-0108 D7: `readers:<path>` resolves against the live store through the
 /// object read gate, for exactly the principal being checked.
 impl crate::policy::ReadersResolver for ExecCtx {
-    fn principal_can_read(&self, path: &str, principal: &Principal) -> bool {
+    fn principal_can_read(&self, path: &str, principal: &Principal) -> Decision {
         self.readers_can_read(path, principal)
     }
 }
 
+/// Called with each ancestor record a governance walk reads.
+type AncestorVisitor<'a> = dyn FnMut(&str, &crate::store::Attrs) + 'a;
+
 /// A governing anchor: its path and stored attributes.
-type AnchorRecord = (String, crate::store::Attrs);
+type AnchorRecord = (String, std::rc::Rc<crate::store::Attrs>);
 
 /// Why the governing-anchor walk could not resolve: the store failed (the server's fault, 503), or a
 /// stored record is malformed (data its owner controls, so it denies rather than faulting).
@@ -1188,6 +990,456 @@ impl std::fmt::Display for AnchorWalkError {
 }
 
 impl ExecCtx {
+    /// Remove the shared state stored against definition path `def_path`, unless a native verb there still
+    /// declares some. The uploaded definitions are already gone when this runs, so a failure cannot be retried
+    /// through the cascade: it is logged once (the route is the deployer's own
+    /// choice, so it is quoted with `{:?}`) rather than failing a delete that has
+    /// otherwise succeeded.
+    fn prune_shared(&self, def_path: &str) {
+        if self.registry.native_shares_at(def_path) {
+            return;
+        }
+        if let Err(e) = self.store.delete_attrs(&format!("@shared/{def_path}")) {
+            tracing::error!(
+                target: crate::telemetry::facade::TARGET_GUEST_WASM,
+                "object-delete cascade: store refused to remove shared state of {def_path:?}: {e}"
+            );
+        }
+    }
+
+    /// After the delete of `object_path` landed: remove the shared state an earlier definition left at that path, so a
+    /// later one there does not start from it. Only a coupled mode does, since its delete leaves no uploaded definition
+    /// at a literal path. A path with a wildcard segment is a pattern's, whose definition anchors elsewhere.
+    pub(crate) fn prune_leftover_shared(&self, mode: CascadeMode, object_path: &str) {
+        if mode.cascades() && !crate::registry::has_wild_segment(object_path) {
+            self.prune_shared(object_path);
+        }
+    }
+
+    /// A delete as both the data plane's `DELETE` and a verb's `delete`/`delete-at` run it: the addressability
+    /// refusals, the locked body, then the `onDelete` hook once the lock is released. See
+    /// [`WasmtimeExecutor::object_delete`].
+    pub(crate) fn object_delete_as(
+        &self,
+        object_path: &str,
+        principal: &Principal,
+        mode: CascadeMode,
+        pre: Option<&crate::Preconditions>,
+    ) -> std::result::Result<(), InvokeError> {
+        self.object_delete_as_tracked(object_path, principal, mode, pre, &std::cell::Cell::new(false))
+    }
+
+    /// [`Self::object_delete_as`], recording in `entered` whether the locked body ran, so a caller can tell a lock the
+    /// coordinator could not take from an error the body returned.
+    pub(crate) fn object_delete_as_tracked(
+        &self,
+        object_path: &str,
+        principal: &Principal,
+        mode: CascadeMode,
+        pre: Option<&crate::Preconditions>,
+        entered: &std::cell::Cell<bool>,
+    ) -> std::result::Result<(), InvokeError> {
+        refuse_over_cap(object_path)?;
+        // Reserved internal keys are not client-addressable objects (a
+        // `DELETE /act/@shared/<def>` would forge component-private state, review C1).
+        if !is_addressable_object_path(object_path) {
+            return Err(InvokeError::Forbidden("object path is empty or uses the reserved '@' namespace".into()));
+        }
+        let pre_delete_read = self.object_delete_locked_tracked(
+            object_path,
+            principal,
+            mode,
+            pre,
+            &mut |_| Ok(()),
+            &mut |_| Ok(()),
+            entered,
+        )?;
+        mark_object(object_path, false);
+        mark_blob(self, object_path, RowCharge::default(), None);
+        // The onDelete bus event was already recorded inside the lock (restact#983). The lock is
+        // released BEFORE firing the onDelete hook (a hook that writes via `object.set` re-acquires
+        // the lock; a non-reentrant std mutex). Then fire it under registrant authority
+        // (ADR-0035/0039), best-effort.
+        let _key = crate::wasm_exec::LoadKeyScope::enter(crate::wasm_exec::load_key_of(principal));
+        on_object_delete(self, object_path, principal.subject.as_deref(), pre_delete_read);
+        Ok(())
+    }
+
+    /// The decision a delete turns on, before anything else is read: the effective `delete` policy (a caller who
+    /// may not read the object gets `not-found`), then ADR-0199's authority over a governing anchor. Shared by the
+    /// locked body and by a verb's call-time check, so the two cannot disagree.
+    fn delete_authority(
+        &self,
+        object_path: &str,
+        attrs: &crate::store::Attrs,
+        principal: &Principal,
+    ) -> std::result::Result<DeleteAuthority, InvokeError> {
+        // Object-level delete gate on the EFFECTIVE policy: own `$policy.delete`,
+        // else a governing anchor's (ADR-0062 full governance — a workspace
+        // owner's `delete=[owner]` reaches editor-created descendants), else the
+        // owner-only default.
+        // ADR-0100 D4: `restact.policy` — the
+        // data-plane arm's object-level `$policy.delete` decision,
+        // mirroring `object_read_allowed_checked`'s span (previously only a
+        // denied READ minted one; a denied DELETE minted none).
+        let policy_span = crate::telemetry::facade::policy_span();
+        let _policy_entered = policy_span.enter();
+        let effective = self.effective_object_policy(object_path, attrs);
+        effective.require_resolved()?;
+        let delete_allowed = effective.allows_delete(principal);
+        let can_read = effective.allows_read(principal);
+        let may_read = delete_allowed || can_read;
+        // The set an `onDelete` will carry, from the same policy value that decided this delete (ADR-0159).
+        let read_set = Arc::new(effective.pre_delete_read());
+        drop(effective);
+        if delete_allowed {
+            crate::telemetry::facade::record_policy_allow(&policy_span);
+        } else {
+            crate::telemetry::facade::record_policy_deny(
+                &policy_span,
+                crate::telemetry::facade::PolicyDenyReason::Policy,
+            );
+        }
+        drop(_policy_entered);
+        if !delete_allowed {
+            // A caller who may not READ the object gets the answer an absent
+            // object gets; a reader who may not delete gets an honest 403.
+            if !may_read {
+                return Err(InvokeError::NotFound);
+            }
+            return Err(InvokeError::Forbidden(format!("may not delete object '{object_path}'")));
+        }
+        // ADR-0199: deleting a governing anchor changes the effective policy of what it governs,
+        // as a `$policy` write does, so it needs that authority beside the `delete` list, whether
+        // or not anything lies below (the answer must not say). Decided with the delete authority,
+        // before any stored state is compared.
+        let anchor = self.deletes_governing_anchor(attrs);
+        if !self.anchor_delete_authority(object_path, attrs, principal)? {
+            if !can_read {
+                return Err(InvokeError::NotFound);
+            }
+            return Err(InvokeError::Forbidden(format!(
+                "deleting governing anchor '{object_path}' requires the authority to write its '$policy'"
+            )));
+        }
+        Ok(DeleteAuthority { read_set, can_read, anchor })
+    }
+
+    /// Every stored definition anchored at `object_path`: read from the store, not this node's registry, so one
+    /// another node deployed counts before this node has loaded it.
+    fn anchored_definitions(
+        &self,
+        object_path: &str,
+    ) -> std::result::Result<Vec<crate::store::DeploymentRecord>, InvokeError> {
+        Ok(crate::registry::anchored_at(
+            self.store.deployments_anchored_under(object_path).map_err(|e| store_fault(object_path, "read", &e))?,
+            object_path,
+        ))
+    }
+
+    /// A verb never removes a verb (ADR-0199 D6): decided after the delete and anchor authority, so only a caller
+    /// who may delete here learns that one is anchored. The detail names no verb or route.
+    fn refuse_anchored_definitions(recs: &[crate::store::DeploymentRecord]) -> std::result::Result<(), InvokeError> {
+        if recs.is_empty() {
+            return Ok(());
+        }
+        Err(InvokeError::Refused { code: "object-binding".into(), detail: OBJECT_BINDING_VERB_DELETE_DETAIL.into() })
+    }
+
+    /// A cascade removes verbs, so it asks of the object what a direct delete of each asks (ADR-0030): ownership, and
+    /// write access to it. Decided from the row read under the object's lock.
+    fn cascade_object_authority(
+        &self,
+        object_path: &str,
+        attrs: &crate::store::Attrs,
+        principal: &Principal,
+        can_read: bool,
+    ) -> std::result::Result<(), InvokeError> {
+        let admitted = match stored_owner(attrs) {
+            Some(owner) => crate::policy::owner_may_bind(&owner, principal, || {
+                self.object_write_allowed_over(object_path, attrs, principal)
+            })?,
+            None => false,
+        };
+        if admitted {
+            return Ok(());
+        }
+        if !can_read {
+            return Err(InvokeError::NotFound);
+        }
+        Err(InvokeError::Forbidden(format!(
+            "object '{object_path}' carries a verb, and removing it with the object needs ownership of the object and \
+             write access to it"
+        )))
+    }
+
+    /// Every definition the cascade removes must be one the caller may remove directly, which is `manage`
+    /// (ADR-0060 D3). The refusal names a verb only when the caller's discovery would list it, and never one
+    /// under a reserved name (ADR-0087).
+    fn cascade_verb_authority(
+        &self,
+        object_path: &str,
+        recs: &[crate::store::DeploymentRecord],
+        principal: &Principal,
+        can_read: bool,
+    ) -> std::result::Result<(), InvokeError> {
+        let readers_resolver = crate::discovery::RequestReaders::new(self);
+        let mut unmanaged: Vec<&crate::store::DeploymentRecord> = recs
+            .iter()
+            .filter(|r| !r.policy().allows(crate::policy::Action::Manage, principal, &readers_resolver).admits())
+            .collect();
+        if unmanaged.is_empty() {
+            return Ok(());
+        }
+        // A caller who may not read the object is answered as for an absent one.
+        if !can_read {
+            return Err(InvokeError::NotFound);
+        }
+        unmanaged.sort_by(|a, b| a.route.cmp(&b.route));
+        let advertised = self.advertised.lock_safe().clone();
+        let named = unmanaged.iter().find(|r| {
+            !self.registry.is_reserved(crate::wasm_exec::split_route(&r.route).1)
+                && crate::discovery::listed_to(
+                    &r.requires,
+                    &r.policy(),
+                    advertised.as_deref(),
+                    principal,
+                    &readers_resolver,
+                )
+        });
+        let verb = match named {
+            Some(r) => format!("a verb ('{}')", r.route),
+            None => "a verb".to_string(),
+        };
+        Err(InvokeError::Forbidden(format!(
+            "object '{object_path}' carries {verb} you may not manage, so you may not remove it; its owner must remove \
+             it before the object can be deleted"
+        )))
+    }
+
+    /// The refusals of a verb's delete of `object_path` that need no lock, in the locked body's order, against
+    /// `attrs` as the frame saw them. The call surfaces them to the guest at once; the commit runs the locked body
+    /// again against the stored state.
+    pub(crate) fn delete_refusal_at_call(
+        &self,
+        object_path: &str,
+        attrs: &crate::store::Attrs,
+        principal: &Principal,
+        mode: CascadeMode,
+        departing: &std::collections::BTreeSet<String>,
+        created: &std::collections::BTreeSet<String>,
+    ) -> std::result::Result<(), InvokeError> {
+        let auth = self.delete_authority(object_path, attrs, principal)?;
+        if mode == CascadeMode::RefuseIfAnchored {
+            Self::refuse_anchored_definitions(&self.anchored_definitions(object_path)?)?;
+        }
+        if auth.anchor {
+            self.refuse_delete_of_governing_anchor(object_path, principal, departing)?;
+            self.refuse_delete_of_anchor_over_creates(object_path, principal, created, departing)?;
+        }
+        Ok(())
+    }
+
+    /// The locked body of [`WasmtimeExecutor::object_delete`], and of a verb's delete: existence, delete
+    /// authority, (coupled mode) verb authority, preconditions, `pre_check`, the `onDelete` boundary
+    /// (restact#983), `pre_step`, the cascade and the store delete all run
+    /// under one `with_locks`, and the pre-delete read set (the one the `onDelete` event carries) is
+    /// returned so the caller fires the `onDelete` hook AFTER the lock is released (the mutex is not
+    /// reentrant). Every refusal a client can cause (authority, preconditions, `pre_check`) runs BEFORE the
+    /// boundary is published, so a refused delete never emits an `onDelete`. `pre_check` is the caller's
+    /// extra refusal (the secrets mount's precondition rules). `pre_step` runs once the boundary is
+    /// recorded, before anything is removed; the secrets mount uses it to purge the backend inside the
+    /// same critical section as the reference removal.
+    pub(crate) fn object_delete_locked(
+        &self,
+        object_path: &str,
+        principal: &Principal,
+        mode: CascadeMode,
+        pre: Option<&crate::Preconditions>,
+        pre_check: &mut DeletePreStep<'_>,
+        pre_step: &mut DeletePreStep<'_>,
+    ) -> std::result::Result<Arc<crate::policy::PreDeleteRead>, InvokeError> {
+        self.object_delete_locked_tracked(
+            object_path,
+            principal,
+            mode,
+            pre,
+            pre_check,
+            pre_step,
+            &std::cell::Cell::new(false),
+        )
+    }
+
+    /// [`Self::object_delete_locked`], setting `entered` once the coordinator has the lock and the body runs.
+    #[allow(clippy::too_many_arguments)] // the shared body plus its one probe
+    pub(crate) fn object_delete_locked_tracked(
+        &self,
+        object_path: &str,
+        principal: &Principal,
+        mode: CascadeMode,
+        pre: Option<&crate::Preconditions>,
+        pre_check: &mut DeletePreStep<'_>,
+        pre_step: &mut DeletePreStep<'_>,
+        entered: &std::cell::Cell<bool>,
+    ) -> std::result::Result<Arc<crate::policy::PreDeleteRead>, InvokeError> {
+        // The existence/policy gate + cascade + delete all run under the object's
+        // write lock (ADR-0050: per-process today, a cross-node `pg_advisory_lock` on
+        // the PostgreSQL backend), so the decision can't race a concurrent
+        // write/delete (TOCTOU / SEC-6). `$owner` is present iff the object exists;
+        // the default `$policy.delete` is owner-only (today's behavior), and an owner
+        // MAY open it (e.g. `delete:[role:admin]`). A denial does not name the owner
+        // (SEC-4); not-found is distinct from forbidden so the HTTP layer maps 404 vs 403.
+        // The read set captured inside the lock the instant the delete is known to proceed; the
+        // `onDelete` hook's registrant check decides on it after the lock is released (ADR-0159 D4).
+        let mut carried_read: Option<Arc<crate::policy::PreDeleteRead>> = None;
+        self.coordinator.with_locks(&[object_path], &mut || {
+            entered.set(true);
+            let checked =
+                self.delete_checks_locked(object_path, principal, mode, pre, pre_check, &Default::default())?;
+            carried_read = Some(checked.read_set.clone());
+            self.delete_prepare_locked(object_path, principal, &checked, pre_step)?;
+            self.delete_cascade_locked(mode, &checked)?;
+            // ADR-0100 D4: `restact.store.op` (`op="delete"`) around the
+            // actual store delete (which fires in every mode).
+            let op_span = crate::telemetry::facade::store_op_span(self.store.backend_tag(), "delete");
+            let _op_entered = op_span.enter();
+            let op_start = std::time::Instant::now();
+            let result = self.store.delete_attrs(object_path).map_err(|e| store_fault(object_path, "write", &e));
+            crate::telemetry::facade::record_store_op_duration(
+                self.store.backend_tag(),
+                "delete",
+                result.is_ok(),
+                op_start.elapsed().as_secs_f64(),
+            );
+            if result.is_ok() {
+                self.prune_leftover_shared(mode, object_path);
+            }
+            result
+        })?;
+        // Always `Some` once `with_locks` returned `Ok`; the fallback admits nobody, so a hook fails closed.
+        Ok(carried_read.unwrap_or_else(|| Arc::new(crate::policy::PreDeleteRead::deny_all())))
+    }
+
+    /// The refusals of the locked delete body, in its order, against the row stored now: existence, delete
+    /// authority, (cascading modes) the anchored verbs, preconditions, `pre_check`, the verbs the cascade may not
+    /// remove (ADR-0217, ADR-0219) and the governing anchor. It writes nothing and publishes nothing, so a refusal
+    /// leaves the store as it was. The caller holds the object's lock; an atomic commit runs this for every delete
+    /// before it writes any, with `departing` the other paths it deletes.
+    pub(crate) fn delete_checks_locked(
+        &self,
+        object_path: &str,
+        principal: &Principal,
+        mode: CascadeMode,
+        pre: Option<&crate::Preconditions>,
+        pre_check: &mut DeletePreStep<'_>,
+        departing: &std::collections::BTreeSet<String>,
+    ) -> std::result::Result<DeleteChecked, InvokeError> {
+        // restact#205: a store error is a fault (503), never an empty "absent".
+        let attrs = self
+            .store
+            .get_attrs(object_path)
+            .map_err(|_| InvokeError::Unavailable("the object store could not be read".to_string()))?;
+        if attrs.is_empty() {
+            return Err(InvokeError::NotFound);
+        }
+        let DeleteAuthority { read_set, can_read, anchor } = self.delete_authority(object_path, &attrs, principal)?;
+        let mut routes: Vec<String> = Vec::new();
+        let mut kept: Vec<String> = Vec::new();
+        let mut span = None;
+        if mode.cascades() {
+            // The definitions come from the STORE (not this node's registry), so one
+            // another node deployed is removed, and its authority checked, before this
+            // node has loaded it.
+            let recs = self.anchored_definitions(object_path)?;
+            routes = recs.iter().map(|r| r.route.clone()).collect();
+            if mode == CascadeMode::RefuseIfAnchored {
+                Self::refuse_anchored_definitions(&recs)?;
+            }
+            // ADR-0100 D4: `restact.object.delete` is recorded ONLY when the deleted object actually binds a
+            // verb here (a coupled-mode cascade), so a plain object's delete creates no such span.
+            span = (!routes.is_empty()).then(crate::telemetry::facade::object_delete_span);
+            // RefuseIfAnchored has returned above unless nothing is anchored, so these bind the data plane's cascade.
+            let _entered = span.as_ref().map(|s| s.enter());
+            if !recs.is_empty() {
+                self.cascade_object_authority(object_path, &attrs, principal, can_read)?;
+                self.cascade_verb_authority(object_path, &recs, principal, can_read)?;
+            }
+            // The verbs this delete may not remove: the elevated ones, or every one where the request asked.
+            let asked = mode == CascadeMode::RefuseAfterAuthority;
+            kept =
+                recs.iter().filter(|r| asked || r.runs_as_owner || r.invoker_grant).map(|r| r.route.clone()).collect();
+        }
+        // Conditional DELETE (ADR-0061, RFC 9110 13.2.1): the data-plane `If-Match` / `If-None-Match` run inside
+        // the lock, after the existence, delete-authority and (coupled mode) bound-verb authority gates, so a
+        // caller who may not delete gets `403` and an absent object `404`, never `400` or `412`.
+        if let Some(pre) = pre {
+            self.check_http_preconditions(object_path, principal, &attrs, pre)?;
+        }
+        pre_check(&attrs)?;
+        if !kept.is_empty() {
+            return Err(blocked_cascade_refusal(object_path, principal, mode, kept));
+        }
+        // ADR-0199: the last refusal, so only a caller every other check admits learns of it.
+        if anchor {
+            self.refuse_delete_of_governing_anchor(object_path, principal, departing)?;
+        }
+        Ok(DeleteChecked { attrs, read_set, routes, span, anchor })
+    }
+
+    /// The first effects of a delete the checks admitted: the `onDelete` boundary (restact#983), the tombstone of a
+    /// marked anchor (ADR-0158 D4) and the caller's `pre_step`, all before anything is removed. A fault here
+    /// refuses a delete that has removed nothing; a boundary or tombstone left by a later failure only withholds
+    /// more history.
+    pub(crate) fn delete_prepare_locked(
+        &self,
+        object_path: &str,
+        principal: &Principal,
+        checked: &DeleteChecked,
+        pre_step: &mut DeletePreStep<'_>,
+    ) -> std::result::Result<(), InvokeError> {
+        let _entered = checked.span.as_ref().map(|s| s.enter());
+        publish_delete_boundary(self, object_path, principal.subject.as_deref(), checked.read_set.clone())?;
+        self.write_tombstone(object_path, &checked.attrs)?;
+        pre_step(&checked.attrs)
+    }
+
+    /// The cascade of a delete that removes the verbs anchored at the object (and their shared state), after the
+    /// boundary. The store write happens FIRST and its error propagates (503 `unavailable`, as the
+    /// deploy-management plane's own handling): the registry entry and the peer notify are only touched after the
+    /// store accepts, so a refused delete never desyncs the in-memory cache from disk.
+    pub(crate) fn delete_cascade_locked(
+        &self,
+        mode: CascadeMode,
+        checked: &DeleteChecked,
+    ) -> std::result::Result<(), InvokeError> {
+        if !mode.cascades() {
+            return Ok(());
+        }
+        let _entered = checked.span.as_ref().map(|s| s.enter());
+        for route in &checked.routes {
+            let (op, v) = split_route(route);
+            let store_route = crate::registry::canonical_route(route);
+            self.store.delete_deployment(&store_route).map_err(|e| {
+                // `route` is the DEPLOYER's own chosen route, quoted with `{route:?}` (Debug).
+                tracing::error!(
+                    target: crate::telemetry::facade::TARGET_GUEST_WASM,
+                    "object-delete cascade: store refused to remove verb {route:?}: {e}"
+                );
+                InvokeError::Refused {
+                    code: "unavailable".into(),
+                    detail: "the durable store refused the write (see server log)".into(),
+                }
+            })?;
+            let (_, gone) = self.registry.remove_exact_gone(op, v);
+            self.drop_unreferenced(gone);
+            // Cascade the removal to peer nodes too (ADR-0050); no-op single-node.
+            self.coordinator.notify_registry_change(&store_route);
+            let def_path = split_route(&store_route).0.to_string();
+            self.prune_shared(&def_path);
+        }
+        Ok(())
+    }
+
     /// The page-token key (ADR-0071 A4), read by tests that open an issued token.
     #[cfg(test)]
     pub(crate) fn page_token_key(&self) -> &PageTokenKey {
@@ -1195,14 +1447,12 @@ impl ExecCtx {
     }
 
     /// Ordered, prefix-scoped, ACL-filtered object query — the security layer over
-    /// [`Store::query`](crate::store::Store::query). Fetch candidate rows in order,
-    /// drop the unaddressable / unreadable, apply the optional equality predicate on
-    /// READABLE attrs (a denied property never matches — no info leak), and OVER-FETCH
-    /// batches until the page (`limit`) fills or the store is exhausted (so ACL drops
-    /// after the store's `LIMIT` never silently truncate a page). Returns each object's
-    /// FULL readable map (callers project `readMask`) + the next cursor (`None` when
-    /// exhausted). Backs both `GET /act` (`object_list.rs`) and the native `query`
-    /// capability (ADR-0052).
+    /// [`Store::page_keys`](crate::store::Store::page_keys) and
+    /// [`Store::load_rows`](crate::store::Store::load_rows). Rows are examined in order, the unaddressable and
+    /// unreadable ones are dropped, the optional equality predicate applies to READABLE attrs (a denied
+    /// property never matches — no info leak), and loads go on until the page fills or the store is exhausted.
+    /// Returns each object's FULL readable map + the next cursor (`None` when exhausted). Backs the native
+    /// `query` capability (ADR-0052); `GET /act` is [`list_page`](Self::list_page).
     ///
     /// The continuation is a SEALED token (ADR-0071 amendment A1): `token` in, token out, bound
     /// to `plane`, the query and the caller; a token not issued for exactly this is
@@ -1305,6 +1555,7 @@ impl ExecCtx {
             token,
             principal,
             max_scan,
+            &ReadLimits::default(),
             MAX_QUERY_ANCESTOR_READS,
             None,
         )
@@ -1337,6 +1588,7 @@ impl ExecCtx {
             token,
             principal,
             max_scan,
+            &ReadLimits::default(),
             max_ancestor_reads,
             deadline,
         )
@@ -1348,9 +1600,9 @@ impl ExecCtx {
     ///
     /// `deadline` is the calling frame's wall limit: a host call is not interrupted by the epoch, so it is
     /// checked before every store batch and every row, and past it the call fails with
-    /// [`PageTokenError::DeadlinePassed`], never a short page. The store scan checks it too (Mem and Fs
-    /// before each row read), so the overrun is one store read plus one row's memoised ancestor walk (path
-    /// depth); on PostgreSQL, which ignores it inside a batch, one LIMIT-bounded round trip.
+    /// [`PageTokenError::DeadlinePassed`], never a short page. The store checks it too (Mem and Fs before each
+    /// row read, PostgreSQL between load statements), so the overrun is one store read, on PostgreSQL one
+    /// statement, plus one row's memoised ancestor walk (path depth).
     #[allow(clippy::too_many_arguments)]
     fn query_objects_bounded(
         &self,
@@ -1363,9 +1615,86 @@ impl ExecCtx {
         token: Option<&str>,
         principal: &Principal,
         max_scan: usize,
+        limits: &ReadLimits,
         max_ancestor_reads: usize,
         deadline: Option<std::time::Instant>,
     ) -> Result<(Vec<crate::store::QueryObject>, Option<String>), PageTokenError> {
+        let (rows, next) = self.registry.judged(|| {
+            self.query_page(
+                plane,
+                prefix,
+                order_by,
+                descending,
+                predicate,
+                limit,
+                token,
+                principal,
+                max_scan,
+                limits,
+                max_ancestor_reads,
+                deadline,
+                Projection::All,
+            )
+        })??;
+        Ok((rows.into_iter().map(|r| r.object).collect(), next))
+    }
+
+    /// A listing in path order (`GET /act` and the facet's `list_objects`): each row's member count and the
+    /// values `mask` names, so a page weighs only what it answers with. `filter` is an equality on a readable
+    /// member. Past `deadline` the scan fails with [`PageTokenError::DeadlinePassed`].
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn list_page(
+        &self,
+        prefix: &str,
+        filter: Option<(&str, &str)>,
+        mask: &std::collections::BTreeSet<String>,
+        limit: usize,
+        token: Option<&str>,
+        principal: &Principal,
+        deadline: Option<std::time::Instant>,
+    ) -> Result<(Vec<crate::store::ListedObject>, Option<String>), PageTokenError> {
+        let (rows, next) = self.registry.judged(|| {
+            self.query_page(
+                TokenPlane::Listing,
+                prefix,
+                None,
+                false,
+                filter,
+                limit,
+                token,
+                principal,
+                MAX_QUERY_SCAN,
+                &ReadLimits::default(),
+                MAX_QUERY_ANCESTOR_READS,
+                deadline,
+                Projection::Only { returned: mask, filter: filter.map(|(key, _)| key) },
+            )
+        })??;
+        let listed = rows
+            .into_iter()
+            .map(|r| crate::store::ListedObject { path: r.object.path, members: r.members, values: r.object.readable })
+            .collect();
+        Ok((listed, next))
+    }
+
+    /// The page loop. `project` is what each row keeps of its members; only an unordered scan narrows it.
+    #[allow(clippy::too_many_arguments)]
+    fn query_page(
+        &self,
+        plane: TokenPlane,
+        prefix: &str,
+        order_by: Option<&str>,
+        descending: bool,
+        predicate: Option<(&str, &str)>,
+        limit: usize,
+        token: Option<&str>,
+        principal: &Principal,
+        max_scan: usize,
+        limits: &ReadLimits,
+        max_ancestor_reads: usize,
+        deadline: Option<std::time::Instant>,
+        project: Projection<'_>,
+    ) -> Result<(Vec<PageRow>, Option<String>), PageTokenError> {
         // Every caller's prefix follows the listing grammar, checked before any store read so a refusal is no
         // timing probe of what lives under a path the caller cannot name (ADR-0028 L2, ADR-0071). It runs for both
         // planes: `GET /act`, a verb's `query` and a custom route's `RouteExecutor::query_objects` all land here.
@@ -1390,7 +1719,7 @@ impl ExecCtx {
         // is ordered as ABSENT unless EVERY declaration of it is instance-scoped and has a
         // read ACL that STATICALLY admits this caller (`shared` state is never part of an
         // instance representation; a hidden, or row-dependent `owner`/`prop:` ACL needs the
-        // row). Otherwise each row is placed by what this caller may read on it (`query_objects_placed`),
+        // row). Otherwise each row is placed by what this caller may read on it (`query_placed`),
         // on every store: a row the filter hid the column from orders as absent, with order-value `text("")`.
         if order_by.is_some_and(is_reserved_property) {
             return Ok((Vec::new(), None));
@@ -1402,7 +1731,7 @@ impl ExecCtx {
         // ADR-0087 D4: while a mount is configured, `value` never orders a page (a slot's
         // pre-mount value would rank its row).
         let mount_value = order_by == Some("value") && self.secrets_mount_pattern.is_some();
-        // A row is judged by the declaration that covers its own path, so a denying declaration elsewhere
+        // A row is judged by the declarations that cover its own path, so a denying declaration elsewhere
         // hides nothing from an uncovered row: `text("")` is reported per row, where the filter hid the column.
         if let Some(col) = order_by {
             let admitted = !mount_value && decls.iter().all(|d| d.statically_admits_member_read(principal));
@@ -1415,7 +1744,7 @@ impl ExecCtx {
                     subject: principal.subject.as_deref(),
                     placed: Some(crate::page_token::caller_digest(principal)),
                 };
-                return self.query_objects_placed(
+                return self.query_placed(
                     plane,
                     &identity,
                     col,
@@ -1423,6 +1752,7 @@ impl ExecCtx {
                     token,
                     principal,
                     max_scan,
+                    limits,
                     max_ancestor_reads,
                     deadline,
                     reads_at_start,
@@ -1444,23 +1774,31 @@ impl ExecCtx {
             subject: principal.subject.as_deref(),
             placed: None,
         };
-        let cursor = match token {
-            Some(t) => Some(self.page_token_key.open(plane, &identity, t)?),
+        let mut cur = match token {
+            Some(t) => self.resume_point(plane, plane_label, &identity, t, deadline)?,
             None => None,
         };
-        let want = if limit == 0 { usize::MAX } else { limit + 1 };
-        let batch = if limit == 0 { 0 } else { want.saturating_mul(2).max(64) };
+        // Rows examined between two fresh starts of the counted ancestor reads; 0 never starts afresh.
+        let batch = if limit == 0 { 0 } else { limit.saturating_add(1).saturating_mul(2).max(64) };
         // A store whose ordered scan reads the whole prefix per call spends the same reads on any batch, so
-        // one call asks for every row the scan cap can still use (+1 to see the cap row) instead of
-        // repeating that scan per ACL batch (ADR-0077).
+        // one call asks for every key the scan cap can still use (+1 to see the cap row) instead of
+        // repeating that scan per batch (ADR-0077).
         let one_ordered_batch = limit > 0 && order_by.is_some() && self.store.ordered_query_scans_prefix();
-        let mut out: Vec<crate::store::QueryObject> = Vec::new();
-        let mut cur = cursor;
+        let load_bytes = if order_by.is_some() { limits.ordered_batch } else { limits.path_batch };
+        // One load asks for up to a batch of rows, and about twice what was used after it stopped early.
+        let most = if batch == 0 { usize::MAX } else { batch };
+        let mut ask = most;
+        ancestor_memo_clear();
+        ancestor_memo_bound(limits.memo);
+        let mut out: Vec<PageRow> = Vec::new();
+        let mut page_bytes = HeldBytes::default();
         let mut scanned = 0usize;
-        // (rank, order_value, path) of the last candidate examined — the resume point if capped.
-        let mut last_seen: Option<(u8, String, String)> = None;
+        // The last key examined: the resume point of a capped page.
+        let mut last_seen: Option<crate::store::PageKey> = None;
         let pred = predicate.map(|(k, v)| crate::store::PredMatcher::new(k, v));
         let mut capped = false;
+        // A further readable row exists and the page takes no more.
+        let mut more = false;
         // Fixed text only, never a prefix: which bound ended the page.
         let mut reason = "scan";
         'fetch: loop {
@@ -1471,119 +1809,101 @@ impl ExecCtx {
                 descending,
                 predicate: None, // applied below on READABLE attrs (ACL-safe)
                 limit: if one_ordered_batch { max_scan.saturating_sub(scanned).saturating_add(1) } else { batch },
-                cursor: cur.clone(),
+                cursor: cur.take(),
                 deadline,
             };
-            // ADR-0100 D4: `restact.store.op` (`op="list"`) wraps ONLY the
-            // raw store batch fetch — scoped tightly so it exits BEFORE the
-            // per-row ACL filtering below (`read_object_from_attrs` mints its
-            // own `restact.policy` span per row), keeping `restact.policy` a
-            // direct child of `restact.auth`, not nested under
-            // `restact.store.op`.
-            let (rows, next) = {
-                let span = crate::telemetry::facade::store_op_span(self.store.backend_tag(), "list");
-                let _entered = span.enter();
-                let op_start = std::time::Instant::now();
-                let query_result = self.store.query(&q);
-                crate::telemetry::facade::record_store_op_duration(
-                    self.store.backend_tag(),
-                    "list",
-                    query_result.is_ok(),
-                    op_start.elapsed().as_secs_f64(),
-                );
-                match query_result {
-                    Ok(r) => r,
-                    Err(e) => {
-                        // A scan the deadline cut short is a timeout, not a store fault.
-                        wall_check(deadline).map_err(|_| PageTokenError::DeadlinePassed)?;
-                        // A store error is an error, not a short page: a first page with no rows
-                        // and no token cannot be told apart from an empty listing. It is logged
-                        // with its cause. Stdout is sacred on the worker path, so this is a
-                        // `tracing` event on stderr (conditional on `RESTACT_LOG`), never stdout.
-                        tracing::error!(
-                            target: crate::telemetry::facade::TARGET_GUEST_WASM,
-                            "{} store_error plane={} err={e}",
-                            crate::telemetry::facade::LOG_QUERY,
-                            plane_label
-                        );
+            let (keys, next) = self.listing_call(plane_label, deadline, || self.store.page_keys(&q))?;
+            let mut rest = keys.as_slice();
+            while !rest.is_empty() {
+                let (examined, after, rows, _held) =
+                    self.load_keys(plane_label, rest, &mut ask, most, load_bytes, deadline)?;
+                rest = after;
+                let mut rows = rows.into_iter().peekable();
+                for key in examined {
+                    wall_check(deadline).map_err(|_| PageTokenError::DeadlinePassed)?;
+                    if batch > 0 && scanned > 0 && scanned.is_multiple_of(batch) {
+                        ancestor_memo_new_window();
+                    }
+                    // restact#458: every key the store hands back spends the scan cap and
+                    // advances the resume point, addressable or not (a prefix scan over
+                    // host-reserved rows must not walk them for free).
+                    if scanned >= max_scan {
+                        capped = true;
+                        reason = "scan";
+                        break 'fetch;
+                    }
+                    if scanned > 0 && ancestor_memo_misses().saturating_sub(reads_at_start) >= max_ancestor_reads {
+                        capped = true;
+                        reason = "ancestor_reads";
+                        break 'fetch;
+                    }
+                    scanned += 1;
+                    last_seen = Some(key.clone());
+                    let Some(row) = rows.next_if(|r| r.path == key.path) else { continue };
+                    // A record that moved in the order since its key was read is a later page's, or none's.
+                    if order_by.is_some() && crate::store::PageKey::of(order_by, &row.path, &row.attrs) != *key {
+                        continue;
+                    }
+                    if !is_addressable_object_path(&row.path) {
+                        continue;
+                    }
+                    let has_col = order_by.is_some_and(|col| row.attrs.contains_key(col));
+                    let owner_is_caller = row.attrs.str_of("$owner") == Some(principal.label());
+                    // A row whose walk faulted is omitted (the fault is logged); the page is a
+                    // best-effort listing, unlike a single-object read.
+                    let Ok(Members::Readable(mut readable, holders, members, _)) =
+                        self.read_members(&row.path, Cow::Owned(row.attrs), principal, Keep::Unbounded, project)
+                    else {
+                        continue;
+                    };
+                    // Owner-empty rule: an object with no readable property is listed only
+                    // to its owner (matches `list_objects_op`'s invariant).
+                    if members == 0 && !owner_is_caller {
+                        continue;
+                    }
+                    if pred.as_ref().is_some_and(|p| !p.matches(&readable)) {
+                        continue;
+                    }
+                    // ADR-0083 half 1: each row surviving ACL + predicate filtering is an
+                    // object this call actually read (covers the `verb-object-query`
+                    // fast path, ADR-0071; a no-op for the shared `GET /act` listing use,
+                    // which never runs inside a request context — see `observe_read`).
+                    observe_read(&row.path);
+                    // restact#449: an inherited value in the row depends on its holder.
+                    holders.iter().for_each(|h| observe_read(h));
+                    // Fail closed if a column the gate kept is hidden on this row (only a redeploy
+                    // racing the scan can do that): its raw value would rank and label the row.
+                    if has_col && !order_by.is_some_and(|col| readable.contains_key(col)) {
                         return Err(PageTokenError::StoreUnavailable);
                     }
-                }
-            };
-            // The memo must not outlive the batch: every ancestor read below follows this row fetch.
-            ancestor_memo_clear();
-            if rows.is_empty() {
-                break 'fetch;
-            }
-            for (row_index, row) in rows.iter().enumerate() {
-                wall_check(deadline).map_err(|_| PageTokenError::DeadlinePassed)?;
-                // The ancestor memo ends where the batched path's batches end, so the read cap stops a page at
-                // the same row on every backend.
-                if one_ordered_batch && row_index > 0 && row_index % batch == 0 {
-                    ancestor_memo_clear();
-                }
-                // restact#458: every row the store hands back spends the scan cap and
-                // advances the resume point, addressable or not (a prefix scan over
-                // host-reserved rows must not walk them for free).
-                if scanned >= max_scan {
-                    capped = true;
-                    reason = "scan";
-                    break 'fetch;
-                }
-                if scanned > 0 && ancestor_memo_misses().saturating_sub(reads_at_start) >= max_ancestor_reads {
-                    capped = true;
-                    reason = "ancestor_reads";
-                    break 'fetch;
-                }
-                scanned += 1;
-                // Order value from RAW attrs, by design: the gate above has already
-                // dropped `order_by` unless the caller may see that column on every
-                // row, so a raw value here is never one the caller cannot read.
-                let (order_rank, order_value) = match order_by {
-                    Some(col) => crate::store::order_key(row.attrs.get(col)),
-                    None => (1, row.path.clone()),
-                };
-                last_seen = Some((order_rank, order_value.clone(), row.path.clone()));
-                if !is_addressable_object_path(&row.path) {
-                    continue;
-                }
-                // A row whose walk faulted is omitted (the fault is logged); the page is a
-                // best-effort listing, unlike a single-object read.
-                let Ok(Some((readable, holders))) = self.read_object_from_attrs_held(&row.path, &row.attrs, principal)
-                else {
-                    continue;
-                };
-                // Owner-empty rule: an object with no readable property is listed only
-                // to its owner (matches `list_objects_op`'s invariant).
-                if readable.is_empty() {
-                    let owned = row.attrs.str_of("$owner") == Some(principal.label());
-                    if !owned {
-                        continue;
+                    if limit > 0 && out.len() == limit {
+                        more = true;
+                        break 'fetch;
                     }
-                }
-                if let Some(p) = &pred {
-                    if !p.matches(&readable) {
-                        continue;
+                    // The STORED value, by design: the gate above has already dropped `order_by`
+                    // unless the caller may see that column on every row, and an inherited value
+                    // does not order.
+                    let (order_rank, order_value) = match order_by {
+                        Some(col) => crate::store::order_key(readable.get(col).filter(|_| has_col)),
+                        None => (1, row.path.clone()),
+                    };
+                    // Under path order the cursor carries no order value, so the reported one is free to be absent.
+                    let order_value = if hidden_col.is_some_and(|col| !readable.contains_key(col)) {
+                        String::new()
+                    } else {
+                        order_value
+                    };
+                    project.after_filter(&mut readable);
+                    let object = crate::store::QueryObject { path: row.path, readable, order_value, order_rank };
+                    let weight = page_weight(&object);
+                    // The first row always fits.
+                    if !out.is_empty() && page_bytes.bytes().saturating_add(weight) > limits.page {
+                        more = true;
+                        reason = "bytes";
+                        break 'fetch;
                     }
-                }
-                // ADR-0083 half 1: each row surviving ACL + predicate filtering is an
-                // object this call actually read (covers the `verb-object-query`
-                // fast path, ADR-0071; a no-op for the shared `GET /act` listing use,
-                // which never runs inside a request context — see `observe_read`).
-                observe_read(&row.path);
-                // restact#449: an inherited value in the row depends on its holder.
-                holders.iter().for_each(|h| observe_read(h));
-                // Fail closed if a column the gate kept is hidden on this row (only a redeploy
-                // racing the scan can do that): its raw value would rank and label the row.
-                if order_by.is_some_and(|col| row.attrs.contains_key(col) && !readable.contains_key(col)) {
-                    return Err(PageTokenError::StoreUnavailable);
-                }
-                // Under path order the cursor carries no order value, so the reported one is free to be absent.
-                let order_value =
-                    if hidden_col.is_some_and(|col| !readable.contains_key(col)) { String::new() } else { order_value };
-                out.push(crate::store::QueryObject { path: row.path.clone(), readable, order_value, order_rank });
-                if out.len() >= want {
-                    break 'fetch;
+                    page_bytes.add(weight);
+                    out.push(PageRow { object, members });
                 }
             }
             if next.is_none() {
@@ -1591,48 +1911,125 @@ impl ExecCtx {
             }
             cur = next;
         }
-        // We fetched one beyond `limit` → there is a next page; trim and emit a cursor.
-        if limit > 0 && out.len() > limit {
-            out.truncate(limit);
-            // After `truncate(limit)` with `limit > 0`, `out` is non-empty, so `.last()`
-            // is `Some` — `.map` yields exactly the `Option<Cursor>` we want (no panic).
-            let next_cur = out
-                .last()
-                .map(|last| {
-                    let pos =
-                        crate::store::Cursor::with_rank(last.order_value.clone(), last.path.clone(), last.order_rank);
-                    self.page_token_key.seal(plane, &identity, &pos)
-                })
-                .transpose()?;
-            Ok((out, next_cur))
-        } else if capped {
-            // Short page because the scan cap was hit, not because the data is exhausted:
-            // emit a cursor at the last examined row so the caller continues the scan.
-            // A `tracing` event on stderr (conditional on `RESTACT_LOG`; worker
-            // stdout is sacred, so never stdout) so a low-yield query that keeps
-            // hitting the cap is observable rather than a silent latency floor.
-            tracing::warn!(
-                target: crate::telemetry::facade::TARGET_GUEST_WASM,
-                "{} scan_cap_hit plane={} reason={reason} scanned={scanned} returned={}",
-                crate::telemetry::facade::LOG_QUERY,
-                plane_label,
-                out.len()
-            );
-            // Sealed (ADR-0071 A1/A6): the position is still the last row EXAMINED, readable
-            // or not, so a long unreadable run keeps advancing, but the token hides it.
-            let next_cur = last_seen
-                .map(|(rank, order_value, path)| {
-                    self.page_token_key.seal(
-                        plane,
-                        &identity,
-                        &crate::store::Cursor::with_rank(order_value, path, rank),
-                    )
-                })
-                .transpose()?;
-            Ok((out, next_cur))
-        } else {
-            Ok((out, None))
+        // Why a page ended short of the data is logged, so a low-yield query that keeps hitting a bound is
+        // observable rather than a silent latency floor. Worker stdout is sacred, so a `tracing` event.
+        if capped || reason == "bytes" {
+            log_short_page(plane_label, reason, scanned, out.len());
         }
+        // Sealed (ADR-0071 A1/A6). A capped page resumes past the last row EXAMINED, readable or not, so a
+        // long unreadable run keeps advancing; its token hides that row and its size.
+        let next_cur = if more {
+            out.last().map(|last| self.page_token_key.seal(plane, &identity, &last.cursor())).transpose()?
+        } else if capped {
+            last_seen.map(|key| self.page_token_key.seal_capped(plane, &identity, &key)).transpose()?
+        } else {
+            None
+        };
+        Ok((out, next_cur))
+    }
+
+    /// One store call of a listing, under the `op="list"` span and metric. A failure is logged with its cause
+    /// and is no page: an empty one cannot be told apart from an empty listing.
+    fn listing_call<T>(
+        &self,
+        plane: &'static str,
+        deadline: Option<std::time::Instant>,
+        call: impl FnOnce() -> std::io::Result<T>,
+    ) -> Result<T, PageTokenError> {
+        // ADR-0100 D4: the span covers only the store call, so the per-row `restact.policy` spans stay
+        // direct children of `restact.auth`.
+        let span = crate::telemetry::facade::store_op_span(self.store.backend_tag(), "list");
+        let _entered = span.enter();
+        let op_start = std::time::Instant::now();
+        let result = call();
+        crate::telemetry::facade::record_store_op_duration(
+            self.store.backend_tag(),
+            "list",
+            result.is_ok(),
+            op_start.elapsed().as_secs_f64(),
+        );
+        result.map_err(|e| {
+            // A scan the deadline cut short is a timeout, not a store fault.
+            if wall_check(deadline).is_err() {
+                return PageTokenError::DeadlinePassed;
+            }
+            // Stderr only (conditional on `RESTACT_LOG`): worker stdout is sacred.
+            tracing::error!(
+                target: crate::telemetry::facade::TARGET_GUEST_WASM,
+                "{} store_error plane={plane} err={e}",
+                crate::telemetry::facade::LOG_QUERY,
+            );
+            PageTokenError::StoreUnavailable
+        })
+    }
+
+    /// One [`Store::load_rows`](crate::store::Store::load_rows): how many of `paths` it covers, the rows, and what
+    /// they hold.
+    fn load_prefix(
+        &self,
+        paths: &[String],
+        bytes: usize,
+        deadline: Option<std::time::Instant>,
+    ) -> std::io::Result<(usize, Vec<crate::store::QueryRow>, HeldBytes)> {
+        let (rows, covered) = self.store.load_rows(paths, bytes, deadline)?;
+        // A held record or note never judges a row loaded after it.
+        ancestor_memo_drop_held();
+        let loaded = HeldBytes::of(rows.iter().map(|r| crate::store::row_parsed_size(&r.attrs)).sum());
+        Ok((covered, rows, loaded))
+    }
+
+    /// One load of a listing, asking for up to `ask` records, which then follows what this load covered.
+    /// Returns the keys it covers, the keys still to load, the records and what they hold.
+    #[allow(clippy::type_complexity)]
+    fn load_keys<'k>(
+        &self,
+        plane: &'static str,
+        keys: &'k [crate::store::PageKey],
+        ask: &mut usize,
+        most: usize,
+        bytes: usize,
+        deadline: Option<std::time::Instant>,
+    ) -> Result<
+        (&'k [crate::store::PageKey], &'k [crate::store::PageKey], Vec<crate::store::QueryRow>, HeldBytes),
+        PageTokenError,
+    > {
+        wall_check(deadline).map_err(|_| PageTokenError::DeadlinePassed)?;
+        let paths: Vec<String> = keys.iter().take(*ask).map(|k| k.path.clone()).collect();
+        let (covered, rows, held) = self.listing_call(plane, deadline, || self.load_prefix(&paths, bytes, deadline))?;
+        *ask = if covered < paths.len() { covered.saturating_mul(2) } else { ask.saturating_mul(2).min(most) };
+        let (examined, rest) = keys.split_at(covered);
+        Ok((examined, rest, rows, held))
+    }
+
+    /// Where `token` resumes; `None` is the start. A capped token holds a long sort value cut, so its row is
+    /// read for the whole of it. A row that changed since resumes before every value sharing the cut, which
+    /// may repeat rows and skips none.
+    fn resume_point(
+        &self,
+        plane: TokenPlane,
+        plane_label: &'static str,
+        identity: &QueryIdentity<'_>,
+        token: &str,
+        deadline: Option<std::time::Instant>,
+    ) -> Result<Option<crate::store::Cursor>, PageTokenError> {
+        use crate::store::{Cursor, PageKey};
+        let key = match self.page_token_key.open_position(plane, identity, token)? {
+            Position::After(cursor) => return Ok(Some(cursor)),
+            Position::Capped(key) => key,
+        };
+        let Some(col) = identity.order_by else { return Ok(Some(Cursor::new(key.path.clone(), key.path))) };
+        if key.digest.is_none() {
+            return Ok(Some(Cursor::with_rank(key.value, key.path, key.rank)));
+        }
+        wall_check(deadline).map_err(|_| PageTokenError::DeadlinePassed)?;
+        let attrs = self.listing_call(plane_label, deadline, || self.store.get_attrs(&key.path))?;
+        if PageKey::of(Some(col), &key.path, &attrs) == key {
+            let (rank, value) = crate::store::order_key(attrs.get(col));
+            return Ok(Some(Cursor::with_rank(value, key.path, rank)));
+        }
+        // Only a string is cut. Descending, the place before all of them is the least string past them.
+        let bound = if identity.descending { crate::store::prefix_upper_bound(&key.value) } else { Some(key.value) };
+        Ok(bound.map(|value| Cursor::with_rank(value, "", 1)))
     }
 
     /// A query ordered by `col` where this caller's read of `col` depends on the row (an owner or `prop:`
@@ -1641,11 +2038,13 @@ impl ExecCtx {
     /// Descending reverses the whole order, the path tie-break included.
     ///
     /// The first row of the order can be any row, so the prefix is examined in path order and only the
-    /// page's window is kept. Past the scan or ancestor-read bound there is no honest short page (a
-    /// cursor into an order not yet seen), so the call fails `ScanBound` instead of ending a page early.
-    /// The token carries the effective key only, never a stored value the caller may not read.
+    /// page's window is kept: the longest head of the readable rows past the token that fits the row count
+    /// and `limits.window`, whatever the order they were found in. Past the scan or ancestor-read bound
+    /// there is no honest short page (a cursor into an order not yet seen), so the call fails `ScanBound`
+    /// instead of ending a page early. The token carries the effective key only, never a stored value the
+    /// caller may not read.
     #[allow(clippy::too_many_arguments)]
-    fn query_objects_placed(
+    fn query_placed(
         &self,
         plane: TokenPlane,
         identity: &QueryIdentity<'_>,
@@ -1654,12 +2053,12 @@ impl ExecCtx {
         token: Option<&str>,
         principal: &Principal,
         max_scan: usize,
+        limits: &ReadLimits,
         max_ancestor_reads: usize,
         deadline: Option<std::time::Instant>,
         reads_at_start: usize,
-    ) -> Result<(Vec<crate::store::QueryObject>, Option<String>), PageTokenError> {
-        type Key = (u8, String, String);
-        let after: Option<Key> = match token {
+    ) -> Result<(Vec<PageRow>, Option<String>), PageTokenError> {
+        let after: Option<RowPlace> = match token {
             Some(t) => {
                 let c = self.page_token_key.open(plane, identity, t)?;
                 Some((c.rank, c.order_value, c.path))
@@ -1667,19 +2066,30 @@ impl ExecCtx {
             None => None,
         };
         let descending = identity.descending;
-        let cmp = |a: &Key, b: &Key| {
-            let o = crate::store::cmp_keys(a, b);
+        let cmp = |a: (u8, &str, &str), b: (u8, &str, &str)| {
+            let o = crate::store::cmp_parts(a, b);
             if descending {
                 o.reverse()
             } else {
                 o
             }
         };
-        let want = if limit == 0 { usize::MAX } else { limit + 1 };
+        let plane_label = match plane {
+            TokenPlane::Listing => "listing",
+            TokenPlane::Query => "query",
+        };
+        let want = if limit == 0 { usize::MAX } else { limit.saturating_add(1) };
         let pred = identity.predicate.map(|(k, v)| crate::store::PredMatcher::new(k, v));
-        let mut window: Vec<(Key, crate::store::QueryObject)> = Vec::new();
+        // Kept sorted.
+        let mut window: Vec<PageRow> = Vec::new();
+        let mut window_bytes = HeldBytes::default();
+        // The first place dropped for want of room: a row at it or past it is not on this page.
+        let mut dropped: Option<RowPlace> = None;
         let mut cur: Option<crate::store::Cursor> = None;
         let mut scanned = 0usize;
+        let mut ask = PLACED_BATCH;
+        ancestor_memo_clear();
+        ancestor_memo_bound(limits.memo);
         loop {
             wall_check(deadline).map_err(|_| PageTokenError::DeadlinePassed)?;
             let q = crate::store::Query {
@@ -1687,88 +2097,76 @@ impl ExecCtx {
                 order_by: None,
                 descending: false,
                 predicate: None,
-                limit: 256,
-                cursor: cur.clone(),
+                limit: PLACED_BATCH,
+                cursor: cur.take(),
                 deadline,
             };
-            let (rows, next) = {
-                let span = crate::telemetry::facade::store_op_span(self.store.backend_tag(), "list");
-                let _entered = span.enter();
-                let op_start = std::time::Instant::now();
-                let result = self.store.query(&q);
-                crate::telemetry::facade::record_store_op_duration(
-                    self.store.backend_tag(),
-                    "list",
-                    result.is_ok(),
-                    op_start.elapsed().as_secs_f64(),
-                );
-                match result {
-                    Ok(r) => r,
-                    Err(e) => {
-                        wall_check(deadline).map_err(|_| PageTokenError::DeadlinePassed)?;
-                        tracing::error!(
+            let (keys, next) = self.listing_call("placed", deadline, || self.store.page_keys(&q))?;
+            let mut rest = keys.as_slice();
+            while !rest.is_empty() {
+                let (examined, later, rows, _held) =
+                    self.load_keys("placed", rest, &mut ask, PLACED_BATCH, limits.path_batch, deadline)?;
+                rest = later;
+                let mut rows = rows.into_iter().peekable();
+                for key in examined {
+                    wall_check(deadline).map_err(|_| PageTokenError::DeadlinePassed)?;
+                    if scanned > 0 && scanned.is_multiple_of(PLACED_BATCH) {
+                        ancestor_memo_new_window();
+                    }
+                    if scanned >= max_scan
+                        || (scanned > 0 && ancestor_memo_misses().saturating_sub(reads_at_start) >= max_ancestor_reads)
+                    {
+                        tracing::warn!(
                             target: crate::telemetry::facade::TARGET_GUEST_WASM,
-                            "{} store_error plane=placed err={e}",
+                            "{} scan_bound_hit plane={plane_label} scanned={scanned}",
                             crate::telemetry::facade::LOG_QUERY,
                         );
-                        return Err(PageTokenError::StoreUnavailable);
+                        return Err(PageTokenError::ScanBound);
                     }
-                }
-            };
-            ancestor_memo_clear();
-            if rows.is_empty() {
-                break;
-            }
-            for row in &rows {
-                wall_check(deadline).map_err(|_| PageTokenError::DeadlinePassed)?;
-                if scanned >= max_scan
-                    || (scanned > 0 && ancestor_memo_misses().saturating_sub(reads_at_start) >= max_ancestor_reads)
-                {
-                    tracing::warn!(
-                        target: crate::telemetry::facade::TARGET_GUEST_WASM,
-                        "{} scan_bound_hit plane={} scanned={scanned}",
-                        crate::telemetry::facade::LOG_QUERY,
-                        match plane {
-                            TokenPlane::Listing => "listing",
-                            TokenPlane::Query => "query",
-                        }
-                    );
-                    return Err(PageTokenError::ScanBound);
-                }
-                scanned += 1;
-                if !is_addressable_object_path(&row.path) {
-                    continue;
-                }
-                let Ok(Some((readable, holders))) = self.read_object_from_attrs_held(&row.path, &row.attrs, principal)
-                else {
-                    continue;
-                };
-                if readable.is_empty() && row.attrs.str_of("$owner") != Some(principal.label()) {
-                    continue;
-                }
-                if pred.as_ref().is_some_and(|p| !p.matches(&readable)) {
-                    continue;
-                }
-                observe_read(&row.path);
-                holders.iter().for_each(|h| observe_read(h));
-                // The stored value, not an inherited or shown one; a row whose column the caller may not
-                // read is absent.
-                let (order_rank, order_value) = if readable.contains_key(col) {
-                    crate::store::order_key(row.attrs.get(col))
-                } else {
-                    (1, String::new())
-                };
-                let key: Key = (order_rank, order_value.clone(), row.path.clone());
-                if after.as_ref().is_some_and(|a| cmp(&key, a) != std::cmp::Ordering::Greater) {
-                    continue;
-                }
-                window.push((
-                    key,
-                    crate::store::QueryObject { path: row.path.clone(), readable, order_value, order_rank },
-                ));
-                if want != usize::MAX && window.len() >= want.saturating_mul(2) {
-                    window.sort_by(|a, b| cmp(&a.0, &b.0));
-                    window.truncate(want);
+                    scanned += 1;
+                    let Some(row) = rows.next_if(|r| r.path == key.path) else { continue };
+                    if !is_addressable_object_path(&row.path) {
+                        continue;
+                    }
+                    let has_col = row.attrs.contains_key(col);
+                    let owner_is_caller = row.attrs.str_of("$owner") == Some(principal.label());
+                    let Ok(Members::Readable(readable, holders, members, _)) = self.read_members(
+                        &row.path,
+                        Cow::Owned(row.attrs),
+                        principal,
+                        Keep::Unbounded,
+                        Projection::All,
+                    ) else {
+                        continue;
+                    };
+                    if members == 0 && !owner_is_caller {
+                        continue;
+                    }
+                    if pred.as_ref().is_some_and(|p| !p.matches(&readable)) {
+                        continue;
+                    }
+                    observe_read(&row.path);
+                    holders.iter().for_each(|h| observe_read(h));
+                    // The stored value, not an inherited or shown one; a row whose column the caller may not
+                    // read is absent.
+                    let (order_rank, order_value) = crate::store::order_key(readable.get(col).filter(|_| has_col));
+                    let object = crate::store::QueryObject { path: row.path, readable, order_value, order_rank };
+                    let row = PageRow { object, members };
+                    let side = |of: &RowPlace| cmp(row.place(), (of.0, &of.1, &of.2));
+                    if after.as_ref().is_some_and(|a| side(a) != std::cmp::Ordering::Greater)
+                        || dropped.as_ref().is_some_and(|d| side(d) != std::cmp::Ordering::Less)
+                    {
+                        continue;
+                    }
+                    let at = window.partition_point(|kept| cmp(kept.place(), row.place()) == std::cmp::Ordering::Less);
+                    window_bytes.add(page_weight(&row.object));
+                    window.insert(at, row);
+                    // At least one row stays.
+                    while window.len() > want || (window.len() > 1 && window_bytes.bytes() > limits.window) {
+                        let Some(last) = window.pop() else { break };
+                        window_bytes.give_back(page_weight(&last.object));
+                        dropped = Some((last.object.order_rank, last.object.order_value, last.object.path));
+                    }
                 }
             }
             if next.is_none() {
@@ -1776,21 +2174,28 @@ impl ExecCtx {
             }
             cur = next;
         }
-        window.sort_by(|a, b| cmp(&a.0, &b.0));
-        let mut out: Vec<crate::store::QueryObject> = window.into_iter().map(|(_, o)| o).collect();
-        if limit > 0 && out.len() > limit {
-            out.truncate(limit);
-            let next_cur = out
-                .last()
-                .map(|last| {
-                    let pos =
-                        crate::store::Cursor::with_rank(last.order_value.clone(), last.path.clone(), last.order_rank);
-                    self.page_token_key.seal(plane, identity, &pos)
-                })
-                .transpose()?;
-            return Ok((out, next_cur));
+        // The page ends where a plain column's does: at the row count, or before the row that passes the bytes.
+        let mut total = 0usize;
+        let fit = window
+            .iter()
+            .take(if limit == 0 { usize::MAX } else { limit })
+            .enumerate()
+            .take_while(|(at, row)| {
+                total = total.saturating_add(page_weight(&row.object));
+                *at == 0 || total <= limits.page
+            })
+            .count();
+        let more = dropped.is_some() || fit < window.len();
+        window.truncate(fit);
+        if more && (limit == 0 || fit < limit) {
+            log_short_page(plane_label, "bytes", scanned, fit);
         }
-        Ok((out, None))
+        let next_cur = if more {
+            window.last().map(|last| self.page_token_key.seal(plane, identity, &last.cursor())).transpose()?
+        } else {
+            None
+        };
+        Ok((window, next_cur))
     }
 
     /// Read a bare object's instance-scoped representation as a name→value map,
@@ -1809,20 +2214,74 @@ impl ExecCtx {
         object_path: &str,
         principal: &Principal,
     ) -> std::result::Result<Option<crate::store::Attrs>, InvokeError> {
-        // Reserved internal keys (e.g. `@shared/<def>`) are not addressable
-        // objects; reading one directly would bypass the declaring property's
-        // ACL (ADR-0023 / review C1+C2).
-        if !is_addressable_object_path(object_path) {
+        self.registry.judged(|| -> std::result::Result<_, InvokeError> {
+            // Reserved internal keys (e.g. `@shared/<def>`) are not addressable
+            // objects; reading one directly would bypass the declaring property's
+            // ACL (ADR-0023 / review C1+C2).
+            if !is_addressable_object_path(object_path) {
+                return Ok(None);
+            }
+            let attrs = self.store.get_attrs(object_path).map_err(|e| store_fault(object_path, "read", &e))?;
+            self.read_object_from_attrs(object_path, &attrs, principal)
+        })?
+    }
+
+    /// [`read_object_checked`](Self::read_object_checked) that also names the members with a value `principal` may
+    /// not read, stored, inherited or default, from the same store reads, for a caller to which "no value" and
+    /// "not readable" differ. The names are for the host's own checks and log, never an answer.
+    pub(crate) fn read_object_withheld(
+        &self,
+        object_path: &str,
+        principal: &Principal,
+    ) -> std::result::Result<Option<(crate::store::Attrs, Vec<Withheld>)>, InvokeError> {
+        self.registry.judged(|| -> std::result::Result<_, InvokeError> {
+            if !is_addressable_object_path(object_path) {
+                return Ok(None);
+            }
+            let attrs = self.store.get_attrs(object_path).map_err(|e| store_fault(object_path, "read", &e))?;
+            self.read_withheld_from(object_path, &attrs, principal)
+        })?
+    }
+
+    fn read_withheld_from(
+        &self,
+        object_path: &str,
+        attrs: &crate::store::Attrs,
+        principal: &Principal,
+    ) -> std::result::Result<Option<(crate::store::Attrs, Vec<Withheld>)>, InvokeError> {
+        let Members::Readable(readable, _, _, hidden) =
+            self.read_members(object_path, Cow::Borrowed(attrs), principal, Keep::Bounded, Projection::All)?
+        else {
             return Ok(None);
-        }
-        let attrs = self.store.get_attrs(object_path).map_err(|e| store_fault(object_path, "read", &e))?;
-        self.read_object_from_attrs(object_path, &attrs, principal)
+        };
+        let mut withheld = self.withheld_members(object_path, attrs, &readable);
+        withheld.extend(hidden);
+        Ok(Some((readable, withheld)))
+    }
+
+    /// The stored members a read of `attrs` as `readable` left out. Reserved names and a mount's `value` are never
+    /// part of a representation, so they are not withheld from anyone in particular.
+    fn withheld_members(
+        &self,
+        object_path: &str,
+        attrs: &crate::store::Attrs,
+        readable: &crate::store::Attrs,
+    ) -> Vec<Withheld> {
+        attrs
+            .keys()
+            .filter(|name| {
+                !readable.contains_key(*name)
+                    && !is_reserved_property(name)
+                    && !crate::secrets::is_mount_value_member(self.secrets_mount_pattern.as_deref(), object_path, name)
+            })
+            .map(|name| Withheld { name: name.clone(), place: Place::Record })
+            .collect()
     }
 
     /// Would a direct read of the object at `path` (stored attrs `attrs`, ACL owner
     /// `acl_owner`) return the stored member `name` to `principal`? The one member
-    /// gate: the declaration resolved registry-wide, `shared` state never part of an
-    /// instance representation, the read ACL evaluated against the object's own
+    /// gate: the rule resolved registry-wide, `shared` state never part of an
+    /// instance representation, every read list evaluated against the object's own
     /// attrs. An undeclared name is public. Does not apply the object-level
     /// `$policy.read` gate; callers do that.
     pub(crate) fn member_read_permitted(
@@ -1833,99 +2292,95 @@ impl ExecCtx {
         name: &str,
         principal: &Principal,
     ) -> bool {
-        match self.registry.resolve_property(path, name) {
-            Some((p, _decl_owner, _def)) => {
-                p.in_instance_representation() && p.acl.allows_read_ctx(principal, acl_owner, Some(attrs))
-            }
-            None => true, // undeclared: instance-scoped, public read
-        }
+        // undeclared: instance-scoped, public read
+        self.registry.resolve_property(path, name).is_none_or(|r| r.admits_member_read(principal, acl_owner, attrs))
     }
 
-    /// A strict ancestor's raw attrs: a memo hit only when stamped after `floor`, the record judged so far,
-    /// else a fresh store read (see [`AncestorMemo`]). A plain read with no [`AncestorMemoScope`] open;
-    /// faults are never memoised, so they fail closed on every call.
-    fn ancestor_attrs(&self, path: &str, floor: &mut u64) -> std::io::Result<std::rc::Rc<crate::store::Attrs>> {
-        if let Some((stamp, hit)) = ANCESTOR_MEMO.with(|m| m.borrow().as_ref().and_then(|m| m.attrs.get(path).cloned()))
-        {
-            if stamp > *floor {
-                *floor = stamp;
-                return Ok(hit);
-            }
-        }
-        let fresh = std::rc::Rc::new(self.store.get_attrs(path)?);
-        ANCESTOR_MEMO.with(|m| {
-            if let Some(m) = m.borrow_mut().as_mut() {
-                m.misses += 1;
-                m.next += 1;
-                m.attrs.insert(path.to_string(), (m.next, fresh.clone()));
-                *floor = m.next;
-            }
+    /// A strict ancestor: a memo hit only when stamped after `floor`, the record judged so far, and holding
+    /// what `need` asks for, else a fresh store read (see [`AncestorMemo`]). A plain read with no
+    /// [`AncestorMemoScope`] open; faults are never memoised, so they fail closed on every call.
+    fn ancestor(&self, path: &str, floor: &mut Floor, need: Need<'_>) -> std::io::Result<Ancestor> {
+        let hit = ANCESTOR_MEMO.with(|m| {
+            let mut m = m.borrow_mut();
+            let m = m.as_mut()?;
+            let (stamp, found) = m.answer(path, floor.held, need)?;
+            floor.held = stamp;
+            m.count(path, floor, need, &found.governance);
+            Some(found)
         });
-        Ok(fresh)
+        if let Some(found) = hit {
+            return Ok(found);
+        }
+        let record = std::rc::Rc::new(self.store.get_attrs(path)?);
+        let (governance, policy) = Governance::of(&record, self.policy_inheritance);
+        let found = Ancestor { governance, record: Some(record), policy, bytes: 0 };
+        with_memo(|m| {
+            m.count(path, floor, need, &found.governance);
+            floor.held = m.keep(path, found.clone());
+        });
+        Ok(found)
     }
 
-    /// Value inheritance (ADR-0031) gated at the HOLDING ancestor (ADR-0112
-    /// Amendment A1, restact#407): the nearest ancestor `H` of `object_path` that
-    /// stores `decl.name` AND whose value `principal` could read by a direct `GET` of
-    /// `H` (condition 1: `H`'s `$policy.read`; condition 3: the member ACL in effect
-    /// at `H`), AND that the declaration in effect at the child admits at `H`
-    /// (condition 2, which can only remove values). A holder that fails any
-    /// condition is skipped and the walk continues. Never returns the default: the
-    /// caller applies it, gated at the child.
-    ///
-    /// `Err` is a store fault on any ancestor record or on its governing policy
-    /// (`Unavailable`): the walk never continues past it to a farther holder, whose
-    /// value would be the wrong answer rather than a fallback.
-    pub(crate) fn inherited_holder_value(
+    /// The reference walk the differential test holds [`ExecCtx::inherit_pass`] against: one property at a time,
+    /// each candidate holder judged by a gate walk of its own. `table` holds every instance declaration in force,
+    /// all at one depth; the walk asks every list in it itself, so it shares no rule with what it checks.
+    #[cfg(test)]
+    fn inherited_holder_value_over(
         &self,
         object_path: &str,
-        decl: &PropertyDef,
+        table: &[&PropertyDef],
+        name: &str,
         principal: &Principal,
+        held: Held<'_>,
     ) -> std::result::Result<Option<(String, serde_json::Value)>, InvokeError> {
-        let mut floor = ancestor_memo_stamp(object_path);
-        for ancestor in ancestor_paths(object_path) {
-            // Read before the mount skip, as an unmemoised walk does, so a fault on the
-            // slot fails closed and the slot's read refreshes the anchors above it.
-            match self.ancestor_attrs(&ancestor, &mut floor) {
-                Ok(attrs) => {
-                    // ADR-0087 D4: a slot's pre-mount `value` is never inherited.
-                    if crate::secrets::is_mount_value_member(
-                        self.secrets_mount_pattern.as_deref(),
-                        &ancestor,
-                        &decl.name,
-                    ) {
-                        continue;
-                    }
-                    let attrs = &*attrs;
-                    let Some(v) = attrs.get(&decl.name) else { continue };
-                    if !self.object_read_allowed_checked(&ancestor, attrs, principal)? {
-                        continue;
-                    }
-                    let h_owner = acl_owner_of(attrs, None);
-                    // Condition 2: `prop:x` in the child's declaration resolves only
-                    // against members of `H` that `principal` can read on `H`, so a
-                    // declaration chosen at the child is no oracle on hidden members.
-                    let mut ctx: crate::store::Attrs = BTreeMap::new();
-                    for s in &decl.acl.read {
-                        if let Subject::Prop(x) = s {
-                            if let Some(xv) = attrs.get(x) {
-                                if self.member_read_permitted(&ancestor, attrs, &h_owner, x, principal) {
-                                    ctx.insert(x.clone(), xv.clone());
-                                }
-                            }
+        let _memo = AncestorMemoScope::open();
+        let mut floor = ancestor_memo_floor(object_path);
+        for ancestor in &ancestor_paths(object_path) {
+            // Read before the mount skip, so a fault on the slot fails closed.
+            if held.deleted_bound == Some(ancestor.as_str()) {
+                continue;
+            }
+            let buf = held.foreign.get(ancestor);
+            let stored;
+            let attrs = match buf {
+                Some(b) => &b.attrs,
+                None => {
+                    let found = self
+                        .ancestor(ancestor, &mut floor, Need::Record)
+                        .map_err(|e| store_fault(ancestor, "read", &e))?;
+                    let Some(record) = found.record else { continue };
+                    stored = record;
+                    &*stored
+                }
+            };
+            if crate::secrets::is_mount_value_member(self.secrets_mount_pattern.as_deref(), ancestor, name) {
+                continue;
+            }
+            let Some(v) = attrs.get(name) else { continue };
+            if !self.object_read_allowed_checked(ancestor, attrs, principal)? {
+                continue;
+            }
+            let h_owner = acl_owner_of(attrs, buf.is_some_and(|b| b.pending_create).then(|| principal.label()));
+            let declared = |n: &str| table.iter().filter(|d| d.name == n).collect::<Vec<_>>();
+            // An undeclared member is public.
+            let member = |n: &str| declared(n).iter().all(|d| d.acl.allows_read_ctx(principal, &h_owner, Some(attrs)));
+            let mut ctx: crate::store::Attrs = BTreeMap::new();
+            for s in declared(name).iter().flat_map(|d| &d.acl.read) {
+                if let Subject::Prop(x) = s {
+                    if let Some(xv) = attrs.get(x) {
+                        if member(x) {
+                            ctx.insert(x.clone(), xv.clone());
                         }
                     }
-                    if !decl.acl.allows_read_ctx(principal, &h_owner, Some(&ctx)) {
-                        continue;
-                    }
-                    // Condition 3: a normal direct read of `H`.
-                    if !self.member_read_permitted(&ancestor, attrs, &h_owner, &decl.name, principal) {
-                        continue;
-                    }
-                    return Ok(Some((ancestor, v.clone())));
                 }
-                Err(e) => return Err(store_fault(&ancestor, "read", &e)),
             }
+            if !declared(name).iter().all(|d| d.acl.allows_read_ctx(principal, &h_owner, Some(&ctx))) {
+                continue;
+            }
+            if !member(name) {
+                continue;
+            }
+            return Ok(Some((ancestor.clone(), v.clone())));
         }
         Ok(None)
     }
@@ -1950,26 +2405,50 @@ impl ExecCtx {
     /// surface can record exactly those in the read set (restact#449).
     ///
     /// `Err` is a store fault on the governing-policy or inherited-value walk (`Unavailable`),
-    /// never an absent or denied read.
+    /// never an absent or denied read, or `memory-limit` past the bound on inherited values.
     pub(crate) fn read_object_from_attrs_held(
         &self,
         object_path: &str,
         attrs: &crate::store::Attrs,
         principal: &Principal,
     ) -> std::result::Result<Option<(crate::store::Attrs, Vec<String>)>, InvokeError> {
+        let members =
+            self.read_members(object_path, Cow::Borrowed(attrs), principal, Keep::Bounded, Projection::All)?;
+        Ok(members.readable())
+    }
+
+    /// The read core. `keep` bounds the inherited values and `project` says what is kept of the members;
+    /// neither changes what is decided. An owned record gives its values up without a copy.
+    fn read_members(
+        &self,
+        object_path: &str,
+        attrs: Cow<'_, crate::store::Attrs>,
+        principal: &Principal,
+        keep: Keep,
+        project: Projection<'_>,
+    ) -> std::result::Result<Members, InvokeError> {
         // Existence is "has its own stored data" (ADR-0031). An object with NO local
         // attrs has never been created, so it is absent — `None` → 404, consistent
         // with the `GET /act` listing (`list_objects`, which only enumerates objects
-        // that hold stored data). This guard MUST precede the value-inheritance loop
-        // below: inheritance only *enriches* an existing object's unset declared
+        // that hold stored data). This guard MUST precede value inheritance below:
+        // inheritance only *enriches* an existing object's unset declared
         // properties; it must never make a never-created path readable just because
         // some ancestor/prototype declares an `inherit` default. (`object_policy`
         // and `object_delete` apply the same `attrs.is_empty()` existence test.)
         if attrs.is_empty() {
-            return Ok(None);
+            return Ok(Members::Denied { unresolvable: false });
         }
-        // Ancestor records are shared by the policy and value-inheritance walks below.
-        let _memo = AncestorMemoScope::open();
+        // F1: the `owner` matcher in a property ACL is the OBJECT's
+        // `$owner` (ownerless objects are owned by `anonymous`, ADR-0111), never the
+        // declaring verb's owner.
+        let acl_owner = acl_owner_of(&attrs, None);
+        // Value inheritance (ADR-0031, ADR-0112 Amendment): a declared `inherit`
+        // property this object does NOT store takes the nearest ancestor value that
+        // `principal` could read on that ancestor (gated at the holder), else the
+        // declared `default`, which is gated by the rule in effect at this object.
+        let rules = self.registry.effective_properties(object_path);
+        let wanted: Vec<&PropertyRule> =
+            rules.iter().filter(|r| r.inherits() && !attrs.contains_key(r.name())).collect();
         // Object-level read gate (ADR-0031 baseline, ADR-0062 resolution): the
         // effective `$policy.read` — the object's own, else the nearest marked
         // ancestor anchor's, else the global default — gates the WHOLE object,
@@ -1978,23 +2457,26 @@ impl ExecCtx {
         // `$policy` (or a governing anchor does). A denial reads as `None` → 404
         // (and the object is omitted from `GET /act` listing), matching the
         // absent-indistinguishable convention — no existence oracle.
-        if !self.object_read_allowed_checked(object_path, attrs, principal)? {
-            return Ok(None);
-        }
-        // Per-property read filter. We resolve each name's declaration individually
-        // because a concrete object's stored keys may be declared by DIFFERENT
-        // verbs, each with its own owner for the `owner` matcher.
-        let mut readable: crate::store::Attrs = BTreeMap::new();
-        let mut holders: Vec<String> = Vec::new();
-        // F1: the `owner` matcher in a property ACL is the OBJECT's
-        // `$owner` (ownerless objects are owned by `anonymous`, ADR-0111), never the
-        // declaring verb's owner.
-        let acl_owner = acl_owner_of(attrs, None);
-        for (name, value) in attrs {
+        let ask = Ask {
+            path: object_path,
+            principal,
+            held: Held::NOTHING,
+            keep,
+            project,
+            gate: Some(&attrs),
+            defaults: Some((&attrs, &acl_owner)),
+        };
+        let (inherited, hidden) = match self.inherit_pass(ask, &wanted)? {
+            Pass::Denied { unresolvable } => return Ok(Members::Denied { unresolvable }),
+            Pass::Admitted { members, hidden } => (members, hidden),
+        };
+        // Per-property read filter: each stored name is judged by its own rule, since a concrete
+        // object's keys may be declared by different verbs.
+        let admits = |name: &str| {
             // A mount slot's value lives only in the backend: a `value` member stored
             // before the mount was configured is never returned.
             if crate::secrets::is_mount_value_member(self.secrets_mount_pattern.as_deref(), object_path, name) {
-                continue;
+                return false;
             }
             // Reserved system fields (e.g. `$owner`, `$policy`) are never part of
             // the representation (concepts §13 / ADR-0023 / ADR-0031) — EXCEPT
@@ -2009,41 +2491,52 @@ impl ExecCtx {
             // this carve-out is inert on every other object — no other write
             // path ever stores these two names, so no other GET can change.
             if is_reserved_property(name) {
-                if name == "$create_time" || name == "$update_time" {
-                    readable.insert(name.clone(), value.clone());
-                }
-                continue;
+                return name == "$create_time" || name == "$update_time";
             }
-            if self.member_read_permitted(object_path, attrs, &acl_owner, name, principal) {
-                readable.insert(name.clone(), value.clone());
+            // [`Self::member_read_permitted`] over the rules this read already holds.
+            rule_named(&rules, name).is_none_or(|r| r.admits_member_read(principal, &acl_owner, &attrs))
+        };
+        // One verdict per stored member, in key order.
+        let admitted: Vec<bool> = attrs.keys().map(|name| admits(name)).collect();
+        let count = admitted.iter().filter(|a| **a).count() + inherited.len();
+        let mut admitted = admitted.into_iter();
+        let mut readable: crate::store::Attrs = match attrs {
+            Cow::Owned(mut own) => {
+                // `retain` visits in key order, as the verdicts were taken.
+                own.retain(|name, value| {
+                    let listed = admitted.next() == Some(true) && project.lists(name);
+                    if listed && matches!(project, Projection::Names) {
+                        *value = serde_json::Value::Null;
+                    }
+                    listed
+                });
+                own
             }
-        }
-        // Value inheritance (ADR-0031, ADR-0112 Amendment): a declared `inherit`
-        // property this object does NOT store takes the nearest ancestor value that
-        // `principal` could read on that ancestor (gated at the holder), else the
-        // declared `default`, which is gated by this object's own declaration.
-        for (p, _decl_owner, _def) in self.registry.effective_properties(object_path) {
-            if !p.inherit || p.scope == PropScope::Shared || attrs.contains_key(&p.name) {
-                continue;
-            }
-            if let Some((holder, v)) = self.inherited_holder_value(object_path, &p, principal)? {
+            Cow::Borrowed(stored) => stored
+                .iter()
+                .zip(admitted)
+                .filter(|((name, _), admitted)| *admitted && project.lists(name))
+                .map(|((name, value), _)| (name.clone(), project.keep_value(value)))
+                .collect(),
+        };
+        let mut holders: Vec<String> = Vec::new();
+        for member in inherited {
+            if let Some(holder) = member.holder {
                 if !holders.contains(&holder) {
                     holders.push(holder);
                 }
-                readable.insert(p.name.clone(), v);
-            } else if let Some(d) = &p.default {
-                if p.acl.allows_read_ctx(principal, &acl_owner, Some(attrs)) {
-                    readable.insert(p.name.clone(), d.clone());
-                }
+            }
+            if project.lists(&member.name) {
+                readable.insert(member.name, member.value);
             }
         }
         // The object exists (the `attrs.is_empty()` guard above already returned for a
-        // never-created path), so it is always `Some` here — even when `readable` is
+        // never-created path), so it is always readable here — even when `readable` is
         // empty because every property was ACL-filtered or is `shared`-scoped. That
         // matches the listing convention: an object you own but can read no property
         // of still exists (a `{}` representation), it is just omitted from `GET /act`
         // (which requires a non-empty readable map).
-        Ok(Some((readable, holders)))
+        Ok(Members::Readable(readable, holders, count, hidden))
     }
 
     /// Every client-addressable object path that has stored data, sorted. The
@@ -2077,7 +2570,8 @@ impl ExecCtx {
     /// The reload, validate, merge and persist of one object write. The CALLER holds
     /// `object_path`'s write lock for the whole call (it is not reentrant, so this never
     /// takes it) and fires the lifecycle hooks after releasing it. Returns whether the
-    /// write created the object (no stored data before it).
+    /// write created the object (no stored data before it) and the row it stored, `None`
+    /// when it wrote nothing.
     #[allow(clippy::too_many_arguments)]
     fn write_object_props_held(
         &self,
@@ -2091,8 +2585,10 @@ impl ExecCtx {
         origin: CreateOrigin,
         pending: u64,
         check_only: bool,
+        host_row: bool,
         hold: &mut GovernorHold<'_>,
-    ) -> std::result::Result<(bool, bool), InvokeError> {
+        met: &MetHidden,
+    ) -> std::result::Result<(bool, Option<crate::store::Attrs>), InvokeError> {
         let caller = principal.label();
         // restact#784: a verb never removes a reserved name (the capability layer refuses it
         // too). Before any store read, so an absent and an existing object answer alike.
@@ -2106,6 +2602,10 @@ impl ExecCtx {
         // rules, which ask whether the write carries its own `$policy`, see `incoming` alone.
         // Refusals independent of stored state come first, so they answer alike
         // for an existing unreadable object and an absent path.
+        // The host's own rows hold no caller content, so only another write meets the mount.
+        if !host_row {
+            self.below_mount_refusal(object_path)?;
+        }
         write_stateless_refusal(&self.registry, object_path, &with_removals(incoming, removals, false))?;
         let mut fresh = self.store.get_attrs(object_path).map_err(|e| store_fault(object_path, "read", &e))?;
         let was_created = fresh.is_empty();
@@ -2145,124 +2645,105 @@ impl ExecCtx {
         if birth_stamped || fresh.is_empty() {
             removals.remove("$policy");
         }
-        // What the same write presents at an absent path: a secrets-mount object is born with its
-        // own `$policy` whatever the body, so a refusal for a stored object the caller may not
-        // read is decided against that same presentation.
-        let mut hide_incoming = with_removals(&incoming, &removals, true);
-        if !hide_incoming.contains_key("$policy") && self.is_secret_mount_path(object_path) {
-            hide_incoming.insert("$policy".to_string(), serde_json::Value::from(crate::secrets::birth_policy_json()));
-        }
-        // Creation-admission (ADR-0062 rule 5, extended by ADR-0085): a first
-        // write under a marked anchor requires the anchor's `write` policy to
-        // admit the writer, BEFORE first-writer-owns assigns `$owner`; with no
-        // anchor and the ADR-0085 gate on, admission instead requires the
-        // creating write's OWN `incoming` to establish `$policy`
-        // (self-anchoring). No-op when governed-tree-admitted / gate off /
-        // already-owned. Placed before the precondition's comparison, so a CAS create
-        // under a governed anchor still passes the admission gate.
-        let gate_anchor =
-            self.creation_gate_anchor(object_path, &fresh, principal, incoming.contains_key("$policy"))?;
-        // Setting `$policy` is the owner's act (the nearest marked anchor's owner under governance;
-        // ADR-0062 Q3, ADR-0200), decided by `may_set_policy`.
-        // The readability decision comes first: a caller who may not read an
-        // existing object is answered as for an absent one, by these gates too.
-        let effective = self.effective_object_policy(object_path, &fresh);
-        effective.require_resolved()?;
-        // A stored object the caller may not read meets the gates its absent-path write meets.
-        let hidden = !fresh.is_empty() && !effective.allows_read(principal);
-        // Where a refusal for authority is answered as at a free path: a verb-tier removal's
-        // free path is `not-found`, since a removal never creates.
-        let hide = |e: InvokeError| -> InvokeError {
-            if verb_remove {
-                if matches!(e, InvokeError::Forbidden(_)) && hidden {
-                    InvokeError::NotFound
-                } else {
-                    e
-                }
-            } else {
-                self.hide_unreadable(object_path, &effective, principal, &fresh, &hide_incoming, free_pre, e)
-            }
-        };
         let removes_policy = removals.contains("$policy");
-        let policy_write_authorized = if incoming.contains_key("$policy")
-            || removes_policy
-            || (hidden && hide_incoming.contains_key("$policy"))
-        {
-            // The hidden presentation alone asks the absent-path question (empty attrs); the stored
-            // object's own owner counts only when this write carries or removes `$policy`.
-            let gate_attrs = if incoming.contains_key("$policy") || removes_policy {
-                fresh.clone()
-            } else {
-                crate::store::Attrs::new()
+        let (gate_anchor, missing) = if was_created {
+            // Nothing is stored, so the list decides whether this caller may create here.
+            let members = with_removals(&incoming, &removals, false);
+            let mut creation = Creation {
+                incoming: Some(&members),
+                pre: free_pre,
+                host_row,
+                ..Creation::new(object_path, principal, origin, origin_site(origin))
             };
-            self.authorize_policy_write(object_path, &gate_attrs, principal).map_err(hide)?
+            self.admit(AUTHORITY, &mut creation)?;
+            creation.governors
         } else {
-            false
-        };
-        check_object_write(
-            &self.registry,
-            object_path,
-            principal,
-            &fresh,
-            &with_removals(&incoming, &removals, false),
-            &effective,
-            WriteFlags { policy_write_authorized, pending_create: false },
-        )
-        .or_else(|e| {
-            Err(match (e, precondition) {
-                // A set-at-if on a final property would tell a non-reader the member is already set.
-                (InvokeError::PropertyFinal(m), Some(WritePrecondition::Cas { name, .. })) if !fresh.is_empty() => {
-                    if self.may_read_property(object_path, name, principal, &fresh)? {
-                        hide(InvokeError::PropertyFinal(m))
-                    } else {
-                        InvokeError::PreconditionFailed(format!(
-                            "set-at-if: property '{name}' of /act/{object_path} did not match the expected value"
-                        ))
-                    }
+            // Creation-admission (ADR-0062 rule 5, ADR-0085), for an ownerless stored object: a no-op
+            // once it is owned. Placed before the precondition's comparison, so a CAS create under a
+            // governed anchor still passes the admission gate.
+            let gated = |e: InvokeError| self.hidden_gate_refusal(object_path, &fresh, principal, verb_remove, e);
+            let governors = self
+                .creation_gate_anchor(object_path, &fresh, principal, incoming.contains_key("$policy"))
+                .map_err(gated)?;
+            // Setting `$policy` is the owner's act (the nearest marked anchor's owner under governance;
+            // ADR-0062 Q3, ADR-0200), decided by `may_set_policy`.
+            // The readability decision comes first: a caller who may not read an
+            // existing object is answered as for an absent one, by these gates too.
+            let effective = self.effective_object_policy(object_path, &fresh);
+            effective.require_resolved().map_err(gated)?;
+            // A refusal to a caller who may not read a stored object is answered as at an empty path.
+            // For a verb-tier removal that is `not-found`, since a removal never creates.
+            let hide = |e: InvokeError| -> InvokeError {
+                let e = gated(e);
+                if verb_remove {
+                    e
+                } else {
+                    self.hide_unreadable(&effective, &fresh, principal, e, || met.refuse())
                 }
-                (e, _) => hide(e),
-            })
-        })?;
-        drop(effective);
-        // Atomic precondition (ADR-0061 CAS): evaluated against the freshly-
-        // reloaded committed state UNDER this lock, so an `If-Match` / `set-at-if`
-        // CAS check and the write it guards are one indivisible compare-and-swap.
-        // Object authority comes first: a caller who may not write (or may not
-        // even read) the object is answered by the gates above, never by a
-        // comparison that would tell them whether the stored value matched.
-        if let Some(pre) = precondition {
-            self.check_write_precondition(object_path, principal, &fresh, pre)?;
-        }
-        // A verb-tier removal that finds nothing to remove changes nothing: no write, no stamp,
-        // no event, no hook (ADR-0127 D5).
-        if verb_remove && !removals.iter().any(|n| fresh.contains_key(n)) {
-            return Ok((false, false));
-        }
-        // ADR-0094 amendment item 6: an object CREATED under the declared
-        // connector prefix must be born governed — its creating write
-        // carries its own `$policy` whose `write`/`delete` are each exactly
-        // `["owner"]`. Placed HERE, after the write-authorization gates
-        // above, for two reasons: an unauthorized writer must get the
-        // authorization refusal and never this one (otherwise the 422/403
-        // split is an existence oracle for the prefix), and `was_created` is
-        // decided under this lock, so the create/update classification
-        // cannot race a concurrent first write. Inert — and free — unless
-        // the feature is configured (`egress_connector_prefix` is `None`).
-        if let Some(e) = crate::egress::connector_birth_refusal(
-            self.egress_connector_prefix.as_deref(),
-            object_path,
-            was_created,
-            incoming.str_of("$policy"),
-        ) {
-            return Err(InvokeError::Refused { code: e.code.to_string(), detail: e.detail });
-        }
-        // ADR-0087 R1 (2026-11-29 amendment): a reference is born owner-only. `mount_birth` was read
-        // under this lock; `free_path_answer` gives a non-reader the same answer.
-        if mount_birth {
-            if let Some(detail) = crate::secrets::birth_policy_refusal(incoming.str_of("$policy")) {
-                return Err(InvokeError::BadRequest(detail));
+            };
+            let policy_write_authorized = if incoming.contains_key("$policy")
+                || removes_policy
+                || (effective.judged_as_creation(&fresh, principal) && self.is_secret_mount_path(object_path))
+            {
+                // The hidden presentation alone asks the absent-path question (empty attrs); the stored
+                // object's own owner counts only when this write carries or removes `$policy`.
+                let gate_attrs = if incoming.contains_key("$policy") || removes_policy {
+                    fresh.clone()
+                } else {
+                    crate::store::Attrs::new()
+                };
+                self.authorize_policy_write(object_path, &gate_attrs, principal).map_err(hide)?
+            } else {
+                false
+            };
+            check_object_write(
+                &self.registry,
+                object_path,
+                principal,
+                &fresh,
+                &with_removals(&incoming, &removals, false),
+                &effective,
+                WriteFlags { policy_write_authorized, pending_create: false },
+            )
+            .or_else(|e| {
+                Err(match (e, precondition) {
+                    // A set-at-if on a final property would tell a non-reader the member is already set.
+                    (InvokeError::PropertyFinal(m), Some(WritePrecondition::Cas { name, .. })) => {
+                        if self.may_read_property(object_path, name, principal, &fresh)? {
+                            hide(InvokeError::PropertyFinal(m))
+                        } else {
+                            InvokeError::PreconditionFailed(format!(
+                                "set-at-if: property '{name}' of /act/{object_path} did not match the expected value"
+                            ))
+                        }
+                    }
+                    (e, _) => hide(e),
+                })
+            })?;
+            drop(effective);
+            // Atomic precondition (ADR-0061 CAS): evaluated against the freshly-
+            // reloaded committed state UNDER this lock, so an `If-Match` / `set-at-if`
+            // CAS check and the write it guards are one indivisible compare-and-swap.
+            // Object authority comes first: a caller who may not write (or may not
+            // even read) the object is answered by the gates above, never by a
+            // comparison that would tell them whether the stored value matched.
+            if let Some(pre) = precondition {
+                self.check_write_precondition(object_path, principal, &fresh, pre)?;
             }
-        }
+            // A verb-tier removal that finds nothing to remove changes nothing: no write, no stamp,
+            // no event, no hook (ADR-0127 D5).
+            if verb_remove && !removals.iter().any(|n| fresh.contains_key(n)) {
+                return Ok((false, None));
+            }
+            // ADR-0087 R1 (2026-11-29 amendment): a reference is born owner-only. `mount_birth` was read
+            // under this lock; the hidden answer gives a non-reader the same.
+            if mount_birth {
+                if let Some(detail) = crate::secrets::birth_policy_refusal(incoming.str_of("$policy")) {
+                    return Err(InvokeError::BadRequest(detail));
+                }
+            }
+            governors
+        };
         // ADR-0127 D4: removing `$policy` leaves the object without a policy of its own, which
         // some paths never allow. Decided after the authority decision, on the path.
         if removes_policy {
@@ -2305,20 +2786,33 @@ impl ExecCtx {
         if was_created {
             fresh.entry("$owner".to_string()).or_insert_with(|| caller.to_string().into());
         }
-        check_object_size(&fresh)?;
-        // ADR-0209: after every authorization and size check, and before the admission, the stamps and
-        // the store write, so a pass that stops here leaves nothing behind.
-        if !check_only && self.newly_governed(was_created, policy_before.as_ref(), fresh.get("$policy")) {
-            let anchor = if was_created { gate_anchor } else { self.marked_anchor_path(object_path)? };
-            if !hold.admit(object_path, anchor.as_deref(), principal)? {
-                return Ok((was_created, false));
+        let newly = self.newly_governed(was_created, policy_before.as_ref(), fresh.get("$policy"));
+        // ADR-0209: the hold comes before the count and the guard, so a pass that stops there leaves
+        // nothing behind.
+        let mut hold_rule = || {
+            if check_only || !(newly || was_created) {
+                return Ok(true);
             }
-        }
-        // The ancestor-creation guard: after every authorization and size check, before commit.
-        self.admit_creation_pending(object_path, principal, was_created, origin, origin_site(origin), pending)?;
-        // ADR-0173 D7: the anonymous `set-subject` stops after the last check, before anything is staged.
-        if check_only {
-            return Err(InvokeError::Forbidden(NO_SUBJECT_REFUSAL.into()));
+            // A creation with its own `$policy` is not under the anchor, but still holds its parents.
+            let anchor = match newly {
+                false => None,
+                true if was_created => gate_anchor.clone(),
+                true => self.marked_anchor_path(object_path)?,
+            };
+            let marked_birth = self.marked_birth(was_created, fresh.get("$policy"));
+            hold.admit(object_path, anchor.as_deref(), &missing, marked_birth, principal)
+        };
+        // After every authorization check, before the stamps and the store write.
+        let mut write = Creation {
+            creates: was_created,
+            pending,
+            sized: Some(SizedRow { base: &fresh, extra: None, stamps_owner: false }),
+            no_subject: check_only,
+            hold: Some(&mut hold_rule),
+            ..Creation::new(object_path, principal, origin, origin_site(origin))
+        };
+        if let Admitted::RunAgain = self.admit(ADMISSION, &mut write)? {
+            return Ok((was_created, None));
         }
         // ADR-0109 D10: provenance is stamped into the very map `put_attrs`
         // writes below, so it commits atomically with the write it describes,
@@ -2351,26 +2845,19 @@ impl ExecCtx {
             op_start.elapsed().as_secs_f64(),
         );
         result?;
-        Ok((was_created, true))
+        Ok((was_created, Some(fresh)))
     }
 
-    /// [`write_object_props`](Self::write_object_props) with an optional
-    /// **precondition** evaluated INSIDE the object's write lock, so the
-    /// check-and-write is one atomic compare-and-swap (ADR-0061, feature
-    /// `atomic-conditional`): a data-plane `If-Match` (the whole-object ETag) or a
-    /// verb-tier `set-at-if` per-property CAS. Relocating the check from the HTTP
-    /// handler into this critical section is what makes two racing conditional
-    /// writers resolve to exactly one success + one `412`, on every backend and
-    /// under process isolation (the data plane runs in the parent, so the parent's
-    /// per-key lock — or the PostgreSQL advisory lock — serializes the compare+write).
-    pub(crate) fn write_object_props_pre(
+    /// Writes one of the host's own rows (the LLM budget ledger). Such a row is not an object, so the
+    /// new-object depth limit does not apply: never write a caller's object through this.
+    pub(crate) fn write_host_row(
         &self,
         object_path: &str,
         principal: &Principal,
         incoming: crate::store::Attrs,
         precondition: Option<WritePrecondition>,
     ) -> std::result::Result<bool, InvokeError> {
-        self.write_object_props_as(
+        self.write_object_props_row(
             object_path,
             principal,
             incoming,
@@ -2379,11 +2866,16 @@ impl ExecCtx {
             precondition,
             CreateOrigin::VerbFrame,
             0,
+            false,
+            true,
         )
+        .map(|(created, _)| created)
     }
 
-    /// [`Self::write_object_props_pre`] with the origin of the write. Every verb, hook and
-    /// native-verb write is a `VerbFrame`; only a direct request can carry an exemption.
+    /// The object write core's entry. A **precondition** (a data-plane `If-Match`, a verb's `set-at-if`) is
+    /// evaluated inside the object's write lock, so check and write are one compare-and-swap on every
+    /// backend (ADR-0061). Every verb, hook and native-verb write has `origin` `VerbFrame`; only a direct
+    /// request can carry an exemption.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn write_object_props_as(
         &self,
@@ -2423,6 +2915,36 @@ impl ExecCtx {
         pending: u64,
         check_only: bool,
     ) -> std::result::Result<bool, InvokeError> {
+        self.write_object_props_row(
+            object_path,
+            principal,
+            incoming,
+            removals,
+            verb_remove,
+            precondition,
+            origin,
+            pending,
+            check_only,
+            false,
+        )
+        .map(|(was_created, _)| was_created)
+    }
+
+    /// [`Self::write_object_props_mode`] that also returns the row stored under the lock.
+    #[allow(clippy::too_many_arguments)]
+    fn write_object_props_row(
+        &self,
+        object_path: &str,
+        principal: &Principal,
+        incoming: crate::store::Attrs,
+        removals: &BTreeSet<String>,
+        verb_remove: bool,
+        precondition: Option<WritePrecondition>,
+        origin: CreateOrigin,
+        pending: u64,
+        check_only: bool,
+        host_row: bool,
+    ) -> std::result::Result<(bool, Option<crate::store::Attrs>), InvokeError> {
         // #863: a property name holding U+0000 (a write or a removal) is refused before anything else.
         if incoming.keys().chain(removals.iter()).any(|k| k.contains('\0')) {
             return Err(InvokeError::Refused {
@@ -2446,6 +2968,13 @@ impl ExecCtx {
                         detail: format!("'{k}' must be a string"),
                     });
                 }
+                // Every writer meets the data plane's `$policy` rule, so none stores one that cannot be evaluated.
+                let v = match (k.as_str(), v.as_str()) {
+                    ("$policy", Some(t)) => {
+                        crate::write_rules::canonical_policy_text(t).map_err(InvokeError::BadRequest)?.into()
+                    }
+                    _ => v,
+                };
                 crate::canonical_json::normalize_value(v)
                     .map(|v| (k, v))
                     .map_err(|e| InvokeError::Refused { code: "invalid-input".into(), detail: e.to_string() })
@@ -2467,15 +2996,27 @@ impl ExecCtx {
         // race a concurrent first PUT (a pre-read outside the lock could mis-fire
         // `onCreate` twice).
         let mut was_created = false;
-        let mut wrote = true;
+        let mut row = None;
         let actor = crate::delegation::request_actor();
         // The whole reload→validate→merge→persist runs under the object's write lock
         // (ADR-0050: a per-process mutex today, a cross-node `pg_advisory_lock` on the
         // PostgreSQL backend — so two nodes incrementing one object can't lose an
         // update). A reload error must NOT default to empty — the write-back would
         // then erase every other key on the object (review H1 / M-int1) — so it fails.
-        self.with_governed_locks(&[object_path], &mut |hold| {
-            (was_created, wrote) = self.write_object_props_held(
+        let answer = || {
+            self.hidden_json_answer(
+                object_path,
+                principal,
+                &incoming,
+                removals,
+                precondition.as_ref(),
+                origin,
+                pending,
+                check_only,
+            )
+        };
+        self.with_hidden_answer(object_path, &answer, &mut |hold, met| {
+            (was_created, row) = self.write_object_props_held(
                 object_path,
                 principal,
                 &incoming,
@@ -2486,9 +3027,11 @@ impl ExecCtx {
                 origin,
                 pending,
                 check_only,
+                host_row,
                 hold,
+                met,
             )?;
-            if wrote {
+            if row.is_some() {
                 publish_write_event(self, object_path, was_created, principal.subject.as_deref());
             }
             Ok(())
@@ -2503,10 +3046,57 @@ impl ExecCtx {
         // a hook failure is logged, never failing this write; a no-op when no hook is
         // deployed (the common case, incl. host-initiated seeding). The triggering
         // subject rides in the payload for information only.
-        if wrote {
+        if row.is_some() {
+            mark_object(object_path, true);
             fire_write_hook(self, object_path, was_created, principal);
         }
-        Ok(was_created)
+        Ok((was_created, row))
+    }
+
+    /// What a JSON write presents at an absent path: a secrets-mount object is born with its own `$policy`
+    /// whatever the body, so a refusal for a stored object the caller may not read is decided against that
+    /// same presentation.
+    fn presented_at_empty_path(
+        &self,
+        object_path: &str,
+        incoming: &crate::store::Attrs,
+        removals: &BTreeSet<String>,
+    ) -> crate::store::Attrs {
+        let mut members = with_removals(incoming, removals, true);
+        if !members.contains_key("$policy") && self.is_secret_mount_path(object_path) {
+            members.insert("$policy".to_string(), serde_json::Value::from(crate::secrets::birth_policy_json()));
+        }
+        members
+    }
+
+    /// The JSON write's [`Self::hidden_answer`]. It takes no stored row, so it cannot tell one from another.
+    #[allow(clippy::too_many_arguments)]
+    fn hidden_json_answer(
+        &self,
+        object_path: &str,
+        principal: &Principal,
+        incoming: &crate::store::Attrs,
+        removals: &BTreeSet<String>,
+        precondition: Option<&WritePrecondition>,
+        origin: CreateOrigin,
+        pending: u64,
+        check_only: bool,
+    ) -> InvokeError {
+        let members = self.presented_at_empty_path(object_path, incoming, removals);
+        // What the same request's precondition answers at a path with nothing stored.
+        let free_check = |empty: &crate::store::Attrs| match precondition {
+            Some(pre) => self.check_write_precondition(object_path, principal, empty, pre),
+            None => Ok(()),
+        };
+        let write = Creation {
+            incoming: Some(&members),
+            removals,
+            pre: Some(&free_check),
+            pending,
+            no_subject: check_only,
+            ..Creation::new(object_path, principal, origin, origin_site(origin))
+        };
+        self.hidden_answer(write, &BTreeMap::new())
     }
 
     /// The stateless refusals every binary write meets before any store access, shared by the
@@ -2578,43 +3168,57 @@ impl ExecCtx {
     /// The object-level decision of a binary write, made against `current` (the object as
     /// stored, or the invocation's snapshot of it): the governed-creation gate, the effective
     /// write policy with first-writer-owns (a caller who may not read the object is answered as
-    /// at a free path), the request's preconditions, and the connector birth rule. The ancestor
-    /// and object-count admission is the caller's, as it is cached per buffer. One core for the
-    /// data-plane PUT, the embedding API and both verb paths (#227). `buffered` is a verb write
-    /// the invocation holds in a buffer; `pending` is the creations it has staged that the
-    /// owner's count has not seen.
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) fn blob_write_gate(
+    /// at a free path), the request's preconditions, and the connector birth rule. The admission
+    /// rules are the caller's. One core for the data-plane PUT, the embedding API and both verb
+    /// paths (#227). `write` is judged where nothing is stored. `hidden` is given it as at a free path, and
+    /// answers for a caller who may not read the object.
+    pub(super) fn blob_write_gate(
         &self,
-        path: &str,
-        principal: &Principal,
         current: &crate::store::Attrs,
         pre: Option<&crate::Preconditions>,
-        buffered: bool,
-        pending: u64,
-        blob_len: u64,
-        inflight: InflightOf<'_>,
-    ) -> std::result::Result<Option<String>, InvokeError> {
+        write: Creation<'_, '_>,
+        hidden: impl FnOnce(Creation<'_, '_>) -> InvokeError,
+    ) -> std::result::Result<(Option<String>, Vec<String>), InvokeError> {
+        self.blob_gate(current, pre, write, hidden, false)
+    }
+
+    /// [`Self::blob_write_gate`], which `remove-bytes` also meets (`removal`).
+    fn blob_gate(
+        &self,
+        current: &crate::store::Attrs,
+        pre: Option<&crate::Preconditions>,
+        write: Creation<'_, '_>,
+        hidden: impl FnOnce(Creation<'_, '_>) -> InvokeError,
+        removal: bool,
+    ) -> std::result::Result<(Option<String>, Vec<String>), InvokeError> {
+        let (path, principal) = (write.path, write.principal);
+        // What the same binary PUT's preconditions answer at a path with nothing stored.
+        let http_pre = |empty: &crate::store::Attrs| match pre {
+            Some(p) => self.check_http_preconditions(path, principal, empty, p),
+            None => Ok(()),
+        };
+        if current.is_empty() {
+            // Nothing is stored, so the list decides whether this caller may create here.
+            let mut creation = Creation { pre: Some(&http_pre), ..write };
+            self.admit(AUTHORITY, &mut creation)?;
+            return Ok(creation.governors);
+        }
         // Creation-admission for a governed tree (ADR-0062 rule 5, extended by
-        // ADR-0085): a first write under a marked anchor needs the anchor's
-        // `write` policy. A binary write can never carry `$policy` (it has no
-        // JSON attrs of its own to inspect), so the ADR-0085 self-anchoring
-        // branch is structurally unavailable here. No-op when governed-tree-
-        // admitted / gate off / already owned.
-        let anchor = self.creation_gate_anchor(path, current, principal, false)?;
+        // ADR-0085), for an ownerless stored object: the anchor's `write` policy admits
+        // the writer. No-op once it is owned.
+        let gated = |e: InvokeError| self.hidden_gate_refusal(path, current, principal, removal, e);
+        let governors = self.creation_gate_anchor(path, current, principal, false).map_err(gated)?;
         // Object-level write gate on the EFFECTIVE policy (own, inherited, or
         // default) for an already-owned object; an unowned object's first
         // writer owns it (the creation gate above governs the tree case).
         // An unresolvable policy on any stored object, owned or not, is a store fault
         // (503), answered before any span so a fault records no allow or deny.
-        let existing = (!current.is_empty()).then(|| self.effective_object_policy(path, current));
-        if let Some(e) = &existing {
-            e.require_resolved()?;
-        }
+        let effective = self.effective_object_policy(path, current);
+        effective.require_resolved().map_err(gated)?;
         // A present `$owner` of any type means an owned object: a non-string one is
         // unresolvable above, so it never reads as unowned.
         // ADR-0100 D4: `restact.policy` — the binary write's object-level decision.
-        if let (true, Some(effective)) = (current.contains_key("$owner"), existing) {
+        if current.contains_key("$owner") {
             let policy_span = crate::telemetry::facade::policy_span();
             let _policy_entered = policy_span.enter();
             let allowed = effective.allows_write(principal);
@@ -2630,20 +3234,9 @@ impl ExecCtx {
                     crate::telemetry::facade::PolicyDenyReason::Policy,
                 );
                 if unreadable {
-                    // As the same binary PUT is at a path with nothing stored.
-                    let http_pre = |empty: &crate::store::Attrs| match pre {
-                        Some(p) => self.check_http_preconditions(path, principal, empty, p),
-                        None => Ok(()),
-                    };
-                    return Err(self.free_path_answer(
-                        path,
-                        principal,
-                        &BTreeMap::new(),
-                        Some(&http_pre),
-                        buffered,
-                        pending,
-                        Some((blob_len, inflight)),
-                    ));
+                    // As the same binary PUT is at a path with nothing stored, the policy walk included.
+                    let no_members = BTreeMap::new();
+                    return Err(hidden(Creation { incoming: Some(&no_members), pre: Some(&http_pre), ..write }));
                 }
                 return Err(InvokeError::Forbidden(format!("may not write '{path}'")));
             }
@@ -2653,12 +3246,36 @@ impl ExecCtx {
         if let Some(pre) = pre {
             self.check_http_preconditions(path, principal, current, pre)?;
         }
-        // ADR-0094 amendment item 6, the binary half: a blob write carries no
-        // `$policy` at all, so an object born under the declared connector
-        // prefix this way can never be born governed and is refused. After
-        // the two gates above, for the same reasons as the JSON path.
-        self.connector_birth_check(path, current.is_empty())?;
-        Ok(anchor)
+        Ok(governors)
+    }
+
+    /// The binary PUT's [`Self::hidden_answer`], as [`Self::blob_gate`] presents it. It takes no stored row, so it
+    /// cannot tell one from another. `charge` is the write's length and the invocation's other bytes.
+    #[allow(clippy::too_many_arguments)]
+    fn hidden_blob_answer(
+        &self,
+        path: &str,
+        principal: &Principal,
+        own: &crate::store::Attrs,
+        pre: Option<&crate::Preconditions>,
+        origin: CreateOrigin,
+        pending: u64,
+        charge: (u64, InflightOf<'_>),
+    ) -> InvokeError {
+        let http_pre = |empty: &crate::store::Attrs| match pre {
+            Some(p) => self.check_http_preconditions(path, principal, empty, p),
+            None => Ok(()),
+        };
+        let nothing = BTreeMap::new();
+        let (len, inflight) = charge;
+        let write = Creation {
+            incoming: Some(&nothing),
+            pre: Some(&http_pre),
+            pending,
+            blob: Some(BlobCharge { current: &nothing, len, inflight }),
+            ..Creation::new(path, principal, origin, "blob write")
+        };
+        self.hidden_answer(write, own)
     }
 
     /// The advisory storage check (ADR-0152 D4) for a binary write of `len` bytes over `current`: refuse
@@ -2675,11 +3292,11 @@ impl ExecCtx {
         let Some(owner) = blob_row_owner(current, principal) else { return Ok(()) };
         let inf = inflight(&owner);
         // A path whose committed blob the tree already accounts (credited, or written by the tree) has base 0 (ADR-0152 D3).
-        let base = if inf.staged { 0 } else { crate::store::row_charge(current) };
-        self.storage_over_cap(path, &owner, base, len, inf.net)
+        let base = if inf.staged { 0 } else { inf.row.unwrap_or_else(|| crate::store::row_charge(current)) };
+        self.storage_over_cap(path, &owner, base, len, inf)
     }
 
-    /// `held(o) + inflight + len - replaced > cap` is a `quota` refusal; free without a cap. `inflight` is the
+    /// `held(o) + net + len - replaced + above > cap` is a `quota` refusal; free without a cap. `net` is the
     /// tree's `through - credit` (negative while it replaces committed bytes).
     fn storage_over_cap(
         &self,
@@ -2687,18 +3304,18 @@ impl ExecCtx {
         owner: &str,
         replaced: u64,
         len: u64,
-        inflight: i128,
+        inflight: Inflight,
     ) -> std::result::Result<(), InvokeError> {
         let Some(cap) = self.store.storage_cap() else { return Ok(()) };
         // A call whose rise is not positive is never refused (ADR-0152 D2/D3): an owner over the cap can
-        // always delete, shrink or rewrite at the same size. Superseded bytes are in `inflight`, so a
+        // always delete, shrink or rewrite at the same size. Superseded bytes are in `net`, so a
         // second rewrite of a staged path is a rise.
-        let rise = inflight + i128::from(len) - i128::from(replaced);
+        let rise = inflight.net + i128::from(len) - i128::from(replaced);
         if rise <= 0 {
             return Ok(());
         }
         let held = self.store.owner_stored_bytes(owner).map_err(|e| store_fault(path, "read", &e))?;
-        if i128::from(held) + rise > i128::from(cap) {
+        if i128::from(held) + rise + inflight.above > i128::from(cap) {
             return Err(InvokeError::Quota(crate::quota::QuotaHit::storage()));
         }
         Ok(())
@@ -2707,7 +3324,7 @@ impl ExecCtx {
     /// Store `bytes` as the BINARY representation of object `path` (ADR-0053):
     /// the bytes go to the content-addressed blob store (dedup'd), and the object's
     /// attrs hold a small reference (`$blob`/`$blob-type`/`$blob-size`) — so the per-
-    /// object size cap and whole-map rewrite apply only to the tiny reference, not the
+    /// object size cap and whole-map rewrite count the tiny reference, not the
     /// media. Gated by the object-level write policy (first-writer-owns / `$policy.write`)
     /// under the object's write lock. Size-capped by `RESTACT_MAX_BLOB_BYTES`. Returns
     /// whether the object was newly created.
@@ -2724,8 +3341,8 @@ impl ExecCtx {
         self.object_put_blob_pending(path, principal, content_type, bytes, pre, origin, 0, &no_inflight)
     }
 
-    /// [`Self::object_put_blob`] for a caller that holds `pending` staged creations the owner's
-    /// count has not seen (a verb frame's `set-bytes-at`, #227).
+    /// [`Self::object_put_blob`] for a verb frame's `set-bytes-at`: `pending` is the invocation's other
+    /// creations the owner's count has not seen.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn object_put_blob_pending(
         &self,
@@ -2740,38 +3357,57 @@ impl ExecCtx {
     ) -> std::result::Result<bool, InvokeError> {
         let ct = self.check_blob_input(path, content_type, bytes.len())?;
         // The reserved delegation paths refuse every write route, whether or not the object exists.
-        write_stateless_refusal(&self.registry, path, &BTreeMap::new())?;
+        self.write_path_refusal(path, &BTreeMap::new())?;
         let caller = principal.label().to_string();
         let sha = crate::store::sha256_hex(&bytes);
         let mut created = false;
+        let mut row = RowCharge::default();
         let actor = crate::delegation::request_actor();
         let pin = crate::store::BlobPin::new_tree();
-        let written = self.with_governed_locks(&[path], &mut |hold| {
-            let mut attrs = self.store.get_attrs(path).map_err(|e| store_fault(path, "read", &e))?;
+        let answer = || {
+            let mut own = BTreeMap::new();
+            insert_blob_ref(&mut own, &sha, &ct, bytes.len());
+            let charge = (bytes.len() as u64, inflight);
+            self.hidden_blob_answer(path, principal, &own, pre.as_ref(), origin, pending, charge)
+        };
+        let written = self.with_hidden_answer(path, &answer, &mut |hold, met| {
+            let attrs = self.store.get_attrs(path).map_err(|e| store_fault(path, "read", &e))?;
             created = attrs.is_empty();
-            let owner_existing = attrs.str_of("$owner").map(String::from);
             let len = bytes.len() as u64;
-            let anchor = self.blob_write_gate(path, principal, &attrs, pre.as_ref(), false, pending, len, inflight)?;
-            // A binary write carries no `$policy`, so every create is newly governed (ADR-0209).
-            if self.newly_governed(created, None, None) && !hold.admit(path, anchor.as_deref(), principal)? {
-                return Ok(());
-            }
-            // The ancestor-creation guard, before the blob lands.
-            self.admit_creation_pending(path, principal, created, origin, "blob write", pending)?;
-            // The advisory storage check, after the count and the ancestry probe (ADR-0129 D4's order).
-            self.check_blob_storage(path, principal, &attrs, len, inflight)?;
+            let write = || Creation {
+                creates: created,
+                pending,
+                blob: Some(BlobCharge { current: &attrs, len, inflight }),
+                ..Creation::new(path, principal, origin, "blob write")
+            };
+            let (anchor, missing) = self.blob_write_gate(&attrs, pre.as_ref(), write(), |_| met.refuse())?;
             // ADR-0111 D1 / restact#254 F1: ownership is recorded on CREATE only; a blob
             // PUT onto an existing ownerless object never records its writer.
-            let owner = owner_existing.or_else(|| created.then(|| caller.clone()));
-            self.store.put_data_blob(&sha, &bytes, &pin).map_err(|e| store_fault(path, "write", &e))?;
-            insert_blob_ref(&mut attrs, &sha, &ct, bytes.len());
-            if let Some(owner) = owner {
-                attrs.entry("$owner".to_string()).or_insert(owner.into());
+            let mut after = attrs.clone();
+            insert_blob_ref(&mut after, &sha, &ct, bytes.len());
+            if created {
+                after.entry("$owner".to_string()).or_insert(caller.clone().into());
             }
+            // A binary write carries no `$policy`, so every create is newly governed (ADR-0209).
+            let mut hold_rule = || {
+                if !self.newly_governed(created, None, None) {
+                    return Ok(true);
+                }
+                hold.admit(path, anchor.as_deref(), &missing, false, principal)
+            };
+            // Before the bytes are stored, so a refused write leaves none behind.
+            let sized = Some(SizedRow { base: &after, extra: None, stamps_owner: false });
+            if let Admitted::RunAgain =
+                self.admit(ADMISSION, &mut Creation { sized, hold: Some(&mut hold_rule), ..write() })?
+            {
+                return Ok(());
+            }
+            self.store.put_data_blob(&sha, &bytes, &pin).map_err(|e| store_fault(path, "write", &e))?;
             // ADR-0109 D10: a blob write is a committed mutation (provenance; the
             // lifecycle reaction runs after the lock), stamped into the map written below.
-            crate::provenance::stamp(&mut attrs, principal.subject.as_deref(), actor.as_deref(), created);
-            self.store.put_attrs(path, &attrs).map_err(|e| store_fault(path, "write", &e))?;
+            crate::provenance::stamp(&mut after, principal.subject.as_deref(), actor.as_deref(), created);
+            self.store.put_attrs(path, &after).map_err(|e| store_fault(path, "write", &e))?;
+            row = row_cost(&after);
             // Recorded inside the lock so a racing delete's boundary cannot precede it (ADR-0156 D2).
             publish_write_event(self, path, created, principal.subject.as_deref());
             Ok(())
@@ -2784,10 +3420,88 @@ impl ExecCtx {
             );
         }
         written?;
+        mark_object(path, true);
+        mark_blob(self, path, row, None);
         // After the lock and pin are released, as for a JSON write (ADR-0157): a hook may re-enter
         // the object's lock.
         fire_write_hook(self, path, created, principal);
         Ok(created)
+    }
+
+    /// The authority `remove-bytes` needs: a binary write's gate. A caller who may not read the object is told
+    /// `not-found` whatever the gate would add for a free path (a creation rule, a count), so an existing object and
+    /// an absent one answer alike.
+    pub(crate) fn remove_blob_gate(
+        &self,
+        path: &str,
+        principal: &Principal,
+        current: &crate::store::Attrs,
+        inflight: InflightOf<'_>,
+    ) -> std::result::Result<(), InvokeError> {
+        let policy = self.effective_object_policy(path, current);
+        if !current.is_empty() {
+            policy.require_resolved()?;
+            // Neither reader nor writer is told `not-found` before the gate does any work a free path would show.
+            if !policy.allows_read(principal) && !policy.allows_write(principal) {
+                return Err(remove_bytes_absent_object());
+            }
+        }
+        let write = Creation {
+            blob: Some(BlobCharge { current, len: 0, inflight }),
+            ..Creation::new(path, principal, CreateOrigin::VerbFrame, "verb remove-bytes")
+        };
+        // A removal creates nothing, so there is no free path to answer from.
+        match self.blob_gate(current, None, write, |_| remove_bytes_absent_object(), true) {
+            Err(e @ (InvokeError::Unavailable(_) | InvokeError::Timeout)) => Err(e),
+            Err(e) if current.is_empty() || policy.allows_read(principal) => Err(e),
+            Err(_) => Err(remove_bytes_absent_object()),
+            // The gate's anchor and parents are unused: a removal creates nothing, so it holds none (ADR-0209).
+            Ok(_) => Ok(()),
+        }
+    }
+
+    /// `object.remove-bytes-at` at the default consistency level: take the binary value off a FOREIGN object under
+    /// its lock, as `object_put_blob_pending` puts one on. `Ok(false)` is the no-op (nothing stored, nothing
+    /// written). The `onChange` hook fires after the lock is released.
+    pub(crate) fn object_remove_blob(
+        &self,
+        path: &str,
+        principal: &Principal,
+    ) -> std::result::Result<bool, InvokeError> {
+        refuse_over_cap(path)?;
+        if !is_addressable_object_path(path) {
+            return Err(InvokeError::Forbidden("object path is empty or uses the reserved '@' namespace".into()));
+        }
+        self.write_path_refusal(path, &BTreeMap::new())?;
+        let actor = crate::delegation::request_actor();
+        let mut removed = false;
+        self.coordinator.with_locks(&[path], &mut || {
+            let mut attrs = self.store.get_attrs(path).map_err(|e| store_fault(path, "read", &e))?;
+            if attrs.is_empty() {
+                return Err(remove_bytes_absent_object());
+            }
+            self.remove_blob_gate(path, principal, &attrs, &no_inflight)?;
+            if remove_bytes_is_noop(&attrs) {
+                return Ok(());
+            }
+            drop_blob_ref(&mut attrs);
+            crate::provenance::stamp(&mut attrs, principal.subject.as_deref(), actor.as_deref(), false);
+            self.store.put_attrs(path, &attrs).map_err(|e| store_fault(path, "write", &e))?;
+            removed = true;
+            // Recorded inside the lock so a racing delete's boundary cannot precede it (ADR-0156 D2).
+            if remove_bytes_announces(removed) {
+                publish_write_event(self, path, false, principal.subject.as_deref());
+            }
+            Ok(())
+        })?;
+        if removed {
+            mark_blob(self, path, RowCharge::default(), None);
+        }
+        // After the lock is released: a hook may re-enter the object's lock (ADR-0157).
+        if remove_bytes_announces(removed) {
+            fire_write_hook(self, path, false, principal);
+        }
+        Ok(removed)
     }
 
     /// Read object `path`'s BINARY representation (the `$blob` reference resolved to `(content_type, bytes)`),
@@ -2821,33 +3535,35 @@ impl ExecCtx {
         principal: &Principal,
         cap: usize,
     ) -> std::result::Result<Option<(String, Vec<u8>)>, BlobReadError> {
-        if !is_addressable_object_path(path) {
-            return Ok(None);
-        }
-        // ADR-0083 half 1: `get-bytes`/`get-bytes-at` are `object`-capability reads of
-        // `path` — recorded regardless of outcome below (absent, non-binary, or
-        // read-denied), mirroring `object_get_at_in`: a view that reads "is there a
-        // blob here?" depends on `path` even when today's answer is no.
-        observe_read(path);
-        let load = || self.store.get_attrs(path).map_err(|e| BlobReadError::Fault(store_fault(path, "read", &e)));
-        let mut attrs = load()?;
-        // ADR-0151 D4: a miss is a dangling reference only when the attributes still name the same blob.
-        // Otherwise an overwrite and a reclaim ran between the attribute read and the blob read, so the
-        // read starts over on the fresh attributes, gate included. A bounded retry, then 503.
-        for _ in 0..BLOB_READ_ATTEMPTS {
-            let sha = match self.object_get_blob_step(path, principal, &attrs, cap)? {
-                BlobStep::Done(v) => return Ok(v),
-                BlobStep::Missing(sha) => sha,
-            };
-            let fresh = load()?;
-            if fresh.str_of("$blob") == Some(sha.as_str()) {
-                return Err(BlobReadError::Fault(blob_integrity_fault(path, &sha, None)));
+        self.registry.judged(|| -> std::result::Result<_, BlobReadError> {
+            if !is_addressable_object_path(path) {
+                return Ok(None);
             }
-            attrs = fresh;
-        }
-        Err(BlobReadError::Fault(InvokeError::Unavailable(
-            "the object changed while it was being read; retry".to_string(),
-        )))
+            // ADR-0083 half 1: `get-bytes`/`get-bytes-at` are `object`-capability reads of
+            // `path` — recorded regardless of outcome below (absent, non-binary, or
+            // read-denied), mirroring `object_get_at_in`: a view that reads "is there a
+            // blob here?" depends on `path` even when today's answer is no.
+            observe_read(path);
+            let load = || self.store.get_attrs(path).map_err(|e| BlobReadError::Fault(store_fault(path, "read", &e)));
+            let mut attrs = load()?;
+            // ADR-0151 D4: a miss is a dangling reference only when the attributes still name the same blob.
+            // Otherwise an overwrite and a reclaim ran between the attribute read and the blob read, so the
+            // read starts over on the fresh attributes, gate included. A bounded retry, then 503.
+            for _ in 0..BLOB_READ_ATTEMPTS {
+                let sha = match self.object_get_blob_step(path, principal, &attrs, cap)? {
+                    BlobStep::Done(v) => return Ok(v),
+                    BlobStep::Missing(sha) => sha,
+                };
+                let fresh = load()?;
+                if fresh.str_of("$blob") == Some(sha.as_str()) {
+                    return Err(BlobReadError::Fault(blob_integrity_fault(path, &sha, None)));
+                }
+                attrs = fresh;
+            }
+            Err(BlobReadError::Fault(InvokeError::Unavailable(
+                "the object changed while it was being read; retry".to_string(),
+            )))
+        })?
     }
 
     /// [`Self::object_get_blob_capped_in`] for a read of `path` through an invocation's buffered
@@ -2965,17 +3681,19 @@ impl ExecCtx {
         path: &str,
         principal: &Principal,
     ) -> std::result::Result<Option<serde_json::Value>, InvokeError> {
-        if !is_addressable_object_path(path) {
-            return Ok(None);
-        }
-        let attrs = self.store.get_attrs(path).map_err(|e| store_fault(path, "read", &e))?;
-        // Existence and the object-level read gate, the very test a JSON or a
-        // binary GET of this object applies first: a stranger gets what a GET
-        // gets, and the facet is no existence or authorization oracle.
-        if attrs.is_empty() || !self.object_read_allowed_checked(path, &attrs, principal)? {
-            return Ok(None);
-        }
-        Ok(Some(crate::provenance::body(&attrs)))
+        self.registry.judged(|| -> std::result::Result<_, InvokeError> {
+            if !is_addressable_object_path(path) {
+                return Ok(None);
+            }
+            let attrs = self.store.get_attrs(path).map_err(|e| store_fault(path, "read", &e))?;
+            // Existence and the object-level read gate, the very test a JSON or a
+            // binary GET of this object applies first: a stranger gets what a GET
+            // gets, and the facet is no existence or authorization oracle.
+            if attrs.is_empty() || !self.object_read_allowed_checked(path, &attrs, principal)? {
+                return Ok(None);
+            }
+            Ok(Some(crate::provenance::body(&attrs)))
+        })?
     }
 
     /// A caller's own object-level access to `path` (`GET /act/<obj>?meta=access`, ADR-0201): `None` is the
@@ -2986,28 +3704,30 @@ impl ExecCtx {
         path: &str,
         principal: &Principal,
     ) -> std::result::Result<Option<crate::executors::ObjectAccess>, InvokeError> {
-        if !is_addressable_object_path(path) {
-            return Ok(None);
-        }
-        // One walk of the anchors serves the read gate, the creation gate and `may_set_policy`.
-        let _memo = AncestorMemoScope::open();
-        let attrs = self.store.get_attrs(path).map_err(|e| store_fault(path, "read", &e))?;
-        if attrs.is_empty() {
-            return Ok(None);
-        }
-        let (readable, eff) = self.object_read_gate(path, &attrs, principal)?;
-        if !readable {
-            return Ok(None);
-        }
-        // A write also meets the creation gate, which treats a row with no `$owner` as not yet created.
-        let write = self.creation_admits(path, &attrs, principal, false)?
-            && object_write_grant_unrecorded(&attrs, &eff, principal);
-        // A `$policy` write meets the same gate, carrying its own policy, before `may_set_policy`.
-        let manage =
-            self.creation_admits(path, &attrs, principal, true)? && self.may_set_policy(path, &attrs, principal)?;
-        // The 409 for stored descendants is no authority decision, so the facet leaves it out.
-        let delete = eff.allows_delete(principal) && self.anchor_delete_authority(path, &attrs, principal)?;
-        Ok(Some(crate::executors::ObjectAccess { read: true, write, delete, manage }))
+        self.registry.judged(|| -> std::result::Result<_, InvokeError> {
+            if !is_addressable_object_path(path) {
+                return Ok(None);
+            }
+            // One walk of the anchors serves the read gate, the creation gate and `may_set_policy`.
+            let _memo = AncestorMemoScope::open_governance();
+            let attrs = self.store.get_attrs(path).map_err(|e| store_fault(path, "read", &e))?;
+            if attrs.is_empty() {
+                return Ok(None);
+            }
+            let (readable, eff) = self.object_read_gate(path, &attrs, principal)?;
+            if !readable {
+                return Ok(None);
+            }
+            // A write also meets the creation gate, which treats a row with no `$owner` as not yet created.
+            let write = self.creation_admits(path, &attrs, principal, false)?
+                && object_write_grant_unrecorded(&attrs, &eff, principal);
+            // A `$policy` write meets the same gate, carrying its own policy, before `may_set_policy`.
+            let manage =
+                self.creation_admits(path, &attrs, principal, true)? && self.may_set_policy(path, &attrs, principal)?;
+            // The 409 for stored descendants is no authority decision, so the facet leaves it out.
+            let delete = eff.allows_delete(principal) && self.anchor_delete_authority(path, &attrs, principal)?;
+            Ok(Some(crate::executors::ObjectAccess { read: true, write, delete, manage }))
+        })?
     }
 
     /// Whether [`check_creation_gate`](Self::check_creation_gate) admits a write of `path`: an authorization refusal
@@ -3030,95 +3750,97 @@ impl ExecCtx {
     /// reclaimed under it (ADR-0151 D4); each pass is gated and tagged once (ADR-0148 D1/D6).
     pub(crate) fn object_get_repr(&self, path: &str, principal: &Principal) -> crate::executors::ObjectRepr {
         use crate::executors::ObjectRepr;
-        if !is_addressable_object_path(path) {
-            return ObjectRepr::Absent;
-        }
-        // ADR-0100 D4: `restact.store.op` (`op="get"`) wraps ONLY the raw
-        // store read — scoped tightly so it exits BEFORE `object_read_allowed_checked`
-        // below mints its `restact.policy` span, keeping `restact.policy` a
-        // direct child of `restact.auth` (D4's tree), not nested under
-        // `restact.store.op`.
-        let mut attrs = {
-            let span = crate::telemetry::facade::store_op_span(self.store.backend_tag(), "get");
-            let _entered = span.enter();
-            let op_start = std::time::Instant::now();
-            let get_result = self.store.get_attrs(path);
-            crate::telemetry::facade::record_store_op_duration(
-                self.store.backend_tag(),
-                "get",
-                get_result.is_ok(),
-                op_start.elapsed().as_secs_f64(),
-            );
-            match get_result {
-                Ok(a) => a,
-                Err(e) => {
-                    let _ = store_fault(path, "read", &e);
-                    return ObjectRepr::Fault;
+        self.registry
+            .judged(|| {
+                if !is_addressable_object_path(path) {
+                    return ObjectRepr::Absent;
                 }
-            }
-        };
-        for _ in 0..BLOB_READ_ATTEMPTS {
-            if attrs.is_empty() {
-                return ObjectRepr::Absent;
-            }
-            // restact#205: a denial caused by an unresolvable governing policy (store
-            // fault on an ancestor, malformed record) is a server fault, not "absent".
-            // Evaluated only on the denial path, so the happy path walks once.
-            let denied = |attrs: &crate::store::Attrs| {
-                if matches!(self.effective_object_policy(path, attrs).source, PolicySource::Unresolvable) {
-                    ObjectRepr::Fault
-                } else {
-                    ObjectRepr::Absent
-                }
-            };
-            // One read gate and one tag for both kinds (ADR-0148 D1/D6), taken on THIS pass's attrs so
-            // a re-resolved read tags the value it serves. A mount slot answers as one with no blob.
-            let (readable, etag) = match self.read_object_tagged_from(path, &attrs, principal) {
-                Ok(Some(r)) => r,
-                Ok(None) => return denied(&attrs),
-                Err(_) => return ObjectRepr::Fault,
-            };
-            if !self.serves_blob(path, &attrs) {
-                return ObjectRepr::Json(readable, etag);
-            }
-            let Some(sha) = attrs.str_of("$blob") else {
-                return ObjectRepr::Absent;
-            };
-            let content_type =
-                attrs.str_of("$blob-type").map(String::from).unwrap_or_else(|| "application/octet-stream".to_string());
-            return match crate::store::read_blob(&*self.store, sha, crate::store::BlobClass::Data) {
-                Ok(Some(bytes)) => ObjectRepr::Binary { content_type, bytes, etag },
-                // A miss with changed attributes is an overwrite and a reclaim that ran after the
-                // attribute read: start over on the fresh ones, so the bytes, type and ETag agree
-                // (ADR-0151 D4). Unchanged attributes are a ref the store cannot serve: a fault, never
-                // "absent" (restact#999).
-                Ok(None) => {
-                    let fresh = match self.store.get_attrs(path) {
+                // ADR-0100 D4: `restact.store.op` (`op="get"`) wraps ONLY the raw
+                // store read — scoped tightly so it exits BEFORE `object_read_allowed_checked`
+                // below mints its `restact.policy` span, keeping `restact.policy` a
+                // direct child of `restact.auth` (D4's tree), not nested under
+                // `restact.store.op`.
+                let mut attrs = {
+                    let span = crate::telemetry::facade::store_op_span(self.store.backend_tag(), "get");
+                    let _entered = span.enter();
+                    let op_start = std::time::Instant::now();
+                    let get_result = self.store.get_attrs(path);
+                    crate::telemetry::facade::record_store_op_duration(
+                        self.store.backend_tag(),
+                        "get",
+                        get_result.is_ok(),
+                        op_start.elapsed().as_secs_f64(),
+                    );
+                    match get_result {
                         Ok(a) => a,
                         Err(e) => {
                             let _ = store_fault(path, "read", &e);
                             return ObjectRepr::Fault;
                         }
-                    };
-                    if fresh.str_of("$blob") == Some(sha) {
-                        let _ = blob_integrity_fault(path, sha, None);
-                        return ObjectRepr::Integrity;
                     }
-                    attrs = fresh;
-                    continue;
+                };
+                for _ in 0..BLOB_READ_ATTEMPTS {
+                    if attrs.is_empty() {
+                        return ObjectRepr::Absent;
+                    }
+                    // One read gate and one tag for both kinds (ADR-0148 D1/D6), taken on THIS pass's attrs so
+                    // a re-resolved read tags the value it serves. A mount slot answers as one with no blob.
+                    let members =
+                        self.read_members(path, Cow::Borrowed(&attrs), principal, Keep::Bounded, Projection::All);
+                    let (readable, etag) = match members {
+                        Ok(Members::Readable(readable, ..)) => self.tagged(path, &attrs, readable),
+                        // restact#205: a denial caused by an unresolvable governing policy (store
+                        // fault on an ancestor, malformed record) is a server fault, not "absent".
+                        Ok(Members::Denied { unresolvable: true }) => return ObjectRepr::Fault,
+                        Ok(Members::Denied { unresolvable: false }) => return ObjectRepr::Absent,
+                        Err(e @ InvokeError::Refused { .. }) => return ObjectRepr::Refused(e),
+                        Err(_) => return ObjectRepr::Fault,
+                    };
+                    if !self.serves_blob(path, &attrs) {
+                        return ObjectRepr::Json(readable, etag);
+                    }
+                    let Some(sha) = attrs.str_of("$blob") else {
+                        return ObjectRepr::Absent;
+                    };
+                    let content_type = attrs
+                        .str_of("$blob-type")
+                        .map(String::from)
+                        .unwrap_or_else(|| "application/octet-stream".to_string());
+                    return match crate::store::read_blob(&*self.store, sha, crate::store::BlobClass::Data) {
+                        Ok(Some(bytes)) => ObjectRepr::Binary { content_type, bytes, etag },
+                        // A miss with changed attributes is an overwrite and a reclaim that ran after the
+                        // attribute read: start over on the fresh ones, so the bytes, type and ETag agree
+                        // (ADR-0151 D4). Unchanged attributes are a ref the store cannot serve: a fault, never
+                        // "absent" (restact#999).
+                        Ok(None) => {
+                            let fresh = match self.store.get_attrs(path) {
+                                Ok(a) => a,
+                                Err(e) => {
+                                    let _ = store_fault(path, "read", &e);
+                                    return ObjectRepr::Fault;
+                                }
+                            };
+                            if fresh.str_of("$blob") == Some(sha) {
+                                let _ = blob_integrity_fault(path, sha, None);
+                                return ObjectRepr::Integrity;
+                            }
+                            attrs = fresh;
+                            continue;
+                        }
+                        Err(e) if crate::store::is_blob_integrity_fault(&e) => {
+                            let _ = blob_integrity_fault(path, sha, Some(&e));
+                            ObjectRepr::Integrity
+                        }
+                        Err(e) => {
+                            let _ = store_fault(path, "read", &e);
+                            ObjectRepr::Fault
+                        }
+                    };
                 }
-                Err(e) if crate::store::is_blob_integrity_fault(&e) => {
-                    let _ = blob_integrity_fault(path, sha, Some(&e));
-                    ObjectRepr::Integrity
-                }
-                Err(e) => {
-                    let _ = store_fault(path, "read", &e);
-                    ObjectRepr::Fault
-                }
-            };
-        }
-        let _ = store_fault(path, "read", &std::io::Error::other("the object changed while it was being read"));
-        ObjectRepr::Fault
+                let _ = store_fault(path, "read", &std::io::Error::other("the object changed while it was being read"));
+                ObjectRepr::Fault
+            })
+            .unwrap_or_else(|why| ObjectRepr::Refused(why.into()))
     }
 
     /// [`object_shape_checked_until`](Self::object_shape_checked_until) with no wall deadline.
@@ -3136,7 +3858,7 @@ impl ExecCtx {
     /// (ADR-0033): readable property names + readable direct children + invokable
     /// verb names, all evaluated against the runs-as-caller `principal`.
     ///
-    /// Cost: pages of `Store::object_children` of at most 256 children each, plus one `read_object` per examined
+    /// Cost: pages of `Store::object_children` of at most 256 children each, plus one record read per examined
     /// child, at most `MAX_SHAPE_CHILDREN` of them, never a scan of the store. A host call is not
     /// interrupted by the epoch, so `deadline` (the frame's armed wall deadline) is checked before every
     /// store operation and `Err(Timeout)` ends the call, the same outcome as any other overrun.
@@ -3149,13 +3871,25 @@ impl ExecCtx {
         principal: &Principal,
         deadline: Option<std::time::Instant>,
     ) -> std::result::Result<ObjShape, InvokeError> {
+        self.object_shape_bounded(object_path, principal, deadline, &ReadLimits::default())
+    }
+
+    /// [`object_shape_checked_until`](Self::object_shape_checked_until) under `limits`.
+    pub(crate) fn object_shape_bounded(
+        &self,
+        object_path: &str,
+        principal: &Principal,
+        deadline: Option<std::time::Instant>,
+        limits: &ReadLimits,
+    ) -> std::result::Result<ObjShape, InvokeError> {
         // ADR-0083 half 1: `shape`/`shape-at` (both funnel here) read `object_path`.
         observe_read(object_path);
         wall_check(deadline)?;
         let properties = if is_addressable_object_path(object_path) {
             let attrs = self.store.get_attrs(object_path).map_err(|e| store_fault(object_path, "read", &e))?;
             wall_check(deadline)?;
-            self.read_object_from_attrs_held(object_path, &attrs, principal)?
+            self.read_members(object_path, Cow::Owned(attrs), principal, Keep::Unbounded, Projection::Names)?
+                .readable()
                 .map(|(m, holders)| {
                     // restact#449: the listed names include inherited members.
                     holders.iter().for_each(|h| observe_read(h));
@@ -3194,7 +3928,7 @@ impl ExecCtx {
             }
             let done = resume.is_none() || examined >= MAX_SHAPE_CHILDREN;
             if chunk.len() >= SHAPE_CHUNK || done {
-                self.shape_chunk(&chunk, principal, deadline, &mut children)?;
+                self.shape_chunk(object_path, &chunk, principal, deadline, limits, &mut children)?;
                 chunk.clear();
             }
             if done {
@@ -3211,32 +3945,39 @@ impl ExecCtx {
         Ok(ObjShape { properties, children, verbs })
     }
 
-    /// Reads one chunk's children first, then walks their ancestors under one memo, so siblings
-    /// share ancestor reads and every ancestor read follows its chunk's child reads. The chunk
-    /// bounds how many child records are held at once.
+    /// Loads one chunk of the children of `object_path`, up to `limits.shape_chunk` bytes at a time, and walks
+    /// their ancestors under one memo, so siblings share ancestor reads and every ancestor read follows the load
+    /// of the children it judges.
     fn shape_chunk(
         &self,
+        object_path: &str,
         chunk: &[String],
         principal: &Principal,
         deadline: Option<std::time::Instant>,
+        limits: &ReadLimits,
         children: &mut Vec<String>,
     ) -> std::result::Result<(), InvokeError> {
-        let mut loaded: Vec<(&String, crate::store::Attrs)> = Vec::with_capacity(chunk.len());
-        for p in chunk {
-            wall_check(deadline)?;
-            let attrs = self.store.get_attrs(p).map_err(|e| store_fault(p, "read", &e))?;
-            loaded.push((p, attrs));
-        }
         let _memo = AncestorMemoScope::open();
-        for (p, attrs) in loaded {
+        ancestor_memo_bound(limits.memo);
+        let mut rest = chunk;
+        while !rest.is_empty() {
             wall_check(deadline)?;
-            let keep = match self.read_object_from_attrs(p, &attrs, principal)? {
-                Some(readable) if !readable.is_empty() => true,
-                Some(_) => attrs.str_of("$owner").map(|o| o == principal.label()).unwrap_or(false),
-                None => false,
-            };
-            if keep {
-                children.push(p.clone());
+            let (covered, rows, _held) = self.load_prefix(rest, limits.shape_chunk, deadline).map_err(|e| {
+                // A load the deadline cut short is a timeout, not a store fault.
+                wall_check(deadline).err().unwrap_or_else(|| store_fault(object_path, "read", &e))
+            })?;
+            rest = &rest[covered..];
+            for row in rows {
+                wall_check(deadline)?;
+                let owner_is_caller = row.attrs.str_of("$owner") == Some(principal.label());
+                let attrs = Cow::Owned(row.attrs);
+                if let Members::Readable(_, _, members, _) =
+                    self.read_members(&row.path, attrs, principal, Keep::Unbounded, Projection::Names)?
+                {
+                    if members > 0 || owner_is_caller {
+                        children.push(row.path);
+                    }
+                }
             }
         }
         Ok(())
@@ -3271,11 +4012,14 @@ impl ExecCtx {
     ///
     /// `Err` is a store fault on the target's record or the `@shared/<def>` record
     /// (`Unavailable`, 503), never "no value" (restact#1011); absent and not-readable are `Ok(None)`.
-    pub(crate) fn object_get_at_checked(
+    ///
+    /// The target is read from the store; an ancestor the frame holds a write for is read as `held` leaves it.
+    pub(super) fn object_get_at_checked(
         &self,
         path: &str,
         name: &str,
         principal: &Principal,
+        held: Held<'_>,
     ) -> std::result::Result<Option<serde_json::Value>, InvokeError> {
         if !is_addressable_object_path(path) || is_reserved_property(name) {
             return Ok(None);
@@ -3285,27 +4029,29 @@ impl ExecCtx {
         // attrs (ADR-0042) — also for a shared-scoped property, whose VALUE lives
         // elsewhere (that branch now costs one extra attrs read).
         let attrs = self.store.get_attrs(path).map_err(|e| store_fault(path, "read", &e))?;
-        self.object_get_at_in(path, name, principal, &attrs, false)
+        self.object_get_at_in(path, name, principal, &attrs, false, held)
     }
 
     /// [`object_get_at_checked`](Self::object_get_at_checked) read as lossy: a store fault is no
     /// value. Test fixtures only; every production caller uses the checked form.
     #[cfg(test)]
     pub(crate) fn object_get_at(&self, path: &str, name: &str, principal: &Principal) -> Option<serde_json::Value> {
-        self.object_get_at_checked(path, name, principal).ok().flatten()
+        self.object_get_at_checked(path, name, principal, Held::NOTHING).ok().flatten()
     }
 
     /// `object_get_at` over a SUPPLIED attrs view: the store-loaded map (above)
     /// or, in atomic-invocation mode, the invocation's buffered snapshot of a
     /// foreign path it has written (read-your-writes, ADR-0046). The gates are
-    /// identical; only where the values come from differs.
-    pub(crate) fn object_get_at_in(
+    /// identical; only where the values come from differs. `held` is the same
+    /// for the ancestors an `inherit` member is looked for on.
+    pub(super) fn object_get_at_in(
         &self,
         path: &str,
         name: &str,
         principal: &Principal,
         attrs: &crate::store::Attrs,
         pending_create: bool,
+        held: Held<'_>,
     ) -> std::result::Result<Option<serde_json::Value>, InvokeError> {
         if !is_addressable_object_path(path)
             || is_reserved_property(name)
@@ -3321,21 +4067,25 @@ impl ExecCtx {
         // under `runs_as=owner` (ADR-0044).
         observe_read(path);
         Ok(match self.registry.resolve_property(path, name) {
-            Some((p, decl_owner, def_path)) => {
-                if p.scope == PropScope::Shared {
+            Some(rule) => {
+                let owner = acl_owner_of(attrs, pending_create.then(|| principal.label()));
+                if let Some(home) = rule.shared_path() {
                     // `shared` state is single-valued component-private state on the
                     // DEFINITION object, not part of the concrete object's data; it is
-                    // gated by its own per-property ACL. restact#284 F2: a read
+                    // gated by its own per-property ACLs. restact#284 F2: a read
                     // THROUGH an object path also needs that object's own read
-                    // grant — the ACL only narrows, so it cannot be a way around a
-                    // read-denied object.
-                    if !p.acl.allows_read_ctx(principal, &decl_owner, Some(attrs)) {
+                    // grant — the ACLs only narrow, so they cannot be a way around a
+                    // read-denied object. A secret reference shows no list but its own (ADR-0094 D4.1).
+                    if crate::secrets::is_mount_list_member(self.secrets_mount_pattern.as_deref(), path, name) {
+                        return Ok(None);
+                    }
+                    if !rule.admits_read(principal, &owner, attrs) {
                         return Ok(None);
                     }
                     if !self.object_read_allowed_checked(path, attrs, principal)? {
                         return Ok(None);
                     }
-                    let key = format!("@shared/{def_path}");
+                    let key = format!("@shared/{home}");
                     return Ok(self
                         .store
                         .get_attrs(&key)
@@ -3343,32 +4093,37 @@ impl ExecCtx {
                         .get(name)
                         .cloned());
                 }
+                // An `inherit` property on an object that EXISTS (`!attrs.is_empty()` is the existence
+                // gate): the nearest holder value the caller could read on the holder (ADR-0112 Amendment),
+                // else the default gated here. The pass decides this object's gate on the same walk.
+                if rule.inherits() && !attrs.is_empty() && !attrs.contains_key(name) {
+                    let ask = Ask {
+                        path,
+                        principal,
+                        held,
+                        keep: Keep::Bounded,
+                        project: Projection::All,
+                        gate: Some(attrs),
+                        defaults: Some((attrs, &owner)),
+                    };
+                    let Pass::Admitted { members, .. } = self.inherit_pass(ask, &[&rule])? else {
+                        return Ok(None);
+                    };
+                    return Ok(members.into_iter().next().map(|m| {
+                        // restact#449: the read depends on the holder.
+                        if let Some(holder) = &m.holder {
+                            observe_read(holder);
+                        }
+                        m.value
+                    }));
+                }
                 // Instance scope: gate on the object-level `$policy.read` (C1 — the
                 // same whole-object baseline the data plane's `read_object` applies).
                 if !self.object_read_allowed_checked(path, attrs, principal)? {
                     return Ok(None);
                 }
-                let owner = acl_owner_of(attrs, pending_create.then(|| principal.label()));
-                match attrs.get(name) {
-                    // The target's own value, or the declared default: gated by the
-                    // declaration in effect at THIS object.
-                    Some(v) => p.acl.allows_read_ctx(principal, &owner, Some(attrs)).then(|| v.clone()),
-                    // An `inherit` property on an object that EXISTS (`!attrs.is_empty()`
-                    // is the existence gate): the nearest holder value the caller could
-                    // read on the holder (ADR-0112 Amendment), else the default gated
-                    // here. The inherited branch is NOT gated by the child's ACL alone.
-                    None if p.inherit && !attrs.is_empty() => self
-                        .inherited_holder_value(path, &p, principal)?
-                        .map(|(holder, v)| {
-                            // restact#449: the read depends on the holder.
-                            observe_read(&holder);
-                            v
-                        })
-                        .or_else(|| {
-                            p.default.clone().filter(|_| p.acl.allows_read_ctx(principal, &owner, Some(attrs)))
-                        }),
-                    None => None,
-                }
+                // The target's own value, gated by the rule in effect at THIS object.
+                attrs.get(name).filter(|_| rule.admits_read(principal, &owner, attrs)).cloned()
             }
             // Undeclared → instance-scoped, public per-property read (same default as
             // `get`), but still gated by the object-level `$policy.read` (C1). A
@@ -3383,24 +4138,63 @@ impl ExecCtx {
         })
     }
 
-    /// The holder-gated inherited value for a bound `get` of `name` when the
-    /// snapshot did not seed it (a member only ANOTHER verb declares `inherit`,
-    /// restact#451): `None` when the member is not an inheritable, locally absent,
-    /// instance-scoped declaration; `Some(None)` when it is but no holder admits
-    /// it; `Some(Some((holder, value)))` otherwise.
-    pub(crate) fn inherit_candidate(
+    /// The one read a site preparation makes (ADR-0221 D6): with `caller`'s own permissions, of the value the object
+    /// at `path` itself stores, and only where `owner` owns it. The store is read, not a tree's held writes, and the
+    /// path joins no read set. Every refusal is the same `result-refused`, so none says which condition failed.
+    pub(crate) fn site_read(
+        &self,
+        path: &str,
+        member: &str,
+        owner: &str,
+        caller: &Principal,
+    ) -> std::result::Result<serde_json::Value, InvokeError> {
+        let refused = crate::site_checks::judge::refused;
+        if !is_addressable_object_path(path) || is_reserved_property(member) {
+            return Err(refused());
+        }
+        // Nothing at or below a secrets mount, whatever the member is named.
+        use crate::secrets::{below_mount, mount_matches};
+        if self.secrets_mount_pattern.as_deref().is_some_and(|m| mount_matches(m, path) || below_mount(m, path)) {
+            return Err(refused());
+        }
+        // Owner, object policy and member access are all decided on this one record.
+        self.registry.judged(|| -> std::result::Result<_, InvokeError> {
+            let attrs = self.store.get_attrs(path).map_err(|e| store_fault(path, "read", &e))?;
+            let stored = stored_owner(&attrs);
+            if stored.as_deref() != Some(owner) || !self.object_read_allowed_checked(path, &attrs, caller)? {
+                return Err(refused());
+            }
+            if !self.member_read_permitted(path, &attrs, owner, member, caller) {
+                return Err(refused());
+            }
+            attrs.get(member).cloned().ok_or_else(refused)
+        })?
+    }
+
+    /// The holder-gated inherited value for a bound `get` of `name` when the frame
+    /// keeps none: the snapshot did not seed it (a member only ANOTHER verb declares
+    /// `inherit`, restact#451, or declared values past the bound) or it did not fit.
+    /// `None` when the member is not an inheritable, locally absent, instance-scoped
+    /// declaration; `Some(None)` when it is but no holder admits it;
+    /// `Some(Some((holder, value)))` otherwise, whatever its size. An ancestor the frame
+    /// holds a write for is read as `held` leaves it.
+    pub(super) fn inherit_candidate(
         &self,
         object_path: &str,
         instance_attrs: &crate::store::Attrs,
         principal: &Principal,
         name: &str,
+        held: Held<'_>,
     ) -> std::result::Result<Option<Option<(String, serde_json::Value)>>, InvokeError> {
         if is_reserved_property(name) || instance_attrs.contains_key(name) {
             return Ok(None);
         }
-        let Some((p, _, _)) = self.registry.resolve_property(object_path, name) else { return Ok(None) };
-        (p.scope != PropScope::Shared && p.inherit)
-            .then(|| self.inherited_holder_value(object_path, &p, principal))
+        let Some(rule) = self.registry.resolve_property(object_path, name) else { return Ok(None) };
+        rule.inherits()
+            .then(|| {
+                let found = self.held_values(object_path, &[&rule], principal, held, Keep::Unbounded)?;
+                Ok(found.into_values().next())
+            })
             .transpose()
     }
 
@@ -3408,9 +4202,9 @@ impl ExecCtx {
     /// against the in-invocation buffer (`instance_attrs`/`shared_attrs`) so reads
     /// see this invocation's own writes (read-your-writes). Mirrors the data plane's
     /// `read_object` authorization exactly (C1): the whole-object `$policy.read` gate
-    /// uses the OBJECT's `$owner`, and each property's ACL is resolved REGISTRY-WIDE
-    /// (so a key another verb declared on this object is honored), against that
-    /// declaration's owner — never the single invoking verb's props/owner.
+    /// uses the OBJECT's `$owner`, and each property's rule is resolved REGISTRY-WIDE
+    /// (so a key another verb declared on this object is honored) — never from the single
+    /// invoking verb's props/owner.
     ///
     /// `Err` is a store fault reading a foreign verb's `@shared/<def>` record (`Unavailable`),
     /// never "no value".
@@ -3438,31 +4232,32 @@ impl ExecCtx {
             return Ok(None);
         }
         Ok(match self.registry.resolve_property(object_path, name) {
-            Some((p, decl_owner, p_def_path)) => {
-                // F1: `owner` in an instance-scope ACL is the bound object's `$owner`;
-                // shared state belongs to its declaration, so keeps the declaring owner.
-                let decl_owner = if p.scope == PropScope::Shared {
-                    decl_owner
-                } else {
-                    acl_owner_of(instance_attrs, pending_create.then(|| principal.label()))
-                };
-                if p.scope == PropScope::Shared && p_def_path != def_path {
+            Some(rule) => {
+                // F1: `owner` in an instance-scope ACL is the bound object's `$owner`; a
+                // shared rule names its verb owners instead.
+                let owner = acl_owner_of(instance_attrs, pending_create.then(|| principal.label()));
+                // A secret reference shows no list but its own (ADR-0094 D4.1), whatever `def_path` is.
+                if rule.is_shared()
+                    && crate::secrets::is_mount_list_member(self.secrets_mount_pattern.as_deref(), object_path, name)
+                {
+                    return Ok(None);
+                }
+                if let Some(home) = rule.shared_path().filter(|home| *home != def_path) {
                     // Shared state declared by ANOTHER verb: ACL-gated, read from that
                     // verb's own `@shared` key (the invoking verb's buffer never holds
                     // it). The bound object's `$policy` does not gate component-private
                     // shared state of a foreign verb. A `prop:` matcher resolves
                     // against the BOUND object's instance attrs (ADR-0042).
-                    if !p.acl.allows_read_ctx(principal, &decl_owner, Some(instance_attrs)) {
+                    if !rule.admits_read(principal, &owner, instance_attrs) {
                         return Ok(None);
                     }
-                    let key = format!("@shared/{p_def_path}");
+                    let key = format!("@shared/{home}");
                     let shared = self.store.get_attrs(&key).map_err(|e| store_fault(&key, "read", &e))?;
                     return Ok(shared.get(name).cloned());
                 }
-                // Own-shared (buffer) or instance (buffer): the per-property ACL,
+                // Own-shared (buffer) or instance (buffer): the per-property ACLs,
                 // scope routing and the `inherit`-only default are the same decision
-                // the data plane makes — reuse it, against `decl_owner` (the OBJECT's
-                // `$owner` for instance scope, the declaring owner for `shared`).
+                // the data plane makes — reuse it.
                 // An `inherit` property the object does not store: the holder-gated
                 // value already admitted for this principal (ADR-0112 A3), if any.
                 // restact#451: `inherited` also carries members only ANOTHER verb
@@ -3470,18 +4265,21 @@ impl ExecCtx {
                 // restact#449: record the holder that supplied the value.
                 // An absent object (nothing stored or buffered) has no inherited value
                 // and no default (restact#539).
-                if p.scope != PropScope::Shared && p.inherit && instance_attrs.is_empty() {
+                if rule.inherits() && instance_attrs.is_empty() {
                     return Ok(None);
                 }
-                if p.scope != PropScope::Shared && p.inherit && !instance_attrs.contains_key(name) {
+                if rule.inherits() && !instance_attrs.contains_key(name) {
+                    let pattern = self.secrets_mount_pattern.as_deref();
+                    if crate::secrets::is_mount_list_member(pattern, object_path, name) {
+                        return Ok(None);
+                    }
                     let held = inherited.get(name).cloned();
                     if let Some((holder, v)) = held {
                         observe_read(&holder);
                         return Ok(Some(v));
                     }
                 }
-                let single = std::iter::once((name.to_string(), p)).collect();
-                prop_read(&single, principal, &decl_owner, instance_attrs, shared_attrs, name)
+                prop_read(Some(&rule), principal, &owner, instance_attrs, shared_attrs, name)
             }
             // Undeclared → instance-scoped, public per-property read; the value comes
             // from the buffer. (The object `$policy.read` gate above already ran.)
@@ -3529,25 +4327,25 @@ impl ExecCtx {
         name: &str,
         overlay: &crate::store::Attrs,
     ) -> Option<String> {
-        let (p, _, _) = self.registry.resolve_property(object_path, name)?;
-        (p.scope != PropScope::Shared && p.final_ && overlay.contains_key(name))
+        let rule = self.registry.resolve_property(object_path, name)?;
+        (!rule.is_shared() && rule.is_final() && overlay.contains_key(name))
             .then(|| format!("property '{name}' is final (write-once) and already set"))
     }
 
     /// Write decision for the `object` capability's bound `set` on `this`, evaluated
     /// against the STORED snapshot (`instance_attrs` is the stored view here, not the
     /// overlaid buffer; `final` is checked separately against the overlay). Mirrors the data plane's `write_object_props`
-    /// authorization (C1): a DECLARED property follows its own write ACL resolved
-    /// REGISTRY-WIDE (the `owner` matcher resolves against the OBJECT's `$owner`, with
-    /// `shared` state keeping the declaring owner) plus `final`/scope; an UNDECLARED
+    /// authorization (C1): a DECLARED property follows every write list of its rule, resolved
+    /// REGISTRY-WIDE (the `owner` matcher resolves against the OBJECT's `$owner`, or for
+    /// `shared` state each list's verb owner) plus `final`/scope; an UNDECLARED
     /// property is gated by the object-level `$policy.write` (using the object's
     /// `$owner`) — only once the object is owned, so first-writer-owns still holds.
     /// Returns whether the property is `shared`-scoped so the caller routes the
     /// buffered write to the right map.
     ///
     /// A refusal for authority on an EXISTING object the caller may not read is answered as
-    /// the same `set` is at that path with nothing stored (the free path): the creation
-    /// rules' refusal, else `not-found`.
+    /// the same write is at that path with nothing stored: the authority refusal, else
+    /// `not-found`. A `set` then walks the admission rules too ([`BoundDecision::Hidden`]).
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn buffered_prop_write_check(
         &self,
@@ -3559,6 +4357,36 @@ impl ExecCtx {
         name: &str,
         pending_create: bool,
     ) -> Result<bool, Deny> {
+        let decided = self.buffered_set_check(
+            object_path,
+            instance_attrs,
+            shared_attrs,
+            def_path,
+            principal,
+            name,
+            pending_create,
+        )?;
+        match decided {
+            BoundDecision::Shared => Ok(true),
+            BoundDecision::Object => Ok(false),
+            BoundDecision::Hidden => {
+                Err(Deny::Refused { code: "not-found".to_string(), detail: "object not found".to_string() })
+            }
+        }
+    }
+
+    /// [`Self::buffered_prop_write_check`] for a `set`, which has more to ask of a hidden object.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn buffered_set_check(
+        &self,
+        object_path: &str,
+        instance_attrs: &crate::store::Attrs,
+        shared_attrs: &crate::store::Attrs,
+        def_path: &str,
+        principal: &Principal,
+        name: &str,
+        pending_create: bool,
+    ) -> Result<BoundDecision, Deny> {
         let decided = self.buffered_prop_write_decide(
             object_path,
             instance_attrs,
@@ -3568,18 +4396,27 @@ impl ExecCtx {
             name,
             pending_create,
         );
-        if !matches!(decided, Err(Deny::Forbidden(_)))
+        // Past the depth limit the empty path answers before any gate, so every gate's refusal
+        // is re-asked, except a store fault told to the row's recorded owner.
+        let reask = match &decided {
+            Err(Deny::Forbidden(_) | Deny::PropertyForbidden(_)) => true,
+            Err(Deny::Refused { code, .. }) => {
+                past_new_object_depth(object_path)
+                    && (code == "not-found" || (code == "unavailable" && !is_recorded_owner(instance_attrs, principal)))
+            }
+            _ => false,
+        };
+        if !reask
             || pending_create
-            || !instance_attrs.contains_key("$owner")
+            || instance_attrs.is_empty()
             || self.effective_object_policy(object_path, instance_attrs).allows_read(principal)
         {
-            return decided;
+            return Ok(if decided? { BoundDecision::Shared } else { BoundDecision::Object });
         }
+        // A shared property refused above is refused here too, so what follows is an object write.
         let empty = BTreeMap::new();
-        match self.buffered_prop_write_decide(object_path, &empty, shared_attrs, def_path, principal, name, true) {
-            Ok(_) => Err(Deny::Refused { code: "not-found".to_string(), detail: "object not found".to_string() }),
-            refused => refused,
-        }
+        self.buffered_prop_write_decide(object_path, &empty, shared_attrs, def_path, principal, name, true)?;
+        Ok(BoundDecision::Hidden)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -3619,6 +4456,22 @@ impl ExecCtx {
         Ok(shared)
     }
 
+    /// A held write stamps no `$policy`, so it cannot pass the creation rule: on the secrets mount a caller who
+    /// may not read a reference writes it only by its own `$policy` (ADR-0087 D6). Runs before the `final`
+    /// check, on a policy the caller has already resolved, so it never hides a store fault.
+    pub(crate) fn mount_own_grant_gate(
+        &self,
+        object_path: &str,
+        current: &crate::store::Attrs,
+        effective: &EffectivePolicy<'_>,
+        principal: &Principal,
+    ) -> std::result::Result<(), InvokeError> {
+        if self.is_secret_mount_path(object_path) && effective.judged_as_creation(current, principal) {
+            return Err(InvokeError::Forbidden(format!("may not write '{object_path}'")));
+        }
+        Ok(())
+    }
+
     /// A stored object whose governing policy cannot be resolved is a store fault for every
     /// caller, readers and non-readers alike, so it is answered before the hidden or forbidden
     /// rule. Only instance-scope writes reach it: shared state writes no object.
@@ -3626,6 +4479,7 @@ impl ExecCtx {
         &self,
         object_path: &str,
         instance_attrs: &'a crate::store::Attrs,
+        principal: &Principal,
         pending_create: bool,
     ) -> Result<Option<EffectivePolicy<'a>>, Deny> {
         let stored = !pending_create && !instance_attrs.is_empty();
@@ -3636,6 +4490,8 @@ impl ExecCtx {
                 InvokeError::Unavailable(detail) => Deny::Refused { code: "unavailable".to_string(), detail },
                 other => Deny::Forbidden(other.to_string()),
             })?;
+            self.mount_own_grant_gate(object_path, instance_attrs, e, principal)
+                .map_err(|e| Deny::Forbidden(e.to_string()))?;
         }
         Ok(eff)
     }
@@ -3722,15 +4578,19 @@ impl ExecCtx {
         // a stamped write) may be written by a bound `set`.
         let resolved = self.registry.resolve_property(object_path, name);
         // Shared state writes no object, so the mount's birth rule does not reach it.
-        let shared_name = matches!(&resolved, Some((p, _, _)) if p.scope == PropScope::Shared);
+        let shared_name = resolved.as_ref().is_some_and(PropertyRule::is_shared);
+        // A shared row is not an object, so writing one creates none.
+        if !shared_name && pending_create && past_new_object_depth(object_path) {
+            return Err(Deny::Refused { code: "invalid-input".to_string(), detail: new_object_depth_detail() });
+        }
         if !shared_name && self.is_secret_mount_path(object_path) && !instance_attrs.contains_key("$owner") {
             return Err(Deny::Forbidden(format!(
                 "'{object_path}' is on the secrets mount and is born only through the 'seal' verb or a data-plane write"
             )));
         }
         match resolved {
-            Some((p, decl_owner, p_def_path)) => {
-                if p.scope == PropScope::Shared && p_def_path != def_path {
+            Some(rule) => {
+                if rule.shared_path().is_some_and(|home| home != def_path) {
                     // A verb may not write another verb's component-private shared
                     // state through its own bound `set` (the data plane likewise
                     // refuses shared writes: "write it through a verb").
@@ -3742,11 +4602,12 @@ impl ExecCtx {
                 // grant comes FIRST (a declared ACL only narrows it), with the same
                 // denial message as the undeclared arm. Shared state writes no object,
                 // so nothing narrows it (F2).
-                let acl_owner = if p.scope == PropScope::Shared {
-                    decl_owner
+                // A shared rule's lists name their verb owners, so it takes no object owner.
+                let acl_owner = if rule.is_shared() {
+                    String::new()
                 } else {
                     self.creation_gate_at_call(object_path, instance_attrs, principal, pending_create)?;
-                    let eff = self.bound_policy(object_path, instance_attrs, pending_create)?;
+                    let eff = self.bound_policy(object_path, instance_attrs, principal, pending_create)?;
                     if !data_member_object_grant(instance_attrs, eff.as_ref(), principal, &mut None) {
                         return Err(Deny::Forbidden(format!("may not write '{object_path}'")));
                     }
@@ -3755,8 +4616,7 @@ impl ExecCtx {
                         (pending_create || instance_attrs.is_empty()).then(|| principal.label()),
                     )
                 };
-                let single = std::iter::once((name.to_string(), p)).collect();
-                prop_write_check(&single, principal, &acl_owner, instance_attrs, shared_attrs, name)
+                prop_write_check(Some(&rule), principal, &acl_owner, instance_attrs, shared_attrs, name)
             }
             None => {
                 // Undeclared → instance-scoped, governed by the object-level
@@ -3771,7 +4631,7 @@ impl ExecCtx {
                 // property, mirroring `check_object_write`'s span for the
                 // data-plane's own version of the SAME decision.
                 self.creation_gate_at_call(object_path, instance_attrs, principal, pending_create)?;
-                let eff = self.bound_policy(object_path, instance_attrs, pending_create)?;
+                let eff = self.bound_policy(object_path, instance_attrs, principal, pending_create)?;
                 let write_allowed = data_member_object_grant(instance_attrs, eff.as_ref(), principal, &mut None);
                 if !write_allowed {
                     return Err(Deny::Forbidden(format!("may not write '{object_path}'")));
@@ -3787,8 +4647,8 @@ impl ExecCtx {
     /// Rejects the reserved `@`/`$` namespaces (a verb may not set another object's
     /// `$policy`/`$owner` or forge `@shared` state); `shared`-scoped declared
     /// properties are rejected inside `write_object_props_held`.
-    /// `pending` is the creations the calling verb frame has staged that the owner's count has
-    /// not seen yet (the bound object's buffered create): the count check adds them.
+    /// `pending` is the invocation's other creations that the owner's count has not seen yet: the count
+    /// check adds them.
     #[cfg(test)]
     pub(crate) fn object_set_at(
         &self,
@@ -3881,6 +4741,8 @@ impl ExecCtx {
     /// (cross-object write-policy intersection, reserved-name + `shared`-scope
     /// refusal), and — like a foreign `set-at` — always commits synchronously (a CAS
     /// against committed state is meaningless if buffered).
+    /// `pending` is the invocation's other creations that the owner's count has not seen yet: the count
+    /// check adds them.
     pub(crate) fn object_set_at_if(
         &self,
         path: &str,
@@ -3888,7 +4750,8 @@ impl ExecCtx {
         value: serde_json::Value,
         expected: Option<serde_json::Value>,
         principal: &Principal,
-    ) -> std::result::Result<(), InvokeError> {
+        pending: u64,
+    ) -> std::result::Result<Option<crate::store::Attrs>, InvokeError> {
         refuse_over_cap(path)?;
         if !is_addressable_object_path(path) {
             return Err(InvokeError::Forbidden("object path is empty or uses the reserved '@' namespace".into()));
@@ -3902,18 +4765,24 @@ impl ExecCtx {
         }
         let mut incoming = BTreeMap::new();
         incoming.insert(name.to_string(), value);
-        self.write_object_props_pre(
+        self.write_object_props_row(
             path,
             principal,
             incoming,
+            &BTreeSet::new(),
+            false,
             Some(WritePrecondition::Cas { name: name.to_string(), expected }),
+            CreateOrigin::VerbFrame,
+            pending,
+            false,
+            false,
         )
-        .map(|_| ())
+        .map(|(_, row)| row)
     }
 
     /// Evaluate an atomic write [`WritePrecondition`](WritePrecondition) against the
     /// object's freshly-reloaded committed `current` attrs. Called ONLY from inside
-    /// the object's write lock (`write_object_props_pre` / `object_delete`), which is
+    /// the object's write lock (`write_object_props_row` / `object_delete`), which is
     /// what makes the check-and-write one indivisible compare-and-swap (ADR-0061).
     /// Pure over `current` (its own ancestor reads for inheritance/ETag are lock-free
     /// `get_attrs` snapshots — the same discipline value inheritance already uses —
@@ -3950,7 +4819,7 @@ impl ExecCtx {
                         "set-at-if: property '{name}' of /act/{object_path} did not match the expected value"
                     )));
                 }
-                let observed = self.object_get_at_in(object_path, name, principal, current, false)?;
+                let observed = self.object_get_at_in(object_path, name, principal, current, false, Held::NOTHING)?;
                 if &observed != expected {
                     return Err(InvokeError::PreconditionFailed(format!(
                         "set-at-if: property '{name}' of /act/{object_path} did not match the expected value"
@@ -3974,13 +4843,12 @@ impl ExecCtx {
             return Ok(false);
         }
         Ok(match self.registry.resolve_property(object_path, name) {
-            Some((p, decl_owner, _)) => {
-                let owner = if p.scope == PropScope::Shared { decl_owner } else { acl_owner_of(attrs, None) };
-                p.acl.allows_read_ctx(principal, &owner, Some(attrs))
+            Some(rule) => {
+                rule.admits_read(principal, &acl_owner_of(attrs, None), attrs)
                     // An unstored `inherit` member reads through its nearest readable holder.
-                    || (p.inherit
+                    || (rule.inherits()
                         && !attrs.contains_key(name)
-                        && self.inherited_holder_value(object_path, &p, principal)?.is_some())
+                        && self.has_holder(object_path, &rule, principal)?)
             }
             None => true,
         })
@@ -4032,20 +4900,45 @@ impl ExecCtx {
         self.read_object_tagged_from(object_path, &attrs, principal)
     }
 
-    /// The ONE tag computation, behind `object_get_repr`, `current_etag` and `read_object_tagged_checked`
-    /// (ADR-0148 D1/D2). The basis is the caller-readable map (the same read gate for JSON and
-    /// binary), plus `$blob`/`$blob-type` for a binary value, plus the object's own stored
-    /// `$owner` and `$policy`, verbatim. Reserved names never appear in a readable map, so the
-    /// added members are removed again before the map is returned.
+    /// [`read_object_tagged_checked`](Self::read_object_tagged_checked) with the withheld members of
+    /// [`read_object_withheld`](Self::read_object_withheld).
+    pub(crate) fn read_object_tagged_withheld(
+        &self,
+        object_path: &str,
+        principal: &Principal,
+    ) -> std::result::Result<Option<(crate::store::Attrs, String, Vec<Withheld>)>, InvokeError> {
+        if !is_addressable_object_path(object_path) {
+            return Ok(None);
+        }
+        let attrs = self.store.get_attrs(object_path).map_err(|e| store_fault(object_path, "read", &e))?;
+        let Some((readable, withheld)) = self.read_withheld_from(object_path, &attrs, principal)? else {
+            return Ok(None);
+        };
+        let (readable, tag) = self.tagged(object_path, &attrs, readable);
+        Ok(Some((readable, tag, withheld)))
+    }
+
     fn read_object_tagged_from(
         &self,
         object_path: &str,
         attrs: &crate::store::Attrs,
         principal: &Principal,
     ) -> std::result::Result<Option<(crate::store::Attrs, String)>, InvokeError> {
-        let Some(mut basis) = self.read_object_from_attrs(object_path, attrs, principal)? else {
-            return Ok(None);
-        };
+        let readable = self.read_object_from_attrs(object_path, attrs, principal)?;
+        Ok(readable.map(|readable| self.tagged(object_path, attrs, readable)))
+    }
+
+    /// The ONE tag computation, behind `object_get_repr`, `current_etag` and `read_object_tagged_checked`
+    /// (ADR-0148 D1/D2). The basis is the caller-readable map (the same read gate for JSON and
+    /// binary), plus `$blob`/`$blob-type` for a binary value, plus the object's own stored
+    /// `$owner` and `$policy`, verbatim. Reserved names never appear in a readable map, so the
+    /// added members are removed again before the map is returned.
+    fn tagged(
+        &self,
+        object_path: &str,
+        attrs: &crate::store::Attrs,
+        mut basis: crate::store::Attrs,
+    ) -> (crate::store::Attrs, String) {
         let mut extra: Vec<&str> = vec!["$owner", "$policy"];
         if self.serves_blob(object_path, attrs) {
             extra.extend(["$blob", "$blob-type"]);
@@ -4061,7 +4954,7 @@ impl ExecCtx {
         for k in extra {
             basis.remove(k);
         }
-        Ok(Some((basis, tag)))
+        (basis, tag)
     }
 
     /// Evaluate the data-plane `If-Match` / `If-None-Match` pair against the
@@ -4079,12 +4972,18 @@ impl ExecCtx {
         current: &crate::store::Attrs,
         pre: &crate::Preconditions,
     ) -> std::result::Result<(), InvokeError> {
-        // A malformed header is refused here, after the caller's authority was
+        // A malformed header or a refused query is answered here, after the caller's authority was
         // established by the gates that precede this call.
-        if let Some(m) = &pre.invalid {
-            return Err(InvokeError::Refused { code: MALFORMED_PRECONDITION.into(), detail: m.clone() });
+        if let Some(e) = pre.refusal() {
+            return Err(e);
         }
-        let etag = self.current_etag(object_path, principal, current)?;
+        if pre.if_match.is_none() && pre.if_none_match.is_none() {
+            return Ok(());
+        }
+        // The tag is computed only when a condition compares it: `If-None-Match: *` is decided by existence.
+        let compared =
+            pre.if_match.is_some() || matches!(&pre.if_none_match, Some(t) if !matches!(t, crate::EntityTags::Star));
+        let etag = if compared { self.current_etag(object_path, principal, current)? } else { None };
         if let Some(want) = &pre.if_match {
             // A caller who may not read the object holds no tag, so `If-Match` (`*`
             // included) never holds for them: a pass would tell them the object exists.
@@ -4134,44 +5033,37 @@ impl ExecCtx {
         &self,
         object_path: &str,
     ) -> std::result::Result<Option<AnchorRecord>, AnchorWalkError> {
-        self.walk_governing_ancestors(object_path, &mut |_, _| {})
+        self.walk_governing_ancestors(object_path, None)
     }
 
     /// The walk behind [`nearest_marked_anchor`](Self::nearest_marked_anchor), with `visit` called on each
-    /// ancestor record the walk reads, nearest first, the anchor included. One walk serves the read gate and
-    /// the replay floor (ADR-0158 D5), so the two always agree about who governs and fail closed alike.
+    /// ancestor record the walk reads, nearest first, the anchor included; records are asked of the memo only
+    /// when there is a visitor. One walk serves the read gate and the replay floor (ADR-0158 D5), so the two
+    /// always agree about who governs and fail closed alike.
     fn walk_governing_ancestors(
         &self,
         object_path: &str,
-        visit: &mut dyn FnMut(&str, &crate::store::Attrs),
+        mut visit: Option<&mut AncestorVisitor<'_>>,
     ) -> std::result::Result<Option<AnchorRecord>, AnchorWalkError> {
         if !self.policy_inheritance {
             return Ok(None);
         }
-        let mut floor = ancestor_memo_stamp(object_path);
+        let mut floor = ancestor_memo_floor(object_path);
+        let need = if visit.is_some() { Need::Record } else { Need::Governance };
         for anc in ancestor_paths(object_path) {
-            let a_attrs = self.ancestor_attrs(&anc, &mut floor).map_err(|e| AnchorWalkError::Store(e.to_string()))?;
-            let a_attrs = &*a_attrs;
-            visit(&anc, a_attrs);
-            if let Some(raw) = a_attrs.get("$policy") {
-                // A present but malformed `$policy` is "cannot complete the
-                // evaluation", never "not an anchor". Fixed text: no record content.
-                // A non-string `$policy` is malformed (ADR-0136 D6).
-                let Some(raw) = raw.as_str() else {
-                    return Err(AnchorWalkError::Malformed("an ancestor's stored $policy is malformed"));
+            let found = self.ancestor(&anc, &mut floor, need).map_err(|e| AnchorWalkError::Store(e.to_string()))?;
+            if let Some(visit) = visit.as_mut() {
+                // Skipping a record would leave the replay floor too low.
+                let Some(record) = &found.record else {
+                    return Err(AnchorWalkError::Store("an ancestor record is missing from the walk".to_string()));
                 };
-                if !crate::store::object_policy_parseable(raw) {
-                    return Err(AnchorWalkError::Malformed("an ancestor's stored $policy is malformed"));
-                }
-                if crate::store::object_policy_marked_inherit(raw) {
-                    // ADR-0136 D6: a marked anchor's non-string `$owner` is malformed too, so every
-                    // gate (data plane AND bound-verb creation) answers the same 503, never "anonymous".
-                    if a_attrs.get("$owner").is_some_and(|v| !v.is_string()) {
-                        return Err(AnchorWalkError::Malformed("an ancestor's stored $owner is malformed"));
-                    }
-                    return Ok(Some((anc, a_attrs.clone())));
-                }
-                // Unmarked ancestor policy → governs only itself; keep walking.
+                visit(&anc, record);
+            }
+            match found.governance {
+                // An unmarked ancestor policy governs only itself; keep walking.
+                Governance::GovernsNothing => {}
+                Governance::Anchor(record) => return Ok(Some((anc, record))),
+                Governance::Malformed(why) => return Err(AnchorWalkError::Malformed(why)),
             }
         }
         Ok(None)
@@ -4183,6 +5075,24 @@ impl ExecCtx {
     /// A host topic has no object and no floor. `Err` is a store fault or a walk that failed closed.
     pub(crate) fn replay_floor(&self, topic: &str) -> std::result::Result<u64, InvokeError> {
         Ok(self.replay_floor_marked(topic)?.unwrap_or(0))
+    }
+
+    /// Runs `first`, the read check and then the floor (ADR-0158 D7) as one judged pass, so a reset's clear or wipe
+    /// that overlaps any of them refuses all of them. `reader` is `None` where there is no object to check, `dated`
+    /// is false for a frame with no seq.
+    pub(crate) fn judged_topic_read(
+        &self,
+        topic: &str,
+        reader: Option<&Principal>,
+        dated: bool,
+        first: &mut dyn FnMut(),
+    ) -> std::result::Result<crate::executors::TopicRead, InvokeError> {
+        Ok(self.registry.judged(|| {
+            first();
+            let readable = reader.map_or(Ok(true), |p| self.object_directly_readable_checked(topic, p));
+            let floor = if dated && matches!(readable, Ok(true)) { self.replay_floor(topic) } else { Ok(0) };
+            crate::executors::TopicRead { readable, floor }
+        })?)
     }
 
     /// [`replay_floor`](Self::replay_floor), but `None` when no authorization mark governs `topic` at all, so a
@@ -4204,7 +5114,7 @@ impl ExecCtx {
             // A deleted marked anchor leaves a tombstone at its path (ADR-0158 D4), read at every path the
             // walk crosses, present or not, so a re-created anchor cannot lift it.
             let mut fault: Option<std::io::Error> = None;
-            self.walk_governing_ancestors(topic, &mut |anc, a| {
+            let mut visit = |anc: &str, a: &crate::store::Attrs| {
                 marked |= a.contains_key(crate::replay_floor::ATTR);
                 floor = floor.max(crate::replay_floor::mark_seq(a, &epoch, boot_seq));
                 if fault.is_none() {
@@ -4216,8 +5126,8 @@ impl ExecCtx {
                         Err(e) => fault = Some(e),
                     }
                 }
-            })
-            .map_err(|e| self.anchor_walk_refusal(topic, &e))?;
+            };
+            self.walk_governing_ancestors(topic, Some(&mut visit)).map_err(|e| self.anchor_walk_refusal(topic, &e))?;
             if let Some(e) = fault {
                 return Err(store_fault(topic, "read", &e));
             }
@@ -4264,24 +5174,33 @@ impl ExecCtx {
         self.stamp_replay_floor(object_path, fresh)
     }
 
-    /// Replace a worker's `pending` mark on `object_path` with a real one, once the run is over (ADR-0158
-    /// D11). The swap is a compare-and-set under the object's lock: a value that is no longer `pending` (a
-    /// newer authorization change recorded its own mark) is left alone.
-    pub(crate) fn replace_pending_replay_floor(&self, object_path: &str) {
+    /// Replace a worker's `pending` mark on `object_path`, and on its tombstone, with a real one once the run
+    /// is over (ADR-0158 D4, D11). Each swap is a compare-and-set under the object's lock: a value that is no
+    /// longer `pending` (a newer authorization change recorded its own mark) is left alone. False when a fault left it.
+    pub(crate) fn replace_pending_replay_floor(&self, object_path: &str) -> bool {
         if !is_addressable_object_path(object_path) {
-            return;
+            return true;
         }
         let r = self.coordinator.with_locks(&[object_path], &mut || {
+            let pending = |a: &crate::store::Attrs| {
+                a.get(crate::replay_floor::ATTR).and_then(|v| v.as_str()).is_some_and(crate::replay_floor::is_pending)
+            };
             let mut attrs = self.store.get_attrs(object_path).map_err(|e| store_fault(object_path, "read", &e))?;
-            if !attrs
-                .get(crate::replay_floor::ATTR)
-                .and_then(|v| v.as_str())
-                .is_some_and(crate::replay_floor::is_pending)
-            {
-                return Ok(());
+            if pending(&attrs) {
+                self.stamp_replay_floor(object_path, &mut attrs)?;
+                self.store.put_attrs(object_path, &attrs).map_err(|e| store_fault(object_path, "write", &e))?;
             }
-            self.stamp_replay_floor(object_path, &mut attrs)?;
-            self.store.put_attrs(object_path, &attrs).map_err(|e| store_fault(object_path, "write", &e))
+            let key = crate::replay_floor::tombstone_key(object_path);
+            let tomb = self.store.get_attrs(&key).map_err(|e| store_fault(object_path, "read", &e))?;
+            if pending(&tomb) {
+                let mut fresh = crate::store::Attrs::new();
+                self.stamp_replay_floor(object_path, &mut fresh)?;
+                // No mark to give leaves `pending` in place.
+                if !fresh.is_empty() {
+                    self.store.put_attrs(&key, &fresh).map_err(|e| store_fault(object_path, "write", &e))?;
+                }
+            }
+            Ok(())
         });
         // A fault leaves `pending`, which withholds everything until the next authorization change.
         if let Err(e) = r {
@@ -4290,7 +5209,9 @@ impl ExecCtx {
                 "warning: could not replace a pending replay-floor mark on '{}': {e}",
                 crate::egress::escape_field(object_path)
             );
+            return false;
         }
+        true
     }
 
     /// Leave the tombstone of a marked anchor about to be deleted (ADR-0158 D4): its descendants' events up to
@@ -4304,8 +5225,10 @@ impl ExecCtx {
             return Ok(());
         }
         let mut t = crate::store::Attrs::new();
-        self.stamp_replay_floor(object_path, &mut t)?;
-        // No mark means a capturing bus, whose deletes run in the parent; refuse rather than delete unmarked.
+        // A worker's bus cannot read the counter, so its tombstone is `pending` and the parent dates it
+        // after the run (ADR-0158 D11); one the worker neither reports nor names in a `mark` frame stays
+        // `pending`, which withholds all.
+        self.stamp_prop_replay_floor(object_path, &mut t)?;
         if t.is_empty() {
             return Err(InvokeError::Unavailable("the event sequence could not be read".to_string()));
         }
@@ -4405,7 +5328,7 @@ impl ExecCtx {
             return EffectivePolicy {
                 policy: crate::store::object_policy_from_attrs(own_attrs),
                 owner: std::borrow::Cow::Borrowed(owner),
-                ctx_attrs: std::borrow::Cow::Borrowed(own_attrs),
+                ctx_attrs: CtxAttrs::Own(own_attrs),
                 source: PolicySource::SelfPolicy,
             };
         }
@@ -4414,7 +5337,7 @@ impl ExecCtx {
             return EffectivePolicy {
                 policy: crate::store::object_policy_from_attrs(&a_attrs),
                 owner: std::borrow::Cow::Owned(owner),
-                ctx_attrs: std::borrow::Cow::Owned(a_attrs),
+                ctx_attrs: CtxAttrs::Anchor(a_attrs),
                 source: PolicySource::Inherited(anchor),
             };
         }
@@ -4422,7 +5345,7 @@ impl ExecCtx {
         EffectivePolicy {
             policy: crate::policy::ObjectPolicy::default(),
             owner: std::borrow::Cow::Borrowed(owner),
-            ctx_attrs: std::borrow::Cow::Borrowed(own_attrs),
+            ctx_attrs: CtxAttrs::Own(own_attrs),
             source: PolicySource::Default,
         }
     }
@@ -4510,29 +5433,31 @@ impl ExecCtx {
         path: &str,
         principal: &Principal,
     ) -> std::result::Result<bool, InvokeError> {
-        if !is_addressable_object_path(path) {
-            return Ok(false);
-        }
-        let attrs = self.store.get_attrs(path).map_err(|e| store_fault(path, "read", &e))?;
-        if attrs.is_empty() {
-            return Ok(false);
-        }
-        // One walk decides both the answer and whether it was a fault, so a one-shot ancestor
-        // error cannot read as a denial. The same `restact.policy` span as object_read_allowed_checked.
-        let span = crate::telemetry::facade::policy_span();
-        let _entered = span.enter();
-        let eff = self.effective_object_policy(path, &attrs);
-        if matches!(eff.source, PolicySource::Unresolvable) {
-            crate::telemetry::facade::record_policy_deny(&span, crate::telemetry::facade::PolicyDenyReason::Policy);
-            return Err(InvokeError::Unavailable("the governing policy could not be resolved".to_string()));
-        }
-        let allowed = eff.allows_read(principal);
-        if allowed {
-            crate::telemetry::facade::record_policy_allow(&span);
-        } else {
-            crate::telemetry::facade::record_policy_deny(&span, crate::telemetry::facade::PolicyDenyReason::Policy);
-        }
-        Ok(allowed)
+        self.registry.judged(|| -> std::result::Result<_, InvokeError> {
+            if !is_addressable_object_path(path) {
+                return Ok(false);
+            }
+            let attrs = self.store.get_attrs(path).map_err(|e| store_fault(path, "read", &e))?;
+            if attrs.is_empty() {
+                return Ok(false);
+            }
+            // One walk decides both the answer and whether it was a fault, so a one-shot ancestor
+            // error cannot read as a denial. The same `restact.policy` span as object_read_allowed_checked.
+            let span = crate::telemetry::facade::policy_span();
+            let _entered = span.enter();
+            let eff = self.effective_object_policy(path, &attrs);
+            if matches!(eff.source, PolicySource::Unresolvable) {
+                crate::telemetry::facade::record_policy_deny(&span, crate::telemetry::facade::PolicyDenyReason::Policy);
+                return Err(InvokeError::Unavailable("the governing policy could not be resolved".to_string()));
+            }
+            let allowed = eff.allows_read(principal);
+            if allowed {
+                crate::telemetry::facade::record_policy_allow(&span);
+            } else {
+                crate::telemetry::facade::record_policy_deny(&span, crate::telemetry::facade::PolicyDenyReason::Policy);
+            }
+            Ok(allowed)
+        })?
     }
 
     /// May `principal` write the existing object at `path` as a data-plane write would: the
@@ -4552,33 +5477,41 @@ impl ExecCtx {
         if attrs.is_empty() {
             return Ok(false);
         }
+        self.object_write_allowed_over(path, &attrs, principal)
+    }
+
+    /// [`Self::object_write_allowed_checked`] over an existing object's row that the caller already holds.
+    fn object_write_allowed_over(
+        &self,
+        path: &str,
+        attrs: &crate::store::Attrs,
+        principal: &Principal,
+    ) -> std::result::Result<bool, InvokeError> {
         if principal.sub_scope.is_some() {
             return Ok(false);
         }
         let eff = self
-            .effective_object_policy_checked(path, &attrs)
+            .effective_object_policy_checked(path, attrs)
             .map_err(|_| InvokeError::Unavailable("the governing policy could not be resolved".to_string()))?;
         eff.require_resolved()?;
-        Ok(data_member_object_grant(&attrs, Some(&eff), principal, &mut None))
+        Ok(data_member_object_grant(attrs, Some(&eff), principal, &mut None))
     }
 
     /// The `readers:<path>` resolver (ADR-0108 D7): may exactly `principal` read
     /// the object at `path` right now? Store reads are fresh per call, shared
-    /// only within one listing batch, shape chunk or read, and every
-    /// failure is a non-match with one `warn` line carrying only `path` (the
-    /// verb policy's own named object, no caller identity): an unreadable object
-    /// record, an unreadable record anywhere on the governing-anchor walk, and a
-    /// path-scoped sub-token whose scope does not contain `path`, and a stored
-    /// `$policy` that is present but malformed (on the object or an ancestor the
-    /// walk visits; the data plane resolves such a value to deny-all, restact#205). An
-    /// error never falls through to the default `read=[public]`.
-    pub(crate) fn readers_can_read(&self, path: &str, principal: &Principal) -> bool {
+    /// only within one listing batch, shape chunk or read. A failed read of the object's
+    /// record, of any record on the governing-anchor walk, or a read a reset's clear or wipe overlaps, is `Unknown`.
+    /// A stored `$policy` that is present but malformed (on the object or an ancestor the walk
+    /// visits) refuses, since a retry does not clear it. Both write one `warn` line
+    /// carrying only `path` (the verb policy's own named object, no caller identity).
+    /// Neither falls through to the default `read=[public]`.
+    pub(crate) fn readers_can_read(&self, path: &str, principal: &Principal) -> Decision {
         if !is_addressable_object_path(path) {
-            return false;
+            return Decision::Refuses;
         }
         if let Some(scope) = principal.sub_scope.as_ref() {
             if !crate::sub_tokens::in_scope(path, &scope.prefix) {
-                return false;
+                return Decision::Refuses;
             }
         }
         let warn = |e: &str| {
@@ -4587,146 +5520,91 @@ impl ExecCtx {
                 crate::egress::escape_field(path)
             );
         };
-        let attrs = match self.store.get_attrs(path) {
-            Ok(a) => a,
-            Err(e) => {
-                warn(&e.to_string());
-                return false;
-            }
-        };
-        if attrs.is_empty() {
-            return false;
-        }
-        let eff = if let Some(raw) = attrs.get("$policy") {
-            if !raw.as_str().is_some_and(crate::store::object_policy_parseable) {
-                warn("the object's stored $policy is malformed");
-                return false;
-            }
-            self.effective_object_policy_from(&attrs, None)
-        } else {
-            match self.nearest_marked_anchor(path) {
-                Ok(anchor) => self.effective_object_policy_from(&attrs, anchor),
-                Err(e) => {
-                    warn(&e.to_string());
-                    return false;
+        self.registry
+            .judged(|| {
+                let attrs = match self.store.get_attrs(path) {
+                    Ok(a) => a,
+                    Err(e) => {
+                        warn(&e.to_string());
+                        return Decision::Unknown;
+                    }
+                };
+                if attrs.is_empty() {
+                    return Decision::Refuses;
                 }
-            }
+                let eff = if let Some(raw) = attrs.get("$policy") {
+                    if !raw.as_str().is_some_and(crate::store::object_policy_parseable) {
+                        warn("the object's stored $policy is malformed");
+                        return Decision::Refuses;
+                    }
+                    self.effective_object_policy_from(&attrs, None)
+                } else {
+                    match self.nearest_marked_anchor(path) {
+                        Ok(anchor) => self.effective_object_policy_from(&attrs, anchor),
+                        Err(e) => {
+                            warn(&e.to_string());
+                            return match e {
+                                AnchorWalkError::Store(_) => Decision::Unknown,
+                                AnchorWalkError::Malformed(_) => Decision::Refuses,
+                            };
+                        }
+                    }
+                };
+                eff.allows_read(principal).into()
+            })
+            .unwrap_or(Decision::Unknown)
+    }
+
+    /// A gate ahead of a write refused it. A caller who cannot read the stored row is told what the same
+    /// write is told with nothing stored: `not-found` for a removal, and past the depth limit, which a
+    /// creating write meets before any gate, the limit (ADR-0028). Everything else stands, as does a store
+    /// fault told to the row's recorded owner: their object is not new and the fault may pass.
+    pub(crate) fn hidden_gate_refusal(
+        &self,
+        object_path: &str,
+        current: &crate::store::Attrs,
+        principal: &Principal,
+        removal: bool,
+        refused: InvokeError,
+    ) -> InvokeError {
+        let reshaped = match &refused {
+            InvokeError::Unavailable(_) if is_recorded_owner(current, principal) => false,
+            InvokeError::Forbidden(_) | InvokeError::PropertyForbidden(_) if removal => true,
+            InvokeError::NotFound
+            | InvokeError::Forbidden(_)
+            | InvokeError::PropertyForbidden(_)
+            | InvokeError::Unavailable(_) => !removal && past_new_object_depth(object_path),
+            _ => false,
         };
-        eff.allows_read(principal)
+        // The policy is resolved only for a refusal that could change, so no other write reads more.
+        if !reshaped || current.is_empty() || self.effective_object_policy(object_path, current).allows_read(principal)
+        {
+            return refused;
+        }
+        if removal {
+            InvokeError::NotFound
+        } else {
+            InvokeError::BadRequest(new_object_depth_detail())
+        }
     }
 
     /// A write refused for authority on an EXISTING object the caller may not read is answered
-    /// exactly as the same write is at that path with nothing stored (the free path): the
-    /// creation rules' refusal where they refuse, else `NotFound` (never a success, so nothing
-    /// is created or changed). A reader who may not write keeps the honest `Forbidden`.
-    /// Decided inside the check that refuses, so the body and timing of the cases do not differ.
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) fn hide_unreadable(
+    /// exactly as the same write is at that path with nothing stored
+    /// ([`Self::hidden_answer`]). A reader who may not write keeps the honest `Forbidden`.
+    /// Decided inside the check that refuses; `hidden` gives that answer, or marks it ([`MetHidden::refuse`]).
+    pub(super) fn hide_unreadable(
         &self,
-        object_path: &str,
         effective: &EffectivePolicy<'_>,
-        principal: &Principal,
         current: &crate::store::Attrs,
-        incoming: &crate::store::Attrs,
-        pre: FreePre<'_>,
+        principal: &Principal,
         err: InvokeError,
+        hidden: impl FnOnce() -> InvokeError,
     ) -> InvokeError {
-        if matches!(err, InvokeError::Forbidden(_)) && !current.is_empty() && !effective.allows_read(principal) {
-            self.free_path_answer(object_path, principal, incoming, pre, false, 0, None)
+        let unreadable = !current.is_empty() && !effective.allows_read(principal);
+        if matches!(err, InvokeError::Forbidden(_) | InvokeError::PropertyForbidden(_)) && unreadable {
+            hidden()
         } else {
             err
-        }
-    }
-
-    /// [`Self::hide_unreadable`] for a write buffered by an atomic invocation, whose free path
-    /// also refuses to birth a secrets-mount object (born only through the 'seal' verb or a data-plane write).
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) fn hide_unreadable_buffered(
-        &self,
-        object_path: &str,
-        effective: &EffectivePolicy<'_>,
-        principal: &Principal,
-        current: &crate::store::Attrs,
-        incoming: &crate::store::Attrs,
-        pending: u64,
-        err: InvokeError,
-    ) -> InvokeError {
-        if matches!(err, InvokeError::Forbidden(_)) && !current.is_empty() && !effective.allows_read(principal) {
-            self.free_path_answer(object_path, principal, incoming, None, true, pending, None)
-        } else {
-            err
-        }
-    }
-
-    /// The answer a write of `incoming` gets at `object_path` with nothing stored there: the
-    /// first refusal of the creation rules and write gates, then the outcome of the request's
-    /// precondition `pre` evaluated against the empty object, else `NotFound` (the free path
-    /// would succeed, so the caller is told only that there is nothing to write). `pending` is the
-    /// creations the calling invocation has staged and the owner's count has not seen yet.
-    #[allow(clippy::too_many_arguments)]
-    fn free_path_answer(
-        &self,
-        object_path: &str,
-        principal: &Principal,
-        incoming: &crate::store::Attrs,
-        pre: FreePre<'_>,
-        buffered_mount_birth: bool,
-        pending: u64,
-        blob: Option<(u64, InflightOf<'_>)>,
-    ) -> InvokeError {
-        let empty = BTreeMap::new();
-        let has_policy = incoming.contains_key("$policy");
-        let decided = (|| {
-            self.check_creation_gate(object_path, &empty, principal, has_policy)?;
-            let effective = self.effective_object_policy(object_path, &empty);
-            effective.require_resolved()?;
-            let policy_write_authorized =
-                if has_policy { self.authorize_policy_write(object_path, &empty, principal)? } else { false };
-            check_object_write(
-                &self.registry,
-                object_path,
-                principal,
-                &empty,
-                incoming,
-                &effective,
-                WriteFlags { policy_write_authorized, pending_create: false },
-            )?;
-            if buffered_mount_birth && self.is_secret_mount_path(object_path) {
-                return Err(InvokeError::Forbidden(format!(
-                    "'{object_path}' is on the secrets mount and is born only through the 'seal' verb or a data-plane write"
-                )));
-            }
-            if let Some(check) = pre {
-                check(&empty)?;
-            }
-            if let Some(e) = crate::egress::connector_birth_refusal(
-                self.egress_connector_prefix.as_deref(),
-                object_path,
-                true,
-                incoming.str_of("$policy"),
-            ) {
-                return Err(InvokeError::Refused { code: e.code.to_string(), detail: e.detail });
-            }
-            // A broader birth policy at the mount is refused at an empty path, so a hidden object
-            // answers the same; otherwise the answer would tell a non-reader which names exist.
-            if self.is_secret_mount_path(object_path) {
-                if let Some(detail) = crate::secrets::birth_policy_refusal(incoming.str_of("$policy")) {
-                    return Err(InvokeError::BadRequest(detail));
-                }
-            }
-            // The creation rules end with the owner's count: at the cap, this write would be
-            // refused at an empty path, so a hidden object answers the same.
-            self.check_object_count(object_path, principal, pending).and_then(|()| match blob {
-                // A binary write at a hidden object is charged to the caller, as at an empty path.
-                Some((n, inflight)) => {
-                    self.storage_over_cap(object_path, principal.label(), 0, n, inflight(principal.label()).net)
-                }
-                None => Ok(()),
-            })
-        })();
-        match decided {
-            Ok(()) => InvokeError::NotFound,
-            Err(e) => e,
         }
     }
 
@@ -4765,20 +5643,31 @@ impl ExecCtx {
     }
 
     /// [`check_creation_gate`](Self::check_creation_gate), answering the marked anchor it decided
-    /// against: `None` for an owned object, which it does not walk, and where no anchor governs.
+    /// against (`None` for an owned object, which it does not walk, and where no anchor governs) and,
+    /// for a creation the ancestor-creation guard covers, the parents below it with nothing stored.
     pub(crate) fn creation_gate_anchor(
         &self,
         object_path: &str,
         current: &crate::store::Attrs,
         principal: &Principal,
         incoming_has_policy: bool,
-    ) -> std::result::Result<Option<String>, InvokeError> {
+    ) -> std::result::Result<(Option<String>, Vec<String>), InvokeError> {
         // Only a genuine first write (no owner yet) is creation; an owned object's
         // writes are gated by the ordinary write path. `$owner` present ⇒ exists.
         if current.contains_key("$owner") {
-            return Ok(None);
+            return Ok((None, Vec::new()));
         }
-        let anchor = self.nearest_marked_anchor(object_path).map_err(|e| self.anchor_walk_refusal(object_path, &e))?;
+        // Read off the walk the gate makes anyway (ADR-0209).
+        let births = current.is_empty() && self.ancestry_guard.is_on();
+        let mut missing = Vec::new();
+        let mut visit = |parent: &str, attrs: &crate::store::Attrs| {
+            if births && attrs.is_empty() {
+                missing.push(parent.to_string());
+            }
+        };
+        let anchor = self
+            .walk_governing_ancestors(object_path, Some(&mut visit))
+            .map_err(|e| self.anchor_walk_refusal(object_path, &e))?;
         let Some((anchor, a_attrs)) = anchor else {
             // Ungoverned: today's first-writer-owns, UNLESS the governed-creation
             // gate (ADR-0085) is on and the creating write doesn't self-anchor.
@@ -4788,13 +5677,13 @@ impl ExecCtx {
                      '$policy' in the creating write"
                 )));
             }
-            return Ok(None);
+            return Ok((None, missing));
         };
         // ADR-0136 D6: a non-string anchor `$owner` matches no caller (never "anonymous").
         let owner = acl_owner_of(&a_attrs, None);
         let policy = crate::store::object_policy_from_attrs(&a_attrs);
         if policy.allows_write_ctx(principal, &owner, Some(&a_attrs)) {
-            return Ok(Some(anchor));
+            return Ok((Some(anchor), missing));
         }
         // Denied. Mirror the read gate's oracle-avoidance: if the writer also may
         // not READ under the anchor, return NotFound (indistinguishable from an
@@ -4890,8 +5779,8 @@ fn check_if_version(
 /// the caller's authority is established.
 fn check_mount_preconditions(object_path: &str, pre: &crate::Preconditions) -> std::result::Result<(), InvokeError> {
     let refuse = |detail: String| InvokeError::Refused { code: MALFORMED_PRECONDITION.into(), detail };
-    if let Some(m) = &pre.invalid {
-        return Err(refuse(m.clone()));
+    if let Some(e) = pre.refusal() {
+        return Err(e);
     }
     if pre.if_match.is_some() || (pre.if_none_match.is_some() && !pre.is_create_only()) {
         return Err(refuse("a secrets mount value has no ETag: only 'If-None-Match: *' is supported".into()));
@@ -4902,6 +5791,16 @@ fn check_mount_preconditions(object_path: &str, pre: &crate::Preconditions) -> s
         )));
     }
     Ok(())
+}
+
+/// What a bound write is told, from the stored snapshot.
+pub(super) enum BoundDecision {
+    /// The property is `shared`-scoped.
+    Shared,
+    Object,
+    /// The caller may not read the object, and an empty path would take the write's authority: there is
+    /// nothing to write, but the admission rules still answer.
+    Hidden,
 }
 
 /// A request's precondition, as the check the same request would run against an object with
@@ -4949,16 +5848,33 @@ pub(crate) enum PolicySource {
     Unresolvable,
 }
 
+/// The record a policy's `prop:` matchers read: the object's own, or the anchor's, shared with the walk.
+enum CtxAttrs<'a> {
+    Own(&'a crate::store::Attrs),
+    Anchor(std::rc::Rc<crate::store::Attrs>),
+}
+
+impl std::ops::Deref for CtxAttrs<'_> {
+    type Target = crate::store::Attrs;
+
+    fn deref(&self) -> &Self::Target {
+        match self {
+            CtxAttrs::Own(attrs) => attrs,
+            CtxAttrs::Anchor(attrs) => attrs,
+        }
+    }
+}
+
 /// The effective object policy for a path (ADR-0062): the record that governs
 /// plus the identity its `owner`/`prop:` matchers resolve against (the object's
 /// own for a self/default policy, the ANCHOR's for an inherited one). Borrows the
 /// object's own attrs in the common (self/default) case — no allocation beyond
-/// the parsed [`ObjectPolicy`] every gate already built — and owns the anchor's
-/// attrs only when a policy is actually inherited.
+/// the parsed [`ObjectPolicy`] every gate already built — and shares the anchor's
+/// record only when a policy is actually inherited.
 pub(crate) struct EffectivePolicy<'a> {
     policy: crate::policy::ObjectPolicy,
     owner: std::borrow::Cow<'a, str>,
-    ctx_attrs: std::borrow::Cow<'a, crate::store::Attrs>,
+    ctx_attrs: CtxAttrs<'a>,
     pub source: PolicySource,
 }
 
@@ -4969,7 +5885,7 @@ impl<'a> EffectivePolicy<'a> {
         Self {
             policy: crate::policy::ObjectPolicy { read: Vec::new(), write: Vec::new(), delete: Vec::new() },
             owner: std::borrow::Cow::Borrowed("anonymous"),
-            ctx_attrs: std::borrow::Cow::Borrowed(own_attrs),
+            ctx_attrs: CtxAttrs::Own(own_attrs),
             source: PolicySource::Unresolvable,
         }
     }
@@ -5002,6 +5918,11 @@ impl EffectivePolicy<'_> {
     }
     pub(crate) fn allows_delete(&self, p: &Principal) -> bool {
         self.policy.allows_delete_ctx(p, &self.owner, Some(&self.ctx_attrs))
+    }
+    /// Whether a write to the stored object `current` must pass the creation rule: its writer may not
+    /// read it, and no `$policy` of its own admits them in `write` (an inherited grant does not count).
+    fn judged_as_creation(&self, current: &crate::store::Attrs, p: &Principal) -> bool {
+        !current.is_empty() && !self.allows_read(p) && !(current.contains_key("$policy") && self.allows_write(p))
     }
 }
 
@@ -5075,10 +5996,15 @@ pub(crate) fn object_write_grant_unrecorded(
 /// only at commit, C1) — `creator`, the invocation's effective writer who becomes the
 /// owner, is supplied by the caller. Callers pass `Some` ONLY for a creating write.
 pub(super) fn acl_owner_of(attrs: &crate::store::Attrs, creator: Option<&str>) -> String {
+    stored_owner(attrs).unwrap_or_else(|| creator.unwrap_or("anonymous").to_string())
+}
+
+/// The object's `$owner` as stored; a non-string one matches no caller (ADR-0136 D6).
+pub(super) fn stored_owner(attrs: &crate::store::Attrs) -> Option<String> {
     match attrs.get("$owner") {
-        Some(serde_json::Value::String(o)) => o.clone(),
-        Some(_) => crate::store::UNMATCHABLE_OWNER.to_string(),
-        None => creator.unwrap_or("anonymous").to_string(),
+        Some(serde_json::Value::String(o)) => Some(o.clone()),
+        Some(_) => Some(crate::store::UNMATCHABLE_OWNER.to_string()),
+        None => None,
     }
 }
 
@@ -5089,8 +6015,199 @@ const MAX_QUERY_SCAN: usize = 10_000;
 /// scan cap. The memo shares reads between rows with common ancestors; this bounds rows that share none.
 const MAX_QUERY_ANCESTOR_READS: usize = 20_000;
 
+/// Most parsed bytes of ancestor records the memo holds.
+const ANCESTOR_MEMO_BYTES: usize = 8 << 20;
+/// Most parsed bytes one load of a page reads, in path order and in property order.
+const PATH_BATCH_BYTES: usize = 4 << 20;
+const ORDERED_BATCH_BYTES: usize = 16 << 20;
+/// Most bytes of readable content in one page.
+const PAGE_BYTES: usize = 64 << 20;
+/// Most parsed bytes the window of a placed query holds.
+const PLACED_WINDOW_BYTES: usize = 64 << 20;
+/// Most parsed bytes one chunk of a shape's children loads.
+const SHAPE_CHUNK_BYTES: usize = 4 << 20;
+
+/// The byte limits of one read, as a parameter so a test can make them small.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct ReadLimits {
+    pub(crate) path_batch: usize,
+    pub(crate) ordered_batch: usize,
+    pub(crate) page: usize,
+    pub(crate) window: usize,
+    pub(crate) shape_chunk: usize,
+    pub(crate) memo: usize,
+}
+
+impl Default for ReadLimits {
+    fn default() -> Self {
+        ReadLimits {
+            path_batch: PATH_BATCH_BYTES,
+            ordered_batch: ORDERED_BATCH_BYTES,
+            page: PAGE_BYTES,
+            window: PLACED_WINDOW_BYTES,
+            shape_chunk: SHAPE_CHUNK_BYTES,
+            memo: ANCESTOR_MEMO_BYTES,
+        }
+    }
+}
+
+/// What a returned row weighs in its page: what the caller is given, and nothing a hidden record can move. A
+/// number's text is left out, since the stores may spell it differently.
+fn page_weight(row: &crate::store::QueryObject) -> usize {
+    let order = if row.order_rank == 1 { row.order_value.len() } else { 0 };
+    crate::store::row_parsed_size(&row.readable).saturating_add(row.path.len()).saturating_add(order)
+}
+
+/// One row of a page, and how many members the caller reads on its object.
+struct PageRow {
+    object: crate::store::QueryObject,
+    members: usize,
+}
+
+impl PageRow {
+    fn place(&self) -> (u8, &str, &str) {
+        (self.object.order_rank, &self.object.order_value, &self.object.path)
+    }
+
+    fn cursor(&self) -> crate::store::Cursor {
+        let o = &self.object;
+        crate::store::Cursor::with_rank(o.order_value.clone(), o.path.clone(), o.order_rank)
+    }
+}
+
+/// An owned place in a page's order: the rank of the order value, the value and the path.
+type RowPlace = (u8, String, String);
+
+/// Why a page ended short of the data is logged, so a low-yield query that keeps hitting a bound is observable
+/// rather than a silent latency floor. Worker stdout is sacred, so a `tracing` event.
+fn log_short_page(plane: &'static str, reason: &'static str, scanned: usize, returned: usize) {
+    tracing::warn!(
+        target: crate::telemetry::facade::TARGET_GUEST_WASM,
+        "{} scan_cap_hit plane={plane} reason={reason} scanned={scanned} returned={returned}",
+        crate::telemetry::facade::LOG_QUERY,
+    );
+}
+
+/// A member with a value that a read left out because the reader may not read it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Withheld {
+    pub(crate) name: String,
+    pub(crate) place: Place,
+}
+
+/// Where a withheld value is.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum Place {
+    /// Stored by the object that was read.
+    Record,
+    /// Stored by this ancestor.
+    Ancestor(String),
+    /// The declared default.
+    Default,
+}
+
+/// The withheld members among `needed`, for the host's log only; `None` when there is none.
+pub(crate) fn withheld_for_log<'a>(
+    withheld: &[Withheld],
+    needed: impl IntoIterator<Item = &'a &'a str>,
+) -> Option<String> {
+    let named: Vec<String> = needed
+        .into_iter()
+        .filter_map(|n| withheld.iter().find(|w| w.name == **n))
+        .map(|w| match &w.place {
+            Place::Record => w.name.clone(),
+            Place::Ancestor(path) => format!("{}(inherited:{path})", w.name),
+            Place::Default => format!("{}(default)", w.name),
+        })
+        .collect();
+    (!named.is_empty()).then(|| named.join(","))
+}
+
+/// What the read core answers for one object.
+enum Members {
+    /// The readable members as kept, the holders that supplied inherited ones, how many members are readable, and
+    /// the inherited values and defaults passed over because the reader may not read them.
+    Readable(crate::store::Attrs, Vec<String>, usize, Vec<Withheld>),
+    /// Absent, or refused by the gate; `unresolvable` when no governing policy could be established.
+    Denied { unresolvable: bool },
+}
+
+impl Members {
+    fn readable(self) -> Option<(crate::store::Attrs, Vec<String>)> {
+        match self {
+            Members::Readable(map, holders, ..) => Some((map, holders)),
+            Members::Denied { .. } => None,
+        }
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Parsed bytes the loads, page, window and memo of this thread hold now, and the most they held.
+    static HELD_BYTES: std::cell::Cell<(usize, usize)> = const { std::cell::Cell::new((0, 0)) };
+}
+
+/// The most parsed bytes the loads, page, window and memo held at once on this thread since the last reset.
+#[cfg(test)]
+fn held_bytes_peak() -> usize {
+    HELD_BYTES.get().1
+}
+
+#[cfg(test)]
+fn reset_held_bytes_peak() {
+    let now = HELD_BYTES.get().0;
+    HELD_BYTES.set((now, now));
+}
+
+/// Parsed bytes one part of a read holds, given back on drop.
+#[derive(Default)]
+struct HeldBytes(usize);
+
+impl HeldBytes {
+    fn of(bytes: usize) -> Self {
+        let mut held = HeldBytes::default();
+        held.add(bytes);
+        held
+    }
+
+    fn bytes(&self) -> usize {
+        self.0
+    }
+
+    fn add(&mut self, bytes: usize) {
+        self.0 = self.0.saturating_add(bytes);
+        #[cfg(test)]
+        HELD_BYTES.with(|c| {
+            let (now, peak) = c.get();
+            c.set((now.saturating_add(bytes), peak.max(now.saturating_add(bytes))));
+        });
+    }
+
+    fn give_back(&mut self, bytes: usize) {
+        self.0 = self.0.saturating_sub(bytes);
+        #[cfg(test)]
+        HELD_BYTES.with(|c| {
+            let (now, peak) = c.get();
+            c.set((now.saturating_sub(bytes), peak));
+        });
+    }
+
+    fn clear(&mut self) {
+        self.give_back(self.0);
+    }
+}
+
+impl Drop for HeldBytes {
+    fn drop(&mut self) {
+        self.clear();
+    }
+}
+
 /// Children `object.shape` loads before walking their ancestors under one memo.
 const SHAPE_CHUNK: usize = 256;
+
+/// Keys a placed query lists at a time, and the rows its counted reads span.
+const PLACED_BATCH: usize = 256;
 
 /// `Timeout` once the frame's wall deadline has passed (the predicate of `WallGuard::expired`), for the shape
 /// and query loops.
@@ -5101,19 +6218,216 @@ fn wall_check(deadline: Option<std::time::Instant>) -> std::result::Result<(), I
     Ok(())
 }
 
+/// How the governance walk reads one ancestor record. It is judged once, when the record is read.
+#[derive(Clone)]
+enum Governance {
+    /// Nothing is stored at the path, or no policy of the record there governs a descendant.
+    GovernsNothing,
+    /// A marked anchor.
+    Anchor(std::rc::Rc<crate::store::Attrs>),
+    /// The walk cannot be completed here. Fixed text: no record content.
+    Malformed(&'static str),
+}
+
+impl Governance {
+    /// What `record` decides for the walk, and its `$policy` as parsed to tell.
+    fn of(
+        record: &std::rc::Rc<crate::store::Attrs>,
+        inherits: bool,
+    ) -> (Self, Option<std::rc::Rc<crate::policy::ObjectPolicy>>) {
+        const POLICY: &str = "an ancestor's stored $policy is malformed";
+        let Some(raw) = record.get("$policy").filter(|_| inherits) else { return (Governance::GovernsNothing, None) };
+        // A present but malformed `$policy` is "cannot complete the evaluation", never "not an anchor".
+        // A non-string `$policy` is malformed (ADR-0136 D6).
+        let Some(stored) = raw.as_str().and_then(crate::store::parse_object_policy) else {
+            return (Governance::Malformed(POLICY), None);
+        };
+        let governance = match stored.inherit {
+            false => Governance::GovernsNothing,
+            // ADR-0136 D6: a marked anchor's non-string `$owner` is malformed too, so every gate (data plane
+            // AND bound-verb creation) answers the same 503, never "anonymous".
+            true if record.get("$owner").is_some_and(|v| !v.is_string()) => {
+                Governance::Malformed("an ancestor's stored $owner is malformed")
+            }
+            true => Governance::Anchor(record.clone()),
+        };
+        (governance, Some(std::rc::Rc::new(stored.to_policy())))
+    }
+}
+
+/// One ancestor as read: what it decides for the walk, and its record.
+#[derive(Clone)]
+struct Ancestor {
+    governance: Governance,
+    /// `None` only in a memo entry of a governance-only scope.
+    record: Option<std::rc::Rc<crate::store::Attrs>>,
+    /// The record's `$policy` as the read parsed it; a memo entry keeps none.
+    policy: Option<std::rc::Rc<crate::policy::ObjectPolicy>>,
+    /// The record's parsed size, where a memo bounds what it holds.
+    bytes: usize,
+}
+
+/// What a caller of the memo reads out of an ancestor.
+#[derive(Clone, Copy)]
+enum Need<'a> {
+    Governance,
+    /// The governance, and the values the ancestor holds of these names.
+    Holder(&'a [&'a str]),
+    Record,
+}
+
+/// The stamps of the record a walk has judged so far: of its real read, and of the read the ancestor-read bound
+/// counts.
+#[derive(Clone, Copy, Default)]
+struct Floor {
+    held: u64,
+    counted: u64,
+}
+
+/// What is left of a record dropped to stay within the bound: enough to judge governance, and to skip an
+/// ancestor that holds none of the names wanted. A marked anchor is cut to what its verdict reads.
+struct Note {
+    stamp: u64,
+    governance: Governance,
+    names: std::collections::BTreeSet<String>,
+}
+
 /// The memo's soundness rule: a memoised record may judge only records read before it, as an unmemoised
 /// nearest-first walk does. Entries carry a growing stamp and a walk keeps a floor, the stamp of the record
 /// judged so far, using a cached ancestor only above it. A batch row or direct read starts at floor 0, or at
-/// its own memo stamp when an earlier row memoised it as an ancestor, which only costs re-reads.
+/// its own memo stamp when an earlier row memoised it as an ancestor, which only costs re-reads. An entry's
+/// judgement shares its stamp, so it is never used where its record could not be.
 #[derive(Default)]
 struct AncestorMemo {
-    attrs: std::collections::HashMap<String, (u64, std::rc::Rc<crate::store::Attrs>)>,
+    entries: std::collections::HashMap<String, (u64, Ancestor)>,
+    notes: std::collections::HashMap<String, Note>,
+    /// What [`MAX_QUERY_ANCESTOR_READS`] counts: the stamps the entries would have if nothing were ever dropped
+    /// for its size, so that no record's size moves the count. Each says whether it would answer for a record.
+    counted: std::collections::HashMap<String, (u64, bool)>,
+    /// Entries keep no record but a marked anchor's: the reader asks only who governs.
+    governance_only: bool,
     next: u64,
+    next_counted: u64,
     misses: usize,
+    /// Most parsed bytes of records, and of notes, held; unset keeps all and sizes none.
+    bound: Option<usize>,
+    record_bytes: HeldBytes,
+    note_bytes: HeldBytes,
+}
+
+impl AncestorMemo {
+    fn answer(&self, path: &str, floor: u64, need: Need<'_>) -> Option<(u64, Ancestor)> {
+        if let Some((stamp, entry)) = self.entries.get(path) {
+            let answers = entry.record.is_some() || matches!(need, Need::Governance);
+            return (*stamp > floor && answers).then(|| (*stamp, entry.clone()));
+        }
+        let note = self.notes.get(path)?;
+        let answers = match need {
+            Need::Governance => true,
+            Need::Holder(names) => names.iter().all(|name| !note.names.contains(*name)),
+            Need::Record => false,
+        };
+        let found = Ancestor { governance: note.governance.clone(), record: None, policy: None, bytes: 0 };
+        (note.stamp > floor && answers).then_some((note.stamp, found))
+    }
+
+    /// Counts one lookup, unless a memo that had dropped nothing would have answered it.
+    fn count(&mut self, path: &str, floor: &mut Floor, need: Need<'_>, governance: &Governance) {
+        let full = !self.governance_only || matches!(governance, Governance::Anchor(_));
+        match self.counted.get(path) {
+            Some(&(stamp, full)) if stamp > floor.counted && (full || matches!(need, Need::Governance)) => {
+                floor.counted = stamp;
+            }
+            _ => {
+                self.misses += 1;
+                self.next_counted += 1;
+                self.counted.insert(path.to_string(), (self.next_counted, full));
+                floor.counted = self.next_counted;
+            }
+        }
+    }
+
+    /// Keeps `entry`. The held records become notes first if it would take them past the bound, so no more than
+    /// the bound, or this one record over it, is held.
+    fn keep(&mut self, path: &str, mut entry: Ancestor) -> u64 {
+        entry.policy = None;
+        if self.governance_only && !matches!(entry.governance, Governance::Anchor(_)) {
+            entry.record = None;
+        }
+        if self.bound.is_some() {
+            entry.bytes = entry.record.as_deref().map_or(0, crate::store::row_parsed_size);
+        }
+        if let Some((_, old)) = self.entries.remove(path) {
+            self.record_bytes.give_back(old.bytes);
+        }
+        if let Some(bound) = self.bound.filter(|b| self.record_bytes.bytes().saturating_add(entry.bytes) > *b) {
+            self.note_all(bound);
+        }
+        if let Some(note) = self.notes.remove(path) {
+            self.note_bytes.give_back(note_size(&note));
+        }
+        self.next += 1;
+        self.record_bytes.add(entry.bytes);
+        self.entries.insert(path.to_string(), (self.next, entry));
+        self.next
+    }
+
+    /// Every held record becomes a note; notes past `bound` are dropped too.
+    fn note_all(&mut self, bound: usize) {
+        for (path, (stamp, entry)) in self.entries.drain() {
+            let Some(record) = entry.record else { continue };
+            let governance = match entry.governance {
+                Governance::Anchor(anchor) => Governance::Anchor(std::rc::Rc::new(cut_to_verdict(&anchor))),
+                other => other,
+            };
+            let note = Note { stamp, governance, names: record.keys().cloned().collect() };
+            self.note_bytes.add(note_size(&note));
+            if let Some(old) = self.notes.insert(path, note) {
+                self.note_bytes.give_back(note_size(&old));
+            }
+        }
+        self.record_bytes.clear();
+        if self.note_bytes.bytes() > bound {
+            self.drop_notes();
+        }
+    }
+
+    fn drop_notes(&mut self) {
+        self.notes.clear();
+        self.note_bytes.clear();
+    }
+
+    fn drop_held(&mut self) {
+        self.entries.clear();
+        self.record_bytes.clear();
+        self.drop_notes();
+    }
+}
+
+fn note_size(note: &Note) -> usize {
+    let names: usize = note.names.iter().map(|n| n.len() + std::mem::size_of::<String>()).sum();
+    match &note.governance {
+        Governance::Anchor(cut) => names + crate::store::row_parsed_size(cut),
+        _ => names,
+    }
+}
+
+/// The members of a marked anchor a verdict reads: its policy, its owner and what its policy names.
+fn cut_to_verdict(anchor: &crate::store::Attrs) -> crate::store::Attrs {
+    let policy = crate::store::object_policy_from_attrs(anchor);
+    let named = [&policy.read, &policy.write, &policy.delete].into_iter().flatten().filter_map(|s| match s {
+        crate::policy::Subject::Prop(name) => Some(name.as_str()),
+        _ => None,
+    });
+    ["$policy", "$owner"]
+        .into_iter()
+        .chain(named)
+        .filter_map(|name| anchor.get_key_value(name).map(|(k, v)| (k.clone(), v.clone())))
+        .collect()
 }
 
 thread_local! {
-    /// Raw ancestor records of the one read-only operation running on this thread; `None` outside one.
+    /// Ancestors of the one read-only operation running on this thread; `None` outside one.
     static ANCESTOR_MEMO: std::cell::RefCell<Option<AncestorMemo>> = const { std::cell::RefCell::new(None) };
 }
 
@@ -5124,12 +6438,22 @@ pub(super) struct AncestorMemoScope(bool);
 
 impl AncestorMemoScope {
     pub(super) fn open() -> Self {
+        Self::open_over(false)
+    }
+
+    /// A scope for gate decisions alone, which holds no record but an anchor's. Under an outer scope, whose
+    /// readers need every record, it changes nothing.
+    fn open_governance() -> Self {
+        Self::open_over(true)
+    }
+
+    fn open_over(governance_only: bool) -> Self {
         AncestorMemoScope(ANCESTOR_MEMO.with(|m| {
             let mut m = m.borrow_mut();
             if m.is_some() {
                 return false;
             }
-            *m = Some(AncestorMemo::default());
+            *m = Some(AncestorMemo { governance_only, ..Default::default() });
             true
         }))
     }
@@ -5143,19 +6467,46 @@ impl Drop for AncestorMemoScope {
     }
 }
 
-/// Forget the memoised records, keeping the miss count so a page's read bound still spans batches.
-fn ancestor_memo_clear() {
+fn with_memo(f: impl FnOnce(&mut AncestorMemo)) {
     ANCESTOR_MEMO.with(|m| {
         if let Some(m) = m.borrow_mut().as_mut() {
-            m.attrs.clear();
+            f(m);
         }
     });
 }
 
-/// The memo's stamp for `path`, or 0 when it is not memoised (or no memo is open): such a record was read
+/// Forget the memoised records, keeping the miss count so a page's read bound still spans batches.
+fn ancestor_memo_clear() {
+    with_memo(|m| {
+        m.drop_held();
+        m.counted.clear();
+    });
+}
+
+/// Start the counted reads afresh, as at the start of a batch of rows.
+fn ancestor_memo_new_window() {
+    with_memo(|m| m.counted.clear());
+}
+
+/// Forget the held records and notes: none may judge a row loaded after it was read.
+fn ancestor_memo_drop_held() {
+    with_memo(AncestorMemo::drop_held);
+}
+
+/// Bound what the memo holds (see `AncestorMemo::keep`).
+fn ancestor_memo_bound(bytes: usize) {
+    with_memo(|m| m.bound = Some(bytes));
+}
+
+/// The memo's stamps for `path`, or 0 when it is not memoised (or no memo is open): such a record was read
 /// before every memo entry, so any cached ancestor is fresh for it.
-fn ancestor_memo_stamp(path: &str) -> u64 {
-    ANCESTOR_MEMO.with(|m| m.borrow().as_ref().and_then(|m| m.attrs.get(path).map(|(stamp, _)| *stamp)).unwrap_or(0))
+fn ancestor_memo_floor(path: &str) -> Floor {
+    ANCESTOR_MEMO.with(|m| {
+        let m = m.borrow();
+        let Some(m) = m.as_ref() else { return Floor::default() };
+        let held = m.entries.get(path).map(|(stamp, _)| *stamp).or_else(|| m.notes.get(path).map(|n| n.stamp));
+        Floor { held: held.unwrap_or(0), counted: m.counted.get(path).map_or(0, |(stamp, _)| *stamp) }
+    })
 }
 
 fn ancestor_memo_misses() -> usize {
@@ -5215,7 +6566,7 @@ pub(crate) fn store_fault_answer(op: &str, e: &std::io::Error) -> InvokeError {
     if crate::store::is_object_index_fault(e) {
         // Names the damaged file, never its host path.
         return InvokeError::Unavailable(format!(
-            "the object store could not be {what}: its index (objects.json) is damaged or unreadable"
+            "the object store could not be {what}: its index (objects.log) is damaged or unreadable"
         ));
     }
     InvokeError::Unavailable(format!("the object store could not be {what}"))
@@ -5226,6 +6577,12 @@ pub(crate) fn store_fault_answer(op: &str, e: &std::io::Error) -> InvokeError {
 pub(crate) enum BlobReadError {
     OverCap,
     Fault(InvokeError),
+}
+
+impl From<crate::registry::Unready> for BlobReadError {
+    fn from(why: crate::registry::Unready) -> Self {
+        Self::Fault(why.into())
+    }
 }
 
 /// One pass of a binary read: the result, or the blob the attributes name that the store does not hold.
@@ -5277,11 +6634,166 @@ pub(crate) struct WriteFlags {
     pub pending_create: bool,
 }
 
-/// The step [`WasmtimeExecutor::object_delete_locked`] runs once a delete is authorized.
+/// What a delete's checks learned under the object's lock, handed on to the steps that act (see
+/// [`ExecCtx::delete_checks_locked`]).
+pub(crate) struct DeleteChecked {
+    attrs: crate::store::Attrs,
+    read_set: Arc<crate::policy::PreDeleteRead>,
+    routes: Vec<String>,
+    span: Option<tracing::Span>,
+    /// The object is a governing anchor, so the commit also checks what the same invocation creates below it.
+    anchor: bool,
+}
+
+impl DeleteChecked {
+    pub(crate) fn is_anchor(&self) -> bool {
+        self.anchor
+    }
+
+    /// The set the delete's `onDelete` carries (ADR-0159).
+    pub(crate) fn read_set(&self) -> &Arc<crate::policy::PreDeleteRead> {
+        &self.read_set
+    }
+}
+
+/// How a delete treats the verbs anchored at the object (ADR-0030, ADR-0199 D6).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum CascadeMode {
+    /// Leave every verb in place (implicit binding).
+    None,
+    /// Remove every verb anchored at the object, under the caller's manage authority (the data plane,
+    /// coupled binding).
+    Cascade,
+    /// Refuse with `object-binding` while any verb is anchored there; with none, behave as `Cascade`.
+    RefuseIfAnchored,
+    /// As `RefuseIfAnchored`, but decided only once the caller holds every authority the cascade needs, so the
+    /// refusal may name the verbs (`_cascade=refuse`, ADR-0219).
+    RefuseAfterAuthority,
+}
+
+impl CascadeMode {
+    /// The data plane's mode for a binding: coupled modes cascade.
+    pub(crate) fn of_coupled(coupled: bool) -> Self {
+        if coupled {
+            CascadeMode::Cascade
+        } else {
+            CascadeMode::None
+        }
+    }
+
+    /// This mode for one `DELETE` request, which may ask that no verb be removed.
+    pub(crate) fn for_request(self, pre: Option<&crate::Preconditions>) -> Self {
+        match self {
+            CascadeMode::Cascade if pre.is_some_and(|p| p.refuse_cascade) => CascadeMode::RefuseAfterAuthority,
+            mode => mode,
+        }
+    }
+
+    /// The mode of a verb's own delete. Decision rule: no verb removes a verb, so a coupled mode refuses
+    /// where the data plane would cascade, and an uncoupled one leaves verbs alone.
+    pub(crate) fn for_verb_delete(binding: crate::policy::ObjectBinding) -> Self {
+        if binding.is_coupled() {
+            CascadeMode::RefuseIfAnchored
+        } else {
+            CascadeMode::None
+        }
+    }
+
+    /// Whether the anchored-definition set is read at all.
+    fn cascades(self) -> bool {
+        self != CascadeMode::None
+    }
+}
+
+/// What a delete's authority check hands the rest of the delete.
+struct DeleteAuthority {
+    /// The read set an `onDelete` carries (ADR-0159), from the policy value that decided this delete.
+    read_set: Arc<crate::policy::PreDeleteRead>,
+    /// The caller may read the object, so a later refusal is honest rather than `not-found`.
+    can_read: bool,
+    /// The object is a governing anchor (ADR-0199).
+    anchor: bool,
+}
+
+/// The detail of a strict-mode refusal of a verb's delete: names no verb and no route.
+const OBJECT_BINDING_VERB_DELETE_DETAIL: &str =
+    "a verb is bound to this object, so a verb may not delete it (strict object binding)";
+
+/// The most definition paths the refusal of a cascade lists.
+const MAX_BLOCKING_VERBS: usize = 16;
+
+/// An object delete never removes a verb that runs as its owner or has the invoker grant (ADR-0217), nor any
+/// verb where the request asked for none (ADR-0219): the refusal lists them, sorted and bounded, so the caller
+/// can delete each one.
+fn blocked_cascade_refusal(
+    object_path: &str,
+    principal: &Principal,
+    mode: CascadeMode,
+    mut verbs: Vec<String>,
+) -> InvokeError {
+    verbs.sort();
+    verbs.dedup();
+    let total = verbs.len();
+    verbs.truncate(MAX_BLOCKING_VERBS);
+    let first = verbs.first().cloned().unwrap_or_default();
+    let x = crate::egress::escape_field(object_path);
+    let who = crate::egress::escape_field(principal.label());
+    let asked = mode == CascadeMode::RefuseAfterAuthority;
+    let which = if asked {
+        "are bound and the request asked not to remove any"
+    } else {
+        "run as their owner or have the invoker grant"
+    };
+    tracing::warn!(
+        target: TARGET_MGMT,
+        "object-binding: refused delete of '{x}' by {who}: verbs {which} ({total}, first {first:?})"
+    );
+    let count = if total > MAX_BLOCKING_VERBS { format!("more than {MAX_BLOCKING_VERBS}") } else { total.to_string() };
+    let why = match (asked, total) {
+        (true, 1) => format!("{count} verb is bound to it and the request asked not to remove any (_cascade=refuse)"),
+        (true, _) => {
+            format!("{count} verbs are bound to it and the request asked not to remove any (_cascade=refuse)")
+        }
+        (false, 1) => format!("{count} verb that runs as its owner or has the invoker grant would be removed with it"),
+        (false, _) => {
+            format!("{count} verbs that run as their owner or have the invoker grant would be removed with it")
+        }
+    };
+    InvokeError::BlockedByVerbs {
+        detail: format!(
+            "object '{object_path}' was not deleted: {why}, '{first}' first. This is not retryable: resubmitting \
+             the request unchanged will not succeed. Delete each verb in restact_blocking_verbs \
+             (DELETE /act/<verb>/code), then delete the object."
+        ),
+        verbs,
+    }
+}
+
+/// The step [`ExecCtx::object_delete_locked`] runs once a delete is authorized.
 type DeletePreStep<'a> = dyn FnMut(&crate::store::Attrs) -> std::result::Result<(), InvokeError> + 'a;
 
 /// The refusal an anonymous `set-subject` meets once every check has passed (ADR-0173 D7).
 pub(crate) const NO_SUBJECT_REFUSAL: &str = "the anonymous caller has no subject to write";
+
+impl ExecCtx {
+    /// Nothing is written below a secrets mount path (restactd#2531), decided from the path and pattern alone.
+    pub(super) fn below_mount_refusal(&self, path: &str) -> std::result::Result<(), InvokeError> {
+        if self.secrets_mount_pattern.as_deref().is_some_and(|m| crate::secrets::below_mount(m, path)) {
+            return Err(InvokeError::BadRequest(crate::secrets::BELOW_MOUNT_REFUSAL.into()));
+        }
+        Ok(())
+    }
+
+    /// Every write's refusals that read nothing stored: below the mount, then [`write_stateless_refusal`].
+    pub(super) fn write_path_refusal(
+        &self,
+        path: &str,
+        incoming: &crate::store::Attrs,
+    ) -> std::result::Result<(), InvokeError> {
+        self.below_mount_refusal(path)?;
+        write_stateless_refusal(&self.registry, path, incoming)
+    }
+}
 
 /// The write refusals that never depend on what is stored at the path: a reserved path, a
 /// reserved-namespace name, a shared-scoped member. They are answered `403` whether or not the
@@ -5304,7 +6816,7 @@ pub(crate) fn write_stateless_refusal(
             // `shared` state is single-valued on the definition object and not part of a
             // concrete object's representation; it is written through a verb's
             // `object::set` (review H-sec1).
-            Some((p, _, _)) if p.scope == PropScope::Shared => {
+            Some(rule) if rule.is_shared() => {
                 return Err(InvokeError::Forbidden(format!(
                     "property '{name}' is shared-scoped; write it through a verb"
                 )));
@@ -5346,7 +6858,7 @@ pub(crate) fn write_scope_refusal(
 /// the caller owns merge, `$owner` stamping, size caps, and persistence.
 ///
 /// Gates, in order: the `$owner` ownership-is-fixed rule (ADR-0111 D1);
-/// then per name — a DECLARED property's shared-scope refusal + write ACL
+/// then per name — a DECLARED property's shared-scope refusal + every write list of its rule
 /// (registry-wide, the `owner` matcher against the OBJECT's `$owner`, with `current` as the `prop:`
 /// matcher context) + `final`; an UNDECLARED one's reserved-name refusal
 /// (`$policy` excepted) + the object-level `$policy.write` (only once owned —
@@ -5404,7 +6916,7 @@ pub(crate) fn check_object_write(
     }
     for name in incoming.keys() {
         match registry.resolve_property(object_path, name) {
-            Some((p, _decl_owner, _def)) => {
+            Some(rule) => {
                 // `shared` state is single-valued on the definition object and
                 // not part of a concrete object's representation; it must be
                 // written through a verb's `object::set` (review H-sec1).
@@ -5418,10 +6930,10 @@ pub(crate) fn check_object_write(
                 }
                 // F1: `owner` is the object's `$owner` (the writer, on a creating write).
                 let acl_owner = acl_owner_of(current, (pending_create || current.is_empty()).then_some(caller));
-                if !p.acl.allows_write_ctx(principal, &acl_owner, Some(current)) {
-                    return Err(InvokeError::Forbidden(format!("may not write property '{name}'")));
+                if !rule.admits_write(principal, &acl_owner, current) {
+                    return Err(InvokeError::PropertyForbidden(format!("may not write property '{name}'")));
                 }
-                if p.final_ && current.contains_key(name) {
+                if rule.is_final() && current.contains_key(name) {
                     return Err(InvokeError::PropertyFinal(format!(
                         "property '{name}' is final (write-once) and already set"
                     )));
@@ -5490,11 +7002,53 @@ pub(crate) fn is_blob_ref_key(name: &str) -> bool {
     BLOB_REF_KEYS.contains(&name)
 }
 
+/// What a frame's own writes left in its overlay of an object: the part of the overlay a creation would hold.
+pub(crate) fn own_writes(overlay: &crate::store::Attrs, wrote: &HashSet<String>) -> crate::store::Attrs {
+    overlay.iter().filter(|(k, _)| wrote.contains(*k)).map(|(k, v)| (k.clone(), v.clone())).collect()
+}
+
 /// Set the binary reference of `attrs` to `sha` / `ct` / `len`, leaving every other member alone.
 pub(crate) fn insert_blob_ref(attrs: &mut crate::store::Attrs, sha: &str, ct: &str, len: usize) {
     attrs.insert("$blob".to_string(), serde_json::Value::from(sha.to_string()));
     attrs.insert("$blob-type".to_string(), serde_json::Value::from(ct.to_string()));
     attrs.insert("$blob-size".to_string(), serde_json::Value::from(len.to_string()));
+}
+
+/// Remove the binary reference of `attrs`, leaving every other member alone.
+pub(crate) fn drop_blob_ref(attrs: &mut crate::store::Attrs) {
+    for k in BLOB_REF_KEYS {
+        attrs.remove(k);
+    }
+}
+
+/// `remove-bytes` of an object that holds no binary value succeeds and writes nothing: no provenance stamp, no ETag
+/// change, no event (the draft: "succeeds and changes nothing").
+pub(crate) fn remove_bytes_is_noop(view: &crate::store::Attrs) -> bool {
+    !view.contains_key("$blob")
+}
+
+/// Whether a removal that took a binary value away is announced as a change (`onChange`, and its hook). The drafts
+/// are silent on events for the bytes functions; a binary write is announced, so its removal is.
+pub(crate) fn remove_bytes_announces(removed: bool) -> bool {
+    removed
+}
+
+/// Whether a committed write whose only effect is taking the whole binary reference away is announced: the one switch
+/// every commit path consults (the default-level foreign removal, the bound commit and the atomic commit). A write
+/// that changes anything else is always announced.
+pub(crate) fn change_announces(only_blob_removal: bool) -> bool {
+    !only_blob_removal || remove_bytes_announces(true)
+}
+
+/// Whether `principal` is the subject the stored row names as its owner. A caller with no subject, or the
+/// reserved `anonymous`, never is.
+fn is_recorded_owner(current: &crate::store::Attrs, principal: &Principal) -> bool {
+    principal.subject.as_deref().is_some_and(|s| s != "anonymous" && current.str_of("$owner") == Some(s))
+}
+
+/// What `remove-bytes` answers where no object is in view: `not-found`, as a removal of a property does.
+pub(crate) fn remove_bytes_absent_object() -> InvokeError {
+    InvokeError::NotFound
 }
 
 /// The object-size caps (keys and bytes) over the attribute map about to be stored: the
@@ -5552,9 +7106,22 @@ pub(crate) fn check_object_size_stamped(
     if bytes > MAX_OBJECT_BYTES {
         return Err(InvokeError::TooLarge(format!("object data is {bytes} bytes; limit is {MAX_OBJECT_BYTES}")));
     }
-    // The bytes cap does not bound the value count, so bound it here too (ADR-0136).
-    let held = base.iter().filter(|(k, _)| !host_owned(k) && !replaced(k)).map(|(_, v)| v).chain(extra.map(|(_, v)| v));
-    crate::strict_json::check_held(held).map_err(InvokeError::TooLarge)
+    // The bytes cap bounds neither the value count nor what the object takes once parsed (ADR-0136).
+    let stamp = owner_stamp.filter(|_| !base.contains_key("$owner")).map(serde_json::Value::from);
+    let held = base
+        .iter()
+        .filter(|(k, _)| !host_owned(k) && !replaced(k))
+        .map(|(k, v)| (k.as_str(), v))
+        .chain(extra)
+        .chain(stamp.as_ref().map(|v| ("$owner", v)));
+    let parsed = crate::strict_json::check_held(held).map_err(InvokeError::TooLarge)?;
+    let cap = crate::strict_json::MAX_OBJECT_PARSED_BYTES;
+    if parsed > cap {
+        return Err(InvokeError::TooLarge(format!(
+            "object would take more than {cap} bytes (24 MiB) once parsed, the limit for one object"
+        )));
+    }
+    Ok(())
 }
 
 // The whole-object read gate now lives on `ExecCtx` as
@@ -5579,6 +7146,24 @@ pub(crate) fn ancestor_paths(object_path: &str) -> Vec<String> {
 
 #[cfg(test)]
 mod hook_gate_carried_tests;
+
+#[cfg(test)]
+mod inherit_get_reads_tests;
+
+#[cfg(test)]
+mod inherit_one_pass_tests;
+
+#[cfg(test)]
+pub(crate) mod inherit_test_hooks;
+
+#[cfg(test)]
+mod long_key_tests;
+
+#[cfg(test)]
+mod page_end_tests;
+
+#[cfg(test)]
+mod page_limit_tests;
 
 #[cfg(test)]
 mod tests {
@@ -5628,7 +7213,7 @@ mod tests {
             description: None,
             requires: Vec::new(),
             schemas: Default::default(),
-            data_properties: vec![prop],
+            data_properties: vec![prop.into()],
             runs_as_owner: false,
             invoker_grant: false,
             elevated: None,
@@ -5846,7 +7431,7 @@ mod tests {
                 let path = format!("cas/{i}");
                 exec.object_put(&path, &anon, BTreeMap::from([("v".to_string(), stored)]), None).expect("seed");
                 let expected = crate::wasm_exec::value_in(expected).expect("expected parses");
-                let r = exec.ctx.object_set_at_if(&path, "v", json!("next"), Some(expected), &anon);
+                let r = exec.ctx.object_set_at_if(&path, "v", json!("next"), Some(expected), &anon, 0);
                 if matches {
                     assert!(r.is_ok(), "[{i}] {r:?}");
                 } else {
@@ -6841,7 +8426,7 @@ mod tests {
             let mut n = BTreeMap::new();
             n.insert("note".to_string(), serde_json::Value::from("y".to_string()));
             exec.ctx()
-                .write_object_props_pre("bl/1", &anon, n, Some(WritePrecondition::IfMatch(tag)))
+                .write_host_row("bl/1", &anon, n, Some(WritePrecondition::IfMatch(tag)))
                 .expect("IfMatch on its own tag commits");
         }
         /// A matching `If-Match` commits; a stale one is refused with `PreconditionFailed`
@@ -6906,10 +8491,10 @@ mod tests {
 
             // Create-if-absent: expected=None writes only when the property is absent.
             exec.ctx
-                .object_set_at_if("list/1", "items", "[\"a\"]".into(), None, &anon)
+                .object_set_at_if("list/1", "items", "[\"a\"]".into(), None, &anon, 0)
                 .expect("create-if-absent commits on an absent property");
             // A second create-if-absent now conflicts (the property exists).
-            let err = exec.ctx.object_set_at_if("list/1", "items", "[\"z\"]".into(), None, &anon).unwrap_err();
+            let err = exec.ctx.object_set_at_if("list/1", "items", "[\"z\"]".into(), None, &anon, 0).unwrap_err();
             assert!(
                 matches!(err, InvokeError::PreconditionFailed(_)),
                 "expected=None on a present property → 412, got {err:?}"
@@ -6917,7 +8502,7 @@ mod tests {
 
             // Matching expected commits the swap.
             exec.ctx
-                .object_set_at_if("list/1", "items", "[\"a\",\"b\"]".into(), Some("[\"a\"]".into()), &anon)
+                .object_set_at_if("list/1", "items", "[\"a\",\"b\"]".into(), Some("[\"a\"]".into()), &anon, 0)
                 .expect("matching expected commits");
             assert_eq!(
                 exec.ctx.object_get_at("list/1", "items", &anon).as_ref().and_then(|v| v.as_str()),
@@ -6927,7 +8512,7 @@ mod tests {
             // A stale expected is refused and leaves the value untouched.
             let err = exec
                 .ctx
-                .object_set_at_if("list/1", "items", "[\"a\",\"b\",\"c\"]".into(), Some("[\"a\"]".into()), &anon)
+                .object_set_at_if("list/1", "items", "[\"a\",\"b\",\"c\"]".into(), Some("[\"a\"]".into()), &anon, 0)
                 .unwrap_err();
             assert!(matches!(err, InvokeError::PreconditionFailed(_)), "stale CAS → 412");
             assert_eq!(
@@ -6937,7 +8522,7 @@ mod tests {
             );
 
             // Reserved names are rejected exactly as `set-at`.
-            let err = exec.ctx.object_set_at_if("list/1", "$policy", "{}".into(), None, &anon).unwrap_err();
+            let err = exec.ctx.object_set_at_if("list/1", "$policy", "{}".into(), None, &anon, 0).unwrap_err();
             assert!(matches!(err, InvokeError::Forbidden(_)), "reserved name rejected");
         }
         /// #748: `set-at` and `set-at-if` refuse a property named in either reserved
@@ -6949,11 +8534,12 @@ mod tests {
             for name in ["$x", "@x"] {
                 let err = exec.ctx.object_set_at("res/1", name, "v".into(), &anon, 0).unwrap_err();
                 assert!(matches!(err, InvokeError::Forbidden(_)), "set-at {name}: {err:?}");
-                let err = exec.ctx.object_set_at_if("res/1", name, "v".into(), None, &anon).unwrap_err();
+                let err = exec.ctx.object_set_at_if("res/1", name, "v".into(), None, &anon, 0).unwrap_err();
                 assert!(matches!(err, InvokeError::Forbidden(_)), "set-at-if {name}: {err:?}");
                 // Create-if-absent is the path most likely to slip past: an expected
                 // value must not turn the refusal into a conflict either.
-                let err = exec.ctx.object_set_at_if("res/1", name, "v".into(), Some("old".into()), &anon).unwrap_err();
+                let err =
+                    exec.ctx.object_set_at_if("res/1", name, "v".into(), Some("old".into()), &anon, 0).unwrap_err();
                 assert!(matches!(err, InvokeError::Forbidden(_)), "set-at-if(expected) {name}: {err:?}");
                 assert!(
                     !store.get_attrs("res/1").unwrap_or_default().contains_key(name),
@@ -7018,7 +8604,7 @@ mod tests {
             let exec = Arc::new(WasmtimeExecutor::new(store).expect("executor"));
             let anon = Principal::anonymous();
             // Seed the collection property as an empty JSON array.
-            exec.ctx.object_set_at_if("coll/1", "ids", "[]".into(), None, &anon).expect("seed empty list");
+            exec.ctx.object_set_at_if("coll/1", "ids", "[]".into(), None, &anon, 0).expect("seed empty list");
 
             const WRITERS: usize = 8;
             const PER_WRITER: usize = 25;
@@ -7036,8 +8622,8 @@ mod tests {
                                 serde_json::from_str(prev.as_ref().and_then(|v| v.as_str()).unwrap_or("[]")).unwrap();
                             list.push(id.clone());
                             let next = serde_json::to_string(&list).unwrap();
-                            match exec.ctx.object_set_at_if("coll/1", "ids", next.into(), prev.clone(), &who) {
-                                Ok(()) => break,
+                            match exec.ctx.object_set_at_if("coll/1", "ids", next.into(), prev.clone(), &who, 0) {
+                                Ok(_) => break,
                                 Err(InvokeError::PreconditionFailed(_)) => continue,
                                 Err(e) => panic!("unexpected error: {e:?}"),
                             }
@@ -7227,7 +8813,7 @@ mod tests {
             assert_eq!(desc[0].order_value, "0009");
         }
         /// ADR-0077 item 4: the ACL-filtering loop above the store
-        /// (`ExecCtx::query_objects_capped`) re-issues `store.query` in batches,
+        /// (`ExecCtx::query_objects_capped`) reads `store.page_keys` in batches,
         /// threading the store's own returned cursor forward between them — the ADR
         /// states this "falls out of the store fix and needs no interface change," but
         /// says to verify it with a test rather than assume it. This seeds enough rows
@@ -7270,8 +8856,8 @@ mod tests {
             let page2_reads = concrete.read_calls() - before_page2;
             assert_eq!(page2.len(), 10);
             assert_eq!(page2[0].path, "many/0010", "page 2 resumes right after page 1's last row");
-            // The ACL loop over-fetches ONE store batch (`batch = max(2*(limit+1), 64)`
-            // == 64 here) per `store.query` call regardless of this ADR — that alone
+            // The page loop reads keys, and loads their records, ONE batch at a time
+            // (`max(2*(limit+1), 64)` == 64 here) regardless of this ADR — that alone
             // (not a re-scan) accounts for page 2 reading somewhat more than its 10-row
             // page. The regression this test exists to catch is a re-scan FROM THE
             // PREFIX'S START on every batch, which would cost close to the full
@@ -7330,7 +8916,8 @@ mod tests {
         expect: &[String],
     ) {
         let who = bob();
-        let bound = SPARSE_ROWS + 2 * SPARSE_BATCH;
+        // The keys cost one pass, and each examined row is read again by its path (ADR-0071).
+        let bound = 2 * SPARSE_ROWS + SPARSE_BATCH;
         let mut seen: Vec<String> = Vec::new();
         let mut token: Option<String> = None;
         let mut pages = 0;
@@ -7354,7 +8941,8 @@ mod tests {
             assert!(
                 spent <= bound,
                 "{label}: page {pages} (desc={descending}, limit={limit}) cost {spent} store reads; the bound is \
-                 one pass over the {SPARSE_ROWS}-row prefix plus two {SPARSE_BATCH}-row batches ({bound})"
+                 one pass over the {SPARSE_ROWS}-row prefix, one read per examined row and one {SPARSE_BATCH}-row batch \
+                 ({bound})"
             );
             seen.extend(page.iter().map(|o| o.path.clone()));
             pages += 1;
@@ -8130,6 +9718,7 @@ mod tests {
                         token.as_deref(),
                         &bob(),
                         10_000,
+                        &ReadLimits::default(),
                         50,
                         None,
                     )
@@ -8289,11 +9878,18 @@ mod tests {
             seed_chain(&exec, &path);
             let dv = snapshot_dv(3);
             let probe = |label: &str| {
-                let a = exec.ctx.ancestor_attrs("t", &mut 0).expect("read");
+                let read = || {
+                    exec.ctx
+                        .ancestor("t", &mut super::Floor::default(), super::Need::Record)
+                        .expect("read")
+                        .record
+                        .expect("a record")
+                };
+                let a = read();
                 let mut changed = (*a).clone();
                 changed.insert("probe".into(), serde_json::Value::from(label.to_string()));
                 mem.put_attrs("t", &changed).expect("change the ancestor");
-                let b = exec.ctx.ancestor_attrs("t", &mut 0).expect("read");
+                let b = read();
                 assert_eq!(
                     b.get("probe").and_then(|v| v.as_str()),
                     Some(label),
@@ -8478,16 +10074,20 @@ mod tests {
                             placed: None,
                         };
                         let plane = if plane_is_query { TokenPlane::Query } else { TokenPlane::Listing };
-                        let at = exec
+                        let position = exec
                             .ctx
                             .page_token_key()
-                            .open(plane, &id, &tok)
+                            .open_position(plane, &id, &tok)
                             .expect("the issued token opens under its own binding");
-                        let want = match order {
-                            Some(_) => crate::store::Cursor::new(DENIED_ORDER, DENIED_PATH),
-                            None => crate::store::Cursor::new(DENIED_PATH, DENIED_PATH),
+                        let crate::page_token::Position::Capped(at) = position else {
+                            panic!("{what}: a capped page seals a capped position");
                         };
-                        assert_eq!(at, want, "{what}: the sealed position is the denied row");
+                        let value = if order.is_some() { DENIED_ORDER } else { "" };
+                        assert_eq!(
+                            (at.path.as_str(), at.value.as_str()),
+                            (DENIED_PATH, value),
+                            "{what}: the sealed position is the denied row"
+                        );
 
                         let (rows, _) = run(Some(&tok)).expect("the issued token is accepted");
                         let paths: Vec<&str> = rows.iter().map(|r| r.path.as_str()).collect();
@@ -9791,11 +11391,11 @@ mod tests {
             // read/write admit bob (editor). delete is owner-only → resolves to ALICE.
             assert!(exec.object_get("ws/b1", &bob()).is_some(), "editor bob may read");
             assert!(
-                exec.object_delete("ws/b1", &bob(), false, None).is_err(),
+                exec.object_delete("ws/b1", &bob(), crate::wasm_exec::CascadeMode::None, None).is_err(),
                 "delete=[owner] resolves to the anchor owner (alice), not the block's own $owner (bob)"
             );
             assert!(
-                exec.object_delete("ws/b1", &alice(), false, None).is_ok(),
+                exec.object_delete("ws/b1", &alice(), crate::wasm_exec::CascadeMode::None, None).is_ok(),
                 "the anchor owner alice may delete a block bob authored (revoke means revoke)"
             );
         }
@@ -10214,7 +11814,7 @@ mod tests {
             assert_eq!(exec.ctx.effective_object_policy("solo", &solo).source, PolicySource::Default);
         }
         /// Interaction seam: the ADR-0061 verb-tier CAS (`set-at-if`) and ADR-0062
-        /// tree governance compose in ONE lock discipline (`write_object_props_pre`:
+        /// tree governance compose in ONE lock discipline (`write_object_props_held`:
         /// precondition first, then creation gate, then the effective-policy write
         /// gate). A `set-at-if` therefore does NOT bypass governance — a create-if-
         /// absent under a marked anchor is still creation-gated, and a CAS on a
@@ -10241,7 +11841,7 @@ mod tests {
             // The CAS precondition passes (property absent), then the creation gate
             // denies read-only carol; carol may read the tree → honest Forbidden, and
             // nothing is created.
-            let err = exec.ctx.object_set_at_if("ws/new", "items", "[\"sneak\"]".into(), None, &carol).unwrap_err();
+            let err = exec.ctx.object_set_at_if("ws/new", "items", "[\"sneak\"]".into(), None, &carol, 0).unwrap_err();
             assert!(
                 matches!(err, InvokeError::Forbidden(_)),
                 "read-only carol's create-if-absent under a governed tree is creation-gated (Forbidden), got {err:?}"
@@ -10251,7 +11851,7 @@ mod tests {
             // The admitted editor bob's create-if-absent passes the same gate, becomes
             // the object's own owner, and commits the value.
             exec.ctx
-                .object_set_at_if("ws/new", "items", "[\"a\"]".into(), None, &bob())
+                .object_set_at_if("ws/new", "items", "[\"a\"]".into(), None, &bob(), 0)
                 .expect("admitted editor bob may create-if-absent under the governed tree");
             assert_eq!(exec.object_owner("ws/new").unwrap().as_deref(), Some("bob"), "creator owns it");
             assert_eq!(
@@ -10265,7 +11865,7 @@ mod tests {
             // policy still denies her, and the value is untouched.
             let err = exec
                 .ctx
-                .object_set_at_if("ws/new", "items", "[\"a\",\"hijack\"]".into(), Some("[\"a\"]".into()), &carol)
+                .object_set_at_if("ws/new", "items", "[\"a\",\"hijack\"]".into(), Some("[\"a\"]".into()), &carol, 0)
                 .unwrap_err();
             assert!(
                 matches!(err, InvokeError::Forbidden(_)),
@@ -10280,7 +11880,7 @@ mod tests {
             // The admitted editor's matching CAS commits (the retry-loop happy path,
             // now proven to run through the same governed gate).
             exec.ctx
-                .object_set_at_if("ws/new", "items", "[\"a\",\"b\"]".into(), Some("[\"a\"]".into()), &bob())
+                .object_set_at_if("ws/new", "items", "[\"a\",\"b\"]".into(), Some("[\"a\"]".into()), &bob(), 0)
                 .expect("admitted editor's matching CAS commits");
             assert_eq!(
                 exec.ctx.object_get_at("ws/new", "items", &bob()).as_ref().and_then(|v| v.as_str()),
@@ -10413,7 +12013,8 @@ mod tests {
 
                 let mut subtree_rx = exec.event_bus().subscribe_subtree("ws");
                 let mut tap = exec.event_bus().tap_subscribe();
-                exec.object_delete("ws/note", &alice(), false, None).expect("owner may delete");
+                exec.object_delete("ws/note", &alice(), crate::wasm_exec::CascadeMode::None, None)
+                    .expect("owner may delete");
 
                 let delivered = subtree_rx.try_recv().expect("the onDelete reached the subtree channel");
                 assert_eq!((delivered.name.as_str(), delivered.topic.as_str()), ("onDelete", "ws/note"));
@@ -10456,7 +12057,8 @@ mod tests {
                 attrs.insert("body".to_string(), serde_json::Value::from("hi".to_string()));
                 exec.object_put("ws2/note", &alice(), attrs, None).expect("put");
                 let mut subtree_rx = exec.event_bus().subscribe_subtree("ws2");
-                exec.object_delete("ws2/note", &alice(), false, None).expect("owner may delete");
+                exec.object_delete("ws2/note", &alice(), crate::wasm_exec::CascadeMode::None, None)
+                    .expect("owner may delete");
                 let delivered = subtree_rx.try_recv().expect("onDelete reached the subtree channel");
                 let set =
                     delivered.pre_delete_read.as_deref().unwrap_or_else(|| panic!("[{store_name}] a set is carried"));
@@ -10623,7 +12225,8 @@ mod tests {
             let attrs = exec.ctx.store.get_attrs("bad/o").unwrap();
             assert!(matches!(exec.ctx.effective_object_policy("bad/o", &attrs).source, PolicySource::Unresolvable));
             let mut subtree_rx = exec.event_bus().subscribe_subtree("bad");
-            let e = exec.object_delete("bad/o", &alice(), false, None).expect_err("refused");
+            let e =
+                exec.object_delete("bad/o", &alice(), crate::wasm_exec::CascadeMode::None, None).expect_err("refused");
             assert!(matches!(e, InvokeError::Unavailable(_)), "{e:?}");
             assert!(subtree_rx.try_recv().is_err(), "a refused delete publishes nothing");
         }
@@ -10656,7 +12259,13 @@ mod tests {
                 }
                 let mut tap = exec.event_bus().tap_subscribe();
                 let mut ondelete = |child: &str| {
-                    exec.object_delete(&format!("alice/ws/{child}"), &alice(), false, None).expect("delete");
+                    exec.object_delete(
+                        &format!("alice/ws/{child}"),
+                        &alice(),
+                        crate::wasm_exec::CascadeMode::None,
+                        None,
+                    )
+                    .expect("delete");
                     loop {
                         let ev =
                             tap.try_recv().unwrap_or_else(|e| panic!("[{store_name}] no onDelete for {child}: {e:?}"));
@@ -10740,7 +12349,7 @@ mod tests {
             );
             exec.object_put("vault/one", &alice(), attrs, None).expect("put");
             let mut rx = exec.event_bus().subscribe_subtree("vault");
-            exec.object_delete("vault/one", &alice(), false, None).expect("delete");
+            exec.object_delete("vault/one", &alice(), crate::wasm_exec::CascadeMode::None, None).expect("delete");
             let ev = rx.try_recv().expect("onDelete");
             let set = ev.pre_delete_read.as_deref().expect("a set is carried");
             assert_eq!(set.atoms(), [sub("alice")], "only the owner the policy names");
@@ -10839,7 +12448,7 @@ mod tests {
 
     fn plain_delete(path: &'static str) -> impl Fn(&WasmtimeExecutor) + Send + Sync + 'static {
         move |e| {
-            let _ = e.object_delete(path, &alice(), false, None);
+            let _ = e.object_delete(path, &alice(), crate::wasm_exec::CascadeMode::None, None);
         }
     }
 
@@ -10868,7 +12477,8 @@ mod tests {
             let mut rx = exec.event_bus().subscribe_subtree("big");
             let layer = CaptureLayer::new();
             let _g = tracing::subscriber::set_default(tracing_subscriber::registry().with(layer.clone()));
-            exec.object_delete("big/o", &alice(), false, None).expect("the delete succeeds");
+            exec.object_delete("big/o", &alice(), crate::wasm_exec::CascadeMode::None, None)
+                .expect("the delete succeeds");
             let ev = rx.try_recv().expect("the onDelete is still published");
             assert_eq!(
                 ev.pre_delete_read.as_deref(),
@@ -10897,7 +12507,7 @@ mod tests {
             let mut attrs = BTreeMap::new();
             attrs.insert("k".to_string(), serde_json::Value::from("v".to_string()));
             exec.object_put("rooms/r1", &alice(), attrs, None).expect("put");
-            exec.object_delete("rooms/r1", &alice(), false, None).expect("delete");
+            exec.object_delete("rooms/r1", &alice(), crate::wasm_exec::CascadeMode::None, None).expect("delete");
             let seen = probe.seen.lock().unwrap().clone();
             let deletes: Vec<_> = seen.iter().filter(|(n, _)| n == "onDelete").collect();
             assert_eq!(deletes.len(), 1, "exactly one onDelete per delete: {seen:?}");
@@ -11000,7 +12610,7 @@ mod tests {
             let mut attrs = BTreeMap::new();
             attrs.insert("k".to_string(), serde_json::Value::from("v".to_string()));
             exec.object_put("rooms/r1", &alice(), attrs, None).expect("put");
-            let r = exec.object_delete("rooms/r1", &alice(), false, None);
+            let r = exec.object_delete("rooms/r1", &alice(), crate::wasm_exec::CascadeMode::None, None);
             assert!(
                 matches!(r, Err(InvokeError::Unavailable(_))),
                 "a boundary that cannot be recorded refuses the delete: {r:?}"
@@ -11015,7 +12625,7 @@ mod tests {
             let (exec, fault) = durable_exec(true);
             exec.object_put("rooms/r1", &alice(), one_attr(), None).expect("put");
             fault.fail_put_attrs("@events/log");
-            let r = exec.object_delete("rooms/r1", &alice(), false, None);
+            let r = exec.object_delete("rooms/r1", &alice(), crate::wasm_exec::CascadeMode::None, None);
             assert!(fault.injected() >= 1, "the persist fault must have fired");
             assert!(matches!(r, Err(InvokeError::Unavailable(_))), "{r:?}");
             assert!(
@@ -11036,7 +12646,7 @@ mod tests {
         fn issue_1020_disabled_events_with_a_durable_bus_still_record_the_ondelete() {
             let (exec, _f) = durable_exec(false);
             exec.object_put("rooms/r1", &alice(), one_attr(), None).expect("put");
-            exec.object_delete("rooms/r1", &alice(), false, None).expect("delete");
+            exec.object_delete("rooms/r1", &alice(), crate::wasm_exec::CascadeMode::None, None).expect("delete");
             assert_eq!(
                 recorded_names(&exec, "rooms/r1"),
                 ["onDelete"],
@@ -11048,7 +12658,7 @@ mod tests {
             let (mut exec, _mem, probe) = probed_exec(false);
             exec.ctx.events_enabled = false;
             exec.object_put("rooms/r1", &alice(), one_attr(), None).expect("put");
-            exec.object_delete("rooms/r1", &alice(), false, None).expect("delete");
+            exec.object_delete("rooms/r1", &alice(), crate::wasm_exec::CascadeMode::None, None).expect("delete");
             let seen = probe.seen.lock().unwrap().clone();
             assert!(seen.iter().any(|(n, _)| n == "onDelete"), "the boundary reaches the transport: {seen:?}");
         }
@@ -11057,7 +12667,7 @@ mod tests {
             let (mut exec, mem, _probe) = probed_exec(true);
             exec.ctx.events_enabled = false;
             exec.object_put("rooms/r1", &alice(), one_attr(), None).expect("put");
-            let r = exec.object_delete("rooms/r1", &alice(), false, None);
+            let r = exec.object_delete("rooms/r1", &alice(), crate::wasm_exec::CascadeMode::None, None);
             assert!(matches!(r, Err(InvokeError::Unavailable(_))), "{r:?}");
             assert!(!crate::store::Store::get_attrs(&*mem, "rooms/r1").expect("read").is_empty());
         }
@@ -11075,7 +12685,7 @@ mod tests {
             let mut exec = WasmtimeExecutor::new(Arc::new(MemStore::new())).expect("executor");
             exec.ctx.events_enabled = false;
             exec.object_put("rooms/r1", &alice(), one_attr(), None).expect("put");
-            exec.object_delete("rooms/r1", &alice(), false, None).expect("delete");
+            exec.object_delete("rooms/r1", &alice(), crate::wasm_exec::CascadeMode::None, None).expect("delete");
             assert!(recorded_names(&exec, "rooms/r1").is_empty());
         }
         /// restact#983: a coupled-mode (cascade) delete whose boundary cannot be recorded removes nothing, so the
@@ -11091,7 +12701,7 @@ mod tests {
             }))
             .expect("record");
             crate::store::Store::put_deployment(&*mem, &rec).expect("anchor a verb at the object");
-            let r = exec.object_delete("rooms/r1", &alice(), true, None);
+            let r = exec.object_delete("rooms/r1", &alice(), crate::wasm_exec::CascadeMode::Cascade, None);
             assert!(matches!(r, Err(InvokeError::Unavailable(_))), "{r:?}");
             assert!(
                 !crate::store::Store::get_attrs(&*mem, "rooms/r1").expect("read").is_empty(),
@@ -11115,10 +12725,44 @@ mod tests {
             assert!(backend.versions.lock().unwrap().contains_key(MOUNT_PATH), "the backend still holds the value");
             assert!(!exec.ctx.store.get_attrs(MOUNT_PATH).unwrap().is_empty(), "the reference stays");
         }
+
+        /// The audit label separates a refusal of the caller's request and a denial from a host fault.
+        fn audit_outcome_separates_refusals_and_denials_from_faults() {
+            let text = || "d".to_string();
+            let refused = |code: &str| InvokeError::Refused { code: code.into(), detail: text() };
+            let cases = [
+                (InvokeError::PreconditionFailed(text()), "refused"),
+                (InvokeError::BadRequest(text()), "refused"),
+                (InvokeError::BadParameter { parameter: text(), detail: text() }, "refused"),
+                (InvokeError::TooLarge(text()), "refused"),
+                (InvokeError::PropertyFinal(text()), "refused"),
+                (InvokeError::Quota(crate::quota::QuotaHit::objects()), "refused"),
+                (InvokeError::BlockedByVerbs { detail: text(), verbs: Vec::new() }, "refused"),
+                (refused("conflict"), "refused"),
+                (refused("governing-anchor"), "refused"),
+                (refused("ancestor-claim"), "refused"),
+                (refused(MALFORMED_PRECONDITION), "refused"),
+                (refused("unavailable"), "backend-error"),
+                (InvokeError::Forbidden(text()), "denied"),
+                (InvokeError::Unauthorized, "denied"),
+                (InvokeError::NotFound, "not-found"),
+                (InvokeError::Unavailable(format!("{}: d", crate::wasm_exec::EVENT_LOG_REFUSAL)), "event-log-error"),
+                (InvokeError::Unavailable(text()), "backend-error"),
+                (InvokeError::Internal(text()), "error"),
+                (InvokeError::Trap(text()), "error"),
+                (InvokeError::Busy { detail: text(), retry_after_secs: 1 }, "error"),
+                (InvokeError::Timeout, "error"),
+                (InvokeError::OutOfFuel, "error"),
+            ];
+            for (e, want) in cases {
+                assert_eq!(audit_outcome(&e), want, "{e:?}");
+            }
+        }
         crate::tests::test_support::run_cases!(
             issue_1020_disabled_events_with_an_in_memory_bus_record_nothing,
             cascade_delete_keeps_the_anchored_verb_when_the_boundary_cannot_be_published,
             secret_mount_delete_keeps_the_value_when_the_boundary_cannot_be_published,
+            audit_outcome_separates_refusals_and_denials_from_faults,
         );
     }
 
@@ -11546,9 +13190,9 @@ mod tests {
     fn verb_tier_cases() {
         fn verb_tier_set_at_if_refuses_value_and_version_on_a_mount_path() {
             let (exec, _backend) = exec_secrets();
-            let err = exec.ctx.object_set_at_if(MOUNT_PATH, "value", serde_json::json!("sneaky"), None, &alice());
+            let err = exec.ctx.object_set_at_if(MOUNT_PATH, "value", serde_json::json!("sneaky"), None, &alice(), 0);
             assert!(matches!(err, Err(InvokeError::Forbidden(_))), "got {err:?}");
-            let err = exec.ctx.object_set_at_if(MOUNT_PATH, "version", serde_json::json!("99"), None, &alice());
+            let err = exec.ctx.object_set_at_if(MOUNT_PATH, "version", serde_json::json!("99"), None, &alice(), 0);
             assert!(matches!(err, Err(InvokeError::Forbidden(_))), "got {err:?}");
         }
         fn verb_tier_refusal_is_off_when_no_mount_is_configured() {
@@ -11796,7 +13440,7 @@ mod tests {
             let before = std::fs::read(&manifest_path).expect("read manifest before corruption");
             std::fs::write(&manifest_path, b"not json at all").expect("corrupt the manifest");
 
-            let result = exec.object_delete("thing", &thing_owner(), true, None);
+            let result = exec.object_delete("thing", &thing_owner(), crate::wasm_exec::CascadeMode::Cascade, None);
             match &result {
                 Err(InvokeError::Refused { code, .. }) => {
                     assert_eq!(code, "unavailable", "wrong refusal code: {result:?}");
@@ -11851,7 +13495,7 @@ mod tests {
             let (_dir, exec) = build();
             exec.object_put("thing", &deputy(), attrs.clone(), None).expect("deputy creates the object");
             assert!(exec.resolve_kind("thing:poke").is_some(), "sanity: the verb is served");
-            let refused = exec.object_delete("thing", &deputy(), true, None);
+            let refused = exec.object_delete("thing", &deputy(), crate::wasm_exec::CascadeMode::Cascade, None);
             assert!(
                 matches!(refused, Err(InvokeError::Forbidden(_))),
                 "a write-only grantee must not cascade-remove a verb it cannot DELETE :code; got {refused:?}"
@@ -11866,7 +13510,9 @@ mod tests {
             // Control: the verb's owner, who owns the object too, cascades.
             let (_dir2, exec2) = build();
             exec2.object_put("thing", &verb_owner(), attrs, None).expect("owner creates the object");
-            exec2.object_delete("thing", &verb_owner(), true, None).expect("the verb's owner may cascade-delete");
+            exec2
+                .object_delete("thing", &verb_owner(), crate::wasm_exec::CascadeMode::Cascade, None)
+                .expect("the verb's owner may cascade-delete");
             assert!(exec2.resolve_kind("thing:poke").is_none(), "the owner's cascade removes the bound verb");
         }
         /// The tombstone of a marked anchor is written before the cascade removes anything, so a write fault
@@ -11887,7 +13533,7 @@ mod tests {
             exec.object_put("thing", &thing_owner(), attrs, None).expect("a marked anchor");
             let injected = faulty.injected();
             faulty.fail_put_attrs("@replay-floor/thing");
-            let r = exec.object_delete("thing", &thing_owner(), true, None);
+            let r = exec.object_delete("thing", &thing_owner(), crate::wasm_exec::CascadeMode::Cascade, None);
             assert!(faulty.injected() > injected, "the tombstone write was never attempted: {r:?}");
             assert!(matches!(r, Err(InvokeError::Unavailable(_))), "{r:?}");
             assert!(exec.resolve_kind("thing:poke").is_some(), "the verb is still served");
@@ -12321,7 +13967,7 @@ mod tests {
             let instance = exec.ctx.store.get_attrs("doc/1").expect("attrs");
             let shared = BTreeMap::new();
             let r = exec.ctx.buffered_prop_write_check("doc/1", &instance, &shared, "doc/1", &bob(), "pub", false);
-            assert!(matches!(r, Err(Deny::Forbidden(_))));
+            assert!(matches!(r, Err(Deny::PropertyForbidden(_))));
         }
         crate::tests::test_support::run_cases!(
             s375_commit_backstop_drops_a_write_to_an_ownerless_object_a_new_anchor_governs,
@@ -12363,7 +14009,10 @@ mod tests {
             let r = exec.ctx.buffered_prop_write_check("doc/1", &instance, &shared, "doc/1", &alice(), "pub", false);
             assert!(matches!(r, Ok(false)), "the object's owner (alice) passes `owner`");
             let r = exec.ctx.buffered_prop_write_check("doc/1", &instance, &shared, "doc/1", &carol(), "pub", false);
-            assert!(matches!(r, Err(Deny::Forbidden(_))), "the declaring owner (carol) is not the object's owner");
+            assert!(
+                matches!(r, Err(Deny::PropertyForbidden(_))),
+                "the declaring owner (carol) is not the object's owner"
+            );
             let mut inc = BTreeMap::new();
             inc.insert("pub".to_string(), serde_json::Value::from("x".to_string()));
             assert!(
@@ -12371,7 +14020,7 @@ mod tests {
                 "data plane: the object's owner passes `owner`"
             );
             assert!(
-                matches!(exec.object_put("doc/1", &carol(), inc, None), Err(InvokeError::Forbidden(_))),
+                matches!(exec.object_put("doc/1", &carol(), inc, None), Err(InvokeError::PropertyForbidden(_))),
                 "data plane: the declaring owner is not the object's owner"
             );
         }
@@ -12661,7 +14310,7 @@ mod tests {
     fn issue_327_cases() {
         /// A bound `object.set` (non-atomic commit, `persist_object_data`) that would
         /// CREATE an object under the connector prefix is dropped. RED today: only
-        /// `write_object_props_pre` / `object_put_blob` call `connector_birth_refusal`.
+        /// `write_object_props_held` / `object_put_blob` call `connector_birth_refusal`.
         fn issue_327_bound_set_create_under_the_connector_prefix_is_dropped() {
             let store: Arc<dyn VerbStore> = Arc::new(MemStore::new());
             let mut exec = WasmtimeExecutor::new(store).expect("executor");
@@ -12769,7 +14418,8 @@ mod tests {
                     .collect(),
                 wrote: attrs.iter().map(|(k, _)| k.to_string()).collect(),
                 pending_create: true,
-                ancestry_admitted: false,
+                ancestry_checked: None,
+                deleted: false,
             };
             let commit = |bound: &str, foreign_path: &str| {
                 exec.ctx.registry.insert(bound, "edit", mk());
@@ -12986,7 +14636,7 @@ mod tests {
     fn verb_with(owner: &str, props: Vec<PropertyDef>) -> DeployedVerb {
         let first = props.first().cloned().expect("at least one property");
         let mut dv = verb_owned_by(owner, first);
-        dv.data_properties = props;
+        dv.data_properties = props.into_iter().map(Into::into).collect();
         dv
     }
 
@@ -13018,7 +14668,7 @@ mod tests {
         if !d.instance_attrs.is_empty() && !inherited.contains_key(name) {
             if let Some(Some(hv)) = exec
                 .ctx
-                .inherit_candidate(&d.object_path, &d.instance_attrs, who, name)
+                .inherit_candidate(&d.object_path, &d.instance_attrs, who, name, d.held())
                 .expect("no store fault in these fixtures")
             {
                 inherited.insert(name.to_string(), hv);
@@ -13357,13 +15007,13 @@ mod tests {
                 d.pending_create,
             );
             assert!(
-                matches!(r, Err(Deny::Forbidden(_))),
+                matches!(r, Err(Deny::PropertyForbidden(_))),
                 "editor=bob lives on h2, not on h2/c: the call-time check must refuse"
             );
             let mut inc = BTreeMap::new();
             inc.insert("doc".to_string(), serde_json::Value::from("v".to_string()));
             let r = exec.object_put("h2/c", &bob(), inc, None);
-            assert!(matches!(r, Err(InvokeError::Forbidden(_))), "control: the data plane refuses: {r:?}");
+            assert!(matches!(r, Err(InvokeError::PropertyForbidden(_))), "control: the data plane refuses: {r:?}");
         }
         /// #407 on the `set-at-if` compare path: the compare observes the
         /// holder-gated value, so a guess of `sec` succeeds or fails on its truth.
@@ -13622,7 +15272,8 @@ mod tests {
                     attrs: BTreeMap::new(),
                     wrote: ["$policy".to_string()].into_iter().collect(),
                     pending_create: false,
-                    ancestry_admitted: false,
+                    ancestry_checked: None,
+                    deleted: false,
                 },
             );
             let before = exec.ctx.store.get_attrs("m1/1").expect("attrs");
@@ -13634,7 +15285,54 @@ mod tests {
             assert_eq!(exec.ctx.store.get_attrs("m1/1").expect("attrs"), before, "the bound object is unchanged");
             assert_eq!(exec.ctx.store.get_attrs("m1/2").expect("attrs"), fstored, "the foreign object is unchanged");
         }
+        /// A write another call made first discards the atomic commit: the discard is logged, not as a
+        /// fault of the host's, the call succeeds (ADR-0046) and nothing of the write set is stored.
+        fn a_discarded_atomic_commit_is_logged_and_the_call_succeeds() {
+            use tracing_subscriber::layer::SubscriberExt;
+            let narrowed = acl_pdef("once", PropScope::Instance, Subject::Public, Subject::Public);
+            let shared = acl_pdef("big", PropScope::Shared, Subject::Public, Subject::Public);
+            // A policy another call narrowed, and a shared object another call filled.
+            for (prop, key) in [(narrowed, "m1/1"), (shared, "@shared/m1/1")] {
+                let store: Arc<dyn VerbStore> = Arc::new(MemStore::new());
+                let mut exec = WasmtimeExecutor::new(store).expect("executor");
+                exec.set_atomic_invocation(true);
+                put_protected(&exec, "m1/1", "alice", r#"{"write":["public"]}"#, &[]);
+                let name = prop.name.clone();
+                let bound_to_shared = key.starts_with('@');
+                let dv = verb_with("carol", vec![prop]);
+                let mut d = super::load_object_snapshot(&exec.ctx, "m1/1", "m1/1", &dv, &bob());
+                if bound_to_shared {
+                    d.shared_attrs.insert(name.clone(), "b".repeat(600_000).into());
+                    d.wrote_shared.insert(name.clone());
+                } else {
+                    d.instance_attrs.insert(name.clone(), "mine".into());
+                    d.wrote_instance.insert(name.clone());
+                }
+                if bound_to_shared {
+                    let mut cur = exec.ctx.store.get_attrs(key).unwrap_or_default();
+                    cur.insert("other".into(), "o".repeat(600_000).into());
+                    exec.ctx.store.put_attrs(key, &cur).expect("concurrent write");
+                } else {
+                    put_protected(&exec, key, "alice", r#"{"write":["owner"]}"#, &[]);
+                }
+
+                let stored = |k: &str| exec.ctx.store.get_attrs(k).expect("attrs");
+                let before = (stored("m1/1"), stored("@shared/m1/1"));
+
+                let logs = crate::telemetry::test_capture::CaptureLayer::new();
+                let _guard = tracing::subscriber::set_default(tracing_subscriber::registry().with(logs.clone()));
+                tracing::callsite::rebuild_interest_cache();
+                let r = super::persist_object_data_checked(&exec.ctx, &d, &bob(), true, None);
+                assert!(r.is_ok(), "{key}: {r:?}");
+                assert_eq!((stored("m1/1"), stored("@shared/m1/1")), before, "{key}: the write set was stored");
+                let lines: Vec<String> =
+                    logs.events().iter().filter_map(|e| e.fields.get("message").cloned()).collect();
+                assert!(lines.iter().any(|m| m.contains("commit DISCARDED")), "the refusal ran: {lines:?}");
+                assert!(!lines.iter().any(|m| m.contains("could not run a verb")), "{key}: {lines:?}");
+            }
+        }
         crate::tests::test_support::run_cases!(
+            a_discarded_atomic_commit_is_logged_and_the_call_succeeds,
             s450_conditional_commit_rechecks_the_size_cap_on_shared_state,
             vr784_both_commit_paths_refuse_a_reserved_tombstone,
             vr784_atomic_commit_refuses_a_reserved_tombstone_in_a_foreign_buffer,

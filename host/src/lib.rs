@@ -87,6 +87,7 @@ mod events;
 mod identity;
 // The parent-worker query/answer frame layer; wired in when the worker channel lands.
 mod executors;
+mod failure;
 #[cfg_attr(not(test), allow(dead_code))]
 mod frames;
 mod keyfile;
@@ -109,6 +110,7 @@ mod llm;
 mod management;
 mod mcp_facet;
 mod object_list;
+mod object_log;
 mod origin_guard;
 mod page_token;
 mod phase_timing;
@@ -127,6 +129,7 @@ mod openapi_doc;
 mod pg;
 mod policy;
 mod process_exec;
+mod query_params;
 mod quota;
 mod registrations;
 mod registry;
@@ -163,6 +166,7 @@ mod webhook_replay_fs;
 
 #[doc(hidden)]
 pub mod cli;
+pub mod site_checks;
 /// ADR-0100 — the `tracing` foundation. `pub` (unlike its sibling modules
 /// above) because `telemetry::init`/`TelemetryConfig` are the embedder API
 /// (D1): an embedder that prints its own boot diagnostics before calling
@@ -214,7 +218,7 @@ use wasm_exec::{
 use bootstrap::bootstrap_all;
 use http_util::{
     empty_response, etag_response, healthz, invoke_error_parts, invoke_error_to_problem, json_response, not_allowed,
-    not_found, octet_response, options_response, problem, problem_value,
+    not_found, octet_response, options_response, problem, problem_naming, problem_value,
 };
 
 // The HTTP handlers now live in the per-concern modules below; `build_router`
@@ -279,6 +283,8 @@ pub struct HostBuilder {
     reserved_prefixes: Vec<String>,
     // The binary re-executed as the compile child (ADR-0164 D1); `None` is the running binary.
     compile_child_exe: Option<std::path::PathBuf>,
+    // In registration order; `serve()` validates and freezes them (ADR-0221).
+    site_checks: Vec<site_checks::Registration>,
 }
 
 impl HostBuilder {
@@ -362,6 +368,45 @@ impl HostBuilder {
             return self;
         }
         self.routes.push(RouteSpec { method: parsed, path, handler });
+        self
+    }
+
+    /// Judge every result the hook can see at the addresses `scope` covers (ADR-0221). All covering checks must accept.
+    ///
+    /// `revision` names this version of the rule and its settings; change it whenever either changes. The host refuses to
+    /// start on an invalid registration, on a kind of result the scope can reach that no hook can see yet and
+    /// `Hook::skip` does not name, and under `RESTACT_ISOLATION=process`.
+    ///
+    /// The hook runs on the call's own thread and may block, but its time counts against the call's limit and nothing
+    /// interrupts it. Do not call this server from a hook. A stored read gives its checks 2,000 ms in all, within what the
+    /// request has left.
+    pub fn register_site_check(
+        mut self,
+        scope: site_checks::Scope,
+        revision: impl Into<String>,
+        hook: impl Into<site_checks::Hook>,
+    ) -> Self {
+        self.site_checks.push(site_checks::Registration::check(scope, revision.into(), hook.into()));
+        self
+    }
+
+    /// Prepare each call of the function at `route` (`"club/rules:plan"`) and below, and judge its answer with the
+    /// predicate the preparation returns. One preparation per route.
+    ///
+    /// The target must be an uploaded function, not an HTTP verb, that runs as its caller and answers `application/json`;
+    /// any other call there is refused before it runs. `None` refuses the call. If the hook replaces the input, tell callers
+    /// that theirs is ignored.
+    pub fn register_site_prepare<F, P>(
+        mut self,
+        route: impl Into<String>,
+        revision: impl Into<String>,
+        prepare: F,
+    ) -> Self
+    where
+        F: Fn(&mut site_checks::PrepareCall<'_>) -> P + Send + Sync + 'static,
+        P: site_checks::IntoPreparation,
+    {
+        self.site_checks.push(site_checks::Registration::prepare(route.into(), revision.into(), prepare));
         self
     }
 

@@ -1305,9 +1305,8 @@ async fn an_action_declaring_the_ui_media_type_is_refused_naming_the_parameter()
         let st = token_on_store(be.store.clone());
         let tok = token("alice");
         for ui in UI_FORMS {
-            for q in [format!("kind=action&produces={ui}"), format!("produces={ui}")] {
-                assert_refused(&st, &tok, &format!("{}:a", uniq("t279")), &q, "produces").await;
-            }
+            let q = format!("kind=action&produces={ui}");
+            assert_refused(&st, &tok, &format!("{}:a", uniq("t279")), &q, "produces").await;
             let q = format!("kind=action&http=true&http_produces=text/csv,{ui}");
             assert_refused(&st, &tok, &format!("{}:h", uniq("t279")), &q, "http_produces").await;
         }
@@ -1334,7 +1333,7 @@ async fn a_replacement_that_turns_a_view_into_an_action_is_refused() {
         assert_eq!(r.json["restact_code"], "invalid-input", "{}", r.text);
         assert!(r.json["detail"].as_str().unwrap_or("").contains("produces"), "{}", r.text);
         let rec = record(&st, &route).expect("the function is still stored");
-        assert_eq!(rec.kind, "function", "the refused replacement changed nothing");
+        assert_eq!(rec.kind.as_str(), "function", "the refused replacement changed nothing");
     }
 }
 

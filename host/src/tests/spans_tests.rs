@@ -246,12 +246,11 @@ pub(crate) fn policy_decisions(layer: &CaptureLayer, decision: &str) -> usize {
 ///
 /// Filtered by `telemetry::export_filter()` (ADR-0100 D4
 /// ruling), NOT a bare `LevelFilter::INFO` floor. An INFO floor would hide a
-/// REAL finding rather than pin it: `rmcp` (3.1.4, `service.rs:1535`) emits
-/// `tracing::debug!(%id, ?request, …)` carrying a tool call's raw
-/// arguments, which a level floor keeps out of every capture below at the
-/// default posture but would let straight through to stage C's future
-/// exporter the moment an operator raises `RESTACT_LOG` to `debug` — a level
-/// knob was never the guarantee this crate wants. `export_filter()` is the
+/// REAL finding rather than pin it: `rmcp` prints a tool call's raw arguments
+/// at `trace`, which a level floor keeps out of every capture below at the
+/// default posture but would let straight through to the exporter the moment
+/// an operator raises `RESTACT_LOG` to `trace` — a level knob was never the
+/// guarantee this crate wants. `export_filter()` is the
 /// PRODUCTION target allowlist (also what stage C's OTel layer will wrap),
 /// so this harness exercises the real mechanism instead of a test-only
 /// stand-in. Every span this facade mints is `tracing::info_span!` (INFO)
@@ -619,7 +618,7 @@ async fn http_server_and_auth_spans_are_router_wide_for_a_management_deploy_requ
     let st = js_auth_state();
     let alice = mint(r#"{"sub":"alice","exp":9999999999}"#);
 
-    deploy_js_as(&st, "verb=spans:mgmtdeploy", &alice, "function invoke(i){ return i; }").await;
+    deploy_js_as(&st, "verb=spans:mgmtdeploy&kind=action", &alice, "function invoke(i){ return i; }").await;
 
     let servers = layer.spans_named("http.server");
     assert_eq!(
@@ -911,7 +910,7 @@ async fn auth_span_records_hs256_mechanism_when_a_bearer_is_presented() {
     // `http_server_and_auth_spans_are_router_wide_for_a_management_deploy_
     // request` pin), an in-window `deploy_js_as` would add a second
     // restact.auth span here.
-    deploy_js_as(&st, "verb=spans:auth1", &alice, "function invoke(i){ return i; }").await;
+    deploy_js_as(&st, "verb=spans:auth1&kind=action", &alice, "function invoke(i){ return i; }").await;
     let (layer, _guard) = install_capture();
 
     let (s, b) = post_as(&st, "/act/spans:auth1", &alice, "hi").await;
@@ -1056,7 +1055,7 @@ async fn invoke_outcome_is_verb_error_on_a_thrown_guest_exception() {
     require_js_runner!();
     let (layer, _guard) = install_capture();
     let st = js_state();
-    deploy_js(&st, "verb=spans:boom", r#"function invoke(i){ throw new Error("boom"); }"#).await;
+    deploy_js(&st, "verb=spans:boom&kind=action", r#"function invoke(i){ throw new Error("boom"); }"#).await;
 
     let (s, b) = post(&st, "/act/spans:boom", "x").await;
     assert!(s.is_client_error() || s.is_server_error(), "{s} {b}");
@@ -1078,7 +1077,7 @@ async fn invoke_outcome_is_policy_denied_for_an_owner_only_verb_invoked_by_a_non
     let st = js_auth_state();
     let alice = mint(r#"{"sub":"alice","exp":9999999999}"#);
     let bob = mint(r#"{"sub":"bob","exp":9999999999}"#);
-    deploy_js_as(&st, "verb=spans:ownerOnly&exec=owner", &alice, "function invoke(i){ return i; }").await;
+    deploy_js_as(&st, "verb=spans:ownerOnly&kind=action&exec=owner", &alice, "function invoke(i){ return i; }").await;
 
     let (s, b) = post_as(&st, "/act/spans:ownerOnly", &bob, "x").await;
     assert_eq!(s, StatusCode::FORBIDDEN, "{b}");
@@ -1097,7 +1096,7 @@ async fn invoke_outcome_is_fuel_exhausted_on_a_busy_loop() {
     require_js_runner!();
     let (layer, _guard) = install_capture();
     let st = js_state();
-    deploy_js(&st, "verb=spans:loop", "function invoke(i){ while(true){} }").await;
+    deploy_js(&st, "verb=spans:loop&kind=action", "function invoke(i){ while(true){} }").await;
 
     let (s, b) = post(&st, "/act/spans:loop", "x").await;
     assert_eq!(s, StatusCode::TOO_MANY_REQUESTS, "{b}");
@@ -1116,10 +1115,10 @@ async fn invoke_depth_is_0_at_the_root_and_1_for_a_composed_sub_invocation() {
     require_js_runner!();
     let (layer, _guard) = install_capture();
     let st = js_state();
-    deploy_js(&st, "verb=spans:inner", r#"function invoke(i){ return "inner:" + i; }"#).await;
+    deploy_js(&st, "verb=spans:inner&kind=action", r#"function invoke(i){ return "inner:" + i; }"#).await;
     deploy_js(
         &st,
-        "verb=spans:outer&calls=spans:inner",
+        "verb=spans:outer&kind=action&calls=spans:inner",
         r#"function invoke(i){ return "outer:" + compose("spans:inner", i); }"#,
     )
     .await;
@@ -1310,12 +1309,9 @@ fn export_filter_admits_a_facade_span_and_rejects_a_third_party_target_at_any_le
     let span = crate::telemetry::facade::auth_span();
     {
         let _entered = span.enter();
-        // Stands in for `rmcp` (3.1.4, `service.rs:1535`)'s own
-        // `tracing::debug!(%id, ?request, …)` on target `rmcp::service` —
-        // exercised at BOTH DEBUG and INFO to prove the rejection is by
-        // TARGET, never by level (an operator raising `RESTACT_LOG` to
-        // `debug` must never surface a third-party crate's raw arguments to
-        // a future exporter).
+        // Stands in for `rmcp`'s own lines on target `rmcp::service`, which carry
+        // raw tool arguments at `trace`. DEBUG and INFO show the rejection is by
+        // TARGET, never by level: raising `RESTACT_LOG` must not hand them to an exporter.
         tracing::debug!(target: "rmcp::service", probe = "rmcp_probe_debug", "received request");
         tracing::info!(target: "rmcp::service", probe = "rmcp_probe_info", "received request");
     }
@@ -1637,8 +1633,7 @@ fn no_restact_dotted_literal_exists_outside_the_facade_file() {
                 }
                 continue;
             }
-            let next_is_inline_mod =
-                lines.get(lineno + 1).is_some_and(|n| n.starts_with("mod ") && n.trim_end().ends_with('{'));
+            let next_is_inline_mod = lines.get(lineno + 1).is_some_and(|n| super::test_support::opens_inline_mod(n));
             if *line == "#[cfg(test)]" && next_is_inline_mod {
                 in_test_mod = true;
                 continue;
@@ -1822,8 +1817,7 @@ fn structural_pin_detects_a_restact_literal_after_a_commented_mod_close() {
             }
             continue;
         }
-        let next_is_inline_mod =
-            lines.get(lineno + 1).is_some_and(|n| n.starts_with("mod ") && n.trim_end().ends_with('{'));
+        let next_is_inline_mod = lines.get(lineno + 1).is_some_and(|n| super::test_support::opens_inline_mod(n));
         if *line == "#[cfg(test)]" && next_is_inline_mod {
             in_test_mod = true;
             continue;
@@ -1927,7 +1921,7 @@ async fn battery_bearer_token_never_leaks_into_any_captured_field() {
     let (layer, _guard) = install_capture();
     let st = js_auth_state();
     let alice = mint(r#"{"sub":"alice","exp":9999999999}"#);
-    deploy_js_as(&st, "verb=spans:battery1", &alice, "function invoke(i){ return i; }").await;
+    deploy_js_as(&st, "verb=spans:battery1&kind=action", &alice, "function invoke(i){ return i; }").await;
     let (s, _) = post_as(&st, "/act/spans:battery1", &alice, "x").await;
     assert_eq!(s, StatusCode::OK);
 
@@ -1944,8 +1938,12 @@ async fn battery_request_body_and_verb_result_never_leak() {
     require_js_runner!();
     let (layer, _guard) = install_capture();
     let st = js_state();
-    deploy_js(&st, "verb=spans:battery2", r#"function invoke(i){ return "RESULT-SENTINEL-UNRELATED-TO-INPUT-7788"; }"#)
-        .await;
+    deploy_js(
+        &st,
+        "verb=spans:battery2&kind=action",
+        r#"function invoke(i){ return "RESULT-SENTINEL-UNRELATED-TO-INPUT-7788"; }"#,
+    )
+    .await;
     let (s, b) = post(&st, "/act/spans:battery2", "BODY-SENTINEL-REQUEST-INPUT-3344").await;
     assert_eq!(s, StatusCode::OK, "{b}");
     assert!(b.contains("RESULT-SENTINEL"), "the caller's own response still carries it: {b}");
@@ -1965,7 +1963,7 @@ async fn battery_guest_error_message_never_leaks() {
     let st = js_state();
     deploy_js(
         &st,
-        "verb=spans:battery3",
+        "verb=spans:battery3&kind=action",
         r#"function invoke(i){ throw new Error("GUEST-ERROR-MESSAGE-SENTINEL-5566"); }"#,
     )
     .await;
@@ -1998,8 +1996,12 @@ async fn battery_guest_log_line_never_leaks() {
     require_js_runner!();
     let (layer, _guard) = install_capture();
     let st = js_state();
-    deploy_js(&st, "verb=spans:battery4", r#"function invoke(i){ log("GUEST-LOG-LINE-SENTINEL-2233"); return "ok"; }"#)
-        .await;
+    deploy_js(
+        &st,
+        "verb=spans:battery4&kind=action",
+        r#"function invoke(i){ log("GUEST-LOG-LINE-SENTINEL-2233"); return "ok"; }"#,
+    )
+    .await;
     let (s, b) = post(&st, "/act/spans:battery4", "x").await;
     assert_eq!(s, StatusCode::OK, "{b}");
 

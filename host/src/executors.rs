@@ -9,7 +9,7 @@
 //! layer. See [`concepts.md`](https://github.com/restact/restact/blob/main/concepts.md) §10.
 
 use crate::auth::Principal;
-use crate::policy::Policy;
+use crate::policy::{Decision, Policy};
 use crate::quota::QuotaHit;
 use crate::registry::{NativeConflict, NativeWrite, VerbInfo};
 use crate::store::{ObjectPolicyRecord, PropertyDefRecord};
@@ -34,7 +34,8 @@ impl ReownVerbOutcome {
 }
 
 use crate::wasm_exec::{
-    DeployError, DeployInfo, DeployOptions, InvokeError, PreparedDeploy, PreparedReplace, RunnerRegisterError, VerbKind,
+    CodeTarget, DeployError, DeployInfo, DeployOptions, InheritedDefinition, InvokeError, Overridden, OverrideWrite,
+    PreparedDeploy, PreparedReplace, RunnerRegisterError, VerbKind,
 };
 
 /// The fixed client message for a `$blob` reference that is dangling or corrupt (restact#999).
@@ -51,6 +52,8 @@ pub enum ObjectRepr {
     Json(crate::store::Attrs, String),
     /// No data (object absent) or the read was denied (absent-indistinguishable).
     Absent,
+    /// The read is refused with a registry problem, such as `memory-limit` past the bound on inherited values.
+    Refused(crate::wasm_exec::InvokeError),
     /// The object store failed (own record unreadable, or the governing-policy
     /// walk could not complete, restact#205): the handler answers a 5xx, never a
     /// `404` that would misreport a fault as absence.
@@ -209,11 +212,17 @@ pub(crate) trait Executor: Send + Sync {
         entry: crate::http_verb::frame::HttpEntry,
     ) -> Result<crate::http_verb::frame::HttpOutcome, InvokeError>;
 
-    /// The refusal every request gets while this executor cannot say what the store holds, so it serves nothing
-    /// (ADR-0016): an isolation worker whose restore could not list the deployments, or a node whose failed reset
-    /// could not list what the wipe left.
+    /// The refusal every request gets while this executor cannot say what the store holds, so it serves nothing:
+    /// from a reset's clear until its wipe ends (ADR-0047), on an isolation worker whose restore could not list the
+    /// deployments, or on a node whose failed reset could not list what the wipe left (ADR-0016).
     fn restore_refusal(&self) -> Option<InvokeError> {
         None
+    }
+
+    /// Does this executor offer `object.delete` and `object.delete-at` (feature `object-delete`)? The one
+    /// switch discovery's token and the upload refusal both read.
+    fn object_delete_supported(&self) -> bool {
+        false
     }
 
     /// Verb descriptors for the discovery document.
@@ -229,6 +238,20 @@ pub(crate) trait Executor: Send + Sync {
     /// from `route` for an inherited verb; MIN-10). `None` if no verb resolves.
     fn resolve_defining_route(&self, route: &str) -> Option<String>;
 
+    /// The refusal of the query `q` for a `required` call of the verb `route` resolves to (restactd#2206), or
+    /// `None` when the call goes on to its ordinary answer: no definition, a caller the execute policy refuses, a
+    /// differing kind, or `account` over its quota. A policy that could not be decided is a refusal here, the `503`
+    /// (ADR-0108 D7). Required of every executor so a wrapper cannot skip it. Reads the policy, so call it off the
+    /// reactor.
+    fn query_refusal(
+        &self,
+        route: &str,
+        required: VerbKind,
+        principal: &Principal,
+        account: &crate::http_verb::webhook::account::CostAccount,
+        q: &crate::query_params::ParsedQuery,
+    ) -> Option<InvokeError>;
+
     /// The resolved verb's authorization policy (`policy` property).
     fn verb_policy(&self, route: &str) -> Option<Policy>;
 
@@ -243,13 +266,23 @@ pub(crate) trait Executor: Send + Sync {
     /// and the registry only. Required, so an executor cannot skip the check by omission.
     fn native_write_conflict(&self, route: &str, write: NativeWrite) -> Option<NativeConflict>;
 
-    /// The resolved verb's component bytes + content hash (`code` property).
-    fn verb_code(&self, route: &str) -> Option<(Vec<u8>, String)>;
+    /// The resolved verb's component bytes + content hash (`code` property). `Err` is a store fault a retry
+    /// can clear; this and its two siblings have no default, so no executor reports a fault as absent.
+    fn try_verb_code(&self, route: &str) -> std::io::Result<Option<(Vec<u8>, String)>>;
 
     /// The resolved verb's SOURCE representation — bytes, source hash, media
     /// type — for a source-language verb (ADR-0024); `None` for a wasm verb.
     /// Backs `GET …:verb/code` content negotiation on `Accept`.
-    fn verb_source(&self, route: &str) -> Option<(Vec<u8>, String, String)>;
+    fn try_verb_source(&self, route: &str) -> std::io::Result<Option<(Vec<u8>, String, String)>>;
+
+    #[cfg(test)]
+    fn verb_code(&self, route: &str) -> Option<(Vec<u8>, String)> {
+        self.try_verb_code(route).ok().flatten()
+    }
+    #[cfg(test)]
+    fn verb_source(&self, route: &str) -> Option<(Vec<u8>, String, String)> {
+        self.try_verb_source(route).ok().flatten()
+    }
 
     /// The resolved verb's descriptor (`meta` property).
     fn verb_info(&self, route: &str) -> Option<VerbInfo>;
@@ -260,7 +293,8 @@ pub(crate) trait Executor: Send + Sync {
     /// token is refused and hidden against none, so invocation and discovery share one predicate.
     fn advertised_features(&self) -> Option<std::sync::Arc<std::collections::BTreeSet<String>>>;
 
-    /// Replace an existing verb's code, preserving its other metadata.
+    /// Replace an existing verb's code, preserving its other metadata. `None` without a registration
+    /// at exactly `route`; an inherited path is `commit_override`'s.
     /// `deployed_by` (ADR-0089) is the identity performing this replace call.
     fn replace_code(
         &self,
@@ -284,10 +318,31 @@ pub(crate) trait Executor: Send + Sync {
         hint: Option<PreparedReplace>,
     ) -> Option<Result<DeployInfo, DeployError>>;
 
+    /// What a `PUT :verb/code` at `route` writes; `Ok(None)` when the store and the registry disagree about
+    /// the exact route (ADR-0215). This and the two below are required, so no executor skips them.
+    fn code_target(&self, route: &str) -> std::io::Result<Option<CodeTarget>>;
+
+    /// [`Self::prepare_replace`] for an override; the result goes to `commit_override` as its `hint`.
+    fn prepare_override(
+        &self,
+        from: &InheritedDefinition,
+        copy: &OverrideWrite,
+        bytes: &[u8],
+    ) -> Option<PreparedReplace>;
+
+    /// Store the saver's own definition from `from`; refused if the route holds a record.
+    fn commit_override(
+        &self,
+        from: &InheritedDefinition,
+        copy: &OverrideWrite,
+        bytes: &[u8],
+        hint: Option<PreparedReplace>,
+    ) -> Result<Overridden, DeployError>;
+
     /// Compile a replacement of `route`'s code ahead of the locks that serialize it, so the
     /// slow half runs outside them: `media_type` is `None` for a wasm component, else the
     /// source language. The result goes to `replace_code` / `replace_source` as their `hint`.
-    /// `None` when the verb does not exist.
+    /// `None` without a registration at exactly `route`.
     fn prepare_replace(&self, route: &str, bytes: &[u8], media_type: Option<&str>) -> Option<PreparedReplace>;
 
     /// [`Self::prepare_replace`] for a rollback to the named history entry; the result goes to
@@ -359,7 +414,15 @@ pub(crate) trait Executor: Send + Sync {
         props: Vec<PropertyDefRecord>,
         writer: Option<String>,
         via: Option<crate::store::DelegatedWrite>,
-    ) -> Option<Result<(), DeployError>>;
+    ) -> Option<Result<PropsWrite, DeployError>>;
+
+    /// Visits other verbs' declarations that overlap those of `rec`, for its `:verb/history`, one at a
+    /// time and in no order. `visit` runs with no registry or store lock held.
+    fn visit_property_overlaps(
+        &self,
+        rec: &crate::store::DeploymentRecord,
+        visit: &mut dyn FnMut(DeclarationOverlap),
+    ) -> std::io::Result<()>;
 
     /// ADR-0111 D3: move ONE verb's ownership `from` -> `to` as a single deployment-record
     /// write, clearing `runs_as_owner` and the invoker grant and pausing a lifecycle hook. The
@@ -370,7 +433,11 @@ pub(crate) trait Executor: Send + Sync {
     /// The full deployment record at EXACT `route` — current triple, owner,
     /// attribution, and the bounded history ring (ADR-0089 D3). Never blob
     /// bytes.
-    fn verb_history(&self, route: &str) -> Option<crate::store::DeploymentRecord>;
+    fn try_verb_history(&self, route: &str) -> std::io::Result<Option<crate::store::DeploymentRecord>>;
+    #[cfg(test)]
+    fn verb_history(&self, route: &str) -> Option<crate::store::DeploymentRecord> {
+        self.try_verb_history(route).ok().flatten()
+    }
 
     /// Roll `route` back to a prior deployment named by its full hash triple,
     /// which must currently appear in its history ring (ADR-0089 D4). See
@@ -433,9 +500,25 @@ pub(crate) trait Executor: Send + Sync {
     /// valid store root.
     fn checkpoint(&self, dest: &std::path::Path) -> std::io::Result<()>;
 
-    /// Read a bare object's instance data (the noun), filtered to what
-    /// `principal` may read. `None` → the object has no stored data (ADR-0023).
+    /// [`Self::object_get_checked`] with a store fault read as absent, so only tests use it.
+    #[cfg(test)]
     fn object_get(&self, object_path: &str, principal: &Principal) -> Option<crate::store::Attrs>;
+
+    /// Read a bare object's instance data (the noun), filtered to what `principal` may read
+    /// (ADR-0023). `Ok(None)` is absent or unreadable; a store fault is an `Err`, never "absent".
+    fn object_get_checked(
+        &self,
+        object_path: &str,
+        principal: &Principal,
+    ) -> std::result::Result<Option<crate::store::Attrs>, InvokeError>;
+
+    /// [`Self::object_get_checked`] that also names the members with a value `principal` may not read, so a host-side
+    /// reader never takes a withheld member as an absent one.
+    fn object_get_withheld(
+        &self,
+        object_path: &str,
+        principal: &Principal,
+    ) -> std::result::Result<Option<(crate::store::Attrs, Vec<crate::wasm_exec::Withheld>)>, InvokeError>;
 
     /// Merge a JSON object's fields into a bare object's instance data, honoring
     /// per-property write ACL and `final` (ADR-0023). Returns whether the object was
@@ -486,6 +569,32 @@ pub(crate) trait Executor: Send + Sync {
         token: Option<&str>,
         principal: &Principal,
     ) -> Result<(Vec<crate::store::QueryObject>, Option<String>), crate::PageTokenError>;
+
+    /// [`Self::query_objects`] for a listing in path order: each row's member count and only the values `mask`
+    /// names. `filter` is an equality on a readable member. Past `deadline` the scan stops with
+    /// `DeadlinePassed`; this default has no scan of its own to stop.
+    #[allow(clippy::too_many_arguments)]
+    fn list_page(
+        &self,
+        prefix: &str,
+        filter: Option<(&str, &str)>,
+        mask: &std::collections::BTreeSet<String>,
+        limit: usize,
+        token: Option<&str>,
+        principal: &Principal,
+        _deadline: Option<std::time::Instant>,
+    ) -> Result<(Vec<crate::store::ListedObject>, Option<String>), crate::PageTokenError> {
+        let (rows, next) = self.query_objects(prefix, None, false, filter, limit, token, principal)?;
+        let listed = rows
+            .into_iter()
+            .map(|o| {
+                let members = o.readable.len();
+                let values = o.readable.into_iter().filter(|(name, _)| mask.contains(name)).collect();
+                crate::store::ListedObject { path: o.path, members, values }
+            })
+            .collect();
+        Ok((listed, next))
+    }
 
     /// Store binary `bytes` (with `content_type`) as object `path`'s representation —
     /// the bytes go to the content-addressed blob store, the attrs hold a `$blob`
@@ -546,7 +655,20 @@ pub(crate) trait Executor: Send + Sync {
     /// before the latest change to the authority governing reads of the object, and are never replayed. `Err`
     /// is a store fault or a governance walk that failed closed, which the caller answers `503`. A pure
     /// stored-state read, so `ProcessExecutor` answers it in-process like `object_directly_readable`.
+    /// Tests only: a request reads it through [`Self::judged_topic_read`].
+    #[cfg(test)]
     fn replay_floor(&self, topic: &str) -> std::result::Result<u64, InvokeError>;
+
+    /// Runs `first`, the read check of `reader` and then the replay floor (ADR-0158 D7) as one judged pass.
+    /// `Err` is a pass a reset's clear or wipe overlapped, and nothing it read or `first` took may be used. `reader` is `None`
+    /// for a host topic; a frame with no seq is not `dated`.
+    fn judged_topic_read(
+        &self,
+        topic: &str,
+        reader: Option<&Principal>,
+        dated: bool,
+        first: &mut dyn FnMut(),
+    ) -> std::result::Result<TopicRead, InvokeError>;
 
     /// restact#205: did a denial of `object_path` come from the object store failing
     /// (its own record unreadable, or the governing-policy walk could not complete)
@@ -558,11 +680,11 @@ pub(crate) trait Executor: Send + Sync {
     }
 
     /// ADR-0108 D7: the `readers:<path>` resolver — may exactly `principal` read
-    /// `object_path` right now? Live, fail closed on any store error (with a
+    /// `object_path` right now? Live, `Unknown` on a store error (with a
     /// `warn`), and confined by the principal's path-scoped sub-token if it has
     /// one. Not the same as [`object_directly_readable`](Self::object_directly_readable):
     /// that one is a disclosure filter whose anchor walk skips store errors.
-    fn readers_can_read(&self, object_path: &str, principal: &Principal) -> bool;
+    fn readers_can_read(&self, object_path: &str, principal: &Principal) -> Decision;
 
     /// Read a bare object's representation for ONE data-plane GET — binary OR JSON OR
     /// absent — so the handler reads the attribute map a single time and branches,
@@ -638,7 +760,7 @@ pub(crate) trait Executor: Send + Sync {
     ) -> std::result::Result<Option<ObjectAccess>, InvokeError>;
 
     /// ADR-0094 D1 rule 1 / A3: the object's OWN stored `$policy`, verbatim, or
-    /// `None` when it has none of its own. **Never** an inherited or default
+    /// `None` when it has none of its own; `Err` is a store fault. **Never** an inherited or default
     /// policy — the ancestor walk of ADR-0062 is deliberately not run, because
     /// the question this answers is "did someone write a governing policy ON
     /// this object", which is exactly what an inherited one does not answer.
@@ -651,7 +773,7 @@ pub(crate) trait Executor: Send + Sync {
     /// already-committed state, not verb execution, so a process-isolation
     /// executor answers it in-process (the `object_directly_readable`
     /// precedent).
-    fn object_own_policy_raw(&self, object_path: &str) -> Option<String>;
+    fn object_own_policy_raw(&self, object_path: &str) -> std::result::Result<Option<String>, InvokeError>;
 
     /// Delete a bare object's stored data (`DELETE /act/<obj>`; ADR-0028/0030). When
     /// `cascade` (a coupled object-binding mode), also remove the verbs bound
@@ -723,16 +845,71 @@ pub(crate) trait Executor: Send + Sync {
     ) -> Result<(), InvokeError>;
 }
 
+/// What one [`Executor::judged_topic_read`] pass found. The floor is `Ok(0)` where it was not read.
+pub(crate) struct TopicRead {
+    pub(crate) readable: std::result::Result<bool, InvokeError>,
+    pub(crate) floor: std::result::Result<u64, InvokeError>,
+}
+
 /// ADR-0108 D7: the `readers:<path>` resolver over any [`Executor`]. Delegates
 /// to [`Executor::readers_can_read`], which reads the live store on
-/// every call (no cache) and answers `false` for an absent object or a store
-/// error, for exactly the principal passed.
+/// every call (no cache) and refuses for an absent object, `Unknown` for a
+/// store error, for exactly the principal passed.
 pub(crate) struct ExecutorReaders<'a>(pub &'a dyn Executor);
 
 impl crate::policy::ReadersResolver for ExecutorReaders<'_> {
-    fn principal_can_read(&self, path: &str, principal: &Principal) -> bool {
+    fn principal_can_read(&self, path: &str, principal: &Principal) -> Decision {
         self.0.readers_can_read(path, principal)
     }
+}
+
+/// How another verb's declaration of a property overlaps this verb's. Ordered as the wire names sort.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum OverlapKind {
+    /// On a longer pattern under this verb's.
+    Deeper,
+    /// At the same depth, where this declaration is `shared` and the other one `instance`.
+    InstanceOverShared,
+    /// At the same depth otherwise.
+    SameLevel,
+}
+
+impl OverlapKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            OverlapKind::Deeper => "deeper",
+            OverlapKind::InstanceOverShared => "instance-over-shared",
+            OverlapKind::SameLevel => "same-level",
+        }
+    }
+}
+
+/// Another verb's declaration of a name, on a pattern that overlaps this verb's (ADR-0220).
+#[derive(Clone, Debug)]
+pub struct DeclarationOverlap {
+    pub name: String,
+    pub kind: OverlapKind,
+    /// The other verb's route, and the policy that decides who is told it. Shared by its entries.
+    pub route: std::sync::Arc<str>,
+    pub policy: std::sync::Arc<Policy>,
+}
+
+/// A name a `props` write may not declare, and the declarations that already cover it.
+#[derive(Clone, Debug)]
+pub struct RefusedName {
+    pub name: String,
+    /// The refused declaration is `shared`.
+    pub shared: bool,
+    pub covered_by: Vec<DeclarationOverlap>,
+}
+
+/// What became of a `props` write.
+#[derive(Debug)]
+pub enum PropsWrite {
+    /// Stored, with what the stored declarations overlap at the same depth.
+    Saved(Vec<DeclarationOverlap>),
+    /// Nothing was stored.
+    Refused(Vec<RefusedName>),
 }
 
 /// Which accessor a read-boundary advisory is about.

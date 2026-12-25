@@ -63,7 +63,7 @@
 //! | `wasm_exec.rs:440` hook max depth | `object_path` | caller (the written object) | `PUT /act/things/x%0Afatal%20c7sforged` |
 //! | `wasm_exec.rs:452` hook over quota | `object_path`, `owner` | caller; `owner` = the registrant's principal label (a trusted-identity-header value, spaces included) | same, owner `owner c7s` |
 //! | `wasm_exec.rs:489` hook not fired | `route` (= `object_path:hook`) | caller | same |
-//! | `lifecycle.rs:299`/`:307`/`:314` (F-1) | `rec.route` | deployer (`POST /act/modules?verb=c7s%0Afatal%20c7sforged:go` answers 201) | restart over a faulted record |
+//! | `lifecycle.rs:299`/`:307`/`:314` (F-1) | `rec.route` | deployer (`POST /act/modules?verb=c7s%0Afatal%20c7sforged:go&kind=action` answers 201) | restart over a faulted record |
 //!
 //! NEEDS FIX, not driven (source-scan pin
 //! `sec_p1_undriven_sites_route_their_value_through_escape_field`):
@@ -122,12 +122,13 @@
 //! adr0100_b6_sec_log_hygiene -- --test-threads=4` (add `--features openbao`
 //! for the P-4 pins).
 
+use crate::kill_on_drop::{KillOnDrop, SpawnOwned};
 use crate::private_tempdir;
 
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
+use std::process::{Command, Stdio};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -231,7 +232,7 @@ fn wait_for(buf: &Arc<Mutex<Vec<u8>>>, ready: &dyn Fn(&str) -> bool) -> String {
 }
 
 struct HostProc {
-    child: Child,
+    child: KillOnDrop,
     base: String,
     err: Arc<Mutex<Vec<u8>>>,
     out: Arc<Mutex<Vec<u8>>>,
@@ -267,7 +268,7 @@ impl HostProc {
             cmd.env(k, v);
         }
         let warm = shared_compile_cache::first_compile_lock(&cmd, &shared_compile_cache::env_runners(&cmd));
-        let mut child = cmd.spawn().expect("spawn restactd");
+        let mut child = cmd.spawn_owned().expect("spawn restactd");
         let err = spawn_reader(child.stderr.take().expect("piped stderr"));
         let out = spawn_reader(child.stdout.take().expect("piped stdout"));
         let port = wait_for_bound_port(&mut child, &out, &err, Duration::from_secs(45));
@@ -429,7 +430,7 @@ fn run_to_exit(extra_env: &[(&str, &str)]) -> (Option<i32>, String, String) {
         cmd.env(k, v);
     }
     let _first_compile = shared_compile_cache::first_compile_lock(&cmd, &shared_compile_cache::env_runners(&cmd));
-    let mut child = cmd.spawn().expect("spawn restactd");
+    let mut child = cmd.spawn_owned().expect("spawn restactd");
     let mut err_pipe = child.stderr.take().expect("piped stderr");
     let mut out_pipe = child.stdout.take().expect("piped stdout");
     let err_t = std::thread::spawn(move || {
@@ -810,25 +811,25 @@ fn sec_b2_governed_tree_admission_denied_anchor_branch_is_refused_at_the_call_an
     assert_refused_at_the_call_and_unlogged(&host, status, &body, "ctl:go", Some((ID_HEADER, "bob")));
 }
 
-/// Replace `objects.json` with a non-empty DIRECTORY: `put_attrs` reads the
+/// Replace `objects.log` with a non-empty DIRECTORY: `put_attrs` reads the
 /// index before it writes anything, and that read fails (EISDIR) -- as root
 /// too (a `chmod` fixture would not) -- so the write is refused and nothing
 /// lands.
 fn block_the_object_index(data_dir: &Path) {
-    let oj = data_dir.join("store").join("objects.json");
+    let oj = data_dir.join("store").join("objects.log");
     if oj.exists() {
-        std::fs::remove_file(&oj).expect("remove objects.json");
+        std::fs::remove_file(&oj).expect("remove objects.log");
     }
-    std::fs::create_dir_all(oj.join("blocker")).expect("objects.json as a non-empty dir");
+    std::fs::create_dir_all(oj.join("blocker")).expect("objects.log as a non-empty dir");
 }
 
-/// The index fault a blocked `objects.json` raises, os-error masked: the store
+/// The index fault a blocked `objects.log` raises, os-error masked: the store
 /// refuses to read a damaged index and names the file (an operator-visible host
 /// path, the same one the boot refusal names), never the caller's path.
 fn blocked_index_fault(data_dir: &Path) -> String {
     format!(
         "{} cannot be read (Is a directory (os error #)); the file was left untouched",
-        data_dir.join("store").join("objects.json").display()
+        data_dir.join("store").join("objects.log").display()
     )
 }
 
@@ -2203,16 +2204,16 @@ const STORED_STRING_SENTINEL: &str = "SENTINEL-STORED";
 const STORED_NUMBER: &[u8] = br#"8675309424242"#;
 const STORED_NUMBER_SENTINEL: &str = "8675309424242";
 
-/// A store dir whose `objects.json` lists `path`, with `path`'s state file
+/// A store dir whose `objects.log` lists `path`, with `path`'s state file
 /// holding `content` (the `adr0100_b6_c7b_final_sites.rs` seeded-store
 /// shape).
 fn seeded_store(path: &str, content: &[u8]) -> tempfile::TempDir {
     let dir = private_tempdir::private_tempdir();
     std::fs::create_dir_all(dir.path().join("store").join("blobs")).expect("mkdir blobs");
-    std::fs::write(dir.path().join("store").join("format.json"), br#"{"format":"restact-fsstore/2"}"#)
+    std::fs::write(dir.path().join("store").join("format.json"), br#"{"format":"restact-fsstore/3"}"#)
         .expect("format.json");
-    std::fs::write(dir.path().join("store").join("objects.json"), serde_json::to_vec(&[path]).expect("json"))
-        .expect("objects.json");
+    std::fs::write(dir.path().join("store").join("objects.log"), crate::seed_log::object_log(&[path]))
+        .expect("objects.log");
     write_state_file(dir.path(), path, content);
     // A store with data needs its identity key to boot (ADR-0173 D3); a store from before the key has none.
     {

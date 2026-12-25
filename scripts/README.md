@@ -20,9 +20,10 @@ their target URL to the same port). The shared helper is [`lib/test-host.sh`](li
   `test_host_kill_locked` stops one through `$RESTACT_DATA_DIR/locks/data-dir.lock`, only when
   `/proc/locks` shows the recorded pid holding that file's flock; that is what `make kill` falls back
   to; it prints a `note:` for every path that returns without signalling. The port is read with `ss`, else
-  `/proc/net/tcp{,6}` (lsof cannot see a non-dumpable listener, and the CI runner image has no `ss`), and the
+  `/proc/net/tcp{,6}` (lsof cannot see a non-dumpable listener, and a machine may have no `ss`), and the
   lock's `/proc/locks` key comes from `findmnt`, else a flock probe beside the lock file.
   `test_host_lock_held PID LOCK [ROWS]` takes a rows file for synthetic `/proc/locks` input in a suite.
+  Read `/proc/locks` through `test_host_lock_rows`: one read can miss a held lock while others are released.
   `scripts/ci/lanes.sh` runs each entry in its own process group and, when the entry ends, kills
   any `restactd` left in that group.
 - `test_host_preflight` exits **2** at once, naming the holder, when the port is held by something
@@ -33,7 +34,7 @@ their target URL to the same port). The shared helper is [`lib/test-host.sh`](li
 - Secondary ports: `postgres-test.sh` node B = `RESTACT_TEST_PORT+1` (override `RESTACT_TEST_PORT_B`);
   `cli/scripts/mcp/m4-transport.sh` host 2 = `RESTACT_TEST_PORT+1` (override `RESTACT_TEST_PORT_2`);
   `spike-smoke.sh`'s delegation host = `RESTACT_TEST_PORT+1` (override `RESTACT_SPIKE_DELEG_PORT`);
-  `egress-test.sh` (OS-chosen),
+  `egress-test.sh` (OS-chosen), `llm-test.sh`'s provider stub (OS-chosen),
   `checkpoint-test.sh` (`RESTACT_TEST_PORT`, default 8085) and the `m9-admin-reg`/`m10-auth-delegation` suites keep their dedicated ports.
 - Per-run files (host log, capture files, the origin stub) live in one private directory from
   [`lib/run-dir.sh`](lib/run-dir.sh): `run_dir_init <suite>` makes `$RUN_DIR`, and the suite's EXIT trap

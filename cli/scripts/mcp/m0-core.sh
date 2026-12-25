@@ -164,6 +164,85 @@ m0_run_anonymous_round() {
   section_done m0_run_anonymous_round
 }
 
+# restact_failure (ADR-0214): the verb's owner reads the runtime message and position, another principal
+# who may call the verb does not. Synchronous calls, then operation reads.
+M0_MARK="m0-runtime-marker"
+
+# start_failing_op BEARER -> OP, the name of a finished respond-async run of demo:bang.
+start_failing_op() {
+  local done_
+  OP=$(curl -s -X POST -H 'Prefer: respond-async' -H "authorization: Bearer $1" "$BASE/act/demo:bang" | jq -r '.name // ""')
+  [ -n "$OP" ] || return 1
+  for _ in $(seq 1 200); do
+    req GET "$BASE/$OP" "" "$1"
+    done_=$(printf '%s' "$BODY" | jq -r '.done // false' 2>/dev/null)
+    [ "$done_" = true ] && return 0
+    sleep 0.05
+  done
+  return 1
+}
+
+m0_failure_member_cells() {
+  local throws="function invoke() { throw new Error(\"$M0_MARK\"); }" other rcs
+  other=$(mint_sub mallory)
+  deploy_js "demo:fail" function "" "$WIZ_JWT" "$throws"
+  rcs=$RC
+  deploy_js "demo:bang" action "" "$WIZ_JWT" "$throws"
+  rcs="$rcs $RC"
+  # Another principal must be able to run them, or it would be refused before the verb failed.
+  local v
+  for v in demo:fail demo:bang; do
+    req PUT "$BASE/act/$v/policy" '{"read":"public","execute":"public"}' "$WIZ_JWT"
+    is_2xx || rcs="$rcs $v:$RC"
+  done
+  if [ "$rcs" = "201 201" ]; then ok "seed demo:fail and demo:bang as wiz, execute public"; else bad "seed throwing verbs ($rcs): $BODY"; fi
+
+  mcp_start RESTACT_MCP_HOST_URL="$BASE" RESTACT_MCP_BEARER="$WIZ_JWT"
+  mcp_req tools/call '{"name":"call_function","arguments":{"route":"demo:fail"}}'
+  if printf '%s' "$BODY" | jq -e --arg m "$M0_MARK" '
+        .result.isError == true
+        and (.result.structuredContent.restact_failure | .message == "Error: \($m)" and .source.name == "demo:fail")
+        and (.result.content[0].text | test("demo:fail:1:[0-9]+: Error: " + $m))' >/dev/null 2>&1; then
+    ok "failed call as the owner: restact_failure forwarded, position and message in the text line"
+  else
+    bad "failed call as the owner ($BODY)"
+  fi
+  if start_failing_op "$WIZ_JWT"; then
+    mcp_req tools/call "$(jq -nc --arg n "$OP" '{name:"get_operation",arguments:{name:$n}}')"
+  else
+    BODY="no finished operation: $BODY"
+  fi
+  if printf '%s' "$BODY" | jq -e --arg m "$M0_MARK" '
+        .result.structuredContent.error.restact_failure.message == "Error: \($m)"
+        and (.result.content[0].text | contains($m))' >/dev/null 2>&1; then
+    ok "get_operation as the owner carries restact_failure"
+  else
+    bad "get_operation as the owner ($BODY)"
+  fi
+  mcp_stop
+
+  mcp_start RESTACT_MCP_HOST_URL="$BASE" RESTACT_MCP_BEARER="$other" RESTACT_MCP_FOREIGN_ACTIONS=allow
+  mcp_req tools/call '{"name":"call_function","arguments":{"route":"demo:fail"}}'
+  if printf '%s' "$BODY" | jq -e '.result.isError == true and .result.structuredContent.restact_code == "script-error"' >/dev/null 2>&1 \
+      && ! printf '%s' "$BODY" | grep -qE "$M0_MARK|restact_failure"; then
+    ok "failed call as another principal: no restact_failure, no runtime text"
+  else
+    bad "failed call as another principal ($BODY)"
+  fi
+  if start_failing_op "$other"; then
+    mcp_req tools/call "$(jq -nc --arg n "$OP" '{name:"get_operation",arguments:{name:$n}}')"
+  else
+    BODY="no finished operation: $BODY"
+  fi
+  if printf '%s' "$BODY" | jq -e '.result.structuredContent.error.restact_code == "script-error"' >/dev/null 2>&1 \
+      && ! printf '%s' "$BODY" | grep -qE "$M0_MARK|restact_failure"; then
+    ok "get_operation as another principal: no restact_failure, no runtime text"
+  else
+    bad "get_operation as another principal ($BODY)"
+  fi
+  mcp_stop
+}
+
 m0_run_auth_round() {
   js_runner_or_fail || return 0
   say "M0 — authenticated host: owner execute succeeds, anonymous denied (401), bridge stays up"
@@ -239,8 +318,10 @@ m0_run_auth_round() {
   else
     bad "tools/list after denial ($BODY)"
   fi
-
   mcp_stop
+
+  m0_failure_member_cells
+
   stop_host
   section_done m0_run_auth_round
 }
@@ -1289,7 +1370,7 @@ m5_run_suite() {
 
   # 12. deploy_verb with an invalid verb NAME -> tool error carrying the host's OWN 400.
   # Empirical finding (curled directly against the reference host before this assert was
-  # pinned): POST /act/modules?verb=demo:Bad-Name rejects a non-camelCase verb name at DEPLOY
+  # pinned): POST /act/modules?verb=demo:Bad-Name&kind=action rejects a non-camelCase verb name at DEPLOY
   # time with 400, restact_code "invalid-input" (detail: "verb name 'Bad-Name' is not a valid
   # identifier (camelCase: [a-z][a-zA-Z0-9]*)") — a distinct problem/status from the
   # broken-source 422 above, so this is its own assert rather than folded into #11.
@@ -1791,11 +1872,11 @@ run_invoke_loop_round() {
       | ($s.type == "object")
       and ($s.additionalProperties == false)
       and ($s.required == ["route"])
-      and ($s.properties | keys == ["input","route"])
+      and ($s.properties | keys == ["input","query","route"])
       and ($t.annotations.readOnlyHint == true)
       and ([.result.tools[].name] | index("invoke_verb")) == null
     ' >/dev/null 2>&1; then
-    ok "tools/list: call_function is read-only with schema {route, input}, and invoke_verb is gone"
+    ok "tools/list: call_function is read-only with schema {route, input, query}, and invoke_verb is gone"
   else
     bad "tools/list call_function check failed: $BODY"
   fi
@@ -1804,11 +1885,11 @@ run_invoke_loop_round() {
       | $t.inputSchema as $s
       | ($s.additionalProperties == false)
       and ($s.required == ["route"])
-      and ($s.properties | keys == ["idempotency_key","input","route"])
+      and ($s.properties | keys == ["idempotency_key","input","query","route"])
       and ($t.annotations.readOnlyHint != true)
       and (($t.annotations // {}) | has("destructiveHint") | not)
     ' >/dev/null 2>&1; then
-    ok "tools/list: call_action has schema {route, input, idempotency_key} and no read-only or destructive hint"
+    ok "tools/list: call_action has schema {route, input, query, idempotency_key} and no read-only or destructive hint"
   else
     bad "tools/list call_action check failed: $BODY"
   fi
@@ -1872,6 +1953,27 @@ run_invoke_loop_round() {
       bad "$tool demo:missing should be -32602 naming the route ($MCP_ERR / $BODY)"
     fi
   done
+
+  # -- an argument the tool does not list is refused by name, and nothing is written ---------------
+  mcp_req tools/call '{"name":"put_object","arguments":{"path":"unlisted/probe","value":{"n":1},"ttl":"canary-4b7e"}}'
+  local after
+  after="$(curl -s -o /dev/null -w '%{http_code}' "$BASE/act/unlisted/probe")"
+  if refused_as params "unexpected argument 'ttl'; nothing was sent" && [ "$after" = 404 ] \
+      && ! printf '%s' "$BODY" | grep -q canary-4b7e; then
+    ok "put_object with an unlisted argument: -32602 naming it, not its value, and the object was not written"
+  else
+    bad "put_object with an unlisted argument should be refused unsent (GET $after / $BODY)"
+  fi
+
+  # -- a tool with no property ignores the filler argument ----------------------------------------
+  mcp_req tools/call '{"name":"host_features","arguments":{"random_string":"canary-4b7e"}}'
+  if [ -z "$MCP_ERR" ] && printf '%s' "$BODY" | jq -e '
+      .result.isError != true and (.result.structuredContent.features | type == "array")
+    ' >/dev/null 2>&1 && ! printf '%s' "$BODY" | grep -q canary-4b7e; then
+    ok "host_features ignores random_string and does not echo it"
+  else
+    bad "host_features with random_string should answer as without it ($MCP_ERR / $BODY)"
+  fi
 
   # -- the wrong kind is a tool error naming the other tool ---------------------------------------
   mcp_req tools/call '{"name":"call_action","arguments":{"route":"demo:tally"}}'
@@ -1946,5 +2048,5 @@ run_gated_bridge_round
 
 force_stop_host
 MCP_SECTIONS="m0_run_anonymous_round m0_run_auth_round m1_run_anonymous_round m1_run_auth_round run_gated_round run_forge_loop_round run_forge_loop_demo m5_run_suite m6_run_suite run_invoke_loop_round run_gated_bridge_round"
-MCP_EXPECT_ROWS=124
+MCP_EXPECT_ROWS=131
 summary

@@ -12,8 +12,9 @@
 
 use std::time::Duration;
 
+use crate::cmdargs::check_sent_url;
 use crate::discovery::{DiscoveryDoc, VerbKind};
-use crate::problem::{Problem, SYNTHESIZED_DETAIL_LIMIT};
+use crate::problem::{loggable_location, sent_location, Problem, SYNTHESIZED_DETAIL_LIMIT};
 use serde_json::{json, Value};
 
 /// Connect-phase deadline for every outbound HTTP client this client builds — bounds a
@@ -181,9 +182,14 @@ impl std::fmt::Display for RequestTimedOut {
 
 impl std::error::Error for RequestTimedOut {}
 
-/// The most body bytes read from any non-success answer: enough for any real problem
-/// document, small enough that a proxy's error page cannot balloon an error.
+/// The most body bytes of a non-success answer: enough for any real problem document without
+/// `restact_failure`, small enough that a proxy's error page or a verb's own error body cannot
+/// balloon an error.
 pub const PROBLEM_BODY_CAP: usize = 64 * 1024;
+
+/// The read bound of every JSON call on the shared path: a verb call or an object read may answer a
+/// host problem with `restact_failure`, and a default host's largest is 84,907 bytes.
+pub const FAILURE_BODY_CAP: usize = 128 * 1024;
 
 /// The most bytes a discovery document may have: 8 MiB, over 1500x the 5,379 bytes a host with
 /// the demo verbs, the site and both runners served when measured.
@@ -253,6 +259,9 @@ pub struct DiscoveryHttpFailure {
     pub status: reqwest::StatusCode,
     pub content_type: Option<String>,
     pub body: Vec<u8>,
+    /// A redirect's `Location`, resolved and without userinfo, query or fragment; `None` when the
+    /// answer had none or it is not an http(s) URL.
+    pub location: Option<String>,
 }
 
 impl DiscoveryHttpFailure {
@@ -321,11 +330,13 @@ pub enum Invocation {
         /// A caller can pass it back as `if_match` (ADR-0108 D8).
         etag: Option<String>,
         /// The `Restact-Warning` members this client knows.
-        warnings: Vec<crate::warning::AccessorReadBoundary>,
+        warnings: Vec<crate::warning::Warning>,
         /// The response body exactly as received; `body` is `null` for a non-JSON, non-UTF-8 body.
         bytes: Vec<u8>,
         /// The response's `Content-Type` header, verbatim, when the host sent one.
         content_type: Option<String>,
+        /// True when a `Content-Type` came but its bytes are not a readable string, so `content_type` is `None`.
+        content_type_unreadable: bool,
         /// The response's `Location` header, verbatim, when the host sent one (a `201`'s).
         location: Option<String>,
         /// The response's `Restact-Write-Scope` header, verbatim: the host's echo of the scope it
@@ -450,21 +461,25 @@ impl HostClient {
             Some(token) => self.client.get(&url).bearer_auth(token),
             None => self.redirecting.get(&url),
         };
-        let mut response = request.send().await.map_err(|err| self.classify(err))?;
+        // A redirect the policy refused is reported with the hop before it, a URL the server chose.
+        let mut response = request.send().await.map_err(|err| {
+            let chosen = err.url().is_some_and(|at| reqwest::Url::parse(&url).ok().as_ref() != Some(at));
+            self.classify(if chosen { err.without_url() } else { err })
+        })?;
         let status = response.status();
         let content_type =
             response.headers().get(reqwest::header::CONTENT_TYPE).and_then(|v| v.to_str().ok()).map(str::to_string);
-        let location =
-            response.headers().get(reqwest::header::LOCATION).and_then(|v| v.to_str().ok()).map(str::to_string);
         if status.is_redirection() {
-            let body = self.redirect_note(location.as_deref()).into_bytes();
-            return Err(DiscoveryHttpFailure { status, content_type: None, body }.into());
+            let sent = sent_location(response.headers());
+            let location = sent.as_deref().and_then(|l| loggable_location(response.url(), l));
+            let body = self.redirect_note(sent.is_some(), location.as_deref()).into_bytes();
+            return Err(DiscoveryHttpFailure { status, content_type: None, body, location }.into());
         }
         if !status.is_success() {
             // The raw body, size-capped: a problem document must parse whole (a long
             // `detail` must not cost it its `restact_code`); only the message text is cut.
             let body = read_capped(&mut response, PROBLEM_BODY_CAP).await.map_err(|err| self.classify(err))?;
-            return Err(DiscoveryHttpFailure { status, content_type, body }.into());
+            return Err(DiscoveryHttpFailure { status, content_type, body, location: None }.into());
         }
         let bytes = read_capped(&mut response, DISCOVERY_BODY_CAP + 1).await.map_err(|err| self.classify(err))?;
         if bytes.len() > DISCOVERY_BODY_CAP {
@@ -474,11 +489,16 @@ impl HostClient {
         Ok(doc)
     }
 
-    /// The text for a redirect that was not followed. An `https` target from an `http` base keeps
-    /// the "configure the https URL" advice, since an `http` client trusts no certificates.
-    fn redirect_note(&self, location: Option<&str>) -> String {
+    /// The text for a redirect that was not followed; `location` is the cleaned one, `sent` whether
+    /// the answer had any. An `https` target from an `http` base keeps the "configure the https URL"
+    /// advice, since an `http` client trusts no certificates.
+    fn redirect_note(&self, sent: bool, location: Option<&str>) -> String {
         let Some(location) = location else {
-            return "the host sent a redirect without a Location; it was not followed".into();
+            return match sent {
+                true => "the host redirected to a Location that is not an http(s) URL; it was not followed",
+                false => "the host sent a redirect without a Location; it was not followed",
+            }
+            .into();
         };
         let to_https = reqwest::Url::parse(&self.base_url)
             .ok()
@@ -490,10 +510,7 @@ impl HostClient {
                  certificates)",
                 to.origin().ascii_serialization()
             ),
-            None => {
-                let l: String = location.chars().take(SYNTHESIZED_DETAIL_LIMIT).collect();
-                format!("the host redirected to Location: {l}; the redirect was not followed")
-            }
+            None => format!("the host redirected to Location: {location}; the redirect was not followed"),
         }
     }
 
@@ -507,6 +524,7 @@ impl HostClient {
         route: &str,
         kind: VerbKind,
         input: Option<&Value>,
+        query: &[(String, String)],
         ctx: &CallCtx<'_>,
     ) -> anyhow::Result<Invocation> {
         let url = self.verb_url(route, None)?;
@@ -514,6 +532,10 @@ impl HostClient {
             VerbKind::Function => self.client.get(&url),
             VerbKind::Action => self.client.post(&url),
         };
+        if !query.is_empty() {
+            // Each pair is its own parameter, so a repeated name stays repeated.
+            request = request.query(query);
+        }
         if let Some(body) = input {
             request = request.json(body);
         }
@@ -613,10 +635,14 @@ impl HostClient {
     /// verbs/shared state, entirely a host-side decision). See
     /// `put_object`'s doc comment for how this differs from
     /// `delete_code`, which removes a VERB's code, not an object's data.
-    async fn delete_object(&self, path: &str, ctx: &CallCtx<'_>) -> anyhow::Result<Invocation> {
+    async fn delete_object(&self, path: &str, refuse_cascade: bool, ctx: &CallCtx<'_>) -> anyhow::Result<Invocation> {
         crate::route::check_data_url(path)?;
         let url = format!("{}/act/{path}", self.base_url);
-        self.execute(self.client.delete(&url), ctx).await
+        let mut request = self.client.delete(&url);
+        if refuse_cascade {
+            request = request.query(&[("_cascade", "refuse")]);
+        }
+        self.execute(request, ctx).await
     }
 
     /// `PUT {base}/act/<route>/code` — redeploy an EXISTING route's source (management
@@ -731,6 +757,7 @@ impl HostClient {
     /// confirm a route, and a refused one would turn a probe into an authentication test).
     pub async fn route_probe(&self, route: &str) -> anyhow::Result<RouteProbe> {
         let url = self.verb_url(route, None)?;
+        check_sent_url(&url)?;
         let response =
             self.client.request(reqwest::Method::OPTIONS, &url).send().await.map_err(|err| self.classify(err))?;
         let allow = response
@@ -756,6 +783,7 @@ impl HostClient {
     /// happens to be valid JSON is still text).
     async fn verb_get_code(&self, route: &str, max_bytes: usize, ctx: &CallCtx<'_>) -> anyhow::Result<CodeReply> {
         let url = self.verb_url(route, Some("code"))?;
+        check_sent_url(&url)?;
         let mut request = self.client.get(&url);
         if let Some(token) = ctx.bearer {
             request = request.bearer_auth(token);
@@ -769,8 +797,7 @@ impl HostClient {
         let content_type =
             response.headers().get(reqwest::header::CONTENT_TYPE).and_then(|v| v.to_str().ok()).map(str::to_string);
         let etag = response.headers().get(reqwest::header::ETAG).and_then(|v| v.to_str().ok()).map(str::to_string);
-        let location =
-            response.headers().get(reqwest::header::LOCATION).and_then(|v| v.to_str().ok()).map(str::to_string);
+        let location = sent_location(response.headers());
         let cap = if status.is_success() { max_bytes.saturating_add(1) } else { PROBLEM_BODY_CAP };
         let bytes = read_capped(&mut response, cap).await.map_err(|err| self.classify(err))?;
         if status.is_success() && bytes.len() > max_bytes {
@@ -779,6 +806,7 @@ impl HostClient {
         if status.is_redirection() {
             return Ok(CodeReply::Problem(Problem::redirect(
                 status.as_u16(),
+                response.url(),
                 location.as_deref(),
                 content_type.as_deref(),
             )));
@@ -823,6 +851,7 @@ impl HostClient {
             write_scope: self.default_write_scope.clone(),
             plain_read: false,
             echo: None,
+            refuse_cascade: false,
         }
     }
 
@@ -857,26 +886,27 @@ impl HostClient {
         if let Some(scope) = ctx.write_scope {
             request = request.header(WRITE_SCOPE_HEADER, scope);
         }
+        // Built first, so the URL checked is the one that is sent, query parameters included.
+        let built = request.build().map_err(|err| self.classify(err))?;
+        check_sent_url(built.url().as_str())?;
         if self.default_write_scope.is_some() {
-            let built = request.build().map_err(|err| self.classify(err))?;
             self.check_scope_class(built.method(), ctx)?;
-            request = reqwest::RequestBuilder::from_parts(self.client.clone(), built);
         }
 
-        let mut response = request.send().await.map_err(|err| self.classify(err))?;
+        let mut response = self.client.execute(built).await.map_err(|err| self.classify(err))?;
         let status = response.status();
-        let content_type =
-            response.headers().get(reqwest::header::CONTENT_TYPE).and_then(|v| v.to_str().ok()).map(str::to_string);
+        let sent_type = response.headers().get(reqwest::header::CONTENT_TYPE);
+        let content_type = sent_type.and_then(|v| v.to_str().ok()).map(str::to_string);
+        let content_type_unreadable = sent_type.is_some() && content_type.is_none();
         let etag = response.headers().get(reqwest::header::ETAG).and_then(|v| v.to_str().ok()).map(str::to_string);
         let warnings = crate::warning::parse_restact_warnings(
             response.headers().get_all("restact-warning").iter().filter_map(|v| v.to_str().ok()),
         );
-        let location =
-            response.headers().get(reqwest::header::LOCATION).and_then(|v| v.to_str().ok()).map(str::to_string);
+        let location = sent_location(response.headers());
         let write_scope = response.headers().get(WRITE_SCOPE_HEADER).and_then(|v| v.to_str().ok()).map(str::to_string);
         ctx.note_echo(status.is_success(), write_scope.as_deref());
         // Both reads are bounded: a success body at the caller's cap (one byte more proves it
-        // is over), a problem body at PROBLEM_BODY_CAP.
+        // is over), a problem body at FAILURE_BODY_CAP.
         let mut truncated = false;
         let bytes = if status.is_success() {
             if response.content_length().is_some_and(|len| len > ctx.max_body as u64) {
@@ -890,9 +920,9 @@ impl HostClient {
             bytes
         } else {
             // One byte more than the cap proves a cut, so the answer can say so.
-            let mut b = read_capped(&mut response, PROBLEM_BODY_CAP + 1).await.map_err(|err| self.classify(err))?;
-            truncated = b.len() > PROBLEM_BODY_CAP;
-            b.truncate(PROBLEM_BODY_CAP);
+            let mut b = read_capped(&mut response, FAILURE_BODY_CAP + 1).await.map_err(|err| self.classify(err))?;
+            truncated = b.len() > FAILURE_BODY_CAP;
+            b.truncate(FAILURE_BODY_CAP);
             b
         };
 
@@ -918,11 +948,13 @@ impl HostClient {
                 warnings,
                 bytes,
                 content_type,
+                content_type_unreadable,
                 location,
                 write_scope,
             })
         } else if status.is_redirection() {
-            Ok(Invocation::Problem(Problem::redirect(status.as_u16(), location.as_deref(), content_type.as_deref())))
+            let p = Problem::redirect(status.as_u16(), response.url(), location.as_deref(), content_type.as_deref());
+            Ok(Invocation::Problem(p))
         } else {
             let mut p = Problem::from_http(status.as_u16(), content_type.as_deref(), &bytes);
             p.body_truncated = truncated;
@@ -931,19 +963,22 @@ impl HostClient {
     }
 }
 
-/// Per-request header options: `if_match` -> `If-Match`,
+/// Per-request header options: `if_match` -> `If-Match`, `if_none_match` -> `If-None-Match`,
 /// `idempotency_key` -> `Idempotency-Key`. Sent on every request a `HostCall` issues
 /// except discovery (a conditional or idempotent discovery GET means nothing).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct RequestOptions {
     pub if_match: Option<String>,
-    /// `If-None-Match: *` (create-only), only ever on `POST /act/modules` (ADR-0108 D10).
+    /// `If-None-Match: *` (create-only), on `POST /act/modules` (ADR-0108 D10) or an object `PUT`.
     pub if_none_match: Option<String>,
     pub idempotency_key: Option<String>,
 }
 
 /// The feature token for `If-Match` on the data plane.
 pub const CONDITIONAL_REQUESTS: &str = "conditional-requests";
+
+/// The feature token of a host whose object `DELETE` accepts `_cascade=refuse`.
+pub const DELETE_REFUSE_CASCADE: &str = "delete-refuse-cascade";
 /// The feature token for the `?meta=access` facet (`get_access`); the host always advertises it.
 pub const OBJECT_ACCESS_READ: &str = "object-access-read";
 /// ADR-0109: the feature token for the `?meta=provenance` facet (`get_provenance`); the host
@@ -952,6 +987,8 @@ pub const OBJECT_PROVENANCE: &str = "object-provenance";
 /// ADR-0108 D12: `If-Match` on every verb-management write and `If-None-Match: *` on
 /// `POST /act/modules`.
 pub const VERB_CONDITIONAL_REQUESTS: &str = "verb-conditional-requests";
+/// Declared query parameters on an HTTP verb (ADR-0161, restactd#2206).
+pub const VERB_HTTP_QUERY: &str = "verb-http-query";
 /// `service.features` token: verbs may declare `inputSchema`/`outputSchema` (ADR-0137).
 pub const VERB_SCHEMAS: &str = "verb-schemas";
 /// ADR-0108 D5: a verb is born owner-only and an owner replacement keeps its policy.
@@ -963,11 +1000,16 @@ impl RequestOptions {
     /// `Err(message)` naming the unadvertised feature when an option needs one the host's
     /// `features` lack; an option is never silently dropped. `if_match_tokens` are the tokens
     /// of which ANY one makes `If-Match` honoured on the route being written (the
-    /// data plane's and the verb plane's differ, ADR-0108 D12). `If-None-Match` exists only
-    /// on `POST /act/modules` and needs `verb-conditional-requests`. `Idempotency-Key` carries
-    /// no feature token: the host's discovery advertises none for it, and a host that ignores
-    /// the header simply does not dedupe.
-    pub fn check_advertised(&self, features: &[String], if_match_tokens: &[&str]) -> Result<(), String> {
+    /// data plane's and the verb plane's differ, ADR-0108 D12). `create_only_token` covers
+    /// `If-None-Match`: `conditional-requests` on an object `PUT`,
+    /// `verb-conditional-requests` on `POST /act/modules`. `Idempotency-Key` is not
+    /// gated: a host that ignores the header simply does not dedupe.
+    pub fn check_advertised(
+        &self,
+        features: &[String],
+        if_match_tokens: &[&str],
+        create_only_token: &str,
+    ) -> Result<(), String> {
         let has = |token: &str| features.iter().any(|f| f == token);
         if self.if_match.is_some() && !if_match_tokens.iter().any(|t| has(t)) {
             let needs = if_match_tokens.iter().map(|t| format!("`{t}`")).collect::<Vec<_>>().join(" or ");
@@ -976,11 +1018,11 @@ impl RequestOptions {
                  advertise; the write was not sent"
             ));
         }
-        if self.if_none_match.is_some() && !has(VERB_CONDITIONAL_REQUESTS) {
+        if self.if_none_match.is_some() && !has(create_only_token) {
             return Err(format!(
-                "'if_none_match' needs the host's `{VERB_CONDITIONAL_REQUESTS}` feature, which \
+                "'if_none_match' needs the host's `{create_only_token}` feature, which \
                  this host does not advertise; the write was not sent (without it the host \
-                 ignores the header and would replace an existing verb)"
+                 ignores the header and would replace what is there)"
             ));
         }
         Ok(())
@@ -1021,6 +1063,7 @@ pub struct HostCall<'a> {
     write_scope: Option<String>,
     plain_read: bool,
     echo: Option<&'a EchoReport>,
+    refuse_cascade: bool,
 }
 
 /// What a private `HostClient` method needs per request: the resolved bearer plus the
@@ -1052,6 +1095,13 @@ impl<'a> HostCall<'a> {
     /// Attach request options to every request this view sends (except discovery).
     pub fn with_options(mut self, options: RequestOptions) -> HostCall<'a> {
         self.options = options;
+        self
+    }
+
+    /// Make `delete_object` send `_cascade=refuse`, so the host removes no verb with the object; the
+    /// caller has checked it advertises `delete-refuse-cascade`.
+    pub fn with_refuse_cascade(mut self) -> HostCall<'a> {
+        self.refuse_cascade = true;
         self
     }
 
@@ -1124,7 +1174,18 @@ impl HostCall<'_> {
     }
 
     pub async fn invoke(&self, route: &str, kind: VerbKind, input: Option<&Value>) -> anyhow::Result<Invocation> {
-        self.host.invoke(route, kind, input, &self.ctx()).await
+        self.host.invoke(route, kind, input, &[], &self.ctx()).await
+    }
+
+    /// `invoke` with query parameters (an HTTP verb's declared names, feature `verb-http-query`).
+    pub async fn invoke_with_query(
+        &self,
+        route: &str,
+        kind: VerbKind,
+        input: Option<&Value>,
+        query: &[(String, String)],
+    ) -> anyhow::Result<Invocation> {
+        self.host.invoke(route, kind, input, query, &self.ctx()).await
     }
 
     /// See [`RouteProbe`]: an unauthenticated `OPTIONS` on the route.
@@ -1176,9 +1237,7 @@ impl HostCall<'_> {
         let Ok(url) = self.host.module_url(params) else {
             return Ok(());
         };
-        let full = url.as_str();
-        let target = &full[url.origin().ascii_serialization().len().min(full.len())..];
-        crate::cmdargs::check_request_url(&full[..full.len() - target.len()], target)
+        check_sent_url(url.as_str())
     }
 
     pub async fn post_module_params(
@@ -1237,7 +1296,7 @@ impl HostCall<'_> {
     }
 
     pub async fn delete_object(&self, path: &str) -> anyhow::Result<Invocation> {
-        self.host.delete_object(path, &self.ctx()).await
+        self.host.delete_object(path, self.refuse_cascade, &self.ctx()).await
     }
 
     /// Follow the operation a 202 started: `location` (a URI reference, resolved against
@@ -1316,6 +1375,7 @@ impl HostCall<'_> {
     pub async fn get_blob_bounded(&self, path: &str, max_bytes: usize) -> anyhow::Result<BlobFetch> {
         crate::route::check_blob_path(path, crate::route::DEFAULT_FACET_HINT)?;
         let url = format!("{}/act/{path}", self.host.base_url);
+        check_sent_url(&url)?;
         let mut request = self.host.client.get(&url);
         if let Some(token) = self.bearer {
             request = request.bearer_auth(token);
@@ -1332,7 +1392,7 @@ impl HostCall<'_> {
         };
         let content_type = header(reqwest::header::CONTENT_TYPE);
         let etag = header(reqwest::header::ETAG);
-        let location = header(reqwest::header::LOCATION);
+        let location = sent_location(response.headers());
         ctx.note_echo(
             status.is_success(),
             header(reqwest::header::HeaderName::from_static(WRITE_SCOPE_HEADER)).as_deref(),
@@ -1340,7 +1400,7 @@ impl HostCall<'_> {
         if status.is_success() && response.content_length().is_some_and(|len| len > max_bytes as u64) {
             return Err(anyhow::Error::new(BlobTooLarge { max_bytes }));
         }
-        let cap = if status.is_success() { max_bytes.saturating_add(1) } else { PROBLEM_BODY_CAP };
+        let cap = if status.is_success() { max_bytes.saturating_add(1) } else { FAILURE_BODY_CAP };
         let bytes = read_capped(&mut response, cap).await.map_err(|err| self.host.classify(err))?;
         if status.is_success() && bytes.len() > max_bytes {
             return Err(anyhow::Error::new(BlobTooLarge { max_bytes }));
@@ -1348,6 +1408,7 @@ impl HostCall<'_> {
         if status.is_redirection() {
             return Ok(BlobFetch::Problem(Problem::redirect(
                 status.as_u16(),
+                response.url(),
                 location.as_deref(),
                 content_type.as_deref(),
             )));
@@ -1566,6 +1627,50 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_redirect_location_is_cleaned_and_capped_before_anything_holds_it() {
+        let header = format!("location: /{}?k=q-secret\r\n", "x".repeat(SYNTHESIZED_DETAIL_LIMIT * 2));
+        let (url, _h) = mock_once(302, Box::leak(header.into_boxed_str()), b"").await;
+        let err = HostClient::new(&url, None).unwrap().with_bearer(Some("t")).discover().await.unwrap_err();
+        let failure = err.downcast_ref::<DiscoveryHttpFailure>().expect("typed failure");
+        let location = failure.location.as_deref().expect("a location");
+        assert!(location.starts_with(&url), "the location is not resolved");
+        assert_eq!(location.chars().count(), SYNTHESIZED_DETAIL_LIMIT);
+        assert!(!err.to_string().contains("q-secret"));
+    }
+
+    /// A `Location` in raw UTF-8 names its target at every place that reads the header, and still without
+    /// userinfo, query or fragment.
+    #[tokio::test]
+    async fn a_non_ascii_redirect_location_is_read_everywhere() {
+        const SENT: &str = "http://u-secret:p-secret@other.example/caf\u{e9}?k=q-secret#f-secret";
+        const SHOWN: &str =
+            "the host redirected to Location: http://other.example/caf%C3%A9; the redirect was not followed";
+        let mock = mock_router(|_| (302, format!("location: {SENT}\r\n"), Vec::new())).await;
+        let host = HostClient::new(&mock.url, None).unwrap();
+
+        let err = host.with_bearer(Some("t")).discover().await.unwrap_err();
+        let failure = err.downcast_ref::<DiscoveryHttpFailure>().expect("typed failure");
+        assert!(failure.location.as_deref() == Some("http://other.example/caf%C3%A9"), "discovery: the location");
+        assert!(failure.body_text() == SHOWN, "discovery: the sentence");
+        assert!(!err.to_string().contains("secret"), "discovery: part of the Location was shown");
+
+        let call = host.with_bearer(None);
+        let Invocation::Problem(invoked) = call.invoke("docs:go", VerbKind::Action, None).await.unwrap() else {
+            panic!("invoke: expected a problem")
+        };
+        let CodeReply::Problem(code) = call.verb_get_code("docs:go", 100).await.unwrap() else {
+            panic!("code: expected a problem")
+        };
+        let BlobFetch::Problem(blob) = call.get_blob("docs/a").await.unwrap() else {
+            panic!("blob: expected a problem")
+        };
+        for (at, p) in [("invoke", invoked), ("code", code), ("blob", blob)] {
+            assert!(p.detail.as_deref() == Some(SHOWN), "{at}: the sentence");
+            assert!(p.location.as_deref() == Some(SENT), "{at}: the location as sent");
+        }
+    }
+
+    #[tokio::test]
     async fn discovery_failure_body_cap_and_truncation() {
         // Over PROBLEM_BODY_CAP: kept bytes stop at cap, message stays short.
         let huge = "x".repeat(PROBLEM_BODY_CAP + 6 * 1024);
@@ -1767,7 +1872,11 @@ mod tests {
             .unwrap();
         host.with_bearer(None)
             .with_options(RequestOptions { if_none_match: Some("*".into()), ..Default::default() })
-            .post_module_params(&[("verb".into(), "demo:x".into())], "text/javascript", "return 1;")
+            .post_module_params(
+                &[("verb".into(), "demo:x".into()), ("kind".into(), "action".into())],
+                "text/javascript",
+                "return 1;",
+            )
             .await
             .unwrap();
         host.with_bearer(None)
@@ -1807,7 +1916,14 @@ mod tests {
         call().delete_code("d:act").await.unwrap();
         call().verb_put("d:act", "policy", &v).await.unwrap();
         call().verb_post("d:act", "rollback", &v).await.unwrap();
-        call().post_module_params(&[("verb".into(), "d:x".into())], "text/javascript", "1").await.unwrap();
+        call()
+            .post_module_params(
+                &[("verb".into(), "d:x".into()), ("kind".into(), "action".into())],
+                "text/javascript",
+                "1",
+            )
+            .await
+            .unwrap();
         call().registry_request(reqwest::Method::POST, "/act/schedules", Some(&v)).await.unwrap();
         for r in mock.requests() {
             assert_eq!(r.header("restact-write-scope"), Some("\"a/b\""), "{} {}", r.method, r.path);
@@ -1942,21 +2058,30 @@ mod tests {
         let verb_plane = vec!["verb-conditional-requests".to_string()];
         let if_match = RequestOptions { if_match: Some("\"v1\"".into()), ..Default::default() };
 
-        let err = if_match.check_advertised(&[], &[CONDITIONAL_REQUESTS]).unwrap_err();
+        let err = if_match.check_advertised(&[], &[CONDITIONAL_REQUESTS], VERB_CONDITIONAL_REQUESTS).unwrap_err();
         assert!(err.contains("conditional-requests"), "{err}");
-        assert!(if_match.check_advertised(&data_plane, &[CONDITIONAL_REQUESTS]).is_ok());
+        assert!(if_match.check_advertised(&data_plane, &[CONDITIONAL_REQUESTS], VERB_CONDITIONAL_REQUESTS).is_ok());
 
-        let err = if_match.check_advertised(&data_plane, &[VERB_CONDITIONAL_REQUESTS]).unwrap_err();
+        let err = if_match
+            .check_advertised(&data_plane, &[VERB_CONDITIONAL_REQUESTS], VERB_CONDITIONAL_REQUESTS)
+            .unwrap_err();
         assert!(err.contains("verb-conditional-requests"), "{err}");
-        assert!(if_match.check_advertised(&verb_plane, &[VERB_CONDITIONAL_REQUESTS]).is_ok());
+        assert!(if_match
+            .check_advertised(&verb_plane, &[VERB_CONDITIONAL_REQUESTS], VERB_CONDITIONAL_REQUESTS)
+            .is_ok());
 
         let create_only = RequestOptions { if_none_match: Some("*".into()), ..Default::default() };
-        assert!(create_only.check_advertised(&data_plane, &[CONDITIONAL_REQUESTS]).is_err());
-        assert!(create_only.check_advertised(&verb_plane, &[CONDITIONAL_REQUESTS]).is_ok());
+        assert!(create_only.check_advertised(&data_plane, &[CONDITIONAL_REQUESTS], VERB_CONDITIONAL_REQUESTS).is_err());
+        assert!(create_only.check_advertised(&verb_plane, &[CONDITIONAL_REQUESTS], VERB_CONDITIONAL_REQUESTS).is_ok());
+        // An object write names the data plane's token, which the verb plane's does not stand for.
+        assert!(create_only.check_advertised(&data_plane, &[CONDITIONAL_REQUESTS], CONDITIONAL_REQUESTS).is_ok());
+        assert!(create_only.check_advertised(&verb_plane, &[CONDITIONAL_REQUESTS], CONDITIONAL_REQUESTS).is_err());
 
-        assert!(RequestOptions::default().check_advertised(&[], &[CONDITIONAL_REQUESTS]).is_ok());
+        assert!(RequestOptions::default()
+            .check_advertised(&[], &[CONDITIONAL_REQUESTS], VERB_CONDITIONAL_REQUESTS)
+            .is_ok());
         let idem = RequestOptions { idempotency_key: Some("k".into()), ..Default::default() };
-        assert!(idem.check_advertised(&[], &[CONDITIONAL_REQUESTS]).is_ok());
+        assert!(idem.check_advertised(&[], &[CONDITIONAL_REQUESTS], VERB_CONDITIONAL_REQUESTS).is_ok());
     }
 
     #[tokio::test]
@@ -2092,7 +2217,7 @@ mod tests {
     }
 
     fn oversize_problem_json() -> Vec<u8> {
-        format!(r#"{{"status":403,"detail":"{}","restact_code":"late_code"}}"#, "y".repeat(PROBLEM_BODY_CAP + 4 * 1024))
+        format!(r#"{{"status":403,"detail":"{}","restact_code":"late_code"}}"#, "y".repeat(FAILURE_BODY_CAP + 4 * 1024))
             .into_bytes()
     }
 

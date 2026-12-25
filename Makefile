@@ -168,11 +168,11 @@ test-otel: ## Host tests with the ADR-0100 `otel` feature on (build the JS runne
 	cargo test -p restactd --features otel
 
 .PHONY: ci-otel
-ci-otel: clippy-otel build-js-runner ## The `otel` legs as CI's `otel` job runs them: JS runner built, only the otel-only lib tests and otel integration binaries (scripts/ci/otel-tests.sh)
+ci-otel: clippy-otel build-js-runner ## The `otel` legs as CI's `otel` job runs them: JS runner built, only the lib tests the otel and openbao features add and their integration binaries (scripts/ci/otel-tests.sh)
 	scripts/ci/otel-tests.sh
 
 .PHONY: openapi-validate
-openapi-validate: ## Validate the x-restact OpenAPI schema + examples (needs: pip install -r scripts/ci/requirements.txt)
+openapi-validate: ## Validate the x-restact OpenAPI schema + examples (needs PyYAML + jsonschema: install commands in the header of scripts/ci/requirements.txt)
 	python3 openapi/scripts/validate.py
 
 .PHONY: js-test
@@ -346,6 +346,11 @@ check-sdk-wit: ## Guard the vendored restact-sdk WIT against drift from the cano
 sdk-abi-check: ## Diff every SDK and cargo-component example's built component imports/exports against sdk/rust/abi-golden/ (needs wasm-tools, cargo-component; not in CI)
 	./scripts/sdk-abi-check.sh
 
+.PHONY: check-abi-goldens
+check-abi-goldens: ## Fail when an example has no ABI golden or a golden has no example (+ self-test); builds nothing, so a stale golden is found only by make sdk-abi-check
+	./scripts/sdk-abi-check-selftest.sh
+	./scripts/sdk-abi-check.sh --goldens
+
 .PHONY: sdk-package-check
 sdk-package-check: ## cargo publish --dry-run on sdk/rust, then build word-count-sdk and summarize-sdk against the unpacked package
 	./scripts/sdk-package-check.sh
@@ -417,7 +422,82 @@ image-release-mode-test: ## Release mode of the image scripts: scratch fixture i
 
 # The static gates, shared by ci-static and ci so the two lists cannot drift. adr-check stays out:
 # both targets run it LAST, so an ADR typo never hides clippy or test results.
-STATIC_GATES := check-toolchain-pin check-version check-cargo-manifests check-verb-types check-old-name check-old-name-selftest check-bin-name check-sdk-wit check-wit-contract check-bindings openapi-validate js-test ci-classify-test check-lanes otel-tests-test bootstrap-test image-check-test quickjs-watch-selftest check-quickjs-vendor check-cli-buildinfo check-env-namespaces check-env-namespaces-selftest check-actions-pinned-test check-image-pins-test check-image-pins-resolve-test check-pull-image-test check-playwright-image-test check-no-apt-test check-toolchain-pin-selftest check-pins-current-test update-pins-issue-test workflow-lint check-runner-routing check-static-gates release-static check-host-wit check-host-wit-selftest check-seeded-docs check-seeded-docs-selftest check-playground-bundle check-playground-bundle-selftest check-internal-refs check-internal-refs-selftest check-make-help check-mktemp check-mktemp-selftest check-tmp-leaks check-bare-wait check-bare-wait-selftest cpu-probe-test check-loopback-publish check-loopback-publish-selftest check-release-gate check-calibration-inputs check-calibration-inputs-selftest check-suite-run-dirs check-suite-run-dirs-selftest run-dir-selftest check-wallclock-elapsed check-wallclock-elapsed-selftest check-confinement-default check-confinement-default-selftest fmt-check check-fmt-skips-pair check-fmt-skips-pair-selftest
+# One gate per line, in LC_ALL=C order, so two pull requests that each add a gate rarely conflict.
+# Delete a gate's line, never comment it out: the comment would swallow every line after it.
+STATIC_GATES := \
+  bootstrap-test \
+  check-abi-goldens \
+  check-actions-pinned-test \
+  check-bare-wait \
+  check-bare-wait-selftest \
+  check-bin-name \
+  check-bindings \
+  check-c4 \
+  check-calibration-inputs \
+  check-calibration-inputs-selftest \
+  check-cargo-manifests \
+  check-ci-jobs \
+  check-cli-buildinfo \
+  check-confinement-default \
+  check-confinement-default-selftest \
+  check-dco-selftest \
+  check-deny-legs \
+  check-env-namespaces \
+  check-env-namespaces-selftest \
+  check-fmt-skips-pair \
+  check-fmt-skips-pair-selftest \
+  check-host-wit \
+  check-host-wit-selftest \
+  check-image-pins-resolve-test \
+  check-image-pins-test \
+  check-internal-refs \
+  check-internal-refs-selftest \
+  check-lanes \
+  check-loopback-publish \
+  check-loopback-publish-selftest \
+  check-make-help \
+  check-mktemp \
+  check-mktemp-selftest \
+  check-no-apt-test \
+  check-notices \
+  check-old-name \
+  check-old-name-selftest \
+  check-pins-current-test \
+  check-playground-bundle \
+  check-playground-bundle-selftest \
+  check-playwright-image-test \
+  check-pull-image-test \
+  check-quickjs-vendor \
+  check-release-gate \
+  check-runner-routing \
+  check-sdk-wit \
+  check-seeded-docs \
+  check-seeded-docs-selftest \
+  check-static-gates \
+  check-suite-run-dirs \
+  check-suite-run-dirs-selftest \
+  check-tmp-leaks \
+  check-toolchain-pin \
+  check-toolchain-pin-selftest \
+  check-verb-types \
+  check-version \
+  check-wallclock-elapsed \
+  check-wallclock-elapsed-selftest \
+  check-wit-contract \
+  ci-classify-test \
+  ci-result-test \
+  cpu-probe-test \
+  fmt-check \
+  image-check-test \
+  js-test \
+  openapi-validate \
+  otel-tests-test \
+  quickjs-differential-selftest \
+  quickjs-watch-selftest \
+  release-static \
+  run-dir-selftest \
+  update-pins-issue-test \
+  workflow-lint
 
 .PHONY: workflow-lint check-runner-routing check-static-gates
 check-runner-routing: ## Self-test of the runner-routing guard, then the guard: every job runs on a pinned GitHub-hosted label and has a timeout-minutes
@@ -429,12 +509,10 @@ ci-result-test: ## Self-test of scripts/ci/ci-result.sh, the final suites job's 
 check-ci-jobs: ## Self-test of the ci.yml job-graph guard, then the guard: suites is the verdict over gate, suites-host and suites-lanes; nothing waits on lint-test; every workflow and composite action keeps its network retries
 	python3 -I scripts/ci/check-ci-jobs.py --selftest
 	python3 -I scripts/ci/check-ci-jobs.py
-STATIC_GATES += ci-result-test check-ci-jobs
 workflow-lint: ## Self-test of the lint wrapper, then actionlint (+ shellcheck over run: blocks), shellcheck over the composite actions and zizmor, pinned in mise.toml
 	bash scripts/ci/test-workflow-lint.sh
 	./scripts/ci/workflow-lint.sh
 
-STATIC_GATES += check-deny-legs check-notices quickjs-differential-selftest
 .PHONY: check-deny-legs
 check-deny-legs: ## Self-test of the deny-legs guard, then the guard: the deny recipe and ci.yml's supply-chain job run the same cargo-deny legs
 	bash scripts/ci/test-deny-legs.sh
@@ -500,7 +578,7 @@ package-test: ## package.sh (names, layout, modes, determinism, fail-closed), ch
 	bash scripts/release/release-arch-test.sh
 
 .PHONY: release-local
-release-local: ## Build the release tarballs into dist/, smoke them and run the verify checks (Linux x86_64/aarch64: Docker manylinux_2_28, native arch only; macOS: native; checksums.txt on Linux x86_64); VERSION=x.y.z (or x.y.z-dev)
+release-local: ## Build the release tarballs into dist/, smoke them and run the verify checks (Linux x86_64/aarch64: Docker manylinux_2_28, native arch only; macOS: native; checksums.txt on Linux x86_64); VERSION=x.y.z (or x.y.z-dev, or a nightly label)
 	@test -n "$(VERSION)" || { echo "usage: make release-local VERSION=x.y.z   (or x.y.z-dev)"; exit 2; }
 	IMAGES="$(IMAGES)" bash scripts/release/release-local.sh "$(VERSION)"
 
@@ -544,10 +622,6 @@ check-quickjs-vendor: ## Guard: the vendored rquickjs-sys is the sha256-pinned c
 	bash scripts/quickjs-vendor-selftest.sh
 	bash scripts/quickjs-vendor.sh --check
 
-# A static gate added apart from the STATIC_GATES list, so this line and a pull request that
-# extends the list do not conflict.
-STATIC_GATES += check-c4
-
 # Compiles restactd, so it is a lint-test gate, not a static one.
 ci: host-doc
 
@@ -581,6 +655,10 @@ check-env-namespaces: ## Guard: the host and the client crate read disjoint REST
 .PHONY: check-env-namespaces-selftest
 check-env-namespaces-selftest: ## Contract test for check-env-namespaces: each defect fires, prose mentions do not
 	./scripts/check-env-namespaces-selftest.sh
+
+.PHONY: check-dco-selftest
+check-dco-selftest: ## Self-test of the DCO sign-off check (scripts/ci/check-dco.sh): unsigned, mismatched, merge and Dependabot cases
+	./scripts/ci/test-check-dco.sh
 
 .PHONY: check-playground-bundle
 check-playground-bundle: ## Guard: examples/playground/ holds only the playground bundle (make playground serves the directory whole)
@@ -662,6 +740,10 @@ lifecycle-test: ## Lifecycle hooks (onCreate/onChange/onDelete) on data-plane PU
 schedule-test: ## Schedules + topic subscriptions as registered resources, both backends (ADR-0045)
 	./scripts/schedule-test.sh
 
+.PHONY: object-delete-test
+object-delete-test: build ## Verb-side object delete and remove-bytes over HTTP, both backends and binding modes
+	./scripts/object-delete-test.sh
+
 .PHONY: cas-test
 cas-test: build ## Object plane, both backends: If-Match + obj.setAtIf CAS (ADR-0061), obj.path() self-path (ADR-0080), atomic-invocation (ADR-0046), property removal (ADR-0127), object-capability parity, policy inheritance (ADR-0062), governed creation (ADR-0085), refusal-detail identity scrub
 	./scripts/cas-test.sh
@@ -742,6 +824,10 @@ suites: build-runners build-examples ## CI's suites-host and suites-lanes jobs: 
 .PHONY: egress-test
 egress-test: build ## Mediated outbound calls (ADR-0094): interlock, birth rule, a credentialed round trip + the D7 planes, both backends
 	./scripts/egress-test.sh
+
+.PHONY: llm-test
+llm-test: build ## The llm capability against a stub provider on loopback: dropped content, joined text, stop reason, the missing grant; in-process, needs both runners
+	./scripts/llm-test.sh
 
 .PHONY: native-test
 native-test: build ## Native (host-implemented) verbs + register_route custom routes, both backends (ADR-0052)
@@ -893,7 +979,7 @@ STRUCTURIZR_IMAGE ?= structurizr/structurizr:2026.10.26@sha256:8aebde645a7cc8d3b
 # The image the Astro build runs in when DOCS_SITE_IN_IMAGE is set (CI). The browser and its system
 # libraries then come from a registry, not apt, so a distro-mirror outage cannot fail the gate. The
 # version in the tag must equal `playwright` in docs-site/pnpm-lock.yaml (make check-playwright-image-test).
-PLAYWRIGHT_IMAGE := mcr.microsoft.com/playwright:v1.65.2-noble@sha256:d25b33f3d4d72b7cdc149823ebe8ced8df5d9cd2ceb543cfc92e1bfac071d2e5
+PLAYWRIGHT_IMAGE := mcr.microsoft.com/playwright:v1.66.1-noble@sha256:6e51ecafc37cbc4a35e851b5610767561f89e7f0de7d2e91032b74a24f854199
 # Empty (the default): Chromium on the host, which `docs-site-browser` downloads. Non-empty: the
 # Astro build, the one step that draws diagrams, runs in PLAYWRIGHT_IMAGE. The image carries its own Node,
 # which differs from the Node 24 mise pins; a Playwright bump can change it.

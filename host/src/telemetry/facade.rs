@@ -23,7 +23,7 @@
 
 use crate::auth::Principal;
 use crate::egress::{EgressError, MediatedResponse};
-use crate::wasm_exec::InvokeError;
+use crate::wasm_exec::{InvokeError, ScriptLimit};
 
 // ── semconv attribute keys (D4's allowlist table, first row) ──────────────
 
@@ -55,8 +55,8 @@ pub(crate) const AUTH_GRANT_ID: &str = "restact.auth.grant_id";
 pub(crate) const VERB_ROUTE: &str = "restact.verb.route";
 const VERB_KIND: &str = "restact.verb.kind";
 const VERB_TIER: &str = "restact.verb.tier";
-const INVOKE_DEPTH: &str = "restact.invoke.depth";
-const INVOKE_OUTCOME: &str = "restact.invoke.outcome";
+pub(crate) const INVOKE_DEPTH: &str = "restact.invoke.depth";
+pub(crate) const INVOKE_OUTCOME: &str = "restact.invoke.outcome";
 const FUEL_CONSUMED: &str = "restact.fuel.consumed";
 const WORKER_EXIT: &str = "restact.worker.exit";
 const CONNECTOR: &str = "restact.connector";
@@ -231,13 +231,17 @@ pub(crate) fn invoke_outcome(result: &Result<Vec<u8>, InvokeError>) -> InvokeOut
     match result {
         Ok(_) => InvokeOutcome::Ok,
         Err(InvokeError::Timeout) => InvokeOutcome::Timeout,
-        Err(InvokeError::OutOfMemory) => InvokeOutcome::Memory,
-        Err(InvokeError::OutOfFuel) | Err(InvokeError::BudgetExhausted) | Err(InvokeError::Quota(_)) => {
-            InvokeOutcome::FuelExhausted
+        Err(InvokeError::OutOfMemory) | Err(InvokeError::ScriptLimit { limit: ScriptLimit::Memory, .. }) => {
+            InvokeOutcome::Memory
         }
-        Err(InvokeError::Unauthorized) | Err(InvokeError::Forbidden(_)) | Err(InvokeError::FunctionSideEffect(_)) => {
-            InvokeOutcome::PolicyDenied
-        }
+        Err(InvokeError::OutOfFuel)
+        | Err(InvokeError::ScriptLimit { limit: ScriptLimit::Cpu, .. })
+        | Err(InvokeError::BudgetExhausted)
+        | Err(InvokeError::Quota(_)) => InvokeOutcome::FuelExhausted,
+        Err(InvokeError::Unauthorized)
+        | Err(InvokeError::Forbidden(_))
+        | Err(InvokeError::PropertyForbidden(_))
+        | Err(InvokeError::FunctionSideEffect(_)) => InvokeOutcome::PolicyDenied,
         Err(InvokeError::PreconditionFailed(_)) => InvokeOutcome::PreconditionFailed,
         // `Remote{code,..}` (returned by a process-isolated worker,
         // `process_exec.rs`) is reachable ONLY through `host_err`'s
@@ -258,12 +262,15 @@ pub(crate) fn invoke_outcome(result: &Result<Vec<u8>, InvokeError>) -> InvokeOut
         | Err(InvokeError::PropertyFinal(_))
         | Err(InvokeError::TooLarge(_))
         | Err(InvokeError::Trap(_))
+        | Err(InvokeError::VerbFailed(_))
         | Err(InvokeError::Unavailable(_))
         | Err(InvokeError::Busy { .. })
         | Err(InvokeError::Superseded(_))
         | Err(InvokeError::Internal(_))
         | Err(InvokeError::Refused { .. })
+        | Err(InvokeError::BlockedByVerbs { .. })
         | Err(InvokeError::BadRequest(_))
+        | Err(InvokeError::BadParameter { .. })
         | Err(InvokeError::NotFound)
         | Err(InvokeError::VerbNotDeployed) => InvokeOutcome::VerbError,
     }
@@ -1513,7 +1520,7 @@ pub(crate) const TARGET_GUEST_REGISTRATIONS: &str = "restact.guest.registrations
 /// guest-text reason documented on it).
 pub(crate) const TARGET_EVENTS: &str = "restact.events";
 /// ADR-0100 B.6 cluster 2: `store.rs`'s `FsStore` diagnostics (the
-/// corrupt/unreadable `objects.json` warnings and the pre-stamp-adoption
+/// corrupt/unreadable `objects.log` warnings and the pre-stamp-adoption
 /// notice) — a `tracing` event target rather than a raw `eprintln!`, so each
 /// is subject to the SAME export-filter admission rule as every other
 /// diagnostic this crate emits (D1). Reachable without the `postgres`
@@ -1988,8 +1995,11 @@ mod tests {
             ("OutOfMemory", || InvokeError::OutOfMemory),
             ("OutOfFuel", || InvokeError::OutOfFuel),
             ("BudgetExhausted", || InvokeError::BudgetExhausted),
+            ("ScriptLimit::Cpu", || InvokeError::ScriptLimit { limit: ScriptLimit::Cpu, detail: "x".into() }),
+            ("ScriptLimit::Memory", || InvokeError::ScriptLimit { limit: ScriptLimit::Memory, detail: "x".into() }),
             ("Unauthorized", || InvokeError::Unauthorized),
             ("Forbidden", || InvokeError::Forbidden("x".into())),
+            ("PropertyForbidden", || InvokeError::PropertyForbidden("x".into())),
             ("PreconditionFailed", || InvokeError::PreconditionFailed("x".into())),
             ("FunctionSideEffect", || InvokeError::FunctionSideEffect("x".into())),
         ];

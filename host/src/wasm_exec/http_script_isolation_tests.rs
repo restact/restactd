@@ -174,6 +174,8 @@ fn deploy_calling(
     let route = format!("scr{}:run", NEXT.fetch_add(1, Ordering::SeqCst));
     let opts = DeployOptions {
         http: http.then(|| HttpDecl {
+            request_query: Vec::new(),
+            request_query_any: false,
             request_headers: Vec::new(),
             produces: Vec::new(),
             redirects: Redirects::None,
@@ -307,11 +309,15 @@ fn plain_trap(t: &Tier, route_src: &str) {
     for be in [Be::InProc, Be::Proc] {
         let Some((exec, _dir)) = rig(t, be, false) else { return };
         let route = deploy(&exec, t, be, route_src, false, false);
-        let r = call_plain(&exec, &route);
-        let (s, c, d) =
-            r.as_ref().expect_err(&format!("[{}/{be:?}] the call must end the invocation, got {r:?}", t.name)).clone();
+        let r = exec.invoke(&route, Some(VerbKind::Action), &who(), Vec::new());
+        let e = r.expect_err(&format!("[{}/{be:?}] the call must end the invocation", t.name));
+        let d = match &e {
+            crate::wasm_exec::InvokeError::VerbFailed(f) => f.snapshot()["message"].as_str().unwrap_or("").to_string(),
+            other => panic!("[{}/{be:?}] not a failed verb: {other:?}", t.name),
+        };
+        let (s, c, _, _) = super::http_isolation_tests::served(e);
         assert_eq!((s, c.as_str()), (500, "trap"), "[{}/{be:?}] {route_src}: {d}", t.name);
-        // The detail names the call as the verb's language spells it, and the declaration it needs.
+        // The message names the call as the verb's language spells it, and the declaration it needs.
         let spelled = t
             .calls
             .iter()

@@ -416,6 +416,13 @@ impl Fx {
         }
     }
 
+    /// `bob` calls `path:run` with one refused write: the call itself answers the refusal.
+    async fn refused(&self, path: &str, ops: &str, status: StatusCode, code: &str) {
+        let r = self.call("POST", &format!("{path}:run"), Some(&self.bob), Some("text/plain"), ops).await;
+        let problem: Value = serde_json::from_str(&r.body).unwrap_or(Value::Null);
+        assert_eq!((r.status, problem["restact_code"].as_str()), (status, Some(code)), "{ops}: {}", r.body);
+    }
+
     fn kind_of(verb: &str) -> VerbKind {
         if verb == "frun" {
             VerbKind::Function
@@ -1016,9 +1023,11 @@ async fn vr_shared_names_follow_set() {
         assert_eq!(code(&out[0]), "forbidden", "[{n}] control: foreign set-at of a shared name: {out:?}");
         assert_eq!(code(&out[1]), "forbidden", "[{n}] foreign remove-at of a shared name: {out:?}");
         assert_eq!(out[2], "5", "[{n}] the shared state is untouched");
-        let out = fx.run("bob", "run", &o1, "set lockcnt 1\nrm lockcnt");
-        assert_eq!(code(&out[0]), "forbidden", "[{n}] control: the shared name's write ACL refuses a set: {out:?}");
-        assert_eq!(code(&out[1]), "forbidden", "[{n}] and a removal: {out:?}");
+        // A declared property's write ACL ends the call, so each refusal is a call of its own.
+        for op in ["set lockcnt 1", "rm lockcnt"] {
+            let out = fx.try_run("bob", "run", &o1, op);
+            assert!(matches!(out, Err(InvokeError::Forbidden(_))), "[{n}] the shared name's write ACL, {op}: {out:?}");
+        }
     }
 }
 
@@ -1067,8 +1076,8 @@ async fn vr_a_bound_removal_by_a_non_reader_is_the_free_path_answer_for_every_re
             let fx = Fx::new(b.store.clone(), atomic, None).await;
             let (hidden, free) = (fx.p("bnr-hidden"), fx.p("bnr-free"));
             fx.seed_raw_policy(&hidden, json!({"locked":"x","a":"1"}), OWNER_ONLY);
-            let at_hidden = fx.run("bob", "run", &hidden, "rm locked\nrm a\nrm cnt\nrm lockcnt");
-            let at_free = fx.run("bob", "run", &free, "rm locked\nrm a\nrm cnt\nrm lockcnt");
+            let at_hidden = fx.run("bob", "run", &hidden, "rm locked\nrm a\nrm cnt");
+            let at_free = fx.run("bob", "run", &free, "rm locked\nrm a\nrm cnt");
             let blank = |s: &str, p: &str| s.replace(p, "<P>");
             assert_eq!(
                 code(&at_hidden[0]),
@@ -1076,14 +1085,19 @@ async fn vr_a_bound_removal_by_a_non_reader_is_the_free_path_answer_for_every_re
                 "[{n}] a declared write ACL refusing a non-reader: {at_hidden:?}"
             );
             assert_eq!(code(&at_hidden[1]), "not-found", "[{n}] an undeclared name: {at_hidden:?}");
-            // Lines 2-3 are the verb's own shared names: the shared ACL decides, the same at both paths.
-            for i in 0..4 {
+            for i in 0..3 {
                 assert_eq!(
                     blank(&at_hidden[i], &hidden),
                     blank(&at_free[i], &free),
                     "[{n}] line {i}: status, code and message equal a free path's"
                 );
             }
+            // The verb's own shared name: the shared ACL decides, the same at both paths, and ends the call.
+            let shared_at = |p: &str| match fx.try_run("bob", "run", p, "rm lockcnt") {
+                Err(InvokeError::Forbidden(m)) => blank(&m, p),
+                other => panic!("[{n}] rm lockcnt: {other:?}"),
+            };
+            assert_eq!(shared_at(&hidden), shared_at(&free), "[{n}] the shared name's refusal");
             assert_eq!(fx.members(&hidden).await, json!({"locked":"x","a":"1"}), "[{n}] nothing removed");
         }
     }
@@ -1153,11 +1167,11 @@ async fn vr_a_declared_write_acl_refuses_removal() {
         let (o, other) = (fx.p("acl"), fx.p("acl-other"));
         fx.seed_raw(&o, json!({"locked":"x","a":"1"}));
         fx.seed_raw(&other, json!({"locked":"x","a":"1"}));
-        let out = fx.run("bob", "run", &o, &format!("set locked z\nrm locked\nrmat {other} locked\nrm a"));
-        assert_eq!(code(&out[0]), "forbidden", "[{n}] control: the ACL refuses a set: {out:?}");
-        assert_eq!(code(&out[1]), "forbidden", "[{n}] {out:?}");
-        assert_eq!(code(&out[2]), "forbidden", "[{n}] {out:?}");
-        assert_eq!(out[3], "ok", "[{n}] control: an undeclared member is free to remove");
+        // The refusal ends the invocation, so each refused write gets its own.
+        for ops in ["set locked z".to_string(), "rm locked".to_string(), format!("rmat {other} locked")] {
+            fx.refused(&o, &ops, StatusCode::FORBIDDEN, "forbidden").await;
+        }
+        assert_eq!(fx.run("bob", "run", &o, "rm a"), ["ok"], "[{n}] control: an undeclared member is free to remove");
         assert_eq!(fx.members(&o).await, json!({"locked":"x"}), "[{n}] only the undeclared member went");
         assert_eq!(fx.members(&other).await, json!({"locked":"x","a":"1"}), "[{n}]");
     }
@@ -1174,10 +1188,11 @@ async fn vr_a_set_final_property_gives_property_final_and_an_unset_one_is_a_no_o
         fx.seed(&unset_obj, json!({"k":"1"})).await;
         fx.seed(&other, json!({"once":"v"})).await;
         let before = fx.trace(&set_obj).await;
-        let out = fx.run("bob", "run", &set_obj, &format!("set once w\nrm once\nrmat {other} once"));
-        assert_eq!(code(&out[0]), "property-final", "[{n}] control: a second set: {out:?}");
-        assert_eq!(code(&out[1]), "property-final", "[{n}] {out:?}");
-        assert_eq!(code(&out[2]), "property-final", "[{n}] {out:?}");
+        // The refusal ends the invocation, so each refused write gets its own.
+        for ops in ["set once w".to_string(), "rm once".to_string(), format!("rmat {other} once")] {
+            fx.refused(&set_obj, &ops, StatusCode::CONFLICT, "property-final").await;
+        }
+        assert_eq!(fx.members(&other).await, json!({"once":"v"}), "[{n}]");
         assert_eq!(fx.members(&set_obj).await, json!({"once":"v","k":"old"}), "[{n}]");
         assert_eq!(fx.trace(&set_obj).await, before, "[{n}] a refused removal leaves no trace");
         assert_eq!(fx.run("bob", "run", &unset_obj, "rm once"), ["ok"], "[{n}] an unset final property: a no-op");
@@ -1786,16 +1801,24 @@ async fn vrw_a_wasm_verb_removes_through_the_wit_imports() {
                 "wrun",
                 VerbKind::Action,
                 &o,
-                &format!("rm a\nget a\nrmat {other} a\nrmat {free} a\nrm $policy\nrm once\nrm locked\nrm nosuch"),
+                &format!("rm a\nget a\nrmat {other} a\nrmat {free} a\nrm $policy\nrm nosuch"),
             )
             .expect("invoke");
         assert_eq!(&out[..2], ["ok", "<none>"], "[{n}] {out:?}");
         assert_eq!(out[2], "ok", "[{n}] {out:?}");
         assert_eq!(code(&out[3]), "not-found", "[{n}] {out:?}");
         assert_eq!(code(&out[4]), "forbidden", "[{n}] {out:?}");
-        assert_eq!(code(&out[5]), "property-final", "[{n}] {out:?}");
-        assert_eq!(code(&out[6]), "forbidden", "[{n}] {out:?}");
-        assert_eq!(out[7], "ok", "[{n}] {out:?}");
+        assert_eq!(out[5], "ok", "[{n}] {out:?}");
+        // A declared `final` or `acl` refusal ends the invocation.
+        for (ops, want) in [("rm once", "property-final"), ("rm locked", "forbidden")] {
+            let got = fx.probe("bob", "wrun", VerbKind::Action, &o, ops);
+            let ended = match &got {
+                Err(InvokeError::PropertyFinal(_)) => want == "property-final",
+                Err(InvokeError::Forbidden(_)) => want == "forbidden",
+                _ => false,
+            };
+            assert!(ended, "[{n}] {ops} ends the call: {got:?}");
+        }
         assert_eq!(fx.members(&o).await, json!({"b":"2","once":"v","locked":"x"}), "[{n}]");
         assert_eq!(fx.members(&other).await, json!({}), "[{n}]");
     }
@@ -2755,4 +2778,143 @@ fn ga_get_at_on_the_bound_path_is_fresh_cases() {
         ga_native_get_at_on_the_bound_path_reads_a_changed_holder,
         ga_native_get_at_on_the_bound_path_reads_a_shared_name_fresh_on_a_new_object,
     );
+}
+
+const HELD_NAMES: usize = 1024;
+const HELD_BYTES: usize = 1024 * 1024;
+
+/// `<op> r0` to `<op> r<n-1>`, one per line.
+fn removals(op: &str, n: usize) -> String {
+    (0..n).map(|i| format!("{op} r{i}")).collect::<Vec<_>>().join("\n")
+}
+
+/// The names one invocation removes are held until it commits, so they are bounded per object by the
+/// object's own property limit. A name already held costs nothing, `set` is not affected, and the
+/// removals taken before the refusal still commit.
+#[tokio::test(flavor = "multi_thread")]
+async fn removed_names_held_for_one_object_are_bounded_by_the_property_limit() {
+    for b in backends() {
+        let n = b.name;
+        let fx = Fx::new(b.store.clone(), false, None).await;
+        let o = fx.p("held-count");
+        fx.seed_raw(&o, json!({"keep":"1","r0":"1","r1023":"1","last":"1","once":"1","locked":"1"}));
+        let out =
+            fx.run("bob", "run", &o, &format!("{}\nrm last\nrm r0\nset late 1\nrm late", removals("rm", HELD_NAMES)));
+        assert!(out[..HELD_NAMES].iter().all(|l| l == "ok"), "[{n}] the object's own number of names fits");
+        assert_eq!(code(&out[HELD_NAMES]), "object-too-large", "[{n}] {}", out[HELD_NAMES]);
+        assert_eq!(out[HELD_NAMES + 1], "ok", "[{n}] a name already held");
+        assert_eq!(out[HELD_NAMES + 2], "ok", "[{n}] a set is not a removal");
+        assert_eq!(code(&out[HELD_NAMES + 3]), "object-too-large", "[{n}] a set name counts once removed");
+        // A declared refusal ends the invocation, so each is its own call, with the bound already full.
+        for (last, status, want) in
+            [("rm locked", StatusCode::FORBIDDEN, "forbidden"), ("rm once", StatusCode::CONFLICT, "property-final")]
+        {
+            let full = fx.p(&format!("held-{want}"));
+            fx.seed_raw(&full, json!({"r0":"1","once":"1","locked":"1"}));
+            fx.refused(&full, &format!("{}\n{last}", removals("rm", HELD_NAMES)), status, want).await;
+        }
+        let m = fx.stored(&o).expect("stored");
+        assert!(!m.contains_key("r0") && !m.contains_key("r1023"), "[{n}] the admitted removals committed");
+        assert!(["keep", "last", "late"].iter().all(|k| m.contains_key(*k)), "[{n}] a refused removal removes nothing");
+    }
+}
+
+/// Names a call sets and leaves set are not removals, so they use none of the bound.
+#[tokio::test(flavor = "multi_thread")]
+async fn names_left_set_do_not_use_the_removal_bound() {
+    for b in backends() {
+        let n = b.name;
+        let fx = Fx::new(b.store.clone(), false, None).await;
+        let o = fx.p("held-mixed");
+        fx.seed(&o, json!({"a":"1"})).await;
+        let sets = (0..600).map(|i| format!("set s{i} 1")).collect::<Vec<_>>().join("\n");
+        let out = fx.run("bob", "run", &o, &format!("{sets}\n{}", removals("rm", 600)));
+        assert!(out.iter().all(|l| l == "ok"), "[{n}] {:?}", out.iter().find(|l| *l != "ok"));
+        assert!(fx.stored(&o).expect("stored").contains_key("s599"), "[{n}]");
+    }
+}
+
+/// A removal that is not held leaves a pending create as it was: in view while a property is set, and
+/// not created once none is.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_unstorable_removal_leaves_a_pending_create_as_it_was() {
+    for b in backends() {
+        let n = b.name;
+        let fx = Fx::new(b.store.clone(), false, None).await;
+        let o = fx.p("held-free");
+        let long = "x".repeat(HELD_BYTES + 1);
+        let out = fx.run("bob", "run", &o, &format!("rm {long}\nset n 1\nrm {long}\nrm n\nrm {long}"));
+        assert_eq!(code(&out[0]), "not-found", "[{n}]");
+        assert_eq!(&out[1..4], ["ok", "ok", "ok"], "[{n}]");
+        assert_eq!(code(&out[4]), "not-found", "[{n}]");
+        assert!(fx.stored(&o).is_none(), "[{n}] no object was created");
+    }
+}
+
+/// A shared name is declared, so its removals are finite already and do not use the object's bound.
+#[tokio::test(flavor = "multi_thread")]
+async fn removed_names_of_shared_state_are_counted_apart_from_the_object() {
+    for b in backends() {
+        let n = b.name;
+        let fx = Fx::new(b.store.clone(), false, None).await;
+        let o = fx.p("held-shared");
+        fx.seed(&o, json!({"a":"1"})).await;
+        fx.run("bob", "run", &o, "set cnt 5");
+        let out = fx.run("bob", "run", &o, &format!("{}\nrm over\nrm cnt", removals("rm", HELD_NAMES)));
+        assert_eq!(code(&out[HELD_NAMES]), "object-too-large", "[{n}]");
+        assert_eq!(out[HELD_NAMES + 1], "ok", "[{n}]");
+        assert_eq!(fx.run("bob", "run", &o, "get cnt"), ["<none>"], "[{n}]");
+    }
+}
+
+/// A buffered foreign removal has the bound per foreign object.
+#[tokio::test(flavor = "multi_thread")]
+async fn atomic_removed_names_held_for_a_foreign_object_are_bounded() {
+    for b in backends() {
+        let n = b.name;
+        let fx = Fx::new(b.store.clone(), true, None).await;
+        let (home, p, q) = (fx.p("held-home"), fx.p("held-far"), fx.p("held-far2"));
+        for o in [&home, &p, &q] {
+            fx.seed(o, json!({"r0":"1","last":"1"})).await;
+        }
+        let ops = format!("{}\nrmat {p} last\nrmat {q} last", removals(&format!("rmat {p}"), HELD_NAMES));
+        let out = fx.run("bob", "run", &home, &ops);
+        assert!(out[..HELD_NAMES].iter().all(|l| l == "ok"), "[{n}]");
+        assert_eq!(code(&out[HELD_NAMES]), "object-too-large", "[{n}]");
+        assert_eq!(out[HELD_NAMES + 1], "ok", "[{n}] another object has its own bound");
+        let m = fx.stored(&p).expect("stored");
+        assert!(!m.contains_key("r0") && m.contains_key("last"), "[{n}]");
+        assert!(!fx.stored(&q).expect("stored").contains_key("last"), "[{n}]");
+    }
+}
+
+/// The names' text is bounded too. A name too long for any object to hold is not kept: its removal
+/// succeeds, has no effect and leaves the whole bound to the others.
+#[tokio::test(flavor = "multi_thread")]
+async fn removed_name_text_is_bounded_and_an_unstorable_name_is_not_held() {
+    for atomic in [false, true] {
+        for b in backends() {
+            let n = format!("{} atomic={atomic}", b.name);
+            let fx = Fx::new(b.store.clone(), atomic, None).await;
+            let (o, far) = (fx.p("held-text"), fx.p("held-text-far"));
+            fx.seed(&o, json!({"a":"1"})).await;
+            fx.seed(&far, json!({"a":"1"})).await;
+            for op in if atomic { vec!["rm".to_string(), format!("rmat {far}")] } else { vec!["rm".to_string()] } {
+                let long = |c: &str, len: usize| format!("{op} {}", c.repeat(len));
+                let ops = [
+                    long("x", HELD_BYTES + 1),
+                    long("y", HELD_BYTES + 1),
+                    long("z", HELD_BYTES - 1),
+                    format!("{op} a"),
+                    format!("{op} b"),
+                ]
+                .join("\n");
+                let out = fx.run("bob", "run", &o, &ops);
+                assert_eq!(&out[..4], ["ok", "ok", "ok", "ok"], "[{n}] {op}");
+                assert_eq!(code(&out[4]), "object-too-large", "[{n}] {op}");
+                assert!(out[4].len() < 300, "[{n}] the refusal does not quote the name");
+            }
+            assert!(!fx.stored(&o).expect("stored").contains_key("a"), "[{n}]");
+        }
+    }
 }

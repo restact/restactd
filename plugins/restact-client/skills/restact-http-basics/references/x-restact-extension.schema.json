@@ -75,6 +75,7 @@
         "verb-object-query",
         "object-self-path",
         "object-remove",
+        "object-delete",
         "object-set-subject",
         "put-null-removes",
         "typed-values",
@@ -82,6 +83,7 @@
         "object-binary",
         "object-binary-write",
         "object-binding",
+        "delete-refuse-cascade",
         "ancestor-creation-guard",
         "object-policy",
         "object-policy-read",
@@ -131,7 +133,10 @@
         "verb-schemas",
         "verb-owned-by-caller",
         "verb-http-handler",
+        "verb-http-query",
         "webhook-verification",
+        "verb-relative-location",
+        "request-api-root",
         "invocation-write-scope"
       ]
     },
@@ -146,6 +151,13 @@
           "type": "array",
           "maxItems": 16,
           "items": { "type": "string", "pattern": "^[a-z0-9!#$%&'*+.^_`|~-]+$" },
+          "uniqueItems": true
+        },
+        "requestQuery": {
+          "description": "The query parameter names the verb declared with `request_query` (feature `verb-http-query`), in declaration order, then `*` when the verb accepts and drops undeclared names (it still cannot read them). A call naming any other parameter is refused 400 `invalid-input`, except `input` on a function. Empty when the verb declared none; absent when the server does not advertise the token. A name is 1 to 64 characters of `A-Za-z0-9._~-`, never starting with `_` and never `input` or `access_token`.",
+          "type": "array",
+          "maxItems": 17,
+          "items": { "type": "string", "pattern": "^(\\*|(?!_)(?!input$)(?!access_token$)[A-Za-z0-9._~-]{1,64})$" },
           "uniqueItems": true
         },
         "produces": {
@@ -634,6 +646,26 @@
                 ]
               }
             }
+          }
+        },
+        {
+          "$comment": "A server MUST NOT advertise verb-http-query without verb-http-handler.",
+          "if": {
+            "required": ["features"],
+            "properties": { "features": { "contains": { "const": "verb-http-query" } } }
+          },
+          "then": {
+            "properties": { "features": { "contains": { "const": "verb-http-handler" } } }
+          }
+        },
+        {
+          "$comment": "A server MUST NOT advertise verb-relative-location or request-api-root without verb-http-handler.",
+          "if": {
+            "required": ["features"],
+            "properties": { "features": { "contains": { "enum": ["verb-relative-location", "request-api-root"] } } }
+          },
+          "then": {
+            "properties": { "features": { "contains": { "const": "verb-http-handler" } } }
           }
         }
       ],

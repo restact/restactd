@@ -3,10 +3,14 @@
 #[macro_use]
 #[path = "../common/batch.rs"]
 pub(crate) mod batch;
+#[path = "../common/bloat_log.rs"]
+pub(crate) mod bloat_log;
 #[path = "../support/bound_port.rs"]
 pub(crate) mod bound_port;
 #[path = "../common/drained.rs"]
 pub(crate) mod drained;
+#[path = "../common/kill_on_drop.rs"]
+pub(crate) mod kill_on_drop;
 #[path = "../common/private_tempdir.rs"]
 pub(crate) mod private_tempdir;
 #[path = "../../src/tests/require_artifact.rs"]

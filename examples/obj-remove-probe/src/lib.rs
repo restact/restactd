@@ -9,14 +9,26 @@
 //!   setat <path> <name> <value>       -> ok
 //!   getat <path> <name>               -> value | <none>
 //!   rmat <path> <name>                -> ok            (object.remove-at)
+//!   del                               -> ok            (object.delete)
+//!   delat <path>                      -> ok            (object.delete-at)
+//!   rmb                               -> ok            (object.remove-bytes)
+//!   rmbat <path>                      -> ok            (object.remove-bytes-at)
+//!   getb                              -> <none> | bytes:<len>:<content-type>   (object.get-bytes)
+//!   getbat <path>                     -> as getb       (object.get-bytes-at)
+//!   setb <content-type> <text...>     -> ok            (object.set-bytes)
+//!   setbat <path> <content-type> <text...> -> ok       (object.set-bytes-at)
 //!   setatif <path> <name> <value> <expected|->  -> ok  (`-` is expected = none)
 //!   shape                             -> props=[..]
 //!   fail                              -> the invocation returns an error
+//!   trap                              -> the invocation traps
 //!   call <route> <input...>           -> the callee's output | ERR:<code>:<message>  (compose.invoke)
+//!                                        `;;` in <input> becomes a newline, so one call sends the callee a
+//!                                        script of several commands: `call p:v set x 1;;del`
 //!   raise <code> <message...>         -> the invocation returns that error (code and message verbatim)
 //!
 //! It is built from this repo's `wit/` with cargo-component (`scripts/build-examples.sh`),
-//! and does not build against a `wit/object.wit` that lacks `remove` and `remove-at`.
+//! and does not build against a `wit/object.wit` that lacks `remove`, `remove-at`, `delete`, `delete-at`,
+//! `remove-bytes` and `remove-bytes-at`.
 #[rustfmt::skip]
 #[allow(warnings)]
 mod bindings;
@@ -41,6 +53,13 @@ fn line_err(e: object::InvocationError) -> String {
     format!("ERR:{}:{}", e.code, e.message)
 }
 
+fn bytes_line(v: Option<(String, Vec<u8>)>) -> String {
+    match v {
+        Some((ct, b)) => format!("bytes:{}:{ct}", b.len()),
+        None => "<none>".to_string(),
+    }
+}
+
 fn unit(r: Result<(), object::InvocationError>) -> String {
     match r {
         Ok(()) => "ok".to_string(),
@@ -63,13 +82,27 @@ impl Guest for Component {
                 "setat" => unit(object::set_at(arg(1), arg(2), &tx(arg(3)))),
                 "getat" => object::get_at(arg(1), arg(2)).map_or_else(|| "<none>".into(), txt),
                 "rmat" => unit(object::remove_at(arg(1), arg(2))),
+                "del" => unit(object::delete()),
+                "delat" => unit(object::delete_at(arg(1))),
+                "rmb" => unit(object::remove_bytes()),
+                "rmbat" => unit(object::remove_bytes_at(arg(1))),
+                "getb" => bytes_line(object::get_bytes()),
+                "getbat" => bytes_line(object::get_bytes_at(arg(1))),
+                "setb" => {
+                    let text = w.get(2..).map(|r| r.join(" ")).unwrap_or_default();
+                    unit(object::set_bytes(arg(1), text.as_bytes()))
+                }
+                "setbat" => {
+                    let text = w.get(3..).map(|r| r.join(" ")).unwrap_or_default();
+                    unit(object::set_bytes_at(arg(1), arg(2), text.as_bytes()))
+                }
                 "setatif" => {
                     let expected = if arg(4) == "-" { None } else { Some(tx(arg(4))) };
                     unit(object::set_at_if(arg(1), arg(2), &tx(arg(3)), expected.as_ref()))
                 }
                 "shape" => format!("props=[{}]", object::shape().properties.join(",")),
                 "call" => {
-                    let input = w.get(2..).map(|r| r.join(" ")).unwrap_or_default();
+                    let input = w.get(2..).map(|r| r.join(" ")).unwrap_or_default().replace(";;", "\n");
                     match compose::invoke(arg(1), input.as_bytes()) {
                         Ok(b) => String::from_utf8_lossy(&b).into_owned(),
                         Err(e) => line_err(e),
@@ -80,6 +113,7 @@ impl Guest for Component {
                     return Err(InvocationError { code: arg(1).into(), message });
                 }
                 "fail" => return Err(InvocationError { code: "probe-failed".into(), message: "asked to fail".into() }),
+                "trap" => std::process::abort(),
                 other => format!("ERR:invalid-input:unknown command {other}"),
             };
             out.push(res);

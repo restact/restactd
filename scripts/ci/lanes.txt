@@ -53,12 +53,14 @@ B|worker-env|./scripts/worker-env-test.sh
 B|quota-deploy|./scripts/quota-deploy-test.sh
 B|component-limits|./scripts/component-limits-test.sh
 B|egress|./scripts/egress-test.sh
+B|llm|RESTACT_REQUIRE_JS=1 RESTACT_REQUIRE_PY=1 ./scripts/llm-test.sh
 B|oidc|./scripts/oidc-test.sh
 B|webhook|RESTACT_REQUIRE_JS=1 ./scripts/webhook-test.sh
 
 # --- lane C: the restact CLI, the mcp bridge, Python, and host-boot suites for balance -----------
 C|cli-test|RESTACT_REQUIRE_JS=1 RESTACT_REQUIRE_PY=1 RESTACT_REQUIRE_DEMO=1 RESTACT_CLI_TEST_NO_BUILD=1 ./scripts/cli-test.sh
 C|cas|RESTACT_REQUIRE_JS=1 RESTACT_REQUIRE_PY=1 ./scripts/cas-test.sh
+C|object-delete|RESTACT_REQUIRE_JS=1 ./scripts/object-delete-test.sh
 C|py-parity|./scripts/py-parity-test.sh
 C|binary|./scripts/binary-test.sh
 C|auth|./scripts/auth-test.sh

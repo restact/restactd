@@ -24,6 +24,44 @@ pub(crate) async fn body_limit_problem_middleware(
     resp
 }
 
+/// A status whose response has no body, so an empty one says nothing about a length (RFC 9110 §8.6).
+pub(crate) fn is_bodyless(status: StatusCode) -> bool {
+    status.is_informational() || matches!(status, StatusCode::NO_CONTENT | StatusCode::NOT_MODIFIED)
+}
+
+/// After every layer, axum gives a body of exact size a `Content-Length`, `0` on an empty `204` or `304`. So the body
+/// of a bodyless status states no size; hyper adds none for those either. A `304` may state the `200`'s length, and a
+/// `1xx` or `204` may state none.
+pub(crate) async fn bodyless_length_middleware(req: axum::extract::Request, next: axum::middleware::Next) -> Response {
+    let mut resp = next.run(req).await;
+    if !is_bodyless(resp.status()) {
+        return resp;
+    }
+    if resp.status() != StatusCode::NOT_MODIFIED {
+        resp.headers_mut().remove(axum::http::header::CONTENT_LENGTH);
+    }
+    resp.map(|_| axum::body::Body::new(UnsizedEmpty))
+}
+
+/// An empty body that does not say it is zero bytes long.
+struct UnsizedEmpty;
+
+impl http_body::Body for UnsizedEmpty {
+    type Data = axum::body::Bytes;
+    type Error = std::convert::Infallible;
+
+    fn poll_frame(
+        self: std::pin::Pin<&mut Self>,
+        _: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Option<Result<http_body::Frame<Self::Data>, Self::Error>>> {
+        std::task::Poll::Ready(None)
+    }
+
+    fn is_end_stream(&self) -> bool {
+        true
+    }
+}
+
 tokio::task_local! {
     /// ADR-0109 D4: whether the router serving this request recognises delegated
     /// tokens. Set by [`build_router_assembled`]'s layer; absent (outside any
@@ -157,7 +195,7 @@ enum CorsList {
 
 /// The REST:ACT CORS Header Fields registry (restact/restact, `registries/cors-header-fields.md`), the one source
 /// of both lists (ADR-0213): (field, list, the feature token the row binds under; `None` binds every host).
-/// `restact-warning` is this host's own field, which the registry lets a server add. `content-disposition` binds every
+/// The registry lets a server add fields: `restact-warning` is this host's own. `content-disposition` binds every
 /// host, not its registry token: script-capable blobs and verb output carry it without that feature.
 const CORS_FIELDS: &[(&str, CorsList, Option<&str>)] = &[
     ("authorization", CorsList::Allow, None),
@@ -168,6 +206,9 @@ const CORS_FIELDS: &[(&str, CorsList, Option<&str>)] = &[
     ("prefer", CorsList::Allow, None),
     (crate::write_scope::FIELD, CorsList::Allow, Some("invocation-write-scope")),
     ("last-event-id", CorsList::Allow, Some("event-subscriptions")),
+    ("mcp-protocol-version", CorsList::Allow, Some("mcp-facet")),
+    ("mcp-method", CorsList::Allow, Some("mcp-facet")),
+    ("mcp-name", CorsList::Allow, Some("mcp-facet")),
     ("etag", CorsList::Expose, None),
     ("location", CorsList::Expose, None),
     ("retry-after", CorsList::Expose, None),

@@ -32,7 +32,7 @@ V=1.2.3
 
 mkdir -p "$TMP/bin"
 printf '#!/bin/sh\nexit 0\n' > "$TMP/bin/docker"; chmod +x "$TMP/bin/docker"
-setup() { # setup DIR : a scratch checkout with stubs around the real build-target.sh and package.sh
+setup() { # setup DIR [CRATE_VERSION] : a scratch checkout with stubs around the real build-target.sh and package.sh
   local d="$1"
   mkdir -p "$d/scripts/release" "$d/runners" "$d/fixtures" "$d/dist"
   cp "$HERE/build-target.sh" "$HERE/package.sh" "$d/scripts/release/"
@@ -51,11 +51,11 @@ for a in "$@"; do case "$a" in *.tar.gz) [ -f "$a" ] || { echo "smoke: $a missin
 exit "${SMOKE_RC:-0}"
 S
   chmod +x "$d"/scripts/release/*.sh
-  printf '[workspace.package]\nversion = "%s"\n' "$V" > "$d/Cargo.toml"
+  printf '[workspace.package]\nversion = "%s"\n' "${2:-$V}" > "$d/Cargo.toml"
   mkdir -p "$d/sdk/js" "$d/sdk/python"; echo 'declare const obj: unknown;' > "$d/sdk/js/restact.d.ts"; echo 'declare function atob(s: string): string;' > "$d/sdk/js/restact-web.d.ts"; echo 'obj: object' > "$d/sdk/python/restact.pyi"; echo 'from restact import obj' > "$d/sdk/python/__builtins__.pyi"
   printf 'readme\n' > "$d/README.md"; printf '# Changelog\n' > "$d/CHANGELOG.md"; printf 'licence\n' > "$d/LICENSE"
   printf 'js\n' > "$d/runners/js_runner.wasm"; printf 'py\n' > "$d/runners/py_runner.wasm"; printf 'aa  js_runner.wasm\nbb  py_runner.wasm\n' > "$d/runners/SHA256SUMS"
-  for f in demo.wasm word_count.wasm netizen.wasm http_probe.wasm obj_probe_wscope_sdk.wasm obj_probe_sdk.wasm bytes_sdk.wasm counter.js; do echo "$f" > "$d/fixtures/$f"; done
+  for f in demo.wasm word_count.wasm netizen.wasm http_probe.wasm http_probe_query.wasm obj_probe_wscope_sdk.wasm obj_probe_sdk.wasm bytes_sdk.wasm counter.js; do echo "$f" > "$d/fixtures/$f"; done
   mkdir -p "$d/release/notices"
   for n in restactd restactd-full restact restact-conformance; do printf 'notices %s\n' "$n" > "$d/release/notices/$n-$HOST.txt"; done
   (cd "$d" && git init -q . && git -c user.email=a@b -c user.name=n add -A && git -c user.email=a@b -c user.name=n commit -qm x)
@@ -81,7 +81,7 @@ FIXTURES_DIR="$TMP/nofix" bt "$S1" "$HOST" "$V"
 if [ "$RC" -ne 0 ] && printf '%s' "$ERR" | grep -q "$TMP/nofix" && [ ! -s "$TMP/log" ]; then ok "missing fixtures are refused, naming the directory, before any build"; else bad "missing fixtures are refused" "rc=$RC err=[$ERR]"; fi
 
 # Each fixture the conformance tarball carries is required, so a missing one is refused before any build.
-for fx in obj_probe_wscope_sdk.wasm obj_probe_sdk.wasm bytes_sdk.wasm; do
+for fx in http_probe_query.wasm obj_probe_wscope_sdk.wasm obj_probe_sdk.wasm bytes_sdk.wasm; do
   SF="$TMP/sf-$fx"; setup "$SF"; rm "$SF/fixtures/$fx"
   bt "$SF" "$HOST" "$V"
   if [ "$RC" -ne 0 ] && printf '%s' "$ERR" | grep -q "$fx" && [ ! -s "$TMP/log" ]; then ok "a missing $fx fixture is refused, naming it, before any build"; else bad "a missing $fx fixture is refused before any build" "rc=$RC err=[$ERR] log=[$(head -2 "$TMP/log")]"; fi
@@ -167,6 +167,31 @@ if [ "$RC" -eq 0 ] && [ -s "$S8/dist/restact-conformance-v$NV.3-$HOST.tar.gz" ];
 S9="$TMP/s9"; setup "$S9"
 bt "$S9" "$HOST" "1.2.3-beta.1"
 if [ "$RC" -ne 0 ] && [ ! -s "$TMP/log" ]; then ok "a non-nightly prerelease label is refused before any build"; else bad "a non-nightly prerelease label is refused before any build" "rc=$RC log=[$(cat "$TMP/log")]"; fi
+
+# On a release-candidate crate the nightly is <crate>.nightly.D[.N]: dots, so it sorts between rc.N and rc.N+1. The
+# binaries are stamped with the whole crate version, rc label included. The two shapes never mix.
+CV="$V-rc.1"; RNV="$CV.nightly.20261112"
+R1="$TMP/r1"; setup "$R1" "$CV"
+for goodv in "$CV" "$RNV" "$RNV.2" "$RNV.17"; do
+  bt "$R1" --check "$HOST" "$goodv"
+  [ "$RC" -eq 0 ] && ok "rc crate: --check accepts $goodv" || bad "rc crate: --check accepts $goodv" "rc=$RC $ERR"
+done
+for badv in "$CV-nightly.20261112" "$V-nightly.20261112" "$V-rc.2.nightly.20261112" "$V.nightly.20261112" "$CV.nightly" "$CV.nightly." "$CV.nightly.2026111" \
+            "$CV.nightly.202611123" "$CV.nightly.20261112.0" "$CV.nightly.20261112.01" "$CV.nightly.20261112.2.3" "$CV.nightly.20261112x" "$CV.Nightly.20261112"; do
+  bt "$R1" --check "$HOST" "$badv"
+  if [ "$RC" -ne 0 ] && printf '%s' "$ERR" | grep -q 'build-target\|usage'; then ok "rc crate: --check refuses $badv"; else bad "rc crate: --check refuses $badv" "rc=$RC err=[$ERR]"; fi
+done
+bt "$S6" --check "$HOST" "$V-rc.1.nightly.20261112"
+if [ "$RC" -ne 0 ] && printf '%s' "$ERR" | grep -q 'build-target:'; then ok "a plain crate refuses $V-rc.1.nightly.20261112"; else bad "a plain crate refuses $V-rc.1.nightly.20261112" "rc=$RC err=[$ERR]"; fi
+
+R2="$TMP/r2"; setup "$R2" "$CV"
+bt "$R2" "$HOST" "$RNV.2"
+[ "$RC" -eq 0 ] && ok "rc crate: a nightly build exits 0" || bad "rc crate: a nightly build exits 0" "rc=$RC $ERR"
+n=0; for p in restactd restactd-full restact restact-conformance; do [ -s "$R2/dist/$p-v$RNV.2-$HOST.tar.gz" ] && n=$((n + 1)); done
+[ "$n" -eq 4 ] && ok "rc crate: the four tarballs carry the full nightly label" || bad "rc crate: the four tarballs carry the full nightly label" "$(ls "$R2/dist")"
+case "$HOST" in *linux*) builder=build-linux ;; *) builder=build-binaries ;; esac
+if grep -q "^$builder.sh .*--release-version $CV\( \|\$\)" "$TMP/log" && ! grep -q -- "--release-version [^ ]*nightly" "$TMP/log"; then ok "rc crate: a nightly is stamped with $CV, not the plain or the nightly version"; else bad "rc crate: a nightly is stamped with $CV, not the plain or the nightly version" "$(cat "$TMP/log")"; fi
+if grep -q "^smoke.sh .*restactd-v$RNV.2-$HOST.tar.gz --flavour slim" "$TMP/log" && grep -q "^smoke.sh .*restactd-full-v$RNV.2-$HOST.tar.gz --flavour full" "$TMP/log"; then ok "rc crate: both flavours of the nightly are smoked"; else bad "rc crate: both flavours of the nightly are smoked" "$(cat "$TMP/log")"; fi
 
 printf '\n%d passed, %d failed\n' "$pass" "$fail"
 [ "$fail" -eq 0 ]

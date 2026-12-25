@@ -17,8 +17,8 @@
 #   then the published commands against a fresh host: the README's hello function, the `pages/{id}:visit` action twice and
 #   `restact get`, `restact discover`, and the agent walkthrough's `restact mcp` bridge over stdio (tools/list, the bound verb's
 #   tool called twice, get_object, call_action). The archives' checksums are checked at publish (the verify stage), not here.
-# A `*-dev` tarball (built without RESTACT_RELEASE_VERSION) reports the version token `dev`; a `X.Y.Z-nightly.D[.N]` one
-# reports X.Y.Z, the crate version it was stamped with.
+# A `*-dev` tarball (built without RESTACT_RELEASE_VERSION) reports the version token `dev`. A nightly reports the crate
+# version it was stamped with: X.Y.Z for `X.Y.Z-nightly.D[.N]`, X.Y.Z-rc.N for `X.Y.Z-rc.N.nightly.D[.N]`.
 # Portable to macOS: bash 3.2, POSIX tools, sha256 through python3, never pkill: only the pids started here are killed.
 set -u
 # Every $0 lookup stays above the first cd: build-target.sh runs this by a relative path.
@@ -97,9 +97,9 @@ vline="$("$bin" --version 2>&1)"
 echo "version line: $vline"
 vtok="$(printf '%s\n' "$vline" | awk '{print $2}')"
 want_tok="$version"
-nightly_re='^[0-9]+\.[0-9]+\.[0-9]+-nightly\.[0-9]{8}(\.[1-9][0-9]*)?$'
+nightly_re='^([0-9]+\.[0-9]+\.[0-9]+)(-|(-rc\.(0|[1-9][0-9]*))\.)nightly\.[0-9]{8}(\.[1-9][0-9]*)?$'
 case "$version" in *-dev) want_tok=dev ;; esac
-if [[ "$version" =~ $nightly_re ]]; then want_tok="${version%%-nightly.*}"; fi
+if [[ "$version" =~ $nightly_re ]]; then want_tok="${BASH_REMATCH[1]}${BASH_REMATCH[3]}"; fi
 if [ "$vtok" = "$want_tok" ]; then ok "version token is $want_tok"; else bad "version token '$vtok' differs from the tarball's $version (want $want_tok)"; fi
 got_commit="$(printf '%s\n' "$vline" | tr ' ' '\n' | sed -n 's/^commit=//p')"
 case "$version" in

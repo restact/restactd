@@ -62,6 +62,7 @@ const SPEC_HEADINGS: &[(&str, &[&str])] = &[
             "Refusing a caller who may not read",
             "Verb code: source and executable",
             "Verb declaration (deployment profile)",
+            "The reference upload",
             "Capability Model",
             "The guest contract (WIT)",
             "Caller Identity",
@@ -189,6 +190,7 @@ const SPEC_HEADINGS: &[(&str, &[&str])] = &[
             "The guest contract",
             "Deployment parameters",
             "Request access",
+            "Declared query parameters",
             "Response control",
             "Status",
             "Response header fields",
@@ -240,9 +242,17 @@ const LEGACY_IDS: &[&str] = &[
     "AUTHZ/ANON-401",
     "AUTHZ/ASYNC-OWNER",
     "AUTHZ/BADTOKEN-401",
+    "AUTHZ/DATAPLANE-QUERY",
+    "OPT/ACCESSOR-QUERY-01",
+    "OPT/DATAPLANE-QUERY-01",
+    "OPT/DATAPLANE-QUERY-02",
+    "OPT/DATAPLANE-QUERY-03",
+    "OPT/OBJLIST-QUERY-01",
     "AUTHZ/BORN-PRIVATE",
     "AUTHZ/CAS-NONREADER",
     "AUTHZ/CASCADE-FAILCLOSED",
+    "AUTHZ/CASCADE-PARITY",
+    "AUTHZ/CASCADE-REFUSE-PARITY",
     "AUTHZ/COND-VERB-AUTHZ-FIRST",
     "AUTHZ/COND-VERB-CODE",
     "AUTHZ/COND-VERB-FACETS",
@@ -277,6 +287,8 @@ const LEGACY_IDS: &[&str] = &[
     "AUTHZ/DELEG-REGISTRATION",
     "AUTHZ/DELEG-REVOKE",
     "AUTHZ/DELEG-ROLLBACK-RESTAMP",
+    "AUTHZ/DELEG-SECRET-COMPOSE",
+    "AUTHZ/DELEG-SECRET-FACET",
     "AUTHZ/DELEG-SECRET-VALUE",
     "AUTHZ/DELEG-SUBTOKEN-NOT-A-PATH-IN",
     "AUTHZ/DELEG-TRACES",
@@ -326,16 +338,29 @@ const LEGACY_IDS: &[&str] = &[
     "OPT/JSG-ERR-MALFORMED-CODE",
     "OPT/JSG-ERR-OWN-CODE",
     "OPT/JSG-ERR-RETHROW",
+    "OPT/JSG-ERR-SCRIPT-ERROR-CODE",
     "OPT/JSG-ERR-SERVER-CODE",
     "OPT/JSG-ERR-THROW",
+    "OPT/JSG-ERR-UNCLOSED-TAG",
     "OPT/JSG-HANDLE-ABSENT",
     "OPT/JSG-HANDLE-APPLY",
+    "OPT/JSG-HANDLE-NOT-FUNCTION",
     "OPT/JSG-HANDLE-REFUSED",
+    "OPT/JSG-HANDLE-SYMBOL-KEY",
     "OPT/JSG-HTTP-HANDLE",
     "OPT/JSG-HTTP-INVOKE",
     "OPT/JSG-INPUT-EMPTY",
     "OPT/JSG-INPUT-UTF8",
     "OPT/JSG-INVOKE",
+    "OPT/JSG-JOBS-AFTER-READ",
+    "OPT/JSG-JOBS-ENTRY-THROWS",
+    "OPT/JSG-JOBS-HANDLE",
+    "OPT/JSG-JOBS-HANDLED",
+    "OPT/JSG-JOBS-JOB-THROWS",
+    "OPT/JSG-JOBS-ORDER",
+    "OPT/JSG-JOBS-RUN",
+    "OPT/JSG-JOBS-TOP-LEVEL",
+    "OPT/JSG-JOBS-UNHANDLED",
     "OPT/JSG-PLAIN-HANDLE",
     "OPT/JSG-RETURN-BYTES",
     "OPT/JSG-RETURN-JSON",
@@ -347,8 +372,10 @@ const LEGACY_IDS: &[&str] = &[
     "OPT/PYG-ERR-MALFORMED-CODE",
     "OPT/PYG-ERR-OWN-CODE",
     "OPT/PYG-ERR-RETHROW",
+    "OPT/PYG-ERR-SCRIPT-ERROR-CODE",
     "OPT/PYG-ERR-SERVER-CODE",
     "OPT/PYG-ERR-THROW",
+    "OPT/PYG-ERR-UNCLOSED-TAG",
     "OPT/PYG-HANDLE-ABSENT",
     "OPT/PYG-HANDLE-APPLY",
     "OPT/PYG-HANDLE-REFUSED",
@@ -413,6 +440,7 @@ const LEGACY_IDS: &[&str] = &[
     "CORE/ADDR-03",
     "CORE/ADDR-04",
     "CORE/ADDR-05",
+    "CORE/ADDR-06",
     "CORE/CALLS-SCHEME-01",
     "CORE/PATH-UTF8-01",
     "CORE/PATH-UTF8-02",
@@ -445,14 +473,21 @@ const LEGACY_IDS: &[&str] = &[
     "CORE/OBJBIND-TOKEN",
     "CORE/QINPUT-01",
     "CORE/QINPUT-02",
+    "CORE/QUERY-01",
+    "CORE/QUERY-02",
+    "CORE/QUERY-03",
+    "CORE/QUERY-04",
     "CORE/RES-01",
     "CORE/RES-02",
+    "CORE/WILDCARD-NAME-01",
+    "OPT/WILDCARD-PROP-01",
     "CORE/RES-03",
     "CORE/RES-04",
     "CORE/RES-05",
     "CORE/RESERVED-DELEG-AUD-01",
     "CORE/RESERVED-READSET-01",
     "CORE/VPROP-HEAD",
+    "CORE/VPROP-QUERY",
     "DISC/IDENTITY-CONSISTENCY",
     "DISC/REFERENCE-DEPLOYMENT",
     "DISC/VERB-SUB-READ-GATE",
@@ -505,6 +540,12 @@ const LEGACY_IDS: &[&str] = &[
     "OPT/CODE-02",
     "OPT/CODE-03",
     "OPT/CODE-04",
+    "OPT/CODE-OVERRIDE-01",
+    "OPT/CODE-OVERRIDE-02",
+    "OPT/CODE-OVERRIDE-03",
+    "OPT/CODE-OVERRIDE-04",
+    "OPT/CODE-OVERRIDE-05",
+    "OPT/CODE-OVERRIDE-06",
     "OPT/COMP-01",
     "OPT/COMP-02",
     "OPT/COMP-03",
@@ -535,6 +576,9 @@ const LEGACY_IDS: &[&str] = &[
     "OPT/DATAPROP-01",
     "OPT/DATAPROP-02",
     "OPT/DATAPROP-03",
+    "OPT/DATAPROP-ABORT-JS",
+    "OPT/DATAPROP-ABORT-PY",
+    "OPT/DATAPROP-ADDUP-01",
     "OPT/DATAPROP-NARROW-01",
     "OPT/DATAPROP-NARROW-02",
     "OPT/DATAPROP-NARROW-03",
@@ -554,13 +598,20 @@ const LEGACY_IDS: &[&str] = &[
     "OPT/EVENT-REPLAY-AUTHZ-FLOOR",
     "OPT/EVENT-RESERVED-NAMES",
     "OPT/EVENT-SSE-GATE",
+    "OPT/FAILDETAIL-ASYNC",
+    "OPT/FAILDETAIL-COMPOSED",
+    "OPT/FAILDETAIL-JS",
+    "OPT/FAILDETAIL-PY",
+    "OPT/FAILDETAIL-TRAP",
     "OPT/FNCOND-ACCESSOR-01",
     "OPT/HOOK-BINARY",
     "OPT/HOOK-NO-FAIL-TRIGGER",
     "OPT/HOOK-ONCREATE",
     "OPT/HOOK-READ-GATE",
+    "OPT/HOOK-CHAIN-BOUND",
     "OPT/HOOKNAME-01",
     "OPT/HTTPV-ABSENT",
+    "OPT/HTTPV-API-ROOT",
     "OPT/HTTPV-ASYNC",
     "OPT/HTTPV-CACHING",
     "OPT/HTTPV-COMMIT",
@@ -574,25 +625,39 @@ const LEGACY_IDS: &[&str] = &[
     "OPT/HTTPV-IDEMPOTENCY",
     "OPT/HTTPV-LOCATION",
     "OPT/HTTPV-LOCATION-GRANT",
+    "OPT/HTTPV-LOCATION-RELATIVE",
     "OPT/HTTPV-MCP-BINARY",
     "OPT/HTTPV-MCP-RESPONSE",
     "OPT/HTTPV-REQUEST-ACCESS",
+    "OPT/HTTPV-QUERY-DEPLOY",
+    "OPT/HTTPV-QUERY-DISCOVERY",
+    "OPT/HTTPV-QUERY-FRAMES",
+    "OPT/HTTPV-QUERY-READ",
+    "OPT/HTTPV-QUERY-REFUSE",
+    "OPT/HTTPV-QUERY-STAR",
     "OPT/HTTPV-REQUEST-FRAMES",
     "OPT/HTTPV-SCRIPT-NO-HTTP-TRAPS",
     "OPT/HTTPV-SETTER-STICKY",
     "OPT/HTTPV-STATUS-BASELINE",
     "OPT/HTTPV-STATUS-REFUSED",
+    "OPT/IDEM-IN-FLIGHT",
+    "OPT/IDEM-ASYNC",
+    "OPT/DEPLOY-UNKNOWN-PARAM",
+    "OPT/DEPLOY-KIND-REQUIRED",
     "OPT/SECRETS-BIRTH-POLICY",
     "OPT/SECRETS-PUT-VALUE",
     "OPT/SECRETS-SEAL",
+    "OPT/SECRETS-SEAL-COMPOSE",
     "OPT/SECRETS-SEAL-DEPLOY",
     "OPT/SECRETS-SEAL-DISCOVERY",
     "OPT/SECRETS-SEAL-FACET",
     "OPT/SECRETS-SEAL-IFVERSION",
     "OPT/SECRETS-SEAL-OFF-MOUNT",
+    "OPT/SECRETS-SEAL-QUERY",
     "OPT/SECRETS-SEAL-REFUSALS",
     "OPT/SECRETS-SEAL-REGISTRATION",
     "OPT/WEBHOOK-GITHUB",
+    "OPT/WEBHOOK-IN-FLIGHT",
     "OPT/WEBHOOK-METHOD",
     "OPT/WEBHOOK-SLACK",
     "OPT/WEBHOOK-STANDARD",
@@ -617,10 +682,19 @@ const LEGACY_IDS: &[&str] = &[
     "OPT/OBJACCESS-INHERIT-01",
     "OPT/OBJACCESS-SCOPE-01",
     "OPT/OBJACCESS-GRANT-01",
+    "OPT/DELETE-REFUSE-CASCADE",
     "OPT/OBJBIND-01",
     "OPT/OBJBIND-CASCADE",
+    "OPT/OBJBIND-ELEVATED-DELETE",
     "OPT/OBJBIND-GATE",
     "OPT/OBJBIND-LEADING-WILDCARD",
+    "OPT/OBJDELETE-01",
+    "OPT/OBJDELETE-AUTHORITY",
+    "OPT/OBJDELETE-FUNCTION",
+    "OPT/OBJDELETE-NOTFOUND",
+    "OPT/OBJDELETE-PATTERN",
+    "OPT/OBJDELETE-READ",
+    "OPT/OBJDELETE-STRICT",
     "OPT/OBJLIST-01",
     "OPT/OBJLIST-PREFIX-01",
     "OPT/OBJLIST-TOKEN-01",
@@ -634,6 +708,7 @@ const LEGACY_IDS: &[&str] = &[
     "OPT/OBJQUERY-ORDER-02",
     "OPT/OBJQUERY-PREFIX-01",
     "OPT/OBJREMOVE-01",
+    "OPT/OBJREMOVEBYTES-01",
     "OPT/OBJSHAPE-COMMITTED-01",
     "OPT/OBJWRITE-RESERVED-NAME",
     "OPT/OPENAPI-01",
@@ -680,10 +755,12 @@ const LEGACY_IDS: &[&str] = &[
     "REC/IDEM-01",
     "REG/OUTCOMES",
     "REG/SCHEDULE-CRUD",
+    "REG/SCHEDULE-DUE-AT",
     "REG/SCHEDULE-STRICT",
     "REG/SUBSCRIPTION-FIRES",
     "REG/SUBSCRIPTION-PUBLISHER",
     "REG/SUBSCRIPTION-PUBLISHER-HOST",
+    "REG/SUBSCRIPTION-STRICT",
 ];
 
 /// RD2 renames exactly these three (the checks that test moving features).
@@ -700,7 +777,9 @@ fn runner_source() -> String {
     match src.split_once("#[cfg(test)]\nmod tests") {
         // The groups in their own files register ids at their call sites like any other.
         Some((head, _)) => {
-            [head, include_str!("write_scope.rs"), include_str!("guest_contract.rs")].join("\n").replace("\r\n", "\n")
+            [head, include_str!("write_scope.rs"), include_str!("guest_contract.rs"), include_str!("failure_detail.rs")]
+                .join("\n")
+                .replace("\r\n", "\n")
         }
         None => panic!("the test module marker moved; update runner_source"),
     }
@@ -831,6 +910,7 @@ fn document_and_section_mappings() {
         ("CORE/QINPUT-02", "Verb invocation (the bare verb)"),
         ("CORE/META-ENTRY", "Verb properties (the program itself)"),
         ("CORE/VPROP-HEAD", "Verb properties (the program itself)"),
+        ("CORE/VPROP-QUERY", "Verb properties (the program itself)"),
         ("CORE/RESERVED-READSET-01", "Extension specifications"),
         ("CORE/RESERVED-DELEG-AUD-01", "Extension specifications"),
         ("CORE/LIM-01", "Resource Limits"),
@@ -844,15 +924,18 @@ fn document_and_section_mappings() {
         assert!(Profile::Core.includes(id), "--profile core must run {id}");
     }
 
-    // Delegation rows (34 AUTHZ/DELEG-* ids, three of them Mcp, + 3 recovery/subtoken rows), all excluded from core.
+    // Delegation rows (36 AUTHZ/DELEG-* ids, four of them Mcp, + 3 recovery/subtoken rows), all excluded from core.
     let deleg: Vec<&str> = LEGACY_IDS.iter().copied().filter(|id| id.starts_with("AUTHZ/DELEG-")).collect();
-    assert_eq!(deleg.len(), 34, "the base has 34 AUTHZ/DELEG-* checks");
+    assert_eq!(deleg.len(), 36, "the base has 36 AUTHZ/DELEG-* checks");
     for id in deleg {
         let want = match id {
             "AUTHZ/DELEG-CLIENT" | "AUTHZ/DELEG-CLIENT-SUBJECT" => "Client actors",
             "AUTHZ/DELEG-PROVENANCE" => "The provenance facet",
-            // The MCP draft defines these three (pinned in the mcp test below).
-            "AUTHZ/DELEG-MCP-READONLY" | "AUTHZ/DELEG-MCP-WRITE" | "AUTHZ/DELEG-MCP-REVOKE" => continue,
+            // The MCP draft defines these four (pinned in the mcp test below).
+            "AUTHZ/DELEG-MCP-READONLY"
+            | "AUTHZ/DELEG-MCP-WRITE"
+            | "AUTHZ/DELEG-MCP-REVOKE"
+            | "AUTHZ/DELEG-SECRET-FACET" => continue,
             _ => "Delegated tokens",
         };
         let r = row(id);
@@ -876,6 +959,7 @@ fn document_and_section_mappings() {
         ("CORE/ADDR-03", Doc::Core, "Grammar"),
         ("CORE/ADDR-04", Doc::Core, "Grammar"),
         ("CORE/ADDR-05", Doc::Core, "Grammar"),
+        ("CORE/ADDR-06", Doc::Core, "Grammar"),
         ("CORE/CONS-01", Doc::Core, "Consistency"),
         ("CORE/ERR-01", Doc::Core, "Errors"),
         ("OPT/OBJLIST-01", Doc::Objects, "Object collection listing"),
@@ -892,10 +976,11 @@ fn document_and_section_mappings() {
 /// The checks whose rule the MCP draft states are labelled with it: the delegated-token cells under
 /// its own "Delegated tokens" section, the sub-token refusal under the "Requests" paragraph of the
 /// facet section. The HTTP-verb MCP cells test http-verbs' own paragraph and stay there.
-const MCP_ROWS: [(&str, &str); 12] = [
+const MCP_ROWS: [(&str, &str); 13] = [
     ("AUTHZ/DELEG-MCP-READONLY", "Delegated tokens"),
     ("AUTHZ/DELEG-MCP-REVOKE", "Delegated tokens"),
     ("AUTHZ/DELEG-MCP-WRITE", "Delegated tokens"),
+    ("AUTHZ/DELEG-SECRET-FACET", "Model Context Protocol Facet"),
     ("AUTHZ/MCP-ANON-TOOL-ERROR", "Model Context Protocol Facet"),
     ("AUTHZ/MCP-BADTOKEN-401", "Model Context Protocol Facet"),
     ("AUTHZ/MCP-OPERATION-OWNER", "Model Context Protocol Facet"),
@@ -1039,8 +1124,9 @@ fn restactd_defined_rows_allowlist_and_profile_exclusion() {
 }
 
 /// The HTTP Verbs extension's checks, each with the section of `draft-byrd-restact-http-verbs-00`.
-const HTTP_VERB_ROWS: [(&str, &str); 22] = [
+const HTTP_VERB_ROWS: [(&str, &str); 30] = [
     ("OPT/HTTPV-ABSENT", "Feature tokens and absent servers"),
+    ("OPT/HTTPV-API-ROOT", "Request access"),
     ("OPT/HTTPV-ASYNC", "Other entries"),
     ("OPT/HTTPV-CACHING", "Caching and validators"),
     ("OPT/HTTPV-COMMIT", "The commit predicate"),
@@ -1054,10 +1140,17 @@ const HTTP_VERB_ROWS: [(&str, &str); 22] = [
     ("OPT/HTTPV-IDEMPOTENCY", "Other entries"),
     ("OPT/HTTPV-LOCATION", "The Location field"),
     ("OPT/HTTPV-LOCATION-GRANT", "The Location field"),
+    ("OPT/HTTPV-LOCATION-RELATIVE", "The Location field"),
     ("OPT/HTTPV-MCP-BINARY", "Other entries"),
     ("OPT/HTTPV-MCP-RESPONSE", "Other entries"),
     ("OPT/HTTPV-REQUEST-ACCESS", "Request access"),
     ("OPT/HTTPV-REQUEST-FRAMES", "Request access"),
+    ("OPT/HTTPV-QUERY-DEPLOY", "Declared query parameters"),
+    ("OPT/HTTPV-QUERY-DISCOVERY", "Declared query parameters"),
+    ("OPT/HTTPV-QUERY-FRAMES", "Declared query parameters"),
+    ("OPT/HTTPV-QUERY-READ", "Declared query parameters"),
+    ("OPT/HTTPV-QUERY-REFUSE", "Declared query parameters"),
+    ("OPT/HTTPV-QUERY-STAR", "Declared query parameters"),
     ("OPT/HTTPV-SCRIPT-NO-HTTP-TRAPS", "The guest contract"),
     ("OPT/HTTPV-SETTER-STICKY", "The guest contract"),
     ("OPT/HTTPV-STATUS-BASELINE", "Status"),
@@ -1065,13 +1158,16 @@ const HTTP_VERB_ROWS: [(&str, &str); 22] = [
 ];
 
 /// The script guest contracts' `handle` checks, in `guest_contract.rs`.
-const SCRIPT_HANDLE_ROWS: [&str; 13] = [
+const SCRIPT_HANDLE_ROWS: [&str; 16] = [
     "OPT/JSG-ASYNC-HANDLE",
     "OPT/JSG-HANDLE-ABSENT",
     "OPT/JSG-HANDLE-APPLY",
+    "OPT/JSG-HANDLE-NOT-FUNCTION",
     "OPT/JSG-HANDLE-REFUSED",
+    "OPT/JSG-HANDLE-SYMBOL-KEY",
     "OPT/JSG-HTTP-HANDLE",
     "OPT/JSG-HTTP-INVOKE",
+    "OPT/JSG-JOBS-HANDLE",
     "OPT/JSG-PLAIN-HANDLE",
     "OPT/PYG-HANDLE-ABSENT",
     "OPT/PYG-HANDLE-APPLY",
@@ -1124,6 +1220,10 @@ fn http_verb_webhook_and_idempotency_rows_and_token_gates() {
                 body.contains("has_token") && body.contains("is advertised"),
                 "{id} must skip when the token is advertised"
             );
+        } else if id == "OPT/HTTPV-LOCATION-RELATIVE" {
+            assert!(site.contains("rel_tok,"), "{id} is not gated on verb-relative-location: {site}");
+        } else if id == "OPT/HTTPV-API-ROOT" {
+            assert!(site.contains("Optional(api_tok)"), "{id} is not gated on request-api-root: {site}");
         } else {
             assert!(
                 site.contains("tok,") || site.contains("Optional(\"verb-http-handler\")"),
@@ -1163,7 +1263,9 @@ fn http_verb_webhook_and_idempotency_rows_and_token_gates() {
 }
 
 /// An op of the probe fixture that needs more than `verb-http-handler`, with the token that grants it.
-const HTTPV_GATED_OPS: [(&str, &str); 5] = [
+const HTTPV_GATED_OPS: [(&str, &str); 7] = [
+    ("query", "verb-http-query"),
+    ("query-all", "verb-http-query"),
     ("publish", "event-subscriptions"),
     ("set-bytes-at", "object-binary-write"),
     ("set-at-if", "object-cas"),
@@ -1524,7 +1626,8 @@ fn the_http_verb_discovery_check_accepts_the_worlds_the_draft_allows() {
 }
 
 /// The webhook verification checks, each with the section of the HTTP Verbs draft that states the scheme's rule.
-const WEBHOOK_ROWS: [(&str, &str); 5] = [
+const WEBHOOK_ROWS: [(&str, &str); 6] = [
+    ("OPT/WEBHOOK-IN-FLIGHT", "Replay"),
     ("OPT/WEBHOOK-METHOD", "Verifying a delivery"),
     ("OPT/WEBHOOK-GITHUB", "Scheme rules"),
     ("OPT/WEBHOOK-SLACK", "Scheme rules"),

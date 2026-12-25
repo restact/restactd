@@ -1,9 +1,11 @@
 //! The checks a write shares across its doors (ADR-0193 D15): `POST /act/modules`, the data-plane
 //! `PUT` and startup seeding all refuse the same input for the same reason, so one rule has one body.
+//! The write core shares the `$policy` rule, so every writer through it meets it.
 //!
 //! What stays in each handler is what only that door has: the caller's authority, M3, raw-query decoding,
 //! quotas, preconditions and the binding gate's HTTP mapping. The constructor reads the environment (the
-//! per-verb ceilings), so this file is server-only (`SERVER_ONLY_SOURCES`).
+//! per-verb ceilings), so this file is in `SERVER_ONLY_SOURCES`: a worker reaches only the `$policy` text
+//! check, through its write core, and that reads no variable.
 
 use crate::*;
 
@@ -18,6 +20,8 @@ pub(crate) struct Refusal {
     pub(crate) detail: String,
     /// The `instance` of the problem document (the route or object path, or empty).
     pub(crate) instance: String,
+    /// The `POST /act/modules` query parameter at fault, when the rule judges one.
+    parameter: Option<&'static str>,
 }
 
 impl Refusal {
@@ -27,11 +31,24 @@ impl Refusal {
             code: "invalid-input",
             detail: detail.into(),
             instance: instance.to_string(),
+            parameter: None,
         }
     }
 
+    fn about(mut self, parameter: &'static str) -> Self {
+        self.parameter = Some(parameter);
+        self
+    }
+
+    /// The answer to a write that is not an upload. It names no parameter: the rules are shared, the upload's
+    /// query is not.
     pub(crate) fn into_response(self) -> Response {
         problem(self.status, self.code, self.detail, &self.instance)
+    }
+
+    /// The answer to `POST /act/modules`, naming the parameter at fault.
+    pub(crate) fn into_upload_response(self) -> Response {
+        problem_naming(self.status, self.code, self.detail, &self.instance, self.parameter)
     }
 }
 
@@ -108,12 +125,15 @@ fn verb_limit_ceiling() -> Limits {
     }
 }
 
-/// Parse the `kind` upload param; defaults to `action`, and so does any other value.
-pub(crate) fn parse_kind(s: Option<&str>) -> VerbKind {
-    match s {
-        Some("function") => VerbKind::Function,
-        _ => VerbKind::Action,
-    }
+/// Parse the `kind` upload param: `function` or `action`, with no default, so an upload never deploys a verb that
+/// may write without saying so.
+pub(crate) fn parse_kind(kind: Option<&str>, verb: &str) -> Result<VerbKind, Refusal> {
+    let Some(token) = kind else {
+        return Err(Refusal::invalid("kind is required: 'function' or 'action'", verb).about("kind"));
+    };
+    VerbKind::parse(token).ok_or_else(|| {
+        Refusal::invalid(format!("kind must be 'function' or 'action' (got '{token}')"), verb).about("kind")
+    })
 }
 
 /// A route's object path must be canonical. The registry ignores empty segments, so
@@ -131,7 +151,8 @@ pub(crate) fn check_canonical_route(route: &str) -> Result<(), Refusal> {
         return Err(Refusal::invalid(
             "the object path must be canonical: no empty, '.', '..' or '@' segment and no leading or trailing '/'",
             route,
-        ));
+        )
+        .about("verb"));
     }
     Ok(())
 }
@@ -168,14 +189,15 @@ fn has_uri_scheme(s: &str) -> bool {
 pub(crate) fn check_produces_len(produces: Option<&str>, verb: &str) -> Result<(), Refusal> {
     match produces {
         Some(pr) if pr.len() > MAX_PRODUCES_BYTES => {
-            Err(Refusal::invalid(format!("produces exceeds {MAX_PRODUCES_BYTES} bytes (got {})", pr.len()), verb))
+            let detail = format!("produces exceeds {MAX_PRODUCES_BYTES} bytes (got {})", pr.len());
+            Err(Refusal::invalid(detail, verb).about("produces"))
         }
         _ => Ok(()),
     }
 }
 
-/// A script verb that declares no `produces` answers JSON, the type its runner hands back (#2201); a wasm verb keeps
-/// the undeclared fallback. A verb that returns text declares `text/plain`.
+/// The type a verb answers: the declared one, else JSON for a script, the type its runner hands back (ADR-0198), else
+/// none. Worked out from the current code at each read and never stored, so a default follows a code replacement.
 pub(crate) fn effective_produces(declared: Option<&str>, source_media_type: &str) -> Option<String> {
     match declared {
         Some(p) => Some(p.to_string()),
@@ -196,11 +218,12 @@ pub(crate) fn check_produces_media(produces: &str, verb: &str) -> Result<(), Ref
         return Err(Refusal::invalid(
             "produces must be exactly one ASCII media type (type/subtype with optional parameters; no comma list)",
             verb,
-        ));
+        )
+        .about("produces"));
     }
     // A control character in a parameter passes the type test above but is not a header value.
     if HeaderValue::from_str(produces).is_err() {
-        return Err(Refusal::invalid("produces is not a valid media type", verb));
+        return Err(Refusal::invalid("produces is not a valid media type", verb).about("produces"));
     }
     Ok(())
 }
@@ -230,7 +253,8 @@ pub(crate) fn check_presentation_kind(
             crate::discovery::PRESENTATION_MEDIA_TYPE
         ),
         verb,
-    ))
+    )
+    .about(param))
 }
 
 /// Bound a decoded verb description; over the bound is refused, never truncated (the deployer's own text).
@@ -239,7 +263,8 @@ pub(crate) fn check_description_len(description: &str, verb: &str) -> Result<(),
         return Err(Refusal::invalid(
             format!("description exceeds {MAX_DESCRIPTION_BYTES} bytes (got {})", description.len()),
             verb,
-        ));
+        )
+        .about("description"));
     }
     Ok(())
 }
@@ -250,8 +275,38 @@ pub(crate) fn parse_exec(exec: Option<&str>, verb: &str) -> Result<Option<Subjec
         None => Ok(None),
         Some("public") => Ok(Some(Subject::Public)),
         Some("owner") => Ok(Some(Subject::Owner)),
-        Some(other) => Err(Refusal::invalid(format!("exec must be 'public' or 'owner' (got '{other}')"), verb)),
+        Some(other) => {
+            Err(Refusal::invalid(format!("exec must be 'public' or 'owner' (got '{other}')"), verb).about("exec"))
+        }
     }
+}
+
+fn policy_shape_refusal(e: impl std::fmt::Display) -> String {
+    format!("'$policy' must be an object with read/write/delete arrays of subject tokens: {e}")
+}
+
+/// The `$policy` rule every writer meets (ADR-0031): known members, the record's shape and recognised subject
+/// matchers. `Ok` is the canonical text to store, `Err` the refusal detail.
+fn canonical_policy(v: &serde_json::Value) -> Result<String, String> {
+    if let Some(m) = store::policy_unknown_member(v) {
+        return Err(format!("'$policy' has an unknown member '{m}'; the members are read, write, delete and inherit"));
+    }
+    let rec: store::ObjectPolicyRecord = serde_json::from_value(v.clone()).map_err(policy_shape_refusal)?;
+    // serde also reads a struct from an array, by position.
+    if !v.is_object() {
+        return Err(policy_shape_refusal("an array is not a policy"));
+    }
+    if !rec.all_tokens_valid() {
+        return Err("'$policy' contains an unrecognized subject matcher (use public/owner/sub:/role:/scope:/claim:)"
+            .to_string());
+    }
+    Ok(serde_json::to_string(&rec).unwrap_or_default())
+}
+
+/// [`canonical_policy`] for the write core, which is handed JSON text. It is read as a request body is, so a
+/// repeated member or a U+0000 is refused as on the data plane.
+pub(crate) fn canonical_policy_text(text: &str) -> Result<String, String> {
+    canonical_policy(&crate::strict_json::from_slice(text.as_bytes()).map_err(policy_shape_refusal)?)
 }
 
 /// The members of an object write (the data plane's per-member rules): `$policy` validated and stored canonical
@@ -270,28 +325,8 @@ pub(crate) fn check_members(
             continue;
         }
         if k == "$policy" {
-            if let Some(m) = store::policy_unknown_member(v) {
-                return Err(Refusal::invalid(
-                    format!("'$policy' has an unknown member '{m}'; the members are read, write, delete and inherit"),
-                    object_path,
-                ));
-            }
-            let rec: store::ObjectPolicyRecord = match serde_json::from_value(v.clone()) {
-                Ok(r) => r,
-                Err(e) => {
-                    return Err(Refusal::invalid(
-                        format!("'$policy' must be an object with read/write/delete arrays of subject tokens: {e}"),
-                        object_path,
-                    ))
-                }
-            };
-            if !rec.all_tokens_valid() {
-                return Err(Refusal::invalid(
-                    "'$policy' contains an unrecognized subject matcher (use public/owner/sub:/role:/scope:/claim:)",
-                    object_path,
-                ));
-            }
-            incoming.insert(k.clone(), serde_json::Value::from(serde_json::to_string(&rec).unwrap_or_default()));
+            let stored = canonical_policy(v).map_err(|detail| Refusal::invalid(detail, object_path))?;
+            incoming.insert(k.clone(), stored.into());
             continue;
         }
         if k == "$owner" {
@@ -346,11 +381,11 @@ pub(crate) fn check_route_len(max: usize, route: &str) -> Result<(), Refusal> {
     if crate::wasm_exec::split_route(route).0.len().max(crate::wasm_exec::split_route(&stored).0.len())
         > MAX_OBJECT_PATH_BYTES
     {
-        return Err(Refusal::invalid(path_cap_detail(), ""));
+        return Err(Refusal::invalid(path_cap_detail(), "").about("verb"));
     }
     let n = route_len(route);
     if n > max {
-        return Err(Refusal::invalid(format!("route exceeds {max} bytes (got {n})"), route));
+        return Err(Refusal::invalid(format!("route exceeds {max} bytes (got {n})"), route).about("verb"));
     }
     Ok(())
 }
@@ -400,9 +435,8 @@ impl WriteRules {
     /// Whether `path` is an object the secrets mount names (ADR-0087), or lies below one. A seed that wrote a
     /// `value` member there would store it in plain text, public-read.
     fn at_or_below_secrets_mount(&self, path: &str) -> bool {
-        let Some(pattern) = self.secrets_mount.as_deref() else { return false };
-        let segments: Vec<&str> = path.split('/').filter(|s| !s.is_empty()).collect();
-        (1..=segments.len()).any(|n| crate::secrets::mount_matches(pattern, &segments[..n].join("/")))
+        use crate::secrets::{below_mount, mount_matches};
+        self.secrets_mount.as_deref().is_some_and(|m| mount_matches(m, path) || below_mount(m, path))
     }
 
     /// A seed's object path: what the data plane accepts, and no control character or `:` either (a seed is a
@@ -458,18 +492,21 @@ impl WriteRules {
             return Err(Refusal::invalid(
                 format!("calls entry '{shown}' begins with a URI scheme; a calls entry names a route on this host"),
                 verb,
-            ));
+            )
+            .about("calls"));
         }
         let max = self.max_route_bytes;
         let mut count = 0usize;
         for e in entries {
             count += 1;
             if e.len() > max {
-                return Err(Refusal::invalid(format!("calls entry exceeds {max} bytes (got {})", e.len()), verb));
+                let detail = format!("calls entry exceeds {max} bytes (got {})", e.len());
+                return Err(Refusal::invalid(detail, verb).about("calls"));
             }
         }
         if count > MAX_DECLARED_CALLS {
-            return Err(Refusal::invalid(format!("calls exceeds {MAX_DECLARED_CALLS} entries (got {count})"), verb));
+            let detail = format!("calls exceeds {MAX_DECLARED_CALLS} entries (got {count})");
+            return Err(Refusal::invalid(detail, verb).about("calls"));
         }
         Ok(())
     }
@@ -488,12 +525,19 @@ impl WriteRules {
         let memory_bytes = match mem_mb {
             Some(m) => match m.checked_mul(1024 * 1024) {
                 Some(b) => b,
-                None => return Err(Refusal::invalid(format!("mem_mb={m} overflows the byte count"), verb)),
+                None => {
+                    return Err(Refusal::invalid(format!("mem_mb={m} overflows the byte count"), verb).about("mem_mb"))
+                }
             },
             None => d.memory_bytes,
         };
         Ok(Limits { fuel: fuel.unwrap_or(d.fuel), memory_bytes, wall_clock_ms: wall_ms.unwrap_or(d.wall_clock_ms) }
             .clamped_to(&self.ceiling))
+    }
+
+    /// The ceiling a definition copied from another is clamped to, as an upload's limits are.
+    pub(crate) fn ceiling(&self) -> Limits {
+        self.ceiling
     }
 
     /// Whether this host implements the `llm` capability (it offers `llm-connector`).
@@ -517,11 +561,12 @@ impl WriteRules {
         for (name, value) in flags {
             if let Some(other) = value.filter(|v| !matches!(*v, "allow" | "deny")) {
                 let shown: String = other.chars().flat_map(char::escape_default).take(64).collect();
-                return Err(Refusal::invalid(format!("{name} must be 'allow' or 'deny' (got '{shown}')"), verb));
+                let detail = format!("{name} must be 'allow' or 'deny' (got '{shown}')");
+                return Err(Refusal::invalid(detail, verb).about(name));
             }
         }
         if webhook == Some("allow") {
-            return Err(Refusal::invalid(unimplemented_grant_detail("webhook"), verb));
+            return Err(Refusal::invalid(unimplemented_grant_detail("webhook"), verb).about("webhook"));
         }
         let stated = |v: Option<&str>| v.map(|v| v == "allow");
         Ok(Grants { compose: stated(compose), data: stated(object), event: stated(event), llm: stated(llm) })
@@ -537,7 +582,7 @@ pub(crate) fn unimplemented_grant_detail(name: &str) -> String {
 mod tests {
     use super::{canonical_call_entry, effective_produces};
 
-    /// A script deploy with no `produces` declares JSON; an explicit type and a wasm deploy are untouched.
+    /// A script with no declared `produces` answers JSON; a declared type and a component are untouched.
     #[test]
     fn a_script_deploy_defaults_produces_to_json() {
         let json = Some("application/json".to_string());

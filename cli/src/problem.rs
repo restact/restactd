@@ -6,12 +6,43 @@
 
 use serde_json::{json, Value};
 
+use crate::output::{sanitize_line, sanitize_text};
+
+/// What of a `restact_failure` is shown as text. The host keeps 4096 bytes of a message, so its
+/// own fit whole; a route is at most 1024 bytes.
+const FAILURE_MESSAGE_LIMIT: usize = 4096;
+const FAILURE_NAME_LIMIT: usize = 1024;
+
 /// Truncate non-JSON error bodies before embedding them in a synthesized problem, so a
 /// misbehaving upstream returning megabytes of HTML doesn't get relayed whole to the
 /// caller. `host::discover`'s failure message and the command line's own-verb error
 /// reuse this exact limit for the same reason (a failing fetch or a verb's error
 /// body shouldn't get embedded whole into an error either).
 pub const SYNTHESIZED_DETAIL_LIMIT: usize = 1024;
+
+/// `location` resolved against the URL that answered, without userinfo, query or fragment, on one
+/// line of at most `SYNTHESIZED_DETAIL_LIMIT` characters. `None` unless it is an http(s) URL.
+/// Public only for the command line, which names a refused redirect the same way.
+#[doc(hidden)]
+pub fn loggable_location(answered: &reqwest::Url, location: &str) -> Option<String> {
+    let mut url = answered.join(location).ok()?;
+    if !matches!(url.scheme(), "http" | "https") {
+        return None;
+    }
+    url.set_username("").ok()?;
+    url.set_password(None).ok()?;
+    url.set_query(None);
+    url.set_fragment(None);
+    Some(crate::output::sanitize_line(url.as_str()).chars().take(SYNTHESIZED_DETAIL_LIMIT).collect())
+}
+
+/// The `Location` field as sent, with invalid UTF-8 replaced by U+FFFD. Servers send raw UTF-8 in it, which
+/// `HeaderValue::to_str` refuses, and a value read as missing would report a redirect with no target.
+/// It may hold control and bidi characters, so text built from it is sanitized.
+#[doc(hidden)]
+pub fn sent_location(headers: &reqwest::header::HeaderMap) -> Option<String> {
+    headers.get(reqwest::header::LOCATION).map(|v| String::from_utf8_lossy(v.as_bytes()).into_owned())
+}
 
 // hyper's bodyless 414/431: each line is true of any hop, since a proxy answers them too (ADR-0166).
 const BARE_414_URL: &str = "the URL is longer than the server or a proxy in front of it accepts \
@@ -29,7 +60,8 @@ pub struct Problem {
     pub detail: Option<String>,
     pub restact_code: Option<String>,
     pub restact_verb: Option<String>,
-    /// `Location` of a 3xx answer (never followed).
+    /// `Location` of a 3xx answer (never followed), as sent: it may carry credentials, so it is not
+    /// for messages or logs.
     pub location: Option<String>,
     /// `Content-Type` of the error or redirect answer, when it had one.
     pub content_type: Option<String>,
@@ -131,14 +163,18 @@ impl Problem {
     }
 
     /// A 3xx answer that was not followed, kept as a problem so every caller that only knows
-    /// problems reports it; `location` rides along for the one caller that renders 302/303 as
-    /// success.
-    pub fn redirect(status: u16, location: Option<&str>, content_type: Option<&str>) -> Problem {
-        let detail = match location {
-            Some(l) => {
-                let l: String = l.chars().take(SYNTHESIZED_DETAIL_LIMIT).collect();
-                format!("the host redirected to Location: {l}; the redirect was not followed")
-            }
+    /// problems reports it. The detail names the target without its credential-carrying parts,
+    /// resolved against `answered`; `location` rides along as sent for the two callers that render
+    /// 302/303 as success.
+    pub fn redirect(
+        status: u16,
+        answered: &reqwest::Url,
+        location: Option<&str>,
+        content_type: Option<&str>,
+    ) -> Problem {
+        let detail = match location.map(|l| loggable_location(answered, l)) {
+            Some(Some(shown)) => format!("the host redirected to Location: {shown}; the redirect was not followed"),
+            Some(None) => "the host redirected to a Location that is not an http(s) URL; it was not followed".into(),
             None => "the host sent a redirect without a Location; it was not followed".into(),
         };
         let mut p =
@@ -146,6 +182,30 @@ impl Problem {
         p.location = location.map(str::to_string);
         p.content_type = content_type.map(str::to_string);
         p
+    }
+
+    /// The `restact_failure` member (ADR-0214) as `name:line:column: message`, or `None` without a
+    /// usable message. The verb's author writes it, so it is bounded, and cleaned so that no line
+    /// but the first starts at column 0.
+    pub fn failure_text(&self) -> Option<String> {
+        let member = self.raw.get("restact_failure")?;
+        let message = member.get("message")?.as_str()?.trim_end();
+        if message.is_empty() {
+            return None;
+        }
+        let mut text = String::new();
+        if let Some(name) = member.pointer("/source/name").and_then(Value::as_str) {
+            text = sanitize_line(&cut(name, FAILURE_NAME_LIMIT));
+            if let Some(line) = member.get("line").and_then(Value::as_u64) {
+                text.push_str(&format!(":{line}"));
+                if let Some(column) = member.get("column").and_then(Value::as_u64) {
+                    text.push_str(&format!(":{column}"));
+                }
+            }
+            text.push_str(": ");
+        }
+        text.push_str(&sanitize_text(&cut(message, FAILURE_MESSAGE_LIMIT)));
+        Some(text)
     }
 
     /// The `{code_or_title} (HTTP {status}): {detail}` core of a human-readable problem
@@ -157,6 +217,14 @@ impl Problem {
         let status = self.status.unwrap_or(0);
         let detail = self.detail.as_deref().unwrap_or("");
         format!("{code_or_title} (HTTP {status}): {detail}")
+    }
+}
+
+/// The first `limit` characters of `s`, marked when something was left out.
+fn cut(s: &str, limit: usize) -> String {
+    match s.char_indices().nth(limit) {
+        Some((end, _)) => format!("{}...", &s[..end]),
+        None => s.to_string(),
     }
 }
 

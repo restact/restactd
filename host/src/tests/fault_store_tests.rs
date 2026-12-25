@@ -16,7 +16,8 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use crate::store::{
-    Cursor, DeploymentRecord, GrantPatch, GrantRecord, Query, QueryRow, RegistrationRecord, SecretRotation, Store,
+    Cursor, DeploymentRecord, GrantPatch, GrantRecord, PageKey, Query, QueryRow, RegistrationRecord, SecretRotation,
+    Store,
 };
 
 /// A one-shot rendezvous for [`FaultStore::park_next_put_deployment`]: the parked
@@ -58,6 +59,13 @@ pub(crate) struct FaultStore {
     fail_nth: Mutex<Option<(String, usize, usize)>>,
     injected: AtomicUsize,
     fail_query: std::sync::atomic::AtomicBool,
+    fail_count: std::sync::atomic::AtomicBool,
+    /// Every `owner_object_count` call, faulted ones included.
+    count_reads: AtomicUsize,
+    /// Every `probe_foreign_descendant` call.
+    probes: AtomicUsize,
+    probe_delay: Mutex<Option<std::time::Duration>>,
+    park_probe: Mutex<Option<Arc<Park>>>,
     timeout_query: std::sync::atomic::AtomicBool,
     empty_query: std::sync::atomic::AtomicBool,
     fail_create_registration: std::sync::atomic::AtomicBool,
@@ -69,12 +77,20 @@ pub(crate) struct FaultStore {
     before_wipe: Mutex<Option<Box<dyn FnOnce() + Send>>>,
     /// `(skip, hook)`: the hook runs before the query after `skip` more queries have passed.
     before_query: Mutex<Option<QueryHook>>,
+    after_page_keys: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    before_load: Mutex<Option<QueryHook>>,
+    load_log: Mutex<Vec<usize>>,
+    fail_page_keys: std::sync::atomic::AtomicBool,
+    fail_load: std::sync::atomic::AtomicBool,
+    timeout_load: std::sync::atomic::AtomicBool,
     fail_put_deployment: std::sync::atomic::AtomicBool,
     fail_put_attrs: Mutex<HashSet<String>>,
     force_probe_bound: std::sync::atomic::AtomicBool,
     fail_blob: Mutex<HashSet<String>>,
+    fail_put_blob: Mutex<HashSet<String>>,
     hide_blob: Mutex<HashSet<String>>,
     corrupt_blob: Mutex<HashSet<String>>,
+    replaced_blob: Mutex<std::collections::HashMap<String, Vec<u8>>>,
     fail_routes: std::sync::atomic::AtomicBool,
     fail_deployments: std::sync::atomic::AtomicBool,
     fail_wipe: std::sync::atomic::AtomicBool,
@@ -90,6 +106,8 @@ pub(crate) struct FaultStore {
     fail_deployment_reads: Mutex<HashSet<String>>,
     /// Every `get_attrs` path in call order, faulted reads included.
     get_log: Mutex<Vec<String>>,
+    /// Every `put_attrs` path in call order, faulted writes included.
+    put_log: Mutex<Vec<String>>,
     /// `(op, path, thread)` of every `get_attrs` and `query` while recording is on.
     reads: Mutex<Option<Vec<ReadRecord>>>,
     park_children: Mutex<Option<Arc<Park>>>,
@@ -100,9 +118,17 @@ pub(crate) struct FaultStore {
     panic_get: Mutex<Option<String>>,
     /// `(path, hook)`: the hook runs once, right after the next `get_attrs(path)` has read, before it returns.
     after_get: Mutex<Option<(String, AfterGet)>>,
+    /// Runs on every `get_attrs`, on the calling thread, before it reads.
+    each_get: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
 }
 
 impl FaultStore {
+    pub(crate) fn fail_object_count(&self) {
+        self.fail_count.store(true, Ordering::SeqCst);
+    }
+    pub(crate) fn object_count_reads(&self) -> usize {
+        self.count_reads.load(Ordering::SeqCst)
+    }
     pub(crate) fn new(inner: Arc<dyn Store>) -> Arc<Self> {
         Arc::new(Self {
             inner,
@@ -114,6 +140,11 @@ impl FaultStore {
             fail_nth: Mutex::new(None),
             injected: AtomicUsize::new(0),
             fail_query: std::sync::atomic::AtomicBool::new(false),
+            fail_count: std::sync::atomic::AtomicBool::new(false),
+            count_reads: AtomicUsize::new(0),
+            probes: AtomicUsize::new(0),
+            probe_delay: Mutex::new(None),
+            park_probe: Mutex::new(None),
             timeout_query: std::sync::atomic::AtomicBool::new(false),
             empty_query: std::sync::atomic::AtomicBool::new(false),
             fail_create_registration: std::sync::atomic::AtomicBool::new(false),
@@ -124,12 +155,20 @@ impl FaultStore {
             after_blob: Mutex::new(None),
             before_wipe: Mutex::new(None),
             before_query: Mutex::new(None),
+            after_page_keys: Mutex::new(None),
+            before_load: Mutex::new(None),
+            load_log: Mutex::new(Vec::new()),
+            fail_page_keys: std::sync::atomic::AtomicBool::new(false),
+            fail_load: std::sync::atomic::AtomicBool::new(false),
+            timeout_load: std::sync::atomic::AtomicBool::new(false),
             fail_put_deployment: std::sync::atomic::AtomicBool::new(false),
             fail_put_attrs: Mutex::new(HashSet::new()),
             force_probe_bound: std::sync::atomic::AtomicBool::new(false),
             fail_blob: Mutex::new(HashSet::new()),
+            fail_put_blob: Mutex::new(HashSet::new()),
             hide_blob: Mutex::new(HashSet::new()),
             corrupt_blob: Mutex::new(HashSet::new()),
+            replaced_blob: Mutex::new(Default::default()),
             fail_routes: std::sync::atomic::AtomicBool::new(false),
             fail_deployments: std::sync::atomic::AtomicBool::new(false),
             fail_wipe: std::sync::atomic::AtomicBool::new(false),
@@ -139,6 +178,7 @@ impl FaultStore {
             park_routes: Mutex::new(None),
             fail_deployment_reads: Mutex::new(HashSet::new()),
             get_log: Mutex::new(Vec::new()),
+            put_log: Mutex::new(Vec::new()),
             reads: Mutex::new(None),
             park_children: Mutex::new(None),
             list_calls: AtomicUsize::new(0),
@@ -146,6 +186,7 @@ impl FaultStore {
             query_calls: AtomicUsize::new(0),
             panic_get: Mutex::new(None),
             after_get: Mutex::new(None),
+            each_get: Mutex::new(None),
             panic_faults: std::sync::atomic::AtomicBool::new(false),
             fail_delete_registration: std::sync::atomic::AtomicBool::new(false),
             fail_grant: std::sync::atomic::AtomicBool::new(false),
@@ -197,6 +238,10 @@ impl FaultStore {
     pub(crate) fn after_next_get_attrs(&self, path: &str, f: AfterGet) {
         *self.after_get.lock().unwrap() = Some((path.to_string(), f));
     }
+    /// Run `f` on every `get_attrs` until replaced; `None` removes it.
+    pub(crate) fn on_each_get_attrs(&self, f: Option<Arc<dyn Fn() + Send + Sync>>) {
+        *self.each_get.lock().unwrap() = f;
+    }
     /// Arm a ONE-SHOT panic: the next `get_attrs(path)` panics instead of answering.
     pub(crate) fn panic_next_get_attrs(&self, path: &str) {
         *self.panic_get.lock().unwrap() = Some(path.to_string());
@@ -205,6 +250,10 @@ impl FaultStore {
     /// the reads before and after it succeed (a flapping connection, not a dead one).
     pub(crate) fn fail_get_attrs_nth(&self, path: &str, n: usize) {
         *self.fail_nth.lock().unwrap() = Some((path.to_string(), n, 0));
+    }
+    /// Arm: `put_data_blob(sha)` now returns `Err`.
+    pub(crate) fn fail_put_data_blob(&self, sha: &str) {
+        self.fail_put_blob.lock().unwrap().insert(sha.to_string());
     }
     /// Arm (restact#999): `get_blob(sha)` now returns `Err` (a transient read error on the bytes).
     pub(crate) fn fail_get_blob(&self, sha: &str) {
@@ -218,6 +267,10 @@ impl FaultStore {
     /// Arm: `get_blob(sha)` now returns the integrity error a blob whose stored bytes fail verification gets.
     pub(crate) fn corrupt_get_blob(&self, sha: &str) {
         self.corrupt_blob.lock().unwrap().insert(sha.to_string());
+    }
+    /// Arm: `get_blob(sha)` now returns `bytes`, as a store that does not check the content address would.
+    pub(crate) fn replace_blob(&self, sha: &str, bytes: Vec<u8>) {
+        self.replaced_blob.lock().unwrap().insert(sha.to_string(), bytes);
     }
     /// Arm: `list_objects` and `object_children` now return `Err` (a failed key listing; counted by `injected()`).
     pub(crate) fn fail_list_objects(&self) {
@@ -235,6 +288,30 @@ impl FaultStore {
     pub(crate) fn time_out_queries(&self) {
         self.timeout_query.store(true, Ordering::SeqCst);
     }
+    /// Run `f` once, after the next `page_keys` has answered and before its rows are loaded.
+    pub(crate) fn after_page_keys(&self, f: Box<dyn FnOnce() + Send>) {
+        *self.after_page_keys.lock().unwrap() = Some(f);
+    }
+    /// Run `f` once, as `before_query_after` does, on a later `load_rows`.
+    pub(crate) fn before_load(&self, skip: usize, f: Box<dyn FnOnce() + Send>) {
+        *self.before_load.lock().unwrap() = Some((skip, f));
+    }
+    /// How many paths each `load_rows` was asked for, in call order.
+    pub(crate) fn load_log(&self) -> Vec<usize> {
+        self.load_log.lock().unwrap().clone()
+    }
+    /// Arm: `page_keys` returns `Err`.
+    pub(crate) fn fail_page_keys(&self) {
+        self.fail_page_keys.store(true, Ordering::SeqCst);
+    }
+    /// Arm: `load_rows` returns `Err` of kind `TimedOut`.
+    pub(crate) fn time_out_loads(&self) {
+        self.timeout_load.store(true, Ordering::SeqCst);
+    }
+    /// Arm: `load_rows` returns `Err`.
+    pub(crate) fn fail_load(&self) {
+        self.fail_load.store(true, Ordering::SeqCst);
+    }
     /// While `on`, `query` answers an empty, complete page: what a scan sees of rows written after it ran.
     pub(crate) fn empty_queries(&self, on: bool) {
         self.empty_query.store(on, Ordering::SeqCst);
@@ -246,6 +323,21 @@ impl FaultStore {
     /// Arm: `probe_foreign_descendant` now answers `BoundReached` (the check limit).
     pub(crate) fn force_probe_bound(&self) {
         self.force_probe_bound.store(true, Ordering::SeqCst);
+    }
+    /// How many ancestor-guard probes reached the store.
+    pub(crate) fn probes(&self) -> usize {
+        self.probes.load(Ordering::SeqCst)
+    }
+    /// Arm: every `probe_foreign_descendant` waits `by` before it reads.
+    pub(crate) fn delay_probe(&self, by: std::time::Duration) {
+        *self.probe_delay.lock().unwrap() = Some(by);
+    }
+    /// Arm: the NEXT `probe_foreign_descendant` parks before it reads, until the returned handle is released
+    /// (30 s backstop).
+    pub(crate) fn park_next_probe(&self) -> Arc<Park> {
+        let p = Arc::new(Park { state: Mutex::new((false, false)), cv: std::sync::Condvar::new() });
+        *self.park_probe.lock().unwrap() = Some(p.clone());
+        p
     }
     /// Arm: `put_deployment` now returns `Err`.
     pub(crate) fn fail_put_deployment(&self) {
@@ -267,8 +359,8 @@ impl FaultStore {
         *self.park_get.lock().unwrap() = Some((path.to_string(), p.clone()));
         p
     }
-    /// Arm: the NEXT `put_attrs`, or `put_attrs_batch` naming `path`, parks before it reaches the inner
-    /// store, until the returned handle is released (30 s backstop).
+    /// Arm: the NEXT `put_attrs`, or `put_attrs_batch` or `put_delete_batch` writing `path`, parks before it
+    /// reaches the inner store, until the returned handle is released (30 s backstop).
     pub(crate) fn park_next_put_attrs(&self, path: &str) -> Arc<Park> {
         let p = Arc::new(Park { state: Mutex::new((false, false)), cv: std::sync::Condvar::new() });
         *self.park_put_attrs.lock().unwrap() = Some((path.to_string(), p.clone()));
@@ -293,16 +385,21 @@ impl FaultStore {
         *self.fail_nth.lock().unwrap() = None;
         self.fail_query.store(false, Ordering::SeqCst);
         self.timeout_query.store(false, Ordering::SeqCst);
+        self.timeout_load.store(false, Ordering::SeqCst);
         self.fail_list.store(false, Ordering::SeqCst);
         self.fail_put_deployment.store(false, Ordering::SeqCst);
+        self.fail_create_registration.store(false, Ordering::SeqCst);
+        self.fail_delete_registration.store(false, Ordering::SeqCst);
         self.fail_routes.store(false, Ordering::SeqCst);
         self.fail_deployments.store(false, Ordering::SeqCst);
         self.fail_wipe.store(false, Ordering::SeqCst);
         self.fail_deployment_reads.lock().unwrap().clear();
         self.fail_put_attrs.lock().unwrap().clear();
         self.fail_blob.lock().unwrap().clear();
+        self.fail_put_blob.lock().unwrap().clear();
         self.hide_blob.lock().unwrap().clear();
         self.corrupt_blob.lock().unwrap().clear();
+        self.replaced_blob.lock().unwrap().clear();
     }
     /// How many `get_blob` calls reached this store (ADR-0126: a refused script-frame read
     /// must make none).
@@ -333,6 +430,10 @@ impl FaultStore {
     /// Every `get_attrs` path in call order, faulted reads included.
     pub(crate) fn get_attrs_log(&self) -> Vec<String> {
         self.get_log.lock().unwrap().clone()
+    }
+    /// Every `put_attrs` path in call order, faulted writes included.
+    pub(crate) fn put_attrs_log(&self) -> Vec<String> {
+        self.put_log.lock().unwrap().clone()
     }
     /// How many `list_objects`, `object_children` and `query` calls reached this store, faulted ones included.
     pub(crate) fn list_objects_calls(&self) -> usize {
@@ -400,12 +501,45 @@ impl FaultStore {
     pub(crate) fn injected(&self) -> usize {
         self.injected.load(Ordering::SeqCst)
     }
+    /// What every store query meets: the count, the one-shot hook and the armed faults. `true` answers empty.
+    fn query_gate(&self) -> io::Result<bool> {
+        self.query_calls.fetch_add(1, Ordering::SeqCst);
+        self.note_read("query", "");
+        let hook = {
+            let mut g = self.before_query.lock().unwrap();
+            match g.take() {
+                Some((0, f)) => Some(f),
+                Some((n, f)) => {
+                    *g = Some((n - 1, f));
+                    None
+                }
+                None => None,
+            }
+        };
+        if let Some(f) = hook {
+            f();
+        }
+        if self.fail_query.load(Ordering::SeqCst) {
+            self.injected.fetch_add(1, Ordering::SeqCst);
+            self.trip();
+            return Err(io::Error::other("injected query failure"));
+        }
+        if self.timeout_query.load(Ordering::SeqCst) {
+            self.injected.fetch_add(1, Ordering::SeqCst);
+            return Err(io::Error::new(io::ErrorKind::TimedOut, "injected query deadline"));
+        }
+        Ok(self.empty_query.load(Ordering::SeqCst))
+    }
 }
 
 impl Store for FaultStore {
     fn get_attrs(&self, p: &str) -> io::Result<crate::store::Attrs> {
         self.get_log.lock().unwrap().push(p.to_string());
         self.note_read("get_attrs", p);
+        let each = self.each_get.lock().unwrap().clone();
+        if let Some(f) = each {
+            f();
+        }
         if self.panic_get.lock().unwrap().as_deref() == Some(p) {
             *self.panic_get.lock().unwrap() = None;
             panic!("injected get_attrs panic");
@@ -461,6 +595,10 @@ impl Store for FaultStore {
         self.inner.put_blob(a, b)
     }
     fn put_data_blob(&self, a: &str, b: &[u8], pin: &crate::store::BlobPin) -> io::Result<()> {
+        if self.fail_put_blob.lock().unwrap().contains(a) {
+            self.injected.fetch_add(1, Ordering::SeqCst);
+            return Err(io::Error::other("injected put_data_blob failure"));
+        }
         self.inner.put_data_blob(a, b, pin)
     }
     fn release_blob_pins(&self, scope: &str, tree: Option<&str>) -> io::Result<crate::store::Reclaimed> {
@@ -491,6 +629,10 @@ impl Store for FaultStore {
             self.injected.fetch_add(1, Ordering::SeqCst);
             self.trip();
             return Ok(crate::store::BlobRead::Missing);
+        }
+        if let Some(b) = self.replaced_blob.lock().unwrap().get(a) {
+            self.injected.fetch_add(1, Ordering::SeqCst);
+            return Ok(crate::store::BlobRead::Found(b.clone()));
         }
         let r = self.inner.get_blob_bounded(a, max);
         let hook = self.after_blob.lock().unwrap().take();
@@ -571,6 +713,7 @@ impl Store for FaultStore {
         self.inner.backend_tag()
     }
     fn put_attrs(&self, p: &str, a: &crate::store::Attrs) -> io::Result<()> {
+        self.put_log.lock().unwrap().push(p.to_string());
         if self.fail_put_attrs.lock().unwrap().contains(p) {
             self.injected.fetch_add(1, Ordering::SeqCst);
             self.trip();
@@ -588,6 +731,15 @@ impl Store for FaultStore {
         Self::park_if(&self.park_put_attrs, |path| w.iter().any(|(p, _)| p == path));
         self.inner.put_attrs_batch(w)
     }
+    fn put_delete_batch(&self, w: &[(String, crate::store::Attrs)], d: &[String]) -> io::Result<()> {
+        if w.iter().any(|(p, _)| self.fail_put_attrs.lock().unwrap().contains(p)) {
+            self.injected.fetch_add(1, Ordering::SeqCst);
+            self.trip();
+            return Err(io::Error::other("injected put_delete_batch failure"));
+        }
+        Self::park_if(&self.park_put_attrs, |path| w.iter().any(|(p, _)| p == path));
+        self.inner.put_delete_batch(w, d)
+    }
     fn delete_attrs(&self, p: &str) -> io::Result<()> {
         Self::park_if(&self.park_delete_attrs, |path| path == p);
         self.inner.delete_attrs(p)
@@ -596,6 +748,10 @@ impl Store for FaultStore {
         self.inner.object_cap()
     }
     fn owner_object_count(&self, o: &str) -> std::io::Result<u64> {
+        self.count_reads.fetch_add(1, Ordering::SeqCst);
+        if self.fail_count.load(Ordering::SeqCst) {
+            return Err(io::Error::other("injected count fault"));
+        }
         self.inner.owner_object_count(o)
     }
     fn storage_cap(&self) -> Option<u64> {
@@ -651,6 +807,18 @@ impl Store for FaultStore {
         owner: Option<&str>,
         bound: usize,
     ) -> std::io::Result<crate::store::Probe> {
+        self.probes.fetch_add(1, Ordering::SeqCst);
+        let parked = self.park_probe.lock().unwrap().take();
+        if let Some(k) = parked {
+            let mut g = k.state.lock().unwrap();
+            g.0 = true;
+            k.cv.notify_all();
+            let _ = k.cv.wait_timeout_while(g, std::time::Duration::from_secs(30), |s| !s.1).unwrap();
+        }
+        let delay = *self.probe_delay.lock().unwrap();
+        if let Some(by) = delay {
+            std::thread::sleep(by);
+        }
         if self.force_probe_bound.load(Ordering::SeqCst) {
             return Ok(crate::store::Probe::BoundReached);
         }
@@ -663,10 +831,35 @@ impl Store for FaultStore {
         self.inner.ordered_query_scans_prefix()
     }
     fn query(&self, q: &Query) -> io::Result<(Vec<QueryRow>, Option<Cursor>)> {
-        self.query_calls.fetch_add(1, Ordering::SeqCst);
-        self.note_read("query", "");
+        if self.query_gate()? {
+            return Ok((Vec::new(), None));
+        }
+        self.inner.query(q)
+    }
+    fn page_keys(&self, q: &Query) -> io::Result<(Vec<PageKey>, Option<Cursor>)> {
+        if self.query_gate()? {
+            return Ok((Vec::new(), None));
+        }
+        if self.fail_page_keys.load(Ordering::SeqCst) {
+            self.injected.fetch_add(1, Ordering::SeqCst);
+            self.trip();
+            return Err(io::Error::other("injected page_keys failure"));
+        }
+        let answer = self.inner.page_keys(q)?;
+        let hook = self.after_page_keys.lock().unwrap().take();
+        if let Some(f) = hook {
+            f();
+        }
+        Ok(answer)
+    }
+    fn load_rows(
+        &self,
+        paths: &[String],
+        max_bytes: usize,
+        deadline: Option<std::time::Instant>,
+    ) -> io::Result<(Vec<QueryRow>, usize)> {
         let hook = {
-            let mut g = self.before_query.lock().unwrap();
+            let mut g = self.before_load.lock().unwrap();
             match g.take() {
                 Some((0, f)) => Some(f),
                 Some((n, f)) => {
@@ -679,19 +872,20 @@ impl Store for FaultStore {
         if let Some(f) = hook {
             f();
         }
-        if self.fail_query.load(Ordering::SeqCst) {
+        self.load_log.lock().unwrap().push(paths.len());
+        if self.timeout_load.load(Ordering::SeqCst) {
+            self.injected.fetch_add(1, Ordering::SeqCst);
+            return Err(io::Error::new(io::ErrorKind::TimedOut, "injected load deadline"));
+        }
+        if self.fail_load.load(Ordering::SeqCst) {
             self.injected.fetch_add(1, Ordering::SeqCst);
             self.trip();
-            return Err(io::Error::other("injected query failure"));
+            return Err(io::Error::other("injected load_rows failure"));
         }
-        if self.timeout_query.load(Ordering::SeqCst) {
-            self.injected.fetch_add(1, Ordering::SeqCst);
-            return Err(io::Error::new(io::ErrorKind::TimedOut, "injected query deadline"));
-        }
-        if self.empty_query.load(Ordering::SeqCst) {
-            return Ok((Vec::new(), None));
-        }
-        self.inner.query(q)
+        // Each record is read through `get_attrs`, so its log, faults and holds see every row a load takes.
+        crate::store::load_by_path(paths, max_bytes, deadline, |p| {
+            Ok(Some(self.get_attrs(p)?).filter(|a| !a.is_empty()))
+        })
     }
     fn put_registration(&self, r: &RegistrationRecord) -> io::Result<()> {
         self.inner.put_registration(r)

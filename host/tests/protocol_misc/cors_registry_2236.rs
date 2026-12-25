@@ -235,6 +235,65 @@ fn the_lists_drop_the_event_rows_when_events_are_off() {
 }
 
 #[test]
+fn the_mcp_request_fields_are_allowed_only_while_the_facet_is_on() {
+    for facet in [true, false] {
+        let mut env = vec![("RESTACT_CORS_ALLOW_ORIGIN", ORIGIN)];
+        env.extend(facet.then_some(("RESTACT_MCP", "1")));
+        let h = HostProc::start(&env);
+        let allowed = preflight(&h, ORIGIN, "/mcp").list("access-control-allow-headers");
+        assert!(allowed.contains("authorization"), "control, facet {facet}: {allowed:?}");
+        for field in ["mcp-protocol-version", "mcp-method", "mcp-name"] {
+            assert_eq!(allowed.contains(field), facet, "{field}, facet {facet}: {allowed:?}");
+        }
+    }
+}
+
+/// The fields a browser needs a preflight's leave for, on a `tools/call` of the revision that requires them.
+const TOOLS_CALL_FIELDS: &[(&str, &str)] = &[
+    ("Content-Type", "application/json"),
+    ("MCP-Protocol-Version", "2026-07-28"),
+    ("Mcp-Method", "tools/call"),
+    ("Mcp-Name", "list_verbs"),
+];
+
+#[test]
+fn a_preflight_allows_every_field_a_2026_07_28_tools_call_requires() {
+    let h = HostProc::start(&[("RESTACT_CORS_ALLOW_ORIGIN", ORIGIN), ("RESTACT_MCP", "1")]);
+    let body = serde_json::json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {
+        "name": "list_verbs",
+        "arguments": {},
+        "_meta": {
+            "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+            "io.modelcontextprotocol/clientInfo": {"name": "t", "version": "0"},
+            "io.modelcontextprotocol/clientCapabilities": {}
+        }
+    }})
+    .to_string();
+    let call = |left_out: Option<&str>| {
+        let mut fields = vec![("Origin", ORIGIN), ("Accept", "application/json, text/event-stream")];
+        fields.extend(TOOLS_CALL_FIELDS.iter().filter(|(k, _)| Some(*k) != left_out));
+        ask(&h, "POST", "/mcp", &fields, &body)
+    };
+    let sent = call(None);
+    assert_eq!(sent.status, 200, "{:?}", sent.headers);
+    assert_eq!(sent.headers.get("access-control-allow-origin").map(String::as_str), Some(ORIGIN));
+    for required in ["Mcp-Method", "Mcp-Name"] {
+        assert_eq!(call(Some(required)).status, 400, "control: a call without {required}");
+    }
+
+    let names = TOOLS_CALL_FIELDS.iter().map(|(k, _)| k.to_ascii_lowercase()).collect::<Vec<_>>();
+    let asked = [
+        ("Origin", ORIGIN),
+        ("Access-Control-Request-Method", "POST"),
+        ("Access-Control-Request-Headers", &names.join(",")),
+    ];
+    let allowed = ask(&h, "OPTIONS", "/mcp", &asked, "").list("access-control-allow-headers");
+    for name in &names {
+        assert!(allowed.contains(name), "{name} is not allowed: {allowed:?}");
+    }
+}
+
+#[test]
 fn the_outer_deadline_504_and_the_cut_body_408_are_readable() {
     let demo = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .join("../examples/demo/target/wasm32-wasip1/release/demo.wasm");

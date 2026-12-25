@@ -63,10 +63,31 @@ HostBuilder::new() -> Self                        // Default; cheap to Clone (ha
   rebuilds the builder — registrations must be identical to the parent's. Reading inherited
   env vars is fine; random/wall-clock decisions are not.
 
+## Site checks
+
+Rules on what leaves an address. Full text and an example: `docs/building-applications.md`, section Site checks.
+
+```rust
+  .register_site_check(scope: site_checks::Scope, revision, hook: impl Into<Hook>) -> Self
+  .register_site_prepare(route, revision, prepare: Fn(&mut PrepareCall) -> impl IntoPreparation) -> Self
+```
+
+- `Scope::route("club/rules:pick")` / `Scope::under("club")` / `Scope::under("/")`: concrete, written without `/act`, matched
+  on the called address (deeper addresses included, whose text the caller chooses).
+- A check judges function results, raised errors and stored objects on a plain read (`GET`, `HEAD`, MCP `get_object`; JSON and
+  binary; route `<path>:get`), as `fn(&SiteResult) -> bool` or `Result<bool, E>`. Every other kind the scope can reach must be
+  named in `Hook::skip` (`Actions`, `Responses`, `Listings`, `Events`) and is then unchecked. `Skip::Objects` and `Skip::Errors`
+  are optional.
+- `prepare` takes an uploaded, caller-running function that is not an HTTP verb and answers `application/json`, alone or with an unquoted `charset=utf-8`; it may `read` one member once, replace the
+  input and set `max_bytes`; `None` refuses.
+- Refusal = `422` `result-refused`; hook failure = `500`; late = `504` (a stored read's checks have 2,000 ms); oversize prepared input = `413`.
+- Hooks block the call's thread, cannot be interrupted, must not call the server, are charged to no quota.
+- Refuses to start under `RESTACT_ISOLATION=process`.
+
 ## Native verbs
 
 ```rust
-NativeVerbSpec::new(kind: VerbKind, policy: Policy) -> NativeVerbSpec  // no grants, default limits; limits.wall_clock_ms (default 2 s) is the verb's wall, enforced: after it, set_at/set_value_at/set_subject_at, remove_at, publish, compose and block_on are refused with timeout (bound set/set_value/set_subject/remove still return Ok and are dropped with the buffer at the verdict), and a handler returning after it, with a success or an error, answers 504 and commits nothing; a native is exempt from the memory and compute limits, so its descriptor carries maxDurationSeconds and omits maxComputeUnits and maxMemoryBytes
+NativeVerbSpec::new(kind: VerbKind, policy: Policy) -> NativeVerbSpec  // no grants, default limits; limits.wall_clock_ms (default 2 s) is the verb's wall, enforced: after it, set_at/set_value_at/set_subject_at, remove_at, delete_at, remove_bytes_at, publish, compose and block_on are refused with timeout (bound set/set_value/set_subject/remove still return Ok and are dropped with the buffer at the verdict), and a handler returning after it, with a success or an error, answers 504 and commits nothing; a native is exempt from the memory and compute limits, so its descriptor carries maxDurationSeconds and omits maxComputeUnits and maxMemoryBytes
 // then set any of the public fields:
 //   kind, limits, imports, allowed_calls, policy,
 //   granted_compose, granted_data, granted_event,
@@ -81,9 +102,9 @@ Policy::default_for(owner: &str) -> Policy   // read=public, execute=public, wri
 
 `NativeHandler` is `Arc<dyn Fn(&mut NativeCtx) -> Result<Vec<u8>, InvocationError> + Send + Sync>`.
 Return the response bytes; an `Err(InvocationError { code, message })` maps to an HTTP status +
-RFC 9457 problem (`not-found` → 404; an unrecognized code → 422). `quota` and `timeout` are the exception: only the
-host's own quota and deadline checks raise them, so a native that returns one gets `422` `invalid-input` naming it
-unless the host raised it in the same request (a composed call's, or the commit's). For a busy or slow upstream,
+RFC 9457 problem (`not-found` → 404; an unrecognized code → 422). `quota`, `timeout`, `object-binding` and `request-in-flight` are the
+exception: only the host's own quota, deadline, object-binding and idempotency checks raise them, so a native that returns one gets
+`422` `invalid-input` naming it unless the host raised it in the same request (a composed call's, or the commit's). For a busy or slow upstream,
 return `unavailable` (503).
 
 ### NativeCtx methods
@@ -94,6 +115,8 @@ return `unavailable` (503).
 | `object_path() -> &str` | the bound object's path (for accessor verbs) |
 | `get(name) -> Result<Option<String>, InvocationError>` / `set(name, value) -> Result<(), _>` | bound-object data (`this`), buffered; commits on success; a non-string reads as its canonical text. `get_value`/`set_value`/`get_value_at`/`set_value_at` carry `serde_json::Value` (typed values) |
 | `get_at(path, name) -> Result<Option<String>, InvocationError>` / `set_at(path, name, value)` | another object's data (ACL-/policy-gated as the caller); `Ok(None)` for absent or unreadable, `unavailable` on a store fault. `get_value_at` is the typed form |
+| `delete()` / `delete_at(path)` | delete `this` / another object, authorized as a data-plane `DELETE` (a verb never removes a verb under strict binding) |
+| `remove_bytes()` / `remove_bytes_at(path)` | remove a binary value only |
 | `remove(name)` / `remove_at(path, name)` | remove a property of `this` / another object (authorized as the matching write) |
 | `get_bytes(path) -> Result<Option<(String, Vec<u8>)>, InvocationError>` | read a binary object value `(content_type, bytes)`; `Ok(None)` for absent or unreadable, `unavailable` on a store fault, `internal` for a dangling or corrupt blob |
 | `query(prefix, order_by: Option<&str>, descending: bool, predicate: Option<(&str,&str)>, limit: usize, cursor: Option<&str>) -> Result<(Vec<QueryObject>, Option<String>), InvocationError>` | ordered, prefix-scoped, ACL-filtered collection query; the prefix is empty or ends in `/` and could begin an object path, any other fails with `invalid-input`; ordering by a property whose read access depends on the row examines the whole prefix and fails `unsupported-feature` past 10,000 rows |
@@ -129,8 +152,9 @@ RouteError::new(status: u16, detail: impl Into<String>)         // -> applicatio
 
 `RouteExecutor` (`rc.exec`) exposes `object_get` / `object_put` / `object_get_blob` /
 `object_put_blob` / `query_objects` / `invoke` / `resolve_kind`, **each taking an explicit
-`&Principal`** — so the route chooses the identity it acts as. `Principal::anonymous` is the
-public default. The fallible methods (`object_put`, `object_put_blob`, `object_get_blob`, `invoke`) return the public `InvocationError` (`code`, `message`), and `query_objects` returns `PageTokenError` (a prefix that is not empty and does not end in `/`, or that no object path can begin with, is `PrefixRefused` with the listing's text, before any read; a route that forwards a client prefix maps it, usually to `400`). A federation route verifies its own signatures and picks the principal. The principal passed pays: `invoke` and `object_put` count against its call quota, and `object_put_blob` counts one call. Its stored bytes are charged by the store to the row's `$owner`, not to the passed principal, against the storage cap as on the data plane (ADR-0152), with no exemption for a route acting for the host. Pass `rc.caller()` (the host-verified caller) to charge the request's caller. A lifetime calls or fuel cap (the default) and a storage cap are not retryable: send no `Retry-After`; a windowed cap resets in the seconds its `quota` message names.
+`&Principal`** — so the route chooses the identity it acts as. A `query_objects` page can be shorter than asked and still carry a cursor, and it has no deadline of its own. `Principal::anonymous` is the
+public default. A `$policy` given to `object_put` is JSON text judged by the data plane's rules: an invalid one is
+`invalid-input` and nothing is stored, a valid one is stored canonical. The fallible methods (`object_get`, `object_put`, `object_put_blob`, `object_get_blob`, `invoke`) return the public `InvocationError` (`code`, `message`); the two reads answer `Ok(None)` for an absent or unreadable object and `unavailable` when the store cannot be read, and `query_objects` returns `PageTokenError` (a prefix that is not empty and does not end in `/`, or that no object path can begin with, is `PrefixRefused` with the listing's text, before any read; a route that forwards a client prefix maps it, usually to `400`). A federation route verifies its own signatures and picks the principal. The principal passed pays: `invoke` and `object_put` count against its call quota, and `object_put_blob` counts one call. Its stored bytes are charged by the store to the row's `$owner`, not to the passed principal, against the storage cap as on the data plane (ADR-0152), with no exemption for a route acting for the host. Pass `rc.caller()` (the host-verified caller) to charge the request's caller. A lifetime calls or fuel cap (the default) and a storage cap are not retryable: send no `Retry-After`; a windowed cap resets in the seconds its `quota` message names.
 
 A `(path, method)` collision with a built-in route panics at startup. The host serves no website
 (ADR-0194), so `GET /` and every path outside the protocol's prefixes are free for an embedder; an
@@ -147,7 +171,9 @@ unrouted path answers the host's one 404.
 - **Representation negotiation** — one object, many representations; inspect `accept()` and
   `set_content_type(...)` per invocation (HTML vs `application/activity+json` vs JSON:API). A
   type the host cannot send as written (a non-ASCII parameter) is served as
-  `application/octet-stream`, as an attachment.
+  `application/octet-stream`, as an attachment. A function that reads `accept()` answers with
+  `Vary: Authorization, Accept` and an `ETag` that covers the content type; under process isolation a
+  native verb is not given `Accept`.
 - **Run-as-caller** — every capability is evaluated against the caller's principal; a
   platform verb that must act with its *owner's* authority opts in with `runs_as_owner`
   (setuid-style, ADR-0044).

@@ -38,6 +38,8 @@ mod blob_gc_tests;
 mod coordinator;
 mod events;
 #[cfg(test)]
+mod reset_lock_tests;
+#[cfg(test)]
 mod rt_claim_tests;
 mod shared;
 mod store;
@@ -47,6 +49,8 @@ pub(crate) mod test_support;
 pub use coordinator::PgCoordinator;
 pub use events::PgEventTransport;
 pub use shared::{PgQuotaStore, PgSharedState};
+#[cfg(test)]
+pub(crate) use store::take_statement_sizes;
 pub use store::PgStore;
 
 use std::future::Future;
@@ -330,8 +334,10 @@ fn connect_inner(
 ) -> io::Result<PgBackends> {
     let resync = resync_interval()?;
     let replay = crate::webhook_replay::ReplayConfig::from_env().map_err(io::Error::other)?;
+    // Only the serving parent claims keys, and it refuses a malformed value at boot.
+    let request_timeout_ms = env_u64("RESTACT_REQUEST_TIMEOUT_MS", crate::wasm_exec::DEFAULT_REQUEST_TIMEOUT_MS);
     let backend = PgBackend::connect_sized(url, sizes)?;
-    spawn_prune_loop(&backend);
+    spawn_prune_loop(&backend, shared::idem_live_secs(replay.lease_secs, request_timeout_ms));
     // The log head at connect: this node's listener starts here, so it attempts only events committed after it
     // connected. A failed read fails the connect.
     let head = {
@@ -343,7 +349,7 @@ fn connect_inner(
     Ok(PgBackends {
         store: Arc::new(PgStore::from_backend_with_caps(backend.clone(), object_cap, storage_cap)),
         coordinator: Arc::new(PgCoordinator::new(backend.clone())?),
-        shared: Arc::new(PgSharedState::with_replay(backend.clone(), replay)),
+        shared: Arc::new(PgSharedState::with_replay(backend.clone(), replay).with_request_timeout(request_timeout_ms)),
         quotas: Arc::new(crate::quota::Quotas::with_backend(Arc::new(PgQuotaStore::new(backend.clone())))),
         event_transport: Arc::new(PgEventTransport::new(backend, resync, bounds, head)),
     })
@@ -556,10 +562,12 @@ const PRUNE_LEADER_KEY: i64 = 0x7245_5354_4163_7401;
 ///
 /// Bounds (env-tunable): `RESTACT_PG_PRUNE_INTERVAL_SECS` (default 300); idempotency
 /// keys + SETTLED operations older than `RESTACT_PG_RETENTION_SECS` (default 3600) are
-/// dropped, and an `onDelete` row's read set is cleared once that old (ADR-0159). The event_log's rows are not pruned
+/// dropped (a pending key only once it is also past `idem_live_secs`), and an `onDelete` row's read set is cleared
+/// once that old (ADR-0159). The event_log's rows are not pruned
 /// here: every publish bounds them by bytes and rows (`restact_event_append`). A subscription's claim cursor is
 /// one row that lives as long as the subscription.
-fn spawn_prune_loop(backend: &PgBackend) {
+fn spawn_prune_loop(backend: &PgBackend, idem_live_secs: u64) {
+    let idem_live = idem_live_secs.min(i64::MAX as u64) as i64;
     let interval = Duration::from_secs(env_u64("RESTACT_PG_PRUNE_INTERVAL_SECS", 300).max(1));
     let retention = env_u64("RESTACT_PG_RETENTION_SECS", 3600) as i64;
     let pool = backend.pool();
@@ -596,7 +604,7 @@ fn spawn_prune_loop(backend: &PgBackend) {
                     continue;
                 }
             }
-            prune_tick(&mut conn, crate::store::now_unix() as i64 - retention).await;
+            prune_tick(&mut conn, crate::store::now_unix() as i64 - retention, idem_live).await;
             let _ = sqlx::query("SELECT pg_advisory_unlock($1)").bind(PRUNE_LEADER_KEY).execute(&mut *conn).await;
         }
     });
@@ -605,12 +613,17 @@ fn spawn_prune_loop(backend: &PgBackend) {
 /// One leader prune tick on the held connection: idempotency keys, settled operations and blob pins older than
 /// `cutoff`, and the read set of every `onDelete` row that old. The event log's rows are bounded on every insert,
 /// never here, and the subscription cursors are never pruned: a cursor lives as long as its subscription.
-pub(crate) async fn prune_tick(conn: &mut sqlx::PgConnection, cutoff: i64) {
+/// A pending key a request may still hold (no older than `idem_live`) stays whatever the retention, or a repeat
+/// would run the action again (ADR-0050).
+pub(crate) async fn prune_tick(conn: &mut sqlx::PgConnection, cutoff: i64, idem_live: i64) {
     prune(
         conn,
         "DELETE FROM idempotency WHERE ck = ANY(ARRAY(\
-         SELECT ck FROM idempotency WHERE created_at < $1 LIMIT $2 FOR UPDATE SKIP LOCKED))",
+         SELECT ck FROM idempotency WHERE created_at < $1 \
+         AND (state <> 'pending' OR extract(epoch FROM now())::bigint - created_at > $3) \
+         LIMIT $2 FOR UPDATE SKIP LOCKED))",
         cutoff,
+        Some(idem_live),
     )
     .await;
     // SKIP LOCKED: `op_create`'s eviction deletes settled rows of the same table, and the two must
@@ -620,6 +633,7 @@ pub(crate) async fn prune_tick(conn: &mut sqlx::PgConnection, cutoff: i64) {
         "DELETE FROM operations WHERE id = ANY(ARRAY(\
          SELECT id FROM operations WHERE done AND created_at < $1 LIMIT $2 FOR UPDATE SKIP LOCKED))",
         cutoff,
+        None,
     )
     .await;
     // The replay guard ages out on its own `retain_until` against the database's now(), so the leader's
@@ -632,6 +646,7 @@ pub(crate) async fn prune_tick(conn: &mut sqlx::PgConnection, cutoff: i64) {
          AND (state = 'accepted' OR COALESCE(lapse_at < now(), true)) \
          AND $1::bigint IS NOT NULL LIMIT $2 FOR UPDATE SKIP LOCKED))",
         cutoff,
+        None,
     )
     .await;
     // The set is needed only until every node has drained its row; a row past the window keeps its place
@@ -642,6 +657,7 @@ pub(crate) async fn prune_tick(conn: &mut sqlx::PgConnection, cutoff: i64) {
         "UPDATE event_log SET pre_delete_read = NULL WHERE seq = ANY(ARRAY(\
          SELECT seq FROM event_log WHERE pre_delete_read IS NOT NULL AND created_at < $1 LIMIT $2 FOR UPDATE SKIP LOCKED))",
         cutoff,
+        None,
     )
     .await;
     // A pin outlives its holder when the node died or the release failed. An expired pin goes, and the blob it kept is
@@ -725,7 +741,7 @@ pub(crate) const PRUNE_BATCH: i64 = 1000;
 /// backlog drains over the following ticks.
 const PRUNE_MAX_BATCHES: usize = 1000;
 
-/// Delete in batches of [`PRUNE_BATCH`] (`$1` cutoff, `$2` batch size) on the leader's held connection
+/// Delete in batches of [`PRUNE_BATCH`] (`$1` cutoff, `$2` batch size, `$3` `extra` if any) on the leader's held connection
 /// until a batch comes up short, the per-tick cap is hit, or one fails; a failure is logged, not
 /// propagated. A short batch can mean rows another statement holds were skipped; the next tick takes them.
 ///
@@ -734,9 +750,13 @@ const PRUNE_MAX_BATCHES: usize = 1000;
 /// Every call site above passes a literal, so taking `&'static str` here satisfies
 /// the bound WITHOUT asserting anything, and keeps a future caller from handing this
 /// helper a runtime-built string without noticing.
-async fn prune(conn: &mut sqlx::PgConnection, sql: &'static str, cutoff: i64) {
+async fn prune(conn: &mut sqlx::PgConnection, sql: &'static str, cutoff: i64, extra: Option<i64>) {
     for _ in 0..PRUNE_MAX_BATCHES {
-        match sqlx::query(sql).bind(cutoff).bind(PRUNE_BATCH).execute(&mut *conn).await {
+        let mut query = sqlx::query(sql).bind(cutoff).bind(PRUNE_BATCH);
+        if let Some(extra) = extra {
+            query = query.bind(extra);
+        }
+        match query.execute(&mut *conn).await {
             Ok(done) if (done.rows_affected() as i64) < PRUNE_BATCH => return,
             Ok(_) => {}
             Err(e) => {
@@ -885,20 +905,8 @@ fn plaintext_optout() -> io::Result<bool> {
 /// statement would hide them. The pin is a startup parameter, so it holds for every pool
 /// and for the isolation worker, and `RESTACT_PG_STATEMENT_TIMEOUT_MS=0` drops only the timeout.
 fn connect_options(url: &str) -> io::Result<PgConnectOptions> {
-    let allow_plaintext = plaintext_optout()?;
-    let mut opts = PgConnectOptions::from_str(url).map_err(to_io)?;
-    if !url.contains("sslmode=") {
-        opts = opts.ssl_mode(if allow_plaintext { PgSslMode::Prefer } else { PgSslMode::Require });
-    }
-    let mode = opts.get_ssl_mode();
-    if matches!(mode, PgSslMode::Disable | PgSslMode::Allow | PgSslMode::Prefer) && !allow_plaintext {
-        return Err(io::Error::other(
-            "RESTACT_DATABASE_URL permits a plaintext/downgradeable TLS connection \
-             (sslmode=disable|allow|prefer); set sslmode=require or verify-full, or set \
-             RESTACT_PG_ALLOW_PLAINTEXT=1 to allow it (loopback/dev only)",
-        ));
-    }
-    if matches!(mode, PgSslMode::Require) {
+    let mut opts = url_options(url)?;
+    if matches!(opts.get_ssl_mode(), PgSslMode::Require) {
         tracing::warn!(
             target: crate::telemetry::facade::TARGET_STORE_PG,
             "warning: postgresql sslmode=require encrypts but does NOT verify the server \
@@ -913,6 +921,29 @@ fn connect_options(url: &str) -> io::Result<PgConnectOptions> {
     Ok(opts)
 }
 
+/// The URL's own rules, without connecting: a worker handed a URL they refuse was spawned wrong.
+pub(crate) fn check_url(url: &str) -> io::Result<()> {
+    url_options(url).map(drop)
+}
+
+/// The options `url` names, refused when they allow a plaintext connection without the opt-out.
+fn url_options(url: &str) -> io::Result<PgConnectOptions> {
+    let allow_plaintext = plaintext_optout()?;
+    let mut opts = PgConnectOptions::from_str(url).map_err(to_io)?;
+    if !url.contains("sslmode=") {
+        opts = opts.ssl_mode(if allow_plaintext { PgSslMode::Prefer } else { PgSslMode::Require });
+    }
+    let mode = opts.get_ssl_mode();
+    if matches!(mode, PgSslMode::Disable | PgSslMode::Allow | PgSslMode::Prefer) && !allow_plaintext {
+        return Err(io::Error::other(
+            "RESTACT_DATABASE_URL permits a plaintext/downgradeable TLS connection \
+             (sslmode=disable|allow|prefer); set sslmode=require or verify-full, or set \
+             RESTACT_PG_ALLOW_PLAINTEXT=1 to allow it (loopback/dev only)",
+        ));
+    }
+    Ok(opts)
+}
+
 // The contract compares the budget's constants, which clippy reads as constant assertions.
 #[cfg(test)]
 #[allow(clippy::assertions_on_constants)]
@@ -920,6 +951,9 @@ mod budget_tests;
 
 #[cfg(test)]
 mod webhook_replay_tests;
+
+#[cfg(test)]
+mod idem_age_tests;
 
 #[cfg(test)]
 mod webhook_account_tests;

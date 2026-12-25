@@ -136,6 +136,12 @@ TARGETS="x86_64-unknown-linux-gnu aarch64-unknown-linux-gnu aarch64-apple-darwin
   done
   printf '| `restactd-runners-%s.tar.gz` | the JavaScript, Python and WebAssembly runner components, with `LICENSE` and `THIRD-PARTY-LICENSES.txt` |\n' "$TAG"
   printf '| `restactd-docs-%s.tar.gz` | the documentation site as static files, for restact.org/docs |\n' "$TAG"
+  for p in restactd restactd-full restact restact-conformance; do
+    printf '| `%s-%s.cdx.json` | the CycloneDX SBOM of the `%s` archives |\n' "$p" "$TAG" "$p"
+  done
+  for p in js-runner py-runner wasm-runner; do
+    printf '| `%s-%s.cdx.json` | the CycloneDX SBOM of the %s component |\n' "$p" "$TAG" "$p"
+  done
   printf '| `checksums.txt` | SHA-256 of every file above |\n\n'
   if [ "$HAVE_SLIM" = 1 ]; then
     printf 'Only the `restactd-full` archives and the `-full` image carry PostgreSQL support.\n\n'
@@ -153,6 +159,14 @@ TARGETS="x86_64-unknown-linux-gnu aarch64-unknown-linux-gnu aarch64-apple-darwin
   if [ "$HAVE_SLIM" = 1 ]; then
     printf 'gh attestation verify oci://ghcr.io/restact/restactd:%s --repo %s --deny-self-hosted-runners\n' "$VERSION" "$REPO"
     printf 'gh attestation verify oci://ghcr.io/restact/restactd:%s-full --repo %s --deny-self-hosted-runners\n' "$VERSION" "$REPO"
+  fi
+  printf '```\n\n'
+  printf 'Each SBOM is attested to what it describes: a `restactd`, `restactd-full`, `restact` or `restact-conformance` archive, or a runner component'"'"'s `.wasm` file from the runners tarball. The runners and docs tarballs have none. For example:\n\n'
+  printf '```sh\ngh attestation verify restactd-%s-x86_64-unknown-linux-gnu.tar.gz --repo %s --deny-self-hosted-runners --predicate-type https://cyclonedx.org/bom\n' "$TAG" "$REPO"
+  if [ "$HAVE_SLIM" = 1 ]; then
+    for sfx in "" -full; do
+      printf 'gh attestation verify oci://ghcr.io/restact/restactd:%s%s --repo %s --deny-self-hosted-runners --predicate-type https://cyclonedx.org/bom\n' "$VERSION" "$sfx" "$REPO"
+    done
   fi
   printf '```\n\n'
   printf '## Runner hashes\n\n```\n%s  js_runner.wasm\n%s  py_runner.wasm\n%s  wasm_compiler.wasm\n%s  wasm_runner.wasm\n```\n\n' "$JS" "$PY" "$WC" "$WR"

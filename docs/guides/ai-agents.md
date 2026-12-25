@@ -67,7 +67,15 @@ Every tool but `call_action` is marked read-only, so a client can ask you before
 wrong kind is refused and names the other tool. A call always returns the verb's final result; `get_operation` is
 for an operation you started over HTTP with `Prefer: respond-async`. Only `call_function` and `call_action` accept
 the [`Restact-Write-Scope` header](../http-api.md#write-scope-invocation-write-scope). Any other message carrying it
-gets `400`.
+gets `400`. An argument the tool's schema doesn't list is refused with `invalid-input`, and nothing runs; only
+`list_verbs`, which takes none, ignores one named `random_string`.
+
+When a call fails, the tool error holds the same problem object the HTTP API would answer. If you may replace
+the failed verb's code, that object includes `restact_failure` with the runtime's message and position, and so does
+`get_operation` for a failed operation. The token on the request decides, so a read-only delegated token does not
+get it. See [a failed verb's runtime message](../reference/errors.md#a-failed-verbs-runtime-message).
+A `4xx` or `5xx` that an HTTP-shaped verb chooses to answer is not a problem object: it arrives as
+`{status, location?, body?}`, like the verb's successful answers.
 
 On this server, [create the library](../start/quickstart.md#create-the-library)
 and follow the quickstart through [changing the rule](../start/quickstart.md#change-the-rule-at-the-same-url).
@@ -169,7 +177,7 @@ See the [bridge reference](../../cli/docs/mcp/README.md#tools-and-limits).
 | `RESTACT_MCP_BEARER` | Supply a bearer for a chosen server. Over stdio, without this override the bridge can use `RESTACT_TOKEN`, a stored context token or the grant selected by a context. A grant context refuses either token variable. |
 | `RESTACT_MCP_SHARED_BEARER` | With two or more hosts, set to `1` only if you intend to send `RESTACT_MCP_BEARER` to every host without its own token. Otherwise the bridge refuses that configuration. |
 | `RESTACT_MCP_ALLOW_PLAINTEXT` | Set to `1` to allow sending tokens to a non-loopback HTTP address named by a bridge host setting. Contexts use their own `allow-plaintext` option. This setting never covers `RESTACT_URL` or `--url`. |
-| `RESTACT_MCP_ALLOW_DEPLOY` | Set to `0` to disable deploy, rollback and verb deletion. Object writes have a separate switch. |
+| `RESTACT_MCP_ALLOW_DEPLOY` | Set to `0` to disable deploy, rollback and verb deletion. Object writes have a separate switch. With deploys off, a server with strict object binding refuses `delete_object` while verbs are stored on the object. If that server cannot be asked to keep them, the bridge refuses every object delete. |
 | `RESTACT_MCP_ALLOW_DATA_WRITES` | Set to `0` to disable `put_object`, `delete_object`, `put_blob` and overwrites by `get_blob`. |
 | `RESTACT_MCP_ALLOW_VERB_ADMIN`, `RESTACT_MCP_ALLOW_REGISTRATIONS` | Off by default. Enable each with `1` to manage verb policy and properties or create schedules and subscriptions. |
 | `RESTACT_MCP_FOREIGN_ACTIONS` | `read-only` by default. `refuse` blocks foreign actions. `allow` leaves their authorization to the server. |
@@ -353,8 +361,10 @@ const reply = llm.complete({
   messages: [{ role: "user", content: input }],
   maxOutputTokens: 200,
 });
-// reply: { text, stopReason, model, usage: { inputTokens, outputTokens, … } }
+// reply: { text, droppedContent, stopReason, model, usage: { inputTokens, outputTokens, … } }
 ```
+
+`droppedContent` is true when the provider answered with a block that is not text (a tool call, for example) and the host left it out of `text`; it is not a refusal, so a verb that must not act on a partial answer checks it.
 
 The verb must be an action, because a completion has a cost and varies between calls. It holds the capability only when it is deployed with `llm=allow` (`restact deploy --allow llm`): a deploy that leaves the flag out withholds it, says so in its `warnings`, and the call is refused `403 forbidden`. A redeploy that omits the flag keeps what the verb has. The connector uses the same destination allowlist, secrets and response scrubbing as [mediated egress](egress.md), and the discovery document lists the `llm-connector` feature.
 

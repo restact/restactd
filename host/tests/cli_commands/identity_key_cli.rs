@@ -9,6 +9,7 @@
 //! (which also exits 2). Run: `cargo test -p restactd --test cli_commands -- identity_key_cli::`.
 
 use crate::bound_port;
+use crate::kill_on_drop::SpawnOwned;
 use crate::private_tempdir;
 
 use std::os::unix::fs::MetadataExt;
@@ -228,7 +229,7 @@ fn try_boot(dir: &Path, disclose: bool) -> Result<(), String> {
     if disclose {
         c.env("RESTACT_IDENTITY_DISCLOSE_REAL", "1");
     }
-    let mut child = c.spawn().expect("spawn restactd");
+    let mut child = c.spawn_owned().expect("spawn restactd");
     let deadline = Instant::now() + Duration::from_secs(30);
     let r = loop {
         if std::fs::read_to_string(&out).unwrap_or_default().contains("REST:ACT host on http://") {
@@ -371,6 +372,37 @@ fn identity_key_mode_success_line_names_the_setting_to_run_under() {
         "pairwise: {}",
         o.dump()
     );
+}
+
+/// The commands install no server logging, yet the line naming the record must reach the operator.
+fn identity_key_names_a_record_with_an_unknown_kind_on_stderr_outside_the_error() {
+    const ROUTE: &str = "zzkindcli:go";
+    const VALUE: &str = "zzactoin";
+    let refused = |kind: &str, sha: &str| {
+        let t = private_tempdir::private_tempdir();
+        assert_eq!(create(t.path()).code, 0, "control: the store is made");
+        let manifest = format!(
+            r#"[{{"route":"{ROUTE}","kind":"{kind}","sha256":{sha},"fuel":1,"memory_bytes":1,"wall_clock_ms":1}}]"#
+        );
+        std::fs::write(t.path().join("store/deployments.json"), manifest).expect("seed deployments.json");
+        run(&["identity-key", "create", "--replace"], Some(t.path()))
+    };
+    let other = refused("action", "5");
+    assert_eq!(other.code, 1, "control: {}", other.dump());
+    let o = refused(VALUE, "\"z\"");
+    assert_eq!((o.code, &o.stdout), (other.code, &other.stdout), "{}", o.dump());
+    let naming: Vec<&str> = o.stderr.lines().filter(|l| l.contains(ROUTE) || l.contains(VALUE)).collect();
+    assert_eq!(naming.len(), 1, "one line names the record: {}", o.dump());
+    assert!(naming[0].contains(&format!("route '{ROUTE}', field kind, value '{VALUE}'")), "{}", o.dump());
+    let error: Vec<&str> = o.stderr.lines().filter(|l| l.contains("cannot open the store")).collect();
+    assert_eq!(error.len(), 1, "{}", o.dump());
+    assert_ne!(error[0], naming[0], "the error itself holds the record: {}", o.dump());
+    assert!(error[0].contains("restact.guest.wasm"), "the error names the log target: {}", o.dump());
+}
+
+#[test]
+fn identity_key_cli_unknown_verb_kind() {
+    batch!(identity_key_names_a_record_with_an_unknown_kind_on_stderr_outside_the_error,);
 }
 
 #[test]

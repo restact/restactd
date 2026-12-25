@@ -152,6 +152,8 @@ The `obj` object has these methods:
 |---|---|
 | `obj.get(name)`, `obj.set(name, value)` | Read or write a property of the bound object. |
 | `obj.getAt(path, name)`, `obj.setAt(path, name, value)` | Read or write a property of another object, checked against the caller's permissions. |
+| `obj.delete()`, `obj.deleteAt(path)` | Delete the bound object or another object (feature `object-delete`), checked as a data-plane `DELETE` by the principal the verb runs as. `delete` takes no arguments. Throws `not-found`, `forbidden`, `governing-anchor`, or `object-binding` when strict binding would cascade to a verb; a later write to the path throws `conflict`. See [Authoring verbs](../authoring-verbs.md). |
+| `obj.removeBytes()`, `obj.removeBytesAt(path)` | Remove the binary value of the bound object or of another object (feature `object-binary-write`), authorized as `set-bytes` is. Succeeds where there is no binary value. |
 | `obj.remove(name)`, `obj.removeAt(path, name)` | Remove a property of the bound object or of another object, checked against the caller's permissions like a write. Removing an unset property succeeds. `remove` throws `not-found` when the bound object holds no data, and `removeAt` throws `not-found` when no object is stored at `path`. |
 | `obj.setAtIf(path, name, value, expected)` | Write only if the current value equals `expected` (`null` means "absent"). Throws `precondition-failed` otherwise, always and without comparing for a caller who may write but not read the property, so bound a retry loop. |
 | `obj.shape()`, `obj.shapeAt(path)` | `{properties, children, verbs}` that the caller can see. At most the first 10,000 direct children in path order are examined, readable or not, so the bound counts children the caller cannot read. Use `obj.query` to see them all. |
@@ -160,7 +162,7 @@ The `obj` object has these methods:
 | `obj.getBytes()`, `obj.getBytesAt(path)` | The binary value of the bound or another object as `{contentType, data}` with `data` a `Uint8Array`, or `undefined` when there is none. |
 | `obj.query(options)` | A page of objects under a path prefix (empty or ending in `/`; any other prefix, or one ending in `/` that no object path can begin with, fails the call with `invalid-input`). See [Store and query object data](object-data.md). |
 
-A value over 6 MiB (a quarter of the script heap) throws an error whose message carries `memory-limit`; read it from a [Rust verb](rust.md). A verb can return a `Uint8Array` or `ArrayBuffer` and the response body is those bytes, sent with the type the deployment declares in `produces` (set `application/octet-stream` or the real type, since a script verb otherwise declares `application/json`):
+A value over 6 MiB (a quarter of the script heap) throws an error whose message carries `memory-limit`; read it from a [Rust verb](rust.md). A verb can return a `Uint8Array` or `ArrayBuffer` and the response body is those bytes, sent with the type the deployment declares in `produces` (set `application/octet-stream` or the real type, since a script verb otherwise defaults to `application/json`):
 
 ```js
 function invoke(input) {
@@ -171,9 +173,9 @@ function invoke(input) {
 
 ### What a read sees after a write
 
-`obj.get` and `obj.getAt` see what this call has already written. `obj.query`, `obj.shape` and `obj.shapeAt` read committed state only, so a row for an object you wrote still carries, and is matched and ordered on, the stored value, and an object your write would create has no row. A page is ordered and its cursor carries that order to a later call, so it cannot mix in writes that have not committed. To read your own write back, use `get`.
+`obj.get` and `obj.getAt` see what this call has already written. `obj.query`, `obj.shape` and `obj.shapeAt` read committed state only, so a row for an object you wrote still carries, and is matched and ordered on, the stored value, an object your write would create has no row, and an object whose delete is still held keeps its row. A page is ordered and its cursor carries that order to a later call, so it cannot mix in writes that have not committed. To read your own write back, use `get`.
 
-On the bound object, `set` and `remove` are held until the call succeeds. `setAt` and `removeAt` on another object commit at the call, so a later `query` does see them, unless the host runs `atomic-invocation` or the verb is an HTTP verb, which hold them too.
+On the bound object, `set`, `remove`, `delete` and `removeBytes` are held until the call succeeds. `setAt`, `removeAt`, `deleteAt` and `removeBytesAt` on another object commit at the call, so a later `query` does see them, unless the host runs `atomic-invocation` or the verb is an HTTP verb, which hold them too.
 
 ```js
 function invoke(input) {
@@ -263,17 +265,17 @@ An undeclared call is refused with `403` and `restact_code: not-declared`. [Comp
 
 ## Handle errors
 
-A thrown error becomes a `422` with `restact_code: script-error`, and the error text, including the line in your script, goes into `detail`:
+An error your script does not catch becomes a `422` with `restact_code: script-error`. `detail` is the same sentence for every caller. The error text and the line and column in your script are in `restact_failure`, which you get because you may replace the verb's code:
 
 ```js
 function invoke(i) { throw new Error("nope: " + i); }
 ```
 
 ```json
-{"detail":"Error: nope: x\n    at invoke (eval_script:1:49)\n","restact_code":"script-error","restact_verb":":boom","status":422,"title":"Unprocessable Entity","type":"about:blank"}
+{"detail":"a script raised an error that it did not handle","restact_code":"script-error","restact_failure":{"column":49,"line":1,"message":"Error: nope: x","source":{"name":"js:boom"},"stackFrames":[{"column":49,"line":1,"name":"invoke","source":{"name":"js:boom"}}]},"restact_verb":":boom","status":422,"title":"Unprocessable Entity","type":"about:blank"}
 ```
 
-Callers see that text, so keep secrets out of error messages.
+Columns count UTF-8 bytes from 1. A caller who may not replace the verb gets no `restact_failure`; [Errors](../reference/errors.md#a-failed-verbs-runtime-message) has the rule. A failed lifecycle hook, schedule or subscription firing also writes the text to the host's log. Keep secrets out of error messages.
 
 A failure inside a host capability (a denied write, a failed `setAtIf`, an undeclared `compose`) is also a catchable exception, but it has no `.code` property. The code travels inside the message, between SOH characters (`\u0001`). Use this helper to read it, and rethrow what you do not handle:
 
@@ -284,7 +286,9 @@ function hostCode(e) {
 }
 ```
 
-If an uncaught host error reaches the top of the script, the caller gets the original status, such as `403` for `forbidden`. Throwing a new `Error` in its place keeps the code only if its message carries the tag, and otherwise gives a generic `script-error`. A tag you write yourself cannot claim a code only the host may raise, such as `quota` or `unauthorized`: that is answered `422` `invalid-input`, unless the host itself raised that code earlier in the same request. In a composed call, `verb-not-deployed`, and only that code, means nothing is deployed at the route; any other code, `not-found` included, is a refusal. See [Distinguishing host errors](../authoring-verbs.md#distinguishing-host-errors-both-scripting-tiers).
+One refusal ends the call even when you catch it: a write that a [declared property's](../authoring-verbs.md#a-refused-write-of-a-declared-property-ends-the-call) `acl` or `final` refuses. The caller gets that refusal, and the writes the call still held are dropped.
+
+If an uncaught host error reaches the top of the script, the caller gets the original status, such as `403` for `forbidden`. Throwing a new `Error` in its place keeps the code only if its message carries the tag, and otherwise gives a generic `script-error`. A tag you write yourself cannot claim a code only the host may raise, such as `quota` or `unauthorized`: that is answered `422` `invalid-input`, unless the host itself raised that code earlier in the same request. A tag you write with `script-error`, the code of an uncaught exception, is answered `422` `invalid-input` too. In a composed call, `verb-not-deployed`, and only that code, means nothing is deployed at the route; any other code, `not-found` included, is a refusal. See [Distinguishing host errors](../authoring-verbs.md#distinguishing-host-errors-both-scripting-tiers).
 
 As a worked example, here is a counter that retries when another request wins the race. It uses `setAtIf`, which writes only if the stored value is still the one you read:
 
@@ -315,7 +319,7 @@ function invoke(input) {
 
 | Available | Not available |
 |---|---|
-| Modern ECMAScript (arrow functions, destructuring, template strings, optional chaining), `JSON`, `Math`, `Date`, `Map`, `Set`, `RegExp`, `BigInt`, typed arrays, `Uint8Array.fromBase64`, `toBase64`, `fromHex` and `toHex`, iterator helpers, `atob`/`btoa`, `encodeURIComponent`, `performance.now`, `DOMException` | `fetch`, `XMLHttpRequest`, `WebSocket`, sockets, a filesystem, `Request`, `Response`, `FormData`, `Worker`, `WebAssembly` |
+| Modern ECMAScript (arrow functions, destructuring, template strings, optional chaining), `JSON`, `Math`, `Date`, `Map`, `Set`, `RegExp`, `BigInt`, typed arrays, `Atomics` (`Atomics.wait` throws `TypeError`, since a call cannot block, and there is no `Atomics.waitAsync`), `Uint8Array.fromBase64`, `toBase64`, `fromHex` and `toHex`, iterator helpers, `atob`/`btoa`, `encodeURIComponent`, `performance.now`, `DOMException` | `fetch`, `XMLHttpRequest`, `WebSocket`, sockets, a filesystem, `Request`, `Response`, `FormData`, `Worker`, `WebAssembly` |
 | `TextEncoder`, `TextDecoder`, `crypto`, `structuredClone`, `URL`, `URLSearchParams`, `self`, `navigator.userAgent` and `reportError`, with the limits [below](#web-platform-globals) | `setTimeout`, `setInterval`, `setImmediate`, `require`, ES `import`, `Buffer`, `process`, `Intl`, `Temporal`, streams, `localStorage`, `indexedDB`; the rest are [listed below](#left-out-on-purpose) with a reason each |
 | `log` and `console.log`, `info`, `debug`, `warn` and `error` (below), `compose`, `obj`, `caller`, `publish(topic, name, data)` (events, when the verb is deployed with `event=allow`), `llm.complete(request)` (messages take the role `"user"` or `"assistant"`, and the host refuses any other; only when the host has an llm connector configured, and not in a function) | Other `console` methods (`table`, `group`, `time`, `assert`, `trace` and the rest) |
 | Promises: an `async` entry point, `.then`, `await` and `queueMicrotask` | Waiting on anything outside the call: a promise that never settles ends the call `422` `script-error` |

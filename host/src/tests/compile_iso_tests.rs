@@ -2,7 +2,7 @@
 //! the memory-capped compile child, inside the host's one slot pool (ADR-0164 D4, ADR-0180).
 //!
 //! A real `restactd` worker is spawned over a stub compile child. The stub records each spawn (`COUNT`) and its own
-//! open descriptors (`fds.<n>`), parks while `gate.<n>` exists and `go.<n>` does not, and then runs the real child.
+//! open descriptors (`fds.<n>`), parks while `gate.<n>` exists and `go.<n>` does not (`park`), and then runs the real child.
 //! Only the parent is given the stub, so a spawn of it shows the compile ran in the parent's child and not in the
 //! worker's process. The worker is started through a wrapper script that sets `RESTACT_COMPILE_*` limits, which must
 //! change nothing: a worker reads no compile setting.
@@ -25,6 +25,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime};
 
+use crate::app_state::AppState;
 use crate::auth::Principal;
 use crate::compile_cache::sched::Scheduler;
 use crate::compile_cache::CompileCacheConfig;
@@ -32,7 +33,8 @@ use crate::compile_child::{ChildConfig, CompileMode};
 use crate::executors::Executor;
 use crate::process_exec::ProcessExecutor;
 use crate::store::FsStore;
-use crate::tests::compile_deploy_tests::{read_lines, script, wat_unique};
+use crate::tests::compile_deploy_tests::{call, park, read_lines, script, wat_unique, Reply, PARK_LOOKS};
+use crate::tests::tree_deadline_tests::chain_component;
 use crate::wasm_exec::{DeployOptions, Limits, VerbKind, WasmtimeExecutor};
 
 const PARENT_MEMORY_MB: u64 = 512;
@@ -56,7 +58,11 @@ fn cache_cfg(root: &Path) -> CompileCacheConfig {
 
 /// A create's exit status is not a lock with every coreutils (a uutils mkdir can exit 0 when it loses the race); the
 /// noclobber create is O_EXCL in every POSIX shell, and the subshell keeps a failed redirect on ':' from exiting the stub.
-const CLAIM: &str = r#"while ! (set -C; : > "$d/n.$n") 2>/dev/null; do n=$((n+1)); done"#;
+/// A create that can never succeed (the directory is gone) ends the stub with exit status 90.
+const CLAIM: &str = r#"while ! (set -C; : > "$d/n.$n") 2>/dev/null; do
+  if [ ! -d "$d" ] || [ "$n" -ge 1000 ]; then exit 90; fi
+  n=$((n+1))
+done"#;
 
 /// The stub compile child. Its spawn number is claimed with `CLAIM`, so concurrent spawns never share one.
 fn stub_exe(dir: &Path, real: &Path) -> PathBuf {
@@ -66,7 +72,7 @@ fn stub_exe(dir: &Path, real: &Path) -> PathBuf {
 /// The stub, with `feed` run before the real child starts: it may reassign `src`, the recorded request the child reads.
 fn stub_exe_feeding(dir: &Path, real: &Path, feed: &str) -> PathBuf {
     let exe = dir.join("stub.sh");
-    let (d, r) = (dir.display(), real.display());
+    let (d, r, park) = (dir.display(), real.display(), park(PARK_LOOKS));
     script(
         &exe,
         &format!(
@@ -79,7 +85,7 @@ echo s >> "$d/COUNT"
 cat > "$d/in.$n"
 ls -l /proc/$$/fd > "$d/fds.$n" 2>&1
 echo $$ >> "$d/PIDS"
-if [ -e "$d/gate.$n" ]; then while [ ! -e "$d/go.$n" ]; do sleep 0.02; done; fi
+{park}
 src="$d/in.$n"
 {feed}
 echo "$n $src" >> "$d/READS"
@@ -137,23 +143,29 @@ struct Seed {
 
 impl Seed {
     fn new(verbs: &[(&str, Vec<u8>)]) -> Seed {
+        let verbs: Vec<_> = verbs.iter().map(|(r, b)| (*r, b.clone(), deploy_opts())).collect();
+        Seed::of(&verbs, &[])
+    }
+
+    /// Deploys each verb in order; the entries of the routes in `cached` stay in the compile cache.
+    fn of(verbs: &[(&str, Vec<u8>, DeployOptions)], cached: &[&str]) -> Seed {
         let tmp = tempfile::tempdir().unwrap();
         let data = tmp.path().join("data");
         let cache = tmp.path().join("cc");
         {
             let store = Arc::new(FsStore::open(crate::store::fs_store_root(&data)).unwrap());
             let exec = WasmtimeExecutor::new_with_compile_cache(store, Some(cache_cfg(&cache))).expect("seed executor");
-            for (route, bytes) in verbs {
-                exec.deploy(route, bytes, deploy_opts()).unwrap_or_else(|e| panic!("seed deploy {route}: {e:?}"));
+            for (route, bytes, opts) in verbs {
+                exec.deploy(route, bytes, opts.clone()).unwrap_or_else(|e| panic!("seed deploy {route}: {e:?}"));
             }
         }
-        for (_, bytes) in verbs {
+        for (_, bytes, _) in verbs.iter().filter(|(r, ..)| !cached.contains(r)) {
             evict(&cache, bytes);
         }
         Seed {
             tmp,
-            routes: verbs.iter().map(|(r, _)| (*r).to_string()).collect(),
-            shas: verbs.iter().map(|(_, b)| short_sha(b, 12)).collect(),
+            routes: verbs.iter().map(|(r, ..)| (*r).to_string()).collect(),
+            shas: verbs.iter().map(|(_, b, _)| short_sha(b, 12)).collect(),
         }
     }
 
@@ -253,21 +265,24 @@ fn request_report(dir: &Path, expected: &[String]) -> String {
 /// `pool` slots; `wrap` starts the workers through the wrapper script that sets compile limits they must ignore.
 fn boot(seed: &Seed, pool: usize, wrap: bool) -> Host {
     let dir = tempfile::tempdir().unwrap();
+    let worker = if wrap { wrapper_exe(dir.path(), &host_bin()) } else { host_bin() };
+    boot_in(seed, pool, PARENT_CPU_SECONDS, dir, worker)
+}
+
+/// An isolation parent whose compile CPU limit is `cpu` and whose workers are started as `worker`.
+fn boot_in(seed: &Seed, pool: usize, cpu: u32, dir: tempfile::TempDir, worker: PathBuf) -> Host {
     let real = host_bin();
     let stub = stub_exe(dir.path(), &real);
     let store = Arc::new(FsStore::open(crate::store::fs_store_root(&seed.data())).unwrap());
     let mut inner = WasmtimeExecutor::new_with_compile_cache(store, Some(cache_cfg(&seed.cache()))).expect("executor");
     inner.set_compile_mode(CompileMode::Child(
-        ChildConfig::new(stub.clone())
-            .memory_mb(PARENT_MEMORY_MB)
-            .cpu_seconds(PARENT_CPU_SECONDS)
-            .deadline(Duration::from_secs(120)),
+        ChildConfig::new(stub.clone()).memory_mb(PARENT_MEMORY_MB).cpu_seconds(cpu).deadline(Duration::from_secs(120)),
     ));
-    inner.set_compile_scheduler(Scheduler::new(pool, PARENT_CPU_SECONDS));
+    inner.set_compile_scheduler(Scheduler::new(pool, cpu));
     let mut pe =
         ProcessExecutor::new(inner, Some(seed.data().to_string_lossy().into_owned())).expect("isolation parent");
     pe.set_confinement(None);
-    pe.set_exe(if wrap { wrapper_exe(dir.path(), &real) } else { real });
+    pe.set_exe(worker);
     Host { pe: Arc::new(pe), dir: Some(dir), cache: seed.cache(), expected: seed.shas.clone() }
 }
 
@@ -810,6 +825,72 @@ fn the_report_names_a_spawn_number_that_more_than_one_child_claimed() {
     assert!(!report.contains("spawn number 2 was claimed"), "{report}");
 }
 
+/// Runs `script` as a stub's shell, then `started`, and returns its exit code, or `None` after killing it when it
+/// outlives `within`.
+pub(crate) fn exit_of(script: &Path, within: Duration, started: impl FnOnce()) -> Option<i32> {
+    let mut child = std::process::Command::new("/bin/sh")
+        .arg(script)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .spawn()
+        .expect("spawn the stub");
+    started();
+    let end = Instant::now() + within;
+    loop {
+        if let Some(st) = child.try_wait().expect("poll the stub") {
+            return st.code();
+        }
+        if Instant::now() > end {
+            let _ = child.kill();
+            let _ = child.wait();
+            return None;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+fn a_waiting_stub_ends_by_itself_when_its_test_is_gone() {
+    let within = Duration::from_secs(10);
+    let mut bad = Vec::new();
+    for (what, write) in [
+        ("isolation stub", (|d| stub_exe(d, Path::new("/bin/true"))) as fn(&Path) -> PathBuf),
+        ("first-use stub", crate::tests::compile_lazy_tests::stub_exe),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let exe = write(dir.path());
+        std::fs::write(dir.path().join("gate.1"), "").unwrap();
+        // A stub that parks any other way would miss the time limit tested below.
+        assert!(std::fs::read_to_string(&exe).unwrap().contains(&park(PARK_LOOKS)), "{what}: parks with `park`");
+        let code = exit_of(&exe, within, || {
+            let end = Instant::now() + within;
+            while read_lines(&dir.path().join("PIDS")) == 0 && Instant::now() < end {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            // The stub writes its pid just before it looks at the gate, so give it time to park.
+            std::thread::sleep(Duration::from_millis(300));
+            std::fs::remove_dir_all(dir.path()).unwrap();
+        });
+        if code != Some(90) {
+            bad.push(format!("{what}: parked, its directory is gone, exit {code:?}"));
+        }
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path().display();
+    std::fs::write(dir.path().join("gate.1"), "").unwrap();
+    for (what, body) in [
+        ("parked, its directory stays", format!("d={d}\nn=1\n{}\n", park(50))),
+        ("claiming a number, its directory is gone", format!("d={d}/gone\nn=1\n{CLAIM}\n")),
+    ] {
+        let exe = dir.path().join("wait.sh");
+        script(&exe, &body);
+        let code = exit_of(&exe, within, || {});
+        if code != Some(90) {
+            bad.push(format!("{what}: exit {code:?}"));
+        }
+    }
+    assert!(bad.is_empty(), "a waiting stub outlived its test:\n{}", bad.join("\n"));
+}
+
 fn the_stub_directory_is_kept_with_a_report_when_a_test_panics_and_removed_when_it_does_not() {
     let seed = Seed::new(&[]);
     let mut kept = PathBuf::new();
@@ -859,6 +940,205 @@ fn compile_iso_handoff_spawn_claims_and_stub_report_cases() {
         the_spawn_number_claim_is_exclusive_even_when_mkdir_reports_success_on_a_lost_race,
         sixty_four_simultaneous_claims_get_sixty_four_distinct_numbers,
         the_report_names_a_spawn_number_that_more_than_one_child_claimed,
+        a_waiting_stub_ends_by_itself_when_its_test_is_gone,
         the_stub_directory_is_kept_with_a_report_when_a_test_panics_and_removed_when_it_does_not,
+    );
+}
+
+// ------------------------------------------------------------------- how long a first use waits
+
+/// The default compile CPU limit, which the default worker timeout does not exceed.
+const DEFAULT_CPU_SECONDS: u32 = 30;
+const TREE_WALL_MS: u64 = 6_000;
+
+fn eight_cold_components_called_at_once_all_answer_at_the_defaults() {
+    let verbs: Vec<(String, Vec<u8>)> = (0..8).map(|i| verb("herd", 900 + i)).collect();
+    let seeds: Vec<(&str, Vec<u8>)> = verbs.iter().map(|(r, b)| (r.as_str(), b.clone())).collect();
+    let seed = Seed::new(&seeds);
+    let h = boot_in(&seed, 2, DEFAULT_CPU_SECONDS, tempfile::tempdir().unwrap(), host_bin());
+    h.flag("gate.1");
+    h.flag("gate.2");
+    let mut calls: Vec<_> = verbs.iter().map(|(r, _)| h.start(r)).collect();
+    let sched = h.pe.compile_scheduler().expect("the parent has a compile pool");
+    let end = Instant::now() + Duration::from_secs(20);
+    // Six of the eight find both slots held: each must wait, so none may have ended.
+    while sched.priority_waiters() < 6 {
+        if let Some(i) = calls.iter().position(|c| c.is_finished()) {
+            let r = calls.swap_remove(i).join().unwrap();
+            panic!("a call ended while both slots were held, {} waiting: {r:?}", sched.priority_waiters());
+        }
+        assert!(Instant::now() < end, "six asks never waited: {}", sched.priority_waiters());
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    h.flag("go.1");
+    h.flag("go.2");
+    for (i, c) in calls.into_iter().enumerate() {
+        let r = c.join().unwrap();
+        assert!(r.is_ok(), "call {i}: {r:?}");
+    }
+    assert_eq!(h.spawned(), 8, "each cold component was compiled once");
+}
+
+fn state_over(exec: Arc<dyn Executor>) -> Arc<AppState> {
+    let secret = Some(crate::tests::grants_tests::SECRET.to_vec());
+    crate::tests::http_tests::mk_state(exec, secret, Default::default())
+}
+
+/// The same seed served in-process, with the same stub child and pool.
+fn in_process(seed: &Seed, dir: &Path, cpu: u32) -> (Arc<AppState>, Arc<Scheduler>) {
+    let store = Arc::new(FsStore::open(crate::store::fs_store_root(&seed.data())).unwrap());
+    let mut exec = WasmtimeExecutor::new_with_compile_cache(store, Some(cache_cfg(&seed.cache()))).expect("executor");
+    let child = ChildConfig::new(stub_exe(dir, &host_bin())).memory_mb(PARENT_MEMORY_MB).cpu_seconds(cpu);
+    exec.set_compile_mode(CompileMode::Child(child.deadline(Duration::from_secs(120))));
+    let sched = Scheduler::new(1, cpu);
+    exec.set_compile_scheduler(sched.clone());
+    (state_over(Arc::new(exec)), sched)
+}
+
+/// One HTTP call of `route` made with the pool's only slot held: the answer, how long an ask was queued for the slot
+/// (`None`: never) and how long the call took. `free_once_queued` lets the slot go as soon as an ask waits for it.
+async fn held_call(
+    st: &Arc<AppState>,
+    sched: &Arc<Scheduler>,
+    route: &str,
+    deadline: Option<Duration>,
+    free_once_queued: bool,
+) -> (Reply, Option<Duration>, Duration) {
+    let mut lease = Some(sched.acquire_lazy(None).await.expect("the free slot"));
+    let started = Instant::now();
+    let task = {
+        let (st, uri) = (st.clone(), format!("/act/{route}"));
+        tokio::spawn(
+            async move { call(&st, "alice", "POST", &uri, "application/octet-stream", Vec::new(), deadline).await },
+        )
+    };
+    let mut seen: Option<(Instant, Instant)> = None;
+    while !task.is_finished() {
+        if sched.priority_waiters() > 0 {
+            let now = Instant::now();
+            seen = Some((seen.map_or(now, |s| s.0), now));
+            if free_once_queued {
+                lease.take();
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    (task.await.unwrap(), seen.map(|(first, last)| last - first), started.elapsed())
+}
+
+fn rt() -> tokio::runtime::Runtime {
+    tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap()
+}
+
+fn a_call_that_gets_no_slot_answers_503_with_retry_after() {
+    let (route, bytes) = verb("busy", 920);
+    let seed = Seed::new(&[(&route, bytes)]);
+    let h = boot_in(&seed, 1, DEFAULT_CPU_SECONDS, tempfile::tempdir().unwrap(), host_bin());
+    let sched = h.pe.compile_scheduler().expect("the parent has a compile pool");
+    let st = state_over(h.pe.clone());
+    let (r, queued, took) = rt().block_on(held_call(&st, &sched, &route, Some(Duration::from_secs(8)), false));
+    assert_eq!(r.status, 503, "{}", r.text);
+    assert!(r.headers.contains_key("retry-after"), "a busy answer says when to retry: {:?}", r.headers);
+    assert!(queued.is_some_and(|q| q >= Duration::from_secs(2)), "it waited for a slot first: {queued:?}");
+    assert!(took < Duration::from_secs(8), "answered before the request's deadline: {took:?}");
+}
+
+/// A cold leaf composed by a cached root whose tree has six seconds.
+fn composed_seed() -> (String, Seed) {
+    let tag = crate::tests::grants_tests::uniq("v").replace('-', "");
+    let (root, leaf) = (format!("iso{tag}root:run"), format!("iso{tag}leaf:run"));
+    let opts = DeployOptions {
+        limits: Limits { wall_clock_ms: TREE_WALL_MS, ..Limits::default() },
+        grant_compose: true,
+        allowed_calls: std::iter::once(leaf.clone()).collect(),
+        ..crate::tests::wasi_wall_tests::wait_opts()
+    };
+    let verbs = [
+        (leaf.as_str(), chain_component(0, 1, None, false), deploy_opts()),
+        (root.as_str(), chain_component(0, 1, Some(&leaf), false), opts),
+    ];
+    let seed = Seed::of(&verbs, &[&root]);
+    (root, seed)
+}
+
+fn a_composed_cold_callee_is_not_held_past_its_trees_deadline() {
+    let (root, seed) = composed_seed();
+    let rt = rt();
+    let waited = |queued: Option<Duration>| {
+        queued.is_some_and(|q| q >= Duration::from_millis(1500) && q < Duration::from_millis(TREE_WALL_MS))
+    };
+
+    let h = boot_in(&seed, 1, DEFAULT_CPU_SECONDS, tempfile::tempdir().unwrap(), host_bin());
+    let sched = h.pe.compile_scheduler().expect("the parent has a compile pool");
+    let st = state_over(h.pe.clone());
+    let (iso, queued, took) = rt.block_on(held_call(&st, &sched, &root, None, false));
+    assert!(waited(queued), "about half of the tree's 6 s, not the worker's 30 s: {queued:?}, {}", iso.text);
+    assert!(took < Duration::from_secs(12), "{took:?}");
+    assert_eq!(iso.status, 503, "{}", iso.text);
+
+    let dir = tempfile::tempdir().unwrap();
+    let (st, sched) = in_process(&seed, dir.path(), DEFAULT_CPU_SECONDS);
+    let (inproc, queued, _) = rt.block_on(held_call(&st, &sched, &root, None, false));
+    assert!(waited(queued), "in-process: {queued:?}, {}", inproc.text);
+    assert_eq!((inproc.status, &inproc.text), (iso.status, &iso.text), "both backends give one answer");
+}
+
+fn a_composed_cold_callee_takes_a_slot_that_frees_while_its_tree_has_time() {
+    let (root, seed) = composed_seed();
+    let rt = rt();
+    let dir = tempfile::tempdir().unwrap();
+    let (st, sched) = in_process(&seed, dir.path(), DEFAULT_CPU_SECONDS);
+    let (r, queued, _) = rt.block_on(held_call(&st, &sched, &root, None, true));
+    assert!(queued.is_some(), "in-process: the callee never waited for the slot: {} {}", r.status, r.text);
+    assert_eq!(r.status, 200, "in-process: {}", r.text);
+    // The leaf is cached now; a second seed gives the isolating host a cold one.
+    let (root, seed) = composed_seed();
+    let h = boot_in(&seed, 1, DEFAULT_CPU_SECONDS, tempfile::tempdir().unwrap(), host_bin());
+    let sched = h.pe.compile_scheduler().expect("the parent has a compile pool");
+    let st = state_over(h.pe.clone());
+    let (r, queued, _) = rt.block_on(held_call(&st, &sched, &root, None, true));
+    assert!(queued.is_some(), "isolated: the callee never waited for the slot: {} {}", r.status, r.text);
+    assert_eq!(r.status, 200, "isolated: {}", r.text);
+}
+
+/// The queries in a copy of a worker's stdout.
+fn queries(stdout: &[u8]) -> Vec<serde_json::Value> {
+    let (mut at, mut out) = (0, Vec::new());
+    while let Some(head) = stdout.get(at..at + 5) {
+        let len = u32::from_be_bytes(head[..4].try_into().unwrap()) as usize;
+        let Some(payload) = stdout.get(at + 5..at + 4 + len) else { break };
+        if head[4] == crate::frames::FrameType::Query.byte() {
+            out.push(serde_json::from_slice(payload).expect("a query is JSON"));
+        }
+        at += 4 + len;
+    }
+    out
+}
+
+fn a_workers_artifact_question_states_the_time_its_tree_has_left() {
+    let (root, seed) = composed_seed();
+    let dir = tempfile::tempdir().unwrap();
+    let (worker, copy) = (dir.path().join("tee.sh"), dir.path().join("stdout"));
+    // `exec` keeps the worker a direct child of the parent, which it checks.
+    script(&worker, &format!("#!/bin/bash\nexec {} \"$@\" > >(tee -a {})\n", host_bin().display(), copy.display()));
+    let h = boot_in(&seed, 1, DEFAULT_CPU_SECONDS, dir, worker);
+    let r = h.invoke(&root);
+    assert!(r.is_ok(), "{r:?}");
+    let asks = queries(&std::fs::read(&copy).expect("the worker's stdout was copied"));
+    let left: Vec<Option<u64>> =
+        asks.iter().filter(|q| q["kind"] == "artifact").map(|q| q["left_ms"].as_u64()).collect();
+    assert_eq!(left.len(), 2, "the root's ask and the leaf's: {asks:?}");
+    assert!(left[0].is_some_and(|ms| ms > 0 && ms <= 30_000), "the root's ask: {asks:?}");
+    assert!(left[1].is_some_and(|ms| ms > 0 && ms <= TREE_WALL_MS), "the leaf's, inside its tree: {asks:?}");
+}
+
+#[test]
+fn compile_iso_first_use_wait_cases() {
+    crate::tests::test_support::run_cases!(
+        eight_cold_components_called_at_once_all_answer_at_the_defaults,
+        a_call_that_gets_no_slot_answers_503_with_retry_after,
+        a_composed_cold_callee_is_not_held_past_its_trees_deadline,
+        a_composed_cold_callee_takes_a_slot_that_frees_while_its_tree_has_time,
+        a_workers_artifact_question_states_the_time_its_tree_has_left,
     );
 }

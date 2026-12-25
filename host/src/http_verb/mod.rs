@@ -5,6 +5,7 @@
 
 use std::collections::BTreeSet;
 
+use crate::wasm_exec::{InputRefusal, ParamCause};
 use crate::write_rules::MAX_PRODUCES_BYTES;
 
 // Consumers: the engine, the edge and the isolation parent (ADR-0161 D11).
@@ -40,12 +41,21 @@ pub(crate) const ENV_REDIRECT_ORIGINS: &str = "RESTACT_VERB_HTTP_REDIRECT_ORIGIN
 
 /// The feature token `RESTACT_VERB_HTTP_HANDLERS` offers.
 pub(crate) const TOKEN_HANDLERS: &str = "verb-http-handler";
+/// The feature token for declared query parameters; it is advertised exactly when [`TOKEN_HANDLERS`] is.
+pub(crate) const TOKEN_QUERY: &str = "verb-http-query";
+/// Advertised with `verb-http-handler`: a verb's `Location` may be a relative reference.
+pub(crate) const TOKEN_RELATIVE_LOCATION: &str = "verb-relative-location";
+/// Advertised with `verb-http-handler`: `request.api-root` answers the API root's path.
+pub(crate) const TOKEN_API_ROOT: &str = "request-api-root";
 /// The feature token `RESTACT_WEBHOOK_VERIFICATION` offers.
 pub(crate) const TOKEN_WEBHOOK: &str = "webhook-verification";
 
 /// The tokens a record's shape implies; the server stamps them into `requires` (ADR-0161 D4).
 pub(crate) fn implied_tokens(http: Option<&HttpDecl>) -> Vec<&'static str> {
     let mut out: Vec<&'static str> = http.map(|_| TOKEN_HANDLERS).into_iter().collect();
+    if http.is_some_and(|h| !h.request_query.is_empty() || h.request_query_any) {
+        out.push(TOKEN_QUERY);
+    }
     if http.is_some_and(|h| h.verify.is_some()) {
         out.push(TOKEN_WEBHOOK);
     }
@@ -105,6 +115,12 @@ pub struct HttpDecl {
     /// Declared request header names, lowercased, in the order declared.
     #[serde(default)]
     pub request_headers: Vec<String>,
+    /// Declared query parameter names, in the order declared; `*` is [`Self::request_query_any`], never a member.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub request_query: Vec<String>,
+    /// `*` was declared: an undeclared query parameter is dropped, not refused.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub request_query_any: bool,
     /// Media types the verb may set besides its `produces` type.
     #[serde(default)]
     pub produces: Vec<String>,
@@ -465,6 +481,7 @@ pub(crate) fn config_from_env(
 pub(crate) struct DeclParams {
     pub(crate) http: Option<String>,
     pub(crate) request_headers: Option<String>,
+    pub(crate) request_query: Option<String>,
     pub(crate) http_produces: Option<String>,
     pub(crate) redirects: Option<String>,
     /// The verb's core `produces`, which an HTTP verb may not set to a type only the server writes.
@@ -472,20 +489,28 @@ pub(crate) struct DeclParams {
 }
 
 /// Validate the HTTP deploy parameters of the verb `route` against this server's configuration
-/// (ADR-0161 D4-D6). `Ok(None)` declares no HTTP verb; `Err` is the `400` detail, which names
+/// (ADR-0161 D4-D6). `Ok(None)` declares no HTTP verb; `Err` is the `400`, whose detail names
 /// the parameter.
-pub(crate) fn declaration(p: &DeclParams, cfg: &HttpVerbsConfig, route: &str) -> Result<Option<HttpDecl>, String> {
+pub(crate) fn declaration(
+    p: &DeclParams,
+    cfg: &HttpVerbsConfig,
+    route: &str,
+) -> Result<Option<HttpDecl>, InputRefusal> {
+    let at = |name: &'static str, detail: String| InputRefusal::new(ParamCause::Always(name), detail);
     let is_http = match p.http.as_deref() {
         None | Some("false") => false,
         Some("true") => true,
-        Some(_) => return Err("http must be 'true' or 'false'".into()),
+        Some(_) => return Err(at("http", "http must be 'true' or 'false'".into())),
     };
     if !is_http {
-        for (name, v) in
-            [("request_headers", &p.request_headers), ("http_produces", &p.http_produces), ("redirects", &p.redirects)]
-        {
+        for (name, v) in [
+            ("request_headers", &p.request_headers),
+            ("request_query", &p.request_query),
+            ("http_produces", &p.http_produces),
+            ("redirects", &p.redirects),
+        ] {
             if v.is_some() {
-                return Err(format!("{name} is present without http=true"));
+                return Err(at(name, format!("{name} is present without http=true")));
             }
         }
         return Ok(None);
@@ -495,15 +520,17 @@ pub(crate) fn declaration(p: &DeclParams, cfg: &HttpVerbsConfig, route: &str) ->
     if let Some(raw) = p.request_headers.as_deref().filter(|r| !r.is_empty()) {
         let names: Vec<&str> = raw.split(',').map(str::trim).collect();
         if names.len() > MAX_REQUEST_HEADERS {
-            return Err(format!("request_headers names more than {MAX_REQUEST_HEADERS} header fields"));
+            let detail = format!("request_headers names more than {MAX_REQUEST_HEADERS} header fields");
+            return Err(at("request_headers", detail));
         }
         for written in names {
             if !is_field_name(written) {
-                return Err("request_headers must be a comma-separated list of header field names".into());
+                let detail = "request_headers must be a comma-separated list of header field names";
+                return Err(at("request_headers", detail.into()));
             }
             let n = written.to_ascii_lowercase();
             if !cfg.allows_header(&n) {
-                return Err(format!("request_headers: '{written}' is {NOT_ALLOWED_DETAIL}"));
+                return Err(at("request_headers", format!("request_headers: '{written}' is {NOT_ALLOWED_DETAIL}")));
             }
             if !request_headers.contains(&n) {
                 request_headers.push(n);
@@ -511,10 +538,22 @@ pub(crate) fn declaration(p: &DeclParams, cfg: &HttpVerbsConfig, route: &str) ->
         }
     }
 
+    let (request_query, request_query_any) =
+        parse_request_query(p.request_query.as_deref().unwrap_or("")).map_err(|d| at("request_query", d))?;
+    let leaf = route.rsplit(['/', ':']).next().unwrap_or(route);
+    if crate::wasm_exec::accessor_required_kind(leaf).is_some() {
+        if let Some(n) = request_query.iter().find(|n| crate::query_params::PRE_DISPATCH_NAMES.contains(&n.as_str())) {
+            let detail = format!(
+                "request_query: '{n}' cannot be declared on the accessor verb '{leaf}': the server answers it before it chooses an accessor, so a request that carries it never reaches the verb"
+            );
+            return Err(at("request_query", detail));
+        }
+    }
+
     // The verb's own type is one it declares, so it may not be one only the server writes either.
     if let Some(core) = p.produces.as_deref() {
         if response::SERVER_TYPES.contains(&crate::http_util::media_base(core).as_str()) {
-            return Err("produces may not name a type only the server writes".into());
+            return Err(at("produces", "produces may not name a type only the server writes".into()));
         }
     }
 
@@ -522,19 +561,22 @@ pub(crate) fn declaration(p: &DeclParams, cfg: &HttpVerbsConfig, route: &str) ->
     if let Some(raw) = p.http_produces.as_deref() {
         let members: Vec<&str> = raw.split(',').collect();
         if members.len() > MAX_HTTP_PRODUCES {
-            return Err(format!("http_produces names more than {MAX_HTTP_PRODUCES} media types"));
+            let detail = format!("http_produces names more than {MAX_HTTP_PRODUCES} media types");
+            return Err(at("http_produces", detail));
         }
         for m in members {
             if m.len() > MAX_PRODUCES_BYTES {
-                return Err(format!("http_produces entries are at most {MAX_PRODUCES_BYTES} bytes"));
+                let detail = format!("http_produces entries are at most {MAX_PRODUCES_BYTES} bytes");
+                return Err(at("http_produces", detail));
             }
             let m = m.trim_matches([' ', '\t']);
             if response::SERVER_TYPES.contains(&crate::http_util::media_base(m).as_str()) {
-                return Err("http_produces may not name a type only the server writes".into());
+                return Err(at("http_produces", "http_produces may not name a type only the server writes".into()));
             }
             // The grammar the response setter applies to a content type the verb sets.
             if response::check_content_type(m, &[m]).is_err() {
-                return Err("http_produces must be a comma-separated list of single media types".into());
+                let detail = "http_produces must be a comma-separated list of single media types";
+                return Err(at("http_produces", detail.into()));
             }
             if !produces.iter().any(|x| x == m) {
                 produces.push(m.to_string());
@@ -546,13 +588,55 @@ pub(crate) fn declaration(p: &DeclParams, cfg: &HttpVerbsConfig, route: &str) ->
         None | Some("none") => Redirects::None,
         Some("same-origin") => Redirects::SameOrigin,
         Some("listed-origins") => Redirects::ListedOrigins,
-        Some(_) => return Err("redirects must be 'none', 'same-origin' or 'listed-origins'".into()),
+        Some(_) => return Err(at("redirects", "redirects must be 'none', 'same-origin' or 'listed-origins'".into())),
     };
-    let leaf = route.rsplit(['/', ':']).next().unwrap_or(route);
     if redirects != Redirects::None && crate::wasm_exec::accessor_required_kind(leaf).is_some() {
-        return Err(format!("redirects must be 'none' on the accessor verb '{leaf}'"));
+        return Err(at("redirects", format!("redirects must be 'none' on the accessor verb '{leaf}'")));
     }
-    Ok(Some(HttpDecl { request_headers, produces, redirects, verify: None }))
+    Ok(Some(HttpDecl { request_headers, request_query, request_query_any, produces, redirects, verify: None }))
+}
+
+/// The most query parameter names a verb may declare, not counting `*`.
+const MAX_REQUEST_QUERY: usize = 16;
+/// The longest declared query parameter name.
+const MAX_QUERY_NAME_BYTES: usize = 64;
+
+/// Parse `request_query`: the declared names in order, deduped, and whether `*` was among them. An
+/// empty value declares none. `Err` is the `400` detail.
+fn parse_request_query(raw: &str) -> Result<(Vec<String>, bool), String> {
+    let mut names: Vec<String> = Vec::new();
+    let mut any = false;
+    if raw.is_empty() {
+        return Ok((names, any));
+    }
+    let entries: Vec<&str> = raw.split(',').map(|e| e.trim_matches([' ', '\t'])).collect();
+    if entries.iter().filter(|e| **e != "*").count() > MAX_REQUEST_QUERY {
+        return Err(format!("request_query names more than {MAX_REQUEST_QUERY} query parameters"));
+    }
+    for e in entries {
+        if e == "*" {
+            any = true;
+            continue;
+        }
+        if e.is_empty() || e.len() > MAX_QUERY_NAME_BYTES || !e.bytes().all(is_unreserved) {
+            let shown: String = e.chars().flat_map(char::escape_default).take(64).collect();
+            return Err(format!("request_query: '{shown}' is not 1 to {MAX_QUERY_NAME_BYTES} unreserved characters"));
+        }
+        if e == "input" || e == "access_token" || e.starts_with('_') {
+            return Err(format!(
+                "request_query: '{e}' cannot be declared: 'input' is the verb's input, 'access_token' is refused on every request, and names that start with '_' are the protocol's"
+            ));
+        }
+        if !names.iter().any(|n| n == e) {
+            names.push(e.to_string());
+        }
+    }
+    Ok((names, any))
+}
+
+/// A byte of the URI unreserved set, the characters a declared query name may use.
+fn is_unreserved(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'~' | b'-')
 }
 
 /// What the `verify` and `verify_secret` deploy parameters say (ADR-0161 D22).
@@ -568,20 +652,21 @@ pub(crate) enum VerifyParam {
     },
 }
 
-/// Parse `verify` and `verify_secret`. `Err` is the `400` detail.
-pub(crate) fn parse_verify(verify: Option<&str>, secret: Option<&str>) -> Result<VerifyParam, String> {
+/// Parse `verify` and `verify_secret`. `Err` is the `400`.
+pub(crate) fn parse_verify(verify: Option<&str>, secret: Option<&str>) -> Result<VerifyParam, InputRefusal> {
+    let at = |name: &'static str, detail: &str| Err(InputRefusal::new(ParamCause::Always(name), detail));
     match (verify, secret) {
         (None, None) => Ok(VerifyParam::Absent),
-        (None, Some(_)) => Err("verify_secret is present without verify".into()),
+        (None, Some(_)) => at("verify_secret", "verify_secret is present without verify"),
         (Some("none"), None) => Ok(VerifyParam::Clear),
-        (Some("none"), Some(_)) => Err("verify_secret is present with verify=none".into()),
+        (Some("none"), Some(_)) => at("verify_secret", "verify_secret is present with verify=none"),
         (Some(scheme), secret) => {
             if webhook::schemes::Scheme::from_name(scheme).is_none() {
-                return Err("verify must be 'github', 'stripe', 'slack', 'standard-webhooks' or 'none'".into());
+                return at("verify", "verify must be 'github', 'stripe', 'slack', 'standard-webhooks' or 'none'");
             }
             match secret {
                 Some(s) if !s.is_empty() => Ok(VerifyParam::Set { scheme: scheme.to_string(), secret: s.to_string() }),
-                _ => Err("verify needs verify_secret, the path of the secret reference holding the key".into()),
+                _ => at("verify", "verify needs verify_secret, the path of the secret reference holding the key"),
             }
         }
     }
@@ -591,7 +676,7 @@ pub(crate) const LLM_VERIFY_DETAIL: &str = "a verify-gated verb cannot be grante
 pub(crate) const CLEAR_OWNER_RUN_DETAIL: &str = "verify=none removes the signature check from a verb that runs as its owner, so anyone could run it as the owner; add runs_as=owner to confirm that, or runs_as=caller to run it as each caller";
 
 /// The invariants of a stored record's HTTP shape, checked on every write of the record
-/// (ADR-0161 D9, D22). `Err` is the `400` detail.
+/// (ADR-0161 D9, D22). `Err` is the `400`.
 pub(crate) fn check_record(
     route: &str,
     is_action: bool,
@@ -600,38 +685,47 @@ pub(crate) fn check_record(
     execute: &[crate::policy::Subject],
     owner: &str,
     granted_llm: bool,
-) -> Result<(), String> {
+) -> Result<(), InputRefusal> {
+    // A verb's gate and declaration can be kept from the stored record, so each cause lists what a request can have
+    // sent to bring the check about.
+    let sent = |names: &'static [&'static str], detail: &str| Err(InputRefusal::new(ParamCause::Sent(names), detail));
     let Some(h) = http else { return Ok(()) };
+    if h.verify.is_some() && (!h.request_query.is_empty() || h.request_query_any) {
+        return sent(&["request_query"], "request_query must be absent or empty, with no '*', on a verify-gated verb: a signature covers the body and not the query, so a parameter on a verified delivery is not something the sender signed; use a route for each source you want to tell apart");
+    }
     if requires.iter().any(|t| t == "object-cas") {
-        return Err("http=true cannot be combined with requires=object-cas: an HTTP verb's writes commit together when it returns, so a compare-and-swap cannot join them".into());
+        return sent(&["http", "requires"], "http=true cannot be combined with requires=object-cas: an HTTP verb's writes commit together when it returns, so a compare-and-swap cannot join them");
     }
     if h.verify.is_none() {
         return Ok(());
     }
     if !is_action {
-        return Err(format!("verify applies to an action; a webhook receiver changes state ('{route}' is a function)"));
+        let detail = format!("verify applies to an action; a webhook receiver changes state ('{route}' is a function)");
+        return sent(&["verify"], &detail);
     }
     if route.contains(['{', '}']) {
-        return Err("verify needs a concrete route; a {id} pattern route cannot be verified".into());
+        return sent(&["verify"], "verify needs a concrete route; a {id} pattern route cannot be verified");
     }
     let leaf = route.rsplit(['/', ':']).next().unwrap_or(route);
     if crate::wasm_exec::accessor_required_kind(leaf).is_some() || crate::wasm_exec::is_lifecycle_hook(leaf) {
-        return Err(format!("verify may not be set on the reserved name '{leaf}'"));
+        return sent(&["verify"], &format!("verify may not be set on the reserved name '{leaf}'"));
     }
     if h.redirects != Redirects::None {
-        return Err("verify needs redirects=none".into());
+        return sent(&["verify", "redirects"], "verify needs redirects=none");
     }
     if !execute.iter().any(|s| matches!(s, crate::policy::Subject::Public)) {
-        return Err(
-            "a webhook sender calls anonymously; deploy with exec=public (the signature check is its authentication)"
-                .into(),
-        );
+        // `Always`, though `exec` may be unsent: a new verb defaults to owner-only and a redeploy keeps the
+        // stored policy, so stating `exec` is what clears this.
+        return Err(InputRefusal::new(
+            ParamCause::Always("exec"),
+            "a webhook sender calls anonymously; deploy with exec=public (the signature check is its authentication)",
+        ));
     }
     if owner == "anonymous" {
-        return Err("an anonymous owner may not verify: the webhook account is the owner's, and the subject 'anonymous' has none".into());
+        return sent(&["verify"], "an anonymous owner may not verify: the webhook account is the owner's, and the subject 'anonymous' has none");
     }
     if granted_llm {
-        return Err(LLM_VERIFY_DETAIL.into());
+        return sent(&["verify", "llm"], LLM_VERIFY_DETAIL);
     }
     Ok(())
 }

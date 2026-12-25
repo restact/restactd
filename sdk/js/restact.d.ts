@@ -24,8 +24,8 @@
 // It is not declared here, so your own definition does not collide with it.
 //
 // A verb deployed with http=true may define function handle(input: string) instead. The host then
-// calls handle, falling back to invoke when there is none, and handle returns an object with any of
-// these members:
+// calls handle, falling back to invoke when there is none or it is not a function, and handle
+// returns an object with any of these members:
 //   status:  an integer HTTP status; an absent status keeps what response.setStatus set, and a
 //            returned one replaces it.
 //   headers: an object of header names to string values. Names match without regard to case, a
@@ -42,7 +42,8 @@
 // integer and a header value that is not a string fail the call as invalid-verb-response. Only own
 // properties of the returned object count. handle and invoke may be async: queued promise work (.then, await,
 // queueMicrotask) runs to completion inside the call and a returned Promise answers its resolved value. An unhandled
-// rejection, a job that throws and a Promise that never settles fail the call as script-error. Jobs queued by the script's top level run before the entry is called, and jobs queued while the answer is read run before the call answers. A
+// rejection, a job that throws and a Promise that never settles fail the call as script-error, whose message
+// is shown only to a caller who may replace the verb's code. Jobs queued by the script's top level run before the entry is called, and jobs queued while the answer is read run before the call answers. A
 // FinalizationRegistry cleanup callback runs as an ordinary job, at a time the engine chooses. request and response are declared as globals below, so a
 // script that redeclares one at the top level shadows the runner's and TypeScript reports the clash.
 
@@ -139,6 +140,14 @@ interface RestactObj {
   remove(name: string): void;
   /** Remove a property of another object. Throws not-found when no object is stored at `path`. Otherwise throws if the caller may not remove it; that error is not-found too when the caller may not read the object. */
   removeAt(path: string, name: string): void;
+  /** Delete the bound object, as a data-plane DELETE by the caller would. Actions only. Throws not-found when no object is stored or the caller may not read it, forbidden when the caller may not delete it, and object-binding when a verb is bound to it under strict binding. */
+  delete(): void;
+  /** Delete another object by path, as `delete` does. Throws not-found when no object is stored at `path`. */
+  deleteAt(path: string): void;
+  /** Remove the bound object's binary value; its properties stay. Succeeds when it has none. Throws not-found when no object is stored or the caller may not read it. */
+  removeBytes(): void;
+  /** Remove another object's binary value, as `removeBytes` does. */
+  removeBytesAt(path: string): void;
   /** Write a property of another object. Throws if the caller may not write it. */
   setAt(path: string, name: string, value: RestactValue): void;
   /** Write a property only if its current value is `expected`. Pass null for "not set yet". Throws precondition-failed otherwise. */
@@ -185,6 +194,8 @@ interface RestactLlmRequest {
 interface RestactLlmCompletion {
   /** The model's reply. Treat it as untrusted text. */
   text: string;
+  /** True when a non-text block of the provider's response was left out of `text`. */
+  droppedContent: boolean;
   /** "end", "max-tokens", "stop-sequence" or "other". */
   stopReason: string;
   /** The model that answered. */
@@ -250,8 +261,14 @@ declare var console: Console;
 declare const request: {
   /** The method of the request, such as "GET" or "POST". */
   method(): string;
+  /** The path of the API root as a client reaches it: the path prefix of the server's base URL, then "/act", for example "/restact/act". The same in every call. Needs the request-api-root feature. */
+  apiRoot(): string;
   /** The value of a request header the verb declared in request_headers, or null when the request lacks it. Throws for a name the verb did not declare. */
   header(name: string): string | null;
+  /** The first value of a query parameter the verb declared in request_query, or null when the request lacks it. Throws for a name the verb did not declare. */
+  query(name: string): string | null;
+  /** Every value of a query parameter the verb declared in request_query, in the order sent; an empty array when the request lacks it. Throws for a name the verb did not declare. */
+  queryAll(name: string): string[];
 };
 
 /** The verb's own HTTP response. Only a verb deployed with http=true may set it (any call otherwise ends the call as a 500 trap); a setter the host refuses throws and fails the call. */

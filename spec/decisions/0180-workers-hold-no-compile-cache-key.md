@@ -33,12 +33,16 @@ key, no cache grant and no child process.
 **D1. Only the server holds K and touches the cache directory.** Under `RESTACT_ISOLATION=process` a worker receives neither K, nor
 the cache root, nor the compile-child hand-off (`WireCompile`). The server alone reads, verifies, compiles, stores and evicts.
 
-**D2. The artifact query.** A worker obtains a component by sending the server a `Query` frame `{id, kind: "artifact", sha, fp}`, where
-`sha` is 64 lowercase hex and `fp` is the worker engine's fingerprint, and reading the `Answer` frame with that id.
+**D2. The artifact query.** A worker obtains a component by sending the server a `Query` frame `{id, kind: "artifact", sha, fp, left_ms}`, where
+`sha` is 64 lowercase hex, `fp` is the worker engine's fingerprint and `left_ms` is the time the worker's call tree has left, and reading the `Answer` frame with that id.
 
 - **Shape.** A bad sha, or an `fp` that differs from the server's, is answered `ok:false` (`internal`), and the server logs one line
   naming both fingerprints. `ok:false` is for protocol faults only. The cap of 256 queries per exchange applies; the 257th
   ends the exchange as a violation.
+- **Time left.** *Amended 2026-12-23, accepted by Christopher Byrd (restactd#1716):* `left_ms` is an unsigned integer of
+  milliseconds; the largest value means the tree has no deadline. A missing or malformed value is a protocol fault, as a bad
+  sha is. The server waits and compiles by the earlier of this and its own deadline (ADR-0164 D4), so the value can only
+  shorten the wait.
 - **The class is derived by the server.** The first ask for a sha in an exchange is a `First` load; a repeat is a `Reload`, since a
   worker re-asks only after its own cache evicted the component. A worker cannot choose the priority class.
 - **The principal is the request's.** The scheduler's ring key comes from the server's own copy of the principal, never from the query.
@@ -89,8 +93,8 @@ two, with no setting, so a JavaScript or Python request makes the server do no p
 
 The cache root and any granted path may not overlap (one lies beneath the other): a root beneath a grant, or a grant (the store, a TLS or password file) inside the root, is `SecretUnderGrant`, and boot refuses in `required` and `best-effort` (R5), naming the
 variable. The check is skipped under `RESTACT_WORKER_CONFINEMENT=off`. The default root sits outside the data directory, so only a `RESTACT_COMPILE_CACHE_DIR` that holds or lies inside a grant is
-affected. No rule carries execute, so no program file can be run by path. Landlock does not path-check a memfd, so `memfd_create` with `execveat(AT_EMPTY_PATH)`, or `execve` of `/proc/self/fd/N`, runs code; whatever a worker runs keeps the same Landlock domain, seccomp filter and `no_new_privs`, so it gains no reach. The seccomp denial of exec, fork and
-ptrace that ADR-0177 D6 deferred stays possible and is tracked in [#1720](https://github.com/restact/restactd/issues/1720).
+affected. No rule carries execute, so no program file can be run by path. Landlock does not path-check a memfd, so `memfd_create` with `execveat(AT_EMPTY_PATH)`, or `execve` of `/proc/self/fd/N`, would run code under the domain alone. The seccomp filter refuses exec, new processes and ptrace (ADR-0177 D6, amended 2026-12-24, restactd#1720), so a confined worker
+runs no second program.
 
 `/proc/self` stays granted in release builds so the shipped plan is the tested plan; only the debug-build probe reads it after the apply. The residual is `/proc/self/net`, documented in `docs/project/limits.md`.
 
@@ -172,3 +176,7 @@ client, the `restact mcp` bridge, the SDK and the plugins see no change. The one
 One more worker-to-parent frame type, `forfeit` (byte 5, a payload of exactly eight bytes: a big-endian `u64` of fuel). A worker sends one for each trapped frame with a non-zero forfeit in the request's own call tree, carrying the forfeit that frame was charged (ADR-0022 item 12); a lifecycle hook's tree is billed to its registrant and sends none. The parent tallies the figures as the frames-reader thread reads them, saturating, and answers nothing. A reply's own `consumed_fuel` already includes the forfeits, so the tally is read only when the parent kills the worker: the call is then charged the root verb's fuel limit plus the tally of the figures read before the kill, and the worker's figure can only raise the bill. A `forfeit` payload of any other length ends the exchange like any malformed frame, so D4's "any other frame type exits the worker" and the forged-frame consequences read with this type accepted too: a forged forfeit can raise its own call's charge, never another's.
 
 No count is kept, since a legal tree may trap many frames, and the sum saturates. What bounds a flood is time: the reader tallies while the exchange runs, which the deadline bounds, and keeps tallying for 250 ms after `serve_exchange` returns, while the kill lands. Nothing waits for it, so the charge holds the figures read before the kill. A 64 KiB pipe holds about 5,000 13-byte frames, which the reader clears in milliseconds, so 250 ms covers what a killed worker wrote last. Then the reader stops, even if a process that escaped the worker still holds the pipe, so a flood costs the parent parse time for the exchange plus that window and no core past it.
+
+## Amendment 2026-12-24 (marks of a lost worker)
+
+A worker names each object in a one-way `mark` frame before it stores a `pending` mark on it; the parent keeps at most `MAX_PENDING_MARKS` of them and sends no answer.

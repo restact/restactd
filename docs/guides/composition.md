@@ -232,18 +232,17 @@ curl -gi -G --data-urlencode 'input=[1,0]' localhost:8080/act/calc:strict
 ```
 
 ```text
-fallback: Error: divide by zero
-    at invoke (eval_script:3:26)
+fallback: a script raised an error that it did not handle
 ```
 
 ```http
 HTTP/1.1 422 Unprocessable Entity
-{"detail":"Error: divide by zero\n    at invoke (eval_script:3:26)\n",...}
+{"detail":"a script raised an error that it did not handle","restact_code":"script-error",...}
 ```
 
-When a callee's error reaches the top uncaught, the caller of the whole chain gets that error's status and `detail`, such as `403` for a refused write or `422` for a script error. If the callee's failure is a host capability error, the message carries a code between SOH characters; the [JavaScript guide](javascript.md#handle-errors) shows how to read it. Do not put secrets in error messages: they travel back through every layer.
+When a callee's error reaches the top uncaught, the caller of the whole chain gets that error's status and `detail`, such as `403` for a refused write or `422` for a script error. If the callee's failure is a host capability error, the message carries a code between SOH characters; the [JavaScript guide](javascript.md#handle-errors) shows how to read it. A caller never receives the runtime's text, so `calc:safe` cannot read "divide by zero" from `calc:div`. To tell a caller why, return an error with words of your own. When the error passes on unchanged, the last answer carries [`restact_failure`](../reference/errors.md#a-failed-verbs-runtime-message) about the callee, for a reader who may replace the callee's code.
 
-Writes follow the consistency level of the host. With `RESTACT_CONSISTENCY=atomic-invocation`, a failure that reaches the top of the tree discards the writes of every verb in it, and a callee failure that its caller catches discards only that callee's writes. See [Store and query object data](object-data.md#make-an-invocation-atomic).
+Writes follow the consistency level of the host. With `RESTACT_CONSISTENCY=atomic-invocation`, each verb in the tree commits all its writes together when it succeeds and discards them all when it fails. The rule covers one verb at a time, not the tree: a callee that succeeded keeps its writes when its caller fails later. To make several writes succeed or fail together, make them all in one verb. See [Store and query object data](object-data.md#make-an-invocation-atomic).
 
 ## Next steps
 

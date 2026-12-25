@@ -16,6 +16,8 @@ use restactd::{HostBuilder, InvocationError, Limits, NativeCtx, NativeVerbSpec, 
 
 #[path = "support/bound_port.rs"]
 mod bound_port;
+#[path = "common/kill_on_drop.rs"]
+mod kill_on_drop;
 #[path = "support/native_driver.rs"]
 mod native_driver;
 #[path = "common/private_tempdir.rs"]
@@ -52,6 +54,12 @@ const FORGED_TIMEOUT: Want = Want {
     detail_has: "raised 'timeout', a code only the host may raise",
     echoes_handler: true,
 };
+const FORGED_IN_FLIGHT: Want = Want {
+    status: 422,
+    code: "invalid-input",
+    detail_has: "raised 'request-in-flight', a code only the host may raise",
+    echoes_handler: true,
+};
 const HOST_TIMEOUT: Want = Want { status: 504, code: "timeout", detail_has: "", echoes_handler: false };
 const HOST_QUOTA: Want = Want { status: 429, code: "quota", detail_has: "", echoes_handler: false };
 const FORBIDDEN: Want =
@@ -60,7 +68,7 @@ const FORBIDDEN: Want =
 /// A cap of zero objects, so the first creation the native makes is refused by the host's own quota.
 const NO_OBJECTS: &[(&str, &str)] = &[("RESTACT_QUOTA_OBJECTS", "0")];
 
-const CELLS: [Cell; 10] = [
+const CELLS: [Cell; 12] = [
     Cell {
         name: "a_forged_quota_is_invalid_input_in_process",
         isolated: false,
@@ -131,6 +139,20 @@ const CELLS: [Cell; 10] = [
         env: &[],
         want: FORBIDDEN,
     },
+    Cell {
+        name: "a_forged_request_in_flight_is_invalid_input_in_process",
+        isolated: false,
+        route: "/act/natforge:inflight",
+        env: &[],
+        want: FORGED_IN_FLIGHT,
+    },
+    Cell {
+        name: "a_forged_request_in_flight_is_invalid_input_under_process_isolation",
+        isolated: true,
+        route: "/act/natforge:inflight",
+        env: &[],
+        want: FORGED_IN_FLIGHT,
+    },
 ];
 
 fn spec() -> NativeVerbSpec {
@@ -162,6 +184,7 @@ fn builder() -> HostBuilder {
         .register_native_verb("natforge:quota", spec(), returning("quota"))
         .register_native_verb("natforge:timeout", spec(), returning("timeout"))
         .register_native_verb("natforge:forbidden", spec(), returning("forbidden"))
+        .register_native_verb("natforge:inflight", spec(), returning("request-in-flight"))
         .register_native_verb(
             "natforge/{id}:write",
             write,

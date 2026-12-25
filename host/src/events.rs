@@ -343,7 +343,8 @@ pub const MAX_TOPIC_BYTES: usize = crate::wasm_exec::MAX_OBJECT_PATH_BYTES;
 pub const DEFAULT_EVENT_TOTAL_MAX_BYTES: usize = 64 * 1024 * 1024;
 const TOTAL_MAX_VAR: &str = "RESTACT_EVENT_TOTAL_MAX_BYTES";
 
-/// `RESTACT_EVENT_TOTAL_MAX_BYTES`, the budget across every topic's ring.
+/// `RESTACT_EVENT_TOTAL_MAX_BYTES`, the budget across every topic's ring, and for the lifecycle events of one
+/// worker reply.
 pub fn total_max_bytes() -> usize {
     event_bound_from_env(TOTAL_MAX_VAR, DEFAULT_EVENT_TOTAL_MAX_BYTES).unwrap_or(DEFAULT_EVENT_TOTAL_MAX_BYTES)
 }
@@ -766,6 +767,8 @@ pub struct EventBus {
     capture: Mutex<Option<Vec<CapturedEvent>>>,
     /// A worker's record of what it stamped `pending` and the parent epoch that qualifies it (ADR-0158 D11).
     pending: Mutex<PendingMarks>,
+    /// A worker's copy of whether the parent's bus keeps history past the process (see `persists_history`).
+    parent_persists: std::sync::atomic::AtomicBool,
     /// Durable global log (opt-in): the bounded recent events + the backing store.
     /// `None` when durability is off (the default).
     durable: Option<DurableLog>,
@@ -779,6 +782,12 @@ pub struct EventBus {
     /// Test seam: a one-shot panic in a live subscribe, to prove a failed blocking hop's text stays off the wire.
     #[cfg(test)]
     panic_subscribe: SubscribePanics,
+    /// Test seam: run once, after the next live subscribe has taken its snapshot.
+    #[cfg(test)]
+    after_subscribe_live: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    /// Test seam: run once, as the next [`Self::reset`] starts.
+    #[cfg(test)]
+    before_reset: Mutex<Option<Box<dyn FnOnce() + Send>>>,
 }
 
 /// Which live subscribes panic on their next call, and how many have.
@@ -837,8 +846,10 @@ struct PendingMarks {
     paths: Vec<String>,
 }
 
-/// A captured publish: `(topic, name, data, by_verb)`.
-pub type CapturedEvent = (String, String, String, bool);
+/// A captured publish: `(topic, name, data, by_verb, read_set)`. `read_set` is the encoded pre-delete read set
+/// of an `onDelete` (ADR-0159) and absent for every other event.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct CapturedEvent(pub String, pub String, pub String, pub bool, #[serde(default)] pub Option<String>);
 
 struct DurableLog {
     store: std::sync::Arc<dyn Store>,
@@ -877,11 +888,16 @@ impl EventBus {
             chan_cap: 256,
             capture: Mutex::new(None),
             pending: Mutex::new(PendingMarks::default()),
+            parent_persists: std::sync::atomic::AtomicBool::new(false),
             durable: None,
             tap: broadcast::channel(256).0,
             head: AtomicU64::new(0),
             #[cfg(test)]
             panic_subscribe: SubscribePanics::default(),
+            #[cfg(test)]
+            after_subscribe_live: Mutex::new(None),
+            #[cfg(test)]
+            before_reset: Mutex::new(None),
         }
     }
 
@@ -889,6 +905,16 @@ impl EventBus {
     #[cfg(test)]
     pub(crate) fn panic_next_subscribe_live(&self) {
         self.panic_subscribe.live.store(true, Ordering::SeqCst);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn after_next_subscribe_live(&self, hook: impl FnOnce() + Send + 'static) {
+        *self.after_subscribe_live.lock_safe() = Some(Box::new(hook));
+    }
+
+    #[cfg(test)]
+    pub(crate) fn before_next_reset(&self, hook: impl FnOnce() + Send + 'static) {
+        *self.before_reset.lock_safe() = Some(Box::new(hook));
     }
 
     /// Test seam: the next `subscribe_subtree_live` panics.
@@ -965,6 +991,11 @@ impl EventBus {
         self.pending.lock_safe().epoch = epoch;
     }
 
+    /// Tell a worker's capture bus whether the parent's bus keeps history, which its own never does.
+    pub fn set_parent_persists_history(&self, persists: bool) {
+        self.parent_persists.store(persists, Ordering::SeqCst);
+    }
+
     /// The stored form of a worker's `pending` mark: qualified by the parent's epoch when it sent one, so a
     /// mark no parent replaced is bounded to one boot on the default bus (ADR-0158 D11).
     pub fn pending_mark(&self) -> String {
@@ -974,12 +1005,17 @@ impl EventBus {
         }
     }
 
-    /// Record that this worker stamped `pending` on `path`, for the response to report.
+    /// Record that this worker is about to store `pending` on `path`: for the response to report, and named to the
+    /// parent now in case no response follows.
     pub fn note_pending(&self, path: &str) {
-        let mut p = self.pending.lock_safe();
-        if p.paths.len() < MAX_PENDING_MARKS && !p.paths.iter().any(|x| x == path) {
+        {
+            let mut p = self.pending.lock_safe();
+            if p.paths.len() >= MAX_PENDING_MARKS || p.paths.iter().any(|x| x == path) {
+                return;
+            }
             p.paths.push(path.to_string());
         }
+        crate::frames::report_mark(path);
     }
 
     /// The paths this worker stamped `pending`, for the parent to replace.
@@ -1112,10 +1148,23 @@ impl EventBus {
         Ok(ev)
     }
 
-    /// Whether this bus keeps history past the process (the durable log or a cross-node transport); the
-    /// deletion boundary is then recorded even with events disabled (ADR-0156).
+    /// Republish an `onDelete` a worker captured, with the read set it carried, and return its seq (`0` when a
+    /// transport did not record it). The worker already removed the object, so the append is not checked: there is
+    /// no delete left to refuse (ADR-0156 D8).
+    pub fn publish_worker_delete(
+        &self,
+        topic: &str,
+        data: &str,
+        pre_delete_read: std::sync::Arc<crate::policy::PreDeleteRead>,
+    ) -> u64 {
+        self.publish_inner(topic, "onDelete", data, Some(pre_delete_read), false, false).0.seq
+    }
+
+    /// Whether this bus keeps history past the process (the durable log or a cross-node transport, or for a
+    /// worker's capture bus the parent's); the deletion boundary is then recorded even with events disabled
+    /// (ADR-0156).
     pub fn persists_history(&self) -> bool {
-        self.durable.is_some() || self.transport.get().is_some()
+        self.durable.is_some() || self.transport.get().is_some() || self.parent_persists.load(Ordering::SeqCst)
     }
 
     fn publish_inner(
@@ -1127,16 +1176,14 @@ impl EventBus {
         by_verb: bool,
         checked: bool,
     ) -> (Event, bool) {
-        // Capture (worker): record the raw triple; the parent assigns the real seq
+        // Capture (worker): record the event and a delete's read set; the parent assigns the real seq
         // on republish. No fan-out (the worker has no subscribers) and no persist
-        // (the parent persists on republish). NOTE: the read set does NOT
-        // survive a worker round-trip (the capture protocol forwards only
-        // `(topic, name, data)` triples) — harmless today because `object_delete`
-        // always runs in the parent process (never delegated to a worker; see
-        // `process_exec.rs`'s `object_delete`), so `publish_delete_checked` is never called
-        // from inside capture mode.
+        // (the parent persists on republish). The boundary therefore reaches the bus only after the
+        // worker's store delete, so a worker killed in between loses the event. Replay stays safe only for the
+        // descendants of a marked anchor, whose pending tombstone fails closed (ADR-0180).
         if let Some(cap) = self.capture.lock_safe().as_mut() {
-            cap.push((topic.to_string(), name.to_string(), data.to_string(), by_verb));
+            let read_set = pre_delete_read.as_deref().map(|s| s.encode().to_string());
+            cap.push(CapturedEvent(topic.to_string(), name.to_string(), data.to_string(), by_verb, read_set));
             return (
                 Event {
                     seq: 0,
@@ -1336,6 +1383,12 @@ impl EventBus {
     /// channel (ADR-0083: a subtree stream gets nothing for a withheld event). The frame carries the
     /// `floor_gap` flag, which a stream sends only to a reader of the topic.
     pub fn signal_topic_gap(&self, topic: &str) {
+        self.signal_topic_gap_to(topic, None);
+    }
+
+    /// [`signal_topic_gap`](Self::signal_topic_gap) for a topic whose object is gone: a stream cannot read the
+    /// object, so the gap carries the read set the deletion was decided under and reaches only those it admits.
+    pub fn signal_topic_gap_to(&self, topic: &str, readers: Option<std::sync::Arc<crate::policy::PreDeleteRead>>) {
         let data = with_host_publisher(serde_json::json!({})).to_string();
         let max = self.live_window_max();
         let mut rings = self.topics.lock_safe();
@@ -1347,6 +1400,7 @@ impl EventBus {
                     name: "gap".to_string(),
                     data,
                     floor_gap: true,
+                    pre_delete_read: readers,
                     ..Default::default()
                 },
                 max,
@@ -1400,6 +1454,13 @@ impl EventBus {
         // Read before the receiver exists, so a row above it can reach the receiver.
         let pre_head = self.head_now()?;
         let (replay, rx, gap, head, pre_head) = self.subscribe_snapshot(topic, after, true, pre_head);
+        #[cfg(test)]
+        {
+            let hook = self.after_subscribe_live.lock_safe().take();
+            if let Some(hook) = hook {
+                hook();
+            }
+        }
         Ok(LiveSubscription { replay, rx, gap, head, pre_head })
     }
 
@@ -1610,6 +1671,13 @@ impl EventBus {
     /// client holding an old `Last-Event-ID` (the same reason `with_store`
     /// resumes it past the persisted max).
     pub fn reset(&self) {
+        #[cfg(test)]
+        {
+            let hook = self.before_reset.lock_safe().take();
+            if let Some(hook) = hook {
+                hook();
+            }
+        }
         *self.topics.lock_safe() = Rings::new();
         if let Some(d) = &self.durable {
             *d.recent.lock_safe() = (VecDeque::new(), 0);
@@ -1911,7 +1979,7 @@ mod tests {
         assert!(cbus.subscribe("rooms/1", 0).0.is_empty(), "capture mode must not populate ring");
         let drained = cbus.drain_captured();
         assert_eq!(drained.len(), 2);
-        assert_eq!(drained[0], ("rooms/1".into(), "say".into(), "hi".into(), false));
+        assert_eq!(drained[0], CapturedEvent("rooms/1".into(), "say".into(), "hi".into(), false, None));
         cbus.start_capture();
         cbus.publish_by_verb("rooms/4", "say", "v");
         assert!(cbus.drain_captured()[0].3, "verb publish recorded as verb's");

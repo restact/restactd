@@ -9,11 +9,12 @@ use crate::out;
 use clap::{Args, Subcommand, ValueEnum};
 use restact::cmdargs::{
     base64_encode, call_method, data_url_path, default_content_type, language_for_path, read_capped, rm_url_path,
-    route_url_path, with_query, write_scope_value,
+    route_url_path, with_query, write_scope_echo_confirms, write_scope_value,
 };
 use restact::discovery::{DiscoveryDoc, VerbKind};
 use restact::exit;
 use restact::host::RouteProbe;
+use restact::http_verb::is_script_default_produces;
 use restact::output::{json_text, sanitize, sanitize_line, sanitize_text};
 use restact::route::{drop_empty_segments, resolve_route_kind, CatalogEntry, RouteKind};
 use serde_json::{json, Value};
@@ -75,7 +76,7 @@ pub struct DeployArgs {
     /// The verb's route, ROUTE:NAME (for example docs:summarize or items/{id}:get)
     #[arg(long, value_name = "ROUTE:NAME")]
     pub verb: String,
-    /// function (safe, cacheable) or action; the server's default applies when absent
+    /// function (safe, cacheable) or action; required, except with --update
     #[arg(long, value_enum)]
     pub kind: Option<KindArg>,
     /// Verbs this one composes (repeat, or comma-separated)
@@ -123,6 +124,9 @@ pub struct DeployArgs {
     /// A request header the HTTP verb reads (repeatable; needs --http)
     #[arg(long, value_name = "NAME")]
     pub request_header: Vec<String>,
+    /// A query parameter the HTTP verb reads, or * to accept and drop the rest (repeatable; needs --http)
+    #[arg(long, value_name = "NAME")]
+    pub request_query: Vec<String>,
     /// A media type the HTTP verb answers in (repeatable, one per flag; needs --http)
     #[arg(long, value_name = "TYPE")]
     pub http_produces: Vec<String>,
@@ -132,7 +136,7 @@ pub struct DeployArgs {
     /// Prepend a library file to a .js or .py source (repeatable; each is followed by a newline)
     #[arg(long, value_name = "FILE")]
     pub lib: Vec<String>,
-    /// Replace the code of an existing verb (PUT .../code)
+    /// Replace a verb's code (PUT .../code); over an inherited verb this creates your own definition
     #[arg(long)]
     pub update: bool,
     /// Fail with 412 if the verb already exists
@@ -188,13 +192,27 @@ fn warn_missing_echo(reply: &Reply, sent: &Option<String>) {
         None => eprintln!(
             "warning: the server did not echo Restact-Write-Scope, so the write scope may not have been applied"
         ),
-        Some(applied) if applied.trim() != sent => eprintln!(
+        applied @ Some(text) if !write_scope_echo_confirms(sent, applied) => eprintln!(
             "warning: the server applied a different Restact-Write-Scope ({}) than the one sent ({}); the call ran under the applied scope",
-            sanitize_line(applied),
+            sanitize_line(text),
             sanitize_line(sent)
         ),
         Some(_) => {}
     }
+}
+
+/// Add to a write's `--json` document the scope the server says it applied, and a `warnings` member
+/// where [`warn_missing_echo`] warns.
+fn add_write_scope(doc: &mut Value, reply: &Reply, sent: &Option<String>) {
+    let shown = reply.write_scope.as_deref().map(|s| sanitize_line(s.trim()));
+    if let Some(sent) = sent.as_deref().filter(|s| !write_scope_echo_confirms(s, reply.write_scope.as_deref())) {
+        let warning = json!({ "code": "write-scope-unconfirmed", "sent": sent, "applied": shown });
+        match doc.get_mut("warnings").and_then(Value::as_array_mut) {
+            Some(list) => list.push(warning),
+            None => doc["warnings"] = json!([warning]),
+        }
+    }
+    doc["writeScope"] = json!(shown);
 }
 
 #[derive(Args)]
@@ -210,7 +228,7 @@ pub struct CallArgs {
     /// Read the input from a file (a function takes it as the GET body)
     #[arg(long, value_name = "FILE")]
     pub input_file: Option<String>,
-    /// A query parameter, K=V (repeatable)
+    /// A query parameter, K=V (repeatable); checked against the verb's declared names when discovery lists it
     #[arg(long, value_name = "K=V")]
     pub query: Vec<String>,
     /// Call it with GET
@@ -405,7 +423,11 @@ pub async fn deploy(cx: &Ctx<'_>, a: &DeployArgs) -> Result<(), CliError> {
             sanitize_line(&a.file)
         ))
     })?;
-    let has_http_flags = a.http || !a.request_header.is_empty() || !a.http_produces.is_empty() || a.redirects.is_some();
+    let has_http_flags = a.http
+        || !a.request_header.is_empty()
+        || !a.request_query.is_empty()
+        || !a.http_produces.is_empty()
+        || a.redirects.is_some();
     let has_options = a.kind.is_some()
         || !a.calls.is_empty()
         || a.requires.is_some()
@@ -426,6 +448,11 @@ pub async fn deploy(cx: &Ctx<'_>, a: &DeployArgs) -> Result<(), CliError> {
             "--update replaces only the code (PUT .../code); the other deploy options cannot be sent with it",
         ));
     }
+    if !a.update && a.kind.is_none() {
+        return Err(CliError::usage(
+            "--kind is required: function or action (not with --update, which keeps the kind)",
+        ));
+    }
     // Read and parse before any network call; sent compact.
     let schema = |f: &Option<String>| -> Result<Option<String>, CliError> {
         let Some(f) = f else { return Ok(None) };
@@ -441,6 +468,14 @@ pub async fn deploy(cx: &Ctx<'_>, a: &DeployArgs) -> Result<(), CliError> {
             return Err(CliError::usage(format!(
                 "--request-header takes one header field name, got {}",
                 sanitize_line(h)
+            )));
+        }
+    }
+    for n in &a.request_query {
+        if n.is_empty() || n.contains(',') || n.chars().any(char::is_whitespace) {
+            return Err(CliError::usage(format!(
+                "--request-query takes one parameter name (or *) per flag, got {}",
+                sanitize_line(n)
             )));
         }
     }
@@ -508,7 +543,13 @@ pub async fn deploy(cx: &Ctx<'_>, a: &DeployArgs) -> Result<(), CliError> {
         if has_http_flags && !doc.service.has_feature("verb-http-handler") {
             return Err(CliError::new(
                 exit::UNSUPPORTED,
-                "this server does not advertise verb-http-handler, so --http, --request-header, --http-produces and --redirects are not available",
+                "this server does not advertise verb-http-handler, so --http, --request-header, --http-produces and --redirects (and --request-query) are not available",
+            ));
+        }
+        if !a.request_query.is_empty() && !doc.service.has_feature("verb-http-query") {
+            return Err(CliError::new(
+                exit::UNSUPPORTED,
+                "this server does not advertise verb-http-query, so --request-query is not available",
             ));
         }
         if a.create_only && !doc.service.has_feature("verb-conditional-requests") {
@@ -519,9 +560,14 @@ pub async fn deploy(cx: &Ctx<'_>, a: &DeployArgs) -> Result<(), CliError> {
         }
         deploy_doc = Some(doc);
     }
-    if !a.http && (!a.request_header.is_empty() || !a.http_produces.is_empty() || a.redirects.is_some()) {
+    if !a.http
+        && (!a.request_header.is_empty()
+            || !a.request_query.is_empty()
+            || !a.http_produces.is_empty()
+            || a.redirects.is_some())
+    {
         return Err(CliError::usage(
-            "--request-header, --http-produces and --redirects declare an HTTP verb; add --http",
+            "--request-header, --request-query, --http-produces and --redirects declare an HTTP verb; add --http",
         ));
     }
     let mut headers = vec![("Content-Type", lang.to_string())];
@@ -579,6 +625,9 @@ pub async fn deploy(cx: &Ctx<'_>, a: &DeployArgs) -> Result<(), CliError> {
             if !a.request_header.is_empty() {
                 q.push(("request_headers".into(), a.request_header.join(",")));
             }
+            if !a.request_query.is_empty() {
+                q.push(("request_query".into(), a.request_query.join(",")));
+            }
             if !a.http_produces.is_empty() {
                 q.push(("http_produces".into(), a.http_produces.join(",")));
             }
@@ -631,10 +680,17 @@ pub async fn deploy(cx: &Ctx<'_>, a: &DeployArgs) -> Result<(), CliError> {
     if !cx.json {
         print_deploy_warnings(&reply);
     }
+    // A code write answers 201 when it defined the caller's own verb over an inherited one.
+    let created = a.update && reply.status == 201;
+    let action = match (created, a.update) {
+        (true, _) => "created",
+        (false, true) => "updated",
+        (false, false) => "deployed",
+    };
     if cx.json {
         let mut doc = json!({
             "route": a.verb,
-            "action": if a.update { "updated" } else { "deployed" },
+            "action": action,
             "status": reply.status,
             "result": serde_json::from_slice::<Value>(&reply.body).unwrap_or(Value::Null),
         });
@@ -648,7 +704,8 @@ pub async fn deploy(cx: &Ctx<'_>, a: &DeployArgs) -> Result<(), CliError> {
         }
         print_json(&doc);
     } else {
-        out(&format!("{} {}\n", if a.update { "updated" } else { "deployed" }, sanitize_line(&a.verb)));
+        let over = if created { " (your own definition, over the inherited verb)" } else { "" };
+        out(&format!("{action} {}{over}\n", sanitize_line(&a.verb)));
     }
     Ok(())
 }
@@ -683,8 +740,13 @@ fn write_stdout_bytes(b: &[u8]) {
 }
 
 /// Print a response body: to a file with `-o`, as one JSON document with `--json`, sanitized on a
-/// terminal (binary refused), else as it is.
-fn emit_reply(cx: &Ctx<'_>, r: &Reply, output: Option<&str>) -> Result<(), CliError> {
+/// terminal (binary refused), else as it is. `decorate` adds a command's own members to the document.
+fn emit_reply(
+    cx: &Ctx<'_>,
+    r: &Reply,
+    output: Option<&str>,
+    decorate: impl FnOnce(&mut Value),
+) -> Result<(), CliError> {
     if let Some(file) = output {
         std::fs::write(file, &r.body)
             .map_err(|e| CliError::usage(format!("cannot write {}: {e}", sanitize_line(file))))?;
@@ -698,6 +760,7 @@ fn emit_reply(cx: &Ctx<'_>, r: &Reply, output: Option<&str>) -> Result<(), CliEr
             if let Some(l) = &r.location {
                 doc["location"] = json!(sanitize_line(l));
             }
+            decorate(&mut doc);
             print_json(&doc);
         }
         return Ok(());
@@ -709,6 +772,7 @@ fn emit_reply(cx: &Ctx<'_>, r: &Reply, output: Option<&str>) -> Result<(), CliEr
         if let Some(l) = &r.location {
             doc["location"] = json!(sanitize_line(l));
         }
+        decorate(&mut doc);
         print_json(&doc);
         return Ok(());
     }
@@ -744,8 +808,22 @@ pub async fn call(cx: &Ctx<'_>, a: &CallArgs) -> Result<(), CliError> {
             .split_once('=')
             .filter(|(k, _)| !k.is_empty())
             .ok_or_else(|| CliError::usage(format!("--query takes K=V, got {}", sanitize_line(kv))))?;
+        // The credential and the protocol's own names never travel as a verb's parameter.
+        if k == "access_token" {
+            return Err(CliError::usage(
+                "--query cannot carry access_token: it is the credential's name and is reserved by the protocol; \
+                 the token comes from RESTACT_TOKEN or the selected context, never a parameter; nothing was sent",
+            ));
+        }
+        if k.starts_with('_') {
+            return Err(CliError::usage(format!(
+                "--query cannot carry {}: names that start with '_' are reserved by the protocol; nothing was sent",
+                sanitize_line(k)
+            )));
+        }
         q.push((k.to_string(), v.to_string()));
     }
+    let user_query: Vec<String> = q.iter().map(|(k, _)| k.clone()).collect();
     let mut headers: Vec<(&'static str, String)> = Vec::new();
     if let Some(v) = &a.accept {
         header_ok("--accept", v)?;
@@ -828,6 +906,7 @@ pub async fn call(cx: &Ctx<'_>, a: &CallArgs) -> Result<(), CliError> {
                 route: v.route.clone(),
                 kind: v.verb.kind,
                 wrapped_input: false,
+                own_query: false,
                 declared_output_schema: false,
             })
             .collect();
@@ -870,6 +949,23 @@ pub async fn call(cx: &Ctx<'_>, a: &CallArgs) -> Result<(), CliError> {
                 let list = if declared.is_empty() { "none".to_string() } else { sanitize_line(&declared.join(", ")) };
                 return Err(CliError::usage(format!(
                     "the verb does not declare the request header {} (declared: {list}); nothing was sent",
+                    sanitize_line(bad)
+                )));
+            }
+        }
+    }
+    if method == "POST" && user_query.iter().any(|k| k == "input") {
+        return Err(CliError::usage(
+            "--query input=... is refused on an action: its input is the body (--input, --input-file or -); nothing was sent",
+        ));
+    }
+    if let Some(v) = doc.as_ref().and_then(|d| restact::http_verb::find_verb(d, &route_key)) {
+        let declared: &[String] = v.http_verb.as_ref().map(|h| h.request_query.as_slice()).unwrap_or(&[]);
+        if !declared.iter().any(|d| d == "*") {
+            if let Some(bad) = user_query.iter().find(|k| *k != "input" && !declared.iter().any(|d| d == *k)) {
+                let list = if declared.is_empty() { "none".to_string() } else { sanitize_line(&declared.join(", ")) };
+                return Err(CliError::usage(format!(
+                    "the verb does not declare the query parameter {} (declared: {list}); nothing was sent",
                     sanitize_line(bad)
                 )));
             }
@@ -943,14 +1039,14 @@ pub async fn call(cx: &Ctx<'_>, a: &CallArgs) -> Result<(), CliError> {
             .and_then(|d| restact::http_verb::find_verb(d, &route_key))
             .is_some_and(|v| restact::http_verb::redirect_admitted(v, reply.status));
         if !admitted {
-            return Err(crate::client::redirect_error(reply.status, reply.location.as_deref()));
+            return Err(crate::client::redirect_error(reply.status, &reply.url, reply.location.as_deref()));
         }
     }
     warn_missing_echo(&reply, &scope);
     if let Some(l) = &reply.location {
         eprintln!("Location: {}", sanitize_line(l));
     }
-    emit_reply(cx, &reply, a.output.as_deref())
+    emit_reply(cx, &reply, a.output.as_deref(), |doc| add_write_scope(doc, &reply, &scope))
 }
 
 /// An error answer that is the verb's own (three-part test) names itself and shows its body;
@@ -1140,7 +1236,7 @@ pub async fn get(cx: &Ctx<'_>, a: &GetArgs) -> Result<(), CliError> {
             e
         }
     })?;
-    emit_reply(cx, &reply, a.output.as_deref())
+    emit_reply(cx, &reply, a.output.as_deref(), |_| {})
 }
 
 pub async fn put(cx: &Ctx<'_>, a: &PutArgs) -> Result<(), CliError> {
@@ -1178,6 +1274,7 @@ pub async fn put(cx: &Ctx<'_>, a: &PutArgs) -> Result<(), CliError> {
     if cx.json {
         let mut doc = json!({ "path": a.path, "status": reply.status });
         add_warnings(&mut doc, &reply);
+        add_write_scope(&mut doc, &reply, &scope);
         print_json(&doc);
     }
     Ok(())
@@ -1233,6 +1330,7 @@ fn cleared_flags(verb: &Value, defaults: Option<&Value>, a: &DeployArgs) -> Vec<
         Some(Value::Null) | None => false,
         Some(_) => true,
     };
+    let default_produces = language_for_path(&a.file).is_some_and(|l| is_script_default_produces(verb, l));
     let http = verb.get("httpVerb").filter(|h| h.is_object());
     let listed = |k: &str| http.and_then(|h| h.get(k)).and_then(Value::as_array).filter(|l| !l.is_empty());
     let own_produces = verb.get("produces").and_then(Value::as_str);
@@ -1245,17 +1343,14 @@ fn cleared_flags(verb: &Value, defaults: Option<&Value>, a: &DeployArgs) -> Vec<
     };
     let (fuel, mem, wall) =
         (limit("maxComputeUnits", false), limit("maxMemoryBytes", false), limit("maxDurationSeconds", true));
-    // The host's default kind is action, so a stored function is lost without `--kind function`.
-    let kind = verb.get("kind").and_then(Value::as_str) == Some("function");
     // Grants are not listed: a redeploy that omits a grant flag keeps the stored grant.
     // A webhook verify gate keeps the whole stored http declaration across a redeploy that gives no
     // --http; one that does replaces it and keeps only the gate.
     let gated = !a.http && http.is_some_and(|h| h.get("verify").is_some());
     let checks: [(bool, bool, &'static str); 15] = [
-        (kind, a.kind.is_some(), "--kind"),
         (non_empty("callGraph"), !a.calls.is_empty(), "--calls"),
         (non_empty("requiresFeatures"), a.requires.is_some(), "--requires"),
-        (non_empty("produces"), a.produces.is_some(), "--produces"),
+        (non_empty("produces") && !default_produces, a.produces.is_some(), "--produces"),
         (non_empty("description"), a.description.is_some(), "--description"),
         (non_empty("inputSchema"), a.input_schema.is_some(), "--input-schema"),
         (non_empty("outputSchema"), a.output_schema.is_some(), "--output-schema"),
@@ -1265,6 +1360,7 @@ fn cleared_flags(verb: &Value, defaults: Option<&Value>, a: &DeployArgs) -> Vec<
         (differs(wall.0, wall.1), a.wall_ms.is_some(), "--wall-ms"),
         (!gated && http.is_some(), a.http, "--http"),
         (!gated && listed("requestHeaders").is_some(), !a.request_header.is_empty(), "--request-header"),
+        (!gated && listed("requestQuery").is_some(), !a.request_query.is_empty(), "--request-query"),
         (!gated && extra_produces, !a.http_produces.is_empty(), "--http-produces"),
         (
             !gated && http.and_then(|h| h.get("redirects")).and_then(Value::as_str).is_some_and(|r| r != "none"),
@@ -1352,15 +1448,34 @@ pub async fn rm(cx: &Ctx<'_>, a: &RmArgs) -> Result<(), CliError> {
     let reply = cx.client.request("DELETE", &path, Opts { headers, ..Default::default() }).await.map_err(|e| {
         if a.path.contains(':') {
             unsupported_on_absent(e, "the verb is not there, or the server names its code differently")
-        } else {
+        } else if cx.json {
             e
+        } else {
+            list_blocking_verbs(e)
         }
     })?;
     warn_missing_echo(&reply, &scope);
     if cx.json {
-        print_json(&json!({ "removed": a.path, "status": reply.status }));
+        let mut doc = json!({ "removed": a.path, "status": reply.status });
+        add_write_scope(&mut doc, &reply, &scope);
+        print_json(&doc);
     }
     Ok(())
+}
+
+/// Append the verbs a refused object delete lists, one per line, so they can be removed first.
+/// The member is server text: any other shape adds nothing.
+fn list_blocking_verbs(mut e: CliError) -> CliError {
+    let listed: Option<Vec<String>> = e
+        .problem
+        .as_ref()
+        .and_then(|p| p.get("restact_blocking_verbs")?.as_array())
+        .and_then(|list| list.iter().map(|v| v.as_str().map(sanitize_line)).collect());
+    for verb in listed.into_iter().flatten() {
+        e.message.push_str("\n  ");
+        e.message.push_str(&verb);
+    }
+    e
 }
 
 #[cfg(test)]

@@ -18,6 +18,8 @@
 //!   - `worker confinement probe: oom_score_adj=<n>`;
 //!   - `worker confinement probe: seccomp=<n>`, the `Seccomp:` mode of `/proc/self/status`;
 //!   - `worker confinement probe: fds=<n>,<n>...`, the open descriptor numbers;
+//!   - `worker confinement probe: new_process=allowed|denied`, from starting a process in a directory that does not
+//!     exist, and `exec=allowed|denied`, from an exec of a program that does not exist (another error prints its kind);
 //!   - `worker confinement probe: read <path>: allowed|denied` for each path; the token `PARENT_ENVIRON` stands for
 //!     `/proc/<ppid>/environ` and is printed as written.
 //!
@@ -32,13 +34,14 @@
 //! (`RESTACT_REQUIRE_JS=1` turns a missing runner into a failure). The in-process compile cell needs no Landlock.
 
 use crate::drained;
+use crate::kill_on_drop::{KillOnDrop, SpawnOwned};
 use crate::private_tempdir;
 use crate::require_artifact;
 use crate::shared_compile_cache;
 
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
+use std::process::{Command, Stdio};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -111,7 +114,7 @@ fn status_body(r: Result<ureq::http::Response<ureq::Body>, ureq::Error>) -> (u16
 }
 
 struct Host {
-    child: Child,
+    child: KillOnDrop,
     base: String,
     stderr: Arc<Mutex<Vec<u8>>>,
 }
@@ -288,7 +291,8 @@ fn boot_holding(dir: &Path, runner: &Path, env: &[(&str, &str)], clean_fds: bool
     let warm = shared_compile_cache::first_compile_lock(&cmd, &shared_compile_cache::env_runners(&cmd));
     // Owned by a `Host` from the spawn on, so any panic after it (a reader thread that cannot start included)
     // kills and reaps the server instead of leaking it.
-    let mut host = Host { child: cmd.spawn().expect("spawn restactd"), base: String::new(), stderr: Arc::default() };
+    let mut host =
+        Host { child: cmd.spawn_owned().expect("spawn restactd"), base: String::new(), stderr: Arc::default() };
     let (stdout, mut out_reader) = drained::spawn_reader(host.child.stdout.take().unwrap());
     let (stderr, mut err_reader) = drained::spawn_reader(host.child.stderr.take().unwrap());
     host.stderr = stderr.clone();
@@ -368,7 +372,7 @@ fn a_confined_worker_cannot_read_a_canary_or_the_parents_environ_that_an_unconfi
         let h = boot(d.path(), &runner, &[(VAR, mode), (PROBE, &probe), ("RESTACT_PARENT_DUMPABLE", "1")]);
         assert_eq!(h.deploy_js("ctr/1:bump", BUMP), 201);
         assert_eq!(h.post("/act/ctr/1:bump", "x").0, 200, "{}", h.stderr());
-        h.probe_lines_at_least(6).into_iter().filter(|l| l.starts_with("read ")).collect()
+        h.probe_lines_at_least(8).into_iter().filter(|l| l.starts_with("read ")).collect()
     };
     let off = run("off");
     assert_eq!(off.len(), 2, "an off worker still prints the probe (so the seam is live): {off:?}");
@@ -448,6 +452,22 @@ fn a_confined_worker_runs_under_the_socket_filter() {
     assert_eq!(mode_of("required"), "2", "a confined worker has the socket filter installed");
 }
 
+/// A real worker can neither start a process nor become another program, and its verb still runs, on threads it
+/// starts after the filter.
+fn a_confined_worker_can_start_no_process_and_no_program() {
+    let Some(runner) = prerequisites() else { return };
+    let facts = |mode: &str| -> (String, String) {
+        let d = private_tempdir::private_tempdir();
+        let h = boot(d.path(), &runner, &[(VAR, mode), (PROBE, "/dev/null")]);
+        assert_eq!(h.deploy_js("ctr/1:bump", BUMP), 201);
+        assert_eq!(h.post("/act/ctr/1:bump", "x"), (200, "1".into()), "{}", h.stderr());
+        let lines = h.probe_lines_at_least(7);
+        (fact(&lines, "new_process="), fact(&lines, "exec="))
+    };
+    assert_eq!(facts("off"), ("allowed".into(), "allowed".into()), "control: an unconfined worker can try both");
+    assert_eq!(facts("required"), ("denied".into(), "denied".into()));
+}
+
 /// With the filter unavailable, `best-effort` still applies Landlock: the worker serves, reads no canary, and has no filter.
 fn best_effort_without_the_filter_still_confines_the_filesystem() {
     let Some(runner) = prerequisites() else { return };
@@ -457,7 +477,7 @@ fn best_effort_without_the_filter_still_confines_the_filesystem() {
     let h = boot(d.path(), &runner, &[(VAR, "best-effort"), (SEAM, "seccomp"), (PROBE, &probe)]);
     assert_eq!(h.deploy_js("ctr/1:bump", BUMP), 201);
     assert_eq!(h.post("/act/ctr/1:bump", "x").0, 200, "{}", h.stderr());
-    let lines = h.probe_lines_at_least(5);
+    let lines = h.probe_lines_at_least(7);
     assert_eq!(fact(&lines, "seccomp="), "0", "{lines:?}");
     assert!(
         lines.iter().any(|l| l.starts_with("read ") && l.ends_with(": denied")),
@@ -490,7 +510,7 @@ fn probe_read(runner: &Path, mode: &str, cache: Option<&Path>, path: &str) -> St
     assert_eq!(h.deploy_js("ctr/1:bump", BUMP), 201, "{}", h.stderr());
     assert_eq!(h.post("/act/ctr/1:bump", "x").0, 200, "{}", h.stderr());
     let want = format!("read {path}: ");
-    h.probe_lines_at_least(4)
+    h.probe_lines_at_least(7)
         .into_iter()
         .find(|l| l.starts_with(&want))
         .unwrap_or_else(|| panic!("no probe line for {path}: {}", h.stderr()))
@@ -551,7 +571,7 @@ fn a_demo_verb_runs_under_isolation_over_the_artifact_query() {
         assert_eq!(h.post("/act/ctr/1:bump", "x"), (200, "2".into()), "{}", h.stderr());
         let prefix = format!("read {path}: ");
         let line = h
-            .probe_lines_at_least(4)
+            .probe_lines_at_least(7)
             .into_iter()
             .find(|l| l.starts_with(&prefix))
             .unwrap_or_else(|| panic!("no probe line for {path}: {}", h.stderr()));
@@ -705,6 +725,7 @@ fn worker_confinement_b2b_1512_batch_02() {
         a_worker_that_cannot_confine_refuses_to_serve_and_the_verb_does_not_run,
         a_confined_worker_carries_the_oom_score_adj_preference,
         a_confined_worker_runs_under_the_socket_filter,
+        a_confined_worker_can_start_no_process_and_no_program,
     );
 }
 

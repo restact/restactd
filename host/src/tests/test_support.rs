@@ -26,6 +26,89 @@ const FORWARD: &[&str] = &[
     "RESTACT_REQUIRE_SDK",
 ];
 
+/// Whether `line` opens an inline module at column 0, whatever its visibility. The integration tests' twin is
+/// `opens_inline_mod` in `host/tests/common/site_pin.rs`.
+pub(crate) fn opens_inline_mod(line: &str) -> bool {
+    let decl = match line.strip_prefix("pub") {
+        Some(rest) if rest.starts_with('(') => rest.split_once(')').map_or("", |(_, d)| d).trim_start(),
+        Some(rest) => rest.trim_start(),
+        None => line,
+    };
+    decl.starts_with("mod ") && line.trim_end().ends_with('{')
+}
+
+/// Registers an action at `route` on a stub worker's parent: it resolves a call before it spawns a worker, so
+/// the stubbed reply is reached only for a route it holds.
+pub(crate) fn register_stub_route(inner: &crate::wasm_exec::WasmtimeExecutor, route: &str) {
+    let spec = crate::wasm_exec::NativeVerbSpec::new(
+        crate::wasm_exec::VerbKind::Action,
+        crate::policy::Policy::default_for("stub"),
+    );
+    inner.register_native_verb(route, spec, Arc::new(|_| Ok(Vec::new())));
+}
+
+/// Declares `members` on every object `route` binds, readable only by `read` (a stub verb carries the declaration).
+pub(crate) fn declare_members(
+    exec: &crate::wasm_exec::WasmtimeExecutor,
+    route: &str,
+    members: &[&str],
+    read: Vec<crate::policy::Subject>,
+) {
+    declare(exec, route, members, read, false, None);
+}
+
+/// [`declare_members`] for members an object takes from its ancestors, else from `default`.
+pub(crate) fn declare_inherited(
+    exec: &crate::wasm_exec::WasmtimeExecutor,
+    route: &str,
+    members: &[&str],
+    read: crate::policy::Subject,
+    default: Option<&str>,
+) {
+    declare(exec, route, members, vec![read], true, default);
+}
+
+fn declare(
+    exec: &crate::wasm_exec::WasmtimeExecutor,
+    route: &str,
+    members: &[&str],
+    read: Vec<crate::policy::Subject>,
+    inherit: bool,
+    default: Option<&str>,
+) {
+    let mut spec = crate::wasm_exec::NativeVerbSpec::new(
+        crate::wasm_exec::VerbKind::Action,
+        crate::policy::Policy::default_for("alice"),
+    );
+    spec.data_properties = members
+        .iter()
+        .map(|name| crate::policy::PropertyDef {
+            name: name.to_string(),
+            scope: crate::policy::PropScope::Instance,
+            final_: false,
+            ty: None,
+            default: default.map(serde_json::Value::from),
+            inherit,
+            acl: crate::policy::PropAcl { read: read.clone(), write: vec![crate::policy::Subject::Owner] },
+        })
+        .collect();
+    exec.register_native_verb(route, spec, Arc::new(|_| Ok(Vec::new())));
+}
+
+/// Runs `f` and returns its result with every log event it raised, as `(target, message)`.
+pub(crate) fn logged<T>(f: impl FnOnce() -> T) -> (T, Vec<(String, String)>) {
+    use tracing_subscriber::layer::SubscriberExt as _;
+    crate::telemetry::test_capture::keep_callsite_registry_in_many_mode();
+    let layer = crate::telemetry::test_capture::CaptureLayer::new();
+    let out = tracing::subscriber::with_default(tracing_subscriber::registry().with(layer.clone()), || {
+        tracing::callsite::rebuild_interest_cache();
+        f()
+    });
+    let events =
+        layer.events().into_iter().map(|e| (e.target, e.fields.get("message").cloned().unwrap_or_default())).collect();
+    (out, events)
+}
+
 /// The request that writes a secrets-mount value. Tests whose subject is not the write door use this or [`seal`], so
 /// a change of door is one edit. `path` is the object path, with or without `/act/`; no token sends it anonymously.
 pub(crate) fn seal_request(token: Option<&str>, path: &str, value: &str) -> axum::http::Request<axum::body::Body> {
@@ -270,54 +353,91 @@ impl ClosedPort {
     }
 }
 
-/// Has whatever listened on `addr` let go of it, within `within`? A rebind alone can't tell
-/// (restact#1093): the lib tests run in one process, so another test's bound-but-unlistened
-/// socket (a [`ClosedPort`], or a connect's ephemeral source port) may hold a freed port, and
-/// the rebind then fails with AddrInUse though nothing listens. So a successful bind or a refused
-/// connect both count as released. The connect probe runs at most once: if it is accepted,
-/// something listens there and retrying can't change that, while each further probe could use up
-/// another test's one-shot listener that took the port (restact#1033). Only a bind is retried.
-pub(crate) fn port_released(addr: SocketAddr, within: std::time::Duration) -> bool {
-    let deadline = std::time::Instant::now() + within;
-    let mut probed = false;
-    loop {
-        match std::net::TcpListener::bind(addr) {
-            Ok(_) => return true,
-            Err(e) if e.kind() == std::io::ErrorKind::AddrInUse && !probed => {
-                probed = true;
-                match std::net::TcpStream::connect_timeout(&addr, std::time::Duration::from_millis(200)) {
-                    Err(e) if e.kind() == std::io::ErrorKind::ConnectionRefused => return true,
-                    Ok(_) => return false,
-                    Err(_) => {}
-                }
+/// One listening socket, followed by its inode: once it closes, its port may still be held by a child process's copy
+/// until its `exec` (restactd#2326) or by another test's socket (restact#1093), so the port alone says too little.
+pub(crate) struct ListeningSocket {
+    addr: SocketAddr,
+    inode: Option<String>,
+}
+
+impl ListeningSocket {
+    pub(crate) fn of(listener: &std::net::TcpListener) -> Self {
+        Self { addr: listener.local_addr().expect("addr"), inode: socket_inode(listener) }
+    }
+
+    /// Has the socket stopped listening, within `within`? With an inode nothing is dialled, so another test's one-shot
+    /// listener is not used up (restact#1033); without `/proc` one refused connect counts as released.
+    pub(crate) fn released(&self, within: std::time::Duration) -> bool {
+        let deadline = std::time::Instant::now() + within;
+        let mut absent = 0;
+        let mut probed = false;
+        loop {
+            if std::net::TcpListener::bind(self.addr).is_ok() {
+                return true;
             }
-            Err(_) => {}
+            match &self.inode {
+                // A table read while other sockets come and go can miss a row, so one absence is not enough.
+                Some(inode) if inode_listens(inode) => absent = 0,
+                Some(_) => absent += 1,
+                None if !probed => {
+                    probed = true;
+                    let probe = std::net::TcpStream::connect_timeout(&self.addr, std::time::Duration::from_millis(200));
+                    if probe.is_err_and(|e| e.kind() == std::io::ErrorKind::ConnectionRefused) {
+                        return true;
+                    }
+                }
+                None => {}
+            }
+            if absent >= 2 {
+                return true;
+            }
+            if std::time::Instant::now() >= deadline {
+                return false;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
         }
-        if std::time::Instant::now() >= deadline {
-            return false;
-        }
-        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+
+    /// Panic unless the socket is released within 5 s.
+    pub(crate) fn assert_released(&self) {
+        assert!(
+            self.released(std::time::Duration::from_secs(5)),
+            "the port is free after Drop: the server's own socket still listens on {}",
+            self.addr
+        );
     }
 }
 
-/// Panic unless the port at `addr` is released within 5 s ([`port_released`]).
-pub(crate) fn assert_port_released(addr: SocketAddr) {
-    assert!(
-        port_released(addr, std::time::Duration::from_secs(5)),
-        "the port is free after Drop: {addr} is still listened on"
-    );
+/// The inode in `/proc/self/fd/<n>` (`socket:[<inode>]`), or `None` where there is no such link.
+fn socket_inode(listener: &std::net::TcpListener) -> Option<String> {
+    use std::os::fd::AsRawFd as _;
+    let link = std::fs::read_link(format!("/proc/self/fd/{}", listener.as_raw_fd())).ok()?;
+    Some(link.to_str()?.strip_prefix("socket:[")?.strip_suffix(']')?.to_string())
+}
+
+/// Does a socket with this inode listen, by the kernel's table (state `0A` in field 3, the inode in field 9)? An
+/// unreadable IPv4 table counts as listening, so it can't hide a leak; the IPv6 one is missing where IPv6 is off.
+fn inode_listens(inode: &str) -> bool {
+    let Ok(v4) = std::fs::read_to_string("/proc/net/tcp") else { return true };
+    let v6 = std::fs::read_to_string("/proc/net/tcp6").unwrap_or_default();
+    v4.lines().chain(v6.lines()).any(|row| {
+        let fields: Vec<&str> = row.split_whitespace().collect();
+        fields.get(3) == Some(&"0A") && fields.get(9) == Some(&inode)
+    })
 }
 
 /// The core of every one-shot loopback test server (restact#1054): the egress, LLM, wasm_exec and
 /// TLS listeners differ only in how they handle a connection, which each passes in as `serve`.
 ///
-/// - It binds the FIRST address its spec resolves to, so a `localhost` listener sits where the
-///   production resolver will dial (`::1` before `127.0.0.1` on some hosts).
+/// - It binds the first address its spec resolves to and records it until `Drop`. The egress
+///   resolver's test hook answers `localhost` on that port with it ([`listener_on_port`]), so a
+///   later lookup that lists `::1` and `127.0.0.1` in the other order still dials this listener.
 /// - It keeps a clone of the listening socket until `Drop` (restact#1033), so after `serve` returns
 ///   the OS cannot hand the port to another test's listener.
 /// - `Drop` sets the stop flag, then connects to wake a `serve` blocked in `accept`. That wake-up
 ///   lands on this server (the port is still held) and [`Incoming::next`] never yields it.
 pub(crate) struct LoopbackServer {
+    /// Fixed: `Drop` removes the `LISTENERS` entry that holds it.
     pub(crate) addr: SocketAddr,
     pub(crate) port: u16,
     pub(crate) handle: Option<std::thread::JoinHandle<()>>,
@@ -348,6 +468,21 @@ impl Incoming {
     }
 }
 
+/// Every live [`LoopbackServer`]: the thread that started it and the address it holds.
+static LISTENERS: std::sync::Mutex<Vec<(std::thread::ThreadId, SocketAddr)>> = std::sync::Mutex::new(Vec::new());
+
+/// The live test listener on `port`: the calling thread's own if it has exactly one there, else the
+/// only one in the process (a call may dial from a pool thread). `None` when that is ambiguous.
+pub(crate) fn listener_on_port(port: u16) -> Option<SocketAddr> {
+    let live = LISTENERS.lock().unwrap_or_else(|e| e.into_inner());
+    let me = std::thread::current().id();
+    let sole = |own: bool| {
+        let mut on_port = live.iter().filter(|(t, a)| a.port() == port && (!own || *t == me)).map(|(_, a)| *a);
+        on_port.next().filter(|_| on_port.next().is_none())
+    };
+    sole(true).or_else(|| sole(false))
+}
+
 impl LoopbackServer {
     /// Bind `bind_spec` (e.g. `localhost:0`, `127.0.0.2:0`) and run `serve` on its own thread.
     pub(crate) fn start(bind_spec: &str, serve: impl FnOnce(Incoming) + Send + 'static) -> Self {
@@ -369,6 +504,7 @@ impl LoopbackServer {
         let stop = Arc::new(AtomicBool::new(false));
         let incoming = Incoming { listener, stop: stop.clone() };
         let handle = std::thread::spawn(move || serve(incoming));
+        LISTENERS.lock().unwrap_or_else(|e| e.into_inner()).push((std::thread::current().id(), addr));
         Self { addr, port: addr.port(), handle: Some(handle), stop, _keep_bound: keep_bound }
     }
 }
@@ -432,8 +568,7 @@ impl TlsListener {
             .expect("server config");
         let cfg = Arc::new(cfg);
         let (tx, saw) = std::sync::mpsc::channel();
-        // Bound to `localhost` because callers dial that name, and the egress resolver pins its
-        // FIRST address, which may be `::1`.
+        // Bound to `localhost` because callers dial that name.
         let server = LoopbackServer::start("localhost:0", move |incoming| {
             let Some(mut sock) = incoming.next() else {
                 return;
@@ -513,6 +648,8 @@ pub(crate) fn bind_same_port_pair(
 
 impl Drop for LoopbackServer {
     fn drop(&mut self) {
+        // Its address is unique while the socket is held, whichever thread drops it.
+        LISTENERS.lock().unwrap_or_else(|e| e.into_inner()).retain(|(_, a)| *a != self.addr);
         self.stop.store(true, Ordering::SeqCst);
         let _ = std::net::TcpStream::connect(self.addr);
         if let Some(h) = self.handle.take() {
@@ -716,17 +853,28 @@ mod tests {
         }
     }
 
-    /// A loopback port below every common ephemeral range (Linux 32768+, macOS 49152+). Once freed,
-    /// no other test's `:0` bind or outgoing connect can be handed it, so a post-Drop check on it
-    /// can't be fooled by a parallel test (restact#1093).
-    fn non_ephemeral_spec() -> String {
+    /// A listener on a loopback port below every common ephemeral range (Linux 32768+, macOS 49152+). Once freed, no
+    /// other test's `:0` bind or outgoing connect can be handed the port (restact#1093).
+    fn non_ephemeral_listener() -> std::net::TcpListener {
         let seed = std::process::id()
             ^ std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).expect("clock").subsec_nanos();
         (0..200)
             .map(|i| 20_000 + (seed % 10_000 + i) % 10_000)
-            .find(|&p| std::net::TcpListener::bind(("127.0.0.1", p as u16)).is_ok())
-            .map(|p| format!("127.0.0.1:{p}"))
+            .find_map(|p| std::net::TcpListener::bind(("127.0.0.1", p as u16)).ok())
             .expect("a free port in 20000..30000")
+    }
+
+    /// Retries `bind` for up to 5 s: a freed port stays held while a child another test is starting has a copy of
+    /// its socket (restactd#2326).
+    fn bind_freed<T>(mut bind: impl FnMut() -> std::io::Result<T>) -> T {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            match bind() {
+                Ok(bound) => return bound,
+                Err(e) if std::time::Instant::now() >= deadline => panic!("the freed port cannot be bound: {e}"),
+                Err(_) => std::thread::sleep(std::time::Duration::from_millis(5)),
+            }
+        }
     }
 
     /// The pair helper moves to a fresh port when the first candidate's port is taken on 127.0.0.1.
@@ -749,7 +897,7 @@ mod tests {
     #[test]
     fn a_served_server_keeps_its_port_bound_until_drop() {
         use std::io::{Read, Write};
-        let s = LoopbackServer::start(&non_ephemeral_spec(), |incoming| {
+        let s = LoopbackServer::from_listener(non_ephemeral_listener(), |incoming| {
             if let Some(mut sock) = incoming.next() {
                 let mut buf = [0u8; 256];
                 let _ = sock.read(&mut buf);
@@ -768,30 +916,67 @@ mod tests {
         }
         let err = std::net::TcpListener::bind(addr).expect_err("the port must still be held");
         assert_eq!(err.kind(), std::io::ErrorKind::AddrInUse);
+        let socket = ListeningSocket::of(&s._keep_bound);
         drop(s);
-        assert_port_released(addr);
+        socket.assert_released();
     }
 
-    /// restact#1093: another test's bound-but-unlistened socket (a [`ClosedPort`], or a connect's
-    /// ephemeral source port) can take a freed port at any moment. A rebind then fails with
-    /// AddrInUse although no listener holds it, so the release check must still pass.
+    /// restact#1093: a socket that is bound but does not listen can take a freed port. The rebind then fails with
+    /// AddrInUse although the listener is gone, so the release check must still pass.
     #[test]
     fn a_port_held_by_a_socket_that_does_not_listen_counts_as_released() {
-        let holder = ClosedPort::bind();
-        let addr: SocketAddr = format!("127.0.0.1:{}", holder.port()).parse().expect("addr");
-        // The repro: the plain rebind check is fooled.
+        use socket2::{Domain, Protocol, Socket, Type};
+        let l = non_ephemeral_listener();
+        let (socket, addr) = (ListeningSocket::of(&l), l.local_addr().expect("addr"));
+        drop(l);
+        socket.assert_released();
+        let holder = Socket::new(Domain::IPV4, Type::STREAM, Some(Protocol::TCP)).expect("socket");
+        bind_freed(|| holder.bind(&addr.into()));
         let err = std::net::TcpListener::bind(addr).expect_err("the holder keeps the port bound");
         assert_eq!(err.kind(), std::io::ErrorKind::AddrInUse);
-        assert!(port_released(addr, std::time::Duration::from_secs(2)), "no listener holds the port");
+        assert!(socket.released(std::time::Duration::from_secs(5)), "no listener holds the port");
     }
 
-    /// restact#1093: the release check still fails while a listener holds the port.
+    /// The release check fails while the listener itself is still open.
     #[test]
     fn a_port_with_a_live_listener_is_not_released() {
         let l = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
-        let addr = l.local_addr().expect("addr");
-        assert!(!port_released(addr, std::time::Duration::from_millis(300)), "a listener holds the port");
+        let socket = ListeningSocket::of(&l);
+        assert!(!socket.released(std::time::Duration::from_millis(300)), "the listener holds the port");
         drop(l);
+    }
+
+    /// restactd#2326: a child another test is starting holds a copy of the listening socket until its `exec`, so the
+    /// port still accepts after `Drop`. The check waits for the copy to close.
+    #[test]
+    fn a_copy_of_the_socket_that_closes_soon_counts_as_released() {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        let (socket, copy) = (ListeningSocket::of(&l), l.try_clone().expect("copy the descriptor"));
+        drop(l);
+        let addr = copy.local_addr().expect("addr");
+        std::net::TcpStream::connect(addr).expect("the port still accepts through the copy");
+        let closer = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(100));
+            drop(copy);
+        });
+        socket.assert_released();
+        closer.join().expect("the copy closes");
+    }
+
+    /// restactd#2326: another test's listener on the freed port is not the dropped server's, and the check must not
+    /// use up its one connection (restact#1033). Only the kernel's socket table can tell the two apart.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn an_unrelated_listener_on_the_freed_port_counts_as_released_and_is_not_dialled() {
+        let l = non_ephemeral_listener();
+        let (socket, addr) = (ListeningSocket::of(&l), l.local_addr().expect("addr"));
+        drop(l);
+        socket.assert_released();
+        let other = bind_freed(|| std::net::TcpListener::bind(addr));
+        assert!(socket.released(std::time::Duration::from_secs(5)), "the listener there is another one");
+        other.set_nonblocking(true).expect("nonblocking");
+        let err = other.accept().expect_err("the check dialled the unrelated listener");
+        assert_eq!(err.kind(), std::io::ErrorKind::WouldBlock);
     }
 
     /// `Drop` wakes a handler blocked in `accept`, and its wake-up connect is never handed to the

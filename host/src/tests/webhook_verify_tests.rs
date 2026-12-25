@@ -95,7 +95,7 @@ fn slack(key: &str, ts: u64, body: &[u8]) -> Vec<(String, String)> {
 // ---- a counting secrets backend -------------------------------------------------------------------
 
 #[derive(Default)]
-struct Counting {
+pub(crate) struct Counting {
     map: Mutex<HashMap<String, Vec<u8>>>,
     resolves: AtomicUsize,
 }
@@ -180,7 +180,7 @@ fn json_bytes(v: &Value) -> Vec<u8> {
 }
 
 impl Rig {
-    fn open(o: Opts) -> Option<Rig> {
+    pub(crate) fn open(o: Opts) -> Option<Rig> {
         let js = runner()?;
         let dir = tempfile::tempdir().expect("tempdir");
         let fs: Arc<dyn Store> = Arc::new(FsStore::open(crate::store::fs_store_root(dir.path())).expect("store"));
@@ -248,6 +248,7 @@ impl Rig {
         inner.set_egress_config(egress.clone());
         let quotas = inner.ctx().quotas().clone();
         inner.set_secrets_mount_pattern(Some(MOUNT.to_string()));
+        inner.pin_secret_seal(MOUNT);
         inner.set_secrets_backend(wrapped.clone());
         let exec: Arc<dyn crate::executors::Executor> = match o.be {
             Be::InProc => Arc::new(inner),
@@ -798,6 +799,54 @@ async fn every_step_5_failure_is_the_same_503_and_the_listing_is_checked_before_
     }
 }
 
+/// A delivery is refused, with no key lookup, once the reference stores no `verifiers`, whatever a declared
+/// default lists.
+async fn a_listing_the_reference_does_not_store_accepts_no_delivery() {
+    for be in BOTH {
+        let Some(rig) = Rig::open(Opts::new(be)) else { return };
+        let body = br#"{"d":1}"#;
+        let g = gated(&rig.st, "alice", "github", RUN, "&runs_as=owner").await;
+        let listed = format!("[{}]", entry(&g.route, "alice"));
+        plain(&rig.st, "alice", "ws/1/secrets/%7Bid%7D:mark", "action", RUN_PLAIN, "").await;
+        let props = json!({"dataProperties": [{"name": "verifiers", "inherit": true, "default": listed,
+            "acl": {"read": ["public"], "write": ["owner"]}}]});
+        let tok = token("alice");
+        let put = |uri: String, body: Value| {
+            let (st, tok) = (rig.st.clone(), tok.clone());
+            async move { send(&st, "PUT", &uri, Some(&tok), "application/json", json_bytes(&body), &[]).await }
+        };
+        let set = put("/act/ws/1/secrets/%7Bid%7D:mark/props".into(), props).await;
+        assert_eq!(set.status, StatusCode::NO_CONTENT, "[{be:?}] setup: {}", set.text);
+        let path = format!("/act/{}", g.reference);
+        // A write merges, so the reference is made again without its list.
+        let gone = send(&rig.st, "DELETE", &path, Some(&tok), "application/json", Vec::new(), &[]).await;
+        assert!(gone.status.is_success(), "[{be:?}] setup: {}", gone.text);
+        write_ref(&rig.st, "alice", &g.reference, KEY, None).await;
+        let shown = send(&rig.st, "GET", &path, Some(&tok), "application/json", Vec::new(), &[]).await;
+        assert_eq!(shown.status, StatusCode::OK, "[{be:?}] {}", shown.text);
+        assert!(shown.json.get("verifiers").is_none(), "[{be:?}] GET shows no list: {}", shown.text);
+
+        for from in ["the default", "an ancestor"] {
+            if from == "an ancestor" {
+                let set = put("/act/ws/1/secrets".into(), json!({ "verifiers": listed })).await;
+                assert!(set.status.is_success(), "[{be:?}] setup: {}", set.text);
+            }
+            let before = rig.resolves();
+            let r = deliver(&rig.st, &g.route, body, &github(KEY, body)).await;
+            let got = (r.status, r.code());
+            assert_eq!(got, (StatusCode::SERVICE_UNAVAILABLE, "unavailable"), "[{be:?}] {from}: {}", r.text);
+            assert_eq!(rig.resolves(), before, "[{be:?}] {from}: refused with no key lookup");
+            assert_eq!(count(&rig.st, "alice", &g.object).await, 0, "[{be:?}] {from}: nothing ran");
+        }
+
+        // Control: the same list stored on the reference.
+        let set = put(path, json!({ "verifiers": listed })).await;
+        assert!(set.status.is_success(), "[{be:?}] {}", set.text);
+        let ok = deliver(&rig.st, &g.route, body, &github(KEY, body)).await;
+        assert_eq!(ok.status, StatusCode::OK, "[{be:?}] control: {}", ok.text);
+    }
+}
+
 // ---- the claim's fate -----------------------------------------------------------------------------------
 
 /// Plan: "a 422 from the verb releases the claim, so a redelivery runs".
@@ -844,6 +893,7 @@ async fn each_step_reason_reaches_failure_verb_cases() {
         each_step_4_reason_is_a_403_and_never_reaches_the_backend,
         a_delivery_that_reaches_the_verb_by_inheritance_is_403_forbidden,
         every_step_5_failure_is_the_same_503_and_the_listing_is_checked_before_any_lookup,
+        a_listing_the_reference_does_not_store_accepts_no_delivery,
         a_422_from_the_verb_releases_the_claim_and_the_redelivery_runs,
     );
 }
@@ -887,7 +937,8 @@ async fn a_delivery_in_flight_is_409_and_a_disconnect_changes_nothing() {
             "[{be:?}] a delivery with the same identity while it runs: {}",
             second.text
         );
-        assert_eq!(second.code(), "conflict", "[{be:?}] {}", second.text);
+        assert_eq!(second.code(), "request-in-flight", "[{be:?}] {}", second.text);
+        assert_eq!(second.header("retry-after"), Some("1"), "[{be:?}] {}", second.text);
         assert_eq!(rig.held("alice"), 1, "[{be:?}] the 409 changed no claim");
 
         // The client goes away. Once the run started, only the outcome decides the claim.
@@ -895,6 +946,7 @@ async fn a_delivery_in_flight_is_409_and_a_disconnect_changes_nothing() {
         let _ = first.await;
         let third = deliver(&rig.st, &g.route, &body, &github(KEY, &body)).await;
         assert_eq!(third.status, StatusCode::CONFLICT, "[{be:?}] a resend after a disconnect, mid-run: {}", third.text);
+        assert_eq!(third.code(), "request-in-flight", "[{be:?}] {}", third.text);
 
         let r = send(
             &rig.st,
@@ -1128,7 +1180,75 @@ async fn a_delivery_flight_commits_fault_action_cases() {
         a_store_fault_at_the_commit_leaves_the_delivery_accepted_and_the_redelivery_runs_nothing,
         an_atomic_action_faulted_at_its_commit_keeps_its_idempotency_key_and_a_retry_runs_nothing,
         a_worker_reply_marked_unknown_outcome_leaves_the_delivery_accepted,
+        a_store_fault_reading_the_reference_is_audited_secret_unavailable,
     );
+}
+
+/// A worker that cannot start its executor ran nothing, so the delivery is `503` with `Retry-After`, its claim is
+/// released and the sender's redelivery runs.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_delivery_to_a_worker_that_cannot_start_is_released_and_redelivered() {
+    let real = crate::tests::delegation_stamp_tests::host_binary().expect("restactd binary");
+    let make = Box::new(move |dir: &Path| {
+        let p = dir.join("counted-worker.sh");
+        let text =
+            format!("#!/bin/sh\necho x >> '{}'\nexec '{}' \"$@\"\n", dir.join("spawns.log").display(), real.display());
+        std::fs::write(&p, text).unwrap();
+        std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+        p
+    });
+    let Some(rig) = Rig::open(Opts { worker: Some((make, 30_000)), ..Opts::new(Be::Proc) }) else { return };
+    let g = gated(&rig.st, "alice", "github", RUN, "&runs_as=owner").await;
+    let body = br#"{"d":1}"#;
+    let key = crate::store::fs_store_root(rig.dir.path()).join("page-token.key");
+    let aside = key.with_extension("aside");
+    std::fs::rename(&key, &aside).expect("the key is where the test removes it");
+
+    let before = rig.spawns();
+    let r = deliver(&rig.st, &g.route, body, &github(KEY, body)).await;
+    assert_eq!(rig.spawns(), before + 1, "the delivery reached a worker: the fault is the worker's");
+    assert_eq!(r.status, StatusCode::SERVICE_UNAVAILABLE, "{}", r.text);
+    assert_eq!(r.header("retry-after"), Some("1"), "{:?}", r.headers);
+    assert_eq!(rig.held("alice"), 0, "the claim was released");
+
+    std::fs::rename(&aside, &key).unwrap();
+    assert_eq!(count(&rig.st, "alice", &g.object).await, 0, "nothing ran");
+    let again = deliver(&rig.st, &g.route, body, &github(KEY, body)).await;
+    assert_eq!(again.status, StatusCode::OK, "the same delivery is accepted: {}", again.text);
+    assert!(again.header("restact-webhook-replay").is_none(), "it ran, it is not a replay: {:?}", again.headers);
+    assert_eq!(count(&rig.st, "alice", &g.object).await, 1, "one commit");
+}
+
+/// A store fault on the reference read is audited `secret-unavailable`, not `secret-denied`; the delivery is the
+/// same `503`, takes no claim and runs nothing.
+async fn a_store_fault_reading_the_reference_is_audited_secret_unavailable() {
+    use tracing_subscriber::layer::SubscriberExt as _;
+    let layer = crate::telemetry::test_capture::CaptureLayer::new();
+    let _guard = tracing::subscriber::set_default(tracing_subscriber::registry().with(layer.clone()));
+    tracing::callsite::rebuild_interest_cache();
+    for be in BOTH {
+        let Some(rig) = Rig::open(Opts { fault: true, ..Opts::new(be) }) else { return };
+        let fault = rig.fault.clone().expect("the rig wraps its store");
+        let g = gated(&rig.st, "alice", "github", RUN, "&runs_as=owner").await;
+        let body = br#"{"d":1}"#;
+        // The deploy check resolved the key once.
+        let before = rig.resolves();
+        fault.fail_get_attrs(&g.reference);
+        let r = deliver(&rig.st, &g.route, body, &github(KEY, body)).await;
+        assert!(fault.injected() >= 1, "[{be:?}] the fault fired");
+        assert_eq!(r.status, StatusCode::SERVICE_UNAVAILABLE, "[{be:?}] {}", r.text);
+        assert_eq!(r.header("retry-after"), Some("1"), "[{be:?}] {:?}", r.headers);
+        let lines: Vec<String> = audit_lines(&layer).into_iter().filter(|l| l.contains(&g.route)).collect();
+        let want = format!("webhook-audit: reason=secret-unavailable scheme=github route={}", g.route);
+        assert_eq!(lines, vec![want], "[{be:?}]");
+        assert_eq!(rig.held("alice"), 0, "[{be:?}] no claim was taken");
+        assert_eq!(rig.resolves(), before, "[{be:?}] no key lookup");
+        fault.heal();
+        assert_eq!(count(&rig.st, "alice", &g.object).await, 0, "[{be:?}] the verb did not run");
+        let healed = deliver(&rig.st, &g.route, body, &github(KEY, body)).await;
+        assert_eq!(healed.status, StatusCode::OK, "[{be:?}] control: {}", healed.text);
+    }
 }
 
 /// D17: step 5 (the reference read, before any MAC) is reachable by an anonymous sender holding only a
@@ -1953,6 +2073,24 @@ async fn repeated_readers_entries_cost_one_pre_signature_read_per_delivery() {
     }
 }
 
+/// A webhook's execute list always holds `public`, so a failed `readers:` read in it
+/// never refuses a delivery, adds no store read, and the delivery claims its replay identity as usual.
+async fn a_delivery_runs_when_a_readers_read_fails_beside_public() {
+    for be in BOTH {
+        let Some(rig) = Rig::open(Opts { fault: true, ..Opts::new(be) }) else { return };
+        let (g, acl) = gated_with_readers_gate(&rig, RUN).await;
+        let body = br#"{"d":1}"#;
+        let store = rig.fault.clone().expect("a fault store");
+        store.fail_get_attrs(&acl);
+        let signed = github(KEY, body);
+        let first = deliver(&rig.st, &g.route, body, &signed).await;
+        assert!(store.injected() > 0, "[{be:?}] the fault was never hit");
+        assert_eq!(first.status, StatusCode::OK, "[{be:?}] {}", first.text);
+        assert!(first.header("restact-webhook-replay").is_none(), "[{be:?}] a run, not a replay");
+        assert_eq!(count(&rig.st, "alice", &g.object).await, 1, "[{be:?}] one commit");
+    }
+}
+
 /// A full limiter refuses a junk-signature delivery `503` after the wait and reads nothing; once it frees, the
 /// same delivery gets its signature refusal, so the reads were skipped for the limiter and nothing else.
 async fn a_full_read_limiter_refuses_a_delivery_before_its_pre_signature_reads() {
@@ -2079,8 +2217,71 @@ async fn a_full_anonymous_share_refuses_a_delivery_429_before_its_pre_signature_
 async fn repeated_readers_entries_read_holds_anonymous_cases() {
     crate::tests::test_support::run_async_cases!(
         repeated_readers_entries_cost_one_pre_signature_read_per_delivery,
+        a_delivery_runs_when_a_readers_read_fails_beside_public,
         a_full_read_limiter_refuses_a_delivery_before_its_pre_signature_reads,
         a_delivery_holds_its_read_permit_across_the_pre_signature_reads_and_not_the_run,
         a_full_anonymous_share_refuses_a_delivery_429_before_its_pre_signature_reads,
     );
+}
+
+// ---- a stored verb of the reserved name ----------------------------------------------------------------
+
+/// Moves the stored record of `from` to `to`, as a definition stored before the name was reserved.
+fn move_record(rig: &Rig, from: &str, to: &str) {
+    let mut rec = rig.st.store.deployment(from).expect("read").expect("record");
+    rec.route = to.to_string();
+    rig.st.store.put_deployment(&rec).expect("write");
+    rig.st.store.delete_deployment(from).expect("delete");
+    rig.st.exec.reload_all();
+}
+
+/// While a mount is set the name is reserved (ADR-0087): a stored HTTP verb or webhook receiver called `seal`
+/// is `404` before any signature check.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_stored_seal_that_is_a_webhook_receiver_is_404_before_any_signature_check() {
+    for be in BOTH {
+        let Some(rig) = Rig::open(Opts::new(be)) else { return };
+        let ns = uniq("t2330");
+        let (recv, seal_route) = (format!("{ns}:recv"), format!("{ns}:seal"));
+        let entries = format!("[{},{}]", entry(&recv, "alice"), entry(&seal_route, "alice"));
+        let reference = put_ref(&rig.st, "alice", KEY, Some(&entries)).await;
+        deploy_gated(&rig.st, "alice", &recv, &reference, "github", RUN, "&runs_as=owner").await;
+        let first = br#"{"d":1}"#;
+        let res = deliver(&rig.st, &recv, first, &github(KEY, first)).await;
+        assert_eq!(res.status, StatusCode::OK, "[{be:?}] control: the receiver runs: {}", res.text);
+        move_record(&rig, &recv, &seal_route);
+
+        let before = (rig.resolves(), rig.held("alice"));
+        let body = br#"{"d":2}"#;
+        for (what, headers) in [
+            ("signed", github(KEY, body)),
+            ("redelivered", github(KEY, body)),
+            ("signed with another key", github("another-key-of-enough-length-0123456789", body)),
+            ("unsigned", Vec::new()),
+        ] {
+            let res = deliver(&rig.st, &seal_route, body, &headers).await;
+            assert_eq!(res.status, StatusCode::NOT_FOUND, "[{be:?}] {what}: {}", res.text);
+            assert_eq!(res.code(), "not-found", "[{be:?}] {what}: {}", res.text);
+        }
+        assert_eq!((rig.resolves(), rig.held("alice")), before, "[{be:?}] no key was read and no delivery held");
+        assert_eq!(count(&rig.st, "alice", &ns).await, 1, "[{be:?}] only the control ran");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_stored_seal_that_is_an_http_verb_is_404() {
+    for be in BOTH {
+        let Some(rig) = Rig::open(Opts::new(be)) else { return };
+        let ns = uniq("t2330");
+        let (recv, seal_route) = (format!("{ns}:recv"), format!("{ns}:seal"));
+        plain(&rig.st, "alice", &recv, "action", RUN, "&http=true").await;
+        move_record(&rig, &recv, &seal_route);
+        for method in ["POST", "GET", "OPTIONS"] {
+            let uri = path_of(&seal_route);
+            let res = send(&rig.st, method, &uri, Some(&token("alice")), "application/json", b"{}".to_vec(), &[]).await;
+            assert_eq!(res.status, StatusCode::NOT_FOUND, "[{be:?}] {method}: {}", res.text);
+            assert_eq!(res.code(), "not-found", "[{be:?}] {method}: {}", res.text);
+        }
+        assert_eq!(count(&rig.st, "alice", &ns).await, 0, "[{be:?}] it did not run");
+    }
 }

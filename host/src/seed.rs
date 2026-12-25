@@ -13,7 +13,7 @@ use crate::store::{self, Attrs};
 use crate::wasm_exec::{DeployError, DeployOptions, VerbKind};
 use crate::write_rules::{
     canonical_call_entry, check_description_len, check_members, check_presentation_kind, check_produces_len,
-    check_produces_media, effective_produces, Refusal, WriteRules,
+    check_produces_media, Refusal, WriteRules,
 };
 use crate::AppState;
 use serde_json::{Map, Value};
@@ -511,6 +511,10 @@ fn plan_verb(
 ) -> Result<(bool, Body), String> {
     let route = f.str("verb")?.ok_or("'verb' must be a string")?;
     *label = route.to_string();
+    // Said first, so the reserved name is the reason given whatever else the route breaks.
+    if crate::registry::is_reserved_name(rules.secrets_mount.is_some(), crate::wasm_exec::split_route(route).1) {
+        return Err(crate::management::native_conflict_detail(crate::registry::NativeConflict::Reserved).into());
+    }
     rules.check_seed_route(route).map_err(refusal)?;
     let canonical = crate::registry::canonical_route(route);
     if !seen.routes.insert(canonical.clone()) {
@@ -521,9 +525,8 @@ fn plan_verb(
     let (media, cap) = module_media(file)?;
 
     let kind = match f.str("kind")? {
-        None | Some("action") => VerbKind::Action,
-        Some("function") => VerbKind::Function,
-        Some(_) => return Err("'kind' must be 'function' or 'action'".into()),
+        None => VerbKind::Action,
+        Some(token) => VerbKind::parse(token).ok_or("'kind' must be 'function' or 'action'")?,
     };
     let mut policy = Policy::default_for("anonymous");
     if let Some(token) = f.str("exec")? {
@@ -591,7 +594,7 @@ fn plan_verb(
         grant_data: grants.data,
         grant_event: grants.event,
         grant_llm: grants.llm,
-        produces: effective_produces(produces, media),
+        produces: produces.map(String::from),
         description: description.map(String::from),
         requires: Vec::new(),
         schemas: Default::default(),
@@ -797,7 +800,7 @@ impl SeedVerb {
         let mut calls: Vec<String> = o.allowed_calls.iter().cloned().collect();
         calls.sort();
         code && http.is_none()
-            && *kind == o.kind.as_str()
+            && *kind == o.kind
             && (*fuel, *memory_bytes, *wall_clock_ms) == (o.limits.fuel, o.limits.memory_bytes, o.limits.wall_clock_ms)
             && *allowed_calls == calls
             && *source_media_type == o.source_media_type
@@ -1176,6 +1179,15 @@ mod tests {
     }
 
     #[test]
+    fn a_seed_policy_that_is_an_array_is_refused() {
+        for policy in [json!([]), json!([["sub:alice"]])] {
+            let m = manifest(vec![json!({ "object": "plano/o", "members": { "$policy": policy } })]);
+            let Err(refused) = plan_of(&dir_with(&m, &[])) else { panic!("{policy} was planned") };
+            assert!(refused.to_string().contains("'$policy' must be an object"), "{refused}");
+        }
+    }
+
+    #[test]
     fn a_valid_bundle_plans_with_the_documented_defaults() {
         let m = manifest(vec![
             json!({ "verb": "plan:a", "module": "ok.js" }),
@@ -1194,11 +1206,7 @@ mod tests {
             "every grant defaults to deny"
         );
         assert_eq!(a.opts.kind, VerbKind::Action);
-        assert_eq!(
-            a.opts.produces.as_deref(),
-            Some("application/json"),
-            "a script entry that names none is declared JSON"
-        );
+        assert_eq!(a.opts.produces, None, "a script entry that names none stores no declaration");
         assert!(a.opts.deployed_by.is_none());
         let Body::Verb(b) = &p.dirs[0].entries[1].body else { panic!("verb") };
         assert_eq!(b.opts.policy.execute, vec![Subject::Role("editor".into())]);

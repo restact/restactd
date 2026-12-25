@@ -65,7 +65,7 @@ This guide covers the HTTP side first, then the verb side: reads and writes, que
    curl -i localhost:8080/act/notes/n1              # 404
    ```
 
-`GET` returns only the properties the caller may read. `POST` on an object path answers `405` unless a `create` accessor verb is deployed there, and `PATCH` answers `405` unless a `set` or `update` accessor is. Without accessors the data plane takes `GET`, `PUT` and `DELETE`; to invoke a verb, `POST` to a path with a `:verb` suffix. An object holds at most 1024 properties and 1 MiB of data; going past either is `413`. A JSON document holds at most 1,048,576 values and 65,536 non-empty objects; a body over either is `400 invalid-input`. A string, property name or path holding U+0000 is `400 invalid-input` on every store. [HTTP API](../http-api.md#data-plane-the-noun) lists the rest of the rules.
+`GET` returns only the properties the caller may read. `POST` on an object path answers `405` unless a `create` accessor verb is deployed there, and `PATCH` answers `405` unless a `set` or `update` accessor is. Without accessors the data plane takes `GET`, `PUT` and `DELETE`; to invoke a verb, `POST` to a path with a `:verb` suffix. An object holds at most 1024 properties, 1 MiB of data and 24 MiB once parsed (the host's estimate of the memory it takes); going past any of them is `413`. A JSON document holds at most 1,048,576 values and 65,536 non-empty objects; a body over either is `400 invalid-input`. A string, property name or path holding U+0000 is `400 invalid-input` on every store. [HTTP API](../http-api.md#data-plane-the-noun) lists the rest of the rules.
 
 ## Conditional requests
 
@@ -113,7 +113,13 @@ A binary write is a write like any other, whether it comes from a `PUT` or a ver
 
 ## Inherited values
 
-A property declared with `inherit` takes its value from the nearest ancestor object that stores it when the object itself does not. A caller receives the inherited value only if they could read that property on the ancestor directly: the ancestor's `$policy.read` and the property's read ACL there both admit them, and the declaration in effect on the child admits them too. The child's declaration is evaluated against the ancestor that holds the value: that ancestor's owner, and the members the caller can read there, not the child's owner. An ancestor that refuses is skipped and the walk continues upward. An ancestor the store cannot read fails a single-object read with `503`; it is not skipped. A listing or query leaves out an object whose ancestor cannot be read instead of failing. If no ancestor admits the caller, the declared `default` applies, checked against the child's own declaration. The inherited value is never copied into the child; it exists only in what the caller reads. Inheritance and the `default` apply only to an object that exists, one holding stored data of its own: a read of an absent object finds nothing, on the data plane and in a verb's `get`. A verb that writes to its bound object has made it exist for its own later `get` calls in that invocation.
+A property declared with `inherit` takes its value from the nearest ancestor object that stores it when the object itself does not. A caller receives the inherited value only if they could read that property on the ancestor directly: the ancestor's `$policy.read` and the property's read ACL there both admit them, and every declaration in effect on the child admits them too ([several can apply](../http-api.md#overlapping-declarations)). The child's declarations are evaluated against the ancestor that holds the value: that ancestor's owner, and the members the caller can read there, not the child's owner. An ancestor that refuses is skipped and the walk continues upward. An ancestor the store cannot read fails a single-object read with `503`; it is not skipped. A listing or query leaves out an object whose ancestor cannot be read instead of failing. If no ancestor admits the caller, the declared `default` applies, checked against the child's own declarations. The inherited value is never copied into the child; it exists only in what the caller reads. Inheritance and the `default` apply only to an object that exists, one holding stored data of its own: a read of an absent object finds nothing, on the data plane and in a verb's `get`. A verb that writes to its bound object has made it exist for its own later `get` calls in that invocation. In a verb, an inherited value also reflects the call's own earlier writes to the ancestor that holds it, including writes [held until it returns](#make-an-invocation-atomic).
+
+A [secret reference](egress.md#4-store-a-secret) never inherits `connectors` or `verifiers`, and takes no default for them: every read of it shows only the lists the reference stores.
+
+The values one read inherits, together with the declared defaults it uses, may take at most 32 MiB once parsed, by the host's estimate of memory. Past that, a `GET` or `HEAD` of the object, or a `PUT` or `DELETE` that sends `If-Match` (or an `If-None-Match` other than `*`), answers `507` with code `memory-limit`. Only values the caller may read count, so what they cannot read never changes the answer. `If-None-Match: *` and `?meta=access` do not answer it, and listings and queries are not held to it. A `PUT` or `DELETE` that sends neither, and that no accessor verb serves, does not read inherited values. To bring an object back under the bound, store smaller values on its ancestors, or set the property on the object itself.
+
+A verb bound to the object is not refused for what the object inherits. A `runs_as=owner` verb, a verb it composes, a hook, and a schedule or subscription firing read an inherited value each time they ask, so repeated `get` calls may see a concurrent write. In a verb that runs as its caller, the host loads the inherited values the verb declares before it runs. When they are over 32 MiB together it loads none, and each `get` resolves its own value when the verb asks, whatever that value's size. Such a verb keeps at most 32 MiB of inherited values for repeated `get` calls: a value that does not fit is returned and resolved again by the next `get`, so repeated `get` calls may then see a concurrent write.
 
 ## List objects and page through them
 
@@ -133,7 +139,7 @@ curl 'localhost:8080/act?pageSize=2&filter=kind=note&readMask=title,kind'
 ```
 
 - `pageSize` sets the page length.
-- `pageToken` takes the `nextPageToken` from the previous response and returns the following page. The token is opaque and sealed by the server: pass it back unchanged, on the same `filter` and as the same caller. A token the server did not issue for that listing answers `400 invalid-input`; an empty `pageToken` is the first page. When a response has no `nextPageToken`, you have the last page.
+- `pageToken` takes the `nextPageToken` from the previous response and returns the following page. The token is opaque and sealed by the server: pass it back unchanged, on the same `filter` and as the same caller. A token the server did not issue for that listing answers `400 invalid-input`; an empty `pageToken` is the first page. A page may be shorter than `pageSize`, even empty, and still carry a `nextPageToken`, so go on until a response has none. A listing that runs past the request's deadline answers `504` `timeout`.
 - `filter=name=value` keeps objects whose readable property `name` equals `value`.
 - `readMask=a,b` adds a `values` map with just those properties to each entry. Without it, an entry carries only its `path` and a `properties` count. `read_mask` is an accepted alias of `readMask`; a request that carries both with different values is `400 invalid-input`.
 - `prefix=lib/` keeps only objects whose path begins with `lib/`. It must be empty or end in `/`, and it never lists `lib` itself. A prefix that does not end in `/`, or that no path can start with (two leading `/`, `a//`, a segment starting with `@`, a NUL), answers `400 invalid-input`. One leading `/` is read as if it were not there. Encode a literal `+` as `%2B`. Pass the same `prefix` with every `pageToken`: the token is bound to it. Send `prefix` only when discovery lists `object-listing-prefix`; an older host may ignore it.
@@ -171,6 +177,10 @@ An entity verb such as `pages/{id}:view` is bound to the object in its URL, so `
 | Write a property of another object | `obj.setAt(p, n, v)` | `obj.set_at(p, n, v)` | `set_at(p, n, v)` |
 | Remove a property of this object | `obj.remove(n)` | `obj.remove(n)` | `remove(n)` |
 | Remove a property of another object | `obj.removeAt(p, n)` | `obj.remove_at(p, n)` | `remove_at(p, n)` |
+| Delete this object | `obj.delete()` | `obj.delete()` | `delete()` |
+| Delete another object | `obj.deleteAt(p)` | `obj.delete_at(p)` | `delete_at(p)` |
+| Remove this object's binary value | `obj.removeBytes()` | `obj.remove_bytes()` | `remove_bytes()` |
+| Remove another object's binary value | `obj.removeBytesAt(p)` | `obj.remove_bytes_at(p)` | `remove_bytes_at(p)` |
 | Write only if the value is unchanged | `obj.setAtIf(p, n, v, expected)` | `obj.set_at_if(p, n, v, expected)` | `set_at_if(p, n, v, expected)` |
 | List property, child and verb names | `obj.shape()`, `obj.shapeAt(p)` | `obj.shape()`, `obj.shape_at(p)` | `shape()`, `shape_at(p)` |
 | Page of objects under a prefix | `obj.query(opts)` | `obj.query(prefix=…, order_by=…, limit=…, cursor=…)` | `query(…)` |
@@ -236,7 +246,7 @@ curl -g 'localhost:8080/act/proj/p1:openTasks'
 {"tasks":[{"path":"proj/p1/tasks/t5","title":"Task 5","priority":"03"},{"path":"proj/p1/tasks/t7","title":"Task 7","priority":"02"}],"next":{…}}
 ```
 
-Pass `next` back unchanged as `cursor`; it is opaque and chosen by the server, so never build or edit one. A `null` `next` means there are no more rows. A cursor the host did not issue for the same query and caller fails the invocation with `422 invalid-input`:
+Pass `next` back unchanged as `cursor`; it is opaque and chosen by the server, so never build or edit one. A page may hold fewer rows than `limit`, even none, and still carry a cursor, so go on until `next` is `null`, which means there are no more rows. A cursor the host did not issue for the same query and caller fails the invocation with `422 invalid-input`:
 
 ```sh
 NEXT=$(curl -sg 'localhost:8080/act/proj/p1:openTasks' | jq -c .next)
@@ -256,7 +266,7 @@ The options, all optional:
 | `orderBy` | A property name to sort by. Default: path order. A row the caller may read the property on sorts on its stored value (not an inherited one); a row where the caller may not read it sorts as if the property were absent, and reports `orderValue` `text("")`, so a hidden value never shows in the order or the cursor. Rows that tie, hidden ones included, sort by path, and `descending` reverses the whole order, the path tie-break included. A declaration by any verb counts. If the order needs every row examined (the property's read access depends on the object, as `owner` and `prop:` do) and the prefix holds more rows than one call may examine, the call fails `501` `unsupported-feature`; narrow the prefix, for instance one prefix per owner (`tasks/<owner>/`), since the count is of every row under the prefix before any filter. |
 | `descending` | `true` to reverse the order. |
 | `predicate` | `{key, value}`: keep objects whose `key` property equals `value`. |
-| `limit` | Page size. The host clamps it to its per-call maximum. |
+| `limit` | Page size. The host clamps it to its per-call maximum. A page also ends when its returned values reach 64 MiB. |
 | `cursor` | The `cursor` of the previous page. |
 
 Ordering by a property costs a pass over the whole prefix on every store; see [Query cost](../operate/storage.md#query-cost).
@@ -265,11 +275,15 @@ A string value sorts as a string, so zero-pad numeric strings (`"02"`, not `"2"`
 
 ### Update safely under contention
 
-`setAtIf(path, name, value, expected)` writes only if the property still equals `expected`, and throws `precondition-failed` otherwise (always, without comparing, for a caller who may write but not read the property); pass `null` to mean "only if absent". The [JavaScript guide](javascript.md#handle-errors) has a complete retry loop. The check and write are atomic on the target object, and the write commits at once. The host advertises it as `object-cas`.
+`setAtIf(path, name, value, expected)` writes only if the property still equals `expected`, and throws `precondition-failed` otherwise (always, without comparing, for a caller who may write but not read the property); pass `null` to mean "only if absent". The [JavaScript guide](javascript.md#handle-errors) has a complete retry loop. The check and write are atomic on the target object, and the write commits at once. When the target is the verb's own object, a later `get` returns the new value, which replaces an earlier `set` or `remove` of that property by the same call. The host advertises it as `object-cas`.
 
 ### Remove a property
 
-`remove` and `remove_at` are authorized exactly as `set` and `set_at` of the same name, so a verb never removes what its caller could not. Removing a property that is not set succeeds and changes nothing. A `final` property that is set fails with `property-final`. `remove` on the bound object is held until the verb returns and dropped if it fails, and gives `not-found` when the bound object holds no data; `remove_at` commits at the call, as `set_at` does (both are held until success in an HTTP verb and under `atomic-invocation`), and fails with `not-found` when no object is stored at the path, because a removal never creates one. Verbs cannot touch `$` attributes, so a verb cannot remove a policy. A caller who may not read the object gets `not-found` in place of `forbidden`. The host advertises the verb functions as `object-remove`.
+`remove` and `remove_at` are authorized exactly as `set` and `set_at` of the same name, so a verb never removes what its caller could not. Removing a property that is not set succeeds and changes nothing. A `final` property that is set fails with `property-final`, which [ends the call](../authoring-verbs.md#a-refused-write-of-a-declared-property-ends-the-call) even when the verb catches it. `remove` on the bound object is held until the verb returns and dropped if it fails, and gives `not-found` when the bound object holds no data; `remove_at` commits at the call, as `set_at` does (both are held until success in an HTTP verb and under `atomic-invocation`), and fails with `not-found` when no object is stored at the path, because a removal never creates one. One call can hold removals of at most 1,024 distinct names of one object, with 1 MiB of names in all; the next held removal fails with `object-too-large`. Verbs cannot touch `$` attributes, so a verb cannot remove a policy. A caller who may not read the object gets `not-found` in place of `forbidden`. The host advertises the verb functions as `object-remove`.
+
+### Delete an object
+
+`delete` and `delete_at` (feature `object-delete`) delete an object with exactly the authority a data-plane `DELETE` needs for the principal the verb runs as, and answer as it does (`not-found`, `forbidden`, `409` `governing-anchor`). A verb never removes a verb: under strict object binding, deleting an object that a verb definition is anchored to is refused `object-binding` and nothing is deleted. Inside the invocation, `get`, `get_at`, `get_bytes` and `get_bytes_at` of the deleted path answer as for a free path, and a write to it fails with `conflict`. `shape` and `query` read committed state, so they still show the object until the delete commits. `delete` commits when the verb succeeds; `delete_at` commits at the call, or on success in an HTTP verb and under `atomic-invocation`. `remove_bytes` and `remove_bytes_at` clear only an object's binary value and succeed where there is none. If an atomic write set that held a delete is discarded, the call answers `409` `conflict`. Details: [Authoring verbs](../authoring-verbs.md).
 
 ### Record the caller
 
@@ -277,7 +291,7 @@ A string value sorts as a string, so zero-pad numeric strings (`"02"`, not `"2"`
 
 ## Make an invocation atomic
 
-By default, a verb's writes to its own object are held until it returns and dropped if it fails, but each `setAt` to another object commits at the moment it is called, except in an HTTP verb, whose writes all commit together when it returns. A plain verb that fails halfway therefore leaves its earlier `setAt` writes in place. Start the host with `RESTACT_CONSISTENCY=atomic-invocation` and the whole write set of one invocation, on the bound object and on other objects through `setAt` and `removeAt`, commits together when the verb returns, and is discarded if it fails.
+By default, a verb's writes to its own object are held until it returns and dropped if it fails, but each `setAt` to another object commits at the moment it is called, except in an HTTP verb, whose writes all commit together when it returns. A plain verb that fails halfway therefore leaves its earlier `setAt` writes in place. Start the host with `RESTACT_CONSISTENCY=atomic-invocation` and the whole write set of one invocation, on the bound object and on other objects through `setAt`, `removeAt`, `deleteAt` and `removeBytesAt`, commits together when the verb returns, and is discarded if it fails.
 
 This transfer verb writes the source account first and then checks for enough funds:
 
@@ -308,7 +322,7 @@ With `atomic-invocation`:
 
 ```json
 {"from":70,"to":80}
-{"detail":"Error: insufficient funds\n    at invoke (eval_script:7:38)\n","restact_code":"script-error",…}
+{"detail":"a script raised an error that it did not handle","restact_code":"script-error","restact_failure":{"message":"Error: insufficient funds","line":7,"column":38,…},…}
 {"balance":70}
 ```
 

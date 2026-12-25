@@ -67,8 +67,10 @@ Gated. Reads and writes the data properties of the object the verb is bound to, 
 | `set(name, value)` | Write a property of the bound object. Buffered and merged only if the invocation succeeds. | `object-data-access` |
 | `get-at(path, name)` | Read a property of another object. On the bound object's own path (`path()`), a name this invocation wrote or removed reads from its buffer and any other name is read fresh from the store, except that an inherited member of an object this call is still creating reads as `get` does, so a `set-at-if` on it cannot match until the object is stored. | `object-data-read` |
 | `set-at(path, name, value)` | Write a property of another object. Allowed only if the caller could write it through the data plane. | `object-data-access` |
-| `remove(name)` | Remove a property of the bound object, under the authority `set` needs. Removing an unset property succeeds; `not-found` when the bound object holds no data. Buffered and applied only if the invocation succeeds. | `object-remove` |
-| `remove-at(path, name)` | Remove a property of another object. Allowed only if the caller could remove it through the data plane. `not-found` when no object is stored at `path`. | `object-remove` |
+| `remove(name)` | Remove a property of the bound object, under the authority `set` needs. Removing an unset property succeeds; `not-found` when the bound object holds no data. Buffered and applied only if the invocation succeeds. More than 1,024 distinct names, or 1 MiB of names, removed from one object in a call is `object-too-large`. | `object-remove` |
+| `remove-at(path, name)` | Remove a property of another object. Allowed only if the caller could remove it through the data plane. `not-found` when no object is stored at `path`. When it is held until the invocation succeeds (`atomic-invocation`, an HTTP verb), the limit of `remove` applies to each object. | `object-remove` |
+| `delete()` / `delete-at(path)` | Delete the bound object / another object, authorized and refused as a data-plane `DELETE` by the principal the verb runs as. Under strict object binding, refused `object-binding` when a definition is anchored at the object. `not-found` where nothing is stored; a write to a deleted path in the same invocation is `conflict`. | `object-delete` |
+| `remove-bytes()` / `remove-bytes-at(path)` | Remove a binary value only, authorized as `set-bytes`. Succeeds, changing nothing, where there is none; `not-found` where no object is stored. | `object-binary-write` |
 | `set-at-if(path, name, value, expected)` | Write only if the current value equals `expected` (`none` means absent). Atomic compare-and-swap. A caller who may write but not read the property always gets `precondition-failed` and `expected` is never compared. | `object-cas` |
 | `shape()` / `shape-at(path)` | List readable property names, readable child paths and invokable verb names. Examines at most the first 10,000 children in path order, readable or not; page with `query` for all. Reads committed state: writes this invocation still holds are not listed. | `object-data-access` |
 | `get-bytes()` / `get-bytes-at(path)` | Read a stored binary value as a content type and bytes. | `object-binary` |
@@ -79,7 +81,7 @@ Gated. Reads and writes the data properties of the object the verb is bound to, 
 
 A property value is a `property-value` variant (feature `typed-values`): `text(string)` for a JSON string, carried raw, and `json(string)` for any other JSON value as JSON text, which the host emits in RFC 8785 canonical form. A stored string reads as `text`; anything else reads as `json`. On a write, `json` must parse and a number whose value is a whole number must lie within ±(2^53−1) (so `1e21` is refused) and nesting is bounded at 64 levels, else `invalid-input`; `json("null")` is refused with `invalid-input` (a stored property is never null); a `json` payload that parses to a string is stored as that string; the host folds integral doubles to integers and `-0` to `0`. `set-at-if` compares stored forms: `text` byte for byte, `json` by canonical form, and a `text` never equals a `json`. A `query` row's `properties` and `order-value` carry `property-value` too: the order value is `text` for a string, an absent property, or a property the caller may not read on that row (`text("")`), and `json` otherwise. A row whose property the caller may not read sorts as an absent one, ties break by path, and `descending` reverses the whole order. Where the read access depends on the row, a query over more rows than one call examines fails `unsupported-feature`.
 
-`set-at-if` is refused under the `atomic-invocation` consistency level, and the host stops advertising `object-cas` at that level. See [Store and query object data](../guides/object-data.md) and the [features table](features.md).
+`set-at-if` is refused with `unsupported-consistency` under the `atomic-invocation` consistency level, where the host stops advertising `object-cas`, and in an HTTP verb (`http=true`) at every level. See [Store and query object data](../guides/object-data.md) and the [features table](features.md).
 
 ### identity
 
@@ -111,7 +113,7 @@ Needs `event-subscriptions`. See [Schedules and subscriptions](../guides/schedul
 
 ### request and response
 
-Gated by `verb-http-handler`. `request` has `method()` and `header(name)`; `response` has `set-status`, `set-header` and `set-content-type`. A script verb that does not declare itself an HTTP verb (`http=true`) ends the call `500` `trap` on any call of either interface, `method()` included; the same holds for every script verb while the host does not advertise the token. A component that imports either interface without `http=true` is refused at upload (`400` `invalid-input`, naming `http`); while the host does not advertise the token, the import is refused as `disallowed-import`.
+Gated by `verb-http-handler`. `request` has `method()`, `header(name)`, `api-root()` (feature `request-api-root`: the API root's path, `/act` here), `query(name)` (first value or none) and `query-all(name)` (every value in order); the two query reads are the feature `verb-http-query` and fail `invalid-input` for a name the verb did not declare in `request_query`; `response` has `set-status`, `set-header` and `set-content-type`. A script verb that does not declare itself an HTTP verb (`http=true`) ends the call `500` `trap` on any call of either interface, `method()` included; the same holds for every script verb while the host does not advertise the token. A component that imports either interface without `http=true` is refused at upload (`400` `invalid-input`, naming `http`); while the host does not advertise the token, the import is refused as `disallowed-import`.
 
 ### llm
 
@@ -119,7 +121,7 @@ Gated. Present only in the `plugin-llm`, `plugin-object-llm`, `plugin-object-com
 
 | Function | Meaning |
 |---|---|
-| `complete(req)` | One bounded, synchronous, text-only model completion through a connector object. Returns the text, a stop reason, the model that answered and token usage. |
+| `complete(req)` | One bounded, synchronous, text-only model completion through a connector object. Returns the text, whether a non-text block of the response was left out of it (`dropped-content`), a stop reason, the model that answered and token usage. |
 
 A completion request names the connector path, an optional system prompt, a list of role/content messages, and optionally a model, an output-token limit and a temperature (finite, passed to the provider as given). `complete` has side effects, so deploy refuses a `function` verb that imports it. It is also refused under process isolation. Needs `llm-connector`. See [Outbound calls and secrets](../guides/egress.md).
 

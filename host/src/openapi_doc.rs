@@ -126,6 +126,17 @@ fn verb_operation(
                 });
             }
         }
+        // A declared query parameter may repeat. `*` has no OpenAPI form, so the x-restact descriptor carries it alone.
+        for name in h["requestQuery"].as_array().into_iter().flatten().filter_map(|n| n.as_str()).filter(|n| *n != "*")
+        {
+            parameters.push(serde_json::json!({
+                "name": name,
+                "in": "query",
+                "required": false,
+                "schema": { "type": "string" },
+                "description": "may repeat; the verb reads every value"
+            }));
+        }
         for name in h["requestHeaders"].as_array().into_iter().flatten().filter_map(|n| n.as_str()) {
             // OpenAPI 3.1 ignores a header parameter named Accept, Content-Type or Authorization.
             if ["accept", "content-type", "authorization"].iter().any(|r| name.eq_ignore_ascii_case(r)) {

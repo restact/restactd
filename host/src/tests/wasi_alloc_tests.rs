@@ -126,7 +126,7 @@ fn served_len(r: Result<Vec<u8>, InvokeError>, what: &str) -> u32 {
 
 fn assert_refused(r: Result<Vec<u8>, InvokeError>, what: &str) {
     match r {
-        Err(InvokeError::Trap(_)) => {}
+        Err(InvokeError::VerbFailed(f)) if f.code() == "trap" => {}
         // Under process isolation the worker's trap reaches the parent as a `Remote` with code `trap`.
         Err(InvokeError::Remote { code, .. }) if code == "trap" => {}
         other => panic!("{what}: expected the host to refuse with a trap, got {other:?}"),
@@ -344,7 +344,7 @@ fn output_stream_write_is_served_at_the_permit_and_refused_above() {
     let disc = served_len(invoke(&exec, &write_wasm(65_536)), "write of exactly the permit");
     assert_eq!(disc, 0, "a write of exactly the permit is accepted");
     match invoke(&exec, &write_wasm(65_537)) {
-        Err(InvokeError::Trap(_)) => {}
+        Err(InvokeError::VerbFailed(f)) if f.code() == "trap" => {}
         Ok(b) => assert_ne!(
             u32::from_le_bytes(b.as_slice().try_into().unwrap()),
             0,
@@ -513,7 +513,7 @@ fn lowered_stream_write_cap_is_served_at_the_limit_and_refused_above() {
     let exec = limited(|l| l.stream_write_bytes = 1000);
     assert_eq!(served_len(invoke(&exec, &write_wasm(1000)), "write of 1000 at a cap of 1000"), 0);
     match invoke(&exec, &write_wasm(1001)) {
-        Err(InvokeError::Trap(_)) => {}
+        Err(InvokeError::VerbFailed(f)) if f.code() == "trap" => {}
         Ok(b) => assert_ne!(
             u32::from_le_bytes(b.as_slice().try_into().unwrap()),
             0,
@@ -599,6 +599,7 @@ fn a_worker_without_a_cap_variable_refuses_to_start() {
         cmd.env("RESTACT_WORKER", "1")
             .env("RESTACT_DATA_DIR", dir.path())
             .env("RESTACT_ANCESTRY_GUARD", "off")
+            .env("RESTACT_OBJECT_BINDING", "implicit")
             .env("RESTACT_QUOTA_OBJECTS", "off")
             .env("RESTACT_QUOTA_STORAGE_BYTES", "off");
         for (k, v) in WasiLimits::default().as_env() {

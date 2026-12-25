@@ -136,6 +136,7 @@ pub(crate) fn open_backends(
     let store: Arc<dyn Store> = match data_dir {
         Some(dir) => match refuse_old_layout(dir).map(|()| {
             FsStore::open_with_caps(crate::store::fs_store_root(std::path::Path::new(dir)), object_cap, storage_cap)
+                .map(FsStore::with_folding)
         })? {
             Ok(s) => {
                 // The replay log and the identity key are parent-only files at the data-directory root; a live
@@ -1173,7 +1174,7 @@ pub(crate) fn confirm_worker_confinement(
         if probe(&bare).is_ok() {
             tracing::warn!(
                 target: TARGET,
-                "warning: worker confinement: the seccomp socket filter is unavailable ({why}); {}=best-effort runs the workers with Landlock and no socket filter, so a worker can still open UDP, MPTCP and SCTP sockets",
+                "warning: worker confinement: the seccomp socket filter is unavailable ({why}); {}=best-effort runs the workers with Landlock and no socket filter, so a worker can still open UDP, MPTCP and SCTP sockets, start a process and run a program from memory",
                 confine::VARIABLE
             );
             plan = bare;

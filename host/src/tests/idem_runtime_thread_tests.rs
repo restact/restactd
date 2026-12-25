@@ -44,6 +44,11 @@ struct Rec {
     armed: AtomicBool,
     /// Hold the next webhook replay claim at the gate, as `armed` does for an idempotency claim.
     wh_armed: AtomicBool,
+    /// Every webhook start answers that another holder is running the delivery.
+    wh_lose_start: AtomicBool,
+    /// Every webhook claim or start answers that the guard cannot be read or written.
+    wh_claim_down: AtomicBool,
+    wh_start_down: AtomicBool,
     /// Claims whose ck starts with this prefix are held until released (`HOLD` at most, once one has timed out).
     hold: Mutex<Option<String>>,
     /// Hold the next operation create at the gate.
@@ -72,6 +77,9 @@ impl Rec {
             calls: Mutex::new(Vec::new()),
             armed: AtomicBool::new(false),
             wh_armed: AtomicBool::new(false),
+            wh_lose_start: AtomicBool::new(false),
+            wh_claim_down: AtomicBool::new(false),
+            wh_start_down: AtomicBool::new(false),
             hold: Mutex::new(None),
             op_armed: AtomicBool::new(false),
             op_hold: Mutex::new(None),
@@ -211,7 +219,7 @@ impl SharedState for RecShared {
     fn op_get(&self, id: &str, owner: &str) -> Option<OperationView> {
         self.0.inner.op_get(id, owner)
     }
-    fn op_settle(&self, id: &str, outcome: Result<Vec<u8>, serde_json::Value>) {
+    fn op_settle(&self, id: &str, outcome: crate::shared_state::OpOutcome) {
         self.0.note("op_settle");
         self.0.inner.op_settle(id, outcome);
         self.0.ops_settled.fetch_add(1, Ordering::SeqCst);
@@ -233,6 +241,9 @@ impl SharedState for RecShared {
     ) -> crate::webhook_replay::WebhookClaim {
         let r = &self.0;
         r.note("webhook_claim");
+        if r.wh_claim_down.load(Ordering::SeqCst) {
+            return crate::webhook_replay::WebhookClaim::Unavailable;
+        }
         if r.wh_armed.swap(false, Ordering::SeqCst) {
             r.park();
         }
@@ -246,6 +257,12 @@ impl SharedState for RecShared {
         token: &crate::webhook_replay::HolderToken,
     ) -> crate::webhook_replay::WebhookStart {
         self.0.note("webhook_start");
+        if self.0.wh_start_down.load(Ordering::SeqCst) {
+            return crate::webhook_replay::WebhookStart::Unavailable;
+        }
+        if self.0.wh_lose_start.load(Ordering::SeqCst) {
+            return crate::webhook_replay::WebhookStart::InFlight;
+        }
         self.0.inner.webhook_start(id, token)
     }
     fn webhook_accept(&self, id: &crate::webhook_replay::ReplayId, token: &crate::webhook_replay::HolderToken) -> bool {
@@ -1142,13 +1159,60 @@ fn async_start_and_operation_create_off_runtime_thread_cases() {
     );
 }
 
+/// A replay guard that cannot be written at the claim, or at the start, refuses the delivery 503 with the audit
+/// reason, runs nothing and keeps no claim, so a resend runs once the store is back.
+async fn a_delivery_the_replay_guard_cannot_record_is_unavailable_and_its_resend_runs() {
+    use tracing_subscriber::layer::SubscriberExt as _;
+    let layer = crate::telemetry::test_capture::CaptureLayer::new();
+    let _guard = tracing::subscriber::set_default(tracing_subscriber::registry().with(layer.clone()));
+    tracing::callsite::rebuild_interest_cache();
+    for be in [Be::InProc, Be::Proc] {
+        for at_start in [false, true] {
+            let at = if at_start { "start" } else { "claim" };
+            let Some((rig, rec, g)) = wh_host(be, None).await else { return };
+            let down = if at_start { &rec.wh_start_down } else { &rec.wh_claim_down };
+            down.store(true, Ordering::SeqCst);
+
+            let r = wh_deliver(&rig.st, &g, at).await;
+            assert_wh_refused(&r, StatusCode::SERVICE_UNAVAILABLE, "unavailable", &format!("[{be:?}] {at}"));
+            assert_eq!(rec.has("webhook_start"), at_start, "[{be:?}] {at}");
+            let want = format!("webhook-audit: reason=guard-full scheme=github route={}", g.route);
+            let lines: Vec<String> = layer
+                .events()
+                .iter()
+                .filter(|e| e.target == crate::telemetry::facade::TARGET_WEBHOOK_AUDIT)
+                .filter_map(|e| e.fields.get("message").cloned())
+                .filter(|l| l.ends_with(&g.route))
+                .collect();
+            assert_eq!(lines.last(), Some(&want), "[{be:?}] {at}: {lines:?}");
+
+            down.store(false, Ordering::SeqCst);
+            let r = wh_deliver(&rig.st, &g, at).await;
+            assert_eq!(r.status, StatusCode::OK, "[{be:?}] {at}: {}", r.text);
+            // The verb counts its runs on the object, so the refused delivery ran nothing.
+            assert!(r.text.contains("ran:1"), "[{be:?}] {at}: {}", r.text);
+        }
+    }
+}
+
 #[test]
 fn webhook_delivery_off_runtime_thread_cases() {
     crate::tests::test_support::run_isolated_async_cases!(
         unpaused;
+        a_delivery_the_replay_guard_cannot_record_is_unavailable_and_its_resend_runs,
         a_verified_delivery_makes_no_webhook_store_call_on_the_runtime_thread,
         a_delivery_aborted_mid_claim_leaves_its_identity_claimable,
         a_delivery_the_claim_limiter_cannot_admit_is_refused_and_claims_nothing,
         a_delivery_refused_after_its_claim_has_released_it_before_it_answers,
     );
+}
+
+/// A delivery whose claim another holder took before the verb started is the in-flight answer too.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_delivery_whose_claim_is_taken_before_its_start_is_request_in_flight() {
+    let Some((rig, rec, g)) = wh_host(Be::InProc, None).await else { return };
+    rec.wh_lose_start.store(true, Ordering::SeqCst);
+    let r = wh_deliver(&rig.st, &g, "lost").await;
+    assert!(rec.has("webhook_start"), "the start never reached the replay guard");
+    assert_wh_refused(&r, StatusCode::CONFLICT, "request-in-flight", "a delivery that lost its claim at the start");
 }

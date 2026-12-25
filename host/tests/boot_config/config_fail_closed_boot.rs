@@ -9,10 +9,11 @@
 //!
 //! Run with `cargo test -p restactd --test boot_config -- config_fail_closed_boot::`.
 
+use crate::kill_on_drop::{KillOnDrop, SpawnOwned};
 use crate::private_tempdir;
 
 use std::io::Read;
-use std::process::{Child, Command, Stdio};
+use std::process::{Command, Stdio};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -40,7 +41,7 @@ const AUTH_VARS: [&str; 14] = [
     "RESTACT_EGRESS_CONNECTOR_PREFIX",
 ];
 
-fn spawn<V: AsRef<std::ffi::OsStr>>(data: &std::path::Path, env: &[(&str, V)]) -> Child {
+fn spawn<V: AsRef<std::ffi::OsStr>>(data: &std::path::Path, env: &[(&str, V)]) -> KillOnDrop {
     let mut c = Command::new(env!("CARGO_BIN_EXE_restactd"));
     for v in AUTH_VARS {
         c.env_remove(v);
@@ -49,7 +50,7 @@ fn spawn<V: AsRef<std::ffi::OsStr>>(data: &std::path::Path, env: &[(&str, V)]) -
     for (k, v) in env {
         c.env(k, v);
     }
-    c.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().expect("spawn restactd")
+    c.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn_owned().expect("spawn restactd")
 }
 
 fn drain(mut stream: impl Read + Send + 'static) -> (Log, std::thread::JoinHandle<()>) {

@@ -6,7 +6,8 @@
 # configuration is the same. Each group is independent: a host that fails to boot fails its group and the run
 # goes on to the summary.
 #   unauthenticated hosts (in-process, process isolation, atomic-invocation), sharing one boot per backend:
-#     object path cap (1024 bytes, data plane and verb tier, events at the cap), the playground CORS preset
+#     object path cap (1024 bytes, data plane and verb tier, events at the cap), the depth limit on a new object's
+#     path (32 segments), the playground CORS preset
 #     (ADR-0194), queued promise work in a JS verb (ADR-0024)
 #   HS256 hosts (in-process, process isolation, atomic-invocation, both): only the host attests host codes
 #     (ADR-0147), and the invocation write scope (ADR-0187): the direct cells on every backend and consistency
@@ -90,7 +91,8 @@ boot_same() {
 boot() { stop_host; [ -n "$DATA" ] && rm -rf "$DATA"; DATA="$(mktemp -d "${TMPDIR:-/tmp}/restact-verb-contract.XXXXXX")"; boot_same "$@"; }
 # Each HS256 group gets the environment its checks need and no other: the attested-codes cells set the tick variable (and
 # read the host's environment back) so the guest is shown not to see it; the write-scope cells need MCP on and the caller shares lifted.
-ATT_ENV=(RESTACT_JWT_SECRET="$SECRET" RESTACT_JS_MAX_TICKS=1 RESTACT_PY_RUNNER_WASM="$PY_RUNNER")
+# rmcp=trace asks for the MCP library's message dumps, which the host never writes (the fd cells read the log).
+ATT_ENV=(RESTACT_JWT_SECRET="$SECRET" RESTACT_MCP=1 RESTACT_LOG='warn,restactd=info,restact.=info,rmcp=trace' RESTACT_JS_MAX_TICKS=1 RESTACT_PY_RUNNER_WASM="$PY_RUNNER")
 WS_ENV=(RESTACT_JWT_SECRET="$SECRET" RESTACT_MCP=1 RESTACT_MAX_INFLIGHT_ANONYMOUS=off RESTACT_MAX_WASM_INFLIGHT_PER_PRINCIPAL=off)
 start_att() { boot "${ATT_ENV[@]}" "$@"; }
 start_ws() { boot "${WS_ENV[@]}" "$@"; }
@@ -190,6 +192,69 @@ setbytesat $at text/plain x")"
   want "[$p] control: set-bytes-at at the cap works"      'ok' "$(printf '%s\n' "$g" | sed -n 6p)"
 }
 
+
+# ---- object path depth (restactd#2334) ----------------------------------------------------------------
+# deep_of ROOT N: a path of exactly N segments under ROOT.
+deep_of() { local p="$1" i; for ((i = 1; i < $2; i++)); do p="$p/s"; done; printf '%s' "$p"; }
+# too_deep DESC CURL-ARGS...: 400 invalid-input, the detail names the limit of 32 and not the path.
+too_deep() {
+  local d="$1"; shift; local out c g
+  out="$(curl -gs -w '\n%{http_code}' "$@")"; c="${out##*$'\n'}"; g="${out%$'\n'*}"
+  if [ "$c" = 400 ] && case "$g" in *invalid-input*) true;; *) false;; esac \
+    && printf '%s' "$g" | grep -Eq '(^|[^0-9a-z])32([^0-9a-z]|$)' && case "$g" in */s/s/*) false;; *) true;; esac; then
+    ok "$d (400 invalid-input naming 32)"
+  else bad "$d - wanted 400 invalid-input naming 32 and no path, got $c: ${g:0:200}"; fi
+}
+# line_too_deep DESC LINE: the same for one line of the probe's answer.
+line_too_deep() {
+  case "$2" in
+    ERR:invalid-input:*32*) case "$2" in */s/s/*) bad "$1 - the refusal echoes the path";; *) ok "$1";; esac;;
+    *) bad "$1 - wanted ERR:invalid-input naming 32, got '${2:0:200}'";;
+  esac
+}
+dp_deploy() { code "$1" 201 -X POST -H 'Content-Type: application/wasm' --data-binary @"$PC_PROBE" "$B/act/modules?verb=$2/%7Bid%7D:wrun&kind=action&exec=public&object=allow&$WALL"; }
+
+depth_cells() {
+  local p="$1" t at over bin g route
+  t="dp$p$$"; at="$(deep_of "$t-at" 32)"; over="$(deep_of "$t-over" 33)"; bin="$(deep_of "$t-bin" 33)"
+
+  say "[$p] a new object deeper than 32 segments is refused on the data plane"
+  too_deep "[$p] PUT of 33 segments" -X PUT -H "$JA" -d '{"k":"v"}' "$B/act/$over"
+  too_deep "[$p] binary PUT of 33 segments" -X PUT -H 'Content-Type: image/png' --data-binary 'bytes' "$B/act/$bin"
+  code "[$p] the refused object was not stored" 404 "$B/act/$over"
+  code "[$p] the refused binary object was not stored" 404 "$B/act/$bin"
+  code "[$p] control: PUT of 32 segments creates" 201 -X PUT -H "$JA" -d '{"k":"1"}' "$B/act/$at"
+  code "[$p] control: and changes" 204 -X PUT -H "$JA" -d '{"k":"2"}' "$B/act/$at"
+  code "[$p] control: and deletes" 204 -X DELETE "$B/act/$at"
+
+  say "[$p] a verb creating another object deeper than 32 segments is refused"
+  dp_deploy "[$p] deploy the probe as $t/{id}:wrun" "$t"
+  code "[$p] seed $t/home" 201 -X PUT -H "$JA" -d '{"a":"1"}' "$B/act/$t/home"
+  g="$(run_probe "$t/home" "multi
+setat $over k v
+setbytesat $bin text/plain x
+setat $at k v
+setat /$over k v")"
+  line_too_deep "[$p] set-at of 33 segments" "$(printf '%s\n' "$g" | sed -n 1p)"
+  line_too_deep "[$p] set-bytes-at of 33 segments" "$(printf '%s\n' "$g" | sed -n 2p)"
+  want "[$p] control: set-at of 32 segments" 'ok' "$(printf '%s\n' "$g" | sed -n 3p)"
+  line_too_deep "[$p] set-at of 33 segments behind a leading slash" "$(printf '%s\n' "$g" | sed -n 4p)"
+  code "[$p] set-at stored nothing" 404 "$B/act/$over"
+  code "[$p] set-bytes-at stored nothing" 404 "$B/act/$bin"
+
+  say "[$p] a verb creating the object it is bound to, deeper than 32 segments, is refused"
+  route="$(deep_of "$t-bound" 32)"
+  dp_deploy "[$p] deploy the probe on a 33-segment route" "$route"
+  g="$(run_probe "$route/x" "multi
+set k v")"
+  line_too_deep "[$p] set on the bound object of 33 segments" "$(printf '%s\n' "$g" | sed -n 1p)"
+  code "[$p] the bound write stored nothing" 404 "$B/act/$route/x"
+  route="$(deep_of "$t-boundat" 31)"
+  dp_deploy "[$p] control: deploy the probe on a 32-segment route" "$route"
+  want "[$p] control: set on the bound object of 32 segments" 'ok' "$(run_probe "$route/x" "multi
+set k v")"
+  body "[$p] control: it is stored" '"k":"v"' "$B/act/$route/x"
+}
 
 # ---- playground CORS preset ------------------------------------------------------------------------
 # hdrs <curl args>: the response head with header names lower-cased and CR stripped.
@@ -476,7 +541,7 @@ jp_cells() {
 
 # ---- only the host attests host codes ---------------------------------------------------------------
 # Reserved codes a verb may not raise. Each is a host-attested status or header source.
-RESERVED="unauthorized quota cpu-budget timeout unavailable memory-limit composition-cycle unsupported-feature egress-denied secret-denied object-too-large precondition-failed property-final forbidden-side-effect internal invalid-component payload-too-large invalid-source application-error invalid-verb-response signature-invalid"
+RESERVED="unauthorized quota cpu-budget timeout unavailable memory-limit composition-cycle unsupported-feature egress-denied secret-denied object-too-large precondition-failed property-final forbidden-side-effect internal invalid-component payload-too-large invalid-source application-error invalid-verb-response signature-invalid request-in-flight trap"
 
 # call_raise <label> <verb-url> <input> <code>: POST, then assert the answer is the verb's own
 # error. The headers land in $HDR and the body in $BODY.
@@ -500,7 +565,8 @@ att_wasm_cells() {
   curl -gsf -o /dev/null -H "$AH" -X POST -H 'Content-Type: application/wasm' --data-binary @"$ATT_PROBE" \
     "$B/act/modules?verb=$p/%7Bid%7D:wrun&kind=action&exec=public&object=allow&$WALL" && ok "[$p] deploy the probe" || { bad "[$p] probe deploy failed"; return; }
   curl -gsf -o /dev/null -H "$AH" -X PUT -H "$JA" -d '{"a":"1"}' "$B/act/$p/o" || bad "[$p] seed object"
-  for c in $RESERVED; do
+  # script-error is a script runner's own report, so only a compiled verb can forge it.
+  for c in $RESERVED script-error; do
     call_raise "[$p]" "$B/act/$p/o:wrun" "raise $c forged by the verb" "$c"
     case "$BODY" in
       *'"restact_code":"invalid-input"'*"$c"*|*"$c"*'"restact_code":"invalid-input"'*) ok "[$p] $c: invalid-input, detail names the attempted code" ;;
@@ -603,7 +669,146 @@ att_host_env_cap_cell() {
   case "$body" in *499999500000*) ok "[$p] ...with its value" ;; *) bad "[$p] busy lost its value ($body)" ;; esac
 }
 
+# ---- who is shown restact_failure (ADR-0214) -------------------------------------------------------
+# fd_answer <route> [curl args...]: status, header fields (less Date) and body of one POST.
+fd_answer() { local route="$1"; shift; curl -gs -i -X POST "$@" -H 'Content-Type: text/plain' --data-binary x "$B/act/$route" | tr -d '\r' | grep -vi '^date:'; }
+# fd_refused <label> <route> <twin-route> [curl args...]: nothing of the failure, and the answer of a verb that failed with other text.
+fd_refused() { local label="$1" a b; a="$(fd_answer "$2" "${@:4}")"; b="$(fd_answer "$3" "${@:4}")"
+  case "$a" in *"$FD_MARK"*|*restact_failure*) bad "$label: shows the failure: $a" ;; *'"restact_code":'*) ok "$label: shows nothing of the failure" ;; *) bad "$label: no failure answer: $a" ;; esac
+  [ "$a" = "$b" ] && ok "$label: the same bytes for a verb with other text" || bad "$label: answers differ: [$a] [$b]"
+}
+# fd_member <label> <route> <failed-route> [curl args...]: the member names the failed verb and holds the text.
+fd_member() { local label="$1" got; req -X POST "${@:4}" -H 'Content-Type: text/plain' --data-binary x "$B/act/$2"
+  got="$(printf '%s' "$BODY" | python3 -c 'import json,sys
+m = json.load(sys.stdin).get("restact_failure") or {}
+print((m.get("source") or {}).get("name"), m.get("message"))' 2>/dev/null)"
+  case "$got" in "$3 "*"$FD_MARK"*) ok "$label: the member names $3 and holds the text" ;; *) bad "$label: wanted the member of $3, got $ST $BODY" ;; esac
+  case "$(tr -d '\r' <"$HDR" | grep -i '^cache-control:')" in *no-store*) ok "$label: the answer is not stored" ;; *) bad "$label: no Cache-Control: no-store" ;; esac
+}
+FD_MARK=fd-matrix-runtime-text
+# fd_start <route> [curl args...]: run it respond-async and wait; OP = the operation's name.
+OP=
+fd_start() { local route="$1" i; shift
+  req -X POST "$@" -H 'Prefer: respond-async' -H 'Content-Type: text/plain' --data-binary x "$B/act/$route"
+  OP="$(printf '%s' "$BODY" | python3 -c 'import json,sys; print(json.load(sys.stdin).get("name") or "")' 2>/dev/null)"
+  [ "$ST" = 202 ] && [ -n "$OP" ] || { bad "respond-async $route wanted 202, got $ST $BODY"; return 1; }
+  for i in $(seq 1 200); do
+    req "$@" "$B/$OP"
+    case "$BODY" in *'"done":true'*) return 0 ;; esac
+    sleep 0.05
+  done
+  bad "$OP never settled: $ST $BODY"; return 1
+}
+# fd_entry <name>: the entry of that operation in the listing on stdin.
+fd_entry() { python3 -c 'import json,sys
+for o in json.load(sys.stdin).get("operations", []):
+    if o["name"] == sys.argv[1]: print(json.dumps(o))' "$1" 2>/dev/null; }
+# fd_op_member <label> <route> <failed-route> [curl args...]: the poll and the listing carry the member.
+fd_op_member() { local label="$1" route="$2" failed="$3" got how; shift 3
+  fd_start "$route" "$@" || return
+  for how in poll list; do
+    if [ "$how" = poll ]; then req "$@" "$B/$OP"; got="$BODY"; else req "$@" "$B/operations"; got="$(printf '%s' "$BODY" | fd_entry "$OP")"; fi
+    case "$(printf '%s' "$got" | python3 -c 'import json,sys
+m = json.load(sys.stdin)["error"].get("restact_failure") or {}
+print((m.get("source") or {}).get("name"), m.get("message"))' 2>/dev/null)" in
+      "$failed "*"$FD_MARK"*) ok "$label ($how): the member names $failed and holds the text" ;; *) bad "$label ($how): wanted the member of $failed, got $ST $got" ;; esac
+    case "$(tr -d '\r' <"$HDR" | grep -i '^cache-control:')" in *no-store*) ok "$label ($how): the answer is not stored" ;; *) bad "$label ($how): no Cache-Control: no-store" ;; esac
+  done
+}
+# fd_op_refused <label> <route> <twin-route> [curl args...]: the operation reads nothing of the failure.
+fd_op_refused() { local label="$1" one="$2" two="$3" a b listed; shift 3
+  fd_start "$one" "$@" || return
+  a="${BODY//"$OP"/OP}"
+  req "$@" "$B/operations"; listed="$(printf '%s' "$BODY" | fd_entry "$OP")"
+  case "$a$listed" in *"$FD_MARK"*|*restact_failure*) bad "$label: shows the failure: $a $listed" ;; *'"restact_code":'*'"restact_code":'*) ok "$label: poll and list show nothing of the failure" ;; *) bad "$label: no failure in the operation: $a $listed" ;; esac
+  fd_start "$two" "$@" || return
+  b="${BODY//"$OP"/OP}"
+  [ "$a" = "$b" ] && ok "$label: the same poll for a verb with other text" || bad "$label: polls differ: [$a] [$b]"
+}
+# fd_mcp <auth-header> <tool> <args-json>: one tools/call; an empty header is an anonymous caller.
+fd_mcp() { local extra=(); [ -n "$1" ] && extra=(-H "$1")
+  req "${extra[@]}" -H "$JA" -H 'Accept: application/json, text/event-stream' -H 'MCP-Protocol-Version: 2025-11-25' \
+    -X POST -d "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"$2\",\"arguments\":$3}}" "$B/mcp"; }
+# fd_mcp_member <label> <auth-header> <tool> <args-json> <failed-route>: the problem holds the member, and the text repeats it.
+fd_mcp_member() { local got
+  fd_mcp "$2" "$3" "$4"
+  got="$(printf '%s' "$BODY" | python3 -c 'import json,sys
+r = json.load(sys.stdin)["result"]
+s = r["structuredContent"]
+m = (s.get("error") or s).get("restact_failure") or {}
+print((m.get("source") or {}).get("name"), json.loads(r["content"][0]["text"]) == s, m.get("message"))' 2>/dev/null)"
+  case "$got" in "$5 True "*"$FD_MARK"*) ok "$1: the member names $5, in both forms" ;; *) bad "$1: wanted the member of $5, got $ST $BODY" ;; esac
+}
+# fd_mcp_refused <label> <auth-header> <tool> <args-json>: the failure is reported and nothing of it shown.
+fd_mcp_refused() { fd_mcp "$2" "$3" "$4"
+  case "$BODY" in *"$FD_MARK"*|*restact_failure*) bad "$1: shows the failure: $BODY" ;; *'"restact_code":'*) ok "$1: shows nothing of the failure" ;; *) bad "$1: no failure answer: $ST $BODY" ;; esac
+}
+# fd_no_store <label>: the answer in $HDR carries exactly one Cache-Control, `no-store`.
+fd_no_store() { local got; got="$(tr -d '\r' <"$HDR" | grep -i '^cache-control:' | cut -d' ' -f2-)"
+  [ "$got" = no-store ] && ok "$1: Cache-Control is no-store" || bad "$1: wanted Cache-Control no-store, got '$got'"
+}
+fd_throw() { printf 'function invoke(i){ throw new Error("%s"); }' "$1"; }
+fd_matrix() {
+  local p="fd$1" x
+  if [ ! -f "$JS_RUNNER" ]; then [ "${RESTACT_REQUIRE_JS:-0}" = 1 ] && bad "[$p] $JS_RUNNER missing but the js tier is required"; return; fi
+  command -v python3 >/dev/null 2>&1 || { echo "  (skip) [$p] needs python3"; return; }
+  say "[$p] who is shown a failed verb's message"
+  for x in a b; do
+    local text="$FD_MARK"; [ "$x" = b ] && text="$FD_MARK-and-other-text"
+    dep js "$AH" "$p-$x:run" action "$(fd_throw "$text")"
+    dep js "$BH" "$p-c$x:run" action "$(fd_throw "$text")"
+    dep js "$AH" "$p-r$x:run" action "function invoke(i){ return compose(\"$p-c$x:run\"); }" "&calls=$p-c$x:run"
+    put_obj "$AH" "$p-o$x" "{\"secret\":\"$text\"}"
+    dep js "$AH" "$p-o$x:peek" action 'function invoke(i){ throw new Error(obj.get("secret")); }'
+    req -H "$AH" -X PUT -H "$JA" -d '{"write":["owner","sub:bob"],"execute":["public"]}' "$B/act/$p-o$x:peek/policy"; want_2xx "[$p] bob may write $p-o$x:peek"
+    dep js "$AH" "$p-l$x:run" action "function invoke(i){ return compose(\"$p-o$x:peek\"); }" "&runs_as=owner&calls=$p-o$x:peek"
+  done
+  fd_refused "[$p] bob on alice's verb" "$p-a:run" "$p-b:run" -H "$BH"
+  fd_refused "[$p] anonymous on alice's verb" "$p-a:run" "$p-b:run"
+  fd_member  "[$p] alice on her verb" "$p-a:run" "$p-a:run" -H "$AH"
+  # The verb that failed decides, not the one the request named.
+  fd_refused "[$p] alice, whose verb composes bob's" "$p-ra:run" "$p-rb:run" -H "$AH"
+  fd_refused "[$p] anonymous on the composing verb" "$p-ra:run" "$p-rb:run"
+  fd_member  "[$p] bob, who owns the callee" "$p-ra:run" "$p-ca:run" -H "$BH"
+  # On lent authority the callee read alice's private value, so bob's write grant on it is not enough.
+  fd_refused "[$p] bob, a writer of a callee run on lent authority" "$p-la:run" "$p-lb:run" -H "$BH"
+  fd_member  "[$p] alice, who owns the lent callee" "$p-la:run" "$p-oa:peek" -H "$AH"
+
+  # An operation keeps the failure and tests whoever reads it.
+  fd_op_member  "[$p] async, alice on her verb" "$p-a:run" "$p-a:run" -H "$AH"
+  fd_op_refused "[$p] async, bob on alice's verb" "$p-a:run" "$p-b:run" -H "$BH"
+  fd_op_refused "[$p] async, alice whose verb composes bob's" "$p-ra:run" "$p-rb:run" -H "$AH"
+  fd_op_member  "[$p] async, bob who owns the callee" "$p-ra:run" "$p-ca:run" -H "$BH"
+  fd_op_refused "[$p] async, bob on lent authority" "$p-la:run" "$p-lb:run" -H "$BH"
+  fd_op_member  "[$p] async, alice who owns the lent callee" "$p-la:run" "$p-oa:peek" -H "$AH"
+  # The /mcp endpoint answers the same callers the same way.
+  fd_mcp_member  "[$p] mcp, alice on her verb" "$AH" call_action "{\"route\":\"$p-a:run\"}" "$p-a:run"
+  fd_no_store    "[$p] mcp, alice on her verb"
+  fd_mcp_member  "[$p] mcp, bob who owns the callee" "$BH" call_action "{\"route\":\"$p-ra:run\"}" "$p-ca:run"
+  fd_mcp_refused "[$p] mcp, bob on alice's verb" "$BH" call_action "{\"route\":\"$p-a:run\"}"
+  fd_mcp_refused "[$p] mcp, anonymous on alice's verb" "" call_action "{\"route\":\"$p-a:run\"}"
+  fd_mcp_refused "[$p] mcp, alice whose verb composes bob's" "$AH" call_action "{\"route\":\"$p-ra:run\"}"
+  fd_mcp_refused "[$p] mcp, bob on lent authority" "$BH" call_action "{\"route\":\"$p-la:run\"}"
+  if fd_start "$p-a:run" -H "$AH"; then
+    fd_mcp_member "[$p] mcp get_operation, alice on her verb" "$AH" get_operation "{\"name\":\"$OP\"}" "$p-a:run"
+  fi
+  if fd_start "$p-ra:run" -H "$AH"; then
+    fd_mcp_refused "[$p] mcp get_operation, alice whose verb composes bob's" "$AH" get_operation "{\"name\":\"$OP\"}"
+  fi
+  grep -aq 'response message' "$LOG" && ok "[$p] mcp, control: the library's verbose lines are on" || bad "[$p] mcp, the log shows no library line, so it proves nothing"
+  grep -aqF "$FD_MARK" "$LOG" && bad "[$p] mcp, the runtime's text is in the host log" || ok "[$p] mcp, the runtime's text is not in the host log"
+  # Replaced code: the operation that was described no longer is.
+  if fd_start "$p-a:run" -H "$AH"; then
+    case "$BODY" in *restact_failure*) ok "[$p] async, described before the code is replaced" ;; *) bad "[$p] async, wanted the member before the replacement: $BODY" ;; esac
+    req -H "$AH" -X PUT -H 'Content-Type: text/javascript' --data-binary 'function invoke(i){ return 1; }' "$B/act/$p-a:run/code"; want_2xx "[$p] alice replaces $p-a:run"
+    req -H "$AH" "$B/$OP"
+    case "$ST:$BODY" in 200:*"$FD_MARK"*|200:*restact_failure*) bad "[$p] async, replaced code is described: $BODY" ;; 200:*'"restact_code":'*) ok "[$p] async, replaced code is not described" ;; *) bad "[$p] async, poll after the replacement: $ST $BODY" ;; esac
+  fi
+}
+
+
 att_matrix() {
+  fd_matrix "$1"
   att_wasm_cells "$1"; att_runner_cells "$1" js; att_runner_cells "$1" py
   att_own_refusals "$1/wasm"
   att_host_env_cap_cell "$1"
@@ -923,6 +1128,42 @@ S((info[4][0], port), H).serve_forever()
 }
 
 
+# ---- policy write over a call edge that has become invalid -----------------------------------------
+# The write re-validates the stored code, so a callee since redeployed as an action refuses it as a deploy would.
+pg_dep() { # route kind query source
+  curl -gs -w '\n%{http_code}' -X POST -H "$JSCT" --data-binary "$4" "$B/act/modules?verb=$1&kind=$2&lang=text/javascript&exec=public&$WALL$3"
+}
+policy_graph_cells() { # <label> [KEY=VAL...]
+  local p="$1"; shift
+  [ "$HAVE_JS" = 1 ] || { echo "  (skip) [$p] the policy-write cells need the JS runner"; return 0; }
+  say "[$p] a policy write over a call edge that became invalid"
+  boot RESTACT_VERB_HTTP_HANDLERS=1 "$@" || return 1
+  local shape kind q src method n got detail t="pg$p$$" fn='function invoke(i){ return "answer"; }'
+  for shape in function:function http-action:action http-function:function; do
+    n="$t${shape%%:*}"; n="${n//-/}"; kind="${shape#*:}"; q=; src="$fn"; method=GET
+    case "$shape" in http-*) q='&http=true'; src='function handle(i){ return {status: 200, body: "answer"}; }';; esac
+    [ "$kind" = action ] && method=POST
+    got="$(pg_dep "$n:callee" function '' "$fn")"; want "[$p] $shape: deploy the callee" 201 "${got##*$'\n'}"
+    got="$(pg_dep "$n:caller" "$kind" "$q&calls=$n:callee" "$src")"; want "[$p] $shape: deploy the caller" 201 "${got##*$'\n'}"
+    code "[$p] $shape: the policy write over a sound edge" 204 -X PUT -H "$JA" -d '{"execute":["public"]}' "$B/act/$n:caller/policy"
+    got="$(pg_dep "$n:callee" action '' "$fn")"; want "[$p] $shape: the callee becomes an action" 201 "${got##*$'\n'}"
+    got="$(pg_dep "$n:other" "$kind" "$q&calls=$n:callee" "$src")"; want "[$p] $shape: a deploy with that edge is 400" 400 "${got##*$'\n'}"
+    detail="$(printf '%s' "${got%$'\n'*}" | sed -n 's/.*"detail":"\([^"]*\)".*/\1/p')"
+    [ -n "$detail" ] && ok "[$p] $shape: the deploy names a detail" || bad "[$p] $shape: no detail in $got"
+    req -X PUT -H "$JA" -d '{"execute":["sub:carol"]}' "$B/act/$n:caller/policy"
+    want_status "[$p] $shape: the policy write is refused as that deploy is" 400
+    want "[$p] $shape: the code is invalid-call-graph" '"restact_code":"invalid-call-graph"' "$BODY"
+    want "[$p] $shape: the detail is the deploy's" "\"detail\":\"${detail:-no-detail}\"" "$BODY"
+    want "[$p] $shape: the detail names the callee" "$n:callee" "$BODY"
+    hdr_has retry-after && bad "[$p] $shape: a retry cannot succeed, yet Retry-After was sent" || ok "[$p] $shape: no Retry-After"
+    nbody "[$p] $shape: the stored policy is unchanged" carol "$B/act/$n:caller/policy"
+    body "[$p] $shape: the verb still answers" answer -X "$method" "$B/act/$n:caller"
+    got="$(pg_dep "$n:callee" function '' "$fn")"; want "[$p] $shape: the callee is a function again" 201 "${got##*$'\n'}"
+    code "[$p] $shape: the same write succeeds" 204 -X PUT -H "$JA" -d '{"execute":["public"]}' "$B/act/$n:caller/policy"
+  done
+  stop_host
+}
+
 # ---- real quota 429 keeps Retry-After --------------------------------------------------------------
 quota_429() { # <label> [KEY=VAL...]
   local iso="$1"; shift
@@ -1199,21 +1440,159 @@ secret_seal_cells() { # <label> [KEY=VAL...]
   done
 }
 
+# ---- the seal name off the mount ----------------------------------------------------------------------
+# While a mount is set `seal` is reserved at every path (ADR-0087): off the mount it is 404, whatever is stored.
+want_not_found() {
+  case "$ST:$BODY" in 404:*'"restact_code":"not-found"'*) ok "$1 -> 404 not-found" ;; *) bad "$1: wanted 404 not-found, got $ST $BODY" ;; esac
+}
+seal_off_mount_cells() { # <label> [KEY=VAL...]
+  local p="$1"; shift
+  if [ "$HAVE_JS" != 1 ]; then echo "  (skip) [$p] seal off the mount cells need $JS_RUNNER"; return; fi
+  local sec="$RUN_DIR/seal-off-$p.json" k="sk-test-offmount-$p" path what n=0
+  local stored="sm/1/notes/stored" none="sm/1/none/x"
+  printf '{}' >"$sec"; chmod 600 "$sec"
+  start_ws "$@" || return 1
+  dep js "$AH" "$stored:seal" action 'function invoke(i){ return "stored-ran"; }'
+  act "$AH" "$stored:seal" x; want_status "[$p] control: with no mount the stored seal runs" 200
+  boot_same "${WS_ENV[@]}" RESTACT_SECRETS_URL="file:$sec" RESTACT_SECRETS_MOUNT='sm/{sm}/secrets/{name}' RESTACT_LOG=trace "$@" || return 1
+  for path in "$stored" "$none"; do
+    n=$((n + 1)); what=stored; [ "$path" = "$none" ] && what="nothing stored"
+    seal_req "$AH" "$path" "{\"value\":\"$k-$n\"}" -H "Idempotency-Key: \"off-$p-$n\"" -H 'Prefer: respond-async'
+    want_not_found "[$p] a call off the mount with both fields ($what)"
+    req -H "$AH" "$B/act/$path:seal?value=$k-$n"; want_not_found "[$p] GET off the mount ($what)"
+    in_files "$k-$n" "$LOG" && bad "[$p] the off-mount value is in the host log ($what)" || ok "[$p] the off-mount value is not in the host log ($what)"
+    in_files "$k-$n" "$DATA" && bad "[$p] the off-mount value is in the data directory ($what)" || ok "[$p] the off-mount value is not in the data directory ($what)"
+    dep js "$AH" "sealoff$p$n:act" action "$COMPOSER" "&calls=$path:seal"
+    act "$AH" "sealoff$p$n:act" "$path:seal x"; want_not_found "[$p] a composed call off the mount ($what)"
+  done
+  [ "$(cat "$sec")" = '{}' ] && ok "[$p] nothing off the mount reached the secrets backend" || bad "[$p] the secrets backend changed"
+}
+
+# ---- nothing is written below a secrets mount path ----------------------------------------------------
+BELOW_TEXT="an object cannot be written below a secrets mount path; a secret's name has no '/', and its value is sent to the 'seal' verb"
+want_below() { # <label> [status]: 400 from the data plane; a verb that does not handle the refusal answers 422
+  if [ "${2:-400}" = 400 ]; then want_400 "$1"; else
+    case "$ST:$BODY" in "$2":*'"restact_code":"invalid-input"'*) ok "$1 -> $2 invalid-input" ;; *) bad "$1: wanted $2 invalid-input, got $ST $BODY" ;; esac
+  fi
+  case "$BODY" in *"$BELOW_TEXT"*) ok "$1: the refusal says why" ;; *) bad "$1: not the refusal: $BODY" ;; esac
+}
+below_slot_cells() { # <label> [KEY=VAL...]
+  local p="$1"; shift
+  local sec="$RUN_DIR/below-$p.json" deep="sm/1/secrets/s/deep" k="sk-test-below-$p"
+  local mount=(RESTACT_SECRETS_URL="file:$sec" RESTACT_SECRETS_MOUNT='sm/{sm}/secrets/{name}')
+  printf '{}' >"$sec"; chmod 600 "$sec"
+  # Stored before the mount is configured, so the second boot is one over data already below a slot.
+  start_ws "$@" || return 1
+  put_obj "$AH" "$deep" '{"note":"already-here","$policy":{"read":["public"],"write":["owner"],"delete":["owner"]}}'
+  boot_same "${WS_ENV[@]}" "${mount[@]}" RESTACT_LOG=trace RESTACT_ACCESS_LOG=1 "$@" || return 1
+  get_has "[$p] an object already below a slot is read" "$AH" "$deep" "already-here"
+
+  req -H "$AH" -X PUT -H "$JA" -d "{\"value\":\"$k-1\"}" "$B/act/$deep"; want_below "[$p] PUT of value below a slot"
+  req -H "$AH" -X PUT -H "$JA" -d "{\"token\":\"$k-2\"}" "$B/act/sm/1/secrets/s/new"; want_below "[$p] PUT of another member at an absent path"
+  req -H "$AH" -X PUT -H 'Content-Type: application/octet-stream' -d "$k-3" "$B/act/$deep"; want_below "[$p] binary PUT below a slot"
+  req -H "$AH" -X PUT -H "$JA" -d "{\"token\":\"$k-4\"}" "$B/act/sm/1/secrets/s%2Fenc"; want_below "[$p] an encoded slash in the name"
+  # The values go in as call input: a verb's source is stored, so one written into it would always be found.
+  if [ "$HAVE_JS" = 1 ]; then
+    dep js "$AH" "below$p/{id}:at" action "function invoke(i){ obj.setAt('sm/1/secrets/s/verb', 'token', i); return 'wrote'; }"
+    act "$AH" "below$p/1:at" "$k-5"; want_below "[$p] a verb's set-at below a slot" 422
+    dep js "$AH" "sm/1/secrets/s/{id}:own" action "function invoke(i){ obj.set('token', i); return 'wrote'; }"
+    act "$AH" "$deep:own" "$k-6"; want_below "[$p] a verb's bound set below a slot" 422
+    get_lacks "[$p] neither verb changed the object" "$AH" "$deep" '"token"'
+  else
+    echo "  (skip) [$p] the verb cells need $JS_RUNNER"
+  fi
+  req -H "$AH" -X PUT -H "$JA" -d '{"label":"x"}' "$B/act/sm/1/secrets/s"; want_2xx "[$p] control: a slot's own members are written"
+
+  put_obj "$AH" "sm/1/plain/below" "{\"note\":\"data-control-$p\"}"
+  curl -gs -o /dev/null -H "$AH" "$B/act/sm/1/log-control-$p"
+  in_files "log-control-$p" "$LOG" && ok "[$p] control: the search finds a request in the log" || bad "[$p] control: the log does not show a request"
+  in_files "data-control-$p" "$DATA" && ok "[$p] control: the search finds a stored value" || bad "[$p] control: the data directory search found nothing"
+  for i in 1 2 3 4 5 6; do
+    in_files "$k-$i" "$LOG" && bad "[$p] refused value $i is in the host log" || ok "[$p] refused value $i is not in the host log"
+    in_files "$k-$i" "$DATA" && bad "[$p] refused value $i is in the data directory" || ok "[$p] refused value $i is not in the data directory"
+  done
+
+  code "[$p] an object already below a slot is deleted" 204 -X DELETE -H "$AH" "$B/act/$deep"
+  code "[$p] ...and is gone" 404 -H "$AH" "$B/act/$deep"
+}
+
+# ---- PUT <verb>/code --------------------------------------------------------------------------------
+# leb N: N as an unsigned LEB128, written as printf escapes.
+leb() {
+  local n="$1" b out=
+  while :; do
+    b=$((n & 127)); n=$((n >> 7)); [ "$n" != 0 ] && b=$((b | 128))
+    out="$out$(printf '\\x%02x' "$b")"; [ "$n" = 0 ] && break
+  done
+  printf '%s' "$out"
+}
+# pad_to OUT LEN: a valid component of exactly LEN bytes, $WC plus one custom section.
+pad_to() {
+  local room w p l
+  room=$(($2 - $(wc -c < "$WC") - 1))
+  for w in 1 2 3 4 5; do p=$((room - w)); l="$(leb "$p")"; [ $((${#l} / 4)) = "$w" ] && break; done
+  { cat "$WC"; printf '\x00'; printf '%b' "$l"; printf '\x03pad'; head -c $((p - 4)) /dev/zero; } > "$1"
+}
+# code_tag ROUTE [CURL-ARGS...]: the ETag GET <verb>/code answers.
+code_tag() { local r="$1"; shift; curl -gs -D - -o /dev/null "$@" "$B/act/$r/code" | tr -d '\r' | awk 'tolower($1)=="etag:" {print $2}'; }
+# cp_run DESC ROUTE WANT: a call of the verb answers a body holding WANT.
+cp_run() { body "$1" "$3" -X POST -H 'Content-Type: text/plain' --data-binary 'two words' "$B/act/$2"; }
+cp_cells() { # <label> [the host's boot variables, for the restart]
+  local p="$1"; shift
+  local a="codeput-$p/a:run" b="codeput-$p/b:run" big="$RUN_DIR/over.wasm" bigjs="$RUN_DIR/over.js" tag runner
+  local W=(-H 'Content-Type: application/wasm' --data-binary "@$WC") S=(-H "$JSCT" --data-binary 'function invoke(i){ return "new" }')
+  if [ ! -f "$WC" ]; then bad "[$p] $WC is not built (scripts/build-examples.sh)"; return; fi
+  pad_to "$big" 10485761
+  [ "$(wc -c < "$big")" = 10485761 ] && ok "[$p] the oversized component is one byte over" || bad "[$p] the padded component has the wrong size"
+  { printf 'function invoke(i){ return "big" }\n//'; head -c 10485760 /dev/zero | tr '\0' a; } > "$bigjs"
+  for r in "$a" "$b"; do
+    code "[$p] deploy a script verb $r" 201 -X POST -H "$JSCT" --data-binary 'function invoke(i){ return "old" }' "$B/act/modules?verb=$r&kind=action&lang=text/javascript&$WALL"
+  done
+  tag="$(code_tag "$a")"
+
+  body "[$p] an oversized component is refused with the deploy's detail" 'limit is 10485760' -X PUT -H 'Content-Type: application/wasm' --data-binary "@$big" "$B/act/$a/code"
+  code "[$p] an oversized component is 413" 413 -X PUT -H 'Content-Type: application/wasm' --data-binary "@$big" "$B/act/$a/code"
+  code "[$p] the size answers before a stale If-Match" 413 -X PUT -H 'If-Match: "deadbeef"' -H 'Content-Type: application/wasm' --data-binary "@$big" "$B/act/$a/code"
+  code "[$p] an oversized script is 413, as on deploy" 413 -X PUT -H "$JSCT" --data-binary "@$bigjs" "$B/act/$a/code"
+  [ "$(code_tag "$a")" = "$tag" ] && ok "[$p] the refused uploads left the code alone" || bad "[$p] the stored code changed"
+  cp_run "[$p] the script still runs" "$a" old
+
+  runner="$(code_tag "$a" -H 'Accept: application/wasm')"
+  { [ -n "$runner" ] && [ "$runner" != "$tag" ]; } && ok "[$p] control: the runner's hash is another tag" || bad "[$p] control: runner tag '$runner', code tag '$tag'"
+  code "[$p] If-Match with the runner's hash is refused" 412 -X PUT -H "If-Match: $runner" "${W[@]}" "$B/act/$b/code"
+  cp_run "[$p] nothing was replaced" "$b" old
+  code "[$p] If-Match with the current tag admits a component over a script" 204 -X PUT -H "If-Match: $tag" "${W[@]}" "$B/act/$a/code"
+
+  # b gets an unconditional replacement, so the media type cells do not depend on If-Match.
+  code "[$p] a component replaces a script" 204 -X PUT "${W[@]}" "$B/act/$b/code"
+  nbody "[$p] meta no longer names JavaScript" 'text/javascript' "$B/act/$b/meta"
+  body "[$p] meta names application/wasm" '"sourceMediaType":"application/wasm"' "$B/act/$b/meta"
+  boot_same "$@" || return
+  nbody "[$p] after a restart meta does not name JavaScript" 'text/javascript' "$B/act/$b/meta"
+  cp_run "[$p] after a restart the component runs" "$b" '2'
+
+  tag="$(code_tag "$b")"
+  code "[$p] If-Match with a stale tag refuses a script over a component" 412 -X PUT -H 'If-Match: "deadbeef"' "${S[@]}" "$B/act/$b/code"
+  code "[$p] If-Match with the current tag admits a script over a component" 204 -X PUT -H "If-Match: $tag" "${S[@]}" "$B/act/$b/code"
+  cp_run "[$p] the new script runs" "$b" new
+  rm -f "$big" "$bigjs"
+}
+
 # ---- drivers ---------------------------------------------------------------------------------------
 # The unauthenticated hosts share one boot per backend: with no auth configured the object binding already defaults to implicit,
 # so the cap cells (no variables), the CORS cells and the queued-job cells (implicit, JS tier) run on identical effective configuration.
 js_up() { curl -gs "$B/.well-known/restact" | grep -q 'text/javascript' || { bad "[$1] the JS tier is not up (see $LOG)"; return 1; }; }
 noauth_cells() { # <label>
   local p="$1"
-  if [ -f "$PC_PROBE" ]; then pc_matrix "$p"; else bad "[$p] $PC_PROBE is not built (scripts/build-examples.sh)"; fi
+  if [ -f "$PC_PROBE" ]; then pc_matrix "$p"; depth_cells "$p"; else bad "[$p] $PC_PROBE is not built (scripts/build-examples.sh)"; fi
   if [ "$HAVE_JS" = 1 ]; then js_up "$p" && { pg_matrix "$p"; jp_cells "$p"; wg_cells "$p"; }; fi
 }
 ws_discovery() { curl -gs "$B/.well-known/restact" | grep -q '"invocation-write-scope"' && ok "[$1] discovery advertises invocation-write-scope" || bad "[$1] discovery does not advertise invocation-write-scope"; }
 
 say "Unauthenticated host, in-process"
-boot RESTACT_CORS_ALLOW_ORIGIN="$PRESET" && noauth_cells inproc
+boot RESTACT_CORS_ALLOW_ORIGIN="$PRESET" && noauth_cells inproc && { [ "$HAVE_JS" = 0 ] || cp_cells inproc RESTACT_CORS_ALLOW_ORIGIN="$PRESET"; }
 say "Unauthenticated host, under process isolation"
-boot RESTACT_CORS_ALLOW_ORIGIN="$PRESET" RESTACT_ISOLATION=process && noauth_cells isolation
+boot RESTACT_CORS_ALLOW_ORIGIN="$PRESET" RESTACT_ISOLATION=process && noauth_cells isolation && { [ "$HAVE_JS" = 0 ] || cp_cells isolation RESTACT_CORS_ALLOW_ORIGIN="$PRESET" RESTACT_ISOLATION=process; }
 if [ "$HAVE_JS" = 1 ]; then
   say "Unauthenticated host, under atomic-invocation (a failed call's writes are discarded)"
   if boot RESTACT_CONSISTENCY=atomic-invocation && js_up atomic; then
@@ -1257,9 +1636,19 @@ say "The seal verb over HTTP"
 secret_seal_cells inproc
 secret_seal_cells isolation RESTACT_ISOLATION=process
 
+below_slot_cells inproc
+below_slot_cells isolation RESTACT_ISOLATION=process
+
 say "Composed seal is refused"
 seal_cells inproc
 seal_cells isolation RESTACT_ISOLATION=process
+
+say "The seal name off the mount"
+seal_off_mount_cells inproc
+seal_off_mount_cells isolation RESTACT_ISOLATION=process
+
+policy_graph_cells inproc
+policy_graph_cells isolation RESTACT_ISOLATION=process
 
 quota_429 inproc
 quota_429 process RESTACT_ISOLATION=process

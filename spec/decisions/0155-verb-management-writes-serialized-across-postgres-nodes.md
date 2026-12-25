@@ -41,7 +41,7 @@ there. ADR-0060's D1 to D3 are unchanged.
   acquires them in sorted order on one lock-pool connection, so the anchor is not necessarily first; the
   total order is what prevents deadlock against the object paths and a strict-mode delete of the anchor.
   The in-process `verb_key` mutex is then taken inside. A single-node host adds no cluster lock and no
-  store read.
+  store read. The `props` lock is one per number of path segments ([ADR-0220](0220-property-rules-of-two-owners-add-up.md)).
 - **D2 — The held key is re-read inside the lock.** After the locks are held, `Executor::refresh_held`
   reads the route's committed deployment row and applies it unconditionally (an absent row removes the
   entry). It takes no registry reconcile mutex, so a management write never waits on a resync while it

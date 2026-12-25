@@ -10,6 +10,8 @@ summary: >-
 
 Amended by [ADR-0196](0196-lent-authority-runs-only-owner-written-code.md): each code write also records whether its credential had full authority.
 
+Amended by [ADR-0215](0215-saving-code-over-an-inherited-verb.md): a code write that creates a definition over an inherited verb sets its code, declaration and property writers to the caller (D7).
+
 **Status.** Accepted 2026-12-01, approved by Christopher Byrd (maintainer), including the Standard text (a paragraph in the
 core draft's "Discovery" section, a Security Considerations bullet, a feature-token registry row and the x-restact
 schema's token list and new `$defs`). **Amends:** ADR-0139 (the listing gains one member per entry; D2 below states

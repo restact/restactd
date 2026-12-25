@@ -8,6 +8,8 @@ summary: >-
 ---
 # ADR-0028 — Object collection listing (`GET /v1`)
 
+Amended by [ADR-0218](0218-object-index-append-only-log.md) (2026-12-22): the `FsStore` index is the append-only log `objects.log`, and a damaged index is an error, never an empty one.
+
 ## Context
 
 The object data plane ([ADR-0023](0023-object-data-capability.md)) lets a client read and write a
@@ -50,8 +52,8 @@ Add an OPTIONAL, discovery-gated **object collection listing**: `GET /v1` return
   max 1000, `MAX_PAGE_SIZE`) bounds per-request work — without a cap, an unauthenticated O(objects)
   scan is an asymmetric-cost DoS. `?pageToken` is an opaque token the server sealed ([ADR-0071](0071-verb-object-query.md),
   restact#291 amendment) and resumes after the position the previous page reached; the response
-  carries `nextPageToken` **only** when a further readable object exists — never a silent
-  truncation. Further narrowing is ADR-0038 (`filter`, `read_mask`) and this ADR's restact#456
+  carries `nextPageToken` when a further readable object exists, or when the page ended at an examination cap
+  before the prefix was exhausted, and never truncates silently. Further narrowing is ADR-0038 (`filter`, `read_mask`) and this ADR's restact#456
   amendment (`prefix`).
 - **Routing.** `GET /v1` (the API root = the object collection). It does not overlap `/v1/modules` or
   the `/v1/{*path}` catch-all (which requires at least one segment). `/v1/objects` was rejected: it
@@ -412,3 +414,28 @@ The prefix check sits in the shared query core, so every caller of the listing p
 `GET /v1` handler: an embedder's custom route calling `RouteExecutor::query_objects` included. A route that
 forwards a client prefix gets `PageTokenError::PrefixRefused` before any read, with the listing's own text and
 never the prefix, and maps it to its own status. Host-chosen prefixes (the demo's `""`) are inside the grammar.
+
+## Amendment (2026-12-23, restactd#2334): a new object's path has at most 32 segments
+
+Accepted by Christopher Byrd, 2026-12-23. Creating an object whose path has more than 32 segments is refused
+`400` `invalid-input` by every way of creating one, before the ancestor and policy walks, which read one
+level per segment. Only creation is limited: an object stored deeper stays usable. Rows that are not
+objects (a shared property's, the host's own) are not held to it.
+
+## Amendment (2026-12-23, restactd#2360): what a listing page holds
+
+Accepted by Christopher Byrd, 2026-12-23.
+
+- **A page may be short.** Besides `pageSize` and the two examination caps, a page ends when the values it
+  returns pass 64 MiB ([ADR-0071](0071-verb-object-query.md), amendment of the same date). It then has fewer
+  entries than `pageSize` and a `nextPageToken`. `nextPageToken` alone says whether more objects follow.
+- **It holds what it returns.** For each entry the host keeps the path, the number of readable properties and
+  the values `readMask` names. A listing without `readMask` keeps no values, so only the row counts end its
+  pages. `properties` and `values` are the same as before, inherited values and defaults included.
+- **It stops with its request.** When the request's deadline passes, the client gets `504` `timeout` and the
+  scan ends.
+- **It tells nothing about the rest.** Where a page ends, and how long its token is, does not depend on the size
+  of an object or an ancestor the caller may not read. A page that ends at an examination cap still shows that
+  many objects were examined.
+- The `/mcp` listing shares all of this. Embedders keep `query_objects` with full readable maps, bounded in the
+  same way.

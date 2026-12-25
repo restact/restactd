@@ -10,12 +10,13 @@
 //! `cargo test -p restactd --test protocol_misc -- bootstrap_optin_677::`.
 
 use crate::drained;
+use crate::kill_on_drop::{KillOnDrop, SpawnOwned};
 use crate::private_tempdir;
 use crate::require_artifact;
 use crate::shared_compile_cache;
 
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
+use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
 const PROCESS: &[(&str, &str)] = &[("RESTACT_ISOLATION", "process")];
@@ -65,7 +66,7 @@ fn agent() -> ureq::Agent {
 }
 
 struct Host {
-    child: Child,
+    child: KillOnDrop,
     base: String,
     stdout: Log,
     stderr: Log,
@@ -162,7 +163,7 @@ fn boot(dir: &Path, seed: Option<&str>, extra: &[(&str, &str)]) -> Host {
     .filter_map(|(tier, rel)| example(rel).map(|p| (tier, p)))
     .collect();
     let warm = shared_compile_cache::first_compile_lock(&cmd, &runners);
-    let mut child = cmd.spawn().expect("spawn restactd");
+    let mut child = cmd.spawn_owned().expect("spawn restactd");
     let (stdout, _stdout_reader) = drained::spawn_reader(child.stdout.take().unwrap());
     let (stderr, mut stderr_reader) = drained::spawn_reader(child.stderr.take().unwrap());
     let deadline = Instant::now() + Duration::from_secs(90);

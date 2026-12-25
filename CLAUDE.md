@@ -15,10 +15,10 @@ sandboxed WebAssembly **verbs** over HTTP: `GET /act/obj:fn` (function, safe/cac
 `POST /act/obj:action` (side-effecting). Verbs are capability-confined, metered (fuel/epoch/memory),
 compose under one shared budget, run-as-caller, and — via the gated `object` capability (ADR-0023,
 extended by ADR-0033 with `set-at`/`shape`/`shape-at`, ADR-0061 with `set-at-if`, ADR-0071 with
-`query`, ADR-0080 with `path`, and ADR-0127 with `remove`/`remove-at`, feature `object-remove`) —
+`query`, ADR-0080 with `path`, ADR-0127 with `remove`/`remove-at`, feature `object-remove`, and ADR-0208 with `delete`/`delete-at`, feature `object-delete`, plus `remove-bytes`/`remove-bytes-at` under `object-binary-write`) —
 **act on the server-side data of the object they're bound to** (`get`/`set`/`get-at`/`set-at`/`shape`, ACL- and
 scope-aware) and **read a whole ACL-filtered, cursor-paginated PAGE of objects under a path prefix**
-(`query`, feature `verb-object-query` — the same `Executor::query_objects` primitive `GET /act` uses,
+(`query`, feature `verb-object-query` — the same page loop `GET /act` uses,
 with a host-clamped per-call page cap) and **learn the CONCRETE path of the object they are bound
 to** (`path`, feature `object-self-path` — the invoked object, never the deployed `{id}` route
 pattern, so a verb can address itself without a stored self-reference; ADR-0080); that data is also
@@ -28,7 +28,7 @@ runs-as-caller** via the *ambient* `identity` capability (ADR-0027: `subject`/`s
 reads is **pairwise** by default (ADR-0173: a keyed HMAC over the verb owner and the caller, never the real
 subject; `claim()` withheld; `RESTACT_IDENTITY_DISCLOSE_REAL` restores the real one), and `set-subject`/`set-subject-at`
 under the `object` capability store the real subject for `prop:` matchers. A caller can bound every write of one call tree with the `Restact-Write-Scope` request field (deny-only, ADR-0187; `docs/http-api.md`). A verb deployed with `http=true` can also **shape its own HTTP
-response** (status, a few header fields, `Location`, content type) and read declared request header fields, through
+response** (status, a few header fields, `Location`, content type) and read declared request header fields and query parameters (`request.query`/`query-all`, feature `verb-http-query`, ADR-0207; every verb call and object-path request refuses an undeclared query name `400`, and a verb property refuses any, ADR-0216), through
 the gated `request`/`response` interfaces (feature `verb-http-handler`, ADR-0161; `docs/authoring-verbs.md`). Every verb is a wasip2
 component; a JavaScript tier (ADR-0024) is *interpreted* server-side by a shared embedded-QuickJS
 runner component, and a Python tier (ADR-0025) likewise by a shared embedded-**monty** runner (both
@@ -103,11 +103,12 @@ python3 openapi/scripts/validate.py                      # x-restact schema + ex
 
 ./scripts/spike-smoke.sh        # ~290 black-box assertions; builds+starts its own host
 ./scripts/conformance-test.sh   # full conformance suite, run twice (in-process + process-isolation)
-./scripts/auth-test.sh ./scripts/checkpoint-test.sh ./scripts/quota-test.sh ./scripts/isolation-test.sh
+./scripts/auth-test.sh ./scripts/quota-test.sh ./scripts/isolation-test.sh
 ./scripts/checkpoint-test.sh  # durable store: restart persistence (ADR-0016), checkpoints (ADR-0048) and clean-reset (ADR-0047), both backends
+./scripts/object-delete-test.sh # verb-side object delete and binary-value removal (restactd#2234): delete/delete-at, remove-bytes, strict-binding refusal, governing anchor, trap-after-delete per consistency level, one onDelete event and hook, in-process and under isolation, both binding modes
 ./scripts/cas-test.sh         # object plane, both backends: If-Match + obj.setAtIf CAS (ADR-0061), obj.path() self-path (ADR-0080), atomic-invocation (ADR-0046), property removal (ADR-0127), object-capability parity, policy inheritance (ADR-0062), governed creation (ADR-0085), refusal-detail identity scrub (restactd#1495)
 ./scripts/verb-contract-test.sh # verb boundary, both backends (needs both runners): attested host codes (ADR-0147), invocation write scope (`Restact-Write-Scope`, ADR-0187), the http switch off after a restart (ADR-0161), fenced records under isolation, the 1024-byte object path cap, queued JS promise work, the playground CORS preset (ADR-0194)
-./scripts/http-verbs-test.sh  # HTTP-shaped verbs (ADR-0161): request-header ceiling, composition/registrations/accessors, the SDK world, Idempotency-Key claim fate, both backends (needs the py runner)
+./scripts/http-verbs-test.sh  # HTTP-shaped verbs (ADR-0161): request-header ceiling, declared query parameters and the undeclared-name refusal (ADR-0207), composition/registrations/accessors, the SDK world, Idempotency-Key claim fate, both backends (needs the py runner)
 ./scripts/oidc-test.sh          # generic OIDC/JWKS RS256/ES256 verification over a live local JWKS server (ADR-0026 Phase 2; needs node)
 ./scripts/object-binding-test.sh # object-binding modes (implicit/strict) + DELETE cascade, both backends (ADR-0030)
 ./scripts/accessor-test.sh      # object policy ($policy) + property inheritance (inherit) + accessor-verb dispatch (:get/:list/:update/:set/:create/:delete), both backends (ADR-0031, ADR-0037)
@@ -121,6 +122,7 @@ python3 openapi/scripts/validate.py                      # x-restact schema + ex
 ./scripts/lent-authority-test.sh # lent authority (ADR-0196): below a `runs_as=owner` switch, a hook's root and in a schedule or subscription firing, a composed verb runs only code its owner wrote with full authority (503 `unavailable` for another writer, 403 `delegation-bound` for a delegated one), the owner's own code write ends it, natives exempt, in-process and under isolation
 ./scripts/py-parity-test.sh    # Python-tier parity (needs the py runner): obj.path()/obj.query()/obj.set_at_if(), caller.actor()/caller.invoker(), ACL parity under HS256 auth; the object cells run on both backends, the cap and HS256 legs in-process only
 ./scripts/egress-test.sh        # mediated outbound call (RouteContext::mediated_call, feature mediated-egress): the D8 boot interlock's fatal cells + asymmetry, the creating-write rule, a credentialed round trip, the D7 scrub/floor planes live (origin received the value; the caller's response, stdout+stderr and every stored object did not), both backends (ADR-0094)
+./scripts/llm-test.sh           # the `llm` capability against a stub provider on loopback (needs both runners), in-process only: dropped content, joined text and the stop reason from a JS and a Python verb, and the 403 without `llm=allow`
 ./scripts/transport-test.sh     # Host allowlist (forged Host refused, /healthz exempt), cross-origin (CSRF) refusal incl. /mcp and the identity-header case, non-loopback bind interlock; both backends (ADR-0117)
 ./scripts/body-budget-test.sh   # per-node request-body byte budget (RESTACT_MAX_INFLIGHT_BODY_BYTES) and the anonymous shares of it and of the request slots (429): 503 + Retry-After when full, bodiless exempt, async inputs stay charged, `off`, boot refusal of malformed limit variables, both backends (ADR-0165, ADR-0170)
 ./scripts/response-budget-test.sh # per-node response byte budget and send buffer (ADR-0169): safe-method 503 vs write wait, replay charge, live-window gaps, SO_SNDBUF queue bound, boot refusals, both backends
@@ -182,11 +184,11 @@ below are the ones a session can break by not knowing them:
   entry or contains `:`, whitespace or a format character (`RESTACT_EXTERNAL_SUBJECT_ALLOW=colon,whitespace`
   relaxes the last two for IdPs that need them). HS256 is exempt; a control character is refused on
   every path.
-- **Worker confinement is required by default (ADR-0177).** `RESTACT_WORKER_CONFINEMENT` defaults to `required` under `RESTACT_ISOLATION=process`, so an isolating host refuses to start on macOS and on a kernel or container without Landlock (no `landlock_*` syscalls); `best-effort` or `off` is the escape hatch, and `scripts/lib/test-host.sh` defaults it to `off` on Darwin only. Workers carry a Landlock domain and a seccomp `socket()` filter, so a new path or socket a worker must use has to be added to the plan in `confine.rs`, and `ProcessExecutor::new` starts `Undecided`: a test or embedder that builds one calls `set_confinement`.
+- **Worker confinement is required by default (ADR-0177).** `RESTACT_WORKER_CONFINEMENT` defaults to `required` under `RESTACT_ISOLATION=process`, so an isolating host refuses to start on macOS and on a kernel or container without Landlock (no `landlock_*` syscalls); `best-effort` or `off` is the escape hatch, and `scripts/lib/test-host.sh` defaults it to `off` on Darwin only. Workers carry a Landlock domain and a seccomp filter on sockets, exec, ptrace and new processes, so a new path or socket a worker must use has to be added to the plan in `confine.rs`, code on the worker path can start threads but no process or program, and `ProcessExecutor::new` starts `Undecided`: a test or embedder that builds one calls `set_confinement`.
 - **Worker environment is an allowlist.** Under `RESTACT_ISOLATION=process` a worker gets only the variables `worker_command` lists. A new env read on the worker path (the engine, `configure_host`, a `HostBuilder`) must be allowlisted or handed over resolved, or the two backends split; the guard test in `process_exec.rs` fails on an unclassified literal.
 - **An isolating host is invisible to `lsof` (ADR-0178).** Under `RESTACT_ISOLATION=process` the parent and every worker are non-dumpable on Linux (`RESTACT_PARENT_DUMPABLE=1` opts out of both), so `lsof`, `ss -p` and `fuser` cannot map the parent's port to its pid, and gdb, perf and core dumps do not work on it. A suite, script or session kills the pid it started (`HOST=$!`; `test_host_adopt PID PORT` records it for `test_host_kill_port`). `make kill` with `RESTACT_DATA_DIR` set reads the pid from the data-dir lock and signals it only when `/proc/locks` shows that pid holding the flock; `scripts/ci/lanes.sh` reaps a leaked host by process group. Nothing guesses a hidden host from its parentage.
 - **Request-body budget is on by default (ADR-0165, ADR-0170).** `RESTACT_MAX_INFLIGHT_BODY_BYTES` (256 MiB per node, floor 12 MiB): concurrent large uploads past it get `503` + `Retry-After: 1`, so a test that sends many at once needs it raised or `off`; `POST /mcp` is charged an estimate of its parsed request as well, so many large `/mcp` bodies need it raised or `off` too. Under authentication, anonymous requests also have shares: past half of `RESTACT_MAX_INFLIGHT` slots, or half the budget, they get `429` `quota`, so a test that sends many anonymous requests at once needs `RESTACT_MAX_INFLIGHT_ANONYMOUS` / `RESTACT_MAX_INFLIGHT_BODY_BYTES_ANONYMOUS` raised or `off`.
-- **Blocking-read limit is on by default (ADR-0175).** `RESTACT_MAX_BLOCKING_READS` (64 per node): a listing, `?meta`, `:verb` property read, discovery, `/openapi.json`, an SSE subscribe (object or host topic; an open stream's per-event gate reads take a permit each and wait for it), an `/mcp` list tool, a schedule or subscription list or item read, a schedule or subscription create's reads, a subscription delivery's read gate (it waits, never refused, like a stream's per-event gate) or a webhook delivery's reads before its signature check waits up to 1 s for a permit, then gets `503` + `Retry-After: 1`. Under authentication anonymous callers (a webhook sender included) hold at most half (`RESTACT_MAX_BLOCKING_READS_ANONYMOUS`) and get `429` `quota` past it, so a test that fires many concurrent listings, discovery calls, subscribes or webhook deliveries needs the limit raised or `off`.
+- **Blocking-read limit is on by default (ADR-0175).** `RESTACT_MAX_BLOCKING_READS` (64 per node): a listing, `?meta`, `:verb` property read, discovery, `/openapi.json`, an SSE subscribe (object or host topic; an open stream's per-event gate reads take a permit each and wait for it), an `/mcp` list tool, a schedule or subscription list or item read, a schedule or subscription create's reads, a read of a failed operation that may carry `restact_failure`, a subscription delivery's read gate (it waits, never refused, like a stream's per-event gate) or a webhook delivery's reads before its signature check waits up to 1 s for a permit, then gets `503` + `Retry-After: 1`. Under authentication anonymous callers (a webhook sender included) hold at most half (`RESTACT_MAX_BLOCKING_READS_ANONYMOUS`) and get `429` `quota` past it, so a test that fires many concurrent listings, discovery calls, subscribes or webhook deliveries needs the limit raised or `off`.
 - **Claim limiter is on by default (ADR-0183).** The store calls that claim a key or a webhook replay identity (a keyed action, a keyed HTTP-verb call, a verified webhook delivery) and the bookkeeping of every `respond-async` start, keyed or not (an unkeyed start claims nothing; its quota check and operation create take permits), run in blocking hops bounded per node by a limiter of `RESTACT_PG_POOL_SIZE` permits on PostgreSQL and 16 in-process (no variable). A request waits up to 1 s for a permit, then gets `503` `unavailable` + `Retry-After: 1`. One principal may start at most a quarter of the limiter at once (a verified webhook delivery counts against its owner's account): a call past that waits up to the same 1 s for its own earlier ones, then gets `429` `quota` + `Retry-After: 1`. A test that fires many keyed calls or `respond-async` starts at once as one principal (more than 4 per node at the defaults) can see the `429`, so it re-sends after `Retry-After` or spreads the load across principals.
 - **Response budget and send buffer are on by default (ADR-0169).** `RESTACT_MAX_INFLIGHT_RESPONSE_BYTES` (256 MiB per node, floor 12 MiB) charges response bodies over 64 KiB until written: a `GET` that does not fit gets `503` + `Retry-After: 1`, a write waits (`504` past the deadline). `RESTACT_SEND_BUFFER_BYTES` (64 KiB) sets `SO_SNDBUF` per socket, so a test that reads many large bodies slowly may need either raised or `off`.
 - **Connection cap is on by default (ADR-0166).** `RESTACT_MAX_CONNECTIONS` (1024): a connection over it is reset at accept, main-port health probes included, so a test that opens many connections needs it raised or `off`. `RESTACT_HEADER_READ_TIMEOUT_MS` (75 s) is also the keep-alive idle close, so a test that idles a connection past it sees it closed. `RESTACT_SEND_TIMEOUT_MS` (60 s) resets a client that stopped reading. The image sets `RESTACT_PROBE_BIND=127.0.0.1:8081`, a loopback listener for `/healthz` and `/readyz` outside the cap; the binary leaves it off.
@@ -242,7 +244,7 @@ features and runs against any compliant server.
   stage/round/finding labels, one line per manifest dependency; a security rationale is shortened, never dropped.
   Full rules: `docs/project/contributing.md#comments`.
 - **Worker stdout is sacred:** in the `RESTACT_WORKER` subprocess path, stdout carries only frames (the worker's
-  artifact queries, commit requests, forfeit reports and its final reply, `frames.rs`); all diagnostics use `eprintln!` (stderr). Don't `println!` on that path.
+  artifact queries, commit requests, forfeit reports, mark frames and its final reply, `frames.rs`); all diagnostics use `eprintln!` (stderr). Don't `println!` on that path.
 - **Optional features are discovery-gated** and advertised in `service.features`; a verb may require a
   feature and the host returns `501` if unsupported. Keep new features optional + advertised.
 - Tests are the source of truth: extend `scripts/spike-smoke.sh` (fast, local) and the conformance
@@ -276,10 +278,12 @@ features and runs against any compliant server.
   one's approval meets every rule here that needs a maintainer's approval or ruling; a dated
   "(Chris, …)" note records a past ruling that stays in force. The person driving a session can be
   either: tell them apart by `git config user.name`, never assume.
-- The main session is the **orchestrator**: it brainstorms, plans, dispatches specialists,
-  reviews their work and integrates it. It does not implement beyond trivial single-file fixes.
-  Each specialist gets a self-contained brief, never the conversation history. Prefer subagents
-  for research, exploration, test runs and verification, so only conclusions come back.
+- The main session is the **orchestrator**: it plans, briefs specialists, reviews their work and integrates it.
+  Dispatch a specialist for a sizeable piece of work that stands on its own (a feature slice, a wide
+  multi-file investigation), and run independent pieces at the same time. Do directly what takes a handful of
+  tool calls: a few file reads, a small edit, a simple search, reading a test result. Don't split one modest
+  job across agents. Each specialist gets one self-contained brief, never the conversation history; don't
+  redo its work or re-derive its findings. Work done directly still follows the test-first and review rules below.
 - **TDD by dispatch order:** test-engineer writes the failing tests before an implementer is
   dispatched, and the implementer makes them pass without weakening them. **code-reviewer**
   reviews every task's diff before it is done; findings are fixed and re-reviewed. docs-keeper
@@ -299,8 +303,8 @@ features and runs against any compliant server.
   never `grep -r` from the root, which crawls `target/`, `examples/*/target/` and `.superpowers/`;
   read big docs (this file, the draft, `docs/configuration.md`) by heading. Each agent file
   carries the full block.
-- **Draft PRs, ready when green.** Open PRs with `gh pr create --draft`; a draft runs only the
-  light CI jobs (CI runs on GitHub-hosted runners). Iterate on the local tiers, then `gh pr ready` starts the
+- **Draft PRs, ready when green.** Open PRs with `gh pr create --draft`; a draft runs the
+  light CI jobs and, for a code change, the 3-minute compile gate (CI runs on GitHub-hosted runners). Iterate on the local tiers, then `gh pr ready` starts the
   authoritative run. Merge on that run's checks, not the draft's, and never re-run an old run to
   pick up CI changes (`verify-green` §Merge check; Chris, 2026-10-19).
 - **Outside contributors' PRs are never built on a maintainer workstation** (Chris, 2026-11-04,

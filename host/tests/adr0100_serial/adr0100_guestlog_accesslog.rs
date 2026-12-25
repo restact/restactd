@@ -47,11 +47,12 @@
 //! mechanism differs for an integration-test crate; no assertion, fixture,
 //! expected string or count below is affected by this line.
 
+use crate::kill_on_drop::{KillOnDrop, SpawnOwned};
 use crate::private_tempdir;
 
 use std::io::Read;
 use std::path::PathBuf;
-use std::process::{Child, Command, Stdio};
+use std::process::{Command, Stdio};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -150,7 +151,7 @@ use crate::shared_compile_cache;
 use bound_port::wait_for_bound_port;
 
 struct HostProc {
-    child: Child,
+    child: KillOnDrop,
     base: String,
     log: Arc<Mutex<Vec<u8>>>,
     _data: tempfile::TempDir,
@@ -183,7 +184,7 @@ impl HostProc {
             cmd.env(k, v);
         }
         let warm = shared_compile_cache::first_compile_lock(&cmd, &shared_compile_cache::env_runners(&cmd));
-        let mut child = cmd.spawn().expect("spawn restactd");
+        let mut child = cmd.spawn_owned().expect("spawn restactd");
         let stdout = child.stdout.take().expect("piped stdout");
         let stderr = child.stderr.take().expect("piped stderr");
         let stdout_log = Arc::new(Mutex::new(Vec::new()));
@@ -1504,7 +1505,7 @@ fn adr0100_fix_t_b4b_jwt_subject_with_embedded_status_stays_one_token_r8() {
 // never the object path — review Question 3, `201` measured live) must not
 // let the marker's `route=` field forge the very abuse signal D6's marker
 // exists to carry. Review B4(b), reproduced live at d26982d:
-//   deploy ?verb=inj n=0 reason=none window=99999s/{id}:noisy -> 201
+//   deploy ?verb=inj&kind=action n=0 reason=none window=99999s/{id}:noisy -> 201
 //   POST /act/inj%20n=0%20reason=none%20window=99999s/x:noisy  -> 200
 //   -> telemetry: guest log dropped route=inj n=0 reason=none \
 //        window=99999s/{id}:noisy n=1 reason=size window=60s

@@ -229,15 +229,16 @@ async fn t1b_u9_every_anonymous_caller_shares_one_key_and_its_429_says_so() {
 }
 
 async fn t1b_u9_a_waiter_past_the_deadline_minus_the_cpu_limit_is_503() {
-    let s = Scheduler::new(1, 1);
+    // A CPU limit far past the bound below, so a wait that ignores it cannot pass as a slow machine.
+    let s = Scheduler::new(1, 30);
     let _blocker = s.acquire(KEY_A, None).await.unwrap();
     let start = Instant::now();
-    let r = s.acquire(KEY_B, Some(Duration::from_millis(1400))).await;
+    let r = s.acquire(KEY_B, Some(Duration::from_millis(30_400))).await;
     let e = r.err().expect("no slot in time");
     assert_eq!((e.kind, e.status()), (AdmissionKind::NoSlot, 503));
     let waited = start.elapsed();
     assert!(
-        waited >= Duration::from_millis(300) && waited < Duration::from_millis(900),
+        waited >= Duration::from_millis(300) && waited < CHILD_WAIT,
         "waits until deadline - cpu limit: {waited:?}"
     );
 }
@@ -526,7 +527,7 @@ pub(crate) async fn deploy_at(
 ) -> Reply {
     let mut req = Request::builder()
         .method("POST")
-        .uri(format!("/act/modules?verb={verb}&wall_ms=30000"))
+        .uri(format!("/act/modules?verb={verb}&kind=action&wall_ms=30000"))
         .header(header::CONTENT_TYPE, "application/wasm")
         .header(header::AUTHORIZATION, format!("Bearer {}", token(who)))
         .body(Body::from(bytes.to_vec()))
@@ -538,6 +539,27 @@ pub(crate) async fn deploy_at(
     let (status, headers) = (resp.status(), resp.headers().clone());
     let b = axum::body::to_bytes(resp.into_body(), usize::MAX).await.unwrap();
     Reply { status, headers, text: String::from_utf8_lossy(&b).into_owned() }
+}
+
+/// How many 20 ms looks a parked stub takes before it gives up: longer than the 120 s deadline the rigs give a child.
+pub(crate) const PARK_LOOKS: u32 = 8_000;
+
+/// A shell wait for `file` in `dir`, both quoted shell words. It ends the script with exit status 90 when `dir` is gone
+/// or after `looks` looks, because a test that fails or is killed never writes the file.
+pub(crate) fn wait_for_file(file: &str, dir: &str, looks: u32) -> String {
+    format!(
+        r#"looks=0
+while [ ! -e {file} ]; do
+  if [ ! -d {dir} ] || [ "$looks" -ge {looks} ]; then exit 90; fi
+  looks=$((looks + 1))
+  sleep 0.02
+done"#
+    )
+}
+
+/// The stub children's wait: parked while `gate.$n` exists in `$d` and `go.$n` does not (`wait_for_file`).
+pub(crate) fn park(looks: u32) -> String {
+    format!("if [ -e \"$d/gate.$n\" ]; then\n{}\nfi", wait_for_file(r#""$d/go.$n""#, r#""$d""#, looks))
 }
 
 pub(crate) fn pids(dir: &Path) -> Vec<u32> {
@@ -570,15 +592,16 @@ const TWO_CHARGES: u64 = 100_000_000;
 // ------------------------------------------------------- deadline and gone requests (U11, U18)
 
 /// One generous wait for a child to spawn or be reaped: a loaded box needs seconds, and a child nothing reaps still outlasts it.
-const CHILD_WAIT: Duration = Duration::from_secs(10);
+pub(crate) const CHILD_WAIT: Duration = Duration::from_secs(10);
 
 /// The request deadline of the deadline cell: past the rig's slow pre-spawn work on a loaded box, and under the
 /// 5 s wall backstop (twice the rig's 2 s CPU limit, plus one second), so the deadline is what ends the child.
-const REQUEST_DEADLINE: Duration = Duration::from_secs(3);
+pub(crate) const REQUEST_DEADLINE: Duration = Duration::from_secs(3);
 
-/// The compile CPU limit for cells that drop a request: its wall backstop (twice this, plus one second) outlasts
-/// `CHILD_WAIT`, so only the kill on the drop can end the child in time; it stays well under a queued deploy's 30 s.
-const SLOW_CPU: u32 = 10;
+/// The compile CPU limit for cells where only a kill (a dropped request, the deadline) may end the child: its wall
+/// backstop (twice this, plus one second) outlasts `CHILD_WAIT`, so nothing else ends the child in time; it stays
+/// well under a queued deploy's 30 s.
+pub(crate) const SLOW_CPU: u32 = 10;
 
 async fn t1b_u11_the_request_deadline_kills_the_child() {
     let r = rig(RigOpts::default());
@@ -687,23 +710,23 @@ async fn t1b_u16_the_debit_lands_before_the_response() {
 }
 
 async fn t1b_u16_a_dropped_deploy_is_charged_once_when_its_child_ends() {
-    let r = rig(RigOpts { fuel_cap: Some(TWO_CHARGES), ..RigOpts::default() });
+    let r = rig(RigOpts { fuel_cap: Some(TWO_CHARGES), cpu_seconds: SLOW_CPU, ..RigOpts::default() });
     for i in 0..2 {
         let st = r.st.clone();
         let f = tokio::spawn(async move {
             deploy(&st, "alice", &wat_unique(10 + i), Some(Duration::from_secs(30))).await.status
         });
-        until("spawned", Duration::from_secs(5), || pids(r.dir.path()).len() == i + 1).await;
+        until("spawned", CHILD_WAIT, || pids(r.dir.path()).len() == i + 1).await;
         f.abort();
         let _ = f.await;
         let pid = pids(r.dir.path())[i];
-        until("child gone", Duration::from_secs(2), || gone(pid)).await;
+        until("child gone", CHILD_WAIT, || gone(pid)).await;
         if i == 0 {
             tokio::time::sleep(Duration::from_millis(300)).await;
             assert!(!exceeded(&r, "alice"), "one dropped deploy is one charge, not two");
         }
     }
-    until("the second charge", Duration::from_secs(3), || exceeded(&r, "alice")).await;
+    until("the second charge", CHILD_WAIT, || exceeded(&r, "alice")).await;
 }
 
 async fn t1b_u16_an_over_quota_tenant_is_refused_before_any_compile() {
@@ -728,8 +751,8 @@ async fn t1b_u16_free_refusals_spawn_no_child_and_are_not_charged() {
     let r = rig(RigOpts { fuel_cap: Some(50_000_000), ..RigOpts::default() });
     // A malformed precondition, and a malformed verb name (a cheap static check).
     for (uri, extra) in [
-        ("/act/modules?verb=t1b:pre&wall_ms=30000", Some(("if-match", "\"x\""))),
-        ("/act/modules?verb=NOT%20A%20VERB&wall_ms=30000", None),
+        ("/act/modules?verb=t1b:pre&kind=action&wall_ms=30000", Some(("if-match", "\"x\""))),
+        ("/act/modules?verb=NOT%20A%20VERB&kind=action&wall_ms=30000", None),
     ] {
         let mut b = Request::builder()
             .method("POST")
@@ -1078,6 +1101,194 @@ async fn t1b_u16_a_non_writers_admission_refusals_answer_403_not_429_or_503_and_
     assert_eq!(next.status, StatusCode::CREATED, "alice was not charged for the refusals: {}", next.text);
     let over = deploy_at(&r.st, "alice", "t1b:own2:run", &wat_unique(84), Some(Duration::from_secs(60))).await;
     assert_eq!(over.status, StatusCode::TOO_MANY_REQUESTS, "{}", over.text);
+}
+
+// ------------------------------------------------- a `readers:` matcher whose store read failed (ADR-0108 D7)
+
+/// Alice's verb at `verb`, whose `write` list is `write`.
+async fn readers_written_verb(r: &Rig, verb: &str, write: &str) {
+    owned_verb(r, verb).await;
+    let wait = Some(Duration::from_secs(60));
+    let uri = format!("/act/{verb}/policy");
+    let body = format!(r#"{{"write":{write}}}"#).into_bytes();
+    let reply = call(&r.st, "alice", "PUT", &uri, "application/json", body, wait).await;
+    assert!(reply.status.is_success(), "setup: the policy: {}", reply.text);
+}
+
+/// Alice's object at `path`, readable by `read`.
+async fn readers_object(r: &Rig, path: &str, read: &str) {
+    let body = format!(r#"{{"$policy":{{"read":{read},"write":["owner"],"delete":["owner"]}}}}"#).into_bytes();
+    let wait = Some(Duration::from_secs(60));
+    let reply = call(&r.st, "alice", "PUT", &format!("/act/{path}"), "application/json", body, wait).await;
+    assert!(reply.status.is_success(), "setup: the readers object: {}", reply.text);
+}
+
+/// The two requests that replace a verb's code, as `(route name, method, URI)`.
+fn replacing_writes(verb: &str) -> [(&'static str, &'static str, String); 2] {
+    [
+        ("deploy", "POST", format!("/act/modules?verb={verb}&kind=action&wall_ms=30000")),
+        ("PUT code", "PUT", format!("/act/{verb}/code")),
+    ]
+}
+
+/// A request with no credential.
+async fn anonymous_call(st: &Arc<AppState>, method: &str, uri: &str, ct: &str, body: Vec<u8>) -> Reply {
+    let mut req = Request::builder().method(method).uri(uri).header(header::CONTENT_TYPE, ct);
+    req = req.header(header::HOST, "localhost");
+    let mut req = req.body(Body::from(body)).unwrap();
+    req.extensions_mut().insert(RequestDeadline(Instant::now() + Duration::from_secs(60)));
+    let resp = crate::build_router(st.clone(), Vec::new()).oneshot(req).await.expect("response");
+    let (status, headers) = (resp.status(), resp.headers().clone());
+    let b = axum::body::to_bytes(resp.into_body(), usize::MAX).await.unwrap();
+    Reply { status, headers, text: String::from_utf8_lossy(&b).into_owned() }
+}
+
+fn assert_undecided(what: &str, reply: &Reply) {
+    assert_eq!(reply.status, StatusCode::SERVICE_UNAVAILABLE, "{what}: {}", reply.text);
+    assert!(reply.headers.contains_key("retry-after"), "{what}: {:?}", reply.headers);
+    assert!(reply.text.contains("\"restact_code\":\"unavailable\""), "{what}: {}", reply.text);
+}
+
+fn reads_of_object(store: &crate::tests::fault_store_tests::FaultStore, path: &str) -> usize {
+    store.recorded_reads().iter().filter(|(op, p, _)| *op == "get_attrs" && p == path).count()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_replacing_deploy_whose_readers_read_failed_is_503_and_changes_nothing() {
+    let store = crate::tests::fault_store_tests::FaultStore::new(Arc::new(MemStore::new()));
+    let r = rig(RigOpts { exe: counting_exe, cpu_seconds: 30, store: Some(store.clone()), ..RigOpts::default() });
+    let wait = Some(Duration::from_secs(60));
+    readers_object(&r, "t2352dacl", r#"["public"]"#).await;
+    readers_written_verb(&r, "t2352d/a:run", r#"["readers:t2352dacl"]"#).await;
+
+    let spawned = || read_lines(&r.dir.path().join("COUNT"));
+    let before = spawned();
+    let healthy = deploy_at(&r.st, "bob", "t2352d/a:run", &wat_unique(91), wait).await;
+    assert!(healthy.status.is_success(), "control: bob replaces the code: {}", healthy.text);
+    assert_eq!(spawned(), before + 1, "the intercept fired: a replacement compiles in the counted child");
+    let code_tag = || async {
+        let reply = call(&r.st, "alice", "GET", "/act/t2352d/a:run/code", "application/wasm", Vec::new(), wait).await;
+        assert_eq!(reply.status, StatusCode::OK, "the stored code: {}", reply.text);
+        reply.headers.get("etag").expect("an entity tag").clone()
+    };
+    let stored = code_tag().await;
+
+    store.fail_get_attrs("t2352dacl");
+    let fired = store.injected();
+    for (what, method, uri) in replacing_writes("t2352d/a:run") {
+        let reply = call(&r.st, "bob", method, &uri, "application/wasm", wat_unique(92), wait).await;
+        assert_undecided(what, &reply);
+    }
+    assert!(store.injected() > fired, "the fault was never hit");
+    assert_eq!(code_tag().await, stored, "the stored code is unchanged");
+
+    // Under authentication an anonymous write is refused before any policy is read.
+    store.record_reads();
+    let compiled = spawned();
+    for (what, method, uri) in replacing_writes("t2352d/a:run") {
+        let reply = anonymous_call(&r.st, method, &uri, "application/wasm", wat_unique(93)).await;
+        assert_eq!(reply.status, StatusCode::UNAUTHORIZED, "anonymous {what}: {}", reply.text);
+    }
+    assert_eq!(reads_of_object(&store, "t2352dacl"), 0, "no read for an anonymous write under authentication");
+    assert_eq!(spawned(), compiled, "nothing compiles for it");
+}
+
+/// Without authentication every caller is anonymous, and a write the gate will refuse compiles nothing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_replacing_deploy_whose_readers_read_failed_compiles_nothing_for_an_anonymous_caller() {
+    let store = crate::tests::fault_store_tests::FaultStore::new(Arc::new(MemStore::new()));
+    let Rig { st, dir, sched } =
+        rig(RigOpts { exe: counting_exe, cpu_seconds: 30, store: Some(store.clone()), ..RigOpts::default() });
+    let mut st = Arc::try_unwrap(st).unwrap_or_else(|_| panic!("state already shared"));
+    st.jwt_secret = None;
+    let r = Rig { st: Arc::new(st), dir, sched };
+
+    for (verb, write) in [("t2352e/a:run", r#"["readers:t2352eacl"]"#), ("t2352e/b:run", r#"["readers:t2352egone"]"#)] {
+        let uri = format!("/act/modules?verb={verb}&kind=action&wall_ms=30000");
+        let born = anonymous_call(&r.st, "POST", &uri, "application/wasm", wat_unique(94)).await;
+        assert_eq!(born.status, StatusCode::CREATED, "setup: {}", born.text);
+        let body = format!(r#"{{"write":{write}}}"#).into_bytes();
+        let set = anonymous_call(&r.st, "PUT", &format!("/act/{verb}/policy"), "application/json", body).await;
+        assert!(set.status.is_success(), "setup: the policy: {}", set.text);
+    }
+    let acl = br#"{"$policy":{"read":["public"],"write":["public"],"delete":["public"]}}"#.to_vec();
+    let put = anonymous_call(&r.st, "PUT", "/act/t2352eacl", "application/json", acl).await;
+    assert!(put.status.is_success(), "setup: the readers object: {}", put.text);
+
+    let spawned = || read_lines(&r.dir.path().join("COUNT"));
+    let before = spawned();
+    for (what, method, uri) in replacing_writes("t2352e/b:run") {
+        let reply = anonymous_call(&r.st, method, &uri, "application/wasm", wat_unique(95)).await;
+        assert_eq!(reply.status, StatusCode::UNAUTHORIZED, "refused {what}: {}", reply.text);
+    }
+    assert_eq!(spawned(), before, "nothing compiles for a refused write");
+
+    store.fail_get_attrs("t2352eacl");
+    let fired = store.injected();
+    for (what, method, uri) in replacing_writes("t2352e/a:run") {
+        let reply = anonymous_call(&r.st, method, &uri, "application/wasm", wat_unique(96)).await;
+        assert_undecided(what, &reply);
+    }
+    assert!(store.injected() > fired, "the fault was never hit");
+    assert_eq!(spawned(), before, "nothing compiles for a write that could not be decided");
+}
+
+/// Reads of the named object per request by a signed-in caller: one for the deploy route's gate, and two for
+/// `PUT :verb/code`, which checks before it prepares the code and again at the gate.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_replacing_deploy_whose_readers_read_is_healthy_adds_no_store_read() {
+    let store = crate::tests::fault_store_tests::FaultStore::new(Arc::new(MemStore::new()));
+    let r = rig(RigOpts { exe: counting_exe, cpu_seconds: 30, store: Some(store.clone()), ..RigOpts::default() });
+    let wait = Some(Duration::from_secs(60));
+    readers_object(&r, "t2352fopen", r#"["public"]"#).await;
+    readers_object(&r, "t2352fshut", r#"["owner"]"#).await;
+
+    let cells = [
+        ("admitted by readers", r#"["readers:t2352fopen"]"#, "t2352fopen", true),
+        ("refused by readers", r#"["readers:t2352fshut"]"#, "t2352fshut", false),
+        ("readers admits before a later rule", r#"["readers:t2352fopen","sub:bob"]"#, "t2352fopen", true),
+        ("readers refuses before a later rule", r#"["readers:t2352fshut","sub:bob"]"#, "t2352fshut", true),
+    ];
+    let mut seen = Vec::new();
+    let mut want = Vec::new();
+    for (i, (cell, write, object, admitted)) in cells.into_iter().enumerate() {
+        let verb = format!("t2352f/{i}:run");
+        readers_written_verb(&r, &verb, write).await;
+        for (route, method, uri) in replacing_writes(&verb) {
+            store.record_reads();
+            let reply = call(&r.st, "bob", method, &uri, "application/wasm", wat_unique(100 + i), wait).await;
+            seen.push((cell, route, reads_of_object(&store, object)));
+            assert_eq!(reply.status.is_success(), admitted, "{cell}, {route}: {} {}", reply.status, reply.text);
+            if !admitted {
+                assert_eq!(reply.status, StatusCode::FORBIDDEN, "{cell}, {route}: {}", reply.text);
+            }
+            want.push((cell, route, if route == "PUT code" { 2 } else { 1 }));
+        }
+    }
+    assert_eq!(seen, want);
+}
+
+// ------------------------------------------------- the size ceiling answers before any compile
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn t1b_a_code_put_over_the_module_ceiling_starts_no_compile() {
+    let r = rig(RigOpts { exe: counting_exe, cpu_seconds: 30, ..RigOpts::default() });
+    owned_verb(&r, "t1bbig/a:run").await;
+    let spawned = || read_lines(&r.dir.path().join("COUNT"));
+    let put = |body: Vec<u8>| {
+        let st = r.st.clone();
+        async move {
+            let wait = Some(Duration::from_secs(60));
+            call(&st, "alice", "PUT", "/act/t1bbig/a:run/code", "application/wasm", body, wait).await
+        }
+    };
+    let before = spawned();
+    let small = put(wat_unique(85)).await;
+    assert_eq!(small.status, StatusCode::NO_CONTENT, "{}", small.text);
+    assert_eq!(spawned(), before + 1, "the intercept fired: a replacement compiles in the counted child");
+    let reply = put(vec![0; 10 * 1024 * 1024 + 1]).await;
+    assert_eq!(reply.status, StatusCode::PAYLOAD_TOO_LARGE, "{}", reply.text);
+    assert_eq!(spawned(), before + 1, "no compile is started for an oversized upload");
 }
 
 // ------------------------------------------------- a source upload's charge (U16, the ledger cells)
@@ -1879,6 +2090,31 @@ async fn t1c_u17_a_write_refused_by_its_plan_gates_is_free_and_one_refused_after
     );
 }
 
+async fn t1c_u17_a_refused_override_of_an_inherited_verb_compiles_nothing() {
+    let r = rig(RigOpts { exe: probe_exe, ..RigOpts::default() });
+    let secs = Some(Duration::from_secs(60));
+    // Bob may not read the first, and saving code cannot copy the second's authority even for its owner.
+    let (hidden, elevated) = (vname(), vname());
+    for (n, name, extra) in [(273, &hidden, ""), (274, &elevated, "&runs_as=owner")] {
+        let (o, v) = name.split_once(':').expect("a route");
+        let first = deploy_at(&r.st, "alice", &format!("{o}/%7Bid%7D:{v}{extra}"), &wat_unique(n), secs).await;
+        assert_eq!(first.status, StatusCode::CREATED, "{}", first.text);
+    }
+    let at = |name: &str| name.replacen(':', "/42:", 1);
+    let base = spawns(&r);
+    for (who, name, n, want) in
+        [("bob", &hidden, 275, StatusCode::FORBIDDEN), ("alice", &elevated, 276, StatusCode::CONFLICT)]
+    {
+        let refused = write(&r.st, who, Write::Code, &at(name), 0, n, secs).await;
+        assert_eq!(refused.status, want, "{who}: {}", refused.text);
+        assert_eq!((spawns(&r), r.sched.waiting()), (base, 0), "{who}: a refused override spawns and queues nothing");
+    }
+    // Control: the same write by a caller it admits does compile.
+    let made = write(&r.st, "alice", Write::Code, &at(&hidden), 0, 277, secs).await;
+    assert_eq!(made.status, StatusCode::CREATED, "{}", made.text);
+    assert_eq!(spawns(&r), base + 1, "an admitted override compiles once");
+}
+
 async fn t1c_u17_a_dropped_code_replace_leaves_no_child() {
     let r = rig(RigOpts { exe: probe_exe, cpu_seconds: SLOW_CPU, ..RigOpts::default() });
     let verb = vname();
@@ -1944,6 +2180,7 @@ async fn t1c_u17_a_rollback_to_a_sha_outside_this_verbs_history_opens_nothing_an
 async fn t1c_u17_a_write_dropped_rollback_cases() {
     crate::tests::test_support::run_async_cases!(
         t1c_u17_a_write_refused_by_its_plan_gates_is_free_and_one_refused_after_its_compile_is_charged_once,
+        t1c_u17_a_refused_override_of_an_inherited_verb_compiles_nothing,
         t1c_u17_a_dropped_code_replace_leaves_no_child,
         t1c_u17_a_rollback_to_a_sha_outside_this_verbs_history_opens_nothing_and_is_409,
     );

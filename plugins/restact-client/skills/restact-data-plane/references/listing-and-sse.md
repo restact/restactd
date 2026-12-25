@@ -10,9 +10,12 @@ curl -gsS "$BASE/act?filter=kind=note"                  # feature object-query
 curl -gsS "$BASE/act?filter=kind=note&readMask=title,kind"
 ```
 
+- The listing takes only `prefix`, `pageSize`, `pageToken`, `filter`, `readMask` and `read_mask`; any other name is `400`.
 - `nextPageToken` is opaque and issued by the server, bound to the filter and the
   caller. Pass it back unchanged; never build one. A token the server did not issue
   for that listing answers `400 invalid-input`. An empty `pageToken` is the first page.
+- A page may be shorter than `pageSize`, even empty, and still carry `nextPageToken`.
+  Go on until there is none. A listing past the request's deadline is `504` `timeout`.
 - Returns `{"objects":[{"path":…,"properties":N}, …], "nextPageToken":…}` —
   only objects **with stored data** that the caller may read (listing ⊆
   readable), ordered by path in byte (code-point) order.
@@ -38,6 +41,7 @@ curl -N -gsS -H 'Accept: text/event-stream' "$BASE/act/rooms/lobby"
 ```
 
 - **Read-gated** exactly like a data-plane `GET`.
+- A stream takes only `?after=` and `?scope=`; any other query name is `400`.
 - Each event carries a monotonic `id`. Reconnect with `Last-Event-ID: <id>`
   (or `?after=<id>`) to replay what you missed (neither replay nor a live stream includes events from before the object was last deleted); a `gap` event means you fell
   behind the replay window, or behind the host's live delivery window (a node-wide event flood can do this on any topic) — its data is `{"$publisher":{"kind":"host"}}` and never carries a count; reconcile with a full `GET`, then resume.

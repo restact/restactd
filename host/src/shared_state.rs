@@ -21,6 +21,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
 
 use crate::app_state::BoundedMap;
+use crate::failure::Failure;
 use crate::sync::LockExt;
 use crate::webhook_replay::{
     HolderToken, OwnerTag, ReplayClock, ReplayConfig, ReplayFill, ReplayId, Retention, WebhookClaim, WebhookStart,
@@ -52,8 +53,15 @@ pub(crate) enum IdemOutcome {
     /// A completed result already exists under this key — replay these bytes
     /// instead of re-executing.
     Replay(Vec<u8>),
-    /// Another request holds the claim (still in flight) — refuse with `409`.
+    /// Another request holds the claim (still in flight) — refuse with `409` `request-in-flight`.
     InProgress,
+    /// The store could not say who holds the key — refuse with `503` `unavailable`; nothing runs.
+    #[allow(dead_code)] // only a shared store can fail
+    Unavailable,
+    /// The claim is pending and older than the age bound: no outcome was recorded, and the key is not granted
+    /// again until retention removes it (ADR-0050).
+    #[allow(dead_code)] // only a shared store can strand a claim
+    Unknown,
     /// The in-process table is full of in-flight claims (none can be evicted without
     /// losing single-flight) — refuse with `503`; the client retries.
     Saturated,
@@ -79,7 +87,18 @@ pub(crate) struct OperationView {
     pub(crate) done: bool,
     pub(crate) result: Option<Vec<u8>>,
     pub(crate) error: Option<serde_json::Value>,
+    /// The failed verb's text. No read shows it before testing the reader (ADR-0214).
+    pub(crate) failure: Option<Box<Failure>>,
 }
+
+/// What a failed operation records: the problem every read shows, and the typed failure of the verb that failed.
+pub(crate) struct OpError {
+    pub(crate) problem: serde_json::Value,
+    pub(crate) failure: Option<Box<Failure>>,
+}
+
+/// How an operation ended.
+pub(crate) type OpOutcome = Result<Vec<u8>, OpError>;
 
 /// Cross-node (or, by default, in-process) HTTP-layer shared state: idempotency
 /// single-flight + async operations. See ADR-0050.
@@ -111,11 +130,10 @@ pub(crate) trait SharedState: Send + Sync {
     /// `None`, so a sequential id is not a cross-tenant handle — absent and
     /// not-owner are indistinguishable).
     fn op_get(&self, id: &str, owner: &str) -> Option<OperationView>;
-    /// Settle a running operation with its `outcome` (`Ok(result)` / `Err(problem
-    /// JSON)`). A no-op if the operation was cancelled while running (the result is
+    /// Settle a running operation with its `outcome`. A no-op if the operation was cancelled while running (the result is
     /// discarded) or no longer present. Called by the background task that ran it,
     /// so no owner check is needed.
-    fn op_settle(&self, id: &str, outcome: Result<Vec<u8>, serde_json::Value>);
+    fn op_settle(&self, id: &str, outcome: OpOutcome);
     /// Best-effort cancel of operation `id` owned by `owner`: marks it cancelled +
     /// done (if not already done) and returns the post-cancel view; `None` if absent
     /// or not owned.
@@ -132,7 +150,7 @@ pub(crate) trait SharedState: Send + Sync {
     // --- Webhook replay guard (ADR-0161 D21) ---
 
     /// Claim the identity: `Claimed` with the holder's token, `Accepted` or `InFlight` for an identity
-    /// already present (answered before either cap is tested), or `Full`.
+    /// already present (answered before either cap is tested), `Full`, or `Unavailable` when the guard fails.
     fn webhook_claim(&self, id: &ReplayId, owner: &OwnerTag, retention: Retention) -> WebhookClaim;
     /// The holder's start re-stamp. Anything but `Run` means the claim was lost and the verb must not run.
     fn webhook_start(&self, id: &ReplayId, token: &HolderToken) -> WebhookStart;
@@ -159,6 +177,7 @@ struct Operation {
     done: bool,
     result: Option<Vec<u8>>,
     error: Option<serde_json::Value>,
+    failure: Option<Box<Failure>>,
     cancelled: bool,
     /// The principal that started it (its `label()`); poll/cancel are owner-scoped.
     owner: String,
@@ -166,7 +185,12 @@ struct Operation {
 
 impl Operation {
     fn view(&self) -> OperationView {
-        OperationView { done: self.done, result: self.result.clone(), error: self.error.clone() }
+        OperationView {
+            done: self.done,
+            result: self.result.clone(),
+            error: self.error.clone(),
+            failure: self.failure.clone(),
+        }
     }
 }
 
@@ -322,7 +346,7 @@ impl SharedState for InProcessSharedState {
         self.operations.lock_safe().get(id).filter(|op| op.owner == owner).map(Operation::view)
     }
 
-    fn op_settle(&self, id: &str, outcome: Result<Vec<u8>, serde_json::Value>) {
+    fn op_settle(&self, id: &str, outcome: OpOutcome) {
         let mut ops = self.operations.lock_safe();
         if let Some(op) = ops.get_mut(id) {
             if op.cancelled {
@@ -331,7 +355,10 @@ impl SharedState for InProcessSharedState {
             op.done = true;
             match outcome {
                 Ok(bytes) => op.result = Some(bytes),
-                Err(problem) => op.error = Some(problem),
+                Err(OpError { problem, failure }) => {
+                    op.error = Some(problem);
+                    op.failure = failure;
+                }
             }
         }
     }
@@ -385,7 +412,7 @@ impl SharedState for InProcessSharedState {
             if writable {
                 g.table.claim(now, id, owner, retention)
             } else {
-                let c = g.table.peek(now, id).unwrap_or(WebhookClaim::Full(crate::webhook_replay::FullScope::Host));
+                let c = g.table.peek(now, id).unwrap_or(WebhookClaim::Unavailable);
                 (c, None)
             }
         };

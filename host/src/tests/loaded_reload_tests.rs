@@ -300,7 +300,7 @@ async fn w4_a_reload_that_waits_behind_a_queued_deploy_past_its_wait_answers_bus
 
     let deploy_b = h.start_deploy("bob", &route("b"), b.clone(), Duration::from_secs(60));
     until("B's deploy queues in the ring", Duration::from_secs(5), || h.sched.waiting() == 1).await;
-    // A wait of one second: the deadline less the compile CPU limit.
+    // A wait of 2.5 seconds: half of the 5 second deadline.
     let reload_a = h.start_call("alice", &ra1, Duration::from_secs(CPU_SECONDS as u64 + 1));
     tokio::time::sleep(Duration::from_millis(300)).await;
     drop(slot);
@@ -506,7 +506,7 @@ async fn w8_an_anonymous_deploy_on_an_open_host_charges_the_anonymous_key() {
     let (status, text) = req(
         &st,
         "POST",
-        &format!("/act/modules?verb={}&wall_ms=30000", route("anon")),
+        &format!("/act/modules?verb={}&kind=action&wall_ms=30000", route("anon")),
         None,
         "application/wasm",
         bytes.clone(),
@@ -544,7 +544,7 @@ async fn w8_a_deploy_by_a_named_caller_over_http_charges_that_caller() {
     let (status, text) = req(
         &st,
         "POST",
-        &format!("/act/modules?verb={}&wall_ms=30000", route("named")),
+        &format!("/act/modules?verb={}&kind=action&wall_ms=30000", route("named")),
         Some("alice"),
         "application/wasm",
         bytes.clone(),
@@ -888,7 +888,7 @@ async fn w9_when_the_other_keys_turn_reaches_the_item_first_the_waiters_turn_is_
 async fn w9_a_waiter_that_gives_up_leaves_the_item_for_the_others() {
     let Shared { h, r, n0, .. } = shared_fixture(931, 1).await;
     let slot = h.sched.acquire("sub:holder", None).await.expect("the one slot");
-    // A wait of one second: the deadline less the compile CPU limit.
+    // A wait of 2.5 seconds: half of the 5 second deadline.
     let a = h.start_call("alice", &r[0], Duration::from_secs(CPU_SECONDS as u64 + 1));
     nap(200).await;
     let v = h.start_call("vera", &r[0], LONG);
@@ -969,10 +969,10 @@ async fn w9_a_pick_and_a_leave_at_the_same_moment_have_exactly_one_winner() {
     let f = fired.clone();
     crate::compile_cache::sched::set_pick_hook(&h.sched, move || {
         f.store(true, Ordering::SeqCst);
-        std::thread::sleep(Duration::from_millis(1800));
+        std::thread::sleep(Duration::from_millis(3000));
     });
     let slot = h.sched.acquire("sub:holder", None).await.expect("the one slot");
-    // A wait of one second, which passes while the hook holds the pick.
+    // A wait of half the deadline, which passes while the hook holds the pick.
     let a = h.start_call("alice", &r[0], Duration::from_secs(CPU_SECONDS as u64 + 1));
     nap(300).await;
     drop(slot);

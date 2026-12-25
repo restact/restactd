@@ -107,13 +107,14 @@ fn http() -> ureq::Agent {
     ureq::Agent::config_builder().http_status_as_error(false).proxy(None).build().into()
 }
 
+use crate::kill_on_drop::{KillOnDrop, SpawnOwned};
 use crate::site_pin;
 
 use crate::private_tempdir;
 
 use std::io::Read;
 use std::path::PathBuf;
-use std::process::{Child, Command, Stdio};
+use std::process::{Command, Stdio};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -190,7 +191,7 @@ fn strip_telemetry_env(cmd: &mut Command) {
 // ── Harness: spawn the real restactd binary, capture its stderr ────────
 
 struct HostProc {
-    child: Child,
+    child: KillOnDrop,
     base: String,
     log: Arc<Mutex<Vec<u8>>>,
     _data: tempfile::TempDir,
@@ -222,7 +223,7 @@ impl HostProc {
             cmd.env(k, v);
         }
         let warm = shared_compile_cache::first_compile_lock(&cmd, &shared_compile_cache::env_runners(&cmd));
-        let mut child = cmd.spawn().expect("spawn restactd");
+        let mut child = cmd.spawn_owned().expect("spawn restactd");
         let stdout = child.stdout.take().expect("piped stdout");
         let stderr = child.stderr.take().expect("piped stderr");
         let stdout_log = Arc::new(Mutex::new(Vec::new()));
@@ -691,8 +692,7 @@ fn count_production_eprintln(rel: &str) -> Vec<String> {
             }
             continue;
         }
-        let next_is_inline_mod =
-            lines.get(lineno + 1).is_some_and(|n| n.starts_with("mod ") && n.trim_end().ends_with('{'));
+        let next_is_inline_mod = lines.get(lineno + 1).is_some_and(|n| crate::site_pin::opens_inline_mod(n));
         if *line == "#[cfg(test)]" && next_is_inline_mod {
             in_test_mod = true;
             continue;
@@ -960,7 +960,7 @@ fn b6c5_facade_mints_the_new_target_constants() {
 // ═════════════════════════════════════════════════════════════════════════
 
 struct PipedHostProc {
-    child: Child,
+    child: KillOnDrop,
     base: String,
     stdout_buf: Arc<Mutex<Vec<u8>>>,
     stderr_buf: Arc<Mutex<Vec<u8>>>,
@@ -983,7 +983,7 @@ impl PipedHostProc {
             cmd.env(k, v);
         }
         let warm = shared_compile_cache::first_compile_lock(&cmd, &shared_compile_cache::env_runners(&cmd));
-        let mut child = cmd.spawn().expect("spawn restactd");
+        let mut child = cmd.spawn_owned().expect("spawn restactd");
         let stdout = child.stdout.take().expect("piped stdout");
         let stderr = child.stderr.take().expect("piped stderr");
         let stdout_buf = Arc::new(Mutex::new(Vec::new()));

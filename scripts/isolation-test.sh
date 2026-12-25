@@ -59,7 +59,7 @@ grep -q 'per-request worker process' "$LOG" && ok "host enabled per-request work
 say "Invocation + composition run in the worker subprocess"
 code "upload docs:wordCount (function)" 201 -X POST --data-binary @"$WC" "$B/act/modules?verb=docs:wordCount&kind=function&$WALL"
 body "GET wordCount -> 3 (in worker)" "3" -X GET --data-binary 'alpha beta gamma' "$B/act/docs:wordCount"
-code "upload docs:summarize (composes)" 201 -X POST --data-binary @"$SUM" "$B/act/modules?verb=docs:summarize&calls=docs:wordCount&$WALL"
+code "upload docs:summarize (composes)" 201 -X POST --data-binary @"$SUM" "$B/act/modules?verb=docs:summarize&kind=action&calls=docs:wordCount&$WALL"
 body "summarize composes wordCount (whole tree in worker)" "summary (3 words)" -X POST --data-binary 'alpha beta gamma' "$B/act/docs:summarize"
 
 say "Hook names (#1092): the kind rule holds under process isolation"
@@ -67,6 +67,10 @@ code "onFoo as a function -> 400"        400 -X POST --data-binary @"$WC"   "$B/
 body "onFoo function refusal says action" "action" -X POST --data-binary @"$WC" "$B/act/modules?verb=hk1092:onFoo&kind=function&$WALL"
 code "onFoo as an action -> 201"         201 -X POST --data-binary @"$DEMO" "$B/act/modules?verb=hk1092:onFoo&kind=action&$WALL"
 code "online as a function -> 201"       201 -X POST --data-binary @"$WC"   "$B/act/modules?verb=hk1092:online&kind=function&$WALL"
+body "a misspelt kind is refused, naming the parameter" '"parameter":"kind"' -X POST --data-binary @"$DEMO" "$B/act/modules?verb=hk1092:typo&kind=functoin&$WALL"
+code "a misspelt kind -> 400"            400 -X POST --data-binary @"$DEMO" "$B/act/modules?verb=hk1092:typo&kind=functoin&$WALL"
+code "the misspelt-kind deploy left nothing" 404 "$B/act/hk1092:typo/meta"
+code "control: a deployed verb has a meta" 200 "$B/act/hk1092:online/meta"
 body "online runs in the worker"         "3" -X GET --data-binary 'alpha beta gamma' "$B/act/hk1092:online"
 # ?input= reaches a function in the worker (query-input is a core token).
 body "?input= feeds a function in the worker" "3" -X GET "$B/act/hk1092:online?input=alpha%20beta%20gamma"
@@ -86,7 +90,7 @@ body "worker publish reached the parent's replay ring (payload)"    '"verb":"ops
 say "Limits + error-code fidelity cross the process boundary"
 code "memory bomb denied (507) via worker" 507 -X POST --data-binary 'grow 100' "$B/act/demo:run"
 code "infinite loop (fuel 429) via worker"  429 -X POST --data-binary 'loop'     "$B/act/demo:run"
-code "upload loopy:a"                        201 -X POST --data-binary @"$DEMO" "$B/act/modules?verb=loopy:a&calls=loopy:a&$WALL"
+code "upload loopy:a"                        201 -X POST --data-binary @"$DEMO" "$B/act/modules?verb=loopy:a&kind=action&calls=loopy:a&$WALL"
 body "cycle detected (508 code) via worker" "composition-cycle" -X POST --data-binary 'call loopy:a echo hi' "$B/act/loopy:a"
 
 say "SEC-H2: per-tenant FUEL quota is enforced across the worker boundary"
@@ -218,7 +222,8 @@ min5() { local m="" v; for _ in 1 2 3 4 5; do v=$(call_ms); { [ -z "$m" ] || [ "
 call_ms >/dev/null  # one call before the baseline
 BASE="$(min5)"
 for i in $(seq 1 60); do
-  curl -gs -o /dev/null -X POST -H 'Content-Type: text/javascript' --data-binary "function invoke(i){ return \"v$i\"; }" "$B/act/modules?verb=many:v$i&kind=action&lang=text/javascript&$WALL"
+  c=$(curl -gs -o /dev/null -w '%{http_code}' -X POST -H 'Content-Type: text/javascript' --data-binary "function invoke(i){ return \"v$i\"; }" "$B/act/modules?verb=many:v$i&kind=action&lang=text/javascript&$WALL")
+  [ "$c" = 201 ] || bad "setup: deploy of many:v$i answered $c, want 201"
 done
 code "the 60th extra script verb is deployed" 200 -X POST --data-binary 'x' "$B/act/many:v60"
 MANY="$(min5)"

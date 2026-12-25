@@ -2155,7 +2155,7 @@ mod tests {
             let layer = crate::telemetry::test_capture::CaptureLayer::new();
             {
                 let _g = tracing::subscriber::set_default(tracing_subscriber::registry().with(layer.clone()));
-                crate::pg::prune_tick(&mut c, 0).await;
+                crate::pg::prune_tick(&mut c, 0, 0).await;
             }
             assert_eq!(cursor(&mut c, "s683p").await, Some(1), "the prune leaves the cursor");
             assert!(
@@ -2610,7 +2610,7 @@ mod tests {
                 let _restore = Restore(std::env::var_os("RESTACT_PG_EVENT_LOG_CAP"));
                 std::env::set_var("RESTACT_PG_EVENT_LOG_CAP", "2");
                 tokio::task::block_in_place(|| {
-                    tokio::runtime::Handle::current().block_on(crate::pg::prune_tick(&mut c, i64::MAX))
+                    tokio::runtime::Handle::current().block_on(crate::pg::prune_tick(&mut c, i64::MAX, 0))
                 });
             }
             assert_eq!(retained_seqs(&mut c).await, seqs, "the prune does not touch event_log");
@@ -3438,6 +3438,7 @@ mod tests {
         std::fs::write(&script, format!("#!/bin/sh\ncat '{}'\n", reply.display())).unwrap();
         std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
         let inner = crate::wasm_exec::WasmtimeExecutor::new(pg.store.clone()).expect("executor");
+        crate::tests::test_support::register_stub_route(&inner, "any:thing");
         let bus = inner.event_bus();
         bus.set_transport(pg.event_transport.clone());
         let mut pe = crate::process_exec::ProcessExecutor::new(inner, None).unwrap();
@@ -3936,7 +3937,7 @@ mod tests {
                 "fixture: the sets are stored"
             );
             let ledger_before = ledger(&mut c).await;
-            crate::pg::prune_tick(&mut c, now - 3600).await;
+            crate::pg::prune_tick(&mut c, now - 3600, 0).await;
             assert!(
                 held(&mut c, old1).await.is_none() && held(&mut c, old2).await.is_none(),
                 "an old row's set is cleared"
@@ -3984,7 +3985,7 @@ mod tests {
             assert_eq!(got.len(), 2, "fixture: the rows are held");
             let mut pc = conn(&url).await;
             let now = crate::store::now_unix() as i64;
-            let mut prune = tokio::spawn(async move { crate::pg::prune_tick(&mut pc, now - 3600).await });
+            let mut prune = tokio::spawn(async move { crate::pg::prune_tick(&mut pc, now - 3600, 0).await });
             let waited = tokio::time::timeout(Duration::from_secs(2), &mut prune).await;
             held.rollback().await.expect("release");
             if waited.is_err() {

@@ -165,6 +165,15 @@ impl Executor for SpyExec {
     fn replay_floor(&self, topic: &str) -> Result<u64, InvokeError> {
         self.inner.replay_floor(topic)
     }
+    fn judged_topic_read(
+        &self,
+        topic: &str,
+        reader: Option<&crate::auth::Principal>,
+        dated: bool,
+        first: &mut dyn FnMut(),
+    ) -> Result<crate::executors::TopicRead, crate::InvokeError> {
+        self.inner.judged_topic_read(topic, reader, dated, first)
+    }
     fn invoke(
         &self,
         route: &str,
@@ -196,6 +205,16 @@ impl Executor for SpyExec {
     fn resolve_defining_route(&self, route: &str) -> Option<String> {
         self.inner.resolve_defining_route(route)
     }
+    fn query_refusal(
+        &self,
+        route: &str,
+        required: crate::wasm_exec::VerbKind,
+        principal: &crate::auth::Principal,
+        account: &crate::http_verb::webhook::account::CostAccount,
+        q: &crate::query_params::ParsedQuery,
+    ) -> Option<crate::wasm_exec::InvokeError> {
+        self.inner.query_refusal(route, required, principal, account, q)
+    }
     fn verb_policy(&self, route: &str) -> Option<crate::policy::Policy> {
         self.inner.verb_policy(route)
     }
@@ -209,11 +228,14 @@ impl Executor for SpyExec {
     ) -> Option<crate::registry::NativeConflict> {
         self.inner.native_write_conflict(route, write)
     }
-    fn verb_code(&self, route: &str) -> Option<(Vec<u8>, String)> {
-        self.inner.verb_code(route)
+    fn try_verb_code(&self, route: &str) -> std::io::Result<Option<(Vec<u8>, String)>> {
+        self.inner.try_verb_code(route)
     }
-    fn verb_source(&self, route: &str) -> Option<(Vec<u8>, String, String)> {
-        self.inner.verb_source(route)
+    fn try_verb_source(&self, route: &str) -> std::io::Result<Option<(Vec<u8>, String, String)>> {
+        self.inner.try_verb_source(route)
+    }
+    fn try_verb_history(&self, route: &str) -> std::io::Result<Option<crate::store::DeploymentRecord>> {
+        self.inner.try_verb_history(route)
     }
     fn verb_info(&self, route: &str) -> Option<crate::registry::VerbInfo> {
         self.inner.verb_info(route)
@@ -244,6 +266,26 @@ impl Executor for SpyExec {
         hint: Option<crate::wasm_exec::PreparedReplace>,
     ) -> Option<Result<DeployInfo, DeployError>> {
         self.inner.replace_source(route, source, mt, by, via, hint)
+    }
+    fn code_target(&self, route: &str) -> std::io::Result<Option<crate::wasm_exec::CodeTarget>> {
+        self.inner.code_target(route)
+    }
+    fn prepare_override(
+        &self,
+        from: &crate::wasm_exec::InheritedDefinition,
+        copy: &crate::wasm_exec::OverrideWrite,
+        bytes: &[u8],
+    ) -> Option<crate::wasm_exec::PreparedReplace> {
+        self.inner.prepare_override(from, copy, bytes)
+    }
+    fn commit_override(
+        &self,
+        from: &crate::wasm_exec::InheritedDefinition,
+        copy: &crate::wasm_exec::OverrideWrite,
+        bytes: &[u8],
+        hint: Option<crate::wasm_exec::PreparedReplace>,
+    ) -> Result<crate::wasm_exec::Overridden, DeployError> {
+        self.inner.commit_override(from, copy, bytes, hint)
     }
     fn prepare_replace(
         &self,
@@ -280,14 +322,18 @@ impl Executor for SpyExec {
         props: Vec<crate::store::PropertyDefRecord>,
         writer: Option<String>,
         via: Option<crate::store::DelegatedWrite>,
-    ) -> Option<Result<(), DeployError>> {
+    ) -> Option<Result<crate::executors::PropsWrite, DeployError>> {
         self.inner.set_properties(route, props, writer, via)
+    }
+    fn visit_property_overlaps(
+        &self,
+        rec: &crate::store::DeploymentRecord,
+        visit: &mut dyn FnMut(crate::executors::DeclarationOverlap),
+    ) -> std::io::Result<()> {
+        self.inner.visit_property_overlaps(rec, visit)
     }
     fn reown(&self, route: &str, from: &str, to: &str) -> Option<Result<ReownVerbOutcome, DeployError>> {
         self.inner.reown(route, from, to)
-    }
-    fn verb_history(&self, route: &str) -> Option<crate::store::DeploymentRecord> {
-        self.inner.verb_history(route)
     }
     fn rollback(
         &self,
@@ -324,6 +370,23 @@ impl Executor for SpyExec {
     }
     fn object_get(&self, p: &str, who: &crate::auth::Principal) -> Option<crate::store::Attrs> {
         self.inner.object_get(p, who)
+    }
+    fn object_get_checked(
+        &self,
+        p: &str,
+        who: &crate::auth::Principal,
+    ) -> std::result::Result<Option<crate::store::Attrs>, crate::wasm_exec::InvokeError> {
+        self.inner.object_get_checked(p, who)
+    }
+    fn object_get_withheld(
+        &self,
+        p: &str,
+        who: &crate::auth::Principal,
+    ) -> std::result::Result<
+        Option<(crate::store::Attrs, Vec<crate::wasm_exec::Withheld>)>,
+        crate::wasm_exec::InvokeError,
+    > {
+        self.inner.object_get_withheld(p, who)
     }
     fn object_put(
         &self,
@@ -399,7 +462,7 @@ impl Executor for SpyExec {
     fn object_write_allowed_checked(&self, p: &str, who: &crate::auth::Principal) -> Result<bool, InvokeError> {
         self.inner.object_write_allowed_checked(p, who)
     }
-    fn readers_can_read(&self, p: &str, who: &crate::auth::Principal) -> bool {
+    fn readers_can_read(&self, p: &str, who: &crate::auth::Principal) -> crate::policy::Decision {
         self.inner.readers_can_read(p, who)
     }
     fn object_get_repr(&self, p: &str, who: &crate::auth::Principal) -> ObjectRepr {
@@ -416,7 +479,7 @@ impl Executor for SpyExec {
     ) -> Result<Option<(String, crate::store::ObjectPolicyRecord, Option<String>)>, InvokeError> {
         self.inner.object_policy(p, who, raw)
     }
-    fn object_own_policy_raw(&self, p: &str) -> Option<String> {
+    fn object_own_policy_raw(&self, p: &str) -> std::result::Result<Option<String>, crate::wasm_exec::InvokeError> {
         self.inner.object_own_policy_raw(p)
     }
     fn accessor_read_advisory(
@@ -434,7 +497,7 @@ impl Executor for SpyExec {
         cascade: bool,
         pre: Option<&crate::Preconditions>,
     ) -> Result<(), InvokeError> {
-        self.inner.object_delete(p, who, cascade, pre)
+        self.inner.object_delete(p, who, crate::wasm_exec::CascadeMode::of_coupled(cascade), pre)
     }
     fn quota_exceeded(&self, tenant: &str) -> Option<crate::quota::QuotaHit> {
         self.inner.quota_exceeded(tenant)
@@ -1014,6 +1077,27 @@ fn the_plans_member_count_check_counts_the_owner_stamp() {
     let e =
         plan_members(crate::wasm_exec::MAX_OBJECT_KEYS).expect_err("1024 members and the owner stamp are one key over");
     assert!(e.contains("1024") || e.contains("propert") || e.contains("limit"), "{e}");
+}
+
+/// A seed object over the parsed-size cap (restactd#2360) refuses boot and names the entry; one under it applies.
+#[test]
+fn object_parsed_cap_a_seed_over_it_refuses_and_names_the_entry() {
+    use crate::tests::object_parsed_cap_tests::{records, OVER, UNDER};
+    let run = |path: &str, count: usize| {
+        let r = rig(ObjectBinding::Implicit);
+        let d = bundle(vec![json!({ "object": path, "members": { "k": records(count) } })], &[]);
+        let out = seed::plan(&WriteRules::from_state(&r.st), &[d.path().to_path_buf()])
+            .map_err(|e| e.to_string())
+            .and_then(|p| apply(&r, &p));
+        (out, r.store.get_attrs(path).unwrap_or_default().contains_key("k"))
+    };
+    let (ok, stored) = run("pcap/under", UNDER);
+    assert!(ok.is_ok() && stored, "control: a seed under the cap applies: {ok:?}");
+    let (out, stored) = run("pcap/over", OVER);
+    let e = out.expect_err("a seed over the cap refuses");
+    assert!(e.contains("pcap/over"), "the refusal names the entry: {e}");
+    assert!(e.contains("25165824") || e.contains("24 MiB"), "the refusal names the limit: {e}");
+    assert!(!stored, "a refused seed stored something");
 }
 
 #[test]

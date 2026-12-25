@@ -37,6 +37,173 @@ code() { local d="$1" w="$2"; shift 2; local c; c="$(curl -gs -o /dev/null -w '%
 body() { local d="$1" w="$2"; shift 2; local g; g="$(curl -gs "$@")"; case "$g" in *"$w"*) ok "$d";; *) bad "$d — wanted *$w*, got '$g'";; esac; }
 nbody() { local d="$1" w="$2"; shift 2; local g; g="$(curl -gs "$@")"; case "$g" in *"$w"*) bad "$d — '$w' unexpectedly present in '$g'";; *) ok "$d";; esac; }
 hdr()  { local d="$1" w="$2"; shift 2; local h; h="$(curl -gs -o /dev/null -D - "$@")"; case "$h" in *"$w"*) ok "$d";; *) bad "$d — wanted header *$w*";; esac; }
+# refused <desc> <name> curl-args: 400 invalid-input whose detail and errors[0] name the query parameter.
+refused() {
+  local d="$1" w="$2"; shift 2; local g c; g="$(curl -gs -w '\n%{http_code}' "$@")"; c="${g##*$'\n'}"; g="${g%$'\n'*}"
+  if [ "$c" = 400 ] && printf '%s' "$g" | jq -e --arg n "$w" --arg q "'" '.restact_code == "invalid-input" and .errors[0].source.parameter == $n and (.detail | contains($q + $n + $q))' >/dev/null 2>&1
+  then ok "$d (400 names $w)"; else bad "$d — wanted 400 naming '$w', got $c $g"; fi
+}
+
+# suite_query_names <label>: a dispatched accessor takes only the parameters its kind allows (ADR-0216).
+suite_query_names() {
+  local m="$1" q
+  say "[$m] query parameters on accessor-dispatched object paths"
+  local JSH='Content-Type: text/javascript' JSR=examples/js-runner/target/wasm32-wasip2/release/js_runner.wasm
+  local PYR="${RESTACT_PY_RUNNER_WASM:-examples/py-runner/target/wasm32-wasip2/release/py_runner.wasm}"
+  code "[$m] deploy qa/{id}:get (component)" 201 -X POST --data-binary @"$WC" "$B/act/modules?verb=qa/{id}:get&kind=function&$WALL"
+  body  "[$m] component :get takes input" '3' "$B/act/qa/1?input=a%20b%20c"
+  refused "[$m] component :get refuses zz" zz "$B/act/qa/1?zz=1"
+  refused "[$m] component :get refuses zz beside input" zz "$B/act/qa/1?input=a&zz=1"
+  refused "[$m] component :get refuses raw" raw "$B/act/qa/1?raw=1"
+  code "[$m] deploy ql/{id}:list" 201 -X POST --data-binary @"$WC" "$B/act/modules?verb=ql/{id}:list&kind=function&$WALL"
+  body "[$m] control: :list runs" '1' "$B/act/ql/1?input=a"
+  refused "[$m] :list refuses a listing name" prefix "$B/act/ql/1?prefix=a/"
+
+  code "[$m] seed qu/1" 201 -X PUT -H "$JA" -d '{"k":"0"}' "$B/act/qu/1"
+  code "[$m] deploy qu/{id}:update (component)" 201 -X POST --data-binary @"$OP" "$B/act/modules?verb=qu/{id}:update&kind=action&$WALL"
+  for q in input=x zz=1 meta=policy; do
+    refused "[$m] component :update refuses $q" "${q%=*}" -X PUT --data-binary 'set k v' "$B/act/qu/1?$q"
+  done
+  body "[$m] the refused updates wrote nothing" '"k":"0"' "$B/act/qu/1"
+  body "[$m] control: :update with no parameter runs" 'ok' -X PUT --data-binary 'set k v' "$B/act/qu/1"
+  body "[$m] ... and writes" '"k":"v"' "$B/act/qu/1"
+  local g; g="$(curl -gs -w '\n%{http_code}' -X PUT -H 'If-Match: "x"' --data-binary 'set k p' "$B/act/qu/1?zz=1")"
+  case "$g" in *"'zz'"*) bad "[$m] a precondition on an accessor write keeps its own 400: $g";; *$'\n400') ok "[$m] a precondition on an accessor write keeps its own 400";; *) bad "[$m] precondition on an accessor write: wanted 400, got $g";; esac
+
+  if [ ! -f "$JSR" ]; then
+    if [ "${RESTACT_REQUIRE_JS:-0}" = 1 ]; then bad "[$m] JS runner missing ($JSR)"; else say "[$m] skip: JS runner not built"; fi
+  else
+    code "[$m] deploy qj/{id}:get (JS)" 201 -X POST -H "$JSH" --data-binary 'function invoke(i){ return "ran:" + i; }' "$B/act/modules?verb=qj/{id}:get&kind=function&exec=public&lang=text/javascript&$WALL"
+    body "[$m] JS :get takes input" 'ran:x' "$B/act/qj/1?input=x"
+    refused "[$m] JS :get refuses zz" zz "$B/act/qj/1?input=x&zz=1"
+    nbody "[$m] the refused JS :get did not run" 'ran:' "$B/act/qj/1?input=x&zz=1"
+    code "[$m] seed qs/1" 201 -X PUT -H "$JA" -d '{"k":"0"}' "$B/act/qs/1"
+    code "[$m] deploy qs/{id}:update (JS)" 201 -X POST -H "$JSH" --data-binary 'function invoke(i){ obj.set("ran", "1"); return "ok"; }' "$B/act/modules?verb=qs/{id}:update&kind=action&exec=public&lang=text/javascript&$WALL"
+    refused "[$m] JS :update refuses input" input -X PUT -d x "$B/act/qs/1?input=x"
+    refused "[$m] JS :update refuses zz" zz -X PUT -d x "$B/act/qs/1?zz=1"
+    nbody "[$m] the refused JS :update wrote nothing" '"ran"' "$B/act/qs/1"
+    code "[$m] seed qd/1" 201 -X PUT -H "$JA" -d '{"k":"0"}' "$B/act/qd/1"
+    code "[$m] deploy qd/{id}:delete (JS)" 201 -X POST -H "$JSH" --data-binary 'function invoke(i){ return "ran:" + i; }' "$B/act/modules?verb=qd/{id}:delete&kind=action&exec=public&lang=text/javascript&$WALL"
+    local plain with
+    plain="$(curl -gs -w '\n%{http_code}' -X DELETE "$B/act/qd/1")"
+    with="$(curl -gs -w '\n%{http_code}' -X DELETE "$B/act/qd/1?_cascade=refuse")"
+    case "$plain" in ran:*200) ok "[$m] JS :delete serves the DELETE";; *) bad "[$m] JS :delete did not serve the DELETE: $plain";; esac
+    [ "$with" = "$plain" ] && ok "[$m] JS :delete runs under ?_cascade=refuse and does not see it" || bad "[$m] ?_cascade=refuse on JS :delete: '$with' vs '$plain'"
+    code "[$m] qd/1 stays" 200 "$B/act/qd/1"
+  fi
+  if [ -f "$PYR" ]; then
+    code "[$m] deploy qp/{id}:get (Python)" 201 -X POST -H 'Content-Type: text/x-python' --data-binary $'def invoke(i):\n    return "ran:" + i\n' "$B/act/modules?verb=qp/{id}:get&kind=function&exec=public&lang=text/x-python&$WALL"
+    body "[$m] Python :get takes input" 'ran:x' "$B/act/qp/1?input=x"
+    refused "[$m] Python :get refuses zz" zz "$B/act/qp/1?input=x&zz=1"
+  elif [ "${RESTACT_REQUIRE_PY:-0}" = 1 ]; then bad "[$m] Python runner missing ($PYR)"
+  fi
+}
+# suite_overlap <label>: a data property rule overlapping another verb's is stored with the warning, and
+# `:verb/history` lists the other (ADR-0220).
+suite_overlap() {
+  local m="$1" v g P='{"dataProperties":[{"name":"count"}]}'
+  say "[$m] overlapping data property rules"
+  for v in 'ovl/x:a' 'ovl/{id}:b'; do
+    code "[$m] deploy $v" 201 -X POST --data-binary @"$OP" "$B/act/modules?verb=$v&kind=action&$WALL"
+  done
+  g="$(curl -gs -o /dev/null -D - -X PUT -H "$JA" -d "$P" "$B/act/ovl/x:a/props" | tr -d '\r')"
+  case "$g" in *" 204 "*) ok "[$m] the first declaration is stored";; *) bad "[$m] the first declaration: wanted 204, got $g";; esac
+  case "$g" in *property-overlap*) bad "[$m] the first declaration carries no warning: $g";; *) ok "[$m] the first declaration carries no warning";; esac
+  g="$(curl -gs -o /dev/null -D - -X PUT -H "$JA" -d "$P" "$B/act/ovl/{id}:b/props" | tr -d '\r')"
+  case "$g" in *" 204 "*) ok "[$m] the overlapping declaration is stored";; *) bad "[$m] the overlapping declaration: wanted 204, got $g";; esac
+  case "$g" in *"restact-warning: property-overlap"*) ok "[$m] ... with the property-overlap warning";; *) bad "[$m] no property-overlap warning: $g";; esac
+  g="$(curl -gs "$B/act/ovl/{id}:b/history")"
+  if printf '%s' "$g" | jq -e '.propertyOverlaps == [{"name":"count","kind":"same-level","route":"ovl/x:a"}] and (has("propertyOverlapsTruncated") | not)' >/dev/null 2>&1
+  then ok "[$m] history lists the overlapped rule"; else bad "[$m] history list: $g"; fi
+}
+# suite_addup <label>: two declarations of one name at one level apply together (ADR-0220). The host runs
+# with authentication; `au-hi` owns `au` and the wide verb, `au-lo` owns `au/sub` and the specific one.
+JWT_KEY="accessor-test-$$-padding-to-thirty-two-bytes"
+b64url() { openssl base64 -A | tr '+/' '-_' | tr -d '='; }
+au_bearer() {
+  local h p s
+  h=$(printf '%s' '{"alg":"HS256","typ":"JWT"}' | b64url)
+  p=$(printf '{"sub":"%s","exp":%s}' "$1" "$(( $(date +%s) + 3600 ))" | b64url)
+  s=$(printf '%s' "$h.$p" | openssl dgst -sha256 -hmac "$JWT_KEY" -binary | b64url)
+  printf 'Authorization: Bearer %s.%s.%s' "$h" "$p" "$s"
+}
+suite_addup() {
+  local m="$1" A who q
+  say "[$m] two declarations of one data property apply together"
+  local hi lo wide spec both
+  hi="$(au_bearer au-hi)"; lo="$(au_bearer au-lo)"
+  wide="$(au_bearer c-wide)"; spec="$(au_bearer c-spec)"; both="$(au_bearer c-both)"
+  code "[$m] seed au" 201 -X PUT -H "$hi" -H "$JA" -d '{"$policy":{"read":["public"],"write":["owner","sub:au-lo"],"delete":["owner"]}}' "$B/act/au"
+  A='{"$policy":{"read":["public"],"write":["owner","sub:c-wide","sub:c-spec","sub:c-both"],"delete":["owner"]},"r":"v1","w":"v1","f":"v1","g":"v1","s":"inst"}'
+  code "[$m] seed au/sub" 201 -X PUT -H "$lo" -H "$JA" -d "$A" "$B/act/au/sub"
+  code "[$m] deploy au/sub:spec" 201 -X POST -H "$lo" --data-binary @"$OP" "$B/act/modules?verb=au/sub:spec&kind=action&exec=public&$WALL"
+  code "[$m] deploy au/{id}:wide" 201 -X POST -H "$hi" --data-binary @"$OP" "$B/act/modules?verb=au/{id}:wide&kind=action&exec=public&$WALL"
+  local both_w='["sub:c-wide","sub:c-both"]' both_s='["sub:c-spec","sub:c-both"]' P
+  P="{\"dataProperties\":[{\"name\":\"r\",\"acl\":{\"read\":$both_s,\"write\":[\"owner\"]}},{\"name\":\"w\",\"acl\":{\"read\":[\"public\"],\"write\":$both_s}},{\"name\":\"f\",\"acl\":{\"read\":[\"public\"],\"write\":[\"public\"]}},{\"name\":\"g\",\"acl\":{\"read\":[\"public\"],\"write\":[\"public\"]}},{\"name\":\"s\",\"scope\":\"shared\",\"acl\":{\"read\":[\"public\"],\"write\":[\"public\"]}}]}"
+  code "[$m] the specific declarations" 204 -X PUT -H "$lo" -H "$JA" -d "$P" "$B/act/au/sub:spec/props"
+  P="{\"dataProperties\":[{\"name\":\"r\",\"acl\":{\"read\":$both_w,\"write\":[\"owner\"]}},{\"name\":\"w\",\"acl\":{\"read\":[\"public\"],\"write\":$both_w}},{\"name\":\"f\",\"final\":true,\"acl\":{\"read\":[\"public\"],\"write\":[\"public\"]}},{\"name\":\"g\",\"final\":true,\"acl\":{\"read\":[\"public\"],\"write\":[\"public\"]}},{\"name\":\"s\",\"acl\":{\"read\":[\"public\"],\"write\":[\"public\"]}}]}"
+  code "[$m] the wide declarations, the higher owner's" 204 -X PUT -H "$hi" -H "$JA" -d "$P" "$B/act/au/{id}:wide/props"
+
+  body  "[$m] read: a caller both lists admit sees the value" '"r":"v1"' -H "$both" "$B/act/au/sub"
+  code  "[$m] read: the object is readable to the specific list's caller" 200 -H "$spec" "$B/act/au/sub"
+  nbody "[$m] read: admitted by the specific list only" '"r":' -H "$spec" "$B/act/au/sub"
+  code  "[$m] read: the object is readable to the wide list's caller" 200 -H "$wide" "$B/act/au/sub"
+  nbody "[$m] read: admitted by the wide list only" '"r":' -H "$wide" "$B/act/au/sub"
+  body  "[$m] verb read: a caller both lists admit" 'v1' -X POST -H "$both" --data-binary 'get r' "$B/act/au/sub:spec"
+  body  "[$m] verb read: admitted by the specific list only" '<none>' -X POST -H "$spec" --data-binary 'get r' "$B/act/au/sub:spec"
+  body  "[$m] verb read: admitted by the wide list only" '<none>' -X POST -H "$wide" --data-binary 'get r' "$B/act/au/sub:spec"
+  body  "[$m] instance over shared: the stored instance value is served" '"s":"inst"' -H "$both" "$B/act/au/sub"
+  for q in spec wide; do
+    who="${!q}"
+    curl -gs -o /dev/null -X PUT -H "$who" -H "$JA" -d '{"w":"data-plane"}' "$B/act/au/sub"
+    body "[$m] write: PUT by a caller the $q list alone admits stores nothing" '"w":"v1"' -H "$both" "$B/act/au/sub"
+    curl -gs -o /dev/null -X PUT -H "$both" -H "$JA" -d '{"w":"v1"}' "$B/act/au/sub"
+    curl -gs -o /dev/null -X POST -H "$who" --data-binary 'set w bound' "$B/act/au/sub:spec"
+    body "[$m] write: bound set by a caller the $q list alone admits stores nothing" '"w":"v1"' -H "$both" "$B/act/au/sub"
+    curl -gs -o /dev/null -X PUT -H "$both" -H "$JA" -d '{"w":"v1"}' "$B/act/au/sub"
+  done
+  curl -gs -o /dev/null -X POST -H "$both" --data-binary 'set w v2' "$B/act/au/sub:spec"
+  body "[$m] write: a caller both lists admit writes" '"w":"v2"' -H "$both" "$B/act/au/sub"
+  curl -gs -o /dev/null -X PUT -H "$both" -H "$JA" -d '{"f":"v2"}' "$B/act/au/sub"
+  body "[$m] final on one declaration: PUT stores nothing" '"f":"v1"' -H "$both" "$B/act/au/sub"
+  curl -gs -o /dev/null -X POST -H "$both" --data-binary 'set g v2' "$B/act/au/sub:spec"
+  body "[$m] final on one declaration: bound set stores nothing" '"g":"v1"' -H "$both" "$B/act/au/sub"
+  curl -gs -o /dev/null -X POST -H "$both" --data-binary 'set s v2' "$B/act/au/sub:spec"
+  body "[$m] instance over shared: a write goes to the instance" '"s":"v2"' -H "$both" "$B/act/au/sub"
+  suite_addup_pattern "$m"
+}
+# suite_addup_pattern <label>: `au/{id}:plain` declares nothing and uses the shared state `au/{id}:decl`
+# declares for the same pattern.
+suite_addup_pattern() {
+  local m="$1" v P hi spec both d='au/sub:decl' p='au/sub:plain'
+  hi="$(au_bearer au-hi)"; spec="$(au_bearer c-spec)"; both="$(au_bearer c-both)"
+  for v in decl plain; do
+    code "[$m] deploy au/{id}:$v" 201 -X POST -H "$hi" --data-binary @"$OP" "$B/act/modules?verb=au/{id}:$v&kind=action&exec=public&$WALL"
+  done
+  local pub='{"read":["public"],"write":["public"]}' one='{"read":["sub:c-both"],"write":["sub:c-both"]}'
+  P="{\"dataProperties\":[{\"name\":\"h\",\"scope\":\"shared\",\"acl\":$pub},{\"name\":\"k\",\"scope\":\"shared\",\"final\":true,\"acl\":$pub},{\"name\":\"l\",\"scope\":\"shared\",\"final\":true,\"acl\":$pub},{\"name\":\"q\",\"scope\":\"shared\",\"acl\":$one}]}"
+  code "[$m] the shared declarations" 204 -X PUT -H "$hi" -H "$JA" -d "$P" "$B/act/au/{id}:decl/props"
+  for v in h k q; do
+    code "[$m] the declaring verb sets $v" 200 -X POST -H "$both" --data-binary "set $v v1" "$B/act/$d"
+  done
+
+  body "[$m] shared, undeclared: get" 'v1' -X POST -H "$both" --data-binary 'get h' "$B/act/$p"
+  body "[$m] shared, undeclared: get-at from elsewhere agrees" 'v1' -X POST -H "$both" --data-binary 'getat au/sub h' "$B/act/au/elsewhere:plain"
+  body "[$m] shared, undeclared: get by an admitted reader" 'v1' -X POST -H "$both" --data-binary 'get q' "$B/act/$p"
+  for v in "$d" "$p"; do
+    body "[$m] $v: get by an excluded reader" '<none>' -X POST -H "$spec" --data-binary 'get q' "$B/act/$v"
+    code "[$m] $v: set by an excluded writer" 403 -X POST -H "$spec" --data-binary 'set q v2' "$B/act/$v"
+    code "[$m] $v: set of a set final value" 409 -X POST -H "$both" --data-binary 'set k v2' "$B/act/$v"
+  done
+  body "[$m] the refused sets of q stored nothing" 'v1' -X POST -H "$both" --data-binary 'get q' "$B/act/$d"
+  body "[$m] the refused sets of k stored nothing" 'v1' -X POST -H "$both" --data-binary 'get k' "$B/act/$d"
+  code "[$m] shared, undeclared: first set of a final value" 200 -X POST -H "$both" --data-binary 'set l v1' "$B/act/$p"
+  code "[$m] ... then it is write-once" 409 -X POST -H "$both" --data-binary 'set l v2' "$B/act/$p"
+  body "[$m] ... and holds the first value" 'v1' -X POST -H "$both" --data-binary 'get l' "$B/act/$d"
+  body "[$m] shared, undeclared: a get later in the call sees the set" $'ok\nv3' -X POST -H "$both" --data-binary $'multi\nset h v3\nget h' "$B/act/$p"
+  body "[$m] ... which every object of the pattern reads" 'v3' -X POST -H "$both" --data-binary 'get h' "$B/act/au/two:decl"
+  nbody "[$m] ... and the object does not store" '"h":"v3"' -H "$both" "$B/act/au/sub"
+}
 # Exact membership in an obj-probe `props=[a,b] children=[..] verbs=[..]` line (a substring
 # match would confuse `sec` with `secret`). Both refuse a response with no `props=[` at all,
 # so a failed call can never pass vacuously.
@@ -57,6 +224,21 @@ start_host() {
   HOST=$!
   for _ in $(seq 1 3000); do curl -sf "$B/healthz" >/dev/null 2>&1 && return 0; sleep 0.1; done
   bad "host failed to start (see $LOG)"; return 1
+}
+
+etag_of() { curl -gs -o /dev/null -D - "$@" | tr -d '\r' | sed -n 's/^[Ee][Tt]ag: //p'; }
+
+# allow_is <label> <want> <path> [refused method...]: OPTIONS and each 405 name exactly <want>.
+allow_is() {
+  local d="$1" w="$2" u="$B/act/$3" g m; shift 3
+  g="$(curl -gs -o /dev/null -D - -X OPTIONS "$u" | tr -d '\r' | sed -n 's/^[Aa]llow: //p')"
+  [ "$g" = "$w" ] && ok "$d: OPTIONS" || bad "$d: OPTIONS Allow wanted '$w', got '$g'"
+  for m in "$@"; do
+    g="$(curl -gs -o /dev/null -D - -X "$m" --data-binary x "$u" | tr -d '\r')"
+    case "$g" in *" 405 "*) ok "$d: $m is 405";; *) bad "$d: $m wanted 405";; esac
+    g="$(printf '%s\n' "$g" | sed -n 's/^[Aa]llow: //p')"
+    [ "$g" = "$w" ] && ok "$d: the $m 405 Allow" || bad "$d: the $m 405 Allow wanted '$w', got '$g'"
+  done
 }
 
 # suite <backend-label> — the full ADR-0031 matrix, parameterized only by the label.
@@ -144,6 +326,24 @@ suite() {
   body "[$m] VERB: local instance wins"         'red'  -X POST --data-binary 'get theme' "$B/act/cfg/2:probe"
   code "[$m] inherit on shared scope -> 400"    400 -X PUT -H "$JA" -d '{"dataProperties":[{"name":"g","scope":"shared","inherit":true}]}' "$B/act/cfg:init/props"
 
+  say "[$m] An array in place of a declaration or its acl is refused and stores nothing"
+  local PU="$B/act/pshape:init/props" bad_body tag before n=0
+  local DECL='{"dataProperties":[{"name":"p","acl":{"read":["owner"],"write":["owner"]}}]}'
+  code "[$m] deploy pshape:init (action)"       201 -X POST --data-binary @"$OP" "$B/act/modules?verb=pshape:init&kind=action&$WALL"
+  for bad_body in \
+    '{"dataProperties":[{"name":"p","acl":[["sub:alice"],["sub:alice"]]}]}' \
+    '{"dataProperties":[{"name":"p","acl":[]}]}' \
+    '{"dataProperties":[["q","instance",true]]}'; do
+    n=$((n+1))
+    code "[$m] shape $n: the object form is accepted"  204 -X PUT -H "$JA" -d "$DECL" "$PU"
+    tag="$(etag_of "$PU")"; before="$(curl -gs "$PU")"
+    case "$tag|$before" in '"'*'|'*'"name":"p"'*) ok "[$m] shape $n: control: declarations and ETag read back";; *) bad "[$m] shape $n: control read: tag '$tag' body '$before'";; esac
+    body "[$m] shape $n: refused invalid-input"        'invalid-input' -X PUT -H "$JA" -d "$bad_body" "$PU"
+    code "[$m] shape $n: refused 400"                  400 -X PUT -H "$JA" -d "$bad_body" "$PU"
+    [ "$(curl -gs "$PU")" = "$before" ] && ok "[$m] shape $n: declarations unchanged" || bad "[$m] shape $n: declarations now '$(curl -gs "$PU")'"
+    [ "$(etag_of "$PU")" = "$tag" ] && ok "[$m] shape $n: ETag unchanged" || bad "[$m] shape $n: ETag $tag became '$(etag_of "$PU")'"
+  done
+
   # ADR-0033: object capability shape (properties+children+verbs) + cross-object
   # set-at on BOTH backends — under process isolation these run in the worker,
   # proving backend parity for the new capability methods.
@@ -152,6 +352,35 @@ suite() {
   body "[$m] VERB: shape lists a verb"          'probe'     -X POST --data-binary 'shape' "$B/act/cfg/5:probe"
   code "[$m] VERB: set-at foreign object 200"   200 -X POST --data-binary 'setat cfgtgt note hi' "$B/act/cfg/5:probe"
   body "[$m] foreign object got set-at value"   'hi' -X GET "$B/act/cfgtgt"
+
+  # restactd#2360: the values one read inherits are bounded together; each holder alone is under the
+  # per-object caps.
+  say "[$m] Inherited values too large to return together (507 memory-limit)"
+  local big="$RUN_DIR/big" n
+  for n in x y z; do
+    awk -v k="$n" -v len="$([[ $n == y ]] && echo 200000 || echo 400000)" 'BEGIN{printf "{\"%s\":[0",k; for(i=1;i<len;i++)printf ",0"; print "]}"}' >"$big.$n"
+  done
+  local props='{"dataProperties":[{"name":"x","inherit":true},{"name":"y","inherit":true},{"name":"z","inherit":true}]}'
+  code "[$m] deploy big:init (action)"          201 -X POST --data-binary @"$OP" "$B/act/modules?verb=big:init&kind=action&$WALL"
+  code "[$m] declare three inherit props on big" 204 -X PUT -H "$JA" -d "$props" "$B/act/big:init/props"
+  code "[$m] deploy the leaf's bound verb"      201 -X POST --data-binary @"$OP" "$B/act/modules?verb=big/{id}/{id}/{id}/{id}:probe&kind=action&$WALL"
+  code "[$m] declare the props on it"           204 -X PUT -H "$JA" -d "$props" "$B/act/big/{id}/{id}/{id}/{id}:probe/props"
+  code "[$m] first holder -> 201"               201 -X PUT -H "$JA" --data-binary @"$big.x" "$B/act/big/a"
+  code "[$m] second holder -> 201"              201 -X PUT -H "$JA" --data-binary @"$big.y" "$B/act/big/a/b"
+  code "[$m] the leaf -> 201"                   201 -X PUT -H "$JA" -d '{"own":"o"}' "$B/act/big/a/b/c/leaf"
+  code "[$m] two inherited values fit"          200 -X GET "$B/act/big/a/b/c/leaf"
+  code "[$m] third holder -> 201"               201 -X PUT -H "$JA" --data-binary @"$big.z" "$B/act/big/a/b/c"
+  code "[$m] GET past the bound -> 507"         507 -X GET "$B/act/big/a/b/c/leaf"
+  body "[$m] with code memory-limit"            '"restact_code":"memory-limit"' -X GET "$B/act/big/a/b/c/leaf"
+  body "[$m] and the fixed detail"              'the values this object inherits are too large to return together' -X GET "$B/act/big/a/b/c/leaf"
+  nbody "[$m] and no Retry-After"               'etry-' -D - -o /dev/null -X GET "$B/act/big/a/b/c/leaf"
+  code "[$m] HEAD past the bound -> 507"        507 -I "$B/act/big/a/b/c/leaf"
+  code "[$m] a conditional PUT -> 507"          507 -X PUT -H "$JA" -H 'If-Match: *' -d '{"own":"changed"}' "$B/act/big/a/b/c/leaf"
+  code "[$m] the bound verb still runs"         200 -X POST --data-binary 'setat bigmark ran yes' "$B/act/big/a/b/c/leaf:probe"
+  body "[$m] and its write landed"              '"ran":"yes"' -X GET "$B/act/bigmark"
+  body "[$m] and reads an inherited value"      '[0,0,0' -X POST --data-binary 'get z' "$B/act/big/a/b/c/leaf:probe"
+  code "[$m] the owner sets the property"       204 -X PUT -H "$JA" -d '{"z":"own"}' "$B/act/big/a/b/c/leaf"
+  body "[$m] and reads the object again"        '"own":"o"' -X GET "$B/act/big/a/b/c/leaf"
 
   say "[$m] Accessor-verb dispatch (on by default)"
   code "[$m] GET acc/1 no accessor/no data 404" 404 -X GET "$B/act/acc/1"
@@ -179,6 +408,11 @@ suite() {
   hdr  "[$m] OPTIONS st/1 Allow has PATCH"      'PATCH' -X OPTIONS "$B/act/st/1"
   code "[$m] deploy up/{id}:update (action)"    201 -X POST --data-binary @"$OP" "$B/act/modules?verb=up/{id}:update&kind=action&$WALL"
   body "[$m] PATCH up/1 falls back to :update"  'ok' -X PATCH --data-binary 'set k v' "$B/act/up/1"
+  say "[$m] A bare object path names HEAD in Allow"
+  allow_is "[$m] no accessor" 'GET, HEAD, PUT, DELETE, OPTIONS' plain/1 POST PATCH
+  allow_is "[$m] :create adds POST" 'GET, HEAD, POST, PUT, DELETE, OPTIONS' acc/1 PATCH
+  allow_is "[$m] :set adds PATCH" 'GET, HEAD, PUT, PATCH, DELETE, OPTIONS' st/1 POST
+  allow_is "[$m] :update adds PATCH" 'GET, HEAD, PUT, PATCH, DELETE, OPTIONS' up/1 POST
   code "[$m] deploy x:list as action -> 400"    400 -X POST --data-binary @"$OP" "$B/act/modules?verb=x:list&kind=action&$WALL"
   code "[$m] deploy x:set as function -> 400"   400 -X POST --data-binary @"$WC" "$B/act/modules?verb=x:set&kind=function&$WALL"
   code "[$m] deploy x:get as action -> 400"     400 -X POST --data-binary @"$OP" "$B/act/modules?verb=x:get&kind=action&$WALL"
@@ -205,9 +439,18 @@ build_guest component word-count || { echo "word-count build failed"; exit 2; }
 
 say "Backend: in-process"
 start_host && suite "in-process"
+start_host && suite_query_names "in-process"
+start_host && suite_overlap "in-process"
 
 say "Backend: process isolation (ADR-0019)"
 start_host RESTACT_ISOLATION=process && suite "process"
+start_host RESTACT_ISOLATION=process && suite_query_names "process"
+start_host RESTACT_ISOLATION=process && suite_overlap "process"
+
+for binding in implicit strict; do
+  start_host RESTACT_JWT_SECRET="$JWT_KEY" RESTACT_OBJECT_BINDING="$binding" && suite_addup "in-process/$binding"
+  start_host RESTACT_JWT_SECRET="$JWT_KEY" RESTACT_OBJECT_BINDING="$binding" RESTACT_ISOLATION=process && suite_addup "process/$binding"
+done
 
 
 # suite_precond <label> — restact#576 / restact#659: a precondition the host can't evaluate honestly
@@ -346,14 +589,49 @@ suite_inherit_auth() {
 
   # An attacker-chosen declaration on bob's own child.
   code  "[$m] bob deploys ih/8:steal"                   201 "${BOB[@]}" -X POST --data-binary @"$OP" "$B/act/modules?verb=ih/8:steal&kind=action&exec=public&$WALL"
-  code  "[$m] bob declares sec read:[public] on ih/8"   204 "${BOB[@]}" -X PUT -H "$JA" -d '{"dataProperties":[{"name":"sec","inherit":true,"acl":{"read":["public"],"write":["owner"]}}]}' "$B/act/ih/8:steal/props"
+  code  "[$m] bob's sec declaration over alice's is refused" 409 "${BOB[@]}" -X PUT -H "$JA" -d '{"dataProperties":[{"name":"sec","inherit":true,"acl":{"read":["public"],"write":["owner"]}}]}' "$B/act/ih/8:steal/props"
   code  "[$m] bob: steal verb call succeeds (vacuity)"  200 "${BOB[@]}" -X POST --data 'get sec' "$B/act/ih/8:steal"
   nbody "[$m] bob: steal verb's bound get sec"           'S3CRET' "${BOB[@]}" -X POST --data 'get sec' "$B/act/ih/8:steal"
   nbody "[$m] bob GET ih/8 still hides sec"              'S3CRET' "${BOB[@]}" "$B/act/ih/8"
+  # One level down the declaration is accepted, and the holder's ACL still gates the value.
+  code  "[$m] bob PUT ih/8/c (his own grandchild)"       201 "${BOB[@]}" -X PUT -H "$JA" -d '{"x":"1"}' "$B/act/ih/8/c"
+  code  "[$m] bob deploys ih/8/c:near"                  201 "${BOB[@]}" -X POST --data-binary @"$OP" "$B/act/modules?verb=ih/8/c:near&kind=action&exec=public&$WALL"
+  code  "[$m] bob declares sec read:[public] on ih/8/c"  204 "${BOB[@]}" -X PUT -H "$JA" -d '{"dataProperties":[{"name":"sec","inherit":true,"acl":{"read":["public"],"write":["owner"]}}]}' "$B/act/ih/8/c:near/props"
+  code  "[$m] bob: ih/8/c:near call succeeds (vacuity)" 200 "${BOB[@]}" -X POST --data 'get sec' "$B/act/ih/8/c:near"
+  nbody "[$m] bob: ih/8/c:near's bound get sec"         'S3CRET' "${BOB[@]}" -X POST --data 'get sec' "$B/act/ih/8/c:near"
 
   # Write-then-read: a member the verb writes is the child's own.
   body  "[$m] bob: set sec on ih/9"                      'ok'   "${BOB[@]}" -X POST --data 'set sec mine' "$B/act/ih/9:probe"
   body  "[$m] bob: get sec on ih/9 reads his own value"  'mine' "${BOB[@]}" -X POST --data 'get sec' "$B/act/ih/9:probe"
+}
+
+# suite_lent_reads <label>: a frame on lent authority reads an inherited value afresh, here after a
+# composed child's write; a verb that runs as its caller keeps what its first get returned.
+suite_lent_reads() {
+  local m="$1"
+  local A=(-H "Authorization: Bearer $(mint alice)")
+  local BOB=(-H "Authorization: Bearer $(mint bob)")
+  local PROPS='{"dataProperties":[{"name":"q","inherit":true}]}'
+  local TWICE=$'multi\nget q\ncall ln/1:child setat ln q new\nget q'
+  local DEP="kind=action&exec=public&$WALL"
+
+  say "[$m] Inherited values on lent authority are read afresh"
+  code "[$m] alice PUT ln (the holder)"           201 "${A[@]}" -X PUT -H "$JA" -d '{"q":"old"}' "$B/act/ln"
+  code "[$m] alice deploys ln:decl"               201 "${A[@]}" -X POST --data-binary @"$OP" "$B/act/modules?verb=ln:decl&$DEP"
+  code "[$m] alice declares q inherit"            204 "${A[@]}" -X PUT -H "$JA" -d "$PROPS" "$B/act/ln:decl/props"
+  code "[$m] alice PUT the leaf ln/1"             201 "${A[@]}" -X PUT -H "$JA" -d '{"own":"x"}' "$B/act/ln/1"
+  code "[$m] alice deploys the composed child"    201 "${A[@]}" -X POST --data-binary @"$OP" "$B/act/modules?verb=ln/1:child&$DEP"
+  code "[$m] alice deploys ln/1:lent"             201 "${A[@]}" -X POST --data-binary @"$OP" "$B/act/modules?verb=ln/1:lent&$DEP&runs_as=owner&calls=ln/1:child"
+  code "[$m] alice deploys ln/1:plain"            201 "${A[@]}" -X POST --data-binary @"$OP" "$B/act/modules?verb=ln/1:plain&$DEP&calls=ln/1:child"
+  body "[$m] runs_as=owner: the second get reads the child's write" $'old\nok\nnew' "${BOB[@]}" -X POST --data "$TWICE" "$B/act/ln/1:lent"
+  body "[$m] and the write is stored"             '"q":"new"' "${A[@]}" "$B/act/ln"
+  code "[$m] alice restores q"                    204 "${A[@]}" -X PUT -H "$JA" -d '{"q":"old"}' "$B/act/ln"
+  body "[$m] runs as caller: the second get answers as the first" $'old\nok\nold' "${A[@]}" -X POST --data "$TWICE" "$B/act/ln/1:plain"
+  body "[$m] though its child's write is stored"  '"q":"new"' "${A[@]}" "$B/act/ln"
+  # The same when the verb itself declares the property, which a verb that runs as its caller loads up front.
+  code "[$m] alice restores q again"              204 "${A[@]}" -X PUT -H "$JA" -d '{"q":"old"}' "$B/act/ln"
+  code "[$m] alice declares q on ln/1:lent"       204 "${A[@]}" -X PUT -H "$JA" -d "$PROPS" "$B/act/ln/1:lent/props"
+  body "[$m] runs_as=owner, declaring q: the second get reads the child's write" $'old\nok\nnew' "${BOB[@]}" -X POST --data "$TWICE" "$B/act/ln/1:lent"
 }
 
 # suite_manage_inherit <label>: under a marked anchor the `?meta=policy` read-back follows the
@@ -378,7 +656,6 @@ suite_manage_inherit() {
 # suite_manage <label>: `$policy` is the object's owner's alone (the `manage` action) and a
 # writer who may not read gets no entity tag. alice owns, bob may write and not read (a drop
 # box), carol may read and not write. Every negative cell has a control on the same path.
-etag_of() { curl -gs -o /dev/null -D - "$@" | tr -d '\r' | sed -n 's/^[Ee][Tt]ag: //p'; }
 no_etag() { local d="$1"; shift; local t; t="$(curl -gs -o /dev/null -D - "$@" | tr -d '\r' | sed -n 's/^[Ee][Tt]ag: //p')"; [ -z "$t" ] && ok "$d" || bad "$d — an ETag was sent: $t"; }
 suite_manage() {
   local m="$1"
@@ -447,11 +724,11 @@ suite_manage() {
 
 if command -v openssl >/dev/null 2>&1; then
   say "Inherited values gated at the holder, in-process (HS256)"
-  start_host RESTACT_JWT_SECRET="$SECRET" RESTACT_OBJECT_BINDING=implicit && suite_inherit_auth "in-process+auth"
+  start_host RESTACT_JWT_SECRET="$SECRET" RESTACT_OBJECT_BINDING=implicit && suite_inherit_auth "in-process+auth" && suite_lent_reads "in-process+lent"
   start_host RESTACT_JWT_SECRET="$SECRET" RESTACT_OBJECT_BINDING=implicit && suite_manage "in-process+manage"
   start_host RESTACT_JWT_SECRET="$SECRET" RESTACT_OBJECT_BINDING=implicit RESTACT_POLICY_INHERITANCE=1 && suite_manage_inherit "in-process+manage-inherit"
   say "Inherited values gated at the holder, process isolation (HS256)"
-  start_host RESTACT_JWT_SECRET="$SECRET" RESTACT_OBJECT_BINDING=implicit RESTACT_ISOLATION=process && suite_inherit_auth "process+auth"
+  start_host RESTACT_JWT_SECRET="$SECRET" RESTACT_OBJECT_BINDING=implicit RESTACT_ISOLATION=process && suite_inherit_auth "process+auth" && suite_lent_reads "process+lent"
   start_host RESTACT_JWT_SECRET="$SECRET" RESTACT_OBJECT_BINDING=implicit RESTACT_ISOLATION=process && suite_manage "process+manage"
   start_host RESTACT_JWT_SECRET="$SECRET" RESTACT_OBJECT_BINDING=implicit RESTACT_POLICY_INHERITANCE=1 RESTACT_ISOLATION=process && suite_manage_inherit "process+manage-inherit"
 else
@@ -637,6 +914,12 @@ suite_http_accessor() {
   case "$r" in *invalid-verb-response*) ok "[$m] ... invalid-verb-response";; *) bad "[$m] 500 lacks invalid-verb-response: $r";; esac
   case "$r" in *[Ll]ocation:*) bad "[$m] a Location was served from a get accessor";; *) ok "[$m] no Location is served";; esac
 
+  code "[$m] seed hd/1" 201 -X PUT -H "$JA" -d '{"k":"0"}' "$B/act/hd/1"
+  hdep "[$m] deploy hd/{id}:delete echoing its input" 'hd/%7Bid%7D:delete' action "def handle(i):
+    return {'status': 200, 'body': 'ran:' + str(i)}"
+  body "[$m] HTTP :delete serves a DELETE with ?_cascade=refuse" 'ran:' -X DELETE "$B/act/hd/1?_cascade=refuse"
+  nbody "[$m] ... and does not see the parameter" '_cascade' -X DELETE "$B/act/hd/1?_cascade=refuse"
+
   # The accessor sees the request's method. The GET accessor is the control (it always saw GET).
   local M="def handle(i):
     return {'status': 200, 'body': request.method()}" pair verb meth obj
@@ -666,6 +949,7 @@ start_host RESTACT_ACCESSOR_DISPATCH=off || true
 code "[off] deploy nodisp/{id}:get (function)" 201 -X POST --data-binary @"$WC" "$B/act/modules?verb=nodisp/{id}:get&kind=function&$WALL"
 code "[off] PUT nodisp/1 data -> 201"          201 -X PUT -H "$JA" -d '{"z":"9"}' "$B/act/nodisp/1"
 body "[off] GET nodisp/1 serves stored data"   '"z"' -X GET "$B/act/nodisp/1"
+refused "[off] with dispatch off the object read takes no input" input "$B/act/nodisp/1?input=x"
 body "[off] discovery accessorDispatch=false"  '"accessorDispatch":false' -X GET "$B/.well-known/restact"
 nbody "[off] no bare-path-accessor feature"    'bare-path-accessor-dispatch' -X GET "$B/.well-known/restact"
 nbody "[off] no set-list-accessors feature"    'set-list-accessors' -X GET "$B/.well-known/restact"

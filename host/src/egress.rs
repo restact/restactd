@@ -54,6 +54,7 @@ use crate::app_state::AppState;
 use crate::auth::Principal;
 use crate::secrets::SecretValue;
 use crate::store::ObjectPolicyRecord;
+use crate::wasm_exec::InvokeError;
 
 // ---------------------------------------------------------------------------
 // D9 — the stable `restact_code` taxonomy.
@@ -1652,7 +1653,7 @@ fn splice_request(
 pub(crate) fn resolve_secret_refs<'a>(
     secrets_mount: Option<&str>,
     secrets_backend: Option<&Arc<dyn crate::secrets::SecretsBackend>>,
-    object_read: impl Fn(&str, &Principal) -> Option<crate::store::Attrs>,
+    object_read: impl Fn(&str, &Principal) -> Result<Option<crate::store::Attrs>, InvokeError>,
     connector: &str,
     secret_refs: &'a [String],
     principal: &Principal,
@@ -1675,15 +1676,22 @@ pub(crate) fn resolve_secret_refs<'a>(
         // D4.3: `read` on the reference, under the CALLING principal, through the
         // host's ordinary object read path — the use-grant's second half (D3).
         // Absent and denied are one refusal, as everywhere else.
-        let record = object_read(reference, principal).ok_or_else(|| {
-            EgressError::new(
-                SECRET_DENIED,
-                format!(
-                    "no secret reference readable at {reference:?} for this principal; rule \
+        let record = object_read(reference, principal)
+            .map_err(|_| {
+                EgressError::new(
+                    "unavailable",
+                    "the secret reference's record could not be read from the object store".to_string(),
+                )
+            })?
+            .ok_or_else(|| {
+                EgressError::new(
+                    SECRET_DENIED,
+                    format!(
+                        "no secret reference readable at {reference:?} for this principal; rule \
                      secret-denied"
-                ),
-            )
-        })?;
+                    ),
+                )
+            })?;
         // D4.1: the secret's own side of the binding. The reference lists the
         // connectors it may ride; a grantee who creates their own connector and
         // names this reference gets nothing, because the reference does not name
@@ -1871,7 +1879,7 @@ fn splice_request_inner(
     let values = resolve_secret_refs(
         state.secrets_mount.as_deref(),
         state.secrets_backend.as_ref(),
-        |path, princ| state.exec.object_get(path, princ),
+        |path, princ| state.exec.object_get_checked(path, princ),
         &prepared.connector,
         &prepared.secret_refs,
         principal,
@@ -2055,11 +2063,13 @@ fn validate(
     // policy engine through its ordinary object read path under THIS principal.
     // A principal that cannot read the connector gets exactly the refusal an
     // absent connector gets — absent-indistinguishable, no existence oracle.
-    let record = state.exec.object_get(&req.connector, principal).ok_or_else(|| {
-        denied("connector-read", &format!("no connector readable at {:?} for this principal", req.connector))
-    })?;
+    let (record, withheld) =
+        state.exec.object_get_withheld(&req.connector, principal).map_err(|_| connector_unreadable())?.ok_or_else(
+            || denied("connector-read", &format!("no connector readable at {:?} for this principal", req.connector)),
+        )?;
     // D1 rules 1 + 3, as amended by A3.
-    let policy = connector_policy(state.exec.object_own_policy_raw(&req.connector), &req.connector)?;
+    let own_policy = state.exec.object_own_policy_raw(&req.connector).map_err(|_| connector_unreadable())?;
+    let policy = connector_policy(own_policy, &req.connector)?;
     // D3 again: the use-grant is the connector's own EXPLICIT `read` list. An
     // omitted dimension resolves to the host default (public read) — not a list
     // anyone wrote — and a capability is never granted by a default.
@@ -2073,6 +2083,7 @@ fn validate(
             ),
         ));
     }
+    refuse_withheld(&req.connector, &withheld, HOST_READ_MEMBERS)?;
     let parsed = validate_record(cfg, &req.connector, &record, path)?;
     Ok(Prepared {
         connector: req.connector.clone(),
@@ -2082,6 +2093,11 @@ fn validate(
         splice: parsed.splice,
         principal: principal.clone(),
     })
+}
+
+/// A store fault on the connector's record. The store's own text is only logged.
+pub(crate) fn connector_unreadable() -> EgressError {
+    EgressError::new("unavailable", "the connector's record could not be read from the object store".to_string())
 }
 
 /// D1 rule 1 + rule 3 (A3): the connector MUST carry its **own** stored
@@ -2127,6 +2143,31 @@ pub(crate) fn connector_policy(raw: Option<String>, connector: &str) -> Result<O
         ));
     }
     Ok(rec)
+}
+
+/// The connector members [`validate_record`] reads.
+const HOST_READ_MEMBERS: &[&str] = &["kind", "destination", "secretRefs", "splice", "pathPrefixes", "limits"];
+
+/// Refuses a connector when a member of `needed` has a value the caller may not read, wherever it is: only a member
+/// with no value is read as absent. The answer does not say which member or where; the log does.
+pub(crate) fn refuse_withheld(
+    connector: &str,
+    withheld: &[crate::wasm_exec::Withheld],
+    needed: &[&str],
+) -> Result<(), EgressError> {
+    let Some(members) = crate::wasm_exec::withheld_for_log(withheld, needed) else { return Ok(()) };
+    tracing::warn!(
+        target: crate::telemetry::facade::TARGET_EGRESS,
+        "egress: refused: the caller may not read members the host needs connector={} members={}",
+        escape_field(connector),
+        escape_field(&members)
+    );
+    Err(EgressError::new(
+        EGRESS_CONNECTOR_INVALID,
+        format!(
+            "connector {connector:?}: a member the host needs has a value this caller may not read; rule member-readable"
+        ),
+    ))
 }
 
 /// D1: the connector record's host-read members. Every other member is the
@@ -3036,7 +3077,7 @@ fn resolve_addresses(dest: &Destination) -> Result<Vec<std::net::SocketAddr>, St
     // D5.2 is observable: a resolver hook that re-resolved at connect time would
     // show up here as a second call.
     #[cfg(test)]
-    if let Some(over) = tests::resolver_override() {
+    if let Some(over) = tests::resolver_override(dest) {
         return Ok(over);
     }
     use std::net::ToSocketAddrs;
@@ -3172,9 +3213,7 @@ pub(crate) struct Prepared {
     pub(crate) principal: Principal,
 }
 
-/// The per-thread resolver pin, for the llm tests' listeners (restact#888). Re-exported rather
-/// than making `tests` itself `pub(crate)`: the ADR-0100 source scans strip only a
-/// `#[cfg(test)]` + `mod` block, so a `pub(crate) mod` would read as production code.
+/// The per-thread resolver pin, for the llm tests' listeners (restact#888).
 #[cfg(test)]
 pub(crate) use tests::set_resolver_override;
 
@@ -3183,6 +3222,7 @@ mod tests {
     use super::*;
     use crate::auth::SubScope;
     use crate::store::{MemStore, Store};
+    use crate::tests::fault_store_tests::FaultStore;
     use crate::tests::test_support::TlsListener;
     use std::collections::BTreeMap;
     use std::sync::atomic::{AtomicUsize, Ordering};
@@ -3240,10 +3280,14 @@ mod tests {
         static RESOLVE_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     }
     /// Every resolve goes through here, so "exactly one lookup per call" is a
-    /// number a test can read.
-    pub(super) fn resolver_override() -> Option<Vec<std::net::SocketAddr>> {
+    /// number a test can read. Without an override, `localhost` on a test listener's port is that
+    /// listener's own address: a real lookup may list the other address family first.
+    pub(super) fn resolver_override(dest: &Destination) -> Option<Vec<std::net::SocketAddr>> {
         RESOLVE_CALLS.with(|c| c.set(c.get() + 1));
-        RESOLVER_OVERRIDE.with(|c| c.borrow().clone())
+        RESOLVER_OVERRIDE.with(|c| c.borrow().clone()).or_else(|| {
+            let port = (dest.host == "localhost").then_some(dest.port)?;
+            crate::tests::test_support::listener_on_port(port).map(|addr| vec![addr])
+        })
     }
     pub(crate) fn set_resolver_override(addrs: Vec<std::net::SocketAddr>) {
         RESOLVER_OVERRIDE.with(|c| *c.borrow_mut() = Some(addrs));
@@ -3386,7 +3430,13 @@ mod tests {
     fn state_with_exec(
         objects: &[(&str, crate::store::Attrs)],
     ) -> (Arc<AppState>, Arc<crate::wasm_exec::WasmtimeExecutor>) {
-        let store = Arc::new(MemStore::new());
+        state_over(Arc::new(MemStore::new()), objects)
+    }
+
+    fn state_over(
+        store: Arc<dyn Store>,
+        objects: &[(&str, crate::store::Attrs)],
+    ) -> (Arc<AppState>, Arc<crate::wasm_exec::WasmtimeExecutor>) {
         for (path, attrs) in objects {
             store.put_attrs(path, attrs).expect("seed object");
         }
@@ -4253,6 +4303,62 @@ mod tests {
         (st, backend)
     }
 
+    /// A store fault on a governing read is `503 unavailable`; an absent and an unreadable record keep
+    /// one identical refusal.
+    #[test]
+    fn a_store_fault_on_a_governing_read_cases() {
+        fn refs() -> [(&'static str, &'static str); 2] {
+            [
+                ("secretRefs", r#"["ws/1/secrets/key"]"#),
+                ("splice", r#"{"headers":{"authorization":"Bearer ${secret:ws/1/secrets/key}"}}"#),
+            ]
+        }
+        fn faulted_read(path: &str, nth: usize) {
+            let fault = FaultStore::new(Arc::new(MemStore::new()));
+            let objects = [(CONN, connector(&refs())), (SECRET, secret_obj(&[]))];
+            let backend = CountingBackend::new(&[(SECRET, SENTINEL)]);
+            let (st, _exec) = state_over(fault.clone(), &objects);
+            let st = crate::tests::http_tests::with_secrets(st, MOUNT, backend.clone());
+            fault.fail_get_attrs_nth(path, nth);
+            let e = refused(&st, &alice(), &req(), "unavailable");
+            assert!(fault.injected() >= 1, "the fault fired");
+            assert_eq!(e.status(), 503, "{e}");
+            assert!(!e.detail.contains("injected"), "no store error text: {e}");
+            assert_eq!(backend.resolves(), 0, "no value was resolved");
+            // The fault was one-shot: the same call now passes every gate.
+            let healed = dispatch(&st, &cfg(), &alice(), &req()).expect_err("loopback is refused at the send");
+            assert_eq!(healed.code, EGRESS_BLOCKED_ADDRESS, "{healed}");
+        }
+        fn a_faulted_connector_record_read_is_unavailable() {
+            faulted_read(CONN, 1);
+        }
+        fn a_faulted_connector_own_policy_read_is_unavailable() {
+            faulted_read(CONN, 2);
+        }
+        fn a_faulted_secret_reference_read_is_unavailable() {
+            faulted_read(SECRET, 1);
+        }
+        fn an_absent_and_an_unreadable_record_are_refused_identically() {
+            let absent = refused(&state_with(&[]), &alice(), &req(), EGRESS_DENIED);
+            let unreadable = refused(&good_state(), &bob(), &req(), EGRESS_DENIED);
+            assert_eq!(absent.detail, unreadable.detail);
+            assert_eq!(absent.status(), unreadable.status());
+
+            let (st, _) = credentialed(&[], &[("$owner", "carol")], &[]);
+            let unreadable = refused(&st, &alice(), &req(), SECRET_DENIED);
+            let st = state_with_connector(&refs());
+            let st = crate::tests::http_tests::with_secrets(st, MOUNT, CountingBackend::new(&[]));
+            let absent = refused(&st, &alice(), &req(), SECRET_DENIED);
+            assert_eq!(absent.detail, unreadable.detail);
+        }
+        crate::tests::test_support::run_cases!(
+            a_faulted_connector_record_read_is_unavailable,
+            a_faulted_connector_own_policy_read_is_unavailable,
+            a_faulted_secret_reference_read_is_unavailable,
+            an_absent_and_an_unreadable_record_are_refused_identically,
+        );
+    }
+
     #[test]
     fn the_folded_codes_cases() {
         /// The registered replacements carry the statuses the table gives them, and the names the table
@@ -4430,7 +4536,57 @@ mod tests {
             assert_rule(&e, "secret-not-mount");
             assert_eq!(backend.resolves(), 0);
         }
+        fn a_list_the_reference_does_not_store_binds_nothing() {
+            let listed = format!("[\"{CONN}\"]");
+            for (what, above, default) in [
+                ("a default", None, Some(listed.as_str())),
+                ("an ancestor's value", Some(listed.as_str()), None),
+                ("both", Some(listed.as_str()), Some(listed.as_str())),
+            ] {
+                let mut folder = BTreeMap::from([("$owner".to_string(), serde_json::Value::from("alice"))]);
+                folder.extend(above.map(|v| ("connectors".to_string(), v.into())));
+                for own in ["", "[]", listed.as_str()] {
+                    let mut reference = secret_obj(&[("connectors", "")]);
+                    if !own.is_empty() {
+                        reference.insert("connectors".into(), own.into());
+                    }
+                    let c = connector(&[
+                        ("secretRefs", r#"["ws/1/secrets/key"]"#),
+                        ("splice", r#"{"headers":{"authorization":"Bearer ${secret:ws/1/secrets/key}"}}"#),
+                    ]);
+                    let store: Arc<dyn Store> = Arc::new(MemStore::new());
+                    for (path, attrs) in [(CONN, &c), (SECRET, &reference), ("ws/1/secrets", &folder)] {
+                        store.put_attrs(path, attrs).expect("seed object");
+                    }
+                    let mut exec = crate::wasm_exec::WasmtimeExecutor::new(store).expect("build executor");
+                    exec.set_policy_inheritance(true);
+                    exec.set_secrets_mount_pattern(Some(MOUNT.to_string()));
+                    let exec = Arc::new(exec);
+                    crate::tests::test_support::declare_inherited(
+                        &exec,
+                        "ws/1/secrets/{id}:mark",
+                        &["connectors"],
+                        crate::policy::Subject::Public,
+                        default,
+                    );
+                    let backend = CountingBackend::new(&[(SECRET, SENTINEL)]);
+                    let st = crate::tests::http_tests::mk_state(exec, None, Default::default());
+                    let st = crate::tests::http_tests::with_secrets(st, MOUNT, backend.clone());
+                    if own == listed {
+                        // Control: the reference's own list passes every gate up to the send.
+                        let e = dispatch(&st, &cfg(), &alice(), &req()).expect_err("loopback is refused at the send");
+                        assert_eq!(e.code, EGRESS_BLOCKED_ADDRESS, "{what}: {e}");
+                        assert_eq!(backend.resolves(), 1, "{what}: the control resolves the value");
+                        continue;
+                    }
+                    let e = refused(&st, &alice(), &req(), SECRET_NOT_BOUND);
+                    assert_rule(&e, "secret-not-bound");
+                    assert_eq!(backend.resolves(), 0, "{what}, own list {own:?}");
+                }
+            }
+        }
         crate::tests::test_support::run_cases!(
+            a_list_the_reference_does_not_store_binds_nothing,
             a_reference_that_does_not_bind_the_connector_back_is_refused,
             a_template_naming_an_undeclared_reference_is_refused,
             a_declared_reference_no_template_references_is_refused,
@@ -5107,6 +5263,17 @@ mod tests {
             assert_eq!(resp.body, br#"{"who":"pinned"}"#, "the pinned address answered");
             assert!(rebind_target.requests().is_empty(), "an address that was not pinned must never be connected");
         }
+        fn a_localhost_destination_resolves_to_the_test_listener_on_its_port() {
+            // `localhost` never resolves to 127.0.0.2, so only the listener's own registration can answer it.
+            let server = crate::tests::test_support::LoopbackServer::start("127.0.0.2:0", |_| {});
+            let dest = Destination { host: "localhost".into(), port: server.port };
+            let addr = server.addr;
+            let before = resolve_calls();
+            assert_eq!(resolve_addresses(&dest), Ok(vec![addr]));
+            assert_eq!(resolve_calls() - before, 1, "the lookup is still counted");
+            drop(server);
+            assert!(!resolve_addresses(&dest).unwrap_or_default().contains(&addr), "a dropped listener is forgotten");
+        }
         fn a_caller_cannot_smuggle_framing_or_rewrite_the_host_header() {
             // I5: the host-owned-header filter was unpinned (`if false && ...`
             // survived every test). A caller that could set `Host` would defeat the
@@ -5155,6 +5322,7 @@ mod tests {
         crate::tests::test_support::run_cases!(
             wall_time_covers_the_body_read_not_only_the_headers,
             the_pinned_address_is_the_only_one_connected_and_dns_runs_once,
+            a_localhost_destination_resolves_to_the_test_listener_on_its_port,
             a_caller_cannot_smuggle_framing_or_rewrite_the_host_header,
             a_splice_header_named_a_reserved_restact_budget_field_is_refused,
         );
@@ -6720,6 +6888,281 @@ mod tests {
         crate::tests::test_support::run_cases!(
             escape_for_audit_escapes_a_c1_control_not_just_c0_and_del,
             escape_for_audit_escapes_line_and_paragraph_separators,
+        );
+    }
+
+    // ---- a stored member the caller may not read ---------------------------
+
+    const READ_BY_BOB: &str = r#"{"read":["owner","sub:bob"],"write":["owner"],"delete":["owner"]}"#;
+    const CONN_VERB: &str = "ws/{ws}/connectors/{c}:edit";
+
+    /// A connector bob may use that stores every member the host reads, plus `note`, which it does not.
+    fn full_connector() -> crate::store::Attrs {
+        connector(&[
+            ("$policy", READ_BY_BOB),
+            ("kind", "http"),
+            ("secretRefs", r#"["ws/1/secrets/key"]"#),
+            ("splice", r#"{"headers":{"authorization":"Bearer ${secret:ws/1/secrets/key}"}}"#),
+            ("pathPrefixes", r#"["/v1"]"#),
+            ("limits", r#"{"maxResponseBytes":"64"}"#),
+            ("note", "n"),
+        ])
+    }
+
+    /// Runs bob's call over `record`, whose `members` only the owner may read.
+    fn call_with_owner_only(
+        record: crate::store::Attrs,
+        members: &[&str],
+        who: &Principal,
+    ) -> (Result<MediatedResponse, EgressError>, usize, Vec<(String, String)>) {
+        let (state, exec) = state_with_exec(&[(CONN, record)]);
+        crate::tests::test_support::declare_members(&exec, CONN_VERB, members, vec![crate::policy::Subject::Owner]);
+        let before = sends();
+        let (r, events) = crate::tests::test_support::logged(|| dispatch(&state, &cfg(), who, &req()));
+        (r, sends() - before, events)
+    }
+
+    #[test]
+    fn a_stored_connector_member_the_caller_may_not_read_cases() {
+        fn each_host_read_member_refuses_the_call_without_being_named() {
+            let mut details = std::collections::BTreeSet::new();
+            for members in [
+                &["kind"][..],
+                &["destination"],
+                &["secretRefs"],
+                &["splice"],
+                &["secretRefs", "splice"],
+                &["pathPrefixes"],
+                &["limits"],
+            ] {
+                let (r, sent, events) = call_with_owner_only(full_connector(), members, &bob());
+                let e = r.expect_err("a member the host needs is not readable");
+                assert_eq!(e.code, EGRESS_CONNECTOR_INVALID, "{members:?}: {e}");
+                assert_eq!(sent, 0, "{members:?}: nothing is sent");
+                assert_rule(&e, "member-readable");
+                for m in members {
+                    assert!(!e.detail.contains(m), "{members:?}: the answer names the member: {e}");
+                }
+                details.insert(e.detail);
+                let line = events
+                    .iter()
+                    .find(|(t, m)| t == crate::telemetry::facade::TARGET_EGRESS && m.contains(CONN))
+                    .unwrap_or_else(|| panic!("{members:?}: no log line names the connector: {events:?}"));
+                assert!(line.1.contains(&format!("members={}", members.join(","))), "{members:?}: {}", line.1);
+            }
+            assert_eq!(details.len(), 1, "one answer for every member: {details:?}");
+        }
+        fn a_connector_of_another_kind_the_caller_may_not_see_is_refused_the_same_way() {
+            let mut record = full_connector();
+            record.insert("kind".into(), serde_json::Value::from("llm"));
+            let (r, sent, _) = call_with_owner_only(record, &["kind"], &bob());
+            assert_eq!((r.expect_err("refused").code, sent), (EGRESS_CONNECTOR_INVALID, 0));
+        }
+        /// No secrets mount is configured, so `secret-not-mount` says the record itself was accepted.
+        fn a_readable_record_is_accepted_as_before() {
+            // The owner reads every member; bob is refused only what the host does not need.
+            for (members, who) in [(&["kind", "pathPrefixes", "limits"][..], alice()), (&["note"], bob())] {
+                let (r, _, _) = call_with_owner_only(full_connector(), members, &who);
+                assert_eq!(r.expect_err("no mount").code, SECRET_NOT_MOUNT, "{members:?}");
+            }
+        }
+        fn a_member_the_record_does_not_store_keeps_its_default() {
+            let all = ["kind", "secretRefs", "splice", "pathPrefixes", "limits"];
+            let (r, sent, _) = call_with_owner_only(connector(&[("$policy", READ_BY_BOB)]), &all, &bob());
+            assert_eq!((r.expect_err("loopback").code, sent), (EGRESS_BLOCKED_ADDRESS, 1));
+        }
+        fn a_caller_who_may_not_read_the_connector_learns_nothing_more() {
+            let mut record = full_connector();
+            record.insert("$policy".into(), serde_json::Value::from(OWNER_ONLY));
+            let (r, _, _) = call_with_owner_only(record, &["pathPrefixes"], &bob());
+            assert_eq!(r.expect_err("denied").code, EGRESS_DENIED);
+        }
+        fn the_record_is_read_no_more_often_than_before() {
+            use crate::tests::fault_store_tests::FaultStore;
+            // The record and its own policy: a fault armed on a third read never fires.
+            let store = FaultStore::new(Arc::new(MemStore::new()));
+            let (state, _) = state_over(store.clone(), &[(CONN, connector(&[]))]);
+            store.fail_get_attrs_nth(CONN, 3);
+            let _ = dispatch(&state, &cfg(), &alice(), &req());
+            assert_eq!(store.injected(), 0);
+        }
+        crate::tests::test_support::run_cases!(
+            each_host_read_member_refuses_the_call_without_being_named,
+            a_connector_of_another_kind_the_caller_may_not_see_is_refused_the_same_way,
+            a_readable_record_is_accepted_as_before,
+            a_member_the_record_does_not_store_keeps_its_default,
+            a_caller_who_may_not_read_the_connector_learns_nothing_more,
+            the_record_is_read_no_more_often_than_before,
+        );
+    }
+
+    // ---- an inherited value or a default the caller may not read -----------
+
+    const ABOVE: &str = "ws/1/connectors";
+    const OPEN: &str = r#"{"read":["public"],"write":["owner"],"delete":["owner"]}"#;
+    const CLOSED_BELOW: &str = r#"{"inherit":true,"read":["owner"],"write":["owner"],"delete":["owner"]}"#;
+    /// Prefixes that refuse [`req`], and prefixes that let it through.
+    const LIMIT: &str = r#"["/only"]"#;
+    const WIDE: &str = r#"["/v1"]"#;
+
+    /// Where a member the connector does not store takes its value from.
+    #[derive(Clone)]
+    struct Placed {
+        what: &'static str,
+        /// Ancestor records: path, `$policy` and `pathPrefixes`.
+        above: Vec<(&'static str, Option<&'static str>, Option<&'static str>)>,
+        default: Option<&'static str>,
+        read: crate::policy::Subject,
+        /// How the log names the member bob may not read.
+        logged: &'static str,
+    }
+
+    /// `LIMIT` where bob may not read it, alone and in front of a wider value he may.
+    fn hidden_limits() -> Vec<Placed> {
+        use crate::policy::Subject::{Owner, Public};
+        let near = "pathPrefixes(inherited:ws/1/connectors)";
+        let cell = |what, above, default, read, logged| Placed { what, above, default, read, logged };
+        vec![
+            cell("default", vec![], Some(LIMIT), Owner, "pathPrefixes(default)"),
+            cell("closed ancestor", vec![(ABOVE, Some(OWNER_ONLY), Some(LIMIT))], None, Public, near),
+            cell(
+                "ancestor closed by the anchor above it",
+                vec![("ws/1", Some(CLOSED_BELOW), None), (ABOVE, None, Some(LIMIT))],
+                None,
+                Public,
+                near,
+            ),
+            cell("read list", vec![(ABOVE, Some(OPEN), Some(LIMIT))], None, Owner, near),
+            cell(
+                "wider value farther up",
+                vec![("ws/1", Some(OPEN), Some(WIDE)), (ABOVE, Some(OWNER_ONLY), Some(LIMIT))],
+                None,
+                Public,
+                near,
+            ),
+            cell("wider default", vec![(ABOVE, Some(OWNER_ONLY), Some(LIMIT))], Some(WIDE), Public, near),
+        ]
+    }
+
+    fn placed_state(store: Arc<dyn Store>, p: &Placed) -> (Arc<AppState>, Arc<crate::wasm_exec::WasmtimeExecutor>) {
+        let mut objects = vec![(CONN, connector(&[("$policy", READ_BY_BOB)]))];
+        for (path, policy, value) in &p.above {
+            let mut attrs = BTreeMap::from([("$owner".to_string(), serde_json::Value::from("alice"))]);
+            attrs.extend(policy.map(|v| ("$policy".to_string(), v.into())));
+            attrs.extend(value.map(|v| ("pathPrefixes".to_string(), v.into())));
+            objects.push((path, attrs));
+        }
+        for (path, attrs) in &objects {
+            store.put_attrs(path, attrs).expect("seed object");
+        }
+        let mut exec = crate::wasm_exec::WasmtimeExecutor::new(store).expect("build executor");
+        exec.set_policy_inheritance(true);
+        let exec = Arc::new(exec);
+        let state = crate::tests::http_tests::mk_state(exec.clone(), None, Default::default());
+        crate::tests::test_support::declare_inherited(&exec, CONN_VERB, &["pathPrefixes"], p.read.clone(), p.default);
+        (state, exec)
+    }
+
+    #[test]
+    fn a_connector_value_from_elsewhere_the_caller_may_not_read_cases() {
+        fn it_refuses_the_call_with_the_answer_for_a_stored_member() {
+            let (stored, _, _) = call_with_owner_only(full_connector(), &["limits"], &bob());
+            let answer = stored.expect_err("stored and hidden").detail;
+            for p in hidden_limits() {
+                let (state, _) = placed_state(Arc::new(MemStore::new()), &p);
+                let before = sends();
+                let (r, events) = crate::tests::test_support::logged(|| dispatch(&state, &cfg(), &bob(), &req()));
+                let e = r.expect_err(p.what);
+                assert_eq!((e.code, sends() - before), (EGRESS_CONNECTOR_INVALID, 0), "{}: {e}", p.what);
+                assert_eq!(e.detail, answer, "{}", p.what);
+                let named = format!("members={}", p.logged);
+                assert!(
+                    events.iter().any(|(t, m)| t == crate::telemetry::facade::TARGET_EGRESS
+                        && m.contains(CONN)
+                        && m.ends_with(&named)),
+                    "{}: {events:?}",
+                    p.what
+                );
+                // The owner reads the nearest value, so it limits the owner's call.
+                let e = dispatch(&state, &cfg(), &alice(), &req()).expect_err(p.what);
+                assert_rule(&e, "path-prefixes");
+            }
+        }
+        fn a_value_the_caller_may_read_applies_as_before() {
+            use crate::policy::Subject::{Owner, Public};
+            let cell = |what, above, default, read| Placed { what, above, default, read, logged: "" };
+            for p in [
+                cell("default", vec![], Some(LIMIT), Public),
+                cell("ancestor", vec![(ABOVE, Some(OPEN), Some(LIMIT))], None, Public),
+                cell("nearest", vec![("ws/1", Some(OPEN), Some(WIDE)), (ABOVE, Some(OPEN), Some(LIMIT))], None, Public),
+            ] {
+                let (state, _) = placed_state(Arc::new(MemStore::new()), &p);
+                let e = dispatch(&state, &cfg(), &bob(), &req()).expect_err(p.what);
+                assert_rule(&e, "path-prefixes");
+            }
+            // What lies behind a readable value, or has no value at all, is no reason to refuse.
+            for p in [
+                cell(
+                    "hidden farther up",
+                    vec![("ws/1", Some(OWNER_ONLY), Some(LIMIT)), (ABOVE, Some(OPEN), Some(WIDE))],
+                    None,
+                    Public,
+                ),
+                cell("no value", vec![(ABOVE, Some(OWNER_ONLY), None)], None, Owner),
+            ] {
+                let (state, _) = placed_state(Arc::new(MemStore::new()), &p);
+                let e = dispatch(&state, &cfg(), &bob(), &req()).expect_err("loopback");
+                assert_eq!(e.code, EGRESS_BLOCKED_ADDRESS, "{}: {e}", p.what);
+            }
+        }
+        fn each_host_read_member_is_covered_and_no_other() {
+            for member in ["kind", "destination", "secretRefs", "splice", "pathPrefixes", "limits", "note"] {
+                let mut record = connector(&[("$policy", READ_BY_BOB)]);
+                if member == "destination" {
+                    record.remove(member);
+                }
+                let (state, exec) = state_with_exec(&[(CONN, record)]);
+                let read = crate::policy::Subject::Owner;
+                crate::tests::test_support::declare_inherited(&exec, CONN_VERB, &[member], read, Some("x"));
+                let e = dispatch(&state, &cfg(), &bob(), &req()).expect_err(member);
+                if member == "note" {
+                    assert_eq!(e.code, EGRESS_BLOCKED_ADDRESS, "{e}");
+                } else {
+                    assert_eq!(e.code, EGRESS_CONNECTOR_INVALID, "{member}: {e}");
+                    assert_rule(&e, "member-readable");
+                }
+            }
+        }
+        /// The refused call reads each record no more often than the same call did while the value was readable.
+        fn it_costs_no_extra_store_read() {
+            use crate::tests::fault_store_tests::FaultStore;
+            for hidden in hidden_limits() {
+                let mut readable = hidden.clone();
+                readable.read = crate::policy::Subject::Public;
+                for (_, policy, _) in &mut readable.above {
+                    *policy = Some(OPEN);
+                }
+                let [refused, control] = [&hidden, &readable].map(|p| {
+                    let store = FaultStore::new(Arc::new(MemStore::new()));
+                    let (state, _) = placed_state(store.clone(), p);
+                    let from = store.get_attrs_log().len();
+                    dispatch(&state, &cfg(), &bob(), &req()).expect_err("limited");
+                    let mut log = store.get_attrs_log().split_off(from);
+                    log.sort();
+                    log
+                });
+                for path in [CONN, ABOVE, "ws/1"] {
+                    let reads = |log: &[String]| log.iter().filter(|p| *p == path).count();
+                    let most = reads(&control).max(usize::from(path != CONN));
+                    assert!(reads(&refused) <= most, "{}: {path}: {refused:?} against {control:?}", hidden.what);
+                }
+            }
+        }
+        crate::tests::test_support::run_cases!(
+            it_refuses_the_call_with_the_answer_for_a_stored_member,
+            a_value_the_caller_may_read_applies_as_before,
+            each_host_read_member_is_covered_and_no_other,
+            it_costs_no_extra_store_read,
         );
     }
 }

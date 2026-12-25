@@ -90,6 +90,20 @@ fn success(text: String, structured: Value) -> CallToolResult {
     result
 }
 
+/// `success`, with each host warning as its own text block and its code in `warnings`, which is absent without any.
+fn success_with_warnings(
+    text: String,
+    mut structured: Value,
+    warnings: &[restact::warning::Warning],
+) -> CallToolResult {
+    if !warnings.is_empty() {
+        structured["warnings"] = json!(warnings.iter().map(restact::warning::Warning::code).collect::<Vec<_>>());
+    }
+    let mut result = success(text, structured);
+    result.content.extend(warnings.iter().map(|w| ContentBlock::text(format!("Warning: {}", w.text()))));
+    result
+}
+
 /// Validate `object` + `verb` and resolve them to the route discovery names. An alias
 /// spelling resolves to the discovery route; a route that is neither listed nor deployed is
 /// `invalid_params` (discovery, then an unauthenticated `OPTIONS`, are the only requests made).
@@ -104,7 +118,7 @@ async fn resolve_route(
         Ok(doc) => doc,
         Err(timed_out) => return Ok(Err(timed_out)),
     };
-    resolve_in(host, bearer, &doc, &route).await.map(Ok)
+    resolve_in(host, bearer, &doc, &route).await
 }
 
 /// `resolve_route`, also saying whether the host advertises `verb-conditional-requests`
@@ -122,7 +136,7 @@ async fn resolve_route_conditional(
     };
     let conditional = doc.service.has_feature(restact::host::VERB_CONDITIONAL_REQUESTS);
     let props = conditional || doc.service.has_feature(DATA_PROPERTIES);
-    resolve_in(host, bearer, &doc, &route).await.map(|r| Ok((r, conditional, props)))
+    resolve_in(host, bearer, &doc, &route).await.map(|found| found.map(|r| (r, conditional, props)))
 }
 
 /// The route discovery names for `route`, else the builder's own route when an
@@ -135,19 +149,19 @@ async fn resolve_in(
     bearer: Option<&str>,
     doc: &DiscoveryDoc,
     route: &str,
-) -> Result<String, McpError> {
+) -> Result<Result<String, CallToolResult>, McpError> {
     let wanted = canonical_route(route);
     let Some(entry) = doc.verbs.iter().find(|entry| canonical_route(&entry.route) == wanted) else {
         // A concrete route a listed definition covers (a visible template or ancestor) keeps the
         // refusal that says to address it by its template, with no probe: `OPTIONS` answers for
         // any route that resolves, so it cannot tell a child from the verb itself.
-        let deployed = !crate::mcp::forge::covered_by_listing(doc, route)
-            && matches!(
-                host.with_bearer(bearer).route_probe(route).await,
-                Ok(restact::host::RouteProbe::Deployed { .. })
-            );
-        if deployed {
-            return Ok(route.to_string());
+        if !crate::mcp::forge::covered_by_listing(doc, route) {
+            match host.with_bearer(bearer).route_probe(route).await {
+                Ok(restact::host::RouteProbe::Deployed { .. }) => return Ok(Ok(route.to_string())),
+                // Never sent, so it must not read as "not deployed".
+                Err(err) if err.is::<restact::cmdargs::TargetTooLong>() => return tools::host_failure(err).map(Err),
+                _ => {}
+            }
         }
         return Err(McpError::invalid_params(
             format!(
@@ -162,7 +176,7 @@ async fn resolve_in(
     // Defence in depth: discovery text is the host's, but the builder never trusts a string
     // it has not checked.
     crate::mcp::route::check_route(&entry.route).map_err(|why| McpError::invalid_params(why, None))?;
-    Ok(entry.route.clone())
+    Ok(Ok(entry.route.clone()))
 }
 
 /// A host problem or transport failure as the tool result.
@@ -172,6 +186,7 @@ fn problem_result(problem: Problem) -> CallToolResult {
 
 /// Dispatch one verb-admin tool. The caller has already refused a closed gate and an
 /// `if_match` the host does not honour; `options` are the request options the write sends.
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn call(
     server: &BridgeServer,
     name: &str,
@@ -180,6 +195,7 @@ pub(crate) async fn call(
     bearer: Option<&str>,
     options: RequestOptions,
     report: &restact::host::EchoReport,
+    changed: &mut bool,
 ) -> Result<CallToolResult, McpError> {
     let call = crate::mcp::write_scope::apply_class(host.with_bearer(bearer).with_options(options), name)
         .with_echo_report(report);
@@ -199,7 +215,11 @@ pub(crate) async fn call(
                 Ok(route) => route,
                 Err(result) => return Ok(result),
             };
-            match call.verb_get(&route, "history").await {
+            let reply = call.verb_get(&route, "history").await;
+            if let Some(result) = tools::not_json_error("GET", &format!("/act/{route}/history"), false, &reply) {
+                return Ok(result);
+            }
+            match reply {
                 Ok(Invocation::Ok { body, .. }) => Ok(json_success_result(body)),
                 Ok(Invocation::Problem(problem)) => Ok(problem_result(problem)),
                 Err(err) => tools::host_failure(err),
@@ -221,7 +241,12 @@ pub(crate) async fn call(
             if let Some(v) = &args.source_media_type {
                 body.insert("sourceMediaType".to_string(), json!(v));
             }
-            match call.verb_post(&route, "rollback", &Value::Object(body)).await {
+            let reply = call.verb_post(&route, "rollback", &Value::Object(body)).await;
+            *changed = matches!(reply, Ok(Invocation::Ok { .. }));
+            if let Some(result) = tools::not_json_error("POST", &format!("/act/{route}/rollback"), true, &reply) {
+                return Ok(result);
+            }
+            match reply {
                 Ok(Invocation::Ok { .. }) => Ok(success(
                     format!("Rolled '{route}' back to {}.", args.sha256),
                     json!({"route": route, "sha256": args.sha256}),
@@ -274,7 +299,11 @@ pub(crate) async fn call(
                 Ok(route) => route,
                 Err(result) => return Ok(result),
             };
-            match call.verb_put(&route, "policy", &args.policy).await {
+            let reply = call.verb_put(&route, "policy", &args.policy).await;
+            if let Some(result) = tools::not_json_error("PUT", &format!("/act/{route}/policy"), true, &reply) {
+                return Ok(result);
+            }
+            match reply {
                 Ok(Invocation::Ok { warnings, .. }) => {
                     let mut set: Vec<&str> = policy.keys().map(String::as_str).collect();
                     set.sort_unstable();
@@ -283,18 +312,7 @@ pub(crate) async fn call(
                          keeps its current value).",
                         set.join(", ")
                     );
-                    let mut structured = json!({"route": route, "set": set});
-                    if !warnings.is_empty() {
-                        structured["warnings"] = json!(warnings
-                            .iter()
-                            .map(|_| restact::warning::AccessorReadBoundary::CODE)
-                            .collect::<Vec<_>>());
-                    }
-                    let mut result = success(text, structured);
-                    result
-                        .content
-                        .extend(warnings.iter().map(|w| ContentBlock::text(format!("Warning: {}", w.text()))));
-                    Ok(result)
+                    Ok(success_with_warnings(text, json!({"route": route, "set": set}), &warnings))
                 }
                 Ok(Invocation::Problem(problem)) => Ok(problem_result(problem)),
                 Err(err) => tools::host_failure(err),
@@ -316,10 +334,16 @@ pub(crate) async fn call(
             };
             // The host takes only the object form `{"dataProperties": [...]}`.
             let body = json!({"dataProperties": args.data_properties});
-            match call.verb_put(&route, "props", &body).await {
-                Ok(Invocation::Ok { .. }) => {
-                    Ok(success(format!("Replaced the data properties of '{route}'."), json!({"route": route})))
-                }
+            let reply = call.verb_put(&route, "props", &body).await;
+            if let Some(result) = tools::not_json_error("PUT", &format!("/act/{route}/props"), true, &reply) {
+                return Ok(result);
+            }
+            match reply {
+                Ok(Invocation::Ok { warnings, .. }) => Ok(success_with_warnings(
+                    format!("Replaced the data properties of '{route}'."),
+                    json!({"route": route}),
+                    &warnings,
+                )),
                 Ok(Invocation::Problem(problem)) => Ok(problem_result(problem)),
                 Err(err) => tools::host_failure(err),
             }
@@ -342,7 +366,11 @@ pub(crate) async fn call(
                 ));
             }
             let query = if args.raw == Some(true) { "meta=policy&raw=1" } else { "meta=policy" };
-            match call.read_object(&format!("{}?{query}", args.path)).await {
+            let reply = call.read_object(&format!("{}?{query}", args.path)).await;
+            if let Some(result) = tools::not_json_error("GET", &format!("/act/{}?{query}", args.path), false, &reply) {
+                return Ok(result);
+            }
+            match reply {
                 Ok(Invocation::Ok { body, .. }) => Ok(json_success_result(body)),
                 Ok(Invocation::Problem(problem)) => Ok(problem_result(problem)),
                 Err(err) => tools::host_failure(err),
@@ -366,7 +394,12 @@ pub(crate) async fn call(
                     ),
                 ));
             }
-            match call.read_object(&format!("{}?meta=provenance", args.path)).await {
+            let reply = call.read_object(&format!("{}?meta=provenance", args.path)).await;
+            let path = format!("/act/{}?meta=provenance", args.path);
+            if let Some(result) = tools::not_json_error("GET", &path, false, &reply) {
+                return Ok(result);
+            }
+            match reply {
                 Ok(Invocation::Ok { body, .. }) => Ok(json_success_result(body)),
                 Ok(Invocation::Problem(problem)) => Ok(problem_result(problem)),
                 Err(err) => tools::host_failure(err),
@@ -390,7 +423,12 @@ pub(crate) async fn call(
                     ),
                 ));
             }
-            match call.read_object(&format!("{}?meta=access", args.path)).await {
+            let reply = call.read_object(&format!("{}?meta=access", args.path)).await;
+            let path = format!("/act/{}?meta=access", args.path);
+            if let Some(result) = tools::not_json_error("GET", &path, false, &reply) {
+                return Ok(result);
+            }
+            match reply {
                 Ok(Invocation::Ok { body, .. }) => Ok(json_success_result(body)),
                 Ok(Invocation::Problem(problem)) => Ok(problem_result(problem)),
                 Err(err) => tools::host_failure(err),
@@ -424,7 +462,11 @@ async fn get_verb(
     want_source: bool,
     max_source_bytes: usize,
 ) -> Result<CallToolResult, McpError> {
-    let meta = match call.verb_get(route, "meta").await {
+    let reply = call.verb_get(route, "meta").await;
+    if let Some(result) = tools::not_json_error("GET", &format!("/act/{route}/meta"), false, &reply) {
+        return Ok(result);
+    }
+    let meta = match reply {
         Ok(Invocation::Ok { body, .. }) => body,
         Ok(Invocation::Problem(problem)) => return Ok(problem_result(problem)),
         Err(err) => return tools::host_failure(err),
@@ -457,7 +499,11 @@ async fn get_verb(
         }
     };
 
-    match call.verb_get(route, "policy").await {
+    let reply = call.verb_get(route, "policy").await;
+    if let Some(result) = tools::not_json_error("GET", &format!("/act/{route}/policy"), false, &reply) {
+        return Ok(result);
+    }
+    match reply {
         Ok(Invocation::Ok { body, etag, .. }) => {
             insert_facet(&mut out, "policy", body);
             if want_etags {
@@ -478,7 +524,11 @@ async fn get_verb(
     // is returned here; the same GET supplies the `if_match` validator.
     // Read only where the host offers data properties (or the validator is wanted); else the feature is absent.
     if read_props {
-        match call.verb_get(route, "props").await {
+        let reply = call.verb_get(route, "props").await;
+        if let Some(result) = tools::not_json_error("GET", &format!("/act/{route}/props"), false, &reply) {
+            return Ok(result);
+        }
+        match reply {
             Ok(Invocation::Ok { body, etag, .. }) => {
                 insert_facet(&mut out, "props", body);
                 if want_etags {

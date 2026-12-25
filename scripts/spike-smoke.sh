@@ -172,6 +172,13 @@ fi
 
 B=localhost:$RESTACT_TEST_PORT
 
+# secondary_env NAME : set SECONDARY_ENV to what a second host needs beside the primary one. A data directory serves one
+# host (ADR-0125 D1), so when the suite runs with RESTACT_DATA_DIR each further host gets its own.
+secondary_env() {
+  SECONDARY_ENV=()
+  if [ -n "${RESTACT_DATA_DIR:-}" ]; then SECONDARY_ENV=(RESTACT_DATA_DIR="$RUN_DIR/$1-data"); fi
+}
+
 # restact#478: --version prints one build line and exits 0 without booting; the host prints the
 # identical line first on stdout (the log merges stderr, whose `telemetry:` line precedes it).
 VER_RC=0; VER_LINE=$(./target/debug/restactd --version 2>/dev/null) || VER_RC=$?
@@ -240,13 +247,13 @@ for _old in "GET|/v1" "GET|/v1/modules" "GET|/v1/anything" "POST|/v1/x:y" "GET|/
 done
 
 say "Upload pipeline (untrusted code)"
-check_code "upload demo -> text:wc" 201    -X POST --data-binary @"$DEMO" "$B/act/modules?verb=text:wc&$WALL"
+check_code "upload demo -> text:wc" 201    -X POST --data-binary @"$DEMO" "$B/act/modules?verb=text:wc&kind=action&$WALL"
 check_body "uploaded verb runs"     "5"    -X POST --data-binary 'count a b c d e' "$B/act/text:wc"
 # ADR-0060 regression guard: on an anonymous-open host, re-deploying an already
 # registered route as the SAME (anonymous) caller stays unchanged — anonymous
 # matches the existing registration's owner, so redeploy succeeds and `exec=`
 # is honored exactly as a fresh deploy.
-check_code "re-upload text:wc (anonymous redeploy unchanged)" 201 -X POST --data-binary @"$DEMO" "$B/act/modules?verb=text:wc&exec=owner&$WALL"
+check_code "re-upload text:wc (anonymous redeploy unchanged)" 201 -X POST --data-binary @"$DEMO" "$B/act/modules?verb=text:wc&kind=action&exec=owner&$WALL"
 check_body "re-uploaded verb still runs (anon owner-execute)" "5" -X POST --data-binary 'count a b c d e' "$B/act/text:wc"
 # restactd#577: the registration routes (ADR-0045) take Allow from one list: OPTIONS answers 204, a
 # method-mismatch 405 carries the same string, and HEAD behaves as GET (200 empty / 404).
@@ -314,24 +321,28 @@ for _E in "/act::GET, HEAD, OPTIONS" "/act/modules::POST, OPTIONS" "/operations:
 done
 # ADR-0108 (Task 7): D2 strict exec; D5/D13 tokens. The born policy itself is
 # unobservable on this anonymous-open host (D6), so only the observable parts.
-check_code "exec=bogus refused (ADR-0108 D2)" 400 -X POST --data-binary @"$DEMO" "$B/act/modules?verb=bp:bogus&exec=bogus&$WALL"
-check_code "empty exec refused (ADR-0108 D2)" 400 -X POST --data-binary @"$DEMO" "$B/act/modules?verb=bp:empty&exec=&$WALL"
-check_code "exec=public upload (ADR-0108 D2)" 201 -X POST --data-binary @"$DEMO" "$B/act/modules?verb=bp:pub&exec=public&$WALL"
+check_code "exec=bogus refused (ADR-0108 D2)" 400 -X POST --data-binary @"$DEMO" "$B/act/modules?verb=bp:bogus&kind=action&exec=bogus&$WALL"
+check_code "empty exec refused (ADR-0108 D2)" 400 -X POST --data-binary @"$DEMO" "$B/act/modules?verb=bp:empty&kind=action&exec=&$WALL"
+check_code "exec=public upload (ADR-0108 D2)" 201 -X POST --data-binary @"$DEMO" "$B/act/modules?verb=bp:pub&kind=action&exec=public&$WALL"
 check_body "exec=public verb runs (anonymous-open)" "5" -X POST --data-binary 'count a b c d e' "$B/act/bp:pub"
-check_code "fresh upload without exec (ADR-0108 D1)" 201 -X POST --data-binary @"$DEMO" "$B/act/modules?verb=bp:fresh&$WALL"
+check_code "fresh upload without exec (ADR-0108 D1)" 201 -X POST --data-binary @"$DEMO" "$B/act/modules?verb=bp:fresh&kind=action&$WALL"
 check_body "born-private verb still runs on an anonymous-open host (D6)" "5" -X POST --data-binary 'count a b c d e' "$B/act/bp:fresh"
 check_body "discovery advertises verb-private-default" "verb-private-default" "$B/.well-known/restact"
 check_body "discovery advertises verb-reference-deployment" "verb-reference-deployment" "$B/.well-known/restact"
-check_code "create-only on existing route -> 412 (ADR-0108 D10)" 412 -X POST -H 'If-None-Match: *' --data-binary @"$DEMO" "$B/act/modules?verb=bp:pub&$WALL"
-check_code "other precondition on POST /act/modules -> 400 (ADR-0108 D10)" 400 -X POST -H 'If-Match: "x"' --data-binary @"$DEMO" "$B/act/modules?verb=bp:pub&$WALL"
+check_code "create-only on existing route -> 412 (ADR-0108 D10)" 412 -X POST -H 'If-None-Match: *' --data-binary @"$DEMO" "$B/act/modules?verb=bp:pub&kind=action&$WALL"
+check_code "other precondition on POST /act/modules -> 400 (ADR-0108 D10)" 400 -X POST -H 'If-Match: "x"' --data-binary @"$DEMO" "$B/act/modules?verb=bp:pub&kind=action&$WALL"
 # restact#1153: an unrecognised deploy parameter is refused 400 invalid-input naming it, and nothing is deployed.
-UNK_BODY="$(curl -gs -X POST --data-binary @"$DEMO" -w '\n%{http_code}' "$B/act/modules?verb=sp1153:unk&frobnicate=1&$WALL")"
+UNK_BODY="$(curl -gs -X POST --data-binary @"$DEMO" -w '\n%{http_code}' "$B/act/modules?verb=sp1153:unk&kind=action&frobnicate=1&$WALL")"
 case "$UNK_BODY" in *$'\n'400) ok "unknown deploy parameter -> 400 (restact#1153)";; *) bad "unknown deploy parameter wanted 400, got: $UNK_BODY";; esac
 case "$UNK_BODY" in *invalid-input*) ok "unknown deploy parameter problem type is invalid-input";; *) bad "unknown deploy parameter wanted invalid-input, got: $UNK_BODY";; esac
 case "$UNK_BODY" in *frobnicate*) ok "unknown deploy parameter detail names it";; *) bad "unknown deploy parameter detail must name frobnicate, got: $UNK_BODY";; esac
+case "$UNK_BODY" in *'"parameter":"frobnicate"'*) ok "unknown deploy parameter is named in errors[].source.parameter";; *) bad "unknown deploy parameter wanted errors[].source.parameter frobnicate, got: $UNK_BODY";; esac
 check_code "the refused deploy left nothing deployed" 404 "$B/act/sp1153:unk/meta"
-check_code "a misspelt known deploy parameter (run_as) -> 400 (restact#1153)" 400 -X POST --data-binary @"$DEMO" "$B/act/modules?verb=sp1153:typo&run_as=owner&$WALL"
+check_code "a misspelt known deploy parameter (run_as) -> 400 (restact#1153)" 400 -X POST --data-binary @"$DEMO" "$B/act/modules?verb=sp1153:typo&kind=action&run_as=owner&$WALL"
 check_code "the misspelt-parameter deploy left nothing deployed" 404 "$B/act/sp1153:typo/meta"
+check_body "a misspelt kind is refused, naming the parameter" '"parameter":"kind"' -X POST --data-binary @"$DEMO" "$B/act/modules?verb=sp1153:kind&kind=functoin&$WALL"
+check_code "a misspelt kind -> 400" 400 -X POST --data-binary @"$DEMO" "$B/act/modules?verb=sp1153:kind&kind=functoin&$WALL"
+check_code "the misspelt-kind deploy left nothing deployed" 404 "$B/act/sp1153:kind/meta"
 # ADR-0108 D8-D12 (Task 7c): conditional verb management.
 check_body "discovery advertises verb-conditional-requests (ADR-0108 D12)" "verb-conditional-requests" "$B/.well-known/restact"
 check_header "GET policy carries ETag (ADR-0108 D8)" "etag" "$B/act/bp:pub/policy"
@@ -346,10 +357,10 @@ HEAD_SHA="$(curl -gs -o /dev/null -D - "$B/act/bp:pub/code" | awk 'tolower($1)==
 check_code "stale If-Match on rollback -> 412 (ADR-0108 D9)" 412 -X POST -H 'Content-Type: application/json' -H 'If-Match: "stale"' --data "{\"sha256\":\"$HEAD_SHA\"}" "$B/act/bp:pub/rollback"
 check_code "stale If-Match on DELETE code -> 412 (ADR-0108 D9)" 412 -X DELETE -H 'If-Match: "stale"' "$B/act/bp:pub/code"
 check_code "verb survives a refused conditional DELETE" 200 "$B/act/bp:pub/code"
-check_code "create-only on a fresh route -> 201 (ADR-0108 D10)" 201 -X POST -H 'If-None-Match: *' --data-binary @"$DEMO" "$B/act/modules?verb=bp:once&$WALL"
-check_code "create-only again -> 412 (ADR-0108 D10)" 412 -X POST -H 'If-None-Match: *' --data-binary @"$DEMO" "$B/act/modules?verb=bp:once&$WALL"
-check_code "other If-None-Match on POST /act/modules -> 400 (ADR-0108 D10)" 400 -X POST -H 'If-None-Match: "x"' --data-binary @"$DEMO" "$B/act/modules?verb=bp:once&$WALL"
-check_code "wasi:sockets rejected"  403    -X POST --data-binary @"$NET"  "$B/act/modules?verb=evil:net&$WALL"
+check_code "create-only on a fresh route -> 201 (ADR-0108 D10)" 201 -X POST -H 'If-None-Match: *' --data-binary @"$DEMO" "$B/act/modules?verb=bp:once&kind=action&$WALL"
+check_code "create-only again -> 412 (ADR-0108 D10)" 412 -X POST -H 'If-None-Match: *' --data-binary @"$DEMO" "$B/act/modules?verb=bp:once&kind=action&$WALL"
+check_code "other If-None-Match on POST /act/modules -> 400 (ADR-0108 D10)" 400 -X POST -H 'If-None-Match: "x"' --data-binary @"$DEMO" "$B/act/modules?verb=bp:once&kind=action&$WALL"
+check_code "wasi:sockets rejected"  403    -X POST --data-binary @"$NET"  "$B/act/modules?verb=evil:net&kind=action&$WALL"
 # ADR-0082: the accepted wasm proposal surface is PINNED: a component whose core module uses
 # the gc proposal (default-on in wasmtime 47+) is refused as invalid-component, like any
 # malformed upload. The probe is a complete verb (it exports `invoke`) whose only fault is an
@@ -358,28 +369,28 @@ check_code "wasi:sockets rejected"  403    -X POST --data-binary @"$NET"  "$B/ac
 # missing export, a vacuous pass. Wat-compiled, embedded base64 so the check needs no toolchain.
 GC_PROBE="$(mktemp "${TMPDIR:-/tmp}/spike-smoke.XXXXXX")"
 printf '%s' "AGFzbQ0AAQABDwBhc20BAAAAAQUBXwF/AAFaAGFzbQEAAAABDwJgBH9/f38Bf2ACf38BfwMDAgABBQMBAAEHHQMGbWVtb3J5AgAHcmVhbGxvYwAABmludm9rZQABCgsCBABBAAsEAEEACwAJBG5hbWUAAgFtAgQBAAEABxIBcgIEY29kZXMHbWVzc2FnZXMLFgEAEGludm9jYXRpb24tZXJyb3IDAAAHFQRwfXB9agEDAQFAAQVpbnB1dAIABAYjAwAAAQAGaW52b2tlAAIBAAZtZW1vcnkAAAEAB3JlYWxsb2MICgEAAAACAwAEAQULDAEABmludm9rZQEAAAAxDmNvbXBvbmVudC1uYW1lAQYAEQEBAW0BBgASAQABaQEQAwMABGVycjABA2VycgUBZg==" | base64 -d > "$GC_PROBE"
-check_code "gc-proposal upload rejected (ADR-0082)" 400 -X POST --data-binary @"$GC_PROBE" "$B/act/modules?verb=evil:gc&$WALL"
-check_body "gc-proposal rejection is invalid-component" "invalid-component" -X POST --data-binary @"$GC_PROBE" "$B/act/modules?verb=evil:gc&$WALL"
+check_code "gc-proposal upload rejected (ADR-0082)" 400 -X POST --data-binary @"$GC_PROBE" "$B/act/modules?verb=evil:gc&kind=action&$WALL"
+check_body "gc-proposal rejection is invalid-component" "invalid-component" -X POST --data-binary @"$GC_PROBE" "$B/act/modules?verb=evil:gc&kind=action&$WALL"
 # The engine names the feature it refused, which a missing `invoke` export never does.
-check_body "gc-proposal rejection names the gc feature" "without the gc feature" -X POST --data-binary @"$GC_PROBE" "$B/act/modules?verb=evil:gc&$WALL"
+check_body "gc-proposal rejection names the gc feature" "without the gc feature" -X POST --data-binary @"$GC_PROBE" "$B/act/modules?verb=evil:gc&kind=action&$WALL"
 # GC reference types are a surface of their own beside the gc proposal: a core module using
 # `externref` is refused too. The probe is a complete verb (it exports `invoke`) whose only
 # fault is an extra core module with `(func (result externref) unreachable)`; without `invoke`
 # it would be refused for the missing export, a vacuous pass. Wat-compiled, embedded base64.
 EXTERNREF_PROBE="$(mktemp "${TMPDIR:-/tmp}/spike-smoke.XXXXXX")"
 printf '%s' "AGFzbQ0AAQABGgBhc20BAAAAAQUBYAABbwMCAQAKBQEDAAALAVoAYXNtAQAAAAEPAmAEf39/fwF/YAJ/fwF/AwMCAAEFAwEAAQcdAwZtZW1vcnkCAAdyZWFsbG9jAAAGaW52b2tlAAEKCwIEAEEACwQAQQALAAkEbmFtZQACAW0CBAEAAQAHEgFyAgRjb2RlcwdtZXNzYWdlcwsWAQAQaW52b2NhdGlvbi1lcnJvcgMAAAcVBHB9cH1qAQMBAUABBWlucHV0AgAEBiMDAAABAAZpbnZva2UAAgEABm1lbW9yeQAAAQAHcmVhbGxvYwgKAQAAAAIDAAQBBQsMAQAGaW52b2tlAQAAADEOY29tcG9uZW50LW5hbWUBBgARAQEBbQEGABIBAAFpARADAwAEZXJyMAEDZXJyBQFm" | base64 -d > "$EXTERNREF_PROBE"
-check_code "externref upload rejected (ADR-0082)" 400 -X POST --data-binary @"$EXTERNREF_PROBE" "$B/act/modules?verb=evil:externref&$WALL"
-check_body "externref rejection is invalid-component" "invalid-component" -X POST --data-binary @"$EXTERNREF_PROBE" "$B/act/modules?verb=evil:externref&$WALL"
-check_body "externref rejection names the gc-types check" "gc types are disallowed" -X POST --data-binary @"$EXTERNREF_PROBE" "$B/act/modules?verb=evil:externref&$WALL"
+check_code "externref upload rejected (ADR-0082)" 400 -X POST --data-binary @"$EXTERNREF_PROBE" "$B/act/modules?verb=evil:externref&kind=action&$WALL"
+check_body "externref rejection is invalid-component" "invalid-component" -X POST --data-binary @"$EXTERNREF_PROBE" "$B/act/modules?verb=evil:externref&kind=action&$WALL"
+check_body "externref rejection names the gc-types check" "gc types are disallowed" -X POST --data-binary @"$EXTERNREF_PROBE" "$B/act/modules?verb=evil:externref&kind=action&$WALL"
 # GC reference types are pinned off too: `externref` needs no proposal beyond them and would bring
 # a GC heap into reach. The probe is the demo verb with one extra core module appended (a module
 # section holding `(table 1 externref)`), so it is a deployable verb apart from the type and a refusal
 # cannot be the missing verb export.
 EXTREF_PROBE="$(mktemp "${TMPDIR:-/tmp}/spike-smoke.XXXXXX")"
 { cat "$DEMO"; printf '\x01\x0e\x00asm\x01\x00\x00\x00\x04\x04\x01\x6f\x00\x01'; } > "$EXTREF_PROBE"
-check_code "externref (gc types) upload rejected" 400 -X POST --data-binary @"$EXTREF_PROBE" "$B/act/modules?verb=evil:extref&$WALL"
-check_body "externref rejection is invalid-component" "invalid-component" -X POST --data-binary @"$EXTREF_PROBE" "$B/act/modules?verb=evil:extref&$WALL"
-check_body "externref rejection names gc types" "gc types are disallowed" -X POST --data-binary @"$EXTREF_PROBE" "$B/act/modules?verb=evil:extref&$WALL"
+check_code "externref (gc types) upload rejected" 400 -X POST --data-binary @"$EXTREF_PROBE" "$B/act/modules?verb=evil:extref&kind=action&$WALL"
+check_body "externref rejection is invalid-component" "invalid-component" -X POST --data-binary @"$EXTREF_PROBE" "$B/act/modules?verb=evil:extref&kind=action&$WALL"
+check_body "externref rejection names gc types" "gc types are disallowed" -X POST --data-binary @"$EXTREF_PROBE" "$B/act/modules?verb=evil:extref&kind=action&$WALL"
 rm -f "$EXTREF_PROBE"
 # A component's import name is attacker text and reaches the refusal detail: no extern name form admits
 # these characters, so the parse refuses it, and the detail a client decodes must hold no control,
@@ -389,7 +400,7 @@ rm -f "$EXTREF_PROBE"
 # embedded base64 so the check needs no toolchain at run time.
 HOSTILE_WASM="$(mktemp "${TMPDIR:-/tmp}/spike-smoke-hostile.XXXXXX")"
 printf '%s' "AGFzbQ0AAQAHAwFCAAoYAQATdXJsPTwbWzMxbeKArkVWSUwKPgUA" | base64 -d > "$HOSTILE_WASM"
-HOSTILE_RESP="$(curl -gs -X POST --data-binary @"$HOSTILE_WASM" -w '\n%{http_code}' "$B/act/modules?verb=evil:ansi&$WALL")"
+HOSTILE_RESP="$(curl -gs -X POST --data-binary @"$HOSTILE_WASM" -w '\n%{http_code}' "$B/act/modules?verb=evil:ansi&kind=action&$WALL")"
 HOSTILE_CODE="${HOSTILE_RESP##*$'\n'}"
 HOSTILE_BODY="${HOSTILE_RESP%$'\n'*}"
 if [ "$HOSTILE_CODE" = 400 ]; then ok "hostile import name -> 400"; else bad "hostile import name: wanted 400, got $HOSTILE_CODE ($HOSTILE_BODY)"; fi
@@ -439,7 +450,7 @@ check_body "bound-verb {id} match"   "bound-ok" -X GET --data-binary 'echo bound
 check_code "upload docs:ping (fn)"   201    -X POST --data-binary @"$DEMO" "$B/act/modules?verb=docs:ping&kind=function&$WALL"
 check_body "ancestor resolution"     "ok"   -X GET  --data-binary 'echo ok' "$B/act/docs/42:ping"
 # Unbound verb at the service root (/:verb).
-check_code "upload :bulkPing"        201    -X POST --data-binary @"$DEMO" "$B/act/modules?verb=:bulkPing&$WALL"
+check_code "upload :bulkPing"        201    -X POST --data-binary @"$DEMO" "$B/act/modules?verb=:bulkPing&kind=action&$WALL"
 check_body "unbound root verb"       "hey"  -X POST --data-binary 'echo hey' "$B/act/:bulkPing"
 # `/a/:x` is the route `/a:x` (restactd#1482): the same verb, bound or {id}-bound, and a second `:verb` is 501.
 check_body "alias /a/:x invokes a:x"          "ok"        -X GET  --data-binary 'echo ok' "$B/act/docs/:ping"
@@ -457,7 +468,7 @@ say "ADR-0108 D7: readers:<path> verb-policy matcher (live, fails closed)"
 # (200); once the object's read policy no longer admits it the SAME verb refuses
 # (401 for an anonymous caller, 403 for an authenticated one), with no redeploy.
 check_code "PUT readers object (public read)" 201 -X PUT -H "$JA" --data-binary '{"n":"1","$policy":{"read":["public"],"write":["owner"],"delete":["owner"]}}' "$B/act/rdr/ws"
-check_code "upload rdr:run" 201 -X POST --data-binary @"$DEMO" "$B/act/modules?verb=rdr:run&exec=owner&$WALL"
+check_code "upload rdr:run" 201 -X POST --data-binary @"$DEMO" "$B/act/modules?verb=rdr:run&kind=action&exec=owner&$WALL"
 check_code "PUT policy execute readers:rdr/ws" 204 -X PUT -H "$JA" --data-binary '{"execute":["readers:rdr/ws"]}' "$B/act/rdr:run/policy"
 check_code "granted reader invokes readers: verb" 200 -X POST --data-binary 'echo hi' "$B/act/rdr:run"
 check_code "PUT readers object (read revoked)" 204 -X PUT -H "$JA" --data-binary '{"n":"1","$policy":{"read":["sub:nobody"],"write":["owner"],"delete":["owner"]}}' "$B/act/rdr/ws"
@@ -513,34 +524,43 @@ check_code "PUT policy bad visibility -> 400 (fail-closed)" 400 -X PUT -H 'Conte
 check_code "DELETE code -> 204"          204 -X DELETE "$B/act/mgmt:op/code"
 check_code "GET deleted verb code -> 404" 404 -X GET "$B/act/mgmt:op/code"
 
+say "Saving code at a path: create the definition, edit it, or 404"
+check_code "upload ovs/{id}:op"                              201 -X POST --data-binary @"$DEMO" "$B/act/modules?verb=ovs/{id}:op&kind=action&exec=public&$WALL"
+check_code "PUT code at an inherited path -> 201"            201 -X PUT -H 'Content-Type: application/wasm' --data-binary @"$DEMO" "$B/act/ovs/7:op/code"
+check_code "PUT code there again: an edit -> 204"            204 -X PUT -H 'Content-Type: application/wasm' --data-binary @"$DEMO" "$B/act/ovs/7:op/code"
+check_code "PUT code where nothing is inherited -> 404"      404 -X PUT -H 'Content-Type: application/wasm' --data-binary @"$DEMO" "$B/act/ovs/7:none/code"
+check_body "... naming the way to create one" "POST /act/modules" -X PUT -H 'Content-Type: application/wasm' --data-binary @"$DEMO" "$B/act/ovs/7:none/code"
+
 say "#862: the deployed route is at most 1024 bytes"
 LONG_OBJ=$(printf 'x%.0s' $(seq 1 1022))
-check_code "upload a 1024-byte route -> 201" 201 -X POST --data-binary @"$DEMO" "$B/act/modules?verb=${LONG_OBJ}:v&$WALL"
-check_code "upload a 1025-byte route -> 400" 400 -X POST --data-binary @"$DEMO" "$B/act/modules?verb=${LONG_OBJ}x:v&$WALL"
+check_code "upload a 1024-byte route -> 201" 201 -X POST --data-binary @"$DEMO" "$B/act/modules?verb=${LONG_OBJ}:v&kind=action&$WALL"
+check_code "upload a 1025-byte route -> 400" 400 -X POST --data-binary @"$DEMO" "$B/act/modules?verb=${LONG_OBJ}x:v&kind=action&$WALL"
 check_code "DELETE :code on the 1024-byte verb -> 204 (a stored verb is removable; DELETE is not length-checked)" 204 -X DELETE "$B/act/${LONG_OBJ}:v/code"
 CALLS257=$(for i in $(seq 1 257); do printf 'c%s:v,' "$i"; done)
-check_code "upload with 257 calls entries -> 400" 400 -X POST --data-binary @"$DEMO" "$B/act/modules?verb=bound:calls&$WALL&calls=${CALLS257%,}"
+check_code "upload with 257 calls entries -> 400" 400 -X POST --data-binary @"$DEMO" "$B/act/modules?verb=bound:calls&kind=action&$WALL&calls=${CALLS257%,}"
 PROD257="text/plain;x=$(printf 'a%.0s' $(seq 1 244))"
-check_code "upload with a 257-byte produces -> 400" 400 -X POST --data-binary @"$DEMO" "$B/act/modules?verb=bound:prod&$WALL&produces=$PROD257"
+check_code "upload with a 257-byte produces -> 400" 400 -X POST --data-binary @"$DEMO" "$B/act/modules?verb=bound:prod&kind=action&$WALL&produces=$PROD257"
 
 say "Deploy and path strictness: a URL in calls, bytes that are not UTF-8"
 check_code "upload with calls=https://... -> 400" 400 -X POST --data-binary @"$DEMO" "$B/act/modules?verb=strict:scheme&kind=action&calls=https://other.example/act/a:b&$WALL"
 check_body "... and names invalid-input" "invalid-input" -X POST --data-binary @"$DEMO" "$B/act/modules?verb=strict:scheme&kind=action&calls=https://other.example/act/a:b&$WALL"
 check_nbody "... and the refused verb is not in discovery" "strict:scheme" "$B/.well-known/restact"
-check_code "upload with verb=a%FF:x -> 400" 400 -X POST --data-binary @"$DEMO" "$B/act/modules?verb=strictu8%FF:x&$WALL"
+check_code "upload with verb=a%FF:x&kind=action -> 400" 400 -X POST --data-binary @"$DEMO" "$B/act/modules?verb=strictu8%FF:x&kind=action&$WALL"
 check_nbody "... and nothing named strictu8 is in discovery" "strictu8" "$B/.well-known/restact"
 check_code "GET /act/a%FF -> 400" 400 -X GET "$B/act/strictu8%FF"
 check_body "... with an invalid-input problem body" '"restact_code":"invalid-input"' -X GET "$B/act/strictu8%FF"
 check_code "PUT /act/a%FF -> 400" 400 -X PUT -H 'Content-Type: application/json' --data-binary '{"k":"v"}' "$B/act/strictu8%FF"
 check_body "... with an invalid-input problem body (PUT)" '"restact_code":"invalid-input"' -X PUT -H 'Content-Type: application/json' --data-binary '{"k":"v"}' "$B/act/strictu8%FF"
+check_code "GET /operations/a%FF -> 400" 400 -X GET "$B/operations/strictu8%FF"
+check_body "... with an invalid-input problem body (operation id)" '"restact_code":"invalid-input"' -X GET "$B/operations/strictu8%FF"
 
 say "ADR-0102: verb description (declared at deploy, carried in discovery)"
-check_code "upload desc:hasText (with description)" 201 -X POST --data-binary @"$DEMO" "$B/act/modules?verb=desc:hasText&description=Counts%20the%20words.&$WALL"
+check_code "upload desc:hasText (with description)" 201 -X POST --data-binary @"$DEMO" "$B/act/modules?verb=desc:hasText&kind=action&description=Counts%20the%20words.&$WALL"
 check_body "description reaches discovery" '"description":"Counts the words."' "$B/.well-known/restact"
 check_body "description reaches :meta"     '"description":"Counts the words."' -X GET "$B/act/desc:hasText/meta"
 # A POST replacement WITHOUT the parameter re-declares every deploy-time
 # profile field (exactly like `produces`) — the description clears.
-check_code "redeploy desc:hasText (no description)" 201 -X POST --data-binary @"$DEMO" "$B/act/modules?verb=desc:hasText&$WALL"
+check_code "redeploy desc:hasText (no description)" 201 -X POST --data-binary @"$DEMO" "$B/act/modules?verb=desc:hasText&kind=action&$WALL"
 check_json "description gone from discovery after redeploy" \
   "'description' not in next(v['verb'] for v in d['verbs'] if v['route'] == 'desc:hasText')" \
   "$B/.well-known/restact"
@@ -551,30 +571,38 @@ check_json "description gone from :meta after redeploy" \
 say "Clean examples: word-count (function) + summarize (action composes it)"
 check_code "upload docs:wordCount (function)" 201 -X POST --data-binary @"$WC" "$B/act/modules?verb=docs:wordCount&kind=function&$WALL"
 check_body "wordCount counts 5"      "5"    -X GET --data-binary 'the quick brown fox jumps' "$B/act/docs:wordCount"
-check_code "upload docs:summarize (action, composes)" 201 -X POST --data-binary @"$SUM" "$B/act/modules?verb=docs:summarize&calls=docs:wordCount&$WALL"
+check_code "upload docs:summarize (action, composes)" 201 -X POST --data-binary @"$SUM" "$B/act/modules?verb=docs:summarize&kind=action&calls=docs:wordCount&$WALL"
 check_body "summarize composes wordCount" "summary (5 words)" -X POST --data-binary 'the quick brown fox jumps' "$B/act/docs:summarize"
 
 say "Wall-clock epoch timeout (high fuel, short wall -> epoch fires before fuel)"
-check_code "upload slow:op"         201    -X POST --data-binary @"$DEMO" "$B/act/modules?verb=slow:op&fuel=50000000000&wall_ms=500"
+check_code "upload slow:op"         201    -X POST --data-binary @"$DEMO" "$B/act/modules?verb=slow:op&kind=action&fuel=50000000000&wall_ms=500"
 check_code "epoch deadline kills loop" 504 -X POST --data-binary 'loop'    "$B/act/slow:op"
+# A verb that returns its own error: any body makes it wait past its wall first, so the error comes back late.
+# The WAT is in host/src/tests/late_guest_error_tests.rs.
+# The in-time case has its own route with a wall it cannot miss under load.
+check_code "upload slow:errintime"  201    -X POST --data-binary @scripts/fixtures/late_error.wasm "$B/act/modules?verb=slow:errintime&kind=action&wall_ms=30000"
+check_code "its error inside the wall keeps its code" 422 -X POST "$B/act/slow:errintime"
+check_code "upload slow:err"        201    -X POST --data-binary @scripts/fixtures/late_error.wasm "$B/act/modules?verb=slow:err&kind=action&wall_ms=500"
+check_code "its error past the wall -> 504"           504 -X POST --data-binary 'wait' "$B/act/slow:err"
+check_body "its error past the wall is a timeout" '"restact_code":"timeout"' -X POST --data-binary 'wait' "$B/act/slow:err"
 
 say "Composition"
 check_body "1-level compose"        "via demo:other: hi"   -X POST --data-binary 'call demo:other echo hi' "$B/act/demo:run"
-check_code "upload wrap:a"          201    -X POST --data-binary @"$DEMO" "$B/act/modules?verb=wrap:a&calls=demo:run&$WALL"
+check_code "upload wrap:a"          201    -X POST --data-binary @"$DEMO" "$B/act/modules?verb=wrap:a&kind=action&calls=demo:run&$WALL"
 check_body "2-level compose"        "via demo:run: via demo:other: deep" -X POST --data-binary 'call demo:run call demo:other echo deep' "$B/act/wrap:a"
 # Composition errors must surface with the FROZEN restact_code + HTTP status
 # (draft §Errors), even though they originate in a sub-invocation that
 # round-trips through the guest: not-declared->403, cycle->508, sub-cpu->429.
 check_body "undeclared call denied" "not-declared"         -X POST --data-binary 'call demo:run x' "$B/act/demo:other"
 check_code "undeclared -> 403"      403    -X POST --data-binary 'call demo:run x' "$B/act/demo:other"
-check_code "upload loopy:a"         201    -X POST --data-binary @"$DEMO" "$B/act/modules?verb=loopy:a&calls=loopy:a&$WALL"
+check_code "upload loopy:a"         201    -X POST --data-binary @"$DEMO" "$B/act/modules?verb=loopy:a&kind=action&calls=loopy:a&$WALL"
 check_body "cycle code"             "composition-cycle"    -X POST --data-binary 'call loopy:a echo hi' "$B/act/loopy:a"
 check_code "cycle -> 508"           508    -X POST --data-binary 'call loopy:a echo hi' "$B/act/loopy:a"
 check_body "sub-verb CPU limit"     "cpu-budget"           -X POST --data-binary 'call demo:other loop' "$B/act/demo:run"
 check_code "sub-verb cpu -> 429"    429    -X POST --data-binary 'call demo:other loop' "$B/act/demo:run"
 # E-3 attenuation: a verb whose code imports compose but is GRANTED no compose
 # (compose=deny) cannot compose, even though the call edge is declared.
-check_code "upload noco:run (compose denied)" 201 -X POST --data-binary @"$DEMO" "$B/act/modules?verb=noco:run&calls=demo:other&compose=deny&$WALL"
+check_code "upload noco:run (compose denied)" 201 -X POST --data-binary @"$DEMO" "$B/act/modules?verb=noco:run&kind=action&calls=demo:other&compose=deny&$WALL"
 check_body "attenuated: compose not granted" "forbidden" -X POST --data-binary 'call demo:other echo hi' "$B/act/noco:run"
 check_code "attenuated -> 403"      403    -X POST --data-binary 'call demo:other echo hi' "$B/act/noco:run"
 
@@ -644,6 +672,19 @@ if [ -f "$RUNNER" ]; then
   check_body "bootstrapped js hello greets"                "Hello, Ada!"      "$B/act/hello:greet?input=Ada"
   check_code "deploy js function -> 201" 201 -X POST -H "$JS" --data-binary 'function invoke(i){return "js:"+i;}' "$B/act/modules?verb=jst:echo&kind=function&lang=text/javascript&$WALL"
   check_body "invoke js function"        "js:hey"  "$B/act/jst:echo?input=hey"
+  # Declared query parameters (restactd#2206): the core refuses what a verb does not declare, on any host.
+  check_code "query: an undeclared name on a JS function -> 400" 400 "$B/act/jst:echo?input=hey&zz=1"
+  check_body "query: ... naming the parameter" "zz" "$B/act/jst:echo?zz=1"
+  check_body "query: ... as the problem's source" '"parameter"' "$B/act/jst:echo?zz=1"
+  check_code "query: a _ name -> 400" 400 "$B/act/jst:echo?_x=1"
+  check_code "query: an escaped _ name -> 400" 400 "$B/act/jst:echo?%5Fx=1"
+  check_code "query: access_token -> 400" 400 "$B/act/jst:echo?access_token=abc"
+  check_nbody "query: access_token is never echoed" "abc" "$B/act/jst:echo?access_token=abc"
+  check_code "query: input on an action -> 400" 400 -X POST --data-binary 'echo ok' "$B/act/demo:run?input=x"
+  check_code "query: an undeclared name on a wasm action -> 400" 400 -X POST --data-binary 'echo ok' "$B/act/demo:run?zz=1"
+  check_body "query: control: the same action without a parameter runs" "ok" -X POST --data-binary 'echo ok' "$B/act/demo:run"
+  check_code "query: an unrouted path with access_token is still 400 (before resolution)" 400 "$B/act/no:such?access_token=x"
+  check_code "query: an unrouted path with a verb-dependent name stays 404" 404 "$B/act/no:such?zz=1"
   # Hook names on the JS source path (#1092): an `on[A-Z]...` name is a hook name, an action only.
   check_code "js onFoo as a function -> 400" 400 -X POST -H "$JS" --data-binary 'function invoke(i){return "x";}' "$B/act/modules?verb=jhk1092:onFoo&kind=function&lang=text/javascript&$WALL"
   check_code "js onFoo as an action -> 201"  201 -X POST -H "$JS" --data-binary 'function invoke(i){return "x";}' "$B/act/modules?verb=jhk1092:onFoo&kind=action&lang=text/javascript&$WALL"
@@ -1099,16 +1140,16 @@ CAPMOD="$RUN_DIR/capmod-$RESTACT_TEST_PORT.bin"; CAPBODY="$RUN_DIR/capbody-$REST
 head -c $((10 * 1024 * 1024 + 1)) /dev/zero > "$CAPMOD"
 head -c $((12 * 1024 * 1024 + 1)) /dev/zero > "$CAPBODY"
 head -c $((10 * 1024 * 1024)) /dev/zero > "$CAPMOD.at"
-check_code   "module over the module cap -> 413"            413 -X POST --data-binary @"$CAPMOD" "$B/act/modules?verb=cap:mod&$WALL"
-check_body   "module over the cap is payload-too-large"     '"restact_code":"payload-too-large"' -X POST --data-binary @"$CAPMOD" "$B/act/modules?verb=cap:mod&$WALL"
-check_nbody  "module-too-large is retired"                  'module-too-large' -X POST --data-binary @"$CAPMOD" "$B/act/modules?verb=cap:mod&$WALL"
-check_header "module over the cap is a problem document"    'application/problem+json' -X POST --data-binary @"$CAPMOD" "$B/act/modules?verb=cap:mod&$WALL"
-check_code   "upload over the body ceiling -> 413"          413 -X POST --data-binary @"$CAPBODY" "$B/act/modules?verb=cap:body&$WALL"
-check_body   "upload over the ceiling is payload-too-large" '"restact_code":"payload-too-large"' -X POST --data-binary @"$CAPBODY" "$B/act/modules?verb=cap:body&$WALL"
-check_header "upload over the ceiling is a problem document" 'application/problem+json' -X POST --data-binary @"$CAPBODY" "$B/act/modules?verb=cap:body&$WALL"
+check_code   "module over the module cap -> 413"            413 -X POST --data-binary @"$CAPMOD" "$B/act/modules?verb=cap:mod&kind=action&$WALL"
+check_body   "module over the cap is payload-too-large"     '"restact_code":"payload-too-large"' -X POST --data-binary @"$CAPMOD" "$B/act/modules?verb=cap:mod&kind=action&$WALL"
+check_nbody  "module-too-large is retired"                  'module-too-large' -X POST --data-binary @"$CAPMOD" "$B/act/modules?verb=cap:mod&kind=action&$WALL"
+check_header "module over the cap is a problem document"    'application/problem+json' -X POST --data-binary @"$CAPMOD" "$B/act/modules?verb=cap:mod&kind=action&$WALL"
+check_code   "upload over the body ceiling -> 413"          413 -X POST --data-binary @"$CAPBODY" "$B/act/modules?verb=cap:body&kind=action&$WALL"
+check_body   "upload over the ceiling is payload-too-large" '"restact_code":"payload-too-large"' -X POST --data-binary @"$CAPBODY" "$B/act/modules?verb=cap:body&kind=action&$WALL"
+check_header "upload over the ceiling is a problem document" 'application/problem+json' -X POST --data-binary @"$CAPBODY" "$B/act/modules?verb=cap:body&kind=action&$WALL"
 check_code   "data-plane PUT over the body ceiling -> 413"  413 -gX PUT -H "$JA" --data-binary @"$CAPBODY" "$B/act/things/capbody"
 check_body   "data-plane PUT over the ceiling is payload-too-large" '"restact_code":"payload-too-large"' -gX PUT -H "$JA" --data-binary @"$CAPBODY" "$B/act/things/capbody"
-check_code   "control: a module at the cap is not refused for size" 400 -X POST --data-binary @"$CAPMOD.at" "$B/act/modules?verb=cap:at&$WALL"
+check_code   "control: a module at the cap is not refused for size" 400 -X POST --data-binary @"$CAPMOD.at" "$B/act/modules?verb=cap:at&kind=action&$WALL"
 rm -f "$CAPMOD" "$CAPBODY" "$CAPMOD.at"
 # Review H4: object capability is deny-by-default — `?object=deny` withholds it.
 check_code "deploy noobj:probe (object denied)" 201 -X POST --data-binary @"$OP" "$B/act/modules?verb=noobj:probe&kind=action&object=deny&$WALL"
@@ -1378,8 +1419,13 @@ fi
 # OPTIONS reports each verb's method (function=GET, action=POST).
 check_code   "OPTIONS function -> 204"   204    -X OPTIONS "$B/act/text:wc2"
 check_header "OPTIONS function Allow GET" "GET"  -X OPTIONS "$B/act/text:wc2"
+check_header "OPTIONS function Allow HEAD" "HEAD" -X OPTIONS "$B/act/text:wc2"
+check_code   "HEAD function -> 200"      200    -I "$B/act/text:wc2?input=count%20a"
+check_header "HEAD function carries ETag" "etag"  -I "$B/act/text:wc2?input=count%20a"
 check_code   "OPTIONS action -> 204"     204    -X OPTIONS "$B/act/demo:run"
 check_header "OPTIONS action Allow POST" "POST" -X OPTIONS "$B/act/demo:run"
+_AACT="$(_allow_of -X OPTIONS "$B/act/demo:run")"
+case "$_AACT" in ""|*GET*|*HEAD*) bad "OPTIONS action Allow names GET or HEAD, or is absent ('$_AACT')";; *) ok "OPTIONS action Allow names neither GET nor HEAD";; esac
 check_code   "OPTIONS unknown -> 404"    404    -X OPTIONS "$B/act/no:such"
 
 # ---- BEGIN delegated tokens (ADR-0109, Task 6) -----------------------------------------
@@ -1408,7 +1454,8 @@ else
   DLOG="$RUN_DIR/deleg.log"
   test_host_kill_port "$DPORT"   # reap a leftover delegation host from an interrupted run (different secret)
   test_host_preflight "$DPORT" 'restactd*' "$DPORT_KNOB"   # re-checked: the port may have been taken since the start
-  RESTACT_BIND="127.0.0.1:$DPORT" RESTACT_JWT_SECRET="$DSECRET" ./target/debug/restactd >"$DLOG" 2>&1 &
+  secondary_env deleg
+  env ${SECONDARY_ENV[@]+"${SECONDARY_ENV[@]}"} RESTACT_BIND="127.0.0.1:$DPORT" RESTACT_JWT_SECRET="$DSECRET" ./target/debug/restactd >"$DLOG" 2>&1 &
   DHOST=$!
   for _ in $(seq 1 600); do curl -sf "$DB/healthz" >/dev/null 2>&1 && break; sleep 0.1; done
   d_json() { python3 -c "import sys,json; d=json.load(sys.stdin); print($1)" 2>/dev/null; }
@@ -1566,7 +1613,8 @@ else
       ;;
   esac
   HLOG="$RUN_DIR/http.log"
-  RESTACT_BIND="127.0.0.1:$HPORT" RESTACT_VERB_HTTP_HANDLERS=1 ./target/debug/restactd >"$HLOG" 2>&1 &
+  secondary_env http
+  env ${SECONDARY_ENV[@]+"${SECONDARY_ENV[@]}"} RESTACT_BIND="127.0.0.1:$HPORT" RESTACT_VERB_HTTP_HANDLERS=1 ./target/debug/restactd >"$HLOG" 2>&1 &
   HHOST=$!
   HB="localhost:$HPORT"
   for _ in $(seq 1 3000); do curl -sf "$HB/healthz" >/dev/null 2>&1 && break; sleep 0.1; done

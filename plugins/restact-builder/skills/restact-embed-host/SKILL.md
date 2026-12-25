@@ -48,11 +48,12 @@ route) and `references/hostbuilder.md` for the full distilled API.
 ## The workflow
 
 1. **Build a `HostBuilder`** with `HostBuilder::new()`, chaining `.register_native_verb(...)`,
-   `.register_route(...)`, and `.reserve_subject_prefix(...)`. All
-   three are chainable and return `Self`.
+   `.register_route(...)`, `.reserve_subject_prefix(...)`, `.register_site_check(...)` and
+   `.register_site_prepare(...)`. All are chainable and return `Self`. A host with site checks refuses
+   to start under `RESTACT_ISOLATION=process`.
 2. **Serve** with `restactd::run(builder)` — it opens the configured backends (the same
    `RESTACT_*` env vars as the stock host), applies your builder, bootstraps, and serves.
-   Every operational knob stays in the host config; embedding only *adds* verbs and routes.
+   Every operational knob stays in the host config; embedding only *adds* verbs, routes and site checks.
 
 ```rust
 use std::sync::Arc;
@@ -84,7 +85,7 @@ per-tenant quota.
 - **Grants are deny-by-default.** `NativeVerbSpec::new(kind, policy)` grants nothing; opt in
   with `spec.granted_data = true` (the `object` capability), `granted_compose`,
   `granted_event`. A verb that doesn't set `granted_data` provably can't reach object data.
-- **`NativeCtx`** mirrors the sandbox host state: `input()`, `get`/`set`/`get_at`/`set_at`/`remove`/`remove_at`,
+- **`NativeCtx`** mirrors the sandbox host state: `input()`, `get`/`set`/`get_at`/`set_at`/`remove`/`remove_at`/`delete`/`delete_at`/`remove_bytes`/`remove_bytes_at`,
   `query(...)` (the ordered collection query), `compose(verb, input)`, `publish`,
   `subject()`/`invoker()` (`Result`; the caller as an uploaded verb of the same owner reads it: pairwise by default)/`claim`/`actor`/`subject_kind`/`is_anonymous`/`roles`/`scopes`/`groups`, `set_subject`/`set_subject_at`, and the `real_*` accessors (`real_subject`, `real_invoker`, `real_claim`, `real_actor`, `real_principal`) for server-side use only: a real value must never reach a verb an untrusted party wrote, since whatever a native verb returns reaches every verb that composes it (ADR-0173 D9),
   `accept`/`header`/`method`/`set_content_type` (representation negotiation),

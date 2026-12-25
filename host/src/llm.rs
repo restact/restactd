@@ -195,6 +195,8 @@ pub(crate) struct Usage {
 #[derive(Debug, Clone)]
 pub(crate) struct CompletionResponse {
     pub text: String,
+    /// A non-text block of the provider's response was left out of `text`.
+    pub dropped_content: bool,
     pub stop_reason: String,
     pub model: String,
     pub usage: Usage,
@@ -389,7 +391,7 @@ fn reconcile_outcome(plane: &BudgetPlane, usage: &Usage) -> (budget::ReconcileOu
 /// `code` is an owned `String`, so the match recovers the `'static` constant
 /// rather than trying to leak the owned one. Every OTHER `InvokeError`
 /// variant is a should-never-happen host fault (a reserved-name collision, a
-/// store I/O error surfacing through `write_object_props_pre`) — refused
+/// store I/O error surfacing through `write_host_row`) — refused
 /// rather than `unwrap`/`panic`ed (the host's own zero-panic-on-request-paths
 /// rule), as `internal` (500), or `unavailable` (503) when the store or backend failed.
 fn budget_err(e: InvokeError) -> LlmError {
@@ -498,8 +500,8 @@ fn dispatch(
     }
     // D3: the use-grant is `read` on the connector, evaluated under THIS
     // principal through the host's ordinary object read path (D1 rule 3).
-    let record = ctx
-        .read_object_checked(&req.connector, principal)
+    let (record, withheld) = ctx
+        .read_object_withheld(&req.connector, principal)
         .map_err(|_| {
             EgressError::new(
                 "unavailable",
@@ -513,7 +515,8 @@ fn dispatch(
             )
         })?;
     // D1 rules 1 + 3 (reused verbatim by D2).
-    let policy = egress::connector_policy(ctx.object_own_policy_raw(&req.connector), &req.connector)?;
+    let own_policy = ctx.object_own_policy_raw(&req.connector).map_err(|_| egress::connector_unreadable())?;
+    let policy = egress::connector_policy(own_policy, &req.connector)?;
     if policy.read.is_empty() {
         return Err(EgressError::new(
             egress::EGRESS_DENIED,
@@ -541,6 +544,7 @@ fn dispatch(
         }
         None => None,
     };
+    egress::refuse_withheld(&req.connector, &withheld, HOST_READ_MEMBERS)?;
     let parsed = validate_llm_record(&req.connector, &record)?;
     // The metering label: set only once the record names a registered provider.
     out.provider = Some(parsed.provider);
@@ -673,8 +677,7 @@ fn dispatch(
         let values = match egress::resolve_secret_refs(
             ctx.secrets_mount_pattern(),
             ctx.secrets_backend(),
-            // A secret read fault refuses the splice (fail closed), reported as the same denial as absent.
-            |path, princ| ctx.read_object_checked(path, princ).ok().flatten(),
+            |path, princ| ctx.read_object_checked(path, princ),
             &req.connector,
             std::slice::from_ref(&parsed.secret_ref),
             principal,
@@ -888,6 +891,21 @@ fn llm_path_prefix_ok(path: &str) -> Result<(), &'static str> {
     Ok(())
 }
 
+/// The connector members [`validate_llm_record`] reads; `limits` is not one.
+const HOST_READ_MEMBERS: &[&str] = &[
+    "kind",
+    "destination",
+    "provider",
+    "budget",
+    "splice",
+    "secretRefs",
+    "models",
+    "pathPrefixes",
+    "meterTier",
+    "estimateUsdMicrosPerCall",
+    "pricing",
+];
+
 /// D2: validate a connector record for the `llm` interface — `kind` must be
 /// `"llm"`, `provider` must be a registered/implemented row, `destination`
 /// is ADR-0094 D1's member reused verbatim, exactly one `secretRefs` entry
@@ -1056,11 +1074,14 @@ fn validate_llm_record(connector: &str, record: &crate::store::Attrs) -> Result<
     })?;
 
     // ADR-0095 amendment §8: `budget`/`meterTier`/`pricing`/
-    // `estimateUsdMicrosPerCall`, read by name only — `resolve_budget`
-    // (`budget.rs`) checks the root's state exists, its owner and its policy, not the
-    // path's shape; this validator only rejects a MALFORMED member, never resolves
-    // anything against the store.
+    // `estimateUsdMicrosPerCall`, read by name only: this validator rejects a
+    // MALFORMED member and never resolves anything against the store. `resolve_budget`
+    // (`budget.rs`) checks the root's state, owner and policy but not its path's shape,
+    // so that is checked here. It trims a trailing `/`, so one is accepted.
     let budget = member("budget", "budget")?.map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
+    if budget.as_deref().is_some_and(|root| !egress::valid_object_path(root.trim_end_matches('/'))) {
+        return Err(invalid("budget", "`budget` is not a valid object path".into()));
+    }
     let meter_tier: u8 = match member("meterTier", "meter-tier")? {
         None | Some("0") => 0,
         Some("1") => 1,
@@ -1219,8 +1240,8 @@ fn build_anthropic_request(model: &str, req: &CompletionRequest, max_output_toke
 
 /// Parse the `anthropic-messages/v1` response (the LLM Providers registry):
 /// `{content[{type:"text", text}], model, stop_reason, usage}`. Text content
-/// blocks only — a non-text block is dropped from `text` silently (the
-/// registry's own wording). A non-2xx status, a truncated body (D6), or a
+/// blocks only; a block left out of `text` sets `dropped_content` (the
+/// registry row). A non-2xx status, a truncated body (D6), or a
 /// non-JSON body all refuse `llm-upstream-error` with a BOUNDED, SCRUBBED
 /// excerpt — never the raw body.
 fn parse_anthropic_response(
@@ -1249,13 +1270,20 @@ fn parse_anthropic_response(
         EgressError::new(LLM_UPSTREAM_ERROR, format!("the provider's response was not valid JSON: {}", excerpt()))
             .with_metering(resp.metering.clone())
     })?;
+    // A text block whose `text` is not a string is left out too, so it counts as dropped.
+    let is_text = |b: &Value| {
+        b.get("type").and_then(Value::as_str) == Some("text") && b.get("text").is_some_and(Value::is_string)
+    };
+    // A `content` that is present but not a list was not kept either.
+    let dropped_content =
+        v.get("content").is_some_and(|c| !c.as_array().is_some_and(|blocks| blocks.iter().all(is_text)));
     let text = v
         .get("content")
         .and_then(Value::as_array)
         .map(|blocks| {
             blocks
                 .iter()
-                .filter(|b| b.get("type").and_then(Value::as_str) == Some("text"))
+                .filter(|b| is_text(b))
                 .filter_map(|b| b.get("text").and_then(Value::as_str))
                 .collect::<Vec<_>>()
                 .join("")
@@ -1279,6 +1307,7 @@ fn parse_anthropic_response(
     let get_u64 = |member: &str| usage_v.and_then(|u| u.get(member)).and_then(Value::as_u64).unwrap_or(0);
     Ok(CompletionResponse {
         text,
+        dropped_content,
         stop_reason,
         model,
         usage: Usage {
@@ -1721,7 +1750,7 @@ mod tests {
         /// "no connector readable" denial that an absent record gets.
         fn a_store_fault_reading_the_connector_record_is_503_unavailable_not_denied() {
             use crate::tests::fault_store_tests::FaultStore;
-            let mut unavailable = 0;
+            // Reads 1 to 3 are the record, its own policy and its owner.
             for n in 1..=3 {
                 let listener = Listener::start(ok_reply(r#"{}"#));
                 let store = FaultStore::new(Arc::new(MemStore::new()));
@@ -1729,20 +1758,30 @@ mod tests {
                 store.fail_get_attrs_nth(CONN, n);
                 let err =
                     complete(exec.ctx(), &alice(), &alice(), TEST_VERB, req(one_message())).expect_err("fault refuses");
-                if store.injected() >= 1 {
-                    // The own-policy lookup has no error channel and fails closed as ungoverned.
-                    if err.code == "unavailable" {
-                        assert_eq!(err.status(), 503u16, "read {n}: {}", err.detail);
-                        unavailable += 1;
-                    } else {
-                        assert_eq!(err.code, "egress-connector-ungoverned", "read {n}: {}", err.detail);
-                    }
-                }
+                assert!(store.injected() >= 1, "read {n}: the fault never fired");
+                assert_eq!((err.code, err.status()), ("unavailable", 503u16), "read {n}: {}", err.detail);
+                assert!(listener.requests().is_empty(), "read {n}: nothing was sent");
             }
-            assert!(
-                unavailable >= 2,
-                "the record read and the owner read must both answer unavailable, got {unavailable}"
-            );
+        }
+        /// A store fault on the secret reference is `unavailable`, not the denial an absent one gets,
+        /// and the reservation is released.
+        fn a_store_fault_reading_a_secret_reference_is_503_unavailable_and_releases_the_reservation() {
+            use crate::tests::fault_store_tests::FaultStore;
+            let listener = Listener::start(ok_reply(r#"{}"#));
+            let store = FaultStore::new(Arc::new(MemStore::new()));
+            let connector = llm_connector(listener.port(), &[("meterTier", "1"), ("estimateUsdMicrosPerCall", "500")]);
+            let exec = executor_on(store.clone(), connector, &[]);
+            store.fail_get_attrs_nth(SECRET, 1);
+            let err =
+                complete(exec.ctx(), &alice(), &alice(), TEST_VERB, req(one_message())).expect_err("fault refuses");
+            assert!(store.injected() >= 1, "the fault fired");
+            assert_eq!((err.code, err.status()), ("unavailable", 503u16), "{}", err.detail);
+            assert!(!err.detail.contains("injected"), "no store error text: {}", err.detail);
+            assert!(listener.requests().is_empty(), "nothing was sent");
+            let totals = budget_totals(&exec);
+            assert_eq!(totals.get("reservedUsdMicros").and_then(Value::as_str).unwrap_or("0"), "0");
+            assert_eq!(totals.get("calls").and_then(Value::as_str).unwrap_or("0"), "0");
+            assert_eq!(budget_row(&exec, 1).str_of("released"), Some("true"));
         }
         fn a_granted_action_completes_and_the_stub_saw_the_spliced_credential() {
             let listener = Listener::start(ok_reply(
@@ -1776,6 +1815,7 @@ mod tests {
             a_served_listener_keeps_its_port_bound_until_drop,
             a_store_fault_reading_the_connector_owner_is_503_unavailable,
             a_store_fault_reading_the_connector_record_is_503_unavailable_not_denied,
+            a_store_fault_reading_a_secret_reference_is_503_unavailable_and_releases_the_reservation,
             a_granted_action_completes_and_the_stub_saw_the_spliced_credential,
         );
     }
@@ -2180,6 +2220,25 @@ mod tests {
             assert_eq!(err.code, BUDGET_UNCONFIGURED);
             assert!(listener.requests().is_empty(), "a budget-less llm connector must never reach the network");
         }
+        /// A budget root that is not an object path is refused with the record, before any send; the
+        /// trailing `/` that `resolve_budget` trims stays accepted.
+        fn a_budget_root_that_is_not_an_object_path_is_refused() {
+            for root in
+                ["ws/1/b seq=9", "ws/1/bud\nforged", "/ws/1/budget", "ws//budget", "ws/../budget", "ws/1:budget", "/"]
+            {
+                let listener = Listener::start(ok_reply(OK_BODY));
+                let exec = executor_with(listener.port(), &[("budget", root)]);
+                let err =
+                    complete(exec.ctx(), &alice(), &alice(), TEST_VERB, req(one_message())).expect_err("must refuse");
+                assert_eq!(err.code, egress::EGRESS_CONNECTOR_INVALID, "{root:?}: {err}");
+                assert!(err.detail.contains("`budget` is not a valid object path"), "{root:?}: {err}");
+                assert!(listener.requests().is_empty(), "{root:?} reached the network");
+            }
+            let listener = Listener::start(ok_reply(OK_BODY));
+            let exec = executor_with(listener.port(), &[("budget", "ws/1/budget/")]);
+            complete(exec.ctx(), &alice(), &alice(), TEST_VERB, req(one_message()))
+                .expect("a trailing slash is trimmed");
+        }
         /// `record.contains_key("budget")` admits
         /// `budget: ""` — a present-but-empty value clears llm.rs's OWN
         /// admission gate, which checks presence only. The fixture helper's
@@ -2256,6 +2315,7 @@ mod tests {
         }
         crate::tests::test_support::run_cases!(
             a_connector_with_no_budget_is_budget_unconfigured,
+            a_budget_root_that_is_not_an_object_path_is_refused,
             a_connector_with_an_empty_budget_value_is_budget_unconfigured,
             an_unregistered_provider_is_refused,
             a_malformed_path_prefix_is_refused_before_any_send,
@@ -2660,10 +2720,91 @@ mod tests {
             };
             let out = parse_anthropic_response(resp, Some("claude-3-5-sonnet")).expect("parses");
             assert_eq!(out.text, "ab", "non-text blocks must be dropped from text");
+            assert!(out.dropped_content, "a tool_use block left out of text must be reported as dropped content");
             assert_eq!(out.stop_reason, "max-tokens");
             assert_eq!(out.usage.input_tokens, 5);
             assert_eq!(out.usage.output_tokens, 7);
             assert_eq!(out.usage.cache_read_tokens, 2);
+        }
+        fn text_only_response_does_not_report_dropped_content() {
+            let body = br#"{"content":[{"type":"text","text":"a"},{"type":"text","text":"b"}],"model":"m",
+                "stop_reason":"end_turn","usage":{"input_tokens":1,"output_tokens":1}}"#;
+            let resp = MediatedResponse {
+                status: 200,
+                headers: vec![],
+                body: body.to_vec(),
+                truncated: false,
+                metering: Default::default(),
+            };
+            let out = parse_anthropic_response(resp, None).expect("parses");
+            assert_eq!(out.text, "ab");
+            assert!(!out.dropped_content, "nothing was left out of text");
+        }
+        fn response_of_only_non_text_blocks_has_empty_text_and_dropped_content() {
+            let body = br#"{"content":[{"type":"tool_use","id":"x","name":"n","input":{}}],"model":"m",
+                "stop_reason":"tool_use","usage":{"input_tokens":1,"output_tokens":1}}"#;
+            let resp = MediatedResponse {
+                status: 200,
+                headers: vec![],
+                body: body.to_vec(),
+                truncated: false,
+                metering: Default::default(),
+            };
+            let out = parse_anthropic_response(resp, None).expect("parses");
+            assert_eq!(out.text, "");
+            assert!(out.dropped_content, "an empty text must be distinguishable from an empty-but-complete one");
+            assert_eq!(out.stop_reason, "other", "dropped content does not change stop-reason normalization");
+        }
+        fn thinking_and_malformed_text_blocks_report_dropped_content() {
+            for content in [
+                r#"[{"type":"thinking","thinking":"t","signature":"s"},{"type":"text","text":"a"}]"#,
+                r#"[{"type":"text","text":"a"},{"type":"text"}]"#,
+                r#"[{"type":"text","text":"a"},"not an object"]"#,
+            ] {
+                let body = format!(
+                    r#"{{"content":{content},"model":"m","stop_reason":"end_turn","usage":{{"input_tokens":1,"output_tokens":1}}}}"#
+                );
+                let resp = MediatedResponse {
+                    status: 200,
+                    headers: vec![],
+                    body: body.into_bytes(),
+                    truncated: false,
+                    metering: Default::default(),
+                };
+                let out = parse_anthropic_response(resp, None).expect("parses");
+                assert_eq!(out.text, "a", "{content}");
+                assert!(out.dropped_content, "{content}");
+            }
+        }
+        fn a_content_member_that_is_not_a_list_reports_dropped_content() {
+            for content in [r#""a""#, r#"{"type":"text","text":"a"}"#] {
+                let body = format!(
+                    r#"{{"content":{content},"model":"m","stop_reason":"end_turn","usage":{{"input_tokens":1,"output_tokens":1}}}}"#
+                );
+                let resp = MediatedResponse {
+                    status: 200,
+                    headers: vec![],
+                    body: body.into_bytes(),
+                    truncated: false,
+                    metering: Default::default(),
+                };
+                let out = parse_anthropic_response(resp, None).expect("parses");
+                assert_eq!(out.text, "", "{content}");
+                assert!(out.dropped_content, "{content}");
+            }
+        }
+        fn empty_content_array_does_not_report_dropped_content() {
+            let body =
+                br#"{"content":[],"model":"m","stop_reason":"end_turn","usage":{"input_tokens":0,"output_tokens":0}}"#;
+            let resp = MediatedResponse {
+                status: 200,
+                headers: vec![],
+                body: body.to_vec(),
+                truncated: false,
+                metering: Default::default(),
+            };
+            let out = parse_anthropic_response(resp, None).expect("parses");
+            assert!(!out.dropped_content, "no block was left out");
         }
         fn cache_read_tokens_absent_defaults_to_zero() {
             let body = br#"{"content":[{"type":"text","text":"x"}],"model":"m","stop_reason":"end_turn",
@@ -2694,6 +2835,11 @@ mod tests {
         crate::tests::test_support::run_cases!(
             a_response_over_the_response_byte_ceiling_is_truncated_and_refused,
             stop_reason_and_usage_and_text_block_filtering,
+            text_only_response_does_not_report_dropped_content,
+            response_of_only_non_text_blocks_has_empty_text_and_dropped_content,
+            thinking_and_malformed_text_blocks_report_dropped_content,
+            a_content_member_that_is_not_a_list_reports_dropped_content,
+            empty_content_array_does_not_report_dropped_content,
             cache_read_tokens_absent_defaults_to_zero,
             unrecognized_stop_reason_maps_to_other,
         );
@@ -2877,56 +3023,26 @@ mod tests {
             assert!(line.contains(" budget=- seq=- "), "{line}");
             assert_eq!(listener.requests().len(), 1, "only the first call of (c) reached the stub");
         }
-        /// The budget path is the connector record's own string, and nothing stored checks
-        /// it for control bytes, so `budget=` is escaped like `connector=`: a newline inside
-        /// it must not split or forge a record.
+        fn ok_line_with_budget(root: &str) -> String {
+            let ok = Ok(MediatedResponse {
+                status: 200,
+                headers: vec![],
+                body: b"{}".to_vec(),
+                truncated: false,
+                metering: Default::default(),
+            });
+            audit_line(CONN, &alice(), &alice(), None, Some((root, 1)), &ok)
+        }
+        /// A record with such a budget root is refused, but the line keeps its own escape: a newline
+        /// in the root must not split or forge a record.
         fn audit_line_escapes_a_control_byte_in_the_budget_path() {
-            let odd_root = "ws/1/bud\nforged";
-            let listener = Listener::start(ok_reply(OK_BODY));
-            let store = Arc::new(MemStore::new());
-            let mut connector = llm_connector(listener.port(), &[]);
-            connector.insert("budget".to_string(), serde_json::Value::from(odd_root.to_string()));
-            store.put_attrs(CONN, &connector).expect("seed connector");
-            store.put_attrs(SECRET, &secret_obj()).expect("seed secret");
-            store.put_attrs(&format!("{odd_root}/state"), &budget_state()).expect("seed budget state");
-            let mut exec = WasmtimeExecutor::new(store).expect("build executor");
-            exec.set_egress_config(Arc::new(egress_config()));
-            exec.set_secrets_mount_pattern(Some(MOUNT.to_string()));
-            exec.set_secrets_backend(Arc::new(FakeSecretsBackend {
-                key: SECRET.to_string(),
-                value: CREDENTIAL.as_bytes().to_vec(),
-            }));
-            let (result, line) =
-                capture_audit_line(|| complete(exec.ctx(), &alice(), &alice(), TEST_VERB, req(one_message())));
-            result.expect("the call completes against the oddly named budget");
-            assert!(
-                line.contains(r" budget=ws/1/bud\x0aforged seq=1 "),
-                "the newline is hex-escaped and the line stays one line: {line:?}"
-            );
+            let line = ok_line_with_budget("ws/1/bud\nforged");
+            assert!(line.contains(r" budget=ws/1/bud\x0aforged seq=1 "), "the newline is hex-escaped: {line:?}");
             assert!(!line.contains('\n'), "{line:?}");
         }
-        /// The budget root is an owner-written record value and a path may hold a space, which
-        /// `escape_for_audit` passes through: it must not be able to open a second `seq=` or
-        /// `outcome=` token on the line.
+        /// A space in the root must not open a second `seq=` or `outcome=` token on the line.
         fn audit_line_budget_path_with_spaces_cannot_forge_a_field() {
-            let odd_root = "ws/1/b seq=9 outcome=ok";
-            let listener = Listener::start(ok_reply(OK_BODY));
-            let store = Arc::new(MemStore::new());
-            let mut connector = llm_connector(listener.port(), &[]);
-            connector.insert("budget".to_string(), serde_json::Value::from(odd_root.to_string()));
-            store.put_attrs(CONN, &connector).expect("seed connector");
-            store.put_attrs(SECRET, &secret_obj()).expect("seed secret");
-            store.put_attrs(&format!("{odd_root}/state"), &budget_state()).expect("seed budget state");
-            let mut exec = WasmtimeExecutor::new(store).expect("build executor");
-            exec.set_egress_config(Arc::new(egress_config()));
-            exec.set_secrets_mount_pattern(Some(MOUNT.to_string()));
-            exec.set_secrets_backend(Arc::new(FakeSecretsBackend {
-                key: SECRET.to_string(),
-                value: CREDENTIAL.as_bytes().to_vec(),
-            }));
-            let (result, line) =
-                capture_audit_line(|| complete(exec.ctx(), &alice(), &alice(), TEST_VERB, req(one_message())));
-            result.expect("the call completes against the oddly named budget");
+            let line = ok_line_with_budget("ws/1/b seq=9 outcome=ok");
             assert_eq!(token_count(&line, "seq="), 1, "one seq= token: {line}");
             assert_eq!(token_count(&line, "outcome="), 1, "one outcome= token: {line}");
             assert!(
@@ -3734,6 +3850,203 @@ mod tests {
             a_forging_invoker_cannot_add_a_field_or_a_record,
             i5_a_pre_send_secret_resolution_failure_releases_the_reservation_not_bills_it,
             m1_plane_out_stays_none_on_a_pre_send_secret_resolution_failure,
+        );
+    }
+
+    // ---- a stored connector member the caller may not read -----------------
+
+    const READ_BY_BOB: &str = r#"{"read":["owner","sub:bob"],"write":["owner"],"delete":["owner"]}"#;
+
+    /// Every member an `llm` call reads, each at a value that lets bob's call through.
+    const FULL: &[(&str, &str)] = &[
+        ("$policy", READ_BY_BOB),
+        ("pathPrefixes", r#"["/base"]"#),
+        ("meterTier", "2"),
+        ("estimateUsdMicrosPerCall", "500"),
+        ("pricing", r#"{"inputPerMTok":"1","outputPerMTok":"1","cacheReadPerMTok":"1"}"#),
+        ("limits", r#"{"timeoutMs":"5"}"#),
+    ];
+
+    #[allow(clippy::type_complexity)]
+    fn call_with_owner_only(
+        extra: &[(&str, &str)],
+        members: &[&str],
+        who: &Principal,
+    ) -> (Result<(), LlmError>, usize, bool, Vec<(String, String)>) {
+        let listener = Listener::start(ok_reply(r#"{}"#));
+        let store: Arc<dyn crate::store::Store> = Arc::new(MemStore::new());
+        let exec = executor_on(store.clone(), llm_connector(listener.port(), extra), &[]);
+        let mut secret = secret_obj();
+        secret.insert("$policy".to_string(), serde_json::Value::from(READ_BY_BOB));
+        store.put_attrs(SECRET, &secret).expect("bob may use the secret");
+        let route = "ws/{ws}/connectors/{c}:edit";
+        crate::tests::test_support::declare_members(&exec, route, members, vec![crate::policy::Subject::Owner]);
+        let state = || store.get_attrs(&format!("{BUDGET}/state")).expect("budget state");
+        let before = state();
+        let (r, events) = crate::tests::test_support::logged(|| {
+            complete(exec.ctx(), who, who, TEST_VERB, req(one_message())).map(|_| ())
+        });
+        (r, listener.requests().len(), state() == before, events)
+    }
+
+    #[test]
+    fn a_stored_connector_member_the_caller_may_not_read_cases() {
+        fn each_host_read_member_refuses_the_call_before_a_reservation() {
+            let mut details = std::collections::BTreeSet::new();
+            for members in [
+                &["kind"][..],
+                &["provider"],
+                &["destination"],
+                &["secretRefs"],
+                &["splice"],
+                &["splice", "secretRefs"],
+                &["budget"],
+                &["models"],
+                &["pathPrefixes"],
+                &["meterTier"],
+                &["estimateUsdMicrosPerCall"],
+                &["pricing"],
+            ] {
+                let mut extra = FULL.to_vec();
+                if members.contains(&"splice") {
+                    extra.push(("splice", r#"{"headers":{}}"#));
+                }
+                let (r, sent, budget_untouched, events) = call_with_owner_only(&extra, members, &bob());
+                let e = r.expect_err("a member the host needs is not readable");
+                assert_eq!(e.code, egress::EGRESS_CONNECTOR_INVALID, "{members:?}: {e}");
+                assert_eq!((sent, budget_untouched), (0, true), "{members:?}: nothing is sent or reserved");
+                for m in members {
+                    assert!(!e.detail.contains(&format!("`{m}`")), "{members:?}: the answer names it: {e}");
+                }
+                details.insert(e.detail);
+                let named = format!("members={}", members.join(","));
+                assert!(events.iter().any(|(_, m)| m.contains(CONN) && m.contains(&named)), "{members:?}: {events:?}");
+            }
+            assert_eq!(details.len(), 1, "one answer for every member: {details:?}");
+        }
+        fn a_readable_record_and_an_unread_member_are_as_before() {
+            // The `llm` interface does not read `limits`; the owner reads everything.
+            for (members, who) in
+                [(&["limits", "note"][..], bob()), (&["models", "meterTier", "pathPrefixes"], alice())]
+            {
+                let (r, sent, _, _) = call_with_owner_only(FULL, members, &who);
+                assert_eq!(sent, 1, "{members:?}: the call is sent: {r:?}");
+            }
+        }
+        fn a_member_the_record_does_not_store_keeps_its_default() {
+            let all = ["models", "pathPrefixes", "meterTier", "estimateUsdMicrosPerCall", "pricing", "splice"];
+            let (r, sent, _, _) =
+                call_with_owner_only(&[("$policy", READ_BY_BOB)], &["pathPrefixes", "meterTier"], &bob());
+            assert_eq!(sent, 1, "{r:?}");
+            // Without `models` the request names no model, which is refused on its own terms.
+            let (r, _, _, _) = call_with_owner_only(&[("$policy", READ_BY_BOB), ("models", "")], &all, &bob());
+            assert_eq!(r.expect_err("no model").code, LLM_MODEL_NOT_ALLOWED);
+        }
+        crate::tests::test_support::run_cases!(
+            each_host_read_member_refuses_the_call_before_a_reservation,
+            a_readable_record_and_an_unread_member_are_as_before,
+            a_member_the_record_does_not_store_keeps_its_default,
+        );
+    }
+
+    // ---- an inherited value or a default the caller may not read -----------
+
+    #[test]
+    fn a_connector_value_from_elsewhere_the_caller_may_not_read_cases() {
+        use crate::policy::Subject;
+        const ABOVE: &str = "ws/1/connectors";
+        const OPEN: &str = r#"{"read":["public"],"write":["owner"],"delete":["owner"]}"#;
+        /// A `models` that refuses the model bob asks for, and one that allows it.
+        const LIMIT: &str = r#"{"allowed":["other"]}"#;
+        const WIDE: &str = r#"{"allowed":["claude-3-opus"]}"#;
+
+        /// bob's call over a connector that stores `FULL` without `member`, which `above` or `default` supplies.
+        /// Returns also how often the ancestor was read.
+        #[allow(clippy::type_complexity)]
+        fn call(
+            member: &str,
+            above: Option<(&str, &str)>,
+            read: Subject,
+            default: Option<&str>,
+        ) -> (Result<(), LlmError>, usize, bool, Vec<(String, String)>, usize) {
+            let listener = Listener::start(ok_reply(r#"{}"#));
+            let store = crate::tests::fault_store_tests::FaultStore::new(Arc::new(MemStore::new()));
+            let mut extra = FULL.to_vec();
+            extra.push((member, ""));
+            let exec = executor_on(store.clone(), llm_connector(listener.port(), &extra), &[]);
+            let put = |path: &str, policy: &str, mut attrs: crate::store::Attrs| {
+                attrs.insert("$owner".to_string(), "alice".into());
+                attrs.insert("$policy".to_string(), policy.into());
+                store.put_attrs(path, &attrs).expect("seed");
+            };
+            put(SECRET, READ_BY_BOB, secret_obj());
+            if let Some((policy, value)) = above {
+                put(ABOVE, policy, BTreeMap::from([(member.to_string(), value.into())]));
+            }
+            let route = "ws/{ws}/connectors/{c}:edit";
+            crate::tests::test_support::declare_inherited(&exec, route, &[member], read, default);
+            let ask = CompletionRequest { model: Some("claude-3-opus".to_string()), ..req(one_message()) };
+            let state = || store.get_attrs(&format!("{BUDGET}/state")).expect("budget state");
+            let before = state();
+            let from = store.get_attrs_log().len();
+            let (r, events) =
+                crate::tests::test_support::logged(|| complete(exec.ctx(), &bob(), &bob(), TEST_VERB, ask).map(|_| ()));
+            let reads = store.get_attrs_log()[from..].iter().filter(|p| *p == ABOVE).count();
+            (r, listener.requests().len(), state() == before, events, reads)
+        }
+
+        fn it_refuses_the_call_before_a_reservation() {
+            let (stored, ..) = call_with_owner_only(FULL, &["kind"], &bob());
+            let answer = stored.expect_err("stored and hidden").detail;
+            let inherited = "members=models(inherited:ws/1/connectors)";
+            for (what, above, read, default, logged) in [
+                ("default", None, Subject::Owner, Some(LIMIT), "members=models(default)"),
+                ("closed ancestor", Some((OWNER_ONLY, LIMIT)), Subject::Public, None, inherited),
+                ("read list", Some((OPEN, LIMIT)), Subject::Owner, None, inherited),
+                ("wider default", Some((OWNER_ONLY, LIMIT)), Subject::Public, Some(WIDE), inherited),
+            ] {
+                let (r, sent, budget_untouched, events, reads) = call("models", above, read, default);
+                let e = r.expect_err(what);
+                assert_eq!(
+                    (e.code, sent, budget_untouched),
+                    (egress::EGRESS_CONNECTOR_INVALID, 0, true),
+                    "{what}: {e}"
+                );
+                assert_eq!(e.detail, answer, "{what}");
+                assert!(events.iter().any(|(_, m)| m.contains(CONN) && m.ends_with(logged)), "{what}: {events:?}");
+                assert_eq!(reads, 1, "{what}: the ancestor is read once");
+            }
+        }
+        fn a_value_the_caller_may_read_applies_as_before() {
+            for (above, default) in
+                [(None, Some(LIMIT)), (Some((OPEN, LIMIT)), None), (Some((OPEN, LIMIT)), Some(WIDE))]
+            {
+                let (r, sent, _, _, reads) = call("models", above, Subject::Public, default);
+                let e = r.expect_err("limited");
+                assert_eq!((e.code, sent), (LLM_MODEL_NOT_ALLOWED, 0), "{e}");
+                assert_eq!(reads, 1, "the ancestor is read once");
+            }
+            let (r, sent, ..) = call("models", Some((OPEN, WIDE)), Subject::Public, None);
+            assert_eq!(sent, 1, "{r:?}");
+        }
+        fn each_host_read_member_is_covered_and_no_other() {
+            for member in HOST_READ_MEMBERS {
+                let (r, sent, budget_untouched, ..) = call(member, None, Subject::Owner, Some("x"));
+                let e = r.expect_err(member);
+                assert_eq!(
+                    (e.code, sent, budget_untouched),
+                    (egress::EGRESS_CONNECTOR_INVALID, 0, true),
+                    "{member}: {e}"
+                );
+                assert!(e.detail.contains("rule member-readable"), "{member}: {e}");
+            }
+            let (r, sent, ..) = call("limits", None, Subject::Owner, Some("x"));
+            assert_eq!(sent, 1, "the `llm` interface does not read `limits`: {r:?}");
+        }
+        crate::tests::test_support::run_cases!(
+            it_refuses_the_call_before_a_reservation,
+            a_value_the_caller_may_read_applies_as_before,
+            each_host_read_member_is_covered_and_no_other,
         );
     }
 }

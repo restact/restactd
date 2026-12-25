@@ -80,12 +80,33 @@ poll_file_has() {
     sleep 0.2
   done
 }
-code_of() { curl -s -m 10 -o /dev/null -w '%{http_code}' "$@"; }
+# The bound of one request. The host lets one store call wait RESTACT_PG_OP_TIMEOUT_MS (35 s by default), on a
+# stalled disk or a lock, so a shorter bound reports one slow commit as no answer (restactd#1639).
+REQ_MAX=45
+STREAM_MAX=120   # an SSE stream outlives the requests made while it is open; each is killed when its checks end
+# req_note RC SECONDS CODE: on stderr, why a request got no status (curl exit 28 = timeout, 7 = refused, 56 = reset) and,
+# after a timeout, what the database's busy sessions wait on; or that an answered one was slow, which no check fails on.
+req_note() {
+  local took="${2%%[.,]*}"
+  if [ "$1" != 0 ]; then
+    echo "  curl exit $1 after ${took}s at $(date -u +%H:%M:%S)Z (HTTP $3)" >&2
+  elif [ "${took:-0}" -ge 10 ]; then
+    echo "  slow answer: ${took}s at $(date -u +%H:%M:%S)Z (HTTP $3)" >&2
+  fi
+  [ "$1" != 28 ] || PG_SQL_LIMIT=5 pg_sql "SELECT '  busy: ' || concat_ws(' ', state, wait_event_type, wait_event, now() - query_start, left(query, 80)) FROM pg_stat_activity WHERE datname = current_database() AND state <> 'idle' AND pid <> pg_backend_pid()" >&2
+}
+code_of() { # CURL_ARGS... -> the status
+  local c rc
+  c=$(curl -s -m $REQ_MAX -o /dev/null -w '%{http_code} %{time_total}' "$@"); rc=$?
+  req_note "$rc" "${c#* }" "${c% *}"
+  printf '%s' "${c% *}"
+}
 # hreq CURL_ARGS...: run curl keeping the status (HCODE), the body (HBODY) and curl's own exit code
 # (HRC: 28 = timeout, 7 = refused) so a setup step that fails says why instead of being discarded (restact#398).
 hreq() {
-  local out; out=$(curl -s -m 10 -w '\n%{http_code}' "$@"); HRC=$?
-  HCODE=${out##*$'\n'}; HBODY=${out%$'\n'*}
+  local out took; out=$(curl -s -m $REQ_MAX -w '\n%{http_code} %{time_total}' "$@"); HRC=$?
+  HCODE=${out##*$'\n'}; HBODY=${out%$'\n'*}; took=${HCODE#* }; HCODE=${HCODE% *}
+  req_note "$HRC" "$took" "$HCODE"
 }
 # setup_ok LABEL: after hreq, FAIL (curl exit, code, one-line body) unless curl succeeded AND the status was 2xx.
 setup_ok() {
@@ -152,7 +173,7 @@ if [ -z "${RESTACT_DATABASE_URL:-}" ]; then
   PG_CONTAINER="restact-pg-test-$$"
   say "Starting throwaway postgres:16 ($PG_CONTAINER)"
   docker run -d --name "$PG_CONTAINER" -e POSTGRES_PASSWORD=restact -e POSTGRES_DB=restact \
-    -p "127.0.0.1:${RESTACT_PG_TEST_PORT:-5433}:5432" postgres:16@sha256:1beaa3084eee2676f20a9cd9928f0bf2c5bf674f8e49f81017912183d377c61c >/dev/null || { echo "failed to start postgres"; exit 2; }
+    -p "127.0.0.1:${RESTACT_PG_TEST_PORT:-5433}:5432" postgres:16@sha256:8c56a5f8982cf54400049fdfa1887ac6c3894f9a3c2e1c96646a69a7b9751084 >/dev/null || { echo "failed to start postgres"; exit 2; }
   for _ in $(seq 1 60); do docker exec "$PG_CONTAINER" pg_isready -h 127.0.0.1 -U postgres >/dev/null 2>&1 && break; sleep 1; done
   export RESTACT_DATABASE_URL="postgres://postgres:restact@127.0.0.1:${RESTACT_PG_TEST_PORT:-5433}/restact"
 fi
@@ -180,13 +201,14 @@ truncate_all() {
 
 # Without a container of our own (CI's service container), a psql on PATH or, failing that, the
 # postgres:16 image's psql on the host network reaches the same RESTACT_DATABASE_URL.
-pg_sql() { # one SQL statement -> stdout, unaligned
+pg_sql() { # one SQL statement -> stdout, unaligned; PG_SQL_LIMIT=<seconds> bounds the call
+  local lim=(); [ -z "${PG_SQL_LIMIT:-}" ] || lim=(timeout -k 2 "$PG_SQL_LIMIT")
   if [ -n "$PG_CONTAINER" ]; then
-    docker exec "$PG_CONTAINER" psql -U postgres -d restact -tAc "$1" 2>&1
+    ${lim[@]+"${lim[@]}"} docker exec "$PG_CONTAINER" psql -U postgres -d restact -tAc "$1" 2>&1
   elif command -v psql >/dev/null 2>&1; then
-    psql "$RESTACT_DATABASE_URL" -tAc "$1" 2>&1
+    ${lim[@]+"${lim[@]}"} psql "$RESTACT_DATABASE_URL" -tAc "$1" 2>&1
   else
-    docker run --rm --network host postgres:16@sha256:1beaa3084eee2676f20a9cd9928f0bf2c5bf674f8e49f81017912183d377c61c psql "$RESTACT_DATABASE_URL" -tAc "$1" 2>&1
+    ${lim[@]+"${lim[@]}"} docker run --rm --network host postgres:16@sha256:8c56a5f8982cf54400049fdfa1887ac6c3894f9a3c2e1c96646a69a7b9751084 psql "$RESTACT_DATABASE_URL" -tAc "$1" 2>&1
   fi
 }
 mint() { # $1 = subject -> HS256 JWT signed with $SECRET
@@ -251,9 +273,9 @@ truncate_all
 start_two || exit 2
 
 # 1. Shared state: write on A, read on B.
-curl -sf -m 10 -X PUT -H "Authorization: Bearer $ALICE" -H 'content-type: application/json' \
+curl -sf -m $REQ_MAX -X PUT -H "Authorization: Bearer $ALICE" -H 'content-type: application/json' \
   -d '{"hello":"world"}' "$A/act/shared/obj" >/dev/null
-got=$(curl -sf -m 10 -H "Authorization: Bearer $ALICE" "$B/act/shared/obj")
+got=$(curl -sf -m $REQ_MAX -H "Authorization: Bearer $ALICE" "$B/act/shared/obj")
 case "$got" in *'"hello":"world"'*) ok "object written on A is readable on B ($got)";; *) bad "shared state: B got '$got'";; esac
 
 # 2. No lost update: 20 concurrent distinct-field PUTs split A/B to ONE object.
@@ -264,14 +286,14 @@ case "$got" in *'"hello":"world"'*) ok "object written on A is readable on B ($g
 # on the two never-exiting host background jobs and block forever.
 burst_pids=""
 for i in $(seq 1 10); do
-  curl -sf -m 15 -X PUT -H "Authorization: Bearer $ALICE" -H 'content-type: application/json' -d "{\"a$i\":\"$i\"}" "$A/act/race/1" -o /dev/null &
+  curl -sf -m $REQ_MAX -X PUT -H "Authorization: Bearer $ALICE" -H 'content-type: application/json' -d "{\"a$i\":\"$i\"}" "$A/act/race/1" -o /dev/null &
   burst_pids="$burst_pids $!"
-  curl -sf -m 15 -X PUT -H "Authorization: Bearer $ALICE" -H 'content-type: application/json' -d "{\"b$i\":\"$i\"}" "$B/act/race/1" -o /dev/null &
+  curl -sf -m $REQ_MAX -X PUT -H "Authorization: Bearer $ALICE" -H 'content-type: application/json' -d "{\"b$i\":\"$i\"}" "$B/act/race/1" -o /dev/null &
   burst_pids="$burst_pids $!"
 done
 # shellcheck disable=SC2086
 wait $burst_pids
-n=$(curl -sf -m 10 -H "Authorization: Bearer $ALICE" "$A/act/race/1" | python3 -c "import sys,json;print(len(json.load(sys.stdin)))" 2>/dev/null)
+n=$(curl -sf -m $REQ_MAX -H "Authorization: Bearer $ALICE" "$A/act/race/1" | python3 -c "import sys,json;print(len(json.load(sys.stdin)))" 2>/dev/null)
 [ "$n" = "20" ] && ok "20 concurrent cross-node writes: all 20 fields present (no lost update)" || bad "lost update: $n/20 fields survived"
 
 # 2b. Create-only PUT cross-node (restact#182): 8 racing `If-None-Match: *` first-creates on
@@ -281,7 +303,7 @@ codir=$(mktemp -d "${TMPDIR:-/tmp}/restact-pg-co.XXXXXX")
 co_pids=""
 for i in $(seq 1 8); do
   if [ $((i % 2)) -eq 0 ]; then conode="$A"; else conode="$B"; fi
-  curl -s -m 15 -o /dev/null -w "%{http_code}" -X PUT -H "Authorization: Bearer $ALICE" \
+  curl -s -m $REQ_MAX -o /dev/null -w "%{http_code}" -X PUT -H "Authorization: Bearer $ALICE" \
     -H 'content-type: application/json' -H 'If-None-Match: *' -d "{\"writer\":\"w$i\"}" \
     "$conode/act/co182/race" >"$codir/$i" &
   co_pids="$co_pids $!"
@@ -299,9 +321,9 @@ rm -rf "$codir"
   || bad "cross-node create-only race: got ${cwin}x201, ${cref}x412 (want 1x201 + 7x412)"
 
 # 3. Idempotency replay cross-node: key on A, repeat on B -> replay (side effect once).
-r1=$(curl -sf -m 10 -X POST -H "Authorization: Bearer $ALICE" -H "Idempotency-Key: ik1" "$A/act/counters/idem:increment")
-r2=$(curl -sf -m 10 -X POST -H "Authorization: Bearer $ALICE" -H "Idempotency-Key: ik1" "$B/act/counters/idem:increment")
-c=$(curl -sf -m 10 -H "Authorization: Bearer $ALICE" "$B/act/counters/idem")
+r1=$(curl -sf -m $REQ_MAX -X POST -H "Authorization: Bearer $ALICE" -H "Idempotency-Key: ik1" "$A/act/counters/idem:increment")
+r2=$(curl -sf -m $REQ_MAX -X POST -H "Authorization: Bearer $ALICE" -H "Idempotency-Key: ik1" "$B/act/counters/idem:increment")
+c=$(curl -sf -m $REQ_MAX -H "Authorization: Bearer $ALICE" "$B/act/counters/idem")
 if [ "$r1" = "$r2" ] && printf '%s' "$c" | grep -q '"1"'; then
   ok "Idempotency-Key claimed on A replays on B; side effect ran once ($r1 == $r2, count=$c)"
 else bad "idempotency: A=$r1 B=$r2 count=$c (expected equal + count 1)"; fi
@@ -315,7 +337,7 @@ irdir="$RUN_DIR/idemrace"; mkdir -p "$irdir"
 idemrace_send() { # <out file> <url> <key>
   local out="$1" url="$2" key="$3"
   for _ in 1 2; do
-    curl -s -m 20 -X POST -H "Authorization: Bearer $ALICE" -H "Idempotency-Key: $key" \
+    curl -s -m $REQ_MAX -X POST -H "Authorization: Bearer $ALICE" -H "Idempotency-Key: $key" \
       -w '\n%{http_code}' "$url" >"$out" 2>/dev/null
     [ "$(tail -n1 "$out")" = 429 ] || break
     sleep 1
@@ -335,14 +357,15 @@ done
 wait $ir_pids
 ir_bad=""
 for k in $(seq 1 12); do
-  c=$(curl -s -m 10 -H "Authorization: Bearer $ALICE" "$B/act/counters/idemrace-$k")
+  c=$(curl -s -m $REQ_MAX -H "Authorization: Bearer $ALICE" "$B/act/counters/idemrace-$k")
   ok200=0; other=0; bodies=""
   for f in "$irdir/$k."*; do
     code=$(tail -n1 "$f"); body=$(sed '$d' "$f")
     case "$code" in
       200) ok200=$((ok200+1)); bodies="$bodies
 $body";;
-      409) ;;
+      409) case "$body" in *'"restact_code":"request-in-flight"'*) ;; *) other=$((other+1)); bodies="$bodies
+$body";; esac ;;
       *) other=$((other+1));;
     esac
   done
@@ -358,57 +381,66 @@ done
 # table is touched, on either node; the 255-byte key is the positive control.
 ik255=$(printf 'k%.0s' $(seq 1 255)); ik256="${ik255}k"
 for n in "$A" "$B"; do
-  ic=$(curl -s -m 10 -o /dev/null -w '%{http_code}' -X POST -H "Authorization: Bearer $ALICE" -H "Idempotency-Key: $ik256" "$n/act/counters/idem:increment")
+  ic=$(curl -s -m $REQ_MAX -o /dev/null -w '%{http_code}' -X POST -H "Authorization: Bearer $ALICE" -H "Idempotency-Key: $ik256" "$n/act/counters/idem:increment")
   [ "$ic" = "400" ] && ok "256-byte Idempotency-Key refused 400 on $n" || bad "256-byte Idempotency-Key on $n: HTTP $ic (want 400)"
 done
-c=$(curl -sf -m 10 -H "Authorization: Bearer $ALICE" "$B/act/counters/idem")
+c=$(curl -sf -m $REQ_MAX -H "Authorization: Bearer $ALICE" "$B/act/counters/idem")
 printf '%s' "$c" | grep -q '"1"' && ok "the refused keys ran no verb (count still 1)" || bad "refused keys changed the counter: $c"
-ic=$(curl -s -m 10 -o /dev/null -w '%{http_code}' -X POST -H "Authorization: Bearer $ALICE" -H "Idempotency-Key: $ik255" "$A/act/counters/idem:increment")
+ic=$(curl -s -m $REQ_MAX -o /dev/null -w '%{http_code}' -X POST -H "Authorization: Bearer $ALICE" -H "Idempotency-Key: $ik255" "$A/act/counters/idem:increment")
 [ "$ic" = "200" ] && ok "255-byte Idempotency-Key accepted" || bad "255-byte Idempotency-Key: HTTP $ic (want 200)"
 
+# 3c. A claim the database cannot take runs nothing and is 503 unavailable + Retry-After, not an in-flight answer.
+pg_sql "ALTER TABLE idempotency RENAME TO idempotency_away" >/dev/null
+dbe=$(curl -si -m $REQ_MAX -X POST -H "Authorization: Bearer $ALICE" -H "Idempotency-Key: ik-dberr" "$A/act/counters/idem:increment" | tr -d '\r')
+pg_sql "ALTER TABLE idempotency_away RENAME TO idempotency" >/dev/null
+case "$dbe" in "HTTP/1.1 503"*'"restact_code":"unavailable"'*) ok "a claim on a failing database is 503 unavailable";; *) bad "claim on a failing database: $(printf '%s' "$dbe" | head -c 500) (want 503 unavailable)";; esac
+printf '%s\n' "$dbe" | grep -qix 'retry-after: 1' && ok "... with Retry-After: 1" || bad "claim on a failing database: no Retry-After: 1"
+c=$(curl -sf -m $REQ_MAX -H "Authorization: Bearer $ALICE" "$B/act/counters/idem")
+printf '%s' "$c" | grep -q '"2"' && ok "... and ran nothing" || bad "claim on a failing database changed the counter: $c (want 2)"
+
 # 4. Async op cross-node: start on A, poll on B (owner-scoped).
-acc=$(curl -sf -m 10 -X POST -H "Authorization: Bearer $ALICE" -H "Prefer: respond-async" "$A/act/counters/async:increment")
+acc=$(curl -sf -m $REQ_MAX -X POST -H "Authorization: Bearer $ALICE" -H "Prefer: respond-async" "$A/act/counters/async:increment")
 opid=$(printf '%s' "$acc" | python3 -c "import sys,json;print(json.load(sys.stdin).get('name','').rpartition('/')[2])" 2>/dev/null)
 poll_eq 200 code_of -H "Authorization: Bearer $ALICE" "$B/operations/$opid"; pa=$POLL_GOT
-pb=$(curl -s -m 10 -o /dev/null -w "%{http_code}" -H "Authorization: Bearer $BOB" "$B/operations/$opid")
+pb=$(curl -s -m $REQ_MAX -o /dev/null -w "%{http_code}" -H "Authorization: Bearer $BOB" "$B/operations/$opid")
 { [ "$pa" = "200" ] && [ "$pb" = "404" ]; } && ok "async op started on A: alice polls on B (200), bob denied (404)" || bad "async cross-node: alice=$pa bob=$pb (want 200/404)"
 
 # 4b. Idempotency-Key on the async path, cross-node: the repeat on B replays A's 202 (same Location and
 # body) and the verb ran once.
-ar1=$(curl -si -m 10 -X POST -H "Authorization: Bearer $ALICE" -H 'Prefer: respond-async' -H 'Idempotency-Key: ak-pg' "$A/act/counters/aidem:increment" | tr -d '\r')
-ar2=$(curl -si -m 10 -X POST -H "Authorization: Bearer $ALICE" -H 'Prefer: respond-async' -H 'Idempotency-Key: ak-pg' "$B/act/counters/aidem:increment" | tr -d '\r')
+ar1=$(curl -si -m $REQ_MAX -X POST -H "Authorization: Bearer $ALICE" -H 'Prefer: respond-async' -H 'Idempotency-Key: ak-pg' "$A/act/counters/aidem:increment" | tr -d '\r')
+ar2=$(curl -si -m $REQ_MAX -X POST -H "Authorization: Bearer $ALICE" -H 'Prefer: respond-async' -H 'Idempotency-Key: ak-pg' "$B/act/counters/aidem:increment" | tr -d '\r')
 al1=$(printf '%s' "$ar1" | sed -n 's/^[Ll]ocation: *//p'); al2=$(printf '%s' "$ar2" | sed -n 's/^[Ll]ocation: *//p')
 case "$ar1" in HTTP/*" 202"*) ok "keyed async POST on A -> 202" ;; *) bad "keyed async POST on A: $(printf '%s' "$ar1" | head -1)" ;; esac
 case "$ar2" in HTTP/*" 202"*) ok "keyed async repeat on B -> 202" ;; *) bad "keyed async repeat on B: $(printf '%s' "$ar2" | head -1)" ;; esac
 { [ -n "$al1" ] && [ "$al1" = "$al2" ]; } && ok "the repeat on B names A's operation ($al1)" || bad "async replay across nodes: A=$al1 B=$al2"
 [ "$(printf '%s' "$ar1" | tail -1)" = "$(printf '%s' "$ar2" | tail -1)" ] && ok "the replayed 202 body equals the original" || bad "async replay body differs"
 # Wait for the operation to settle (then any second run would have landed) before reading the counter.
-poll_eq 1 sh -c "curl -s -m 10 -H 'Authorization: Bearer $ALICE' '$B$al1' | grep -cE '\"done\": ?true'" && ok "the keyed async operation settled" || bad "the keyed async operation never settled"
-c=$(curl -sf -m 10 -H "Authorization: Bearer $ALICE" "$B/act/counters/aidem")
+poll_eq 1 sh -c "curl -s -m $REQ_MAX -H 'Authorization: Bearer $ALICE' '$B$al1' | grep -cE '\"done\": ?true'" && ok "the keyed async operation settled" || bad "the keyed async operation never settled"
+c=$(curl -sf -m $REQ_MAX -H "Authorization: Bearer $ALICE" "$B/act/counters/aidem")
 printf '%s' "$c" | grep -q '"1"' && ok "the async side effect ran once across the repeat (count=$c)" || bad "async keyed repeat ran the verb again: count=$c (want 1)"
 # A non-ASCII key is refused on either node before the shared claim table is touched.
 for n in "$A" "$B"; do
-  ic=$(curl -s -m 10 -o /dev/null -w '%{http_code}' -X POST -H "Authorization: Bearer $ALICE" -H $'Idempotency-Key: caf\303\251-1' "$n/act/counters/idem:increment")
+  ic=$(curl -s -m $REQ_MAX -o /dev/null -w '%{http_code}' -X POST -H "Authorization: Bearer $ALICE" -H $'Idempotency-Key: caf\303\251-1' "$n/act/counters/idem:increment")
   [ "$ic" = "400" ] && ok "non-ASCII Idempotency-Key refused 400 on $n" || bad "non-ASCII Idempotency-Key on $n: HTTP $ic (want 400)"
 done
-c=$(curl -sf -m 10 -H "Authorization: Bearer $ALICE" "$B/act/counters/idem")
+c=$(curl -sf -m $REQ_MAX -H "Authorization: Bearer $ALICE" "$B/act/counters/idem")
 # The accepted 255-byte key above ran once, so the counter stands at 2; the refusals add nothing.
 printf '%s' "$c" | grep -q '"2"' && ok "the non-ASCII keys ran no verb (count still 2)" || bad "non-ASCII keys changed the counter: $c"
 
 # 5. Cross-node SSE: create the topic on A (so the bare-object SSE GET streams), then
 # subscribe on B and publish again on A — B sees the onCreate via shared-event_log
 # replay AND the live onChange via NOTIFY/LISTEN.
-curl -sf -m 10 -X PUT -H "Authorization: Bearer $ALICE" -H 'content-type: application/json' -d '{"k":"v"}' "$A/act/room/9" -o /dev/null
+curl -sf -m $REQ_MAX -X PUT -H "Authorization: Bearer $ALICE" -H 'content-type: application/json' -d '{"k":"v"}' "$A/act/room/9" -o /dev/null
 # The topic is visible on B (the bare-object SSE GET streams only an existing object).
 poll_eq 200 code_of -H "Authorization: Bearer $ALICE" "$B/act/room/9" \
   || bad "cross-node SSE setup: room/9 not visible on B (last HTTP '$POLL_GOT')"
 SSEF="$RUN_DIR/sse.txt"; : > "$SSEF"
-( curl -N -s -m 30 -H "Authorization: Bearer $ALICE" -H "Accept: text/event-stream" "$B/act/room/9" > "$SSEF" ) &
+( curl -N -s -m $STREAM_MAX -H "Authorization: Bearer $ALICE" -H "Accept: text/event-stream" "$B/act/room/9" > "$SSEF" ) &
 sse=$!
 # B's stream is established once the shared-log REPLAY (onCreate) arrives; only then publish, so
 # the second write is the LIVE event. Then wait for that onChange instead of a fixed window.
 poll_file_has "$SSEF" "^event: onCreate"
-curl -sf -m 10 -X PUT -H "Authorization: Bearer $ALICE" -H 'content-type: application/json' -d '{"k":"v2"}' "$A/act/room/9" -o /dev/null
+curl -sf -m $REQ_MAX -X PUT -H "Authorization: Bearer $ALICE" -H 'content-type: application/json' -d '{"k":"v2"}' "$A/act/room/9" -o /dev/null
 poll_file_has "$SSEF" "^event: onChange"
 kill "$sse" 2>/dev/null; wait "$sse" 2>/dev/null
 nev=$(grep -ac '^event:' "$SSEF")
@@ -425,8 +457,8 @@ else bad "cross-node SSE: want both onCreate (replay) + onChange (live); got $ne
 # object is written and deleted via A; mallory re-creates the path via B and subscribes on B (no cursor).
 MALLORY=$(mint mallory)
 PGPOL='{"read":["owner"],"write":["owner"],"delete":["owner"]}'
-curl -sf -m 10 -X PUT -H "Authorization: Bearer $ALICE" -H 'content-type: application/json' -d "{\"k\":\"v\",\"\$policy\":$PGPOL}" "$A/act/rooms983/r1" -o /dev/null
-curl -sf -m 10 -X PUT -H "Authorization: Bearer $ALICE" -H 'content-type: application/json' -d "{\"k\":\"v2\",\"\$policy\":$PGPOL}" "$A/act/rooms983/r1" -o /dev/null
+curl -sf -m $REQ_MAX -X PUT -H "Authorization: Bearer $ALICE" -H 'content-type: application/json' -d "{\"k\":\"v\",\"\$policy\":$PGPOL}" "$A/act/rooms983/r1" -o /dev/null
+curl -sf -m $REQ_MAX -X PUT -H "Authorization: Bearer $ALICE" -H 'content-type: application/json' -d "{\"k\":\"v2\",\"\$policy\":$PGPOL}" "$A/act/rooms983/r1" -o /dev/null
 c=$(code_of -X DELETE -H "Authorization: Bearer $ALICE" "$A/act/rooms983/r1"); [ "$c" = 204 ] || bad "983: alice's delete returned HTTP $c"
 poll_eq 404 code_of -H "Authorization: Bearer $ALICE" "$B/act/rooms983/r1" || bad "983: the delete is not visible on B (last HTTP '$POLL_GOT')"
 c=$(code_of -X PUT -H "Authorization: Bearer $MALLORY" -H 'content-type: application/json' -d '{"k":"mine"}' "$B/act/rooms983/r1"); [ "$c" = 201 ] || bad "983: mallory's re-create returned HTTP $c"
@@ -448,7 +480,7 @@ if [ -n "$opid" ]; then
   pg_sql "INSERT INTO operations (id, owner, done, result, created_at) VALUES ('$anon_seed','anonymous',true,'leak'::bytea,extract(epoch from now())::bigint)" >/dev/null
   seeded=$(pg_sql "SELECT count(*) FROM operations WHERE owner='anonymous'")
   [ "$seeded" = "1" ] && ok "seeded one anonymous-owned operation row" || bad "seeding the anonymous operation row: count=$seeded (want 1)"
-  anon_l=$(curl -s -m 10 "$B/operations" | tr -d ' \n')
+  anon_l=$(curl -s -m $REQ_MAX "$B/operations" | tr -d ' \n')
   [ "$anon_l" = '{"operations":[]}' ] && ok "anonymous op_list on B is empty (alice's op and the anonymous-owned row both withheld)" || bad "anonymous op_list on B: '$anon_l' (want {\"operations\":[]})"
   ag=$(code_of "$B/operations/$opid")
   [ "$ag" = "404" ] && ok "anonymous op_get on B of alice's op -> 404" || bad "anonymous op_get on B: $ag (want 404)"
@@ -460,13 +492,13 @@ if [ -n "$opid" ]; then
   c=$(code_of -X POST -H "Authorization: Bearer $ALICE" -H 'Content-Type: text/javascript' --data-binary 'function invoke(i){ return "ok"; }' \
     "$A/act/modules?verb=anonops:run&kind=action&lang=text/javascript&exec=public&$WALL")
   [ "$c" = 201 ] && ok "deploy anonops:run on A ($c)" || bad "deploy anonops:run: HTTP $c (want 201)"
-  anon_h=$(curl -gs -m 10 -D - -o /dev/null -X POST -H "Prefer: respond-async" --data-binary x "$A/act/anonops:run" | tr -d '\r')
+  anon_h=$(curl -gs -m $REQ_MAX -D - -o /dev/null -X POST -H "Prefer: respond-async" --data-binary x "$A/act/anonops:run" | tr -d '\r')
   case "$(printf '%s' "$anon_h" | head -1)" in *" 200"*) ok "anonymous respond-async on A runs sync (200)";; *) bad "anonymous respond-async on A wanted 200, got: $(printf '%s' "$anon_h" | head -1)";; esac
   printf '%s' "$anon_h" | grep -qi '^location:' && bad "anonymous respond-async on A returned a Location" || ok "anonymous respond-async on A has no Location"
   n=$(pg_sql "SELECT count(*) FROM operations WHERE owner='anonymous'")
   [ "$n" = "1" ] && ok "the operations table holds only the seeded anonymous row (respond-async created none)" || bad "anonymous operation rows: $n (want 1, the seeded one)"
   pg_sql "DELETE FROM operations WHERE id='$anon_seed'" >/dev/null
-  anon_l=$(curl -s -m 10 "$B/operations" | tr -d ' \n')
+  anon_l=$(curl -s -m $REQ_MAX "$B/operations" | tr -d ' \n')
   [ "$anon_l" = '{"operations":[]}' ] && ok "anonymous op_list on B still empty after an anonymous respond-async" || bad "anonymous op_list after anonymous respond-async: '$anon_l'"
 fi
 
@@ -475,11 +507,11 @@ fi
 # the shared row and is owner-scoped (bob 404, alice 200) — the cross-node analogue of the
 # in-process owner-scoping unit tests, which only the integration suite can exercise.
 if [ -n "$opid" ]; then
-  la=$(curl -sf -m 10 -H "Authorization: Bearer $ALICE" "$B/operations" | python3 -c "import sys,json;print(sum(1 for o in json.load(sys.stdin).get('operations',[]) if o.get('name','').endswith('$opid')))" 2>/dev/null || echo 0)
-  lb=$(curl -sf -m 10 -H "Authorization: Bearer $BOB" "$B/operations" | python3 -c "import sys,json;print(len(json.load(sys.stdin).get('operations',[])))" 2>/dev/null || echo 0)
+  la=$(curl -sf -m $REQ_MAX -H "Authorization: Bearer $ALICE" "$B/operations" | python3 -c "import sys,json;print(sum(1 for o in json.load(sys.stdin).get('operations',[]) if o.get('name','').endswith('$opid')))" 2>/dev/null || echo 0)
+  lb=$(curl -sf -m $REQ_MAX -H "Authorization: Bearer $BOB" "$B/operations" | python3 -c "import sys,json;print(len(json.load(sys.stdin).get('operations',[])))" 2>/dev/null || echo 0)
   { [ "$la" = "1" ] && [ "$lb" = "0" ]; } && ok "op_list on B is owner-scoped (alice sees the A-started op, bob sees none)" || bad "op_list cross-node: alice=$la (want 1) bob=$lb (want 0)"
-  cb=$(curl -s -m 10 -o /dev/null -w '%{http_code}' -X DELETE -H "Authorization: Bearer $BOB" "$B/operations/$opid")
-  ca=$(curl -s -m 10 -o /dev/null -w '%{http_code}' -X DELETE -H "Authorization: Bearer $ALICE" "$B/operations/$opid")
+  cb=$(curl -s -m $REQ_MAX -o /dev/null -w '%{http_code}' -X DELETE -H "Authorization: Bearer $BOB" "$B/operations/$opid")
+  ca=$(curl -s -m $REQ_MAX -o /dev/null -w '%{http_code}' -X DELETE -H "Authorization: Bearer $ALICE" "$B/operations/$opid")
   { [ "$cb" = "404" ] && [ "$ca" = "200" ]; } && ok "op_cancel on B is owner-scoped cross-node (bob 404, alice 200)" || bad "op_cancel cross-node: bob=$cb (want 404) alice=$ca (want 200)"
   # #1025: a cancelled op's stored error is the same full problem value the in-memory backend
   # stores (problem_value(200, "cancelled", ...)). Test 4's op has long settled, and a cancel
@@ -488,9 +520,9 @@ if [ -n "$opid" ]; then
   cseed="op-0-cancelseed"
   pg_sql "DELETE FROM operations WHERE id='$cseed'" >/dev/null   # a row left by an aborted run would already be done
   pg_sql "INSERT INTO operations (id, owner, done, created_at) SELECT '$cseed', owner, false, extract(epoch from now())::bigint FROM operations WHERE id='$opid'" >/dev/null
-  cc=$(curl -s -m 10 -o /dev/null -w '%{http_code}' -X DELETE -H "Authorization: Bearer $ALICE" "$B/operations/$cseed")
+  cc=$(curl -s -m $REQ_MAX -o /dev/null -w '%{http_code}' -X DELETE -H "Authorization: Bearer $ALICE" "$B/operations/$cseed")
   [ "$cc" = "200" ] && ok "alice cancels the seeded in-flight op on B (200)" || bad "cancel of the seeded in-flight op on B: $cc (want 200)"
-  cerr=$(curl -sf -m 10 -H "Authorization: Bearer $ALICE" "$B/operations/$cseed" | python3 -c '
+  cerr=$(curl -sf -m $REQ_MAX -H "Authorization: Bearer $ALICE" "$B/operations/$cseed" | python3 -c '
 import sys, json
 e = json.load(sys.stdin).get("error") or {}
 print(",".join(sorted(e)), e.get("type"), e.get("title"), e.get("status"), e.get("detail"), e.get("restact_code"))' 2>/dev/null)
@@ -501,14 +533,44 @@ else
   bad "async op LIST/CANCEL: no op id captured in test 4"
 fi
 
+# 7. A failed operation's text (ADR-0214) is stored with the operation and tested on the node that reads it,
+# which never ran the verb. Needs the JS runner.
+if [ ! -f examples/js-runner/target/wasm32-wasip2/release/js_runner.wasm ]; then
+  if [ "${RESTACT_REQUIRE_JS:-}" = 1 ]; then bad "JS runner not built but RESTACT_REQUIRE_JS=1"
+  else echo "  (skip) JS runner not built (scripts/build-js-runner.sh)"; fi
+else
+  curl -sf -m $REQ_MAX -o /dev/null -X POST -H "Authorization: Bearer $ALICE" -H 'Content-Type: text/javascript' \
+    --data-binary 'function invoke(i){ throw new Error("pg-op-runtime-text"); }' \
+    "$A/act/modules?verb=pgfail:run&kind=action&lang=text/javascript&exec=public&wall_ms=30000" || bad "deploy pgfail:run"
+  fop=$(curl -gs -m $REQ_MAX -X POST -H "Authorization: Bearer $ALICE" -H 'Prefer: respond-async' --data-binary x "$A/act/pgfail:run" \
+    | python3 -c 'import sys,json; print(json.load(sys.stdin).get("name") or "")' 2>/dev/null)
+  fop_member() { # <node> -> the message of the operation's member, if it has one
+    curl -s -m $REQ_MAX -H "Authorization: Bearer $ALICE" "$1/$fop" \
+      | python3 -c 'import sys,json; o=json.load(sys.stdin); print("done", (o["error"].get("restact_failure") or {}).get("message") or "")' 2>/dev/null
+  }
+  for _ in $(seq 1 100); do case "$(fop_member "$A")" in done*) break ;; esac; sleep 0.1; done
+  got=$(fop_member "$B")
+  case "$got" in *pg-op-runtime-text*) ok "node B shows the owner the failed operation's text" ;; *) bad "node B: no member on the failed operation: $got" ;; esac
+  got=$(curl -s -m $REQ_MAX -H "Authorization: Bearer $ALICE" "$B/operations" | python3 -c 'import sys,json
+print(*[o["error"].get("restact_failure",{}).get("message","") for o in json.load(sys.stdin)["operations"] if o["name"]==sys.argv[1]])' "$fop" 2>/dev/null)
+  case "$got" in *pg-op-runtime-text*) ok "node B's listing carries it too" ;; *) bad "node B listing: no member: $got" ;; esac
+  n=$(pg_sql "SELECT count(*) FROM operations WHERE id='${fop#operations/}' AND failure::text LIKE '%pg-op-runtime-text%' AND error::text NOT LIKE '%pg-op-runtime-text%'")
+  [ "$n" = 1 ] && ok "the text is stored beside the problem, not in it" || bad "stored operation row: $n"
+  # Replaced on node B: node A stops describing it.
+  curl -sf -m $REQ_MAX -o /dev/null -X PUT -H "Authorization: Bearer $ALICE" -H 'Content-Type: text/javascript' \
+    --data-binary 'function invoke(i){ return 1; }' "$B/act/pgfail:run/code" || bad "replace pgfail:run on B"
+  got=$(fop_member "$A")
+  [ "$got" = "done " ] && ok "code replaced on B: node A shows no member" || bad "after replacement on B, A answered: $got"
+fi
+
 # ============================================================================
 say "Phase B: cluster-wide quota (cap=5; uses subject 'charlie')"
 truncate_all
 start_two RESTACT_QUOTA_CALLS=5 || exit 2
 okc=0; den=0
 for _ in 1 2 3 4; do
-  [ "$(curl -s -m 10 -o /dev/null -w '%{http_code}' -H "Authorization: Bearer $CHARLIE" "$A/act/whoami:me")" = "200" ] && okc=$((okc+1)) || den=$((den+1))
-  [ "$(curl -s -m 10 -o /dev/null -w '%{http_code}' -H "Authorization: Bearer $CHARLIE" "$B/act/whoami:me")" = "200" ] && okc=$((okc+1)) || den=$((den+1))
+  [ "$(curl -s -m $REQ_MAX -o /dev/null -w '%{http_code}' -H "Authorization: Bearer $CHARLIE" "$A/act/whoami:me")" = "200" ] && okc=$((okc+1)) || den=$((den+1))
+  [ "$(curl -s -m $REQ_MAX -o /dev/null -w '%{http_code}' -H "Authorization: Bearer $CHARLIE" "$B/act/whoami:me")" = "200" ] && okc=$((okc+1)) || den=$((den+1))
 done
 # Shared cap=5: ~5 succeed cluster-wide, the rest 429. Per-node would be all 8 ok.
 { [ "$okc" -le 6 ] && [ "$den" -ge 2 ]; } && ok "quota is cluster-wide: $okc ok / $den denied of 8 (per-node would be 8/0)" || bad "quota not shared: $okc ok / $den denied of 8"
@@ -519,14 +581,14 @@ say "Phase B2: windowed cluster-wide quota (cap=2, window=3s; fresh subject 'dor
 truncate_all
 DORA=$(mint dora)
 start_two RESTACT_QUOTA_CALLS=2 RESTACT_QUOTA_WINDOW_SECS=3 || exit 2
-w1=$(curl -s -m 10 -o /dev/null -w '%{http_code}' -H "Authorization: Bearer $DORA" "$A/act/whoami:me")
-w2=$(curl -s -m 10 -o /dev/null -w '%{http_code}' -H "Authorization: Bearer $DORA" "$A/act/whoami:me")
-w3=$(curl -s -m 10 -o /dev/null -w '%{http_code}' -H "Authorization: Bearer $DORA" "$B/act/whoami:me")
+w1=$(curl -s -m $REQ_MAX -o /dev/null -w '%{http_code}' -H "Authorization: Bearer $DORA" "$A/act/whoami:me")
+w2=$(curl -s -m $REQ_MAX -o /dev/null -w '%{http_code}' -H "Authorization: Bearer $DORA" "$A/act/whoami:me")
+w3=$(curl -s -m $REQ_MAX -o /dev/null -w '%{http_code}' -H "Authorization: Bearer $DORA" "$B/act/whoami:me")
 { [ "$w1" = "200" ] && [ "$w2" = "200" ] && [ "$w3" = "429" ]; } \
   && ok "windowed cap trips cluster-wide (A:$w1 A:$w2 B:$w3)" \
   || bad "windowed trip: want 200/200/429, got A:$w1 A:$w2 B:$w3"
 # ADR-0057 signaling on PG: the 429's Retry-After is the DB-clock remaining window.
-wra=$(curl -si -m 10 -H "Authorization: Bearer $DORA" "$B/act/whoami:me" | tr -d '\r' | awk -F': ' 'tolower($1)=="retry-after"{print $2}')
+wra=$(curl -si -m $REQ_MAX -H "Authorization: Bearer $DORA" "$B/act/whoami:me" | tr -d '\r' | awk -F': ' 'tolower($1)=="retry-after"{print $2}')
 case "$wra" in
   1|2|3) ok "windowed 429 Retry-After is DB-clock window-aware ($wra s <= 3s window)" ;;
   *) bad "windowed 429 Retry-After: want 1..3, got '$wra'" ;;
@@ -538,7 +600,7 @@ POLL_CAP=5 poll_eq 200 code_of -H "Authorization: Bearer $DORA" "$B/act/whoami:m
 # alice's pairwise identifier under the shared PG key, read once here and compared in Phase C and Phase L2
 # (the keys table is not truncated between phases; ADR-0173 D3).
 SUBJ_PY='import sys,json; print(json.load(sys.stdin).get("subject") or "")'
-pwA=$(curl -sf -m 30 -H "Authorization: Bearer $ALICE" "$A/act/whoami:me" | python3 -c "$SUBJ_PY" 2>/dev/null)
+pwA=$(curl -sf -m $REQ_MAX -H "Authorization: Bearer $ALICE" "$A/act/whoami:me" | python3 -c "$SUBJ_PY" 2>/dev/null)
 [[ "$pwA" =~ ^[A-Za-z0-9_-]{43}$ ]] && ok "node A reads alice as a pairwise identifier" || bad "node A read '$pwA'"
 
 # ============================================================================
@@ -561,12 +623,12 @@ else bad "isolation worker did not select the PG path; log:"; tail -5 "$LOGA"; f
 
 # A worker runs a verb loaded from PG blobs (the JS runner + script, in the subprocess):
 # whoami:me is a function, so this also exercises the GET + identity-capability path.
-who=$(curl -sf -m 30 -H "Authorization: Bearer $ALICE" "$A/act/whoami:me")
+who=$(curl -sf -m $REQ_MAX -H "Authorization: Bearer $ALICE" "$A/act/whoami:me")
 # The verb reads alice as a pairwise identifier, never her name (ADR-0173 D4); the shared PG key makes it the
 # one Phase B2 read, and another caller reads a different one.
 subj() { printf '%s' "$1" | python3 -c 'import sys,json; print(json.load(sys.stdin).get("subject") or "")' 2>/dev/null; }
 whosub=$(subj "$who")
-whoC=$(subj "$(curl -sf -m 30 -H "Authorization: Bearer $CHARLIE" "$A/act/whoami:me")")
+whoC=$(subj "$(curl -sf -m $REQ_MAX -H "Authorization: Bearer $CHARLIE" "$A/act/whoami:me")")
 [[ "$whosub" =~ ^[A-Za-z0-9_-]{43}$ ]] && ok "worker ran a verb from PG (whoami:me -> $who)" || bad "worker invoke: got '$who'"
 [ -n "$whosub" ] && [ "$whosub" = "$pwA" ] && ok "the isolation parent (decoy data dir) uses the shared PG key: alice reads as on the non-isolated nodes" || bad "isolated read '$whosub', non-isolated '$pwA'"
 [ -n "$whoC" ] && [ "$whoC" != "$whosub" ] && ok "another caller reads a different identifier" || bad "charlie read '$whoC', alice '$whosub'"
@@ -574,9 +636,9 @@ whoC=$(subj "$(curl -sf -m 30 -H "Authorization: Bearer $CHARLIE" "$A/act/whoami
 # A worker OBJECT-CAPABILITY write persists to the shared PG store: two separate worker
 # subprocesses each obj.get -> obj.set the counter, so 1 then 2 proves durable
 # read-your-writes THROUGH Postgres (a fresh worker re-reads the prior count from PG).
-w1=$(curl -sf -m 30 -X POST -H "Authorization: Bearer $ALICE" "$A/act/counters/iso:increment")
-w2=$(curl -sf -m 30 -X POST -H "Authorization: Bearer $ALICE" "$A/act/counters/iso:increment")
-seen=$(curl -sf -m 10 -H "Authorization: Bearer $ALICE" "$A/act/counters/iso")
+w1=$(curl -sf -m $REQ_MAX -X POST -H "Authorization: Bearer $ALICE" "$A/act/counters/iso:increment")
+w2=$(curl -sf -m $REQ_MAX -X POST -H "Authorization: Bearer $ALICE" "$A/act/counters/iso:increment")
+seen=$(curl -sf -m $REQ_MAX -H "Authorization: Bearer $ALICE" "$A/act/counters/iso")
 if printf '%s' "$w1" | grep -q '"count":1' && printf '%s' "$w2" | grep -q '"count":2' && printf '%s' "$seen" | grep -q '"2"'; then
   ok "worker object.set committed to PG and the parent reads it back ($w1 -> $w2, stored=$seen)"
 else bad "worker object write: incr1=$w1 incr2=$w2 stored=$seen (want count 1,2 / stored 2)"; fi
@@ -584,7 +646,7 @@ else bad "worker object write: incr1=$w1 incr2=$w2 stored=$seen (want count 1,2 
 # Worker-published events are captured and republished to the parent's SSE bus.
 SSEC="$RUN_DIR/iso-sse.txt"
 : > "$SSEC"
-( curl -N -s -m 30 -H "Authorization: Bearer $ALICE" -H "Accept: text/event-stream" "$A/act/counters/iso" > "$SSEC" ) &
+( curl -N -s -m $STREAM_MAX -H "Authorization: Bearer $ALICE" -H "Accept: text/event-stream" "$A/act/counters/iso" > "$SSEC" ) &
 ssec=$!
 # The counter already exists, so a connected stream replays its retained event(s) at once; that
 # first event proves the subscription is up. Then the increment's event must arrive on top of it.
@@ -593,7 +655,7 @@ poll_file_has "$SSEC" "^event:"
 # once two reads 0.4 s apart agree, else a late replayed event would pass for the increment's.
 base=-1; cur=$(grep -ac '^event:' "$SSEC")
 while [ "$cur" != "$base" ]; do base=$cur; sleep 0.4; cur=$(grep -ac '^event:' "$SSEC"); done
-curl -sf -m 30 -X POST -H "Authorization: Bearer $ALICE" "$A/act/counters/iso:increment" -o /dev/null
+curl -sf -m $REQ_MAX -X POST -H "Authorization: Bearer $ALICE" "$A/act/counters/iso:increment" -o /dev/null
 for _ in $(seq 1 $((POLL_CAP * 5))); do [ "$(grep -ac '^event:' "$SSEC")" -gt "$base" ] && break; sleep 0.2; done
 kill "$ssec" 2>/dev/null; wait "$ssec" 2>/dev/null
 nsse=$(grep -ac '^event:' "$SSEC")
@@ -637,8 +699,8 @@ if printf '%s' "$PGPASS_URL" | python3 -c 'import sys,urllib.parse as up; sys.ex
     sleep 0.1
   done
   [ -n "$c2_up" ] && nodes_ready "$A" || { echo "host did not start; log:"; tail -20 "$LOGA"; exit 2; }
-  p1=$(curl -sf -m 30 -X POST -H "Authorization: Bearer $ALICE" "$A/act/counters/pgpass:increment")
-  p2=$(curl -sf -m 30 -X POST -H "Authorization: Bearer $ALICE" "$A/act/counters/pgpass:increment")
+  p1=$(curl -sf -m $REQ_MAX -X POST -H "Authorization: Bearer $ALICE" "$A/act/counters/pgpass:increment")
+  p2=$(curl -sf -m $REQ_MAX -X POST -H "Authorization: Bearer $ALICE" "$A/act/counters/pgpass:increment")
   if printf '%s' "$p1" | grep -q '"count":1' && printf '%s' "$p2" | grep -q '"count":2'; then
     ok "a confined worker authenticated from ~/.pgpass alone ($p1 -> $p2)"
   else bad "a confined worker could not use ~/.pgpass: $p1 / $p2; log:"; tail -5 "$LOGA"; fi
@@ -659,7 +721,7 @@ if printf '%s' "$PGPASS_URL" | python3 -c 'import sys,urllib.parse as up; sys.ex
   np_out=""
   if [ -n "$np_up" ]; then
     nodes_ready "$A"
-    np_out=$(curl -sf -m 30 -X POST -H "Authorization: Bearer $ALICE" "$A/act/counters/pgpass:increment")
+    np_out=$(curl -sf -m $REQ_MAX -X POST -H "Authorization: Bearer $ALICE" "$A/act/counters/pgpass:increment")
   fi
   np_auth=$(grep -a 'cannot connect to RESTACT_DATABASE_URL: error returned from database: password authentication failed' "$LOGA" | head -1)
   if [ -n "$np_out" ]; then bad "the control authenticated with no ~/.pgpass, so the leg above proves nothing: $np_out"
@@ -680,7 +742,7 @@ truncate_all
 start_two || exit 2
 
 # Deploy a fresh JS verb on node A (a deploy NEITHER node had at startup).
-dep=$(curl -s -m 10 -o /dev/null -w '%{http_code}' -X POST -H "Authorization: Bearer $ALICE" \
+dep=$(curl -s -m $REQ_MAX -o /dev/null -w '%{http_code}' -X POST -H "Authorization: Bearer $ALICE" \
   -H 'Content-Type: text/javascript' --data-binary 'function invoke(i){return "xn:"+i;}' \
   "$A/act/modules?verb=xnode:echo&kind=function&lang=text/javascript&$WALL")
 [ "$dep" = "201" ] && ok "deployed xnode:echo on node A (HTTP $dep)" || bad "deploy on A returned $dep"
@@ -688,7 +750,7 @@ dep=$(curl -s -m 10 -o /dev/null -w '%{http_code}' -X POST -H "Authorization: Be
 # Give the NOTIFY → LISTEN → reload a moment, then invoke on node B.
 ok_b=""
 for _ in $(seq 1 50); do
-  body=$(curl -sf -m 10 -H "Authorization: Bearer $ALICE" "$B/act/xnode:echo" 2>/dev/null)
+  body=$(curl -sf -m $REQ_MAX -H "Authorization: Bearer $ALICE" "$B/act/xnode:echo" 2>/dev/null)
   case "$body" in *"xn:"*) ok_b=1; break;; esac
   sleep 0.2
 done
@@ -700,7 +762,7 @@ hreq -X DELETE -H "Authorization: Bearer $ALICE" "$A/act/xnode:echo/code"
 setup_ok "Phase D setup: DELETE xnode:echo/code on A"
 gone=""
 for _ in $(seq 1 50); do
-  c=$(curl -s -m 10 -o /dev/null -w '%{http_code}' -H "Authorization: Bearer $ALICE" "$B/act/xnode:echo")
+  c=$(curl -s -m $REQ_MAX -o /dev/null -w '%{http_code}' -H "Authorization: Bearer $ALICE" "$B/act/xnode:echo")
   case "$c" in 404|405) gone=1; break;; esac
   sleep 0.2
 done
@@ -716,7 +778,7 @@ for i in $(seq 1 10); do
   race_pids=()
   for n in A B; do
     base=$A; [ "$n" = B ] && base=$B
-    ( curl -s -m 20 -o /dev/null -w '%{http_code}' -X POST -H "Authorization: Bearer $ALICE" \
+    ( curl -s -m $REQ_MAX -o /dev/null -w '%{http_code}' -X POST -H "Authorization: Bearer $ALICE" \
         -H 'If-None-Match: *' -H 'Content-Type: text/javascript' --data-binary "function invoke(i){return \"co$n\";}" \
         "$base/act/modules?verb=cohort$i:go&kind=function&lang=text/javascript&$WALL" >"$RACE_DIR/code-$i-$n" ) &
     race_pids+=($!)
@@ -738,10 +800,10 @@ for i in $(seq 1 5); do
     --data-binary 'function invoke(i){return "v1";}' "$A/act/modules?verb=polrace$i:go&kind=function&lang=text/javascript&$WALL"
   setup_ok "Phase D policy setup: deploy polrace$i:go" || { pol_bad=$((pol_bad+1)); continue; }
   poll_eq 200 code_of -H "Authorization: Bearer $ALICE" "$B/act/polrace$i:go/code" || { bad "polrace$i:go did not propagate to B"; pol_bad=$((pol_bad+1)); continue; }
-  ( curl -s -m 20 -o /dev/null -X POST -H "Authorization: Bearer $ALICE" -H 'Content-Type: text/javascript' \
+  ( curl -s -m $REQ_MAX -o /dev/null -X POST -H "Authorization: Bearer $ALICE" -H 'Content-Type: text/javascript' \
       --data-binary 'function invoke(i){return "v2";}' "$A/act/modules?verb=polrace$i:go&kind=function&lang=text/javascript&$WALL" ) &
   race_a=$!
-  ( curl -s -m 20 -o /dev/null -X PUT -H "Authorization: Bearer $ALICE" -H 'Content-Type: application/json' \
+  ( curl -s -m $REQ_MAX -o /dev/null -X PUT -H "Authorization: Bearer $ALICE" -H 'Content-Type: application/json' \
       -d '{"execute":"public"}' "$B/act/polrace$i:go/policy" ) &
   race_b=$!
   wait "$race_a" "$race_b"
@@ -750,8 +812,8 @@ for i in $(seq 1 5); do
   for node in "$A" "$B"; do
     end=$(( $(mono_s) + POLL_CAP ))
     while :; do
-      code=$(curl -s -m 10 -H "Authorization: Bearer $ALICE" "$node/act/polrace$i:go/code")
-      pol=$(curl -s -m 10 -H "Authorization: Bearer $ALICE" "$node/act/polrace$i:go/policy")
+      code=$(curl -s -m $REQ_MAX -H "Authorization: Bearer $ALICE" "$node/act/polrace$i:go/code")
+      pol=$(curl -s -m $REQ_MAX -H "Authorization: Bearer $ALICE" "$node/act/polrace$i:go/policy")
       case "$code" in *v2*) case "$pol" in *public*) break;; esac;; esac
       [ "$(mono_s)" -ge "$end" ] && break
       sleep 0.2
@@ -775,10 +837,10 @@ for i in $(seq 1 10); do
   for v in a b; do
     poll_eq 200 code_of -H "Authorization: Bearer $ALICE" "$B/act/props$i:$v/code" || { bad "props$i:$v did not propagate to B"; props_bad=$((props_bad+1)); continue 2; }
   done
-  ( curl -s -m 20 -o /dev/null -w '%{http_code}' -X PUT -H "Authorization: Bearer $ALICE" -H 'Content-Type: application/json' \
+  ( curl -s -m $REQ_MAX -o /dev/null -w '%{http_code}' -X PUT -H "Authorization: Bearer $ALICE" -H 'Content-Type: application/json' \
       -d '{"dataProperties":[{"name":"count"}]}' "$A/act/props$i:a/props" >"$RACE_DIR/props-$i-A" ) &
   race_a=$!
-  ( curl -s -m 20 -o /dev/null -w '%{http_code}' -X PUT -H "Authorization: Bearer $ALICE" -H 'Content-Type: application/json' \
+  ( curl -s -m $REQ_MAX -o /dev/null -w '%{http_code}' -X PUT -H "Authorization: Bearer $ALICE" -H 'Content-Type: application/json' \
       -d '{"dataProperties":[{"name":"count"}]}' "$B/act/props$i:b/props" >"$RACE_DIR/props-$i-B" ) &
   race_b=$!
   wait "$race_a" "$race_b"
@@ -810,25 +872,57 @@ hreq -X POST -H "Authorization: Bearer $ALICE" --data-binary 'boom' "$A/act/bank
 if [ "$HRC" != 0 ] || ! printf '%s' "$HBODY" | grep -q 'script-error'; then
   bad "Phase E setup: trap invoke did not reach the verb: curl=$HRC HTTP $HCODE body='$(printf '%s' "$HBODY" | tr '\n\r' '  ' | cut -c1-300)'"; exit 2
 fi
-bcode=$(curl -s -m 10 -o /dev/null -w '%{http_code}' -H "Authorization: Bearer $ALICE" "$B/act/bank")
-vcode=$(curl -s -m 10 -o /dev/null -w '%{http_code}' -H "Authorization: Bearer $ALICE" "$B/act/vault/1")
+bcode=$(curl -s -m $REQ_MAX -o /dev/null -w '%{http_code}' -H "Authorization: Bearer $ALICE" "$B/act/bank")
+vcode=$(curl -s -m $REQ_MAX -o /dev/null -w '%{http_code}' -H "Authorization: Bearer $ALICE" "$B/act/vault/1")
 { [ "$bcode" = "404" ] && [ "$vcode" = "404" ]; } \
   && ok "atomic discard on trap: B sees neither key (bank=$bcode vault=$vcode)" \
   || bad "atomic discard: bank=$bcode vault=$vcode (want 404/404)"
 # Success on A → BOTH keys visible TOGETHER on B (one transaction, no torn subset).
 hreq -X POST -H "Authorization: Bearer $ALICE" --data-binary 'ok' "$A/act/bank:trade"
 setup_ok "Phase E setup: invoke bank:trade" || exit 2
-bankb=$(curl -sf -m 10 -H "Authorization: Bearer $ALICE" "$B/act/bank")
-vaultb=$(curl -sf -m 10 -H "Authorization: Bearer $ALICE" "$B/act/vault/1")
+bankb=$(curl -sf -m $REQ_MAX -H "Authorization: Bearer $ALICE" "$B/act/bank")
+vaultb=$(curl -sf -m $REQ_MAX -H "Authorization: Bearer $ALICE" "$B/act/vault/1")
 if printf '%s' "$bankb" | grep -q '"gold":"10"' && printf '%s' "$vaultb" | grep -q '"holder":"alice"'; then
   ok "atomic commit: both keys committed together, visible on B (bank=$bankb vault=$vaultb)"
 else bad "atomic commit: bank=$bankb vault=$vaultb (want gold:10 + holder:alice)"; fi
+
+# Each verb of a call tree commits or discards its own writes, on both executor backends: calls on A, reads on B.
+# tree:catch returns the code it caught, since a refused call would leave the same objects as a callee that failed.
+tree_deploy() { # tree_deploy LABEL VERB SOURCE [EXTRA_QUERY]
+  hreq -X POST -H "Authorization: Bearer $ALICE" -H 'Content-Type: text/javascript' --data-binary "$3" \
+    "$A/act/modules?verb=$2&kind=action&lang=text/javascript&$WALL${4:-}"
+  setup_ok "[$1] Phase E setup: deploy $2" || exit 2
+}
+tree_reads() { # tree_reads LABEL WHAT OBJECT WANT
+  local g; g=$(curl -s -m $REQ_MAX -H "Authorization: Bearer $ALICE" "$B/act/$3")
+  case "$g" in *"\"v\":\"$4\""*) ok "[$1] $2";; *) bad "[$1] $2: $3 is '$g' (want v:$4)";; esac
+}
+for mode in "" "RESTACT_ISOLATION=process"; do
+  lbl="${mode:-in-process}"
+  if [ -n "$mode" ]; then truncate_all; start_two "$mode" RESTACT_CONSISTENCY=atomic-invocation || exit 2; fi
+  for o in caller-discarded callee-kept caller-kept callee-discarded; do
+    hreq -X PUT -H "Authorization: Bearer $ALICE" -H 'Content-Type: application/json' --data '{"v":"old"}' "$A/act/tree/$o"
+    setup_ok "[$lbl] Phase E setup: create tree/$o" || exit 2
+  done
+  tree_deploy "$lbl" tree:kid 'function invoke(i){ obj.setAt("tree/callee-kept","v","new"); return "ok"; }'
+  tree_deploy "$lbl" tree:kidfail 'function invoke(i){ obj.setAt("tree/callee-discarded","v","new"); throw new Error("callee"); }'
+  tree_deploy "$lbl" tree:top 'function invoke(i){ obj.setAt("tree/caller-discarded","v","new"); compose("tree:kid",""); throw new Error("after " + obj.getAt("tree/callee-kept","v")); }' '&calls=tree:kid'
+  tree_deploy "$lbl" tree:catch 'function invoke(i){ obj.setAt("tree/caller-kept","v","new"); try { compose("tree:kidfail",""); return "no-error"; } catch(e){ return String(e.message).split("\x01")[2]; } }' '&calls=tree:kidfail'
+  hreq -X POST -H "Authorization: Bearer $ALICE" --data-binary 'go' "$A/act/tree:top"
+  case "$HBODY" in *"after new"*) ok "[$lbl] the caller fails after its callee committed";; *) bad "[$lbl] tree:top: curl=$HRC HTTP $HCODE body='$HBODY'";; esac
+  tree_reads "$lbl" "the failed caller's own write is discarded" tree/caller-discarded old
+  tree_reads "$lbl" "the callee's write outlives its caller's failure" tree/callee-kept new
+  hreq -X POST -H "Authorization: Bearer $ALICE" --data-binary 'go' "$A/act/tree:catch"
+  [ "$HBODY" = script-error ] && ok "[$lbl] the caller catches its callee's failure" || bad "[$lbl] tree:catch: curl=$HRC HTTP $HCODE body='$HBODY'"
+  tree_reads "$lbl" "the surviving caller's write is committed" tree/caller-kept new
+  tree_reads "$lbl" "the failed callee's write is discarded" tree/callee-discarded old
+done
 
 # ============================================================================
 # Phase F: DB-aware readiness probe (review 4B-H3). /readyz pings the store (SELECT 1 on
 # PG), so an orchestrator drains a node whose DB link is down instead of fail-opening.
 say "Phase F: DB-aware readiness probe (4B-H3)"
-rc=$(curl -s -m 10 -o /dev/null -w '%{http_code}' "$A/readyz")
+rc=$(curl -s -m $REQ_MAX -o /dev/null -w '%{http_code}' "$A/readyz")
 [ "$rc" = "200" ] && ok "/readyz returns 200 when the DB is reachable" || bad "/readyz returned $rc (want 200)"
 
 # ============================================================================
@@ -856,7 +950,7 @@ sid=$(printf '%s' "$sreg" | python3 -c "import sys,json;print(json.load(sys.stdi
 # distinguishes single-fire (passes) from per-node doubling (~16, fails), while the lower
 # bound 4 also rejects a schedule that barely fired (the old [2,7] passed at just 2).
 sleep 8
-n=$(curl -sf -m 10 -H "Authorization: Bearer $ALICE" "$B/act/sch" \
+n=$(curl -sf -m $REQ_MAX -H "Authorization: Bearer $ALICE" "$B/act/sch" \
   | python3 -c "import sys,json;print(int(json.load(sys.stdin).get('count','0')))" 2>/dev/null || echo 0)
 { [ "$n" -ge 4 ] && [ "$n" -le 12 ]; } \
   && ok "schedule fired ~once/interval cluster-wide over 8s (count=$n; per-node doubling ~16 would fail)" \
@@ -864,7 +958,7 @@ n=$(curl -sf -m 10 -H "Authorization: Bearer $ALICE" "$B/act/sch" \
 # The first firing's dueAt comes from the row the claim replaced, whichever node won it: exactly creation
 # plus one interval, and not after firedAt (the first input is kept, so a slow later firing cannot skew it).
 screated=$(printf '%s' "$sreg" | python3 -c "import sys,json;print(json.load(sys.stdin).get('createdAt',''))" 2>/dev/null)
-dchk=$(curl -sf -m 10 -H "Authorization: Bearer $ALICE" "$B/act/sch" \
+dchk=$(curl -sf -m $REQ_MAX -H "Authorization: Bearer $ALICE" "$B/act/sch" \
   | CREATED="$screated" python3 -c "import os,sys,json;d=json.loads(json.load(sys.stdin).get('first','{}'));print('ok' if d['dueAt'] == int(os.environ['CREATED'])+1 and d['dueAt'] <= d['firedAt'] else 'bad %s' % d)" 2>/dev/null || echo "bad: unreadable")
 [ "$dchk" = "ok" ] && ok "the first firing's dueAt is creation plus the interval, not after firedAt" \
   || bad "firing input dueAt: $dchk"
@@ -877,26 +971,26 @@ setup_ok "Phase G setup: register a 1 h schedule" || exit 2
 sid_long=$(printf '%s' "$HBODY" | python3 -c "import sys,json;print(json.load(sys.stdin).get('id',''))" 2>/dev/null)
 poll_eq 200 code_of -H "Authorization: Bearer $ALICE" "$B/act/schedules/$sid_long" \
   || bad "the 1 h schedule did not reach node B (last HTTP '$POLL_GOT')"
-lchk=$(curl -sf -m 10 -H "Authorization: Bearer $ALICE" "$B/act/schedules/$sid" \
+lchk=$(curl -sf -m $REQ_MAX -H "Authorization: Bearer $ALICE" "$B/act/schedules/$sid" \
   | python3 -c "import sys,json;print('ok' if json.load(sys.stdin).get('lastFiredAt') else 'missing')" 2>/dev/null || echo "bad: unreadable")
 [ "$lchk" = "ok" ] && ok "a fired schedule carries lastFiredAt on node B" || bad "lastFiredAt on B after firing: $lchk"
-lnone=$(curl -sf -m 10 -H "Authorization: Bearer $ALICE" "$B/act/schedules/$sid_long" \
+lnone=$(curl -sf -m $REQ_MAX -H "Authorization: Bearer $ALICE" "$B/act/schedules/$sid_long" \
   | python3 -c "import sys,json;print('ok' if 'lastFiredAt' not in json.load(sys.stdin) else 'present')" 2>/dev/null || echo "bad: unreadable")
 [ "$lnone" = "ok" ] && ok "a schedule that has not fired has no lastFiredAt on node B" || bad "lastFiredAt before any firing: $lnone"
 hreq -X DELETE -H "Authorization: Bearer $ALICE" "$A/act/schedules/$sid_long" >/dev/null 2>&1
 # Registration read plane (review E): the schedule is listable on A and fetchable by id on
 # B (list_schedules / schedule_item), and a DELETE on A removes it cluster-wide
 # (delete_registration + the registration NOTIFY reconcile).
-slist=$(curl -sf -m 10 -H "Authorization: Bearer $ALICE" "$A/act/schedules" \
+slist=$(curl -sf -m $REQ_MAX -H "Authorization: Bearer $ALICE" "$A/act/schedules" \
   | python3 -c "import sys,json;print(sum(1 for r in json.load(sys.stdin).get('schedules',[]) if r.get('id')=='$sid'))" 2>/dev/null || echo 0)
-sitem=$(curl -s -m 10 -o /dev/null -w '%{http_code}' -H "Authorization: Bearer $ALICE" "$B/act/schedules/$sid")
+sitem=$(curl -s -m $REQ_MAX -o /dev/null -w '%{http_code}' -H "Authorization: Bearer $ALICE" "$B/act/schedules/$sid")
 { [ "$slist" = "1" ] && [ "$sitem" = "200" ]; } \
   && ok "schedule is listable on A + fetchable by id on B (list=$slist item=$sitem)" \
   || bad "schedule list/item: list=$slist (want 1) item=$sitem (want 200)"
-sdel=$(curl -s -m 10 -o /dev/null -w '%{http_code}' -X DELETE -H "Authorization: Bearer $ALICE" "$A/act/schedules/$sid")
+sdel=$(curl -s -m $REQ_MAX -o /dev/null -w '%{http_code}' -X DELETE -H "Authorization: Bearer $ALICE" "$A/act/schedules/$sid")
 sgone=""
 for _ in $(seq 1 50); do
-  c=$(curl -s -m 10 -o /dev/null -w '%{http_code}' -H "Authorization: Bearer $ALICE" "$B/act/schedules/$sid")
+  c=$(curl -s -m $REQ_MAX -o /dev/null -w '%{http_code}' -H "Authorization: Bearer $ALICE" "$B/act/schedules/$sid")
   [ "$c" = "404" ] && { sgone=1; break; }; sleep 0.2
 done
 { [ "$sdel" = "204" ] && [ -n "$sgone" ]; } \
@@ -940,11 +1034,11 @@ fi
 # A failed setup above is already one FAIL; the dependent assertions are skipped, not cascaded.
 subready() {
   local vc sc
-  vc=$(curl -s -m 10 -o /dev/null -w '%{http_code}' -H "Authorization: Bearer $ALICE" "$B/act/subcount:bump/code")
-  sc=$(curl -sf -m 10 -H "Authorization: Bearer $ALICE" "$B/act/subscriptions" | python3 -c "import sys,json;print(sum(1 for r in json.load(sys.stdin).get('subscriptions',[]) if r.get('target')=='subcount:bump'))" 2>/dev/null || echo 0)
+  vc=$(curl -s -m $REQ_MAX -o /dev/null -w '%{http_code}' -H "Authorization: Bearer $ALICE" "$B/act/subcount:bump/code")
+  sc=$(curl -sf -m $REQ_MAX -H "Authorization: Bearer $ALICE" "$B/act/subscriptions" | python3 -c "import sys,json;print(sum(1 for r in json.load(sys.stdin).get('subscriptions',[]) if r.get('target')=='subcount:bump'))" 2>/dev/null || echo 0)
   if [ "$vc" = "200" ] && [ "${sc:-0}" -ge 1 ] 2>/dev/null; then echo ready; else echo "verb=$vc sub=$sc"; fi
 }
-subcnt() { curl -sf -m 10 -H "Authorization: Bearer $ALICE" "$B/act/subcount" \
+subcnt() { curl -sf -m $REQ_MAX -H "Authorization: Bearer $ALICE" "$B/act/subcount" \
   | python3 -c "import sys,json;print(int(json.load(sys.stdin).get('count','0')))" 2>/dev/null || echo 0; }
 if [ -n "$hsetup" ]; then
   if poll_eq ready subready; then
@@ -962,8 +1056,8 @@ if [ -n "$hsetup" ]; then
     bad "subscription single-fire setup: verb/subscription did not propagate to B within ${POLL_CAP}s (last: $POLL_GOT)"
   fi
   # Subscription read plane (review E): fetchable by id on B (subscription_item) + DELETE on A.
-  subitem=$(curl -s -m 10 -o /dev/null -w '%{http_code}' -H "Authorization: Bearer $ALICE" "$B/act/subscriptions/$subid")
-  subdel=$(curl -s -m 10 -o /dev/null -w '%{http_code}' -X DELETE -H "Authorization: Bearer $ALICE" "$A/act/subscriptions/$subid")
+  subitem=$(curl -s -m $REQ_MAX -o /dev/null -w '%{http_code}' -H "Authorization: Bearer $ALICE" "$B/act/subscriptions/$subid")
+  subdel=$(curl -s -m $REQ_MAX -o /dev/null -w '%{http_code}' -X DELETE -H "Authorization: Bearer $ALICE" "$A/act/subscriptions/$subid")
   { [ "$subitem" = "200" ] && [ "$subdel" = "204" ]; } \
     && ok "subscription fetchable by id on B + DELETE on A (item=$subitem del=$subdel)" \
     || bad "subscription item/delete: item=$subitem (want 200) del=$subdel (want 204)"
@@ -985,20 +1079,20 @@ setup_ok "H2 setup: subbob:bump deploy"
 hreq -X PUT -H "$AH" -H 'content-type: application/json' \
   -d '{"v":"0","$policy":{"read":["owner","sub:bob"]}}' "$A/act/bell/2"
 setup_ok "H2 setup: bell/2 PUT"
-bsub=$(curl -s -m 10 -o /dev/null -w '%{http_code}' -X POST -H "$BH" -H 'Content-Type: application/json' \
+bsub=$(curl -s -m $REQ_MAX -o /dev/null -w '%{http_code}' -X POST -H "$BH" -H 'Content-Type: application/json' \
   -d '{"target":"subbob:bump","topic":"bell/2","event":"onChange"}' "$A/act/subscriptions")
 [ "$bsub" = "201" ] && ok "bob registers on a topic alice lets him read (201)" || bad "bob's readable registration: $bsub (want 201)"
-bunread=$(curl -s -m 10 -o /dev/null -w '%{http_code}' -X POST -H "$BH" -H 'Content-Type: application/json' \
+bunread=$(curl -s -m $REQ_MAX -o /dev/null -w '%{http_code}' -X POST -H "$BH" -H 'Content-Type: application/json' \
   -d '{"target":"subbob:bump","topic":"bell/never"}' "$A/act/subscriptions")
 [ "$bunread" = "404" ] && ok "registration on an absent topic is 404 on a PG host (got $bunread)" || bad "absent-topic registration: $bunread (want 404)"
 ready=""
 for _ in $(seq 1 50); do
-  sc=$(curl -sf -m 10 -H "$BH" "$B/act/subscriptions" | python3 -c "import sys,json;print(sum(1 for r in json.load(sys.stdin).get('subscriptions',[]) if r.get('target')=='subbob:bump'))" 2>/dev/null || echo 0)
-  vc=$(curl -s -m 10 -o /dev/null -w '%{http_code}' -H "$BH" "$B/act/subbob:bump/code")
+  sc=$(curl -sf -m $REQ_MAX -H "$BH" "$B/act/subscriptions" | python3 -c "import sys,json;print(sum(1 for r in json.load(sys.stdin).get('subscriptions',[]) if r.get('target')=='subbob:bump'))" 2>/dev/null || echo 0)
+  vc=$(curl -s -m $REQ_MAX -o /dev/null -w '%{http_code}' -H "$BH" "$B/act/subbob:bump/code")
   { [ "$sc" -ge 1 ] && [ "$vc" = "200" ]; } && { ready=1; break; }; sleep 0.2
 done
 [ -n "$ready" ] || bad "H2 setup: bob's subscription/verb did not propagate to B (sub=$sc verb=$vc)"
-bcnt() { curl -sf -m 10 -H "$BH" "$A/act/subbob" | python3 -c "import sys,json;print(int(json.load(sys.stdin).get('count','0')))" 2>/dev/null || echo 0; }
+bcnt() { curl -sf -m $REQ_MAX -H "$BH" "$A/act/subbob" | python3 -c "import sys,json;print(int(json.load(sys.stdin).get('count','0')))" 2>/dev/null || echo 0; }
 hreq -X PUT -H "$AH" -H 'content-type: application/json' \
   -d '{"v":"1","$policy":{"read":["owner"]}}' "$B/act/bell/2"   # revoke; this write is the probe
 h2rev=1; setup_ok "H2 setup: bell/2 revoke PUT" || h2rev=""
@@ -1007,7 +1101,7 @@ n=$(bcnt)
 if [ -n "$h2rev" ]; then   # a lost probe write would make the count=0 check pass vacuously
   [ "$n" = "0" ] && ok "revoked: no node delivered (bob's count=$n)" || bad "revoked: bob's subscription delivered ($n; want 0)"
 fi
-curl -sf -m 10 -X PUT -H "$AH" -H 'content-type: application/json' \
+curl -sf -m $REQ_MAX -X PUT -H "$AH" -H 'content-type: application/json' \
   -d '{"v":"2","$policy":{"read":["owner","sub:bob"]}}' "$B/act/bell/2" -o /dev/null   # re-grant
 n=0; for _ in $(seq 1 50); do n=$(bcnt); [ "$n" -ge 1 ] && break; sleep 0.2; done
 sleep 2; n=$(bcnt)
@@ -1028,18 +1122,18 @@ hreq -X POST -H "$AH" -H 'Content-Type: text/javascript' \
 setup_ok "H2 setup: subdel:bump deploy"
 hreq -X PUT -H "$AH" -H 'content-type: application/json' -d '{"k":"v"}' "$A/act/bell/3"
 setup_ok "H2 setup: bell/3 PUT"
-dsub=$(curl -s -m 10 -o /dev/null -w '%{http_code}' -X POST -H "$AH" -H 'Content-Type: application/json' \
+dsub=$(curl -s -m $REQ_MAX -o /dev/null -w '%{http_code}' -X POST -H "$AH" -H 'Content-Type: application/json' \
   -d '{"target":"subdel:bump","topic":"bell/3","event":"onDelete"}' "$A/act/subscriptions")
 [ "$dsub" = "201" ] && ok "alice registers an onDelete subscription on her own topic (201)" || bad "onDelete registration: $dsub (want 201)"
 ready=""
 for _ in $(seq 1 50); do
-  sc=$(curl -sf -m 10 -H "$AH" "$B/act/subscriptions" | python3 -c "import sys,json;print(sum(1 for r in json.load(sys.stdin).get('subscriptions',[]) if r.get('target')=='subdel:bump'))" 2>/dev/null || echo 0)
+  sc=$(curl -sf -m $REQ_MAX -H "$AH" "$B/act/subscriptions" | python3 -c "import sys,json;print(sum(1 for r in json.load(sys.stdin).get('subscriptions',[]) if r.get('target')=='subdel:bump'))" 2>/dev/null || echo 0)
   [ "$sc" -ge 1 ] && { ready=1; break; }; sleep 0.2
 done
 [ -n "$ready" ] || bad "H2 setup: the onDelete subscription did not propagate to B"
 hreq -X DELETE -H "$AH" "$A/act/bell/3"
 hdel=1; setup_ok "H2 setup: bell/3 DELETE" || hdel=""
-dcount() { curl -sf -m 10 -H "$AH" "$A/act/subdel" | python3 -c "import sys,json;print(int(json.load(sys.stdin).get('count','0')))" 2>/dev/null || echo 0; }
+dcount() { curl -sf -m $REQ_MAX -H "$AH" "$A/act/subdel" | python3 -c "import sys,json;print(int(json.load(sys.stdin).get('count','0')))" 2>/dev/null || echo 0; }
 if [ -n "$hdel" ]; then   # a lost DELETE would make the count checks meaningless
   poll_ge 1 dcount >/dev/null; sleep 2; dn=$(dcount)
   [ "$dn" = "1" ] && ok "onDelete is delivered exactly once cluster-wide over PostgreSQL (count=$dn)" || bad "onDelete count=$dn over PostgreSQL (want 1; 0 = the set did not cross the transport)"
@@ -1059,7 +1153,7 @@ setup_ok "H2 setup: subdelbob:bump deploy"
 hreq -X PUT -H "$AH" -H 'content-type: application/json' \
   -d '{"k":"v","$policy":{"read":["owner","sub:bob"]}}' "$A/act/bell/4"
 setup_ok "H2 setup: bell/4 PUT (bob may read)"
-bsub=$(curl -s -m 10 -o /dev/null -w '%{http_code}' -X POST -H "$BH" -H 'Content-Type: application/json' \
+bsub=$(curl -s -m $REQ_MAX -o /dev/null -w '%{http_code}' -X POST -H "$BH" -H 'Content-Type: application/json' \
   -d '{"target":"subdelbob:bump","topic":"bell/4","event":"onDelete"}' "$A/act/subscriptions")
 [ "$bsub" = "201" ] && ok "bob registers an onDelete subscription while he may read bell/4 (201)" || bad "bob's onDelete registration: $bsub (want 201)"
 hreq -X PUT -H "$AH" -H 'content-type: application/json' \
@@ -1069,7 +1163,7 @@ hreq -X DELETE -H "$AH" "$A/act/bell/4"
 del4=1; setup_ok "H2 setup: bell/4 DELETE" || del4=""
 sleep 3
 if [ -n "$rev4" ] && [ -n "$del4" ]; then
-  bn=$(curl -sf -m 10 -H "$BH" "$A/act/subdelbob" | python3 -c "import sys,json;print(int(json.load(sys.stdin).get('count','0')))" 2>/dev/null || echo 0)
+  bn=$(curl -sf -m $REQ_MAX -H "$BH" "$A/act/subdelbob" | python3 -c "import sys,json;print(int(json.load(sys.stdin).get('count','0')))" 2>/dev/null || echo 0)
   [ "$bn" = "0" ] && ok "revoked before the delete: no node delivered the onDelete to bob (count=$bn)" || bad "bob received an onDelete after his read was revoked (count=$bn; want 0)"
   n4=$(cat "$LOGA" "$LOGB" 2>/dev/null | grep -c "registrant 'bob', reason=not-readable")
   [ "$n4" -eq $((nlog4 + 1)) ] && ok "the withheld delivery is logged once with reason=not-readable" || bad "not-readable lines for bob grew by $((n4 - nlog4)) over the delete (want 1; 0 = the gate did not decide it, e.g. no-pre-delete-snapshot)"
@@ -1089,17 +1183,17 @@ setup_ok "H3 setup: subbob5:bump deploy"
 hreq -X PUT -H "$AH" -H 'content-type: application/json' \
   -d '{"v":"0","$policy":{"read":["owner","sub:bob"]}}' "$A/act/bell/5"
 setup_ok "H3 setup: bell/5 PUT"
-h3=$(curl -s -m 10 -o /dev/null -w '%{http_code}' -X POST -H "$BH" -H 'Content-Type: application/json' \
+h3=$(curl -s -m $REQ_MAX -o /dev/null -w '%{http_code}' -X POST -H "$BH" -H 'Content-Type: application/json' \
   -d '{"target":"subbob5:bump","topic":"bell/5","event":"onChange"}' "$A/act/subscriptions")
 [ "$h3" = "201" ] && ok "H3: bob registers on bell/5 (201)" || bad "H3 registration: $h3 (want 201)"
 ready=""; dl=$(( $(mono_s) + POLL_CAP ))
 while [ "$(mono_s)" -lt "$dl" ]; do
-  sc=$(curl -sf -m 10 -H "$BH" "$B/act/subscriptions" | python3 -c "import sys,json;print(sum(1 for r in json.load(sys.stdin).get('subscriptions',[]) if r.get('target')=='subbob5:bump'))" 2>/dev/null || echo 0)
-  vc=$(curl -s -m 10 -o /dev/null -w '%{http_code}' -H "$BH" "$B/act/subbob5:bump/code")
+  sc=$(curl -sf -m $REQ_MAX -H "$BH" "$B/act/subscriptions" | python3 -c "import sys,json;print(sum(1 for r in json.load(sys.stdin).get('subscriptions',[]) if r.get('target')=='subbob5:bump'))" 2>/dev/null || echo 0)
+  vc=$(curl -s -m $REQ_MAX -o /dev/null -w '%{http_code}' -H "$BH" "$B/act/subbob5:bump/code")
   { [ "$sc" -ge 1 ] && [ "$vc" = "200" ]; } && { ready=1; break; }; sleep 0.2
 done
 [ -n "$ready" ] || bad "H3 setup: bob's subscription/verb did not propagate to B"
-h3n() { curl -sf -m 10 -H "$BH" "$1/act/subbob5" | python3 -c "import sys,json;print(int(json.load(sys.stdin).get('count','0')))" 2>/dev/null || echo 0; }
+h3n() { curl -sf -m $REQ_MAX -H "$BH" "$1/act/subbob5" | python3 -c "import sys,json;print(int(json.load(sys.stdin).get('count','0')))" 2>/dev/null || echo 0; }
 hreq -X PUT -H "$AH" -H 'content-type: application/json' \
   -d '{"v":"1","$policy":{"read":["owner"]}}' "$B/act/bell/5"   # revoke; this write is event E
 h3rev=1; setup_ok "H3 setup: bell/5 revoke PUT (event E)" || h3rev=""
@@ -1108,7 +1202,7 @@ c=$(h3n "$A")
 if [ -n "$h3rev" ]; then   # without E the two negative checks would pass vacuously
   [ "$c" = "0" ] && ok "H3: E was skipped and claimed (count=$c)" || bad "H3: E was delivered while revoked (count=$c; want 0)"
 fi
-curl -sf -m 10 -X PUT -H "$AH" -H 'content-type: application/json' \
+curl -sf -m $REQ_MAX -X PUT -H "$AH" -H 'content-type: application/json' \
   -d '{"v":"2","$policy":{"read":["owner","sub:bob"]}}' "$B/act/bell/5" -o /dev/null   # re-grant; itself an event
 poll_ge 1 h3n "$A" \
   || bad "H3: the re-grant's delivery never landed (count='$POLL_GOT'; want >= 1)"   # c0 is the baseline the restart must not move
@@ -1122,7 +1216,7 @@ if [ -n "$h3rev" ]; then
   [ "$c1" = "$c0" ] && ok "H3: nothing was redelivered after the restart replay (count=$c1)" \
     || bad "H3: count $c0 -> $c1 after the restart (E was redelivered on replay)"
 fi
-curl -sf -m 10 -X PUT -H "$AH" -H 'content-type: application/json' \
+curl -sf -m $REQ_MAX -X PUT -H "$AH" -H 'content-type: application/json' \
   -d '{"v":"3","$policy":{"read":["owner","sub:bob"]}}' "$A/act/bell/5" -o /dev/null   # positive control
 c2=$c1; for _ in $(seq 1 50); do c2=$(h3n "$A"); [ "$c2" -gt "$c1" ] && break; sleep 0.2; done
 [ "$c2" = "$((c1+1))" ] && ok "H3: the subscription is live after the restart (count=$c2)" \
@@ -1137,12 +1231,12 @@ c2=$c1; for _ in $(seq 1 50); do c2=$(h3n "$A"); [ "$c2" -gt "$c1" ] && break; s
 # Helpers shared by H4-H6: B holds the verb and the subscription; the counter is the verb's object.
 h_ready() { # $1 = target verb: ready once node B holds the verb and a subscription for it
   local vc sc
-  vc=$(curl -s -m 10 -o /dev/null -w '%{http_code}' -H "$AH" "$B/act/$1/code")
-  sc=$(curl -sf -m 10 -H "$AH" "$B/act/subscriptions" | python3 -c "import sys,json;print(sum(1 for r in json.load(sys.stdin).get('subscriptions',[]) if r.get('target')=='$1'))" 2>/dev/null || echo 0)
+  vc=$(curl -s -m $REQ_MAX -o /dev/null -w '%{http_code}' -H "$AH" "$B/act/$1/code")
+  sc=$(curl -sf -m $REQ_MAX -H "$AH" "$B/act/subscriptions" | python3 -c "import sys,json;print(sum(1 for r in json.load(sys.stdin).get('subscriptions',[]) if r.get('target')=='$1'))" 2>/dev/null || echo 0)
   if [ "$vc" = "200" ] && [ "${sc:-0}" -ge 1 ] 2>/dev/null; then echo ready; else echo "verb=$vc sub=$sc"; fi
 }
 h_count() { # $1 = counter object
-  curl -sf -m 10 -H "$AH" "$A/act/$1" | python3 -c "import sys,json;print(int(json.load(sys.stdin).get('count','0')))" 2>/dev/null || echo 0
+  curl -sf -m $REQ_MAX -H "$AH" "$A/act/$1" | python3 -c "import sys,json;print(int(json.load(sys.stdin).get('count','0')))" 2>/dev/null || echo 0
 }
 h_put() { # $1 = object path, $2 = body (default {"k":"v"}): alice writes it on node A
   local body=${2:-'{"k":"v"}'}
@@ -1237,8 +1331,8 @@ fi
 if [ -n "$h5" ]; then
   poll_eq ready h_ready subgrow:bump >/dev/null
   for i in $(seq 1 100); do   # each DELETE is an onDelete event: a read-gate skip on every node
-    curl -s -m 10 -o /dev/null -X DELETE -H "$AH" "$A/act/grow/1"
-    curl -s -m 10 -o /dev/null -X PUT -H "$AH" -H 'content-type: application/json' -d '{"v":"x"}' "$A/act/grow/1"
+    curl -s -m $REQ_MAX -o /dev/null -X DELETE -H "$AH" "$A/act/grow/1"
+    curl -s -m $REQ_MAX -o /dev/null -X PUT -H "$AH" -H 'content-type: application/json' -d '{"v":"x"}' "$A/act/grow/1"
   done
   sleep 3
   # Each delete's onDelete is delivered to the four subscriptions (the registrant reads the object), so the
@@ -1265,9 +1359,9 @@ say "Phase I: object listing + DELETE + idempotency release (list_objects/delete
 truncate_all
 start_two || exit 2
 # list_objects: an object written on A is enumerated by GET /act on B.
-curl -sf -m 10 -X PUT -H "Authorization: Bearer $ALICE" -H 'content-type: application/json' \
+curl -sf -m $REQ_MAX -X PUT -H "Authorization: Bearer $ALICE" -H 'content-type: application/json' \
   -d '{"k":"v"}' "$A/act/widgets/1" -o /dev/null
-lst=$(curl -sf -m 10 -H "Authorization: Bearer $ALICE" "$B/act" \
+lst=$(curl -sf -m $REQ_MAX -H "Authorization: Bearer $ALICE" "$B/act" \
   | python3 -c "import sys,json;print(sum(1 for o in json.load(sys.stdin).get('objects',[]) if o.get('path')=='widgets/1'))" 2>/dev/null || echo 0)
 [ "$lst" = "1" ] && ok "object written on A is listed by GET /act on B (list_objects)" \
   || bad "object listing: widgets/1 not in B's GET /act ($lst)"
@@ -1276,7 +1370,7 @@ hreq -X DELETE -H "Authorization: Bearer $ALICE" "$A/act/widgets/1"
 setup_ok "Phase I setup: DELETE widgets/1 on A"
 wgone=""
 for _ in $(seq 1 50); do
-  c=$(curl -s -m 10 -o /dev/null -w '%{http_code}' -H "Authorization: Bearer $ALICE" "$B/act/widgets/1")
+  c=$(curl -s -m $REQ_MAX -o /dev/null -w '%{http_code}' -H "Authorization: Bearer $ALICE" "$B/act/widgets/1")
   [ "$c" = "404" ] && { wgone=1; break; }; sleep 0.2
 done
 [ -n "$wgone" ] && ok "DELETE /act/widgets/1 on A removes it cluster-wide (delete_attrs; B=404)" \
@@ -1287,8 +1381,8 @@ hreq -X POST -H "Authorization: Bearer $ALICE" -H 'Content-Type: text/javascript
   --data-binary 'function invoke(i){ throw new Error("nope"); }' "$A/act/modules?verb=boom:go&kind=action&lang=text/javascript&$WALL"
 boomok=1; setup_ok "Phase I setup: deploy boom:go" || boomok=""
 if [ -n "$boomok" ]; then
-  ir1=$(curl -s -m 10 -o /dev/null -w '%{http_code}' -X POST -H "Authorization: Bearer $ALICE" -H "Idempotency-Key: rel1" "$A/act/boom:go")
-  ir2=$(curl -s -m 10 -o /dev/null -w '%{http_code}' -X POST -H "Authorization: Bearer $ALICE" -H "Idempotency-Key: rel1" "$A/act/boom:go")
+  ir1=$(curl -s -m $REQ_MAX -o /dev/null -w '%{http_code}' -X POST -H "Authorization: Bearer $ALICE" -H "Idempotency-Key: rel1" "$A/act/boom:go")
+  ir2=$(curl -s -m $REQ_MAX -o /dev/null -w '%{http_code}' -X POST -H "Authorization: Bearer $ALICE" -H "Idempotency-Key: rel1" "$A/act/boom:go")
   { [ "$ir2" != "409" ] && [ "$ir2" = "$ir1" ]; } \
     && ok "failed keyed action releases its idempotency claim; retry re-ran ($ir1 then $ir2, not 409=in-progress)" \
     || bad "idem_release: first=$ir1 retry=$ir2 (retry must re-run, not 409)"
@@ -1303,15 +1397,15 @@ truncate_all
 start_two RESTACT_ADMIN_RESET=public RESTACT_ADMIN_CHECKPOINT=public || exit 2
 # B2: even with RESTACT_ADMIN_CHECKPOINT set, discovery must NOT advertise admin-checkpoint
 # on the PG backend (PgStore::supports_checkpoint() == false).
-hascp=$(curl -sf -m 10 "$A/.well-known/restact" \
+hascp=$(curl -sf -m $REQ_MAX "$A/.well-known/restact" \
   | python3 -c "import sys,json;print('admin-checkpoint' in json.load(sys.stdin)['service']['features'])" 2>/dev/null)
 [ "$hascp" = "False" ] && ok "discovery omits admin-checkpoint on PG even when configured (B2; supports_checkpoint)" \
   || bad "checkpoint discovery: admin-checkpoint present=$hascp (want False on PG)"
 # PgStore::checkpoint refuses → POST /admin/checkpoint is non-2xx.
-cpc=$(curl -s -m 10 -o /dev/null -w '%{http_code}' -X POST -H "Authorization: Bearer $ALICE" "$A/admin/checkpoint")
+cpc=$(curl -s -m $REQ_MAX -o /dev/null -w '%{http_code}' -X POST -H "Authorization: Bearer $ALICE" "$A/admin/checkpoint")
 case "$cpc" in 2*) bad "checkpoint on PG returned $cpc (want non-2xx — unsupported)";; *) ok "POST /admin/checkpoint refused on PG (HTTP $cpc; PgStore::checkpoint)";; esac
 # Reset: state written on A is wiped cluster-wide (wipe_all + SharedState/Quota/RegState reset).
-curl -sf -m 10 -X PUT -H "Authorization: Bearer $ALICE" -H 'content-type: application/json' \
+curl -sf -m $REQ_MAX -X PUT -H "Authorization: Bearer $ALICE" -H 'content-type: application/json' \
   -d '{"k":"v"}' "$A/act/gone/1" -o /dev/null
 # The reset measured 2.6-8.3 s on a loaded box (the same with or without the readyz poll), mostly
 # the post-reset bootstrap_all (restact#381), so it gets a generous cap: a 10 s curl timeout
@@ -1319,7 +1413,7 @@ curl -sf -m 10 -X PUT -H "Authorization: Bearer $ALICE" -H 'content-type: applic
 rcode=$(curl -s -m 60 -o /dev/null -w '%{http_code}' -X POST -H "Authorization: Bearer $ALICE" "$A/admin/reset")
 rgone=""
 for _ in $(seq 1 50); do
-  c=$(curl -s -m 10 -o /dev/null -w '%{http_code}' -H "Authorization: Bearer $ALICE" "$B/act/gone/1")
+  c=$(curl -s -m $REQ_MAX -o /dev/null -w '%{http_code}' -H "Authorization: Bearer $ALICE" "$B/act/gone/1")
   [ "$c" = "404" ] && { rgone=1; break; }; sleep 0.2
 done
 { [ "$rcode" = "200" ] && [ -n "$rgone" ]; } \
@@ -1334,7 +1428,7 @@ truncate_all
 start_two RESTACT_PG_EVENT_LOG_CAP=3 || exit 2
 # 6 writes to one object -> 6 events (1 onCreate + 5 onChange), over the cap of 3.
 for i in 1 2 3 4 5 6; do
-  curl -sf -m 10 -X PUT -H "Authorization: Bearer $ALICE" -H 'content-type: application/json' \
+  curl -sf -m $REQ_MAX -X PUT -H "Authorization: Bearer $ALICE" -H 'content-type: application/json' \
     -d "{\"n\":\"$i\"}" "$A/act/kpr$$/1" -o /dev/null
 done
 # B replays exactly the newest 3 at once: no waiting for a tick (the default interval is 300 s).
@@ -1346,11 +1440,11 @@ pev=$(grep -ac '^event:' "$PF")
   && ok "the cap bounded the event_log on insert: B replays exactly $pev events (cap 3) with no prune tick" \
   || bad "bounded log: replay returned $pev events (want exactly 3); stream: $(grep -aE '^(event|id):' "$PF" | tr '\n' ' ')"
 # A quiet topic whose own event was trimmed. Its cursor at that event gets no gap; one below it gets one gap with no count.
-curl -sf -m 10 -X PUT -H "Authorization: Bearer $ALICE" -H 'content-type: application/json' -d '{"q":"1"}' "$A/act/kq$$/1" -o /dev/null
+curl -sf -m $REQ_MAX -X PUT -H "Authorization: Bearer $ALICE" -H 'content-type: application/json' -d '{"q":"1"}' "$A/act/kq$$/1" -o /dev/null
 sse_events kq$$/1
 QID=$(sed -n 's/^id: *//p' "$PF" | head -1)
 for i in 1 2 3 4 5; do   # push the quiet topic's event out of the 3-row log
-  curl -sf -m 10 -X PUT -H "Authorization: Bearer $ALICE" -H 'content-type: application/json' \
+  curl -sf -m $REQ_MAX -X PUT -H "Authorization: Bearer $ALICE" -H 'content-type: application/json' \
     -d "{\"n\":\"$i\"}" "$A/act/kpr$$/1" -o /dev/null
 done
 if [ -z "$QID" ]; then bad "quiet topic: no event id captured (the intercept did not fire; stream: $(head -c 200 "$PF" | tr "\n" " "))"; else
@@ -1380,7 +1474,7 @@ say "Phase K2: the gap for the re-creator names no count and none of the earlier
 truncate_all
 start_two RESTACT_PG_EVENT_LOG_CAP=6 || exit 2
 KD="k2del$$/1"
-KJ() { curl -sf -m 10 -X PUT -H "Authorization: Bearer $1" -H 'content-type: application/json' -d "$2" "$A/act/$KD" -o /dev/null; }
+KJ() { curl -sf -m $REQ_MAX -X PUT -H "Authorization: Bearer $1" -H 'content-type: application/json' -d "$2" "$A/act/$KD" -o /dev/null; }
 KJ "$ALICE" '{"a":"1"}'
 PF="$RUN_DIR/restact-pg-k2-sse.txt"
 sse_k2() { : > "$PF"; ( curl -N -s -m 2 -H "Authorization: Bearer $MALLORY" -H "Accept: text/event-stream" ${2:+-H "Last-Event-ID: $2"} "$B/act/$1" > "$PF" ) & wait $! 2>/dev/null; }
@@ -1409,11 +1503,11 @@ truncate_all
 start_two RESTACT_DEMO_NATIVE=1 || exit 2
 for kv in 'c 2026-03-03 note' 'a 2026-03-01 note' 'b 2026-03-02 reply'; do
   set -- $kv
-  curl -sf -m 10 -X PUT -H "Authorization: Bearer $ALICE" -H 'content-type: application/json' \
+  curl -sf -m $REQ_MAX -X PUT -H "Authorization: Bearer $ALICE" -H 'content-type: application/json' \
     -d "{\"ts\":\"$2\",\"kind\":\"$3\"}" "$A/act/qfeed/$1" -o /dev/null
 done
 # sys:query is a function → GET ?input=<json>; tails the leaf path segments in order.
-qB() { curl -gsf -m 10 -G -H "Authorization: Bearer $ALICE" --data-urlencode "input=$1" "$B/act/sys:query" \
+qB() { curl -gsf -m $REQ_MAX -G -H "Authorization: Bearer $ALICE" --data-urlencode "input=$1" "$B/act/sys:query" \
   | python3 -c "import sys,json;print(','.join(r['path'].split('/')[-1] for r in json.load(sys.stdin)['rows']))" 2>/dev/null; }
 
 asc=$(qB '{"prefix":"qfeed/","orderBy":"ts"}')
@@ -1425,7 +1519,7 @@ pred=$(qB '{"prefix":"qfeed/","orderBy":"ts","key":"kind","val":"note"}')
 
 # Keyset pagination: page 1 (limit 1) → 'a' + a next cursor; page 2 with that cursor →
 # 'b' (the PG `(order,path) > (cursor)` keyset, not OFFSET).
-p1=$(curl -gsf -m 10 -G -H "Authorization: Bearer $ALICE" --data-urlencode 'input={"prefix":"qfeed/","orderBy":"ts","limit":1}' "$B/act/sys:query")
+p1=$(curl -gsf -m $REQ_MAX -G -H "Authorization: Bearer $ALICE" --data-urlencode 'input={"prefix":"qfeed/","orderBy":"ts","limit":1}' "$B/act/sys:query")
 p1path=$(echo "$p1" | python3 -c "import sys,json;print(json.load(sys.stdin)['rows'][0]['path'].split('/')[-1])" 2>/dev/null)
 # restact#291: the continuation is ONE sealed token string (`next`), threaded back as `cursor`.
 cord=$(echo "$p1" | python3 -c "import sys,json;n=json.load(sys.stdin)['next'];print(n if isinstance(n,str) else '')" 2>/dev/null)
@@ -1434,10 +1528,10 @@ p2path=$(qB "{\"prefix\":\"qfeed/\",\"orderBy\":\"ts\",\"limit\":1,\"cursor\":\"
 [ "$p2path" = "b" ] && ok "PG query keyset cursor advances to 'b' (not OFFSET)" || bad "PG keyset page2 wrong ($p2path)"
 
 # restact#456: GET /act takes a `prefix`; the page token is bound to it across nodes.
-PT=$(curl -gs -m 10 -H "Authorization: Bearer $ALICE" "$A/act?prefix=qfeed/&pageSize=1" \
+PT=$(curl -gs -m $REQ_MAX -H "Authorization: Bearer $ALICE" "$A/act?prefix=qfeed/&pageSize=1" \
   | sed -n 's/.*"nextPageToken":"\([^"]*\)".*/\1/p')
 [ -n "$PT" ] && ok "node A issues a prefix=qfeed/ nextPageToken" || bad "node A issued no token for prefix=qfeed/&pageSize=1"
-pb=$(curl -gs -m 10 -w '\n%{http_code}' -H "Authorization: Bearer $ALICE" "$B/act?prefix=qfeed/&pageSize=1&pageToken=$PT")
+pb=$(curl -gs -m $REQ_MAX -w '\n%{http_code}' -H "Authorization: Bearer $ALICE" "$B/act?prefix=qfeed/&pageSize=1&pageToken=$PT")
 pc=${pb##*$'\n'}
 pp=$(printf '%s' "${pb%$'\n'*}" | python3 -c "import sys,json;print(','.join(o['path'] for o in json.load(sys.stdin)['objects']))" 2>/dev/null)
 { [ "$pc" = 200 ] && [ "$pp" = "qfeed/b" ]; } \
@@ -1449,10 +1543,10 @@ c=$(code_of -H "Authorization: Bearer $ALICE" "$B/act?prefix=qcol/&pageSize=1&pa
 # restact#378: PostgreSQL orders by BYTES, not by the database collation. These four leaves
 # sort differently under en_US.utf8 (ws-a, ws/A, ws/a, WS, case- and punctuation-blind).
 for leaf in WS ws-a ws/A ws/a; do
-  curl -sf -m 10 -X PUT -H "Authorization: Bearer $ALICE" -H 'content-type: application/json' \
+  curl -sf -m $REQ_MAX -X PUT -H "Authorization: Bearer $ALICE" -H 'content-type: application/json' \
     -d '{"ts":"1","kind":"x"}' "$A/act/qcol/$leaf" -o /dev/null
 done
-bytes=$(curl -gsf -m 10 -G -H "Authorization: Bearer $ALICE" --data-urlencode 'input={"prefix":"qcol/"}' "$B/act/sys:query" \
+bytes=$(curl -gsf -m $REQ_MAX -G -H "Authorization: Bearer $ALICE" --data-urlencode 'input={"prefix":"qcol/"}' "$B/act/sys:query" \
   | python3 -c "import sys,json;print(','.join(r['path'][len('qcol/'):] for r in json.load(sys.stdin)['rows']))" 2>/dev/null)
 [ "$bytes" = "WS,ws-a,ws/A,ws/a" ] \
   && ok "PG sys:query orders by bytes (WS, ws-a, ws/A, ws/a)" \
@@ -1464,16 +1558,16 @@ bytes=$(curl -gsf -m 10 -G -H "Authorization: Bearer $ALICE" --data-urlencode 'i
 # cursor issued by node A is accepted by node B, a forged one is refused, and the key survives a
 # restart of every node. Reuses Phase L's `qfeed/*` objects and its two native-verb nodes.
 say "Phase L2: sealed page tokens across nodes (host_keys; restact#291)"
-LT=$(curl -gs -m 10 -H "Authorization: Bearer $ALICE" "$A/act?pageSize=1" | sed -n 's/.*"nextPageToken":"\([^"]*\)".*/\1/p')
+LT=$(curl -gs -m $REQ_MAX -H "Authorization: Bearer $ALICE" "$A/act?pageSize=1" | sed -n 's/.*"nextPageToken":"\([^"]*\)".*/\1/p')
 [ -n "$LT" ] && ok "node A issues a listing nextPageToken" || bad "node A issued no nextPageToken"
 c=$(code_of -H "Authorization: Bearer $ALICE" "$B/act?pageSize=1&pageToken=$LT")
 [ "$c" = 200 ] && ok "a listing token issued by A is accepted by B ($c)" || bad "listing token from A refused by B (HTTP $c)"
 c=$(code_of -H "Authorization: Bearer $ALICE" "$B/act?pageSize=1&pageToken=qfeed/a")
 [ "$c" = 400 ] && ok "a forged listing token on B is refused ($c)" || bad "forged listing token on B got HTTP $c (want 400)"
-QN=$(curl -gs -m 10 -G -H "Authorization: Bearer $ALICE" --data-urlencode 'input={"prefix":"qfeed/","orderBy":"ts","limit":1}' "$A/act/sys:query" \
+QN=$(curl -gs -m $REQ_MAX -G -H "Authorization: Bearer $ALICE" --data-urlencode 'input={"prefix":"qfeed/","orderBy":"ts","limit":1}' "$A/act/sys:query" \
   | python3 -c "import sys,json;n=json.load(sys.stdin)['next'];print(n if isinstance(n,str) else '')" 2>/dev/null)
 [ -n "$QN" ] && ok "node A issues a sys:query token" || bad "node A issued no sys:query token string"
-q2=$(curl -gs -m 10 -G -H "Authorization: Bearer $ALICE" --data-urlencode "input={\"prefix\":\"qfeed/\",\"orderBy\":\"ts\",\"limit\":1,\"cursor\":\"$QN\"}" "$B/act/sys:query" \
+q2=$(curl -gs -m $REQ_MAX -G -H "Authorization: Bearer $ALICE" --data-urlencode "input={\"prefix\":\"qfeed/\",\"orderBy\":\"ts\",\"limit\":1,\"cursor\":\"$QN\"}" "$B/act/sys:query" \
   | python3 -c "import sys,json;print(','.join(r['path'].split('/')[-1] for r in json.load(sys.stdin)['rows']))" 2>/dev/null)
 [ "$q2" = "b" ] && ok "a sys:query token issued by A continues on B (-> 'b')" || bad "sys:query token from A on B returned '$q2' (want b)"
 c=$(code_of -g -G -H "Authorization: Bearer $ALICE" --data-urlencode 'input={"prefix":"qfeed/","orderBy":"ts","limit":1,"cursor":"garbage"}' "$B/act/sys:query")
@@ -1494,7 +1588,7 @@ start_two RESTACT_DEMO_NATIVE=1 || exit 2   # restart BOTH nodes, no truncate
 for node in "$A" "$B"; do
   c=$(code_of -H "Authorization: Bearer $ALICE" "$node/act?pageSize=1&pageToken=$LT")
   [ "$c" = 200 ] && ok "the pre-restart listing token is accepted by $node after a full restart ($c)" || bad "pre-restart token refused by $node (HTTP $c)"
-  pw=$(curl -sf -m 30 -H "Authorization: Bearer $ALICE" "$node/act/whoami:me" | python3 -c "$SUBJ_PY" 2>/dev/null)
+  pw=$(curl -sf -m $REQ_MAX -H "Authorization: Bearer $ALICE" "$node/act/whoami:me" | python3 -c "$SUBJ_PY" 2>/dev/null)
   [ -n "$pwA" ] && [ "$pw" = "$pwA" ] && ok "$node reads alice as the same identifier after a full restart (shared key)" || bad "$node read '$pw', earlier '$pwA'"
 done
 
@@ -1510,9 +1604,9 @@ done
 say "Phase M: readers:<path> evaluated live across nodes (ADR-0108 D7)"
 truncate_all
 start_two || exit 2
-rdput() { curl -s -m 10 -o /dev/null -w '%{http_code}' -X PUT -H "Authorization: Bearer $ALICE" -H 'content-type: application/json' \
+rdput() { curl -s -m $REQ_MAX -o /dev/null -w '%{http_code}' -X PUT -H "Authorization: Bearer $ALICE" -H 'content-type: application/json' \
   -d "{\"n\":\"1\",\"\$policy\":{\"read\":$1,\"write\":[\"owner\"],\"delete\":[\"owner\"]}}" "$A/act/rdpg/ws"; }
-rdpost() { curl -s -m 10 -o /dev/null -w '%{http_code}' -X POST -H "Authorization: Bearer $2" --data-binary 'x' "$1/act/rdpg:run"; }
+rdpost() { curl -s -m $REQ_MAX -o /dev/null -w '%{http_code}' -X POST -H "Authorization: Bearer $2" --data-binary 'x' "$1/act/rdpg:run"; }
 rdsetup=1
 c=$(rdput '["owner"]'); case "$c" in 2??) ;; *) bad "Phase M setup: rdpg/ws PUT on A got HTTP $c (want 2xx)"; rdsetup="";; esac
 hreq -X POST -H "Authorization: Bearer $ALICE" -H 'Content-Type: text/javascript' \
@@ -1524,13 +1618,13 @@ hreq -X PUT -H "Authorization: Bearer $ALICE" -H 'content-type: application/json
 setup_ok "Phase M setup: PUT rdpg:run/policy on A" || rdsetup=""
 # Wait for B to hold the verb's readers: policy (not merely the deploy: alice owns the verb and
 # is admitted under the born-owner-only policy too, so an invoke by alice proves nothing).
-rdpol() { curl -s -m 10 -H "Authorization: Bearer $ALICE" "$B/act/rdpg:run/policy" | grep -c 'readers:rdpg/ws'; }
+rdpol() { curl -s -m $REQ_MAX -H "Authorization: Bearer $ALICE" "$B/act/rdpg:run/policy" | grep -c 'readers:rdpg/ws'; }
 if [ -z "$rdsetup" ]; then
   echo "Phase M: setup on A failed (see FAIL lines above); skipping the cross-node assertions"
 elif ! poll_ge 1 rdpol; then
   bad "readers setup: B never held the readers:rdpg/ws execute policy (${POLL_CAP}s; last count '$POLL_GOT')"
-  echo "  B GET /act/rdpg:run/policy: HTTP $(code_of -H "Authorization: Bearer $ALICE" "$B/act/rdpg:run/policy") body: $(curl -s -m 10 -H "Authorization: Bearer $ALICE" "$B/act/rdpg:run/policy" | tr '\n' ' ' | cut -c1-400)"
-  echo "  A GET /act/rdpg:run/policy: $(curl -s -m 10 -H "Authorization: Bearer $ALICE" "$A/act/rdpg:run/policy" | tr '\n' ' ' | cut -c1-400)"
+  echo "  B GET /act/rdpg:run/policy: HTTP $(code_of -H "Authorization: Bearer $ALICE" "$B/act/rdpg:run/policy") body: $(curl -s -m $REQ_MAX -H "Authorization: Bearer $ALICE" "$B/act/rdpg:run/policy" | tr '\n' ' ' | cut -c1-400)"
+  echo "  A GET /act/rdpg:run/policy: $(curl -s -m $REQ_MAX -H "Authorization: Bearer $ALICE" "$A/act/rdpg:run/policy" | tr '\n' ' ' | cut -c1-400)"
   for lg in "$LOGA" "$LOGB"; do
     echo "  $lg (NOTIFY|LISTEN|reload|reconcile|warn, last 20):"
     grep -aiE 'NOTIFY|LISTEN|reload|reconcile|warn' "$lg" 2>/dev/null | tail -20 | cut -c1-300 | sed 's/^/    /'
@@ -1579,12 +1673,12 @@ else
     "$A/act/modules?verb=tools:rdat&kind=action&lang=text/javascript&exec=public&$WALL")
   [ "$c" = 201 ] && ok "deploy tools:rdat on A ($c)" || bad "deploy tools:rdat: HTTP $c (want 201)"
   # The deploy reaches B through the control plane (eventually consistent): wait for it.
-  rdat_b() { curl -s -m 20 -X POST -H "Authorization: Bearer $ALICE" --data-binary 'media/atcap' "$B/act/tools:rdat"; }
+  rdat_b() { curl -s -m $REQ_MAX -X POST -H "Authorization: Bearer $ALICE" --data-binary 'media/atcap' "$B/act/tools:rdat"; }
   poll_eq "image/png:$CAP" rdat_b && ok "node B: a script verb reads the at-cap value whole" \
     || bad "node B at-cap read: got '${POLL_GOT:0:200}' (want image/png:$CAP)"
   c=$(code_of -X POST -H "Authorization: Bearer $ALICE" --data-binary 'media/over' "$B/act/tools:rdat")
   [ "$c" = 507 ] && ok "node B: one byte over is refused 507 ($c)" || bad "node B one-over read: HTTP $c (want 507)"
-  out=$(curl -s -m 20 -X POST -H "Authorization: Bearer $ALICE" --data-binary 'media/over' "$A/act/tools:rdat")
+  out=$(curl -s -m $REQ_MAX -X POST -H "Authorization: Bearer $ALICE" --data-binary 'media/over' "$A/act/tools:rdat")
   case "$out" in *memory-limit*) ok "node A: the 507 names memory-limit" ;; *) bad "node A one-over body: ${out:0:300}" ;; esac
   case "$out" in *6291456*) ok "node A: the 507 names the limit" ;; *) bad "node A one-over body lacks the limit: ${out:0:300}" ;; esac
   case "$out" in *"compiled verb"*) ok "node A: the 507 points at compiled verbs" ;; *) bad "node A one-over body lacks the pointer: ${out:0:300}" ;; esac
@@ -1635,7 +1729,7 @@ fi
 # its stream opened but lost the read before the delete gets nothing; one who kept it gets the event.
 say "Phase 159: onDelete read set across nodes (SSE exact topic + subtree, storage, prune)"
 q_put() { # NODE TOKEN PATH JSON
-  curl -sf -m 10 -X PUT -H "Authorization: Bearer $2" -H 'content-type: application/json' -d "$4" "$1/act/$3" -o /dev/null
+  curl -sf -m $REQ_MAX -X PUT -H "Authorization: Bearer $2" -H 'content-type: application/json' -d "$4" "$1/act/$3" -o /dev/null
 }
 for mode in "" "RESTACT_ISOLATION=process"; do
   lbl="${mode:-in-process}"
@@ -1653,7 +1747,7 @@ for mode in "" "RESTACT_ISOLATION=process"; do
   done
   QA=$(mktemp "${TMPDIR:-/tmp}/pg159a.XXXXXX"); Q1=$(mktemp "${TMPDIR:-/tmp}/pg159b1.XXXXXX"); Q2=$(mktemp "${TMPDIR:-/tmp}/pg159b2.XXXXXX"); QT=$(mktemp "${TMPDIR:-/tmp}/pg159t.XXXXXX")
   QPIDS=()
-  sse() { curl -gsN -m 40 -H "Authorization: Bearer $1" -H 'Accept: text/event-stream' "$B/act/$2" >"$3" 2>/dev/null & QPIDS+=($!); }
+  sse() { curl -gsN -m $STREAM_MAX -H "Authorization: Bearer $1" -H 'Accept: text/event-stream' "$B/act/$2" >"$3" 2>/dev/null & QPIDS+=($!); }
   sse "$ALICE" "$D/1" "$QA"; sse "$BOBT" "$D/1" "$Q1"; sse "$BOBT" "$D/2" "$Q2"; sse "$BOBT" "$TR?scope=subtree" "$QT"
   # An exact-topic stream is open once B has replayed the object's onCreate to it; the subtree stream has no replay, so it gets a settle.
   for f in "$QA" "$Q1" "$Q2"; do poll_file_has "$f" '^event: onCreate' || bad "[$lbl] 159: a stream on B never opened (got: $(tr '\n' ' ' <"$f" | cut -c1-200))"; done
@@ -1801,8 +1895,8 @@ else
     # B sees what A registered (the notified path works), and its registration LISTEN is up.
     seen() { # B's view: "<sub listed> <schedule listed> <added listed>"
       local s c
-      s=$(curl -sf -m 10 -H "$QH" "$B/act/subscriptions" | python3 -c "import sys,json;ids=[r.get('id') for r in json.load(sys.stdin).get('subscriptions',[])];print(('$qsub' in ids)+0,('$qnew' in ids)+0)" 2>/dev/null) || return 0
-      c=$(curl -sf -m 10 -H "$QH" "$B/act/schedules" | python3 -c "import sys,json;print((('$qsch') in [r.get('id') for r in json.load(sys.stdin).get('schedules',[])])+0)" 2>/dev/null) || return 0
+      s=$(curl -sf -m $REQ_MAX -H "$QH" "$B/act/subscriptions" | python3 -c "import sys,json;ids=[r.get('id') for r in json.load(sys.stdin).get('subscriptions',[])];print(('$qsub' in ids)+0,('$qnew' in ids)+0)" 2>/dev/null) || return 0
+      c=$(curl -sf -m $REQ_MAX -H "$QH" "$B/act/schedules" | python3 -c "import sys,json;print((('$qsch') in [r.get('id') for r in json.load(sys.stdin).get('schedules',[])])+0)" 2>/dev/null) || return 0
       echo "${s% *} $c ${s#* }"
     }
     poll_eq "1 1 0" seen || { bad "Q ($sub) setup: B never listed A's subscription and schedule (got '$POLL_GOT')"; continue; }
@@ -1853,7 +1947,7 @@ for n in 1 2; do
 done
 c=$(rput "$B" "$RU0" "$RTAG/b3"); [ "$c" = 201 ] && ok "R: node B creates the third object (HTTP $c)" || bad "R: node B creation: HTTP $c"
 for node in "$A" "$B"; do
-  r=$(curl -s -i -m 10 -X PUT -H "Authorization: Bearer $(mint "$RU0")" -H "$RJ" -d '{"k":"v"}' "$node/act/$RTAG/over" | tr -d '\r')
+  r=$(curl -s -i -m $REQ_MAX -X PUT -H "Authorization: Bearer $(mint "$RU0")" -H "$RJ" -d '{"k":"v"}' "$node/act/$RTAG/over" | tr -d '\r')
   case "$r" in HTTP/*" 429"*) ok "R: the fourth creation on $node is 429";; *) bad "R: the fourth creation on $node: $(printf '%s' "$r" | head -1)";; esac
   case "$r" in *'"restact_code":"quota"'*) ok "R: ... with code quota";; *) bad "R: ... without the quota code: $(printf '%s' "$r" | tail -1)";; esac
   printf '%s' "$r" | grep -qi '^retry-after:' && bad "R: ... a Retry-After on $node" || ok "R: ... no Retry-After"
@@ -1881,6 +1975,91 @@ for r in 1 2 3 4 5 6; do
 done
 [ "$RACE_BAD" = 0 ] && ok "R: of two racing creations for the last slot exactly one wins, in all $RACE_OK rounds" \
   || bad "R: $RACE_BAD of 6 rounds did not end with exactly one winner and one 429"
+
+# A swap beside the bound object's pending creation: the pending one holds a slot, and a swap on the bound
+# object itself does not take a second.
+if [ -f examples/js-runner/target/wasm32-wasip2/release/js_runner.wasm ]; then
+  RSW='function invoke(i){ obj.set("k","v"); try { obj.setAtIf("'"$RTAG"'/sw-to/" + i,"k","s",undefined); return "swapped"; } catch(e){ return "caught:" + (String(e && e.message).indexOf("quota") >= 0 ? "quota" : String(e && e.message)); } }'
+  ROWN='function invoke(i){ if (i.indexOf("set-") === 0) obj.set("k","v"); obj.setAtIf(obj.path(),"q","s",undefined); return "swapped"; }'
+  for v in go own; do
+    case "$v" in go) src="$RSW" ;; own) src="$ROWN" ;; esac
+    hreq -X POST -H "Authorization: Bearer $ALICE" -H 'Content-Type: text/javascript' --data-binary "$src" \
+      "$A/act/modules?verb=$RTAG/sw/%7Bid%7D:$v&kind=action&exec=public&object=allow&lang=text/javascript&$WALL"
+    setup_ok "R: deploy $RTAG/sw/{id}:$v"
+  done
+  rsw_call() { # rsw_call <label> <subject> <id>:<verb> <input> <want-output>
+    hreq -X POST -H "Authorization: Bearer $(mint "$2")" --data-binary "$4" "$A/act/$RTAG/sw/$3"
+    [ "$HCODE" = 200 ] && case "$HBODY" in *"$5"*) ok "R: $1"; return ;; esac
+    bad "R: $1: HTTP $HCODE body='$HBODY' (want 200 $5)"
+  }
+  rsw_has() { # rsw_has <label> <subject> <path> <want-member>
+    hreq -H "Authorization: Bearer $(mint "$2")" "$A/act/$RTAG/$3"
+    case "$HBODY" in *"$4"*) ok "R: $1" ;; *) bad "R: $1: HTTP $HCODE body='$HBODY' (want $4)" ;; esac
+  }
+  # Each subject holds two of its three slots first.
+  for s in c s n; do
+    for n in 1 2; do
+      c=$(rput "$A" "sw$s$RTAG" "$RTAG/held/$s$n"); [ "$c" = 201 ] && ok "R: swap subject $s holds object $n" || bad "R: swap subject $s, object $n: HTTP $c"
+    done
+  done
+  rsw_call "one slot left: a swap creating a second object is refused at the call" "swc$RTAG" c:go c caught:quota
+  c=$(code_of -H "Authorization: Bearer $(mint "swc$RTAG")" "$A/act/$RTAG/sw-to/c")
+  [ "$c" = 404 ] && ok "R: ... the swap stored nothing" || bad "R: the refused swap left an object (HTTP $c)"
+  rsw_has "... and the bound object is stored" "swc$RTAG" sw/c '"k":"v"'
+  rsw_call "one slot left: set then a swap on the bound object is admitted" "sws$RTAG" s:own set- swapped
+  rsw_has "... the swapped member is stored" "sws$RTAG" sw/s '"q":"s"'
+  rsw_has "... and the set one" "sws$RTAG" sw/s '"k":"v"'
+  rsw_call "one slot left: a swap alone creates the bound object" "swn$RTAG" n:own swap swapped
+  rsw_has "... which is stored" "swn$RTAG" sw/n '"q":"s"'
+
+  # A bound write over a cap answers a caller who may not read the object as at an absent path. The verb
+  # returns the code it caught, so the refusal is the call's own; raw-set leaves the refusal uncaught.
+  RLIM='function invoke(i){ if (i === "raw-set") { obj.set("k","v"); return "stored"; } try {
+    if (i === "set") obj.set("k","v");
+    else if (i === "set-at") obj.setAt(obj.path(),"k","v");
+    else if (i === "set-subject") obj.setSubject("k");
+    else if (i === "big-set") obj.set("k","x".repeat(1048576));
+    else if (i === "big-set-at") obj.setAt(obj.path(),"k","x".repeat(1048576));
+    else { obj.set("k","x".repeat(Number(i.split(":")[1]))); obj.setSubject("sec"); }
+    return "stored"; } catch(e){ return String(e && e.message).split("\x01")[2] || String(e); } }'
+  rlim_cell() { # rlim_cell <label> <bearer> <seeder> <open-to> <input> <want-text> [status]
+    local want="$6" st="${7:-200}" free got p what="$1: ${5%%:*}"
+    RLN=$((RLN+1)); p="$RTAG/lim$RLM"
+    hreq -X PUT -H "Authorization: Bearer $(mint "$3")" -H "$RJ" "$A/act/$p/h$RLN" \
+      -d "{\"a\":\"1\",\"\$policy\":{\"read\":[\"owner\"],\"write\":[\"$4\"],\"delete\":[\"owner\"]}}"
+    setup_ok "R: $what: seed the hidden object" || return
+    hreq -H "Authorization: Bearer $2" "$A/act/$p/h$RLN"
+    [ "$HCODE" = 404 ] && ok "R: $what: the caller cannot read it" || bad "R: $what: a read of the hidden object: HTTP $HCODE"
+    hreq -X POST -H "Authorization: Bearer $2" --data-binary "$5" "$A/act/$p/a$RLN:lim"; free="$HCODE ${HBODY//a$RLN:/@:}"
+    case "$st:$free" in "200:200 $want"|429:"429 "*"$want"*) ok "R: $what: the absent path is $want" ;; *) bad "R: $what: the absent path: '$free' (want $st $want)" ;; esac
+    hreq -X POST -H "Authorization: Bearer $2" --data-binary "$5" "$A/act/$p/h$RLN:lim"; got="$HCODE ${HBODY//h$RLN:/@:}"
+    [ "$got" = "$free" ] && ok "R: $what: the hidden object answers alike" || bad "R: $what: the hidden object: '$got', absent '$free'"
+  }
+  RLN=0
+  for mode in "" "RESTACT_ISOLATION=process"; do
+    lbl="${mode:-in-process}"; RLM=${mode:+i}
+    if [ -n "$mode" ]; then start_two "$mode" RESTACT_QUOTA_OBJECTS=3 || exit 2; fi
+    hreq -X POST -H "Authorization: Bearer $ALICE" -H 'Content-Type: text/javascript' --data-binary "$RLIM" \
+      "$A/act/modules?verb=$RTAG/lim$RLM/%7Bid%7D:lim&kind=action&exec=public&object=allow&lang=text/javascript&$WALL"
+    setup_ok "R: [$lbl] deploy the capped writer"
+    hreq -X PUT -H "Authorization: Bearer $ALICE" -H "$RJ" "$A/act/$RTAG/lim$RLM/%7Bid%7D:lim/props" \
+      -d '{"dataProperties":[{"name":"sec","acl":{"read":["owner"],"write":["owner"]}}]}'
+    setup_ok "R: [$lbl] declare sec, written by the owner"
+    rlu="lim$RLM$RTAG"
+    for n in 1 2 3; do
+      c=$(rput "$A" "$rlu" "$RTAG/held$RLM/l$n"); [ "$c" = 201 ] && ok "R: [$lbl] the capped caller holds object $n" || bad "R: [$lbl] capped caller, object $n: HTTP $c"
+    done
+    rlt=$(RESTACT_JWT_SECRET="$SECRET" ./target/debug/restactd token mint --sub "$rlu" --scope identity:disclose)
+    for op in set set-at set-subject; do rlim_cell "[$lbl] at the object limit" "$rlt" "own$op$RLM$RTAG" owner "$op" quota; done
+    rlim_cell "[$lbl] at the object limit" "$rlt" "ownraw$RLM$RTAG" owner raw-set '"restact_code":"quota"' 429
+    for op in big-set big-set-at; do rlim_cell "[$lbl] oversized" "$rlt" "own$op$RLM$RTAG" owner "$op" object-too-large; done
+    # The subject is what brings this write over the 1 MiB cap: k alone fits, the 200-byte subject beside it does not.
+    rlu="$(printf 'x%.0s' $(seq 1 200))lim$RLM$RTAG"
+    rlt=$(RESTACT_JWT_SECRET="$SECRET" ./target/debug/restactd token mint --sub "$rlu" --scope identity:disclose)
+    rlim_cell "[$lbl] oversized" "$rlt" "ownsub$RLM$RTAG" public "big-set-subject:$((1048576 - ${#rlu} - 100))" object-too-large
+  done
+elif [ "${RESTACT_REQUIRE_JS:-}" = 1 ]; then bad "JS runner not built but RESTACT_REQUIRE_JS=1"
+else echo "  (skip) JS runner not built: the swap cells of phase R"; fi
 stop_hosts
 
 # ============================================================================
@@ -1898,7 +2077,7 @@ start_two RESTACT_QUOTA_STORAGE_BYTES=100 || exit 2
 R2U="sq$R2TAG"
 c=$(r2put "$A" "$R2U" "$R2TAG/a"); [ "$c" = 201 ] && ok "R2: node A stores 60 bytes (HTTP $c)" || bad "R2: node A store: HTTP $c"
 c=$(r2put "$A" "$R2U" "$R2TAG/a"); [ "$c" = 204 ] && ok "R2: overwriting the held object on A fits (HTTP $c)" || bad "R2: overwrite on A: HTTP $c"
-r=$(curl -s -i -m 10 -X PUT -H "Authorization: Bearer $(mint "$R2U")" -H "$R2O" --data-binary @"$R2F" "$B/act/$R2TAG/b" | tr -d '\r')
+r=$(curl -s -i -m $REQ_MAX -X PUT -H "Authorization: Bearer $(mint "$R2U")" -H "$R2O" --data-binary @"$R2F" "$B/act/$R2TAG/b" | tr -d '\r')
 case "$r" in HTTP/*" 429"*) ok "R2: a second object on node B is 429 (the holdings are cluster-wide)";; *) bad "R2: second object on B: $(printf '%s' "$r" | head -1)";; esac
 case "$r" in *'"restact_code":"quota"'*) ok "R2: ... with code quota";; *) bad "R2: ... without the quota code: $(printf '%s' "$r" | tail -1)";; esac
 case "$r" in *storage*) ok "R2: ... naming storage";; *) bad "R2: ... detail does not name storage";; esac
@@ -1956,10 +2135,10 @@ fi
     [ "$c" = 201 ] && ok "[$lbl] S: deploy the setter verb" || bad "[$lbl] S: deploy setter: HTTP $c"
     c=$(code_of -X PUT "${AH[@]}" -H "$SJ" -d '{"x":"1"}' "$A/act/$ST/o1")
     [ "$c" = 201 ] && ok "[$lbl] S: create the bound object" || bad "[$lbl] S: create bound object: HTTP $c"
-    r=$(curl -gs -m 10 -w '\n%{http_code}' -X POST "${AH[@]}" -d '{"k":"kz","v":"a\u0000b"}' "$A/act/$ST/o1:setter")
+    r=$(curl -gs -m $REQ_MAX -w '\n%{http_code}' -X POST "${AH[@]}" -d '{"k":"kz","v":"a\u0000b"}' "$A/act/$ST/o1:setter")
     case "$r" in *$'\n'422) ok "[$lbl] S: a verb's set of a U+0000 value is 422 (it was 200, the write silently dropped)";; *) bad "[$lbl] S: NUL set via a verb: $(printf '%s' "$r" | tail -1) (want 422)";; esac
     case "$r" in *invalid-input*) ok "[$lbl] S: ... naming invalid-input";; *) bad "[$lbl] S: ... without invalid-input: $r";; esac
-    got=$(curl -gs -m 10 "${AH[@]}" "$A/act/$ST/o1")
+    got=$(curl -gs -m $REQ_MAX "${AH[@]}" "$A/act/$ST/o1")
     case "$got" in *'"kz"'*) bad "[$lbl] S: the refused verb write is stored: $got";; *) ok "[$lbl] S: ... and nothing named kz is stored";; esac
     # 5. an async operation whose error holds U+0000 settles (it stayed running forever). The JS runner
     #    carries the thrown message into the operation's detail, so this is the live PostgreSQL proof for
@@ -1968,9 +2147,9 @@ fi
     c=$(code_of -X POST "${AH[@]}" -H 'Content-Type: text/javascript' --data-binary "$BOOMJS" \
       "$A/act/modules?verb=$ST/%7Bid%7D:boom&kind=action&lang=text/javascript&exec=public&$WALL")
     [ "$c" = 201 ] && ok "[$lbl] S: deploy the throwing verb" || bad "[$lbl] S: deploy boom: HTTP $c"
-    loc=$(curl -gs -m 10 -D - -o /dev/null -X POST "${AH[@]}" -H 'Prefer: respond-async' -d '{"m":"a\u0000b"}' "$A/act/$ST/o1:boom" | tr -d '\r' | awk 'tolower($1)=="location:"{print $2}')
+    loc=$(curl -gs -m $REQ_MAX -D - -o /dev/null -X POST "${AH[@]}" -H 'Prefer: respond-async' -d '{"m":"a\u0000b"}' "$A/act/$ST/o1:boom" | tr -d '\r' | awk 'tolower($1)=="location:"{print $2}')
     if [ -z "$loc" ]; then bad "[$lbl] S: no operation Location from the async start"; else
-      done_=""; for _ in $(seq 1 40); do op=$(curl -gs -m 10 "${AH[@]}" "$A$loc"); case "$op" in *'"done":true'*) done_=1; break;; esac; sleep 0.25; done
+      done_=""; for _ in $(seq 1 40); do op=$(curl -gs -m $REQ_MAX "${AH[@]}" "$A$loc"); case "$op" in *'"done":true'*) done_=1; break;; esac; sleep 0.25; done
       [ -n "$done_" ] && ok "[$lbl] S: an async operation whose error held U+0000 settles" || bad "[$lbl] S: the operation never settled (got: ${op:0:300})"
       case "$op" in *'\u0000'*) bad "[$lbl] S: the recorded error still holds U+0000: ${op:0:300}";; *) ok "[$lbl] S: ... and the recorded error holds no U+0000";; esac
     fi
@@ -1978,11 +2157,11 @@ fi
     # 6. controls: other control characters, the text backslash-u0000, and a binary body with a 0x00 byte
     c=$(code_of -X PUT "${AH[@]}" -H "$SJ" -d '{"a":"x\u0001y","t":"\\u0000"}' "$A/act/$ST/ctl")
     [ "$c" = 201 ] && ok "[$lbl] S: control: U+0001 and the text backslash-u0000 are stored" || bad "[$lbl] S: control PUT: HTTP $c (want 201)"
-    got=$(curl -gs -m 10 "${AH[@]}" "$B/act/$ST/ctl")
+    got=$(curl -gs -m $REQ_MAX "${AH[@]}" "$B/act/$ST/ctl")
     case "$got" in *'"t":"\\u0000"'*) ok "[$lbl] S: ... and read back from node B";; *) bad "[$lbl] S: control read-back: $got";; esac
-    c=$(printf 'a\0b' | curl -s -m 10 -o /dev/null -w '%{http_code}' -X PUT "${AH[@]}" -H 'Content-Type: application/octet-stream' --data-binary @- "$A/act/$ST/bin")
+    c=$(printf 'a\0b' | curl -s -m $REQ_MAX -o /dev/null -w '%{http_code}' -X PUT "${AH[@]}" -H 'Content-Type: application/octet-stream' --data-binary @- "$A/act/$ST/bin")
     [ "$c" = 201 ] && ok "[$lbl] S: control: a binary body with a 0x00 byte is stored" || bad "[$lbl] S: binary control PUT: HTTP $c (want 201)"
-    n=$(curl -s -m 10 "${AH[@]}" "$B/act/$ST/bin" | wc -c | tr -d ' ')
+    n=$(curl -s -m $REQ_MAX "${AH[@]}" "$B/act/$ST/bin" | wc -c | tr -d ' ')
     [ "$n" = 3 ] && ok "[$lbl] S: ... and node B reads 3 bytes back" || bad "[$lbl] S: binary read-back is $n bytes (want 3)"
     stop_hosts
   done
@@ -2049,7 +2228,7 @@ else
   deploy_t outt:fine 'function invoke(i){ return "ok"; }' || exit 2
   poll_eq 200 code_of -H "$TH" "$B/act/outt:boom/code" || bad "T setup: outt:boom did not propagate to B"
   poll_eq 200 code_of -H "$TH" "$B/act/outt:fine/code" || bad "T setup: outt:fine did not propagate to B"
-  tjson() { curl -s -m 10 -H "$TH" "$1" | python3 -c "import sys,json
+  tjson() { curl -s -m $REQ_MAX -H "$TH" "$1" | python3 -c "import sys,json
 v=json.load(sys.stdin)
 print($2)" 2>/dev/null; }
   # A row written before outcomes existed: only the original members, inserted straight into the table.
@@ -2077,7 +2256,7 @@ print($2)" 2>/dev/null; }
       && ok "T: the failing schedule shows lastOutcome=error on $n" || bad "T: node $n shows lastOutcome '$POLL_GOT' for the failing schedule"
   done
   code=$(tjson "$A/act/schedules/$tsch" "v['lastError']['code']")
-  case "$code" in application-error|trap) ok "T: lastError.code is from the fixed vocabulary ($code)";; *) bad "T: lastError.code is '$code'";; esac
+  case "$code" in script-error) ok "T: lastError.code is from the fixed vocabulary ($code)";; *) bad "T: lastError.code is '$code'";; esac
   f1=$(tjson "$A/act/schedules/$tsch" "v['consecutiveFailures']"); sleep 4; f2=$(tjson "$A/act/schedules/$tsch" "v['consecutiveFailures']")
   d=$((f2 - f1))
   [ "$d" -ge 2 ] && [ "$d" -le 6 ] && ok "T: the streak counted once per firing cluster-wide ($f1 -> $f2 over 4s at a 1s interval)" \
@@ -2088,7 +2267,7 @@ print($2)" 2>/dev/null; }
 
   # The failing subscription records on a delivery; the ok subscription records once and then stops writing.
   xmin() { pg_sql "SELECT xmin FROM registrations WHERE id = '$1'"; }
-  put_t() { curl -s -m 10 -o /dev/null -X PUT -H "$TH" -H "$TJ" -d "{\"k\":\"$2\"}" "$A/act/$1"; }
+  put_t() { curl -s -m $REQ_MAX -o /dev/null -X PUT -H "$TH" -H "$TJ" -d "{\"k\":\"$2\"}" "$A/act/$1"; }
   put_t bellt/1 1; put_t bellt/2 1
   # Sample the baselines only once both first deliveries are recorded (never on a timer), so the later
   # comparison cannot race the delivery, the 3 s resync, or a slow runner: from here the ok row must
@@ -2115,7 +2294,7 @@ fi
 say "Phase U: the object ETag is one value across nodes and covers \$policy (ADR-0148)"
 truncate_all
 start_two || exit 2
-tetag() { curl -gs -o /dev/null -D - -m 10 -H "Authorization: Bearer $ALICE" "$1/act/etag/pg" | tr -d '\r' | awk 'tolower($1)=="etag:"{print $2}'; }
+tetag() { curl -gs -o /dev/null -D - -m $REQ_MAX -H "Authorization: Bearer $ALICE" "$1/act/etag/pg" | tr -d '\r' | awk 'tolower($1)=="etag:"{print $2}'; }
 c=$(code_of -X PUT -H "Authorization: Bearer $ALICE" -H 'Content-Type: application/json' --data '{"a":"1"}' "$A/act/etag/pg")
 [ "$c" = 201 ] && ok "U: alice creates etag/pg on A ($c)" || bad "U: create: HTTP $c (want 201)"
 TA=$(tetag "$A"); TB=$(tetag "$B")
@@ -2177,7 +2356,7 @@ t_closed() { # I1: no object this phase wrote names a blob that has no row
   [ "$n" = 0 ] && ok "V: I1 $1: every stored reference has its blob row" || bad "V: I1 $1: $n reference(s) name an absent blob ($n)"
 }
 t_put() { # <node> <path> <bytes> -> status
-  printf '%s' "$3" | curl -s -m 15 -o /dev/null -w '%{http_code}' -X PUT -H "Authorization: Bearer $ALICE" -H 'Content-Type: image/png' --data-binary @- "$1/act/$2"
+  printf '%s' "$3" | curl -s -m $REQ_MAX -o /dev/null -w '%{http_code}' -X PUT -H "Authorization: Bearer $ALICE" -H 'Content-Type: image/png' --data-binary @- "$1/act/$2"
 }
 start_two || exit 2
 # V1: written on A, overwritten through B.
@@ -2187,7 +2366,7 @@ t_blob "V1: A is stored" present "$(t_sha "$ta")"
 c=$(t_put "$B" "gct/t1" "$tb"); case "$c" in 2??) ok "V1: PUT B on node B";; *) bad "V1: PUT B: HTTP $c";; esac
 t_blob "V1: A is reclaimed by the overwrite through the other node" absent "$(t_sha "$ta")"
 t_blob "V1: B is present" present "$(t_sha "$tb")"
-got=$(curl -s -m 10 -H "Authorization: Bearer $ALICE" "$A/act/gct/t1")
+got=$(curl -s -m $REQ_MAX -H "Authorization: Bearer $ALICE" "$A/act/gct/t1")
 [ "$got" = "$tb" ] && ok "V1: node A serves B" || bad "V1: node A serves '$got'"
 t_closed "after V1"
 # V2: a delete through the other node.
@@ -2198,12 +2377,12 @@ tc="t3-$VTAG"
 t_put "$A" "gct/t3a" "$tc" >/dev/null; t_put "$B" "gct/t3b" "$tc" >/dev/null
 code_of -X DELETE -H "Authorization: Bearer $ALICE" "$B/act/gct/t3a" >/dev/null
 t_blob "V3: the shared blob stays while one path holds it" present "$(t_sha "$tc")"
-got=$(curl -s -m 10 -H "Authorization: Bearer $ALICE" "$A/act/gct/t3b"); [ "$got" = "$tc" ] && ok "V3: the other path still serves it" || bad "V3: other path serves '$got'"
+got=$(curl -s -m $REQ_MAX -H "Authorization: Bearer $ALICE" "$A/act/gct/t3b"); [ "$got" = "$tc" ] && ok "V3: the other path still serves it" || bad "V3: other path serves '$got'"
 code_of -X DELETE -H "Authorization: Bearer $ALICE" "$A/act/gct/t3b" >/dev/null
 t_blob "V3: the blob goes with the last reference" absent "$(t_sha "$tc")"
 t_closed "after V3"
 tprobe() { # <node> <verb> <body> -> response body
-  curl -s -m 20 -X POST -H "Authorization: Bearer $ALICE" --data-binary "$3" "$1/act/$2"
+  curl -s -m $REQ_MAX -X POST -H "Authorization: Bearer $ALICE" --data-binary "$3" "$1/act/$2"
 }
 if [ -n "$TOP" ]; then
   for o in t4 t5 t6; do
@@ -2308,7 +2487,7 @@ for kind in plain anchor; do
   [ "$c" = 201 ] && ok "W: a 1024-byte $kind path is created (HTTP $c)" || bad "W: $kind create at 1024 bytes: HTTP $c (want 201)"
   # The topic is readable only while the object exists: subscribe from the first event on B, then change and delete.
   PF="$RUN_DIR/wcap.txt"; : > "$PF"
-  ( curl -gN -s -m 30 "${WH[@]}" -H "Accept: text/event-stream" -H "Last-Event-ID: 0" "$B/act/$wp" > "$PF" ) & wr=$!
+  ( curl -gN -s -m $STREAM_MAX "${WH[@]}" -H "Accept: text/event-stream" -H "Last-Event-ID: 0" "$B/act/$wp" > "$PF" ) & wr=$!
   sleep 0.5
   c=$(code_of -X PUT "${WH[@]}" -H "$WJ" -d '{"k":"2"}' "$B/act/$wp")
   [ "$c" = 204 ] && ok "W: ... and changed from node B (HTTP $c)" || bad "W: $kind change at 1024 bytes on B: HTTP $c (want 204)"
@@ -2327,7 +2506,7 @@ for kind in plain anchor; do
 done
 wl=$(wpath "wcap$$-over" 1025)
 for node in "$A" "$B"; do
-  r=$(curl -gs -m 10 -w '\n%{http_code}' -X PUT "${WH[@]}" -H "$WJ" -d '{"k":"1"}' "$node/act/$wl")
+  r=$(curl -gs -m $REQ_MAX -w '\n%{http_code}' -X PUT "${WH[@]}" -H "$WJ" -d '{"k":"1"}' "$node/act/$wl")
   case "$r" in *$'\n'400) ok "W: a 1025-byte path is 400 on $node";; *) bad "W: 1025-byte PUT on $node: $(printf '%s' "$r" | tail -1) (want 400)";; esac
   case "$r" in *invalid-input*1024*|*1024*invalid-input*) ok "W: ... invalid-input naming the cap";; *) bad "W: refusal does not name invalid-input and 1024: ${r:0:200}";; esac
 done
@@ -2357,7 +2536,7 @@ else
       "$node/act/modules?verb=$route&kind=function&lang=text/javascript&$WALL"
   }
   x_policy_code() { code_of -H "Authorization: Bearer $ALICE" "$1/act/$2/policy"; }
-  x_policy_body() { curl -s -m 10 -H "Authorization: Bearer $ALICE" "$1/act/$2/policy"; }
+  x_policy_body() { curl -s -m $REQ_MAX -H "Authorization: Bearer $ALICE" "$1/act/$2/policy"; }
   x_policy_lists_bob() { x_policy_body "$1" "$2" | grep -q 'sub:bob' && echo yes || echo no; }
 
   # X/hijack: bob's write grant is revoked in the store with no notification; B still lists it.
@@ -2424,7 +2603,7 @@ else
   y_sig() { printf 'sha256=%s' "$(openssl dgst -sha256 -hmac "$Y_KEY" "$1" | sed 's/^.*= //')"; }
   # y_deliver NODE ROUTE BODYFILE -> sets YS (status), YH (lowercased headers), YB (body)
   y_deliver() {
-    local out; out=$(curl -gs -m 40 -D "$RUN_DIR/y.h" -w '\n%{http_code}' -X POST -H 'Content-Type: application/json' \
+    local out; out=$(curl -gs -m $REQ_MAX -D "$RUN_DIR/y.h" -w '\n%{http_code}' -X POST -H 'Content-Type: application/json' \
       -H "x-hub-signature-256: $(y_sig "$3")" --data-binary @"$3" "$1/act/$2")
     YS=${out##*$'\n'}; YB=${out%$'\n'*}; YH=$(tr '[:upper:]' '[:lower:]' < "$RUN_DIR/y.h" | tr -d '\r')
   }
@@ -2453,7 +2632,7 @@ else
   [ "$YS" = 200 ] && ok "Phase Y: the same delivery on node B answers 200" || bad "Phase Y: the same delivery on B: HTTP $YS $YB"
   case "$YH" in *'restact-webhook-replay: 1'*) ok "Phase Y: ... as a replay (accepted on A, replayed on B)";; *) bad "Phase Y: node B ran a delivery node A accepted (no Restact-Webhook-Replay: 1 in: $YH / $YB)";; esac
   [ -z "$YB" ] && ok "Phase Y: ... with an empty body" || bad "Phase Y: the replay's body must be empty, got '$YB'"
-  n=$(curl -sf -m 10 -H "Authorization: Bearer $ALICE" "$A/act/ydone" | sed -n 's/.*"n":"\{0,1\}\([0-9][0-9]*\).*/\1/p')
+  n=$(curl -sf -m $REQ_MAX -H "Authorization: Bearer $ALICE" "$A/act/ydone" | sed -n 's/.*"n":"\{0,1\}\([0-9][0-9]*\).*/\1/p')
   [ "$n" = 1 ] && ok "Phase Y: the verb ran once across both nodes" || bad "Phase Y: the verb ran '$n' times (want 1)"
 
   c=$(y_secret yflight); case "$c" in 2??) ;; *) bad "Phase Y setup: PUT key yflight: HTTP $c";; esac
@@ -2467,6 +2646,8 @@ else
   [ ! -s "$RUN_DIR/y.first" ] && ok "Phase Y: the first delivery is still running on A (the hold is real)" || bad "Phase Y: the first delivery had already answered $(cat "$RUN_DIR/y.first"); the 409 proves nothing"
   y_deliver "$B" yflight:recv "$RUN_DIR/y.flight"
   [ "$YS" = 409 ] && ok "Phase Y: the same delivery on node B while A runs it is 409 ($YS)" || bad "Phase Y: the in-flight delivery on B: HTTP $YS $YB (want 409)"
+  case "$YB" in *'"restact_code":"request-in-flight"'*) ok "Phase Y: ... as request-in-flight";; *) bad "Phase Y: the in-flight delivery's code: $YB (want request-in-flight)";; esac
+  printf '%s\n' "$YH" | tr -d '\r' | grep -qix 'retry-after: 1' && ok "Phase Y: ... with Retry-After: 1" || bad "Phase Y: no Retry-After: 1 in: $YH"
   code_of -X PUT -H "Authorization: Bearer $ALICE" -H 'Content-Type: application/json' --data-binary '{"release":"1"}' "$A/act/yflight" >/dev/null
   wait "$yfp"
   [ "$(cat "$RUN_DIR/y.first")" = 200 ] && ok "Phase Y: the first delivery commits once released" || bad "Phase Y: the first delivery answered '$(cat "$RUN_DIR/y.first")'"
@@ -2479,7 +2660,7 @@ truncate_all
 Z_SEC="$RUN_DIR/z-sec"; mkdir -p "$Z_SEC"; chmod 700 "$Z_SEC"; printf '{}' > "$Z_SEC/secrets.json"; chmod 600 "$Z_SEC/secrets.json"
 start_two RESTACT_SECRETS_URL="file:$Z_SEC/secrets.json" RESTACT_SECRETS_MOUNT='ws/{ws}/secrets/{name}' || exit 2
 z_seal() { # NODE NAME BODY -> the response body, a newline, the status
-  curl -s -m 20 -w '\n%{http_code}' -X POST -H "Authorization: Bearer $ALICE" -H 'Content-Type: application/json' \
+  curl -s -m $REQ_MAX -w '\n%{http_code}' -X POST -H "Authorization: Bearer $ALICE" -H 'Content-Type: application/json' \
     --data-binary "$3" "$1/act/ws/1/secrets/$2:seal"
 }
 z_version() { printf '%s' "$1" | sed -n 's/.*"version" *: *"\([^"]*\)".*/\1/p'; }

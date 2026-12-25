@@ -11,7 +11,15 @@ use crate::sync::LockExt as _;
 use axum::http::HeaderName;
 
 use crate::claim_limiter::Admission;
-use crate::shared_state::{IdemOutcome, OpCreate, OperationView};
+use crate::delegation::Delegation;
+use crate::failure::Failure;
+use crate::http_util::{
+    claim_unavailable_problem, failed_verb_problem, request_in_flight_problem, restact_status_for, ItemId,
+};
+use crate::http_verb::webhook::account::CostAccount;
+use crate::management::{may_replace_code, may_replace_code_in};
+use crate::query_params::ParsedQuery;
+use crate::shared_state::{IdemOutcome, OpCreate, OpError, OperationView};
 
 /// A 128-bit unguessable token (URL-safe base64) — the unpredictable suffix of an
 /// async-operation id (M3). `getrandom` reads the OS CSPRNG; on the (practically
@@ -205,6 +213,55 @@ where
     .await
 }
 
+fn actor_of(delegation: &Option<Delegation>) -> Option<String> {
+    delegation.as_ref().map(|d| d.actor.clone())
+}
+
+/// A failed run, with the `restact_failure` member its caller may read.
+struct Failed {
+    error: InvokeError,
+    member: Option<serde_json::Value>,
+}
+
+/// Text made on lent authority stays with the owner who lent it, after a reown too (ADR-0214).
+fn lender_admits(principal: &Principal, failure: &Failure) -> bool {
+    !failure.placed().2 || crate::policy::Subject::Owner.matches(principal, failure.owner())
+}
+
+impl Failed {
+    /// The authority test reads the store, so it has a blocking hop of its own, after the run has given its wasm
+    /// permit back. The caller's in-flight slot is held until the test ends.
+    async fn tested(
+        state: &Arc<AppState>,
+        principal: &Principal,
+        delegation: Option<Delegation>,
+        slot: Option<crate::principal_inflight::Slot>,
+        error: InvokeError,
+    ) -> Self {
+        let InvokeError::VerbFailed(failure) = &error else {
+            return Self { error, member: None };
+        };
+        let Some(member) = failure.member().filter(|_| lender_admits(principal, failure)) else {
+            return Self { error, member: None };
+        };
+        let (st, principal, failure) = (state.clone(), principal.clone(), failure.clone());
+        let admitted = hop_holding(slot, move || {
+            let (route, code_sha, lent) = failure.placed();
+            may_replace_code(&st, &principal, &delegation, route, code_sha, lent)
+        })
+        .await;
+        // A test that did not finish admits nobody.
+        Self { error, member: matches!(admitted, Ok(true)).then_some(member) }
+    }
+
+    fn into_problem(self, route: &str) -> Response {
+        match (self.error, self.member) {
+            (InvokeError::VerbFailed(failure), Some(member)) => failed_verb_problem(route, &failure, member),
+            (error, _) => invoke_error_to_problem(route, error),
+        }
+    }
+}
+
 /// Invoke a verb (runs on the blocking pool; enforces method/kind, policy, and
 /// quota inside the executor).
 #[allow(clippy::too_many_arguments)]
@@ -218,12 +275,17 @@ pub(crate) async fn invoke_op(
     // handed any (the handler refuses them first).
     pre: Preconditions,
     headers: Vec<(String, String)>,
-    // ADR-0109: the delegation actor of the request, if it ran under one (D6 a).
-    actor: Option<String>,
+    // The request's own delegation: its actor stamps the call tree's writes (ADR-0109 D6 a), and a failure's
+    // text is tested with it (ADR-0214).
+    delegation: Option<Delegation>,
     // ADR-0187: the request's write scope, if it carried one; it bounds every write of the call tree.
     write_scope: Option<Arc<crate::write_scope::WriteScope>>,
     // When the request ends; a first-use compile of a stored component stops by it (ADR-0164 D4).
     deadline: Option<std::time::Instant>,
+    // The request's decoded query: admitted against the verb after the execute, kind and quota checks.
+    query: Arc<crate::query_params::ParsedQuery>,
+    // A `GET` of the bare object path, answered by this accessor.
+    bare_read: bool,
 ) -> Response {
     let input = body.to_vec();
     let st = state.clone();
@@ -233,7 +295,9 @@ pub(crate) async fn invoke_op(
     // also collects the ADR-0083 read-set (§"half 1"), which `produced_response`
     // reads back after the invocation to emit `Restact-Read-Set`(`-Coarse`).
     let method = if required == VerbKind::Function { "GET" } else { "POST" };
-    let reqctx = std::sync::Arc::new(crate::request::RequestContext::new(method, headers));
+    let mut reqctx = crate::request::RequestContext::new(method, headers);
+    reqctx.bare_read = bare_read;
+    let reqctx = std::sync::Arc::new(reqctx);
     let reqctx2 = reqctx.clone();
     // ADR-0083's disclosure filter runs against the REQUESTING principal — clone
     // before `principal` moves into the blocking closure below (a `runs_as=owner`
@@ -244,9 +308,14 @@ pub(crate) async fn invoke_op(
         Ok(s) => s,
         Err(r) => return r,
     };
+    let actor = actor_of(&delegation);
     let result = run_wasm_blocking(&state.wasm_limiter, move || {
-        let _slot = slot;
-        crate::request::with_request(reqctx2, || {
+        let account = CostAccount::principal(principal.label());
+        let res = crate::request::with_request(reqctx2, || {
+            // Inside the request scope: the check and the run's execute gate share one `readers:` lookup (ADR-0108 D7).
+            if let Some(e) = st.exec.query_refusal(&route2, required, &principal, &account, &query) {
+                return Err(e);
+            }
             crate::delegation::with_invoke_delegated(actor.is_some(), || {
                 crate::delegation::with_invoke_actor(actor, || {
                     crate::write_scope::with_invoke_write_scope(write_scope, || {
@@ -256,9 +325,15 @@ pub(crate) async fn invoke_op(
                     })
                 })
             })
-        })
+        });
+        (res, slot)
     })
     .await;
+    let result = match result {
+        Ok((Ok(bytes), _)) => Ok(Ok(bytes)),
+        Ok((Err(error), slot)) => Ok(Err(Failed::tested(state, &requesting_principal, delegation, slot, error).await)),
+        Err(join) => Err(join),
+    };
     #[cfg(test)]
     crate::tests::http_tests::after_run_seam(route);
     let chosen = response_media_type(&reqctx);
@@ -268,7 +343,15 @@ pub(crate) async fn invoke_op(
             // output and evaluate `If-Match` / `If-None-Match` against it: `412`,
             // `304` or `400` (review M-perf3, restact#659).
             if required == VerbKind::Function {
-                let etag = format!("\"{}\"", store::sha256_hex(&bytes));
+                // A verb that read `Accept` chose its representation by it (RFC 9110 §12.5.5): the media type
+                // is then part of the validator and `Vary` names the field.
+                let negotiated = reqctx.accept_read();
+                let etag = if negotiated {
+                    http_etag(served_media_type(chosen.as_deref()), "", "", &bytes)
+                } else {
+                    format!("\"{}\"", store::sha256_hex(&bytes))
+                };
+                let vary = HeaderValue::from_static(if negotiated { "Authorization, Accept" } else { "Authorization" });
                 match pre.evaluate_read(Some(&etag)) {
                     Ok(()) => {}
                     Err(crate::preconditions::ReadPrecondition::Invalid(m)) => {
@@ -290,7 +373,7 @@ pub(crate) async fn invoke_op(
                         // The same cache marking as the 200 below.
                         r.headers_mut()
                             .insert(axum::http::header::CACHE_CONTROL, HeaderValue::from_static("private, no-cache"));
-                        r.headers_mut().insert(axum::http::header::VARY, HeaderValue::from_static("Authorization"));
+                        r.headers_mut().insert(axum::http::header::VARY, vary);
                         return r;
                     }
                 }
@@ -311,12 +394,12 @@ pub(crate) async fn invoke_op(
                 // future opt-in to public caching.)
                 resp.headers_mut()
                     .insert(axum::http::header::CACHE_CONTROL, HeaderValue::from_static("private, no-cache"));
-                resp.headers_mut().insert(axum::http::header::VARY, HeaderValue::from_static("Authorization"));
+                resp.headers_mut().insert(axum::http::header::VARY, vary);
                 return resp;
             }
             produced_response_with_read_set(state, bytes, chosen, Some((&reqctx, &requesting_principal)))
         }
-        Ok(Err(e)) => invoke_error_to_problem(route, e),
+        Ok(Err(failed)) => failed.into_problem(route),
         Err(join) => {
             // The panic text can carry store detail, so the client gets a fixed one.
             tracing::error!(target: crate::telemetry::facade::TARGET_INVOKE, route, "execution task failed: {join}");
@@ -455,10 +538,11 @@ pub(crate) fn idempotency_key(headers: &HeaderMap, route: &str) -> Result<Option
 }
 
 /// Claim (principal, route, key) for single-flight: `Ok` is the held claim, `Err` the response for a
-/// replayed result, an in-flight repeat, a full claim table or a node that cannot take the claim now. The
-/// entry is scoped to the route so a key reused against another verb re-executes (ADR-0022). The claim is
-/// atomic inside the `SharedState` impl (a lock in-process, `INSERT ... ON CONFLICT` cross-node on
-/// PostgreSQL), so two concurrent requests with one key cannot both execute the side effect.
+/// replayed result, an in-flight repeat, a key whose first outcome is unknown, a full claim table, a store
+/// that cannot answer or a node that cannot take the claim now. The entry is scoped to the route so a key
+/// reused against another verb re-executes (ADR-0022). The claim is atomic inside the `SharedState` impl (a
+/// lock in-process, `INSERT ... ON CONFLICT` cross-node on PostgreSQL), so two concurrent requests with one
+/// key cannot both execute the side effect.
 ///
 /// The store call runs in a blocking hop that holds a claim-limiter permit, and the guard is built in the
 /// hop, so a claim the store grants has an owner even if the request is dropped mid-hop (ADR-0183).
@@ -468,13 +552,35 @@ async fn idem_gate(
     principal: &Principal,
     key: &str,
     http: bool,
+    check: Option<QueryCheck>,
 ) -> Result<IdemClaim, Box<Response>> {
     let adm = state.claim_limiter.begin(state, principal).await.map_err(|r| Box::new(r.response(route)))?;
-    idem_gate_in(state, route, principal, adm, key, http).await.map(|(claim, _adm)| claim)
+    idem_gate_in(state, route, principal, adm, key, http, check).await.map(|(claim, _adm)| claim)
+}
+
+/// A call's query and the kind it is made as, for a gate that answers without running the verb (a keyed replay).
+#[derive(Clone)]
+struct QueryCheck {
+    kind: VerbKind,
+    query: Arc<ParsedQuery>,
+}
+
+impl QueryCheck {
+    /// `None` for a query with nothing to admit, so the common call carries no check.
+    fn of(kind: VerbKind, query: &Arc<ParsedQuery>) -> Option<Self> {
+        (!query.is_trivial_for(kind)).then(|| Self { kind, query: query.clone() })
+    }
+}
+
+/// What stopped a claim hop: the query's refusal, or the claim's own outcome.
+enum ClaimStop {
+    Refused(InvokeError),
+    Outcome(IdemOutcome),
 }
 
 /// [`idem_gate`] inside an admission the caller keeps: the claim hop takes one permit, and the admission
-/// comes back with the claim so a start's second hop runs under the same slot and deadline.
+/// comes back with the claim so a start's second hop runs under the same slot and deadline. A `check` is
+/// judged in the claim hop before the claim, so a replay is never served to a call whose query is refused.
 async fn idem_gate_in(
     state: &Arc<AppState>,
     route: &str,
@@ -482,17 +588,28 @@ async fn idem_gate_in(
     adm: Admission,
     key: &str,
     http: bool,
+    check: Option<QueryCheck>,
 ) -> Result<(IdemClaim, Admission), Box<Response>> {
     let ck = format!("{}\u{0}{}\u{0}{}", principal.label(), route, key);
     let (st, ck2) = (state.clone(), ck);
-    let hop = starting_hop(adm, move || match st.shared.idem_claim(&ck2) {
-        IdemOutcome::Claimed => Ok(IdemClaim { state: st, ck: ck2, committed: false }),
-        other => Err(other),
+    let (route2, principal2) = (route.to_string(), principal.clone());
+    let hop = starting_hop(adm, move || {
+        if let Some(c) = &check {
+            let account = CostAccount::principal(principal2.label());
+            if let Some(e) = st.exec.query_refusal(&route2, c.kind, &principal2, &account, &c.query) {
+                return Err(ClaimStop::Refused(e));
+            }
+        }
+        match st.shared.idem_claim(&ck2) {
+            IdemOutcome::Claimed => Ok(IdemClaim { state: st, ck: ck2, committed: false }),
+            other => Err(ClaimStop::Outcome(other)),
+        }
     })
     .await;
     let outcome = match hop {
         Ok((Ok(claim), adm)) => return Ok((claim, adm)),
-        Ok((Err(outcome), _adm)) => outcome,
+        Ok((Err(ClaimStop::Refused(e)), _adm)) => return Err(Box::new(invoke_error_to_problem(route, e))),
+        Ok((Err(ClaimStop::Outcome(outcome)), _adm)) => outcome,
         Err(StartingHopError::Refused(r)) => return Err(Box::new(r.response(route))),
         Err(StartingHopError::Join(join)) => {
             // The panic text can carry store detail, so the client gets a fixed one.
@@ -507,12 +624,11 @@ async fn idem_gate_in(
     };
     Err(Box::new(match outcome {
         IdemOutcome::Replay(stored) => replay_response(state, route, stored, http),
-        IdemOutcome::InProgress => problem(
-            StatusCode::CONFLICT,
-            "conflict",
-            format!("a request with Idempotency-Key '{key}' is already in progress"),
-            route,
-        ),
+        IdemOutcome::InProgress => {
+            request_in_flight_problem(format!("a request with Idempotency-Key '{key}' is already in progress"), route)
+        }
+        IdemOutcome::Unavailable => claim_unavailable_problem(route),
+        IdemOutcome::Unknown => stale_claim_problem(route),
         IdemOutcome::Saturated => problem(
             StatusCode::SERVICE_UNAVAILABLE,
             "unavailable",
@@ -533,6 +649,27 @@ async fn idem_gate_in(
     }))
 }
 
+/// A key claimed for longer than the age bound. A node with other limits may still be running it, so this claims
+/// only that no outcome was recorded (ADR-0050).
+fn stale_claim_problem(route: &str) -> Response {
+    problem(
+        StatusCode::CONFLICT,
+        "conflict",
+        "the first request with this Idempotency-Key recorded no outcome; it may have run or may still be running, and this key does not run it again. Find out what happened before sending it under a new one".to_string(),
+        route,
+    )
+}
+
+/// A key whose first request may or may not have run: never run again, and no `Retry-After`.
+fn unknown_outcome_problem(route: &str) -> Response {
+    problem(
+        StatusCode::CONFLICT,
+        "conflict",
+        "the first request with this Idempotency-Key was lost before it answered and may have run; it is not run again under this key. Find out what happened before sending it under a new one".to_string(),
+        route,
+    )
+}
+
 /// The response for a stored idempotent result: the original synchronous output, the original `202` of
 /// an asynchronous start, or the unknown-outcome refusal. An unreadable record is a 500, never served
 /// as data; `http` is whether the route is an HTTP verb, which stores envelope v2.
@@ -540,13 +677,7 @@ fn replay_response(state: &Arc<AppState>, route: &str, stored: Vec<u8>, http: bo
     // ADR-0187: the record names the scope the original ran under; the replay answers with it, whatever scope (or none)
     // the replaying request carried, and a record that cannot be read is never served as though it were unscoped.
     let Some((scope, inner)) = unwrap_scoped(&stored) else {
-        tracing::error!(route, "a stored idempotent result does not parse; refusing to replay it");
-        return problem(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "internal",
-            "the stored result for this Idempotency-Key is unreadable".to_string(),
-            route,
-        );
+        return unreadable_replay(route);
     };
     let mut resp = replay_unwrapped(state, route, inner.to_vec(), http);
     resp.extensions_mut().insert(crate::write_scope::ReplayedScope(scope));
@@ -555,12 +686,13 @@ fn replay_response(state: &Arc<AppState>, route: &str, stored: Vec<u8>, http: bo
 
 fn replay_unwrapped(state: &Arc<AppState>, route: &str, stored: Vec<u8>, http: bool) -> Response {
     if stored == [ENVELOPE_UNKNOWN] {
-        return problem(
-            StatusCode::CONFLICT,
-            "conflict",
-            "the first request with this Idempotency-Key was lost before it answered and may have run; it is not run again. Send a new key to start over".to_string(),
-            route,
-        );
+        return unknown_outcome_problem(route);
+    }
+    if let Some(record) = stored.strip_prefix(&[ENVELOPE_REFUSAL]) {
+        return match decode_refusal_replay(record) {
+            Some((code, detail)) => problem(restact_status_for(code), code, detail.to_string(), route),
+            None => unreadable_replay(route),
+        };
     }
     if let Some((location, body)) = decode_async_replay(&stored) {
         let mut resp = Response::new(Body::from(body));
@@ -578,15 +710,17 @@ fn replay_unwrapped(state: &Arc<AppState>, route: &str, stored: Vec<u8>, http: b
     } else {
         decode_replay(stored).map(|(ct, bytes)| produced_response_with_read_set(state, bytes, ct, None))
     };
-    replayed.unwrap_or_else(|| {
-        tracing::error!(route, "a stored idempotent result does not parse; refusing to replay it");
-        problem(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "internal",
-            "the stored result for this Idempotency-Key is unreadable".to_string(),
-            route,
-        )
-    })
+    replayed.unwrap_or_else(|| unreadable_replay(route))
+}
+
+fn unreadable_replay(route: &str) -> Response {
+    tracing::error!(route, "a stored idempotent result does not parse; refusing to replay it");
+    problem(
+        StatusCode::INTERNAL_SERVER_ERROR,
+        "internal",
+        "the stored result for this Idempotency-Key is unreadable".to_string(),
+        route,
+    )
 }
 
 /// The first byte of a stored HTTP-verb envelope (version 2); a v1 envelope opens with the high byte of a
@@ -597,9 +731,45 @@ const ENVELOPE_V2: u8 = 2;
 const ENVELOPE_UNKNOWN: u8 = 3;
 /// A stored record whose original ran under a write scope (ADR-0187): this byte, the scope's text as a 4-byte
 /// big-endian length and the bytes, then the record as it would have been stored unscoped. No other format opens with it
-/// (a sync record opens with 0, HTTP v2 with 2, the unknown marker 3, an async start 0xff), and a record stored before
+/// (a sync record opens with 0, HTTP v2 with 2, the unknown marker 3, a stored refusal 5, an async start 0xff), and a record stored before
 /// the feature opens with one of those, so it reads as unscoped.
 const ENVELOPE_SCOPED: u8 = 4;
+/// A stored refusal of a declared property (ADR-0020): this byte, then the code and the detail, each length-prefixed.
+/// The verb never runs again under the key.
+const ENVELOPE_REFUSAL: u8 = 5;
+
+/// The codes a stored refusal may hold. No status is stored: the code names it, so a worker cannot (ADR-0147).
+const REFUSAL_CODES: [&str; 2] = ["forbidden", "property-final"];
+
+/// `None` for an error that is no property refusal, in process or as a worker reported it.
+fn encode_refusal_replay(e: &InvokeError) -> Option<Vec<u8>> {
+    let (code, detail) = match e {
+        InvokeError::Forbidden(m) => ("forbidden", m.as_str()),
+        InvokeError::PropertyFinal(m) => ("property-final", m.as_str()),
+        InvokeError::Remote { code, detail, .. } => (code.as_str(), detail.as_str()),
+        _ => return None,
+    };
+    if !REFUSAL_CODES.contains(&code) {
+        return None;
+    }
+    let mut out = vec![ENVELOPE_REFUSAL];
+    put_len_prefixed(&mut out, code.as_bytes());
+    put_len_prefixed(&mut out, detail.as_bytes());
+    Some(out)
+}
+
+/// The code and detail of a refusal record less its first byte; `None` for one cut short or holding anything else.
+fn decode_refusal_replay(mut rest: &[u8]) -> Option<(&str, &str)> {
+    fn field<'a>(b: &mut &'a [u8]) -> Option<&'a str> {
+        let n = u32::from_be_bytes(b.get(..4)?.try_into().ok()?) as usize;
+        let end = 4usize.checked_add(n)?;
+        let text = std::str::from_utf8(b.get(4..end)?).ok()?;
+        *b = b.get(end..)?;
+        Some(text)
+    }
+    let (code, detail) = (field(&mut rest)?, field(&mut rest)?);
+    (rest.is_empty() && REFUSAL_CODES.contains(&code)).then_some((code, detail))
+}
 
 /// `inner`, wrapped with the scope the original ran under; unchanged when it ran unscoped.
 fn wrap_scoped(scope: Option<&crate::write_scope::WriteScope>, inner: Vec<u8>) -> Vec<u8> {
@@ -622,8 +792,8 @@ fn unwrap_scoped(stored: &[u8]) -> Option<(Option<HeaderValue>, &[u8])> {
     Some((Some(scope.echo), &rest[4 + n..]))
 }
 
-/// Invoke an action, honoring an Idempotency-Key (F-3): a repeated key replays
-/// the original successful result instead of re-executing the side effect.
+/// Invoke an action, honoring an Idempotency-Key (F-3): a repeated key replays the original success, or its
+/// declared property's refusal, instead of re-executing the side effect.
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn invoke_action(
     state: &Arc<AppState>,
@@ -632,11 +802,11 @@ pub(crate) async fn invoke_action(
     idem: Option<String>,
     body: Bytes,
     headers: Vec<(String, String)>,
-    // ADR-0109: the delegation actor of the request, if it ran under one (D6 a).
-    actor: Option<String>,
+    delegation: Option<Delegation>,
     // ADR-0187: the request's write scope, if it carried one; it bounds every write of the call tree.
     write_scope: Option<Arc<crate::write_scope::WriteScope>>,
     deadline: Option<std::time::Instant>,
+    query: Arc<ParsedQuery>,
 ) -> Response {
     // M3: idempotency replay needs a STABLE identity, which an anonymous caller
     // does not have — every unauthenticated request shares the label "anonymous", so
@@ -651,15 +821,18 @@ pub(crate) async fn invoke_action(
             body,
             Preconditions::default(),
             headers,
-            actor,
+            delegation,
             write_scope,
             deadline,
+            query,
+            false,
         )
         .await;
     };
     // The claim moves into the blocking closure, so it outlives a dropped request for as long as the
     // verb runs.
-    let mut claim = match idem_gate(state, route, &principal, &key, false).await {
+    let check = QueryCheck::of(VerbKind::Action, &query);
+    let mut claim = match idem_gate(state, route, &principal, &key, false, check).await {
         Ok(c) => c,
         Err(resp) => return *resp,
     };
@@ -675,8 +848,8 @@ pub(crate) async fn invoke_action(
         Ok(s) => s,
         Err(r) => return refuse_after_claim(Some(claim), r).await,
     };
+    let actor = actor_of(&delegation);
     let result = run_wasm_blocking(&state.wasm_limiter, move || {
-        let _slot = slot;
         let res = crate::request::with_request(reqctx2.clone(), || {
             crate::delegation::with_invoke_delegated(actor.is_some(), || {
                 crate::delegation::with_invoke_actor(actor, || {
@@ -688,7 +861,12 @@ pub(crate) async fn invoke_action(
                 })
             })
         });
-        // A failed run records no result, so the key is released and a retry can run.
+        // A failed run records no result, so the key is released and a retry can run. A declared property's refusal
+        // is stored (ADR-0020): a write to another object may have committed before it, so a second run could repeat it.
+        let refusal = match &res {
+            Err(e) if reqctx2.property_refused() => encode_refusal_replay(e),
+            _ => None,
+        };
         match &res {
             Ok(bytes) => {
                 claim.state.shared.idem_commit(
@@ -705,17 +883,28 @@ pub(crate) async fn invoke_action(
                 claim.state.shared.idem_commit(&claim.ck, wrap_scoped(stored_scope.as_deref(), vec![ENVELOPE_UNKNOWN]));
                 claim.disarm();
             }
-            Err(_) => claim.release_inline(),
+            Err(_) => match refusal {
+                Some(stored) => {
+                    claim.state.shared.idem_commit(&claim.ck, wrap_scoped(stored_scope.as_deref(), stored));
+                    claim.disarm();
+                }
+                None => claim.release_inline(),
+            },
         }
-        res
+        (res, slot)
     })
     .await;
+    let result = match result {
+        Ok((Ok(bytes), _)) => Ok(Ok(bytes)),
+        Ok((Err(error), slot)) => Ok(Err(Failed::tested(state, &requesting_principal, delegation, slot, error).await)),
+        Err(join) => Err(join),
+    };
     #[cfg(test)]
     crate::tests::http_tests::after_run_seam(route);
     let chosen = response_media_type(&reqctx);
     match result {
         Ok(Ok(bytes)) => produced_response_with_read_set(state, bytes, chosen, Some((&reqctx, &requesting_principal))),
-        Ok(Err(e)) => invoke_error_to_problem(route, e),
+        Ok(Err(failed)) => failed.into_problem(route),
         Err(join) => {
             // The panic text can carry store detail, so the client gets a fixed one.
             tracing::error!(target: crate::telemetry::facade::TARGET_INVOKE, route, "execution task failed: {join}");
@@ -784,9 +973,11 @@ pub(crate) fn is_http_route(state: &AppState, route: &str) -> bool {
 pub(crate) fn route_entry(
     state: &AppState,
     method: &str,
+    uri: &axum::http::Uri,
     headers: &axum::http::HeaderMap,
 ) -> crate::http_verb::frame::HttpEntry {
-    let entry = crate::http_verb::frame::HttpEntry::new(method);
+    let target = uri.path_and_query().map_or("/", |p| p.as_str());
+    let entry = crate::http_verb::frame::HttpEntry::new(method).with_target(target);
     match &state.http_verbs {
         Some(cfg) => entry.with_request(headers, cfg),
         None => entry,
@@ -918,7 +1109,7 @@ fn http_verb_response(
 }
 
 /// What the blocking closure of an HTTP verb's run returns to the request future.
-type HttpRun = Result<Result<crate::http_verb::frame::HttpOutcome, InvokeError>, tokio::task::JoinError>;
+type HttpRun = Result<Result<crate::http_verb::frame::HttpOutcome, Failed>, tokio::task::JoinError>;
 
 /// Run an HTTP verb on the blocking pool under the in-flight slot and the wasm permit, with the
 /// idempotency claim (an action under a key) inside the closure beside them: a dropped request leaves it
@@ -932,7 +1123,7 @@ async fn run_http_verb(
     principal: Principal,
     body: Bytes,
     headers: Vec<(String, String)>,
-    actor: Option<String>,
+    delegation: Option<Delegation>,
     // ADR-0187: the request's write scope, if it carried one; it bounds every write of the call tree.
     write_scope: Option<Arc<crate::write_scope::WriteScope>>,
     mut claim: Option<IdemClaim>,
@@ -959,17 +1150,24 @@ async fn run_http_verb(
     let lost: Arc<std::sync::Mutex<Option<crate::webhook_replay::WebhookStart>>> =
         Arc::new(std::sync::Mutex::new(None));
     let lost2 = lost.clone();
+    let actor = actor_of(&delegation);
     let result = run_wasm_blocking(&state.wasm_limiter, move || {
-        let _slot = slot;
         // The guard lives in this closure, so a dropped request leaves the claim to the run's outcome.
         let mut webhook = webhook;
         if let Some(w) = webhook.as_mut() {
             match w.guard.state.shared.webhook_start(&w.guard.id, &w.guard.token) {
                 crate::webhook_replay::WebhookStart::Run => {}
                 other => {
-                    w.guard.settled = true;
+                    // The verb will not run, so a claim the store may still hold is given back: left pending it
+                    // would answer the sender's retry as in flight.
+                    if other == crate::webhook_replay::WebhookStart::Unavailable {
+                        w.guard.release();
+                    } else {
+                        w.guard.settled = true;
+                    }
                     *lost2.lock_safe() = Some(other);
-                    return Err(InvokeError::Unavailable("the delivery is no longer ours to run".to_string()));
+                    let error = InvokeError::Unavailable("the delivery is no longer ours to run".to_string());
+                    return (Err(error), slot);
                 }
             }
         }
@@ -1034,9 +1232,14 @@ async fn run_http_verb(
                 _ => claim.release_inline(),
             }
         }
-        res
+        (res, slot)
     })
     .await;
+    let result = match result {
+        Ok((Ok(outcome), _)) => Ok(Ok(outcome)),
+        Ok((Err(error), slot)) => Ok(Err(Failed::tested(state, &requesting_principal, delegation, slot, error).await)),
+        Err(join) => Err(join),
+    };
     #[cfg(test)]
     crate::tests::http_tests::after_run_seam(route);
     let lost = lost.lock_safe().take();
@@ -1050,11 +1253,16 @@ async fn run_http_verb(
             lost_record("replay");
             return Err(Box::new(accepted_replay_response()));
         }
-        Some(_) => {
+        Some(crate::webhook_replay::WebhookStart::InFlight) => {
             lost_record("in-flight");
             return Err(Box::new(in_flight_response(route)));
         }
-        None => {}
+        Some(crate::webhook_replay::WebhookStart::Unavailable) => {
+            let refused = crate::http_verb::webhook::verify::guard_unavailable();
+            lost_record(refused.reason);
+            return Err(Box::new(refusal_response(route, &refused)));
+        }
+        Some(crate::webhook_replay::WebhookStart::Run) | None => {}
     }
     Ok((result, reqctx, requesting_principal))
 }
@@ -1074,7 +1282,7 @@ fn http_run_response(
             let chosen = o.content_type.clone().or_else(|| reqctx.ran_produces());
             http_verb_response(state, kind, o.status, &o.headers, chosen, o.body, Some((reqctx, principal)), pre, route)
         }
-        Ok(Err(e)) => invoke_error_to_problem(route, e),
+        Ok(Err(failed)) => failed.into_problem(route),
         Err(join) => {
             tracing::error!(target: crate::telemetry::facade::TARGET_INVOKE, route, "execution task failed: {join}");
             problem(StatusCode::INTERNAL_SERVER_ERROR, "internal", "the execution task failed".to_string(), route)
@@ -1092,7 +1300,7 @@ pub(crate) async fn invoke_http_function(
     body: Bytes,
     pre: Preconditions,
     headers: Vec<(String, String)>,
-    actor: Option<String>,
+    delegation: Option<Delegation>,
     // ADR-0187: the request's write scope, if it carried one; it bounds every write of the call tree.
     write_scope: Option<Arc<crate::write_scope::WriteScope>>,
     // When the request ends; a first-use compile of a stored component stops by it (ADR-0164 D4).
@@ -1106,7 +1314,7 @@ pub(crate) async fn invoke_http_function(
         principal,
         body,
         headers,
-        actor,
+        delegation,
         write_scope,
         None,
         None,
@@ -1131,13 +1339,13 @@ pub(crate) async fn invoke_http_action(
     idem: Option<String>,
     body: Bytes,
     headers: Vec<(String, String)>,
-    actor: Option<String>,
+    delegation: Option<Delegation>,
     // ADR-0187: the request's write scope, if it carried one; it bounds every write of the call tree.
     write_scope: Option<Arc<crate::write_scope::WriteScope>>,
     // When the request ends; a first-use compile of a stored component stops by it (ADR-0164 D4).
     deadline: Option<std::time::Instant>,
 ) -> Response {
-    let (mut entry, mut principal, mut idem, mut actor) = (entry, principal, idem, actor);
+    let (mut entry, mut principal, mut idem, mut delegation) = (entry, principal, idem, delegation);
     let mut webhook = None;
     if let Some((decl, owner)) = verify_gate(state, route) {
         match webhook_pipeline(state, route, &decl, &owner, &entry, &principal, &body).await {
@@ -1146,14 +1354,23 @@ pub(crate) async fn invoke_http_action(
                 // idempotency entry; the replay guard is its only record.
                 entry = entry.with_account(run.account.clone()).with_verified();
                 principal = Principal::anonymous();
-                (idem, actor) = (None, None);
+                (idem, delegation) = (None, None);
                 webhook = Some(run);
             }
             Err(resp) => return *resp,
         }
     }
     let claim = match idem.filter(|_| !principal.is_anonymous()) {
-        Some(key) => match idem_gate(state, route, &principal, &key, true).await {
+        Some(key) => match idem_gate(
+            state,
+            route,
+            &principal,
+            &key,
+            true,
+            entry.raw_query().and_then(|q| QueryCheck::of(VerbKind::Action, q)),
+        )
+        .await
+        {
             Ok(c) => Some(c),
             Err(resp) => return *resp,
         },
@@ -1167,7 +1384,7 @@ pub(crate) async fn invoke_http_action(
         principal,
         body,
         headers,
-        actor,
+        delegation,
         write_scope,
         claim,
         webhook,
@@ -1262,7 +1479,7 @@ fn accepted_replay_response() -> Response {
 }
 
 fn in_flight_response(route: &str) -> Response {
-    problem(StatusCode::CONFLICT, "conflict", "this delivery is already being processed".to_string(), route)
+    request_in_flight_problem("this delivery is already being processed".to_string(), route)
 }
 
 /// Steps 1 to 8 of the draft's "Verifying a delivery" (ADR-0161 D17), in order. `Err` is the answer.
@@ -1304,10 +1521,9 @@ async fn webhook_pipeline(
         run_blocking_read_keeping(read_permit, move || {
             let exec_readers = crate::executors::ExecutorReaders(state.exec.as_ref());
             let readers_resolver = crate::discovery::RequestReaders::new(&exec_readers);
-            state
-                .exec
-                .verb_policy(&route)
-                .is_none_or(|p| p.allows(crate::policy::Action::Execute, &principal, &readers_resolver))
+            state.exec.verb_policy(&route).map_or(crate::policy::Decision::Admits, |p| {
+                p.allows(crate::policy::Action::Execute, &principal, &readers_resolver)
+            })
         })
         .await
     };
@@ -1324,12 +1540,13 @@ async fn webhook_pipeline(
             )));
         }
     };
-    if !allowed {
-        let e = if principal.is_anonymous() {
-            InvokeError::Unauthorized
-        } else {
-            InvokeError::Forbidden(format!("may not execute '{route}'"))
-        };
+    let refusal = match allowed {
+        crate::policy::Decision::Admits => None,
+        crate::policy::Decision::Unknown => Some(crate::wasm_exec::undecided_error()),
+        crate::policy::Decision::Refuses if principal.is_anonymous() => Some(InvokeError::Unauthorized),
+        crate::policy::Decision::Refuses => Some(InvokeError::Forbidden(format!("may not execute '{route}'"))),
+    };
+    if let Some(e) = refusal {
         return Err(Box::new(invoke_error_to_problem(route, e)));
     }
     let scheme = crate::http_verb::webhook::schemes::Scheme::from_name(&decl.scheme)
@@ -1341,7 +1558,7 @@ async fn webhook_pipeline(
         let (state, decl, route, owner) = (state.clone(), decl.clone(), route.to_string(), owner.to_string());
         run_blocking_read(read_permit, move || {
             v::check_reference(state.secrets_mount.as_deref(), &decl, &route, &owner, |r| {
-                state.exec.object_get(r, &crate::wasm_exec::registrant_principal(&owner))
+                state.exec.object_get_checked(r, &crate::wasm_exec::registrant_principal(&owner))
             })
         })
         .await
@@ -1351,6 +1568,27 @@ async fn webhook_pipeline(
     let key = v::resolve_key(cache, tag, &decl.secret, scheme).await.map_err(refuse)?;
     let mac =
         v::check_signature(&cfg.mac, cache, tag, &decl.secret, scheme, &parsed, body, key).await.map_err(refuse)?;
+    // A query the verb does not declare (a verify-gated verb declares none) is refused here, after the signature
+    // and before the replay identity is claimed, so a re-sent delivery with an added parameter is refused, not
+    // acknowledged as a replay.
+    if let Some(q) = entry.raw_query().filter(|q| !q.is_trivial_for(VerbKind::Action)) {
+        let (st, route2, principal2, q2) = (state.clone(), route.to_string(), principal.clone(), q.clone());
+        let account = crate::http_verb::webhook::account::CostAccount::webhook(owner);
+        let refused =
+            run_store_blocking(move || st.exec.query_refusal(&route2, VerbKind::Action, &principal2, &account, &q2))
+                .await;
+        match refused {
+            Ok(Some(e)) => {
+                audit("none", None);
+                return Err(Box::new(invoke_error_to_problem(route, e)));
+            }
+            Ok(None) => {}
+            Err(j) => {
+                tracing::error!(target: crate::telemetry::facade::TARGET_INVOKE, route, "query check failed: {j}");
+                return Err(refuse(v::unavailable("secret-unavailable")));
+            }
+        }
+    }
     // Step 7: the identity is the verb's defining route, never the request's spelling.
     let id = v::replay_identity(defining.as_deref().unwrap_or(route), &decl.secret, &mac);
     // On PostgreSQL the claim is a round trip, so it runs in a blocking hop holding a claim-limiter permit under
@@ -1386,6 +1624,7 @@ async fn webhook_pipeline(
             return Err(Box::new(in_flight_response(route)));
         }
         Err(WebhookClaim::Full(scope)) => return Err(refuse(v::guard_full(scope))),
+        Err(WebhookClaim::Unavailable) => return Err(refuse(v::guard_unavailable())),
         Err(WebhookClaim::Claimed(_)) => return Err(refuse(v::unavailable("secret-unavailable"))),
     };
     // Step 8: the owner's webhook account; a refusal releases the claim and waits for it.
@@ -1415,6 +1654,8 @@ struct AsyncStart {
     /// ADR-0187: the scope the start was made under; the continuation runs under it and a replay of the start names it.
     write_scope: Option<Arc<crate::write_scope::WriteScope>>,
     input: Vec<u8>,
+    /// The request's decoded query, admitted before an operation exists.
+    query: Arc<ParsedQuery>,
     claim: Option<IdemClaim>,
     /// ADR-0165 D4: the input stays charged to the body budget until the operation ends.
     charge: Option<Arc<crate::body_budget::Charge>>,
@@ -1427,7 +1668,7 @@ impl AsyncStart {
     /// spawned and the key committed in this same closure, so a request dropped mid-hop strands neither the
     /// operation nor the key. A refusal after a keyed claim releases it directly before the answer (D5).
     fn register(self) -> Response {
-        let Self { state, route, principal, actor, write_scope, input, mut claim, charge, rt } = self;
+        let Self { state, route, principal, actor, write_scope, input, query, mut claim, charge, rt } = self;
         let refuse = |claim: &mut Option<IdemClaim>, resp: Response| {
             if let Some(c) = claim.as_mut() {
                 c.release_inline();
@@ -1439,6 +1680,11 @@ impl AsyncStart {
         // is debited by the executor.
         if let Some(hit) = state.exec.quota_exceeded(principal.label()) {
             return refuse(&mut claim, invoke_error_to_problem(&route, InvokeError::Quota(hit)));
+        }
+        // A refusal here is synchronous: no operation exists and no 202 is sent.
+        let account = CostAccount::principal(principal.label());
+        if let Some(e) = state.exec.query_refusal(&route, VerbKind::Action, &principal, &account, &query) {
+            return refuse(&mut claim, invoke_error_to_problem(&route, e));
         }
         let slot = match state.principal_inflight.try_acquire(&state, &principal, &route) {
             Ok(s) => s,
@@ -1523,10 +1769,16 @@ async fn continue_operation(
         let outcome = match res {
             Ok(bytes) => Ok(bytes),
             Err(e) => {
+                // Kept beside the problem, never in it: each read tests who may see it (ADR-0214).
+                let failure = match &e {
+                    InvokeError::VerbFailed(f) => Some(Box::new((**f).clone().without_log_text())),
+                    _ => None,
+                };
                 let (s, c, d) = invoke_error_parts(e);
                 // The recorded error is persisted (jsonb on PostgreSQL, which cannot hold U+0000) and
                 // the caller already has its 202, so it cannot be refused: replace.
-                Err(problem_value(s, &c.replace('\0', "\u{FFFD}"), d.replace('\0', "\u{FFFD}"), &r))
+                let problem = problem_value(s, &c.replace('\0', "\u{FFFD}"), d.replace('\0', "\u{FFFD}"), &r);
+                Err(OpError { problem, failure })
             }
         };
         // A no-op if the op was cancelled while running (the result is discarded) or already evicted: the
@@ -1537,12 +1789,13 @@ async fn continue_operation(
     if let Err(join) = result {
         // The panic text can carry store detail, and the operation record is readable by the caller.
         tracing::error!(target: crate::telemetry::facade::TARGET_INVOKE, route, "asynchronous operation task failed: {join}");
-        let outcome = Err(problem_value(
+        let problem = problem_value(
             StatusCode::INTERNAL_SERVER_ERROR,
             "internal",
             "the execution task failed".to_string(),
             &route,
-        ));
+        );
+        let outcome = Err(OpError { problem, failure: None });
         let permit = st.claim_limiter.finish().await;
         let _ = hop_holding(permit, move || st.shared.op_settle(&id, outcome)).await;
     }
@@ -1550,16 +1803,18 @@ async fn continue_operation(
 
 /// Start an asynchronous action (F-4, AIP-151): register an operation, run the
 /// verb in the background, and respond 202 + Location + the accepted body.
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn start_async(
     state: &Arc<AppState>,
     route: &str,
     principal: Principal,
     body: Bytes,
-    // ADR-0109: the delegation actor of the request, if it ran under one (D6 a).
-    actor: Option<String>,
+    // ADR-0109: the request's delegation; its actor stamps the operation's writes (D6 a).
+    delegation: Option<Delegation>,
     // ADR-0187: the request's write scope; the operation keeps it for its whole run.
     write_scope: Option<Arc<crate::write_scope::WriteScope>>,
     idem: Option<String>,
+    query: Arc<ParsedQuery>,
 ) -> Response {
     // The share slot and one deadline cover every starting hop; the slot drops when they return, before the
     // run (ADR-0183 D3, D7).
@@ -1570,10 +1825,14 @@ pub(crate) async fn start_async(
     // The key is claimed before anything is registered, and the guard releases it on every refusal
     // below, so a retry after a quota or saturation refusal is not stuck behind a pending claim.
     let (claim, adm) = match idem.filter(|_| !principal.is_anonymous()) {
-        Some(key) => match idem_gate_in(state, route, &principal, adm, &key, false).await {
-            Ok((c, adm)) => (Some(c), adm),
-            Err(resp) => return *resp,
-        },
+        Some(key) => {
+            match idem_gate_in(state, route, &principal, adm, &key, false, QueryCheck::of(VerbKind::Action, &query))
+                .await
+            {
+                Ok((c, adm)) => (Some(c), adm),
+                Err(resp) => return *resp,
+            }
+        }
         None => (None, adm),
     };
     // A refusal here is after the claim, so the claim is released and awaited before the answer.
@@ -1589,9 +1848,10 @@ pub(crate) async fn start_async(
         state: state.clone(),
         route: route.to_string(),
         principal,
-        actor,
+        actor: actor_of(&delegation),
         write_scope,
         input: body.to_vec(),
+        query,
         claim,
         charge: crate::body_budget::current_charge(),
         rt: tokio::runtime::Handle::current(),
@@ -1638,7 +1898,7 @@ pub(crate) async fn list_operations(state: State<Arc<AppState>>, headers: Header
 }
 
 async fn list_operations_inner(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
-    let (principal, _) = match authenticate_request(&state, &headers).await {
+    let (principal, deleg) = match authenticate_request(&state, &headers).await {
         Ok(p) => p,
         Err(resp) => return resp,
     };
@@ -1663,34 +1923,119 @@ async fn list_operations_inner(State(state): State<Arc<AppState>>, headers: Head
             )
         }
     };
-    let mine: Vec<serde_json::Value> = listed.iter().map(|(id, op)| operation_json(id, op)).collect();
-    json_response(StatusCode::OK, serde_json::json!({ "operations": mine }))
+    match operations_as_read(&state, &principal, deleg, listed, "/operations").await {
+        Ok((mine, member)) => operations_response(serde_json::json!({ "operations": mine }), member),
+        Err(refusal) => refusal,
+    }
+}
+
+/// Each operation as this reader sees it, and whether any of them carries a `restact_failure` member. A stored
+/// failure is tested now, on the verb that failed, with the reading credential; `Err` is the answer when that needs
+/// a read permit and none is free (ADR-0214).
+async fn operations_as_read(
+    state: &Arc<AppState>,
+    principal: &Principal,
+    delegation: Option<Delegation>,
+    operations: Vec<(String, OperationView)>,
+    instance: &str,
+) -> Result<(Vec<serde_json::Value>, bool), Response> {
+    let mut read: Vec<serde_json::Value> = operations.iter().map(|(id, op)| operation_json(id, op)).collect();
+    // A read-only or path-scoped credential is refused whatever the verb, so it takes no permit.
+    if crate::delegation::deny_change(&delegation, &axum::http::Method::PUT, instance).is_some() {
+        return Ok((read, false));
+    }
+    let untested: Vec<(usize, Box<Failure>, serde_json::Value)> = operations
+        .into_iter()
+        .enumerate()
+        .filter_map(|(at, (_, op))| {
+            let failure = op.failure.filter(|f| lender_admits(principal, f))?;
+            let member = failure.member()?;
+            Some((at, failure, member))
+        })
+        .collect();
+    if untested.is_empty() {
+        return Ok((read, false));
+    }
+    let permit = state.acquire_read(principal, instance).await?;
+    let (st, principal) = (state.clone(), principal.clone());
+    let admitted = run_blocking_read(permit, move || {
+        // Operations that failed in the same code on the same authority are tested once, and one route's
+        // definitions are re-read once however many of its versions are listed.
+        let mut answers: std::collections::HashMap<(String, String, bool), bool> = Default::default();
+        let mut refreshed = Default::default();
+        let mut admitted = untested;
+        admitted.retain(|(_, failure, _)| {
+            let (route, code_sha, lent) = failure.placed();
+            *answers.entry((route.to_string(), code_sha.to_string(), lent)).or_insert_with(|| {
+                may_replace_code_in(&st, &principal, &delegation, route, code_sha, lent, &mut refreshed)
+            })
+        });
+        admitted
+    })
+    .await;
+    let admitted = admitted.map_err(|join| {
+        tracing::error!(target: crate::telemetry::facade::TARGET_INVOKE, "operation read task failed: {join}");
+        problem(StatusCode::INTERNAL_SERVER_ERROR, "internal", "the operation read failed".to_string(), instance)
+    })?;
+    let mut any = false;
+    for (at, _, member) in admitted {
+        // A stored error that is not an object was not written by the host, so it takes no member.
+        if let Some(error) = read.get_mut(at).and_then(|op| op.get_mut("error")?.as_object_mut()) {
+            error.insert("restact_failure".into(), member);
+            any = true;
+        }
+    }
+    Ok((read, any))
+}
+
+/// A read of operations. One that carries a member is for this caller alone, so no cache keeps it.
+fn operations_response(body: serde_json::Value, member: bool) -> Response {
+    let mut resp = json_response(StatusCode::OK, body);
+    if member {
+        resp.headers_mut().insert(axum::http::header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    }
+    resp
+}
+
+/// One operation as this reader sees it.
+async fn operation_response(
+    state: &Arc<AppState>,
+    principal: &Principal,
+    delegation: Option<Delegation>,
+    id: &str,
+    op: OperationView,
+) -> Response {
+    match operations_as_read(state, principal, delegation, vec![(id.to_string(), op)], id).await {
+        Ok((mut read, member)) => operations_response(read.pop().unwrap_or_default(), member),
+        Err(refusal) => refusal,
+    }
 }
 
 /// Poll an asynchronous operation (AIP-151). Owner-scoped: a caller that is not
 /// the operation's owner is told it does not exist (404), so the sequential `op-N`
 /// id is not a handle onto another tenant's work.
-pub(crate) async fn get_operation(state: State<Arc<AppState>>, headers: HeaderMap, id: Path<String>) -> Response {
+pub(crate) async fn get_operation(state: State<Arc<AppState>>, headers: HeaderMap, id: ItemId) -> Response {
     use tracing::Instrument as _;
     let auth_span = crate::telemetry::facade::auth_span();
     get_operation_inner(state, headers, id).instrument(auth_span).await
 }
 
-async fn get_operation_inner(
-    State(state): State<Arc<AppState>>,
-    headers: HeaderMap,
-    Path(id): Path<String>,
-) -> Response {
-    let (principal, _) = match authenticate_request(&state, &headers).await {
+async fn get_operation_inner(State(state): State<Arc<AppState>>, headers: HeaderMap, ItemId(id): ItemId) -> Response {
+    let (principal, deleg) = match authenticate_request(&state, &headers).await {
         Ok(p) => p,
         Err(resp) => return resp,
     };
-    read_operation(&state, &principal, &id)
+    read_operation(&state, &principal, deleg, &id).await
 }
 
 /// The answer of `GET /operations/{id}` to an authenticated principal; the `/mcp` facet's
 /// `get_operation` reads through it too.
-pub(crate) fn read_operation(state: &AppState, principal: &crate::auth::Principal, id: &str) -> Response {
+pub(crate) async fn read_operation(
+    state: &Arc<AppState>,
+    principal: &Principal,
+    delegation: Option<Delegation>,
+    id: &str,
+) -> Response {
     // ADR-0092 D4: async operations have no per-object prefix to confine a
     // sub-token to — refused outright (see `sub_tokens`'s module doc).
     if let Some(resp) = crate::sub_tokens::deny_unscoped(principal, id) {
@@ -1701,14 +2046,14 @@ pub(crate) fn read_operation(state: &AppState, principal: &crate::auth::Principa
         return not_found();
     }
     match state.shared.op_get(id, principal.label()) {
-        Some(op) => json_response(StatusCode::OK, operation_json(id, &op)),
+        Some(op) => operation_response(state, principal, delegation, id, op).await,
         None => not_found(),
     }
 }
 
 /// Request cancellation of an asynchronous operation (best-effort). Owner-scoped,
 /// like `get_operation`: only the operation's owner may cancel it.
-pub(crate) async fn cancel_operation(state: State<Arc<AppState>>, headers: HeaderMap, id: Path<String>) -> Response {
+pub(crate) async fn cancel_operation(state: State<Arc<AppState>>, headers: HeaderMap, id: ItemId) -> Response {
     use tracing::Instrument as _;
     let auth_span = crate::telemetry::facade::auth_span();
     cancel_operation_inner(state, headers, id).instrument(auth_span).await
@@ -1717,7 +2062,7 @@ pub(crate) async fn cancel_operation(state: State<Arc<AppState>>, headers: Heade
 async fn cancel_operation_inner(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
-    Path(id): Path<String>,
+    ItemId(id): ItemId,
 ) -> Response {
     let (principal, deleg) = match authenticate_request(&state, &headers).await {
         Ok(p) => p,
@@ -1739,8 +2084,10 @@ async fn cancel_operation_inner(
     if let Some(resp) = crate::delegation::deny_change(&deleg, &axum::http::Method::DELETE, &id) {
         return resp;
     }
+    // Only an operation that had already failed holds a failure, and this call changed nothing about it, so a
+    // refusal for want of a read permit leaves nothing half done.
     match state.shared.op_cancel(&id, principal.label()) {
-        Some(op) => json_response(StatusCode::OK, operation_json(&id, &op)),
+        Some(op) => operation_response(&state, &principal, deleg, &id, op).await,
         // Non-owner or absent: indistinguishable (404), so an id isn't a handle.
         None => problem(StatusCode::NOT_FOUND, "not-found", format!("no operation '{id}'"), &id),
     }
@@ -1751,6 +2098,11 @@ async fn cancel_operation_inner(
 /// made after the run.
 fn response_media_type(reqctx: &crate::request::RequestContext) -> Option<String> {
     reqctx.response_content_type().or_else(|| reqctx.ran_produces())
+}
+
+/// The `Content-Type` a verb's output is served with: the chosen one when it is a header value.
+pub(crate) fn served_media_type(chosen: Option<&str>) -> &str {
+    chosen.filter(|c| HeaderValue::from_str(c).is_ok()).unwrap_or("application/octet-stream")
 }
 
 /// A stored idempotent result: the media type the original response was served with (a 4-byte
@@ -1801,7 +2153,7 @@ fn decode_replay(stored: Vec<u8>) -> Option<(Option<String>, Vec<u8>)> {
 }
 
 /// Response marker: no media type was declared, so `application/octet-stream` is the host's fallback and
-/// not the verb's word. The `/mcp` facet classifies such a body by content.
+/// not the verb's word. The `/mcp` facet never reads such a body as JSON.
 #[derive(Clone, Copy)]
 pub(crate) struct UndeclaredMediaType;
 
@@ -1832,7 +2184,8 @@ fn produced_response_with_read_set(
     // "no type". An invalid header value is sent as octet-stream and hardened as an attachment.
     let undeclared = chosen.is_none();
     let chosen = chosen.unwrap_or_else(|| "application/octet-stream".to_string());
-    let ct = HeaderValue::from_str(&chosen).unwrap_or_else(|_| HeaderValue::from_static("application/octet-stream"));
+    let ct = HeaderValue::from_str(served_media_type(Some(&chosen)))
+        .unwrap_or_else(|_| HeaderValue::from_static("application/octet-stream"));
     let is_presentation = crate::discovery::is_presentation_type(&chosen);
     let mut resp = Response::new(Body::from(bytes));
     *resp.status_mut() = StatusCode::OK;
@@ -1846,7 +2199,8 @@ fn produced_response_with_read_set(
     crate::http_util::harden_verb_output_headers(h, &chosen);
     // #1092: the headers ride the `targeted-invalidation` advertisement, never beyond it.
     if is_presentation && crate::discovery::targeted_invalidation_advertised(state) {
-        if let Some((reqctx, principal)) = read_set {
+        // Neither field nor the "capped" warning after a prepared input (ADR-0221 D9).
+        if let Some((reqctx, principal)) = read_set.filter(|(r, _)| !r.took_prepared_input()) {
             let (raw_paths, capped) = reqctx.read_paths();
             match read_set_headers(state.exec.as_ref(), &raw_paths, capped, principal) {
                 ReadSetHeader::Exact(v) => {
@@ -2154,7 +2508,43 @@ mod tests {
             ("http", encode_http_replay(&out, Some("text/plain"))),
             ("async", encode_async_replay("/operations/op-1", b"{\"done\":false}")),
             ("unknown", vec![ENVELOPE_UNKNOWN]),
+            ("refusal", encode_refusal_replay(&InvokeError::PropertyFinal("p".into())).expect("a refusal is stored")),
         ]
+    }
+
+    fn remote(status: u16, code: &str) -> InvokeError {
+        InvokeError::Remote { status, code: code.into(), detail: "d".into(), over_limit: false }
+    }
+
+    // A worker's status number is not trusted: the code names the status (ADR-0147).
+    #[test]
+    fn a_stored_refusal_takes_its_status_from_the_code() {
+        let state = crate::tests::http_tests::fresh_state();
+        let stored = encode_refusal_replay(&remote(200, "forbidden")).expect("stored");
+        assert_eq!(replay_response(&state, "ws:act", stored, false).status(), StatusCode::FORBIDDEN);
+        let stored = encode_refusal_replay(&remote(200, "property-final")).expect("stored");
+        assert_eq!(replay_response(&state, "ws:act", stored, false).status(), StatusCode::CONFLICT);
+        for code in ["not-found", "quota", "internal", "ok"] {
+            assert!(encode_refusal_replay(&remote(403, code)).is_none(), "{code} is no property refusal");
+        }
+    }
+
+    #[test]
+    fn a_damaged_refusal_record_is_unreadable_not_a_success() {
+        let state = crate::tests::http_tests::fresh_state();
+        let stored = encode_refusal_replay(&InvokeError::PropertyFinal("detail".into())).expect("stored");
+        let mut other = vec![ENVELOPE_REFUSAL];
+        put_len_prefixed(&mut other, b"not-found");
+        put_len_prefixed(&mut other, b"d");
+        let mut long = stored.clone();
+        long.push(b'x');
+        let cuts = (1..stored.len()).map(|n| stored[..n].to_vec());
+        for record in cuts.chain([other, long]) {
+            for http in [false, true] {
+                let got = replay_response(&state, "ws:act", record.clone(), http).status();
+                assert_eq!(got, StatusCode::INTERNAL_SERVER_ERROR, "{record:?} http={http}");
+            }
+        }
     }
 
     #[test]
@@ -2233,6 +2623,7 @@ mod tests {
             StatusCode::CONFLICT,
             "the unknown-outcome marker still answers 409 inside the wrapper"
         );
+        assert_eq!(unknown.headers().get(axum::http::header::RETRY_AFTER), None, "a retry of it can never succeed");
         let accepted = replay_response(
             &state,
             "ws:act",

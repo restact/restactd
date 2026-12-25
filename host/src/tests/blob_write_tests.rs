@@ -223,6 +223,13 @@ impl Store for CountingStore {
         }
         self.inner.put_attrs_batch(w)
     }
+    fn put_delete_batch(&self, w: &[(String, crate::store::Attrs)], d: &[String]) -> io::Result<()> {
+        self.run_row_write_hooks();
+        for (p, _) in w {
+            self.bump(p);
+        }
+        self.inner.put_delete_batch(w, d)
+    }
     fn delete_attrs(&self, p: &str) -> io::Result<()> {
         self.inner.delete_attrs(p)
     }
@@ -1113,6 +1120,38 @@ async fn sb3_the_object_count_cap_applies_to_a_creating_write() {
     assert!(fx.blob_ref(&fx.p("o-new3")).is_none(), "the refused create stored nothing");
 }
 
+/// A composed child's creating binary write counts the object its caller creates.
+async fn sb3_the_object_count_cap_counts_the_callers_creation_for_a_composed_binary_write() {
+    let Some(wasm) = have_probe() else { return };
+    for atomic in [false, true] {
+        // A target bob may not see answers like a free path.
+        for (cap, hidden, want) in [(1, false, "quota"), (1, true, "quota"), (2, false, "ok")] {
+            for op in ["setbytes", "setbytesat"] {
+                let n = format!("atomic={atomic} cap={cap} hidden={hidden} {op}");
+                let store: Arc<dyn Store> = Arc::new(MemStore::with_object_cap(Some(cap)));
+                let fx = Fx::new(&wasm, store, Opts { atomic, ..Opts::default() }).await;
+                let (home, kid, new) = (fx.p("c-home"), fx.p("c-kid"), fx.p("c-new"));
+                fx.deploy(&wasm, "caller", "action", &format!("&object=allow&calls={kid}:run")).await;
+                let (made, write) = match op {
+                    "setbytes" => (&kid, "setbytes text/plain x".to_string()),
+                    _ => (&new, format!("setbytesat {new} text/plain x")),
+                };
+                if hidden {
+                    let attrs = [("k", "v"), ("$owner", "carol"), ("$policy", OWNER_ONLY)];
+                    let attrs = attrs.map(|(k, v)| (k.to_string(), Value::from(v)));
+                    fx.st.store.put_attrs(made, &crate::store::Attrs::from(attrs)).expect("seed the hidden object");
+                }
+                let puts = fx.store.blob_puts();
+                let out = fx.run("bob", "caller", &home, &format!("set k v\ncall {kid}:run {write}"));
+                assert_eq!([line_code(&out[0]), line_code(&out[1])], ["ok", want], "[{n}] {out:?}");
+                assert_eq!(fx.blob_ref(made).is_some(), want == "ok", "[{n}] whether the binary write is stored");
+                assert_eq!(fx.store.blob_puts() > puts, want == "ok", "[{n}] a refused write does not reach put_blob");
+                assert_eq!(fx.st.store.owner_object_count("bob").unwrap(), cap, "[{n}] the caller's object is stored");
+            }
+        }
+    }
+}
+
 #[test]
 fn sb3_the_governed_connector_ancestor_object_cases() {
     crate::tests::test_support::run_isolated_async_cases!(
@@ -1121,6 +1160,7 @@ fn sb3_the_governed_connector_ancestor_object_cases() {
         sb3_the_connector_birth_rule_applies,
         sb3_the_ancestor_claim_guard_applies,
         sb3_the_object_count_cap_applies_to_a_creating_write,
+        sb3_the_object_count_cap_counts_the_callers_creation_for_a_composed_binary_write,
     );
 }
 

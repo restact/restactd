@@ -23,10 +23,11 @@
 //! capabilities as JS globals — `log` and `console.{log,info,debug,warn,error}`, `compose(verb, input)`,
 //! `publish(topic, name, data)` (event.publish, ADR-0030; gated by the event grant),
 //! `obj.get(k)`/`obj.set(k, v)`/`obj.getAt(path, k)`,
-//! `obj.remove(k)`/`obj.removeAt(path, k)`, and the ambient caller
+//! `obj.remove(k)`/`obj.removeAt(path, k)`, `obj.delete()`/`obj.deleteAt(path)`,
+//! `obj.removeBytes()`/`obj.removeBytesAt(path)`, and the ambient caller
 //! identity `caller.subject()`/`caller.isAnonymous()`/`caller.roles()`/
 //! `caller.scopes()`/`caller.groups()`/`caller.claim(name)` (ADR-0027), and the HTTP view of the
-//! frame, `request.method()`/`request.header(name)` and `response.setStatus(n)`/`setHeader(n, v)`/
+//! frame, `request.method()`/`request.apiRoot()`/`request.header(name)`/`request.query(name)`/`request.queryAll(name)` and `response.setStatus(n)`/`setHeader(n, v)`/
 //! `setContentType(v)` (ADR-0161 D6) — each
 //! bridging to the matching WIT import. Per-verb authority (grants, ACLs, call
 //! graph) is still
@@ -507,7 +508,7 @@ fn forged_sentence(code: &str, message: &str) -> String {
 }
 
 /// Codes the host trusts only from a runner that raised them itself (pinned to the host's list).
-const RUNNER_CODES: &[&str] = &["cpu-budget", "memory-limit", "internal", "invalid-verb-response"];
+const RUNNER_CODES: &[&str] = &["cpu-budget", "memory-limit", "internal", "invalid-verb-response", "script-error"];
 
 thread_local! {
     /// Set by the first `invoke`; a wasm instance has one copy of thread-local state, so this is per instance.
@@ -637,7 +638,7 @@ impl<'js> IntoJs<'js> for JsQueryPage {
 }
 
 /// One completion (ADR-0095 D3) crossing into JS as
-/// `{ text, stopReason, model, usage: { inputTokens, outputTokens,
+/// `{ text, droppedContent, stopReason, model, usage: { inputTokens, outputTokens,
 /// cacheReadTokens, estimatedUsdMicros, meterTier } }` — the D3 illustrative
 /// js-runner binding's exact shape. `estimatedUsdMicros` is `null`, not
 /// `undefined`, when the connector's meter tier reports none
@@ -658,6 +659,7 @@ impl<'js> IntoJs<'js> for JsCompletion {
         usage.set("meterTier", self.0.usage.meter_tier)?;
         let o = Object::new(ctx.clone())?;
         o.set("text", self.0.text)?;
+        o.set("droppedContent", self.0.dropped_content)?;
         o.set("stopReason", self.0.stop_reason)?;
         o.set("model", self.0.model)?;
         o.set("usage", usage)?;
@@ -768,14 +770,13 @@ fn query_opts(opts: Opt<Object<'_>>) -> rquickjs::Result<QueryArgs> {
 }
 
 /// Recover `(code, message)` from an uncaught exception carrying the host tag;
-/// `None` for a genuine script-level throw.
+/// `None` for a genuine script-level throw, a tag whose code has no closing U+0001 included.
 fn host_error_from(caught: &CaughtError) -> Option<(String, String)> {
     let msg = match caught {
         CaughtError::Exception(e) => e.message()?,
         _ => return None,
     };
-    let rest = msg.strip_prefix(HOST_ERR_TAG)?;
-    let (code, message) = rest.split_once('\u{1}').unwrap_or((rest, ""));
+    let (code, message) = msg.strip_prefix(HOST_ERR_TAG)?.split_once('\u{1}')?;
     if RUNNER_CODES.contains(&code) && !MINTED.with(|m| m.borrow().contains(msg.as_str())) {
         return Some(("invalid-input".to_string(), forged_sentence(code, message)));
     }
@@ -796,6 +797,15 @@ fn push_bounded(line: &mut String, i: usize, text: &str) {
             fits -= 1;
         }
         line.push_str(&text[..fits]);
+    }
+}
+
+/// Refuse any argument to a no-argument destructive method: a path meant for the `At` form must never act on the bound object.
+fn no_args(ctx: &Ctx, args: &Rest<Value>, message: &str) -> rquickjs::Result<()> {
+    if args.0.is_empty() {
+        Ok(())
+    } else {
+        Err(throw(ctx, "invalid-input", message))
     }
 }
 
@@ -967,6 +977,39 @@ fn install_globals<'js>(ctx: &Ctx<'js>) -> rquickjs::Result<()> {
             object::remove_at(&path, &key).map_err(|e| throw(&ctx, &e.code, &e.message))
         })?,
     )?;
+    // obj.delete / obj.deleteAt → the object-delete feature: delete the bound object / another object
+    // (a data-plane DELETE's authority), and obj.removeBytes / obj.removeBytesAt remove its binary
+    // value only. Same errors as remove.
+    obj.set(
+        "delete",
+        Function::new(ctx.clone(), |ctx: Ctx, args: Rest<Value>| -> rquickjs::Result<()> {
+            live(&ctx)?;
+            no_args(&ctx, &args, "obj.delete takes no arguments; use obj.deleteAt(path)")?;
+            object::delete().map_err(|e| throw(&ctx, &e.code, &e.message))
+        })?,
+    )?;
+    obj.set(
+        "deleteAt",
+        Function::new(ctx.clone(), |ctx: Ctx, path: String| -> rquickjs::Result<()> {
+            live(&ctx)?;
+            object::delete_at(&path).map_err(|e| throw(&ctx, &e.code, &e.message))
+        })?,
+    )?;
+    obj.set(
+        "removeBytes",
+        Function::new(ctx.clone(), |ctx: Ctx, args: Rest<Value>| -> rquickjs::Result<()> {
+            live(&ctx)?;
+            no_args(&ctx, &args, "obj.removeBytes takes no arguments; use obj.removeBytesAt(path)")?;
+            object::remove_bytes().map_err(|e| throw(&ctx, &e.code, &e.message))
+        })?,
+    )?;
+    obj.set(
+        "removeBytesAt",
+        Function::new(ctx.clone(), |ctx: Ctx, path: String| -> rquickjs::Result<()> {
+            live(&ctx)?;
+            object::remove_bytes_at(&path).map_err(|e| throw(&ctx, &e.code, &e.message))
+        })?,
+    )?;
     // obj.setSubject / obj.setSubjectAt → object-set-subject: write the caller's real subject
     // to a property, returning nothing (ADR-0173 D7).
     obj.set(
@@ -1061,7 +1104,7 @@ fn install_globals<'js>(ctx: &Ctx<'js>) -> rquickjs::Result<()> {
     )?;
     g.set("obj", obj)?;
 
-    // llm.complete(req) → { text, stopReason, model, usage } (ADR-0095 D3):
+    // llm.complete(req) → { text, droppedContent, stopReason, model, usage } (ADR-0095 D3):
     // ONE bounded, synchronous, text-only model completion through a
     // governed connector object, named by `req.connector`. Present in every
     // runner build from the `llm` import on (the runner's world is the SUPERSET
@@ -1147,6 +1190,7 @@ fn install_globals<'js>(ctx: &Ctx<'js>) -> rquickjs::Result<()> {
     // in a verb deployed without `http=true` any call, `method()` and `header()` included, ends 500 `trap`.
     let request_obj = Object::new(ctx.clone())?;
     request_obj.set("method", Function::new(ctx.clone(), request::method)?)?;
+    request_obj.set("apiRoot", Function::new(ctx.clone(), request::api_root)?)?;
     request_obj.set(
         "header",
         Function::new(ctx.clone(), |ctx: Ctx<'js>, name: String| -> rquickjs::Result<Value<'js>> {
@@ -1154,6 +1198,27 @@ fn install_globals<'js>(ctx: &Ctx<'js>) -> rquickjs::Result<()> {
             match request::header(&name) {
                 Ok(Some(v)) => v.into_js(&ctx),
                 Ok(None) => Ok(Value::new_null(ctx.clone())),
+                Err(e) => Err(throw(&ctx, &e.code, &e.message)),
+            }
+        })?,
+    )?;
+    request_obj.set(
+        "query",
+        Function::new(ctx.clone(), |ctx: Ctx<'js>, name: String| -> rquickjs::Result<Value<'js>> {
+            live(&ctx)?;
+            match request::query(&name) {
+                Ok(Some(v)) => v.into_js(&ctx),
+                Ok(None) => Ok(Value::new_null(ctx.clone())),
+                Err(e) => Err(throw(&ctx, &e.code, &e.message)),
+            }
+        })?,
+    )?;
+    request_obj.set(
+        "queryAll",
+        Function::new(ctx.clone(), |ctx: Ctx<'js>, name: String| -> rquickjs::Result<Value<'js>> {
+            live(&ctx)?;
+            match request::query_all(&name) {
+                Ok(v) => v.into_js(&ctx),
                 Err(e) => Err(throw(&ctx, &e.code, &e.message)),
             }
         })?,
@@ -1467,8 +1532,13 @@ fn apply_handle_return<'js>(
     // Own properties only, non-enumerable ones included, so a misspelled key cannot hide and an
     // inherited member is never applied.
     let (mut has_status, mut has_headers, mut has_body) = (false, false, false);
-    for key in obj.own_keys::<String>(Filter::new().string()) {
+    for key in obj.own_keys::<Value>(Filter::new().string().symbol()) {
         let key = key.map_err(script_err)?;
+        // A symbol's description is the script's own text, so it stays out of the attested detail.
+        let Some(key) = key.as_string() else {
+            return Err(bad_return("handle returned a symbol key; its keys are status, headers, body".to_string()));
+        };
+        let key = key.to_string().map_err(script_err)?;
         match key.as_str() {
             "status" => has_status = true,
             "headers" => has_headers = true,
@@ -1658,12 +1728,9 @@ fn run_mode(script: &[u8], input: &[u8], max_ticks: u32, heap: usize, http: bool
             if drains_queue() {
                 quiesce(&ctx, &unhandled)?;
             }
-            // Mode 0x01 never looks for `handle`; in mode 0x03 a defined `handle` must be callable.
+            // Mode 0x01 never looks for `handle`; in mode 0x03 a `handle` that is not a function counts as none.
             let handle: Option<Function> = if http {
-                match ctx.globals().get::<_, Value>("handle").map_err(|e| err("script-error", e.to_string()))? {
-                    v if v.is_undefined() => None,
-                    v => Some(v.into_function().ok_or_else(|| err("invalid-input", "handle is not a function"))?),
-                }
+                ctx.globals().get::<_, Value>("handle").map_err(|e| err("script-error", e.to_string()))?.into_function()
             } else {
                 None
             };
@@ -1728,14 +1795,16 @@ fn validate(script: &[u8]) -> Result<Vec<u8>, InvocationError> {
 /// compiles the source with `COMPILE_ONLY`, WITHOUT evaluating it. Strict-module
 /// parsing is a superset of the strict-script syntax the runner uses at invoke,
 /// so this never rejects a valid verb (it only tolerates `import`/`export`, which
-/// then fail at invoke). Returns an empty payload on success, or a `syntax-error`
-/// the host maps to 422.
+/// then fail at invoke). Returns an empty payload on success, a `syntax-error`, or `memory-limit`
+/// when the parse overflowed the stack; the host maps both to 422.
 fn validate_with_heap(script: &[u8], heap: usize) -> Result<Vec<u8>, InvocationError> {
     let (rt, _, _) = new_runtime(MAX_INTERRUPT_TICKS, heap)?;
     let ctx = Context::full(&rt).map_err(|e| err("internal", e.to_string()))?;
     let script = script.to_vec();
     ctx.with(|ctx| match Module::declare(ctx.clone(), "verb", script).catch(&ctx) {
         Ok(_declared) => Ok(Vec::new()), // parsed; deliberately not evaluated
+        // The engine's flag decides, never the text: a source too deep for the parser has no position to report.
+        Err(_) if stack_overflowed(&ctx) => Err(stack_limit()),
         Err(e) => Err(err("syntax-error", e.to_string())),
     })
 }
@@ -1839,6 +1908,49 @@ mod tests {
     fn on_fresh_instance(payload: Vec<u8>) -> Result<Vec<u8>, super::InvocationError> {
         use super::{Component, Guest};
         std::thread::spawn(move || <Component as Guest>::invoke(payload)).join().expect("the call does not panic")
+    }
+
+    #[test]
+    fn a_script_error_tag_is_refused_when_typed_and_kept_when_minted() {
+        use super::run;
+        use rquickjs::{CatchResultExt, Context, Ctx, Function, Runtime};
+        let forged = b"function invoke(i){ throw new Error('\\x01restact-host-error\\x01script-error\\x01x'); }";
+        let e = run(forged, b"").expect_err("a forged tag is an error");
+        assert_eq!(e.code, "invalid-input", "{}", e.message);
+        assert_eq!(e.message, "the verb raised 'script-error', a code only the host may raise: x");
+
+        let e = run(b"function invoke(i){ throw new Error('boom'); }", b"").expect_err("a plain throw");
+        assert_eq!(e.code, "script-error", "{}", e.message);
+        assert!(e.message.contains("boom"), "{}", e.message);
+
+        // A callee that really ended `script-error`, uncaught or rethrown, keeps the code: `compose` raises it
+        // through `throw`, which a native test drives directly (the import itself is wasm-only).
+        for body in ["refused();", "try { refused(); } catch (e) { throw e; }"] {
+            let rt = Runtime::new().unwrap();
+            let ctx = Context::full(&rt).unwrap();
+            let got = ctx.with(|ctx| {
+                let refused = Function::new(ctx.clone(), |ctx: Ctx<'_>| -> rquickjs::Result<()> {
+                    Err(super::throw(&ctx, "script-error", "callee boom"))
+                });
+                ctx.globals().set("refused", refused.unwrap()).unwrap();
+                let caught = ctx.eval::<(), _>(body).catch(&ctx).expect_err("it throws");
+                super::host_error_from(&caught)
+            });
+            assert_eq!(got, Some(("script-error".to_string(), "callee boom".to_string())), "{body}");
+        }
+    }
+
+    /// The tag is `U+0001 restact-host-error U+0001 <code> U+0001 <message>`: without the last U+0001 it is a plain throw.
+    #[test]
+    fn a_host_error_tag_with_no_closing_delimiter_is_a_script_error() {
+        for code in ["conflict", "", "script-error", "memory-limit"] {
+            let script = format!("function invoke(i){{ throw new Error('\\x01restact-host-error\\x01{code}'); }}");
+            let e = run(script.as_bytes(), b"").expect_err("a throw");
+            assert_eq!(e.code, "script-error", "{code:?}: {}", e.message);
+        }
+        let closed = b"function invoke(i){ throw new Error('\\x01restact-host-error\\x01conflict\\x01'); }";
+        let e = run(closed, b"").expect_err("a throw");
+        assert_eq!((e.code.as_str(), e.message.as_str()), ("conflict", ""), "control: an empty message is a message");
     }
 
     #[test]
@@ -2154,8 +2266,7 @@ mod tests {
         }
     }
 
-    /// NOTE: the native QuickJS build is a SUPERSET of the shipped wasm32-wasip2 runner (it also has
-    /// `Atomics`, compiled out under `__wasi__`); the authoritative pin runs through the real runner
+    /// NOTE: this runs the native QuickJS build; the authoritative pin runs through the real runner
     /// in `host/src/tests/http_tests.rs` (`js_runner_verb_globals_are_exactly_the_pinned_allowlist`).
     /// restact#198: pin EXACTLY which globals an untrusted JS verb can see. The runner uses
     /// `Context::full` plus `install_globals`; an rquickjs bump (or a feature change) that adds
@@ -2321,6 +2432,47 @@ mod http_mode_tests {
     }
 
     #[test]
+    fn handle_own_symbol_keys_are_unknown_keys() {
+        const WANT: &str = "handle returned a symbol key; its keys are status, headers, body";
+        for script in [
+            "function handle(i){ return { [Symbol('s')]: 1 }; }",
+            "function handle(i){ return { [Symbol()]: 1 }; }",
+            "function handle(i){ return { [Symbol.for('s')]: 1 }; }",
+            "function handle(i){ return { body: 'x', [Symbol.toStringTag]: 'y' }; }",
+            "function handle(i){ return { status: 201, headers: {}, body: 'x', [Symbol('s')]: undefined }; }",
+            "function handle(i){ const o = { body: 'x' }; Object.defineProperty(o, Symbol('s'), { value: 1, enumerable: false }); return o; }",
+        ] {
+            let m = refusal(script);
+            assert!(m.contains(WANT), "{script}: {m}");
+        }
+        // The description is the script's own text, and none of it rides into the attested detail.
+        let m = refusal("function handle(i){ return { [Symbol('hunter2')]: 1 }; }");
+        assert!(m.contains(WANT) && !m.contains("hunter2"), "{m}");
+    }
+
+    #[test]
+    fn handle_inherited_symbol_keys_are_ignored() {
+        for script in [
+            "function handle(i){ const o = Object.create({ [Symbol('p')]: 1 }); o.body = 'x'; return o; }",
+            "class R { get [Symbol.toStringTag]() { return 'R'; } } function handle(i){ const o = new R(); o.body = 'x'; return o; }",
+        ] {
+            assert_eq!(call(HTTP, script).unwrap_or_else(|e| panic!("{script}: {e:?}")), b"x", "{script}");
+        }
+    }
+
+    #[test]
+    fn handle_own_keys_are_listed_once() {
+        // A second listing throws, which would answer `script-error` instead.
+        const TRAP: &str = "var n = 0; const once = { ownKeys(t) { if (++n > 1) throw new Error('listed twice'); return Reflect.ownKeys(t); } };";
+        let ok = format!("{TRAP} function handle(i){{ return new Proxy({{ body: 'x' }}, once); }}");
+        assert_eq!(call(HTTP, &ok).unwrap_or_else(|e| panic!("{e:?}")), b"x");
+        let symbol =
+            format!("{TRAP} function handle(i){{ return new Proxy({{ body: 'x', [Symbol('s')]: 1 }}, once); }}");
+        let m = refusal(&symbol);
+        assert!(m.contains("handle returned a symbol key"), "{m}");
+    }
+
+    #[test]
     fn handle_invalid_return_shapes_keys_and_types_refused() {
         for (script, want) in [
             (
@@ -2408,10 +2560,18 @@ mod http_mode_tests {
 
     #[test]
     fn handle_entry_resolution_and_missing_entry_errors() {
-        let e = call(HTTP, "var handle = { status: 201 }; function invoke(i){ return 'invoke'; }")
-            .expect_err("not callable");
+        // Only a function counts as a defined `handle`.
+        for value in ["{ status: 201 }", "5", "null", "undefined", "'handle'", "[]", "Symbol('handle')"] {
+            let src = format!("var handle = {value}; function invoke(i){{ return 'invoke'; }}");
+            assert_eq!(call(HTTP, &src).unwrap_or_else(|e| panic!("{value}: {e:?}")), b"invoke", "{value}");
+        }
+        for value in ["(i) => ({ body: 'handle' })", "(function (i) { return { body: 'handle' }; }).bind(null)"] {
+            let src = format!("var handle = {value}; function invoke(i){{ return 'invoke'; }}");
+            assert_eq!(call(HTTP, &src).unwrap_or_else(|e| panic!("{value}: {e:?}")), b"handle", "{value}");
+        }
+        let e = call(HTTP, "var handle = 5;").expect_err("nothing to call");
         assert_eq!(e.code, "invalid-input", "{}", e.message);
-        assert!(e.message.contains("handle is not a function"), "{}", e.message);
+        assert!(e.message.contains("`handle(input)` or `invoke(input)`"), "{}", e.message);
         assert_eq!(
             call(super::FRAME_RUN, "var handle = { status: 201 }; function invoke(i){ return 'invoke'; }").unwrap(),
             b"invoke"
@@ -2478,9 +2638,9 @@ mod http_mode_tests {
         );
 
         let probe =
-            "function invoke(i){ return [typeof request.method, typeof request.header, typeof response.setStatus, \
+            "function invoke(i){ return [typeof request.method, typeof request.apiRoot, typeof request.header, typeof response.setStatus, \
                      typeof response.setHeader, typeof response.setContentType].join(','); }";
-        let want = b"function,function,function,function,function";
+        let want = b"function,function,function,function,function,function";
         assert_eq!(call(super::FRAME_RUN, probe).unwrap(), want);
         assert_eq!(call(HTTP, probe).unwrap(), want);
 

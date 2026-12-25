@@ -3,6 +3,7 @@ slug: executor-backends
 name: 'Executor and store backends: in-process vs process isolation; Mem/Fs/Postgres'
 sources:
   - path: host/src/executors.rs
+  - path: host/src/query_params.rs
   - path: host/src/process_exec.rs
   - path: host/src/lib.rs
   - path: host/src/worker.rs
@@ -15,6 +16,7 @@ sources:
   - path: host/src/confine.rs
   - path: host/src/confine/socket_filter.rs
   - path: host/src/store.rs
+  - path: host/src/object_log.rs
   - path: host/src/coordinator.rs
   - path: host/src/pg/mod.rs
   - path: host/src/pg/store.rs
@@ -43,34 +45,61 @@ execution. Two implementations exist, and **every observable behavior must hold 
 
 - **In-process** — `WasmtimeExecutor` (see `restact-execution-engine`).
 - **Process isolation** (`RESTACT_ISOLATION=process`, ADR-0019) — `host/src/process_exec.rs`.
-  The parent keeps the management/state plane (deploy, registry, quotas) and sends each invocation
+  The parent keeps the management/state plane (deploy, registry, quotas), resolves the route and checks
+  the method and then the quota, in the in-process order, and sends each invocation that passes
   as a small `WireRequest` to a fresh worker subprocess in a request frame on stdin; the worker re-execs the same
   binary with `RESTACT_WORKER` set (`run_worker` / `build_worker_executor` in `host/src/worker.rs`),
   re-opens the parent's durable store, runs the whole composition tree, and ends with ONE reply frame on
   stdout. The host gives the executor the feature set the server advertises (it refuses a verb that
   requires another token until it has one), and the parent sends that set to the worker in
-  `WireRequest`. **Worker stdout is sacred**: it carries only frames (the worker's queries, commit requests, trapped-frame forfeits and its reply), and every diagnostic is `eprintln!`. An
+  `WireRequest`. **Worker stdout is sacred**: it carries only frames (the worker's queries, commit requests, trapped-frame forfeits, the objects it is about to mark, and its reply), and every diagnostic is `eprintln!`. An
   HTTP-shaped verb's entry, pin and checked response cross this seam too; see the isolation
   paragraph of [http-verbs](http-verbs.md).
   A worker marks itself non-dumpable (ADR-0178) first, before it reads stdin or any secret, and
   refuses to run if it cannot. The parent removes any inherited `RESTACT_WORKER_DUMPABLE` and sets it
   on a worker only when its own `RESTACT_PARENT_DUMPABLE` is true. Embedder
   registration (`HostBuilder`: native verbs, custom routes) runs identically in parent and worker,
-  so native verbs resolve the same everywhere. The parent republishes a worker's captured events when it reaps
+  so native verbs resolve the same everywhere. Site checks (ADR-0221) are the exception: a parent with
+  registrations refuses to start under process isolation, and a worker with registrations answers every request `500`
+  before any guest code. The parent republishes a worker's captured events when it reaps
   it, and drops those on a topic deleted since just before the spawn (the bus's `deletion_mark`; on PostgreSQL also
   the log's answer). The deletion is decided again at the append, under the rings' lock in-process and under the
   log's ledger lock in the append's transaction on PostgreSQL, because the worker's events carry no seq and cannot be
   ordered against the delete (ADR-0156).
-  It likewise drops those on a topic whose authorization floor is at or above `S0` or cannot be read, where `S0` is a
-  sequence value the parent reserves at dispatch (the bus counter in-process, `nextval` on PostgreSQL; 0 if the
+  It likewise drops those, the host's own `onDelete` aside, on a topic whose authorization floor is at or above `S0`
+  or cannot be read, where `S0` is a sequence value the parent reserves at dispatch (the bus counter in-process, `nextval` on PostgreSQL; 0 if the
   reservation fails), with one seq-0 `gap` to the topic's live exact subscribers on this node that can read it. The
-  run's own `pending` commit counts, so an isolated verb that changes a `prop:`-read property loses its events on
-  that object and on the objects whose floor it governs (ADR-0158 D7, D10).
+  run's own `pending` commit counts, so an isolated verb that changes a `prop:`-read property loses its other events
+  on that object and on the objects whose floor it governs (ADR-0158 D7, D10).
+  A verb-side `delete` in a worker captures its `onDelete` with the object's encoded pre-delete read set as a fifth
+  element of the event record; the parent republishes it as the host's own lifecycle event on an addressable object
+  path, decoding the set fail-closed to an empty one (ADR-0159). It is always recorded, and the floor is not applied to
+  it: the read set alone says who receives it, whoever moved the floor during the run. One narrowed to admit no one
+  (over the reply's lifecycle budget, or with a missing, oversized or undecodable read set) signals one gap; the object is gone, so the gap carries the
+  decoded read set and reaches only those it admits. A missing, oversized or undecodable set carries none, so that gap
+  reaches nobody unless the object is re-created, whose withheld events signal their own plain gap. The parent's reply limit has room for that lifecycle budget beside the run's other
+  output. A worker reduces its lifecycle events only when its whole reply would pass the limit. It then keeps every
+  `onDelete` boundary, and fits read sets, bodies and the other events in capture order.
+  A boundary sent without its body gets it back from the parent; one sent without its read set is the missing-set case
+  above. A reply whose events are not allowed (an HTTP answer the parent's record refuses) still records it, with a read set that
+  admits no one; every other event of that reply is dropped. A later event of the run on that topic is measured against the
+  `onDelete`'s own seq. The request carries whether the parent's bus keeps history, so a delete under
+  `RESTACT_DISABLE_EVENTS` still records its boundary on a durable parent. A marked anchor's tombstone is stored `pending` and reported through
+  `pending_marks` like a property floor, and the parent dates it after the run (ADR-0158 D4, D11). A worker that ends with no usable
+  reply reports nothing, so the parent dates the objects its `mark` frames named instead. The boundary
+  reaches the bus only after the store delete, so a worker killed in between loses the event; the `pending` tombstone
+  keeps replay closed only for a marked anchor's descendants.
   On PostgreSQL a subscription claim decides the topic's deletion under the claim's own lock, after taking the log
   tables the reset's `TRUNCATE` takes first, and the node whose claim advanced the cursor logs a pre-delete skip.
   A stream opened when the log head cannot be read is refused `503`.
 
-  **A worker that cannot read the store answers instead of exiting.** When its restore cannot list the deployments, or the root route's code cannot be read (a fenced record, or, in a worker, the check at invoke that replaces fencing at restore; see `restact-execution-engine`), `run_worker` replies with a typed error carrying `WireResponse.store_fault` (`ReadError` or `Missing`). The field is internal wire only: only the worker host sets it, never a guest or error text, and a fenced hook or composed child cannot set it. The parent maps it to the same `Busy` or `Unavailable` the in-process executor returns, with its own fixed detail, so both backends answer the same 503 and the raw store error stays on the worker's stderr. A typed reply also releases the webhook replay guard, so the sender's retry is accepted.
+  **A worker that cannot read the store answers instead of exiting.** When its restore cannot list the deployments, or the root route's code cannot be read (a fenced record, or, in a worker, the check at invoke that replaces fencing at restore; see `restact-execution-engine`), or it cannot open the store or build its executor (a page-token key it cannot read, a format stamp it refuses), `run_worker` replies with a typed error carrying `WireResponse.store_fault` (`ReadError` or `Missing` for that code, `ReadError` also for a worker that could not start on the store, `ListError` for a restore that could not list, which has a detail of its own). The field is internal wire only: only the worker host sets it, never a guest or error text, and a fenced hook or composed child cannot set it. The parent maps it to the same `Busy` or `Unavailable` the in-process executor returns, with its own fixed detail, so both backends answer the same 503 and the raw store error stays on the worker's stderr. A typed reply also releases an `Idempotency-Key` claim and the webhook replay guard, so a retry is accepted. A broken spawn still ends without a reply, and its outcome is unknown: a request the worker cannot use, or a store location that is missing or that the database URL rules refuse. So does a worker that cannot take the cross-process write locks, a missing or invalid `stripe.key` included: it refuses to start.
+
+  **A busy host's retry time crosses as a typed value**, `WireResponse.busy_retry_after`: the worker sets it only from its own `InvokeError::Busy`, and the parent rebuilds that error, so the `503` carries `Retry-After` on both backends. A verb that returns `unavailable` itself cannot set it.
+
+  **A refused write of a declared property crosses as a flag** (ADR-0020), `WireResponse.property_refused`: the worker sets it when the root verb itself was refused. The parent only uses it to decide that an ordinary keyed call stores the refusal; the answer comes from the reply's code either way.
+
+  **A failed verb crosses as a typed value** (ADR-0214), `WireResponse.failure`: bounded fields that the parent cuts and checks again (`Failure::from_wire`), dropped when its kind does not match the reply's code, after a timeout and on a refused reply. For a trap or a script error the parent writes `detail` from its own table (`worker_detail`), whatever the worker wrote, and a failed exchange answers a fixed sentence while the cause goes to the log. The parent decides from its own registry who may see the text, but it cannot tell a worker that named another verb with that verb's true hash, claimed it was not on lent authority, or gave a false owner for it; a worker that has escaped the guest already writes the call's output.
 
   **A worker's environment** is built by `worker_command` with `env_clear`, then filled from three places: the
   allowlist (`WORKER_INHERITED`, plus `WORKER_INHERITED_PG` for a PostgreSQL parent), the variables the command sets
@@ -89,7 +118,7 @@ execution. Two implementations exist, and **every observable behavior must hold 
   to every worker in `WireRequest.confinement` as `Undecided`, `Skip` or `Apply(plan)`. `ProcessExecutor::new` starts at
   `Undecided`, which a worker refuses, so an embedder that never decides gets no unconfined worker. Boot builds the plan from
   the configuration (`boot::plan_worker_confinement`): the store directory `<data-dir>/store` or, on PostgreSQL, the URL's port
-  plus the files the connection names (its unix socket, TLS files and password file); the system library paths, read-only; the loader's library cache; `/proc/self` read-only; `/dev/urandom`. No rule carries execute, so no program file can be run by path; a memfd can run code (Landlock does not path-check it), but under the same domain, filter and `no_new_privs`, so with no added reach. The plan names neither the host binary nor the compile-cache root. A secret path (the secrets files,
+  plus the files the connection names (its unix socket, TLS files and password file); the system library paths, read-only; the loader's library cache; `/proc/self` read-only; `/dev/urandom`. No rule carries execute, so no program file can be run by path. Landlock does not path-check a memfd, so the seccomp filter refuses `execve` and `execveat`, along with `ptrace` and every new process. Threads start: `clone` passes with `CLONE_THREAD`, and `clone3`, whose flags a filter cannot read, answers `ENOSYS` so that glibc falls back to `clone`. The plan names neither the host binary nor the compile-cache root. A secret path (the secrets files,
   the compile-cache root with its key file, `identity.key` and `identity.key-id` at the data-directory root) overlapping any of those grants (one lies beneath the other) refuses
   boot, unless confinement is `off`. The plan is resolved once, at boot, and travels in `WireRequest.confinement` beside `WireRequest.parent_pid`. A probe child then applies the real plan, and `RESTACT_WORKER_CONFINEMENT` decides from its result: `required`
   refuses, `best-effort` drops the socket filter and then the whole plan with a warning, `off` skips all of it. The boot
@@ -98,11 +127,11 @@ execution. Two implementations exist, and **every observable behavior must hold 
   A worker runs this sequence while it is still single-threaded: `PR_SET_PDEATHSIG`, `oom_score_adj` 1000 (written
   first, since a non-dumpable process cannot write its own), non-dumpable, reading the one request frame (size-bounded, so an oversize header exits it before confinement), a strict check that its
   parent is the pid the request names (`spawner_alive`, which with the parent-death signal keeps a worker from outliving the server), a refusal if more than one thread exists, the Landlock domain, then the seccomp
-  `socket()` filter on every thread. The
+  filter (sockets, exec, `ptrace` and new processes) on every thread. The
   data-directory lock is close-on-exec, like every descriptor the server opens, and startup marks every inherited
   descriptor from 3 up close-on-exec too (`host/cwasm/src/inherited_fds.rs`, ADR-0119 D7), so a worker holds only 0 to 2. The filter refuses every socket for a
   filesystem or in-memory worker; a PostgreSQL worker keeps unix, TCP and UDP sockets. `socketpair` is limited to
-  `AF_UNIX`, and `io_uring` is refused for all. Refusals return `EACCES`. A syscall from a foreign architecture is
+  `AF_UNIX`, and `io_uring` is refused for all. Refusals return `EACCES`, except that `clone3` returns `ENOSYS`. A syscall from a foreign architecture is
   killed by the filter's architecture check, which no code in the worker reaches. The worker's code spawns no child: the server's compile child gets its own domain from the same decision (see [compile-cache](compile-cache.md)).
 
   **A worker's components** come from the parent, never from the cache or a compile (ADR-0180, `frames.rs`,
@@ -113,9 +142,9 @@ execution. Two implementations exist, and **every observable behavior must hold 
   frame. It grants a commit only before that deadline and with a full 5 s grace left, and a grant moves the deadline
   to the request plus the grace, never past the original plus 10 s. A refusal, or any fault on the channel, makes the
   worker discard the batch before writing; a worker killed at the moved deadline is logged as a commit overrun. Frame lengths are checked against a per-type cap from the five-byte header before anything is
-  allocated. The only query kind served is `artifact`, `{sha, fp}`: the parent returns the component's cache entry
+  allocated. The only query kind served is `artifact`, `{sha, fp, left_ms}` (`left_ms` is the time the worker's call tree has left): the parent returns the component's cache entry
   re-tagged under K_b, or a compile outcome the worker maps to the error the in-process path would give; a bad sha or a
-  different engine fingerprint is refused. A worker may ask at most 256 times per request, and request a commit at most 1024 times. For each trapped frame of the request's own tree it also writes a `Forfeit` frame (eight bytes, the fuel that frame left unmeasured, ADR-0022 item 12) with no reply; no count is capped, the parent tallies the figures saturating, and it charges them, added to the root fuel limit, only when it kills the worker: a reply's measure already includes them. The reader stops tallying 250 ms after the exchange ends, so a process that escaped the worker cannot hold it. The request carries K_b
+  different engine fingerprint is refused. A worker may ask at most 256 times per request, and request a commit at most 1024 times. For each trapped frame of the request's own tree it also writes a `Forfeit` frame (eight bytes, the fuel that frame left unmeasured, ADR-0022 item 12) with no reply; no count is capped, the parent tallies the figures saturating, and it charges them, added to the root fuel limit, only when it kills the worker: a reply's measure already includes them. Before it stores a `pending` mark it writes a `Mark` frame (the object's path, once per object, at most 1024 of them) with no reply either; the parent keeps at most 1024 and reads them only when it has no usable reply, once the worker is gone and the reader has read what the pipe still held. The reader stops tallying 250 ms after the exchange ends, so a process that escaped the worker cannot hold it. The request carries K_b
   (`artifact_key_b64`, generated once per boot and held in memory) and `artifact_answer_cap`, the largest answer the
   worker accepts. It carries no cache key, no cache root, no compile limits, no pool size and no instance id, and
   `worker_command` starts from an empty environment, so no `RESTACT_COMPILE_*` variable reaches the worker. A broken exchange
@@ -135,9 +164,11 @@ execution. Two implementations exist, and **every observable behavior must hold 
   data-plane hook trees (the writer's key), because `set_warm_on_deploy(false)` stops its deploy from loading an
   upload it will not run; every invocation and capability-write hook runs in a worker (ADR-0168, `wasm_exec/pre_cache.rs`).
 
+`Executor::query_refusal` (ADR-0207) keeps the undeclared-query refusal in step: the in-process executor answers it from its registry and quota ledger, and `ProcessExecutor` delegates to its parent-side `inner`, so no worker round trip is made and both backends answer alike.
+
 Storage is the `Store` trait in `host/src/store.rs` (property values are typed `serde_json::Value`s, ADR-0136): `MemStore` (ephemeral), `FsStore`
 (`RESTACT_DATA_DIR`, files under `<data-dir>/store/`: `blobs/` (content-addressed, reference-counted since ADR-0151), `deployments.json`, per-object `state/`, the
-`objects.json` path index), and `PgStore` (`host/src/pg/`, `RESTACT_DATABASE_URL`, ADR-0050 —
+`objects.log` path index, an append-only log (`host/src/object_log.rs`, ADR-0218): a write appends one checksummed record under the index lock, a parent and its workers read only the new lines, and only the server's store rewrites a log that deletes dominate or whose appended creates have outgrown the part last rewritten, also checking when it reaps a worker), and `PgStore` (`host/src/pg/`, `RESTACT_DATABASE_URL`, ADR-0050 —
 active-active, advisory-lock-serialized writes, leader-elected prune). Per-key write locks are a
 fixed striped array (`coordinator.rs`) whose key-to-stripe hash is keyed (`store/locks/stripe.key` under
 `RESTACT_ISOLATION=process`, else a random per-process seed); Postgres keeps a striped array of its own for its
@@ -147,15 +178,20 @@ verb-management writes, `management::verb_section`, restact#204). Snapshot reads
 
 With policy inheritance on, a write that makes an object newly governed by a marked anchor also holds that anchor
 through `Coordinator::with_locks_shared`, in the same sorted acquisition as the object's key, taken on a second pass
-once the first has found the anchor (`wasm_exec/governor_hold.rs`, ADR-0209). PostgreSQL holds the anchor with
-`pg_advisory_lock_shared`, so creations below one anchor do not wait for each other; the other coordinators keep the
-default and take it exclusively.
+once the first has found the anchor (`wasm_exec/governor_hold.rs`, ADR-0209). With the ancestor-creation guard also on,
+a creation holds its missing parents the same way, up to that anchor; past 4 segments they fold into the path's 4-segment
+prefix, which a creation with a marked `$policy` that deep holds exclusively. PostgreSQL holds shared keys with
+`pg_advisory_lock_shared`, so creations below one anchor or missing parent do not wait for each other; the other
+coordinators keep the default and take them exclusively.
 
 Inside a management section the PostgreSQL executor re-reads its held key with `Executor::refresh_held`
 (no reconcile mutex, no floor), and resolves wildcard definitions before the section with
 `Executor::refresh_definitions` (internal traits, not part of the embedding API). The
 definition refresh lists candidate routes through `Store::deployment_routes(prefix, verb)`, a default
 method that PostgreSQL overrides with an index-only range scan (restact#1177, #1167; ADR-0108 D11).
+On a multi-node host a property save and the `propertyOverlaps` list read other verbs' uploaded declarations,
+with each verb's owner and read policy, through `Store::visit_declarations`: one record at a time by default, and
+on PostgreSQL in batches by route that select only those members (ADR-0220). A single-node host reads its registry.
 
 The test harnesses that prove "both backends" are shell scripts: `scripts/conformance-test.sh`
 runs the conformance suite twice (in-process + process isolation), `scripts/isolation-test.sh`,
@@ -182,7 +218,7 @@ Binary object values are deleted when nothing references them. The `Store` trait
 code path and marks the blob as code), `release_blob_pins(scope, tree)`, `recount_blob_refs()` (a repair
 and test method with no production caller) and `reclaim_unreferenced_blobs()` (the Fs boot pass; a no-op
 on Mem and PostgreSQL) and `discard_writer_temp(pid)` (the Fs removal of a dead worker's half-written
-files in `blobs/` and the store root). A pin is `(scope, tree)`: the process scope, or in an isolation
+files). A pin is `(scope, tree)`: the process scope, or in an isolation
 worker the `WireRequest.blob_scope` the parent chose. `run_tree` releases its tree on drop if the tree
 pinned anything. After it reaps the worker the parent releases the worker's whole scope on every exit class,
 because a killed worker cannot report what it wrote, and removes the worker's temp files after an exit
@@ -192,9 +228,13 @@ that could have cut a write short (a kill, a signal death or a failed exit).
   both derived, written under the index flock and rebuilt at boot. A release writes the meta or reclaims
   before it removes the index entry, so a kill leaves an entry the parent's scope release still visits.
   A worker killed inside a write leaves a `.tmp` file in `blobs/`, the store root (the object index and
-  the owner tallies) or `state/`. The parent removes a dead worker's temp files in `blobs/` and the root by
-  the pid in their name, and the boot pass removes the leftovers in all three. `state/` is cleaned at boot
-  only, so a leftover there waits for the next restart. A temp file that cannot be removed is a warning,
+  the owner tallies), `state/` or `blob-refs/`. The parent removes a dead worker's temp files in `blobs/` and the root by
+  the pid in their name. It then clears `state/` and `blob-refs/` of temp files, at most once in 10 minutes because
+  `state/` holds a file per object: every write there holds the index flock, so under the exclusive flock
+  each one is a leftover, whatever its pid. No timer runs it: a file it misses, because the flock was busy or the
+  10 minutes were not over, waits for the next killed worker or the restart. A batch's shadow (`….json.shadow.<pid>.<n>.tmp`) stays until boot,
+  because it can be the only copy of a row (ADR-0184). The boot pass removes the leftovers in `blobs/`, the root
+  and `state/`. A temp file that cannot be removed is a warning,
   never a boot failure. A live checkpoint creates `store/locks/blob-reclaim.hold`, which every reclaim
   path obeys until the copy ends.
 - **PostgreSQL:** the tables `blob_refs` and `blob_pins` (migration 0014) are kept by triggers on
@@ -212,12 +252,25 @@ order, for a verb's `shape`. Mem and Fs skip-scan their sorted path index; Postg
 `object_attrs_parent_path` (migration 0021) over keys of at most 1,024 bytes. Store-parity tests pin that every store
 returns the same children in the same order.
 
+**Paged reads.** A listing or query takes sort keys from `Store::page_keys` and records from `Store::load_rows`,
+which stops after the record that passes its byte limit and fails once the call's deadline has passed.
+The walk below a governing anchor loads the same way. `Store::query` returns whole rows and serves the replay
+floor's scan.
+
 **Storage residency cap (ADR-0152).** `RESTACT_QUOTA_STORAGE_BYTES` caps the bytes each owner holds, kept
 beside the object count: `{owner:{n,bytes}}` in the Fs `object-counts.json` (an old-format or missing
 file is rebuilt under the lock) and a `bytes` column on the PostgreSQL `object_counts` (migration 0018).
 Under process isolation the parent resolves the value once and passes it to every worker; a worker
 without it refuses to start. A verb's in-flight bytes are tracked per tree on the tree's `CallStack`
-inside the worker, so the check at the call refuses with guest code `quota` before the commit.
+inside the worker, so the check at the call refuses with guest code `quota` before the commit. A lifecycle hook's tree
+is linked to the tree that fired it, on the same thread, and its check also counts what that tree has staged and not
+stored. Each write or removal of a binary value marks the path in both before its hook runs (`mark_blob`), and a Wasm
+or native frame releases its holds after its commit was attempted or skipped (`CallStack::end_frame`).
+Under an object cap the `CallStack` also holds a ledger of pending creations: for each frame waiting on a composed
+call or on a write that can fire a hook, the paths it leaves a set at and their owner, so what runs below counts
+them (`CallStack::pending_creations`). A lifecycle hook's tree shares the ledger of the tree that fired it, on the
+same thread. Each object write and delete marks its path there before its hook runs, so the check reads no record,
+and a host without a cap records nothing.
 
 ## The webhook replay guard (ADR-0161 D21)
 
@@ -237,6 +290,10 @@ own cap is tested before the host's, and an identity already present answers bef
 - **Claim capacity:** `SharedState::claim_capacity()` sizes the node's claim limiter, which bounds the blocking hops that claim
   and release idempotency keys and replay identities, and that start an asynchronous operation. Mem and Fs take the trait default (16); PostgreSQL returns its query pool's
   size (`RESTACT_PG_POOL_SIZE`), since a claim hop holds one query connection.
+- **Idempotency claims on PostgreSQL** have no lease. A pending row older than `idem_live_secs` (the webhook lease, the
+  request timeout and a margin) reads as an unknown outcome, and the prune removes a pending row only past both that
+  bound and the retention. A claim the store cannot answer for is `IdemOutcome::Unavailable` (`503`, nothing runs),
+  never `InProgress`.
 
 `reset` keeps the guard on every store, since forgetting accepted identities would reopen replay.
 

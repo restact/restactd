@@ -11,6 +11,14 @@ summary: >-
 
 Amended by [ADR-0189](0189-remove-auto-create-binding.md): the `auto-create` mode is removed, so "coupled" means `strict` and a deploy is never a creating write (D1, D2, D4 to D6). Also amended by [ADR-0193](0193-startup-seeding.md) (D7): the audit's `host-bootstrap` seeds are the `RESTACT_SEED_DIRS` plan, and the audit reads them with the server's variable.
 
+Amended 2026-12-22 (restactd#2329): with policy inheritance on, a creation holds its missing parents while it stores (D3),
+which closes H7 and narrows H7b. Chris Byrd approved the fix and the 4-segment fold on 2026-12-22. The mechanism is
+[ADR-0209](0209-a-write-below-a-governing-anchor-holds-the-anchor.md) D1 and D2.
+
+Amended by [ADR-0215](0215-saving-code-over-an-inherited-verb.md): saving code over an inherited verb creates the shadow, owned by the caller (D9).
+
+Amended by [ADR-0220](0220-property-rules-of-two-owners-add-up.md): declared properties add up instead of the most specific one winning (D8, D9, D10).
+
 Proposed 2026-10-17; accepted 2026-10-21, restact#373 shipping first. Revised 2026-10-17 to apply the expert board's
 adopted amendments and the rulings of the same day, C1 to C9.
 
@@ -46,7 +54,7 @@ path prefix, and all of them are open to whoever creates the prefix first:
 |---|---|
 | Inherited verbs and accessors (ADR-0029, ADR-0031/0037) | Their code runs on the descendant with the caller's authority, including the owner's own requests. |
 | Lifecycle hooks (ADR-0035/0039; `resolve_def`, `wasm_exec.rs` ~458) | They see every write to the descendant and run under the hook owner's authority (the restact#307 metadata leak). |
-| Declared data properties (ADR-0112, ADR-0031 `inherit`) | They can narrow, hide, mark `final` or inject inherited values across the declaration's reach. |
+| Declared data properties (ADR-0112, ADR-0031 `inherit`) | They can narrow, hide, mark `final`, inject inherited values and supply `shared` ones. |
 | Governing anchors (ADR-0062) | `inherit:true` governs policy-less descendants absolutely, and under `governed-creation` a squatter's creating write may carry that anchor. |
 | Typed connectors (`llm`, ADR-0095) | An inherited action runs as the caller, so it may spend from any connector the caller may read. |
 
@@ -144,7 +152,8 @@ The defender is the owner of an existing object, plus every visitor who acts on 
   object means owning an object above it or, under a coupled mode, a definition anchored above it.
   Once an object exists, the set of principals with ancestor authority over it grows only by that
   object's owner's own act, or by an operator act on a direct request. The only exceptions are
-  H7b, a descendant committed between X's probe and X's commit, and H8 on Fs while it stands.
+  H7b, a descendant committed between X's probe and X's commit in the cases D3's locks leave open, and H8 on Fs while it
+  stands.
   Under a coupled mode, deletion and reown never leave a definition holding authority its anchor
   no longer grants (D6). Creating an object under an existing ancestor accepts that ancestor's
   owner as a class owner, the class/instance model of ADR-0029 and ADR-0079.
@@ -280,11 +289,18 @@ The defender is the owner of an existing object, plus every visitor who acts on 
     frame's wall, the tree's, a worker's or the request's): a read that runs past it refuses the write as
     `timeout` (504), not as a store error or a claim, and a verb's guest cannot catch it. The depth concern raised on #292 (`/a/r/e/a/l/l/y/...`)
     applies to option (b) below, not to this probe.
-  - **No ancestor locking.** A race in which P's probe of `X` passes while Q creates `X/d` lets
-    Q's object land under P's new `X`. The result is the same as if P had created X a moment
-    earlier and Q had then created under it. P gains nothing beyond the prospective claim in
-    residual H2, so no subtree lock is taken. This holds for both executor backends and across
-    PostgreSQL nodes. The window is residual H7b.
+  - **A creation holds its missing parents.** With policy inheritance on (and so the guard on, whenever auth is
+    configured), a creation takes a shared lock on each parent path that has no stored object, up to its nearest marked
+    anchor, and holds it from before its second-pass checks until it is stored (ADR-0209 D1). P's creation of `X` holds
+    `X`'s own lock while it probes and stores, so it and Q's creation of `X/d` run one after the other. Q first: P's probe
+    finds `X/d` and P gets `409` `ancestor-claim`. P first: Q's creation is decided against the `X` that P stored. This
+    holds for both executor backends and across PostgreSQL nodes. No lock is taken on a parent that is stored, or on one
+    above the nearest marked anchor, which decides whatever appears above it.
+  - **The fold.** A missing parent deeper than 4 segments is held as the path's first 4 segments, shared, and a creation
+    with a marked `$policy` deeper than 4 segments holds that prefix exclusively. One creation names at most 5 keys and
+    one atomic invocation at most 166 (ADR-0209 D1).
+  - **With policy inheritance off** no parent lock is taken: `X`'s `$policy` does not govern `X/d` then, so both objects
+    stored is what creating `X` first gives. That window is residual H7b.
 
 - **D4 — The refusal.** `409` with the new `restact_code` `ancestor-claim`. The detail of every
   `ancestor-claim` refusal is exactly:
@@ -402,6 +418,10 @@ The defender is the owner of an existing object, plus every visitor who acts on 
   at the same level by adding literals after a wildcard. Applies to verb, accessor, hook and
   declared-property resolution (`registry.rs` lines 229, 244, 271, 310, 460).
 
+  For declared properties this order selects values only; restrictions add up, and a lower owner's
+  overlapping declaration is refused (ADR-0220). The reasons against refusing overlaps do not apply
+  there: stored pairs add up, and only for a `shared` name can a lower owner stop a higher one.
+
   This holds per verb name. Accessor dispatch first applies the method's name preference
   (ADR-0037), so a preferred-name candidate at any depth precedes it; and a principal who creates
   inside another's subtree (H2) can become the deeper owner. D8 does not depend on D1. D10 depends
@@ -427,7 +447,8 @@ The defender is the owner of an existing object, plus every visitor who acts on 
     the D8 order.
 
 - **D9 — The shadowing rule (answers #213).** An object's owner may shadow an inherited
-  definition on their own object without the ancestor definition's authority. Customization is
+  definition on their own object without the ancestor definition's authority. This does not cover a
+  declared property. Customization is
   the class/instance model, and ADR-0060 already rejected the alternative. The ADR records the
   hazard honestly: a visitor who invokes a verb on someone else's object runs code chosen by that
   object's owner, with the visitor's authority. A shadow makes that substitution invisible. ADR-0079
@@ -454,8 +475,8 @@ The defender is the owner of an existing object, plus every visitor who acts on 
   - **Cost.** A per-verb-name count of sealed entries keeps today's early-return walk when none
     exist.
   - **Interactions.** Sealing applies to verbs, accessors and hooks: it is how a class owner makes
-    a validator or an audit hook impossible to bypass on its instances. Declared-property
-    resolution is unchanged, since ADR-0112 already allows only narrowing. Sealing lets a class
+    a validator or an audit hook impossible to bypass on its instances. Declared
+    properties need no seal (ADR-0220). Sealing lets a class
     owner withdraw instance customization after the fact; that is the consent given by creating
     under the ancestor.
   - **Order.** It depends on D1, because without the guard a squatter's seal would make the hijack
@@ -829,14 +850,16 @@ Details pass through) and the `plugins/` skills all see the same 409 and detail.
   example a bridge configured with the operator's everyday bearer, is the operator for D1's
   exemption on direct requests. Give agents a delegated grant (ADR-0109) or a non-operator
   principal.
-- **H7, concurrent creation under anchor governance.** Q's creating write can pass the anchor gate
-  before P's concurrent creation installs an anchor at X; no ancestor lock is taken by design.
-- **H7b, the probe window.** The probe runs under X's lock, but a concurrent creation of `X/q`
-  takes only `X/q`'s lock. A descendant committed between X's probe and X's commit ends up below X.
-  The window is one write's duration. Audit item 1 reports such objects. Closing it needs an
-  ancestor intention lock, which phase 1 does not take. The window gives a creator nothing beyond
-  H2, because creating X earlier, which D1 always allows, reaches the same state; no ancestor lock
-  is taken. D1's invariant names H7b, with H8, as its exceptions.
+- **H7, concurrent creation under anchor governance.** Closed by D3 (restactd#2329). Q's creating write could pass the
+  anchor gate before P's concurrent creation installed a marked anchor at X, and Q's object was then stored inside P's
+  private area, which no one-at-a-time order allows.
+- **H7b, the probe window.** The probe runs under X's lock, and a descendant that did not take a key X's creation holds
+  can commit between X's probe and X's commit, and end up below X. The window is one write's duration, and audit item 1
+  reports such objects. D3's locks close it with policy inheritance on, except in two cases: an unmarked X deeper than
+  4 segments, which takes no prefix, so both objects are stored as "X first" gives; and a parent that was stored when the
+  descendant's creation looked and was deleted and created again while it stored (ADR-0209, Residual risk). With policy
+  inheritance off the window stays, and gives a creator nothing beyond H2, because creating X earlier, which D1 always
+  allows, reaches the same state. D1's invariant names H7b, with H8, as its exceptions.
 - **H8, the Fs crash window.** On Fs an object's state file is written before its index entry, so a crash or a killed
   isolation worker between the two leaves a committed object unindexed; the probe and `GET /v1` miss it until that
   path's next write. The lock-free fast path of a repeat write has a similar window: a DELETE between its `stored_owner`
@@ -924,9 +947,18 @@ The D6 cascade and the D3 probe list definitions from the store (`Store::deploym
 `Store::lifecycle_hook_owners`, so a definition another node deployed counts before this node has
 loaded it. A store read error refuses the operation.
 
+## Amendment (2026-12-22, restactd#2329): a creation holds its missing parents
+
+Chris Byrd approved the fix and the 4-segment fold on 2026-12-22. D3 had taken no lock on a parent path, on the ground
+that P creating `X` and Q creating `X/d` at once gave the same result as P creating `X` a moment earlier. That is not so
+when `X` is created with a `$policy` marked `inherit: true` that does not admit Q. With P first, Q gets `404`. With Q
+first, P gets `409` `ancestor-claim`. In the race, both were stored, P's policy governed `X/d`, and Q could no longer
+read or update it. D1, D3, H7 and H7b above state the rule as amended. ADR-0209 has the mechanism, the costs and the
+alternatives.
+
 ## References
 
-restact#292, restact#213, restact#285, restact#291, restact#205, restact#307, restact#370,
+restactd#2329, restact#292, restact#213, restact#285, restact#291, restact#205, restact#307, restact#370,
 restact#371, restact#373, restact#378, restact#380, restact#388. ADR-0029, ADR-0030, ADR-0031, ADR-0035, ADR-0037, ADR-0044, ADR-0046,
 ADR-0052, ADR-0060, ADR-0062, ADR-0079, ADR-0085, ADR-0087, ADR-0095, ADR-0100, ADR-0109, ADR-0110,
 ADR-0111, ADR-0112, ADR-0113. RFC 4918 §9.7.1.

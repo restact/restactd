@@ -47,6 +47,10 @@ t "true false false false" host/src/telemetry.rs
 t "true false false false" host/src/telemetry/anything.rs
 t "true false false false" host/tests/adr0100_c8_sampler.rs
 t "true false false false" spec/decisions/0100-observability-tracing-otlp.md
+# the otel job runs the openbao tests too
+t "true false false false" host/src/secrets_openbao.rs
+t "true false false false" host/tests/support/openbao_stub.rs
+t "true false false false" host/tests/protocol_misc/public_text_425.rs
 # postgres: HEAD content `feature = "postgres"` (host/src/events.rs, host/src/quota.rs) and the named paths.
 t "false true false false" host/src/events.rs
 t "false true false false" host/src/quota.rs
@@ -235,4 +239,31 @@ ev "$HT" push "$base" "$code" "" "$M" feature/x
 ev "$HT" workflow_dispatch "$base" "$docs" "" "$M" main
 qev true pull_request "$base" "$docs" false "" feature/x
 wev true pull_request "$base" "$docs" false "" feature/x
+
+# `compile` gates the `gate` job alone: true whenever heavy is, and for a draft what the changed paths say.
+cev() { local want="$1"; shift; prmain "$@"; set -- "${ARGS[@]}"
+  local got; got="$(cd "$T0" && "$here/scripts/ci/classify-event.sh" "$@" 2>/dev/null)"
+  local line; line="$(printf '%s\n' "$got" | grep -E '^(heavy|compile)=' | tr '\n' ' ')"
+  local exp="heavy=${want% *} compile=${want#* } "
+  if [ "$line" = "$exp" ]; then echo "ok   event $exp<- $*"; else echo "FAIL event want '$exp' got '$line' <- $*"; fail=1; fi; }
+cev "false false" pull_request "$base" "$docs" true                  # docs-only draft
+cev "false true"  pull_request "$base" "$code" true                  # code draft
+cev "false true"  pull_request "$base" "$lock" true
+cev "false false" pull_request "$base" "$docs" true "" feature/x     # stacked draft: the paths still decide
+cev "false true"  pull_request "$base" "$code" true "" feature/x
+cev "false false" pull_request "$code" "$side" true                  # merge-base diff: code that only the base gained does not count
+cev "false true"  pull_request "" "" true                            # no diff on a draft => compile
+cev "false true"  pull_request "$Z" "$docs" true
+cev "false true"  pull_request deadbeefdeadbeef "$docs" true
+cev "false false" pull_request "$base" "$docs"                       # docs-only ready PR
+cev "true true"   pull_request "$base" "$code"
+cev "true true"   pull_request "$base" "$docs" false "" feature/x
+cev "true true"   pull_request deadbeefdeadbeef "$docs"
+cev "false false" push "$base" "$docs" "" "$M"                       # light push
+cev "true true"   push "$base" "$code" "" "$M"
+cev "true true"   push "$Z" "$docs" "" "$M"
+cev "true true"   push "$side" "$docs" "" "$M"
+cev "true true"   push "$base" "$docs" "" refs/heads/feature
+cev "true true"   workflow_dispatch "" ""
+cev "true true"   schedule "" ""
 exit "$fail"

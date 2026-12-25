@@ -11,7 +11,7 @@ use std::sync::mpsc;
 use std::time::Duration;
 
 use crate::store::{
-    checkpoint_plan, copy_snapshot, copy_snapshot_with, sha256_hex, verify_snapshot, verify_store_root,
+    checkpoint_plan, copy_hook, copy_snapshot, copy_snapshot_with, sha256_hex, verify_snapshot, verify_store_root,
     DeploymentRecord, FsStore, Store,
 };
 
@@ -172,7 +172,16 @@ fn verify_store_root_rejects_each_corruption() {
                 fs::write(p, v.to_string()).unwrap();
             }),
         ),
-        ("objects.json that is not JSON", Box::new(|s| fs::write(s.join("objects.json"), "nope").unwrap())),
+        (
+            "a deployment whose kind is neither function nor action",
+            Box::new(|s| {
+                let p = s.join("deployments.json");
+                let mut v: serde_json::Value = serde_json::from_slice(&fs::read(&p).unwrap()).unwrap();
+                v[0]["kind"] = serde_json::json!("actoin");
+                fs::write(p, v.to_string()).unwrap();
+            }),
+        ),
+        ("objects.log that is not a log", Box::new(|s| fs::write(s.join("objects.log"), "nope").unwrap())),
         (
             "a state file that is not JSON",
             Box::new(|s| {
@@ -236,7 +245,7 @@ fn live_copy_takes_index_files_then_state_then_blobs() {
     let names: Vec<String> =
         plan.iter().map(|p| p.strip_prefix(root.path()).unwrap().to_string_lossy().into_owned()).collect();
     let pos = |n: &str| names.iter().position(|x| x == n).unwrap_or_else(|| panic!("{n} is in the plan: {names:?}"));
-    let last_index = ["deployments.json", "objects.json", "registrations.json", "grants.json", "format.json"]
+    let last_index = ["deployments.json", "objects.log", "registrations.json", "grants.json", "format.json"]
         .iter()
         .map(|n| pos(n))
         .max()
@@ -254,6 +263,72 @@ fn live_copy_takes_index_files_then_state_then_blobs() {
     .unwrap();
     assert_eq!(copied, names, "the copy takes the artifacts in the plan's order");
     assert!(verify_snapshot(&snap).is_ok(), "and the result verifies");
+}
+
+/// A state file that is deleted while a live copy runs is left out and the rest is copied. Any other file
+/// that disappears fails the copy, and so does a state file of a store that no request can change.
+#[test]
+fn a_state_file_deleted_during_the_copy_is_left_out() {
+    fn first_in(dir: &Path, ext: &str) -> std::path::PathBuf {
+        let mut v: Vec<_> = fs::read_dir(dir).unwrap().map(|e| e.unwrap().path()).collect();
+        v.sort();
+        v.into_iter().find(|p| p.extension().is_some_and(|x| x == ext)).expect("setup: a file to remove")
+    }
+    for (sub, live, survives) in
+        [("state", true, true), ("state", false, false), ("blobs", true, false), ("", true, false)]
+    {
+        let root = tempfile::tempdir().unwrap();
+        let store = populated(root.path());
+        let victim = match sub {
+            "" => root.path().join("deployments.json"),
+            "state" => first_in(&root.path().join(sub), "json"),
+            _ => first_in(&root.path().join(sub), "wasm"),
+        };
+        let rel = victim.strip_prefix(root.path()).unwrap().to_path_buf();
+        let snap_root = tempfile::tempdir().unwrap();
+        let snap = snap_root.path().join("snap");
+        let target = victim.clone();
+        copy_hook::set(Some(Box::new(move |p| {
+            if p == target {
+                fs::remove_file(p).unwrap();
+            }
+        })));
+        let r = if live { store.checkpoint(&snap) } else { copy_snapshot(root.path(), None, &snap) };
+        copy_hook::set(None);
+        assert!(!victim.exists(), "{sub}/: control, the file was removed during the copy");
+        if survives {
+            r.unwrap_or_else(|e| panic!("{sub}/: the remaining files are copied: {e}"));
+            let want = tree(&root.path().join("state"));
+            assert!(!want.is_empty(), "setup: another state file remains");
+            assert_eq!(tree(&snap.join("store/state")), want, "every remaining state file is in the snapshot");
+            assert!(!snap.join("store").join(&rel).exists(), "the deleted one is not");
+            verify_snapshot(&snap).expect("the snapshot verifies");
+        } else {
+            let e = r.expect_err("the missing file fails the copy");
+            assert_eq!(e.kind(), std::io::ErrorKind::NotFound, "{}: {e}", rel.display());
+            assert!(!snap.exists(), "{}: the partial snapshot is removed", rel.display());
+        }
+    }
+}
+
+/// A write stages its bytes in a temp file that goes away at the rename, so a copy that took it up could fail.
+#[test]
+fn a_copy_leaves_out_the_temp_files_of_running_writes() {
+    let root = tempfile::tempdir().unwrap();
+    let store = populated(root.path());
+    let temp = crate::store::temp_file_name("0a.wasm", 7001, 1);
+    for sub in ["state", "blobs"] {
+        fs::write(root.path().join(sub).join(&temp), b"half").unwrap();
+    }
+    let snap_root = tempfile::tempdir().unwrap();
+    let snap = snap_root.path().join("snap");
+    store.checkpoint(&snap).unwrap();
+    for sub in ["state", "blobs"] {
+        let copied = snap.join("store").join(sub);
+        assert!(fs::read_dir(&copied).unwrap().count() > 0, "control: {sub}/ was copied");
+        assert!(!copied.join(&temp).exists(), "{sub}/: the temp file was copied");
+    }
+    verify_snapshot(&snap).expect("the snapshot verifies");
 }
 
 /// The replay log lives in the data directory, beside the store root: a snapshot carries it beside
@@ -399,7 +474,7 @@ fn snapshot_files_do_not_inherit_the_source_modes() {
 /// left behind shows how far it got: the index files before `state/`, and `state/` before `blobs/`.
 #[test]
 fn the_real_checkpoint_copies_index_files_then_state_then_blobs() {
-    let index = ["deployments.json", "objects.json", "registrations.json", "grants.json", "format.json"];
+    let index = ["deployments.json", "objects.log", "registrations.json", "grants.json", "format.json"];
     // Stop at state/: every index file is already there, blobs/ is not.
     let root = tempfile::tempdir().unwrap();
     let store = populated(root.path());
@@ -555,5 +630,45 @@ fn a_file_swapped_in_during_the_copy_is_refused_without_hanging() {
         assert!(cycles.load(std::sync::atomic::Ordering::Relaxed) > 0, "{kind}: test setup: the swapper never ran");
         let leaked = got.unwrap_or_else(|_| panic!("{kind}: the copy hung on a swapped-in file"));
         assert!(!leaked, "{kind}: the symlink target's bytes were copied into the snapshot");
+    }
+}
+
+/// No log line may carry what a damaged index line holds (ADR-0100 D10): a write, the snapshot
+/// check and the boot open name the file and the byte only.
+#[test]
+fn a_wrongly_typed_object_index_is_reported_by_position_never_by_value() {
+    // (the damaged line's JSON, what it must not echo); each carries a right checksum
+    let cases = [
+        (r#""SENTINEL-value""#, "SENTINEL-value"),
+        (r#"{"add":[8675309867]}"#, "8675309867"),
+        (r#"{"add":["secret/SENTINEL-path",7]}"#, "SENTINEL-path"),
+        (r#"{"SENTINEL-key":["a"]}"#, "SENTINEL-key"),
+    ];
+    for (json, sentinel) in cases {
+        let root = tempfile::tempdir().unwrap();
+        let store = populated(root.path());
+        let index = root.path().join("objects.log");
+        let mut bytes = fs::read(&index).unwrap();
+        let at = bytes.len();
+        bytes.extend(format!("{:08x} {json}\n", crc32fast::hash(json.as_bytes())).into_bytes());
+        fs::write(&index, bytes).unwrap();
+        let expected = format!(
+            "{} is damaged at byte {at}; the object index cannot be read and the file was left untouched",
+            index.display()
+        );
+
+        let write = store.put_attrs("docs/new", &BTreeMap::new()).expect_err("a damaged index refuses").to_string();
+        assert!(!write.contains(sentinel), "the write error echoes the line");
+        assert!(write == expected, "the write error is not the path, the byte and the fixed sentence");
+
+        let check = verify_store_root(root.path()).expect_err("a damaged index fails the check");
+        assert!(!check.contains(sentinel), "the snapshot check echoes the line");
+        assert!(check == expected, "the check is not the path, the byte and the fixed sentence");
+
+        drop(store);
+        let open = FsStore::open(root.path()).err().expect("the boot open refuses").to_string();
+        assert!(!open.contains(sentinel), "the open refusal echoes the line");
+        assert!(open.contains(&expected), "the open refusal does not name the file and the byte");
+        assert!(open.ends_with("then start the host again"), "the open refusal lost its remedy");
     }
 }

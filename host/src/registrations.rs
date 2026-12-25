@@ -19,14 +19,14 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 
-use axum::extract::{Path, State};
+use axum::extract::State;
 use axum::http::{header, HeaderMap, Method, StatusCode};
 use axum::response::{IntoResponse, Response};
 
 use crate::app_state::AppState;
 use crate::auth::Principal;
 use crate::coordinator::Claim;
-use crate::http_util::problem;
+use crate::http_util::{problem, ItemId};
 use crate::invoke::{random_op_suffix, run_wasm_blocking};
 use crate::store::{now_unix, RegistrationRecord, Store};
 use tracing::instrument::WithSubscriber as _;
@@ -436,11 +436,13 @@ fn execute_refusal(state: &AppState, target: &str, registrant: &Principal, noun:
     // claim grants does not carry, and the registration is refused.
     let readers_resolver = crate::executors::ExecutorReaders(state.exec.as_ref());
     let policy = state.exec.verb_policy(target);
-    let allowed = policy
-        .as_ref()
-        .map(|p| p.allows(crate::policy::Action::Execute, registrant, &readers_resolver))
-        .unwrap_or(false);
-    match policy.filter(|_| allowed) {
+    let decision = policy.as_ref().map_or(crate::policy::Decision::Refuses, |p| {
+        p.allows(crate::policy::Action::Execute, registrant, &readers_resolver)
+    });
+    if decision == crate::policy::Decision::Unknown {
+        return Err(crate::http_util::invoke_error_to_problem(noun, crate::wasm_exec::undecided_error()));
+    }
+    match policy.filter(|_| decision.admits()) {
         Some(p) => Ok(p.owner),
         None => Err(problem(
             StatusCode::FORBIDDEN,
@@ -703,7 +705,7 @@ async fn create_registration(
             Ok(false) => {
                 return Err(problem(StatusCode::NOT_FOUND, "not-found", format!("no readable topic at '{t}'"), noun))
             }
-            Err(_) => return Err(crate::data_plane::store_fault_problem(noun)),
+            Err(e) => return Err(crate::data_plane::read_fault_problem(noun, e)),
         }
         // Stage 2, against the attenuated REGISTRANT (subject only): the
         // authority every delivery will be checked with. Runs only for a
@@ -719,7 +721,7 @@ async fn create_registration(
                 ),
                 noun,
             )),
-            Err(_) => Err(crate::data_plane::store_fault_problem(noun)),
+            Err(e) => Err(crate::data_plane::read_fault_problem(noun, e)),
         }
     })
     .await;
@@ -807,7 +809,14 @@ async fn create_registration(
         // ("restore … from a backup"); neither belongs in a caller-facing response body, so it takes
         // the generic-body treatment `management.rs`'s deploy paths have.
         Err(e) => {
-            return crate::management::store_error_problem("persist a schedule/subscription", &e.to_string(), noun)
+            // The outcome is unknown and each create gets a new id, so a repeat can leave two registrations firing.
+            let retry = crate::wasm_exec::Retry::Withheld;
+            return crate::management::store_error_problem(
+                "persist a schedule/subscription",
+                &e.to_string(),
+                retry,
+                noun,
+            );
         }
     }
     (StatusCode::CREATED, [(header::LOCATION, format!("/act/{noun}/{}", rec.id))], axum::Json(record_json(&rec)))
@@ -951,7 +960,13 @@ async fn registration_item(
             });
             // Same generic-body treatment as the create path above.
             if let Err(e) = done {
-                return crate::management::store_error_problem("remove a schedule/subscription", &e.to_string(), noun);
+                let retry = crate::wasm_exec::Retry::of(&e);
+                return crate::management::store_error_problem(
+                    "remove a schedule/subscription",
+                    &e.to_string(),
+                    retry,
+                    noun,
+                );
             }
             StatusCode::NO_CONTENT.into_response()
         }
@@ -994,7 +1009,7 @@ pub(crate) async fn list_schedules(State(state): State<Arc<AppState>>, headers: 
 pub(crate) async fn schedule_item(
     method: Method,
     State(state): State<Arc<AppState>>,
-    Path(id): Path<String>,
+    ItemId(id): ItemId,
     headers: HeaderMap,
 ) -> Response {
     registration_item(state, "schedule", method, headers, id).await
@@ -1012,7 +1027,7 @@ pub(crate) async fn list_subscriptions(State(state): State<Arc<AppState>>, heade
 pub(crate) async fn subscription_item(
     method: Method,
     State(state): State<Arc<AppState>>,
-    Path(id): Path<String>,
+    ItemId(id): ItemId,
     headers: HeaderMap,
 ) -> Response {
     registration_item(state, "subscription", method, headers, id).await
@@ -1183,11 +1198,13 @@ fn fired_from(rec: &RegistrationRecord, res: Result<Ran, tokio::task::JoinError>
             // newline (the `[hook …] not fired: {e}` precedent) -- both
             // escaped before this line prints.
             let target = crate::egress::escape_field(&rec.target);
-            let e_str = e.to_string();
+            let e_str = e.log_line();
             // A refusal's text names no principal, so the line names the registrant.
             let registrant = if matches!(
                 e,
-                crate::wasm_exec::InvokeError::Forbidden(_) | crate::wasm_exec::InvokeError::Remote { status: 403, .. }
+                crate::wasm_exec::InvokeError::Forbidden(_)
+                    | crate::wasm_exec::InvokeError::PropertyForbidden(_)
+                    | crate::wasm_exec::InvokeError::Remote { status: 403, .. }
             ) {
                 format!(" registrant='{}'", crate::egress::escape_field(&rec.owner))
             } else {
@@ -1584,14 +1601,22 @@ pub(crate) fn event_read_gate(
             Some(_) => Err("not-readable"),
         };
     }
-    if !exec.object_directly_readable(&ev.topic, principal) {
-        return Err("not-readable");
+    // A gap for a deleted topic carries its deletion's read set, since there is no object left to read.
+    if ev.name == "gap" && ev.floor_gap {
+        if let Some(set) = ev.pre_delete_read.as_deref() {
+            return if set.admits(principal) { Ok(()) } else { Err("not-readable") };
+        }
     }
     // ADR-0158 D7: every event with a seq is held to the topic's floor, per subscriber, which fails closed. It
-    // is read after the read check so a change in between cannot widen the check and miss the floor.
-    if ev.seq > 0
-        && crate::replay_floor::withheld_by_floor(exec.replay_floor(&ev.topic).map(Some).map_err(drop), ev.seq)
-    {
+    // is read after the read check so a change in between cannot widen the check and miss the floor, and both
+    // are one judged pass, so a reset's clear or wipe that overlaps them refuses.
+    let Ok(read) = exec.judged_topic_read(&ev.topic, Some(principal), ev.seq > 0, &mut || {}) else {
+        return Err("not-readable");
+    };
+    if !matches!(read.readable, Ok(true)) {
+        return Err("not-readable");
+    }
+    if ev.seq > 0 && crate::replay_floor::withheld_by_floor(read.floor.map(Some).map_err(drop), ev.seq) {
         return Err(BELOW_FLOOR);
     }
     Ok(())
@@ -1964,7 +1989,7 @@ mod r3_i1_tests {
 
     async fn call_delete_schedule(state: &Arc<AppState>, id: &str) -> (StatusCode, String) {
         let resp =
-            schedule_item(Method::DELETE, State(Arc::clone(state)), Path(id.to_string()), HeaderMap::new()).await;
+            schedule_item(Method::DELETE, State(Arc::clone(state)), ItemId(id.to_string()), HeaderMap::new()).await;
         response_parts(resp).await
     }
 
@@ -1972,6 +1997,64 @@ mod r3_i1_tests {
         let status = resp.status();
         let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX).await.expect("collect body");
         (status, String::from_utf8_lossy(&bytes).into_owned())
+    }
+
+    async fn retry_after_of(resp: Response) -> (StatusCode, Option<String>, String) {
+        let h = resp.headers().get(header::RETRY_AFTER).map(|v| v.to_str().expect("ascii").to_string());
+        let (status, body) = response_parts(resp).await;
+        (status, h, body)
+    }
+
+    async fn create_answer(state: &Arc<AppState>) -> (StatusCode, Option<String>, String) {
+        let body = axum::body::Bytes::from_static(br#"{"target":"thing:poke","intervalSeconds":60}"#);
+        retry_after_of(create_schedule(State(Arc::clone(state)), HeaderMap::new(), body).await).await
+    }
+
+    async fn delete_answer(state: &Arc<AppState>, id: &str) -> (StatusCode, Option<String>, String) {
+        let id = ItemId(id.to_string());
+        retry_after_of(schedule_item(Method::DELETE, State(Arc::clone(state)), id, HeaderMap::new()).await).await
+    }
+
+    /// A create's outcome is unknown after a refused write and each create gets a new id, so only the
+    /// delete, which is safe to repeat, invites a retry.
+    #[tokio::test]
+    async fn a_refused_create_does_not_invite_a_retry_and_a_refused_delete_does() {
+        let fs = crate::tests::fault_store_tests::FaultStore::new(Arc::new(crate::store::MemStore::new()));
+        let store: Arc<dyn Store> = fs.clone();
+        let exec = WasmtimeExecutor::new(Arc::clone(&store)).expect("executor");
+        exec.deploy("thing:poke", &tiny_component(), opts()).expect("deploy target");
+        let regs = Arc::new(RegState::new(store, true, 1, 32, 32, 1000));
+        let state = with_regs(mk_state(Arc::new(exec), None, Default::default()), regs);
+        let (s, _, b) = create_answer(&state).await;
+        assert_eq!(s, StatusCode::CREATED, "healthy control: {b}");
+        let id = state.regs.snapshot().keys().next().cloned().expect("the control schedule");
+
+        fs.fail_create_registration();
+        let before = fs.injected();
+        let (s, retry, b) = create_answer(&state).await;
+        assert!(fs.injected() > before, "the create never failed");
+        assert_eq!((s, retry), (StatusCode::SERVICE_UNAVAILABLE, None), "{b}");
+        assert!(b.contains("\"unavailable\""), "{b}");
+
+        fs.fail_delete_registration();
+        let before = fs.injected();
+        let (s, retry, b) = delete_answer(&state, &id).await;
+        assert!(fs.injected() > before, "the delete never failed");
+        assert_eq!((s, retry.as_deref()), (StatusCode::SERVICE_UNAVAILABLE, Some("1")), "{b}");
+        fs.heal();
+        let (s, _, b) = delete_answer(&state, &id).await;
+        assert_eq!(s, StatusCode::NO_CONTENT, "the retry lands: {b}");
+    }
+
+    #[tokio::test]
+    async fn a_delete_refused_for_a_damaged_manifest_says_no_retry() {
+        let (state, manifest_path, _dir) = state_with_one_schedule().await;
+        let id = state.regs.snapshot().keys().next().cloned().expect("the sanity schedule");
+        fs::write(&manifest_path, b"not json at all").expect("corrupt the manifest");
+        let (s, retry, b) = delete_answer(&state, &id).await;
+        assert_eq!((s, retry), (StatusCode::SERVICE_UNAVAILABLE, None), "{b}");
+        assert!(b.contains("the durable store refused the write"), "{b}");
+        assert_eq!(fs::read(&manifest_path).expect("manifest"), b"not json at all", "nothing was overwritten");
     }
 
     #[tokio::test]

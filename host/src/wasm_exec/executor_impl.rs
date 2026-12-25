@@ -108,11 +108,24 @@ impl Executor for WasmtimeExecutor {
     fn script_languages(&self) -> Vec<String> {
         WasmtimeExecutor::script_languages(self)
     }
+    fn object_delete_supported(&self) -> bool {
+        self.ctx.object_delete_supported
+    }
     fn resolve_kind(&self, route: &str) -> Option<VerbKind> {
         WasmtimeExecutor::resolve_kind(self, route)
     }
     fn resolve_defining_route(&self, route: &str) -> Option<String> {
         WasmtimeExecutor::resolve_defining_route(self, route)
+    }
+    fn query_refusal(
+        &self,
+        route: &str,
+        required: VerbKind,
+        principal: &Principal,
+        account: &crate::http_verb::webhook::account::CostAccount,
+        q: &crate::query_params::ParsedQuery,
+    ) -> Option<InvokeError> {
+        WasmtimeExecutor::query_refusal(self, route, required, principal, account, q)
     }
     fn verb_policy(&self, route: &str) -> Option<Policy> {
         WasmtimeExecutor::verb_policy(self, route)
@@ -127,11 +140,14 @@ impl Executor for WasmtimeExecutor {
     ) -> Option<crate::registry::NativeConflict> {
         WasmtimeExecutor::native_write_conflict(self, route, write)
     }
-    fn verb_code(&self, route: &str) -> Option<(Vec<u8>, String)> {
-        WasmtimeExecutor::verb_code(self, route)
+    fn try_verb_code(&self, route: &str) -> std::io::Result<Option<(Vec<u8>, String)>> {
+        WasmtimeExecutor::try_verb_code(self, route)
     }
-    fn verb_source(&self, route: &str) -> Option<(Vec<u8>, String, String)> {
-        WasmtimeExecutor::verb_source(self, route)
+    fn try_verb_source(&self, route: &str) -> std::io::Result<Option<(Vec<u8>, String, String)>> {
+        WasmtimeExecutor::try_verb_source(self, route)
+    }
+    fn try_verb_history(&self, route: &str) -> std::io::Result<Option<crate::store::DeploymentRecord>> {
+        WasmtimeExecutor::try_verb_history(self, route)
     }
     fn verb_info(&self, route: &str) -> Option<VerbInfo> {
         WasmtimeExecutor::verb_info(self, route)
@@ -162,6 +178,26 @@ impl Executor for WasmtimeExecutor {
         hint: Option<PreparedReplace>,
     ) -> Option<std::result::Result<DeployInfo, DeployError>> {
         WasmtimeExecutor::replace_source(self, route, source, media_type, deployed_by, via, hint)
+    }
+    fn code_target(&self, route: &str) -> std::io::Result<Option<CodeTarget>> {
+        WasmtimeExecutor::code_target(self, route)
+    }
+    fn prepare_override(
+        &self,
+        from: &InheritedDefinition,
+        copy: &OverrideWrite,
+        bytes: &[u8],
+    ) -> Option<PreparedReplace> {
+        WasmtimeExecutor::prepare_override(self, from, copy, bytes)
+    }
+    fn commit_override(
+        &self,
+        from: &InheritedDefinition,
+        copy: &OverrideWrite,
+        bytes: &[u8],
+        hint: Option<PreparedReplace>,
+    ) -> std::result::Result<Overridden, DeployError> {
+        WasmtimeExecutor::commit_override(self, from, copy, bytes, hint)
     }
     fn prepare_replace(&self, route: &str, bytes: &[u8], media_type: Option<&str>) -> Option<PreparedReplace> {
         WasmtimeExecutor::prepare_replace(self, route, bytes, media_type)
@@ -227,8 +263,15 @@ impl Executor for WasmtimeExecutor {
         props: Vec<PropertyDefRecord>,
         writer: Option<String>,
         via: Option<crate::store::DelegatedWrite>,
-    ) -> Option<std::result::Result<(), DeployError>> {
+    ) -> Option<std::result::Result<crate::executors::PropsWrite, DeployError>> {
         WasmtimeExecutor::set_properties(self, route, props, writer, via)
+    }
+    fn visit_property_overlaps(
+        &self,
+        rec: &crate::store::DeploymentRecord,
+        visit: &mut dyn FnMut(crate::executors::DeclarationOverlap),
+    ) -> std::io::Result<()> {
+        WasmtimeExecutor::visit_property_overlaps(self, rec, visit)
     }
     fn reown(
         &self,
@@ -237,9 +280,6 @@ impl Executor for WasmtimeExecutor {
         to: &str,
     ) -> Option<std::result::Result<crate::executors::ReownVerbOutcome, DeployError>> {
         WasmtimeExecutor::reown(self, route, from, to)
-    }
-    fn verb_history(&self, route: &str) -> Option<crate::store::DeploymentRecord> {
-        WasmtimeExecutor::verb_history(self, route)
     }
     fn rollback(
         &self,
@@ -283,11 +323,28 @@ impl Executor for WasmtimeExecutor {
     fn checkpoint(&self, dest: &std::path::Path) -> std::io::Result<()> {
         WasmtimeExecutor::checkpoint(self, dest)
     }
+    #[cfg(test)]
     fn object_get(&self, object_path: &str, principal: &Principal) -> Option<crate::store::Attrs> {
         WasmtimeExecutor::object_get(self, object_path, principal)
     }
+    fn object_get_checked(
+        &self,
+        object_path: &str,
+        principal: &Principal,
+    ) -> std::result::Result<Option<crate::store::Attrs>, InvokeError> {
+        self.refuse_unknown_registry()?;
+        self.ctx.read_object_checked(object_path, principal)
+    }
+    fn object_get_withheld(
+        &self,
+        object_path: &str,
+        principal: &Principal,
+    ) -> std::result::Result<Option<(crate::store::Attrs, Vec<Withheld>)>, InvokeError> {
+        self.refuse_unknown_registry()?;
+        self.ctx.read_object_withheld(object_path, principal)
+    }
     fn object_get_repr(&self, object_path: &str, principal: &Principal) -> crate::executors::ObjectRepr {
-        if self.restore_refusal().is_some() {
+        if self.ctx.registry.list_unread() {
             return crate::executors::ObjectRepr::Fault;
         }
         WasmtimeExecutor::object_get_repr(self, object_path, principal)
@@ -326,6 +383,18 @@ impl Executor for WasmtimeExecutor {
         principal: &Principal,
     ) -> Result<(Vec<crate::store::QueryObject>, Option<String>), crate::PageTokenError> {
         WasmtimeExecutor::query_objects(self, prefix, order_by, descending, predicate, limit, token, principal)
+    }
+    fn list_page(
+        &self,
+        prefix: &str,
+        filter: Option<(&str, &str)>,
+        mask: &std::collections::BTreeSet<String>,
+        limit: usize,
+        token: Option<&str>,
+        principal: &Principal,
+        deadline: Option<std::time::Instant>,
+    ) -> Result<(Vec<crate::store::ListedObject>, Option<String>), crate::PageTokenError> {
+        self.ctx.list_page(prefix, filter, mask, limit, token, principal, deadline)
     }
     fn object_put_blob_origin(
         &self,
@@ -367,10 +436,20 @@ impl Executor for WasmtimeExecutor {
     fn object_governance_fault(&self, object_path: &str) -> bool {
         WasmtimeExecutor::object_governance_fault(self, object_path)
     }
+    #[cfg(test)]
     fn replay_floor(&self, topic: &str) -> std::result::Result<u64, InvokeError> {
         self.ctx.replay_floor(topic)
     }
-    fn readers_can_read(&self, object_path: &str, principal: &Principal) -> bool {
+    fn judged_topic_read(
+        &self,
+        topic: &str,
+        reader: Option<&Principal>,
+        dated: bool,
+        first: &mut dyn FnMut(),
+    ) -> std::result::Result<crate::executors::TopicRead, InvokeError> {
+        self.ctx.judged_topic_read(topic, reader, dated, first)
+    }
+    fn readers_can_read(&self, object_path: &str, principal: &Principal) -> crate::policy::Decision {
         WasmtimeExecutor::readers_can_read(self, object_path, principal)
     }
     fn quota_egress_exceeded(&self, tenant: &str) -> Option<crate::quota::QuotaHit> {
@@ -379,7 +458,7 @@ impl Executor for WasmtimeExecutor {
     fn quota_debit_egress(&self, tenant: &str, bytes: u64, wall_ms: u64) {
         WasmtimeExecutor::quota_debit_egress(self, tenant, bytes, wall_ms)
     }
-    fn object_own_policy_raw(&self, object_path: &str) -> Option<String> {
+    fn object_own_policy_raw(&self, object_path: &str) -> std::result::Result<Option<String>, InvokeError> {
         WasmtimeExecutor::object_own_policy_raw(self, object_path)
     }
     fn object_owner(&self, object_path: &str) -> std::result::Result<Option<String>, InvokeError> {
@@ -423,7 +502,7 @@ impl Executor for WasmtimeExecutor {
         pre: Option<&crate::Preconditions>,
     ) -> std::result::Result<(), InvokeError> {
         self.refuse_unknown_registry()?;
-        WasmtimeExecutor::object_delete(self, object_path, principal, cascade, pre)
+        WasmtimeExecutor::object_delete(self, object_path, principal, super::CascadeMode::of_coupled(cascade), pre)
     }
     fn verb_creation_gate(&self, route: &str, owner: &str) -> Result<(), crate::quota::VerbCapRefusal> {
         WasmtimeExecutor::verb_creation_gate(self, route, owner)

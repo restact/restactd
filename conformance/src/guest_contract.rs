@@ -1,5 +1,5 @@
 //! The guest contracts of the script languages (registries "REST:ACT guest contract for text/javascript" and
-//! "... text/x-python"): entry points, input, return mapping, coroutines and errors.
+//! "... text/x-python"): entry points, input, return mapping, coroutines, queued JavaScript jobs and errors.
 //!
 //! A language's checks run only where `service.acceptedSourceLanguages` lists it. The `handle` cells also need
 //! `verb-http-handler`, and the cells that obtain a refusal from `compose` need `composition`. Bindings are
@@ -142,8 +142,13 @@ fn own_code(r: &Resp, code: &str, msg: &str) -> Result<(), String> {
 
 /// Codes only the server attests, each of which a script's tag gets answered as `invalid-input`, with the feature
 /// token, if any, that makes the code one a server knows. `verb-not-deployed` is `OPT/VND-08`'s.
-const SERVER_CODES: &[(&str, Option<&str>)] =
-    &[("quota", None), ("cpu-budget", None), ("invalid-verb-response", Some(HTTP_TOKEN))];
+const SERVER_CODES: &[(&str, Option<&str>)] = &[
+    ("quota", None),
+    ("cpu-budget", None),
+    ("trap", None),
+    ("request-in-flight", None),
+    ("invalid-verb-response", Some(HTTP_TOKEN)),
+];
 
 /// The `SERVER_CODES` that apply to a server with these features.
 fn server_codes_for(features: &std::collections::HashSet<String>) -> Vec<&'static str> {
@@ -166,6 +171,13 @@ fn server_codes(c: &Client, route: &str, codes: &[&str]) -> Result<(), String> {
     } else {
         Err(bad.join("; "))
     }
+}
+
+/// A message with no U+0001 after the code is no tag, so it is an uncaught throw; the same text with one is.
+fn unclosed_tag(c: &Client, route: &str) -> Result<(), String> {
+    script_error(&invoke(c, route, "conflict")?, "a tag with no U+0001 after the code")?;
+    vnd_problem(&invoke(c, route, "conflict\u{1}")?, 409, "conflict")
+        .map_err(|e| format!("a tag with an empty message: {e}"))
 }
 
 /// Codes that are not a lower-kebab-case token of at most 64 bytes, and the longest one that is.
@@ -228,9 +240,66 @@ pub fn checks(r: &mut Runner, disc: &Resp) {
     let has = |lang: &str| accepted.iter().any(|a| a == lang);
     javascript(r, has(JS));
     python(r, has(PY));
+    // Literal ids at the `r.run` sites: the check table test finds them there.
+    if abort_ready(r, "OPT/DATAPROP-ABORT-JS", has(JS)) {
+        r.run("OPT/DATAPROP-ABORT-JS", Level::Optional("data-properties"), |c| {
+            final_caught(c, JS, "gcjs-abort", JS_ABORT)
+        });
+    }
+    if abort_ready(r, "OPT/DATAPROP-ABORT-PY", has(PY)) {
+        r.run("OPT/DATAPROP-ABORT-PY", Level::Optional("data-properties"), |c| {
+            final_caught(c, PY, "gcpy-abort", PY_ABORT)
+        });
+    }
+}
+
+fn abort_ready(r: &mut Runner, id: &'static str, has_lang: bool) -> bool {
+    ready(r, id, has_lang, Some("data-properties")) && gate(r, id, "object-data-access")
+}
+
+const JS_ABORT: &str = r#"function invoke(i){
+  if (i === "read") return obj.get("other") === "x" ? "stored" : "absent";
+  if (i === "seed") { if (obj.get("once") !== "v") obj.set("once", "v"); return "seeded"; }
+  obj.set("other", "x");
+  try { obj.set("once", "w"); } catch (e) {}
+  return "caught";
+}"#;
+
+const PY_ABORT: &str = r#"def invoke(i):
+    if i == "read":
+        return "stored" if obj.get("other") == "x" else "absent"
+    if i == "seed":
+        if obj.get("once") != "v":
+            obj.set("once", "v")
+        return "seeded"
+    obj.set("other", "x")
+    try:
+        obj.set("once", "w")
+    except Exception:
+        pass
+    return "caught"
+"#;
+
+/// A refused `final` write aborts the invocation even when the script catches it (the objects draft,
+/// "Declared Data Properties").
+fn final_caught(c: &Client, lang: &str, name: &str, src: &str) -> Result<(), String> {
+    let decl = format!("{name}/%7Bid%7D:go");
+    let route = format!("{name}/1:go");
+    deploy(c, lang, &decl, src, "")?;
+    dp_props(c, &decl, r#"[{"name":"once","final":true}]"#)?;
+    answers(&invoke(c, &route, "seed")?, b"seeded", "seeding the final property")?;
+    vnd_problem(&invoke(c, &route, "catch")?, 409, "property-final")
+        .map_err(|e| format!("a caught refusal of a final write: {e}"))?;
+    answers(&invoke(c, &route, "read")?, b"absent", "the refused invocation's other write")
 }
 
 // ---- JavaScript -------------------------------------------------------------------------------------------
+
+/// The call ends with the `conflict` tag whose message is `msg`, so the answer says which error ended it.
+fn fails_with(c: &Client, route: &str, case: &str, msg: &str) -> Result<(), String> {
+    let r = invoke(c, route, case)?;
+    vnd_problem(&r, 409, "conflict").and_then(|()| contains(&r.body, msg)).map_err(|e| format!("{case}: {e}"))
+}
 
 /// Throws the tag a refusal carries, with the input as its code.
 fn js_tagged() -> String {
@@ -262,7 +331,8 @@ var cases = {
   "status-fraction": function(){ return {status: 200.5}; },
   "status-null": function(){ return {status: null}; },
   "headers-null": function(){ return {headers: null}; },
-  "header-number": function(){ return {headers: {"Content-Language": 1}}; }
+  "header-number": function(){ return {headers: {"Content-Language": 1}}; },
+  symbol: function(){ var o = {status: 200}; o[Symbol("extra")] = 1; return o; }
 };
 function handle(i){ return cases[i](); }
 "#;
@@ -315,6 +385,19 @@ fn javascript(r: &mut Runner, has_js: bool) {
         r.run("OPT/JSG-HTTP-INVOKE", opt, |c| {
             deploy_http(c, JS, "gcjs-nohandle:go", r#"function invoke(i){ return "invoke " + i; }"#)?;
             answers(&invoke(c, "gcjs-nohandle:go", "in")?, b"invoke in", "an HTTP verb without handle")
+        });
+    }
+    // The contract calls `handle` when the script "defines a function" as that property, else `invoke`.
+    if ready(r, "OPT/JSG-HANDLE-NOT-FUNCTION", has_js, Some(HTTP_TOKEN)) {
+        r.run("OPT/JSG-HANDLE-NOT-FUNCTION", opt, |c| {
+            for (route, value) in
+                [("gcjs-handlenum:go", "5"), ("gcjs-handlenull:go", "null"), ("gcjs-handleobj:go", "{status: 201}")]
+            {
+                let src = format!(r#"var handle = {value}; function invoke(i){{ return "invoke " + i; }}"#);
+                deploy_http(c, JS, route, &src)?;
+                answers(&invoke(c, route, "in")?, b"invoke in", &format!("handle is {value}"))?;
+            }
+            Ok(())
         });
     }
     if ready(r, "OPT/JSG-PLAIN-HANDLE", has_js, Some(HTTP_TOKEN)) {
@@ -433,6 +516,13 @@ function invoke(i){ return v[i]; }"#;
             refused_returns(c, "gcjs-refused:go", &cases)
         });
     }
+    // Apart from the rest: a symbol is a property key too.
+    if ready(r, "OPT/JSG-HANDLE-SYMBOL-KEY", has_js, Some(HTTP_TOKEN)) {
+        r.run("OPT/JSG-HANDLE-SYMBOL-KEY", opt, |c| {
+            deploy_http(c, JS, "gcjs-symbol:go", JS_HANDLE)?;
+            refused_returns(c, "gcjs-symbol:go", &["symbol"])
+        });
+    }
 
     if ready(r, "OPT/JSG-ASYNC-VALUE", has_js, None) {
         r.run("OPT/JSG-ASYNC-VALUE", opt, |c| {
@@ -495,6 +585,174 @@ function invoke(i){ return v[i](); }"#;
         });
     }
 
+    // "Queued jobs" of the contract. Its rules hold whether or not the entry point returns a promise.
+    if ready(r, "OPT/JSG-JOBS-RUN", has_js, None) {
+        r.run("OPT/JSG-JOBS-RUN", opt, |c| {
+            // The return value is read once the queue is empty, so the content shows what the jobs did.
+            let src = r#"function invoke(i){
+  var o = {jobs: 0}, one = function(){ o.jobs++; };
+  Promise.resolve().then(one).then(one).then(one);
+  return o;
+}"#;
+            deploy(c, JS, "gcjs-jobs:go", src, "")?;
+            json_answers(&invoke(c, "gcjs-jobs:go", "x")?, &json!({"jobs": 3}), "jobs queued by jobs")
+        });
+    }
+    if ready(r, "OPT/JSG-JOBS-TOP-LEVEL", has_js, None) {
+        r.run("OPT/JSG-JOBS-TOP-LEVEL", opt, |c| {
+            let src = r#"var ran = "not run"; Promise.resolve().then(function(){ ran = "run"; });
+var handled = Promise.reject(new Error("handled")); Promise.resolve().then(function(){ handled.catch(function(){}); });
+function invoke(i){ return ran; }"#;
+            deploy(c, JS, "gcjs-topjob:go", src, "")?;
+            answers(&invoke(c, "gcjs-topjob:go", "x")?, b"run", "a job queued at the top level")?;
+            // The entry point would handle this one, which is too late.
+            let src = format!(
+                r#"var late = Promise.reject(new Error("{TAG}conflict\u0001TOP-LEVEL"));
+function invoke(i){{ late.catch(function(){{}}); return "called"; }}"#
+            );
+            deploy(c, JS, "gcjs-toplate:go", &src, "")?;
+            fails_with(c, "gcjs-toplate:go", "x", "TOP-LEVEL")
+        });
+    }
+    if ready(r, "OPT/JSG-JOBS-UNHANDLED", has_js, None) {
+        r.run("OPT/JSG-JOBS-UNHANDLED", opt, |c| {
+            let src = format!(
+                r#"function tagged(){{ return new Error("{TAG}conflict\u0001UNHANDLED"); }}
+var v = {{
+  none: function(){{ return "returned"; }},
+  error: function(){{ Promise.reject(new Error("boom")); return "returned"; }},
+  "async-error": async function(){{ Promise.reject(new Error("boom")); await null; return "returned"; }},
+  tag: function(){{ Promise.reject(tagged()); return "returned"; }},
+  "async-tag": async function(){{ Promise.reject(tagged()); await null; return "returned"; }},
+  callback: function(){{ Promise.resolve().then(function(){{ throw tagged(); }}); return "returned"; }}
+}};
+function invoke(i){{ return v[i](); }}"#
+            );
+            deploy(c, JS, "gcjs-unhandled:go", &src, "")?;
+            answers(&invoke(c, "gcjs-unhandled:go", "none")?, b"returned", "no rejection")?;
+            for case in ["error", "async-error"] {
+                script_error(&invoke(c, "gcjs-unhandled:go", case)?, case)?;
+            }
+            for case in ["tag", "async-tag", "callback"] {
+                fails_with(c, "gcjs-unhandled:go", case, "UNHANDLED")?;
+            }
+            Ok(())
+        });
+    }
+    if ready(r, "OPT/JSG-JOBS-HANDLED", has_js, None) {
+        r.run("OPT/JSG-JOBS-HANDLED", opt, |c| {
+            let src = r#"function handleLater(p){ Promise.resolve().then(function(){}).then(function(){ p.catch(function(){}); }); }
+var v = {
+  rejected: function(){ handleLater(Promise.reject(new Error("boom"))); return "returned"; },
+  async: async function(){ handleLater(Promise.reject(new Error("boom"))); return "returned"; },
+  callback: function(){ handleLater(Promise.resolve().then(function(){ throw new Error("boom"); })); return "returned"; }
+};
+function invoke(i){ return v[i](); }"#;
+            deploy(c, JS, "gcjs-handled:go", src, "")?;
+            table(
+                c,
+                "gcjs-handled:go",
+                &[("rejected", b"returned"), ("async", b"returned"), ("callback", b"returned")],
+            )
+        });
+    }
+    if ready(r, "OPT/JSG-JOBS-AFTER-READ", has_js, None) {
+        r.run("OPT/JSG-JOBS-AFTER-READ", opt, |c| {
+            let src = format!(
+                r#"function late(){{ Promise.resolve().then(function(){{ throw new Error("{TAG}conflict\u0001AFTER-READ"); }}); return 1; }}
+var v = {{
+  json: function(){{ return {{toJSON: late}}; }},
+  getter: function(){{ return {{get n(){{ return late(); }}}}; }},
+  "read-throws": function(){{ return {{toJSON: function(){{ late(); throw new Error("boom"); }}}}; }}
+}};
+function invoke(i){{ return v[i](); }}"#
+            );
+            deploy(c, JS, "gcjs-afterread:go", &src, "")?;
+            for case in ["json", "getter"] {
+                fails_with(c, "gcjs-afterread:go", case, "AFTER-READ")?;
+            }
+            // A read that throws ends the call with its own error, before any job it queued.
+            script_error(&invoke(c, "gcjs-afterread:go", "read-throws")?, "read-throws")
+        });
+    }
+    if ready(r, "OPT/JSG-JOBS-ENTRY-THROWS", has_js, None) {
+        r.run("OPT/JSG-JOBS-ENTRY-THROWS", opt, |c| {
+            // The job that must not run would never end, so a server that runs it answers for a limit instead.
+            let src = format!(
+                r#"var v = {{
+  tag: function(){{ Promise.reject(new Error("other")); throw new Error("{TAG}conflict\u0001ENTRY"); }},
+  plain: function(){{ Promise.reject(new Error("{TAG}conflict\u0001OTHER")); throw new Error("boom"); }},
+  job: function(){{ Promise.resolve().then(function(){{ for (;;) {{}} }}); throw new Error("{TAG}conflict\u0001ENTRY"); }}
+}};
+function invoke(i){{ return v[i](); }}"#
+            );
+            deploy(c, JS, "gcjs-entrythrow:go", &src, "")?;
+            for case in ["tag", "job"] {
+                fails_with(c, "gcjs-entrythrow:go", case, "ENTRY")?;
+            }
+            script_error(&invoke(c, "gcjs-entrythrow:go", "plain")?, "plain")
+        });
+    }
+    if ready(r, "OPT/JSG-JOBS-ORDER", has_js, None) {
+        r.run("OPT/JSG-JOBS-ORDER", opt, |c| {
+            let src = format!(
+                r#"function reject(m){{ return Promise.reject(new Error("{TAG}conflict\u0001" + m)); }}
+var v = {{
+  entry: function(){{ reject("OTHER"); return reject("ENTRY"); }},
+  "async-entry": async function(){{ reject("OTHER"); await null; throw new Error("{TAG}conflict\u0001ENTRY"); }},
+  earliest: function(){{ reject("FIRST"); reject("SECOND"); return "returned"; }},
+  pending: function(){{ reject("OTHER"); return new Promise(function(){{}}); }}
+}};
+function invoke(i){{ return v[i](); }}"#
+            );
+            deploy(c, JS, "gcjs-order:go", &src, "")?;
+            for (case, first) in
+                [("entry", "ENTRY"), ("async-entry", "ENTRY"), ("earliest", "FIRST"), ("pending", "OTHER")]
+            {
+                fails_with(c, "gcjs-order:go", case, first)?;
+            }
+            Ok(())
+        });
+    }
+    if ready(r, "OPT/JSG-JOBS-HANDLE", has_js, Some(HTTP_TOKEN)) {
+        r.run("OPT/JSG-JOBS-HANDLE", opt, |c| {
+            let src = format!(
+                r#"function tagged(m){{ return new Error("{TAG}conflict\u0001" + m); }}
+var v = {{
+  run: function(){{ var o = {{body: "not run"}}; Promise.resolve().then(function(){{ o.body = "run"; }}); return o; }},
+  unhandled: function(){{ Promise.reject(tagged("UNHANDLED")); return {{body: "returned"}}; }},
+  "after-read": function(){{ return {{get body(){{ Promise.resolve().then(function(){{ throw tagged("AFTER-READ"); }}); return "returned"; }}}}; }}
+}};
+function handle(i){{ return v[i](); }}"#
+            );
+            deploy_http(c, JS, "gcjs-jobhandle:go", &src)?;
+            answers(&invoke(c, "gcjs-jobhandle:go", "run")?, b"run", "a job handle queued")?;
+            fails_with(c, "gcjs-jobhandle:go", "unhandled", "UNHANDLED")?;
+            fails_with(c, "gcjs-jobhandle:go", "after-read", "AFTER-READ")
+        });
+    }
+    if ready(r, "OPT/JSG-JOBS-JOB-THROWS", has_js, None) {
+        r.run("OPT/JSG-JOBS-JOB-THROWS", opt, |c| {
+            // A callback that throws only rejects a promise. What throws here is the job: it settles the promise of a
+            // species constructor whose own resolve and reject functions both throw.
+            let src = format!(
+                r#"function boom(){{ throw new Error("{TAG}conflict\u0001JOB"); }}
+function throwingJob(){{ var p = Promise.resolve(); p.constructor = {{[Symbol.species]: function(run){{ run(boom, boom); }}}}; p.then(); }}
+var v = {{
+  returned: function(){{ throwingJob(); return "returned"; }},
+  rejected: async function(){{ throwingJob(); throw new Error("{TAG}conflict\u0001ENTRY"); }},
+  later: function(){{ throwingJob(); Promise.resolve().then(function(){{ for (;;) {{}} }}); return "returned"; }}
+}};
+function invoke(i){{ return v[i](); }}"#
+            );
+            deploy(c, JS, "gcjs-jobthrow:go", &src, "")?;
+            for case in ["returned", "rejected", "later"] {
+                fails_with(c, "gcjs-jobthrow:go", case, "JOB")?;
+            }
+            Ok(())
+        });
+    }
+
     if ready(r, "OPT/JSG-ERR-THROW", has_js, None) {
         r.run("OPT/JSG-ERR-THROW", opt, |c| {
             // Only an Error whose message begins with the tag is the verb's error return.
@@ -551,6 +809,19 @@ function invoke(i){{ return v[i](); }}"#
         r.run("OPT/JSG-ERR-MALFORMED-CODE", opt, |c| {
             deploy(c, JS, "gcjs-malformed:go", &js_tagged(), "")?;
             malformed_codes(c, "gcjs-malformed:go")
+        });
+    }
+    if ready(r, "OPT/JSG-ERR-UNCLOSED-TAG", has_js, None) {
+        r.run("OPT/JSG-ERR-UNCLOSED-TAG", opt, |c| {
+            let src = format!(r#"function invoke(i){{ throw new Error("{TAG}" + i); }}"#);
+            deploy(c, JS, "gcjs-unclosed:go", &src, "")?;
+            unclosed_tag(c, "gcjs-unclosed:go")
+        });
+    }
+    if ready(r, "OPT/JSG-ERR-SCRIPT-ERROR-CODE", has_js, None) {
+        r.run("OPT/JSG-ERR-SCRIPT-ERROR-CODE", opt, |c| {
+            deploy(c, JS, "gcjs-forged:go", &js_tagged(), "")?;
+            server_codes(c, "gcjs-forged:go", &["script-error"])
         });
     }
     if ready(r, "OPT/JSG-ERR-SERVER-CODE", has_js, None) {
@@ -816,6 +1087,19 @@ fn python(r: &mut Runner, has_py: bool) {
         r.run("OPT/PYG-ERR-MALFORMED-CODE", opt, |c| {
             deploy(c, PY, "gcpy-malformed:go", &py_tagged(), "")?;
             malformed_codes(c, "gcpy-malformed:go")
+        });
+    }
+    if ready(r, "OPT/PYG-ERR-UNCLOSED-TAG", has_py, None) {
+        r.run("OPT/PYG-ERR-UNCLOSED-TAG", opt, |c| {
+            let src = format!("def invoke(i):\n    raise RuntimeError(\"{TAG}\" + i)\n");
+            deploy(c, PY, "gcpy-unclosed:go", &src, "")?;
+            unclosed_tag(c, "gcpy-unclosed:go")
+        });
+    }
+    if ready(r, "OPT/PYG-ERR-SCRIPT-ERROR-CODE", has_py, None) {
+        r.run("OPT/PYG-ERR-SCRIPT-ERROR-CODE", opt, |c| {
+            deploy(c, PY, "gcpy-forged:go", &py_tagged(), "")?;
+            server_codes(c, "gcpy-forged:go", &["script-error"])
         });
     }
     if ready(r, "OPT/PYG-ERR-SERVER-CODE", has_py, None) {

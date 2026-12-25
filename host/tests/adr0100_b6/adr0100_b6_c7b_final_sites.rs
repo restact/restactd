@@ -80,8 +80,8 @@
 //! | `lifecycle.rs:283` `"warning: skip '{}': {e:?}"` (arg `route_esc`, was `rec.route`) | WARN | `TARGET_GUEST_WASM` | NO | `rec.route` deployer-chosen (rule 8; F-1 fixed 2026-09-24, ADR-0100 D10 -- `index_one` now escapes it once, `route_esc`, shared by all three rows here); `{e:?}` is `index_record`'s `DeployError` Debug -- the fixed retired-core-module text, or `compile_code`'s wasmtime/`DisallowedImport(name)` text (a component author's own import name, the review m-6). | Lost work (verb not indexed). Worker-reachable. |
 //! | `lifecycle.rs:288` `"warning: blob {} missing for '{}'"` (args `rec.sha256, route_esc`, was `rec.sha256, rec.route`) | WARN | `TARGET_GUEST_WASM` | NO | `rec.sha256` host-computed hex; `rec.route` deployer-chosen (rule 8), escaped. | Lost work. Worker-reachable. |
 //! | `lifecycle.rs:292` `"warning: blob read failed for '{}': {e}"` (arg `route_esc`, was `rec.route`) | WARN | `TARGET_GUEST_WASM` | NO | `rec.route` deployer-chosen, escaped; `{e}` is `FsStore::get_blob`'s `io::Error` -- the content-address message (two host-computed hexes) or a filesystem error naming the blob's own path. | Lost work. Worker-reachable. |
-//! | `data.rs:839` `"{} store_error plane={} err={e}"` (arg `crate::telemetry::facade::LOG_QUERY`) | ERROR | `TARGET_GUEST_WASM` | NO | (Superseded by ADR-0028 L6: the line now logs `plane=listing|query` and never the prefix; the rest of this cell is the earlier analysis.) `{prefix:?}` was GUEST-chosen on the verb tier (`obj.query({prefix})`, live-probed with a sentinel below) and `""` on `GET /act`; Debug-escaped, so no raw newline. `{e}` is the store's query error: `FsStore::get_attrs`'s `serde_json` error over a corrupt per-object state file (finding F-2: a `Category::Data` error quotes stored object content), or `sqlx` text. **n-2 (the review: recorded choice** -- `{:?}` closes the newline-forging vector (`Debug` for `&str` backslash-escapes a raw `\n`) but leaves a literal space unescaped, unlike `escape_field`'s stricter guarantee. Accepted here: `prefix` is this line's LAST field before `err={e}`, itself a free-form tail rather than another `key=value` a space-splitter must read positionally, so an embedded space in `prefix` cannot shadow a field to its right the way it would in the `access_log`/guest-route lines `escape_field` protects. | The store read FAILED (fail-closed short page); `error` by rule 2, matching cluster 2's `claim_failed fail_closed=true` precedent. **Level is a judgment -- flagged for ruling** (WARN is defensible as "lost work"). Worker-reachable. |
-//! | `data.rs:918` `"{} scan_cap_hit plane={} reason={reason} scanned={scanned} returned={}"` (args `crate::telemetry::facade::LOG_QUERY, out.len()`) | WARN | `TARGET_GUEST_WASM` | NO | (Superseded by ADR-0028 L6: `plane=listing|query`, no prefix.) `{prefix:?}` was guest-chosen (verb tier, live-probed) or `""`; the rest host counts. **n-2: same recorded Debug-quote choice as `:839` above** -- the `scanned=`/`returned=` fields that follow are host-computed numbers, not guest content a leading space in `prefix` could impersonate. | Degraded (a short page); **flagged for ruling** (INFO is defensible). Worker-reachable. |
+//! | `data.rs:839` `"{} store_error plane={plane} err={e}"` (`plane` a fixed label; arg `crate::telemetry::facade::LOG_QUERY`) | ERROR | `TARGET_GUEST_WASM` | NO | (Superseded by ADR-0028 L6: the line now logs `plane=listing|query` and never the prefix; the rest of this cell is the earlier analysis.) `{prefix:?}` was GUEST-chosen on the verb tier (`obj.query({prefix})`, live-probed with a sentinel below) and `""` on `GET /act`; Debug-escaped, so no raw newline. `{e}` is the store's query error: `FsStore::get_attrs`'s `serde_json` error over a corrupt per-object state file (finding F-2: a `Category::Data` error quotes stored object content), or `sqlx` text. **n-2 (the review: recorded choice** -- `{:?}` closes the newline-forging vector (`Debug` for `&str` backslash-escapes a raw `\n`) but leaves a literal space unescaped, unlike `escape_field`'s stricter guarantee. Accepted here: `prefix` is this line's LAST field before `err={e}`, itself a free-form tail rather than another `key=value` a space-splitter must read positionally, so an embedded space in `prefix` cannot shadow a field to its right the way it would in the `access_log`/guest-route lines `escape_field` protects. | The store read FAILED (fail-closed short page); `error` by rule 2, matching cluster 2's `claim_failed fail_closed=true` precedent. **Level is a judgment -- flagged for ruling** (WARN is defensible as "lost work"). Worker-reachable. |
+//! | `data.rs:918` `"{} scan_cap_hit plane={plane} reason={reason} scanned={scanned} returned={returned}"` (`plane` and `reason` fixed labels; arg `crate::telemetry::facade::LOG_QUERY`) | WARN | `TARGET_GUEST_WASM` | NO | (Superseded by ADR-0028 L6: `plane=listing|query`, no prefix.) `{prefix:?}` was guest-chosen (verb tier, live-probed) or `""`; the rest host counts. **n-2: same recorded Debug-quote choice as `:839` above** -- the `scanned=`/`returned=` fields that follow are host-computed numbers, not guest content a leading space in `prefix` could impersonate. | Degraded (a short page); **flagged for ruling** (INFO is defensible). Worker-reachable. |
 //! | `native.rs:221` `"restact: NativeCtx::block_on called from an async context; refusing (would panic)"` | ERROR | `TARGET_WASM` | NO | Fully static. | The requested operation did not happen (refused) -- `error` by rule 2; **flagged** (WARN defensible: it degrades to `None` instead of panicking). Worker-reachable (native verbs run in the worker). |
 //! | `quota.rs:186` `"warning: RESTACT_QUOTA_WINDOW_SECS='{raw}' is not a whole number of seconds in 1..={MAX_WINDOW_SECS}; quota window OFF — caps are lifetime cumulative"` | WARN | `TARGET_BOOT` | NO | `{raw}` the OPERATOR's env value; `MAX_WINDOW_SECS` a const -- host. | Degraded (window off). Parent-only (`serve`). **`\`-continued in source today; the pin's fragment is the FLATTENED literal (the c6/c7a convention) -- the implementer flattens it; the byte pin proves the runtime bytes do not move.** |
 //! | `quota.rs:193` `"quota: fuel={} calls={} storage_bytes={} objects={} window={}{}"` | INFO | `TARGET_BOOT` | NO | numbers/`off`/`lifetime` from operator env -- host. | Posture notice. Parent-only. |
@@ -116,7 +116,7 @@
 //!
 //! **F-1 -- a deployer can put a raw newline in a route, and FOUR
 //! lifecycle lines echo the route unescaped.** Live: `POST
-//! /act/modules?verb=c7b%0Afatal%20x:go` answers `201`. `:230`/`:283`/`:288`/`:292`
+//! /act/modules?verb=c7b%0Afatal%20x:go&kind=action` answers `201`. `:230`/`:283`/`:288`/`:292`
 //! print `'{route}'` verbatim, so in TEXT mode a blob fault (or a registry
 //! reload, `:230`) on that verb prints a second, deployer-authored line
 //! (`fatal x:go'`). The guest target keeps it off any exporter and JSON mode
@@ -154,7 +154,7 @@
 //! source binding -- the retired core-module refusal), `:288` (the blob file
 //! deleted), `:292` (the blob file's bytes replaced), `data.rs:839` (a
 //! pre-seeded state file that is not JSON; both `GET /act` and a JS verb's
-//! `obj.query`), `data.rs:918` (a pre-seeded `objects.json` of 10,001 paths
+//! `obj.query`), `data.rs:918` (a pre-seeded `objects.log` of 10,001 paths
 //! with no state files, so every row is examined and none is readable;
 //! both tiers), `quota.rs:186`/`:193` and `policy.rs:302` (env only).
 //!
@@ -187,13 +187,14 @@ fn http() -> ureq::Agent {
     ureq::Agent::config_builder().http_status_as_error(false).proxy(None).build().into()
 }
 
+use crate::kill_on_drop::{KillOnDrop, SpawnOwned};
 use crate::site_pin;
 
 use crate::private_tempdir;
 
 use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
+use std::process::{Command, Stdio};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -269,7 +270,7 @@ fn has_json_message(stderr: &str, expected: &str) -> bool {
 }
 
 struct HostProc {
-    child: Child,
+    child: KillOnDrop,
     base: String,
     err: Arc<Mutex<Vec<u8>>>,
     out: Arc<Mutex<Vec<u8>>>,
@@ -299,7 +300,7 @@ impl HostProc {
             cmd.env(k, v);
         }
         let warm = shared_compile_cache::first_compile_lock(&cmd, &shared_compile_cache::env_runners(&cmd));
-        let mut child = cmd.spawn().expect("spawn restactd");
+        let mut child = cmd.spawn_owned().expect("spawn restactd");
         let err = spawn_reader(child.stderr.take().expect("piped stderr"));
         let out = spawn_reader(child.stdout.take().expect("piped stdout"));
         // I-4: read the OS-chosen port off the boot line instead of
@@ -744,7 +745,7 @@ fn b6c7b_json_format_index_record_skip_is_a_warn_event_on_restact_guest_wasm() {
 // PRE-SEEDED filesystem store.
 // ═════════════════════════════════════════════════════════════════════════
 
-/// A store dir whose `objects.json` lists `paths`, stamped with the current
+/// A store dir whose `objects.log` lists `paths`, stamped with the current
 /// format (so no pre-stamp adoption notice), and whose `state/` holds a
 /// NON-JSON file for each path in `corrupt` (every other path has no state
 /// file at all, which the store reads as an empty object).
@@ -752,10 +753,10 @@ fn seeded_store(paths: &[String], corrupt: &[&str]) -> tempfile::TempDir {
     let dir = private_tempdir::private_tempdir();
     std::fs::create_dir_all(dir.path().join("store").join("state")).expect("mkdir state");
     std::fs::create_dir_all(dir.path().join("store").join("blobs")).expect("mkdir blobs");
-    std::fs::write(dir.path().join("store").join("format.json"), br#"{"format":"restact-fsstore/2"}"#)
+    std::fs::write(dir.path().join("store").join("format.json"), br#"{"format":"restact-fsstore/3"}"#)
         .expect("format.json");
-    std::fs::write(dir.path().join("store").join("objects.json"), serde_json::to_vec(paths).expect("json"))
-        .expect("objects.json");
+    std::fs::write(dir.path().join("store").join("objects.log"), crate::seed_log::object_log(paths))
+        .expect("objects.log");
     for p in corrupt {
         std::fs::write(
             dir.path().join("store").join("state").join(format!("{}.json", sha256_hex(p.as_bytes()))),
@@ -1099,17 +1100,17 @@ const SITE_TABLE: &[site_pin::SitePin] = &[
     // -- wasm_exec/data.rs (2) --
     site_pin::SitePin {
         file: "src/wasm_exec/data.rs",
-        fragment: "{} store_error plane={} err={e}",
+        fragment: "{} store_error plane={plane} err={e}",
         level: "error",
         target: "TARGET_GUEST_WASM",
-        args: "crate::telemetry::facade::LOG_QUERY, plane_label",
+        args: "crate::telemetry::facade::LOG_QUERY",
     },
     site_pin::SitePin {
         file: "src/wasm_exec/data.rs",
-        fragment: "{} scan_cap_hit plane={} reason={reason} scanned={scanned} returned={}",
+        fragment: "{} scan_cap_hit plane={plane} reason={reason} scanned={scanned} returned={returned}",
         level: "warn",
         target: "TARGET_GUEST_WASM",
-        args: "crate::telemetry::facade::LOG_QUERY, plane_label, out.len()",
+        args: "crate::telemetry::facade::LOG_QUERY",
     },
     // -- wasm_exec/native.rs (1) --
     site_pin::SitePin {

@@ -90,7 +90,7 @@ pg_sql() { # one SQL statement against the admin database
   if command -v psql >/dev/null 2>&1; then
     psql "$PG_ADMIN_URL" -tAc "$1" 2>&1
   else
-    docker run --rm --network host postgres:16@sha256:1beaa3084eee2676f20a9cd9928f0bf2c5bf674f8e49f81017912183d377c61c psql "$PG_ADMIN_URL" -tAc "$1" 2>&1
+    docker run --rm --network host postgres:16@sha256:8c56a5f8982cf54400049fdfa1887ac6c3894f9a3c2e1c96646a69a7b9751084 psql "$PG_ADMIN_URL" -tAc "$1" 2>&1
   fi
 }
 # pg_fresh_db: drop the previous leg's database, create an empty one, and set PG_URL to it.
@@ -167,6 +167,34 @@ qrefused() {
     *) bad "$d — wanted 422 invalid-input, got HTTP $c: '$out'";;
   esac
 }
+# refused <desc> <name> curl-args: 400 invalid-input whose detail and errors[0] name the query parameter.
+refused() {
+  local d="$1" w="$2"; shift 2; local g c; g="$(curl -gs -w '\n%{http_code}' "$@")"; c="${g##*$'\n'}"; g="${g%$'\n'*}"
+  if [ "$c" = 400 ] && printf '%s' "$g" | jq -e --arg n "$w" --arg q "'" '.restact_code == "invalid-input" and .errors[0].source.parameter == $n and (.detail | contains($q + $n + $q))' >/dev/null 2>&1
+  then ok "$d (400 names $w)"; else bad "$d — wanted 400 naming '$w', got $c $g"; fi
+}
+
+# query_names_leg <label> [curl auth args]: GET /act takes exactly its six names (ADR-0216).
+query_names_leg() {
+  local p="$1" q tok a; shift
+  say "[$p] query parameters on the object listing"
+  code "[$p] seed qn/1" 201 -X PUT "$@" -H 'Content-Type: application/json' -d '{"v":"1"}' "$B/act/qn/1"
+  code "[$p] seed qn/2" 201 -X PUT "$@" -H 'Content-Type: application/json' -d '{"v":"2"}' "$B/act/qn/2"
+  tok="$(curl -gs "$@" "$B/act?prefix=qn/&pageSize=1" | pagetok_of)"
+  urlsafe "[$p] control: a page token to send back" "$tok"
+  for q in "prefix=qn/" "pageSize=5" "filter=v%3D1" "readMask=v" "read_mask=v" "prefix=qn/&prefix=qn/" "prefix=qn/&pageSize=1&pageToken=$tok"; do
+    code "[$p] the listing takes $q" 200 "$@" "$B/act?$q"
+  done
+  for q in zz=1 meta=policy input=x pagesize=1 after=1; do
+    refused "[$p] the listing refuses $q" "${q%=*}" "$@" "$B/act?$q"
+  done
+  code "[$p] HEAD refuses it too" 400 -I "$@" "$B/act?zz=1"
+  refused "[$p] an unknown name outranks a bad prefix" zz "$@" "$B/act?prefix=bad&zz=1"
+  refused "[$p] a _ name" _ "$@" "$B/act?_=1"
+  a="$(curl -gs -w '\n%{http_code}' "$@" "$B/act?access_token=sekrit")"
+  case "$a" in *sekrit*) bad "[$p] access_token value echoed: $a";; *$'\n400') ok "[$p] access_token is 400 and not echoed";; *) bad "[$p] access_token: wanted 400, got $a";; esac
+}
+
 orderval_of() { sed -n 's/.*"orderValue":"\([^"]*\)".*/\1/p'; }
 pagetok_of()  { sed -n 's/.*"nextPageToken":"\([^"]*\)".*/\1/p'; }
 # Fail unless $2 is URL-safe base64 with no padding and no slash (so not an object path).
@@ -379,6 +407,35 @@ if [ ! -f "$JS_RUNNER" ]; then
   echo "skip: JS runner not built (scripts/build-js-runner.sh)"; exit 0
 fi
 
+# A page holds at most 64 MiB of what the caller may read: rows passing that together come over several pages,
+# each row once through `GET /act?readMask=`, and a verb's query stops at the same limit. Args: label, then curl auth args.
+wide_rows_leg() {
+  local p="$1"; shift
+  local rows=5 i out tok='' seen='' pages=0 doc="$RUN_DIR/wide.json"
+  say "[$p] Rows that pass the page's byte limit together"
+  { printf '{"n":['; awk 'BEGIN{for(i=1;i<500000;i++)printf "0,"; printf "0"}'; printf ']}'; } >"$doc"
+  for i in $(seq 1 "$rows"); do
+    code "[$p] store wide/r$i" 201 "$@" -X PUT -H 'Content-Type: application/json' --data-binary "@$doc" "$B/act/wide/r$i"
+  done
+  # The Rust probe, since a script's heap cannot hold such a page; it asks once, so this is the first page.
+  code "[$p] deploy q:wide" 201 "$@" -X POST --data-binary @"$PROBE" "$B/act/modules?verb=q:wide&exec=public&kind=action&mem_mb=256&fuel=1000000000000&$WALL"
+  out="$(curl -gs "$@" -X POST --data-binary 'qry wide/ - 0 50' "$B/act/q:wide" | awk '{print $1}' | paste -sd, -)"
+  case "$out" in
+    wide/r1|wide/r1,wide/r2|wide/r1,wide/r2,wide/r3|wide/r1,wide/r2,wide/r3,wide/r4) ok "[$p] the verb's first page stops short of all five rows";;
+    *) bad "[$p] the verb's first page: wanted fewer than five rows from r1, got '${out:0:200}'";;
+  esac
+  while :; do
+    out="$(curl -gs "$@" "$B/act?prefix=wide/&readMask=n&pageSize=50${tok:+&pageToken=$tok}" | grep -o '"path":"wide/r[0-9]*"\|"nextPageToken":"[^"]*"')"
+    pages=$((pages + 1))
+    seen="$seen $(printf '%s' "$out" | sed -n 's/^"path":"\(.*\)"$/\1/p' | paste -sd' ' -)"
+    tok="$(printf '%s' "$out" | pagetok_of)"
+    { [ -n "$tok" ] && [ "$pages" -lt 10 ]; } || break
+  done
+  # shellcheck disable=SC2086  # one path per word
+  [ "$(printf '%s\n' $seen | sort | paste -sd, -)" = "wide/r1,wide/r2,wide/r3,wide/r4,wide/r5" ] && ok "[$p] the listing walk returns every row once" || bad "[$p] the listing walk returned:$seen"
+  [ "$pages" -gt 1 ] && ok "[$p] the listing takes $pages pages" || bad "[$p] the listing returned every row in one page"
+}
+
 # The pg leg is a function so RESTACT_QUERY_TEST_ONLY_PG can run it first and alone; it otherwise runs last.
 # PostgreSQL places rows the same way as the other stores: the owner-only and prop: cells again, in-process
 # and under isolation, each on a fresh database of the server RESTACT_DATABASE_URL names.
@@ -397,7 +454,9 @@ pg_legs() {
     # The server may offer no TLS: the loopback opt-out is the host's own switch for that.
     start_host RESTACT_PG_ALLOW_PLAINTEXT=1 RESTACT_DATABASE_URL="$PG_URL" RESTACT_JWT_SECRET="$SECRET" "$@" || exit 1
     order_scope_leg "$label"
+    wide_rows_leg "$label" -H "Authorization: Bearer $(mint alice)"
     row_dependent_leg "$label"
+    query_names_leg "$label" -H "Authorization: Bearer $(mint alice)"
   }
   pg_leg "pg"
   pg_leg "pg-isolation" RESTACT_ISOLATION=process
@@ -629,7 +688,9 @@ body "discovery advertises object-listing-prefix" '"object-listing-prefix"' "$B/
 
 matrix "inproc"
 typed_query_matrix "inproc"
+query_names_leg "inproc"
 cap_leg
+wide_rows_leg "inproc"
 
 say "ACL parity under HS256 auth — the query never widens authority"
 command -v openssl >/dev/null 2>&1 || { echo "skip: ACL leg needs openssl to mint JWTs"; }
@@ -700,6 +761,8 @@ say "Under process isolation (the capability runs in the worker over the same st
 start_host RESTACT_ISOLATION=process || exit 1
 matrix "isolation"
 typed_query_matrix "isolation"
+query_names_leg "isolation"
+wide_rows_leg "isolation"
 
 say "The isolation worker only LOADS the page-token key (never creates it)"
 KEYFILE="$DATA/store/page-token.key"

@@ -247,6 +247,30 @@ fn run_orders_verbs_then_objects_skips_slots_and_calls_on_item_after_commit() {
     assert_eq!(*mover.calls.borrow(), ["ws/a:b", "ws/a:z"]);
 }
 
+/// Only the slot itself is skipped: an object stored below one moves like any other (restactd#2531).
+fn an_object_below_a_slot_moves_with_its_subtree() {
+    let store: Arc<dyn Store> = Arc::new(MemStore::new());
+    for p in ["ws/a/s/k", "ws/a/s/k/deep"] {
+        put_obj(store.as_ref(), p, Some("bob"));
+    }
+    let co = InProcessCoordinator::new(store.clone()).expect("coordinator");
+    let mover = Recording { store: store.as_ref(), calls: RefCell::new(vec![]) };
+    let env = Env {
+        store: store.as_ref(),
+        coordinator: &co,
+        verbs: &mover,
+        secrets_mount: Some("ws/{ws}/s/{n}"),
+        updated_by: "op",
+        lock_anchors: false,
+        mark: crate::replay_floor::MarkSource::None,
+    };
+    let mut prog = Progress::default();
+    run(&env, &req("bob", "alice", "ws/a", true, false), &mut prog, &mut |_| Ok(())).expect("run");
+    assert_eq!((prog.objects, prog.secret_slots), (1, 1));
+    assert_eq!(owner(store.as_ref(), "ws/a/s/k/deep"), "alice");
+    assert_eq!(owner(store.as_ref(), "ws/a/s/k"), "bob", "the slot stays");
+}
+
 fn a_dry_run_counts_and_reports_items_but_moves_nothing_and_calls_no_mover() {
     let (store, co) = seeded();
     let mover = Recording { store: store.as_ref(), calls: RefCell::new(vec![]) };
@@ -515,6 +539,7 @@ fn reown_rules_selection_and_move_object_owner_cases() {
 fn reown_run_ordering_dry_run_and_error_stopping_cases() {
     crate::tests::test_support::run_cases!(
         run_orders_verbs_then_objects_skips_slots_and_calls_on_item_after_commit,
+        an_object_below_a_slot_moves_with_its_subtree,
         a_dry_run_counts_and_reports_items_but_moves_nothing_and_calls_no_mover,
         a_store_failing_part_way_stops_the_run_and_the_audit_text_says_so,
         the_audit_message_escapes_every_field,

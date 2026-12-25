@@ -1106,7 +1106,7 @@ fn fs_discard_writer_temp_removes_only_that_pids_blob_temp_files() {
     s.discard_writer_temp(7001).unwrap(); // nothing left: still Ok
 }
 
-/// A writer killed inside `write_atomic` of a store-root file (`objects.json`, `object-counts.json`) leaves a
+/// A writer killed inside `write_atomic` of a store-root file (`objects.log`, `object-counts.json`) leaves a
 /// temp file the size of the whole index. The boot rebuild deletes the ones `write_atomic` names and nothing
 /// else in the root: the real files, another `.tmp` file and a directory stay.
 fn fs_the_boot_rebuild_deletes_leftover_root_temp_files() {
@@ -1119,8 +1119,8 @@ fn fs_the_boot_rebuild_deletes_leftover_root_temp_files() {
     let s = FsStore::open(root).unwrap();
     commit(&s, &path, &b, &pin(tag, "t1"));
     release(&s, tag, Some("t1"));
-    assert!(root.join("objects.json").is_file(), "setup: the real index sits in the root");
-    let index_tmp = temp_of(root, "objects.json", 4242, 0);
+    assert!(root.join("objects.log").is_file(), "setup: the real index sits in the root");
+    let index_tmp = temp_of(root, "objects.log", 4242, 0);
     let counts_tmp = temp_of(root, "object-counts.json", 4243, 7);
     std::fs::write(&index_tmp, b"[\"half").unwrap();
     std::fs::write(&counts_tmp, b"{\"half").unwrap();
@@ -1134,7 +1134,7 @@ fn fs_the_boot_rebuild_deletes_leftover_root_temp_files() {
     let s2 = FsStore::open(root).unwrap();
     s2.rebuild_derived_state().unwrap();
     assert!(!index_tmp.exists() && !counts_tmp.exists(), "a root temp file survived the boot rebuild");
-    assert!(root.join("objects.json").is_file(), "the real index must stay");
+    assert!(root.join("objects.log").is_file(), "the real index must stay");
     assert!(root.join("object-counts.json").is_file(), "the real tally must stay");
     assert!(other_tmp.exists(), "a .tmp file write_atomic did not name is not this sweep's");
     assert!(dir_tmp.is_dir(), "a directory is not a temp file");
@@ -1147,13 +1147,13 @@ fn fs_discard_writer_temp_removes_only_that_pids_root_temp_files() {
     let root = dir.path();
     let s = FsStore::open(root).unwrap();
     s.put_attrs("tmp5fs/x", &Attrs::new()).unwrap();
-    assert!(root.join("objects.json").is_file(), "setup: the real index sits in the root");
-    let mine = [temp_of(root, "objects.json", 7001, 0), temp_of(root, "object-counts.json", 7001, 3)];
+    assert!(root.join("objects.log").is_file(), "setup: the real index sits in the root");
+    let mine = [temp_of(root, "objects.log", 7001, 0), temp_of(root, "object-counts.json", 7001, 3)];
     for f in &mine {
         std::fs::write(f, b"half").unwrap();
     }
-    let other = temp_of(root, "objects.json", 7002, 0);
-    let longer = temp_of(root, "objects.json", 70011, 0);
+    let other = temp_of(root, "objects.log", 7002, 0);
+    let longer = temp_of(root, "objects.log", 70011, 0);
     std::fs::write(&other, b"half").unwrap();
     std::fs::write(&longer, b"half").unwrap();
 
@@ -1161,8 +1161,104 @@ fn fs_discard_writer_temp_removes_only_that_pids_root_temp_files() {
     assert!(mine.iter().all(|f| !f.exists()), "the dead worker's root temp files must be removed");
     assert!(other.exists(), "another pid's temp file must stay");
     assert!(longer.exists(), "pid 70011 is not pid 7001");
-    assert!(root.join("objects.json").is_file(), "the real index must stay");
+    assert!(root.join("objects.log").is_file(), "the real index must stay");
     assert!(s.get_attrs("tmp5fs/x").is_ok(), "the object must stay");
+}
+
+/// A store with one row that names a blob, so `state/` and `blob-refs/` each hold a real file, and those files.
+fn store_with_a_row(dir: &Path, tag: &str) -> (FsStore, sc::Blob, [std::path::PathBuf; 2]) {
+    let s = FsStore::open(dir).unwrap();
+    let (b, path) = (sc::blob(tag, "row"), sc::p(tag, "p"));
+    sc::commit(&s, &path, &b, &sc::pin(tag, "t1"));
+    sc::release(&s, tag, Some("t1"));
+    let real = [
+        dir.join("state").join(format!("{}.json", sha256_hex(path.as_bytes()))),
+        dir.join("blob-refs").join(format!("{}.json", b.sha)),
+    ];
+    assert!(real.iter().all(|f| f.is_file()), "setup: the row's file and its blob's count");
+    (s, b, real)
+}
+
+/// The reap also removes what killed writers left beside the rows and the blob counts, whatever their pid. The
+/// real files, a batch's shadow (it can be the only copy of a row) and a file of another shape stay.
+fn fs_discard_writer_temp_sweeps_the_rows_and_blob_counts() {
+    let dir = tempfile::tempdir().unwrap();
+    let (s, b, real) = store_with_a_row(dir.path(), "tmp8fs");
+    let (state, refs) = (dir.path().join("state"), dir.path().join("blob-refs"));
+    let left =
+        [temp_of(&state, "row.json", 7001, 0), temp_of(&state, "row.json", 7002, 4), temp_of(&refs, &b.sha, 7001, 1)];
+    let stay =
+        [temp_of(&state, &format!("row.json{}", crate::store::SHADOW_STEM), 7001, 2), state.join("other.json.tmp")];
+    for f in left.iter().chain(&stay) {
+        std::fs::write(f, b"{\"half").unwrap();
+    }
+
+    s.discard_writer_temp(7001).unwrap();
+    for f in &left {
+        assert!(!f.exists(), "{} survived the reap", f.display());
+    }
+    for f in stay.iter().chain(&real) {
+        assert!(f.is_file(), "{} must stay", f.display());
+    }
+    sc::assert_kept(&s, &b, "the row still names the blob");
+}
+
+/// A temp file in `state/` may belong to a running writer, which holds the index lock, shared at least: the
+/// sweep leaves it then, without waiting, and the next reap looks again.
+fn fs_the_sweep_beside_the_rows_leaves_a_running_writers_temp_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let (s, _, _) = store_with_a_row(dir.path(), "tmp9fs");
+    let live = temp_of(&dir.path().join("state"), "row.json", 4242, 0);
+    std::fs::write(&live, b"{\"in-flight").unwrap();
+    let lock = std::fs::File::open(dir.path().join("locks").join("object-index.lock")).unwrap();
+    lock.lock_shared().unwrap();
+    s.discard_writer_temp(7001).unwrap();
+    assert!(live.exists(), "the sweep deleted a running writer's temp file");
+    lock.unlock().unwrap();
+    s.discard_writer_temp(7002).unwrap();
+    assert!(!live.exists(), "with the lock free the next reap removes it");
+}
+
+/// The sweep rests on this: every write into `state/` and `blob-refs/` waits for the index lock.
+fn fs_every_write_beside_the_rows_waits_for_the_index_lock() {
+    let dir = tempfile::tempdir().unwrap();
+    let s = FsStore::open(dir.path()).unwrap();
+    // Rewrites that move no count and no index entry: the paths that take the lock shared.
+    let (one, two, new) = (sc::p("tmp11fs", "one"), sc::p("tmp11fs", "two"), sc::blob("tmp11fs", "new"));
+    for path in [&one, &two] {
+        s.put_attrs(path, &sc::plain()).unwrap();
+    }
+    let (row, pin, batch) = (sc::plain(), sc::pin("tmp11fs", "t1"), [(two.clone(), sc::plain())]);
+    let lock = std::fs::File::open(dir.path().join("locks").join("object-index.lock")).unwrap();
+    lock.lock().unwrap();
+    std::thread::scope(|t| {
+        let writers = [
+            ("a row", t.spawn(|| s.put_attrs(&one, &row))),
+            ("a batch", t.spawn(|| s.put_attrs_batch(&batch))),
+            ("a blob's count", t.spawn(|| s.put_data_blob(&new.sha, &new.bytes, &pin))),
+        ];
+        std::thread::sleep(Duration::from_millis(300));
+        let early: Vec<_> = writers.iter().filter(|(_, w)| w.is_finished()).map(|(n, _)| *n).collect();
+        lock.unlock().unwrap();
+        for (_, w) in writers {
+            w.join().unwrap().unwrap();
+        }
+        assert!(early.is_empty(), "written without the index lock: {early:?}");
+    });
+}
+
+/// `state/` holds a file per object, so a run of killed workers pays for one scan of it, not one each.
+fn fs_the_sweep_beside_the_rows_runs_once_in_its_window() {
+    let dir = tempfile::tempdir().unwrap();
+    let (s, _, _) = store_with_a_row(dir.path(), "tmp10fs");
+    s.discard_writer_temp(7001).unwrap();
+    let later = temp_of(&dir.path().join("state"), "row.json", 7002, 0);
+    std::fs::write(&later, b"{\"half").unwrap();
+    s.discard_writer_temp(7002).unwrap();
+    assert!(later.exists(), "a second reap inside the window scanned again");
+    s.forget_locked_sweep();
+    s.discard_writer_temp(7003).unwrap();
+    assert!(!later.exists(), "the reap after the window removes it");
 }
 
 /// A temp file that cannot be removed (here a directory with a temp file's name) is a warning: it must not
@@ -1193,8 +1289,8 @@ fn fs_an_unremovable_temp_file_does_not_stop_the_boot_passes() {
     assert!(s2.blob_unbounded(&orphan.sha).unwrap().is_none(), "the blob pass must still reclaim");
 }
 
-/// The runtime recounts run while the host's own writers have temp files in `state/`: they must not delete
-/// one. Only the boot rebuild sweeps.
+/// The runtime recounts delete no temp-shaped file in `state/`: it may be a batch's shadow, the only copy of a
+/// row, and a recount runs right after a batch that could not be put back.
 fn fs_the_runtime_recounts_leave_a_live_state_temp_file() {
     use sc::*;
     let dir = tempfile::tempdir().unwrap();
@@ -1217,12 +1313,12 @@ fn fs_the_runtime_recounts_leave_a_live_state_temp_file() {
 /// and writer pid, and a name of another shape does not.
 fn a_temp_file_name_parses_back_to_its_target_and_writer() {
     use crate::store::{parse_temp_file_name, temp_file_name};
-    assert_eq!(parse_temp_file_name(&temp_file_name("objects.json", 7001, 12)), Some(("objects.json", 7001)));
+    assert_eq!(parse_temp_file_name(&temp_file_name("objects.log", 7001, 12)), Some(("objects.log", 7001)));
     assert_eq!(parse_temp_file_name(&temp_file_name("a.b.wasm", 1, 0)), Some(("a.b.wasm", 1)));
     for other in [
         "webhook-replay.log.tmp",
-        "objects.json",
-        "objects.json.x.1.tmp",
+        "objects.log",
+        "objects.log.x.1.tmp",
         ".1.2.tmp",
         "a.1.2.tmpx",
         "a.99999999999.1.tmp",
@@ -1240,6 +1336,10 @@ fn fs_killed_release_and_temp_file_cleanup_cases() {
         fs_discard_writer_temp_removes_only_that_pids_blob_temp_files,
         fs_the_boot_rebuild_deletes_leftover_root_temp_files,
         fs_discard_writer_temp_removes_only_that_pids_root_temp_files,
+        fs_discard_writer_temp_sweeps_the_rows_and_blob_counts,
+        fs_the_sweep_beside_the_rows_leaves_a_running_writers_temp_file,
+        fs_every_write_beside_the_rows_waits_for_the_index_lock,
+        fs_the_sweep_beside_the_rows_runs_once_in_its_window,
         fs_an_unremovable_temp_file_does_not_stop_the_boot_passes,
         fs_the_runtime_recounts_leave_a_live_state_temp_file,
         a_temp_file_name_parses_back_to_its_target_and_writer,

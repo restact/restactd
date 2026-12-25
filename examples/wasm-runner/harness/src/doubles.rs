@@ -57,6 +57,7 @@ pub struct Doubles {
     pub query_objects: Vec<QueryObject>,
     pub completion_text: String,
     pub usd_micros: Option<u64>,
+    pub dropped_content: bool,
     /// When set, every fallible call except the `request`/`response` ones (see `deny_function`) answers this error
     /// (after it is traced).
     pub deny: Option<Failure>,
@@ -64,8 +65,10 @@ pub struct Doubles {
     pub method: String,
     /// The request headers `request.header` answers from, by lowercase name.
     pub request_headers: BTreeMap<String, String>,
-    /// Per `response` function (`set-status`, `set-header`, `set-content-type`) or `request.header`
-    /// (`header`): the error that one function answers, after it is traced.
+    /// The query pairs `request.query` and `request.query-all` answer from, in request order.
+    pub request_query: Vec<(String, String)>,
+    /// Per `response` function (`set-status`, `set-header`, `set-content-type`) or `request` read
+    /// (`header`, `query`, `query-all`): the error that one function answers, after it is traced.
     pub deny_function: BTreeMap<String, Failure>,
 }
 
@@ -96,9 +99,11 @@ impl Default for Doubles {
             ],
             completion_text: "double completion".into(),
             usd_micros: Some(7),
+            dropped_content: false,
             deny: None,
             method: "POST".into(),
             request_headers: BTreeMap::new(),
+            request_query: Vec::new(),
             deny_function: BTreeMap::new(),
         }
     }
@@ -252,6 +257,7 @@ impl llm::Host for Doubles {
         Ok(llm::Completion {
             text: format!("{}:{}", self.completion_text, req.messages.iter().map(|m| m.content.as_str()).collect::<Vec<_>>().join("+")),
             stop_reason: "end".into(),
+            dropped_content: self.dropped_content,
             model: "double".into(),
             usage: llm::Usage {
                 input_tokens: 1,
@@ -320,6 +326,28 @@ impl object::Host for Doubles {
         self.note(format!("object.remove-at({path:?}, {name:?})"));
         self.denied()?;
         self.objects.remove(&format!("{path}#{name}"));
+        Ok(())
+    }
+    fn delete(&mut self) -> Result<(), types::InvocationError> {
+        self.note("object.delete()".into());
+        self.denied()?;
+        Ok(())
+    }
+    fn delete_at(&mut self, path: String) -> Result<(), types::InvocationError> {
+        self.note(format!("object.delete-at({path:?})"));
+        self.denied()?;
+        Ok(())
+    }
+    fn remove_bytes(&mut self) -> Result<(), types::InvocationError> {
+        self.note("object.remove-bytes()".into());
+        self.denied()?;
+        self.blob = None;
+        Ok(())
+    }
+    fn remove_bytes_at(&mut self, path: String) -> Result<(), types::InvocationError> {
+        self.note(format!("object.remove-bytes-at({path:?})"));
+        self.denied()?;
+        self.blob = None;
         Ok(())
     }
     fn set_subject(&mut self, name: String) -> Result<(), types::InvocationError> {
@@ -396,10 +424,24 @@ impl request::Host for Doubles {
         self.note("request.method()".into());
         self.method.clone()
     }
+    fn api_root(&mut self) -> String {
+        self.note("request.api-root()".into());
+        "/act".to_string()
+    }
     fn header(&mut self, name: String) -> Result<Option<String>, types::InvocationError> {
         self.note(format!("request.header({name})"));
         self.denied_function("header")?;
         Ok(self.request_headers.get(&name.to_ascii_lowercase()).cloned())
+    }
+    fn query(&mut self, name: String) -> Result<Option<String>, types::InvocationError> {
+        self.note(format!("request.query({name})"));
+        self.denied_function("query")?;
+        Ok(self.request_query.iter().find(|(k, _)| *k == name).map(|(_, v)| v.clone()))
+    }
+    fn query_all(&mut self, name: String) -> Result<Vec<String>, types::InvocationError> {
+        self.note(format!("request.query-all({name})"));
+        self.denied_function("query-all")?;
+        Ok(self.request_query.iter().filter(|(k, _)| *k == name).map(|(_, v)| v.clone()).collect())
     }
 }
 

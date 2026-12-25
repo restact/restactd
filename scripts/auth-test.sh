@@ -72,8 +72,8 @@ start_host_trusted() { # like start_host, plus a trusted forwarded-identity head
 }
 start_host_strict_binding() { # like start_host, plus strict object-binding (ADR-0030) — for the
   # ADR-0089 amendment (2026-08-12): rollback's ancestor-ownership exemption.
-  RESTACT_JWT_SECRET="$SECRET" RESTACT_DATA_DIR="$DATA" \
-    RESTACT_OBJECT_BINDING=strict \
+  env RESTACT_JWT_SECRET="$SECRET" RESTACT_DATA_DIR="$DATA" \
+    RESTACT_OBJECT_BINDING=strict "$@" \
     ./target/debug/restactd >"$LOG" 2>&1 &
   HOST=$!
   for _ in $(seq 1 3000); do curl -sf localhost:$RESTACT_TEST_PORT/healthz >/dev/null 2>&1 && return 0; sleep 0.1; done
@@ -95,6 +95,12 @@ body() {
   case "$out" in *"$want"*) ok "$desc (body ~ '$want')";; *) bad "$desc — body '$out' lacks '$want'";; esac
 }
 
+nbody() { # nbody <desc> <forbidden-substr> <curl-args...>
+  local desc="$1" nope="$2"; shift 2
+  local out; out="$(curl -gs "$@")"
+  case "$out" in *"$nope"*) bad "$desc — '$nope' unexpectedly in '$out'";; *) ok "$desc";; esac
+}
+
 B=localhost:$RESTACT_TEST_PORT
 WALL=wall_ms=30000   # incidental: lift the 2 s default verb wall so CPU contention cannot 504 a deploy-and-call (restact#342)
 
@@ -111,12 +117,12 @@ AH=(-H "Authorization: Bearer $ALICE")
 BH=(-H "Authorization: Bearer $BOB")
 
 say "Public verb (exec=public opt-in; born policy is owner-only, ADR-0108)"
-code "upload pub:op (alice)"        201 "${AH[@]}" -X POST --data-binary @"$DEMO" "$B/act/modules?verb=pub:op&exec=public&$WALL"
+code "upload pub:op (alice)"        201 "${AH[@]}" -X POST --data-binary @"$DEMO" "$B/act/modules?verb=pub:op&kind=action&exec=public&$WALL"
 code "anonymous invokes public"     200 -X POST --data-binary 'echo hi' "$B/act/pub:op"
 code "invalid token -> 401"         401 -H "Authorization: Bearer not.a.jwt" -X POST --data-binary 'echo hi' "$B/act/pub:op"
 
 say "Owner-only verb (execute=owner, owner=alice)"
-code "upload secret:op owner=alice" 201 "${AH[@]}" -X POST --data-binary @"$DEMO" "$B/act/modules?verb=secret:op&exec=owner&$WALL"
+code "upload secret:op owner=alice" 201 "${AH[@]}" -X POST --data-binary @"$DEMO" "$B/act/modules?verb=secret:op&kind=action&exec=owner&$WALL"
 code "anonymous -> 401"             401 -X POST --data-binary 'echo hi' "$B/act/secret:op"
 code "bob (not owner) -> 403"       403 "${BH[@]}" -X POST --data-binary 'echo hi' "$B/act/secret:op"
 code "alice (owner) -> 200"         200 "${AH[@]}" -X POST --data-binary 'echo hi' "$B/act/secret:op"
@@ -128,7 +134,7 @@ VIEWER="$(mint_claims '"roles":["viewer"]')"
 GROUP="$(mint_claims '"groups":["platform"]')"
 EDH=(-H "Authorization: Bearer $EDITOR"); ADH=(-H "Authorization: Bearer $ADMIN")
 VWH=(-H "Authorization: Bearer $VIEWER"); GPH=(-H "Authorization: Bearer $GROUP")
-code "upload rich:op (alice owns)" 201 "${AH[@]}" -X POST --data-binary @"$DEMO" "$B/act/modules?verb=rich:op&$WALL"
+code "upload rich:op (alice owns)" 201 "${AH[@]}" -X POST --data-binary @"$DEMO" "$B/act/modules?verb=rich:op&kind=action&$WALL"
 # Re-policy execute to an OR-list of role matchers (alice owns write).
 code "PUT policy execute=[role:editor,role:admin] -> 204" 204 "${AH[@]}" -X PUT \
   -H 'Content-Type: application/json' --data-binary '{"execute":["role:editor","role:admin"]}' "$B/act/rich:op/policy"
@@ -169,7 +175,7 @@ code "PUT policy empty list -> 400"  400 "${AH[@]}" -X PUT \
   -H 'Content-Type: application/json' --data-binary '{"execute":[]}' "$B/act/rich:op/policy"
 
 say "Caller identity: a verb reads its runs-as-caller (ADR-0027, ambient)"
-code "upload who:me (alice, public exec)" 201 "${AH[@]}" -X POST --data-binary @"$IDENT" "$B/act/modules?verb=who:me&exec=public&$WALL"
+code "upload who:me (alice, public exec)" 201 "${AH[@]}" -X POST --data-binary @"$IDENT" "$B/act/modules?verb=who:me&kind=action&exec=public&$WALL"
 WA="$(curl -gs "${AH[@]}" -X POST --data-binary 'whoami' "$B/act/who:me")"; WB="$(curl -gs "${BH[@]}" -X POST --data-binary 'whoami' "$B/act/who:me")"
 is_pw "alice sees a pairwise subject" "$WA"
 is_pw "bob sees a pairwise subject" "$WB"
@@ -189,11 +195,11 @@ code "bob PUT code -> 403"          403 "${BH[@]}" -X PUT -H 'Content-Type: appl
 code "alice PUT code -> 204"        204 "${AH[@]}" -X PUT -H 'Content-Type: application/wasm' --data-binary @"$DEMO" "$B/act/secret:op/code"
 
 say "Redeploy honors the write ACL (ADR-0060)"
-code "upload redeploy:op (alice owns)" 201 "${AH[@]}" -X POST --data-binary @"$DEMO" "$B/act/modules?verb=redeploy:op&$WALL"
-code "bob re-POST (no write grant) -> 403" 403 "${BH[@]}" -X POST --data-binary @"$DEMO" "$B/act/modules?verb=redeploy:op&$WALL"
+code "upload redeploy:op (alice owns)" 201 "${AH[@]}" -X POST --data-binary @"$DEMO" "$B/act/modules?verb=redeploy:op&kind=action&$WALL"
+code "bob re-POST (no write grant) -> 403" 403 "${BH[@]}" -X POST --data-binary @"$DEMO" "$B/act/modules?verb=redeploy:op&kind=action&$WALL"
 code "alice opens write to sub:bob -> 204" 204 "${AH[@]}" -X PUT -H 'Content-Type: application/json' \
   --data-binary '{"write":["owner","sub:bob"]}' "$B/act/redeploy:op/policy"
-code "bob re-POST (write-grantee) -> 201" 201 "${BH[@]}" -X POST --data-binary @"$DEMO" "$B/act/modules?verb=redeploy:op&$WALL"
+code "bob re-POST (write-grantee) -> 201" 201 "${BH[@]}" -X POST --data-binary @"$DEMO" "$B/act/modules?verb=redeploy:op&kind=action&$WALL"
 body "policy GET still owner alice"  "\"owner\":\"alice\"" "${AH[@]}" -X GET "$B/act/redeploy:op/policy"
 code "bob PUT :policy (manage, owner-only) -> 403" 403 "${BH[@]}" -X PUT -H 'Content-Type: application/json' \
   --data-binary '{"execute":"public"}' "$B/act/redeploy:op/policy"
@@ -204,7 +210,7 @@ code "bob DELETE :code (manage, owner-only) -> 403" 403 "${BH[@]}" -X DELETE "$B
 # in-crate tests — mirroring ADR-0060's own precedent (its "Redeploy honors
 # the write ACL" section immediately above this one).
 say "Verb deployment history and rollback (ADR-0089)"
-code "upload hist:op (alice owns)"  201 "${AH[@]}" -X POST --data-binary @"$DEMO" "$B/act/modules?verb=hist:op&$WALL"
+code "upload hist:op (alice owns)"  201 "${AH[@]}" -X POST --data-binary @"$DEMO" "$B/act/modules?verb=hist:op&kind=action&$WALL"
 DEMO_SHA="$(shasum -a 256 "$DEMO" | awk '{print $1}')"
 code "alice PUT code v2 (identity-probe) -> 204" 204 "${AH[@]}" -X PUT \
   -H 'Content-Type: application/wasm' --data-binary @"$IDENT" "$B/act/hist:op/code"
@@ -252,7 +258,7 @@ code "sub-token WRITE, even in-scope -> 403"        403 "${SH[@]}" -X PUT -H 'Co
   --data-binary '{"name":"changed"}' "$B/act/tok/ws1"
 code "sub-token DELETE, even in-scope -> 403"       403 "${SH[@]}" -X DELETE "$B/act/tok/ws1"
 code "sub-token cannot deploy a verb -> 403"        403 "${SH[@]}" -X POST --data-binary @"$DEMO" \
-  "$B/act/modules?verb=tok/ws1:op&$WALL"
+  "$B/act/modules?verb=tok/ws1:op&kind=action&$WALL"
 code "sub-token cannot mint a further sub-token -> 403" 403 "${SH[@]}" -X POST -H 'Content-Type: application/json' \
   --data-binary '{"prefix":"tok/ws1"}' "$B/act/tokens/sub"
 code "sub-token cannot list the object collection -> 403" 403 "${SH[@]}" -X GET "$B/act"
@@ -312,6 +318,42 @@ code "bob POST rollback (write-granted, non-owner, strict binding) -> 204" 204 "
 code "bob PUT code (write-granted, non-owner, strict binding) still -> 403" 403 "${BH[@]}" -X PUT \
   -H 'Content-Type: application/wasm' --data-binary @"$IDENT" "$B/act/rbstrict/one:v/code"
 stop_host
+
+say "Saving code over an inherited verb (strict binding), both backends"
+override_block() { # override_block <prefix> [KEY=VAL...]
+  local p="$1"; shift
+  start_host_strict_binding "$@" || { echo "host did not start under strict object-binding; see $LOG"; exit 2; }
+  W_CT='Content-Type: application/wasm'
+  OP=examples/obj-probe/target/wasm32-wasip1/release/obj_probe.wasm
+  code "alice creates $p (bob may add to it)"   201 "${AH[@]}" -X PUT -H 'Content-Type: application/json' -d '{"t":"a","$policy":{"read":["public"],"write":["owner","sub:bob"]}}' "$B/act/$p"
+  code "alice creates $p/1 (public read)"       201 "${AH[@]}" -X PUT -H 'Content-Type: application/json' -d '{"t":"a","$policy":{"read":["public"],"write":["owner"]}}' "$B/act/$p/1"
+  code "alice creates $p/2 (owner-only)"        201 "${AH[@]}" -X PUT -H 'Content-Type: application/json' -d '{"t":"a","$policy":{"read":["owner"],"write":["owner"]}}' "$B/act/$p/2"
+  code "bob creates $p/3, his own"              201 "${BH[@]}" -X PUT -H 'Content-Type: application/json' -d '{"t":"b","$policy":{"read":["public"],"write":["owner"]}}' "$B/act/$p/3"
+  code "alice deploys $p/{id}:view"             201 "${AH[@]}" -X POST --data-binary @"$DEMO" "$B/act/modules?verb=$p/{id}:view&kind=action&exec=public&$WALL"
+  code "bob saves before he may read the code -> 403" 403 "${BH[@]}" -X PUT -H "$W_CT" --data-binary @"$OP" "$B/act/$p/3:view/code"
+  code "alice lets anyone read the code"         204 "${AH[@]}" -X PUT -H 'Content-Type: application/json' -d '{"read":["public"]}' "$B/act/$p/{id}:view/policy"
+  code "anonymous save -> 401"                   401 -X PUT -H "$W_CT" --data-binary @"$OP" "$B/act/$p/3:view/code"
+  code "bob saves on alice's object -> 403"      403 "${BH[@]}" -X PUT -H "$W_CT" --data-binary @"$OP" "$B/act/$p/1:view/code"
+  code "bob saves on a hidden object -> 409"     409 "${BH[@]}" -X PUT -H "$W_CT" --data-binary @"$OP" "$B/act/$p/2:view/code"
+  body "... object-binding"                      '"restact_code":"object-binding"' "${BH[@]}" -X PUT -H "$W_CT" --data-binary @"$OP" "$B/act/$p/2:view/code"
+  code "bob saves on an absent object -> 409"    409 "${BH[@]}" -X PUT -H "$W_CT" --data-binary @"$OP" "$B/act/$p/9:view/code"
+  code "nothing defined or inherited -> 404"     404 "${BH[@]}" -X PUT -H "$W_CT" --data-binary @"$OP" "$B/act/$p/3:nothing/code"
+  code "bob saves over the inherited verb -> 201" 201 "${BH[@]}" -X PUT -H "$W_CT" --data-binary @"$OP" "$B/act/$p/3:view/code"
+  code "bob saves again: an edit -> 204"         204 "${BH[@]}" -X PUT -H "$W_CT" --data-binary @"$OP" "$B/act/$p/3:view/code"
+  code "alice may not write bob's definition"    403 "${AH[@]}" -X PUT -H "$W_CT" --data-binary @"$OP" "$B/act/$p/3:view/code"
+  code "bob's override runs as its caller: alice -> 403" 403 "${AH[@]}" -X POST --data-binary 'set k taken' "$B/act/$p/3:view"
+  nbody "bob's object was not written for her"   '"k"' "${BH[@]}" "$B/act/$p/3"
+  for spec in ro:runs_as=owner ev:event=allow; do
+    v="${spec%%:*}"
+    code "alice deploys $p/{id}:$v (${spec#*:})"  201 "${AH[@]}" -X POST --data-binary @"$DEMO" "$B/act/modules?verb=$p/{id}:$v&kind=action&${spec#*:}&$WALL"
+    code "alice lets anyone read it"             204 "${AH[@]}" -X PUT -H 'Content-Type: application/json' -d '{"read":["public"]}' "$B/act/$p/{id}:$v/policy"
+    code "bob save over :$v -> 409"              409 "${BH[@]}" -X PUT -H "$W_CT" --data-binary @"$OP" "$B/act/$p/3:$v/code"
+    code "alice save over :$v -> 409"            409 "${AH[@]}" -X PUT -H "$W_CT" --data-binary @"$OP" "$B/act/$p/1:$v/code"
+  done
+  stop_host
+}
+override_block ovr
+override_block ovri RESTACT_ISOLATION=process
 
 say "Restart — policy + ownership persist (ADR-0016 + ADR-0017)"
 start_host || { echo "host did not restart; see $LOG"; exit 2; }
@@ -502,14 +544,14 @@ disc_block() { # disc_block <label> [VAR=val ...]
   local BADH=(-H "Authorization: Bearer $BADSIG") EXH=(-H "Authorization: Bearer $EXPIRED")
 
   # Fixtures, all alice's. A verb is born owner-only; each policy below admits one more principal.
-  code "[$lbl] deploy dpub:op (execute public)"  201 "${AH[@]}" -X POST --data-binary @"$DEMO" "$B/act/modules?verb=dpub:op&exec=public&$WALL"
-  code "[$lbl] deploy dpriv:op (born private)"   201 "${AH[@]}" -X POST --data-binary @"$DEMO" "$B/act/modules?verb=dpriv:op&$WALL"
-  code "[$lbl] deploy dexec:op"                  201 "${AH[@]}" -X POST --data-binary @"$DEMO" "$B/act/modules?verb=dexec:op&$WALL"
+  code "[$lbl] deploy dpub:op (execute public)"  201 "${AH[@]}" -X POST --data-binary @"$DEMO" "$B/act/modules?verb=dpub:op&kind=action&exec=public&$WALL"
+  code "[$lbl] deploy dpriv:op (born private)"   201 "${AH[@]}" -X POST --data-binary @"$DEMO" "$B/act/modules?verb=dpriv:op&kind=action&$WALL"
+  code "[$lbl] deploy dexec:op"                  201 "${AH[@]}" -X POST --data-binary @"$DEMO" "$B/act/modules?verb=dexec:op&kind=action&$WALL"
   code "[$lbl] dexec:op executable by dave only" 204 "${AH[@]}" -X PUT -H 'Content-Type: application/json' --data-binary '{"execute":"sub:dave"}' "$B/act/dexec:op/policy"
-  code "[$lbl] deploy dread:op"                  201 "${AH[@]}" -X POST --data-binary @"$DEMO" "$B/act/modules?verb=dread:op&$WALL"
+  code "[$lbl] deploy dread:op"                  201 "${AH[@]}" -X POST --data-binary @"$DEMO" "$B/act/modules?verb=dread:op&kind=action&$WALL"
   code "[$lbl] dread:op readable by erin only"   204 "${AH[@]}" -X PUT -H 'Content-Type: application/json' --data-binary '{"read":"sub:erin"}' "$B/act/dread:op/policy"
   code "[$lbl] object dr/1 readable by carol"    201 "${AH[@]}" -X PUT -H 'Content-Type: application/json' --data-binary '{"k":"v","$policy":{"read":["sub:carol"]}}' "$B/act/dr/1"
-  code "[$lbl] deploy dcar:op"                   201 "${AH[@]}" -X POST --data-binary @"$DEMO" "$B/act/modules?verb=dcar:op&$WALL"
+  code "[$lbl] deploy dcar:op"                   201 "${AH[@]}" -X POST --data-binary @"$DEMO" "$B/act/modules?verb=dcar:op&kind=action&$WALL"
   code "[$lbl] dcar:op executable by readers of dr/1" 204 "${AH[@]}" -X PUT -H 'Content-Type: application/json' --data-binary '{"execute":"readers:dr/1"}' "$B/act/dcar:op/policy"
 
   say "[$lbl] Discovery lists the verbs the caller may read or invoke (check 1)"
@@ -570,13 +612,13 @@ disc_block() { # disc_block <label> [VAR=val ...]
 
   # The marker needs the owner's own code in place: a write grantee's replacement turns it false, and only
   # the owner's own deployment turns it back (implicit binding lets the grantee act on this unbound route).
-  code "[$lbl] deploy ownw:op (alice)"                  201 "${AH[@]}" -X POST --data-binary @"$DEMO" "$B/act/modules?verb=ownw:op&exec=public&$WALL"
+  code "[$lbl] deploy ownw:op (alice)"                  201 "${AH[@]}" -X POST --data-binary @"$DEMO" "$B/act/modules?verb=ownw:op&kind=action&exec=public&$WALL"
   code "[$lbl] alice opens write to sub:bob"            204 "${AH[@]}" -X PUT -H 'Content-Type: application/json' --data-binary '{"write":["owner","sub:bob"]}' "$B/act/ownw:op/policy"
   owned_is "[$lbl] alice owns ownw:op before bob writes" true ownw:op "${AH[@]}"
   code "[$lbl] bob PUT code on ownw:op (write grantee)" 204 "${BH[@]}" -X PUT -H 'Content-Type: application/wasm' --data-binary @"$IDENT" "$B/act/ownw:op/code"
   owned_is "[$lbl] alice reads false after bob replaced the code" false ownw:op "${AH[@]}"
   owned_is "[$lbl] bob does not own it either"            false ownw:op "${BH[@]}"
-  code "[$lbl] alice redeploys ownw:op"                 201 "${AH[@]}" -X POST --data-binary @"$DEMO" "$B/act/modules?verb=ownw:op&$WALL"
+  code "[$lbl] alice redeploys ownw:op"                 201 "${AH[@]}" -X POST --data-binary @"$DEMO" "$B/act/modules?verb=ownw:op&kind=action&$WALL"
   owned_is "[$lbl] alice reads true after her own redeploy" true ownw:op "${AH[@]}"
 
   say "[$lbl] A credential that fails is refused, never read as anonymous (check 1)"
@@ -664,8 +706,8 @@ disc_block "process isolation" RESTACT_ISOLATION=process
 
 say "Policy-filtered discovery on an anonymous-open host lists every verb (check 1)"
 start_host_open || { echo "open host did not start; see $LOG"; exit 2; }
-code "open: deploy dpub:op (execute public)" 201 -X POST --data-binary @"$DEMO" "$B/act/modules?verb=dpub:op&exec=public&$WALL"
-code "open: deploy dpriv:op (born private)"  201 -X POST --data-binary @"$DEMO" "$B/act/modules?verb=dpriv:op&$WALL"
+code "open: deploy dpub:op (execute public)" 201 -X POST --data-binary @"$DEMO" "$B/act/modules?verb=dpub:op&kind=action&exec=public&$WALL"
+code "open: deploy dpriv:op (born private)"  201 -X POST --data-binary @"$DEMO" "$B/act/modules?verb=dpriv:op&kind=action&$WALL"
 disc_lists "open: anonymous sees the public verb"  dpub:op
 disc_lists "open: anonymous sees the born-private verb it owns" dpriv:op
 if [ "$(curl -gs "$B/.well-known/restact" | jq -r '[.verbs[] | .ownedByCaller] | (length > 0) and all(. == false)')" = true ]; then ok "open: the anonymous principal reads ownedByCaller false even on the verbs it deployed"; else bad "open: ownedByCaller is not false on every entry for the anonymous principal"; fi
@@ -689,7 +731,7 @@ anonops_block() { # anonops_block <label> <extra VAR=val ...>
   local lbl="$1"; shift
   say "Anonymous callers and async operations, auth configured ($lbl)"
   start_host_env "$@" || { echo "host did not start for the anonymous-operations block; see $LOG"; exit 2; }
-  code "[$lbl] alice deploys anonops:run (public)" 201 "${AH[@]}" -X POST --data-binary @"$DEMO" "$B/act/modules?verb=anonops:run&exec=public&$WALL"
+  code "[$lbl] alice deploys anonops:run (public)" 201 "${AH[@]}" -X POST --data-binary @"$DEMO" "$B/act/modules?verb=anonops:run&kind=action&exec=public&$WALL"
   # Rule 1: anonymous respond-async runs synchronously. Capture status, Location and body.
   local hdr; hdr="$(curl -gs -D - -o /dev/null -X POST -H 'Prefer: respond-async' --data-binary 'echo hi' "$B/act/anonops:run" | tr -d '\r')"
   case "$(printf '%s' "$hdr" | head -1)" in *" 200"*) ok "[$lbl] anonymous respond-async runs sync (200)";; *) bad "[$lbl] anonymous respond-async wanted 200, got: $(printf '%s' "$hdr" | head -1)";; esac
@@ -724,7 +766,7 @@ anonops_block() { # anonops_block <label> <extra VAR=val ...>
   local up=0
   for _ in $(seq 1 3000); do curl -sf localhost:$RESTACT_TEST_PORT/healthz >/dev/null 2>&1 && { up=1; break; }; kill -0 "$HOST" 2>/dev/null || break; sleep 0.1; done
   [ "$up" = 1 ] || { echo "open host did not start for the anonymous-operations block; see $LOG"; exit 2; }
-  code "[$lbl] open: deploy anonops:run" 201 -X POST --data-binary @"$DEMO" "$B/act/modules?verb=anonops:run&exec=public&$WALL"
+  code "[$lbl] open: deploy anonops:run" 201 -X POST --data-binary @"$DEMO" "$B/act/modules?verb=anonops:run&kind=action&exec=public&$WALL"
   code "[$lbl] open: anonymous respond-async -> 202" 202 -X POST -H 'Prefer: respond-async' --data-binary 'echo hi' "$B/act/anonops:run"
   stop_host; rm -rf "$OPEN"
 }

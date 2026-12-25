@@ -330,6 +330,261 @@ pub mod rest_act {
                     result14
                 }
             }
+            #[allow(unused_unsafe, clippy::all)]
+            /// The path of the API root as a client reaches it: the path
+            /// prefix of the server's base URL, then `/act`. For example
+            /// `/restact/act`. Feature `request-api-root`.
+            pub fn api_root() -> _rt::String {
+                unsafe {
+                    #[cfg_attr(target_pointer_width = "64", repr(align(8)))]
+                    #[cfg_attr(target_pointer_width = "32", repr(align(4)))]
+                    struct RetArea(
+                        [::core::mem::MaybeUninit<
+                            u8,
+                        >; 2 * ::core::mem::size_of::<*const u8>()],
+                    );
+                    let mut ret_area = RetArea(
+                        [::core::mem::MaybeUninit::uninit(); 2
+                            * ::core::mem::size_of::<*const u8>()],
+                    );
+                    let ptr0 = ret_area.0.as_mut_ptr().cast::<u8>();
+                    #[cfg(target_arch = "wasm32")]
+                    #[link(wasm_import_module = "rest-act:plugin/request@0.1.0")]
+                    unsafe extern "C" {
+                        #[link_name = "api-root"]
+                        fn wit_import1(_: *mut u8);
+                    }
+                    #[cfg(not(target_arch = "wasm32"))]
+                    unsafe extern "C" fn wit_import1(_: *mut u8) {
+                        unreachable!()
+                    }
+                    unsafe { wit_import1(ptr0) };
+                    let l2 = *ptr0.add(0).cast::<*mut u8>();
+                    let l3 = *ptr0
+                        .add(::core::mem::size_of::<*const u8>())
+                        .cast::<usize>();
+                    let len4 = l3;
+                    let bytes4 = _rt::Vec::from_raw_parts(l2.cast(), len4, len4);
+                    let result5 = _rt::string_lift(bytes4);
+                    result5
+                }
+            }
+            #[allow(unused_unsafe, clippy::all)]
+            /// The first value of a query parameter that the verb declared
+            /// in `request_query`; none when the request does not carry
+            /// it. An undeclared name is an error (`invalid-input`) that
+            /// names `request_query`. Feature `verb-http-query`.
+            pub fn query(name: &str) -> Result<Option<_rt::String>, InvocationError> {
+                unsafe {
+                    #[cfg_attr(target_pointer_width = "64", repr(align(8)))]
+                    #[cfg_attr(target_pointer_width = "32", repr(align(4)))]
+                    struct RetArea(
+                        [::core::mem::MaybeUninit<
+                            u8,
+                        >; 5 * ::core::mem::size_of::<*const u8>()],
+                    );
+                    let mut ret_area = RetArea(
+                        [::core::mem::MaybeUninit::uninit(); 5
+                            * ::core::mem::size_of::<*const u8>()],
+                    );
+                    let vec0 = name;
+                    let ptr0 = vec0.as_ptr().cast::<u8>();
+                    let len0 = vec0.len();
+                    let ptr1 = ret_area.0.as_mut_ptr().cast::<u8>();
+                    #[cfg(target_arch = "wasm32")]
+                    #[link(wasm_import_module = "rest-act:plugin/request@0.1.0")]
+                    unsafe extern "C" {
+                        #[link_name = "query"]
+                        fn wit_import2(_: *mut u8, _: usize, _: *mut u8);
+                    }
+                    #[cfg(not(target_arch = "wasm32"))]
+                    unsafe extern "C" fn wit_import2(_: *mut u8, _: usize, _: *mut u8) {
+                        unreachable!()
+                    }
+                    unsafe { wit_import2(ptr0.cast_mut(), len0, ptr1) };
+                    let l3 = i32::from(*ptr1.add(0).cast::<u8>());
+                    let result14 = match l3 {
+                        0 => {
+                            let e = {
+                                let l4 = i32::from(
+                                    *ptr1.add(::core::mem::size_of::<*const u8>()).cast::<u8>(),
+                                );
+                                match l4 {
+                                    0 => None,
+                                    1 => {
+                                        let e = {
+                                            let l5 = *ptr1
+                                                .add(2 * ::core::mem::size_of::<*const u8>())
+                                                .cast::<*mut u8>();
+                                            let l6 = *ptr1
+                                                .add(3 * ::core::mem::size_of::<*const u8>())
+                                                .cast::<usize>();
+                                            let len7 = l6;
+                                            let bytes7 = _rt::Vec::from_raw_parts(
+                                                l5.cast(),
+                                                len7,
+                                                len7,
+                                            );
+                                            _rt::string_lift(bytes7)
+                                        };
+                                        Some(e)
+                                    }
+                                    _ => _rt::invalid_enum_discriminant(),
+                                }
+                            };
+                            Ok(e)
+                        }
+                        1 => {
+                            let e = {
+                                let l8 = *ptr1
+                                    .add(::core::mem::size_of::<*const u8>())
+                                    .cast::<*mut u8>();
+                                let l9 = *ptr1
+                                    .add(2 * ::core::mem::size_of::<*const u8>())
+                                    .cast::<usize>();
+                                let len10 = l9;
+                                let bytes10 = _rt::Vec::from_raw_parts(
+                                    l8.cast(),
+                                    len10,
+                                    len10,
+                                );
+                                let l11 = *ptr1
+                                    .add(3 * ::core::mem::size_of::<*const u8>())
+                                    .cast::<*mut u8>();
+                                let l12 = *ptr1
+                                    .add(4 * ::core::mem::size_of::<*const u8>())
+                                    .cast::<usize>();
+                                let len13 = l12;
+                                let bytes13 = _rt::Vec::from_raw_parts(
+                                    l11.cast(),
+                                    len13,
+                                    len13,
+                                );
+                                super::super::super::rest_act::plugin::types::InvocationError {
+                                    code: _rt::string_lift(bytes10),
+                                    message: _rt::string_lift(bytes13),
+                                }
+                            };
+                            Err(e)
+                        }
+                        _ => _rt::invalid_enum_discriminant(),
+                    };
+                    result14
+                }
+            }
+            #[allow(unused_unsafe, clippy::all)]
+            /// Every value of a declared query parameter, in the order
+            /// sent; an empty list when the request does not carry it.
+            /// An undeclared name is an error, as for `query`. Feature
+            /// `verb-http-query`.
+            pub fn query_all(
+                name: &str,
+            ) -> Result<_rt::Vec<_rt::String>, InvocationError> {
+                unsafe {
+                    #[cfg_attr(target_pointer_width = "64", repr(align(8)))]
+                    #[cfg_attr(target_pointer_width = "32", repr(align(4)))]
+                    struct RetArea(
+                        [::core::mem::MaybeUninit<
+                            u8,
+                        >; 5 * ::core::mem::size_of::<*const u8>()],
+                    );
+                    let mut ret_area = RetArea(
+                        [::core::mem::MaybeUninit::uninit(); 5
+                            * ::core::mem::size_of::<*const u8>()],
+                    );
+                    let vec0 = name;
+                    let ptr0 = vec0.as_ptr().cast::<u8>();
+                    let len0 = vec0.len();
+                    let ptr1 = ret_area.0.as_mut_ptr().cast::<u8>();
+                    #[cfg(target_arch = "wasm32")]
+                    #[link(wasm_import_module = "rest-act:plugin/request@0.1.0")]
+                    unsafe extern "C" {
+                        #[link_name = "query-all"]
+                        fn wit_import2(_: *mut u8, _: usize, _: *mut u8);
+                    }
+                    #[cfg(not(target_arch = "wasm32"))]
+                    unsafe extern "C" fn wit_import2(_: *mut u8, _: usize, _: *mut u8) {
+                        unreachable!()
+                    }
+                    unsafe { wit_import2(ptr0.cast_mut(), len0, ptr1) };
+                    let l3 = i32::from(*ptr1.add(0).cast::<u8>());
+                    let result16 = match l3 {
+                        0 => {
+                            let e = {
+                                let l4 = *ptr1
+                                    .add(::core::mem::size_of::<*const u8>())
+                                    .cast::<*mut u8>();
+                                let l5 = *ptr1
+                                    .add(2 * ::core::mem::size_of::<*const u8>())
+                                    .cast::<usize>();
+                                let base9 = l4;
+                                let len9 = l5;
+                                let mut result9 = _rt::Vec::with_capacity(len9);
+                                for i in 0..len9 {
+                                    let base = base9
+                                        .add(i * (2 * ::core::mem::size_of::<*const u8>()));
+                                    let e9 = {
+                                        let l6 = *base.add(0).cast::<*mut u8>();
+                                        let l7 = *base
+                                            .add(::core::mem::size_of::<*const u8>())
+                                            .cast::<usize>();
+                                        let len8 = l7;
+                                        let bytes8 = _rt::Vec::from_raw_parts(
+                                            l6.cast(),
+                                            len8,
+                                            len8,
+                                        );
+                                        _rt::string_lift(bytes8)
+                                    };
+                                    result9.push(e9);
+                                }
+                                _rt::cabi_dealloc(
+                                    base9,
+                                    len9 * (2 * ::core::mem::size_of::<*const u8>()),
+                                    ::core::mem::size_of::<*const u8>(),
+                                );
+                                result9
+                            };
+                            Ok(e)
+                        }
+                        1 => {
+                            let e = {
+                                let l10 = *ptr1
+                                    .add(::core::mem::size_of::<*const u8>())
+                                    .cast::<*mut u8>();
+                                let l11 = *ptr1
+                                    .add(2 * ::core::mem::size_of::<*const u8>())
+                                    .cast::<usize>();
+                                let len12 = l11;
+                                let bytes12 = _rt::Vec::from_raw_parts(
+                                    l10.cast(),
+                                    len12,
+                                    len12,
+                                );
+                                let l13 = *ptr1
+                                    .add(3 * ::core::mem::size_of::<*const u8>())
+                                    .cast::<*mut u8>();
+                                let l14 = *ptr1
+                                    .add(4 * ::core::mem::size_of::<*const u8>())
+                                    .cast::<usize>();
+                                let len15 = l14;
+                                let bytes15 = _rt::Vec::from_raw_parts(
+                                    l13.cast(),
+                                    len15,
+                                    len15,
+                                );
+                                super::super::super::rest_act::plugin::types::InvocationError {
+                                    code: _rt::string_lift(bytes12),
+                                    message: _rt::string_lift(bytes15),
+                                }
+                            };
+                            Err(e)
+                        }
+                        _ => _rt::invalid_enum_discriminant(),
+                    };
+                    result16
+                }
+            }
         }
         #[allow(dead_code, async_fn_in_trait, unused_imports, clippy::all)]
         pub mod response {
@@ -1276,13 +1531,15 @@ pub mod rest_act {
             /// object-level `$policy.write` for undeclared properties, first-writer-owns,
             /// and the per-object size caps. Unlike the bound-object `set` (buffered and
             /// merged only if the whole invocation succeeds), a `set-at` write to a
-            /// FOREIGN object commits synchronously at the call (an explicit external
-            /// effect), so the returned result is authoritative. A `set-at` whose `path`
-            /// is the verb's OWN bound object is equivalent to `set` (buffered, merged on
-            /// success) — so a key never has divergent in-invocation views. Rejects the
-            /// reserved `@`/`$` namespaces and `shared`-scoped properties. A target that
-            /// exists but that the caller may not read is answered as an absent target is
-            /// (a creation refusal, else `not-found`), and nothing is written.
+            /// FOREIGN object commits synchronously at the call (held until the whole
+            /// invocation succeeds at the `atomic-invocation` level, and for a verb
+            /// deployed with `http=true`), an explicit external effect, so the returned
+            /// result is authoritative. A `set-at` whose `path` is the verb's OWN bound
+            /// object is equivalent to `set` (buffered, merged on success) — so a key
+            /// never has divergent in-invocation views. Rejects the reserved `@`/`$`
+            /// namespaces and `shared`-scoped properties. A target that exists but that
+            /// the caller may not read is answered as an absent target is (a creation
+            /// refusal, else `not-found`), and nothing is written.
             pub fn set_at(
                 path: &str,
                 name: &str,
@@ -1689,8 +1946,9 @@ pub mod rest_act {
             /// `object-remove`), under the same cross-object write-policy intersection
             /// as `set-at`: permitted only if the caller could have removed it through
             /// the data plane, so a verb is never a confused deputy. Like `set-at`, it
-            /// commits synchronously at the call (buffered at the `atomic-invocation`
-            /// level), and a `remove-at` of the verb's OWN bound object is equivalent
+            /// commits synchronously at the call (held until the whole invocation
+            /// succeeds at the `atomic-invocation` level, and for a verb deployed with
+            /// `http=true`), and a `remove-at` of the verb's OWN bound object is equivalent
             /// to `remove`. Returns `not-found` when no object is stored at `path`: a
             /// removal never creates one. Rejects the reserved `@`/`$` namespaces and
             /// `shared`-scoped properties.
@@ -1781,6 +2039,165 @@ pub mod rest_act {
                         _ => _rt::invalid_enum_discriminant(),
                     };
                     result11
+                }
+            }
+            #[allow(unused_unsafe, clippy::all)]
+            /// Delete the bound object `this` (feature `object-delete`), as a data-plane
+            /// `DELETE /act/<this>` by the runs-as-caller principal would: the same
+            /// authorization, the same `onDelete` event and hook. Actions only (a
+            /// `function` gets `forbidden-side-effect`). It never removes a verb: under
+            /// `strict` object binding, a delete that a data-plane `DELETE` would cascade to
+            /// a stored verb is refused with `object-binding`. Returns `not-found` where no
+            /// object is stored, or the caller may not read it. Like `set`, the host
+            /// commits it only if the whole invocation succeeds.
+            pub fn delete() -> Result<(), InvocationError> {
+                unsafe {
+                    #[cfg_attr(target_pointer_width = "64", repr(align(8)))]
+                    #[cfg_attr(target_pointer_width = "32", repr(align(4)))]
+                    struct RetArea(
+                        [::core::mem::MaybeUninit<
+                            u8,
+                        >; 5 * ::core::mem::size_of::<*const u8>()],
+                    );
+                    let mut ret_area = RetArea(
+                        [::core::mem::MaybeUninit::uninit(); 5
+                            * ::core::mem::size_of::<*const u8>()],
+                    );
+                    let ptr0 = ret_area.0.as_mut_ptr().cast::<u8>();
+                    #[cfg(target_arch = "wasm32")]
+                    #[link(wasm_import_module = "rest-act:plugin/object@0.1.0")]
+                    unsafe extern "C" {
+                        #[link_name = "delete"]
+                        fn wit_import1(_: *mut u8);
+                    }
+                    #[cfg(not(target_arch = "wasm32"))]
+                    unsafe extern "C" fn wit_import1(_: *mut u8) {
+                        unreachable!()
+                    }
+                    unsafe { wit_import1(ptr0) };
+                    let l2 = i32::from(*ptr0.add(0).cast::<u8>());
+                    let result9 = match l2 {
+                        0 => {
+                            let e = ();
+                            Ok(e)
+                        }
+                        1 => {
+                            let e = {
+                                let l3 = *ptr0
+                                    .add(::core::mem::size_of::<*const u8>())
+                                    .cast::<*mut u8>();
+                                let l4 = *ptr0
+                                    .add(2 * ::core::mem::size_of::<*const u8>())
+                                    .cast::<usize>();
+                                let len5 = l4;
+                                let bytes5 = _rt::Vec::from_raw_parts(
+                                    l3.cast(),
+                                    len5,
+                                    len5,
+                                );
+                                let l6 = *ptr0
+                                    .add(3 * ::core::mem::size_of::<*const u8>())
+                                    .cast::<*mut u8>();
+                                let l7 = *ptr0
+                                    .add(4 * ::core::mem::size_of::<*const u8>())
+                                    .cast::<usize>();
+                                let len8 = l7;
+                                let bytes8 = _rt::Vec::from_raw_parts(
+                                    l6.cast(),
+                                    len8,
+                                    len8,
+                                );
+                                super::super::super::rest_act::plugin::types::InvocationError {
+                                    code: _rt::string_lift(bytes5),
+                                    message: _rt::string_lift(bytes8),
+                                }
+                            };
+                            Err(e)
+                        }
+                        _ => _rt::invalid_enum_discriminant(),
+                    };
+                    result9
+                }
+            }
+            #[allow(unused_unsafe, clippy::all)]
+            /// Delete ANOTHER object by path (feature `object-delete`), under the same
+            /// cross-object intersection as `set-at`, but against the object's `delete`
+            /// policy: permitted only if the caller could have made the same
+            /// `DELETE /act/<path>`, so a verb is never a confused deputy. The answers are
+            /// those of `delete`. Like `set-at`, it commits at the call (held until the
+            /// whole invocation succeeds at the `atomic-invocation` level, and for a verb
+            /// deployed with `http=true`), and a `delete-at` of the verb's OWN bound object is
+            /// equivalent to `delete`. Rejects the reserved `@` namespace.
+            pub fn delete_at(path: &str) -> Result<(), InvocationError> {
+                unsafe {
+                    #[cfg_attr(target_pointer_width = "64", repr(align(8)))]
+                    #[cfg_attr(target_pointer_width = "32", repr(align(4)))]
+                    struct RetArea(
+                        [::core::mem::MaybeUninit<
+                            u8,
+                        >; 5 * ::core::mem::size_of::<*const u8>()],
+                    );
+                    let mut ret_area = RetArea(
+                        [::core::mem::MaybeUninit::uninit(); 5
+                            * ::core::mem::size_of::<*const u8>()],
+                    );
+                    let vec0 = path;
+                    let ptr0 = vec0.as_ptr().cast::<u8>();
+                    let len0 = vec0.len();
+                    let ptr1 = ret_area.0.as_mut_ptr().cast::<u8>();
+                    #[cfg(target_arch = "wasm32")]
+                    #[link(wasm_import_module = "rest-act:plugin/object@0.1.0")]
+                    unsafe extern "C" {
+                        #[link_name = "delete-at"]
+                        fn wit_import2(_: *mut u8, _: usize, _: *mut u8);
+                    }
+                    #[cfg(not(target_arch = "wasm32"))]
+                    unsafe extern "C" fn wit_import2(_: *mut u8, _: usize, _: *mut u8) {
+                        unreachable!()
+                    }
+                    unsafe { wit_import2(ptr0.cast_mut(), len0, ptr1) };
+                    let l3 = i32::from(*ptr1.add(0).cast::<u8>());
+                    let result10 = match l3 {
+                        0 => {
+                            let e = ();
+                            Ok(e)
+                        }
+                        1 => {
+                            let e = {
+                                let l4 = *ptr1
+                                    .add(::core::mem::size_of::<*const u8>())
+                                    .cast::<*mut u8>();
+                                let l5 = *ptr1
+                                    .add(2 * ::core::mem::size_of::<*const u8>())
+                                    .cast::<usize>();
+                                let len6 = l5;
+                                let bytes6 = _rt::Vec::from_raw_parts(
+                                    l4.cast(),
+                                    len6,
+                                    len6,
+                                );
+                                let l7 = *ptr1
+                                    .add(3 * ::core::mem::size_of::<*const u8>())
+                                    .cast::<*mut u8>();
+                                let l8 = *ptr1
+                                    .add(4 * ::core::mem::size_of::<*const u8>())
+                                    .cast::<usize>();
+                                let len9 = l8;
+                                let bytes9 = _rt::Vec::from_raw_parts(
+                                    l7.cast(),
+                                    len9,
+                                    len9,
+                                );
+                                super::super::super::rest_act::plugin::types::InvocationError {
+                                    code: _rt::string_lift(bytes6),
+                                    message: _rt::string_lift(bytes9),
+                                }
+                            };
+                            Err(e)
+                        }
+                        _ => _rt::invalid_enum_discriminant(),
+                    };
+                    result10
                 }
             }
             #[allow(unused_unsafe, clippy::all)]
@@ -2474,7 +2891,8 @@ pub mod rest_act {
             /// `set-at`: permitted only if the caller could have made the same binary
             /// `PUT /act/<path>`, so a verb is never a confused deputy. Same content-type,
             /// size, quota and error rules as `set-bytes`. Like `set-at`, it commits
-            /// synchronously at the call (buffered at the `atomic-invocation` level), and a
+            /// synchronously at the call (held until the whole invocation succeeds at the
+            /// `atomic-invocation` level, and for a verb deployed with `http=true`), and a
             /// `set-bytes-at` of the verb's OWN bound object is equivalent to `set-bytes`.
             /// Rejects the reserved `@` namespace.
             pub fn set_bytes_at(
@@ -2583,6 +3001,162 @@ pub mod rest_act {
                         _ => _rt::invalid_enum_discriminant(),
                     };
                     result12
+                }
+            }
+            #[allow(unused_unsafe, clippy::all)]
+            /// Remove the binary representation of the bound object `this` (feature
+            /// `object-binary-write`), the inverse of `set-bytes`. Authorized as
+            /// `set-bytes` is. The object's properties, `$owner` and `$policy` stay.
+            /// Returns `not-found` where no object is stored or the caller may not read
+            /// it; an object holding no binary value succeeds and changes nothing. Like
+            /// `set`, the host persists it only if the whole invocation succeeds.
+            pub fn remove_bytes() -> Result<(), InvocationError> {
+                unsafe {
+                    #[cfg_attr(target_pointer_width = "64", repr(align(8)))]
+                    #[cfg_attr(target_pointer_width = "32", repr(align(4)))]
+                    struct RetArea(
+                        [::core::mem::MaybeUninit<
+                            u8,
+                        >; 5 * ::core::mem::size_of::<*const u8>()],
+                    );
+                    let mut ret_area = RetArea(
+                        [::core::mem::MaybeUninit::uninit(); 5
+                            * ::core::mem::size_of::<*const u8>()],
+                    );
+                    let ptr0 = ret_area.0.as_mut_ptr().cast::<u8>();
+                    #[cfg(target_arch = "wasm32")]
+                    #[link(wasm_import_module = "rest-act:plugin/object@0.1.0")]
+                    unsafe extern "C" {
+                        #[link_name = "remove-bytes"]
+                        fn wit_import1(_: *mut u8);
+                    }
+                    #[cfg(not(target_arch = "wasm32"))]
+                    unsafe extern "C" fn wit_import1(_: *mut u8) {
+                        unreachable!()
+                    }
+                    unsafe { wit_import1(ptr0) };
+                    let l2 = i32::from(*ptr0.add(0).cast::<u8>());
+                    let result9 = match l2 {
+                        0 => {
+                            let e = ();
+                            Ok(e)
+                        }
+                        1 => {
+                            let e = {
+                                let l3 = *ptr0
+                                    .add(::core::mem::size_of::<*const u8>())
+                                    .cast::<*mut u8>();
+                                let l4 = *ptr0
+                                    .add(2 * ::core::mem::size_of::<*const u8>())
+                                    .cast::<usize>();
+                                let len5 = l4;
+                                let bytes5 = _rt::Vec::from_raw_parts(
+                                    l3.cast(),
+                                    len5,
+                                    len5,
+                                );
+                                let l6 = *ptr0
+                                    .add(3 * ::core::mem::size_of::<*const u8>())
+                                    .cast::<*mut u8>();
+                                let l7 = *ptr0
+                                    .add(4 * ::core::mem::size_of::<*const u8>())
+                                    .cast::<usize>();
+                                let len8 = l7;
+                                let bytes8 = _rt::Vec::from_raw_parts(
+                                    l6.cast(),
+                                    len8,
+                                    len8,
+                                );
+                                super::super::super::rest_act::plugin::types::InvocationError {
+                                    code: _rt::string_lift(bytes5),
+                                    message: _rt::string_lift(bytes8),
+                                }
+                            };
+                            Err(e)
+                        }
+                        _ => _rt::invalid_enum_discriminant(),
+                    };
+                    result9
+                }
+            }
+            #[allow(unused_unsafe, clippy::all)]
+            /// Remove the binary representation of ANOTHER object by path (feature
+            /// `object-binary-write`), under the cross-object write-policy intersection of
+            /// `set-bytes-at`. The answers are those of `remove-bytes`. Like `set-at`, it
+            /// commits at the call (held until the whole invocation succeeds at the
+            /// `atomic-invocation` level, and for a verb deployed with `http=true`), and a
+            /// `remove-bytes-at` of the verb's OWN bound object
+            /// is equivalent to `remove-bytes`. Rejects the reserved `@` namespace.
+            pub fn remove_bytes_at(path: &str) -> Result<(), InvocationError> {
+                unsafe {
+                    #[cfg_attr(target_pointer_width = "64", repr(align(8)))]
+                    #[cfg_attr(target_pointer_width = "32", repr(align(4)))]
+                    struct RetArea(
+                        [::core::mem::MaybeUninit<
+                            u8,
+                        >; 5 * ::core::mem::size_of::<*const u8>()],
+                    );
+                    let mut ret_area = RetArea(
+                        [::core::mem::MaybeUninit::uninit(); 5
+                            * ::core::mem::size_of::<*const u8>()],
+                    );
+                    let vec0 = path;
+                    let ptr0 = vec0.as_ptr().cast::<u8>();
+                    let len0 = vec0.len();
+                    let ptr1 = ret_area.0.as_mut_ptr().cast::<u8>();
+                    #[cfg(target_arch = "wasm32")]
+                    #[link(wasm_import_module = "rest-act:plugin/object@0.1.0")]
+                    unsafe extern "C" {
+                        #[link_name = "remove-bytes-at"]
+                        fn wit_import2(_: *mut u8, _: usize, _: *mut u8);
+                    }
+                    #[cfg(not(target_arch = "wasm32"))]
+                    unsafe extern "C" fn wit_import2(_: *mut u8, _: usize, _: *mut u8) {
+                        unreachable!()
+                    }
+                    unsafe { wit_import2(ptr0.cast_mut(), len0, ptr1) };
+                    let l3 = i32::from(*ptr1.add(0).cast::<u8>());
+                    let result10 = match l3 {
+                        0 => {
+                            let e = ();
+                            Ok(e)
+                        }
+                        1 => {
+                            let e = {
+                                let l4 = *ptr1
+                                    .add(::core::mem::size_of::<*const u8>())
+                                    .cast::<*mut u8>();
+                                let l5 = *ptr1
+                                    .add(2 * ::core::mem::size_of::<*const u8>())
+                                    .cast::<usize>();
+                                let len6 = l5;
+                                let bytes6 = _rt::Vec::from_raw_parts(
+                                    l4.cast(),
+                                    len6,
+                                    len6,
+                                );
+                                let l7 = *ptr1
+                                    .add(3 * ::core::mem::size_of::<*const u8>())
+                                    .cast::<*mut u8>();
+                                let l8 = *ptr1
+                                    .add(4 * ::core::mem::size_of::<*const u8>())
+                                    .cast::<usize>();
+                                let len9 = l8;
+                                let bytes9 = _rt::Vec::from_raw_parts(
+                                    l7.cast(),
+                                    len9,
+                                    len9,
+                                );
+                                super::super::super::rest_act::plugin::types::InvocationError {
+                                    code: _rt::string_lift(bytes6),
+                                    message: _rt::string_lift(bytes9),
+                                }
+                            };
+                            Err(e)
+                        }
+                        _ => _rt::invalid_enum_discriminant(),
+                    };
+                    result10
                 }
             }
             #[allow(unused_unsafe, clippy::all)]
@@ -3647,6 +4221,13 @@ mod _rt {
             unsafe { core::hint::unreachable_unchecked() }
         }
     }
+    pub unsafe fn cabi_dealloc(ptr: *mut u8, size: usize, align: usize) {
+        if size == 0 {
+            return;
+        }
+        let layout = alloc::Layout::from_size_align_unchecked(size, align);
+        alloc::dealloc(ptr, layout);
+    }
     pub fn as_i32<T: AsI32>(t: T) -> i32 {
         t.as_i32()
     }
@@ -3706,13 +4287,6 @@ mod _rt {
             self as i32
         }
     }
-    pub unsafe fn cabi_dealloc(ptr: *mut u8, size: usize, align: usize) {
-        if size == 0 {
-            return;
-        }
-        let layout = alloc::Layout::from_size_align_unchecked(size, align);
-        alloc::dealloc(ptr, layout);
-    }
     pub unsafe fn bool_lift(val: u8) -> bool {
         if cfg!(debug_assertions) {
             match val {
@@ -3767,55 +4341,59 @@ pub(crate) use __export_plugin_object_compose_event_http_handler_impl as export;
 )]
 #[doc(hidden)]
 #[allow(clippy::octal_escapes)]
-pub static __WIT_BINDGEN_COMPONENT_TYPE: [u8; 2107] = *b"\
-\0asm\x0d\0\x01\0\0\x19\x16wit-component-encoding\x04\0\x07\x9c\x0f\x01A\x02\x01\
+pub static __WIT_BINDGEN_COMPONENT_TYPE: [u8; 2242] = *b"\
+\0asm\x0d\0\x01\0\0\x19\x16wit-component-encoding\x04\0\x07\xa3\x10\x01A\x02\x01\
 A\x18\x01B\x06\x01m\x05\x05trace\x05debug\x04info\x04warn\x05error\x04\0\x09log-\
 level\x03\0\0\x01r\x02\x04codes\x07messages\x04\0\x10invocation-error\x03\0\x02\x01\
 p}\x04\0\x07payload\x03\0\x04\x03\0\x1brest-act:plugin/types@0.1.0\x05\0\x02\x03\
-\0\0\x10invocation-error\x01B\x08\x02\x03\x02\x01\x01\x04\0\x10invocation-error\x03\
+\0\0\x10invocation-error\x01B\x0e\x02\x03\x02\x01\x01\x04\0\x10invocation-error\x03\
 \0\0\x01@\0\0s\x04\0\x06method\x01\x02\x01ks\x01j\x01\x03\x01\x01\x01@\x01\x04na\
-mes\0\x04\x04\0\x06header\x01\x05\x03\0\x1drest-act:plugin/request@0.1.0\x05\x02\
-\x01B\x09\x02\x03\x02\x01\x01\x04\0\x10invocation-error\x03\0\0\x01j\0\x01\x01\x01\
-@\x01\x06status{\0\x02\x04\0\x0aset-status\x01\x03\x01@\x02\x04names\x05values\0\
-\x02\x04\0\x0aset-header\x01\x04\x01@\x01\x05values\0\x02\x04\0\x10set-content-t\
-ype\x01\x05\x03\0\x1erest-act:plugin/response@0.1.0\x05\x03\x01B\x05\x02\x03\x02\
-\x01\x01\x04\0\x10invocation-error\x03\0\0\x01j\0\x01\x01\x01@\x03\x05topics\x04\
-names\x04datas\0\x02\x04\0\x07publish\x01\x03\x03\0\x1brest-act:plugin/event@0.1\
-.0\x05\x04\x01B9\x02\x03\x02\x01\x01\x04\0\x10invocation-error\x03\0\0\x01q\x02\x04\
-text\x01s\0\x04json\x01s\0\x04\0\x0eproperty-value\x03\0\x02\x01ps\x01r\x03\x0ap\
-roperties\x04\x08children\x04\x05verbs\x04\x04\0\x0cobject-shape\x03\0\x05\x01r\x02\
-\x0border-values\x04paths\x04\0\x0cquery-cursor\x03\0\x07\x01o\x02s\x03\x01p\x09\
-\x01r\x03\x04paths\x0aproperties\x0a\x0border-value\x03\x04\0\x0cquery-object\x03\
-\0\x0b\x01p\x0c\x01k\x08\x01r\x02\x07objects\x0d\x06cursor\x0e\x04\0\x0aquery-pa\
-ge\x03\0\x0f\x01ks\x01@\0\0\x11\x04\0\x04path\x01\x12\x01k\x03\x01@\x01\x04names\
-\0\x13\x04\0\x03get\x01\x14\x01j\0\x01\x01\x01@\x02\x04names\x05value\x03\0\x15\x04\
-\0\x03set\x01\x16\x01@\x02\x04paths\x04names\0\x13\x04\0\x06get-at\x01\x17\x01@\x03\
-\x04paths\x04names\x05value\x03\0\x15\x04\0\x06set-at\x01\x18\x01@\x04\x04paths\x04\
-names\x05value\x03\x08expected\x13\0\x15\x04\0\x09set-at-if\x01\x19\x01@\x01\x04\
-names\0\x15\x04\0\x06remove\x01\x1a\x01@\x02\x04paths\x04names\0\x15\x04\0\x09re\
-move-at\x01\x1b\x04\0\x0bset-subject\x01\x1a\x04\0\x0eset-subject-at\x01\x1b\x01\
-@\0\0\x06\x04\0\x05shape\x01\x1c\x01@\x01\x04paths\0\x06\x04\0\x08shape-at\x01\x1d\
-\x01p}\x01o\x02s\x1e\x01k\x1f\x01@\0\0\x20\x04\0\x09get-bytes\x01!\x01@\x01\x04p\
-aths\0\x20\x04\0\x0cget-bytes-at\x01\"\x01@\x02\x0ccontent-types\x04data\x1e\0\x15\
-\x04\0\x09set-bytes\x01#\x01@\x03\x04paths\x0ccontent-types\x04data\x1e\0\x15\x04\
-\0\x0cset-bytes-at\x01$\x01o\x02ss\x01k%\x01@\x06\x06prefixs\x08order-by\x11\x0a\
-descending\x7f\x09predicate&\x05limity\x06cursor\x0e\0\x10\x04\0\x05query\x01'\x03\
-\0\x1crest-act:plugin/object@0.1.0\x05\x05\x01B\x12\x01m\x02\x04real\x08pairwise\
-\x04\0\x0csubject-form\x03\0\0\x01ks\x01@\0\0\x02\x04\0\x07subject\x01\x03\x01@\0\
-\0\x7f\x04\0\x0cis-anonymous\x01\x04\x01ps\x01@\0\0\x05\x04\0\x05roles\x01\x06\x04\
-\0\x06scopes\x01\x06\x04\0\x06groups\x01\x06\x01@\x01\x04names\0\x02\x04\0\x05cl\
-aim\x01\x07\x04\0\x07invoker\x01\x03\x04\0\x05actor\x01\x03\x01@\0\0\x01\x04\0\x0c\
-subject-kind\x01\x08\x03\0\x1erest-act:plugin/identity@0.1.0\x05\x06\x02\x03\0\0\
-\x07payload\x01B\x07\x02\x03\x02\x01\x07\x04\0\x07payload\x03\0\0\x02\x03\x02\x01\
-\x01\x04\0\x10invocation-error\x03\0\x02\x01j\x01\x01\x01\x03\x01@\x02\x04verbs\x05\
-input\x01\0\x04\x04\0\x06invoke\x01\x05\x03\0\x1drest-act:plugin/compose@0.1.0\x05\
-\x08\x03\0\x07payload\x03\0\x07\x03\0\x10invocation-error\x03\0\x01\x02\x03\0\0\x09\
-log-level\x01B\x04\x02\x03\x02\x01\x0b\x04\0\x09log-level\x03\0\0\x01@\x02\x05le\
-vel\x01\x07messages\x01\0\x04\0\x03log\x01\x02\x03\0\x1arest-act:plugin/host@0.1\
-.0\x05\x0c\x01j\x01\x09\x01\x0a\x01@\x01\x05input\x09\0\x0d\x04\0\x06invoke\x01\x0e\
-\x04\0>rest-act:plugin/plugin-object-compose-event-http-handler@0.1.0\x04\0\x0b.\
-\x01\0(plugin-object-compose-event-http-handler\x03\0\0\0G\x09producers\x01\x0cp\
-rocessed-by\x02\x0dwit-component\x070.227.1\x10wit-bindgen-rust\x060.41.0";
+mes\0\x04\x04\0\x06header\x01\x05\x04\0\x08api-root\x01\x02\x04\0\x05query\x01\x05\
+\x01ps\x01j\x01\x06\x01\x01\x01@\x01\x04names\0\x07\x04\0\x09query-all\x01\x08\x03\
+\0\x1drest-act:plugin/request@0.1.0\x05\x02\x01B\x09\x02\x03\x02\x01\x01\x04\0\x10\
+invocation-error\x03\0\0\x01j\0\x01\x01\x01@\x01\x06status{\0\x02\x04\0\x0aset-s\
+tatus\x01\x03\x01@\x02\x04names\x05values\0\x02\x04\0\x0aset-header\x01\x04\x01@\
+\x01\x05values\0\x02\x04\0\x10set-content-type\x01\x05\x03\0\x1erest-act:plugin/\
+response@0.1.0\x05\x03\x01B\x05\x02\x03\x02\x01\x01\x04\0\x10invocation-error\x03\
+\0\0\x01j\0\x01\x01\x01@\x03\x05topics\x04names\x04datas\0\x02\x04\0\x07publish\x01\
+\x03\x03\0\x1brest-act:plugin/event@0.1.0\x05\x04\x01B?\x02\x03\x02\x01\x01\x04\0\
+\x10invocation-error\x03\0\0\x01q\x02\x04text\x01s\0\x04json\x01s\0\x04\0\x0epro\
+perty-value\x03\0\x02\x01ps\x01r\x03\x0aproperties\x04\x08children\x04\x05verbs\x04\
+\x04\0\x0cobject-shape\x03\0\x05\x01r\x02\x0border-values\x04paths\x04\0\x0cquer\
+y-cursor\x03\0\x07\x01o\x02s\x03\x01p\x09\x01r\x03\x04paths\x0aproperties\x0a\x0b\
+order-value\x03\x04\0\x0cquery-object\x03\0\x0b\x01p\x0c\x01k\x08\x01r\x02\x07ob\
+jects\x0d\x06cursor\x0e\x04\0\x0aquery-page\x03\0\x0f\x01ks\x01@\0\0\x11\x04\0\x04\
+path\x01\x12\x01k\x03\x01@\x01\x04names\0\x13\x04\0\x03get\x01\x14\x01j\0\x01\x01\
+\x01@\x02\x04names\x05value\x03\0\x15\x04\0\x03set\x01\x16\x01@\x02\x04paths\x04\
+names\0\x13\x04\0\x06get-at\x01\x17\x01@\x03\x04paths\x04names\x05value\x03\0\x15\
+\x04\0\x06set-at\x01\x18\x01@\x04\x04paths\x04names\x05value\x03\x08expected\x13\
+\0\x15\x04\0\x09set-at-if\x01\x19\x01@\x01\x04names\0\x15\x04\0\x06remove\x01\x1a\
+\x01@\x02\x04paths\x04names\0\x15\x04\0\x09remove-at\x01\x1b\x01@\0\0\x15\x04\0\x06\
+delete\x01\x1c\x01@\x01\x04paths\0\x15\x04\0\x09delete-at\x01\x1d\x04\0\x0bset-s\
+ubject\x01\x1a\x04\0\x0eset-subject-at\x01\x1b\x01@\0\0\x06\x04\0\x05shape\x01\x1e\
+\x01@\x01\x04paths\0\x06\x04\0\x08shape-at\x01\x1f\x01p}\x01o\x02s\x20\x01k!\x01\
+@\0\0\"\x04\0\x09get-bytes\x01#\x01@\x01\x04paths\0\"\x04\0\x0cget-bytes-at\x01$\
+\x01@\x02\x0ccontent-types\x04data\x20\0\x15\x04\0\x09set-bytes\x01%\x01@\x03\x04\
+paths\x0ccontent-types\x04data\x20\0\x15\x04\0\x0cset-bytes-at\x01&\x04\0\x0crem\
+ove-bytes\x01\x1c\x04\0\x0fremove-bytes-at\x01\x1d\x01o\x02ss\x01k'\x01@\x06\x06\
+prefixs\x08order-by\x11\x0adescending\x7f\x09predicate(\x05limity\x06cursor\x0e\0\
+\x10\x04\0\x05query\x01)\x03\0\x1crest-act:plugin/object@0.1.0\x05\x05\x01B\x12\x01\
+m\x02\x04real\x08pairwise\x04\0\x0csubject-form\x03\0\0\x01ks\x01@\0\0\x02\x04\0\
+\x07subject\x01\x03\x01@\0\0\x7f\x04\0\x0cis-anonymous\x01\x04\x01ps\x01@\0\0\x05\
+\x04\0\x05roles\x01\x06\x04\0\x06scopes\x01\x06\x04\0\x06groups\x01\x06\x01@\x01\
+\x04names\0\x02\x04\0\x05claim\x01\x07\x04\0\x07invoker\x01\x03\x04\0\x05actor\x01\
+\x03\x01@\0\0\x01\x04\0\x0csubject-kind\x01\x08\x03\0\x1erest-act:plugin/identit\
+y@0.1.0\x05\x06\x02\x03\0\0\x07payload\x01B\x07\x02\x03\x02\x01\x07\x04\0\x07pay\
+load\x03\0\0\x02\x03\x02\x01\x01\x04\0\x10invocation-error\x03\0\x02\x01j\x01\x01\
+\x01\x03\x01@\x02\x04verbs\x05input\x01\0\x04\x04\0\x06invoke\x01\x05\x03\0\x1dr\
+est-act:plugin/compose@0.1.0\x05\x08\x03\0\x07payload\x03\0\x07\x03\0\x10invocat\
+ion-error\x03\0\x01\x02\x03\0\0\x09log-level\x01B\x04\x02\x03\x02\x01\x0b\x04\0\x09\
+log-level\x03\0\0\x01@\x02\x05level\x01\x07messages\x01\0\x04\0\x03log\x01\x02\x03\
+\0\x1arest-act:plugin/host@0.1.0\x05\x0c\x01j\x01\x09\x01\x0a\x01@\x01\x05input\x09\
+\0\x0d\x04\0\x06invoke\x01\x0e\x04\0>rest-act:plugin/plugin-object-compose-event\
+-http-handler@0.1.0\x04\0\x0b.\x01\0(plugin-object-compose-event-http-handler\x03\
+\0\0\0G\x09producers\x01\x0cprocessed-by\x02\x0dwit-component\x070.227.1\x10wit-\
+bindgen-rust\x060.41.0";
 #[inline(never)]
 #[doc(hidden)]
 pub fn __link_custom_section_describing_imports() {

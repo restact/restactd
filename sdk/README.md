@@ -96,7 +96,7 @@ cargo build --release --target wasm32-wasip2
 | `compose,event` | `plugin-object-compose-event` | everything |
 
 With the `object` feature, `restact_sdk::object` wraps the `object` capability: `path`, `get`, `set`,
-`get_at`, `set_at`, `set_at_if` (compare-and-swap), `remove`, `remove_at`, `shape`, `shape_at`, `get_bytes`, `get_bytes_at`, `set_bytes`, `set_bytes_at`, `set_subject`, `set_subject_at` and
+`get_at`, `set_at`, `set_at_if` (compare-and-swap), `remove`, `remove_at`, `delete`, `delete_at`, `shape`, `shape_at`, `get_bytes`, `get_bytes_at`, `set_bytes`, `set_bytes_at`, `remove_bytes`, `remove_bytes_at`, `set_subject`, `set_subject_at` and
 the paginated `query`. `restact_sdk::caller` reads the runs-as-caller identity: `subject`,
 `is_anonymous`, `roles`, `scopes`, `groups`, `claim` and `subject_kind`. `subject` is an opaque pairwise identifier by default; `object::set_subject` stores the real one, and on a pairwise host it is refused `403` unless the caller's own token carries `identity:disclose` or the verb's owner started the work. `invoker` and `actor` are reachable raw under
 `restact_sdk::bindings::rest_act::plugin::identity`, as is anything else the wrappers don't cover.
@@ -154,12 +154,13 @@ For Pyright and Pylance, put both files in a stub directory and name it in `pyri
 
 with the files at `typings/restact.pyi` and `typings/__builtins__.pyi`. mypy has no builtins hook, so a verb file that uses the names bare is reported as undefined. Put
 the stub where mypy can find it (`mypy_path = typings` in `mypy.ini`, or `MYPYPATH=typings`) and
-import the names under a guard, because the runner has no module called `restact`:
+import the names under a guard, because the runner has no module called `restact`. The comment silences
+Pyright, which otherwise warns that the stub has no source module:
 
 ```python
 from typing import TYPE_CHECKING
 if TYPE_CHECKING:
-    from restact import obj, caller, log, compose, publish, llm
+    from restact import obj, caller, log, compose, publish, llm  # pyright: ignore[reportMissingModuleSource]
 ```
 
 The Python runner provides `obj.path()`, `obj.set_at_if(path, name, value, expected=None)`,

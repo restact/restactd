@@ -404,7 +404,7 @@ async fn pg_r6_an_expired_pin_lets_the_blob_go_and_the_late_commit_is_refused() 
         .expect("blob_pins exists");
     assert_eq!(aged.rows_affected(), 1, "the pin row is there to age");
     let cutoff = crate::store::now_unix() as i64 - 3600;
-    crate::pg::prune_tick(&mut conn, cutoff).await;
+    crate::pg::prune_tick(&mut conn, cutoff, 0).await;
     assert!(!stored(&mut conn, &h.sha).await, "the prune tick expired the pin and reclaimed the blob");
 
     let e = s.put_attrs(&path, &sc::row(&h)).expect_err("the late commit must be refused");
@@ -534,7 +534,7 @@ async fn pg_a_prune_killed_after_deleting_expired_pins_leaves_no_blob() {
     let killed = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let (rt, flag) = (tokio::runtime::Handle::current(), killed.clone());
     *super::PRUNE_KILL.lock().unwrap() = Some((pid, Box::new(move || terminate(rt, killer, pid, flag))));
-    super::prune_tick(&mut pruner, cutoff).await;
+    super::prune_tick(&mut pruner, cutoff, 0).await;
     assert!(killed.load(std::sync::atomic::Ordering::SeqCst), "the prune's connection was not terminated");
 
     assert_eq!(
@@ -543,7 +543,7 @@ async fn pg_a_prune_killed_after_deleting_expired_pins_leaves_no_blob() {
         "the killed tick committed neither the pin delete nor the reclaim: (blobs, blob_refs, blob_pins)"
     );
 
-    super::prune_tick(&mut next, cutoff).await;
+    super::prune_tick(&mut next, cutoff, 0).await;
     assert_eq!(
         rows_for(&mut check, &b.sha).await,
         (0, 0, 0),

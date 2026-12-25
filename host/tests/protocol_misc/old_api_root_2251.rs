@@ -5,10 +5,11 @@
 //! Run with `cargo test -p restactd --test protocol_misc -- old_api_root_2251::`.
 
 use crate::bound_port;
+use crate::kill_on_drop::{KillOnDrop, SpawnOwned};
 use crate::private_tempdir;
 
 use std::io::Read;
-use std::process::{Child, Command, Stdio};
+use std::process::{Command, Stdio};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -34,7 +35,7 @@ fn drain(mut stream: impl Read + Send + 'static) -> Arc<Mutex<Vec<u8>>> {
 }
 
 struct HostProc {
-    child: Child,
+    child: KillOnDrop,
     base: String,
     _data: tempfile::TempDir,
 }
@@ -51,7 +52,7 @@ impl HostProc {
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
-        let mut child = cmd.spawn().expect("spawn restactd");
+        let mut child = cmd.spawn_owned().expect("spawn restactd");
         let out = drain(child.stdout.take().expect("piped stdout"));
         let log = drain(child.stderr.take().expect("piped stderr"));
         let port = wait_for_bound_port(&mut child, &out, &log, Duration::from_secs(45));

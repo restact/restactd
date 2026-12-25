@@ -9,20 +9,7 @@ summary: >-
 ---
 # ADR-0161 — HTTP-shaped verbs and webhook verification in the reference host (restactd#975)
 
-**Status.** Accepted 2026-11-10 by Chris Byrd; the board's open questions are decided as
-D17, D20, D21, D24 and Channel reach state them. D10 was amended on 2026-11-11 by
-Chris Byrd: the frame reserves `S0` rather than capturing it. ADR-0165 amended D17's body-cap note and
-"The cost of a check" on 2026-11-11 (a per-node byte budget). ADR-0170 amended the same D17 note on
-2026-11-12: an unverified delivery holds the anonymous shares of the budget and the request slots
-until its response head, so a full share answers it `429`. D20 was amended on 2026-11-12 to match
-ADR-0152: a delivery's blob bytes are held against the object's `$owner`, so the webhook account
-pays no storage. D8, D12, D15 and D24 were amended on 2026-11-12 to state what the code does (the entry
-kinds, the order of extraction, the facet's result, the OpenAPI operation); no behaviour changed. D2 was amended on 2026-11-13: both switches default on, and the readiness constants and their release checks are removed, as D2 planned. D1 was amended on 2026-11-13 by Chris Byrd: only an explicit `RESTACT_WEBHOOK_VERIFICATION=on` refuses a host with no durable store. D21 was amended the same day by Chris Byrd: no metric reports an owner's fill. D6 was amended on 2026-11-17 by Nathan Byrd's ruling and the merged draft (restact#145): a script verb deployed without `http=true` traps on any `request` or `response` call. D6 was amended again on 2026-11-17 to state the reach of that trap and the refusal on code replacement and rollback (restact/restact#147); no behaviour changed. D11 was amended on 2026-11-17 to state what the code does with an empty file name (restact/restact#149); no behaviour changed. **Feature tokens:** `verb-http-handler`, `webhook-verification`. **Driven by:** the
-HTTP Verbs draft, `draft-byrd-restact-http-verbs-00`;
-the maintainers' decisions of 2026-11-05 on its security review; Nathan Byrd's ruling of 2026-11-10
-that the feature ships before the public release; Chris Byrd's rulings of 2026-11-10 on clearing
-`verify` from a verb that runs as its owner (D22), on the staged release of the switches (D2) and on the board's open
-questions; the expert board's review of 2026-11-10.
+**Status.** Accepted 2026-11-10 by Chris Byrd; the board's open questions are decided as D17, D20, D21, D24 and Channel reach state them. D10 was amended on 2026-11-11 by Chris Byrd: the frame reserves `S0` rather than capturing it. ADR-0165 amended D17's body-cap note and "The cost of a check" on 2026-11-11 (a per-node byte budget). ADR-0170 amended the same D17 note on 2026-11-12: an unverified delivery holds the anonymous shares of the budget and the request slots until its response head, so a full share answers it `429`. D20 was amended on 2026-11-12 to match ADR-0152: a delivery's blob bytes are held against the object's `$owner`, so the webhook account pays no storage. D8, D12, D15 and D24 were amended on 2026-11-12 to state what the code does (the entry kinds, the order of extraction, the facet's result, the OpenAPI operation); no behaviour changed. D2 was amended on 2026-11-13: both switches default on, and the readiness constants and their release checks are removed, as D2 planned. D1 was amended on 2026-11-13 by Chris Byrd: only an explicit `RESTACT_WEBHOOK_VERIFICATION=on` refuses a host with no durable store. D21 was amended the same day by Chris Byrd: no metric reports an owner's fill. D6 was amended on 2026-11-17 by Nathan Byrd's ruling and the merged draft (restact#145): a script verb deployed without `http=true` traps on any `request` or `response` call. D6 was amended again on 2026-11-17 to state the reach of that trap and the refusal on code replacement and rollback (restact/restact#147); no behaviour changed. D11 was amended on 2026-11-17 to state what the code does with an empty file name (restact/restact#149); no behaviour changed. D9 was amended on 2026-12-22 by Chris Byrd: a script frame's `cpu-budget` or `memory-limit` is a limit. D6 was amended on 2026-12-22 by ADR-0214: a trap's `detail` is a fixed sentence, and the message that names the call and the declaration is in `restact_failure.message`, sent only to a caller who may replace the verb's code. D11 and the request interface were amended on 2026-12-20 for a relative `Location` and `request.api-root` (restactd#2237; see the amendment before References). **Feature tokens:** `verb-http-handler`, `webhook-verification`; since the 2026-12-20 amendment also `verb-relative-location` and `request-api-root`. **Driven by:** the HTTP Verbs draft, `draft-byrd-restact-http-verbs-00`; the maintainers' decisions of 2026-11-05 on its security review; Nathan Byrd's ruling of 2026-11-10 that the feature ships before the public release; Chris Byrd's rulings of 2026-11-10 on clearing `verify` from a verb that runs as its owner (D22), on the staged release of the switches (D2) and on the board's open questions; the expert board's review of 2026-11-10.
 
 **Amends:** ADR-0024 and ADR-0025 (the runner frame gains a mode), ADR-0036 (an SDK `http`
 feature), ADR-0044 (billing of a verified delivery, and the `runs_as` rule when `verify` is
@@ -240,6 +227,14 @@ Several of the draft's rules meet the engine as it stands:
     frame traps or exceeds a limit, whose outcome then wins. The detail names the first refused call
     and its rule, for example "response.setHeader('x-foo'): a verb may set only content-disposition,
     cache-control, content-language and location".
+  - *(Amended 2026-12-22. Accepted by Christopher Byrd, 2026-12-22.)* A `cpu-budget` or `memory-limit` that a script verb's frame ends with is a limit:
+    it wins over a refused setter and is counted as `fuel-exhausted` or `memory` (ADR-0100), with the status,
+    code and detail it had. That covers the runner's own limit and one the script passed on, a child's or the
+    host's own refusal (an oversized `get-bytes`): the host cannot tell them apart without a runner change,
+    the call tree did hit a limit, and the label grants and discloses nothing. The runners refuse a script's
+    hand-built tag for either code. The same codes from a compiled or native frame are the verb's own error.
+    No other passed-on error wins: a child's `trap` is a returned error to the parent, and still loses to a
+    refused setter.
   - *(Amended 2026-11-24, [ADR-0184](0184-filesystem-batch-rolls-back-on-error.md).)* The frame's write set
     lands whole on every store: the filesystem store rolls a batch back on any error it returns, so only a
     crash mid-commit, or a rollback that itself fails, can leave part of it.
@@ -614,6 +609,8 @@ Several of the draft's rules meet the engine as it stands:
       - If that updates no row, the claim was lost to a lapse: the verb does not run, and the
         delivery answers as `webhook_claim` would now answer for that identity (`InFlight` → `409`;
         `Accepted` → the `200` replay).
+        *(Amended 2026-12-21, [ADR-0050](0050-postgres-active-active-backend.md): a row that is gone, or a
+        database that does not answer, is instead `503` `unavailable`, and the claim is released.)*
       - An accept or release that updates no row writes a `claim-lost` audit line.
       - **The lease** is E + 30 seconds, where E = max(`RESTACT_MAX_VERB_WALL_MS` +
         `RESTACT_PG_OP_TIMEOUT_MS`, `RESTACT_WORKER_TIMEOUT_MS`). E bounds the time from execution
@@ -649,7 +646,10 @@ Several of the draft's rules meet the engine as it stands:
       count exactly.
 - **D22 — Deploying `verify`.**
   - **When the invariants are checked.** On every write of the record, `PUT …:verb/policy` included.
-  - **The `verifiers` member.** It is parsed as `connectors` is. A malformed member lists nothing.
+  - **The `verifiers` member.** It is parsed as `connectors` is and, like it, taken only from the
+    value the reference itself stores, never from an inherited value or a declared default
+    (ADR-0094 D4.1). A malformed member lists nothing, and so does one the reference does not store.
+    *(Amended 2026-12-24, accepted by Christopher Byrd.)*
   - **The secret checks.** They run in the draft's order: `secret-not-mount`, `secret-denied`,
     `secret-not-bound`, `secret-too-short`. Because `read` comes before the binding, a deployer who
     may not read a reference learns nothing about its `verifiers` member or whether it exists.
@@ -969,6 +969,21 @@ Several of the draft's rules meet the engine as it stands:
   explicit `runs_as` (D22), and keeping the owner's authority draws a warning. The direction after
   the release is a dedicated webhook principal that ACLs can name, so an owner never has to grant
   `anonymous` what a receiver writes.
+
+## Amendment 2026-12-20 — relative `Location` and the API root (restactd#2237)
+
+The HTTP Verbs draft (restact/restact PR 343) adds a relative `Location` and `request.api-root` (a maintainer approved the `wit/` addition for
+this issue only); they refine D11 and D13 and ride on `verb-http-handler`'s switch as tokens `verb-relative-location` and `request-api-root`.
+
+- **The host sends the resolved value.** A reference (non-empty, no leading `/`, backslash, space, control character or `%2F`/`%5C`) is resolved
+  with the `url` crate against the placeholder origin plus the request's path and query, accepted only on that origin with a path not beginning
+  `//`, and sent as the resolved path, query and fragment, as form 1 is. A first segment holding `:` is refused (begin it with `./`). The
+  2048-byte bound is on the verb's value, not its resolution.
+- **The isolation parent re-runs the check (D13):** the worker reports the verb's text (`WireHttp.location`)
+  and the entry carries the target (`WireHttpEntry.target`) with its query masked (ADR-0207); the parent resolves it and serves its own result.
+- **Synthetic frames resolve against their route.** A route entry's root uses the request target; a composed
+  call, hook, accessor root or facet call uses `/act/` plus the percent-encoded route, with no query.
+- **`api-root` is the server's value in every frame** (`/act` here, ADR-0163); a script verb without `http=true` traps on it (D6).
 
 ## References
 

@@ -5,6 +5,7 @@
 //! Same re-exec pattern as `custom_route_embedding.rs`: the child runs `restactd::run` with a
 //! route whose handler calls the `RouteExecutor`, and the parent reads the outcome off the wire.
 
+use crate::kill_on_drop::SpawnOwned;
 use std::io::{Read, Write};
 use std::process::{Command, Stdio};
 use std::sync::{Arc, Mutex};
@@ -19,6 +20,7 @@ use bound_port::wait_for_bound_port;
 /// Compile-time pin: each fallible method's error type is exactly `InvocationError`.
 #[allow(dead_code)]
 fn signatures(e: &RouteExecutor, p: &Principal) {
+    let _: Result<Option<_>, InvocationError> = e.object_get("/a", p);
     let _: Result<bool, InvocationError> = e.object_put("/a", p, Default::default());
     let _: Result<bool, InvocationError> = e.object_put_blob("/a", p, "text/plain", Vec::new());
     let _: Result<Vec<u8>, InvocationError> = e.invoke("/a:f", None, p, Vec::new());
@@ -101,7 +103,7 @@ fn route_executor_errors_are_matchable_invocation_errors() {
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
     let warm = shared_compile_cache::first_compile_lock(&cmd, &shared_compile_cache::env_runners(&cmd));
-    let mut child = cmd.spawn().expect("spawn child host");
+    let mut child = cmd.spawn_owned().expect("spawn child host");
     let (out, t1) = drain(child.stdout.take().unwrap());
     let (err, t2) = drain(child.stderr.take().unwrap());
     let port = wait_for_bound_port(&mut child, &out, &err, Duration::from_secs(90));

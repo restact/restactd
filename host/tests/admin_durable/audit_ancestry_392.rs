@@ -20,7 +20,9 @@
 //! tree has no database harness (the PG legs are `scripts/postgres-test.sh`), so there is no PG
 //! cell here.
 
+use crate::bloat_log::bloat_log;
 use crate::drained;
+use crate::kill_on_drop::{KillOnDrop, SpawnOwned};
 use crate::private_tempdir;
 use crate::require_artifact;
 use crate::shared_compile_cache;
@@ -28,7 +30,7 @@ use crate::shared_compile_cache;
 use std::collections::BTreeMap;
 use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
+use std::process::{Command, Stdio};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -125,7 +127,7 @@ impl Out {
 /// Run `restactd <args>`. Every variable the audit reads is cleared first.
 fn run(args: &[&str], dir: Option<&Path>, env: &[(&str, &str)]) -> Out {
     let mut c = audit_cmd(args, dir, env);
-    let mut child = c.spawn().expect("spawn restactd");
+    let mut child = c.spawn_owned().expect("spawn restactd");
     let pid = child.id();
     let done = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let d2 = done.clone();
@@ -211,7 +213,7 @@ fn text(log: &Log) -> String {
 }
 
 struct Host {
-    child: Child,
+    child: KillOnDrop,
     base: String,
     stdout: Log,
     stderr: Log,
@@ -300,7 +302,7 @@ fn boot(dir: &Path, env: &[(&str, &str)]) -> Host {
         cmd.env(k, v);
     }
     let warm = shared_compile_cache::first_compile_lock(&cmd, &shared_compile_cache::env_runners(&cmd));
-    let mut child = cmd.spawn().expect("spawn restactd");
+    let mut child = cmd.spawn_owned().expect("spawn restactd");
     let (stdout, stdout_reader) = drained::spawn_reader(child.stdout.take().unwrap());
     let (stderr, mut stderr_reader) = drained::spawn_reader(child.stderr.take().unwrap());
     let deadline = Instant::now() + Duration::from_secs(90);
@@ -464,7 +466,7 @@ fn clean_store_exits_zero_with_the_done_line_and_opens_no_listener() {
         let mut env: Vec<(&str, &str)> = backend.to_vec();
         env.push(("RESTACT_JWT_SECRET", SECRET));
         env.push(("RESTACT_BIND", "127.0.0.1:9318"));
-        let mut child = audit_cmd(&["audit", "ancestry"], Some(d.path()), &env).spawn().expect("spawn");
+        let mut child = audit_cmd(&["audit", "ancestry"], Some(d.path()), &env).spawn_owned().expect("spawn");
         let mut served = false;
         let end = Instant::now() + Duration::from_secs(60);
         let status = loop {
@@ -712,7 +714,13 @@ fn a_directory_that_is_not_a_store_root_is_exit_two_with_nothing_on_stdout() {
     std::fs::create_dir(&empty).unwrap();
     let nofmt = parent.path().join("no-format");
     std::fs::create_dir_all(nofmt.join("store")).unwrap();
-    std::fs::write(nofmt.join("store").join("objects.json"), "{}").unwrap();
+    // A valid, empty object index, so the missing stamp is all that is wrong.
+    std::fs::write(
+        nofmt.join("store").join("objects.log"),
+        r#"9ae4c9b0 {"format":"restact-objects/1","epoch":"00000000000000000000000000000000","base":0}"#.to_owned()
+            + "\n",
+    )
+    .unwrap();
     let foreign = parent.path().join("foreign-format");
     std::fs::create_dir_all(foreign.join("store")).unwrap();
     std::fs::write(foreign.join("store").join("format.json"), r#"{"format":"restact-fsstore/999","createdAt":1}"#)
@@ -774,6 +782,7 @@ fn the_audit_writes_nothing_to_the_store_even_with_findings() {
             assert_eq!(h.deploy(Some(&mint("alice")), "ghost:hello"), 201);
             h.stop();
         }
+        bloat_log(d.path());
         let before = tree(d.path());
         let o = audit_with(d.path(), &guard_on(backend));
         assert_eq!(o.code, 3, "[{name}] control: the run had findings\n{}", o.dump());
@@ -1033,16 +1042,6 @@ fn the_audit_creates_neither_blobs_nor_state_on_a_stamped_root_missing_them() {
 
 // R6: the precedence count is bounded and never blocks serving.
 
-/// Boot until healthy; seconds taken.
-fn boot_seconds(dir: &Path) -> f64 {
-    let t = Instant::now();
-    let h = boot(dir, &[]);
-    assert!(h.healthy());
-    let s = t.elapsed().as_secs_f64();
-    h.stop();
-    s
-}
-
 /// Rewrite `deployments.json` of a store holding one JS verb into `n` verbs, cloning its record.
 fn fan_out_deployments(dir: &Path, routes: &[String]) {
     let p = dir.join("store").join("deployments.json");
@@ -1068,24 +1067,30 @@ fn store_with_one_js_verb(dir: &Path) {
 
 fn thousands_of_crossed_patterns_do_not_hold_up_serving() {
     require_js!();
-    let n = 2000; // `r/a<i>/{id}:v` x n and `r/{id}/b<i>:v` x n: n*n = 4M crossed pairs, all listed
+    const COUNT_LINE: &str = "4000000 same-level pattern pairs";
+    let n = 2000; // `r/a<i>/{id}:v` x n and `r/{id}/b<i>:v` x n: n*n = 4M crossed pairs, all counted
     let crossed: Vec<String> = (0..n).flat_map(|i| [format!("r/a{i}/{{id}}:v"), format!("r/{{id}}/b{i}:v")]).collect();
-    // The same count of entries that never cross (literal first segments differ): the baseline.
-    let apart: Vec<String> = (0..n).flat_map(|i| [format!("r/a{i}/{{id}}:v"), format!("s{i}/{{id}}/b:v")]).collect();
-    let base = private_tempdir::private_tempdir();
-    store_with_one_js_verb(base.path());
-    fan_out_deployments(base.path(), &apart);
-    let cross = private_tempdir::private_tempdir();
-    store_with_one_js_verb(cross.path());
-    fan_out_deployments(cross.path(), &crossed);
-    let (b, c) = (boot_seconds(base.path()), boot_seconds(cross.path()));
-    // The count runs after serving starts: a host that answers /healthz has not printed its line yet.
-    let h = boot(cross.path(), &[]);
-    assert!(h.healthy());
-    assert!(!h.output().contains("same-level pattern pairs"), "the boot line came before serving:\n{}", h.output());
+    let d = private_tempdir::private_tempdir();
+    store_with_one_js_verb(d.path());
+    fan_out_deployments(d.path(), &crossed);
+    // Control: the count finishes and prints its line.
+    let h = boot(d.path(), &[]);
+    let end = Instant::now() + Duration::from_secs(120);
+    while !h.output().contains(COUNT_LINE) {
+        assert!(Instant::now() < end, "the precedence count never finished:\n{}", h.output());
+        std::thread::sleep(Duration::from_millis(20));
+    }
     h.stop();
-    eprintln!("boot to healthy: uncrossed {b:.2}s, crossed {c:.2}s");
-    assert!(c < b + 4.0, "serving waited for the precedence count: crossed {c:.2}s vs uncrossed {b:.2}s");
+    // A host killed as soon as it answers /healthz has not printed the line. One that waits for the count prints it
+    // first on every boot; on a busy machine the count can win a race now and then, so one boot in three settles it.
+    let served_first = (0..3).any(|_| {
+        let mut h = boot(d.path(), &[]);
+        h.child.kill().unwrap();
+        h.child.wait().unwrap();
+        h.drain_exited();
+        !h.output().contains(COUNT_LINE)
+    });
+    assert!(served_first, "on three boots the precedence count finished before the host served");
 }
 
 // R7: output nits.

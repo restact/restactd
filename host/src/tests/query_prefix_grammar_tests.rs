@@ -54,15 +54,21 @@ fn rule_text(prefix: &str) -> &'static str {
     crate::object_list::prefix_refusal(prefix).expect("the listing refuses this prefix")
 }
 
-/// Every prefix the listing refuses.
+/// Prefixes refused everywhere: by the rule itself, and by an entry that drops one leading `/` first.
 fn outside(root: &str) -> Vec<(&'static str, String)> {
     no_slash(root).into_iter().chain(slash_but_unaddressable(root)).collect()
+}
+
+/// [`outside`] and the prefix with one leading `/`: the rule itself refuses that one too, and the listing, an
+/// uploaded verb's `query` and the native entry drop the `/` before they apply the rule.
+fn outside_the_rule(root: &str) -> Vec<(&'static str, String)> {
+    outside(root).into_iter().chain([("leading slash", format!("/{root}/"))]).collect()
 }
 
 /// Prefixes that end in `/` but cannot begin any object path.
 fn slash_but_unaddressable(root: &str) -> Vec<(&'static str, String)> {
     vec![
-        ("leading slash", format!("/{root}/")),
+        ("two leading slashes", format!("//{root}/")),
         ("empty segment", format!("{root}//")),
         ("dot segment", format!("{root}/./")),
         ("dot-dot segment", format!("{root}/../")),
@@ -90,7 +96,7 @@ fn query_prefix_grammar_verb_entry_refuses_every_prefix_the_listing_refuses() {
             exec.ctx().verb_query(&format!("{root}/"), None, false, None, 1, None, &alice(), None).expect("control");
         assert_eq!((rows.len(), cur.is_some()), (1, true), "[{}] control: a one-row page has a cursor", b.name);
 
-        for (what, prefix) in outside(&root) {
+        for (what, prefix) in outside_the_rule(&root) {
             for limit in [0u32, 1, 50] {
                 let err = exec
                     .ctx()
@@ -106,7 +112,7 @@ fn query_prefix_grammar_verb_entry_refuses_every_prefix_the_listing_refuses() {
             }
         }
         // The listing refuses the same set with the same text.
-        for (what, prefix) in outside(&root) {
+        for (what, prefix) in outside_the_rule(&root) {
             assert!(
                 crate::object_list::prefix_refusal(&prefix).is_some(),
                 "[{}] {what}: the listing refuses it too",
@@ -176,7 +182,7 @@ fn query_prefix_grammar_reads_no_store() {
         );
 
         let (q1, g1) = (fault.query_calls(), fault.get_attrs_log().len());
-        for (what, prefix) in outside(&root) {
+        for (what, prefix) in outside_the_rule(&root) {
             let _ = exec.ctx().verb_query(&prefix, None, false, None, 50, None, &alice(), None);
             assert_eq!(
                 fault.query_calls(),
@@ -210,7 +216,7 @@ fn query_handler() -> NativeHandler {
 }
 
 /// The native entry (`NativeCtx::query`) applies the same grammar: `invalid-input` for a prefix without
-/// the trailing `/` or that names no object path, and no read for either.
+/// the trailing `/` or that names no object path, and no read for either. One leading `/` is dropped first.
 #[test]
 fn query_prefix_grammar_native_entry_refuses_every_prefix_the_listing_refuses_and_reads_nothing() {
     for b in backends() {
@@ -241,6 +247,7 @@ fn query_prefix_grammar_native_entry_refuses_every_prefix_the_listing_refuses_an
             b.name
         );
         assert!(fault.query_calls() > q0, "[{}] control: the grammatical prefix queries the store", b.name);
+        assert_eq!(run(&format!("/{root}/")), ctrl, "[{}] native: one leading slash is dropped", b.name);
 
         let (q1, g1) = (fault.query_calls(), fault.get_attrs_log().len());
         for (what, prefix) in outside(&root) {

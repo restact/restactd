@@ -123,7 +123,7 @@ all_hasnt() { case "$ALL" in *"$2"*) bad "$1: output contains '$2'" ;; *) ok "$1
 err_has() { case "$ERR" in *"$2"*) ok "$1" ;; *) bad "$1: stderr lacks '$2'; got: $(printf '%s' "$ERR" | head -c 300)" ;; esac; }
 file_has()   { grep -qF -- "$3" "$2" 2>/dev/null && ok "$1" || bad "$1: $2 lacks '$3'"; }
 file_hasnt() { if grep -qF -- "$3" "$2" 2>/dev/null; then bad "$1: $2 contains '$3'"; else ok "$1"; fi; }
-mode_is() { local m; m="$(stat -c %a "$2" 2>/dev/null)"; [ "$m" = "$3" ] && ok "$1 (mode $m)" || bad "$1: $2 is mode '$m', wanted $3"; }
+mode_is() { local m; m="$(file_mode "$2" 2>/dev/null)"; [ "$m" = "$3" ] && ok "$1 (mode $m)" || bad "$1: $2 is mode '$m', wanted $3"; }
 eq() { [ "$2" = "$3" ] && ok "$1" || bad "$1: wanted '$2', got '$3'"; }
 
 [ "${RESTACT_CLI_TEST_ONLY:-}" = build-variants ] && [ -n "${RESTACT_CLI_TEST_NO_BUILD:-}" ] && { echo "cli-test: RESTACT_CLI_TEST_ONLY=build-variants contradicts RESTACT_CLI_TEST_NO_BUILD"; exit 2; }
@@ -309,16 +309,25 @@ def disc_doc():
            "verbs": [fn("docs:summarize", "function", "Summarize a document"), fn("jobs:run", "action"),
                      fn("docs/{id}:read", "function"), fn("docs/{id}:rebuild", "action"),
                      fn("amb/{id}:go", "function"), fn("amb/{a}:go", "action")]}
-    if v == "http":
+    if v in ("http", "httpnoq"):
         # HTTP-shaped verbs on: the token, the host's header ceiling, and one verb of each kind with its httpVerb.
+        # "httpnoq" is a host from before declared query parameters: no verb-http-query token, and no requestQuery.
         feats.append("verb-http-handler")
+        if v == "http":
+            feats.append("verb-http-query")
         doc["service"]["httpVerbs"] = {"requestHeaders": ["x-delivery-id", "x-event-type"]}
         recv, feed = fn("hooks:recv", "action"), fn("hooks:feed", "function")
         recv["verb"]["httpVerb"] = {"requestHeaders": ["x-event-type", "x-delivery-id"], "produces": ["text/plain"], "redirects": "same-origin"}
         feed["verb"]["httpVerb"] = {"requestHeaders": [], "produces": ["application/json"], "redirects": "same-origin"}
+        if v == "http":
+            # recv declares k and a star; feed declares a and c; quiet and form declare none.
+            recv["verb"]["httpVerb"]["requestQuery"] = ["k", "*"]
+            feed["verb"]["httpVerb"]["requestQuery"] = ["a", "c"]
         # quiet admits no redirect; form declares the two fields the CLI also sets itself.
         quiet, form = fn("hooks:quiet", "action"), fn("hooks:form", "action")
         quiet["verb"]["httpVerb"] = {"requestHeaders": [], "produces": ["text/plain"], "redirects": "none"}
+        if v == "http":
+            quiet["verb"]["httpVerb"]["requestQuery"] = []
         form["verb"]["httpVerb"] = {"requestHeaders": ["content-type", "accept", "idempotency-key"], "produces": ["text/plain"], "redirects": "none"}
         doc["verbs"] += [recv, feed, quiet, form]
     return doc
@@ -587,6 +596,8 @@ class H(BaseHTTPRequestHandler):
             if rs and u.path.startswith("/act/") and ":" in u.path and self.command in ("GET", "POST"):
                 st, ct, loc, rb = rs
                 return self.reply(st, rb.encode(), ct, [("Location", loc)] if loc else [])
+            if self.command == "PUT" and u.path.endswith("/code") and os.path.exists(ctrl + ".overinherited"):
+                return self.reply(201, b"", "text/plain")
             if self.command in ("PUT", "DELETE"):
                 return self.reply(204, b"", "text/plain")
             if ":" in u.path.rsplit("/", 1)[-1] or ":" in u.path:
@@ -1275,15 +1286,16 @@ eq "deploy: Content-Type is the language" text/javascript "$(rlast POST /act/mod
 eq "deploy: the body is the file" "$(sha_of "$T7/v.js")" "$(rlast POST /act/modules sha)"
 eq "deploy: the stored token is sent" "Bearer $TOK_FX" "$(rlast POST /act/modules h:authorization)"
 out_has "deploy: the result names the route" docs:rec
+n="$(rcount POST /act/modules)"
 cli deploy "$T7/v.js" --verb docs:def
-k="$(rlast POST /act/modules q:kind)"
-case "$k" in "<none>"|action) ok "deploy: --kind defaults to action, as the server does ($k)" ;; *) bad "deploy default kind was '$k'" ;; esac
-cli deploy "$T7/v.wasm" --verb docs:w
+rc_is "deploy without --kind is a usage error" 2
+eq "deploy without --kind sends nothing" "$n" "$(rcount POST /act/modules)"
+cli deploy "$T7/v.wasm" --verb docs:w --kind action
 rc_is "deploy a .wasm file" 0
 eq "deploy .wasm: no lang parameter (the body is a component)" "<none>" "$(rlast POST /act/modules q:lang)"
 eq "deploy .wasm: Content-Type application/wasm" application/wasm "$(rlast POST /act/modules h:content-type)"
 eq "deploy .wasm: the body is the file" "$(sha_of "$T7/v.wasm")" "$(rlast POST /act/modules sha)"
-cli --json deploy "$T7/v.js" --verb docs:j
+cli --json deploy "$T7/v.js" --verb docs:j --kind action
 rc_is "deploy --json" 0
 if printf '%s' "$OUT" | python3 -I -c 'import sys,json; d=json.loads(sys.stdin.read()); assert isinstance(d, dict)'; then ok "deploy --json: one JSON object on stdout"; else bad "deploy --json: $(printf '%s' "$OUT" | head -c 200)"; fi
 
@@ -1295,42 +1307,42 @@ for kv in verb=docs:opt kind=action calls=docs:wc produces=text/html description
   eq "deploy option ${kv%%=*}" "${kv#*=}" "$(rlast POST /act/modules "q:${kv%%=*}")"
 done
 for cap in compose event; do
-  cli deploy "$T7/v.js" --verb docs:cap --deny $cap
+  cli deploy "$T7/v.js" --verb docs:cap --kind action --deny $cap
   eq "deploy --deny $cap" deny "$(rlast POST /act/modules "q:$cap")"
 done
-cli deploy "$T7/v.js" --verb docs:inj --description 'a&exec=public&verb=evil:x#frag'
+cli deploy "$T7/v.js" --verb docs:inj --kind action --description 'a&exec=public&verb=evil:x#frag'
 rc_is "a description holding query syntax" 0
 eq "the description is one value, percent-encoded" 'a&exec=public&verb=evil:x#frag' "$(rlast POST /act/modules q:description)"
 eq "the description injected no exec parameter" "<none>" "$(rlast POST /act/modules q:exec)"
 eq "the description did not replace the verb" docs:inj "$(rlast POST /act/modules q:verb)"
 n0="$(rcount POST /act/modules)"
-cli deploy "$T7/v.js" --verb docs:x --exec bogus;      own_usage "deploy --exec bogus is refused locally"
-cli deploy "$T7/v.js" --verb docs:x --deny bogus;      own_usage "deploy --deny bogus is refused locally"
+cli deploy "$T7/v.js" --verb docs:x --kind action --exec bogus;      own_usage "deploy --exec bogus is refused locally"
+cli deploy "$T7/v.js" --verb docs:x --kind action --deny bogus;      own_usage "deploy --deny bogus is refused locally"
 cli deploy "$T7/v.js" --verb docs:x --kind both;       own_usage "deploy --kind both is refused locally"
-cli deploy "$T7/v.js" --verb docs:x --fuel many;       own_usage "deploy --fuel many is refused locally"
+cli deploy "$T7/v.js" --verb docs:x --kind action --fuel many;       own_usage "deploy --fuel many is refused locally"
 for r in 'a?b:c' 'a/../b:c' 'a#b:c' 'a%2fb:c' 'a/b:c d'; do
-  cli deploy "$T7/v.js" --verb "$r";                   own_usage "deploy --verb '$r' is refused locally"
+  cli deploy "$T7/v.js" --verb "$r" --kind action;                   own_usage "deploy --verb '$r' is refused locally"
 done
-cli deploy "$T7/nosuch.js" --verb docs:x;              own_usage "deploy of a missing file is refused locally"
+cli deploy "$T7/nosuch.js" --verb docs:x --kind action;              own_usage "deploy of a missing file is refused locally"
 rm -f "$T7/fifo.js"; mkfifo "$T7/fifo.js"
-CLI_TMO=5 cli deploy "$T7/fifo.js" --verb docs:x;      own_usage "deploy of a FIFO is refused at once, not opened"
+CLI_TMO=5 cli deploy "$T7/fifo.js" --verb docs:x --kind action;      own_usage "deploy of a FIFO is refused at once, not opened"
 rm -f "$T7/fifo.js"
 cli deploy "$T7/v.js" --verb docs:x --update --create-only; own_usage "deploy --update with --create-only is refused"
 unsent "deploy: none of the refused runs sent a module" POST /act/modules "$n0"
 
 say "deploy: languages, gates and --update / --create-only"
 n0="$(rcount POST /act/modules)"
-cli deploy "$T7/v.py" --verb docs:py
+cli deploy "$T7/v.py" --verb docs:py --kind action
 rc_is "a .py file the server does not accept is exit 3" 3
 err_has "the refusal names the language" text/x-python
 unsent "an unaccepted language sent nothing" POST /act/modules "$n0"
-cli deploy "$T7/v.rb" --verb docs:rb
+cli deploy "$T7/v.rb" --verb docs:rb --kind action
 own_usage "an unknown extension is a usage error"
 unsent "an unknown extension sent nothing" POST /act/modules "$n0"
-cli --json deploy "$T7/v.py" --verb docs:py
+cli --json deploy "$T7/v.py" --verb docs:py --kind action
 if printf '%s' "$OUT" | python3 -I -c 'import sys,json; d=json.loads(sys.stdin.read()); assert d["error"]["exit"] == 3'; then ok "--json: the unsupported language is an envelope with exit 3"; else bad "--json envelope: $(printf '%s' "$OUT" | head -c 200)"; fi
 fdisc withpy
-cli deploy "$T7/v.py" --verb docs:py
+cli deploy "$T7/v.py" --verb docs:py --kind action
 rc_is "a .py file when the server accepts Python" 0
 eq "deploy .py is lang text/x-python" text/x-python "$(rlast POST /act/modules q:lang)"
 fdisc full
@@ -1341,34 +1353,43 @@ eq "--update is one PUT of the verb's code" 1 "$(rcount PUT /act/docs:rec/code)"
 eq "--update: Content-Type is the language" text/javascript "$(rlast PUT /act/docs:rec/code h:content-type)"
 eq "--update: the body is the file" "$(sha_of "$T7/v.js")" "$(rlast PUT /act/docs:rec/code sha)"
 eq "--update sent no POST" "$(rcount POST /act/modules)" "$n0"
+eq "control: --update on 204 says updated" "updated docs:rec" "$OUT"
+cli --json deploy "$T7/v.js" --verb docs:rec --update
+if printf '%s' "$OUT" | python3 -I -c 'import sys,json; d=json.loads(sys.stdin.read()); assert d["action"] == "updated" and d["status"] == 204'; then ok "control: --json --update on 204 is action updated"; else bad "--json --update 204: $(printf '%s' "$OUT" | head -c 200)"; fi
+touch "$CTRL.overinherited"
+cli deploy "$T7/v.js" --verb docs:rec --update
+eq "--update on 201 says the caller's own definition was created" "created docs:rec (your own definition, over the inherited verb)" "$OUT"
+cli --json deploy "$T7/v.js" --verb docs:rec --update
+if printf '%s' "$OUT" | python3 -I -c 'import sys,json; d=json.loads(sys.stdin.read()); assert d["action"] == "created" and d["status"] == 201'; then ok "--json --update on 201 is action created"; else bad "--json --update 201: $(printf '%s' "$OUT" | head -c 200)"; fi
+rm -f "$CTRL.overinherited"
 cli deploy "$T7/v.wasm" --verb docs:rec --update
 eq "--update of a .wasm: Content-Type application/wasm" application/wasm "$(rlast PUT /act/docs:rec/code h:content-type)"
-cli deploy "$T7/v.js" --verb docs:co --create-only
+cli deploy "$T7/v.js" --verb docs:co --kind action --create-only
 rc_is "deploy --create-only" 0
 eq "--create-only sends If-None-Match: *" '*' "$(rlast POST /act/modules h:if-none-match)"
-cli deploy "$T7/v.js" --verb docs:plain
+cli deploy "$T7/v.js" --verb docs:plain --kind action
 eq "a plain deploy sends no If-None-Match" "<none>" "$(rlast POST /act/modules h:if-none-match)"
 n1="$(rcount POST /act/modules)"
 fdisc nocond
-cli deploy "$T7/v.js" --verb docs:co --create-only
+cli deploy "$T7/v.js" --verb docs:co --kind action --create-only
 rc_is "--create-only without verb-conditional-requests is exit 3" 3
 unsent "the gate fired before any write" POST /act/modules "$n1"
 fdisc nodeploy
-cli deploy "$T7/v.js" --verb docs:nd
+cli deploy "$T7/v.js" --verb docs:nd --kind action
 rc_is "without verb-reference-deployment the request is still sent (absence is not proof)" 0
 eq "...and it went out" "$((n1+1))" "$(rcount POST /act/modules)"
-fmode h-s404; cli deploy "$T7/v.js" --verb docs:nd; rc_is "nodeploy and 404 is exit 3" 3
-fmode h-s405; cli deploy "$T7/v.js" --verb docs:nd; rc_is "nodeploy and 405 is exit 3" 3
-fmode h-s501; cli deploy "$T7/v.js" --verb docs:nd; rc_is "nodeploy and 501 is exit 3" 3
+fmode h-s404; cli deploy "$T7/v.js" --verb docs:nd --kind action; rc_is "nodeploy and 404 is exit 3" 3
+fmode h-s405; cli deploy "$T7/v.js" --verb docs:nd --kind action; rc_is "nodeploy and 405 is exit 3" 3
+fmode h-s501; cli deploy "$T7/v.js" --verb docs:nd --kind action; rc_is "nodeploy and 501 is exit 3" 3
 fdisc full
-fmode h-s404; cli deploy "$T7/v.js" --verb docs:nd; rc_is "404 on deploy is exit 3 whatever discovery said" 3
+fmode h-s404; cli deploy "$T7/v.js" --verb docs:nd --kind action; rc_is "404 on deploy is exit 3 whatever discovery said" 3
 fmode h-s404; cli deploy "$T7/v.js" --verb docs:nd --update; rc_is "GUARD (M3, already implemented): 404 on deploy --update is exit 3 (the code endpoint is absent)" 3
-fmode h-s412; cli deploy "$T7/v.js" --verb docs:co --create-only
+fmode h-s412; cli deploy "$T7/v.js" --verb docs:co --kind action --create-only
 rc_is "--create-only on an existing verb (412) is exit 1" 1
-cli --json deploy "$T7/v.js" --verb docs:co --create-only
+cli --json deploy "$T7/v.js" --verb docs:co --kind action --create-only
 if printf '%s' "$OUT" | python3 -I -c 'import sys,json; d=json.loads(sys.stdin.read())["error"]; assert d["exit"] == 1 and d["status"] == 412'; then ok "--json: the 412 envelope carries exit 1 and status 412"; else bad "412 envelope: $(printf '%s' "$OUT" | head -c 200)"; fi
-fmode h-s401; cli deploy "$T7/v.js" --verb docs:x; rc_is "deploy 401 is exit 4" 4
-fmode h-s403; cli deploy "$T7/v.js" --verb docs:x; rc_is "deploy 403 is exit 4" 4
+fmode h-s401; cli deploy "$T7/v.js" --verb docs:x --kind action; rc_is "deploy 401 is exit 4" 4
+fmode h-s403; cli deploy "$T7/v.js" --verb docs:x --kind action; rc_is "deploy 403 is exit 4" 4
 fmode rec
 
 say "call: the method comes from discovery (3.1)"
@@ -1387,12 +1408,39 @@ cli call jobs:run --input-file "$T7/in.txt"
 eq "--input-file sends the file" "from a file" "$(rlast POST /act/jobs:run body)"
 STDIN_DATA='from stdin' cli call jobs:run -
 eq "'-' reads the input from stdin" "from stdin" "$(rlast POST /act/jobs:run body)"; unset STDIN_DATA
-cli call docs:summarize --query a=b --query c=d
-eq "--query a=b" b "$(rlast GET /act/docs:summarize q:a)"
-eq "--query c=d" d "$(rlast GET /act/docs:summarize q:c)"
-cli call jobs:run --query 'k=v&w=x' --input z
-eq "a --query value with '&' is one value" 'v&w=x' "$(rlast POST /act/jobs:run q:k)"
-eq "...and injected no parameter" "<none>" "$(rlast POST /act/jobs:run q:w)"
+# --query is checked against the names the verb declares, so these two rows run on HTTP verbs that declare them.
+fdisc http
+cli call hooks:feed --query a=b --query c=d
+eq "--query a=b" b "$(rlast GET /act/hooks:feed q:a)"
+eq "--query c=d" d "$(rlast GET /act/hooks:feed q:c)"
+cli call hooks:recv --query 'k=v&w=x' --input z
+eq "a --query value with '&' is one value" 'v&w=x' "$(rlast POST /act/hooks:recv q:k)"
+eq "...and injected no parameter" "<none>" "$(rlast POST /act/hooks:recv q:w)"
+n0="$(rcount GET /act/hooks:feed)"; n1="$(rcount POST /act/hooks:recv)"
+cli call hooks:feed --query zz=1
+own_usage "--query with a name the verb does not declare is refused locally"
+err_has "...the refusal names the name" zz
+err_has "...and says nothing was sent" "nothing was sent"
+cli call hooks:feed --query a=1 --query zz=1
+own_usage "one undeclared name among declared ones refuses the whole call"
+cli call hooks:quiet --query a=1
+own_usage "--query on an HTTP verb that declares none is refused locally"
+cli call docs:summarize --query a=b
+own_usage "--query on a verb with no httpVerb is refused locally"
+cli call hooks:recv --query access_token=t --input z
+own_usage "--query access_token is refused locally, even on a verb that declares a star"
+cli call hooks:recv --query _x=1 --input z
+own_usage "--query with a _ name is refused locally, even on a verb that declares a star"
+cli call hooks:recv --query input=x
+own_usage "--query input on an action is refused locally"
+cli call hooks:feed --query access_token=t --get
+own_usage "--query access_token is refused locally on a forced method too"
+cli call hooks:recv --query anything=1 --input z
+rc_is "a star verb takes any other name" 0
+eq "...and it was sent" 1 "$(rlast POST /act/hooks:recv q:anything)"
+unsent "none of the refused calls sent a function call" GET /act/hooks:feed "$n0"
+[ "$(rcount POST /act/hooks:recv)" = "$((n1 + 1))" ] && ok "none of the refused calls sent an action call" || bad "a refused --query call reached the host: $(rcount POST /act/hooks:recv) POSTs, wanted $((n1 + 1))"
+fdisc full
 cli call docs:summarize --accept text/plain
 eq "--accept" text/plain "$(rlast GET /act/docs:summarize h:accept)"
 cli call jobs:run --idempotency-key key-123 --input z
@@ -1609,7 +1657,7 @@ cli --url "http://127.0.0.1:$P1" put docs/a "$T7/data.json";   eq "put to an ad-
 cli --url "http://127.0.0.1:$P1" rm docs/a --yes;              eq "rm to an ad-hoc target: sent, without the stored token" "1 <none>" "$(rcount DELETE /act/docs/a) $(rlast DELETE /act/docs/a h:authorization)"
 cli --url "http://127.0.0.1:$P1" get docs/a;                   eq "get from an ad-hoc target: sent, without the stored token" "1 <none>" "$(rcount GET /act/docs/a) $(rlast GET /act/docs/a h:authorization)"
 cli --url "http://127.0.0.1:$P1" call jobs:run --input x;      eq "call on an ad-hoc target: sent, without the stored token" "1 <none>" "$(rcount POST /act/jobs:run) $(rlast POST /act/jobs:run h:authorization)"
-cli --url "http://127.0.0.1:$P1" deploy "$T7/v.js" --verb docs:x; eq "deploy to an ad-hoc target: sent, without the stored token" "1 <none>" "$(rcount POST /act/modules) $(rlast POST /act/modules h:authorization)"
+cli --url "http://127.0.0.1:$P1" deploy "$T7/v.js" --verb docs:x --kind action; eq "deploy to an ad-hoc target: sent, without the stored token" "1 <none>" "$(rcount POST /act/modules) $(rlast POST /act/modules h:authorization)"
 cli RESTACT_TOKEN=env-t7-token --url "http://127.0.0.1:$P1" put docs/a "$T7/data.json"
 eq "put to an ad-hoc target: RESTACT_TOKEN is sent" "Bearer env-t7-token" "$(rlast PUT /act/docs/a h:authorization)"
 
@@ -2290,33 +2338,43 @@ not_own_error() { # not_own_error LABEL STATUS [EXIT]; a 401 is the host's authe
 say "HTTP verbs: each deploy flag is refused locally, naming the feature, when discovery lacks its token"
 fmode rec; fdisc full; fresp_clear; : > "$FLOG"; : > "$RLOG"
 n0="$(rcount POST /act/modules)"
-cli deploy "$T7/v.js" --verb docs:hv --http
+cli deploy "$T7/v.js" --verb docs:hv --kind action --http
 rc_is "--http without the token is exit 3" 3
 err_has "--http: the refusal names the feature" verb-http-handler
-cli deploy "$T7/v.js" --verb docs:hv --http --request-header x-event-type
+cli deploy "$T7/v.js" --verb docs:hv --kind action --http --request-header x-event-type
 rc_is "--request-header without the token is exit 3" 3
 err_has "--request-header: the refusal names the feature" verb-http-handler
-cli deploy "$T7/v.js" --verb docs:hv --http --http-produces text/csv
+cli deploy "$T7/v.js" --verb docs:hv --kind action --http --http-produces text/csv
 rc_is "--http-produces without the token is exit 3" 3
 err_has "--http-produces: the refusal names the feature" verb-http-handler
-cli deploy "$T7/v.js" --verb docs:hv --http --redirects same-origin
+cli deploy "$T7/v.js" --verb docs:hv --kind action --http --redirects same-origin
 rc_is "--redirects without the token is exit 3" 3
 err_has "--redirects: the refusal names the feature" verb-http-handler
-cli deploy "$T7/v.js" --verb docs:hv --request-header x-event-type
+cli deploy "$T7/v.js" --verb docs:hv --kind action --request-header x-event-type
 rc_is "--request-header alone, without the token, is exit 3" 3
 err_has "--request-header alone: the refusal names the feature" verb-http-handler
 unsent "none of the refused deploys sent a module" POST /act/modules "$n0"
 [ "$(rcount GET /.well-known/restact)" -ge 1 ] && ok "the gate read a discovery document without the token (the refusal came from it)" || bad "discovery was never read"
-cli --json deploy "$T7/v.js" --verb docs:hv --http
+cli --json deploy "$T7/v.js" --verb docs:hv --kind action --http
 if printf '%s' "$OUT" | python3 -I -c 'import sys,json; d=json.loads(sys.stdin.read())["error"]; assert d["exit"] == 3 and "verb-http-handler" in d["message"]'; then ok "--json: the refusal is an envelope with exit 3 naming the feature"; else bad "--json refusal: $(printf '%s' "$OUT" | head -c 200)"; fi
 
+say "HTTP verbs: --request-query needs verb-http-query, and only that flag"
+fdisc httpnoq; : > "$RLOG"
+cli deploy "$T7/v.js" --verb docs:hq --kind action --http --request-query a
+rc_is "--request-query without verb-http-query is exit 3" 3
+err_has "--request-query: the refusal names the feature" verb-http-query
+eq "the refused deploy sent no module" 0 "$(rcount POST /act/modules)"
+cli deploy "$T7/v.js" --verb docs:hq --kind action --http
+rc_is "--http alone still deploys on a host without verb-http-query" 0
+fdisc full
+
 say "HTTP verbs: --runs-as caller needs no token"
-cli deploy "$T7/v.js" --verb docs:rc --runs-as caller
+cli deploy "$T7/v.js" --verb docs:rc --kind action --runs-as caller
 rc_is "deploy --runs-as caller" 0
 eq "--runs-as caller is sent as runs_as=caller" caller "$(rlast POST /act/modules q:runs_as)"
-cli deploy "$T7/v.js" --verb docs:ro --runs-as owner
+cli deploy "$T7/v.js" --verb docs:ro --kind action --runs-as owner
 eq "--runs-as owner still sends runs_as=owner" owner "$(rlast POST /act/modules q:runs_as)"
-cli deploy "$T7/v.js" --verb docs:rb --runs-as bogus
+cli deploy "$T7/v.js" --verb docs:rb --kind action --runs-as bogus
 own_usage "--runs-as bogus is refused locally"
 cli deploy "$T7/v.js" --verb docs:rb --update --runs-as caller
 own_usage "--update with --runs-as caller is refused (an update replaces only the code)"
@@ -2336,27 +2394,36 @@ eq "--request-header (repeated) is one comma list" x-event-type,x-delivery-id "$
 eq "--http-produces (repeated) is one comma list" text/csv,application/xml "$(rlast POST /act/modules q:http_produces)"
 eq "--redirects" same-origin "$(rlast POST /act/modules q:redirects)"
 eq "http=true rides along" true "$(rlast POST /act/modules q:http)"
-cli deploy "$T7/v.js" --verb hooks:recv --http --redirects none
+cli deploy "$T7/v.js" --verb hooks:recv --kind action --http --request-query a --request-query b
+rc_is "deploy --http with --request-query" 0
+eq "--request-query (repeated) is one comma list" a,b "$(rlast POST /act/modules q:request_query)"
+cli deploy "$T7/v.js" --verb hooks:recv --kind action --http --request-query a --request-query '*'
+eq "--request-query takes a '*'" 'a,*' "$(rlast POST /act/modules q:request_query)"
+cli deploy "$T7/v.js" --verb hooks:recv --kind action --http
+eq "--http alone declares no request query" "<none>" "$(rlast POST /act/modules q:request_query)"
+cli deploy "$T7/v.js" --verb hooks:recv --kind action --http --redirects none
 eq "--redirects none" none "$(rlast POST /act/modules q:redirects)"
 n0="$(rcount POST /act/modules)"
-cli deploy "$T7/v.js" --verb hooks:recv --http --redirects bogus;                own_usage "--redirects bogus is refused locally"
-cli deploy "$T7/v.js" --verb hooks:recv --http --request-header 'not a name';    own_usage "--request-header with a space is refused locally"
-cli deploy "$T7/v.js" --verb hooks:recv --http --request-header $'x-a\r\nx-b: 1'; own_usage "--request-header with a line break is refused locally"
-cli deploy "$T7/v.js" --verb hooks:recv --http --http-produces 'text/csv,text/html'; own_usage "--http-produces takes one media type per flag"
-cli deploy "$T7/v.js" --verb hooks:recv --http --request-header 'x-*';            own_usage "--request-header with a '*' is refused locally, as the host does"
+cli deploy "$T7/v.js" --verb hooks:recv --kind action --http --redirects bogus;                own_usage "--redirects bogus is refused locally"
+cli deploy "$T7/v.js" --verb hooks:recv --kind action --http --request-header 'not a name';    own_usage "--request-header with a space is refused locally"
+cli deploy "$T7/v.js" --verb hooks:recv --kind action --http --request-header $'x-a\r\nx-b: 1'; own_usage "--request-header with a line break is refused locally"
+cli deploy "$T7/v.js" --verb hooks:recv --kind action --http --http-produces 'text/csv,text/html'; own_usage "--http-produces takes one media type per flag"
+cli deploy "$T7/v.js" --verb hooks:recv --kind action --http --request-header 'x-*';            own_usage "--request-header with a '*' is refused locally, as the host does"
 cli deploy "$T7/v.js" --verb hooks:recv --update --http;                         own_usage "--update with --http is refused (an update replaces only the code)"
+cli deploy "$T7/v.js" --verb hooks:recv --kind action --request-query a;                       own_usage "--request-query without --http is refused locally"
+err_has "--request-query without --http: the refusal says to add --http" "add --http"
 unsent "none of the refused deploys sent a module" POST /act/modules "$n0"
 
 say "HTTP verbs: a human-mode deploy prints the host's warnings to stderr"
 touch "$CTRL.deploywarn"
-cli deploy "$T7/v.js" --verb docs:warn
+cli deploy "$T7/v.js" --verb docs:warn --kind action
 rc_is "deploy answered with warnings" 0
 err_has "the first warning is on stderr" WARNMARK1
 err_has "the second warning is on stderr" WARNMARK2
 case "$OUT" in *WARNMARK*) bad "a warning reached stdout: $OUT" ;; *) ok "no warning on stdout" ;; esac
 clean_of "the warnings are sanitized (no control, C1 or bidi characters)"
 rm -f "$CTRL.deploywarn"
-cli deploy "$T7/v.js" --verb docs:nowarn
+cli deploy "$T7/v.js" --verb docs:nowarn --kind action
 rc_is "deploy with no warnings" 0
 case "$ERR" in *WARNMARK*|*"warning"*) bad "stderr had a warning on a clean deploy: $ERR" ;; *) ok "a clean deploy prints no warning" ;; esac
 
@@ -2807,7 +2874,7 @@ t7_real() {
     rc_is "[$L] bob cannot remove alice's verb (exit 4)" 4
     cli call t7js:pub --input hi
     out_has "[$L] ...alice's verb is unchanged" js1:hi
-    cli --url "$B" deploy "$T7/e2.js" --verb t7js:anon
+    cli --url "$B" deploy "$T7/e2.js" --verb t7js:anon --kind action
     rc_is "[$L] an anonymous deploy is refused (exit 4)" 4
     cli ls verbs t7js:anon
     case "$OUT" in *t7js:anon*) bad "[$L] the refused deploy registered a verb" ;; *) ok "[$L] ...nothing was registered" ;; esac
@@ -2816,9 +2883,9 @@ t7_real() {
     rc_is "[$L] deploy --update" 0
     cli call t7js:pub --input hi
     out_has "[$L] ...the new code runs" js2:hi
-    cli deploy "$T7/e1.js" --verb t7js:pub --create-only
+    cli deploy "$T7/e1.js" --verb t7js:pub --kind action --create-only
     rc_is "[$L] --create-only on an existing verb is exit 1 (412)" 1
-    cli --json deploy "$T7/e1.js" --verb t7js:pub --create-only
+    cli --json deploy "$T7/e1.js" --verb t7js:pub --kind action --create-only
     if printf '%s' "$OUT" | python3 -I -c 'import sys,json; d=json.loads(sys.stdin.read())["error"]; assert d["exit"] == 1 and d["status"] == 412'; then ok "[$L] ...--json carries status 412"; else bad "[$L] 412 envelope: $(printf '%s' "$OUT" | head -c 200)"; fi
     cli call t7js:pub --input hi
     out_has "[$L] ...the refused create-only changed nothing" js2:hi
@@ -2857,12 +2924,12 @@ t7_real() {
     cli call t7w:wc --input 'count a b c d e'
     rc_is "[$L] call it" 0
     out_has "[$L] ...the component ran" 5
-    cli deploy "$DEMO_WASM" --verb t7w:wc --create-only
+    cli deploy "$DEMO_WASM" --verb t7w:wc --kind action --create-only
     rc_is "[$L] --create-only on an existing .wasm verb is exit 1" 1
     cli deploy "$DEMO_WASM" --verb t7w:wc --update
     rc_is "[$L] --update of a .wasm verb" 0
   fi
-  cli deploy "$T7/v.rb" --verb t7x:rb
+  cli deploy "$T7/v.rb" --verb t7x:rb --kind action
   own_usage "[$L] an unknown extension is a usage error"
 }
 

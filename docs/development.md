@@ -24,10 +24,12 @@ installed the script runs `mise install` for them; without mise it lists what is
 get it. A tool counts as present only when it is on `PATH`, because `make` runs it from there: if mise
 installed it but your shell cannot see it, the script says so and exits non-zero. Add
 `eval "$(mise activate bash)"` to your shell rc (or put mise's shims directory on `PATH`) and open a new shell.
-The Python gates (`openapi-validate`, `plugins-check`) need PyYAML and jsonschema, which the
-script installs with `pip` when they are absent. `plugins-check` also compares your commits with
-`origin/main`, so a fresh clone or fork needs `git fetch origin main` first (it exits 2 without it, or
-takes `PLUGINS_RANGE=<revision range>`).
+The Python gates (`openapi-validate`, `plugins-check`, and the pin guards `check-toolchain-pin`,
+`check-actions-pinned-test`, `check-image-pins-test`, `check-image-pins-resolve-test` and
+`check-image-pins-resolve`, plus `make sync-image-pins`) need Python 3.11 or newer with PyYAML and jsonschema,
+which the script installs with `pip` when they are absent (hashed wheels, from `scripts/ci/requirements.txt`).
+`plugins-check` also compares your commits with `origin/main`, so a fresh clone or fork needs
+`git fetch origin main` first (it exits 2 without it, or takes `PLUGINS_RANGE=<revision range>`).
 
 ### Formatting
 
@@ -138,6 +140,7 @@ running instance first.
 | `./scripts/quota-test.sh` | Per-tenant invocation/compute quotas, fail-closed. |
 | `./scripts/isolation-test.sh` | The per-request process-isolation backend. |
 | `./scripts/egress-test.sh` | The mediated outbound call (feature `mediated-egress`): the boot-time configuration checks, a credentialed round trip, and that the secret never reaches the caller, the logs or stored objects. |
+| `./scripts/llm-test.sh` | The `llm` capability against a stub provider on loopback, in-process: a JavaScript and a Python verb read `text`, the dropped-content flag and the stop reason of a text-only reply and of one with a tool-use block (needs both runners). |
 | `./scripts/transport-test.sh` | The Host allowlist, the cross-origin (CSRF) check and the non-loopback bind interlock. |
 | `./scripts/body-budget-test.sh` | The per-node request-body byte budget and the anonymous shares of it and of the request slots: a full budget answers 503 and a full share 429, each with `Retry-After`, and does nothing, bodiless requests are exempt, async inputs stay charged until the operation ends, `off` restores the earlier bound, and a malformed limit variable refuses boot. |
 | `./scripts/body-deadline-test.sh` | The total request-body deadline: a trickled body is cut with 408, and a request that outlives the outer deadline answers 504. |
@@ -224,10 +227,11 @@ curl localhost:8080/healthz          # -> ok
 
 Before you open a pull request, run `make ci` and the suites that cover your change. A draft pull
 request runs only the light CI jobs: the static guards, the plugin lint, the supply-chain scans and the
-final `suites` check (which passes at once when the classifier skipped the heavy jobs).
+final `suites` check. A draft that changes more than the docs skip-list (below) also runs the compile
+gate (`make check-unsafe` and the workspace clippy), and `suites` fails if that gate fails.
 The docs-site build ([`docs-site.yml`](../.github/workflows/docs-site.yml)) also runs when the
-change touches its inputs. A pull request that is ready for review also runs the heavy jobs. A compile
-gate (`make check-unsafe` and the workspace clippy) runs first, and `lint-test` (the full clippy and the
+change touches its inputs. A pull request that is ready for review also runs the heavy jobs. The compile
+gate runs first, and `lint-test` (the full clippy and the
 unit tests) runs beside it. When the gate passes, restactd's own tests (`suites-host`), the black-box
 suites (`suites-lanes`) and the gated otel, PostgreSQL and wasm-runner jobs start together; nothing waits
 on `lint-test`. The required check, "spike-smoke + conformance (JS + Python required)", is the final
@@ -261,6 +265,10 @@ The real control is that the restact org registers no self-hosted runner, so a p
 `runs-on: self-hosted` has no runner to land on. `check-runner-routing` keeps the workflow files honest; a pull
 request runs its own copy of it, so it is hygiene on the trusted branch, not the boundary.
 
+The DCO check ([`dco.yml`](../.github/workflows/dco.yml)) runs on every pull request, drafts included, and
+fails when a non-merge commit lacks a `Signed-off-by:` line matching its author. It is not a required check,
+so a failure does not block a merge.
+
 Once a week, [`weekly-package.yml`](../.github/workflows/weekly-package.yml) checks that every crate
 we publish would still publish: `make package-check-verify` builds each workspace crate from its own
 `.crate` against the live crates.io index, and `make sdk-package-check` dry-runs `restact-sdk`.
@@ -284,21 +292,23 @@ The otel, PostgreSQL and wasm-runner jobs, the MCP bridge and plugin end-to-end 
 QuickJS memory-limit cells under ASan and UBSan (a step of `lint-test`, `make quickjs-memlimit-asan`)
 run only when the change touches what they test.
 [`scripts/ci/classify-jobs.sh`](../scripts/ci/classify-jobs.sh) decides this from the changed paths
-and, for otel and PostgreSQL, from whether a changed file contains `feature = "otel"` or
-`feature = "postgres"`. A push to `main` runs every CI job. The ASan cells run when a changed path is under
+and, for otel and PostgreSQL, from whether a changed file contains `feature = "otel"`,
+`feature = "openbao"` (the otel job runs those tests too) or `feature = "postgres"`. A push to `main` runs every CI job. The ASan cells run when a changed path is under
 `examples/js-runner/quickjs/`, on a push to `main`, on a manual run, and every night (the `nightly` workflow).
 
-The otel job runs only what the feature adds, not the whole suite a second time.
+The otel job builds with the `otel` and `openbao` features and runs only what they add, not the whole suite a
+second time.
 [`scripts/ci/otel-tests.sh`](../scripts/ci/otel-tests.sh) runs:
 
-- the lib tests that exist with `--features otel` and not without it (the diff of two
-  `--lib -- --list` runs, computed each time, so a new otel-only test is picked up by construction and
+- the lib tests that exist with `--features otel,openbao` and not without them (the diff of two
+  `--lib -- --list` runs, computed each time, so a new feature-only test is picked up by construction and
   an empty diff fails the job), plus the `telemetry::` and `spans_tests::` modules whole;
 - each `host/tests` binary (about 69) whose source mentions `otel` in any case, every `adr0100_*`
   binary, and every binary that uses a helper module (a dir with no `main.rs`, such as `support/`)
-  that mentions it. Binaries in `scripts/ci/thread-pins.sh` keep their thread pin.
+  that mentions it. A module gated on `feature = "openbao"` must be in the script's table too, or the job fails and
+  names it. Binaries in `scripts/ci/thread-pins.sh` keep their thread pin.
 
-Every other test already runs without the feature in `host-tests.sh`, and `clippy --features otel
+Every other test already runs without the features in `host-tests.sh`, and `clippy --features otel
 --all-targets` compiles every target under it. `make ci-otel` runs the same script, and
 `make otel-tests-test` (a static gate) self-tests the binary selection.
 

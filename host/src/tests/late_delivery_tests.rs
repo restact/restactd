@@ -208,6 +208,7 @@ async fn an_isolated_verbs_plan_reaches_neither_the_new_reader_nor_a_revoked_one
     let store: Arc<dyn crate::store::Store> =
         Arc::new(crate::store::FsStore::open(crate::store::fs_store_root(dir.path())).expect("FsStore"));
     let inner = crate::wasm_exec::WasmtimeExecutor::new(store.clone()).expect("executor");
+    crate::tests::test_support::register_stub_route(&inner, "any:thing");
     let bus = inner.event_bus();
     let mut pe = crate::process_exec::ProcessExecutor::new(inner, Some(dir.path().to_str().expect("utf8").to_string()))
         .expect("process executor");

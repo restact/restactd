@@ -36,43 +36,8 @@ where
     let mut all = test_support::reserve(nodes * test_support::POOLS_WEIGHT + 4);
     let drop_unit = all.split(1);
     let _lockers = test_support::scope(all);
-    let (base, query) =
-        url.split_once('?').map(|(a, b)| (a.to_string(), format!("?{b}"))).unwrap_or((url.clone(), String::new()));
-    let slash = base.rfind('/').expect("database url has a database name");
-    let mut admin = test_support::raw_connect(&url).await.expect("admin connection");
-    let name = test_support::create_scratch_database(&mut admin, "pgwr").await.expect("create scratch database");
-    let scratch_url = format!("{}/{name}{query}", &base[..slash]);
-    let _drop = DropScratch { url: url.clone(), name, unit: Some(drop_unit) };
-    drop(admin);
+    let (scratch_url, _drop) = test_support::scratch_database(&url, "pgwr", drop_unit).await;
     body(scratch_url).await;
-}
-
-/// Drops the scratch database when the body returns or panics, from its own thread and runtime so an
-/// unwinding test still cleans up.
-pub(crate) struct DropScratch {
-    url: String,
-    name: String,
-    /// Reserved with the test's other units, so the drop never waits on the gate while the test holds its share.
-    unit: Option<test_support::Budget>,
-}
-
-impl Drop for DropScratch {
-    fn drop(&mut self) {
-        let (url, name) = (self.url.clone(), self.name.clone());
-        let unit = self.unit.take();
-        let _ = std::thread::spawn(move || {
-            let Ok(rt) = tokio::runtime::Builder::new_current_thread().enable_all().build() else { return };
-            let _scope = unit.map(test_support::scope);
-            rt.block_on(async {
-                if let Ok(mut c) = test_support::raw_connect(&url).await {
-                    let _ = sqlx::query(sqlx::AssertSqlSafe(format!("DROP DATABASE IF EXISTS {name} WITH (FORCE)")))
-                        .execute(&mut c)
-                        .await;
-                }
-            });
-        })
-        .join();
-    }
 }
 
 fn sql(b: &Arc<PgBackend>, stmt: &'static str, secs: i64) -> io::Result<()> {
@@ -425,7 +390,7 @@ async fn pg_the_prune_removes_an_expired_row_whatever_the_leaders_cutoff() {
         .unwrap();
         // A cutoff of 0 is far in the past: the old prune tests would delete nothing with it.
         let mut c = test_support::raw_connect(&u).await.expect("prune connection");
-        crate::pg::prune_tick(&mut c, 0).await;
+        crate::pg::prune_tick(&mut c, 0, 0).await;
         assert!(row(&b, 1).is_none(), "the expired row went on the guard's own retain_until test");
         assert!(row(&b, 2).is_some(), "an unexpired row stays");
     })
@@ -517,7 +482,7 @@ async fn pg_a_pending_row_past_retain_until_inside_its_lease_is_kept() {
         let t = won(g.webhook_claim(&id(1), &owner(0), ret(&b)), "claim");
         exec(&b, "UPDATE webhook_replay SET retain_until = extract(epoch FROM now())::bigint - 10");
         let mut c = test_support::raw_connect(&u).await.expect("prune connection");
-        crate::pg::prune_tick(&mut c, 0).await;
+        crate::pg::prune_tick(&mut c, 0, 0).await;
         assert!(row(&b, 1).is_some(), "the prune keeps a pending row inside its lease");
         assert_eq!(g.webhook_claim(&id(1), &owner(0), ret(&b)), WebhookClaim::InFlight, "and it is not taken over");
         assert!(g.webhook_accept(&id(1), &t), "the holder still commits");
@@ -535,7 +500,7 @@ async fn pg_a_lapsed_pending_row_past_retain_until_goes() {
         exec(&b, "UPDATE webhook_replay SET retain_until = extract(epoch FROM now())::bigint - 10");
         set_lapse(&b, 1, -1);
         let mut c = test_support::raw_connect(&u).await.expect("prune connection");
-        crate::pg::prune_tick(&mut c, 0).await;
+        crate::pg::prune_tick(&mut c, 0, 0).await;
         assert!(row(&b, 1).is_none(), "a lapsed pending row past retain_until is pruned");
     })
     .await;
@@ -575,7 +540,8 @@ async fn pg_a_takeover_is_refused_at_a_full_cap() {
     .await;
 }
 
-/// A database error on a claim or a start answers `InFlight`: the guard fails closed.
+/// A database error on a claim or a start is refused (the guard fails closed), but never as `InFlight`, which
+/// would attest that a first delivery is running.
 #[tokio::test(flavor = "multi_thread")]
 async fn pg_a_database_error_fails_closed() {
     with_scratch("pg_a_database_error_fails_closed", 1, |u| async move {
@@ -583,33 +549,31 @@ async fn pg_a_database_error_fails_closed() {
         let g = node(&b, 60, 0);
         let t = won(g.webhook_claim(&id(1), &owner(0), ret(&b)), "claim");
         exec(&b, "ALTER TABLE webhook_replay RENAME TO webhook_replay_away");
-        assert_eq!(
-            g.webhook_claim(&id(2), &owner(0), ret(&b)),
-            WebhookClaim::InFlight,
-            "a claim that cannot be recorded is refused"
-        );
-        assert_eq!(g.webhook_start(&id(1), &t), WebhookStart::InFlight, "a start that cannot be recorded does not run");
+        let claim = g.webhook_claim(&id(2), &owner(0), ret(&b));
+        assert_eq!(claim, WebhookClaim::Unavailable, "a claim that cannot be recorded");
+        assert_eq!(g.webhook_start(&id(1), &t), WebhookStart::Unavailable);
         exec(&b, "ALTER TABLE webhook_replay_away RENAME TO webhook_replay");
         assert_eq!(g.webhook_start(&id(1), &t), WebhookStart::Run, "the guard recovers with the table");
     })
     .await;
 }
 
-/// A start whose claim was lost and whose row is gone answers `InFlight`; the sender's retry claims afresh.
+/// A start whose claim was lost and whose row is gone is refused with no holder attested; the sender's retry claims
+/// afresh.
 #[tokio::test(flavor = "multi_thread")]
-async fn pg_a_start_whose_row_is_gone_answers_in_flight() {
-    with_scratch("pg_a_start_whose_row_is_gone_answers_in_flight", 1, |u| async move {
+async fn pg_a_start_whose_row_is_gone_is_unavailable() {
+    with_scratch("pg_a_start_whose_row_is_gone_is_unavailable", 1, |u| async move {
         let b = test_support::backend(&u).expect("connect");
         let g = node(&b, 60, 0);
         let t = won(g.webhook_claim(&id(1), &owner(0), ret(&b)), "claim");
         exec(&b, "DELETE FROM webhook_replay");
-        assert_eq!(g.webhook_start(&id(1), &t), WebhookStart::InFlight);
+        assert_eq!(g.webhook_start(&id(1), &t), WebhookStart::Unavailable);
         won(g.webhook_claim(&id(1), &owner(0), ret(&b)), "the retry claims afresh");
     })
     .await;
 }
 
-/// The claim statement itself failing (counts still cached) answers `InFlight` and records nothing.
+/// The claim statement itself failing (counts still cached) is refused, not as in flight, and records nothing.
 #[tokio::test(flavor = "multi_thread")]
 async fn pg_a_failed_claim_statement_fails_closed() {
     with_scratch("pg_a_failed_claim_statement_fails_closed", 1, |u| async move {
@@ -617,9 +581,42 @@ async fn pg_a_failed_claim_statement_fails_closed() {
         let g = node(&b, 60, 1000);
         won(g.webhook_claim(&id(1), &owner(0), ret(&b)), "claim caches the counts");
         exec(&b, "ALTER TABLE webhook_replay RENAME TO webhook_replay_away");
-        assert_eq!(g.webhook_claim(&id(2), &owner(0), ret(&b)), WebhookClaim::InFlight);
+        assert_eq!(g.webhook_claim(&id(2), &owner(0), ret(&b)), WebhookClaim::Unavailable);
         exec(&b, "ALTER TABLE webhook_replay_away RENAME TO webhook_replay");
         assert!(row(&b, 2).is_none(), "the refused claim left no row");
+    })
+    .await;
+}
+
+/// A claim that committed but whose reply was lost takes its own row back, and never another holder's.
+#[tokio::test(flavor = "multi_thread")]
+async fn pg_a_claim_whose_reply_is_lost_leaves_no_row_of_its_own() {
+    with_scratch("pg_a_claim_whose_reply_is_lost_leaves_no_row_of_its_own", 1, |u| async move {
+        let b = test_support::backend(&u).expect("connect");
+        let g = node(&b, 60, 0);
+        crate::pg::shared::LOSE_CLAIM_REPLY.set(true);
+        assert_eq!(g.webhook_claim(&id(1), &owner(0), ret(&b)), WebhookClaim::Unavailable);
+        assert!(row(&b, 1).is_none(), "the row this claim inserted");
+        let t = won(g.webhook_claim(&id(1), &owner(0), ret(&b)), "a resend runs at once");
+
+        crate::pg::shared::LOSE_CLAIM_REPLY.set(true);
+        assert_eq!(g.webhook_claim(&id(1), &owner(0), ret(&b)), WebhookClaim::Unavailable);
+        assert_eq!(g.webhook_start(&id(1), &t), WebhookStart::Run, "the other holder keeps its row");
+    })
+    .await;
+}
+
+/// With no random bytes there is no holder token: refused as unavailable, and nothing recorded.
+#[tokio::test(flavor = "multi_thread")]
+async fn pg_a_failed_random_source_refuses_the_claim_as_unavailable() {
+    with_scratch("pg_a_failed_random_source_refuses_the_claim_as_unavailable", 1, |u| async move {
+        let b = test_support::backend(&u).expect("connect");
+        let g = node(&b, 60, 0);
+        crate::webhook_replay::RANDOM_DOWN.set(true);
+        let claim = g.webhook_claim(&id(1), &owner(0), ret(&b));
+        crate::webhook_replay::RANDOM_DOWN.set(false);
+        assert_eq!(claim, WebhookClaim::Unavailable);
+        assert!(row(&b, 1).is_none(), "nothing was recorded");
     })
     .await;
 }

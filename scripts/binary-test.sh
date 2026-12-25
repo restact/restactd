@@ -110,6 +110,22 @@ run_matrix() {  # run_matrix <label> [extra env...]
   head -c 2000000 /dev/zero > "$TMP/big.bin"
   code "[$label] PUT over the blob cap → 413" 413 \
        -X PUT -H 'Content-Type: application/octet-stream' --data-binary @"$TMP/big.bin" "$B/act/users/alice/big"
+  # The per-object caps count the stored properties and the binary reference together.
+  awk 'BEGIN { printf "{"; for (i = 0; i < 1023; i++) printf "%s\"p%d\":1", (i ? "," : ""), i; printf "}" }' > "$TMP/full.json"
+  code "[$label] a JSON object just under the property cap" 201 \
+       -X PUT -H 'Content-Type: application/json' --data-binary @"$TMP/full.json" "$B/act/capped/full"
+  body "[$label] a binary PUT that would pass it is object-too-large" 'object-too-large' \
+       -X PUT -H 'Content-Type: image/png' --data-binary @"$TMP/avatar2.png" "$B/act/capped/full"
+  body "[$label] ... and the object is as it was" '"p1022":1' "$B/act/capped/full"
+  if [ -n "$OP" ]; then
+    code "[$label] deploy capped/tools:probe (action)" 201 \
+         -X POST --data-binary @"$OP" "$B/act/modules?verb=capped/tools:probe&kind=action&$WALL"
+    body "[$label] a verb's set-bytes-at that would pass it is object-too-large" 'object-too-large' \
+         -X POST --data-binary 'setbytesat capped/full image/png x' "$B/act/capped/tools:probe"
+    body "[$label] ... and the object is still as it was" '"p1022":1' "$B/act/capped/full"
+    body "[$label] control: the same call on another object" 'ok' \
+         -X POST --data-binary 'setbytesat capped/other image/png x' "$B/act/capped/tools:probe"
+  fi
   # A JSON PUT to a different object still works (the binary branch is Content-Type-gated).
   code "[$label] JSON PUT still works" 201 \
        -X PUT -H 'Content-Type: application/json' -d '{"name":"alice"}' "$B/act/users/alice"
@@ -471,11 +487,60 @@ quota_matrix() {  # quota_matrix <label> [env...]: the owner's second object is 
   nbody "$P ... wr/q2 holds no bytes" "$sixty" "${BOB[@]}" "$B/act/wr/q2"
 }
 
+# A hook's binary write counts what the call that fired it has staged. One host per cell: the cap is per owner.
+hook_host() {  # hook_host <label> [env...]: cap 100, alice's wr/q (bound) and wr/mk (the hook's witness), hooks on wr/h/{id}
+  start_host RESTACT_JWT_SECRET="$SECRET" RESTACT_QUOTA_STORAGE_BYTES=100 RESTACT_OBJECT_BINDING=implicit "${@:2}" || return
+  code "$1 PUT wr/q" 201 "${ATT[@]}" -X PUT -H 'Content-Type: application/json' -d "{\"k\":\"v\",$POL}" "$B/act/wr/q"
+  code "$1 PUT wr/mk" 201 "${ATT[@]}" -X PUT -H 'Content-Type: application/json' -d "{\"n\":\"1\",$POL}" "$B/act/wr/mk"
+}
+
+hook_deploy() {  # hook_deploy <label> <verb> [query]
+  code "$1 deploy $2" 201 "${ATT[@]}" -X POST --data-binary @"$OP" "$B/act/modules?verb=$2&kind=action&exec=public&$WALL${3:-}"
+}
+
+hook_quota_matrix() {  # hook_quota_matrix <label> [env...]
+  local label="$1"; shift
+  local P="[$label]" ATT=(-H "Authorization: Bearer $(mint alice)")
+  local POL='"$policy":{"read":["public"],"write":["owner"]}'
+  local a60 x50 x40; a60="$(head -c 60 /dev/zero | tr '\0' 'a')"; x50="$(head -c 50 /dev/zero | tr '\0' 'x')"; x40="$(head -c 40 /dev/zero | tr '\0' 'y')"
+  local x r
+  say "a lifecycle hook against RESTACT_QUOTA_STORAGE_BYTES — $label"
+  for x in "$x50" "$x40"; do
+    hook_host "$P" "$@" || return
+    hook_deploy "$P" wr/q:probe
+    hook_deploy "$P" 'wr/h/%7Bid%7D:onCreate'
+    hook_deploy "$P" 'wr/h/%7Bid%7D:onChange'
+    code "$P 60 bytes staged, then a hook writes ${#x} more" 200 "${ATT[@]}" -X POST \
+         --data-binary $'multi\n'"setbytes text/plain $a60"$'\n'"setat wr/h/1 hook-ops setbytesat wr/x text/plain $x;;setat wr/mk ran 1" "$B/act/wr/q:probe"
+    body "$P ... the hook ran" '"ran":"1"' "${ATT[@]}" "$B/act/wr/mk"
+    body "$P ... the caller's 60 bytes are stored" "$a60" "${ATT[@]}" "$B/act/wr/q"
+    if [ "${#x}" = 50 ]; then
+      code "$P ... the hook's 50 bytes were refused" 404 "${ATT[@]}" "$B/act/wr/x"
+    else
+      body "$P control: the hook's 40 bytes are exactly the room left" "$x" "${ATT[@]}" "$B/act/wr/x"
+    fi
+  done
+  hook_host "$P" RESTACT_CONSISTENCY=atomic-invocation "$@" || return
+  code "$P PUT wr/h/1 with its hook script" 201 "${ATT[@]}" -X PUT -H 'Content-Type: application/json' \
+       -d "{\"hook-ops\":\"setbytesat wr/x text/plain $x50;;setat wr/mk ran 1\",$POL}" "$B/act/wr/h/1"
+  hook_deploy "$P" 'wr/h/%7Bid%7D:probe'
+  hook_deploy "$P" 'wr/h/%7Bid%7D:onCreate'
+  hook_deploy "$P" 'wr/h/%7Bid%7D:onChange'
+  hook_deploy "$P" wr/q:probe '&calls=wr/h/1:probe'
+  r="$(curl -gs -o /dev/null -w '%{http_code}' "${ATT[@]}" -X POST --data-binary $'multi\n'"setbytes text/plain $a60"$'\ncall wr/h/1:probe set k v' "$B/act/wr/q:probe")"
+  [ "$r" = 200 ] && ok "$P atomic: a composed commit's hook does not fail the call" || bad "$P atomic composed commit: wanted 200, got $r"
+  body "$P ... the hook ran" '"ran":"1"' "${ATT[@]}" "$B/act/wr/mk"
+  body "$P ... the composed write is stored" '"k":"v"' "${ATT[@]}" "$B/act/wr/h/1"
+  code "$P ... the hook's 50 bytes were refused" 404 "${ATT[@]}" "$B/act/wr/x"
+}
+
 if [ -n "$OP" ] && command -v openssl >/dev/null 2>&1; then
   write_matrix "in-process" RESTACT_MAX_BLOB_BYTES=1048576
   write_matrix "in-process atomic-invocation" RESTACT_MAX_BLOB_BYTES=1048576 RESTACT_CONSISTENCY=atomic-invocation
   quota_matrix "in-process"
   quota_matrix "process-isolation" RESTACT_ISOLATION=process
+  hook_quota_matrix "in-process"
+  hook_quota_matrix "process-isolation" RESTACT_ISOLATION=process
 else
   say "skip: verb-level set-bytes legs need obj-probe (cargo-component) and openssl"
 fi

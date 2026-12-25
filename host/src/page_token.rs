@@ -7,9 +7,12 @@
 //! (`Store::page_token_key`), created only by the server at boot (`server_key`) and only loaded
 //! by an isolation worker (`worker_key`).
 //!
-//! Token = base64url-no-pad of `0x02 || nonce(12) || ciphertext || tag(16)`. Plaintext is
-//! `rank(1) || u32be(len(order_value)) || order_value || u32be(len(path)) || path`, zero-padded to a
-//! multiple of 64. Under path order the order value IS the path, so that field is left empty.
+//! Token = base64url-no-pad of `version || nonce(12) || ciphertext || tag(16)`. A page that ends after a row
+//! it returned is `0x02`, plaintext `rank(1) || u32be(len(order_value)) || order_value || u32be(len(path)) ||
+//! path`, zero-padded to a multiple of 64. Under path order the order value IS the path, so that field is left
+//! empty. A page that ends at a cap names a row the caller may not read, so it is `0x03`, padded to one length
+//! per ordering: `rank(1) || cut(1) || u32be(len(key)) || key || sha256(value)(cut only) || u32be(len(path)) ||
+//! path`, where `key` is the sort value cut as [`PageKey`] holds it.
 //! The AAD binds the plane, the prefix, the effective ordering (and whether it places rows per caller), the
 //! predicate and the subject.
 //! A token a caller cannot present for exactly that binding is `PageTokenError::Refused`.
@@ -18,12 +21,16 @@ use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine;
 use ring::aead::{Aad, LessSafeKey, Nonce, UnboundKey, CHACHA20_POLY1305};
 
-use crate::store::{Cursor, Store};
+use crate::store::{Cursor, PageKey, Store, ORDER_KEY_PREFIX_BYTES};
 
 /// Version 0x01 carried a string order value; 0x02 adds the D4 type rank before it (ADR-0136).
 const VERSION: u8 = 0x02;
 const VERSION_V1: u8 = 0x01;
+const VERSION_CAPPED: u8 = 0x03;
 const NONCE_LEN: usize = 12;
+/// The plaintext length of a token at a page's cap, in path order and in property order.
+pub(crate) const CAPPED_TOKEN_PATH: usize = 1088;
+pub(crate) const CAPPED_TOKEN_ORDERED: usize = 2112;
 const TAG_LEN: usize = 16;
 const BUCKET: usize = 64;
 
@@ -34,6 +41,15 @@ pub(crate) enum TokenPlane {
     Listing,
     /// `object.query`, `NativeCtx::query`.
     Query,
+}
+
+/// Where a token resumes.
+#[derive(Debug)]
+pub(crate) enum Position {
+    /// Past a row the caller was given.
+    After(Cursor),
+    /// Past the last row a page examined, as its key was held.
+    Capped(PageKey),
 }
 
 impl TokenPlane {
@@ -84,6 +100,18 @@ pub enum PageTokenError {
     /// A query prefix outside the listing grammar (see `object_list::prefix_refusal`). Carries the
     /// rule text, never the (attacker-chosen) prefix; the host maps it to `invalid-input`.
     PrefixRefused(&'static str),
+    /// A reset's clear or wipe overlaps the query, or the deployment list is unreadable. Carries the fixed detail; the host
+    /// answers `503 unavailable` with `Retry-After`.
+    Unready(&'static str),
+}
+
+impl From<crate::registry::Unready> for PageTokenError {
+    fn from(why: crate::registry::Unready) -> Self {
+        Self::Unready(match why {
+            crate::registry::Unready::Rebuilding => crate::wasm_exec::RESET_DETAIL,
+            crate::registry::Unready::ListUnread => crate::wasm_exec::LIST_FAULT_DETAIL,
+        })
+    }
 }
 
 impl std::fmt::Display for PageTokenError {
@@ -99,6 +127,7 @@ impl std::fmt::Display for PageTokenError {
             }
             PageTokenError::DeadlinePassed => f.write_str("the invocation's wall-clock limit passed during the query"),
             PageTokenError::PrefixRefused(why) => f.write_str(why),
+            PageTokenError::Unready(why) => f.write_str(why),
         }
     }
 }
@@ -195,6 +224,23 @@ fn padded_len(n: usize) -> usize {
     n.div_ceil(BUCKET).max(1) * BUCKET
 }
 
+/// One length for every row a cap can stop at; a path longer than any write admits still pads.
+fn capped_len(ordered: bool, content: usize) -> usize {
+    let fixed = if ordered { CAPPED_TOKEN_ORDERED } else { CAPPED_TOKEN_PATH };
+    fixed.max(padded_len(content))
+}
+
+fn capped_plain(ordered: bool, key: &PageKey) -> Vec<u8> {
+    let mut plain = vec![key.rank, u8::from(key.digest.is_some())];
+    lp(&mut plain, key.value.as_bytes());
+    if let Some(digest) = &key.digest {
+        plain.extend_from_slice(digest);
+    }
+    lp(&mut plain, key.path.as_bytes());
+    plain.resize(capped_len(ordered, plain.len()), 0);
+    plain
+}
+
 impl PageTokenKey {
     pub(crate) fn from_bytes(bytes: &[u8; 32]) -> Self {
         let host = ring::hmac::Key::new(ring::hmac::HMAC_SHA256, bytes);
@@ -226,38 +272,71 @@ impl PageTokenKey {
         id: &QueryIdentity<'_>,
         pos: &Cursor,
     ) -> Result<String, PageTokenError> {
-        let key = self.key.as_ref().ok_or(PageTokenError::SealFailed)?;
         let ov: &[u8] = if id.order_by.is_some() { pos.order_value.as_bytes() } else { b"" };
         let mut plain = Vec::with_capacity(padded_len(9 + ov.len() + pos.path.len()) + TAG_LEN);
         plain.push(if id.order_by.is_some() { pos.rank } else { 1 });
         lp(&mut plain, ov);
         lp(&mut plain, pos.path.as_bytes());
         plain.resize(padded_len(plain.len()), 0);
+        self.encrypt(VERSION, plane, id, plain)
+    }
+
+    /// Seal the key of the row a cap stopped at.
+    pub(crate) fn seal_capped(
+        &self,
+        plane: TokenPlane,
+        id: &QueryIdentity<'_>,
+        row: &PageKey,
+    ) -> Result<String, PageTokenError> {
+        self.encrypt(VERSION_CAPPED, plane, id, capped_plain(id.order_by.is_some(), row))
+    }
+
+    fn encrypt(
+        &self,
+        version: u8,
+        plane: TokenPlane,
+        id: &QueryIdentity<'_>,
+        mut plain: Vec<u8>,
+    ) -> Result<String, PageTokenError> {
+        let key = self.key.as_ref().ok_or(PageTokenError::SealFailed)?;
         let mut nonce = [0u8; NONCE_LEN];
         getrandom::fill(&mut nonce).map_err(|_| PageTokenError::SealFailed)?;
         key.seal_in_place_append_tag(
             Nonce::assume_unique_for_key(nonce),
-            Aad::from(aad(VERSION, plane, id)),
+            Aad::from(aad(version, plane, id)),
             &mut plain,
         )
         .map_err(|_| PageTokenError::SealFailed)?;
         let mut raw = Vec::with_capacity(1 + NONCE_LEN + plain.len());
-        raw.push(VERSION);
+        raw.push(version);
         raw.extend_from_slice(&nonce);
         raw.extend_from_slice(&plain);
         Ok(URL_SAFE_NO_PAD.encode(raw))
     }
 
-    /// Open a token presented for `plane` and `id`; any failure is `Refused`.
+    /// Open a token of a query that ends pages only after returned rows; any failure is `Refused`.
     pub(crate) fn open(
         &self,
         plane: TokenPlane,
         id: &QueryIdentity<'_>,
         token: &str,
     ) -> Result<Cursor, PageTokenError> {
+        match self.open_position(plane, id, token)? {
+            Position::After(cursor) => Ok(cursor),
+            Position::Capped(_) => Err(PageTokenError::Refused),
+        }
+    }
+
+    /// Open a token presented for `plane` and `id`; any failure is `Refused`.
+    pub(crate) fn open_position(
+        &self,
+        plane: TokenPlane,
+        id: &QueryIdentity<'_>,
+        token: &str,
+    ) -> Result<Position, PageTokenError> {
         let key = self.key.as_ref().ok_or(PageTokenError::Refused)?;
         let raw = URL_SAFE_NO_PAD.decode(token).map_err(|_| PageTokenError::Refused)?;
-        if raw.len() < 1 + NONCE_LEN + TAG_LEN || !matches!(raw[0], VERSION | VERSION_V1) {
+        if raw.len() < 1 + NONCE_LEN + TAG_LEN || !matches!(raw[0], VERSION | VERSION_V1 | VERSION_CAPPED) {
             return Err(PageTokenError::Refused);
         }
         let mut nonce = [0u8; NONCE_LEN];
@@ -267,8 +346,52 @@ impl PageTokenKey {
         let plain = key
             .open_in_place(Nonce::assume_unique_for_key(nonce), Aad::from(aad(version, plane, id)), &mut buf)
             .map_err(|_| PageTokenError::Refused)?;
-        parse(plain, id.order_by.is_some(), version == VERSION).ok_or(PageTokenError::Refused)
+        let ordered = id.order_by.is_some();
+        let position = match version {
+            VERSION_CAPPED => parse_capped(plain, ordered).map(Position::Capped),
+            _ => parse(plain, ordered, version == VERSION).map(Position::After),
+        };
+        position.ok_or(PageTokenError::Refused)
     }
+
+    /// A token of any version over a plaintext a test built.
+    #[cfg(test)]
+    pub(crate) fn seal_plain(&self, version: u8, plane: TokenPlane, id: &QueryIdentity<'_>, plain: Vec<u8>) -> String {
+        self.encrypt(version, plane, id, plain).unwrap_or_default()
+    }
+}
+
+/// [`parse`] for `0x03`: a flag of 0 or 1, the key no longer than a held one, the padding exact and all zero.
+fn parse_capped(p: &[u8], ordered: bool) -> Option<PageKey> {
+    let (&rank, &cut) = (p.first()?, p.get(1)?);
+    if !(1..=5).contains(&rank) || cut > 1 {
+        return None;
+    }
+    let take = |at: usize| -> Option<(&[u8], usize)> {
+        let n = u32::from_be_bytes(p.get(at..at + 4)?.try_into().ok()?) as usize;
+        let end = (at + 4).checked_add(n)?;
+        Some((p.get(at + 4..end)?, end))
+    };
+    let (value, mut at) = take(2)?;
+    let digest = if cut == 1 {
+        let digest: [u8; 32] = p.get(at..at + 32)?.try_into().ok()?;
+        at += 32;
+        Some(digest)
+    } else {
+        None
+    };
+    let (path, end) = take(at)?;
+    let path_order_shape = rank == 1 && value.is_empty() && digest.is_none();
+    if value.len() > ORDER_KEY_PREFIX_BYTES
+        || (!ordered && !path_order_shape)
+        || p.len() != capped_len(ordered, end)
+        || p[end..].iter().any(|b| *b != 0)
+    {
+        return None;
+    }
+    let value = std::str::from_utf8(value).ok()?.to_string();
+    let path = std::str::from_utf8(path).ok()?.to_string();
+    Some(PageKey { path, rank, value, digest })
 }
 
 /// Strictly parse an authenticated plaintext: lengths in range, padding exact and all zero.

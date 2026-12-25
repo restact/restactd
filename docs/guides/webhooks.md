@@ -4,6 +4,8 @@ A webhook sender such as GitHub, Stripe or Slack calls a URL without credentials
 
 The receiver is an [HTTP verb](../authoring-verbs.md#http-verbs-status-header-fields-and-redirects) deployed with `verify` and `verify_secret`. The host checks the delivery in this order: the body size, the route, your `execute` policy, the scheme's header fields, the key, the signature, the replay guard, and the owner's webhook account. Only then does the verb run. The rules are in the [HTTP Verbs draft](https://github.com/restact/restact/blob/main/draft-byrd-restact-http-verbs-00.md).
 
+A signature covers the body and not the URL, so a receiver declares no query parameters: `request_query` (and `*`) is refused with `verify`, and a delivery whose URL carries a parameter other than `input` is `400` after the signature check and before the replay guard. Give each sender its own route instead of telling senders apart by a parameter.
+
 ## Prerequisites
 
 - A restactd with the JavaScript tier, a secrets mount and a durable store, `curl` and `openssl`. HTTP verbs and webhook verification are on by default; `RESTACT_VERB_HTTP_HANDLERS=off` and `RESTACT_WEBHOOK_VERIFICATION=off` turn them off. Verification is offered only with the secrets mount open and a durable store (`RESTACT_DATA_DIR` or PostgreSQL), so the replay guard survives a restart. Without a mount the host starts without the feature and logs nothing, so check discovery for `webhook-verification` and `service.httpVerbs.webhookSchemes`. With a mount and an in-memory store, the host starts without the feature and logs `warning: webhook verification needs a durable store, so it is not offered: set RESTACT_DATA_DIR or RESTACT_DATABASE_URL (PostgreSQL)`. If you set `RESTACT_WEBHOOK_VERIFICATION=on` yourself with an in-memory store, the host refuses to start with `fatal: RESTACT_WEBHOOK_VERIFICATION needs a durable store to keep accepted deliveries across restarts: set RESTACT_WEBHOOK_VERIFICATION=off, or set RESTACT_DATA_DIR or RESTACT_DATABASE_URL (PostgreSQL)`. With the switch on and no mount, it logs `warning: RESTACT_WEBHOOK_VERIFICATION is on but no secrets mount is configured, so webhook verification is not offered`.
@@ -38,7 +40,7 @@ printf '%s' "$KEY" | jq -Rs '{value: .}' |
   RESTACT_URL=http://localhost:8080 RESTACT_TOKEN=$TOKEN restact call ws/1/secrets/github-acme:seal -
 ```
 
-The `verifiers` member is a string that holds a JSON array. Each entry names a route, written as discovery writes it, and the subject that owns the verb. The host deploys a verb with `verify` only when the reference lists that exact route and owner, so a secret cannot be pointed at a route its owner did not approve, and a verb that another principal later deploys at the same route does not inherit the binding. Paste `$KEY` into the webhook's secret field at GitHub.
+The `verifiers` member is a string that holds a JSON array. Each entry names a route, written as discovery writes it, and the subject that owns the verb. The host deploys a verb with `verify` only when the reference lists that exact route and owner, so a secret cannot be pointed at a route its owner did not approve, and a verb that another principal later deploys at the same route does not inherit the binding. Only a list stored on the reference itself counts, never an ancestor's value or a declared default: a reference that stores no `verifiers` lists no route. Paste `$KEY` into the webhook's secret field at GitHub.
 
 ## 2. Deploy the receiver
 
@@ -252,7 +254,7 @@ The host does not answer a sender's endpoint handshake, because that would turn 
 |---|---|
 | The verb ran and committed | the verb's own status, for example `202` |
 | The same signed delivery arrives again after a commit | `200`, an empty body and `Restact-Webhook-Replay: 1`; the verb does not run |
-| The same delivery arrives while the first still runs | `409` `conflict` at once |
+| The same delivery arrives while the first still runs | `409` `request-in-flight` with `Retry-After: 1`, at once |
 | The verb failed, answered `400` or more, or the host refused it after the signature check | the failure; the claim is released, so a resend runs again |
 | Header field missing, malformed or stale, or the signature does not match | `403` `signature-invalid`, with no `WWW-Authenticate`; the detail ends in one reason |
 | The request reached the verb by inheritance and not at its own route | `403` `forbidden` |
@@ -260,7 +262,8 @@ The host does not answer a sender's endpoint handshake, because that would turn 
 | The key, the binding or the owner's read could not be confirmed | `503` `unavailable` with `Retry-After: 1`, the same for every cause |
 | The owner's webhook account is over its limit for the window, or has too many deliveries running at once on this node | `429` `quota`, naming the owner's webhook account |
 | The replay guard is full | `503` `unavailable`, the detail naming the variable |
-| This node is starting too many deliveries at once (its claim capacity is full for a second) | `503` `unavailable` with `Retry-After: 1`, the detail naming the claim capacity; resend, nothing was claimed. The replay guard's `503` has no `Retry-After` and names a variable |
+| The replay guard cannot record the delivery (its database does not answer, or its log cannot be written), or the claim was lost before the verb started | `503` `unavailable` with `Retry-After: 1`; the verb does not run, so resend |
+| This node is starting too many deliveries at once (its claim capacity is full for a second) | `503` `unavailable` with `Retry-After: 1`, the detail naming the claim capacity; resend, nothing was claimed. A full replay guard's `503` has no `Retry-After` and names a variable |
 | The owner's webhook account has too many deliveries starting on this node at once | `429` `quota` with `Retry-After: 1`; resend, nothing was claimed |
 
 The reasons behind a `403` are `missing-header`, `malformed-header`, `stale-timestamp`, `future-timestamp` and "does not match". They describe only the request. A failure on your side is always the same `503`, so an anonymous sender learns nothing about whether the secret exists, who may read it or how long it is.

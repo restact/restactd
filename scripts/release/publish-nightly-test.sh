@@ -496,5 +496,24 @@ if ! grep -qE "^release delete $TAG( |\$)" "$ST/calls"; then ok "the tag just pu
 newcase; echo "sha:$GOODSHA" > "$ST/tag"; runstd
 if [ "$RC" -eq 0 ] && ! printf '%s%s' "$OUT" "$ERR" | grep -qF "$TOKEN_VAL" && ! grep -qF "$TOKEN_VAL" "$ST/calls"; then ok "the token value reaches neither stdout, stderr nor a gh argument"; else bad "the token value leaked, or the run failed" "rc=$RC $OUT $ERR"; fi
 
+# ---- a nightly of a release candidate --------------------------------------------------------------
+# X.Y.Z-rc.N.nightly.D[.N]: the tag is still nightly-D[.N].
+for sfx in "$TODAY" "$TODAY.2"; do
+  rv="0.1.0-rc.1.nightly.$sfx"
+  newcase "$rv"
+  if [ "$(grep -c -- "-v$rv" "$ASSETS/checksums.txt" 2>/dev/null)" -eq 5 ]; then ok "the $rv fixture holds the five x86-only assets"; else bad "the $rv fixture holds the five x86-only assets" "$(ls "$ASSETS")"; fi
+  pn --tag "nightly-$sfx" --version "$rv" --sha "$GOODSHA" --assets "$ASSETS" --today "$TODAY"
+  if [ "$RC" -eq 0 ] && [ "$(nwrites)" -eq 2 ]; then ok "an rc nightly ($rv) publishes"; else bad "an rc nightly ($rv) publishes" "rc=$RC stderr=[$ERR] writes=$(nwrites)"; fi
+  check_create "nightly-$sfx" "$rv"
+  if [ -z "$CREATE_WHY" ]; then ok "an rc nightly ($rv) is created with exactly its own asset set"; else bad "an rc nightly ($rv) is created with exactly its own asset set" "$CREATE_WHY"; fi
+done
+vcase "an rc version whose date differs from the tag's is rejected" nightly-20261112 0.1.0-rc.1.nightly.20261113
+vcase "a numbered rc version on the bare tag is rejected" nightly-20261112 0.1.0-rc.1.nightly.20261112.2
+vcase "a bare rc version on a numbered tag is rejected" nightly-20261112.2 0.1.0-rc.1.nightly.20261112
+vcase "a different rc nightly number than the tag's is rejected" nightly-20261112.2 0.1.0-rc.1.nightly.20261112.3
+for badrv in 0.1.0-rc.1-nightly.20261112 0.1.0-rc.01.nightly.20261112 0.1.0-rc.nightly.20261112 0.1.0-rc.1.2.nightly.20261112 0.1.0-beta.1.nightly.20261112 0.1.0-rc.1.nightly 0.1.0.rc.1.nightly.20261112; do
+  vcase "the version $badrv is rejected" nightly-20261112 "$badrv"
+done
+
 printf '\n%d passed, %d failed\n' "$pass" "$fail"
 [ "$fail" -eq 0 ]

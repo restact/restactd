@@ -3,8 +3,8 @@
 //! globals in both modes.
 //!
 //! Cells the runner alone decides are `examples/js-runner`'s `http_mode_tests`. These run a real
-//! verb over HTTP on each storage backend with the handler switch on. The process-isolation leg
-//! belongs to the black-box suite, which owns the worker binary.
+//! verb over HTTP on each storage backend with the handler switch on. Their process-isolation leg
+//! belongs to the black-box suite. The store-site cells at the end run plain actions, isolation included.
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use std::sync::Arc;
@@ -252,9 +252,11 @@ cell!(a_global_call_in_a_non_http_verb_traps, |st, tok, be| {
             let o = post(&st, &tok, &route, &[("x-a", "alpha")]).await;
             assert_trap(&o, &format!("[{be}] {call} ({label}, action)"));
             let name = call.split('(').next().unwrap_or(call);
+            let body: serde_json::Value = serde_json::from_str(&o.text).expect("problem body");
+            let message = body["restact_failure"]["message"].as_str().unwrap_or_default();
             assert!(
-                o.text.contains(name) && o.text.contains("http=true") && !o.text.contains("backtrace"),
-                "[{be}] {call}: the detail names the call and http=true: {}",
+                message.contains(name) && message.contains("http=true") && !message.contains("backtrace"),
+                "[{be}] {call}: the message names the call and http=true: {}",
                 o.text
             );
             let route = deploy(&st, &tok, "function", "", &src, "t12s").await;
@@ -617,6 +619,17 @@ cell!(a_calling_verb_catches_a_callees_trap, |st, tok, be| {
     assert_trap(&post(&st, &tok, &bare, &[]).await, &format!("[{be}] an uncaught callee trap"));
 });
 
+// A `script-error` the callee really ended with is not mistaken for one the caller typed.
+cell!(an_uncaught_callee_script_error_stays_script_error, |st, tok, be| {
+    let kid = deploy(&st, &tok, "function", "", "function invoke(i){ throw new Error('callee-boom'); }", "sek").await;
+    let src = format!("function invoke(i){{ return compose('{kid}', ''); }}");
+    let caller = deploy(&st, &tok, "action", &format!("&calls={kid}"), &src, "sea").await;
+    let o = post(&st, &tok, &caller, &[]).await;
+    assert_eq!(o.status, StatusCode::UNPROCESSABLE_ENTITY, "[{be}] {}", o.text);
+    assert!(o.text.contains("script-error") && o.text.contains("callee-boom"), "[{be}] {}", o.text);
+    assert!(!o.text.contains("only the host may raise"), "[{be}] {}", o.text);
+});
+
 cell!(an_http_verb_catches_a_callees_trap, |st, tok, be| {
     let kid = deploy(&st, &tok, "function", "", "function invoke(i){ return request.method(); }", "t17k").await;
     let src = format!("function handle(i){{ try {{ compose('{kid}', ''); }} catch (e) {{ return {{body: 'caught:' + String(e.message)}}; }} return {{body: 'returned'}}; }}");
@@ -733,3 +746,339 @@ cell!(a_source_nested_deeper_than_the_parser_can_follow_is_422_invalid_source, |
     assert_eq!(r.status, StatusCode::UNPROCESSABLE_ENTITY, "[{be}] {}", r.text);
     assert!(r.text.contains("invalid-source"), "[{be}] {}", r.text);
 });
+
+// ---- relative Location and request.apiRoot() (features `verb-relative-location`, `request-api-root`) ----
+
+cell!(a_relative_location_is_resolved_against_the_route_and_the_resolved_value_is_sent, |st, tok, be| {
+    for (value, want) in [("orders/17", "/act/orders/17"), ("./orders:view", "/act/orders:view"), ("../../x", "/x")] {
+        let src =
+            format!("function handle(i){{ return {{status: 201, headers: {{Location: '{value}'}}, body: 'ok'}}; }}");
+        let route = http_action(&st, &tok, "", &src).await;
+        let o = post(&st, &tok, &route, &[]).await;
+        assert_eq!(o.status, StatusCode::CREATED, "[{be}] {value}: {}", o.text);
+        assert_eq!(o.header("location"), Some(want), "[{be}] {value}: {:?}", o.headers);
+    }
+    // The query of the request is part of the base: a bare fragment keeps it.
+    let src = "function handle(i){ return {status: 201, headers: {Location: '#f'}}; }";
+    let route = http_action(&st, &tok, "&request_query=q", src).await;
+    let o = send(&st, "POST", &format!("/act/{route}?q=1"), &tok, "application/json", b"{}".to_vec(), &[]).await;
+    assert_eq!(o.header("location"), Some(format!("/act/{route}?q=1#f").as_str()), "[{be}] {:?}", o.headers);
+});
+
+cell!(a_relative_location_the_rules_refuse_is_a_500_and_sends_no_location, |st, tok, be| {
+    for (what, value) in [
+        ("a colon in the first segment", "orders:view"),
+        ("dot segments that leave //", "..//evil.example/"),
+        ("an encoded slash", "%2F%2Fevil.example/"),
+        ("a space", "a b"),
+    ] {
+        let src = format!("function handle(i){{ return {{status: 201, headers: {{Location: '{value}'}}}}; }}");
+        let route = http_action(&st, &tok, "", &src).await;
+        let o = post(&st, &tok, &route, &[]).await;
+        assert_refused(&o, &format!("[{be}] {what}"));
+        assert!(o.header("location").is_none(), "[{be}] {what}: a refused value was sent: {:?}", o.headers);
+        if value == "orders:view" {
+            assert!(o.text.contains("./"), "[{be}] the detail names the ./ form: {}", o.text);
+        }
+    }
+    // A redirect still needs its grant, relative or not.
+    let route =
+        http_action(&st, &tok, "", "function handle(i){ return {status: 303, headers: {Location: 'x'}}; }").await;
+    assert_refused(&post(&st, &tok, &route, &[]).await, &format!("[{be}] 303 with no grant"));
+    let route = http_action(
+        &st,
+        &tok,
+        "&redirects=same-origin",
+        "function handle(i){ return {status: 303, headers: {Location: 'x'}}; }",
+    )
+    .await;
+    let o = post(&st, &tok, &route, &[]).await;
+    assert_eq!(o.status, StatusCode::SEE_OTHER, "[{be}] {}", o.text);
+    assert_eq!(o.header("location"), Some("/act/x"), "[{be}] {:?}", o.headers);
+});
+
+// The base of a frame that sees the synthetic request is the URL a request to its route would have, so an object
+// path holding `?` is encoded rather than read as the start of a query.
+cell!(a_composed_frame_resolves_a_relative_location_against_its_percent_encoded_route, |st, tok, be| {
+    let ns = uniq("t12e").replace('-', "");
+    let (kid, enc) = (format!("{ns}?q/c:kid"), format!("{ns}%3Fq/c:kid"));
+    let q = format!("verb={enc}&kind=function&lang=text/javascript&http=true&wall_ms=30000");
+    let src = "function invoke(i){ response.setHeader('Location', '..//x'); return 'ok'; }";
+    let r =
+        send(&st, "POST", &format!("/act/modules?{q}"), &tok, "text/javascript", src.as_bytes().to_vec(), &[]).await;
+    assert_eq!(r.status, StatusCode::CREATED, "[{be}] deploy {q}: {}", r.text);
+    let parent_src = format!("function handle(i){{ return {{body: 'c=' + compose('{kid}', '')}}; }}");
+    let parent = http_action(&st, &tok, &format!("&calls={enc}"), &parent_src).await;
+    let o = post(&st, &tok, &parent, &[]).await;
+    // One dot segment up from /act/<ns>%3Fq/ leaves /act//x, which stays under /act; read as a query it would be //x.
+    assert_eq!(o.status, StatusCode::OK, "[{be}] {}", o.text);
+    assert_eq!(o.text, "c=ok", "[{be}]");
+});
+
+cell!(request_api_root_is_act_in_the_root_frame_and_in_a_composed_frame, |st, tok, be| {
+    let route = http_action(&st, &tok, "", "function handle(i){ return {body: 'root=' + request.apiRoot()}; }").await;
+    let o = post(&st, &tok, &route, &[]).await;
+    assert_eq!(o.status, StatusCode::OK, "[{be}] {}", o.text);
+    assert_eq!(o.text, "root=/act", "[{be}]");
+    let kid = http_function(&st, &tok, "", "function invoke(i){ return request.apiRoot(); }").await;
+    let src =
+        format!("function handle(i){{ return {{body: 'p=' + request.apiRoot() + ';c=' + compose('{kid}', '')}}; }}");
+    let parent = http_action(&st, &tok, &format!("&calls={kid}"), &src).await;
+    let o = post(&st, &tok, &parent, &[]).await;
+    assert_eq!(o.status, StatusCode::OK, "[{be}] {}", o.text);
+    assert_eq!(o.text, "p=/act;c=/act", "[{be}] the composed frame answered /act");
+});
+
+// Negative: a verb that is not an HTTP verb has no request global to read the root from.
+cell!(request_api_root_in_a_non_http_verb_traps, |st, tok, be| {
+    let route =
+        deploy(&st, &tok, "action", "", "function invoke(i){ request.apiRoot(); return 'RAN_OK'; }", "t12r").await;
+    assert_trap(&post(&st, &tok, &route, &[]).await, &format!("[{be}] request.apiRoot() without http=true"));
+});
+
+/// An HTTP verb's repeat under the key of a running call is refused like any other action's.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_repeat_of_a_running_keyed_http_verb_is_request_in_flight() {
+    const HELD: &str = r#"function handle(i){ for (;;) { if (String(obj.getAt(obj.path(), "release")) === "1") break; } return {status: 200, body: "ran"}; }"#;
+    let Some(js) = runner() else { return };
+    for b in backends() {
+        let st = open(b.store.clone(), &js);
+        let tok = token("alice");
+        let route = http_action(&st, &tok, "&fuel=100000000000", HELD).await;
+        let object = route.split(':').next().unwrap().to_string();
+        let release = |v: &str| format!(r#"{{"release":"{v}"}}"#).into_bytes();
+        let uri = format!("/act/{object}");
+        let put = send(&st, "PUT", &uri, &tok, "application/json", release("0"), &[]).await;
+        assert!(put.status.is_success(), "[{}] setup: {}", b.name, put.text);
+
+        let idle = st.wasm_limiter.available_permits();
+        let first = {
+            let (st, tok, route) = (st.clone(), tok.clone(), route.clone());
+            tokio::spawn(async move { post(&st, &tok, &route, &[("idempotency-key", "k-http")]).await })
+        };
+        let t = std::time::Instant::now();
+        while st.wasm_limiter.available_permits() >= idle {
+            assert!(t.elapsed() < std::time::Duration::from_secs(20), "[{}] the verb never started", b.name);
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        // Bounded, so a repeat that ran the verb instead fails here rather than spinning on the latch.
+        let repeat = tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            post(&st, &tok, &route, &[("idempotency-key", "k-http")]),
+        )
+        .await;
+        let put = send(&st, "PUT", &uri, &tok, "application/json", release("1"), &[]).await;
+        assert!(put.status.is_success(), "[{}] release: {}", b.name, put.text);
+        let first = first.await.expect("first");
+        assert_eq!(first.status, StatusCode::OK, "[{}] {}", b.name, first.text);
+
+        let repeat = repeat.expect("the repeat must be answered while the first runs");
+        assert_eq!(repeat.status, StatusCode::CONFLICT, "[{}] {}", b.name, repeat.text);
+        assert!(repeat.text.contains(r#""restact_code":"request-in-flight""#), "[{}] {}", b.name, repeat.text);
+        assert_eq!(repeat.header("retry-after"), Some("1"), "[{}] {}", b.name, repeat.text);
+    }
+}
+
+/// (name, setup, site). N is the size: small in the control, past the script heap in the refused run.
+const STORE_SITES: [(&str, &str, &str); 4] = [
+    ("fill", "", "Array.prototype.fill.call({ length: N }, 'v')"),
+    ("concat", "var a = new Array(N).fill(1);", "a.concat(a, a)"),
+    ("splice", "var a = new Array(N).fill(1);", "a.splice(0, N)"),
+    ("JSON.parse", "var t = '[' + '0,0,0,'.repeat(N) + '0]'; t.charCodeAt(0);", "JSON.parse(t)"),
+];
+
+/// Reads kept one after another, with no call and no loop between them.
+const READS: usize = 4000;
+
+/// A verb that writes and logs just before `site`, then makes the host call `next`. Its writes go to a second object, `LEDGER`:
+/// without atomic invocation `obj.setAt` commits at the call, so such a write shows even when the verb fails later.
+fn store_site_src((_, setup, site, next): &Site, n: usize) -> String {
+    format!(
+        "const N = {n}; function invoke(i) {{ {setup} obj.setAt('LEDGER', 'before', '1'); log('at-the-site'); \
+         try {{ {site}; {next}; }} catch (e) {{ obj.setAt('LEDGER', 'caught', '1'); }} \
+         finally {{ obj.setAt('LEDGER', 'closed', '1'); }} return 'ok'; }}"
+    )
+}
+
+/// (name, setup, site, the host call after it).
+type Site = (&'static str, String, String, String);
+
+struct SiteHost {
+    name: String,
+    st: Arc<AppState>,
+    atomic: bool,
+    /// Whether the test sees the verb's log lines; an isolation worker writes its own.
+    logs_seen: bool,
+    /// Keeps the store's directory alive.
+    _keep: Box<dyn std::any::Any>,
+}
+
+/// The hosts the store-site cells run on: every storage backend in-process, and process isolation over the filesystem store.
+fn store_site_hosts(js: &str, atomic: bool) -> Vec<SiteHost> {
+    let mut hosts = Vec::new();
+    for b in backends() {
+        hosts.push(SiteHost {
+            name: format!("{} atomic={atomic}", b.name),
+            st: open_at(b.store.clone(), js, atomic),
+            atomic,
+            logs_seen: true,
+            _keep: Box::new(b),
+        });
+    }
+    let host = crate::tests::delegation_stamp_tests::host_binary().expect("restactd binary");
+    let dir = tempfile::tempdir().expect("tempdir");
+    let store: Arc<dyn Store> =
+        Arc::new(crate::store::FsStore::open(crate::store::fs_store_root(dir.path())).expect("FsStore"));
+    let mut inner = crate::wasm_exec::WasmtimeExecutor::new(store.clone()).expect("executor");
+    inner.set_atomic_invocation(atomic);
+    let data = Some(dir.path().to_str().expect("utf8").to_string());
+    let mut pe = crate::process_exec::ProcessExecutor::new(inner, data).expect("process executor");
+    pe.set_confinement(None);
+    pe.with_test_compile_child();
+    pe.set_exe(host);
+    let secret = Some(crate::tests::grants_tests::SECRET.to_vec());
+    let st = crate::tests::http_tests::mk_state(Arc::new(pe), secret, Default::default());
+    crate::bootstrap::bootstrap_js_runner(&st, js);
+    let mut st = Arc::try_unwrap(st).unwrap_or_else(|_| panic!("state already shared"));
+    st.store = store;
+    hosts.push(SiteHost {
+        name: format!("isolation atomic={atomic}"),
+        st: Arc::new(st),
+        atomic,
+        logs_seen: false,
+        _keep: Box::new(dir),
+    });
+    hosts
+}
+
+#[derive(Debug, PartialEq)]
+enum Fate {
+    Completed,
+    RefusedBefore,
+    /// Refused after the last statement before the site.
+    RefusedAtSite,
+}
+
+/// Runs the verb once and checks what every run must show: a completed one did all its host calls and saw no marker, and a
+/// refused one answers 507 `memory-limit` with no effect of `next`, no catch clause, no finally clause and, when atomic, no write.
+async fn run_site(h: &SiteHost, layer: &crate::telemetry::test_capture::CaptureLayer, site: &Site, n: usize) -> Fate {
+    let (at, tok) = (format!("[{}] {}, N = {n}", h.name, site.0), token("alice"));
+    let ledger = uniq("t1884l").replace('-', "");
+    let src = store_site_src(site, n).replace("LEDGER", &ledger);
+    let route = deploy(&h.st, &tok, "action", "&fuel=100000000000", &src, "t1884").await;
+    let logged = |what: &str| layer.events().iter().filter(|e| e.fields.values().any(|v| v.contains(what))).count();
+    let (at_site, reached) = (logged("at-the-site"), logged("reached-the-log"));
+    let o = post(&h.st, &tok, &route, &[]).await;
+    let (at_site, reached) = (logged("at-the-site") > at_site, logged("reached-the-log") > reached);
+    let mut stored = String::new();
+    for path in [ledger.as_str(), route.split(':').next().unwrap()] {
+        let r = get(&h.st, &tok, path, &[]).await;
+        match r.status {
+            StatusCode::OK => stored.push_str(&r.text),
+            s => assert_eq!(s, StatusCode::NOT_FOUND, "{at}: {path}: {}", r.text),
+        }
+    }
+    if o.status == StatusCode::OK {
+        assert!(stored.contains("before") && stored.contains("closed"), "{at}: {stored}");
+        assert!(!stored.contains("caught") && !stored.contains("unknown"), "{at}: {stored}");
+        let logs = site.3.starts_with("log(");
+        assert!(if logs { reached || !h.logs_seen } else { stored.contains("after") }, "{at}: no host call: {stored}");
+        return Fate::Completed;
+    }
+    assert_eq!(o.status, StatusCode::INSUFFICIENT_STORAGE, "{at}: {}", o.text);
+    assert!(o.text.contains("memory-limit"), "{at}: {}", o.text);
+    for k in ["after", "caught", "closed", "unknown"] {
+        assert!(!stored.contains(k), "{at}: {k} was stored after the refusal: {stored}");
+    }
+    assert!(!reached, "{at}: the log call was reached after the refusal");
+    assert!(!h.atomic || stored.is_empty(), "{at}: an atomic invocation committed: {stored}");
+    assert!(h.atomic || !at_site || stored.contains("before"), "{at}: the write before the site was lost: {stored}");
+    // Only an atomic run under isolation shows neither the write nor the log line; its caller reuses a size known from the others.
+    let blind = h.atomic && !h.logs_seen;
+    if at_site || stored.contains("before") || blind {
+        Fate::RefusedAtSite
+    } else {
+        Fate::RefusedBefore
+    }
+}
+
+fn capture_guest_log() -> (crate::telemetry::test_capture::CaptureLayer, tracing::subscriber::DefaultGuard) {
+    use tracing_subscriber::layer::SubscriberExt;
+    crate::telemetry::test_capture::keep_callsite_registry_in_many_mode();
+    let layer = crate::telemetry::test_capture::CaptureLayer::new();
+    let guard = tracing::subscriber::set_default(tracing_subscriber::registry().with(layer.clone()));
+    tracing::callsite::rebuild_interest_cache();
+    (layer, guard)
+}
+
+/// A refused allocation in a builtin that stores many values ends the call: 507, and nothing after it has an effect.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_refused_allocation_in_a_store_site_is_507_and_commits_nothing() {
+    let Some(js) = runner() else { return };
+    let (layer, _g) = capture_guest_log();
+    for h in [false, true].into_iter().flat_map(|atomic| store_site_hosts(&js, atomic)) {
+        for (name, setup, site) in STORE_SITES {
+            let next = "obj.setAt('LEDGER', 'after', typeof r)".to_string();
+            let site = (name, setup.to_string(), format!("var r = {site}"), next);
+            assert_eq!(run_site(&h, &layer, &site, 8).await, Fate::Completed, "[{}] {name}", h.name);
+            assert_eq!(run_site(&h, &layer, &site, 1_000_000).await, Fate::RefusedAtSite, "[{}] {name}", h.name);
+        }
+    }
+}
+
+/// Bisects the filler to a size refused at the site with 32 KiB more room as well: the site's own values are what did not
+/// fit, not the host call after them.
+async fn filler_refused_at_site(
+    h: &SiteHost,
+    layer: &crate::telemetry::test_capture::CaptureLayer,
+    site: &Site,
+) -> usize {
+    let (mut lo, mut hi) = (8usize, 1usize << 26);
+    while hi - lo > 1024 {
+        let n = lo + (hi - lo) / 2;
+        match run_site(h, layer, site, n).await {
+            Fate::Completed => lo = n,
+            Fate::RefusedBefore => hi = n,
+            Fate::RefusedAtSite => match run_site(h, layer, site, n - ROOM).await {
+                Fate::RefusedAtSite => return n,
+                _ => lo = n,
+            },
+        }
+    }
+    panic!("[{}] {}: no filler was refused at the site ({lo}..{hi})", h.name, site.0);
+}
+
+const ROOM: usize = 32 * 1024;
+
+/// Sites whose own values are small meet the refusal only in a nearly full heap. A read of a BigInt typed array does not check
+/// for it (ADR-0179 D9), so its `next` tries to hand the value to the host: no write, log line or handler has an effect.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_refused_small_allocation_is_507_and_no_later_host_call_has_an_effect() {
+    let Some(js) = runner() else { return };
+    let (layer, _g) = capture_guest_log();
+    let reads: String = (0..READS).map(|i| format!("k[{i}]=b[0];")).collect();
+    let kind = format!("typeof k[{}]", READS - 1);
+    let big = format!("var b = new BigUint64Array([2n ** 63n]), k = new Array({READS}).fill(0), f = 'x'.repeat(N);");
+    let set =
+        "var s = ['0x' + 'f'.repeat(240000)], a = new BigInt64Array(1); s[0].charCodeAt(0); var f = 'x'.repeat(N);";
+    let sites: [Site; 4] = [
+        ("typed-array set", set.into(), "a.set(s)".into(), "obj.setAt('LEDGER', 'after', '1')".into()),
+        ("BigInt read, obj.setAt", big.clone(), reads.clone(), format!("obj.setAt('LEDGER', 'after', {kind})")),
+        ("BigInt read, obj.set", big.clone(), reads.clone(), format!("obj.set('after', {kind})")),
+        ("BigInt read, log", big, reads, format!("log('reached-the-log ' + {kind})")),
+    ];
+    let mut fillers = Vec::new();
+    for h in [false, true].into_iter().flat_map(|atomic| store_site_hosts(&js, atomic)) {
+        for (i, site) in sites.iter().enumerate() {
+            let at = format!("[{}] {}", h.name, site.0);
+            assert_eq!(run_site(&h, &layer, site, 8).await, Fate::Completed, "{at}");
+            if fillers.len() == i {
+                fillers.push(filler_refused_at_site(&h, &layer, site).await);
+            }
+            for n in [fillers[i], fillers[i] - ROOM] {
+                assert_eq!(run_site(&h, &layer, site, n).await, Fate::RefusedAtSite, "{at}, filler {n}");
+            }
+            eprintln!("{at}: refused at the site with filler {}", fillers[i]);
+        }
+    }
+}

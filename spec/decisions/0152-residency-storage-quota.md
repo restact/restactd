@@ -9,6 +9,8 @@ summary: >-
 ---
 # ADR-0152 — Per-owner storage residency quota (restactd#183)
 
+Amended by [ADR-0208](0208-verb-side-object-delete.md) (2026-12-20): a verb's `delete`/`delete-at` and `remove-bytes`/`remove-bytes-at` follow D3 unchanged; no change of rule.
+
 Proposed 2026-11-07, from the design for restactd#183. Chris Byrd decided its four open questions
 (Q1 to Q4) on restactd#183 on 2026-11-05; the design they were answered against was lost, so the
 options are reconstructed below. Builds on ADR-0151 (#722, PR #1180). Nathan Byrd approved the
@@ -144,14 +146,17 @@ cannot pin unbounded superseded bytes by rewriting one path in a loop.
 `through − credit` is the tree's net change plus what it superseded, which is ruling B. Every byte
 the tree writes through stays pinned until the tree ends (ADR-0151 D3), so it stays in `through`
 until then, except while it is the committed blob of its path, which `held` already counts. A frame
-takes a path's length out of `through` only when its write of that path actually lands (the row
-read back after the commit names the frame's blob; the frame's success is not enough), and a later
+takes a path's length out of `through` only when its write of that path actually lands (the write
+stored the frame's blob; the frame's success is not enough), and a later
 write in the tree that replaces a blob the tree committed puts that length back. A conditional-mode
 `set-bytes-at` commits at the call, so it reads `through(o) − credit(o)` and records nothing except
 that put-back. The ledger is
 advisory and can drift under composition; the commit is exact, and a guest that passes the call and
 loses at commit is answered as ADR-0129 D4 answers a count loss: the invocation's writes are
-discarded and the caller gets `429 quota`.
+discarded and the caller gets `429 quota`. A lifecycle hook fired inside an invocation is also
+checked against the bytes the calls that fired it have staged and not stored, for the owner of the
+row it writes, less what they replace and never below zero. What the hook stores or removes replaces
+the credit those calls hold on that path.
 
 A data-plane or embedding-API `PUT` checks `held(o) − charge(stored row) + len` under the object
 lock, after the write gates and ADR-0129's admission (count, then ancestry probe), before its bytes
@@ -287,5 +292,5 @@ refused on the other, freed by a delete there).
 - `host/src/quota.rs`, `host/src/store.rs` (`RowKey`, `put_row`, `ObjectQuotaRefusal`),
   `host/src/pg/store.rs` (`write_rows`, `delete_attrs`), `host/src/wasm_exec.rs` (`CallStack`,
   `stage_bound_blob`, `buffer_foreign_blob`), `host/src/wasm_exec/data.rs`
-  (`object_put_blob_pending`, `free_path_answer`), `host/src/data_plane.rs`,
-  `host/src/process_exec.rs`.
+  (`object_put_blob_pending`), `host/src/wasm_exec/creation.rs` (`hidden_answer`),
+  `host/src/data_plane.rs`, `host/src/process_exec.rs`.

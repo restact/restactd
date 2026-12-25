@@ -300,8 +300,9 @@ verb that declares `application/octet-stream`.
 **Recommended change:** an undeclared body carries a marker (a response header, or no `Content-Type`), so a client can
 tell "the verb did not say" from "the verb said opaque bytes".
 
-**Interim workaround:** the bridge classifies both by content: JSON, then UTF-8 text, then a base64 blob typed
-`application/octet-stream`. It is lossless either way: the text block is the exact body, and a blob carries the exact bytes.
+**Interim workaround:** the bridge treats both alike: neither is JSON, a UTF-8 body is text, and anything else is a base64
+blob typed `application/octet-stream`. It is lossless either way. What is left of the gap: UTF-8 text from a verb that declares
+`application/octet-stream` is text here and a blob at the host's `/mcp`.
 
 ## (m) No way for a caller to learn which verbs are its own — PENDING (the restactd host side, restact/restact#222; the draft merged in restact/restact#241)
 
@@ -310,3 +311,18 @@ tell "the verb did not say" from "the verb said opaque bytes".
 **Recommended.** A per-route boolean on the discovery entry, `ownedByCaller`, with the feature token `verb-owned-by-caller`, listing every definition the caller may execute, anonymous false.
 
 **Interim.** The bridge reads that member and token (constants in `cli/src/mcp/foreign.rs`) and fails closed without them: every stateful action is foreign, so a host that sends no marker needs `RESTACT_MCP_FOREIGN_ACTIONS=allow`. The shadow race and an inherited verb's false positive wait for the host's pin (#390).
+
+## (n) A script's default `produces` is indistinguishable from a declared one — OPEN
+
+**Needed:** an options redeploy re-declares a verb from its descriptor (DESIGN.md D23), and `restact deploy` warns about
+the options a redeploy clears. For a JavaScript or Python verb with no declared type the descriptor shows
+`produces: application/json`, the same as for a verb that declares it.
+
+**Recommended change:** none asked for. A member that says the type is a default would be exact, at the cost of a new
+public member in every descriptor.
+
+**Interim workaround:** the client takes exactly `application/json` on a script verb for the default. When the new code is a
+script too, the bridge does not send it back (nor in `http_produces`) and `restact deploy` does not warn. A declared
+`application/json` is lost on such a redeploy. The script's answers stay the same. A component that later replaces the
+script, or is saved as an override at a child path, answers its own default type, and an HTTP one gets
+`500 invalid-verb-response` when it sets `application/json` without declaring it.

@@ -101,17 +101,18 @@ fn given(arguments: Option<&JsonObject>, key: &str) -> bool {
 }
 
 /// `Some(tool error)` when `arguments` carry `if_match` and `name` has no route that
-/// enforces it, or carry `if_none_match` and `name` is not `deploy_verb` (create-only is
-/// `POST /act/modules`'s alone). Checked at call time by every built-in dispatcher.
+/// enforces it, or carry `if_none_match` and `name` is neither `deploy_verb` nor `put_object`,
+/// the two writes that can be create-only. Checked at call time by every built-in dispatcher.
 pub(crate) fn if_match_refusal(name: &str, arguments: Option<&JsonObject>) -> Option<CallToolResult> {
     if given(arguments, "if_match") && if_match_tokens(name).is_none() {
         return Some(if_match_unenforced(&format!("'{name}'")));
     }
-    if given(arguments, "if_none_match") && name != crate::mcp::tools::DEPLOY_VERB_TOOL_NAME {
+    use crate::mcp::tools::{DEPLOY_VERB_TOOL_NAME, PUT_OBJECT_TOOL_NAME};
+    if given(arguments, "if_none_match") && name != DEPLOY_VERB_TOOL_NAME && name != PUT_OBJECT_TOOL_NAME {
         return Some(option_unsupported(
             "if_none_match",
             "If-None-Match",
-            &format!("'{name}' (it is create-only for deploy_verb)"),
+            &format!("'{name}' (it is create-only for deploy_verb and put_object)"),
         ));
     }
     None
@@ -191,8 +192,12 @@ pub(crate) fn check_get_blob_args(arguments: Option<&JsonObject>, gates: &Gates)
 /// Which gated tools the catalog lists. `any_host` answers "does at least one host
 /// advertise this feature token" (the registration tools need the host's own feature as
 /// well as the flag).
-pub(crate) fn tools_for(gates: &Gates, docs: &[&DiscoveryDoc], multi_host: bool, host_names: &[&str]) -> Vec<Tool> {
-    let any_host = |token: &str| docs.iter().any(|d| d.service.has_feature(token));
+pub(crate) fn tools_for(
+    gates: &Gates,
+    any_host: &dyn Fn(&str) -> bool,
+    multi_host: bool,
+    host_names: &[&str],
+) -> Vec<Tool> {
     let mut out = vec![
         read_tool(
             GET_VERB,

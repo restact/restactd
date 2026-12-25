@@ -13,8 +13,11 @@ curl -gsS "$BASE/act/docs/page"        # → {"title":"Hello","body":"…"}
   (feature `put-null-removes`; same authority as setting it). Values are **typed** (feature `typed-values`): a string, number, boolean, array or object is stored and returned as sent; a top-level `null` removes. Numbers are I-JSON (finite, whole numbers within ±(2^53−1), else `400`), nesting is capped at 64 levels, and `filter=k=5` matches both `"5"` and `5`.
 - `GET` returns the properties the caller may read; an object with no stored
   data is `404`.
+- A plain `GET`, `PUT` or `DELETE` takes no query parameter (`DELETE` takes `_cascade`, see below): `?zz=1` is `400` once the caller is authorized, so a
+  link with a cache-busting or tracking parameter fails. A `:get` HTTP accessor with `*` in `request_query` accepts it.
 - Per-property write ACLs and `final` (write-once) are honored per field.
-- Caps: ~1024 properties / ~1 MiB per object (`413` beyond); a JSON document over ~1M values or ~65k objects is `400`; writes are metered
+- Inherited values and used defaults a caller may read are bounded at 32 MiB parsed per read: past that, `GET`/`HEAD` and a write with `If-Match` answer `507` `memory-limit`. A bound verb is not refused: each `get` resolves its value when asked, and repeated gets may then see a concurrent write. A `runs_as=owner` verb, a verb it composes, a hook or a firing reads an inherited value each time it asks.
+- Caps: ~1024 properties / ~1 MiB / 24 MiB once parsed (the host's estimate of memory) per object (`413` beyond); a JSON document over ~1M values or ~65k objects is `400`; writes are metered
   against the per-tenant quota.
 
 ## Ownership: first-writer-owns
@@ -48,7 +51,7 @@ curl -gsS -X PUT -H 'Content-Type: application/json' \
 ```
 
 Any other `$`/`@` field in a `PUT` → `400` (reserved). An object path with a `.` or `..` segment
-(literal or `%2e`) is `400 invalid-input` on every data-plane method and on `:verb` calls, and so is a path longer than 1024 bytes after decoding (the detail names the cap, never the path). A path containing `%00`, or a string or member name holding U+0000 in a stored value or JSON body, is `400 invalid-input` too. `shared`-scoped
+(literal or `%2e`) is `400 invalid-input` on every data-plane method and on `:verb` calls, and so is a path longer than 1024 bytes after decoding (the detail names the cap, never the path). Creating an object with more than 32 path segments is `400 invalid-input`; one already stored deeper stays usable. A path containing `%00`, or a string or member name holding U+0000 in a stored value or JSON body, is `400 invalid-input` too. `shared`-scoped
 properties are not writable through the data plane (`403`) — they change via a
 verb's `object.set`.
 
@@ -64,8 +67,8 @@ Both headers work the same on JSON values, binary values (the `ETag` is opaque, 
 A caller who may read an object but not write or delete it gets `403`, never `412` or `400`. A caller
 who may not read an existing object is answered as if it were absent: `GET` and `DELETE` are the plain
 `404`, and a `PUT` to it gets the answer the same `PUT` gets at an absent path (the creation rules' `403`
-or `404` where they refuse it, then the outcome of any `If-Match` / `If-None-Match` against nothing, else
-`404` with nothing written). A `PUT` to a path with nothing stored creates
+or `404` where they refuse it, then the outcome of any `If-Match` / `If-None-Match` against nothing, then
+`413` `object-too-large` where the write alone is over a per-object cap, `429` `quota` where you are at the object limit, `409` `ancestor-claim`, else `404` with nothing written). A `PUT` to a path with nothing stored creates
 the object, subject to the creation rules; on a readable object the caller cannot delete, `DELETE` is `403`. `If-Match` (a list or `*`) is always `412` for a caller who may write the object but not read it, since they hold no `ETag`. On a secrets mount a `PUT` of a
 reference's members takes these preconditions as usual, but `DELETE` accepts only `If-None-Match: *` (`412` when the
 reference exists; `If-Match` is `400`).
@@ -88,7 +91,7 @@ curl -gsS "$BASE/act/users/alice/avatar" -o got.png    # bytes + stored type + E
 ```
 
 - Over the server's blob cap → `413`.
-- A binary value and JSON properties sit side by side on one object: a binary `PUT` leaves the properties, a JSON `PUT` leaves the binary value, and `GET` serves the binary value when one is stored. A compiled verb can write one too (`set-bytes` / `set-bytes-at`, feature `object-binary-write`), authorized as a binary `PUT` by the principal the verb runs as; a JSON media type is `invalid-input`, over the size cap `object-too-large`, over the storage quota `quota`. Script verbs can read but not write.
+- A binary value and JSON properties sit side by side on one object: a binary `PUT` leaves the properties, a JSON `PUT` leaves the binary value, and `GET` serves the binary value when one is stored. The per-object caps count the properties and the small reference to the bytes together, so a binary write can be `413` `object-too-large` too. A compiled verb can write one too (`set-bytes` / `set-bytes-at`, feature `object-binary-write`), authorized as a binary `PUT` by the principal the verb runs as; a JSON media type is `invalid-input`, over the size cap `object-too-large`, over the storage quota `quota`. Script verbs can read and remove (`remove-bytes`) but not write. A verb can also delete an object (`delete` / `delete-at`, feature `object-delete`) with a data-plane `DELETE`'s authority.
 - A binary write (`PUT` or a verb's `set-bytes`) fires the same lifecycle hooks and events as a JSON write (`onCreate` new, `onChange` existing), payload unchanged and without the bytes; a refused write fires nothing.
 - A store error reading a binary value → `503` (never `404`); a `$blob` reference whose bytes are missing or corrupt → `500`. A verb's `get-bytes`, `get`, `get-at`, `shape` and `shape-at` fail with the same status on a store fault. A read that keeps losing a race with an overwrite of the same object, or a binary write whose bytes were reclaimed before it committed, is `503` (retry). Bytes are deleted once no object references them.
 - A body-inspecting proxy in front of the host must read bodies the same way; see "Running behind a filtering proxy" in the host's `docs/operate/production.md`.
@@ -97,7 +100,9 @@ curl -gsS "$BASE/act/users/alice/avatar" -o got.png    # bytes + stored type + E
   `invocation-write-scope`, and refuses it on a host without that feature when a listed accessor is another principal's; `allow` turns
   this off. `RESTACT_MCP_WRITE_SCOPE` (unset by default; `none` or one to 16 path prefixes) sends the scope on every data and verb
   call, whoever owns the verb (where both settings apply, the narrower wins), and refuses the deploy, verb-management and registration tools; a host without
-  `invocation-write-scope` is refused.
+  `invocation-write-scope` is refused. Their `idempotency_key` counts only when such an accessor serves the write; a plain
+  write ignores it. `put_object` takes `if_none_match: "*"` to create only (`412` if the object exists; needs
+  `conditional-requests`).
 - **Through the MCP bridge** (when the operator set `RESTACT_MCP_FILE_ROOT`; needs
   `binary-values`): `put_blob {path, file, content_type}` uploads a file and
   `get_blob {path, file, overwrite?, inline?}` saves one, returning
@@ -126,16 +131,19 @@ curl -gsS "$BASE/act/users/alice/avatar" -o got.png    # bytes + stored type + E
 
 `DELETE /act/<obj>` removes the object (`$policy.delete` gated, default
 owner-only). Under `strict` binding (`service.objectBinding`) the delete **cascades to every verb anchored at the object**
-(bound to it, or an `{id}` pattern beneath it); it is all-or-nothing, `403` unless you may manage (own) every one.
+(bound to it, or an `{id}` pattern beneath it); it is all-or-nothing, `403` (`404` if you cannot read the object) unless you could remove every one directly: `manage` on the verb, plus owning and writing the object.
+While one of them runs as its owner or has the invoker grant, the delete is `409` `object-binding` and removes nothing. `restact_blocking_verbs` lists those (at most 16). `DELETE /act/<verb>/code` each, then delete the object.
 
-Under policy inheritance, deleting a marked anchor (`$policy.inherit: true`) needs the authority that sets its `$policy` (`403`, or `404` if you cannot read it), and is `409` `governing-anchor` while a stored object below it takes its policy from it (not retryable as is). Exits: delete those descendants, give each its own `$policy`, or un-mark the anchor and then delete it. A write that creates an object with no `$policy` below an anchor, removes a `$policy` there or un-marks a nested anchor is `409` `conflict`, storing nothing, if the anchor changed during the write (with governed creation on and no anchor left, a creation or a `$policy` removal gets that rule's `403` instead): before sending the write again, confirm that the anchor is still there and marked (`?meta=policy&raw=1`, answered to whoever may set its `$policy`; a plain `GET` does not show the mark), since with no marked anchor above, the object is stored with no inherited policy.
+To delete data and no code, check that discovery lists `delete-refuse-cascade`, then send `DELETE /act/<obj>?_cascade=refuse`: it is `409` `object-binding`, removing nothing, while any verb would go (all listed, at most 16). Without the token do not send it: the server may ignore it and delete the verbs. On a verb property (`DELETE /act/<obj>:<verb>/code`) it is `400`, whatever its value.
+
+Under policy inheritance, deleting a marked anchor (`$policy.inherit: true`) needs the authority that sets its `$policy` (`403`, or `404` if you cannot read it), and is `409` `governing-anchor` while a stored object below it takes its policy from it (not retryable as is). Exits: delete those descendants, give each its own `$policy`, or un-mark the anchor and then delete it. A write that creates an object with no `$policy` below an anchor, removes a `$policy` there or un-marks a nested anchor is `409` `conflict`, storing nothing, if the anchor changed during the write (with governed creation on and no anchor left, a creation or a `$policy` removal gets that rule's `403` instead): before sending the write again, confirm that the anchor is still there and marked (`?meta=policy&raw=1`, answered to whoever may set its `$policy`; a plain `GET` does not show the mark), since with no marked anchor above, the object is stored with no inherited policy. With authentication configured, a creation can also be `409` `conflict` when a parent path changed while it was in progress; send it again.
 
 ## Accessor dispatch (check `service.accessorDispatch`)
 
 When enabled and an accessor verb is deployed on the object (`:get`, `:list`,
 `:update`, `:set`, `:create`, `:delete`), a bare-object CRUD request dispatches
 to it instead of serving stored data — so `GET /act/feed` may run `feed:get`.
-On a secrets-mount path no method dispatches to an accessor. The value is write-only and never set by `PUT` (a `value` member is `400`): send it to the server's verb, `POST /act/<path>:seal` with `{"value": "...", "ifVersion": "N"}` (`ifVersion` optional, `"0"` = no value yet), which answers `{"version": "N"}`. **Before sending a secret, take the route from discovery and check its `sourceMediaType` is `application/x-native`**: `seal` at any other depth is an ordinary verb someone else may own. Read the value from stdin (`jq -Rs '{value: rtrimstr("\n")}' < file | restact call <path>:seal -`), never from an argument, and never through a model: `restact mcp` and `/mcp` do not call it. After a `5xx` on a rotation the new value may already be in use; retry. A creating `PUT` there may carry its own `$policy` only if `read`, `write` and `delete` each admit just `owner` (a `read` list left out or empty takes the public default, so it is broader; an `inherit` mark is not judged); otherwise `400` `invalid-input` and nothing is created. With no `$policy` it is born owner-only.
+On a secrets-mount path no method dispatches to an accessor. Nothing can be written below a slot (`invalid-input`: `400` from the data plane, `422` from a verb that does not handle it): what is there can be read and deleted, and a slot's own other members are written with `PUT`. The value is write-only and never set by `PUT` (a `value` member is `400`): send it to the server's verb, `POST /act/<path>:seal` with `{"value": "...", "ifVersion": "N"}` (`ifVersion` optional, `"0"` = no value yet), which answers `{"version": "N"}`. **Before sending a secret, take the route from discovery and check its `sourceMediaType` is `application/x-native`**: with the mount set, `seal` at any other path is `404` `not-found`, but on a host without `secrets-management` it is an ordinary verb someone else may own. Read the value from stdin (`jq -Rs '{value: rtrimstr("\n")}' < file | restact call <path>:seal -`), never from an argument, and never through a model: `restact mcp` and `/mcp` do not call it. After a `5xx` on a rotation the new value may already be in use; retry. A creating `PUT` there may carry its own `$policy` only if `read`, `write` and `delete` each admit just `owner` (a `read` list left out or empty takes the public default, so it is broader; an `inherit` mark is not judged); otherwise `400` `invalid-input` and nothing is created. With no `$policy` it is born owner-only. A `write` grant in a reference's own `$policy` lets the grantee seal it and set its members without `read`, even under a policy anchor that does not admit them (the grant reaches past the anchor, and tells the grantee the reference exists); under an anchor only its owner creates a reference or sets `$policy`.
 
 An accessor is not a read boundary: its `execute` policy governs only the method it serves, so `get-at`, `query`, the `GET /act` listing, subscriptions, `?meta=` and `readers:` still read under the object's `$policy`. Set `$policy` (or sit under a governing anchor) to keep data private. Deploying a `get`/`list` accessor, or a `PUT …/policy` on one, whose `execute` is narrower than the read it fronts answers with `Restact-Warning: accessor-read-boundary;verb=<get|list>;target=<object|instance>`; it is advisory, and silence does not prove the data is private.
 If a data read returns something computed rather than what you `PUT`, an

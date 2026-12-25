@@ -20,6 +20,7 @@
 //!
 //! Run with `RESTACT_REQUIRE_JS=1 cargo test -p restactd --test serial_delegation_native -- adr0109_actor_native::`.
 
+use crate::kill_on_drop::SpawnOwned;
 use std::io::{Read, Write};
 use std::process::{Command, Stdio};
 use std::sync::{Arc, Mutex};
@@ -147,7 +148,7 @@ fn a_native_verbs_actor_is_delegated_and_only_real_actor_names_it() {
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
     let warm = shared_compile_cache::first_compile_lock(&cmd, &shared_compile_cache::env_runners(&cmd));
-    let mut child = cmd.spawn().expect("spawn child host");
+    let mut child = cmd.spawn_owned().expect("spawn child host");
     let (out, t1) = drain(child.stdout.take().unwrap());
     let (err, t2) = drain(child.stderr.take().unwrap());
     let port = wait_for_bound_port(&mut child, &out, &err, Duration::from_secs(90));

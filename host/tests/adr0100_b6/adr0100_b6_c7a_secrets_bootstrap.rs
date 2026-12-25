@@ -115,7 +115,7 @@
 //! | `secrets.rs:471-473` (flattened) `"fatal: RESTACT_SECRETS_URL='{u}' has an unrecognized scheme (expected file: or http(s)://, ADR-0087)"` | ERROR | `TARGET_SECRETS` | NO | `fatal:` + `exit(1)`; `{u}` is the operator's own raw env value (Finding 2). |
 //! | `secrets.rs:493-497` (flattened, `#[cfg(feature = "openbao")]`) `"fatal: RESTACT_SECRETS_URL selects the OpenBao backend, but RESTACT_SECRETS_TOKEN_FILE is not set (ADR-0087 D3) — the backend credential is a token FILE, never inline env"` | ERROR | `TARGET_SECRETS` | NO | `fatal:` + `exit(1)`; fully static. |
 //! | `secrets.rs:504-505` (flattened, `#[cfg(feature = "openbao")]`) `"fatal: cannot open the OpenBao secrets backend at RESTACT_SECRETS_URL={url} (RESTACT_SECRETS_TOKEN_FILE={token_file}): {e}"` | ERROR | `TARGET_SECRETS` | NO | `fatal:` + `exit(1)`; `{url}` operator env (Finding 2); `{token_file}` operator env (the FILE PATH only -- the token VALUE itself is held only as `Zeroizing<String>` and never reaches this or any other message); `{e}` is `OpenBaoSecretsBackend::open`'s error -- `parse_openbao_url` (host text, echoes `{url}` again) or `read_token_file` (host text: permission/UTF-8/empty-file messages naming the SAME known path, never the token bytes). |
-//! | `secrets.rs:511` `"fatal: RESTACT_SECRETS_URL OpenBao backend failed its boot check: {e}"` | ERROR | `TARGET_SECRETS` | NO | `fatal:` + `exit(1)`; `{e}` is `ping()`'s error via `map_ureq_err` -- Findings 1 and 2 above. `#[cfg(feature = "openbao")]`. |
+//! | `secrets.rs:511` `"fatal: RESTACT_SECRETS_URL OpenBao backend failed its boot check: {e}"` | ERROR | `TARGET_SECRETS` | NO | `fatal:` + `exit(1)`; `{e}` is `ping()`'s error: a status through `map_ureq_err`, a transport error with the redacted address added -- Findings 1 and 2 above. `#[cfg(feature = "openbao")]`. |
 //! | `secrets.rs:658-660` `"secrets-audit: op={op} path={object_path} principal={principal} outcome={outcome} ts={}"` (arg: `crate::store::now_unix()`) | INFO | **`TARGET_GUEST_AUDIT_SECRETS`** = `"restact.guest.audit.secrets"` (new; rule 8 -- see "Ruling" below) | NO | D8's metadata-only audit record -- "everything else" (rule 2: neither a `fatal:`/`error:` failure report nor a `warning:` degraded-condition line; it fires on EVERY outcome, `ok` included). `object_path`/`principal` are traced next; `path={object_path}` is the concrete object path the caller asked to mount, which is why this rides a `restact.guest.`-prefixed target rather than a plain host one. |
 //! | `bootstrap.rs:125-126` `"warning: JS runner at {path} sha256 is {actual} but RESTACT_JS_RUNNER_SHA pins {expected}; refusing to register (JavaScript tier disabled)"` | WARN | `TARGET_BOOT` (reused) | NO | Degraded (refuses, tier stays off), not itself the failure report of an operation that was attempted; `{path}` operator env; `{actual}`/`{expected}` are host-computed sha256 hex digests. |
 //! | `bootstrap.rs:133` `"warning: could not register JS runtime from {path}: {e}"` | WARN | `TARGET_BOOT` | NO | `{path}` operator env; `{e}` is `register_script_runtime`'s `DeployError` -- traced to `compile_code`'s wasmtime COMPONENT-validation error only (`check_imports`/`put_blob` are the only other `?`-propagated calls in that function, both host text) -- `register_script_runtime` never calls `run_runtime`, so `InvokeError::Guest` can NEVER reach this site (confirmed live below: `"invalid component: failed to parse WebAssembly module: <wasmparser cause>"`, the engine's error chain, control characters made spaces and format characters dropped, capped at 512 characters; for a non-wasm file it quotes that file's first four bytes, and the file is the operator's own artifact, so it stays a HOST target). **Not "always fixed", corrected per the review m-6**: `compile_code`'s `DeployError::DisallowedImport(name)` arm Displays `"disallowed import: {name}"`, where `name` is the WASM COMPONENT's OWN import name (confirmed live below: `disallowed import: c7ar:sentinel/evil@0.1.0`) -- still ruled a HOST target (these are operator-configured artifacts and the mechanism is host validation, not guest output, matching cluster 6's `TARGET_AUTH`/`Jwks` precedent), and `Display` cleans the name (control and format characters dropped), so no line can be forged this way. |
@@ -176,6 +176,7 @@ fn http() -> ureq::Agent {
     ureq::Agent::config_builder().http_status_as_error(false).proxy(None).build().into()
 }
 
+use crate::kill_on_drop::{KillOnDrop, SpawnOwned};
 use crate::site_pin;
 
 use crate::private_tempdir;
@@ -183,7 +184,7 @@ use crate::private_tempdir;
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::PathBuf;
-use std::process::{Child, Command, Stdio};
+use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -254,7 +255,7 @@ fn has_json_message_masked(stderr: &str, expected: &str) -> bool {
 }
 
 struct HostProc {
-    child: Child,
+    child: KillOnDrop,
     base: String,
     log: Arc<Mutex<Vec<u8>>>,
     _data: tempfile::TempDir,
@@ -282,7 +283,7 @@ impl HostProc {
             cmd.env(k, v);
         }
         let warm = shared_compile_cache::first_compile_lock(&cmd, &shared_compile_cache::env_runners(&cmd));
-        let mut child = cmd.spawn().expect("spawn restactd");
+        let mut child = cmd.spawn_owned().expect("spawn restactd");
         let stdout = child.stdout.take().expect("piped stdout");
         let stdout_log = Arc::new(Mutex::new(Vec::new()));
         let stdout_log2 = stdout_log.clone();
@@ -416,7 +417,7 @@ fn run_to_exit(extra_env: &[(&str, &str)], deadline: Duration) -> (Option<i32>, 
         cmd.env(k, v);
     }
     let _first_compile = shared_compile_cache::first_compile_lock(&cmd, &shared_compile_cache::env_runners(&cmd));
-    let mut child = cmd.spawn().expect("spawn restactd");
+    let mut child = cmd.spawn_owned().expect("spawn restactd");
     let mut stderr_pipe = child.stderr.take().expect("piped stderr");
     let log = Arc::new(Mutex::new(Vec::new()));
     let log2 = log.clone();
@@ -1153,8 +1154,7 @@ fn b6c7a_openbao_ping_unreachable_fatal_byte_pinned_os_error_masked() {
     );
     assert_eq!(code, Some(1), "stderr:\n{stderr}");
     let expected = format!(
-        "{}openbao: http://localhost:1/v1/auth/token/lookup-self: Connection Failed: Connect \
-         error: Connection refused (os error #)",
+        "{}openbao: http://localhost:1/v1/auth/token/lookup-self: io: Connection refused (os error #)",
         openbao_ping_failed_prefix()
     );
     let masked: Vec<String> = stderr.lines().map(mask_os_error_code).collect();
@@ -1457,6 +1457,30 @@ fn sec_m1_openbao_metadata_parse_arm_never_echoes_the_response_body_into_the_503
     stub.stop_and_join();
 }
 
+/// The boot error names the OpenBao address; the runtime 503 `detail` is read by any caller, so it
+/// must not.
+#[cfg(feature = "openbao")]
+fn sec_openbao_runtime_transport_error_keeps_the_address_out_of_the_503_detail() {
+    let (_dir, token_file) = make_token_file();
+    let meta_body = Arc::new(Mutex::new(r#"{"data":{"current_version":1,"versions":{}}}"#.to_string()));
+    let stub = OpenBaoStub::start(openbao_kv_respond(meta_body));
+    let port = stub.port;
+    let host = HostProc::start(&[
+        ("RESTACT_SECRETS_URL", &format!("http://127.0.0.1:{port}/secret")),
+        ("RESTACT_SECRETS_MOUNT", "ws/{ws}/secrets/{name}"),
+        ("RESTACT_SECRETS_TOKEN_FILE", &token_file),
+    ]);
+    stub.stop_and_join();
+    let (status, body) = host.seal("ws/w1/secrets/k1", "x");
+    assert_eq!(status, 503, "expected the backend-unreachable 503");
+    // The transport arm fired: its text carries ureq's `io:` cause.
+    assert!(body.contains("openbao: ") && body.contains("Connection refused"), "the 503 is not the transport arm's");
+    let dialed = format!("127.0.0.1:{port}");
+    for (what, address) in [("host and port", dialed.as_str()), ("request path", "/v1/"), ("scheme", "http://")] {
+        assert!(!body.contains(address), "the 503 detail names the backend's {what}");
+    }
+}
+
 // ═════════════════════════════════════════════════════════════════════════
 // secrets.rs -- the D8 audit line (`secrets-audit:`), driven end-to-end
 // through the HTTP data-plane PUT/DELETE mediation, default build.
@@ -1506,6 +1530,40 @@ fn b6c7a_secrets_audit_line_byte_pinned_for_create_rotate_delete_notfound_and_de
             "expected the byte-identical (ts-masked) line {expected:?}; masked \
              stderr:\n{masked:#?}\nraw stderr:\n{stderr}"
         );
+    }
+}
+
+/// A precondition that refuses the caller's write or delete is audited `refused`, not as a host fault.
+fn b6c7a_secrets_audit_labels_a_refused_seal_and_conditional_delete_refused() {
+    let dir = private_tempdir::private_tempdir();
+    let secrets_path = dir.path().join("secrets.json");
+    let host = HostProc::start(&[
+        ("RESTACT_SECRETS_URL", &format!("file:{}", secrets_path.display())),
+        ("RESTACT_SECRETS_MOUNT", "ws/{ws}/secrets/{name}"),
+    ]);
+    let slot = "ws/w1/secrets/c7a-refused";
+    let (first, second) = ("sekrit-first-1", "sekrit-second-2");
+
+    let (status, _) = host.seal(slot, first);
+    assert!((200..300).contains(&status), "create: {status}");
+    let resp = http()
+        .post(&format!("{}/act/{slot}:seal", host.base))
+        .header("Content-Type", "application/json")
+        .send(&serde_json::json!({ "value": second, "ifVersion": "99" }).to_string())
+        .expect("seal status");
+    assert_eq!(resp.status().as_u16(), 412, "seal with a stale ifVersion");
+    let resp =
+        http().delete(&format!("{}/act/{slot}", host.base)).header("If-None-Match", "*").call().expect("delete status");
+    assert_eq!(resp.status().as_u16(), 412, "create-only delete of an existing slot");
+    host.settle();
+
+    let stderr = host.stderr_text();
+    assert!(!stderr.contains(first) && !stderr.contains(second), "a value reached the log");
+    for op in ["rotate", "delete"] {
+        let prefix = format!("secrets-audit: op={op} path={slot} principal=anonymous outcome=");
+        let outcomes: Vec<String> =
+            stderr.lines().map(mask_audit_ts).filter_map(|l| l.strip_prefix(&prefix).map(str::to_string)).collect();
+        assert_eq!(outcomes, ["refused ts=<TS>"], "op={op}");
     }
 }
 
@@ -2357,8 +2415,7 @@ fn count_production_eprintln(rel: &str) -> Vec<String> {
             }
             continue;
         }
-        let next_is_inline_mod =
-            lines.get(lineno + 1).is_some_and(|n| n.starts_with("mod ") && n.trim_end().ends_with('{'));
+        let next_is_inline_mod = lines.get(lineno + 1).is_some_and(|n| crate::site_pin::opens_inline_mod(n));
         if *line == "#[cfg(test)]" && next_is_inline_mod {
             in_test_mod = true;
             continue;
@@ -2430,6 +2487,7 @@ fn adr0100_b6_c7a_secrets_bootstrap_batch_04() {
         sec_m2_secrets_url_unknown_scheme_fatal_never_carries_a_scheme_less_urls_userinfo,
         b6c7a_secrets_audit_line_byte_pinned_for_create_rotate_delete_notfound_and_delete_ok,
         b6c7a_json_format_secrets_audit_create_is_an_info_event_on_restact_guest_audit_secrets,
+        b6c7a_secrets_audit_labels_a_refused_seal_and_conditional_delete_refused,
     );
 }
 
@@ -2529,6 +2587,7 @@ fn adr0100_b6_c7a_secrets_bootstrap_batch_14() {
         b6c7a_json_format_openbao_ping_unreachable_is_an_error_event_on_restact_secrets,
         b6c7b_sec_openbao_boot_check_never_leaks_a_percent_normalized_equals_sign_password,
         sec_b1_openbao_runtime_transport_error_never_leaks_a_percent_normalized_password_in_the_503_detail,
+        sec_openbao_runtime_transport_error_keeps_the_address_out_of_the_503_detail,
     );
 }
 

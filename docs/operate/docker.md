@@ -54,7 +54,7 @@ docker run --rm -p 127.0.0.1:8080:8080 -v restact-auth-data:/data \
   "ghcr.io/restact/restactd@${DIGEST:?Set DIGEST including the sha256 prefix}"
 ```
 
-`gh attestation verify oci://ghcr.io/restact/restactd:$VERSION --repo restact/restactd --deny-self-hosted-runners` checks an image's build provenance.
+`gh attestation verify oci://ghcr.io/restact/restactd:$VERSION --repo restact/restactd --deny-self-hosted-runners` checks an image's build provenance. For a release later than v0.1.0-rc.1, add `--predicate-type https://cyclonedx.org/bom` to check its SBOM, which lists the Rust crates and the Debian packages in the image.
 
 ## Run it
 
@@ -83,7 +83,7 @@ It sets no authentication and does not set `RESTACT_ALLOW_UNAUTHENTICATED_BIND`,
 The container runs as uid and gid 65532 on a distroless base with no shell. A fresh, empty named volume (`-v restact-data:/data`) inherits the right ownership, because Docker copies it only into an empty volume. A bind mount (`-v ./data:/data`), or a named volume that already holds files owned by another uid, must be owned by uid 65532, or the container refuses to start: an unwritable data directory is a fatal error, never a silent fallback to memory. Fix a bind mount with `sudo chown -R 65532:65532 ./data` and a named volume, which needs no shell in the image, with:
 
 ```sh
-docker run --rm -v restact-data:/data busybox:1.38.0@sha256:a46257e06c82ad85242d0d38077d0a52d9896389ca60a1a59d3463db586e5fa4 chown -R 65532:65532 /data
+docker run --rm -v restact-data:/data busybox:1.38.0@sha256:850f8d5ddea5167d5818f023fbbf809d9dcffc9d3c844e597e26b27b401ab7d5 chown -R 65532:65532 /data
 ```
 
 The image's entrypoint is `restactd`, so its other commands run as `docker run --rm <image> <command>`. To snapshot a stopped host's volume, or restore one, use a one-off container on the same volume while the server's container is stopped; the data directory is locked while a server runs. The full procedure, including a running host, is in [Backup and restore](storage.md#backup-and-restore).
@@ -149,7 +149,7 @@ To get a shell beside a running container, start a throwaway one that shares its
 
 ```sh
 docker run --rm -it --pid="container:${CONTAINER:?Set CONTAINER to the container name or ID}" --network="container:$CONTAINER" \
-  busybox:1.38.0@sha256:a46257e06c82ad85242d0d38077d0a52d9896389ca60a1a59d3463db586e5fa4
+  busybox:1.38.0@sha256:850f8d5ddea5167d5818f023fbbf809d9dcffc9d3c844e597e26b27b401ab7d5
 ```
 
 For a shell inside the image itself, `make docker-build-debug` builds a local-only variant, `$(IMAGE):dev-debug` (`restactd:dev-debug` with this page's `IMAGE=restactd`), on the distroless `debug-nonroot` base, which adds busybox. It is never published; use it on a workstation only:

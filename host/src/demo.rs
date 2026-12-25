@@ -129,9 +129,9 @@ pub(crate) fn configure_host() -> HostBuilder {
         b = b.register_native_verb("ctr/{id}:bump", cspec, bump);
 
         // A native ACTION pair for the wall tests (restactd#1407): `late/{id}:act` sleeps, then performs one effect
-        // (bound set, foreign set-at / remove-at, publish, or a compose of `late/{id}:mark`) under a 500 ms wall, so
-        // a black-box test can drive a native handler past its limit. Input: `{sleep_ms (cap 2000), op, when:
-        // "before"|"after" (the sleep; default after), swallow, err}`. The foreign object is `latef/1`.
+        // (bound set, delete or remove-bytes, foreign set-at / remove-at, publish, or a compose of `late/{id}:mark`)
+        // under a 500 ms wall, so a black-box test can drive a native handler past its limit. Input: `{sleep_ms (cap
+        // 2000), op, when: "before"|"after" (the sleep; default after), swallow, err}`. The foreign object is `latef/1`.
         let late: wasm_exec::NativeHandler = Arc::new(|ctx: &mut wasm_exec::NativeCtx| {
             let a: serde_json::Value = serde_json::from_slice(ctx.input()).unwrap_or_default();
             let sleep = std::time::Duration::from_millis(a["sleep_ms"].as_u64().unwrap_or(0).min(2000));
@@ -140,6 +140,8 @@ pub(crate) fn configure_host() -> HostBuilder {
             let run = |ctx: &mut wasm_exec::NativeCtx| -> Result<(), InvocationError> {
                 match op.as_str() {
                     "set" => ctx.set("title", "v"),
+                    "delete" => ctx.delete(),
+                    "remove_bytes" => ctx.remove_bytes(),
                     "set_at" => ctx.set_at("latef/1", "title", "v"),
                     "remove_at" => ctx.remove_at("latef/1", "gone"),
                     "publish" => ctx.publish("latef/1", "ping", ""),
@@ -202,9 +204,9 @@ pub(crate) fn configure_host() -> HostBuilder {
                 .query_objects("", None, false, None, 1000, None, &Principal::anonymous())
                 .map_err(|e| match e {
                     // No deadline is passed here, so DeadlinePassed cannot occur; it reads as unavailable.
-                    crate::PageTokenError::StoreUnavailable | crate::PageTokenError::DeadlinePassed => {
-                        RouteError::new(503, e.to_string())
-                    }
+                    crate::PageTokenError::StoreUnavailable
+                    | crate::PageTokenError::DeadlinePassed
+                    | crate::PageTokenError::Unready(_) => RouteError::new(503, e.to_string()),
                     crate::PageTokenError::ScanBound => RouteError::new(501, e.to_string()),
                     _ => RouteError::new(500, e.to_string()),
                 })?;

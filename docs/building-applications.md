@@ -80,18 +80,20 @@ isolation label are process-global, so a second call after a failure keeps the f
 would make Rust print a second `Error:` line after the one the host logged.
 Both print the build line on stdout before the host's own boot output (a process-isolation worker
 never prints it). Your binary keeps every operational knob in [Configuration](configuration.md).
-Embedding only adds native verbs and routes. The reference host serves no website, so `GET /` and
+Embedding only adds native verbs, routes and site checks. The reference host serves no website, so `GET /` and
 every other path outside the API are free for your own routes.
 
 ### `HostBuilder`
 
-A builder collected before serving. Three chainable methods:
+A builder collected before serving. Its chainable methods:
 
 ```rust
 HostBuilder::new()
     .register_native_verb(route, spec, handler)   // a host-implemented verb
     .register_route(method, path, handler)        // a custom non-/act HTTP route
     .reserve_subject_prefix("agent:")             // keep a subject namespace for your own HS256 principals
+    .register_site_check(scope, revision, hook)   // a rule on what leaves an address, see Site checks
+    .register_site_prepare(route, revision, prepare)
 ```
 
 `HostBuilder` is `Clone` and cheap to clone (handlers are `Arc`s). That matters for process isolation. Under `RESTACT_ISOLATION=process` the per-request worker re-execs your binary and re-runs `main`, which rebuilds the same builder, so your native verbs resolve identically in the parent and the worker. The only rule: build the `HostBuilder` deterministically (the worker must produce
@@ -163,9 +165,9 @@ The list follows restactd's own `Cargo.toml`, so compare the two when you move t
 A native verb is the trusted analogue of an uploaded one. It is resolved, composed,
 accessor-dispatched, run-as-caller, policy-checked, and quota'd exactly like any verb. It's just
 backed by a Rust function instead of a wasm component, and is protocol-invisible (a client cannot
-tell). It consumes no fuel (it's TCB code), is exempt from the memory and compute limits, and is bounded by wall-time + the per-tenant quota. Its descriptor in discovery, `:verb/meta` and `/openapi.json` therefore carries `maxDurationSeconds` and no `maxComputeUnits` or `maxMemoryBytes`. A native verb's `limits.wall_clock_ms` (2 s by default) is its wall like a wasm verb's, and a native root's wall bounds the verbs it composes. The calls that reach the store, the bus, another verb or outside work (`set_at`/`set_value_at`/`set_subject_at`, `remove_at`, `publish`, `compose` and `block_on`) are refused with `timeout` after the wall and take no effect; the bound `set`/`set_value`/`set_subject`/`remove` still return `Ok` and are dropped with the buffer at the verdict. A handler that returns after the wall answers `504` and commits nothing it buffered, whether it returns a success or an error. Native code cannot be stopped, so the `504` is sent when the handler returns (or at the request timeout if it never does); keep slow work inside the wall.
+tell). It consumes no fuel (it's TCB code), is exempt from the memory and compute limits, and is bounded by wall-time + the per-tenant quota. Its descriptor in discovery, `:verb/meta` and `/openapi.json` therefore carries `maxDurationSeconds` and no `maxComputeUnits` or `maxMemoryBytes`. A native verb's `limits.wall_clock_ms` (2 s by default) is its wall like a wasm verb's, and a native root's wall bounds the verbs it composes. The calls that reach the store, the bus, another verb or outside work (`set_at`/`set_value_at`/`set_subject_at`, `remove_at`, `delete_at`, `remove_bytes_at`, `publish`, `compose` and `block_on`) are refused with `timeout` after the wall and take no effect; the bound `set`/`set_value`/`set_subject`/`remove` still return `Ok` and are dropped with the buffer at the verdict. A handler that returns after the wall answers `504` and commits nothing it buffered, whether it returns a success or an error. Native code cannot be stopped, so the `504` is sent when the handler returns (or at the request timeout if it never does); keep slow work inside the wall.
 
-A native verb's errors keep their code and status, with one exception: only the host's quota and deadline checks raise `quota` and `timeout`, so a native that returns either answers `422` `invalid-input` naming the code, with no `Retry-After`. A refusal the host itself raised in the same request, such as a composed call's `quota` or `timeout` or the commit's `quota`, keeps its status when the native passes it up. A native fronting a busy or slow upstream answers `unavailable` (`503`) instead.
+A native verb's errors keep their code and status, with one exception: only the host's quota, deadline and idempotency checks raise `quota`, `timeout` and `request-in-flight`, so a native that returns one of them answers `422` `invalid-input` naming the code, with no `Retry-After`. A refusal the host itself raised in the same request, such as a composed call's `quota` or `timeout` or the commit's `quota`, keeps its status when the native passes it up. A native fronting a busy or slow upstream answers `unavailable` (`503`) instead.
 
 ```rust
 use restactd::{NativeCtx, NativeVerbSpec, Policy, VerbKind};
@@ -197,6 +199,8 @@ identical capability cores so native and wasm behavior match:
 | `get` / `set` / `get_at` / `set_at` | object-data capability (ACL- & scope-aware, run-as-caller); a path, property name or value holding U+0000 is `invalid-input`, and so is a `set_at` path over 1024 bytes (`get_at` returns `Ok(None)` there; `get` and `set` take no path); `get` and `get_at` return `Ok(None)` for absent or unreadable and fail `unavailable` on a store fault |
 | `get_value` / `set_value` / `get_value_at` / `set_value_at` | the same, with JSON values instead of strings |
 | `remove(name)` / `remove_at(path, name)` | remove a property, under the same authority as `set` |
+| `delete()` / `delete_at(path)` | delete an object (feature `object-delete`), under the authority of a data-plane `DELETE`; never removes a verb under strict binding |
+| `remove_bytes()` / `remove_bytes_at(path)` | remove a binary value only, authorized as `set_bytes` |
 | `get_bytes(path)` | read a binary object value `(content_type, bytes)` ([binary values](#binary--media-values)); `Ok(None)` for absent or unreadable, `unavailable` on a store fault, `internal` for a dangling or corrupt blob |
 | `query(prefix, order_by, descending, predicate, limit, cursor)` | the [ordered collection query](#the-query-primitive-collections), ACL-filtered as the caller |
 | `compose(verb, input)` | invoke another verb under the shared attenuated budget |
@@ -270,7 +274,8 @@ maps to an `application/problem+json` response with the status you chose and the
 read/query/invoke handle (`object_get`/`object_put`/`object_get_blob`/`object_put_blob`/`query_objects`/
 `invoke`/`resolve_kind`, each taking an explicit `&Principal`). It deliberately does not expose the
 control-plane methods (`reset`/`remove`/`set_policy`/…), so a custom route can't reach them by
-construction. `query_objects` takes the `GET /act` listing prefix grammar: any other prefix returns
+construction. `object_get` and `object_get_blob` answer `Ok(None)` for an absent or unreadable object, and an
+`InvocationError` `unavailable` (answer `503`) when the store cannot be read. `query_objects` takes the `GET /act` listing prefix grammar: any other prefix returns
 `PageTokenError::PrefixRefused` before anything is read, with the listing's text and never the prefix, and the
 route maps it to its own status. `invoke`, `object_put` and `object_put_blob` can run guest code (a verb, or a lifecycle
 hook), so each takes the request's in-flight slot and a global permit first. A request over its
@@ -286,7 +291,9 @@ hook to the hook's owner, as on the data plane. Only the in-flight-slot `quota` 
 second. A lifetime calls or fuel cap (the default when `RESTACT_QUOTA_WINDOW_SECS` is unset) and a
 storage cap do not expire, so send no `Retry-After` for them; a windowed cap resets in the number of
 seconds its `quota` message names, so send that. `object_put_blob` refuses a content type that is not exactly one ASCII media type with
-`invalid-input`; an empty one is stored as `application/octet-stream`. The host authenticates the request before your handler runs: a request that
+`invalid-input`; an empty one is stored as `application/octet-stream`. A `$policy` given to `object_put` is
+the policy's JSON text and follows the data plane's rules: an unknown member, a bad shape or an unknown
+subject matcher is `invalid-input` and nothing is stored, and a valid one is stored in canonical form. The host authenticates the request before your handler runs: a request that
 presents a bearer or identity header which fails verification gets the same `401` as `/act` and never
 reaches the handler, and a request with no credential runs as anonymous. The host owns
 `Authorization: Bearer` on custom routes, including on a host with no auth configured (any bearer
@@ -297,6 +304,172 @@ shadow an object, so the host refuses to start and names the path. [`RouteRespon
 has `ok(content_type, body)`, `json(body)`, `status(code, msg)`, and `.with_header(name, value)`.
 Custom routes are mounted only in the parent's router; a `(path, method)` pair that collides with a
 built-in route panics at startup (an operator error, surfaced loudly). `GET /` and the other paths outside the API are free custom-route territory.
+
+## Site checks
+
+A site check is a rule your application registers on `HostBuilder` for what leaves an address: only the games a caller may
+choose, no banned words. It holds whoever wrote the code there, also after the code is edited, inherited or replaced. No verb,
+upload or policy change can add, replace or remove one. The types are in `restactd::site_checks`.
+
+This example also needs `serde_json = "1"` in your `Cargo.toml`.
+
+```rust
+use restactd::site_checks::{Hook, Preparation, PrepareCall, ReadRefused, Scope, SiteResult, Skip};
+use restactd::HostBuilder;
+
+/// Accept text without the banned word. A result that is not text is refused.
+fn no_banned_words(result: &SiteResult<'_>) -> bool {
+    result.strings().is_some_and(|texts| texts.iter().all(|text| !text.to_lowercase().contains("mafia")))
+}
+
+/// Offer the function the club's games, and accept up to five of them by ID.
+fn club_evening(call: &mut PrepareCall<'_>) -> Result<Option<Preparation>, ReadRefused> {
+    let games = call.read("lineup", "games", "admin")?;
+    let Some(rows) = games.as_array() else { return Ok(None) };
+    let ids: Vec<serde_json::Value> = rows.iter().filter_map(|game| game.get("id").cloned()).collect();
+    let accept = Preparation::accept(move |answer| {
+        answer.value().as_array().is_some_and(|picked| picked.len() <= 5 && picked.iter().all(|id| ids.contains(id)))
+    });
+    Ok(Some(accept.input(games).max_bytes(512)))
+}
+
+fn main() -> std::process::ExitCode {
+    let skipped = [Skip::Actions, Skip::Responses, Skip::Listings, Skip::Events];
+    let builder = HostBuilder::new()
+        .register_site_check(Scope::under("club"), "banned-words-v1", Hook::new(no_banned_words).skip(skipped))
+        .register_site_prepare("club/rules:plan", "club-evening-v1", club_evening);
+    match restactd::run(builder) {
+        Ok(()) => std::process::ExitCode::SUCCESS,
+        Err(e) => e.into(),
+    }
+}
+```
+
+The check reads every function result, error and plainly read object under `club`. The preparation reads the club's games with
+the caller's own permissions, gives them to `club/rules:plan` as its input and accepts only an answer that picks from them. What a caller sends as input is
+ignored, so tell the people who call the function.
+
+### What is checked, and what you must skip
+
+A check sees three kinds of result: the answers of functions, the errors a verb raises or passes on, and stored objects. A
+write refused by a declared property's `acl` or `final` ends the call, so the check sees that error even when the verb caught
+it. Answers and errors are checked for a direct call, a composed call, an MCP tool call and an asynchronous operation. A stored
+object, JSON or binary, is checked on a plain read (`GET`, `HEAD` or the MCP `get_object` tool) under the route `<path>:get`.
+A refused read is never answered `304` or `412`. It does not yet see the other kinds. The host refuses to start unless the check
+names each of them that its scope can reach:
+
+| Scope | Name in `Hook::skip` |
+|---|---|
+| Any | `Skip::Actions`, and `Skip::Responses` when HTTP verbs are on |
+| `Scope::under`, or a `Scope::route` ending in `:get` | also `Skip::Listings` |
+| `Scope::under`, when eventing is on | also `Skip::Events` |
+
+A skipped kind is unchecked. Anyone who can deploy at, below or above the scope chooses the kind of verb, since a definition
+above also answers at the addresses below it. They can deploy an action or an HTTP verb and return anything. A skip stays in
+force when a later version can check that kind, so go through your skips after each upgrade. Listings and events are not
+checked, so they can carry an object that a plain read would refuse. `Skip::Errors` and `Skip::Objects` also leave errors and
+stored objects out, if you choose to. Metadata, discovery, verb source and your own custom routes are outside site checks. The
+same code called at an address outside the scope is not checked, and a verb outside the scope can read an object under it and
+return the content. Use `Scope::under("/")` for a rule that must hold everywhere.
+
+The host does not yet run checks in worker processes: with any registration it refuses to start under
+`RESTACT_ISOLATION=process`. It also refuses to start on a scope that is not one concrete address (a pattern, a percent
+escape, an empty segment), a second preparation on one route, a preparation on `:get`, or more than 256 registrations.
+
+The second argument of both methods is the revision, 1 to 128 visible ASCII characters. It names this version of the rule and
+appears in the log. Change it whenever the rule or its settings change.
+
+### Scopes
+
+Write object paths without the `/act` prefix of the URL: `club` covers `/act/club`. A scope is one concrete address, not a
+pattern. `Scope::route("club/rules:pick")` covers that verb at the path and at every path below it, and
+`Scope::under("club")` covers everything at `club` and below. `Scope::under("/")` is the whole site. Coverage follows the address
+that was called, whichever definition answers there. Where several rules cover a call, the deepest path goes first, then
+`route` before `under`, then registration order, and all must accept.
+
+The part of the address below the scope is the caller's to choose, and a function bound to `{id}` reads it through
+`obj.path()`. So on a covered or prepared route a caller can still pass text to the function through a deeper address.
+
+### What a check sees
+
+`SiteResult` carries the raw `bytes()`, the `media_type()` the server sends, the parsed `value()` of JSON, and `strings()`, its
+text: the decoded strings and member names of JSON, or any other text as written. HTML and XML character references are not
+decoded. `strings()` is `None` for a body that is not UTF-8 or declares another charset, so decide what to do
+with such a result. An error also has `code()` and `message()`. `caller()` is the caller who started the request, with the real
+subject and claims; for a schedule, a subscription or a lifecycle hook it is the registrant.
+
+- The declared type decides what is JSON. A JavaScript or Python verb that declares no `produces` is `application/json`, so one
+  that returns plain text is refused `422` at a covered address until it declares `text/plain`. A component that declares none
+  is shown as `application/octet-stream` text, and its `value()` is `None`. JSON escapes in it are not decoded, and an MCP
+  client gets the same text as written. An escaped word can pass a search, so refuse that media type if you search for words.
+- JSON is parsed strictly, with at most 64 nesting levels, 1,048,576 values and 65,536 non-empty objects, and no repeated member
+  name. An answer or stored object that does not parse, an empty one included, is refused without running a check, and so is a
+  stored object nested past 64 levels. The 12 MiB cap applies to a function's answer, not to a stored object.
+- `strings()` of JSON lists strings and member names, members in name order, not in the order written.
+- A check sees the parameters of `produces` in `media_type()`, and callers see them in `Content-Type`.
+
+### Preparations
+
+A preparation covers only an uploaded function that is not an HTTP verb, runs as its caller and answers
+`application/json` (a script that declares no type does), alone or with an unquoted `charset=utf-8`. Any other call at its
+route is refused before it runs. No other parameter is allowed because callers receive the type and the predicate never
+sees it.
+
+`PrepareCall::read` reads one member of one stored object, once, with the caller's own permissions, and only if the
+subject you name owns the object. It never returns an inherited, default or shared value, or anything on the secrets
+mount, and its path has no leading slash. A read that fails refuses the call whatever the hook does next, and the error
+does not say why. Returning `None` refuses the call too.
+
+A function given prepared input can put it in an error it does not catch, and whoever may replace the failing code then reads it
+in [`restact_failure`](reference/errors.md#a-failed-verbs-runtime-message). Do not prepare data that the function's editor may
+not see, and keep the caller's subject and claims out of it. A verb that calls the prepared function receives an answer picked
+from the original caller's data, also when that verb runs as its owner, so its author can learn what the caller may choose.
+
+### Hooks and time
+
+Hooks are ordinary blocking functions on the call's own thread. Their time counts against the call: it ends at the earliest wall
+of the verb and of the verbs that called it (`deadline()`), and a verdict given later is dropped. The checks of a stored read
+have 2,000 ms in all, and never more than the request has left. Nothing can interrupt a hook, so bound its work. A hook must not
+call this server. Its time is charged to no quota, and it holds the call's or the read's execution slot while it runs.
+
+A hook returns `bool`, or `Result<bool, E>` when it can fail; a preparation returns `Option<Preparation>`, or a `Result` of one.
+An error or a panic is logged, and the caller gets a fixed `500`. A refusal is logged only at `debug` (add
+`restact.invoke=debug` to `RESTACT_LOG`), with the rule's scope and revision. A malformed or oversized answer, or a target
+that a preparation cannot cover, is not logged.
+
+### What a client sees
+
+| Response | When |
+|---|---|
+| `422` `result-refused` | A check or predicate refused, the answer was malformed or over `max_bytes`, or the call was refused before it ran |
+| `500` `internal` | A hook failed, or a covered function's answer is over 12 MiB |
+| `503` `unavailable` | The store failed during the preparation's read |
+| `504` `timeout` | The call's or the read's time passed, also after an accept |
+| `413` `payload-too-large` | The prepared input is over the request body limit |
+
+Every answer to a call of a covered verb, or to a request for a covered object, has `Cache-Control: private, no-cache` unless
+it is already `private` or `no-store`, skipped kinds included. Verb properties such as `:pick/meta`, the listing `GET /act` and
+a refusal sent before the request is dispatched are not marked. A binary value is `private, no-cache` wherever a rule covers
+`<path>:get`, also when every check there skips objects. A response carries no `Restact-Read-Set`
+after a preparation replaced the input. While any rule is registered, only the host can raise `result-refused`: a verb that
+raises it gets `invalid-input`. A parent verb can catch a refusal and decide for itself. A stored operation result or an
+idempotent replay repeats what was accepted when the verb ran, so a tighter rule does not reach it.
+
+On a route with a preparation, an error keeps its code only if it is `invalid-input`, `forbidden`, `not-found` or
+`conflict`, or a refusal the host raised during the call. Any other, an exception the script did not catch included, becomes
+`422` `invalid-input`. The message is replaced with fixed text.
+
+### Differences from restact-js
+
+| Point | restactd | restact-js |
+|---|---|---|
+| Member names in `strings()` | Name order | Order written |
+| Error text on a prepared route | Every message replaced | A few fixed host texts kept |
+| Leading slash in the read's path | `422` | Stripped |
+| Malformed read arguments | `422` | `500` |
+| Actions and HTTP answers | Not checked yet | Checked |
+| A preparation on `:get` | Refused at startup | Allowed |
+| Revision | Required | None |
 
 ## The enablers
 
@@ -329,9 +502,9 @@ let (rows, next) = ctx.query(
 
 The prefix is empty or ends in `/`, as the `GET /act` listing prefix does. Any other prefix, or one no object path can begin with, fails the invocation with `invalid-input` before anything is read, from a native verb's `ctx.query` and from an uploaded verb's `object.query` alike. A verb without the `object` grant still gets an empty page.
 
-ACL filtering happens above the store (`Executor::query_objects`): the listing is always ⊆ what
-the caller could read, with honest keyset pagination (it over-fetches so a page is never silently
-truncated by ACL drops). On the PostgreSQL backend this is a real SQL query with a
+ACL filtering happens above the store (`Executor::query_objects`, and `Executor::list_page` for `GET /act`): the listing is always ⊆ what
+the caller could read, with keyset pagination: a row the caller may not read is left out, and the
+cursor says whether to go on. On the PostgreSQL backend this is a real SQL query with a
 `(order, path)` keyset, not a scan, except for an ordering by a property whose read access depends on the object, which every store places row by row. Uploaded verbs can call `object.query` directly, or compose a
 native query verb you expose (e.g. `feed:candidates`) when the platform should control exactly what is
 queryable. The same primitive backs `GET /act` object listing
@@ -340,12 +513,16 @@ queryable. The same primitive backs `GET /act` object listing
 > [!TIP]
 > Paginate via the cursor and don't infer "done" from a short page. To bound per-request
 > work (a low-privilege query over a large store would otherwise scan everything), `query()` caps the
-> candidates it examines per call; if it hits the cap it returns a short page plus a continuation
+> candidates it examines per call, and ends a page whose returned values reach 64 MiB. At either it
+> returns a short page, possibly an empty one, plus a continuation
 > cursor. So a `next` of `Some(cursor)` means "call again from here," even when fewer than `limit`
 > rows came back; only `next == None` means the collection is exhausted. The exception is an
 > ordering by a property whose read access depends on the object (an `owner` or `prop:` ACL): placing
 > the first row needs every row, so past 10,000 rows under the prefix the call fails `501`
 > `unsupported-feature` instead. Narrow the prefix, for example `tasks/<owner>/`.
+>
+> `GET /act` and the `/mcp` `list_objects` tool stop at the request's deadline with `504` `timeout`.
+> A native verb's `ctx.query` has no such deadline.
 
 ### Binary / media values
 
@@ -393,6 +570,10 @@ This is the general seam (`text/html`, `application/json`, `application/activity
 representation's *document shape* is yours. A type the host cannot send as written (a non-ASCII
 parameter, say) is served as `application/octet-stream` and as an attachment, since nothing vouches
 for what the verb meant.
+
+When a function reads `Accept`, its `200` and `304` carry `Vary: Authorization, Accept` and its `ETag`
+covers the content type as well as the bytes, so a cache keeps the representations apart. Under
+`RESTACT_ISOLATION=process` a native verb is not given `Accept`.
 
 ### Run as the caller
 

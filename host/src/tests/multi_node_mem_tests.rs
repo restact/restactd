@@ -84,9 +84,14 @@ fn node(store: &Arc<dyn Store>, coord: &Arc<dyn Coordinator>) -> Node {
 
 fn pair() -> (Node, Node) {
     let store: Arc<dyn Store> = Arc::new(MemStore::new());
+    pair_on(store.clone(), store)
+}
+
+/// As [`pair`], with node B reading through `b`, a view of node A's store.
+fn pair_on(a: Arc<dyn Store>, b: Arc<dyn Store>) -> (Node, Node) {
     let coord: Arc<dyn Coordinator> =
-        Arc::new(SpanningCoord(InProcessCoordinator::new(store.clone()).expect("coordinator")));
-    (node(&store, &coord), node(&store, &coord))
+        Arc::new(SpanningCoord(InProcessCoordinator::new(a.clone()).expect("coordinator")));
+    (node(&a, &coord), node(&b, &coord))
 }
 
 type Reply = (StatusCode, String);
@@ -129,7 +134,8 @@ fn send_bg(
 }
 
 fn deploy(n: &Node, route: &str) {
-    let (s, b) = send(&n.st, "POST", &format!("/act/modules?verb={route}"), "application/wasm", verb_component(""));
+    let (s, b) =
+        send(&n.st, "POST", &format!("/act/modules?verb={route}&kind=action"), "application/wasm", verb_component(""));
     assert_eq!(s, StatusCode::CREATED, "deploy {route}: {b}");
 }
 
@@ -163,7 +169,7 @@ impl HeldReconcile {
     }
 }
 
-/// Control (green before and after): with no reconcile running both nodes' policy writes succeed.
+/// Control: with no reconcile running both nodes' writes succeed, at an exact route and at an instance path.
 fn mn_policy_put_control_without_a_running_reconcile() {
     let (a, b) = pair();
     deploy(&a, "mnc:go");
@@ -173,12 +179,18 @@ fn mn_policy_put_control_without_a_running_reconcile() {
     assert_eq!(send(&b.st, "PUT", &policy_uri("mnc:go"), "application/json", PUBLIC.into()).0, StatusCode::NO_CONTENT);
     assert_eq!(
         send(&b.st, "PUT", &policy_uri("mnc/x:go"), "application/json", PUBLIC.into()).0,
-        StatusCode::NO_CONTENT
+        StatusCode::NOT_FOUND,
+        "nothing is defined at the instance path yet"
     );
+    assert_eq!(put_code(&b, "mnc/x:go").0, StatusCode::CREATED);
     assert_eq!(
         send(&a.st, "PUT", &policy_uri("mnc/x:go"), "application/json", PUBLIC.into()).0,
         StatusCode::NO_CONTENT
     );
+}
+
+fn put_code(n: &Node, route: &str) -> Reply {
+    send(&n.st, "PUT", &format!("/act/{route}/code"), "application/wasm", verb_component(""))
 }
 
 fn mn_policy_put_does_not_wait_for_resync() {
@@ -201,21 +213,22 @@ fn mn_instance_write_waiting_on_resync_holds_no_cluster_lock() {
     b.exec.reload_route("mni/{id}:go");
     assert!(b.exec.verb_info("mni/x:go").is_some(), "control: B resolves the instance path to the pattern");
     let mut hold = HeldReconcile::on(&b);
-    let rx_b = send_bg(&b.st, "PUT", policy_uri("mni/x:go"), "application/json", PUBLIC.into());
+    let code_uri = || "/act/mni/x:go/code".to_string();
+    let rx_b = send_bg(&b.st, "PUT", code_uri(), "application/wasm", verb_component(""));
     // B's write has to be waiting on the mutex (its pattern re-read); otherwise this cell proves nothing.
     std::thread::sleep(Duration::from_millis(500));
     assert!(
         rx_b.try_recv().is_err(),
         "B's instance write answered although the reconcile mutex is held (intercept did not fire)"
     );
-    let rx_a = send_bg(&a.st, "PUT", policy_uri("mni/x:go"), "application/json", PUBLIC.into());
+    let rx_a = send_bg(&a.st, "PUT", code_uri(), "application/wasm", verb_component(""));
     let (s, body) = rx_a
         .recv_timeout(Duration::from_secs(5))
         .expect("A's write on the same instance route blocked on the cluster lock held by B's write waiting on a reconcile (restact#1177)");
-    assert_eq!(s, StatusCode::NO_CONTENT, "{body}");
+    assert_eq!(s, StatusCode::CREATED, "{body}");
     hold.release();
     let (sb, bb) = rx_b.recv_timeout(Duration::from_secs(10)).expect("B's write finishes once the reconcile ends");
-    assert!(sb.is_success(), "{sb}: {bb}");
+    assert_eq!(sb, StatusCode::NO_CONTENT, "B edits the definition A created: {bb}");
 }
 
 #[test]
@@ -229,7 +242,8 @@ fn mn_policy_control_wait_write_cases() {
 
 // ---- restact#1167: instance-path writes authorize against the store-resolved definition ----
 
-const BOB_WRITES: &str = r#"{"write":["sub:bob"]}"#;
+// `read` is what lets bob save code at an instance path; `write` is not needed there.
+const BOB_WRITES: &str = r#"{"read":["public"],"write":["sub:bob"]}"#;
 
 /// A: the generic definition `<o>/{id}:go` that bob may write; B loads it (and nothing else).
 fn generic_for_bob(a: &Node, b: &Node, o: &str) {
@@ -255,7 +269,7 @@ fn mn_instance_write_control() {
     let (a, b) = pair();
     generic_for_bob(&a, &b, "mnk");
     let (s, body) = bob_puts_code(&b, "mnk");
-    assert_eq!(s, StatusCode::NO_CONTENT, "control: bob may shadow-create under the generic definition: {body}");
+    assert_eq!(s, StatusCode::CREATED, "control: bob may override under the generic definition: {body}");
     assert!(instance_stored(&a, "mnk"));
 }
 
@@ -293,12 +307,32 @@ fn mn_instance_write_sees_peer_removed_specific_definition() {
         assert!(a.st.store.deployment(specific).expect("store read").is_none(), "control: the {specific} row is gone");
     }
     let (s, body) = bob_puts_code(&b, "mnr");
-    assert_eq!(s, StatusCode::NO_CONTENT, "B still enforced a removed specific definition: {body}");
+    assert_eq!(s, StatusCode::CREATED, "B still enforced a removed specific definition: {body}");
+}
+
+/// Node B has loaded neither definition: it overrides the one the store holds, and edits (here: refuses bob)
+/// an exact record a peer stored.
+fn mn_override_reads_the_store_not_the_stale_registry() {
+    let (a, b) = pair();
+    generic_for_bob(&a, &b, "mnw1");
+    let generic = "mnw2/{id}:go";
+    deploy(&a, generic);
+    assert_eq!(
+        send(&a.st, "PUT", &policy_uri(generic), "application/json", BOB_WRITES.into()).0,
+        StatusCode::NO_CONTENT
+    );
+    assert!(b.exec.verb_registration_at(generic).is_none(), "control: B has not loaded {generic}");
+    let (s, body) = bob_puts_code(&b, "mnw2");
+    assert_eq!(s, StatusCode::CREATED, "B missed the stored definition: {body}");
+    deploy(&a, "mnw1/x/b/y:go");
+    let (s, body) = bob_puts_code(&b, "mnw1");
+    assert_eq!(s, StatusCode::FORBIDDEN, "B overrode a definition a peer stored at the exact route: {body}");
 }
 
 #[test]
 fn mn_instance_write_control_sees_peer_cases() {
     crate::tests::test_support::run_cases!(
+        mn_override_reads_the_store_not_the_stale_registry,
         mn_instance_write_control,
         mn_instance_write_sees_peer_specific_definition,
         mn_instance_write_sees_peer_removed_specific_definition,
@@ -326,14 +360,20 @@ fn mn_exact_key_deleted_during_wait_is_503() {
     });
     held_rx.recv_timeout(Duration::from_secs(5)).expect("the cluster lock verb:mnw:go was taken (intercept fired)");
     let read = fs.signal_on_deployment_read("mnw:go");
-    let rx = send_bg(&b.st, "PUT", policy_uri("mnw:go"), "application/json", PUBLIC.into());
+    let (tx, rx) = channel();
+    let st = b.st.clone();
+    std::thread::spawn(move || {
+        let ct = Some("application/json");
+        let _ = tx.send(send_full(&st, "alice", "PUT", &policy_uri("mnw:go"), ct, &[], PUBLIC.into()));
+    });
     read.recv_timeout(Duration::from_secs(10))
         .expect("B read the exact key from the store before the row is deleted (intercept did not fire)");
     assert!(rx.try_recv().is_err(), "B's write answered although the cluster lock is held (intercept did not fire)");
     a.st.store.delete_deployment("mnw:go").expect("a peer deletes the row");
     drop(release);
-    let (s, body) = rx.recv_timeout(Duration::from_secs(10)).expect("B's write finishes once the lock is released");
+    let (s, h, body) = rx.recv_timeout(Duration::from_secs(10)).expect("B's write finishes once the lock is released");
     assert_eq!(s, StatusCode::SERVICE_UNAVAILABLE, "the verb changed while the write waited: {body}");
+    assert_eq!(h.get(header::RETRY_AFTER).and_then(|v| v.to_str().ok()), Some("1"), "{body}");
     assert!(a.st.store.deployment("mnw:go").expect("store read").is_none(), "nothing was written");
 }
 
@@ -348,8 +388,14 @@ fn mn_stale_exact_instance_key_falls_back_to_a_fresh_wildcard() {
     assert!(b.exec.verb_registration_at("mnf/7:go").is_some(), "control: B holds K");
     let (s, body) = send(&a.st, "DELETE", "/act/mnf/7:go/code", "application/json", vec![]);
     assert!(s.is_success(), "a peer deletes K: {s} {body}");
-    let (s, body) = send(&a.st, "PUT", &policy_uri("mnf/{id}:go"), "application/json", r#"{"write":["owner"]}"#.into());
-    assert_eq!(s, StatusCode::NO_CONTENT, "the peer takes bob's write away on the wildcard: {body}");
+    let (s, body) = send(
+        &a.st,
+        "PUT",
+        &policy_uri("mnf/{id}:go"),
+        "application/json",
+        r#"{"write":["owner"],"read":["owner"]}"#.into(),
+    );
+    assert_eq!(s, StatusCode::NO_CONTENT, "the peer closes the wildcard to bob: {body}");
     let (s, body) = send_as(&b.st, "bob", "PUT", "/act/mnf/7:go/code", "application/wasm", verb_component(""));
     assert_eq!(s, StatusCode::FORBIDDEN, "B decided on its stale copy of the wildcard policy: {body}");
     assert!(a.st.store.deployment("mnf/7:go").expect("store read").is_none(), "a refused write stores nothing");
@@ -491,6 +537,117 @@ fn props_declarations_on_one_object_serialize_on_a_single_node() {
     assert_eq!(n.st.store.deployment("mps:b").unwrap().unwrap().data_properties.len(), 0);
 }
 
+/// A request with no credential.
+fn send_open(st: &Arc<AppState>, method: &str, uri: &str, ctype: &str, body: Vec<u8>) -> Reply {
+    let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().expect("runtime");
+    rt.block_on(async {
+        let req = Request::builder()
+            .method(method)
+            .uri(uri)
+            .header(header::CONTENT_TYPE, ctype)
+            .body(Body::from(body))
+            .expect("request");
+        let resp = crate::grants::test_router(st).oneshot(req).await.expect("response");
+        let status = resp.status();
+        let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX).await.expect("body");
+        (status, String::from_utf8_lossy(&bytes).to_string())
+    })
+}
+
+/// [`send_open`] on a detached thread; the reply arrives on the channel.
+fn send_open_bg(st: &Arc<AppState>, uri: String, body: String) -> Receiver<Reply> {
+    let (tx, rx) = channel();
+    let st = st.clone();
+    std::thread::spawn(move || {
+        let _ = tx.send(send_open(&st, "PUT", &uri, "application/json", body.into_bytes()));
+    });
+    rx
+}
+
+fn deploy_open(n: &Node, route: &str) {
+    let uri = format!("/act/modules?verb={route}&kind=action");
+    let (s, b) = send_open(&n.st, "POST", &uri, "application/wasm", verb_component(""));
+    assert_eq!(s, StatusCode::CREATED, "deploy {route}: {b}");
+}
+
+fn put_props_open(n: &Node, route: &str, body: &str) -> Reply {
+    send_open(&n.st, "PUT", &props_uri(route), "application/json", body.as_bytes().to_vec())
+}
+
+/// A node with no authentication configured.
+fn open_node(store: &Arc<dyn Store>, coord: &Arc<dyn Coordinator>) -> Node {
+    let mut n = node(store, coord);
+    let mut st = Arc::try_unwrap(n.st).unwrap_or_else(|_| panic!("state already shared"));
+    st.jwt_secret = None;
+    n.st = Arc::new(st);
+    n
+}
+
+fn shared_count() -> String {
+    r#"{"dataProperties":[{"name":"count","scope":"shared"}]}"#.to_string()
+}
+
+/// A's declaration on `first` is parked between its check and its save; B's on `second` must wait.
+fn assert_second_waits_for_first(first: &str, second: &str, declaration: &str, want: StatusCode) {
+    let fs = crate::tests::fault_store_tests::FaultStore::new(Arc::new(MemStore::new()));
+    let store: Arc<dyn Store> = fs.clone();
+    let coord: Arc<dyn Coordinator> = Arc::new(InProcessCoordinator::new(store.clone()).expect("coordinator"));
+    let n = open_node(&store, &coord);
+    deploy_open(&n, &first.replace('{', "%7B").replace('}', "%7D"));
+    deploy_open(&n, &second.replace('{', "%7B").replace('}', "%7D"));
+    let uri = |r: &str| props_uri(&r.replace('{', "%7B").replace('}', "%7D"));
+    let park = fs.park_next_put_deployment();
+    let ra = send_open_bg(&n.st, uri(first), declaration.into());
+    if !park.wait_reached(Duration::from_secs(10)) {
+        park.release();
+        panic!("{first}: the declaration never reached its save (intercept did not fire)");
+    }
+    let rb = send_open_bg(&n.st, uri(second), declaration.into());
+    let early = rb.recv_timeout(Duration::from_millis(700));
+    park.release();
+    assert!(early.is_err(), "{second} was decided while {first} was between its check and its save: {early:?}");
+    let (sa, ba) = ra.recv_timeout(Duration::from_secs(10)).expect("A answers once released");
+    let (sb, bb) = rb.recv_timeout(Duration::from_secs(10)).expect("B answers once A is done");
+    assert_eq!((sa, sb), (StatusCode::NO_CONTENT, want), "{first} then {second}: {ba} / {bb}");
+}
+
+fn overlapping_patterns_with_wildcard_first_segments_serialize() {
+    assert_second_waits_for_first("{a}/b:x", "p/{c}:y", &shared_count(), StatusCode::CONFLICT);
+    assert_second_waits_for_first("p/{c}:y", "{a}/b:x", &shared_count(), StatusCode::CONFLICT);
+}
+
+fn patterns_with_as_many_segments_and_other_first_segments_serialize() {
+    assert_second_waits_for_first("q/r:x", "s/t:y", COUNT, StatusCode::NO_CONTENT);
+}
+
+/// B's registry does not hold the peer's declaration: the overlap is found in the store.
+fn a_peers_overlapping_declaration_is_found_in_the_store() {
+    let store: Arc<dyn Store> = Arc::new(MemStore::new());
+    let coord: Arc<dyn Coordinator> =
+        Arc::new(SpanningCoord(InProcessCoordinator::new(store.clone()).expect("coordinator")));
+    let (a, b) = (open_node(&store, &coord), open_node(&store, &coord));
+    let (first, second) = ("%7Ba%7D/b:x", "p/%7Bc%7D:y");
+    deploy_open(&a, first);
+    deploy_open(&a, second);
+    b.exec.reload_route("{id}/b:x");
+    b.exec.reload_route("p/{id}:y");
+    let (s, body) = put_props_open(&a, first, &shared_count());
+    assert_eq!(s, StatusCode::NO_CONTENT, "{body}");
+    assert_eq!(b.exec.verb_props("{id}/b:x").map(|p| p.len()), Some(0), "control: B has not loaded it");
+    let (s, body) = put_props_open(&b, second, &shared_count());
+    assert_eq!(s, StatusCode::CONFLICT, "B did not check the stored declarations: {body}");
+    assert_eq!(stored_props(&a, "p/{id}:y"), 0, "the refused declaration stores nothing");
+}
+
+#[test]
+fn overlapping_declaration_lock_cases() {
+    crate::tests::test_support::run_cases!(
+        overlapping_patterns_with_wildcard_first_segments_serialize,
+        patterns_with_as_many_segments_and_other_first_segments_serialize,
+        a_peers_overlapping_declaration_is_found_in_the_store,
+    );
+}
+
 /// Store a root-scope definition (an operator-only deploy over HTTP) as a copy of an ordinary one.
 fn store_root_scope(a: &Node, route: &str, write: Vec<String>) {
     let seed = format!("seed{}:go", a.st.store.deployments().expect("store read").len());
@@ -577,6 +734,127 @@ fn mn_props_conflict_with_native_declaration_is_409() {
     assert_eq!(stored_props(&a, "mnn:a"), 0, "the refused declaration stores nothing");
 }
 
+/// Deploy as bob.
+fn deploy_bob(n: &Node, route: &str) {
+    let uri = format!("/act/modules?verb={route}&kind=action");
+    let (s, b) = send_as(&n.st, "bob", "POST", &uri, "application/wasm", verb_component(""));
+    assert_eq!(s, StatusCode::CREATED, "deploy {route}: {b}");
+}
+
+fn history(n: &Node, route: &str) -> Reply {
+    send(&n.st, "GET", &format!("/act/{route}/history"), "application/json", Vec::new())
+}
+
+fn mn_history_list_reads_a_declaration_the_node_has_not_loaded() {
+    let (a, b) = pair();
+    for v in ["mph/x:a", "mph/%7Bid%7D:b"] {
+        deploy(&a, v);
+    }
+    b.exec.reload_route("mph/x:a");
+    b.exec.reload_route("mph/{id}:b");
+    assert_eq!(put_props(&a, "mph/x:a", COUNT).0, StatusCode::NO_CONTENT);
+    assert_eq!(put_props(&a, "mph/%7Bid%7D:b", COUNT).0, StatusCode::NO_CONTENT);
+    assert_eq!(b.exec.verb_props("mph/{id}:b").map(|p| p.len()), Some(0), "control: B has not loaded it");
+    let (s, body) = history(&b, "mph/x:a");
+    assert_eq!(s, StatusCode::OK, "{body}");
+    let got: serde_json::Value = serde_json::from_str(&body).expect("json");
+    assert_eq!(
+        got["propertyOverlaps"],
+        serde_json::json!([{"name": "count", "kind": "same-level", "route": "mph/{id}:b"}]),
+        "{body}"
+    );
+}
+
+/// The other verb's record failing to read, whichever way the store is asked, is 503 and not an empty list.
+fn mn_history_list_store_error_is_503() {
+    // A leading wildcard is deployed by the operator only, so that leg runs without authentication.
+    for (open, own, other, other_stored) in
+        [(false, "mpi/x:a", "mpi/%7Bid%7D:b", "mpi/{id}:b"), (true, "%7Ba%7D/mpj:a", "mpk/%7Bc%7D:b", "mpk/{id}:b")]
+    {
+        let fs = crate::tests::fault_store_tests::FaultStore::new(Arc::new(MemStore::new()));
+        let store: Arc<dyn Store> = fs.clone();
+        let coord: Arc<dyn Coordinator> =
+            Arc::new(SpanningCoord(InProcessCoordinator::new(store.clone()).expect("coordinator")));
+        let n = if open { open_node(&store, &coord) } else { node(&store, &coord) };
+        let ask: fn(&Arc<AppState>, &str, &str, &str, Vec<u8>) -> Reply = if open { send_open } else { send };
+        for route in [own, other] {
+            let uri = format!("/act/modules?verb={route}&kind=action");
+            let (s, body) = ask(&n.st, "POST", &uri, "application/wasm", verb_component(""));
+            assert_eq!(s, StatusCode::CREATED, "deploy {route}: {body}");
+        }
+        assert_eq!(ask(&n.st, "PUT", &props_uri(own), "application/json", COUNT.into()).0, StatusCode::NO_CONTENT);
+        let history = || ask(&n.st, "GET", &format!("/act/{own}/history"), "application/json", Vec::new());
+        assert_eq!(history().0, StatusCode::OK, "control: {own}");
+        fs.fail_deployment_read(other_stored);
+        let (s, body) = history();
+        assert!(fs.injected() > 0, "{own}: the other record was never read on its own");
+        assert_eq!(s, StatusCode::SERVICE_UNAVAILABLE, "{own}: {body}");
+        assert!(body.contains("declarations could not be read"), "{own}: {body}");
+    }
+}
+
+/// The routes listing failing is 503 as well.
+fn mn_history_list_route_listing_error_is_503() {
+    let fs = crate::tests::fault_store_tests::FaultStore::new(Arc::new(MemStore::new()));
+    let store: Arc<dyn Store> = fs.clone();
+    let coord: Arc<dyn Coordinator> =
+        Arc::new(SpanningCoord(InProcessCoordinator::new(store.clone()).expect("coordinator")));
+    let n = node(&store, &coord);
+    deploy(&n, "mpl/x:a");
+    assert_eq!(put_props(&n, "mpl/x:a", COUNT).0, StatusCode::NO_CONTENT);
+    fs.fail_deployment_routes();
+    let (s, body) = history(&n, "mpl/x:a");
+    assert!(fs.injected() > 0, "the route listing never ran");
+    assert_eq!(s, StatusCode::SERVICE_UNAVAILABLE, "{body}");
+    assert!(body.contains("declarations could not be read"), "{body}");
+}
+
+/// Describing a refusal reads the policies of the verbs it may name, after the declaration locks are
+/// released: another declaration under the same lock is decided meanwhile.
+fn another_declaration_is_decided_while_a_refusal_is_described() {
+    let fs = crate::tests::fault_store_tests::FaultStore::new(Arc::new(MemStore::new()));
+    let store: Arc<dyn Store> = fs.clone();
+    let coord: Arc<dyn Coordinator> = Arc::new(InProcessCoordinator::new(store.clone()).expect("coordinator"));
+    let n = node(&store, &coord);
+    deploy(&n, "mpd/%7Bid%7D:a");
+    deploy(&n, "mpd/y:c");
+    deploy_bob(&n, "mpd/x:b");
+    let readers = br#"{"read":["owner","readers:mpdgate"]}"#.to_vec();
+    let (s, body) = send(&n.st, "PUT", "/act/mpd/%7Bid%7D:a/policy", "application/json", readers);
+    assert!(s.is_success(), "setup policy: {s} {body}");
+    assert_eq!(put_props(&n, "mpd/%7Bid%7D:a", COUNT).0, StatusCode::NO_CONTENT);
+    let park = fs.park_next_get_attrs("mpdgate");
+    let (tx, ra) = channel();
+    let st = n.st.clone();
+    std::thread::spawn(move || {
+        let _ = tx.send(send_as(&st, "bob", "PUT", &props_uri("mpd/x:b"), "application/json", COUNT.into()));
+    });
+    if !park.wait_reached(Duration::from_secs(10)) {
+        park.release();
+        panic!("the refusal never read the object its policy names (intercept did not fire)");
+    }
+    let other = r#"{"dataProperties":[{"name":"other"}]}"#;
+    let rb = send_bg(&n.st, "PUT", props_uri("mpd/y:c"), "application/json", other.into());
+    let early = rb.recv_timeout(Duration::from_secs(5));
+    park.release();
+    assert!(
+        matches!(early, Ok((StatusCode::NO_CONTENT, _))),
+        "the other declaration waited for the refusal to be described: {early:?}"
+    );
+    let (s, body) = ra.recv_timeout(Duration::from_secs(10)).expect("the refusal answers");
+    assert_eq!(s, StatusCode::CONFLICT, "{body}");
+}
+
+#[test]
+fn declaration_history_and_refusal_cases() {
+    crate::tests::test_support::run_cases!(
+        mn_history_list_reads_a_declaration_the_node_has_not_loaded,
+        mn_history_list_store_error_is_503,
+        mn_history_list_route_listing_error_is_503,
+        another_declaration_is_decided_while_a_refusal_is_described,
+    );
+}
+
 /// restact#1168 review: an instance-path props write with no stored record at the concrete key is
 /// 404 on every backend, before any store check.
 fn mn_props_absent_instance_record_is_404_not_a_conflict() {
@@ -609,11 +887,7 @@ fn mn_unloadable_less_specific_candidate_does_not_fail_the_write() {
     a.st.store.put_deployment(&rec).expect("store write");
     generic_for_bob(&a, &b, "mnu");
     let (s, body) = bob_puts_code(&b, "mnu");
-    assert_eq!(
-        s,
-        StatusCode::NO_CONTENT,
-        "an unloadable root definition failed a write the generic one decides: {body}"
-    );
+    assert_eq!(s, StatusCode::CREATED, "an unloadable root definition failed a write the generic one decides: {body}");
 }
 
 /// The unloadable candidate IS the more specific one: the write must still fail closed (503).
@@ -928,12 +1202,12 @@ const PROPS_BODY: &str = r#"{"dataProperties":[{"name":"note","acl":{"read":["pu
 fn stale_peer_create_only_is_412_for_the_owner_and_403_for_a_non_writer() {
     let (a, b) = pair();
     let route = "sp1:go";
-    assert_eq!(post_module(&a, "alice", route, "", true, &comp(1)).0, StatusCode::CREATED);
+    assert_eq!(post_module(&a, "alice", route, "kind=action", true, &comp(1)).0, StatusCode::CREATED);
     let before = row_json(&a, route);
 
-    let (s, body) = post_module(&b, "alice", route, "", true, &comp(2));
+    let (s, body) = post_module(&b, "alice", route, "kind=action", true, &comp(2));
     assert_eq!(s, StatusCode::PRECONDITION_FAILED, "create-only on a stale peer: {body}");
-    let (s, body) = post_module(&b, "bob", route, "", true, &comp(2));
+    let (s, body) = post_module(&b, "bob", route, "kind=action", true, &comp(2));
     assert_eq!(s, StatusCode::FORBIDDEN, "authorization comes before 412: {body}");
     assert_eq!(row_json(&a, route), before, "the refused create-only writes changed the row");
 }
@@ -943,10 +1217,10 @@ fn stale_peer_create_only_is_412_for_the_owner_and_403_for_a_non_writer() {
 fn stale_peer_plain_deploy_cannot_hijack_and_heals_the_node() {
     let (a, b) = pair();
     let route = "sp2:go";
-    assert_eq!(post_module(&a, "alice", route, "", false, &comp(1)).0, StatusCode::CREATED);
+    assert_eq!(post_module(&a, "alice", route, "kind=action", false, &comp(1)).0, StatusCode::CREATED);
     let before = row_json(&a, route);
 
-    let (s, body) = post_module(&b, "bob", route, "", false, &comp(2));
+    let (s, body) = post_module(&b, "bob", route, "kind=action", false, &comp(2));
     assert_eq!(s, StatusCode::FORBIDDEN, "bob replaced alice's verb from a stale node: {body}");
     assert_eq!(row_json(&a, route), before);
     let (s, _, body) = get_policy_as(&b, "alice", route);
@@ -962,10 +1236,10 @@ fn stale_peer_plain_deploy_cannot_hijack_and_heals_the_node() {
 fn stale_peer_owner_reupload_keeps_the_narrowed_policy() {
     let (a, b) = pair();
     let route = "sp3:go";
-    alice_deploys_b_learns(&a, &b, route, "exec=public");
+    alice_deploys_b_learns(&a, &b, route, "kind=action&exec=public");
     assert_eq!(put_policy_as(&a, "alice", route, json!({"execute": "owner"})).0, StatusCode::NO_CONTENT);
 
-    let (s, body) = post_module(&b, "alice", route, "", false, &comp(2));
+    let (s, body) = post_module(&b, "alice", route, "kind=action", false, &comp(2));
     assert!(s.is_success(), "the owner's re-upload on B: {s} {body}");
     assert_eq!(
         stored_row(&a, route).unwrap().execute,
@@ -990,7 +1264,7 @@ fn stale_peer_revoked_writer_cannot_replace_code() {
     let route = "sp4:go";
     let def = "sp4w/{id}:go";
     for r in [route, def] {
-        alice_deploys_b_learns(&a, &b, r, "");
+        alice_deploys_b_learns(&a, &b, r, "kind=action");
         assert_eq!(put_policy_as(&a, "alice", r, json!({"write": ["owner", "sub:bob"]})).0, StatusCode::NO_CONTENT);
         b.exec.reload_route(r);
         assert_eq!(put_policy_as(&a, "alice", r, json!({"write": ["owner"]})).0, StatusCode::NO_CONTENT, "revoke on A");
@@ -999,7 +1273,7 @@ fn stale_peer_revoked_writer_cannot_replace_code() {
 
     let (s, _, body) = put_facet(&b, "bob", route, "code", "application/wasm", None, &comp(2));
     assert_eq!(s, StatusCode::FORBIDDEN, "PUT code after the revocation: {body}");
-    let (s, body) = post_module(&b, "bob", route, "", false, &comp(3));
+    let (s, body) = post_module(&b, "bob", route, "kind=action", false, &comp(3));
     assert_eq!(s, StatusCode::FORBIDDEN, "POST after the revocation: {body}");
     let (s, _, body) = put_facet(&b, "bob", "sp4w/7:go", "code", "application/wasm", None, &comp(2));
     assert_eq!(s, StatusCode::FORBIDDEN, "instance write against the revoked definition: {body}");
@@ -1012,7 +1286,7 @@ fn stale_peer_revoked_writer_cannot_replace_code() {
 fn stale_peer_if_match_is_412_heals_and_returns_the_committed_tag() {
     let (a, b) = pair();
     let route = "sp5:go";
-    alice_deploys_b_learns(&a, &b, route, "");
+    alice_deploys_b_learns(&a, &b, route, "kind=action");
     let t0 = etag_of(&get_policy_as(&b, "alice", route).1);
     assert!(!t0.is_empty(), "B serves a policy ETag");
     let (s, h, body) = put_policy_as(&a, "alice", route, json!({"execute": ["owner", "sub:bob"]}));
@@ -1036,7 +1310,7 @@ fn stale_peer_writes_do_not_resurrect_a_deleted_verb() {
     let (a, b) = pair();
     for op in ["policy", "props", "rollback", "code"] {
         let route = format!("sp6{op}:go");
-        alice_deploys_b_learns(&a, &b, &route, "");
+        alice_deploys_b_learns(&a, &b, &route, "kind=action");
         if op == "props" {
             let (s, _, body) = put_facet(&a, "alice", &route, "props", "application/json", None, PROPS_BODY.as_bytes());
             assert_eq!(s, StatusCode::NO_CONTENT, "control: the props body is valid on a live verb: {body}");
@@ -1079,7 +1353,7 @@ fn stale_peer_revoked_match_writes_cases() {
 fn stale_peer_former_owner_cannot_undo_a_reown() {
     let (a, b) = pair();
     let route = "sp7:go";
-    alice_deploys_b_learns(&a, &b, route, "");
+    alice_deploys_b_learns(&a, &b, route, "kind=action");
     assert!(a.exec.reown(route, "alice", "carol").is_some_and(|r| r.is_ok()), "reown on A");
     assert_eq!(stored_row(&a, route).unwrap().owner, "carol", "precondition: reowned on A");
 
@@ -1098,14 +1372,14 @@ fn stale_peer_former_owner_cannot_undo_a_reown() {
 fn stale_peer_store_read_failure_fails_closed_on_every_verb_write() {
     let (fs, a, b) = fault_pair();
     let route = "sp8:go";
-    alice_deploys_b_learns(&a, &b, route, "");
+    alice_deploys_b_learns(&a, &b, route, "kind=action");
     let sha = stored_row(&a, route).expect("stored").sha256;
     let before = row_json(&a, route);
     fs.fail_deployment_read(route);
 
     let cases: Vec<(&str, (StatusCode, HeaderMap, String))> = vec![
-        ("create-only POST", post_module_full(&b, "alice", route, "", true, &comp(2))),
-        ("plain POST", post_module_full(&b, "alice", route, "", false, &comp(2))),
+        ("create-only POST", post_module_full(&b, "alice", route, "kind=action", true, &comp(2))),
+        ("plain POST", post_module_full(&b, "alice", route, "kind=action", false, &comp(2))),
         ("PUT code", put_facet(&b, "alice", route, "code", "application/wasm", None, &comp(3))),
         ("PUT policy", put_policy_as(&b, "alice", route, json!({"execute": "owner"}))),
         ("PUT props", put_facet(&b, "alice", route, "props", "application/json", None, PROPS_BODY.as_bytes())),
@@ -1126,7 +1400,8 @@ fn stale_peer_store_read_failure_fails_closed_on_every_verb_write() {
     let injected = fs.injected();
     fs.heal();
     assert!(injected > 0, "the read fault never fired (intercept did not fire)");
-    for (what, (s, _, body)) in &cases {
+    for (what, (s, h, body)) in &cases {
+        assert_eq!(h.get(header::RETRY_AFTER).and_then(|v| v.to_str().ok()), Some("1"), "{what}: {body}");
         assert_eq!(
             *s,
             StatusCode::SERVICE_UNAVAILABLE,
@@ -1171,11 +1446,18 @@ fn stale_peer_process_isolation_node_syncs_too() {
     let st = Arc::new(st);
 
     let route = "sp9:go";
-    assert_eq!(post_module(&a, "alice", route, "", false, &comp(1)).0, StatusCode::CREATED);
+    assert_eq!(post_module(&a, "alice", route, "kind=action", false, &comp(1)).0, StatusCode::CREATED);
     let before = row_json(&a, route);
 
-    let (s, _, body) =
-        send_full(&st, "bob", "POST", &format!("/act/modules?verb={route}"), Some("application/wasm"), &[], comp(2));
+    let (s, _, body) = send_full(
+        &st,
+        "bob",
+        "POST",
+        &format!("/act/modules?verb={route}&kind=action"),
+        Some("application/wasm"),
+        &[],
+        comp(2),
+    );
     assert_eq!(s, StatusCode::FORBIDDEN, "bob through a process-isolation node: {body}");
     assert_eq!(row_json(&a, route), before);
     let (s, _, body) = send_full(&st, "alice", "GET", &format!("/act/{route}/policy"), None, &[], Vec::new());
@@ -1222,7 +1504,7 @@ fn make_unloadable(n: &Node, route: &str) {
 fn stale_peer_unloadable_row_refuses_the_write_instead_of_judging_the_old_entry() {
     let (a, b) = pair();
     let route = "sp11:go";
-    alice_deploys_b_learns(&a, &b, route, "");
+    alice_deploys_b_learns(&a, &b, route, "kind=action");
     assert_eq!(put_policy_as(&a, "alice", route, json!({"write": ["owner", "sub:bob"]})).0, StatusCode::NO_CONTENT);
     b.exec.reload_route(route);
     let stale = b.exec.verb_registration_at(route).expect("B runs the verb");
@@ -1234,11 +1516,19 @@ fn stale_peer_unloadable_row_refuses_the_write_instead_of_judging_the_old_entry(
     make_unloadable(&a, route);
     let before = row_json(&a, route);
 
-    let (s, _, body) = put_policy_as(&b, "bob", route, json!({"execute": "public"}));
+    let (s, h, body) = put_policy_as(&b, "bob", route, json!({"execute": "public"}));
     assert_eq!(s, StatusCode::SERVICE_UNAVAILABLE, "bob's write against a row that cannot load: {body}");
     assert!(body.contains("an operator must repair it"), "{body}");
+    assert!(h.get(header::RETRY_AFTER).is_none(), "a retry cannot clear it: {body}");
     assert_eq!(row_json(&a, route), before, "the refused write changed the row");
     assert!(b.exec.verb_registration_at(route).is_some(), "a failed refresh keeps the entry the peer held");
+
+    // A redeploy takes the same section: the same lasting refusal.
+    let uri = format!("/act/modules?verb={route}&kind=action");
+    let (s, h, body) = send_full(&b.st, "bob", "POST", &uri, Some("application/wasm"), &[], comp(2));
+    assert_eq!(s, StatusCode::SERVICE_UNAVAILABLE, "bob's redeploy against a row that cannot load: {body}");
+    assert!(body.contains("an operator must repair it"), "{body}");
+    assert!(h.get(header::RETRY_AFTER).is_none(), "a retry cannot clear it: {body}");
 }
 
 /// Capture every tracing event on this thread until the guard drops.
@@ -1259,7 +1549,7 @@ fn messages(layer: &crate::telemetry::test_capture::CaptureLayer) -> Vec<String>
 fn listener_reload_of_an_unloadable_row_logs_one_skip_warning() {
     let (a, b) = pair();
     let route = "sp12:go";
-    alice_deploys_b_learns(&a, &b, route, "");
+    alice_deploys_b_learns(&a, &b, route, "kind=action");
     make_unloadable(&a, route);
 
     let (layer, _g) = capture();
@@ -1280,4 +1570,63 @@ fn single_node_verb_unloadable_logs_cases() {
         stale_peer_unloadable_row_refuses_the_write_instead_of_judging_the_old_entry,
         listener_reload_of_an_unloadable_row_logs_one_skip_warning,
     );
+}
+
+// ---- the failure-detail test reads another node's change (ADR-0214) ----------------------------
+
+const CAROL_WRITES: &str = r#"{"write":["owner","sub:carol"],"execute":["public"]}"#;
+const OWNER_WRITES: &str = r#"{"write":["owner"],"execute":["public"]}"#;
+
+/// A failing JavaScript verb on node A in which carol holds `write`, loaded on node B, where carol's
+/// failed call shows the member.
+fn carol_reads_on_b(a: &Node, b: &Node, js: &str, route: &str) {
+    crate::bootstrap::bootstrap_js_runner(&a.st, js);
+    crate::bootstrap::bootstrap_js_runner(&b.st, js);
+    let uri = format!("/act/modules?verb={route}&kind=action&lang=text/javascript&wall_ms=30000");
+    let src = b"function invoke(i){ throw new Error('leak-7f3a'); }".to_vec();
+    let (s, body) = send(&a.st, "POST", &uri, "text/javascript", src);
+    assert_eq!(s, StatusCode::CREATED, "deploy {route}: {body}");
+    let (s, body) = send(&a.st, "PUT", &policy_uri(route), "application/json", CAROL_WRITES.into());
+    assert_eq!(s, StatusCode::NO_CONTENT, "{body}");
+    b.exec.reload_route(route);
+    let body = carol_runs(b, route);
+    assert!(body.contains("restact_failure") && body.contains("leak-7f3a"), "setup: carol reads it on B: {body}");
+}
+
+fn carol_runs(n: &Node, route: &str) -> String {
+    let (_, body) = send_as(&n.st, "carol", "POST", &format!("/act/{route}"), "application/json", b"{}".to_vec());
+    assert!(body.contains("script-error"), "the verb ran and failed: {body}");
+    body
+}
+
+#[track_caller]
+fn assert_no_member(what: &str, body: &str) {
+    assert!(!body.contains("restact_failure") && !body.contains("leak-7f3a"), "{what}: {body}");
+}
+
+/// Mutant: drop the refresh in `may_replace_code`.
+#[test]
+fn a_write_removed_on_another_node_is_withheld_before_this_node_reloads() {
+    let Some(js) = crate::tests::failure_detail_tests::js_runner() else { return };
+    let (a, b) = pair();
+    carol_reads_on_b(&a, &b, &js, "mnf:run");
+    let (s, body) = send(&a.st, "PUT", &policy_uri("mnf:run"), "application/json", OWNER_WRITES.into());
+    assert_eq!(s, StatusCode::NO_CONTENT, "{body}");
+    let writes = b.exec.verb_registration_at("mnf:run").expect("loaded on B").policy.write.len();
+    assert_eq!(writes, 2, "setup: node B still holds carol's write");
+    assert_no_member("after node A removed the write", &carol_runs(&b, "mnf:run"));
+}
+
+/// A definition this node cannot re-read is not trusted. Mutant: drop the refresh, or ignore its error.
+#[test]
+fn a_failed_reread_of_the_definition_withholds() {
+    let Some(js) = crate::tests::failure_detail_tests::js_runner() else { return };
+    let base: Arc<dyn Store> = Arc::new(MemStore::new());
+    let fault = crate::tests::fault_store_tests::FaultStore::new(base.clone());
+    let (a, b) = pair_on(base, fault.clone());
+    carol_reads_on_b(&a, &b, &js, "mne:run");
+    fault.fail_deployment_routes();
+    let body = carol_runs(&b, "mne:run");
+    assert!(fault.injected() > 0, "the definition was never re-read");
+    assert_no_member("the re-read failed", &body);
 }

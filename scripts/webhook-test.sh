@@ -95,6 +95,7 @@ api() { # api <method> <path> [curl args...] -> body, newline, status
 status_of() { printf '%s' "${1##*$'\n'}"; }
 expect_status() { chk "$1 (HTTP)" "$RS" "$2"; }
 no_www() { case "$RH" in *www-authenticate*) bad "$1: a WWW-Authenticate field was sent";; *) ok "$1: no WWW-Authenticate";; esac; }
+retry_after_1() { printf '%s\n' "$RH" | grep -qx 'retry-after: 1'; }
 replay_hdr() { case "$RH" in *'restact-webhook-replay: 1'*) return 0;; *) return 1;; esac; }
 
 verifiers() { printf '[{\\"route\\":\\"%s\\",\\"owner\\":\\"%s\\"}]' "$1" "$2"; }   # the member's text, escaped for a JSON string
@@ -190,7 +191,8 @@ main_cells() { # main_cells <label> <iso>
   sleep 2
   ghdl fl:recv "$flbody"
   expect_status "[$p] a delivery while the first runs" 409
-  has "[$p] the 409 is a conflict" 'conflict' "$RB"
+  has "[$p] the 409 is request-in-flight" '"restact_code":"request-in-flight"' "$RB"
+  retry_after_1 && ok "[$p] ... with Retry-After: 1" || bad "[$p] no Retry-After: 1 in: $RH"
   [ ! -s "$RUN_DIR/first.status" ] && ok "[$p] the first delivery was still running (the hold was real)" || bad "[$p] the first delivery had already answered $(cat "$RUN_DIR/first.status"): the 409 proves nothing"
   release fl
   wait "$p1"
@@ -199,6 +201,28 @@ main_cells() { # main_cells <label> <iso>
   expect_status "[$p] after the commit the redelivery" 200
   replay_hdr && ok "[$p] ... is the replay" || bad "[$p] ... must carry the replay header: $RH"
   chk "[$p] exactly one write persists" "$(count fl)" 1
+
+  say "[$p] a verify-gated route takes no query parameter (restactd#2206)"
+  route qv github "$RUN" || return 1
+  nb; local qvbody="$BF" okcode
+  ghdl "qv:recv?x=1" "$qvbody"; expect_status "[$p] a correctly signed delivery carrying an undeclared parameter is 400" 400
+  has "[$p] ... naming the parameter" "'x'" "$RB"
+  ghdl qv:recv "$qvbody"; expect_status "[$p] the refused delivery claimed nothing: the same delivery without the parameter runs" 200
+  has "[$p] ... and the verb ran once" 'ran:1' "$RB"
+  ghdl "qv:recv?x=1" "$qvbody"; expect_status "[$p] a re-sent accepted delivery with an added parameter is 400, not the replay" 400
+  replay_hdr && bad "[$p] the 400 must not carry the replay header: $RH" || ok "[$p] ... and it is not the replay"
+  chk "[$p] the verb did not run again" "$(count qv)" 1
+  nb; qvbody="$BF"
+  dl /act/qv:recv "$qvbody" -H "x-hub-signature-256: sha256=$(printf '%064d' 0)" -H 'x-github-event: push'; okcode="$RS"
+  dl "/act/qv:recv?x=1" "$qvbody" -H "x-hub-signature-256: sha256=$(printf '%064d' 0)" -H 'x-github-event: push'
+  [ "$okcode" != 400 ] && chk "[$p] a bad signature is answered the same with or without a parameter (the signature comes first)" "$RS" "$okcode" || bad "[$p] control: a bad signature must not be 400 ($okcode)"
+  for rq in tag '*'; do
+    local dq; dq="$(curl -gs --max-time 30 -w '\n%{http_code}' -X POST -H "Authorization: Bearer $ALICE" -H 'Content-Type: text/javascript' --data-binary "$RUN" \
+      "$B/act/modules?verb=qv:other&kind=action&exec=public&http=true&verify=github&verify_secret=ws/1/secrets/qv&lang=text/javascript&runs_as=owner&wall_ms=30000&request_query=$rq")"
+    chk "[$p] verify with request_query=$rq is refused at deploy (400)" "$(status_of "$dq")" 400
+    has "[$p] ... naming request_query" 'request_query' "$dq"
+    has "[$p] ... and verify" 'verify' "$dq"
+  done
 
   say "[$p] a 422 from the verb releases the claim"
   route rl github "$GATED" || return 1
@@ -219,6 +243,7 @@ main_cells() { # main_cells <label> <iso>
   local rc=$?
   [ "$rc" = 28 ] && ok "[$p] the first request was held until the client gave up (curl 28)" || bad "[$p] the first request must still be running when the client disconnects (curl exit $rc)"
   ghdl dc:recv "$dcbody"; expect_status "[$p] a resend after the disconnect, the verb still running" 409
+  has "[$p] ... as request-in-flight" '"restact_code":"request-in-flight"' "$RB"
   release dc
   wait_count dc 1 && ok "[$p] the first run committed after the disconnect" || bad "[$p] the first run never committed"
   # The write is visible before the run records its outcome (under isolation the worker commits, then the server

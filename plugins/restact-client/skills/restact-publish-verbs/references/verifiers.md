@@ -24,13 +24,13 @@ An object at the mount. Its binding is written with `PUT /act/ws/1/secrets/githu
 {"verifiers": "[{\"route\":\"github/acme:recv\",\"owner\":\"alice\"}]"}
 ```
 
-The key (at least 16 bytes) is written by the mount's `seal` verb, from stdin; a `PUT` with a `value` member is `400`. First take the route from discovery and check that its `sourceMediaType` is `application/x-native`; at any other depth `seal` is an ordinary verb someone else may own. See `restact-data-plane`'s `references/objects.md`.
+The key (at least 16 bytes) is written by the mount's `seal` verb, from stdin; a `PUT` with a `value` member is `400`. First take the route from discovery and check that its `sourceMediaType` is `application/x-native`; on a host without `secrets-management` a `seal` is an ordinary verb someone else may own. See `restact-data-plane`'s `references/objects.md`.
 
 ```sh
 jq -Rs '{value: rtrimstr("\n")}' < key.txt | restact call ws/1/secrets/github-acme:seal -
 ```
 
-`verifiers` is a string holding JSON text, a list of `{route, owner}`. The host re-checks the binding and the owner's `read` on every delivery, so removing an entry or the right stops deliveries at once. A key is cached 30 s per node; a write through the mount applies at once on that node, a change made directly in the secrets backend within 30 s. Share a reference across routes only on purpose: a delivery signed with it is accepted once at each.
+`verifiers` is a string holding JSON text, a list of `{route, owner}`. Only a list stored on the reference itself counts, never an inherited value or a declared default. The host re-checks the binding and the owner's `read` on every delivery, so removing an entry or the right stops deliveries at once. A key is cached 30 s per node; a write through the mount applies at once on that node, a change made directly in the secrets backend within 30 s. Share a reference across routes only on purpose: a delivery signed with it is accepted once at each.
 
 ## Schemes (all HMAC-SHA256)
 
@@ -49,10 +49,11 @@ Timestamps must be within 300 s of the host clock. Svix sends `svix-*` names by 
 |---|---|
 | verb ran | the verb's own status |
 | same signed delivery after a commit | `200`, empty body, `Restact-Webhook-Replay: 1`; verb not run |
-| same delivery while the first runs | `409 conflict` |
+| same delivery while the first runs | `409 request-in-flight`, `Retry-After: 1` |
 | bad or missing header, stale time, wrong signature | `403 signature-invalid`, detail ends in the reason |
 | key, binding or owner read unconfirmed | `503 unavailable`, `Retry-After: 1` |
 | replay guard full | `503 unavailable`, no `Retry-After`; the detail names the variable to raise |
+| the replay guard unable to record the delivery, or the claim lost before the verb started | `503 unavailable`, `Retry-After: 1`; the verb did not run |
 | owner's webhook account spent, or its share of the claims this node is starting | `429 quota` |
 | the node's claim capacity full for 1 s | `503 unavailable`, `Retry-After: 1` |
 

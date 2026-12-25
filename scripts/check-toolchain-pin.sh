@@ -5,8 +5,9 @@
 # The Dockerfile's builder stage (`FROM rust:<X.Y.Z>-... AS builder`) must carry exactly the
 # same version; a floating tag such as `rust:1-bookworm` is drift too.
 # The cargo-component version the Dockerfile installs (`cargo install cargo-component --version X`)
-# must equal every `tool: cargo-component@X` install in .github/workflows/ci.yml; a floating
-# install there is drift too.
+# must equal every `tool: cargo-component@X` install in .github/workflows/*.y*ml and the
+# composite actions (read from the parsed YAML, so any spelling: quoted, block scalar, list, whitespace- or
+# comma-separated); a floating install there is drift too. Needs PyYAML.
 # release/build.Dockerfile's literal Rust FROM must carry the same Rust version (and a digest); release/versions.env
 # must carry the same cargo-component version.
 # Run via `make check-toolchain-pin`; CI's `static` job runs it. Exits non-zero on drift.
@@ -59,13 +60,55 @@ if [ "$fail" -eq 0 ] && [ -f Dockerfile ]; then
     fi
   fi
 fi
-if [ "$fail" -eq 0 ] && [ -f Dockerfile ] && [ -f .github/workflows/ci.yml ]; then
+if [ "$fail" -eq 0 ] && [ -f Dockerfile ]; then
   cc_df="$(sed -nE 's/^[[:space:]]*RUN[[:space:]].*cargo install[[:space:]].*cargo-component.*--version[[:space:]]+([^[:space:]]+).*/\1/p' Dockerfile | head -1)"
   [ -n "$cc_df" ] || err "Dockerfile has no 'cargo install cargo-component --version X' line"
-  while IFS= read -r item; do
-    cc_ci="${item#cargo-component}"; cc_ci="${cc_ci#@}"
-    [ "$cc_ci" = "$cc_df" ] || err "cargo-component in ci.yml '${cc_ci:-floating}' != Dockerfile '$cc_df' (pin every install to the same version)"
-  done < <(sed -nE 's/^[[:space:]]*tool:[[:space:]]*(.*)$/\1/p' .github/workflows/ci.yml | tr ',' '\n' | sed -E 's/#.*//; s/^[[:space:]]+//; s/[[:space:]]+$//' | grep -E '^cargo-component(@|$)' || true)
+  # Every `tool:` value in every workflow and composite action, read from the PARSED YAML (any spelling: block
+  # or flow mapping, quoted, a block scalar, a value on the next line, an anchor, a YAML list), split on commas
+  # and whitespace as taiki-e/install-action does. Needs PyYAML (install scripts/ci/requirements.txt) and Python 3.11+, user site included.
+  python3 -E -P -c "import yaml" 2>/dev/null || { echo "check-toolchain-pin: PyYAML (and Python 3.11+) is required (see the header of scripts/ci/requirements.txt for the install commands)" >&2; exit 2; }
+  cc_files=()
+  while IFS= read -r f; do cc_files+=("$f"); done < <(find .github/workflows .github/actions -type f \( -name '*.yml' -o -name '*.yaml' \) 2>/dev/null | LC_ALL=C sort)
+  for f in "${cc_files[@]}"; do
+    if ! tools="$(python3 -E -P - "$f" 2>&1 <<'PY'
+import re, sys, yaml
+def items(v):
+    if isinstance(v, str):
+        return [t for t in re.split(r"[,\s]+", v) if t]
+    if isinstance(v, list):
+        return [t for x in v for t in items(x)]
+    return []
+def walk(n, seen, out):
+    if id(n) in seen:
+        return
+    seen.add(id(n))
+    if isinstance(n, dict):
+        for k, v in n.items():
+            if k == "tool":
+                out.extend(items(v))
+            walk(v, seen, out)
+    elif isinstance(n, list):
+        for v in n:
+            walk(v, seen, out)
+try:
+    out = []
+    for d in yaml.safe_load_all(open(sys.argv[1], encoding="utf-8")):
+        walk(d, set(), out)
+except Exception as e:
+    print(f"the file does not parse as YAML ({type(e).__name__})", file=sys.stderr)
+    sys.exit(1)
+print("\n".join(out))
+PY
+)"; then
+      err "cargo-component installs in $f cannot be verified: $(printf '%s' "$tools" | tail -1)"
+      continue
+    fi
+    while IFS= read -r item; do
+      case "$item" in cargo-component|cargo-component@*) ;; *) continue;; esac
+      cc_ci="${item#cargo-component}"; cc_ci="${cc_ci#@}"
+      [ "$cc_ci" = "$cc_df" ] || err "cargo-component in $f '${cc_ci:-floating}' != Dockerfile '$cc_df' (pin every install to the same version)"
+    done <<< "$tools"
+  done
 fi
 if [ "$fail" -eq 0 ] && [ -f release/build.Dockerfile ]; then
   # release/build.Dockerfile (the release runner build): its Rust image is a literal

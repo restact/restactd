@@ -26,7 +26,9 @@
 //! `cargo test -p restactd --test admin_durable -- reown_offline_392:: --test-threads=1`
 //! (PostgreSQL cells: add `--features postgres`).
 
+use crate::bloat_log::bloat_log;
 use crate::drained;
+use crate::kill_on_drop::{KillOnDrop, SpawnOwned};
 use crate::private_tempdir;
 use crate::require_artifact;
 use crate::shared_compile_cache;
@@ -34,7 +36,7 @@ use crate::shared_compile_cache;
 use std::collections::BTreeMap;
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
+use std::process::{Command, Stdio};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -146,7 +148,7 @@ fn base_cmd(args: &[&str], dir: Option<&Path>, env: &[(&str, &str)]) -> Command 
     c
 }
 
-fn wait_out(child: Child, limit: u64) -> Out {
+fn wait_out(child: KillOnDrop, limit: u64) -> Out {
     let pid = child.id();
     let done = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let d2 = done.clone();
@@ -170,7 +172,7 @@ fn wait_out(child: Child, limit: u64) -> Out {
 }
 
 fn run(args: &[&str], dir: Option<&Path>, env: &[(&str, &str)]) -> Out {
-    wait_out(base_cmd(args, dir, env).spawn().expect("spawn restactd"), 180)
+    wait_out(base_cmd(args, dir, env).spawn_owned().expect("spawn restactd"), 180)
 }
 
 /// `restactd reown --from F --to T --path P <extra...>` on `dir`.
@@ -202,7 +204,7 @@ fn pty_cmdline(args: &[&str]) -> String {
 
 /// Run on a pseudo-terminal (util-linux `script`), so stdin and stderr are a terminal. The
 /// terminal merges stdout and stderr: everything lands in `Out::stdout`, CR removed.
-fn spawn_pty(args: &[&str], dir: &Path, env: &[(&str, &str)]) -> Child {
+fn spawn_pty(args: &[&str], dir: &Path, env: &[(&str, &str)]) -> KillOnDrop {
     let mut c = Command::new("script");
     c.args(["-qefc", &pty_cmdline(args), "/dev/null"])
         .stdin(Stdio::piped())
@@ -215,7 +217,7 @@ fn spawn_pty(args: &[&str], dir: &Path, env: &[(&str, &str)]) -> Child {
     for (k, v) in env {
         c.env(k, v);
     }
-    c.spawn().expect("spawn script (util-linux)")
+    c.spawn_owned().expect("spawn script (util-linux)")
 }
 
 fn run_pty(args: &[&str], dir: &Path, env: &[(&str, &str)], input: &str) -> Out {
@@ -244,7 +246,7 @@ fn text(log: &Log) -> String {
 }
 
 struct Host {
-    child: Child,
+    child: KillOnDrop,
     base: String,
     stderr: Log,
 }
@@ -329,7 +331,7 @@ fn spawn(dir: Option<&Path>, env: &[(&str, &str)]) -> Outcome {
         cmd.env(k, v);
     }
     let warm = shared_compile_cache::first_compile_lock(&cmd, &shared_compile_cache::env_runners(&cmd));
-    let mut child = cmd.spawn().expect("spawn restactd");
+    let mut child = cmd.spawn_owned().expect("spawn restactd");
     let (stdout, mut out_reader) = drained::spawn_reader(child.stdout.take().unwrap());
     let (stderr, mut err_reader) = drained::spawn_reader(child.stderr.take().unwrap());
     let deadline = Instant::now() + Duration::from_secs(90);
@@ -738,7 +740,7 @@ fn d1_a_real_move_off_a_terminal_without_yes_exits_2_before_the_store_is_opened(
         &[],
     );
     c.stdin(Stdio::piped());
-    let mut child = c.spawn().unwrap();
+    let mut child = c.spawn_owned().unwrap();
     // reown never reads it, so it may exit before the write lands; a broken pipe is that, not a failure.
     if let Err(e) = child.stdin.take().unwrap().write_all(b"y\n") {
         assert_eq!(e.kind(), std::io::ErrorKind::BrokenPipe, "write to reown's stdin: {e}");
@@ -1057,6 +1059,7 @@ fn d6_a_dry_run_writes_no_audit_line() {
 fn d3_a_dry_run_changes_nothing_takes_no_lock_and_prints_what_the_real_run_prints() {
     require_js!();
     let a = fresh(&plain_base());
+    bloat_log(a.path());
     let before = tree(a.path(), false);
     let dry = go(a.path(), "bob", "alice", "ws/acme", &["--subtree", "--dry-run", "--no-secrets"], &[]);
     assert_eq!(dry.code, 0, "{}", dry.dump());
@@ -1069,12 +1072,65 @@ fn d3_a_dry_run_changes_nothing_takes_no_lock_and_prints_what_the_real_run_print
     // Beside a live server: the dry run reads, exits 0 and the server keeps its lock and store.
     let c = fresh(&plain_base());
     let h = boot(c.path(), &auth_env(INPROC, &[]));
+    bloat_log(c.path());
     let live_before = tree(c.path(), false);
     let live = go(c.path(), "bob", "alice", "ws/acme", &["--subtree", "--dry-run", "--no-secrets"], &[]);
     assert_eq!(live.code, 0, "a dry run runs beside a live server: {}", live.dump());
     assert_eq!(counts(live.done().unwrap()).0, 5, "{}", live.dump());
     assert_eq!(h.get(None, "/healthz").0, 200, "the server keeps serving");
     assert_eq!(tree(c.path(), false), live_before, "the server's holder text and store are untouched");
+}
+
+/// Only a server folds the object index log, so a booted one must.
+fn a_server_folds_the_object_index_log() {
+    require_js!();
+    for (name, backend) in BACKENDS {
+        let d = fresh(&plain_base());
+        let bloated = bloat_log(d.path());
+        let h = boot(d.path(), &auth_env(backend, &[]));
+        // The sweep at boot lists too: a listing that meets its fold answers without waiting for it.
+        let end = Instant::now() + Duration::from_secs(30);
+        loop {
+            assert_eq!(h.get(Some(&mint("bob")), "/act").0, 200, "[{name}]");
+            let len = std::fs::metadata(d.path().join("store/objects.log")).unwrap().len();
+            if len < bloated / 4 {
+                break;
+            }
+            assert!(Instant::now() < end, "[{name}] the log was not folded: {bloated} -> {len} bytes");
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        h.stop();
+    }
+}
+
+/// A worker never folds, so the server must after one has run, with no listing to prompt it.
+fn a_create_by_an_isolated_action_folds_the_object_index_log() {
+    require_js!();
+    let d = fresh(&plain_base());
+    let h = boot(d.path(), &auth_env(PROCESS, &[]));
+    let tok = mint("bob");
+    let make = r#"function invoke(i){ obj.setAt("made/by-action", "v", "1"); return "ok"; }"#;
+    assert_eq!(h.deploy(Some(&tok), "maker:make", make, ""), 201, "deploy");
+
+    // Appended behind the idle server, as earlier workers' creates would be: past its base plus 1 MiB.
+    let log = d.path().join("store/objects.log");
+    let mut added = String::new();
+    for i in 0..45_000 {
+        let json = format!(r#"{{"add":["grown/{i:06}"]}}"#);
+        added.push_str(&format!("{:08x} {json}\n", crc32fast::hash(json.as_bytes())));
+    }
+    std::fs::OpenOptions::new().append(true).open(&log).unwrap().write_all(added.as_bytes()).unwrap();
+    let header = |b: &[u8]| b.split(|c| *c == b'\n').next().unwrap().to_vec();
+    let grown = std::fs::read(&log).unwrap();
+
+    // Nothing from here to the check may make the server read the index: no listing, no data-plane write.
+    let (code, body) = h.call(Some(&tok), "POST", "/act/maker:make", "application/json", b"{}");
+    assert_eq!(code, 200, "invoke: {body}");
+    let after = std::fs::read(&log).unwrap();
+    assert!(header(&after) != header(&grown), "the log was not folded: {} -> {} bytes", grown.len(), after.len());
+    assert!(after.len() < grown.len() * 2 / 3, "{} -> {} bytes", grown.len(), after.len());
+    assert!(String::from_utf8_lossy(&after).contains("\"made/by-action\""), "the action's create is listed");
+    h.stop();
 }
 
 /// ADR-0131 D3 step 4: busy is exit 6 and names the holder; when the holder reads `server` the
@@ -1144,24 +1200,15 @@ fn a_dropped_hold_releases_the_lock_while_a_forked_child_still_holds_a_copy_of_i
         }
     };
     assert!(busy(), "control: a held guard locks the directory");
-    // Kills and reaps the child even when an assertion below panics.
-    struct Reap(std::process::Child);
-    impl Drop for Reap {
-        fn drop(&mut self) {
-            let _ = self.0.kill();
-            let _ = self.0.wait();
-        }
-    }
     // A stdio descriptor is not close-on-exec, so this child keeps its copy across the exec.
-    let child = Command::new("sleep")
+    let mut child = Command::new("sleep")
         .arg("60")
         .stdin(Stdio::from(guard.0.try_clone().unwrap()))
         .stdout(Stdio::null())
         .stderr(Stdio::null())
-        .spawn()
+        .spawn_owned()
         .expect("spawn sleep");
-    let mut child = Reap(child);
-    assert!(child.0.try_wait().unwrap().is_none(), "the child that holds the copy is running");
+    assert!(child.try_wait().unwrap().is_none(), "the child that holds the copy is running");
     drop(guard);
     assert!(!busy(), "the dropped guard left the directory locked: a child holds a copy of its descriptor");
 }
@@ -1253,7 +1300,13 @@ fn d3_a_directory_that_is_not_a_store_root_is_exit_2_and_left_as_it_was() {
     std::fs::create_dir(&empty).unwrap();
     let nofmt = parent.path().join("no-format");
     std::fs::create_dir_all(nofmt.join("store")).unwrap();
-    std::fs::write(nofmt.join("store").join("objects.json"), "[]").unwrap();
+    // A valid, empty object index, so the missing stamp is all that is wrong.
+    std::fs::write(
+        nofmt.join("store").join("objects.log"),
+        r#"9ae4c9b0 {"format":"restact-objects/1","epoch":"00000000000000000000000000000000","base":0}"#.to_owned()
+            + "\n",
+    )
+    .unwrap();
     let foreign = parent.path().join("foreign-format");
     std::fs::create_dir_all(foreign.join("store")).unwrap();
     std::fs::write(foreign.join("store").join("format.json"), r#"{"format":"restact-fsstore/999","createdAt":1}"#)
@@ -1443,7 +1496,7 @@ fn d7_a_stdout_that_cannot_be_written_is_exit_1_stopped_part_way() {
     // A dry run: nothing to roll back, nothing audited.
     let mut a = vec!["reown", "--from", "bob", "--to", "alice", "--path", "ws/acme", "--subtree", "--dry-run"];
     a.extend_from_slice(GO);
-    let dry = wait_out(base_cmd(&a, Some(d.path()), &[]).stdout(full()).spawn().expect("spawn restactd"), 180);
+    let dry = wait_out(base_cmd(&a, Some(d.path()), &[]).stdout(full()).spawn_owned().expect("spawn restactd"), 180);
     assert_eq!(dry.code, 1, "{}", dry.dump());
     assert!(dry.stderr.contains("cannot write to stdout"), "{}", dry.dump());
     assert!(!dry.stderr.contains("panicked"), "{}", dry.dump());
@@ -1453,7 +1506,7 @@ fn d7_a_stdout_that_cannot_be_written_is_exit_1_stopped_part_way() {
     // A real move: the first item commits, then the write fails.
     let mut a = vec!["reown", "--from", "bob", "--to", "alice", "--path", "ws/acme", "--subtree"];
     a.extend_from_slice(GO);
-    let real = wait_out(base_cmd(&a, Some(d.path()), &[]).stdout(full()).spawn().expect("spawn restactd"), 180);
+    let real = wait_out(base_cmd(&a, Some(d.path()), &[]).stdout(full()).spawn_owned().expect("spawn restactd"), 180);
     assert_eq!(real.code, 1, "{}", real.dump());
     assert!(real.stderr.contains("cannot write to stdout"), "{}", real.dump());
     assert!(!real.stderr.contains("panicked"), "{}", real.dump());
@@ -2269,6 +2322,8 @@ fn reown_offline_392_batch_03() {
 fn reown_offline_392_batch_04() {
     batch!(
         d3_a_dry_run_changes_nothing_takes_no_lock_and_prints_what_the_real_run_prints,
+        a_server_folds_the_object_index_log,
+        a_create_by_an_isolated_action_folds_the_object_index_log,
         d3_busy_is_exit_6_and_a_server_holder_gets_the_admin_reown_hint,
         a_dropped_hold_releases_the_lock_while_a_forked_child_still_holds_a_copy_of_it,
         d3_the_lock_is_held_through_the_prompt_with_the_holder_reown,

@@ -26,7 +26,7 @@ def invoke(input):
 ## HTTP verbs: `handle(input)` (feature `verb-http-handler`)
 
 Deployed with `http=true`, a script defines `handle(input)` instead of
-`invoke` and returns the response; without `http=true` `handle` is never called. In JavaScript both may be `async`: queued promise work (`.then`, `await`, `queueMicrotask`) runs to completion inside the call, and an `async` entry answers its resolved value. An unhandled rejection, a job that throws, or an entry promise that never settles ends the call `422` `script-error`; an entry that throws runs no job. Jobs the top level queued run before the entry is called (a rejection from them must be handled by then, or the call fails), and jobs queued while the answer is read (`toJSON`, a getter) run before the call answers. A `FinalizationRegistry` callback runs as an ordinary job, at a time the engine chooses. Python entry points are synchronous: a top-level `async def invoke` with no `handle` (or `async def handle` with no `invoke`) is refused at upload (`422` `invalid-source`), and an entry that returns a coroutine or `asyncio.gather(...)` fails the call `422` `script-error`; use `asyncio.run(...)` inside a plain `def`.
+`invoke` and returns the response; without `http=true` `handle` is never called. A JavaScript `handle` that is not a function counts as not defined, so `invoke` runs; Python calls whatever `handle` is bound to. In JavaScript both may be `async`: queued promise work (`.then`, `await`, `queueMicrotask`) runs to completion inside the call, and an `async` entry answers its resolved value. An unhandled rejection, a job that throws, or an entry promise that never settles ends the call `422` `script-error`; an entry that throws runs no job. A tagged error keeps its own code there: a rejection reason or a job's error that carries a code answers with that code, as it does when the entry throws it. Jobs the top level queued run before the entry is called (a rejection from them must be handled by then, or the call fails), and jobs queued while the answer is read (`toJSON`, a getter) run before the call answers. A `FinalizationRegistry` callback runs as an ordinary job, at a time the engine chooses. Python entry points are synchronous: a top-level `async def invoke` with no `handle` (or `async def handle` with no `invoke`) is refused at upload (`422` `invalid-source`), and an entry that returns a coroutine or `asyncio.gather(...)` fails the call `422` `script-error`; use `asyncio.run(...)` inside a plain `def`.
 
 ```js
 function handle(input) {
@@ -49,14 +49,18 @@ function handle(input) {
 | `headers` | names to strings: `content-type` goes to the content-type setter, others to `setHeader` (only `Content-Disposition`, `Cache-Control` (a function only: `no-store`, `must-revalidate`), `Content-Language`, `Location`; at most 8192 bytes together) |
 | `body` | what `invoke` may return |
 
-Python: `response.set_status/set_header/set_content_type`, `request.method()`, `request.header(name)`.
+Python: `response.set_status/set_header/set_content_type`, `request.method()`, `request.header(name)`, `request.query(name)`, `request.query_all(name)`, `request.api_root()`.
+JS `request.apiRoot()` / Python `request.api_root()` return the API root's path (feature `request-api-root`): `/act` on restactd, the same in every frame.
+`Location` may also be a relative reference (feature `verb-relative-location`): resolved against the request URL (the route, no query, in a composed/hook/accessor/facet frame) and sent as the resolved path (`orders/17` from `/act/orders:place` is sent `/act/orders/17`); a first segment holding `:` needs `./` (`./orders:view`); a result that leaves the origin or begins `//` is refused; the value is at most 2048 bytes.
 Without `http=true` any call of `request` or `response`, `method()` included, ends the call `500 trap`. A verb that composes such a verb receives `trap` from `compose` and may catch it; the trap ends only the callee.
-Any other key (e.g. `statusCode`), a refused status or header, or an undeclared content type is
-`500 invalid-verb-response` (the detail names the rule, never your value). A function may answer
+Any other key (e.g. `statusCode`, or a JS symbol key), a refused status or header, or an undeclared content type is
+`500 invalid-verb-response` (the detail names the rule, never your value), unless the call then traps, runs
+out of CPU or memory, or does not catch a `cpu-budget` or `memory-limit` error, which answers as that does.
+A function may answer
 `200 204 400 403 404 409 410 415 422` (and `302` with a `redirects` grant); an action also `201 202` (and
 `303`). `401`, `429`, `5xx` are the host's. `Location` only with `201`/`302`/`303`. A status of `400` or more
-discards the verb's writes, hooks and events; the body is still sent. `request.header` reads only the names
-declared in `request_headers`. An HTTP verb composes functions only and cannot call `set-at-if`.
+discards the verb's writes, hooks and events; the body is still sent. `request.query(name)`/`request.queryAll(name)` (Python `query_all`) read only the parameters declared in `request_query` (first value or null / every value in order; undeclared = `invalid-input`). `request.header` reads only the names
+declared in `request_headers`. An accessor's `request_query` also decides which query names a bare-object request may carry (a `:list` that pages declares `pageSize,pageToken`). An HTTP verb composes functions only and cannot call `set-at-if`.
 
 ## Text in, and the object-value trap
 
@@ -75,7 +79,7 @@ declared in `request_headers`. An HTTP verb composes functions only and cannot c
 - **Object property values are typed** (feature `typed-values`). `obj.get("count")`
   returns the stored value parsed (`3`, `true`, a list/dict, or a string), and
   `obj.set("count", 3)` stores a number. JS `undefined`/`null` and Python `None`
-  as a value are refused (`invalid-input`; use `obj.remove`). A path, property name or string holding U+0000, or a path over 1024 bytes, is `invalid-input` too. Numbers are I-JSON
+  as a value are refused (`invalid-input`; use `obj.remove`). A path, property name or string holding U+0000, or a path over 1024 bytes, is `invalid-input` too, and so is a write that would create an object with more than 32 path segments. Numbers are I-JSON
   (finite, whole numbers within ±(2^53−1)); put bigger values in strings.
   A property written as a string (`"3"`) reads back as a string, so check the
   type when a client may have written it (the editor stubs type a value as
@@ -90,10 +94,11 @@ declared in `request_headers`. An HTTP verb composes functions only and cannot c
 - Request input is UTF-8 text (binary input is not preserved). A script can read a stored
   binary value up to 6 MiB (`obj.getBytes()` / `obj.get_bytes()`); for larger values or heavy
   transforms, author the verb in Rust/wasm. Script verbs cannot write a binary value; a compiled verb
-  can (`set-bytes` / `set-bytes-at`, feature `object-binary-write`).
+  can (`set-bytes` / `set-bytes-at`, feature `object-binary-write`); they can remove one (`removeBytes` / `removeBytesAt`).
 - A thrown error that carries the host-error tag by hand is not the host's: a code the host reserves
   (`unauthorized`, `quota`, `cpu-budget`, ...) other than `forbidden`, `not-found`, `conflict` and
-  `invalid-input` answers `invalid-input` naming it. Only an error the host raised in this request
+  `invalid-input` answers `invalid-input` naming it, and so does `script-error`, the code of an
+  uncaught exception. A tag whose code has no `U+0001` after it is no tag, and answers `script-error`. Only an error the host raised in this request
   (rethrown as caught) keeps its code and status.
 
 ## Capability globals
@@ -110,15 +115,17 @@ without roles, scopes, groups or claims.
 |---|---|---|---|
 | `log(...)` / `console.log`/`info`/`debug`/`warn`/`error` | `log(msg)` | `host.log` | JS: any values, joined with a space (objects as JSON), at the method's level; the host drops a line over 4096 bytes |
 | `compose(verb, input?)` | `compose(verb, input)` | `compose.invoke` | returns the callee's output string; throws/raises on error; edge must be in `?calls=`. An undeployed target throws code `verb-not-deployed` (read it with `hostCode(e)`/`host_code(e)`); only that code means absent, every other failure is a refusal |
-| `obj.get(name)` | `obj.get(name)` | `object.get` | `undefined`/`None` = absent OR read-denied; sees this call's own writes, as `getAt` does |
-| `obj.set(name, value)` | `obj.set(name, value)` | `object.set` | throws/raises at the call on ACL denial (`forbidden`), a set `final` property, or a refused creation (anchor write policy, governed-creation gate, secrets-mount or connector path); an existing object the caller may not read gives what an absent one would: the creation refusal, else `not-found` |
-| `obj.getAt(path, name)` | `obj.get_at(path, name)` | `object.get-at` | another object's property (note camelCase vs snake_case) |
+| `obj.get(name)` | `obj.get(name)` | `object.get` | `undefined`/`None` = absent OR read-denied; sees this call's own writes, as `getAt` does, including an inherited value after a write to or delete of its holder, and a successful `setAtIf` on `path()`; past 32 MiB parsed of inherited values the verb still runs, each get resolves its value when asked and repeated gets may see a concurrent write; a `runs_as=owner` verb, a verb it composes, a hook or a firing reads an inherited value each time it asks |
+| `obj.set(name, value)` | `obj.set(name, value)` | `object.set` | throws/raises at the call on ACL denial (`forbidden`), a set `final` property (a refusal by a declared property's `acl` or `final` ends the call even when caught: see below), or a refused creation (anchor write policy, governed-creation gate, secrets-mount or connector path, `object-too-large` over a per-object cap, then `quota` at the object limit, then `ancestor-claim`); an existing object the caller may not read gives what an absent one would: the creation refusal, else `not-found` |
+| `obj.getAt(path, name)` | `obj.get_at(path, name)` | `object.get-at` | another object's property (note camelCase vs snake_case); an inherited value over the one-read bound ends the call with `507` `memory-limit` |
 | `obj.setAt(path, name, value)` | `obj.set_at(path, name, value)` | `object.set-at` | cross-object write using the script's effective permissions |
-| `obj.remove(name)` / `obj.removeAt(path, name)` | `obj.remove(name)` / `obj.remove_at(path, name)` | `object.remove` / `remove-at` | remove a property, authorized as the matching write; unset = success; throws/raises `property-final` for a set `final` property; `removeAt`/`remove_at` throws `not-found` with no object at `path` |
+| `obj.delete()` / `obj.deleteAt(path)` | `obj.delete()` / `obj.delete_at(path)` | `object.delete` / `delete-at` | delete an object (feature `object-delete`), authorized as a data-plane `DELETE` by the runs-as principal; `delete` takes no arguments; `not-found`, `forbidden`, `governing-anchor`; under strict binding `object-binding` when a verb is anchored there (a verb never removes a verb); a later write to the path throws `conflict`; a discarded atomic set holding a delete answers `409` |
+| `obj.removeBytes()` / `obj.removeBytesAt(path)` | `obj.remove_bytes()` / `obj.remove_bytes_at(path)` | `object.remove-bytes` / `remove-bytes-at` | remove the binary value only (feature `object-binary-write`); succeeds where none is stored |
+| `obj.remove(name)` / `obj.removeAt(path, name)` | `obj.remove(name)` / `obj.remove_at(path, name)` | `object.remove` / `remove-at` | remove a property, authorized as the matching write; unset = success; throws/raises `property-final` for a set `final` property; `removeAt`/`remove_at` throws `not-found` with no object at `path`; held removals past 1,024 distinct names (or 1 MiB of names) of one object in a call throw `object-too-large` |
 | `obj.getBytes()` / `obj.getBytesAt(p)` | `obj.get_bytes()` / `obj.get_bytes_at(p)` | `object.get-bytes` | `{contentType, data: Uint8Array}` / `(content_type, data)` or `undefined`/`None`; over 6 MiB raises `memory-limit` |
 | `obj.setAtIf(path, name, value, expected)` | `obj.set_at_if(path, name, value, expected=None)` | `object.set-at-if` | compare-and-swap; `expected` null/`None` = iff absent; throws/raises `precondition-failed` when stale (always, uncompared, for a caller who may write but not read the property: bound retries) |
 | `obj.path()` | `obj.path()` | `object.path` | concrete path of the bound object, `null`/`None` when unbound |
-| `obj.query({prefix, orderBy, descending, predicate, limit, cursor})` | `obj.query(prefix=, order_by=, descending=, predicate=, limit=, cursor=)` | `object.query` | one ACL-filtered page: `objects[]` of `{path, properties, orderValue}` (Python: `.path`, `.properties`, `.order_value`) and `cursor` (null/`None` when done; pass it back as-is); `prefix` is empty or ends in `/` and could begin an object path, any other fails the call with `invalid-input`; feature `verb-object-query`; an `orderBy` property whose read access depends on the row needs the whole prefix, so past 10,000 rows it fails `unsupported-feature` (narrow the prefix); reads committed state, not writes this call still holds |
+| `obj.query({prefix, orderBy, descending, predicate, limit, cursor})` | `obj.query(prefix=, order_by=, descending=, predicate=, limit=, cursor=)` | `object.query` | one ACL-filtered page: `objects[]` of `{path, properties, orderValue}` (Python: `.path`, `.properties`, `.order_value`) and `cursor` (null/`None` when done; pass it back as-is; a page shorter than `limit`, even empty, can still have one); `prefix` is empty or ends in `/` and could begin an object path, any other fails the call with `invalid-input`; feature `verb-object-query`; an `orderBy` property whose read access depends on the row needs the whole prefix, so past 10,000 rows it fails `unsupported-feature` (narrow the prefix); reads committed state, not writes this call still holds |
 | `llm.complete(req)` | `llm.complete(req)` | `llm.complete` | one dict; needs the `llm` grant (deploy with `llm=allow`), not in a `function`; `maxOutputTokens` (JS) is `max_output_tokens` (Python) |
 | `obj.shape()` / `obj.shapeAt(p)` | `obj.shape()` / `obj.shape_at(p)` | `object.shape` | `{properties, children, verbs}`; examines at most the first 10,000 children in path order, readable or not; use query to see all; reads committed state, not writes this call still holds |
 | `caller.subject()` | `caller.subject()` | `identity.subject` | `null`/`None` when anonymous; by default an opaque PAIRWISE id (stable per user per verb owner, ADR-0173), not the login name |
@@ -139,7 +146,7 @@ without roles, scopes, groups or claims.
 
 There is no `import`/`require`. Shared helpers live in a lib file that you
 **concatenate ahead of each verb's source at deploy time** —
-`restact deploy --verb 'rooms/{id}:look' --lib _lib.js verbs/look.js` does exactly this
+`restact deploy --verb 'rooms/{id}:look' --kind function --lib _lib.js verbs/look.js` does exactly this
 (each `--lib`, in the order given, is followed by one newline, then the source) (the pattern
 scales to dozens of verbs sharing one helper file).
 
@@ -148,14 +155,19 @@ scales to dozens of verbs sharing one helper file).
 - **Deploy time**: the source is parse-checked; a syntax error is rejected
   `422` (`restact_code: invalid-source`) with the engine's message + line —
   you never get a `201` that fails at first invoke.
-- **Invoke time**: an uncaught exception surfaces as `script-error`, with the
-  exception message (and source location) in the problem `detail`. That text is
-  **caller-visible** — never put secrets in error messages; do use it as your
-  debugging channel.
+- **Invoke time**: an uncaught exception is `422` `script-error` with a fixed
+  `detail`. The message and source position are in the `restact_failure` member,
+  sent only to a caller who may replace the verb's code (that is your debugging
+  channel). Never put secrets in error messages: the host log keeps those of failed hooks and firings.
 - A JS verb that exhausts the runner's 24 MiB heap answers `507` `memory-limit`
   (uncatchable: a script that catches or absorbs the failure and returns still gets `507`; an `InternalError` is
   uncatchable too and answers `422` unless a swallowing builtin such as a `Promise` executor absorbs it). Recursing past the runner's
   192 KiB stack (about 680 plain frames) is also `507` `memory-limit`, but uncatchable: no `catch` runs.
   Python's heap limit raises `MemoryError`, a `422` `script-error`.
+- A write that a **declared property's** `acl` (`403 forbidden`) or `final` (`409 property-final`) refuses ends the
+  call with that refusal even when the script catches it: later writes, `compose` and `publish` are refused and the
+  writes still held are dropped. Writes to other objects that already committed stay (all but `atomic-invocation` and
+  HTTP verbs commit them at the call). A verb that composed the refused one may catch its error and go on. The object's own policy, a failed
+  `setAtIf` and other refusals stay catchable.
 - The source is re-parsed on **every invocation** (no bytecode cache) — keep
   hot verbs small.
