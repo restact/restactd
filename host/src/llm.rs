@@ -396,8 +396,8 @@ fn reconcile_outcome(plane: &BudgetPlane, usage: &Usage) -> (budget::ReconcileOu
     }
 }
 
-/// The cost the audit line reports, with whether it is an estimate: the figure the ledger row is billed. `None` at
-/// tier 0, which tracks no cost.
+/// The cost the audit line reports, with whether it is an estimate: the figure sent to the ledger, whose own write may
+/// still fail. `None` at tier 0, which tracks no cost.
 fn audited_cost(plane: &BudgetPlane, outcome: &budget::ReconcileOutcome) -> Option<(u128, bool)> {
     match outcome {
         _ if plane.meter_tier == 0 => None,
@@ -852,7 +852,7 @@ struct AuditMeter {
     tier: Option<u8>,
     /// Input, output and cache-read tokens as the provider reported them.
     tokens: Option<(u64, u64, u64)>,
-    /// The billed cost in USD micros, and whether it is an estimate.
+    /// The cost sent to the ledger in USD micros, and whether it is an estimate.
     cost: Option<(u128, bool)>,
 }
 
