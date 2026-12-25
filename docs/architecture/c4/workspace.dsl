@@ -418,7 +418,9 @@ workspace "restactd" "Architecture of the restactd reference server." {
         r_registrations_sync = restactd.host.registrations -> restactd.host.sync "uses" "" "Minor"
         r_registrations_telemetry = restactd.host.registrations -> restactd.host.telemetry "uses" "" "Minor"
         r_registrations_wasm_exec = restactd.host.registrations -> restactd.host.wasm_exec "uses"
+        r_registry_auth = restactd.host.registry -> restactd.host.auth "uses" "" "Minor"
         r_registry_policy = restactd.host.registry -> restactd.host.policy "uses" "" "Minor"
+        r_registry_store = restactd.host.registry -> restactd.host.store "uses" "" "Minor"
         r_registry_sync = restactd.host.registry -> restactd.host.sync "uses" "" "Minor"
         r_registry_wasm_exec = restactd.host.registry -> restactd.host.wasm_exec "uses" "" "Minor"
         r_reown_coordinator = restactd.host.reown -> restactd.host.coordinator "uses" "" "Minor"
@@ -784,7 +786,9 @@ workspace "restactd" "Architecture of the restactd reference server." {
             exclude r_quota_wasm_exec
             exclude r_registrations_auth
             exclude r_registrations_telemetry
+            exclude r_registry_auth
             exclude r_registry_policy
+            exclude r_registry_store
             exclude r_request_auth
             exclude r_request_policy
             exclude r_store_wasm_exec
