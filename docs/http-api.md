@@ -50,11 +50,11 @@ with no leading `/`. Given one that begins with `/`, the host reads it as the sa
 it decides authorization, compares or stores it. It removes one only (`//ws/1` is refused) and never
 writes it back: a policy sent with `readers:/reports/q3` reads back as `readers:reports/q3`, and a
 `Restact-Write-Scope` echo carries no leading `/`. This holds for a path a verb passes to the `object`
-interface or composes, the `route`, `path` and `prefix` arguments of the `/mcp` tools, an event topic in
-`publish` and in a subscription, the path of a `readers:<path>` matcher, a member of `Restact-Write-Scope` and
-the `prefix` of the object listing and of a verb's `query`. A lone `/` is the empty listing prefix, and is
-refused as a `readers:` path and as a write-scope member. A path in a request URL is not such a name:
-`/act//ws/1` is still refused.
+interface or composes, a native verb's paths included, the `route`, `path` and `prefix` arguments of the `/mcp`
+tools, an event topic in `publish` and in a subscription, the path of a `readers:<path>` matcher, a member of
+`Restact-Write-Scope` and the `prefix` of the object listing and of a verb's `query`. A lone `/` is the empty
+listing prefix, and is refused as a `readers:` path and as a write-scope member. A path in a request URL is not
+such a name: `/act//ws/1` is still refused.
 
 ## Verb taxonomy
 
@@ -65,6 +65,8 @@ refused as a `readers:` path and as a write-scope member. A path in a request UR
 | **Composition** | chains freely | chains only when declared |
 
 The host enforces the method: a `POST` to a function, or a `GET` to an action, returns **`405`**.
+A `PUT` on a verb's own address is refused and stores nothing. Create a verb with `POST /act/modules`, and edit
+the code of one with `PUT` on its `/code`.
 
 ## Invocation plane
 
@@ -501,7 +503,8 @@ A retry that answers `412` means the reference has moved on, so read its `versio
 
 A `PUT` with a `value` member on a mount path is `400` `invalid-input` naming `seal`. The
 reference's other members (`connectors`, `verifiers`, `$policy`, labels) are written with an ordinary `PUT`, and
-`version` is never writable.
+`version` is never writable. `connectors` and `verifiers` are never inherited and take no declared default: a `GET` shows
+only the lists stored on the reference, and only those count.
 
 **Nothing else reaches it.** A composed call, a lifecycle hook, a schedule, a subscription and an HTTP or webhook verb
 cannot run the server's `seal`, and registering a schedule or subscription that targets it is `403`. A deployment at the
@@ -647,7 +650,7 @@ others read thereby discloses its deployed route to them. See [Configuration →
 ### Deploy a verb
 
 ```text
-POST /act/modules?verb=<route-id>[&kind=function|action][&calls=<a,b,...>][&produces=<media-type>][&description=<text>][&input_schema=<json>][&output_schema=<json>][&exec=public|owner][&object=allow|deny][&compose=allow|deny][&event=allow|deny][&llm=allow|deny][&webhook=allow|deny][&http=true][&request_headers=<name,...>][&request_query=<name,...|*>][&http_produces=<media-type,...>][&redirects=none|same-origin|listed-origins][&lang=…][&fuel=<n>][&mem_mb=<n>][&wall_ms=<n>][&runs_as=owner][&invoker=1][&requires=<feature,...>]
+POST /act/modules?verb=<route-id>&kind=function|action[&calls=<a,b,...>][&produces=<media-type>][&description=<text>][&input_schema=<json>][&output_schema=<json>][&exec=public|owner][&object=allow|deny][&compose=allow|deny][&event=allow|deny][&llm=allow|deny][&webhook=allow|deny][&http=true][&request_headers=<name,...>][&request_query=<name,...|*>][&http_produces=<media-type,...>][&redirects=none|same-origin|listed-origins][&lang=…][&fuel=<n>][&mem_mb=<n>][&wall_ms=<n>][&runs_as=owner][&invoker=1][&requires=<feature,...>]
 [If-None-Match: *]                     (create-only; feature verb-conditional-requests)
 Content-Type: application/wasm        (or another advertised source language)
 <component or module bytes>
@@ -658,8 +661,8 @@ deployed. Names are case-sensitive (`Kind` is unknown) and are matched after per
 caller that is not authenticated on a host that requires it gets `401` first. `PUT :verb/code` takes no
 query parameters, so any there is refused the same way.
 
-`kind` is `function` or `action`, in lower case. Any other value, an empty one included, is refused
-`400 invalid-input` naming `kind`, and nothing is deployed. Without the parameter the verb is an action.
+`kind` is required: `function` or `action`, in lower case. An upload without it, or with any other value, an
+empty one included, is refused `400 invalid-input` naming `kind`, and nothing is deployed.
 
 A route that a native verb (one the embedding program registered in Rust) provides is not writable.
 `POST /act/modules`, `PUT …/code`, `DELETE …/code`, `PUT …/policy`, `PUT …/props` and `POST …/rollback` at the native's own route answer `403`
@@ -860,9 +863,9 @@ the only precondition this endpoint accepts: any other `If-None-Match` value, or
 it accepts `POST /act/modules` as described here. A host without the token may still accept it, so a client may try; if the host refuses it as unsupported (`404`, `405` or `501`), it does not accept verb deployment this way; do not retry.
 
 ```sh
-curl -X POST --data-binary @verb.wasm 'localhost:8080/act/modules?verb=docs:summarize&calls=docs:wordCount&exec=public'
+curl -X POST --data-binary @verb.wasm 'localhost:8080/act/modules?verb=docs:summarize&kind=action&calls=docs:wordCount&exec=public'
 # create-only: 412 if docs:summarize already exists
-curl -X POST -H 'If-None-Match: *' --data-binary @verb.wasm 'localhost:8080/act/modules?verb=docs:summarize'
+curl -X POST -H 'If-None-Match: *' --data-binary @verb.wasm 'localhost:8080/act/modules?verb=docs:summarize&kind=action'
 ```
 
 **Source languages.** The `?lang=` query parameter declares a *source* language; the
@@ -1149,6 +1152,10 @@ the presentation verbs in [the REST:ACT specification](https://github.com/restac
 
 ## Cross-cutting semantics
 
+An embedding application may register [site checks](building-applications.md#site-checks) on addresses. An answer from a covered
+verb or object is `private` or stricter in `Cache-Control` (verb properties and the listing `GET /act` are not marked), a function result or raised error it refuses is `422` `result-refused`, and
+a response carries no `Restact-Read-Set` where the application replaced a function's input. Discovery does not advertise them.
+
 A route that resolves to no verb definition answers `404` with `restact_code` `verb-not-deployed` and
 the fixed detail `no verb deployed`, for every method and every caller. Resolution reads only the
 deployed definitions (the ones discovery lists), never the object's stored data or who may read it,
@@ -1247,7 +1254,7 @@ Errors use `application/problem+json` with REST:ACT extension members (`restact_
 | `413` | request content over a size cap (`payload-too-large`, for a module and for any request body, including one the HTTP layer rejects) or an object over its per-object cap (`object-too-large`) |
 | `414` | the request target (path and query) is over 64 KiB; the response has no body. A proxy in front can also answer it, at a lower limit |
 | `415` | unsupported source language |
-| `422` | source upload failed the compile-only syntax check (`invalid-source`), or a script raised an error at invoke that it did not catch (`script-error`; see [a failed verb's runtime message](reference/errors.md#a-failed-verbs-runtime-message)), or a verb returned a host-reserved code it may not raise (anything but `invalid-input`, `forbidden`, `not-found` and `conflict`), answered `invalid-input` with the attempted code in the detail |
+| `422` | source upload failed the compile-only syntax check (`invalid-source`), or a script raised an error at invoke that it did not catch (`script-error`; see [a failed verb's runtime message](reference/errors.md#a-failed-verbs-runtime-message)), or a verb returned a host-reserved code it may not raise (anything but `invalid-input`, `forbidden`, `not-found` and `conflict`), answered `invalid-input` with the attempted code in the detail, or an embedding application's [site check](building-applications.md#site-checks) refused the result (`result-refused`) |
 | `429` | quota / rate / fuel budget exhausted, a deploy or code write that would create a verb past the owner's verb cap or a schedule or subscription past the per-tenant registration cap (`quota`, no `Retry-After`; delete one), or the caller already has its maximum number of verbs executing or object reads (data-plane `GET`/`HEAD`, the facet's `get_object`) running, or of in-flight `Idempotency-Key` requests, or its share of the keyed calls and `respond-async` starts a node is starting (`Retry-After: 1`, after a wait of a second; nothing was claimed), or of schedule and subscription creates and deletes (`Retry-After: 1`), or, under authentication, an unauthenticated caller's share of the request slots or of the body budget is full (`Retry-After: 1`; nothing was done) |
 | `431` | the request line plus headers are over 128 KiB, or there are more than 100 header fields; the response has no body and the connection closes. A proxy in front can also answer it, at a lower limit |
 | `500` | the guest trapped (`trap`; `detail` is a fixed sentence, see [a failed verb's runtime message](reference/errors.md#a-failed-verbs-runtime-message)), a binary value's `$blob` reference is dangling or corrupt (`internal`), the script runner failed, including while validating an upload with an error that does not describe the source (`internal`; only a syntax error, or the parse exhausting its limits, is `422 invalid-source`), a host fault that is not the store, such as a failed task (`internal`), a stored verb no longer links against this host (`verb-unlinkable`), a stored component's first use could not be compiled within this host's compile limits (`internal`; a repeat answers the same for ten minutes), or an HTTP verb's response broke a rule (`invalid-verb-response`: a refused status, header field, `Location` or content type, or a `handle` return of the wrong shape; the detail names the rule, never the verb's value) |

@@ -9,6 +9,9 @@ summary: >-
 ---
 # ADR-0147 — Only the host attests host codes
 
+Amended by [ADR-0221](0221-site-checks.md): while a site check or preparation is registered, `result-refused` is a code only the server attests, and
+a covered frame's host refusals leave the tree's record when it ends.
+
 Amended by [ADR-0161](0161-http-shaped-verbs-in-the-reference-host.md): `invalid-verb-response` and `signature-invalid` join the codes a guest cannot raise. The script runners mint `invalid-verb-response` for a `handle` return that breaks ADR-0161 D16 and honour it as one of their own codes.
 
 Amended by [ADR-0214](0214-failure-detail-for-code-writers.md) on 2026-12-22: `trap` and `script-error` are host codes,
@@ -34,7 +37,8 @@ answer a caller as if the host had refused the request.
   attempted code. A code the registry does not reserve stays the verb's own.
 - A host-attested refusal keeps its status and headers. The host records every error it hands a
   guest, and every refusal a native verb or a script runner raises, in the request tree's record
-  (`TreeRefusals`). A native's `quota`, `timeout` and `request-in-flight` ([ADR-0052](0052-native-verbs-and-embedding-api.md)'s
+  (`TreeRefusals`). Only a code a verb may not raise is kept, with at most 8 messages each, since no other is ever
+  looked up. A native's `quota`, `timeout` and `request-in-flight` ([ADR-0052](0052-native-verbs-and-embedding-api.md)'s
   amendment) and `object-binding` ([ADR-0208](0208-verb-side-object-delete.md) D11) are not recorded. A
   guest-returned code is honoured only when the record holds it, and then with the host's recorded detail. The check runs at each frame's boundary and at the root, so a callee's
   forgery never reaches its caller.

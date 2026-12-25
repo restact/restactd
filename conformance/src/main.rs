@@ -1396,6 +1396,7 @@ fn leading_slash_checks(r: &mut Runner, has_js: bool) {
         });
     }
     if gate(r, "OPT/LEADSLASH-MCP", "mcp-facet") && gate(r, "OPT/LEADSLASH-MCP", "data-plane") {
+        let has_listing = r.features.contains("object-listing");
         r.run("OPT/LEADSLASH-MCP", Level::Optional("mcp-facet"), |c| {
             let hj = [("content-type", "application/json")];
             for p in ["conflsm/a/1", "conflsm/a/2"] {
@@ -1429,7 +1430,11 @@ fn leading_slash_checks(r: &mut Runner, has_js: bool) {
                 Ok(())
             };
             same("get_object", "path", "conflsm/a/1")?;
-            same("list_objects", "prefix", "conflsm/a/")?;
+            if has_listing {
+                same("list_objects", "prefix", "conflsm/a/")?;
+            } else {
+                mcp_no_listing(&tool("list_objects", serde_json::json!({"prefix": "conflsm/a/"}))?)?;
+            }
             if has_js {
                 let path = "/act/modules?verb=conflsm:hi&kind=function&exec=public&lang=text/javascript&wall_ms=30000";
                 let src = br#"function invoke(i){ return JSON.stringify({ok: true}); }"#;
@@ -1729,15 +1734,15 @@ fn setup(c: &Client, composes: bool) -> Option<String> {
     };
     // An explicit 2 s deadline (the reference default) so a runaway on a server without a compute
     // limit ends in 504 well inside the client's 30 s timeout (CORE/LIM-02, OPT/COMP-04).
-    deploy("conf:run&calls=conf:other&wall_ms=2000", &demo);
-    deploy("conf:other", &demo);
-    deploy("conf:loop&calls=conf:loop", &demo);
+    deploy("conf:run&kind=action&calls=conf:other&wall_ms=2000", &demo);
+    deploy("conf:other&kind=action", &demo);
+    deploy("conf:loop&kind=action&calls=conf:loop", &demo);
     deploy("conf:wc&kind=function", &wc);
     deploy("conf:tmp&kind=function", &wc); // throwaway, for the DELETE round-trip
     deploy("conf:htmlfn&kind=function&produces=text/html", &wc); // declared output media type
                                                                  // Resolution fixtures: a verb on a parent object, a {id} pattern, and an
                                                                  // unbound verb at the service root.
-    deploy("conf:greet", &demo); // resolved from a child path
+    deploy("conf:greet&kind=action", &demo); // resolved from a child path
     deploy("conf/%7Bid%7D:item&kind=function", &wc); // {id} wildcard (word-count)
                                                      // A LITERAL entity definition of the same verb on one concrete id: it must
                                                      // override the {id} wildcard for that id, deterministically and on every call
@@ -1754,14 +1759,15 @@ fn setup(c: &Client, composes: bool) -> Option<String> {
     deploy("dp-default:carry&kind=function", &wc); // carrier for a default property (ADR-0040 / main ADR-0031)
                                                    // Unbound at root. A server may reserve service-root deploys to its operator
                                                    // (403 for this credential); CORE/RES-03 then skips instead of failing.
-    let mut r = c.send("POST", "/act/modules?verb=:rootping", &[("content-type", "application/wasm")], Some(&demo));
+    let mut r =
+        c.send("POST", "/act/modules?verb=:rootping&kind=action", &[("content-type", "application/wasm")], Some(&demo));
     if matches!(&r, Ok(resp) if resp.status == 403) {
         // The reference harness supplies the operator's token; use it for this one deploy.
         if let Some(op) = std::env::var("RESTACT_TOKEN_OPERATOR").ok().filter(|t| !t.is_empty()) {
             let auth = format!("Bearer {op}");
             r = c.send(
                 "POST",
-                "/act/modules?verb=:rootping",
+                "/act/modules?verb=:rootping&kind=action",
                 &[("content-type", "application/wasm"), ("authorization", auth.as_str())],
                 Some(&demo),
             );
@@ -1798,11 +1804,15 @@ fn setup(c: &Client, composes: bool) -> Option<String> {
     }
     // A short wall-clock + huge fuel verb, so the wall-clock limit (504) fires
     // before the compute budget (429). A server with no compute limit gets it without the fuel.
-    deploy("conf:slow&fuel=50000000000&wall_ms=300", &demo);
-    deploy("conf:fan&calls=conf:other", &demo); // fans out to exceed the fan-out bound
-                                                // A declared call chain c0→c1→…→c8 to exceed the composition depth bound.
+    deploy("conf:slow&kind=action&fuel=50000000000&wall_ms=300", &demo);
+    deploy("conf:fan&kind=action&calls=conf:other", &demo); // fans out to exceed the fan-out bound
+                                                            // A declared call chain c0→c1→…→c8 to exceed the composition depth bound.
     for i in 0..9 {
-        let q = if i < 8 { format!("conf:c{i}&calls=conf:c{}", i + 1) } else { format!("conf:c{i}") };
+        let q = if i < 8 {
+            format!("conf:c{i}&kind=action&calls=conf:c{}", i + 1)
+        } else {
+            format!("conf:c{i}&kind=action")
+        };
         deploy(&q, &demo);
     }
     None
@@ -3203,7 +3213,12 @@ fn checks(r: &mut Runner, disc: &Resp) {
 
     r.run("OPT/CAP-01", Optional("code-management"), |c| {
         let net = fixture("RESTACT_FIX_NET")?;
-        let r = c.send("POST", "/act/modules?verb=conf:evil", &[("content-type", "application/wasm")], Some(&net))?;
+        let r = c.send(
+            "POST",
+            "/act/modules?verb=conf:evil&kind=action",
+            &[("content-type", "application/wasm")],
+            Some(&net),
+        )?;
         status(&r, 403).and_then(|_| contains(&r.body, "disallowed-import"))
     });
     // `:verb/code` validators are `verb-conditional-requests` (draft §verb-properties, "Conditional
@@ -5927,7 +5942,15 @@ fn checks(r: &mut Runner, disc: &Resp) {
     // Oversized upload is rejected (413). Draft §Limits / management plane.
     r.run("OPT/LIM-03", Optional("code-management"), |c| {
         let big = vec![0u8; 11 * 1024 * 1024];
-        status(&c.send("POST", "/act/modules?verb=conf:big", &[("content-type", "application/wasm")], Some(&big))?, 413)
+        status(
+            &c.send(
+                "POST",
+                "/act/modules?verb=conf:big&kind=action",
+                &[("content-type", "application/wasm")],
+                Some(&big),
+            )?,
+            413,
+        )
     });
 
     // Code DELETE round-trip. Draft §Verb properties.
@@ -9367,6 +9390,51 @@ fn unknown_deploy_parameter(c: &Client, route: &str) -> Result<Should, String> {
     Ok(Should((!named).then(|| format!("no `errors` entry whose source.parameter is '{NAME}' (a SHOULD)"))))
 }
 
+/// Core "The reference upload": `kind` has no default, so an upload without it deploys nothing, for a new verb and
+/// over a deployed one.
+fn deploy_kind_required_check(c: &Client) -> Result<(), String> {
+    let ns = format!("confkind{}", run_uid());
+    let outcome = deploy_kind_required(c, &ns);
+    // `new` is held only by a server that wrongly accepted the deploy.
+    remove_fixtures(c, &[], &[&format!("/act/{ns}:new/code"), &format!("/act/{ns}:old/code")]);
+    outcome
+}
+
+fn deploy_kind_required(c: &Client, ns: &str) -> Result<(), String> {
+    let wc = fixture("RESTACT_FIX_WC")?;
+    let ct = [("content-type", "application/wasm")];
+    let without_kind = |route: &str| -> Result<(), String> {
+        let r = c.send("POST", &format!("/act/modules?verb={route}"), &ct, Some(&wc))?;
+        vnd_problem(&r, 400, "invalid-input")?;
+        let detail = json_of(&r)["detail"].as_str().unwrap_or("").to_string();
+        match ["kind", "function", "action"].iter().find(|w| !detail.contains(**w)) {
+            Some(w) => {
+                Err(format!("the refusal's detail must name kind and both its values; it lacks '{w}': {detail}"))
+            }
+            None => Ok(()),
+        }
+    };
+
+    let new = format!("{ns}:new");
+    without_kind(&new).map_err(|e| format!("a new verb uploaded without kind: {e}"))?;
+    status(&c.send("GET", &qin(&format!("/act/{new}"), "a"), &[], None)?, 404)
+        .map_err(|e| format!("a refused upload without kind still deployed the verb: {e}"))?;
+
+    let old = format!("{ns}:old");
+    let deployed = c.send("POST", &format!("/act/modules?verb={old}&kind=function"), &ct, Some(&wc))?;
+    deploy_replaced(&deployed)?;
+    let call = qin(&format!("/act/{old}"), "one two");
+    let before = c.send("GET", &call, &[], None)?;
+    status(&before, 200)?;
+    without_kind(&old).map_err(|e| format!("a replacement uploaded without kind: {e}"))?;
+    let after = c.send("GET", &call, &[], None)?;
+    status(&after, 200).map_err(|e| format!("a refused replacement must leave the old verb running: {e}"))?;
+    if after.body != before.body {
+        return Err("a refused replacement changed what the old verb answers".into());
+    }
+    Ok(())
+}
+
 /// Core "Grammar": on the verb-property plane `%7Bid%7D` names a definition pattern's wildcard. Only a write tells
 /// the two readings apart, since an object named `{id}` resolves through the wildcard under either.
 fn wildcard_property_write_check(c: &Client) -> Result<(), String> {
@@ -9937,6 +10005,7 @@ fn cascade_refuse_parity(c: &Client, o: &str, demo: &[u8], ah: &str, bh: &str) -
 fn draft_rule_checks(r: &mut Runner) {
     use Level::{Must, Optional};
     r.run("OPT/DEPLOY-UNKNOWN-PARAM", Optional("verb-reference-deployment"), unknown_deploy_parameter_check);
+    r.run("OPT/DEPLOY-KIND-REQUIRED", Optional("verb-reference-deployment"), deploy_kind_required_check);
     if gate(r, "OPT/WILDCARD-PROP-01", "code-management")
         && gate(r, "OPT/WILDCARD-PROP-01", "verb-reference-deployment")
     {
@@ -9991,7 +10060,7 @@ fn authz_checks(
     r.run("AUTHZ/OWNER-01", Must, |c| {
         let demo = fixture("RESTACT_FIX_DEMO")?;
         let h = [("authorization", ah.as_str()), ("content-type", "application/wasm")];
-        let dep = c.send("POST", "/act/modules?verb=conf:secret&exec=owner", &h, Some(&demo))?;
+        let dep = c.send("POST", "/act/modules?verb=conf:secret&kind=action&exec=owner", &h, Some(&demo))?;
         status(&dep, 201)?;
         // The owner can invoke it.
         let r = c.send("POST", "/act/conf:secret", &[("authorization", ah.as_str())], Some(b"echo ok"))?;
@@ -10519,7 +10588,7 @@ fn authz_checks(
     r.run("AUTHZ/BORN-PRIVATE", born, |c| {
         let demo = fixture("RESTACT_FIX_DEMO")?;
         let h = [("authorization", ah.as_str()), ("content-type", "application/wasm")];
-        status(&c.send("POST", "/act/modules?verb=conf:born", &h, Some(&demo))?, 201)?;
+        status(&c.send("POST", "/act/modules?verb=conf:born&kind=action", &h, Some(&demo))?, 201)?;
         let a = [("authorization", ah.as_str())];
         let b = [("authorization", bh.as_str())];
         status(&c.send("POST", "/act/conf:born", &a, Some(b"echo ok"))?, 200)?;
@@ -10551,7 +10620,7 @@ fn authz_checks(
         let demo = fixture("RESTACT_FIX_DEMO")?;
         let h = [("authorization", ah.as_str()), ("content-type", "application/wasm")];
         for q in ["exec=bogus", "exec="] {
-            let r = c.send("POST", &format!("/act/modules?verb=conf:strict&{q}"), &h, Some(&demo))?;
+            let r = c.send("POST", &format!("/act/modules?verb=conf:strict&kind=action&{q}"), &h, Some(&demo))?;
             status(&r, 400)?;
         }
         Ok(())
@@ -10559,7 +10628,7 @@ fn authz_checks(
     r.run("AUTHZ/EXEC-PUBLIC", born, |c| {
         let demo = fixture("RESTACT_FIX_DEMO")?;
         let h = [("authorization", ah.as_str()), ("content-type", "application/wasm")];
-        status(&c.send("POST", "/act/modules?verb=conf:pubexec&exec=public", &h, Some(&demo))?, 201)?;
+        status(&c.send("POST", "/act/modules?verb=conf:pubexec&kind=action&exec=public", &h, Some(&demo))?, 201)?;
         let b = [("authorization", bh.as_str())];
         status(&c.send("POST", "/act/conf:pubexec", &b, Some(b"echo ok"))?, 200)?;
         // read stays owner-only
@@ -10568,11 +10637,11 @@ fn authz_checks(
     r.run("AUTHZ/KEEP-ON-REPLACE", born, |c| {
         let demo = fixture("RESTACT_FIX_DEMO")?;
         let h = [("authorization", ah.as_str()), ("content-type", "application/wasm")];
-        status(&c.send("POST", "/act/modules?verb=conf:keep", &h, Some(&demo))?, 201)?;
+        status(&c.send("POST", "/act/modules?verb=conf:keep&kind=action", &h, Some(&demo))?, 201)?;
         let hj = [("authorization", ah.as_str()), ("content-type", "application/json")];
         let w = c.send("PUT", "/act/conf:keep/policy", &hj, Some(br#"{"execute":["public"]}"#))?;
         policy_written(&w)?;
-        deploy_replaced(&c.send("POST", "/act/modules?verb=conf:keep", &h, Some(&demo))?)?;
+        deploy_replaced(&c.send("POST", "/act/modules?verb=conf:keep&kind=action", &h, Some(&demo))?)?;
         let b = [("authorization", bh.as_str())];
         status(&c.send("POST", "/act/conf:keep", &b, Some(b"echo ok"))?, 200)
     });
@@ -10580,7 +10649,7 @@ fn authz_checks(
     let dv_deploy = |c: &Client, verb: &str, policy: &str| -> Result<(), String> {
         let demo = fixture("RESTACT_FIX_DEMO")?;
         let h = [("authorization", ah.as_str()), ("content-type", "application/wasm")];
-        status(&c.send("POST", &format!("/act/modules?verb={verb}"), &h, Some(&demo))?, 201)?;
+        status(&c.send("POST", &format!("/act/modules?verb={verb}&kind=action"), &h, Some(&demo))?, 201)?;
         let hj = [("authorization", ah.as_str()), ("content-type", "application/json")];
         policy_written(&c.send("PUT", &format!("/act/{verb}/policy"), &hj, Some(policy.as_bytes()))?)
     };
@@ -10772,10 +10841,10 @@ fn authz_checks(
     r.run("AUTHZ/CREATE-ONLY", Level::Optional("verb-conditional-requests"), |c| {
         let demo = fixture("RESTACT_FIX_DEMO")?;
         let h = [("authorization", ah.as_str()), ("content-type", "application/wasm"), ("if-none-match", "*")];
-        status(&c.send("POST", "/act/modules?verb=conf:once", &h, Some(&demo))?, 201)?;
-        status(&c.send("POST", "/act/modules?verb=conf:once", &h, Some(&demo))?, 412)?;
+        status(&c.send("POST", "/act/modules?verb=conf:once&kind=action", &h, Some(&demo))?, 201)?;
+        status(&c.send("POST", "/act/modules?verb=conf:once&kind=action", &h, Some(&demo))?, 412)?;
         let bad = [("authorization", ah.as_str()), ("content-type", "application/wasm"), ("if-none-match", "\"x\"")];
-        status(&c.send("POST", "/act/modules?verb=conf:once2", &bad, Some(&demo))?, 400)
+        status(&c.send("POST", "/act/modules?verb=conf:once2&kind=action", &bad, Some(&demo))?, 400)
     });
     // ADR-0108 D8-D12: conditional verb management, gated on the one token. A
     // read-modify-write on a verb's policy/props/code is lost-update-free: the
@@ -10785,7 +10854,7 @@ fn authz_checks(
     r.run("AUTHZ/COND-VERB-FACETS", vcond, |c| {
         let demo = fixture("RESTACT_FIX_DEMO")?;
         let h = [("authorization", ah.as_str()), ("content-type", "application/wasm")];
-        status(&c.send("POST", "/act/modules?verb=conf:cvf", &h, Some(&demo))?, 201)?;
+        status(&c.send("POST", "/act/modules?verb=conf:cvf&kind=action", &h, Some(&demo))?, 201)?;
         let hj = [("authorization", ah.as_str()), ("content-type", "application/json")];
         for (facet, body) in [
             ("policy", &br#"{"execute":["public"]}"#[..]),
@@ -10831,7 +10900,7 @@ fn authz_checks(
         let demo = fixture("RESTACT_FIX_DEMO")?;
         let wc = fixture("RESTACT_FIX_WC")?;
         let h = [("authorization", ah.as_str()), ("content-type", "application/wasm")];
-        status(&c.send("POST", "/act/modules?verb=conf:cvc", &h, Some(&demo))?, 201)?;
+        status(&c.send("POST", "/act/modules?verb=conf:cvc&kind=action", &h, Some(&demo))?, 201)?;
         let a = [("authorization", ah.as_str())];
         let first = c.send("GET", "/act/conf:cvc/code", &a, None)?.etag.ok_or("no ETag on GET code")?;
         let first_sha = first.trim_matches('"').to_string();
@@ -11013,7 +11082,7 @@ fn authz_checks(
     r.run("AUTHZ/COND-VERB-AUTHZ-FIRST", vcond, |c| {
         let demo = fixture("RESTACT_FIX_DEMO")?;
         let h = [("authorization", ah.as_str()), ("content-type", "application/wasm")];
-        status(&c.send("POST", "/act/modules?verb=conf:cva", &h, Some(&demo))?, 201)?;
+        status(&c.send("POST", "/act/modules?verb=conf:cva&kind=action", &h, Some(&demo))?, 201)?;
         let b = [("authorization", bh.as_str()), ("content-type", "application/json"), ("if-match", "\"stale\"")];
         status(&c.send("PUT", "/act/conf:cva/policy", &b, Some(br#"{"execute":["public"]}"#))?, 403)
     });
@@ -11026,7 +11095,7 @@ fn authz_checks(
     r.run("AUTHZ/READERS-MATCHER-VERB-POLICY", rdm, |c| {
         let demo = fixture("RESTACT_FIX_DEMO")?;
         let h = [("authorization", ah.as_str()), ("content-type", "application/wasm")];
-        status(&c.send("POST", "/act/modules?verb=conf:rdm", &h, Some(&demo))?, 201)?;
+        status(&c.send("POST", "/act/modules?verb=conf:rdm&kind=action", &h, Some(&demo))?, 201)?;
         let hj = [("authorization", ah.as_str()), ("content-type", "application/json")];
         let a = [("authorization", ah.as_str())];
         for action in ["read", "execute", "write"] {
@@ -11064,7 +11133,7 @@ fn authz_checks(
     r.run("AUTHZ/READERS-MATCHER-REFUSED-ELSEWHERE", rdm, |c| {
         let demo = fixture("RESTACT_FIX_DEMO")?;
         let h = [("authorization", ah.as_str()), ("content-type", "application/wasm")];
-        status(&c.send("POST", "/act/modules?verb=conf:rdn", &h, Some(&demo))?, 201)?;
+        status(&c.send("POST", "/act/modules?verb=conf:rdn&kind=action", &h, Some(&demo))?, 201)?;
         let hj = [("authorization", ah.as_str()), ("content-type", "application/json")];
         // Object `$policy`: 400.
         status(
@@ -11118,7 +11187,7 @@ fn authz_checks(
         let a = [("authorization", ah.as_str())];
         let b = [("authorization", bh.as_str())];
         rdput(c, "confrdx/ws", &ah, r#"["owner"]"#)?;
-        status(&c.send("POST", "/act/modules?verb=conf:rdx", &h, Some(&demo))?, 201)?;
+        status(&c.send("POST", "/act/modules?verb=conf:rdx&kind=action", &h, Some(&demo))?, 201)?;
         status(
             &c.send(
                 "PUT",
@@ -11150,7 +11219,7 @@ fn authz_checks(
         let hj = [("authorization", ah.as_str()), ("content-type", "application/json")];
         let b = [("authorization", bh.as_str())];
         rdput(c, "confrdm/ws", &ah, r#"["owner"]"#)?;
-        status(&c.send("POST", "/act/modules?verb=conf:rdmr", &h, Some(&demo))?, 201)?;
+        status(&c.send("POST", "/act/modules?verb=conf:rdmr&kind=action", &h, Some(&demo))?, 201)?;
         status(
             &c.send(
                 "PUT",
@@ -11263,7 +11332,7 @@ fn authz_checks(
         r.run("AUTHZ/VND-EXEC", Level::Optional("verb-not-deployed"), |c| {
             let demo = fixture("RESTACT_FIX_DEMO")?;
             let h = [("authorization", ah.as_str()), ("content-type", "application/wasm")];
-            status(&c.send("POST", "/act/modules?verb=vndx:own&exec=owner", &h, Some(&demo))?, 201)?;
+            status(&c.send("POST", "/act/modules?verb=vndx:own&kind=action&exec=owner", &h, Some(&demo))?, 201)?;
             let b = [("authorization", bh.as_str())];
             // H7: a denied execute is 403 for bob and 401 for an anonymous caller, never "absent".
             let denied = c.send("POST", "/act/vndx:own", &b, Some(b"echo ok"))?;
@@ -12581,7 +12650,7 @@ fn owned_by_caller_checks(r: &mut Runner, anonymous: bool) {
             let demo = fixture("RESTACT_FIX_DEMO")?;
             let q = if private_default { "&exec=public" } else { "" };
             let ct = [("content-type", "application/wasm")];
-            status(&c.send("POST", &format!("/act/modules?verb=confowned:v{q}"), &ct, Some(&demo))?, 201)?;
+            status(&c.send("POST", &format!("/act/modules?verb=confowned:v&kind=action{q}"), &ct, Some(&demo))?, 201)?;
             let mine = entries(c, false)?;
             let e = mine
                 .iter()
@@ -15419,6 +15488,17 @@ fn mcp_is_error(v: &serde_json::Value) -> bool {
     v["isError"].as_bool() == Some(true)
 }
 
+/// What `list_objects` answers on a server that does not advertise `object-listing`.
+fn mcp_no_listing(v: &serde_json::Value) -> Result<(), String> {
+    let sc = &v["structuredContent"];
+    if !mcp_is_error(v) || sc["status"] != 501 || sc["restact_code"] != "unsupported-feature" {
+        return Err(format!(
+            "list_objects without object-listing must be a tool error with 501 unsupported-feature: {v}"
+        ));
+    }
+    Ok(())
+}
+
 /// The first text block of a tool result.
 fn mcp_text(v: &serde_json::Value) -> String {
     v["content"].as_array().and_then(|c| c.iter().find_map(|b| b["text"].as_str())).unwrap_or("").to_string()
@@ -15441,6 +15521,7 @@ fn deleg_mcp_checks(r: &mut Runner, ah: &str, bh: &str, latency_secs: u64, has_j
         (feat("mcp-delegated-tokens"), feat("mcp-facet"), feat("path-scoped-tokens"));
     let (has_prov, has_actor, has_hooks, has_ti) =
         (feat("object-provenance"), feat("identity-actor"), feat("lifecycle-hooks"), feat("targeted-invalidation"));
+    let (has_listing, has_listing_prefix) = (feat("object-listing"), feat("object-listing-prefix"));
     let any = |c: &Client| c.anonymous();
     let opt = Level::Optional("mcp-delegated-tokens");
 
@@ -15467,11 +15548,39 @@ fn deleg_mcp_checks(r: &mut Runner, ah: &str, bh: &str, latency_secs: u64, has_j
                     return Err(format!("get_object must return what GET returns for the same token; facet {v}, http {}", truncate(&http.body)));
                 }
                 let prefix = obj.split('/').next().unwrap_or("");
-                let listed = any(c).send("GET", &format!("/act?prefix={prefix}/"), &h, None)?;
-                status(&listed, 200)?;
-                let v = mcp_tool_result(&mcp_tool_call(c, &dt, "list_objects", serde_json::json!({"prefix": format!("{prefix}/")}))?)?;
-                if mcp_is_error(&v) || !listed.body.contains(&obj) || v["structuredContent"]["objects"] != json_of(&listed)["objects"] {
-                    return Err(format!("list_objects must list what GET /act?prefix= lists ({obj}); facet {v}, http {}", truncate(&listed.body)));
+                let list = |args: &serde_json::Value| mcp_tool_result(&mcp_tool_call(c, &dt, "list_objects", args.clone())?);
+                let mut args = serde_json::json!({"prefix": format!("{prefix}/")});
+                let v = list(&args)?;
+                if has_listing {
+                    // A page may be empty while a token remains, so the object can be on a later one.
+                    const MAX_PAGES: usize = 200;
+                    let (mut page, mut found) = (v.clone(), false);
+                    for _ in 0..MAX_PAGES {
+                        let sc = &page["structuredContent"];
+                        let rows = sc["objects"].as_array().filter(|_| !mcp_is_error(&page));
+                        let rows = rows.ok_or_else(|| format!("list_objects must list {obj}: {page}"))?;
+                        let below = |o: &serde_json::Value| o["path"].as_str().is_some_and(|p| p.starts_with(&format!("{prefix}/")));
+                        if let Some(o) = rows.iter().find(|o| !below(o)) {
+                            return Err(format!("list_objects must list only what is below {prefix}/, not {o}"));
+                        }
+                        found = rows.iter().any(|o| o["path"] == obj.as_str());
+                        let Some(next) = sc["nextPageToken"].as_str().filter(|t| !found && !t.is_empty()) else { break };
+                        args["pageToken"] = next.into();
+                        page = list(&args)?;
+                    }
+                    if !found {
+                        return Err(format!("list_objects must list {obj}; the last page read is {page}"));
+                    }
+                } else {
+                    mcp_no_listing(&v)?;
+                }
+                // The tool takes a prefix wherever there is a listing; the HTTP listing needs its own token for one.
+                if has_listing && has_listing_prefix {
+                    let listed = any(c).send("GET", &format!("/act?prefix={prefix}/"), &h, None)?;
+                    status(&listed, 200)?;
+                    if v["structuredContent"]["objects"] != json_of(&listed)["objects"] {
+                        return Err(format!("list_objects must list what GET /act?prefix= lists ({obj}); facet {v}, http {}", truncate(&listed.body)));
+                    }
                 }
                 let disc = any(c).send("GET", "/.well-known/restact", &h, None)?;
                 status(&disc, 200)?;

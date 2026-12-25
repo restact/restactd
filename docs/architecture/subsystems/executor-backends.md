@@ -59,7 +59,9 @@ execution. Two implementations exist, and **every observable behavior must hold 
   refuses to run if it cannot. The parent removes any inherited `RESTACT_WORKER_DUMPABLE` and sets it
   on a worker only when its own `RESTACT_PARENT_DUMPABLE` is true. Embedder
   registration (`HostBuilder`: native verbs, custom routes) runs identically in parent and worker,
-  so native verbs resolve the same everywhere. The parent republishes a worker's captured events when it reaps
+  so native verbs resolve the same everywhere. Site checks (ADR-0221) are the exception: a parent with
+  registrations refuses to start under process isolation, and a worker with registrations answers every request `500`
+  before any guest code. The parent republishes a worker's captured events when it reaps
   it, and drops those on a topic deleted since just before the spawn (the bus's `deletion_mark`; on PostgreSQL also
   the log's answer). The deletion is decided again at the append, under the rings' lock in-process and under the
   log's ledger lock in the append's transaction on PostgreSQL, because the worker's events carry no seq and cannot be
@@ -246,7 +248,8 @@ returns the same children in the same order.
 
 **Paged reads.** A listing or query takes sort keys from `Store::page_keys` and records from `Store::load_rows`,
 which stops after the record that passes its byte limit and fails once the call's deadline has passed.
-`Store::query` returns whole rows and serves the host's own scans.
+The walk below a governing anchor loads the same way. `Store::query` returns whole rows and serves the replay
+floor's scan.
 
 **Storage residency cap (ADR-0152).** `RESTACT_QUOTA_STORAGE_BYTES` caps the bytes each owner holds, kept
 beside the object count: `{owner:{n,bytes}}` in the Fs `object-counts.json` (an old-format or missing

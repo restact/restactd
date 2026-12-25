@@ -40,6 +40,7 @@ The host comes in two flavours. `restactd` is the default: it keeps data in memo
 | `restact-conformance-vVERSION-TARGET.tar.gz` | The conformance runner, for testing another server. |
 | `restactd-runners-vVERSION.tar.gz` | The JavaScript and Python runner components, which the host archives also contain, and the wasm-runner pair, which they do not. |
 | `restactd-docs-vVERSION.tar.gz` | These docs as static files, built for restact.org/docs. A `.sha256` file sits beside it. |
+| `PRODUCT-vVERSION.cdx.json` | The CycloneDX SBOM of one archive product (all its targets) or of one runner component. v0.1.0-rc.1 has none. |
 | `checksums.txt` | SHA-256 of every file above. |
 
 ### Verify
@@ -61,6 +62,8 @@ On macOS, use `shasum -a 256 -c checksums.txt --ignore-missing`. The release wor
 ```sh
 gh attestation verify restactd-v$VERSION-$TARGET.tar.gz --repo restact/restactd --deny-self-hosted-runners
 ```
+
+When a release lists `restactd-v$VERSION.cdx.json`, that file is the SBOM of the `restactd` archives and is attested to them. Add `--predicate-type https://cyclonedx.org/bom` to the command above to check it.
 
 ### Unpack and run
 

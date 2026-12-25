@@ -126,6 +126,9 @@ pub(crate) mod typed_values_tests;
 /// A request answered without reading its body leaves the connection honest (RFC 9112 9.6).
 #[cfg(test)]
 pub(crate) mod unread_body_keepalive_tests;
+/// An upload states its `kind`, and a refused `PUT` on a bare verb address says how to create a verb.
+#[cfg(test)]
+pub(crate) mod upload_kind_tests;
 #[cfg(test)]
 pub(crate) mod wasi_alloc_tests;
 #[cfg(test)]
@@ -395,6 +398,24 @@ pub(crate) mod sec_principal_tests;
 /// RUSTSEC-2026-0650: nested RawValue members parse without overflowing the stack.
 #[cfg(test)]
 pub(crate) mod serde_json_nesting_tests;
+/// Site checks on results and raised errors, in process.
+#[cfg(test)]
+pub(crate) mod site_checks_error_tests;
+#[cfg(test)]
+pub(crate) mod site_checks_guard_tests;
+#[cfg(test)]
+pub(crate) mod site_checks_http_tests;
+#[cfg(test)]
+pub(crate) mod site_checks_prepare_tests;
+#[cfg(test)]
+pub(crate) mod site_checks_read_tests;
+/// ADR-0221: site-check registration, coverage and order.
+#[cfg(test)]
+pub(crate) mod site_checks_registry_tests;
+#[cfg(test)]
+pub(crate) mod site_checks_result_tests;
+#[cfg(test)]
+pub(crate) mod site_checks_support;
 #[cfg(test)]
 pub(crate) mod source_validate_budget_tests;
 /// restactd#183: the per-owner storage residency quota at the data plane and the embedding API.
