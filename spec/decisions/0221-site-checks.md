@@ -2,10 +2,9 @@
 status: accepted
 amends: [52, 83, 147, 214]
 summary: >-
-  An embedding application registers checks on HostBuilder. Every function result, raised error, plainly read
-  stored object and listed value that leaves a covered address is judged once, before a commit, a parent or the edge sees
-  it. A refusal is 422 result-refused, a code only the server attests while a registration exists. Other result kinds must
-  be skipped by name.
+  An embedding application registers checks on HostBuilder. Every function result, raised error and plainly read
+  stored object that leaves a covered address is judged once, before a commit, a parent or the edge sees it. A refusal is 422
+  result-refused, a code only the server attests while a registration exists. Other result kinds must be skipped by name.
 ---
 # ADR-0221 — Site-owned checks on what leaves an address (restactd#2373)
 
@@ -65,8 +64,8 @@ answers is looked up under `:list` and `:get`; the hook is told `:list`. A store
 before `under`, registration order.
 
 **D4. One judging point per frame.** `invoke_core_resolved` judges a component or script frame, and `invoke_native` a
-native one, after the frame ended and before its writes commit. A stored read and a listing row run no frame. The data
-plane and the page builder each judge what they send. Nothing else is judged in the HTTP, MCP or operation code. The judge first applies the existing `verb-not-deployed` and forged-code rules, so a hook sees the code
+native one, after the frame ended and before its writes commit. A stored read runs no frame. The data plane judges what it
+sends. Nothing else is judged in the HTTP, MCP or operation code. The judge first applies the existing `verb-not-deployed` and forged-code rules, so a hook sees the code
 and message the caller would get. A script runner rewrites a forged `cpu-budget`, `memory-limit`, `internal` or
 `invalid-verb-response` before the host sees it, so on a prepared route such a call answers the fixed text of D6 without
 naming the code.
@@ -109,7 +108,7 @@ fixed text, which names the raised code only when it is one the server attests.
 that returns an error or panics is `500 internal` with a fixed detail and one log line. A passed deadline is `504 timeout`,
 even after an accept. A covered function's answer over 12 MiB is `500 internal`, which takes precedence over a prepared
 limit. A stored object is bounded when it is written. A failure keeps its `restact_failure` member for a caller who may replace the code, so `Failure` carries an outward code and
-detail beside its own kind. A listed value has no status of its own: a refused, failed or late one is left out and logged.
+detail beside its own kind.
 
 **D8. `result-refused` is reserved while a registration exists.** The tree's refusal record carries the flag, and
 `gate_guest_codes` and the native check read it. A verb that raises the code itself gets `invalid-input`, at covered and
@@ -123,15 +122,15 @@ is what was judged. And when a preparation replaced the input of any frame of a 
 falls back to an untargeted refresh.
 
 **D10. Threads, time and panics.** Hooks run on the invocation's blocking thread, holding its wasm permit and principal
-slot, with no host lock held. A stored read holds the same two. A listing holds a read permit. A stored read gives its
-hooks 2,000 ms, a listing page 2,000 ms in all, and never more than the request has left. Hooks burn no fuel. In a call, their time counts against the frame's wall limit, the tree's deadline and
+slot, with no host lock held. A stored read holds the same two. It gives its hooks 2,000 ms, and never more than the request
+has left. Hooks burn no fuel. In a call, their time counts against the frame's wall limit, the tree's deadline and
 the wall of every frame that called it, so a hook's time ends with the earliest of them: preparation starts the clock, the guest is armed with what is left, and the clock is read before and
 after each hook. The epoch interrupts guest code only, so a hook that blocks is not cut short; its late result is dropped.
 Each hook runs under `catch_unwind`. A panic is a hook failure, and no shared state is held that it could poison.
 
 **D11. Caching.** Every answer to a call of a covered verb, or to a request for a covered object, has
-`Cache-Control: private` or stricter, for every method, status and kind, skipped ones included. Verb properties,
-refusals sent before the dispatcher and the request timeout's own `504` are not marked. The listing `GET /act` is marked
+`Cache-Control: private` or stricter, for every method, status and kind, skipped ones included. Verb properties, the listing
+`GET /act`, refusals sent before the dispatcher and the request timeout's own `504` are not marked. The listing `GET /act` is marked
 when it returns or filters on values that a check reaches. A covered binary value is sent `private, no-cache`.
 
 **D12. Workers come later, and fail closed now.** The parent refuses to start. A worker process whose own builder has
@@ -158,11 +157,10 @@ the revision and its bounds are required now so that change adds no new argument
 
 ## Consequences
 
-- A host without registrations does one `Option` test per frame, stored read, listed row and `/act` response. Nothing
-  else changes.
+- A host without registrations does one `Option` test per frame, stored read and `/act` response. Nothing else changes.
 - A site can promise something about an address and keep the promise when the code there is edited, inherited or replaced.
-- A slow hook uses a wasm permit and a principal slot, or a listing's read permit, and the verb's own wall limit, or the
-  2,000 ms of a stored read or a listing page, bounds the wait for it. A verb with a low
+- A slow hook uses a wasm permit and a principal slot, and the verb's own wall limit, or a stored read's 2,000 ms, bounds the wait
+  for it. A verb with a low
   `wall_ms` can make its own address answer `504`.
 - Hook time is not charged to anyone's quota.
 - A covered verb can pass on fewer host refusals than before: only those its judged result carries.
@@ -173,7 +171,7 @@ Differences from restact-js, all deliberate:
 
 | Point | restact-js | restactd |
 |---|---|---|
-| Kinds a check must skip | none: its host serves no listings of values and no events | all but functions, errors, stored objects and listed values, which later steps lift |
+| Kinds a check must skip | none: its host serves no listings of values and no events | all but functions, errors and stored objects, which later steps lift |
 | Hook failure of the wrong type | checked at run time | mostly impossible in Rust's types; `Err`, a panic and a byte limit of 0 remain |
 | Input that cannot be serialized | `500` | cannot occur: the input is a `serde_json::Value` |
 | Integers above 2^53 | rounded | exact |
