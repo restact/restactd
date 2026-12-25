@@ -1,6 +1,7 @@
 //! The one owner of a spawned test process: dropping it kills and reaps the process, so a test that panics
-//! before its own teardown leaves no host running. `static_guards` refuses a bare `.spawn()` anywhere else in
-//! host/tests.
+//! before its own teardown leaves no process running. The host's unit tests and `cli/tests` include this file by
+//! path. `static_guards` refuses a bare `.spawn()` in `host/tests`, `host/src`, `cli/tests` and `cli/src`, outside
+//! its short allowlist.
 
 #![allow(dead_code)]
 

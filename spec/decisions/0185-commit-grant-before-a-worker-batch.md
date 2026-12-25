@@ -37,11 +37,11 @@ The caller controls when the verb returns and which paths it names, so the tear 
 
 ## Consequences
 
-- A worker is killed at most 10 s past its configured timeout, and only while a granted commit is writing. `RESTACT_WORKER_TIMEOUT_MS` is no longer the exact kill time.
+- A worker is killed at most 10 s past its configured timeout, and only while a granted commit is writing. `RESTACT_WORKER_TIMEOUT_MS` is not the exact kill time.
 - Each isolated atomic commit costs one pipe round trip.
 - A compromised worker gains at most 10 s of life per exchange, and only by sending a frame the host itself sends. It can forge a `commit` frame, which ends its own exchange if refused.
 - The worker's channel is always open, so the notice and the reply share one locked writer.
-- ADR-0180 D4: a `commit` frame is now an accepted worker-to-parent type beyond the query and the reply; any other type still exits the worker.
+- ADR-0180 D4: a `commit` frame is an accepted worker-to-parent type beyond the query and the reply; any other type still exits the worker.
 
 ## Channel reach
 

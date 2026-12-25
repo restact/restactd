@@ -7,6 +7,7 @@
 //! re-sent), and the real `restact mcp` binary on stdio (the rendered `tools/call` result).
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
+use crate::kill_on_drop::SpawnOwned as _;
 use std::io::{BufRead, BufReader, Write};
 use std::process::{Command, Stdio};
 use std::time::Duration;
@@ -146,7 +147,7 @@ fn bridge_calls(host: &MockHost, calls: Vec<Value>) -> Vec<Value> {
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
-        .spawn()
+        .spawn_owned()
         .expect("spawn restact mcp");
     let mut stdin = child.stdin.take().unwrap();
     let stdout = BufReader::new(child.stdout.take().unwrap());

@@ -7,13 +7,13 @@ summary: >-
 ---
 # ADR-0201 — A caller's own access to an object (feature `object-access-read`, restactd#2183)
 
-**Status.** Accepted 2026-12-15; the rulings below are Chris Byrd's, 2026-12-15 · **Date:** 2026-12-15 ·
+**Status.** Accepted 2026-12-15 · **Date:** 2026-12-15 ·
 **Amends:** none; it adds a facet to the metadata channel of ADR-0031 · **Feature token:** `object-access-read` ·
 **Driven by:** restactd#2183, a consequence of restactd#1320 · **Relates to:** ADR-0031, ADR-0062, ADR-0109,
 ADR-0175, ADR-0187. The specification text is in the core draft beside `object-policy-read`. No `wit/`
 change; the x-restact schema gains the token in its `featureToken` list.
 
-Amended by [ADR-0199](0199-deleting-a-governing-anchor.md): `delete` also needs the authority a governing anchor's `$policy` write needs, the decision `DELETE` makes.
+
 
 ## Context
 
@@ -41,7 +41,7 @@ request's principal and credential, taken from the one effective policy the read
   row with no `$owner` is not yet created, so under a marked anchor the anchor's `write` policy must admit the
   caller, and under `RESTACT_GOVERNED_CREATION` with no anchor a write without its own `$policy` is refused. A
   declared member's `acl` is not consulted.
-- `delete` is `allows_delete`.
+- `delete` is `allows_delete` and, for a governing anchor, the authority to write its `$policy` (ADR-0199).
 - `manage` is whether the caller may set `$policy`: `may_set_policy`, and on a row with no `$owner` also the creation
   gate admitting a write that carries its own `$policy`, the decision a `$policy` write gets. Holding it also admits
   `?meta=policy`, which is gated on `may_set_policy` alone.

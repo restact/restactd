@@ -9,8 +9,6 @@ summary: >-
 ---
 # ADR-0077 — A resuming range cursor for `Store::query` (cross-backend cost parity)
 
-Amended by [ADR-0218](0218-object-index-append-only-log.md) (2026-12-22): amendment 2's generation stamp stays, but the index is `objects.log`; a stale view reads only the new lines, and writes catch up the same way instead of reading the file whole.
-
 ## Context
 
 `Store::query` ([ADR-0053](0053-data-plane-enablers-query-negotiation-binary.md)) is the ordered,
@@ -38,16 +36,17 @@ behavior are byte-identical; no spec, WIT, discovery or js-runner change; `MAX_V
    (`query_path_ordered_resume`, with `query_full_prefix_scan`/`query_over_index` and the
    `cursor_in_scope` guard) serves both `FsStore` and `MemStore`. It ranges the sorted path index
    from `Bound::Excluded(cursor.path)` (reversed for descending) and stops once `limit + 1`
-   candidates survive the optional predicate. `MemStore` gained a sorted `index` mirroring its
+   candidates survive the optional predicate. `MemStore` has a sorted `index` mirroring its
    attrs keys (`list_objects` stays unordered). A selective predicate can still walk far, bounded
    by `MAX_QUERY_SCAN` and the standing rule "drive pagination off the cursor, never off a short
    page". A cursor that fails the in-scope check falls back to the full-slice scan, correct for any
    cursor value. The first page of a descending query is not specially optimized (it would need
-   the prefix's upper bound) and takes the full-slice scan. The page loop reads no records for it (amendment of 2026-12-23). `query_objects_capped`'s ACL loop
+   the prefix's upper bound) and takes the full-slice scan. The page loop reads no records for it
+   ([below](#a-page-holds-keys-then-a-few-records-restactd2360)). `query_objects_capped`'s ACL loop
    needed no interface change (item 4, the ACL loop): it already threads the store's cursor between batches.
 
-2. **`FsStore` caches the parsed `objects.json` under an in-memory generation stamp** (amendment 2,
-   the companion lever; `index_gen`, `index_cache`). Reads serve the cached parse while the stamp matches. The stamp is bumped on
+2. **`FsStore` caches the parsed object index, `objects.log`, under an in-memory generation stamp**
+   (the companion lever; `index_gen`, `index_cache`). Reads serve the cached parse while the stamp matches. The stamp is bumped on
    exactly two classes of event: (a) this process's own mutations (`put_attrs`, `delete_attrs`,
    `wipe_all`, inside the `objects` mutex they already hold, installing the merged index so the
    next read is free); (b) another process's mutations — for an `FsStore` data dir, only an
@@ -56,17 +55,18 @@ behavior are byte-identical; no spec, WIT, discovery or js-runner change; `MAX_V
    response, via a `Drop` guard created right after `spawn` so every failure path fires it too.
    A parent must see a completed worker write, by construction: process exit is an OS-level fact
    the parent already synchronises on, so the freshness question never asks the filesystem.
-   **Writes still read the file fresh** (review OPS-1), so the read-merge-write that keeps parent and worker from
-   clobbering each other's index entries is untouched. The PostgreSQL `Store` caches nothing and
+   A stale view reads only the new lines of the log, and writes
+   catch up the same way ([ADR-0218](0218-object-index-append-only-log.md)), so parent and worker do not
+   clobber each other's index entries. The PostgreSQL `Store` caches nothing and
    takes the default no-op `note_foreign_write`.
 
 3. **Property-`order_by` on Fs/Mem stays O(collection) per page** (What is NOT asked for) — neither backend holds an index
    over property values, and building one (real cost, real invalidation surface) is out of scope.
    `Store::query`'s doc comment states the divergence plainly; PostgreSQL gets it from SQL.
-   Amended 2026-11-24: a page costs one pass over the prefix, holding the keys of about 10,000 rows in
+   A page costs one pass over the prefix, holding the keys of about 10,000 rows in
    memory (not the rows, and not the whole prefix), and `query_objects_bounded` does not repeat the pass per ACL batch when filtering leaves
    the page short; `MAX_QUERY_SCAN` and `MAX_QUERY_ANCESTOR_READS` still end a page short with a cursor. The rows it examines are read a second time, by path
-   (amendment of 2026-12-23).
+   ([below](#a-page-holds-keys-then-a-few-records-restactd2360)).
 
 ## Alternatives considered
 
@@ -87,8 +87,8 @@ behavior are byte-identical; no spec, WIT, discovery or js-runner change; `MAX_V
 - Paginated collection views are scale-independent on every backend: page cost tracks window size.
 - **Cost divergence that remains, on purpose:** property-ordered queries on Fs/Mem are
   O(collection) per page, PostgreSQL's are not.
-  One page is one pass over the prefix (2026-11-24), not one per ACL batch, plus one read per examined row. Correction
-  (2026-11-24): PostgreSQL has no index over property values either (the order key is dynamic, the
+  One page is one pass over the prefix, not one per ACL batch, plus one read per examined row.
+  PostgreSQL has no index over property values either (the order key is dynamic, the
   path index only narrows the rows the sort runs over), so its property-ordered call scans and
   sorts the matching prefix in SQL, and a sparse page takes one such call per batch (64 rows, or twice the page size when larger).
 - A read is served the index as of the last bump, so a write completing in parallel with an
@@ -105,17 +105,15 @@ behavior are byte-identical; no spec, WIT, discovery or js-runner change; `MAX_V
   `scripts/query-test.sh` and `scripts/native-test.sh` cover it over HTTP on both executor
   backends.
 
-## Amendment (2026-12-23, restactd#2360): a page holds keys, then a few records
+## A page holds keys, then a few records (restactd#2360)
 
-Accepted by Christopher Byrd, 2026-12-23.
-
-The page loop above the stores no longer asks for whole rows. It asks for the keys of the next rows, then loads
-records by path until a byte limit ([ADR-0071](0071-verb-object-query.md), amendment of the same date). Rows,
+The page loop above the stores does not ask for whole rows. It asks for the keys of the next rows, then loads
+records by path until a byte limit ([ADR-0071](0071-verb-object-query.md#pages-bounded-by-bytes-restactd2360)). Rows,
 order and cursors are the same on every store.
 
 - **Path order, Fs and Mem.** Keys come from the sorted path index and no record is read to find them. This
   holds for the first page of a descending query as well. A page costs one record read per loaded row.
-- **Property order, Fs and Mem.** Decision 3 stands: no index over property values, and one pass over the prefix
+- **Property order, Fs and Mem.** As in decision 3, there is no index over property values, and one pass over the prefix
   per page, however many loads the page takes. The pass reads one record at a time and keeps the keys of about
   10,000 rows, not the rows. The rows the page examines are then read a second time, by path.
 - **Long values.** Rows whose order values are equal in their first 1,024 bytes are read again during the pass,

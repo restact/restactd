@@ -9,15 +9,16 @@ summary: >-
 ---
 # ADR-0182 — A patched QuickJS whose native builtins honour the interrupt
 
-**Status.** Accepted 2026-11-14 by Nathan Byrd, who also made the ruling it implements: option 1 of #1349, a vendored, patched QuickJS, before release; not documentation only, not operand caps. The approval covers every decision listed under "Approval" below, with one condition on D8. **Amends:** ADR-0024 sub-decision 4
+**Status.** Accepted 2026-11-14 by Nathan Byrd, who also made the ruling it implements: option 1 of #1349, a vendored, patched QuickJS, before release; not documentation only, not operand caps. **Amends:** ADR-0024 sub-decision 4
 (the sentence that builtins looping natively never reach the handler, so a fuel-less host keeps its own
 wall-clock bound) and ADR-0167 (the residual risk "builtins that loop natively without polling still escape", and
-D1's unit: a tick now also counts native work, still deterministic for a script, an input, a runner build and a hash seed (Amendment, 2026-12-09).
+D1's unit: a tick now also counts native work, still deterministic for a script, an input, a runner build and a
+hash seed ([a seeded engine](#a-seeded-engine))).
 **Feature token:** none (D9). **Driven by:** restactd#1349 and #906. **Relates to:** #207 (the weekly QuickJS
 watch), quickjs-ng PRs #1756, #1791, #1857 and #1871, and quickjs-ng issue #1856.
 
 **No draft, `wit/`, x-restact schema or registry change.** restactd's responses, status codes and discovery do
-not change. ADR-0202 (2026-12-15) adds three embedder exports in patch 0121, `JS_DefineLazyGlobal`, `JS_ChargeInterrupt` and `JS_ConcatStringsOwned`, and a fourth in patch 0122, `JS_GetNativeErrorProto`, with no builtin change. The per-builtin table, the timed sweep and the task split live in the program's design note; this
+not change. ADR-0202 adds three embedder exports in patch 0121, `JS_DefineLazyGlobal`, `JS_ChargeInterrupt` and `JS_ConcatStringsOwned`, and a fourth in patch 0122, `JS_GetNativeErrorProto`, with no builtin change. The per-builtin table, the timed sweep and the task split live in the program's design note; this
 record keeps the decisions.
 
 ## Context
@@ -40,7 +41,7 @@ Facts the decision rests on:
   script compiles the C it ships, with pre-generated bindings per target; there is no hook to swap a source file, so
   patching means replacing the crate.
 - quickjs-ng has merged polls for Array's iterating methods (#1674) and has open PRs for more Array loops
-  (#1756, approved), fast-array search (#1791) and TypedArray, String.raw, JSON and change-by-copy loops (#1857).
+  (#1756), fast-array search (#1791) and TypedArray, String.raw, JSON and change-by-copy loops (#1857).
   None of them charges by work: a fast-path poll every 2048 elements counts as one poll point. String search,
   BigInt, `repeat` and `normalize` are in no PR (issue #1856 asks the maintainers about them).
 - Creating the interrupt error runs script: `build_backtrace` calls `Error.prepareStackTrace` and coerces
@@ -131,7 +132,8 @@ Facts the decision rests on:
     about a fuel a byte); the remaining linear string builtins; the argument list of `apply`,
     `Reflect.apply`/`construct` and a spread call; and `exec`'s named groups.
   - Follow-up issues, each its own decision: compile-time interrupts (the tokenizer, the compiler's variable
-    lookups, regexp compile, and the parser lookahead that swallows errors), shared-rope DAGs whose virtual length
+    lookups, regexp compile, and the parser lookahead that swallows errors; one `eval` measured at 7 s without a handler
+    call), shared-rope DAGs whose virtual length
     reaches 2^30, hash flooding of the atom table and Map/Set, and long prototype chains.
   - `POLL-INVENTORY.md` lists every audited loop with its class and status, and the areas not yet audited; every
     polled row has a test cell; a bump re-audits the loops upstream added or changed between the two commits.
@@ -139,10 +141,12 @@ Facts the decision rests on:
   backports of #1791, #1756 and #1857 kept verbatim where they apply to `0fdea21f`, then one patch that weights
   those backported polls by work, then our own patches (string search, string comparison, `repeat`/`pad`, BigInt,
   libunicode, sweep items). A merged upstream PR is dropped at the next bump without touching the rest. Patches
-  touch only files the crate compiles and never `quickjs.h`, so the pre-generated bindings stay valid.
+  touch only files the crate compiles and never `quickjs.h`, so the pre-generated bindings stay valid. A backport of
+  an open upstream PR takes only the hunks the acceptance, abort and reentrancy cells need, each reviewed as our own
+  code.
 - **D9 — No feature token, no off switch.** The patch removes no capability and changes no result of a script
   that completes; what changes is that the handler runs inside builtins, and that an aborted script's
-  `Error.prepareStackTrace` no longer runs (D6). restactd is unaffected, so no client can observe it.
+  `Error.prepareStackTrace` does not run (D6). restactd is unaffected, so no client can observe it.
   An embedder detects a runner without it by hash, or with a load-time canary documented in the runner's README:
   under a tick cap of 1, `Array.prototype.copyWithin.call({length: 2**53-1}, 0, 1)` must answer `cpu-budget`
   within a second.
@@ -152,14 +156,13 @@ Facts the decision rests on:
   bindings propagates its exception; only a value with no JSON form is `invalid-input`. Today any failure,
   including an uncatchable interrupt, becomes a catchable `invalid-input`.
 - **D12 — Upstream is the exit.** The series is offered to quickjs-ng, coordinated on #1856 first, one PR per
-  patch with `tests/bug1672`-style tests and callgrind numbers; Chris files them. A declined part stays in the series, rebased
+  patch with `tests/bug1672`-style tests and callgrind numbers; a maintainer files them. A declined part stays in the series, rebased
   at each bump, with its reason in the README. When the series is empty, the vendored tree, the `[patch]` and the exclude go, and the check fails until they do.
 
-## Amendment, 2026-11-24: a crate-level series for `build.rs`
+## A crate-level series for `build.rs`
 
 D1 and D2 cover patches under `quickjs/`. A second series, `examples/js-runner/quickjs/crate-patches/NNNN-*.patch`
-(paths relative to the crate root, `Upstream:` and `License: MIT` trailers), changes three things in the rules. Christopher Byrd
-approved it on 2026-11-24 (see Approval).
+(paths relative to the crate root, `Upstream:` and `License: MIT` trailers), changes three things in the rules.
 
 - **`build.rs` only.** The crate-level series may touch `build.rs` and no other file, by text edit only.
 - **Cargo's bookkeeping only.** It may not change what is compiled or how: no source file, define, flag, compiler or
@@ -169,14 +172,12 @@ approved it on 2026-11-24 (see Approval).
 - **Both allowlists are enforced, each on its own series.** `--check` holds the C series to the C allowlist and the
   crate series to `build.rs`, judging each series' own change set, never the combined result, and `--write` applies both.
 
-## Amendment, 2026-12-01: the clock-trap contract and the read after a stack overflow
+## The clock-trap contract and the read after a stack overflow
 
-The interrupt handler's stack-overflow branch returned before the clock read, so a script that had overflowed the
-stack and then swallowed the abort ran on without a read, and a clock trap meant to end it was never reached
-(restactd#1843). The handler now reads `wasi:clocks/monotonic-clock.now` on every call, before the overflow check.
-The overflow behaviour is unchanged: no tick is counted, the call ends `memory-limit`, and the overflow backstop
-is the same. On the costliest simple loop measured the handler runs about every 7.8M fuel (under a millisecond), and
-the read costs well under 1%.
+The interrupt handler reads `wasi:clocks/monotonic-clock.now` on every call, before the overflow check, so a script that
+has overflowed the stack and swallowed the abort cannot run on past a clock trap meant to end it (restactd#1843). On an
+overflow no tick is counted, the call ends `memory-limit`, and the overflow backstop applies. On the costliest simple
+loop measured the handler runs about every 7.8M fuel (under a millisecond), and the read costs well under 1%.
 
 The runner's README states the contract a fuel-less embedder relies on:
 
@@ -188,14 +189,13 @@ The runner's README states the contract a fuel-less embedder relies on:
 - the instance is not reused after a trap;
 - the largest fuel between reads, per class, is a table regenerated per build by `make js-gap-figures`.
 
-`host/tests/js_runner_clock_trap.rs` pins the contract and `js_runner_gap_figures.rs` measures the table. The change
-alters the runner's sha256.
+`host/tests/js_runner_clock_trap.rs` pins the contract and `js_runner_gap_figures.rs` measures the table.
 
-## Amendment, 2026-12-09: a seeded engine (restactd#2035, #1674)
+## A seeded engine
 
-The runner builds on rquickjs 0.15.0, which vendors quickjs-ng d06a85c (48 commits past v0.18.0). Chris Byrd approved on
-2026-12-08 that fuel varies by a few steps with the hash seed, and ruled on #2035 that upstream's uncatchable out of memory
-error and `InternalError` stay with the engine's stop after the first refused allocation (O1 (a), ADR-0179 D9), and that a script may build one (O2 (a)).
+The runner builds on rquickjs 0.15.0, which vendors quickjs-ng d06a85c (48 commits past v0.18.0; restactd#2035, #1674). Upstream's uncatchable out of memory error and `InternalError` stay,
+with the engine's stop after the first refused allocation (ADR-0179 D9), and a script may build one. Fuel varies by a
+few steps with the hash seed.
 
 - **A keyed hash.** The engine draws its keys from `wasi:random/random`: a runtime takes 56 bytes, 16 for `shape_hash_mul`, 8
   for `prop_hash_seed` and 32 for `hash_key`. Atoms and Map and Set keys use wyhash with `hash_key` (a 32-bit variant over 96
@@ -215,7 +215,7 @@ The D7 follow-up "hash flooding of the atom table and Map/Set" is addressed for 
 string and number keys; the other tables are keyed by construction and have no flood cell. A verb keeps the runner its record
 names (ADR-0172 D5), so one deployed earlier keeps the unkeyed hash until it is redeployed, and the release notes say so.
 
-## Amendment, 2026-12-09: where the CPU bound sits
+## Where the CPU bound sits
 
 - **On restactd the host's Wasmtime fuel and epoch are the CPU bound.** The runner's tick cap cannot fire first there:
   `MAX_INTERRUPT_TICKS` times `MIN_FUEL_PER_TICK` is pinned at or above `DEFAULT_MAX_VERB_FUEL`, and the guest environment never
@@ -226,76 +226,25 @@ names (ADR-0172 D5), so one deployed earlier keeps the unkeyed hash until it is 
 - **The uncatchable-stop guarantees matter on every host.** Allocation refusals and stack overflows are runner-level stops on
   restactd too, so patch 0104 and the runner's backstop (ADR-0179 D9) keep a stopped call from running on or acting through a host import.
 
-## Approval
+## Approval: named cost rows and controls
 
-Approved 2026-11-14 by Nathan Byrd, before task B:
+The limits are held in `scripts/quickjs-differential-gate.sh`, gated as under Consequences. Each named row is over the
+default budget for the reason given:
 
-1. D1/D2: about 6 MB of MIT third-party source committed under `examples/js-runner/quickjs/`, and the check in the
-   static gates.
-2. D8: backports of open, third-party upstream PRs (#1756, #1791, #1857) in the trusted base before upstream
-   merges them, on one condition: only the hunks the acceptance, abort and reentrancy cells need, each reviewed as
-   our own code.
-3. D6: changing QuickJS so an uncatchable error never calls `Error.prepareStackTrace`.
-4. D3: native work now counts toward ticks, so an embedder's `RESTACT_JS_MAX_TICKS` (ADR-0167) trips sooner on
-   builtin-heavy scripts than before, at the same work per tick as interpreted code.
-5. D7: the "now" versus "follow-up" line for the sweep, which leaves compile-time interrupts (one `eval` measured
-   at 7 s without a handler call), shared ropes, hash flooding and long prototype chains open.
-6. D11: the runner change in `js_to_pv`.
-7. D12: filing upstream under Chris's name, as for #1871.
+- `proxy_own_keys_non_extensible/16` (3.0): fixed per-call charges a 16-element input cannot spread, among them 0035's
+  item-weight choice and the returned list's charge.
+- `proxy_own_keys/16` (2.6): patch 0038's out-of-memory check on each key's atom allocation, 50 fuel a key, which a
+  16-key list cannot spread. The /2047 rows stay within budget.
+- `json_parse/2047` and `/2049` (2.5) and `json_parse/100000` (2.7): the number lexer's test for a token that needs its
+  conversion charged, about 9 fuel on every plain number.
+- `string_trim_few/2047`, `/2049` and `/100000` (2.1) and `string_is_well_formed/16` (2.6): the strong stop on a native
+  call's return (ADR-0179), 4 to 6 fuel a call. Security does not decrease to save it.
 
-Approved later by Nathan Byrd: 2026-11-15, the 2.5% cost budget for a 16-element input; 2026-11-16, a 3% budget for
-`regexp_replace_delete` alone. Approved by Chris Byrd, 2026-11-18: five cost rows over their limit as named exceptions,
-each at its measured figure: `bigint_parse_hex/16` +2.67% and `proxy_own_keys_non_extensible/16` +2.63% (fixed per-call
-charges a 16-element input cannot spread), `map_has_short_keys/16` and `/100000` +2.66% (the length check every hashed
-key pays), and `map_has_rope/16` +5.35% (a rope key is charged leaf by leaf). Against the baseline built the way the
-runner is (the vendored layout with an empty series, so build paths do not move the fuel), `bigint_parse_hex/16` needs
-no exception, and after the cheaper key check `map_has_short_keys/16` and `/100000` are within budget;
-`proxy_own_keys_non_extensible/16` (+2.63%) and `map_has_rope/16` (now +3.74%) stay exceptions under this approval.
-Approved by Chris Byrd, 2026-11-21: six further rows over budget, each at its measured figure: `map_has_short_keys/2047`
-and `/2049` +3.32% and `map_has_string/16` +2.89% (0024's check, 3 fuel a call, and a step that arrives with 0018 and
-that its code does not explain, a data-layout step), `string_trim_both_run/16` +3.05% (0018's per-character count in the
-trim scan), and `ab_resize/2047` and `/2049` +2.17% (0027's test for a moved block, 14 fuel on each resize call).
-Approved by Chris Byrd, 2026-11-21: three amendments that bring this text in line with the series. D4 names the
-interpreter's next poll point beside the enclosing loop, D7's list gains the argument lists and `exec`'s named groups,
-and the unaudited GC entry carries its measured figure.
-Approved by Christopher Byrd, 2026-12-01: three further rows over budget, each at its measured figure, with the limits
-held in `scripts/quickjs-differential-gate.sh`: `json_parse/2047` and `/2049` +2.40% and `json_parse/100000` +2.69% (the
-number lexer's test for a token that needs its conversion charged, about 9 fuel on every plain number); and
-`proxy_own_keys_non_extensible/16` raised to +2.92% (0035's per-call item-weight choice and the returned list's charge).
-Approved by Christopher Byrd, 2026-12-02: `proxy_own_keys/16` at 2.6% (measured +2.55%): patch 0038's out-of-memory check on
-each key's atom allocation, 50 fuel a key, which a 16-key list cannot spread; the /2047 rows stay within budget.
-Approved by Christopher Byrd, 2026-11-24: three cost-row limits that the runner build carrying patch 0033 moves, each at its
-measured figure (ADR-0186 D8): `map_has_short_keys/2047` and `/2049` from 3.4% to 4.1%, `ab_resize/2047` and `/2049`
-from 2.2% to 2.4%, and `ta_copywithin/2047` and `/2049`, new, at 2.3%.
-Approved by Christopher Byrd, 2026-11-24: the crate-level series (Amendment, 2026-11-24), as scoped there: a second
-series that may touch the vendored crate's `build.rs` and nothing else, with its own check; the C series' allowlist
-stays as strict as it is; no change to what is compiled or how.
-Approved by Christopher Byrd, 2026-12-03: `ab_transfer/2047` and `/2049` at 2.1% (measured +2.01%, 131 fuel on 129,702).
-Patch 0092's parser fix moves the row by +970 fuel and 0090's by -839: a data-layout step, not work on the call.
-Approved by Christopher Byrd, 2026-12-09: patch 0099's buffer grows by `realloc`, charged and polled per copy over 1 MiB
-(#2042 (a)). The few-MiB copy left is #1578: `json_stringify_array_of_four_1mi_strings_in_a_loop` holds under 20M.
+Patch 0020 makes each size class of QuickJS's small-block allocator keep one empty arena. A retained empty arena counts
+as live, so the collection trigger and the out-of-memory boundary move by at most the retained arenas (up to 31 x 4 KiB).
 
-Approved by Christopher Byrd, 2026-12-03: the cost differential gates each row on the median over heap offsets, because
-heap-address hashing makes one layout noisy by about 1 to 1.5 points (Consequences). No budget and no limit goes up.
-
-2026-12-09 (the rquickjs 0.15 re-vendor, #2035): `map_has_rope/16` leaves the named rows above: at +0.08% on the
-re-vendored base it takes the default 2.5% (a tighter budget, no new exception). The other named rows hold at the median
-over eight heap offsets, each under its limit: `proxy_own_keys_non_extensible/16` +2.95% (3.0), `proxy_own_keys/16`
-+2.54% (2.6), `json_parse/2047` and `/2049` +2.39% (2.4), `json_parse/100000` +2.68% (2.7).
-Approved by Christopher Byrd, 2026-12-09: two named exceptions, `string_trim_few/2047`, `/2049` and `/100000` at 2.1%
-(measured +2.01%) and `string_is_well_formed/16` at 2.6% (measured +2.54%): the cost of the strong stop on a native
-call's return (the 2026-12-08 ruling on #2035 that security must not decrease), 4 to 6 fuel a call.
-
-Nathan Byrd approved on 2026-11-19: patch 0020, which makes each size class of QuickJS's small-block allocator keep one
-empty arena, and, with it, a 0.001% tolerance on the cost run's interpreter-only controls (they were exact). A retained
-empty arena counts as live, so the collection trigger and the out-of-memory boundary move by at most the retained arenas
-(up to 31 x 4 KiB).
-
-Approved by Christopher Byrd, 2026-12-24: the controls and the `json_parse` rows are measured over 32 counts of added
-names, a control matches by the majority of its figures, and the limit of `json_parse/2047` and `/2049` is 2.5% (was 2.4%).
-
-Approved by Christopher Byrd, 2026-12-24: a control also fails when its highest patched figure at an offset is more than 2.5%
-above the highest pristine one, because the majority rule alone passes a cost that shows at fewer than half of the name counts.
+Patch 0099's buffer grows by `realloc`, charged and polled per copy over 1 MiB (#2042). The few-MiB copy left is #1578:
+`json_stringify_array_of_four_1mi_strings_in_a_loop` holds under 20M.
 
 ## Alternatives considered
 
@@ -320,7 +269,7 @@ above the highest pristine one, because the majority rule alone passes a cost th
 - **Algorithmic fixes** (a linear string search, a stable counting sort for `sort_cc`, subquadratic BigInt).
   Rejected as the primary fix: larger diffs with more differential risk, and a loop of linear calls still needs a
   poll. The counting sort is offered upstream as an alternative to the libunicode hook.
-- **Operand caps or wrapping builtins before the script runs** (#906 option 2). Ruled out by the maintainer; caps
+- **Operand caps or wrapping builtins before the script runs** (#906 option 2). Ruled out: caps
   break legitimate scripts, and wrappers cannot reach operators or internal callers.
 - **Rewriting the runner's wasm to count every loop back-edge** (gas-metering style). It covers every native loop
   by construction, with no inventory to rot. Rejected: not the ruled option; a binary-rewriting tool in the trusted
@@ -337,15 +286,14 @@ above the highest pristine one, because the majority rule alone passes a cost th
 - The runner's sha256 changes from the first patch on. The next release's runners tarball and the baked
   `RESTACT_BUILD_JS_RUNNER_SHA` change through `make release-runners`; embedders that pin by hash re-pin, and the
   runner's release note is revised. A restactd host keeps running deployed JS verbs on their deploy-time runner until they
-  are redeployed: no action for the fuel patches, which restactd does not need; the keyed hash needs a redeploy (Amendment, 2026-12-09).
+  are redeployed: no action for the fuel patches, which restactd does not need; the keyed hash needs a redeploy ([a seeded engine](#a-seeded-engine)).
 - Results do not change on ordinary inputs; goldens recorded from the unpatched runner prove it. Interpreter-only code
   costs the same fuel to within 0.001%, except a `for-of` over a builtin iterator (its step is inlined without the poll,
   since its loop polls: at most 0%, budget 1%); a patched builtin costs at most 2% more (3% for string comparison and
   short-needle search, and for a global regexp replace with an empty replacement, whose matches unpatched QuickJS never
-  charged; 2.5% on a 16-element input, where fixed per-call work dominates; approved by Nathan Byrd 2026-11-15 and
-  2026-11-16), except the named rows in `scripts/quickjs-differential-gate.sh`, up to 3.0%:
+  charged; 2.5% on a 16-element input, where fixed per-call work dominates), except the named rows in `scripts/quickjs-differential-gate.sh`, up to 3.0%:
   `proxy_own_keys_non_extensible/16` 3.0, `proxy_own_keys/16` 2.6, `json_parse/2047` and `/2049` 2.5, `json_parse/100000`
-  2.7, `string_trim_few/2047`, `/2049` and `/100000` 2.1, `string_is_well_formed/16` 2.6 (Approval). A row is gated on the
+  2.7, `string_trim_few/2047`, `/2049` and `/100000` 2.1, `string_is_well_formed/16` 2.6 ([named rows](#approval-named-cost-rows-and-controls)). A row is gated on the
   overhead of the per-side medians over eight heap offsets, not on one layout: QuickJS hashes heap addresses, so one layout
   moves a row's overhead by 1 to 1.5 points with no change to the code. The number of names in the runner moves the controls
   and the `json_parse` rows too, so those are measured with 32 counts of added names, 0 to 992 in steps of 32, at each
@@ -355,13 +303,12 @@ above the highest pristine one, because the majority rule alone passes a cost th
   and the offsets stay contiguous because pristine costs more at odd multiples of 16. `QUICKJS_DIFF_OFFSETS` sets the list; a
   control must match at every offset: more than half of each side's figures over the name counts equal one of the other
   side's to within 0.001%, and the highest patched figure is at most 2.5% above the highest pristine one; the T5a correctness
-  corpus runs once per runner. The rows the Approval section names but the list does not (`bigint_parse_hex/16`, `map_has_short_keys` at every size, `map_has_string/16`, `string_trim_both_run/16`,
-  `ab_resize/2047` and `/2049`, `ta_copywithin/2047` and `/2049`, `ab_transfer/2047` and `/2049`) sit within the default
-  budget.
-- The hash tables use a per-runtime key (Amendment, 2026-12-09), so fuel varies by a few steps between runs and results do
+  corpus runs once per runner. `bigint_parse_hex/16`, `map_has_short_keys` at every size, `map_has_string/16`, `string_trim_both_run/16`,
+  `ab_resize/2047` and `/2049`, `ta_copywithin/2047` and `/2049`, and `ab_transfer/2047` and `/2049` sit within the default budget.
+- The hash tables use a per-runtime key ([a seeded engine](#a-seeded-engine)), so fuel varies by a few steps between runs and results do
   not. A verb keeps the unkeyed hash until it is redeployed.
 - About 6 MB of vendored source in git, and more at each bump. Every `rquickjs` bump becomes a rebase of the series
-  until upstream absorbs it. cargo-deny no longer matches RustSec advisories against `rquickjs-sys` (a path crate);
+  until upstream absorbs it. cargo-deny does not match RustSec advisories against `rquickjs-sys` (a path crate);
   `rquickjs` is still matched, and the weekly watch already judges GitHub advisories against both.
 - The weekly watch reads the vendored `quickjs.h` and reports when a series PR has merged upstream.
 - New opt-in gates: a differential and cost run of the pristine against the patched runner, and an
@@ -386,11 +333,11 @@ out-of-memory behaviour of the 0.15 base is ADR-0179's channel reach.
 - **Linear leaves.** A single linear pass in leaf code that only charges after it returns (libunicode's
   decomposition, or the copy of a moved ArrayBuffer realloc, for example) can run one
   heap-bounded pass, under about half a second, without a clock read.
-- **One moved ArrayBuffer copy (accepted, Chris, 2026-11-18).** 0027 charges the copy of a moved `resize` or
+- **One moved ArrayBuffer copy (accepted).** 0027 charges the copy of a moved `resize` or
   `transfer` realloc at the exit, so a loop of moves is charged, but the one copy in flight runs inside the
   allocator first: a gap of about 13.6M fuel for a ping-pong of 12 MiB blocks, 15.7M when the grow is zeroed in 1 MiB
   pieces, against `MAX_GAP_FUEL` of 10M. It is one copy and does not grow with the loop.
-- **The keyed hash is unproven against an adaptive attacker,** and an unredeployed verb has none (Amendment, 2026-12-09).
+- **The keyed hash is unproven against an adaptive attacker,** and an unredeployed verb has none ([a seeded engine](#a-seeded-engine)).
 - **A new abort path is attacker-timed.** A bug on an exit path is memory corruption inside the runner's wasm
   instance. It grants no authority (every capability is checked host-side against the caller), and each
   invocation gets a fresh instance under both real hosts. An embedder that pools one instance across principals

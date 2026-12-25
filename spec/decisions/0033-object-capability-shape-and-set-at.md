@@ -49,8 +49,8 @@ properties **and** children **and** verbs — so one call yields an object's ful
 **1. `set-at` reuses the data-plane write core (the confused-deputy mitigation).** The bound-object
 write validation in `object_put` (per-property write ACL with the declaring owner, `final`, scope,
 the object-level `$policy.write` for undeclared properties, first-writer-owns, per-object size caps,
-atomic read-modify-write under the target's lock) was extracted to **`ExecCtx::write_object_props`**,
-shared by the data plane (`WasmtimeExecutor::object_put` now delegates) and `set-at`. So a `set-at`
+atomic read-modify-write under the target's lock) is in **`ExecCtx::write_object_props`**,
+shared by the data plane (`WasmtimeExecutor::object_put` delegates) and `set-at`. So a `set-at`
 write is gated **exactly as a data-plane `PUT /v1/<path>` by the same caller** — the cross-object
 write-policy intersection. A verb is never a confused deputy: it can only write what its
 runs-as-caller principal could write directly. `set-at` additionally rejects the reserved `@`/`$`
@@ -76,8 +76,9 @@ read path). `properties` are exactly the names a `get`/`GET /v1/<obj>` would exp
 `$policy.read` gate + per-property read ACL + value inheritance). `children` are the direct child
 object paths (one segment deeper) that have stored data and pass the caller's read gate (mirroring
 `GET /v1`). `verbs` are the verb names invokable on the concrete path — resolved up the path ancestry
-and `{id}` patterns (`Registry::resolvable_verbs`), so an entity instance sees the verbs bound to its
-`{id}` definition — listed regardless of execute policy, matching the public discovery document.
+and `{id}` patterns (`Registry::visible_resolvable_verbs`), so an entity instance sees the verbs bound to its
+`{id}` definition. A name is listed only when the verb that resolves for it is visible to the frame's
+principal, by discovery's rule ([ADR-0139](0139-policy-filtered-verb-listing.md) D4).
 `shape` reflects **committed** state: a property written earlier in the same invocation via `set` is
 not visible until commit (use `get` for an in-flight read of `this`).
 
@@ -110,15 +111,15 @@ Both scripting tiers expose the increment: the JavaScript runner gains `obj.setA
 Per-property binary (non-UTF-8) values: `get`/`set`/`get-at`/`set-at` take and return `string`. Whole-object
 binary values exist via `get-bytes`/`get-bytes-at` ([ADR-0053](0053-data-plane-enablers-query-negotiation-binary.md)).
 
-## Amendment (2026-11-17, restact/restact#148): the child-examination bound
+## The child-examination bound (restact/restact#148)
 
 `shape`/`shape-at` examine at most the first 10,000 direct children in sorted path order. The bound counts
 the candidates examined, readable or not, before the per-child read, so it bounds the work whatever a
 principal can read; the readable ones among them are listed. Every backend examines the same children: each
-store produces the byte order itself (the amendment below). The proposed objects-draft text (restact/restact#148) sets a floor of 1,000 for any server's
+store produces the byte order itself (below). The objects draft sets a floor of 1,000 for any server's
 limit, and 10,000 is above it. A verb that needs every child pages with `query` ([ADR-0071](0071-verb-object-query.md)).
 
-## Amendment (2026-11-17, restactd#1583): the children listing and the deadline
+## The children listing and the deadline (restactd#1583)
 
 - Each store lists an object's direct children by parent through `Store::object_children`, so a `shape` call
   reads its parent's children and not the whole store:

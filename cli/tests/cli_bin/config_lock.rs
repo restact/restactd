@@ -3,6 +3,7 @@
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use crate::grant_support::*;
+use crate::kill_on_drop::{KillOnDrop, SpawnOwned as _};
 use restact::config::{load_credentials, origin_of, ConfigFile};
 use restact::grant::{FileStore, GrantSession};
 use std::collections::BTreeMap;
@@ -10,7 +11,7 @@ use std::fs::File;
 use std::io::{Read as _, Write as _};
 use std::os::unix::fs::{symlink, MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
+use std::process::{Command, Stdio};
 use std::sync::mpsc;
 #[cfg(target_os = "linux")]
 use std::sync::{Arc, Mutex};
@@ -23,15 +24,8 @@ const DEADLINE: Duration = Duration::from_secs(45);
 
 /// A started command, killed if a failing test leaves it running.
 pub(crate) struct Running {
-    child: Child,
+    child: KillOnDrop,
     status: Option<i32>,
-}
-
-impl Drop for Running {
-    fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
-    }
 }
 
 /// `program` with the environment of one test directory and every stream piped.
@@ -49,7 +43,7 @@ fn command(program: &str, d: &Dir, config: &Path) -> Command {
 }
 
 pub(crate) fn start(d: &Dir, config: &Path, stdin: &str, args: &[&str]) -> Running {
-    let mut child = command(env!("CARGO_BIN_EXE_restact"), d, config).args(args).spawn().unwrap();
+    let mut child = command(env!("CARGO_BIN_EXE_restact"), d, config).args(args).spawn_owned().unwrap();
     // A command that reads nothing may exit before the write.
     let _ = child.stdin.take().unwrap().write_all(stdin.as_bytes());
     Running { child, status: None }
@@ -815,7 +809,7 @@ impl Prompted {
         let line = [env!("CARGO_BIN_EXE_restact"), "--context", "main", "grant", "rm", "agent"]
             .map(|a| format!("'{a}'"))
             .join(" ");
-        let mut child = command("script", d, &d.config()).args(["-qec", &line, "/dev/null"]).spawn().unwrap();
+        let mut child = command("script", d, &d.config()).args(["-qec", &line, "/dev/null"]).spawn_owned().unwrap();
         let stdin = child.stdin.take().unwrap();
         let mut out = child.stdout.take().unwrap();
         let said = Arc::new(Mutex::new(Vec::new()));

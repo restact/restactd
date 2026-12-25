@@ -2375,7 +2375,8 @@ impl Store for PgStore {
         // managed snapshots) that is far better than copying state through the host.
         // The file-copy checkpoint (ADR-0048) is an FsStore affordance; refuse here
         // rather than silently producing an empty/partial snapshot.
-        Err(io::Error::other(
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
             "checkpoint is not supported for the postgresql backend; use the database's own \
              snapshot/backup tooling (pg_dump, WAL archiving, or a managed snapshot)",
         ))

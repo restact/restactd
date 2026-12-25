@@ -50,7 +50,7 @@ first accessor actually deployed handles the request:
   behavior is preserved). **`PUT` dispatches to `:update` only, never `:set`** — `PUT` is full replace.
 - Both candidates for a method share a kind, so the existing dispatch machinery (input rules,
   idempotency, the accessor's own `execute` policy override, composition/budget) is unchanged; only the
-  *resolution* step now tries a short list instead of one name.
+  *resolution* step tries a short list instead of one name.
 - Advertised as a new feature token **`set-list-accessors`**, gated by the same
   `RESTACT_ACCESSOR_DISPATCH` kill-switch (on by default). `OPTIONS` lists `PATCH` when `:set` *or*
   `:update` resolves.

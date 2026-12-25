@@ -72,7 +72,7 @@ marked new is today's behaviour.
 |---|---|---|
 | H1 | A `.` or `..` path segment, literal or percent-encoded (#750) | `400 invalid-input` |
 | H2 | A refusal decided from the credential and request alone: a bad credential, the Host allowlist or cross-origin guard (ADR-0117), a path-scoped sub-token on any verb route (ADR-0092), a read-only grant on `POST` (ADR-0109) | `401` / `403`, the same whether or not a verb resolves |
-| H3 | The object part is not addressable (an `@` or empty segment) | over HTTP an `@` segment is refused `400 invalid-input` at the edge, like a dot segment; any other unaddressable route `404 not-found` (D2.4). Never `verb-not-deployed` |
+| H3 | The object part is not addressable (an `@` or empty segment) | over HTTP and at the `/mcp` facet an `@` segment is refused `400 invalid-input` at the edge, like a dot segment; any other unaddressable route `404 not-found` (D2.4). Never `verb-not-deployed` |
 | H4 | The route resolves to no definition | **new: `404 verb-not-deployed`**, identical for every caller, whatever is stored at the path and whoever may read it |
 | H5 | A definition resolves; the method does not match its kind | `405` |
 | H6 | The caller is over quota | `429`, after the route and the method are judged, on both backends |
@@ -126,7 +126,7 @@ guards its descendants. C5 applies only when none holds one.
 
 #### D2.4 An unaddressable route is never "absent"
 
-H3 and C4 are never `verb-not-deployed` (C4 and the HTTP edge's remaining unaddressable routes answer `not-found`; an `@` segment over HTTP is refused `400` before resolution): the shared resolution step checks addressability first. (Today
+H3 and C4 are never `verb-not-deployed` (C4 and the HTTP edge's remaining unaddressable routes answer `not-found`; an `@` segment over HTTP or at the facet is refused `400` before resolution): the shared resolution step checks addressability first. (Today
 `WasmtimeExecutor::invoke` resolves before any such check, so `a/@b:v` would otherwise get the new
 code.) A composer that builds `<id>:accept` from an attacker's id (`../x`, `@host`, an empty
 segment) must never hear "nothing deployed there", or it skips the guard; `not-found` makes it
@@ -233,7 +233,8 @@ try {
   for that code from any worker: a call racing a deploy gets the fail-closed answer. As in ADR-0130 D4, the
   parent never takes a worker's word over its own registry.
 - **Host `/mcp` facet (ADR-0093).** `invoke_verb`'s pre-check answers `verb-not-deployed` for an
-  absent route and `400 invalid-input` for a dot segment, as HTTP does (D6.1 parity).
+  absent route, `400 invalid-input` for a dot or `@` segment and `501 unsupported-feature` for a
+  second verb, as HTTP does (D6.1 parity).
 - **Elsewhere.** Async operations carry the code (H11). A schedule or subscription firing an
   undeployed target logs today's line (`Display` keeps `no verb deployed`). Hooks belong to a
   deployed verb. The telemetry outcome stays `VerbError`.

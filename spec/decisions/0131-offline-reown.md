@@ -9,10 +9,8 @@ summary: >-
 ---
 # ADR-0131 — Offline reown: `restactd reown` (restact#392)
 
-Amended by [ADR-0158](0158-sse-replay-authorization-floor.md): an offline reown records the replay mark from the store.
-
-Proposed 2026-10-27; accepted 2026-10-27, with residual risk 2 made a refusal (D5). Not
-implemented. Driven by restact#392, the offline half; the audit half is
+Proposed 2026-10-27; accepted 2026-10-27, with residual risk 2 made a refusal (D5). Driven by restact#392, the offline
+half; the audit half is
 ADR-0124 D1's `restactd audit ancestry`. Amends ADR-0111 (a second, local door to D3's recovery that
 `RESTACT_ADMIN_REOWN` does not gate, and the provenance subject it records; D1, D6), ADR-0124 (its
 list of commands; D1) and ADR-0125 D1 (a dry run reads without the lock; D3). It uses ADR-0125 D4's
@@ -98,7 +96,7 @@ A new module, `host/src/reown.rs`, holds everything both doors share. Neither do
    object's lock, reload, re-check `$owner == from`, `$owner := to`, the provenance stamp and the
    write through `put_attrs_owner_move`, which moves ADR-0129's count with the owner. It returns
    whether it moved the object. This is the only object owner write in the host, and both doors use it.
-5. `run(env, request, progress, on_item)` is today's `reown_blocking` without the `AppState`: verbs
+5. `run(env, request, progress, on_item)` is `reown_blocking` without the `AppState`: verbs
    then objects, each sorted, every verb inside `management::verb_section`, the secret-mount skip,
    dry-run counting, and `Progress` updated item by item. `on_item` is called after each item
    commits (or is selected, on a dry run). The command prints from it; the handler passes a no-op.
@@ -205,6 +203,8 @@ store the change goes live when a server next starts on the directory and loads 
 registry is running before then, and the in-process coordinator's notification does nothing. On
 PostgreSQL each node applies it when it reloads the route; until then a node can still resolve a
 hook or run an elevated verb from its old entry, the same window as a peer reown.
+
+An offline reown records the event replay mark from the store ([ADR-0158](0158-sse-replay-authorization-floor.md)).
 
 An object changes only in `$owner` and `$provenance`. No hook fires and no event is published.
 Schedules, subscriptions, grants, sub-tokens, explicit `sub:` entries and byte tallies stay where
