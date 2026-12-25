@@ -1,10 +1,10 @@
 ---
 status: accepted
-amends: [52, 83, 147, 214]
+amends: [52, 83, 147, 175, 214]
 summary: >-
   An embedding application registers checks on HostBuilder. Every function result, raised error, plainly read
-  stored object, listed value, HTTP response and event that leaves a covered address is judged once, before a commit, a
-  parent or the edge sees it. A refusal is 422 result-refused, a code only the server attests while a registration exists. Other
+  stored object, listed value, HTTP response and event that leaves a covered address is judged once (an event once
+  per stream that sends it), before a commit, a parent or the edge sees it. A refusal is 422 result-refused, a code only the server attests while a registration exists. Other
   result kinds must be skipped by name.
 ---
 # ADR-0221 — Site-owned checks on what leaves an address (restactd#2373)
@@ -58,13 +58,16 @@ the scope can reach, this host serves and no hook can see yet, unless the check 
 **D3. Coverage follows the called address.** The lookup takes the concrete route the frame was called on, after the alias
 `/a/:v` is joined, and splits it with the registry's own segment splitter. It never looks at the definition, so
 inheritance, an override and an address with no stored object are covered alike. A bare `GET` that a `:list` accessor
-answers is looked up under `:list` and `:get`; the hook is told `:list`. A stored read is looked up as `<path>:get`. Order is the contract's: deepest path, `route`
+answers is looked up under `:list` and `:get`; the hook is told `:list`. A stored read is looked up as `<path>:get`.
+An event is looked up by its topic, which has no verb, so only `under` scopes reach it. Order is the contract's: deepest path, `route`
 before `under`, registration order.
 
 **D4. One judging point per frame.** `invoke_core_resolved` judges a component or script frame, and `invoke_native` a
 native one, after the frame ended and before its writes commit. A stored read, a listing row and an event run no frame.
 The data plane, the page builder and the event gate each judge what they send. Nothing else is judged in the HTTP, MCP or
-operation code. The judge first applies the existing `verb-not-deployed` and forged-code rules, so a hook sees the code
+operation code. The host's own `gap` frames and `@host/` topics are not judged. A subscription's target still receives an
+event that a stream leaves out. An event that a check leaves out sends no `gap`. A covered replayed event passes the read
+gate and the check again when it is sent. The judge first applies the existing `verb-not-deployed` and forged-code rules, so a hook sees the code
 and message the caller would get. A script runner rewrites a forged `cpu-budget`, `memory-limit`, `internal` or
 `invalid-verb-response` before the host sees it, so on a prepared route such a call answers the fixed text of D6 without
 naming the code.
@@ -82,8 +85,8 @@ An event also has its name. The media type is the one the server sends, so an il
 `application/octet-stream`. A JSON result must pass the repository's strict parser plus a limit of 64 nesting levels.
 The caller is the frame's originator (ADR-0084): the request's principal with its real subject and claims, also below a
 `runs_as=owner` parent, and the registrant for a hook, a schedule or a subscription. A verified webhook delivery runs as
-the anonymous sender, but the caller a check sees is the principal that sent the request. Nothing of it is written to a
-guest, a response or a record. For an event it is the subscriber.
+the anonymous sender, but the caller a check sees is the principal that sent the request. For an event the caller is
+the subscriber. Nothing of the caller a check sees is written to a guest, a response or a record.
 
 The declared type decides what is JSON (restact/restact#375). A result with no declared type is not JSON: `value` is
 `None` and `strings` holds the text as written, never its decoded strings. A script that declares no type is declared
@@ -129,6 +132,8 @@ falls back to an untargeted refresh.
 
 **D10. Threads, time and panics.** Hooks run on the invocation's blocking thread, holding its wasm permit and principal
 slot, with no host lock held. A stored read holds the same two. A listing and an event hold a read permit.
+Checks on events hold at most half of the read permits, and at most half of the anonymous share, so slow ones cannot use
+up what listings and discovery need.
 `HostBuilder::site_check_time_ms` gives judging more time: an integer from 0 to 30,000, 0 by default. A larger value
 refuses to start. Without registrations it has no effect. A stored read gives its hooks 2,000 ms plus that time, a listing
 page the same in all, and never more than the request has left. An event gives its hooks 2,000 ms and none of that time.
@@ -172,8 +177,9 @@ the revision and its bounds are required now so that change adds no new argument
 - A host without registrations does one `Option` test per frame, stored read, listed row, event and `/act` response. Nothing
   else changes.
 - A site can promise something about an address and keep the promise when the code there is edited, inherited or replaced.
-- A slow hook uses a wasm permit and a principal slot, or a listing's read permit, and the verb's own wall limit, or the
-  2,000 ms of a stored read or a listing page, each plus `site_check_time_ms`, bounds the wait for it. A verb with a low
+- A slow hook uses a wasm permit and a principal slot, or the read permit of a listing or an event. The verb's own wall
+  limit, or the 2,000 ms of a stored read or a listing page, each plus `site_check_time_ms`, or the 2,000 ms of an event,
+  bounds the wait for it. A verb with a low
   `wall_ms` can make its own address answer `504`.
 - Hook time is not charged to anyone's quota.
 - A covered verb can pass on fewer host refusals than before: only those its judged result carries.
@@ -226,7 +232,8 @@ blob read of a binary value, so the memory, file and PostgreSQL stores behave al
   `{id}` learns that path through `obj.path()`, so it can read caller text even where a preparation replaced the input.
 - A skipped kind is unchecked. Whoever can deploy at, below or above the scope can choose an action to say
   anything. A verb outside the scope can return content stored under it, and a skip outlives the step that lifts it.
-  The time a filtered listing takes, or a token after it, can tell a caller that a refused value matched. A paid check runs once per subscriber and event.
+  The time a filtered listing takes, or a token after it, can tell a caller that a refused value matched. A paid check runs once
+  for each open stream and event, and again when a reconnect replays the event.
 - A hook that blocks for ever holds a thread and a permit until the process ends.
 - A panicking hook prints its message on standard error through Rust's panic hook, before the host logs it.
 
