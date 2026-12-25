@@ -1,6 +1,6 @@
 # shellcheck shell=bash
 # Databases for a suite's PostgreSQL legs, on the server PG_ADMIN_URL names. Source it, then set
-# PG_ADMIN_URL and PG_PREFIX (each suite its own). PG_DB is set only while this run owns a database.
+# PG_ADMIN_URL and PG_PREFIX (each suite its own). PG_DB is empty while this run has no database.
 PG_DB=; PG_N=0; PG_URL=
 
 # pg_sql SQL: one statement against the admin database. The image's psql is the fallback for a runner with none.
@@ -23,9 +23,10 @@ pg_fresh_db() {
   local base="${PG_ADMIN_URL%%\?*}" q='' name out
   [ "$base" != "$PG_ADMIN_URL" ] && q="?${PG_ADMIN_URL#*\?}"
   pg_drop_db
-  PG_N=$((PG_N+1)); name="$PG_PREFIX$$_$PG_N"
-  # A name whose CREATE failed can be another run's database, so PG_DB is set only after it.
-  out="$(pg_sql "CREATE DATABASE $name")" || { echo "CREATE DATABASE $name: $out"; return 1; }
+  PG_N=$((PG_N+1)); name="$PG_PREFIX$$_$RANDOM${RANDOM}_$PG_N"
+  # Set before the CREATE, so an interrupted one is dropped at exit; cleared when it fails, since the name can then
+  # be another run's database.
   PG_DB="$name"
+  out="$(pg_sql "CREATE DATABASE $name")" || { PG_DB=; echo "CREATE DATABASE $name: $out"; return 1; }
   PG_URL="${base%/*}/$PG_DB$q"
 }
