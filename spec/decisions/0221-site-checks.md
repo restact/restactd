@@ -2,8 +2,8 @@
 status: accepted
 amends: [52, 83, 147, 214]
 summary: >-
-  An embedding application registers checks on HostBuilder. Every function result and raised error that leaves a covered
-  address is judged once, in the frame that produced it, before a commit, a parent or the edge sees it. A refusal is 422
+  An embedding application registers checks on HostBuilder. Every function result, raised error and plainly read
+  stored object that leaves a covered address is judged once, before a commit, a parent or the edge sees it. A refusal is 422
   result-refused, a code only the server attests while a registration exists. Other result kinds must be skipped by name.
 ---
 # ADR-0221 — Site-owned checks on what leaves an address (restactd#2373)
@@ -47,7 +47,7 @@ an invisible character (a format character, white space other than U+0020, or an
 except a variation selector), `\`, `?`, `#`, a `:` in the path, a segment that is empty, `.`, `..`, starts with `@` or
 starts or ends with a space, a path over 1024 bytes); a route whose verb name is not `[a-z][a-zA-Z0-9]*`; a revision
 that is empty, over 128 bytes or not visible ASCII; two preparations on one route; a preparation on `:get`, which would
-have to refuse plain object reads that are not judged yet; more than 256 registrations; a kind the scope can reach, this
+have to refuse plain object reads; more than 256 registrations; a kind the scope can reach, this
 host serves and no hook can see yet, unless the check names it in `skip`; and any registration under
 `RESTACT_ISOLATION=process`. An empty list is the same as none.
 
@@ -170,7 +170,7 @@ Differences from restact-js, all deliberate:
 
 | Point | restact-js | restactd |
 |---|---|---|
-| Kinds a check must skip | none: its host serves no listings of values and no events | all but functions and errors, which later steps lift |
+| Kinds a check must skip | none: its host serves no listings of values and no events | all but functions, errors and stored objects, which later steps lift |
 | Hook failure of the wrong type | checked at run time | mostly impossible in Rust's types; `Err`, a panic and a byte limit of 0 remain |
 | Input that cannot be serialized | `500` | cannot occur: the input is a `serde_json::Value` |
 | Integers above 2^53 | rounded | exact |
