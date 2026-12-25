@@ -16,6 +16,7 @@ sources:
   - path: host/src/data_plane.rs
   - path: host/src/object_list.rs
   - path: host/src/cron.rs
+  - path: host/src/civil.rs
   - path: host/src/registrations.rs
   - path: host/src/egress.rs
   - path: host/src/ureq_tls.rs
