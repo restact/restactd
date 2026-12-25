@@ -133,7 +133,9 @@ refuses to start. Without registrations it has no effect. A stored read gives it
 page the same in all, and never more than the request has left. Hooks burn no fuel. In a call, their time counts against the frame's wall limit, the tree's deadline and
 the wall of every frame that called it, so a hook's time ends with the earliest of them: preparation starts the clock, the guest is armed with what is left, and the clock is read before and
 after each hook. In a call, a check or a predicate may run that much past the frame's wall limit, but never past the
-request deadline or the wall of a frame around it. The guest and `prepare` get nothing more. The epoch interrupts guest code only, so a hook that blocks is not cut short; its late result is dropped.
+request deadline or the wall of a frame around it. The guest and `prepare` get nothing more.
+The commit of an accepted HTTP answer may run in the same extra time; a lifecycle hook that the commit fires gets none of
+it, so one that would start after the wall limit of the outermost verb of the call does not run. The epoch interrupts guest code only, so a hook that blocks is not cut short; its late result is dropped.
 Each hook runs under `catch_unwind`. A panic is a hook failure, and no shared state is held that it could poison.
 
 **D11. Caching.** Every answer to a call of a covered verb, or to a request for a covered object, has
