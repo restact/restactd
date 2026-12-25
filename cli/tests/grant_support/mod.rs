@@ -82,6 +82,8 @@ pub struct St {
     pub exchange_hook: Option<Box<dyn Fn() + Send>>,
     /// Runs when a revoke arrives, before it is answered.
     pub delete_hook: Option<Box<dyn Fn() + Send>>,
+    /// Runs when a grant change arrives, before it is answered.
+    pub patch_hook: Option<Box<dyn Fn() + Send>>,
     /// The id the host hands out, [`GRANT_ID`] to start with.
     pub grant_id: String,
     /// A different `grant_id` for the redeem reply only.
@@ -168,6 +170,7 @@ pub async fn grant_host(expires_in: u64) -> GrantHost {
         create_omit: None,
         redeem_hook: None,
         delete_hook: None,
+        patch_hook: None,
         exchange_hook: None,
         grant_id: GRANT_ID.to_string(),
         redeem_grant_id: None,
@@ -254,6 +257,9 @@ fn handle(st: &Arc<Mutex<St>>, req: &CapturedRequest) -> Reply {
             let ro = body["read_only"].as_bool().unwrap_or(true);
             let ttl = body["ttl_seconds"].as_u64().unwrap_or(3600);
             let label = body["label"].as_str().unwrap_or("x").to_string();
+            if let Some(hook) = &s.patch_hook {
+                hook();
+            }
             json_reply(200, &grant_json(&s.grant_id, ro, &label, now() + ttl))
         }
         ("GET", "/act/tokens/grants") => {

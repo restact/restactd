@@ -12,6 +12,8 @@ use std::os::unix::fs::{symlink, MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::mpsc;
+#[cfg(target_os = "linux")]
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 const OLD: &str = "http://127.0.0.1:1";
@@ -32,19 +34,22 @@ impl Drop for Running {
     }
 }
 
-fn start(d: &Dir, config: &Path, stdin: &str, args: &[&str]) -> Running {
-    let mut child = Command::new(env!("CARGO_BIN_EXE_restact"))
-        .env_clear()
+/// `program` with the environment of one test directory and every stream piped.
+fn command(program: &str, d: &Dir, config: &Path) -> Command {
+    let mut c = Command::new(program);
+    c.env_clear()
         .env("PATH", std::env::var("PATH").unwrap_or_default())
         .env("HOME", &d.0)
         .env("RESTACT_CONFIG", config)
         .env("RESTACT_TEST_GRANT_STORE", "file")
-        .args(args)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .unwrap();
+        .stderr(Stdio::piped());
+    c
+}
+
+fn start(d: &Dir, config: &Path, stdin: &str, args: &[&str]) -> Running {
+    let mut child = command(env!("CARGO_BIN_EXE_restact"), d, config).args(args).spawn().unwrap();
     // A command that reads nothing may exit before the write.
     let _ = child.stdin.take().unwrap().write_all(stdin.as_bytes());
     Running { child, status: None }
@@ -460,6 +465,45 @@ fn a_refused_config_save_leaves_every_credential_as_it_was() {
     }
 }
 
+#[test]
+fn a_config_directory_that_takes_no_new_file_costs_no_credential() {
+    let d = Dir::new("no-new-file");
+    private(&d.config(), &entry("x", OLD));
+    private(&config_lock(&d), "");
+    write_grant_file(&d, "x", &record_toml_for(OLD, SECRET0, GRANT_ID));
+    if is_root(&d) {
+        eprintln!("skipped: root ignores directory permissions");
+        return;
+    }
+    let before = files(&d.0);
+    // `grants/` stays writable, so only a refused config save keeps the record.
+    let _ro = ReadOnly::new(&d.0);
+    for args in [&["context", "add", "x", "--url", NEW][..], &["context", "rm", "x"]] {
+        let (code, said) = start(&d, &d.config(), "", args).finish();
+        assert_ne!(code, 0, "{args:?}: {}", redact(&said));
+        assert_eq!(changed(&before, &files(&d.0)), Vec::<String>::new(), "{args:?}");
+    }
+}
+
+#[test]
+fn a_grant_record_stays_while_the_stored_token_cannot_be_removed() {
+    let (d, cfg, _dot) = linked("token-first");
+    if is_root(&d) {
+        eprintln!("skipped: root ignores directory permissions");
+        return;
+    }
+    let link = cfg.join("config.toml");
+    private(&cfg.join("credentials.toml"), &credential("x", USER_TOKEN));
+    private(&cfg.join("grants").join("x.toml"), &record_toml_for(OLD, SECRET0, GRANT_ID));
+    let before = files(&d.0);
+    let _ro = ReadOnly::new(&cfg);
+    for args in [&["context", "add", "x", "--url", NEW][..], &["context", "rm", "x"]] {
+        let (code, said) = start(&d, &link, "", args).finish();
+        assert_ne!(code, 0, "{args:?}: {}", redact(&said));
+        assert_eq!(changed(&before, &files(&d.0)), Vec::<String>::new(), "{args:?}");
+    }
+}
+
 // ---- grant commands -------------------------------------------------------------------------------
 
 /// The user's own context `main` with a stored token, against `url`.
@@ -540,15 +584,19 @@ async fn grant_rm_leaves_a_context_that_holds_a_grant_again() {
     let h = grant_host(900).await;
     let d = Dir::new("grant-rm-again");
     user_and_agent(&d, &h);
+    let newer = record_toml_for(&h.url(), SECRET0, "g-test-2");
     let held = hold(&config_lock(&d));
     let mut cmd = start(&d, &d.config(), "", &GRANT_RM);
     cmd.waits_for(&config_lock(&d));
-    assert!(!d.grant_file("agent").exists(), "the revoked grant's record is still there");
-    write_grant_file(&d, "agent", &record_toml_for(&h.url(), SECRET0, "g-test-2"));
+    assert!(d.grant_file("agent").exists(), "the record went before the config lock was taken");
+    assert!(is_free(&d.grants().join("agent.lock")), "a grant lock is held while waiting for the config lock");
+    write_grant_file(&d, "agent", &newer);
     drop(held);
-    cmd.succeeds();
+    let said = cmd.succeeds();
     assert!(config(&d.config()).contexts.contains_key("agent"), "the context of the newer grant was removed");
-    assert!(d.grant_file("agent").exists());
+    let kept = std::fs::read(d.grant_file("agent")).ok();
+    assert!(kept.as_deref() == Some(newer.as_bytes()), "the newer record was removed or changed");
+    assert!(!said.contains("removed context"), "{}", redact(&said));
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -574,6 +622,205 @@ async fn grant_rm_removes_only_the_record_of_the_grant_it_revoked() {
     assert!(std::fs::read(d.config()).unwrap() == config_before, "the context entry changed");
     assert!(said.contains(&format!("revoked grant {GRANT_ID}")), "{}", redact(&said));
     assert!(!said.contains("removed context"), "{}", redact(&said));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn grant_rm_leaves_a_plain_context_that_has_taken_the_name() {
+    let h = grant_host(900).await;
+    let d = Dir::new("grant-rm-plain");
+    user_and_agent(&d, &h);
+    let (record, cfg, creds) = (d.grant_file("agent"), d.config(), d.0.join("credentials.toml"));
+    let cfg_text = format!("{}{}", entry("main", &h.url()), entry("agent", OLD));
+    let creds_text = format!("{}{}", credential("main", USER_TOKEN), credential("agent", GIVEN));
+    let (replaced, replacement) = mpsc::channel();
+    h.with(|s| {
+        s.delete_hook = Some(Box::new(move || {
+            std::fs::remove_file(&record).unwrap();
+            private(&cfg, &cfg_text);
+            private(&creds, &creds_text);
+            replaced.send(()).unwrap();
+        }));
+    });
+    let said = start(&d, &d.config(), "", &GRANT_RM).succeeds();
+    replacement.try_recv().expect("the context was not replaced during the revoke");
+    let kept = config(&d.config()).contexts.get("agent").map(|c| c.url.clone());
+    assert_eq!(kept.as_deref(), Some(OLD), "the plain context was removed or changed");
+    assert!(credential_is(&d, "agent", GIVEN), "the plain context lost its token");
+    assert!(said.contains(&format!("revoked grant {GRANT_ID}")), "{}", redact(&said));
+    assert!(!said.contains("removed context"), "{}", redact(&said));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn grant_rm_removes_a_stored_token_with_the_grant_context() {
+    let h = grant_host(900).await;
+    let d = Dir::new("grant-rm-token");
+    user_and_agent(&d, &h);
+    append(&d.0.join("credentials.toml"), &credential("agent", GIVEN));
+    start(&d, &d.config(), "", &GRANT_RM).succeeds();
+    assert!(!has_credential(&d, "agent"), "the token of the removed context was kept");
+    assert!(credential_is(&d, "main", USER_TOKEN), "another context's token changed");
+    assert!(!d.grant_file("agent").exists() && !config(&d.config()).contexts.contains_key("agent"));
+}
+
+/// A second `grant rm`, against a host that no longer knows the grant, finishes the clean-up.
+fn a_rerun_cleans_up(h: &GrantHost, d: &Dir) {
+    h.with(|s| s.delete_status = 404);
+    let said = start(d, &d.config(), "", &GRANT_RM).succeeds();
+    assert!(said.contains("already gone"), "{}", redact(&said));
+    assert!(!d.grant_file("agent").exists(), "the grant record is still there");
+    assert!(!config(&d.config()).contexts.contains_key("agent"), "the context is still there");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn grant_rm_keeps_the_local_copy_while_the_config_lock_stays_held() {
+    let h = grant_host(900).await;
+    let d = Dir::new("grant-rm-stuck-config");
+    user_and_agent(&d, &h);
+    let before = files(&d.0);
+    let held = hold(&config_lock(&d));
+    let (code, said) = start(&d, &d.config(), "", &GRANT_RM).finish();
+    assert_ne!(code, 0, "{}", redact(&said));
+    assert!(said.contains("local copy"), "{}", redact(&said));
+    assert_eq!(changed(&before, &files(&d.0)), Vec::<String>::new());
+    drop(held);
+    a_rerun_cleans_up(&h, &d);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn grant_rm_keeps_the_local_copy_while_the_grant_lock_stays_held() {
+    let h = grant_host(900).await;
+    let d = Dir::new("grant-rm-stuck-grant");
+    user_and_agent(&d, &h);
+    let before = files(&d.0);
+    let grant_lock = d.grants().join("agent.lock");
+    let held = hold(&grant_lock);
+    let mut cmd = start(&d, &d.config(), "", &GRANT_RM);
+    cmd.waits_for(&grant_lock);
+    assert!(!is_free(&config_lock(&d)), "the clean-up does not hold the config lock");
+    let (code, said) = cmd.finish();
+    assert_ne!(code, 0, "{}", redact(&said));
+    assert!(said.contains("local copy"), "{}", redact(&said));
+    assert_eq!(changed(&before, &files(&d.0)), Vec::<String>::new());
+    drop(held);
+    a_rerun_cleans_up(&h, &d);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn grant_set_leaves_the_record_of_another_grant_unchanged() {
+    let h = grant_host(900).await;
+    let d = Dir::new("grant-set-newer");
+    user_and_agent(&d, &h);
+    let newer = record_toml_for(&h.url(), SECRET0, "g-test-2");
+    let (replaced, replacement) = mpsc::channel();
+    let (record, text) = (d.grant_file("agent"), newer.clone());
+    h.with(|s| {
+        s.patch_hook = Some(Box::new(move || {
+            private(&record, &text);
+            replaced.send(()).unwrap();
+        }));
+    });
+    let args = ["--context", "main", "grant", "set", "agent", "--label", "renamed"];
+    start(&d, &d.config(), "", &args).finish();
+    replacement.try_recv().expect("the record was not replaced during the change");
+    assert_eq!(h.to("PATCH", &format!("/act/tokens/grants/{GRANT_ID}")).len(), 1);
+    let kept = std::fs::read(d.grant_file("agent")).ok();
+    assert!(kept.as_deref() == Some(newer.as_bytes()), "the newer record was removed or changed");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn grant_create_revokes_the_grant_while_the_config_lock_stays_held() {
+    let h = grant_host(900).await;
+    let d = Dir::new("create-stuck");
+    user(&d, &h.url());
+    let before = files(&d.0);
+    let _held = hold(&config_lock(&d));
+    let args = ["--context", "main", "grant", "create", "agent"];
+    let (code, said) = start(&d, &d.config(), "", &args).finish();
+    assert_eq!(code, 2, "{}", redact(&said));
+    assert!(said.contains("config.lock"), "{}", redact(&said));
+    assert_eq!(changed(&before, &files(&d.0)), Vec::<String>::new());
+    assert_eq!(h.to("DELETE", &format!("/act/tokens/grants/{GRANT_ID}")).len(), 1);
+    assert!(h.with(|s| s.revoked), "the unused grant was not revoked");
+}
+
+// ---- at the confirmation prompt -------------------------------------------------------------------
+
+/// `grant rm agent` on a terminal of its own, made by util-linux `script`, held at its confirmation.
+#[cfg(target_os = "linux")]
+struct Prompted {
+    running: Running,
+    stdin: std::process::ChildStdin,
+    said: Arc<Mutex<Vec<u8>>>,
+    reader: std::thread::JoinHandle<()>,
+}
+
+#[cfg(target_os = "linux")]
+impl Prompted {
+    fn grant_rm(d: &Dir) -> Prompted {
+        let line = [env!("CARGO_BIN_EXE_restact"), "--context", "main", "grant", "rm", "agent"]
+            .map(|a| format!("'{a}'"))
+            .join(" ");
+        let mut child = command("script", d, &d.config()).args(["-qec", &line, "/dev/null"]).spawn().unwrap();
+        let stdin = child.stdin.take().unwrap();
+        let mut out = child.stdout.take().unwrap();
+        let said = Arc::new(Mutex::new(Vec::new()));
+        let sink = said.clone();
+        let reader = std::thread::spawn(move || {
+            let mut chunk = [0u8; 1024];
+            while let Ok(n @ 1..) = out.read(&mut chunk) {
+                sink.lock().unwrap().extend_from_slice(&chunk[..n]);
+            }
+        });
+        let mut p = Prompted { running: Running { child, status: None }, stdin, said, reader };
+        until("the confirmation prompt", || {
+            assert!(!p.running.exited(), "the command finished before asking");
+            String::from_utf8_lossy(&p.said.lock().unwrap()).contains("[y/N]")
+        });
+        p
+    }
+
+    fn confirm(mut self) -> (i32, String) {
+        self.stdin.write_all(b"y\n").unwrap();
+        until("the command to finish", || self.running.exited());
+        self.reader.join().unwrap();
+        let said = String::from_utf8_lossy(&self.said.lock().unwrap()).into_owned();
+        (self.running.status.unwrap(), said)
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread")]
+async fn grant_rm_revokes_only_the_grant_it_asked_about() {
+    let h = grant_host(900).await;
+    let other = grant_host(900).await;
+    let d = Dir::new("grant-rm-asked");
+    user_and_agent(&d, &h);
+    let newer = record_toml_for(&other.url(), SECRET0, "g-test-2");
+    let prompt = Prompted::grant_rm(&d);
+    write_grant_file(&d, "agent", &newer);
+    let (code, said) = prompt.confirm();
+    assert_eq!(other.requests().len(), 0, "another host got a request: {}", redact(&said));
+    assert_eq!(h.to("DELETE", &format!("/act/tokens/grants/{GRANT_ID}")).len(), 1, "{}", redact(&said));
+    assert_eq!(code, 0, "{}", redact(&said));
+    let kept = std::fs::read(d.grant_file("agent")).ok();
+    assert!(kept.as_deref() == Some(newer.as_bytes()), "the newer record was removed or changed");
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_grant_command_refuses_a_stored_token_once_its_context_has_changed() {
+    let h = grant_host(900).await;
+    let d = Dir::new("grant-reader");
+    user_and_agent(&d, &h);
+    let prompt = Prompted::grant_rm(&d);
+    private(&d.config(), &format!("{}{}", entry("main", NEW), entry("agent", &h.url())));
+    private(&d.0.join("credentials.toml"), &credential("main", GIVEN));
+    let before = files(&d.0);
+    let (code, said) = prompt.confirm();
+    assert_eq!(code, 2, "{}", redact(&said));
+    assert!(said.contains("changed while this command started"), "{}", redact(&said));
+    assert_eq!(h.requests().len(), 0, "a request was sent");
+    assert_eq!(changed(&before, &files(&d.0)), Vec::<String>::new());
 }
 
 // ---- a grant refresh and a context change ---------------------------------------------------------
