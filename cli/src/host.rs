@@ -12,6 +12,7 @@
 
 use std::time::Duration;
 
+use crate::cmdargs::check_sent_url;
 use crate::discovery::{DiscoveryDoc, VerbKind};
 use crate::problem::{loggable_location, sent_location, Problem, SYNTHESIZED_DETAIL_LIMIT};
 use serde_json::{json, Value};
@@ -329,7 +330,7 @@ pub enum Invocation {
         /// A caller can pass it back as `if_match` (ADR-0108 D8).
         etag: Option<String>,
         /// The `Restact-Warning` members this client knows.
-        warnings: Vec<crate::warning::AccessorReadBoundary>,
+        warnings: Vec<crate::warning::Warning>,
         /// The response body exactly as received; `body` is `null` for a non-JSON, non-UTF-8 body.
         bytes: Vec<u8>,
         /// The response's `Content-Type` header, verbatim, when the host sent one.
@@ -756,6 +757,7 @@ impl HostClient {
     /// confirm a route, and a refused one would turn a probe into an authentication test).
     pub async fn route_probe(&self, route: &str) -> anyhow::Result<RouteProbe> {
         let url = self.verb_url(route, None)?;
+        check_sent_url(&url)?;
         let response =
             self.client.request(reqwest::Method::OPTIONS, &url).send().await.map_err(|err| self.classify(err))?;
         let allow = response
@@ -781,6 +783,7 @@ impl HostClient {
     /// happens to be valid JSON is still text).
     async fn verb_get_code(&self, route: &str, max_bytes: usize, ctx: &CallCtx<'_>) -> anyhow::Result<CodeReply> {
         let url = self.verb_url(route, Some("code"))?;
+        check_sent_url(&url)?;
         let mut request = self.client.get(&url);
         if let Some(token) = ctx.bearer {
             request = request.bearer_auth(token);
@@ -883,13 +886,14 @@ impl HostClient {
         if let Some(scope) = ctx.write_scope {
             request = request.header(WRITE_SCOPE_HEADER, scope);
         }
+        // Built first, so the URL checked is the one that is sent, query parameters included.
+        let built = request.build().map_err(|err| self.classify(err))?;
+        check_sent_url(built.url().as_str())?;
         if self.default_write_scope.is_some() {
-            let built = request.build().map_err(|err| self.classify(err))?;
             self.check_scope_class(built.method(), ctx)?;
-            request = reqwest::RequestBuilder::from_parts(self.client.clone(), built);
         }
 
-        let mut response = request.send().await.map_err(|err| self.classify(err))?;
+        let mut response = self.client.execute(built).await.map_err(|err| self.classify(err))?;
         let status = response.status();
         let sent_type = response.headers().get(reqwest::header::CONTENT_TYPE);
         let content_type = sent_type.and_then(|v| v.to_str().ok()).map(str::to_string);
@@ -959,13 +963,13 @@ impl HostClient {
     }
 }
 
-/// Per-request header options: `if_match` -> `If-Match`,
+/// Per-request header options: `if_match` -> `If-Match`, `if_none_match` -> `If-None-Match`,
 /// `idempotency_key` -> `Idempotency-Key`. Sent on every request a `HostCall` issues
 /// except discovery (a conditional or idempotent discovery GET means nothing).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct RequestOptions {
     pub if_match: Option<String>,
-    /// `If-None-Match: *` (create-only), only ever on `POST /act/modules` (ADR-0108 D10).
+    /// `If-None-Match: *` (create-only), on `POST /act/modules` (ADR-0108 D10) or an object `PUT`.
     pub if_none_match: Option<String>,
     pub idempotency_key: Option<String>,
 }
@@ -996,11 +1000,16 @@ impl RequestOptions {
     /// `Err(message)` naming the unadvertised feature when an option needs one the host's
     /// `features` lack; an option is never silently dropped. `if_match_tokens` are the tokens
     /// of which ANY one makes `If-Match` honoured on the route being written (the
-    /// data plane's and the verb plane's differ, ADR-0108 D12). `If-None-Match` exists only
-    /// on `POST /act/modules` and needs `verb-conditional-requests`. `Idempotency-Key` carries
-    /// no feature token: the host's discovery advertises none for it, and a host that ignores
-    /// the header simply does not dedupe.
-    pub fn check_advertised(&self, features: &[String], if_match_tokens: &[&str]) -> Result<(), String> {
+    /// data plane's and the verb plane's differ, ADR-0108 D12). `create_only_token` covers
+    /// `If-None-Match`: `conditional-requests` on an object `PUT`,
+    /// `verb-conditional-requests` on `POST /act/modules`. `Idempotency-Key` is not
+    /// gated: a host that ignores the header simply does not dedupe.
+    pub fn check_advertised(
+        &self,
+        features: &[String],
+        if_match_tokens: &[&str],
+        create_only_token: &str,
+    ) -> Result<(), String> {
         let has = |token: &str| features.iter().any(|f| f == token);
         if self.if_match.is_some() && !if_match_tokens.iter().any(|t| has(t)) {
             let needs = if_match_tokens.iter().map(|t| format!("`{t}`")).collect::<Vec<_>>().join(" or ");
@@ -1009,11 +1018,11 @@ impl RequestOptions {
                  advertise; the write was not sent"
             ));
         }
-        if self.if_none_match.is_some() && !has(VERB_CONDITIONAL_REQUESTS) {
+        if self.if_none_match.is_some() && !has(create_only_token) {
             return Err(format!(
-                "'if_none_match' needs the host's `{VERB_CONDITIONAL_REQUESTS}` feature, which \
+                "'if_none_match' needs the host's `{create_only_token}` feature, which \
                  this host does not advertise; the write was not sent (without it the host \
-                 ignores the header and would replace an existing verb)"
+                 ignores the header and would replace what is there)"
             ));
         }
         Ok(())
@@ -1228,9 +1237,7 @@ impl HostCall<'_> {
         let Ok(url) = self.host.module_url(params) else {
             return Ok(());
         };
-        let full = url.as_str();
-        let target = &full[url.origin().ascii_serialization().len().min(full.len())..];
-        crate::cmdargs::check_request_url(&full[..full.len() - target.len()], target)
+        check_sent_url(url.as_str())
     }
 
     pub async fn post_module_params(
@@ -1368,6 +1375,7 @@ impl HostCall<'_> {
     pub async fn get_blob_bounded(&self, path: &str, max_bytes: usize) -> anyhow::Result<BlobFetch> {
         crate::route::check_blob_path(path, crate::route::DEFAULT_FACET_HINT)?;
         let url = format!("{}/act/{path}", self.host.base_url);
+        check_sent_url(&url)?;
         let mut request = self.host.client.get(&url);
         if let Some(token) = self.bearer {
             request = request.bearer_auth(token);
@@ -1864,7 +1872,11 @@ mod tests {
             .unwrap();
         host.with_bearer(None)
             .with_options(RequestOptions { if_none_match: Some("*".into()), ..Default::default() })
-            .post_module_params(&[("verb".into(), "demo:x".into())], "text/javascript", "return 1;")
+            .post_module_params(
+                &[("verb".into(), "demo:x".into()), ("kind".into(), "action".into())],
+                "text/javascript",
+                "return 1;",
+            )
             .await
             .unwrap();
         host.with_bearer(None)
@@ -1904,7 +1916,14 @@ mod tests {
         call().delete_code("d:act").await.unwrap();
         call().verb_put("d:act", "policy", &v).await.unwrap();
         call().verb_post("d:act", "rollback", &v).await.unwrap();
-        call().post_module_params(&[("verb".into(), "d:x".into())], "text/javascript", "1").await.unwrap();
+        call()
+            .post_module_params(
+                &[("verb".into(), "d:x".into()), ("kind".into(), "action".into())],
+                "text/javascript",
+                "1",
+            )
+            .await
+            .unwrap();
         call().registry_request(reqwest::Method::POST, "/act/schedules", Some(&v)).await.unwrap();
         for r in mock.requests() {
             assert_eq!(r.header("restact-write-scope"), Some("\"a/b\""), "{} {}", r.method, r.path);
@@ -2039,21 +2058,30 @@ mod tests {
         let verb_plane = vec!["verb-conditional-requests".to_string()];
         let if_match = RequestOptions { if_match: Some("\"v1\"".into()), ..Default::default() };
 
-        let err = if_match.check_advertised(&[], &[CONDITIONAL_REQUESTS]).unwrap_err();
+        let err = if_match.check_advertised(&[], &[CONDITIONAL_REQUESTS], VERB_CONDITIONAL_REQUESTS).unwrap_err();
         assert!(err.contains("conditional-requests"), "{err}");
-        assert!(if_match.check_advertised(&data_plane, &[CONDITIONAL_REQUESTS]).is_ok());
+        assert!(if_match.check_advertised(&data_plane, &[CONDITIONAL_REQUESTS], VERB_CONDITIONAL_REQUESTS).is_ok());
 
-        let err = if_match.check_advertised(&data_plane, &[VERB_CONDITIONAL_REQUESTS]).unwrap_err();
+        let err = if_match
+            .check_advertised(&data_plane, &[VERB_CONDITIONAL_REQUESTS], VERB_CONDITIONAL_REQUESTS)
+            .unwrap_err();
         assert!(err.contains("verb-conditional-requests"), "{err}");
-        assert!(if_match.check_advertised(&verb_plane, &[VERB_CONDITIONAL_REQUESTS]).is_ok());
+        assert!(if_match
+            .check_advertised(&verb_plane, &[VERB_CONDITIONAL_REQUESTS], VERB_CONDITIONAL_REQUESTS)
+            .is_ok());
 
         let create_only = RequestOptions { if_none_match: Some("*".into()), ..Default::default() };
-        assert!(create_only.check_advertised(&data_plane, &[CONDITIONAL_REQUESTS]).is_err());
-        assert!(create_only.check_advertised(&verb_plane, &[CONDITIONAL_REQUESTS]).is_ok());
+        assert!(create_only.check_advertised(&data_plane, &[CONDITIONAL_REQUESTS], VERB_CONDITIONAL_REQUESTS).is_err());
+        assert!(create_only.check_advertised(&verb_plane, &[CONDITIONAL_REQUESTS], VERB_CONDITIONAL_REQUESTS).is_ok());
+        // An object write names the data plane's token, which the verb plane's does not stand for.
+        assert!(create_only.check_advertised(&data_plane, &[CONDITIONAL_REQUESTS], CONDITIONAL_REQUESTS).is_ok());
+        assert!(create_only.check_advertised(&verb_plane, &[CONDITIONAL_REQUESTS], CONDITIONAL_REQUESTS).is_err());
 
-        assert!(RequestOptions::default().check_advertised(&[], &[CONDITIONAL_REQUESTS]).is_ok());
+        assert!(RequestOptions::default()
+            .check_advertised(&[], &[CONDITIONAL_REQUESTS], VERB_CONDITIONAL_REQUESTS)
+            .is_ok());
         let idem = RequestOptions { idempotency_key: Some("k".into()), ..Default::default() };
-        assert!(idem.check_advertised(&[], &[CONDITIONAL_REQUESTS]).is_ok());
+        assert!(idem.check_advertised(&[], &[CONDITIONAL_REQUESTS], VERB_CONDITIONAL_REQUESTS).is_ok());
     }
 
     #[tokio::test]

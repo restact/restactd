@@ -116,7 +116,9 @@ unknown route, 429 metered-out, …) becomes an MCP **tool** error: `CallToolRes
 `isError: true` and the problem document carried verbatim as structured content. The bridge itself
 stays healthy — an agent's forged verb tripping a metering limit, or a caller lacking a capability,
 is exactly the kind of refusal the protocol is supposed to produce, and MCP already has a channel
-for "the tool failed" that doesn't tear down the session. A genuine transport failure (the host
+for "the tool failed" that doesn't tear down the session. A request whose URL is over 65,534 bytes (the
+server address counts) is never sent, and a tool answers it with the tool error `request too long`, since
+the caller can shorten it; a resource request keeps a protocol error with the same message. A genuine transport failure (the host
 unreachable, a malformed response) is different in kind — that becomes an MCP internal
 error, because it isn't the host telling the agent no, it's the bridge failing to ask.
 
@@ -1192,8 +1194,8 @@ unambiguously spec-first instruction recipe.
 |---|---|
 | `list_objects` (built-in tool) | `GET /act` (ACL-filtered listing; `prefix`/`pageSize`/`pageToken`) |
 | `get_object` (built-in tool) | `GET /act/<path>` |
-| `put_object` (built-in tool) | `PUT /act/<path>` (upsert-merge) |
-| `delete_object` (built-in tool) | `DELETE /act/<path>` |
+| `put_object` (built-in tool) | `PUT /act/<path>` (upsert-merge; optional `If-Match`, `If-None-Match: *`, `Idempotency-Key`) |
+| `delete_object` (built-in tool) | `DELETE /act/<path>` (optional `If-Match`, `Idempotency-Key`) |
 
 ### D13 — four tools, not one generic "data" tool
 
@@ -1507,15 +1509,19 @@ route, or an options redeploy) refuses `If-Match` (400 under the token, ignored 
 learns after its discovery fetch whether the route exists and refuses `if_match` on a create or an options
 redeploy; a conditional replacement is a source-only redeploy. `deploy_verb` also takes `if_none_match: "*"`
 (create-only, `verb-conditional-requests`): it always goes through `POST /act/modules`, even for a route
-discovery lists, so the host's 412 is the authority; combining it with `if_match` is refused. The schema
+discovery lists, so the host's 412 is the authority; combining it with `if_match` is refused. `put_object`
+takes `if_none_match: "*"` too, under `conditional-requests` (the token that covers create-only on the data
+plane), with the same refusal beside `if_match`; `delete_object` does not take it. The schema
 lists a parameter only when some host advertises its token, and the call is checked against the chosen host.
 The value to send is `get_verb`'s `etags.code`/`etags.policy`/`etags.props` (only returned when the token is advertised; a facet whose read carried no ETag is absent). The option is never accepted and then sent unenforced (`SPEC-GAPS.md` (k), shipped). `idempotency_key`
-(sent as `Idempotency-Key`) on `call_action` only; `filter`/`read_mask` on
+(sent as `Idempotency-Key`) is on `call_action`, `put_object` and `delete_object`; the host honours it for an
+object write only when an accessor action (`:update` for a `PUT`, `:delete` for a `DELETE`) serves it and the
+caller is authenticated, and ignores it on a plain write. The verb management tools do not take it. `filter`/`read_mask` are on
 `list_objects`. Each is checked against a FRESH discovery fetch, made only when the option is given:
 `filter`/`read_mask` need `object-query`. An option whose
 feature the host does not advertise is a **tool error naming the feature and the request is not
 sent** — a conditional write that silently became unconditional would be worse than no option.
-`Idempotency-Key` has no discovery token in the host, so it is never refused. Options ride every
+The argument is not gated on a feature token: a host that ignores the key simply does not deduplicate. Options ride every
 request a call issues except discovery, so a task that makes several requests per call (D23's
 redeploy) applies them to each. A discovered verb's own tool takes no `idempotency_key`: its
 arguments ARE the verb's input body, and a reserved key would collide with a verb's field; use
@@ -1560,7 +1566,10 @@ both. The bridge maps `object_data` to the host's `object`.
 **Two paths, told apart by discovery.**
 1. New route: `POST /act/modules` with exactly the given parameters; `created: true`. Nothing is
    read first.
-2. Existing route, no declaration named: a bare `PUT :code`; `created: false`; policy and
+2. Existing route, no declaration named: a bare `PUT :code`; `created: false`, or `true` when the host answers
+   `201` (the route was only inherited, so the call defined the caller's own verb over it). The call advice then
+   follows the `kind` in the host's answer, and no `llm` warning applies: such a definition runs as its caller
+   and holds no `llm`. A `204` leaves policy and
    declarations untouched. `language` defaults to the verb's own `sourceMediaType` from discovery
    (`text/javascript` only when none is recorded); a create defaults to `text/javascript`. The
    schema carries no `language` default, so an explicit choice is detectable.
@@ -1605,9 +1614,9 @@ POST are atomic (a verb another caller made in between is a 412, not a replaceme
 answered 404/405/501 is reported as a refusal that says the host does not offer the reference deployment
 profile (`verb-reference-deployment`, ADR-0108 D13) and not to retry.
 
-**Accessor read-boundary warning.** `deploy_verb` and `set_verb_policy` pass on a `Restact-Warning`
-header from the host. Each known `accessor-read-boundary` member becomes a model-visible text block
-beginning `Warning:`, and its code is appended to the structured `warnings` array beside any D12 text. The
+**Host warnings.** `deploy_verb`, `set_verb_policy` and `set_verb_props` pass on a `Restact-Warning`
+header from the host. Each known member (`accessor-read-boundary`, `property-overlap`) becomes a model-visible
+text block beginning `Warning:`, and its code is appended to the structured `warnings` array beside any D12 text. The
 header is advisory and never changes the result's success. The parser keeps only members it knows, from
 fixed vocabularies, and rebuilds the text itself, so nothing the host wrote reaches the model.
 
@@ -1930,7 +1939,7 @@ A successful verb or object body is returned byte-exact by its Content-Type, the
 tool, `call_function`, `call_action`, `get_object` (`_meta.etag` kept) and `resources/read` (`tools::body_result`,
 `resources::body_to_read_result`). Let the essence be the media type before `;`, lowercased.
 
-- JSON (`application/json`, `*+json`) that parses with no repeated member name at any depth (ADR-0153 D1):
+- JSON (`application/json`, `text/json`, `*+json`) that parses with no repeated member name at any depth (ADR-0153 D1):
   one text block holding the body exactly as received plus `structuredContent` (the parsed value) for an
   object. A repeated name, or unparseable UTF-8, falls to text, so the text and `structuredContent` never
   disagree.
@@ -1938,10 +1947,10 @@ tool, `call_function`, `call_action`, `get_object` (`_meta.etag` kept) and `reso
   `structuredContent`.
 - Everything else, and non-UTF-8 text: base64 of the exact bytes as an `image` block (`image/*`), an `audio`
   block (`audio/*`), or an embedded `resource` blob carrying the Content-Type verbatim and the request's URL.
-- An absent or `application/octet-stream` type is classified by content (JSON, then UTF-8 text, then a blob
-  typed `application/octet-stream`); see SPEC-GAPS (l).
-- `resources/read` returns JSON and text as text contents carrying the declared Content-Type verbatim
-  (`application/json` for JSON whose type was absent or octet-stream), and anything else as blob contents.
+- An absent or `application/octet-stream` type is never JSON, even when the body parses: UTF-8 is text, and anything
+  else a blob typed `application/octet-stream`; see SPEC-GAPS (l).
+- `resources/read` returns JSON and text as text contents carrying the declared Content-Type verbatim (none for an
+  absent or octet-stream type), and anything else as blob contents.
 
 No `{"$raw":...}` wrapper appears in a success result. Problem bodies, and the admin, registration and forge
 tools that read the host's own JSON endpoints, keep their shapes. A `2xx` from one of those endpoints

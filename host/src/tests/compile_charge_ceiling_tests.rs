@@ -172,7 +172,7 @@ pub(crate) struct Reply {
 pub(crate) async fn deploy(st: &Arc<AppState>, verb: &str, bytes: &[u8]) -> Reply {
     let mut req = Request::builder()
         .method("POST")
-        .uri(format!("/act/modules?verb={verb}&wall_ms=30000"))
+        .uri(format!("/act/modules?verb={verb}&kind=action&wall_ms=30000"))
         .header(header::CONTENT_TYPE, "application/wasm")
         .header(header::AUTHORIZATION, format!("Bearer {}", token("alice")))
         .body(Body::from(bytes.to_vec()))

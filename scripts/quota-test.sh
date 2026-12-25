@@ -58,7 +58,7 @@ case "$body4" in *'"restact_code":"quota"'*) ok "over-quota body carries restact
 code "data-plane PUT over quota -> 429" 429 -X PUT -H 'content-type: application/json' -d '{"a":"b"}' "$B/act/qobj/1"
 # MOD-D1: a wasm DEPLOY is metered too — an over-quota tenant can't keep deploying
 # verbs (denial-of-wallet / disk exhaustion), just like data-plane writes.
-code "wasm deploy over quota -> 429" 429 -X POST --data-binary @"$DEMO" "$B/act/modules?verb=qd:op&$WALL"
+code "wasm deploy over quota -> 429" 429 -X POST --data-binary @"$DEMO" "$B/act/modules?verb=qd:op&kind=action&$WALL"
 
 # Route and method are judged before the quota on both backends: an over-quota caller still gets the 404 or
 # 405, and the 429 only for a call that would have run.
@@ -295,9 +295,11 @@ OBJ_DATA=
 obj_start() { # obj_start <label> <cap-or-empty> [KEY=VAL env...]: boots over $OBJ_DATA
   local p="$1" cap="$2"; shift 2
   kill "$HOST" 2>/dev/null; wait "$HOST" 2>/dev/null
-  local envs=(RESTACT_DATA_DIR="$OBJ_DATA" RESTACT_JS_RUNNER_WASM="$JS_RUNNER" RESTACT_JWT_SECRET="$SECRET" RESTACT_OBJECT_BINDING=implicit)
+  local envs=(RESTACT_DATA_DIR="$OBJ_DATA" RESTACT_JS_RUNNER_WASM="$JS_RUNNER" RESTACT_OBJECT_BINDING=implicit)
+  # OBJ_OPEN: no authentication, and no seeded object to take a slot of the anonymous count
+  if [ -n "${OBJ_OPEN:-}" ]; then envs+=(RESTACT_SEED_DIRS=); else envs+=(RESTACT_JWT_SECRET="$SECRET"); fi
   [ -n "$cap" ] && envs+=(RESTACT_QUOTA_OBJECTS="$cap")
-  env "${envs[@]}" "$@" ./target/debug/restactd >"$LOG" 2>&1 &
+  env -u RESTACT_JWT_SECRET "${envs[@]}" "$@" ./target/debug/restactd >"$LOG" 2>&1 &
   HOST=$!
   for _ in $(seq 1 3000); do curl -sf "$B/healthz" >/dev/null 2>&1 && break; sleep 0.1; done
   curl -sf "$B/healthz" >/dev/null 2>&1 || { bad "[$p] host failed to start (see $LOG)"; return 1; }
@@ -311,9 +313,31 @@ refused() { # refused <desc> <curl-args...>: 429, code quota, objects in the det
   printf '%s' "$r" | grep -qi '^retry-after:' && bad "$d: must carry no Retry-After" || ok "$d: no Retry-After"
 }
 
+# An anonymous caller's verb on an open host, where one anonymous count covers the verb's creations and
+# its hook's: ohk/{id}:run creates its own object with set() and ohk/h/one with setAt(), whose onCreate
+# hook creates ohk-x/one.
+objects_hook_cells() { # objects_hook_cells <label> <cap> <want-status-of-the-hook's-object> [KEY=VAL env...]
+  local p="$1 hook cap=$2" cap="$2" want="$3" J='Content-Type: application/json'; shift 3
+  local RUN='function invoke(i){ obj.set("k","v"); obj.setAt("ohk/h/one","k","v"); return "ran"; }'
+  local HOOK='function invoke(i){ try { obj.setAt("ohk-x/one","k","v"); } catch(e){} return "ok"; }'
+  OBJ_DATA="$(mktemp -d "${TMPDIR:-/tmp}/restact-quota-objects-open.XXXXXX")"
+  OBJ_OPEN=1 obj_start "$p" "$cap" "$@" || { rm -rf "$OBJ_DATA"; return 1; }
+  code "[$p] deploy ohk/{id}:run" 201 -X POST -H "$JSH" --data-binary "$RUN" "$B/act/modules?verb=ohk/%7Bid%7D:run&kind=action&exec=public&object=allow&lang=text/javascript&$WALL"
+  code "[$p] deploy ohk/h/{id}:onCreate" 201 -X POST -H "$JSH" --data-binary "$HOOK" "$B/act/modules?verb=ohk/h/%7Bid%7D:onCreate&kind=action&object=allow&lang=text/javascript&$WALL"
+  body "[$p] the anonymous call is admitted" 'ran' -X POST "$B/act/ohk/one:run"
+  code "[$p] the caller's object is stored" 200 "$B/act/ohk/one"
+  code "[$p] the object that fired the hook is stored" 200 "$B/act/ohk/h/one"
+  code "[$p] the hook's object" "$want" "$B/act/ohk-x/one"
+  refused "[$p] the anonymous count is at its cap" -X PUT -H "$J" -d '{"k":"v"}' "$B/act/ohk/two"
+  kill "$HOST" 2>/dev/null; wait "$HOST" 2>/dev/null; HOST=
+  rm -rf "$OBJ_DATA"
+}
+
 objects_matrix() { # objects_matrix <label> [KEY=VAL env...]
   local p="$1" iso=0; shift
   [ "${1:-}" = "RESTACT_ISOLATION=process" ] && iso=1
+  objects_hook_cells "$p" 2 404 "$@"
+  objects_hook_cells "$p" 3 200 "$@"
   local A="Authorization: Bearer $(mint alice)" Bo="Authorization: Bearer $(mint bob)" J='Content-Type: application/json'
   OBJ_DATA="$(mktemp -d "${TMPDIR:-/tmp}/restact-quota-objects.XXXXXX")"
   obj_start "$p" 3 "$@" || { rm -rf "$OBJ_DATA"; return 1; }
@@ -841,7 +865,7 @@ verbs_matrix() { # verbs_matrix <label> [KEY=VAL env...]
   local p="$1"; shift
   local A="Authorization: Bearer $(mint alice)" Bo="Authorization: Bearer $(mint bob)" JSJ='Content-Type: text/javascript'
   local SRC1='function invoke(i){ return "one"; }' SRC2='function invoke(i){ return "two"; }'
-  local M='kind=action&exec=public&lang=text/javascript'
+  local M='exec=public&lang=text/javascript'
   VQ_DATA="$(mktemp -d "${TMPDIR:-/tmp}/restact-quota-verbs.XXXXXX")"
   kill "$HOST" 2>/dev/null; wait "$HOST" 2>/dev/null
   env RESTACT_DATA_DIR="$VQ_DATA" RESTACT_JS_RUNNER_WASM="$JS_RUNNER" RESTACT_JWT_SECRET="$SECRET" RESTACT_OBJECT_BINDING=implicit RESTACT_QUOTA_VERBS=2 "$@" ./target/debug/restactd >"$LOG" 2>&1 &
@@ -850,34 +874,34 @@ verbs_matrix() { # verbs_matrix <label> [KEY=VAL env...]
   curl -sf "$B/healthz" >/dev/null 2>&1 || { bad "[$p] host failed to start (see $LOG)"; rm -rf "$VQ_DATA"; return 1; }
   grep -q 'per-request worker process' "$LOG" && [ "${1:-}" = "RESTACT_ISOLATION=process" ] && ok "[$p] worker isolation enabled"
 
-  code "[$p] alice deploys vq:a1 (script)" 201 -X POST -H "$A" -H "$JSJ" --data-binary "$SRC1" "$B/act/modules?verb=vq:a1&$M&$WALL"
+  code "[$p] alice deploys vq:a1 (script)" 201 -X POST -H "$A" -H "$JSJ" --data-binary "$SRC1" "$B/act/modules?verb=vq:a1&kind=action&$M&$WALL"
   code "[$p] alice deploys vq:a2 (wasm)" 201 -X POST -H "$A" -H 'Content-Type: application/wasm' --data-binary "@$DEMO" "$B/act/modules?verb=vq:a2&kind=action&exec=public"
-  vq_refused "[$p] alice's third create (script)" -X POST -H "$A" -H "$JSJ" --data-binary "$SRC1" "$B/act/modules?verb=vq:a3&$M&$WALL"
+  vq_refused "[$p] alice's third create (script)" -X POST -H "$A" -H "$JSJ" --data-binary "$SRC1" "$B/act/modules?verb=vq:a3&kind=action&$M&$WALL"
   code "[$p] the refused create stored nothing" 404 -H "$A" "$B/act/vq:a3/code"
   vq_refused "[$p] alice's third create (wasm)" -X POST -H "$A" -H 'Content-Type: application/wasm' --data-binary "@$DEMO" "$B/act/modules?verb=vq:a4&kind=action&exec=public"
   code "[$p] ... nor the wasm one" 404 -H "$A" "$B/act/vq:a4/code"
-  vq_refused "[$p] a create-only deploy at the cap" -X POST -H "$A" -H "$JSJ" -H 'If-None-Match: *' --data-binary "$SRC1" "$B/act/modules?verb=vq:a5&$M&$WALL"
+  vq_refused "[$p] a create-only deploy at the cap" -X POST -H "$A" -H "$JSJ" -H 'If-None-Match: *' --data-binary "$SRC1" "$B/act/modules?verb=vq:a5&kind=action&$M&$WALL"
 
-  code "[$p] a redeploy of an existing route at the cap -> 201" 201 -X POST -H "$A" -H "$JSJ" --data-binary "$SRC2" "$B/act/modules?verb=vq:a1&$M&$WALL"
+  code "[$p] a redeploy of an existing route at the cap -> 201" 201 -X POST -H "$A" -H "$JSJ" --data-binary "$SRC2" "$B/act/modules?verb=vq:a1&kind=action&$M&$WALL"
   code "[$p] PUT :verb/code replace at the cap -> 204" 204 -X PUT -H "$A" -H "$JSJ" --data-binary "$SRC1" "$B/act/vq:a1/code"
   local pol; pol="$(curl -gs -H "$A" "$B/act/vq:a1/policy")"
   code "[$p] a policy write at the cap -> 204" 204 -X PUT -H "$A" -H 'Content-Type: application/json' -d "$pol" "$B/act/vq:a1/policy"
   code "[$p] control: the replaced verb answers" 200 -X POST -H "$A" --data-binary x "$B/act/vq:a1"
 
-  code "[$p] bob has his own count: first create -> 201" 201 -X POST -H "$Bo" -H "$JSJ" --data-binary "$SRC1" "$B/act/modules?verb=vq:b1&$M&$WALL"
-  code "[$p] bob's second create -> 201" 201 -X POST -H "$Bo" -H "$JSJ" --data-binary "$SRC1" "$B/act/modules?verb=vq:b2&$M&$WALL"
-  vq_refused "[$p] bob's third create" -X POST -H "$Bo" -H "$JSJ" --data-binary "$SRC1" "$B/act/modules?verb=vq:b3&$M&$WALL"
+  code "[$p] bob has his own count: first create -> 201" 201 -X POST -H "$Bo" -H "$JSJ" --data-binary "$SRC1" "$B/act/modules?verb=vq:b1&kind=action&$M&$WALL"
+  code "[$p] bob's second create -> 201" 201 -X POST -H "$Bo" -H "$JSJ" --data-binary "$SRC1" "$B/act/modules?verb=vq:b2&kind=action&$M&$WALL"
+  vq_refused "[$p] bob's third create" -X POST -H "$Bo" -H "$JSJ" --data-binary "$SRC1" "$B/act/modules?verb=vq:b3&kind=action&$M&$WALL"
 
   code "[$p] alice deletes vq:a1" 204 -X DELETE -H "$A" "$B/act/vq:a1/code"
-  code "[$p] a create after the delete -> 201" 201 -X POST -H "$A" -H "$JSJ" --data-binary "$SRC1" "$B/act/modules?verb=vq:a3&$M&$WALL"
-  vq_refused "[$p] and back at the cap" -X POST -H "$A" -H "$JSJ" --data-binary "$SRC1" "$B/act/modules?verb=vq:a6&$M&$WALL"
+  code "[$p] a create after the delete -> 201" 201 -X POST -H "$A" -H "$JSJ" --data-binary "$SRC1" "$B/act/modules?verb=vq:a3&kind=action&$M&$WALL"
+  vq_refused "[$p] and back at the cap" -X POST -H "$A" -H "$JSJ" --data-binary "$SRC1" "$B/act/modules?verb=vq:a6&kind=action&$M&$WALL"
 
   # The count is rebuilt from the stored records: still at the cap after a restart.
   kill "$HOST" 2>/dev/null; wait "$HOST" 2>/dev/null
   env RESTACT_DATA_DIR="$VQ_DATA" RESTACT_JS_RUNNER_WASM="$JS_RUNNER" RESTACT_JWT_SECRET="$SECRET" RESTACT_OBJECT_BINDING=implicit RESTACT_QUOTA_VERBS=2 "$@" ./target/debug/restactd >"$LOG" 2>&1 &
   HOST=$!
   for _ in $(seq 1 3000); do curl -sf "$B/healthz" >/dev/null 2>&1 && break; sleep 0.1; done
-  vq_refused "[$p] after a restart alice is still at the cap" -X POST -H "$A" -H "$JSJ" --data-binary "$SRC1" "$B/act/modules?verb=vq:a7&$M&$WALL"
+  vq_refused "[$p] after a restart alice is still at the cap" -X POST -H "$A" -H "$JSJ" --data-binary "$SRC1" "$B/act/modules?verb=vq:a7&kind=action&$M&$WALL"
   kill "$HOST" 2>/dev/null; wait "$HOST" 2>/dev/null
   HOST=
   rm -rf "$VQ_DATA"

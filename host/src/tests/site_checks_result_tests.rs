@@ -598,14 +598,6 @@ async fn a_hook_that_fails_answers_500_with_fixed_text() {
     }
 }
 
-/// Returns after the deadline it was given, and never waits longer than 20 s.
-fn outwait(deadline: Instant) {
-    let cap = Instant::now() + Duration::from_secs(20);
-    while Instant::now() <= deadline && Instant::now() < cap {
-        std::thread::sleep(Duration::from_millis(5));
-    }
-}
-
 /// A check that, while `late` is set, answers `verdict` after its deadline.
 fn lagging(log: &Log, late: Arc<AtomicBool>, verdict: Result<bool, &'static str>) -> Hook {
     let log = log.clone();

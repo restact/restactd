@@ -80,6 +80,15 @@ impl NativeCtx {
         &mut self.inner.failed_children
     }
 
+    pub(super) fn property_refusal(&self) -> Option<&super::PropertyRefusal> {
+        self.inner.property_refusal.as_ref()
+    }
+
+    /// The HTTP request's context, on the root frame only.
+    pub(super) fn request(&self) -> Option<&crate::request::RequestContext> {
+        self.inner.request.as_deref()
+    }
+
     pub(super) fn keyless_fault(&self) -> bool {
         self.keyless_fault.load(std::sync::atomic::Ordering::Acquire)
     }
@@ -164,14 +173,16 @@ impl NativeCtx {
     }
     /// [`Self::get_at`] with the stored JSON type.
     pub fn get_value_at(&mut self, path: &str, name: &str) -> Result<Option<serde_json::Value>, InvocationError> {
-        self.inner.get_at_value(path.to_string(), name.to_string()).map_err(crate::wasm_exec::invoke_error_to_ie)
+        self.inner
+            .get_at_value(super::strip_leading_slash(path.to_string()), name.to_string())
+            .map_err(crate::wasm_exec::invoke_error_to_ie)
     }
     /// [`Self::set_at`] of any JSON value but `null`; the number rule applies (`invalid-input`).
     pub fn set_value_at(&mut self, path: &str, name: &str, value: &serde_json::Value) -> Result<(), InvocationError> {
         self.effects_open()?;
         let v =
             crate::canonical_json::normalize_value(value.clone()).map_err(|e| ie("invalid-input", e.to_string()))?;
-        self.probed(|s| s.set_at_value(path.to_string(), name.to_string(), v, false))
+        self.probed(|s| s.set_at_value(super::strip_leading_slash(path.to_string()), name.to_string(), v, false))
     }
 
     /// Remove a property of the bound object `this` (`object.remove`).
@@ -296,7 +307,7 @@ impl NativeCtx {
         self.effects_open()?;
         self.inner.subject_consent()?;
         let (v, check_only) = self.inner.subject_write();
-        self.probed(|s| s.set_at_value(path.to_string(), name.to_string(), v, check_only))
+        self.probed(|s| s.set_at_value(super::strip_leading_slash(path.to_string()), name.to_string(), v, check_only))
     }
 
     // ---- the real identity (ADR-0173 D9) -----------------------------------------
@@ -387,7 +398,7 @@ impl NativeCtx {
             .ctx
             .query_objects(
                 crate::page_token::TokenPlane::Query,
-                prefix,
+                super::without_leading_slash(prefix),
                 order_by,
                 descending,
                 predicate,
@@ -610,8 +621,9 @@ impl WasmtimeExecutor {
         self.ctx.registry.insert_native(object_path, verb, dv, deny_shadow);
     }
 
-    /// Registers the server-provided `seal` at the mount `pattern` and returns the stored definitions it shadows.
-    pub(crate) fn pin_secret_seal(&self, pattern: &str) -> Vec<crate::registry::Shadowed> {
+    /// Registers the server-provided `seal` at the mount `pattern`, reserving the name, and returns the routes of the
+    /// stored definitions that stop being served.
+    pub(crate) fn pin_secret_seal(&self, pattern: &str) -> Vec<String> {
         // Nobody passes this policy: every list is empty and no credential can name the owner. The verb is
         // answered at the HTTP edge, so whatever reaches it through the engine is refused (ADR-0087).
         let policy = crate::policy::Policy {
@@ -645,7 +657,7 @@ impl WasmtimeExecutor {
 
     /// [`pin_secret_seal`](Self::pin_secret_seal) on the configured mount, if any: the one registration the server
     /// and an isolation worker share.
-    pub(crate) fn pin_configured_secret_seal(&self) -> Vec<crate::registry::Shadowed> {
+    pub(crate) fn pin_configured_secret_seal(&self) -> Vec<String> {
         self.ctx.secrets_mount_pattern().map_or_else(Vec::new, |p| self.pin_secret_seal(p))
     }
 }
@@ -702,9 +714,9 @@ fn page_token_ie(e: crate::PageTokenError) -> InvocationError {
     match e {
         crate::PageTokenError::Refused | crate::PageTokenError::PrefixRefused(_) => ie("invalid-input", e.to_string()),
         // Native queries carry no deadline, so this is unreachable; treated as unavailable.
-        crate::PageTokenError::StoreUnavailable | crate::PageTokenError::DeadlinePassed => {
-            ie("unavailable", e.to_string())
-        }
+        crate::PageTokenError::StoreUnavailable
+        | crate::PageTokenError::DeadlinePassed
+        | crate::PageTokenError::Unready(_) => ie("unavailable", e.to_string()),
         crate::PageTokenError::ScanBound => ie("unsupported-feature", e.to_string()),
         crate::PageTokenError::SealFailed => ie("internal", e.to_string()),
     }

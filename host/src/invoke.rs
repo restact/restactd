@@ -13,7 +13,9 @@ use axum::http::HeaderName;
 use crate::claim_limiter::Admission;
 use crate::delegation::Delegation;
 use crate::failure::Failure;
-use crate::http_util::{claim_unavailable_problem, failed_verb_problem, request_in_flight_problem};
+use crate::http_util::{
+    claim_unavailable_problem, failed_verb_problem, request_in_flight_problem, restact_status_for, ItemId,
+};
 use crate::http_verb::webhook::account::CostAccount;
 use crate::management::{may_replace_code, may_replace_code_in};
 use crate::query_params::ParsedQuery;
@@ -675,13 +677,7 @@ fn replay_response(state: &Arc<AppState>, route: &str, stored: Vec<u8>, http: bo
     // ADR-0187: the record names the scope the original ran under; the replay answers with it, whatever scope (or none)
     // the replaying request carried, and a record that cannot be read is never served as though it were unscoped.
     let Some((scope, inner)) = unwrap_scoped(&stored) else {
-        tracing::error!(route, "a stored idempotent result does not parse; refusing to replay it");
-        return problem(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "internal",
-            "the stored result for this Idempotency-Key is unreadable".to_string(),
-            route,
-        );
+        return unreadable_replay(route);
     };
     let mut resp = replay_unwrapped(state, route, inner.to_vec(), http);
     resp.extensions_mut().insert(crate::write_scope::ReplayedScope(scope));
@@ -691,6 +687,12 @@ fn replay_response(state: &Arc<AppState>, route: &str, stored: Vec<u8>, http: bo
 fn replay_unwrapped(state: &Arc<AppState>, route: &str, stored: Vec<u8>, http: bool) -> Response {
     if stored == [ENVELOPE_UNKNOWN] {
         return unknown_outcome_problem(route);
+    }
+    if let Some(record) = stored.strip_prefix(&[ENVELOPE_REFUSAL]) {
+        return match decode_refusal_replay(record) {
+            Some((code, detail)) => problem(restact_status_for(code), code, detail.to_string(), route),
+            None => unreadable_replay(route),
+        };
     }
     if let Some((location, body)) = decode_async_replay(&stored) {
         let mut resp = Response::new(Body::from(body));
@@ -708,15 +710,17 @@ fn replay_unwrapped(state: &Arc<AppState>, route: &str, stored: Vec<u8>, http: b
     } else {
         decode_replay(stored).map(|(ct, bytes)| produced_response_with_read_set(state, bytes, ct, None))
     };
-    replayed.unwrap_or_else(|| {
-        tracing::error!(route, "a stored idempotent result does not parse; refusing to replay it");
-        problem(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "internal",
-            "the stored result for this Idempotency-Key is unreadable".to_string(),
-            route,
-        )
-    })
+    replayed.unwrap_or_else(|| unreadable_replay(route))
+}
+
+fn unreadable_replay(route: &str) -> Response {
+    tracing::error!(route, "a stored idempotent result does not parse; refusing to replay it");
+    problem(
+        StatusCode::INTERNAL_SERVER_ERROR,
+        "internal",
+        "the stored result for this Idempotency-Key is unreadable".to_string(),
+        route,
+    )
 }
 
 /// The first byte of a stored HTTP-verb envelope (version 2); a v1 envelope opens with the high byte of a
@@ -727,9 +731,45 @@ const ENVELOPE_V2: u8 = 2;
 const ENVELOPE_UNKNOWN: u8 = 3;
 /// A stored record whose original ran under a write scope (ADR-0187): this byte, the scope's text as a 4-byte
 /// big-endian length and the bytes, then the record as it would have been stored unscoped. No other format opens with it
-/// (a sync record opens with 0, HTTP v2 with 2, the unknown marker 3, an async start 0xff), and a record stored before
+/// (a sync record opens with 0, HTTP v2 with 2, the unknown marker 3, a stored refusal 5, an async start 0xff), and a record stored before
 /// the feature opens with one of those, so it reads as unscoped.
 const ENVELOPE_SCOPED: u8 = 4;
+/// A stored refusal of a declared property (ADR-0020): this byte, then the code and the detail, each length-prefixed.
+/// The verb never runs again under the key.
+const ENVELOPE_REFUSAL: u8 = 5;
+
+/// The codes a stored refusal may hold. No status is stored: the code names it, so a worker cannot (ADR-0147).
+const REFUSAL_CODES: [&str; 2] = ["forbidden", "property-final"];
+
+/// `None` for an error that is no property refusal, in process or as a worker reported it.
+fn encode_refusal_replay(e: &InvokeError) -> Option<Vec<u8>> {
+    let (code, detail) = match e {
+        InvokeError::Forbidden(m) => ("forbidden", m.as_str()),
+        InvokeError::PropertyFinal(m) => ("property-final", m.as_str()),
+        InvokeError::Remote { code, detail, .. } => (code.as_str(), detail.as_str()),
+        _ => return None,
+    };
+    if !REFUSAL_CODES.contains(&code) {
+        return None;
+    }
+    let mut out = vec![ENVELOPE_REFUSAL];
+    put_len_prefixed(&mut out, code.as_bytes());
+    put_len_prefixed(&mut out, detail.as_bytes());
+    Some(out)
+}
+
+/// The code and detail of a refusal record less its first byte; `None` for one cut short or holding anything else.
+fn decode_refusal_replay(mut rest: &[u8]) -> Option<(&str, &str)> {
+    fn field<'a>(b: &mut &'a [u8]) -> Option<&'a str> {
+        let n = u32::from_be_bytes(b.get(..4)?.try_into().ok()?) as usize;
+        let end = 4usize.checked_add(n)?;
+        let text = std::str::from_utf8(b.get(4..end)?).ok()?;
+        *b = b.get(end..)?;
+        Some(text)
+    }
+    let (code, detail) = (field(&mut rest)?, field(&mut rest)?);
+    (rest.is_empty() && REFUSAL_CODES.contains(&code)).then_some((code, detail))
+}
 
 /// `inner`, wrapped with the scope the original ran under; unchanged when it ran unscoped.
 fn wrap_scoped(scope: Option<&crate::write_scope::WriteScope>, inner: Vec<u8>) -> Vec<u8> {
@@ -752,8 +792,8 @@ fn unwrap_scoped(stored: &[u8]) -> Option<(Option<HeaderValue>, &[u8])> {
     Some((Some(scope.echo), &rest[4 + n..]))
 }
 
-/// Invoke an action, honoring an Idempotency-Key (F-3): a repeated key replays
-/// the original successful result instead of re-executing the side effect.
+/// Invoke an action, honoring an Idempotency-Key (F-3): a repeated key replays the original success, or its
+/// declared property's refusal, instead of re-executing the side effect.
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn invoke_action(
     state: &Arc<AppState>,
@@ -821,7 +861,12 @@ pub(crate) async fn invoke_action(
                 })
             })
         });
-        // A failed run records no result, so the key is released and a retry can run.
+        // A failed run records no result, so the key is released and a retry can run. A declared property's refusal
+        // is stored (ADR-0020): a write to another object may have committed before it, so a second run could repeat it.
+        let refusal = match &res {
+            Err(e) if reqctx2.property_refused() => encode_refusal_replay(e),
+            _ => None,
+        };
         match &res {
             Ok(bytes) => {
                 claim.state.shared.idem_commit(
@@ -838,7 +883,13 @@ pub(crate) async fn invoke_action(
                 claim.state.shared.idem_commit(&claim.ck, wrap_scoped(stored_scope.as_deref(), vec![ENVELOPE_UNKNOWN]));
                 claim.disarm();
             }
-            Err(_) => claim.release_inline(),
+            Err(_) => match refusal {
+                Some(stored) => {
+                    claim.state.shared.idem_commit(&claim.ck, wrap_scoped(stored_scope.as_deref(), stored));
+                    claim.disarm();
+                }
+                None => claim.release_inline(),
+            },
         }
         (res, slot)
     })
@@ -1963,17 +2014,13 @@ async fn operation_response(
 /// Poll an asynchronous operation (AIP-151). Owner-scoped: a caller that is not
 /// the operation's owner is told it does not exist (404), so the sequential `op-N`
 /// id is not a handle onto another tenant's work.
-pub(crate) async fn get_operation(state: State<Arc<AppState>>, headers: HeaderMap, id: Path<String>) -> Response {
+pub(crate) async fn get_operation(state: State<Arc<AppState>>, headers: HeaderMap, id: ItemId) -> Response {
     use tracing::Instrument as _;
     let auth_span = crate::telemetry::facade::auth_span();
     get_operation_inner(state, headers, id).instrument(auth_span).await
 }
 
-async fn get_operation_inner(
-    State(state): State<Arc<AppState>>,
-    headers: HeaderMap,
-    Path(id): Path<String>,
-) -> Response {
+async fn get_operation_inner(State(state): State<Arc<AppState>>, headers: HeaderMap, ItemId(id): ItemId) -> Response {
     let (principal, deleg) = match authenticate_request(&state, &headers).await {
         Ok(p) => p,
         Err(resp) => return resp,
@@ -2006,7 +2053,7 @@ pub(crate) async fn read_operation(
 
 /// Request cancellation of an asynchronous operation (best-effort). Owner-scoped,
 /// like `get_operation`: only the operation's owner may cancel it.
-pub(crate) async fn cancel_operation(state: State<Arc<AppState>>, headers: HeaderMap, id: Path<String>) -> Response {
+pub(crate) async fn cancel_operation(state: State<Arc<AppState>>, headers: HeaderMap, id: ItemId) -> Response {
     use tracing::Instrument as _;
     let auth_span = crate::telemetry::facade::auth_span();
     cancel_operation_inner(state, headers, id).instrument(auth_span).await
@@ -2015,7 +2062,7 @@ pub(crate) async fn cancel_operation(state: State<Arc<AppState>>, headers: Heade
 async fn cancel_operation_inner(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
-    Path(id): Path<String>,
+    ItemId(id): ItemId,
 ) -> Response {
     let (principal, deleg) = match authenticate_request(&state, &headers).await {
         Ok(p) => p,
@@ -2106,7 +2153,7 @@ fn decode_replay(stored: Vec<u8>) -> Option<(Option<String>, Vec<u8>)> {
 }
 
 /// Response marker: no media type was declared, so `application/octet-stream` is the host's fallback and
-/// not the verb's word. The `/mcp` facet classifies such a body by content.
+/// not the verb's word. The `/mcp` facet never reads such a body as JSON.
 #[derive(Clone, Copy)]
 pub(crate) struct UndeclaredMediaType;
 
@@ -2461,7 +2508,43 @@ mod tests {
             ("http", encode_http_replay(&out, Some("text/plain"))),
             ("async", encode_async_replay("/operations/op-1", b"{\"done\":false}")),
             ("unknown", vec![ENVELOPE_UNKNOWN]),
+            ("refusal", encode_refusal_replay(&InvokeError::PropertyFinal("p".into())).expect("a refusal is stored")),
         ]
+    }
+
+    fn remote(status: u16, code: &str) -> InvokeError {
+        InvokeError::Remote { status, code: code.into(), detail: "d".into(), over_limit: false }
+    }
+
+    // A worker's status number is not trusted: the code names the status (ADR-0147).
+    #[test]
+    fn a_stored_refusal_takes_its_status_from_the_code() {
+        let state = crate::tests::http_tests::fresh_state();
+        let stored = encode_refusal_replay(&remote(200, "forbidden")).expect("stored");
+        assert_eq!(replay_response(&state, "ws:act", stored, false).status(), StatusCode::FORBIDDEN);
+        let stored = encode_refusal_replay(&remote(200, "property-final")).expect("stored");
+        assert_eq!(replay_response(&state, "ws:act", stored, false).status(), StatusCode::CONFLICT);
+        for code in ["not-found", "quota", "internal", "ok"] {
+            assert!(encode_refusal_replay(&remote(403, code)).is_none(), "{code} is no property refusal");
+        }
+    }
+
+    #[test]
+    fn a_damaged_refusal_record_is_unreadable_not_a_success() {
+        let state = crate::tests::http_tests::fresh_state();
+        let stored = encode_refusal_replay(&InvokeError::PropertyFinal("detail".into())).expect("stored");
+        let mut other = vec![ENVELOPE_REFUSAL];
+        put_len_prefixed(&mut other, b"not-found");
+        put_len_prefixed(&mut other, b"d");
+        let mut long = stored.clone();
+        long.push(b'x');
+        let cuts = (1..stored.len()).map(|n| stored[..n].to_vec());
+        for record in cuts.chain([other, long]) {
+            for http in [false, true] {
+                let got = replay_response(&state, "ws:act", record.clone(), http).status();
+                assert_eq!(got, StatusCode::INTERNAL_SERVER_ERROR, "{record:?} http={http}");
+            }
+        }
     }
 
     #[test]

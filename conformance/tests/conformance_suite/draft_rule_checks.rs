@@ -319,6 +319,337 @@ fn unknown_deploy_parameter_skips_without_the_reference_profile() {
     assert_skip_names(&run(&srv, UNKNOWN), UNKNOWN, "verb-reference-deployment");
 }
 
+// ---- CORE/VPROP-QUERY ---------------------------------------------------------------------------
+
+const PROP_QUERY: &str = "CORE/VPROP-QUERY";
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum PropQuery {
+    Compliant,
+    /// No `errors` entry, which is only a SHOULD.
+    NoErrorsEntry,
+    /// Every property but `meta` ignores the query.
+    IgnoresAllButMeta,
+    /// Compares the name as it was sent, so an encoded one passes.
+    ComparesRawNames,
+    IgnoresOnDelete,
+    DeletesThenRefuses,
+    IgnoresOnPolicyPut,
+    WritesPolicyThenRefuses,
+    DetailSilent,
+    EchoesTheValue,
+    WrongStatus,
+    WrongCode,
+    /// Only `meta` is exposed.
+    OnlyMeta,
+    /// No property serves `GET` or takes a write.
+    NoReads,
+}
+
+fn property_query_server(mode: PropQuery, features: &'static [&'static str], log: Log) -> stub::Stub {
+    let verbs: Mutex<BTreeSet<String>> = Mutex::new(BTreeSet::from(["conf:wc".to_string()]));
+    let policy = Mutex::new("default".to_string());
+    serve(move |req: &Req| {
+        note(&log, req);
+        let mut verbs = verbs.lock().unwrap();
+        let mut policy = policy.lock().unwrap();
+        if req.path() == "/.well-known/restact" {
+            let listed = verbs.iter().map(|r| entry(r, "function")).collect();
+            return Reply::json(200, features_doc(features, listed));
+        }
+        if (req.method.as_str(), req.path()) == ("POST", "/act/modules") {
+            let new = verbs.insert(req.query("verb").unwrap_or_default());
+            return Reply::empty(if new { 201 } else { 200 });
+        }
+        let Some(path) = act_path(req) else { return not_found() };
+        let Some((route, property)) = path.rsplit_once('/').filter(|(r, _)| r.contains(':')) else {
+            return if verbs.contains(&path) { Reply::json(200, json!("1")) } else { not_found() };
+        };
+        let exposed = match mode {
+            PropQuery::OnlyMeta => property == "meta",
+            _ => ["code", "policy", "meta", "history"].contains(&property),
+        };
+        if !exposed || !verbs.contains(route) {
+            return not_found();
+        }
+        if req.method == "OPTIONS" {
+            let allow = match (mode, property) {
+                (PropQuery::NoReads, _) => "OPTIONS",
+                (_, "code") => "GET, HEAD, PUT, DELETE, OPTIONS",
+                (_, "policy") => "GET, HEAD, PUT, OPTIONS",
+                _ => "GET, HEAD, OPTIONS",
+            };
+            return Reply::empty(204).with_header("allow", allow);
+        }
+        let sent = req.target.split_once('?').map(|(_, q)| q.split_once('=').unwrap_or((q, "")));
+        let ignored = match mode {
+            PropQuery::IgnoresAllButMeta => property != "meta",
+            PropQuery::ComparesRawNames => sent.is_some_and(|(n, _)| n.contains('%')),
+            PropQuery::IgnoresOnDelete => req.method == "DELETE",
+            PropQuery::IgnoresOnPolicyPut => req.method == "PUT",
+            _ => false,
+        };
+        if let Some((name, value)) = sent.filter(|_| !ignored) {
+            if mode == PropQuery::DeletesThenRefuses && req.method == "DELETE" {
+                verbs.remove(route);
+            }
+            if mode == PropQuery::WritesPolicyThenRefuses && req.method == "PUT" {
+                *policy = String::from_utf8_lossy(&req.body).into_owned();
+            }
+            let name = stub::percent_decode(name);
+            let detail = match mode {
+                PropQuery::DetailSilent => "the query is not valid".to_string(),
+                PropQuery::EchoesTheValue => format!("'{name}' is refused (sent '{value}')"),
+                _ => format!("'{name}' is refused"),
+            };
+            let status = if mode == PropQuery::WrongStatus { 422 } else { 400 };
+            let code = if mode == PropQuery::WrongCode { "forbidden" } else { "invalid-input" };
+            let mut body = json!({"title": "refused", "status": status, "restact_code": code, "detail": detail});
+            if mode != PropQuery::NoErrorsEntry {
+                body["errors"] = json!([{"source": {"parameter": name}}]);
+            }
+            return Reply { content_type: "application/problem+json", ..Reply::json(status, body) };
+        }
+        if req.method == "DELETE" {
+            verbs.remove(route);
+            return Reply::empty(204);
+        }
+        if req.method == "PUT" {
+            *policy = String::from_utf8_lossy(&req.body).into_owned();
+            return Reply::empty(204);
+        }
+        Reply::json(200, json!({"route": route, "policy": *policy}))
+    })
+}
+
+#[test]
+fn property_query_stubs_differ_only_in_the_fault() {
+    let steps: &[Step] = &[
+        ("GET", "/act/conf:wc/meta", &[], ""),
+        ("GET", "/act/conf:wc/meta?zz=1", &[], ""),
+        ("GET", "/act/conf:wc/code?zz=1", &[], ""),
+        ("GET", "/act/conf:wc/code?%7Az=1", &[], ""),
+        ("PUT", "/act/conf:wc/policy?zz=1", &[], "{}"),
+        ("GET", "/act/conf:wc/policy", &[], ""),
+        ("DELETE", "/act/conf:wc/code?zz=1", &[], ""),
+        ("GET", "/act/conf:wc", &[], ""),
+    ];
+    for (mode, want) in [
+        (PropQuery::Compliant, vec![]),
+        (PropQuery::NoErrorsEntry, vec![1, 2, 3, 4, 6]),
+        (PropQuery::IgnoresAllButMeta, vec![2, 3, 4, 5, 6, 7]),
+        (PropQuery::ComparesRawNames, vec![3]),
+        (PropQuery::IgnoresOnDelete, vec![6, 7]),
+        (PropQuery::DeletesThenRefuses, vec![7]),
+        (PropQuery::IgnoresOnPolicyPut, vec![4, 5]),
+        (PropQuery::WritesPolicyThenRefuses, vec![5]),
+        (PropQuery::DetailSilent, vec![1, 2, 3, 4, 6]),
+        (PropQuery::EchoesTheValue, vec![1, 2, 3, 4, 6]),
+        (PropQuery::WrongStatus, vec![1, 2, 3, 4, 6]),
+        (PropQuery::WrongCode, vec![1, 2, 3, 4, 6]),
+        (PropQuery::OnlyMeta, vec![2, 3, 4, 5, 6]),
+        // `differing` compares statuses and bodies; an `Allow` alone does not show.
+        (PropQuery::NoReads, vec![]),
+    ] {
+        let good = property_query_server(PropQuery::Compliant, DEPLOY_FEATURES, Log::default());
+        let other = property_query_server(mode, DEPLOY_FEATURES, Log::default());
+        assert_eq!(differing(&good, &other, steps), want, "{mode:?}");
+    }
+}
+
+#[test]
+fn a_property_that_refuses_and_names_an_unknown_parameter_passes() {
+    let log = Log::default();
+    let srv = property_query_server(PropQuery::Compliant, DEPLOY_FEATURES, log.clone());
+    let rep = run(&srv, PROP_QUERY);
+    assert_eq!(rep.tag(PROP_QUERY), "PASS", "{}", rep.dump());
+    let section = "core §Verb properties (the program itself)";
+    assert!(rep.stdout.lines().any(|l| l.contains(PROP_QUERY) && l.contains(section)), "{}", rep.dump());
+    for property in ["code", "policy", "meta", "history"] {
+        assert!(logged(&log, "GET", &format!("conf:wc/{property}?")), "{property} was not asked");
+    }
+    assert!(!logged(&log, "GET", "/props"), "the check read a property the server does not expose");
+    assert!(logged(&log, "DELETE", ":v/code?"), "the DELETE was not asked: {:?}", log.lock().unwrap());
+    assert!(logged(&log, "PUT", ":v/policy?"), "the PUT was not asked: {:?}", log.lock().unwrap());
+    assert!(!logged(&log, "PUT", "conf:wc/"), "a shared verb's property was written");
+    let lines = log.lock().unwrap();
+    assert!(lines.iter().any(|l| l.starts_with("DELETE ") && l.ends_with(":v/code")), "the fixture stays: {lines:?}");
+    assert!(!lines.iter().any(|l| l.starts_with("DELETE ") && l.contains("conf:wc")), "a shared verb: {lines:?}");
+}
+
+#[test]
+fn a_property_that_mishandles_an_unknown_parameter_fails() {
+    for (mode, words) in [
+        (PropQuery::IgnoresAllButMeta, &["code"][..]),
+        (PropQuery::ComparesRawNames, &["%5Fx", "%7Az"]),
+        (PropQuery::IgnoresOnDelete, &["DELETE"]),
+        (PropQuery::DeletesThenRefuses, &["DELETE"]),
+        (PropQuery::IgnoresOnPolicyPut, &["policy?zz=: status 204"]),
+        (PropQuery::WritesPolicyThenRefuses, &["changed the policy"]),
+        (PropQuery::DetailSilent, &["detail"]),
+        (PropQuery::EchoesTheValue, &["echoes"]),
+        (PropQuery::WrongStatus, &["422"]),
+        (PropQuery::WrongCode, &["invalid-input"]),
+    ] {
+        let srv = property_query_server(mode, DEPLOY_FEATURES, Log::default());
+        assert_fail_naming(&run(&srv, PROP_QUERY), PROP_QUERY, words, &format!("{mode:?}"));
+    }
+}
+
+#[test]
+fn a_property_refusal_without_an_errors_entry_is_a_warning() {
+    let srv = property_query_server(PropQuery::NoErrorsEntry, DEPLOY_FEATURES, Log::default());
+    let rep = run(&srv, PROP_QUERY);
+    assert_eq!(rep.tag(PROP_QUERY), "WARN", "{}", rep.dump());
+}
+
+#[test]
+fn the_property_query_check_asks_only_what_the_server_offers() {
+    let log = Log::default();
+    let srv = property_query_server(PropQuery::OnlyMeta, DEPLOY_FEATURES, log.clone());
+    let rep = run(&srv, PROP_QUERY);
+    assert_eq!(rep.tag(PROP_QUERY), "PASS", "{}", rep.dump());
+    assert!(!logged(&log, "GET", "/code") && !logged(&log, "DELETE", "/code?"), "{:?}", log.lock().unwrap());
+
+    let log = Log::default();
+    let srv = property_query_server(PropQuery::Compliant, &[], log.clone());
+    let rep = run(&srv, PROP_QUERY);
+    assert_eq!(rep.tag(PROP_QUERY), "PASS", "{}", rep.dump());
+    assert!(!logged(&log, "POST", "/act/modules"), "no reference upload is advertised: {:?}", log.lock().unwrap());
+
+    let srv = property_query_server(PropQuery::NoReads, DEPLOY_FEATURES, Log::default());
+    assert_skip_names(&run(&srv, PROP_QUERY), PROP_QUERY, "GET");
+}
+
+// ---- OPT/DEPLOY-KIND-REQUIRED ------------------------------------------------------------------
+
+const KIND: &str = "OPT/DEPLOY-KIND-REQUIRED";
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Kindless {
+    Compliant,
+    DefaultsToAction,
+    /// Refuses it for a new verb, then takes it over a deployed one.
+    ReplacementDefaults,
+    DeploysThenRefuses,
+    DetailSilent,
+    WrongStatus,
+    WrongCode,
+}
+
+fn kind_server(mode: Kindless, features: &'static [&'static str], log: Log) -> stub::Stub {
+    let verbs: Mutex<BTreeMap<String, String>> = Mutex::default();
+    serve(move |req: &Req| {
+        note(&log, req);
+        let mut verbs = verbs.lock().unwrap();
+        if req.path() == "/.well-known/restact" {
+            let listed = verbs.iter().map(|(r, k)| entry(r, k)).collect();
+            return Reply::json(200, features_doc(features, listed));
+        }
+        if (req.method.as_str(), req.path()) == ("POST", "/act/modules") {
+            let route = req.query("verb").unwrap_or_default();
+            let taken = match req.query("kind") {
+                Some(k) => Some(k),
+                None if mode == Kindless::DefaultsToAction => Some("action".into()),
+                None if mode == Kindless::ReplacementDefaults && verbs.contains_key(&route) => Some("action".into()),
+                None => None,
+            };
+            let Some(kind) = taken else {
+                if mode == Kindless::DeploysThenRefuses {
+                    verbs.insert(route, "action".into());
+                }
+                let status = if mode == Kindless::WrongStatus { 422 } else { 400 };
+                let code = if mode == Kindless::WrongCode { "forbidden" } else { "invalid-input" };
+                let detail = if mode == Kindless::DetailSilent {
+                    "the query is not valid"
+                } else {
+                    "kind is required: 'function' or 'action'"
+                };
+                return problem(status, code, detail);
+            };
+            let replaced = verbs.insert(route, kind).is_some();
+            return Reply::empty(if replaced { 200 } else { 201 });
+        }
+        let Some(path) = act_path(req) else { return not_found() };
+        let (route, facet) = match path.rsplit_once('/') {
+            Some((r, "code")) if r.contains(':') => (r.to_string(), true),
+            _ => (path.clone(), false),
+        };
+        let Some(kind) = verbs.get(&route).cloned() else { return not_found() };
+        match (req.method.as_str(), facet) {
+            ("DELETE", true) => {
+                verbs.remove(&route);
+                Reply::empty(204)
+            }
+            ("GET", false) if kind == "function" => Reply::json(200, json!(2)),
+            _ => problem(405, "method-not-allowed", "wrong method for this kind"),
+        }
+    })
+}
+
+#[test]
+fn kind_stubs_differ_only_in_the_fault() {
+    let steps: &[Step] = &[
+        ("POST", "/act/modules?verb=a:new", &[], "src"),
+        ("GET", "/act/a:new", &[], ""),
+        ("POST", "/act/modules?verb=a:old&kind=function", &[], "src"),
+        ("POST", "/act/modules?verb=a:old", &[], "src"),
+        ("GET", "/act/a:old", &[], ""),
+    ];
+    for (mode, want) in [
+        (Kindless::Compliant, vec![]),
+        (Kindless::DefaultsToAction, vec![0, 1, 3, 4]),
+        (Kindless::ReplacementDefaults, vec![3, 4]),
+        (Kindless::DeploysThenRefuses, vec![1, 4]),
+        (Kindless::DetailSilent, vec![0, 3]),
+        (Kindless::WrongStatus, vec![0, 3]),
+        (Kindless::WrongCode, vec![0, 3]),
+    ] {
+        let good = kind_server(Kindless::Compliant, DEPLOY_FEATURES, Log::default());
+        let other = kind_server(mode, DEPLOY_FEATURES, Log::default());
+        assert_eq!(differing(&good, &other, steps), want, "{mode:?}");
+    }
+}
+
+#[test]
+fn an_upload_without_kind_refused_twice_passes() {
+    let log = Log::default();
+    let srv = kind_server(Kindless::Compliant, DEPLOY_FEATURES, log.clone());
+    let rep = run(&srv, KIND);
+    assert_eq!(rep.tag(KIND), "PASS", "{}", rep.dump());
+    assert!(logged(&log, "POST", ":old&kind=function"), "no replacement leg: {:?}", log.lock().unwrap());
+    let kindless =
+        log.lock().unwrap().iter().filter(|l| l.starts_with("POST /act/modules?") && !l.contains("kind=")).count();
+    assert_eq!(kindless, 2, "{:?}", log.lock().unwrap());
+}
+
+#[test]
+fn a_server_that_mishandles_a_missing_kind_fails_and_is_cleaned_up() {
+    for (mode, words) in [
+        (Kindless::DefaultsToAction, &["new verb"][..]),
+        (Kindless::ReplacementDefaults, &["replacement"]),
+        (Kindless::DeploysThenRefuses, &["deployed"]),
+        (Kindless::DetailSilent, &["detail"]),
+        (Kindless::WrongStatus, &["422"]),
+        (Kindless::WrongCode, &["invalid-input"]),
+    ] {
+        let log = Log::default();
+        let srv = kind_server(mode, DEPLOY_FEATURES, log.clone());
+        assert_fail_naming(&run(&srv, KIND), KIND, words, &format!("{mode:?}"));
+        let lines = log.lock().unwrap();
+        for leg in [":new/code", ":old/code"] {
+            let removed = lines.iter().any(|l| l.starts_with("DELETE /act/confkind") && l.ends_with(leg));
+            assert!(removed, "{mode:?}: no cleanup of {leg}: {lines:?}");
+        }
+    }
+}
+
+#[test]
+fn the_missing_kind_check_skips_without_the_reference_profile() {
+    let srv = kind_server(Kindless::Compliant, &["code-management"], Log::default());
+    assert_skip_names(&run(&srv, KIND), KIND, "verb-reference-deployment");
+}
+
 // ---- OPT/PROPDEF-01: the non-inherit member ----------------------------------------------------
 
 const PROPDEF: &str = "OPT/PROPDEF-01";

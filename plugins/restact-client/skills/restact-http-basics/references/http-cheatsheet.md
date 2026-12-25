@@ -31,7 +31,7 @@ resolves UP the path hierarchy: `:ping` on `docs/42` searches `docs/42`, then
 | Run a function | `GET /act/<obj>:<fn>` | pure, safe, cacheable. Input = request body, or `?input=`; both at once is `400 invalid-input` |
 | Run an action | `POST /act/<obj>:<action>` | side-effecting. Input = request body |
 | Wrong method | → `405` with an `Allow` header | functions are GET-only, actions POST-only |
-| Bound the writes | `Restact-Write-Scope: "ws/1", "ws/2/notes"` (RFC 9651 List of 1-16 Strings, each an object path after `/act/`, held by segment: `ws/1` holds `ws/1/a`, not `ws/10`) or the Token `none`; feature `invocation-write-scope`. A write anywhere in the call tree outside it, or entering another owner's `runs_as=owner` verb, or a connector the caller does not own → `403 forbidden`; a bad field, or the field on any other route → `400`. Echoed on the response; replays carry the original's. `restact call --write-scope P` / `--write-scope-none` |
+| Bound the writes | `Restact-Write-Scope: "ws/1", "ws/2/notes"` (RFC 9651 List of 1-16 Strings, each an object path after `/act/`, held by segment: `ws/1` holds `ws/1/a`, not `ws/10`) or the Token `none`; feature `invocation-write-scope`. A write anywhere in the call tree outside it, or entering another owner's `runs_as=owner` verb, or a connector the caller does not own → `403 forbidden`; a bad field, or the field on any other route → `400`. Echoed on the response; replays carry the original's. `restact call --write-scope P` / `--write-scope-none`; with `--json` a successful answer has `writeScope` (the echoed field value, quotes included, or `null`) and a `write-scope-unconfirmed` entry in `warnings` |
 | Long-running | → `202` + `Location: /operations/{id}` | see async below. An HTTP verb's own `202` is not this operation |
 
 Output `Content-Type` is the verb's declared `produces` (default
@@ -71,7 +71,7 @@ A verb deployed with `http=true` answers with a status, header fields and conten
   credential on every `POST /mcp`: a bad or expired one is an HTTP `401`, not a tool result. Send
   `Mcp-Session-Id` and `MCP-Protocol-Version` at most once each: a repeat is a `400`. An argument a built-in tool's
   schema does not list is refused and nothing runs: a `400` `invalid-input` tool error at `/mcp`, JSON-RPC `-32602` from the
-  bridge. `idempotency_key` is an argument of the bridge's `call_action` only. A tool that takes no arguments ignores
+  bridge. `idempotency_key` is an argument of the bridge's `call_action`, `put_object` and `delete_object` only. A tool that takes no arguments ignores
   `random_string`.
 - **Signed webhooks** (feature `webhook-verification`). A verb deployed with `verify` takes only deliveries the host verified: bad signature `403 signature-invalid`; the same delivery again `200` with `Restact-Webhook-Replay: 1`; a duplicate while the first runs `409` `request-in-flight` (`Retry-After: 1`); an unconfirmable key, binding or owner read `503` + `Retry-After: 1`; a full replay guard `503` with no `Retry-After` (the detail names the variable to raise); a spent webhook account `429`. See `restact-publish-verbs/references/verifiers.md`.
 - **Discovery/OpenAPI.** The descriptor has `httpVerb` (`requestHeaders`, `requestQuery`, `produces`, `redirects`); `/openapi.json`
@@ -96,7 +96,7 @@ A verb deployed with `http=true` answers with a status, header fields and conten
 Rules that bite:
 - A query name the request does not take is `400`. Plain `GET`/`PUT`/`DELETE` take none; `?meta=policy` takes `raw` too;
   a stream takes `scope` and `after`; the listing takes `prefix`, `pageSize`, `pageToken`, `filter`, `readMask`/`read_mask`;
-  an accessor takes `input` (function only) and its `request_query` names (`*` drops the rest). Never `access_token` or `_` names, except `_cascade=refuse` on `DELETE` (check the feature token first).
+  an accessor takes `input` (function only) and its `request_query` names (`*` drops the rest). Never `access_token` or `_` names, except `_cascade=refuse` on `DELETE` of an object (check the feature token first). `…:verb/code` and the other verb properties take no parameter at all: any is `400` and nothing changes.
 - The first writer becomes `$owner`. By default anyone can read and only
   the owner can write or delete. Undeclared properties follow the effective
   object policy. Set `$policy.read` to keep data private.
@@ -181,5 +181,5 @@ like any request.
 | Allowed methods for a verb (`204` + `Allow`) | `OPTIONS /act/<obj>:<verb>` |
 | Allow set for a property | `OPTIONS /act/<obj>:<verb>/<prop>` |
 | Liveness | `GET /healthz` |
-| Admin clean-reset | `POST /admin/reset` (feature `admin-reset`; `404` unless the operator enabled it; `409 conflict` while a checkpoint runs, so retry; `503` (`Retry-After`) when running invocations do not drain in 10 s or the host is busy compiling, nothing was changed, so run it again (always `503` when `RESTACT_MAX_WASM_INFLIGHT` is `0` or above `4294967295`); on PostgreSQL stop the other nodes and have no management writes in flight) |
+| Admin clean-reset | `POST /admin/reset` (feature `admin-reset`; `404` unless the operator enabled it; `409 conflict` while a checkpoint runs, so retry; `503` (`Retry-After`) when running invocations do not drain in 10 s or the host is busy compiling, nothing was changed, so run it again (always `503` when `RESTACT_MAX_WASM_INFLIGHT` is `0` or above `4294967295`); from its clear until its wipe ends, other requests (not the probes, discovery or `/openapi.json`) and a listing, `?meta` read or subscription still running get `503` `Retry-After: 1`; on PostgreSQL stop the other nodes and have no management writes in flight) |
 | Operator ownership recovery | `POST /admin/reown` (feature `admin-reown`; `404` unless `RESTACT_ADMIN_REOWN=sub:<id>` is set). Ownership is otherwise fixed; this is the only way an owner changes |

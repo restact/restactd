@@ -249,6 +249,25 @@ fn if_match_property(what: &str) -> Value {
     })
 }
 
+/// How to use an `Idempotency-Key`, shared by every tool that takes one.
+const KEY_ADVICE: &str = "The arguments are not compared: the same key with other arguments \
+    replays the first result and does nothing new, so use a new key for each new write. A 409 request-in-flight means the first call is still \
+    running: wait at least a second, then repeat it with the same key. Do not simply \
+    repeat a 409 conflict for a key: find out what happened first.";
+
+/// The `idempotency_key` property of an object write; `accessor` is the one such a write runs.
+fn write_idempotency_property(accessor: &str) -> Value {
+    json!({
+        "type": "string",
+        "description": format!(
+            "Sent as Idempotency-Key. The host honours it only when the write runs an accessor \
+             action (`{accessor}`) and the caller is authenticated: a repeated call then replays \
+             the first result instead of running the verb again. A plain object write ignores it. \
+             {KEY_ADVICE}"
+        )
+    })
+}
+
 /// The `if_match` property of a verb-management write, offered ONLY when a host advertises
 /// `verb-conditional-requests` (ADR-0108 D12). `facet` says which validator the write is
 /// compared against (D8/D9), so a model sends the right one.
@@ -898,7 +917,8 @@ pub(crate) fn built_in_tools(
     tools.push(list_objects_tool(multi_host, host_names));
     tools.push(get_object_tool(multi_host, host_names));
     if gates.allow_data_writes {
-        tools.push(put_object_tool(multi_host, host_names));
+        let create_only = has_feature(restact::host::CONDITIONAL_REQUESTS);
+        tools.push(put_object_tool(multi_host, host_names, create_only));
         tools.push(delete_object_tool(multi_host, host_names, gates.allow_deploy));
     }
 
@@ -1024,14 +1044,31 @@ fn timeout_tool_error(err: &anyhow::Error) -> CallToolResult {
     result
 }
 
+/// The tool error for a request whose URL is over the limit, naming the field to shorten instead of showing
+/// an opaque transport failure.
+pub(crate) fn target_too_long(e: &restact::cmdargs::TargetTooLong, title: &str) -> CallToolResult {
+    let detail = e.to_string();
+    let mut result = CallToolResult::structured_error(json!({
+        "title": title,
+        "detail": detail,
+        "field": e.field.as_ref().map(|(name, _)| name),
+    }));
+    result.content = vec![ContentBlock::text(detail)];
+    result
+}
+
 /// A host call that failed before an HTTP answer. A deadline overrun
 /// (`RESTACT_MCP_REQUEST_TIMEOUT_SECS`) is a TOOL error that says it timed out, so an
-/// agent can tell "the host is slow" from "the bridge broke"; anything else stays the
+/// agent can tell "the host is slow" from "the bridge broke". So are a request whose URL is over the limit and
+/// a refused route, which are the caller's to change; anything else stays the
 /// protocol-level `host call failed`. An over-cap body (`BodyTooLarge`) falls to that too,
 /// worded neutrally; the inline data paths use `inline_failure` instead.
 pub(crate) fn host_failure(err: anyhow::Error) -> Result<CallToolResult, McpError> {
     if err.downcast_ref::<restact::host::RequestTimedOut>().is_some() {
         return Ok(timeout_tool_error(&err));
+    }
+    if let Some(over) = err.downcast_ref::<restact::cmdargs::TargetTooLong>() {
+        return Ok(target_too_long(over, "request too long"));
     }
     // A route the safe builder refused is the caller's input, not a server fault: a tool
     // error the model can read.
@@ -1485,10 +1522,10 @@ fn call_verb_tool(kind: VerbKind, multi_host: bool, host_names: &[&str], verb_ht
             "idempotency_key".to_string(),
             serde_json::json!({
                 "type": "string",
-                "description": "Sent as Idempotency-Key, so a retried call is applied once on a \
-                    host that honors it. A 409 request-in-flight means the first call is still \
-                    running: wait at least a second, then repeat it with the same key. Do not simply \
-                    repeat a 409 conflict for a key: find out what happened first."
+                "description": format!(
+                    "Sent as Idempotency-Key, so a retried call is applied once on a host that \
+                     honors it. {KEY_ADVICE}"
+                )
             }),
         );
     }
@@ -1641,7 +1678,7 @@ fn get_object_tool(multi_host: bool, host_names: &[&str]) -> Tool {
 
 /// `put_object`'s input schema — see `list_objects_tool`'s doc comment for the shared
 /// rationale.
-fn put_object_tool(multi_host: bool, host_names: &[&str]) -> Tool {
+fn put_object_tool(multi_host: bool, host_names: &[&str], create_only: bool) -> Tool {
     let mut properties = serde_json::Map::new();
     properties.insert(
         "path".to_string(),
@@ -1658,6 +1695,17 @@ fn put_object_tool(multi_host: bool, host_names: &[&str]) -> Tool {
         }),
     );
     properties.insert("if_match".to_string(), if_match_property("the write"));
+    if create_only {
+        properties.insert(
+            "if_none_match".to_string(),
+            serde_json::json!({
+                "type": "string",
+                "enum": ["*"],
+                "description": "Set to \"*\" to create the object only if it is absent (If-None-Match: *): the write is refused with 412 and changes nothing if the object exists. Cannot be combined with if_match. Where an accessor verb serves the write, the host refuses it with 400 invalid-input. Needs the host's `conditional-requests` feature; a host without it gets a tool error, never a silently unconditional write."
+            }),
+        );
+    }
+    properties.insert("idempotency_key".to_string(), write_idempotency_property(":update"));
     if multi_host {
         insert_host_property(&mut properties, host_names);
     }
@@ -1705,6 +1753,7 @@ fn delete_object_tool(multi_host: bool, host_names: &[&str], allow_deploy: bool)
         }),
     );
     properties.insert("if_match".to_string(), if_match_property("the write"));
+    properties.insert("idempotency_key".to_string(), write_idempotency_property(":delete"));
     if multi_host {
         insert_host_property(&mut properties, host_names);
     }
@@ -1805,8 +1854,8 @@ pub fn parse_call_verb_args(arguments: Option<JsonObject>, tool_name: &str) -> R
     {
         return Err(McpError::invalid_params(
             format!(
-                "invalid {tool_name} arguments: unexpected argument 'idempotency_key' (only \
-                 {CALL_ACTION_TOOL_NAME} takes it); nothing was sent"
+                "invalid {tool_name} arguments: unexpected argument 'idempotency_key' \
+                 ({CALL_FUNCTION_TOOL_NAME} does not take it; {CALL_ACTION_TOOL_NAME} does); nothing was sent"
             ),
             None,
         ));
@@ -1850,10 +1899,10 @@ pub(crate) fn json_success_result(body: Value) -> CallToolResult {
 
 /// How a successful host body is presented, by media type (ADR-0153 over HTTP). Over HTTP an
 /// undeclared verb body arrives as `application/octet-stream`, indistinguishable from a declared
-/// one, so both are classified by content (SPEC-GAPS (l)).
+/// one, so both are treated alike: neither is JSON (SPEC-GAPS (l)).
 pub(crate) enum Body<'a> {
-    /// Parsed JSON; `text` is the body exactly as received, `mime` the Content-Type verbatim (`None` when undeclared).
-    Json { text: &'a str, value: Value, mime: Option<&'a str> },
+    /// Parsed JSON; `text` is the body exactly as received, `mime` the Content-Type verbatim.
+    Json { text: &'a str, value: Value, mime: &'a str },
     /// UTF-8 text; `mime` is the response's Content-Type verbatim, `None` when undeclared.
     Text { text: &'a str, mime: Option<&'a str> },
     /// Everything else: `essence` is the lowercased media type (`None` when undeclared), `mime`
@@ -1866,7 +1915,8 @@ pub(crate) fn classify_body<'a>(bytes: &'a [u8], content_type: Option<&'a str>) 
     let essence = declared
         .map(|c| c.split(';').next().unwrap_or("").trim().to_ascii_lowercase())
         .filter(|e| !e.is_empty() && e != "application/octet-stream");
-    let is_json = essence.as_deref().is_none_or(|e| e == "application/json" || e.ends_with("+json"));
+    let is_json =
+        essence.as_deref().is_some_and(|e| matches!(e, "application/json" | "text/json") || e.ends_with("+json"));
     let textual = essence.as_deref().is_none_or(|e| {
         e.starts_with("text/")
             || is_json
@@ -1877,7 +1927,7 @@ pub(crate) fn classify_body<'a>(bytes: &'a [u8], content_type: Option<&'a str>) 
     let mime = declared.filter(|_| essence.is_some());
     if textual {
         if let Ok(text) = std::str::from_utf8(bytes) {
-            if is_json {
+            if let Some(mime) = mime.filter(|_| is_json) {
                 if let Ok(value) = crate::mcp::strict_json::from_slice(bytes) {
                     return Body::Json { text, value, mime };
                 }
@@ -3371,14 +3421,20 @@ mod tests {
     }
 
     /// The one retry a `409` allows is the host's in-flight answer, so the guidance for a keyed retry names it.
+    /// The host never compares a repeat's arguments, so it says a new write needs a new key.
     #[test]
     fn idempotency_key_guidance_names_the_retryable_409() {
-        let doc = doc_with_routes(&[]);
-        let open = build_catalog(&[hd(0, "default", &doc)], false, true, true);
-        let t = tool_input(find_tool(&open, CALL_ACTION_TOOL_NAME));
-        let d = t["properties"]["idempotency_key"]["description"].as_str().unwrap();
-        assert!(d.contains("request-in-flight") && d.contains("wait at least a second"), "{d}");
-        assert!(d.contains("conflict") && d.contains("find out what happened"), "{d}");
+        let doc = doc_with_features(&["data-plane"]);
+        for tool in [CALL_ACTION_TOOL_NAME, "put_object", "delete_object"] {
+            let p = props_of(&doc, tool);
+            let d = p["idempotency_key"]["description"].as_str().unwrap();
+            assert!(d.contains("request-in-flight") && d.contains("wait at least a second"), "{tool}: {d}");
+            assert!(d.contains("conflict") && d.contains("find out what happened"), "{tool}: {d}");
+            assert!(
+                d.contains("arguments are not compared") && d.contains("new key for each new write"),
+                "{tool}: {d}"
+            );
+        }
     }
 
     #[test]
@@ -3782,6 +3838,49 @@ mod tests {
     }
 
     #[test]
+    fn object_writes_offer_an_idempotency_key_and_say_when_the_host_honours_it() {
+        // Not gated on a token: a host that ignores the key does not deduplicate, so a bare data plane offers it too.
+        let doc = doc_with_features(&["data-plane"]);
+        for tool in ["put_object", "delete_object"] {
+            let p = props_of(&doc, tool);
+            let key = p.get("idempotency_key").unwrap_or_else(|| panic!("{tool}: no idempotency_key"));
+            assert_eq!(key["type"], "string", "{tool}");
+            let d = key["description"].as_str().unwrap().to_lowercase();
+            assert!(d.contains("idempotency-key") && d.contains("accessor"), "{tool}: {d}");
+            assert!(d.contains("plain") && d.contains("ignore"), "{tool}: {d}");
+        }
+        assert!(!props_of(&doc, "get_object").contains_key("idempotency_key"));
+        assert!(!props_of(&doc, "list_objects").contains_key("idempotency_key"));
+        assert!(!props_of(&doc, "call_function").contains_key("idempotency_key"));
+        let admin = build_catalog_with_gates(&[hd(0, "default", &conditional_doc())], false, &all_open());
+        for tool in ["deploy_verb", "delete_verb", "rollback_verb", "set_verb_policy", "set_verb_props"] {
+            let p = find_tool(&admin, tool).input_schema["properties"].as_object().unwrap();
+            assert!(!p.contains_key("idempotency_key"), "{tool}");
+        }
+    }
+
+    #[test]
+    fn put_object_offers_if_none_match_only_under_conditional_requests() {
+        let with = doc_with_features(&["data-plane", "conditional-requests"]);
+        let p = props_of(&with, "put_object");
+        let inm = p.get("if_none_match").expect("if_none_match under the token");
+        assert_eq!(inm["enum"], json!(["*"]));
+        let d = inm["description"].as_str().unwrap();
+        assert!(d.contains("`conditional-requests`") && d.to_lowercase().contains("create"), "{d}");
+        assert!(!props_of(&with, "delete_object").contains_key("if_none_match"));
+
+        for features in [&["data-plane"][..], &["data-plane", VERB_COND][..]] {
+            let without = doc_with_features(features);
+            assert!(!props_of(&without, "put_object").contains_key("if_none_match"), "{features:?}");
+        }
+
+        let bare = doc_with_features(&["data-plane"]);
+        let multi = build_catalog_with_gates(&[hd(0, "a", &bare), hd(1, "b", &with)], true, &all_open());
+        let p = find_tool(&multi, "put_object").input_schema["properties"].as_object().unwrap();
+        assert!(p.contains_key("if_none_match"), "some host honours it");
+    }
+
+    #[test]
     fn verb_conditional_requests_schema_and_descriptions() {
         let with = conditional_doc();
         let without = rich_doc();
@@ -3965,7 +4064,7 @@ mod tests {
         );
 
         // JSON object, non-object JSON, duplicate keys, unparseable JSON.
-        for ct in ["application/json", "application/problem+json; charset=utf-8"] {
+        for ct in ["application/json", "Text/JSON; x=1", "application/problem+json; charset=utf-8"] {
             let r = body_result(b"{ \"a\" : 1 }", Some(ct), URI);
             assert_eq!((only_text(&r), &r.structured_content), ("{ \"a\" : 1 }", &Some(json!({"a": 1}))), "{ct}");
         }
@@ -3981,10 +4080,10 @@ mod tests {
             }
         }
 
-        // Undeclared content-type classification & never wraps in $raw.
+        // An undeclared type is never JSON, and nothing wraps in $raw.
         for ct in [None, Some("application/octet-stream"), Some("Application/Octet-Stream; x=1"), Some("")] {
-            let rj = body_result(br#"{"a":1}"#, ct, URI);
-            assert_eq!((only_text(&rj), &rj.structured_content), (r#"{"a":1}"#, &Some(json!({"a": 1}))));
+            let rj = body_result(br#"{"a":"\u0062ad"}"#, ct, URI);
+            assert_eq!((only_text(&rj), &rj.structured_content), (r#"{"a":"\u0062ad"}"#, &None), "{ct:?}");
             let rt = body_result(b"hello", ct, URI);
             assert_eq!((only_text(&rt), &rt.structured_content), ("hello", &None));
             assert_blob(&body_result(PNG, ct, URI), PNG, "application/octet-stream");
@@ -4004,7 +4103,12 @@ mod tests {
         assert_eq!((rp.is_error, rp.content[1].as_text().unwrap().text.as_str()), (Some(true), "plain"));
         let rb = object_output_result(PNG, Some("image/png"), "demo:x");
         assert_eq!(rb.content[1].as_text().unwrap().text, format!("{} bytes of image/png", PNG.len()));
-        let rraw = object_output_result(br#"{"$raw": "x"}"#, None, "demo:x");
+        for ct in [None, Some("application/octet-stream")] {
+            let r = object_output_result(br#"{"a":1}"#, ct, "demo:x");
+            assert_eq!((r.is_error, &r.structured_content), (Some(true), &None), "{ct:?}");
+            assert_eq!(r.content[1].as_text().unwrap().text, r#"{"a":1}"#, "{ct:?}");
+        }
+        let rraw = object_output_result(br#"{"$raw": "x"}"#, Some("application/json"), "demo:x");
         assert_ne!(rraw.is_error, Some(true));
         assert_eq!(rraw.structured_content, Some(json!({"$raw": "x"})));
         let rok = object_output_result(b"{ \"a\": 1 }", Some("application/json"), "demo:x");

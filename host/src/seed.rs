@@ -511,6 +511,10 @@ fn plan_verb(
 ) -> Result<(bool, Body), String> {
     let route = f.str("verb")?.ok_or("'verb' must be a string")?;
     *label = route.to_string();
+    // Said first, so the reserved name is the reason given whatever else the route breaks.
+    if crate::registry::is_reserved_name(rules.secrets_mount.is_some(), crate::wasm_exec::split_route(route).1) {
+        return Err(crate::management::native_conflict_detail(crate::registry::NativeConflict::Reserved).into());
+    }
     rules.check_seed_route(route).map_err(refusal)?;
     let canonical = crate::registry::canonical_route(route);
     if !seen.routes.insert(canonical.clone()) {

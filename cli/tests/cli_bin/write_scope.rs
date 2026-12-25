@@ -299,3 +299,71 @@ async fn write_scope_echo_warnings_and_single_discovery() {
         r_diff.stderr
     );
 }
+
+#[tokio::test]
+async fn json_output_carries_the_applied_scope_and_the_echo_warning() {
+    let commands: [&[&str]; 3] =
+        [&["call", "demo:store"], &["put", "ws/1/doc", "doc.json"], &["rm", "ws/1/doc", "--yes"]];
+    let json_run = |url: String, command: &'static [&'static str], scoped: bool| async move {
+        let mut args = command.to_vec();
+        args.push("--json");
+        if scoped {
+            args.extend(["--write-scope", "ws/1"]);
+        }
+        let run = restact(&url, &args).await;
+        assert_eq!(run.code, Some(0), "{args:?}: {}", run.stderr);
+        (serde_json::from_str::<serde_json::Value>(&run.stdout).unwrap(), run.stderr)
+    };
+    let h_echo = echoing_host().await;
+    let h_silent = host(&[TOKEN], |_| json_reply(200, &json!({"ok": true}))).await;
+    let h_diff = host(&[TOKEN], |_| {
+        (200, format!("content-type: application/json\r\n{FIELD}: \"other/1\"\r\n"), b"{\"ok\":true}".to_vec())
+    })
+    .await;
+    for command in commands {
+        let (doc, _) = json_run(h_echo.url.clone(), command, true).await;
+        assert_eq!(doc["writeScope"], "\"ws/1\"", "{command:?}: {doc}");
+        assert!(doc.get("warnings").is_none(), "{command:?}: {doc}");
+
+        let (doc, _) = json_run(h_echo.url.clone(), command, false).await;
+        assert_eq!(doc.get("writeScope"), Some(&json!(null)), "{command:?}: {doc}");
+        assert!(doc.get("warnings").is_none(), "{command:?}: {doc}");
+
+        for (h, applied) in [(&h_silent, json!(null)), (&h_diff, json!("\"other/1\""))] {
+            let (doc, stderr) = json_run(h.url.clone(), command, true).await;
+            assert_eq!(doc["writeScope"], applied, "{command:?}: {doc}");
+            assert_eq!(
+                doc["warnings"],
+                json!([{"code": "write-scope-unconfirmed", "sent": "\"ws/1\"", "applied": applied}]),
+                "{command:?}: {doc}"
+            );
+            assert!(stderr.contains("warning:"), "{command:?}: {stderr}");
+        }
+    }
+
+    // With -o the body goes to the file and the document still says which scope applied.
+    let out = restact(&h_silent.url, &["call", "demo:store", "--json", "--write-scope", "ws/1", "-o", "out.bin"]).await;
+    let doc: serde_json::Value = serde_json::from_str(&out.stdout).unwrap();
+    assert_eq!((&doc["writeScope"], &doc["warnings"][0]["code"]), (&json!(null), &json!("write-scope-unconfirmed")));
+
+    // An echo that differs only in spacing confirms the scope.
+    let h_spaced = host(&[TOKEN], |_| (200, format!("{FIELD}: \"a\",\"b\"\r\n"), b"{}".to_vec())).await;
+    let args = ["call", "demo:store", "--json", "--write-scope", "a", "--write-scope", "b"];
+    let run = restact(&h_spaced.url, &args).await;
+    let doc: serde_json::Value = serde_json::from_str(&run.stdout).unwrap();
+    assert!(doc.get("warnings").is_none() && !run.stderr.contains("warning:"), "{doc} {}", run.stderr);
+
+    // The server's own warnings stay beside this one, and an empty body changes nothing.
+    let h_warns = host(&[TOKEN], |_| {
+        (204, "restact-warning: accessor-read-boundary;verb=get;target=instance\r\n".to_string(), Vec::new())
+    })
+    .await;
+    let run = restact(&h_warns.url, &["put", "ws/1/doc", "doc.json", "--json", "--write-scope", "ws/1"]).await;
+    let doc: serde_json::Value = serde_json::from_str(&run.stdout).unwrap();
+    let warnings = doc["warnings"].as_array().unwrap();
+    assert_eq!((warnings.len(), &warnings[1]["code"]), (2, &json!("write-scope-unconfirmed")), "{doc}");
+
+    // An object read has no scope, so it gains no member.
+    let got = restact(&h_echo.url, &["get", "ws/1/doc", "--json"]).await;
+    assert!(serde_json::from_str::<serde_json::Value>(&got.stdout).unwrap().get("writeScope").is_none());
+}

@@ -1,6 +1,7 @@
 //! Site checks on what a verb raises or passes on, what stays outside them, and the reserved code (ADR-0221 D4, D7 to D9).
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -8,6 +9,7 @@ use axum::http::StatusCode;
 use serde_json::{json, Value};
 
 use crate::failure::SCRIPT_ERROR_DETAIL;
+use crate::policy::{PropAcl, PropScope, PropertyDef, Subject};
 use crate::site_checks::{Scope, SiteKind, Skip};
 use crate::store::{MemStore, Store};
 use crate::tests::failure_detail_tests::{js_runner, trapping_wasm};
@@ -487,6 +489,89 @@ async fn a_commit_refusal_is_judged() {
     let r = call(under("zz", &log, |s| s.code.as_deref() != Some("forbidden"))).await;
     assert_refused(&r);
     assert_error(&log.only(), "zz/zebra:go", "forbidden", &detail);
+}
+
+/// `zz/{id}` verbs that swallow the refusal of their write under a declared property and return normally, and a
+/// parent outside `zz` that passes a child's error on. Counts the native's runs.
+async fn swallowing(b: HostBuilder) -> (Site, Arc<AtomicUsize>) {
+    let runs = Arc::new(AtomicUsize::new(0));
+    let count = runs.clone();
+    let swallows: NativeHandler = Arc::new(move |ctx: &mut NativeCtx| {
+        count.fetch_add(1, Ordering::SeqCst);
+        let _ = ctx.set("locked", "\"v\"");
+        Ok(b"{}".to_vec())
+    });
+    let mut bound = spec(VerbKind::Action);
+    bound.granted_data = true;
+    bound.data_properties = vec![PropertyDef {
+        name: "locked".into(),
+        scope: PropScope::Instance,
+        final_: false,
+        ty: None,
+        default: None,
+        inherit: false,
+        acl: PropAcl { read: vec![Subject::Public], write: vec![Subject::Sub("nobody".into())] },
+    }];
+    let mut parent = composing(VerbKind::Action, &["zz/a:native"]);
+    // A child holds only the capabilities its parent has.
+    parent.granted_data = true;
+    let site = host(b.register_native_verb("zz/{id}:native", bound, swallows).register_native_verb(
+        "yy:parent",
+        parent,
+        passes_on("zz/a:native"),
+    ));
+    if js_runner().is_some() {
+        let src = r#"function invoke(i){ try { obj.set("locked", "v"); } catch (e) {} return "{}"; }"#;
+        js(&site, "zz/{id}:js", "kind=action&object=allow", src).await;
+        let src = r#"function handle(i){ try { obj.set("locked", "v"); } catch (e) {} return {body: "{}"}; }"#;
+        js(&site, "zz/{id}:http", "kind=action&object=allow&http=true&redirects=none", src).await;
+    }
+    (site, runs)
+}
+
+#[tokio::test]
+async fn a_property_refusal_that_ended_the_frame_is_judged() {
+    // The route called and the one the check is shown.
+    let mut routes = vec![("zz/a:native", "zz/a:native"), ("yy:parent", "zz/a:native")];
+    if js_runner().is_some() {
+        routes.extend([("zz/a:js", "zz/a:js"), ("zz/a:http", "zz/a:http")]);
+    }
+    let detail = "may not write property 'locked'";
+    for (route, judged) in routes {
+        let (site, _) = swallowing(HostBuilder::new()).await;
+        let r = post(&site, route).await;
+        assert_eq!(r.status, StatusCode::FORBIDDEN, "control {route}: {}", r.text);
+        assert_problem(&r, StatusCode::FORBIDDEN, "forbidden", detail);
+
+        let log = Log::default();
+        let (site, _) = swallowing(under("zz", &log, accept)).await;
+        assert_problem(&post(&site, route).await, StatusCode::FORBIDDEN, "forbidden", detail);
+        assert_eq!(log.count(), 1, "{route}: shown to the check once");
+        assert_error(&log.only(), judged, "forbidden", detail);
+
+        let (site, _) = swallowing(under("zz", &Log::default(), refuse)).await;
+        let r = post(&site, route).await;
+        assert_refused(&r);
+        assert_absent(&r, "locked");
+    }
+}
+
+/// The stored result of a keyed call is the property's refusal, never the answer a check put in its place.
+#[tokio::test]
+async fn a_replaced_property_refusal_is_not_stored_for_the_key() {
+    let key = [("Idempotency-Key", "k-1")];
+    let (site, runs) = swallowing(under("zz", &Log::default(), accept)).await;
+    for _ in 0..2 {
+        let r = req(&site, "POST", "/act/zz/a:native", &key, Some(json!({}))).await;
+        assert_eq!((r.status, &r.json["restact_code"]), (StatusCode::FORBIDDEN, &json!("forbidden")), "{}", r.text);
+    }
+    assert_eq!(runs.load(Ordering::SeqCst), 1, "control: an accepted refusal is replayed");
+
+    let (site, runs) = swallowing(under("zz", &Log::default(), refuse)).await;
+    for _ in 0..2 {
+        assert_refused(&req(&site, "POST", "/act/zz/a:native", &key, Some(json!({}))).await);
+    }
+    assert_eq!(runs.load(Ordering::SeqCst), 2, "the key was released");
 }
 
 #[tokio::test]

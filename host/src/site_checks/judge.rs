@@ -3,14 +3,14 @@
 use std::any::Any;
 use std::borrow::Cow;
 use std::panic::{catch_unwind, AssertUnwindSafe};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use serde_json::Value;
 
 use super::prepare::Prepared;
 use super::registry::{Covering, Stage};
 use super::{
-    AcceptFn, Answer, Registration, SiteKind, SiteResult, CHECK_FAILED_DETAIL, RAISED_DETAIL, REFUSED_DETAIL,
+    AcceptFn, Answer, Registration, SiteKind, SiteResult, Skip, CHECK_FAILED_DETAIL, RAISED_DETAIL, REFUSED_DETAIL,
     RESULT_REFUSED_CODE,
 };
 use crate::wasm_exec::InvokeError;
@@ -18,6 +18,8 @@ use crate::Principal;
 
 const ERROR_MEDIA_TYPE: &str = "text/plain; charset=utf-8";
 const MAX_JSON_DEPTH: usize = 64;
+/// How long the checks of one stored read have, within what its request has left.
+const STORED_READ_TIME: Duration = Duration::from_millis(2_000);
 /// The codes of a verb's own that a prepared route keeps.
 const KEPT_CODES: [&str; 4] = ["invalid-input", "forbidden", "not-found", "conflict"];
 
@@ -46,7 +48,7 @@ pub(crate) fn shown(e: &InvokeError) -> Option<(&str, Cow<'_, str>)> {
         E::ScriptLimit { limit, detail } => (limit.code(), detail.into()),
         E::VerbFailed(failure) => (failure.code(), failure.detail().into()),
         E::Refused { code, detail } => (code, detail.into()),
-        E::Forbidden(m) => ("forbidden", m.into()),
+        E::Forbidden(m) | E::PropertyForbidden(m) => ("forbidden", m.into()),
         E::PropertyFinal(m) => ("property-final", m.into()),
         E::PreconditionFailed(m) => ("precondition-failed", m.into()),
         E::Quota(hit) => ("quota", hit.detail().into()),
@@ -146,6 +148,31 @@ impl Judge<'_> {
             return Err(refused());
         }
         let media_type = crate::invoke::served_media_type(media_type);
+        self.body(SiteKind::Function, None, bytes, media_type, deadline, prepared.accept)
+    }
+
+    /// `Err` is what the reader gets instead of a stored object. The store bounds its size, not the cap on a result.
+    pub(crate) fn stored_read(&self, bytes: &[u8], media_type: &str) -> Result<(), InvokeError> {
+        let skip = Some(Skip::Objects);
+        if self.covering.hooks(SiteKind::Object, skip).next().is_none() {
+            return Ok(());
+        }
+        let end = Instant::now() + STORED_READ_TIME;
+        let deadline = crate::wasm_exec::request_deadline().map_or(end, |request| request.min(end));
+        let media_type = crate::invoke::served_media_type(Some(media_type));
+        self.body(SiteKind::Object, skip, bytes, media_type, deadline, Vec::new())
+    }
+
+    /// Parse a body as its type says and put it to the checks.
+    fn body(
+        &self,
+        kind: SiteKind,
+        skip: Option<Skip>,
+        bytes: &[u8],
+        media_type: &str,
+        deadline: Instant,
+        accepts: Vec<(usize, AcceptFn)>,
+    ) -> Result<(), InvokeError> {
         let (json, utf8) = classify(media_type);
         let value = if json { parse(bytes) } else { None };
         in_time(deadline)?;
@@ -161,7 +188,7 @@ impl Judge<'_> {
             found
         });
         let result = SiteResult {
-            kind: SiteKind::Function,
+            kind,
             bytes,
             media_type,
             value: value.as_ref(),
@@ -172,12 +199,13 @@ impl Judge<'_> {
             caller: self.caller,
             deadline,
         };
-        self.run(&result, prepared.accept)
+        self.run(&result, skip, accepts)
     }
 
     /// `Err` is what the caller gets instead of the error.
     pub(crate) fn error(&self, code: &str, message: &str, deadline: Instant) -> Result<(), InvokeError> {
-        if self.covering.hooks(SiteKind::Error).next().is_none() {
+        let skip = Some(Skip::Errors);
+        if self.covering.hooks(SiteKind::Error, skip).next().is_none() {
             return Ok(());
         }
         if message.len() > crate::MAX_REQUEST_BODY_BYTES {
@@ -196,12 +224,17 @@ impl Judge<'_> {
             caller: self.caller,
             deadline,
         };
-        self.run(&result, Vec::new())
+        self.run(&result, skip, Vec::new())
     }
 
     /// Every covering check and predicate in order, up to the first that does not accept. No lock is held here.
-    fn run(&self, result: &SiteResult<'_>, mut accepts: Vec<(usize, AcceptFn)>) -> Result<(), InvokeError> {
-        for (index, rule, stage) in self.covering.hooks(result.kind) {
+    fn run(
+        &self,
+        result: &SiteResult<'_>,
+        skip: Option<Skip>,
+        mut accepts: Vec<(usize, AcceptFn)>,
+    ) -> Result<(), InvokeError> {
+        for (index, rule, stage) in self.covering.hooks(result.kind, skip) {
             in_time(result.deadline)?;
             let said = match stage {
                 Stage::Check(check) => catch_unwind(AssertUnwindSafe(|| check(result))),
@@ -267,10 +300,14 @@ fn classify(media_type: &str) -> (bool, bool) {
     (json, utf8)
 }
 
-/// The one type a prepared function may declare: `application/json`, with no charset but UTF-8.
+/// The one type a prepared function may declare: `application/json`, alone or with an unquoted `charset=utf-8`.
+/// Callers receive the type and a predicate never sees it, so any other parameter could carry text past the rule.
 pub(super) fn preparable(media_type: &str) -> bool {
-    let essence = media_type.split(';').next().unwrap_or_default().trim();
-    essence.eq_ignore_ascii_case("application/json") && classify(media_type).1
+    let is = |part: &str, what: &str| part.trim_matches([' ', '\t']).eq_ignore_ascii_case(what);
+    match media_type.split_once(';') {
+        None => is(media_type, "application/json"),
+        Some((essence, parameter)) => is(essence, "application/json") && is(parameter, "charset=utf-8"),
+    }
 }
 
 /// `None` for anything the strict parser refuses or nested past [`MAX_JSON_DEPTH`].

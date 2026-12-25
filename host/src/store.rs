@@ -43,10 +43,7 @@ pub const UNMATCHABLE_OWNER: &str = "\u{0}non-string-owner";
 pub fn value_text(v: &serde_json::Value) -> String {
     match v {
         serde_json::Value::String(s) => s.clone(),
-        other => crate::canonical_json::canonical_json(other)
-            .ok()
-            .and_then(|b| String::from_utf8(b).ok())
-            .unwrap_or_default(),
+        other => crate::canonical_json::canonical_json(other),
     }
 }
 
@@ -55,7 +52,7 @@ pub fn value_text(v: &serde_json::Value) -> String {
 pub fn value_size(v: &serde_json::Value) -> usize {
     match v {
         serde_json::Value::String(s) => s.len(),
-        other => crate::canonical_json::canonical_json(other).map(|b| b.len()).unwrap_or(usize::MAX),
+        other => crate::canonical_json::canonical_json_len(other),
     }
 }
 
@@ -858,7 +855,7 @@ pub(crate) struct PredMatcher<'a> {
     key: &'a str,
     literal: &'a str,
     /// Canonical form of the literal read as JSON, `None` when it is not valid JSON.
-    want: Option<Vec<u8>>,
+    want: Option<String>,
 }
 
 impl<'a> PredMatcher<'a> {
@@ -866,7 +863,7 @@ impl<'a> PredMatcher<'a> {
         let want = serde_json::from_str::<serde_json::Value>(literal)
             .ok()
             .and_then(|p| crate::canonical_json::normalize_value(p).ok())
-            .and_then(|p| crate::canonical_json::canonical_json(&p).ok());
+            .map(|p| crate::canonical_json::canonical_json(&p));
         Self { key, literal, want }
     }
 
@@ -875,10 +872,7 @@ impl<'a> PredMatcher<'a> {
         match attrs.get(self.key) {
             None | Some(Value::Null) => false,
             Some(Value::String(s)) => s == self.literal,
-            Some(v) => self
-                .want
-                .as_deref()
-                .is_some_and(|w| crate::canonical_json::canonical_json(v).is_ok_and(|have| have == w)),
+            Some(v) => self.want.as_deref().is_some_and(|w| crate::canonical_json::canonical_json(v) == w),
         }
     }
 }
@@ -923,7 +917,7 @@ fn grant_true() -> bool {
 /// An ordered, prefix-scoped query over object state — the Collections query
 /// conventions (AIP-160 `order_by`/`filter`, AIP-158 keyset paging). The store
 /// returns CANDIDATE rows; per-property read-ACL filtering is applied ABOVE the
-/// store (which has no principal). A page reads its keys ([`Store::page_keys`]), the host's own scans whole rows.
+/// store (which has no principal). A page reads its keys ([`Store::page_keys`]), the replay floor's scan whole rows.
 #[derive(Clone, Debug, Default)]
 pub struct Query {
     /// Path-prefix scope (e.g. `"users/alice/timeline/"`). `""` = the whole store.
@@ -1048,9 +1042,7 @@ pub(crate) fn order_key(v: Option<&serde_json::Value>) -> (u8, String) {
 }
 
 fn canon_text(v: Option<&serde_json::Value>) -> String {
-    v.and_then(|v| crate::canonical_json::canonical_json(v).ok())
-        .and_then(|b| String::from_utf8(b).ok())
-        .unwrap_or_default()
+    v.map(crate::canonical_json::canonical_json).unwrap_or_default()
 }
 
 /// Total order over `(rank, text, path)` keys per D4: within a rank strings compare bytewise,
@@ -1226,14 +1218,12 @@ fn cursor_in_scope(prefix: &str, cursor: Option<&Cursor>) -> bool {
 /// case analysis on where `e` first differs from `prefix`). Since a cursor's `path`
 /// always names a real, previously-matched row (or is rejected by `cursor_in_scope`
 /// above and routed elsewhere), ranging between `prefix` and `cursor.path` can only
-/// ever visit entries that also match `prefix`.
+/// ever visit entries that also match `prefix`. A cursor past the prefix's block, which no
+/// page token holds, is cut to the block's end.
 ///
 /// **Caller contract:** only call this when [`cursor_in_scope`] holds, and — for a
 /// DESCENDING query — only when a cursor is present. Descending with NO cursor (the
-/// first page) is deliberately NOT specially handled here: finding "the last N"
-/// requires knowing where the prefix's block ends, which this fast path does not
-/// compute; that case must route to [`query_full_prefix_scan`] instead (unchanged
-/// cost from before this ADR — not a regression, just not a covered case).
+/// first page) is not handled here; it must route to [`query_full_prefix_scan`].
 ///
 /// `get_attrs` is injected so this core does not depend on either backend's storage
 /// concretely (a locked in-memory map for `MemStore`, a file read for `FsStore`).
@@ -1251,8 +1241,8 @@ fn query_path_ordered_resume(
 
     if q.descending {
         // Only reached with a cursor present (the caller contract above). Every
-        // entry in `[prefix, cursor.path)` is guaranteed (by the contiguity proof
-        // above) to start with `prefix`, so no `starts_with` re-check is needed —
+        // entry in `[prefix, cur_path)`, cut to the block's end, is guaranteed (by the
+        // contiguity proof above) to start with `prefix`, so no `starts_with` re-check is needed —
         // ranging + reversing already yields exactly the surviving prefix, in the
         // correct descending order.
         let cur_path = match q.cursor.as_ref() {
@@ -1262,7 +1252,8 @@ fn query_path_ordered_resume(
             // panic if that contract is ever violated by a future caller.
             None => return query_full_prefix_scan(index, q, get_attrs),
         };
-        let cur_path = cur_path.as_str();
+        let end = prefix_upper_bound(prefix);
+        let cur_path = end.as_deref().map_or(cur_path.as_str(), |e| e.min(cur_path.as_str()));
         let pred = q.predicate.as_ref().map(|(k, v)| PredMatcher::new(k, v));
         for path in index.range::<str, _>((Bound::Included(prefix), Bound::Excluded(cur_path))).rev() {
             deadline_check(q.deadline)?;
@@ -2412,7 +2403,8 @@ pub trait Store: Send + Sync {
     /// find, or the blob is gone.
     fn release_blob_pins(&self, scope: &str, tree: Option<&str>) -> io::Result<Reclaimed>;
     /// Remove the temp files a dead worker process `pid` left half-written, in the blob directory and the
-    /// store root, which no release or reclaim visits. Called once the worker is gone. Only the filesystem
+    /// store root, which no release or reclaim visits, and from time to time those any dead writer left beside
+    /// the rows and the blob counts. Called once the worker is gone. Only the filesystem
     /// store writes through temp files.
     /// No trait default: every store and wrapper decides.
     fn discard_writer_temp(&self, pid: u32) -> io::Result<()>;
@@ -2656,8 +2648,8 @@ pub trait Store: Send + Sync {
 
     /// Ordered, prefix-scoped query (the Collections query conventions). Returns
     /// CANDIDATE rows — no ACL filtering (the store has no principal; filtering is
-    /// applied above). The host's own scans use it; a listing or query page reads
-    /// [`Store::page_keys`] and [`Store::load_rows`]. The default is a full scan via
+    /// applied above). The replay floor's scan uses it; a listing or query page, and the walk below
+    /// a governing anchor, read [`Store::page_keys`] and [`Store::load_rows`]. The default is a full scan via
     /// `list_objects` + `get_attrs` (used only when a backend doesn't override this);
     /// `MemStore` and `FsStore` both override it with a range scan over a sorted
     /// path index, and PostgreSQL with a SQL query. Every backend returns
@@ -3363,8 +3355,7 @@ pub struct MemStore {
     /// no usable order on its own; `query`'s path-ordered resume needs a sorted
     /// range to scan, exactly like `FsStore`'s `objects.log` index. Maintained
     /// alongside every `attrs` insert/remove; `list_objects` deliberately keeps
-    /// reading `attrs` directly and stays documented UNORDERED — this index is
-    /// consulted only by `query`.
+    /// reading `attrs` directly and stays documented UNORDERED.
     index: Mutex<BTreeSet<String>>,
     /// The page-token key (ADR-0071 A4); `wipe_all` leaves it, as every store does.
     page_token_key: std::sync::OnceLock<[u8; 32]>,
@@ -3378,12 +3369,28 @@ pub struct MemStore {
     /// (timing is flaky; a call count is exact and portable).
     #[cfg(test)]
     read_calls: std::sync::atomic::AtomicUsize,
+    /// Index entries copied for `query` and `page_keys` (test-only).
+    #[cfg(test)]
+    index_copied: std::sync::atomic::AtomicUsize,
     /// The reclaim race hooks (test-only).
     #[cfg(test)]
     blob_gc_hooks: BlobGcHooks,
 }
 
 impl MemStore {
+    /// The indexed paths under `prefix`, copied so that the index lock is not held while attrs are read:
+    /// a delete takes the attrs lock before this one.
+    fn index_under(&self, prefix: &str) -> BTreeSet<String> {
+        let index = self.index.lock_safe();
+        let under: BTreeSet<String> = index
+            .range::<str, _>((std::ops::Bound::Included(prefix), std::ops::Bound::Unbounded))
+            .take_while(|p| p.starts_with(prefix))
+            .cloned()
+            .collect();
+        #[cfg(test)]
+        self.index_copied.fetch_add(under.len(), std::sync::atomic::Ordering::Relaxed);
+        under
+    }
     /// The whole batch (writes, and deletions as `None` rows) is checked, then applied, under the rows lock:
     /// no row of a refused batch lands, and a deletion moves the counts and blob references as a write of an
     /// owner-less, blob-less row would.
@@ -3818,11 +3825,11 @@ impl Store for MemStore {
     /// still visits every candidate in the prefix (the documented O(collection)
     /// case; see `Store::query`'s doc comment).
     fn query(&self, q: &Query) -> io::Result<(Vec<QueryRow>, Option<Cursor>)> {
-        let index = self.index.lock_safe().clone();
+        let index = self.index_under(&q.prefix);
         query_over_index(&index, q, |p| self.get_attrs(p))
     }
     fn page_keys(&self, q: &Query) -> io::Result<(Vec<PageKey>, Option<Cursor>)> {
-        let index = self.index.lock_safe().clone();
+        let index = self.index_under(&q.prefix);
         keys_over_index(&index, q, |p| self.get_attrs(p))
     }
     fn load_rows(
@@ -3969,6 +3976,8 @@ pub struct FsStore {
     /// order: this flock, then `index`.
     counts_path: PathBuf,
     index_lock_path: PathBuf,
+    /// When [`FsStore::sweep_locked_dirs`] last ran.
+    last_locked_sweep: Mutex<Option<std::time::Instant>>,
     /// The per-owner creation cap, fixed at open (`None`: no cap).
     object_cap: Option<u64>,
     /// The per-owner stored-bytes cap, fixed at open (`None`: no cap).
@@ -4029,6 +4038,9 @@ pub struct FsStore {
     /// Test instrumentation: calls to `write_counts`, so a redundant write is observed by count.
     #[cfg(test)]
     counts_writes: std::sync::atomic::AtomicUsize,
+    /// Test fault flag: when set, `write_counts` fails and the counts file keeps its old image.
+    #[cfg(test)]
+    fail_counts_write: std::sync::atomic::AtomicBool,
     /// Test fault flag: when set, the state-file write of `put_row` fails before anything lands, so a
     /// test can reach "counts moved, state file did not".
     #[cfg(test)]
@@ -4037,6 +4049,9 @@ pub struct FsStore {
     /// failed and its rollback did too".
     #[cfg(test)]
     fail_undo: std::sync::atomic::AtomicBool,
+    /// Test fault: the object path whose row a batch rollback cannot put back.
+    #[cfg(test)]
+    fail_undo_for: Mutex<Option<String>>,
     /// Test fault flag: when set, removing the shadow of a row the refused batch never wrote fails.
     #[cfg(test)]
     fail_shadow_unlink: std::sync::atomic::AtomicBool,
@@ -4506,6 +4521,7 @@ impl FsStore {
             index: Mutex::new(IndexView::default()),
             counts_path,
             index_lock_path,
+            last_locked_sweep: Default::default(),
             object_cap,
             storage_cap,
             blob_refs_dir,
@@ -4535,9 +4551,13 @@ impl FsStore {
             #[cfg(test)]
             counts_writes: std::sync::atomic::AtomicUsize::new(0),
             #[cfg(test)]
+            fail_counts_write: std::sync::atomic::AtomicBool::new(false),
+            #[cfg(test)]
             fail_state_write: std::sync::atomic::AtomicBool::new(false),
             #[cfg(test)]
             fail_undo: std::sync::atomic::AtomicBool::new(false),
+            #[cfg(test)]
+            fail_undo_for: Mutex::new(None),
             #[cfg(test)]
             fail_shadow_unlink: std::sync::atomic::AtomicBool::new(false),
             #[cfg(debug_assertions)]
@@ -4633,6 +4653,12 @@ impl FsStore {
         (self.index_bytes.0.load(Relaxed), self.index_bytes.1.load(Relaxed))
     }
 
+    /// Make the write of the counts file fail (or work again).
+    #[cfg(test)]
+    pub(crate) fn set_fail_counts_write(&self, on: bool) {
+        self.fail_counts_write.store(on, std::sync::atomic::Ordering::Relaxed);
+    }
+
     /// Make the state-file write of `put_row` fail (or work again).
     #[cfg(test)]
     pub(crate) fn set_fail_state_write(&self, on: bool) {
@@ -4643,6 +4669,12 @@ impl FsStore {
     #[cfg(test)]
     pub(crate) fn set_fail_undo(&self, on: bool) {
         self.fail_undo.store(on, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// Make the rollback of this one path fail (or work again).
+    #[cfg(test)]
+    pub(crate) fn set_fail_undo_for(&self, object_path: Option<String>) {
+        *self.fail_undo_for.lock_safe() = object_path;
     }
 
     /// Make the removal of an unwritten row's shadow fail (or work again).
@@ -4954,6 +4986,45 @@ impl FsStore {
         fs::OpenOptions::new().create(true).truncate(false).write(true).open(&self.index_lock_path)
     }
 
+    /// Remove the temp files killed writers left in `state/` and `blob-refs/`, at most once per
+    /// [`LOCKED_SWEEP_EVERY`], because `state/` holds a file per object. Every write there holds the index lock,
+    /// so under the exclusive lock no temp file belongs to a live writer, whatever its pid. A busy lock leaves
+    /// them to the next killed worker. A batch's shadow stays: it can be the only copy of a row (ADR-0184).
+    fn sweep_locked_dirs(&self) -> io::Result<()> {
+        {
+            let mut last = self.last_locked_sweep.lock_safe();
+            if last.is_some_and(|at| at.elapsed() < LOCKED_SWEEP_EVERY) {
+                return Ok(());
+            }
+            *last = Some(std::time::Instant::now());
+        }
+        // Found without the lock, so a large directory holds up no writer.
+        let mut found = leftover_temps(&self.state_dir)?;
+        found.extend(leftover_temps(&self.blob_refs_dir)?);
+        if found.is_empty() {
+            return Ok(());
+        }
+        let lock = self.open_index_lock()?;
+        match lock.try_lock() {
+            Ok(()) => {}
+            Err(fs::TryLockError::WouldBlock) => {
+                *self.last_locked_sweep.lock_safe() = None;
+                return Ok(());
+            }
+            Err(fs::TryLockError::Error(e)) => return Err(e),
+        }
+        for path in &found {
+            remove_leftover_temp(path);
+        }
+        Ok(())
+    }
+
+    /// Let the next [`Store::discard_writer_temp`] sweep again.
+    #[cfg(test)]
+    pub(crate) fn forget_locked_sweep(&self) {
+        *self.last_locked_sweep.lock_safe() = None;
+    }
+
     /// Take the index lock shared: it excludes every writer that holds it exclusively, but not another
     /// shared holder. The lock-free write paths hold it across their check and their write, so a
     /// writer that moves a count or a reference can never have its row overwritten from a stale read.
@@ -5029,10 +5100,25 @@ impl FsStore {
     fn write_counts(&self, counts: &BTreeMap<String, (u64, u64)>) -> io::Result<()> {
         #[cfg(test)]
         self.counts_writes.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        #[cfg(test)]
+        if self.fail_counts_write.load(std::sync::atomic::Ordering::Relaxed) {
+            return Err(io::Error::other("injected counts write failure"));
+        }
         let image: BTreeMap<&String, OwnerTally> =
             counts.iter().map(|(o, (n, bytes))| (o, OwnerTally { n: *n, bytes: *bytes })).collect();
         let data = serde_json::to_vec(&image).map_err(io::Error::other)?;
         write_atomic(&self.counts_path, &data)
+    }
+
+    /// [`Self::write_counts`] after the rows have landed: an error would report a write that is in place, and the
+    /// count left too high is repaired by the boot rebuild.
+    fn write_landed_counts(&self, counts: &BTreeMap<String, (u64, u64)>) {
+        if let Err(e) = self.write_counts(counts) {
+            tracing::warn!(
+                target: crate::telemetry::facade::TARGET_STORE,
+                "warning: the owner counts could not be written after a committed write: {e}"
+            );
+        }
     }
 
     /// Visit every readable row under `state/`, once. An unreadable file is warned about and skipped;
@@ -5043,8 +5129,8 @@ impl FsStore {
         for entry in fs::read_dir(&self.state_dir)? {
             let path = entry?.path();
             if path.extension().and_then(|e| e.to_str()) != Some("json") {
-                // A writer killed inside `write_atomic` leaves its temp file. Only the boot walk may delete
-                // it: a running host's own writers have temp files here too.
+                // Boot only: this deletes a batch's shadows with the temp files of killed writers, and a shadow
+                // can be the only copy of a row (ADR-0184).
                 if sweep_temp && path.extension().and_then(|e| e.to_str()) == Some("tmp") {
                     remove_leftover_temp(&path);
                 }
@@ -5170,11 +5256,8 @@ impl FsStore {
         // fsynced: a torn file after a crash is discarded with the rest.
         let path = self.meta_path(sha256);
         // The temp file stays a sibling of its target: Landlock below ABI 2 refuses a cross-directory rename (#1512).
-        let tmp = path.with_extension(format!(
-            "{}.{}.tmp",
-            std::process::id(),
-            TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
-        ));
+        let seq = TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let tmp = path.with_file_name(temp_file_name(&format!("{sha256}.json"), std::process::id(), seq));
         let staged =
             fs::write(&tmp, serde_json::to_vec(meta).map_err(io::Error::other)?).and_then(|()| fs::rename(&tmp, &path));
         if staged.is_err() {
@@ -5424,7 +5507,7 @@ impl FsStore {
         if let Some(mut counts) = before.filter(|_| !falls.is_empty()) {
             apply_owner_deltas(&mut counts, &rises);
             apply_owner_deltas(&mut counts, &falls);
-            self.write_counts(&counts)?;
+            self.write_landed_counts(&counts);
         }
         drop(_guard);
         self.maybe_fold();
@@ -5536,12 +5619,7 @@ impl FsStore {
         if let Some(mut counts) = before.filter(|_| !falls.is_empty()) {
             apply_owner_deltas(&mut counts, &rises);
             apply_owner_deltas(&mut counts, &falls);
-            if let Err(e) = self.write_counts(&counts) {
-                tracing::warn!(
-                    target: crate::telemetry::facade::TARGET_STORE,
-                    "warning: the owner counts could not be written after a committed batch: {e}"
-                );
-            }
+            self.write_landed_counts(&counts);
         }
         drop(_guard);
         self.maybe_fold();
@@ -5584,15 +5662,30 @@ impl FsStore {
         }
         let mut written = 0;
         let mut failure = None;
-        for ((key, _), bytes) in rows.iter().zip(&data) {
+        // Set once shared state is unlinked: that is made durable before the object's row goes, so a crash never
+        // leaves the value without its object.
+        let mut unsynced_shared = false;
+        for (((key, _), bytes), shadow) in rows.iter().zip(&data).zip(&shadows) {
+            let deletes_shared = bytes.is_none() && key.starts_with("@shared/");
+            if bytes.is_none() && !deletes_shared && unsynced_shared {
+                if let Err(e) = sync_dir(&self.state_dir) {
+                    failure = Some(e);
+                    break;
+                }
+                unsynced_shared = false;
+            }
             if let Err(e) = self.batch_apply_state(key, bytes.as_deref()) {
                 failure = Some(e);
                 break;
             }
+            unsynced_shared |= deletes_shared && shadow.is_some();
             written += 1;
             if written == 1 {
                 test_pause("RESTACT_TEST_FS_BATCH_PAUSE_DIR");
             }
+        }
+        if failure.is_none() && unsynced_shared {
+            failure = sync_dir(&self.state_dir).err();
         }
         if failure.is_none() {
             failure = publish().err();
@@ -5606,8 +5699,24 @@ impl FsStore {
         // A key still holding its old file leaks at most its shadow; a written key that cannot be put back
         // is torn, and the shadow that holds its old row is the only copy.
         let mut stuck: Vec<(&str, Option<&Path>)> = Vec::new();
-        for (i, ((key, _), shadow)) in rows.iter().zip(&shadows).enumerate() {
+        // In reverse, so an object's row is back, and durable, before its shared state is; where the row cannot be put
+        // back, the shared state stays removed.
+        let mut unsynced_row = false;
+        for (i, ((key, attrs), shadow)) in rows.iter().zip(&shadows).enumerate().rev() {
             let target = self.state_path(key);
+            let removed_row = attrs.is_none() && i < written && shadow.is_some();
+            if let (true, Some(def)) = (removed_row, key.strip_prefix("@shared/")) {
+                let orphaned = stuck
+                    .iter()
+                    .any(|(k, _)| def.strip_prefix(*k).is_some_and(|rest| rest.is_empty() || rest.starts_with('/')));
+                if orphaned || (unsynced_row && sync_dir(&self.state_dir).is_err()) {
+                    stuck.push((key, shadow.as_deref()));
+                    continue;
+                }
+                unsynced_row = false;
+            } else if removed_row {
+                unsynced_row = true;
+            }
             let undone = match shadow {
                 Some(shadow) if i >= written => {
                     if let Err(e) = self.remove_unwritten_shadow(shadow) {
@@ -5691,7 +5800,9 @@ impl FsStore {
     /// Rename `shadow` back over `target` (the rollback of one written row).
     fn restore_shadow(&self, shadow: &Path, target: &Path) -> io::Result<()> {
         #[cfg(test)]
-        if self.fail_undo.load(std::sync::atomic::Ordering::Relaxed) {
+        if self.fail_undo.load(std::sync::atomic::Ordering::Relaxed)
+            || self.fail_undo_for.lock_safe().as_deref().is_some_and(|p| self.state_path(p) == target)
+        {
             return Err(io::Error::other("injected rollback failure"));
         }
         fs::rename(shadow, target)
@@ -5811,7 +5922,7 @@ impl Store for FsStore {
         // writing, it loses its rename and reports an error: no file is corrupted.
         let in_blobs = remove_writer_temp(&self.blobs_dir, pid, |stem| stem.ends_with(".wasm"));
         let in_root = remove_writer_temp(self.root_dir(), pid, |_| true);
-        in_blobs.and(in_root)
+        in_blobs.and(in_root).and(self.sweep_locked_dirs())
     }
     fn release_blob_pins(&self, scope: &str, tree: Option<&str>) -> io::Result<Reclaimed> {
         let held: BTreeSet<String> = match tree {
@@ -6208,6 +6319,18 @@ impl Store for FsStore {
         let _guard = self.index_lock()?;
         self.index_for_write()?; // a damaged index refuses before anything is removed
         let old = self.stored_row_key(object_path);
+        // Read while the row is there: a rebuild after the unlink would leave it out, and the credit below would
+        // then be given twice. Without the counts the credit is skipped, so a full disk never blocks a delete.
+        let counts = old.owner.as_ref().and_then(|_| {
+            self.counts_locked()
+                .inspect_err(|e| {
+                    tracing::warn!(
+                        target: crate::telemetry::facade::TARGET_STORE,
+                        "warning: the owner counts could not be read for a delete: {e}"
+                    )
+                })
+                .ok()
+        });
         // Remove the per-object state file (a missing file is a no-op — the path
         // may have been indexed without data, or already deleted).
         match fs::remove_file(self.state_path(object_path)) {
@@ -6218,10 +6341,9 @@ impl Store for FsStore {
         // Drop the blob's reference, then credit the row's owner, after the file is gone: a crash in
         // between leaves each count too high, never too low.
         self.drop_refs_locked(&blob_deltas([(old.blob.as_deref(), None)]));
-        if old.owner.is_some() {
-            let mut counts = self.counts_locked()?;
+        if let Some(mut counts) = counts {
             apply_owner_deltas(&mut counts, &owner_charge_deltas([(old.charged(), None)]));
-            self.write_counts(&counts)?;
+            self.write_landed_counts(&counts);
         }
         // The state filename is a hash of the path, so without this record the path would stay listed.
         let unlisted = self.index_record(Change::del(&[object_path]));
@@ -6466,7 +6588,7 @@ impl Store for FsStore {
             }
             Ok(Some(shared))
         };
-        copy_snapshot_guarded(self.root_dir(), self.replay_log.as_deref(), dest, before, |p| {
+        copy_snapshot_guarded(self.root_dir(), self.replay_log.as_deref(), dest, true, before, |p| {
             if p.file_name().is_some_and(|n| n == "state") {
                 test_pause("RESTACT_TEST_CHECKPOINT_PAUSE_DIR");
                 #[cfg(test)]
@@ -6661,14 +6783,13 @@ fn ensure_regular_tree(path: &Path) -> io::Result<()> {
     Ok(())
 }
 
-/// Copy one regular file. The source is opened without following a link and without blocking
+/// Open one regular file to copy. It is opened without following a link and without blocking
 /// (`O_NOFOLLOW|O_NONBLOCK`) and the descriptor is `fstat`ed, so a file swapped for a symlink or a
-/// FIFO after the tree was checked is refused rather than followed or waited on. The copy gets the
-/// process's default file mode (`0o666 & !umask`), never the source's bits.
-fn copy_file(src: &Path, dst: &Path) -> io::Result<()> {
+/// FIFO after the tree was checked is refused rather than followed or waited on.
+fn open_to_copy(src: &Path) -> io::Result<fs::File> {
     use std::os::unix::fs::OpenOptionsExt;
     let flags = (rustix::fs::OFlags::NOFOLLOW | rustix::fs::OFlags::NONBLOCK).bits() as i32;
-    let mut from = match fs::OpenOptions::new().read(true).custom_flags(flags).open(src) {
+    let from = match fs::OpenOptions::new().read(true).custom_flags(flags).open(src) {
         Ok(f) => f,
         // ELOOP: the path is a symlink now.
         Err(e) if e.raw_os_error() == Some(rustix::io::Errno::LOOP.raw_os_error()) => return Err(not_regular(src)),
@@ -6677,29 +6798,66 @@ fn copy_file(src: &Path, dst: &Path) -> io::Result<()> {
     if !from.metadata()?.is_file() {
         return Err(not_regular(src));
     }
-    let mut to = fs::OpenOptions::new().write(true).create_new(true).open(dst)?;
-    io::copy(&mut from, &mut to)?;
-    Ok(())
+    Ok(from)
 }
 
-fn copy_tree(src: &Path, dst: &Path) -> io::Result<()> {
+/// Copy a file or a directory. With `rows_may_go` (`state/` of a live store, where a request can delete a row at any
+/// time) a file that is gone when it is opened is left out, as one deleted before the copy is; elsewhere it fails the
+/// copy. A write's temp file is never copied: it is renamed or removed at any moment, and holds nothing committed. A
+/// copy gets the process's default file mode (`0o666 & !umask`), never the source's bits.
+fn copy_tree(src: &Path, dst: &Path, rows_may_go: bool) -> io::Result<()> {
     let meta = match fs::symlink_metadata(src) {
         Ok(m) => m,
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
         Err(e) => return Err(e),
     };
     if meta.is_file() {
-        copy_file(src, dst)?;
+        #[cfg(test)]
+        copy_hook::run(src);
+        let mut from = match open_to_copy(src) {
+            Err(e) if rows_may_go && e.kind() == io::ErrorKind::NotFound => return Ok(()),
+            opened => opened?,
+        };
+        let mut to = fs::OpenOptions::new().write(true).create_new(true).open(dst)?;
+        io::copy(&mut from, &mut to)?;
     } else if meta.is_dir() {
         fs::create_dir_all(dst)?;
         for e in fs::read_dir(src)? {
             let e = e?;
-            copy_tree(&e.path(), &dst.join(e.file_name()))?;
+            if e.file_name().to_str().and_then(parse_temp_file_name).is_some() {
+                continue;
+            }
+            copy_tree(&e.path(), &dst.join(e.file_name()), rows_may_go)?;
         }
     } else {
         return Err(not_regular(src));
     }
     Ok(())
+}
+
+/// A per-thread hook between the check of a file and its open in a snapshot copy, so a test can remove the file there.
+#[cfg(test)]
+pub(crate) mod copy_hook {
+    use std::cell::RefCell;
+    use std::path::Path;
+
+    type Hook = Box<dyn Fn(&Path)>;
+
+    thread_local! {
+        static HOOK: RefCell<Option<Hook>> = const { RefCell::new(None) };
+    }
+
+    pub(crate) fn set(hook: Option<Hook>) {
+        HOOK.with(|h| *h.borrow_mut() = hook);
+    }
+
+    pub(super) fn run(src: &Path) {
+        HOOK.with(|h| {
+            if let Some(hook) = h.borrow().as_ref() {
+                hook(src);
+            }
+        });
+    }
 }
 
 /// Flush everything written under `dir` to disk: one `syncfs` on the filesystem that holds it.
@@ -6777,14 +6935,16 @@ pub(crate) fn copy_snapshot_with(
     dest: &Path,
     after: impl FnMut(&Path),
 ) -> io::Result<()> {
-    copy_snapshot_guarded(store_root, replay_log, dest, |_| Ok(None), after)
+    copy_snapshot_guarded(store_root, replay_log, dest, false, |_| Ok(None), after)
 }
 
-/// [`copy_snapshot_with`] holding what `before` returns for an artifact while that artifact is copied.
+/// [`copy_snapshot_with`] holding what `before` returns for an artifact while that artifact is copied. `live` says
+/// that requests change the store meanwhile.
 fn copy_snapshot_guarded(
     store_root: &Path,
     replay_log: Option<&Path>,
     dest: &Path,
+    live: bool,
     before: impl Fn(&Path) -> io::Result<Option<fs::File>>,
     mut after: impl FnMut(&Path),
 ) -> io::Result<()> {
@@ -6801,11 +6961,11 @@ fn copy_snapshot_guarded(
                 .file_name()
                 .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "store artifact path has no file name"))?;
             let guard = before(src)?;
-            copy_tree(src, &store_dest.join(name))?;
+            copy_tree(src, &store_dest.join(name), live && name == "state")?;
             drop(guard);
             after(src);
             if let (Some(log), true) = (replay_log, name == "state") {
-                copy_tree(log, &dest.join(WEBHOOK_REPLAY_LOG))?;
+                copy_tree(log, &dest.join(WEBHOOK_REPLAY_LOG), false)?;
             }
         }
         Ok(())
@@ -7006,11 +7166,18 @@ pub(crate) fn temp_file_name(stem: &str, pid: u32, seq: u64) -> String {
     format!("{stem}.{pid}.{seq}.tmp")
 }
 
+/// Ends the stem of a batch's shadow, which no sweep of a running store may remove.
+pub(crate) const SHADOW_STEM: &str = ".shadow";
+
+/// How long after one sweep of `state/` and `blob-refs/` the next killed worker starts another.
+const LOCKED_SWEEP_EVERY: std::time::Duration = std::time::Duration::from_secs(600);
+
 /// A hard link to `target` under a temp-shaped sibling name: the old row, kept while a batch replaces it.
 /// `None` when `target` does not exist.
 fn link_shadow(target: &Path) -> io::Result<Option<PathBuf>> {
     let stem = target.file_name().and_then(|s| s.to_str()).unwrap_or("restact-state");
-    let name = temp_file_name(stem, std::process::id(), TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed));
+    let seq = TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let name = temp_file_name(&format!("{stem}{SHADOW_STEM}"), std::process::id(), seq);
     let shadow = match target.parent() {
         Some(dir) => dir.join(name),
         None => PathBuf::from(name),
@@ -7086,6 +7253,25 @@ fn remove_leftover_temp(path: &Path) -> bool {
             false
         }
     }
+}
+
+/// The regular files in `dir` under a temp name that is not a shadow's. A missing `dir` holds none.
+fn leftover_temps(dir: &Path) -> io::Result<Vec<PathBuf>> {
+    let entries = match fs::read_dir(dir) {
+        Ok(e) => e,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => return Err(e),
+    };
+    let mut found = Vec::new();
+    for entry in entries {
+        let entry = entry?;
+        let name = entry.file_name();
+        let Some((stem, _)) = name.to_str().and_then(parse_temp_file_name) else { continue };
+        if !stem.ends_with(SHADOW_STEM) && entry.file_type().is_ok_and(|t| t.is_file()) {
+            found.push(entry.path());
+        }
+    }
+    Ok(found)
 }
 
 /// Remove the regular files in `dir` that a writer of process `pid` staged: the pid field must match whole
@@ -7542,6 +7728,50 @@ mod tests {
             pending_code: None,
             superseded_secrets: Vec::new(),
             prefixes: None,
+        }
+    }
+
+    /// A query copies only its prefix's part of the path index, and answers as the durable store does for
+    /// every order, direction and cursor, one that lies outside the prefix included.
+    #[test]
+    fn memstore_query_copies_only_the_prefix_range() {
+        let mem = MemStore::new();
+        let dir = tempfile::tempdir().unwrap();
+        let fs = FsStore::open(dir.path()).unwrap();
+        for s in [&mem as &dyn Store, &fs] {
+            seed_feed(s);
+            for p in ["feed", "feed-x/1", "feed0", "feee/1", "zz/1"] {
+                s.put_attrs(p, &BTreeMap::from([("ts".to_string(), serde_json::json!("2026-01-04"))])).unwrap();
+            }
+        }
+        let copied = || mem.index_copied.load(std::sync::atomic::Ordering::Relaxed);
+        let cursors = [None, Some("a"), Some("feed/alice/2"), Some("feed0"), Some("zz/1")];
+        for (prefix, under) in [("feed/", 4), ("feed/alice/", 3), ("nothing/", 0), ("", 10)] {
+            for order_by in [None, Some("ts".to_string())] {
+                for descending in [false, true] {
+                    for cursor in cursors {
+                        for limit in [0, 2] {
+                            let q = Query {
+                                prefix: prefix.to_string(),
+                                order_by: order_by.clone(),
+                                descending,
+                                limit,
+                                cursor: cursor.map(|c| Cursor::new(c.to_string(), c.to_string())),
+                                ..Default::default()
+                            };
+                            let what = format!("{prefix:?} {order_by:?} desc={descending} {cursor:?} limit={limit}");
+                            let before = copied();
+                            let rows = qpaths(&mem.query(&q).unwrap().0);
+                            assert_eq!(copied() - before, under, "query {what}");
+                            let keys = mem.page_keys(&q).unwrap().0;
+                            assert_eq!(copied() - before, 2 * under, "page_keys {what}");
+                            assert_eq!(rows, qpaths(&fs.query(&q).unwrap().0), "{what}");
+                            assert_eq!(rows, keys.into_iter().map(|k| k.path).collect::<Vec<_>>(), "{what}");
+                            assert!(rows.iter().all(|p| p.starts_with(prefix)), "{what}: {rows:?}");
+                        }
+                    }
+                }
+            }
         }
     }
 
@@ -11532,6 +11762,95 @@ mod ownerbytes_tests {
             ownerbytes_s10_a_failed_state_write_restores_the_tallies,
             ownerbytes_s14_a_restart_keeps_the_tally_under_a_new_cap,
         );
+    }
+
+    /// A counts file that cannot be written after the row landed is a warning: the write is in place, and
+    /// the count stays too high until a recount. Before the row lands it still refuses.
+    #[test]
+    fn ownerbytes_s10_a_failed_counts_write_cases() {
+        fn a_landed_overwrite_succeeds() {
+            let tmp = tempfile::tempdir().unwrap();
+            let s = fs_with_rows(tmp.path());
+            s.set_fail_counts_write(true);
+            sc::put(&s, "ob10f", "ob10f/a1", "b4", "alice", 20).expect("the row is stored, so the write succeeded");
+            s.set_fail_counts_write(false);
+            assert_eq!(
+                s.get_attrs("ob10f/a1").unwrap(),
+                sc::brow("ob10f", "b4", Some("alice"), 20.into()),
+                "the new row is stored"
+            );
+            assert_eq!(s.owner_stored_bytes("alice").unwrap(), 60, "the count stays high, never low");
+            s.recount_owner_objects().unwrap();
+            assert_eq!(s.owner_stored_bytes("alice").unwrap(), 20, "and a recount repairs it");
+        }
+        fn a_landed_delete_succeeds_and_unlists_the_path() {
+            let tmp = tempfile::tempdir().unwrap();
+            let s = fs_with_rows(tmp.path());
+            s.set_fail_counts_write(true);
+            let r = s.delete_attrs("ob10f/a1");
+            s.set_fail_counts_write(false);
+            assert!(!s.list_objects().unwrap().iter().any(|p| p == "ob10f/a1"), "the deleted path is not listed");
+            r.expect("the row is gone, so the delete succeeded");
+            assert!(s.get_attrs("ob10f/a1").unwrap().is_empty(), "the row is gone");
+            assert_eq!(s.owner_object_count("alice").unwrap(), 2, "the count stays high, never low");
+            s.recount_owner_objects().unwrap();
+            assert_eq!(s.owner_object_count("alice").unwrap(), 1, "and a recount repairs it");
+        }
+        fn a_delete_without_readable_counts_succeeds() {
+            let tmp = tempfile::tempdir().unwrap();
+            let s = fs_with_rows(tmp.path());
+            std::fs::remove_file(tmp.path().join(OBJECT_COUNTS_FILE)).unwrap();
+            s.set_fail_counts_write(true);
+            let r = s.delete_attrs("ob10f/a1");
+            s.set_fail_counts_write(false);
+            r.expect("the counts can be neither read nor rebuilt, and the delete still goes on");
+            assert!(s.get_attrs("ob10f/a1").unwrap().is_empty(), "the row is gone");
+            assert_eq!(s.owner_object_count("alice").unwrap(), 1, "the next rebuild counts what is left");
+        }
+        fn a_creation_that_cannot_be_counted_is_refused() {
+            let tmp = tempfile::tempdir().unwrap();
+            let s = fs_with_rows(tmp.path());
+            s.set_fail_counts_write(true);
+            sc::put(&s, "ob10f", "ob10f/a2", "b5", "alice", 40).expect_err("nothing landed, so the write fails");
+            s.set_fail_counts_write(false);
+            assert!(s.get_attrs("ob10f/a2").unwrap().is_empty(), "nothing was stored");
+            assert_eq!(s.owner_object_count("alice").unwrap(), 2, "and nothing was charged");
+        }
+        crate::tests::test_support::run_cases!(
+            a_landed_overwrite_succeeds,
+            a_landed_delete_succeeds_and_unlists_the_path,
+            a_delete_without_readable_counts_succeeds,
+            a_creation_that_cannot_be_counted_is_refused,
+        );
+    }
+
+    /// The rebuild of a lost counts file must not already leave out the row whose fall is applied to it.
+    #[test]
+    fn ownerbytes_s10_a_lost_counts_file_credits_a_write_once() {
+        for damage in ["missing", "torn"] {
+            for write in ["delete", "overwrite"] {
+                let tmp = tempfile::tempdir().unwrap();
+                let s = fs_with_rows(tmp.path());
+                let counts = tmp.path().join(OBJECT_COUNTS_FILE);
+                match damage {
+                    "missing" => std::fs::remove_file(&counts).unwrap(),
+                    _ => std::fs::write(&counts, b"{").unwrap(),
+                }
+                let want = match write {
+                    "delete" => {
+                        s.delete_attrs("ob10f/plain").unwrap();
+                        (1, 60)
+                    }
+                    _ => {
+                        sc::put(&s, "ob10f", "ob10f/a1", "b4", "alice", 20).unwrap();
+                        (2, 20)
+                    }
+                };
+                let got = (s.owner_object_count("alice").unwrap(), s.owner_stored_bytes("alice").unwrap());
+                assert_eq!(got, want, "{damage} counts file, {write}: alice's objects and bytes");
+                assert_eq!(s.owner_object_count("bob").unwrap(), 1, "{damage}, {write}: bob is untouched");
+            }
+        }
     }
 }
 

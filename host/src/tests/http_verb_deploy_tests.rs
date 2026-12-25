@@ -1305,9 +1305,8 @@ async fn an_action_declaring_the_ui_media_type_is_refused_naming_the_parameter()
         let st = token_on_store(be.store.clone());
         let tok = token("alice");
         for ui in UI_FORMS {
-            for q in [format!("kind=action&produces={ui}"), format!("produces={ui}")] {
-                assert_refused(&st, &tok, &format!("{}:a", uniq("t279")), &q, "produces").await;
-            }
+            let q = format!("kind=action&produces={ui}");
+            assert_refused(&st, &tok, &format!("{}:a", uniq("t279")), &q, "produces").await;
             let q = format!("kind=action&http=true&http_produces=text/csv,{ui}");
             assert_refused(&st, &tok, &format!("{}:h", uniq("t279")), &q, "http_produces").await;
         }

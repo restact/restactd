@@ -1821,10 +1821,10 @@ fn meta_entry_props_leg_matrix() {
         Cell {
             label: "props not exposed, one reader",
             credential: false,
-            want: "SKIP",
             detail: &["props", "two distinct readers"],
             ..absent
         },
+        Cell { label: "exposed, one reader", credential: false, detail: &["two distinct readers"], ..ok },
         Cell {
             label: "props not exposed, bad JavaScript meta",
             js_media_type: "text/plain",
@@ -1928,7 +1928,7 @@ fn props_options_decide_skip_or_fail() {
 }
 
 /// (check id, the route whose props it writes, whether alice owns that route). A `*` stands for the run's own id.
-const PROPS_WRITERS: [(&str, &str, bool); 16] = [
+const PROPS_WRITERS: [(&str, &str, bool); 17] = [
     ("OPT/DATAPROP-01", "dp-shared/{id}:bump", false),
     ("OPT/DATAPROP-02", "dp-final/{id}:bump", false),
     ("OPT/DATAPROP-03", "dp-acl/{id}:bump", false),
@@ -1936,6 +1936,7 @@ const PROPS_WRITERS: [(&str, &str, bool); 16] = [
     ("OPT/PROPDEF-01", "dp-default:carry", false),
     ("OPT/PROPDEF-02", "cinh:decl", true),
     ("OPT/PROPDEF-03", "dp-absent:carry", false),
+    ("OPT/DATAPROP-ADDUP-01", "cadd*/{id}:op", true),
     ("OPT/DATAPROP-NARROW-01", "cnar/{id}:op", true),
     ("OPT/DATAPROP-NARROW-02", "cnar/{id}:op", true),
     ("OPT/DATAPROP-NARROW-03", "cnarv/{id}:setter", true),

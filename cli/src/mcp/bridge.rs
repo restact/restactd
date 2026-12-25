@@ -312,8 +312,8 @@ impl BridgeServer {
         }
     }
 
-    /// The caller's `if_match` / `idempotency_key` arguments as request options. A
-    /// non-string value is `invalid_params`, never silently ignored.
+    /// The caller's `if_match` / `if_none_match` / `idempotency_key` arguments as request
+    /// options. A non-string value is `invalid_params`, never silently ignored.
     fn request_options(arguments: Option<&rmcp::model::JsonObject>) -> Result<RequestOptions, McpError> {
         let read = |key: &str| -> Result<Option<String>, McpError> {
             match arguments.and_then(|args| args.get(key)) {
@@ -326,8 +326,8 @@ impl BridgeServer {
             if_match: read("if_match")?,
             if_none_match: match read("if_none_match")? {
                 None => None,
-                // ADR-0108 D10: `*` is the only precondition POST /act/modules accepts. Any
-                // other value would be a host 400 at best, so it is refused before sending.
+                // Create-only is all either write offers (ADR-0108 D10): `POST /act/modules`
+                // accepts only `*`, and `put_object` promises only that. Refused before sending.
                 Some(value) if value == "*" => Some(value),
                 Some(other) => {
                     return Err(McpError::invalid_params(
@@ -368,7 +368,13 @@ impl BridgeServer {
             Err(timed_out) => return Ok(Some(timed_out)),
         };
         let tokens = admin_tools::if_match_tokens(tool).unwrap_or(&[restact::host::CONDITIONAL_REQUESTS]);
-        Ok(options.check_advertised(&doc.service.features, tokens).err().map(|message| tools::option_refusal(&message)))
+        let create_only = if tool == tools::PUT_OBJECT_TOOL_NAME {
+            restact::host::CONDITIONAL_REQUESTS
+        } else {
+            restact::host::VERB_CONDITIONAL_REQUESTS
+        };
+        let checked = options.check_advertised(&doc.service.features, tokens, create_only);
+        Ok(checked.err().map(|message| tools::option_refusal(&message)))
     }
 
     /// Every `restact-mcp:spec/openapi[/name]` resource this server currently has a doc
@@ -1099,8 +1105,12 @@ impl BridgeServer {
                 let line = format!("REST:ACT problem reading {uri}: {}", problem.summary());
                 Err(McpError::internal_error(problem.with_failure(line), None))
             }
+            // Its own message: the URI is what is too long, so it is not repeated.
             Err(err) => Err(McpError::internal_error(
-                format!("host call failed reading {uri}: {}", tools::inline_err_text(&err, true)),
+                match err.downcast_ref::<restact::cmdargs::TargetTooLong>() {
+                    Some(over) => over.to_string(),
+                    None => format!("host call failed reading {uri}: {}", tools::inline_err_text(&err, true)),
+                },
                 None,
             )),
         }
@@ -1210,6 +1220,14 @@ impl BridgeServer {
         let host_idx = self.resolve_host(requested_host)?;
         let host = self.hosts.get(host_idx).ok_or_else(|| McpError::internal_error("no host configured", None))?;
         let options = Self::request_options(arguments.as_ref())?;
+        // The two preconditions contradict each other, so neither is guessed at.
+        if options.if_match.is_some() && options.if_none_match.is_some() {
+            return Ok(tools::option_refusal_titled(
+                "write refused",
+                "'if_none_match' (create-only) and 'if_match' (conditional replacement) cannot be \
+                 combined. Nothing was sent.",
+            ));
+        }
         if let Some(refused) = Self::refuse_unadvertised(host, bearer, &options, name).await? {
             return Ok(refused);
         }
@@ -4650,6 +4668,8 @@ mod m9_verb_admin_tests {
         policy_get_status: u16,
         /// `Restact-Warning` value the policy PUT answers with
         policy_put_warning: Option<String>,
+        /// The same for the props PUT
+        props_put_warning: Option<String>,
     }
 
     fn shout() -> VerbRec {
@@ -4682,6 +4702,7 @@ mod m9_verb_admin_tests {
                 features: ALL_FEATURES.to_vec(),
                 policy_get_status: 200,
                 policy_put_warning: None,
+                props_put_warning: None,
                 object_policy: json!({"owner": "sub:wiz", "read": ["public"],
                                       "write": ["owner"], "delete": ["owner"]}),
             }
@@ -4710,6 +4731,7 @@ mod m9_verb_admin_tests {
             };
             let policy_get_status = w.policy_get_status;
             let policy_put_warning = w.policy_put_warning.clone();
+            let props_put_warning = w.props_put_warning.clone();
             let mut parts = req.path.splitn(2, '?');
             let path = unescape_route_chars(parts.next().unwrap_or(""));
             let query = parts.next().unwrap_or("").to_string();
@@ -4775,7 +4797,9 @@ mod m9_verb_admin_tests {
                         match body.get("dataProperties") {
                             Some(arr) => {
                                 rec.props = arr.clone();
-                                (204, String::new(), Vec::new())
+                                let header =
+                                    props_put_warning.map(|v| format!("restact-warning: {v}\r\n")).unwrap_or_default();
+                                (204, header, Vec::new())
                             }
                             None => problem_reply(400, "props body must be {\"dataProperties\": [...]}"),
                         }
@@ -5326,6 +5350,43 @@ mod m9_verb_admin_tests {
             "the declarations must reach the host as the dataProperties object"
         );
         assert_eq!(world.lock().unwrap().verbs[ROUTE].props, props);
+    }
+
+    async fn set_props_with_warning(warning: Option<&str>) -> CallToolResult {
+        let mut world = AdminWorld::new();
+        world.props_put_warning = warning.map(str::to_string);
+        let (host, _) = admin_host(world).await;
+        let srv = server(&host.url, true, true);
+        bounded(srv.call_admin_tool_impl(
+            admin_tools::SET_VERB_PROPS,
+            args(json!({"object": "demo", "verb": "shout", "dataProperties": [{"name": "note"}]})),
+            None,
+        ))
+        .await
+        .unwrap()
+    }
+
+    async fn set_verb_props_carries_the_overlap_warning_and_is_unchanged_without_one() {
+        let plain = set_props_with_warning(None).await;
+        assert!(sc(&plain).get("warnings").is_none(), "{:?}", sc(&plain));
+
+        let warned = set_props_with_warning(Some("property-overlap")).await;
+        assert_ne!(warned.is_error, Some(true), "{}", text(&warned));
+        assert_eq!(sc(&warned)["warnings"], json!(["property-overlap"]), "{:?}", sc(&warned));
+        assert_eq!(warned.content.len(), plain.content.len() + 1, "{}", text(&warned));
+        assert!(
+            text(&warned).contains("Warning: ") && text(&warned).contains("propertyOverlaps"),
+            "the text names where the overlaps are listed: {}",
+            text(&warned)
+        );
+    }
+
+    async fn set_verb_props_does_not_echo_an_unknown_warning() {
+        for value in ["pwned-unknown", "\"property-overlap;pwned\"", "property-overlap;note=pwned"] {
+            let result = set_props_with_warning(Some(value)).await;
+            let all = format!("{} {:?}", text(&result), sc(&result));
+            assert!(!all.contains("pwned"), "{value}: {all}");
+        }
     }
 
     /// The tool's `dataProperties` is an ARRAY of declarations; anything else is refused up front
@@ -6383,6 +6444,8 @@ mod m9_verb_admin_tests {
         set_verb_policy_refuses_any_key_but_read_execute_write_and_an_empty_policy().await;
         set_verb_props_puts_the_declarations_array().await;
         set_verb_props_rejects_a_non_array_and_sends_nothing().await;
+        set_verb_props_carries_the_overlap_warning_and_is_unchanged_without_one().await;
+        set_verb_props_does_not_echo_an_unknown_warning().await;
     }
 
     #[tokio::test]
@@ -7817,7 +7880,7 @@ mod verb_conditional_tests {
         assert!(writes(&host).is_empty());
     }
 
-    /// `if_none_match` means create-only on `deploy_verb` and nothing elsewhere.
+    /// `if_none_match` means create-only on `deploy_verb` and `put_object`; the verb tools here refuse it.
     async fn if_none_match_is_refused_on_every_other_tool() {
         let host = host_with(&[TOKEN]).await;
         let srv = server(&host.url);
@@ -9021,6 +9084,23 @@ mod http_verb_result_tests {
         assert!(texts(&r).join("\n").contains("hello"), "{:?}", texts(&r));
     }
 
+    /// A body with no declared type is never read as JSON, so it cannot meet a declared object either.
+    async fn an_undeclared_json_body_is_text_in_the_envelope() {
+        for headers in ["", "content-type: application/octet-stream\r\n"] {
+            let h = host("function", "none", &PRODUCES, None, reply(200, headers, br#"{"n":3}"#)).await;
+            let r = call_tool(&h, "demo:go").await;
+            assert_ne!(r.is_error, Some(true), "{headers:?}: {:?}", texts(&r));
+            assert_eq!(sc(&r), json!({"status": 200, "body": r#"{"n":3}"#}), "{headers:?}");
+
+            let declared = Some(json!({"type": "object", "properties": {"n": {"type": "integer"}}}));
+            let h = host("function", "none", &PRODUCES, declared, reply(200, headers, br#"{"n":3}"#)).await;
+            let r = call_tool(&h, "demo:go").await;
+            assert_eq!(r.is_error, Some(true), "{headers:?}: {:?}", texts(&r));
+            assert_eq!(sc(&r), json!({"status": 200}), "{headers:?}");
+            assert!(texts(&r).join("\n").contains(r#"{"n":3}"#), "the body text is kept: {:?}", texts(&r));
+        }
+    }
+
     async fn a_binary_body_stays_in_its_content_block_with_no_body_member() {
         let png: &[u8] = &[0x89, b'P', b'N', b'G', 0, 1, 2, 3, 0xff];
         let h = host("function", "none", &["image/png"], None, reply(200, "content-type: image/png\r\n", png)).await;
@@ -9245,6 +9325,7 @@ mod http_verb_result_tests {
         a_204_and_a_bodiless_202_are_a_status_only_success().await;
         the_status_is_the_one_received_never_a_member_of_the_body().await;
         a_text_body_is_the_body_member_and_follows_the_lead_in_the_text().await;
+        an_undeclared_json_body_is_text_in_the_envelope().await;
         a_binary_body_stays_in_its_content_block_with_no_body_member().await;
         an_array_body_is_the_body_member_when_no_object_output_is_declared().await;
         a_non_object_body_against_a_declared_object_keeps_the_envelope_in_the_error().await;
@@ -10383,6 +10464,44 @@ mod foreign_action_tests {
         an_accessor_the_caller_owns_still_gets_the_scope_on_a_host_with_the_token().await;
         allow_and_no_bearer_leave_object_writes_unscoped().await;
         without_the_token_a_listed_foreign_accessor_refuses_the_write_and_an_unlisted_one_does_not().await;
+    }
+
+    /// The key changes nothing about the gate (ADR-0190): another principal's accessor is refused
+    /// without the scope feature and scoped with it.
+    async fn a_keyed_object_write_through_a_foreign_accessor_stays_gated() {
+        let foreign = || {
+            vec![
+                entry("docs/{id}:update", "action", Some(STATEFUL), Some(false)),
+                entry("docs/{id}:delete", "action", Some(STATEFUL), Some(false)),
+            ]
+        };
+        let calls = [
+            ("put_object", json!({"path": "docs/a1", "value": {"a": 1}, "idempotency_key": "k-1"})),
+            ("delete_object", json!({"path": "docs/a1", "idempotency_key": "k-1"})),
+        ];
+        let without = host_of(NO_SCOPE, foreign()).await;
+        let srv = server(&without, ForeignActions::ReadOnly, None);
+        for (tool, a) in &calls {
+            let r = bounded(srv.call_builtin_data_tool_impl(tool, obj(a.clone()), Some("bob"))).await;
+            assert!(refused(&r), "{tool}: {}", said(&r));
+            assert!(!said(&r).contains("unexpected argument"), "{tool}: {}", said(&r));
+        }
+        assert!(acted(&without).is_empty(), "{:?}", acted(&without));
+
+        let with = host_of(WITH_SCOPE, foreign()).await;
+        let srv = server(&with, ForeignActions::ReadOnly, None);
+        for (tool, a) in &calls {
+            let r = bounded(srv.call_builtin_data_tool_impl(tool, obj(a.clone()), Some("bob"))).await;
+            assert!(!refused(&r), "{tool}: {}", said(&r));
+        }
+        let keys: Vec<_> = acted(&with).iter().map(|r| r.header("idempotency-key").map(str::to_string)).collect();
+        assert_eq!(keys, vec![Some("k-1".to_string()); 2]);
+        assert_eq!(scope_sent(&with), vec![Some("\"docs/a1\"".to_string()); 2]);
+    }
+
+    #[tokio::test]
+    async fn foreign_action_gate_holds_for_a_keyed_object_write() {
+        a_keyed_object_write_through_a_foreign_accessor_stays_gated().await;
     }
 
     #[tokio::test]
@@ -12293,5 +12412,479 @@ mod delete_refuse_cascade_tests {
             assert!(err.message.contains("unexpected argument"), "{}", err.message);
         }
         assert_eq!(lines(&mock), Vec::<String>::new());
+    }
+}
+
+// `idempotency_key` (restactd#2394) and `if_none_match` (restactd#2323) on the object writes.
+#[cfg(test)]
+mod object_write_args_tests {
+    use super::*;
+    use rmcp::model::ErrorCode;
+    use serde_json::{json, Value};
+
+    use restact::testing::{bounded, json_reply, mock_router, problem_reply, CapturedRequest, MockHost};
+
+    const DATA: &[&str] = &["data-plane", "conditional-requests"];
+
+    /// Object writes answer 204; a key over 255 bytes is the host's 400, and `If-None-Match`
+    /// on `held/` is its 412.
+    async fn host_with(features: &'static [&'static str]) -> MockHost {
+        mock_router(move |req| {
+            if req.method == "GET" && req.path == "/.well-known/restact" {
+                return json_reply(
+                    200,
+                    &json!({"service": {"features": features}, "verbs": [
+                        {"route": "demo:go", "verb": {"name": "go", "kind": "action"}}]}),
+                );
+            }
+            if req.method == "OPTIONS" {
+                return problem_reply(404, "no verb deployed");
+            }
+            if req.header("idempotency-key").is_some_and(|k| k.len() > 255) {
+                return problem_reply(400, "the Idempotency-Key header is longer than 255 bytes");
+            }
+            if req.path.starts_with("/act/held/") && req.header("if-none-match") == Some("*") {
+                return problem_reply(412, "precondition failed");
+            }
+            (204, String::new(), Vec::new())
+        })
+        .await
+    }
+
+    fn server(url: &str) -> BridgeServer {
+        let host = HostClient::new(url, None).unwrap();
+        BridgeServer::new(
+            vec![host],
+            vec!["default".to_string()],
+            false,
+            true,
+            true,
+            None,
+            vec![None],
+            vec![true],
+            crate::mcp::foreign::ForeignActions::Allow,
+        )
+        .with_opt_in(true, false, false)
+    }
+
+    fn args(value: Value) -> Option<rmcp::model::JsonObject> {
+        match value {
+            Value::Object(m) => Some(m),
+            _ => None,
+        }
+    }
+
+    fn text(result: &CallToolResult) -> String {
+        result.content.iter().filter_map(|c| c.as_text().map(|t| t.text.clone())).collect::<Vec<_>>().join(" ")
+    }
+
+    fn writes(host: &MockHost) -> Vec<CapturedRequest> {
+        host.requests().into_iter().filter(|r| r.method != "GET" && r.method != "OPTIONS").collect()
+    }
+
+    async fn data(srv: &BridgeServer, tool: &str, a: Value) -> Result<CallToolResult, McpError> {
+        bounded(srv.call_builtin_data_tool_impl(tool, args(a), None)).await
+    }
+
+    fn write_args(tool: &str) -> (Value, &'static str) {
+        if tool == "put_object" {
+            (json!({"path": "notes/a", "value": {"k": "v"}}), "PUT")
+        } else {
+            (json!({"path": "notes/a"}), "DELETE")
+        }
+    }
+
+    async fn idempotency_key_is_sent_unchanged_and_only_when_given() {
+        for tool in ["put_object", "delete_object"] {
+            let host = host_with(&["data-plane"]).await;
+            let srv = server(&host.url);
+            let (base, method) = write_args(tool);
+            let mut keyed = base.clone();
+            keyed["idempotency_key"] = json!("run 7/a~!");
+            for a in [keyed, base] {
+                let result = data(&srv, tool, a).await.unwrap_or_else(|e| panic!("{tool}: {e:?}"));
+                assert_ne!(result.is_error, Some(true), "{tool}: {}", text(&result));
+            }
+            let sent = writes(&host);
+            assert_eq!(sent.len(), 2, "{tool}: {sent:?}");
+            assert!(sent.iter().all(|r| r.method == method), "{tool}: {sent:?}");
+            assert_eq!(sent[0].header("idempotency-key"), Some("run 7/a~!"), "{tool}");
+            assert_eq!(sent[1].header("idempotency-key"), None, "{tool}");
+        }
+    }
+
+    /// The call's shape: a protocol error's code, or a tool result's error flag.
+    fn shape(result: &Result<CallToolResult, McpError>) -> (Option<ErrorCode>, bool) {
+        match result {
+            Ok(r) => (None, r.is_error == Some(true)),
+            Err(e) => (Some(e.code), true),
+        }
+    }
+
+    async fn a_bad_idempotency_key_is_answered_as_call_action_answers_it() {
+        for bad in [json!(7), json!("k".repeat(256)), json!("a\nb")] {
+            for tool in ["put_object", "delete_object"] {
+                let host = host_with(&["data-plane"]).await;
+                let srv = server(&host.url);
+                let by_action = bounded(srv.call_verb_tool_impl(
+                    "call_action",
+                    args(json!({"route": "demo:go", "idempotency_key": bad})),
+                    None,
+                ))
+                .await;
+                let action_writes = writes(&host).len();
+                let (mut a, _) = write_args(tool);
+                a["idempotency_key"] = bad.clone();
+                let by_tool = data(&srv, tool, a).await;
+                assert_eq!(shape(&by_tool), shape(&by_action), "{tool} {bad}: {by_tool:?} vs {by_action:?}");
+                let sent = writes(&host);
+                assert_eq!(sent.len() - action_writes, action_writes, "{tool} {bad}: {sent:?}");
+                match &by_tool {
+                    Err(e) if bad.is_number() => {
+                        assert!(e.message.contains("'idempotency_key' must be a string"), "{}", e.message);
+                    }
+                    Err(e) => assert!(!e.message.contains("unexpected argument"), "{}", e.message),
+                    Ok(r) => assert!(!text(r).contains("unexpected argument"), "{}", text(r)),
+                }
+                if let Some(last) = sent.get(action_writes) {
+                    assert_eq!(last.header("idempotency-key"), bad.as_str(), "{tool}: sent unchanged");
+                }
+            }
+        }
+    }
+
+    async fn other_tools_refuse_an_idempotency_key_and_send_nothing() {
+        let host = host_with(DATA).await;
+        let srv = server(&host.url);
+        let refused = |name: &str, err: McpError| {
+            assert_eq!(err.code, ErrorCode::INVALID_PARAMS, "{name}");
+            assert!(err.message.contains("idempotency_key"), "{name}: {}", err.message);
+        };
+        for name in [tools::GET_OBJECT_TOOL_NAME, tools::LIST_OBJECTS_TOOL_NAME] {
+            let a = if name == tools::GET_OBJECT_TOOL_NAME { json!({"path": "notes/a"}) } else { json!({}) };
+            let mut a = a;
+            a["idempotency_key"] = json!("k-1");
+            refused(name, data(&srv, name, a).await.unwrap_err());
+        }
+        for name in [tools::DEPLOY_VERB_TOOL_NAME, tools::DELETE_VERB_TOOL_NAME] {
+            let a = json!({"object": "demo", "verb": "go", "idempotency_key": "k-1"});
+            refused(name, bounded(srv.call_builtin_tool_impl(name, args(a), None)).await.unwrap_err());
+        }
+        for name in [admin_tools::SET_VERB_POLICY, admin_tools::SET_VERB_PROPS, admin_tools::ROLLBACK_VERB] {
+            let a = json!({"object": "demo", "verb": "go", "idempotency_key": "k-1"});
+            refused(name, bounded(srv.call_admin_tool_impl(name, args(a), None)).await.unwrap_err());
+        }
+        let a = json!({"route": "demo:go", "idempotency_key": "k-1"});
+        refused("call_function", bounded(srv.call_verb_tool_impl("call_function", args(a), None)).await.unwrap_err());
+        assert!(host.requests().is_empty(), "{:?}", host.requests());
+    }
+
+    async fn if_none_match_star_is_sent_and_the_hosts_412_is_a_tool_error() {
+        let host = host_with(DATA).await;
+        let srv = server(&host.url);
+        for (path, held) in [("notes/a", false), ("held/a", true)] {
+            let a = json!({"path": path, "value": {"k": "v"}, "if_none_match": "*"});
+            let result = data(&srv, "put_object", a).await.unwrap();
+            assert_eq!(result.is_error == Some(true), held, "{path}: {}", text(&result));
+            if held {
+                let sc = result.structured_content.clone().unwrap_or(Value::Null);
+                assert_eq!(sc["status"], json!(412), "{sc}");
+            }
+        }
+        let sent = writes(&host);
+        assert_eq!(sent.len(), 2, "{sent:?}");
+        for r in &sent {
+            assert_eq!((r.method.as_str(), r.header("if-none-match")), ("PUT", Some("*")), "{r:?}");
+            assert_eq!(r.header("if-match"), None, "{r:?}");
+        }
+    }
+
+    /// Create-only on the data plane is `conditional-requests`; the verb plane's token is not it.
+    async fn if_none_match_without_the_token_is_refused_naming_it() {
+        for features in [&["data-plane"][..], &["data-plane", "verb-conditional-requests"][..]] {
+            let host = host_with(features).await;
+            let srv = server(&host.url);
+            let a = json!({"path": "notes/a", "value": {"k": "v"}, "if_none_match": "*"});
+            let result = data(&srv, "put_object", a).await.unwrap();
+            assert_eq!(result.is_error, Some(true), "{features:?}");
+            assert!(text(&result).contains("`conditional-requests`"), "{features:?}: {}", text(&result));
+            assert!(writes(&host).is_empty(), "{features:?}: {:?}", writes(&host));
+        }
+    }
+
+    async fn if_none_match_other_than_star_is_invalid_params() {
+        let host = host_with(DATA).await;
+        let srv = server(&host.url);
+        for bad in [json!("\"e1\""), json!(""), json!("**"), json!(true)] {
+            let a = json!({"path": "notes/a", "value": {"k": "v"}, "if_none_match": bad});
+            let err = data(&srv, "put_object", a).await.expect_err(&bad.to_string());
+            assert_eq!(err.code, ErrorCode::INVALID_PARAMS, "{bad}");
+            assert!(err.message.contains("if_none_match"), "{bad}: {}", err.message);
+        }
+        assert!(host.requests().is_empty(), "{:?}", host.requests());
+    }
+
+    async fn if_none_match_with_if_match_is_a_tool_error_and_nothing_is_written() {
+        let host = host_with(DATA).await;
+        let srv = server(&host.url);
+        let a = json!({"path": "notes/a", "value": {"k": "v"}, "if_none_match": "*", "if_match": "\"e1\""});
+        let result = data(&srv, "put_object", a).await.unwrap();
+        assert_eq!(result.is_error, Some(true));
+        let said = text(&result);
+        assert!(said.contains("'if_none_match'") && said.contains("'if_match'"), "{said}");
+        assert!(said.contains("cannot"), "{said}");
+        assert!(writes(&host).is_empty(), "{:?}", writes(&host));
+    }
+
+    async fn delete_object_refuses_if_none_match() {
+        let host = host_with(DATA).await;
+        let srv = server(&host.url);
+        let a = json!({"path": "notes/a", "if_none_match": "*"});
+        let result = data(&srv, "delete_object", a).await.unwrap();
+        assert_eq!(result.is_error, Some(true));
+        assert!(text(&result).contains("if_none_match"), "{}", text(&result));
+        assert!(host.requests().is_empty(), "{:?}", host.requests());
+    }
+
+    #[tokio::test]
+    async fn object_write_idempotency_key() {
+        idempotency_key_is_sent_unchanged_and_only_when_given().await;
+    }
+
+    #[tokio::test]
+    async fn object_write_bad_idempotency_key() {
+        a_bad_idempotency_key_is_answered_as_call_action_answers_it().await;
+    }
+
+    #[tokio::test]
+    async fn idempotency_key_stays_off_other_tools() {
+        other_tools_refuse_an_idempotency_key_and_send_nothing().await;
+    }
+
+    #[tokio::test]
+    async fn put_object_if_none_match_sent() {
+        if_none_match_star_is_sent_and_the_hosts_412_is_a_tool_error().await;
+    }
+
+    #[tokio::test]
+    async fn put_object_if_none_match_needs_the_token() {
+        if_none_match_without_the_token_is_refused_naming_it().await;
+    }
+
+    #[tokio::test]
+    async fn put_object_if_none_match_bad_values() {
+        if_none_match_other_than_star_is_invalid_params().await;
+    }
+
+    #[tokio::test]
+    async fn put_object_if_none_match_with_if_match() {
+        if_none_match_with_if_match_is_a_tool_error_and_nothing_is_written().await;
+    }
+
+    /// The token is read from the host the call goes to, not from any other configured one.
+    #[tokio::test]
+    async fn put_object_if_none_match_is_judged_on_the_chosen_host() {
+        let lacks = host_with(&["data-plane"]).await;
+        let has = host_with(DATA).await;
+        let srv = BridgeServer::new(
+            vec![HostClient::new(&lacks.url, None).unwrap(), HostClient::new(&has.url, None).unwrap()],
+            vec!["a".to_string(), "b".to_string()],
+            true,
+            true,
+            true,
+            None,
+            vec![None, None],
+            vec![true, true],
+            crate::mcp::foreign::ForeignActions::Allow,
+        );
+        for (host, refused) in [("a", true), ("b", false)] {
+            let a = json!({"host": host, "path": "notes/a", "value": {"k": "v"}, "if_none_match": "*"});
+            let result = data(&srv, "put_object", a).await.unwrap();
+            assert_eq!(result.is_error == Some(true), refused, "{host}: {}", text(&result));
+        }
+        assert!(writes(&lacks).is_empty(), "{:?}", writes(&lacks));
+        let sent = writes(&has);
+        assert_eq!(sent.len(), 1, "{sent:?}");
+        assert_eq!(sent[0].header("if-none-match"), Some("*"));
+    }
+
+    #[tokio::test]
+    async fn delete_object_takes_no_if_none_match() {
+        delete_object_refuses_if_none_match().await;
+    }
+}
+
+// A request over the 65,534-byte URL limit is a tool error naming the limit and the field (a resource request
+// keeps a protocol error with the same message), and nothing is sent.
+#[cfg(test)]
+mod long_url_tests {
+    use super::*;
+    use restact::testing::{bounded, json_reply, mock_router, CapturedRequest, MockHost};
+    use serde_json::{json, Value};
+
+    const LIMIT: usize = 65_534;
+
+    fn server(url: &str) -> BridgeServer {
+        BridgeServer::new(
+            vec![HostClient::new(url, None).unwrap()],
+            vec!["default".to_string()],
+            false,
+            true,
+            true,
+            None,
+            vec![None],
+            vec![true],
+            crate::mcp::foreign::ForeignActions::Allow,
+        )
+    }
+
+    fn entry(route: &str, kind: &str) -> Value {
+        let name = route.rsplit(':').next().unwrap();
+        json!({"route": route, "verb": {"name": name, "kind": kind, "httpVerb": {
+            "requestHeaders": [], "produces": ["application/json"], "redirects": "none", "requestQuery": ["a"]}}})
+    }
+
+    async fn host() -> MockHost {
+        let doc = json!({
+            "service": {"features": ["data-plane", "object-listing", "object-listing-prefix", "object-query",
+                "verb-http-handler", "verb-http-query",
+                "object-policy-read"]},
+            "verbs": [entry("demo:go", "action"), entry("demo:fetch", "function")]
+        });
+        mock_router(move |req| {
+            if req.path.split('?').next() == Some("/.well-known/restact") {
+                return json_reply(200, &doc);
+            }
+            json_reply(200, &json!({"objects": []}))
+        })
+        .await
+    }
+
+    fn sent(h: &MockHost) -> Vec<CapturedRequest> {
+        h.requests().into_iter().filter(|r| r.path.starts_with("/act")).collect()
+    }
+
+    fn object(v: Value) -> Option<rmcp::model::JsonObject> {
+        v.as_object().cloned()
+    }
+
+    async fn call(h: &MockHost, tool: &str, args: Value) -> Result<CallToolResult, McpError> {
+        let srv = server(&h.url);
+        match tool {
+            "call_function" | "call_action" => bounded(srv.call_verb_tool_impl(tool, object(args), None)).await,
+            "demo__go" => bounded(srv.call_discovered_verb_impl(tool, object(args), None)).await,
+            _ => bounded(srv.call_builtin_data_tool_impl(tool, object(args), None)).await,
+        }
+    }
+
+    fn assert_message(case: &str, message: &str) {
+        let shown: String = message.chars().take(400).collect();
+        assert!(message.contains("65534") || message.contains("65,534"), "{case}: names the limit: {shown}");
+        assert!(message.contains("Nothing was sent"), "{case}: {shown}");
+        assert!(!message.contains(&"a".repeat(100)), "{case}: a value is never printed: {shown}");
+    }
+
+    #[tokio::test]
+    async fn every_tool_that_takes_a_path_or_query_answers_an_over_long_one_with_a_tool_error() {
+        let long = "a".repeat(70_000);
+        let path = format!("demo/{long}");
+        let cases = [
+            ("call_function", json!({"route": "demo:fetch", "query": {"a": long}}), json!("a")),
+            // Not in discovery, so the route probe is the first request that carries it.
+            ("call_function", json!({"route": format!("{path}:other")}), Value::Null),
+            ("demo__go", json!({"__query": {"a": long}}), json!("a")),
+            ("list_objects", json!({"prefix": format!("{long}/")}), json!("prefix")),
+            ("list_objects", json!({"filter": format!("title={long}")}), json!("filter")),
+            ("get_object", json!({"path": path}), Value::Null),
+            ("put_object", json!({"path": path, "value": {"k": "v"}}), Value::Null),
+        ];
+        for (tool, args, field) in cases {
+            let case = format!("{tool} ({field})");
+            let h = host().await;
+            let result = match call(&h, tool, args).await {
+                Ok(result) => result,
+                Err(e) => panic!("{case}: a tool error, not a protocol error (code {:?})", e.code),
+            };
+            assert_eq!(result.is_error, Some(true), "{case}");
+            let body = result.structured_content.clone().unwrap_or_default();
+            assert_eq!(body["title"], json!("request too long"), "{case}");
+            assert_eq!(body["field"], field, "{case}");
+            let detail = body["detail"].as_str().unwrap_or_default();
+            assert_message(&case, detail);
+            assert_message(&case, &serde_json::to_string(&result).unwrap());
+            assert!(sent(&h).is_empty(), "{case}: {} requests sent", sent(&h).len());
+        }
+    }
+
+    #[tokio::test]
+    async fn a_tool_query_is_sent_at_the_limit_and_refused_one_byte_over() {
+        for extra in [0, 1] {
+            let h = host().await;
+            let len = LIMIT - h.url.len() - "/act/demo:fetch?a=".len() + extra;
+            let args = json!({"route": "demo:fetch", "query": {"a": "a".repeat(len)}});
+            let result = call(&h, "call_function", args).await;
+            if extra == 0 {
+                assert_ne!(result.ok().and_then(|r| r.is_error), Some(true), "at the limit");
+                assert_eq!(sent(&h).len(), 1);
+                assert_eq!(sent(&h)[0].path.len(), LIMIT - h.url.len());
+            } else {
+                assert_eq!(result.ok().and_then(|r| r.is_error), Some(true), "one over is a tool error");
+                assert!(sent(&h).is_empty());
+            }
+        }
+    }
+
+    /// The admin tools put a route or path in the URL too; `get_policy`'s own query is not what is too long.
+    #[tokio::test]
+    async fn an_admin_tool_with_an_over_long_path_names_no_field() {
+        let path = format!("demo/{}", "a".repeat(70_000));
+        // `verb_history` probes a route discovery omits, so the probe is what refuses it.
+        for (tool, args) in
+            [("get_policy", json!({"path": path})), ("verb_history", json!({"object": path, "verb": "x"}))]
+        {
+            let h = host().await;
+            let result = match bounded(server(&h.url).call_admin_tool_impl(tool, object(args), None)).await {
+                Ok(result) => result,
+                Err(e) => panic!("{tool}: a tool error, not a protocol error (code {:?})", e.code),
+            };
+            let body = result.structured_content.clone().unwrap_or_default();
+            assert_eq!(body["title"], json!("request too long"), "{tool}");
+            assert_eq!(body["field"], Value::Null, "{tool}");
+            assert_message(tool, &serde_json::to_string(&result).unwrap());
+            assert!(sent(&h).is_empty(), "{tool}: {} requests sent", sent(&h).len());
+        }
+    }
+
+    /// A query piece longer before its `=` than after may be a bare value, and a fragment counts toward the limit.
+    #[tokio::test]
+    async fn an_over_long_resource_uri_never_echoes_its_query_or_fragment() {
+        let long = "a".repeat(70_000);
+        for (what, tail) in
+            [("bare", format!("?{long}")), ("padded", format!("?{long}==")), ("fragment", format!("#{long}"))]
+        {
+            let h = host().await;
+            let uri = format!("{}/act/demo{tail}", h.url);
+            let err = bounded(server(&h.url).read_resource_impl(&uri, None)).await.expect_err(what);
+            assert_message(what, &err.message);
+            assert!(!err.message.contains("largest field"), "{what}");
+            assert!(sent(&h).is_empty(), "{what}: {} requests sent", sent(&h).len());
+        }
+    }
+
+    #[tokio::test]
+    async fn an_over_long_resource_request_is_a_protocol_error_with_the_same_message() {
+        let long = "a".repeat(70_000);
+
+        let h = host().await;
+        let uri = format!("{}/act/demo/{long}", h.url);
+        let err = bounded(server(&h.url).read_resource_impl(&uri, None)).await.expect_err("resources/read");
+        assert_message("resources/read", &err.message);
+        assert!(sent(&h).is_empty(), "resources/read: {} requests sent", sent(&h).len());
+
+        let h = host().await;
+        let err = bounded(server(&h.url).list_resources_impl(Some(long), None)).await.expect_err("resources/list");
+        assert_message("resources/list", &err.message);
+        assert!(err.message.contains("pageToken"), "resources/list names the field");
+        assert!(sent(&h).is_empty(), "resources/list: {} requests sent", sent(&h).len());
     }
 }
