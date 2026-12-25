@@ -1033,7 +1033,7 @@ fn deploy_success_result(
     mut host_body: Value,
     created: bool,
     warnings: &[String],
-    host_warnings: &[restact::warning::AccessorReadBoundary],
+    host_warnings: &[restact::warning::Warning],
     gated: bool,
 ) -> CallToolResult {
     // M8: the success text hands the agent BOTH call paths — the dynamic tool name
@@ -1091,7 +1091,7 @@ fn deploy_success_result(
         structured["reachable"] = json!(tools::SIGNED_DELIVERIES_ONLY);
     }
     if !warnings.is_empty() || !host_warnings.is_empty() {
-        let codes = host_warnings.iter().map(|_| restact::warning::AccessorReadBoundary::CODE);
+        let codes = host_warnings.iter().map(|w| w.code());
         structured["warnings"] = json!(warnings.iter().map(String::as_str).chain(codes).collect::<Vec<_>>());
     }
     if let Some(host) = meaningful_host_body(&host_body) {

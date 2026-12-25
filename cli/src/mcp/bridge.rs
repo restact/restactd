@@ -4668,6 +4668,8 @@ mod m9_verb_admin_tests {
         policy_get_status: u16,
         /// `Restact-Warning` value the policy PUT answers with
         policy_put_warning: Option<String>,
+        /// The same for the props PUT
+        props_put_warning: Option<String>,
     }
 
     fn shout() -> VerbRec {
@@ -4700,6 +4702,7 @@ mod m9_verb_admin_tests {
                 features: ALL_FEATURES.to_vec(),
                 policy_get_status: 200,
                 policy_put_warning: None,
+                props_put_warning: None,
                 object_policy: json!({"owner": "sub:wiz", "read": ["public"],
                                       "write": ["owner"], "delete": ["owner"]}),
             }
@@ -4728,6 +4731,7 @@ mod m9_verb_admin_tests {
             };
             let policy_get_status = w.policy_get_status;
             let policy_put_warning = w.policy_put_warning.clone();
+            let props_put_warning = w.props_put_warning.clone();
             let mut parts = req.path.splitn(2, '?');
             let path = unescape_route_chars(parts.next().unwrap_or(""));
             let query = parts.next().unwrap_or("").to_string();
@@ -4793,7 +4797,9 @@ mod m9_verb_admin_tests {
                         match body.get("dataProperties") {
                             Some(arr) => {
                                 rec.props = arr.clone();
-                                (204, String::new(), Vec::new())
+                                let header =
+                                    props_put_warning.map(|v| format!("restact-warning: {v}\r\n")).unwrap_or_default();
+                                (204, header, Vec::new())
                             }
                             None => problem_reply(400, "props body must be {\"dataProperties\": [...]}"),
                         }
@@ -5344,6 +5350,43 @@ mod m9_verb_admin_tests {
             "the declarations must reach the host as the dataProperties object"
         );
         assert_eq!(world.lock().unwrap().verbs[ROUTE].props, props);
+    }
+
+    async fn set_props_with_warning(warning: Option<&str>) -> CallToolResult {
+        let mut world = AdminWorld::new();
+        world.props_put_warning = warning.map(str::to_string);
+        let (host, _) = admin_host(world).await;
+        let srv = server(&host.url, true, true);
+        bounded(srv.call_admin_tool_impl(
+            admin_tools::SET_VERB_PROPS,
+            args(json!({"object": "demo", "verb": "shout", "dataProperties": [{"name": "note"}]})),
+            None,
+        ))
+        .await
+        .unwrap()
+    }
+
+    async fn set_verb_props_carries_the_overlap_warning_and_is_unchanged_without_one() {
+        let plain = set_props_with_warning(None).await;
+        assert!(sc(&plain).get("warnings").is_none(), "{:?}", sc(&plain));
+
+        let warned = set_props_with_warning(Some("property-overlap")).await;
+        assert_ne!(warned.is_error, Some(true), "{}", text(&warned));
+        assert_eq!(sc(&warned)["warnings"], json!(["property-overlap"]), "{:?}", sc(&warned));
+        assert_eq!(warned.content.len(), plain.content.len() + 1, "{}", text(&warned));
+        assert!(
+            text(&warned).contains("Warning: ") && text(&warned).contains("propertyOverlaps"),
+            "the text names where the overlaps are listed: {}",
+            text(&warned)
+        );
+    }
+
+    async fn set_verb_props_does_not_echo_an_unknown_warning() {
+        for value in ["pwned-unknown", "\"property-overlap;pwned\"", "property-overlap;note=pwned"] {
+            let result = set_props_with_warning(Some(value)).await;
+            let all = format!("{} {:?}", text(&result), sc(&result));
+            assert!(!all.contains("pwned"), "{value}: {all}");
+        }
     }
 
     /// The tool's `dataProperties` is an ARRAY of declarations; anything else is refused up front
@@ -6401,6 +6444,8 @@ mod m9_verb_admin_tests {
         set_verb_policy_refuses_any_key_but_read_execute_write_and_an_empty_policy().await;
         set_verb_props_puts_the_declarations_array().await;
         set_verb_props_rejects_a_non_array_and_sends_nothing().await;
+        set_verb_props_carries_the_overlap_warning_and_is_unchanged_without_one().await;
+        set_verb_props_does_not_echo_an_unknown_warning().await;
     }
 
     #[tokio::test]
