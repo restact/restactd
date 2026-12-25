@@ -450,6 +450,7 @@ workspace "restactd" "Architecture of the restactd reference server." {
         r_site_checks_store = restactd.host.site_checks -> restactd.host.store "uses" "" "Minor"
         r_site_checks_wasm_exec = restactd.host.site_checks -> restactd.host.wasm_exec "uses"
         r_sse_lib = restactd.host.sse -> restactd.host.lib "uses" "" "Minor"
+        r_sse_site_checks = restactd.host.sse -> restactd.host.site_checks "uses" "" "Minor"
         r_store_object_log = restactd.host.store -> restactd.host.object_log "uses" "" "Minor"
         r_store_policy = restactd.host.store -> restactd.host.policy "uses"
         r_store_sync = restactd.host.store -> restactd.host.sync "uses" "" "Minor"

@@ -18,6 +18,8 @@ const MAX_CHECK_TIME_MS: u32 = 30_000;
 /// What this server serves, which decides the kinds a check has to name in `skip`.
 #[derive(Clone, Copy)]
 pub(crate) struct Served {
+    /// No kind depends on it: events are judged, so a host that sends none asks the same of a check.
+    #[allow(dead_code)]
     pub(crate) events: bool,
     pub(crate) process_isolation: bool,
 }
@@ -145,7 +147,7 @@ impl SiteRegistry {
                 .to_string());
         }
         for (i, rule) in list.iter().enumerate() {
-            let missing = unskipped(rule, served);
+            let missing = unskipped(rule);
             if !missing.is_empty() {
                 let why = format!("no check sees these results yet, so name them in Hook::skip: {missing}");
                 return Err(refusal(i, rule, &why));
@@ -160,13 +162,7 @@ impl SiteRegistry {
         // Split as the engine splits it. The alias was joined where the request named a route; a hook or a custom route
         // never joins, so a second join here would miss an object named `:x`.
         let (path, verb) = split_route(route);
-        let mut node = &self.root;
-        let mut matched = vec![node];
-        for segment in split_segments(path) {
-            let Some(next) = node.below.get(segment) else { break };
-            node = next;
-            matched.push(node);
-        }
+        let matched = self.along(path);
         let read = (bare_read && verb == "list").then_some("get");
         let mut rules = Vec::new();
         for node in matched.iter().rev() {
@@ -181,6 +177,27 @@ impl SiteRegistry {
             rules.extend(routes.iter().chain(&node.under).filter_map(|&i| self.rules.get(i).map(|r| (i, r))));
         }
         (!rules.is_empty()).then_some(Covering { rules, extra: self.extra })
+    }
+
+    /// The rules of the `under` scopes that hold `path`: all that reaches what has no verb, such as a topic. A `:` in
+    /// `path` is part of a segment.
+    pub(super) fn covering_under(&self, path: &str) -> Option<Covering<'_>> {
+        let matched = self.along(path);
+        let under = matched.iter().rev().flat_map(|node| &node.under);
+        let rules: Vec<_> = under.filter_map(|&i| self.rules.get(i).map(|r| (i, r))).collect();
+        (!rules.is_empty()).then_some(Covering { rules, extra: self.extra })
+    }
+
+    /// The nodes of the tree that `path` passes, the root first.
+    fn along(&self, path: &str) -> Vec<&Node> {
+        let mut node = &self.root;
+        let mut matched = vec![node];
+        for segment in split_segments(path) {
+            let Some(next) = node.below.get(segment) else { break };
+            node = next;
+            matched.push(node);
+        }
+        matched
     }
 
     /// Whether a listing under `prefix` can hold a value that a rule covers: an `under` scope or a `:get` route on
@@ -330,14 +347,11 @@ fn segments(path: &str) -> Result<Vec<String>, &'static str> {
 }
 
 /// The kinds `rule` can reach, this server serves and no hook can see yet, that the check does not skip.
-fn unskipped(rule: &Registration, served: Served) -> String {
-    let Registered::Check(hook) = &rule.hook else { return String::new() };
-    [(Skip::Actions, "actions", true), (Skip::Events, "events", rule.scope.subtree && served.events)]
-        .into_iter()
-        .filter(|(kind, _, reached)| *reached && !hook.skips.contains(kind))
-        .map(|(_, name, _)| name)
-        .collect::<Vec<_>>()
-        .join(", ")
+fn unskipped(rule: &Registration) -> &'static str {
+    match &rule.hook {
+        Registered::Check(hook) if !hook.skips.contains(&Skip::Actions) => "actions",
+        _ => "",
+    }
 }
 
 /// One line naming the entry, whatever it holds.
