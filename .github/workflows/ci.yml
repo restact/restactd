@@ -920,6 +920,13 @@ jobs:
           RESTACT_PG_ALLOW_PLAINTEXT: "1"
           RESTACT_TEST_REQUIRE_PG: "1"
         run: cargo test -p restactd --features postgres --test boot_config -- webhook_durable_store_boot
+      # A site check refuses a stored read on the PostgreSQL store too; the variables keep the cell from skipping.
+      - name: Site check on a stored read on PostgreSQL
+        env:
+          RESTACT_DATABASE_URL: postgres://postgres:restact@127.0.0.1:5432/restact
+          RESTACT_PG_ALLOW_PLAINTEXT: "1"
+          RESTACT_TEST_REQUIRE_PG: "1"
+        run: cargo test -p restactd --features postgres --test site_checks_2373 -- a_stored_read_is_judged_on_postgresql
       # The two-node test deploys the JS counter/whoami verbs, so the JS runner TCB
       # must be built first (cargo-component, installed above).
       - name: Build JS runner (TCB)

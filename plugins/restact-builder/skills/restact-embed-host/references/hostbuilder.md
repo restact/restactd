@@ -74,11 +74,13 @@ Rules on what leaves an address. Full text and an example: `docs/building-applic
 
 - `Scope::route("club/rules:pick")` / `Scope::under("club")` / `Scope::under("/")`: concrete, written without `/act`, matched
   on the called address (deeper addresses included, whose text the caller chooses).
-- A check judges function results and raised errors (`fn(&SiteResult) -> bool` or `Result<bool, E>`). Every other kind the scope
-  can reach must be named in `Hook::skip` (`Actions`, `Responses`, `Objects`, `Listings`, `Events`) and is then unchecked.
+- A check judges function results, raised errors and stored objects on a plain read (`GET`, `HEAD`, MCP `get_object`; JSON and
+  binary; route `<path>:get`), as `fn(&SiteResult) -> bool` or `Result<bool, E>`. Every other kind the scope can reach must be
+  named in `Hook::skip` (`Actions`, `Responses`, `Listings`, `Events`) and is then unchecked. `Skip::Objects` and `Skip::Errors`
+  are optional.
 - `prepare` takes an uploaded, caller-running function that is not an HTTP verb and answers `application/json`, alone or with an unquoted `charset=utf-8`; it may `read` one member once, replace the
   input and set `max_bytes`; `None` refuses.
-- Refusal = `422` `result-refused`; hook failure = `500`; late = `504`; oversize prepared input = `413`.
+- Refusal = `422` `result-refused`; hook failure = `500`; late = `504` (a stored read's checks have 2,000 ms); oversize prepared input = `413`.
 - Hooks block the call's thread, cannot be interrupted, must not call the server, are charged to no quota.
 - Refuses to start under `RESTACT_ISOLATION=process`.
 
@@ -146,6 +148,7 @@ rc.caller() -> &Principal           // the host-verified caller (anonymous with 
 RouteResponse::ok(content_type, body) / ::json(body) / ::status(code, msg)
              .with_header(name, value)                          // builder style
 RouteError::new(status: u16, detail: impl Into<String>)         // -> application/problem+json, restact_code `route-error`
+          .with_code(code)                                       // a registered restact_code instead, e.g. "not-found"; an unregistered name, `application-error`, `cancelled` or `request-in-flight` is sent as `route-error`, with a warning in the log
 ```
 
 `RouteExecutor` (`rc.exec`) exposes `object_get` / `object_put` / `object_get_blob` /

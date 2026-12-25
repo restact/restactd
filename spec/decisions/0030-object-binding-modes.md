@@ -176,3 +176,9 @@ credential for the owner's subject does not cover writing the object. Either one
 is `503`, like a fault reading the owner. Rollback keeps its exemption from the ownership
 requirement ([ADR-0089](0089-verb-deployment-history.md)) and gets no write check either: it can only
 rebind code already recorded in the route's history.
+
+## Amendment (2026-12-24): symmetric teardown
+
+Accepted by Christopher Byrd, 2026-12-24.
+
+A DELETE of a path that holds no object, in a coupled mode, removes the verbs still anchored there when the caller may manage every one of them; otherwise it answers 404.
