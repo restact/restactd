@@ -428,7 +428,8 @@ async fn the_row_past_a_full_page_is_judged_only_for_a_filter_and_a_refused_one_
     assert!(r.json.get("nextPageToken").is_none(), "the refused row shows as a token: {}", r.text);
 }
 
-/// A full page has no row to get past, so a late one past it is judged again.
+/// A full page has no row to get past, so a late one past it is judged again. It is the last match: any later one
+/// would give the token by itself.
 #[tokio::test]
 async fn a_late_row_past_a_full_page_is_on_the_next_page() {
     let (log, late) = (Log::default(), AtomicUsize::new(0));
@@ -438,8 +439,11 @@ async fn a_late_row_past_a_full_page_is_on_the_next_page() {
         }
         true
     });
-    let got = pages(&world(b), "pageSize=1&filter=colour=red").await.concat();
-    assert_eq!(got, PATHS.map(|p| row(p, Value::Null)));
+    let site = host(b);
+    put(&site, "pets/ada", pet("ada"));
+    put(&site, "pets/bel", pet("bel"));
+    let got = pages(&site, "pageSize=1&filter=colour=red").await;
+    assert_eq!(got, ["pets/ada", "pets/bel"].map(|p| vec![row(p, Value::Null)]));
 }
 
 #[tokio::test]
