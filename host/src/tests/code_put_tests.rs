@@ -705,6 +705,54 @@ async fn if_match_star_admits_a_write_over_a_lost_source_or_component() {
     c.done();
 }
 
+/// A caller who may not manage the verb gets the same refusal whether its code is sound or lost.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_stranger_learns_nothing_of_a_lost_source_or_component() {
+    if !runner_built() {
+        return;
+    }
+    let mut c = Check::default();
+    let bob = token("bob");
+    for (kind, old, mid) in [("source", script("old"), script("mid")), ("component", component(1), component(2))] {
+        let dir = tempfile::tempdir().unwrap();
+        let fx = Fx::on(Backend::ALL[0], dir.path());
+        fx.deploy(&old).await;
+        fx.must_put(&mid).await;
+        let tag = fx.code_tag().await;
+        let back = rollback_to(&fx.history(VERB).await["history"][0]);
+        let up = component(3);
+        let mut seen: Vec<Vec<(StatusCode, Option<String>, String)>> = Vec::new();
+        for lost in [false, true] {
+            if lost {
+                lose_code(dir.path(), &tag, kind);
+            }
+            let mut answers = Vec::new();
+            for sent in [None, Some("*"), Some(tag.as_str())] {
+                let guard: Vec<(&str, &str)> = sent.map(|t| ("if-match", t)).into_iter().collect();
+                let mut json = guard.clone();
+                json.push(("content-type", "application/json"));
+                let code = format!("/act/{VERB}/code");
+                let rollback = format!("/act/{VERB}/rollback");
+                for r in [
+                    fx.put_as(Some(&bob), &up, sent).await,
+                    fx.call("DELETE", &code, Some(&bob), &guard, b"").await,
+                    fx.call("POST", &rollback, Some(&bob), &json, back.as_bytes()).await,
+                    fx.call("GET", &code, Some(&bob), &[], b"").await,
+                ] {
+                    let vary = r.headers.get(header::VARY).map(|v| v.to_str().unwrap().to_string());
+                    c.that(r.status == StatusCode::FORBIDDEN, || {
+                        format!("{kind}, lost {lost}, If-Match {sent:?}: want 403, got {}", r.status)
+                    });
+                    answers.push((r.status, vary, r.text()));
+                }
+            }
+            seen.push(answers);
+        }
+        c.that(seen[0] == seen[1], || format!("{kind}: the stranger's answers change when the code is lost"));
+    }
+    c.done();
+}
+
 /// With its source lost, a script verb has no code tag: no tag in `If-Match` admits a write, and an unguarded
 /// upload replaces it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
