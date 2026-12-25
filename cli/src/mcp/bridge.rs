@@ -7954,7 +7954,7 @@ mod verb_conditional_tests {
     }
 
     async fn get_verb_returns_the_facet_etags_under_the_token() {
-        let host = etag_host(&[TOKEN], Some("\"props-1\"")).await;
+        let host = etag_host(&[TOKEN, "data-properties"], Some("\"props-1\"")).await;
         let result = get_verb_result(&host).await;
         assert_ne!(result.is_error, Some(true), "{}", text(&result));
         let sc = result.structured_content.clone().unwrap_or(Value::Null);
@@ -7962,7 +7962,7 @@ mod verb_conditional_tests {
     }
 
     async fn get_verb_omits_a_facet_whose_get_returned_no_etag() {
-        let host = etag_host(&[TOKEN], None).await;
+        let host = etag_host(&[TOKEN, "data-properties"], None).await;
         let sc = get_verb_result(&host).await.structured_content.unwrap_or(Value::Null);
         assert!(sc["etags"].get("props").is_none(), "{sc}");
         assert_eq!(sc["etags"]["policy"], json!("\"pol-1\""), "{sc}");
@@ -8009,6 +8009,18 @@ mod verb_conditional_tests {
         deploy_verb_if_none_match_without_the_token_is_refused_and_nothing_is_written().await;
         deploy_verb_if_none_match_other_than_star_is_invalid_params().await;
         if_none_match_is_refused_on_every_other_tool().await;
+    }
+
+    #[tokio::test]
+    async fn get_verb_sends_no_props_read_to_a_host_without_data_properties() {
+        let host = etag_host(&[TOKEN], Some("\"props-1\"")).await;
+        let sc = get_verb_result(&host).await.structured_content.unwrap_or(Value::Null);
+        // The other facet reads went out, so the absence below is not a call that never ran.
+        assert_eq!(sc["etags"]["policy"], json!("\"pol-1\""), "{sc}");
+        let paths: Vec<String> = host.requests().iter().map(|r| r.path.clone()).collect();
+        assert!(!paths.iter().any(|p| p.ends_with("/props")), "{paths:?}");
+        assert!(sc.get("props").is_none() && sc.get("propsUnreadable").is_none(), "{sc}");
+        assert!(sc["etags"].get("props").is_none(), "{sc}");
     }
 
     #[tokio::test]
@@ -8380,8 +8392,7 @@ mod m10_provenance_tests {
         r.structured_content.unwrap_or(Value::Null)["propsUnreadable"].as_str().unwrap_or("").to_string()
     }
 
-    /// Without `data-properties` the bridge never reads `:props`; with only
-    /// `verb-conditional-requests` it still does, for the validator. A `meta` member named
+    /// Without `data-properties` the bridge never reads `:props`, whatever else the host offers. A `meta` member named
     /// `policy` or `props` is never overwritten: the facet read lands under `<name>Facet`.
     async fn get_verb_reads_props_only_when_offered_and_never_overwrites_meta() {
         let hits = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
@@ -8423,10 +8434,10 @@ mod m10_provenance_tests {
         assert_eq!(body["policy"], json!("from-meta"), "{body}");
         assert_eq!(body["policyFacet"]["owner"], json!("sub:wiz"), "{body}");
 
-        let cond = mk(&["object-policy-read", "verb-conditional-requests"], hits.clone()).await;
+        let cond = mk(&["object-policy-read", "verb-conditional-requests", "data-properties"], hits.clone()).await;
         hits.lock().unwrap().clear();
         let body = call(cond.url.clone()).await;
-        assert!(hits.lock().unwrap().iter().any(|p| p.ends_with("/props")), "validator read missing");
+        assert!(hits.lock().unwrap().iter().any(|p| p.ends_with("/props")), "props read missing");
         assert_eq!(body["props"], json!("from-meta"), "{body}");
         assert_eq!(body["propsFacet"]["dataProperties"], json!([]), "{body}");
     }
@@ -9620,6 +9631,68 @@ mod tool_name_pin_tests {
             an_unknown_junk_tool_name_does_not_wake_a_listen_stream(),
             the_bare_name_of_a_newly_contested_route_wakes_a_listen_stream_at_most_once_a_second(),
         );
+    }
+}
+
+#[cfg(test)]
+mod stalled_listener_tests {
+    use super::*;
+    use crate::mcp::listen::{MAX_LISTENERS, SEND_TIMEOUT};
+    use rmcp::ServiceExt as _;
+    use std::time::Duration;
+    use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader};
+
+    /// A client that stops reading loses its stream after `SEND_TIMEOUT`, and delays no notify.
+    #[tokio::test(start_paused = true)]
+    async fn a_listener_that_stops_reading_frees_its_slot_after_the_send_timeout() {
+        let server = BridgeServer::new(
+            vec![HostClient::new("http://127.0.0.1:1", None).unwrap()],
+            vec!["default".to_string()],
+            false,
+            true,
+            true,
+            None,
+            vec![None],
+            vec![true],
+            crate::mcp::foreign::ForeignActions::Allow,
+        );
+        let listeners = server.listeners.clone();
+        // Every slot but one, so `is_full` says whether the stream under test still holds its own.
+        let _others: Vec<_> = (1..MAX_LISTENERS).filter_map(|_| listeners.acquire()).collect();
+
+        // Smaller than one notification, so the first one the client does not read blocks.
+        let (client, served) = tokio::io::duplex(64);
+        let running = tokio::spawn(async move { server.serve(served).await.unwrap().waiting().await });
+        let (read, mut write) = tokio::io::split(client);
+        let listen = serde_json::json!({"jsonrpc": "2.0", "id": 1, "method": "subscriptions/listen", "params": {
+            "_meta": {
+                "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+                "io.modelcontextprotocol/clientCapabilities": {},
+                "io.modelcontextprotocol/clientInfo": {"name": "stalled", "version": "0"},
+            },
+            "notifications": {"toolsListChanged": true},
+        }});
+        write.write_all(format!("{listen}\n").as_bytes()).await.unwrap();
+        let mut read = BufReader::new(read);
+        let mut ack = String::new();
+        tokio::time::timeout(Duration::from_secs(1), read.read_line(&mut ack)).await.unwrap().unwrap();
+        assert!(ack.contains("notifications/subscriptions/acknowledged"), "{ack}");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        assert!(listeners.is_full(), "the stream holds the last slot");
+
+        // The client reads nothing from here on.
+        let stalled_at = tokio::time::Instant::now();
+        for _ in 0..3 {
+            listeners.notify_tools_list_changed();
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(stalled_at.elapsed(), Duration::from_millis(30), "notify waited on the stream");
+        tokio::time::sleep_until(stalled_at + SEND_TIMEOUT - Duration::from_millis(100)).await;
+        assert!(listeners.is_full(), "the stream was dropped before SEND_TIMEOUT");
+        tokio::time::sleep_until(stalled_at + SEND_TIMEOUT + Duration::from_millis(100)).await;
+        assert!(!listeners.is_full(), "the stalled stream still holds its slot");
+        listeners.notify_tools_list_changed();
+        running.abort();
     }
 }
 
@@ -11008,8 +11081,9 @@ mod non_json_reply_tests {
 
     const DISCOVERY: &str = "/.well-known/restact";
     const BINARY: &[u8] = b"\xff\xfe\x00BINARY-MARKER";
-    const FEATURES: [&str; 10] = [
+    const FEATURES: [&str; 11] = [
         "binary-values",
+        "data-properties",
         "verb-private-default",
         "verb-conditional-requests",
         "conditional-requests",

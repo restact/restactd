@@ -12,6 +12,8 @@ mod call_function_input;
 mod call_kind_conflict;
 mod call_unlisted_probe;
 mod client_core;
+mod config_lock;
+mod config_symlink;
 mod deploy_calls_encoding;
 mod deploy_kind_required;
 mod deploy_lib;

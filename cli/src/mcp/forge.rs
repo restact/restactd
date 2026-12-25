@@ -1054,7 +1054,7 @@ fn deploy_success_result(
         )
     } else if gated {
         format!(
-            "Deployed '{route}' to the REST:ACT host. It is reachable by {} only: a call \
+            "Deployed '{route}' to the REST:ACT host. It is reachable by {}: a call \
              without a valid signature is refused at the host, so it is not an MCP tool.",
             tools::SIGNED_DELIVERIES_ONLY
         )
@@ -2923,6 +2923,21 @@ mod m9_deploy_tests {
         );
         assert!(w.iter().any(|x| x.as_str().is_some_and(|s| s.starts_with("line one") && s.contains("line two"))));
         assert!(w.iter().any(|x| x.as_str().is_some_and(|s| s.starts_with("xxx"))));
+    }
+
+    #[tokio::test]
+    async fn a_verify_gated_deploy_says_once_that_only_signed_deliveries_reach_it() {
+        let h = host_for(webhook_features(World::absent())).await;
+        let (res, _) =
+            deploy(&h, json!({"kind": "action", "http": true, "verify": "github", "verify_secret": SECRET_REF})).await;
+        let text = all_text(&res);
+        assert!(
+            text.contains(
+                "It is reachable by signed deliveries only: a call without a valid signature is refused at the \
+                 host, so it is not an MCP tool."
+            ),
+            "{text}"
+        );
     }
 
     #[tokio::test]

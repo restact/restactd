@@ -144,7 +144,8 @@ pub enum GrantError {
     Server {
         status: u16,
     },
-    /// The host's own error code, when it sent a short one; never its free text, which could echo a secret.
+    /// The host's own error code, when it sent a short one, then any [`bound_by_lines`]; never its free
+    /// text, which could echo a secret.
     Refused {
         status: u16,
         detail: String,
@@ -160,8 +161,6 @@ pub enum GrantError {
         context: String,
         path: String,
     },
-    /// The host revoked the grant but its local copy could not be removed.
-    RevokedKept(String),
     Usage(String),
 }
 
@@ -173,11 +172,9 @@ impl GrantError {
             GrantError::Refused { status, .. } => exit::for_http_status(*status),
             GrantError::Unsupported { .. } => exit::UNSUPPORTED,
             GrantError::Transport(_) => exit::TRANSPORT,
-            GrantError::Plaintext(_)
-            | GrantError::Store(_)
-            | GrantError::RevokedKept(_)
-            | GrantError::LockTimeout { .. }
-            | GrantError::Usage(_) => exit::USAGE,
+            GrantError::Plaintext(_) | GrantError::Store(_) | GrantError::LockTimeout { .. } | GrantError::Usage(_) => {
+                exit::USAGE
+            }
         }
     }
 }
@@ -213,7 +210,6 @@ impl fmt::Display for GrantError {
                 "timed out waiting for the lock on the grant for context {context} ({path}); another restact process is refreshing it"
             ),
             GrantError::Transport(m)
-            | GrantError::RevokedKept(m)
             | GrantError::Plaintext(m)
             | GrantError::Store(m)
             | GrantError::Usage(m) => f.write_str(m),
@@ -254,10 +250,6 @@ impl Pending {
 /// Where a context's grant record lives.
 pub trait SecretStore: Send + Sync {
     fn load(&self, context: &str) -> Result<Option<GrantRecord>, GrantError>;
-    /// The record without its secret, for callers that never use it, so a Keychain store asks for nothing.
-    fn load_meta(&self, context: &str) -> Result<Option<GrantRecord>, GrantError> {
-        self.load(context)
-    }
     /// Durable: temp file, fsync, rename, fsync the directory.
     fn save(&self, context: &str, record: &GrantRecord) -> Result<(), GrantError>;
     /// [`SecretStore::save`] that other processes see at once but that is durable only after
@@ -364,31 +356,10 @@ impl SecretStore for FileStore {
 
     fn lock(&self, context: &str, wait: Duration) -> Result<Lock, GrantError> {
         let path = self.lock_path(context)?;
-        config::ensure_dir(&self.dir).map_err(|e| GrantError::Store(format!("{e:#}")))?;
-        let mut opts = std::fs::OpenOptions::new();
-        opts.read(true).write(true).create(true).truncate(false);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            opts.mode(0o600).custom_flags(rustix::fs::OFlags::NOFOLLOW.bits() as i32);
-        }
-        let file = opts.open(&path).map_err(|e| store_err(&path, e))?;
-        let deadline = Instant::now() + wait;
-        loop {
-            match file.try_lock() {
-                Ok(()) => return Ok(Lock(file)),
-                Err(std::fs::TryLockError::WouldBlock) => {
-                    let left = deadline.saturating_duration_since(Instant::now());
-                    if left.is_zero() {
-                        return Err(GrantError::LockTimeout {
-                            context: context.to_string(),
-                            path: path.display().to_string(),
-                        });
-                    }
-                    std::thread::sleep(left.min(Duration::from_millis(20)));
-                }
-                Err(std::fs::TryLockError::Error(e)) => return Err(store_err(&path, e)),
-            }
+        match config::lock_file(&path, wait) {
+            Ok(Some(file)) => Ok(Lock(file)),
+            Ok(None) => Err(GrantError::LockTimeout { context: context.to_string(), path: path.display().to_string() }),
+            Err(e) => Err(GrantError::Store(format!("{e:#}"))),
         }
     }
 }
@@ -449,10 +420,6 @@ impl<V: SecretVault> KeychainStore<V> {
 }
 
 impl<V: SecretVault> SecretStore for KeychainStore<V> {
-    fn load_meta(&self, context: &str) -> Result<Option<GrantRecord>, GrantError> {
-        self.files.load(context)
-    }
-
     fn load(&self, context: &str) -> Result<Option<GrantRecord>, GrantError> {
         let Some(mut rec) = self.files.load(context)? else {
             return Ok(None);
@@ -629,9 +596,6 @@ impl PlatformStore {
 impl SecretStore for PlatformStore {
     fn load(&self, context: &str) -> Result<Option<GrantRecord>, GrantError> {
         self.inner().load(context)
-    }
-    fn load_meta(&self, context: &str) -> Result<Option<GrantRecord>, GrantError> {
-        self.inner().load_meta(context)
     }
     fn save(&self, context: &str, record: &GrantRecord) -> Result<(), GrantError> {
         self.inner().save(context, record)
@@ -1195,27 +1159,6 @@ pub async fn revoke(url: &str, bearer: &str, grant_id: &str, allow_plaintext: bo
     }
 }
 
-/// Revoke the grant a context holds, then drop its local state; on any other outcome the local
-/// state stays so the user can retry.
-pub async fn remove(
-    store: &dyn SecretStore,
-    context: &str,
-    bearer: &str,
-    allow_plaintext: bool,
-) -> Result<Revoked, GrantError> {
-    let rec = store
-        .load_meta(context)?
-        .ok_or_else(|| GrantError::Usage(format!("no grant is stored for context {context}")))?;
-    let r = revoke(&rec.url, bearer, &rec.grant_id, allow_plaintext).await?;
-    store.delete(context).map_err(|e| {
-        GrantError::RevokedKept(format!(
-            "grant {} was revoked on the host; only its local copy for context {context} remains: {e}",
-            rec.grant_id
-        ))
-    })?;
-    Ok(r)
-}
-
 // ---- HTTP -----------------------------------------------------------------------------------
 
 struct Answer {
@@ -1320,12 +1263,45 @@ fn error_code(body: &[u8]) -> Option<String> {
         .map(str::to_string)
 }
 
-/// The error for a non-2xx answer. Only the host's code is repeated, never its free text.
+/// The most `restact_bound_by` entries shown, the host's own cap.
+const BOUND_BY_MAX: usize = 16;
+/// Far longer than any host's grant id, so an entry cannot flood the terminal.
+const BOUND_ID_MAX: usize = 128;
+
+/// One line for each well-formed `restact_bound_by` entry of a `delegation-bound` refusal, or
+/// nothing. Only an id of route shape and a whole number are taken from the server.
+pub fn bound_by_lines(problem: &Value) -> String {
+    if ["error", "restact_code"].iter().all(|k| problem.get(k).and_then(Value::as_str) != Some("delegation-bound")) {
+        return String::new();
+    }
+    let Some(entries) = problem.get("restact_bound_by").and_then(Value::as_array) else {
+        return String::new();
+    };
+    entries
+        .iter()
+        .filter_map(|e| {
+            let id = e.get("id").and_then(Value::as_str)?;
+            let expires = e.get("expires_at").and_then(Value::as_u64)?;
+            (id.len() <= BOUND_ID_MAX && valid_grant_id(id))
+                .then(|| format!("\n  bound by grant {id}, which expires {}", crate::output::utc(expires)))
+        })
+        .take(BOUND_BY_MAX)
+        .collect()
+}
+
+/// The error for a non-2xx answer. Only the host's code and the grants that bind the caller are
+/// repeated, never its free text.
 fn answer_error(a: &Answer) -> GrantError {
     match a.status {
         429 => GrantError::RateLimited { retry_after_secs: a.retry_after },
         501 => GrantError::Refused { status: 501, detail: String::new() },
         500..=599 => GrantError::Server { status: a.status },
-        s => GrantError::Refused { status: s, detail: error_code(&a.body).unwrap_or_default() },
+        s => {
+            let mut detail = error_code(&a.body).unwrap_or_default();
+            if let Ok(problem) = serde_json::from_slice::<Value>(&a.body) {
+                detail.push_str(&bound_by_lines(&problem));
+            }
+            GrantError::Refused { status: s, detail }
+        }
     }
 }

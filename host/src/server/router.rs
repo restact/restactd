@@ -310,7 +310,8 @@ pub(crate) fn build_router_assembled(
     // change). A path that collides with a built-in route panics at build time (an
     // embedder error, surfaced loudly).
     for spec in custom_routes {
-        router = router.route(&spec.path, custom_route_handler(spec.method, spec.handler));
+        let path = spec.path.clone();
+        router = router.route(&path, custom_route_handler(spec));
     }
     // The optional remote MCP facet (ADR-0093): a no-op when `state.mcp_enabled`
     // is false (the default) — added at the same point as the custom routes
