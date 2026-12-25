@@ -242,6 +242,15 @@ read and write via the `object` interface.
 
 Under strict object binding (`service.objectBinding`), `DELETE` also removes every verb anchored at the object: those bound to it and the `{id}` patterns beneath it. For each of them it needs what `DELETE /act/<verb>/code` needs, that is `manage` on the verb, ownership of the object and write access to it. Otherwise the whole delete is refused `403`, or `404` for a caller who may not read the object, and the refusal names a verb only if the caller's discovery shows it. While the delete would remove a verb that runs as its owner (`runs_as=owner`) or has the invoker grant, it is refused `409` `object-binding` and removes nothing. `restact_blocking_verbs` lists those verbs, sorted, at most 16; an array of 16 may be incomplete. Delete each with `DELETE /act/<verb>/code`, then the object. Other verbs, lifecycle hooks and verify-gated verbs included, go with the object. No parameter or switch lets the `DELETE` remove an elevated verb.
 
+The object and its verbs' `shared` values are removed first, in one step, and then its verbs. If the store fails on the way the answer is `503`: either no object or verb
+was removed, or the object is gone and any verb not yet removed is still deployed. Repeat the `DELETE` to remove those.
+When it is a verb that could not be removed, the `onDelete` hook still runs, once. At a path that holds no object the
+`DELETE` removes the verbs still bound there and needs only `manage` on each; without it on every one of them the
+answer is `404`. The `409` above applies there too: create the object again, delete each listed verb, then delete the
+object.
+
+Objects below the deleted one stay.
+
 #### Refusing the cascade (`delete-refuse-cascade`)
 
 `DELETE /act/<obj>?_cascade=refuse` asks that no verb be removed with the object. While the delete would remove any
@@ -385,7 +394,8 @@ curl localhost:8080/act/users/alice/avatar            # -> the PNG bytes (image/
   The response is **privately cacheable**: `Cache-Control: private, max-age=3600` +
   `Vary: Authorization` (blob reads are ACL-gated per principal, so only a browser cache may hold
   them, keyed on the bearer token; the `ETag` makes staleness harmless and the `304`
-  refreshes both headers).
+  refreshes both headers). Where a [site check](building-applications.md#site-checks) rule covers the read, it is
+  `Cache-Control: private, no-cache` instead.
   Internally the bytes live in the dedup'd blob store and the object keeps a tiny
   `$blob`/`$blob-type`/`$blob-size` reference, so the per-object caps count the reference, not the
   media. A binary write that would take the object's properties and the reference together over a cap is refused
@@ -1188,7 +1198,7 @@ the presentation verbs in [the REST:ACT specification](https://github.com/restac
 ## Cross-cutting semantics
 
 An embedding application may register [site checks](building-applications.md#site-checks) on addresses. An answer from a covered
-verb or object is `private` or stricter in `Cache-Control` (verb properties and the listing `GET /act` are not marked), a function result or raised error it refuses is `422` `result-refused`, and
+verb or object is `private` or stricter in `Cache-Control` (verb properties and the listing `GET /act` are not marked), a function result, raised error or plainly read stored object it refuses is `422` `result-refused`, and
 a response carries no `Restact-Read-Set` where the application replaced a function's input. Discovery does not advertise them.
 
 A route that resolves to no verb definition answers `404` with `restact_code` `verb-not-deployed` and
@@ -1291,7 +1301,7 @@ Errors use `application/problem+json` with REST:ACT extension members (`restact_
 | `413` | request content over a size cap (`payload-too-large`, for a module and for any request body, including one the HTTP layer rejects) or an object over its per-object cap (`object-too-large`) |
 | `414` | the request target (path and query) is over 64 KiB; the response has no body. A proxy in front can also answer it, at a lower limit |
 | `415` | unsupported source language |
-| `422` | source upload failed the compile-only syntax check (`invalid-source`), or a script raised an error at invoke that it did not catch (`script-error`; see [a failed verb's runtime message](reference/errors.md#a-failed-verbs-runtime-message)), or a verb returned a host-reserved code it may not raise (anything but `invalid-input`, `forbidden`, `not-found` and `conflict`), answered `invalid-input` with the attempted code in the detail, or an embedding application's [site check](building-applications.md#site-checks) refused the result (`result-refused`) |
+| `422` | source upload failed the compile-only syntax check (`invalid-source`), or a script raised an error at invoke that it did not catch (`script-error`; see [a failed verb's runtime message](reference/errors.md#a-failed-verbs-runtime-message)), or a verb returned a host-reserved code it may not raise (anything but `invalid-input`, `forbidden`, `not-found` and `conflict`), answered `invalid-input` with the attempted code in the detail, or an embedding application's [site check](building-applications.md#site-checks) refused the result or a stored object (`result-refused`) |
 | `429` | quota / rate / fuel budget exhausted, a deploy or code write that would create a verb past the owner's verb cap or a schedule or subscription past the per-tenant registration cap (`quota`, no `Retry-After`; delete one), or the caller already has its maximum number of verbs executing or object reads (data-plane `GET`/`HEAD`, the facet's `get_object`) running, or of in-flight `Idempotency-Key` requests, or its share of the keyed calls and `respond-async` starts a node is starting (`Retry-After: 1`, after a wait of a second; nothing was claimed), or of schedule and subscription creates and deletes (`Retry-After: 1`), or, under authentication, an unauthenticated caller's share of the request slots or of the body budget is full (`Retry-After: 1`; nothing was done) |
 | `431` | the request line plus headers are over 128 KiB, or there are more than 100 header fields; the response has no body and the connection closes. A proxy in front can also answer it, at a lower limit |
 | `500` | the guest trapped (`trap`; `detail` is a fixed sentence, see [a failed verb's runtime message](reference/errors.md#a-failed-verbs-runtime-message)), a binary value's `$blob` reference is dangling or corrupt (`internal`), the script runner failed, including while validating an upload with an error that does not describe the source (`internal`; only a syntax error, or the parse exhausting its limits, is `422 invalid-source`), a host fault that is not the store, such as a failed task (`internal`), a stored verb no longer links against this host (`verb-unlinkable`), a stored component's first use could not be compiled within this host's compile limits (`internal`; a repeat answers the same for ten minutes), or an HTTP verb's response broke a rule (`invalid-verb-response`: a refused status, header field, `Location` or content type, or a `handle` return of the wrong shape; the detail names the rule, never the verb's value) |
@@ -1398,7 +1408,8 @@ existing object.
 `DELETE /act/<obj>` follows the same rule, evaluated in the delete's critical section after the existence
 and delete-authority checks: `If-Match` with a stale validator is `412` and the object stays, a binary
 value compares against the tag `GET` serves, repeated `If-Match` lines combine, and
-`If-None-Match: *` on an existing object is `412`. An absent object is `404`, and a caller who may not
+`If-None-Match: *` on an existing object is `412`. An absent object is `404` (strict object binding can still remove
+verbs left at its path, but not under `If-Match`), and a caller who may not
 delete gets `403` whatever the headers say. In a coupled object-binding mode the caller's authority over
 the bound verbs is checked before the precondition, so a caller who may delete the object but not a
 verb bound to it gets `403`. The `409` `object-binding` refusal for verbs that run as their owner or have the invoker grant, or for any verb under `_cascade=refuse`, comes after the precondition, so a stale `If-Match` is `412`. `DELETE` of a secrets-mount reference accepts only `If-None-Match: *` (`412` when the reference exists); a

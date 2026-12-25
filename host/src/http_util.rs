@@ -634,7 +634,12 @@ pub(crate) fn validation_internal_problem(verb: &str, detail: &str) -> Response 
 }
 
 pub(crate) fn json_response(status: StatusCode, value: serde_json::Value) -> Response {
-    let mut resp = Response::new(Body::from(serde_json::to_vec(&value).unwrap_or_default()));
+    json_bytes_response(status, serde_json::to_vec(&value).unwrap_or_default())
+}
+
+/// [`json_response`] for a body already serialized.
+pub(crate) fn json_bytes_response(status: StatusCode, body: Vec<u8>) -> Response {
+    let mut resp = Response::new(Body::from(body));
     *resp.status_mut() = status;
     resp.headers_mut().insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
     resp
