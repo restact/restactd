@@ -634,9 +634,15 @@ async fn a_held_write_of_a_set_final_member_tells_a_grantee_it_is_final() {
                 let before = state_of(&r, &slot);
                 let got = poke(&r, &on, who_, &script).await;
                 let code = if script.starts_with("remove") && !reads { "not-found" } else { "property-final" };
+                // `final` ends the invocation; the masked `not-found` is the verb's to catch.
+                let told = if code == "property-final" {
+                    got.0 == StatusCode::CONFLICT && got.1.contains(r#""restact_code":"property-final""#)
+                } else {
+                    got.0 == StatusCode::OK && got.1.starts_with(&format!("ERR:{code}:"))
+                };
                 check(
                     &mut bad,
-                    got.1.starts_with(&format!("ERR:{code}:")) && state_of(&r, &slot) == before,
+                    told && state_of(&r, &slot) == before,
                     format!("{} atomic={atomic} {who_} {script}: {got:?}", b.name),
                 );
             }

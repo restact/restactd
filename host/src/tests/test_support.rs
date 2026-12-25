@@ -26,6 +26,17 @@ const FORWARD: &[&str] = &[
     "RESTACT_REQUIRE_SDK",
 ];
 
+/// Whether `line` opens an inline module at column 0, whatever its visibility. The integration tests' twin is
+/// `opens_inline_mod` in `host/tests/common/site_pin.rs`.
+pub(crate) fn opens_inline_mod(line: &str) -> bool {
+    let decl = match line.strip_prefix("pub") {
+        Some(rest) if rest.starts_with('(') => rest.split_once(')').map_or("", |(_, d)| d).trim_start(),
+        Some(rest) => rest.trim_start(),
+        None => line,
+    };
+    decl.starts_with("mod ") && line.trim_end().ends_with('{')
+}
+
 /// Registers an action at `route` on a stub worker's parent: it resolves a call before it spawns a worker, so
 /// the stubbed reply is reached only for a route it holds.
 pub(crate) fn register_stub_route(inner: &crate::wasm_exec::WasmtimeExecutor, route: &str) {
@@ -418,13 +429,15 @@ fn inode_listens(inode: &str) -> bool {
 /// The core of every one-shot loopback test server (restact#1054): the egress, LLM, wasm_exec and
 /// TLS listeners differ only in how they handle a connection, which each passes in as `serve`.
 ///
-/// - It binds the FIRST address its spec resolves to, so a `localhost` listener sits where the
-///   production resolver will dial (`::1` before `127.0.0.1` on some hosts).
+/// - It binds the first address its spec resolves to and records it until `Drop`. The egress
+///   resolver's test hook answers `localhost` on that port with it ([`listener_on_port`]), so a
+///   later lookup that lists `::1` and `127.0.0.1` in the other order still dials this listener.
 /// - It keeps a clone of the listening socket until `Drop` (restact#1033), so after `serve` returns
 ///   the OS cannot hand the port to another test's listener.
 /// - `Drop` sets the stop flag, then connects to wake a `serve` blocked in `accept`. That wake-up
 ///   lands on this server (the port is still held) and [`Incoming::next`] never yields it.
 pub(crate) struct LoopbackServer {
+    /// Fixed: `Drop` removes the `LISTENERS` entry that holds it.
     pub(crate) addr: SocketAddr,
     pub(crate) port: u16,
     pub(crate) handle: Option<std::thread::JoinHandle<()>>,
@@ -455,6 +468,21 @@ impl Incoming {
     }
 }
 
+/// Every live [`LoopbackServer`]: the thread that started it and the address it holds.
+static LISTENERS: std::sync::Mutex<Vec<(std::thread::ThreadId, SocketAddr)>> = std::sync::Mutex::new(Vec::new());
+
+/// The live test listener on `port`: the calling thread's own if it has exactly one there, else the
+/// only one in the process (a call may dial from a pool thread). `None` when that is ambiguous.
+pub(crate) fn listener_on_port(port: u16) -> Option<SocketAddr> {
+    let live = LISTENERS.lock().unwrap_or_else(|e| e.into_inner());
+    let me = std::thread::current().id();
+    let sole = |own: bool| {
+        let mut on_port = live.iter().filter(|(t, a)| a.port() == port && (!own || *t == me)).map(|(_, a)| *a);
+        on_port.next().filter(|_| on_port.next().is_none())
+    };
+    sole(true).or_else(|| sole(false))
+}
+
 impl LoopbackServer {
     /// Bind `bind_spec` (e.g. `localhost:0`, `127.0.0.2:0`) and run `serve` on its own thread.
     pub(crate) fn start(bind_spec: &str, serve: impl FnOnce(Incoming) + Send + 'static) -> Self {
@@ -476,6 +504,7 @@ impl LoopbackServer {
         let stop = Arc::new(AtomicBool::new(false));
         let incoming = Incoming { listener, stop: stop.clone() };
         let handle = std::thread::spawn(move || serve(incoming));
+        LISTENERS.lock().unwrap_or_else(|e| e.into_inner()).push((std::thread::current().id(), addr));
         Self { addr, port: addr.port(), handle: Some(handle), stop, _keep_bound: keep_bound }
     }
 }
@@ -539,8 +568,7 @@ impl TlsListener {
             .expect("server config");
         let cfg = Arc::new(cfg);
         let (tx, saw) = std::sync::mpsc::channel();
-        // Bound to `localhost` because callers dial that name, and the egress resolver pins its
-        // FIRST address, which may be `::1`.
+        // Bound to `localhost` because callers dial that name.
         let server = LoopbackServer::start("localhost:0", move |incoming| {
             let Some(mut sock) = incoming.next() else {
                 return;
@@ -620,6 +648,8 @@ pub(crate) fn bind_same_port_pair(
 
 impl Drop for LoopbackServer {
     fn drop(&mut self) {
+        // Its address is unique while the socket is held, whichever thread drops it.
+        LISTENERS.lock().unwrap_or_else(|e| e.into_inner()).retain(|(_, a)| *a != self.addr);
         self.stop.store(true, Ordering::SeqCst);
         let _ = std::net::TcpStream::connect(self.addr);
         if let Some(h) = self.handle.take() {

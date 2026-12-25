@@ -28,6 +28,7 @@ Other new limits and refusals are marked **Breaking** below.
 
 ### Changed
 
+- **Breaking:** a verb's write or removal that a declared property's `acl` (`403` `forbidden`) or `final` (`409` `property-final`) refuses ends that verb's call with the refusal, also when the verb catches the error. Its later writes, `compose` and `publish` calls are refused, and the writes it still held are dropped with their events and hooks. A verb that composed it gets the refusal as an ordinary error and may go on. Before, a verb that caught the error could return a success and keep its other writes. Other refusals, such as one by the object's own policy or a failed `set-at-if`, are still the verb's to handle. Below `atomic-invocation` a write to another object that already committed stays, except in an HTTP verb, which holds its writes. Under an `Idempotency-Key` the refusal is the stored result and a repeat replays it, except for an HTTP verb, which stores only answers below `400`. The conformance checks `OPT/DATAPROP-ABORT-JS` and `OPT/DATAPROP-ABORT-PY` cover the rule.
 - **Breaking:** `PUT …:verb/code` at a path where the verb is only inherited creates a definition the caller owns and answers `201` with `ETag`, `Location` and the body of a deployment. It used to answer `204` and give the copy to the inherited verb's owner. It needs what `POST /act/modules` needs at that path plus `read` on the inherited code, not `write`. The copy keeps the declarations and who may read and run it, runs as its caller, and counts against the caller's verb quota. It is `409` `conflict` when the inherited verb runs as its owner, is a lifecycle hook, verifies webhooks, is provided by the server, or has the invoker, `event` or `llm` grant. `If-None-Match` on `PUT …/code` is `400`. `restact deploy --update` says when it created a definition.
 - **Breaking:** `PUT …:verb/policy` where no definition is stored at that exact route answers `404` `not-found` and stores nothing. It used to store a copy of the inherited verb there, owned by that verb's owner. Save the code there with `PUT …/code` first, or deploy with `POST /act/modules`, then set the policy.
 - **Breaking:** one object may take at most 24 MiB once parsed, by the host's estimate, on top of the 1024-property and 1 MiB caps: a JSON write that would leave it over is refused `413` `object-too-large`. A stored object already over stays readable and accepts a write that brings it under. A seed over the limit refuses boot.
@@ -70,6 +71,7 @@ Other new limits and refusals are marked **Breaking** below.
 - **Breaking:** a WebAssembly component that replaces a script verb with no declared `produces` answers `application/octet-stream`, not `application/json`. Declare `produces` to keep a type. A verb record stored by v0.1.0-rc.1 holds `application/json` as a declared type until the verb is redeployed.
 - **Breaking:** a stored verb record whose `kind` is neither `function` nor `action`, which only a store edited outside the server can hold, is refused like any other malformed record instead of being read as an action. The error names the `restact.guest.wasm` log line that identifies the record. For embedders, `VerbKind::parse` replaces `VerbKind::from_str` and `From<&str>`.
 - **Breaking:** the embedder method `RouteExecutor::object_get` returns `Result<Option<Attrs>, InvocationError>` instead of `Option<Attrs>`, so a store fault is an `Err` (`unavailable`) and no longer reads as an absent object.
+- **Breaking:** an `llm` connector whose `budget` is not a valid object path is refused `422` `egress-connector-invalid` before the budget is read or anything is sent. A trailing `/` is still accepted.
 
 ### Added
 
@@ -180,6 +182,7 @@ Other new limits and refusals are marked **Breaking** below.
 - The host drops a guest log line already over `RESTACT_GUEST_LOG_MAX_BYTES` before escaping it.
 - With `RESTACT_POLICY_INHERITANCE` on, the owner of the nearest governing anchor sets, clears and reads back the `$policy` of an object beneath it even when that object is itself a governing anchor owned by someone else.
 - Conformance checks that `query`, `shape` and `shape-at` read committed state while `get` and `get-at` see the call's own writes, and documentation of that read rule. Behaviour is unchanged.
+- `restact call`, `put` and `rm` with `--json` report the write scope: `writeScope` is the scope the server echoed, or `null`, and an echo that is missing or differs from the scope sent is a `write-scope-unconfirmed` entry in `warnings`, beside the line on stderr.
 
 ### Fixed
 
