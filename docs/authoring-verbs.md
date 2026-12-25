@@ -16,8 +16,8 @@ and deployment options for all three languages.
 ## Concepts you need first
 
 - Invoke a *function* with `GET`. It can read data but cannot change it. Respect the response's
-  cache headers. Invoke an *action* with `POST` when a call may change state. Set `kind=function`
-  at deploy time for a function. The default is `action`. The host enforces the HTTP method.
+  cache headers. Invoke an *action* with `POST` when a call may change state. Set `kind`
+  to `function` or `action` on every upload. There is no default. The host enforces the HTTP method.
 - For a compiled verb, the component's imports determine which host interfaces the code can use.
   JavaScript and Python share runner components. The host checks each script's own grants,
   declared calls and permissions when it runs.
@@ -396,7 +396,7 @@ let counted = call_verb("docs:wordCount", text.as_bytes())
 ```sh
 # declare the call graph with ?calls=
 curl -X POST --data-binary @summarize.wasm \
-  'localhost:8080/act/modules?verb=docs:summarize&calls=docs:wordCount'
+  'localhost:8080/act/modules?verb=docs:summarize&kind=action&calls=docs:wordCount'
 ```
 
 The host enforces the declared graph (undeclared edge → `403`), a shared per-request budget,

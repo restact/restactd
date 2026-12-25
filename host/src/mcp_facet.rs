@@ -1596,7 +1596,7 @@ mod tests {
             let state = fresh_state();
             let req = Request::builder()
                 .method("POST")
-                .uri("/act/modules?verb=mcp:schemas&input_schema=%7B%22type%22%3A%22object%22%7D&output_schema=%7B%22type%22%3A%22string%22%7D")
+                .uri("/act/modules?verb=mcp:schemas&kind=action&input_schema=%7B%22type%22%3A%22object%22%7D&output_schema=%7B%22type%22%3A%22string%22%7D")
                 .header(header::CONTENT_TYPE, "application/wasm")
                 .body(Body::from(crate::tests::link_at_deploy_tests::verb_component("")))
                 .unwrap();

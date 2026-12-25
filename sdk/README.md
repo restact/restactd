@@ -154,12 +154,13 @@ For Pyright and Pylance, put both files in a stub directory and name it in `pyri
 
 with the files at `typings/restact.pyi` and `typings/__builtins__.pyi`. mypy has no builtins hook, so a verb file that uses the names bare is reported as undefined. Put
 the stub where mypy can find it (`mypy_path = typings` in `mypy.ini`, or `MYPYPATH=typings`) and
-import the names under a guard, because the runner has no module called `restact`:
+import the names under a guard, because the runner has no module called `restact`. The comment silences
+Pyright, which otherwise warns that the stub has no source module:
 
 ```python
 from typing import TYPE_CHECKING
 if TYPE_CHECKING:
-    from restact import obj, caller, log, compose, publish, llm
+    from restact import obj, caller, log, compose, publish, llm  # pyright: ignore[reportMissingModuleSource]
 ```
 
 The Python runner provides `obj.path()`, `obj.set_at_if(path, name, value, expected=None)`,

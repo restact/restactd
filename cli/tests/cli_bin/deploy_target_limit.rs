@@ -72,11 +72,11 @@ async fn deploy_target(tag: &str, target_len: impl Fn(usize) -> usize) -> (Outpu
     let src = w.file("v.js", "function invoke() {}");
     let h = host().await;
     let probe = w.file("p.json", &schema_costing(0));
-    let out = run(&w, &h.url, &["deploy", "--verb", "e2e:v", "--input-schema", &probe, &src]);
+    let out = run(&w, &h.url, &["deploy", "--verb", "e2e:v", "--kind", "action", "--input-schema", &probe, &src]);
     assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
     let base = uploads(&h)[0].path.len();
     let big = w.file("big.json", &schema_costing(target_len(h.url.len()) - base));
-    let out = run(&w, &h.url, &["deploy", "--verb", "e2e:v", "--input-schema", &big, &src]);
+    let out = run(&w, &h.url, &["deploy", "--verb", "e2e:v", "--kind", "action", "--input-schema", &big, &src]);
     (out, h)
 }
 
