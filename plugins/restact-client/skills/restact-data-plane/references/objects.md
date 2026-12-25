@@ -131,8 +131,9 @@ curl -gsS "$BASE/act/users/alice/avatar" -o got.png    # bytes + stored type + E
 
 `DELETE /act/<obj>` removes the object (`$policy.delete` gated, default
 owner-only). Under `strict` binding (`service.objectBinding`) the delete **cascades to every verb anchored at the object**
-(bound to it, or an `{id}` pattern beneath it); it is all-or-nothing, `403` (`404` if you cannot read the object) unless you could remove every one directly: `manage` on the verb, plus owning and writing the object.
-While one of them runs as its owner or has the invoker grant, the delete is `409` `object-binding` and removes nothing. `restact_blocking_verbs` lists those (at most 16). `DELETE /act/<verb>/code` each, then delete the object.
+(bound to it, or an `{id}` pattern beneath it); it is `403` (`404` if you cannot read the object) unless you could remove every one directly: `manage` on the verb, plus owning and writing the object. The object goes first: after a `503` either no object or verb was removed, or the object is gone and any verb not yet removed remains. Repeat the `DELETE` to remove them: with no object there it needs only `manage` on each remaining verb (else `404`).
+Objects below it stay.
+While one of them runs as its owner or has the invoker grant, the delete is `409` `object-binding` and removes nothing. `restact_blocking_verbs` lists those (at most 16). `DELETE /act/<verb>/code` each, then delete the object. With no object at the path, create it again first.
 
 To delete data and no code, check that discovery lists `delete-refuse-cascade`, then send `DELETE /act/<obj>?_cascade=refuse`: it is `409` `object-binding`, removing nothing, while any verb would go (all listed, at most 16). Without the token do not send it: the server may ignore it and delete the verbs. On a verb property (`DELETE /act/<obj>:<verb>/code`) it is `400`, whatever its value.
 

@@ -898,14 +898,16 @@ filled: delete and recreate the slot as the anchor owner"
             .secrets_backend
             .clone()
             .ok_or_else(|| InvokeError::Trap("secrets mount is not configured on this host".into()))?;
-        let result = self.ctx.object_delete_locked(
+        let mut empty_slot = false;
+        let result = self.ctx.object_delete_then_hook(
             object_path,
             principal,
             CascadeMode::of_coupled(cascade).for_request(Some(pre)),
             None,
-            &mut |_attrs| {
+            &mut |attrs| {
+                empty_slot = attrs.is_empty();
                 if *pre != crate::Preconditions::default() {
-                    check_mount_preconditions(object_path, pre)?;
+                    check_mount_preconditions(object_path, pre, !attrs.is_empty())?;
                 }
                 Ok(())
             },
@@ -914,19 +916,15 @@ filled: delete and recreate the slot as the anchor owner"
                     InvokeError::Unavailable(format!("secrets backend unreachable for '{object_path}': {e}"))
                 })
             },
+            &std::cell::Cell::new(false),
         );
-        match result {
-            Ok(read_set) => {
-                let _key = crate::wasm_exec::LoadKeyScope::enter(crate::wasm_exec::load_key_of(principal));
-                on_object_delete(&self.ctx, object_path, principal.subject.as_deref(), read_set);
-                crate::secrets::audit("delete", object_path, principal.label(), "ok");
-                Ok(())
-            }
-            Err(e) => {
-                crate::secrets::audit("delete", object_path, principal.label(), audit_outcome(&e));
-                Err(e)
-            }
+        match &result {
+            // Only verbs went from an empty slot, so no secret was deleted.
+            Ok(()) if empty_slot => {}
+            Ok(()) => crate::secrets::audit("delete", object_path, principal.label(), "ok"),
+            Err(e) => crate::secrets::audit("delete", object_path, principal.label(), audit_outcome(e)),
         }
+        result
     }
 }
 
@@ -990,30 +988,30 @@ impl std::fmt::Display for AnchorWalkError {
 }
 
 impl ExecCtx {
-    /// Remove the shared state stored against definition path `def_path`, unless a native verb there still
-    /// declares some. The uploaded definitions are already gone when this runs, so a failure cannot be retried
-    /// through the cascade: it is logged once (the route is the deployer's own
-    /// choice, so it is quoted with `{:?}`) rather than failing a delete that has
-    /// otherwise succeeded.
-    fn prune_shared(&self, def_path: &str) {
-        if self.registry.native_shares_at(def_path) {
-            return;
-        }
-        if let Err(e) = self.store.delete_attrs(&format!("@shared/{def_path}")) {
-            tracing::error!(
-                target: crate::telemetry::facade::TARGET_GUEST_WASM,
-                "object-delete cascade: store refused to remove shared state of {def_path:?}: {e}"
-            );
-        }
+    /// The key of the shared state stored against definition path `def_path`, unless a native verb there still
+    /// declares some.
+    fn removable_shared_key(&self, def_path: &str) -> Option<String> {
+        (!self.registry.native_shares_at(def_path)).then(|| format!("@shared/{def_path}"))
     }
 
-    /// After the delete of `object_path` landed: remove the shared state an earlier definition left at that path, so a
-    /// later one there does not start from it. Only a coupled mode does, since its delete leaves no uploaded definition
-    /// at a literal path. A path with a wildcard segment is a pattern's, whose definition anchors elsewhere.
-    pub(crate) fn prune_leftover_shared(&self, mode: CascadeMode, object_path: &str) {
-        if mode.cascades() && !crate::registry::has_wild_segment(object_path) {
-            self.prune_shared(object_path);
+    /// The key of the shared state an earlier definition left at `object_path` itself, so a later one there does not
+    /// start from it. Only a coupled mode removes it, since its delete leaves no uploaded definition at a literal path.
+    /// A path with a wildcard segment is a pattern's, whose definition anchors elsewhere.
+    pub(crate) fn leftover_shared_key(&self, mode: CascadeMode, object_path: &str) -> Option<String> {
+        if !mode.cascades() || crate::registry::has_wild_segment(object_path) {
+            return None;
         }
+        self.removable_shared_key(object_path)
+    }
+
+    /// The keys of the shared state that goes with the verbs at `routes`.
+    fn route_shared_keys<'r>(&self, routes: impl Iterator<Item = &'r str>) -> Vec<String> {
+        let mut keys: Vec<String> = routes
+            .filter_map(|r| self.removable_shared_key(split_route(&crate::registry::canonical_route(r)).0))
+            .collect();
+        keys.sort_unstable();
+        keys.dedup();
+        keys
     }
 
     /// A delete as both the data plane's `DELETE` and a verb's `delete`/`delete-at` run it: the addressability
@@ -1045,24 +1043,44 @@ impl ExecCtx {
         if !is_addressable_object_path(object_path) {
             return Err(InvokeError::Forbidden("object path is empty or uses the reserved '@' namespace".into()));
         }
-        let pre_delete_read = self.object_delete_locked_tracked(
+        self.object_delete_then_hook(object_path, principal, mode, pre, &mut |_| Ok(()), &mut |_| Ok(()), entered)
+    }
+
+    /// The locked delete body, then the `onDelete` hook once the lock is released. The hook fires whenever the store
+    /// reported the object's row removed, also where a later step failed; that failure is still the result.
+    #[allow(clippy::too_many_arguments)] // the body's arguments, passed through
+    fn object_delete_then_hook(
+        &self,
+        object_path: &str,
+        principal: &Principal,
+        mode: CascadeMode,
+        pre: Option<&crate::Preconditions>,
+        pre_check: &mut DeletePreStep<'_>,
+        pre_step: &mut DeletePreStep<'_>,
+        entered: &std::cell::Cell<bool>,
+    ) -> std::result::Result<(), InvokeError> {
+        let mut removed = None;
+        let result = self.object_delete_locked_tracked(
             object_path,
             principal,
             mode,
             pre,
-            &mut |_| Ok(()),
-            &mut |_| Ok(()),
+            pre_check,
+            pre_step,
             entered,
-        )?;
-        mark_object(object_path, false);
-        mark_blob(self, object_path, RowCharge::default(), None);
+            &mut removed,
+        );
         // The onDelete bus event was already recorded inside the lock (restact#983). The lock is
         // released BEFORE firing the onDelete hook (a hook that writes via `object.set` re-acquires
         // the lock; a non-reentrant std mutex). Then fire it under registrant authority
         // (ADR-0035/0039), best-effort.
-        let _key = crate::wasm_exec::LoadKeyScope::enter(crate::wasm_exec::load_key_of(principal));
-        on_object_delete(self, object_path, principal.subject.as_deref(), pre_delete_read);
-        Ok(())
+        if let Some(read_set) = removed {
+            mark_object(object_path, false);
+            mark_blob(self, object_path, RowCharge::default(), None);
+            let _key = crate::wasm_exec::LoadKeyScope::enter(crate::wasm_exec::load_key_of(principal));
+            on_object_delete(self, object_path, principal.subject.as_deref(), read_set);
+        }
+        result
     }
 
     /// The decision a delete turns on, before anything else is read: the effective `delete` policy (a caller who
@@ -1240,16 +1258,8 @@ impl ExecCtx {
         Ok(())
     }
 
-    /// The locked body of [`WasmtimeExecutor::object_delete`], and of a verb's delete: existence, delete
-    /// authority, (coupled mode) verb authority, preconditions, `pre_check`, the `onDelete` boundary
-    /// (restact#983), `pre_step`, the cascade and the store delete all run
-    /// under one `with_locks`, and the pre-delete read set (the one the `onDelete` event carries) is
-    /// returned so the caller fires the `onDelete` hook AFTER the lock is released (the mutex is not
-    /// reentrant). Every refusal a client can cause (authority, preconditions, `pre_check`) runs BEFORE the
-    /// boundary is published, so a refused delete never emits an `onDelete`. `pre_check` is the caller's
-    /// extra refusal (the secrets mount's precondition rules). `pre_step` runs once the boundary is
-    /// recorded, before anything is removed; the secrets mount uses it to purge the backend inside the
-    /// same critical section as the reference removal.
+    /// [`Self::object_delete_locked_tracked`] without its probes: the read set of a removed row, its hook not fired.
+    #[cfg(test)]
     pub(crate) fn object_delete_locked(
         &self,
         object_path: &str,
@@ -1258,7 +1268,8 @@ impl ExecCtx {
         pre: Option<&crate::Preconditions>,
         pre_check: &mut DeletePreStep<'_>,
         pre_step: &mut DeletePreStep<'_>,
-    ) -> std::result::Result<Arc<crate::policy::PreDeleteRead>, InvokeError> {
+    ) -> std::result::Result<Option<Arc<crate::policy::PreDeleteRead>>, InvokeError> {
+        let mut removed = None;
         self.object_delete_locked_tracked(
             object_path,
             principal,
@@ -1267,12 +1278,26 @@ impl ExecCtx {
             pre_check,
             pre_step,
             &std::cell::Cell::new(false),
-        )
+            &mut removed,
+        )?;
+        Ok(removed)
     }
 
-    /// [`Self::object_delete_locked`], setting `entered` once the coordinator has the lock and the body runs.
-    #[allow(clippy::too_many_arguments)] // the shared body plus its one probe
-    pub(crate) fn object_delete_locked_tracked(
+    /// The locked body of [`WasmtimeExecutor::object_delete`], and of a verb's delete: existence, delete
+    /// authority, (coupled mode) verb authority, preconditions, `pre_check`, the `onDelete` boundary
+    /// (restact#983), `pre_step`, the store delete and the cascade all run
+    /// under one `with_locks`. Every refusal a client can cause (authority, preconditions, `pre_check`) runs BEFORE
+    /// the boundary is published, so a refused delete never emits an `onDelete`. `pre_check` is the caller's
+    /// extra refusal (the secrets mount's precondition rules). `pre_step` runs once the boundary is
+    /// recorded, before anything is removed; the secrets mount uses it to purge the backend inside the
+    /// same critical section as the reference removal.
+    ///
+    /// `entered` is set once the coordinator has the locks and the body runs. `removed` gets the pre-delete read set
+    /// (the one the `onDelete` event carries) once the store reports the object's row removed, whether or not a
+    /// later step fails, for the caller to fire the `onDelete` hook AFTER the lock is released (the mutex is not
+    /// reentrant). It stays `None` where the path held no object and only verbs left there were removed.
+    #[allow(clippy::too_many_arguments)] // the shared body plus what it reports back
+    fn object_delete_locked_tracked(
         &self,
         object_path: &str,
         principal: &Principal,
@@ -1281,7 +1306,8 @@ impl ExecCtx {
         pre_check: &mut DeletePreStep<'_>,
         pre_step: &mut DeletePreStep<'_>,
         entered: &std::cell::Cell<bool>,
-    ) -> std::result::Result<Arc<crate::policy::PreDeleteRead>, InvokeError> {
+        removed: &mut Option<Arc<crate::policy::PreDeleteRead>>,
+    ) -> std::result::Result<(), InvokeError> {
         // The existence/policy gate + cascade + delete all run under the object's
         // write lock (ADR-0050: per-process today, a cross-node `pg_advisory_lock` on
         // the PostgreSQL backend), so the decision can't race a concurrent
@@ -1289,42 +1315,60 @@ impl ExecCtx {
         // the default `$policy.delete` is owner-only (today's behavior), and an owner
         // MAY open it (e.g. `delete:[role:admin]`). A denial does not name the owner
         // (SEC-4); not-found is distinct from forbidden so the HTTP layer maps 404 vs 403.
-        // The read set captured inside the lock the instant the delete is known to proceed; the
-        // `onDelete` hook's registrant check decides on it after the lock is released (ADR-0159 D4).
-        let mut carried_read: Option<Arc<crate::policy::PreDeleteRead>> = None;
-        self.coordinator.with_locks(&[object_path], &mut || {
+        // A shared-member write locks its anchor's one shared key, so the object and that key cover every value the
+        // delete removes, in one call and from the path alone (ADR-0209: no lock is taken while holding one). The
+        // definitions are listed under the locks, after the caller's authority. A mode that leaves verbs alone removes
+        // no shared state, so it takes the object's lock only.
+        let shared_lock = mode.cascades().then(|| crate::registry::shared_lock_key(object_path));
+        let keys: Vec<&str> = std::iter::once(object_path).chain(shared_lock.as_deref()).collect();
+        self.coordinator.with_locks(&keys, &mut || {
             entered.set(true);
             let checked =
                 self.delete_checks_locked(object_path, principal, mode, pre, pre_check, &Default::default())?;
-            carried_read = Some(checked.read_set.clone());
+            let mut shared = self.route_shared_keys(checked.routes.iter().map(String::as_str));
+            // With no object, only the verbs and their shared state go: nothing is published or purged for it.
+            if !checked.holds_object() {
+                if !shared.is_empty() {
+                    self.store.put_delete_batch(&[], &shared).map_err(|e| store_fault(object_path, "write", &e))?;
+                }
+                return self.delete_cascade_locked(mode, &checked);
+            }
             self.delete_prepare_locked(object_path, principal, &checked, pre_step)?;
-            self.delete_cascade_locked(mode, &checked)?;
+            shared.extend(self.leftover_shared_key(mode, object_path));
             // ADR-0100 D4: `restact.store.op` (`op="delete"`) around the
             // actual store delete (which fires in every mode).
             let op_span = crate::telemetry::facade::store_op_span(self.store.backend_tag(), "delete");
             let _op_entered = op_span.enter();
             let op_start = std::time::Instant::now();
-            let result = self.store.delete_attrs(object_path).map_err(|e| store_fault(object_path, "write", &e));
+            // The row and the shared state go in one step, so a failure keeps both and no reader sees a value without
+            // its object.
+            let result = if shared.is_empty() {
+                self.store.delete_attrs(object_path)
+            } else {
+                shared.push(object_path.to_string());
+                self.store.put_delete_batch(&[], &shared)
+            }
+            .map_err(|e| store_fault(object_path, "write", &e));
             crate::telemetry::facade::record_store_op_duration(
                 self.store.backend_tag(),
                 "delete",
                 result.is_ok(),
                 op_start.elapsed().as_secs_f64(),
             );
-            if result.is_ok() {
-                self.prune_leftover_shared(mode, object_path);
-            }
-            result
-        })?;
-        // Always `Some` once `with_locks` returned `Ok`; the fallback admits nobody, so a hook fails closed.
-        Ok(carried_read.unwrap_or_else(|| Arc::new(crate::policy::PreDeleteRead::deny_all())))
+            result?;
+            // The `onDelete` hook's registrant check decides on the pre-delete read set (ADR-0159 D4).
+            *removed = Some(checked.read_set.clone());
+            // The row goes before its verbs, so no verb is removed when the store refuses to remove the row.
+            self.delete_cascade_locked(mode, &checked)
+        })
     }
 
     /// The refusals of the locked delete body, in its order, against the row stored now: existence, delete
     /// authority, (cascading modes) the anchored verbs, preconditions, `pre_check`, the verbs the cascade may not
     /// remove (ADR-0217, ADR-0219) and the governing anchor. It writes nothing and publishes nothing, so a refusal
     /// leaves the store as it was. The caller holds the object's lock; an atomic commit runs this for every delete
-    /// before it writes any, with `departing` the other paths it deletes.
+    /// before it writes any, with `departing` the other paths it deletes. A path with no object is judged by
+    /// [`Self::absent_delete_checks`].
     pub(crate) fn delete_checks_locked(
         &self,
         object_path: &str,
@@ -1340,7 +1384,7 @@ impl ExecCtx {
             .get_attrs(object_path)
             .map_err(|_| InvokeError::Unavailable("the object store could not be read".to_string()))?;
         if attrs.is_empty() {
-            return Err(InvokeError::NotFound);
+            return self.absent_delete_checks(object_path, principal, mode, pre, pre_check);
         }
         let DeleteAuthority { read_set, can_read, anchor } = self.delete_authority(object_path, &attrs, principal)?;
         let mut routes: Vec<String> = Vec::new();
@@ -1364,10 +1408,7 @@ impl ExecCtx {
                 self.cascade_object_authority(object_path, &attrs, principal, can_read)?;
                 self.cascade_verb_authority(object_path, &recs, principal, can_read)?;
             }
-            // The verbs this delete may not remove: the elevated ones, or every one where the request asked.
-            let asked = mode == CascadeMode::RefuseAfterAuthority;
-            kept =
-                recs.iter().filter(|r| asked || r.runs_as_owner || r.invoker_grant).map(|r| r.route.clone()).collect();
+            kept = kept_routes(&recs, mode);
         }
         // Conditional DELETE (ADR-0061, RFC 9110 13.2.1): the data-plane `If-Match` / `If-None-Match` run inside
         // the lock, after the existence, delete-authority and (coupled mode) bound-verb authority gates, so a
@@ -1377,13 +1418,60 @@ impl ExecCtx {
         }
         pre_check(&attrs)?;
         if !kept.is_empty() {
-            return Err(blocked_cascade_refusal(object_path, principal, mode, kept));
+            return Err(blocked_cascade_refusal(object_path, principal, mode, true, kept));
         }
         // ADR-0199: the last refusal, so only a caller every other check admits learns of it.
         if anchor {
             self.refuse_delete_of_governing_anchor(object_path, principal, departing)?;
         }
         Ok(DeleteChecked { attrs, read_set, routes, span, anchor })
+    }
+
+    /// The checks of a delete at a path that holds no object (ADR-0030): a coupled mode's DELETE removes the verbs
+    /// still anchored there when the caller may `manage` every one (ADR-0217 D7), and is otherwise answered
+    /// `not-found`, ahead of every other refusal.
+    fn absent_delete_checks(
+        &self,
+        object_path: &str,
+        principal: &Principal,
+        mode: CascadeMode,
+        pre: Option<&crate::Preconditions>,
+        pre_check: &mut DeletePreStep<'_>,
+    ) -> std::result::Result<DeleteChecked, InvokeError> {
+        // A verb's own delete never removes a verb, so it finds no object here.
+        if !matches!(mode, CascadeMode::Cascade | CascadeMode::RefuseAfterAuthority) {
+            return Err(InvokeError::NotFound);
+        }
+        let recs = self.anchored_definitions(object_path)?;
+        let readers_resolver = crate::discovery::RequestReaders::new(self);
+        let manages = |r: &crate::store::DeploymentRecord| {
+            r.policy().allows(crate::policy::Action::Manage, principal, &readers_resolver).admits()
+        };
+        if recs.is_empty() || !recs.iter().all(manages) {
+            return Err(InvokeError::NotFound);
+        }
+        let attrs = crate::store::Attrs::new();
+        if let Some(pre) = pre {
+            if let Some(e) = pre.refusal() {
+                return Err(e);
+            }
+            // `If-Match` never holds with no object.
+            if pre.if_match.is_some() {
+                return Err(InvokeError::NotFound);
+            }
+        }
+        pre_check(&attrs)?;
+        let kept = kept_routes(&recs, mode);
+        if !kept.is_empty() {
+            return Err(blocked_cascade_refusal(object_path, principal, mode, false, kept));
+        }
+        Ok(DeleteChecked {
+            attrs,
+            read_set: Arc::new(crate::policy::PreDeleteRead::deny_all()),
+            routes: recs.into_iter().map(|r| r.route).collect(),
+            span: Some(crate::telemetry::facade::object_delete_span()),
+            anchor: false,
+        })
     }
 
     /// The first effects of a delete the checks admitted: the `onDelete` boundary (restact#983), the tombstone of a
@@ -1403,11 +1491,12 @@ impl ExecCtx {
         pre_step(&checked.attrs)
     }
 
-    /// The cascade of a delete that removes the verbs anchored at the object (and their shared state), after the
-    /// boundary. The store write happens FIRST and its error propagates (503 `unavailable`, as the
-    /// deploy-management plane's own handling): the registry entry and the peer notify are only touched after the
-    /// store accepts, so a refused delete never desyncs the in-memory cache from disk.
-    pub(crate) fn delete_cascade_locked(
+    /// The cascade of a delete that removes the verbs anchored at the object, after the object's row and their shared
+    /// state are gone. For each verb the store write happens FIRST and its error
+    /// propagates (503 `unavailable`, as the deploy-management plane's own handling): the registry entry and the
+    /// peer notify are only touched after the store accepts, so a refused removal never desyncs the in-memory cache
+    /// from disk.
+    fn delete_cascade_locked(
         &self,
         mode: CascadeMode,
         checked: &DeleteChecked,
@@ -1434,8 +1523,6 @@ impl ExecCtx {
             self.drop_unreferenced(gone);
             // Cascade the removal to peer nodes too (ADR-0050); no-op single-node.
             self.coordinator.notify_registry_change(&store_route);
-            let def_path = split_route(&store_route).0.to_string();
-            self.prune_shared(&def_path);
         }
         Ok(())
     }
@@ -5774,10 +5861,14 @@ fn check_if_version(
     }
 }
 
-/// The preconditions of a `DELETE` of a secrets-mount slot, which has no ETag: `If-None-Match: *` refuses the existing
-/// slot (`412`); a malformed header, any `If-Match`, or a tag-list `If-None-Match` is refused `400`. Called only after
-/// the caller's authority is established.
-fn check_mount_preconditions(object_path: &str, pre: &crate::Preconditions) -> std::result::Result<(), InvokeError> {
+/// The preconditions of a `DELETE` of a secrets-mount slot, which has no ETag: `If-None-Match: *` refuses a slot that
+/// `exists` (`412`); a malformed header, any `If-Match`, or a tag-list `If-None-Match` is refused `400`. Called only
+/// after the caller's authority is established.
+fn check_mount_preconditions(
+    object_path: &str,
+    pre: &crate::Preconditions,
+    exists: bool,
+) -> std::result::Result<(), InvokeError> {
     let refuse = |detail: String| InvokeError::Refused { code: MALFORMED_PRECONDITION.into(), detail };
     if let Some(e) = pre.refusal() {
         return Err(e);
@@ -5785,7 +5876,7 @@ fn check_mount_preconditions(object_path: &str, pre: &crate::Preconditions) -> s
     if pre.if_match.is_some() || (pre.if_none_match.is_some() && !pre.is_create_only()) {
         return Err(refuse("a secrets mount value has no ETag: only 'If-None-Match: *' is supported".into()));
     }
-    if pre.is_create_only() {
+    if pre.is_create_only() && exists {
         return Err(InvokeError::PreconditionFailed(format!(
             "If-None-Match: * refused, /act/{object_path} already exists"
         )));
@@ -6646,6 +6737,11 @@ pub(crate) struct DeleteChecked {
 }
 
 impl DeleteChecked {
+    /// An existing object's row is never empty.
+    fn holds_object(&self) -> bool {
+        !self.attrs.is_empty()
+    }
+
     pub(crate) fn is_anchor(&self) -> bool {
         self.anchor
     }
@@ -6722,6 +6818,12 @@ const OBJECT_BINDING_VERB_DELETE_DETAIL: &str =
 /// The most definition paths the refusal of a cascade lists.
 const MAX_BLOCKING_VERBS: usize = 16;
 
+/// The verbs among `recs` a delete may not remove: the elevated ones, or every one where the request asked.
+fn kept_routes(recs: &[crate::store::DeploymentRecord], mode: CascadeMode) -> Vec<String> {
+    let asked = mode == CascadeMode::RefuseAfterAuthority;
+    recs.iter().filter(|r| asked || r.runs_as_owner || r.invoker_grant).map(|r| r.route.clone()).collect()
+}
+
 /// An object delete never removes a verb that runs as its owner or has the invoker grant (ADR-0217), nor any
 /// verb where the request asked for none (ADR-0219): the refusal lists them, sorted and bounded, so the caller
 /// can delete each one.
@@ -6729,6 +6831,7 @@ fn blocked_cascade_refusal(
     object_path: &str,
     principal: &Principal,
     mode: CascadeMode,
+    holds_object: bool,
     mut verbs: Vec<String>,
 ) -> InvokeError {
     verbs.sort();
@@ -6759,17 +6862,23 @@ fn blocked_cascade_refusal(
             format!("{count} verbs that run as their owner or have the invoker grant would be removed with it")
         }
     };
+    // With no object, a strict binding refuses a verb's own delete until the object is there again.
+    let (outcome, first_step) = if holds_object {
+        (format!("object '{object_path}' was not deleted"), "Delete")
+    } else {
+        (format!("nothing was removed at '{object_path}', which holds no object"), "Create the object again, delete")
+    };
     InvokeError::BlockedByVerbs {
         detail: format!(
-            "object '{object_path}' was not deleted: {why}, '{first}' first. This is not retryable: resubmitting \
-             the request unchanged will not succeed. Delete each verb in restact_blocking_verbs \
-             (DELETE /act/<verb>/code), then delete the object."
+            "{outcome}: {why}, '{first}' first. This is not retryable: resubmitting the request unchanged will not \
+             succeed. {first_step} each verb in restact_blocking_verbs (DELETE /act/<verb>/code), then delete \
+             the object."
         ),
         verbs,
     }
 }
 
-/// The step [`ExecCtx::object_delete_locked`] runs once a delete is authorized.
+/// The step [`ExecCtx::object_delete_locked_tracked`] runs once a delete is authorized.
 type DeletePreStep<'a> = dyn FnMut(&crate::store::Attrs) -> std::result::Result<(), InvokeError> + 'a;
 
 /// The refusal an anonymous `set-subject` meets once every check has passed (ADR-0173 D7).

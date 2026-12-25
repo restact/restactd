@@ -4043,6 +4043,9 @@ pub struct FsStore {
     /// failed and its rollback did too".
     #[cfg(test)]
     fail_undo: std::sync::atomic::AtomicBool,
+    /// Test fault: the object path whose row a batch rollback cannot put back.
+    #[cfg(test)]
+    fail_undo_for: Mutex<Option<String>>,
     /// Test fault flag: when set, removing the shadow of a row the refused batch never wrote fails.
     #[cfg(test)]
     fail_shadow_unlink: std::sync::atomic::AtomicBool,
@@ -4548,6 +4551,8 @@ impl FsStore {
             #[cfg(test)]
             fail_undo: std::sync::atomic::AtomicBool::new(false),
             #[cfg(test)]
+            fail_undo_for: Mutex::new(None),
+            #[cfg(test)]
             fail_shadow_unlink: std::sync::atomic::AtomicBool::new(false),
             #[cfg(debug_assertions)]
             batch_fail_at: Mutex::new(std::env::var("RESTACT_TEST_FS_BATCH_FAIL_AT").ok().filter(|v| !v.is_empty())),
@@ -4658,6 +4663,12 @@ impl FsStore {
     #[cfg(test)]
     pub(crate) fn set_fail_undo(&self, on: bool) {
         self.fail_undo.store(on, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// Make the rollback of this one path fail (or work again).
+    #[cfg(test)]
+    pub(crate) fn set_fail_undo_for(&self, object_path: Option<String>) {
+        *self.fail_undo_for.lock_safe() = object_path;
     }
 
     /// Make the removal of an unwritten row's shadow fail (or work again).
@@ -5645,15 +5656,30 @@ impl FsStore {
         }
         let mut written = 0;
         let mut failure = None;
-        for ((key, _), bytes) in rows.iter().zip(&data) {
+        // Set once shared state is unlinked: that is made durable before the object's row goes, so a crash never
+        // leaves the value without its object.
+        let mut unsynced_shared = false;
+        for (((key, _), bytes), shadow) in rows.iter().zip(&data).zip(&shadows) {
+            let deletes_shared = bytes.is_none() && key.starts_with("@shared/");
+            if bytes.is_none() && !deletes_shared && unsynced_shared {
+                if let Err(e) = sync_dir(&self.state_dir) {
+                    failure = Some(e);
+                    break;
+                }
+                unsynced_shared = false;
+            }
             if let Err(e) = self.batch_apply_state(key, bytes.as_deref()) {
                 failure = Some(e);
                 break;
             }
+            unsynced_shared |= deletes_shared && shadow.is_some();
             written += 1;
             if written == 1 {
                 test_pause("RESTACT_TEST_FS_BATCH_PAUSE_DIR");
             }
+        }
+        if failure.is_none() && unsynced_shared {
+            failure = sync_dir(&self.state_dir).err();
         }
         if failure.is_none() {
             failure = publish().err();
@@ -5667,8 +5693,24 @@ impl FsStore {
         // A key still holding its old file leaks at most its shadow; a written key that cannot be put back
         // is torn, and the shadow that holds its old row is the only copy.
         let mut stuck: Vec<(&str, Option<&Path>)> = Vec::new();
-        for (i, ((key, _), shadow)) in rows.iter().zip(&shadows).enumerate() {
+        // In reverse, so an object's row is back, and durable, before its shared state is; where the row cannot be put
+        // back, the shared state stays removed.
+        let mut unsynced_row = false;
+        for (i, ((key, attrs), shadow)) in rows.iter().zip(&shadows).enumerate().rev() {
             let target = self.state_path(key);
+            let removed_row = attrs.is_none() && i < written && shadow.is_some();
+            if let (true, Some(def)) = (removed_row, key.strip_prefix("@shared/")) {
+                let orphaned = stuck
+                    .iter()
+                    .any(|(k, _)| def.strip_prefix(*k).is_some_and(|rest| rest.is_empty() || rest.starts_with('/')));
+                if orphaned || (unsynced_row && sync_dir(&self.state_dir).is_err()) {
+                    stuck.push((key, shadow.as_deref()));
+                    continue;
+                }
+                unsynced_row = false;
+            } else if removed_row {
+                unsynced_row = true;
+            }
             let undone = match shadow {
                 Some(shadow) if i >= written => {
                     if let Err(e) = self.remove_unwritten_shadow(shadow) {
@@ -5752,7 +5794,9 @@ impl FsStore {
     /// Rename `shadow` back over `target` (the rollback of one written row).
     fn restore_shadow(&self, shadow: &Path, target: &Path) -> io::Result<()> {
         #[cfg(test)]
-        if self.fail_undo.load(std::sync::atomic::Ordering::Relaxed) {
+        if self.fail_undo.load(std::sync::atomic::Ordering::Relaxed)
+            || self.fail_undo_for.lock_safe().as_deref().is_some_and(|p| self.state_path(p) == target)
+        {
             return Err(io::Error::other("injected rollback failure"));
         }
         fs::rename(shadow, target)
