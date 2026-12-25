@@ -1,6 +1,6 @@
 //! The /act dispatcher: object listing, verb invocation, precondition refusals and accessor mapping.
 
-use crate::query_params::{builtin_refusal, cascade_refusal, request_only_refusal, ParsedQuery, QueryRefusal};
+use crate::query_params::{builtin_refusal, property_refusal, request_only_refusal, ParsedQuery, QueryRefusal};
 use crate::*;
 
 /// The query names `GET /act` takes.
@@ -94,8 +94,11 @@ async fn list_objects_handler_inner(
             return resp;
         }
     };
+    // A listing that returns or filters on values a rule covers is for one caller (ADR-0221 D11).
+    let covered = (filter.is_some() || read_mask.is_some())
+        && state.site_checks.as_deref().is_some_and(|c| c.reaches_listing(prefix.as_deref().unwrap_or("")));
     let st = state.clone();
-    let resp = invoke::run_blocking_read(permit, move || {
+    let mut resp = invoke::run_blocking_read(permit, move || {
         list_objects_op(
             &st,
             &principal,
@@ -116,6 +119,9 @@ async fn list_objects_handler_inner(
             "",
         )
     });
+    if covered {
+        keep_from_shared_caches(&mut resp);
+    }
     access_log("GET", "/act", &who, resp.status());
     resp
 }
@@ -141,25 +147,14 @@ pub(crate) async fn handle_act(
     headers: HeaderMap,
     deadline: Option<axum::Extension<crate::compile_cache::sched::RequestDeadline>>,
     write_scope: Option<axum::Extension<crate::write_scope::RequestWriteScope>>,
-    body: Bytes,
+    http_util::RequestBody(body): http_util::RequestBody,
 ) -> Response {
     use tracing::Instrument as _;
     // A path the extractor cannot read (not valid UTF-8 once decoded) is the client's mistake: a problem
     // body, not the extractor's plain-text rejection, for every method alike.
     let path = match path {
         Ok(p) => p,
-        Err(rejection) => {
-            use axum::extract::{path::ErrorKind, rejection::PathRejection};
-            let detail = match &rejection {
-                PathRejection::FailedToDeserializePathParams(e)
-                    if matches!(e.kind(), ErrorKind::InvalidUtf8InPathParam { .. }) =>
-                {
-                    "object path is not valid UTF-8"
-                }
-                _ => "object path could not be read",
-            };
-            return problem(StatusCode::BAD_REQUEST, "invalid-input", detail.into(), "");
-        }
+        Err(rejection) => return http_util::unreadable_path_problem("object path", &rejection),
     };
     // ADR-0187: a verb-property route has no rule for the field, so it is refused; the other two shapes read it, and
     // from here on their response echoes it (a 401, 403 or 404 included).
@@ -235,6 +230,62 @@ fn keep_from_shared_caches(resp: &mut Response) {
     }
 }
 
+/// The dispatcher's own route.
+pub(crate) const ACT_ROUTE: &str = "/act/{*path}";
+
+/// The noun of an item route (`/act/<noun>/{id}`) whose id starts with `:`. `/a/:x` is the route `/a:x`, so such a
+/// request names a verb of the noun, not an item.
+fn verb_alias_noun(req: &axum::extract::Request) -> Option<&str> {
+    let matched = req.extensions().get::<axum::extract::MatchedPath>()?;
+    let noun = matched.as_str().strip_prefix("/act/")?.strip_suffix("/{id}")?;
+    let id = req.uri().path().strip_prefix("/act/")?.strip_prefix(noun)?.strip_prefix('/')?;
+    (id.starts_with(':') || id.get(..3).is_some_and(|c| c.eq_ignore_ascii_case("%3a"))).then_some(noun)
+}
+
+/// The route that answers `req`: the one axum matched, or the dispatcher's for a verb alias at an item route.
+pub(crate) fn answering_route(req: &axum::extract::Request) -> Option<&str> {
+    if verb_alias_noun(req).is_some() {
+        return Some(ACT_ROUTE);
+    }
+    req.extensions().get::<axum::extract::MatchedPath>().map(|m| m.as_str())
+}
+
+/// Add the item route `path` (`/act/<noun>/{id}`), which matches before the dispatcher's, and hand the dispatcher
+/// every verb alias that reaches it. The hand-over wraps `items` from outside: inside it, axum would put the item
+/// route's `Allow` on a verb's answer.
+pub(crate) fn with_item_route(
+    router: axum::Router<Arc<AppState>>,
+    state: &Arc<AppState>,
+    path: &str,
+    items: axum::routing::MethodRouter<Arc<AppState>>,
+) -> axum::Router<Arc<AppState>> {
+    let alias = axum::middleware::from_fn_with_state(state.clone(), verb_alias_or_item);
+    router.route_service(path, tower::Layer::layer(&alias, items.with_state(state.clone())))
+}
+
+async fn verb_alias_or_item(
+    State(state): State<Arc<AppState>>,
+    req: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> Response {
+    use axum::extract::{OriginalUri, RawQuery};
+    let Some(noun) = verb_alias_noun(&req).map(str::to_string) else { return next.run(req).await };
+    let dispatch = move |method: Method,
+                         state: State<Arc<AppState>>,
+                         id: Result<Path<String>, axum::extract::rejection::PathRejection>,
+                         params: Query<HashMap<String, String>>,
+                         raw_query: RawQuery,
+                         uri: OriginalUri,
+                         headers: HeaderMap,
+                         deadline: Option<axum::Extension<crate::compile_cache::sched::RequestDeadline>>,
+                         write_scope: Option<axum::Extension<crate::write_scope::RequestWriteScope>>,
+                         body: http_util::RequestBody| {
+        let path = id.map(|Path(id)| Path(format!("{noun}/{id}")));
+        handle_act(method, state, path, params, raw_query, uri, headers, deadline, write_scope, body)
+    };
+    axum::handler::Handler::call(dispatch, req, state).await
+}
+
 /// How `/act/{*path}` reads a decoded tail; the one classification `handle_act` (the write-scope check) and
 /// [`handle_act_inner`] (its branch) both follow.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -254,6 +305,30 @@ pub(crate) fn act_shape(decoded: &str) -> ActShape {
         Some((obj, rest)) if obj.contains(':') || rest.contains('/') => ActShape::Property,
         Some(_) => ActShape::Invoke,
     }
+}
+
+/// What a canonical path (`a:x`, not `a/:x`) is refused with for its spelling alone, in the core draft's order: the
+/// arguments of [`problem`]. `/act` and the `/mcp` call tools both ask it first. Nothing after the last `:` is judged,
+/// and no detail repeats the path.
+pub(crate) fn path_refusal(path: &str) -> Option<(StatusCode, &'static str, String, &str)> {
+    let (obj, has_verb) = path.rsplit_once(':').map_or((path, false), |(o, _)| (o, true));
+    let invalid = |detail: String| Some((StatusCode::BAD_REQUEST, "invalid-input", detail, ""));
+    let dotted = |p: &str| p.split('/').any(|seg| seg == "." || seg == "..");
+    // The second reading finds the `..` of `a/..:x:y`, which the first sees as the segment `..:x`.
+    if dotted(obj) || path.split_once(':').is_some_and(|(first, _)| dotted(first)) {
+        return invalid("object path has a '.' or '..' segment".into());
+    }
+    if obj.len() > MAX_OBJECT_PATH_BYTES {
+        return invalid(path_cap_detail());
+    }
+    if has_verb && obj.split('/').any(|seg| seg.starts_with('@')) {
+        return invalid("object path uses the reserved '@' namespace".into());
+    }
+    if obj.contains(':') {
+        let detail = "nested verb-property addressing is not yet supported".into();
+        return Some((StatusCode::NOT_IMPLEMENTED, "unsupported-feature", detail, path));
+    }
+    None
 }
 
 /// The bound `?meta=access` puts on `write`, `delete` and `manage` (ADR-0201): may this request's credential and
@@ -289,23 +364,9 @@ async fn handle_act_inner(
 ) -> Response {
     // `/a/:x` is the route `/a:x`: rewritten first, so every later check and log sees one spelling.
     let path = crate::registry::join_verb_alias(&path).into_owned();
-    // An object path with a `.` or `..` segment is not addressable: refused before any other
-    // outcome (the 404 of an unknown verb, PATCH's 405, OPTIONS' 204). The detail does not echo
-    // the path. A `:verb` request is judged on the object part only.
-    let obj_part = path.rsplit_once(':').map_or(path.as_str(), |(o, _)| o);
-    if obj_part.split('/').any(|seg| seg == "." || seg == "..") {
-        return problem(StatusCode::BAD_REQUEST, "invalid-input", "object path has a '.' or '..' segment".into(), "");
-    }
-    if obj_part.len() > MAX_OBJECT_PATH_BYTES {
-        return problem(StatusCode::BAD_REQUEST, "invalid-input", path_cap_detail(), "");
-    }
-    if path.contains(':') && obj_part.split('/').any(|seg| seg.starts_with('@')) {
-        return problem(
-            StatusCode::BAD_REQUEST,
-            "invalid-input",
-            "object path uses the reserved '@' namespace".into(),
-            "",
-        );
+    // Before any other outcome: the 404 of an unknown verb, PATCH's 405, OPTIONS' 204.
+    if let Some((status, code, detail, verb)) = path_refusal(&path) {
+        return problem(status, code, detail, verb);
     }
     let (obj, rest) = match (act_shape(&path), path.rsplit_once(':')) {
         (ActShape::Invoke | ActShape::Property, Some(x)) => x,
@@ -711,14 +772,6 @@ async fn handle_act_inner(
             return resp;
         }
     };
-    if obj.contains(':') {
-        return problem(
-            StatusCode::NOT_IMPLEMENTED,
-            "unsupported-feature",
-            "nested verb-property addressing is not yet supported".into(),
-            &path,
-        );
-    }
     let (verb, property) = match rest.split_once('/') {
         Some((v, p)) => (v, Some(p.to_string())),
         None => (rest, None),
@@ -816,7 +869,7 @@ async fn handle_act_inner(
     // The 405 sites below (a wrong-method invocation, a method the property does
     // not support) all get the OPTIONS method set as `Allow`.
     let allow_prop = property.clone();
-    // The query is decoded once. A property route reads it for `_cascade` alone.
+    // The query is decoded once. A property route reads it only to refuse it.
     let query = Arc::new(ParsedQuery::parse(raw_query.as_deref().unwrap_or("")));
     let resp = match property {
         Some(prop) => {
@@ -827,15 +880,11 @@ async fn handle_act_inner(
             if let Some(resp) = deny_anonymous_mutation(&state, &principal, &method) {
                 return resp;
             }
-            // Ignored, it would let a DELETE of the code remove a verb for a client that asked to keep it (ADR-0219).
-            if let Some(r) = cascade_refusal(&query) {
+            // No property defines a parameter. Ignored, `_cascade` would let a DELETE of the code remove a verb for a
+            // client that asked to keep it (ADR-0219).
+            if let Some(r) = property_refusal(&query) {
+                let r = if prop == "code" && method == Method::PUT { r.escaped() } else { r };
                 return http_util::query_param_problem(&route, &r);
-            }
-            // `PUT :verb/code` takes no query parameter, so any is unknown.
-            if prop == "code" && method == Method::PUT {
-                if let Some(name) = params.keys().min() {
-                    return management::unknown_param_problem(&[name.as_str()], &[], &route);
-                }
             }
             // The management plane can do CPU-bound wasm work (compile-only source
             // validation on PUT :code) and synchronous FsStore I/O; run it off the

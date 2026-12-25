@@ -1,7 +1,9 @@
 //! The `restact grant` commands and grant contexts, through the binary against a mock host.
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
+use crate::config_lock::{hold, start};
 use crate::grant_support::*;
+use crate::kill_on_drop::SpawnOwned as _;
 use restact::grant::GrantRecord;
 use std::io::Write as _;
 use std::os::unix::fs::PermissionsExt;
@@ -31,7 +33,7 @@ fn restact(d: &Dir, env: &[(&str, &str)], stdin: Option<&str>, args: &[&str]) ->
         .stdin(if stdin.is_some() { Stdio::piped() } else { Stdio::null() })
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
-    let mut child = c.spawn().unwrap();
+    let mut child = c.spawn_owned().unwrap();
     if let Some(s) = stdin {
         child.stdin.take().unwrap().write_all(s.as_bytes()).unwrap();
     }
@@ -536,7 +538,7 @@ async fn parallel_commands_on_one_grant_context_leave_the_grant_live() {
                 .args(["--context", "agent", "get", "x"])
                 .stdout(Stdio::null())
                 .stderr(Stdio::piped())
-                .spawn()
+                .spawn_owned()
                 .unwrap()
         })
         .collect();
@@ -619,15 +621,21 @@ async fn context_show_and_rm_lifecycle_and_failure_modes() {
         let id = h.id();
         let d = Dir::new("ctxrmlate");
         both(&d, &h);
-        let guard = ReadOnly::new(&d.0);
-        let o = restact(&d, &[], None, &["context", "rm", "agent"]);
-        drop(guard);
-        assert_ne!(o.code, 0, "ctxrmlate: {}", o.all());
+        let grant_lock = d.grants().join("agent.lock");
+        let held = hold(&grant_lock);
+        let mut cmd = start(&d, &d.config(), "", &["context", "rm", "agent"]);
+        cmd.waits_for(&grant_lock);
+        // A non-empty directory in the config's place refuses the save, after the record is gone.
+        std::fs::remove_file(d.config()).unwrap();
+        std::fs::create_dir_all(d.config().join("x")).unwrap();
+        drop(held);
+        let (code, said) = cmd.finish();
+        assert_ne!(code, 0, "ctxrmlate: the save did not fail");
         assert!(!d.grant_file("agent").exists(), "the record was deleted before the failure");
         assert!(
-            o.err.contains("stays live") && o.err.contains(&format!("restact grant rm -- {id}")),
+            said.contains("stays live") && said.contains(&format!("restact grant rm -- {id}")),
             "ctxrmlate: {}",
-            o.err
+            said.replace(SECRET0, "[redacted]").replace(USER_TOKEN, "[redacted]")
         );
     }
 }
@@ -652,18 +660,30 @@ async fn grant_rm_set_ls_and_damaged_record() {
     }
 
     // 2. grant rm keeps local state when revoke fails.
-    {
+    for (status, exit) in [(500u16, 1), (403, 4)] {
         let h = grant_host(900).await;
         let id = h.id();
-        h.with(|s| s.delete_status = 500);
-        let d = Dir::new("grmfail");
+        h.with(|s| s.delete_status = status);
+        let d = Dir::new(&format!("grmfail-{status}"));
         both(&d, &h);
         let before = std::fs::read_to_string(d.grant_file("agent")).unwrap();
         let o = restact(&d, &[], None, &["--context", "main", "grant", "rm", "agent", "--yes"]);
-        assert_eq!(o.code, 1, "grmfail: {}", o.all());
+        assert_eq!(o.code, exit, "grmfail {status}: {}", o.all());
         assert!(o.err.contains(id.as_str()), "the failure names the grant id: {}", o.err);
         assert_eq!(std::fs::read_to_string(d.grant_file("agent")).unwrap(), before, "grmfail record kept");
         assert!(std::fs::read_to_string(d.config()).unwrap().contains("[contexts.agent]"), "grmfail config kept");
+    }
+
+    // A grant the host no longer knows is forgotten locally.
+    {
+        let h = grant_host(900).await;
+        h.with(|s| s.delete_status = 404);
+        let d = Dir::new("grmgone");
+        both(&d, &h);
+        let o = restact(&d, &[], None, &["--context", "main", "grant", "rm", "agent", "--yes"]);
+        assert_eq!(o.code, 0, "grmgone: {}", o.all());
+        assert!(!d.grant_file("agent").exists(), "grmgone file gone");
+        assert!(!std::fs::read_to_string(d.config()).unwrap().contains("[contexts.agent]"), "grmgone config gone");
     }
 
     // 3. grant rm without --yes off a terminal revokes nothing.
@@ -766,4 +786,178 @@ async fn grant_rm_set_ls_and_damaged_record() {
         }
         assert_eq!(grants_requests(&h), 0, "nothing is sent for a damaged record");
     }
+}
+
+// ---- a refused actor sees the grants that bind it ----------------------------------------------------
+
+const TODAY_403: &str = "restact: the host refused the request (HTTP 403): delegation-bound\n";
+/// 1_782_864_000 as the command prints times.
+const EXPIRY: u64 = 1_782_864_000;
+const EXPIRY_UTC: &str = "2026-07-01 00:00:00 UTC";
+
+fn bound_problem(bound: Option<serde_json::Value>) -> serde_json::Value {
+    let mut body = serde_json::json!({
+        "type": "about:blank", "title": "Forbidden", "status": 403, "restact_code": "delegation-bound",
+        "restact_verb": "", "detail": "SERVER-DETAIL-must-not-show", "restact_other": "SERVER-OTHER-must-not-show",
+    });
+    if let Some(b) = bound {
+        body["restact_bound_by"] = b;
+    }
+    body
+}
+
+/// A delegation host that refuses the grants API `403` with `body`.
+async fn refusing_host(body: serde_json::Value) -> restact::testing::MockHost {
+    restact::testing::mock_router(move |req| {
+        if req.method == "GET" && req.path == "/.well-known/restact" {
+            let features = ["delegated-tokens".to_string(), "delegated-client-actors".to_string()];
+            return restact::testing::json_reply(200, &discovery(&features));
+        }
+        (403, "content-type: application/problem+json\r\n".to_string(), body.to_string().into_bytes())
+    })
+    .await
+}
+
+/// `grant create` against a host that answers with `body`; the refusal must have been served.
+async fn create_refused(tag: &str, body: serde_json::Value, json: bool) -> Out {
+    let h = refusing_host(body).await;
+    let d = Dir::new(tag);
+    user_setup(&d, &h.url, true);
+    let mut args = vec!["--context", "main", "grant", "create", "agent"];
+    if json {
+        args.insert(0, "--json");
+    }
+    let o = restact(&d, &[], None, &args);
+    assert!(
+        h.requests().iter().any(|r| r.method == "POST" && r.path == "/act/tokens/grants"),
+        "{tag}: the refusal was never served: {}",
+        o.all()
+    );
+    assert_eq!(o.code, 4, "{tag}: a 403 stays an auth failure: {}", o.all());
+    o
+}
+
+fn entry(id: &str, expires_at: u64) -> serde_json::Value {
+    serde_json::json!({"id": id, "expires_at": expires_at})
+}
+
+/// The id is shown on a line that also shows its expiry.
+fn assert_shown(o: &Out, id: &str) {
+    assert!(
+        o.err.lines().any(|l| l.contains(id) && (l.contains(EXPIRY_UTC) || l.contains(&EXPIRY.to_string()))),
+        "grant {id} and its expiry are not shown: {}",
+        o.all()
+    );
+}
+
+fn assert_no_server_text(o: &Out) {
+    for leak in ["SERVER-DETAIL", "SERVER-OTHER", "HOSTILE", "\u{1b}", "\u{7}", "\u{202e}"] {
+        assert!(!o.all().contains(leak), "server text {leak:?} is repeated: {:?}", o.all());
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_refused_actor_sees_the_one_grant_that_binds_it() {
+    let o =
+        create_refused("bound-one", bound_problem(Some(serde_json::json!([entry("bnd-one-1", EXPIRY)]))), false).await;
+    assert!(o.err.contains("delegation-bound"), "{}", o.all());
+    assert_shown(&o, "bnd-one-1");
+    assert_no_server_text(&o);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_refused_actor_sees_every_grant_that_binds_it() {
+    let list = serde_json::json!([entry("bnd-a.1", EXPIRY), entry("bnd_b~2", EXPIRY), entry("bnd-c-3", EXPIRY)]);
+    let o = create_refused("bound-many", bound_problem(Some(list)), false).await;
+    for id in ["bnd-a.1", "bnd_b~2", "bnd-c-3"] {
+        assert_shown(&o, id);
+    }
+    assert_no_server_text(&o);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_malformed_entry_is_left_out_and_never_echoed() {
+    use serde_json::json;
+    let long = format!("HOSTILE{}", "a".repeat(4096));
+    let list = json!([
+        "HOSTILE-string", 7, null, ["HOSTILE-array"],
+        {"expires_at": EXPIRY},
+        {"id": "HOSTILE-no-time"},
+        {"id": 12345, "expires_at": EXPIRY},
+        {"id": "", "expires_at": EXPIRY},
+        {"id": "..", "expires_at": EXPIRY},
+        {"id": "HOSTILE with space", "expires_at": EXPIRY},
+        {"id": "HOSTILE\nrestact: forged line", "expires_at": EXPIRY},
+        {"id": "HOSTILE\u{1b}[31mred", "expires_at": EXPIRY},
+        {"id": "HOSTILE\u{202e}", "expires_at": EXPIRY},
+        {"id": "HOSTILE;touch-x", "expires_at": EXPIRY},
+        {"id": long, "expires_at": EXPIRY},
+        {"id": "HOSTILE-text-time", "expires_at": "HOSTILE\u{7}"},
+        {"id": "HOSTILE-negative", "expires_at": -1},
+        {"id": "HOSTILE-float", "expires_at": 1.5},
+        {"id": "HOSTILE-object", "expires_at": {"at": "HOSTILE"}},
+        {"id": "bnd-good-1", "expires_at": EXPIRY, "label": "HOSTILE-label"},
+    ]);
+    let o = create_refused("bound-hostile", bound_problem(Some(list)), false).await;
+    assert_shown(&o, "bnd-good-1");
+    assert!(!o.all().contains("forged line") && !o.all().contains("touch-x"), "{}", o.all());
+    assert_no_server_text(&o);
+    assert!(o.err.len() < 1024, "the refused entries leave no trace: {:?}", o.err);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_largest_expiry_does_not_break_the_refusal() {
+    // `create_refused` asserts the exit code, which a panic would change.
+    let list = serde_json::json!([entry("bnd-max", u64::MAX), entry("bnd-next", EXPIRY)]);
+    let o = create_refused("bound-max", bound_problem(Some(list)), false).await;
+    assert_shown(&o, "bnd-next");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn no_more_grants_are_shown_than_the_host_may_send() {
+    let list: Vec<_> = (0..200).map(|n| entry(&format!("bnd{n:03}x"), EXPIRY)).collect();
+    let o = create_refused("bound-flood", bound_problem(Some(serde_json::Value::Array(list))), false).await;
+    for n in 0..16 {
+        assert_shown(&o, &format!("bnd{n:03}x"));
+    }
+    for n in 16..200 {
+        assert!(!o.all().contains(&format!("bnd{n:03}x")), "entry {n} is past the cap: {}", o.all());
+    }
+    assert!(o.err.lines().count() <= 20, "{}", o.err);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_refusal_that_names_no_grant_prints_as_before() {
+    use serde_json::json;
+    for (tag, bound) in [
+        ("bound-absent", None),
+        ("bound-empty", Some(json!([]))),
+        ("bound-string", Some(json!("HOSTILE"))),
+        ("bound-object", Some(json!({"id": "HOSTILE", "expires_at": EXPIRY}))),
+        ("bound-all-bad", Some(json!([{"id": "HOSTILE x", "expires_at": EXPIRY}]))),
+    ] {
+        let o = create_refused(tag, bound_problem(bound), false).await;
+        assert_eq!((o.out.as_str(), o.err.as_str()), ("", TODAY_403), "{tag}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_json_error_names_the_binding_grants_and_no_other_server_text() {
+    let list = serde_json::json!([entry("bnd-json-1", EXPIRY), {"id": "HOSTILE x", "expires_at": EXPIRY}]);
+    let o = create_refused("bound-json", bound_problem(Some(list)), true).await;
+    let doc: serde_json::Value = serde_json::from_str(o.out.trim()).unwrap_or_else(|e| panic!("{e}: {}", o.all()));
+    assert_eq!(doc["error"]["exit"], 4, "{doc}");
+    assert!(doc.to_string().contains("bnd-json-1"), "{doc}");
+    assert_no_server_text(&o);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_refused_grant_set_names_the_binding_grants() {
+    let h = refusing_host(bound_problem(Some(serde_json::json!([entry("bnd-set-1", EXPIRY)])))).await;
+    let d = Dir::new("bound-set");
+    user_setup(&d, &h.url, true);
+    let o = restact(&d, &[], None, &["--context", "main", "grant", "set", "some-grant-id", "--write"]);
+    assert!(h.requests().iter().any(|r| r.method == "PATCH"), "the refusal was never served: {}", o.all());
+    assert_eq!(o.code, 4, "{}", o.all());
+    assert_shown(&o, "bnd-set-1");
 }

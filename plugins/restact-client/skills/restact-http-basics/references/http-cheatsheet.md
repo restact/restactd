@@ -96,7 +96,7 @@ A verb deployed with `http=true` answers with a status, header fields and conten
 Rules that bite:
 - A query name the request does not take is `400`. Plain `GET`/`PUT`/`DELETE` take none; `?meta=policy` takes `raw` too;
   a stream takes `scope` and `after`; the listing takes `prefix`, `pageSize`, `pageToken`, `filter`, `readMask`/`read_mask`;
-  an accessor takes `input` (function only) and its `request_query` names (`*` drops the rest). Never `access_token` or `_` names, except `_cascade=refuse` on `DELETE` of an object (check the feature token first); on `…:verb/code` and the other verb properties it is `400`.
+  an accessor takes `input` (function only) and its `request_query` names (`*` drops the rest). Never `access_token` or `_` names, except `_cascade=refuse` on `DELETE` of an object (check the feature token first). `…:verb/code` and the other verb properties take no parameter at all: any is `400` and nothing changes.
 - The first writer becomes `$owner`. By default anyone can read and only
   the owner can write or delete. Undeclared properties follow the effective
   object policy. Set `$policy.read` to keep data private.
@@ -181,5 +181,5 @@ like any request.
 | Allowed methods for a verb (`204` + `Allow`) | `OPTIONS /act/<obj>:<verb>` |
 | Allow set for a property | `OPTIONS /act/<obj>:<verb>/<prop>` |
 | Liveness | `GET /healthz` |
-| Admin clean-reset | `POST /admin/reset` (feature `admin-reset`; `404` unless the operator enabled it; `409 conflict` while a checkpoint runs, so retry; `503` (`Retry-After`) when running invocations do not drain in 10 s or the host is busy compiling, nothing was changed, so run it again (always `503` when `RESTACT_MAX_WASM_INFLIGHT` is `0` or above `4294967295`); from its clear until its wipe ends, other requests (not the probes, discovery or `/openapi.json`) and a listing, `?meta` read or subscription still running get `503` `Retry-After: 1`; on PostgreSQL stop the other nodes and have no management writes in flight) |
+| Admin clean-reset | `POST /admin/reset` (feature `admin-reset`; `404` unless the operator enabled it; `409 conflict` while a checkpoint runs, so retry; `503` (`Retry-After`) when running invocations, property writes, verb removals or ownership moves do not end in 10 s, or the host is busy compiling, nothing was changed, so run it again (always `503` when `RESTACT_MAX_WASM_INFLIGHT` is `0` or above `4294967295`); from its clear until its wipe ends, other requests (not the probes, discovery or `/openapi.json`) and a listing, `?meta` read or subscription still running get `503` `Retry-After: 1`; on PostgreSQL stop the other nodes and have no management writes in flight) |
 | Operator ownership recovery | `POST /admin/reown` (feature `admin-reown`; `404` unless `RESTACT_ADMIN_REOWN=sub:<id>` is set). Ownership is otherwise fixed; this is the only way an owner changes |

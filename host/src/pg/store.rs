@@ -291,8 +291,7 @@ fn build_select(q: &Query, keys_of: Option<usize>) -> BuiltQuery {
         let parsed = serde_json::from_str::<serde_json::Value>(v)
             .ok()
             .and_then(|p| crate::canonical_json::normalize_value(p).ok())
-            .and_then(|p| crate::canonical_json::canonical_json(&p).ok())
-            .and_then(|b| String::from_utf8(b).ok());
+            .map(|p| crate::canonical_json::canonical_json(&p));
         match parsed {
             Some(pj) => {
                 let pp = ph(&mut binds, BindValue::Text(pj));
@@ -554,11 +553,18 @@ impl PgStore {
             // A path with no row yet has nothing to lock, so a racing creator could slip in between the
             // read below and the upsert and hand the trigger an old blob that was not locked here. These
             // transaction locks, in hash order and before anything else, keep creators of a path in turn.
+            // A deleted shared-scope row needs none: it has no owner and no blob to miscount, its writers hold
+            // the anchor's coordinator lock, and one delete can remove many (the lock table is server-wide).
+            let locked: Vec<&String> = rows
+                .iter()
+                .map(|(k, _, _, _)| k)
+                .chain(deletes.iter().filter(|k| !k.starts_with("@shared/")))
+                .collect();
             sqlx::query(
                 "SELECT pg_advisory_xact_lock($2, h) FROM \
                  (SELECT DISTINCT hashtext(k) AS h FROM unnest($1::text[]) k ORDER BY 1) s",
             )
-            .bind(&keys)
+            .bind(&locked)
             .bind(PATH_LOCK_CLASS)
             .fetch_all(&mut *tx)
             .await
@@ -2369,7 +2375,8 @@ impl Store for PgStore {
         // managed snapshots) that is far better than copying state through the host.
         // The file-copy checkpoint (ADR-0048) is an FsStore affordance; refuse here
         // rather than silently producing an empty/partial snapshot.
-        Err(io::Error::other(
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
             "checkpoint is not supported for the postgresql backend; use the database's own \
              snapshot/backup tooling (pg_dump, WAL archiving, or a managed snapshot)",
         ))
@@ -3748,6 +3755,59 @@ mod tests {
             assert_eq!(s.owner_object_count(owner).unwrap(), 0, "no row is left: count of {owner}");
         }
         crate::tests::blob_gc_tests::sc::finish(&*s, &tag, &[path]);
+    }
+
+    /// The server's lock table is shared by every node, so a delete must not fill it with one lock for each
+    /// shared-scope row it removes: only the object's own path is locked.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn pg_ob_a_batch_takes_no_path_lock_for_the_shared_rows_it_deletes() {
+        let Some(url) = oc_url("pg_ob_a_batch_takes_no_path_lock_for_the_shared_rows_it_deletes") else { return };
+        let _units = with_lockers();
+        let path = format!("{}/o", ancestry_tag("ob15"));
+        let s = ob_store(&url, None, None);
+        let row = crate::store::Attrs::from_iter([("n".to_string(), 1.into())]);
+        let mut rows = vec![(path.clone(), row.clone())];
+        rows.extend((0..40).map(|i| (format!("@shared/{path}/{{id}}/{i}"), row.clone())));
+        s.put_attrs_batch(&rows).unwrap();
+        let paths: Vec<String> = rows.into_iter().map(|(p, _)| p).collect();
+
+        // Hold the object's row, so the batch stops with every path lock it takes already held.
+        let mut other = crate::pg::test_support::raw_connect(&url).await.expect("connect");
+        sqlx::query("BEGIN").execute(&mut other).await.unwrap();
+        sqlx::query("SELECT 1 FROM object_attrs WHERE object_path = $1 FOR UPDATE")
+            .bind(&path)
+            .execute(&mut other)
+            .await
+            .unwrap();
+        let (deleter, gone) = (s.clone(), paths.clone());
+        let delete = std::thread::spawn(move || deleter.put_delete_batch(&[], &gone));
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+        let held: i64 = loop {
+            // `objsubid = 2` is the two-key form of an advisory lock.
+            let (blocked, held): (i64, i64) = sqlx::query_as(
+                "SELECT count(DISTINCT w.pid), \
+                   (SELECT count(*) FROM pg_locks l WHERE l.locktype = 'advisory' AND l.granted AND l.objsubid = 2 \
+                    AND l.classid::bigint = $1 AND l.pid = ANY (array_agg(w.pid))) \
+                 FROM pg_locks w WHERE NOT w.granted AND w.locktype = 'transactionid' \
+                 AND pg_backend_pid() = ANY (pg_blocking_pids(w.pid))",
+            )
+            .bind(i64::from(super::PATH_LOCK_CLASS))
+            .fetch_one(&mut other)
+            .await
+            .unwrap();
+            if blocked > 0 {
+                break held;
+            }
+            assert!(std::time::Instant::now() < deadline && !delete.is_finished(), "the batch never waited");
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        };
+        sqlx::query("COMMIT").execute(&mut other).await.unwrap();
+        delete.join().expect("the delete thread").expect("the batch");
+
+        assert_eq!(held, 1, "the object's path alone is locked");
+        for p in &paths {
+            assert!(s.get_attrs(p).unwrap().is_empty(), "{p} is gone");
+        }
     }
 
     /// A recount rebuilds the bytes from the rows: drift in either direction is repaired.

@@ -19,7 +19,12 @@ pub(crate) async fn body_limit_problem_middleware(
         .and_then(|v| v.to_str().ok())
         .is_some_and(|v| v.starts_with("application/problem+json"));
     if resp.status() == StatusCode::PAYLOAD_TOO_LARGE && !is_problem {
-        return body_too_large_problem();
+        let mut problem = body_too_large_problem();
+        // A layer inside this one may have marked the answer, as the grants routes do with `no-store`.
+        if let Some(cache) = resp.headers().get(axum::http::header::CACHE_CONTROL) {
+            problem.headers_mut().insert(axum::http::header::CACHE_CONTROL, cache.clone());
+        }
+        return problem;
     }
     resp
 }
@@ -117,7 +122,7 @@ pub(crate) async fn http_server_span_middleware(req: axum::extract::Request, nex
     // or recorded verbatim.
     let raw_host = req.headers().get(axum::http::header::HOST).and_then(|v| v.to_str().ok()).unwrap_or("").to_string();
     let validated_address = telemetry::facade::server_address(&raw_host).map(str::to_string);
-    let matched_route = req.extensions().get::<axum::extract::MatchedPath>().map(|m| m.as_str().to_string());
+    let matched_route = crate::server::dispatch::answering_route(&req).map(str::to_string);
     let span = telemetry::facade::http_server_span(&method, &scheme);
     if let Some(route) = &matched_route {
         telemetry::facade::record_http_route(&span, route);

@@ -3,26 +3,35 @@
 use std::any::Any;
 use std::borrow::Cow;
 use std::panic::{catch_unwind, AssertUnwindSafe};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use serde_json::Value;
 
 use super::prepare::Prepared;
-use super::registry::{Covering, Stage};
+use super::registry::{Covering, SiteRegistry, Stage};
 use super::{
-    AcceptFn, Answer, Registration, SiteKind, SiteResult, CHECK_FAILED_DETAIL, RAISED_DETAIL, REFUSED_DETAIL,
+    AcceptFn, Answer, Registration, SiteKind, SiteResult, Skip, CHECK_FAILED_DETAIL, RAISED_DETAIL, REFUSED_DETAIL,
     RESULT_REFUSED_CODE,
 };
+use crate::store::Attrs;
 use crate::wasm_exec::InvokeError;
 use crate::Principal;
 
 const ERROR_MEDIA_TYPE: &str = "text/plain; charset=utf-8";
 const MAX_JSON_DEPTH: usize = 64;
+/// How long the checks of one stored read, or of one listing page, have before the site's extra time.
+const STORED_TIME: Duration = Duration::from_millis(2_000);
 /// The codes of a verb's own that a prepared route keeps.
 const KEPT_CODES: [&str; 4] = ["invalid-input", "forbidden", "not-found", "conflict"];
 
 pub(crate) fn refused() -> InvokeError {
     InvokeError::Refused { code: RESULT_REFUSED_CODE.to_string(), detail: REFUSED_DETAIL.to_string() }
+}
+
+/// When hooks on stored values that start now must be done.
+fn stored_deadline(request: Option<Instant>, extra: Duration) -> Instant {
+    let end = Instant::now() + STORED_TIME + extra;
+    request.map_or(end, |request| request.min(end))
 }
 
 pub(super) fn check_failed() -> InvokeError {
@@ -146,11 +155,40 @@ impl Judge<'_> {
             return Err(refused());
         }
         let media_type = crate::invoke::served_media_type(media_type);
+        self.body(SiteKind::Function, None, bytes, media_type, deadline, prepared.accept)
+    }
+
+    /// `Err` is what the reader gets instead of a stored object. The store bounds its size, not the cap on a result.
+    pub(crate) fn stored_read(&self, bytes: &[u8], media_type: &str) -> Result<(), InvokeError> {
+        // Storage runs no predicate, so a read that a preparation covers gives nothing.
+        if self.covering.prepares() {
+            return Err(refused());
+        }
+        let skip = Some(Skip::Objects);
+        if self.covering.hooks(SiteKind::Object, skip).next().is_none() {
+            return Ok(());
+        }
+        let deadline = stored_deadline(crate::wasm_exec::request_deadline(), self.covering.extra());
+        let media_type = crate::invoke::served_media_type(Some(media_type));
+        self.body(SiteKind::Object, skip, bytes, media_type, deadline, Vec::new())
+    }
+
+    /// Parse a body as its type says and put it to the checks.
+    fn body(
+        &self,
+        kind: SiteKind,
+        skip: Option<Skip>,
+        bytes: &[u8],
+        media_type: &str,
+        deadline: Instant,
+        accepts: Vec<(usize, AcceptFn)>,
+    ) -> Result<(), InvokeError> {
         let (json, utf8) = classify(media_type);
         let value = if json { parse(bytes) } else { None };
         in_time(deadline)?;
         // A reader could parse what the strict parser does not, so it is refused unseen.
         if json && value.is_none() {
+            tracing::debug!(target: crate::telemetry::facade::TARGET_INVOKE, "a value no check can parse is refused");
             return Err(refused());
         }
         let text = if utf8 { std::str::from_utf8(bytes).ok() } else { None };
@@ -161,7 +199,7 @@ impl Judge<'_> {
             found
         });
         let result = SiteResult {
-            kind: SiteKind::Function,
+            kind,
             bytes,
             media_type,
             value: value.as_ref(),
@@ -172,12 +210,13 @@ impl Judge<'_> {
             caller: self.caller,
             deadline,
         };
-        self.run(&result, prepared.accept)
+        self.run(&result, skip, accepts)
     }
 
     /// `Err` is what the caller gets instead of the error.
     pub(crate) fn error(&self, code: &str, message: &str, deadline: Instant) -> Result<(), InvokeError> {
-        if self.covering.hooks(SiteKind::Error).next().is_none() {
+        let skip = Some(Skip::Errors);
+        if self.covering.hooks(SiteKind::Error, skip).next().is_none() {
             return Ok(());
         }
         if message.len() > crate::MAX_REQUEST_BODY_BYTES {
@@ -196,12 +235,17 @@ impl Judge<'_> {
             caller: self.caller,
             deadline,
         };
-        self.run(&result, Vec::new())
+        self.run(&result, skip, Vec::new())
     }
 
     /// Every covering check and predicate in order, up to the first that does not accept. No lock is held here.
-    fn run(&self, result: &SiteResult<'_>, mut accepts: Vec<(usize, AcceptFn)>) -> Result<(), InvokeError> {
-        for (index, rule, stage) in self.covering.hooks(result.kind) {
+    fn run(
+        &self,
+        result: &SiteResult<'_>,
+        skip: Option<Skip>,
+        mut accepts: Vec<(usize, AcceptFn)>,
+    ) -> Result<(), InvokeError> {
+        for (index, rule, stage) in self.covering.hooks(result.kind, skip) {
             in_time(result.deadline)?;
             let said = match stage {
                 Stage::Check(check) => catch_unwind(AssertUnwindSafe(|| check(result))),
@@ -234,6 +278,79 @@ impl Judge<'_> {
             }
         }
         Ok(())
+    }
+}
+
+/// What a listing page does with a judged row.
+pub(crate) enum RowVerdict {
+    Show,
+    /// Listed without its values, or left out of a filtered page.
+    Withhold,
+    /// The page's hook time ran out on it: the next page starts with it.
+    EndPage,
+}
+
+/// The checks on the rows of one listing page that filters on or returns values.
+pub(crate) struct PageChecks<'a> {
+    registry: &'a SiteRegistry,
+    caller: &'a Principal,
+    /// When the request ends.
+    request: Option<Instant>,
+    /// The page's one hook deadline, set by its first judged row.
+    end: Option<Instant>,
+}
+
+impl<'a> PageChecks<'a> {
+    pub(crate) fn new(registry: &'a SiteRegistry, caller: &'a Principal, request: Option<Instant>) -> Self {
+        Self { registry, caller, request, end: None }
+    }
+
+    /// Whether the page's hook time is spent.
+    pub(crate) fn spent(&self) -> bool {
+        self.end.is_some_and(|end| Instant::now() >= end)
+    }
+
+    /// What rules the row whose route is `<path>:get`; `None` lists it as an unchecked server does.
+    pub(crate) fn row<'r>(&self, route: &'r str) -> Option<Judge<'r>>
+    where
+        'a: 'r,
+    {
+        let covering = self.registry.covering(route, false)?;
+        let judged = covering.hooks(SiteKind::Object, Some(Skip::Listings)).next().is_some();
+        (covering.prepares() || judged).then_some(Judge { covering, route, caller: self.caller })
+    }
+
+    /// Puts `members`, all that the caller reads on the row, to the checks; `None` is a row past the size bound of
+    /// a read.
+    pub(crate) fn judge_row(&mut self, judge: &Judge<'_>, members: Option<&Attrs>, page_full: bool) -> RowVerdict {
+        if judge.covering.prepares() {
+            tracing::debug!(target: crate::telemetry::facade::TARGET_INVOKE, "a preparation withholds a listed row");
+            return RowVerdict::Withhold;
+        }
+        let Some(members) = members else {
+            tracing::debug!(target: crate::telemetry::facade::TARGET_INVOKE, "a listed row is too large to judge");
+            return RowVerdict::Withhold;
+        };
+        let first = self.end.is_none();
+        let extra = judge.covering.extra();
+        let deadline = *self.end.get_or_insert_with(|| stored_deadline(self.request, extra));
+        // The bytes a plain read of these members sends.
+        let Ok(bytes) = serde_json::to_vec(members) else {
+            tracing::debug!(target: crate::telemetry::facade::TARGET_INVOKE, "a listed row cannot be serialized");
+            return RowVerdict::Withhold;
+        };
+        let skip = Some(Skip::Listings);
+        match judge.body(SiteKind::Object, skip, &bytes, "application/json", deadline, Vec::new()) {
+            Ok(()) => RowVerdict::Show,
+            // Only the row a page must get past is withheld as late, so that no other is lost to its time.
+            Err(InvokeError::Timeout) if !first || page_full => RowVerdict::EndPage,
+            Err(InvokeError::Timeout) => {
+                tracing::warn!(target: crate::telemetry::facade::TARGET_INVOKE, "a site check was late for a listed row");
+                RowVerdict::Withhold
+            }
+            // The judge logged its refusal or its failure.
+            Err(_) => RowVerdict::Withhold,
+        }
     }
 }
 

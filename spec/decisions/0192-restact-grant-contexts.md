@@ -22,7 +22,7 @@ registry change.
 ADR-0109 lets a user hand an actor part of their authority through a **grant**: read-only unless asked
 otherwise, one hour by default, 30 days at most. A **client actor** (D8) is a program on the user's machine with
 no account of its own. It proves it holds the grant with a **grant secret**, which it trades for a delegated
-token at `POST /v1/tokens/exchange`. The token lasts at most 900 seconds. Every exchange returns a new secret
+token at `POST /act/tokens/exchange`. The token lasts at most 900 seconds. Every exchange returns a new secret
 and retires the old one, and a retired secret presented again revokes the grant. So a client must run one
 exchange at a time and store the new secret before it uses the token. D8 also says where the secret may live:
 in a credential store bound to the program where the OS has one, otherwise in a file only its OS user can read,
@@ -54,9 +54,9 @@ Facts that shape the design:
 ### D1. `restact` becomes the client actor itself, with the user's own token
 
 `restact grant create` makes a PKCE pair (RFC 7636: a 43-character verifier and its S256 challenge). It creates
-the grant with the user's bearer, `POST /v1/tokens/grants` with `client: {label, code_challenge,
+the grant with the user's bearer, `POST /act/tokens/grants` with `client: {label, code_challenge,
 code_challenge_method: "S256"}`, and at once redeems the returned code with no `Authorization` header, `POST
-/v1/tokens/grants/redeem` with `{code, code_verifier}`. The host sees the same requests a sign-in page would
+/act/tokens/grants/redeem` with `{code, code_verifier}`. The host sees the same requests a sign-in page would
 send, and every host rule applies. The user's bearer comes from the selected context's stored token,
 `RESTACT_TOKEN` or `--token-stdin`.
 
@@ -140,7 +140,7 @@ pays one extra round trip and rotates the secret each run, which the host's fail
   file.
 - **The file name** is the context name plus `.toml`. Context names are 1 to 64 letters, digits, `-`, `_` or
   `.`, so there is no `/`, and the suffix keeps `.` and `..` from naming a directory.
-- **The secret goes only to `/v1/tokens/exchange` at the grant file's `url`.** When `config.toml` gives that
+- **The secret goes only to `/act/tokens/exchange` at the grant file's `url`.** When `config.toml` gives that
   context a URL of another origin, exit 2, so an edit to `config.toml` cannot send the secret elsewhere. ADR-0128
   D3's config-trust and plaintext rules apply to create, redeem and the exchange.
 - **One credential per context.** A context with both a grant file and a stored token is refused, exit 2. `grant
@@ -149,7 +149,9 @@ pays one extra round trip and rotates the secret each run, which the host's fail
   macOS, so the kernel drops it when a process dies and a crash never wedges the grant). The client waits up to
   10 seconds, then exits 2 naming the lock file. It re-reads the secret inside the lock and never keeps it in
   memory across a release. Removing a grant takes the same lock, and the lock file is never unlinked, so a
-  refresh in flight cannot recreate a removed record.
+  refresh in flight cannot recreate a removed record. A command that changes `config.toml` or
+  `credentials.toml` holds a second lock, `config.lock` beside `config.toml`, and takes it before a grant lock,
+  never after.
 - **Save before use.** Under the lock, the file store writes a temporary file and renames it over the old one;
   the Keychain store updates the item. After the lock is released, the file store syncs the file and the
   directory, and only then is the token used. A sync can take seconds on a busy disk, so keeping it outside the
@@ -191,7 +193,7 @@ Why: it keeps ADR-0109's chosen default instead of overriding it in one client.
 
 ### D8. Logout and revocation
 
-`grant rm AGENT` is logout. It revokes on the host first (`DELETE /v1/tokens/grants/{id}`) and deletes the
+`grant rm AGENT` is logout. It revokes on the host first (`DELETE /act/tokens/grants/{id}`) and deletes the
 local state only on `204` or `404`. On any other answer, or none, it keeps the local state so the user can
 retry, and exits non-zero naming the grant id and its expiry. `context rm AGENT` stays local-only, as today, and
 says plainly that the grant is live until its expiry. When an operator turns delegation off (ADR-0109 D12), the
@@ -316,7 +318,7 @@ Four PRs, each opened with test-engineer's failing tests, then the implementer, 
 - **HTTP API:** none. The host is unchanged. The client uses only the draft's wire (grants, redeem, exchange), so
   it works with any server advertising `delegated-tokens` and `delegated-client-actors`, and exits 3 elsewhere.
 - **`restact mcp`:** gains the grant context over stdio with self-refresh (D4), refuses an inherited env bearer
-  on it (D6), and uses the URL only when listening (D9). It talks to `/v1`, not to the host's `/mcp` facet, so
+  on it (D6), and uses the URL only when listening (D9). It talks to `/act`, not to the host's `/mcp` facet, so
   it does not need `mcp-delegated-tokens`.
 - **`plugins/`:** the `restact-client` plugin starts the bridge with no context flag, so a grant context reaches
   it through `RESTACT_CONTEXT`. Whether `.mcp.json` should name a context is settled in the docs PR, and

@@ -1,11 +1,11 @@
 # Per black-box suite: assertion sites, then RESTACT_ISOLATION=process occurrences (scripts/ci/check-suite-floors.sh); a suite may not hold fewer.
 # Regenerate with scripts/ci/check-suite-floors.sh --update (raises, never lowers or drops); lower a line only on purpose.
-accessor-test.sh 472 8
+accessor-test.sh 535 10
 auth-test.sh 359 5
 binary-test.sh 509 14
 body-budget-test.sh 170 3
 body-deadline-test.sh 45 1
-cas-test.sh 1019 11
+cas-test.sh 1034 11
 check-verb-types-test.sh 127 0
 checkpoint-test.sh 152 4
 cli-test.sh 1375 1
@@ -16,16 +16,16 @@ connection-limit-test.sh 83 1
 egress-test.sh 77 1
 http-verbs-test.sh 480 15
 isolation-test.sh 135 5
-lent-authority-test.sh 273 2
+lent-authority-test.sh 281 2
 lifecycle-test.sh 190 6
 llm-test.sh 23 0
 native-test.sh 120 2
 object-binding-test.sh 466 8
-object-delete-test.sh 123 7
+object-delete-test.sh 165 8
 oidc-test.sh 36 0
 pairwise-identity-test.sh 296 1
 parent-dumpable-test.sh 91 4
-postgres-test.sh 787 8
+postgres-test.sh 789 9
 py-parity-test.sh 317 2
 query-test.sh 311 5
 quota-deploy-test.sh 63 0
@@ -41,4 +41,4 @@ transport-test.sh 106 3
 verb-contract-test.sh 880 14
 webhook-test.sh 222 1
 worker-env-test.sh 19 1
-spike-smoke.sh 847 0
+spike-smoke.sh 849 0

@@ -7,12 +7,14 @@
 //! (`produced_response`, which resolves a verb's `produces`) stays in `main.rs`.
 
 use axum::{
-    body::Body,
+    body::{Body, Bytes},
+    extract::{path::ErrorKind, rejection::PathRejection, FromRequest, FromRequestParts, Path, Request},
     http::{
         header::{ALLOW, CONTENT_TYPE, ETAG},
+        request::Parts,
         HeaderValue, StatusCode, Uri,
     },
-    response::Response,
+    response::{IntoResponse, Response},
 };
 
 use crate::wasm_exec::InvokeError;
@@ -30,6 +32,59 @@ pub(crate) fn not_found_response(req_path: &str) -> Response {
 /// Axum-handler form of [`not_found_response`], mountable as a fallback.
 pub(crate) async fn not_found(uri: Uri) -> Response {
     not_found_response(uri.path())
+}
+
+/// The `400` for a path the extractor cannot read, in place of its plain-text rejection. `what` names the part.
+pub(crate) fn unreadable_path_problem(what: &str, rejection: &PathRejection) -> Response {
+    let why = match rejection {
+        PathRejection::FailedToDeserializePathParams(e)
+            if matches!(e.kind(), ErrorKind::InvalidUtf8InPathParam { .. }) =>
+        {
+            "is not valid UTF-8"
+        }
+        _ => "could not be read",
+    };
+    problem(StatusCode::BAD_REQUEST, "invalid-input", format!("{what} {why}"), "")
+}
+
+/// The `{id}` of an item route. A bare `Path<String>` would answer an unreadable one in plain text.
+pub(crate) struct ItemId(pub(crate) String);
+
+impl<S: Send + Sync> FromRequestParts<S> for ItemId {
+    type Rejection = Response;
+
+    async fn from_request_parts(parts: &mut Parts, state: &S) -> Result<Self, Response> {
+        match Path::<String>::from_request_parts(parts, state).await {
+            Ok(Path(id)) => Ok(ItemId(id)),
+            Err(rejection) => Err(unreadable_path_problem("the id in the path", &rejection)),
+        }
+    }
+}
+
+/// The whole request body. A bare `Bytes` would answer one that breaks off or is badly framed in plain text. The size
+/// refusal passes through, for `body_limit_problem_middleware` to answer.
+pub(crate) struct RequestBody(pub(crate) Bytes);
+
+impl<S: Send + Sync> FromRequest<S> for RequestBody {
+    type Rejection = Response;
+
+    async fn from_request(req: Request, state: &S) -> Result<Self, Response> {
+        match Bytes::from_request(req, state).await {
+            Ok(body) => Ok(RequestBody(body)),
+            Err(rejection) if rejection.status() == StatusCode::PAYLOAD_TOO_LARGE => Err(rejection.into_response()),
+            Err(_) => Err(unreadable_body_problem()),
+        }
+    }
+}
+
+/// The answer to a request body that breaks off or is badly framed.
+pub(crate) fn unreadable_body_problem() -> Response {
+    problem(StatusCode::BAD_REQUEST, "invalid-input", "the request body could not be read".into(), "")
+}
+
+/// Whether `axum::body::to_bytes` failed because the body is over its limit, and not because the read failed.
+pub(crate) fn over_body_limit(e: &axum::Error) -> bool {
+    std::error::Error::source(e).is_some_and(|s| s.is::<http_body_util::LengthLimitError>())
 }
 
 pub(crate) fn options_response(methods: &[&str]) -> Response {
@@ -255,6 +310,20 @@ const REGISTERED_CODES: &[&str] = &[
     "signature-invalid",
 ];
 
+/// The registered code spelled exactly `code`.
+fn registered_code(code: &str) -> Option<&'static str> {
+    REGISTERED_CODES.iter().find(|c| **c == code).copied()
+}
+
+/// Registered codes a custom route may not answer with: the first two name an outcome that is never a response's code,
+/// and the third promises a `Retry-After` and a first request that is still running.
+const NOT_FOR_ROUTES: &[&str] = &["application-error", "cancelled", "request-in-flight"];
+
+/// The registered code spelled exactly `code`, if a custom route's error may carry it.
+pub(crate) fn route_code(code: &str) -> Option<&'static str> {
+    registered_code(code).filter(|c| !NOT_FOR_ROUTES.contains(c))
+}
+
 /// Host-side failure codes that are not registered: a registration records them as `internal`.
 const HOST_SIDE_CODES: &[&str] = &["route-error"];
 
@@ -269,7 +338,7 @@ pub(crate) fn registration_error_code(e: InvokeError) -> &'static str {
         return "trap";
     }
     let (_, code, _detail) = invoke_error_parts(e);
-    if let Some(c) = REGISTERED_CODES.iter().find(|c| **c == code) {
+    if let Some(c) = registered_code(&code) {
         c
     } else if HOST_SIDE_CODES.contains(&code.as_str()) {
         "internal"
@@ -605,7 +674,12 @@ pub(crate) fn validation_internal_problem(verb: &str, detail: &str) -> Response 
 }
 
 pub(crate) fn json_response(status: StatusCode, value: serde_json::Value) -> Response {
-    let mut resp = Response::new(Body::from(serde_json::to_vec(&value).unwrap_or_default()));
+    json_bytes_response(status, serde_json::to_vec(&value).unwrap_or_default())
+}
+
+/// [`json_response`] for a body already serialized.
+pub(crate) fn json_bytes_response(status: StatusCode, body: Vec<u8>) -> Response {
+    let mut resp = Response::new(Body::from(body));
     *resp.status_mut() = status;
     resp.headers_mut().insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
     resp

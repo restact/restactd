@@ -14,6 +14,10 @@ use crate::policy::{Policy, PropScope, PropertyDef};
 use crate::sync::RwLockExt;
 use crate::wasm_exec::{Limits, VerbKind};
 
+mod property_rule;
+pub(crate) use property_rule::{rule_named, PropertyRule};
+use property_rule::{Candidate, Level};
+
 /// A verb's declared input/output JSON Schemas (ADR-0137): documentation only,
 /// already validated at the management plane. `None` = none declared.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -397,6 +401,13 @@ struct Entry {
     stamp: u64,
 }
 
+impl Entry {
+    /// `def`, one of this entry's declarations, as it enters a property rule.
+    fn candidate<'a>(&'a self, def: &'a Arc<PropertyDef>) -> Candidate<'a> {
+        Candidate { def, path: &self.path, verb: &self.verb, owner: &self.dv.policy.owner, is_native: self.is_native }
+    }
+}
+
 /// Clears the thread's reconcile floor when dropped (also on unwind).
 struct FloorGuard(Option<u64>);
 
@@ -534,6 +545,16 @@ impl Pin {
 }
 
 impl Entries {
+    /// Whether a definition at exactly `path`, in one of `slots`, declares a `shared` property.
+    fn shares_at(&self, path: &[Seg], slots: &[usize]) -> bool {
+        let shares = |e: &Entry| e.dv.data_properties.iter().any(|p| p.scope == PropScope::Shared);
+        self.roots
+            .values()
+            .filter_map(|root| root.at(path))
+            .flat_map(|node| slots.iter().filter_map(|s| node.slots[*s]))
+            .any(|stamp| self.by_stamp.get(&stamp).is_some_and(shares))
+    }
+
     /// Every live entry in write order (a dormant upload is skipped). Each step is counted in tests, so an
     /// index regressing to a scan shows.
     fn iter(&self) -> impl Iterator<Item = &Entry> {
@@ -882,8 +903,8 @@ impl Registry {
     ///
     /// Records no tombstones: the reset holds the reconcile lock across this clear and the store
     /// wipe, so no reconcile can read the store in between. A `refresh_held` takes no reconcile
-    /// lock, so on PostgreSQL only it can re-add a cleared verb from a row not yet wiped; the
-    /// next resync heals that.
+    /// lock; every caller holds a wasm permit or a reset gate share, both held by the reset, except
+    /// the seeder, which runs at boot or inside the reset's own reseed.
     pub fn clear(&self) {
         self.inner.write_safe().clear();
     }
@@ -952,13 +973,15 @@ impl Registry {
     /// Whether a native verb of any name at exactly `def_path` declares a `shared` property. One trie walk per
     /// verb name.
     pub(crate) fn native_shares_at(&self, def_path: &str) -> bool {
-        let path = parse_pattern(def_path);
-        let r = self.inner.read_safe();
-        let shares = |stamp| {
-            r.by_stamp.get(&stamp).is_some_and(|e| e.dv.data_properties.iter().any(|p| p.scope == PropScope::Shared))
-        };
-        let found = r.roots.values().filter_map(|root| root.at(&path)?.slots[1]).any(shares);
-        found
+        self.inner.read_safe().shares_at(&parse_pattern(def_path), &[1])
+    }
+
+    /// The rules in effect on `object_path` when a definition at exactly `def_path` declares a `shared` property,
+    /// else `None`. The common `None` costs one trie walk per verb name and builds no rule.
+    pub(crate) fn rules_if_shared_at(&self, object_path: &str, def_path: &str) -> Option<Vec<PropertyRule>> {
+        // An upload dormant under a native still declares its properties, so both slots count.
+        let declared = self.inner.read_safe().shares_at(&parse_pattern(def_path), &[0, 1]);
+        declared.then(|| self.effective_properties(object_path))
     }
 
     /// Pin the server-provided `seal` (`dv`) on the mount `pattern`, reserving the name, and return the routes
@@ -1095,16 +1118,10 @@ impl Registry {
             .map(|e| (e.dv.clone(), render_path(&e.path), render_route(&e.path, &e.verb)))
     }
 
-    /// Find the declaration of data property `name` on the object at
-    /// `object_path`, walking up the ancestry (a property is declared on a verb
-    /// deployed on the object or an ancestor; ADR-0020). Returns the
-    /// `PropertyDef`, the declaring verb's policy owner (for the `owner` subject
-    /// matcher), and the DEFINITION path it was declared on (where a `shared`
-    /// value is stored). Used by the bare-object data plane and `object.get-at`
-    /// to apply per-property ACLs without running the declaring verb (ADR-0023).
-    /// `None` → undeclared (the caller applies the instance-scoped, public-read
-    /// default).
-    pub fn resolve_property(&self, object_path: &str, name: &str) -> Option<(Arc<PropertyDef>, String, String)> {
+    /// The rule in effect for data property `name` on the object at `object_path`: the declarations at the nearest
+    /// level, the object or an ancestor, that declares it (ADR-0020, ADR-0220). `None` → undeclared (the caller
+    /// applies the instance-scoped, public-read default).
+    pub(crate) fn resolve_property(&self, object_path: &str, name: &str) -> Option<PropertyRule> {
         // `$`- and `@`-prefixed names are host-reserved (ADR-0111 F5): never declarable, so
         // never resolved, even if a legacy record or an in-memory insert carries one.
         if crate::wasm_exec::props::is_reserved_property(name) {
@@ -1112,23 +1129,27 @@ impl Registry {
         }
         let concrete = split_segments(object_path);
         let r = self.inner.read_safe();
-        for anc_len in (0..=concrete.len()).rev() {
-            let anc = &concrete[..anc_len];
-            // Among the verbs declaring `name` at this level, the most-specific
-            // object wins (literal over wildcard), so the choice is deterministic.
-            let declarers = r.iter_all().filter(|e| e.dv.data_properties.iter().any(|p| p.name == name));
-            if let Some(e) = most_specific(declarers, anc) {
-                if let Some(p) = e.dv.data_properties.iter().find(|p| p.name == name) {
-                    return Some((p.clone(), e.dv.policy.owner.clone(), render_path(&e.path)));
-                }
+        let mut level = Level::new();
+        for e in r.iter_all() {
+            // Most entries declare nothing of this name, so that is the first and cheapest rejection.
+            if !e.dv.data_properties.iter().any(|p| p.name == name)
+                || level.closed_to(e.path.len())
+                || !pattern_could_resolve(&e.path, &concrete)
+            {
+                continue;
+            }
+            for p in e.dv.data_properties.iter().filter(|p| p.name == name) {
+                level.add(e.candidate(p));
             }
         }
-        None
+        level.finish()
     }
 
     /// The declarations of `name` whose pattern can cover some row under the string prefix `prefix`: the
     /// pattern is an ancestor of, equal to, or below the prefix's path, wildcards matching any segment. A
     /// declaration elsewhere covers none of those rows, so it must not decide how this query orders them.
+    /// These are raw definitions for one static question over many levels, not a rule: judge an object with
+    /// [`Self::resolve_property`].
     pub fn declarations_named_under(&self, name: &str, prefix: &str) -> Vec<Arc<PropertyDef>> {
         if crate::wasm_exec::props::is_reserved_property(name) {
             return Vec::new();
@@ -1151,41 +1172,31 @@ impl Registry {
             .collect()
     }
 
-    /// Every data property IN EFFECT on `object_path`: the most-specific
-    /// declaration of each declared name resolvable up the ancestry (the same
-    /// resolution `resolve_property` applies per name; ADR-0020 / ADR-0029).
-    /// Returns `(def, declaring_owner, def_path)` per distinct name. Lets the data
-    /// plane and the snapshot loader apply value inheritance (ADR-0031) without
-    /// knowing in advance which names a path declares.
-    pub fn effective_properties(&self, object_path: &str) -> Vec<(Arc<PropertyDef>, String, String)> {
+    /// The rule of every declared property in effect on `object_path`, sorted by name: a name is listed exactly when
+    /// [`Self::resolve_property`] finds it.
+    pub(crate) fn effective_properties(&self, object_path: &str) -> Vec<PropertyRule> {
         let concrete = split_segments(object_path);
-        // Gather candidate names: any property declared by an entry whose pattern
-        // matches some ancestor level of the concrete path.
-        let names: Vec<String> = {
-            let r = self.inner.read_safe();
-            let mut names: Vec<String> = Vec::new();
-            for e in r.iter_all() {
-                let matches_ancestor = (0..=concrete.len()).any(|n| pattern_matches(&e.path, &concrete[..n]));
-                if matches_ancestor {
-                    for p in &e.dv.data_properties {
-                        if !names.contains(&p.name) {
-                            names.push(p.name.clone());
-                        }
-                    }
+        let r = self.inner.read_safe();
+        let mut levels: BTreeMap<&str, Level> = BTreeMap::new();
+        for e in r.iter_all() {
+            if e.dv.data_properties.is_empty() || !pattern_could_resolve(&e.path, &concrete) {
+                continue;
+            }
+            for p in &e.dv.data_properties {
+                if !crate::wasm_exec::props::is_reserved_property(&p.name) {
+                    levels.entry(&p.name).or_insert_with(Level::new).add(e.candidate(p));
                 }
             }
-            names
-        };
-        // Resolve each name to its most-specific declaration (read lock released
-        // above, so this re-locks per name without nesting).
-        names.into_iter().filter_map(|n| self.resolve_property(object_path, &n)).collect()
+        }
+        // The map yields name order, which [`rule_named`] searches.
+        levels.into_values().filter_map(Level::finish).collect()
     }
 
     /// Resolve the verb registered EXACTLY at `(object_path, verb)` — no ancestor
     /// walk (ADR-0060 D1: a redeploy over an existing registration is gated on
     /// THAT registration's own policy, never an ancestor's). If an uploaded entry
-    /// and a native coexist at the same key (ADR-0052), the native wins — same
-    /// ranking `most_specific` applies, restricted to this one key.
+    /// and a native coexist at the same key (ADR-0052), the native wins, as in
+    /// [`Self::resolve`].
     pub fn resolve_exact(&self, object_path: &str, verb: &str) -> Option<Arc<DeployedVerb>> {
         let pattern = parse_pattern(object_path);
         let r = self.inner.read_safe();
@@ -1493,11 +1504,23 @@ pub fn concrete_ancestor(route: &str) -> Option<String> {
     }
 }
 
+/// The lock every write of the state at `@shared/<def_path>` takes: one for all the definitions anchored at one
+/// object, so whoever removes them there needs one lock, not one each (ADR-0209). A definition with no anchor keeps
+/// its own. Storage keys are not affected.
+pub(crate) fn shared_lock_key(def_path: &str) -> String {
+    // A dummy verb keeps a `:` inside the path from being read as the route's.
+    let route = canonical_route(&format!("{def_path}:_"));
+    match concrete_ancestor(&route) {
+        Some(anchor) => format!("@shared/{anchor}"),
+        None => format!("@shared/{}", crate::wasm_exec::split_route(&route).0),
+    }
+}
+
 /// The records among `recs` ANCHORED at `object_path`: those whose concrete ancestor (the leading
 /// run of literal segments, see [`concrete_ancestor`]) is exactly that path. They are the uploaded
 /// verbs bound to the path itself and every `{id}` pattern beneath it, never a definition anchored
-/// at a different object under it (`x/lit:v` for `x`). Drives the coupled object-DELETE cascade: a
-/// definition never outlives its anchor. Unbound and leading-wildcard definitions have no anchor.
+/// at a different object under it (`x/lit:v` for `x`). Drives the coupled object-DELETE cascade.
+/// Unbound and leading-wildcard definitions have no anchor.
 pub(crate) fn anchored_at(
     recs: Vec<crate::store::DeploymentRecord>,
     object_path: &str,
@@ -1579,19 +1602,6 @@ fn precedence_facts(a: &[Seg], b: &[Seg]) -> Option<PrecedenceFacts> {
 
 fn rank(pattern: &[Seg]) -> Vec<bool> {
     pattern.iter().map(|s| matches!(s, Seg::Lit(_))).collect()
-}
-
-/// The most-specific entry whose path matches `concrete`, or `None` if none do.
-/// Picking by rank (not iteration order) makes resolution deterministic even
-/// though the registry is rebuilt from the store's HashMap-ordered manifest on
-/// every process-isolation worker (`FsStore::deployments`).
-fn most_specific<'a>(entries: impl Iterator<Item = &'a Entry>, concrete: &[&str]) -> Option<&'a Entry> {
-    entries
-        .filter(|e| pattern_matches(&e.path, concrete))
-        // Rank by (leftmost-literal order, is-native): the literal prefix decides,
-        // and at the SAME pattern a native outranks an upload (ADR-0052).
-        // Order-independent: it depends only on the entries' properties.
-        .max_by_key(|e| (rank(&e.path), usize::from(e.is_native)))
 }
 
 fn render_route(path: &[Seg], verb: &str) -> String {
@@ -1900,6 +1910,21 @@ mod tests {
         }
     }
 
+    #[test]
+    fn one_shared_lock_serves_every_definition_anchored_at_an_object() {
+        for def in ["o", "o/{id}", "o/{x}", "o/{id}/a/{x}"] {
+            assert_eq!(shared_lock_key(def), "@shared/o", "{def}");
+        }
+        assert_eq!(shared_lock_key("o/lit"), "@shared/o/lit");
+        assert_eq!(shared_lock_key("o/lit/{id}"), "@shared/o/lit");
+        assert_eq!(shared_lock_key("a:b/{id}"), "@shared/a:b");
+        // With no object to anchor at, the definition's own, spelled one way for every taker.
+        assert_eq!(shared_lock_key("{x}"), "@shared/{id}");
+        assert_eq!(shared_lock_key("{x}/a"), "@shared/{id}/a");
+        assert_eq!(shared_lock_key("{id}/a"), "@shared/{id}/a");
+        assert_eq!(shared_lock_key(""), "@shared/");
+    }
+
     fn dv(kind: VerbKind) -> DeployedVerb {
         DeployedVerb {
             call_owners: Default::default(),
@@ -2047,18 +2072,19 @@ mod tests {
 
         let (a, b) = (r.effective_properties("docs/1"), r.effective_properties("docs/1"));
         assert_eq!(a.len(), 64);
-        for ((x, ..), (y, ..)) in a.iter().zip(&b) {
-            assert!(std::sync::Arc::ptr_eq(x, y), "'{}' was copied for a read", x.name);
+        for (x, y) in a.iter().zip(&b) {
+            assert!(std::sync::Arc::ptr_eq(x.chosen_def(), y.chosen_def()), "'{}' was copied for a read", x.name());
         }
-        let (one, ..) = r.resolve_property("docs/1", "p0").expect("declared");
-        assert!(a.iter().any(|(x, ..)| std::sync::Arc::ptr_eq(x, &one)), "one lookup copied the declaration");
+        let rule = r.resolve_property("docs/1", "p0").expect("declared");
+        let one = rule.chosen_def();
+        assert!(a.iter().any(|x| std::sync::Arc::ptr_eq(x.chosen_def(), one)), "one lookup copied the declaration");
 
         let (info, again) = (r.descriptors(), r.descriptors());
         assert_eq!(info[0].data_properties.len(), 64);
         for (x, y) in info[0].data_properties.iter().zip(&again[0].data_properties) {
             assert!(std::sync::Arc::ptr_eq(x, y), "discovery copied '{}'", x.name);
         }
-        assert!(std::sync::Arc::ptr_eq(&info[0].data_properties[0], &one), "discovery holds a second copy");
+        assert!(std::sync::Arc::ptr_eq(&info[0].data_properties[0], one), "discovery holds a second copy");
     }
 
     /// `resolve_property_is_none_for_declared_dollar_names`: ADR-0111 F5: `$`-prefixed names are host-reserved, so
@@ -2104,13 +2130,10 @@ mod tests {
             // A property declared on the collection ancestor and one on the entity pattern.
             r.insert("docs", "meta", dv_with_props(VerbKind::Function, vec![pdef("theme")]));
             r.insert("docs/{id}", "probe", dv_with_props(VerbKind::Action, vec![pdef("title")]));
-            let mut names: Vec<String> =
-                r.effective_properties("docs/123").into_iter().map(|(p, _, _)| p.name.clone()).collect();
-            names.sort();
+            let names: Vec<String> = r.effective_properties("docs/123").iter().map(|p| p.name().to_string()).collect();
             // On the bare collection, only the collection-level declaration is in effect.
             assert_eq!(names, vec!["theme".to_string(), "title".to_string()]);
-            let names: Vec<String> =
-                r.effective_properties("docs").into_iter().map(|(p, _, _)| p.name.clone()).collect();
+            let names: Vec<String> = r.effective_properties("docs").iter().map(|p| p.name().to_string()).collect();
             assert_eq!(names, vec!["theme".to_string()]);
             // A path with no declarations resolves to nothing.
             assert!(r.effective_properties("widgets/9").is_empty());
@@ -2213,7 +2236,7 @@ mod tests {
     /// loosens a property's ACL; the native still wins a same-name tie.
     ///
     /// `resolve_exact_prefers_native_over_coexisting_upload`: When a stored upload and a native coexist at the same key, resolve_exact answers
-    /// with the native (same precedence as `most_specific`/`resolve`); a bare native
+    /// with the native (same precedence as `resolve`); a bare native
     /// still resolves (natives count as registrations).
     ///
     /// A bare native (no upload) still resolves exactly.
@@ -2475,8 +2498,9 @@ mod tests {
         // crossed patterns each declare `title`).
         for left_first in [true, false] {
             let r = Registry::new();
-            let l = |r: &Registry| r.insert("ws/1/{id}", "pl", dv_with_props(VerbKind::Action, vec![pdef("title")]));
-            let rt = |r: &Registry| r.insert("ws/{id}/p", "pr", dv_with_props(VerbKind::Action, vec![pdef("title")]));
+            let titled = |d: &str| PropertyDef { default: Some(d.into()), ..pdef("title") };
+            let l = |r: &Registry| r.insert("ws/1/{id}", "pl", dv_with_props(VerbKind::Action, vec![titled("left")]));
+            let rt = |r: &Registry| r.insert("ws/{id}/p", "pr", dv_with_props(VerbKind::Action, vec![titled("right")]));
             if left_first {
                 l(&r);
                 rt(&r);
@@ -2484,11 +2508,12 @@ mod tests {
                 rt(&r);
                 l(&r);
             }
-            let (_, _, def_path) = r.resolve_property("ws/1/p", "title").expect("declared");
-            assert_eq!(def_path, "ws/1/{id}", "left_first={left_first}");
+            let left = serde_json::json!("left");
+            let rule = r.resolve_property("ws/1/p", "title").expect("declared");
+            assert_eq!(rule.default_value(), Some(&left), "left_first={left_first}");
             let eff = r.effective_properties("ws/1/p");
             assert_eq!(eff.len(), 1);
-            assert_eq!(eff[0].2, "ws/1/{id}", "effective_properties agrees (left_first={left_first})");
+            assert_eq!(eff[0].default_value(), Some(&left), "effective_properties agrees (left_first={left_first})");
         }
 
         // Native default takes part in the same leftmost-literal order.
@@ -2535,6 +2560,68 @@ mod tests {
         work::reset();
         f();
         work::seg_eq()
+    }
+
+    /// Asking for the shared rules of one path never walks the entries.
+    #[test]
+    fn rules_if_shared_at_finds_a_shared_declaration_at_exactly_that_path() {
+        let shared = |n: &str| PropertyDef { scope: PropScope::Shared, inherit: false, ..pdef(n) };
+        let declares = |n: &str| dv_with_props(VerbKind::Action, vec![shared(n)]);
+        let names = |r: &Registry, object: &str, def: &str| r.rules_if_shared_at(object, def).map(|rules| rules.len());
+
+        let r = filled(MANY);
+        r.insert("items/{id}", "decl", dv_with_props(VerbKind::Action, vec![pdef("own")]));
+        r.insert("other/{id}", "decl", declares("s"));
+        work::reset();
+        assert_eq!(names(&r, "items/i01500", "items/i01500"), None);
+        assert_eq!(names(&r, "items/i01500", "items/{id}"), None, "only an instance declaration there");
+        assert_eq!(work::entry_visit(), 0, "a path without a shared declaration walked the entries");
+
+        assert_eq!(names(&r, "other/1", "other/{id}"), Some(1), "a wildcard path");
+        assert_eq!(names(&r, "other/1", "other/1"), None, "a literal path is another definition path");
+
+        let r = Registry::new();
+        r.insert("docs/1", "decl", declares("s"));
+        r.insert("", "decl", declares("root"));
+        assert_eq!(names(&r, "docs/1", "docs/1"), Some(2), "the root's declaration is in effect below it");
+        assert_eq!(names(&r, "", ""), Some(1), "the root path");
+        assert_eq!(names(&r, "docs/1", "docs"), None);
+
+        let r = Registry::new();
+        r.insert_native(
+            "n/{id}",
+            "decl",
+            DeployedVerb { data_properties: vec![Arc::new(shared("s"))], ..dv_native(VerbKind::Action) },
+            false,
+        );
+        assert_eq!(names(&r, "n/1", "n/{id}"), Some(1), "a native's declaration");
+
+        let r = Registry::new();
+        r.insert("d/{id}", "decl", declares("s"));
+        r.insert_native("d/{id}", "decl", dv_native(VerbKind::Action), false);
+        assert_eq!(names(&r, "d/1", "d/{id}"), Some(1), "an upload dormant under a native still declares");
+    }
+
+    /// Reading every declared name walks the entries once, however many names are declared.
+    #[test]
+    fn effective_properties_visits_each_entry_once() {
+        const OTHERS: usize = 1000;
+        const FIELDS: usize = 20;
+        let r = Registry::new();
+        for i in 0..OTHERS {
+            r.insert(&format!("items/i{i:05}"), "run", dv(VerbKind::Action));
+        }
+        let props = (0..FIELDS).map(|i| pdef(&format!("f{i:02}"))).collect();
+        r.insert("ws/{id}", "decl", dv_with_props(VerbKind::Action, props));
+        let entries = (OTHERS + 1) as u64;
+
+        work::reset();
+        let found = r.effective_properties("ws/o1").len();
+        let visits = work::entry_visit();
+
+        assert_eq!(found, FIELDS, "control: every declared name is in effect");
+        assert!(visits > 0, "control: the walk is counted");
+        assert!(visits <= entries, "{FIELDS} declared names: {visits} entry visits over {entries} entries");
     }
 
     /// `resolve_work_is_independent_of_entry_count`: `resolve` walks a trie, so its per-entry `pattern_matches` cost does not grow with the entry count.

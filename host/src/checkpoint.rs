@@ -193,10 +193,15 @@ async fn checkpoint_locked(state: &Arc<AppState>, reason: &str) -> Result<Snapsh
     .map_err(|e| {
         crate::http_util::task_failed!(crate::telemetry::facade::TARGET_MGMT, "checkpoint copy", e).to_string()
     })
-    // The store's error can name a path; it goes to the log, and the event and the answer keep a fixed text.
+    // The store's error can name a path; it goes to the log, and the event and the answer keep a fixed text. A backend
+    // that has no checkpoint at all touched no file, so its own refusal says what to use instead. The kind alone does
+    // not decide: a file error can be `Unsupported` too.
     .and_then(|r| {
         r.map_err(|e| {
             tracing::error!(target: crate::telemetry::facade::TARGET_MGMT, "checkpoint copy failed: {e}");
+            if e.kind() == std::io::ErrorKind::Unsupported && !state.store.supports_checkpoint() {
+                return e.to_string();
+            }
             "the snapshot could not be written".to_string()
         })
     });

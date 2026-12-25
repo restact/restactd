@@ -89,7 +89,7 @@ send no `Origin`.
   access control: a remote caller that sends `Host: localhost` passes, so an unauthenticated container
   must be published on loopback.
 - This makes the invariant `mcp_facet.rs` cited true for restactd itself.
-- Amended by restactd#998: a non-loopback bind with no authentication configured (no
+- A non-loopback bind with no authentication configured (no
   `RESTACT_JWT_SECRET`, no OIDC set, no `RESTACT_TRUSTED_IDENTITY_HEADER`) also refuses to start,
   unless the operator sets `RESTACT_ALLOW_UNAUTHENTICATED_BIND=1`. The allowlist does not make such a
   host safe: a non-browser caller writes any `Host` it likes, and the allowlist only stops a page
@@ -142,8 +142,8 @@ send no `Origin`.
 - rmcp's `allowed_origins` stays empty and its Origin validation is not enforced;
   `mcp_allowed_origins()` is removed. D3 covers `/mcp` with more expressive rules (same-origin by
   authority, `*` with a preflight) on every method.
-- A same-origin browser call to `/mcp` on a host with a CORS list used to be refused (its own origin
-  was not listed). It now passes.
+- A same-origin browser call to `/mcp` on a host with a CORS list passes, though its own origin is
+  not listed.
 
 **D5 — Placement and layer order.**
 
@@ -152,14 +152,12 @@ send no `Origin`.
   `http.server` span (a refusal is traced) in the order span, Host guard, cross-origin guard, handlers.
   Host goes first: a rebound request is refused as a Host problem even when it also looks cross-origin.
 - Neither guard reads or buffers the body.
-- Whole-stack order, outermost first: `GlobalConcurrencyLimitLayer`; the request timeout and the
-  body-transfer deadline of restact#215 part (a); `CorsLayer`; then the router's `DefaultBodyLimit`,
-  delegation scope, span, Host guard, cross-origin guard and handlers. `CorsLayer` answers a preflight
-  `OPTIONS` before the guards see it. That is acceptable: a rebinding attack is same-origin to the
-  browser and sends no preflight, and a preflight response carries no data.
-  Amended by [ADR-0213](0213-cors-field-registry.md): `CorsLayer` now sits outside the request timeout and the slot
-  step, and answers only a preflight whose `Host` the guard permits. A refused one gets the guard's `403` or `400`
-  (Chris Byrd ruled, 2026-12-21).
+- Whole-stack order, outermost first: the write-scope echo and unread-body layers; `CorsLayer`; the
+  concurrency slot step; the request timeout and the body-transfer deadline of restact#215 part (a); then the
+  router's `DefaultBodyLimit`, delegation scope, span, Host guard, cross-origin guard and handlers.
+  `CorsLayer` sits outside the timeout and the slot step and answers only a preflight whose `Host` the guard
+  permits; a refused one gets the guard's `403` or `400` ([ADR-0213](0213-cors-field-registry.md)). A
+  preflight it answers carries no data, and a rebinding attack is same-origin to the browser and sends none.
 - Configuration is resolved once, before `AppState` is built. `AppState` gains the Host allowlist
   (off, or a list) and the parsed CORS origins (off, any, or a list); `cors_layer` and both guards read
   the same parse.
@@ -190,7 +188,7 @@ send no `Origin`.
 - **Token CSRF (synchronizer or double-submit cookie).** Needs server state or a cookie restactd never
   issues, plus a client change. The header check needs neither.
 - **A global CSRF off-switch.** One typo would reopen #215(b); the CORS list already scopes exceptions.
-- **One combined guard.** Kept separate by ruling, and they answer different attacks: rebinding is
+- **One combined guard.** Kept separate: they answer different attacks. Rebinding is
   same-origin to the browser, so only `Host` catches it; CSRF arrives with a legitimate `Host`, so only
   `Origin` and `Sec-Fetch-Site` catch it.
 
@@ -210,8 +208,7 @@ Operator-visible changes, all intentional:
   `RESTACT_ALLOWED_HOSTS` is overridden.
 - A cross-origin form or `text/plain` POST is refused, under CORS `*` too. A cross-origin JSON or bearer
   request under `*`, or any request from a listed origin, is unaffected.
-- `/mcp` refuses a present `Origin` that is neither same-origin nor listed. With CORS off it used to
-  check nothing.
+- `/mcp` refuses a present `Origin` that is neither same-origin nor listed, with CORS off too.
 - Unchanged: curl, the SDKs, the restact-mcp bridge, the conformance runner, the plugin scripts and the
   black-box suites (no `Origin`, no `Sec-Fetch-Site`, `Host: localhost`).
 
@@ -227,7 +224,7 @@ Record changes:
 - **HTTP API:** both guards apply to every route. Same-origin browser clients (the bundled site and
   playground, a web UI served from the host's origin) are unaffected. Cross-origin browser clients need
   a listed origin, or a preflighted request under `*`.
-- **restact-mcp bridge (`mcp/`):** a non-browser client; it sends no `Origin`. A host it reaches by a
+- **`restact mcp` bridge (`cli/src/mcp/`):** a non-browser client; it sends no `Origin`. A host it reaches by a
   non-loopback name must list that name, the same name its browser users need.
 - **`plugins/` skills:** the client scripts use curl against `RESTACT_URL`, so the same applies. The
   cheat-sheets that list error responses or environment variables gain the `403` and

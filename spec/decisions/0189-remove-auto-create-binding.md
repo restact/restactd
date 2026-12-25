@@ -11,7 +11,7 @@ summary: >-
 
 **Status.** Accepted, approved by Christopher Byrd (maintainer), 2026-12-01, including the removal with no feature
 token (a wire change) and D2's boot refusal. **Amends:** ADR-0030,
-ADR-0113, ADR-0118 and ADR-0129 ([What no longer applies](#what-no-longer-applies)). **Feature token:** none.
+ADR-0113, ADR-0118 and ADR-0129 ([what this removes](#what-this-removes-from-earlier-adrs)). **Feature token:** none.
 **Driven by:** restactd#1836 and restact/restact#210.
 
 **Standard change.** The Objects draft, the `object-binding` and `ancestor-creation-guard` rows of the
@@ -55,8 +55,8 @@ fatal: RESTACT_OBJECT_BINDING=auto-create was removed; use strict (create the ob
 
 `restactd audit ancestry` (ADR-0118 D11, ADR-0124) makes the same check in `audit_guard_env` and refuses the
 same way. Any other unrecognized value keeps ADR-0113 D2: `strict` on an authenticated host, `implicit`
-otherwise, with a warning that now lists `implicit|strict`. Only the server reads the variable and a worker is
-handed the resolved mode, so the two executor backends cannot disagree.
+otherwise, with a warning that lists `implicit|strict`. Only the server reads the variable and a worker is handed the
+resolved mode, so the two executor backends cannot disagree.
 
 Why refuse: without authentication the fallback is `implicit`, which quietly uncouples a host whose operator
 asked for coupling; with it, `strict` is safe but one-step deploys fail `409` with nothing at boot saying why.
@@ -88,11 +88,11 @@ Written first, and run on both executor backends:
 
 No store changes: the materialization used the shared write core, so Mem, Fs and PostgreSQL lose the same caller.
 
-## What no longer applies
+## What this removes from earlier ADRs
 
 - **ADR-0030.** The mode; the first-deploy exemption from ownership; the deferred materialization and "Verb-property
-  updates do not auto-create"; the minting deploy's call-quota check; the Consequences clause; the 2026-10-22
-  amendment's `404` for an upload (a non-reader's deploy gets `409`). Listing an empty object to its owner stays.
+  updates do not auto-create"; the minting deploy's call-quota check; the Consequences clause; the `404` for an upload
+  (a non-reader's deploy gets `409`). Listing an empty object to its owner stays.
 - **ADR-0113.** D2's honored values lose `auto-create`, which refuses boot.
 - **ADR-0118.** The deploy as a creating edge (D1); D2's auto-create site and rollback; D4's rendering site; D6's
   bullet. "Coupled" in D2 and D5 reads `strict`.

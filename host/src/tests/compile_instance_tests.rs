@@ -18,6 +18,7 @@ use std::time::{Duration, Instant, SystemTime};
 
 use crate::compile_cache::sched::Scheduler;
 use crate::compile_cache::slots::SlotFiles;
+use crate::tests::kill_on_drop::SpawnOwned as _;
 
 use crate::tests::compile_iso_tests::locked;
 
@@ -69,12 +70,12 @@ fn a_killed_holder_frees_its_slot() {
     std::fs::write(&file, b"").unwrap();
     let mut holder = Command::new("flock")
         .arg("-x")
-        .arg("-o")
+        .arg("-F") // no fork, so the owned process is the one that holds the lock
         .arg(&file)
         .args(["sleep", "30"])
         .stdout(Stdio::null())
         .stderr(Stdio::null())
-        .spawn()
+        .spawn_owned()
         .expect("util-linux flock");
     let end = Instant::now() + Duration::from_secs(5);
     while !locked(&file) {

@@ -159,6 +159,7 @@ pub(crate) fn mk_state_bound(
         checkpoint_dir: std::env::temp_dir().join("restact-test-snapshots"),
         checkpoint_seq: AtomicU64::new(0),
         admin_lock: crate::app_state::AdminLock::default(),
+        reset_gate: Default::default(),
         // Operator OpenAPI base (ADR-0055): off by default; tests that need a
         // merged document override via `with_openapi_base` before any router/
         // request holds a second `Arc` reference.
@@ -576,6 +577,7 @@ fn fresh_state_no_hooks() -> Arc<AppState> {
         checkpoint_dir: std::env::temp_dir().join("restact-test-snapshots"),
         checkpoint_seq: AtomicU64::new(0),
         admin_lock: crate::app_state::AdminLock::default(),
+        reset_gate: Default::default(),
         openapi_base: None,
         sub_token_mint_rate: crate::sub_tokens::MintRateLimiter::new(),
         sub_tokens_enabled: true,
@@ -11565,6 +11567,7 @@ fn oidc_state() -> Arc<AppState> {
         checkpoint_dir: std::env::temp_dir().join("restact-test-snapshots"),
         checkpoint_seq: AtomicU64::new(0),
         admin_lock: crate::app_state::AdminLock::default(),
+        reset_gate: Default::default(),
         openapi_base: None,
         sub_token_mint_rate: crate::sub_tokens::MintRateLimiter::new(),
         sub_tokens_enabled: true,
@@ -12079,6 +12082,8 @@ async fn fixed_routes_options_cases() {
             ("/act/modules", &["POST", "OPTIONS"]),
             ("/operations", &["GET", "HEAD", "OPTIONS"]),
             ("/operations/some-id", &["GET", "HEAD", "DELETE", "OPTIONS"]),
+            ("/act/schedules/some-id", &["GET", "HEAD", "DELETE", "OPTIONS"]),
+            ("/act/subscriptions/some-id", &["GET", "HEAD", "DELETE", "OPTIONS"]),
             ("/act/tokens/sub", &["POST", "OPTIONS"]),
             ("/act/tokens/grants", &["POST", "GET", "HEAD", "OPTIONS"]),
             ("/act/tokens/grants/some-id", &["GET", "HEAD", "PATCH", "DELETE", "OPTIONS"]),
@@ -32290,4 +32295,29 @@ async fn management_write_retry_after_cases() {
         a_refused_store_write_says_retry,
         a_binding_gate_read_fault_says_retry,
     );
+}
+
+#[test]
+fn of_the_admin_requests_only_a_posted_checkpoint_or_reset_is_exempt_from_the_request_timeout() {
+    use crate::server::serve::admin_exempt_from_request_timeout as exempt;
+    use axum::http::Method;
+    const EXEMPT: [&str; 2] = ["/admin/checkpoint", "/admin/reset"];
+    for path in EXEMPT {
+        assert!(exempt(&Method::POST, path), "POST {path} must outlast the request timeout");
+        for method in [Method::GET, Method::HEAD, Method::PUT, Method::PATCH, Method::DELETE, Method::OPTIONS] {
+            assert!(!exempt(&method, path), "{method} {path} must stay under the request timeout");
+        }
+    }
+    for path in [
+        "/admin/reown",
+        "/admin/",
+        "/admin/checkpoint/",
+        "/admin/checkpoint/x",
+        "/admin/resets",
+        "/act/admin/checkpoint",
+        "/act/modules",
+        "/mcp",
+    ] {
+        assert!(!exempt(&Method::POST, path), "POST {path} must stay under the request timeout");
+    }
 }

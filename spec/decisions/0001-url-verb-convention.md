@@ -1,7 +1,7 @@
 ---
 status: accepted
 summary: >-
-  Verbs are encoded with the AIP-136 colon separator, as in POST /v1/docs/123:summarize.
+  Verbs are encoded with the AIP-136 colon separator, as in POST /act/docs/123:summarize.
   GET invokes pure, cacheable functions and POST invokes side-effecting actions.
 ---
 # ADR-0001 — Encode verbs with the AIP-136 colon separator
@@ -12,9 +12,9 @@ REST:ACT needs a URL convention for invoking a verb ("action") on a resource ("n
 convention is the single most foundational protocol decision: it shapes the URI grammar, every
 example, and tooling. Candidates considered:
 
-1. **Colon separator (Google AIP-136):** `POST /v1/docs/123:summarize`
-2. **Sub-resource path:** `POST /v1/docs/123/actions/summarize`
-3. **OData namespace style:** `POST /v1/Docs('123')/RestAct.Summarize`
+1. **Colon separator (Google AIP-136):** `POST /act/docs/123:summarize`
+2. **Sub-resource path:** `POST /act/docs/123/actions/summarize`
+3. **OData namespace style:** `POST /act/Docs('123')/RestAct.Summarize`
 4. Query parameter (`?action=…`) — rejected outright (breaks caching/proxy semantics).
 
 ## Decision

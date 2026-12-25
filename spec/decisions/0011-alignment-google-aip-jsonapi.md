@@ -26,7 +26,7 @@ ordering (132), and the operations object fields `done`/`result`/`error`/`metada
 async `/operations/{id}` resource. Query parameters and members are spelled **camelCase**, not
 AIP's snake_case: `readMask`, `updateMask`, `pageSize`, `pageToken`, `nextPageToken`, `orderBy`.
 The host also accepts the AIP snake_case spelling of the masks (`read_mask`, as ADR-0038 specifies for
-`GET /v1`).
+`GET /act`).
 
 **Adapt to HTTP-native** where AIP uses body fields (gRPC has no headers): concurrency via `ETag`
 + `If-Match`/`If-None-Match` (RFC 7232, `412` on mismatch) instead of an in-body etag; HATEOAS via

@@ -95,9 +95,15 @@ pub(crate) mod probe_deadline_tests;
 /// The parent's answer to a worker's `artifact` query (ADR-0180 D2).
 #[cfg(test)]
 pub(crate) mod process_artifact_tests;
+/// Declarations of one property that match at one level apply together.
+#[cfg(test)]
+pub(crate) mod property_addup_tests;
 /// Data-property declarations of two verbs whose patterns overlap.
 #[cfg(test)]
 pub(crate) mod property_overlap_tests;
+/// The work and time declaration resolution takes beside many other verbs.
+#[cfg(test)]
+pub(crate) mod property_resolution_cost_tests;
 /// Requests are refused while a reset clears and wipes.
 #[cfg(test)]
 mod reset_readiness_tests;
@@ -129,6 +135,9 @@ pub(crate) mod typed_values_tests;
 /// A request answered without reading its body leaves the connection honest (RFC 9112 9.6).
 #[cfg(test)]
 pub(crate) mod unread_body_keepalive_tests;
+/// A request body that cannot be read is refused with a problem document on every route that takes one.
+#[cfg(test)]
+pub(crate) mod unreadable_body_tests;
 /// An upload states its `kind`, and a refused `PUT` on a bare verb address says how to create a verb.
 #[cfg(test)]
 pub(crate) mod upload_kind_tests;
@@ -296,6 +305,9 @@ pub(crate) mod object_delete_tests;
 // A cascading object DELETE over an elevated verb, and the authority the cascade needs (ADR-0217).
 #[cfg(test)]
 pub(crate) mod elevated_delete_tests;
+// The order of the steps of an object delete under strict binding.
+#[cfg(test)]
+pub(crate) mod delete_order_tests;
 // ADR-0127 phase B: object.remove / object.remove-at at the verb tier.
 #[cfg(test)]
 pub(crate) mod object_remove_tests;
@@ -309,6 +321,9 @@ pub(crate) mod origin_guard_tests;
 pub(crate) mod ownership_tests;
 #[cfg(test)]
 pub(crate) mod reserved_at_tests;
+/// ADR-0047: writes running while an admin reset wipes the store.
+#[cfg(test)]
+pub(crate) mod reset_in_flight_write_tests;
 #[cfg(test)]
 pub(crate) mod transport_guard_tests;
 // restact#622: a JSON request body with a repeated member name is refused 400.
@@ -364,6 +379,9 @@ pub(crate) mod json_ceiling_tests;
 /// The parsed size of an /mcp body is charged to the request's body budget.
 #[cfg(test)]
 pub(crate) mod json_parse_charge_tests;
+/// The owner every spawned test process goes through, shared with the integration tests.
+#[cfg(test)]
+pub(crate) mod kill_on_drop;
 #[cfg(test)]
 pub(crate) mod large_source_warning_tests;
 /// One leading '/' in a route or object path is read as the name without it.
@@ -417,6 +435,11 @@ pub(crate) mod site_checks_error_tests;
 pub(crate) mod site_checks_guard_tests;
 #[cfg(test)]
 pub(crate) mod site_checks_http_tests;
+/// Site checks on the values a listing returns or filters on, and preparations on `:get` (ADR-0221).
+pub(crate) mod site_checks_listing_tests;
+/// Site checks on plain reads of stored objects.
+#[cfg(test)]
+pub(crate) mod site_checks_object_tests;
 #[cfg(test)]
 pub(crate) mod site_checks_prepare_tests;
 #[cfg(test)]
@@ -428,6 +451,8 @@ pub(crate) mod site_checks_registry_tests;
 pub(crate) mod site_checks_result_tests;
 #[cfg(test)]
 pub(crate) mod site_checks_support;
+#[cfg(test)]
+pub(crate) mod site_checks_time_tests;
 #[cfg(test)]
 pub(crate) mod source_validate_budget_tests;
 /// restactd#183: the per-owner storage residency quota at the data plane and the embedding API.
@@ -672,6 +697,9 @@ pub(crate) mod seed_apply_tests;
 /// `Allow` on a verb path names the methods the path serves.
 #[cfg(test)]
 mod allow_head_tests;
+/// The `@shared` state a delete clears at its object's path and at the patterns anchored there.
+#[cfg(test)]
+pub(crate) mod leftover_state_tests;
 /// A policy write refused for its stored code answers as a deploy does, not as a store fault.
 #[cfg(test)]
 mod policy_write_graph_tests;

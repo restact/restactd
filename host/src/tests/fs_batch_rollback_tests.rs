@@ -284,6 +284,12 @@ fn fsb_a_refused_batch_whose_rollback_fails_answers_the_torn_fault() {
             let (alice, bob) = (fx.s.owner_object_count("alice").unwrap(), fx.s.owner_object_count("bob").unwrap());
             assert_eq!((alice, bob), (1, 2), "{case}: two rows moved to bob, one is still alice's");
         }
+        // The operator recovers the two old rows from their shadows, so a killed worker's clean-up leaves them.
+        let shadows = || fx.state_names().into_iter().filter(|n| n.ends_with(".tmp")).collect::<Vec<_>>();
+        let kept = shadows();
+        assert_eq!(kept.len(), 2, "{case}: the shadows of the two written rows stay");
+        fx.s.discard_writer_temp(std::process::id()).unwrap();
+        assert_eq!(shadows(), kept, "{case}: the clean-up removed the only copy of a row");
         // With the fault healed the same batch lands whole: a torn answer does not wedge the store.
         fx.s.set_fail_undo(false);
         fx.s.set_fail_state_write_for(None);

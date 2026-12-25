@@ -485,11 +485,12 @@ fn a_read_stops_at_the_length_it_was_given() {
 #[cfg(target_os = "linux")]
 #[test]
 fn a_load_takes_no_more_than_the_length_it_saw() {
+    use crate::tests::kill_on_drop::SpawnOwned as _;
     use std::os::unix::process::CommandExt;
 
     let (_dir, path) = scratch();
     let log = String::from_utf8(encode(&["a"]).unwrap()).unwrap();
-    let mut child = std::process::Command::new("sleep").arg0(&log).arg("30").spawn().unwrap();
+    let mut child = std::process::Command::new("sleep").arg0(&log).arg("30").spawn_owned().unwrap();
     let cmdline = PathBuf::from(format!("/proc/{}/cmdline", child.id()));
     // Empty for a moment while the child execs.
     for _ in 0..500 {

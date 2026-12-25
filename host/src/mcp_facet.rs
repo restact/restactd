@@ -208,8 +208,8 @@ const MCP_MAX_BODY_BYTES: usize = 4 * 1024 * 1024;
 /// bodies rmcp still parses unchecked); rmcp still answers 406/415 from the headers, and a
 /// body that is not JSON is left to its own answer. A body over the document ceiling (values or non-empty objects)
 /// is refused the same way, and `charge_parsed_size` takes the request's estimate from the body budget. A declared length over `MCP_MAX_BODY_BYTES`
-/// is a 413 here, and so is a body that outgrows it, so a read failure never reaches rmcp
-/// (which would answer it with a 500).
+/// is a 413 here, and so is a body that outgrows it; a body that cannot be read is a 400. So a read failure never
+/// reaches rmcp (which would answer it with a 500).
 async fn refuse_repeated_member(req: axum::extract::Request, next: axum::middleware::Next) -> axum::response::Response {
     use axum::http::header;
     // ADR-0187: the write scope is read on a `tools/call` only, so any other message that carries it is refused.
@@ -230,7 +230,7 @@ async fn refuse_repeated_member(req: axum::extract::Request, next: axum::middlew
     let (parts, body) = req.into_parts();
     let bytes = match axum::body::to_bytes(body, MCP_MAX_BODY_BYTES).await {
         Ok(b) => b,
-        Err(_) => {
+        Err(e) if crate::http_util::over_body_limit(&e) => {
             return crate::http_util::problem(
                 axum::http::StatusCode::PAYLOAD_TOO_LARGE,
                 "payload-too-large",
@@ -238,6 +238,7 @@ async fn refuse_repeated_member(req: axum::extract::Request, next: axum::middlew
                 "mcp",
             )
         }
+        Err(_) => return crate::http_util::unreadable_body_problem(),
     };
     let (refusal, counts) = crate::strict_json::scan(&bytes);
     if let Some(detail) = refusal {
@@ -396,10 +397,10 @@ fn cancelled_result() -> CallToolResult {
 /// information, never fabricated success or silent empties) — the ONE
 /// conversion used for every tool, so they can never drift from each other.
 ///
-/// A success body is returned exactly as the verb produced it. A declared `Content-Type` classifies it;
-/// an undeclared one (the host's octet-stream fallback, marked `UndeclaredMediaType`) is classified by
-/// content: strict JSON, else valid UTF-8 as text, else a blob.
-/// A JSON type (`application/json`, `+json`) whose body parses with no repeated member name, not the reserved
+/// A success body is returned exactly as the verb produced it, classified by its declared `Content-Type`.
+/// An undeclared one (the host's octet-stream fallback, marked `UndeclaredMediaType`) is never JSON, even
+/// when it parses: it is text when valid UTF-8, else a blob.
+/// A JSON type (`application/json`, `text/json`, `+json`) whose body parses with no repeated member name, not the reserved
 /// raw-value one and within the document ceiling of values and non-empty objects (U+0000 is admitted) and that the negotiated revision admits (an object; any value from
 /// `2026-07-28`) is `structuredContent` plus one text block of the body bytes. Any other
 /// valid-UTF-8 body of a textual or absent type is that text block alone. Everything else
@@ -440,7 +441,7 @@ fn media_essence(content_type: &str) -> String {
 }
 
 fn is_json_essence(essence: &str) -> bool {
-    essence == "application/json" || essence.ends_with("+json")
+    matches!(essence, "application/json" | "text/json") || essence.ends_with("+json")
 }
 
 /// An HTTP verb's own response as the draft's tool result (ADR-0161 D15): the server's envelope
@@ -525,10 +526,10 @@ fn success_result(
     version: Option<&ProtocolVersion>,
     uri: &str,
 ) -> CallToolResult {
-    // An undeclared type is the host's octet-stream fallback, not the verb's word: classify by content.
+    // An undeclared type is the host's octet-stream fallback, not the verb's word: text or a blob, never JSON.
     let content_type = if undeclared { None } else { content_type };
     let essence = content_type.map(media_essence).filter(|e| !e.is_empty());
-    let is_json = undeclared || essence.as_deref().is_some_and(is_json_essence);
+    let is_json = essence.as_deref().is_some_and(is_json_essence);
     let textual = match essence.as_deref() {
         None => true,
         Some(e) => {
@@ -815,9 +816,8 @@ impl ServerHandler for RestactMcpServer {
     ) -> Result<ListToolsResult, McpError> {
         // D4: no pagination and no per-caller/per-connection variation — the catalog is fixed
         // and identical for everyone who gets past the credential check.
-        // SEP-2549: `ttlMs` + `cacheScope` are REQUIRED on a `2026-07-28` list result
-        // (rmcp keeps them `Option`, unset by default, so a strict peer rejects the
-        // result). The catalog is identical for everyone, but stay conservative: never cache.
+        // SEP-2549: a `2026-07-28` list result carries `ttlMs` and `cacheScope`; rmcp strips them for an
+        // older peer. The catalog is identical for everyone, but stay conservative: never cache.
         Ok(ListToolsResult::with_all_items(tool_catalog()).with_ttl_ms(0).with_cache_scope(CacheScope::Private))
     }
 
@@ -965,6 +965,7 @@ impl RestactMcpServer {
                     version.as_ref(),
                     &request_origin(&self.state, &headers),
                     ct,
+                    deadline,
                 )
                 .await),
             _ => Err(unknown()),
@@ -993,27 +994,15 @@ impl RestactMcpServer {
         // The `a/:x` spelling is the route `a:x`, as on `/act`.
         let route = crate::registry::join_verb_alias(route).into_owned();
 
-        // HTTP parity (ADR-0138 D7): a dot segment is `400 invalid-input`, an unaddressable route
-        // `404 not-found`, a route that resolves to no verb `404 verb-not-deployed`.
+        // HTTP parity (ADR-0138 D7): the edge's own path check first, then an unaddressable route is
+        // `404 not-found` and a route that resolves to no verb `404 verb-not-deployed`.
+        if let Some((status, code, detail, verb)) = crate::server::dispatch::path_refusal(&route) {
+            return Ok(CallToolResult::structured_error(problem_value(status, code, detail, verb)));
+        }
         let (object_path, verb) = crate::wasm_exec::split_route(&route);
         // One resolution, one match: `kind` is bound by the same lookup that decides the refusal,
         // so an undeploy between two lookups cannot turn into `internal_error`.
-        let kind = if object_path.split('/').any(|seg| seg == "." || seg == "..") {
-            let detail = format!("route '{route}' has a '.' or '..' segment");
-            return Ok(CallToolResult::structured_error(problem_value(
-                StatusCode::BAD_REQUEST,
-                "invalid-input",
-                detail,
-                &route,
-            )));
-        } else if object_path.len() > crate::wasm_exec::MAX_OBJECT_PATH_BYTES {
-            return Ok(CallToolResult::structured_error(problem_value(
-                StatusCode::BAD_REQUEST,
-                "invalid-input",
-                crate::wasm_exec::path_cap_detail(),
-                "",
-            )));
-        } else if is_mount_seal(&self.state, object_path, verb) {
+        let kind = if is_mount_seal(&self.state, object_path, verb) {
             return Ok(CallToolResult::structured_error(problem_value(
                 StatusCode::FORBIDDEN,
                 "forbidden",
@@ -1272,6 +1261,7 @@ impl RestactMcpServer {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn get_object(
         &self,
         args: JsonObject,
@@ -1280,6 +1270,7 @@ impl RestactMcpServer {
         version: Option<&ProtocolVersion>,
         origin: &str,
         ct: &tokio_util::sync::CancellationToken,
+        deadline: Option<std::time::Instant>,
     ) -> CallToolResult {
         let Some(path) = args.get("path").and_then(Value::as_str).map(crate::wasm_exec::without_leading_slash) else {
             return CallToolResult::structured_error(problem_value(
@@ -1306,18 +1297,20 @@ impl RestactMcpServer {
         };
         let resp = crate::invoke::run_with_permit(permit, move || {
             let _slot = slot;
-            crate::delegation::with_request_actor(actor, || {
-                data_plane_op(
-                    &st,
-                    &p,
-                    &Method::GET,
-                    &pr,
-                    Bytes::new(),
-                    crate::Preconditions::default(),
-                    None,
-                    delegated,
-                    crate::ancestry_guard::CreateOrigin::REQUEST,
-                )
+            crate::wasm_exec::with_request_deadline(deadline, || {
+                crate::delegation::with_request_actor(actor, || {
+                    data_plane_op(
+                        &st,
+                        &p,
+                        &Method::GET,
+                        &pr,
+                        Bytes::new(),
+                        crate::Preconditions::default(),
+                        None,
+                        delegated,
+                        crate::ancestry_guard::CreateOrigin::REQUEST,
+                    )
+                })
             })
         })
         .await
@@ -1502,12 +1495,15 @@ mod tests {
         let (status, body) = tools_list_2026(&on).await;
         assert_eq!(status, StatusCode::OK, "{body}");
         assert_eq!(body["result"]["tools"].as_array().map(Vec::len), Some(6), "{body}");
-        assert!(body["result"]["ttlMs"].is_u64(), "ttlMs must be a number: {body}");
-        assert!(matches!(body["result"]["cacheScope"].as_str(), Some("public" | "private")), "cacheScope: {body}");
+        assert_eq!(body["result"]["ttlMs"], 0, "{body}");
+        assert_eq!(body["result"]["cacheScope"], "private", "{body}");
 
         for id in [1, 2] {
             let (status, body) = mcp_call(&on, None, tools_list_body(id)).await;
             assert_eq!(status, StatusCode::OK);
+            for member in ["ttlMs", "cacheScope", "resultType"] {
+                assert!(body["result"].get(member).is_none(), "an older peer's result carries {member}: {body}");
+            }
             let names: Vec<&str> =
                 body["result"]["tools"].as_array().unwrap().iter().map(|t| t["name"].as_str().unwrap()).collect();
             assert_eq!(
@@ -1546,7 +1542,9 @@ mod tests {
         let store = Arc::new(MemStore::new());
         let exec = WasmtimeExecutor::new(store).expect("build executor");
         let handler: NativeHandler = Arc::new(|_ctx| Ok(serde_json::to_vec(&json!({"ok": true})).unwrap()));
-        exec.register_native_verb(route, NativeVerbSpec::new(kind, policy), handler);
+        let mut spec = NativeVerbSpec::new(kind, policy);
+        spec.produces = Some("application/json".into());
+        exec.register_native_verb(route, spec, handler);
         with_mcp_enabled(mk_state(Arc::new(exec), jwt, Default::default()))
     }
 
@@ -1772,11 +1770,9 @@ mod tests {
             ("demo:obj", "{\"a\": [1, 2], \"b\": null}"),
         ] {
             let handler: NativeHandler = Arc::new(move |_ctx| Ok(body.as_bytes().to_vec()));
-            exec.register_native_verb(
-                route,
-                NativeVerbSpec::new(VerbKind::Function, Policy::default_for("anonymous")),
-                handler,
-            );
+            let mut spec = NativeVerbSpec::new(VerbKind::Function, Policy::default_for("anonymous"));
+            spec.produces = Some("application/json".into());
+            exec.register_native_verb(route, spec, handler);
         }
         let state = with_mcp_enabled(mk_state(Arc::new(exec), None, Default::default()));
 
@@ -1877,7 +1873,7 @@ mod tests {
 
     const NON_UTF8: [u8; 6] = [0x89, 0x00, 0xFF, 0xFE, 0x80, 0xC3];
 
-    /// `undeclared_json_object_is_structured_with_text`: A verb with no declared type and a JSON object body is structured, with the text block.
+    /// `undeclared_json_is_text`: A verb with no declared type and a JSON body, escapes included, is one text block of the exact bytes, on every revision.
     ///
     /// `undeclared_utf8_non_json_is_text`: An undeclared UTF-8 body that is not JSON is one text block.
     ///
@@ -1895,16 +1891,23 @@ mod tests {
             spec.produces = produces.map(str::to_string);
             exec.register_native_verb(route, spec, Arc::new(move |_ctx| Ok(body.clone())));
         };
-        reg("demo:u", None, br#"{ "a" : 1 }"#.to_vec());
+        let escaped = r#"{ "a" : "\u0062ad" }"#;
+        reg("demo:u", None, escaped.as_bytes().to_vec());
+        reg("demo:tj", Some("text/json; charset=utf-8"), br#"{"k":true}"#.to_vec());
         reg("demo:t", None, b"hello, world".to_vec());
         reg("demo:b", None, NON_UTF8.to_vec());
         reg("demo:p", Some("application/json"), br#"{"k":true}"#.to_vec());
         reg("demo:tp", Some("text/plain"), br#"{"k":true}"#.to_vec());
         let state = with_mcp_enabled(mk_state(Arc::new(exec), None, Default::default()));
 
-        let r = invoke_under(&state, Some("2025-11-25"), "demo:u").await;
-        assert_eq!(r["structuredContent"], json!({"a": 1}), "{r}");
-        assert_eq!(r["content"][0]["text"], r#"{ "a" : 1 }"#, "{r}");
+        for revision in ["2025-11-25", "2026-07-28"] {
+            let r = invoke_under(&state, Some(revision), "demo:u").await;
+            assert!(r.get("structuredContent").is_none(), "{revision}: {r}");
+            assert_eq!(r["content"], json!([{"type": "text", "text": escaped}]), "{revision}: {r}");
+        }
+
+        let r = invoke_under(&state, Some("2025-11-25"), "demo:tj").await;
+        assert_eq!(r["structuredContent"], json!({"k": true}), "{r}");
 
         let r = invoke_under(&state, Some("2025-11-25"), "demo:t").await;
         assert!(r.get("structuredContent").is_none(), "no structuredContent is attached");
@@ -2135,7 +2138,7 @@ mod tests {
         }
 
         // JSON kinds ignore case/parameters; unparseable JSON falls back to text.
-        for ct in ["Application/JSON; charset=utf-8", "application/ld+json", "application/problem+json"] {
+        for ct in ["Application/JSON; charset=utf-8", "text/json", "application/ld+json", "application/problem+json"] {
             let r = convert(Some(ct), br#"{"a":1}"#, &v25).await;
             assert_eq!(r["structuredContent"], json!({"a": 1}), "[{ct}] {r}");
         }
@@ -2805,6 +2808,10 @@ mod tests {
             Body::from(vec![b' '; 16]),
             Some(super::MCP_MAX_BODY_BYTES + 1),
         );
+        assert_eq!(send(&state, req).await.0, StatusCode::PAYLOAD_TOO_LARGE);
+        // With no declared length, the read itself finds the body over the cap.
+        let body = Body::from(vec![b' '; super::MCP_MAX_BODY_BYTES + 1]);
+        let req = mcp_post("application/json", &["application/json, text/event-stream"], body, None);
         assert_eq!(send(&state, req).await.0, StatusCode::PAYLOAD_TOO_LARGE);
 
         // Repeated member refused regardless of header casing / Accept layout.

@@ -9,7 +9,8 @@ summary: >-
 ---
 # ADR-0217 — An object's DELETE does not remove an elevated verb (restactd#2190)
 
-Amended by [ADR-0219](0219-an-object-delete-can-refuse-to-cascade.md): a `DELETE` that carries `_cascade=refuse` is refused while it would remove any verb, and `restact_blocking_verbs` then lists them all.
+A `DELETE` that carries `_cascade=refuse` is refused while it would remove any verb, and `restact_blocking_verbs`
+then lists them all ([ADR-0219](0219-an-object-delete-can-refuse-to-cascade.md)).
 
 **Status.** Accepted 2026-12-22, approved by Chris Byrd. · **Date:** 2026-12-22 · **Amends:** ADR-0030 (the cascade),
 ADR-0208 (the status of `object-binding`) · **Feature token:** none; the rule is part of `object-binding` ·
@@ -48,7 +49,7 @@ refusal of ADR-0208.
 
 **D7. The cascade needs the authority of a direct verb delete** (restactd#2335, part of the same change). Where the object
 carries stored verbs, its DELETE needs for each what `DELETE :verb/code` needs: `manage` on the verb, ownership of the object
-and write access to it. Any one missing refuses the whole DELETE, as `403`, or `404` for a caller who cannot read the object.
+and write access to it. A path that holds no object needs only `manage` on each verb. Any one missing refuses the whole DELETE, as `403`, or `404` for a caller who cannot read the object.
 The refusal names a verb only if the caller's discovery shows it. A refusal over verbs the caller cannot discover names none
 and does not count them. An object with no stored verb is decided by its `delete` list as before.
 
@@ -71,7 +72,7 @@ from `422` to `409`, so a verb that passes on the refusal of its own `delete` or
 - Removing an elevated verb always takes a request that names it.
 - An object with N elevated verbs takes N + 1 requests to remove. If a teardown stops part-way, the object stays with fewer
   verbs.
-- A caller on the `delete` list who owns the anchored verbs but does not own the object, or may not write it, can no longer
+- A caller on the `delete` list who owns the anchored verbs but does not own the object, or may not write it, cannot
   remove them by deleting the object.
 - `?meta=access` still answers `delete` from the object's effective policy and the anchor authority (ADR-0199, ADR-0201). It does not cover
   the verbs, so it can be `true` where D1 or D7 refuses the DELETE.

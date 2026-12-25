@@ -9,12 +9,7 @@ summary: >-
 # ADR-0065 — UI catalog v0.5: the editable data grid (`dataGrid` + grid shapes, `editFacet` kinds)
 
 Normative rules live in [`../registries/ui-catalog-nodes.md`](https://github.com/restact/restact/blob/main/registries/ui-catalog-nodes.md);
-this record keeps the design choices. The url-cell external-link rule (D-2) is **superseded in its
-mechanism by ADR-0076's shared external-href gate**: the original `^https?://` prefix check and the
-claim that url cells are the single external-href surface no longer hold (url cells, `externalLink`
-and `text.markdown` links share one gate, with WHATWG parsing, canonical serialization, no
-credentials and a length cap; `https://u:p@h` passed the old prefix check and fails the gate). The
-grid's `multiselect` kind came with ADR-0101 and the relation/rollup column types with ADR-0068.
+this record keeps the design choices.
 
 ## Context
 
@@ -62,7 +57,8 @@ Two contested points were decided:
 - **`gridColumn`** `{label*, type?, sort?, edit?, menu?}`: `type` (`text` | `number` | `select` |
   `date` | `checkbox` | `url`, fallback `text`) is a **presentation hint, never a validation
   contract** (validation is the server's, per the advisory-validation rule; the raw value never
-  reaches a class name or attribute). `sort` is a pure **display indicator** of the active view's
+  reaches a class name or attribute). ADR-0068 adds the relation and rollup column types and ADR-0101
+  the `multiselect` kind. `sort` is a pure **display indicator** of the active view's
   sort, never a control (sorting is `menu` `action` nodes writing view config server-side). `edit`
   is the header rename facet (`kind:"line"`). `menu` entries (expected `action` nodes) are ordinary
   nodes validated individually.
@@ -81,8 +77,10 @@ field name, an **on-label** second use defined in the registry (unlike the off-l
 reuse ADR-0063 rejected). The client renders a trailing "+" header affordance and commits `{type}`;
 `after` is never sent (columns append at the tail). Identity lives in the verb route.
 
-**4. url cells are an external-href surface, governed by the shared external-href gate** (ADR-0076;
-see the header note). The gate is client-fixed, never verb-supplied, so the advisory-validation
+**4. url cells are an external-href surface, governed by the shared external-href gate** (ADR-0076),
+which url cells, `externalLink` and `text.markdown` links share: WHATWG parsing, canonical
+serialization, no credentials and a length cap (a bare `^https?://` prefix check would pass
+`https://u:p@h`). The gate is client-fixed, never verb-supplied, so the advisory-validation
 rule's "no author-supplied regex" is preserved.
 
 **5. No discovery token, deliberately.** As in v0.4, the kinds and the grid describe *client*
