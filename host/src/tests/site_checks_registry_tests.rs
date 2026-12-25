@@ -21,7 +21,7 @@ fn refuse(_: &mut PrepareCall<'_>) -> Option<Preparation> {
     None
 }
 
-/// The stock host: HTTP verbs and events on, in process.
+/// The stock host: events on, in process.
 fn stock() -> Served {
     Served { events: true, process_isolation: false }
 }

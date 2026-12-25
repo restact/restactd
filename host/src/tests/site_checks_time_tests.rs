@@ -415,9 +415,9 @@ fn hook_lines(layer: &CaptureLayer) -> Vec<String> {
     layer.events().iter().filter_map(|e| e.fields.get("message").filter(|m| m.starts_with("[hook ")).cloned()).collect()
 }
 
-/// An HTTP action on a `club` object that does `writes`, with a wall of `WALL`.
-async fn walled_writer(site: &Site, writes: &str) {
-    let deploy = format!("kind=action&http=true&redirects=none&wall_ms={WALL_MS}");
+/// An HTTP action on a `club` object that does `writes`, with a wall of `wall_ms`.
+async fn walled_writer(site: &Site, writes: &str, wall_ms: u64) {
+    let deploy = format!("kind=action&http=true&redirects=none&wall_ms={wall_ms}");
     let src = format!(r#"function handle(i){{ {writes}; return {{body: "\"ok\""}}; }}"#);
     js(site, "club/{id}:run", &deploy, &src).await;
 }
@@ -438,7 +438,8 @@ async fn a_hook_fired_by_a_commit_in_the_extra_time_does_not_run_and_is_logged()
         for (script, late) in [(true, true), (true, false), (false, true), (false, false)] {
             let what = format!("{hook}, script={script}, late={late}");
             let (log, ran) = (Log::default(), Witness::default());
-            let lasting = if late { PAST_WALL } else { Duration::ZERO };
+            // The control has a wide wall, so a slow machine cannot make its hook late.
+            let (lasting, wall_ms) = if late { (PAST_WALL, WALL_MS) } else { (Duration::ZERO, 30_000) };
             let b = under_responses("club", &log, move |_| {
                 std::thread::sleep(lasting);
                 true
@@ -453,7 +454,7 @@ async fn a_hook_fired_by_a_commit_in_the_extra_time_does_not_run_and_is_logged()
             } else {
                 upload(&site, &route, "application/wasm", "kind=action", component.clone()).await;
             }
-            walled_writer(&site, writes).await;
+            walled_writer(&site, writes, wall_ms).await;
 
             let layer = CaptureLayer::new();
             let _capture = tracing::subscriber::set_default(tracing_subscriber::registry().with(layer.clone()));
@@ -496,7 +497,7 @@ async fn a_hook_fired_past_a_composed_actions_own_wall_runs_within_its_callers()
     let b = ran.on(b.site_check_time_ms(EXTRA_MS)).register_native_verb("zz:root", root, passes_on("club/x:run"));
     let site = guarded(b);
     js(&site, "club/{id}:onCreate", "kind=action&calls=zz:ran", SCRIPT_HOOK).await;
-    walled_writer(&site, r#"obj.set("k", "v")"#).await;
+    walled_writer(&site, r#"obj.set("k", "v")"#, WALL_MS).await;
 
     let layer = CaptureLayer::new();
     let _capture = tracing::subscriber::set_default(tracing_subscriber::registry().with(layer.clone()));

@@ -415,15 +415,15 @@ the principal whose credential came with the request, although the verb itself r
 An HTTP verb's answer also has `status()` and `headers()`: the fields the verb set, names in lower case, in the order set, with the
 values that are sent. `Content-Type` is only in `media_type()`. Fields the host adds by itself are not listed. `strings()` holds
 the body's text, then each header value, then the decoded name of an encoded `filename*`. An answer without a body has no
-`value()`, and its `strings()` are the header values alone.
+`value()`, and its `strings()` hold only what the header fields give.
 
 - The declared type decides what is JSON. A JavaScript or Python verb that declares no `produces` is `application/json`, so one
   that returns plain text is refused `422` at a covered address until it declares `text/plain`. A component that declares none
   is shown as `application/octet-stream` text, and its `value()` is `None`. JSON escapes in it are not decoded, and an MCP
   client gets the same text as written. An escaped word can pass a search, so refuse that media type if you search for words.
 - JSON is parsed strictly, with at most 64 nesting levels, 1,048,576 values and 65,536 non-empty objects, and no repeated member
-  name. An answer or stored object that does not parse, an empty one included, is refused without running a check, and so is a
-  stored object nested past 64 levels. The 12 MiB cap applies to the answer of a function or an HTTP verb, not to a stored object.
+  name. An answer or stored object that does not parse is refused without running a check, and so is an empty one, except an
+  HTTP verb's answer without a body, and a stored object nested past 64 levels. The 12 MiB cap applies to the answer of a function or an HTTP verb, not to a stored object.
 - `strings()` of JSON lists strings and member names, members in name order, not in the order written.
 - A check sees the parameters of `produces` in `media_type()`, and callers see them in `Content-Type`.
 
