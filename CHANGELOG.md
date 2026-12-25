@@ -258,6 +258,9 @@ Other new limits and refusals are marked **Breaking** below.
 - `restact mcp`'s `deploy_verb` reports `created: true` when saving code defines the caller's own verb over an inherited one, and names the call tool for the kind the server answers. It used to report an update.
 - The resource URIs of `restact mcp` are percent-encoded, so a listed object whose name holds a space, `%`, `?`, `#` or a non-ASCII character reads back.
 - When discovery fails at startup, `restact mcp` logs why (a redirect, an HTTP status or an invalid document) and says `unreachable` only for a connection failure or a timeout. A discovery redirect's `Location` is shown without userinfo, query or fragment, in the log and in every error.
+- On the filesystem store, a write or a delete that is in place is no longer answered as a failure when only the file of per-owner counts could not be written. The host logs a warning, and the counts stay too high until the next start.
+- On the filesystem store, a delete made while the file of per-owner counts was missing or damaged no longer credits the owner twice. The object and storage caps let that owner store too much until the next start.
+- A live checkpoint of the filesystem store no longer fails when an object is deleted, or a write finishes, just as its file is about to be copied. The copy leaves out the deleted object and the temporary files of writes.
 
 ### Compatibility
 
