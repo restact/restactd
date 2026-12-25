@@ -13,7 +13,9 @@ use axum::http::HeaderName;
 use crate::claim_limiter::Admission;
 use crate::delegation::Delegation;
 use crate::failure::Failure;
-use crate::http_util::{claim_unavailable_problem, failed_verb_problem, request_in_flight_problem, restact_status_for};
+use crate::http_util::{
+    claim_unavailable_problem, failed_verb_problem, request_in_flight_problem, restact_status_for, ItemId,
+};
 use crate::http_verb::webhook::account::CostAccount;
 use crate::management::{may_replace_code, may_replace_code_in};
 use crate::query_params::ParsedQuery;
@@ -2012,17 +2014,13 @@ async fn operation_response(
 /// Poll an asynchronous operation (AIP-151). Owner-scoped: a caller that is not
 /// the operation's owner is told it does not exist (404), so the sequential `op-N`
 /// id is not a handle onto another tenant's work.
-pub(crate) async fn get_operation(state: State<Arc<AppState>>, headers: HeaderMap, id: Path<String>) -> Response {
+pub(crate) async fn get_operation(state: State<Arc<AppState>>, headers: HeaderMap, id: ItemId) -> Response {
     use tracing::Instrument as _;
     let auth_span = crate::telemetry::facade::auth_span();
     get_operation_inner(state, headers, id).instrument(auth_span).await
 }
 
-async fn get_operation_inner(
-    State(state): State<Arc<AppState>>,
-    headers: HeaderMap,
-    Path(id): Path<String>,
-) -> Response {
+async fn get_operation_inner(State(state): State<Arc<AppState>>, headers: HeaderMap, ItemId(id): ItemId) -> Response {
     let (principal, deleg) = match authenticate_request(&state, &headers).await {
         Ok(p) => p,
         Err(resp) => return resp,
@@ -2055,7 +2053,7 @@ pub(crate) async fn read_operation(
 
 /// Request cancellation of an asynchronous operation (best-effort). Owner-scoped,
 /// like `get_operation`: only the operation's owner may cancel it.
-pub(crate) async fn cancel_operation(state: State<Arc<AppState>>, headers: HeaderMap, id: Path<String>) -> Response {
+pub(crate) async fn cancel_operation(state: State<Arc<AppState>>, headers: HeaderMap, id: ItemId) -> Response {
     use tracing::Instrument as _;
     let auth_span = crate::telemetry::facade::auth_span();
     cancel_operation_inner(state, headers, id).instrument(auth_span).await
@@ -2064,7 +2062,7 @@ pub(crate) async fn cancel_operation(state: State<Arc<AppState>>, headers: Heade
 async fn cancel_operation_inner(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
-    Path(id): Path<String>,
+    ItemId(id): ItemId,
 ) -> Response {
     let (principal, deleg) = match authenticate_request(&state, &headers).await {
         Ok(p) => p,
@@ -2155,7 +2153,7 @@ fn decode_replay(stored: Vec<u8>) -> Option<(Option<String>, Vec<u8>)> {
 }
 
 /// Response marker: no media type was declared, so `application/octet-stream` is the host's fallback and
-/// not the verb's word. The `/mcp` facet classifies such a body by content.
+/// not the verb's word. The `/mcp` facet never reads such a body as JSON.
 #[derive(Clone, Copy)]
 pub(crate) struct UndeclaredMediaType;
 

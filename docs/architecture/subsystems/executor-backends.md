@@ -218,7 +218,7 @@ Binary object values are deleted when nothing references them. The `Store` trait
 code path and marks the blob as code), `release_blob_pins(scope, tree)`, `recount_blob_refs()` (a repair
 and test method with no production caller) and `reclaim_unreferenced_blobs()` (the Fs boot pass; a no-op
 on Mem and PostgreSQL) and `discard_writer_temp(pid)` (the Fs removal of a dead worker's half-written
-files in `blobs/` and the store root). A pin is `(scope, tree)`: the process scope, or in an isolation
+files). A pin is `(scope, tree)`: the process scope, or in an isolation
 worker the `WireRequest.blob_scope` the parent chose. `run_tree` releases its tree on drop if the tree
 pinned anything. After it reaps the worker the parent releases the worker's whole scope on every exit class,
 because a killed worker cannot report what it wrote, and removes the worker's temp files after an exit
@@ -228,9 +228,13 @@ that could have cut a write short (a kill, a signal death or a failed exit).
   both derived, written under the index flock and rebuilt at boot. A release writes the meta or reclaims
   before it removes the index entry, so a kill leaves an entry the parent's scope release still visits.
   A worker killed inside a write leaves a `.tmp` file in `blobs/`, the store root (the object index and
-  the owner tallies) or `state/`. The parent removes a dead worker's temp files in `blobs/` and the root by
-  the pid in their name, and the boot pass removes the leftovers in all three. `state/` is cleaned at boot
-  only, so a leftover there waits for the next restart. A temp file that cannot be removed is a warning,
+  the owner tallies), `state/` or `blob-refs/`. The parent removes a dead worker's temp files in `blobs/` and the root by
+  the pid in their name. It then clears `state/` and `blob-refs/` of temp files, at most once in 10 minutes because
+  `state/` holds a file per object: every write there holds the index flock, so under the exclusive flock
+  each one is a leftover, whatever its pid. No timer runs it: a file it misses, because the flock was busy or the
+  10 minutes were not over, waits for the next killed worker or the restart. A batch's shadow (`….json.shadow.<pid>.<n>.tmp`) stays until boot,
+  because it can be the only copy of a row (ADR-0184). The boot pass removes the leftovers in `blobs/`, the root
+  and `state/`. A temp file that cannot be removed is a warning,
   never a boot failure. A live checkpoint creates `store/locks/blob-reclaim.hold`, which every reclaim
   path obeys until the copy ends.
 - **PostgreSQL:** the tables `blob_refs` and `blob_pins` (migration 0014) are kept by triggers on
@@ -258,8 +262,10 @@ beside the object count: `{owner:{n,bytes}}` in the Fs `object-counts.json` (an 
 file is rebuilt under the lock) and a `bytes` column on the PostgreSQL `object_counts` (migration 0018).
 Under process isolation the parent resolves the value once and passes it to every worker; a worker
 without it refuses to start. A verb's in-flight bytes are tracked per tree on the tree's `CallStack`
-inside the worker, so the check at the call refuses with guest code `quota` before the commit. A Wasm frame and a
-native frame settle that ledger through one function, `settle_blobs`, after their commit was attempted or skipped.
+inside the worker, so the check at the call refuses with guest code `quota` before the commit. A lifecycle hook's tree
+is linked to the tree that fired it, on the same thread, and its check also counts what that tree has staged and not
+stored. Each write or removal of a binary value marks the path in both before its hook runs (`mark_blob`), and a Wasm
+or native frame releases its holds after its commit was attempted or skipped (`CallStack::end_frame`).
 Under an object cap the `CallStack` also holds a ledger of pending creations: for each frame waiting on a composed
 call or on a write that can fire a hook, the paths it leaves a set at and their owner, so what runs below counts
 them (`CallStack::pending_creations`). A lifecycle hook's tree shares the ledger of the tree that fired it, on the

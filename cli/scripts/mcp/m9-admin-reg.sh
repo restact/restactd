@@ -918,6 +918,20 @@ run_verb_admin_round() {
   else
     bad "set_verb_props should store hp's acl and object default: $BODY / $(curl -gs "$BASE/act/demo:adm/props")"
   fi
+  # the host's overlap warning reaches the model, and only where two verbs' declarations overlap
+  call deploy_verb '{"object":"ovl/{id}","verb":"one","kind":"action","source":"function invoke(i){ return 1; }"}'
+  tool_ok || bad "precondition: ovl/{id}:one did not deploy: $BODY"
+  call deploy_verb '{"object":"ovl/7","verb":"two","kind":"action","source":"function invoke(i){ return 2; }"}'
+  tool_ok || bad "precondition: ovl/7:two did not deploy: $BODY"
+  call set_verb_props '{"object":"ovl/{id}","verb":"one","dataProperties":[{"name":"note"}]}'
+  local ALONE=$BODY
+  call set_verb_props '{"object":"ovl/7","verb":"two","dataProperties":[{"name":"note"}]}'
+  if tool_ok && printf '%s' "$ALONE" | jq -e '.result | (.isError != true) and (.structuredContent | has("warnings") | not)' >/dev/null 2>&1 \
+     && printf '%s' "$BODY" | jq -e '.result | .structuredContent.warnings == ["property-overlap"] and ([.content[].text] | any(startswith("Warning: ")))' >/dev/null 2>&1; then
+    ok "set_verb_props shows the host's property-overlap warning, and none for a name declared once"
+  else
+    bad "set_verb_props should pass on property-overlap for the second declaration only: $ALONE / $BODY"
+  fi
 
   # --- get_policy reads ?meta=policy, raw adds raw=1 ---
   RC=$(curl -gs -o /dev/null -w '%{http_code}' -X PUT -H 'content-type: application/json' -d '{"title":"Dune"}' "$BASE/act/library/book/1")
@@ -1516,5 +1530,5 @@ run_deploys_off_delete_round
 
 force_stop_host
 MCP_SECTIONS="run_default_round run_flags_round run_ifmatch_scope_round run_options_round run_timeout_round run_deploy_round run_noconnector_round run_withhold_round run_etag_round run_deploy_auth_round run_verb_admin_round run_literal_route_round run_verb_admin_gates_round run_source_bound_round run_override_round run_schedule_round run_subscription_round run_operation_round m9r_run_gating_round run_elevated_delete_round run_deploys_off_delete_round"
-MCP_EXPECT_ROWS=180
+MCP_EXPECT_ROWS=181
 summary

@@ -4668,6 +4668,8 @@ mod m9_verb_admin_tests {
         policy_get_status: u16,
         /// `Restact-Warning` value the policy PUT answers with
         policy_put_warning: Option<String>,
+        /// The same for the props PUT
+        props_put_warning: Option<String>,
     }
 
     fn shout() -> VerbRec {
@@ -4700,6 +4702,7 @@ mod m9_verb_admin_tests {
                 features: ALL_FEATURES.to_vec(),
                 policy_get_status: 200,
                 policy_put_warning: None,
+                props_put_warning: None,
                 object_policy: json!({"owner": "sub:wiz", "read": ["public"],
                                       "write": ["owner"], "delete": ["owner"]}),
             }
@@ -4728,6 +4731,7 @@ mod m9_verb_admin_tests {
             };
             let policy_get_status = w.policy_get_status;
             let policy_put_warning = w.policy_put_warning.clone();
+            let props_put_warning = w.props_put_warning.clone();
             let mut parts = req.path.splitn(2, '?');
             let path = unescape_route_chars(parts.next().unwrap_or(""));
             let query = parts.next().unwrap_or("").to_string();
@@ -4793,7 +4797,9 @@ mod m9_verb_admin_tests {
                         match body.get("dataProperties") {
                             Some(arr) => {
                                 rec.props = arr.clone();
-                                (204, String::new(), Vec::new())
+                                let header =
+                                    props_put_warning.map(|v| format!("restact-warning: {v}\r\n")).unwrap_or_default();
+                                (204, header, Vec::new())
                             }
                             None => problem_reply(400, "props body must be {\"dataProperties\": [...]}"),
                         }
@@ -5344,6 +5350,43 @@ mod m9_verb_admin_tests {
             "the declarations must reach the host as the dataProperties object"
         );
         assert_eq!(world.lock().unwrap().verbs[ROUTE].props, props);
+    }
+
+    async fn set_props_with_warning(warning: Option<&str>) -> CallToolResult {
+        let mut world = AdminWorld::new();
+        world.props_put_warning = warning.map(str::to_string);
+        let (host, _) = admin_host(world).await;
+        let srv = server(&host.url, true, true);
+        bounded(srv.call_admin_tool_impl(
+            admin_tools::SET_VERB_PROPS,
+            args(json!({"object": "demo", "verb": "shout", "dataProperties": [{"name": "note"}]})),
+            None,
+        ))
+        .await
+        .unwrap()
+    }
+
+    async fn set_verb_props_carries_the_overlap_warning_and_is_unchanged_without_one() {
+        let plain = set_props_with_warning(None).await;
+        assert!(sc(&plain).get("warnings").is_none(), "{:?}", sc(&plain));
+
+        let warned = set_props_with_warning(Some("property-overlap")).await;
+        assert_ne!(warned.is_error, Some(true), "{}", text(&warned));
+        assert_eq!(sc(&warned)["warnings"], json!(["property-overlap"]), "{:?}", sc(&warned));
+        assert_eq!(warned.content.len(), plain.content.len() + 1, "{}", text(&warned));
+        assert!(
+            text(&warned).contains("Warning: ") && text(&warned).contains("propertyOverlaps"),
+            "the text names where the overlaps are listed: {}",
+            text(&warned)
+        );
+    }
+
+    async fn set_verb_props_does_not_echo_an_unknown_warning() {
+        for value in ["pwned-unknown", "\"property-overlap;pwned\"", "property-overlap;note=pwned"] {
+            let result = set_props_with_warning(Some(value)).await;
+            let all = format!("{} {:?}", text(&result), sc(&result));
+            assert!(!all.contains("pwned"), "{value}: {all}");
+        }
     }
 
     /// The tool's `dataProperties` is an ARRAY of declarations; anything else is refused up front
@@ -6401,6 +6444,8 @@ mod m9_verb_admin_tests {
         set_verb_policy_refuses_any_key_but_read_execute_write_and_an_empty_policy().await;
         set_verb_props_puts_the_declarations_array().await;
         set_verb_props_rejects_a_non_array_and_sends_nothing().await;
+        set_verb_props_carries_the_overlap_warning_and_is_unchanged_without_one().await;
+        set_verb_props_does_not_echo_an_unknown_warning().await;
     }
 
     #[tokio::test]
@@ -9039,6 +9084,23 @@ mod http_verb_result_tests {
         assert!(texts(&r).join("\n").contains("hello"), "{:?}", texts(&r));
     }
 
+    /// A body with no declared type is never read as JSON, so it cannot meet a declared object either.
+    async fn an_undeclared_json_body_is_text_in_the_envelope() {
+        for headers in ["", "content-type: application/octet-stream\r\n"] {
+            let h = host("function", "none", &PRODUCES, None, reply(200, headers, br#"{"n":3}"#)).await;
+            let r = call_tool(&h, "demo:go").await;
+            assert_ne!(r.is_error, Some(true), "{headers:?}: {:?}", texts(&r));
+            assert_eq!(sc(&r), json!({"status": 200, "body": r#"{"n":3}"#}), "{headers:?}");
+
+            let declared = Some(json!({"type": "object", "properties": {"n": {"type": "integer"}}}));
+            let h = host("function", "none", &PRODUCES, declared, reply(200, headers, br#"{"n":3}"#)).await;
+            let r = call_tool(&h, "demo:go").await;
+            assert_eq!(r.is_error, Some(true), "{headers:?}: {:?}", texts(&r));
+            assert_eq!(sc(&r), json!({"status": 200}), "{headers:?}");
+            assert!(texts(&r).join("\n").contains(r#"{"n":3}"#), "the body text is kept: {:?}", texts(&r));
+        }
+    }
+
     async fn a_binary_body_stays_in_its_content_block_with_no_body_member() {
         let png: &[u8] = &[0x89, b'P', b'N', b'G', 0, 1, 2, 3, 0xff];
         let h = host("function", "none", &["image/png"], None, reply(200, "content-type: image/png\r\n", png)).await;
@@ -9263,6 +9325,7 @@ mod http_verb_result_tests {
         a_204_and_a_bodiless_202_are_a_status_only_success().await;
         the_status_is_the_one_received_never_a_member_of_the_body().await;
         a_text_body_is_the_body_member_and_follows_the_lead_in_the_text().await;
+        an_undeclared_json_body_is_text_in_the_envelope().await;
         a_binary_body_stays_in_its_content_block_with_no_body_member().await;
         an_array_body_is_the_body_member_when_no_object_output_is_declared().await;
         a_non_object_body_against_a_declared_object_keeps_the_envelope_in_the_error().await;

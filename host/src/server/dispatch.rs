@@ -1,6 +1,6 @@
 //! The /act dispatcher: object listing, verb invocation, precondition refusals and accessor mapping.
 
-use crate::query_params::{builtin_refusal, cascade_refusal, request_only_refusal, ParsedQuery, QueryRefusal};
+use crate::query_params::{builtin_refusal, property_refusal, request_only_refusal, ParsedQuery, QueryRefusal};
 use crate::*;
 
 /// The query names `GET /act` takes.
@@ -148,18 +148,7 @@ pub(crate) async fn handle_act(
     // body, not the extractor's plain-text rejection, for every method alike.
     let path = match path {
         Ok(p) => p,
-        Err(rejection) => {
-            use axum::extract::{path::ErrorKind, rejection::PathRejection};
-            let detail = match &rejection {
-                PathRejection::FailedToDeserializePathParams(e)
-                    if matches!(e.kind(), ErrorKind::InvalidUtf8InPathParam { .. }) =>
-                {
-                    "object path is not valid UTF-8"
-                }
-                _ => "object path could not be read",
-            };
-            return problem(StatusCode::BAD_REQUEST, "invalid-input", detail.into(), "");
-        }
+        Err(rejection) => return http_util::unreadable_path_problem("object path", &rejection),
     };
     // ADR-0187: a verb-property route has no rule for the field, so it is refused; the other two shapes read it, and
     // from here on their response echoes it (a 401, 403 or 404 included).
@@ -805,11 +794,18 @@ async fn handle_act_inner(
     if let Some(resp) = delegation::deny_change(&deleg, &method, &route) {
         return resp;
     }
+    // The name is reserved and this is not the mount: no input is read and nothing is stored, only the
+    // access log's line is written (ADR-0087).
+    if property.is_none() && registry::is_reserved_name(state.secrets_mount.is_some(), verb) {
+        let resp = problem(StatusCode::NOT_FOUND, "not-found", "not found".into(), &route);
+        log_invocation_access(method.as_str(), &route, principal.label(), resp.status());
+        return resp;
+    }
 
     // The 405 sites below (a wrong-method invocation, a method the property does
     // not support) all get the OPTIONS method set as `Allow`.
     let allow_prop = property.clone();
-    // The query is decoded once. A property route reads it for `_cascade` alone.
+    // The query is decoded once. A property route reads it only to refuse it.
     let query = Arc::new(ParsedQuery::parse(raw_query.as_deref().unwrap_or("")));
     let resp = match property {
         Some(prop) => {
@@ -820,15 +816,11 @@ async fn handle_act_inner(
             if let Some(resp) = deny_anonymous_mutation(&state, &principal, &method) {
                 return resp;
             }
-            // Ignored, it would let a DELETE of the code remove a verb for a client that asked to keep it (ADR-0219).
-            if let Some(r) = cascade_refusal(&query) {
+            // No property defines a parameter. Ignored, `_cascade` would let a DELETE of the code remove a verb for a
+            // client that asked to keep it (ADR-0219).
+            if let Some(r) = property_refusal(&query) {
+                let r = if prop == "code" && method == Method::PUT { r.escaped() } else { r };
                 return http_util::query_param_problem(&route, &r);
-            }
-            // `PUT :verb/code` takes no query parameter, so any is unknown.
-            if prop == "code" && method == Method::PUT {
-                if let Some(name) = params.keys().min() {
-                    return management::unknown_param_problem(&[name.as_str()], &[], &route);
-                }
             }
             // The management plane can do CPU-bound wasm work (compile-only source
             // validation on PUT :code) and synchronous FsStore I/O; run it off the
