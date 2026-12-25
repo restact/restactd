@@ -11,10 +11,14 @@ use std::time::{Duration, Instant};
 use axum::body::Body;
 use axum::http::{header, Request, StatusCode};
 use serde_json::{json, Value};
+use tracing_subscriber::layer::SubscriberExt;
 
+use crate::ancestry_guard::AncestryGuard;
 use crate::compile_cache::sched::RequestDeadline;
 use crate::site_checks::{Hook, Preparation, PrepareCall, Scope};
-use crate::tests::failure_detail_tests::js_runner;
+use crate::store::MemStore;
+use crate::telemetry::test_capture::CaptureLayer;
+use crate::tests::failure_detail_tests::{example, js_runner};
 use crate::tests::grants_tests::{token, Resp};
 use crate::tests::sec_principal_tests::stock;
 use crate::tests::site_checks_support::*;
@@ -370,6 +374,11 @@ fn a_lifecycle_hook_verbs_check_gains_only_the_time_its_writer_has_left() {
     assert!(seen.deadline <= start + writers, "no later than the writer's wall");
 }
 
+/// A host whose commit reads the clock: creating an object walks its ancestry, which a passed deadline refuses.
+fn guarded(b: HostBuilder) -> Site {
+    host_with(b, Arc::new(MemStore::new()), |e| e.set_ancestry_guard(AncestryGuard::Objects))
+}
+
 /// An HTTP action is judged before its commit, so the commit runs the extra time too.
 #[tokio::test]
 async fn an_http_action_accepted_past_its_wall_still_commits() {
@@ -382,9 +391,8 @@ async fn an_http_action_accepted_past_its_wall_still_commits() {
             std::thread::sleep(PAST_WALL);
             true
         });
-        let site = host(b.site_check_time_ms(extra_ms));
+        let site = guarded(b.site_check_time_ms(extra_ms));
         let deploy = format!("kind=action&http=true&redirects=none&wall_ms={WALL_MS}");
-        // Creating the bound object makes the commit walk its ancestry, which a passed deadline refuses.
         let src = r#"function handle(i){ obj.set("k", "v"); return {body: "\"ok\""}; }"#;
         js(&site, "club/x:run", &deploy, src).await;
         let r = post(&site, "club/x:run").await;
@@ -398,6 +406,107 @@ async fn an_http_action_accepted_past_its_wall_still_commits() {
         }
         assert_eq!(log.count(), 1, "extra_ms={extra_ms}");
     }
+}
+
+/// A script lifecycle hook that shows it ran by composing the witness.
+const SCRIPT_HOOK: &str = r#"function invoke(i){ compose("zz:ran"); return {}; }"#;
+
+fn hook_lines(layer: &CaptureLayer) -> Vec<String> {
+    layer.events().iter().filter_map(|e| e.fields.get("message").filter(|m| m.starts_with("[hook ")).cloned()).collect()
+}
+
+/// An HTTP action on a `club` object that does `writes`, with a wall of `WALL`.
+async fn walled_writer(site: &Site, writes: &str) {
+    let deploy = format!("kind=action&http=true&redirects=none&wall_ms={WALL_MS}");
+    let src = format!(r#"function handle(i){{ {writes}; return {{body: "\"ok\""}}; }}"#);
+    js(site, "club/{id}:run", &deploy, &src).await;
+}
+
+/// The commit runs in the extra time; a hook it fires has only the passed wall, so it never starts.
+#[tokio::test]
+async fn a_hook_fired_by_a_commit_in_the_extra_time_does_not_run_and_is_logged() {
+    if js_runner().is_none() {
+        return;
+    }
+    let Some(component) = example("lifecycle-hook", "lifecycle_hook") else { return };
+    let cells = [
+        ("onCreate", false, r#"obj.set("k", "v")"#, Some("v")),
+        ("onChange", true, r#"obj.set("k", "v")"#, Some("v")),
+        ("onDelete", true, "obj.delete()", None),
+    ];
+    for (hook, exists, writes, left) in cells {
+        for (script, late) in [(true, true), (true, false), (false, true), (false, false)] {
+            let what = format!("{hook}, script={script}, late={late}");
+            let (log, ran) = (Log::default(), Witness::default());
+            let lasting = if late { PAST_WALL } else { Duration::ZERO };
+            let b = under_responses("club", &log, move |_| {
+                std::thread::sleep(lasting);
+                true
+            });
+            let site = guarded(ran.on(b.site_check_time_ms(EXTRA_MS)));
+            if exists {
+                put(&site, "club/x", "x");
+            }
+            let route = format!("club/{{id}}:{hook}");
+            if script {
+                js(&site, &route, "kind=action&calls=zz:ran", SCRIPT_HOOK).await;
+            } else {
+                upload(&site, &route, "application/wasm", "kind=action", component.clone()).await;
+            }
+            walled_writer(&site, writes).await;
+
+            let layer = CaptureLayer::new();
+            let _capture = tracing::subscriber::set_default(tracing_subscriber::registry().with(layer.clone()));
+            tracing::callsite::rebuild_interest_cache();
+            let r = post(&site, "club/x:run").await;
+            assert_eq!(r.status, StatusCode::OK, "{what}: {}", r.text);
+            let stored = get(&site, "club/x").await;
+            match left {
+                Some(v) => assert_eq!(stored.json["k"], v, "{what}: {}", stored.text),
+                None => assert_eq!(stored.status, StatusCode::NOT_FOUND, "{what}: {}", stored.text),
+            }
+            // The component records its event on `hooklog`.
+            let ran = if script {
+                ran.ran()
+            } else {
+                usize::from(get(&site, "hooklog").await.status != StatusCode::NOT_FOUND)
+            };
+            assert_eq!(ran, usize::from(!late), "{what}: how often the hook ran");
+            let line = format!("[hook club/x:{hook}] not fired: {TIMED_OUT}");
+            let lines = if late { vec![line] } else { Vec::new() };
+            assert_eq!(hook_lines(&layer), lines, "{what}");
+            assert_eq!(log.count(), 1, "{what}");
+        }
+    }
+}
+
+/// A composed action commits inside its caller's tree, so a hook it fires ends by the caller's wall, not its own.
+#[tokio::test]
+async fn a_hook_fired_past_a_composed_actions_own_wall_runs_within_its_callers() {
+    if js_runner().is_none() {
+        return;
+    }
+    let (log, ran) = (Log::default(), Witness::default());
+    let b = under_responses("club", &log, |_| {
+        std::thread::sleep(PAST_WALL);
+        true
+    });
+    let mut root = composing(VerbKind::Action, &["club/x:run"]);
+    (root.granted_data, root.limits.wall_clock_ms) = (true, 30_000);
+    let b = ran.on(b.site_check_time_ms(EXTRA_MS)).register_native_verb("zz:root", root, passes_on("club/x:run"));
+    let site = guarded(b);
+    js(&site, "club/{id}:onCreate", "kind=action&calls=zz:ran", SCRIPT_HOOK).await;
+    walled_writer(&site, r#"obj.set("k", "v")"#).await;
+
+    let layer = CaptureLayer::new();
+    let _capture = tracing::subscriber::set_default(tracing_subscriber::registry().with(layer.clone()));
+    tracing::callsite::rebuild_interest_cache();
+    let r = post(&site, "zz:root").await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+    assert_eq!(get(&site, "club/x").await.json["k"], "v");
+    assert_eq!(ran.ran(), 1, "the hook ran");
+    assert_eq!(hook_lines(&layer), Vec::<String>::new());
+    assert_eq!(log.count(), 1);
 }
 
 #[tokio::test]

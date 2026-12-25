@@ -18,9 +18,6 @@ const MAX_CHECK_TIME_MS: u32 = 30_000;
 /// What this server serves, which decides the kinds a check has to name in `skip`.
 #[derive(Clone, Copy)]
 pub(crate) struct Served {
-    /// No kind asks for it: a check sees what an HTTP verb answers.
-    #[allow(dead_code)]
-    pub(crate) http_verbs: bool,
     pub(crate) events: bool,
     pub(crate) process_isolation: bool,
 }

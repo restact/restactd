@@ -259,8 +259,7 @@ impl Rig {
         inner.pin_secret_seal(MOUNT);
         inner.set_secrets_backend(wrapped.clone());
         let checks = o.checks.and_then(|b| {
-            let served =
-                crate::site_checks::registry::Served { http_verbs: true, events: true, process_isolation: false };
+            let served = crate::site_checks::registry::Served { events: true, process_isolation: false };
             crate::site_checks::registry::SiteRegistry::build(&b.site_checks, served).expect("a valid list")
         });
         inner.set_site_checks(checks.clone());
@@ -500,7 +499,7 @@ async fn deploy_gated(
 }
 
 /// A plain (not verify-gated) JS verb at `route`.
-async fn plain(st: &Arc<AppState>, who: &str, route: &str, kind: &str, src: &str, extra: &str) {
+pub(crate) async fn plain(st: &Arc<AppState>, who: &str, route: &str, kind: &str, src: &str, extra: &str) {
     let q = format!("verb={route}&kind={kind}&exec=public&lang=text/javascript&wall_ms=30000{extra}");
     let r = send(
         st,
