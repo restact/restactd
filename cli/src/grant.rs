@@ -161,8 +161,6 @@ pub enum GrantError {
         context: String,
         path: String,
     },
-    /// The host revoked the grant but its local copy could not be removed.
-    RevokedKept(String),
     Usage(String),
 }
 
@@ -176,7 +174,6 @@ impl GrantError {
             GrantError::Transport(_) => exit::TRANSPORT,
             GrantError::Plaintext(_)
             | GrantError::Store(_)
-            | GrantError::RevokedKept(_)
             | GrantError::LockTimeout { .. }
             | GrantError::Usage(_) => exit::USAGE,
         }
@@ -214,7 +211,6 @@ impl fmt::Display for GrantError {
                 "timed out waiting for the lock on the grant for context {context} ({path}); another restact process is refreshing it"
             ),
             GrantError::Transport(m)
-            | GrantError::RevokedKept(m)
             | GrantError::Plaintext(m)
             | GrantError::Store(m)
             | GrantError::Usage(m) => f.write_str(m),
@@ -1173,27 +1169,6 @@ pub async fn revoke(url: &str, bearer: &str, grant_id: &str, allow_plaintext: bo
         200..=299 => Ok(Revoked::Deleted),
         _ => Err(answer_error(&a)),
     }
-}
-
-/// Revoke the grant a context holds, then drop its local state; on any other outcome the local
-/// state stays so the user can retry.
-pub async fn remove(
-    store: &dyn SecretStore,
-    context: &str,
-    bearer: &str,
-    allow_plaintext: bool,
-) -> Result<Revoked, GrantError> {
-    let rec = store
-        .load_meta(context)?
-        .ok_or_else(|| GrantError::Usage(format!("no grant is stored for context {context}")))?;
-    let r = revoke(&rec.url, bearer, &rec.grant_id, allow_plaintext).await?;
-    store.delete(context).map_err(|e| {
-        GrantError::RevokedKept(format!(
-            "grant {} was revoked on the host; only its local copy for context {context} remains: {e}",
-            rec.grant_id
-        ))
-    })?;
-    Ok(r)
 }
 
 // ---- HTTP -----------------------------------------------------------------------------------
