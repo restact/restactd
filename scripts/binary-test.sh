@@ -637,7 +637,8 @@ fault_matrix() {  # fault_matrix <label> [extra env...]
 
   printf 'tampered-bytes-that-do-not-hash-to-the-name' > "$f"
   reads "blob file corrupt (hash mismatch)" 500 500
-  cp "$TMP/dave.blob" "$f"
+  code "[$label] PUT the same bytes over the corrupt file" 204 -X PUT -H 'Content-Type: image/png' --data-binary @"$TMP/dave.png" "$B/act/$obj"
+  reads "corrupt file replaced by the same upload" 200 200
 
   rm -f "$f"; mkdir "$f"
   # A directory in place of the blob file is not a stored blob: damage, like a link.
