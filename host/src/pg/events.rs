@@ -539,17 +539,17 @@ impl EventTransport for PgEventTransport {
         let after_i = after as i64;
         let limit = max_events as i64;
         let r: io::Result<(Vec<Event>, bool, u64)> = self.backend.block(async move {
-            // OFFSET 0 keeps the planner from inlining the onDelete lookup at each use of d.f.
-            // One statement, so the newest rows, the count of the topic's rows after the cursor, its
-            // prune mark and the marks floor all come from one snapshot. The newest rows first, so the
-            // read stops at the count cap whatever the log holds.
-            // The reset's TRUNCATE takes the log before the marks, and the statement alone would lock the marks
+            // The reset's TRUNCATE takes the log before the marks, and the read below alone would lock the marks
             // first, so both are locked in that order before it.
             let mut tx = pool.begin().await.map_err(to_io)?;
             sqlx::query("LOCK TABLE event_log, event_prune_marks IN ACCESS SHARE MODE")
                 .execute(&mut *tx)
                 .await
                 .map_err(to_io)?;
+            // OFFSET 0 keeps the planner from inlining the onDelete lookup at each use of d.f.
+            // One statement, so the newest rows, the count of the topic's rows after the cursor, its
+            // prune mark and the marks floor all come from one snapshot. The newest rows first, so the
+            // read stops at the count cap whatever the log holds.
             type Row = (Option<i64>, Option<String>, Option<String>, Option<String>, i64, Option<i64>, Option<i64>, i64, i64, i64);
             let rows: Vec<Row> = sqlx::query_as(
                 "SELECT e.seq, e.topic, e.name, e.data, \
@@ -2350,7 +2350,7 @@ mod tests {
 
     /// Every statement that reads the log and the marks takes `event_log` first, the order of the reset's TRUNCATE,
     /// so a reader and a reset cannot each hold the table the other waits for. Each call is stopped at `event_log`
-    /// and must not hold the marks there: as the connection's first use of the statement, and once it is prepared,
+    /// and must not hold the marks there: on a new pool, and once every connection has prepared the statement,
     /// under both plan modes, since PostgreSQL takes a cached plan's locks in an order of its own.
     #[tokio::test(flavor = "multi_thread")]
     async fn pg_readers_of_the_log_and_the_marks_lock_the_log_first() {

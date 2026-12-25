@@ -866,7 +866,7 @@ async fn release_kill_point(
 fn warn_count_drift() {
     tracing::warn!(
         target: crate::telemetry::facade::TARGET_STORE_PG,
-        "warning: an owner's object count was already at zero when a row was removed; the tally has drifted and a recount repairs it"
+        "warning: an owner's object count or stored bytes were already too low when a row was removed; the tally has drifted and a recount repairs it"
     );
 }
 
@@ -3772,20 +3772,27 @@ mod tests {
             name: &'static str,
             /// The other node moves the object to bob while the removal waits; otherwise it is bob's from the start.
             moved: bool,
-            /// Bob's count when the removal starts, and as the other node commits it.
-            count: (i64, i64),
+            /// Bob's count and bytes when the removal starts, and as the other node commits them. The object charges 10.
+            tally: [(i64, i64); 2],
             batch: bool,
             warns: bool,
         }
-        let case = |name, moved, count, batch, warns| Case { name, moved, count, batch, warns };
+        let case = |name, moved, tally, batch, warns| Case { name, moved, tally, batch, warns };
+        const NONE: (i64, i64) = (0, 0);
+        const COUNTED: (i64, i64) = (1, 10);
+        const FEW_BYTES: (i64, i64) = (1, 9);
         let cases = [
-            case("moved, counted", true, (0, 1), false, false),
-            case("moved, not counted", true, (1, 0), false, true),
-            case("lowered to zero", false, (1, 0), false, true),
-            case("raised from zero", false, (0, 1), false, false),
-            case("batch, moved, counted", true, (0, 1), true, false),
-            case("batch, lowered to zero", false, (1, 0), true, true),
-            case("batch, raised from zero", false, (0, 1), true, false),
+            case("moved, counted", true, [NONE, COUNTED], false, false),
+            case("moved, not counted", true, [COUNTED, NONE], false, true),
+            case("lowered to zero", false, [COUNTED, NONE], false, true),
+            case("raised from zero", false, [NONE, COUNTED], false, false),
+            case("bytes lowered", false, [COUNTED, FEW_BYTES], false, true),
+            case("bytes raised", false, [FEW_BYTES, COUNTED], false, false),
+            case("batch, moved, counted", true, [NONE, COUNTED], true, false),
+            case("batch, lowered to zero", false, [COUNTED, NONE], true, true),
+            case("batch, raised from zero", false, [NONE, COUNTED], true, false),
+            case("batch, bytes lowered", false, [COUNTED, FEW_BYTES], true, true),
+            case("batch, bytes raised", false, [FEW_BYTES, COUNTED], true, false),
         ];
         let Some(url) = oc_url("pg_oc_the_drift_warning_judges_the_tally_a_removal_waited_for") else { return };
         // A database of its own, so only this test's removal can be the backend seen waiting below.
@@ -3795,25 +3802,26 @@ mod tests {
         let (url, _drop) = crate::pg::test_support::scratch_database(&url, "pgoc", drop_unit).await;
         let s = oc_store(&url, None);
         let mut other = crate::pg::test_support::raw_connect(&url).await.expect("connect");
-        let row = |o: &str| crate::store::Attrs::from([("$owner".to_string(), o.into())]);
-        const SET_COUNT: &str = "INSERT INTO object_counts (owner, n, bytes) VALUES ($1, $2, 0) \
-             ON CONFLICT (owner) DO UPDATE SET n = EXCLUDED.n";
+        let tag = ancestry_tag("oc17");
+        const SET_TALLY: &str = "INSERT INTO object_counts (owner, n, bytes) VALUES ($1, $2, $3) \
+             ON CONFLICT (owner) DO UPDATE SET n = EXCLUDED.n, bytes = EXCLUDED.bytes";
         let mut wrong = Vec::new();
         for (i, c) in cases.iter().enumerate() {
             let (alice, bob, path) = (format!("alice{i}"), format!("bob{i}"), format!("drift{i}/a"));
-            s.put_attrs(&path, &row(if c.moved { &alice } else { &bob })).unwrap();
-            sqlx::query(SET_COUNT).bind(&bob).bind(c.count.0).execute(&mut other).await.unwrap();
+            ob::put(&*s, &tag, &path, "b", if c.moved { &alice } else { &bob }, 10).unwrap();
+            let [before, after] = c.tally;
+            sqlx::query(SET_TALLY).bind(&bob).bind(before.0).bind(before.1).execute(&mut other).await.unwrap();
 
             sqlx::query("BEGIN").execute(&mut other).await.unwrap();
             if c.moved {
                 sqlx::query("UPDATE object_attrs SET attrs = $2 WHERE object_path = $1")
                     .bind(&path)
-                    .bind(serde_json::to_value(row(&bob)).unwrap())
+                    .bind(serde_json::to_value(ob::brow(&tag, "b", Some(&bob), 10.into())).unwrap())
                     .execute(&mut other)
                     .await
                     .unwrap();
             }
-            sqlx::query(SET_COUNT).bind(&bob).bind(c.count.1).execute(&mut other).await.unwrap();
+            sqlx::query(SET_TALLY).bind(&bob).bind(after.0).bind(after.1).execute(&mut other).await.unwrap();
 
             let layer = crate::telemetry::test_capture::CaptureLayer::new();
             let (remover, target, batch, seen) = (s.clone(), path.clone(), c.batch, layer.clone());
@@ -3849,6 +3857,7 @@ mod tests {
 
             assert!(s.get_attrs(&path).unwrap().is_empty(), "{}: the row is gone", c.name);
             assert_eq!(s.owner_object_count(&bob).unwrap(), 0, "{}: the stored count", c.name);
+            ob::assert_bytes(&*s, &bob, 0, c.name);
             let warned = layer.all_text().contains("the tally has drifted");
             if warned != c.warns {
                 wrong.push(format!("{}: warned {warned}", c.name));
