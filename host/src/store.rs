@@ -2412,7 +2412,8 @@ pub trait Store: Send + Sync {
     /// find, or the blob is gone.
     fn release_blob_pins(&self, scope: &str, tree: Option<&str>) -> io::Result<Reclaimed>;
     /// Remove the temp files a dead worker process `pid` left half-written, in the blob directory and the
-    /// store root, which no release or reclaim visits. Called once the worker is gone. Only the filesystem
+    /// store root, which no release or reclaim visits, and from time to time those any dead writer left beside
+    /// the rows and the blob counts. Called once the worker is gone. Only the filesystem
     /// store writes through temp files.
     /// No trait default: every store and wrapper decides.
     fn discard_writer_temp(&self, pid: u32) -> io::Result<()>;
@@ -3969,6 +3970,8 @@ pub struct FsStore {
     /// order: this flock, then `index`.
     counts_path: PathBuf,
     index_lock_path: PathBuf,
+    /// When [`FsStore::sweep_locked_dirs`] last ran.
+    last_locked_sweep: Mutex<Option<std::time::Instant>>,
     /// The per-owner creation cap, fixed at open (`None`: no cap).
     object_cap: Option<u64>,
     /// The per-owner stored-bytes cap, fixed at open (`None`: no cap).
@@ -4506,6 +4509,7 @@ impl FsStore {
             index: Mutex::new(IndexView::default()),
             counts_path,
             index_lock_path,
+            last_locked_sweep: Default::default(),
             object_cap,
             storage_cap,
             blob_refs_dir,
@@ -4952,6 +4956,37 @@ impl FsStore {
             fs::create_dir_all(dir)?;
         }
         fs::OpenOptions::new().create(true).truncate(false).write(true).open(&self.index_lock_path)
+    }
+
+    /// Remove the temp files killed writers left in `state/` and `blob-refs/`, at most once per
+    /// [`LOCKED_SWEEP_EVERY`], because `state/` holds a file per object. Every write there holds the index lock,
+    /// so under the exclusive lock no temp file belongs to a live writer, whatever its pid. A batch's shadow
+    /// stays: it can be the only copy of a row (ADR-0184), and boot removes it.
+    fn sweep_locked_dirs(&self) -> io::Result<()> {
+        {
+            let mut last = self.last_locked_sweep.lock_safe();
+            if last.is_some_and(|at| at.elapsed() < LOCKED_SWEEP_EVERY) {
+                return Ok(());
+            }
+            *last = Some(std::time::Instant::now());
+        }
+        // Found without the lock, so a large directory holds up no writer.
+        let mut found = leftover_temps(&self.state_dir)?;
+        found.extend(leftover_temps(&self.blob_refs_dir)?);
+        if found.is_empty() {
+            return Ok(());
+        }
+        let _guard = self.index_lock()?;
+        for path in &found {
+            remove_leftover_temp(path);
+        }
+        Ok(())
+    }
+
+    /// Let the next [`Store::discard_writer_temp`] sweep again.
+    #[cfg(test)]
+    pub(crate) fn forget_locked_sweep(&self) {
+        *self.last_locked_sweep.lock_safe() = None;
     }
 
     /// Take the index lock shared: it excludes every writer that holds it exclusively, but not another
@@ -5811,7 +5846,7 @@ impl Store for FsStore {
         // writing, it loses its rename and reports an error: no file is corrupted.
         let in_blobs = remove_writer_temp(&self.blobs_dir, pid, |stem| stem.ends_with(".wasm"));
         let in_root = remove_writer_temp(self.root_dir(), pid, |_| true);
-        in_blobs.and(in_root)
+        in_blobs.and(in_root).and(self.sweep_locked_dirs())
     }
     fn release_blob_pins(&self, scope: &str, tree: Option<&str>) -> io::Result<Reclaimed> {
         let held: BTreeSet<String> = match tree {
@@ -7006,11 +7041,18 @@ pub(crate) fn temp_file_name(stem: &str, pid: u32, seq: u64) -> String {
     format!("{stem}.{pid}.{seq}.tmp")
 }
 
+/// Ends the stem of a batch's shadow, which no sweep of a running store may remove.
+pub(crate) const SHADOW_STEM: &str = ".shadow";
+
+/// How long after one sweep of `state/` and `blob-refs/` the next killed worker starts another.
+const LOCKED_SWEEP_EVERY: std::time::Duration = std::time::Duration::from_secs(600);
+
 /// A hard link to `target` under a temp-shaped sibling name: the old row, kept while a batch replaces it.
 /// `None` when `target` does not exist.
 fn link_shadow(target: &Path) -> io::Result<Option<PathBuf>> {
     let stem = target.file_name().and_then(|s| s.to_str()).unwrap_or("restact-state");
-    let name = temp_file_name(stem, std::process::id(), TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed));
+    let seq = TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let name = temp_file_name(&format!("{stem}{SHADOW_STEM}"), std::process::id(), seq);
     let shadow = match target.parent() {
         Some(dir) => dir.join(name),
         None => PathBuf::from(name),
@@ -7086,6 +7128,25 @@ fn remove_leftover_temp(path: &Path) -> bool {
             false
         }
     }
+}
+
+/// The regular files in `dir` under a temp name that is not a shadow's. A missing `dir` holds none.
+fn leftover_temps(dir: &Path) -> io::Result<Vec<PathBuf>> {
+    let entries = match fs::read_dir(dir) {
+        Ok(e) => e,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => return Err(e),
+    };
+    let mut found = Vec::new();
+    for entry in entries {
+        let entry = entry?;
+        let name = entry.file_name();
+        let Some((stem, _)) = name.to_str().and_then(parse_temp_file_name) else { continue };
+        if !stem.ends_with(SHADOW_STEM) && entry.file_type().is_ok_and(|t| t.is_file()) {
+            found.push(entry.path());
+        }
+    }
+    Ok(found)
 }
 
 /// Remove the regular files in `dir` that a writer of process `pid` staged: the pid field must match whole

@@ -1165,6 +1165,79 @@ fn fs_discard_writer_temp_removes_only_that_pids_root_temp_files() {
     assert!(s.get_attrs("tmp5fs/x").is_ok(), "the object must stay");
 }
 
+/// A store with one row that names a blob, so `state/` and `blob-refs/` each hold a real file, and those files.
+fn store_with_a_row(dir: &Path, tag: &str) -> (FsStore, sc::Blob, [std::path::PathBuf; 2]) {
+    let s = FsStore::open(dir).unwrap();
+    let (b, path) = (sc::blob(tag, "row"), sc::p(tag, "p"));
+    sc::commit(&s, &path, &b, &sc::pin(tag, "t1"));
+    sc::release(&s, tag, Some("t1"));
+    let real = [
+        dir.join("state").join(format!("{}.json", sha256_hex(path.as_bytes()))),
+        dir.join("blob-refs").join(format!("{}.json", b.sha)),
+    ];
+    assert!(real.iter().all(|f| f.is_file()), "setup: the row's file and its blob's count");
+    (s, b, real)
+}
+
+/// The reap also removes what killed writers left beside the rows and the blob counts, whatever their pid. The
+/// real files, a batch's shadow (it can be the only copy of a row) and a file of another shape stay.
+fn fs_discard_writer_temp_sweeps_the_rows_and_blob_counts() {
+    let dir = tempfile::tempdir().unwrap();
+    let (s, b, real) = store_with_a_row(dir.path(), "tmp8fs");
+    let (state, refs) = (dir.path().join("state"), dir.path().join("blob-refs"));
+    let left =
+        [temp_of(&state, "row.json", 7001, 0), temp_of(&state, "row.json", 7002, 4), temp_of(&refs, &b.sha, 7001, 1)];
+    let stay =
+        [temp_of(&state, &format!("row.json{}", crate::store::SHADOW_STEM), 7001, 2), state.join("other.json.tmp")];
+    for f in left.iter().chain(&stay) {
+        std::fs::write(f, b"{\"half").unwrap();
+    }
+
+    s.discard_writer_temp(7001).unwrap();
+    for f in &left {
+        assert!(!f.exists(), "{} survived the reap", f.display());
+    }
+    for f in stay.iter().chain(&real) {
+        assert!(f.is_file(), "{} must stay", f.display());
+    }
+    sc::assert_kept(&s, &b, "the row still names the blob");
+}
+
+/// A temp file in `state/` may belong to a running writer, which holds the index lock, shared at least: the
+/// sweep waits for it.
+fn fs_the_sweep_beside_the_rows_waits_for_a_running_writer() {
+    let dir = tempfile::tempdir().unwrap();
+    let (s, _, _) = store_with_a_row(dir.path(), "tmp9fs");
+    let live = temp_of(&dir.path().join("state"), "row.json", 4242, 0);
+    std::fs::write(&live, b"{\"in-flight").unwrap();
+    let lock = std::fs::File::open(dir.path().join("locks").join("object-index.lock")).unwrap();
+    lock.lock_shared().unwrap();
+    std::thread::scope(|t| {
+        let reap = t.spawn(|| s.discard_writer_temp(7001));
+        std::thread::sleep(Duration::from_millis(300));
+        let (kept, waiting) = (live.exists(), !reap.is_finished());
+        lock.unlock().unwrap();
+        reap.join().unwrap().unwrap();
+        assert!(kept, "the sweep deleted a running writer's temp file");
+        assert!(waiting, "the sweep must wait for the writer's lock");
+    });
+    assert!(!live.exists(), "with the lock free the leftover goes");
+}
+
+/// `state/` holds a file per object, so a run of killed workers pays for one scan of it, not one each.
+fn fs_the_sweep_beside_the_rows_runs_once_in_its_window() {
+    let dir = tempfile::tempdir().unwrap();
+    let (s, _, _) = store_with_a_row(dir.path(), "tmp10fs");
+    s.discard_writer_temp(7001).unwrap();
+    let later = temp_of(&dir.path().join("state"), "row.json", 7002, 0);
+    std::fs::write(&later, b"{\"half").unwrap();
+    s.discard_writer_temp(7002).unwrap();
+    assert!(later.exists(), "a second reap inside the window scanned again");
+    s.forget_locked_sweep();
+    s.discard_writer_temp(7003).unwrap();
+    assert!(!later.exists(), "the reap after the window removes it");
+}
+
 /// A temp file that cannot be removed (here a directory with a temp file's name) is a warning: it must not
 /// refuse boot or skip the unreferenced-blob pass.
 fn fs_an_unremovable_temp_file_does_not_stop_the_boot_passes() {
@@ -1240,6 +1313,9 @@ fn fs_killed_release_and_temp_file_cleanup_cases() {
         fs_discard_writer_temp_removes_only_that_pids_blob_temp_files,
         fs_the_boot_rebuild_deletes_leftover_root_temp_files,
         fs_discard_writer_temp_removes_only_that_pids_root_temp_files,
+        fs_discard_writer_temp_sweeps_the_rows_and_blob_counts,
+        fs_the_sweep_beside_the_rows_waits_for_a_running_writer,
+        fs_the_sweep_beside_the_rows_runs_once_in_its_window,
         fs_an_unremovable_temp_file_does_not_stop_the_boot_passes,
         fs_the_runtime_recounts_leave_a_live_state_temp_file,
         a_temp_file_name_parses_back_to_its_target_and_writer,

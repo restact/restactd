@@ -189,6 +189,7 @@ Other new limits and refusals are marked **Breaking** below.
 
 ### Fixed
 
+- Filesystem store under `RESTACT_ISOLATION=process`: a temp file that a killed worker left beside the stored objects is removed while the server runs, by a clean-up that runs at most once in 10 minutes when a worker dies. It used to stay until the next restart. The files that hold the old rows of a batch that could not be put back still stay until then.
 - The host's record of the refusals it raised during one call keeps only the codes a verb may not raise. A native verb that passed on the errors of an uploaded verb could add an entry for each new code that verb made up, outside its memory limit, for as long as the call ran.
 - A mediated call through a connector that stores a member the host needs and the caller may not read is refused `422` `egress-connector-invalid`, and an `llm` call whose budget stores one that the budget's owner may not read is refused `422` `budget-unconfigured` before anything is reserved. The answer does not name the member; the host's log does.
 - The same refusal now covers a value the connector or the budget does not store itself. When the nearest inherited value, or the declared default, is one the reader may not read, the call is refused instead of going on with a farther value, the default or none. An ordinary `GET` is unchanged.
