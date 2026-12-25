@@ -29,7 +29,7 @@ The operator still has to set up authentication, TLS in front of the server, the
 
 ## What process isolation buys
 
-With `RESTACT_ISOLATION=process`, each verb invocation runs in its own worker process, so one invocation cannot read another's memory or the host's. The worker is the same binary and opens the same store, and it applies the same limits and the same capability checks.
+With `RESTACT_ISOLATION=process`, each verb invocation runs in its own worker process, so one invocation cannot read another's memory or the host's. The worker is the same binary and opens the same store, and it applies the same limits and the same capability checks. On Linux that stays true when an upgrade replaces the file on disk while the host runs, and `ps` shows a worker as `exe`. On macOS a worker started after that runs the new file, so stop the host before you replace it.
 
 It costs a process spawn and an engine start for every invocation, because there is no worker pool, and it needs a durable store: set `RESTACT_DATA_DIR` or `RESTACT_DATABASE_URL`, or the host refuses to start. It does not replace the sandbox.
 

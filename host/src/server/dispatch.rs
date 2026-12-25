@@ -94,8 +94,11 @@ async fn list_objects_handler_inner(
             return resp;
         }
     };
+    // A listing that returns or filters on values a rule covers is for one caller (ADR-0221 D11).
+    let covered = (filter.is_some() || read_mask.is_some())
+        && state.site_checks.as_deref().is_some_and(|c| c.reaches_listing(prefix.as_deref().unwrap_or("")));
     let st = state.clone();
-    let resp = invoke::run_blocking_read(permit, move || {
+    let mut resp = invoke::run_blocking_read(permit, move || {
         list_objects_op(
             &st,
             &principal,
@@ -116,6 +119,9 @@ async fn list_objects_handler_inner(
             "",
         )
     });
+    if covered {
+        keep_from_shared_caches(&mut resp);
+    }
     access_log("GET", "/act", &who, resp.status());
     resp
 }
@@ -222,6 +228,62 @@ fn keep_from_shared_caches(resp: &mut Response) {
     if !directives.any(|d| matches!(d.trim().to_ascii_lowercase().as_str(), "no-store" | "private")) {
         resp.headers_mut().insert(CACHE_CONTROL, HeaderValue::from_static("private, no-cache"));
     }
+}
+
+/// The dispatcher's own route.
+pub(crate) const ACT_ROUTE: &str = "/act/{*path}";
+
+/// The noun of an item route (`/act/<noun>/{id}`) whose id starts with `:`. `/a/:x` is the route `/a:x`, so such a
+/// request names a verb of the noun, not an item.
+fn verb_alias_noun(req: &axum::extract::Request) -> Option<&str> {
+    let matched = req.extensions().get::<axum::extract::MatchedPath>()?;
+    let noun = matched.as_str().strip_prefix("/act/")?.strip_suffix("/{id}")?;
+    let id = req.uri().path().strip_prefix("/act/")?.strip_prefix(noun)?.strip_prefix('/')?;
+    (id.starts_with(':') || id.get(..3).is_some_and(|c| c.eq_ignore_ascii_case("%3a"))).then_some(noun)
+}
+
+/// The route that answers `req`: the one axum matched, or the dispatcher's for a verb alias at an item route.
+pub(crate) fn answering_route(req: &axum::extract::Request) -> Option<&str> {
+    if verb_alias_noun(req).is_some() {
+        return Some(ACT_ROUTE);
+    }
+    req.extensions().get::<axum::extract::MatchedPath>().map(|m| m.as_str())
+}
+
+/// Add the item route `path` (`/act/<noun>/{id}`), which matches before the dispatcher's, and hand the dispatcher
+/// every verb alias that reaches it. The hand-over wraps `items` from outside: inside it, axum would put the item
+/// route's `Allow` on a verb's answer.
+pub(crate) fn with_item_route(
+    router: axum::Router<Arc<AppState>>,
+    state: &Arc<AppState>,
+    path: &str,
+    items: axum::routing::MethodRouter<Arc<AppState>>,
+) -> axum::Router<Arc<AppState>> {
+    let alias = axum::middleware::from_fn_with_state(state.clone(), verb_alias_or_item);
+    router.route_service(path, tower::Layer::layer(&alias, items.with_state(state.clone())))
+}
+
+async fn verb_alias_or_item(
+    State(state): State<Arc<AppState>>,
+    req: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> Response {
+    use axum::extract::{OriginalUri, RawQuery};
+    let Some(noun) = verb_alias_noun(&req).map(str::to_string) else { return next.run(req).await };
+    let dispatch = move |method: Method,
+                         state: State<Arc<AppState>>,
+                         id: Result<Path<String>, axum::extract::rejection::PathRejection>,
+                         params: Query<HashMap<String, String>>,
+                         raw_query: RawQuery,
+                         uri: OriginalUri,
+                         headers: HeaderMap,
+                         deadline: Option<axum::Extension<crate::compile_cache::sched::RequestDeadline>>,
+                         write_scope: Option<axum::Extension<crate::write_scope::RequestWriteScope>>,
+                         body: Bytes| {
+        let path = id.map(|Path(id)| Path(format!("{noun}/{id}")));
+        handle_act(method, state, path, params, raw_query, uri, headers, deadline, write_scope, body)
+    };
+    axum::handler::Handler::call(dispatch, req, state).await
 }
 
 /// How `/act/{*path}` reads a decoded tail; the one classification `handle_act` (the write-scope check) and

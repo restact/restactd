@@ -9,11 +9,9 @@ summary: >-
 ---
 # ADR-0120 — Event and hook integrity (restact#311, restact#307, restact#310)
 
-Amended by [ADR-0159](0159-ondelete-carries-its-pre-delete-read-set.md): the `onDelete` hook gate (D8) admits the registrant against the read set carried with the delete, not a live walk of the anchors after unlock.
-
 Driven by restact#311 and restact#307 (ADR-0110 residuals 5 and 4) and by restact#310 (residual 7).
 The direction: options (b) and (c) of #311, the hook skip of #307, and #310's single draft-wide
-rule. Accepted 2026-10-18, with the five rulings recorded under Rulings. Amends ADR-0039 (hooks
+rule. Accepted 2026-10-18. Amends ADR-0039 (hooks
 can be skipped; the auto-published payload gains `$publisher`), ADR-0045 (the delivered `data`
 carries it) and ADR-0110 (its deny clause moves to the draft's §Authorization, and residuals 3, 4,
 5 and 7 are answered here). No new feature token (D10). restact#408, found while drafting this, is
@@ -65,7 +63,7 @@ anything else.
 to tell its live views that a collection changed. The presentation draft recommends exactly that
 idiom (§Relationship to other REST:ACT features, the Events/SSE bullet), and the `page.subscribe`
 row of the catalog registry lists the names a client re-invokes on: `onCreate`, `onChange`,
-`onDelete` and `gap`. Ruling (b) turns every one of those calls into a 403. #307's gate does not
+`onDelete` and `gap`. Option (b) turns every one of those calls into a 403. #307's gate does not
 touch an embedder that deploys no lifecycle hooks.
 
 ## Decisions
@@ -78,15 +76,15 @@ exact and case-sensitive (`OnChange` and `onEnter` stay publishable). The refusa
 sentence that quotes nothing the guest supplied. It applies to every verb tier, wasm, script and
 native alike, because they all reach the one `publish` implementation.
 
-The first three names are the ruling. `gap` is added because it is the other name the host puts on
+The first three are the lifecycle names. `gap` is reserved too because it is the other name the host puts on
 the wire (the lagging-subscriber signal of Events draft §event-sse) and the presentation client treats it as an
 invalidation. A forged `gap` costs a client a needless resync at most, but the point of the
 reservation is that a name the server speaks is never spoken by a verb, and no known verb publishes
-`gap`. This extends the ruling (Rulings, item 1).
+`gap`.
 
 After D1, on every topic, an event carrying one of these names came from the server.
 
-What an attacker gains: nothing new. A verb that used to forge lifecycle events gets 403 and can
+What an attacker gains: nothing new. A verb that tries to forge lifecycle events gets 403 and can
 still publish any other name, which D4 marks as its own.
 
 ### D2 — An event name must be framable
@@ -107,8 +105,7 @@ is the empty object. An object with a top-level member whose name starts with `$
 `invalid-input`, mirroring the data plane's rule that `$`-prefixed names are system fields
 (`data_plane.rs`, "a reserved system field and cannot be set"). The check runs on decoded member
 names, so the escaped spelling `"\u0024publisher"` is caught too. A `$` name deeper in the object
-is the publisher's own business and passes through. This narrowing of the payload is approved
-(Rulings, item 4).
+is the publisher's own business and passes through.
 
 The host then inserts one member, `"$publisher": {…}`, as the object's first member. It does not
 re-serialize the verb's object, because re-serializing through `serde_json` would turn an integer
@@ -191,8 +188,9 @@ must stay unnamed does not publish to topics others read. Consequences repeats t
 It is part of the event's data, so it goes wherever the data goes, with no new field on any
 transport:
 
-- **SSE frames.** Every frame's `data` is the stamped object. The `gap` frame changes from
-  `data: <n>` to `data: {"$publisher":{"kind":"host"},"missed":<n>}`.
+- **SSE frames.** Every frame's `data` is the stamped object. The `gap` frame's data is
+  `{"$publisher":{"kind":"host"}}`; it carries no count, since a count could include events the
+  subscriber may not see ([ADR-0169](0169-response-byte-budget.md)).
 - **Subscription delivery.** The host-built input `{event, topic, data, seq, subscription}` keeps
   its shape; `data` is the stamped event text. No top-level `publisher` member is added, since it
   would repeat what `data` holds.
@@ -227,13 +225,12 @@ There are no deployments, so no migration rewrites them.
 
 The presentation clients need a name a verb may publish to say "re-render". This ADR adds
 `invalidate` to the invalidation set of `page.subscribe` (catalog registry, `page` node; an
-amendment of the v0.3 field dated 2026-10-18, following the `cell.settings` precedent) and
+amendment of the v0.3 field, following the `cell.settings` precedent) and
 rewrites the presentation draft's authoring guidance to publish `invalidate` on the anchor topic.
 A client re-invokes the current view on `onCreate`, `onChange`, `onDelete`, `gap` or `invalidate`,
 and still interprets nothing else about the event.
 
 Rejected: re-invoking on any event (alternative O), and reusing a lifecycle name (ruled out by D1).
-Rulings, item 2 settles the name and the catalog amendment.
 
 An embedder migrates before the host refuses `onChange` from a verb (Implementation plan, brief 0).
 Its client can add `invalidate` to the names it listens for and its verbs can switch names against
@@ -257,13 +254,12 @@ before the depth and quota checks, it evaluates whether the hook's registrant ma
   same predicate `event_read_gate` uses for SSE and subscriptions, against the store as the write
   left it. It is evaluated after the commit and outside the write lock; a concurrent write between
   the two is resolved by whichever state the gate reads (the ADR-0083 tolerance).
-- **`onDelete`:** `ctx.effective_object_policy(object_path, &pre_delete_attrs).allows_read(&registrant)`
-  over the snapshot `object_delete` captured under the delete's lock. That is the object's own
-  policy if it had one, else its governing anchor read live, exactly as a `GET` an instant earlier
-  would have been gated, and exactly as ADR-0083 gates a subtree `onDelete`. An empty snapshot
-  cannot come from a committed delete (the store treats an attribute-less object as absent) and is
-  refused as `not-readable` if it ever appears, as `event_read_gate` does. A policy changed earlier
-  in the same request is already in the snapshot, because the snapshot is the last committed state.
+- **`onDelete`:** the registrant's principal is admitted against the read set captured under the
+  delete's lock and carried with the delete ([ADR-0159](0159-ondelete-carries-its-pre-delete-read-set.md)
+  D4). That is the authorization a `GET` an instant earlier would have been gated on. A set that admits
+  no one, such as the empty set that replaces one over the size cap, refuses the hook. The gate reads no
+  store and walks no anchor after unlock. A policy changed earlier in the same request is already in the
+  set, because the set is built from the last committed state.
 
 A refused hook is **skipped**:
 
@@ -296,7 +292,7 @@ process backend, data-plane hooks fire in the parent and capability-write hooks 
 evaluate the same predicate against the same store.
 
 The draft's MUST ("invoke that object's matching hook if one resolves") becomes "if one resolves
-and its registrant may read the object". The ruling includes that relaxation.
+and its registrant may read the object".
 
 Edge cases, stated so tests can pin them:
 
@@ -335,19 +331,7 @@ This departs from the feature-token registry's rule that a contract changing inc
 new token. That rule protects deployed clients and other servers. The draft is at -00, the
 reference host is the only implementation, and there are no deployments, so no compatibility
 tokens or shims are added. The registry rows for `event-subscriptions` and `lifecycle-hooks` are
-updated to describe the new contract, and this ADR records the departure (Rulings, item 3).
-
-## Rulings
-
-The acceptance on 2026-10-18 settled the five points the draft left open (recorded on PR #410 and
-restact/restact#13):
-
-1. `gap` is reserved along with the three lifecycle names (D1).
-2. `invalidate` is the anchor idiom's name, and the catalog registry's `page.subscribe` row is
-   amended to add it (D7).
-3. No new feature token, although the registry's rule asks for one (D10).
-4. Event data is empty or a JSON object with no top-level `$` member (D3).
-5. The comment-only `wit/event.wit` edit is approved and lands with brief 2 (Channel reach).
+updated to describe the new contract, and this ADR records the departure.
 
 ## Alternatives considered
 
@@ -400,8 +384,8 @@ restact/restact#13):
   or example in this repository does either, and the Rust SDK cheat-sheet's example already passes
   an object. Three host tests publish `onChange` from a JavaScript guest
   (`host/tests/adr0100_c9_table.rs`, and `adr0100_c9_review1.rs` twice); brief 2 renames them.
-- **Breaking for SSE clients that parse `gap` data as a number.** It becomes an object with
-  `missed`. A client that listens for the name and does not parse the count is unaffected.
+- **Breaking for SSE clients that parse `gap` data as a number.** It is an object. A client that listens
+  for the name and does not parse the data is unaffected.
 - **Breaking for hook authors** whose hooks fire on objects they cannot read. Those hooks stop
   firing. The draft already told hook authors that firing is best-effort.
 - **Cost.** One JSON parse of each verb-published payload (bounded by the verb's memory limit). One
@@ -409,7 +393,7 @@ restact/restact#13):
   nothing. About 30 to 60 more bytes on every frame and every retained event.
 - **For verb authors.** A verb that publishes to a topic others read tells them its deployed route.
   The authoring docs say so next to `publish`.
-- **ADR-0110.** The forged snapshot-less `onDelete` of residual 3 is no longer possible (D1). Residuals
+- **ADR-0110.** The forged snapshot-less `onDelete` of residual 3 is not possible (D1). Residuals
   4, 5 and 7 are answered by D8, D1 to D5, and D9. Its D2 deny clause now lives in §Authorization.
 - **ADR-0118.** The hook consumer in its table is limited to readable descendants by D8, whatever
   happens to the ancestor guard.
@@ -431,8 +415,7 @@ the `plugins/` skills. Edits:
 - `docs/configuration.md`'s `RESTACT_LIFECYCLE_HOOKS` row and the lifecycle-hook text in the
   `restact-schedules-events` skill: a hook is skipped when its owner cannot read the object.
 - `wit/event.wit`: a comment-only change to `publish`'s doc comment (the data rule, the refused
-  names, the name rule). `world.wit` is untouched. This `wit/` edit is approved (Rulings, item 5);
-  it lands with brief 2.
+  names, the name rule). `world.wit` is untouched.
 
 ## Residual risk
 
@@ -444,7 +427,7 @@ the `plugins/` skills. Edits:
 3. **Unstamped retained events.** Events stored before the upgrade frame without `$publisher` until
    the ring, the durable log or `RESTACT_PG_EVENT_LOG_CAP` drops them.
 4. **A verb can still flood a readable topic with `invalidate`** or any other name. That is the
-   ruling's trade (option (a) not taken); the per-invocation limits and quota bound it, as today.
+   accepted trade (option (a) not taken); the per-invocation limits and quota bound it, as today.
 5. **D9 is text only** until the reference host accepts `deny` rules (restact#221).
 
 ## Draft and registry text
@@ -559,9 +542,9 @@ Each brief is test-engineer first, then the implementer, then code-reviewer, on 
 5. **Docs and the standard** (docs-keeper). Channel reach edits; the restact-specs PR merges with
    or before brief 2.
 
-## Implementation notes (2026-10-27)
+## Byte bounds on published events (restact#645)
 
-The byte bounds on published events (restact#645) settled these points in D3's list of limits:
+These bounds add to D3's list of limits:
 
 - **Per event.** The stored data, `$publisher` stamp included, is at most `RESTACT_EVENT_MAX_DATA_BYTES`
   (64 KiB); the topic is at most 1024 bytes. Over either, nothing is stored or broadcast: `413
@@ -584,7 +567,7 @@ The byte bounds on published events (restact#645) settled these points in D3's l
   among them, each within the data cap plus its topic, and all together within the across-topic budget.
   The worker's error detail is cut to a fixed size, and its stdout is read up to a limit derived from the
   verb memory ceiling and these caps. A reply over the limit is a failed worker, and the root verb is
-  charged its whole fuel limit; a kill is charged that limit plus the forfeits the worker reported (ADR-0180, amendment 2026-12-08).
+  charged its whole fuel limit; a kill is charged that limit plus the forfeits the worker reported (ADR-0180).
 
 ## References
 

@@ -4,12 +4,14 @@
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
+use crate::kill_on_drop::{KillOnDrop, SpawnOwned as _};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
-use std::process::{Child, Command, Stdio};
+use std::process::{Command, Stdio};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use crate::ports::free_port;
 use serde_json::{json, Value};
 
 const DISCOVERY: &str = include_str!("../fixtures/discovery-real.json");
@@ -25,7 +27,7 @@ struct Stub {
 
 impl Stub {
     fn start() -> Stub {
-        let listener = bind_unused();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let url = format!("http://{}", listener.local_addr().unwrap());
         let seen: Seen = Arc::default();
         let sink = seen.clone();
@@ -91,15 +93,8 @@ fn serve_one(mut stream: TcpStream, seen: &Seen) {
 
 /// A running bridge process, killed on drop.
 struct Bridge {
-    child: Child,
+    child: KillOnDrop,
     stderr: Arc<Mutex<Vec<String>>>,
-}
-
-impl Drop for Bridge {
-    fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
-    }
 }
 
 impl Bridge {
@@ -112,7 +107,7 @@ impl Bridge {
             .stdin(stdin)
             .stdout(Stdio::null())
             .stderr(Stdio::piped());
-        let mut child = cmd.spawn().expect("spawn restact mcp");
+        let mut child = cmd.spawn_owned().expect("spawn restact mcp");
         let mut err = child.stderr.take().unwrap();
         let lines: Arc<Mutex<Vec<String>>> = Arc::default();
         let sink = lines.clone();
@@ -157,24 +152,7 @@ impl Bridge {
     }
 }
 
-/// Ports this process has handed out. The OS may re-issue a just-closed port to a parallel test
-/// before its bridge binds it, so every stub and bridge port is drawn through `bind_unused`.
-static HANDED_OUT: Mutex<Vec<u16>> = Mutex::new(Vec::new());
-
-fn bind_unused() -> TcpListener {
-    loop {
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let port = listener.local_addr().unwrap().port();
-        let mut used = HANDED_OUT.lock().unwrap();
-        if !used.contains(&port) {
-            used.push(port);
-            return listener;
-        }
-    }
-}
-
-/// Parallel bridges and stubs race for the same ephemeral ports even with `bind_unused`, so the
-/// tests run one at a time; the whole file takes about a second.
+/// The tests start one or more bridges each, so they run one at a time.
 fn serial() -> std::sync::MutexGuard<'static, ()> {
     static LOCK: Mutex<()> = Mutex::new(());
     LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -232,10 +210,6 @@ fn answers_initialize(port: u16) -> bool {
     let mut buf = Vec::new();
     let _ = s.read_to_end(&mut buf);
     String::from_utf8_lossy(&buf).to_ascii_lowercase().contains("mcp-session-id:")
-}
-
-fn free_port() -> u16 {
-    bind_unused().local_addr().unwrap().port()
 }
 
 /// A Streamable HTTP MCP client that sends `Authorization: Bearer <token>` on every request.

@@ -9,12 +9,12 @@ summary: >-
 ---
 # ADR-0216 — Query parameters on object paths; undeclared names are refused (restactd#2255)
 
-**Status.** Accepted 2026-12-23. Accepted by: Christopher Byrd, 2026-12-23. Nathan Byrd ruled the behaviour on 2026-12-17 (restact/restact#289). · **Date:** 2026-12-22 ·
+**Status.** Accepted 2026-12-23. Accepted by: Christopher Byrd, 2026-12-23. · **Date:** 2026-12-22 ·
 **Amends:** ADR-0207 (D8, the object path) · **Feature token:** none; the rule is part of the core · **Driven by:** restactd#2255,
 restact/restact#289 · **Relates to:** ADR-0028 and ADR-0038 (the listing), ADR-0031 and ADR-0037 (accessors, `?meta=`),
 ADR-0061 (conditional writes), ADR-0083 (`?scope=`), ADR-0148 (entity tags), ADR-0201 (`?meta=access`). No `wit/` or x-restact
 schema change.
-Amended 2026-12-25 for restactd#2576: a verb property takes no parameter ([amendment](#amendment-2026-12-25-restactd2576-a-verb-property-takes-no-parameter)).
+A verb property takes no parameter either ([below](#a-verb-property-takes-no-parameter-restactd2576)).
 
 ## Context
 
@@ -71,7 +71,7 @@ record: no API can create it, and the server answers the name before the accesso
 
 ## Consequences
 
-- A misspelled parameter fails at once: `?pagesize=5` no longer returns the default page.
+- A misspelled parameter fails at once: `?pagesize=5` does not return the default page.
 - A link to a stored page or image that gains a parameter is `400`. The remedy is a `:get` accessor with `*`.
 - Every object-path request parses its query once more; a request without a query pays nothing.
 - A refused read or write still takes a slot and a store read, like any request refused by a precondition.
@@ -91,22 +91,20 @@ there before a worker is asked.
 - `/act/schedules` and `/act/subscriptions` ignore a name they do not know.
 - A value the server cannot parse (`pageSize=abc`, `after=x`) is read as absent.
 
-## Amendment (2026-12-25, restactd#2576): a verb property takes no parameter
+## A verb property takes no parameter (restactd#2576)
 
-Ruled by Nathan Byrd, 2026-12-25; the core draft says it since restact/restact#396.
+The core draft says it too (restact/restact#396). No property route (`…:verb/code`, `policy`, `meta`, `props`,
+`history`, `rollback`) defines a parameter, so each name is `400` `invalid-input` there, for every method but
+`OPTIONS`, and nothing changes.
 
-The property routes (`…:verb/code`, `policy`, `meta`, `props`, `history`, `rollback`) refused `_cascade` (ADR-0219) and, on
-`PUT …/code`, any name; the rest ignored every other name. No property defines a parameter, so each name is now `400`
-`invalid-input` there, for every method but `OPTIONS`, and nothing changes.
-
-- **Where.** Where ADR-0219's amendment put the refusal of `_cascade`: from the request alone, after the refusals the credential
+- **Where.** Where the refusal of `_cascade` is (ADR-0219): from the request alone, after the refusals the credential
   decides, the `403` for a write to a native verb and the `501` for a nested path, and before the verb is looked up. An
   unknown property name, or a method the property lacks, is `400` with a parameter.
-- **Which name.** As in D2 and D4: an `access_token` or `_` name first, else the first in request order. `PUT …/code` named the
-  alphabetically first until now.
-- **The problem.** That of an object path. The detail for `_cascade` says that only the `DELETE` of an object takes it. `PUT …/code` keeps
-  the escaped form of the name in `errors[0].source.parameter`, which `POST /act/modules` shares.
-- **A later parameter.** A property that comes to define one adds it to the allowed names in `query_params::property_refusal`.
+- **Which name.** As in D2 and D4: an `access_token` or `_` name first, else the first in request order.
+- **The problem.** That of an object path. The detail for `_cascade` says that only the `DELETE` of an object takes it.
+  `PUT …/code` keeps the escaped form of the name in `errors[0].source.parameter`, which `POST /act/modules` shares.
+- **A later parameter.** A property that comes to define one adds it to the allowed names in
+  `query_params::property_refusal`.
 
 ## References
 

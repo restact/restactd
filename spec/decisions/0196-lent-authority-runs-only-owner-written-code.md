@@ -8,15 +8,12 @@ summary: >-
 ---
 # ADR-0196 — Lent authority runs only code its owner wrote (restactd#2137)
 
-Amended by [ADR-0197](0197-lent-authority-reaches-only-owners-its-lender-chose.md): which owners a lent frame may reach at all.
-
-**Amended** on 2026-12-15 (restactd#2193): each fixed detail in D2 says which condition applies and how long the
-refusal lasts, and names no route, principal or verb. How an owner finds the verb is in the docs, with the signs'
-limits (discovery's `ownedByCaller`, the verb's history).
+Which owners a lent frame may reach at all is
+[ADR-0197](0197-lent-authority-reaches-only-owners-its-lender-chose.md).
 
 **Status.** Accepted 2026-12-14; choices 1 to 4 below approved by Chris Byrd, 2026-12-14 · **Date:** 2026-12-14 · **Amends:** ADR-0039,
 ADR-0044, ADR-0045, ADR-0052, ADR-0060, ADR-0109, ADR-0191 · **Feature token:** none · **Driven by:** restactd#2137;
-restact-js ADR 0038 section 6 (amended 2026-12-12 and 2026-12-13, restact/restact-js#503) takes the same rule ·
+restact-js ADR 0038 section 6 (restact/restact-js#503) takes the same rule ·
 **Relates to:** ADR-0043, ADR-0111, ADR-0147, ADR-0161, ADR-0168, ADR-0181, ADR-0187, ADR-0193. No `wit/`,
 x-restact schema, registry or draft change.
 
@@ -51,7 +48,8 @@ a verb and an accessor deployed that way, and the root frame of a lifecycle hook
 when it belongs to a schedule or subscription firing (ADR-0045) whose registrant is not anonymous. A switch point
 starts its own lending for the frames below it. A switch to the anonymous principal lends nothing, and the frames
 below it are not lent. A request root, its composed children down to the first switch point, an asynchronous
-continuation, `/mcp` `invoke_verb` and a verified delivery to a caller-run verb (ADR-0161 D19) are not lent.
+continuation, `/mcp` `call_function` or `call_action` and a verified delivery to a caller-run verb (ADR-0161 D19) are
+not lent.
 
 ### D2 — The rule
 
@@ -71,7 +69,9 @@ The check sits in `invoke_core_resolved`, after the `execute` check against the 
 fence, the required features and the verify entry gate, and before the runs-as switch, the native dispatch, the
 cycle and depth checks, the snapshot load and any fuel reservation. It reads only the callee's registry entry and
 the frame's bit: no store read, and the same answer whoever sent the request. The refusal is host-minted and recorded
-for the tree (ADR-0147), carries no `Retry-After`, and names no route or principal. A composed child's refusal is
+for the tree (ADR-0147), carries no `Retry-After`, and names no route or principal. How an owner finds the verb is in
+the docs, with the signs'
+limits (discovery's `ownedByCaller`, the verb's history). A composed child's refusal is
 its caller's compose error, which the caller may catch; a firing's root refusal is the firing's outcome (a
 host-minted `delegation-bound` is recorded as `skipped`, an `unavailable` as an `error`, ADR-0146). The skip
 covers every host-minted `delegation-bound` at a firing root, so ADR-0109 D6 c's refusal at a stamped
@@ -125,7 +125,7 @@ would reopen the escalation.
 
 ## Choices made
 
-Approved by Chris Byrd, 2026-12-14.
+
 
 1. Which frames are lent: switches, hook trees and firings (D1). Rejected: switches and hooks only; switches only.
 2. A delegated owner's write: refused until a full-authority re-save (D2). Rejected: follow the grant as D6 c does.
@@ -163,7 +163,8 @@ Approved by Chris Byrd, 2026-12-14.
 - An operator reown leaves moved helpers refused under lent authority until the new owner writes their code.
 - A seeded verb cannot be composed under a real owner's lent authority.
 - Registration outcomes gain `unavailable` errors and `delegation-bound` skips for these targets.
-- Amendment lines: ADR-0039 (a hook's subtree), ADR-0044 (the subtree rule), ADR-0045 (firings), ADR-0052 (natives
+- Changes to earlier ADRs: ADR-0039 (a hook's subtree), ADR-0044 (the subtree rule), ADR-0045 (firings), ADR-0052
+  (natives
   exempt, shadowing uploads not), ADR-0060 (a grantee's replacement does not run under lent authority), ADR-0109 D6
   (code installed under delegation never runs below a lent frame unless it switches itself), ADR-0191 D7 (the writer
   record gains the two code-writer marks).
@@ -172,7 +173,7 @@ Approved by Chris Byrd, 2026-12-14.
 
 - **HTTP API.** New refusals on invocation, accessor-served data-plane requests, async operation errors and firing
   outcomes; no new request or response member.
-- **The MCP facet.** `invoke_verb` reaches the same path and answers the same codes.
+- **The MCP facet.** `call_function` and `call_action` reach the same path and answers the same codes.
 - **`restact mcp` bridge.** No change: it passes the problem through; its `delegation-bound` line ("a delegation
   refused this call; the host's detail says which one") reads correctly with the host's detail.
 - **plugins/.** The error-code, publish-options, app-architecture and schedules cheat-sheets name the rule and what

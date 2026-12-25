@@ -11,6 +11,7 @@ use serde_json::{json, Value};
 use super::*;
 use crate::policy::{PropAcl, PropScope, PropertyDef, Subject};
 use crate::store::{is_batch_rolled_back, is_batch_torn, Attrs, RegistrationRecord};
+use crate::tests::kill_on_drop::SpawnOwned as _;
 use crate::wasm_exec::InvokeError;
 
 type Hook = (String, Box<dyn FnOnce() + Send>);
@@ -360,6 +361,75 @@ async fn a_set_from_below_that_arrives_during_the_step_ends_after_the_delete() {
     }
 }
 
+/// The lock holds across nodes: a delete on one waits for a shared write on another, and the write for the delete.
+#[cfg(feature = "postgres")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn pg_two_nodes_a_delete_and_a_shared_write_from_below_wait_for_each_other() {
+    use crate::pg::test_support as ts;
+    let Some(runner) = crate::tests::anchored_definitions_tests::have_runner() else { return };
+    let url = match std::env::var("RESTACT_DATABASE_URL") {
+        Ok(u) if !u.is_empty() => u,
+        _ => {
+            assert!(std::env::var("RESTACT_TEST_REQUIRE_PG").is_err(), "RESTACT_DATABASE_URL is not set");
+            return;
+        }
+    };
+    let n = "two nodes";
+    let mut all = ts::reserve(2 * ts::POOLS_WEIGHT + 2);
+    let (drop_unit, admin_unit) = (all.split(1), all.split(1));
+    let (own_url, _own) = {
+        let _admin = ts::scope(admin_unit);
+        ts::scratch_database(&url, "pg_delete_order_", drop_unit).await
+    };
+    let pg_a = ts::connect_in(all.split(ts::POOLS_WEIGHT), &own_url).expect("connect node A");
+    let pg_b = ts::connect_in(all, &own_url).expect("connect node B");
+
+    let mut a = Fx::new(pg_a.store.clone());
+    (a.st, a.imp, a.exec) = node_over(&a.fault, pg_a.coordinator.clone(), |_| {});
+    crate::bootstrap::bootstrap_js_runner(&a.st, &runner);
+    let paths = ["write-first", "delete-first"].map(|name| format!("{}/{name}", a.root));
+    for path in &paths {
+        a.put(&a.who.alice, path, content()).await;
+        let pattern = format!("{path}/{{id}}:n");
+        js_verb(n, &a, &pattern, READ_OR_BUMP).await;
+        declare_shared(n, &a, &pattern).await;
+    }
+    // Built last, so that its registry holds the verbs.
+    let fault_b = FaultStore::new(pg_b.store.clone());
+    let (st, imp, exec) = node_over(&fault_b, pg_b.coordinator.clone(), |_| {});
+    let b = Fx { st, imp, exec, fault: fault_b, who: a.who.clone(), root: a.root.clone() };
+    crate::bootstrap::bootstrap_js_runner(&b.st, &runner);
+
+    let [path, _] = &paths;
+    let key = format!("@shared/{path}/{{id}}");
+    let park = b.fault.park_next_put_attrs(&key);
+    let set = spawn_bump(&b, &format!("{path}/child:n"));
+    assert!(reached(&park), "[{n}] the set on node B reached its write");
+    let delete = spawn_delete(&a, path);
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let waits = !delete.is_finished() && a.exists(path);
+    park.release();
+    let set = set.await.expect("set task");
+    let r = finished(delete).await;
+    assert!(waits, "[{n}] the delete on node A waits for the write and has removed nothing");
+    assert_eq!(set.status, StatusCode::OK, "[{n}] {}", set.text);
+    assert_eq!(r.status, StatusCode::NO_CONTENT, "[{n}] {}", r.text);
+    assert_eq!(value_at(&a, &key), None, "[{n}] the delete removed what the set wrote");
+
+    let [_, path] = &paths;
+    let park = a.fault.park_after_next_delete_attrs(path);
+    let delete = spawn_delete(&a, path);
+    assert!(reached(&park), "[{n}] the delete on node A passed the row removal");
+    let set = spawn_bump(&b, &format!("{path}/child:n"));
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let waits = !set.is_finished();
+    park.release();
+    let r = finished(delete).await;
+    set.await.expect("set task");
+    assert!(waits, "[{n}] the write on node B waits for the delete");
+    assert_eq!(r.status, StatusCode::NO_CONTENT, "[{n}] {}", r.text);
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn the_step_keeps_values_the_delete_does_not_own() {
     for b in backends().await {
@@ -576,7 +646,7 @@ async fn a_crash_inside_the_step_never_leaves_a_value_without_its_object() {
         .args(["--exact", "tests::delete_order_tests::shared_step::crash_child", "--nocapture", "--test-threads=1"])
         .env(CRASH_DIR, dir.path())
         .env("RESTACT_TEST_FS_BATCH_PAUSE_DIR", &pause)
-        .spawn()
+        .spawn_owned()
         .expect("spawn the child");
     let give_up = std::time::Instant::now() + Duration::from_secs(40);
     while !pause.join("reached").exists() {

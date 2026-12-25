@@ -21,7 +21,7 @@ lifecycle-test.sh 190 6
 llm-test.sh 23 0
 native-test.sh 120 2
 object-binding-test.sh 466 8
-object-delete-test.sh 153 8
+object-delete-test.sh 165 8
 oidc-test.sh 36 0
 pairwise-identity-test.sh 296 1
 parent-dumpable-test.sh 91 4

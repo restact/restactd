@@ -8,8 +8,6 @@ summary: >-
 ---
 # ADR-0061 — Atomic conditional writes (`If-Match`) + a verb-tier per-property compare-and-swap
 
-Amended by [ADR-0161](0161-http-shaped-verbs-in-the-reference-host.md): `set-at-if` is refused in, or beneath, an HTTP verb's frame.
-
 ## Context
 
 Every collection in an application built on the string-only attribute model
@@ -89,8 +87,10 @@ racing writers never both succeed; the loser gets `precondition-failed`.
   meaningless if buffered, so it is an external effect outside the invocation's atomic write set
   and is not rolled back if the invocation later traps. Under `RESTACT_CONSISTENCY=atomic-invocation`
   the host instead REFUSES it (`unsupported-consistency`) and withdraws the `object-cas` token,
-  rather than commit a CAS reference ahead of its buffered referent — changed by ADR-0046. At every
-  other level, including the default `conditional`, the synchronous contract holds.
+  rather than commit a CAS reference ahead of its buffered referent ([ADR-0046](0046-atomic-invocation-consistency.md)). At every
+  other level, including the default `conditional`, the synchronous contract holds, except in, or beneath, an
+  HTTP verb's frame, where `set-at-if` is refused `unsupported-consistency`
+  ([ADR-0161](0161-http-shaped-verbs-in-the-reference-host.md)).
 - **Bound-object `set` is unchanged** (no `set-if`).
 - **Same authorization core as `set-at`**: the cross-object write-policy intersection, the target
   property's write ACL and `final`, the object `$policy.write`, first-writer-owns, per-object size
@@ -106,7 +106,7 @@ racing writers never both succeed; the loser gets `precondition-failed`.
   (not rquickjs `Opt`), so a passed `null`/`undefined` (what `getAt` of an absent property yields)
   maps to `none`.
 - **Rust guest SDK** `object::set_at_if`.
-- **Python (monty) runner**: no `set_at_if` bridge (the py-runner has none, as with `get_bytes`).
+- **Python (monty) runner** `obj.set_at_if(path, name, value, expected=None)`.
 
 ### Distinguishing host errors (normative usage constraint)
 
@@ -205,10 +205,10 @@ them too. No new feature token: `atomic-conditional` already covers the data pla
 
 ## Channel reach
 
-`If-Match` applies on the HTTP data plane; `set-at-if` on the verb `object` capability (js-runner
-and Rust SDK; not the Python tier). Both are discovery-gated by their tokens.
+`If-Match` applies on the HTTP data plane; `set-at-if` on the verb `object` capability (both script tiers
+and the Rust SDK). Both are discovery-gated by their tokens.
 
-## Amendment (2026-10-27, restact#576, restact#659): routes where a verb makes the write
+## Routes where a verb makes the write
 
 The rule "a precondition is honoured or refused, never ignored" covers every route that can carry
 one. Where the host evaluates a stored tag it honours the header (the plain data plane above).
@@ -240,7 +240,7 @@ follow committed side effects). A guard on such a write is a version field in th
 The synchronous commit is outside the invocation's atomic write set (except where refused at
 `atomic-invocation`); a verb must treat it as an external effect.
 
-## Amendment (2026-11-11)
+## A caller who may not read the property
 
 A principal who may write a property but not read it (`get-at` would withhold it) gets
 `precondition-failed` from `set-at-if`, and `expected` is never compared, so the call is neither an

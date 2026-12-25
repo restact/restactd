@@ -45,7 +45,7 @@ pub(crate) async fn serve(
         return Err(BootError::refused(e));
     }
     // A site rule that would cover nothing is a fail-open (ADR-0221 D2). What this server serves is judged below.
-    if let Err(e) = site_checks::registry::SiteRegistry::validate(&builder.site_checks) {
+    if let Err(e) = site_checks::registry::SiteRegistry::validate(&builder.site_checks, builder.site_check_time_ms) {
         tracing::error!(target: telemetry::facade::TARGET_BOOT, "fatal: {e}");
         return Err(BootError::refused(e));
     }
@@ -526,10 +526,12 @@ pub(crate) async fn serve(
     let process_isolation = isolate;
     let served =
         site_checks::registry::Served { http_verbs: http_verbs.is_some(), events: events_enabled(), process_isolation };
-    let site_checks = site_checks::registry::SiteRegistry::build(&builder.site_checks, served).map_err(|e| {
-        tracing::error!(target: telemetry::facade::TARGET_BOOT, "fatal: {e}");
-        BootError::refused(e)
-    })?;
+    let site_checks =
+        site_checks::registry::SiteRegistry::build_timed(&builder.site_checks, served, builder.site_check_time_ms)
+            .map_err(|e| {
+                tracing::error!(target: telemetry::facade::TARGET_BOOT, "fatal: {e}");
+                BootError::refused(e)
+            })?;
     wexec.set_site_checks(site_checks.clone());
     // A junk value refuses boot in either executor mode; the mode only acts under process isolation.
     let confinement_mode = match std::env::var(confine::VARIABLE) {
@@ -883,6 +885,7 @@ pub(crate) async fn serve(
         checkpoint_dir,
         checkpoint_seq: AtomicU64::new(0),
         admin_lock: crate::app_state::AdminLock::default(),
+        reset_gate: Default::default(),
         openapi_base,
         // M5: bound concurrent SSE subscriptions (default 256; 0 → unbounded).
         sse_limiter: Arc::new(tokio::sync::Semaphore::new(match env_u64("RESTACT_MAX_SSE_STREAMS", 256) as usize {
@@ -1292,7 +1295,7 @@ fn install_compile_ceiling(
     wexec: &mut WasmtimeExecutor,
     child_exe: Option<std::path::PathBuf>,
 ) -> Result<Arc<std::sync::atomic::AtomicBool>, BootError> {
-    use crate::compile_child::{probe, ChildConfig, CompileMode, ProbeMode};
+    use crate::compile_child::{probe, CompileMode, ProbeMode};
     const TARGET: &str = telemetry::facade::TARGET_BOOT;
     let limits = match wasm_exec::CompileLimits::parse(|k| std::env::var(k).ok()) {
         Ok(l) => l,
@@ -1311,7 +1314,14 @@ fn install_compile_ceiling(
                 return Err(BootError::refused(text));
             }
         },
-        None => ChildConfig::current_exe(),
+        None => match boot::running_exe() {
+            Ok(p) => p,
+            Err(e) => {
+                let text = format!("cannot find this binary to run the compile child: {e}");
+                tracing::error!(target: TARGET, "fatal: {text}");
+                return Err(BootError::refused(text));
+            }
+        },
     };
     let (loose, tight) = boot::bend_probes(probe(&exe, ProbeMode::Loose), probe(&exe, ProbeMode::Tight));
     let report = loose.clone().ok();

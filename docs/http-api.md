@@ -242,10 +242,10 @@ read and write via the `object` interface.
 
 Under strict object binding (`service.objectBinding`), `DELETE` also removes every verb anchored at the object: those bound to it and the `{id}` patterns beneath it. For each of them it needs what `DELETE /act/<verb>/code` needs, that is `manage` on the verb, ownership of the object and write access to it. Otherwise the whole delete is refused `403`, or `404` for a caller who may not read the object, and the refusal names a verb only if the caller's discovery shows it. While the delete would remove a verb that runs as its owner (`runs_as=owner`) or has the invoker grant, it is refused `409` `object-binding` and removes nothing. `restact_blocking_verbs` lists those verbs, sorted, at most 16; an array of 16 may be incomplete. Delete each with `DELETE /act/<verb>/code`, then the object. Other verbs, lifecycle hooks and verify-gated verbs included, go with the object. No parameter or switch lets the `DELETE` remove an elevated verb.
 
-The object and its verbs' `shared` values are removed first, in one step, and then its verbs. If the store fails on the way the answer is `503`: either no object or verb
+The object and the `shared` values at its path and at the `{id}` patterns directly anchored at it are removed first, in one step, and then its verbs. Those values go also where the verb that stored them is already removed; a native verb keeps its own. If the store fails on the way the answer is `503`: either no object or verb
 was removed, or the object is gone and any verb not yet removed is still deployed. Repeat the `DELETE` to remove those.
 When it is a verb that could not be removed, the `onDelete` hook still runs, once. At a path that holds no object the
-`DELETE` removes the verbs still bound there and needs only `manage` on each; without it on every one of them the
+`DELETE` removes the verbs still bound there, clears the same values, and needs only `manage` on each; without it on every one of them the
 answer is `404`. The `409` above applies there too: create the object again, delete each listed verb, then delete the
 object.
 
@@ -558,7 +558,8 @@ means the first page. `pageSize` may change between pages.
 A page may hold fewer objects than `pageSize`, or none, and still carry a `nextPageToken`. Go on until
 a response has no `nextPageToken`; a short page does not mean the listing has ended. A page ends at
 `pageSize`, when the values it returns reach 64 MiB, or when the server has examined 10,000 objects or
-made about 20,000 ancestor reads for it. A listing still running past the request's deadline
+made about 20,000 ancestor reads for it, and when the time a page has for
+[site checks](building-applications.md#site-checks), 2,000 ms plus the site's extra time, runs out. A listing still running past the request's deadline
 (`RESTACT_REQUEST_TIMEOUT_MS`) answers `504` `timeout` and returns no partial page.
 
 `prefix` (feature `object-listing-prefix`) keeps only the objects whose path starts with the given
@@ -1198,7 +1199,7 @@ the presentation verbs in [the REST:ACT specification](https://github.com/restac
 ## Cross-cutting semantics
 
 An embedding application may register [site checks](building-applications.md#site-checks) on addresses. An answer from a covered
-verb or object is `private` or stricter in `Cache-Control` (verb properties and the listing `GET /act` are not marked), a function result, raised error or plainly read stored object it refuses is `422` `result-refused`, and
+verb or object, or from `GET /act` with a `filter` or `readMask` under a prefix a rule reaches, is `private` or stricter in `Cache-Control` (verb properties are not marked), a function result, raised error or plainly read stored object it refuses is `422` `result-refused`, a listed object it refuses shows no values, and
 a response carries no `Restact-Read-Set` where the application replaced a function's input. Discovery does not advertise them.
 
 A route that resolves to no verb definition answers `404` with `restact_code` `verb-not-deployed` and
@@ -1663,12 +1664,16 @@ and the `admin-reset` discovery feature token is omitted. With auth configured, 
 POST /admin/reset              # → 200 {"reset":true}; 409 `conflict` while a checkpoint or another reset runs; 503 `unavailable` (`Retry-After: 1`) when the reset cannot quiesce or the host is busy compiling, and the reset changed nothing
 ```
 
-The reset first drains running invocations by holding the whole `RESTACT_MAX_WASM_INFLIGHT` budget. If they do not finish
+The reset first drains running invocations by holding the whole `RESTACT_MAX_WASM_INFLIGHT` budget. Within the same 10 s it
+waits for a running property write, a verb removal and an ownership move (`POST /admin/reown`). If they do not finish
 within 10 s, or the cap is `0` (unbounded) or above `4294967295` (more than it can hold), it releases everything, wipes nothing and answers
 `503` with a detail that says the reset changed nothing; a timeout can be run again, and the unbounded cap needs
-`RESTACT_MAX_WASM_INFLIGHT` between 1 and `4294967295` first.
+`RESTACT_MAX_WASM_INFLIGHT` between 1 and `4294967295` first. Once the running invocations have
+drained, and until the reset returns, an ownership move other than a dry run, and a property write or a verb removal
+that would store something, answer `503` `unavailable` with `Retry-After: 1`. A schedule, a subscription or a
+delegation grant whose creation overlaps the reset can remain afterwards, as if it had been created just after it.
 
-It takes the compile scheduler's priority lease after the drain and before it wipes
+The reset takes the compile scheduler's priority lease after the drain and before it wipes
 anything. It waits for a running compile at most one compile backstop (`2 x` the CPU limit `+ 1` s); past that it
 releases everything, wipes nothing and answers `503` "the host is busy compiling; the reset changed nothing; run it
 again". Once it holds the lease it keeps it through the reseed. The reset is exempt from `RESTACT_REQUEST_TIMEOUT_MS`,
@@ -1683,10 +1688,10 @@ Only delegated and path-scoped tokens are refused.
 Only a `sub:<id>` entry of the list makes a caller a root-scope operator (the one who may deploy a verb at the service root or on a leading-wildcard route, [Configuration](configuration.md)). A `role:`, `group:`, `scope:`, `claim:` or `public` entry admits `POST /admin/reset` and nothing at root scope.
 
 **On PostgreSQL the reset is not atomic across the cluster.** It clears the local registry, then wipes
-the shared store, while the other nodes keep serving and writing. A management write on ANY node
-(including the resetting one, through the held refresh) can land between the two steps, and the next
-resync heals the registry. The reset waits for running invocations, not for management writes. Treat it
-as a stopped-cluster operation: stop the other nodes, make sure no management write is in flight, reset on one, then restart them.
+the shared store, while the other nodes keep serving and writing. A management write on another node
+can land between the two steps, and the next resync heals the registry. The reset waits for work on its
+own node only. Treat it as a stopped-cluster operation: stop the other nodes, make sure no management
+write is in flight, reset on one, then restart them.
 
 From the moment a reset clears the host until the store is wiped, every request except the probes, discovery,
 `/openapi.json` and this route answers `503` `unavailable` with `Retry-After: 1` and the detail "the host is being
