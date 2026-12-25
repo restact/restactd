@@ -1145,6 +1145,81 @@ run_http_round
 run_capacity_round
 run_shared_listener_round
 
+# === structuredContent by negotiated revision ===
+# MCP 2026-07-28 admits any JSON value as structuredContent; an older revision admits an object only, so
+# there a non-object result is its text block alone (D29, D31). The declared type decides what is JSON.
+
+# structured_call <tool-call-params-json> -> one tools/call on the session's own revision (REV).
+structured_call() {
+  if [ "$REV" = 2026-07-28 ]; then mcp26_req tools/call "$1"; else mcp_req tools/call "$1"; fi
+}
+
+# structured_is <label> <text> <structured-json|absent> -> one row: a success with exactly that text block and
+# that structuredContent, or none.
+structured_is() {
+  if [ -z "$MCP_ERR" ] && printf '%s' "$BODY" | jq -e --arg t "$2" --arg s "$3" '
+      .result.isError != true and (.result.content | length == 1 and .[0].text == $t)
+      and (if $s == "absent" then (.result | has("structuredContent") | not)
+           else (.result | has("structuredContent")) and .result.structuredContent == ($s | fromjson) end)' >/dev/null 2>&1; then
+    ok "$REV: $1"
+  else
+    bad "$REV: $1 (want text $2, structuredContent $3; got $BODY)"
+  fi
+}
+
+# structured_deploy <verb> <source> [extra-arguments-json]
+structured_deploy() {
+  local extra="${3:-}"
+  [ -n "$extra" ] || extra='{}'
+  structured_call "$(jq -nc --arg v "$1" --arg src "$2" --argjson x "$extra" \
+    '{name:"deploy_verb", arguments:({object:"shape", verb:$v, kind:"function", source:$src, wall_ms:30000} + $x)}')"
+  printf '%s' "$BODY" | jq -e '.result.isError != true' >/dev/null 2>&1 || bad "setup: deploy shape:$1 ($BODY)"
+}
+
+run_structured_round() {
+  say "structuredContent follows the negotiated revision: any JSON value on 2026-07-28, an object only before it"
+  local REV LIST WORD
+  for REV in 2026-07-28 2025-11-25; do
+    start_host || { bad "start_host failed to start"; return 0; }
+    if [ "$REV" = 2026-07-28 ]; then
+      mcp26_start RESTACT_MCP_HOST_URL="$BASE"
+      LIST='[1,2]' WORD='"hi"'
+    else
+      mcp_start RESTACT_MCP_HOST_URL="$BASE"
+      LIST=absent WORD=absent
+    fi
+    structured_deploy list 'function invoke(input) { return [1, 2]; }'
+    structured_deploy word 'function invoke(input) { return JSON.stringify("hi"); }' '{"produces":"application/json"}'
+    structured_deploy obj 'function invoke(input) { return { a: 1 }; }'
+    structured_deploy bytes 'function invoke(input) { return [1, 2]; }' '{"produces":"application/octet-stream"}'
+    structured_deploy typed 'function invoke(input) { return [1, 2]; }' '{"output_schema":{"type":"object"}}'
+
+    structured_call '{"name":"shape__list","arguments":{}}'
+    structured_is "a verb's own tool, array result" '[1,2]' "$LIST"
+    structured_call '{"name":"call_function","arguments":{"route":"shape:list"}}'
+    structured_is "call_function, array result" '[1,2]' "$LIST"
+    structured_call '{"name":"call_function","arguments":{"route":"shape:word"}}'
+    structured_is "call_function, string result" '"hi"' "$WORD"
+    structured_call '{"name":"call_function","arguments":{"route":"shape:obj"}}'
+    structured_is "call_function, object result" '{"a":1}' '{"a":1}'
+    structured_call '{"name":"call_function","arguments":{"route":"shape:bytes"}}'
+    structured_is "application/octet-stream is text, never structured" '[1,2]' absent
+    structured_call '{"name":"shape__typed","arguments":{}}'
+    if [ -z "$MCP_ERR" ] && printf '%s' "$BODY" | jq -e '
+        .result.isError == true and (.result | has("structuredContent") | not)
+        and (.result.content[0].text | contains("outputSchema")) and .result.content[1].text == "[1,2]"' >/dev/null 2>&1; then
+      ok "$REV: an array from a verb that declares an object outputSchema is a tool error"
+    else
+      bad "$REV: an array against a declared object outputSchema should be a tool error ($BODY)"
+    fi
+    mcp_stop
+    stop_host
+  done
+  section_done run_structured_round
+}
+
+run_structured_round
+
 # === M13: Path Prefix ===
 # M13 — a base URL with a path prefix. The bridge is given `http://127.0.0.1:<port>/restact` and a
 # strip-prefix reverse proxy in front of a real restactd answers only under that prefix: discovery,
@@ -1318,6 +1393,6 @@ run_prefix_round() {
 run_prefix_round
 
 force_stop_host
-MCP_SECTIONS="run_stdio_round run_http_basic_round run_http_auth_round run_multihost_anonymous_round run_multihost_bearer_round run_http_catalog_round run_listen_round run_filter_round run_legacy_round run_http_round run_capacity_round run_shared_listener_round run_prefix_round"
-MCP_EXPECT_ROWS=74
+MCP_SECTIONS="run_stdio_round run_http_basic_round run_http_auth_round run_multihost_anonymous_round run_multihost_bearer_round run_http_catalog_round run_listen_round run_filter_round run_legacy_round run_http_round run_capacity_round run_shared_listener_round run_structured_round run_prefix_round"
+MCP_EXPECT_ROWS=86
 summary

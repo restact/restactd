@@ -1534,7 +1534,7 @@ bound. An overrun is a **tool** error that says it timed out (`host::RequestTime
 an agent must tell "slow" from "broken".
 
 **Compact output.** `tools::json_success_result` emits exactly one `TextContent` holding the minified
-body, plus `structuredContent` when that body is a JSON object (MCP's backwards-compatibility SHOULD for structured output; a string, array or number body carries none, D29). The
+body, plus the same value as `structuredContent` (MCP's backwards-compatibility SHOULD for structured output; which values a client gets depends on the negotiated revision, D29). The
 pretty-printed copy was deleted: an agent paid for every duplicated byte. M0-M8's suites assert on
 `structuredContent`, so none needed a text-shape edit.
 
@@ -1900,12 +1900,13 @@ MCP schema.
   over as compact JSON; a given argument overrides its half.
 
 Schemas are advisory (the host does not enforce them) and the bridge does not validate bodies. A
-non-object JSON body (string, array, number) carries no `structuredContent` (MCP types it as an
-object); the single text block still holds the body. A tool that advertises the verb's DECLARED `outputSchema`
+non-object JSON body (string, array, number, boolean, `null`) is `structuredContent` for a client that negotiated
+MCP 2026-07-28 or later, which admits any JSON value there (SEP-2106). An older revision admits an object only, so
+rmcp drops the member before it answers such a client. The single text block holds the body on every revision. A tool that advertises the verb's DECLARED `outputSchema`
 (`CatalogEntry.declared_output_schema`) is checked at call time: a body
 that is not an object (string, array, empty, or not JSON) is a tool
 error (`isError`) saying the declared outputSchema expects an object, with the body text (UTF-8) or its byte count and Content-Type kept for
-debugging, because strict clients reject such a result. An object body passes through unvalidated.
+debugging, because the schema has an object root and strict clients reject any other result, on 2026-07-28 too. An object body passes through unvalidated.
 An OpenAPI-derived `outputSchema` does not trigger the check: the reference host's generated spec gives every operation a permissive object schema, so text/HTML/binary verbs would all fail.
 `deploy_verb` takes `null` for `input_schema`/`output_schema` to declare none (nothing is sent for
 that half and the descriptor's is not carried over). A root `$schema` is stripped from a wrapped
@@ -1940,8 +1941,8 @@ tool, `call_function`, `call_action`, `get_object` (`_meta.etag` kept) and `reso
 `resources::body_to_read_result`). Let the essence be the media type before `;`, lowercased.
 
 - JSON (`application/json`, `text/json`, `*+json`) that parses with no repeated member name at any depth (ADR-0153 D1):
-  one text block holding the body exactly as received plus `structuredContent` (the parsed value) for an
-  object. A repeated name, or unparseable UTF-8, falls to text, so the text and `structuredContent` never
+  one text block holding the body exactly as received plus `structuredContent` (the parsed value): any value for a
+  2026-07-28 client, an object only for an older one (D29). A repeated name, or unparseable UTF-8, falls to text, so the text and `structuredContent` never
   disagree.
 - Text (`text/*`, XML, JavaScript, form-urlencoded) that is UTF-8: one text block, body unchanged, no
   `structuredContent`.
