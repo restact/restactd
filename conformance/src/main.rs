@@ -6467,27 +6467,28 @@ fn checks(r: &mut Runner, disc: &Resp) {
                 Some(f),
             )?)?;
             let hj = [("content-type", "application/json")];
-            // Validation: unresolvable + function targets are refused.
-            status(
-                &c.send("POST", "/act/schedules", &hj, Some(br#"{"target":"no:such","intervalSeconds":3600}"#))?,
-                400,
-            )?;
-            status(
-                &c.send("POST", "/act/schedules", &hj, Some(br#"{"target":"conftick:ro","intervalSeconds":3600}"#))?,
-                400,
-            )?;
-            // Register / read / list / delete.
-            let reg =
-                c.send("POST", "/act/schedules", &hj, Some(br#"{"target":"conftick:run","intervalSeconds":3600}"#))?;
-            status(&reg, 201)?;
-            let v: serde_json::Value = serde_json::from_str(&reg.body).map_err(|e| format!("JSON: {e}"))?;
-            let id = v["id"].as_str().ok_or("registration must return an id")?.to_string();
-            let item = c.send("GET", &format!("/act/schedules/{id}"), &[], None)?;
-            status(&item, 200).and_then(|_| contains(&item.body, "conftick:run"))?;
-            let list = c.send("GET", "/act/schedules", &[], None)?;
-            status(&list, 200).and_then(|_| contains(&list.body, &id))?;
-            status(&c.send("DELETE", &format!("/act/schedules/{id}"), &[], None)?, 204)?;
-            status(&c.send("GET", &format!("/act/schedules/{id}"), &[], None)?, 404)
+            reaped(c, |reap| {
+                // A create that should be refused is removed too if the server accepts it.
+                let create = |body: &[u8]| -> Result<Resp, String> {
+                    let r = c.send("POST", "/act/schedules", &hj, Some(body))?;
+                    reap.add_own_registration("schedules", &r);
+                    Ok(r)
+                };
+                // Validation: unresolvable + function targets are refused.
+                status(&create(br#"{"target":"no:such","intervalSeconds":3600}"#)?, 400)?;
+                status(&create(br#"{"target":"conftick:ro","intervalSeconds":3600}"#)?, 400)?;
+                // Register / read / list / delete.
+                let reg = create(br#"{"target":"conftick:run","intervalSeconds":3600}"#)?;
+                status(&reg, 201)?;
+                let v: serde_json::Value = serde_json::from_str(&reg.body).map_err(|e| format!("JSON: {e}"))?;
+                let id = v["id"].as_str().ok_or("registration must return an id")?.to_string();
+                let item = c.send("GET", &format!("/act/schedules/{id}"), &[], None)?;
+                status(&item, 200).and_then(|_| contains(&item.body, "conftick:run"))?;
+                let list = c.send("GET", "/act/schedules", &[], None)?;
+                status(&list, 200).and_then(|_| contains(&list.body, &id))?;
+                status(&c.send("DELETE", &format!("/act/schedules/{id}"), &[], None)?, 204)?;
+                status(&c.send("GET", &format!("/act/schedules/{id}"), &[], None)?, 404)
+            })
         });
         r.run("REG/SUBSCRIPTION-FIRES", Level::Optional("verb-subscriptions"), |c| {
             // A target from an earlier run already holds `fired`.
@@ -6551,39 +6552,45 @@ fn checks(r: &mut Runner, disc: &Resp) {
                 Some(js),
             )?)?;
             let hj = [("content-type", "application/json")];
-            for bad in [
-                &br#"{"target":"confstrict:run","intervalSeconds":3600,"bogus":1}"#[..],
-                br#"{"target":"confstrict:run","intervalSeconds":3600,"createdAt":1}"#,
-                br#"{"target":"confstrict:run","intervalSeconds":"3600"}"#,
-                br#"{"target":"confstrict:run","intervalSeconds":null}"#,
-                br#"{"target":"confstrict:run"}"#,
-                br#"{"target":"confstrict:run","intervalSeconds":3600.0}"#,
-                br#"[1]"#,
-            ] {
-                let r = c.send("POST", "/act/schedules", &hj, Some(bad))?;
-                status(&r, 400)?;
-                contains(&r.body, "invalid-input")?;
-            }
-            let reg =
-                c.send("POST", "/act/schedules", &hj, Some(br#"{"target":"confstrict:run","intervalSeconds":3600}"#))?;
-            status(&reg, 201)?;
-            let v: serde_json::Value = serde_json::from_str(&reg.body).map_err(|e| format!("JSON: {e}"))?;
-            let id = v["id"].as_str().ok_or("registration must return an id")?.to_string();
-            if v.get("lastFiredAt").is_some() {
-                return Err("a schedule that has not fired must not carry lastFiredAt".into());
-            }
-            for m in ["PUT", "PATCH"] {
-                let r = c.send(m, &format!("/act/schedules/{id}"), &hj, Some(br#"{"intervalSeconds":10}"#))?;
-                status(&r, 405)?;
-                contains(&r.body, "method-not-allowed")?;
-                if !allow_names_get_delete_only(r.allow.as_deref()) {
-                    return Err(format!(
-                        "{m} on an item must answer an Allow naming GET and DELETE and not PUT or PATCH, got {:?}",
-                        r.allow
-                    ));
+            reaped(c, |reap| {
+                let create = |body: &[u8]| -> Result<Resp, String> {
+                    let r = c.send("POST", "/act/schedules", &hj, Some(body))?;
+                    reap.add_own_registration("schedules", &r);
+                    Ok(r)
+                };
+                for bad in [
+                    &br#"{"target":"confstrict:run","intervalSeconds":3600,"bogus":1}"#[..],
+                    br#"{"target":"confstrict:run","intervalSeconds":3600,"createdAt":1}"#,
+                    br#"{"target":"confstrict:run","intervalSeconds":"3600"}"#,
+                    br#"{"target":"confstrict:run","intervalSeconds":null}"#,
+                    br#"{"target":"confstrict:run"}"#,
+                    br#"{"target":"confstrict:run","intervalSeconds":3600.0}"#,
+                    br#"[1]"#,
+                ] {
+                    let r = create(bad)?;
+                    status(&r, 400)?;
+                    contains(&r.body, "invalid-input")?;
                 }
-            }
-            status(&c.send("DELETE", &format!("/act/schedules/{id}"), &[], None)?, 204)
+                let reg = create(br#"{"target":"confstrict:run","intervalSeconds":3600}"#)?;
+                status(&reg, 201)?;
+                let v: serde_json::Value = serde_json::from_str(&reg.body).map_err(|e| format!("JSON: {e}"))?;
+                let id = v["id"].as_str().ok_or("registration must return an id")?.to_string();
+                if v.get("lastFiredAt").is_some() {
+                    return Err("a schedule that has not fired must not carry lastFiredAt".into());
+                }
+                for m in ["PUT", "PATCH"] {
+                    let r = c.send(m, &format!("/act/schedules/{id}"), &hj, Some(br#"{"intervalSeconds":10}"#))?;
+                    status(&r, 405)?;
+                    contains(&r.body, "method-not-allowed")?;
+                    if !allow_names_get_delete_only(r.allow.as_deref()) {
+                        return Err(format!(
+                            "{m} on an item must answer an Allow naming GET and DELETE and not PUT or PATCH, got {:?}",
+                            r.allow
+                        ));
+                    }
+                }
+                status(&c.send("DELETE", &format!("/act/schedules/{id}"), &[], None)?, 204)
+            })
         });
         r.run("REG/OUTCOMES", Level::Optional("registration-outcomes"), move |c| {
             // The token is also advertised with subscriptions alone; observing a firing needs a schedule.
@@ -6599,33 +6606,37 @@ fn checks(r: &mut Runner, disc: &Resp) {
                 &h,
                 Some(js),
             )?)?;
-            let (_, reg) = shortest_schedule(c, "confoutc:run")?;
-            let v: serde_json::Value = serde_json::from_str(&reg.body).map_err(|e| format!("JSON: {e}"))?;
-            if v.get("lastOutcome").is_some() || v.get("lastError").is_some() {
-                return Err("nothing is recorded before the first firing".into());
-            }
-            let id = v["id"].as_str().ok_or("registration must return an id")?.to_string();
-            let mut got = None;
-            for _ in 0..600 {
-                let item = c.send("GET", &format!("/act/schedules/{id}"), &[], None)?;
-                if item.status == 200 {
-                    let v: serde_json::Value = serde_json::from_str(&item.body).map_err(|e| format!("JSON: {e}"))?;
-                    if v.get("lastOutcome").is_some() {
-                        got = Some((v, item.body));
-                        break;
-                    }
+            reaped(c, |reap| {
+                let (_, reg) = shortest_schedule(c, "confoutc:run")?;
+                reap.add_own_registration("schedules", &reg);
+                let v: serde_json::Value = serde_json::from_str(&reg.body).map_err(|e| format!("JSON: {e}"))?;
+                if v.get("lastOutcome").is_some() || v.get("lastError").is_some() {
+                    return Err("nothing is recorded before the first firing".into());
                 }
-                std::thread::sleep(std::time::Duration::from_millis(100));
-            }
-            let (v, raw) = got.ok_or("no lastOutcome within 60s of a firing")?;
-            if v["lastOutcome"] != "error" || !v["lastError"]["code"].is_string() || !v["lastError"]["at"].is_u64() {
-                return Err(format!("a failed firing records lastOutcome error and lastError {{code, at}}: {raw}"));
-            }
-            if raw.contains("conf-secret-text") {
-                return Err("the target's error text must never be returned".into());
-            }
-            let _ = c.send("DELETE", &format!("/act/schedules/{id}"), &[], None)?;
-            Ok(())
+                let id = v["id"].as_str().ok_or("registration must return an id")?.to_string();
+                let mut got = None;
+                for _ in 0..600 {
+                    let item = c.send("GET", &format!("/act/schedules/{id}"), &[], None)?;
+                    if item.status == 200 {
+                        let v: serde_json::Value =
+                            serde_json::from_str(&item.body).map_err(|e| format!("JSON: {e}"))?;
+                        if v.get("lastOutcome").is_some() {
+                            got = Some((v, item.body));
+                            break;
+                        }
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(100));
+                }
+                let (v, raw) = got.ok_or("no lastOutcome within 60s of a firing")?;
+                if v["lastOutcome"] != "error" || !v["lastError"]["code"].is_string() || !v["lastError"]["at"].is_u64()
+                {
+                    return Err(format!("a failed firing records lastOutcome error and lastError {{code, at}}: {raw}"));
+                }
+                if raw.contains("conf-secret-text") {
+                    return Err("the target's error text must never be returned".into());
+                }
+                Ok(())
+            })
         });
     } else {
         let why = "needs a JS source tier to author the target";
@@ -11981,16 +11992,29 @@ fn authz_checks(r: &mut Runner, alice: &str, bob: &str, has_py: bool, has_js: bo
             204,
         )?;
         let reg = br#"{"target":"conf:rdr","intervalSeconds":3600}"#;
-        // A registration runs with the registrant's authority: refused while bob cannot read.
-        status(&c.send("POST", "/act/schedules", &bj, Some(reg))?, 403)?;
-        rdput(c, "confrdr/ws", &ah, r#"["owner","sub:bob"]"#)?;
-        let ok = c.send("POST", "/act/schedules", &bj, Some(reg))?;
-        status(&ok, 201)?;
-        let id =
-            ok.body.split("\"id\":\"").nth(1).and_then(|t| t.split('"').next()).ok_or("no schedule id")?.to_string();
-        status(&c.send("DELETE", &format!("/act/schedules/{id}"), &[("authorization", bh.as_str())], None)?, 204)?;
-        rdput(c, "confrdr/ws", &ah, r#"["owner"]"#)?;
-        status(&c.send("POST", "/act/schedules", &bj, Some(reg))?, 403)
+        reaped(c, |reap| {
+            // bob's create; whatever it made is removed as bob, one that should have been refused included.
+            let create = || -> Result<Resp, String> {
+                let r = c.send("POST", "/act/schedules", &bj, Some(reg))?;
+                reap.add_registration(&bh, "schedules", &r);
+                Ok(r)
+            };
+            // A registration runs with the registrant's authority: refused while bob cannot read.
+            status(&create()?, 403)?;
+            rdput(c, "confrdr/ws", &ah, r#"["owner","sub:bob"]"#)?;
+            let ok = create()?;
+            status(&ok, 201)?;
+            let id = ok
+                .body
+                .split("\"id\":\"")
+                .nth(1)
+                .and_then(|t| t.split('"').next())
+                .ok_or("no schedule id")?
+                .to_string();
+            status(&c.send("DELETE", &format!("/act/schedules/{id}"), &[("authorization", bh.as_str())], None)?, 204)?;
+            rdput(c, "confrdr/ws", &ah, r#"["owner"]"#)?;
+            status(&create()?, 403)
+        })
     });
     if gate(r, "AUTHZ/READERS-COMPOSE", "readers-matchers") && gate(r, "AUTHZ/READERS-COMPOSE", "composition") {
         r.run(
@@ -14120,6 +14144,14 @@ impl Reap {
             };
         }
     }
+}
+
+/// Runs `check`, then removes what it registered, whether it passed or failed.
+fn reaped<T>(c: &Client, check: impl FnOnce(&Reap) -> Result<T, String>) -> Result<T, String> {
+    let reap = Reap::new();
+    let res = check(&reap);
+    reap.reap(c);
+    res
 }
 
 /// alice (`subject_auth`) grants `actor` (a subject name), exchanged by `actor_auth`.
@@ -16789,6 +16821,7 @@ fn deleg_actor_checks(r: &mut Runner, ah: &str, bh: &str, has_js: bool) {
                 let hj = [("authorization", dt.as_str()), ("content-type", "application/json")];
                 let interval = schedule_interval_secs(c, &hj, &format!("{tick}:tick"))?;
                 let sched = any(c).send("POST", "/act/schedules", &hj, Some(format!(r#"{{"target":"{tick}:tick","intervalSeconds":{interval}}}"#).as_bytes()))?;
+                reap.add_registration(ah, "schedules", &sched);
                 status(&sched, 201)?;
                 if !poll_body(c, ah, &tick, "seen", 30)? {
                     return Err("the schedule made under delegation never fired".into());
@@ -16796,9 +16829,6 @@ fn deleg_actor_checks(r: &mut Runner, ah: &str, bh: &str, has_js: bool) {
                 let m = any(c).send("GET", &format!("/act/{tick}"), &[("authorization", ah)], None)?;
                 let seen: serde_json::Value = json_of(&m)["seen"].as_str().and_then(|e| serde_json::from_str(e).ok()).unwrap_or(serde_json::Value::Null);
                 want(&seen, Some("alice"), Some("bob"), "a firing of a registration made under delegation")?;
-                if let Some(id) = json_of(&sched)["id"].as_str() {
-                    let _ = any(c).send("DELETE", &format!("/act/schedules/{id}"), &hj, None);
-                }
             }
             Ok(())
         })();
