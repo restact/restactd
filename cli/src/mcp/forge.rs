@@ -1067,7 +1067,7 @@ fn deploy_success_result(
         )
     } else if gated {
         format!(
-            "Deployed '{route}' to the REST:ACT host. It is reachable by {} only: a call \
+            "Deployed '{route}' to the REST:ACT host. It is reachable by {}: a call \
              without a valid signature is refused at the host, so it is not an MCP tool.",
             tools::SIGNED_DELIVERIES_ONLY
         )
