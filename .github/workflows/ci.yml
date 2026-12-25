@@ -259,6 +259,8 @@ jobs:
         run: make check-cli-buildinfo
       - name: restact-sdk vendored WIT matches canonical wit/ (ADR-0036)
         run: make check-sdk-wit
+      - name: every guest example has an ABI golden (+ self-test)
+        run: make check-abi-goldens
       - name: host/wit is a byte-identical copy of wit/ (restact#485)
         run: make check-host-wit check-host-wit-selftest
       - name: wit/ declarations are unchanged (comments excepted)
@@ -934,7 +936,8 @@ jobs:
         # lent_reach_: the owner pins a record and a registration carry through the PostgreSQL store (ADR-0197).
         # elevated_delete_tests: the refused cascade and its authority on each store, two nodes too (ADR-0217).
         # pg_worker_start_: a worker that cannot reach its database answers a store fault, a refused URL nothing.
-        run: RESTACT_REQUIRE_JS=1 cargo test -p restactd --features postgres --lib -- prov_ idactor_ schedule_delete ancestry_guard_tests verb_unlinkable hook_gate_carried reg_snapshot_ lent_reach_ elevated_delete_tests pg_worker_start_
+        # property_addup_tests, property_overlap_tests: how property declarations of one name apply together, on PostgreSQL too (JS verbs).
+        run: RESTACT_REQUIRE_JS=1 cargo test -p restactd --features postgres --lib -- prov_ idactor_ schedule_delete ancestry_guard_tests verb_unlinkable hook_gate_carried reg_snapshot_ lent_reach_ elevated_delete_tests pg_worker_start_ property_addup_tests property_overlap_tests
       # Two host instances against the service-container Postgres prove the cross-node
       # guarantees (shared state, no lost update, idempotency replay, async-op
       # visibility, SSE, cluster-wide quota, and control-plane deploy/remove

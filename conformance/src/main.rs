@@ -11771,6 +11771,52 @@ fn authz_checks(
         stored(&c.send("PUT", "/act/cnar/2", &hb_json, Some(br#"{"pub":"bobs"}"#))?)?;
         status(&c.send("PUT", "/act/cnar/2", &hb_json, Some(br#"{"tight":"no"}"#))?, 403)
     });
+    // Two declarations of one name match `cadd<uid>/1`; the more specific one lists more subjects. Every list must
+    // admit the caller (Objects, Declared Data Properties). Both verbs are alice's, so one pair of principals
+    // suffices.
+    r.run("OPT/DATAPROP-ADDUP-01", Level::Optional("data-properties"), |c| {
+        let demo = fixture("RESTACT_FIX_DEMO")?;
+        let h_wasm = [("authorization", ah.as_str()), ("content-type", "application/wasm")];
+        let h_json = [("authorization", ah.as_str()), ("content-type", "application/json")];
+        let hb_json = [("authorization", bh.as_str()), ("content-type", "application/json")];
+        let ns = format!("cadd{}", run_uid());
+        stored(&c.send("PUT", &format!("/act/{ns}"), &h_json, Some(br#"{"seed":"0"}"#))?)?;
+        let object = br#"{"w":"v1","$policy":{"read":["public"],"write":["owner","sub:bob"],"delete":["owner"]}}"#;
+        stored(&c.send("PUT", &format!("/act/{ns}/1"), &h_json, Some(object))?)?;
+        let rules = |read: &str, write: &str| {
+            format!(
+                r#"{{"dataProperties":[{{"name":"r","acl":{{"read":{read},"write":["public"]}}}},{{"name":"w","acl":{{"read":["public"],"write":{write}}}}}]}}"#
+            )
+        };
+        let narrow = rules(r#"["sub:alice"]"#, r#"["sub:alice"]"#);
+        let open = rules(r#"["public"]"#, r#"["public"]"#);
+        let wide = format!("{ns}/%7Bid%7D:op");
+        for (route, decls) in [(wide.clone(), narrow), (format!("{ns}/1:op"), open)] {
+            status(&c.send("POST", &format!("/act/modules?verb={route}&kind=action"), &h_wasm, Some(&demo))?, 201)?;
+            if route == wide {
+                props_exposed_as(c, &ah, &route, &["PUT"])?;
+            }
+            let saved = c.send("PUT", &format!("/act/{route}/props"), &h_json, Some(decls.as_bytes()))?;
+            if saved.status == 409 {
+                return Err(format!("{UNAVAILABLE}the server does not accept a second declaration of a name here"));
+            }
+            status(&saved, 204)?;
+        }
+        let path = format!("/act/{ns}/1");
+        stored(&c.send("PUT", &path, &h_json, Some(br#"{"r":"listed"}"#))?)?;
+        let mine = c.send("GET", &path, &[("authorization", ah.as_str())], None)?;
+        status(&mine, 200).and_then(|_| contains(&mine.body, "listed"))?;
+        let theirs = c.send("GET", &path, &[("authorization", bh.as_str())], None)?;
+        status(&theirs, 200)?;
+        if theirs.body.contains("listed") {
+            return Err("a caller one matching read list leaves out read the property".to_string());
+        }
+        status(&c.send("PUT", &path, &hb_json, Some(br#"{"w":"bobs"}"#))?, 403)?;
+        let got = c.send("GET", &path, &[("authorization", ah.as_str())], None)?;
+        status(&got, 200).and_then(|_| contains(&got.body, "\"w\":\"v1\""))?;
+        // Control: the caller may write the object, so the refusal above is the property rule's.
+        stored(&c.send("PUT", &path, &hb_json, Some(br#"{"free":"bobs"}"#))?)
+    });
     // The verb plane: bob invokes alice's public-execute verb bound to
     // `cnarv/1` (bound `set`) and his own verb (`set-at`); both are refused.
     r.run("OPT/DATAPROP-NARROW-03", Level::Optional("source-languages"), |c| {
@@ -14668,26 +14714,44 @@ fn secrets_seal_checks(r: &mut Runner, ah: &str, bh: &str, has_js: bool) {
 
     r.run("OPT/SECRETS-SEAL-OFF-MOUNT", opt, |c| {
         let p = format!("{}/o", httpv_fresh_key("sealoff"));
-        status(&seal(c, ah, &p, &value, &[])?, 404).map_err(|e| format!("seal off the mount: {e}"))?;
+        let both = [("idempotency-key", "\"sealoff\""), ("prefer", "respond-async")];
+        for extra in [&[][..], &both[..]] {
+            let res = seal(c, ah, &p, &value, extra)?;
+            status(&res, 404).map_err(|e| format!("seal off the mount {extra:?}: {e}"))?;
+            if problem_code(&res) != "not-found" {
+                return Err(format!("seal off the mount {extra:?} is not `not-found`: {}", truncate(&res.body)));
+            }
+        }
         status(&c.send("GET", &format!("/act/{p}"), &[("authorization", ah)], None)?, 404)
             .map_err(|e| format!("seal off the mount stored something: {e}"))
     });
 
     if has_js {
         r.run("OPT/SECRETS-SEAL-DEPLOY", opt, |c| {
-            let at = format!("{path}-{}", httpv_fresh_key("dep"));
-            let drop_verb = |verb: &str| {
-                let _ = c.send("DELETE", &format!("/act/{at}:{verb}/code"), &[("authorization", ah)], None);
+            // The name is reserved at every path, so one path is on the mount and one is off it.
+            let paths = [format!("{path}-{}", httpv_fresh_key("dep")), format!("{}/o", httpv_fresh_key("sealdep"))];
+            let drop_at = |suffix: &str| {
+                for at in &paths {
+                    let _ = c.send("DELETE", &format!("/act/{at}{suffix}"), &[("authorization", ah)], None);
+                }
             };
-            let seal_dep = deploy_kind(c, ah, &format!("{at}:seal"), "action", "&exec=public", PLAIN_SRC_RO)?;
-            if (200..300).contains(&seal_dep.status) {
-                drop_verb("seal");
-            }
-            client_error(&seal_dep, "a deployment at the mount path's `seal`")?;
-            // Control: another verb name deploys at the same path, so the refusal is about the server's route.
-            let other = deploy_kind(c, ah, &format!("{at}:rotate"), "action", "&exec=public", PLAIN_SRC_RO)?;
-            drop_verb("rotate");
-            status(&other, 201).map_err(|e| format!("control: an ordinary verb on a mount path: {e}"))
+            let check = || {
+                for at in &paths {
+                    // A strict-binding server deploys only on an object that exists.
+                    put_obj_as(c, ah, at, r#"{"label":"x"}"#)?;
+                    let refused = deploy_kind(c, ah, &format!("{at}:seal"), "action", "&exec=public", PLAIN_SRC_RO)?;
+                    client_error(&refused, &format!("a deployment of {at}:seal"))?;
+                    // Control: another verb name deploys at the same path.
+                    let other = deploy_kind(c, ah, &format!("{at}:rotate"), "action", "&exec=public", PLAIN_SRC_RO)?;
+                    status(&other, 201).map_err(|e| format!("control: {at}:rotate: {e}"))?;
+                }
+                Ok(())
+            };
+            let result = check();
+            drop_at(":seal/code");
+            drop_at(":rotate/code");
+            drop_at("");
+            result
         });
     } else {
         r.skip("OPT/SECRETS-SEAL-DEPLOY", "needs a JavaScript source tier to author the probe verb");
