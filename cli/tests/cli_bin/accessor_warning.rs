@@ -1,5 +1,5 @@
-//! The `Restact-Warning` response header on a deploy and on a policy write: `restact deploy` and
-//! `restact put <route>/policy` print one `warning:` line on stderr for the one member they know,
+//! The `Restact-Warning` response header on a deploy, a policy write and a props write: `restact deploy`
+//! and `restact put <route>/policy` or `/props` print one `warning:` line on stderr per member they know,
 //! leave stdout and the exit status alone, add a `warnings` array under `--json`, and never echo
 //! server text they do not recognise.
 //!

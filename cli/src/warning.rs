@@ -38,7 +38,7 @@ impl Warning {
         match self {
             Warning::AccessorReadBoundary(w) => w.text(),
             Warning::PropertyOverlap => "another verb declares a data property of the same name for some of the same \
-                 objects, and both rules can apply there. The verb's history lists them in `propertyOverlaps`."
+                 objects, and both rules can apply there. The history of the verb you wrote lists them in `propertyOverlaps`."
                 .to_string(),
         }
     }
