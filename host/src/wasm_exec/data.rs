@@ -1040,9 +1040,9 @@ impl ExecCtx {
         }
     }
 
-    /// A delete as both the data plane's `DELETE` and a verb's `delete`/`delete-at` run it: the addressability
-    /// refusals, the locked body, then the `onDelete` hook once the lock is released. See
-    /// [`WasmtimeExecutor::object_delete`].
+    /// A delete as both the data plane's `DELETE` and a verb's `delete-at` at the call run it: the addressability
+    /// refusals, the locked body, then the `onDelete` hook once the lock is released. A delete that commits with its
+    /// frame runs the same checks and removal there. See [`WasmtimeExecutor::object_delete`].
     pub(crate) fn object_delete_as(
         &self,
         object_path: &str,
@@ -1056,7 +1056,6 @@ impl ExecCtx {
 
     /// The locked delete body, then the `onDelete` hook once the lock is released. The hook fires whenever the store
     /// reported the object's row removed, also where a later step failed; that failure is still the result.
-    #[allow(clippy::too_many_arguments)] // the body's arguments, passed through
     fn object_delete_then_hook(
         &self,
         object_path: &str,
@@ -1257,7 +1256,7 @@ impl ExecCtx {
         Ok(())
     }
 
-    /// [`Self::object_delete_locked_tracked`] without its probes: the read set of a removed row, its hook not fired.
+    /// [`Self::object_delete_locked_tracked`], returning the read set of a removed row, its hook not fired.
     #[cfg(test)]
     pub(crate) fn object_delete_locked(
         &self,
@@ -1273,8 +1272,8 @@ impl ExecCtx {
         Ok(removed)
     }
 
-    /// The locked body of [`WasmtimeExecutor::object_delete`], and of a verb's delete: existence, delete
-    /// authority, (coupled mode) verb authority, preconditions, `pre_check`, the `onDelete` boundary
+    /// The locked body of [`WasmtimeExecutor::object_delete`], of the secrets mount's delete and of a `delete-at` at
+    /// the call: existence, delete authority, (coupled mode) verb authority, preconditions, `pre_check`, the `onDelete` boundary
     /// (restact#983), `pre_step`, the store delete and the cascade all run
     /// under one `with_locks`. Every refusal a client can cause (authority, preconditions, `pre_check`) runs BEFORE
     /// the boundary is published, so a refused delete never emits an `onDelete`. `pre_check` is the caller's
@@ -1282,10 +1281,9 @@ impl ExecCtx {
     /// recorded, before anything is removed; the secrets mount uses it to purge the backend inside the
     /// same critical section as the reference removal.
     ///
-    /// `removed` gets the pre-delete read set
-    /// (the one the `onDelete` event carries) once the store reports the object's row removed, whether or not a
-    /// later step fails, for the caller to fire the `onDelete` hook AFTER the lock is released (the mutex is not
-    /// reentrant). It stays `None` where the path held no object and only verbs left there were removed.
+    /// `removed` gets the pre-delete read set (the one the `onDelete` event carries) once the store reports the
+    /// object's row removed, whether or not a later step fails, for the caller to fire the `onDelete` hook AFTER the
+    /// lock is released (the mutex is not reentrant). It stays `None` where the path held no object and only verbs left there were removed.
     #[allow(clippy::too_many_arguments)] // the shared body plus what it reports back
     fn object_delete_locked_tracked(
         &self,
@@ -6940,7 +6938,7 @@ pub(crate) fn refuse_unaddressable_delete(object_path: &str) -> std::result::Res
     Ok(())
 }
 
-/// The step [`ExecCtx::object_delete_checked`] runs once a delete is authorized.
+/// A caller's step in a delete: `pre_check` or `pre_step` of [`ExecCtx::object_delete_locked_tracked`].
 type DeletePreStep<'a> = dyn FnMut(&crate::store::Attrs) -> std::result::Result<(), InvokeError> + 'a;
 
 /// The refusal an anonymous `set-subject` meets once every check has passed (ADR-0173 D7).
