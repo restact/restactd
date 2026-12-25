@@ -1807,23 +1807,17 @@ async fn a_native_verb_of_the_pattern_uses_the_shared_state() {
     no_mismatches(bad);
 }
 
-/// `ns/{id}:onChange`, declaring nothing. It marks on `other` that it ran, does what the object's `poke` says, and
-/// records there whether that was refused. It catches the refusal: under atomic invocation an error undoes the marks.
+/// `ns/{id}:onChange`, declaring nothing. It marks on `other` that it ran, then does what the object's `poke` says.
+/// A refused write ends the call, which undoes the mark only under atomic invocation.
 const HOOK: &str = r#"function invoke(i) {
   const e = JSON.parse(i);
   const poke = obj.get("poke");
   if (!poke || obj.getAt(e.object.replace(/sub$/, "other"), "ran") === poke) return "idle";
   obj.setAt(e.object.replace(/sub$/, "other"), "ran", poke);
-  let refused = "no";
-  try {
-    if (poke === "get") obj.set("seen", String(obj.get("v")));
-    if (poke === "set") obj.set("v", "v2");
-    if (poke === "final") obj.set("f", "v2");
-    if (poke === "remove") obj.remove("f");
-  } catch (_) {
-    refused = "yes";
-  }
-  obj.setAt(e.object.replace(/sub$/, "other"), "refused", refused);
+  if (poke === "get") obj.set("seen", String(obj.get("v")));
+  if (poke === "set") obj.set("v", "v2");
+  if (poke === "final") obj.set("f", "v2");
+  if (poke === "remove") obj.remove("f");
   return "ok";
 }"#;
 
@@ -1843,22 +1837,19 @@ async fn a_hook_of_the_pattern_uses_the_shared_state() {
             fx.declare(HI, &fx.path("{id}:a"), decls).await;
             let (sub, other) = (fx.path("sub"), fx.path("other"));
             for (poke, f, refused, after_v, after_f) in [
-                ("get", Some("v1"), "no", "v1", Some("v1")),
-                ("set", Some("v1"), "no", "v2", Some("v1")),
-                ("final", Some("v1"), "yes", "v1", Some("v1")),
-                ("final", None, "no", "v1", Some("v2")),
-                ("remove", Some("v1"), "yes", "v1", Some("v1")),
+                ("get", Some("v1"), false, "v1", Some("v1")),
+                ("set", Some("v1"), false, "v2", Some("v1")),
+                ("final", Some("v1"), true, "v1", Some("v1")),
+                ("final", None, false, "v1", Some("v2")),
+                ("remove", Some("v1"), true, "v1", Some("v1")),
             ] {
                 fx.reset(f);
-                fx.seed(&other, &[("ran".to_string(), "not yet"), ("refused".to_string(), "not yet")]);
+                fx.seed(&other, &[("ran".to_string(), "not yet")]);
                 let r = fx.put_json(OWN, &format!("/act/{sub}"), json!({"poke": poke})).await;
                 assert!(r.status.is_success(), "[{}] poke {poke}: {}", fx.ctx, r.text);
                 let ran = fx.stored(&other, "ran");
-                assert_eq!(ran, Some(json!(poke)), "[{}] the hook did not run for {poke}", fx.ctx);
-                if fx.stored(&other, "refused") != Some(json!(refused)) {
-                    let got = fx.stored(&other, "refused");
-                    bad.push(format!("[{}] hook {poke} with f={f:?}: refused {got:?}, want {refused}", fx.ctx));
-                }
+                let mark = if atomic && refused { "not yet" } else { poke };
+                assert_eq!(ran, Some(json!(mark)), "[{}] the hook's mark for {poke} with f={f:?}", fx.ctx);
                 let want = json!({"v": after_v, "f": after_f, "objects": []});
                 if fx.state() != want {
                     bad.push(format!("[{}] hook {poke} with f={f:?}: {}, want {want}", fx.ctx, fx.state()));
