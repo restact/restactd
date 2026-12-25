@@ -250,6 +250,7 @@ These answers are the host working as intended:
 | A request body containing the literal `${secret:` | `placeholder-in-caller-data`; placeholders are only honoured in the connector's own template |
 | The origin answers with a redirect | `egress-redirect-refused`; redirects are never followed |
 | A connector whose destination is not in `RESTACT_EGRESS_ALLOW` | `egress-not-allowed`: `the destination example.org:9999 is not in RESTACT_EGRESS_ALLOW` |
+| An `llm` connector whose `budget` is not a valid object path: printable ASCII with no space and none of `: ? # % \`, and no empty, `.` or `..` segment (a trailing `/` is accepted) | `egress-connector-invalid` |
 | A connector where a member the host needs has a value the caller may not read | `egress-connector-invalid`; the host's log names the member |
 | A connector the secret does not list in its `connectors` member | `secret-not-bound`: a secret travels only where both its owners point |
 

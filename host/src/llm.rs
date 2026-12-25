@@ -1074,11 +1074,14 @@ fn validate_llm_record(connector: &str, record: &crate::store::Attrs) -> Result<
     })?;
 
     // ADR-0095 amendment §8: `budget`/`meterTier`/`pricing`/
-    // `estimateUsdMicrosPerCall`, read by name only — `resolve_budget`
-    // (`budget.rs`) checks the root's state exists, its owner and its policy, not the
-    // path's shape; this validator only rejects a MALFORMED member, never resolves
-    // anything against the store.
+    // `estimateUsdMicrosPerCall`, read by name only: this validator rejects a
+    // MALFORMED member and never resolves anything against the store. `resolve_budget`
+    // (`budget.rs`) checks the root's state, owner and policy but not its path's shape,
+    // so that is checked here. It trims a trailing `/`, so one is accepted.
     let budget = member("budget", "budget")?.map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
+    if budget.as_deref().is_some_and(|root| !egress::valid_object_path(root.trim_end_matches('/'))) {
+        return Err(invalid("budget", "`budget` is not a valid object path".into()));
+    }
     let meter_tier: u8 = match member("meterTier", "meter-tier")? {
         None | Some("0") => 0,
         Some("1") => 1,
@@ -2217,6 +2220,25 @@ mod tests {
             assert_eq!(err.code, BUDGET_UNCONFIGURED);
             assert!(listener.requests().is_empty(), "a budget-less llm connector must never reach the network");
         }
+        /// A budget root that is not an object path is refused with the record, before any send; the
+        /// trailing `/` that `resolve_budget` trims stays accepted.
+        fn a_budget_root_that_is_not_an_object_path_is_refused() {
+            for root in
+                ["ws/1/b seq=9", "ws/1/bud\nforged", "/ws/1/budget", "ws//budget", "ws/../budget", "ws/1:budget", "/"]
+            {
+                let listener = Listener::start(ok_reply(OK_BODY));
+                let exec = executor_with(listener.port(), &[("budget", root)]);
+                let err =
+                    complete(exec.ctx(), &alice(), &alice(), TEST_VERB, req(one_message())).expect_err("must refuse");
+                assert_eq!(err.code, egress::EGRESS_CONNECTOR_INVALID, "{root:?}: {err}");
+                assert!(err.detail.contains("`budget` is not a valid object path"), "{root:?}: {err}");
+                assert!(listener.requests().is_empty(), "{root:?} reached the network");
+            }
+            let listener = Listener::start(ok_reply(OK_BODY));
+            let exec = executor_with(listener.port(), &[("budget", "ws/1/budget/")]);
+            complete(exec.ctx(), &alice(), &alice(), TEST_VERB, req(one_message()))
+                .expect("a trailing slash is trimmed");
+        }
         /// `record.contains_key("budget")` admits
         /// `budget: ""` — a present-but-empty value clears llm.rs's OWN
         /// admission gate, which checks presence only. The fixture helper's
@@ -2293,6 +2315,7 @@ mod tests {
         }
         crate::tests::test_support::run_cases!(
             a_connector_with_no_budget_is_budget_unconfigured,
+            a_budget_root_that_is_not_an_object_path_is_refused,
             a_connector_with_an_empty_budget_value_is_budget_unconfigured,
             an_unregistered_provider_is_refused,
             a_malformed_path_prefix_is_refused_before_any_send,
@@ -3000,56 +3023,26 @@ mod tests {
             assert!(line.contains(" budget=- seq=- "), "{line}");
             assert_eq!(listener.requests().len(), 1, "only the first call of (c) reached the stub");
         }
-        /// The budget path is the connector record's own string, and nothing stored checks
-        /// it for control bytes, so `budget=` is escaped like `connector=`: a newline inside
-        /// it must not split or forge a record.
+        fn ok_line_with_budget(root: &str) -> String {
+            let ok = Ok(MediatedResponse {
+                status: 200,
+                headers: vec![],
+                body: b"{}".to_vec(),
+                truncated: false,
+                metering: Default::default(),
+            });
+            audit_line(CONN, &alice(), &alice(), None, Some((root, 1)), &ok)
+        }
+        /// A record with such a budget root is refused, but the line keeps its own escape: a newline
+        /// in the root must not split or forge a record.
         fn audit_line_escapes_a_control_byte_in_the_budget_path() {
-            let odd_root = "ws/1/bud\nforged";
-            let listener = Listener::start(ok_reply(OK_BODY));
-            let store = Arc::new(MemStore::new());
-            let mut connector = llm_connector(listener.port(), &[]);
-            connector.insert("budget".to_string(), serde_json::Value::from(odd_root.to_string()));
-            store.put_attrs(CONN, &connector).expect("seed connector");
-            store.put_attrs(SECRET, &secret_obj()).expect("seed secret");
-            store.put_attrs(&format!("{odd_root}/state"), &budget_state()).expect("seed budget state");
-            let mut exec = WasmtimeExecutor::new(store).expect("build executor");
-            exec.set_egress_config(Arc::new(egress_config()));
-            exec.set_secrets_mount_pattern(Some(MOUNT.to_string()));
-            exec.set_secrets_backend(Arc::new(FakeSecretsBackend {
-                key: SECRET.to_string(),
-                value: CREDENTIAL.as_bytes().to_vec(),
-            }));
-            let (result, line) =
-                capture_audit_line(|| complete(exec.ctx(), &alice(), &alice(), TEST_VERB, req(one_message())));
-            result.expect("the call completes against the oddly named budget");
-            assert!(
-                line.contains(r" budget=ws/1/bud\x0aforged seq=1 "),
-                "the newline is hex-escaped and the line stays one line: {line:?}"
-            );
+            let line = ok_line_with_budget("ws/1/bud\nforged");
+            assert!(line.contains(r" budget=ws/1/bud\x0aforged seq=1 "), "the newline is hex-escaped: {line:?}");
             assert!(!line.contains('\n'), "{line:?}");
         }
-        /// The budget root is an owner-written record value and a path may hold a space, which
-        /// `escape_for_audit` passes through: it must not be able to open a second `seq=` or
-        /// `outcome=` token on the line.
+        /// A space in the root must not open a second `seq=` or `outcome=` token on the line.
         fn audit_line_budget_path_with_spaces_cannot_forge_a_field() {
-            let odd_root = "ws/1/b seq=9 outcome=ok";
-            let listener = Listener::start(ok_reply(OK_BODY));
-            let store = Arc::new(MemStore::new());
-            let mut connector = llm_connector(listener.port(), &[]);
-            connector.insert("budget".to_string(), serde_json::Value::from(odd_root.to_string()));
-            store.put_attrs(CONN, &connector).expect("seed connector");
-            store.put_attrs(SECRET, &secret_obj()).expect("seed secret");
-            store.put_attrs(&format!("{odd_root}/state"), &budget_state()).expect("seed budget state");
-            let mut exec = WasmtimeExecutor::new(store).expect("build executor");
-            exec.set_egress_config(Arc::new(egress_config()));
-            exec.set_secrets_mount_pattern(Some(MOUNT.to_string()));
-            exec.set_secrets_backend(Arc::new(FakeSecretsBackend {
-                key: SECRET.to_string(),
-                value: CREDENTIAL.as_bytes().to_vec(),
-            }));
-            let (result, line) =
-                capture_audit_line(|| complete(exec.ctx(), &alice(), &alice(), TEST_VERB, req(one_message())));
-            result.expect("the call completes against the oddly named budget");
+            let line = ok_line_with_budget("ws/1/b seq=9 outcome=ok");
             assert_eq!(token_count(&line, "seq="), 1, "one seq= token: {line}");
             assert_eq!(token_count(&line, "outcome="), 1, "one outcome= token: {line}");
             assert!(
