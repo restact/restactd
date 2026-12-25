@@ -141,7 +141,8 @@ pub enum SiteKind {
     Function,
     /// An error a verb raised or passed on.
     Error,
-    /// A stored object, as a plain read gives it. Its route is `<path>:get`.
+    /// A stored object, as a plain read gives it, or its readable members as a listing gives them. Its route is
+    /// `<path>:get`.
     Object,
 }
 

@@ -426,6 +426,8 @@ pub(crate) mod site_checks_error_tests;
 pub(crate) mod site_checks_guard_tests;
 #[cfg(test)]
 pub(crate) mod site_checks_http_tests;
+/// Site checks on the values a listing returns or filters on, and preparations on `:get` (ADR-0221).
+pub(crate) mod site_checks_listing_tests;
 /// Site checks on plain reads of stored objects.
 #[cfg(test)]
 pub(crate) mod site_checks_object_tests;
@@ -440,6 +442,8 @@ pub(crate) mod site_checks_registry_tests;
 pub(crate) mod site_checks_result_tests;
 #[cfg(test)]
 pub(crate) mod site_checks_support;
+#[cfg(test)]
+pub(crate) mod site_checks_time_tests;
 #[cfg(test)]
 pub(crate) mod source_validate_budget_tests;
 /// restactd#183: the per-owner storage residency quota at the data plane and the embedding API.
