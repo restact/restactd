@@ -16,6 +16,7 @@ jobs:
     timeout-minutes: 10
     outputs:
       heavy: ${{ steps.c.outputs.heavy }}
+      compile: ${{ steps.c.outputs.compile }}
       mcp: ${{ steps.c.outputs.mcp }}
       plugins_e2e: ${{ steps.c.outputs.plugins_e2e }}
     steps:
@@ -55,7 +56,7 @@ jobs:
     name: compile gate (check-unsafe + workspace clippy)
     runs-on: ubuntu-26.04
     needs: [classify]
-    if: ${{ !cancelled() && needs.classify.outputs.heavy != 'false' }}
+    if: ${{ !cancelled() && needs.classify.outputs.compile != 'false' }}
     timeout-minutes: 15
     steps:
       - uses: Swatinem/rust-cache@v2

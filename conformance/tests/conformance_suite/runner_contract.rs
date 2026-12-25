@@ -1821,10 +1821,10 @@ fn meta_entry_props_leg_matrix() {
         Cell {
             label: "props not exposed, one reader",
             credential: false,
-            want: "SKIP",
             detail: &["props", "two distinct readers"],
             ..absent
         },
+        Cell { label: "exposed, one reader", credential: false, detail: &["two distinct readers"], ..ok },
         Cell {
             label: "props not exposed, bad JavaScript meta",
             js_media_type: "text/plain",
@@ -1928,14 +1928,15 @@ fn props_options_decide_skip_or_fail() {
 }
 
 /// (check id, the route whose props it writes, whether alice owns that route). A `*` stands for the run's own id.
-const PROPS_WRITERS: [(&str, &str, bool); 16] = [
-    ("OPT/DATAPROP-01", "dp-shared/{id}:bump", false),
+const PROPS_WRITERS: [(&str, &str, bool); 17] = [
+    ("OPT/DATAPROP-01", "dp-shared*/{id}:bump", false),
     ("OPT/DATAPROP-02", "dp-final/{id}:bump", false),
     ("OPT/DATAPROP-03", "dp-acl/{id}:bump", false),
     ("OPT/PUTNULL-FINAL", "dp-nfinal/{id}:bump", false),
     ("OPT/PROPDEF-01", "dp-default:carry", false),
     ("OPT/PROPDEF-02", "cinh:decl", true),
     ("OPT/PROPDEF-03", "dp-absent:carry", false),
+    ("OPT/DATAPROP-ADDUP-01", "cadd*/{id}:op", true),
     ("OPT/DATAPROP-NARROW-01", "cnar/{id}:op", true),
     ("OPT/DATAPROP-NARROW-02", "cnar/{id}:op", true),
     ("OPT/DATAPROP-NARROW-03", "cnarv/{id}:setter", true),
@@ -2175,7 +2176,7 @@ fn policy_legs_run_and_can_fail_without_props() {
                     Reply::json(200, json!({"for": "bob", "body": "private note"}))
                 }
                 ("GET", "/act/confmail/1") => Reply::json(200, json!({"for": "bob"})),
-                ("GET", p) if p.starts_with("/act/conf:cvf/") => {
+                ("GET", p) if p.starts_with("/act/confcvf-") => {
                     Reply::json(200, json!({})).with_header("etag", &format!("\"v{v}\""))
                 }
                 _ => Reply::json(404, json!({"title": "not found", "restact_code": "not-found"})),
@@ -2209,7 +2210,7 @@ const NEEDS: [Needs; 11] = [
         tokens: &["runs-as-owner", "composition"],
         deploy: ["verb=dest:accept", "runs_as=owner"],
     },
-    Needs { id: "OPT/ADMIN-REOWN-02", tokens: &["runs-as-owner"], deploy: ["verb=confrw2:who", "runs_as=owner"] },
+    Needs { id: "OPT/ADMIN-REOWN-02", tokens: &["runs-as-owner"], deploy: ["verb=confrw2", "runs_as=owner"] },
     Needs { id: "IDENT/INVOKER", tokens: &["runs-as-owner"], deploy: ["verb=inv:who", "runs_as=owner"] },
     Needs { id: "IDENT/INVOKER-PY", tokens: &["runs-as-owner"], deploy: ["verb=invpy:who", "runs_as=owner"] },
     Needs { id: "IDENT/INVOKER-PAIRWISE", tokens: &["runs-as-owner"], deploy: ["verb=ipw", "lang=text/javascript"] },
@@ -2526,6 +2527,11 @@ struct Schedules {
     grant_patches: Vec<std::time::Instant>,
 }
 
+/// Whether `path` is a firing counter of the delegated-schedule checks, whatever run id its name carries.
+fn is_counter(path: &str) -> bool {
+    !path.contains(':') && ["/act/dgrgs", "/act/dgrgb", "/act/dgds"].iter().any(|base| path.starts_with(base))
+}
+
 /// The delegated-schedule checks up to their first grant PATCH, which answers `500`. A registration is deleted only by
 /// its own principal, and the delegated token stops with its grant.
 fn schedule_server(state: Arc<Mutex<Schedules>>) -> stub::Stub {
@@ -2591,7 +2597,7 @@ fn schedule_server(state: Arc<Mutex<Schedules>>) -> stub::Stub {
                 Reply::empty(if st.live.len() < before { 204 } else { 404 })
             }
             ("PUT", _) => Reply::empty(204),
-            ("GET", "/act/dgrgs" | "/act/dgrgb" | "/act/dgds") => Reply::json(200, json!({"n": "1"})),
+            ("GET", p) if is_counter(p) => Reply::json(200, json!({"n": "1"})),
             _ => Reply::json(404, json!({"title": "not found"})),
         }
     })
@@ -2600,7 +2606,8 @@ fn schedule_server(state: Arc<Mutex<Schedules>>) -> stub::Stub {
 #[test]
 fn failing_delegated_schedule_checks_remove_their_schedules() {
     let mut wrong = Vec::new();
-    for (id, target) in [("AUTHZ/DELEG-REGISTRATION", "dgrgs:tick"), ("AUTHZ/DELEG-ELEVATED-DOOR-SCHEDULE", "dgds:act")]
+    for (id, base, verb) in
+        [("AUTHZ/DELEG-REGISTRATION", "dgrgs", ":tick"), ("AUTHZ/DELEG-ELEVATED-DOOR-SCHEDULE", "dgds", ":act")]
     {
         let state: Arc<Mutex<Schedules>> = Arc::default();
         let srv = schedule_server(state.clone());
@@ -2610,9 +2617,122 @@ fn failing_delegated_schedule_checks_remove_their_schedules() {
         assert_eq!(r.tag(id), "FAIL", "{}", r.dump());
         assert!(r.detail(id).contains("500"), "{id} stopped elsewhere: {}", r.dump());
         let st = state.lock().unwrap();
-        assert_eq!(st.registered, [target], "{id}: {}", r.dump());
+        let scheduled = matches!(&st.registered[..], [t] if t.starts_with(base) && t.ends_with(verb));
+        assert!(scheduled, "{id} scheduled {:?}: {}", st.registered, r.dump());
         if !st.live.is_empty() {
             wrong.push(format!("{id} left {:?} registered", st.live));
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+// ---- subscriptions and grants the other checks create -----------------------------------------------
+
+/// Every subscription and grant created, and those not yet deleted, as `(item path, creator's credential)`.
+#[derive(Default)]
+struct Leftovers {
+    created: Vec<(String, String)>,
+    live: Vec<(String, String)>,
+}
+
+impl Leftovers {
+    fn create(&mut self, collection: &str, auth: &str) -> String {
+        let id = format!("id{}", self.created.len() + 1);
+        let entry = (format!("{collection}/{id}"), auth.to_string());
+        self.created.push(entry.clone());
+        self.live.push(entry);
+        id
+    }
+}
+
+/// A server that passes the subscription and grant checks, except that the `groups` token can read a grant that is not
+/// its own, so `AUTHZ/DELEG-GRANT-NOT-YOURS` fails with its grant made. Only the creator may delete.
+fn leftover_server(state: Arc<Mutex<Leftovers>>) -> stub::Stub {
+    let doc = compose_doc(false, &["verb-subscriptions"]);
+    let regranted = std::sync::atomic::AtomicBool::new(false);
+    let no_store = |r: Reply| r.with_header("cache-control", "no-store");
+    serve(move |req: &Req| {
+        use std::sync::atomic::Ordering::SeqCst;
+        let auth = req.header("authorization").unwrap_or_default().to_string();
+        let path = stub::percent_decode(req.path());
+        let body = String::from_utf8_lossy(&req.body).into_owned();
+        let problem = |status, code: &str| Reply::json(status, json!({"title": "refused", "restact_code": code}));
+        let mut st = state.lock().unwrap();
+        match (req.method.as_str(), path.as_str()) {
+            (_, "/.well-known/restact") => Reply::json(200, doc.clone()),
+            ("POST", "/act/modules") => Reply::json(201, json!({})),
+            ("POST", "/act/subscriptions") => {
+                let hidden = auth == "Bearer bob-tok" && ["secret", "absent"].iter().any(|t| body.contains(t));
+                if hidden {
+                    problem(404, "not-found")
+                } else {
+                    let id = st.create("/act/subscriptions", &auth);
+                    Reply::json(201, json!({"id": id}))
+                }
+            }
+            ("POST", "/act/tokens/grants") if body.contains("prefixes") => no_store(problem(400, "invalid-input")),
+            ("POST", "/act/tokens/grants") => {
+                let id = st.create("/act/tokens/grants", &auth);
+                no_store(Reply::json(201, json!({"id": id})))
+            }
+            ("PATCH", p) if p.starts_with("/act/tokens/grants/") => no_store(problem(400, "invalid-input")),
+            ("GET", "/act/tokens/grants") => {
+                let grants: Vec<Value> = st
+                    .live
+                    .iter()
+                    .filter_map(|(p, _)| p.strip_prefix("/act/tokens/grants/"))
+                    .map(|id| json!({"id": id}))
+                    .collect();
+                no_store(Reply::json(200, json!({"grants": grants})))
+            }
+            ("GET", p) if p.starts_with("/act/tokens/grants/") => {
+                no_store(Reply::json(200, json!({"label": "keep", "read_only": true})))
+            }
+            ("DELETE", p) if p.starts_with("/act/subscriptions/") || p.starts_with("/act/tokens/grants/") => {
+                let before = st.live.len();
+                st.live.retain(|(item, owner)| item != p || *owner != auth);
+                let status = if st.live.len() < before { 204 } else { 404 };
+                no_store(Reply::empty(status))
+            }
+            ("PUT", p) if p.starts_with("/act/confrg/rv") => {
+                regranted.store(body.contains(r#""v":"3""#), SeqCst);
+                Reply::empty(204)
+            }
+            ("PUT", _) => Reply::empty(204),
+            ("DELETE", _) => Reply::empty(204),
+            ("GET", p) if p.starts_with("/act/confrgr") => {
+                Reply::json(200, json!({"n": if regranted.load(SeqCst) { "2" } else { "1" }}))
+            }
+            ("GET", p) if p.starts_with("/act/confrgd1") => Reply::json(200, json!({"saw": "yes"})),
+            ("GET", p) if p.starts_with("/act/confsub") => Reply::json(200, json!({"fired": "yes"})),
+            _ => problem(404, "not-found"),
+        }
+    })
+}
+
+#[test]
+fn leftover_registrations_and_grants_are_deleted() {
+    // (check, verdict against this server, subscriptions or grants it creates)
+    let cases = [
+        ("AUTHZ/SUBREG-HIDDEN", "PASS", 1),
+        ("REG/SUBSCRIPTION-FIRES", "PASS", 1),
+        ("AUTHZ/SUBDELIVER-REVOKE", "PASS", 1),
+        ("AUTHZ/SUBDELIVER-DELETE", "PASS", 2),
+        ("AUTHZ/DELEG-GRANT-NOT-YOURS", "FAIL", 1),
+        ("AUTHZ/DELEG-PREFIXES-REFUSED", "PASS", 1),
+    ];
+    let mut wrong = Vec::new();
+    for (id, want, creates) in cases {
+        let state: Arc<Mutex<Leftovers>> = Arc::default();
+        let srv = leftover_server(state.clone());
+        let env = [("RESTACT_CONFORMANCE_TOKEN", "conf-tok"), ("RESTACT_TOKEN_GROUPS", "groups-tok")];
+        let r = compose_run_with(&srv, id, &env);
+        assert_eq!(r.tag(id), want, "{}", r.dump());
+        let st = state.lock().unwrap();
+        assert_eq!(st.created.len(), creates, "{id}: {}", r.dump());
+        if !st.live.is_empty() {
+            let left: Vec<&str> = st.live.iter().map(|(item, _)| item.as_str()).collect();
+            wrong.push(format!("{id} ({want}) left {left:?}"));
         }
     }
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));

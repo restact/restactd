@@ -1044,14 +1044,31 @@ fn timeout_tool_error(err: &anyhow::Error) -> CallToolResult {
     result
 }
 
+/// The tool error for a request whose URL is over the limit, naming the field to shorten instead of showing
+/// an opaque transport failure.
+pub(crate) fn target_too_long(e: &restact::cmdargs::TargetTooLong, title: &str) -> CallToolResult {
+    let detail = e.to_string();
+    let mut result = CallToolResult::structured_error(json!({
+        "title": title,
+        "detail": detail,
+        "field": e.field.as_ref().map(|(name, _)| name),
+    }));
+    result.content = vec![ContentBlock::text(detail)];
+    result
+}
+
 /// A host call that failed before an HTTP answer. A deadline overrun
 /// (`RESTACT_MCP_REQUEST_TIMEOUT_SECS`) is a TOOL error that says it timed out, so an
-/// agent can tell "the host is slow" from "the bridge broke"; anything else stays the
+/// agent can tell "the host is slow" from "the bridge broke". So are a request whose URL is over the limit and
+/// a refused route, which are the caller's to change; anything else stays the
 /// protocol-level `host call failed`. An over-cap body (`BodyTooLarge`) falls to that too,
 /// worded neutrally; the inline data paths use `inline_failure` instead.
 pub(crate) fn host_failure(err: anyhow::Error) -> Result<CallToolResult, McpError> {
     if err.downcast_ref::<restact::host::RequestTimedOut>().is_some() {
         return Ok(timeout_tool_error(&err));
+    }
+    if let Some(over) = err.downcast_ref::<restact::cmdargs::TargetTooLong>() {
+        return Ok(target_too_long(over, "request too long"));
     }
     // A route the safe builder refused is the caller's input, not a server fault: a tool
     // error the model can read.
@@ -1882,10 +1899,10 @@ pub(crate) fn json_success_result(body: Value) -> CallToolResult {
 
 /// How a successful host body is presented, by media type (ADR-0153 over HTTP). Over HTTP an
 /// undeclared verb body arrives as `application/octet-stream`, indistinguishable from a declared
-/// one, so both are classified by content (SPEC-GAPS (l)).
+/// one, so both are treated alike: neither is JSON (SPEC-GAPS (l)).
 pub(crate) enum Body<'a> {
-    /// Parsed JSON; `text` is the body exactly as received, `mime` the Content-Type verbatim (`None` when undeclared).
-    Json { text: &'a str, value: Value, mime: Option<&'a str> },
+    /// Parsed JSON; `text` is the body exactly as received, `mime` the Content-Type verbatim.
+    Json { text: &'a str, value: Value, mime: &'a str },
     /// UTF-8 text; `mime` is the response's Content-Type verbatim, `None` when undeclared.
     Text { text: &'a str, mime: Option<&'a str> },
     /// Everything else: `essence` is the lowercased media type (`None` when undeclared), `mime`
@@ -1898,7 +1915,8 @@ pub(crate) fn classify_body<'a>(bytes: &'a [u8], content_type: Option<&'a str>) 
     let essence = declared
         .map(|c| c.split(';').next().unwrap_or("").trim().to_ascii_lowercase())
         .filter(|e| !e.is_empty() && e != "application/octet-stream");
-    let is_json = essence.as_deref().is_none_or(|e| e == "application/json" || e.ends_with("+json"));
+    let is_json =
+        essence.as_deref().is_some_and(|e| matches!(e, "application/json" | "text/json") || e.ends_with("+json"));
     let textual = essence.as_deref().is_none_or(|e| {
         e.starts_with("text/")
             || is_json
@@ -1909,7 +1927,7 @@ pub(crate) fn classify_body<'a>(bytes: &'a [u8], content_type: Option<&'a str>) 
     let mime = declared.filter(|_| essence.is_some());
     if textual {
         if let Ok(text) = std::str::from_utf8(bytes) {
-            if is_json {
+            if let Some(mime) = mime.filter(|_| is_json) {
                 if let Ok(value) = crate::mcp::strict_json::from_slice(bytes) {
                     return Body::Json { text, value, mime };
                 }
@@ -2629,6 +2647,32 @@ mod tests {
     }
 
     const VERB_COND: &str = "verb-conditional-requests";
+
+    /// The bridge's own keys that overwrite a `meta` member of the same name.
+    const REPLACED: [&str; 5] = ["`reachable`", "`policyUnreadable`", "`propsUnreadable`", "`source`", "`etags`"];
+
+    fn names_the_replaced_members(text: &str) -> bool {
+        text.contains("replace") && text.contains("meta") && REPLACED.iter().all(|k| text.contains(k))
+    }
+
+    #[test]
+    fn get_verb_is_documented_with_its_facet_keys_and_the_members_it_replaces() {
+        let cat = build_catalog_with_gates(&[hd(0, "default", &conditional_doc())], false, &all_open());
+        let tool = find_tool(&cat, "get_verb").description.as_deref().unwrap();
+        for token in ["`policyFacet`", "`propsFacet`", "`data-properties`"] {
+            assert!(tool.contains(token), "the description does not name {token}: {tool}");
+        }
+        assert!(tool.split(". ").any(names_the_replaced_members), "no sentence says what is replaced: {tool}");
+
+        let readme = include_str!("../../docs/mcp/README.md");
+        assert!(
+            readme
+                .split("\n\n")
+                .any(|p| ["`policyFacet`", "`propsFacet`", "`data-properties`"].iter().all(|k| p.contains(k))),
+            "the README does not say where the facet reads land"
+        );
+        assert!(readme.split("\n\n").any(names_the_replaced_members), "the README does not say what is replaced");
+    }
 
     fn conditional_doc() -> DiscoveryDoc {
         doc_with_features(&["data-plane", "code-management", "conditional-requests", VERB_COND, "object-query"])
@@ -4046,7 +4090,7 @@ mod tests {
         );
 
         // JSON object, non-object JSON, duplicate keys, unparseable JSON.
-        for ct in ["application/json", "application/problem+json; charset=utf-8"] {
+        for ct in ["application/json", "Text/JSON; x=1", "application/problem+json; charset=utf-8"] {
             let r = body_result(b"{ \"a\" : 1 }", Some(ct), URI);
             assert_eq!((only_text(&r), &r.structured_content), ("{ \"a\" : 1 }", &Some(json!({"a": 1}))), "{ct}");
         }
@@ -4062,10 +4106,10 @@ mod tests {
             }
         }
 
-        // Undeclared content-type classification & never wraps in $raw.
+        // An undeclared type is never JSON, and nothing wraps in $raw.
         for ct in [None, Some("application/octet-stream"), Some("Application/Octet-Stream; x=1"), Some("")] {
-            let rj = body_result(br#"{"a":1}"#, ct, URI);
-            assert_eq!((only_text(&rj), &rj.structured_content), (r#"{"a":1}"#, &Some(json!({"a": 1}))));
+            let rj = body_result(br#"{"a":"\u0062ad"}"#, ct, URI);
+            assert_eq!((only_text(&rj), &rj.structured_content), (r#"{"a":"\u0062ad"}"#, &None), "{ct:?}");
             let rt = body_result(b"hello", ct, URI);
             assert_eq!((only_text(&rt), &rt.structured_content), ("hello", &None));
             assert_blob(&body_result(PNG, ct, URI), PNG, "application/octet-stream");
@@ -4085,7 +4129,12 @@ mod tests {
         assert_eq!((rp.is_error, rp.content[1].as_text().unwrap().text.as_str()), (Some(true), "plain"));
         let rb = object_output_result(PNG, Some("image/png"), "demo:x");
         assert_eq!(rb.content[1].as_text().unwrap().text, format!("{} bytes of image/png", PNG.len()));
-        let rraw = object_output_result(br#"{"$raw": "x"}"#, None, "demo:x");
+        for ct in [None, Some("application/octet-stream")] {
+            let r = object_output_result(br#"{"a":1}"#, ct, "demo:x");
+            assert_eq!((r.is_error, &r.structured_content), (Some(true), &None), "{ct:?}");
+            assert_eq!(r.content[1].as_text().unwrap().text, r#"{"a":1}"#, "{ct:?}");
+        }
+        let rraw = object_output_result(br#"{"$raw": "x"}"#, Some("application/json"), "demo:x");
         assert_ne!(rraw.is_error, Some(true));
         assert_eq!(rraw.structured_content, Some(json!({"$raw": "x"})));
         let rok = object_output_result(b"{ \"a\": 1 }", Some("application/json"), "demo:x");

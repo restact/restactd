@@ -11,7 +11,7 @@ use std::net::{TcpListener, TcpStream};
 use std::path::Path;
 use std::process::{Command, ExitStatus, Stdio};
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use restactd::site_checks::{Hook, Preparation, PrepareCall, Scope, SiteResult, Skip};
 use restactd::{HostBuilder, NativeCtx, NativeVerbSpec, Policy, VerbKind};
@@ -242,38 +242,74 @@ fn put(port: u16, path: &str) -> u16 {
     raw.split_whitespace().nth(1).and_then(|c| c.parse().ok()).unwrap_or(0)
 }
 
-/// Run `cell` with the environment that selects `store`, or say why it cannot.
-fn on_store(store: Backing, cell: impl FnOnce(&[(&str, &str)])) {
+/// A database of its own on the server of `base`, dropped with this value.
+struct ScratchDb {
+    base: String,
+    name: String,
+    url: String,
+}
+
+impl ScratchDb {
+    fn create(base: &str, case: &str) -> Self {
+        let nanos = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_nanos());
+        let name = format!("site_checks_{case}_{}_{nanos}", std::process::id());
+        let authority = base.find("://").expect("a database URL") + 3;
+        let slash = authority + base[authority..].find('/').expect("the URL names a database");
+        let query = base[slash..].find('?').map_or("", |i| &base[slash + i..]);
+        let db = Self { base: base.into(), url: format!("{}/{name}{query}", &base[..slash]), name };
+        let out = db.psql(&format!("CREATE DATABASE {}", db.name));
+        assert!(out.status.success(), "create a database: {}", String::from_utf8_lossy(&out.stderr));
+        db
+    }
+
+    fn psql(&self, sql: &str) -> std::process::Output {
+        Command::new("psql").args(["-X", "-q", "-c", sql, &self.base]).output().expect("psql on PATH")
+    }
+}
+
+impl Drop for ScratchDb {
+    fn drop(&mut self) {
+        let _ = self.psql(&format!("DROP DATABASE IF EXISTS {} WITH (FORCE)", self.name));
+    }
+}
+
+/// A host on one store. The host stops before its database is dropped.
+struct StoreHost {
+    _host: KillOnDrop,
+    port: u16,
+    _db: Option<ScratchDb>,
+}
+
+/// Start `case` on `store`, or say why this run cannot.
+fn serving_on(store: Backing, dir: &Path, case: &str) -> Option<StoreHost> {
     let url = std::env::var("RESTACT_DATABASE_URL").unwrap_or_default();
     if matches!(store, Backing::Postgres) && (!cfg!(feature = "postgres") || url.is_empty()) {
         assert!(std::env::var_os("RESTACT_TEST_REQUIRE_PG").is_none(), "needs --features postgres and a database");
         eprintln!("SKIP: no PostgreSQL (--features postgres and RESTACT_DATABASE_URL)");
-        return;
+        return None;
     }
-    let env: &[(&str, &str)] = match store {
+    // One database per host: another test's holds a different identity key or mode, which refuses the boot.
+    let db = matches!(store, Backing::Postgres).then(|| ScratchDb::create(&url, case));
+    let env: Vec<(&str, &str)> = match (store, &db) {
         // An empty value reads as unset.
-        Backing::Memory => &[("RESTACT_DATA_DIR", "")],
-        Backing::File => &[],
-        Backing::Postgres => &[
-            ("RESTACT_DATABASE_URL", &url),
-            ("RESTACT_PG_ALLOW_PLAINTEXT", "1"),
-            // Two hosts share the database and not the identity key.
-            ("RESTACT_IDENTITY_DISCLOSE_REAL", "1"),
-        ],
+        (Backing::Memory, _) => vec![("RESTACT_DATA_DIR", "")],
+        (_, Some(db)) => vec![("RESTACT_DATABASE_URL", &db.url), ("RESTACT_PG_ALLOW_PLAINTEXT", "1")],
+        (_, None) => vec![],
     };
-    cell(env);
+    let (host, port) = serving(dir, case, false, &env);
+    Some(StoreHost { _host: host, port, _db: db })
 }
 
 /// An unchecked host gives the object; the checked one refuses the same read.
-fn judged_object(dir: &Path, case: &str, env: &[(&str, &str)]) {
+fn judged_object(dir: &Path, case: &str, store: Backing) {
     for (case, want) in [("none", 200), (case, 422)] {
         let dir = dir.join(case);
         std::fs::create_dir(&dir).unwrap();
-        let (_host, port) = serving(&dir, case, false, env);
-        // A database outlives the run.
-        let path = format!("/act/zq-obj/{case}-{}", std::process::id());
+        let Some(host) = serving_on(store, &dir, case) else { return };
+        let port = host.port;
+        let path = format!("/act/zq-obj/{case}");
         let status = put(port, &path);
-        assert!(status == 201 || status == 204, "{case}: PUT answered {status}");
+        assert_eq!(status, 201, "{case}: PUT answered {status}");
         let (status, body) = get(port, &path);
         assert_eq!(status, want, "{case}: {body}");
         assert_eq!(body.contains("kumquat"), want == 200, "{case}: {body}");
@@ -286,15 +322,15 @@ fn judged_object(dir: &Path, case: &str, env: &[(&str, &str)]) {
 
 /// An unchecked host lists the object's values; the checked one names the object without them and matches no
 /// filter on them.
-fn judged_listing(dir: &Path, case: &str, env: &[(&str, &str)]) {
+fn judged_listing(dir: &Path, case: &str, store: Backing) {
     for (case, shown) in [("none", true), (case, false)] {
         let dir = dir.join(case);
         std::fs::create_dir(&dir).unwrap();
-        let (_host, port) = serving(&dir, case, false, env);
-        // A database outlives the run.
-        let prefix = format!("zq-obj/{case}-{}-listed/", std::process::id());
+        let Some(host) = serving_on(store, &dir, case) else { return };
+        let port = host.port;
+        let prefix = format!("zq-obj/{case}-listed/");
         let status = put(port, &format!("/act/{prefix}a"));
-        assert!(status == 201 || status == 204, "{case}: PUT answered {status}");
+        assert_eq!(status, 201, "{case}: PUT answered {status}");
         let listed = |query: &str| {
             let (status, body) = get(port, &format!("/act?prefix={prefix}&{query}"));
             assert_eq!(status, 200, "{case} {query}: {body}");
@@ -415,8 +451,8 @@ fn probe(case: &str, cell: &Cell) {
                 }
             }
         }
-        Cell::JudgedObject { store } => on_store(*store, |env| judged_object(dir, case, env)),
-        Cell::JudgedListing { store } => on_store(*store, |env| judged_listing(dir, case, env)),
+        Cell::JudgedObject { store } => judged_object(dir, case, *store),
+        Cell::JudgedListing { store } => judged_listing(dir, case, *store),
         Cell::Call { isolated, worker_registers } => {
             if *worker_registers {
                 std::fs::write(dir.join(IN_WORKER), b"").unwrap();

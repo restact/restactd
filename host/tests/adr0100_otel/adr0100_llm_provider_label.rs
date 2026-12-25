@@ -16,10 +16,11 @@
 #![cfg(feature = "otel")]
 use crate::c8_support;
 use crate::c9_host;
+use crate::localhost_upstream::{has_ipv6_loopback, LocalhostUpstream};
 use crate::otlp_stub;
 
 use std::io::{Read, Write};
-use std::net::{TcpListener, ToSocketAddrs as _};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, TcpStream};
 
 use c8_support::{base_env, bearer, deploy_js_llm, send, start_js_host};
 use c9_host::{named, stop_and_collect};
@@ -29,44 +30,22 @@ const PROVIDER_KEY: &str = "restact.llm.provider";
 const PROVIDER: &str = "anthropic-messages/v1";
 const MODEL: &str = "claude-3-5-sonnet";
 
-/// A loopback upstream on the first address `localhost` resolves to, answering every request
-/// with `reply` until the test process ends.
-fn upstream(reply: String) -> u16 {
-    let addr = "localhost:0".to_socket_addrs().expect("resolve localhost").next().expect("an address");
-    let listener = TcpListener::bind(addr).expect("bind the upstream stub");
-    let port = listener.local_addr().expect("addr").port();
-    std::thread::spawn(move || {
-        for conn in listener.incoming() {
-            let Ok(mut sock) = conn else { continue };
-            let mut data = Vec::new();
-            let mut buf = [0u8; 16384];
-            loop {
-                let text = String::from_utf8_lossy(&data).to_string();
-                if let Some(end) = text.find("\r\n\r\n") {
-                    let len: usize = text[..end]
-                        .lines()
-                        .find_map(|l| {
-                            let (k, v) = l.split_once(':')?;
-                            k.trim().eq_ignore_ascii_case("content-length").then(|| v.trim().parse().ok())?
-                        })
-                        .unwrap_or(0);
-                    if data.len() >= end + 4 + len {
-                        break;
-                    }
-                }
-                match sock.read(&mut buf) {
-                    Ok(0) | Err(_) => break,
-                    Ok(n) => data.extend_from_slice(&buf[..n]),
-                }
-            }
-            if data.is_empty() {
-                continue;
-            }
-            let _ = sock.write_all(reply.as_bytes());
-            let _ = sock.flush();
-        }
-    });
-    port
+/// The host resolves `localhost` itself, so the upstream must answer whichever loopback address it dials.
+#[test]
+fn the_upstream_answers_on_both_loopback_addresses() {
+    let up = LocalhostUpstream::start("HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".into());
+    let mut addrs: Vec<IpAddr> = vec![Ipv4Addr::LOCALHOST.into()];
+    if has_ipv6_loopback() {
+        addrs.push(Ipv6Addr::LOCALHOST.into());
+    }
+    for (i, addr) in addrs.iter().enumerate() {
+        let mut sock = TcpStream::connect((*addr, up.port)).unwrap_or_else(|e| panic!("dial {addr}: {e}"));
+        sock.write_all(b"GET / HTTP/1.1\r\nHost: localhost\r\n\r\n").expect("send");
+        let mut answer = String::new();
+        sock.read_to_string(&mut answer).expect("read");
+        assert!(answer.starts_with("HTTP/1.1 200 OK"), "{addr}: {answer}");
+        assert_eq!(up.requests().len(), i + 1, "{addr}: every request is recorded");
+    }
 }
 
 fn put_json(base: &str, tok: &str, path: &str, body: &serde_json::Value) {
@@ -93,10 +72,11 @@ fn llm_metrics_carry_the_registered_provider_and_never_the_model() {
     let reply_body = format!(
         r#"{{"content":[{{"type":"text","text":"hello"}}],"model":"{MODEL}","stop_reason":"end_turn","usage":{{"input_tokens":5,"output_tokens":3}}}}"#
     );
-    let port = upstream(format!(
+    let port = LocalhostUpstream::start(format!(
         "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{reply_body}",
         reply_body.len()
-    ));
+    ))
+    .port;
     let secrets = tempfile::tempdir().expect("secrets dir");
     {
         use std::os::unix::fs::PermissionsExt as _;

@@ -5,9 +5,13 @@
 pub(crate) mod stub;
 
 mod binding_default;
+mod coupled_grantee;
 mod dot_segments;
 mod draft_rule_checks;
 mod prefix_checks;
+mod read_tier;
+mod registration_checks;
+mod reserved_segments;
 mod runner_contract;
 mod setup_fixtures;
 mod src_layout;

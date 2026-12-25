@@ -84,8 +84,8 @@ response or a record.
 
 The declared type decides what is JSON (restact/restact#375). A result with no declared type is not JSON: `value` is
 `None` and `strings` holds the text as written, never its decoded strings. A script that declares no type is declared
-`application/json` (ADR-0198), so it is parsed. The `/mcp` facet still reads JSON out of an undeclared result for its
-client, until https://github.com/restact/restactd/issues/2472.
+`application/json` (ADR-0198), so it is parsed. The `/mcp` facet follows the same rule
+(ADR-0153).
 
 `strings` of a JSON result lists strings and member names depth first, each name before its value, members in name order.
 A check sees the parameters of the declared `produces` in the media type. A preparation's predicate sees the parsed value
@@ -191,8 +191,7 @@ Differences from restact-js, all deliberate:
 
 - **HTTP API:** a covered address can answer `422 result-refused`; D9 and D11 change two response fields. Nothing is
   advertised, by contract.
-- **MCP facet:** a refusal is a tool error with the same code. `get_object` sets the request deadline around its read; for a result with no declared
-  type see https://github.com/restact/restactd/issues/2472.
+- **MCP facet:** a refusal is a tool error with the same code. `get_object` sets the request deadline around its read.
 - **`restact` and `restact mcp`:** no change. The bridge passes on a code it does not know.
 - **Plugins:** the embed-host sheet gains the API, the client error-code sheet and the host config sheet one line each.
 
