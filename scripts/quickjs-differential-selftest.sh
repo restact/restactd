@@ -148,6 +148,14 @@ d="$tmp/n11"; fxn "$d" 0 control_calls 0:100000000:100000000 7:101000000:1000000
 check "only the patched side has a majority: fail" 1 'offset 0: 1 of 3 pristine and 3 of 3 patched' "$d" $none
 d="$tmp/n12"; fxn "$d" 0 control_calls 0:100000000:100000000 7:100000000:101000000 14:100000000:102000000
 check "only the pristine side has a majority: fail" 1 'offset 0: 3 of 3 pristine and 1 of 3 patched' "$d" $none
+d="$tmp/n13"; fxn "$d" 0 control_calls 0:100000000:102400000 7:100000000:100000000 14:100000000:100000000
+check "a patched figure 2.4% above the highest pristine one, at one count of three: pass" 0 '0:3/2' "$d" $none
+d="$tmp/n14"; fxn "$d" 0 control_calls 0:100000000:102600000 7:100000000:100000000 14:100000000:100000000
+check "a patched figure 2.6% above the highest pristine one, at one count of three: fail" 1 'changed \(offset 0: the highest patched figure is 2\.60% above' "$d" $none
+check "the environment cannot loosen the control maximum" 1 'the highest patched figure is 2\.60% above' "$d" $none CONTROL_MAX_PCT=50
+d="$tmp/n15"; fxn "$d" 0 control_calls 0:110000000:110000000 7:100000000:100000000 14:100000000:100000000
+fxn "$d" 16 control_calls 0:100000000:110000000 7:100000000:100000000 14:100000000:100000000
+check "the control maximum is judged at each offset: fail" 1 'changed \(offset 16: the highest patched figure is 10\.00% above' "$d" $none
 d="$tmp/n5"; fxn "$d" 0 control_calls 0:87203306:87203441; fxn "$d" 16 control_calls 0:87203306:87754526
 check "a control with a common figure at one offset of two: fail, naming the other" 1 'changed \(offset 16: 0 of 1 pristine and 0 of 1 patched figures have an equal\)$' "$d" $none
 d="$tmp/n6"; fxn "$d" 0 row_a/2047 0:1000000:1025000 7:1000000:1019000 14:1000000:1018000

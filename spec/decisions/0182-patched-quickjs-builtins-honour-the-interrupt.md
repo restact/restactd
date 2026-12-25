@@ -294,6 +294,9 @@ empty arena counts as live, so the collection trigger and the out-of-memory boun
 Approved by Christopher Byrd, 2026-12-24: the controls and the `json_parse` rows are measured over 32 counts of added
 names, a control matches by the majority of its figures, and the limit of `json_parse/2047` and `/2049` is 2.5% (was 2.4%).
 
+Approved by Christopher Byrd, 2026-12-24: a control also fails when its highest patched figure at an offset is more than 2.5%
+above the highest pristine one, because the majority rule alone passes a cost that shows at fewer than half of the name counts.
+
 ## Alternatives considered
 
 - **The series only, with the tree generated into `target/` at build time.** Smallest footprint and integrity by
@@ -351,8 +354,8 @@ names, a control matches by the majority of its figures, and the limit of `json_
   side's median fuel and gates (patched minus pristine) over pristine. The sides are not paired (uncorrelated at one offset),
   and the offsets stay contiguous because pristine costs more at odd multiples of 16. `QUICKJS_DIFF_OFFSETS` sets the list; a
   control must match at every offset: more than half of each side's figures over the name counts equal one of the other
-  side's to within 0.001%; the T5a correctness corpus runs once per runner. The rows the Approval section names but the list does
-  not (`bigint_parse_hex/16`, `map_has_short_keys` at every size, `map_has_string/16`, `string_trim_both_run/16`,
+  side's to within 0.001%, and the highest patched figure is at most 2.5% above the highest pristine one; the T5a correctness
+  corpus runs once per runner. The rows the Approval section names but the list does not (`bigint_parse_hex/16`, `map_has_short_keys` at every size, `map_has_string/16`, `string_trim_both_run/16`,
   `ab_resize/2047` and `/2049`, `ta_copywithin/2047` and `/2049`, `ab_transfer/2047` and `/2049`) sit within the default
   budget.
 - The hash tables use a per-runtime key (Amendment, 2026-12-09), so fuel varies by a few steps between runs and results do

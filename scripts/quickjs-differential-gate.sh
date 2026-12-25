@@ -9,13 +9,15 @@
 # per-side median fuel over the offsets and name counts, against its budget (2%, 2.5% for /16, 3% for COST_EXCEPTIONS rows and
 # regexp_replace_delete, or its limit in EXCEPTION_LIMITS). A control moves between a few exact figures with the names made
 # before it, so at every offset more than half of each side's figures must have an equal, within CONTROL_TOLERANCE_PCT, among
-# the other side's. A row on one side only, a repeated one and a figure that is not a positive whole number fail.
+# the other side's, and the highest patched figure may be at most CONTROL_MAX_PCT above the highest pristine one. A row on one side only, a repeated one and a figure that is not a positive whole number fail.
 # QUICKJS_DIFF_EXCEPTION_LIMITS replaces the list (the self-test).
 set -euo pipefail
 dir="${1:?usage: quickjs-differential-gate.sh DIR}"
 # Fuel counts wasm instructions, so a control's figure is exact, but the allocator patch 0020 moves the arena rebuilds its
 # setup pays (63 fuel of 108M); a poll in a control would be far above it. Fixed, so no environment can loosen it.
 CONTROL_TOLERANCE_PCT=0.001
+# The majority alone passes a cost that shows at fewer than half of the name counts (ADR-0182, Approval). Fixed as well.
+CONTROL_MAX_PCT=2.5
 
 # The named rows, their medians and their causes are in ADR-0182 (Consequences and Approval).
 EXCEPTION_LIMITS="${QUICKJS_DIFF_EXCEPTION_LIMITS-proxy_own_keys_non_extensible/16=3.0 proxy_own_keys/16=2.6 json_parse/2047=2.5 json_parse/2049=2.5 json_parse/100000=2.7 string_trim_few/2047=2.1 string_trim_few/2049=2.1 string_trim_few/100000=2.1 string_is_well_formed/16=2.6}"
@@ -46,20 +48,22 @@ for pa in "$dir"/cost-patched-*.tsv; do
 done
 [ "$pairs" -gt 0 ] || { echo "quickjs-differential: no cost tables in $dir" >&2; exit 1; }
 
-awk -F'\t' -v tol="$CONTROL_TOLERANCE_PCT" -v exc="${COST_EXCEPTIONS:-^$}" -v named="$EXCEPTION_LIMITS" -v pairs="$pairs" '
+awk -F'\t' -v tol="$CONTROL_TOLERANCE_PCT" -v top="$CONTROL_MAX_PCT" -v exc="${COST_EXCEPTIONS:-^$}" -v named="$EXCEPTION_LIMITS" -v pairs="$pairs" '
   function sortv(v, m,   j, q, x) { for (j = 2; j <= m; j++) { x = v[j]; for (q = j - 1; q >= 1 && v[q] > x; q--) v[q + 1] = v[q]; v[q + 1] = x } }
   function med(v, m) { return (m % 2) ? v[(m + 1) / 2] : (v[m / 2] + v[m / 2 + 1]) / 2 }
   function pct(pr, pa) { return pr > 0 ? (pa - pr) * 100 / pr : (pa > 0 ? 100 : 0) }
   function abs(x) { return x < 0 ? -x : x }
   BEGIN { n = split(named, e, " "); for (i = 1; i <= n; i++) { split(e[i], kv, "="); lim[kv[1]] = kv[2] } }
   # why control NAME (m figures a side) changed, or "": judged at each offset over its name counts; tally says how many matched
-  function control(name, m,   i, o, j, q, k, x, y, a, b, why) {
+  function control(name, m,   i, o, j, q, k, x, y, a, b, hr, ha, why) {
     tally = ""
     for (i = 1; i <= noffs; i++) {
       o = offlist[i]
-      k = a = b = 0
+      k = a = b = hr = ha = 0
       for (j = 1; j <= m; j++) if (at[name, j] == o) {
         k++; x = y = 0
+        if (pr[name, j] > hr) hr = pr[name, j]
+        if (pa[name, j] > ha) ha = pa[name, j]
         for (q = 1; q <= m; q++) if (at[name, q] == o) {
           if (abs(pct(pr[name, j], pa[name, q])) <= tol) x = 1
           if (abs(pct(pr[name, q], pa[name, j])) <= tol) y = 1
@@ -68,6 +72,7 @@ awk -F'\t' -v tol="$CONTROL_TOLERANCE_PCT" -v exc="${COST_EXCEPTIONS:-^$}" -v na
       }
       tally = tally " " o ":" a "/" b
       if (2 * a <= k || 2 * b <= k) why = why " (offset " o ": " a " of " k " pristine and " b " of " k " patched figures have an equal)"
+      if (pct(hr, ha) > top) why = why sprintf(" (offset %s: the highest patched figure is %.2f%% above the highest pristine one)", o, pct(hr, ha))
     }
     return why
   }
