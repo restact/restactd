@@ -9569,6 +9569,68 @@ mod tool_name_pin_tests {
 }
 
 #[cfg(test)]
+mod stalled_listener_tests {
+    use super::*;
+    use crate::mcp::listen::{MAX_LISTENERS, SEND_TIMEOUT};
+    use rmcp::ServiceExt as _;
+    use std::time::Duration;
+    use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader};
+
+    /// A client that stops reading loses its stream after `SEND_TIMEOUT`, and delays no notify.
+    #[tokio::test(start_paused = true)]
+    async fn a_listener_that_stops_reading_frees_its_slot_after_the_send_timeout() {
+        let server = BridgeServer::new(
+            vec![HostClient::new("http://127.0.0.1:1", None).unwrap()],
+            vec!["default".to_string()],
+            false,
+            true,
+            true,
+            None,
+            vec![None],
+            vec![true],
+            crate::mcp::foreign::ForeignActions::Allow,
+        );
+        let listeners = server.listeners.clone();
+        // Every slot but one, so `is_full` says whether the stream under test still holds its own.
+        let _others: Vec<_> = (1..MAX_LISTENERS).filter_map(|_| listeners.acquire()).collect();
+
+        // Smaller than one notification, so the first one the client does not read blocks.
+        let (client, served) = tokio::io::duplex(64);
+        let running = tokio::spawn(async move { server.serve(served).await.unwrap().waiting().await });
+        let (read, mut write) = tokio::io::split(client);
+        let listen = serde_json::json!({"jsonrpc": "2.0", "id": 1, "method": "subscriptions/listen", "params": {
+            "_meta": {
+                "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+                "io.modelcontextprotocol/clientCapabilities": {},
+                "io.modelcontextprotocol/clientInfo": {"name": "stalled", "version": "0"},
+            },
+            "notifications": {"toolsListChanged": true},
+        }});
+        write.write_all(format!("{listen}\n").as_bytes()).await.unwrap();
+        let mut read = BufReader::new(read);
+        let mut ack = String::new();
+        tokio::time::timeout(Duration::from_secs(1), read.read_line(&mut ack)).await.unwrap().unwrap();
+        assert!(ack.contains("notifications/subscriptions/acknowledged"), "{ack}");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        assert!(listeners.is_full(), "the stream holds the last slot");
+
+        // The client reads nothing from here on.
+        let stalled_at = tokio::time::Instant::now();
+        for _ in 0..3 {
+            listeners.notify_tools_list_changed();
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(stalled_at.elapsed(), Duration::from_millis(30), "notify waited on the stream");
+        tokio::time::sleep_until(stalled_at + SEND_TIMEOUT - Duration::from_millis(100)).await;
+        assert!(listeners.is_full(), "the stream was dropped before SEND_TIMEOUT");
+        tokio::time::sleep_until(stalled_at + SEND_TIMEOUT + Duration::from_millis(100)).await;
+        assert!(!listeners.is_full(), "the stalled stream still holds its slot");
+        listeners.notify_tools_list_changed();
+        running.abort();
+    }
+}
+
+#[cfg(test)]
 mod foreign_action_tests {
     use super::*;
     use crate::mcp::foreign::{
