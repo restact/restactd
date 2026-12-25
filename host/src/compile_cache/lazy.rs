@@ -303,10 +303,8 @@ impl LazyCompiler {
         self.prepare(*digest, deadline)
     }
 
-    /// A reload that [`Self::open_reload`] found no entry for: the compile is the shared ring item for the sha, run
-    /// in `key`'s turn. Only the waiter that runs it calls `load`, once it has the slot, so the others hold no bytes;
-    /// a read that fails is every waiter's answer. The run, when this caller had it, comes back to be finished once
-    /// the entry is cached.
+    /// A reload that [`Self::open_reload`] found no entry for: the sha's shared ring item, run in `key`'s turn. The
+    /// run, when this caller had it, comes back to be finished once the entry is cached.
     pub(crate) fn compile_reload(
         &self,
         mut probe: Probe,
