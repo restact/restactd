@@ -319,16 +319,6 @@ on a host without one, object creation stays unbounded (R8).
   `make plugins-check`.
 - **Downstream.** An embedder sees no change until it sets `RESTACT_QUOTA_OBJECTS`.
 
-## Testing
-
-Store tests on memory, filesystem and PostgreSQL: creation, update, delete credit, ownerless and
-internal rows, the cap, whole-batch refusal, the owner move, the race at `cap - 1` (filesystem with
-two store handles on one directory; PostgreSQL with two connections), and the filesystem recount
-after a tampered or missing counts file. Host tests on both executor backends for every creating
-site, the charged principal per row of D1's table, the hidden-object answer, the order against the
-ancestry probe, the configuration values, and the worker hand-over. `scripts/quota-test.sh` gains
-an objects leg on both backends, including a restart on the same data directory.
-
 ## Residual risk
 
 - **R1, filesystem overcount.** A crash, or a worker killed during its commit, overcounts the owner
@@ -349,21 +339,6 @@ an objects leg on both backends, including a restart on the same data directory.
 - **R8, off by default.** A host whose operator never sets the variable has no object bound, and
   H3 and H4b stay as ADR-0118 left them there. The configuration guide and the production
   checklist tell operators of hosts with untrusted callers to set it.
-
-## Implementation plan
-
-1. Tests first for the store layer (memory, filesystem, PostgreSQL), then the store layer: the
-   derived count, the cap and its typed refusal, the batch check, the owner move, the filesystem
-   lock, counts file and boot recount, the migration, the reset.
-2. Tests first for the host, then the wiring: the variable and its boot refusal, the worker
-   hand-over, the advisory check in `admit_creation`, the `quota` mapping at every site, the commit
-   refusal, the hidden-object answer, reown's owner move, the posture line.
-3. Documentation: `docs/configuration.md` (the quota table, the security notes, the production
-   checklist, each suggesting 10000 for a host with untrusted callers), the plugin cheat-sheets,
-   the changelog.
-
-Each step is reviewed before the next. The secrets-mount ordering in D4 lands with or after
-restact#592.
 
 ## Details of the counting
 

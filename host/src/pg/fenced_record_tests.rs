@@ -20,6 +20,7 @@ use crate::http_verb::webhook::account_tests::lookup;
 use crate::quota::Quotas;
 use crate::store::{AclRecord, PropertyDefRecord, Store};
 use crate::telemetry::test_capture::CaptureLayer;
+use crate::tests::kill_on_drop::SpawnOwned as _;
 use crate::wasm_exec::invoke_http_tests::{guest, PLAIN};
 use crate::wasm_exec::webhook_account_tests::{served, Be, Rig};
 use crate::wasm_exec::{InvokeError, VerbKind};
@@ -240,7 +241,7 @@ fn refused_boot(host: &std::path::Path, scratch: &str, disclose: bool) -> String
     let mut child = cmd
         .stdout(std::process::Stdio::null())
         .stderr(std::fs::File::create(&log).expect("log file"))
-        .spawn()
+        .spawn_owned()
         .expect("spawn restactd");
     let end = std::time::Instant::now() + std::time::Duration::from_secs(60);
     let status = loop {

@@ -30,7 +30,7 @@ object caps do not see it.
    stores nothing. The owner is the new record's `owner`.
 3. **What creates.** Whether a write creates is decided from the STORED deployment record at the
    canonical route, never from the registry (which holds native verbs and can lag on PostgreSQL).
-   The creating writes are `POST /v1/modules` with no stored record at the route (including
+   The creating writes are `POST /act/modules` with no stored record at the route (including
    `If-None-Match: *`, wasm and script source alike, and an upload over a native route, which keeps that route's
    policy and so counts against the native route's owner, often `anonymous`, drawing on the shared anonymous count),
    and

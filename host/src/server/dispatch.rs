@@ -94,8 +94,11 @@ async fn list_objects_handler_inner(
             return resp;
         }
     };
+    // A listing that returns or filters on values a rule covers is for one caller (ADR-0221 D11).
+    let covered = (filter.is_some() || read_mask.is_some())
+        && state.site_checks.as_deref().is_some_and(|c| c.reaches_listing(prefix.as_deref().unwrap_or("")));
     let st = state.clone();
-    let resp = invoke::run_blocking_read(permit, move || {
+    let mut resp = invoke::run_blocking_read(permit, move || {
         list_objects_op(
             &st,
             &principal,
@@ -116,6 +119,9 @@ async fn list_objects_handler_inner(
             "",
         )
     });
+    if covered {
+        keep_from_shared_caches(&mut resp);
+    }
     access_log("GET", "/act", &who, resp.status());
     resp
 }

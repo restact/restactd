@@ -26,7 +26,7 @@ object in; lifecycle hooks (ADR-0039) already needed exactly this as a special c
 
 ## Decision
 
-A deploy-time, **callee-side opt-in**: `POST /v1/modules?…&runs_as=owner` (default `caller`;
+A deploy-time, **callee-side opt-in**: `POST /act/modules?…&runs_as=owner` (default `caller`;
 anything else `400`). A verb deployed with it executes with its **owner's authority** — setuid
 style: the owner, by deploying the flag, accepts that their code acts as them whenever policy
 admits an invocation.

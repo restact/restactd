@@ -18,7 +18,7 @@ A verb's declared call graph (`?calls=`, `DeployedVerb.allowed_calls`) is an exa
 checked deny-by-default at every `compose.invoke`. That makes *dynamic* dispatch inexpressible: a
 dispatcher must ask a **caller-chosen** destination's `:accept` before moving
 anything in, but it cannot declare every possible destination route up front. A client-side
-convention (the SPA asks `GET /v1/<dest>:accept` first) is skipped by a rogue client, so the check
+convention (the SPA asks `GET /act/<dest>:accept` first) is skipped by a rogue client, so the check
 must live verb-side.
 
 ## Decision

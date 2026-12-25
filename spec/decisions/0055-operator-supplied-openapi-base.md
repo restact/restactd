@@ -9,7 +9,7 @@ summary: >-
 
 ADR-0054 gave `/openapi.json` a generated OpenAPI 3.1 document of the server's live surface, but that
 document's `paths` are, by construction, ONLY deployed-verb routes — the SAME registry iteration
-discovery uses. The bare-object **data plane** (`GET`/`PUT`/`DELETE /v1/<obj>`, ADR-0023) has no
+discovery uses. The bare-object **data plane** (`GET`/`PUT`/`DELETE /act/<obj>`, ADR-0023) has no
 per-object schema anywhere: it is real REST, but the host has no registered notion of what properties
 an object "should" have, so there is nothing for a generator to iterate.
 
@@ -83,7 +83,7 @@ claiming capabilities the server doesn't grant.
 
 ## Consequences
 
-- `openapi_doc.rs` gains `load_openapi_base` (fallible loader) and `merge_openapi_base` (pure merge); `openapi_document` branches on `AppState::openapi_base`. A bad base file is fatal at startup. `.yaml`/`.yml` parses as YAML (`serde-saphyr`), else JSON. Against the `serde_yaml_ng` it replaced, `<<` merge keys now merge, a duplicate key is an error, `1_000` reads as 1000, `.inf`/`.nan` error, and `yes`/`no`/`on`/`off` stay strings.
+- `openapi_doc.rs` gains `load_openapi_base` (fallible loader) and `merge_openapi_base` (pure merge); `openapi_document` branches on `AppState::openapi_base`. A bad base file is fatal at startup. `.yaml`/`.yml` parses as YAML (`serde-saphyr`), else JSON. Against the `serde_yaml_ng` it replaced, `<<` merge keys now merge, a duplicate key is an error, `1_000` reads as 1000, `.inf`/`.nan` error, and `yes`/`no`/`on`/`off` stay strings. An integer outside 64 bits that fits in 128 is an error.
 - `openapi/examples/library.openapi.yaml` is a worked example, validated by `python3 openapi/scripts/validate.py`.
 - No WIT change, no x-restact schema change and no new discovery token: `/openapi.json` stays always-on ([ADR-0054](0054-discovery-advertised-openapi.md)); a base document changes what body it serves, not whether it is served.
 - The `restact-client` plugin skills lead with an OpenAPI-first rule (read the document right after discovery, before manual probing).

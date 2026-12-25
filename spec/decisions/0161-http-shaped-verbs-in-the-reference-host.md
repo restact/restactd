@@ -472,7 +472,7 @@ Several of the draft's rules meet the engine as it stands:
   - **The body cap.** `RESTACT_WEBHOOK_MAX_BODY_BYTES` (default 12 MiB, and an operator can only
     lower it) is step 1's limit. It bounds the content a MAC covers and the verb's input, not
     memory: the handler receives the body already buffered under the router-wide 12 MiB limit, which
-    is bounded as on every `/v1` route (one `RESTACT_MAX_INFLIGHT` permit per request, the byte budget
+    is bounded as on every `/act` route (one `RESTACT_MAX_INFLIGHT` permit per request, the byte budget
     of ADR-0165, and the body deadline, which cuts a slow body with `408` and returns the permit). Under
     authentication a delivery holds the anonymous shares of the slots and of the byte budget until its response
     head, also once its signature verifies, so a full share answers it `429 quota`
@@ -956,7 +956,7 @@ Several of the draft's rules meet the engine as it stands:
   deliveries hold every resolve permit, a delivery signed with a key just rotated on another node
   can be refused as a mismatch until the cached key expires. The sender's retry then verifies.
 - **The cost of a check.** An anonymous sender can make the host compute a MAC over up to 12 MiB per
-  request; the semaphore bounds the CPU and the request timeout the wait. Every `/v1` request may
+  request; the semaphore bounds the CPU and the request timeout the wait. Every `/act` request may
   carry 12 MiB; the byte budget of ADR-0165 bounds buffered bodies per node, whatever
   `RESTACT_MAX_INFLIGHT` and `RESTACT_REQUEST_TIMEOUT_MS` are.
 - **Portability.** A verb that deploys on a server that buffers the whole subtree may be refused

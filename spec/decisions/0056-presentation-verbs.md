@@ -8,7 +8,7 @@ summary: >-
 ## Context
 
 REST:ACT makes an application's **functionality** mutable by an untrusted client or agent: upload a
-sandboxed verb and a new function (`GET /v1/library:booksBySeries`) exists over HTTP — capability-
+sandboxed verb and a new function (`GET /act/library:booksBySeries`) exists over HTTP — capability-
 confined, fuel-metered, run-as-caller ([ADR-0003](0003-untrusted-upload-trust-model.md),
 [ADR-0008](0008-execution-identity-runs-as-caller.md), [ADR-0023](0023-object-data-capability.md)).
 It has had **no** answer for the **presentation layer**. A verb can rewrite the *data* a client
@@ -88,7 +88,7 @@ top-level view; a templated one (`library/book/{id}:detailView`) is a per-object
 client therefore has **no hard-coded knowledge of the application** — it builds its navigation and
 render targets from discovery, so deploying a new view verb makes a new view appear with **no client
 change**. This is the observable payoff: an agent changes both functionality (a new function/action)
-and presentation (a new view, or a new field in a view) purely by `POST /v1/modules`.
+and presentation (a new view, or a new field in a view) purely by `POST /act/modules`.
 
 ### Representation negotiation
 
@@ -113,6 +113,6 @@ object uses **two verb names** (`:detailView` and `:renderHTML`), or a bare-obje
 verbs, each `http_produces` entry) is the UI type when its type and subtype are `application/vnd.restact.ui+json`,
 compared case-insensitively and ignoring parameters (RFC 9110, Section 8.3.1). Discovery tags `role: "view"` only on a
 `kind=function` verb whose name is not reserved and whose `produces` is the UI type so compared. A deploy, through
-`POST /v1/modules` or a seed manifest, refuses an action that declares the UI type with `400` `invalid-input`
+`POST /act/modules` or a seed manifest, refuses an action that declares the UI type with `400` `invalid-input`
 naming the parameter, so an action is never a view. A client that keys on `produces` instead of `role` compares it
 the same way and treats no non-function as a view.

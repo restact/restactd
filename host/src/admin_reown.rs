@@ -174,6 +174,17 @@ pub(crate) async fn admin_reown(
         Err(detail) => return invalid(detail),
     };
 
+    // A move holds no wasm permit, so it shares the reset gate instead, to the end of the blocking work (ADR-0047).
+    // A dry run stores nothing.
+    let share = if req.dry_run {
+        None
+    } else {
+        let Some(share) = state.reset_gate.try_share() else {
+            return crate::admin::reset_refusal(ROUTE);
+        };
+        Some(share)
+    };
+
     // The audit line is emitted INSIDE the blocking closure: the move runs to completion on the
     // blocking pool even if this future is dropped (a client or proxy timeout), so its record
     // must not depend on the response path. Both the tracing dispatch and the request span cross
@@ -184,6 +195,7 @@ pub(crate) async fn admin_reown(
     let dispatch = tracing::dispatcher::get_default(Clone::clone);
     let span = tracing::Span::current();
     let joined = tokio::task::spawn_blocking(move || {
+        let _share = share;
         tracing::dispatcher::with_default(&dispatch, || {
             let _entered = span.enter();
             let mut prog = Progress::default();

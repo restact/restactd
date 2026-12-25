@@ -2350,8 +2350,14 @@ fn property_op_inner(
             | ("rollback", &Method::POST)
     );
     if !mutates {
-        return property_op_locked(state, route, prop, method, principal, deleg, headers, body, None);
+        return property_op_locked(state, route, prop, method, principal, deleg, headers, body, None, false);
     }
+    // A props write and a verb removal hold no wasm permit: each shares the reset gate from before its first read to
+    // its end (ADR-0047). Without a share a reset is waiting or running, and the write is refused where it would
+    // store, so the refusals before that point answer as always.
+    let shares = matches!((prop, method), ("props", &Method::PUT) | ("code", &Method::DELETE));
+    let share = shares.then(|| state.reset_gate.try_share()).flatten();
+    let reset_waits = shares && share.is_none();
     // Under a coupled object-binding mode the write first takes the lock of the object
     // the verb is anchored at (the one a DELETE of that object holds while it removes
     // the definitions anchored there), then the verb key: the same order as a deploy,
@@ -2391,9 +2397,13 @@ fn property_op_inner(
         // (an ancestor or wildcard) was not re-read under the lock, so deciding on it could use a stale
         // copy: fail closed with a 503 rather than answer as for an absent verb.
         if exact_stored && state.exec.verb_registration_at(route).is_none() {
+            // A write the reset refuses re-read nothing above, so a missing entry says nothing about a delete.
+            if reset_waits {
+                return crate::admin::reset_refusal(route);
+            }
             return unavailable_problem("the verb was deleted while the write waited, and the definition that now applies could not be refreshed; retry".to_string(), Retry::Invited, route);
         }
-        property_op_locked(state, route, prop, method, principal, deleg, headers, body.clone(), hint)
+        property_op_locked(state, route, prop, method, principal, deleg, headers, body.clone(), hint, reset_waits)
     };
     // A props declaration is checked against every verb whose pattern overlaps its own, and overlapping
     // patterns have as many segments, so declarations serialize on `props:<segment count>`, on every
@@ -2404,7 +2414,10 @@ fn property_op_inner(
         format!("props:{}", crate::registry::split_segments(object).len())
     });
     let held: Vec<&str> = anchor.as_deref().into_iter().chain(props_key.as_deref()).collect();
-    match verb_section(&*state.coordinator, Some(&*state.exec), &held, route, run) {
+    // A write the reset refuses re-reads nothing: that re-read takes no reconcile lock, so it could load a verb
+    // into the registry the reset has cleared (ADR-0047).
+    let refresh = (!reset_waits).then_some(&*state.exec);
+    match verb_section(&*state.coordinator, refresh, &held, route, run) {
         Ok(mut r) => match r.extensions_mut().remove::<Refusal>() {
             Some(Refusal(refused)) => {
                 let detail = props_refusal_detail(state, principal, &refused);
@@ -2836,6 +2849,7 @@ fn property_op_locked(
     headers: &HeaderMap,
     body: Bytes,
     hint: Option<crate::wasm_exec::PreparedReplace>,
+    reset_waits: bool,
 ) -> Response {
     // restact#279 review C1: a non-canonical object path is refused for everyone,
     // before any lookup, so no spelling can alias another's registration.
@@ -3125,6 +3139,9 @@ fn property_op_locked(
                     Err(e) => return read_fault_problem(crate::wasm_exec::STORE_FAULT_DETAIL, &e, route),
                 }
             }
+            if reset_waits {
+                return crate::admin::reset_refusal(route);
+            }
             match state.exec.remove(route) {
                 Some(Ok(())) => empty_response(StatusCode::NO_CONTENT),
                 Some(Err(DeployError::Io(e, retry))) => store_error_problem("remove the verb", &e, retry, route),
@@ -3253,6 +3270,9 @@ fn property_op_locked(
                     format!("property '{}': readers: matchers apply only to verb policy, not property ACLs", p.name),
                     route,
                 );
+            }
+            if reset_waits {
+                return crate::admin::reset_refusal(route);
             }
             match state.exec.set_properties(route, props, deployed_by.clone(), via.clone()) {
                 Some(Ok(PropsWrite::Saved(overlaps))) => {

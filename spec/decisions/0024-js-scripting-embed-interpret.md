@@ -73,7 +73,7 @@ script** — never compiling user source on the host.
 - **Discovery.** A non-`application/wasm` language is advertised by the `source-languages` feature
   token plus an `acceptedSourceLanguages` array in the discovery document (e.g.
   `["application/wasm", "text/javascript"]`). The feature is advertised only when a runtime is
-  registered; `POST /v1/modules?…&lang=text/javascript` (or `PUT …/code` with
+  registered; `POST /act/modules?…&lang=text/javascript` (or `PUT …/code` with
   `Content-Type: text/javascript`) returns **415** when the host has no runtime for the language.
 
 ### Sub-decisions worth recording
@@ -101,7 +101,7 @@ script** — never compiling user source on the host.
    JS verbs would still share the runner — but it makes the JS tier's own capability boundary an
    explicit, gated host interface rather than an in-band convention.)
 
-3. **Compile-only syntax validation at upload.** A source upload (`POST /v1/modules` or
+3. **Compile-only syntax validation at upload.** A source upload (`POST /act/modules` or
    `PUT …:verb/code`) is syntax-checked at deploy by running the runner in a `compile-only` frame
    mode: QuickJS parses and bytecode-compiles the script (`JS_EVAL_FLAG_COMPILE_ONLY`, via
    `Module::declare`) **without executing it**, so a parse error is rejected up front as

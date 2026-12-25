@@ -551,11 +551,11 @@ completion: the audit plane records that a call happened and what it cost, not w
 ledger row is the durable accounting record and likewise carries no content.
 
 **Script verbs on a host without `llm-connector`.**
-A source-language verb deployed by `POST /v1/modules` while the host does not offer `llm-connector` is
+A source-language verb deployed by `POST /act/modules` while the host does not offer `llm-connector` is
 not granted `llm`. This is the script counterpart of the upload gate, since the shared runner gives no
 per-verb import signal. Its descriptor therefore lists no `llm` and reports `networkAccess: "none"`, and
 its `llm.complete` is refused `forbidden` (not granted) rather than `unsupported-feature`. A
-connector configured later grants `llm` only to a verb deployed again with `POST /v1/modules` and
+connector configured later grants `llm` only to a verb deployed again with `POST /act/modules` and
 `llm=allow`, never silently; code and policy writes keep the stored grant. `llm=allow` on a host without
 `llm-connector` is refused `400` and nothing is deployed
 ([ADR-0205](0205-event-llm-webhook-need-an-explicit-allow.md)). A wasm verb deployed with `llm` keeps
@@ -615,7 +615,7 @@ runner bindings carry `droppedContent` (JavaScript) and `dropped_content` (Pytho
   prose and its validation in the host's JSON parser.
 - **Ledger-sum-at-admit instead of a CAS'd aggregate.** Rejected: it makes the admission decision
   O(rows) and I/O-bound; the aggregate is one read under one lock.
-- **Budget as a new host resource (`/v1/budgets`).** Rejected: a route family beside the object tree
+- **Budget as a new host resource (`/act/budgets`).** Rejected: a route family beside the object tree
   for something the object tree already expresses; governance, listing, events, CAS and a second
   writer all arrive free because `state` and the rows are objects.
 - **Host-created budget state.** Rejected: the host would have to choose an owner and a `$policy` for

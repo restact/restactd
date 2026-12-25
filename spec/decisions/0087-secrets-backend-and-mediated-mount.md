@@ -141,19 +141,19 @@ operations are the standard methods the draft already defines for an object path
 action that takes the value (Connectors draft §The mediated secrets mount):
 
 ```
-POST   /v1/<mount-path>:seal ← {"value":"…"}  create or rotate; value → backend, metadata only
+POST   /act/<mount-path>:seal ← {"value":"…"}  create or rotate; value → backend, metadata only
                                               persists, version bumps; answers {"version":"…"}.
                                               Optional "ifVersion" makes it conditional
-PUT    /v1/<mount-path>     ← metadata        ordinary write of the other members and `$policy`; a
+PUT    /act/<mount-path>     ← metadata        ordinary write of the other members and `$policy`; a
                                               body naming `value` or `version` is refused 400
-GET    /v1/<mount-path>     → metadata representation (the value was never stored, so there is
+GET    /act/<mount-path>     → metadata representation (the value was never stored, so there is
                                               nothing to strip; ordinary stored-representation GET)
-GET    /v1                  → the root object-collection listing (Objects draft §Object collection
+GET    /act                  → the root object-collection listing (Objects draft §Object collection
                                               listing, token `object-listing`) — ACL-filtered as
                                               always, so a reference the caller cannot read is
                                               omitted entirely (no existence oracle); paginated;
                                               `filter=`/`read_mask=` under `object-query`
-DELETE /v1/<mount-path>     → backend purge first, then the reference; fail closed (R5)
+DELETE /act/<mount-path>     → backend purge first, then the reference; fail closed (R5)
 ```
 
 One surface fact: **path-scoped enumeration of the mount is not an HTTP-plane capability** — the
@@ -371,7 +371,7 @@ a stated capability difference between backends (the one D2b exception).
 
 - **Secret values as tight-policy objects in the object store** — loses on the Context grounds:
   verb-plane blast radius, reversed backup posture, rebuilding solved problems forever.
-- **A bespoke host route family** (`/v1/ws/{id}/secrets/*`) — re-derives authorization beside the
+- **A bespoke host route family** (`/act/ws/{id}/secrets/*`) — re-derives authorization beside the
   protocol, forfeits the listing/events/governed-creation machinery, and adds nonstandard surface
   a second implementation would not recognize.
 - **ADR-0051's `MaterialProvider` as the vehicle** — rejected, never implemented; kept only as

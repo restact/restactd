@@ -118,8 +118,8 @@ Four facts shape the design:
   its own `If-Match` and spin to `busy`.
 - **D7 — `?meta=policy` carries no tag.** The effective view can change without the object's tag
   changing (an anchor's policy, the defaults), so the object's tag is not a validator for that
-  response. A manager closes the race in three requests: `GET /v1/<obj>` and keep its `ETag`; then
-  `GET /v1/<obj>?meta=policy` (or `&raw=1`); then `PUT` the new `$policy` (or `"$policy": null`)
+  response. A manager closes the race in three requests: `GET /act/<obj>` and keep its `ETag`; then
+  `GET /act/<obj>?meta=policy` (or `&raw=1`); then `PUT` the new `$policy` (or `"$policy": null`)
   with `If-Match: <ETag>`, and on `412` start again. The order matters: a tag read after the policy
   could describe a later policy than the one edited.
 - **D8 — No feature token.** Nothing new is requested or returned; the meaning of an existing
@@ -279,108 +279,6 @@ No registry row changes: `conditional-requests` and `binary-values` already say 
 - **Key reuse.** `k_tag` is derived from the key the page-token AEAD uses directly; the two
   primitives never see each other's outputs. Anyone holding `k_host` can confirm guesses again, and
   that party can already read the store.
-
-## Testing
-
-Tests come first and fail on today's host for the stated reason. Cargo cells run over
-`grants_tests::backends()` (Mem, Fs, and PostgreSQL when `RESTACT_DATABASE_URL` is set) with the
-HS256 helpers: alice owns, bob reads (`$policy.read` public, not a manager). Black-box suites run
-their in-process and `RESTACT_ISOLATION=process` legs.
-
-Cargo (`host/src/`):
-
-1. **Policy write changes the tag.** alice `PUT {"a":"1"}`, `GET` → T0. `PUT {"$policy":
-   {"read":["public"],"write":["owner"],"delete":["owner"]}}`. `GET`: the body is byte-identical,
-   the tag T1 ≠ T0.
-2. **A stale tag is refused and nothing is written.** With T0 after cell 1: `PUT {"a":"2"}`
-   `If-Match: T0` → `412`, `a` still `"1"`; `PUT` a different `$policy` with T0 → `412` and
-   `?meta=policy&raw=1` still shows cell 1's policy; `DELETE` with T0 → `412`, the object remains.
-   Each then succeeds with the current tag.
-3. **Removal.** `PUT {"$policy": null}` changes the tag; the same removal with the pre-removal tag
-   → `412` and the policy remains.
-4. **Identical rewrite.** Re-`PUT` cell 1's exact `$policy` (no member): the tag is unchanged.
-5. **Owner reassignment** (`admin_reown_tests.rs`). Reassign a public-read object from alice to
-   carol through `POST /admin/reown`: bob's tag changes; the new owner's `PUT` with the pre-move tag
-   → `412`, then succeeds with a fresh tag.
-6. **The D9 bit, pinned.** In cell 1, bob's tag changes while bob's body does not, and bob's
-   `?meta=policy` stays `404`.
-7. **Non-disclosure.** (a) The served tag equals neither `"` + sha256(JCS(readable)) + `"` nor the
-   same over readable ∪ {`$owner`, `$policy`}. (b) Two paths with identical members, owner and
-   policy have different tags. (c) Two executors built over one store (`server_key`, then
-   `worker_key`) serve the same tag for the same state; on PostgreSQL, two connections do.
-8. **Own policy only** (inheritance on, as the existing `data.rs` anchor tests seed it). An anchor's
-   `$policy` write changes the anchor's tag and not a governed descendant's.
-9. **Binary.** alice `PUT`s bytes as `image/png`: the tag is not `"` + sha256(bytes) + `"`; a `304`
-   repeats it. A JSON `PUT {"$policy":…}` on that object changes the tag (if the host refuses that
-   write, report it: the cell then uses reassignment, as in cell 5). A binary `PUT` and a `DELETE`
-   with the pre-policy tag → `412`; with the current tag they succeed. The same bytes as
-   `image/jpeg` change the tag.
-10. **GET and write agree.** For a JSON and a binary object that store `$owner` and `$policy`, the
-    tag `GET` serves satisfies `If-Match` on `PUT` and `DELETE`, and refuses `If-None-Match` on
-    `PUT` with `412`.
-11. **Budget.** A budget whose `state` object stores a `$policy`: `reserve` commits (it does not
-    end `busy`). The contention test (`budget.rs`, about line 2525) takes the attributes and the tag
-    from one snapshot and still loses no update.
-12. **Existing `data.rs` tests.** `etag_of` (about line 5512) and
-    `if_match_retry_loop_has_no_lost_updates_under_contention` take the map and the tag from one
-    snapshot; add a variant where `ctr/1` stores a `$policy`.
-13. **Rewritten pins.** `typed_values_tests::etag_of_all_string_maps_is_unchanged` asserts the
-    canonical bytes (`canonical_json_map(typed(m)) == serde_json::to_vec(m)`), not the tag; the
-    typed-versus-string and UTF-16-order tests assert on the canonical bytes, or on the tag under a
-    fixed test key. `http_tests::issue_816_etag_is_over_the_canonical_map` asserts that two writes
-    which normalize to the same canonical map at one path (`{"n":5.0}`, then `{"n":5}`) keep one
-    tag, and keeps its hand-written JCS check on `canonical_json_map`. Each rewrite cites this ADR.
-14. **Secrets mount.** A slot `GET`'s tag is not the blob hash; `If-Match` on the slot's `PUT` and
-    `DELETE` is still `400`; `If-None-Match: *` is still `412` when the slot exists.
-
-Black-box:
-
-15. `scripts/cas-test.sh`: cells 1 and 2 over curl, and the D7 sequence (`GET` object, `GET
-    ?meta=policy&raw=1`, `PUT $policy` with `If-Match`) answering `204`.
-16. `scripts/cas-test.sh`: cell 3.
-17. `scripts/binary-test.sh`: cell 9. Rewrite the check near line 293, which compares two paths'
-    tags, to compare one path's tag after a verb write and after a `PUT` of the same bytes and
-    type; rewrite the check near line 409 to drop the exact `sha256('{}')` and keep "not the
-    content hash".
-18. `scripts/checkpoint-test.sh`: a JSON and a binary object keep their tags across a restart over
-    the same data directory.
-19. `scripts/postgres-test.sh`: nodes A and B serve one tag for one object and caller; B commits a
-    `PUT` with A's tag; after a `$policy` write on A, B's tag changes and A's old tag is `412` on B.
-20. `cli/scripts/mcp/m7-data-blobs.sh`: `get_object`'s etag, then `put_object {"$policy":…}`, then
-    a member `put_object` with the old etag as `if_match` → a tool error carrying the `412`.
-
-Conformance (`conformance/src/main.rs`, run by `scripts/conformance-test.sh` on both backends; each
-check deletes what it creates):
-
-21. `OPT/ETAG-POLICY-01`, gated on `conditional-requests` and `object-policy`: cells 1 and 2's
-    member leg.
-22. `OPT/ETAG-POLICY-02`, also gated on `object-policy-read`: a stale-tag `$policy` write → `412`
-    with `?meta=policy&raw=1` unchanged; the current tag succeeds.
-23. `OPT/ETAG-POLICY-03`, also gated on `put-null-removes`: cell 3.
-24. `OPT/ETAG-POLICY-BIN`, gated on `conditional-requests`, `binary-values` and `object-policy`: a
-    `$policy` write on a binary object changes the tag its `GET` serves.
-
-## Implementation plan
-
-1. **Approval** (orchestrator): the maintainer accepts this ADR, including D2, D5 and D7, and the
-   Standard text for a restact/restact PR.
-2. **Tests** (test-engineer): cells 1-14 and 21-24. Done when each fails for the stated reason.
-3. **Black-box tests** (test-engineer): cells 15-20.
-4. **Host** (host-engineer): `page_token.rs` (derive `k_tag` in `from_bytes`; a tag method);
-   `wasm_exec/data.rs` (basis, `current_etag`, `check_precondition`, `object_get_repr`,
-   `read_object_tagged`); `executors.rs` (`ObjectRepr` carries the tag); `data_plane.rs` (delete
-   `object_etag`, `if_match_satisfied` over a tag, `GET` uses the returned tag, doc comments);
-   `budget.rs` (six reads). Done when cells 1-24 pass unweakened under `cargo clippy -p restactd
-   --lib --bins --tests -- -D warnings`, the postgres clippy leg, `cargo test -p restactd`, the
-   suites above, `./scripts/conformance-test.sh` and `./scripts/spike-smoke.sh`.
-5. **Review** (code-reviewer): D1-D7, both backends, every store, test quality.
-6. **Docs** (docs-keeper, same PR): `docs/http-api.md` (the object-data paragraph that says the tag
-   is over the readable map, the binary-values section, §Conditional requests, the `?meta=policy`
-   paragraph), `docs/building-applications.md`, the `restact-data-plane` skill's `SKILL.md` and
-   `references/objects.md`, `cli/docs/mcp/README.md`; then `make plugins-sync`, the re-bless,
-   `make plugins-check` and `make adr-check`.
-7. **Spec PR** (orchestrator): the Standard text on restact/restact.
-8. **Issues** (orchestrator): the recreate window (restactd) and the editor change (downstream).
 
 ## References
 

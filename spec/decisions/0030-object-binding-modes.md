@@ -3,7 +3,7 @@ status: accepted
 summary: >-
   A server-wide `RESTACT_OBJECT_BINDING` mode (`service.objectBinding`) couples verbs to objects:
   `implicit` (independent planes) or `strict` (a deploy on a missing object is `409`). Default: `strict` with
-  authentication, else `implicit`. `strict` requires owning and being authorized to write the object, and `DELETE /v1/<obj>` cascades fail-closed.
+  authentication, else `implicit`. `strict` requires owning and being authorized to write the object, and `DELETE /act/<obj>` cascades fail-closed.
 ---
 # ADR-0030 — Server-configurable object-binding modes
 
@@ -16,8 +16,8 @@ See also [ADR-0217](0217-an-object-delete-does-not-remove-an-elevated-verb.md): 
 A verb and the object it binds to live in two **independent planes**. Deploying `zzz:yyy` indexes a
 binding in the registry with no check that `zzz` exists, and invocation resolves purely from the
 registry. The object index (`objects.log`, populated only by `put_attrs`) and the verb registry are
-never reconciled, so you can deploy and invoke `zzz:yyy` on an object that `GET /v1/zzz` 404s and
-`GET /v1` never lists — a "ghost object."
+never reconciled, so you can deploy and invoke `zzz:yyy` on an object that `GET /act/zzz` 404s and
+`GET /act` never lists — a "ghost object."
 
 The protocol text ([draft §Conformance](https://github.com/restact/restact/blob/main/draft-byrd-restact-protocol-00.md)) explicitly allows this:
 "verb existence … is independent of whether the server stores object data." That is correct for a
@@ -88,9 +88,9 @@ Design points:
 - **Re-deploys are gated like first deploys.** Every upload asks the gate again: a caller who no longer owns
   the object, or may no longer write it, is refused, and an object deleted since makes it `409`.
 - **Invocation is never gated.** The mode governs *deploy* and *delete* only. A deployed entity verb
-  is still invoked on instances that don't yet hold data (`POST /v1/counters/5:increment`); the
+  is still invoked on instances that don't yet hold data (`POST /act/counters/5:increment`); the
   verb's writes bring the instance into existence.
-- **Symmetric teardown — `DELETE /v1/<obj>`, fail-closed.** `implicit` deletes the object's data only
+- **Symmetric teardown — `DELETE /act/<obj>`, fail-closed.** `implicit` deletes the object's data only
   (verbs remain). A coupled mode treats the object as the owning entity: it cascades to the verbs
   anchored at that concrete path (bound to it, or an `{id}` pattern whose leading literals are that path)
   — never an inherited ancestor verb — and prunes the `@shared/<path>` state of each removed definition.
@@ -115,8 +115,8 @@ Design points:
   `object_owner` seam are in scope, so both executor backends behave identically. It is a **pure
   decision** (`GateDecision`, no side effect). The `403` does not name the owner (no oracle). Startup
   seeding passes the same gate as the anonymous principal ([ADR-0193](0193-startup-seeding.md)).
-- **Listing empty objects.** An object holding only `$owner` has an empty readable map. `GET /v1/<obj>`
-  returns `200 {}`; the listing (`GET /v1`) skips empty readable maps to hide ACL-shadowed objects but
+- **Listing empty objects.** An object holding only `$owner` has an empty readable map. `GET /act/<obj>`
+  returns `200 {}`; the listing (`GET /act`) skips empty readable maps to hide ACL-shadowed objects but
   includes an empty object **only for its owner**, preserving the listing ⊆ readable invariant.
 
 ## Consequences

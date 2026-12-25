@@ -1,7 +1,7 @@
 ---
 status: accepted
 summary: >-
-  GET /v1/<obj>?meta=access answers the caller's own read, write, delete and manage decisions for an object, each the
+  GET /act/<obj>?meta=access answers the caller's own read, write, delete and manage decisions for an object, each the
   decision the real gate makes, false for write, delete and manage under a bound the request carries. A non-reader gets
   a GET's 404. No entity tag, no-store, always advertised as object-access-read.
 ---
@@ -17,7 +17,7 @@ change; the x-restact schema gains the token in its `featureToken` list.
 
 ## Context
 
-`GET /v1/<obj>?meta=policy` answers only whoever may set the policy (ADR-0031, restactd#1320), so a caller who has access through
+`GET /act/<obj>?meta=policy` answers only whoever may set the policy (ADR-0031, restactd#1320), so a caller who has access through
 someone else's grant cannot learn that it may write without writing. A client that wants to show or hide an edit
 control has to try the change and read the refusal, and a write has side effects.
 
@@ -30,7 +30,7 @@ scope.
 
 ### D1 — The facet and its four members
 
-`GET /v1/<obj>?meta=access` answers `200` with `{"read": true, "write": <bool>, "delete": <bool>, "manage": <bool>}`.
+`GET /act/<obj>?meta=access` answers `200` with `{"read": true, "write": <bool>, "delete": <bool>, "manage": <bool>}`.
 It is a `GET` only, like the other `?meta=` facets. Each member is the decision the matching gate makes for the
 request's principal and credential, taken from the one effective policy the read gate resolved
 (`ExecCtx::object_access`, on one ancestor snapshot):
