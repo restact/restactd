@@ -7,7 +7,6 @@ INDEX
 annotate-snippets MIT OR Apache-2.0
 anstyle MIT OR Apache-2.0
 anyhow MIT OR Apache-2.0
-arraydeque MIT OR Apache-2.0
 async-trait MIT OR Apache-2.0
 atomic-waker Apache-2.0 OR MIT
 autocfg Apache-2.0 OR MIT
@@ -593,7 +592,6 @@ Used by:
 --------------------------------------------------------------------------------
 Used by:
   anyhow
-  arraydeque
   async-trait
   atomic-waker
   autocfg

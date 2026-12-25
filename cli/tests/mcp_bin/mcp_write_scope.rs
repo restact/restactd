@@ -13,6 +13,7 @@ use std::sync::mpsc::{self, Receiver};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use crate::ports::free_port;
 use serde_json::{json, Value};
 
 const VAR: &str = "RESTACT_MCP_WRITE_SCOPE";
@@ -294,7 +295,7 @@ fn env_with<'a>(stub: &'a Stub, extra: &[(&'a str, &'a str)]) -> Vec<(&'a str, &
     e
 }
 
-/// Parallel bridges and stubs race for ephemeral ports, so the tests run one at a time.
+/// The tests start one or more bridges each, so they run one at a time.
 fn serial() -> std::sync::MutexGuard<'static, ()> {
     static LOCK: Mutex<()> = Mutex::new(());
     LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -598,10 +599,6 @@ fn an_anonymous_call_carries_the_configured_scope_too() {
 }
 
 // ---------------------------------------------------------------- Streamable HTTP and several hosts
-
-fn free_port() -> u16 {
-    TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port()
-}
 
 struct Listening {
     _child: KillOnDrop,

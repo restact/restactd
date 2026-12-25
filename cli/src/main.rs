@@ -16,8 +16,8 @@ mod ops;
 use clap::{Parser, Subcommand};
 use client::{CliError, Client};
 use restact::config::{
-    check_config_file, check_plaintext, config_path, credentials_path, load_config_with_mode, load_credentials,
-    load_token, parse_server_url, resolve_target, ConfigFile, FileMeta, Target, TargetInputs, TokenSource,
+    check_config_file, check_plaintext, config_path, load_config_with_mode, load_token, parse_server_url,
+    resolve_target, ConfigFile, FileMeta, Target, TargetInputs, TokenSource,
 };
 use restact::exit;
 use restact::grant::{platform_store, refuse_env_token, GrantSession, GrantStore as _};
@@ -423,13 +423,7 @@ fn connect(cli: &Cli, env: &Env) -> Result<Client, CliError> {
         context::check_token(t, "RESTACT_TOKEN")?;
     }
     if let (Some(c), Some(p)) = (&grant_context, &cfg_path) {
-        if load_credentials(&credentials_path(p))?.token(c).is_some() {
-            return Err(CliError::usage(format!(
-                "context {} has a grant and a stored token, and the token would let an agent bypass the grant; remove the token from the credentials file, or run `restact context rm {}`",
-                sanitize_line(c),
-                sanitize_line(c)
-            )));
-        }
+        grantcmd::refuse_stored_token(p, c)?;
     }
     let token = match &grant_context {
         Some(_) => None,

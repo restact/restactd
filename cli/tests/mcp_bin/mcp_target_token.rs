@@ -3,6 +3,7 @@
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use crate::kill_on_drop::SpawnOwned as _;
+use crate::ports::free_port;
 use restact::testing::{bounded, json_reply, mock_router, MockHost};
 use std::io::Write;
 use std::os::unix::fs::PermissionsExt;
@@ -97,10 +98,6 @@ fn run_stdio(work: &Work, envs: &[(&str, &str)]) -> (Option<i32>, String, String
         String::from_utf8_lossy(&out.stdout).into_owned(),
         String::from_utf8_lossy(&out.stderr).into_owned(),
     )
-}
-
-fn free_port() -> u16 {
-    std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port()
 }
 
 async fn host() -> MockHost {
