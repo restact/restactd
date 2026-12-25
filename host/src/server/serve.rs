@@ -458,6 +458,14 @@ pub(crate) async fn serve(
         })?;
     wexec.set_request_deadline_ms(request_timeout_ms);
     crate::secrets::warn_shadowed_seal(&wexec.pin_configured_secret_seal());
+    // An embedder's own verb of the reserved name would never run, so the start is refused.
+    if let Some(route) = wexec.registry().reserved_natives().first() {
+        let line = format!(
+            "fatal: the native verb {route} uses the name seal, which is reserved while RESTACT_SECRETS_MOUNT is set"
+        );
+        tracing::error!(target: telemetry::facade::TARGET_BOOT, "{line}");
+        return Err(BootError::refused(line));
+    }
     // ADR-0118 D11: the registry the boot line counts, taken here, before the executor moves.
     let precedence_registry = wexec.registry().clone();
     // The event bus (ADR-0039) is owned by the executor; grab a handle before
