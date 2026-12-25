@@ -109,6 +109,9 @@ pub struct RequestContext {
     /// Set only by the host's fence check (ADR-0016), never from a guest, so an isolation worker can report it
     /// as a typed field.
     store_fault: Mutex<Option<(String, crate::registry::CodeFault)>>,
+    /// The root frame answered with a declared property's refusal, which a keyed call stores as its outcome
+    /// (ADR-0020). Set only by the host's frame end.
+    property_refused: AtomicBool,
     /// `readers:<path>` answers, keyed by the whole principal asked about and the path (restactd#206).
     /// Lives and dies with this context, so no request sees another's answers.
     readers_memo: Mutex<ReadersMemo>,
@@ -131,6 +134,7 @@ impl RequestContext {
             redirect_origins: Vec::new(),
             unknown_outcome: AtomicBool::new(false),
             store_fault: Mutex::new(None),
+            property_refused: AtomicBool::new(false),
             readers_memo: Mutex::new(ReadersMemo::default()),
         }
     }
@@ -159,6 +163,14 @@ impl RequestContext {
 
     pub(crate) fn unknown_outcome(&self) -> bool {
         self.unknown_outcome.load(Ordering::SeqCst)
+    }
+
+    pub(crate) fn mark_property_refusal(&self) {
+        self.property_refused.store(true, Ordering::SeqCst);
+    }
+
+    pub(crate) fn property_refused(&self) -> bool {
+        self.property_refused.load(Ordering::SeqCst)
     }
 
     pub(crate) fn mark_store_fault(&self, route: &str, fault: crate::registry::CodeFault) {
@@ -286,6 +298,13 @@ impl RequestContext {
 pub(crate) fn mark_unknown_outcome() {
     if let Some(c) = current() {
         c.mark_unknown_outcome();
+    }
+}
+
+/// Record on the current request that a worker's root frame answered with a declared property's refusal.
+pub(crate) fn mark_property_refusal() {
+    if let Some(c) = current() {
+        c.mark_property_refusal();
     }
 }
 

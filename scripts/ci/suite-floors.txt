@@ -5,7 +5,7 @@ auth-test.sh 359 5
 binary-test.sh 509 14
 body-budget-test.sh 170 3
 body-deadline-test.sh 45 1
-cas-test.sh 952 11
+cas-test.sh 1019 11
 check-verb-types-test.sh 127 0
 checkpoint-test.sh 152 4
 cli-test.sh 1375 1
