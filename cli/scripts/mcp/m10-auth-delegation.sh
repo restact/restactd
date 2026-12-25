@@ -726,10 +726,12 @@ tool_desc() { printf '%s' "$BODY" | jq -r --arg n "$1" '[.result.tools[] | selec
 put_obj() { req PUT "$BASE/act/$1" '{"v":0}' "$2"; }
 hit() { req GET "$BASE/act/$1" "" "${2:-$BOB}"; printf '%s' "$BODY" | jq -e '.hit == 1' >/dev/null 2>&1; }
 
-# deploy <bearer> <route-query> <source> deploys JavaScript with the given query string.
+# deploy <bearer> <route-query> <source> deploys JavaScript with the given query string, which states the kind.
 deploy() {
-  curl -gs -o /dev/null -X POST -H 'content-type: text/javascript' -H "authorization: Bearer $1" --data-binary "$3" \
-    "$BASE/act/modules?verb=$2&lang=text/javascript&wall_ms=30000"
+  local out
+  out=$(curl -gs -w '\n%{http_code}' -X POST -H 'content-type: text/javascript' -H "authorization: Bearer $1" --data-binary "$3" \
+    "$BASE/act/modules?verb=$2&lang=text/javascript&wall_ms=30000")
+  [ "${out##*$'\n'}" = 201 ] || bad "setup: deploy of ${2%%&*} answered ${out##*$'\n'}, want 201: ${out%$'\n'*}"
 }
 
 POKE='function invoke(i){ var a = typeof i === "string" ? JSON.parse(i) : i; obj.setAt(a.path, "hit", 1); return "wrote"; }'

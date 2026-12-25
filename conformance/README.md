@@ -95,7 +95,8 @@ applies only to the table.
   direct `200` that differs from the operation's result, since the draft fixes no common form. A second run
   fails in every case.
 - **Single rules:** an unknown deploy parameter is refused and deploys nothing (`OPT/DEPLOY-UNKNOWN-PARAM`; a
-  missing `errors` entry is a warning); on the verb-property plane `%7Bid%7D` names the wildcard
+  missing `errors` entry is a warning); an upload without `kind` is refused and deploys nothing, for a new verb and
+  over a deployed one (`OPT/DEPLOY-KIND-REQUIRED`); on the verb-property plane `%7Bid%7D` names the wildcard
   (`OPT/WILDCARD-PROP-01`) and elsewhere an object named `{id}` is an ordinary object
   (`CORE/WILDCARD-NAME-01`); a hook→write→hook chain ends (`OPT/HOOK-CHAIN-BOUND`: its count stays still for 10 s; one still firing
   after 30 s fails above 256 firings and skips at or below, and reads refused `429` skip it); under strict
