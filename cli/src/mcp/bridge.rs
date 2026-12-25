@@ -7906,7 +7906,7 @@ mod verb_conditional_tests {
     }
 
     async fn get_verb_returns_the_facet_etags_under_the_token() {
-        let host = etag_host(&[TOKEN], Some("\"props-1\"")).await;
+        let host = etag_host(&[TOKEN, "data-properties"], Some("\"props-1\"")).await;
         let result = get_verb_result(&host).await;
         assert_ne!(result.is_error, Some(true), "{}", text(&result));
         let sc = result.structured_content.clone().unwrap_or(Value::Null);
@@ -7914,7 +7914,7 @@ mod verb_conditional_tests {
     }
 
     async fn get_verb_omits_a_facet_whose_get_returned_no_etag() {
-        let host = etag_host(&[TOKEN], None).await;
+        let host = etag_host(&[TOKEN, "data-properties"], None).await;
         let sc = get_verb_result(&host).await.structured_content.unwrap_or(Value::Null);
         assert!(sc["etags"].get("props").is_none(), "{sc}");
         assert_eq!(sc["etags"]["policy"], json!("\"pol-1\""), "{sc}");
@@ -7961,6 +7961,18 @@ mod verb_conditional_tests {
         deploy_verb_if_none_match_without_the_token_is_refused_and_nothing_is_written().await;
         deploy_verb_if_none_match_other_than_star_is_invalid_params().await;
         if_none_match_is_refused_on_every_other_tool().await;
+    }
+
+    #[tokio::test]
+    async fn get_verb_sends_no_props_read_to_a_host_without_data_properties() {
+        let host = etag_host(&[TOKEN], Some("\"props-1\"")).await;
+        let sc = get_verb_result(&host).await.structured_content.unwrap_or(Value::Null);
+        // The other facet reads went out, so the absence below is not a call that never ran.
+        assert_eq!(sc["etags"]["policy"], json!("\"pol-1\""), "{sc}");
+        let paths: Vec<String> = host.requests().iter().map(|r| r.path.clone()).collect();
+        assert!(!paths.iter().any(|p| p.ends_with("/props")), "{paths:?}");
+        assert!(sc.get("props").is_none() && sc.get("propsUnreadable").is_none(), "{sc}");
+        assert!(sc["etags"].get("props").is_none(), "{sc}");
     }
 
     #[tokio::test]
@@ -8332,8 +8344,7 @@ mod m10_provenance_tests {
         r.structured_content.unwrap_or(Value::Null)["propsUnreadable"].as_str().unwrap_or("").to_string()
     }
 
-    /// Without `data-properties` the bridge never reads `:props`; with only
-    /// `verb-conditional-requests` it still does, for the validator. A `meta` member named
+    /// Without `data-properties` the bridge never reads `:props`, whatever else the host offers. A `meta` member named
     /// `policy` or `props` is never overwritten: the facet read lands under `<name>Facet`.
     async fn get_verb_reads_props_only_when_offered_and_never_overwrites_meta() {
         let hits = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
@@ -8375,10 +8386,10 @@ mod m10_provenance_tests {
         assert_eq!(body["policy"], json!("from-meta"), "{body}");
         assert_eq!(body["policyFacet"]["owner"], json!("sub:wiz"), "{body}");
 
-        let cond = mk(&["object-policy-read", "verb-conditional-requests"], hits.clone()).await;
+        let cond = mk(&["object-policy-read", "verb-conditional-requests", "data-properties"], hits.clone()).await;
         hits.lock().unwrap().clear();
         let body = call(cond.url.clone()).await;
-        assert!(hits.lock().unwrap().iter().any(|p| p.ends_with("/props")), "validator read missing");
+        assert!(hits.lock().unwrap().iter().any(|p| p.ends_with("/props")), "props read missing");
         assert_eq!(body["props"], json!("from-meta"), "{body}");
         assert_eq!(body["propsFacet"]["dataProperties"], json!([]), "{body}");
     }
