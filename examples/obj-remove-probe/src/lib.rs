@@ -20,6 +20,7 @@
 //!   setatif <path> <name> <value> <expected|->  -> ok  (`-` is expected = none)
 //!   shape                             -> props=[..]
 //!   fail                              -> the invocation returns an error
+//!   trap                              -> the invocation traps
 //!   call <route> <input...>           -> the callee's output | ERR:<code>:<message>  (compose.invoke)
 //!                                        `;;` in <input> becomes a newline, so one call sends the callee a
 //!                                        script of several commands: `call p:v set x 1;;del`
@@ -112,6 +113,7 @@ impl Guest for Component {
                     return Err(InvocationError { code: arg(1).into(), message });
                 }
                 "fail" => return Err(InvocationError { code: "probe-failed".into(), message: "asked to fail".into() }),
+                "trap" => std::process::abort(),
                 other => format!("ERR:invalid-input:unknown command {other}"),
             };
             out.push(res);

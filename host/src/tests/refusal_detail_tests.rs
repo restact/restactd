@@ -342,15 +342,22 @@ async fn run_table(w: &W, n: &str, m: &Mods, governed: bool) {
                 let at = format!("[{n}/{}/{tier:?}/{}]", c.name, op.name());
                 cells += 1;
                 let r = w.raw("POST", &format!("/act/{route}"), &fx.zt, "text/plain", body.clone().into_bytes()).await;
-                assert_eq!(r.status, StatusCode::OK, "{at} the verb caught the refusal and answered: {}", r.text);
-                // Control: the call was refused, with the cause's code.
-                assert!(r.text.contains("ERR:"), "{at} the stranger's call must be refused, got {:?}", r.text);
-                // The exact code token: `ERR:forbidden:` from a Wasm verb, the tagged `\u{1}forbidden\u{1}` from a script.
-                assert!(
-                    r.text.contains("ERR:forbidden:") || r.text.contains("\u{1}forbidden\u{1}"),
-                    "{at} refused with the wrong code: {:?}",
-                    r.text
-                );
+                if c.name == "property-acl" {
+                    // A declared-`acl` refusal ends the call though the verb catches it, so the answer is the
+                    // host's problem body.
+                    assert_eq!(r.status, StatusCode::FORBIDDEN, "{at} the refusal ends the call: {}", r.text);
+                    assert!(r.text.contains(r#""restact_code":"forbidden""#), "{at} wrong code: {:?}", r.text);
+                } else {
+                    assert_eq!(r.status, StatusCode::OK, "{at} the verb caught the refusal and answered: {}", r.text);
+                    // Control: the call was refused, with the cause's code.
+                    assert!(r.text.contains("ERR:"), "{at} the stranger's call must be refused, got {:?}", r.text);
+                    // The exact code token: `ERR:forbidden:` from a Wasm verb, `\u{1}forbidden\u{1}` from a script.
+                    assert!(
+                        r.text.contains("ERR:forbidden:") || r.text.contains("\u{1}forbidden\u{1}"),
+                        "{at} refused with the wrong code: {:?}",
+                        r.text
+                    );
+                }
                 if c.owner_ok {
                     let ok =
                         w.raw("POST", &format!("/act/{route}"), &fx.at, "text/plain", body.clone().into_bytes()).await;
