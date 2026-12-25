@@ -2,7 +2,9 @@
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use crate::grant_support::Dir;
-use restact::config::{save_config, save_credentials, ConfigFile, ContextEntry, Credentials};
+use restact::config::{
+    load_config, save_config, save_credentials, stage_config, ConfigFile, ContextEntry, Credentials, LoadedConfig,
+};
 use std::os::unix::fs::{symlink, MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
@@ -213,7 +215,7 @@ fn one_context() -> ConfigFile {
 fn save_is_refused(t: &Tree, to: &Path) {
     symlink(to, &t.link).unwrap();
     let dot = names(&t.dot);
-    let r = save_config(&t.link, &one_context());
+    let r = save_config(&t.link, &LoadedConfig::unread(one_context()));
     assert!(r.is_err(), "saved over a link to {}", to.display());
     assert_eq!(std::fs::read_link(&t.link).ok().as_deref(), Some(to), "the link was replaced");
     assert_eq!(names(&t.cfg), ["config.toml"]);
@@ -256,12 +258,152 @@ fn a_regular_config_saves_with_mode_0600() {
     let t = tree("regular");
     seed(&t.link);
     std::fs::set_permissions(&t.link, std::fs::Permissions::from_mode(0o644)).unwrap();
-    save_config(&t.link, &one_context()).unwrap();
+    save_config(&t.link, &LoadedConfig::unread(one_context())).unwrap();
     let meta = std::fs::symlink_metadata(&t.link).unwrap();
     assert!(meta.is_file());
     assert_eq!(meta.mode() & 0o777, 0o600);
     assert!(parsed(&t.link).contexts.contains_key("new"));
     assert_eq!(names(&t.cfg), ["config.toml"]);
+}
+
+// ---- a save through a link writes the file that was read ------------------------------------------
+
+fn add_new(c: &mut ConfigFile) {
+    c.contexts.insert("new".into(), ContextEntry { url: URL.into(), allow_plaintext: false });
+}
+
+/// A second file beside the target, and what it holds.
+fn other_file(t: &Tree) -> (PathBuf, &'static str) {
+    let other = t.dot.join("other.toml");
+    let text = "current-context = \"kept\"\n";
+    std::fs::write(&other, text).unwrap();
+    (other, text)
+}
+
+fn assert_not_the_file_read<T>(r: anyhow::Result<T>) {
+    let e = r.err().expect("saved over a file that was not read").to_string();
+    assert!(e.contains("dotfiles"), "{e}");
+}
+
+#[test]
+fn a_link_moved_since_the_read_is_not_written() {
+    let t = tree("moved");
+    seed(&t.real);
+    symlink(&t.real, &t.link).unwrap();
+    let mut c = load_config(&t.link).unwrap();
+    add_new(&mut c);
+    let (other, text) = other_file(&t);
+    std::fs::remove_file(&t.link).unwrap();
+    symlink(&other, &t.link).unwrap();
+    assert_not_the_file_read(save_config(&t.link, &c));
+    assert_eq!(std::fs::read_to_string(&other).unwrap(), text);
+    assert_eq!(std::fs::read_to_string(&t.real).unwrap(), SEED);
+    assert_eq!(names(&t.dot), ["other.toml", "real.toml"]);
+}
+
+#[test]
+fn a_link_made_since_nothing_was_read_is_not_written() {
+    let t = tree("appeared");
+    let mut c = load_config(&t.link).unwrap();
+    add_new(&mut c);
+    seed(&t.real);
+    symlink(&t.real, &t.link).unwrap();
+    assert_not_the_file_read(save_config(&t.link, &c));
+    assert_eq!(std::fs::read_to_string(&t.real).unwrap(), SEED);
+}
+
+#[test]
+fn a_target_replaced_since_the_read_is_not_written() {
+    let t = tree("replaced");
+    seed(&t.real);
+    symlink(&t.real, &t.link).unwrap();
+    let mut c = load_config(&t.link).unwrap();
+    add_new(&mut c);
+    let (other, text) = other_file(&t);
+    std::fs::rename(&other, &t.real).unwrap();
+    assert_not_the_file_read(save_config(&t.link, &c));
+    assert_eq!(std::fs::read_to_string(&t.real).unwrap(), text);
+}
+
+#[test]
+fn a_target_replaced_since_staging_is_not_written() {
+    let t = tree("replaced-late");
+    seed(&t.real);
+    symlink(&t.real, &t.link).unwrap();
+    let mut c = load_config(&t.link).unwrap();
+    add_new(&mut c);
+    let staged = stage_config(&t.link, &c).unwrap();
+    let (other, text) = other_file(&t);
+    std::fs::rename(&other, &t.real).unwrap();
+    assert_not_the_file_read(staged.commit());
+    assert_eq!(std::fs::read_to_string(&t.real).unwrap(), text);
+    assert_eq!(names(&t.dot), ["real.toml"]);
+}
+
+// ---- what a refused save says and leaves ----------------------------------------------------------
+
+#[test]
+fn a_refused_link_names_its_target_once() {
+    let t = tree("once");
+    if is_root(&t.d) {
+        eprintln!("skipped: root ignores directory permissions");
+        return;
+    }
+    seed(&t.real);
+    symlink(&t.real, &t.link).unwrap();
+    let _ro = ReadOnly::new(&t.dot);
+    let o = restact(&t.d, &t.link, "", &["context", "add", "new", "--url", URL]);
+    assert_eq!(said(&o).matches("real.toml").count(), 1, "{}", said(&o));
+}
+
+const TOKENS: &str = "[contexts.old]\ntoken = \"test-bearer-597\"\n[contexts.agent]\ntoken = \"test-bearer-597\"\n";
+
+fn store_tokens(t: &Tree) -> PathBuf {
+    let creds = t.cfg.join("credentials.toml");
+    std::fs::write(&creds, TOKENS).unwrap();
+    std::fs::set_permissions(&creds, std::fs::Permissions::from_mode(0o600)).unwrap();
+    creds
+}
+
+#[test]
+fn a_refused_link_does_not_say_the_token_was_removed() {
+    let t = tree("origin");
+    if is_root(&t.d) {
+        eprintln!("skipped: root ignores directory permissions");
+        return;
+    }
+    seed(&t.real);
+    symlink(&t.real, &t.link).unwrap();
+    let creds = store_tokens(&t);
+    let _ro = ReadOnly::new(&t.dot);
+    // `URL` is another origin than the seeded context's.
+    let o = restact(&t.d, &t.link, "", &["context", "add", "old", "--url", URL]);
+    assert!(!o.status.success(), "{}", said(&o));
+    assert!(!said(&o).contains("removed"), "{}", said(&o));
+    assert_eq!(std::fs::read_to_string(&creds).unwrap(), TOKENS);
+}
+
+#[test]
+fn a_refused_link_leaves_a_grant_contexts_record_and_token() {
+    use restact::grant::FileStore;
+    let t = tree("grant-rm");
+    if is_root(&t.d) {
+        eprintln!("skipped: root ignores directory permissions");
+        return;
+    }
+    std::fs::write(&t.real, format!("{SEED}[contexts.agent]\nurl = \"{URL}\"\n")).unwrap();
+    symlink(&t.real, &t.link).unwrap();
+    let creds = store_tokens(&t);
+    let record = FileStore::new(&t.link).path("agent").unwrap();
+    std::fs::create_dir_all(record.parent().unwrap()).unwrap();
+    let text = crate::grant_support::record_toml(URL, crate::grant_support::SECRET0);
+    std::fs::write(&record, &text).unwrap();
+    std::fs::set_permissions(&record, std::fs::Permissions::from_mode(0o600)).unwrap();
+    let _ro = ReadOnly::new(&t.dot);
+    let o = restact(&t.d, &t.link, "", &["context", "rm", "agent"]);
+    assert!(!o.status.success() && said(&o).contains("dotfiles"), "{}", said(&o));
+    assert_eq!(std::fs::read_to_string(&record).unwrap(), text);
+    assert_eq!(std::fs::read_to_string(&creds).unwrap(), TOKENS);
 }
 
 // ---- credentials and grant files are never written through a link ------------------------------------

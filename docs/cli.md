@@ -177,7 +177,7 @@ restact --context prod ls verbs
 
 Contexts live in `config.toml`, at `$RESTACT_CONFIG` if that is set, else `$XDG_CONFIG_HOME/restact/config.toml`, else `~/.config/restact/config.toml` (on macOS too). The tokens live in `credentials.toml` in the same directory, created with mode 0600. The directory is created 0700. There is no config file inside a project directory, so a cloned repository cannot point the CLI at another server.
 
-`config.toml` may be a symlink, as dotfile managers make it. A command that saves it keeps the link and writes the file at its end. The save is refused (exit 2) when that file is missing, is not a regular file, belongs to another user or sits in a directory you cannot write; edit the file in your dotfiles instead. `credentials.toml` is never written through a link.
+`config.toml` may be a symlink, as dotfile managers make it. A command that saves it keeps the link and writes the file at its end. The save is refused (exit 2) when that file is missing, is not a regular file, belongs to another user, is no longer the file the command read or sits in a directory you cannot write; edit the file in your dotfiles instead. `credentials.toml` is never written through a link.
 
 The config is TOML:
 

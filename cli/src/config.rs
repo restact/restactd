@@ -8,6 +8,7 @@
 use anyhow::{anyhow, bail, Context as _, Result};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
+use std::ffi::{OsStr, OsString};
 use std::fmt;
 use std::path::{Path, PathBuf};
 
@@ -127,6 +128,7 @@ pub(crate) struct Opened {
     pub(crate) text: String,
     pub(crate) mode: u32,
     pub(crate) owner_is_self: bool,
+    pub(crate) id: FileId,
 }
 
 /// What `config.toml`'s handle showed, for [`check_config_file`].
@@ -185,7 +187,7 @@ pub(crate) fn open_checked(path: &Path, what: &str, strict: bool) -> Result<Opti
         bail!("{}: the {what} is larger than 1 MiB", path.display());
     }
     let text = String::from_utf8(bytes).map_err(|_| anyhow!("{}: the {what} is not valid UTF-8", path.display()))?;
-    Ok(Some(Opened { text, mode, owner_is_self }))
+    Ok(Some(Opened { text, mode, owner_is_self, id: FileId::of(&meta) }))
 }
 
 /// Read `config.toml` (a symlink is followed, as dotfile managers make them); a missing file is
@@ -200,9 +202,61 @@ pub fn load_config_with_mode(path: &Path) -> Result<(ConfigFile, FileMeta)> {
     }
 }
 
-/// Read `config.toml`; a missing file is an empty config.
-pub fn load_config(path: &Path) -> Result<ConfigFile> {
-    load_config_with_mode(path).map(|(c, _)| c)
+/// Which file an opened handle is. Non-unix has no inode, so any two files compare equal.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct FileId(u64, u64);
+
+impl FileId {
+    fn of(meta: &std::fs::Metadata) -> FileId {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            FileId(meta.dev(), meta.ino())
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = meta;
+            FileId(0, 0)
+        }
+    }
+}
+
+/// A config and the file it was read from, which a save through a link must still find there.
+#[derive(Debug)]
+pub struct LoadedConfig {
+    config: ConfigFile,
+    read: Option<FileId>,
+}
+
+impl LoadedConfig {
+    /// A config that was read from no file: it is never written through a link to an existing one.
+    pub fn unread(config: ConfigFile) -> LoadedConfig {
+        LoadedConfig { config, read: None }
+    }
+}
+
+impl std::ops::Deref for LoadedConfig {
+    type Target = ConfigFile;
+    fn deref(&self) -> &ConfigFile {
+        &self.config
+    }
+}
+
+impl std::ops::DerefMut for LoadedConfig {
+    fn deref_mut(&mut self) -> &mut ConfigFile {
+        &mut self.config
+    }
+}
+
+/// Read `config.toml` to change and save it; a missing file is an empty config.
+pub fn load_config(path: &Path) -> Result<LoadedConfig> {
+    match open_checked(path, "config file", false)? {
+        Some(o) => Ok(LoadedConfig {
+            config: ConfigFile::parse(&o.text).with_context(|| path.display().to_string())?,
+            read: Some(o.id),
+        }),
+        None => Ok(LoadedConfig::unread(ConfigFile::default())),
+    }
 }
 
 /// Refuse a config file that is not owned by you or root, or that other users can write, when a token
@@ -341,7 +395,7 @@ fn sync_dir(path: &Path) -> std::io::Result<()> {
 
 /// Save `config.toml`. A symlink, as dotfile managers make them, stays one and its target is
 /// written; only this file is written through a link.
-pub fn save_config(path: &Path, cfg: &ConfigFile) -> Result<()> {
+pub fn save_config(path: &Path, cfg: &LoadedConfig) -> Result<()> {
     stage_config(path, cfg)?.commit()
 }
 
@@ -360,21 +414,16 @@ pub struct StagedConfig {
 
 /// The temp file beside a link's target; dropping it removes the file.
 struct Linked {
-    target: PathBuf,
-    tmp: PathBuf,
+    target: LinkTarget,
+    tmp: OsString,
     file: std::fs::File,
+    read: Option<FileId>,
 }
 
-pub fn stage_config(path: &Path, cfg: &ConfigFile) -> Result<StagedConfig> {
+pub fn stage_config(path: &Path, cfg: &LoadedConfig) -> Result<StagedConfig> {
     let bytes = cfg.to_toml().into_bytes();
     let is_link = std::fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_symlink());
-    let link = if is_link {
-        let target = link_target(path)?;
-        let (tmp, file) = write_temp(&target, &bytes).map_err(|e| refused_link(path, &target, &format!("{e:#}")))?;
-        Some(Linked { target, tmp, file })
-    } else {
-        None
-    };
+    let link = if is_link { Some(Linked::stage(path, &bytes, cfg.read)?) } else { None };
     Ok(StagedConfig { path: path.to_path_buf(), bytes, link })
 }
 
@@ -383,20 +432,157 @@ impl StagedConfig {
         let Some(l) = &self.link else {
             return write_atomic(&self.path, &self.bytes);
         };
-        (|| -> std::io::Result<()> {
-            l.file.sync_all()?;
-            std::fs::rename(&l.tmp, &l.target)?;
-            sync_dir(&l.target)
-        })()
-        .map_err(|e| refused_link(&self.path, &l.target, &e.to_string()))
+        // Again: the file may have been replaced since staging.
+        l.target.check(&self.path, l.read)?;
+        l.file
+            .sync_all()
+            .and_then(|()| l.target.rename_over(&l.tmp))
+            .map_err(|e| refused_link(&self.path, &l.target.path, &e.to_string()))?;
+        renamed(&self.path, &l.target.path, l.target.sync())
+    }
+}
+
+impl Linked {
+    fn stage(link: &Path, bytes: &[u8], read: Option<FileId>) -> Result<Linked> {
+        use std::io::Write as _;
+        let named = || std::fs::read_link(link).unwrap_or_default();
+        let path = std::fs::canonicalize(link).map_err(|e| refused_link(link, &named(), &e.to_string()))?;
+        let refused = |e: std::io::Error| refused_link(link, &path, &e.to_string());
+        let target = LinkTarget::of(&path).map_err(refused)?;
+        target.check(link, read)?;
+        let mut tmp = OsString::from(".");
+        tmp.push(&target.name);
+        tmp.push(format!(".{}.tmp", std::process::id()));
+        let mut file = target.create(&tmp).map_err(refused)?;
+        if let Err(e) = file.write_all(bytes) {
+            target.remove(&tmp);
+            return Err(refused(e));
+        }
+        Ok(Linked { target, tmp, file, read })
     }
 }
 
 impl Drop for Linked {
     fn drop(&mut self) {
         // Already renamed away after a commit.
-        let _ = std::fs::remove_file(&self.tmp);
+        self.target.remove(&self.tmp);
     }
+}
+
+/// A link's target. On unix every step is taken by name in one opened handle of its directory, so
+/// no path is resolved again between the check and the rename.
+struct LinkTarget {
+    path: PathBuf,
+    name: OsString,
+    #[cfg(unix)]
+    dir: std::fs::File,
+}
+
+impl LinkTarget {
+    fn of(path: &Path) -> std::io::Result<LinkTarget> {
+        let name = path.file_name().ok_or(std::io::ErrorKind::InvalidInput)?.to_os_string();
+        #[cfg(unix)]
+        let dir = {
+            use std::os::unix::fs::OpenOptionsExt;
+            let parent = path.parent().unwrap_or_else(|| Path::new("."));
+            std::fs::OpenOptions::new()
+                .read(true)
+                .custom_flags(rustix::fs::OFlags::DIRECTORY.bits() as i32)
+                .open(parent)?
+        };
+        Ok(LinkTarget {
+            path: path.to_path_buf(),
+            name,
+            #[cfg(unix)]
+            dir,
+        })
+    }
+
+    /// Refuse unless the target is a regular file of this user's, and the one that was read.
+    fn check(&self, link: &Path, read: Option<FileId>) -> Result<()> {
+        let refused = |why: &str| refused_link(link, &self.path, why);
+        let meta = self.open().and_then(|f| f.metadata()).map_err(|e| refused(&e.to_string()))?;
+        if !meta.is_file() {
+            return Err(refused("it is not a regular file"));
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            if !may_write_through(meta.uid(), rustix::process::geteuid().as_raw()) {
+                return Err(refused("it is owned by another user"));
+            }
+        }
+        if read != Some(FileId::of(&meta)) {
+            return Err(refused("it is not the file this command read (run the command again)"));
+        }
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    fn open(&self) -> std::io::Result<std::fs::File> {
+        use rustix::fs::{openat, Mode, OFlags};
+        // NONBLOCK keeps a FIFO from blocking the open.
+        let flags = OFlags::RDONLY | OFlags::NONBLOCK | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+        Ok(openat(&self.dir, &self.name, flags, Mode::empty())?.into())
+    }
+
+    #[cfg(unix)]
+    fn create(&self, tmp: &OsStr) -> std::io::Result<std::fs::File> {
+        use rustix::fs::{openat, Mode, OFlags};
+        let flags = OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::CLOEXEC;
+        Ok(openat(&self.dir, tmp, flags, Mode::RUSR | Mode::WUSR)?.into())
+    }
+
+    #[cfg(unix)]
+    fn rename_over(&self, tmp: &OsStr) -> std::io::Result<()> {
+        Ok(rustix::fs::renameat(&self.dir, tmp, &self.dir, &self.name)?)
+    }
+
+    #[cfg(unix)]
+    fn remove(&self, tmp: &OsStr) {
+        let _ = rustix::fs::unlinkat(&self.dir, tmp, rustix::fs::AtFlags::empty());
+    }
+
+    #[cfg(unix)]
+    fn sync(&self) -> std::io::Result<()> {
+        self.dir.sync_all()
+    }
+
+    #[cfg(not(unix))]
+    fn open(&self) -> std::io::Result<std::fs::File> {
+        std::fs::File::open(&self.path)
+    }
+
+    #[cfg(not(unix))]
+    fn create(&self, tmp: &OsStr) -> std::io::Result<std::fs::File> {
+        std::fs::OpenOptions::new().write(true).create_new(true).open(self.path.with_file_name(tmp))
+    }
+
+    #[cfg(not(unix))]
+    fn rename_over(&self, tmp: &OsStr) -> std::io::Result<()> {
+        std::fs::rename(self.path.with_file_name(tmp), &self.path)
+    }
+
+    #[cfg(not(unix))]
+    fn remove(&self, tmp: &OsStr) {
+        let _ = std::fs::remove_file(self.path.with_file_name(tmp));
+    }
+
+    #[cfg(not(unix))]
+    fn sync(&self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// The outcome of a linked save once the new file has its name.
+fn renamed(link: &Path, target: &Path, synced: std::io::Result<()>) -> Result<()> {
+    synced.map_err(|e| {
+        anyhow!(
+            "{} is a symlink to {}, which was written, but the change may not survive a crash: {e}",
+            link.display(),
+            target.display()
+        )
+    })
 }
 
 fn refused_link(link: &Path, target: &Path, why: &str) -> anyhow::Error {
@@ -405,34 +591,6 @@ fn refused_link(link: &Path, target: &Path, why: &str) -> anyhow::Error {
         link.display(),
         target.display()
     )
-}
-
-/// The file at the end of the link chain at `link`, checked on an opened handle to be a regular
-/// file of this user's. The later rename replaces that name and never follows a link put there.
-fn link_target(link: &Path) -> Result<PathBuf> {
-    let named = || std::fs::read_link(link).unwrap_or_default();
-    let target = std::fs::canonicalize(link).map_err(|e| refused_link(link, &named(), &e.to_string()))?;
-    let mut opts = std::fs::OpenOptions::new();
-    opts.read(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        // NONBLOCK keeps a FIFO from blocking the open.
-        opts.custom_flags((rustix::fs::OFlags::NONBLOCK | rustix::fs::OFlags::NOFOLLOW).bits() as i32);
-    }
-    let meta =
-        opts.open(&target).and_then(|f| f.metadata()).map_err(|e| refused_link(link, &target, &e.to_string()))?;
-    if !meta.is_file() {
-        return Err(refused_link(link, &target, "it is not a regular file"));
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt;
-        if !may_write_through(meta.uid(), rustix::process::geteuid().as_raw()) {
-            return Err(refused_link(link, &target, "it is owned by another user"));
-        }
-    }
-    Ok(target)
 }
 
 pub fn save_credentials(path: &Path, creds: &Credentials) -> Result<()> {
@@ -593,4 +751,17 @@ pub fn check_plaintext(url: &str, has_token: bool, allow_plaintext: bool, has_co
         );
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod linked_save_tests {
+    use super::*;
+
+    #[test]
+    fn a_failed_directory_sync_says_the_file_was_written() {
+        let e = renamed(Path::new("cfg/config.toml"), Path::new("dot/real.toml"), Err(std::io::Error::other("disk")))
+            .unwrap_err()
+            .to_string();
+        assert!(e.contains("was written") && e.contains("crash") && !e.contains("not written"), "{e}");
+    }
 }

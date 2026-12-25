@@ -1,11 +1,5 @@
 //! A save writes through a symlinked `config.toml` only to a target the current user owns. A file
 //! owned by another user cannot be staged without root, so the rule is checked on its own.
-//!
-//! Expected signature in `restact::config`:
-//!
-//! ```ignore
-//! pub fn may_write_through(target_uid: u32, effective_uid: u32) -> bool
-//! ```
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use restact::config::may_write_through;

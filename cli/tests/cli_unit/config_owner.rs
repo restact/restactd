@@ -1,12 +1,6 @@
 //! restact#588 (T6 review round 3, decision 1): a config owned by the current user or by uid 0
 //! is trusted, as ssh treats its config. A file owned by uid 0 cannot be staged without root, so
 //! the rule is checked at the unit level.
-//!
-//! Expected signature in `restact::config`:
-//!
-//! ```ignore
-//! pub fn owner_is_trusted(file_uid: u32, effective_uid: u32) -> bool
-//! ```
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use restact::config::{check_config_file, owner_is_trusted, FileMeta};

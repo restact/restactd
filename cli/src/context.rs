@@ -5,8 +5,8 @@ use crate::client::CliError;
 use crate::grantcmd::{is_grant_context, local_record, GrantView};
 use crate::Env;
 use restact::config::{
-    credentials_path, load_config, load_credentials, origin_of, parse_server_url, save_config, save_credentials,
-    stage_config, ConfigFile, ContextEntry, Credentials,
+    credentials_path, load_config, load_config_with_mode, load_credentials, origin_of, parse_server_url, save_config,
+    save_credentials, stage_config, ConfigFile, ContextEntry, Credentials,
 };
 use restact::grant::{platform_store, GrantStore as _, SecretStore as _};
 use restact::output::{json_text, sanitize, sanitize_line, utc};
@@ -88,6 +88,7 @@ pub fn add(
     let cfg_path = config_location(env)?;
     let mut cfg = load_config(&cfg_path)?;
     let mut creds = None;
+    let mut token_dropped = false;
     if token_stdin {
         let token = read_token_line()?;
         check_token(&token, "the token read from stdin")?;
@@ -100,10 +101,7 @@ pub fn add(
             let mut c = load_credentials(&credentials_path(&cfg_path))?;
             if c.token(name).is_some() {
                 c.remove(name);
-                eprintln!(
-                    "restact: the URL of context {} changed origin, so its stored token was removed; add one with --token-stdin",
-                    sanitize_line(name)
-                );
+                token_dropped = true;
                 creds = Some(c);
             }
         }
@@ -115,6 +113,12 @@ pub fn add(
     let staged = stage_config(&cfg_path, &cfg)?;
     if let Some(c) = &creds {
         save_credentials(&credentials_path(&cfg_path), c)?;
+    }
+    if token_dropped {
+        eprintln!(
+            "restact: the URL of context {} changed origin, so its stored token was removed; add one with --token-stdin",
+            sanitize_line(name)
+        );
     }
     staged.commit()?;
     Ok(Printed {
@@ -136,7 +140,7 @@ pub fn use_context(env: &Env, name: &str) -> Result<Printed, CliError> {
 
 pub fn ls(env: &Env) -> Result<Printed, CliError> {
     let cfg = match env.config_path() {
-        Some(p) => load_config(&p)?,
+        Some(p) => load_config_with_mode(&p)?.0,
         None => ConfigFile::default(),
     };
     let cur = cfg.current_context.as_deref();
