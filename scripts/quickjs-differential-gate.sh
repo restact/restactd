@@ -9,7 +9,8 @@
 # per-side median fuel over the offsets and name counts, against its budget (2%, 2.5% for /16, 3% for COST_EXCEPTIONS rows and
 # regexp_replace_delete, or its limit in EXCEPTION_LIMITS). A control moves between a few exact figures with the names made
 # before it, so at every offset more than half of each side's figures must have an equal, within CONTROL_TOLERANCE_PCT, among
-# the other side's. A row on one side only fails. QUICKJS_DIFF_EXCEPTION_LIMITS replaces the list (the self-test).
+# the other side's. A row on one side only, a repeated one and a figure that is not a positive whole number fail.
+# QUICKJS_DIFF_EXCEPTION_LIMITS replaces the list (the self-test).
 set -euo pipefail
 dir="${1:?usage: quickjs-differential-gate.sh DIR}"
 # Fuel counts wasm instructions, so a control's figure is exact, but the allocator patch 0020 moves the arena rebuilds its
@@ -22,14 +23,21 @@ EXCEPTION_LIMITS="${QUICKJS_DIFF_EXCEPTION_LIMITS-proxy_own_keys_non_extensible/
 shopt -s nullglob
 pairs=0
 joined="$(mktemp "${TMPDIR:-/tmp}/quickjs-differential-gate.XXXXXX")"
-trap 'rm -f "$joined"' EXIT
+trap 'rm -f "$joined" "$joined.one"' EXIT
 for pr in "$dir"/cost-pristine-*.tsv; do
   off="${pr##*/cost-pristine-}"; off="${off%.tsv}"
   pa="$dir/cost-patched-$off.tsv"
   [ -s "$pr" ] && [ -s "$pa" ] || { echo "quickjs-differential: offset $off has no pristine and patched table" >&2; exit 1; }
   # name, pristine fuel, patched fuel, offset; a fuel is empty when that side's table has no such row
-  awk -F'\t' -v off="$off" 'NR == FNR { base[$1] = $2; next } { print $1 "\t" base[$1] "\t" $2 "\t" off; seen[$1] = 1 }
-    END { for (n in base) if (!(n in seen)) print n "\t" base[n] "\t\t" off }' "$pr" "$pa" >>"$joined"
+  awk -F'\t' -v off="$off" '
+    function refuse(why) { print "quickjs-differential: offset " off ": row " $1 " " why " in " FILENAME; stop = 1; exit 1 }
+    $2 !~ /^[1-9][0-9]*$/ { refuse("has no positive whole figure") }
+    (FILENAME, $1) in had { refuse("is listed twice") }
+    { had[FILENAME, $1] = 1 }
+    NR == FNR { base[$1] = $2; next } { print $1 "\t" base[$1] "\t" $2 "\t" off; seen[$1] = 1 }
+    END { if (!stop) for (n in base) if (!(n in seen)) print n "\t" base[n] "\t\t" off }' "$pr" "$pa" >"$joined.one" \
+    || { tail -n 1 "$joined.one" >&2; exit 1; }
+  cat "$joined.one" >>"$joined"
   pairs=$((pairs + 1))
 done
 for pa in "$dir"/cost-patched-*.tsv; do
@@ -44,9 +52,11 @@ awk -F'\t' -v tol="$CONTROL_TOLERANCE_PCT" -v exc="${COST_EXCEPTIONS:-^$}" -v na
   function pct(pr, pa) { return pr > 0 ? (pa - pr) * 100 / pr : (pa > 0 ? 100 : 0) }
   function abs(x) { return x < 0 ? -x : x }
   BEGIN { n = split(named, e, " "); for (i = 1; i <= n; i++) { split(e[i], kv, "="); lim[kv[1]] = kv[2] } }
-  # why control NAME (m figures a side) changed, or "": judged at each offset over its name counts
-  function control(name, m,   o, j, q, k, x, y, a, b, why) {
-    for (o in offs) {
+  # why control NAME (m figures a side) changed, or "": judged at each offset over its name counts; tally says how many matched
+  function control(name, m,   i, o, j, q, k, x, y, a, b, why) {
+    tally = ""
+    for (i = 1; i <= noffs; i++) {
+      o = offlist[i]
       k = a = b = 0
       for (j = 1; j <= m; j++) if (at[name, j] == o) {
         k++; x = y = 0
@@ -56,6 +66,7 @@ awk -F'\t' -v tol="$CONTROL_TOLERANCE_PCT" -v exc="${COST_EXCEPTIONS:-^$}" -v na
         }
         a += x; b += y
       }
+      tally = tally " " o ":" a "/" b
       if (2 * a <= k || 2 * b <= k) why = why " (offset " o ": " a " of " k " pristine and " b " of " k " patched figures have an equal)"
     }
     return why
@@ -63,7 +74,7 @@ awk -F'\t' -v tol="$CONTROL_TOLERANCE_PCT" -v exc="${COST_EXCEPTIONS:-^$}" -v na
   { full = $1; name = full; sub(/@[0-9]+$/, "", name)
     if (!(name in seen)) { seen[name] = 1; order[++rows] = name }
     if ($2 == "" || $3 == "") { nofig[name] = 1; next }
-    offs[$4] = 1
+    if (!($4 in offs)) { offs[$4] = 1; offlist[++noffs] = $4 }
     if (!((name, full) in known)) { known[name, full] = 1; variants[name]++ }
     k = ++cnt[name]; pr[name, k] = $2 + 0; pa[name, k] = $3 + 0; at[name, k] = $4 }
   END {
@@ -79,7 +90,7 @@ awk -F'\t' -v tol="$CONTROL_TOLERANCE_PCT" -v exc="${COST_EXCEPTIONS:-^$}" -v na
       else if (name in lim) budget = lim[name]
       else budget = (name ~ exc || name ~ /^regexp_replace_delete\//) ? 3 : (name ~ /\/16$/ ? 2.5 : 2)
       printf "%-32s median %+7.2f%%  pristine %d..%d  patched %d..%d  budget %.3g%%\n", name, ratio, a[1], a[m], b[1], b[m], budget
-      if (name ~ /^control_/) { why = control(name, m); if (why != "") { print "  FAIL: an interpreter-only control changed" why; bad = 1 } }
+      if (name ~ /^control_/) { why = control(name, m); print "  figures with an equal, pristine/patched of " m / pairs " at each offset:" tally; if (why != "") { print "  FAIL: an interpreter-only control changed" why; bad = 1 } }
       else if (ratio > budget) { print "  FAIL: over the cost budget"; bad = 1 }
     }
     printf "%d heap offsets\n", pairs

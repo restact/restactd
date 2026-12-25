@@ -257,8 +257,7 @@ fn builtin_cases(n: usize) -> Vec<(String, String, String, String)> {
 
 /// The unused names put before a control or a `json_parse` row, one script for each count: 0, 32, 64 ... 992. Names
 /// made earlier shift the engine's atom numbers and its heap, which moves these rows by up to 2.4% on one runner with no
-/// change to the code they run (ADR-0182, Consequences). Neighbouring counts mostly cost the same, so the counts are spread
-/// out: with 24 counts 7 apart the median still moved by 0.7 points with the first count, with these by 0.06.
+/// change to the code they run (ADR-0182, Consequences). Neighbouring counts mostly cost the same, so they are spread out.
 fn name_counts() -> impl Iterator<Item = usize> {
     (0..32).map(|i| i * 32)
 }
@@ -274,7 +273,7 @@ fn unused_names(count: usize) -> String {
 }
 
 /// Interpreter-only scripts, with `N` the iteration count. No patched builtin runs, so the extra iterations (the cost at
-/// 2N minus the cost at N, which cancels start-up) must cost both runners the same in some name variant; the gate judges it.
+/// 2N minus the cost at N, which cancels start-up) must cost both runners the same at most name counts; the gate judges it.
 const CONTROLS: [(&str, &str); 3] = [
     ("control_arithmetic", "var x = 0; for (var i = 0; i < N; i++) x = (x * 31 + i) | 0;"),
     (

@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Contract test for scripts/quickjs-differential-gate.sh (ADR-0182): the cost gate judges each row on the median over the
-# heap offsets, with the budgets, the named limits and the exact controls. Driven by fixture tables; builds no runner.
+# heap offsets and name counts, with the budgets, the named limits and the exact controls. Driven by fixture tables; builds no runner.
 set -u
 here="$(cd "$(dirname "$0")" && pwd)"
 gate="$here/quickjs-differential-gate.sh"
@@ -144,6 +144,10 @@ d="$tmp/n4"; fxn "$d" 0 control_calls 0:87203306:89303441 7:89303306:91403441
 check "a poll that costs what a collision does shares a figure, but only with half of them: fail" 1 'offset 0: 1 of 2 pristine and 1 of 2 patched' "$d" $none
 d="$tmp/n10"; fxn "$d" 0 control_calls 0:87202410:87203441 7:87203306:87203350 14:87203306:87203441
 check "a cheaper pristine figure that the patched side lacks: pass" 0 '' "$d" $none
+d="$tmp/n11"; fxn "$d" 0 control_calls 0:100000000:100000000 7:101000000:100000000 14:102000000:100000000
+check "only the patched side has a majority: fail" 1 'offset 0: 1 of 3 pristine and 3 of 3 patched' "$d" $none
+d="$tmp/n12"; fxn "$d" 0 control_calls 0:100000000:100000000 7:100000000:101000000 14:100000000:102000000
+check "only the pristine side has a majority: fail" 1 'offset 0: 3 of 3 pristine and 1 of 3 patched' "$d" $none
 d="$tmp/n5"; fxn "$d" 0 control_calls 0:87203306:87203441; fxn "$d" 16 control_calls 0:87203306:87754526
 check "a control with a common figure at one offset of two: fail, naming the other" 1 'changed \(offset 16: 0 of 1 pristine and 0 of 1 patched figures have an equal\)$' "$d" $none
 d="$tmp/n6"; fxn "$d" 0 row_a/2047 0:1000000:1025000 7:1000000:1019000 14:1000000:1018000
@@ -166,6 +170,19 @@ d="$tmp/g3"; fx "$d" row_a/2047 1.0 1.0; rm "$d/cost-patched-16.tsv"
 check "an offset with no patched table: fail" 1 'offset 16 has no pristine and patched table' "$d" $none
 d="$tmp/g3b"; fx "$d" row_a/2047 1.0 1.0; rm "$d/cost-pristine-16.tsv"
 check "an offset with no pristine table: fail" 1 'offset 16 has no pristine and patched table' "$d" $none
+n=0
+for fig in abc nan 0 -5 1.5 ''; do
+  for side in pristine patched both; do
+    n=$((n + 1)); d="$tmp/junk$n"; fx "$d" row_a/2047 1.0 1.0
+    case "$side" in both) sides="pristine patched" ;; *) sides="$side" ;; esac
+    for s in $sides; do printf 'row_a/2047\t%s\n' "$fig" >"$d/cost-$s-16.tsv"; done
+    check "the figure '$fig' on $side: fail" 1 'offset 16: row row_a/2047 has no positive whole figure' "$d" $none
+  done
+done
+d="$tmp/junk0"; fx "$d" control_loop/2047 0; printf 'control_loop/2047\tERR\n' | tee "$d/cost-pristine-0.tsv" >"$d/cost-patched-0.tsv"
+check "a control with no number on either side: fail" 1 'has no positive whole figure' "$d" $none
+d="$tmp/g5"; fxn "$d" 0 row_a/2047 0:1000:1000 0:1000:1000; fxn "$d" 16 row_a/2047 0:1000:1000 32:1000:1000
+check "a row listed twice at one offset: fail" 1 'offset 0: row row_a/2047@0 is listed twice' "$d" $none
 mkdir -p "$tmp/g4"
 check "no tables at all: fail" 1 'no cost tables' "$tmp/g4" $none
 

@@ -13,7 +13,7 @@
 # against patched (ADR-0182, design section 4). QuickJS hashes heap addresses, so one layout moves a row's fuel and its
 # overhead by about 1 to 1.5 points with no code change. Both runners are therefore built at each offset, the same pad
 # appended to the same quickjs.c in both, and scripts/quickjs-differential-gate.sh gates each row on the overhead of the
-# per-side median fuel over the offsets, with the budgets, the named exceptions and the exact controls it describes.
+# per-side median fuel over the offsets and name counts, with the budgets, the named exceptions and the exact controls it describes.
 # Keep the offsets contiguous at a stride of 16, which the median needs. The cost is
 # marginal (fuel of K2 calls minus K1 calls, the empty loop removed), so setup cancels. The correctness corpus runs once
 # per runner, on the first offset: it checks output, not cost.
@@ -153,7 +153,7 @@ if [ "${PLANT:-0}" = 1 ]; then
   ./scripts/quickjs-differential-gate.sh "$W/cost" >"$W/gate.log" || true
   grep -A1 '^control_' "$W/gate.log" || true
   for c in control_arithmetic control_property_calls control_array_index; do
-    grep -A1 "^$c " "$W/gate.log" | grep -q 'FAIL: an interpreter-only control changed' \
+    grep -A1 "^$c " "$W/gate.log" | grep -qE 'FAIL: an interpreter-only control changed \(offset [0-9]+: 0 of [0-9]+ pristine and 0 of [0-9]+ patched' \
       || { echo "quickjs-differential: the gate missed the poll planted in $c" >&2; exit 1; }
   done
   echo "== quickjs-differential: ok (the gate named every planted poll)"
