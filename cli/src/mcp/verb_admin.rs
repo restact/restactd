@@ -104,7 +104,7 @@ async fn resolve_route(
         Ok(doc) => doc,
         Err(timed_out) => return Ok(Err(timed_out)),
     };
-    resolve_in(host, bearer, &doc, &route).await.map(Ok)
+    resolve_in(host, bearer, &doc, &route).await
 }
 
 /// `resolve_route`, also saying whether the host advertises `verb-conditional-requests`
@@ -122,7 +122,7 @@ async fn resolve_route_conditional(
     };
     let conditional = doc.service.has_feature(restact::host::VERB_CONDITIONAL_REQUESTS);
     let props = conditional || doc.service.has_feature(DATA_PROPERTIES);
-    resolve_in(host, bearer, &doc, &route).await.map(|r| Ok((r, conditional, props)))
+    resolve_in(host, bearer, &doc, &route).await.map(|found| found.map(|r| (r, conditional, props)))
 }
 
 /// The route discovery names for `route`, else the builder's own route when an
@@ -135,19 +135,19 @@ async fn resolve_in(
     bearer: Option<&str>,
     doc: &DiscoveryDoc,
     route: &str,
-) -> Result<String, McpError> {
+) -> Result<Result<String, CallToolResult>, McpError> {
     let wanted = canonical_route(route);
     let Some(entry) = doc.verbs.iter().find(|entry| canonical_route(&entry.route) == wanted) else {
         // A concrete route a listed definition covers (a visible template or ancestor) keeps the
         // refusal that says to address it by its template, with no probe: `OPTIONS` answers for
         // any route that resolves, so it cannot tell a child from the verb itself.
-        let deployed = !crate::mcp::forge::covered_by_listing(doc, route)
-            && matches!(
-                host.with_bearer(bearer).route_probe(route).await,
-                Ok(restact::host::RouteProbe::Deployed { .. })
-            );
-        if deployed {
-            return Ok(route.to_string());
+        if !crate::mcp::forge::covered_by_listing(doc, route) {
+            match host.with_bearer(bearer).route_probe(route).await {
+                Ok(restact::host::RouteProbe::Deployed { .. }) => return Ok(Ok(route.to_string())),
+                // Never sent, so it must not read as "not deployed".
+                Err(err) if err.is::<restact::cmdargs::TargetTooLong>() => return tools::host_failure(err).map(Err),
+                _ => {}
+            }
         }
         return Err(McpError::invalid_params(
             format!(
@@ -162,7 +162,7 @@ async fn resolve_in(
     // Defence in depth: discovery text is the host's, but the builder never trusts a string
     // it has not checked.
     crate::mcp::route::check_route(&entry.route).map_err(|why| McpError::invalid_params(why, None))?;
-    Ok(entry.route.clone())
+    Ok(Ok(entry.route.clone()))
 }
 
 /// A host problem or transport failure as the tool result.

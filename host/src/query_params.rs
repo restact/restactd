@@ -156,6 +156,11 @@ pub(crate) fn request_only_refusal(q: &ParsedQuery) -> Option<QueryRefusal> {
     q.params.iter().find_map(|p| request_only(&p.name))
 }
 
+/// The refusal of `_cascade`, whatever its value, on a verb property.
+pub(crate) fn cascade_refusal(q: &ParsedQuery) -> Option<QueryRefusal> {
+    q.params.iter().find(|p| p.name == CASCADE_PARAM).and_then(|p| request_only(&p.name))
+}
+
 /// The refusal for a request the server answers itself: an `access_token` or `_` name first, else the
 /// first name not in `allowed`. `takes` says what the request does take.
 pub(crate) fn builtin_refusal(allowed: &[&str], takes: &'static str, q: &ParsedQuery) -> Option<QueryRefusal> {
