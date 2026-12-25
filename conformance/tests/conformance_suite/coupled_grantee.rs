@@ -43,6 +43,8 @@ enum Fault {
     NoCodePut,
     /// `GET …/code` sends no entity tag.
     NoCodeTag,
+    /// Answers `500` to `OPTIONS` on `rollback`.
+    RollbackOptionsBroken,
 }
 
 struct Verb {
@@ -162,6 +164,7 @@ impl State {
             return problem(404, "not-found");
         }
         match (req.method.as_str(), prop) {
+            ("OPTIONS", "rollback") if fault == Fault::RollbackOptionsBroken => problem(500, "internal"),
             ("OPTIONS", _) => {
                 let allow = match prop {
                     "policy" => "GET, HEAD, PUT, PATCH, OPTIONS",
@@ -176,7 +179,10 @@ impl State {
                 let entries: Vec<Value> = v.history.iter().rev().map(|c| json!({"sha256": tag_of(c)})).collect();
                 Reply::json(200, json!({"sha256": tag_of(&v.code), "history": entries}))
             }
-            ("GET", "policy") => Reply::json(200, Value::Object(v.policy.clone())),
+            // Spaced JSON: the checks may not lean on how a server writes it.
+            ("GET", "policy") => {
+                Reply { body: serde_json::to_string_pretty(&v.policy).unwrap().into(), ..Reply::json(200, json!({})) }
+            }
             ("PUT", "policy") => {
                 let stores = owner || matches!(fault, Fault::PolicyWriteAccepted | Fault::RefusedPolicyStored);
                 if stores {
@@ -461,6 +467,16 @@ fn a_server_without_a_property_the_rollback_needs_skips_or_drops_the_control() {
         assert!(asked, "{fault:?}: the property's OPTIONS was never asked");
         assert!(!happened(&state, "bob", "POST", "/rollback", 204), "{fault:?}: no rollback was possible");
         assert!(happened(&state, "bob", "DELETE", "/code", 403), "{fault:?}: the grantee's delete was never tried");
+    }
+}
+
+#[test]
+fn a_property_question_answered_500_fails_all_three() {
+    let (srv, _) = server(FEATURES, Fault::RollbackOptionsBroken);
+    let rep = run(&srv, &ALL.join(","));
+    for id in ALL {
+        assert_eq!(rep.tag(id), "FAIL", "{id}: {}", rep.dump());
+        assert!(rep.detail(id).contains("OPTIONS"), "{id}: must name the request: {}", rep.dump());
     }
 }
 

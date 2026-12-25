@@ -10568,7 +10568,8 @@ fn strict_redeploy_grantee(c: &Client, ah: &str, bh: &str) -> Result<(), String>
     grantee_rollback(c, ah, bh, &route, &target)?;
     // A code grant is not an ownership transfer.
     let after = c.send("GET", &policy, &a_only, None)?;
-    if after.status != 200 || after.body != before.body || !after.body.contains("\"owner\":\"alice\"") {
+    let kept = json_of(&after);
+    if after.status != 200 || kept != json_of(&before) || kept["owner"] != "alice" {
         return Err(format!(
             "\"{Q_ROLLBACK_KEEPS}\": before={} after={} {}",
             truncate(&before.body),
@@ -10632,7 +10633,7 @@ fn strict_redeploy_manage(c: &Client, ah: &str, bh: &str, history: bool) -> Resu
         format!("a write-grantee's delete: the verb property names registry gives {Q_MANAGE_DELETE}; {e}")
     })?;
     let after = c.send("GET", &policy, &a_only, None)?;
-    if after.body != before.body {
+    if json_of(&after) != json_of(&before) {
         return Err(format!(
             "a refused policy write changed the policy: \"{Q_MANAGE_POLICY}\"; before={} after={}",
             truncate(&before.body),
