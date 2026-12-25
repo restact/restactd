@@ -440,6 +440,58 @@ fn the_mcp_facet_treats_a_script_verb_answer_as_json() {
     });
 }
 
+/// A component whose `invoke` always answers `body`.
+fn constant_component(body: &str) -> Vec<u8> {
+    let data: String = body.bytes().map(|b| format!("\\{b:02x}")).collect();
+    let len = body.len();
+    wat::parse_str(format!(
+        r#"(component
+  (core module $m
+    (memory (export "memory") 1)
+    (data (i32.const 1024) "{data}")
+    (func (export "realloc") (param i32 i32 i32 i32) (result i32) i32.const 4096)
+    (func (export "invoke") (param i32 i32) (result i32)
+      i32.const 256 i32.const 0 i32.store
+      i32.const 260 i32.const 1024 i32.store
+      i32.const 264 i32.const {len} i32.store
+      i32.const 256))
+  (core instance $i (instantiate $m))
+  (type $err0 (record (field "code" string) (field "message" string)))
+  (export $err "invocation-error" (type $err0))
+  (type $f (func (param "input" (list u8)) (result (result (list u8) (error $err)))))
+  (func (export "invoke") (type $f)
+    (canon lift (core func $i "invoke") (memory (core memory $i "memory")) (realloc (core func $i "realloc")))))"#
+    ))
+    .expect("the component is valid WAT")
+}
+
+/// A component that declares no type is text at the facet even when its body parses as JSON, escapes unread; the same
+/// code with `produces=application/json` is structured.
+fn the_mcp_facet_never_reads_an_undeclared_component_answer_as_json() {
+    let body = r#"{ "word" : "\u0062anned" }"#;
+    let wasm = constant_component(body);
+    crate::batch::each(&BACKENDS, |iso| {
+        let mut env = vec![("RESTACT_MCP", "1")];
+        if let Some(i) = iso {
+            env.push(("RESTACT_ISOLATION", i));
+        }
+        let h = HostProc::start(&env);
+        for (route, produces) in [("sp/t:bare", ""), ("sp/t:typed", "&produces=application/json")] {
+            let url = format!("{}/act/modules?verb={route}&kind=function&wall_ms=30000{produces}", h.base);
+            assert_eq!(status_of(http().post(&url).header("Content-Type", WASM).send(&wasm[..])), 201, "[{iso:?}]");
+            let (st, _, answered) = invoke(&h, "GET", route);
+            assert_eq!((st, answered.as_str()), (200, body), "[{iso:?}] {route} over HTTP");
+        }
+        let r = mcp_call(&h, "call_function", json!({"route": "sp/t:bare"}));
+        assert_eq!(r["isError"], false, "[{iso:?}] {r}");
+        assert!(r.get("structuredContent").is_none(), "[{iso:?}] {r}");
+        assert_eq!(r["content"], json!([{"type": "text", "text": body}]), "[{iso:?}] {r}");
+        let r = mcp_call(&h, "call_function", json!({"route": "sp/t:typed"}));
+        assert_eq!(r["structuredContent"], json!({"word": "banned"}), "[{iso:?}] {r}");
+        assert_eq!(r["content"], json!([{"type": "text", "text": body}]), "[{iso:?}] {r}");
+    });
+}
+
 #[test]
 fn script_produces_default_2201_batch_01() {
     batch!(
@@ -475,6 +527,7 @@ fn script_produces_default_2201_batch_03() {
         an_explicit_text_type_is_what_the_response_carries,
         the_openapi_document_shows_json_for_a_script_verb,
         the_mcp_facet_treats_a_script_verb_answer_as_json,
+        the_mcp_facet_never_reads_an_undeclared_component_answer_as_json,
         an_http_shaped_script_verb_without_produces_answers_json,
     );
 }

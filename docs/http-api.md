@@ -112,7 +112,8 @@ caller who may not run the verb gets the `403`, `404`, `405` or `429` it would g
 nothing of what the verb declares. The refusal also comes before a keyed replay, an async `202` and a signed
 delivery's replay claim, so a re-sent request with an added parameter is `400`, not the stored answer. For the same reason a request with a
 query gets the `503` of a `readers:` rule that cannot be checked, not the stored answer or a `202`. An object path
-has its own list: see [Query parameters on an object path](#query-parameters-on-an-object-path).
+has its own list: see [Query parameters on an object path](#query-parameters-on-an-object-path). A verb's
+properties (`…:verb/code` and the others) [take none](#query-parameters-on-a-verb-property).
 
 #### Query parameters on an object path
 
@@ -254,11 +255,9 @@ parameter changes no answer decided before this refusal: a caller refused for la
 precondition, gets the same answer with it. Check that discovery advertises the token before sending it: a server
 without the feature may not refuse a parameter it does not know, and would then delete the verbs.
 
-The parameter belongs to the object. On a [verb property](#verb-properties), such as
-`DELETE /act/<obj>:<verb>/code?_cascade=refuse`, it is `400` `invalid-input` naming `_cascade`, with any value and
-any method but `OPTIONS`, and nothing changes: ignored there, it would remove a verb for a client that asked for the
-opposite. The `401` or `403` that the credential alone decides, and the `403` for a write to a server-provided verb,
-come first.
+The parameter belongs to the object. On a verb property, such as `DELETE /act/<obj>:<verb>/code?_cascade=refuse`, it is
+`400` `invalid-input` with any value, as [every parameter is there](#query-parameters-on-a-verb-property), and nothing
+changes: ignored, it would remove a verb for a client that asked for the opposite.
 
 Boundaries:
 
@@ -1036,6 +1035,19 @@ curl -X PUT -H 'If-Match: "<tag>"' -H 'Content-Type: application/json' \
      --data-binary '{"read":"public"}' localhost:8080/act/docs:summarize/policy   # -> 204, or 412 if changed
 ```
 
+#### Query parameters on a verb property
+
+No property takes a query parameter. A request that carries one is refused `400` `invalid-input`, with the name in
+`detail` and in `errors[0].source.parameter`, and nothing changes. This holds for every property and every method but
+`OPTIONS`, which does not read the query. Names are compared after decoding, an empty name (`?=x`) is a name too, and a
+refusal never repeats the value. Of several names it reports `access_token` or one that starts with `_` first, else the
+first sent.
+
+The request alone decides it, so the answer is the same whether or not the verb exists or the caller may read it. An
+unknown property name, or a method the property lacks, is `400` with a parameter and `404` or `405` without one. These
+answers come first: the `401` or `403` that the credential alone decides, the `403` for a write to a server-provided
+verb, the `501` for a nested verb path, and the `400` for a body that repeats a member name or holds U+0000.
+
 #### Overlapping declarations
 
 Two verbs can declare the same data property for the same objects, for example one on `notes/{id}` and one on `notes/7`. Their patterns overlap when they have the same number of segments and at each position the segments are equal or one is a `{…}`. A `PUT …/props` is refused `409` `conflict`, and changes nothing, when it declares
@@ -1046,7 +1058,17 @@ Two verbs can declare the same data property for the same objects, for example o
 
 The detail lists the refused names of the request together, up to 4096 bytes, and then counts the rest. It names the other verb only if you may read that verb. A name whose stored declaration you send unchanged is not checked again.
 
-Other overlaps are accepted with `Restact-Warning: property-overlap`: two `instance` rules of one owner, and a rule of the higher owner over an older one. The more specific pattern's rule then applies alone, as it does for verbs, so a wider rule saved later does not tighten the property where the older rule matches. Declare a rule on the pattern of the objects that carry the property, and treat a missing property in a verb as the restrictive case, since a read list can hide it.
+Other overlaps are accepted with `Restact-Warning: property-overlap`: two `instance` rules of one owner, and a rule of the higher owner over an older one.
+
+The rules for a name on patterns of the same number of segments apply together to the objects they match:
+
+- reading needs every `acl.read` list to admit the caller, and writing or removing needs every `acl.write` list;
+- one `final` rule makes the property write-once;
+- one `instance` rule makes the value the object's own, and `owner` then means the object's owner in every list, those of the `shared` rules included;
+- `default`, `inherit` and `type` come from the most specific rule of that scope (from the left, a literal segment before a `{…}`; on one pattern, a native verb before an uploaded one);
+- when every rule is `shared`, `owner` in each list means the owner of the verb that carries it, and the value is stored for the most specific pattern.
+
+A rule on a pattern with more segments does not add up with these: it replaces them for the objects it matches. So declare a rule on the pattern of the objects that carry the property, and treat a missing property in a verb as the restrictive case, since a read list can hide it.
 
 To see which names overlap, read `GET …:verb/history`, which needs `write` on the verb. Its `propertyOverlaps` member, left out when empty, is an array of `{"name", "kind", "route"}`. `route` is the other verb, sent only if you may read it; verbs you may not read share one entry per name and kind. `kind` is `same-level`; `instance-over-shared` when your rule is `shared` and the other is `instance`; or `deeper` when the other pattern has more segments and replaces your rule for the objects it matches. The array holds at most 256 entries, ordered by name, kind and route. When some were left out, the body also has `"propertyOverlapsTruncated": true`.
 

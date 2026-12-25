@@ -2207,6 +2207,178 @@ static void concat_strings_owned_allocation_failure(void)
     }
 }
 
+/* A marker a site stored would be a wrong value for script (typeof "unknown"). An unchecked site ignores the refusal, so script
+ * holds the marker until the next call, loop or handler ends the run (ADR-0179 D9). */
+typedef struct { const char *name, *setup, *site; bool unchecked; } StoreSite;
+
+static const StoreSite store_sites[] = {
+    { "fill", "var O = { length: 40 }, V = 2n ** 80n;", "Array.prototype.fill.call(O, V)" },
+    { "fill, sparse array", "var O = []; O[1000003] = 1; O.length = 40;", "O.fill('v')" },
+    { "typed-array set, strings", "var A = new BigInt64Array(4), S = ['0x1ffffffffffffffff', '-98765432109876543210', '3', '4'];", "A.set(S)" },
+    { "typed-array set, BigInt elements", "var A = new BigInt64Array(4), S = new BigUint64Array([B, B, B]);", "A.set(S)" },
+    { "typed-array set, String object", "var A = new Float64Array(4), S = new String('123');", "A.set(S)" },
+    { "concat, BigInt elements", "var S = new BigUint64Array([B, B, B]); S[Symbol.isConcatSpreadable] = true;", "[1].concat(S, S)" },
+    { "concat into an array script holds", "var S = new BigUint64Array([B, B, B]), A = [1]; S[Symbol.isConcatSpreadable] = true;"
+      " A.constructor = { [Symbol.species]: function () { return T; } };", "A.concat(S, S)" },
+    { "concat, String object", "var S = new String('\u0661\u0662\u0663'); S[Symbol.isConcatSpreadable] = true;", "[1].concat(S, S)" },
+    { "splice, array-like", "var O = { length: 6, 0: 'a', 1: 'b', 2: 'c', 3: 'd', 4: 'e', 5: 'f' };", "Array.prototype.splice.call(O, 1, 2, B, B, B, B)" },
+    { "splice, array", "var O = [1, 2, 3, 4, 5, 6];", "O.splice(1, 2, B, B, B, B, B, B, B, B, B, B)" },
+    { "slice, BigInt elements", "var O = new BigUint64Array([B, B, B]);", "Array.prototype.slice.call(O, 0, 3)" },
+    { "toSpliced, BigInt elements", "var O = new BigUint64Array([B, B, B]);", "Array.prototype.toSpliced.call(O, 0, 1)" },
+    { "JSON.parse, object", "var J = '{\"a\":\"\u0661\u0662\",\"b\":{\"c\":[1.5,\"x\\\\ny\",null]},\"12\":true}';", "JSON.parse(J)" },
+    { "JSON.parse, reviver", "var J = '{\"a\":\"\u0661\u0662\",\"b\":{\"c\":[1.5,\"x\\\\ny\"]}}';",
+      "JSON.parse(J, function (k, v) { kind = typeof v; return v; })" },
+    { "define, object literal", "var S = [1, 2, 3];", "({ a: 1, ['b' + S]: B + B, 14: S })" },
+    { "define, spread", "var S = new String('\u0661\u0662\u0663');", "({ ...S })" },
+    { "define, fromEntries", "var S = [['a', B], ['b', B]];", "Object.fromEntries(S)" },
+    { "set, assign", "var S = new String('\u0661\u0662\u0663');", "Object.assign(T, S)" },
+    { "set, Reflect.set", "var K = ['k'];", "Reflect.set(T, K, B)" },
+    { "set, computed key", "var K = ['k'];", "T[K] = B + B" },
+    { "element read", "var S = new BigUint64Array([B]);", "S[0]", true },
+};
+
+/* ran_on: a statement after the site ran. escaped: the embedder's function or a handler ran. seen: script held a marker while it ran.
+ * held: one lies in what the site built, for a call the embedder starts anew. */
+typedef struct { bool refused, in_site, ran_on, escaped, seen, held, uncatchable, unread; long requests; } StoreRun;
+
+static int global_int(JSContext *ctx, const char *name)
+{
+    JSValue global = JS_GetGlobalObject(ctx), v = JS_GetPropertyStr(ctx, global, name);
+    int32_t n = 0;
+
+    assert(JS_VALUE_GET_TAG(v) == JS_TAG_INT);
+    JS_ToInt32(ctx, &n, v);
+    JS_FreeValue(ctx, global);
+    return n;
+}
+
+static int embedder_calls;
+
+static JSValue count_call(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv)
+{
+    embedder_calls++;
+    return JS_UNDEFINED;
+}
+
+static StoreRun run_store_site(const StoreSite *s, long fail_at)
+{
+    static const char go[] =
+        "function go() { try { phase = 1; let v = %s; phase = 2; kind = typeof v; R = v; embedder(v); }"
+        " catch (e) { handled = 1; } finally { closed = 1; } }"
+        "function holds(v, d) { if (typeof v == 'unknown') return true; if (d > 4 || v === null || typeof v != 'object') return false;"
+        " return keys(v).some(function (k) { return holds(v[k], d + 1); }); }"
+        "function check() { return holds(R, 0) || holds(T, 0); }";
+    char code[2048];
+    JSRuntime *rt = JS_NewRuntime2(&failing_mf, NULL);
+    JSContext *ctx = JS_NewContext(rt);
+    JSValue global, f, ret, exc;
+    StoreRun r = { 0 };
+    const char *kind;
+    int phase;
+
+    /* The engine builds Reflect at its first use: check() needs it whatever the site was refused. */
+    ret = eval(ctx, "var phase = 0, kind = '', handled = 0, closed = 0, R = 0, T = [], B = 2n ** 63n, keys = Reflect.ownKeys;");
+    assert(!JS_IsException(ret));
+    JS_FreeValue(ctx, ret);
+    ret = eval(ctx, s->setup);
+    assert(!JS_IsException(ret));
+    JS_FreeValue(ctx, ret);
+    assert(snprintf(code, sizeof(code), go, s->site) < (int)sizeof(code));
+    ret = eval(ctx, code);
+    assert(!JS_IsException(ret));
+    JS_FreeValue(ctx, ret);
+    global = JS_GetGlobalObject(ctx);
+    JS_SetPropertyStr(ctx, global, "embedder", JS_NewCFunction(ctx, count_call, "embedder", 1));
+    embedder_calls = 0;
+    f = JS_GetPropertyStr(ctx, global, "go");
+    alloc_failure.requests = 0;
+    alloc_failure.fail_at = fail_at;
+    alloc_failure.span = 0;
+    alloc_failure.armed = true;
+    ret = JS_Call(ctx, f, JS_UNDEFINED, 0, NULL);
+    alloc_failure.armed = false;
+    r.requests = alloc_failure.requests;
+    r.refused = JS_HasHeapRefused(rt);
+    exc = JS_GetException(ctx);
+    r.uncatchable = JS_IsException(ret) && JS_IsUncatchableError(exc);
+    JS_FreeValue(ctx, exc);
+    JS_FreeValue(ctx, ret);
+    phase = global_int(ctx, "phase");
+    r.in_site = phase == 1;
+    r.escaped = embedder_calls || global_int(ctx, "handled") || global_int(ctx, "closed");
+    r.ran_on = phase == 2 || r.escaped;
+    if (r.refused && r.ran_on)
+        printf("  %s, request %ld refused: phase %d, catch %d, finally %d, calls %d\n", s->name, fail_at, phase,
+               global_int(ctx, "handled"), global_int(ctx, "closed"), embedder_calls);
+    JS_ResetStopping(rt);
+    JS_FreeValue(ctx, f);
+    ret = JS_GetPropertyStr(ctx, global, "kind");
+    kind = JS_ToCString(ctx, ret);
+    r.seen = kind && !strcmp(kind, "unknown");
+    JS_FreeCString(ctx, kind);
+    JS_FreeValue(ctx, ret);
+    f = JS_GetPropertyStr(ctx, global, "check");
+    ret = JS_Call(ctx, f, JS_UNDEFINED, 0, NULL);
+    if (JS_IsException(ret)) {
+        /* Reading a marker out of a property throws this, so the site left one behind. */
+        JSValue e = JS_GetException(ctx);
+        const char *m = JS_ToCString(ctx, e);
+        if (!m || !strstr(m, "exception without a value")) {
+            printf("  %s, request %ld: reading the result back threw: %s\n", s->name, fail_at, m ? m : "nothing readable");
+            r.unread = true;
+        }
+        JS_FreeCString(ctx, m);
+        JS_FreeValue(ctx, e);
+        r.held = true;
+    } else {
+        r.held = JS_VALUE_GET_BOOL(ret);
+    }
+    JS_FreeValue(ctx, f);
+    JS_FreeValue(ctx, global);
+    JS_FreeContext(ctx);
+    JS_FreeRuntime(rt);
+    return r;
+}
+
+/* A refusal at any allocation of a site ends the call before any later call or handler, and before any later statement unless
+ * the site is unchecked. The run with no refusal is the control. */
+static void store_site_refusal_ends_the_call(void)
+{
+    size_t i;
+    int bad = 0;
+
+    setvbuf(stdout, NULL, _IOLBF, 0);
+    for (i = 0; i < countof(store_sites); i++) {
+        const StoreSite *s = &store_sites[i];
+        StoreRun r = run_store_site(s, 0);
+        long n, requests = r.requests, in_site = 0, held = 0, ran_on = 0, escaped = 0, seen = 0, caught = 0, unread = 0;
+        bool wrong;
+
+        if (r.refused || !r.escaped || embedder_calls != 1 || r.in_site || r.held) {
+            printf("case %s: the control run did not complete\n", s->name);
+            bad++;
+        }
+        for (n = 1; n <= requests; n++) {
+            r = run_store_site(s, n);
+            assert(r.refused);
+            in_site += r.in_site;
+            held += r.held;
+            ran_on += r.ran_on;
+            escaped += r.escaped;
+            seen += r.seen;
+            caught += !r.uncatchable;
+            unread += r.unread;
+        }
+        printf("site %-36s requests %3ld, refused in the site %3ld, ran on %ld, escaped %ld, saw the marker %ld, not uncatchable %ld, marker left behind %ld\n",
+               s->name, requests, in_site, ran_on, escaped, seen, caught, held);
+        wrong = (s->unchecked ? !seen || !held : !in_site || ran_on || seen) || escaped || caught || unread;
+        if (wrong)
+            printf("case %s: see its site line\n", s->name);
+        bad += wrong;
+    }
+    assert(!bad);
+}
+
 #define CELL(n) { #n, n }
 static const struct { const char *name; void (*fn)(void); } cells[] = {
     CELL(c4322ed3_out_of_memory_exception_runs_no_gc),
@@ -2263,6 +2435,7 @@ static const struct { const char *name; void (*fn)(void); } cells[] = {
     CELL(charge_interrupt_stops_the_call_under_any_refusal),
     CELL(charge_interrupt_after_a_refused_allocation_ends_the_call),
     CELL(concat_strings_owned_allocation_failure),
+    CELL(store_site_refusal_ends_the_call),
 };
 
 int main(int argc, char **argv)
