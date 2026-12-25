@@ -37,6 +37,9 @@ parts() { # GATE HOST LANES -> the three part entries
 }
 
 case_ "heavy=false, parts skipped" 0 "$(doc "$(cl success false)" "$(part gate skipped)" "$(part suites-host skipped)" "$(part suites-lanes skipped)")"
+# A draft: heavy=false, and only the gate may have run.
+case_ "draft, gate succeeded" 0 "{$(cl success false),$(parts success skipped skipped)}"
+case_ "draft, gate failed" 1 "{$(cl success false),$(parts failure skipped skipped)}"
 case_ "heavy=true, all parts succeeded" 0 "{$(cl success true),$(parts success success success)}"
 case_ "heavy=true, suites-host skipped" 1 "{$(cl success true),$(parts success skipped success)}"
 case_ "heavy=true, suites-lanes failed" 1 "{$(cl success true),$(parts success success failure)}"

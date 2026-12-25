@@ -1105,8 +1105,12 @@ impl BridgeServer {
                 let line = format!("REST:ACT problem reading {uri}: {}", problem.summary());
                 Err(McpError::internal_error(problem.with_failure(line), None))
             }
+            // Its own message: the URI is what is too long, so it is not repeated.
             Err(err) => Err(McpError::internal_error(
-                format!("host call failed reading {uri}: {}", tools::inline_err_text(&err, true)),
+                match err.downcast_ref::<restact::cmdargs::TargetTooLong>() {
+                    Some(over) => over.to_string(),
+                    None => format!("host call failed reading {uri}: {}", tools::inline_err_text(&err, true)),
+                },
                 None,
             )),
         }
@@ -4664,6 +4668,8 @@ mod m9_verb_admin_tests {
         policy_get_status: u16,
         /// `Restact-Warning` value the policy PUT answers with
         policy_put_warning: Option<String>,
+        /// The same for the props PUT
+        props_put_warning: Option<String>,
     }
 
     fn shout() -> VerbRec {
@@ -4696,6 +4702,7 @@ mod m9_verb_admin_tests {
                 features: ALL_FEATURES.to_vec(),
                 policy_get_status: 200,
                 policy_put_warning: None,
+                props_put_warning: None,
                 object_policy: json!({"owner": "sub:wiz", "read": ["public"],
                                       "write": ["owner"], "delete": ["owner"]}),
             }
@@ -4724,6 +4731,7 @@ mod m9_verb_admin_tests {
             };
             let policy_get_status = w.policy_get_status;
             let policy_put_warning = w.policy_put_warning.clone();
+            let props_put_warning = w.props_put_warning.clone();
             let mut parts = req.path.splitn(2, '?');
             let path = unescape_route_chars(parts.next().unwrap_or(""));
             let query = parts.next().unwrap_or("").to_string();
@@ -4789,7 +4797,9 @@ mod m9_verb_admin_tests {
                         match body.get("dataProperties") {
                             Some(arr) => {
                                 rec.props = arr.clone();
-                                (204, String::new(), Vec::new())
+                                let header =
+                                    props_put_warning.map(|v| format!("restact-warning: {v}\r\n")).unwrap_or_default();
+                                (204, header, Vec::new())
                             }
                             None => problem_reply(400, "props body must be {\"dataProperties\": [...]}"),
                         }
@@ -5340,6 +5350,43 @@ mod m9_verb_admin_tests {
             "the declarations must reach the host as the dataProperties object"
         );
         assert_eq!(world.lock().unwrap().verbs[ROUTE].props, props);
+    }
+
+    async fn set_props_with_warning(warning: Option<&str>) -> CallToolResult {
+        let mut world = AdminWorld::new();
+        world.props_put_warning = warning.map(str::to_string);
+        let (host, _) = admin_host(world).await;
+        let srv = server(&host.url, true, true);
+        bounded(srv.call_admin_tool_impl(
+            admin_tools::SET_VERB_PROPS,
+            args(json!({"object": "demo", "verb": "shout", "dataProperties": [{"name": "note"}]})),
+            None,
+        ))
+        .await
+        .unwrap()
+    }
+
+    async fn set_verb_props_carries_the_overlap_warning_and_is_unchanged_without_one() {
+        let plain = set_props_with_warning(None).await;
+        assert!(sc(&plain).get("warnings").is_none(), "{:?}", sc(&plain));
+
+        let warned = set_props_with_warning(Some("property-overlap")).await;
+        assert_ne!(warned.is_error, Some(true), "{}", text(&warned));
+        assert_eq!(sc(&warned)["warnings"], json!(["property-overlap"]), "{:?}", sc(&warned));
+        assert_eq!(warned.content.len(), plain.content.len() + 1, "{}", text(&warned));
+        assert!(
+            text(&warned).contains("Warning: ") && text(&warned).contains("propertyOverlaps"),
+            "the text names where the overlaps are listed: {}",
+            text(&warned)
+        );
+    }
+
+    async fn set_verb_props_does_not_echo_an_unknown_warning() {
+        for value in ["pwned-unknown", "\"property-overlap;pwned\"", "property-overlap;note=pwned"] {
+            let result = set_props_with_warning(Some(value)).await;
+            let all = format!("{} {:?}", text(&result), sc(&result));
+            assert!(!all.contains("pwned"), "{value}: {all}");
+        }
     }
 
     /// The tool's `dataProperties` is an ARRAY of declarations; anything else is refused up front
@@ -6397,6 +6444,8 @@ mod m9_verb_admin_tests {
         set_verb_policy_refuses_any_key_but_read_execute_write_and_an_empty_policy().await;
         set_verb_props_puts_the_declarations_array().await;
         set_verb_props_rejects_a_non_array_and_sends_nothing().await;
+        set_verb_props_carries_the_overlap_warning_and_is_unchanged_without_one().await;
+        set_verb_props_does_not_echo_an_unknown_warning().await;
     }
 
     #[tokio::test]
@@ -12718,5 +12767,180 @@ mod object_write_args_tests {
     #[tokio::test]
     async fn delete_object_takes_no_if_none_match() {
         delete_object_refuses_if_none_match().await;
+    }
+}
+
+// A request over the 65,534-byte URL limit is a tool error naming the limit and the field (a resource request
+// keeps a protocol error with the same message), and nothing is sent.
+#[cfg(test)]
+mod long_url_tests {
+    use super::*;
+    use restact::testing::{bounded, json_reply, mock_router, CapturedRequest, MockHost};
+    use serde_json::{json, Value};
+
+    const LIMIT: usize = 65_534;
+
+    fn server(url: &str) -> BridgeServer {
+        BridgeServer::new(
+            vec![HostClient::new(url, None).unwrap()],
+            vec!["default".to_string()],
+            false,
+            true,
+            true,
+            None,
+            vec![None],
+            vec![true],
+            crate::mcp::foreign::ForeignActions::Allow,
+        )
+    }
+
+    fn entry(route: &str, kind: &str) -> Value {
+        let name = route.rsplit(':').next().unwrap();
+        json!({"route": route, "verb": {"name": name, "kind": kind, "httpVerb": {
+            "requestHeaders": [], "produces": ["application/json"], "redirects": "none", "requestQuery": ["a"]}}})
+    }
+
+    async fn host() -> MockHost {
+        let doc = json!({
+            "service": {"features": ["data-plane", "object-listing", "object-listing-prefix", "object-query",
+                "verb-http-handler", "verb-http-query",
+                "object-policy-read"]},
+            "verbs": [entry("demo:go", "action"), entry("demo:fetch", "function")]
+        });
+        mock_router(move |req| {
+            if req.path.split('?').next() == Some("/.well-known/restact") {
+                return json_reply(200, &doc);
+            }
+            json_reply(200, &json!({"objects": []}))
+        })
+        .await
+    }
+
+    fn sent(h: &MockHost) -> Vec<CapturedRequest> {
+        h.requests().into_iter().filter(|r| r.path.starts_with("/act")).collect()
+    }
+
+    fn object(v: Value) -> Option<rmcp::model::JsonObject> {
+        v.as_object().cloned()
+    }
+
+    async fn call(h: &MockHost, tool: &str, args: Value) -> Result<CallToolResult, McpError> {
+        let srv = server(&h.url);
+        match tool {
+            "call_function" | "call_action" => bounded(srv.call_verb_tool_impl(tool, object(args), None)).await,
+            "demo__go" => bounded(srv.call_discovered_verb_impl(tool, object(args), None)).await,
+            _ => bounded(srv.call_builtin_data_tool_impl(tool, object(args), None)).await,
+        }
+    }
+
+    fn assert_message(case: &str, message: &str) {
+        let shown: String = message.chars().take(400).collect();
+        assert!(message.contains("65534") || message.contains("65,534"), "{case}: names the limit: {shown}");
+        assert!(message.contains("Nothing was sent"), "{case}: {shown}");
+        assert!(!message.contains(&"a".repeat(100)), "{case}: a value is never printed: {shown}");
+    }
+
+    #[tokio::test]
+    async fn every_tool_that_takes_a_path_or_query_answers_an_over_long_one_with_a_tool_error() {
+        let long = "a".repeat(70_000);
+        let path = format!("demo/{long}");
+        let cases = [
+            ("call_function", json!({"route": "demo:fetch", "query": {"a": long}}), json!("a")),
+            // Not in discovery, so the route probe is the first request that carries it.
+            ("call_function", json!({"route": format!("{path}:other")}), Value::Null),
+            ("demo__go", json!({"__query": {"a": long}}), json!("a")),
+            ("list_objects", json!({"prefix": format!("{long}/")}), json!("prefix")),
+            ("list_objects", json!({"filter": format!("title={long}")}), json!("filter")),
+            ("get_object", json!({"path": path}), Value::Null),
+            ("put_object", json!({"path": path, "value": {"k": "v"}}), Value::Null),
+        ];
+        for (tool, args, field) in cases {
+            let case = format!("{tool} ({field})");
+            let h = host().await;
+            let result = match call(&h, tool, args).await {
+                Ok(result) => result,
+                Err(e) => panic!("{case}: a tool error, not a protocol error (code {:?})", e.code),
+            };
+            assert_eq!(result.is_error, Some(true), "{case}");
+            let body = result.structured_content.clone().unwrap_or_default();
+            assert_eq!(body["title"], json!("request too long"), "{case}");
+            assert_eq!(body["field"], field, "{case}");
+            let detail = body["detail"].as_str().unwrap_or_default();
+            assert_message(&case, detail);
+            assert_message(&case, &serde_json::to_string(&result).unwrap());
+            assert!(sent(&h).is_empty(), "{case}: {} requests sent", sent(&h).len());
+        }
+    }
+
+    #[tokio::test]
+    async fn a_tool_query_is_sent_at_the_limit_and_refused_one_byte_over() {
+        for extra in [0, 1] {
+            let h = host().await;
+            let len = LIMIT - h.url.len() - "/act/demo:fetch?a=".len() + extra;
+            let args = json!({"route": "demo:fetch", "query": {"a": "a".repeat(len)}});
+            let result = call(&h, "call_function", args).await;
+            if extra == 0 {
+                assert_ne!(result.ok().and_then(|r| r.is_error), Some(true), "at the limit");
+                assert_eq!(sent(&h).len(), 1);
+                assert_eq!(sent(&h)[0].path.len(), LIMIT - h.url.len());
+            } else {
+                assert_eq!(result.ok().and_then(|r| r.is_error), Some(true), "one over is a tool error");
+                assert!(sent(&h).is_empty());
+            }
+        }
+    }
+
+    /// The admin tools put a route or path in the URL too; `get_policy`'s own query is not what is too long.
+    #[tokio::test]
+    async fn an_admin_tool_with_an_over_long_path_names_no_field() {
+        let path = format!("demo/{}", "a".repeat(70_000));
+        // `verb_history` probes a route discovery omits, so the probe is what refuses it.
+        for (tool, args) in
+            [("get_policy", json!({"path": path})), ("verb_history", json!({"object": path, "verb": "x"}))]
+        {
+            let h = host().await;
+            let result = match bounded(server(&h.url).call_admin_tool_impl(tool, object(args), None)).await {
+                Ok(result) => result,
+                Err(e) => panic!("{tool}: a tool error, not a protocol error (code {:?})", e.code),
+            };
+            let body = result.structured_content.clone().unwrap_or_default();
+            assert_eq!(body["title"], json!("request too long"), "{tool}");
+            assert_eq!(body["field"], Value::Null, "{tool}");
+            assert_message(tool, &serde_json::to_string(&result).unwrap());
+            assert!(sent(&h).is_empty(), "{tool}: {} requests sent", sent(&h).len());
+        }
+    }
+
+    /// A query piece longer before its `=` than after may be a bare value, and a fragment counts toward the limit.
+    #[tokio::test]
+    async fn an_over_long_resource_uri_never_echoes_its_query_or_fragment() {
+        let long = "a".repeat(70_000);
+        for (what, tail) in
+            [("bare", format!("?{long}")), ("padded", format!("?{long}==")), ("fragment", format!("#{long}"))]
+        {
+            let h = host().await;
+            let uri = format!("{}/act/demo{tail}", h.url);
+            let err = bounded(server(&h.url).read_resource_impl(&uri, None)).await.expect_err(what);
+            assert_message(what, &err.message);
+            assert!(!err.message.contains("largest field"), "{what}");
+            assert!(sent(&h).is_empty(), "{what}: {} requests sent", sent(&h).len());
+        }
+    }
+
+    #[tokio::test]
+    async fn an_over_long_resource_request_is_a_protocol_error_with_the_same_message() {
+        let long = "a".repeat(70_000);
+
+        let h = host().await;
+        let uri = format!("{}/act/demo/{long}", h.url);
+        let err = bounded(server(&h.url).read_resource_impl(&uri, None)).await.expect_err("resources/read");
+        assert_message("resources/read", &err.message);
+        assert!(sent(&h).is_empty(), "resources/read: {} requests sent", sent(&h).len());
+
+        let h = host().await;
+        let err = bounded(server(&h.url).list_resources_impl(Some(long), None)).await.expect_err("resources/list");
+        assert_message("resources/list", &err.message);
+        assert!(err.message.contains("pageToken"), "resources/list names the field");
+        assert!(sent(&h).is_empty(), "resources/list: {} requests sent", sent(&h).len());
     }
 }

@@ -303,8 +303,8 @@ features and runs against any compliant server.
   never `grep -r` from the root, which crawls `target/`, `examples/*/target/` and `.superpowers/`;
   read big docs (this file, the draft, `docs/configuration.md`) by heading. Each agent file
   carries the full block.
-- **Draft PRs, ready when green.** Open PRs with `gh pr create --draft`; a draft runs only the
-  light CI jobs (CI runs on GitHub-hosted runners). Iterate on the local tiers, then `gh pr ready` starts the
+- **Draft PRs, ready when green.** Open PRs with `gh pr create --draft`; a draft runs the
+  light CI jobs and, for a code change, the 3-minute compile gate (CI runs on GitHub-hosted runners). Iterate on the local tiers, then `gh pr ready` starts the
   authoritative run. Merge on that run's checks, not the draft's, and never re-run an old run to
   pick up CI changes (`verify-green` §Merge check; Chris, 2026-10-19).
 - **Outside contributors' PRs are never built on a maintainer workstation** (Chris, 2026-11-04,

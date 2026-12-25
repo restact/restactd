@@ -692,8 +692,7 @@ fn count_production_eprintln(rel: &str) -> Vec<String> {
             }
             continue;
         }
-        let next_is_inline_mod =
-            lines.get(lineno + 1).is_some_and(|n| n.starts_with("mod ") && n.trim_end().ends_with('{'));
+        let next_is_inline_mod = lines.get(lineno + 1).is_some_and(|n| crate::site_pin::opens_inline_mod(n));
         if *line == "#[cfg(test)]" && next_is_inline_mod {
             in_test_mod = true;
             continue;

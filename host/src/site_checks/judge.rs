@@ -46,7 +46,7 @@ pub(crate) fn shown(e: &InvokeError) -> Option<(&str, Cow<'_, str>)> {
         E::ScriptLimit { limit, detail } => (limit.code(), detail.into()),
         E::VerbFailed(failure) => (failure.code(), failure.detail().into()),
         E::Refused { code, detail } => (code, detail.into()),
-        E::Forbidden(m) => ("forbidden", m.into()),
+        E::Forbidden(m) | E::PropertyForbidden(m) => ("forbidden", m.into()),
         E::PropertyFinal(m) => ("property-final", m.into()),
         E::PreconditionFailed(m) => ("precondition-failed", m.into()),
         E::Quota(hit) => ("quota", hit.detail().into()),
@@ -267,10 +267,14 @@ fn classify(media_type: &str) -> (bool, bool) {
     (json, utf8)
 }
 
-/// The one type a prepared function may declare: `application/json`, with no charset but UTF-8.
+/// The one type a prepared function may declare: `application/json`, alone or with an unquoted `charset=utf-8`.
+/// Callers receive the type and a predicate never sees it, so any other parameter could carry text past the rule.
 pub(super) fn preparable(media_type: &str) -> bool {
-    let essence = media_type.split(';').next().unwrap_or_default().trim();
-    essence.eq_ignore_ascii_case("application/json") && classify(media_type).1
+    let is = |part: &str, what: &str| part.trim_matches([' ', '\t']).eq_ignore_ascii_case(what);
+    match media_type.split_once(';') {
+        None => is(media_type, "application/json"),
+        Some((essence, parameter)) => is(essence, "application/json") && is(parameter, "charset=utf-8"),
+    }
 }
 
 /// `None` for anything the strict parser refuses or nested past [`MAX_JSON_DEPTH`].

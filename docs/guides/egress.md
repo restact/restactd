@@ -151,7 +151,7 @@ curl -X PUT -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json
   http://localhost:8080/act/ws/1/secrets/key
 ```
 
-The secret reaches `seal` on stdin, so it is in no argument list. Make the discovery check before you send any real secret: a mistyped path can reach someone else's verb. `seal` answers `200` with `{"version":"1"}` and the `PUT` answers `204`. Only a `connectors` list stored on the reference itself counts: the host never takes one from an ancestor object or a declared default, and a read of the reference shows none that it does not store. A reference that stores no list lets no connector use the secret. Reading the secret back returns metadata only:
+The secret reaches `seal` on stdin, so it is in no argument list. Make the discovery check before you send any real secret: on a host without a secrets mount, `seal` can be someone else's verb. `seal` answers `200` with `{"version":"1"}` and the `PUT` answers `204`. Only a `connectors` list stored on the reference itself counts: the host never takes one from an ancestor object or a declared default, and a read of the reference shows none that it does not store. A reference that stores no list lets no connector use the secret. Reading the secret back returns metadata only:
 
 ```sh
 curl -H "Authorization: Bearer $TOKEN" http://localhost:8080/act/ws/1/secrets/key
@@ -250,6 +250,7 @@ These answers are the host working as intended:
 | A request body containing the literal `${secret:` | `placeholder-in-caller-data`; placeholders are only honoured in the connector's own template |
 | The origin answers with a redirect | `egress-redirect-refused`; redirects are never followed |
 | A connector whose destination is not in `RESTACT_EGRESS_ALLOW` | `egress-not-allowed`: `the destination example.org:9999 is not in RESTACT_EGRESS_ALLOW` |
+| An `llm` connector whose `budget` is not a valid object path: printable ASCII with no space and none of `: ? # % \`, and no empty, `.` or `..` segment (a trailing `/` is accepted) | `egress-connector-invalid` |
 | A connector where a member the host needs has a value the caller may not read | `egress-connector-invalid`; the host's log names the member |
 | A connector the secret does not list in its `connectors` member | `secret-not-bound`: a secret travels only where both its owners point |
 

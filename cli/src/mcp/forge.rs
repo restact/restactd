@@ -389,7 +389,7 @@ pub async fn deploy_impl(
         // covers a route this caller cannot see.
         let params = module_params(&route, kind, &args.language_or_default(), &args, None);
         if let Err(e) = host.check_module_target(&params) {
-            return Ok((target_too_long(&e), false));
+            return Ok((tools::target_too_long(&e, "deploy request too long"), false));
         }
         let owner = args.runs_as.as_deref() == Some("owner");
         // The route was absent from discovery, so this deploy must create and never replace
@@ -429,7 +429,7 @@ pub async fn deploy_impl(
             params.retain(|(k, _)| k != "request_query");
         }
         if let Err(e) = host.check_module_target(&params) {
-            return Ok((target_too_long(&e), false));
+            return Ok((tools::target_too_long(&e, "deploy request too long"), false));
         }
         let owner = params.iter().any(|(k, v)| k == "runs_as" && v == "owner");
         let invocation = host.post_module_params(&params, &language, &args.source).await;
@@ -967,19 +967,6 @@ fn options_redeploy_refused(args: &DeployArgs) -> CallToolResult {
     result
 }
 
-/// The tool error for a deploy whose request target is over the limit, so the agent can shorten
-/// the named field instead of seeing an opaque transport failure.
-fn target_too_long(e: &restact::cmdargs::TargetTooLong) -> CallToolResult {
-    let detail = e.to_string();
-    let mut result = CallToolResult::structured_error(json!({
-        "title": "deploy request too long",
-        "detail": detail,
-        "field": e.field.as_ref().map(|(name, _)| name),
-    }));
-    result.content = vec![ContentBlock::text(detail)];
-    result
-}
-
 /// Append a hint line naming the authoring guide to a tool error's text content — see
 /// `deploy_impl`'s 422/`invalid-source` branch above. `crate::mcp::guide::GUIDE_URI` is the
 /// pinned literal the black-box suite greps for verbatim.
@@ -1046,7 +1033,7 @@ fn deploy_success_result(
     mut host_body: Value,
     created: bool,
     warnings: &[String],
-    host_warnings: &[restact::warning::AccessorReadBoundary],
+    host_warnings: &[restact::warning::Warning],
     gated: bool,
 ) -> CallToolResult {
     // M8: the success text hands the agent BOTH call paths — the dynamic tool name
@@ -1104,7 +1091,7 @@ fn deploy_success_result(
         structured["reachable"] = json!(tools::SIGNED_DELIVERIES_ONLY);
     }
     if !warnings.is_empty() || !host_warnings.is_empty() {
-        let codes = host_warnings.iter().map(|_| restact::warning::AccessorReadBoundary::CODE);
+        let codes = host_warnings.iter().map(|w| w.code());
         structured["warnings"] = json!(warnings.iter().map(String::as_str).chain(codes).collect::<Vec<_>>());
     }
     if let Some(host) = meaningful_host_body(&host_body) {

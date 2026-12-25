@@ -68,7 +68,9 @@ with `GET /act/<object>:<verb>` and an action with `POST`. A tool's input and ou
 from the schemas the verb declared at deploy, then from the server's OpenAPI document when it
 describes the route, and otherwise accept any object. Functions are marked read-only, since the
 server refuses any write a function attempts. A problem response from the server comes back as a
-tool error carrying the problem JSON.
+tool error carrying the problem JSON. A request whose URL is over 65,534 bytes (the server address
+counts) is not sent: a tool answers a `request too long` tool error naming the largest query field, and a
+resource request a protocol error with the same message.
 
 An HTTP-shaped verb (discovery lists `httpVerb`) answers a status, `Location` and body, so its tool's
 `outputSchema` is the envelope `{status, location?, body?}`, the verb's declared output schema types `body`,
@@ -101,9 +103,8 @@ the one place a call without verb admin sets `execute`; a redeploy never does. S
 On a server with a secrets mount (feature `secrets-management`), the mount's
 [`seal` verb](../../../docs/http-api.md#the-secrets-mounts-seal-verb) is no tool, and `call_function` and `call_action`
 refuse a `seal` route before sending anything when the mount's listed entry matches it or no listed verb does: a secret
-value must not pass through a model. When discovery lists no mount entry (a host without authentication, a delegated or
-path-scoped credential), the bridge cannot see the mount, so a listed template that covers it passes. A person sets one outside the model's context, with `restact call <path>:seal -` (the input on
-stdin). `put_object` can write a reference's `verifiers` and `connectors`, never its value. This keeps an agent from
+value must not pass through a model. A host with the mount lists no other verb of that name, so every `seal` call is
+refused there. A person sets one outside the model's context, with `restact call <path>:seal -` (the input on stdin). `put_object` can write a reference's `verifiers` and `connectors`, never its value. This keeps an agent from
 sending a secret by habit; it is not a boundary against a caller with its own HTTP access.
 
 **Built-in tools.** These are always present unless a setting or a missing server feature says
