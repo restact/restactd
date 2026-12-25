@@ -384,6 +384,46 @@ async fn a_component_that_declares_json_is_eligible() {
     assert_eq!(asked.load(Ordering::SeqCst), 1);
 }
 
+/// Callers receive the type and the predicate never sees it, so a parameter could carry text past the rule.
+#[tokio::test]
+async fn only_a_plain_utf8_charset_may_follow_the_type() {
+    let encoded = |media: &str| media.bytes().map(|b| format!("%{b:02X}")).collect::<String>();
+    let cells = [
+        ("application/json", true),
+        ("Application/JSON;charset=UTF-8", true),
+        ("application/json ; charset=utf-8", true),
+        ("\tapplication/json\t;\tcharset=utf-8\t", true),
+        ("application/json;", false),
+        ("text/json; charset=utf-8", false),
+        (r#"application/json; note="any text""#, false),
+        ("application/json; profile=x", false),
+        ("application/json; charset=utf-8; note=x", false),
+        ("application/json; note=x; charset=utf-8", false),
+        ("application/json; charset=utf-8; charset=utf-8", false),
+        (r#"application/json; charset="utf-8""#, false),
+        ("text/json", false),
+        ("application/problem+json", false),
+    ];
+    for (media, eligible) in cells {
+        let asked = Arc::new(AtomicUsize::new(0));
+        let count = asked.clone();
+        let site = host(planned(move || {
+            count.fetch_add(1, Ordering::SeqCst);
+            accept_all()
+        }));
+        // The refused one traps if it runs.
+        let code = if eligible { echo_component() } else { trapping_wasm("no", "unreachable") };
+        component(&site, PLAN, &format!("kind=function&produces={}", encoded(media)), code).await;
+        let r = get(&site, PLAN).await;
+        if eligible {
+            assert_eq!((r.status, r.text.as_str()), (StatusCode::OK, "[]"), "{media}");
+        } else {
+            assert_refused(&r);
+        }
+        assert_eq!(asked.load(Ordering::SeqCst), usize::from(eligible), "{media}: the hook");
+    }
+}
+
 #[tokio::test]
 async fn execute_and_a_missing_verb_are_answered_before_the_preparation() {
     if js_runner().is_none() {

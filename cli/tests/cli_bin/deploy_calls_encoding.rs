@@ -31,7 +31,7 @@ async fn raw_query(extra: &[&str]) -> String {
     let src = dir.join("v.js");
     std::fs::write(&src, b"function invoke(i) { return {}; }").unwrap();
     let h = host().await;
-    let mut args = vec!["deploy", "--verb", "e2e:v"];
+    let mut args = vec!["deploy", "--verb", "e2e:v", "--kind", "action"];
     args.extend_from_slice(extra);
     let src = src.to_str().unwrap().to_string();
     args.push(&src);

@@ -44,7 +44,7 @@ async fn send(st: &Arc<AppState>, req: Request<Body>) -> Wire {
 fn deploy_req(route: &str) -> Request<Body> {
     Request::builder()
         .method("POST")
-        .uri(format!("/act/modules?verb={route}"))
+        .uri(format!("/act/modules?verb={route}&kind=action"))
         .header(header::CONTENT_TYPE, "application/wasm")
         .body(Body::from(crate::tests::link_at_deploy_tests::verb_component("")))
         .expect("request")
