@@ -8,12 +8,6 @@ summary: >-
 ---
 # ADR-0109 — Delegated tokens: a user's grant, exchanged by an agent, carrying both identities
 
-Amended by [ADR-0206](0206-verb-meta-body-and-head.md): D6 c's `boundVia` is a top-level member of `meta`, not of `meta`'s `verb` (amended 2026-12-19).
-
-Amended by [ADR-0196](0196-lent-authority-runs-only-owner-written-code.md): code written under a delegation never runs below a lent frame unless it runs as its owner itself.
-
-Amended by [ADR-0173](0173-pairwise-caller-identity.md): D11's `actor()` returns the fixed string `delegated` unless the operator discloses (amended 2026-11-17), and native verbs see what guest verbs see (restored 2026-11-18; the real actor through `NativeCtx::real_actor()`).
-
 Feature tokens: `delegated-tokens`, `delegated-client-actors`, `identity-actor`, `object-provenance`.
 This is a change to the standard; the wire-level text lives in the Delegation draft (§Delegated tokens, which
 holds the `delegation-bound` error and the delegation actor; §Client actors; §The provenance facet; §Security
@@ -243,9 +237,9 @@ grant alone, before policy or existence is consulted, so it is no existence orac
 sees the same error a policy denial gives it, with no new WIT error case. The code lets an agent tell "the
 grant forbids this; ask the user" from "the user may not do this".
 
-*Amended 2026-12-01 ([ADR-0188](0188-mcp-facet-admits-delegated-tokens.md) D3): at the `/mcp` facet a tool call names no method, so the refusal of an action
-under a read-only grant is decided once the route resolves, and still before policy. A route that resolves to no
-verb answers `404` first, as it does for every facet caller.*
+At the `/mcp` facet a tool call names no method, so the refusal of an action under a read-only grant is decided once
+the route resolves, and still before policy. A route that resolves to no verb answers `404` first, as it does for
+every facet caller ([ADR-0188](0188-mcp-facet-admits-delegated-tokens.md) D3).
 
 **A guest-returned `delegation-bound` is honoured only on host-recorded propagation.** The host honours a
 reserved code a guest returns on the premise that the guest faithfully propagates a sub-invocation's host
@@ -328,8 +322,10 @@ schedule, an anonymous `GET` of a public function, or a hook.
   agent's own bearer install new code that runs as the user with no stamp, no pause and no actor, and the
   user's "keep this" re-save would keep the share. The rule applies to every caller on every server
   advertising `lifecycle-hooks`, not only to delegated ones.
-- **Visible trace.** While a verb is stamped its `meta` carries `boundVia: <actor id>` (never the grant id,
-  D10's rule). A `policy` write is not a history entry, so this is how a user finds what an agent elevated.
+- **Lent authority.** Code written under a delegation never runs below a lent frame unless it runs as its owner
+  itself ([ADR-0196](0196-lent-authority-runs-only-owner-written-code.md)).
+- **Visible trace.** While a verb is stamped its `meta` carries a top-level `boundVia: <actor id>`
+  ([ADR-0206](0206-verb-meta-body-and-head.md); never the grant id, D10's rule). A `policy` write is not a history entry, so this is how a user finds what an agent elevated.
 - **Cost.** When the agent's grant ends, every elevated verb and hook it installed pauses, functions included.
   When the grant turns read-only, stamped actions and hooks pause and stamped functions keep running. A re-save
   by the user ends the pause for good (limit 15). A consumer needs a "keep what the AI built" step.
@@ -352,12 +348,12 @@ grants stay allowed. The rule binds any principal that has exchanged a live gran
 for another person also cannot create grants or mint sub-tokens of their own while that grant lives and they
 have exchanged it.
 
-*Amended 2026-12-21 (restactd#2231): this refusal names the grants that bind the caller, in the problem member
+This refusal names the grants that bind the caller, in the problem member
 `restact_bound_by`, because the grants API shows a caller only the grants it made. An entry is a grant's `id` and
 `expires_at` and no other field, and the caller presented each `id` when it exchanged. This host lists at most 16,
 latest `expires_at` first and then by `id`, from the same read that decides the refusal. No other
 `delegation-bound` refusal has the member. The sub-token mint's refusal is `no-store`. Wire text: the Delegation
-draft, §Delegated tokens.*
+draft, §Delegated tokens.
 
 **Why the exchange is the line (E1).** A principal is bound only while it is the actor of a live grant **it
 has exchanged**; being named binds no one. Otherwise any authenticated principal could name another as the
@@ -391,12 +387,12 @@ agent harness's to keep.
 **Refused surfaces in v1** (the bounds cannot be shown to hold there):
 - **SSE subscriptions**: a stream outlives revocation and its read gate runs once at subscribe.
 - **The remote MCP facet** ([ADR-0093](0093-remote-mcp-facet.md)): refused for sub-tokens already; the
-  restact-mcp bridge over HTTP is the alternative. *Amended 2026-12-01 ([ADR-0188](0188-mcp-facet-admits-delegated-tokens.md)): this entry applies only where
+  restact-mcp bridge over HTTP is the alternative. This entry applies only where
   `mcp-delegated-tokens` is not advertised. Where it is, the facet admits a delegated token and every tool has the
-  outcome of the equivalent HTTP request made with it.*
+  outcome of the equivalent HTTP request made with it ([ADR-0188](0188-mcp-facet-admits-delegated-tokens.md)).
 - **Embedder custom routes**: the host cannot know what they touch.
 - **Every administrative route** (`/admin/reset`, `/admin/checkpoint`, `/admin/reown`): host administration is
-  not an application outcome. The root-scope operator gate (restact#285, resolved) never treats a delegated request as the operator, even when the grant's subject is a root-scope operator (a `sub:` entry of `RESTACT_ADMIN_RESET`; amended 2026-11-24, restact#197, [ADR-0031](0031-object-policy-inheritance-accessors.md)), at deploy, `PUT :code`/rollback, root `:props` and the operator root `DELETE`; it is an ordinary caller there.
+  not an application outcome. The root-scope operator gate (restact#285) never treats a delegated request as the operator, even when the grant's subject is a root-scope operator (a `sub:` entry of `RESTACT_ADMIN_RESET`; [ADR-0031](0031-object-policy-inheritance-accessors.md)), at deploy, `PUT :code`/rollback, root `:props` and the operator root `DELETE`; it is an ordinary caller there.
 
 **Native verbs are not refused.** They are embedder code invoked through the ordinary verb path, so the edge's
 read-only rule refuses their actions. They gain `actor()` like any verb (D11). Under delegation
@@ -489,17 +485,18 @@ draft (§The provenance facet) specifies the shape.
 
 ### D11 — `identity.actor()` (`identity-actor`)
 
-The `identity` interface gains one method, `actor: func() -> option<string>`, in the frozen
+The `identity` interface gains one method, `actor: func() -> option<string>`, in the
 `rest-act:plugin@0.1.0` package, added the way `groups()` (`caller-groups`) and `invoker()`
 (`identity-invoker`) were: a new method on an existing interface behind its own token, with no world or
 package version change. The WIT doc comment in `wit/identity.wit` is the contract.
 
-- It returns, for a principal actor its subject, for a client actor `client:<random>`, and `none` for any frame
-  no delegation bounds, **including frames under the actor's own bearer**. The exception is a switch into
+- It returns the fixed string `delegated` for a frame a delegation bounds, unless the operator discloses real
+  identities ([ADR-0173](0173-pairwise-caller-identity.md)): then, for a principal actor its subject and for a client
+  actor `client:<random>`. It returns `none` for any frame no delegation bounds, **including frames under the actor's own bearer**. The exception is a switch into
   stamped code, which carries the stamp's actor (D6 c).
 - It is threaded through composition, authority-switched frames, hooks fired by a delegated write, firings of
-  registrations made under delegation, and asynchronous operations started under one. It discloses the actor
-  id only, never the delegating subject.
+  registrations made under delegation, and asynchronous operations started under one. It never discloses the
+  delegating subject.
 - **It is ambient**, not behind a deploy-time grant. Its primary consumer is a refusal (an approval verb that
   checks `actor() != none`), and a refusal that depends on a deploy flag fails open when the flag is forgotten:
   a frame without the grant would read `none`, the same answer as "not delegated". The cost is the ambient
@@ -510,8 +507,9 @@ package version change. The WIT doc comment in `wit/identity.wit` is the contrac
   version that predates the check (strict binding exempts rollback,
   [ADR-0030](0030-object-binding-modes.md)), or write the approval record through the data plane. Approval
   verbs, and the records they guard, therefore belong under a different owner (limit 10).
-- **Runners and native verbs.** The js-runner gains `caller.actor()`. The py-runner lags (restact#264).
-  `NativeCtx` gains `actor()`, so native verbs see what guest verbs see.
+- **Runners and native verbs.** The js-runner and the py-runner expose `caller.actor()`.
+  `NativeCtx` has `actor()`, so native verbs see what guest verbs see; the real actor is
+  `NativeCtx::real_actor()` ([ADR-0173](0173-pairwise-caller-identity.md)).
 
 ### D12 — Discovery, configuration, reserved paths
 
@@ -576,17 +574,17 @@ is wiring a connector to it. Keys are always typed by the user; the agent may cr
 - **The elevated-`llm` rule and spend** ([ADR-0095](0095-typed-connectors-llm.md) D6.5). An elevated verb
   importing `llm` makes its `execute` policy the spend policy of its connectors, and a delegated owner satisfies
   `execute: ["owner"]`, so the user's agent can spend through the user's own elevated `llm` verbs. **The budget
-  plane bills the subject**: reserve and reconcile key on the real caller's label, which under delegation is
-  the subject, so a per-agent `subCeilings` entry never sees the agent's delegated spend (bounded by the user's
+  plane bills the subject**: under delegation reserve and reconcile key on the subject, so a per-agent `subCeilings` entry never sees the agent's delegated spend (bounded by the user's
   ceiling and the root's, limit 14). No actor ceiling is added. `actor()` lets such a verb refuse an actor only
   where the agent cannot rewrite the verb (D11); under a write grant the agent can deploy its own elevated `llm`
   verb as the user, which is stamped (D6 c), so it stops with the grant but spends while the grant lives.
-  *Amended by ADR-0174: reserve and reconcile key on the subject the budget's owner reads (pairwise by default), not the real label.*
+  Reserve and reconcile key on the subject the budget's owner reads (pairwise by default), not the real label
+  ([ADR-0174](0174-llm-budget-keys-follow-the-owners-subject.md)).
 - **Strict object binding** ([ADR-0030](0030-object-binding-modes.md)). The ancestor-ownership check is
   evaluated for the subject. The rollback exemption is unchanged, one reason `actor()` is structural only for
   verbs the subject cannot roll back (D11).
 - **Verb subscriptions** (ADR-0110). The registrant of a subscription made under delegation is the subject,
-  attenuated as today; both read gates apply as today; a dead grant, or a read-only one whose target is an
+  attenuated; both read gates apply; a dead grant, or a read-only one whose target is an
   action, skips the delivery (D6 b).
 - **`identity.invoker()`** (ADR-0084) is unchanged. Under delegation the frame originator is the delegated
   principal, so a granted verb reads the subject.
@@ -723,7 +721,7 @@ enforcement site is attacked by mutation (a check that is deleted must fail a ca
 12. **The ceiling is the user, and the user is the subject.** The agent's delegated work is charged to the
     user's quota and runs with every grant the user holds through a role or a group (D1 snapshot).
 13. **Read-only blocks changes only.** In Ask mode, opening a view can still spend or send wherever a view can.
-    In the standard today a function can do neither (D5), so the exposure is embedder code a read reaches,
+    In the standard a function can do neither (D5), so the exposure is embedder code a read reaches,
     chiefly native verbs; a later feature giving a function an outbound path is not blocked by read-only.
 14. **A runaway delegated agent is stopped only by the user's and the workspace's budgets.** The budget plane
     bills the subject (Interactions): what an agent spends for a user counts against that user's sub-ceiling and
@@ -774,7 +772,7 @@ enforcement site is attacked by mutation (a check that is deleted must fail a ca
     sets an owner to `client:abc123` (D1 refuses any change of owner; `admin-reown` refuses `to: "client:…"`).
     A `client:` string in an owner slot can therefore only be data written where the reservation did not apply
     (before ADR-0111, or while delegation was off, below), where it keeps its subjects; `runs_as=owner` frames and the provenance `subject` read it, and `caller.actor()` is null unless a
-    delegation bounds the frame, and then it is that delegation's real actor. **Consumers MUST identify a client
+    delegation bounds the frame, and then it is what D11 returns. **Consumers MUST identify a client
     only by the `actor` value, never by a subject's prefix.** The provenance, event-payload and `actor()` values
     are bare id strings: a value names a client exactly when it begins with the bytes `client:` on a server
     advertising `delegated-client-actors`, which is safe because D8 refuses every credential carrying that

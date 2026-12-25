@@ -9,7 +9,7 @@ summary: >-
 ---
 # ADR-0121 — Reserved subjects from external identity sources (restact#325)
 
-Accepted 2026-10-18 (PR #409); not yet implemented. Driven by restact#325. Amends ADR-0026 (its "flat
+Accepted 2026-10-18 (PR #409). Driven by restact#325. Amends ADR-0026 (its "flat
 subject namespace" trade-off, which this partly enforces in code) and ADR-0052 §3 (`HostBuilder` gains
 a fourth method). Extends the reservation list that ADR-0109 D8 and restact#276 started. No feature
 token and no discovery change: like every ADR-0026 mode this is deployment auth config, and
@@ -31,8 +31,9 @@ self-registration, or runs the host behind a proxy that forwards a username, a u
 `agent:w1:helper` and authenticate as that agent. They then own what the agent owns, pass its `sub:`
 grants, and look like the agent to every verb and screen that classifies by prefix.
 
-Two reservations exist today in `reserved_subject_refused` (`host/src/edge_auth.rs`), on every ordinary
-path: the exact subject `anonymous` (restact#276), and the prefix `client:` while the host advertises
+Two reservations hold on every ordinary
+path, whatever the source: the exact subject `anonymous` (restact#276), and the prefix `client:` while the host
+advertises
 `delegated-client-actors` (ADR-0109 D8). Neither is configurable. ADR-0026 recorded the shared
 namespace as a known trade-off, left to a deployment rule ("one identity source per subject
 namespace"). This ADR puts the part of that rule that #325 needs into code.
@@ -143,7 +144,7 @@ facet, as an HTTP `401` with `WWW-Authenticate` and `restact_code` `unauthorized
 `actor_token` (`grants.rs` `classify_bearer`), as the constant `401 invalid_grant`, counted toward the
 exchange failure limit like any bad proof.
 
-Custom routes answer the same way (amended 2026-10-21, restact#419): a request to a route
+Custom routes answer the same way (restact#419): a request to a route
 registered with `register_route` that presents a credential which fails verification, a refused
 subject included, gets the `401` Problem Details body `/v1` gives, before the handler runs. A
 request with no credential runs the handler as anonymous. A delegated-audience bearer keeps its
@@ -199,7 +200,7 @@ the operator's call.
 class, for example `auth: refused an oidc credential, rule reserved-prefix (ADR-0121)`. The classes
 are `anonymous`, `client-prefix`, `control-character`, `reserved-prefix`, `format-character`, `colon`
 and `whitespace`; the last two also name `RESTACT_EXTERNAL_SUBJECT_ALLOW`. The line never holds the
-subject, the matched prefix or a token byte. It replaces today's D8 line for `anonymous` and `client:` refusals.
+subject, the matched prefix or a token byte. It replaces the ADR-0109 D8 line for `anonymous` and `client:` refusals.
 
 At boot one `info` line on `TARGET_BOOT` lists the reserved prefixes (operator configuration, not a
 secret) and which character rules are on, or says the external rules are inactive when neither OIDC
@@ -213,8 +214,7 @@ them would hand out the namespace map.
 **D7 — Control characters are refused on HS256 too.** The host refuses a control character in the
 subject on HS256 as well. The reason is store parity, not #325: a NUL subject behaves differently on
 PostgreSQL than on Mem and Fs, and NUL is the separator of the idempotency and `ck_owner` keys. No
-minting code has a reason to emit one. This is the only new rule HS256 subjects see (Rulings,
-item 3).
+minting code has a reason to emit one. This is the only rule of this ADR that HS256 subjects see.
 
 ## Alternatives considered
 
@@ -266,12 +266,12 @@ item 3).
   in saying the anonymous principal has no `sub`; it specifies no authentication mechanism and no
   subject syntax. An informative Security Considerations note about mixing identity sources could be
   offered to restact-specs later; this ADR does not need it.
-- Docs (docs-keeper, at implementation): `docs/configuration.md` §"Authentication & authorization"
+- Docs: `docs/configuration.md` §"Authentication & authorization"
   gets two rows, D7 in the `RESTACT_JWT_SECRET` row, the "One identity source per subject namespace"
   note rewritten around D3 and D4 with the colon issuers listed, and a line in the trusted-header
   caveat. The two variables go into the restact-builder `config-cheatsheet.md` (re-bless with
   `./plugins/tools/sync-vendored.sh --update-lock`). The root `CLAUDE.md` postures list gains a bullet
-  for D4. ADR-0026 and ADR-0052 get amendment notes when the implementation lands, not before.
+  for D4.
 
 ### Downstream
 
@@ -422,7 +422,7 @@ unchanged: `sp276_*`, `scripts/conformance-test.sh` on both backends, `scripts/s
   matches no `sub:agent:…` grant and owns nothing of the agent's (bytes compare), but a UI may draw
   it as an agent.
 - Colon look-alikes other than U+FF1A (`∶` U+2236, `﹕` U+FE55, `꞉` U+A789) pass even the default
-  rules; the ruling covers U+FF1A only.
+  rules; only U+FF1A is folded in.
 - Overlap of plain names (`alice` from OIDC and HS256) still rests on ADR-0026's deployment rule.
 - A user stopped by a character rule sees a bare `401`; only the operator log says why. That
   includes the rare email with a quoted local part (`"a:b"@example.com`).
@@ -430,19 +430,6 @@ unchanged: `sp276_*`, `scripts/conformance-test.sh` on both backends, `scripts/s
   HS256, or the embedder cannot reserve that namespace.
 - One warning per refused request, as with the existing OIDC rejection line; no rate limit is added.
 - Custom routes answer a refused caller `401` like every other surface (D2).
-
-## Rulings
-
-Settled on PR #409:
-
-1. The combined rule: the reserved-prefix floor (D3) plus the default refusal of `:` (D4).
-2. Interior whitespace is refused by default (D4).
-3. Control characters are refused on HS256 too (D7).
-4. restact#325 stays the restactd implementation issue; the embedder side is tracked downstream.
-5. External subjects refuse format characters (Cf) and U+FF1A by default; U+FF1A follows the colon
-   rule (D1, D4). This ADR gives Cf no opt-out, as above.
-6. Custom routes answer `401` for a credential that is sent but fails (restact#419; amends ADR-0094
-   A1 and ADR-0100 D8) (D2).
 
 ## References
 

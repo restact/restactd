@@ -8,11 +8,6 @@ summary: >-
 ---
 # ADR-0110 — Verb subscriptions are read-gated, at registration and at every delivery
 
-Amended by [ADR-0156](0156-deletion-floor-beyond-replay.md): D3 gains a third skip reason (`pre-delete`; ADR-0156 D7) for an event below its topic's deletion floor; on PostgreSQL the claim also decides such an event without delivery.
-
-Amended by [ADR-0158](0158-sse-replay-authorization-floor.md) (Chris, 2026-11-18): a delivery decided after an authorization change that followed the event's publish is skipped as `not-readable`.
-Amended by [ADR-0159](0159-ondelete-carries-its-pre-delete-read-set.md): `onDelete` deliveries are gated on PostgreSQL too, and an exact-topic `onDelete` takes the same gate (residuals 1 and 3).
-
 Feature token `verb-subscriptions-read-gate`: advertised exactly when `verb-subscriptions` is, and the draft
 requires every server that advertises `verb-subscriptions` to advertise it (D6). No env flag: the gate cannot
 be turned off; `RESTACT_DISABLE_EVENTS` withdraws both tokens together. `RegistrationRecord` gains no field, so
@@ -21,22 +16,22 @@ profile" deferral of the subscription section.
 
 ## Context
 
-### The defect, confirmed by execution
+### The defect the gate closes
 
-Reproduced on a host with auth on, `RESTACT_POLICY_INHERITANCE=1` and
+Without the gate, on a host with auth on, `RESTACT_POLICY_INHERITANCE=1` and
 strict object binding:
 
 1. Alice owns `alice/secret`. Bob has no read on it: his `GET /v1/alice/secret` and his SSE subscribe
    to that topic both return `404`, the existence-hiding refusal.
-2. Bob sends `POST /v1/subscriptions {"topic":"alice/secret","target":"bob/x:react"}` and gets back
+2. Bob sends `POST /v1/subscriptions {"topic":"alice/secret","target":"bob/x:react"}` and would get back
    **`201`**.
-3. Bob's target action now fires on Alice's writes. It receives the host-built payload `{event, topic,
+3. Bob's target action would then fire on Alice's writes. It would receive the host-built payload `{event, topic,
    data, seq, subscription}`. For a lifecycle auto-publish, `data` is `{"event":"onChange","object":
    "alice/secret","subject":"alice"}`, which tells Bob the object exists, when it changes and who
    changed it. For an event Alice's own verb publishes on the topic, `data` is whatever Alice's verb
    wrote, which is content.
 
-So any principal that can register a subscription can watch objects it cannot read. The SSE read
+So any principal that can register a subscription could watch objects it cannot read. The SSE read
 gate exists to prevent exactly this.
 
 ### Why the standard allowed it
@@ -45,14 +40,14 @@ gate exists to prevent exactly this.
   authorization as reading the object … a client that could not `GET` the object's representation
   MUST NOT receive its events". A subtree delivery is gated per delivered object, and the gate for a
   deletion uses the authorization the object had before it was removed (ADR-0083).
-- Verb subscriptions had no equivalent rule. The draft's last paragraph on events said: "The wire
-  representations of **subscription and schedule** resources … remain reserved for a future
-  profile". Nothing normative covered who may subscribe to what.
-- ADR-0045's registration validation checks two things: the **target** (that it is an action, and
-  that the registrant may execute it) and that the topic is an *addressable path*. It never checks
-  whether the registrant may *read* the topic. `deliver_event` (`host/src/registrations.rs`) matches
-  topic and event name, applies the min-gap rate limit, claims the delivery across nodes and then
-  fires. No read check runs anywhere on that path.
+- Without this record, verb subscriptions have no equivalent rule: the draft reserves the wire
+  representations of **subscription and schedule** resources for a future profile, and nothing
+  normative covers who may subscribe to what.
+- ADR-0045's registration validation on its own checks two things: the **target** (that it is an action, and
+  that the registrant may execute it) and that the topic is an *addressable path*. It does not check
+  whether the registrant may *read* the topic. Without the gate, `deliver_event` (`host/src/registrations.rs`) would
+  match topic and event name, apply the min-gap rate limit, claim the delivery across nodes and then
+  fire, with no read check anywhere on that path.
 
 ### What the host already has (reused here, not reinvented)
 
@@ -62,9 +57,9 @@ gate exists to prevent exactly this.
   nearest marked anchor's, else the default. This function is already the per-delivery gate for
   subtree SSE (`sse.rs` `sse_subscribe`) and the disclosure filter for `Restact-Read-Set`
   (ADR-0083).
-- `Executor::object_readable_from_snapshot(path, attrs, principal)` makes the same decision against
-  the pre-delete snapshot that `object_delete` threads onto the published `onDelete` event
-  (`Event::delete_pre_attrs`, held in memory only and never serialized).
+- `Event::pre_delete_read` is the pre-delete read set that `object_delete` attaches to the published
+  `onDelete` event ([ADR-0159](0159-ondelete-carries-its-pre-delete-read-set.md)); `admits(principal)` makes
+  the read decision against it.
 - `registrant_principal(owner)` builds the principal a firing runs as: the owning subject only, with
   no roles, groups, scopes or claims. This is the attenuation that draft §Execution identity requires.
 
@@ -158,7 +153,7 @@ conflicts with the draft's simple-profile rule that a deny-free server rejects a
 with `400`. That gap is restact#221.
 
 **A topic must exist to be subscribed to.** A topic that is absent at registration is refused
-`404`, as an SSE subscribe to it already is. That ends two patterns the reference tests use today:
+`404`, as an SSE subscribe to it already is. That rules out two patterns:
 subscribing before the topic object exists in order to catch its first `onCreate`, and subscribing to
 an objectless topic that only a verb publishes to. The workaround in both cases is to create the
 topic object first, which the restact-builder seeding playbook already does by ordering registrations
@@ -182,18 +177,21 @@ If it refuses, the delivery is a skip (below), and the skip itself takes the per
 | Event | Admit when | Skip reason |
 |---|---|---|
 | host topic (`@host/…`) | auth is not configured, or the registrant is not anonymous | `not-readable` |
-| `name == "onDelete"` carrying `delete_pre_attrs` | `object_readable_from_snapshot(topic, snapshot, registrant)` | `not-readable` |
-| `name == "onDelete"` with **no** snapshot | never (fail closed) | `no-pre-delete-snapshot` |
+| `name == "onDelete"` carrying `pre_delete_read` | the read set admits the registrant | `not-readable` |
+| `name == "onDelete"` with **no** read set | never (fail closed) | `no-pre-delete-snapshot` |
 | any other event | `object_directly_readable(topic, registrant)` | `not-readable` |
 | any event below its topic's deletion floor (checked first) | never ([ADR-0156](0156-deletion-floor-beyond-replay.md) D7) | `pre-delete` |
 
-Keying the deletion rule on the event name with a required snapshot is deliberately the same rule the
+A delivery decided after an authorization change that followed the event's publish is also skipped as
+`not-readable` ([ADR-0158](0158-sse-replay-authorization-floor.md)). On PostgreSQL the claim decides an event below
+the deletion floor without delivery ([ADR-0156](0156-deletion-floor-beyond-replay.md) D7).
+
+Keying the deletion rule on the event name with a required read set is deliberately the same rule the
 subtree SSE gate already applies (`sse.rs` `sse_subscribe`). It fails closed. Any event named
-`onDelete` that arrives without the host's snapshot is skipped: one a guest published itself, or a
-host deletion that crossed the PostgreSQL transport. One helper (`event_read_gate`) serves both the subtree SSE branch and
-`deliver_event`, so the two read gates cannot drift apart. In its `onDelete` branch, a snapshot with **no attributes** counts as unreadable,
-just as `object_directly_readable` requires non-empty attributes in the other branch.
-The rule is defensive and unreachable in practice: a real delete's snapshot is taken from an object that existed.
+`onDelete` that arrives without the host's read set is skipped, such as one a guest published itself. On PostgreSQL
+the set crosses the transport with the event (ADR-0159). One helper (`event_read_gate`) serves both the subtree SSE
+branch and
+`deliver_event`, so the two read gates cannot drift apart.
 
 **A skip is final, and spends nothing that belongs to a later event.**
 
@@ -244,12 +242,11 @@ what is being hidden, and the operator can look it up from the subscription id. 
 The stderr line is the record (ADR-0100's binding principle), and a new instrument would need a slot
 in D5's metrics budget, which this change does not need.
 
-### D4 — Subscriptions registered before this ADR stay, and the delivery gate covers them
+### D4 — No sweep: the delivery gate covers every stored subscription
 
-A subscription registered before this change, including one created through the defect, is **not**
+A stored subscription whose registrant cannot read its topic is **not**
 deleted, migrated, disabled or swept at boot. The delivery gate applies to every subscription the
-host holds, so a pre-existing subscription on a topic its registrant cannot read stops delivering as
-soon as this host version runs. Its first skip logs a `warn` line naming it. Its owner still sees it
+host holds, so it does not deliver. Its first skip logs a `warn` line naming it. Its owner still sees it
 in `GET /v1/subscriptions` and can delete it, and listing it discloses nothing beyond the topic string
 the owner typed. A boot-time sweep was considered and rejected (alternative H).
 
@@ -277,7 +274,7 @@ event**, in both directions:
   a skipped pair is decided and never re-evaluated (D3). This covers pairs the subscription
   attempted. An old-object event the subscription never attempted (one published before it was
   registered, or lagged out of the subscription loop's buffer) is never delivered later: no
-  start-up drain reaches the subscription loop (amendment below).
+  start-up drain reaches the subscription loop (see "Claims advance a cursor" below).
 
 **The gate reflects read authority at the first delivery attempt for each (subscription, event)
 pair, and that verdict is final.** Live delivery attempts each event as it is published, so the gap
@@ -291,8 +288,8 @@ attempted live or never, so the verdict is always given at publication time.
   `object-policy` → `object-policy-read` / `object-policy-inheritance` precedent, and uses the
   draft's own term "read gate".
 - **Why a new token.** The registry rule is that "a feature whose contract changes incompatibly takes
-  a NEW token rather than redefining an existing one". Registrations that used to succeed now get
-  `404`, and deliveries that used to fire are now skipped. A client needs to know
+  a NEW token rather than redefining an existing one". The gate answers `404` to
+  registrations an ungated server accepts, and skips deliveries it fires. A client needs to know
   whether it may *rely* on the gate, for example before telling a user that subscriptions cannot leak
   what they cannot read.
 - **Why it is required.** The draft adds a MUST: a server that advertises `verb-subscriptions` MUST
@@ -365,24 +362,19 @@ Each case needs alice and bob tokens and a JS source tier and skips cleanly with
 - **M. Evaluate the gate after the min gap, or leave a skipped event unclaimed.** Rejected. A skip
   that recorded the min gap would suppress the next permitted delivery, so the gate runs first. A skip
   that left the claim untaken could be delivered later by a peer, which is a deferred retry (D3). Taking the claim costs no stored state:
-  it advances one cursor per subscription, and every node reaches the same verdict from the same shared state (no
-  PostgreSQL node has a delete snapshot, residual 1), apart from a race at a policy change, which
+  it advances one cursor per subscription, and every node reaches the same verdict from the same shared state, apart
+  from a race at a policy change, which
   fails closed.
-- **N. Skip events at or below a node's start-up high-water mark instead of claiming skips.** Not
-  chosen at first; **reversed 2026-10-27 (restact#683, restact#220)**: a node's listener now starts at
-  the log head it read when it connected (see the amendment below). The original reasoning follows. It would also fix the pre-existing restart-drain re-deliveries (restact#220), but
-  it changes when *admitted* events are delivered, which is out of scope. It would also remove a
-  recovery path. Today a node's drain from `last_seen = 0` is how an event gets attempted when it was
-  inserted into `event_log` but never fanned out, because the node died between the insert and its own
-  LISTEN drain (`pg/events.rs`). A high-water mark would silently drop that recovery for admitted
-  events. The per-event claim fixes the case with no change to admitted deliveries.
+- **N. Drain retained events at start-up, so that an event whose node died between the insert into
+  `event_log` and its own LISTEN drain is still attempted.** Rejected: it delivers again, at every
+  restart, events published before the node connected (restact#220).
 
 ## Consequences
 
-- **The defect is closed at both points.** Bob's registration on `alice/secret` returns `404`. A
-  subscription he created through the defect stops delivering from the first event after upgrade.
-- **Behavior break, deliberately announced by the token.** Subscribing to an absent topic is refused, and
-  objectless topics can no longer be subscribed to. A fixture that subscribed to catch `onCreate` now creates
+- **The defect is closed at both points.** Bob's registration on `alice/secret` returns `404`, and a stored
+  subscription on a topic he cannot read does not deliver.
+- **A contract change, deliberately announced by the token.** Subscribing to an absent topic is refused, and
+  objectless topics can no longer be subscribed to. A fixture cannot subscribe to catch `onCreate`: it creates
   the object first and asserts on `onChange`; the assertion that a delivery happens stays intact.
 - **Per-delivery cost.** Each delivery adds one attribute read of the topic plus the anchor walk,
   multiplied by the number of matching subscriptions. On PostgreSQL that is a database read. The
@@ -403,46 +395,26 @@ exception. Each channel only has to surface the `404`/`403` refusal.
 
 ## Residual risk, stated
 
-1. **On PostgreSQL every `onDelete` delivery is skipped.** The pre-delete snapshot is
-   `#[serde(skip)]`, and the LISTEN loop rebuilds every event from its row
-   (`pg/events.rs`: `Event { seq, topic, name, data, ..Default::default() }`). This includes the
-   origin node, which also receives its own event through LISTEN. Every subscription's topic
-   `onDelete` therefore fails closed with `no-pre-delete-snapshot`, logged once by the node that
-   claims the pair (D3). This is
-   **pre-existing for ADR-0083's subtree SSE** on PostgreSQL, which suppresses every descendant
-   `onDelete` for the same reason. This ADR does not introduce that gap, but it widens its reach.
-   Fixing both needs the snapshot carried across the transport (restact#219). It fails closed.
+1. **`onDelete` is gated on its carried read set.** On every backend, a delivery of `onDelete` needs
+   the pre-delete read set the event carries to admit the registrant
+   ([ADR-0159](0159-ondelete-carries-its-pre-delete-read-set.md)). An `onDelete` with no set is skipped
+   with `no-pre-delete-snapshot`. It fails closed.
 2. **Log volume.** Each event writes one `warn` line per matching subscription that fails the gate,
    bounded by the per-owner cap times the number of owners matching that topic. A hostile pre-gate
    subscription on a busy topic is loud, which is the point. A stale one is loud until its owner
-   deletes it. Rate-limiting the lines is not part of this change. A PostgreSQL node no longer
-   re-evaluates retained events at start-up, so there is no drain burst.
+   deletes it. Rate-limiting the lines is not part of this change. A PostgreSQL node does not
+   re-evaluate retained events at start-up, so there is no drain burst.
 3. **SSE exact-topic streams are gated at open and per delivery** (restact#308), through the same
    `event_read_gate` as the subtree branch, so a reader revoked after open stops receiving the
-   topic's events. One carve-out, by decision: a topic-self `onDelete` carrying no pre-delete
-   snapshot (every `onDelete` on PostgreSQL, residual 1) is ADMITTED to the exact-topic subscriber,
-   who was read-gated at open. That keeps the subscriber's own object's deletion visible; a
-   snapshot that denies the subscriber still suppresses the frame. A snapshot-less `onDelete` can be
-   forged by a guest (residual 5, restact#311) and reaches a subscriber who could read the topic at
-   open and may since have lost read; the frame carries only what the forging verb chose to publish.
-   [ADR-0120](0120-event-and-hook-integrity.md) D1 reserves the lifecycle names for the
-   server, which ends that forgery. On PostgreSQL a subscriber who has since lost read still receives that real
-   `onDelete {event, object, subject}`. The replay of retained events at open re-gates only `onDelete`;
-   the open check already decided read for every other event on the topic, and gating each retained
-   event would multiply store reads by the ring size.
-4. **Adjacent gap: lifecycle hooks resolved from an ancestor.** A hook verb defined on an ancestor
-   fires, as its owner, on a descendant's mutation with the payload `{event, object, subject}`
-   (`wasm_exec.rs` `fire_hook` resolves up the chain). If the descendant has its own `$policy` that
-   denies the hook's owner, that owner still learns the path, the event and the actor. That is the
-   same metadata class as this defect, reached by a different mechanism. It is restact#307.
-   [ADR-0120](0120-event-and-hook-integrity.md) D8 skips a hook whose registrant cannot
-   read the object, with the same subject-only principal and the same pre-delete rule as D3 here.
+   topic's events, its `onDelete` included (ADR-0159).
+4. **Lifecycle hooks resolved from an ancestor are gated.** A hook verb defined on an ancestor
+   fires, as its owner, on a descendant's mutation with the payload `{event, object, subject}`.
+   [ADR-0120](0120-event-and-hook-integrity.md) D8 skips a hook whose registrant cannot read the
+   object, with the same subject-only principal and the same pre-delete rule as D3 here.
 5. **Adjacent gap: `event.publish` needs no authority over its topic.** Any verb granted the `event`
-   capability can publish any name and payload, including the lifecycle names, onto any addressable
-   topic. That is an integrity gap (forged events), not a confidentiality one. Under D3 a forged
-   `onDelete` carries no snapshot and is skipped, so a forgery cannot widen what the gate admits. Tracked as restact#311.
-   [ADR-0120](0120-event-and-hook-integrity.md) refuses the lifecycle names to verbs (D1)
-   and has the host add a `$publisher` member to every event's data (D3 to D5).
+   capability can publish onto any addressable topic. That is an integrity gap, not a confidentiality
+   one. [ADR-0120](0120-event-and-hook-integrity.md) refuses the lifecycle names to verbs (D1) and
+   has the host add a `$publisher` member to every event's data (D3 to D5).
 6. **A skip whose claim errors is not final.** `claim_subscription_fire` fails closed on a PostgreSQL
    error: it returns `false` and writes no row (`pg/coordinator.rs`). A skip whose claim errors
    drops the event now and records nothing. The next decided event of that subscription closes the
@@ -451,7 +423,7 @@ exception. Each channel only has to surface the `404`/`403` refusal.
    of the skip.
 7. **Deny attenuation elsewhere in the draft.** The same latent widening exists for `runs_as=owner` execution and path-scoped sub-tokens on a deny-capable server (restact#310); the reference host is deny-free, so it is a text-only risk today. [ADR-0120](0120-event-and-hook-integrity.md) D9 moves D2's clause to the draft's §Authorization as one rule for every attenuated principal, and §Verb subscriptions keeps a cross-reference.
 
-## Amendment (2026-10-27, restact#683, restact#220): claims advance a cursor; no start-up drain
+## Claims advance a cursor; no start-up drain (restact#683, restact#220)
 
 On PostgreSQL the per-event claim is an advance of the subscription's cursor in `subscription_cursors`
 (ADR-0050, migration `0011_subscription_cursors.sql`), created at the log head with the registration.
@@ -462,12 +434,11 @@ later event, and the cursor is never part of the subscription resource, so a ski
 the registrant.
 
 A node's event listener starts at the log head it read when it connected, so a node attempts only
-events published after it connected and a restart delivers nothing published before it. This reverses
-alternative N. The recovery path N kept (a restart draining an event committed to `event_log` whose
-node died before fanning it out) is gone: a live peer receives the commit's NOTIFY and still delivers
-the event, and only a single-node PostgreSQL deployment or a whole-cluster outage loses such an event.
-Mem and Fs already behave this way. Delivery is live-only on every backend. Residual 2's drain burst
-no longer exists, and residual 6's unclaimed skip is closed by the next decided event.
+events published after it connected and a restart delivers nothing published before it. An event
+committed to `event_log` whose node died before fanning it out is delivered by a live peer, which
+receives the commit's NOTIFY. Only a single-node PostgreSQL deployment or a whole-cluster outage
+loses such an event. Mem and Fs behave the same way: delivery is live-only on every backend.
+Residual 6's unclaimed skip is closed by the next decided event.
 
 ## References
 

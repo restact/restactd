@@ -117,7 +117,7 @@ reference in a cached response.
 ## Consequences
 
 - A client that follows D1 to D4 works against restactd and against a prefixed server alike.
-- The conformance runner no longer doubles the prefix on a `Location` (D4).
+- The conformance runner does not double the prefix on a `Location` (D4).
 - The skills teach a base URL, so an agent given a prefixed server does not request the root.
 
 ## Channel reach
@@ -135,7 +135,7 @@ skills and the client-facing docs describe the base URL.
 - A server behind a proxy that strips the prefix must still write it into references (D4); the host cannot
   detect a mount it does not know.
 - The one absolute URL the reference host writes, a `/mcp` blob resource's uri, takes its origin from the operator's
-  `RESTACT_PUBLIC_ORIGIN` and never from a request (ADR-0153 amendment 2026-12-15); it carries no prefix.
+  `RESTACT_PUBLIC_ORIGIN` and never from a request (ADR-0153); it carries no prefix.
 
 ## References
 

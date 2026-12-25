@@ -36,7 +36,7 @@ summary: >-
 
 When not declared, the key is **absent**, never `""` and never `null`.
 
-**Why it is not redacted.** The redacted form exists to hide data-property `default`/`acl`. A description is the deployer's public documentation of a route that discovery already discloses.
+**Why it is not redacted.** The redacted form exists to hide data-property `default`/`acl`. A description is the deployer's documentation of a route, shown to every caller who may see the verb ([ADR-0139](0139-policy-filtered-verb-listing.md)).
 
 ### D3 — Lifecycle
 
@@ -71,14 +71,10 @@ One new paragraph goes in `spec/draft-byrd-restact-protocol-00.md` §"Verb decla
 
 ### D6 — Not provided
 
-> **Amended 2026-11-02 by [ADR-0137](0137-verb-schemas.md) (restactd#808).** Item one below, `inputSchema` in the descriptor, is now provided (with `outputSchema`) under the `verb-schemas` feature, and the schema change, plugin copies and bounded size it names as costs are accepted there. The rest of D6 stands.
+**`inputSchema` and `outputSchema` in the descriptor** are not part of this record: [ADR-0137](0137-verb-schemas.md)
+provides them, size-bounded, under the `verb-schemas` feature.
 
-**`inputSchema` in the discovery descriptor.** Three reasons:
-- **It is a real schema change.** `$defs.verb` is `additionalProperties: false` and declares no input schema. A host that emitted one would fail every validator of the vendored schema — the plugins' `verify-discovery.sh` validates each whole descriptor against `$defs/verb` — until the schema, both plugin copies and `sources.lock` moved together.
-- **The need is already met.** The bridge resolves per-route input schemas from an OpenAPI document: `RESTACT_MCP_OPENAPI`, then the discovery-advertised `service.openapi` the host serves itself, then a probe. A host already merges an operator-supplied base document ([ADR-0055](0055-operator-supplied-openapi-base.md)).
-- **It would inflate the unauthenticated document.** A schema per verb multiplies discovery by every verb's schema bytes.
-
-**Also not provided:**
+**Not provided:**
 - **Populating the OpenAPI operation's own `summary`/`description` from the verb description.** `x-restact-verb.description` already carries it, and a second channel would interact with the operator base document's merge (ADR-0055).
 - **A builder API for native-verb descriptions.**
 - **A `:meta` write channel.**
@@ -92,7 +88,7 @@ One new paragraph goes in `spec/draft-byrd-restact-protocol-00.md` §"Verb decla
   - `produces`, validated only as an HTTP header value, which `describe()` prints as "Produces: …".
 
   A description widens that channel from header-grade ASCII to 1 KiB of UTF-8 prose, and puts it in the first position of the tool description, the most persuasive one.
-- **Cross-deployer reach.** Discovery lists every verb on the host, and the bridge turns every discovered verb into a tool with no route filter. So a principal who can deploy any verb can put 1 KiB of prose into the tool palette of another principal's agent. D5's SHOULD places the defense on the client, which is ADR-0093's posture: prompt-injection defense is the client's obligation. A bridge-side route scope, exposing only routes under configured prefixes, would close the cross-deployer half and is not provided.
+- **Cross-deployer reach.** Discovery lists a verb to every caller its policy admits, and the bridge turns every listed verb into a tool with no route filter. So a principal who can deploy a verb and admit another principal to it can put 1 KiB of prose into the tool palette of that principal's agent. D5's SHOULD places the defense on the client, which is ADR-0093's posture: prompt-injection defense is the client's obligation. A bridge-side route scope, exposing only routes under configured prefixes, would close the cross-deployer half and is not provided.
 - **Public by construction.** The description is disclosed wherever discovery is, and the draft says so, so a deployer has no expectation of privacy.
 - **Bounded cost.** Each verb adds at most 1 KiB to discovery, `/openapi.json` and `list_verbs`.
 
@@ -100,7 +96,7 @@ One new paragraph goes in `spec/draft-byrd-restact-protocol-00.md` §"Verb decla
 
 **Host footprint.** `description` follows the path `invoker_grant` took (ADR-0084), the last deploy-time declaration added end to end: `DeployOptions`, `DeployedVerb`/`VerbInfo`, `DeploymentRecord`, the deploy and carry-forward paths in `wasm_exec/{deploy,manage}.rs`, and the emission in `discovery.rs`. It is read off the raw query in `upload_module`, not carried by `UploadParams`. `mcp_facet.rs` and `openapi_doc.rs` need no change, because they embed the descriptor.
 
-**Docs.** `plugins/restact-client/skills/restact-publish-verbs/references/publish-options.md` has a `description` row (hand-authored, not tracked by `sources.lock`). `mcp/SPEC-GAPS.md` (a) records the description half closed and `inputSchema` open. The plugins' `verify-discovery.sh` and `check_discovery.py` enumerate no keys and need no change.
+**Docs.** `plugins/restact-client/skills/restact-publish-verbs/references/publish-options.md` has a `description` row (hand-authored, not tracked by `sources.lock`). `cli/docs/mcp/SPEC-GAPS.md` (a) records both halves. The plugins' `verify-discovery.sh` and `check_discovery.py` enumerate no keys and need no change.
 
 **Behavior.**
 - Zero client change on either model-facing surface: the bridge and the facet already pass the member through.
@@ -108,10 +104,10 @@ One new paragraph goes in `spec/draft-byrd-restact-protocol-00.md` §"Verb decla
 
 **Tests.** (Test labels T6 = persistence of a record written before the field existed, T7 = the facet's `list_verbs` carrying the description.) The lifecycle, persistence, bound, absence and facet cases are in `host/src/tests/http_tests.rs`; a `discovery.rs` test asserts every conditional descriptor key is declared in `$defs.verb.properties`.
 
-## Amendment 2026-11-02: route length (restactd#862)
+## Route length (restactd#862)
 
 A route longer than `RESTACT_MAX_ROUTE_BYTES` (default 1024) bytes, counting the longer of the decoded UTF-8 request route and its stored form (every `{name}` segment rendered `{id}`), is `400 invalid-input`, detail `route exceeds N bytes (got M)`, never truncated: every discovery surface repeats the route, so an unbounded one inflates them all. It is checked where a route can be created: `POST /v1/modules` (fresh or replacement) and `PUT :verb/code` / `PUT :verb/policy`, which shadow-create a registration at the request's concrete route when it resolves through a `{id}` wildcard or an inherited verb (ancestor walk). The variable is parsed once at boot; an empty, zero or non-integer value is a fatal refusal. Stored verbs at boot, reads, `DELETE :code`, `PUT :props`, rollback and reown are not checked, so a verb stored before the bound still loads and can be removed.
 
-## Amendment 2026-11-03: U+0000 (restactd#863, ADR-0140)
+## U+0000 (restactd#863, ADR-0140)
 
 D1's description, like every other upload parameter, may not contain U+0000 (`%00` in the query): `400 invalid-input`, on every store.

@@ -4,7 +4,7 @@ amends: [20, 23, 31, 33, 42]
 summary: >-
   A declared data property's ACL only narrows the object's own policy: a write needs the object grant AND the
   property ACL (then `final`), a read needs both, and `owner` in a property ACL is the object's owner. Inherited
-  values read only as a direct read of the ancestor holding them would (amended 2026-10-19). One helper,
+  values read only as a direct read of the ancestor holding them would. One helper,
   data_member_object_grant, enforces the write side.
 ---
 # ADR-0112 — A declared data property's ACL only narrows the object's policy
@@ -40,18 +40,18 @@ internally inconsistent: §Object data said a declared member "additionally" fol
 - **D4 — `shared` scope.** A `shared` member belongs to its declaration, not to an object: writes are
   gated by the ACL and `final` only; a read through an object path additionally needs that object's
   `read`.
-- **D5 — `owner`.** `owner` in a property ACL is the OBJECT's `$owner` (an ownerless existing
-  object is owned by `anonymous`, ADR-0111; on a creating write, the writer), never the declaring
-  verb's owner. No owner exception to a denied read. *Note 2026-10-19 (restact#407): for an
-  inherited value, "the object" is the ancestor holding the value (Amendment A1); the declared
-  default stays gated against the inheriting object (A2). For a `shared` member (D4), the code
-  resolves `owner` to the declaring verb's owner (`object_get_at_in`, `buffered_prop_read`). That
-  records current behaviour only; whether D5 states it as the rule is open (#295 M2).*
+- **D5 — `owner`.** For an instance member, `owner` in a property ACL is the OBJECT's `$owner` (an ownerless
+  existing object is owned by `anonymous`, ADR-0111; on a creating write, the writer), never the declaring
+  verb's owner. No owner exception to a denied read. For an inherited value, "the object" is the ancestor
+  holding the value (A1); the declared default stays gated against the inheriting object (A2). A `shared`
+  member (D4) belongs to its declaration, so there `owner` is the owner of the verb that declares it. When
+  several `shared` declarations apply, each list names its own verb's owner
+  ([ADR-0220](0220-property-rules-of-two-owners-add-up.md) D6).
 - **D6 — Inherited values.** A value inherited from an ancestor needs the caller's read on the
   ancestor that holds it (that ancestor's own or governing `$policy.read`); an unreadable ancestor
   reads as absent and the next one, then the declared `default`, applies. This holds on the data
-  plane, `get-at`, and a verb's bound `get`. *Amended 2026-10-19 (restact#407): the member ACL is
-  also evaluated at the holder, not at the inheriting object; see the Amendment below.*
+  plane, `get-at`, and a verb's bound `get`. The member ACL is also evaluated at the holder, not at
+  the inheriting object (below).
 - **D7 — One helper.** `data_member_object_grant` (with the `restact.policy` span cached once per call,
   ADR-0100 D4) is called by the declared and the undeclared arm of both write cores
   (`check_object_write`, `buffered_prop_write_check`), so the two cannot drift.
@@ -77,7 +77,7 @@ internally inconsistent: §Object data said a declared member "additionally" fol
 
 ## Consequences
 
-- A declared-public member on someone else's object is no longer writable by the public. The
+- A declared-public member on someone else's object is not writable by the public. The
   "public counter as a declared instance member on another principal's object" pattern needs an
   owner-run verb or `shared` scope; `secret`'s admins need the object grant.
 - A `write:[owner]` ACL now means the object's owner, so a verb declared by one principal on objects
@@ -94,13 +94,13 @@ gains or loses a path to a feature's outcome except where the above makes a wide
 - `strict` protects only ancestors that already exist (ADR-0113 D7).
 - A declaration on a wildcard route reaches every instance's subtree.
 
-## Amendment (2026-10-19, restact#407)
+## Inherited values are read at their holder (restact#407)
 
-Driven by restact#407 (#295 M10). D6 checked only the holder's `$policy.read`. It then evaluated
-the member ACL against the inheriting object `O`: `O`'s `$owner`, the pending creator of `O` in
-a verb snapshot, and `O`'s attributes for `prop:`. So bob could create, own or merely name a child
-of alice's object, then read her `read:[owner]` value through it. He could do the same with a
-`read:[public]` `inherit` declaration of his own on that child.
+Checking only the holder's `$policy.read` (D6) is not enough. If the member ACL were evaluated
+against the inheriting object `O` (`O`'s `$owner`, the pending creator of `O` in a verb snapshot,
+and `O`'s attributes for `prop:`), bob could create, own or merely name a child of alice's object,
+then read her `read:[owner]` value through it. He could do the same with a `read:[public]`
+`inherit` declaration of his own on that child.
 
 - **A1: an inherited value is read at its holder.** When `O` stores no value for an `inherit`
   member `n`, the walk visits `O`'s ancestors, nearest first. An ancestor `H` that stores `n`
@@ -125,8 +125,7 @@ of alice's object, then read her `read:[owner]` value through it. He could do th
   One reader differs: when the host itself reads a connector or a budget for a call, a refused holder
   refuses the call ([ADR-0094] D1, [ADR-0095]). The answer names neither the holder nor the member.
   Two members have neither an inherited value nor a default in any read: `connectors` and
-  `verifiers` on a secret reference ([ADR-0094] D4.1, [ADR-0161] D22). (Sentence added 2026-12-24,
-  accepted by Christopher Byrd.)
+  `verifiers` on a secret reference ([ADR-0094] D4.1, [ADR-0161] D22).
 - **A3: an inherited value is never `O`'s stored state.** It is not a `prop:` source. It does not
   make a `final` member set, does not count toward `O`'s size caps, and is never persisted.
   - A verb's snapshot keeps inherited values apart from `O`'s stored values and its own writes. A
@@ -146,14 +145,13 @@ of alice's object, then read her `read:[owner]` value through it. He could do th
 **Consequences.**
 - The holder's owner can now read her value through a child she does not own, provided she can
   read that child. This is never more than her direct read of `H`.
-- The walk reads the same ancestors, at most one `get_attrs` each. Before, it stopped at the
-  first holder whose `$policy.read` admitted `P`. Now it also walks past a holder that condition 2
+- The walk reads each ancestor at most once (`get_attrs`). It walks past a holder that condition 2
   or 3 refuses (A2), so a refused read can load every ancestor up to the root. Each holder it
   tests costs one registry resolution for condition 3, plus one per `prop:` name in condition 2.
 - Seeding follows the declaration in effect at `O`. A verb's snapshot holds an inherited value only
   when the declaration that resolves at `O` is `inherit` and instance-scoped. A more specific
   declaration at `O` without `inherit` stops the verb's own `inherit` declaration from seeding.
-- Inherited values no longer satisfy `prop:` matchers in `O`'s own `$policy.read` or `write` on
+- Inherited values do not satisfy `prop:` matchers in `O`'s own `$policy.read` or `write` on
   the verb path, where a seeded value could before. The data plane already read `O`'s `$policy`
   against stored values only.
 - The condition 2 filter narrows one legitimate pattern. Suppose the declaration at `O` admits
@@ -164,13 +162,12 @@ of alice's object, then read her `read:[owner]` value through it. He could do th
   after the first lands. A single `PUT` carrying both members already behaves like A4. The
   call-time check decides against the same stored state, so the second `set` is refused at the
   call (restact#448); only `final` also sees the invocation's own earlier writes.
-- A `final` `inherit` member is now writable once by a verb on a child, as on the data plane.
+- A `final` `inherit` member is writable once by a verb on a child, as on the data plane.
 - The change is host-side and channel-neutral. The HTTP API, the restact-mcp bridge and the plugins
   see only the narrower result. No feature token or env flag is added (as D6).
 
 **Alternatives considered.**
-- Evaluate the ACL at `O` (the code before this amendment): `O` is attacker-controlled. That is
-  the leak.
+- Evaluate the ACL at `O`: `O` is attacker-controlled. That is the leak.
 - Drop condition 2 and use only `H`'s own declaration: a stricter declaration at `O` would no
   longer narrow, contrary to D1-D2.
 - Resolve condition 2's `prop:` against `H` unfiltered: the oracle described in A1.
@@ -186,9 +183,9 @@ as the read of the member where it is stored, and reads `prop:`'s "concrete obje
 targets" as `H`. That is the only reading under which the final clause holds. No draft change
 is needed. restact-specs#14 proposes a clarifying sentence.
 
-**Residual.** None open. restact#448, #449, #450 and #451 are fixed.
+**Residual.** None open.
 
-## Amendment (2026-12-23, restactd#2360)
+## One pass resolves inherited members (restactd#2360)
 
 A read resolves all of an object's inherited members in one pass over its ancestors, nearest first.
 The three conditions of A1 and the rules A2 and A3 are unchanged.
@@ -211,16 +208,14 @@ The three conditions of A1 and the rules A2 and A3 are unchanged.
   of them for repeated gets: a value that does not fit is returned and resolved again by the next
   `get`, so repeated gets may then see a concurrent write. A frame that runs with lent authority keeps no
   inherited value: each get resolves it again, so what it returns does not depend on the size of a value its
-  caller may not read. (Sentence amended 2026-12-23, restactd#2360, accepted by Christopher Byrd.)
-- The bound is per read, not per call tree. With the largest stored objects, one call tree 8 frames
-  deep can hold about 696 MiB (calculated, not measured), against 472 MiB with one allowance shared by
-  the tree. It is not shared, because a child's answer would then depend on what its caller inherited.
+  caller may not read.
+- The bound is per read, not per call tree. With the largest stored objects, one call tree 8 frames deep can
+  hold about 696 MiB (calculated, not measured), against 472 MiB with one allowance shared by the tree. It is
+  not shared, because a child's answer would then depend on what its caller inherited.
 
-**Consequences.** A read that returned more than the bound now fails. Smaller values on the
+**Consequences.** A read that would return more than the bound fails. Smaller values on the
 ancestors, or a value set on the object itself, bring the object back; a write without a tag
 precondition is unaffected.
-
-Accepted by Christopher Byrd, 2026-12-23.
 
 ## References
 
