@@ -211,7 +211,7 @@ These codes are not in the registry. A client should act on the status and not r
 
 | Code | Status | Meaning |
 |---|---|---|
-| `route-error` | the status the embedder's route chose | A route an embedding application mounted failed. See [Building applications](../building-applications.md). |
+| `route-error` | the status the embedder's route chose | A route an embedding application mounted failed and named no code the host sends for it. See [Building applications](../building-applications.md). |
 | `result-refused` | `422` | A [site check](../building-applications.md#site-checks) refused the result or a stored object. While a host has a registration, a verb that raises it gets `invalid-input`; with none, the code is a verb's own. |
 
 `script-error` is the code the server gives an uncaught exception in a script verb, and it answers `422`. A script that raises it by hand is answered `422` `invalid-input`.

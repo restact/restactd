@@ -12,7 +12,7 @@ use super::config::GrantTarget;
 use super::ContextDefault;
 use crate::client::CliError;
 use crate::context::check_token;
-use crate::grantcmd::is_grant_context;
+use crate::grantcmd::{is_grant_context, refuse_stored_token};
 use crate::Env;
 use restact::config::{
     check_config_file, check_plaintext, load_config_with_mode, load_token, parse_server_url, resolve_target,
@@ -45,7 +45,7 @@ pub fn resolve_default(env: &Env, verbose: bool) -> Result<Option<ContextDefault
         (Some(c), Some(p)) if is_grant_context(&FileStore::new(p), c)? => Some(c.clone()),
         _ => None,
     };
-    if let Some(c) = &grant_context {
+    if let (Some(c), Some(p)) = (&grant_context, &cfg_path) {
         if env.mcp_bearer.as_deref().is_some_and(|v| !v.is_empty()) {
             return Err(CliError::usage(format!(
                 "RESTACT_MCP_BEARER is set, but context {} is a grant context and must act with its grant only; unset RESTACT_MCP_BEARER",
@@ -53,6 +53,7 @@ pub fn resolve_default(env: &Env, verbose: bool) -> Result<Option<ContextDefault
             )));
         }
         refuse_env_token(c, env.token.as_deref()).map_err(|e| CliError::usage(e.to_string()))?;
+        refuse_stored_token(p, c)?;
         if listening {
             // Each HTTP client brings its own bearer, so the grant has no role; the URL is still used.
             eprintln!(
