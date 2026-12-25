@@ -9,7 +9,11 @@ summary: >-
 ---
 # ADR-0161 — HTTP-shaped verbs and webhook verification in the reference host (restactd#975)
 
-**Status.** Accepted 2026-11-10 by Chris Byrd; the board's open questions are decided as D17, D20, D21, D24 and Channel reach state them. D10 was amended on 2026-11-11 by Chris Byrd: the frame reserves `S0` rather than capturing it. ADR-0165 amended D17's body-cap note and "The cost of a check" on 2026-11-11 (a per-node byte budget). ADR-0170 amended the same D17 note on 2026-11-12: an unverified delivery holds the anonymous shares of the budget and the request slots until its response head, so a full share answers it `429`. D20 was amended on 2026-11-12 to match ADR-0152: a delivery's blob bytes are held against the object's `$owner`, so the webhook account pays no storage. D8, D12, D15 and D24 were amended on 2026-11-12 to state what the code does (the entry kinds, the order of extraction, the facet's result, the OpenAPI operation); no behaviour changed. D2 was amended on 2026-11-13: both switches default on, and the readiness constants and their release checks are removed, as D2 planned. D1 was amended on 2026-11-13 by Chris Byrd: only an explicit `RESTACT_WEBHOOK_VERIFICATION=on` refuses a host with no durable store. D21 was amended the same day by Chris Byrd: no metric reports an owner's fill. D6 was amended on 2026-11-17 by Nathan Byrd's ruling and the merged draft (restact#145): a script verb deployed without `http=true` traps on any `request` or `response` call. D6 was amended again on 2026-11-17 to state the reach of that trap and the refusal on code replacement and rollback (restact/restact#147); no behaviour changed. D11 was amended on 2026-11-17 to state what the code does with an empty file name (restact/restact#149); no behaviour changed. D9 was amended on 2026-12-22 by Chris Byrd: a script frame's `cpu-budget` or `memory-limit` is a limit. D6 was amended on 2026-12-22 by ADR-0214: a trap's `detail` is a fixed sentence, and the message that names the call and the declaration is in `restact_failure.message`, sent only to a caller who may replace the verb's code. D11 and the request interface were amended on 2026-12-20 for a relative `Location` and `request.api-root` (restactd#2237; see the amendment before References). **Feature tokens:** `verb-http-handler`, `webhook-verification`; since the 2026-12-20 amendment also `verb-relative-location` and `request-api-root`. **Driven by:** the HTTP Verbs draft, `draft-byrd-restact-http-verbs-00`; the maintainers' decisions of 2026-11-05 on its security review; Nathan Byrd's ruling of 2026-11-10 that the feature ships before the public release; Chris Byrd's rulings of 2026-11-10 on clearing `verify` from a verb that runs as its owner (D22), on the staged release of the switches (D2) and on the board's open questions; the expert board's review of 2026-11-10.
+**Status.** Accepted 2026-11-10 by Chris Byrd; the board's open questions are decided as D17, D20, D21, D24 and Channel
+reach state them. **Feature tokens:** `verb-http-handler`, `webhook-verification`, `verb-relative-location` and
+`request-api-root` (the last two: [Relative `Location`](#relative-location-and-the-api-root-restactd2237)). **Driven
+by:** the HTTP Verbs draft, `draft-byrd-restact-http-verbs-00`; the security review of that draft; the requirement that
+the feature ships before the public release; the expert board's review.
 
 **Amends:** ADR-0024 and ADR-0025 (the runner frame gains a mode), ADR-0036 (an SDK `http`
 feature), ADR-0044 (billing of a verified delivery, and the `runs_as` rule when `verify` is
@@ -18,17 +22,11 @@ state), ADR-0061 (`set-at-if` is refused in an HTTP frame), ADR-0087 and ADR-009
 of `SecretsBackend::resolve`, behind a cache), ADR-0125 (the replay guard's file is a store
 artifact), ADR-0127 (removals are buffered in an HTTP frame), ADR-0137 D8 (an HTTP verb's bridge
 result is the status envelope, Channel reach), ADR-0144 (a delivery's in-flight slot keys on the
-webhook account), ADR-0147 (two host codes), ADR-0153 (an HTTP verb's facet result; ADR-0153 is
-`proposed`, and if it is rejected D15's facet text is rebased), ADR-0158 (its floor applies to an
+webhook account), ADR-0147 (two host codes), ADR-0153 (an HTTP verb's facet result), ADR-0158 (its floor applies to an
 HTTP frame's deferred events).
 
-**Approvals.** The draft fixes the wire; this ADR decides how this host meets it, and does not
-edit the draft. A maintainer approved on 2026-11-10 the `wit/` change set under ADR-0116 (the
-`request` and `response` interfaces and the four worlds of D24, which the draft's WIT text,
-restact/restact PR #90, names in place of its ten), the names below, replay identities that
-survive a restart (D21), webhook verification only over a durable store (D1, D21), and the
-sentences the board recommends for PR #90, except its S-2 B rewrite, which D20 replaces. The
-x-restact schema members (`httpVerb`, `service.httpVerbs`, two tokens and the four world names, D24) were approved by a maintainer on 2026-11-10, and PR #90, carrying both tokens' sentences, merged on 2026-11-11 before either switch defaulted on (D2).
+**The draft.** The draft fixes the wire; this ADR decides how this host meets it, and does not
+edit the draft.
 
 **Names.** The tokens `verb-http-handler` and `webhook-verification`; the draft's variables
 `RESTACT_VERB_HTTP_HANDLERS`, `RESTACT_WEBHOOK_VERIFICATION`, `RESTACT_VERB_HTTP_REQUEST_HEADERS`
@@ -101,11 +99,8 @@ Several of the draft's rules meet the engine as it stands:
   - A token's bridge suite and guide section land with the token, and the draft's recommended
     sentences for it were agreed before its switch defaulted on, so the host never switches on what
     the standard has not agreed to.
-  - **Staging removed.** The switches were first built default off behind a readiness constant per
-    token and a release-build refusal of an unfinished token. Both tokens are now complete, so the
-    constants and that refusal are deleted, and the one static check that remains fails when a Cargo
-    profile used for release artifacts sets `debug-assertions`, which would ship the host's
-    environment-driven test seams.
+  - **One static check** fails when a Cargo profile used for release artifacts sets `debug-assertions`, which would
+    ship the host's environment-driven test seams.
 - **D3 — The off switch is complete.**
   - With `verb-http-handler` off, a stored HTTP verb answers `501 unsupported-feature` naming the
     token, before it runs, through every entry: the `:verb` route, composition, a hook, a
@@ -168,8 +163,9 @@ Several of the draft's rules meet the engine as it stands:
     `response`, `method()` included, ends the invocation `500` `trap` at the host boundary (draft
     HTTP Verbs, "Verb code"). The frame's own verb decides: a non-HTTP callee composed from an HTTP
     root traps, an HTTP callee composed from a plain root does not. The trap discards the frame's
-    buffered writes. The message names the call and the declaration it needs, for example
-    "request.method is available only to a verb deployed with http=true". While the
+    buffered writes. The trap's `detail` is a fixed sentence; `restact_failure.message`, sent only to a caller who may
+    replace the verb's code ([ADR-0214](0214-failure-detail-for-code-writers.md)), names the call and the
+    declaration it needs, for example "request.method is available only to a verb deployed with http=true". While the
     `verb-http-handler` token is off, every script verb is in that state.
   - **The reach of the trap (restact/restact#147).** The trap ends the trapping verb's invocation only. A
     caller that composed it receives `trap` from `compose` and may catch it, and keeps its own writes. A
@@ -197,7 +193,7 @@ Several of the draft's rules meet the engine as it stands:
     `server/dispatch.rs`, builds a route
     entry from the method, the raw `HeaderMap`, the verified mark and the cost account. Accessor dispatch
     builds an accessor entry and the MCP facet a facet entry; both carry the method and no request header
-    fields. The entry passes by value to a new `Executor::invoke_http`. *(Amended 2026-11-12.)*
+    fields. The entry passes by value to a new `Executor::invoke_http`.
   - **One path.** `invoke_http` is `invoke_core` plus the entry and the extraction of the outcome,
     on all three executors. The cost account parameterizes the existing tenant quota check and
     debit, never a second quota path.
@@ -205,7 +201,7 @@ Several of the draft's rules meet the engine as it stands:
     in place of reading the thread-local when the call stack is empty. Every other frame, including
     a hook started inside the call, sees the synthetic request: no header fields, and `GET` or
     `POST` by kind, or the data-plane method for a dispatched accessor. An accessor or facet entry is
-    itself a root, so its frame sees that synthetic request. *(Amended 2026-11-12.)* The `request.rs`
+    itself a root, so its frame sees that synthetic request. The `request.rs`
     thread-local stays only for the collectors that span the tree (the read set, the `produces`
     the root ran).
   - **One content-type channel.** `HttpFrame` holds an HTTP verb's response state.
@@ -227,7 +223,7 @@ Several of the draft's rules meet the engine as it stands:
     frame traps or exceeds a limit, whose outcome then wins. The detail names the first refused call
     and its rule, for example "response.setHeader('x-foo'): a verb may set only content-disposition,
     cache-control, content-language and location".
-  - *(Amended 2026-12-22. Accepted by Christopher Byrd, 2026-12-22.)* A `cpu-budget` or `memory-limit` that a script verb's frame ends with is a limit:
+  - A `cpu-budget` or `memory-limit` that a script verb's frame ends with is a limit:
     it wins over a refused setter and is counted as `fuel-exhausted` or `memory` (ADR-0100), with the status,
     code and detail it had. That covers the runner's own limit and one the script passed on, a child's or the
     host's own refusal (an oversized `get-bytes`): the host cannot tell them apart without a runner change,
@@ -235,8 +231,8 @@ Several of the draft's rules meet the engine as it stands:
     hand-built tag for either code. The same codes from a compiled or native frame are the verb's own error.
     No other passed-on error wins: a child's `trap` is a returned error to the parent, and still loses to a
     refused setter.
-  - *(Amended 2026-11-24, [ADR-0184](0184-filesystem-batch-rolls-back-on-error.md).)* The frame's write set
-    lands whole on every store: the filesystem store rolls a batch back on any error it returns, so only a
+  - The frame's write set lands whole on every store ([ADR-0184](0184-filesystem-batch-rolls-back-on-error.md)): the
+    filesystem store rolls a batch back on any error it returns, so only a
     crash mid-commit, or a rollback that itself fails, can leave part of it.
   - **Compare-and-swap.** `set-at-if` (ADR-0061) commits at the call, so it can't join a commit
     that a later status may discard. In, or beneath, an HTTP frame it fails with
@@ -288,8 +284,8 @@ Several of the draft's rules meet the engine as it stands:
       exact bytes.
 - **D12 — Request header fields.**
   - **The ceiling.** The draft fixes none of its members; the operator sets it. This host's default
-    is the curated list that the 2026-11-05 decisions call for, as the draft's reference-host section
-    names it: `accept`, `accept-language`, `content-type`, `x-hub-signature-256`, `x-github-event`,
+    is the curated list that the draft's reference-host section
+      names: `accept`, `accept-language`, `content-type`, `x-hub-signature-256`, `x-github-event`,
     `x-github-delivery`, `x-github-hook-id`, `stripe-signature`, `x-slack-signature`,
     `x-slack-request-timestamp`, `x-slack-retry-num`, `webhook-id`, `webhook-timestamp` and
     `webhook-signature`.
@@ -313,13 +309,13 @@ Several of the draft's rules meet the engine as it stands:
     under another name stays out of reach unless the operator adds that name to the ceiling.
   - **At deployment.** A declared name outside the ceiling or on the deny is refused
     `400 invalid-input` naming `request_headers` and the refused name as outside the server's
-    request-header allowlist; `service.httpVerbs.requestHeaders` lists the ceiling. *(Amended 2026-11-12.)*
+    request-header allowlist; `service.httpVerbs.requestHeaders` lists the ceiling.
   - **Extraction.** On the raw `HeaderMap`, after the record resolves and before the verb runs: a
     declared name outside the ceiling or on the deny gives `501`, its detail naming the field and
     `RESTACT_VERB_HTTP_REQUEST_HEADERS` (except for a denied field); a value with a byte other than
     visible ASCII, space or tab gives `400`; a field on more than one line gives `400` unless it is
     a known list field (`accept`, `accept-language`); each value is trimmed. It runs after the execute check and the
-    method/kind check, so a refusal never discloses a declaration. *(Amended 2026-11-12.)*
+    method/kind check, so a refusal never discloses a declaration.
   - **At boot.** The host logs an info line with the effective ceiling, and a `warning:` line for
     each stored verb whose declared names fall outside it, naming the verb and the missing field,
     since that verb will answer `501`.
@@ -389,7 +385,7 @@ Several of the draft's rules meet the engine as it stands:
     `{status, location?, body?}` at every status and `_meta["restact/http-response"]`. A status of 400 or
     more is a tool error that opens with the draft's sentence. A body that is not valid UTF-8 has no `body`
     member and rides base64 in a second content item (image, audio, or an embedded resource at the route's
-    URI), as the draft says. *(Amended 2026-11-12.)*
+    URI), as the draft says.
   - **Native verbs.** A native verb is never an HTTP verb; an embedder that needs its own statuses
     or header fields uses a custom route (ADR-0052). `NativeCtx::compose` goes through
     `invoke_core`, so D7's refusal, the entry gate (D18) and this table apply to a native caller as
@@ -449,8 +445,8 @@ Several of the draft's rules meet the engine as it stands:
       seconds, so a backend that is down sees at most one call per reference in that time.
     - **A second resolve for one owner.** A delivery needing a resolve for another reference of an
       owner whose one resolve is in flight gets `503 unavailable` with `Retry-After: 1` at once,
-      audited `rate-limited` (the approved PR #90 sentence scopes that reason's "verifies" to the
-      key the server holds; none is held). It holds no verb-run permit, so an owner naming many
+      audited `rate-limited` (the draft scopes that reason's "verifies" to the
+        key the server holds; none is held). It holds no verb-run permit, so an owner naming many
       references can't fill the slots. It arises only on a cold cache, at most once per reference
       every 30 seconds; Stripe and Slack retry it, a `github` delivery needs a redelivery. Every
       step-5 `503` carries `Retry-After: 1` and one detail, so the header doesn't tell an anonymous
@@ -477,7 +473,10 @@ Several of the draft's rules meet the engine as it stands:
     lower it) is step 1's limit. It bounds the content a MAC covers and the verb's input, not
     memory: the handler receives the body already buffered under the router-wide 12 MiB limit, which
     is bounded as on every `/v1` route (one `RESTACT_MAX_INFLIGHT` permit per request, the byte budget
-    of ADR-0165, and the body deadline, which cuts a slow body with `408` and returns the permit).
+    of ADR-0165, and the body deadline, which cuts a slow body with `408` and returns the permit). Under
+    authentication a delivery holds the anonymous shares of the slots and of the byte budget until its response
+    head, also once its signature verifies, so a full share answers it `429 quota`
+    ([ADR-0170](0170-anonymous-shares-of-request-capacity.md)).
 - **D18 — The entry gate.** `invoke_core` refuses a verify-gated record, with `403 forbidden` and
   the draft's detail, in every frame except the root of an `invoke_http` call whose entry carries
   the verified mark. Only the parent sets the mark, after step 8; the worker receives it in
@@ -488,8 +487,8 @@ Several of the draft's rules meet the engine as it stands:
   - The mark is consumed at the root, and no frame beneath it sees it, so a verified delivery can't
     lend its verification to a verify-gated verb it composes.
   - A rollback keeps `verify`, as a code replacement does (D4). The gate runs after `requires` (D3).
-- **D19 — Who a delivery runs as.** A verified delivery runs as the anonymous principal, as decided
-  on 2026-11-05, even when the request also carries a credential. That credential is still
+- **D19 — Who a delivery runs as.** A verified delivery runs as the anonymous principal, even when the request also
+  carries a credential. That credential is still
   authenticated (an invalid one is still `401`), and step 3's `execute` check uses it. The verb's
   authority never exceeds `anonymous`, or the owner's under `runs_as=owner`.
   - A verified delivery carries no delegation actor, no sub-token scope and no `Idempotency-Key`.
@@ -515,8 +514,8 @@ Several of the draft's rules meet the engine as it stands:
       look at.
   - **Reactions.** What a delivery's writes or events fire bills its registrant (ADR-0039,
     ADR-0045), so hooks the owner registered bill the owner's own account. The draft's promise that
-    deliveries "cannot exhaust" the owner's quota covers the delivery's own call tree, as an
-    approved PR #90 sentence says; a schedule paces costly work (Consequences).
+    deliveries "cannot exhaust" the owner's quota covers the delivery's own call tree, as the
+      draft says; a schedule paces costly work (Consequences).
   - **Limits.** The account has a principal's caps (`RESTACT_QUOTA_FUEL`, `RESTACT_QUOTA_CALLS`),
     the draft's reference default. The draft requires every webhook account to be bounded, so a
     calls or fuel cap the operator leaves unset takes the account's own default, over a window of
@@ -562,7 +561,12 @@ Several of the draft's rules meet the engine as it stands:
     - **An unknown outcome is accepted**, and the audit line records `outcome=unknown`. That covers
       a worker killed at the deadline with no decodable response, killed by a signal, exiting with
       unreadable or over-limit stdout, lost to a wait error, or a store fault at its commit. Such a worker may have committed
-      before it died, and on Fs a kill can leave a partial commit. A fault that landed nothing is included on purpose: the host doesn't classify store errors further and fails closed. *(Amended 2026-11-24, [ADR-0184](0184-filesystem-batch-rolls-back-on-error.md).)* A batch the filesystem store rolled back whole is a known failure, so it is not in this list and the claim is released; a failed rollback is, and stays unknown.
+      before it died, and on Fs a kill can leave a partial commit: the host's own deadline kill only
+      when a write outlasts the commit grant's cap ([ADR-0185](0185-commit-grant-before-a-worker-batch.md)), a kill
+      or crash the host did not choose (the OOM killer, an operator, a worker fault) at any point of the batch. A fault that landed nothing is included on
+      purpose: the host doesn't classify store errors further and fails closed. A batch the filesystem store rolled
+      back whole ([ADR-0184](0184-filesystem-batch-rolls-back-on-error.md)) is a known failure, so it is not in
+      this list and the claim is released; a failed rollback is, and stays unknown.
     - An `Idempotency-Key` claim follows the same rules, on every store and under both backends.
   - **Retention.** Under a timestamped scheme, an identity is kept until the signed timestamp plus
     360 seconds: the draft's 300, plus a 60-second margin for clock skew. Under `github` it is kept
@@ -609,8 +613,8 @@ Several of the draft's rules meet the engine as it stands:
       - If that updates no row, the claim was lost to a lapse: the verb does not run, and the
         delivery answers as `webhook_claim` would now answer for that identity (`InFlight` → `409`;
         `Accepted` → the `200` replay).
-        *(Amended 2026-12-21, [ADR-0050](0050-postgres-active-active-backend.md): a row that is gone, or a
-        database that does not answer, is instead `503` `unavailable`, and the claim is released.)*
+        A row that is gone, or a database that does not answer, is instead `503` `unavailable`, and the
+          claim is released ([ADR-0050](0050-postgres-active-active-backend.md)).
       - An accept or release that updates no row writes a `claim-lost` audit line.
       - **The lease** is E + 30 seconds, where E = max(`RESTACT_MAX_VERB_WALL_MS` +
         `RESTACT_PG_OP_TIMEOUT_MS`, `RESTACT_WORKER_TIMEOUT_MS`). E bounds the time from execution
@@ -648,9 +652,8 @@ Several of the draft's rules meet the engine as it stands:
   - **When the invariants are checked.** On every write of the record, `PUT …:verb/policy` included.
   - **The `verifiers` member.** It is parsed as `connectors` is and, like it, taken only from the
     value the reference itself stores, never from an inherited value or a declared default
-    (ADR-0094 D4.1). A malformed member lists nothing, and so does one the reference does not store.
-    *(Amended 2026-12-24, accepted by Christopher Byrd.)*
-  - **The secret checks.** They run in the draft's order: `secret-not-mount`, `secret-denied`,
+    (ADR-0094 D4.1). A malformed member lists nothing, and so does one the reference does not store.  - **The secret
+    checks.** They run in the draft's order: `secret-not-mount`, `secret-denied`,
     `secret-not-bound`, `secret-too-short`. Because `read` comes before the binding, a deployer who
     may not read a reference learns nothing about its `verifiers` member or whether it exists.
     - At deployment, once `read` has passed, `secret-not-bound` says which case it is: a malformed
@@ -710,7 +713,7 @@ Several of the draft's rules meet the engine as it stands:
   - **OpenAPI.** Each operation lists the statuses its kind and grant admit, narrowed by an accessor's
     name as `response::check_status` does (`201` for `:create` only, `204` for the writers only), and the
     declared fields as header parameters, except `Accept`, `Content-Type` and `Authorization`, which
-    OpenAPI 3.1 ignores. `302` and `303` carry a `Location` response header. *(Amended 2026-11-12.)*
+    OpenAPI 3.1 ignores. `302` and `303` carry a `Location` response header.
 
 ## Alternatives considered
 
@@ -751,7 +754,7 @@ Several of the draft's rules meet the engine as it stands:
 - **Send the verb's own `Location` text.** That keeps what the verb wrote, but a parser other than
   WHATWG's may then read a target other than the one the check accepted.
 - **An empty default ceiling.** That is the strictest default, and the draft allows it. But the
-  2026-11-05 decisions call for a curated default, and with an empty one every receiver that
+  this host wants a curated default, and with an empty one every receiver that
   dispatches on `X-GitHub-Event` would need its operator to change the host's configuration first.
 - **Refuse boot when an identity header equals a default ceiling name.** Literal to the draft, but it
   stops a host over a list its operator never wrote; dropping the name keeps the field out of reach.
@@ -761,8 +764,8 @@ Several of the draft's rules meet the engine as it stands:
   body would change the router for every route.
 - **A Cargo feature for the switches.** It would let a build offer a token the default build
   leaves out, but every script that builds the host would have to pass it.
-- **Bill a delivery to the owner's own account,** as `runs_as=owner` bills the caller. The 2026-11-05
-  decisions rejected this: a sender could exhaust the quota the owner's own requests draw on.
+- **Bill a delivery to the owner's own account,** as `runs_as=owner` bills the caller. Rejected: a sender could exhaust
+  the quota the owner's own requests draw on.
 - **Stamp `requires` only on deploy, replacement and rollback.** Fewer paths, but a policy write or
   options redeploy would save a record without its tokens and run it with part of it ignored.
 - **Pin only the code and the `HttpDecl`.** A smaller digest, but a redeploy changing `runs_as`, the
@@ -848,9 +851,7 @@ Several of the draft's rules meet the engine as it stands:
     a success; a verb-set status of 400 or more is a tool error with the same envelope, and D8's
     object rule holds for `body`. The cost: an agent reads an HTTP verb's result at
     `structuredContent.body`, as the tool's schema and description say.
-    - The facet follows the draft: until PR #90 changes its shape, a facet result below 400 other
-      than `200` carries its status and `Location` only in `_meta`, which current clients don't
-      pass to the model; the cheat-sheets point agents at the bridge or at `get_object`.
+    - The facet follows the draft: it answers the same envelope at every status (D15).
   - **Deploying.** `runs_as` takes `owner` or `caller`, behind `allow_verb_admin`, and `llm` stays
     `deny` only. `verify=none` and `runs_as` on a verify-gated verb need `allow_verb_admin`. The
     `deploy_verb` description names the D22 rule ("clearing verify on a verb that runs as its owner
@@ -860,7 +861,7 @@ Several of the draft's rules meet the engine as it stands:
     `http_produces` and `redirects` over from `httpVerb`; an explicit argument overrides, and
     `http=false` is the only way to drop the declaration.
   - A verify-gated verb is not offered as a tool; its deploy returns `reachable: "signed deliveries
-    only"` and no `invoke_verb` recipe. A tool whose declared header names fall outside the host's
+    only"` and no `call_function` or `call_action` recipe. A tool whose declared header names fall outside the host's
     ceiling is left out, or annotated "always 501 on this host".
 - **The `restact` CLI.** `restact deploy` gains `--http`, `--request-header`, `--http-produces` and
   `--redirects`, and `--runs-as caller`, with `--verify` and `--verify-secret` under the webhook
@@ -901,8 +902,7 @@ Several of the draft's rules meet the engine as it stands:
     payload.
   - GitHub keeps that identifier and the signed content the same when it redelivers, so a
     redelivery produces the same MAC and the guard answers it as a replay, unless the first
-    delivery was released. The draft says otherwise today; the sentences approved for PR #90
-    correct it.
+    delivery was released.
   - A delivery whose outcome was unknown is accepted (D21). A GitHub Redeliver of it within 72 hours
     gets the `200` replay without running, even if the first run never committed. A sender that
     re-signs its retries, as the timestamped schemes do, presents a new identity, and that retry
@@ -919,15 +919,15 @@ Several of the draft's rules meet the engine as it stands:
   a suspended VM or a store call beyond its timeout, can commit after another node has run the same
   identity. A follow-up issue joins the accept to the commit's transaction, fenced on the holder
   token, so a lost claim aborts the commit.
-- **Isolation.** Process isolation is not a privilege boundary: a worker runs as the server's user
-  on the same store, so a sandbox escape can read the server user's 0600 files (and, on PostgreSQL, the
-  database URL), commit any writes, and still be answered 500. The parent and every worker are
-  non-dumpable under process isolation, so an escape reads neither the parent's environment nor its
-  memory (ADR-0178). Verifying in the parent gives both backends one behaviour
-  and keeps the key out of the worker, but contains no escape (ADR-0119's threat bound). A follow-up
-  narrows what a worker holds: no `RESTACT_SECRETS_TOKEN_FILE` (the mount pattern comes in
-  `WireRequest`), a review of the compile-cache key it hands the
-  worker, and uid, landlock or seccomp separation weighed.
+- **Isolation.** Process isolation is not a privilege boundary: a worker runs as the server's user on the same
+  store, so a sandbox escape can read everything in the store, commit any writes (and, on PostgreSQL, use the database
+  URL) and still be answered 500. Worker confinement ([ADR-0177](0177-worker-confinement-under-process-isolation.md))
+  keeps the server user's files outside the store out of its reach, unless an operator sets `RESTACT_WORKER_CONFINEMENT` to `off`, or to `best-effort` on a
+  kernel without Landlock. A worker holds no compile-cache key
+  ([ADR-0180](0180-workers-hold-no-compile-cache-key.md)) and no `RESTACT_SECRETS_TOKEN_FILE`. The parent and every
+  worker are non-dumpable under process isolation, so an escape reads neither the parent's environment nor its
+  memory (ADR-0178). Verifying in the parent gives both backends one behaviour and keeps the webhook key out of the
+  worker, but contains no escape (ADR-0119's threat bound).
 - **Reactions.** An owner's own hook, schedule or subscription on what a receiver writes or
   publishes lets senders spend the owner's quota at the sender's rate, up to the webhook account's
   calls times the hooks each delivery fires (D20). A subscription also drops deliveries inside its min-gap, after the sender has had
@@ -960,9 +960,8 @@ Several of the draft's rules meet the engine as it stands:
   carry 12 MiB; the byte budget of ADR-0165 bounds buffered bodies per node, whatever
   `RESTACT_MAX_INFLIGHT` and `RESTACT_REQUEST_TIMEOUT_MS` are.
 - **Portability.** A verb that deploys on a server that buffers the whole subtree may be refused
-  here (D7), as are a `verify=none` without `runs_as`, where another server would only warn,
-  `http=true` with `requires: object-cas` (D9) and `llm=allow` on a verify-gated verb (D22). The
-  sentences approved for PR #90 make each a refusal the draft allows; the published draft does not.
+  here (D7), as are `http=true` with `requires: object-cas` (D9) and `llm=allow` on a verify-gated verb (D22). The
+  draft allows each of these refusals.
 - **Anonymous authority.** A verify-gated verb runs with `anonymous` authority. Anything it writes
   must therefore be writable by `anonymous`, which every other anonymous verb can then use too, or
   the verb must run as its owner. Clearing `verify` from a verb that runs as its owner takes an
@@ -970,10 +969,10 @@ Several of the draft's rules meet the engine as it stands:
   the release is a dedicated webhook principal that ACLs can name, so an owner never has to grant
   `anonymous` what a receiver writes.
 
-## Amendment 2026-12-20 — relative `Location` and the API root (restactd#2237)
+## Relative `Location` and the API root (restactd#2237)
 
-The HTTP Verbs draft (restact/restact PR 343) adds a relative `Location` and `request.api-root` (a maintainer approved the `wit/` addition for
-this issue only); they refine D11 and D13 and ride on `verb-http-handler`'s switch as tokens `verb-relative-location` and `request-api-root`.
+The HTTP Verbs draft has a relative `Location` and `request.api-root`; they refine D11 and D13 and ride on
+`verb-http-handler`'s switch as tokens `verb-relative-location` and `request-api-root`.
 
 - **The host sends the resolved value.** A reference (non-empty, no leading `/`, backslash, space, control character or `%2F`/`%5C`) is resolved
   with the `url` crate against the placeholder origin plus the request's path and query, accepted only on that origin with a path not beginning
@@ -992,7 +991,7 @@ this issue only); they refine D11 and D13 and ride on `verb-http-handler`'s swit
 - ADR-0024, ADR-0025, ADR-0036, ADR-0039, ADR-0044, ADR-0045, ADR-0046, ADR-0047, ADR-0048,
   ADR-0050, ADR-0052, ADR-0053, ADR-0057, ADR-0061, ADR-0087, ADR-0094, ADR-0095, ADR-0116,
   ADR-0119, ADR-0125, ADR-0127, ADR-0129, ADR-0137, ADR-0138, ADR-0144, ADR-0145, ADR-0146,
-  ADR-0147, ADR-0153 (`proposed`), ADR-0158.
+  ADR-0147, ADR-0153, ADR-0158.
 - ADR-0057's windowed caps and ADR-0145's per-owner verb cap apply unchanged: the window covers the
   webhook account as any other tally key, and a delivery deploys nothing.
-- The expert board's report and votes of 2026-11-10 on this ADR and its plan.
+- The expert board's report and votes on this ADR and its plan.

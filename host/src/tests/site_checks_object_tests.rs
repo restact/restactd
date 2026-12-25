@@ -593,7 +593,7 @@ async fn a_list_accessor_that_answers_a_bare_read_is_judged_once_under_a_get_rou
 }
 
 /// The `result` of a `get_object` call, on a request that ends `within` from now if that is given.
-async fn tool(site: &Site, within: Option<Duration>) -> Value {
+pub(super) async fn tool(site: &Site, within: Option<Duration>) -> Value {
     let body = json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call",
         "params": {"name": "get_object", "arguments": {"path": OBJ}}});
     let mut request = Request::builder()
@@ -1065,7 +1065,7 @@ async fn a_refused_object_is_stored_answered_with_nothing_and_refused_to_a_reade
     assert_eq!(log.count(), 3);
 }
 
-async fn put_bytes(site: &Site, path: &str, media: &str, bytes: &[u8]) {
+pub(super) async fn put_bytes(site: &Site, path: &str, media: &str, bytes: &[u8]) {
     let request = Request::builder()
         .method("PUT")
         .uri(format!("/act/{path}"))

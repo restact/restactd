@@ -3,14 +3,13 @@ status: accepted
 amends: [118]
 summary: >-
   restactd reads server settings only from RESTACT_* variables; argv carries one-shot commands
-  (healthcheck, token mint, audit ancestry, and ADR-0125's checkpoint and restore). --version
+  (healthcheck, token mint, audit ancestry, reown, identity-key, and ADR-0125's checkpoint and restore). --version
   prints one build line, which is never served over HTTP. healthcheck replaces curl in the images,
   and token mint signs an HS256 token with the server's own secret.
 ---
 # ADR-0124 — The restactd command line (restact#478, restact#505)
 
 Proposed 2026-10-21, from the command-line design of 2026-10-20. Accepted 2026-10-27.
-D1 to D3 describe the binary as built for restact#478, except the parts they mark as not built yet.
 Driven by restact#478, restact#505 and restact#392.
 [ADR-0125](0125-data-directory-lock-checkpoint-restore.md) holds the `checkpoint` and `restore`
 commands and the data-directory lock they rely on. Amends ADR-0118 D11 (the ancestry audit is a
@@ -48,11 +47,13 @@ host variables, never a client one such as `RESTACT_TOKEN`.
 | `restactd healthcheck`, `restactd token mint` | D4. |
 | `restactd checkpoint`, `restactd restore` | ADR-0125 D2 and D3. |
 | `restactd audit ancestry` | ADR-0118 D11, below. |
+| `restactd reown` | [ADR-0131](0131-offline-reown.md). |
+| `restactd identity-key create`, `identity-key mode` | [ADR-0173](0173-pairwise-caller-identity.md). |
 | Anything else | A usage error on stderr, nothing on stdout, exit 2. |
 
 `--help` and `--version` read no `RESTACT_*` variable, start no telemetry, open no store and bind
 nothing. No command starts a server. Later commands follow the same rules: `config check`
-(restact#506), `migrate` (restact#507) and an offline `reown` (restact#392).
+(restact#506) and `migrate` (restact#507).
 
 The parser is clap 4 with derive and without its `color` and `wrap_help` features (`std`, `derive`,
 `help`, `usage`, `error-context`, `suggestions`). clap never prints or exits by itself: `cli::main`
@@ -63,7 +64,7 @@ stdout and its diagnostics to stderr, and each new print site joins the allowlis
 The ancestry audit (amends ADR-0118 D11) is `restactd audit ancestry`. Its
 semantics are D11's: it starts no listener, prints `ancestry-audit:` lines, and exits 0 with no
 findings, 3 with findings and 1 when it cannot complete; a usage error is 2. A serving host's
-one-line hint names the command. It is built with ADR-0118 step 1d.
+one-line hint names the command.
 
 The audit never creates or stamps a store. Before it opens a filesystem store it checks
 `RESTACT_DATA_DIR`, and each refusal is one stderr line naming the directory:
@@ -116,8 +117,7 @@ restactd <version> commit=<commit> target=<triple> profile=<profile> features=<f
 - `<features>` lists the enabled cargo features of `restactd`, sorted and comma-joined, with
   `default` left out, or `none`.
 - A release build that carries baked-in runner hashes appends `js-runner=<64 hex>` and
-  `py-runner=<64 hex>`, both or neither. Not built yet; how the hashes are chosen and checked
-  belongs to the install-layout work (restact#485).
+  `py-runner=<64 hex>`, both or neither.
 
 The line has no build timestamp, commit date or rustc version: the commit dates the build and the
 toolchain is pinned.
@@ -152,8 +152,8 @@ The commit comes from the first of these that answers:
 
 Build-time variables start with `RESTACT_`: `RESTACT_BUILD_COMMIT`,
 `RESTACT_RELEASE_VERSION`, and the runner pins `RESTACT_BUILD_JS_RUNNER_SHA` and
-`RESTACT_BUILD_PY_RUNNER_SHA` (64 lowercase hex each, both or neither, else the build fails; not
-built yet). `docs/configuration.md` lists them under "Build-time variables", and the server never
+`RESTACT_BUILD_PY_RUNNER_SHA` (64 lowercase hex each, both or neither, else the build fails). `docs/configuration.md`
+lists them under "Build-time variables", and the server never
 reads them.
 
 The Docker build context has no `.git` (`.dockerignore`), so the `Dockerfile` takes
@@ -172,7 +172,8 @@ code at build time, so git configuration there grants nothing new.
 `restactd healthcheck [--ready] [--timeout D]` probes the running host, replacing curl in the
 images.
 
-- It resolves the host and port in `RESTACT_BIND` (default `127.0.0.1:8080`) with `ToSocketAddrs`,
+- It resolves the host and port in `RESTACT_PROBE_BIND` when set, else `RESTACT_BIND` (default `127.0.0.1:8080`) with
+  `ToSocketAddrs`,
   as the server's bind does. An IP literal is probed as given, and a name such as `localhost` gives
   the resolver's addresses in the resolver's order. An unspecified address maps to its loopback:
   `0.0.0.0` to `127.0.0.1`, `[::]` to `[::1]`. Port 0, or a host that does not resolve, is exit 2.
@@ -263,8 +264,7 @@ so the two backends cannot differ here.
   information is added.
 - restact-mcp bridge: unaffected, and it gains no tool.
 - `plugins/` skills: `restact-host-config-deploy` mentions `restactd --version` and, in the Docker
-  reference, the image's `restactd healthcheck`. The `mint-hs256-token.sh` helper gives way to `restactd token mint` when the
-  `restact` client ships.
+  reference, the image's `restactd healthcheck`. `restactd token mint` replaces a `mint-hs256-token.sh` helper.
 - Embedders: one more stdout line before the banner. Their own binaries carry
   none of the commands (D1).
 

@@ -8,10 +8,13 @@ summary: >-
 ---
 # ADR-0204 — The API root is `/act` (restactd#2251)
 
-**Status.** Accepted 2026-12-17. Ruled by the maintainers in restact/restact#296, 2026-12-17 · **Date:** 2026-12-17 ·
-**Amends:** ADR-0052 (its rule that `register_route` mounts routes beside the API root now reads "beside `/act`") ·
-**Feature token:** none · **Driven by:** restactd#2251 ·
-**Relates to:** restact/restact#296 (the ruling), restact/restact#320 (the spec text), restact/restact-js#717 (the JavaScript host). The four doc comments in `wit/object.wit` that cite the root, and their copies in `host/wit/` and `sdk/rust/wit/`, changed; comment text only, no declaration, approved under ADR-0116 by Nathan Byrd on 2026-12-17. Three `description` strings in `openapi/x-restact-extension.schema.json` that cite the root changed the same way (text only, no structural change), with the same approval.
+**Status.** Accepted 2026-12-17 · **Date:** 2026-12-17 ·
+**Amends:** ADR-0052 (its rule that `register_route` mounts routes beside the API root reads "beside `/act`") · **Feature
+token:** none · **Driven by:** restactd#2251 · **Relates to:** restact/restact#296 (the ruling), restact/restact#320 (the
+spec text), restact/restact-js#717 (the JavaScript host). The four doc comments in `wit/object.wit` that cite the root,
+and their copies in `host/wit/` and `sdk/rust/wit/`, changed; comment text only, no declaration, approved under ADR-0116.
+Three `description` strings in `openapi/x-restact-extension.schema.json` that cite the root changed the same way (text
+only, no structural change), with the same approval.
 
 ## Context
 
@@ -29,9 +32,9 @@ grammar's `act-path` production.
 Object paths are `/act/<path>`, a verb is `/act/<obj>:<name>`, a verb property is `/act/<obj>:<name>/<property>`, the
 listing is `GET /act`, and the host's own endpoints that sat under the root (`/act/modules`, `/act/tokens/...`,
 `/act/schedules`, `/act/subscriptions`) sit under the new one. `/operations`, `/admin/...`, `/openapi.json`,
-`/.well-known/restact` and the probes were never under the root and do not move. The reown path rule (`is_object_path` in `host/src/reown.rs`, ADR-0111 D3) that
-refused a first segment equal to the root now refuses a first segment `act`. Its consequence: a top-level object
-named `act`, or one under `act/...`, cannot be reowned, and a path under `v1/...` now can.
+`/.well-known/restact` and the probes were never under the root and do not move. The reown path rule (`is_object_path` in
+`host/src/reown.rs`, ADR-0111 D3) refuses a first segment `act`. Its consequence: a top-level object named `act`, or one
+under `act/...`, cannot be reowned, and a path under `v1/...` can.
 
 ### D2. An outright switch
 
@@ -59,7 +62,7 @@ release tags.
 
 - `/v1/...` is an unrouted `404` and is free for an embedder to mount with `register_route`. ADR-0052's rule that
   `register_route` mounts non-API routes "beside `/v1`", and the host's refusal to start with a route at or under the root,
-  now apply to `/act`.
+  apply to `/act`.
 - Every client, script, fixture, plugin cheat-sheet and doc that names the root moves with this change; the `restact`
   client, the `restact mcp` bridge and the conformance runner build the new paths.
 - Existing decision records keep their text; they name `/v1` as it was when they were written, and this record is

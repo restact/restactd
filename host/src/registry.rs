@@ -903,8 +903,8 @@ impl Registry {
     ///
     /// Records no tombstones: the reset holds the reconcile lock across this clear and the store
     /// wipe, so no reconcile can read the store in between. A `refresh_held` takes no reconcile
-    /// lock, so on PostgreSQL only it can re-add a cleared verb from a row not yet wiped; the
-    /// next resync heals that.
+    /// lock; every caller holds a wasm permit or a reset gate share, both held by the reset, except
+    /// the seeder, which runs at boot or inside the reset's own reseed.
     pub fn clear(&self) {
         self.inner.write_safe().clear();
     }

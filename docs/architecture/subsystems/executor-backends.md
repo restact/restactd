@@ -48,7 +48,7 @@ execution. Two implementations exist, and **every observable behavior must hold 
   The parent keeps the management/state plane (deploy, registry, quotas), resolves the route and checks
   the method and then the quota, in the in-process order, and sends each invocation that passes
   as a small `WireRequest` to a fresh worker subprocess in a request frame on stdin; the worker re-execs the same
-  binary with `RESTACT_WORKER` set (`run_worker` / `build_worker_executor` in `host/src/worker.rs`),
+  binary (on Linux the parent's running image, not the file on disk: `boot::running_exe`) with `RESTACT_WORKER` set (`run_worker` / `build_worker_executor` in `host/src/worker.rs`),
   re-opens the parent's durable store, runs the whole composition tree, and ends with ONE reply frame on
   stdout. The host gives the executor the feature set the server advertises (it refuses a verb that
   requires another token until it has one), and the parent sends that set to the worker in
@@ -186,7 +186,8 @@ coordinators keep the default and take them exclusively.
 
 Inside a management section the PostgreSQL executor re-reads its held key with `Executor::refresh_held`
 (no reconcile mutex, no floor), and resolves wildcard definitions before the section with
-`Executor::refresh_definitions` (internal traits, not part of the embedding API). The
+`Executor::refresh_definitions` (internal traits, not part of the embedding API). A write that an operator reset
+refuses re-reads no held key (ADR-0047). The
 definition refresh lists candidate routes through `Store::deployment_routes(prefix, verb)`, a default
 method that PostgreSQL overrides with an index-only range scan (restact#1177, #1167; ADR-0108 D11).
 On a multi-node host a property save and the `propertyOverlaps` list read other verbs' uploaded declarations,

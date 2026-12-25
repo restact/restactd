@@ -16,11 +16,10 @@ text is the core draft's "Extension specifications" section on the split branch 
 **What this ADR amends**
 
 - [ADR-0115](0115-restact-naming-restactd-spec-split-extensions.md) Decision 4 (extension model): an
-  extension no longer "must not change core behavior". It may add requirements and refusals while its
-  token is advertised, and it may relax a core requirement only at a listed extension point. Gating
-  now also reaches every server that offers what an extension defines, not only advertisers. The rest of
-  Decision 4 stands: registration under Specification Required, no redefining of core tokens, fields or
-  media types, advertisement in discovery, and a client MUST NOT assume an unadvertised extension.
+  extension may add requirements and refusals while its token is advertised, and it may relax a core requirement only
+  at a listed extension point. Gating also reaches every server that offers what an extension defines, not only
+  advertisers. The rest of Decision 4 stands: registration under Specification Required, no redefining of core tokens,
+  fields or media types, advertisement in discovery, and a client MUST NOT assume an unadvertised extension.
 - [ADR-0114](0114-presentation-verbs-normative.md) is unchanged. Presentation's client rendering rules
   still apply to every UI document, advertised or not; that was Decision 4's carve-out and it stays.
 
@@ -96,10 +95,7 @@ under the old rule would make the extensions non-conforming.
 - Whether a server that implements delegated tokens or targeted invalidation leaves out the token cannot be seen from
   outside by asking discovery. A black-box suite can still probe each rule's effect: send a bearer credential with the
   reserved `aud`, and look for the two read-set header fields. Review of the text checks each use of an extension point.
-- restactd falls short of three of these rules today, tracked in restact/restactd#963: its OIDC path accepts a
-  bearer whose `aud` holds `restact-delegated` on a host that does not advertise `delegated-tokens`, and the
-  read-set headers and the hook names do not yet meet the reservations. The rest of what the extensions require is
-  behavior it already has.
+- restactd meets these rules (restact/restactd#963).
 
 ## Channel reach
 
