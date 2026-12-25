@@ -1105,8 +1105,12 @@ impl BridgeServer {
                 let line = format!("REST:ACT problem reading {uri}: {}", problem.summary());
                 Err(McpError::internal_error(problem.with_failure(line), None))
             }
+            // Its own message: the URI is what is too long, so it is not repeated.
             Err(err) => Err(McpError::internal_error(
-                format!("host call failed reading {uri}: {}", tools::inline_err_text(&err, true)),
+                match err.downcast_ref::<restact::cmdargs::TargetTooLong>() {
+                    Some(over) => over.to_string(),
+                    None => format!("host call failed reading {uri}: {}", tools::inline_err_text(&err, true)),
+                },
                 None,
             )),
         }
@@ -12662,5 +12666,180 @@ mod object_write_args_tests {
     #[tokio::test]
     async fn delete_object_takes_no_if_none_match() {
         delete_object_refuses_if_none_match().await;
+    }
+}
+
+// A request over the 65,534-byte URL limit is a tool error naming the limit and the field (a resource request
+// keeps a protocol error with the same message), and nothing is sent.
+#[cfg(test)]
+mod long_url_tests {
+    use super::*;
+    use restact::testing::{bounded, json_reply, mock_router, CapturedRequest, MockHost};
+    use serde_json::{json, Value};
+
+    const LIMIT: usize = 65_534;
+
+    fn server(url: &str) -> BridgeServer {
+        BridgeServer::new(
+            vec![HostClient::new(url, None).unwrap()],
+            vec!["default".to_string()],
+            false,
+            true,
+            true,
+            None,
+            vec![None],
+            vec![true],
+            crate::mcp::foreign::ForeignActions::Allow,
+        )
+    }
+
+    fn entry(route: &str, kind: &str) -> Value {
+        let name = route.rsplit(':').next().unwrap();
+        json!({"route": route, "verb": {"name": name, "kind": kind, "httpVerb": {
+            "requestHeaders": [], "produces": ["application/json"], "redirects": "none", "requestQuery": ["a"]}}})
+    }
+
+    async fn host() -> MockHost {
+        let doc = json!({
+            "service": {"features": ["data-plane", "object-listing", "object-listing-prefix", "object-query",
+                "verb-http-handler", "verb-http-query",
+                "object-policy-read"]},
+            "verbs": [entry("demo:go", "action"), entry("demo:fetch", "function")]
+        });
+        mock_router(move |req| {
+            if req.path.split('?').next() == Some("/.well-known/restact") {
+                return json_reply(200, &doc);
+            }
+            json_reply(200, &json!({"objects": []}))
+        })
+        .await
+    }
+
+    fn sent(h: &MockHost) -> Vec<CapturedRequest> {
+        h.requests().into_iter().filter(|r| r.path.starts_with("/act")).collect()
+    }
+
+    fn object(v: Value) -> Option<rmcp::model::JsonObject> {
+        v.as_object().cloned()
+    }
+
+    async fn call(h: &MockHost, tool: &str, args: Value) -> Result<CallToolResult, McpError> {
+        let srv = server(&h.url);
+        match tool {
+            "call_function" | "call_action" => bounded(srv.call_verb_tool_impl(tool, object(args), None)).await,
+            "demo__go" => bounded(srv.call_discovered_verb_impl(tool, object(args), None)).await,
+            _ => bounded(srv.call_builtin_data_tool_impl(tool, object(args), None)).await,
+        }
+    }
+
+    fn assert_message(case: &str, message: &str) {
+        let shown: String = message.chars().take(400).collect();
+        assert!(message.contains("65534") || message.contains("65,534"), "{case}: names the limit: {shown}");
+        assert!(message.contains("Nothing was sent"), "{case}: {shown}");
+        assert!(!message.contains(&"a".repeat(100)), "{case}: a value is never printed: {shown}");
+    }
+
+    #[tokio::test]
+    async fn every_tool_that_takes_a_path_or_query_answers_an_over_long_one_with_a_tool_error() {
+        let long = "a".repeat(70_000);
+        let path = format!("demo/{long}");
+        let cases = [
+            ("call_function", json!({"route": "demo:fetch", "query": {"a": long}}), json!("a")),
+            // Not in discovery, so the route probe is the first request that carries it.
+            ("call_function", json!({"route": format!("{path}:other")}), Value::Null),
+            ("demo__go", json!({"__query": {"a": long}}), json!("a")),
+            ("list_objects", json!({"prefix": format!("{long}/")}), json!("prefix")),
+            ("list_objects", json!({"filter": format!("title={long}")}), json!("filter")),
+            ("get_object", json!({"path": path}), Value::Null),
+            ("put_object", json!({"path": path, "value": {"k": "v"}}), Value::Null),
+        ];
+        for (tool, args, field) in cases {
+            let case = format!("{tool} ({field})");
+            let h = host().await;
+            let result = match call(&h, tool, args).await {
+                Ok(result) => result,
+                Err(e) => panic!("{case}: a tool error, not a protocol error (code {:?})", e.code),
+            };
+            assert_eq!(result.is_error, Some(true), "{case}");
+            let body = result.structured_content.clone().unwrap_or_default();
+            assert_eq!(body["title"], json!("request too long"), "{case}");
+            assert_eq!(body["field"], field, "{case}");
+            let detail = body["detail"].as_str().unwrap_or_default();
+            assert_message(&case, detail);
+            assert_message(&case, &serde_json::to_string(&result).unwrap());
+            assert!(sent(&h).is_empty(), "{case}: {} requests sent", sent(&h).len());
+        }
+    }
+
+    #[tokio::test]
+    async fn a_tool_query_is_sent_at_the_limit_and_refused_one_byte_over() {
+        for extra in [0, 1] {
+            let h = host().await;
+            let len = LIMIT - h.url.len() - "/act/demo:fetch?a=".len() + extra;
+            let args = json!({"route": "demo:fetch", "query": {"a": "a".repeat(len)}});
+            let result = call(&h, "call_function", args).await;
+            if extra == 0 {
+                assert_ne!(result.ok().and_then(|r| r.is_error), Some(true), "at the limit");
+                assert_eq!(sent(&h).len(), 1);
+                assert_eq!(sent(&h)[0].path.len(), LIMIT - h.url.len());
+            } else {
+                assert_eq!(result.ok().and_then(|r| r.is_error), Some(true), "one over is a tool error");
+                assert!(sent(&h).is_empty());
+            }
+        }
+    }
+
+    /// The admin tools put a route or path in the URL too; `get_policy`'s own query is not what is too long.
+    #[tokio::test]
+    async fn an_admin_tool_with_an_over_long_path_names_no_field() {
+        let path = format!("demo/{}", "a".repeat(70_000));
+        // `verb_history` probes a route discovery omits, so the probe is what refuses it.
+        for (tool, args) in
+            [("get_policy", json!({"path": path})), ("verb_history", json!({"object": path, "verb": "x"}))]
+        {
+            let h = host().await;
+            let result = match bounded(server(&h.url).call_admin_tool_impl(tool, object(args), None)).await {
+                Ok(result) => result,
+                Err(e) => panic!("{tool}: a tool error, not a protocol error (code {:?})", e.code),
+            };
+            let body = result.structured_content.clone().unwrap_or_default();
+            assert_eq!(body["title"], json!("request too long"), "{tool}");
+            assert_eq!(body["field"], Value::Null, "{tool}");
+            assert_message(tool, &serde_json::to_string(&result).unwrap());
+            assert!(sent(&h).is_empty(), "{tool}: {} requests sent", sent(&h).len());
+        }
+    }
+
+    /// A query piece longer before its `=` than after may be a bare value, and a fragment counts toward the limit.
+    #[tokio::test]
+    async fn an_over_long_resource_uri_never_echoes_its_query_or_fragment() {
+        let long = "a".repeat(70_000);
+        for (what, tail) in
+            [("bare", format!("?{long}")), ("padded", format!("?{long}==")), ("fragment", format!("#{long}"))]
+        {
+            let h = host().await;
+            let uri = format!("{}/act/demo{tail}", h.url);
+            let err = bounded(server(&h.url).read_resource_impl(&uri, None)).await.expect_err(what);
+            assert_message(what, &err.message);
+            assert!(!err.message.contains("largest field"), "{what}");
+            assert!(sent(&h).is_empty(), "{what}: {} requests sent", sent(&h).len());
+        }
+    }
+
+    #[tokio::test]
+    async fn an_over_long_resource_request_is_a_protocol_error_with_the_same_message() {
+        let long = "a".repeat(70_000);
+
+        let h = host().await;
+        let uri = format!("{}/act/demo/{long}", h.url);
+        let err = bounded(server(&h.url).read_resource_impl(&uri, None)).await.expect_err("resources/read");
+        assert_message("resources/read", &err.message);
+        assert!(sent(&h).is_empty(), "resources/read: {} requests sent", sent(&h).len());
+
+        let h = host().await;
+        let err = bounded(server(&h.url).list_resources_impl(Some(long), None)).await.expect_err("resources/list");
+        assert_message("resources/list", &err.message);
+        assert!(err.message.contains("pageToken"), "resources/list names the field");
+        assert!(sent(&h).is_empty(), "resources/list: {} requests sent", sent(&h).len());
     }
 }
