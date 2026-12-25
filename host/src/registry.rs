@@ -365,6 +365,8 @@ pub enum NativeConflict {
     Key,
     /// The write would define a route that wins over a `Shadow::Deny` native on some path.
     Shadow,
+    /// The write names the verb `seal` while a secrets mount is set (ADR-0087).
+    Reserved,
 }
 
 /// The kind of write whose conflict with a native verb is asked for.
@@ -374,8 +376,10 @@ pub enum NativeWrite {
     Define,
     /// `PUT :verb/policy`: also creates a definition at a route with no exact upload of its own (instance-path creation).
     Policy,
-    /// Changes or removes a definition that exists: `DELETE :verb/code`, `PUT :verb/props`.
+    /// Changes a definition that exists: `PUT :verb/props`.
     Edit,
+    /// `DELETE :verb/code`: the one write a reserved name admits.
+    Remove,
 }
 
 struct Entry {
@@ -497,8 +501,8 @@ struct Entries {
     dormant: std::collections::HashSet<u64>,
     /// How many natives with `shadow_deny` each verb name has, so a write of another name skips the shadow walk.
     deny_natives: HashMap<String, usize>,
-    /// The server-provided `seal` of the secrets mount, kept outside the trie because it outranks every
-    /// definition on the mount's paths and matches no other depth (ADR-0087).
+    /// The server-provided `seal` of the secrets mount, kept outside the trie. While it is set the name is
+    /// the server's alone: no other definition of it resolves or is listed, at any path (ADR-0087).
     pin: Option<Pin>,
 }
 
@@ -508,15 +512,13 @@ struct Pin {
     entry: Entry,
 }
 
-/// A stored definition the pin takes paths from.
-pub(crate) struct Shadowed {
-    pub(crate) route: String,
-    /// Every path it could serve at its own depth is on the mount.
-    pub(crate) wholly: bool,
-}
-
 /// The one verb name the server pins.
 const PINNED_VERB: &str = "seal";
+
+/// Whether `verb` is the server's alone: the name `seal` while a secrets mount is set (ADR-0087).
+pub(crate) fn is_reserved_name(mount_set: bool, verb: &str) -> bool {
+    mount_set && verb == PINNED_VERB
+}
 
 impl Pin {
     /// Whether `concrete` is a path on the mount.
@@ -528,35 +530,6 @@ impl Pin {
         #[cfg(test)]
         work::MOUNT_JOIN.with(|c| c.set(c.get() + 1));
         crate::secrets::mount_matches(&self.pattern, &concrete.join("/"))
-    }
-
-    /// Whether every path the definition `(path, verb)` could serve at its own depth is on the mount, so it
-    /// serves none: a rendered `{id}` matches a wildcard of the mount and no literal.
-    fn covers(&self, path: &[Seg], verb: &str) -> bool {
-        verb == PINNED_VERB && crate::secrets::mount_matches(&self.pattern, &render_path(path))
-    }
-
-    /// Whether some mount path is one the definition `(path, verb)` would have served at its own depth.
-    fn overlaps(&self, path: &[Seg], verb: &str) -> bool {
-        verb == PINNED_VERB
-            && path.len() == self.entry.path.len()
-            && path.iter().zip(&self.entry.path).all(|(a, b)| match (a, b) {
-                (Seg::Lit(x), Seg::Lit(y)) => x == y,
-                _ => true,
-            })
-    }
-
-    /// How a write at `(q, verb)` collides with the pin: at its own pattern, or by creating a definition that
-    /// resolution would prefer to it on a mount path.
-    fn conflict(&self, q: &[Seg], verb: &str, creates: bool) -> Option<NativeConflict> {
-        if !self.overlaps(q, verb) {
-            return None;
-        }
-        match q.iter().zip(&self.entry.path).find(|(a, b)| a != b) {
-            None => Some(NativeConflict::Key),
-            Some((Seg::Lit(_), _)) if creates => Some(NativeConflict::Shadow),
-            Some(_) => None,
-        }
     }
 }
 
@@ -610,6 +583,10 @@ impl Entries {
         walk(self, root, q, None)
     }
 
+    fn reserved(&self, verb: &str) -> bool {
+        is_reserved_name(self.pin.is_some(), verb)
+    }
+
     /// The entry of the given kind at exactly `(path, verb)`.
     fn get(&self, path: &[Seg], verb: &str, native: bool) -> Option<&Entry> {
         let stamp = self.roots.get(verb)?.at(path)?.slots[usize::from(native)]?;
@@ -632,8 +609,8 @@ impl Entries {
         let e = self.by_stamp.remove(&stamp)?;
         self.dormant.remove(&stamp);
         if e.is_native {
-            // The upload under a removed native is live again, unless the pin covers the key.
-            if let Some(s) = sibling.filter(|_| !self.pin.as_ref().is_some_and(|p| p.covers(path, verb))) {
+            // The upload under a removed native is live again, unless the name is reserved.
+            if let Some(s) = sibling.filter(|_| !self.reserved(verb)) {
                 self.dormant.remove(&s);
             }
             if e.shadow_deny {
@@ -656,23 +633,13 @@ impl Entries {
         Some(e)
     }
 
-    /// The definition that answers `verb` on `concrete`, walking up the ancestry. On the mount, `seal` is the
-    /// server's at the path itself, and no ancestor on the mount lends its definition downward.
+    /// The definition that answers `verb` on `concrete`, walking up the ancestry. A reserved name is answered
+    /// by the server on the mount's own paths and by nothing anywhere else.
     fn walk(&self, concrete: &[&str], verb: &str) -> Option<&Entry> {
-        let pin = self.pin.as_ref().filter(|_| verb == PINNED_VERB);
-        for anc_len in (0..=concrete.len()).rev() {
-            let anc = &concrete[..anc_len];
-            if let Some(p) = pin.filter(|p| p.on_mount(anc)) {
-                if anc_len == concrete.len() {
-                    return Some(&p.entry);
-                }
-                continue;
-            }
-            if let Some(e) = self.best(anc, verb) {
-                return Some(e);
-            }
+        if self.reserved(verb) {
+            return self.pin.as_ref().filter(|p| p.on_mount(concrete)).map(|p| &p.entry);
         }
-        None
+        (0..=concrete.len()).rev().find_map(|anc_len| self.best(&concrete[..anc_len], verb))
     }
 
     /// Add `e`; its key's slot of that kind must be empty (`take` first).
@@ -686,7 +653,7 @@ impl Entries {
         if let Some(s) = sibling {
             self.dormant.insert(if e.is_native { s } else { e.stamp });
         }
-        if self.pin.as_ref().is_some_and(|p| p.covers(&e.path, &e.verb)) {
+        if self.reserved(&e.verb) {
             self.dormant.insert(e.stamp);
         }
         if e.is_native && e.shadow_deny {
@@ -721,6 +688,53 @@ impl Entries {
 /// A removed route's key: the verb and the rendered definition path (injective: a literal segment is never `{id}`).
 type TombKey = (String, String);
 
+/// Set in [`Registry`]'s state while the deployment list could not be read (ADR-0016). The other bits count
+/// rebuilds, and the count is odd while one is in progress.
+const LIST_UNREAD: u64 = 1 << 63;
+
+/// Why a read that judges stored objects is refused (ADR-0016, ADR-0047).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Unready {
+    /// A rebuild (a reset's clear and wipe, or a resync) overlaps the read.
+    Rebuilding,
+    /// The deployment list could not be read.
+    ListUnread,
+}
+
+impl Unready {
+    fn of(state: u64) -> Option<Self> {
+        if state % 2 == 1 {
+            Some(Self::Rebuilding)
+        } else {
+            (state & LIST_UNREAD != 0).then_some(Self::ListUnread)
+        }
+    }
+}
+
+/// A rebuild in progress, from [`Registry::rebuild`] until [`Rebuild::settle`] or drop.
+#[must_use]
+pub(crate) struct Rebuild<'a> {
+    state: &'a std::sync::atomic::AtomicU64,
+    settled: bool,
+}
+
+impl Rebuild<'_> {
+    /// The registry matches the store again, or the list fault is set.
+    pub(crate) fn settle(mut self) {
+        self.settled = true;
+    }
+}
+
+impl Drop for Rebuild<'_> {
+    fn drop(&mut self) {
+        // An unsettled drop is a panic: the fault is set before the count turns even, so no read gets in between.
+        if !self.settled {
+            self.state.fetch_or(LIST_UNREAD, std::sync::atomic::Ordering::SeqCst);
+        }
+        self.state.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
 /// Thread-safe registry of verb definitions.
 #[derive(Default)]
 pub struct Registry {
@@ -738,11 +752,58 @@ pub struct Registry {
     /// Records that failed to index and were already logged (`route|sha`), so a record that stays
     /// unindexable is reported once, not at every reconcile.
     warned: std::sync::Mutex<HashSet<String>>,
+    /// Whether the registry may be judged against the store: see [`LIST_UNREAD`].
+    state: std::sync::atomic::AtomicU64,
 }
 
 impl Registry {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Run `read`, which judges stored objects against the registry. It is refused when the registry is not
+    /// ready before it, or changed while it ran.
+    pub(crate) fn judged<T>(&self, read: impl FnOnce() -> T) -> Result<T, Unready> {
+        let before = self.state.load(std::sync::atomic::Ordering::SeqCst);
+        if let Some(why) = Unready::of(before) {
+            return Err(why);
+        }
+        let out = read();
+        let after = self.state.load(std::sync::atomic::Ordering::SeqCst);
+        if after == before {
+            Ok(out)
+        } else {
+            Err(Unready::of(after).unwrap_or(Unready::Rebuilding))
+        }
+    }
+
+    /// Why the registry may not describe the store right now.
+    pub(crate) fn unready(&self) -> Option<Unready> {
+        Unready::of(self.state.load(std::sync::atomic::Ordering::SeqCst))
+    }
+
+    /// Whether the list fault is set, a rebuild in progress or not.
+    pub(crate) fn list_unread(&self) -> bool {
+        self.state.load(std::sync::atomic::Ordering::SeqCst) & LIST_UNREAD != 0
+    }
+
+    pub(crate) fn set_list_unread(&self, unread: bool) {
+        if unread {
+            self.state.fetch_or(LIST_UNREAD, std::sync::atomic::Ordering::SeqCst);
+        } else {
+            self.state.fetch_and(!LIST_UNREAD, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+
+    /// Begin a rebuild, before the first entry or stored row is removed. Takes the reconcile guard.
+    pub(crate) fn rebuild(&self, _reconcile: &std::sync::MutexGuard<'_, ()>) -> Rebuild<'_> {
+        self.state.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Rebuild { state: &self.state, settled: false }
+    }
+
+    /// Refuse the reads now running, before a reconcile drops entries. Takes the reconcile guard.
+    pub(crate) fn note_removal(&self, _reconcile: &std::sync::MutexGuard<'_, ()>) {
+        self.state.fetch_add(2, std::sync::atomic::Ordering::SeqCst);
     }
 
     /// The current write sequence. A reconcile takes it BEFORE it reads the store: an entry whose
@@ -874,17 +935,17 @@ impl Registry {
     pub fn native_conflict(&self, object_path: &str, verb: &str, write: NativeWrite) -> Option<NativeConflict> {
         let q = parse_pattern(object_path);
         let r = self.inner.read_safe();
+        if r.reserved(verb) {
+            return (write != NativeWrite::Remove).then_some(NativeConflict::Reserved);
+        }
         if r.get(&q, verb, true).is_some() {
             return Some(NativeConflict::Key);
         }
         let creates = match write {
             NativeWrite::Define => true,
             NativeWrite::Policy => r.get(&q, verb, false).is_none(),
-            NativeWrite::Edit => false,
+            NativeWrite::Edit | NativeWrite::Remove => false,
         };
-        if let Some(c) = r.pin.as_ref().and_then(|p| p.conflict(&q, verb, creates)) {
-            return Some(c);
-        }
         (creates && r.shadows_deny_native(&q, verb)).then_some(NativeConflict::Shadow)
     }
 
@@ -900,9 +961,9 @@ impl Registry {
         found
     }
 
-    /// Pin the server-provided `seal` (`dv`) on the mount `pattern` and return the definitions it takes paths
-    /// from, sorted by route.
-    pub(crate) fn pin_seal(&self, pattern: &str, dv: DeployedVerb) -> Vec<Shadowed> {
+    /// Pin the server-provided `seal` (`dv`) on the mount `pattern`, reserving the name, and return the routes
+    /// of the stored definitions that stop being served, sorted.
+    pub(crate) fn pin_seal(&self, pattern: &str, dv: DeployedVerb) -> Vec<String> {
         // Read as `mount_matches` reads it, so the pin and every mount check agree.
         let path = split_segments(pattern)
             .into_iter()
@@ -918,22 +979,34 @@ impl Registry {
         };
         let pin = Pin { pattern: pattern.to_string(), entry };
         let mut w = self.inner.write_safe();
-        let mut shadowed = Vec::new();
-        let mut covered = Vec::new();
+        w.pin = Some(pin);
+        let mut routes = Vec::new();
+        let mut hidden = Vec::new();
         for (stamp, e) in &w.by_stamp {
-            let wholly = pin.covers(&e.path, &e.verb);
-            if pin.overlaps(&e.path, &e.verb) {
-                shadowed.push(Shadowed { route: render_route(&e.path, &e.verb), wholly });
-            }
-            if wholly {
-                covered.push(*stamp);
+            if w.reserved(&e.verb) {
+                hidden.push(*stamp);
+                if !e.is_native {
+                    routes.push(render_route(&e.path, &e.verb));
+                }
             }
         }
-        w.dormant.extend(covered);
-        w.pin = Some(pin);
-        shadowed.sort_by(|a, b| a.route.cmp(&b.route));
-        shadowed.dedup_by(|a, b| a.route == b.route);
-        shadowed
+        w.dormant.extend(hidden);
+        routes.sort();
+        routes
+    }
+
+    /// Whether `verb` is reserved for the server (see `Entries::reserved`).
+    pub(crate) fn is_reserved(&self, verb: &str) -> bool {
+        self.inner.read_safe().reserved(verb)
+    }
+
+    /// The routes of the native verbs a reserved name hides, sorted; the server refuses to start with any.
+    pub(crate) fn reserved_natives(&self) -> Vec<String> {
+        let r = self.inner.read_safe();
+        let hidden = r.iter_all().filter(|e| e.is_native && r.reserved(&e.verb));
+        let mut routes: Vec<String> = hidden.map(|e| render_route(&e.path, &e.verb)).collect();
+        routes.sort();
+        routes
     }
 
     /// Whether `dv` is the pinned entry itself.
@@ -1116,8 +1189,9 @@ impl Registry {
     pub fn resolve_exact(&self, object_path: &str, verb: &str) -> Option<Arc<DeployedVerb>> {
         let pattern = parse_pattern(object_path);
         let r = self.inner.read_safe();
-        let pinned = r.pin.as_ref().map(|p| &p.entry).filter(|e| e.verb == verb && e.path == pattern);
-        pinned.or_else(|| r.get(&pattern, verb, true)).or_else(|| r.get(&pattern, verb, false)).map(|e| e.dv.clone())
+        // Under a reserved name only the stored upload is at a key, and it is what a removal names.
+        let native = r.get(&pattern, verb, true).filter(|_| !r.reserved(verb));
+        native.or_else(|| r.get(&pattern, verb, false)).map(|e| e.dv.clone())
     }
 
     /// Every same-level pair of distinct patterns for one verb name that match a common path and
@@ -1215,10 +1289,6 @@ impl Registry {
                 names.push(e.verb.clone());
             }
         }
-        // The pin refuses every verb, so a mount path lists no `seal`; an entry that loses to it lists none either.
-        if let Some(p) = &r.pin {
-            names.retain(|n| n != PINNED_VERB || r.walk(&concrete, n).is_some_and(|e| !std::ptr::eq(e, &p.entry)));
-        }
         names.sort();
         names
     }
@@ -1274,8 +1344,8 @@ impl Registry {
         failed: impl Iterator<Item = &'a str>,
     ) -> bool {
         let key = |p: &[Seg]| (p.len(), rank(p));
-        let concrete = split_segments(object_path);
-        if verb == PINNED_VERB && self.inner.read_safe().pin.as_ref().is_some_and(|p| p.on_mount(&concrete)) {
+        // No stored definition can resolve under a reserved name.
+        if self.is_reserved(verb) {
             return false;
         }
         let Some((_, resolved, _)) = self.resolve_def_route(object_path, verb) else { return true };

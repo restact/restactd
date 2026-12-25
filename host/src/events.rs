@@ -782,6 +782,12 @@ pub struct EventBus {
     /// Test seam: a one-shot panic in a live subscribe, to prove a failed blocking hop's text stays off the wire.
     #[cfg(test)]
     panic_subscribe: SubscribePanics,
+    /// Test seam: run once, after the next live subscribe has taken its snapshot.
+    #[cfg(test)]
+    after_subscribe_live: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    /// Test seam: run once, as the next [`Self::reset`] starts.
+    #[cfg(test)]
+    before_reset: Mutex<Option<Box<dyn FnOnce() + Send>>>,
 }
 
 /// Which live subscribes panic on their next call, and how many have.
@@ -888,6 +894,10 @@ impl EventBus {
             head: AtomicU64::new(0),
             #[cfg(test)]
             panic_subscribe: SubscribePanics::default(),
+            #[cfg(test)]
+            after_subscribe_live: Mutex::new(None),
+            #[cfg(test)]
+            before_reset: Mutex::new(None),
         }
     }
 
@@ -895,6 +905,16 @@ impl EventBus {
     #[cfg(test)]
     pub(crate) fn panic_next_subscribe_live(&self) {
         self.panic_subscribe.live.store(true, Ordering::SeqCst);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn after_next_subscribe_live(&self, hook: impl FnOnce() + Send + 'static) {
+        *self.after_subscribe_live.lock_safe() = Some(Box::new(hook));
+    }
+
+    #[cfg(test)]
+    pub(crate) fn before_next_reset(&self, hook: impl FnOnce() + Send + 'static) {
+        *self.before_reset.lock_safe() = Some(Box::new(hook));
     }
 
     /// Test seam: the next `subscribe_subtree_live` panics.
@@ -1434,6 +1454,13 @@ impl EventBus {
         // Read before the receiver exists, so a row above it can reach the receiver.
         let pre_head = self.head_now()?;
         let (replay, rx, gap, head, pre_head) = self.subscribe_snapshot(topic, after, true, pre_head);
+        #[cfg(test)]
+        {
+            let hook = self.after_subscribe_live.lock_safe().take();
+            if let Some(hook) = hook {
+                hook();
+            }
+        }
         Ok(LiveSubscription { replay, rx, gap, head, pre_head })
     }
 
@@ -1644,6 +1671,13 @@ impl EventBus {
     /// client holding an old `Last-Event-ID` (the same reason `with_store`
     /// resumes it past the persisted max).
     pub fn reset(&self) {
+        #[cfg(test)]
+        {
+            let hook = self.before_reset.lock_safe().take();
+            if let Some(hook) = hook {
+                hook();
+            }
+        }
         *self.topics.lock_safe() = Rings::new();
         if let Some(d) = &self.durable {
             *d.recent.lock_safe() = (VecDeque::new(), 0);

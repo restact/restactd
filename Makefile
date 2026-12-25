@@ -346,6 +346,11 @@ check-sdk-wit: ## Guard the vendored restact-sdk WIT against drift from the cano
 sdk-abi-check: ## Diff every SDK and cargo-component example's built component imports/exports against sdk/rust/abi-golden/ (needs wasm-tools, cargo-component; not in CI)
 	./scripts/sdk-abi-check.sh
 
+.PHONY: check-abi-goldens
+check-abi-goldens: ## Fail when an example has no ABI golden or a golden has no example (+ self-test); builds nothing, so a stale golden is found only by make sdk-abi-check
+	./scripts/sdk-abi-check-selftest.sh
+	./scripts/sdk-abi-check.sh --goldens
+
 .PHONY: sdk-package-check
 sdk-package-check: ## cargo publish --dry-run on sdk/rust, then build word-count-sdk and summarize-sdk against the unpacked package
 	./scripts/sdk-package-check.sh
@@ -421,6 +426,7 @@ image-release-mode-test: ## Release mode of the image scripts: scratch fixture i
 # Delete a gate's line, never comment it out: the comment would swallow every line after it.
 STATIC_GATES := \
   bootstrap-test \
+  check-abi-goldens \
   check-actions-pinned-test \
   check-bare-wait \
   check-bare-wait-selftest \

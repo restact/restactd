@@ -481,7 +481,7 @@ pub(crate) fn meta_op(
             object_path,
         ),
         "policy" => match state.exec.object_policy(object_path, principal, raw) {
-            Err(_) => store_fault_problem(object_path),
+            Err(e) => read_fault_problem(object_path, e),
             Ok(Some((owner, rec, source))) => {
                 let mut body = serde_json::json!({
                     "owner": owner,
@@ -514,7 +514,7 @@ pub(crate) fn meta_op(
         // ADR-0109 D10: read-gated by the object's own `read`; a denial answers
         // exactly as a `GET` of the object does (the same `404` `not-found`).
         "provenance" => match state.exec.object_provenance(object_path, principal) {
-            Err(_) => store_fault_problem(object_path),
+            Err(e) => read_fault_problem(object_path, e),
             Ok(Some(body)) => json_response(StatusCode::OK, body),
             Ok(None) if state.exec.object_governance_fault(object_path) => store_fault_problem(object_path),
             Ok(None) => problem(
@@ -527,7 +527,7 @@ pub(crate) fn meta_op(
         // The caller's own access (ADR-0201): a refusal is the `GET`'s, so it is no oracle; `may_change`
         // (the request's own bounds) only turns `write`, `delete` and `manage` false.
         "access" => match state.exec.object_access(object_path, principal) {
-            Err(_) => store_fault_problem(object_path),
+            Err(e) => read_fault_problem(object_path, e),
             Ok(Some(a)) => {
                 // Below a mount path nothing is written; a delete still is.
                 let may_write = may_change && !crate::secrets::is_below_mount_path(state, object_path);
@@ -577,6 +577,14 @@ pub(crate) fn blob_integrity_problem(object_path: &str) -> Response {
 /// restact#205: the `503` a read answers when the object store failed (never a `404`).
 pub(crate) fn store_fault_problem(object_path: &str) -> Response {
     invoke_error_to_problem(object_path, InvokeError::Unavailable("the object store could not be read".to_string()))
+}
+
+/// The problem for a failed object read: a retryable refusal keeps its own detail and `Retry-After`.
+pub(crate) fn read_fault_problem(object_path: &str, e: InvokeError) -> Response {
+    match e {
+        InvokeError::Busy { .. } => invoke_error_to_problem(object_path, e),
+        _ => store_fault_problem(object_path),
+    }
 }
 
 /// `OPTIONS` for a bare object path: advertise the data-plane methods, plus any

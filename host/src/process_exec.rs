@@ -2482,7 +2482,8 @@ impl Executor for ProcessExecutor {
         incoming: crate::store::Attrs,
         pre: Option<crate::Preconditions>,
     ) -> Result<bool, InvokeError> {
-        self.inner.object_put(object_path, principal, incoming, pre)
+        // The trait methods, so an isolating host makes the same entry check as the in-process one.
+        Executor::object_put(&self.inner, object_path, principal, incoming, pre)
     }
     fn object_put_origin(
         &self,
@@ -2493,7 +2494,7 @@ impl Executor for ProcessExecutor {
         pre: Option<crate::Preconditions>,
         origin: crate::ancestry_guard::CreateOrigin,
     ) -> Result<bool, InvokeError> {
-        self.inner.object_put_origin(object_path, principal, incoming, removals, pre, origin)
+        Executor::object_put_origin(&self.inner, object_path, principal, incoming, removals, pre, origin)
     }
     // ADR-0087: the mediated secrets mount is parent-side state (the backend
     // handle lives only on the parent's WasmtimeExecutor, exactly like the
@@ -2553,7 +2554,7 @@ impl Executor for ProcessExecutor {
         pre: Option<crate::Preconditions>,
         origin: crate::ancestry_guard::CreateOrigin,
     ) -> std::result::Result<bool, InvokeError> {
-        self.inner.object_put_blob_origin(object_path, principal, content_type, bytes, pre, origin)
+        Executor::object_put_blob_origin(&self.inner, object_path, principal, content_type, bytes, pre, origin)
     }
     fn object_get_blob_checked(
         &self,
@@ -2598,9 +2599,19 @@ impl Executor for ProcessExecutor {
     fn object_governance_fault(&self, object_path: &str) -> bool {
         self.inner.object_governance_fault(object_path)
     }
+    #[cfg(test)]
     fn replay_floor(&self, topic: &str) -> std::result::Result<u64, InvokeError> {
         // A stored-state read over committed shared-store state, not verb execution.
         self.inner.replay_floor(topic)
+    }
+    fn judged_topic_read(
+        &self,
+        topic: &str,
+        reader: Option<&Principal>,
+        dated: bool,
+        first: &mut dyn FnMut(),
+    ) -> std::result::Result<crate::executors::TopicRead, InvokeError> {
+        self.inner.judged_topic_read(topic, reader, dated, first)
     }
     fn readers_can_read(&self, object_path: &str, principal: &Principal) -> crate::policy::Decision {
         self.inner.readers_can_read(object_path, principal)
@@ -2645,7 +2656,7 @@ impl Executor for ProcessExecutor {
         cascade: bool,
         pre: Option<&crate::Preconditions>,
     ) -> Result<(), InvokeError> {
-        self.inner.object_delete(object_path, principal, crate::wasm_exec::CascadeMode::of_coupled(cascade), pre)
+        Executor::object_delete(&self.inner, object_path, principal, cascade, pre)
     }
     fn verb_creation_gate(&self, route: &str, owner: &str) -> Result<(), crate::quota::VerbCapRefusal> {
         self.inner.verb_creation_gate(route, owner)

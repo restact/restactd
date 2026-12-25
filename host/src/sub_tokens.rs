@@ -343,8 +343,8 @@ pub(crate) async fn mint_sub_token(
     .unwrap_or(Ok(false));
     let readable = match readable {
         Ok(r) => r,
-        Err(_) => {
-            return crate::data_plane::store_fault_problem(ROUTE);
+        Err(e) => {
+            return crate::data_plane::read_fault_problem(ROUTE, e);
         }
     };
     if !readable {

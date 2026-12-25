@@ -5,13 +5,15 @@
 #
 #   scripts/quickjs-differential.sh            check both runners against the goldens, so against each other
 #   UPDATE=1 scripts/quickjs-differential.sh   rewrite the goldens from the PRISTINE build, then check the patched one
+#   PLANT=1 scripts/quickjs-differential.sh    the gate's own test on real runners: one more poll is planted in the path of each
+#                                              control of the patched runner, at one offset, and the gate must name all three
 #   QUICKJS_DIFF_OFFSETS="0 16 32"             the heap offsets (bytes of .bss pad, default 0 16 ... 112); one gives a single layout
 #
 # The cost corpus (host/tests/js_runner_cost.rs) measures the fuel of each patched builtin on ordinary inputs, pristine
 # against patched (ADR-0182, design section 4). QuickJS hashes heap addresses, so one layout moves a row's fuel and its
 # overhead by about 1 to 1.5 points with no code change. Both runners are therefore built at each offset, the same pad
 # appended to the same quickjs.c in both, and scripts/quickjs-differential-gate.sh gates each row on the overhead of the
-# per-side median fuel over the offsets, with the budgets, the named exceptions and the exact controls it describes.
+# per-side median fuel over the offsets and name counts, with the budgets, the named exceptions and the exact controls it describes.
 # Keep the offsets contiguous at a stride of 16, which the median needs. The cost is
 # marginal (fuel of K2 calls minus K1 calls, the empty loop removed), so setup cancels. The correctness corpus runs once
 # per runner, on the first offset: it checks output, not cost.
@@ -29,6 +31,7 @@ for off in $OFFSETS; do
   norm="$norm $off"
 done
 OFFSETS="${norm# }"
+[ "${PLANT:-0}" != 1 ] || OFFSETS="${OFFSETS%% *}"
 W="$(mktemp -d "${TMPDIR:-/tmp}/quickjs-differential.XXXXXX")"
 if [ "${KEEP:-0}" = 1 ]; then echo "work dir kept: $W"; else trap 'rm -rf "$W"' EXIT; fi
 mkdir -p "$W/wasm" "$W/cost"
@@ -85,6 +88,12 @@ layout "$Q"
 cp -R examples/js-runner/quickjs/. "$Q/examples/js-runner/quickjs/"
 cp "$P/$QC" "$W/quickjs.c.pristine"
 cp "$Q/$QC" "$W/quickjs.c.patched"
+if [ "${PLANT:-0}" = 1 ]; then
+  echo "== planted polls: OP_mul (control_arithmetic), OP_call_method (control_property_calls), OP_put_array_el (control_array_index)"
+  awk '/^        CASE\(OP_(mul|call_method|put_array_el)\):$/ { want = 1 } { print }
+    want && /^            \{$/ { print "                if (js_poll_interrupts(ctx)) goto exception;"; want = 0; n++ } END { exit n != 3 }' \
+    "$Q/$QC" >"$W/quickjs.c.patched" || { echo "quickjs-differential: a planted poll found no place" >&2; exit 1; }
+fi
 
 # build LABEL TREE OFFSET: the runner of one side at one offset. The pad is a zero-initialised array, so it lands in .bss
 # after all the data and moves the .bss that follows it and the heap start; the code is the same at every offset, and
@@ -132,11 +141,23 @@ for off in $OFFSETS; do
     if cmp -s "$W/wasm/pristine-$off.wasm" "$W/wasm/patched-$off.wasm"; then
       echo "quickjs-differential: the pristine and the patched runner are byte-identical; the patches are not in the build" >&2; exit 1
     fi
-    run "$W/wasm/pristine-$off.wasm" pristine
-    UPDATE='' run "$W/wasm/patched-$off.wasm" patched
+    if [ "${PLANT:-0}" != 1 ]; then
+      run "$W/wasm/pristine-$off.wasm" pristine
+      UPDATE='' run "$W/wasm/patched-$off.wasm" patched
+    fi
   fi
   prev_off="$off"
 done
 echo "== cost corpus: $(echo "$OFFSETS" | wc -w) heap offsets in $(( $(mono_s) - start )) s"
+if [ "${PLANT:-0}" = 1 ]; then
+  ./scripts/quickjs-differential-gate.sh "$W/cost" >"$W/gate.log" || true
+  grep -A1 '^control_' "$W/gate.log" || true
+  for c in control_arithmetic control_property_calls control_array_index; do
+    grep -A1 "^$c " "$W/gate.log" | grep -qE 'FAIL: an interpreter-only control changed \(offset [0-9]+: 0 of [0-9]+ pristine and 0 of [0-9]+ patched' \
+      || { echo "quickjs-differential: the gate missed the poll planted in $c" >&2; exit 1; }
+  done
+  echo "== quickjs-differential: ok (the gate named every planted poll)"
+  exit 0
+fi
 ./scripts/quickjs-differential-gate.sh "$W/cost" || { echo "quickjs-differential: the cost corpus is over budget" >&2; exit 1; }
 echo "== quickjs-differential: ok (pristine and patched runners agree on the corpus)"
