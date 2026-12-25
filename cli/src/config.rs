@@ -339,8 +339,100 @@ fn sync_dir(path: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
+/// Save `config.toml`. A symlink, as dotfile managers make them, stays one and its target is
+/// written; only this file is written through a link.
 pub fn save_config(path: &Path, cfg: &ConfigFile) -> Result<()> {
-    write_atomic(path, cfg.to_toml().as_bytes())
+    stage_config(path, cfg)?.commit()
+}
+
+/// Whether a symlinked `config.toml` may be written through to a target owned by `target_uid`.
+pub fn may_write_through(target_uid: u32, effective_uid: u32) -> bool {
+    target_uid == effective_uid
+}
+
+/// A config ready to be saved. A linked one is already written beside its target, so a command
+/// that changes other state first changes nothing when the link cannot be written through.
+pub struct StagedConfig {
+    path: PathBuf,
+    bytes: Vec<u8>,
+    link: Option<Linked>,
+}
+
+/// The temp file beside a link's target; dropping it removes the file.
+struct Linked {
+    target: PathBuf,
+    tmp: PathBuf,
+    file: std::fs::File,
+}
+
+pub fn stage_config(path: &Path, cfg: &ConfigFile) -> Result<StagedConfig> {
+    let bytes = cfg.to_toml().into_bytes();
+    let is_link = std::fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_symlink());
+    let link = if is_link {
+        let target = link_target(path)?;
+        let (tmp, file) = write_temp(&target, &bytes).map_err(|e| refused_link(path, &target, &format!("{e:#}")))?;
+        Some(Linked { target, tmp, file })
+    } else {
+        None
+    };
+    Ok(StagedConfig { path: path.to_path_buf(), bytes, link })
+}
+
+impl StagedConfig {
+    pub fn commit(self) -> Result<()> {
+        let Some(l) = &self.link else {
+            return write_atomic(&self.path, &self.bytes);
+        };
+        (|| -> std::io::Result<()> {
+            l.file.sync_all()?;
+            std::fs::rename(&l.tmp, &l.target)?;
+            sync_dir(&l.target)
+        })()
+        .map_err(|e| refused_link(&self.path, &l.target, &e.to_string()))
+    }
+}
+
+impl Drop for Linked {
+    fn drop(&mut self) {
+        // Already renamed away after a commit.
+        let _ = std::fs::remove_file(&self.tmp);
+    }
+}
+
+fn refused_link(link: &Path, target: &Path, why: &str) -> anyhow::Error {
+    anyhow!(
+        "{} is a symlink to {}, which was not written: {why}; edit the file in your dotfiles instead",
+        link.display(),
+        target.display()
+    )
+}
+
+/// The file at the end of the link chain at `link`, checked on an opened handle to be a regular
+/// file of this user's. The later rename replaces that name and never follows a link put there.
+fn link_target(link: &Path) -> Result<PathBuf> {
+    let named = || std::fs::read_link(link).unwrap_or_default();
+    let target = std::fs::canonicalize(link).map_err(|e| refused_link(link, &named(), &e.to_string()))?;
+    let mut opts = std::fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        // NONBLOCK keeps a FIFO from blocking the open.
+        opts.custom_flags((rustix::fs::OFlags::NONBLOCK | rustix::fs::OFlags::NOFOLLOW).bits() as i32);
+    }
+    let meta =
+        opts.open(&target).and_then(|f| f.metadata()).map_err(|e| refused_link(link, &target, &e.to_string()))?;
+    if !meta.is_file() {
+        return Err(refused_link(link, &target, "it is not a regular file"));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if !may_write_through(meta.uid(), rustix::process::geteuid().as_raw()) {
+            return Err(refused_link(link, &target, "it is owned by another user"));
+        }
+    }
+    Ok(target)
 }
 
 pub fn save_credentials(path: &Path, creds: &Credentials) -> Result<()> {

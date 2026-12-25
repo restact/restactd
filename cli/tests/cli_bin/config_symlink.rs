@@ -178,6 +178,21 @@ fn an_unwritable_target_directory_is_refused_and_nothing_changes() {
 }
 
 #[test]
+fn a_refused_link_stores_no_token() {
+    let t = tree("link-ro-token");
+    if is_root(&t.d) {
+        eprintln!("skipped: root ignores directory permissions");
+        return;
+    }
+    seed(&t.real);
+    symlink(&t.real, &t.link).unwrap();
+    let _ro = ReadOnly::new(&t.dot);
+    let o = restact(&t.d, &t.link, "test-bearer-597\n", &["context", "add", "new", "--url", URL, "--token-stdin"]);
+    assert!(!o.status.success(), "{}", said(&o));
+    assert_eq!(names(&t.cfg), ["config.toml"], "something was written beside the link");
+}
+
+#[test]
 fn a_dangling_config_link_is_refused_and_nothing_is_written() {
     let t = tree("link-dangling");
     symlink("../dot/real.toml", &t.link).unwrap();

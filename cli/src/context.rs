@@ -6,7 +6,7 @@ use crate::grantcmd::{is_grant_context, local_record, GrantView};
 use crate::Env;
 use restact::config::{
     credentials_path, load_config, load_credentials, origin_of, parse_server_url, save_config, save_credentials,
-    ConfigFile, ContextEntry, Credentials,
+    stage_config, ConfigFile, ContextEntry, Credentials,
 };
 use restact::grant::{platform_store, GrantStore as _, SecretStore as _};
 use restact::output::{json_text, sanitize, sanitize_line, utc};
@@ -112,10 +112,11 @@ pub fn add(
     if use_it {
         cfg.current_context = Some(name.to_string());
     }
+    let staged = stage_config(&cfg_path, &cfg)?;
     if let Some(c) = &creds {
         save_credentials(&credentials_path(&cfg_path), c)?;
     }
-    save_config(&cfg_path, &cfg)?;
+    staged.commit()?;
     Ok(Printed {
         human: String::new(),
         json: json!({ "context": { "name": name, "url": url, "current": cfg.current_context.as_deref() == Some(name) } }),
@@ -177,6 +178,7 @@ pub fn rm(env: &Env, name: &str) -> Result<Printed, CliError> {
     } else {
         None
     };
+    let staged = stage_config(&cfg_path, &cfg)?;
     if holds_grant {
         let held = store.files().load(name).ok().flatten();
         store.delete(name)?;
@@ -186,7 +188,7 @@ pub fn rm(env: &Env, name: &str) -> Result<Printed, CliError> {
     if let Some(c) = &creds {
         save_credentials(&cred_path, c)?;
     }
-    save_config(&cfg_path, &cfg)?;
+    staged.commit()?;
     Ok(Printed { human: String::new(), json: json!({ "removed": name }) })
 }
 
