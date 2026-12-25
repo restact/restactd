@@ -54,6 +54,7 @@ pub(crate) struct FaultStore {
     park_get: Mutex<Option<(String, Arc<Park>)>>,
     park_put_attrs: Mutex<Option<(String, Arc<Park>)>>,
     park_delete_attrs: Mutex<Option<(String, Arc<Park>)>>,
+    park_delete_deployment: Mutex<Option<(String, Arc<Park>)>>,
     park_after_delete: Mutex<Option<(String, Arc<Park>)>>,
     fail_delete_attrs: Mutex<HashSet<String>>,
     /// `(n, seen)`: the `n`th (1-based) `delete_deployment` from now errors, once.
@@ -141,6 +142,7 @@ impl FaultStore {
             park_get: Mutex::new(None),
             park_put_attrs: Mutex::new(None),
             park_delete_attrs: Mutex::new(None),
+            park_delete_deployment: Mutex::new(None),
             park_after_delete: Mutex::new(None),
             fail_delete_attrs: Mutex::new(HashSet::new()),
             fail_nth_delete_deployment: Mutex::new(None),
@@ -368,7 +370,8 @@ impl FaultStore {
         *self.park_get.lock().unwrap() = Some((path.to_string(), p.clone()));
         p
     }
-    /// Arm: the NEXT `put_attrs`, or `put_attrs_batch` or `put_delete_batch` writing `path`, parks before it
+    /// Arm: the NEXT `put_attrs` or `put_attrs_owner_move`, or `put_attrs_batch` or `put_delete_batch` writing
+    /// `path`, parks before it
     /// reaches the inner store, until the returned handle is released (30 s backstop).
     pub(crate) fn park_next_put_attrs(&self, path: &str) -> Arc<Park> {
         let p = Arc::new(Park { state: Mutex::new((false, false)), cv: std::sync::Condvar::new() });
@@ -379,6 +382,12 @@ impl FaultStore {
     pub(crate) fn park_next_delete_attrs(&self, path: &str) -> Arc<Park> {
         let p = Arc::new(Park { state: Mutex::new((false, false)), cv: std::sync::Condvar::new() });
         *self.park_delete_attrs.lock().unwrap() = Some((path.to_string(), p.clone()));
+        p
+    }
+    /// As [`park_next_put_deployment`](Self::park_next_put_deployment), for `delete_deployment`.
+    pub(crate) fn park_next_delete_deployment(&self) -> Arc<Park> {
+        let p = Arc::new(Park { state: Mutex::new((false, false)), cv: std::sync::Condvar::new() });
+        *self.park_delete_deployment.lock().unwrap() = Some((String::new(), p.clone()));
         p
     }
     /// As [`park_next_delete_attrs`](Self::park_next_delete_attrs), but after the inner store has removed the row.
@@ -734,6 +743,7 @@ impl Store for FaultStore {
         self.inner.deployment_routes(prefix, verb)
     }
     fn delete_deployment(&self, r: &str) -> io::Result<()> {
+        Self::park_if(&self.park_delete_deployment, |_| true);
         let refuse = {
             let mut g = self.fail_nth_delete_deployment.lock().unwrap();
             let hit = g.as_mut().is_some_and(|(n, seen)| {
@@ -828,6 +838,7 @@ impl Store for FaultStore {
             self.trip();
             return Err(io::Error::other("injected put_attrs failure"));
         }
+        Self::park_if(&self.park_put_attrs, |path| path == p);
         self.inner.put_attrs_owner_move(p, a)
     }
     fn recount_owner_objects(&self) -> std::io::Result<()> {

@@ -318,6 +318,9 @@ pub(crate) mod origin_guard_tests;
 pub(crate) mod ownership_tests;
 #[cfg(test)]
 pub(crate) mod reserved_at_tests;
+/// ADR-0047: writes running while an admin reset wipes the store.
+#[cfg(test)]
+pub(crate) mod reset_in_flight_write_tests;
 #[cfg(test)]
 pub(crate) mod transport_guard_tests;
 // restact#622: a JSON request body with a repeated member name is refused 400.
