@@ -367,7 +367,9 @@ async fn skip_listings_and_skip_objects_are_separate() {
 
     let log = Log::default();
     let site = world(refusing(&log, &[Skip::Listings, Skip::Responses, Skip::Actions, Skip::Events]));
-    assert_eq!(rows(&list(&site, "readMask=name").await), all_names());
+    let r = list(&site, "readMask=name").await;
+    assert_eq!(rows(&r), all_names());
+    assert!(directives(&r).iter().any(|d| d == "private"), "a skipped listing of covered values is private too");
     assert_eq!(rows(&list(&site, "filter=colour=red").await).len(), 3);
     assert_eq!(log.count(), 0, "the listing is skipped");
     assert_refused(&get(&site, "pets/bel").await);
