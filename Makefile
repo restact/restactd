@@ -432,6 +432,8 @@ STATIC_GATES := \
   check-calibration-inputs-selftest \
   check-cargo-manifests \
   check-ci-jobs \
+  check-civil-copy \
+  check-civil-copy-selftest \
   check-cli-buildinfo \
   check-confinement-default \
   check-confinement-default-selftest \
@@ -517,7 +519,7 @@ check-static-gates: ## Self-test of the drift guard, then the guard: every STATI
 	bash scripts/ci/test-static-gates.sh
 	./scripts/ci/check-static-gates.sh
 
-.PHONY: package-test release-runners js-runner-repro check-actions-pinned-test check-image-pins-test check-image-pins-resolve-test check-image-pins-resolve check-pull-image-test check-playwright-image-test check-no-apt-test sync-image-pins check-toolchain-pin-selftest check-pins-current-test update-pins-issue-test release-runners-test check-host-wit check-host-wit-selftest package-check-test package-check-verify crate-metadata-test
+.PHONY: package-test release-runners js-runner-repro check-actions-pinned-test check-image-pins-test check-image-pins-resolve-test check-image-pins-resolve check-pull-image-test check-playwright-image-test check-no-apt-test sync-image-pins check-toolchain-pin-selftest check-pins-current-test update-pins-issue-test release-runners-test check-host-wit check-host-wit-selftest check-civil-copy check-civil-copy-selftest package-check-test package-check-verify crate-metadata-test
 check-actions-pinned-test: ## Self-test of the SHA-pin guard, then the guard on this tree: every third-party `uses:` is a 40-hex SHA
 	bash scripts/ci/test-actions-pinned.sh
 
@@ -544,6 +546,12 @@ check-playwright-image-test: ## Self-test of the Playwright image guard, then th
 
 check-toolchain-pin-selftest: ## Self-test of check-toolchain-pin.sh, incl. the Dockerfile builder == mise.toml Rust version rule
 	bash scripts/check-toolchain-pin-selftest.sh
+
+check-civil-copy: ## host/src/civil.rs and cli/src/civil.rs are the same file (two published crates, no shared library)
+	bash scripts/check-civil-copy.sh
+
+check-civil-copy-selftest: ## Self-test of check-civil-copy.sh (an edit on either side, a missing file)
+	bash scripts/check-civil-copy-selftest.sh
 
 check-host-wit: ## host/wit is a byte-identical copy of wit/ in both directions (a packaged restactd cannot read ../wit)
 	bash scripts/check-host-wit.sh
