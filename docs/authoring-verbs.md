@@ -997,7 +997,14 @@ python3 openapi/scripts/validate.py
   examples and the smoke suite exercise it end to end.
 - JavaScript and Python: host-interpreted tiers that need no toolchain, run by the shared QuickJS
   and monty runners; see the sections above.
-- Other languages (TinyGo, C/C++ with the WASI SDK): any toolchain that produces a
-  `rest-act:plugin@0.1.0` component can upload `application/wasm`.
+- Other languages (TinyGo, C/C++ with the WASI SDK): upload `application/wasm`. It must be a WASI 0.2
+  component for a `rest-act:plugin@0.1.0` world, and at most 10 MiB; a larger one is refused `413`
+  `payload-too-large`. The host refuses a WASI 0.3 component: `400` `invalid-component` when it uses
+  component-model async, which includes importing an interface that has a `stream`, a `future` or an `async func`
+  (`wasi:cli/stdout`, `wasi:http`), and `403` `disallowed-import` when every WASI 0.3 import is synchronous. It
+  also refuses one that needs garbage collection or WebAssembly exceptions, with `400` `invalid-component`
+  ([the refused features](reference/errors.md#an-invalid-component)).
+- Python or JavaScript compiled to a component carries its interpreter with it and can be over the 10 MiB
+  limit. Use the built-in tiers for those languages: upload the source instead.
 
 See [Write verbs in Rust](guides/rust.md) for the SDK.
