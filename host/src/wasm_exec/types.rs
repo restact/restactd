@@ -842,6 +842,20 @@ pub(crate) fn list_fault_error() -> InvokeError {
     InvokeError::Busy { detail: LIST_FAULT_DETAIL.to_string(), retry_after_secs: 1 }
 }
 
+/// The detail of the 503 a reset causes.
+pub(crate) const RESET_DETAIL: &str = "the host is being reset; retry";
+
+impl From<crate::registry::Unready> for InvokeError {
+    fn from(why: crate::registry::Unready) -> Self {
+        match why {
+            crate::registry::Unready::Rebuilding => {
+                InvokeError::Busy { detail: RESET_DETAIL.to_string(), retry_after_secs: 1 }
+            }
+            crate::registry::Unready::ListUnread => list_fault_error(),
+        }
+    }
+}
+
 /// The refusal a fenced verb answers: a failed read is retryable, a missing blob needs an operator.
 pub(crate) fn code_fault_error(fault: crate::registry::CodeFault) -> InvokeError {
     match fault {

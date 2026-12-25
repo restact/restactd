@@ -98,6 +98,9 @@ pub(crate) mod process_artifact_tests;
 /// Data-property declarations of two verbs whose patterns overlap.
 #[cfg(test)]
 pub(crate) mod property_overlap_tests;
+/// Requests are refused while a reset clears and wipes.
+#[cfg(test)]
+mod reset_readiness_tests;
 #[cfg(test)]
 pub(crate) mod response_budget_http_tests;
 #[cfg(test)]

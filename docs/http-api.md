@@ -1640,9 +1640,14 @@ the shared store, while the other nodes keep serving and writing. A management w
 resync heals the registry. The reset waits for running invocations, not for management writes. Treat it
 as a stopped-cluster operation: stop the other nodes, make sure no management write is in flight, reset on one, then restart them.
 
+From the moment a reset clears the host until the store is wiped, every request except the probes, discovery,
+`/openapi.json` and this route answers `503` `unavailable` with `Retry-After: 1` and the detail "the host is being
+reset; retry". So does a listing, a `?meta` read or an event subscription that is still running then.
+
 When the wipe fails, the host rebuilds its registry from what the store still holds, so property declarations keep
-applying. If it cannot list the store either, it answers every request except the probes, discovery, `/openapi.json`
-and this route with `503` `unavailable` and `Retry-After: 1` until a reset wipes or a reconcile reads the store.
+applying. If it cannot list the store either, or the clear or the wipe stops unexpectedly, it answers every request
+except the probes, discovery, `/openapi.json` and this route with `503` `unavailable` and `Retry-After: 1` until a reset
+wipes or a reconcile reads the store.
 
 ### Operator ownership recovery (`POST /admin/reown`)
 

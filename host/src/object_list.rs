@@ -136,6 +136,10 @@ pub(crate) fn list_objects_op(
                 "",
             );
         }
+        Err(e @ crate::PageTokenError::Unready(_)) => {
+            let busy = crate::wasm_exec::InvokeError::Busy { detail: e.to_string(), retry_after_secs: 1 };
+            return crate::http_util::invoke_error_to_problem("", busy);
+        }
         // The scan stops at the request's own deadline, and answers as the timeout layer does.
         Err(crate::PageTokenError::DeadlinePassed) => return crate::http_util::deadline_problem(),
         Err(crate::PageTokenError::StoreUnavailable) => {
