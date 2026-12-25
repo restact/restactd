@@ -689,6 +689,8 @@ jobs:
           RESTACT_LANES: ${{ inputs.lanes || vars.RESTACT_CI_LANES || '1' }}
           RESTACT_REQUIRE_JS: '1'
           RESTACT_REQUIRE_PY: '1'
+          # The nightly also repeats the conformance suite on the process-isolation host (scripts/conformance-test.sh).
+          RESTACT_CONFORMANCE_REPEAT_ISO: ${{ github.event_name == 'schedule' && '1' || '' }}
           RESTACT_GATE_MCP: ${{ needs.classify.outputs.mcp }}
           RESTACT_GATE_PLUGINS_E2E: ${{ needs.classify.outputs.plugins_e2e }}
         run: bash scripts/ci/lanes.sh
