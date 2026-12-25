@@ -97,3 +97,9 @@ from `422` to `409`, so a verb that passes on the refusal of its own `delete` or
 
 restactd#2190, restactd#2188, restactd#2278, restactd#2314, restactd#2335. Objects draft, "Object Binding". Code:
 `host/src/wasm_exec/data.rs` (`delete_checks_locked`).
+
+## Amendment (2026-12-24): D7
+
+Accepted by Christopher Byrd, 2026-12-24.
+
+D7: a path that holds no object needs only `manage` on each verb.

@@ -242,6 +242,15 @@ read and write via the `object` interface.
 
 Under strict object binding (`service.objectBinding`), `DELETE` also removes every verb anchored at the object: those bound to it and the `{id}` patterns beneath it. For each of them it needs what `DELETE /act/<verb>/code` needs, that is `manage` on the verb, ownership of the object and write access to it. Otherwise the whole delete is refused `403`, or `404` for a caller who may not read the object, and the refusal names a verb only if the caller's discovery shows it. While the delete would remove a verb that runs as its owner (`runs_as=owner`) or has the invoker grant, it is refused `409` `object-binding` and removes nothing. `restact_blocking_verbs` lists those verbs, sorted, at most 16; an array of 16 may be incomplete. Delete each with `DELETE /act/<verb>/code`, then the object. Other verbs, lifecycle hooks and verify-gated verbs included, go with the object. No parameter or switch lets the `DELETE` remove an elevated verb.
 
+The object and its verbs' `shared` values are removed first, in one step, and then its verbs. If the store fails on the way the answer is `503`: either no object or verb
+was removed, or the object is gone and any verb not yet removed is still deployed. Repeat the `DELETE` to remove those.
+When it is a verb that could not be removed, the `onDelete` hook still runs, once. At a path that holds no object the
+`DELETE` removes the verbs still bound there and needs only `manage` on each; without it on every one of them the
+answer is `404`. The `409` above applies there too: create the object again, delete each listed verb, then delete the
+object.
+
+Objects below the deleted one stay.
+
 #### Refusing the cascade (`delete-refuse-cascade`)
 
 `DELETE /act/<obj>?_cascade=refuse` asks that no verb be removed with the object. While the delete would remove any
@@ -1399,7 +1408,8 @@ existing object.
 `DELETE /act/<obj>` follows the same rule, evaluated in the delete's critical section after the existence
 and delete-authority checks: `If-Match` with a stale validator is `412` and the object stays, a binary
 value compares against the tag `GET` serves, repeated `If-Match` lines combine, and
-`If-None-Match: *` on an existing object is `412`. An absent object is `404`, and a caller who may not
+`If-None-Match: *` on an existing object is `412`. An absent object is `404` (strict object binding can still remove
+verbs left at its path, but not under `If-Match`), and a caller who may not
 delete gets `403` whatever the headers say. In a coupled object-binding mode the caller's authority over
 the bound verbs is checked before the precondition, so a caller who may delete the object but not a
 verb bound to it gets `403`. The `409` `object-binding` refusal for verbs that run as their owner or have the invoker grant, or for any verb under `_cascade=refuse`, comes after the precondition, so a stale `If-Match` is `412`. `DELETE` of a secrets-mount reference accepts only `If-None-Match: *` (`412` when the reference exists); a
