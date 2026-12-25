@@ -125,13 +125,10 @@ const WEBHOOK_PARAMS: [&str; 2] = ["verify", "verify_secret"];
 
 /// A `400 invalid-input` naming the first (alphabetically) of `keys` outside `known`; keys are
 /// matched case-sensitively. The name is echoed escaped and clipped, only to a caller that has already authenticated.
-pub(crate) fn unknown_param_problem(keys: &[&str], known: &[&str], verb: &str) -> Response {
+fn unknown_param_problem(keys: &[&str], known: &[&str], verb: &str) -> Response {
     let name = keys.iter().filter(|k| !known.contains(k)).min().copied().unwrap_or("");
     let esc: String = name.chars().flat_map(char::escape_default).take(64).collect();
-    // An empty `known` is an upload that takes no parameters at all, so no switch is to blame.
-    let needs = if known.is_empty() {
-        None
-    } else if HTTP_PARAMS.contains(&name) {
+    let needs = if HTTP_PARAMS.contains(&name) {
         Some(crate::http_verb::TOKEN_HANDLERS)
     } else if QUERY_PARAMS.contains(&name) {
         Some(crate::http_verb::TOKEN_QUERY)
@@ -144,8 +141,6 @@ pub(crate) fn unknown_param_problem(keys: &[&str], known: &[&str], verb: &str) -
         format!(
             "unknown deploy parameter '{esc}': it needs the feature '{token}', which this server does not advertise"
         )
-    } else if known.is_empty() {
-        format!("unknown parameter '{esc}'; this upload takes no parameters")
     } else {
         format!("unknown deploy parameter '{esc}'; the parameters are {}", known.join(", "))
     };
@@ -2128,6 +2123,7 @@ pub(crate) fn native_conflict_detail(conflict: NativeConflict) -> &'static str {
     match conflict {
         NativeConflict::Key => NATIVE_KEY_DETAIL,
         NativeConflict::Shadow => NATIVE_SHADOW_DETAIL,
+        NativeConflict::Reserved => "the name seal is reserved while a secrets mount is set",
     }
 }
 
@@ -2144,7 +2140,8 @@ fn native_write_kind(prop: &str, method: &Method) -> Option<NativeWrite> {
     match (prop, method) {
         ("code", &Method::PUT) | ("rollback", &Method::POST) => Some(NativeWrite::Define),
         ("policy", &Method::PUT) => Some(NativeWrite::Policy),
-        ("code", &Method::DELETE) | ("props", &Method::PUT) => Some(NativeWrite::Edit),
+        ("code", &Method::DELETE) => Some(NativeWrite::Remove),
+        ("props", &Method::PUT) => Some(NativeWrite::Edit),
         _ => None,
     }
 }
@@ -2871,14 +2868,13 @@ fn property_op_locked(
             return problem(status, code, detail, route);
         }
     }
-    // The verb must exist; its policy governs property access. A stored `seal` the mount's pin shadows is removed
-    // under its own policy, not the pin's (ADR-0087).
-    let (object_path, verb) = crate::wasm_exec::split_route(route);
-    let removes_on_mount = matches!((prop, method), ("code", &Method::DELETE))
-        && verb == "seal"
-        && crate::secrets::is_mount_path(state, object_path);
-    // Resolution answers with the pin here, so both the policy and the ETag come from the exact registration.
-    let mut shadowed_etag = None;
+    // The verb must exist; its policy governs property access. Under a reserved name only `?meta` reads the server's
+    // verb, and a stored definition serves nothing yet is removed under its own policy (ADR-0087).
+    let (_, verb) = crate::wasm_exec::split_route(route);
+    let reserved = crate::registry::is_reserved_name(state.secrets_mount.is_some(), verb);
+    let removes_reserved = reserved && matches!((prop, method), ("code", &Method::DELETE));
+    // So both the policy and the ETag come from the exact registration.
+    let mut stored_etag = None;
     let code_write = match (prop, method) {
         ("code", &Method::PUT) => match code_write_target(state, route) {
             Ok(kind) => Some(kind),
@@ -2886,11 +2882,13 @@ fn property_op_locked(
         },
         _ => None,
     };
-    let found = if removes_on_mount {
+    let found = if removes_reserved {
         state.exec.verb_registration_at(route).map(|r| {
-            shadowed_etag = Some(format!("\"{}\"", r.code_sha));
+            stored_etag = Some(format!("\"{}\"", r.code_sha));
             r.policy
         })
+    } else if reserved && prop != "meta" {
+        None
     } else {
         match &code_write {
             Some(CodeTarget::Override(from)) => Some(from.policy().clone()),
@@ -3120,7 +3118,7 @@ fn property_op_locked(
                 Ok(v) => v,
                 Err(()) => return bad_if_match(route),
             } {
-                let current = shadowed_etag.map_or_else(|| current_code_etag(state, route), |tag| Ok(Some(tag)));
+                let current = stored_etag.map_or_else(|| current_code_etag(state, route), |tag| Ok(Some(tag)));
                 match current {
                     Ok(current) if current.as_deref().is_some_and(|c| if_match_admits(im, c)) => {}
                     Ok(_) => return precondition_failed(route),
@@ -3843,10 +3841,14 @@ fn deployment_history_json(rec: &store::DeploymentRecord) -> serde_json::Value {
 }
 
 /// Whether this caller's own `GET` of a property of the verb at `route` would be admitted: only then is
-/// the route named to them (ADR-0220). A delegation never narrows a `GET`.
+/// the route named to them (ADR-0220). A route under a reserved name is named only to who may remove it
+/// (ADR-0087). A delegation never narrows a `GET`.
 fn may_read_verb(state: &AppState, principal: &Principal, policy: &Policy, route: &str) -> bool {
+    let (_, verb) = crate::wasm_exec::split_route(route);
+    let reserved = crate::registry::is_reserved_name(state.secrets_mount.is_some(), verb);
+    let action = if reserved { policy::Action::Manage } else { policy::Action::Read };
     crate::sub_tokens::deny_unscoped(principal, route)
-        .or_else(|| deny(state, policy, policy::Action::Read, principal, route))
+        .or_else(|| deny(state, policy, action, principal, route))
         .is_none()
 }
 

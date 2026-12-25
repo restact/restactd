@@ -1,6 +1,6 @@
 //! The /act dispatcher: object listing, verb invocation, precondition refusals and accessor mapping.
 
-use crate::query_params::{builtin_refusal, request_only_refusal, ParsedQuery, QueryRefusal};
+use crate::query_params::{builtin_refusal, property_refusal, request_only_refusal, ParsedQuery, QueryRefusal};
 use crate::*;
 
 /// The query names `GET /act` takes.
@@ -327,6 +327,9 @@ async fn handle_act_inner(
                 headers.get("traceparent").and_then(|v| v.to_str().ok()),
                 !principal.is_anonymous(),
             );
+            // Below a secrets mount path the path alone refuses a write, so no other reading of the body answers
+            // first (restactd#2531).
+            let below_mount = crate::secrets::is_below_mount_path(&state, &path);
             // A JSON body that repeats a member name is refused after authentication
             // (an anonymous mutation is a 401 first, body unparsed) and before any
             // authority or lookup decision.
@@ -334,7 +337,8 @@ async fn handle_act_inner(
                 if let Some(resp) = deny_anonymous_mutation(&state, &principal, &method) {
                     return resp;
                 }
-                if let Some(resp) = data_plane::refuse_repeated_member(&headers, &body, &path) {
+                if let Some(resp) = data_plane::refuse_repeated_member(&headers, &body, &path).filter(|_| !below_mount)
+                {
                     return resp;
                 }
             }
@@ -505,7 +509,12 @@ async fn handle_act_inner(
             // guest holds a slot's value and the visible surface is the native one,
             // so an accessor deployed at the slot pattern or at an ancestor is not
             // consulted and the data plane serves the request.
-            if state.accessor_dispatch && principal.sub_scope.is_none() && !crate::secrets::is_mount_path(&state, &path)
+            // Nor may an accessor receive a body sent below a slot.
+            let unwritable = below_mount && matches!(method, Method::PUT | Method::PATCH | Method::POST);
+            if state.accessor_dispatch
+                && principal.sub_scope.is_none()
+                && !crate::secrets::is_mount_path(&state, &path)
+                && !unwritable
             {
                 if let Some((kind, candidates)) = accessor_for_method(&method) {
                     // Try each candidate accessor in preference order; the first one
@@ -659,7 +668,7 @@ async fn handle_act_inner(
             // A repeated Content-Type is read first-wins by `HeaderMap::get`, so a filter
             // keyed on the last or joined value would see a different type than the host
             // acts on (#660). Refuse it here, after the same auth/M3/accessor steps.
-            if method == Method::PUT && headers.get_all(CONTENT_TYPE).iter().count() > 1 {
+            if method == Method::PUT && !below_mount && headers.get_all(CONTENT_TYPE).iter().count() > 1 {
                 let resp = problem(
                     StatusCode::UNSUPPORTED_MEDIA_TYPE,
                     "invalid-input",
@@ -796,16 +805,19 @@ async fn handle_act_inner(
     if let Some(resp) = delegation::deny_change(&deleg, &method, &route) {
         return resp;
     }
+    // The name is reserved and this is not the mount: no input is read and nothing is stored, only the
+    // access log's line is written (ADR-0087).
+    if property.is_none() && registry::is_reserved_name(state.secrets_mount.is_some(), verb) {
+        let resp = problem(StatusCode::NOT_FOUND, "not-found", "not found".into(), &route);
+        log_invocation_access(method.as_str(), &route, principal.label(), resp.status());
+        return resp;
+    }
 
     // The 405 sites below (a wrong-method invocation, a method the property does
     // not support) all get the OPTIONS method set as `Allow`.
     let allow_prop = property.clone();
-    // The query is decoded once, and only an invocation reads it.
-    let query = Arc::new(if property.is_none() {
-        ParsedQuery::parse(raw_query.as_deref().unwrap_or(""))
-    } else {
-        ParsedQuery::default()
-    });
+    // The query is decoded once. A property route reads it only to refuse it.
+    let query = Arc::new(ParsedQuery::parse(raw_query.as_deref().unwrap_or("")));
     let resp = match property {
         Some(prop) => {
             // M3: a `:verb` management mutation (PUT/DELETE on code/policy/props) is
@@ -815,11 +827,11 @@ async fn handle_act_inner(
             if let Some(resp) = deny_anonymous_mutation(&state, &principal, &method) {
                 return resp;
             }
-            // `PUT :verb/code` takes no query parameter, so any is unknown.
-            if prop == "code" && method == Method::PUT {
-                if let Some(name) = params.keys().min() {
-                    return management::unknown_param_problem(&[name.as_str()], &[], &route);
-                }
+            // No property defines a parameter. Ignored, `_cascade` would let a DELETE of the code remove a verb for a
+            // client that asked to keep it (ADR-0219).
+            if let Some(r) = property_refusal(&query) {
+                let r = if prop == "code" && method == Method::PUT { r.escaped() } else { r };
+                return http_util::query_param_problem(&route, &r);
             }
             // The management plane can do CPU-bound wasm work (compile-only source
             // validation on PUT :code) and synchronous FsStore I/O; run it off the
