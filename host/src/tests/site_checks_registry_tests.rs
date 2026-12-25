@@ -93,6 +93,11 @@ fn a_scope_that_is_not_one_concrete_address_is_refused() {
         "zq\u{200b}/x",
         "zq\u{202e}",
         "zq/x\u{2028}",
+        // Drawn as nothing, and not format characters: a grapheme joiner, a Hangul filler, two unassigned.
+        "z\u{34f}q zq",
+        "zq\u{3164}",
+        "zq/\u{2065}x",
+        "zq\u{e0080}",
         "zq\u{7}x",
         "zq\nfatal: x",
         "zq\\x",
@@ -131,6 +136,28 @@ fn a_scope_that_is_not_one_concrete_address_is_refused() {
     }
 }
 
+/// Both ends of every range of the undrawn characters, and the drawn neighbours and variation selectors beside them.
+#[test]
+fn an_undrawn_character_is_refused_and_its_neighbours_are_not() {
+    let undrawn = [
+        0x034F, 0x115F, 0x1160, 0x17B4, 0x17B5, 0x2065, 0x3164, 0xFFA0, 0xFFF0, 0xFFF8, 0xE0000, 0xE0002, 0xE001F,
+        0xE0080, 0xE00FF, 0xE01F0, 0xE0FFF,
+    ];
+    let allowed = [
+        0x034E, 0x0350, 0x115E, 0x1161, 0x17B3, 0x17B6, 0x3163, 0x3165, 0xFF9F, 0xFFA1, 0xFFEF, 0xDFFFF, 0xE0100,
+        0xE01EF, 0xE1000, 0x180B, 0x180F, 0xFE00, 0xFE0F,
+    ];
+    let at = |c: u32| one(Scope::under(format!("zq{}x", char::from_u32(c).expect("a character"))));
+    // White space and a format character are named the same way.
+    for c in undrawn.into_iter().chain([0x00A0, 0x3000, 0x200B]) {
+        let e = refused(&at(c), stock(), &format!("U+{c:04X}"));
+        assert!(e.contains("invisible") && e.contains(&format!("zq\\u{{{c:x}}}x")), "U+{c:04X}: {e}");
+    }
+    for c in allowed {
+        assert!(matches!(build(&at(c), stock()), Ok(Some(_))), "U+{c:04X}");
+    }
+}
+
 #[test]
 fn a_concrete_address_is_accepted() {
     let longest = "a".repeat(1024);
@@ -140,6 +167,9 @@ fn a_concrete_address_is_accepted() {
         Scope::route("/zq/:pick"),
         Scope::under("/"),
         Scope::under("zq/rules"),
+        // Visible letters, and an emoji with its variation selector.
+        Scope::under("zq/clüb/棋"),
+        Scope::under("zq/\u{2764}\u{fe0f}"),
         Scope::under(longest),
     ];
     for scope in scopes {

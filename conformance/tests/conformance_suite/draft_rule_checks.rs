@@ -319,6 +319,135 @@ fn unknown_deploy_parameter_skips_without_the_reference_profile() {
     assert_skip_names(&run(&srv, UNKNOWN), UNKNOWN, "verb-reference-deployment");
 }
 
+// ---- OPT/DEPLOY-KIND-REQUIRED ------------------------------------------------------------------
+
+const KIND: &str = "OPT/DEPLOY-KIND-REQUIRED";
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Kindless {
+    Compliant,
+    DefaultsToAction,
+    /// Refuses it for a new verb, then takes it over a deployed one.
+    ReplacementDefaults,
+    DeploysThenRefuses,
+    DetailSilent,
+    WrongStatus,
+    WrongCode,
+}
+
+fn kind_server(mode: Kindless, features: &'static [&'static str], log: Log) -> stub::Stub {
+    let verbs: Mutex<BTreeMap<String, String>> = Mutex::default();
+    serve(move |req: &Req| {
+        note(&log, req);
+        let mut verbs = verbs.lock().unwrap();
+        if req.path() == "/.well-known/restact" {
+            let listed = verbs.iter().map(|(r, k)| entry(r, k)).collect();
+            return Reply::json(200, features_doc(features, listed));
+        }
+        if (req.method.as_str(), req.path()) == ("POST", "/act/modules") {
+            let route = req.query("verb").unwrap_or_default();
+            let taken = match req.query("kind") {
+                Some(k) => Some(k),
+                None if mode == Kindless::DefaultsToAction => Some("action".into()),
+                None if mode == Kindless::ReplacementDefaults && verbs.contains_key(&route) => Some("action".into()),
+                None => None,
+            };
+            let Some(kind) = taken else {
+                if mode == Kindless::DeploysThenRefuses {
+                    verbs.insert(route, "action".into());
+                }
+                let status = if mode == Kindless::WrongStatus { 422 } else { 400 };
+                let code = if mode == Kindless::WrongCode { "forbidden" } else { "invalid-input" };
+                let detail = if mode == Kindless::DetailSilent {
+                    "the query is not valid"
+                } else {
+                    "kind is required: 'function' or 'action'"
+                };
+                return problem(status, code, detail);
+            };
+            let replaced = verbs.insert(route, kind).is_some();
+            return Reply::empty(if replaced { 200 } else { 201 });
+        }
+        let Some(path) = act_path(req) else { return not_found() };
+        let (route, facet) = match path.rsplit_once('/') {
+            Some((r, "code")) if r.contains(':') => (r.to_string(), true),
+            _ => (path.clone(), false),
+        };
+        let Some(kind) = verbs.get(&route).cloned() else { return not_found() };
+        match (req.method.as_str(), facet) {
+            ("DELETE", true) => {
+                verbs.remove(&route);
+                Reply::empty(204)
+            }
+            ("GET", false) if kind == "function" => Reply::json(200, json!(2)),
+            _ => problem(405, "method-not-allowed", "wrong method for this kind"),
+        }
+    })
+}
+
+#[test]
+fn kind_stubs_differ_only_in_the_fault() {
+    let steps: &[Step] = &[
+        ("POST", "/act/modules?verb=a:new", &[], "src"),
+        ("GET", "/act/a:new", &[], ""),
+        ("POST", "/act/modules?verb=a:old&kind=function", &[], "src"),
+        ("POST", "/act/modules?verb=a:old", &[], "src"),
+        ("GET", "/act/a:old", &[], ""),
+    ];
+    for (mode, want) in [
+        (Kindless::Compliant, vec![]),
+        (Kindless::DefaultsToAction, vec![0, 1, 3, 4]),
+        (Kindless::ReplacementDefaults, vec![3, 4]),
+        (Kindless::DeploysThenRefuses, vec![1, 4]),
+        (Kindless::DetailSilent, vec![0, 3]),
+        (Kindless::WrongStatus, vec![0, 3]),
+        (Kindless::WrongCode, vec![0, 3]),
+    ] {
+        let good = kind_server(Kindless::Compliant, DEPLOY_FEATURES, Log::default());
+        let other = kind_server(mode, DEPLOY_FEATURES, Log::default());
+        assert_eq!(differing(&good, &other, steps), want, "{mode:?}");
+    }
+}
+
+#[test]
+fn an_upload_without_kind_refused_twice_passes() {
+    let log = Log::default();
+    let srv = kind_server(Kindless::Compliant, DEPLOY_FEATURES, log.clone());
+    let rep = run(&srv, KIND);
+    assert_eq!(rep.tag(KIND), "PASS", "{}", rep.dump());
+    assert!(logged(&log, "POST", ":old&kind=function"), "no replacement leg: {:?}", log.lock().unwrap());
+    let kindless =
+        log.lock().unwrap().iter().filter(|l| l.starts_with("POST /act/modules?") && !l.contains("kind=")).count();
+    assert_eq!(kindless, 2, "{:?}", log.lock().unwrap());
+}
+
+#[test]
+fn a_server_that_mishandles_a_missing_kind_fails_and_is_cleaned_up() {
+    for (mode, words) in [
+        (Kindless::DefaultsToAction, &["new verb"][..]),
+        (Kindless::ReplacementDefaults, &["replacement"]),
+        (Kindless::DeploysThenRefuses, &["deployed"]),
+        (Kindless::DetailSilent, &["detail"]),
+        (Kindless::WrongStatus, &["422"]),
+        (Kindless::WrongCode, &["invalid-input"]),
+    ] {
+        let log = Log::default();
+        let srv = kind_server(mode, DEPLOY_FEATURES, log.clone());
+        assert_fail_naming(&run(&srv, KIND), KIND, words, &format!("{mode:?}"));
+        let lines = log.lock().unwrap();
+        for leg in [":new/code", ":old/code"] {
+            let removed = lines.iter().any(|l| l.starts_with("DELETE /act/confkind") && l.ends_with(leg));
+            assert!(removed, "{mode:?}: no cleanup of {leg}: {lines:?}");
+        }
+    }
+}
+
+#[test]
+fn the_missing_kind_check_skips_without_the_reference_profile() {
+    let srv = kind_server(Kindless::Compliant, &["code-management"], Log::default());
+    assert_skip_names(&run(&srv, KIND), KIND, "verb-reference-deployment");
+}
+
 // ---- OPT/PROPDEF-01: the non-inherit member ----------------------------------------------------
 
 const PROPDEF: &str = "OPT/PROPDEF-01";

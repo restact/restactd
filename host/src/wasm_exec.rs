@@ -65,7 +65,7 @@ mod creation;
 mod data;
 mod deploy;
 mod governor_hold;
-use creation::{BlobCharge, Creation, SizedRow, ADMISSION};
+use creation::{BlobCharge, Creation, SizedRow, ADMISSION, AUTHORITY};
 pub(crate) use deploy::{begin_validation_ledger, effective_event_grant, effective_llm_grant, take_validation_spend};
 pub use deploy::{PreparedDeploy, PreparedReplace};
 use governor_hold::{with_governor_hold, GovernorHold, MOVED_DETAIL};
@@ -1474,6 +1474,16 @@ pub(crate) fn hook_depth() -> u32 {
     HOOK_DEPTH.with(|d| d.get())
 }
 
+/// Note on the request that its root frame answered with a declared property's refusal. Only a root frame holds
+/// the request; a hook's root runs on the same one and is not the caller's answer.
+fn mark_request_refusal(request: Option<&crate::request::RequestContext>) {
+    if HOOK_DEPTH.with(|d| d.get()) == 0 {
+        if let Some(r) = request {
+            r.mark_property_refusal();
+        }
+    }
+}
+
 /// RAII guard that restores `HOOK_DEPTH` to its saved value on drop (MIN-3). The
 /// hook fire bumps the thread-local depth before running the hook tree; if that run
 /// PANICS (a Rust unwind, not a wasm trap — which is a `Result`), a manual decrement
@@ -1655,7 +1665,7 @@ pub(crate) fn fire_hook(
         // nothing follows this field).
         let e_str = e.log_line();
         // A refusal's text names no principal, so the line names the registrant.
-        let registrant_field = if matches!(e, InvokeError::Forbidden(_)) {
+        let registrant_field = if matches!(e, InvokeError::Forbidden(_) | InvokeError::PropertyForbidden(_)) {
             format!(" registrant='{}'", crate::egress::escape_field(&owner))
         } else {
             String::new()
@@ -1791,6 +1801,39 @@ fn with_actor(mut payload: serde_json::Value) -> serde_json::Value {
     payload
 }
 
+/// A frame's write that a declared property's `acl` or `final` refused. It ends the frame even when the verb
+/// catches it (restactd#2480); a composing parent gets it as an ordinary error.
+enum PropertyRefusal {
+    Forbidden(String),
+    Final(String),
+}
+
+impl PropertyRefusal {
+    fn of(e: &InvokeError) -> Option<Self> {
+        match e {
+            InvokeError::PropertyForbidden(m) => Some(Self::Forbidden(m.clone())),
+            InvokeError::PropertyFinal(m) => Some(Self::Final(m.clone())),
+            _ => None,
+        }
+    }
+
+    /// The error a call of the refused frame gets.
+    fn guest(&self) -> InvocationError {
+        match self {
+            Self::Forbidden(m) => ie("forbidden", m.clone()),
+            Self::Final(m) => ie("property-final", m.clone()),
+        }
+    }
+
+    /// The error the refused frame answers with.
+    fn answer(&self) -> InvokeError {
+        match self {
+            Self::Forbidden(m) => InvokeError::Forbidden(m.clone()),
+            Self::Final(m) => InvokeError::PropertyFinal(m.clone()),
+        }
+    }
+}
+
 /// Per-`Store` host state.
 struct HostState {
     /// restact#976: this frame's wall-clock limit, armed by `instantiate_and_call`. A WASI clock
@@ -1920,6 +1963,8 @@ struct HostState {
     /// kind; `None` wherever no request-serving guest runs: a native verb's frame and the
     /// deploy-time validation frame.
     http: Option<crate::http_verb::frame::HttpFrame>,
+    /// The first such refusal; every later write, compose and publish of the frame answers with it.
+    property_refusal: Option<PropertyRefusal>,
 }
 
 /// Whether a frame commits its whole write set together (ADR-0046) rather than per key: the
@@ -1932,6 +1977,22 @@ fn frame_atomic(ctx: &ExecCtx, http: Option<&crate::http_verb::frame::HttpFrame>
 impl HostState {
     fn atomic(&self) -> bool {
         frame_atomic(&self.ctx, self.http.as_ref())
+    }
+
+    /// Refuse a call that would have an effect once a declared property has refused one.
+    fn open_after_refusal(&self) -> std::result::Result<(), InvocationError> {
+        match &self.property_refusal {
+            Some(refusal) => Err(refusal.guest()),
+            None => Ok(()),
+        }
+    }
+
+    /// The guest form of a refused write; the frame's first refusal by a declared property is remembered.
+    fn write_error(&mut self, e: InvokeError) -> InvocationError {
+        if let Some(refusal) = PropertyRefusal::of(&e) {
+            self.property_refusal.get_or_insert(refusal);
+        }
+        object_write_error_to_ie(e)
     }
 }
 
@@ -3394,6 +3455,7 @@ impl HostState {
     /// The grant and purity refusals every object write makes first, so `set`, `set-at` and the consent check
     /// answer alike.
     fn write_refusal(&self) -> std::result::Result<(), InvocationError> {
+        self.open_after_refusal()?;
         if !self.effective.data {
             return Err(ie("forbidden", not_granted(&self.verb, "object-data", "object", self.own.data)));
         }
@@ -3605,6 +3667,7 @@ impl HostState {
     }
 
     fn compose_invoke_inner(&mut self, verb: String, input: Vec<u8>) -> std::result::Result<Vec<u8>, InvocationError> {
+        self.open_after_refusal()?;
         // Capability attenuation (E-3): this verb may compose only if `compose`
         // is in its EFFECTIVE (attenuated) capability set — even if its code
         // imports compose and the edge is declared.
@@ -3840,7 +3903,7 @@ impl HostState {
             }
             Ok(BoundDecision::Object) => {
                 if let Some(m) = self.ctx.overlay_final_violation(&d.object_path, &name, &d.instance_attrs) {
-                    return Err(ie("property-final", m));
+                    return Err(self.write_error(InvokeError::PropertyFinal(m)));
                 }
                 // The admission rules apply at EVERY consistency level, at the call, so the guest sees the refusal
                 // (restact#262). A create is sized with the `$owner` the commit stamps (restact#295).
@@ -3879,7 +3942,8 @@ impl HostState {
                 Err(object_write_error_to_ie(self.ctx.hidden_admission(write)))
             }
             Err(Deny::Forbidden(m)) => Err(ie("forbidden", m)),
-            Err(Deny::PropertyFinal(m)) => Err(ie("property-final", m)),
+            Err(Deny::PropertyForbidden(m)) => Err(self.write_error(InvokeError::PropertyForbidden(m))),
+            Err(Deny::PropertyFinal(m)) => Err(self.write_error(InvokeError::PropertyFinal(m))),
             Err(Deny::Refused { code, detail }) => Err(ie(&code, detail)),
         }
     }
@@ -4007,7 +4071,7 @@ impl HostState {
         let pending = self.call_stack.pending_creations(&self.ctx, &self.principal, self.data.as_ref(), &path);
         self.ctx
             .object_set_at_mode(&path, &name, value, &self.principal, pending, check_only)
-            .map_err(object_write_error_to_ie)?;
+            .map_err(|e| self.write_error(e))?;
         self.call_stack.creation_stored(&self.ctx, &path);
         self.forget_inherited();
         Ok(())
@@ -4020,6 +4084,7 @@ impl HostState {
         value: serde_json::Value,
         expected: Option<serde_json::Value>,
     ) -> std::result::Result<(), InvocationError> {
+        self.open_after_refusal()?;
         // Attenuation + deny-by-default, same as get/set/get-at/set-at.
         if !self.effective.data {
             return Err(ie("forbidden", not_granted(&self.verb, "object-data", "object", self.own.data)));
@@ -4078,7 +4143,7 @@ impl HostState {
         let row = self
             .ctx
             .object_set_at_if(&path, &name, value.clone(), expected, &self.principal, pending)
-            .map_err(object_write_error_to_ie)?;
+            .map_err(|e| self.write_error(e))?;
         self.call_stack.creation_stored(&self.ctx, &path);
         // A swap of the bound object is stored now (`value` is already in stored form), so the loaded copy
         // takes it; an earlier buffered write of the name must not be shown or committed over it.
@@ -4112,6 +4177,7 @@ impl HostState {
         content_type: String,
         data: Vec<u8>,
     ) -> std::result::Result<(), InvocationError> {
+        self.open_after_refusal()?;
         if !self.effective.data {
             return Err(ie("forbidden", not_granted(&self.verb, "object-data", "object", self.own.data)));
         }
@@ -4204,7 +4270,8 @@ impl HostState {
             verdict: Some(&mut d.ancestry_checked),
             ..Creation::new(path, &self.principal, CreateOrigin::VerbFrame, "verb set-bytes")
         };
-        ctx.blob_write_gate(&d.stored_instance, None, &own, gate).map_err(object_write_error_to_ie)?;
+        ctx.blob_write_gate(&d.stored_instance, None, gate, |c| ctx.hidden_answer(c, &own()))
+            .map_err(object_write_error_to_ie)?;
         // Sized with the `$owner` a create stamps (restact#295). The storage check is advisory: the store's
         // commit check is the authoritative one.
         let mut candidate = d.instance_attrs.clone();
@@ -4259,7 +4326,7 @@ impl HostState {
                 let _held = lock.lock_safe();
                 match ctx.store.get_attrs(path) {
                     Ok(m) => m,
-                    Err(e) => return Err(ie("internal", format!("object load failed: {e}"))),
+                    Err(e) => return Err(invoke_error_to_ie(store_fault(path, "read", &e))),
                 }
             };
             d.foreign.insert(
@@ -4298,7 +4365,8 @@ impl HostState {
             verdict: Some(&mut buf.ancestry_checked),
             ..Creation::new(path, &self.principal, CreateOrigin::VerbFrame, "verb set-bytes-at")
         };
-        let checked = ctx.blob_write_gate(&buf.stored, None, &own, gate).and_then(|_| {
+        let gated = ctx.blob_write_gate(&buf.stored, None, gate, |c| ctx.hidden_answer(c, &own()));
+        let checked = gated.and_then(|_| {
             let mut write = Creation {
                 held: true,
                 creates: buf.pending_create,
@@ -4395,70 +4463,65 @@ impl HostState {
             Some(b) => b,
             None => return Err(ie("internal", "foreign write buffer missing".into())),
         };
-        if buf.stored.is_empty() {
-            refuse_new_object_depth(&path).map_err(invoke_error_to_ie)?;
-        }
         let mut incoming = crate::store::Attrs::new();
         incoming.insert(name.clone(), value.clone());
-        // Governed-tree creation admission (ADR-0062 rule 5, extended by ADR-0085)
-        // + object-level write gate on the EFFECTIVE policy (own/inherited/
-        // default). A verb never writes `$policy`, so `policy_write_authorized=
-        // false` and `incoming.contains_key("$policy")` is always false — under
-        // the ADR-0085 gate an ungoverned foreign create by a verb always
-        // refuses. Re-checked authoritatively under the object lock at commit;
-        // this is the early buffer-time rejection.
-        let effective = ctx.effective_object_policy(&path, &buf.stored);
-        let checked = ctx
-            .check_creation_gate(&path, &buf.stored, &self.principal, incoming.contains_key("$policy"))
-            .and_then(|()| effective.require_resolved())
-            .map_err(|e| ctx.hidden_gate_refusal(&path, &buf.stored, &self.principal, false, e))
-            .and_then(|()| {
-                ctx.mount_own_grant_gate(&path, &buf.stored, &effective, &self.principal)
-                    .and_then(|()| {
-                        data::check_object_write(
-                            &ctx.registry,
-                            &path,
-                            &self.principal,
-                            &buf.stored,
-                            &incoming,
-                            &effective,
-                            data::WriteFlags { policy_write_authorized: false, pending_create: buf.pending_create },
-                        )
-                    })
-                    // The same shaping the direct write applies: a non-reader is
-                    // answered as the same write is at an empty path.
-                    .map_err(|e| {
-                        let hidden = Creation {
-                            incoming: &incoming,
-                            held: true,
-                            pending: pending_creates,
-                            no_subject: check_only,
-                            verdict: Some(&mut buf.ancestry_checked),
-                            ..Creation::new(&path, &self.principal, CreateOrigin::VerbFrame, "verb set-at")
-                        };
-                        let own = data::own_writes(&buf.attrs, &buf.wrote);
-                        ctx.hide_unreadable(&effective, &buf.attrs, &own, hidden, e)
-                    })
-            })
-            // ADR-0087: a buffered foreign `set-at` never CREATES a
-            // secrets-mount object; refused here, at the call (the commit-time
-            // recheck is the race backstop), so the guest sees the error rather
-            // than silently losing the invocation's write set. After the
-            // authorization gates, so a caller refused those is answered by them.
-            .and_then(|()| {
-                if ctx.is_secret_mount_path(&path) && !buf.attrs.contains_key("$owner") {
-                    Err(InvokeError::Forbidden(format!(
-                        "'{path}' is on the secrets mount and is born only through the 'seal' verb or a data-plane write"
-                    )))
-                } else {
-                    Ok(())
-                }
-            })
-            // ADR-0094 amendment item 6 / restact#327: refused HERE, at the call,
-            // AFTER the authorization gates (no existence oracle for the prefix),
-            // so the guest sees `connector-birth-ungoverned` instead of losing
-            // the write silently; the commit-time recheck is the race backstop.
-            .and_then(|()| ctx.connector_birth_check(&path, buf.stored.is_empty()))
+        // A verb never writes `$policy`, so an ungoverned create by a verb always refuses (ADR-0085). Refused at
+        // the call, so the guest sees the error; re-checked under the object lock at commit.
+        let authorized = if buf.stored.is_empty() {
+            let mut creation = Creation {
+                incoming: Some(&incoming),
+                held: true,
+                ..Creation::new(&path, &self.principal, CreateOrigin::VerbFrame, "verb set-at")
+            };
+            ctx.admit(AUTHORITY, &mut creation).map(drop)
+        } else {
+            let effective = ctx.effective_object_policy(&path, &buf.stored);
+            ctx.check_creation_gate(&path, &buf.stored, &self.principal, incoming.contains_key("$policy"))
+                .and_then(|()| effective.require_resolved())
+                .map_err(|e| ctx.hidden_gate_refusal(&path, &buf.stored, &self.principal, false, e))
+                .and_then(|()| {
+                    ctx.mount_own_grant_gate(&path, &buf.stored, &effective, &self.principal)
+                        .and_then(|()| {
+                            data::check_object_write(
+                                &ctx.registry,
+                                &path,
+                                &self.principal,
+                                &buf.stored,
+                                &incoming,
+                                &effective,
+                                data::WriteFlags { policy_write_authorized: false, pending_create: buf.pending_create },
+                            )
+                        })
+                        // The same shaping the direct write applies: a non-reader is
+                        // answered as the same write is at an empty path.
+                        .map_err(|e| {
+                            ctx.hide_unreadable(&effective, &buf.attrs, &self.principal, e, || {
+                                let hidden = Creation {
+                                    incoming: Some(&incoming),
+                                    held: true,
+                                    pending: pending_creates,
+                                    no_subject: check_only,
+                                    verdict: Some(&mut buf.ancestry_checked),
+                                    ..Creation::new(&path, &self.principal, CreateOrigin::VerbFrame, "verb set-at")
+                                };
+                                ctx.hidden_answer(hidden, &data::own_writes(&buf.attrs, &buf.wrote))
+                            })
+                        })
+                })
+                // ADR-0087: a buffered foreign `set-at` never CREATES a secrets-mount object, an
+                // ownerless one included. After the authorization gates, so a caller refused those
+                // is answered by them.
+                .and_then(|()| {
+                    if ctx.is_secret_mount_path(&path) && !buf.attrs.contains_key("$owner") {
+                        Err(InvokeError::Forbidden(format!(
+                            "'{path}' is on the secrets mount and is born only through the 'seal' verb or a data-plane write"
+                        )))
+                    } else {
+                        Ok(())
+                    }
+                })
+        };
+        let checked = authorized
             .and_then(|()| match ctx.overlay_final_violation(&path, &name, &buf.attrs) {
                 Some(m) => Err(InvokeError::PropertyFinal(m)),
                 None => Ok(()),
@@ -4481,8 +4544,9 @@ impl HostState {
                 };
                 ctx.admit(ADMISSION, &mut write).map(drop)
             });
-        drop(effective);
-        checked.map_err(object_write_error_to_ie)?;
+        if let Err(e) = checked {
+            return Err(self.write_error(e));
+        }
         buf.attrs.insert(name.clone(), value);
         buf.wrote.insert(name);
         Ok(())
@@ -4574,12 +4638,12 @@ impl HostState {
                 })
                 .map_err(|e| ctx.hidden_gate_refusal(&path, &buf.stored, &self.principal, true, e));
             if let Err(e) = checked {
-                return Err(object_write_error_to_ie(e));
+                return Err(self.write_error(e));
             }
         }
         // D1 step 6: a `final` property that is set.
         if let Some(m) = ctx.overlay_final_violation(&path, &name, &buf.attrs) {
-            return Err(ie("property-final", m));
+            return Err(self.write_error(InvokeError::PropertyFinal(m)));
         }
         if !hold_removal(&buf.wrote, &buf.attrs, &name)? {
             return Ok(());
@@ -5054,6 +5118,7 @@ impl rest_act::plugin::object::Host for HostState {
     }
 
     fn remove(&mut self, name: String) -> std::result::Result<(), InvocationError> {
+        self.open_after_refusal()?;
         // D1 step 1: the `object` grant.
         if !self.effective.data {
             return Err(ie("forbidden", not_granted(&self.verb, "object-data", "object", self.own.data)));
@@ -5146,7 +5211,7 @@ impl rest_act::plugin::object::Host for HostState {
             Ok(false) => {
                 // D1 step 6: a `final` property that is set.
                 if let Some(m) = self.ctx.overlay_final_violation(&d.object_path, &name, &d.instance_attrs) {
-                    return Err(ie("property-final", m));
+                    return Err(self.write_error(InvokeError::PropertyFinal(m)));
                 }
                 // D1 step 7: buffered as a tombstone: written, and absent from the overlay.
                 if !hold_removal(&d.wrote_instance, &d.instance_attrs, &name)? {
@@ -5161,7 +5226,8 @@ impl rest_act::plugin::object::Host for HostState {
                 Ok(())
             }
             Err(Deny::Forbidden(m)) => Err(ie("forbidden", m)),
-            Err(Deny::PropertyFinal(m)) => Err(ie("property-final", m)),
+            Err(Deny::PropertyForbidden(m)) => Err(self.write_error(InvokeError::PropertyForbidden(m))),
+            Err(Deny::PropertyFinal(m)) => Err(self.write_error(InvokeError::PropertyFinal(m))),
             Err(Deny::Refused { code, detail }) => Err(ie(&code, detail)),
         }
     }
@@ -5196,6 +5262,7 @@ impl rest_act::plugin::object::Host for HostState {
         let path = strip_leading_slash(path);
         PROBE_TIMED_OUT.with(|c| c.set(false));
         trap_on_probe_timeout((|| -> std::result::Result<(), InvocationError> {
+            self.open_after_refusal()?;
             if !self.effective.data {
                 return Err(ie("forbidden", not_granted(&self.verb, "object-data", "object", self.own.data)));
             }
@@ -5216,7 +5283,7 @@ impl rest_act::plugin::object::Host for HostState {
             if self.atomic() {
                 self.buffer_foreign_remove(path, name)?;
             } else {
-                self.ctx.object_remove_at(&path, &name, &self.principal).map_err(object_write_error_to_ie)?;
+                self.ctx.object_remove_at(&path, &name, &self.principal).map_err(|e| self.write_error(e))?;
             }
             // The removal may have exposed a farther holder's value, or the default.
             self.forget_inherited();
@@ -5422,6 +5489,7 @@ impl rest_act::plugin::event::Host for HostState {
         let topic = strip_leading_slash(topic);
         PROBE_TIMED_OUT.with(|c| c.set(false));
         trap_on_probe_timeout((|| -> std::result::Result<(), InvocationError> {
+            self.open_after_refusal()?;
             // Function purity (C2): publishing an event is an observable side effect, so a `function` may not
             // publish. Judged before the grant, which a function never holds.
             if self.kind == VerbKind::Function {
@@ -5846,7 +5914,8 @@ fn clip_detail(detail: &str) -> &str {
 
 /// The codes the host itself minted anywhere in one request tree, each with the details it gave,
 /// so a verb that propagates a refusal can be told from one that forges the code. Every error the
-/// host hands a guest is recorded (`ie`, the frame records below); a guest-returned error is never.
+/// host hands a guest under a code a verb may not raise is recorded (`ie`, the frame records below); a guest-returned
+/// error is never.
 #[derive(Default)]
 struct TreeRefusals {
     minted: std::collections::HashMap<String, Vec<String>>,
@@ -5861,6 +5930,11 @@ impl TreeRefusals {
     }
 
     fn record(&mut self, code: &str, detail: &str) {
+        // Only a code a verb may not raise is ever looked up. A native verb can pass on any code its child made up, so
+        // keeping the others would let the record grow with every call.
+        if !self.reserves(code) {
+            return;
+        }
         let detail = clip_detail(detail);
         let details = self.minted.entry(code.to_string()).or_default();
         if details.len() < MAX_DETAILS_PER_CODE && !details.iter().any(|d| d == detail) {
@@ -5977,6 +6051,8 @@ fn raised_by_verb(r: &std::result::Result<Vec<u8>, InvokeError>, is_script: bool
         }
         Err(InvokeError::Guest { .. }) => true,
         Err(InvokeError::Refused { code, .. }) => code == "invalid-verb-response",
+        // A declared property's refusal of the verb's own write, its answer even when the verb caught it.
+        Err(InvokeError::Forbidden(_) | InvokeError::PropertyFinal(_)) => true,
         _ => false,
     }
 }
@@ -6076,7 +6152,7 @@ pub(crate) fn invoke_error_to_ie(e: InvokeError) -> InvocationError {
         // method, so a method mismatch cannot arise on a sub-invocation.
         InvokeError::MethodMismatch(k) => ie("method-not-allowed", format!("verb is a {k:?}")),
         InvokeError::Unauthorized => ie("unauthorized", "caller not authenticated for sub-verb".into()),
-        InvokeError::Forbidden(m) => ie("forbidden", m),
+        InvokeError::Forbidden(m) | InvokeError::PropertyForbidden(m) => ie("forbidden", m),
         InvokeError::PropertyFinal(m) => ie("property-final", m),
         // A `set-at-if` CAS mismatch surfaces to the guest as `precondition-failed`
         // (ADR-0061) — the retry signal for its read-modify-write loop.
@@ -6477,6 +6553,14 @@ fn instantiate_and_call(
     // past the wall unless a call was already refused for the wall.
     let limited = script_limit(store.data().script_heap.is_some(), &r).is_some();
     let r = if limited && !store.data().wall.refused() { r } else { settle_at_wall(r, &store.data().wall) };
+    // A declared property's refusal replaces a success or the verb's own error; a trap or a limit still wins.
+    let r = match (&store.data().property_refusal, r) {
+        (Some(refusal), Ok(_) | Err(InvokeError::Guest { .. })) if !limited => {
+            mark_request_refusal(store.data().request.as_deref());
+            Err(refusal.answer())
+        }
+        (_, r) => r,
+    };
     // A refused setter outlives the verb swallowing it; a trap or a limit still wins (D9).
     let r = match store.data_mut().http.as_mut() {
         Some(h) => {
@@ -7337,6 +7421,7 @@ fn invoke_core_resolved(
                 request: request.clone(),
                 script_heap: frame::script_heap_for(dv.source_sha256.as_deref()),
                 http: Some(http_frame),
+                property_refusal: None,
             };
             // ADR-0109 D6 a / D9 / D10: every write this frame makes -- the guest's
             // synchronous `set-at`, the commit of its buffered writes, the hooks they
@@ -7883,6 +7968,7 @@ fn invoke_native(
         request,
         script_heap: frame::script_heap_for(dv.source_sha256.as_deref()),
         http: None,
+        property_refusal: None,
     };
     let mut state = state;
     state.wall.arm(deadline, ctx.tick_ms);
@@ -7909,6 +7995,15 @@ fn invoke_native(
         if nctx.wall().refused() || nctx.wall().expired() {
             store_fault = Some(InvokeError::Timeout);
             return Err(ie("timeout", "wall-clock deadline exceeded".into()));
+        }
+        // A declared property's refusal is the answer whatever the handler returned, and nothing is committed.
+        if let Some(refusal) = nctx.property_refusal() {
+            mark_request_refusal(nctx.request());
+            store_fault = Some(match judge {
+                Some(j) => j.raised(refusal.answer(), None, frame_ends(tree_deadline)),
+                None => refusal.answer(),
+            });
+            return Err(refusal.guest());
         }
         // A native verb is host code: what it refuses with is the host's word, except the codes in
         // `HOST_TRACKED_CODES`; those reach the record only when the host's own machinery raised them.
@@ -7944,7 +8039,7 @@ fn invoke_native(
                         }
                         InvokeError::Refused { code, detail } => ie(&code, detail),
                         InvokeError::Quota(h) => ie("quota", h.detail()),
-                        InvokeError::Forbidden(m) => ie("forbidden", m),
+                        InvokeError::Forbidden(m) | InvokeError::PropertyForbidden(m) => ie("forbidden", m),
                         InvokeError::Unavailable(m) => {
                             store_fault = Some(InvokeError::Unavailable(m.clone()));
                             ie("unavailable", m)
@@ -8748,6 +8843,9 @@ impl WasmtimeExecutor {
         if let Some(o) = outer {
             if ctx.unknown_outcome() {
                 o.mark_unknown_outcome();
+            }
+            if ctx.property_refused() {
+                o.mark_property_refusal();
             }
             if let Some((route, fault)) = ctx.store_fault() {
                 o.mark_store_fault(&route, fault);
@@ -9598,6 +9696,7 @@ mod llm_call_site_tests {
             request: None,
             script_heap: None,
             http: None,
+            property_refusal: None,
         }
     }
 
@@ -9886,6 +9985,7 @@ mod script_blob_read_tests {
             request: None,
             script_heap,
             http: None,
+            property_refusal: None,
         }
     }
 
@@ -10411,6 +10511,34 @@ mod frame_boundary_tests {
         let want: Vec<String> = (0..MAX_DETAILS_PER_CODE).map(|i| format!("answered {i}")).collect();
         assert_eq!(t.minted["ancestor-claim"], want);
         assert_eq!(t.mark(), MAX_DETAILS_PER_CODE);
+    }
+
+    /// A native verb that passes on its child's errors brings codes the child made up: none is kept, however many
+    /// come, and a refusal of the host's own is still found after them.
+    #[test]
+    fn made_up_codes_never_grow_the_record() {
+        for checked in [false, true] {
+            let mut t = TreeRefusals::new(checked);
+            t.record("quota", "before");
+            for i in 0..1000 {
+                t.record(&format!("made-up-{i}"), "d");
+            }
+            // The runner codes `raised_by_verb` asks about are reserved, so they are kept too.
+            for code in ["ancestor-claim", "cpu-budget", "memory-limit", "internal"] {
+                t.record(code, "after");
+                assert_eq!(t.attested_detail(code, "").as_deref(), Some("after"), "{code}");
+                assert!(t.holds(code, "after"), "{code}");
+            }
+            let mut kept: Vec<&str> = t.minted.keys().map(String::as_str).collect();
+            kept.sort_unstable();
+            assert_eq!(
+                kept,
+                ["ancestor-claim", "cpu-budget", "internal", "memory-limit", "quota"],
+                "checked={checked}"
+            );
+            assert_eq!(t.mark(), if checked { 5 } else { 0 });
+            assert_eq!(t.attested_detail("quota", "").as_deref(), Some("before"));
+        }
     }
 
     /// A detail that quotes a guest's text is cut once, so the guest and the record hold the same words and a

@@ -1202,7 +1202,9 @@ fn fired_from(rec: &RegistrationRecord, res: Result<Ran, tokio::task::JoinError>
             // A refusal's text names no principal, so the line names the registrant.
             let registrant = if matches!(
                 e,
-                crate::wasm_exec::InvokeError::Forbidden(_) | crate::wasm_exec::InvokeError::Remote { status: 403, .. }
+                crate::wasm_exec::InvokeError::Forbidden(_)
+                    | crate::wasm_exec::InvokeError::PropertyForbidden(_)
+                    | crate::wasm_exec::InvokeError::Remote { status: 403, .. }
             ) {
                 format!(" registrant='{}'", crate::egress::escape_field(&rec.owner))
             } else {

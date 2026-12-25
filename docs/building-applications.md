@@ -351,7 +351,8 @@ ignored, so tell the people who call the function.
 
 ### What is checked, and what you must skip
 
-A check sees two kinds of result: the answers of functions, and the errors a verb raises or passes on. That holds for a direct
+A check sees two kinds of result: the answers of functions, and the errors a verb raises or passes on. A write refused by a
+declared property's `acl` or `final` ends the call, so the check sees that error even when the verb caught it. That holds for a direct
 call, a composed call, an MCP tool call and an asynchronous operation. It does not yet see the other kinds. The host refuses to
 start unless the check names each of them that its scope can reach:
 
@@ -401,16 +402,19 @@ subject and claims; for a schedule, a subscription or a lifecycle hook it is the
 - JSON is parsed strictly, with at most 64 nesting levels, 1,048,576 values and 65,536 non-empty objects, and no repeated member
   name. An answer that does not parse, an empty one included, is refused without running a check.
 - `strings()` of JSON lists strings and member names, members in name order, not in the order written.
-- A check sees the parameters of `produces` in `media_type()`, and callers see them in `Content-Type`. A preparation's
-  predicate sees only the parsed value.
+- A check sees the parameters of `produces` in `media_type()`, and callers see them in `Content-Type`.
 
 ### Preparations
 
-A preparation covers only an uploaded function that is not an HTTP verb, runs as its caller and answers `application/json` (a
-script that declares no type does). Any other call at its route is refused before it runs. `PrepareCall::read` reads one member of one stored object, once, with the caller's own
-permissions, and only if the subject you name owns the object. It never returns an inherited, default or shared value, or
-anything on the secrets mount, and its path has no leading slash. A read that fails refuses the call whatever the hook does
-next, and the error does not say why. Returning `None` refuses the call too.
+A preparation covers only an uploaded function that is not an HTTP verb, runs as its caller and answers
+`application/json` (a script that declares no type does), alone or with an unquoted `charset=utf-8`. Any other call at its
+route is refused before it runs. No other parameter is allowed because callers receive the type and the predicate never
+sees it.
+
+`PrepareCall::read` reads one member of one stored object, once, with the caller's own permissions, and only if the
+subject you name owns the object. It never returns an inherited, default or shared value, or anything on the secrets
+mount, and its path has no leading slash. A read that fails refuses the call whatever the hook does next, and the error
+does not say why. Returning `None` refuses the call too.
 
 A function given prepared input can put it in an error it does not catch, and whoever may replace the failing code then reads it
 in [`restact_failure`](reference/errors.md#a-failed-verbs-runtime-message). Do not prepare data that the function's editor may
