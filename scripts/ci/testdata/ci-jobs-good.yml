@@ -125,7 +125,7 @@ jobs:
   suites:
     name: spike-smoke + conformance (JS + Python required)
     runs-on: ubuntu-26.04
-    needs: [classify, gate, suites-host, suites-lanes]
+    needs: [classify, gate, suites-host, suites-lanes, postgres-lib]
     if: ${{ !cancelled() }}
     timeout-minutes: 5
     steps:
@@ -140,11 +140,20 @@ jobs:
     timeout-minutes: 35
     steps:
       - run: make postgres-test
+  postgres-lib:
+    runs-on: ubuntu-26.04
+    needs: [classify, gate]
+    if: ${{ !cancelled() && needs.gate.result == 'success' && needs.classify.outputs.heavy != 'false' }}
+    timeout-minutes: 60
+    steps:
       - env:
           RESTACT_DATABASE_URL: postgres://localhost/x
           RESTACT_TEST_REQUIRE_PG: "1"
-        run: |
-          cargo test -p restactd --features postgres --lib -- pg:: grants
+          RESTACT_REQUIRE_JS: "1"
+          RESTACT_REQUIRE_PY: "1"
+          RESTACT_REQUIRE_DEMO: "1"
+          RESTACT_REQUIRE_SDK: "1"
+        run: cargo test -p restactd --features postgres --lib --no-fail-fast
   otel:
     runs-on: ubuntu-26.04
     needs: [classify, gate]

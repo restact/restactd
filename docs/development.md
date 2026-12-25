@@ -233,9 +233,10 @@ The docs-site build ([`docs-site.yml`](../.github/workflows/docs-site.yml)) also
 change touches its inputs. A pull request that is ready for review also runs the heavy jobs. The compile
 gate runs first, and `lint-test` (the full clippy and the
 unit tests) runs beside it. When the gate passes, restactd's own tests (`suites-host`), the black-box
-suites (`suites-lanes`) and the gated otel, PostgreSQL and wasm-runner jobs start together; nothing waits
+suites (`suites-lanes`), the library tests with a PostgreSQL database (`postgres-lib`) and the gated otel,
+PostgreSQL and wasm-runner jobs start together; nothing waits
 on `lint-test`. The required check, "spike-smoke + conformance (JS + Python required)", is the final
-`suites` job. It passes when the gate and both suites jobs succeeded, or when the classifier skipped them
+`suites` job. It passes when the gate, both suites jobs and `postgres-lib` succeeded, or when the classifier skipped them
 on purpose (a docs-only change). A part that was skipped behind a red gate or cancelled in a live run fails
 it. In a cancelled run the job ends cancelled, which still blocks a merge without showing a red failure.
 Each later push runs
@@ -296,6 +297,9 @@ run only when the change touches what they test.
 and, for otel and PostgreSQL, from whether a changed file contains `feature = "otel"`,
 `feature = "openbao"` (the otel job runs those tests too) or `feature = "postgres"`. A push to `main` runs every CI job. The ASan cells run when a changed path is under
 `examples/js-runner/quickjs/`, on a push to `main`, on a manual run, and every night (the `nightly` workflow).
+
+The `postgres-lib` job runs every library test of restactd with the `postgres` feature, a database and both runners required. A test that
+uses a database therefore needs no entry in the workflow. The gated `postgres` job runs the black-box PostgreSQL suites.
 
 The otel job builds with the `otel` and `openbao` features and runs only what they add, not the whole suite a
 second time.

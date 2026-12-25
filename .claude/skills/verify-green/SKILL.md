@@ -21,6 +21,7 @@ contains (`make help` lists the targets; CLAUDE.md §"Build / run / test" descri
 | All black-box suites | `make suites` (`host-tests.sh`, then `scripts/ci/lanes.sh` over `scripts/ci/lanes.txt`: warmup builds + spike-smoke, then lanes A/B/C; serial by default, `RESTACT_LANES=3` runs the three lanes in parallel) | `suites-host` + `suites-lanes` | see the port caveat below |
 | One lane entry, or the plan | `RESTACT_LANES_ONLY=<label> scripts/ci/lanes.sh` runs just that entry (labels are in `scripts/ci/lanes.txt`); `RESTACT_LANES_DRY_RUN=1 scripts/ci/lanes.sh` prints the plan and runs nothing | one entry of the `suites-lanes` lanes step | see the port caveat below |
 | otel leg | `make ci-otel` | `otel` (path-gated on a ready PR) | yes |
+| Library tests with a database | `cargo test -p restactd --features postgres --lib [filter]` with the env of the `postgres-lib` job in `ci.yml` (needs a PostgreSQL server, both runners and the example verbs) | `postgres-lib` | yes, filtered |
 | PostgreSQL leg | `make postgres-test` (needs docker; builds `--features postgres`) | `postgres` (path-gated on a ready PR) | yes |
 | wasm-runner leg | `make test-wasm-runner` (builds the pair and three example verbs; needs cargo-component) | `wasm-runner` (path-gated on a ready PR) | yes |
 
@@ -28,7 +29,7 @@ Run the **smallest tier that covers the change** while iterating, then the tiers
 PR. PRs open as drafts (`gh pr create --draft`), and a draft runs only the light jobs (`classify`,
 `static`, `plugins-static`, `supply-chain`, and the final `suites` check) and, unless every changed path is on the docs skip-list, the compile
 gate `gate` (about 3 minutes; a red one also fails `suites`), so the local tiers carry the iteration. The heavy jobs
-(`lint-test`, `suites-host`, `suites-lanes`, `postgres`, `otel`, `wasm-runner`; the final `suites` check follows them) start at `gh pr ready` unless every
+(`lint-test`, `suites-host`, `suites-lanes`, `postgres-lib`, `postgres`, `otel`, `wasm-runner`; the final `suites` check follows them) start at `gh pr ready` unless every
 changed path is on `classify-changes.sh`'s docs skip-list; a ready PR whose base is not `main` (a stacked PR) runs everything; on a ready PR into `main`, `otel`, `postgres`, `wasm-runner`,
 and the `suites-lanes` job's `plugins-e2e` and `mcp` entries run only when the changed paths need them
 (`scripts/ci/classify-jobs.sh`), and manual runs run everything. A push to main runs everything unless every path changed since the last successful main run is on the docs skip-list (a docs-only push is light; no successful run to diff against means heavy). A host change

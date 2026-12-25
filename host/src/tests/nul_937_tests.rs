@@ -4,7 +4,7 @@
 //! for the query surfaces (a query PREFIX with U+0000 is refused as invalid-input, like any prefix the
 //! listing refuses) and "unknown grant" for a token-exchange `subject_token`.
 //!
-//! Every name starts `nul_937_` (the CI postgres step filters on it). Each cell loops
+//! Every name starts `nul_937_`. Each cell loops
 //! [`backends`] (Mem, Fs and, under `--features postgres` with `RESTACT_DATABASE_URL`, PostgreSQL).
 //! Each cell first asserts a CONTROL on the same store (a clean parameter finds the seeded
 //! object / the real grant), so a route or seeding change breaks it loudly instead of passing

@@ -2,7 +2,7 @@
 //! (ADR-0140, with the maintainer rulings of 2026-11-03).
 //! PostgreSQL cannot hold U+0000; Mem and Fs could, so the host refuses it everywhere.
 //!
-//! Every name starts `nul_863_` (the CI postgres step filters on it). The HTTP and verb-tier tests
+//! Every name starts `nul_863_`. The HTTP and verb-tier tests
 //! loop [`backends`] (Mem, Fs and, under `--features postgres` with `RESTACT_DATABASE_URL`,
 //! PostgreSQL). The verb tier is exercised through NATIVE verbs (no runner needed): they reach the
 //! very `HostState` funnels a Wasm, JS or Python guest reaches. Both consistency levels are run
