@@ -3395,6 +3395,7 @@ mod figures {
     use super::*;
 
     use crate::compile_cache::{Seen, StoreCtx};
+    use crate::tests::kill_on_drop::SpawnOwned as _;
 
     fn scratch() -> tempfile::TempDir {
         // On the checkout's disk, not a size-limited tmpfs: F1 writes 2 GiB.
@@ -3460,12 +3461,12 @@ mod figures {
         let entry = 4usize << 20;
         let cache = Arc::new(server(&cfg_cap(tmp.path(), 64 << 20), &engine));
         let dir = make_fp_dir(&cache);
-        let dd = std::process::Command::new("dd")
+        let mut dd = std::process::Command::new("dd")
             .arg("if=/dev/zero")
             .arg(format!("of={}", tmp.path().join("dd.bin").display()))
             .args(["bs=1M", "count=4000", "conv=fsync"])
             .stderr(std::process::Stdio::null())
-            .spawn()
+            .spawn_owned()
             .unwrap();
         let end = std::time::Instant::now() + Duration::from_secs(20);
         std::thread::scope(|s| {
@@ -3483,7 +3484,6 @@ mod figures {
                 });
             }
         });
-        let mut dd = dd;
         let _ = dd.kill();
         let _ = dd.wait();
         let mut holds = cache.bound_seams().holds();

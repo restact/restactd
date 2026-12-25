@@ -11,6 +11,7 @@ use serde_json::{json, Value};
 use super::*;
 use crate::policy::{PropAcl, PropScope, PropertyDef, Subject};
 use crate::store::{is_batch_rolled_back, is_batch_torn, Attrs, RegistrationRecord};
+use crate::tests::kill_on_drop::SpawnOwned as _;
 use crate::wasm_exec::InvokeError;
 
 type Hook = (String, Box<dyn FnOnce() + Send>);
@@ -645,7 +646,7 @@ async fn a_crash_inside_the_step_never_leaves_a_value_without_its_object() {
         .args(["--exact", "tests::delete_order_tests::shared_step::crash_child", "--nocapture", "--test-threads=1"])
         .env(CRASH_DIR, dir.path())
         .env("RESTACT_TEST_FS_BATCH_PAUSE_DIR", &pause)
-        .spawn()
+        .spawn_owned()
         .expect("spawn the child");
     let give_up = std::time::Instant::now() + Duration::from_secs(40);
     while !pause.join("reached").exists() {

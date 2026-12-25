@@ -3,6 +3,7 @@
 
 use crate::config_lock::{hold, start};
 use crate::grant_support::*;
+use crate::kill_on_drop::SpawnOwned as _;
 use restact::grant::GrantRecord;
 use std::io::Write as _;
 use std::os::unix::fs::PermissionsExt;
@@ -32,7 +33,7 @@ fn restact(d: &Dir, env: &[(&str, &str)], stdin: Option<&str>, args: &[&str]) ->
         .stdin(if stdin.is_some() { Stdio::piped() } else { Stdio::null() })
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
-    let mut child = c.spawn().unwrap();
+    let mut child = c.spawn_owned().unwrap();
     if let Some(s) = stdin {
         child.stdin.take().unwrap().write_all(s.as_bytes()).unwrap();
     }
@@ -537,7 +538,7 @@ async fn parallel_commands_on_one_grant_context_leave_the_grant_live() {
                 .args(["--context", "agent", "get", "x"])
                 .stdout(Stdio::null())
                 .stderr(Stdio::piped())
-                .spawn()
+                .spawn_owned()
                 .unwrap()
         })
         .collect();
