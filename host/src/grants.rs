@@ -479,7 +479,11 @@ fn rate_limited(subject: &str) -> Option<Response> {
 // ---- handlers -----------------------------------------------------------------
 
 /// `POST /act/tokens/grants` (D2): `201` with the grant.
-async fn create_grant(State(state): State<Arc<AppState>>, headers: HeaderMap, body: axum::body::Bytes) -> Response {
+async fn create_grant(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    crate::http_util::RequestBody(body): crate::http_util::RequestBody,
+) -> Response {
     let (principal, subject) = match gate(&state, &headers, true, &body).await {
         Ok(v) => v,
         Err(r) => return r,
@@ -677,7 +681,7 @@ async fn patch_grant(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
     ItemId(id): ItemId,
-    body: axum::body::Bytes,
+    crate::http_util::RequestBody(body): crate::http_util::RequestBody,
 ) -> Response {
     let (principal, subject) = match gate(&state, &headers, true, &body).await {
         Ok(v) => v,

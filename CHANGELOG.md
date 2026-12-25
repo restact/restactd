@@ -287,6 +287,7 @@ Other new limits and refusals are marked **Breaking** below.
 - The resource URIs of `restact mcp` are percent-encoded, so a listed object whose name holds a space, `%`, `?`, `#` or a non-ASCII character reads back.
 - When discovery fails at startup, `restact mcp` logs why (a redirect, an HTTP status or an invalid document) and says `unreachable` only for a connection failure or a timeout. A discovery redirect's `Location` is shown without userinfo, query or fragment, in the log and in every error.
 - An id in the path of `/operations/{id}`, `/act/schedules/{id}`, `/act/subscriptions/{id}` or `/act/tokens/grants/{id}` that is not valid UTF-8 is refused `400` `invalid-input` with a problem body, as an object path already was. It used to answer in plain text.
+- A request body that breaks off or is badly framed (an invalid chunk size, for example) is refused `400` `invalid-input` with a problem body on every `/act` route that takes a body and on `/admin/reown`. It used to answer in plain text.
 
 ### Compatibility
 

@@ -19,7 +19,6 @@
 
 use std::sync::Arc;
 
-use axum::body::Bytes;
 use axum::extract::State;
 use axum::http::{header, HeaderMap, Method, StatusCode};
 use axum::response::Response;
@@ -27,7 +26,7 @@ use serde_json::Value;
 
 use crate::app_state::AppState;
 use crate::executors::{Executor, ReownVerbOutcome};
-use crate::http_util::{json_response, problem, problem_value};
+use crate::http_util::{json_response, problem, problem_value, RequestBody};
 use crate::reown::{self, Env, MoveVerb, Progress, ReownRequest};
 use crate::wasm_exec::DeployError;
 use crate::{authenticate_in_span, deny_anonymous_mutation};
@@ -129,7 +128,11 @@ fn reown_blocking(state: &AppState, req: &ReownRequest, operator: &str, prog: &m
     reown::run(&env, req, prog, &mut |_| Ok(()))
 }
 
-pub(crate) async fn admin_reown(State(state): State<Arc<AppState>>, headers: HeaderMap, body: Bytes) -> Response {
+pub(crate) async fn admin_reown(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    RequestBody(body): RequestBody,
+) -> Response {
     let Some(policy) = state.reown_policy.clone() else {
         return not_configured();
     };
