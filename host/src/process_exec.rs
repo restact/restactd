@@ -493,6 +493,9 @@ pub struct WireResponse {
     /// sets it falsely gains nothing a crash would not: the edge keeps its claim.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub unknown_outcome: bool,
+    /// The root frame answered with a declared property's refusal, which a keyed call stores (ADR-0020).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub property_refused: bool,
     /// The worker refused the request because it could not start on the store, or could not read stored code or
     /// the deployment list (ADR-0016). Set only by the worker host's own start, restore and fence checks, never
     /// from a verb's reply or an error text; the parent answers with its own detail and `Retry-After`, as it does
@@ -537,6 +540,7 @@ impl WireResponse {
             http: None,
             superseded: false,
             unknown_outcome: false,
+            property_refused: false,
             store_fault: None,
             busy_retry_after: None,
             failure: None,
@@ -1749,6 +1753,9 @@ impl ProcessExecutor {
         };
         if resp.unknown_outcome {
             crate::request::mark_unknown_outcome();
+        }
+        if resp.property_refused {
+            crate::request::mark_property_refusal();
         }
         // The worker could not read the store and ran nothing. The answer, detail and `Retry-After` are the
         // parent's own, the ones the in-process executor gives for the same fault.
@@ -5804,6 +5811,7 @@ mod tests {
             http: None,
             superseded: false,
             unknown_outcome: false,
+            property_refused: false,
             store_fault: None,
             busy_retry_after: None,
             failure,
@@ -7891,6 +7899,7 @@ mod tests {
             http: None,
             superseded: false,
             unknown_outcome: false,
+            property_refused: false,
             store_fault: None,
             busy_retry_after: None,
             failure: None,
@@ -7984,6 +7993,7 @@ mod tests {
             http: None,
             superseded: false,
             unknown_outcome: false,
+            property_refused: false,
             store_fault: None,
             busy_retry_after: None,
             failure: None,
@@ -8588,6 +8598,7 @@ mod tests {
                 http: None,
                 superseded: false,
                 unknown_outcome: false,
+                property_refused: false,
                 store_fault: None,
                 busy_retry_after: None,
                 failure: Some(WireFailure {
