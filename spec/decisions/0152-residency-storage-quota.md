@@ -9,20 +9,13 @@ summary: >-
 ---
 # ADR-0152 — Per-owner storage residency quota (restactd#183)
 
-Amended by [ADR-0208](0208-verb-side-object-delete.md) (2026-12-20): a verb's `delete`/`delete-at` and `remove-bytes`/`remove-bytes-at` follow D3 unchanged; no change of rule.
-
-Proposed 2026-11-07, from the design for restactd#183. Chris Byrd decided its four open questions
-(Q1 to Q4) on restactd#183 on 2026-11-05; the design they were answered against was lost, so the
-options are reconstructed below. Builds on ADR-0151 (#722, PR #1180). Nathan Byrd approved the
-design's remaining choices on 2026-11-07: strict parsing of the variable (D5), keeping the table name
-`object_counts` (D2), accepting rolling-upgrade byte drift repaired by a recount (R2), and the PR being
-`Part of #227`.
+Proposed 2026-11-07, from the design for restactd#183. Builds on ADR-0151 (restactd#722).
 
 Amends [ADR-0057](0057-windowed-quota.md) (`RESTACT_QUOTA_STORAGE_BYTES` becomes a cap on bytes
 held, cluster-wide and durable; the in-memory write meter goes), [ADR-0129](0129-object-count-quota.md)
 (the per-owner tally gains a bytes dimension), [ADR-0151](0151-blob-reference-counting-and-reclamation.md)
-(its D5 note that `object_counts` becomes `owner_holdings`, and its consequence that quota is not
-credited) and [ADR-0044](0044-runs-as-owner.md) section 4, as ADR-0129 did for the count (bytes follow
+(the table keeps the name `object_counts`, and freed bytes are credited) and [ADR-0044](0044-runs-as-owner.md) section
+4, as ADR-0129 did for the count (bytes follow
 `$owner`; fuel and calls stay the caller's).
 
 No standard change: no feature token, and no change to `wit/`, the draft, the registries, the
@@ -31,25 +24,22 @@ migration 0018.
 
 ## Context
 
-`RESTACT_QUOTA_STORAGE_BYTES` counted bytes written, not bytes held. Every binary write debited
-its full length to the writer (the frame principal for a verb), dedup ignored; nothing credited it;
-the tally lived in memory per node, so it reset on restart and was N times the cap on an N-node
-cluster. A user who kept replacing one large value hit the cap while holding little, and a hostile
-one refilled storage after every restart. Under process isolation the worker could not meter it at
-all, so restactd#227 (a) refused every binary write in a worker with `503` while a cap was set. The
-embedding API's `RouteExecutor::object_put_blob` was not metered.
+A meter of bytes written, not bytes held, debits every binary write's full length to the writer and credits
+nothing. Held in memory per node, it resets on restart and is N times the cap on an N-node cluster. A user
+who keeps replacing one large value hits the cap while holding little, and a hostile one refills storage
+after every restart. A process-isolation worker cannot meter it at all (restactd#227).
 
 ADR-0129 already keeps an exact, durable, cluster-wide count of objects per `$owner`. ADR-0151 keeps
 blobs reference-counted, pins bytes written but not yet committed to their invocation tree, and
 reclaims them when the tree ends. Its write paths already read each old row's owner, blob and charge
 once under their lock; the charge was unused, waiting for this ADR.
 
-## Rulings (Chris, 2026-11-05)
+## Questions decided
 
-| | Question | Options | Ruling |
+| | Question | Options | Choice |
 |---|---|---|---|
 | Q1 | What a verb's in-flight check counts | A: committed holdings only. B: committed, plus the tree's net change, plus the bytes it wrote through and then superseded, until the call ends. C: every byte the tree wrote through. D: net only | **B** (D3) |
-| Q2 | Process isolation before this lands | (a) keep #227's fail-closed `503`. (b) an interim storage allowance handed from parent to worker. (c) let workers write unmetered | (b) is not merged; (a) stays until this lands; this removes it (D6) |
+| Q2 | Process isolation before this lands | (a) keep #227's fail-closed `503`. (b) an interim storage allowance handed from parent to worker. (c) let workers write unmetered | neither (b) nor (c); (a) does not apply with the cap in the store (D6) |
 | Q3 | Who a data-plane binary `PUT` is charged to | the writer, or the object's `$owner` | **the owner** (D1) |
 | Q4 | JSON attribute bytes | count them now, or leave them bounded by 1 MiB times the object cap | **uncounted**; a post-release follow-up issue |
 
@@ -229,28 +219,25 @@ The check only refuses, so the capability never exceeds the caller's authority.
 
 ## Consequences
 
-- Overwrites and deletes free storage quota; restarts and extra nodes no longer reset or multiply
-  it; binary writes under process isolation work with a cap set.
+- Overwrites and deletes free storage quota; restarts and extra nodes do not reset or multiply it; binary
+  writes under process isolation work with a cap set.
 - A writer can be refused because the object's owner is full.
-- A malformed `RESTACT_QUOTA_STORAGE_BYTES` now refuses boot.
+- A malformed `RESTACT_QUOTA_STORAGE_BYTES` refuses boot.
 - A binary write that changes an owner's bytes leaves the PostgreSQL fast path and locks that
   owner's counts row (a hot row for a busy owner); on the filesystem it rewrites the counts file.
 - `Store` gains `storage_cap` and `owner_stored_bytes`, no defaults; the executor's storage-meter
   methods and the in-memory tally are deleted.
-- ADR-0151's consequence "quota is not credited" no longer holds.
 - The embedding API's binary writes are capped.
 
 ## Channel reach
 
 - **HTTP API.** A binary `PUT`, and an action whose verb calls `set-bytes` or `set-bytes-at`, can
-  answer `429 quota` by the owner's holdings; an overwrite no longer trips it; binary writes under
-  process isolation no longer answer `503`. No route, header, status, code or discovery member
-  changes.
+  answer `429 quota` by the owner's holdings; an overwrite does not trip it; binary writes under process
+  isolation work. No route, header, status, code or discovery member changes.
 - **`restact mcp` bridge.** No change: it forwards problem responses as tool errors. The host's
   `/mcp` facet runs through the same executor.
-- **`plugins/`.** The config cheat-sheet's storage row (no longer per node), the `429` row of
-  `error-codes.md`, and the quota note in `objects.md`; then `make plugins-sync` and
-  `make plugins-check`.
+- **`plugins/`.** The config cheat-sheet's storage row, the `429` row of `error-codes.md`, and the quota
+  note in `objects.md`; then `make plugins-sync` and `make plugins-check`.
 - **Downstream.** Embedder docs that describe the variable as a meter need a wording update.
 
 ## Residual risk
@@ -271,18 +258,6 @@ The check only refuses, so the capability never exceeds the caller's authority.
   ADR-0129 R7.
 - **R7, legacy ownerless rows** are not charged.
 - **R8, double payment.** One owner pays twice for identical bytes at two paths, by design.
-
-## Testing
-
-Store tests on all three stores: the charge table (Rust and SQL), create, overwrite, delete,
-dedup, the cap and its exact boundary, a shrinking write over the cap, whole-batch refusal, reown,
-the race at the cap (two Fs handles, two PostgreSQL connections), the Fs rebuild from a missing,
-tampered or old-format file, migration 0018's seed with an older node's insert, the fast path, and
-ADR-0151's lock-order harness with size-changing writes. Host tests on both executor backends for
-each D3 and D4 case (including composition crediting a base once and a discarded frame), the
-configuration values, and the worker hand-over. `scripts/binary-test.sh`, `scripts/quota-test.sh`
-(both backends, restart on one data directory) and `scripts/postgres-test.sh` (trip on one node,
-refused on the other, freed by a delete there).
 
 ## References
 

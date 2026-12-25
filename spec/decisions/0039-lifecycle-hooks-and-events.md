@@ -6,14 +6,14 @@ summary: >-
 ---
 # ADR-0039 — Lifecycle hooks and event subscriptions (implementing ADR-0014)
 
-Amended by [ADR-0196](0196-lent-authority-runs-only-owner-written-code.md): a hook's composed verbs run only code their owners wrote with full authority.
-Amended by [ADR-0197](0197-lent-authority-reaches-only-owners-its-lender-chose.md): a hook's composed verbs also reach only the lender's own verbs and the owners its hook verb pinned for its exact edges.
+See also [ADR-0196](0196-lent-authority-runs-only-owner-written-code.md): a hook's composed verbs run only code their owners wrote with full authority.
+See also [ADR-0197](0197-lent-authority-reaches-only-owners-its-lender-chose.md): a hook's composed verbs also reach only the lender's own verbs and the owners its hook verb pinned for its exact edges.
 
-Amended by [ADR-0143](0143-sse-replay-stops-at-deletion.md): onDelete is recorded inside the delete's critical section, before the store delete.
-Amended by [ADR-0157](0157-binary-writes-fire-hooks-and-events.md): a binary write fires the hooks and the lifecycle event like any other write.
-Amended by [ADR-0158](0158-sse-replay-authorization-floor.md): replay and late delivery stop at the object's last authorization change.
+See also [ADR-0143](0143-sse-replay-stops-at-deletion.md): onDelete is recorded inside the delete's critical section, before the store delete.
+See also [ADR-0157](0157-binary-writes-fire-hooks-and-events.md): a binary write fires the hooks and the lifecycle event like any other write.
+See also [ADR-0158](0158-sse-replay-authorization-floor.md): replay and late delivery stop at the object's last authorization change.
 
-Amended by [ADR-0156](0156-deletion-floor-beyond-replay.md): onCreate and onChange are recorded inside the write's critical section, and with `RESTACT_DISABLE_EVENTS` set a delete still records its onDelete when the event history persists.
+See also [ADR-0156](0156-deletion-floor-beyond-replay.md): onCreate and onChange are recorded inside the write's critical section, and with `RESTACT_DISABLE_EVENTS` set a delete still records its onDelete when the event history persists.
 
 Later extensions: a hook paused by an operator reown is not fired, and resolution stops at it rather than unmasking an ancestor's hook ([ADR-0111](0111-ownership-is-fixed-admin-reown.md) D4); a stamped hook is skipped once its delegation no longer allows it, and hook code is owner-only ([ADR-0109](0109-delegated-tokens.md) D6(c)); SSE frames always carry a `data:` line ([ADR-0066](0066-sse-frame-must-always-carry-a-data-line.md)); cursorless subscribe replay is clarified by [ADR-0096](0096-sse-cursorless-subscribe-replay.md); schedules and registered subscriptions are [ADR-0045](0045-schedules-and-subscriptions.md). [ADR-0120](0120-event-and-hook-integrity.md) skips a hook whose registrant cannot read the object (D8), refuses the lifecycle names to `event.publish` (D1), and adds a host-set `$publisher` member to every event's data (D3 to D5); the hook payload itself is unchanged.
 
@@ -39,7 +39,7 @@ The host defines only these three. They fire on ANY object write: a data-plane `
 
 - **Hooks are reserved actions.** A deploy of a hook name with `kind=function` is refused (`400 invalid-input`, "must be an action"), mirroring the accessor kind gate ([ADR-0031](0031-object-policy-inheritance-accessors.md)).
 - **Discovery.** A hook verb's descriptor carries `role: "lifecycle-hook"`; the x-restact schema pins `kind: action` for that role.
-- **Payload.** The host frames `{"event","object","subject"}` as the verb input. The payload is informational, not a trust signal: a hook is also an ordinary, directly-invokable action (`POST /v1/<obj>:onChange`), so it MUST NOT treat `event` as proof a mutation occurred.
+- **Payload.** The host frames `{"event","object","subject"}` as the verb input. The payload is informational, not a trust signal: a hook is also an ordinary, directly-invokable action (`POST /act/<obj>:onChange`), so it MUST NOT treat `event` as proof a mutation occurred.
 - **Registrant authority (the crux).** A hook has no request caller of its own. It runs as the hook verb's **owner**, captured at deploy time, charged to the owner's tenant quota, with the owner's identity and `object` capabilities. The triggering subject rides in the payload as information only. A visitor who triggers a hook cannot make it do anything the owner could not, and the writer's identity and data never reach hook code, which closes the confused-deputy exfiltration a caller-authority hook would have. This generalizes runs-as-caller ([ADR-0008](0008-execution-identity-runs-as-caller.md)) to runs-as-**initiator**.
 - **Execute policy.** The firing goes through the normal `Executor::invoke` path: fuel/epoch/memory limits, the owner's quota and the hook's own execute policy all apply. The execute check runs against the synthesized registrant (subject-only), never the writer, so the policy cannot select which writers trigger the hook: it is not a trigger filter, and a role/group/scope matcher the registrant cannot satisfy stops the hook firing for everyone. New verbs are owner-only ([ADR-0108](0108-verbs-private-by-default.md)), which the registrant satisfies.
 - **Synchronous and best-effort.** Hooks fire inside the triggering request after the primary effect persisted. A hook trap, quota exhaustion or authorization failure is logged to stderr and swallowed; the triggering caller still gets its `2xx`. A policy the registrant fails therefore yields silent non-firing.
@@ -52,9 +52,9 @@ The host defines only these three. They fire on ANY object write: a data-plane `
 
 ### 2. Event subscriptions (`event-subscriptions`)
 
-A gated capability interface **`event`** (`publish(topic, name, data)`) lets a verb emit a named event on a topic, where a topic is an object path ([ADR-0014](0014-events-triggers-scheduling.md)). The host appends it to a bounded per-topic ring buffer and fans it out to live subscribers. Publishing is gated like `compose`/`object` (a `CapSet` bit, granted by default to source-language verbs, attenuable) and charged to the publisher's quota. Independently of any hook, the host auto-publishes `{event, object, subject}` on every object write (data plane or capability) while events are enabled; a hook firing publishes nothing itself.
+A gated capability interface **`event`** (`publish(topic, name, data)`) lets a verb emit a named event on a topic, where a topic is an object path ([ADR-0014](0014-events-triggers-scheduling.md)). The host appends it to a bounded per-topic ring buffer and fans it out to live subscribers. Publishing is gated like `compose`/`object` (a `CapSet` bit, held only when the deploy sends `event=allow`, [ADR-0205](0205-event-llm-webhook-need-an-explicit-allow.md); attenuable) and charged to the publisher's quota. Independently of any hook, the host auto-publishes `{event, object, subject}` on every object write (data plane or capability) while events are enabled; a hook firing publishes nothing itself.
 
-**Client push is SSE on the topic path.** A `GET /v1/<topic>` with `Accept: text/event-stream` returns a `text/event-stream` instead of the JSON representation. Subscribing requires **read access to the topic object**, so you cannot tail an object you cannot see. The stream replays the ring buffer (honoring `Last-Event-ID`), then live-tails with periodic keep-alives, and is exempt from the outer request timeout. Events are in-memory by default; `RESTACT_DISABLE_EVENTS` turns eventing off. `RESTACT_DURABLE_EVENTS=1` persists a bounded global log so SSE replay survives a restart (on PostgreSQL the log is always durable, [ADR-0050](0050-postgres-active-active-backend.md)). `?scope=subtree` is [ADR-0083](0083-targeted-live-view-invalidation.md).
+**Client push is SSE on the topic path.** A `GET /act/<topic>` with `Accept: text/event-stream` returns a `text/event-stream` instead of the JSON representation. Subscribing requires **read access to the topic object**, so you cannot tail an object you cannot see. The stream replays the ring buffer (honoring `Last-Event-ID`), then live-tails with periodic keep-alives, and is exempt from the outer request timeout. Events are in-memory by default; `RESTACT_DISABLE_EVENTS` turns eventing off. `RESTACT_DURABLE_EVENTS=1` persists a bounded global log so SSE replay survives a restart (on PostgreSQL the log is always durable, [ADR-0050](0050-postgres-active-active-backend.md)). `?scope=subtree` is [ADR-0083](0083-targeted-live-view-invalidation.md).
 
 ## Alternatives considered
 
@@ -66,6 +66,6 @@ A gated capability interface **`event`** (`publish(topic, name, data)`) lets a v
 
 ## Consequences
 
-- Advertised in discovery (`lifecycle-hooks`, `event-subscriptions`), enumerated in `featureToken` (`openapi/x-restact-extension.schema.json`), suppressible so a host can prove the optional-feature contract, and gated in the conformance suite (`OPT/HOOK-*`, `OPT/EVENT-SSE`). The reserved `events` umbrella token is superseded by the two granular tokens and no longer advertised.
+- Advertised in discovery (`lifecycle-hooks`, `event-subscriptions`), enumerated in `featureToken` (`openapi/x-restact-extension.schema.json`), suppressible so a host can prove the optional-feature contract, and gated in the conformance suite (`OPT/HOOK-*`, `OPT/EVENT-SSE`). The reserved `events` umbrella token is superseded by the two granular tokens and is not advertised.
 - The draft's authorization section and `concepts.md` carry the hook case (registrant authority, cost to registrant).
 - Interaction-style hooks beyond the three are out of scope.

@@ -1,26 +1,25 @@
 ---
-status: proposed
+status: accepted
 amends: [115]
 summary: >-
-  An extension may narrow the core freely and relax it only at the eight extension points (E1, E2, E4 to
-  E7, E9, E10) the core lists, and only while its token is advertised. Its requirements bind servers
+  An extension may narrow the core freely and relax it only at the eleven extension points (E1, E2, E4 to
+  E7, E9 to E13) the core lists, and only while its token is advertised. Its requirements bind servers
   that advertise its tokens and every server that offers a feature or mechanism it defines. Two named
   rules also bind a server that implements a feature without advertising it. No feature token.
 ---
 # ADR-0142 — The extension rule: narrow freely, relax only at the core's extension points (amends ADR-0115 Decision 4)
 
-**Status.** Proposed 2026-11-03. **Origin.** restact/restact#40, decision D1 of the spec split. The spec
-text is the core draft's "Extension specifications" section on the split branch (restact/restact#64).
+**Status.** Accepted. **Origin.** restact/restact#40, decision D1 of the spec split. The spec
+text is the core draft's "Extension specifications" section (restact/restact#64).
 **Feature token:** none.
 
 **What this ADR amends**
 
 - [ADR-0115](0115-restact-naming-restactd-spec-split-extensions.md) Decision 4 (extension model): an
-  extension no longer "must not change core behavior". It may add requirements and refusals while its
-  token is advertised, and it may relax a core requirement only at a listed extension point. Gating
-  now also reaches every server that offers what an extension defines, not only advertisers. The rest of
-  Decision 4 stands: registration under Specification Required, no redefining of core tokens, fields or
-  media types, advertisement in discovery, and a client MUST NOT assume an unadvertised extension.
+  extension may add requirements and refusals while its token is advertised, and it may relax a core requirement only
+  at a listed extension point. Gating also reaches every server that offers what an extension defines, not only
+  advertisers. The rest of Decision 4 stands: registration under Specification Required, no redefining of core tokens,
+  fields or media types, advertisement in discovery, and a client MUST NOT assume an unadvertised extension.
 - [ADR-0114](0114-presentation-verbs-normative.md) is unchanged. Presentation's client rendering rules
   still apply to every UI document, advertised or not; that was Decision 4's carve-out and it stays.
 
@@ -44,16 +43,17 @@ under the old rule would make the extensions non-conforming.
 
 1. **An extension may narrow the core freely.** While a server advertises an extension's token, the
    extension MAY add requirements for that server, including refusals of requests the core defines.
-2. **It relaxes the core only at an extension point.** The core lists eight: E1 an operator act that
-   reassigns an owner; E2 invocations the server starts with no request caller, under the registrant's
-   subject alone; E4 withdrawing a runs-as-owner opt-in by an E1 act; E5 a meaning for a `null` member
-   of a `PUT`; E6 the policy for an object with no `$policy` of its own; E7 serving a data-plane
-   method other than by reading or writing stored data; E9 an `identity` value other than the
-   runs-as-caller principal; E10 a path deeper than a verb property. E3 (credential bounds) and E8
-   (coupling the verb and data planes) are retired and not reused, so the numbers keep their gaps:
-   tightening a credential is narrowing, which Decision 1 already allows, and the core lets any server
-   couple the planes. The list is closed. A new point is a change to the core, which needs a
-   maintainer's approval like any change to the standard. An extension relaxes at a point only while
+2. **It relaxes the core only at an extension point.** The core lists eleven: E1 an operator act that
+   reassigns an owner; E2 invocations the server starts with no request caller, under the registrant's subject
+   alone; E4 withdrawing a runs-as-owner opt-in by an E1 act; E5 a meaning for a `null` member of a `PUT`; E6
+   the policy for an object with no `$policy` of its own; E7 serving a data-plane method other than by reading
+   or writing stored data; E9 an `identity` value other than the runs-as-caller principal; E10 a path deeper
+   than a verb property; E11 how an endpoint that carries another protocol's messages answers a refusal; E12 a
+   verb's own response, its status and content; E13 the principal an invocation's compute cost is attributed
+   to. E3 (credential bounds) and E8 (coupling the verb and data planes) are retired and not reused, so the
+   numbers keep their gaps: tightening a credential is narrowing, which Decision 1 already allows, and the
+   core lets any server couple the planes. The list is closed. A new point is a change to the core, which
+   needs a maintainer's approval like any change to the standard. An extension relaxes at a point only while
    its token is advertised.
 3. **Whom an extension binds.** Its requirements on a mechanism one of its tokens covers bind a server
    that advertises that token. A server that offers anything the extension defines (an endpoint, a verb, a
@@ -64,8 +64,10 @@ under the old rule would make the extensions non-conforming.
    leaves out the token is still bound by:
    - the rules the Delegation draft sets for a server that implements delegated tokens without
      advertising `delegated-tokens`;
-   - the rule that a server implementing targeted invalidation without advertising
-     `targeted-invalidation` emits neither `Restact-Read-Set` nor `Restact-Read-Set-Coarse`.
+   - the rule that a server implementing targeted invalidation or webhook verification without
+     advertising that feature's token (`targeted-invalidation` or `webhook-verification`) emits none of
+     the response header fields that feature defines (`Restact-Read-Set` and `Restact-Read-Set-Coarse`,
+     or `Restact-Webhook-Replay`).
 
    The clause names these two and no more. The core makes a third, related rule itself: a server that
    does not advertise `delegated-tokens` MUST refuse with `401` every bearer credential whose `aud`
@@ -96,10 +98,7 @@ under the old rule would make the extensions non-conforming.
 - Whether a server that implements delegated tokens or targeted invalidation leaves out the token cannot be seen from
   outside by asking discovery. A black-box suite can still probe each rule's effect: send a bearer credential with the
   reserved `aud`, and look for the two read-set header fields. Review of the text checks each use of an extension point.
-- restactd falls short of three of these rules today, tracked in restact/restactd#963: its OIDC path accepts a
-  bearer whose `aud` holds `restact-delegated` on a host that does not advertise `delegated-tokens`, and the
-  read-set headers and the hook names do not yet meet the reservations. The rest of what the extensions require is
-  behavior it already has.
+- restactd meets these rules (restact/restactd#963).
 
 ## Channel reach
 

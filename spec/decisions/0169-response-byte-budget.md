@@ -12,11 +12,10 @@ summary: >-
 
 **Status.** Accepted 2026-11-12 by Chris Byrd.
 
-- **Rulings.** The acceptance (a byte bound, not a time bound; no minimum read rate) is the maintainer's ruling in
-  the ADR-0166 review. The scope (the smallest change that closes the flaw) is the maintainer's ruling of
-  2026-11-12.
-- **Amends ADR-0166.** D5 said readers that are slow but keep moving are bounded neither in time nor in bytes; they
-  are now bounded in bytes. The accept loop also sets the send buffer of every accepted socket.
+- **Rulings.** The acceptance (a byte bound, not a time bound; no minimum read rate) comes from the ADR-0166 review. The
+  scope is the smallest change that closes the flaw.
+- **Amends ADR-0166.** Readers that are slow but keep moving (D5 there) are bounded in bytes. The accept loop also sets
+  the send buffer of every accepted socket.
 - **Amends ADR-0159, residual 2 only.** An `onDelete` read set held for live subscribers is now bounded by the
   live window (D5), not by the channel capacity. No ADR-0159 decision changes: the replay ring still never holds
   a read set.
@@ -159,8 +158,7 @@ its charge ends at the response head.
   - **Boot** logs both values (`response budget: N bytes` or `off`, and the send-buffer line of D6). It warns when either is off, and when the budget is on while `RESTACT_MAX_INFLIGHT=0`
     or `RESTACT_REQUEST_TIMEOUT_MS=0` leaves an unsafe wait unbounded.
   - The isolation worker never reads them.
-  - The live window has no switch of its own. Its worst case is far below today's channels. It holds up to W while
-    events flow, whoever reads, where today's channels hold nothing once every reader has caught up.
+  - The live window has no switch of its own. It holds up to W while events flow, whoever reads.
 - **D9 — Both executors, every store.**
   - The layer, the SSE path and the live window run in the parent.
   - A verb's output crosses the worker pipe and is charged there as in process. A worker's events are published
@@ -254,9 +252,8 @@ A node holds at most:
   until a waiter's deadline frees a slot, as they already do behind slow request bodies. ADR-0166's probe listener
   stays exempt.
 - A function verb whose output is refused does its work again on retry.
-- A live SSE subscriber that falls further behind than the live window gets a `gap`. Today it could lag up to 256
-  events of its own channel. A node-wide event flood can therefore cause gaps on any topic, as it already evicts
-  the replay rings such a subscriber would resume from.
+- A live SSE subscriber that falls further behind than the live window gets a `gap`. A node-wide event flood can
+  therefore cause gaps on any topic, as it already evicts the replay rings such a subscriber would resume from.
 - An `onDelete`'s read set stays in memory until the live window lets it go, not until the last subscriber reads
   it.
 - A client far from a directly exposed node downloads large bodies more slowly. Behind a nearby proxy nothing
@@ -307,11 +304,9 @@ A node holds at most:
 
 ## A lag gap carries no count
 
-Accepted 2026-11-18 by Chris Byrd, including the trim gap.
-
-**The leak.** A live stream's `gap` told the subscriber how many events the bus let go of for its receiver
-(`RecvError::Lagged(n)`, or the count of rows the PostgreSQL log trimmed before this node read them). That count
-includes events the stream would have withheld:
+**The leak.** A count, in a live stream's `gap`, of the events the bus let go of for its receiver
+(`RecvError::Lagged(n)`, or the rows the PostgreSQL log trimmed before this node read them) includes events the
+stream would withhold:
 
 - On an exact topic, events published after the subscriber lost read. A subscriber narrowed out of a topic could stop
   polling and learn how many events were published there while it was shut out.
@@ -322,24 +317,25 @@ includes events the stream would have withheld:
 
 **Decision.** A gap a live stream emits because it fell behind, or because the shared log was trimmed past this node's
 cursor, carries only the host's stamp: no `missed`. This holds for the exact-topic and subtree lag gaps and for the
-trim gap (`EventBus::signal_gap` no longer takes a count). The Events draft makes `missed` optional, so no standard
+trim gap (`EventBus::signal_gap` takes no count). The Events draft makes `missed` optional, so no standard
 change. A client's response to any gap is unchanged: refetch, or reconnect with `Last-Event-ID`. The count still goes
 to the operator: the dropped-events metric records it, and the PostgreSQL drain logs up to how many rows were trimmed.
 
-**Extension: no gap carries a count, the open-time replay gap included.** Accepted 2026-11-18 by Chris Byrd.
+**Extension: no gap carries a count, the open-time replay gap included.**
 
-A resume that finds events evicted from the ring or trimmed from the log was told how many. That figure is an upper
-bound, not an exact count, and its terms reach events the authorization floor hid:
+A count, at a resume, of the events evicted from the ring or trimmed from the log is an upper bound, not an exact
+count, and its terms reach events the authorization floor hides:
 
-- The in-process ring added every eviction since the topic's last deletion that it no longer tracks, wherever it sits
+- The in-process ring would add every eviction since the topic's last deletion that it does not track, wherever it sits
   relative to the cursor, and the distance from the cursor to the bus-wide drop watermark.
-- The PostgreSQL log added every row of the topic trimmed since its last deletion, and the distance to the cluster-wide
+- The PostgreSQL log would add every row of the topic trimmed since its last deletion, and the distance to the
+  cluster-wide
   marks floor.
 
 A subscriber that resumes at the floor, or shortly after it, can read those terms as how many events were published
 on the topic while it could not read it. The Events draft forbids counting an event the floor hides in a gap's
-`missed`, and no cursor choice makes these terms exact. ADR-0158 already drops the count when the floor is above the
-cursor, so only a cursor at or above the floor received the figure.
+`missed`, and no cursor choice makes these terms exact. ADR-0158 drops the count when the floor is above the
+cursor, so only a cursor at or above the floor would receive the figure.
 
 The extension sends every gap as the host's stamp alone: the exact-topic and subtree lag gaps, the trim gap, the floor
 gap and the open-time replay gap. `missed` stays optional in the draft, which this host never sends. The bus and the
@@ -348,7 +344,7 @@ and how many are sent for one run are unchanged. A client's response is the same
 refetch, or reconnect with `Last-Event-ID`. The operator still sees counts of lag and trim gaps, in the dropped-events metric and in the
 PostgreSQL drain's log line. The replay gap's figure is computed nowhere.
 
-This holds on every backend (Chris, 2026-11-18).
+This holds on every backend.
 
 ## References
 

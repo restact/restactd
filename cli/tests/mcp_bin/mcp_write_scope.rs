@@ -5,9 +5,10 @@
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
+use crate::kill_on_drop::{KillOnDrop, SpawnOwned as _};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
-use std::process::{Child, Command, Stdio};
+use std::process::{Command, Stdio};
 use std::sync::mpsc::{self, Receiver};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -214,17 +215,10 @@ fn plain_verbs() -> Value {
 // ---------------------------------------------------------------- the bridge, on stdio
 
 struct Session {
-    child: Child,
+    _child: KillOnDrop,
     stdin: std::process::ChildStdin,
     rx: Receiver<Value>,
     next: u64,
-}
-
-impl Drop for Session {
-    fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
-    }
 }
 
 fn bridge_command(envs: &[(&str, &str)]) -> Command {
@@ -239,7 +233,7 @@ impl Session {
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
-            .spawn()
+            .spawn_owned()
             .expect("spawn restact mcp");
         let stdin = child.stdin.take().unwrap();
         let stdout = BufReader::new(child.stdout.take().unwrap());
@@ -253,7 +247,7 @@ impl Session {
                 }
             }
         });
-        let mut s = Session { child, stdin, rx, next: 0 };
+        let mut s = Session { _child: child, stdin, rx, next: 0 };
         s.rpc(
             "initialize",
             json!({"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "scope", "version": "0"}}),
@@ -607,17 +601,10 @@ fn an_anonymous_call_carries_the_configured_scope_too() {
 // ---------------------------------------------------------------- Streamable HTTP and several hosts
 
 struct Listening {
-    child: Child,
+    _child: KillOnDrop,
     port: u16,
     sid: String,
     next: u64,
-}
-
-impl Drop for Listening {
-    fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
-    }
 }
 
 fn post(port: u16, token: &str, sid: Option<&str>, body: &Value) -> (String, String) {
@@ -649,9 +636,13 @@ impl Listening {
         let listen = format!("127.0.0.1:{port}");
         let mut all = envs.to_vec();
         all.push(("RESTACT_MCP_LISTEN", listen.as_str()));
-        let child =
-            bridge_command(&all).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn().unwrap();
-        let mut l = Listening { child, port, sid: String::new(), next: 1 };
+        let child = bridge_command(&all)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn_owned()
+            .unwrap();
+        let mut l = Listening { _child: child, port, sid: String::new(), next: 1 };
         let init = json!({"jsonrpc":"2.0","id":0,"method":"initialize","params":{
             "protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"scope","version":"0"}}});
         let deadline = Instant::now() + Duration::from_secs(20);

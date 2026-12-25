@@ -8,7 +8,8 @@ summary: >-
 ---
 # ADR-0207 — Declared query parameters on verb calls; undeclared names are refused (restactd#2206)
 
-**Status.** Accepted 2026-12-20. Nathan Byrd ruled the design on 2026-12-17 (restact/restact#289, merged as restact/restact#337), the `wit/` change on 2026-12-19 (exactly `query` and `query-all` on `interface request`), and the x-restact schema additions of D12 and the defaults of D9 to D11 on 2026-12-20. · **Date:** 2026-12-20 · **Amends:** ADR-0161
+**Status.** Accepted 2026-12-20. The design is restact/restact#289 and #337; the `wit/` change is exactly `query` and `query-all` on
+`interface request`. · **Date:** 2026-12-20 · **Amends:** ADR-0161
 (the HTTP verb's request interface and deployment parameters), ADR-0024 and ADR-0025 (the runners' `request` object), ADR-0036
 (the SDK `http` feature) · **Feature token:** `verb-http-query` (depends on `verb-http-handler`); the core refusal needs none ·
 **Driven by:** restactd#2206, restact/restact#289, restact/restact#337 · **Relates to:** restactd#2255 (the same rule on the
@@ -85,7 +86,7 @@ in `check_record`, so a later `verify` redeploy is refused too. The detail says 
 
 **D8. Accessors.** A deployed accessor may declare the listing's names but not a name the server answers before it picks an accessor
 (`meta`, `raw`, `scope`, `after`; `PRE_DISPATCH_NAMES`, shared with restactd#2255). A dispatched HTTP accessor reads its declared
-names. The object path's own rule is ADR-0216. *(Amended 2026-12-23 by ADR-0216.)* `scope` and `after` are refused on an accessor name
+names. The object path's own rule is ADR-0216. `scope` and `after` are refused on an accessor name
 even when events are off.
 
 **D9. Token and switch.** `verb-http-query` is advertised exactly when `verb-http-handler` is, and `RESTACT_VERB_HTTP_HANDLERS=off`
@@ -106,7 +107,7 @@ declaration on every verb tool (a `*`-only verb's tool offers none but takes one
 where the tool offers it, and a verb whose own input schema names `__query` and whose tool offers none gets it as its own input
 (listed with a warning). An empty-name or `=x` pair is refused as undeclared.
 
-**D12. Schema.** Three additions to `openapi/x-restact-extension.schema.json`, approved 2026-12-20: `verb-http-query` in
+**D12. Schema.** Three additions to `openapi/x-restact-extension.schema.json`:  `verb-http-query` in
 the feature enum, `httpVerb.requestQuery` (an array of at most 17 strings, 16 names plus `*`), and the rule that the token implies
 `verb-http-handler`.
 

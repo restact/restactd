@@ -9,16 +9,16 @@ summary: >-
 ---
 # ADR-0043 — `*:<verbName>` compose-call patterns (dynamic dispatch targets)
 
-Amended by [ADR-0197](0197-lent-authority-reaches-only-owners-its-lender-chose.md): under lent authority a pattern edge reaches only the lender's own verbs, and an exact edge's owner is recorded when the caller is written.
+See also [ADR-0197](0197-lent-authority-reaches-only-owners-its-lender-chose.md): under lent authority a pattern edge reaches only the lender's own verbs, and an exact edge's owner is recorded when the caller is written.
 
 
 ## Context
 
 A verb's declared call graph (`?calls=`, `DeployedVerb.allowed_calls`) is an exact-name allowlist,
-checked deny-by-default at every `compose.invoke`. That makes *dynamic* dispatch inexpressible: the
-a dispatcher must ask a **caller-chosen** destination's `:accept` before moving
+checked deny-by-default at every `compose.invoke`. That makes *dynamic* dispatch inexpressible: a
+dispatcher must ask a **caller-chosen** destination's `:accept` before moving
 anything in, but it cannot declare every possible destination route up front. A client-side
-convention (the SPA asks `GET /v1/<dest>:accept` first) is skipped by a rogue client, so the check
+convention (the SPA asks `GET /act/<dest>:accept` first) is skipped by a rogue client, so the check
 must live verb-side.
 
 ## Decision
@@ -58,10 +58,10 @@ a fixed verb name (the name follows the deployable-verb grammar `[a-z][a-zA-Z0-9
 - Coverage: conformance `COMPOSE/PATTERN-RAO` gated on `compose-patterns`, plus the host's unit and
   HTTP tests.
 
-## Amendment (2026-11-17, restact/restact#136): an edge's kind is recorded when the caller is written
+## An edge's kind is recorded when the caller is written (restact/restact#136)
 
 The core draft fixes each edge's kind when the caller's record is written, not at each call. Resolving the callee
-on every call let whoever could redeploy a callee turn an action's declared call to a function into a side-effecting
+on every call would let whoever can redeploy a callee turn an action's declared call to a function into a side-effecting
 call, with no change by the caller's deployer.
 
 - **Recording.** `DeploymentRecord.action_calls` lists the declared edges recorded as action calls; every other edge is

@@ -36,10 +36,10 @@ interception mechanism:
 - **Bare-path → accessor dispatch is OPTIONAL and server-selected.** A host MAY dispatch
   `GET /pet/dog` to a defined `:get`; it is not mandated, and a host that dispatches MUST
   advertise it in discovery. The reference host dispatches by default
-  (`RESTACT_ACCESSOR_DISPATCH`, set `off` to disable) — changed by
-  [ADR-0031](0031-object-policy-inheritance-accessors.md); that is safe because a deployed
-  `get`/`list` accessor is a function. The accessor set was extended by
-  [ADR-0037](0037-set-list-accessors.md).
+  (`RESTACT_ACCESSOR_DISPATCH`, set `off` to disable;
+  [ADR-0031](0031-object-policy-inheritance-accessors.md)). That is safe because a deployed
+  `get`/`list` accessor is a function. [ADR-0037](0037-set-list-accessors.md)
+  adds to the accessor set.
 
 ## Rationale
 

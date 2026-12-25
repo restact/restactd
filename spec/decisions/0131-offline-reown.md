@@ -9,10 +9,8 @@ summary: >-
 ---
 # ADR-0131 — Offline reown: `restactd reown` (restact#392)
 
-Amended by [ADR-0158](0158-sse-replay-authorization-floor.md): an offline reown records the replay mark from the store.
-
-Proposed 2026-10-27; accepted 2026-10-27, with residual risk 2 made a refusal (D5). Not
-implemented. Driven by restact#392, the offline half; the audit half is
+Proposed 2026-10-27; accepted 2026-10-27, with residual risk 2 made a refusal (D5). Driven by restact#392, the offline
+half; the audit half is
 ADR-0124 D1's `restactd audit ancestry`. Amends ADR-0111 (a second, local door to D3's recovery that
 `RESTACT_ADMIN_REOWN` does not gate, and the provenance subject it records; D1, D6), ADR-0124 (its
 list of commands; D1) and ADR-0125 D1 (a dry run reads without the lock; D3). It uses ADR-0125 D4's
@@ -98,7 +96,7 @@ A new module, `host/src/reown.rs`, holds everything both doors share. Neither do
    object's lock, reload, re-check `$owner == from`, `$owner := to`, the provenance stamp and the
    write through `put_attrs_owner_move`, which moves ADR-0129's count with the owner. It returns
    whether it moved the object. This is the only object owner write in the host, and both doors use it.
-5. `run(env, request, progress, on_item)` is today's `reown_blocking` without the `AppState`: verbs
+5. `run(env, request, progress, on_item)` is `reown_blocking` without the `AppState`: verbs
    then objects, each sorted, every verb inside `management::verb_section`, the secret-mount skip,
    dry-run counting, and `Progress` updated item by item. `on_item` is called after each item
    commits (or is selected, on a dry run). The command prints from it; the handler passes a no-op.
@@ -134,10 +132,6 @@ pub(crate) fn run(env: &Env<'_>, req: &ReownRequest, progress: &mut Progress,
 `admin_reown.rs` keeps what only HTTP has: the gates, authentication, the operator match, the
 blocking task with its span, the panic catch and the `tracing` call that writes the audit line.
 
-The extraction lands first, as a change with no observable effect: `admin_reown_tests.rs`,
-`adr0111_reown_log_lines.rs`, `object-binding-test.sh` and the conformance suite pass unchanged on
-both executor backends. The command does not land before the extraction.
-
 ### D3. The filesystem store
 
 The checks run in this order, and each runs before anything after it:
@@ -169,9 +163,8 @@ the change to ADR-0125 D1, which has every offline command hold the lock.
 
 ### D4. PostgreSQL: one more node
 
-Recommended, and decided here unless the maintainer rules otherwise: the command runs beside live servers
-with no flag. It connects as a process-isolation worker does (`pg::connect_worker`: no migrations,
-separate query and lock pools), and to the cluster it is one more node.
+The command runs beside live servers with no flag. It connects as a process-isolation worker does
+(`pg::connect_worker`: no migrations, separate query and lock pools), and to the cluster it is one more node.
 
 - Each object step takes the advisory locks every node's object writes take
   (`PgCoordinator::with_locks`), so a live data-plane write and the move serialize per object, and
@@ -205,6 +198,8 @@ store the change goes live when a server next starts on the directory and loads 
 registry is running before then, and the in-process coordinator's notification does nothing. On
 PostgreSQL each node applies it when it reloads the route; until then a node can still resolve a
 hook or run an elevated verb from its old entry, the same window as a peer reown.
+
+An offline reown records the event replay mark from the store ([ADR-0158](0158-sse-replay-authorization-floor.md)).
 
 An object changes only in `$owner` and `$provenance`. No hook fires and no event is published.
 Schedules, subscriptions, grants, sub-tokens, explicit `sub:` entries and byte tallies stay where
@@ -390,68 +385,6 @@ are untouched, and ownership is still fixed on both planes (ADR-0111 D1).
    provider issue `restactd:reown`, whose own writes would then read as an offline move. Such an
    operator can reserve the prefix with `RESTACT_RESERVED_SUBJECT_PREFIXES=restactd:`. Provenance
    decides nothing, so the cost is a misleading display.
-
-## Testing
-
-Tests come first. Engine cells go in a new `host/src/tests/reown_tests.rs`, command cells in a new
-`host/tests/cli_reown_392.rs` that drives the built binary on its own port block (the audit tests
-hold 9318 to 9320). PostgreSQL cells are named `pg_*`, fail under `RESTACT_TEST_REQUIRE_PG=1`, and
-join the CI PostgreSQL leg's filter. Seeding uses a real host with HS256 auth, and every host-side
-step runs under both executor backends.
-
-- Engine: the selection table moved from the handler tests; `run` with a recording verb mover
-  (order, the slot skip, dry-run counts, `on_item` only after a commit); `move_object_owner` skips
-  an object whose owner changed under the lock; each `reown_verb_record` outcome; a store failing
-  on its nth write stops the run with the counts done and the audit text `(stopped part-way)`.
-- Refusals: each ADR-0111 D3 refusal gives `400` on HTTP and exit 2 here with the same reason; a
-  missing `--path`, no `--yes` off a terminal, no store, a URL on a build without PostgreSQL and a
-  directory that is not a store root each exit 2 and leave the directory byte-identical.
-- Lock and marker: with a server running the command exits 6, and the server keeps answering
-  `/healthz` with its store unchanged; another command's lock exits 6; a filesystem that cannot
-  lock exits 3 (the probe seam `checkpoint`'s tests use); a restore marker exits 1, before the lock
-  and, through the seam, under it.
-- Filesystem move: seed a `runs_as=owner` verb with the invoker grant, an `onCreate` hook, objects
-  of `from`'s and of others', and a slot under the mount; run the command; start a host on the
-  store. Owners moved; `runs_as`, the invoker grant and `boundVia` cleared; the hook paused, so a
-  create under it logs `not fired: paused by an operator reown`; `deployedBy` and history length
-  unchanged; others' objects and the slot untouched; moved objects' provenance names
-  `restactd:reown`.
-- Dry run, retry and typo: a dry run leaves the store byte-identical outside `locks/`, runs beside
-  a live server, and prints what the real run prints apart from `dry-run=`. A second run and a
-  misspelled `from` exit 0 with zero counts and the nothing-matched note.
-- Parity, byte for byte: checkpoint one seeded store into two copies, run `POST /admin/reown` on a
-  host over one and `restactd reown --json` on the other, compare the bodies byte for byte, then
-  the stores apart from provenance `at` and `subject`. The matrix: `subtree` both ways, `ws/acme0`
-  beside `ws/acme`, a pattern route, an instance shadow record, a definition selected through its
-  D6 anchor, `from: anonymous` with ownerless objects, and other owners' items under the path.
-- Output: a path with a percent-decoded newline (the `adr0111_reown_log_lines.rs` technique) prints
-  as one escaped token and cannot forge a `done` line; no line contains the database password; the
-  print-site allowlist test expects the new sites.
-- Secrets: a half-configured pair exits 2; a full pair skips and counts the slot; neither variable
-  and no `--no-secrets` exits 2 before opening the store, a dry run included, with the store
-  byte-identical and the message naming both variables; `--no-secrets` beside a set variable exits
-  2 naming it; `--no-secrets` alone runs and the stderr line says it declared no mount.
-- PostgreSQL: the move and the parity cell; a live node converges (a bounded wait for `paused` in
-  the verb's `meta`, then a create that does not fire the hook); a fake future row in
-  `_sqlx_migrations` exits 2 with nothing changed; `sslmode=disable` without the opt-out exits 2;
-  an unreachable database exits 1.
-- The per-owner count (ADR-0129): a move of N objects moves N from `from`'s count to `to`'s on both
-  stores, is never refused by `to`'s cap, a dry run moves nothing, and both doors move the same counts.
-
-## Implementation plan
-
-Each task starts with test-engineer's failing tests and ends with code-reviewer.
-
-1. The maintainer accepts this ADR, including D4's PostgreSQL posture and D8's busy code.
-2. Engine extraction (host-engineer): `host/src/reown.rs`, a slimmer `admin_reown.rs` and
-   `WasmtimeExecutor::reown`; no observable change. Gate: the handler tests, the log-line test,
-   `object-binding-test.sh` and conformance, on both backends.
-3. The command on the filesystem store (host-engineer): `Cmd::Reown`, `host/src/cli/reown.rs`, the
-   shared store-target helper, the print allowlist. Blocked by task 2.
-4. The command on PostgreSQL (host-engineer): the worker connection, the schema check, the
-   notifying verb mover, the CI filter. Blocked by task 3.
-5. The per-owner count cells (ADR-0129). Blocked by task 2.
-6. Documentation (docs-keeper), at the program's close.
 
 ## References
 

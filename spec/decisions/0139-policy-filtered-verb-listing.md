@@ -9,8 +9,6 @@ summary: >-
 ---
 # ADR-0139 — Discovery lists only the verbs a caller may read or invoke (restactd#834)
 
-Amended by [ADR-0206](0206-verb-meta-body-and-head.md): `meta` is no longer a fuller descriptor than discovery's: its `verb` equals the entry's, and a data property's `default` and `acl` are read at `…:verb/props` (amended 2026-12-19).
-
 **Status.** Proposed 2026-11-02; accepted 2026-11-03, with the reversal of ADR-0138 P4 (D8), the Standard text with its two registry rows, and the WIT comment. **Origin.** restactd#834; the spec side is restact/restact#47.
 ADR-0108 made verbs private by default and left listing open ("Filtering discovery by policy is not
 decided here"). **Feature token:** none (D9).
@@ -23,7 +21,7 @@ decided here"). **Feature token:** none (D9).
 - [ADR-0093](0093-remote-mcp-facet.md) D4: `list_verbs` returns the caller's inventory; `tools/list`
   stays identical for every caller.
 - [ADR-0102](0102-verb-description-on-deploy-and-in-discovery.md), [ADR-0137](0137-verb-schemas.md):
-  a description and schemas reach every caller who may see the verb, no longer every caller.
+  a description and schemas reach every caller who may see the verb, not every caller.
 - [ADR-0108](0108-verbs-private-by-default.md) D1, D7 and Consequences: discovery is filtered.
   [ADR-0033](0033-object-capability-shape-and-set-at.md): `shape`'s `verbs` are filtered too (D4).
 - [ADR-0138](0138-verb-not-deployed-error.md) P4, D4 and Residual risk: an unlisted verb is refused,
@@ -43,8 +41,10 @@ its copies (ADR-0116). The x-restact schema is unchanged.
 - **What a caller learns.** For every verb: route, kind, binding, capabilities, call graph,
   `runsAs`, `invoker`, `produces`, description, schemas and data-property names. Since ADR-0108 most
   verbs on an authenticated host are owner-only, yet all are listed to anonymous callers. Elsewhere
-  `…/meta` (then the full descriptor, now the entry's plus named members, ADR-0206) is gated by `read`, invocation by `execute`, policy writes by owner.
-- **A route can be confirmed by name today.** `OPTIONS` takes no principal (a CORS preflight carries
+  `…/meta` (its `verb` equals the discovery entry, plus named members; a data property's `default` and
+  `acl` are read at `…:verb/props`, [ADR-0206](0206-verb-meta-body-and-head.md)) is gated by `read`, invocation by
+  `execute`, policy writes by owner.
+- **A route can be confirmed by name.** `OPTIONS` takes no principal (a CORS preflight carries
   no credential). An invocation is refused `401`/`403` rather than answered `404 verb-not-deployed`.
   A `meta` read is refused rather than `404`. The deploy-time function-purity check names a deployed
   action callee, and a call-graph edge's `kind` is resolved against the registry. None of these
@@ -109,8 +109,8 @@ The redacted descriptor, unchanged.
   the listed verb's own declaration, and they tell a run-as-caller caller where its authority goes.
   Dropping them would misstate the verb, and masking a hidden function as an action would mislabel
   it. `OPTIONS` already confirms a named callee's kind.
-- **`dataProperties`** stay as today (names, `default` and `acl` redacted): the verb's contract.
-- **Definition paths.** Under `strict` or `auto-create`, a listed verb's literal route shows that its
+- **`dataProperties`** carry names only (`default` and `acl` redacted): the verb's contract.
+- **Definition paths.** Under `strict`, a listed verb's literal route shows that its
   anchor exists. There the deployer owns the anchor, and making the verb visible is its choice.
 
 ### D4 — The verb tier's `shape`
@@ -132,7 +132,8 @@ host import, so no runner code changes.
 - **`Vary`** goes on every `200`, `304` and `401` from both endpoints, appended to any a CORS layer
   sets. It names `Authorization`, the OIDC header when configured to another name, and each
   configured trusted identity, roles, scopes and groups header (`state.trusted_headers`).
-- (ADR-0191 amends this for discovery: the anonymous document carries `Cache-Control: no-cache` too, as it holds per-caller markers.)
+- **The anonymous discovery document** carries `Cache-Control: no-cache` too, as it holds per-caller
+  markers ([ADR-0191](0191-discovery-ownership-marker.md)).
 - **`Cache-Control: private, no-cache`** goes on a response computed for a non-anonymous principal.
   That is the function-response rule (draft §Invocation, `invoke.rs` MOD-S1). A cache in front of an
   identity proxy never sees the header the proxy adds, so `Vary` alone cannot key it. The anonymous
@@ -144,12 +145,12 @@ host import, so no runner code changes.
 ### D6 — The `/mcp` facet
 
 `list_verbs` takes the principal `call_tool_impl` has already authenticated and uses the same
-filter; sub-tokens are refused before it, as today, and a delegated token gets the subject's view, as in discovery
+filter; sub-tokens are refused before it, and a delegated token gets the subject's view, as in discovery
 ([ADR-0188](0188-mcp-facet-admits-delegated-tokens.md) D4). `tools/list` stays fixed and
 identical for every caller (ADR-0093 D4). The tool description becomes: "Lists the verbs you may read
 or invoke: each one's route, kind (function/action) and descriptor, as GET /.well-known/restact
-returns them to you, as data." `invoke_verb` keeps unfiltered kind resolution, so a hidden verb gets
-the HTTP plane's `401`/`403` (D8).
+returns them to you, as data." `call_function` and `call_action` keep unfiltered kind resolution, so a
+hidden verb gets the HTTP plane's `401`/`403` (D8).
 
 ### D7 — The operator base (`RESTACT_OPENAPI_SPEC`)
 
@@ -197,7 +198,7 @@ Discovery, `/openapi.json` and the facet run in the parent process on both backe
 `ProcessExecutor::descriptors`, `verb_policy` and `readers_can_read` delegate to the parent's
 registry and store (`process_exec.rs`). `shape` runs where the verb runs and reads the same registry
 and store as its `properties` and `children`. `readers:` decisions go through the store abstraction,
-which Mem, Fs and PostgreSQL already answer alike. Every test cell below runs on both backends.
+which Mem, Fs and PostgreSQL already answer alike.
 
 ## Standard text
 
@@ -278,35 +279,34 @@ For restact/restact#47, against the draft on `main`:
   `policy` reads would answer `404 not-found`. `OPTIONS` would be left alone, since it is not an
   invocation. Every refusal cell whose caller cannot see the verb flips, including
   `born_private_fresh_upload_is_owner_only` and `AUTHZ/BORN-PRIVATE`. Lost for D8's five reasons.
-  It stays available if P4 is kept: step 4 then adds the delta, and D8's tests flip.
 
 ## Consequences
 
 - On an authenticated host, anonymous discovery shrinks to the public verbs. A client sends its
   credential to see its own verbs; `restact` and the bridge already send it. The built-in site
   fetches discovery without one and shows the anonymous view.
-- A wrong or expired credential now fails discovery with `401`, where it used to get the anonymous
+- A wrong or expired credential now fails discovery with `401` rather than getting the anonymous
   view: `restact discover`, the bridge's `tools/list` (#460 decides how the bridge reports it) and
   the plugin scripts.
 - Each request evaluates one policy per verb, plus a store read per distinct `readers:` path. On
   PostgreSQL that adds latency in proportion to those paths.
 - `verb-not-deployed` keeps meaning "nothing is deployed there".
-- The bridge fetches `/openapi.json` anonymously, by design, so its cached document never holds one
-  caller's view. It loses generated operations for private verbs, but declared schemas reach tools
-  from authenticated discovery first (ADR-0137 D8).
+- The bridge's shared copy of `/openapi.json` is fetched anonymously, so it never holds one caller's view.
+  With a bearer the bridge also fetches the document as that caller and does not cache it. It loses generated
+  operations for private verbs, but declared schemas reach tools from authenticated discovery first (ADR-0137
+  D8).
 
 ## Channel reach
 
 - **HTTP API**: filtered listing, `Vary`/`private`, `401` on a bad credential.
 - **Host `/mcp` facet**: `list_verbs` filtered; `tools/list` unchanged.
 - **`restact mcp` bridge**: `tools/list` is built from discovery fetched with the request's bearer,
-  so the catalog becomes per caller. `refresh_catalog` writes one shared `catalog` and `list_tools`
-  reads it back, so under per-request bearer passthrough two concurrent callers could each be served
-  the other's catalog. Step 6 builds each response from the catalog fetched with that request's
-  credential and keys any shared snapshot by a credential fingerprint. `call_tool` stays safe: the
-  host authorizes each call with the caller's bearer, and a route's kind is the same for everyone.
-- **`plugins/` skills**: the cheat-sheets change (step 8). `verify-discovery.sh` checks structure
-  anonymously and needs no change.
+  so the catalog is per caller. The bridge builds each response from the catalog fetched with that
+  request's credential and stores none, so two concurrent callers under per-request bearer passthrough
+  never get each other's tools. `call_tool` stays safe: the host authorizes each call with the
+  caller's bearer, and a route's kind is the same for everyone.
+- **`plugins/` skills**: the cheat-sheets describe the filtered listing. `verify-discovery.sh` checks
+  structure anonymously and needs no change.
 
 ## Residual risk
 
@@ -315,81 +315,6 @@ For restact/restact#47, against the draft on `main`:
 - **Noncompliant caches.** A cache that ignores both `Vary` and `private` can still mix views.
 - **Timing.** Response time grows with the verbs using `readers:` matchers, like the draft's existing
   timing note. **Across PostgreSQL nodes** a node lists from its own registry, as it resolves.
-
-## Testing
-
-Tests come first, on both backends, using public surfaces so they compile today and fail on
-assertion. Principals, on an HS256 host unless noted: anonymous; bob (another user); alice (owner),
-also with `read` and `execute` both empty; carol, admitted by `readers:<alice's object>`, then
-revoked; dave, execute-only; erin, read-only; a sub-token minted by alice; a delegated token on
-alice's grant, read-only and write; an operator who is not the owner; a bad-signature token, an
-expired token and, in the OIDC leg, an invalid OIDC token; and an anonymous-open host.
-
-Checks:
-1. **Discovery.** Each principal's `verbs` set. `service` is byte-identical across principals. Bad
-   credentials get `401`. A sub-token gets `[]`. The open host lists everything.
-2. **`/openapi.json`.** Paths match the principal's discovery routes. Alice's and anonymous's
-   `ETag`s differ. Alice's tag sent anonymously gets `200`; her own gets `304`.
-3. **Headers.** `Vary` includes `Authorization` on every `200`, `304` and `401` from both endpoints,
-   and the trusted headers when configured, with CORS's `Vary` still present. `private` is on
-   alice's response and absent on anonymous's.
-4. **Base merge.** A base documenting alice's private verb gives anonymous the same path item as a
-   host without the verb, and gives alice the live `x-restact-verb`.
-5. **Facet.** `list_verbs` as bob omits alice's verb; as alice it includes it. `tools/list` is
-   identical for both. `invoke_verb` as bob gets the HTTP `403`.
-6. **Edges.** Alice's public verb with an edge to her private one shows bob the edge and its kind.
-7. **Shape** (Wasm `obj-probe`, JS, Python). Run by bob it lists only what bob sees; run by alice it
-   lists all; a `runs_as=owner` frame lists the owner's view.
-8. **Invocation (D8).** Bob gets `403` and anonymous `401`, never `verb-not-deployed`, and bob's
-   composed call gets a refusal. **9. Shadowing and pausing.** A native and its upload are each
-   decided on their own policy; a paused verb lists like an unpaused one.
-
-Where:
-- **cargo**: a new `host/src/discovery/visibility_tests.rs`, declared from `discovery.rs` by a
-  plain `#[cfg(test)] mod visibility_tests;`, covers 1–6 and 8–9,
-  plus a `ProcessExecutor` cell that `descriptors()` carries the parent's policy. Flip the last block
-  of `http_tests.rs::born_private_fresh_upload_is_owner_only`.
-- **black box**: new cells in the existing `scripts/auth-test.sh`, which already runs an HS256 host
-  and a trusted-header restart. They cover 1–3, 7 through the runners, and a base-merge leg, on both
-  backends (`RESTACT_ISOLATION=process` for the second pass). No new suite, lane or `Makefile` target.
-- **conformance** (`authz_checks`): `Must` checks `DISCOVERY/FILTERED`, `DISCOVERY/EXEC-ONLY`,
-  `DISCOVERY/BADTOKEN-401`, `DISCOVERY/VARY` and `DISCOVERY/HIDDEN-INVOKE-403`; `Optional` checks
-  `OPENAPI/FILTERED` (`openapi-document`), `DISCOVERY/READERS` (`readers-matchers`) and
-  `DISCOVERY/SUBTOKEN-EMPTY` (`path-scoped-tokens`). Flip `AUTHZ/BORN-PRIVATE`'s last assertion and
-  add the new ids to the no-token skip list.
-- **bridge**: an `m4-transport.sh` cell in which concurrent `tools/list` calls as alice and as bob
-  through one HTTP bridge never return the other's private tool.
-
-## Implementation plan
-
-Each step's brief carries the CLAUDE.md context-hygiene block. Steps 2 and 3 run in parallel.
-
-1. **Approval** (orchestrator): the maintainer accepts this ADR, the Standard text (a restact/restact PR for
-   #47), the registry rows and the WIT comment.
-2. **Host and conformance tests** (test-engineer): the cargo cells, the `http_tests.rs` flip and the
-   conformance checks. Done when each fails for the right reason on today's host.
-3. **Black-box tests** (test-engineer): the `auth-test.sh` cells and the `m4-transport.sh` cell. Done when they fail on today's host and `SKIP` without a runner.
-4. **Host** (host-engineer), in `host/src/`: `policy.rs` (`visible_to`); `registry.rs`
-   (`VerbInfo.policy` in both constructors, `visible_resolvable_verbs`); `discovery.rs` (auth, the
-   filter, the header helper, its two `VerbInfo` test literals, the `mod` line); `openapi_doc.rs`
-   (auth, filtered paths and merge, headers on `200` and `304`); `mcp_facet.rs`
-   (`list_verbs(&principal)`, the description). Done when 2 and 3's host cells pass unweakened under
-   `cargo clippy -p restactd --lib --bins --tests -- -D warnings`, `cargo test -p restactd`,
-   `./scripts/conformance-test.sh`, `./scripts/auth-test.sh`,
-   `./scripts/spike-smoke.sh`, `./scripts/native-test.sh` and `make check-c4`.
-5. **Shape** (host-engineer): the one call in `wasm_exec/data.rs`, the WIT comment in three copies
-   and the regenerated runner bindings, then `make check-host-wit`.
-6. **Bridge** (mcp-engineer): the per-request catalog in `cli/src/mcp/bridge.rs`. It lands before or
-   with step 4.
-7. **Review** (code-reviewer): D1–D8, D10 parity, test quality.
-8. **Docs** (docs-keeper, same PR): every page that says discovery lists every verb, among them
-   `docs/concepts/discovery.md`, `docs/http-api.md`, `docs/guides/ai-agents.md`,
-   `docs/architecture/subsystems/{discovery-gated-features,mcp-bridge}.md`, `CLAUDE.md` and the
-   `restact-http-basics` skill; then
-   `make plugins-sync`, the re-bless, `make plugins-check` and `make adr-check`.
-
-An existing test that breaks under step 4 is changed only where its premise was "listed to every
-caller", with a comment citing this ADR.
 
 ## References
 

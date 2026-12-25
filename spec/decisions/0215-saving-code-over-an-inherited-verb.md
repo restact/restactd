@@ -33,8 +33,8 @@ creation (ADR-0085) concerns objects and plays no part.
 
 **D3. What the definition is.** The caller owns it, and only the owner may write it. It runs as its caller. It keeps the kind, limits
 (within the server's ceiling), calls, `requires`, `produces`, `http` declaration, description and schemas, the `read` and `execute` rules,
-in which `owner` now means the new owner, and every withheld capability. The kind and owner behind each call are recorded again. Its
-history starts empty. The verb quota counts it against the caller.
+in which `owner` means the new owner, and every withheld capability. The kind and owner behind each call are recorded again. Its history starts empty. The
+verb quota counts it against the caller.
 
 **D4. What is refused.** `409` `conflict`, naming `POST /act/modules`, when the inherited verb runs as its owner, is a lifecycle hook, has
 the invoker grant, verifies webhooks, is granted `event` or `llm`, or is provided by the server. Saving code cannot state these, and
@@ -53,7 +53,7 @@ value and rebind its `owner` rule.
 **D8. Preconditions.** `If-Match` is compared with the code a `GET` of the address returns, which for an override is the inherited code.
 `If-None-Match` is `400`: create-only is `POST /act/modules`.
 
-**D9. A policy write creates nothing.** `PUT …/policy` where no definition is stored at the exact route answers `404` and stores nothing, as `PUT …/props` does there. The detail says to define the verb at that path first. Only saving code or a deployment creates a definition, so a policy write can no longer copy the owner's authority to another path.
+**D9. A policy write creates nothing.** `PUT …/policy` where no definition is stored at the exact route answers `404` and stores nothing, as `PUT …/props` does there. The detail says to define the verb at that path first. Only saving code or a deployment creates a definition, so a policy write cannot copy the owner's authority to another path.
 
 ## Alternatives considered
 
@@ -67,7 +67,7 @@ value and rebind its `owner` rule.
 
 ## Consequences
 
-- A principal with `write` on `docs/{id}:view` who saves at `docs/42:view` now owns the result.
+- A principal with `write` on `docs/{id}:view` who saves at `docs/42:view` owns the result.
 - An override of a public verb is public at once: visitors to that object run its owner's code with their own authority (ADR-0118 D9).
   ADR-0108's born-private rule covers deployments only. A deployment and a policy write reach the same state in two requests.
 - The inherited verb's owner loses access at that path where only `owner` admitted them. A caller whom `execute` does not admit cannot

@@ -1152,6 +1152,16 @@ pub(crate) fn decide_after_probe(
     }
 }
 
+/// The program a worker, the confinement probe and the default compile child run: this one. On Linux it is the running image, not the file it was
+/// started from, so an upgrade that replaces or removes that file never puts another build under a serving host.
+pub(crate) fn running_exe() -> std::io::Result<std::path::PathBuf> {
+    if cfg!(target_os = "linux") {
+        Ok("/proc/self/exe".into())
+    } else {
+        std::env::current_exe()
+    }
+}
+
 /// Prove the plan applies on this kernel by applying it in a child of this binary, which must report it fully
 /// enforced with `no_new_privs` (a kernel can report Landlock and still refuse the ruleset). Returns the plan the
 /// workers apply, or `None` when `best-effort` found it does not apply. Says what is on in the boot line.
@@ -1162,7 +1172,7 @@ pub(crate) fn confirm_worker_confinement(
     const TARGET: &str = telemetry::facade::TARGET_BOOT;
     let Some(mut plan) = plan else { return Ok(None) };
     let probe = |plan: &confine::ConfinePlan| {
-        std::env::current_exe()
+        running_exe()
             .map_err(|e| format!("cannot find this binary to run the boot probe: {e}"))
             .and_then(|exe| confine::probe_apply(&exe, plan))
     };

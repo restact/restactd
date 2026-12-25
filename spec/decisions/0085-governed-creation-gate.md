@@ -9,14 +9,11 @@ summary: >-
 ---
 # ADR-0085 — Governed creation: every new object is under a governing anchor or self-anchoring (`RESTACT_GOVERNED_CREATION`)
 
-Amended by [ADR-0193](0193-startup-seeding.md) (D4): the startup seeder writes as the anonymous principal through the creation gate and the object-binding gate, as any write does.
-
 ## Context
 
 [ADR-0062](0062-prefix-inherited-object-policy.md)'s creation gate (rule 5,
 `ExecCtx::check_creation_gate`) admits or refuses a first write **under a marked governing anchor**
-and deliberately returns `Ok(())` when **no** anchor governs the path ("ungoverned → today's
-first-writer-owns, unchanged"). First-writer-owns then stamps `$owner`, and the omitted-`$policy`
+and deliberately returns `Ok(())` when **no** anchor governs the path ("ungoverned → first-writer-owns"). First-writer-owns then stamps `$owner`, and the omitted-`$policy`
 default is `read=[public]` ([ADR-0031](0031-object-policy-inheritance-accessors.md)).
 
 So on an inheritance-enabled host, an object created where no anchor reaches is **born
@@ -54,7 +51,7 @@ rule:
    '$policy' in the creating write`.
 
 Nothing else changes: writes to **existing** objects (however born), deletes, reads, listing, CAS
-preconditions (which run before the gate) and both manage-tightening checks (ADR-0062 Q3 and
+preconditions (compared after the gate, so a refused creation is never told whether its precondition held) and both manage-tightening checks (ADR-0062 Q3 and
 [ADR-0064](0064-manage-gated-anchor-policy-rewrite.md)) are untouched.
 
 **Marked vs. any explicit `$policy` — the loose reading.** Admitting any explicit `$policy`, not
@@ -83,32 +80,28 @@ reached on the `RESTACT_WORKER` re-exec path, which resolves the same flag the p
 Verbs stay policy-blind (R2): no WIT, js-runner or capability change. A verb therefore **cannot
 create an object at an ungoverned path**: the self-anchoring branch is structurally unavailable to
 it, so branch 3 refuses. This is intended: runtime content creation belongs under governed trees. (ADR-0099, proposed, would amend D3 on acceptance.)
-The gate rides **every `check_creation_gate` call site, and only those — six**, each passing an
-`incoming_has_policy: bool`:
+The gate (`ExecCtx::creation_gate_anchor`; `check_creation_gate` is its form without the anchor) is asked on
+**every write path on which a principal can create an object**. At a path with nothing stored it is one rule of
+the ordered list `AUTHORITY` (`wasm_exec/creation.rs`), which the JSON core of the data plane and `set-at`, the
+mount's `seal` ([ADR-0087](0087-secrets-backend-and-mediated-mount.md)), the binary write and a buffered `set-at`
+all walk, and which also gives the answer for an object the caller may not read. The same paths ask it directly
+for a stored object, where it concerns only one without `$owner`. A bound `set` asks it at the call
+(`creation_gate_at_call`), as does a buffered `remove-at`, and the commit of a bound `set` and `persist_atomic`
+ask it again under the object's lock on the fresh record.
 
-1. `write_object_props_pre` (`wasm_exec/data.rs`) — the shared data-plane PUT / `object.set-at`
-   core; passes `incoming.contains_key("$policy")`. The site a real client PUT reaches directly,
-   and the only one where `true` can come from a client. It also receives a **host-built**
-   `$policy` from mediated creation (`budget::birth_row`, [ADR-0095](0095-typed-connectors-llm.md)).
-2. The binary blob write (`object_put_blob`) — literal `false` (no JSON attrs to carry `$policy`).
-3. The buffered bound `object.set` commit (`wasm_exec.rs`, non-atomic level) — literal `false`.
-4. The atomic-invocation foreign-write commit (`persist_atomic`) — passes
-   `incoming.contains_key("$policy")` for uniformity; always `false` for verb-authored writes (R2).
-   At this call `merged` is still the pre-write reload, matching what the gate expects elsewhere.
-5. The buffered bound-`set` early check (`HostState::buffer_foreign_set`) — same, always `false`
-   for verbs; site 4 re-validates authoritatively under the real lock at commit.
-6. `secret_mount_put` ([ADR-0087](0087-secrets-backend-and-mediated-mount.md)) — passes `was_created`.
+Each passes whether the write carries its own `$policy`. Only the data-plane JSON write can take one from a
+client. Mediated creation (`budget::birth_row`, [ADR-0095](0095-typed-connectors-llm.md)) and a `seal` at an
+absent or ownerless slot carry one the host wrote. A binary write and every other verb write pass `false`.
+`?meta=access` ([ADR-0201](0201-caller-own-object-access.md)) asks the same gate through `creation_admits` to
+report `write` and `manage`, and writes nothing.
 
 Out of scope by construction: host-internal store writes that are not principal-attributed
 creation — checkpoint restore, `POST /admin/reset` state restore, coordinator replication,
 deployment records, `@shared/<def>` keys. None routes through the gate, and none may grow a call
 to it (restoring a backup must never re-litigate creation).
 
-The host's **own startup bootstrap** also routes through site 1 (`bootstrap_demo`'s
-`ensure_backing_object`, `bootstrap_docs` seeding). Both are best-effort, so on a gated host they
-join the existing "artifact absent" degrade path unless the seeded paths have a governing anchor.
-A deployment that wants the demo/docs bootstrap to keep seeding under the gate must give `docs/`
-(or `RESTACT_DOCS_DIR`) and `demo:run`'s concrete ancestor an anchor.
+The startup seeder writes as the anonymous principal through the creation gate and the object-binding
+gate, as any write does ([ADR-0193](0193-startup-seeding.md) D4).
 
 ### D4 — Discovery token: `governed-creation`
 
@@ -132,7 +125,7 @@ existing 403/404 split byte-identically.
   the flag; no new store reads or branches; discovery unchanged.
 - **Gate on: everything except branch 3 is byte-identical** — rule-5 admission and denials, writes
   to existing objects, deletes, `$owner` stamping, CAS ordering, both manage-tightening checks,
-  `?meta=policy`. The only new observables are the refusal of a formerly-admitted ungoverned
+  `?meta=policy`. The only new observables are the refusal of an ungoverned
   no-policy create and the discovery token.
 
 ### D7 — Migration: none

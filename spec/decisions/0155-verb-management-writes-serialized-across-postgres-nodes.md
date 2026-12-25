@@ -10,19 +10,18 @@ summary: >-
 ---
 # ADR-0155 — Verb management writes are serialized across PostgreSQL nodes
 
-Accepted 2026-11-05 (Chris: an amendment of ADR-0050, ADR-0060, ADR-0108 and ADR-0111, not a contradiction
-of any of them). That ruling covers the core design; the later parts (the lock-free `refresh_held` of #1177,
-the store-side route scans of #1197) were approved by Nathan, as ADR-0108's D11 amendments record.
-Implemented by restact#1176 and its follow-ups (#1167, #1168, #1169, #1177). Feature token: none. Driven by: restact#204. No `wit/` change. ADR-0108's dated amendments to D11 carry the same design
+Accepted 2026-11-05. An amendment of ADR-0050, ADR-0060, ADR-0108 and ADR-0111, not a contradiction of any of them.
+Implemented by restact#1176 and its follow-ups (#1167, #1168, #1169, #1177). Feature token: none. Driven by:
+restact#204. No `wit/` change. ADR-0108 D11 carries the same design
 in running text; this record is the decision and its rationale.
 
 ## Context
 
-ADR-0108 D11 runs every management write to a verb inside one critical section, but the section was a
-process mutex and its gates read the node-local registry, which on PostgreSQL converges only eventually
-(ADR-0050). On a node that had not yet loaded a peer's change, a fresh-looking key skipped the ADR-0060
-replacement gate (a verb hijack), a re-upload re-persisted a policy the owner had narrowed elsewhere, a
-policy or property write resurrected a verb deleted elsewhere or undid a reown, a stale `If-Match` passed,
+ADR-0108 D11 runs every management write to a verb inside one critical section. A process mutex with gates that
+read the node-local registry is not enough for it: on PostgreSQL that registry converges only eventually
+(ADR-0050). On a node that has not yet loaded a peer's change, a fresh-looking key would skip the ADR-0060
+replacement gate (a verb hijack), a re-upload would re-persist a policy the owner had narrowed elsewhere, a
+policy or property write would resurrect a verb deleted elsewhere or undo a reown, a stale `If-Match` would pass,
 and two nodes could each answer 201 to a create-only deploy. The draft requires the create-only check and
 creation to be one atomic step, and forbids a replacement from changing a verb's owner or, without
 manage, its policy.
@@ -56,11 +55,12 @@ there. ADR-0060's D1 to D3 are unchanged.
 - **D4 — Reads fail closed.** A store or blob read error, a lock that cannot be taken within
   `RESTACT_PG_OP_TIMEOUT_MS`, or a stored row this node cannot load makes the write answer
   `503 unavailable` and write nothing. The unloadable case says an operator must repair it, since a retry
-  cannot clear it. Neither 503 carries a `Retry-After` header yet (restact#1232). Convergence is unchanged: the deployment LISTEN handler
+  cannot clear it. A failed read or lock carries `Retry-After: 1`; the
+  unloadable case does not. Convergence is unchanged: the deployment LISTEN handler
   and `reload_all` keep the local entry for a row they cannot load and log a skip warning (ADR-0050).
   Only a management write refuses on it, so it is never judged on a stale loadable entry whose stored
   row is unloadable. Reads and invocation stay eventually consistent.
-- **D5 — Coverage.** `POST /v1/modules` (plain and create-only), `PUT …/code|policy|props`,
+- **D5 — Coverage.** `POST /act/modules` (plain and create-only), `PUT …/code|policy|props`,
   `DELETE …/code`, `POST …/rollback`, and each verb moved by reown. Reown takes the coupled anchor lock
   (`lock_anchors`) around each verb, as a deploy does, both online (`/admin/reown`) and offline
   (`restactd reown`).

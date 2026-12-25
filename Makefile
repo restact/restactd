@@ -141,11 +141,10 @@ coverage-functional: ## FUNCTIONAL (black-box) line coverage — instruments the
 clippy: ## Clippy across the workspace (warnings are errors); with fmt-check, one of the two style gates
 	cargo clippy --workspace --all-targets -- -D warnings
 
-.PHONY: clippy-openbao clippy-postgres
-clippy-openbao: ## Clippy on the host with the `openbao` feature on (warnings are errors)
-	cargo clippy -p restactd --features openbao --all-targets -- -D warnings
-clippy-postgres: ## Clippy on the host with the `postgres` feature on (warnings are errors)
-	cargo clippy -p restactd --features postgres --all-targets -- -D warnings
+# One run for the three features: a release is built with none of them or all of them.
+.PHONY: clippy-features
+clippy-features: ## Clippy on the host with the `openbao`, `otel` and `postgres` features on together (warnings are errors)
+	cargo clippy -p restactd --features openbao,otel,postgres --all-targets -- -D warnings
 
 .PHONY: clippy-guests
 clippy-guests: ## Clippy (native, warnings are errors) on the workspace-excluded restact-sdk (object,json) and both runner TCBs, + the SDK unit tests
@@ -154,21 +153,17 @@ clippy-guests: ## Clippy (native, warnings are errors) on the workspace-excluded
 	cargo clippy --manifest-path $(JS_MANIFEST) --all-targets -- -D warnings
 	cargo clippy --manifest-path $(PY_MANIFEST) --all-targets -- -D warnings
 
-# ADR-0100 C.7a: the `otel` feature (OTLP export) has its own lint + test
-# surface — the default `clippy`/`test` above never compile it. `test-otel`'s
+# ADR-0100 C.7a: the `otel` feature (OTLP export) has its own test surface,
+# which the default `test` above never compiles. `test-otel`'s
 # process-level pins spawn the host against an in-repo stub collector and
 # deploy JS verbs, so it wants the JS runner (`make build-js-runner`) and
 # RESTACT_REQUIRE_JS=1 to make a missing runner a failure, not a skip.
-.PHONY: clippy-otel
-clippy-otel: ## Clippy on the host with the ADR-0100 `otel` feature on (warnings are errors)
-	cargo clippy -p restactd --features otel --all-targets -- -D warnings
-
 .PHONY: test-otel
 test-otel: ## Host tests with the ADR-0100 `otel` feature on (build the JS runner first; set RESTACT_REQUIRE_JS=1)
 	cargo test -p restactd --features otel
 
 .PHONY: ci-otel
-ci-otel: clippy-otel build-js-runner ## The `otel` legs as CI's `otel` job runs them: JS runner built, only the lib tests the otel and openbao features add and their integration binaries (scripts/ci/otel-tests.sh)
+ci-otel: clippy-features build-js-runner ## The `otel` legs as CI's `otel` job runs them: JS runner built, only the lib tests the otel and openbao features add and their integration binaries (scripts/ci/otel-tests.sh)
 	scripts/ci/otel-tests.sh
 
 .PHONY: openapi-validate
@@ -633,7 +628,7 @@ clippy-guests: clippy-wasm-runner
 ci: test-wasm-runner
 
 .PHONY: ci
-ci: $(STATIC_GATES) package-check-test check-unsafe clippy clippy-openbao clippy-otel clippy-postgres clippy-guests test-members sdk-doc sdk-package-check check-rust-snippets host-tests test-runners deny secrets-scan notices-fingerprint-check plugins-check adr-check ## Run most of the CI gate set (static + lint-test + the suites-host job's tests + supply-chain + plugins) locally; `make ci-otel` adds the otel test leg
+ci: $(STATIC_GATES) package-check-test check-unsafe clippy clippy-features clippy-guests test-members sdk-doc sdk-package-check check-rust-snippets host-tests test-runners deny secrets-scan notices-fingerprint-check plugins-check adr-check ## Run most of the CI gate set (static + lint-test + the suites-host job's tests + supply-chain + plugins) locally; `make ci-otel` adds the otel test leg
 
 ##@ Black-box suites (each starts its own host; exit non-zero on failure)
 .PHONY: smoke

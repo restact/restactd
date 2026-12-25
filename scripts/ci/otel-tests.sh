@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 # The `otel` job's test selection (restact#873): run only what `--features otel,openbao` adds or changes.
 # openbao rides along because no other job runs its tests; it adds no dependency.
-# Every other test is already run without the features by host-tests.sh, and clippy --features otel
-# --all-targets compiles every target under otel, so a full `cargo test --features otel` re-ran ~2700
+# Every other test is already run without the features by host-tests.sh, and lint-test's feature clippy
+# compiles every target under otel, so a full `cargo test --features otel` re-ran ~2700
 # tests for ~20 new ones.
 #
 #   lib tests   the set that exists with the features and not without them, computed at run time from

@@ -5,15 +5,11 @@ summary: >-
 ---
 # ADR-0093 — Remote MCP facet (feature `mcp-facet`)
 
-Amended by [ADR-0211](0211-mcp-facet-six-tools.md): D4's list is six tools, with `call_function` and `call_action` in place of `invoke_verb` and with `get_operation` added (amended 2026-12-21).
-
-Amended by [ADR-0212](0212-mcp-facet-failed-credential-is-http-401.md): under D3 every `POST /mcp` is authenticated before its message is read, and under D6 item 3 a refusal of the `/mcp` request itself is an HTTP response, not a tool error (amended 2026-12-22).
-
 - Feature token: `mcp-facet` (Specification Required registry addition)
 
 ## Context
 
-A REST:ACT server today speaks exactly one machine protocol: its own HTTP plane. An agent
+Without this facet a REST:ACT server speaks exactly one machine protocol: its own HTTP plane. An agent
 that wants to drive one has two options, both mediated:
 
 1. **The restact-mcp stdio bridge** (`mcp/`) — a *client-side* MCP server: a local child
@@ -48,7 +44,7 @@ Two pieces of evidence shape the tool-surface decision (D4):
   choice and collapsed task success, while the small generic set carried the baseline. A large,
   generated, per-route tool surface *dominates* model attention and is a reliability liability.
 - **The generic-tool surface is proven.** The restact-mcp bridge's small built-in set —
-  `invoke_verb` (route + input, template-aware), `list_objects`, `get_object` (`mcp/src/tools.rs`)
+  `invoke_verb` (route + input, template-aware), `list_objects`, `get_object` (`cli/src/mcp/tools.rs`)
   — carried a full agent baseline before any dynamic tool was callable.
 
 ## Decision
@@ -78,18 +74,19 @@ process-isolation mode re-execs workers per invocation, and a stateless facet co
 with that execution model with zero shared-session machinery.
 
 **D3 — authentication is the host's existing bearer model, applied per-request at the
-facet.** Every `POST /mcp` is authenticated by the same identity chain the HTTP plane uses
+facet.** Every `POST /mcp` is authenticated, before its message is read
+([ADR-0212](0212-mcp-facet-failed-credential-is-http-401.md)), by the same identity chain the HTTP plane uses
 (trusted headers → OIDC/JWKS → HS256 bearer, `host/src/auth.rs`), resolving to the same
 `Principal` — the facet confers **no capability beyond the presented bearer**, and an
 unauthenticated caller resolves to the anonymous principal exactly as it would on
-`GET /v1/...`. Consequences, stated explicitly:
+`GET /act/...`. Consequences, stated explicitly:
 
 - On an anonymous-open host, the facet is anonymous-open too — the same posture, one more
   door. Operators gate the facet with the same perimeter they gate the HTTP plane with.
 - **A delegated token is admitted while delegation is on, and bound as over HTTP; sub-tokens are refused, below.**
-  *Amended 2026-12-01 ([ADR-0188](0188-mcp-facet-admits-delegated-tokens.md)): this bullet said the facet refused
-  delegated tokens. Where `mcp-delegated-tokens` is advertised the facet authenticates one on each call and each
-  tool has the outcome of the equivalent HTTP request made with it; with delegation off it is `401`, as over HTTP.*
+  Where `mcp-delegated-tokens` is advertised the facet authenticates one on each call and each tool has the
+  outcome of the equivalent HTTP request made with it; with delegation off it is `401`, as over HTTP
+  ([ADR-0188](0188-mcp-facet-admits-delegated-tokens.md)).
 - **Path-scoped sub-tokens ([ADR-0092], v1-narrowed) are refused at the facet.** A
   sub-token's entire v1 authority is exactly one operation — a direct `GET`/`HEAD` read of
   an in-scope stored representation — and the central deny gate already refuses
@@ -112,32 +109,33 @@ unauthenticated caller resolves to the anonymous principal exactly as it would o
 `tools/list` returns a **fixed, small set**, identical for every caller and every
 connection (the 2026-07-28 prohibition on per-connection tool lists makes anything else
 non-conformant; the evaluation evidence above makes anything else unwise). v1 set,
-mirroring the restact-mcp bridge's proven built-ins (`mcp/src/tools.rs`) by name
-where a counterpart exists:
+mirroring the restact-mcp bridge's proven built-ins (`cli/src/mcp/tools.rs`) by name
+where a counterpart exists. The six tools are `call_function`, `call_action`, `get_operation`, `list_verbs`,
+`list_objects` and `get_object` ([ADR-0211](0211-mcp-facet-six-tools.md)):
 
-- **`invoke_verb`** — invoke any verb by its **concrete** route (`route`, `input`):
+- **`call_function`** and **`call_action`** — invoke a verb by its **concrete** route (`route`, `input`):
   function → GET, action → POST. Kind resolution is template-aware exactly as the bridge's
-  `Catalog::kind_for_route`: the caller supplies the concrete instantiation
-  (`ws/w1:rowCreate`), never a template spelling, and the facet resolves it against the
-  discovery document's advertised routes — an unknown route refuses without touching the
-  data plane.
+  `restact::route::resolve_route_kind`: the caller supplies the concrete instantiation (`ws/w1:rowCreate`),
+  never a template spelling, and the facet resolves it against the discovery document's advertised routes — an
+  unknown route refuses without touching the data plane. Each tool refuses the other kind (ADR-0211 D3).
+- **`get_operation`** — reads an operation by name, `operations/<id>` (ADR-0211 D4).
 - **`list_verbs`** — the discovery document's verb inventory (route templates, kinds,
-  descriptions) as data, so an MCP-only client can learn what `invoke_verb` can address
+  descriptions) as data, so an MCP-only client can learn what the call tools can address
   without a second protocol. This is the facet's replacement for the bridge's dynamic
   catalog: discovery stays the single source of truth; it is *served through* a stable
   tool rather than *compiled into* per-route tools.
-- **`list_objects`** — the collection listing (`GET /v1`), prefix/page parameters as the
+- **`list_objects`** — the collection listing (`GET /act`), prefix/page parameters as the
   bridge's tool of the same name.
-- **`get_object`** — one object's stored representation (`GET /v1/<path>`).
+- **`get_object`** — one object's stored representation (`GET /act/<path>`).
 
-All four are thin translations onto the host's **existing internal dispatch** — the same
+All six are thin translations onto the host's **existing internal dispatch** — the same
 code paths, the same policy evaluation, the same quota metering as the equivalent HTTP
 request from the same principal. The facet must never grow a privileged shortcut around
 them.
 
 Deliberately **absent** from v1: raw data-plane writes (`put_object`/`delete_object`) and
 deploy-class tools (`deploy_verb`/`delete_verb`). Mutation in a well-formed REST:ACT
-application flows through action verbs, which `invoke_verb` fully reaches under the
+application flows through action verbs, which `call_action` fully reaches under the
 caller's own execute grants; the raw write and deploy planes are the sharpest capabilities
 the host has, and the bridge itself exposes them behind client-side opt-out gates
 (`RESTACT_MCP_ALLOW_DATA_WRITES`, `RESTACT_MCP_ALLOW_DEPLOY`, both default to allowed). The facet has no facet-level connection or request ceiling beyond the principal's
@@ -168,7 +166,8 @@ normative obligations on the implementation:
    obligation is to never launder verb output into anything that looks server-authored.
 3. **Errors are honest.** Host refusals surface as MCP tool errors carrying the
    `problem+json` machinery's information (status, `restact_code`, detail), never as
-   fabricated success or silent empties.
+   fabricated success or silent empties. A refusal of the `/mcp` request itself is an HTTP response, not a
+   tool error (ADR-0212).
 4. **Metering is the caller's.** Invocation budgets, quotas, and rate limits land on the
    authenticated principal exactly as on the HTTP plane; the facet adds no unmetered path.
 

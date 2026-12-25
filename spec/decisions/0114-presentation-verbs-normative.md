@@ -6,7 +6,7 @@ summary: >-
 ---
 # ADR-0114 — Presentation verbs promoted to normative; UI catalog node registry
 
-Numbered 0114 so it no longer shares a number with [ADR-0057](0057-windowed-quota.md) (windowed quota); earlier citations of "ADR-0057 (presentation verbs)" mean this record.
+A citation of "ADR-0057 (presentation verbs)" means this record; [ADR-0057](0057-windowed-quota.md) is windowed quota.
 
 ## Context
 

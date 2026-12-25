@@ -7,7 +7,8 @@ summary: >-
 ---
 # ADR-0190 — The `restact mcp` bridge gates another principal's actions (restactd#1844)
 
-Amended by [ADR-0211](0211-mcp-facet-six-tools.md): `call_function` and `call_action` replace the bridge's `invoke_verb`, and both keep this gate (amended 2026-12-21).
+`call_function` and `call_action` replace the bridge's `invoke_verb`, and both keep this gate
+([ADR-0211](0211-mcp-facet-six-tools.md)).
 
 **Status.** Accepted 2026-12-01, approved by Christopher Byrd (maintainer), who ruled on all seven points in "Rulings".
 **Amends:** nothing in the host. **Feature token:** none of its own; it reads the `invocation-write-scope` discovery feature and the
@@ -31,8 +32,8 @@ cannot do it: a host cannot know that the caller means to treat this verb as som
 A call is gated when all four hold:
 
 1. **It is an action.** A function cannot write, publish or call `llm` (ADR-0095), a scope does nothing for it, and
-   a scoped call of another owner's `runs_as=owner` function is refused anyway. The bridge never gates a function
-   and never sends it the header.
+   a scoped call of another owner's `runs_as=owner` function is refused anyway. This gate never refuses a function and never sends it the header;
+   `RESTACT_MCP_WRITE_SCOPE` ([ADR-0203](0203-bridge-applies-write-scope-to-every-call.md)) scopes every call, functions included.
 2. **It carries a bearer**, the environment's or the HTTP caller's. An anonymous call borrows no authority: whatever it does
    through a stranger's verb, the stranger can do directly. Gating it would only break the unauthenticated local setup.
 3. **The verb is not provably the caller's** (D3).
@@ -70,7 +71,7 @@ gates (empty or unknown exits 2) and applies to every host the bridge serves.
 The call-time check decides, at no new cost: every tool call already re-reads the addressed host's discovery with the call's own
 bearer, so the marker, the interfaces and the token are fresh and are the caller's. The listing is advisory, as in D22: a stale
 client list is caught at call time, and on the HTTP transport `tools/list` fans out with each host's own token, which need not be the
-caller's. `invoke_verb` has only the call-time layer.
+caller's. `call_function` and `call_action` have only the call-time layer.
 
 After a scoped call the bridge checks the echo. A missing echo adds a warning; it arrives after the fact and
 exposes only a server that breaks the draft. A `403` under a scope gets a note naming the variable, worded as "may be the
@@ -84,7 +85,7 @@ why a host with the token defaults to `read-only` rather than `refuse`.
 
 The bridge matches the concrete route it will send against the caller's fresh listing in the host's order (`resolve_route_entry`:
 exact entry first, then the leftmost literal). The verb is the caller's only when the matched entry's ownership marker says so.
-Foreign means a false or absent marker, no matching entry (the `invoke_verb` OPTIONS fallback, which is how an ancestor's
+Foreign means a false or absent marker, no matching entry (the call tools' OPTIONS fallback, which is how an ancestor's
 inherited verb or a root verb is reached, ADR-0118 H5), or a kind conflict.
 
 **The marker (ruling 2)** is a per-route boolean on the discovery verb entry with its own feature token. It is not per object, since a
@@ -120,7 +121,7 @@ does no harm.
 
 ## Rulings
 
-Christopher Byrd ruled on 2026-12-01, each as recommended:
+Each as recommended:
 
 1. The variable and its default, `read-only`, which refuses on a host without `invocation-write-scope`.
 2. The marker is a per-route boolean with its own token; the race and inherited-verb cases wait for restactd#390's pin.
@@ -162,7 +163,7 @@ Christopher Byrd ruled on 2026-12-01, each as recommended:
 
 ## Channel reach
 
-- **The `restact mcp` bridge:** the whole change, including `tools/list`, `invoke_verb`, the data tools and registration.
+- **The `restact mcp` bridge:** the whole change, including `tools/list`, `call_function`, `call_action`, the data tools and registration.
 - **HTTP API and host:** unchanged by this ADR. The marker is a separate standard change (restact/restact#222).
 - **The `/mcp` facet:** unaffected; its harness sets the header itself.
 - **`plugins/` skills and cheat-sheets:** `restact-client`'s README (bearer setup) and the `restact-data-plane` skill describe the variable and the effect of its default.

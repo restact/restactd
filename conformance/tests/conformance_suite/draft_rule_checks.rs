@@ -2046,6 +2046,32 @@ enum Page {
     Missing,
     /// Nothing, and a token for the page that has the object.
     EmptyFirst,
+    /// Two objects: one a page on the facet, both at once over HTTP.
+    ShortOnFacet,
+    /// Two objects: both at once and descending on the facet, one a page over HTTP.
+    ShortOverHttp,
+    /// Two objects over HTTP, one a page; the facet's second page is empty.
+    LacksLater,
+    /// The facet's `nextPageToken` is a number.
+    NumberToken,
+    /// Every facet page holds the object, under a token never used before.
+    Repeats,
+}
+
+/// The two objects below `prefix` that the paged cases list.
+fn pair(prefix: &str) -> [Value; 2] {
+    ["o", "p"].map(|n| json!({"path": format!("{prefix}{n}"), "properties": {}}))
+}
+
+/// What `GET /act?prefix=` answers for `page`.
+fn http_listing(page: Page, prefix: &str, followed: bool) -> Value {
+    let [o, p] = pair(prefix);
+    match page {
+        Page::ShortOnFacet => json!({"objects": [o, p]}),
+        Page::ShortOverHttp | Page::LacksLater if followed => json!({"objects": [p]}),
+        Page::ShortOverHttp | Page::LacksLater => json!({"objects": [o], "nextPageToken": "h2"}),
+        _ => json!({"objects": [o]}),
+    }
 }
 
 /// A server that refuses every action of a read-only delegated token, unless `action_runs`.
@@ -2067,7 +2093,8 @@ fn readonly_server(tokens: &[&'static str], listing: Listing, page: Page, action
             ("DELETE", _) => no_store(Reply::empty(204)),
             ("PUT", _) => Reply::empty(204),
             ("GET", "/act") if http_prefix => {
-                Reply::json(200, json!({"objects": objects(&req.query("prefix").unwrap_or_default())}))
+                let prefix = req.query("prefix").unwrap_or_default();
+                Reply::json(200, http_listing(page, &prefix, req.query("pageToken").is_some()))
             }
             ("GET", "/act") => problem(400, "invalid-input", "no such parameter"),
             ("GET", p) if p.ends_with(":fn") => Reply::json(200, json!("plain")),
@@ -2089,6 +2116,20 @@ fn readonly_server(tokens: &[&'static str], listing: Listing, page: Page, action
                             Page::Missing => listed = json!({"objects": []}),
                             Page::EmptyFirst if args["pageToken"] != "two" => {
                                 listed = json!({"objects": [], "nextPageToken": "two"});
+                            }
+                            Page::ShortOnFacet if args["pageToken"] != "two" => {
+                                listed = json!({"objects": [pair(prefix)[1]], "nextPageToken": "two"});
+                            }
+                            Page::ShortOverHttp => {
+                                let [o, p] = pair(prefix);
+                                listed["objects"] = json!([p, o]);
+                            }
+                            Page::LacksLater if args["pageToken"] != "two" => listed["nextPageToken"] = json!("two"),
+                            Page::LacksLater => listed = json!({"objects": []}),
+                            Page::NumberToken => listed["nextPageToken"] = json!(2),
+                            Page::Repeats => {
+                                let next = format!("{}x", args["pageToken"].as_str().unwrap_or(""));
+                                listed["nextPageToken"] = json!(next);
                             }
                             _ => {}
                         }
@@ -2140,6 +2181,26 @@ fn a_read_only_token_listing_that_does_not_match_what_is_advertised_fails() {
     fails(&[LISTING, LISTING_PREFIX], Listing::Lists, Page::Extra, "what GET /act", "extra");
     for (listing, mode) in REFUSED_WRONGLY {
         fails(&[], listing, Page::Whole, "501 unsupported-feature", mode);
+    }
+}
+
+/// Page sizes and order are the server's to choose on each interface.
+#[test]
+fn a_read_only_token_listing_paged_differently_on_the_two_interfaces_passes() {
+    for page in [Page::ShortOnFacet, Page::ShortOverHttp] {
+        let (rep, log) = readonly_run(&[LISTING, LISTING_PREFIX], Listing::Lists, page, false);
+        assert_eq!(rep.tag(READONLY), "PASS", "{}", rep.dump());
+        assert!(logged(&log, "GET", "/act?prefix="), "{}", rep.dump());
+    }
+}
+
+#[test]
+fn a_read_only_token_listing_is_judged_on_its_later_pages() {
+    for (page, needle) in
+        [(Page::LacksLater, "GET /act"), (Page::NumberToken, "nextPageToken"), (Page::Repeats, "page")]
+    {
+        let (rep, _) = readonly_run(&[LISTING, LISTING_PREFIX], Listing::Lists, page, false);
+        assert_fail_naming(&rep, READONLY, &[needle], needle);
     }
 }
 

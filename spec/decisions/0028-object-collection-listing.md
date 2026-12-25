@@ -1,19 +1,19 @@
 ---
 status: accepted
 summary: >-
-  `GET /v1` lists the caller's readable objects, `{objects:[{path, properties}]}`, behind feature
-  `object-listing`. It runs on the ordered `Executor::query_objects` primitive with an ACL filter (so
-  listing is a subset of what `GET /v1/<obj>` reveals) and keyset pagination (`pageSize` max 1000,
+  `GET /act` lists the caller's readable objects, `{objects:[{path, properties}]}`, behind feature
+  `object-listing`. It uses the ordered `Executor::query_objects` primitive with an ACL filter (a
+  listing is a subset of what `GET /act/<obj>` reveals) and keyset pagination (`pageSize` max 1000,
   sealed `pageToken`). Feature `object-listing-prefix` adds `?prefix=`, a prefix ending in `/` (restact#456).
 ---
-# ADR-0028 — Object collection listing (`GET /v1`)
+# ADR-0028 — Object collection listing (`GET /act`)
 
-Amended by [ADR-0218](0218-object-index-append-only-log.md) (2026-12-22): the `FsStore` index is the append-only log `objects.log`, and a damaged index is an error, never an empty one.
+See also [ADR-0218](0218-object-index-append-only-log.md): the `FsStore` index is the append-only log `objects.log`, and a damaged index is an error, never an empty one.
 
 ## Context
 
 The object data plane ([ADR-0023](0023-object-data-capability.md)) lets a client read and write a
-bare object's stored representation (`GET`/`PUT /v1/<obj>`), but a caller had to already know an
+bare object's stored representation (`GET`/`PUT /act/<obj>`), but a caller had to already know an
 object's path: nothing enumerated the objects that have data. A build-and-test loop (seed an object,
 read it back, see what exists) needs enumeration.
 
@@ -27,36 +27,34 @@ Two constraints shape it:
 
 ## Decision
 
-Add an OPTIONAL, discovery-gated **object collection listing**: `GET /v1` returns
+Add an OPTIONAL, discovery-gated **object collection listing**: `GET /act` returns
 `{ "objects": [ { "path", "properties" }, … ] }`, advertised by the `object-listing` feature token.
 
 - **Store seam.** The store keeps an object-path index: `MemStore` uses its attribute-map keys;
-  `FsStore` keeps an `objects.json` index (mirroring `deployments.json`) that is **authoritative on
-  disk** — read fresh, and read-merge-written for a not-yet-seen path, with a per-process
-  "definitely-indexed" cache only to skip repeat I/O. This matters under process isolation: an
-  isolation worker has its own `FsStore`, so an in-memory authority would make the parent's `GET /v1`
-  miss objects a worker created. A corrupt `objects.json` degrades to an empty index with a warning;
-  the data under `state/` is intact. Object `DELETE` ([ADR-0030](0030-object-binding-modes.md)) prunes
-  the index via `delete_attrs`.
-- **Executor seam.** `GET /v1` runs on `Executor::query_objects` (the ordered, keyset-cursor `query`
-  primitive of [ADR-0053](0053-data-plane-enablers-query-negotiation-binary.md), which rebased this
-  implementation behavior-preservingly), which adds the ACL filter over the store's raw keys. Objects written before `objects.json` existed are not listed until rewritten (there is no
-  backfill). The
+  `FsStore` keeps an append-only index, `objects.log` ([ADR-0218](0218-object-index-append-only-log.md)),
+  that is **authoritative on disk**: a process reads what others appended. This matters under process
+  isolation: an isolation worker has its own `FsStore`, so an in-memory authority would make the parent's
+  `GET /act` miss objects a worker created. A damaged index is an error, never an empty one; the data under
+  `state/` is intact. Object `DELETE` ([ADR-0030](0030-object-binding-modes.md)) prunes the index via
+  `delete_attrs`.
+- **Executor seam.** `GET /act` runs on `Executor::query_objects` (the ordered, keyset-cursor `query`
+  primitive of [ADR-0053](0053-data-plane-enablers-query-negotiation-binary.md)), which adds the ACL filter
+  over the store's raw keys. The
   `@` namespace and other non-addressable keys (`is_addressable_object_path`) are excluded. The
   process backend delegates to its in-process `inner`.
 - **Invariant.** The listing includes a path only when the caller's ACL-filtered read of it is
   non-empty (an empty object is listed for its owner, ADR-0030); `properties` is that map's size.
-  **The listing is a subset of what `GET /v1/<obj>` would reveal** — it can never name an object, or
+  **The listing is a subset of what `GET /act/<obj>` would reveal** — it can never name an object, or
   count a property, the caller couldn't read directly.
 - **Pagination.** Paginated per [AIP-158](https://google.aip.dev/158): `?pageSize` (default and hard
   max 1000, `MAX_PAGE_SIZE`) bounds per-request work — without a cap, an unauthenticated O(objects)
   scan is an asymmetric-cost DoS. `?pageToken` is an opaque token the server sealed ([ADR-0071](0071-verb-object-query.md),
-  restact#291 amendment) and resumes after the position the previous page reached; the response
+  restact#291) and resumes after the position the previous page reached; the response
   carries `nextPageToken` when a further readable object exists, or when the page ended at an examination cap
-  before the prefix was exhausted, and never truncates silently. Further narrowing is ADR-0038 (`filter`, `read_mask`) and this ADR's restact#456
-  amendment (`prefix`).
-- **Routing.** `GET /v1` (the API root = the object collection). It does not overlap `/v1/modules` or
-  the `/v1/{*path}` catch-all (which requires at least one segment). `/v1/objects` was rejected: it
+  before the prefix was exhausted, and never truncates silently. Further narrowing is ADR-0038 (`filter`, `read_mask`) and the `prefix` parameter
+  below.
+- **Routing.** `GET /act` (the API root = the object collection). It does not overlap `/act/modules` or
+  the `/act/{*path}` catch-all (which requires at least one segment). `/act/objects` was rejected: it
   would shadow an object literally named `objects`.
 - **Access log.** With `RESTACT_ACCESS_LOG` set (off by default), data-plane and listing requests log
   one `access method=… path=… subject=… status=…` line to stderr — never object values. See below.
@@ -64,15 +62,13 @@ Add an OPTIONAL, discovery-gated **object collection listing**: `GET /v1` return
 ## Consequences
 
 - **Security posture — anonymous enumerability.** On a host with no authentication configured and
-  public-read undeclared properties, `GET /v1` lets any caller enumerate every object that has
+  public-read undeclared properties, `GET /act` lets any caller enumerate every object that has
   readable data in one request. This is a *strict subset* of what the data plane already exposes
   anonymously; only the "must already know the path" obscurity is removed, which was never a
   security control. Operators who want non-enumerable storage MUST enable auth and non-public read
   ACLs (an authenticated host defaults to `strict` object binding, ADR-0113), and SHOULD rate-limit
-  (`RESTACT_MAX_INFLIGHT`, a reverse proxy) before exposing `GET /v1` to untrusted callers; the
+  (`RESTACT_MAX_INFLIGHT`, a reverse proxy) before exposing `GET /act` to untrusted callers; the
   per-tenant quota meters writes/fuel, not this read.
-- A rare cross-process interleave of two first-writes can drop one from the index; it self-heals on
-  that path's next write.
 - The frozen WIT contract is untouched — an HTTP/storage feature, not a guest capability.
 - Advertised in discovery (`object-listing`), enumerated in `featureToken`
   (`openapi/x-restact-extension.schema.json`), specified in the Objects draft (§Object collection listing),
@@ -90,9 +86,9 @@ the line on single ASCII spaces and read each field at its first occurrence. `pa
 `access method=… path=… subject=… status=…` is fixed.
 
 **Scope.** `RESTACT_ACCESS_LOG` covers every emitting site: the bare-object data plane, the
-`?meta=…` facet read, the accessor-dispatch exit, the `GET /v1` listing, the SSE subscribe arm (a
+`?meta=…` facet read, the accessor-dispatch exit, the `GET /act` listing, the SSE subscribe arm (a
 synthetic `method=GET-SSE`), registration create and delete, the sub-token mint (at `/tokens/sub`,
-without the `/v1` prefix), the grant and token routes (`/v1/tokens/grants`, `/tokens/exchange`,
+without the `/act` prefix), the grant and token routes (`/act/tokens/grants`, `/act/tokens/exchange`,
 grant redeem) and the MCP facet (synthetic method `MCP`). The authoritative list is the operator
 row in [`docs/configuration.md`](../../docs/configuration.md). `RESTACT_ACCESS_LOG_INVOCATIONS` (default off, inert unless
 `RESTACT_ACCESS_LOG` is on) extends the same line to verb invocations, one line per invocation, with
@@ -101,51 +97,45 @@ because this line's volume is deployed behaviour. The line never logs object val
 unsampled record of record: ADR-0100's metric route labels fold into an overflow series past their
 cardinality limit, and this line does not.
 
-## Amendment (2026-10-19, restact#456): a `prefix` on the listing (feature `object-listing-prefix`)
+## A `prefix` on the listing (feature `object-listing-prefix`, restact#456)
 
-Driven by restact#456, the first of three options for a downstream consumer that pages through
-one subtree of the store. It
-builds on restact#291 (sealed page tokens, [ADR-0071](0071-verb-object-query.md)'s amendment of the
-same date) and takes in the PostgreSQL fix for restact#378 as a prerequisite. New feature token:
-`object-listing-prefix`. The standard changes (L11) and the PostgreSQL change to byte order (L7)
-are approved, and a prefix must end in `/` (L2).
+restact#456 is the first of three options for a downstream consumer that pages through one subtree of the
+store. It builds on sealed page tokens (restact#291, [ADR-0071](0071-verb-object-query.md)) and on
+byte-order paging on PostgreSQL (restact#378, L7). Feature token: `object-listing-prefix`. A prefix must end
+in `/` (L2); the standard changes are L11.
 
 ### Context
 
-`GET /v1` cannot be narrowed to a subtree, so a client walks the whole listing or seeks into it. A
-downstream embedder seeks: it sends `pageToken=<the prefix without its trailing slash>` and keeps
-the entries that start with the prefix.
-restact#291 seals the token, so each of those seeks now answers `400 invalid-input`; the draft
-already forbade building one (§Collections).
+Without the parameter, `GET /act` cannot be narrowed to a subtree, so a client has to walk the whole listing.
+Seeking into it with a hand-built `pageToken` is not possible: a sealed token (restact#291) answers
+`400 invalid-input`, and the draft forbids building one (§Collections).
 
-The shared core already takes a prefix. `ExecCtx::query_objects` has a `prefix` argument:
-`object.query` passes the verb's, and `list_objects_op` passes `""`. The sealed token's AAD already
-binds it (ADR-0071 amendment, A3). On the HTTP side this is a parameter, a validator and a feature
-token.
+The shared core already took a prefix. `ExecCtx::query_objects` has a `prefix` argument, `object.query`
+passes the verb's, and the sealed token's AAD binds it (ADR-0071, A3). On the HTTP side the parameter is a
+validator and a feature token.
 
-Both MCP `list_objects` tools fake it today (restact-mcp's `filter_objects_by_prefix`, the host
-facet's `filter_by_prefix`): they drop non-matching entries from the page the host returned, so a
-caller gets sparse or empty pages and still walks the whole store (`mcp/SPEC-GAPS.md` (j)).
+A client-side filter in the MCP `list_objects` tools would drop non-matching entries from the page
+the host returned, so a caller would get sparse or empty pages and still walk the whole store
+(`cli/docs/mcp/SPEC-GAPS.md` (j)).
 
-The cost showed on PostgreSQL. `PgStore::query` matched the prefix with `object_path LIKE $1` and
-ordered by `object_path` in the database collation. restact#378 records that `LIKE $1` loses the
-`object_attrs_path_pattern` index under generic plans, which sqlx's cached statements reach after
-five executions, and that in `en_US` and ICU databases even custom plans walk the primary key: about
-200k rows read. Until now only a deployer whose verb holds the `object` grant could
-choose the prefix. This amendment gives the choice to every caller, anonymous ones included on a
-read-open host.
+The cost is real on PostgreSQL. Matching the prefix with `object_path LIKE $1`, ordered by
+`object_path` in the database collation, is expensive: restact#378 records that `LIKE $1` loses the
+`object_attrs_path_pattern` index under generic plans, which sqlx's cached statements reach after five
+executions, and that in `en_US` and ICU databases even custom plans walk the primary key: about 200k rows
+read. Without the parameter only a deployer whose verb holds the `object` grant could choose the prefix. The
+parameter gives the choice to every caller, anonymous ones included on a read-open host.
 
 ### Decisions
 
 **L1. Token `object-listing-prefix`, advertised unconditionally.** It names one observable
-behaviour: `GET /v1` honours `prefix`. It is not folded into `object-query`, because hosts have
+behaviour: `GET /act` honours `prefix`. It is not folded into `object-query`, because hosts have
 advertised that token since ADR-0038 while ignoring `prefix`, and a client could not tell them apart
 (registry rules: one token per independently observable behaviour, and a token is never redefined).
 There is no runtime switch, as there is none for `object-query`: a prefixed listing is a subset of
 the unprefixed one under the same caps (L6), so turning it off would only send clients back to
 walking the whole store. The standard's off-switch is the absent token (L8).
 
-**L2. A string prefix that ends in `/`.** `GET /v1?prefix=P` lists the objects the unprefixed
+**L2. A string prefix that ends in `/`.** `GET /act?prefix=P` lists the objects the unprefixed
 listing would list whose path begins with P. P is empty or ends in `/`; any other value is
 `400 invalid-input` (L4). An empty or absent `prefix` is the whole listing, and the two are the same
 request for token purposes (both bind `""`).
@@ -155,7 +145,7 @@ request for token purposes (both bind `""`).
   with each path code point by code point: case-sensitive, no Unicode normalisation, no further
   decoding.
 - What it selects. `ws/7/` selects every path below `ws/7` at any depth, and not `ws/7` itself, which
-  a client reads with `GET /v1/ws/7`.
+  a client reads with `GET /act/ws/7`.
 - It is still a plain string prefix. On a P that ends in `/`, a string match and a whole-segment
   match select the same rows, so `Store::query`, the token's `lp(prefix)` AAD field (ADR-0071 A3) and
   `obj.query` keep one meaning, and no store needs segment logic. The `/` rule is the one check
@@ -169,14 +159,14 @@ request for token purposes (both bind `""`).
   guessed segment name: a dictionary attack, not extraction. Residual risk states what that still
   reveals.
 - `obj.query` refuses the same prefixes the listing does, so it offers no finer probe than the listing
-  (see the 2026-12-15 amendment below). Probing through it needs a verb that holds the `object`
+  (see "`obj.query` refuses the prefixes the listing refuses" below). Probing through it needs a verb that holds the `object`
   grant: a deployer's choice, not a surface every host exposes. Under auth an anonymous caller cannot deploy
   (M3); with no auth configured anyone can, which Residual risk covers.
 
-**L3. No path-scoped listing route.** `GET /v1/<prefix>/` would overload the data-plane path, where
+**L3. No path-scoped listing route.** `GET /act/<prefix>/` would overload the data-plane path, where
 a trailing `/` is already `400 invalid-input` and accessor dispatch (ADR-0037) answers `GET` with a
-bound `:list` verb. `GET /v1/<parent>/children` would shadow an object of that name, as
-`/v1/objects` would have. A `:list` accessor stays app-defined and `obj.query` the verb-tier twin.
+bound `:list` verb. `GET /act/<parent>/children` would shadow an object of that name, as
+`/act/objects` would have. A `:list` accessor stays app-defined and `obj.query` the verb-tier twin.
 
 **L4. Validation, in `list_objects_op`.** A non-empty prefix is refused with `400 invalid-input`
 when:
@@ -218,15 +208,15 @@ token never re-scoping a walk.
 **L6. Authority and caps are unchanged, and the prefix is never logged.** The prefix only narrows the
 range handed to the existing loop in `ExecCtx::query_objects_capped`. Every row is still read through
 the presenting principal's ACL (`read_object_from_attrs`, the owner-empty rule, the filter on the
-readable map). `MAX_QUERY_SCAN` (10 000 candidates per request) and `MAX_PAGE_SIZE` (1000) apply as
-before, and a capped scan still returns an empty page with a token (ADR-0071 A6). A sub-token is
+readable map). `MAX_QUERY_SCAN` (10 000 candidates per request) and `MAX_PAGE_SIZE` (1000) apply,
+and a capped scan still returns an empty page with a token (ADR-0071 A6). A sub-token is
 still refused at `sub_tokens::deny_unscoped` before any parameter is read: ADR-0092 gives a v1
 sub-token a direct read of an in-scope object and nothing more, and listing its subtree would widen
-that. The access log keeps `path=/v1`, and the prefix gets no span attribute. The loop's two
-diagnostics that print the prefix today, `store_error` (a failed store read) and `scan_cap_hit` (a
-capped scan), stop printing it and name the plane (listing or query) instead. Both are reachable by
+that. The access log keeps `path=/act`, and the prefix gets no span attribute. The loop's two
+diagnostics, `store_error` (a failed store read) and `scan_cap_hit` (a capped scan), never print the
+prefix; they name the plane (listing or query). Both are reachable by
 callers, the second on demand by anyone who aims a prefix at 10 000 unreadable rows, and the prefix
-is caller-chosen text that says what the caller was looking for. The change covers `obj.query` too,
+is caller-chosen text that says what the caller was looking for. That covers `obj.query` too,
 whose prefix may carry its caller's input. A log-capture test over a fault-injecting store pins that
 a marker prefix reaches neither line.
 
@@ -234,8 +224,7 @@ a marker prefix reaches neither line.
 backend delegates `query_objects` to `inner`), so they agree by construction. Mem and Fs already
 serve a prefix as a range over their sorted path index (`query_over_index`): start at the first path
 not less than P, stop at the first that does not start with P, O(range + page) attribute reads. Fs
-clones its in-memory index, as today. PostgreSQL gets the restact#378 fix first, as its own change in
-this program (`Closes #378`), landing before the parameter or with it:
+clones its in-memory index. PostgreSQL uses a byte range (restact#378):
 - The prefix becomes a byte range: `object_path ~>=~ $lo AND object_path ~<~ $hi`, where `$hi` is P
   with its last character replaced by the next Unicode scalar value (trailing U+10FFFF characters are
   dropped first, and with nothing left there is no upper bound). For a listing prefix that is P with
@@ -256,10 +245,8 @@ this program (`Closes #378`), landing before the parameter or with it:
   `object_attrs_path_c ON object_attrs (object_path COLLATE "C")` in a new migration. Memo A
   measured that a `COLLATE "C"` range needs that index; the primary key does not serve it.
 
-PostgreSQL page order therefore changes from the database collation to byte order, for `GET /v1` and
-for `obj.query`, and matches Mem and Fs, the parity ADR-0053 and ADR-0071 already claim. There are no
-deployments to migrate, so there is no compatibility switch. A walk that straddles the upgrade may
-skip or repeat rows, as any change of order would.
+PostgreSQL page order is therefore byte order, not the database collation, for `GET /act` and for
+`obj.query`, and matches Mem and Fs, the parity ADR-0053 and ADR-0071 claim.
 
 **L8. Discovery and the absent host.** A host that does not advertise `object-listing-prefix` may
 ignore `prefix`, as a host without `object-query` may ignore `filter`, so a client MUST NOT send it
@@ -276,7 +263,7 @@ the data plane is documented only by an operator's base document (ADR-0055), and
 (`"library/book"` still means paths that start with `library/book`), and narrow server-side as far
 as L2 allows. The tool splits the prefix after its last `/`. The head, through that `/` and possibly
 empty, goes to the host as `prefix=`; a non-empty tail is matched by the tool over the page the host
-returns, as both tools match the whole prefix today. A prefix that ends in `/` therefore gets full
+returns. A prefix that ends in `/` therefore gets full
 pages, and only a tail can make a page sparse; the tool descriptions say to end the prefix with `/`.
 The tail match runs over rows the host has already ACL-filtered, so an unreadable row costs it
 nothing and it reopens no timing channel. A head the host refuses (`/a/`, `a//`) comes back as a
@@ -287,17 +274,13 @@ walk by repeating the same prefix.
 - restact-mcp also talks to other hosts. When the head is non-empty it discovers first. On a host
   advertising `object-listing-prefix` it sends the head as `prefix=` (form-encoded by the query
   builder, like `pageToken`) and filters bridge-side only by the tail. Elsewhere it sends no
-  `prefix=` and filters by the whole prefix, as today (`filter_objects_by_prefix`). The rows are the
-  same either way. restact-mcp keeps its stricter `route::data_path` check on the argument, and
-  `mcp/SPEC-GAPS.md` (j) becomes shipped.
+  `prefix=` and filters by the whole prefix. The rows are the same either way. restact-mcp keeps its
+  stricter `route::data_path` check on the argument.
 
-**L11. Standard surfaces.** No `wit/` change. On restact-specs branch `feat/list-prefix`, the draft
-gains one paragraph in §Object collection listing and one item in Security Considerations, and the
-feature-tokens registry gains the `object-listing-prefix` row; its `object-listing` row loses "under
-a prefix", which was never true. The x-restact schema's `featureToken` enum gains
-`object-listing-prefix`: spike-smoke validates live discovery against it
-(`openapi/scripts/check_discovery.py`), so the host cannot advertise the token without it. All
-three are approved.
+**L11. Standard surfaces.** No `wit/` change. The Objects draft has a paragraph in §Object collection listing
+and a Security Considerations item, and the feature-tokens registry has the `object-listing-prefix` row. The
+x-restact schema's `featureToken` enum has `object-listing-prefix`: spike-smoke validates live discovery
+against it (`openapi/scripts/check_discovery.py`), so the host cannot advertise the token without it.
 
 ### Alternatives considered
 
@@ -318,13 +301,11 @@ three are approved.
   reopening the timing channel, because the tail is matched over readable rows only (L10).
 - **Fold into `object-query`.** Lost: hosts advertising it since ADR-0038 would silently ignore
   `prefix` (L1).
-- **A path-scoped route** (`GET /v1/<prefix>/`, `/v1/<parent>/children`). Lost to routing collisions
+- **A path-scoped route** (`GET /act/<prefix>/`, `/act/<parent>/children`). Lost to routing collisions
   (L3).
 - **Answer an unlistable prefix with an empty page.** Lost on the HTTP plane: the common mistake, a
-  leading `/`, would look like an empty store. `obj.query` answered this way when this ADR was accepted,
-  on the grounds that a verb builds prefixes from data it holds and a trap would change shipped verb
-  behaviour; a maintainer ruled otherwise on 2026-12-15, and it now fails the invocation with
-  `invalid-input` (amendment below).
+  leading `/`, would look like an empty store. `obj.query` refuses the same
+  prefixes (below).
 - **Refuse every control character.** Lost: paths can hold them, the data plane reads them, and the
   prefix is neither logged nor echoed, so the refusal would close no injection surface and would only
   make such paths unlistable by prefix. Only U+0000, which PostgreSQL cannot store, is refused.
@@ -346,14 +327,14 @@ three are approved.
 
 ### Consequences
 
-- `GET /v1?prefix=ws/7/` costs O(subtree) on every store, where a client used to page the whole
-  store. The downstream sidecar can stop building tokens. A client that wants `ws/7`
+- `GET /act?prefix=ws/7/` costs O(subtree) on every store, where a client without the
+  parameter pages the whole store. The downstream sidecar needs no built tokens. A client that wants `ws/7`
   and its subtree lists `prefix=ws/7/` and reads `ws/7` directly.
-- PostgreSQL listing and `obj.query` pages come back in byte order, as on Mem and Fs. `like_prefix`
-  and the `LIKE` predicate go away.
+- PostgreSQL listing and `obj.query` pages come back in byte order, as on Mem and Fs, with no `LIKE`
+  predicate.
 - The draft (a paragraph and a Security Considerations item), the feature-tokens registry and the
-  schema's `featureToken` enum change, all approved (L11).
-- The query loop's `store_error` and `scan_cap_hit` lines no longer carry the prefix, for the listing
+  schema's `featureToken` enum carry the parameter (L11).
+- The query loop's `store_error` and `scan_cap_hit` lines do not carry the prefix, for the listing
   and for `obj.query` (L6).
 - Conformance gains `OPT/OBJLIST-PREFIX-01` and `AUTHZ/OBJLIST-PREFIX`, both gated on
   `object-listing-prefix`. Their page-token sub-checks run only when the host returns a
@@ -384,11 +365,10 @@ diagnostics (L6). JS and Python runners: unchanged.
 - **The count residual holds per segment.** ADR-0071's A6 still applies under a prefix: an empty
   page that carries a token says "at least 10 000 candidates you cannot read under this prefix", and
   repeated paging counts them to within 10 000.
-- **Who could already do this.** Before this amendment both channels were open, at character
-  granularity, to anyone able to deploy a verb with the `object` grant, through `obj.query`, and they
-  still are. With no auth configured anyone may deploy (M3), so on such a host the `/` rule slows a
-  determined prober but does not stop one. This ADR's Consequences posture applies: a host that
-  exposes the listing to untrusted callers enables auth, non-public read ACLs and rate limiting.
+- **The verb tier gets no finer probe.** `obj.query` refuses the prefixes the listing refuses (below), so a
+  verb with the `object` grant probes at the same whole-segment granularity. With no auth configured anyone
+  may deploy and list (M3). A host that exposes the listing to untrusted callers enables auth, non-public read
+  ACLs and rate limiting.
 - With `filter`, a prefix narrows the probe further; the filter matches readable values only.
 - On Mem and Fs, a path that contains U+0000 cannot be reached by a prefix that includes the NUL,
   only under a shorter prefix.
@@ -397,41 +377,38 @@ diagnostics (L6). JS and Python runners: unchanged.
 
 ### References
 
-ADR-0023, ADR-0037, ADR-0038, ADR-0052, ADR-0053, ADR-0055, ADR-0071 (restact#291 amendment),
+ADR-0023, ADR-0037, ADR-0038, ADR-0052, ADR-0053, ADR-0055, ADR-0071 (restact#291),
 ADR-0092; Objects draft §Object collection listing; draft §Collections, Security Considerations; restact#291,
 restact#378, restact#380, restact#456, restact#458; restact-mcp `mcp/SPEC-GAPS.md` (j).
 
-## Amendment (2026-12-15, restactd#2202): `obj.query` refuses the prefixes the listing refuses
+## `obj.query` refuses the prefixes the listing refuses (restactd#2202)
 
 A verb's `object.query` and the native `query` capability fail the invocation with `invalid-input` on a
-prefix `GET /v1` refuses, before any read, instead of answering an empty page. The passages above
-that described `obj.query` accepting any prefix are revised to this state. A verb without the `object`
-grant still gets an empty page. Details: [ADR-0071](0071-verb-object-query.md), amendment of 2026-12-15.
+prefix `GET /act` refuses, before any read, instead of answering an empty page. A verb without the `object`
+grant still gets an empty page. Details: [ADR-0071](0071-verb-object-query.md).
 
-## Amendment (2026-12-16, restactd#2238): every listing-plane caller is checked
+## Every listing-plane caller is checked (restactd#2238)
 
 The prefix check sits in the shared query core, so every caller of the listing plane gets it, not only the
-`GET /v1` handler: an embedder's custom route calling `RouteExecutor::query_objects` included. A route that
+`GET /act` handler: an embedder's custom route calling `RouteExecutor::query_objects` included. A route that
 forwards a client prefix gets `PageTokenError::PrefixRefused` before any read, with the listing's own text and
 never the prefix, and maps it to its own status. Host-chosen prefixes (the demo's `""`) are inside the grammar.
 
-## Amendment (2026-12-23, restactd#2334): a new object's path has at most 32 segments
+## A new object's path has at most 32 segments (restactd#2334)
 
-Accepted by Christopher Byrd, 2026-12-23. Creating an object whose path has more than 32 segments is refused
+Creating an object whose path has more than 32 segments is refused
 `400` `invalid-input` by every way of creating one, before the ancestor and policy walks, which read one
 level per segment. Only creation is limited: an object stored deeper stays usable. Rows that are not
 objects (a shared property's, the host's own) are not held to it.
 
-## Amendment (2026-12-23, restactd#2360): what a listing page holds
-
-Accepted by Christopher Byrd, 2026-12-23.
+## What a listing page holds (restactd#2360)
 
 - **A page may be short.** Besides `pageSize` and the two examination caps, a page ends when the values it
-  returns pass 64 MiB ([ADR-0071](0071-verb-object-query.md), amendment of the same date). It then has fewer
+  returns pass 64 MiB ([ADR-0071](0071-verb-object-query.md)). It then has fewer
   entries than `pageSize` and a `nextPageToken`. `nextPageToken` alone says whether more objects follow.
 - **It holds what it returns.** For each entry the host keeps the path, the number of readable properties and
   the values `readMask` names. A listing without `readMask` keeps no values, so only the row counts end its
-  pages. `properties` and `values` are the same as before, inherited values and defaults included.
+  pages. `properties` and `values` are unaffected, inherited values and defaults included.
 - **It stops with its request.** When the request's deadline passes, the client gets `504` `timeout` and the
   scan ends.
 - **It tells nothing about the rest.** Where a page ends, and how long its token is, does not depend on the size

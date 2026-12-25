@@ -511,6 +511,76 @@ fn mn_props_false_concurrent_conflict_cases() {
     );
 }
 
+// ---- ADR-0047: a write the reset refuses, past the request refusal and before its re-read of the record
+
+/// The write waits for the verb's cluster lock while the reset clears the registry and stops before its
+/// wipe. Refused, it loads nothing: the registry ends with no verb the store does not hold.
+fn refused_write_loads_nothing(method: &'static str, prop: &str, body: &str) {
+    let fs = FaultStore::new(Arc::new(MemStore::new()));
+    let store: Arc<dyn Store> = fs.clone();
+    let (a, _b) = pair_on(store.clone(), store);
+    deploy(&a, "mrs:go");
+    let rt = tokio::runtime::Builder::new_current_thread().build().expect("runtime");
+    let gate = rt.block_on(a.st.reset_gate.hold());
+
+    let (held_tx, held_rx) = channel::<()>();
+    let (release, release_rx) = channel::<()>();
+    let co = a.st.coordinator.clone();
+    std::thread::spawn(move || {
+        let _ = co.with_locks(&["verb:mrs:go"], &mut || {
+            let _ = held_tx.send(());
+            let _ = release_rx.recv_timeout(Duration::from_secs(30));
+            Ok(())
+        });
+    });
+    held_rx.recv_timeout(Duration::from_secs(5)).expect("the cluster lock verb:mrs:go was taken");
+    let read = fs.signal_on_deployment_read("mrs:go");
+    let (tx, rx) = channel();
+    let st = a.st.clone();
+    let (uri, body) = (format!("/act/mrs:go/{prop}"), body.as_bytes().to_vec());
+    std::thread::spawn(move || {
+        let _ = tx.send(send_full(&st, "alice", method, &uri, Some("application/json"), &[], body));
+    });
+    read.recv_timeout(Duration::from_secs(10)).expect("the write read the record before the reset");
+
+    let (at_wipe_tx, at_wipe) = channel::<()>();
+    let (go, go_rx) = channel::<()>();
+    fs.before_next_wipe(Box::new(move || {
+        let _ = at_wipe_tx.send(());
+        let _ = go_rx.recv_timeout(Duration::from_secs(30));
+    }));
+    let exec = a.exec.clone();
+    let reset = std::thread::spawn(move || exec.reset().is_ok());
+    at_wipe.recv_timeout(Duration::from_secs(5)).expect("the reset reached its wipe");
+    drop(release);
+    let (s, h, reply) = rx.recv_timeout(Duration::from_secs(10)).expect("the write answers while the reset runs");
+    drop(go);
+    assert!(reset.join().expect("reset thread"), "the reset completes");
+    drop(gate);
+
+    assert_eq!(s, StatusCode::SERVICE_UNAVAILABLE, "{method}: {reply}");
+    assert_eq!(h.get(header::RETRY_AFTER).and_then(|v| v.to_str().ok()), Some("1"), "{method}: {reply}");
+    assert!(reply.contains("the host is being reset; retry"), "{method}: {reply}");
+    assert!(a.st.store.deployment("mrs:go").expect("store read").is_none(), "control: the store is wiped");
+    assert!(a.exec.verb_registration_at("mrs:go").is_none(), "{method}: the registry holds a verb the store does not");
+}
+
+fn mn_props_write_refused_by_a_reset_loads_nothing() {
+    refused_write_loads_nothing("PUT", "props", COUNT);
+}
+
+fn mn_verb_removal_refused_by_a_reset_loads_nothing() {
+    refused_write_loads_nothing("DELETE", "code", "");
+}
+
+#[test]
+fn mn_reset_refused_write_cases() {
+    crate::tests::test_support::run_cases!(
+        mn_props_write_refused_by_a_reset_loads_nothing,
+        mn_verb_removal_refused_by_a_reset_loads_nothing,
+    );
+}
+
 /// Maintainer ruling (2026-11-07): the props: lock is taken on EVERY backend. One in-memory node, no
 /// peers: A's declaration is parked between its check and its save; B's declaration of the same
 /// name on the sibling verb must wait for the lock and then be refused.
