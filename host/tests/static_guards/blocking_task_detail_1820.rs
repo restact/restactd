@@ -4,15 +4,15 @@
 //! response fails here with its file:line.
 //!
 //! Limits: the scan is textual. A failure mapped into a wrapper that is formatted later (`map_err` into an
-//! error type whose Display reaches a response) is not followed, braces inside string literals are
-//! counted by the test-module blanker, a nested block comment ends at its first `*/`, and a match arm
-//! more than 12 lines below its await is not followed.
+//! error type whose Display reaches a response) is not followed, nor is a match arm more than 12 lines below
+//! its await, or a use more than 7 lines below its arm. A span's `record` is not a log macro, so handing it
+//! the failure is flagged.
 
 use std::path::{Path, PathBuf};
 
 /// A failure message built for a response names the task that failed.
 const FAILED_PHRASES: &[&str] = &["task failed", "task panicked", "task aborted", "task was cancelled"];
-/// A line that logs the failure is the correct half of the fix.
+/// What a log macro is given goes to the log, which is the fix: the call is exempt, not its line.
 const LOG_MACROS: &[&str] = &["tracing::", "eprintln!", "println!", "log::", "task_failed!"];
 /// What a handler awaits to hop onto another task; the failure it returns is a `JoinError`.
 const HOPS: &[&str] = &[
@@ -53,66 +53,6 @@ fn rs_files(dir: &Path, out: &mut Vec<PathBuf>) {
     }
 }
 
-/// The production lines of a file: comments blanked and every `#[cfg(test)] mod` block blanked (by brace depth,
-/// wherever it sits), so a test module's `format!` is not a site.
-fn production_lines(text: &str) -> Vec<String> {
-    let raw: Vec<&str> = text.lines().collect();
-    let mut out: Vec<String> =
-        raw.iter().map(|l| if l.trim_start().starts_with("//") { String::new() } else { (*l).to_string() }).collect();
-    let mut i = 0;
-    while i < raw.len() {
-        if raw[i].trim() == "#[cfg(test)]" && raw.get(i + 1).is_some_and(|n| n.trim_start().starts_with("mod ")) {
-            let mut depth: i32 = 0;
-            let mut opened = false;
-            let mut j = i + 1;
-            out[i].clear();
-            loop {
-                let l = raw[j];
-                opened |= l.contains('{');
-                depth += l.matches('{').count() as i32 - l.matches('}').count() as i32;
-                out[j].clear();
-                // `mod tests;` ends on its own line; a `;` inside a block (a `use`) ends nothing.
-                if (opened && depth <= 0) || (j == i + 1 && l.trim_end().ends_with(';')) {
-                    break;
-                }
-                j += 1;
-                if j >= raw.len() {
-                    break;
-                }
-            }
-            i = j;
-        }
-        i += 1;
-    }
-    out
-}
-
-/// How many bytes of `s`, which starts at a quote or a comment, to keep and then to blank.
-fn opaque_span(s: &str, raw_hashes: Option<usize>) -> (usize, usize) {
-    if s.starts_with("//") {
-        return (0, s.find('\n').unwrap_or(s.len()));
-    }
-    if s.starts_with("/*") {
-        return (0, s.find("*/").map_or(s.len(), |p| p + 2));
-    }
-    let body = &s[1..];
-    if let Some(n) = raw_hashes {
-        return (1, body.find(&format!("\"{}", "#".repeat(n))).unwrap_or(body.len()));
-    }
-    let quote = s.chars().next().unwrap_or('"');
-    // Without a closing quote right after one character, `'` opens a lifetime.
-    if quote == '\'' && !body.starts_with('\\') && body.chars().nth(1) != Some('\'') {
-        return (1, 0);
-    }
-    let mut escaped = false;
-    let end = body.char_indices().find(|(_, c)| {
-        let closes = !escaped && *c == quote;
-        escaped = !escaped && *c == '\\';
-        closes
-    });
-    (1, end.map_or(body.len(), |(p, _)| p))
-}
-
 /// Spaces over `from..to`, byte for byte, so columns and line breaks stay put.
 fn blank(s: &mut String, from: usize, to: usize) {
     let spaces: String =
@@ -120,32 +60,42 @@ fn blank(s: &mut String, from: usize, to: usize) {
     s.replace_range(from..to, &spaces);
 }
 
-/// The text with comments and the insides of literals blanked, so only the code's brackets are counted.
-fn mask(text: &str) -> String {
-    let mut out = text.to_string();
-    let mut at = 0;
-    while let Some(p) = out[at..].find(['"', '\'', '/']) {
-        let p = at + p;
-        let s = &out[p..];
-        if s.starts_with('/') && !s.starts_with("//") && !s.starts_with("/*") {
-            at = p + 1;
-            continue;
+/// The production lines of a file in two views, column for column: with comments blanked, and with literals
+/// blanked too, so brackets are counted on code alone. Every `#[cfg(test)] mod` block is empty in both.
+fn production_views(src: &str) -> (Vec<String>, Vec<String>) {
+    let text = crate::rust_source::blank_source(src, true);
+    let bare = crate::rust_source::blank_source(src, false);
+    let code: String = text
+        .chars()
+        .zip(bare.chars())
+        .map(|(t, c)| if t == c { c.to_string() } else { " ".repeat(t.len_utf8()) })
+        .collect();
+    let split = |s: &str| s.lines().map(str::to_string).collect::<Vec<_>>();
+    let (mut text, mut code) = (split(&text), split(&code));
+    let mut i = 0;
+    while i < code.len() {
+        if code[i].trim() == "#[cfg(test)]" && code.get(i + 1).is_some_and(|n| n.trim_start().starts_with("mod ")) {
+            let mut depth: i32 = 0;
+            let mut opened = false;
+            let mut j = i + 1;
+            text[i].clear();
+            code[i].clear();
+            while j < code.len() {
+                let l = std::mem::take(&mut code[j]);
+                text[j].clear();
+                opened |= l.contains('{');
+                depth += l.matches('{').count() as i32 - l.matches('}').count() as i32;
+                // `mod tests;` ends on its own line; a `;` inside a block (a `use`) ends nothing.
+                if (opened && depth <= 0) || (j == i + 1 && l.trim_end().ends_with(';')) {
+                    break;
+                }
+                j += 1;
+            }
+            i = j;
         }
-        let before = out[..p].trim_end_matches('#');
-        let raw = (s.starts_with('"') && before.ends_with('r')).then(|| p - before.len());
-        let (keep, len) = opaque_span(s, raw);
-        blank(&mut out, p + keep, p + keep + len);
-        // Step over the closing quote, if the literal has one.
-        let closed = keep == 1 && len > 0 || out[p + keep..].starts_with(['"', '\'']);
-        let tail = if closed { 1 + raw.unwrap_or(0) } else { 0 };
-        at = (p + keep + len + tail).min(out.len());
+        i += 1;
     }
-    out
-}
-
-/// The masked form of [`production_lines`], line for line and column for column.
-fn code_lines(text: &str, lines: &[String]) -> Vec<String> {
-    mask(text).lines().zip(lines).map(|(c, l)| if l.is_empty() { String::new() } else { c.to_string() }).collect()
+    (text, code)
 }
 
 /// Both views with every log macro call blanked, from its name to its closing parenthesis.
@@ -170,7 +120,9 @@ fn without_logs(lines: &[String], code: &[String]) -> (Vec<String>, Vec<String>)
                 depth += i32::from(*c == '(') - i32::from(*c == ')');
                 *c == ')' && depth == 0
             });
-            let end = close.map_or(code.len(), |(q, _)| from + q + 1);
+            // A call with no end is left whole: blanking it would hide the rest of the file.
+            let Some((q, _)) = close else { continue };
+            let end = from + q + 1;
             blank(&mut text, at, end);
             blank(&mut code, at, end);
         }
@@ -210,6 +162,15 @@ fn err_binders(line: &str) -> Vec<(String, usize)> {
         take(at, 7);
     }
     out
+}
+
+/// Whether `rest`, the text after a binder's name, makes it a pattern: a match arm, a guard, an `if let` or one
+/// side of an or-pattern. Anything else builds an `Err` from the name, which is a use.
+fn in_pattern(rest: &str) -> bool {
+    let rest = rest.trim_start_matches([')', ' ']);
+    rest.starts_with("if ")
+        || rest.starts_with('=') && !rest.starts_with("==")
+        || rest.starts_with('|') && !rest.starts_with("||")
 }
 
 /// The name a closure right after the await binds: `.map_err(|X|`, `.unwrap_or_else(|X|` or `.or_else(|X|`.
@@ -384,9 +345,7 @@ fn leaks(lines: &[String], code: &[String], k: usize, x: &str) -> bool {
 
 /// Every `file:line` that turns a failed blocking task into response text.
 fn offending_sites(file: &str, text: &str) -> Vec<String> {
-    let lines = production_lines(text);
-    let code = code_lines(text, &lines);
-    // What a log macro is given goes to the log, so uses are looked for outside those calls only.
+    let (lines, code) = production_views(text);
     let (seen, seen_code) = without_logs(&lines, &code);
     let mut hits = Vec::new();
     let add = |hits: &mut Vec<String>, k: usize| {
@@ -409,20 +368,21 @@ fn offending_sites(file: &str, text: &str) -> Vec<String> {
     // A name bound to a hop's failure, whatever it is called, then used in a response or a stored error.
     for (i, line) in code.iter().enumerate() {
         // An arm's name lives a few lines; a closure's ends where its call closes.
-        let mut binders: Vec<(String, Option<usize>, usize)> = Vec::new();
-        if after_hop(&code, i, 12, false) {
-            binders.extend(err_binders(line).into_iter().map(|(x, col)| (x, Some(col), 8)));
-        }
+        let mut binders: Vec<(String, usize)> = Vec::new();
+        let arms = if after_hop(&code, i, 12, false) { err_binders(line) } else { Vec::new() };
+        binders.extend(arms.iter().map(|(x, _)| (x.clone(), 8)));
         if after_hop(&code, i, chain_reach(&code, i), true) {
             if let Some(x) = closure_binder(line) {
-                binders.push((x, None, closure_span(&code, i)));
+                binders.push((x, closure_span(&code, i)));
             }
         }
-        for (x, col, span) in binders {
-            // The pattern that binds the name is not a use of it.
+        for (x, span) in binders {
+            // A pattern that binds the name is not a use of it.
             let mut uses = seen.clone();
-            if let Some(col) = col {
-                blank(&mut uses[i], col, col + x.len());
+            for (name, col) in &arms {
+                if *name == x && in_pattern(&line[col + name.len()..]) {
+                    blank(&mut uses[i], *col, col + name.len());
+                }
             }
             for k in i..lines.len().min(i + span) {
                 if leaks(&uses, &seen_code, k, &x) {
@@ -535,7 +495,7 @@ fn exported_body_targets() -> Vec<String> {
 
 /// The last path segment of the target each `task_failed!(` names, with its `file:line`.
 fn task_failed_targets(file: &str, text: &str) -> Vec<(String, String)> {
-    let joined = production_lines(text).join("\n");
+    let joined = production_views(text).0.join("\n");
     joined
         .match_indices("task_failed!(")
         .filter_map(|(at, m)| {
@@ -638,12 +598,12 @@ fn expect_sites(cases: &[(String, usize, &str)]) {
     assert!(wrong.is_empty(), "\n{}", wrong.join("\n"));
 }
 
-/// An arm of a hop's match holding \`body\`, with the failure bound to \`join\`.
+/// An arm of a hop's match holding `body`, with the failure bound to `join`.
 fn join_arm(body: &str) -> String {
     format!("async fn f() {{\n    match tokio::task::spawn_blocking(g).await {{\n        Err(join) => {{\n{body}\n        }}\n    }}\n}}\n")
 }
 
-/// A closure on a hop's failure, bound to \`e\`.
+/// A closure on a hop's failure, bound to `e`.
 fn map_err(body: &str) -> String {
     format!("async fn f() {{\n    let r = tokio::task::spawn_blocking(g)\n        .await\n{body}\n}}\n")
 }
@@ -662,6 +622,19 @@ fn a_log_macro_exempts_only_its_own_span() {
         (join_arm(r#"let m = catalog::name(problem(S, "internal", join.to_string(), ""));"#), 1, "catalog:: is no log"),
         (join_arm(r#"let m = format!("{}; {}", task_failed!(T, "x", join), ROUTE);"#), 0, "only the macro has it"),
         (join_arm(r#"tracing::error!(detail = %format!("task failed: {join}"), "x");"#), 0, "formatted inside a log"),
+        (
+            join_arm("tracing::error!(\"see\n// note\", 1);\nreturn problem(S, join.to_string());"),
+            1,
+            "a // inside a literal",
+        ),
+        (join_arm("tracing::error!(\nreturn problem(S, join.to_string());"), 1, "a macro that never closes"),
+        (join_arm(r#"let m = object_log::render!(join.to_string());"#), 1, "a name ending in log"),
+        (
+            join_arm(r#"return problem(S, task_failed!(T, "x", route(), join).to_string());"#),
+            0,
+            "a call inside the macro",
+        ),
+        (join_arm(r#"tracing::error!("{}", format!("a")); bar(x, join);"#), 0, "a format! inside a log"),
     ]);
 }
 
@@ -698,7 +671,11 @@ fn parentheses_inside_literals_and_comments_are_not_counted() {
     let closure = "        .map_err(|e| {\n            let m = \":-)\";\n            e.to_string()\n        });";
     let open = "        .map_err(|e| { task_failed!(T, \"x\", e); fixed(\"(\") });\n    let e = parse()?;\n    Err(Failed(e.to_string()))";
     let open_format = "let a = format!(\"(\");\nlet b = (x, join);";
+    let nested = "/* a /* b */ \" */\nreturn problem(\nS,\njoin,\n);";
+    let generic = format!("async fn h<'a>(x: &str) {{}}\n{}", join_arm("return problem(S, join.to_string());"));
     expect_sites(&[
+        (join_arm(nested), 1, "a quote in a nested block comment"),
+        (generic, 1, "a lifetime above the hop"),
         (join_arm(close), 1, "a ) in the literal of a format!"),
         (join_arm(raw), 1, "a raw string"),
         (join_arm(escaped), 1, "an escaped quote"),
@@ -725,6 +702,33 @@ fn the_binding_is_not_a_use() {
         (one_line(r#"Err(join) => Err(Failed(join)),"#), 1, "rewrapped into a carrier"),
         (one_line(r#"Err(join) => problem(S, "internal", wrap(Err(join)), ""),"#), 1, "rebuilt as an Err"),
         (one_line(r#"Err(HopError::Join(join)) => problem(S, "internal", join, ""),"#), 1, "handed on, wrapped"),
+        (
+            one_line(r#"Err(A::Join(join)) | Err(B::Join(join)) => problem(S, "internal", "fixed".into(), ""),"#),
+            0,
+            "bound by either side of an or-pattern",
+        ),
+        (one_line("Err(HopError::Lost(e)) => {\n            problem(S, render(Err(e)))\n        }"), 1, "an Err built"),
+        (
+            "async fn f() {\n    let join = tokio::task::spawn_blocking(g).await.unwrap_err();\n    problem(S, wrap(Err(join)))\n}\n"
+                .to_string(),
+            1,
+            "an Err built from a name bound elsewhere",
+        ),
+    ]);
+}
+
+fn brackets_and_awaits_are_read_from_code_alone() {
+    let unawaited = |note: &str| {
+        format!("fn f() {{\n    let h = tokio::task::spawn_blocking(g); {note}\n    match s() {{\n        Err(e) => problem(S, e),\n    }}\n}}\n")
+    };
+    let after_module = |literal: &str| {
+        format!("#[cfg(test)]\nmod tests {{\n    const B: &str = {literal};\n    fn g() {{ let _ = format!(\"task failed: {{e}}\"); }}\n}}\n{}", join_arm("problem(S, join.to_string())"))
+    };
+    expect_sites(&[
+        (unawaited("// then .await"), 0, "an .await in a comment"),
+        (unawaited(r#"note("then .await");"#), 0, "an .await in a literal"),
+        (after_module(r#""{""#), 1, "a { in a test module's literal"),
+        (after_module(r#""}""#), 1, "a } in a test module's literal"),
     ]);
 }
 
@@ -758,5 +762,6 @@ fn blocking_task_detail_1820_batch_02() {
         parentheses_inside_literals_and_comments_are_not_counted,
         the_binding_is_not_a_use,
         an_arm_far_below_the_await_is_not_its,
+        brackets_and_awaits_are_read_from_code_alone,
     );
 }
