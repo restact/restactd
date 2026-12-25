@@ -117,7 +117,7 @@ pub(crate) async fn http_server_span_middleware(req: axum::extract::Request, nex
     // or recorded verbatim.
     let raw_host = req.headers().get(axum::http::header::HOST).and_then(|v| v.to_str().ok()).unwrap_or("").to_string();
     let validated_address = telemetry::facade::server_address(&raw_host).map(str::to_string);
-    let matched_route = req.extensions().get::<axum::extract::MatchedPath>().map(|m| m.as_str().to_string());
+    let matched_route = crate::server::dispatch::answering_route(&req).map(str::to_string);
     let span = telemetry::facade::http_server_span(&method, &scheme);
     if let Some(route) = &matched_route {
         telemetry::facade::record_http_route(&span, route);

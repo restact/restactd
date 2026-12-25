@@ -2648,6 +2648,32 @@ mod tests {
 
     const VERB_COND: &str = "verb-conditional-requests";
 
+    /// The bridge's own keys that overwrite a `meta` member of the same name.
+    const REPLACED: [&str; 5] = ["`reachable`", "`policyUnreadable`", "`propsUnreadable`", "`source`", "`etags`"];
+
+    fn names_the_replaced_members(text: &str) -> bool {
+        text.contains("replace") && text.contains("meta") && REPLACED.iter().all(|k| text.contains(k))
+    }
+
+    #[test]
+    fn get_verb_is_documented_with_its_facet_keys_and_the_members_it_replaces() {
+        let cat = build_catalog_with_gates(&[hd(0, "default", &conditional_doc())], false, &all_open());
+        let tool = find_tool(&cat, "get_verb").description.as_deref().unwrap();
+        for token in ["`policyFacet`", "`propsFacet`", "`data-properties`"] {
+            assert!(tool.contains(token), "the description does not name {token}: {tool}");
+        }
+        assert!(tool.split(". ").any(names_the_replaced_members), "no sentence says what is replaced: {tool}");
+
+        let readme = include_str!("../../docs/mcp/README.md");
+        assert!(
+            readme
+                .split("\n\n")
+                .any(|p| ["`policyFacet`", "`propsFacet`", "`data-properties`"].iter().all(|k| p.contains(k))),
+            "the README does not say where the facet reads land"
+        );
+        assert!(readme.split("\n\n").any(names_the_replaced_members), "the README does not say what is replaced");
+    }
+
     fn conditional_doc() -> DiscoveryDoc {
         doc_with_features(&["data-plane", "code-management", "conditional-requests", VERB_COND, "object-query"])
     }

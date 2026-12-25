@@ -7195,8 +7195,8 @@ pub(crate) fn check_object_size_stamped(
     let mut bytes: usize = base
         .iter()
         .filter(|(k, _)| !host_owned(k) && !replaced(k))
-        .map(|(k, v)| k.len().saturating_add(crate::store::value_size(v)))
-        .fold(0usize, usize::saturating_add);
+        .map(|(k, v)| k.len() + crate::store::value_size(v))
+        .sum();
     if let Some((n, v)) = extra {
         if !host_owned(n) {
             keys += 1;

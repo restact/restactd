@@ -14,7 +14,9 @@
 //! host refuses to start (`check_routes`), so the object at that path stays reachable
 //! and the handler never runs. Routes beside `/act` (`/actbeta`, `/health`) are untouched.
 //!
-//! Every test name starts with `cr419_` or `cr199_`.
+//! restactd#1120 rule: a code the host does not send for a route is replaced by `route-error`, and the log says so.
+//!
+//! Every test name starts with `cr419_`, `cr199_` or `cr1120_`.
 
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -325,5 +327,57 @@ async fn cr199_routes_beside_act_still_register() {
             assert_eq!(r.status, StatusCode::OK, "[{n}] {path}: {}", r.text);
             assert_eq!(probe.hits(), 1, "[{n}] {path}: the handler did not run");
         }
+    }
+}
+
+/// A replaced code leaves one warning with the path as registered and the code, cut and on one line, and nothing of the
+/// request or of the error's detail. A code that is sent, and an error that names none, leave no line.
+#[tokio::test]
+async fn cr1120_a_replaced_code_is_logged_with_its_route_and_nothing_of_the_request() {
+    let layer = crate::telemetry::test_capture::CaptureLayer::new();
+    let _g = tracing::subscriber::set_default(tracing_subscriber::layer::SubscriberExt::with(
+        tracing_subscriber::registry(),
+        layer.clone(),
+    ));
+    let b = backends().into_iter().next().expect("a backend");
+    let st = build(b.store.clone(), Cfg::default());
+    let long = format!("bad\nline\u{202e}{}", "x".repeat(2 * crate::failure::TEXT_MAX_BYTES));
+    let cases: [(Option<&str>, &str, Option<&str>); 6] = [
+        (None, "route-error", None),
+        (Some("route-error"), "route-error", None),
+        (Some("not-found"), "not-found", None),
+        (Some("not-fuond"), "route-error", Some("not-fuond")),
+        (Some("request-in-flight"), "route-error", Some("request-in-flight")),
+        (Some(&long), "route-error", Some("bad\\x0aline\\u{202e}xxx")),
+    ];
+    for (named, sent, logged) in cases {
+        let code = named.map(str::to_string);
+        let handler: crate::RouteHandler = Arc::new(move |_| {
+            let e = crate::RouteError::new(409, "zq7detail");
+            Err(match &code {
+                Some(c) => e.with_code(c.clone()),
+                None => e,
+            })
+        });
+        let mut hb = crate::HostBuilder::new().register_route("GET", "/cr1120/{id}", handler);
+        let app = crate::build_router(st.clone(), hb.take_routes());
+        let seen = layer.events().len();
+        let r = via(&app, "GET", "/cr1120/zq7id?q=zq7query", None, &[("x-probe", "zq7header")]).await;
+        assert_eq!((r.status, &r.json["restact_code"]), (StatusCode::CONFLICT, &json!(sent)), "{}", r.text);
+        let lines: Vec<_> = layer.events()[seen..]
+            .iter()
+            .filter(|e| e.level == "WARN" && e.target == crate::telemetry::facade::TARGET_INVOKE)
+            .map(|e| e.fields.get("message").cloned().unwrap_or_default())
+            .collect();
+        let Some(logged) = logged else {
+            assert!(lines.is_empty(), "{sent}: nothing was replaced: {lines:?}");
+            continue;
+        };
+        assert_eq!(lines.len(), 1, "one warning for one replaced code: {lines:?}");
+        let line = &lines[0];
+        assert!(line.contains("custom route GET /cr1120/{id} "), "the path as registered: {line}");
+        assert!(line.contains(&format!("replaced by route-error: {logged}")), "the code, escaped: {line}");
+        assert!(line.len() < crate::failure::TEXT_MAX_BYTES + 256, "the code is cut: {} bytes", line.len());
+        assert!(!line.contains("zq7") && !line.contains('\n'), "nothing of the request, on one line: {line}");
     }
 }
