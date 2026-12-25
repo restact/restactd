@@ -354,6 +354,7 @@ fn a_context_whose_origin_changes_keeps_no_earlier_credential() {
 fn a_context_whose_origin_changes_with_a_new_token_holds_only_that_token() {
     let d = both_credentials("origin-token");
     let said = add(&d, NEW, Some(GIVEN));
+    assert!(said.contains("removed the token stored for context x"), "{}", redact(&said));
     assert!(credential_is(&d, "x", GIVEN), "the new token is not stored");
     assert!(!d.grant_file("x").exists(), "the grant record was kept");
     assert!(said.contains("stays live on the host"), "{}", redact(&said));
@@ -378,9 +379,42 @@ fn a_grant_record_is_removed_only_under_its_grant_lock() {
     let mut cmd = start(&d, &d.config(), "", &["context", "add", "x", "--url", NEW]);
     cmd.waits_for(&grant_lock);
     assert!(d.grant_file("x").exists(), "the record went while its lock was held");
+    assert_eq!(temp_files(&d), Vec::<String>::new(), "the config was staged before the wait");
     drop(held);
     cmd.succeeds();
     assert!(!d.grant_file("x").exists());
+}
+
+fn temp_files(d: &Dir) -> Vec<String> {
+    files(&d.0).keys().map(|p| name_of(p)).filter(|n| n.ends_with(".tmp")).collect()
+}
+
+#[test]
+fn context_rm_stages_the_config_only_under_the_grant_lock() {
+    let d = both_credentials("rm-stage");
+    let grant_lock = d.grants().join("x.lock");
+    let held = hold(&grant_lock);
+    let mut cmd = start(&d, &d.config(), "", &["context", "rm", "x"]);
+    cmd.waits_for(&grant_lock);
+    assert_eq!(temp_files(&d), Vec::<String>::new(), "the config was staged before the wait");
+    drop(held);
+    cmd.succeeds();
+}
+
+#[test]
+fn a_record_that_cannot_be_removed_after_the_token_says_the_token_is_gone() {
+    let d = both_credentials("rm-late-record");
+    if is_root(&d) {
+        eprintln!("skipped: root ignores directory permissions");
+        return;
+    }
+    drop(hold(&d.grants().join("x.lock")));
+    let _ro = ReadOnly::new(&d.grants());
+    let (code, said) = start(&d, &d.config(), "", &["context", "rm", "x"]).finish();
+    assert_eq!(code, 2, "{}", redact(&said));
+    assert!(!has_credential(&d, "x"));
+    assert!(d.grant_file("x").exists());
+    assert!(said.contains("token stored for context x was already removed"), "{}", redact(&said));
 }
 
 #[test]
@@ -706,6 +740,25 @@ async fn grant_rm_keeps_the_local_copy_while_the_grant_lock_stays_held() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn grant_rm_forgets_a_grant_the_config_does_not_name_without_saving_the_config() {
+    let h = grant_host(900).await;
+    let d = Dir::new("grant-rm-no-entry");
+    if is_root(&d) {
+        eprintln!("skipped: root ignores directory permissions");
+        return;
+    }
+    user(&d, &h.url());
+    write_grant_file(&d, "agent", &record_toml_for(&h.url(), SECRET0, GRANT_ID));
+    let elsewhere = d.0.join("elsewhere");
+    std::fs::create_dir(&elsewhere).unwrap();
+    std::fs::rename(d.config(), elsewhere.join("real.toml")).unwrap();
+    symlink(elsewhere.join("real.toml"), d.config()).unwrap();
+    let _ro = ReadOnly::new(&elsewhere);
+    start(&d, &d.config(), "", &GRANT_RM).succeeds();
+    assert!(!d.grant_file("agent").exists(), "the record of the revoked grant was kept");
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn grant_set_leaves_the_record_of_another_grant_unchanged() {
     let h = grant_host(900).await;
     let d = Dir::new("grant-set-newer");
@@ -719,8 +772,10 @@ async fn grant_set_leaves_the_record_of_another_grant_unchanged() {
             replaced.send(()).unwrap();
         }));
     });
-    let args = ["--context", "main", "grant", "set", "agent", "--label", "renamed"];
-    start(&d, &d.config(), "", &args).finish();
+    let args = ["--context", "main", "--json", "grant", "set", "agent", "--label", "renamed"];
+    let said = start(&d, &d.config(), "", &args).succeeds();
+    let dense: String = said.chars().filter(|c| !c.is_whitespace()).collect();
+    assert!(!dense.contains("\"context\":\"agent\""), "a context that holds another grant is named");
     replacement.try_recv().expect("the record was not replaced during the change");
     assert_eq!(h.to("PATCH", &format!("/act/tokens/grants/{GRANT_ID}")).len(), 1);
     let kept = std::fs::read(d.grant_file("agent")).ok();

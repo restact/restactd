@@ -251,10 +251,6 @@ impl Pending {
 /// Where a context's grant record lives.
 pub trait SecretStore: Send + Sync {
     fn load(&self, context: &str) -> Result<Option<GrantRecord>, GrantError>;
-    /// The record without its secret, for callers that never use it, so a Keychain store asks for nothing.
-    fn load_meta(&self, context: &str) -> Result<Option<GrantRecord>, GrantError> {
-        self.load(context)
-    }
     /// Durable: temp file, fsync, rename, fsync the directory.
     fn save(&self, context: &str, record: &GrantRecord) -> Result<(), GrantError>;
     /// [`SecretStore::save`] that other processes see at once but that is durable only after
@@ -425,10 +421,6 @@ impl<V: SecretVault> KeychainStore<V> {
 }
 
 impl<V: SecretVault> SecretStore for KeychainStore<V> {
-    fn load_meta(&self, context: &str) -> Result<Option<GrantRecord>, GrantError> {
-        self.files.load(context)
-    }
-
     fn load(&self, context: &str) -> Result<Option<GrantRecord>, GrantError> {
         let Some(mut rec) = self.files.load(context)? else {
             return Ok(None);
@@ -605,9 +597,6 @@ impl PlatformStore {
 impl SecretStore for PlatformStore {
     fn load(&self, context: &str) -> Result<Option<GrantRecord>, GrantError> {
         self.inner().load(context)
-    }
-    fn load_meta(&self, context: &str) -> Result<Option<GrantRecord>, GrantError> {
-        self.inner().load_meta(context)
     }
     fn save(&self, context: &str, record: &GrantRecord) -> Result<(), GrantError> {
         self.inner().save(context, record)

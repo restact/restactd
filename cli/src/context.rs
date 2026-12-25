@@ -107,11 +107,12 @@ pub fn add(
     if use_it {
         cfg.current_context = Some(name.to_string());
     }
+    let store = platform_store(&cfg_path);
+    // The wait for the grant's lock comes before the config is staged.
+    let grant = if keeps { None } else { hold_grant(&store, name)? };
     let staged = stage_config(&cfg_path, &cfg)?;
     let mut dropped_token = false;
     if !keeps {
-        let store = platform_store(&cfg_path);
-        let grant = hold_grant(&store, name)?;
         // The token first, so one that cannot be removed keeps the grant record.
         if let Some(c) = creds.as_mut().filter(|c| c.token(name).is_some()) {
             c.remove(name);
@@ -206,12 +207,17 @@ pub fn rm(env: &Env, name: &str) -> Result<Printed, CliError> {
     } else {
         None
     };
-    let staged = stage_config(&cfg_path, &cfg)?;
     let grant = hold_grant(&store, name)?;
+    let staged = stage_config(&cfg_path, &cfg)?;
     if let Some(c) = &creds {
         save_credentials(&cred_path, c)?;
     }
-    remove_grant(&store, name, grant)?;
+    remove_grant(&store, name, grant).map_err(|mut e| {
+        if creds.is_some() {
+            e.message.push_str(&format!("; the token stored for context {} was already removed", sanitize_line(name)));
+        }
+        e
+    })?;
     staged.commit()?;
     Ok(Printed { human: String::new(), json: json!({ "removed": name }) })
 }

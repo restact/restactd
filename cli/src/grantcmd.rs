@@ -663,7 +663,7 @@ fn rm(cli: &Cli, env: &Env, a: &RmArgs) -> Result<(), CliError> {
 /// Drops what is stored for the revoked grant `id`: the token, the record and then the context entry.
 /// `false`, with nothing changed, when the context no longer holds that grant.
 fn forget_revoked(cx: &UserCtx, ctx: &str, id: &str) -> Result<bool, CliError> {
-    let mut record_gone = false;
+    let (mut token_gone, mut record_gone) = (false, false);
     let forgot = (|| -> Result<bool, CliError> {
         let _config = lock_config(&cx.cfg_path)?;
         let lock = cx.store.lock(ctx, Duration::from_secs(LOCK_WAIT_SECS))?;
@@ -671,20 +671,25 @@ fn forget_revoked(cx: &UserCtx, ctx: &str, id: &str) -> Result<bool, CliError> {
             return Ok(false);
         }
         let mut cfg = load_config(&cx.cfg_path)?;
-        cfg.contexts.remove(ctx);
-        if cfg.current_context.as_deref() == Some(ctx) {
+        let listed = cfg.contexts.remove(ctx).is_some();
+        let current = cfg.current_context.as_deref() == Some(ctx);
+        if current {
             cfg.current_context = None;
         }
-        let staged = stage_config(&cx.cfg_path, &cfg)?;
+        // A config that never names the context need not be writable.
+        let staged = if listed || current { Some(stage_config(&cx.cfg_path, &cfg)?) } else { None };
         let cred_path = credentials_path(&cx.cfg_path);
         let mut creds = load_credentials(&cred_path)?;
         if creds.token(ctx).is_some() {
             creds.remove(ctx);
             save_credentials(&cred_path, &creds)?;
+            token_gone = true;
         }
         cx.store.delete_locked(ctx, &lock)?;
         record_gone = true;
-        staged.commit()?;
+        if let Some(s) = staged {
+            s.commit()?;
+        }
         Ok(true)
     })();
     forgot.map_err(|e| {
@@ -692,7 +697,8 @@ fn forget_revoked(cx: &UserCtx, ctx: &str, id: &str) -> Result<bool, CliError> {
         CliError::usage(if record_gone {
             format!("grant {id} was revoked and its secret deleted, but saving config.toml failed: {why}; if context {ctx} is still listed, remove it with restact context rm")
         } else {
-            format!("grant {id} was revoked on the host, but the local copy for context {ctx} was kept: {why}; run this command again")
+            let token = if token_gone { "; its stored token was already removed" } else { "" };
+            format!("grant {id} was revoked on the host, but the local copy for context {ctx} was kept: {why}{token}; run this command again")
         })
     })
 }
@@ -741,7 +747,7 @@ fn set(cli: &Cli, env: &Env, a: &SetArgs) -> Result<(), CliError> {
     let v: Value =
         serde_json::from_slice(&reply.body).map_err(|_| CliError::transport("the grant reply was not understood"))?;
     let ctx_name = holder.as_ref().map(|(c, _)| c.clone());
-    let view = GrantView::from_wire(&v, ctx_name.clone())
+    let mut view = GrantView::from_wire(&v, ctx_name.clone())
         .ok_or_else(|| CliError::transport("the grant reply was not understood"))?;
     if let Some(ctx) = &ctx_name {
         // The secret rotates under this lock, so the copy is changed inside it.
@@ -753,6 +759,8 @@ fn set(cli: &Cli, env: &Env, a: &SetArgs) -> Result<(), CliError> {
             rec.expires_at = view.expires_at;
             rec.label = view.label.clone();
             files.save(ctx, &rec)?;
+        } else {
+            view.context = None;
         }
     }
     if cli.json {
