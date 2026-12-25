@@ -742,6 +742,53 @@ impl Entries {
 /// A removed route's key: the verb and the rendered definition path (injective: a literal segment is never `{id}`).
 type TombKey = (String, String);
 
+/// Set in [`Registry`]'s state while the deployment list could not be read (ADR-0016). The other bits count
+/// rebuilds, and the count is odd while one is in progress.
+const LIST_UNREAD: u64 = 1 << 63;
+
+/// Why a read that judges stored objects is refused (ADR-0016, ADR-0047).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Unready {
+    /// A rebuild (a reset's clear and wipe, or a resync) overlaps the read.
+    Rebuilding,
+    /// The deployment list could not be read.
+    ListUnread,
+}
+
+impl Unready {
+    fn of(state: u64) -> Option<Self> {
+        if state % 2 == 1 {
+            Some(Self::Rebuilding)
+        } else {
+            (state & LIST_UNREAD != 0).then_some(Self::ListUnread)
+        }
+    }
+}
+
+/// A rebuild in progress, from [`Registry::rebuild`] until [`Rebuild::settle`] or drop.
+#[must_use]
+pub(crate) struct Rebuild<'a> {
+    state: &'a std::sync::atomic::AtomicU64,
+    settled: bool,
+}
+
+impl Rebuild<'_> {
+    /// The registry matches the store again, or the list fault is set.
+    pub(crate) fn settle(mut self) {
+        self.settled = true;
+    }
+}
+
+impl Drop for Rebuild<'_> {
+    fn drop(&mut self) {
+        // An unsettled drop is a panic: the fault is set before the count turns even, so no read gets in between.
+        if !self.settled {
+            self.state.fetch_or(LIST_UNREAD, std::sync::atomic::Ordering::SeqCst);
+        }
+        self.state.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
 /// Thread-safe registry of verb definitions.
 #[derive(Default)]
 pub struct Registry {
@@ -759,11 +806,58 @@ pub struct Registry {
     /// Records that failed to index and were already logged (`route|sha`), so a record that stays
     /// unindexable is reported once, not at every reconcile.
     warned: std::sync::Mutex<HashSet<String>>,
+    /// Whether the registry may be judged against the store: see [`LIST_UNREAD`].
+    state: std::sync::atomic::AtomicU64,
 }
 
 impl Registry {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Run `read`, which judges stored objects against the registry. It is refused when the registry is not
+    /// ready before it, or changed while it ran.
+    pub(crate) fn judged<T>(&self, read: impl FnOnce() -> T) -> Result<T, Unready> {
+        let before = self.state.load(std::sync::atomic::Ordering::SeqCst);
+        if let Some(why) = Unready::of(before) {
+            return Err(why);
+        }
+        let out = read();
+        let after = self.state.load(std::sync::atomic::Ordering::SeqCst);
+        if after == before {
+            Ok(out)
+        } else {
+            Err(Unready::of(after).unwrap_or(Unready::Rebuilding))
+        }
+    }
+
+    /// Why the registry may not describe the store right now.
+    pub(crate) fn unready(&self) -> Option<Unready> {
+        Unready::of(self.state.load(std::sync::atomic::Ordering::SeqCst))
+    }
+
+    /// Whether the list fault is set, a rebuild in progress or not.
+    pub(crate) fn list_unread(&self) -> bool {
+        self.state.load(std::sync::atomic::Ordering::SeqCst) & LIST_UNREAD != 0
+    }
+
+    pub(crate) fn set_list_unread(&self, unread: bool) {
+        if unread {
+            self.state.fetch_or(LIST_UNREAD, std::sync::atomic::Ordering::SeqCst);
+        } else {
+            self.state.fetch_and(!LIST_UNREAD, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+
+    /// Begin a rebuild, before the first entry or stored row is removed. Takes the reconcile guard.
+    pub(crate) fn rebuild(&self, _reconcile: &std::sync::MutexGuard<'_, ()>) -> Rebuild<'_> {
+        self.state.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Rebuild { state: &self.state, settled: false }
+    }
+
+    /// Refuse the reads now running, before a reconcile drops entries. Takes the reconcile guard.
+    pub(crate) fn note_removal(&self, _reconcile: &std::sync::MutexGuard<'_, ()>) {
+        self.state.fetch_add(2, std::sync::atomic::Ordering::SeqCst);
     }
 
     /// The current write sequence. A reconcile takes it BEFORE it reads the store: an entry whose

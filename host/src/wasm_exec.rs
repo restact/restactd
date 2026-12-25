@@ -3500,9 +3500,7 @@ impl HostState {
     fn bound_below_mount_refusal(&self, name: &str) -> std::result::Result<(), InvocationError> {
         let Some(d) = self.data.as_ref() else { return Ok(()) };
         let refused = self.ctx.below_mount_refusal(&d.object_path);
-        if refused.is_err()
-            && matches!(self.ctx.registry.resolve_property(&d.object_path, name), Some((p, ..)) if p.scope == PropScope::Shared)
-        {
+        if refused.is_err() && self.ctx.registry.resolve_property(&d.object_path, name).is_some_and(|r| r.is_shared()) {
             return Ok(());
         }
         refused.map_err(invoke_error_to_ie)
@@ -6330,6 +6328,7 @@ fn classify_trap_inner(oom: bool, mut err: wasmtime::Error) -> InvokeError {
             PageTokenError::PrefixRefused(why) => {
                 InvokeError::Refused { code: "invalid-input".into(), detail: (*why).into() }
             }
+            PageTokenError::Unready(why) => InvokeError::Busy { detail: (*why).into(), retry_after_secs: 1 },
             _ => InvokeError::Trap(e.to_string()),
         };
     }
@@ -8142,9 +8141,6 @@ fn invoke_native(
 pub struct WasmtimeExecutor {
     ctx: ExecCtx,
     store: Arc<dyn VerbStore>,
-    /// Set when a worker's restore could not list the deployments: it indexed nothing, so it answers every
-    /// request with the store-fault refusal instead of running against an empty registry (ADR-0016).
-    restore_fault: std::sync::atomic::AtomicBool,
     /// See [`Self::set_request_deadline_ms`].
     request_deadline_ms: u64,
 }
@@ -8624,9 +8620,9 @@ impl WasmtimeExecutor {
     }
 
     /// See [`crate::executors::Executor::reset`] — the operator clean-reset
-    /// (ADR-0047). Order: registry first, so new invocations 404 immediately
-    /// while the rest of the wipe proceeds; then the execution caches, the
-    /// store, and the event rings. The loaded-component cache drops every unpinned entry and ghost
+    /// (ADR-0047). Order: registry, execution caches, store, then event rings. From the registry clear
+    /// until the rings are cleared every request but the exempt ones gets `503 unavailable` with
+    /// `Retry-After: 1`. The loaded-component cache drops every unpinned entry and ghost
     /// but keeps the pinned runners; two caches deliberately SURVIVE: `runner_imports` (keyed by
     /// content hash of immutable bytes, so it can never serve wrong code, and it keeps the runners warm)
     /// and `locks` (an in-flight
@@ -8636,7 +8632,9 @@ impl WasmtimeExecutor {
         // No reconcile may read the store between the registry clear and the wipe: it would
         // re-add the verbs the wipe is about to remove. (`refresh_held` takes no reconcile lock
         // and can, on PostgreSQL only; the next resync heals it.)
-        let (_reconcile, floor) = self.ctx.registry.begin_reconcile();
+        let (reconcile, floor) = self.ctx.registry.begin_reconcile();
+        // Reads that judge stored objects are refused until registry and store match again (ADR-0047).
+        let rebuild = self.ctx.registry.rebuild(&reconcile);
         self.ctx.registry.clear();
         let released = self.ctx.pre_cache.lock_safe().reset();
         drop(released);
@@ -8647,11 +8645,14 @@ impl WasmtimeExecutor {
             // The store may still hold records, and an empty registry applies none of their declarations
             // (ADR-0016): rebuild what is left while the reconcile guard is held.
             self.reindex_after_failed_wipe(floor);
+            rebuild.settle();
             return Err(InvokeError::Trap(format!("store wipe failed: {e}")));
         }
         // The store and the registry are both empty now, so they agree again.
-        self.restore_fault.store(false, std::sync::atomic::Ordering::SeqCst);
+        self.ctx.registry.set_list_unread(false);
+        // Before the refusal lifts, so no subscribe is admitted while the old rings are there.
         self.ctx.event_bus.reset();
+        rebuild.settle();
         Ok(())
     }
 

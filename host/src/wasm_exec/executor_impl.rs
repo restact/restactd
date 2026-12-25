@@ -344,7 +344,7 @@ impl Executor for WasmtimeExecutor {
         self.ctx.read_object_withheld(object_path, principal)
     }
     fn object_get_repr(&self, object_path: &str, principal: &Principal) -> crate::executors::ObjectRepr {
-        if self.restore_refusal().is_some() {
+        if self.ctx.registry.list_unread() {
             return crate::executors::ObjectRepr::Fault;
         }
         WasmtimeExecutor::object_get_repr(self, object_path, principal)
@@ -436,8 +436,18 @@ impl Executor for WasmtimeExecutor {
     fn object_governance_fault(&self, object_path: &str) -> bool {
         WasmtimeExecutor::object_governance_fault(self, object_path)
     }
+    #[cfg(test)]
     fn replay_floor(&self, topic: &str) -> std::result::Result<u64, InvokeError> {
         self.ctx.replay_floor(topic)
+    }
+    fn judged_topic_read(
+        &self,
+        topic: &str,
+        reader: Option<&Principal>,
+        dated: bool,
+        first: &mut dyn FnMut(),
+    ) -> std::result::Result<crate::executors::TopicRead, InvokeError> {
+        self.ctx.judged_topic_read(topic, reader, dated, first)
     }
     fn readers_can_read(&self, object_path: &str, principal: &Principal) -> crate::policy::Decision {
         WasmtimeExecutor::readers_can_read(self, object_path, principal)

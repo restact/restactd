@@ -100,6 +100,18 @@ pub enum PageTokenError {
     /// A query prefix outside the listing grammar (see `object_list::prefix_refusal`). Carries the
     /// rule text, never the (attacker-chosen) prefix; the host maps it to `invalid-input`.
     PrefixRefused(&'static str),
+    /// A reset's clear or wipe overlaps the query, or the deployment list is unreadable. Carries the fixed detail; the host
+    /// answers `503 unavailable` with `Retry-After`.
+    Unready(&'static str),
+}
+
+impl From<crate::registry::Unready> for PageTokenError {
+    fn from(why: crate::registry::Unready) -> Self {
+        Self::Unready(match why {
+            crate::registry::Unready::Rebuilding => crate::wasm_exec::RESET_DETAIL,
+            crate::registry::Unready::ListUnread => crate::wasm_exec::LIST_FAULT_DETAIL,
+        })
+    }
 }
 
 impl std::fmt::Display for PageTokenError {
@@ -115,6 +127,7 @@ impl std::fmt::Display for PageTokenError {
             }
             PageTokenError::DeadlinePassed => f.write_str("the invocation's wall-clock limit passed during the query"),
             PageTokenError::PrefixRefused(why) => f.write_str(why),
+            PageTokenError::Unready(why) => f.write_str(why),
         }
     }
 }

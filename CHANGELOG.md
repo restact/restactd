@@ -223,6 +223,7 @@ Other new limits and refusals are marked **Breaking** below.
 - A `HEAD` answered `204` or `304` no longer carries `Content-Length: 0`.
 - A `:verb/policy` write whose check of the stored code fails answers as a deploy of that code does (for example `400` `invalid-call-graph` or `403` `disallowed-import`), not `503` as if the store had failed.
 - The `405` for a `POST` to an HTTP-shaped function carries `Allow`. It had none.
+- From the moment a reset (`POST /admin/reset`) clears the host until the store is wiped, a new request, and a listing, `?meta` read or event subscription still running, answers `503` `unavailable` with `Retry-After: 1`. The probes, discovery and `/openapi.json` still answer.
 - Under `RESTACT_ISOLATION=process`, a call refused because the host is busy (a stored component's first use that finds no compile slot in time, for example) answers its `503` `unavailable` with `Retry-After`, as it does in-process.
 - A stored component's first use, or a reload, waits for a compile slot for at least half of the time it has left, so calls to several cold verbs under `RESTACT_ISOLATION=process` queue instead of answering `503` `unavailable` at once. At most 64 first uses wait per host.
 - A component that imports an interface whose name only begins like a host interface, such as `rest-act:plugin/requests` or `rest-act:plugin/llms`, is refused `403` `disallowed-import` like any unknown interface, not with that interface's own refusal.
