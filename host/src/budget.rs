@@ -4256,6 +4256,17 @@ mod tests {
                 }
             }
         }
+        /// The wider pattern's list leaves the owner out, the other one does not: the member is withheld.
+        fn resolve_refuses_a_member_one_of_two_declarations_hides() {
+            let e = exec();
+            seed_state(&e, "ws/b", "alice", full_state());
+            hide_from_owner(&e, "ceilingCalls");
+            let public = vec![crate::policy::Subject::Public];
+            crate::tests::test_support::declare_members(&e, "ws/b/state:open", &["ceilingCalls"], public);
+            let (r, events) =
+                crate::tests::test_support::logged(|| resolve_budget(e.ctx(), Some("ws/b"), "alice").map(|_| ()));
+            assert_withheld("ceilingCalls", r, &events);
+        }
         fn a_readable_record_and_an_unstored_member_are_as_before() {
             // `note` is stored and not the host's; the ceilings are declared but not stored.
             for (state, hidden) in [
@@ -4283,6 +4294,7 @@ mod tests {
         crate::tests::test_support::run_cases!(
             resolve_refuses_each_member_without_naming_it,
             reserve_refuses_each_member_and_writes_nothing,
+            resolve_refuses_a_member_one_of_two_declarations_hides,
             a_readable_record_and_an_unstored_member_are_as_before,
             an_open_reservation_reconciles_after_a_ceiling_became_unreadable,
         );

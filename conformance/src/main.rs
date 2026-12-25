@@ -3456,6 +3456,9 @@ fn checks(r: &mut Runner, disc: &Resp) {
         Ok(None)
     });
 
+    let vprop_deploys = r.features.contains("code-management") && r.features.contains("verb-reference-deployment");
+    r.run("CORE/VPROP-QUERY", Must, |c| property_query_check(c, vprop_deploys));
+
     // `?input=` is a core rule (#1092): every server accepts a function's input from `?input=` and
     // advertises `query-input`, so these two are `Must`, not feature-gated.
     r.run("CORE/QINPUT-01", Must, |c| {
@@ -9390,6 +9393,75 @@ fn unknown_deploy_parameter(c: &Client, route: &str) -> Result<Should, String> {
     Ok(Should((!named).then(|| format!("no `errors` entry whose source.parameter is '{NAME}' (a SHOULD)"))))
 }
 
+/// Core "Verb properties (the program itself)": a parameter that nobody defined for a property is refused and named,
+/// and changes nothing. Asked of each property that serves `GET` and, where the server `deploys` by the reference
+/// upload, of the `DELETE` of a verb's code. The `errors` entry naming the parameter is a SHOULD.
+fn property_query_check(c: &Client, deploys: bool) -> Result<Should, String> {
+    let mut asked = false;
+    let mut unnamed = None;
+    for property in ["code", "policy", "meta", "props", "history"] {
+        let path = format!("/act/conf:wc/{property}");
+        if !property_offers(c, "conf:wc", property, "GET")? || c.send("GET", &path, &[], None)?.status != 200 {
+            continue;
+        }
+        asked = true;
+        unnamed = property_refuses_query(c, "GET", &path)?.or(unnamed);
+    }
+    if deploys && property_offers(c, "conf:wc", "code", "DELETE")? {
+        let route = format!("confvprop{}:v", run_uid());
+        let outcome = property_query_delete(c, &route);
+        remove_fixtures(c, &[], &[&format!("/act/{route}/code")]);
+        asked = true;
+        unnamed = outcome?.or(unnamed);
+    }
+    if !asked {
+        return Err(format!(
+            "{UNAVAILABLE}no verb property answered a GET for conf:wc, and none can be asked to DELETE"
+        ));
+    }
+    Ok(Should(unnamed))
+}
+
+/// Whether `OPTIONS` on a deployed verb's property names `method`. A refusal other than `404` is an error.
+fn property_offers(c: &Client, route: &str, property: &str, method: &str) -> Result<bool, String> {
+    let got = c.send("OPTIONS", &format!("/act/{route}/{property}"), &[], None)?;
+    match property_answer(&got, property, &[method]) {
+        Ok(()) => Ok(true),
+        Err(e) if Runner::unavailable(&e).is_some() => Ok(false),
+        Err(e) => Err(e),
+    }
+}
+
+fn property_query_delete(c: &Client, route: &str) -> Result<Option<String>, String> {
+    let wc = fixture("RESTACT_FIX_WC")?;
+    let path = format!("/act/modules?verb={route}&kind=function");
+    deploy_replaced(&c.send("POST", &path, &[("content-type", "application/wasm")], Some(&wc))?)?;
+    let unnamed = property_refuses_query(c, "DELETE", &format!("/act/{route}/code"))?;
+    status(&c.send("GET", &qin(&format!("/act/{route}"), "a"), &[], None)?, 200)
+        .map_err(|e| format!("a refused DELETE of a verb's code removed the verb: {e}"))?;
+    Ok(unnamed)
+}
+
+/// Sends `method` to a property with each kind of unknown name. `Some` is a refusal with no `errors` entry for it.
+fn property_refuses_query(c: &Client, method: &str, path: &str) -> Result<Option<String>, String> {
+    const VALUE: &str = "conf-secret-value";
+    let mut unnamed = None;
+    for (sent, name) in [("zz", "zz"), ("%7Az", "zz"), ("access_token", "access_token"), ("_x", "_x"), ("%5Fx", "_x")] {
+        let what = format!("{method} {path}?{sent}=");
+        let r = c.send(method, &format!("{path}?{sent}={VALUE}"), &[], None)?;
+        vnd_problem(&r, 400, "invalid-input").map_err(|e| format!("{what}: {e}"))?;
+        detail_names(&r, name).map_err(|e| format!("{what}: {e}"))?;
+        if r.body.contains(VALUE) {
+            return Err(format!("{what}: the refusal echoes the value: {}", truncate(&r.body)));
+        }
+        let errors = json_of(&r)["errors"].clone();
+        if !errors.as_array().is_some_and(|a| a.iter().any(|e| e["source"]["parameter"] == name)) {
+            unnamed = Some(format!("{what}: no `errors` entry whose source.parameter is '{name}' (a SHOULD)"));
+        }
+    }
+    Ok(unnamed)
+}
+
 /// Core "The reference upload": `kind` has no default, so an upload without it deploys nothing, for a new verb and
 /// over a deployed one.
 fn deploy_kind_required_check(c: &Client) -> Result<(), String> {
@@ -11770,6 +11842,52 @@ fn authz_checks(
         )?;
         stored(&c.send("PUT", "/act/cnar/2", &hb_json, Some(br#"{"pub":"bobs"}"#))?)?;
         status(&c.send("PUT", "/act/cnar/2", &hb_json, Some(br#"{"tight":"no"}"#))?, 403)
+    });
+    // Two declarations of one name match `cadd<uid>/1`; the more specific one lists more subjects. Every list must
+    // admit the caller (Objects, Declared Data Properties). Both verbs are alice's, so one pair of principals
+    // suffices.
+    r.run("OPT/DATAPROP-ADDUP-01", Level::Optional("data-properties"), |c| {
+        let demo = fixture("RESTACT_FIX_DEMO")?;
+        let h_wasm = [("authorization", ah.as_str()), ("content-type", "application/wasm")];
+        let h_json = [("authorization", ah.as_str()), ("content-type", "application/json")];
+        let hb_json = [("authorization", bh.as_str()), ("content-type", "application/json")];
+        let ns = format!("cadd{}", run_uid());
+        stored(&c.send("PUT", &format!("/act/{ns}"), &h_json, Some(br#"{"seed":"0"}"#))?)?;
+        let object = br#"{"w":"v1","$policy":{"read":["public"],"write":["owner","sub:bob"],"delete":["owner"]}}"#;
+        stored(&c.send("PUT", &format!("/act/{ns}/1"), &h_json, Some(object))?)?;
+        let rules = |read: &str, write: &str| {
+            format!(
+                r#"{{"dataProperties":[{{"name":"r","acl":{{"read":{read},"write":["public"]}}}},{{"name":"w","acl":{{"read":["public"],"write":{write}}}}}]}}"#
+            )
+        };
+        let narrow = rules(r#"["sub:alice"]"#, r#"["sub:alice"]"#);
+        let open = rules(r#"["public"]"#, r#"["public"]"#);
+        let wide = format!("{ns}/%7Bid%7D:op");
+        for (route, decls) in [(wide.clone(), narrow), (format!("{ns}/1:op"), open)] {
+            status(&c.send("POST", &format!("/act/modules?verb={route}&kind=action"), &h_wasm, Some(&demo))?, 201)?;
+            if route == wide {
+                props_exposed_as(c, &ah, &route, &["PUT"])?;
+            }
+            let saved = c.send("PUT", &format!("/act/{route}/props"), &h_json, Some(decls.as_bytes()))?;
+            if saved.status == 409 {
+                return Err(format!("{UNAVAILABLE}the server does not accept a second declaration of a name here"));
+            }
+            status(&saved, 204)?;
+        }
+        let path = format!("/act/{ns}/1");
+        stored(&c.send("PUT", &path, &h_json, Some(br#"{"r":"listed"}"#))?)?;
+        let mine = c.send("GET", &path, &[("authorization", ah.as_str())], None)?;
+        status(&mine, 200).and_then(|_| contains(&mine.body, "listed"))?;
+        let theirs = c.send("GET", &path, &[("authorization", bh.as_str())], None)?;
+        status(&theirs, 200)?;
+        if theirs.body.contains("listed") {
+            return Err("a caller one matching read list leaves out read the property".to_string());
+        }
+        status(&c.send("PUT", &path, &hb_json, Some(br#"{"w":"bobs"}"#))?, 403)?;
+        let got = c.send("GET", &path, &[("authorization", ah.as_str())], None)?;
+        status(&got, 200).and_then(|_| contains(&got.body, "\"w\":\"v1\""))?;
+        // Control: the caller may write the object, so the refusal above is the property rule's.
+        stored(&c.send("PUT", &path, &hb_json, Some(br#"{"free":"bobs"}"#))?)
     });
     // The verb plane: bob invokes alice's public-execute verb bound to
     // `cnarv/1` (bound `set`) and his own verb (`set-at`); both are refused.
