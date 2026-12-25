@@ -28,7 +28,7 @@ and `quota` are registered codes with these meanings.
 
 ## Context
 
-Several handlers read the store on Tokio's blocking pool: the `GET /v1` collection listing, `GET /v1/<obj>?meta=<facet>`,
+Several handlers read the store on Tokio's blocking pool: the `GET /act` collection listing, `GET /act/<obj>?meta=<facet>`,
 discovery, `GET /openapi.json`, the reads of the `:verb/<property>` management plane, and the `/mcp` facet's
 `list_objects` and `list_verbs` tools. Each hops with `spawn_blocking` and holds no permit while the read runs. The
 request slot (`RESTACT_MAX_INFLIGHT`) and its anonymous share (ADR-0170) belong to the request's future, so they are
@@ -59,14 +59,14 @@ early after too many ancestor reads) does not limit how many reads run at once.
    invocation holds its wasm permit. A request dropped while it waits takes nothing. A request dropped after the hop
    leaves its permit with the running read. The pool bounds the reads that are running, not the requests that wait.
 2. **Covered reads.** The permit is taken by:
-   - `GET` and `HEAD /v1`, the collection listing;
-   - `GET /v1/<obj>?meta=<facet>`;
+   - `GET` and `HEAD /act`, the collection listing;
+   - `GET /act/<obj>?meta=<facet>`;
    - `GET /.well-known/restact`;
    - `GET /openapi.json`;
-   - `GET` and `HEAD` on `/v1/<obj>:<verb>/<property>` for `code`, `policy`, `meta`, `props` and `history`. These have
+   - `GET` and `HEAD` on `/act/<obj>:<verb>/<property>` for `code`, `policy`, `meta`, `props` and `history`. These have
      the same shape as the others, and `code` returns a whole module, often to anyone with read access to the verb;
    - the facet's `list_objects` and `list_verbs`;
-   - an SSE subscribe (`GET /v1/<obj>` with `Accept: text/event-stream`). The gate's read, the live subscription,
+   - an SSE subscribe (`GET /act/<obj>` with `Accept: text/event-stream`). The gate's read, the live subscription,
      the replay-floor read and, with `?scope=subtree`, the subtree stream's head read are held under one permit, taken
      once before the gate and released when the last of them returns, not when the stream ends. A host topic
      (`@host/...`) has no object to gate, but its head and floor reads hit the same shared log, so it takes a permit

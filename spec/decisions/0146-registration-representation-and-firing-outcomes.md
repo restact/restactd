@@ -67,8 +67,8 @@ land after an `ok` that wrote nothing; the ordering rule is a SHOULD for that re
 recorded a firing yet, so a client treats every member as optional; the token tells it the members will appear. A host
 advertises it, and only alongside `schedules` or `verb-subscriptions`.
 
-**D8. Strict registration bodies.** `POST /v1/schedules` accepts `target` and `intervalSeconds`;
-`POST /v1/subscriptions` accepts `target`, `topic` and `event`. An unknown member (including every host-owned one:
+**D8. Strict registration bodies.** `POST /act/schedules` accepts `target` and `intervalSeconds`;
+`POST /act/subscriptions` accepts `target`, `topic` and `event`. An unknown member (including every host-owned one:
 `id`, `createdAt`, `lastFiredAt`, `lastOutcome`, ...) or a member of the wrong type is `400 invalid-input`, and nothing
 is created. `PUT` and `PATCH` on an item are `405 method-not-allowed` with an `Allow` that names `GET` and `DELETE`,
 names neither `PUT` nor `PATCH`, and may name others (the host sends `GET, HEAD, DELETE, OPTIONS`, the item's one method

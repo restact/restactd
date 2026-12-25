@@ -98,7 +98,7 @@ cover verbs that render or transform their object's data and read inherited or s
 ## Hardening
 
 - **Reserved-namespace confinement.** The data plane and `get-at` reject empty / `@`-prefixed /
-  empty-segment object paths (`is_addressable_object_path`), so `PUT /v1/@shared/<def>` cannot collide
+  empty-segment object paths (`is_addressable_object_path`), so `PUT /act/@shared/<def>` cannot collide
   with the internal shared-property storage key and `get-at` cannot name an internal key.
 - **Scope-aware data plane.** `object_put` rejects (`403`) a `shared`-scoped write (it must go through
   a verb's `object.set`); `object_get` excludes `shared` properties, so read and write agree on what a

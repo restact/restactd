@@ -8,7 +8,7 @@ summary: >-
 
 ## Context
 
-A function is invoked with `GET /v1/<obj>:<fn>` and reads its input through the component
+A function is invoked with `GET /act/<obj>:<fn>` and reads its input through the component
 `invoke(input)` argument ([ADR-0001](0001-url-verb-convention.md) taxonomy). Input in the
 **request body** works for `curl -X GET --data …` but is
 unreachable from the one client that matters most for adoption: the browser. The Fetch standard
@@ -22,7 +22,7 @@ a `GET`. The question is **how a `GET` function receives input** when the body c
 
 ## Decision
 
-A function MAY receive its input from the **`input` query parameter**: `GET /v1/<obj>:<fn>?input=<v>`
+A function MAY receive its input from the **`input` query parameter**: `GET /act/<obj>:<fn>?input=<v>`
 delivers the URL-decoded value of `v` to the verb as its input bytes, exactly as a body would.
 
 - **One input channel.** A request carrying both an `input` parameter (whatever its value) and a

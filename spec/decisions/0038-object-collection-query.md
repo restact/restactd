@@ -1,22 +1,22 @@
 ---
 status: accepted
 summary: >-
-  `GET /v1` accepts `filter=<key>=<value>` (AIP-160 minimal: single-property equality on a readable property)
+  `GET /act` accepts `filter=<key>=<value>` (AIP-160 minimal: single-property equality on a readable property)
   and `readMask=<a>,<b>` (AIP-161: project values into a `values` map), advertised as `object-query`. Both
-  operate on the caller's ACL-filtered view, so listing stays a subset of what `GET /v1/<obj>` reveals.
+  operate on the caller's ACL-filtered view, so listing stays a subset of what `GET /act/<obj>` reveals.
 ---
-# ADR-0038 — Object collection query (`filter=` + `readMask=` on `GET /v1`)
+# ADR-0038 — Object collection query (`filter=` + `readMask=` on `GET /act`)
 
 ## Context
 
-The object collection listing ([ADR-0028](0028-object-collection-listing.md)) gives `GET /v1` an
+The object collection listing ([ADR-0028](0028-object-collection-listing.md)) gives `GET /act` an
 enumeration of the caller's readable objects as `{ "objects": [ { "path", "properties" }, … ] }` —
 path plus a property *count*, nothing more. That ADR anticipated a filtered variant
 ([AIP-160](https://google.aip.dev/160)).
 
 The most common question an object-graph application asks — *"what objects are contained in room
-`moo/7`?"* (objects whose `location == moo/7`) — had no answer. `GET /v1` returns no property
-**values** and offers no **filter**, so a client would have to `GET /v1` then `GET /v1/<obj>` for
+`moo/7`?"* (objects whose `location == moo/7`) — had no answer. `GET /act` returns no property
+**values** and offers no **filter**, so a client would have to `GET /act` then `GET /act/<obj>` for
 every path (N+1) and filter client-side, or maintain a central reverse index, which reintroduces
 exactly the cross-object writes the per-object design exists to avoid.
 
@@ -26,7 +26,7 @@ missing primitive is not new protocol surface — it completes an alignment the 
 
 ## Decision
 
-Extend `GET /v1` with two OPTIONAL query parameters, advertised by the `object-query` feature token:
+Extend `GET /act` with two OPTIONAL query parameters, advertised by the `object-query` feature token:
 
 - **`filter=<key>=<value>` (AIP-160, minimal).** Keep only objects whose **readable** property `<key>`
   equals `<value>`. The grammar is deliberately the minimum useful subset: a single property equality
@@ -41,7 +41,7 @@ Extend `GET /v1` with two OPTIONAL query parameters, advertised by the `object-q
   and neither wins. The alias alone is accepted, so an intermediary that inspects the mask checks both spellings.
 
 **Security is structural, by reuse.** Both refinements operate on the caller's ACL-filtered read of
-each object — the *same* per-property read-ACL filter the data plane (`GET /v1/<obj>`) applies
+each object — the *same* per-property read-ACL filter the data plane (`GET /act/<obj>`) applies
 (`query_objects` with predicate pushdown since ADR-0053). Therefore:
 
 - The filter matches a property only if the caller may **read** it. A denied or absent property is
@@ -64,12 +64,12 @@ ADR-0071).
 ## Consequences
 
 - **An object graph is navigable without a central index.** Room contents (`filter=location=moo/7`)
-  or a roster (`filter=class=player`) are each a single ACL-filtered `GET /v1`, with `readMask`
+  or a roster (`filter=class=player`) are each a single ACL-filtered `GET /act`, with `readMask`
   returning the names to render — no N+1 fetches.
 - **Cost.** The `pageSize` cap (≤1000) still bounds per-request work; an enumeration is no worse than
   the un-filtered listing.
 - **Anonymous enumerability** carries over from ADR-0028: on a no-auth host, `filter`/`readMask` let
-  an unauthenticated caller query exactly the data they could already `GET /v1/<obj>`; operators who
+  an unauthenticated caller query exactly the data they could already `GET /act/<obj>`; operators who
   need non-enumerable storage MUST enable auth and non-public read ACLs.
 - Advertised in discovery (`object-query`), enumerated in `featureToken`
   (`openapi/x-restact-extension.schema.json`), gated in conformance (`OPT/OBJQUERY-01`). A future ADR

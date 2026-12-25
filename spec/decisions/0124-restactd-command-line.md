@@ -255,7 +255,7 @@ so the two backends cannot differ here.
   licences `deny.toml` allows, and one more family to watch for advisories.
 - Coverage: `host/tests/cli_478_version_help.rs` and `build_info_478.rs` (D1 to D3),
   `cli_healthcheck.rs` and `cli_token_mint.rs` (D4), the audit on the filesystem store and
-  PostgreSQL (ADR-0118 step 1d), the ADR-0100 print allowlist for every new print site, and the
+  PostgreSQL (ADR-0118 D11), the ADR-0100 print allowlist for every new print site, and the
   `spike-smoke.sh` assertions on `--version` and the boot line.
 
 ## Channel reach

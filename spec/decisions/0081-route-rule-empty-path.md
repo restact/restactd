@@ -44,7 +44,7 @@ unilaterally without diverging from the registry.
 **The registry is the defect, not the draft.** The registry serves the protocol; where they
 disagree about what an address *is*, the draft's addressing grammar is the authority. Nothing in
 the route rule's security reasoning wants the empty path excluded: that reasoning is about
-traversal (ADR-0074) and escaping the data plane, and `:verbName` resolves to `/v1/:verbName`,
+traversal (ADR-0074) and escaping the data plane, and `:verbName` resolves to `/act/:verbName`,
 strictly inside the same-origin data plane.
 
 ## Decision
@@ -52,7 +52,7 @@ strictly inside the same-origin data plane.
 The route rule's path portion may be empty: the grammar is
 `[A-Za-z0-9_.\-/{}]*:[A-Za-z][A-Za-z0-9]*` (one quantifier, `+` → `*`; the registry's Route rule is
 the normative text). `:verbName` is the protocol's **unbound** verb route (draft §Addressing,
-second arm), resolving under the same base as every route, `/v1/` + the route.
+second arm), resolving under the same base as every route, `/act/` + the route.
 
 **Exactly one string family is newly admitted:** a colon followed by a conforming verb name. The
 verb-name grammar, the path character class, both anchors, the dot-segment constraint (ADR-0074),

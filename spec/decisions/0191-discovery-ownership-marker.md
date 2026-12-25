@@ -130,7 +130,7 @@ on Mem, Fs and PostgreSQL (the record is one `jsonb` value there, so no column o
 - `code_written_by`: refreshed by every code write, whether or not the bytes change: a deployment, `PUT :verb/code`, a
   rollback (the principal that requests it, whoever deployed the version it restores). `deployed_by` cannot serve, since
   it changes only when the effective hash triple does; it keeps its history role.
-- `declarations_written_by`: refreshed by every deployment through `POST /v1/modules`, description and schemas included.
+- `declarations_written_by`: refreshed by every deployment through `POST /act/modules`, description and schemas included.
   A code-only write, a policy write, a props write and a reown leave it.
 - `props_written_by`: refreshed by every `PUT :verb/props`, whether or not it changes anything.
 - The creating deployment sets all three to its principal; a code or policy write that finds no record sets none. A

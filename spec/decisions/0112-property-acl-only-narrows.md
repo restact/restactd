@@ -132,7 +132,7 @@ then read her `read:[owner]` value through it. He could do the same with a `read
     member the verb writes becomes `O`'s own and reads back under `O`'s rules.
   - A1 applies on every read path, on both executor backends:
     - the data-plane `GET` and its ETag;
-    - `GET /v1` and `query` rows and predicates;
+    - `GET /act` and `query` rows and predicates;
     - `shape`/`shape-at` names;
     - `get-at` and `set-at-if`'s compare;
     - a verb's bound `get`, including accessor and lifecycle-hook invocations.
