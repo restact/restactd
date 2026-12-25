@@ -304,15 +304,17 @@ fn wait_for_snapshot(ckpt: &Path) -> PathBuf {
     }
 }
 
-/// Poll `POST /admin/checkpoint` until it stops answering 409; returns that status.
+/// Poll `POST /admin/checkpoint` until it stops answering that a reset or checkpoint runs; returns that status.
 fn checkpoint_until_not_busy(base: &str) -> u16 {
     let end = Instant::now() + Duration::from_secs(30);
     loop {
         let (st, body) = send(base, "POST", "/admin/checkpoint", "application/json", b"{}");
-        if st != 409 {
+        // Every route but the reset's own answers 503 from the clear until the wipe ends (ADR-0047).
+        let wiping = st == 503 && body.contains("the host is being reset");
+        if st != 409 && !wiping {
             return st;
         }
-        assert!(body.contains("conflict"));
+        assert!(wiping || body.contains("conflict"));
         assert!(Instant::now() < end, "the admin lock never freed");
         std::thread::sleep(Duration::from_millis(50));
     }
