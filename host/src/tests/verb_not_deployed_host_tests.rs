@@ -398,7 +398,7 @@ async fn vnd_the_mcp_facet_answers_like_http() {
         assert_eq!(m["result"]["structuredContent"]["status"], 400, "{route}: {m}");
         assert_eq!(m["result"]["structuredContent"]["restact_code"], "invalid-input", "{route}: {m}");
     }
-    // Any other unaddressable object part is not-found (H3), never the new code.
+    // Any other unaddressable object part is not-found, never verb-not-deployed.
     let m = mcp_invoke(&st, "a//b:v").await;
     assert_eq!(m["result"]["structuredContent"]["restact_code"], "not-found", "{m}");
 }

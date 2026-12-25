@@ -246,8 +246,8 @@ pub(crate) fn act_shape(decoded: &str) -> ActShape {
 }
 
 /// What a canonical path (`a:x`, not `a/:x`) is refused with for its spelling alone, in the core draft's order: the
-/// arguments of [`problem`]. `/act` and the `/mcp` call tools both ask it first. Only the object part is judged, and
-/// no detail repeats the path.
+/// arguments of [`problem`]. `/act` and the `/mcp` call tools both ask it first. Nothing after the last `:` is judged,
+/// and no detail repeats the path.
 pub(crate) fn path_refusal(path: &str) -> Option<(StatusCode, &'static str, String, &str)> {
     let (obj, has_verb) = path.rsplit_once(':').map_or((path, false), |(o, _)| (o, true));
     let invalid = |detail: String| Some((StatusCode::BAD_REQUEST, "invalid-input", detail, ""));
