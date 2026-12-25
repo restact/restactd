@@ -572,6 +572,16 @@ impl Pin {
 }
 
 impl Entries {
+    /// Whether a definition at exactly `path`, in one of `slots`, declares a `shared` property.
+    fn shares_at(&self, path: &[Seg], slots: &[usize]) -> bool {
+        let shares = |e: &Entry| e.dv.data_properties.iter().any(|p| p.scope == PropScope::Shared);
+        self.roots
+            .values()
+            .filter_map(|root| root.at(path))
+            .flat_map(|node| slots.iter().filter_map(|s| node.slots[*s]))
+            .any(|stamp| self.by_stamp.get(&stamp).is_some_and(shares))
+    }
+
     /// Every live entry in write order (a dormant upload is skipped). Each step is counted in tests, so an
     /// index regressing to a scan shows.
     fn iter(&self) -> impl Iterator<Item = &Entry> {
@@ -902,21 +912,14 @@ impl Registry {
     /// Whether a native verb of any name at exactly `def_path` declares a `shared` property. One trie walk per
     /// verb name.
     pub(crate) fn native_shares_at(&self, def_path: &str) -> bool {
-        let path = parse_pattern(def_path);
-        let r = self.inner.read_safe();
-        let shares = |stamp| {
-            r.by_stamp.get(&stamp).is_some_and(|e| e.dv.data_properties.iter().any(|p| p.scope == PropScope::Shared))
-        };
-        let found = r.roots.values().filter_map(|root| root.at(&path)?.slots[1]).any(shares);
-        found
+        self.inner.read_safe().shares_at(&parse_pattern(def_path), &[1])
     }
 
     /// The rules in effect on `object_path` when a definition at exactly `def_path` declares a `shared` property,
-    /// else `None`. The common `None` costs one path comparison per entry and builds no rule.
+    /// else `None`. The common `None` costs one trie walk per verb name and builds no rule.
     pub(crate) fn rules_if_shared_at(&self, object_path: &str, def_path: &str) -> Option<Vec<PropertyRule>> {
-        let home = parse_pattern(def_path);
-        let shares = |e: &Entry| e.path == home && e.dv.data_properties.iter().any(|p| p.scope == PropScope::Shared);
-        let declared = self.inner.read_safe().iter_all().any(shares);
+        // An upload dormant under a native still declares its properties, so both slots count.
+        let declared = self.inner.read_safe().shares_at(&parse_pattern(def_path), &[0, 1]);
         declared.then(|| self.effective_properties(object_path))
     }
 
@@ -2460,6 +2463,46 @@ mod tests {
         work::reset();
         f();
         work::seg_eq()
+    }
+
+    /// Asking for the shared rules of one path never walks the entries.
+    #[test]
+    fn rules_if_shared_at_finds_a_shared_declaration_at_exactly_that_path() {
+        let shared = |n: &str| PropertyDef { scope: PropScope::Shared, inherit: false, ..pdef(n) };
+        let declares = |n: &str| dv_with_props(VerbKind::Action, vec![shared(n)]);
+        let names = |r: &Registry, object: &str, def: &str| r.rules_if_shared_at(object, def).map(|rules| rules.len());
+
+        let r = filled(MANY);
+        r.insert("items/{id}", "decl", dv_with_props(VerbKind::Action, vec![pdef("own")]));
+        r.insert("other/{id}", "decl", declares("s"));
+        work::reset();
+        assert_eq!(names(&r, "items/i01500", "items/i01500"), None);
+        assert_eq!(names(&r, "items/i01500", "items/{id}"), None, "only an instance declaration there");
+        assert_eq!(work::entry_visit(), 0, "a path without a shared declaration walked the entries");
+
+        assert_eq!(names(&r, "other/1", "other/{id}"), Some(1), "a wildcard path");
+        assert_eq!(names(&r, "other/1", "other/1"), None, "a literal path is another definition path");
+
+        let r = Registry::new();
+        r.insert("docs/1", "decl", declares("s"));
+        r.insert("", "decl", declares("root"));
+        assert_eq!(names(&r, "docs/1", "docs/1"), Some(2), "the root's declaration is in effect below it");
+        assert_eq!(names(&r, "", ""), Some(1), "the root path");
+        assert_eq!(names(&r, "docs/1", "docs"), None);
+
+        let r = Registry::new();
+        r.insert_native(
+            "n/{id}",
+            "decl",
+            DeployedVerb { data_properties: vec![Arc::new(shared("s"))], ..dv_native(VerbKind::Action) },
+            false,
+        );
+        assert_eq!(names(&r, "n/1", "n/{id}"), Some(1), "a native's declaration");
+
+        let r = Registry::new();
+        r.insert("d/{id}", "decl", declares("s"));
+        r.insert_native("d/{id}", "decl", dv_native(VerbKind::Action), false);
+        assert_eq!(names(&r, "d/1", "d/{id}"), Some(1), "an upload dormant under a native still declares");
     }
 
     /// Reading every declared name walks the entries once, however many names are declared.

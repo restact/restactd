@@ -1862,6 +1862,28 @@ async fn a_hook_of_the_pattern_uses_the_shared_state() {
     no_mismatches(bad);
 }
 
+/// One call's frame loads the pattern's shared state and the values its own declarations inherit.
+async fn a_verb_that_inherits_a_value_reads_the_shared_state_too() {
+    let mut bad = Vec::new();
+    for atomic in [false, true] {
+        for fx in fixtures(atomic) {
+            same_pattern(&fx).await;
+            let n = name("inherited");
+            fx.seed(&fx.ns, &[(n.clone(), "from-holder")]);
+            let inherits = with(rule(&n, &PUBLIC, &PUBLIC), "inherit", json!(true));
+            fx.declare(HI, &fx.path("{id}:b"), vec![inherits]).await;
+            fx.reset(Some("v1"));
+            for (m, want) in [(V, "v1"), (n.as_str(), "from-holder")] {
+                let r = fx.probe(&token(BOTH), "sub:b", json!({"op": "get", "n": m})).await;
+                if r.json["v"] != json!(want) {
+                    bad.push(format!("[{}] get {m}: {}, want {want}", fx.ctx, r.text));
+                }
+            }
+        }
+    }
+    no_mismatches(bad);
+}
+
 /// A verb with no shared rule in effect reads no `@shared/` record: with no shared declaration on the
 /// pattern, and with one that an instance rule at the same level beats.
 async fn a_verb_with_no_shared_rule_in_effect_reads_no_shared_record() {
@@ -1914,6 +1936,7 @@ async fn added_up_same_pattern_cases() {
         the_other_surfaces_answer_as_for_the_declaring_verb,
         a_native_verb_of_the_pattern_uses_the_shared_state,
         a_hook_of_the_pattern_uses_the_shared_state,
+        a_verb_that_inherits_a_value_reads_the_shared_state_too,
         a_verb_with_no_shared_rule_in_effect_reads_no_shared_record,
     );
 }
