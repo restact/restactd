@@ -138,6 +138,8 @@ fn a_valid_policy_is_stored_canonical() {
 #[test]
 fn an_object_valued_policy_is_still_refused_as_not_a_string() {
     each_rig(|r| {
+        // Keeps one row under the scratch tag, which its cleanup requires.
+        r.private_object();
         let path = format!("{}/object-value", r.tag);
         let incoming = Attrs::from([("$policy".to_string(), serde_json::json!({ "read": ["public"] }))]);
         let err = r.route.object_put(&path, &who("alice"), incoming).expect_err("an object value");
@@ -170,6 +172,8 @@ fn an_invalid_policy_is_refused_on_the_origin_and_conditional_writes() {
 fn an_escaped_nul_is_refused_as_the_data_plane_refuses_it() {
     let rt = tokio::runtime::Runtime::new().expect("runtime");
     each_rig(|r| {
+        // Keeps one row under the scratch tag, which its cleanup requires.
+        r.private_object();
         let path = format!("{}/nul", r.tag);
         let body =
             serde_json::json!({ "$policy": serde_json::from_str::<serde_json::Value>(ESCAPED_NUL).expect("json") });

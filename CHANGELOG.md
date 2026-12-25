@@ -5,7 +5,7 @@ All notable changes to this project are recorded here. The format follows
 
 ## [Unreleased]
 
-Second public release candidate of restactd, v0.1.0-rc.2: the reference host for the REST:ACT protocol, with the `restact` client, the `restact mcp` bridge, the Rust SDK, the conformance runner and the agent plugins. The project is pre-1.0 and the HTTP surface may still change. The sections below describe the whole release, what v0.1.0-rc.1 shipped included.
+Second public release candidate of restactd, v0.1.0-rc.2: the reference host for the REST:ACT protocol, with the `restact` client, the `restact mcp` bridge, the Rust SDK, the conformance runner and the agent plugins. The project is pre-1.0 and the HTTP surface may still change. The sections below cover the whole release, including what v0.1.0-rc.1 already had.
 
 ### Upgrading from v0.1.0-rc.1
 
@@ -14,19 +14,25 @@ Second public release candidate of restactd, v0.1.0-rc.2: the reference host for
 - **PostgreSQL, script verbs deployed without `produces`:** redeploy each one, so that its response type follows its code again.
 - **Compiled verbs that import `llm`:** rebuild them against this release's `wit/` or `sdk/rust`, and deploy them again.
 - **Anyone who writes secret values:** call `POST /act/<path>:seal` instead of sending `value` in a `PUT`.
-- **Servers with a secrets mount:** rename any deployed verb named `seal` first, because it stops running. A program that embeds restactd with a native verb named `seal` no longer starts, so rename that too.
+- **Servers with a secrets mount:** rename any deployed verb named `seal` first, because it stops running. Rename one in a seed manifest or in a program that embeds restactd too, or the server does not start.
 - **Operators with a secrets mount:** list the objects below your secrets (`GET /act?prefix=…`, as someone who may read them). If one holds a secret, delete it and rotate that secret.
 - **Secret references that relied on a `connectors` or `verifiers` list shared from an ancestor or on a default:** store the list on each reference.
-- **MCP clients:** replace `invoke_verb` with `call_function` or `call_action`, pass `name` to the bridge's `get_operation` instead of `id`, and send only the arguments a tool's input schema lists.
+- **MCP clients:** replace `invoke_verb` with `call_function` or `call_action`, pass `name` to the bridge's `get_operation` instead of `id`, and send only the arguments a tool's input schema lists. Leave `arguments` out or send `{}` when there are none, not `null`.
 - **Clients of `/mcp` with a credential:** send one the server can verify on every request, and handle a failure as an HTTP `401`, `503` or `500`, not as a tool error.
 - **Scripts that deploy verbs:** send `kind=function` or `kind=action` on every upload, or `--kind` to `restact deploy`.
 - **Callers that add query parameters,** such as cache busters or tracking names: remove them from verb, verb-property, object and listing requests, or declare them on an HTTP verb with `request_query`.
+- **Clients that page through objects** (`GET /act`, the `list_objects` tool, a verb's `query`): go on until there is no page token. A page can be shorter than you asked for, or empty, before the end.
+- **Verbs that catch a refused property write:** a write that a declared property's `acl` or `final` refuses now ends the call, even when the verb catches the error. Read a `final` property before you write it, or put a write that may be refused in a verb you compose.
+- **MCP clients that read `structuredContent`:** a compiled or native verb that returns JSON must be deployed with `produces=application/json`. Without it the client gets text only.
+- **Servers where several verbs declare the same data property for the same objects:** every declaration at one depth now applies, not only the most specific one. List the overlaps with `GET …:verb/history` (`propertyOverlaps`) and check who may read and write those properties: most get stricter, but where a more specific `shared` declaration used to hide an `instance` one, more callers may reach the object's own value.
+- **Users of `restact mcp` with a context that holds both a grant and a stored token:** remove one of the two, or the bridge exits with status 2.
 - **Code that reads the `detail` of a trapped or uncaught verb error:** `detail` is now fixed text. Read `restact_failure`, which is sent to a caller who may replace the verb's code.
 - **Tools that write `:verb/code` or `:verb/policy` at a path where the verb is only inherited:** expect a new definition (`201`) from a code write and `404` from a policy write.
 - **Servers with strict object binding:** before you delete an object, delete its verbs that run as their owner or have the invoker grant.
 - **Clients that retry on `409` `conflict` under an `Idempotency-Key`:** also handle `request-in-flight`, which a repeat of a running request now answers.
+- **Rust programs that embed restactd:** `RouteExecutor::object_get` returns a `Result`, `VerbKind::parse` replaces `VerbKind::from_str` and `From<&str>`, and `Preconditions` has a new public field, `refused_parameter`.
 
-Other new limits and refusals are marked **Breaking** below.
+Other new limits and refusals are marked **Breaking** below. Two entries with that mark, the `/act` API root and the layout of `:verb/meta`, already applied to v0.1.0-rc.1.
 
 ### Changed
 
@@ -210,7 +216,7 @@ Other new limits and refusals are marked **Breaking** below.
 - The conformance checks `AUTHZ/COND-VERB-CODE`, `AUTHZ/HOOK-CODE-OWNER-ONLY` and `OPT/VERB-SCHEMAS-01` no longer fail a server whose code `ETag` is not the hash of the code: they take the version to restore from the verb's history. Where a server has no `rollback`, they pass with a note that the rollback part did not run, except that `AUTHZ/HOOK-CODE-OWNER-ONLY` skips under strict object binding. That check no longer needs `verb-history`: it sees whether the code changed by `ETag` where the server advertises `verb-conditional-requests`, else by the hash in the history, and with neither it says in a note that it did not compare. It skips where `OPTIONS` shows no `PUT` on the hook's `policy` or `code`. A server that advertises `verb-history` and serves no history fails all three.
 - The conformance checks that look for an object in `GET /act` follow `nextPageToken`, so a server with small pages can pass them, and an object listed to a caller who may not see it is found on any page. `OPT/OBJLIST-PREFIX-01` and `AUTHZ/DELEG-MCP-READONLY` compare whole listings of their own objects, whatever the page size and order. A listing that keeps bringing the same objects fails, a throttled page of `GET /act` is asked for again, and page tokens are URL-encoded.
 - Filesystem store under `RESTACT_ISOLATION=process`: when a worker is killed, the server also removes the temp files that killed workers left beside the stored objects, at most once in 10 minutes. They used to stay until the next restart. One left less than 10 minutes after a clean-up waits for the next killed worker or the restart, and the files that hold the old rows of a batch always wait for the restart.
-- The host's record of the refusals it raised during one call keeps only the codes a verb may not raise. A native verb that passed on the errors of an uploaded verb could add an entry for each new code that verb made up, outside its memory limit, for as long as the call ran.
+- The host's record of the refusals it raised during one call keeps only the codes a verb may not raise, so its size is bounded.
 - A mediated call through a connector that stores a member the host needs and the caller may not read is refused `422` `egress-connector-invalid`, and an `llm` call whose budget stores one that the budget's owner may not read is refused `422` `budget-unconfigured` before anything is reserved. The answer does not name the member; the host's log does.
 - The same refusal now covers a value the connector or the budget does not store itself. When the nearest inherited value, or the declared default, is one the reader may not read, the call is refused instead of going on with a farther value, the default or none. An ordinary `GET` is unchanged.
 - **Breaking:** a secret reference's `connectors` and `verifiers` lists come only from the reference itself. An inherited value or a declared default no longer supplies one, for the host's check or for any read of the reference, so what a `GET` shows is what the host uses. A reference that stores no list lets no connector and no webhook route use the secret; write the list on each reference that relied on a shared one.
@@ -220,6 +226,7 @@ Other new limits and refusals are marked **Breaking** below.
 - Under `RESTACT_ISOLATION=process`, a verb could run without the header fields and query parameters it declares when the host could not check a `readers:` rule for the call. It now answers `503` `unavailable` with `Retry-After`, as without isolation.
 - On Linux, a host under `RESTACT_ISOLATION=process` keeps serving when its binary is replaced or removed while it runs. Its workers used to start from the file on disk, so an upgrade in place ran the new version's workers under the old server, or none at all.
 - The `secrets-audit` log line gives `outcome=refused` when the caller's own request was refused: a failed precondition, invalid input, a size or quota limit, or a conflict. A store that refused while a delete removed the verbs below the secret gives `backend-error`. Both used to say `error`.
+- On PostgreSQL, a start that fails because a stored deployment record cannot be read says so and what to do. The message used to point at the identity key.
 - An OpenBao certificate issued for another host is reported to callers without the host names. The `503` used to quote them.
 - When the OpenBao backend cannot be reached at start, the error names the address that was tried, without its credentials.
 - Under `RESTACT_ISOLATION=process` a call is resolved and its method checked before the quota, in the order an in-process host uses: a caller over quota gets `404` for a route with no verb and `405` for the wrong method, not `429`, and no worker is started for either.
@@ -292,7 +299,7 @@ Other new limits and refusals are marked **Breaking** below.
 - A verb's `get`, `get-at` or `set-at-if` of an inherited property reads each ancestor of a deep path once per lookup, not once per ancestor that holds the property.
 - A verb reads a `shared` property that another verb of its pattern declares.
 - A read of an object with many declared properties goes through the deployed verbs once, not once or twice for each property, so it takes less time on a server with many verbs.
-- With `RESTACT_QUOTA_STORAGE_BYTES` set, bytes that a call tree wrote stay charged until the call ends after a native verb deletes their object or removes the binary value, as they do after a Wasm or script verb. Before, the tree could write that many bytes again, past the cap.
+- With `RESTACT_QUOTA_STORAGE_BYTES` set, bytes that a call tree wrote stay charged until the call ends after a native verb deletes their object or removes the binary value, as they do after a Wasm or script verb.
 - A compile-cache write is no longer skipped because a child process that was just starting still held a copy of the released lock. A compile slot is freed at once for the same reason.
 - `restact mcp` reports a successful answer that is not JSON from the object listing, a verb management call, a registration or a deploy as an error, in tools and in `resources/list`, and says when a write may have been applied.
 - `restact mcp`'s `get_verb` reads a verb's `props` only when the server advertises `data-properties`.

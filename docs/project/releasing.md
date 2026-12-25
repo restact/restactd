@@ -57,6 +57,10 @@ Some texts are tied to a version rather than to a fingerprint. `texts.toml` hold
 
 The fingerprint cannot see a bump that adds or changes a licence-bearing file the fingerprint does not already list. `make notices-verify` finds that at tag time, before anything is published, so a release that would ship a stale notices file fails closed. If it fails there, run `make notices` on a branch, merge it and tag again.
 
+## The length of the notes
+
+GitHub refuses a release page over 125,000 characters. When the changelog section is too long, `scripts/release/notes.sh` replaces its longest part (a `###` heading's text) with a link to `CHANGELOG.md` at the tag, and it fails when the rest is still too long.
+
 ## The compatibility baseline
 
 Every release names what it implements, in a `## Compatibility baseline` section of its release notes, between the downloads and the verification lines:
