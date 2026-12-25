@@ -258,12 +258,15 @@ beside the object count: `{owner:{n,bytes}}` in the Fs `object-counts.json` (an 
 file is rebuilt under the lock) and a `bytes` column on the PostgreSQL `object_counts` (migration 0018).
 Under process isolation the parent resolves the value once and passes it to every worker; a worker
 without it refuses to start. A verb's in-flight bytes are tracked per tree on the tree's `CallStack`
-inside the worker, so the check at the call refuses with guest code `quota` before the commit. A Wasm frame and a
-native frame settle that ledger through one function, `settle_blobs`, after their commit was attempted or skipped.
-Under an object cap the `CallStack` also holds, for each frame waiting on a composed call, the paths it creates and
-their owner, so a frame below counts them (`CallStack::pending_creations`). When a composed frame ends, the
-host reads back the paths it created or deleted, since a commit can drop a write and still succeed; a root frame, and a
-host without a cap, read nothing.
+inside the worker, so the check at the call refuses with guest code `quota` before the commit. A lifecycle hook's tree
+is linked to the tree that fired it, on the same thread, and its check also counts what that tree has staged and not
+stored. Each write or removal of a binary value marks the path in both before its hook runs (`mark_blob`), and a Wasm
+or native frame releases its holds after its commit was attempted or skipped (`CallStack::end_frame`).
+Under an object cap the `CallStack` also holds a ledger of pending creations: for each frame waiting on a composed
+call or on a write that can fire a hook, the paths it leaves a set at and their owner, so what runs below counts
+them (`CallStack::pending_creations`). A lifecycle hook's tree shares the ledger of the tree that fired it, on the
+same thread. Each object write and delete marks its path there before its hook runs, so the check reads no record,
+and a host without a cap records nothing.
 
 ## The webhook replay guard (ADR-0161 D21)
 

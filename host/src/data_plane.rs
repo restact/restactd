@@ -204,6 +204,13 @@ pub(crate) fn data_plane_op(
             }
         }
         Method::PUT => {
+            // Nothing is written below a mount path (restactd#2531): the path alone decides, ahead of every check on
+            // the body. Only the query refusal answers first.
+            if crate::secrets::is_below_mount_path(state, object_path) {
+                let query = pre.refused_parameter.as_ref().and_then(|_| pre.refusal());
+                let below = || InvokeError::BadRequest(crate::secrets::BELOW_MOUNT_REFUSAL.into());
+                return write_error_to_problem(object_path, query.unwrap_or_else(below));
+            }
             // ADR-0087: a slot on the mount must be nameable in a connector's `secretRefs`;
             // any other path is refused before a body is read, anything is created or a
             // backend is asked. The check reads the path alone, so it answers alike whether or
@@ -474,7 +481,7 @@ pub(crate) fn meta_op(
             object_path,
         ),
         "policy" => match state.exec.object_policy(object_path, principal, raw) {
-            Err(_) => store_fault_problem(object_path),
+            Err(e) => read_fault_problem(object_path, e),
             Ok(Some((owner, rec, source))) => {
                 let mut body = serde_json::json!({
                     "owner": owner,
@@ -507,7 +514,7 @@ pub(crate) fn meta_op(
         // ADR-0109 D10: read-gated by the object's own `read`; a denial answers
         // exactly as a `GET` of the object does (the same `404` `not-found`).
         "provenance" => match state.exec.object_provenance(object_path, principal) {
-            Err(_) => store_fault_problem(object_path),
+            Err(e) => read_fault_problem(object_path, e),
             Ok(Some(body)) => json_response(StatusCode::OK, body),
             Ok(None) if state.exec.object_governance_fault(object_path) => store_fault_problem(object_path),
             Ok(None) => problem(
@@ -520,15 +527,17 @@ pub(crate) fn meta_op(
         // The caller's own access (ADR-0201): a refusal is the `GET`'s, so it is no oracle; `may_change`
         // (the request's own bounds) only turns `write`, `delete` and `manage` false.
         "access" => match state.exec.object_access(object_path, principal) {
-            Err(_) => store_fault_problem(object_path),
+            Err(e) => read_fault_problem(object_path, e),
             Ok(Some(a)) => {
+                // Below a mount path nothing is written; a delete still is.
+                let may_write = may_change && !crate::secrets::is_below_mount_path(state, object_path);
                 let mut resp = json_response(
                     StatusCode::OK,
                     serde_json::json!({
                         "read": a.read,
-                        "write": a.write && may_change,
+                        "write": a.write && may_write,
                         "delete": a.delete && may_change,
-                        "manage": a.manage && may_change,
+                        "manage": a.manage && may_write,
                     }),
                 );
                 // The answer depends on the credential, its grant and the scope, none of which an
@@ -570,6 +579,14 @@ pub(crate) fn store_fault_problem(object_path: &str) -> Response {
     invoke_error_to_problem(object_path, InvokeError::Unavailable("the object store could not be read".to_string()))
 }
 
+/// The problem for a failed object read: a retryable refusal keeps its own detail and `Retry-After`.
+pub(crate) fn read_fault_problem(object_path: &str, e: InvokeError) -> Response {
+    match e {
+        InvokeError::Busy { .. } => invoke_error_to_problem(object_path, e),
+        _ => store_fault_problem(object_path),
+    }
+}
+
 /// `OPTIONS` for a bare object path: advertise the data-plane methods, plus any
 /// accessor-only methods that a deployed accessor makes valid (ADR-0031/ADR-0037).
 /// `GET`, `PUT`, `DELETE`, and `OPTIONS` always apply (stored data or accessor);
@@ -590,6 +607,7 @@ pub(crate) fn data_plane_methods(state: &Arc<AppState>, object_path: &str) -> Ve
     let resolves = |verb: &str| {
         state.accessor_dispatch
             && !crate::secrets::is_mount_path(state, object_path)
+            && !crate::secrets::is_below_mount_path(state, object_path)
             && state.exec.resolve_kind(&format!("{object_path}:{verb}")).is_some()
     };
     let mut methods: Vec<&'static str> = vec!["GET", "HEAD"];

@@ -113,7 +113,7 @@ A commit makes cargo rebuild the restactd package, because `build.rs` embeds the
   `wasm_exec/{lifecycle,deploy,manage,data,native}.rs` with the `Executor` trait impl in
   `wasm_exec/executor_impl.rs`, and the pure helpers in `wasm_exec/{types,frame,props}.rs`. The values an object inherits
   come from one pass over its ancestors, `wasm_exec/data/inherit_pass.rs`. The locks a write takes in two passes, on its governing anchor and, for a creation, on its missing parents (folded past 4 segments), are
-  `wasm_exec/governor_hold.rs` (ADR-0209). The rules of a write that creates an object, in their one order, are `wasm_exec/creation.rs`. The compiled-unit count and
+  `wasm_exec/governor_hold.rs` (ADR-0209). The rules of a write that creates an object, in their one order, are `wasm_exec/creation.rs`. A locked write body can mark its refusal (`MetHidden`), which `with_hidden_answer` then makes once the locks are released. The compiled-unit count and
   instance cap are `wasm_exec/component_count.rs`, which also builds into the wasm-runner (`std` + `wasmparser` only).
   **Native (host-implemented) verbs (ADR-0052)** are a `DeployedVerb` kind that `invoke_core`
   dispatches to a host fn (`invoke_native`) via `wasm_exec/native.rs`'s `NativeCtx` — the trusted
@@ -132,7 +132,7 @@ A commit makes cargo rebuild the restactd package, because `build.rs` embeds the
   `allowed_calls`, the `PropertyDef` declarations, and `granted_compose`/`granted_data`/`granted_event`/`granted_llm` effective grants plus the `declared` grants they derive from (the stored record's `granted_*` hold the declared ones; a code-only replacement and a policy write carry them forward, and a redeploy that omits a flag keeps them for each capability in the record's `grants_held`, ADR-0205: `write_rules::Grants::resolve`). A
   `native` handle (ADR-0052) marks a host-implemented verb. An upload at its exact key is refused, and one at a more specific
   route is refused unless the native opted in (`Shadow::Allow`; `Registry::native_conflict`, checked in `handle_act` before any store read).
-  `pin_seal` holds the server's `seal` at the mount's exact depth: it outranks every trie entry there, survives a registry clear, and leaves a shadowed upload stored but dormant.
+  `pin_seal` holds the server's `seal` at the mount's exact depth and reserves the name everywhere else: no trie entry of that name resolves while it is set, it survives a registry clear, and a stored upload stays dormant.
   `Node::best` resolves a verb: a literal child before a wildcard at each segment, the leftmost-literal rule, and at one path `slots` = `[uploaded, native]` with the native first, so a record stored at a native's exact key is dormant until the native is not registered.
   `resolve_property` walks the ancestry to find a property's declaration + owner + def-path (for the
   data plane and `object.get-at`); it ranks with `most_specific` (`(rank, is_native)`), and verb resolution does not use it.

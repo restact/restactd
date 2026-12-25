@@ -705,7 +705,7 @@ async fn create_registration(
             Ok(false) => {
                 return Err(problem(StatusCode::NOT_FOUND, "not-found", format!("no readable topic at '{t}'"), noun))
             }
-            Err(_) => return Err(crate::data_plane::store_fault_problem(noun)),
+            Err(e) => return Err(crate::data_plane::read_fault_problem(noun, e)),
         }
         // Stage 2, against the attenuated REGISTRANT (subject only): the
         // authority every delivery will be checked with. Runs only for a
@@ -721,7 +721,7 @@ async fn create_registration(
                 ),
                 noun,
             )),
-            Err(_) => Err(crate::data_plane::store_fault_problem(noun)),
+            Err(e) => Err(crate::data_plane::read_fault_problem(noun, e)),
         }
     })
     .await;
@@ -1607,14 +1607,16 @@ pub(crate) fn event_read_gate(
             return if set.admits(principal) { Ok(()) } else { Err("not-readable") };
         }
     }
-    if !exec.object_directly_readable(&ev.topic, principal) {
+    // ADR-0158 D7: every event with a seq is held to the topic's floor, per subscriber, which fails closed. It
+    // is read after the read check so a change in between cannot widen the check and miss the floor, and both
+    // are one judged pass, so a reset's clear or wipe that overlaps them refuses.
+    let Ok(read) = exec.judged_topic_read(&ev.topic, Some(principal), ev.seq > 0, &mut || {}) else {
+        return Err("not-readable");
+    };
+    if !matches!(read.readable, Ok(true)) {
         return Err("not-readable");
     }
-    // ADR-0158 D7: every event with a seq is held to the topic's floor, per subscriber, which fails closed. It
-    // is read after the read check so a change in between cannot widen the check and miss the floor.
-    if ev.seq > 0
-        && crate::replay_floor::withheld_by_floor(exec.replay_floor(&ev.topic).map(Some).map_err(drop), ev.seq)
-    {
+    if ev.seq > 0 && crate::replay_floor::withheld_by_floor(read.floor.map(Some).map_err(drop), ev.seq) {
         return Err(BELOW_FLOOR);
     }
     Ok(())

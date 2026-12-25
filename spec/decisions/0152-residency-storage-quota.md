@@ -146,14 +146,17 @@ cannot pin unbounded superseded bytes by rewriting one path in a loop.
 `through − credit` is the tree's net change plus what it superseded, which is ruling B. Every byte
 the tree writes through stays pinned until the tree ends (ADR-0151 D3), so it stays in `through`
 until then, except while it is the committed blob of its path, which `held` already counts. A frame
-takes a path's length out of `through` only when its write of that path actually lands (the row
-read back after the commit names the frame's blob; the frame's success is not enough), and a later
+takes a path's length out of `through` only when its write of that path actually lands (the write
+stored the frame's blob; the frame's success is not enough), and a later
 write in the tree that replaces a blob the tree committed puts that length back. A conditional-mode
 `set-bytes-at` commits at the call, so it reads `through(o) − credit(o)` and records nothing except
 that put-back. The ledger is
 advisory and can drift under composition; the commit is exact, and a guest that passes the call and
 loses at commit is answered as ADR-0129 D4 answers a count loss: the invocation's writes are
-discarded and the caller gets `429 quota`.
+discarded and the caller gets `429 quota`. A lifecycle hook fired inside an invocation is also
+checked against the bytes the calls that fired it have staged and not stored, for the owner of the
+row it writes, less what they replace and never below zero. What the hook stores or removes replaces
+the credit those calls hold on that path.
 
 A data-plane or embedding-API `PUT` checks `held(o) − charge(stored row) + len` under the object
 lock, after the write gates and ADR-0129's admission (count, then ancestry probe), before its bytes

@@ -23,6 +23,7 @@ mod failure_member;
 mod grant_cmd;
 mod grant_exchange;
 mod json_usage_error;
+mod long_url;
 mod no_redirect_follow;
 mod operation_follow;
 mod redirect_downgrade;

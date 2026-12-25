@@ -482,6 +482,45 @@ async fn rp_other_refusals_stay_catchable() {
     none(&bad);
 }
 
+/// A foreign write of a declared property to an object the caller may not read is answered as at an empty path,
+/// and that answer, a declared property's refusal, ends the call at both.
+async fn rp_a_hidden_object_refuses_a_declared_property_as_an_empty_path_does() {
+    const WRITE_ONLY: &str = r#"{"read":["owner"],"write":["owner","sub:bob"],"delete":["owner"]}"#;
+    let mut bad = Vec::new();
+    for b in backends() {
+        for atomic in [false, true] {
+            let fx = Fx::new(b.store.clone(), atomic, None).await;
+            let [home, absent, hidden, blind] = ["home", "absent", "hidden", "blind"].map(|n| fx.p(n));
+            let stored = json!({"once":"v","locked":"x"});
+            fx.seed(&hidden, stored.clone(), OWNER_ONLY);
+            fx.seed(&blind, stored.clone(), WRITE_ONLY);
+            let mut answers = Vec::new();
+            for path in [&absent, &hidden, &blind] {
+                let what = format!("[{} atomic={atomic}] {path}", b.name);
+                fx.seed(&home, json!({"k":"0"}), OPEN);
+                fx.take_lines();
+                let r = fx.run_as("bob", &home, "run", &[], &format!("setat {path} locked z\nset kept 1")).await;
+                let lines = fx.take_lines();
+                check(&mut bad, r.is(403, "forbidden"), || format!("{what}: {} {}", r.status, r.body));
+                check(&mut bad, lines.len() == 2 && lines[1].contains("ERR:forbidden:"), || {
+                    format!("{what}: the later write was not refused: {lines:?}")
+                });
+                let got = fx.members(&home);
+                check(&mut bad, got == json!({"k":"0"}), || format!("{what}: home {got}"));
+                let same = |s: String| s.replace(path.as_str(), "PATH");
+                answers.push((same(r.body), lines.into_iter().map(same).collect::<Vec<_>>()));
+            }
+            check(&mut bad, answers.iter().all(|a| *a == answers[0]), || {
+                format!("[{} atomic={atomic}] the answers differ: {answers:?}", b.name)
+            });
+            assert_eq!(fx.members(&absent), json!({}));
+            assert_eq!(fx.members(&hidden), stored);
+            assert_eq!(fx.members(&blind), stored);
+        }
+    }
+    none(&bad);
+}
+
 /// A limit hit after the refusal still decides the outcome.
 async fn rp_a_timeout_after_the_refusal_decides() {
     for b in backends() {
@@ -860,6 +899,7 @@ cases! {
     refused_property_write_closes_the_frame => rp_nothing_takes_effect_after_the_refusal,
     refused_property_write_only_the_child_ends => rp_a_refused_child_does_not_end_its_parent,
     refused_property_write_other_refusals_stay_catchable => rp_other_refusals_stay_catchable,
+    refused_property_write_hidden_as_absent => rp_a_hidden_object_refuses_a_declared_property_as_an_empty_path_does,
     refused_property_write_timeout_decides => rp_a_timeout_after_the_refusal_decides,
     refused_property_write_keyed_call => rp_a_keyed_call_stores_the_refusal,
     refused_property_write_keyed_own_only => rp_a_keyed_call_stores_its_own_refusal_only,
