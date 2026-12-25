@@ -79,7 +79,9 @@ marked anchor is not the one the first pass found (there is none, or it is anoth
 neither the anchor nor any other object. A refusal the second pass finds on its own comes first. The data plane and a
 write made at the call answer it (`404`, `403`, `412`, governed creation's `403` included). At commit, an authorization
 refusal drops the write as any commit-time one does (the whole set under atomic invocation) and the call succeeds (a
-set holding a verb's delete answers `409` `conflict` instead, ADR-0208 D5). A write made at the call gets the `409` as its own error, code `conflict`. When a verb's writes are committed after
+set holding a verb's delete answers `409` `conflict` instead, ADR-0208 D5). One by a declared property's `final` or
+`acl` ends the call instead, with `409` `property-final` or `403` `forbidden`, and none of the frame's buffered writes
+commit (ADR-0046). A write made at the call gets the `409` as its own error, code `conflict`. When a verb's writes are committed after
 it returns, the `409` fails the invocation, as `ancestor-claim` does: the bound and `@shared` writes
 are dropped and an atomic set is discarded whole, while conditional writes that already landed stay. A native verb's
 commit refused this way also answers the caller `409` `conflict`, whatever the verb returns. The Objects draft does not
