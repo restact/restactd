@@ -171,6 +171,17 @@ def code_of(line):
     return re.split(r"(?:^|(?<=\s))#", line, maxsplit=1)[0]
 
 
+def runs_pg_filter(st):
+    """True when the step's one command runs every pg:: test with a required database. Only bare name filters may
+    follow the --, because a flag there (--skip, --list) can leave tests out."""
+    env = st.get("env") or {}
+    if not all(env.get(k) for k in ("RESTACT_DATABASE_URL", "RESTACT_TEST_REQUIRE_PG")):
+        return False
+    lines = [c for c in (code_of(l).strip() for l in str(st.get("run", "")).splitlines()) if c]
+    m = re.fullmatch(r"cargo test -p restactd --features postgres --lib --((?: +[\w:]+)+)", lines[0]) if len(lines) == 1 else None
+    return bool(m) and "pg::" in m.group(1).split()
+
+
 def runs_cargo(wf):
     for j in (wf.get("jobs") or {}).values():
         for st in steps_of(j):
@@ -390,10 +401,12 @@ def check(wf):
         if "classify" in needs_of(job(n)):
             errs.append(f"{n}: reads nothing from classify, so it must not wait on it")
 
-    if not any({"RESTACT_DATABASE_URL", "RESTACT_TEST_REQUIRE_PG"} <= set(st.get("env") or {})
-               and re.search(r"cargo test [^\n]*--features postgres --lib -- (?:\S+ )*pg::(?:\s|$)", str(st.get("run", "")))
-               for st in steps_of(job("postgres"))):
-        errs.append("postgres: a step with RESTACT_DATABASE_URL and RESTACT_TEST_REQUIRE_PG must run the lib tests with the filter pg::")
+    pg_steps = [st for st in steps_of(job("postgres")) if runs_pg_filter(st)]
+    if not pg_steps:
+        errs.append("postgres: a step with RESTACT_DATABASE_URL and RESTACT_TEST_REQUIRE_PG must run the lib tests with the filter pg::, "
+                    "as its only command and with name filters alone (no --skip, --exact, --ignored or --list)")
+    for st in pg_steps:
+        key_step("postgres: the pg:: step", st)
 
     # A main run that starts must finish: it is the integration run, and main alone saves the caches. Newer main
     # pushes still wait in the group, where the newest pending run replaces older pending ones.
@@ -474,6 +487,15 @@ def mutations():
     def m_pg_filter(w):
         st = db_step(w)
         st["run"] = st["run"].replace(" pg:: ", " pg::webhook_replay_tests ")
+    def pg_run(change):
+        def m(w):
+            st = db_step(w)
+            st["run"] = change(str(st["run"]).strip())
+        return m
+    m_pg_skip = pg_run(lambda r: f"{r} --skip pg::webhook_replay_tests")
+    m_pg_or_true = pg_run(lambda r: f"{r} || true")
+    m_pg_comment = pg_run(lambda r: f"# {r}\ntrue")
+    def m_pg_step_if(w): db_step(w)["if"] = "${{ false }}"
     def m_pg_no_url(w): db_step(w)["env"].pop("RESTACT_DATABASE_URL")
     def m_pg_no_require(w): db_step(w)["env"].pop("RESTACT_TEST_REQUIRE_PG")
     def m_no_build(w): drop_step(w, "suites-lanes", "build-py-runner")
