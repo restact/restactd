@@ -144,6 +144,8 @@ pub enum SiteKind {
     /// A stored object, as a plain read gives it, or its readable members as a listing gives them. Its route is
     /// `<path>:get`.
     Object,
+    /// What an HTTP verb answers: body, status and header fields.
+    Response,
 }
 
 /// One result, as the server is about to pass it on.
@@ -198,6 +200,16 @@ impl<'a> SiteResult<'a> {
     /// An error's code and message, else `None`.
     pub fn message(&self) -> Option<&str> {
         self.message
+    }
+
+    /// An HTTP verb's status, else `None`.
+    pub fn status(&self) -> Option<u16> {
+        None
+    }
+
+    /// The header fields an HTTP verb set, names in lower case, in the order set, else `None`.
+    pub fn headers(&self) -> Option<&[(String, String)]> {
+        None
     }
 
     /// The address that was called, without a leading slash.

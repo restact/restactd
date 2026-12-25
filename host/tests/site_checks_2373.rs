@@ -93,11 +93,7 @@ const CELLS: [(&str, &str, Cell); 24] = [
         "no_events_skip",
         Cell::Refuses { isolated: false, says: &["zq-entry", "events"] },
     ),
-    (
-        "an_unskipped_responses_kind_refuses_boot",
-        "no_responses_skip",
-        Cell::Refuses { isolated: false, says: &["zq-entry", "responses"] },
-    ),
+    ("a_check_on_responses_boots", "no_responses_skip", Cell::Boots { env: &[] }),
     (
         "process_isolation_with_a_check_refuses_boot",
         "valid_check",
@@ -386,7 +382,7 @@ fn probe(case: &str, cell: &Cell) {
             assert!(text.contains("in use"), "the control: a host that reaches the bind fails on it: {text}");
         }
         Cell::Refuses { isolated, says } => {
-            // The events and responses cells run with their surface on, which is the default.
+            // The events cells run with their surface on, which is the default.
             let (status, text) = exits(dir, case, *isolated, &[]);
             assert_eq!(status.code(), Some(1), "{text}");
             assert!(!text.contains("REST:ACT host on http://") && !text.contains("in use"), "never binds: {text}");

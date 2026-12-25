@@ -28,6 +28,8 @@ pub(super) const UNSERVED: [Skip; 5] = [Skip::Objects, Skip::Listings, Skip::Res
 pub(super) const JUDGES_OBJECTS: [Skip; 4] = [Skip::Listings, Skip::Responses, Skip::Actions, Skip::Events];
 /// For a check that is to judge stored objects, listed ones included.
 pub(super) const JUDGES_STORED: [Skip; 3] = [Skip::Responses, Skip::Actions, Skip::Events];
+/// For a check that is to judge what HTTP verbs answer.
+pub(super) const JUDGES_RESPONSES: [Skip; 4] = [Skip::Objects, Skip::Listings, Skip::Actions, Skip::Events];
 pub(super) const REFUSED: &str = "the site's rules refused this result";
 pub(super) const CHECK_FAILED: &str = "the server could not check this result";
 pub(super) const TIMED_OUT: &str = "wall-clock deadline exceeded";
@@ -44,6 +46,8 @@ pub(super) struct Seen {
     pub(super) strings: Option<Vec<String>>,
     pub(super) code: Option<String>,
     pub(super) message: Option<String>,
+    pub(super) status: Option<u16>,
+    pub(super) headers: Option<Vec<(String, String)>>,
     pub(super) route: String,
     pub(super) caller: Principal,
     pub(super) deadline: Instant,
@@ -60,6 +64,8 @@ impl Seen {
             strings: r.strings().map(|s| s.iter().map(|t| (*t).to_string()).collect()),
             code: r.code().map(str::to_string),
             message: r.message().map(str::to_string),
+            status: r.status(),
+            headers: r.headers().map(<[(String, String)]>::to_vec),
             route: r.route().to_string(),
             caller: r.caller().clone(),
             deadline: r.deadline(),
@@ -113,6 +119,17 @@ impl Log {
         let log = self.clone();
         Hook::new(move |r: &SiteResult<'_>| accept(&log.record(r))).skip(JUDGES_OBJECTS)
     }
+}
+
+/// [`under`] that leaves HTTP answers to be judged.
+pub(super) fn under_responses(
+    path: &str,
+    log: &Log,
+    accept: impl Fn(&Seen) -> bool + Send + Sync + 'static,
+) -> HostBuilder {
+    let log = log.clone();
+    let hook = Hook::new(move |r: &SiteResult<'_>| accept(&log.record(r))).skip(JUDGES_RESPONSES);
+    HostBuilder::new().register_site_check(Scope::under(path), REV, hook)
 }
 
 /// [`check_objects`] that also judges the rows of a listing.

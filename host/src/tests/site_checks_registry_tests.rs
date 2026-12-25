@@ -244,10 +244,8 @@ fn each_reachable_kind_must_be_skipped() {
         for http_verbs in [false, true] {
             for events in [false, true] {
                 let served = Served { http_verbs, events, process_isolation: false };
+                // `responses` is judged, so no list has to name it.
                 let mut required = vec![(Skip::Actions, "actions")];
-                if http_verbs {
-                    required.push((Skip::Responses, "responses"));
-                }
                 if subtree && events {
                     required.push((Skip::Events, "events"));
                 }
