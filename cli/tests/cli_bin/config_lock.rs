@@ -483,6 +483,25 @@ fn user_and_agent(d: &Dir, h: &GrantHost) {
 const GRANT_RM: [&str; 6] = ["--context", "main", "grant", "rm", "--yes", "agent"];
 
 #[tokio::test(flavor = "multi_thread")]
+async fn grant_create_does_not_replace_a_context_added_while_it_waited() {
+    let h = grant_host(900).await;
+    let d = Dir::new("create-taken");
+    user(&d, &h.url());
+    let held = hold(&config_lock(&d));
+    let args = ["--context", "main", "grant", "create", "agent"];
+    let mut cmd = start(&d, &d.config(), "", &args);
+    cmd.waits_for(&config_lock(&d));
+    append(&d.config(), &entry("agent", OLD));
+    append(&d.0.join("credentials.toml"), &credential("agent", GIVEN));
+    drop(held);
+    let (code, said) = cmd.finish();
+    assert_eq!(code, 2, "{}", redact(&said));
+    assert_eq!(config(&d.config()).contexts["agent"].url, OLD, "the added context was replaced");
+    assert!(credential_is(&d, "agent", GIVEN) && !d.grant_file("agent").exists());
+    assert!(h.with(|s| s.revoked), "the unused grant was not revoked");
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn grant_rm_changes_the_config_under_the_config_lock() {
     let h = grant_host(900).await;
     let d = Dir::new("lock-grant-rm");

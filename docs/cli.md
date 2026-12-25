@@ -179,6 +179,10 @@ Contexts live in `config.toml`, at `$RESTACT_CONFIG` if that is set, else `$XDG_
 
 `config.toml` may be a symlink, as dotfile managers make it. A command that saves it keeps the link and writes the file at its end. The save is refused (exit 2) when that file is missing, is not a regular file, belongs to another user, is no longer the file the command read or sits in a directory you cannot write; edit the file in your dotfiles instead. `credentials.toml` is never written through a link.
 
+A command that changes `config.toml` or `credentials.toml` holds a lock on `config.lock`, beside `config.toml` (beside the link, for a symlink). It exits 2 when it cannot create or open that file, or when the lock stays held for 15 seconds.
+
+`context add` with a URL whose scheme, host or port differs from the context's removes the token or grant stored for that name; with `--token-stdin`, the new token is stored in its place. If the new token cannot be stored, the context has the new URL and no token: the command exits 2 and says to run it again with `--token-stdin`.
+
 The config is TOML:
 
 ```toml

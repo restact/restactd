@@ -5,10 +5,10 @@ use crate::client::CliError;
 use crate::grantcmd::{is_grant_context, local_record, GrantView};
 use crate::Env;
 use restact::config::{
-    credentials_path, load_config, load_config_with_mode, load_credentials, origin_of, parse_server_url, save_config,
-    save_credentials, stage_config, ConfigFile, ContextEntry, Credentials,
+    credentials_path, load_config, load_config_with_mode, load_credentials, lock_config, origin_of, parse_server_url,
+    save_config, save_credentials, stage_config, ConfigFile, ContextEntry,
 };
-use restact::grant::{platform_store, GrantStore as _, SecretStore as _};
+use restact::grant::{platform_store, GrantStore as _, PlatformStore, SecretStore as _};
 use restact::output::{json_text, sanitize, sanitize_line, utc};
 use serde_json::{json, Value};
 use std::io::{BufRead as _, Read as _};
@@ -86,41 +86,59 @@ pub fn add(
     let url = parse_server_url(url)?.to_string();
     let url = url.as_str();
     let cfg_path = config_location(env)?;
-    let mut cfg = load_config(&cfg_path)?;
-    let mut creds = None;
-    let mut token_dropped = false;
-    if token_stdin {
+    // Read before the lock, which is never held over a read of stdin.
+    let token = if token_stdin {
         let token = read_token_line()?;
         check_token(&token, "the token read from stdin")?;
-        let mut c = load_credentials(&credentials_path(&cfg_path))?;
-        c.set(name, &token);
-        creds = Some(c);
-    } else if let Some(old) = cfg.contexts.get(name) {
-        // A token belongs to the origin it was stored for: a new origin gets none.
-        if origin_of(&old.url) != origin_of(url) {
-            let mut c = load_credentials(&credentials_path(&cfg_path))?;
-            if c.token(name).is_some() {
-                c.remove(name);
-                token_dropped = true;
-                creds = Some(c);
-            }
-        }
-    }
+        Some(token)
+    } else {
+        None
+    };
+    let _lock = lock_config(&cfg_path)?;
+    let mut cfg = load_config(&cfg_path)?;
+    // A credential belongs to the origin it was stored for, so only an unchanged one keeps it.
+    let keeps = cfg.contexts.get(name).is_some_and(|old| origin_of(&old.url) == origin_of(url));
+    let cred_path = credentials_path(&cfg_path);
+    let mut creds = if keeps && token.is_none() { None } else { Some(load_credentials(&cred_path)?) };
     cfg.contexts.insert(name.to_string(), ContextEntry { url: url.to_string(), allow_plaintext });
     if use_it {
         cfg.current_context = Some(name.to_string());
     }
     let staged = stage_config(&cfg_path, &cfg)?;
-    if let Some(c) = &creds {
-        save_credentials(&credentials_path(&cfg_path), c)?;
+    if !keeps {
+        let store = platform_store(&cfg_path);
+        if is_grant_context(store.files(), name)? {
+            remove_grant(&store, name)?;
+        }
+        if let Some(c) = creds.as_mut().filter(|c| c.token(name).is_some()) {
+            c.remove(name);
+            save_credentials(&cred_path, c)?;
+            if token.is_none() {
+                eprintln!(
+                    "restact: removed the token stored for context {}; add one for the new URL with --token-stdin",
+                    sanitize_line(name)
+                );
+            }
+        }
     }
-    if token_dropped {
-        eprintln!(
-            "restact: the URL of context {} changed origin, so its stored token was removed; add one with --token-stdin",
-            sanitize_line(name)
-        );
+    let with_token = token.as_deref().zip(creds).map(|(t, mut c)| {
+        c.set(name, t);
+        c
+    });
+    // A kept origin takes its new token before the save, so a failure changes nothing. A new origin
+    // gets one only once the config names it.
+    if let (true, Some(c)) = (keeps, &with_token) {
+        save_credentials(&cred_path, c)?;
     }
     staged.commit()?;
+    if let (false, Some(c)) = (keeps, &with_token) {
+        save_credentials(&cred_path, c).map_err(|e| {
+            CliError::usage(format!(
+                "context {} now has the new URL and no token: {e:#}; run this command again with --token-stdin",
+                sanitize_line(name)
+            ))
+        })?;
+    }
     Ok(Printed {
         human: String::new(),
         json: json!({ "context": { "name": name, "url": url, "current": cfg.current_context.as_deref() == Some(name) } }),
@@ -129,6 +147,7 @@ pub fn add(
 
 pub fn use_context(env: &Env, name: &str) -> Result<Printed, CliError> {
     let cfg_path = config_location(env)?;
+    let _lock = lock_config(&cfg_path)?;
     let mut cfg = load_config(&cfg_path)?;
     if !cfg.contexts.contains_key(name) {
         return Err(CliError::usage(format!("no context named {:?}; see `restact context ls`", sanitize(name))));
@@ -163,6 +182,7 @@ pub fn ls(env: &Env) -> Result<Printed, CliError> {
 
 pub fn rm(env: &Env, name: &str) -> Result<Printed, CliError> {
     let cfg_path = config_location(env)?;
+    let _lock = lock_config(&cfg_path)?;
     let mut cfg = load_config(&cfg_path)?;
     if cfg.contexts.remove(name).is_none() {
         return Err(CliError::usage(format!("no context named {:?}; see `restact context ls`", sanitize(name))));
@@ -176,24 +196,32 @@ pub fn rm(env: &Env, name: &str) -> Result<Printed, CliError> {
     let holds_grant = is_grant_context(store.files(), name)?;
     let cred_path = credentials_path(&cfg_path);
     let creds = if cred_path.exists() {
-        let mut c: Credentials = load_credentials(&cred_path)?;
-        c.remove(name);
-        Some(c)
+        let mut c = load_credentials(&cred_path)?;
+        c.token(name).is_some().then(|| {
+            c.remove(name);
+            c
+        })
     } else {
         None
     };
     let staged = stage_config(&cfg_path, &cfg)?;
     if holds_grant {
-        let held = store.files().load(name).ok().flatten();
-        store.delete(name)?;
-        // Said now, not at the end: the record is gone, so a later write that fails must not hide it.
-        say_grant_stays_live(held.as_ref());
+        remove_grant(&store, name)?;
     }
     if let Some(c) = &creds {
         save_credentials(&cred_path, c)?;
     }
     staged.commit()?;
     Ok(Printed { human: String::new(), json: json!({ "removed": name }) })
+}
+
+/// Removes the grant record of `name` and its secret, under the grant's lock.
+fn remove_grant(store: &PlatformStore, name: &str) -> Result<(), CliError> {
+    let held = store.files().load(name).ok().flatten();
+    store.delete(name)?;
+    // Said now, not at the end: the record is gone, so a later write that fails must not hide it.
+    say_grant_stays_live(held.as_ref());
+    Ok(())
 }
 
 /// A removed grant context leaves its grant live on the host; say how to end it.

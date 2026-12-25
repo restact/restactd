@@ -9,9 +9,9 @@ use crate::out;
 use crate::{Cli, Env};
 use clap::{Args, Subcommand};
 use restact::config::{
-    check_config_file, check_plaintext, credentials_path, load_config_with_mode, load_credentials, origin_of,
-    parse_server_url, resolve_target, resolve_token, save_config, save_credentials, ConfigFile, ContextEntry,
-    Credentials, FileMeta, Target,
+    check_config_file, check_context_unchanged, check_plaintext, credentials_path, load_config, load_config_with_mode,
+    load_credentials, lock_config, origin_of, parse_server_url, resolve_target, resolve_token, save_config,
+    save_credentials, ConfigFile, ContextEntry, Credentials, FileMeta, Target, TokenSource,
 };
 use restact::grant::{
     bound_by_lines, create_and_redeem, platform_store, remove, revoke, revoke_reporting, secret_location_warning,
@@ -332,7 +332,10 @@ impl UserCtx {
                 _ => Credentials::default(),
             };
             match resolve_token(&self.target, env_token, &creds) {
-                Some((t, _)) => {
+                Some((t, source)) => {
+                    if let (TokenSource::Stored, Some(c)) = (source, &self.target.context) {
+                        check_context_unchanged(&self.cfg_path, c, self.url())?;
+                    }
                     crate::context::check_token(&t, "the stored token")?;
                     t
                 }
@@ -419,12 +422,8 @@ fn create(cli: &Cli, env: &Env, a: &CreateArgs) -> Result<(), CliError> {
             sanitize_line(name)
         )));
     }
-    let exists = cx.cfg.contexts.contains_key(name) || is_grant_context(cx.store.files(), name)?;
-    if exists && !a.force {
-        return Err(CliError::usage(format!(
-            "context {} already exists; pass --force to replace it (a grant it holds stays live until it ends or you run `restact grant rm`)",
-            sanitize_line(name)
-        )));
+    if !a.force && (cx.cfg.contexts.contains_key(name) || is_grant_context(cx.store.files(), name)?) {
+        return Err(taken(name));
     }
     let bearer = cx.bearer(env, a.token_stdin)?;
     let own_tokens = !a.token_stdin && load_credentials(&credentials_path(&cx.cfg_path)).is_ok_and(|c| c.has_tokens());
@@ -434,16 +433,13 @@ fn create(cli: &Cli, env: &Env, a: &CreateArgs) -> Result<(), CliError> {
     let rec = rt.block_on(create_and_redeem(cx.url(), &bearer, &opts, cx.target.allow_plaintext))?;
 
     // A failure from here on must not leave a grant nobody holds, or a half-written context.
-    let old = match save_new_context(&cx, name, &rec) {
+    let old = match save_new_context(&cx, name, &rec, a.force) {
         Ok(old) => old,
         Err(e) => {
             rt.block_on(revoke_reporting(cx.url(), &bearer, &rec.grant_id, cx.target.allow_plaintext));
             return Err(e);
         }
     };
-    if exists {
-        drop_stored_token(&cx.cfg_path, name);
-    }
     if let Some(o) = &old {
         // The replaced grant's secret goes with the context; the grant itself stays live until `grant rm <id>`.
         if o.grant_id != rec.grant_id {
@@ -480,16 +476,28 @@ fn create(cli: &Cli, env: &Env, a: &CreateArgs) -> Result<(), CliError> {
     Ok(())
 }
 
-/// The grant file, then the context entry, under the grant's lock. The grant it replaces is read
-/// under the same lock, so a failure puts back what is there now, not a copy from before the
+fn taken(name: &str) -> CliError {
+    CliError::usage(format!(
+        "context {} already exists; pass --force to replace it (a grant it holds stays live until it ends or you run `restact grant rm`)",
+        sanitize_line(name)
+    ))
+}
+
+/// The grant file, then the context entry, under the config lock and the grant's lock. The grant it
+/// replaces is read under them, so a failure puts back what is there now, not a copy from before the
 /// network calls, and that grant is returned.
-fn save_new_context(cx: &UserCtx, name: &str, rec: &GrantRecord) -> Result<Option<GrantRecord>, CliError> {
+fn save_new_context(cx: &UserCtx, name: &str, rec: &GrantRecord, force: bool) -> Result<Option<GrantRecord>, CliError> {
+    let _config = lock_config(&cx.cfg_path)?;
+    // Checked again: the first check was made before the network calls.
+    if !force && (load_config(&cx.cfg_path)?.contexts.contains_key(name) || is_grant_context(cx.store.files(), name)?) {
+        return Err(taken(name));
+    }
     let lock = cx.store.lock(name, Duration::from_secs(LOCK_WAIT_SECS))?;
     let old = cx.store.files().load(name).ok().flatten();
     let mut reached_secret_store = false;
     let written = (|| -> Result<(), CliError> {
         cx.store.save_noting(name, rec, &mut reached_secret_store)?;
-        let mut cfg = restact::config::load_config(&cx.cfg_path)?;
+        let mut cfg = load_config(&cx.cfg_path)?;
         cfg.contexts.insert(
             name.to_string(),
             ContextEntry { url: cx.stored_url.clone(), allow_plaintext: cx.target.allow_plaintext },
@@ -514,6 +522,7 @@ fn save_new_context(cx: &UserCtx, name: &str, rec: &GrantRecord) -> Result<Optio
         }
         return Err(e);
     }
+    drop_stored_token(&cx.cfg_path, name);
     Ok(old)
 }
 
@@ -644,19 +653,15 @@ fn rm(cli: &Cli, env: &Env, a: &RmArgs) -> Result<(), CliError> {
     })?;
     let mut forgot = None;
     if let Some((ctx, _)) = &holder {
-        let mut cfg = restact::config::load_config(&cx.cfg_path)?;
-        cfg.contexts.remove(ctx);
-        if cfg.current_context.as_deref() == Some(ctx.as_str()) {
-            cfg.current_context = None;
-        }
-        save_config(&cx.cfg_path, &cfg).map_err(|e| {
+        let dropped = forget_context(&cx, ctx).map_err(|e| {
             CliError::usage(format!(
-                "grant {} was revoked and its secret deleted, but saving config.toml failed: {e:#}; if context {} is still listed, remove it with restact context rm",
+                "grant {} was revoked and its secret deleted, but saving config.toml failed: {}; if context {} is still listed, remove it with restact context rm",
                 sanitize_line(&id),
+                e.message,
                 sanitize_line(ctx)
             ))
         })?;
-        forgot = Some(ctx.clone());
+        forgot = dropped.then(|| ctx.clone());
     }
     let gone = revoked == Revoked::AlreadyGone;
     if cli.json {
@@ -674,6 +679,21 @@ fn rm(cli: &Cli, env: &Env, a: &RmArgs) -> Result<(), CliError> {
         out(&s);
     }
     Ok(())
+}
+
+/// Drops the config entry of a revoked grant's context, unless the context holds a grant again.
+fn forget_context(cx: &UserCtx, ctx: &str) -> Result<bool, CliError> {
+    let _lock = lock_config(&cx.cfg_path)?;
+    if is_grant_context(cx.store.files(), ctx)? {
+        return Ok(false);
+    }
+    let mut cfg = load_config(&cx.cfg_path)?;
+    cfg.contexts.remove(ctx);
+    if cfg.current_context.as_deref() == Some(ctx) {
+        cfg.current_context = None;
+    }
+    save_config(&cx.cfg_path, &cfg)?;
+    Ok(true)
 }
 
 // ---- set ---------------------------------------------------------------------------------------------------------------

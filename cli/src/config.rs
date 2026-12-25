@@ -11,6 +11,7 @@ use std::collections::BTreeMap;
 use std::ffi::{OsStr, OsString};
 use std::fmt;
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
 /// restactd's default bind, used when nothing names a target.
 pub const DEFAULT_URL: &str = "http://127.0.0.1:8080";
@@ -306,6 +307,54 @@ pub fn load_credentials(path: &Path) -> Result<Credentials> {
     };
     check_credentials_mode(o.mode, true).map_err(|e| anyhow!("{}: {e}", path.display()))?;
     Credentials::parse(&o.text).with_context(|| path.display().to_string())
+}
+
+/// Longer than the grant-lock wait that a holder of the config lock may be in.
+const CONFIG_LOCK_WAIT: Duration = Duration::from_secs(15);
+
+/// The exclusive lock on `config.lock`, released on drop.
+#[must_use = "the lock is released when this is dropped"]
+pub struct ConfigLock {
+    _file: std::fs::File,
+}
+
+/// Every change of `config.toml` or `credentials.toml` reads and writes them under this lock.
+/// Take it before a grant lock, never after.
+pub fn lock_config(config: &Path) -> Result<ConfigLock> {
+    let path = config.parent().unwrap_or_else(|| Path::new(".")).join("config.lock");
+    match lock_file(&path, CONFIG_LOCK_WAIT)? {
+        Some(file) => Ok(ConfigLock { _file: file }),
+        None => bail!("timed out waiting for the lock {}; another restact process holds it", path.display()),
+    }
+}
+
+/// Polls for the exclusive lock on `path`, creating the file and its directory; `Ok(None)` means it
+/// stayed held for `wait`. The file is never unlinked, so every process locks the same inode.
+pub(crate) fn lock_file(path: &Path, wait: Duration) -> Result<Option<std::fs::File>> {
+    ensure_dir(path.parent().unwrap_or_else(|| Path::new(".")))?;
+    let mut opts = std::fs::OpenOptions::new();
+    opts.read(true).write(true).create(true).truncate(false);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600).custom_flags(rustix::fs::OFlags::NOFOLLOW.bits() as i32);
+    }
+    let failed = |e: std::io::Error| anyhow!("{}: {e}", path.display());
+    let file = opts.open(path).map_err(failed)?;
+    let deadline = Instant::now() + wait;
+    loop {
+        match file.try_lock() {
+            Ok(()) => return Ok(Some(file)),
+            Err(std::fs::TryLockError::WouldBlock) => {
+                let left = deadline.saturating_duration_since(Instant::now());
+                if left.is_zero() {
+                    return Ok(None);
+                }
+                std::thread::sleep(left.min(Duration::from_millis(20)));
+            }
+            Err(std::fs::TryLockError::Error(e)) => return Err(failed(e)),
+        }
+    }
 }
 
 /// Create `dir` (and parents) with mode 0700 when missing.
@@ -662,6 +711,17 @@ pub fn resolve_target(inputs: &TargetInputs<'_>, cfg: &ConfigFile) -> Result<Tar
         return from_context(c, cfg);
     }
     Ok(Target { is_default: true, ..adhoc(DEFAULT_URL) })
+}
+
+/// Refuses a stored token when `context` no longer names `url`, the one the command resolved.
+/// Readers take no lock, so that a read-only config directory keeps working.
+pub fn check_context_unchanged(config: &Path, context: &str, url: &str) -> Result<()> {
+    let (now, _) = load_config_with_mode(config)?;
+    let parsed = |u: &str| parse_server_url(u).ok();
+    match now.contexts.get(context).and_then(|c| parsed(&c.url)) {
+        Some(u) if Some(&u) == parsed(url).as_ref() => Ok(()),
+        _ => bail!("context {context:?} changed while this command started; run it again"),
+    }
 }
 
 /// Where a bearer token came from.

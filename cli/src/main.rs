@@ -16,9 +16,9 @@ mod ops;
 use clap::{Parser, Subcommand};
 use client::{CliError, Client};
 use restact::config::{
-    check_config_file, check_plaintext, config_path, credentials_path, load_config_with_mode, load_credentials,
-    parse_server_url, resolve_target, resolve_token, ConfigFile, Credentials, FileMeta, Target, TargetInputs,
-    TokenSource,
+    check_config_file, check_context_unchanged, check_plaintext, config_path, credentials_path, load_config_with_mode,
+    load_credentials, parse_server_url, resolve_target, resolve_token, ConfigFile, Credentials, FileMeta, Target,
+    TargetInputs, TokenSource,
 };
 use restact::exit;
 use restact::grant::{platform_store, refuse_env_token, GrantSession, GrantStore as _};
@@ -438,6 +438,9 @@ fn connect(cli: &Cli, env: &Env) -> Result<Client, CliError> {
         }
     }
     let token = if grant_context.is_some() { None } else { resolve_token(&target, env_token, &creds) };
+    if let (Some((_, TokenSource::Stored)), Some(p), Some(c)) = (&token, &cfg_path, &target.context) {
+        check_context_unchanged(p, c, &target.url)?;
+    }
     if target.is_default && env_token.is_some() {
         eprintln!("restact: {}", restact::config::held_back_hint("RESTACT_TOKEN"));
     }

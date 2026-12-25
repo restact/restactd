@@ -15,8 +15,9 @@ use crate::context::check_token;
 use crate::grantcmd::is_grant_context;
 use crate::Env;
 use restact::config::{
-    check_config_file, check_plaintext, credentials_path, load_config_with_mode, load_credentials, parse_server_url,
-    resolve_target, resolve_token, ConfigFile, Credentials, FileMeta, Target, TokenSource,
+    check_config_file, check_context_unchanged, check_plaintext, credentials_path, load_config_with_mode,
+    load_credentials, parse_server_url, resolve_target, resolve_token, ConfigFile, Credentials, FileMeta, Target,
+    TokenSource,
 };
 use restact::grant::{refuse_env_token, FileStore};
 use restact::output::sanitize;
@@ -106,6 +107,9 @@ pub fn resolve_default(env: &Env, verbose: bool) -> Result<Option<ContextDefault
             _ => Credentials::default(),
         };
         if let Some((t, s)) = resolve_token(&target, env_token, &creds) {
+            if let (TokenSource::Stored, Some(c), Some(p)) = (s, &target.context, &cfg_path) {
+                check_context_unchanged(p, c, &target.url)?;
+            }
             // The URL came from the config and a token is about to be sent to it, whatever the
             // token's source (the rule `connect()` follows).
             if let (Some(_), Some(p)) = (&target.context, &cfg_path) {

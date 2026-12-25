@@ -365,31 +365,10 @@ impl SecretStore for FileStore {
 
     fn lock(&self, context: &str, wait: Duration) -> Result<Lock, GrantError> {
         let path = self.lock_path(context)?;
-        config::ensure_dir(&self.dir).map_err(|e| GrantError::Store(format!("{e:#}")))?;
-        let mut opts = std::fs::OpenOptions::new();
-        opts.read(true).write(true).create(true).truncate(false);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            opts.mode(0o600).custom_flags(rustix::fs::OFlags::NOFOLLOW.bits() as i32);
-        }
-        let file = opts.open(&path).map_err(|e| store_err(&path, e))?;
-        let deadline = Instant::now() + wait;
-        loop {
-            match file.try_lock() {
-                Ok(()) => return Ok(Lock(file)),
-                Err(std::fs::TryLockError::WouldBlock) => {
-                    let left = deadline.saturating_duration_since(Instant::now());
-                    if left.is_zero() {
-                        return Err(GrantError::LockTimeout {
-                            context: context.to_string(),
-                            path: path.display().to_string(),
-                        });
-                    }
-                    std::thread::sleep(left.min(Duration::from_millis(20)));
-                }
-                Err(std::fs::TryLockError::Error(e)) => return Err(store_err(&path, e)),
-            }
+        match config::lock_file(&path, wait) {
+            Ok(Some(file)) => Ok(Lock(file)),
+            Ok(None) => Err(GrantError::LockTimeout { context: context.to_string(), path: path.display().to_string() }),
+            Err(e) => Err(GrantError::Store(format!("{e:#}"))),
         }
     }
 }

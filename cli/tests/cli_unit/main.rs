@@ -6,6 +6,7 @@ mod grant_support;
 
 mod config_owner;
 mod config_write_owner;
+mod context_recheck;
 mod grant_keychain;
 mod grant_store;
 mod http_provenance;
