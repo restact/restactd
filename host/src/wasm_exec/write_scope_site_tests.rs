@@ -65,7 +65,7 @@ fn scoped(text: &str, root: &Principal) -> Arc<TreeWriteScope> {
     Arc::new(TreeWriteScope::new(scope(text), root))
 }
 
-fn bound(path: &str, def: &str, stored: &[(&str, &str)], pending: bool) -> ObjData {
+pub(super) fn bound(path: &str, def: &str, stored: &[(&str, &str)], pending: bool) -> ObjData {
     let a = attrs(stored);
     ObjData {
         object_path: path.to_string(),

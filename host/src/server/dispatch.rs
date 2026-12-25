@@ -1069,6 +1069,17 @@ async fn handle_act_inner(
                 log_invocation_access("POST", &route, &who, resp.status());
                 resp
             }
+            // The status is the one every method gets here; the detail says nothing of the verb.
+            Method::PUT => {
+                let (status, code) = match state.exec.resolve_kind(&route) {
+                    Some(_) => (StatusCode::METHOD_NOT_ALLOWED, "method-not-allowed"),
+                    None => (StatusCode::NOT_FOUND, "not-found"),
+                };
+                let detail =
+                    "PUT on a verb's address does nothing: create a verb with POST /act/modules, and edit the \
+                              code of one with PUT on its /code";
+                problem(status, code, detail.into(), &route)
+            }
             _ => problem(
                 StatusCode::METHOD_NOT_ALLOWED,
                 "method-not-allowed",

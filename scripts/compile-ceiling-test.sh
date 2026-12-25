@@ -148,7 +148,7 @@ dep() {
   local file="$1" verb="$2" who="${3:-}" mt="${4:-120}" auth=()
   [ -n "$who" ] && auth=(-H "Authorization: Bearer $(mint "$who")")
   curl -gs -o "$RUN_DIR/b.$verb" -D "$RUN_DIR/h.$verb" -w '%{http_code} %{time_total}' --max-time "$mt" "${auth[@]}" -H "$WASMH" \
-    --data-binary "@$file" "$B/act/modules?verb=$verb&wall_ms=30000"
+    --data-binary "@$file" "$B/act/modules?verb=$verb&kind=action&wall_ms=30000"
 }
 st() { printf '%s' "${1%% *}"; }
 # answers <prefix> <name>...: each "<status> <seconds>" kept in $RUN_DIR/<prefix><name>, on one line, so a bad count names them.

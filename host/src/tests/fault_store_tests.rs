@@ -81,6 +81,7 @@ pub(crate) struct FaultStore {
     load_log: Mutex<Vec<usize>>,
     fail_page_keys: std::sync::atomic::AtomicBool,
     fail_load: std::sync::atomic::AtomicBool,
+    timeout_load: std::sync::atomic::AtomicBool,
     fail_put_deployment: std::sync::atomic::AtomicBool,
     fail_put_attrs: Mutex<HashSet<String>>,
     force_probe_bound: std::sync::atomic::AtomicBool,
@@ -157,6 +158,7 @@ impl FaultStore {
             load_log: Mutex::new(Vec::new()),
             fail_page_keys: std::sync::atomic::AtomicBool::new(false),
             fail_load: std::sync::atomic::AtomicBool::new(false),
+            timeout_load: std::sync::atomic::AtomicBool::new(false),
             fail_put_deployment: std::sync::atomic::AtomicBool::new(false),
             fail_put_attrs: Mutex::new(HashSet::new()),
             force_probe_bound: std::sync::atomic::AtomicBool::new(false),
@@ -300,6 +302,10 @@ impl FaultStore {
     pub(crate) fn fail_page_keys(&self) {
         self.fail_page_keys.store(true, Ordering::SeqCst);
     }
+    /// Arm: `load_rows` returns `Err` of kind `TimedOut`.
+    pub(crate) fn time_out_loads(&self) {
+        self.timeout_load.store(true, Ordering::SeqCst);
+    }
     /// Arm: `load_rows` returns `Err`.
     pub(crate) fn fail_load(&self) {
         self.fail_load.store(true, Ordering::SeqCst);
@@ -370,6 +376,7 @@ impl FaultStore {
         *self.fail_nth.lock().unwrap() = None;
         self.fail_query.store(false, Ordering::SeqCst);
         self.timeout_query.store(false, Ordering::SeqCst);
+        self.timeout_load.store(false, Ordering::SeqCst);
         self.fail_list.store(false, Ordering::SeqCst);
         self.fail_put_deployment.store(false, Ordering::SeqCst);
         self.fail_create_registration.store(false, Ordering::SeqCst);
@@ -850,6 +857,10 @@ impl Store for FaultStore {
             f();
         }
         self.load_log.lock().unwrap().push(paths.len());
+        if self.timeout_load.load(Ordering::SeqCst) {
+            self.injected.fetch_add(1, Ordering::SeqCst);
+            return Err(io::Error::new(io::ErrorKind::TimedOut, "injected load deadline"));
+        }
         if self.fail_load.load(Ordering::SeqCst) {
             self.injected.fetch_add(1, Ordering::SeqCst);
             self.trip();
