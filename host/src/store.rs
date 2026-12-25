@@ -2391,7 +2391,8 @@ pub const FOREIGN_DESCENDANT_BOUND: usize = 10_000;
 /// Durable storage for verb components (content-addressed) and their deployment
 /// records. Implementations must be thread-safe.
 pub trait Store: Send + Sync {
-    /// Store component bytes under their content hash (write-once; idempotent).
+    /// Store component bytes under their content hash (written once; idempotent). Bytes already stored are not
+    /// checked: [`repair_code_blob`](Self::repair_code_blob) replaces damaged ones.
     fn put_blob(&self, sha256: &str, bytes: &[u8]) -> io::Result<()>;
     /// Replace the bytes stored under `sha256` where a read would refuse them; sound or absent bytes are left
     /// alone. Only for a code write naming the code its verb's stored record already names. The default
@@ -3951,7 +3952,7 @@ impl Store for MemStore {
     }
 }
 
-/// Filesystem store: `blobs/<sha>.wasm` (content-addressed, write-once) plus a
+/// Filesystem store: `blobs/<sha>.wasm` (content-addressed) plus a
 /// `deployments.json` manifest. Durable across restarts (ADR-0016).
 pub struct FsStore {
     blobs_dir: PathBuf,
@@ -6769,8 +6770,8 @@ pub(crate) fn is_dir_artifact(name: &str) -> bool {
 }
 
 /// The artifacts of a store root in the order a live copy takes them: the index files first, then
-/// `state/`, then `blobs/`. Blobs are write-once, so a snapshot copied in this order never holds a
-/// manifest or object naming a blob it lacks. Pure: it names paths and touches nothing.
+/// `state/`, then `blobs/`. A writer stores a blob before the record that names it, so a snapshot copied in this
+/// order never holds a manifest or object naming a blob it lacks. Pure: it names paths and touches nothing.
 pub(crate) fn checkpoint_plan(root: &Path) -> Vec<PathBuf> {
     STORE_ARTIFACTS
         .iter()
