@@ -208,8 +208,8 @@ const MCP_MAX_BODY_BYTES: usize = 4 * 1024 * 1024;
 /// bodies rmcp still parses unchecked); rmcp still answers 406/415 from the headers, and a
 /// body that is not JSON is left to its own answer. A body over the document ceiling (values or non-empty objects)
 /// is refused the same way, and `charge_parsed_size` takes the request's estimate from the body budget. A declared length over `MCP_MAX_BODY_BYTES`
-/// is a 413 here, and so is a body that outgrows it, so a read failure never reaches rmcp
-/// (which would answer it with a 500).
+/// is a 413 here, and so is a body that outgrows it; a body that cannot be read is a 400. So a read failure never
+/// reaches rmcp (which would answer it with a 500).
 async fn refuse_repeated_member(req: axum::extract::Request, next: axum::middleware::Next) -> axum::response::Response {
     use axum::http::header;
     // ADR-0187: the write scope is read on a `tools/call` only, so any other message that carries it is refused.
@@ -230,7 +230,7 @@ async fn refuse_repeated_member(req: axum::extract::Request, next: axum::middlew
     let (parts, body) = req.into_parts();
     let bytes = match axum::body::to_bytes(body, MCP_MAX_BODY_BYTES).await {
         Ok(b) => b,
-        Err(_) => {
+        Err(e) if crate::http_util::over_body_limit(&e) => {
             return crate::http_util::problem(
                 axum::http::StatusCode::PAYLOAD_TOO_LARGE,
                 "payload-too-large",
@@ -238,6 +238,7 @@ async fn refuse_repeated_member(req: axum::extract::Request, next: axum::middlew
                 "mcp",
             )
         }
+        Err(_) => return crate::http_util::unreadable_body_problem(),
     };
     let (refusal, counts) = crate::strict_json::scan(&bytes);
     if let Some(detail) = refusal {

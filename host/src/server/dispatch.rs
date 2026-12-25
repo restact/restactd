@@ -273,7 +273,7 @@ async fn verb_alias_or_item(
                          headers: HeaderMap,
                          deadline: Option<axum::Extension<crate::compile_cache::sched::RequestDeadline>>,
                          write_scope: Option<axum::Extension<crate::write_scope::RequestWriteScope>>,
-                         body: Bytes| {
+                         body: http_util::RequestBody| {
         let path = id.map(|Path(id)| Path(format!("{noun}/{id}")));
         handle_act(method, state, path, params, raw_query, uri, headers, deadline, write_scope, body)
     };
