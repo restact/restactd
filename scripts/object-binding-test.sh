@@ -130,12 +130,16 @@ gate_checks() {
 }
 
 # refuse_cascade_checks <mode> — a DELETE with `?_cascade=refuse` removes no verb: refused while one is bound
-# under strict, and the object goes alone under implicit (ADR-0219).
+# under strict, and the object goes alone under implicit. On a verb property it is refused (ADR-0219).
 refuse_cascade_checks() {
   local m="$1" u="$B/act/rcobj"
   body "[$m] discovery advertises delete-refuse-cascade" '"delete-refuse-cascade"' -X GET "$B/.well-known/restact"
   code "[$m] create rcobj" 201 -X PUT -H "$JA" -d '{"k":"v"}' "$u"
   code "[$m] deploy rcobj:do" 201 -X POST --data-binary @"$DEMO" "$B/act/modules?verb=rcobj:do&kind=action&$WALL"
+  code "[$m] DELETE of the verb's code with _cascade=refuse -> 400" 400 -X DELETE "$u:do/code?_cascade=refuse"
+  body "[$m] ... naming the parameter" '"parameter":"_cascade"' -X DELETE "$u:do/code?%5Fcascade=refuse"
+  code "[$m] PUT policy with _cascade=refuse -> 400" 400 -X PUT -H "$JA" -d '{"execute":["owner"]}' "$u:do/policy?_cascade=refuse"
+  code "[$m] the verb stays after them" 200 "$u:do/code"
   if [ "$m" = strict ]; then
     code  "[$m] DELETE refusing the cascade -> 409" 409 -X DELETE "$u?_cascade=refuse"
     body  "[$m] ... listing the verb" '"restact_blocking_verbs":["rcobj:do"]' -X DELETE "$u?_cascade=refuse"

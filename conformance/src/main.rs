@@ -9876,6 +9876,7 @@ fn cascade_parity(c: &Client, o: &str, demo: &[u8], ah: &str, bh: &str) -> Resul
 }
 
 /// `?_cascade=refuse` on an object's DELETE: refused while it would remove a verb, and any other value is `400`.
+/// On the DELETE of a verb's code any value is `400`.
 fn refuse_cascade_check(r: &mut Runner, binding_mode: &str) {
     const ID: &str = "OPT/DELETE-REFUSE-CASCADE";
     const TOK: &str = "delete-refuse-cascade";
@@ -9916,6 +9917,14 @@ fn refuse_cascade(c: &Client, o: &str, wc: &[u8], mode: &str) -> Result<(), Stri
     contains(&bad.body, "invalid-input")?;
     contains(&bad.body, "_cascade")?;
     stands("after the refused value")?;
+    // On a verb property the parameter is refused whatever its value: ignored, this would remove the verb.
+    for value in ["refuse", "true"] {
+        let r = c.send("DELETE", &format!("{exact}/code?_cascade={value}"), &[], None)?;
+        status(&r, 400).map_err(|e| format!("DELETE of a verb's code with _cascade={value}: {e}"))?;
+        contains(&r.body, "invalid-input")?;
+        contains(&r.body, "_cascade")?;
+        stands("after the refused DELETE of the code")?;
+    }
     let del = c.send("DELETE", &guarded, &[], None)?;
     if mode == "implicit" {
         status(&del, 204).map_err(|e| format!("implicit binding removes no verb: {e}"))?;
