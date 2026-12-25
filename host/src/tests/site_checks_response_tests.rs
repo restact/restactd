@@ -67,14 +67,6 @@ async fn http(site: &Site, route: &str, kind: &str, extra: &str, src: &str) {
     js(site, route, &format!("kind={kind}&http=true{redirects}{extra}"), src).await;
 }
 
-async fn call(site: &Site, kind: &str, route: &str) -> Resp {
-    if kind == "function" {
-        get(site, route).await
-    } else {
-        post(site, route).await
-    }
-}
-
 /// An answer as it went out, `date` left out.
 #[derive(Debug, PartialEq)]
 struct Wire {
