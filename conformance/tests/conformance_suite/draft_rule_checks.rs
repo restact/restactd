@@ -484,7 +484,7 @@ fn a_property_that_mishandles_an_unknown_parameter_fails() {
         (PropQuery::ComparesRawNames, &["%5Fx", "%7Az"]),
         (PropQuery::IgnoresOnDelete, &["DELETE"]),
         (PropQuery::DeletesThenRefuses, &["DELETE"]),
-        (PropQuery::IgnoresOnPolicyPut, &["PUT", "policy?zz="]),
+        (PropQuery::IgnoresOnPolicyPut, &["policy?zz=: status 204"]),
         (PropQuery::WritesPolicyThenRefuses, &["changed the policy"]),
         (PropQuery::DetailSilent, &["detail"]),
         (PropQuery::EchoesTheValue, &["echoes"]),

@@ -9442,11 +9442,12 @@ fn property_query_writes(c: &Client, route: &str, puts: bool, deletes: bool) -> 
     let mut unnamed = None;
     if puts {
         let path = format!("/act/{route}/policy");
-        let policy = || c.send("GET", &path, &[], None).map(|r| (r.status, r.body));
+        // A server may take the PUT and not serve the policy to a GET, so there is then nothing to compare.
+        let policy = || c.send("GET", &path, &[], None).map(|r| (r.status == 200).then(|| json_of(&r)));
         let before = policy()?;
-        let sent = br#"{"execute":["public","role:confvprop"]}"#;
+        let sent = br#"{"execute":["owner","role:confvprop"]}"#;
         unnamed = property_refuses_query(c, "PUT", &path, Some(sent))?;
-        if policy()? != before {
+        if before.is_some() && policy()? != before {
             return Err("a refused PUT of a verb's policy changed the policy".into());
         }
     }
