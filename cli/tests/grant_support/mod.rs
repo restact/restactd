@@ -78,6 +78,8 @@ pub struct St {
     pub create_omit: Option<String>,
     /// Runs when a redeem arrives, the way another process's write would.
     pub redeem_hook: Option<Box<dyn Fn() + Send>>,
+    /// Runs before an exchange is answered; the reply waits for it.
+    pub exchange_hook: Option<Box<dyn Fn() + Send>>,
     /// The id the host hands out, [`GRANT_ID`] to start with.
     pub grant_id: String,
     /// A different `grant_id` for the redeem reply only.
@@ -163,6 +165,7 @@ pub async fn grant_host(expires_in: u64) -> GrantHost {
         exchanges: 0,
         create_omit: None,
         redeem_hook: None,
+        exchange_hook: None,
         grant_id: GRANT_ID.to_string(),
         redeem_grant_id: None,
         openapi: None,
@@ -250,7 +253,12 @@ fn handle(st: &Arc<Mutex<St>>, req: &CapturedRequest) -> Reply {
         ("GET", "/act/tokens/grants") => {
             json_reply(200, &json!({"grants": [grant_json(&s.grant_id, true, "listed-label", now() + 3600)]}))
         }
-        ("POST", "/act/tokens/exchange") => exchange(&mut s, req, auth.is_some()),
+        ("POST", "/act/tokens/exchange") => {
+            if let Some(hook) = &s.exchange_hook {
+                hook();
+            }
+            exchange(&mut s, req, auth.is_some())
+        }
         ("GET", p) if p == "/act" || p.starts_with("/act/") => match s.data_script.pop_front() {
             Some(code) if code != 200 => json_reply(code, &json!({"status": code, "detail": "scripted"})),
             _ => json_reply(200, &json!({"ok": true})),
