@@ -594,6 +594,21 @@ fn is_operator(operator: Option<&[Subject]>, principal: &Principal, delegated: b
             .is_some_and(|me| operator.is_some_and(|subs| root_scope_operator_subjects(subs).any(|id| id == me)))
 }
 
+/// The operator's delete of any verb at root scope, on a host with authentication.
+fn is_operator_root_delete(
+    state: &AppState,
+    route: &str,
+    prop: &str,
+    method: &Method,
+    principal: &Principal,
+    delegated: bool,
+) -> bool {
+    matches!((prop, method), ("code", &Method::DELETE))
+        && state.auth_configured()
+        && is_root_scope(route)
+        && is_operator(state.reset_policy.as_deref(), principal, delegated)
+}
+
 fn root_scope_decision(
     auth_configured: bool,
     operator: Option<&[Subject]>,
@@ -981,15 +996,16 @@ fn with_verb_key<R>(route: &str, f: impl FnOnce() -> R) -> R {
 /// coupled `anchor`'s object lock (if any) and, when the coordinator spans nodes (PostgreSQL),
 /// a cluster lock on the verb key, in ONE `with_locks` call (never nested), then the in-process
 /// [`with_verb_key`]; inside, on a multi-node coordinator, it re-reads the route from the shared
-/// store (`refresh`'s `refresh_held`, no reconcile mutex, restact#1177) so `f` decides on the
-/// latest commit (restact#204). `held` are extra keys the caller needs locked in the same call
+/// store (`refresh`'s executor, `refresh_held_repairing` under its predicate, no reconcile mutex,
+/// restact#1177) so `f` decides on the latest commit (restact#204). `held` are extra keys the caller needs
+/// locked in the same call
 /// (the coupled anchor, and `props:<segment count>` for a `PUT :props`, on every backend; never nested). Anything that may wait on the reconcile mutex (the
 /// definition refresh) must run BEFORE this call. Any failure to lock or re-read is
 /// a 503, nothing written: `InvokeError::Busy` when a retry can clear it, else `InvokeError::Unavailable`.
 /// Mem/Fs with no `held` key: no extra lock, no extra read, exactly the per-process section.
 pub(crate) fn verb_section<R>(
     coord: &dyn crate::coordinator::Coordinator,
-    refresh: Option<&dyn crate::executors::Executor>,
+    refresh: Option<(&dyn crate::executors::Executor, crate::executors::MayRepair<'_>)>,
     held: &[&str],
     route: &str,
     f: impl FnOnce() -> R,
@@ -1002,8 +1018,8 @@ pub(crate) fn verb_section<R>(
     }
     let body = move || -> Result<R, InvokeError> {
         if multi {
-            if let Some(e) = refresh {
-                e.refresh_held(route).map_err(|e| {
+            if let Some((e, may_repair)) = refresh {
+                e.refresh_held_repairing(route, may_repair).map_err(|e| {
                     tracing::error!(target: crate::telemetry::facade::TARGET_MGMT, "verb write: the route could not be re-read from the store: {e}");
                     crate::wasm_exec::refresh_failure(&e)
                 })?;
@@ -1821,7 +1837,11 @@ async fn upload_module_inner(
         }
         };
         let anchor = crate::registry::concrete_ancestor(&verb).filter(|_| binding.is_coupled());
-        let deployed = verb_section(&*coordinator, Some(&*exec), anchor.as_deref().as_slice(), &verb, run)
+        // Lost code is repaired by the stored record's owner, and never by a create-only write (ADR-0155 D4).
+        let may_repair =
+            |rec: &crate::store::DeploymentRecord| !create_only && Subject::Owner.matches(&who, &rec.owner);
+        let refresh = (&*exec, &may_repair as crate::executors::MayRepair<'_>);
+        let deployed = verb_section(&*coordinator, Some(refresh), anchor.as_deref().as_slice(), &verb, run)
             .map_err(GateOrDeploy::Invoke)?;
         let (info, extras) = deployed?;
         // Advisory only, after the write committed and every lock is released.
@@ -2414,9 +2434,15 @@ fn property_op_inner(
         format!("props:{}", crate::registry::split_segments(object).len())
     });
     let held: Vec<&str> = anchor.as_deref().into_iter().chain(props_key.as_deref()).collect();
+    // Lost code is repaired by the stored record's owner, or by the operator's root delete (ADR-0155 D4).
+    let may_repair = |rec: &crate::store::DeploymentRecord| {
+        let repairs = matches!((prop, method), ("code", &Method::PUT | &Method::DELETE) | ("rollback", &Method::POST));
+        (repairs && Subject::Owner.matches(principal, &rec.owner))
+            || is_operator_root_delete(state, route, prop, method, principal, deleg.is_some())
+    };
     // A write the reset refuses re-reads nothing: that re-read takes no reconcile lock, so it could load a verb
     // into the registry the reset has cleared (ADR-0047).
-    let refresh = (!reset_waits).then_some(&*state.exec);
+    let refresh = (!reset_waits).then_some((&*state.exec, &may_repair as crate::executors::MayRepair<'_>));
     match verb_section(&*state.coordinator, refresh, &held, route, run) {
         Ok(mut r) => match r.extensions_mut().remove::<Refusal>() {
             Some(Refusal(refused)) => {
@@ -2960,10 +2986,7 @@ fn property_op_locked(
     // code, and it is the only clean-up. Such a delete skips the verb's own
     // `manage` check and the object-binding gate (which refuses leading-wildcard
     // routes under a coupled mode). Everyone else is unchanged.
-    let operator_root_delete = matches!((prop, method), ("code", &Method::DELETE))
-        && state.auth_configured()
-        && is_root_scope(route)
-        && is_operator(state.reset_policy.as_deref(), principal, deleg.is_some());
+    let operator_root_delete = is_operator_root_delete(state, route, prop, method, principal, deleg.is_some());
     if is_verb_mutation && !operator_root_delete {
         let enforce_ancestor_ownership = prop != "rollback";
         match object_binding_gate(
