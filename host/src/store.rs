@@ -2393,6 +2393,12 @@ pub const FOREIGN_DESCENDANT_BOUND: usize = 10_000;
 pub trait Store: Send + Sync {
     /// Store component bytes under their content hash (write-once; idempotent).
     fn put_blob(&self, sha256: &str, bytes: &[u8]) -> io::Result<()>;
+    /// Replace the bytes stored under `sha256` where a read would refuse them; sound or absent bytes are left
+    /// alone. Only for a code write naming the code its verb's stored record already names. The default
+    /// replaces nothing, for a store whose bytes cannot be damaged (memory).
+    fn repair_code_blob(&self, _sha256: &str, _bytes: &[u8]) -> io::Result<()> {
+        Ok(())
+    }
     /// Data bytes: under the per-blob lock, pin `pin` on the blob, then write the bytes if absent. The
     /// pin keeps a reclaim from deleting them before the row that names them commits.
     /// No trait default: every store and wrapper decides.
@@ -4282,6 +4288,21 @@ pub(crate) fn read_blob(store: &dyn Store, sha256: &str, class: BlobClass) -> io
     }
 }
 
+/// Whether [`Store::repair_code_blob`] has damaged bytes to replace. `bytes` that do not hash to `sha256` are
+/// refused.
+pub(crate) fn code_blob_is_damaged(store: &dyn Store, sha256: &str, bytes: &[u8]) -> io::Result<bool> {
+    // Bounded by the new length: anything longer is not these bytes.
+    match store.get_blob_bounded(sha256, bytes.len() as u64) {
+        Ok(BlobRead::Found(_) | BlobRead::Missing) => return Ok(false),
+        Err(e) if !is_blob_integrity_fault(&e) => return Err(e),
+        Ok(BlobRead::TooLarge { .. }) | Err(_) => {}
+    }
+    if sha256_hex(bytes) != sha256 {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "the bytes do not hash to the blob's name"));
+    }
+    Ok(true)
+}
+
 /// Whether `e` is a blob integrity failure.
 pub fn is_blob_integrity_fault(e: &io::Error) -> bool {
     e.get_ref().is_some_and(|inner| inner.is::<BlobIntegrityFault>())
@@ -5892,6 +5913,12 @@ impl Store for FsStore {
             return Ok(()); // content-addressed: identical bytes, write once
         }
         write_atomic(&path, bytes)
+    }
+    fn repair_code_blob(&self, sha256: &str, bytes: &[u8]) -> io::Result<()> {
+        if code_blob_is_damaged(self, sha256, bytes)? {
+            write_atomic(&self.blob_path(sha256), bytes)?; // a planted link is replaced, not followed
+        }
+        Ok(())
     }
     fn put_data_blob(&self, sha256: &str, bytes: &[u8], pin: &BlobPin) -> io::Result<()> {
         let path = self.blob_path(sha256);

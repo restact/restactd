@@ -961,6 +961,19 @@ impl Store for PgStore {
         })
     }
 
+    fn repair_code_blob(&self, sha256: &str, bytes: &[u8]) -> io::Result<()> {
+        if !crate::store::code_blob_is_damaged(self, sha256, bytes)? {
+            return Ok(());
+        }
+        let pool = self.backend.pool();
+        let (sha, bytes) = (sha256.to_string(), bytes.to_vec());
+        self.backend.block(async move {
+            let update = sqlx::query("UPDATE blobs SET bytes = $2 WHERE sha256 = $1").bind(sha).bind(bytes);
+            update.execute(&pool).await.map_err(to_io)?;
+            Ok(())
+        })
+    }
+
     fn put_data_blob(&self, sha256: &str, bytes: &[u8], pin: &crate::store::BlobPin) -> io::Result<()> {
         let pool = self.backend.pool();
         let sha = sha256.to_string();
