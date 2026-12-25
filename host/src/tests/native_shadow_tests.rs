@@ -540,6 +540,7 @@ async fn native_shadow_a_stored_exact_key_definition_is_dormant_and_takes_no_wri
     for who in ["host", "alice"] {
         let r = call(&rg.st, "GET", &format!("/act/{e}/code"), Some(&token(who)), None, Vec::new()).await;
         assert_eq!(r.status, StatusCode::NOT_FOUND, "{who}: a native has no stored code: {}", r.text);
+        assert_eq!(r.json["detail"], "no code stored", "{who}: a native has no source to lose");
         let r = call(&rg.st, "GET", &format!("/act/{e}/props"), Some(&token(who)), None, Vec::new()).await;
         assert_eq!(r.status, StatusCode::OK, "{who} GET :verb/props: {}", r.text);
         assert_eq!(

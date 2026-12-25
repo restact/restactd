@@ -676,6 +676,10 @@ fn not_the_lost_source_answer(
     if headers.contains_key(header::ETAG) {
         wrong.push("an ETag".to_string());
     }
+    // `Accept` picks between this answer and the runner, so a cache must key on it.
+    if !field(headers, header::VARY).to_ascii_lowercase().contains("accept") {
+        wrong.push(format!("Vary {:?}", field(headers, header::VARY)));
+    }
     wrong
 }
 
@@ -722,6 +726,11 @@ fn lost_source_reads(at: At) {
                 if !wrong.is_empty() {
                     failed.push(format!("{tier:?} {loss:?} {extra:?}: {}", wrong.join(", ")));
                 }
+            }
+            let uri = format!("/act/{}/code", at.read);
+            let (s, h, _) = send_full(&v.node.st, "alice", "HEAD", &uri, None, &[], Vec::new());
+            if s != StatusCode::NOT_FOUND || h.contains_key(header::ETAG) {
+                failed.push(format!("{tier:?} {loss:?} HEAD: status {s}, ETag {}", h.contains_key(header::ETAG)));
             }
         }
     }
