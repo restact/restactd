@@ -840,8 +840,8 @@ enum Hooks {
     OnA,
 }
 
-/// One scenario on a capped store. Templates name objects as `{a}`, `{h}`, `{mk}`, ... and a value of n
-/// bytes of the letter c as `<cn>`.
+/// One scenario on a capped store. Templates name objects as `{a}`, `{h}`, `{mk}`, ... and the n
+/// bytes of [`own_fill`] for the letter c as `<cn>`.
 struct Row {
     hooks: Hooks,
     /// Also deploy `run` on `h/{id}`.

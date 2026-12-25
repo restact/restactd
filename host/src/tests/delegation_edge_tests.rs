@@ -916,7 +916,8 @@ async fn deleg_registrations_list_allowed_create_and_delete_are_changes() {
 /// (pinned: the sub-token refusal does not extend). Kills: a blanket
 /// `deny_unscoped`-style refusal copied onto the listing site.
 async fn deleg_the_object_listing_is_a_read() {
-    for b in backends() {
+    // The first page of the whole store must hold this test's own object.
+    for b in crate::tests::grants_tests::backends_own_db().await {
         let n = b.name;
         let st = st_of(&b.store);
         let (alice, bob) = (uniq("alice"), uniq("bob"));

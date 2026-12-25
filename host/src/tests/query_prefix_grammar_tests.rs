@@ -1,7 +1,7 @@
 //! A verb's `query` prefix is empty or ends in `/` and can begin an object path, as the object-listing
 //! prefix. Any other prefix fails the call as `invalid-input` with the listing's own text, which never
 //! carries the prefix value, and reads no store. This holds on the engine entry an uploaded verb reaches
-//! (`ExecCtx::verb_query`) and on the native entry. Each cell loops [`backends`] and first
+//! (`ExecCtx::verb_query`) and on the native entry. Each cell runs on every backend and first
 //! runs a control on the same store (the grammatical prefix finds the seeded rows and does read it),
 //! so a rename or a seeding change breaks it loudly instead of passing on an empty store.
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
