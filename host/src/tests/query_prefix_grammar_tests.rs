@@ -13,7 +13,7 @@ use serde_json::json;
 use crate::auth::Principal;
 use crate::store::{Attrs, Store};
 use crate::tests::fault_store_tests::FaultStore;
-use crate::tests::grants_tests::{backends, uniq};
+use crate::tests::grants_tests::{backends, backends_own_db, uniq};
 use crate::wasm_exec::{NativeCtx, NativeHandler, NativeVerbSpec, VerbKind, WasmtimeExecutor};
 use crate::InvocationError;
 
@@ -217,9 +217,10 @@ fn query_handler() -> NativeHandler {
 
 /// The native entry (`NativeCtx::query`) applies the same grammar: `invalid-input` for a prefix without
 /// the trailing `/` or that names no object path, and no read for either. One leading `/` is dropped first.
-#[test]
-fn query_prefix_grammar_native_entry_refuses_every_prefix_the_listing_refuses_and_reads_nothing() {
-    for b in backends() {
+#[tokio::test]
+async fn query_prefix_grammar_native_entry_refuses_every_prefix_the_listing_refuses_and_reads_nothing() {
+    // The empty prefix lists the whole store, so the listing's first page must hold this test's own object.
+    for b in backends_own_db().await {
         let root = format!("qp{}", tag());
         seed(&b.store, &root);
         let fault = FaultStore::new(b.store.clone());

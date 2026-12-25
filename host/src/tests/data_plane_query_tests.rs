@@ -924,6 +924,8 @@ async fn a_delete_takes_cascade_refuse_in_any_encoding_and_repeated() {
     for be in backends() {
         let fx = Fx::new(be.store.clone(), Cfg::default());
         let _s = be.scratch(&fx.root);
+        // Keeps one row under the scratch tag, which its cleanup requires.
+        fx.make(&fx.p("keep"), r#"{"v":"1"}"#).await;
         for (i, q) in ["_cascade=refuse", "%5Fcascade=refuse", "_cascade=%72efuse", "_cascade=refuse&_cascade=refuse"]
             .into_iter()
             .enumerate()

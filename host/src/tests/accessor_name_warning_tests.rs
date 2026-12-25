@@ -116,8 +116,9 @@ async fn with_accessor_dispatch_off_no_name_warns() {
 #[tokio::test]
 async fn a_get_narrower_than_its_object_read_carries_both_warnings() {
     for_each_backend(true, true, async |w, ctx| {
-        // No exec=: a born-private get over a default (public) instance read.
-        let r = w.deploy("notes/{id}:get", "function", JS, SRC, "", Some("alice")).await;
+        // No exec=: a born-private get over a default (public) instance read. The route is this test's own: a
+        // redeploy would keep the stored exec= of another test's verb.
+        let r = w.deploy("narrowget/{id}:get", "function", JS, SRC, "", Some("alice")).await;
         assert_warned(&r, "get", ctx);
         // The read-boundary member comes first, the name member after it.
         assert_eq!(

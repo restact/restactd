@@ -1078,7 +1078,8 @@ fn structured(r: &Resp) -> &Value {
 /// D5, D6): `get_object`, `list_objects` and a function through `call_function` are admitted
 /// and answer what the HTTP read answers. Kills: a facet that still refuses the surface.
 async fn mcp_facet_read_only_token_reads_as_http_does() {
-    for b in backends() {
+    // Two listings of the whole store are compared, so no other test may write between them.
+    for b in crate::tests::grants_tests::backends_own_db().await {
         let n = b.name;
         let st = build(b.store.clone(), Cfg { mcp: true, ..Cfg::default() });
         let (alice, bob) = (uniq("alice"), uniq("bob"));
