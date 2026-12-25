@@ -80,6 +80,15 @@ impl NativeCtx {
         &mut self.inner.failed_children
     }
 
+    pub(super) fn property_refusal(&self) -> Option<&super::PropertyRefusal> {
+        self.inner.property_refusal.as_ref()
+    }
+
+    /// The HTTP request's context, on the root frame only.
+    pub(super) fn request(&self) -> Option<&crate::request::RequestContext> {
+        self.inner.request.as_deref()
+    }
+
     pub(super) fn keyless_fault(&self) -> bool {
         self.keyless_fault.load(std::sync::atomic::Ordering::Acquire)
     }

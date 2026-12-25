@@ -23,6 +23,7 @@
 #   build-hosted (aarch64 linux, macOS arm64)  skipped while the repository is private and for a nightly
 #   docs                                       Docker for Structurizr and the Playwright image, and public
 #                                              registries; skipped while the repository is private and for a nightly
+#   sbom                                       compiles nothing; skipped while the repository is private and for a nightly
 #   publish-nightly                            only while the repository is private or NIGHTLY_PRERELEASE is
 #                                              'true', contents: write and nothing else, no environment
 #   publish                                    runs only for a v* tag push in restact/restactd, never while it is private
@@ -35,6 +36,9 @@
 # The visibility gates read `github.event.repository.private`, which every trigger here carries; an unknown
 # value counts as public, except in `publish`, which compares toJSON(...) == 'false' because `== false` is also
 # true for a missing field (null and false both coerce to 0).
+#
+# Every archive product and runner component has a CycloneDX SBOM among the assets, attested to the files it describes;
+# the image SBOMs are attested to the image digests in the registry and are not assets.
 #
 # The asset set is derived in scripts/release/checksums.sh; the release ritual is in plugins/README.md.
 # Verify an asset with
@@ -269,13 +273,44 @@ jobs:
           if-no-files-found: error
           retention-days: ${{ github.event.repository.private == true && 1 || 7 }}
 
+  # One CycloneDX SBOM per archive product and per runner component, from the locked dependency graphs; nothing is
+  # compiled. The private dry run and a nightly skip it, and checksums.sh --x86-only does not expect its files.
+  sbom:
+    name: SBOMs
+    needs: preflight
+    if: ${{ github.event.repository.private != true && needs.preflight.outputs.channel != 'nightly' }}
+    runs-on: ubuntu-26.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/rust-toolchain
+      # The pinned action checks the binary against the sha256 in its own manifest.
+      - uses: taiki-e/install-action@8ec25d6ca4de8cb6c8261af8377a9b9bab4fa112 # v2.91.5
+        with:
+          tool: cargo-cyclonedx@0.5.10
+      - name: write the SBOMs
+        env:
+          VERSION: ${{ needs.preflight.outputs.version }}
+        run: |
+          set -eu
+          SOURCE_DATE_EPOCH="$(git log -1 --format=%ct)"; export SOURCE_DATE_EPOCH
+          scripts/release/sbom.sh --version "v$VERSION" --out out
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: build-sbom
+          path: out
+          if-no-files-found: error
+          retention-days: ${{ github.event.repository.private == true && 1 || 7 }}
+
   # Two images (slim and full) from the tarball binaries, each built twice with a fresh builder and
   # compared (the #525 ruling), then smoked from the same bytes. Nothing runs on the target platform,
   # so no emulator is needed; the arm64 binary comes from the native build-hosted leg. The private
   # dry run builds linux/amd64 only.
   image:
     name: release images
-    needs: [preflight, runners, build-linux-x86_64, build-hosted]
+    needs: [preflight, runners, build-linux-x86_64, build-hosted, sbom]
     if: ${{ !cancelled() && !failure() && needs.preflight.result == 'success' && needs.preflight.outputs.channel != 'nightly' }}
     runs-on: ubuntu-26.04
     timeout-minutes: 90
@@ -316,10 +351,29 @@ jobs:
           path: a-*.tar
           if-no-files-found: error
           retention-days: ${{ github.event.repository.private == true && 1 || 7 }}
+      # The images carry no SBOM of their own, so each one's is written from the built archive and attested to its digest.
+      - name: write the image SBOMs
+        if: ${{ github.event.repository.private != true && needs.preflight.outputs.channel != 'nightly' }}
+        env:
+          VERSION: ${{ needs.preflight.outputs.version }}
+        run: |
+          set -eu
+          mkdir image-sbom
+          for pair in slim:restactd full:restactd-full; do
+            flavour="${pair%%:*}" product="${pair#*:}"
+            scripts/release/sbom.sh --image "a-$flavour.tar" --crates "dist/tarballs/$product-v$VERSION.cdx.json" --out "image-sbom/image-$flavour.cdx.json"
+          done
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: ${{ github.event.repository.private != true && needs.preflight.outputs.channel != 'nightly' }}
+        with:
+          name: image-sbom
+          path: image-sbom
+          if-no-files-found: error
+          retention-days: ${{ github.event.repository.private == true && 1 || 7 }}
 
   verify:
     name: assemble checksums and notes
-    needs: [preflight, runners, build-linux-x86_64, build-hosted, docs, image]
+    needs: [preflight, runners, build-linux-x86_64, build-hosted, docs, sbom, image]
     if: ${{ !cancelled() && !failure() && needs.preflight.result == 'success' && needs.preflight.outputs.skip != 'true' }}
     runs-on: ubuntu-26.04
     timeout-minutes: 15
@@ -469,6 +523,11 @@ jobs:
         with:
           name: image-oci
           path: images
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        if: ${{ env.PUBLISH_APPROVED == 'true' }}
+        with:
+          name: image-sbom
+          path: image-sbom
       # The archives are the bytes the image job built and smoked: each index digest must be the one
       # that job reported, before anything is written.
       - name: the OCI archives match the image job's digests
@@ -522,6 +581,44 @@ jobs:
       - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
         with:
           subject-checksums: assets/checksums.txt
+      # Each SBOM is attested for the files it describes, so a verifier finds it from the file's digest.
+      - name: attest the restactd SBOM
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-path: assets/restactd-v${{ needs.preflight.outputs.version }}-*.tar.gz
+          sbom-path: assets/restactd-v${{ needs.preflight.outputs.version }}.cdx.json
+      - name: attest the restactd-full SBOM
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-path: assets/restactd-full-v${{ needs.preflight.outputs.version }}-*.tar.gz
+          sbom-path: assets/restactd-full-v${{ needs.preflight.outputs.version }}.cdx.json
+      - name: attest the restact SBOM
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-path: assets/restact-v${{ needs.preflight.outputs.version }}-*.tar.gz
+          sbom-path: assets/restact-v${{ needs.preflight.outputs.version }}.cdx.json
+      - name: attest the restact-conformance SBOM
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-path: assets/restact-conformance-v${{ needs.preflight.outputs.version }}-*.tar.gz
+          sbom-path: assets/restact-conformance-v${{ needs.preflight.outputs.version }}.cdx.json
+      - name: attest the js-runner SBOM
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-path: runners/js_runner.wasm
+          sbom-path: assets/js-runner-v${{ needs.preflight.outputs.version }}.cdx.json
+      - name: attest the py-runner SBOM
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-path: runners/py_runner.wasm
+          sbom-path: assets/py-runner-v${{ needs.preflight.outputs.version }}.cdx.json
+      - name: attest the wasm-runner SBOM
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-path: |
+            runners/wasm-runner/wasm_compiler.wasm
+            runners/wasm-runner/wasm_runner.wasm
+          sbom-path: assets/wasm-runner-v${{ needs.preflight.outputs.version }}.cdx.json
       - name: push the images
         if: ${{ env.PUBLISH_APPROVED == 'true' }}
         env:
@@ -548,6 +645,22 @@ jobs:
         with:
           subject-name: ghcr.io/restact/restactd
           subject-digest: ${{ needs.image.outputs.full }}
+          push-to-registry: true
+      - name: attest the slim image's SBOM
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        if: ${{ env.PUBLISH_APPROVED == 'true' }}
+        with:
+          subject-name: ghcr.io/restact/restactd
+          subject-digest: ${{ needs.image.outputs.slim }}
+          sbom-path: image-sbom/image-slim.cdx.json
+          push-to-registry: true
+      - name: attest the full image's SBOM
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        if: ${{ env.PUBLISH_APPROVED == 'true' }}
+        with:
+          subject-name: ghcr.io/restact/restactd
+          subject-digest: ${{ needs.image.outputs.full }}
+          sbom-path: image-sbom/image-full.cdx.json
           push-to-registry: true
       - name: make the release public
         env:

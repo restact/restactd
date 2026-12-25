@@ -8,7 +8,8 @@ summary: >-
 ---
 # ADR-0221 — Site-owned checks on what leaves an address (restactd#2373)
 
-**Status.** Accepted. Accepted by: Nathan Byrd, 2026-12-23, with its amendments to ADR-0052, 0083, 0147 and 0214. ·
+**Status.** Accepted. Accepted by: Nathan Byrd, 2026-12-23, with its amendments to ADR-0052, 0083, 0147 and 0214.
+Amended 2026-12-24 (restactd#2480), approved by Christopher Byrd: D4 names a declared property's refusal. ·
 **Date:** 2026-12-23 ·
 **Amends:** ADR-0052 (HostBuilder; a native's word), ADR-0083 (when the read set is withheld), ADR-0147 (one conditional
 reserved code; the refusal record of a covered frame), ADR-0214 (a failure can carry another outward code) ·
@@ -71,10 +72,10 @@ and message the caller would get. A script runner rewrites a forged `cpu-budget`
 naming the code.
 
 An error is *raised* when the guest or native returned it, a parent passed a child's failure on, a composed HTTP verb
-answered 400 or more, the host refused a response the verb set (`invalid-verb-response`), or the commit refused a write the
-verb chose. The frame's own trap, deadline, fuel or memory limit, a failed runner and a store fault are the host ending the
-call: hooks are skipped and the existing path stays. A raised error is judged for actions and HTTP verbs too, since `errors`
-is a kind this step serves.
+answered 400 or more, the host refused a response the verb set (`invalid-verb-response`), a declared property refused
+the verb's write and so ended the call, or the commit refused a write the verb chose. The frame's own trap, deadline,
+fuel or memory limit, a failed runner and a store fault are the host ending the call: hooks are skipped and the existing
+path stays. A raised error is judged for actions and HTTP verbs too, since `errors` is a kind this step serves.
 
 **D5. What a hook sees.** The contract's fields. The media type is the one the server sends, so an illegal or undeclared
 type is `application/octet-stream`. A JSON result must pass the repository's strict parser plus a limit of 64 nesting levels.

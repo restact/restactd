@@ -317,8 +317,10 @@ An action under an `Idempotency-Key` holds its claim in the blocking closure, be
 slot and the wasm permit (ADR-0161 D21). The stored envelope opens with a format byte: `2` is a
 response (status, media type, built header fields, body), stored only below `400`; `3` marks an
 unknown outcome; `4` (`ENVELOPE_SCOPED`, ADR-0187) wraps either with the write scope its original ran under, and a
-replay sends that scope, not the replaying request's. Anything else, including a legacy envelope on an HTTP route, answers
-`500 internal` and is never served. An error return, a status of `400` or more or a refusal releases the claim. A
+replay sends that scope, not the replaying request's; `5` (`ENVELOPE_REFUSAL`, ADR-0020) is an ordinary verb's
+refusal under a declared property's `acl` or `final`, replayed as that error. Anything else, including a legacy envelope on an HTTP route, answers
+`500 internal` and is never served. An HTTP verb's error return, status of `400` or more or
+refusal releases the claim, and so does an ordinary verb's error other than the one byte `5` stores. A
 worker lost without a decodable reply marks the request context (`mark_unknown_outcome`), and the claim is accepted with the unknown
 marker: a resend answers `409 conflict` and the verb does not run again. So does a store fault at an atomic commit that may have left rows written (a failed filesystem rollback, a PostgreSQL commit error), which the worker passes on in `unknown_outcome`; a rolled-back batch releases the claim.
 

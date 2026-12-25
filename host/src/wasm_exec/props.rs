@@ -13,13 +13,14 @@ use std::collections::HashMap;
 use crate::auth::Principal;
 use crate::policy::{PropScope, PropertyDef};
 
-/// A host-side refusal of a data-property access (ADR-0020). Returned by
-/// [`prop_write_check`] and, when the component `object::set` surfaces it, aborts
-/// the whole invocation.
+/// A host-side refusal of a data-property access (ADR-0020), returned by [`prop_write_check`] and the bound
+/// write checks. A declared property's `acl` or `final` refusal also ends the frame (restactd#2480).
 #[derive(Clone)]
 pub(crate) enum Deny {
-    /// The caller's identity does not satisfy the property's write ACL → 403.
+    /// A reserved name or the object's own policy refused the write → 403.
     Forbidden(String),
+    /// The caller's identity does not satisfy a declared property's write ACL → 403.
+    PropertyForbidden(String),
     /// A write to an already-set `final` (write-once) property → 409.
     PropertyFinal(String),
     /// A host rule refused the write under its own reserved code (ADR-0094's
@@ -96,7 +97,7 @@ pub(crate) fn prop_write_check<P: Borrow<PropertyDef>>(
         Some(p) => {
             let p: &PropertyDef = p.borrow();
             if !p.acl.allows_write_ctx(principal, owner, Some(instance)) {
-                return Err(Deny::Forbidden(format!("may not write property '{name}'")));
+                return Err(Deny::PropertyForbidden(format!("may not write property '{name}'")));
             }
             let is_shared = p.scope == PropScope::Shared;
             let present = if is_shared { shared.contains_key(name) } else { instance.contains_key(name) };
@@ -245,7 +246,10 @@ mod tests {
         assert!(matches!(prop_write_check(&sp, &anon, "anonymous", &instance, &shared, "count"), Ok(true)));
         // write:owner, caller is not the owner → forbidden.
         let op = pmap(pdef("k", PropScope::Instance, false, Subject::Public, Subject::Owner));
-        assert!(matches!(prop_write_check(&op, &anon, "alice", &instance, &shared, "k"), Err(Deny::Forbidden(_))));
+        assert!(matches!(
+            prop_write_check(&op, &anon, "alice", &instance, &shared, "k"),
+            Err(Deny::PropertyForbidden(_))
+        ));
         // final + already present → property-final.
         let fp = pmap(pdef("once", PropScope::Shared, true, Subject::Public, Subject::Public));
         shared.insert("once".to_string(), serde_json::Value::from("set".to_string()));
