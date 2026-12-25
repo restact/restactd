@@ -62,7 +62,7 @@ async fn send(router: axum::Router, req: Request<Body>) -> Wire {
 fn upload(len: usize) -> Request<Body> {
     Request::builder()
         .method("POST")
-        .uri("/act/modules?verb=big:mod")
+        .uri("/act/modules?verb=big:mod&kind=action")
         .header(header::CONTENT_TYPE, "application/wasm")
         .body(Body::from(vec![0u8; len]))
         .expect("request")
