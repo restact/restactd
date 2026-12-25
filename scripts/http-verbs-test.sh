@@ -2,6 +2,7 @@
 # Port knob + port-scoped cleanup: RESTACT_TEST_PORT, default 8080.
 . "$(dirname "${BASH_SOURCE[0]}")/lib/test-host.sh"; test_host_preflight
 . "$(dirname "${BASH_SOURCE[0]}")/lib/run-dir.sh"
+. "$(dirname "${BASH_SOURCE[0]}")/lib/pg-db.sh"
 # HTTP-shaped verbs (ADR-0161) wired through serve(), on both executor backends (in-process and
 # RESTACT_ISOLATION=process):
 #   (1) Request-header ceiling & access (JS): boot refusal with trusted identity header, deploy refusal
@@ -43,7 +44,7 @@ PY='Content-Type: text/x-python'
 HANDLE='function handle(i){ return {status: 201, body: "ok"}; }'
 DETAIL="not in this server's request-header allowlist"
 SECRET="edge-test-secret-$$-padding-to-32-bytes"
-PG_ADMIN_URL="${RESTACT_DATABASE_URL:-}"; PG_DB=; PG_N=0
+PG_ADMIN_URL="${RESTACT_DATABASE_URL:-}"; PG_PREFIX=ve
 PASS=0; FAIL=0; HOST=; DATA=; run_dir_init http-verbs; LOG="$RUN_DIR/host.log"
 
 say() { printf '\033[1;34m==>\033[0m %s\n' "$*"; }
@@ -60,24 +61,8 @@ mint() {
   printf '%s.%s.%s' "$h" "$p" "$sig"
 }
 
-pg_sql() {
-  if command -v psql >/dev/null 2>&1; then
-    psql "$PG_ADMIN_URL" -tAc "$1" 2>&1
-  else
-    docker run --rm --network host postgres:16@sha256:8c56a5f8982cf54400049fdfa1887ac6c3894f9a3c2e1c96646a69a7b9751084 psql "$PG_ADMIN_URL" -tAc "$1" 2>&1
-  fi
-}
-pg_fresh_db() {
-  local base="${PG_ADMIN_URL%%\?*}" q=''
-  [ "$base" != "$PG_ADMIN_URL" ] && q="?${PG_ADMIN_URL#*\?}"
-  [ -n "$PG_DB" ] && pg_sql "DROP DATABASE IF EXISTS $PG_DB WITH (FORCE)" >/dev/null
-  PG_N=$((PG_N+1)); PG_DB="ve$$_$PG_N"
-  pg_sql "CREATE DATABASE $PG_DB" >/dev/null || return 1
-  PG_URL="${base%/*}/$PG_DB$q"
-}
-
 stop_host() { [ -n "$HOST" ] && { kill "$HOST" 2>/dev/null; wait "$HOST" 2>/dev/null; }; HOST=; test_host_kill_port; }
-cleanup()   { local rc=$?; stop_host; [ -n "$PG_DB" ] && pg_sql "DROP DATABASE IF EXISTS $PG_DB WITH (FORCE)" >/dev/null; [ -n "$DATA" ] && rm -rf "$DATA"; run_dir_finish "$rc"; }
+cleanup()   { local rc=$?; stop_host; pg_drop_db; [ -n "$DATA" ] && rm -rf "$DATA"; run_dir_finish "$rc"; }
 trap cleanup EXIT
 
 have_py=1; have_js=1

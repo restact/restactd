@@ -2,6 +2,7 @@
 # Port knob + port-scoped cleanup (restact#300): RESTACT_TEST_PORT, default 8080.
 . "$(dirname "${BASH_SOURCE[0]}")/lib/test-host.sh"; test_host_preflight
 . "$(dirname "${BASH_SOURCE[0]}")/lib/run-dir.sh"
+. "$(dirname "${BASH_SOURCE[0]}")/lib/pg-db.sh"
 # Schedules + topic subscriptions as registered resources (ADR-0045 — the
 # ADR-0014 remainder): a schedule binds an interval to a target action, a
 # subscription binds an event topic to one; each firing runs through the normal
@@ -45,7 +46,7 @@ B=localhost:$RESTACT_TEST_PORT
 WALL=wall_ms=30000   # incidental: lift the 2 s default verb wall so CPU contention cannot 504 a deploy-and-call (restact#342)
 JA='Content-Type: application/json'
 PASS=0; FAIL=0; HOST=; DATA=; run_dir_init schedule; LOG="$RUN_DIR/host.log"
-PG_ADMIN_URL="${RESTACT_DATABASE_URL:-}"; PG_DB=; PG_N=0
+PG_ADMIN_URL="${RESTACT_DATABASE_URL:-}"; PG_PREFIX=sched
 JS_RUNNER=examples/js-runner/target/wasm32-wasip2/release/js_runner.wasm
 
 say() { printf '\033[1;34m==>\033[0m %s\n' "$*"; }
@@ -58,30 +59,11 @@ nbody(){ local d="$1" w="$2"; shift 2; local g; g="$(curl -gs "$@")"; case "$g" 
 stop_host() { [ -n "$HOST" ] && { kill "$HOST" 2>/dev/null; wait "$HOST" 2>/dev/null; }; HOST=; }
 cleanup()   {
   local rc=$?; stop_host
-  [ -n "$PG_DB" ] && pg_sql "DROP DATABASE IF EXISTS $PG_DB WITH (FORCE)" >/dev/null
+  pg_drop_db
   [ -n "$DATA" ] && rm -rf "$DATA"
   run_dir_finish "$rc"
 }
 trap cleanup EXIT
-
-# The postgres:16 image's psql on the host network is the fallback for a runner with no psql on PATH.
-pg_sql() { # one SQL statement against the admin database
-  if command -v psql >/dev/null 2>&1; then
-    psql "$PG_ADMIN_URL" -tAc "$1" 2>&1
-  else
-    docker run --rm --network host postgres:16@sha256:8c56a5f8982cf54400049fdfa1887ac6c3894f9a3c2e1c96646a69a7b9751084 psql "$PG_ADMIN_URL" -tAc "$1" 2>&1
-  fi
-}
-# pg_fresh_db: drop the previous start's database, create an empty one, and set PG_URL to it.
-pg_fresh_db() {
-  local base="${PG_ADMIN_URL%%\?*}" q=''
-  [ "$base" != "$PG_ADMIN_URL" ] && q="?${PG_ADMIN_URL#*\?}"
-  [ -n "$PG_DB" ] && pg_sql "DROP DATABASE IF EXISTS $PG_DB WITH (FORCE)" >/dev/null
-  PG_N=$((PG_N+1)); PG_DB="sched$$_$PG_N"
-  # A database this run did not create is not its own to drop at exit.
-  local out; out="$(pg_sql "CREATE DATABASE $PG_DB")" || { echo "CREATE DATABASE $PG_DB: $out"; PG_DB=; return 1; }
-  PG_URL="${base%/*}/$PG_DB$q"
-}
 
 # start_host [extra KEY=VAL env...] — a fresh data dir, or a fresh database.
 start_host() {
